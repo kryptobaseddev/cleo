@@ -14,8 +14,33 @@ import { appendFileSync, mkdirSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import type { ContractViolationRecord } from '@cleocode/contracts';
 import type { GatewaySource } from '@cleocode/contracts/gateway';
+import { type JsonLike, redactJsonText, redactSecretFields } from '@cleocode/utils';
 import { getLogger } from './logger.js';
-import { getProjectRoot } from './paths.js';
+import { assertLiveProjectRoot, getProjectRoot } from './paths.js';
+
+export { redactJsonText };
+
+/**
+ * Redact secret-bearing fields (`password`, `token`, `secret`, `keyMaterial`,
+ * `privateKey`, `ownerCaller`, etc.) from a dispatch params record using the
+ * shared `@cleocode/utils` redaction engine before logging or persisting to
+ * `tasks_audit_log` (T13855 / T15383).
+ *
+ * @param params - Raw dispatch parameters.
+ * @returns Sanitized copy safe for JSON serialization and synced audit logs.
+ * @task T15383
+ */
+export function redactAuditParams(params: Record<string, unknown>): Record<string, unknown> {
+  try {
+    const normalized = JSON.parse(JSON.stringify(params)) as JsonLike;
+    const scrubbed = redactSecretFields(normalized);
+    return scrubbed !== null && typeof scrubbed === 'object' && !Array.isArray(scrubbed)
+      ? (scrubbed as Record<string, unknown>)
+      : {};
+  } catch {
+    return {};
+  }
+}
 
 const log = getLogger('audit');
 
@@ -83,7 +108,7 @@ export function appendContractViolation(
   record: Omit<ContractViolationRecord, 'timestamp'> & { timestamp?: string },
 ): void {
   try {
-    const filePath = join(projectRoot, CONTRACT_VIOLATIONS_FILE);
+    const filePath = join(assertLiveProjectRoot(projectRoot), CONTRACT_VIOLATIONS_FILE);
     mkdirSync(dirname(filePath), { recursive: true });
     const entry: ContractViolationRecord = {
       timestamp: record.timestamp ?? new Date().toISOString(),

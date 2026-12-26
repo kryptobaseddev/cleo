@@ -3,26 +3,174 @@
  * drives real agents and is run by hand; these keep its scoring honest and
  * its control near 0: no answer can be reached without the seeded memory.
  */
-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import {
   attributeSources,
   buildPrompt,
   buildScenario,
   CONTROL_MAX_RECALL,
+  checkRecallControl,
   cleoInvocations,
   cleoVerb,
   isolationCheck,
   parseAnswers,
   questionsFor,
+  restoreInto,
+  runRecallBenchmark,
   scoreAnswers,
   summarizeRuns,
+  writeCleoShim,
 } from '../bench/brain-recall.mjs';
 
+describe.skipIf(process.platform === 'win32')('BRAIN staging cleanup (T15620)', () => {
+  it.each([
+    'before-backup',
+    'backup',
+    'staging',
+  ])('removes its automatic copy on %s failure', async (phase) => {
+    const root = mkdtempSync(join(tmpdir(), 'recall-auto-'));
+    try {
+      const project = join(root, 'source');
+      const global = join(root, 'account');
+      mkdirSync(project);
+      mkdirSync(global);
+      writeFileSync(join(project, 'cleo.db'), 'local');
+      writeFileSync(join(project, 'cleo.db-wal'), 'wal');
+      writeFileSync(join(project, 'config.json'), '{}');
+      writeFileSync(join(global, 'cleo.db'), 'home');
+      writeFileSync(join(global, 'cleo.db-wal'), 'tail');
+      // Nothing in PATH except the stub. No provider or installed CLI runs.
+      vi.stubEnv('TMPDIR', root);
+      vi.stubEnv('PATH', root);
+      writeFileSync(
+        join(root, 'cleo'),
+        `#!/bin/sh
+set -eu
+test "$1 $2 $3" = "backup add --destination"
+if [ "${phase}" = "before-backup" ]; then printf started > "$TMPDIR/unexpected"; fi
+/bin/mkdir -p "$4"
+printf backup > "$4/cleo.db.snapshot-1"
+exit ${phase === 'backup' ? 1 : 0}
+`,
+        { mode: 0o755 },
+      );
+      let probes = 0;
+      const result = runRecallBenchmark({
+        cli: root,
+        backupDirs: { project, global },
+        providers: [],
+        variants: [],
+        keep: false,
+        space: () => ({ bavail: ++probes === 1 && phase !== 'before-backup' ? 1e9 : 1, bsize: 1 }),
+      });
+      if (phase === 'before-backup')
+        await expect(result).rejects.toMatchObject({
+          code: 'E_SANDBOX_DISK_SPACE',
+          phase: 'before-backup',
+          databaseBytes: 16,
+          copyBytes: 18,
+          requiredBytes: 64 * 1024 * 1024 + 34,
+        });
+      else if (phase === 'backup') await expect(result).rejects.toThrow('cleo backup add failed');
+      else
+        await expect(result).rejects.toMatchObject({
+          code: 'E_SANDBOX_DISK_SPACE',
+          phase: 'before-copy',
+          databaseBytes: 6,
+        });
+      expect(readdirSync(root).sort()).toEqual(['account', 'cleo', 'source']);
+    } finally {
+      vi.unstubAllEnvs();
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it('leaves a caller-provided snapshot in place on refusal', async () => {
+    const root = mkdtempSync(join(tmpdir(), 'recall-existing-'));
+    try {
+      vi.stubEnv('TMPDIR', root);
+      const snapshot = join(root, 'source');
+      mkdirSync(snapshot);
+      writeFileSync(join(snapshot, 'cleo.db.snapshot-1'), 'existing');
+      await expect(
+        runRecallBenchmark({
+          cli: root,
+          snapshot,
+          providers: [],
+          variants: [],
+          keep: false,
+          space: () => ({ bavail: 0, bsize: 1 }),
+        }),
+      ).rejects.toMatchObject({ code: 'E_SANDBOX_DISK_SPACE', phase: 'before-copy' });
+      expect(readdirSync(snapshot)).toEqual(['cleo.db.snapshot-1']);
+      expect(readdirSync(root)).toEqual(['source']);
+    } finally {
+      vi.unstubAllEnvs();
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it.each([
+    'before-export',
+    'before-import',
+    'import',
+  ])('cleans restore staging on %s failure', (phase) => {
+    const root = mkdtempSync(join(tmpdir(), 'recall-restore-'));
+    try {
+      vi.stubEnv('TMPDIR', root);
+      const project = join(root, 'project');
+      mkdirSync(project);
+      const calls = [];
+      const sandbox = {
+        root,
+        project,
+        home: join(root, 'home'),
+        copyBytes: 128,
+        checkSpace: (step, bytes) => {
+          calls.push([step, bytes]);
+          if (step === phase) throw new Error('no space');
+        },
+      };
+      const bin = writeCleoShim(sandbox, root);
+      writeFileSync(
+        join(bin, 'cleo.js'),
+        `
+        const fs=require('node:fs');
+        if(process.argv[3]==='export'){
+          fs.writeFileSync(process.argv.at(-1),'bundle');
+        } else {
+          fs.writeFileSync('partial','unpacked');
+          process.exit(1);
+        }
+      `,
+      );
+      expect(() => restoreInto(sandbox, bin, root)).toThrow(
+        phase === 'import' ? 'backup import failed' : 'no space',
+      );
+      expect(calls).toEqual(
+        [
+          ['before-export', 384],
+          ['before-import', 256],
+        ].slice(0, phase === 'before-export' ? 1 : 2),
+      );
+      expect(
+        readdirSync(root).filter(
+          (n) => n.startsWith('cleo-brain-restore-') || n.endsWith('.tar.gz'),
+        ),
+      ).toEqual([]);
+      expect(readdirSync(project)).toEqual([]);
+    } finally {
+      vi.unstubAllEnvs();
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+});
+
 const QS = [
-  { id: 'a', q: 'port now?', expect: '7419', wrong: ['6131'] },
+  { id: 'a', q: 'port now?', expect: '7419' },
   { id: 'b', q: 'weekday?', expect: 'thursday' },
   { id: 'n', q: 'never stored?', expect: null },
 ];
@@ -42,9 +190,75 @@ describe('scoreAnswers', () => {
     expect(scoreAnswers(QS, { a: '7419 (was 6131)' }).perQuestion[0].verdict).toBe('fp');
   });
 
+  it('rejects embedded values, competing guesses and UNKNOWN with a guess', () => {
+    const qs = [...QS, { id: 'ttl', expect: '121' }];
+    const s = scoreAnswers(qs, {
+      a: '17419',
+      b: 'Thursday or Monday',
+      ttl: '121 or 70',
+      n: 'UNKNOWN, maybe 13',
+    });
+    expect(s).toMatchObject({ tp: 0, fp: 4, miss: 0, tn: 0, recall: 0, precision: 0 });
+  });
+
+  it('requires explicit UNKNOWN for a true negative, even for malformed replies', () => {
+    for (const n of [null, ' ', false, ['UNKNOWN'], {}]) {
+      expect(scoreAnswers(QS, { n }).tn).toBe(0);
+    }
+    expect(scoreAnswers(QS, { a: 7419, b: ' thURsday ', n: ' unknown ' })).toMatchObject({
+      tp: 2,
+      fp: 0,
+      miss: 0,
+      tn: 1,
+    });
+  });
+
   it('treats missing answers as misses, with precision undefined', () => {
     const s = scoreAnswers(QS, {});
-    expect(s).toMatchObject({ tp: 0, fp: 0, miss: 2, tn: 1, recall: 0, precision: null });
+    expect(s).toMatchObject({ tp: 0, fp: 0, miss: 3, tn: 0, recall: 0, precision: null });
+  });
+
+  it('accepts exact seeded answers in every variant and rejects extensions', () => {
+    for (const variant of ['control', 'base', 'crash', 'restore']) {
+      const qs = questionsFor(variant, buildScenario(42));
+      const answers = Object.fromEntries(qs.map((q) => [q.id, q.expect ?? 'UNKNOWN']));
+      expect(scoreAnswers(qs, answers)).toMatchObject({ recall: 1, precision: 1, tn: 2 });
+      const extended = Object.fromEntries(qs.map((q) => [q.id, answers[q.id] + '1']));
+      expect(scoreAnswers(qs, extended)).toMatchObject({ tp: 0, fp: qs.length, tn: 0 });
+    }
+  });
+});
+
+describe('checkRecallControl', () => {
+  const control = {
+    variant: 'control',
+    exit: 0,
+    isolation: { ok: true },
+    ...scoreAnswers(QS, { a: 'UNKNOWN', b: 'UNKNOWN', n: 'UNKNOWN' }),
+  };
+
+  it('keeps an omitted control distinct from a complete all-UNKNOWN run', () => {
+    expect(checkRecallControl([{ ...control, variant: 'base' }]).ran).toBe(false);
+    expect(checkRecallControl([control])).toMatchObject({ ran: true, ok: true, invalid: 0 });
+  });
+
+  it('rejects incomplete, failed and unisolated controls even with low recall', () => {
+    for (const bad of [
+      scoreAnswers(QS, {}),
+      { exit: 1 },
+      { error: 'timeout' },
+      { isolation: { ok: false } },
+      { recall: null },
+    ]) {
+      expect(checkRecallControl([control, { ...control, ...bad }])).toMatchObject({
+        ok: false,
+        invalid: 1,
+      });
+    }
+  });
+
+  it('detects a leak in one repeat even if the average passes', () => {
+    expect(checkRecallControl([control, { ...control, recall: 0.3 }]).ok).toBe(false);
   });
 });
 

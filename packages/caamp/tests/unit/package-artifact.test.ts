@@ -23,6 +23,7 @@ const resources = [
   'dist/cli/hook-entry.js',
   'dist/cli/update-check-entry.js',
   'dist/cli/project-hook-entry.js',
+  'dist/cli/goal-status-entry.js',
   'studio-dist/index.js',
   'studio-dist/handler.js',
   'studio-dist/server/index.js',
@@ -435,6 +436,14 @@ describe('published CLI build shape', () => {
     expect(result.valid).toBe(false);
     expect(result.issues).toContainEqual(
       expect.objectContaining({ code: 'missing', subject: 'cli-project-hook-entry' }),
+    );
+  });
+  it('requires the goal status fast path imported directly by bin/cleo.js (T15623)', () => {
+    const files = fixture().files.filter((file) => file.path !== 'dist/cli/goal-status-entry.js');
+    const result = validatePackageArtifact(fixture(files), policy);
+    expect(result.valid).toBe(false);
+    expect(result.issues).toContainEqual(
+      expect.objectContaining({ code: 'missing', subject: 'cli-goal-status-entry' }),
     );
   });
   it('accepts the declared CLI bundle, hook runtime, update check and Studio resources', () => {

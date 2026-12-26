@@ -1,9 +1,10 @@
 /**
  * Tree renderer for `cleo tree` / `cleo deps tree` / `cleo orchestrate`.
  *
- * Handles four data shapes returned by the `deps`/`tree` dispatcher:
+ * Handles five data shapes returned by the `deps`/`tree` dispatcher:
  * - `data.waves`     — enriched wave array from `orchestrate.waves`
- * - `data.tree`      — recursive `FlatTreeNode[]` from `tasks.tree`
+ * - `data.tree`      — legacy recursive `FlatTreeNode[]`
+ * - `data.nodes`     — breadth-first containment page from `tasks.tree`
  * - `data.rendered`  — pre-formatted text/mermaid string from `tasks.deps.tree`
  * - `data.tasks`     — flat `Task[]` fallback
  *
@@ -73,6 +74,19 @@ export function renderTree(data: Record<string, unknown>, quiet: boolean): strin
       return nodes ? nodes.map((n) => String(n['id'])).join('\n') : '';
     }
     return rendered;
+  }
+
+  // A page can start below a parent on a previous page. Show the actual depth
+  // and parent instead of implying a nested relationship with adjacent rows.
+  if (Array.isArray(nodes) && typeof data['rootId'] === 'string' && data['pageInfo']) {
+    if (quiet) return nodes.map((n) => String(n['id'])).join('\n');
+    if (!nodes.length) return `No descendants on this page for ${data['rootId']}.`;
+    const lines = nodes.map(
+      (n) => `${n['id']}  ${n['title']}  (depth ${n['depth']}, parent ${n['parentId']})`,
+    );
+    const page = data['pageInfo'] as { hasMore: boolean; nextCursor?: string };
+    if (page.hasMore && page.nextCursor) lines.push(`Continue with --cursor ${page.nextCursor}`);
+    return lines.join('\n');
   }
 
   // Fallback: flat task list rendered as indented tree

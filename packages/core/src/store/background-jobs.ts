@@ -28,7 +28,20 @@ import type {
   JobFinalizationResult,
   OperationExecutionContext,
 } from '@cleocode/contracts/jobs';
-import { and, asc, eq, getTableColumns, gt, inArray, isNull, ne, or, sql } from 'drizzle-orm';
+import {
+  and,
+  asc,
+  eq,
+  getTableColumns,
+  gt,
+  inArray,
+  isNotNull,
+  isNull,
+  lte,
+  ne,
+  or,
+  sql,
+} from 'drizzle-orm';
 import type { NodeSQLiteDatabase } from './sqlite.js';
 import {
   BACKGROUND_JOB_STATUSES,
@@ -122,7 +135,7 @@ export class BackgroundJobError extends Error {
   }
 }
 
-function rowToJob(row: BackgroundJobRow): BackgroundJob {
+function rowToJob(row: BackgroundJobRow, now = Date.now()): BackgroundJob {
   const terminal = row.status !== 'running' && row.status !== 'pending';
   const job: BackgroundJob = {
     id: row.id,
@@ -147,7 +160,7 @@ function rowToJob(row: BackgroundJobRow): BackgroundJob {
         ? 'unclaimed'
         : row.ownerId === null || row.leaseExpiresAt === null
           ? 'legacy-unknown'
-          : row.leaseExpiresAt <= Date.now()
+          : row.leaseExpiresAt <= now
             ? 'expired'
             : 'current',
   };
@@ -810,7 +823,80 @@ export class DurableJobStore {
         ),
       )
       .all()
-      .map(rowToJob);
+      .map((row) => rowToJob(row));
+  }
+
+  /**
+   * Read a stable page of jobs needing inspection in this store's scope.
+   * @param limit - Maximum number of job rows to materialize.
+   * @param preview - Omit expired leases from rows only, preserving exact totals.
+   * @param afterId - Exclusive key of the last row on the preceding page.
+   * @returns Totals and a bounded page from one read transaction and clock.
+   * @remarks No lease recovery or executor startup. Orphaned jobs are already terminal
+   * for ownership purposes. Missing lease evidence never establishes expiration.
+   * @example
+   * ```ts
+   * const page = store.readStalledPage(10, true);
+   * ```
+   */
+  readStalledPage(limit: number, preview: boolean, afterId?: string) {
+    if (!Number.isInteger(limit) || limit < 1 || limit > 50) {
+      // @sync-invariant none:input-shape Invalid inspection limits never read job payloads.
+      throw new BackgroundJobError('E_JOB_INPUT_INVALID', 'Job page limit must be 1 to 50');
+    }
+    const now = Date.now();
+    const j = backgroundJobs;
+    const expired = and(ne(j.status, 'orphaned'), isNotNull(j.ownerId), lte(j.leaseExpiresAt, now));
+    const unresolved = or(eq(j.status, 'orphaned'), isNull(j.ownerId), isNull(j.leaseExpiresAt));
+    const visible = and(
+      this.#scope(),
+      inArray(j.status, ['pending', 'running', 'orphaned']),
+      or(unresolved, expired),
+    );
+    return this.#db.transaction((tx) => {
+      const stats = tx
+        .select({
+          total: sql<number>`count(*)`,
+          stale: sql<number>`count(case when ${expired} then 1 end)`,
+          firstOp: sql<string | null>`min(case when ${expired} then ${j.operation} end)`,
+          lastOp: sql<string | null>`max(case when ${expired} then ${j.operation} end)`,
+        })
+        .from(j)
+        .where(visible)
+        .get();
+      // @sync-invariant none:local-only A missing aggregate is a failed local inspection, never an empty page.
+      if (!stats) throw new Error('Unable to count durable jobs');
+      // Result and checkpoint payloads are unrelated to inspection. Never load them.
+      const rows = (preview ? stats.total === stats.stale : stats.total === 0)
+        ? []
+        : tx
+            .select({
+              ...getTableColumns(j),
+              result: sql<null>`null`,
+              checkpointJson: sql<null>`null`,
+              error: sql<null>`null`,
+            })
+            .from(j)
+            .where(
+              and(
+                visible,
+                preview ? unresolved : undefined,
+                afterId !== undefined ? gt(j.id, afterId) : undefined,
+              ),
+            )
+            .orderBy(asc(j.id))
+            .limit(limit + 1)
+            .all();
+      return {
+        total: stats.total,
+        stale: stats.stale,
+        ...(stats.firstOp && stats.firstOp === stats.lastOp
+          ? { staleOperation: stats.firstOp }
+          : {}),
+        jobs: rows.slice(0, limit).map((row) => rowToJob(row, now)),
+        more: rows.length > limit,
+      };
+    });
   }
 
   /**

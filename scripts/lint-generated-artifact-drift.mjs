@@ -62,6 +62,12 @@ const ARTIFACTS = [
     format: true,
     remedy: 'pnpm --filter @cleocode/cleo run gen:manifest',
   },
+  {
+    label: 'host capability manifests',
+    path: 'packages/contracts/src/host-plugin/bundled.ts',
+    regenerate: ['pnpm', ['--filter', '@cleocode/caamp', 'run', 'gen:host-manifests']],
+    remedy: 'pnpm --filter @cleocode/caamp run gen:host-manifests',
+  },
 ];
 
 let failed = false;

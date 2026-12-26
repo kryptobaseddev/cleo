@@ -62,7 +62,6 @@ import { doctorSplitBrainCommand } from './doctor-split-brain.js';
 import { doctorSupersededStoreCommand } from './doctor-superseded-store.js';
 import { doctorSyncJournalCommand } from './doctor-sync-journal.js';
 import { doctorSyncTriggersCommand } from './doctor-sync-triggers.js';
-import { doctorSystemCommand } from './doctor-system.js';
 import { doctorToolLocksCommand } from './doctor-tool-locks.js';
 import { doctorTwinCollapseCommand } from './doctor-twin-collapse.js';
 import { doctorTypeMatrixCommand } from './doctor-type-matrix.js';
@@ -280,10 +279,17 @@ export const doctorCommand = defineCommand({
     'twin-collapse': doctorTwinCollapseCommand,
     // T12460 — project stores stranded inside CLEO worktrees (read-only report)
     'worktree-stores': doctorWorktreeStoresCommand,
+    worktrees: async () => (await import('./doctor-worktrees.js')).doctorWorktreesCommand,
     // T12097 — machine-wide guard for test runs started OUTSIDE cleo verify
     'memory-guard': doctorMemoryGuardCommand,
     // T13435 — machine + project health: ranked findings with exact remedies (read-only)
-    system: doctorSystemCommand,
+    system: async () => (await import('./doctor-system.js')).doctorSystemCommand,
+    // T15350 — macOS Spotlight indexing audit across high-churn CLEO/agent/dev paths (read-only).
+    // Loaded on dispatch so it adds nothing to `cleo doctor`'s startup graph (gate 39).
+    spotlight: async () => (await import('./doctor-spotlight.js')).doctorSpotlightCommand,
+    // T15780 — workers in flight at the last unclean stop with SHA, heartbeat, failure kind, outcome.
+    // Loaded on dispatch so it adds nothing to `cleo doctor`'s startup graph (gate 39).
+    workers: async () => (await import('./doctor-workers.js')).doctorWorkersCommand,
     // T13124 — the heavy-command hook per agent harness in use (+ --fix installs it)
     'goal-runtime': doctorGoalRuntimeCommand,
     // T14980 — the host's one AgentMBX install + agentmbx doctor --json (read-only)

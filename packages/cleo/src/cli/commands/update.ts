@@ -39,7 +39,12 @@ import {
 } from '../../dispatch/adapters/cli.js';
 import { collectMutateInput } from '../lib/collect-input.js';
 import { cliError, cliOutput } from '../renderers/index.js';
-import { mergedAcceptance, strayArguments, strayArgumentsMessage } from '../repeated-flags.js';
+import {
+  mergedAcceptance,
+  readFlags,
+  strayArguments,
+  strayArgumentsMessage,
+} from '../repeated-flags.js';
 
 /**
  * Update a task by ID, applying only the fields that are explicitly provided.
@@ -143,11 +148,35 @@ export const updateCommand = defineCommand({
     },
     notes: {
       type: 'string',
-      description: 'Add a note',
+      description: 'Append a note. Repeat --note or --notes to append several in order.',
     },
     note: {
       type: 'string',
       description: 'Alias for --notes',
+    },
+    'checkpoint-pr': {
+      type: 'string',
+      description:
+        'Save one linked PR action on the continuation. Use "Queue after it: #..." for later PRs and --blocker or "Holds:" for constraints.',
+    },
+    'confirm-direction': {
+      type: 'string',
+      description:
+        'With --checkpoint-pr, bind the pinned historical direction for review, retaining its blockers',
+    },
+    'checkpoint-task': {
+      type: 'string',
+      description:
+        'Save --note on the continuation for a separate open task when no PR is in flight',
+    },
+    'retire-handoff': {
+      type: 'boolean',
+      description: 'Retire the saved lead handoff. A plain --note always keeps it',
+    },
+    blocker: {
+      type: 'string',
+      description:
+        'Hold to retain with either checkpoint (repeatable, leaves task status unchanged)',
     },
     acceptance: {
       type: 'string',
@@ -331,6 +360,32 @@ export const updateCommand = defineCommand({
     // → dispatch directly. The legacy flag-mapping path is skipped.
     const paramsArg = args.params as string | undefined;
     const paramsFileArg = args['params-file'] as string | undefined;
+    const { count, values: notes } = readFlags(rawArgs, 'note', 'notes');
+    if (notes.length !== count || notes.some((note) => !note.trim())) {
+      cliError(
+        'Give each --note or --notes a nonblank value.',
+        ExitCode.VALIDATION_ERROR,
+        { name: 'E_VALIDATION_FAILED' },
+        { operation: 'tasks.update' },
+      );
+      process.exit(ExitCode.VALIDATION_ERROR);
+      return;
+    }
+    const checkpoint =
+      args['checkpoint-pr'] !== undefined ||
+      args['confirm-direction'] !== undefined ||
+      args['checkpoint-task'] !== undefined ||
+      args.blocker !== undefined;
+    if ((paramsArg !== undefined || paramsFileArg !== undefined) && (checkpoint || notes.length)) {
+      cliError(
+        'Put notes and any checkpoint fields inside --params or --params-file.',
+        ExitCode.VALIDATION_ERROR,
+        { name: 'E_VALIDATION_FAILED' },
+        { operation: 'tasks.update' },
+      );
+      process.exit(ExitCode.VALIDATION_ERROR);
+      return;
+    }
     if (paramsArg !== undefined || paramsFileArg !== undefined) {
       const collectArgs: { params?: string; file?: string } = {};
       if (paramsArg !== undefined) collectArgs.params = paramsArg;
@@ -513,6 +568,33 @@ export const updateCommand = defineCommand({
     }
 
     const params: Record<string, unknown> = { taskId: args.taskId };
+    if (checkpoint) {
+      const { count: prCount, values: prs } = readFlags(rawArgs, 'checkpoint-pr');
+      const { count: taskCount, values: tasks } = readFlags(rawArgs, 'checkpoint-task');
+      const { count: holdCount, values: holds } = readFlags(rawArgs, 'blocker');
+      const { count: confirmations, values: pins } = readFlags(rawArgs, 'confirm-direction');
+      if (
+        prCount + taskCount !== 1 ||
+        (taskCount ? !tasks[0]?.trim() : !/^[1-9]\d*$/.test(prs[0] ?? '')) ||
+        holds.length !== holdCount ||
+        (confirmations
+          ? confirmations !== 1 || !pins[0] || !prCount || notes.length !== 0
+          : notes.length !== 1)
+      ) {
+        cliError(
+          'Provide one checkpoint target, one --note and a value for each --blocker. For a PR, --confirm-direction replaces --note.',
+          ExitCode.VALIDATION_ERROR,
+          { name: 'E_VALIDATION_FAILED' },
+          { operation: 'tasks.update' },
+        );
+        process.exit(ExitCode.VALIDATION_ERROR);
+        return;
+      }
+      if (tasks[0]) params['checkpointTask'] = tasks[0];
+      else params['checkpointPr'] = Number(prs[0]);
+      if (holds.length) params['checkpointBlockers'] = holds;
+      if (pins[0]) params['confirmDirection'] = pins[0];
+    }
 
     if (args.title !== undefined) params['title'] = args.title;
     if (args.status !== undefined) params['status'] = args.status;
@@ -546,8 +628,8 @@ export const updateCommand = defineCommand({
     if (args['remove-relates']) {
       params['removeRelates'] = (args['remove-relates'] as string).split(',').map((s) => s.trim());
     }
-    if (args.notes !== undefined) params['notes'] = args.notes;
-    if (args.note !== undefined) params['notes'] = params['notes'] ?? args.note;
+    const noteInput = notes.length > 1 ? notes : (notes[0] ?? args.notes ?? args.note);
+    if (noteInput !== undefined) params['notes'] = noteInput;
     // T9839/gh-409: route through bracket+quote-aware parser to preserve
     // criteria containing `ENUM (a|b|c)` or quoted unions like `'a'|'b'`.
     // T14813: the merged text, so a criterion that starts with "--" (which the parser reads as a
@@ -562,6 +644,7 @@ export const updateCommand = defineCommand({
       params['removeFiles'] = (args['remove-files'] as string).split(',').map((s) => s.trim());
     if (args['blocked-by'] !== undefined) params['blockedBy'] = args['blocked-by'];
     if (args['clear-blocked-by'] === true) params['clearBlockedBy'] = true;
+    if (args['retire-handoff'] === true) params['retireHandoff'] = true;
     if (args.parent !== undefined) params['parent'] = args.parent;
     if (args['parent-id'] !== undefined) params['parent'] = params['parent'] ?? args['parent-id'];
     // citty strips --no- and sets the positive boolean to false.
@@ -582,6 +665,28 @@ export const updateCommand = defineCommand({
     if (args['depends-waiver'] !== undefined) params['dependsWaiver'] = args['depends-waiver'];
     const ifMatch = args['if-match'] ?? args['expected-updated-at'];
     if (ifMatch !== undefined) params['expectedUpdatedAt'] = ifMatch;
+
+    // T15383: brokerless human owner CLI severity path authenticates via the
+    // T15381 enrolled owner key passed OUT-OF-BAND via AsyncLocalStorage
+    // (`withOwnerCaller`), NEVER inside dispatch `params` (which sync to
+    // `tasks_audit_log`).
+    if (
+      args.severity !== undefined &&
+      !process.env['CLEO_SIGNING_BROKER_SOCKET'] &&
+      !process.env['CLEO_AGENT_ROLE'] &&
+      process.stdin.isTTY &&
+      process.stderr.isTTY
+    ) {
+      const [{ ownerCaller }, { withOwnerCaller }] = await Promise.all([
+        import('../lib/owner-override-cap.js'),
+        import('@cleocode/core/internal'),
+      ]);
+      const { caller } = await ownerCaller('severity attestation');
+      await withOwnerCaller(caller, () =>
+        dispatchFromCli('mutate', 'tasks', 'update', params, { command: 'update' }),
+      );
+      return;
+    }
 
     await dispatchFromCli('mutate', 'tasks', 'update', params, { command: 'update' });
   },

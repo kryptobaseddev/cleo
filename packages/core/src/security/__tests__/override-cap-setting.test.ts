@@ -229,7 +229,9 @@ describe('enrollment is explicit and anchored twice', () => {
     git('commit', '-q', '-m', 'drop the owner file');
     rmSync(join(home, 'owner-enrollments.json'));
     expect(await enrollOwner(root, owner('agent'))).toMatchObject({ ok: true });
-    expect((await ownerEnrollmentStatus(root)).status).toBe('unconfirmed');
+    // T15381: deleting .cleo/owner-settings.json on the default branch with prior history is tampering (blocks self-confirm).
+    expect((await ownerEnrollmentStatus(root)).status).toBe('tampered');
+    expect(await confirmOwnerEnrollment(root, owner('agent'))).toMatchObject({ ok: false });
   });
 
   it('review-2253 D3: an enrollment only in the reflog (its branch deleted) still counts', async () => {
@@ -249,7 +251,9 @@ describe('enrollment is explicit and anchored twice', () => {
     rmSync(join(home, 'owner-enrollments.json'));
     expect(existsSync(settingsFile())).toBe(false);
     expect(await enrollOwner(root, owner('agent'))).toMatchObject({ ok: true });
-    expect((await ownerEnrollmentStatus(root)).status).toBe('unconfirmed');
+    // T15381: prior history in reflog with no default-branch file is tampering (blocks self-confirm).
+    expect((await ownerEnrollmentStatus(root)).status).toBe('tampered');
+    expect(await confirmOwnerEnrollment(root, owner('agent'))).toMatchObject({ ok: false });
   });
 
   it('review-2253 D4: in a shallow clone history cannot prove absence, so a fresh enroll is unconfirmed', async () => {

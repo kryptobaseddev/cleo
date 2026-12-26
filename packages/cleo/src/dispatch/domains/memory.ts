@@ -12,6 +12,8 @@
  */
 
 import type { DocAttachmentObservationPayload, ObserveBrainResult } from '@cleocode/contracts';
+import type { MemoryScope } from '@cleocode/contracts/memory/search.js';
+import { memoryFetchIdsSchema } from '@cleocode/contracts/operations/memory.js';
 import {
   OAUTH_STATUS_PROVIDERS,
   resolveCredentials,
@@ -58,6 +60,9 @@ const listLessons = lazyOperation(
 const memoryDecisionFind = lazyOperation(
   async () => (await import('@cleocode/core/memory/engine-compat')).memoryDecisionFind,
 );
+const memoryDecisionGet = lazyOperation(
+  async () => (await import('@cleocode/core/memory/engine-compat')).memoryDecisionGet,
+);
 const memoryDecisionStore = lazyOperation(
   async () => (await import('@cleocode/core/memory/engine-compat')).memoryDecisionStore,
 );
@@ -96,6 +101,12 @@ const memoryLearningFind = lazyOperation(
 );
 const memoryLearningStore = lazyOperation(
   async () => (await import('@cleocode/core/memory/engine-compat')).memoryLearningStore,
+);
+const memoryLessonReplace = lazyOperation(
+  async () => (await import('@cleocode/core/memory/engine-compat')).memoryLessonReplace,
+);
+const memoryLessonRetire = lazyOperation(
+  async () => (await import('@cleocode/core/memory/engine-compat')).memoryLessonRetire,
 );
 const memoryLink = lazyOperation(
   async () => (await import('@cleocode/core/memory/engine-compat')).memoryLink,
@@ -165,6 +176,8 @@ export class MemoryHandler implements DomainHandler {
                 dateEnd: paramString(params, 'dateEnd'),
                 agent: paramString(params, 'agent'),
                 lessons: paramBool(params, 'lessons'),
+                includePartial: paramBool(params, 'includePartial'),
+                allowIncomplete: paramBool(params, 'allowIncomplete'),
                 compact: paramBool(params, 'compact'),
               },
               projectRoot,
@@ -204,18 +217,18 @@ export class MemoryHandler implements DomainHandler {
         }
 
         case 'fetch': {
-          const ids = paramStringArray(params, 'ids');
-          if (!ids || ids.length === 0)
+          const ids = memoryFetchIdsSchema.safeParse(params?.['ids']);
+          if (!ids.success)
             return errorResult(
               'query',
               'memory',
               operation,
               'E_INVALID_INPUT',
-              'ids is required (non-empty array)',
+              'ids must be a non-empty array of memory IDs, one per item',
               startTime,
             );
           return wrapResult(
-            await memoryFetch({ ids }, projectRoot),
+            await memoryFetch({ ids: ids.data }, projectRoot),
             'query',
             'memory',
             operation,
@@ -237,6 +250,29 @@ export class MemoryHandler implements DomainHandler {
             projectRoot,
           );
           return wrapResult(result, 'query', 'memory', operation, startTime);
+        }
+
+        case 'decision.get': {
+          const id = paramStringRequired(params, 'id');
+          const scope = paramString(params, 'scope');
+          if (!id || (scope !== undefined && scope !== 'project' && scope !== 'global')) {
+            return errorResult(
+              'query',
+              'memory',
+              operation,
+              // @sync-invariant none:input-shape a missing id or unknown scope is refused; a read writes nothing
+              'E_INVALID_INPUT',
+              id ? `scope must be "project" or "global", got "${scope}"` : 'id is required',
+              startTime,
+            );
+          }
+          return wrapResult(
+            await memoryDecisionGet({ id, scope }, projectRoot),
+            'query',
+            'memory',
+            operation,
+            startTime,
+          );
         }
 
         case 'pattern.find': {
@@ -428,7 +464,7 @@ export class MemoryHandler implements DomainHandler {
         }
 
         case 'quality': {
-          const result = await memoryQualityReport(projectRoot);
+          const result = await memoryQualityReport(projectRoot, paramString(params, 'scope'));
           return wrapResult(result, 'query', 'memory', operation, startTime);
         }
 
@@ -1549,6 +1585,36 @@ export class MemoryHandler implements DomainHandler {
 
     try {
       switch (operation) {
+        case 'usage.report': {
+          const { reportMemoryUsage } = await import('@cleocode/core/memory/quality-feedback');
+          if (
+            !params ||
+            typeof params.memoryId !== 'string' ||
+            typeof params.taskId !== 'string' ||
+            typeof params.used !== 'boolean' ||
+            (params.scope !== undefined && params.scope !== 'project' && params.scope !== 'global')
+          ) {
+            return errorResult(
+              'mutate',
+              'memory',
+              operation,
+              // @sync-invariant none:input-shape malformed reports are refused before calling the writer
+              'E_INVALID_INPUT',
+              'Expected memoryId, taskId, boolean used and optional project or global scope.',
+              startTime,
+            );
+          }
+          // Preserve all input keys so the strict API can reject invented
+          // project IDs, outcomes and other attempts to change authority.
+          const data = await reportMemoryUsage(projectRoot, {
+            ...params,
+            memoryId: params.memoryId,
+            taskId: params.taskId,
+            used: params.used,
+            scope: params.scope,
+          });
+          return wrapResult({ success: true, data }, 'mutate', 'memory', operation, startTime);
+        }
         case 'observe': {
           const text = paramStringRequired(params, 'text');
           if (!text) {
@@ -1651,6 +1717,7 @@ export class MemoryHandler implements DomainHandler {
               sessionId: paramString(params, 'sessionId'),
               adrPath: paramString(params, 'adrPath'),
               supersedes: paramString(params, 'supersedes'),
+              supersededBy: paramString(params, 'supersededBy'),
               confirmationState:
                 confirmationStateRaw === 'proposed' ||
                 confirmationStateRaw === 'accepted' ||
@@ -1665,6 +1732,46 @@ export class MemoryHandler implements DomainHandler {
             },
             projectRoot,
           );
+          return wrapResult(result, 'mutate', 'memory', operation, startTime);
+        }
+
+        // T15658 — replace a lesson, or retire one that no longer applies
+        case 'lesson.replace': {
+          const id = paramStringRequired(params, 'id');
+          const text = paramStringRequired(params, 'text');
+          const title = paramStringRequired(params, 'title');
+          if (!id || !text || !title) {
+            return errorResult(
+              'mutate',
+              'memory',
+              operation,
+              // @sync-invariant none:input-shape missing input is refused before any write
+              'E_INVALID_INPUT',
+              'id, text and title are required',
+              startTime,
+            );
+          }
+          const scope = paramString(params, 'scope') as MemoryScope | undefined;
+          const result = await memoryLessonReplace({ id, text, title, scope }, projectRoot);
+          return wrapResult(result, 'mutate', 'memory', operation, startTime);
+        }
+
+        case 'lesson.retire': {
+          const id = paramStringRequired(params, 'id');
+          // The audit middleware records the reason with the call's other params.
+          if (!id || !paramStringRequired(params, 'reason')) {
+            return errorResult(
+              'mutate',
+              'memory',
+              operation,
+              // @sync-invariant none:input-shape missing input is refused before any write
+              'E_INVALID_INPUT',
+              'id and reason are required',
+              startTime,
+            );
+          }
+          const scope = paramString(params, 'scope') as MemoryScope | undefined;
+          const result = await memoryLessonRetire({ id, scope }, projectRoot);
           return wrapResult(result, 'mutate', 'memory', operation, startTime);
         }
 
@@ -2207,6 +2314,7 @@ export class MemoryHandler implements DomainHandler {
         'timeline',
         'fetch',
         'decision.find',
+        'decision.get',
         'pattern.find',
         'learning.find',
         'graph.show',
@@ -2249,7 +2357,11 @@ export class MemoryHandler implements DomainHandler {
       ],
       mutate: [
         'observe',
+        'usage.report',
         'decision.store',
+        // T15658 — replace or retire a lesson
+        'lesson.replace',
+        'lesson.retire',
         'pattern.store',
         'learning.store',
         'link',

@@ -208,8 +208,24 @@ export const CRITICAL_SWAP_FRACTION = 0.9;
 /** `kern.memorystatus_vm_pressure_level` for normal. */
 const DARWIN_PRESSURE_NORMAL = 1;
 
+/** `kern.memorystatus_vm_pressure_level` for warning (T15243). */
+const DARWIN_PRESSURE_WARNING = 2;
+
 /** `kern.memorystatus_vm_pressure_level` for critical (T14206). */
 const DARWIN_PRESSURE_CRITICAL = 4;
+
+/**
+ * Minimum reclaimable memory (in bytes) required to admit a bounded
+ * `--class light` run under external memory pressure (T15243).
+ */
+export const LIGHT_PRESSURE_MIN_RECLAIMABLE_BYTES = 2 * 1024 ** 3;
+
+/**
+ * Minimum reclaimable memory (in bytes) required for macOS dynamic swap at or
+ * above {@link CRITICAL_SWAP_FRACTION} (90%) at `warning` kernel pressure not
+ * to block a bounded `--class light` run (D11296 Q9 Option C, T15243).
+ */
+export const LIGHT_SWAP_EXEMPTION_RECLAIMABLE_BYTES = 4 * 1024 ** 3;
 
 /**
  * The headroom below which memory scores at any kernel level: a quarter of
@@ -265,6 +281,44 @@ export function swapExemptionHeadroomBytes(totalBytes: number): number {
  * @returns `true` when even a small run must wait.
  */
 export function isCriticalMemory(sample: ResourceSample): boolean {
+  return criticalMemoryReason(sample) !== null;
+}
+
+/**
+ * Whether memory is critical specifically for a bounded `--class light` run
+ * (T15243, D11296 Q9 Option C).
+ *
+ * Matches {@link isCriticalMemory} except that macOS dynamic swap at or above
+ * {@link CRITICAL_SWAP_FRACTION} (90%) does NOT block `--class light` when
+ * `pressureLevel <= warning` (normal or warning) and reclaimable memory is at
+ * least {@link LIGHT_SWAP_EXEMPTION_RECLAIMABLE_BYTES} (4 GiB). Full stalls
+ * (`full avg10 > 10`) and kernel `critical` (`pressureLevel = 4`) always block.
+ *
+ * @param sample - A backend sample.
+ * @returns `true` when even a bounded `--class light` run must wait.
+ */
+export function isCriticalMemoryForLight(sample: ResourceSample): boolean {
+  const mem = sample.globalPressure ?? sample.slicePressure;
+  const full = finite(mem?.full?.avg10);
+  if (full > MEMORY_GATE_FULL_REFUSE_ABOVE) return true;
+  const d = sample.darwinMemory;
+  if (!d) return false;
+  if (d.pressureLevel === DARWIN_PRESSURE_CRITICAL) return true;
+  const used = d.swapUsedBytes;
+  const total = d.swapTotalBytes;
+  if (used === null || total === null || total <= 0 || !(used / total >= CRITICAL_SWAP_FRACTION)) {
+    return false;
+  }
+  const headroom = d.reclaimableBytes ?? sample.memAvailableBytes;
+  const headroomKnown = headroom !== null && Number.isFinite(headroom);
+  if (
+    d.pressureLevel !== null &&
+    d.pressureLevel <= DARWIN_PRESSURE_WARNING &&
+    headroomKnown &&
+    headroom >= LIGHT_SWAP_EXEMPTION_RECLAIMABLE_BYTES
+  ) {
+    return false;
+  }
   return criticalMemoryReason(sample) !== null;
 }
 
@@ -424,13 +478,26 @@ export function _resetMemoryGateForTest(path?: string): void {
 // Reporting a wait
 // ---------------------------------------------------------------------------
 
+/** Queue position of a waiting run (T15243). */
+export interface MemoryGateQueuePosition {
+  /** 1-based position in the machine-wide queue (`waitingAhead + 1`). */
+  readonly position: number;
+  /** Total entries currently waiting in the queue (at least {@link position}). */
+  readonly total: number;
+}
+
 /** Reports a wait on the gate. */
 export interface MemoryGateReporter {
   /**
    * The gate refused: report it at once, then at most every
    * {@link MEMORY_GATE_NOTICE_INTERVAL_MS} with fresh readings.
    */
-  waiting(reading: MemoryPressureReading, waitedMs: number, remainingMs?: number): void;
+  waiting(
+    reading: MemoryPressureReading,
+    waitedMs: number,
+    remainingMs?: number,
+    queue?: MemoryGateQueuePosition,
+  ): void;
   /** Admitted: say so when a wait was reported. `score` is the latest reading, when known. */
   admitted(waitedMs: number, score: number | null): void;
 }
@@ -447,21 +514,24 @@ function duration(ms: number): string {
  * @param subject - what is waiting, e.g. `test run`.
  * @param waitedMs - how long it has waited so far.
  * @param remainingMs - how long until the wait gives up, when it has a deadline (T13965).
+ * @param queue - queue position (`position N of M`), when waiting in the ledger (T15243).
  */
 export function memoryGateWaitingLine(
   reading: MemoryPressureReading,
   subject: string,
   waitedMs: number,
   remainingMs?: number,
+  queue?: MemoryGateQueuePosition,
 ): string {
   const deadline =
     remainingMs === undefined ? '' : `, gives up in ${duration(Math.max(0, remainingMs))}`;
+  const position = queue === undefined ? '' : `position ${queue.position} of ${queue.total}, `;
   const criterion =
     reading.refusalReason ??
     `memory pressure ${reading.score} (refused above ${reading.refuseAbove}, resumes at ${reading.resumeAtOrBelow} or below)`;
   return (
     `waiting: ${criterion}: ${memoryPressureCause(reading)}. ` +
-    `The ${subject} starts when pressure falls; waited ${duration(waitedMs)}${deadline}.`
+    `The ${subject} starts when pressure falls; ${position}waited ${duration(waitedMs)}${deadline}.`
   );
 }
 
@@ -486,11 +556,14 @@ export function externalPressureFix(details: ExternalPressureDetails): string {
     details.topProcesses.length === 0
       ? 'processes the memory probe could not list (check with top -o mem)'
       : details.topProcesses
-          .map(
-            (p) =>
-              `${p.command} pid ${p.pid} ${(p.rssBytes / 1024 ** 3).toFixed(1)} GiB` +
-              (p.project !== undefined ? ` (${p.project})` : ''),
-          )
+          .map((p) => {
+            const proj = p.project !== undefined ? ` (${p.project})` : '';
+            if (typeof p.count === 'number' && p.count > 1) {
+              const pids = Array.isArray(p.pids) && p.pids.length > 0 ? p.pids : [p.pid];
+              return `${p.command} × ${p.count}: ${(p.rssBytes / 1024 ** 3).toFixed(1)} GiB (pids ${pids.join(', ')})${proj}`;
+            }
+            return `${p.command} pid ${p.pid} ${(p.rssBytes / 1024 ** 3).toFixed(1)} GiB${proj}`;
+          })
           .join(', ');
   return (
     `${criterion}${wait}: the memory is held outside CLEO by ${named}. Nothing was started, ` +
@@ -516,11 +589,11 @@ export function memoryGateReporter(
   const interval = opts.intervalMs ?? MEMORY_GATE_NOTICE_INTERVAL_MS;
   let lastAt: number | null = null;
   return {
-    waiting(reading, waitedMs, remainingMs) {
+    waiting(reading, waitedMs, remainingMs, queue) {
       const t = now();
       if (lastAt !== null && t - lastAt < interval) return;
       lastAt = t;
-      emit(memoryGateWaitingLine(reading, subject, waitedMs, remainingMs));
+      emit(memoryGateWaitingLine(reading, subject, waitedMs, remainingMs, queue));
     },
     admitted(waitedMs, score) {
       if (lastAt === null) return;

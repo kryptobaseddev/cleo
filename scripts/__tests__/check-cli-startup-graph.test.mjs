@@ -6,13 +6,20 @@
  * graph is walked, and how a probe is judged against its budgets.
  */
 
-import { describe, expect, it } from 'vitest';
+import { spawn } from 'node:child_process';
+import { existsSync, mkdtempSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { describe, expect, it, vi } from 'vitest';
 import {
   buildPrecondition,
+  cleanupSandbox,
   FORBIDDEN_STATIC_EXTERNALS,
   judgeProbe,
+  main,
   PROBES,
   SKIPPED_EXIT_CODE,
+  sandboxEnv,
   staticImportSpecifiers,
   topPackages,
   walkStaticGraph,
@@ -76,6 +83,154 @@ describe('walkStaticGraph', () => {
     expect(graph.externals.filter((spec) => FORBIDDEN_STATIC_EXTERNALS.includes(spec))).toEqual([
       '@cleocode/core',
     ]);
+  });
+});
+
+describe('sandboxEnv', () => {
+  it('preserves the snapshot behavior measured by the probes', () => {
+    const env = sandboxEnv('/tmp/startup-graph-home', '/tmp/startup-graph-trace.json');
+    expect(env.CLEO_SESSION_END_SNAPSHOT).toBeUndefined();
+  });
+});
+
+describe('cleanupSandbox', () => {
+  it('removes the sandbox recursively with retries', () => {
+    const removals = [];
+    const warnings = [];
+    cleanupSandbox(
+      '/tmp/startup-graph-probe',
+      (path, options) => removals.push({ path, options }),
+      (message) => warnings.push(message),
+    );
+    expect(removals).toEqual([
+      {
+        path: '/tmp/startup-graph-probe',
+        options: { recursive: true, force: true, maxRetries: 5, retryDelay: 100 },
+      },
+    ]);
+    expect(warnings).toEqual([]);
+  });
+
+  it.skipIf(process.platform === 'win32')(
+    'waits for a real detached writer before removing the sandbox',
+    () => {
+      const sandbox = mkdtempSync(join(tmpdir(), 'cleo-startup-graph-writer-'));
+      const source = `
+        const { appendFileSync } = require('node:fs');
+        const { join } = require('node:path');
+        const sandbox = process.argv[2];
+        let writes = 0;
+        const timer = setInterval(() => {
+          try {
+            appendFileSync(join(sandbox, 'late-' + writes++ + '.txt'), 'x');
+          } catch {
+            clearInterval(timer);
+          }
+        }, 25);
+        setTimeout(() => clearInterval(timer), 1000);
+      `;
+      const child = spawn(
+        process.execPath,
+        ['-e', source, 'session-end-snapshot-entry.js', sandbox],
+        { detached: true, stdio: 'ignore' },
+      );
+      child.unref();
+      const warnings = [];
+      const started = Date.now();
+      cleanupSandbox(sandbox, undefined, (message) => warnings.push(message));
+      expect(Date.now() - started).toBeGreaterThanOrEqual(750);
+      expect(warnings).toEqual([]);
+      expect(existsSync(sandbox)).toBe(false);
+    },
+  );
+
+  it('warns without failing when cleanup still races a late writer', () => {
+    const warnings = [];
+    expect(() =>
+      cleanupSandbox(
+        '/tmp/startup-graph-probe',
+        () => {
+          throw new Error('ENOTEMPTY: directory not empty');
+        },
+        (message) => warnings.push(message),
+      ),
+    ).not.toThrow();
+    expect(warnings).toHaveLength(1);
+    expect(warnings[0]).toContain('WARNING');
+    expect(warnings[0]).toContain('ENOTEMPTY');
+  });
+});
+
+describe('main', () => {
+  it('cleans up and still exits 1 for a graph violation when cleanup warns', () => {
+    const warnings = [];
+    const exits = [];
+    const log = vi.spyOn(console, 'log').mockImplementation(() => {});
+    const error = vi.spyOn(console, 'error').mockImplementation(() => {});
+    try {
+      main({
+        precondition: { action: 'measure' },
+        graph: { files: [], bytes: 0, externals: ['@cleocode/core'] },
+        probes: [],
+        cleanup: (sandbox) => {
+          cleanupSandbox(
+            sandbox,
+            () => {
+              throw new Error('ENOTEMPTY: directory not empty');
+            },
+            (message) => warnings.push(message),
+          );
+          cleanupSandbox(sandbox);
+        },
+        exit: (code) => exits.push(code),
+      });
+    } finally {
+      log.mockRestore();
+      error.mockRestore();
+    }
+    expect(warnings).toHaveLength(1);
+    expect(warnings[0]).toContain('WARNING');
+    expect(exits).toEqual([1]);
+  });
+
+  it('keeps exit 0 when every probe passes and cleanup warns', () => {
+    const version = PROBES.find((probe) => probe.name === 'version');
+    const warnings = [];
+    const exits = [];
+    const log = vi.spyOn(console, 'log').mockImplementation(() => {});
+    const error = vi.spyOn(console, 'error').mockImplementation(() => {});
+    try {
+      main({
+        precondition: { action: 'measure' },
+        graph: { files: [], bytes: 0, externals: [] },
+        probes: [version],
+        probeRunner: (probe) => ({
+          name: probe.name,
+          exitCode: 0,
+          modules: 1,
+          maxRssMb: 60,
+          urls: [],
+          stderr: '',
+        }),
+        cleanup: (sandbox) => {
+          cleanupSandbox(
+            sandbox,
+            () => {
+              throw new Error('ENOTEMPTY: directory not empty');
+            },
+            (message) => warnings.push(message),
+          );
+          cleanupSandbox(sandbox);
+        },
+        exit: (code) => exits.push(code),
+      });
+    } finally {
+      log.mockRestore();
+      error.mockRestore();
+    }
+    expect(warnings).toHaveLength(1);
+    expect(warnings[0]).toContain('ENOTEMPTY');
+    expect(exits).toEqual([]);
   });
 });
 
@@ -158,6 +313,63 @@ describe('judgeProbe', () => {
     }
   });
 
+  it.each([
+    'docs-fetch',
+    'docs-list',
+    'next',
+    'worktree-list',
+  ])('keeps unrelated registrations off %s (T15800)', (name) => {
+    const probe = PROBES.find((entry) => entry.name === name);
+    const urls = ['file:///repo/packages/core/dist/registrations.js'];
+    const reasons = judgeProbe(probe, {
+      modules: 1,
+      maxRssMb: 60,
+      urls,
+      exitCode: probe.expectExit,
+    });
+    expect(reasons.join(' ')).toContain('forbidden module');
+  });
+
+  it.each([
+    'docs-fetch',
+    'docs-list',
+  ])('keeps parsers and write handlers off %s (T15800)', (name) => {
+    const probe = PROBES.find((entry) => entry.name === name);
+    for (const url of [
+      'file:///repo/packages/contracts/dist/index.js',
+      'file:///repo/node_modules/yaml/dist/index.js',
+      'file:///repo/node_modules/js-yaml/index.js',
+      'file:///repo/node_modules/gray-matter/index.js',
+      'file:///repo/packages/core/dist/docs/docs-update.js',
+      'file:///repo/packages/core/dist/docs/projection.js',
+    ]) {
+      const reasons = judgeProbe(probe, {
+        modules: 1,
+        maxRssMb: 60,
+        urls: [url],
+        exitCode: probe.expectExit,
+      });
+      expect(reasons.join(' '), url).toContain('forbidden module');
+    }
+  });
+
+  it('guards plain update --note against resume-lead, lead-checkpoint, and CORE barrel (T15739)', () => {
+    const probe = PROBES.find((entry) => entry.name === 'update-note');
+    expect(probe?.args.slice(0, 3)).toEqual(['update', 'T600001', '--note']);
+    expect(probe?.seedLeadHandoff).toBe(true);
+    expect(probe?.ownSession).toBe(true);
+    expect(probe?.env?.CLEO_AGENT_ROLE).toBe('lead');
+    for (const url of [
+      'file:///repo/packages/core/dist/index.js',
+      'file:///repo/packages/core/dist/sessions/resume-lead.js',
+      'file:///repo/packages/core/dist/sessions/lead-checkpoint.js',
+    ]) {
+      const reasons = judgeProbe(probe, { modules: 1, maxRssMb: 60, urls: [url], exitCode: 0 });
+      expect(reasons).toHaveLength(1);
+      expect(reasons[0]).toContain('forbidden');
+    }
+  });
+
   it('keeps the large-store session start probe seeded and its ceiling below the regressed peak (T14453)', () => {
     const probe = PROBES.find((entry) => entry.name === 'session-start-large-store');
     expect(probe?.args.slice(0, 2)).toEqual(['session', 'start']);
@@ -183,6 +395,24 @@ describe('judgeProbe', () => {
     expect(probe?.seedEndedSessions?.sessions).toBeGreaterThanOrEqual(2000);
     expect(probe?.seedEndedSessions?.debriefKb).toBeGreaterThanOrEqual(64);
     expect(probe?.maxRssMb).toBeLessThanOrEqual(300);
+  });
+
+  it('guards complete gate-fail against CORE/contracts/MCP barrels and model SDKs (T15740)', () => {
+    const probe = PROBES.find((entry) => entry.name === 'complete-gate-fail');
+    expect(probe?.args).toEqual(['complete', 'T001']);
+    expect(probe?.session).toBe(true);
+    expect(probe?.expectExit).toBe(45);
+    expect(probe?.env).toEqual({ PATH: '' });
+    for (const url of [
+      'file:///repo/packages/core/dist/index.js',
+      'file:///repo/packages/contracts/dist/index.js',
+      'file:///repo/packages/runtime/dist/gateway/mcp/index.js',
+      'file:///repo/node_modules/@anthropic-ai/sdk/index.mjs',
+    ]) {
+      const reasons = judgeProbe(probe, { modules: 1, maxRssMb: 60, urls: [url], exitCode: 45 });
+      expect(reasons).toHaveLength(1);
+      expect(reasons[0]).toContain('forbidden');
+    }
   });
 });
 

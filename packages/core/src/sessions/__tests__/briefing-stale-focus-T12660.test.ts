@@ -95,6 +95,143 @@ describe('T12660 — briefing stale focus and handoff suggestions', () => {
     expect(briefing.warnings?.join('\n') ?? '').not.toContain('Stale focus pointer');
   });
 
+  it('T15478 never promotes a saved claim that a PR is open into live briefing evidence', async () => {
+    setupAccessor(null, true);
+    (getLastHandoff as ReturnType<typeof vi.fn>).mockResolvedValueOnce({
+      sessionId: 'ses_prev',
+      handoff: {
+        nextSuggested: [],
+        nextAction: 'Merge #3277',
+        actionPrStatus: 'verified-open',
+      },
+    });
+    const briefing = await computeBriefing('/fake/project', { scope: 'global' });
+    expect(briefing.lastSession?.handoff).toMatchObject({
+      nextAction: 'Merge #3277',
+      actionPrStatus: 'unknown',
+    });
+  });
+
+  it('T15478 verifies a merged PR in computeBriefing without trusting a stored open claim', async () => {
+    const train = await import('../../tasks/merge-train.js');
+    const gh = vi.spyOn(train, 'runMergeTrainGh').mockResolvedValue(
+      JSON.stringify({
+        data: { repository: { id: 'repo', p3277: { number: 3277, state: 'MERGED' } } },
+      }),
+    );
+    try {
+      setupAccessor(null, true);
+      const saved = {
+        nextSuggested: [],
+        nextAction: 'Merge #3277',
+        actionPrStatus: 'verified-open',
+      };
+      vi.mocked(getLastHandoff).mockResolvedValueOnce({
+        sessionId: 'ses_prev',
+        handoff: saved,
+      } as Awaited<ReturnType<typeof getLastHandoff>>);
+      const briefing = await computeBriefing('/fake/project', { scope: 'global', prs: true });
+      expect(briefing.lastSession).toMatchObject({
+        authority: 'historical',
+        handoff: {
+          nextAction: 'Merge #3277',
+          actionPrStatus: 'merged',
+        },
+      });
+      expect(saved.actionPrStatus).toBe('verified-open');
+      expect(gh).toHaveBeenCalledTimes(1);
+      const query = gh.mock.calls[0]![0].join(' ');
+      expect(query).toContain('p3277:pullRequest(number:3277)');
+      expect(query).not.toMatch(/Merge #|pullRequests|body/);
+    } finally {
+      gh.mockRestore();
+    }
+  });
+
+  it('T15478 isolates an issue number from verified PRs and rejects unrelated GraphQL errors', async () => {
+    const { readLeadPrHeads } = await import('../resume-lead.js');
+    const train = await import('../../tasks/merge-train.js');
+    const gh = vi.spyOn(train, 'runMergeTrainGh');
+    const miss = { type: 'NOT_FOUND', path: ['repository', 'p3431'] };
+    const pr = { number: 3433, state: 'OPEN' };
+    const nodes = [{ number: pr.number, headRefOid: 'a'.repeat(40) }];
+    const repository = {
+      id: 'repo',
+      p3431: null,
+      p3433: pr,
+      pullRequests: {
+        nodes,
+        totalCount: 1,
+        pageInfo: { hasNextPage: false },
+      },
+    };
+    const reply = (...errors: unknown[]) => JSON.stringify({ data: { repository }, errors });
+    const read = () => readLeadPrHeads('/fake/project', [3431, 3433]);
+    try {
+      gh.mockImplementationOnce(async (_args, _cwd, opts) => {
+        const partial = reply(miss);
+        expect(opts?.acceptPartialGraphql?.(partial)).toBe(true);
+        expect(opts?.acceptPartialGraphql?.('not json')).toBe(false);
+        return partial;
+      });
+      expect(await read()).toEqual({
+        id: 'repo',
+        nodes,
+        states: { 3431: 'unknown', 3433: 'verified-open' },
+      });
+      for (const error of [
+        { ...miss, type: 'FORBIDDEN' },
+        { ...miss, path: ['repository', 'pullRequests'] },
+        { ...miss, path: ['repository', 'p3433'] },
+        { ...miss, path: ['repository', 'p77'] },
+      ]) {
+        gh.mockResolvedValueOnce(reply(miss, error));
+        expect(await read()).toBeNull();
+      }
+    } finally {
+      gh.mockRestore();
+    }
+  });
+
+  it('T15478 batches distinct local targets and declines ambiguous or unverifiable actions', async () => {
+    const { checkSavedActions } = await import('../resume-lead.js');
+    const train = await import('../../tasks/merge-train.js');
+    const gh = vi.spyOn(train, 'runMergeTrainGh').mockResolvedValueOnce(
+      JSON.stringify({
+        data: {
+          repository: {
+            id: 'repo',
+            p1: { number: 1, state: 'CLOSED' },
+            p2: { number: 2, state: 'OPEN' },
+          },
+        },
+      }),
+    );
+    const first = { nextAction: 'Review PR #1', actionPrStatus: 'verified-open' as const };
+    const more = { continuation: { nextActions: ['Review #2'] } };
+    const ambiguous = { nextAction: 'Merge #3 and #4' };
+    const foreign = { nextAction: 'Check other/project#5' };
+    const preview = { text: 'Merge #1' };
+    try {
+      await checkSavedActions('/fake/project', preview, [first, more, ambiguous, foreign]);
+      expect(gh).toHaveBeenCalledTimes(1);
+      const query = gh.mock.calls[0]![0].join(' ');
+      expect(query.match(/pullRequest\(number:/g)).toHaveLength(2);
+      expect(query).not.toContain('other/project');
+      expect(preview).toMatchObject({ actionPrStatus: 'closed' });
+      expect(first).toMatchObject({ actionPrStatus: 'closed' });
+      expect(more).toMatchObject({ actionPrStatus: 'verified-open' });
+      expect(ambiguous).toMatchObject({ actionPrStatus: 'unknown' });
+      expect(foreign).toMatchObject({ actionPrStatus: 'unknown' });
+      gh.mockRejectedValueOnce(new Error('offline'));
+      await checkSavedActions('/fake/project', preview, [more]);
+      expect(preview).toMatchObject({ actionPrStatus: 'unknown' });
+      expect(more).toMatchObject({ actionPrStatus: 'unknown' });
+    } finally {
+      gh.mockRestore();
+    }
+  });
+
   it('annotates handoff.nextSuggested with live status and marks done, cancelled and missing ids stale', async () => {
     setupAccessor(null, true);
     (getLastHandoff as ReturnType<typeof vi.fn>).mockResolvedValueOnce({

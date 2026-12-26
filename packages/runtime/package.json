@@ -1,6 +1,6 @@
 {
   "name": "@cleocode/runtime",
-  "version": "2026.12.13",
+  "version": "2026.12.19",
   "description": "Long-running process layer for CLEO — agent polling, SSE connections, heartbeat, key rotation",
   "type": "module",
   "main": "dist/index.js",
@@ -26,6 +26,10 @@
       "types": "./dist/gateway/mcp/index.d.ts",
       "import": "./dist/gateway/mcp/index.js"
     },
+    "./gateway/mcp/task-v1-emitter": {
+      "types": "./dist/gateway/mcp/task-v1-emitter.d.ts",
+      "import": "./dist/gateway/mcp/task-v1-emitter.js"
+    },
     "./gateway/rpc": {
       "types": "./dist/gateway/rpc/index.d.ts",
       "import": "./dist/gateway/rpc/index.js"
@@ -45,6 +49,8 @@
     "node-cron": "^4.2.1"
   },
   "devDependencies": {
+    "@modelcontextprotocol/sdk": "1.30.1",
+    "agentmbx": "^0.5.112",
     "tsup": "^8.0.0",
     "vitest": "^4.1.4"
   },

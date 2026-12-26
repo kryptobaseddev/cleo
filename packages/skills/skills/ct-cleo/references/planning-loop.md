@@ -11,7 +11,7 @@ gates work only where a project turns on the stage gate (below).
   Sections: findings, decision, spec (acceptance criteria), decomposition.
 - Decisions go to BRAIN:
   `cleo memory decision-store --decision "..." --rationale "..." --linked-task <epicId>`.
-  Owner decisions go through the ask tool first.
+  Decide routine choices yourself; only closed-list items (SKILL.md, Asking the owner) go through the ask tool first.
 - Tasks: `cleo add --type task --parent <epicId> --acceptance "A|B"`, with
   dependencies via `--depends`.
 - **Stage gate** (`lifecycle.stageGate`, off by default, T13970): when a project sets it

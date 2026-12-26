@@ -32,6 +32,7 @@
 export { isAbsolutePath, isVaultRemotePath, VAULT_REMOTE_PATH_PREFIX } from './abs-path.js';
 export {
   _resetCleoPlatformPathsCache,
+  BACKGROUND_JOBS_FILE,
   canonicalizePath,
   computeCanonicalProjectId,
   computePathFingerprintId,
@@ -43,6 +44,11 @@ export {
   getCleoStateDir,
   getCleoSystemInfo,
   getCleoTemplatesTildePath,
+  getDefaultCleoHome,
+  getGlobalConfigPath,
+  getLegacyGlobalConfigPaths,
+  getWarmSocketKey,
+  getWarmSocketPath,
   legacyAliasClaimants,
   legacyProjectId,
   type RecordedProjectPath,
@@ -57,14 +63,19 @@ export {
   resolveProjectByCwd,
   resolveStableDeviceIdPath,
   resolveSyncReplicaRegistryPath,
+  WARM_SOCKET_MAX_BYTES,
+  type WarmSocketPathOptions,
 } from './cleo-paths.js';
 export {
   BOUNDED_EXEC_DEFAULT_TIMEOUT_MS,
   type BoundedExecDefaults,
   boundedExecOptions,
   boundedGitExec,
+  cachedGitRead,
+  clearQueryCache,
   type ExecPathOptions,
   execGitSync,
+  execQuerySync,
   executableNames,
   findOnPath,
   GRACEFUL_KILL_GRACE_MS,
@@ -79,8 +90,10 @@ export {
   resolveSpawnInvocation,
   type ShellInvocation,
   type SpawnInvocation,
+  settleGitReads,
   shellInvocation,
   splitPathEnv,
+  withQueryCache,
 } from './exec-path.js';
 export {
   type EnforceOptions,

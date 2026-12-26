@@ -157,7 +157,9 @@ export function classifyOwnerAsk(input: AskEnforceInput): AskEnforceVerdict {
         if (next !== undefined && !next.endsWith('?') && SELF_ANSWER.test(next)) continue;
         return { verdict: 'block', signal: 'prose-question', excerpt: excerpt(sentence) };
       }
-      if (WRITTEN_DECISION.some((re) => re.test(sentence)) && !REPORTED_SPEECH.test(sentence)) {
+      // Remove only the negated status. A later request in this sentence still counts.
+      const request = sentence.replace(/\bno\s+decision\s+needed\b/gi, ' ');
+      if (WRITTEN_DECISION.some((re) => re.test(request)) && !REPORTED_SPEECH.test(sentence)) {
         return { verdict: 'block', signal: 'written-decision', excerpt: excerpt(sentence) };
       }
     }

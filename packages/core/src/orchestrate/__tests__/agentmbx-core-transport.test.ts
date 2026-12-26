@@ -77,9 +77,10 @@ describe('agentmbx/core transport seam', () => {
       kind: 'reply',
       replyTo: 'm-0',
       idempotencyKey: 'k1',
+      session: { cli: 'claude', session: 's-1' },
     });
     expect(res).toEqual({ ok: true, value: { id: 'm-1', receiptToken: 'rt-1', duplicate: false } });
-    expect(f.opened).toEqual([{ as: 'cleo-rpc' }]);
+    expect(f.opened).toEqual([{ as: 'cleo-rpc', cli: 'claude', session: 's-1' }]);
     expect(f.sent[0]).toEqual({
       to: ['grok-bot', 'cleo-lead'],
       subject: 's',
@@ -92,6 +93,106 @@ describe('agentmbx/core transport seam', () => {
     expect(f.closed).toBe(1);
   });
 
+  it('routes signed task metadata through the bound node without dropping it', async () => {
+    const f = fake();
+    const drafts: Record<string, unknown>[] = [];
+    const open: typeof f.open = (selection) => {
+      const mailbox = f.open(selection);
+      return {
+        ...mailbox,
+        selection: { as: selection.as },
+        node: {
+          send: (draft) => {
+            drafts.push(draft);
+            return { envelope: { id: 'task-1' } };
+          },
+        },
+      };
+    };
+    const task = {
+      v: 'task/v1',
+      op: 'handoff',
+      stage: 'applied',
+      task: 'T14981',
+      seq: 3,
+      epoch: 2,
+      to: 'reviewer@host-b',
+    } as const;
+    const result = await createAgentMbxCoreTransport(open).send({
+      as: 'cleo-rpc',
+      to: 'task:T14981',
+      subject: 'task/v1 T14981 handoff applied',
+      body: 'CLEO handoff applied',
+      kind: 'task',
+      needsReply: true,
+      idempotencyKey: 'task-key-3',
+      metadata: { task },
+    });
+    expect(result).toEqual({
+      ok: true,
+      value: { id: 'task-1', receiptToken: null, duplicate: false },
+    });
+    expect(f.sent).toHaveLength(0);
+    expect(drafts).toEqual([
+      {
+        from: 'cleo-rpc',
+        to: ['task:T14981'],
+        subject: 'task/v1 T14981 handoff applied',
+        body: 'CLEO handoff applied',
+        kind: 'task',
+        reply_to: '',
+        needs_reply: true,
+        metadata: { task },
+      },
+    ]);
+    expect(f.closed).toBe(1);
+  });
+
+  it('fails closed rather than dropping task metadata on an unsigned transport', async () => {
+    const task = {
+      v: 'task/v1',
+      op: 'done',
+      stage: 'applied',
+      task: 'T14981',
+      seq: 1,
+    } as const;
+    const runnerCalls: string[][] = [];
+    const cli = createAgentMbxClient(async (args) => {
+      runnerCalls.push([...args]);
+      return { missing: false, exitCode: 0, stdout: '{}', stderr: '' };
+    });
+    expect(
+      await cli.send({
+        as: 'cleo-rpc',
+        to: 'cleo-lead',
+        subject: 's',
+        body: 'b',
+        metadata: { task },
+      }),
+    ).toEqual({
+      ok: false,
+      warning: 'task/v1 metadata requires the in-process agentmbx/core transport',
+    });
+    expect(runnerCalls).toHaveLength(0);
+    const f = fake();
+    const core = createAgentMbxCoreTransport(f.open);
+    expect(
+      await core.send({
+        as: 'cleo-rpc',
+        to: 'cleo-lead',
+        subject: 's',
+        body: 'b',
+        idempotencyKey: 'task-key',
+        metadata: { task },
+      }),
+    ).toEqual({
+      ok: false,
+      warning: 'task/v1 metadata sends require the bound signed AgentMBX node',
+    });
+    expect(f.sent).toHaveLength(0);
+    expect(f.closed).toBe(1);
+  });
+
   it('send reports a duplicate idempotency key', async () => {
     const res = await createAgentMbxCoreTransport(fake({ duplicate: true }).open).send({
       as: 'cleo-rpc',
@@ -101,6 +202,26 @@ describe('agentmbx/core transport seam', () => {
       idempotencyKey: 'k1',
     });
     expect(res.ok && res.value.duplicate).toBe(true);
+  });
+
+  it('returns the original message when the signed node reports an idempotent duplicate', async () => {
+    const err = Object.assign(new Error('already sent'), {
+      code: 'IDEMPOTENT_DUPLICATE',
+      id: 'm-original',
+    });
+    const f = fake({ sendThrows: err });
+    const res = await createAgentMbxCoreTransport(f.open).send({
+      as: 'cleo-rpc',
+      to: 'grok-bot',
+      subject: 's',
+      body: 'b',
+      idempotencyKey: 'k1',
+    });
+    expect(res).toEqual({
+      ok: true,
+      value: { id: 'm-original', receiptToken: null, duplicate: true },
+    });
+    expect(f.closed).toBe(1);
   });
 
   it('send fails closed (no throw) with the MbxError code, and still closes', async () => {

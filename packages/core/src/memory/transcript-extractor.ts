@@ -467,7 +467,7 @@ async function storeExtractedMemory(
   if (memory.type === 'correction') {
     const { storePattern } = await import('./patterns.js');
     try {
-      await storePattern(projectRoot, {
+      const saved = await storePattern(projectRoot, {
         type: 'failure',
         pattern: memory.content,
         context: `From transcript ${sessionId}. ${memory.justification}`,
@@ -476,7 +476,7 @@ async function storeExtractedMemory(
         impact: importanceToImpact(memory.importance),
         source,
       });
-      return 'stored';
+      return saved.stored ? 'stored' : 'rejected';
     } catch {
       return 'rejected';
     }
@@ -485,14 +485,14 @@ async function storeExtractedMemory(
   if (memory.type === 'pattern') {
     const { storePattern } = await import('./patterns.js');
     try {
-      await storePattern(projectRoot, {
+      const saved = await storePattern(projectRoot, {
         type: 'workflow',
         pattern: memory.content,
         context: `From transcript ${sessionId}. ${memory.justification}`,
         impact: importanceToImpact(memory.importance),
         source,
       });
-      return 'stored';
+      return saved.stored ? 'stored' : 'rejected';
     } catch {
       return 'rejected';
     }
@@ -501,14 +501,14 @@ async function storeExtractedMemory(
   // learning + constraint → storeLearning
   const { storeLearning } = await import('./learnings.js');
   try {
-    await storeLearning(projectRoot, {
+    const saved = await storeLearning(projectRoot, {
       insight: memory.content,
       source,
       confidence:
         memory.type === 'constraint' ? Math.max(memory.importance, 0.8) : memory.importance,
       actionable: memory.type === 'constraint',
     });
-    return 'stored';
+    return saved.stored ? 'stored' : 'rejected';
   } catch {
     return 'rejected';
   }

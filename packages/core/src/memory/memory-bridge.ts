@@ -26,6 +26,7 @@ import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import type { DatabaseSync } from 'node:sqlite';
 import { pushWarning } from '@cleocode/lafs';
+import { assertLiveProjectRoot } from '../paths.js';
 import { getLastHandoff } from '../sessions/handoff.js';
 import { resolveBridgeMode } from '../system/bridge-mode.js';
 import { autoRowExclusionClause } from './eligibility.js';
@@ -246,6 +247,7 @@ export async function writeMemoryBridge(
 
     const content = await generateMemoryBridgeContent(projectRoot, config);
 
+    assertLiveProjectRoot(projectRoot); // T15505: never recreate a disposed worktree
     if (!existsSync(cleoDir)) {
       mkdirSync(cleoDir, { recursive: true });
     }
@@ -390,6 +392,7 @@ export async function generateContextAwareContent(
     const finalContent =
       remainingChars > 200 ? combined + '\n' + standardContent.slice(0, remainingChars) : combined;
 
+    assertLiveProjectRoot(projectRoot); // T15505: never recreate a disposed worktree
     if (!existsSync(cleoDir)) {
       mkdirSync(cleoDir, { recursive: true });
     }

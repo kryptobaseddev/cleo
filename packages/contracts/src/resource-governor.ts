@@ -51,6 +51,7 @@ export type ResourceClass =
   | 'interactive-cli'
   | 'agent-session'
   | 'llm-call'
+  | 'light'
   | 'test-run'
   | 'scoped-build'
   | 'full-build'
@@ -65,6 +66,7 @@ export const RESOURCE_CLASSES: readonly ResourceClass[] = Object.freeze([
   'interactive-cli',
   'agent-session',
   'llm-call',
+  'light',
   'test-run',
   'scoped-build',
   'full-build',
@@ -159,19 +161,24 @@ export interface MemoryPressureReading {
   readonly topConsumers?: MemoryConsumers;
 }
 
-/** One process holding host memory (T13914). */
+/** One process (or aggregated multi-process app) holding host memory (T13914, T15243). */
 export interface MemoryConsumer {
-  /** Process id. */
+  /** Process id (largest instance when aggregated across multiple processes). */
   readonly pid: number;
   /** Command name, as the process table shows it. */
   readonly command: string;
   /**
    * Memory it holds in bytes: on macOS its footprint (`top` MEM: resident plus
    * compressed and swapped pages, which `ps` RSS leaves out), on Linux its RSS.
+   * Summed across all instances when aggregated.
    */
   readonly footprintBytes: number;
   /** The project it runs in (its working directory's), when known (T14206). */
   readonly project?: string;
+  /** Number of processes aggregated under this command, when more than one (T15243). */
+  readonly count?: number;
+  /** All process ids aggregated under this command, largest first, when more than one (T15243). */
+  readonly pids?: readonly number[];
 }
 
 /** The largest memory users at one moment (T13914). */
@@ -206,13 +213,13 @@ export interface ResourceDeferral {
 }
 
 /**
- * One process outside CLEO holding the memory behind an
- * {@link RESOURCE_EXTERNAL_PRESSURE_CODE} verdict.
+ * One process (or aggregated multi-process app) outside CLEO holding the memory
+ * behind an {@link RESOURCE_EXTERNAL_PRESSURE_CODE} verdict.
  *
  * @task T14282
  */
 export interface ExternalPressureProcess {
-  /** Process id. */
+  /** Process id (largest instance when aggregated across multiple processes). */
   readonly pid: number;
   /** Command name, as the process table shows it. */
   readonly command: string;
@@ -220,6 +227,10 @@ export interface ExternalPressureProcess {
   readonly rssBytes: number;
   /** The project it runs in, when known. */
   readonly project?: string;
+  /** Number of processes aggregated under this command, when more than one (T15243). */
+  readonly count?: number;
+  /** All process ids aggregated under this command, largest first, when more than one (T15243). */
+  readonly pids?: readonly number[];
 }
 
 /**

@@ -139,7 +139,7 @@ export interface ToolTree {
 export interface ToolTreeOptions {
   /** Keep only operations of this domain (and the CLI commands that dispatch to it). */
   domain?: string;
-  /** Keep only this top-level CLI command (and the operations it dispatches to). */
+  /** Select a CLI root with its operation links or a quoted path such as 'memory find' for just that subtree. Nested paths cannot be combined with domain or mcpOnly. */
   command?: string;
   /** Keep only MCP-exposed operations; drops the CLI tree. */
   mcpOnly?: boolean;
@@ -279,14 +279,20 @@ export class ToolTreeFilterError extends Error {
   readonly suggestion: string | undefined;
   /** Never retryable unchanged: the same filter fails the same way. */
   readonly retryable = false;
-  constructor(field: 'domain' | 'command', value: string, suggestion: string | undefined) {
+  constructor(
+    field: 'domain' | 'command',
+    value: string,
+    suggestion: string | undefined,
+    detail?: string,
+  ) {
     super(
-      'Unknown ' +
-        field +
-        " '" +
-        value +
-        "'" +
-        (suggestion ? "; did you mean '" + suggestion + "'?" : ''),
+      detail ??
+        'Unknown ' +
+          field +
+          " '" +
+          value +
+          "'" +
+          (suggestion ? "; did you mean '" + suggestion + "'?" : ''),
     );
     this.name = 'ToolTreeFilterError';
     this.field = field;
@@ -390,35 +396,83 @@ export async function buildToolTree(options: ToolTreeOptions = {}): Promise<Tool
     const domains: string[] = [...new Set(unique.map((o): string => o.op.domain))].sort();
     if (!domains.includes(options.domain)) throw unknownFilter('domain', options.domain, domains);
   }
-  if (options.command) {
+  const [root, ...path] = options.command?.trim().split(/\s+/) ?? [];
+  if (root !== undefined) {
     const names = COMMAND_MANIFEST.map((e) => e.name).sort();
-    if (!names.includes(options.command)) throw unknownFilter('command', options.command, names);
+    if (!root) {
+      throw new ToolTreeFilterError(
+        'command',
+        root,
+        undefined,
+        'Supply a command or omit --command.',
+      );
+    }
+    if (!names.includes(root)) throw unknownFilter('command', root, names);
+    if (path.length && (options.mcpOnly || options.domain)) {
+      throw new ToolTreeFilterError(
+        'command',
+        root,
+        root,
+        'Operation filters apply only to top-level commands. Use --command ' +
+          root +
+          ' or omit --domain and --mcp-only.',
+      );
+    }
   }
 
   let kept = unique;
   if (options.domain) kept = kept.filter((o) => o.op.domain === options.domain);
-  if (options.command) kept = kept.filter((o) => o.links.includes(options.command as string));
+  // Static dispatch links describe a whole root. Do not attribute a sibling's
+  // operations to a specific leaf, even when its name resembles an operation key.
+  if (root) kept = path.length ? [] : kept.filter((o) => o.links.includes(root));
   if (options.mcpOnly) kept = kept.filter((o) => o.exposed);
 
   const cli: ToolTreeCommand[] = [];
   if (!options.mcpOnly) {
     const entries = COMMAND_MANIFEST.filter((e) => {
-      if (options.command) return e.name === options.command;
+      if (root) return e.name === root;
       if (options.domain) return e.dispatches.some((k) => k.startsWith(options.domain + '.'));
       return true;
     })
       .slice()
       .sort((a, b) => a.name.localeCompare(b.name));
     for (const entry of entries) {
-      const def = await entry.load();
+      let def = await entry.load();
+      let selected = entry.name;
+      for (const segment of path) {
+        const children = await resolveValue(
+          def.subCommands as Resolvable<Record<string, Resolvable<CommandDef>>>,
+        );
+        const child =
+          children && Object.hasOwn(children, segment)
+            ? await resolveValue(children[segment])
+            : undefined;
+        if (!child) {
+          const near = unknownFilter(
+            'command',
+            segment,
+            Object.keys(children ?? {}).sort(),
+          ).suggestion;
+          const suggestion = near ? selected + ' ' + near : selected;
+          // The gateway uses suggestion as one unquoted shell argument.
+          throw new ToolTreeFilterError(
+            'command',
+            segment,
+            entry.name,
+            "Unknown command '" + selected + ' ' + segment + "'. Try '" + suggestion + "'.",
+          );
+        }
+        def = child;
+        selected += ' ' + segment;
+      }
       await walkCommand(
         def,
-        entry.name,
-        entry.description,
-        [...entry.dispatches].sort(),
+        selected,
+        path.length ? '' : entry.description,
+        path.length ? [] : [...entry.dispatches].sort(),
         detail,
         cli,
-        0,
+        path.length,
       );
     }
   }
@@ -454,6 +508,13 @@ export async function buildToolTree(options: ToolTreeOptions = {}): Promise<Tool
     operations: kept.map((o) => o.node),
     gaps,
     next: [
+      ...(path.length
+        ? [
+            'cleo ops --tree --command ' +
+              root +
+              ' --detail index   operation links are available at the root only',
+          ]
+        : []),
       'cleo schema <domain.operation> --include-examples   full parameter schema for one operation',
       'cleo <command> --help                               human help for one command',
       'cleo ops --tree --detail index                      one-line descriptions for every command and operation',

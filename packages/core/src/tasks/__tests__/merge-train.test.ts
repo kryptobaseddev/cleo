@@ -230,6 +230,44 @@ beforeEach(() => {
 });
 
 describe('dry run (AC1)', () => {
+  it('bounds overlapping reads and keeps retries and decisions on their sorted heads', async () => {
+    mainGreen();
+    for (const n of [14, 11, 13, 10, 12]) {
+      const head = sha((n + 1).toString(16));
+      pr(n, head);
+      github.addRun(n, head, [{ name: 'CI' }]);
+    }
+    const d = deps();
+    const check = d.reviewCheck;
+    let active = 0;
+    let peak = 0;
+    const finished: number[] = [];
+    d.reviewCheck = async (r, n, lines, opts) => {
+      peak = Math.max(peak, ++active);
+      await new Promise<void>((resolve) => setImmediate(resolve));
+      if (n === 10) await new Promise<void>((resolve) => setImmediate(resolve));
+      active--;
+      finished.push(n);
+      if (n === 11) throw new MergeTrainApiError('review unavailable');
+      return check(r, n, lines, opts);
+    };
+    const result = await runMergeTrain(root, {}, d);
+    expect(peak).toBe(3);
+    expect(finished.indexOf(11)).toBeLessThan(finished.indexOf(10));
+    expect(
+      result.decisions.map(({ prNumber, headSha, action }) => [prNumber, headSha, action]),
+    ).toEqual([
+      [10, sha('b'), 'merge'],
+      [11, sha('c'), 'retry'],
+      [12, sha('d'), 'merge'],
+      [13, sha('e'), 'merge'],
+      [14, sha('f'), 'merge'],
+    ]);
+    expect(result.decisions[1]?.reason).toContain('review unavailable');
+    expect(github.merges).toEqual([]);
+    expect(github.reruns).toEqual([]);
+  });
+
   it('prints merge or skip with a reason for each open PR, and changes nothing', async () => {
     mainGreen();
     pr(10, sha('b'));
@@ -251,6 +289,31 @@ describe('dry run (AC1)', () => {
 });
 
 describe('execute (AC2, rule 1)', () => {
+  it('stops before checking the next PR if the lock is lost during a merge', async () => {
+    mainGreen();
+    pr(11, sha('c'));
+    pr(10, sha('b'));
+    github.addRun(10, sha('b'), [{ name: 'CI' }]);
+    github.addRun(11, sha('c'), [{ name: 'CI' }]);
+    const d = deps();
+    const check = d.reviewCheck;
+    const checked: number[] = [];
+    d.reviewCheck = async (r, n, lines, opts) => {
+      checked.push(n);
+      return check(r, n, lines, opts);
+    };
+    const merge = github.merge.bind(github);
+    github.merge = async (n, head) => {
+      const merged = await merge(n, head);
+      writeFileSync(join(root, '.cleo', 'merge-train.lock'), 'someone-else');
+      return merged;
+    };
+    const result = await runMergeTrain(root, { execute: true }, d);
+    expect(result.stopped).toContain('lost the merge-train lock before PR #11');
+    expect(checked).toEqual([10]);
+    expect(github.merges).toEqual([{ pr: 10, head: sha('b') }]);
+  });
+
   it('merges only a PR green on its head and reviewed, pinned to that head', async () => {
     mainGreen();
     pr(10, sha('b'));

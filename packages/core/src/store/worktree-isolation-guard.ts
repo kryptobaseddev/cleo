@@ -25,10 +25,25 @@ import {
   describeWorktreeOwner,
   isGitLinkedCheckout,
   linkedWorktreeMainRoot,
+  projectRootGoneError,
+  retiredWorktreeRoot,
 } from '../project-scope.js';
 
 /** File name of the consolidated project store under `<root>/.cleo/`. */
 const PROJECT_STORE_FILENAME = 'cleo.db';
+
+/**
+ * Refuse a project store open under a disposed worktree (T15505, see
+ * {@link retiredWorktreeRoot}). Any other root is accepted, existing or not: the
+ * first open of a new project creates its directory. The caller checked that it is
+ * no linked checkout.
+ */
+function assertStoreRootIsLive(role: string, root: string, dbPath: string): void {
+  const retired = retiredWorktreeRoot(root);
+  if (retired === null) return;
+  // @sync-invariant none:local-only the store's root is gone, so no store is opened and no row is written
+  throw projectRootGoneError(retired, `open '${role}' DB at ${dbPath}`);
+}
 
 /**
  * Refuse to open a project-scope store file that lives inside a git worktree.
@@ -51,6 +66,8 @@ const PROJECT_STORE_FILENAME = 'cleo.db';
  * @param dbPath - Absolute path of the store file about to be opened.
  * @throws `CleoError('E_WT_DB_ISOLATION_VIOLATION')` when the store's project
  *   root is a linked git checkout and the kill-switch is not set.
+ * @throws `CleoError` `E_WT_STORE_ROOT_GONE` when that root is a disposed
+ *   worktree (T15505). The kill-switch does not apply.
  * @example
  * ```ts
  * assertStorePathIsNotWorktreeResident('project', '/wt/T1/.cleo/cleo.db'); // throws
@@ -61,7 +78,10 @@ export function assertStorePathIsNotWorktreeResident(role: string, dbPath: strin
   const cleoDir = dirname(dbPath);
   if (basename(cleoDir) !== '.cleo') return;
   const projectRoot = dirname(cleoDir);
-  if (!isGitLinkedCheckout(projectRoot)) return;
+  if (!isGitLinkedCheckout(projectRoot)) {
+    assertStoreRootIsLive(role, projectRoot, dbPath);
+    return;
+  }
   if (process.env['CLEO_ALLOW_WORKTREE_DB_CREATE'] === '1') {
     process.stderr.write(
       `[T9806 WT-DB-OVERRIDE] role=${role} path=${dbPath} reason=CLEO_ALLOW_WORKTREE_DB_CREATE=1\n`,

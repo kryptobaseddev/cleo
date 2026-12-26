@@ -9,6 +9,7 @@
  * @task T5241
  */
 
+import type { SearchBrainCompactParams } from '@cleocode/contracts';
 import { formatProjectManifest, readDeclaredProjectIdentity } from '@cleocode/paths';
 import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'fs';
 import { tmpdir } from 'os';
@@ -24,7 +25,14 @@ import {
 import { addGlobalObservation, getBrainAccessor } from '../../store/memory-accessor.js';
 import { createSession, updateSession } from '../../store/session-store.js';
 import { closeAllDatabases } from '../../store/sqlite.js';
-import { memoryObserve, memoryShow } from '../engine-compat.js';
+import {
+  memoryDecisionFind,
+  memoryDecisionStore,
+  memoryFetch,
+  memoryFind,
+  memoryObserve,
+  memoryShow,
+} from '../engine-compat.js';
 import { mentalModelQueue } from '../mental-model-queue.js';
 import {
   pipelineManifestAppend,
@@ -109,6 +117,152 @@ describe('Memory Engine Compat', () => {
     if (existsSync(testRoot)) {
       rmSync(testRoot, { recursive: true, force: true });
     }
+  });
+
+  describe('owner memory coverage (T15288)', () => {
+    const ownerId = 'O-owner';
+    const localId = 'O-local';
+    let home: string;
+    beforeEach(async () => {
+      home = join(testRoot, 'home');
+      mkdirSync(home);
+      vi.stubEnv('CLEO_HOME', home);
+      vi.stubEnv('CLEO_DIR', join(testRoot, '.cleo'));
+      vi.stubEnv('CLEO_ROOT', testRoot);
+      _resetDualScopeDbCache();
+      const lesson = {
+        type: 'lesson' as const,
+        title: 'Check mailbox binding',
+        narrative: 'Confirm the current provider session.',
+        sourceType: 'manual' as const,
+      };
+      await (await getBrainAccessor(testRoot)).addObservation({ ...lesson, id: localId });
+      await addGlobalObservation({
+        ...lesson,
+        id: ownerId,
+        contentHash: 'owner-lesson',
+        agent: 'fixture',
+        sourceConfidence: 'agent',
+        verified: false,
+        qualityScore: 0.8,
+        createdAt: '2026-12-01 00:00:00',
+      });
+      _resetDualScopeDbCache();
+      // A file at the owner home prevents opening that store without changing its contents.
+      const blocked = join(testRoot, 'unavailable');
+      writeFileSync(blocked, '');
+      vi.stubEnv('CLEO_HOME', blocked);
+      drainWarnings();
+    });
+    afterEach(() => {
+      _resetDualScopeDbCache();
+      drainWarnings();
+    });
+
+    it('distinguishes an unresolved owner ID from a project-only miss and recovers on retry', async () => {
+      const ids = [localId, ownerId, 'P-missing', 'D999'];
+      const partial = await memoryFetch({ ids }, testRoot);
+      expect(partial).toMatchObject({
+        success: true,
+        data: {
+          results: [{ id: localId }],
+          unavailableScopes: ['global'],
+          notFound: ['P-missing'],
+          unresolved: expect.arrayContaining([ownerId, 'D999']),
+        },
+      });
+      expect(JSON.stringify(partial)).not.toContain(testRoot);
+      expect(drainWarnings()).toContainEqual(
+        expect.objectContaining({ code: 'W_GLOBAL_BRAIN_UNAVAILABLE' }),
+      );
+      vi.stubEnv('CLEO_HOME', home);
+      _resetDualScopeDbCache();
+      const complete = await memoryFetch({ ids }, testRoot);
+      expect(complete).toMatchObject({
+        success: true,
+        data: {
+          results: [{ id: localId }, { id: ownerId, scope: 'global' }],
+          notFound: expect.arrayContaining(['D999', 'P-missing']),
+        },
+      });
+      expect(complete).not.toHaveProperty('data.unresolved');
+      expect(complete).not.toHaveProperty('data.unavailableScopes');
+    });
+
+    it('marks partial coverage even for a project hit and leaves project-only IDs conclusive', async () => {
+      expect(await memoryFetch({ ids: [localId] }, testRoot)).toMatchObject({
+        data: { results: [{ id: localId }], notFound: [], unavailableScopes: ['global'] },
+      });
+      const local = await memoryFetch({ ids: ['L-missing'] }, testRoot);
+      expect(local).toMatchObject({ data: { results: [], notFound: ['L-missing'] } });
+      expect(local).not.toHaveProperty('data.unavailableScopes');
+    });
+
+    it.each([
+      { query: 'mailbox', compact: true },
+      { query: 'mailbox', lessons: true },
+      { query: 'mailbox lessons' },
+    ])('preserves available hits and discloses the failed scope once for %o', async (args) => {
+      const found = await memoryFind(args, testRoot);
+      expect(found).toMatchObject({
+        success: true,
+        data: { results: [{ id: localId }], unavailableScopes: ['global'] },
+      });
+      expect(JSON.stringify(found)).not.toContain(testRoot);
+    });
+
+    it.each([
+      true,
+      false,
+    ])('answers a default partial question from the project and refuses a requested one, lessons=%s (T15659)', async (lessons) => {
+      const args = {
+        query: 'How do I verify the mailbox binding after rollout?',
+        lessons,
+        includePartial: true,
+      };
+      const fix = expect.stringContaining('cleo doctor repair-store --global --dry-run');
+      const found = await memoryFind({ ...args, allowIncomplete: true }, testRoot);
+      expect(found).toMatchObject({
+        success: true,
+        data: { results: [{ id: localId, partial: true }], unavailableScopes: ['global'], fix },
+      });
+      expect(await memoryFind(args, testRoot)).toMatchObject({
+        success: false,
+        error: { code: 'E_BRAIN_SEARCH', fix },
+      });
+      vi.stubEnv('CLEO_HOME', home);
+      _resetDualScopeDbCache();
+      const healthy = await memoryFind({ ...args, allowIncomplete: true }, testRoot);
+      expect(healthy).toMatchObject({ success: true });
+      expect(healthy).not.toHaveProperty('data.fix');
+    });
+
+    it('reports both unavailable stores on lesson search and keeps surviving owner lessons', async () => {
+      const { closeBrainDb } = await import('../../store/memory-sqlite.js');
+      closeBrainDb();
+      vi.stubEnv('CLEO_DIR', join(testRoot, 'unavailable'));
+      const read = () => memoryFind({ query: 'mailbox', lessons: true }, join(testRoot, 'nowhere'));
+      expect(await read()).toMatchObject({
+        data: { results: [], unavailableScopes: ['project', 'global'] },
+      });
+      vi.stubEnv('CLEO_HOME', home);
+      _resetDualScopeDbCache();
+      expect(await read()).toMatchObject({
+        data: { results: [{ id: ownerId, scope: 'global' }], unavailableScopes: ['project'] },
+      });
+    });
+
+    it('keeps a zero-hit search distinct from a conclusive miss', async () => {
+      const args = { query: 'absentterm', compact: true };
+      expect(await memoryFind(args, testRoot)).toMatchObject({
+        data: { results: [], unavailableScopes: ['global'] },
+      });
+      vi.stubEnv('CLEO_HOME', home);
+      _resetDualScopeDbCache();
+      const healthy = await memoryFind(args, testRoot);
+      expect(healthy).toMatchObject({ data: { results: [], total: 0 } });
+      expect(healthy).not.toHaveProperty('data.unavailableScopes');
+    });
   });
 
   describe('memoryShow', () => {
@@ -424,6 +578,9 @@ describe('capture bound context', () => {
       'CLAUDE_CODE_SESSION_ID',
       'CODEX_THREAD_ID',
       'GEMINI_SESSION_ID',
+      'KIMI_CODE_SESSION_ID',
+      'OPENCODE_SESSION_ID',
+      'ANTIGRAVITY_CONVERSATION_ID',
       'TMUX',
       'TMUX_PANE',
       'ZELLIJ_PANE_ID',
@@ -511,6 +668,303 @@ describe('capture bound context', () => {
     _resetDualScopeDbCache();
     return (await native(scope)).prepare('SELECT * FROM brain_observations WHERE id = ?').get(id);
   }
+
+  describe('decision observation recall (T15449)', () => {
+    const query = 'T4247 handover';
+    const typed = { query, tables: ['decisions'] };
+    const evidence = {
+      type: 'observation',
+      observationType: 'decision',
+      verified: false,
+    };
+
+    async function projectReaders() {
+      const { Cleo } = await import('../../cleo.js');
+      const { searchBrain } = await import('../../brain-tools/brain-search.js');
+      const { searchBrainCompact } = await import('../retrieval/search.js');
+      return [
+        (p: SearchBrainCompactParams) => searchBrainCompact(project, p),
+        (p: SearchBrainCompactParams) => Cleo.forProject(project).memory.find(p),
+        async (params: SearchBrainCompactParams) =>
+          (await searchBrain.invoke({ projectRoot: project, params })).result,
+      ];
+    }
+
+    it('T15461 reopens the same scoped evidence in the SDK, direct search and agent tool', async () => {
+      const { getSessionMemoryContext } = await import('../session-memory.js');
+      const owner = await capture({
+        type: 'decision',
+        scope: 'global',
+        text: 'T4247 handover owner only.',
+      });
+      const id = await capture({
+        type: 'decision',
+        title: 'T4247',
+        text: 'Keep the handover hold for review.',
+      });
+      await capture({ type: 'discovery', text: 'T4247 handover irrelevant discovery.' });
+      const db = await native('project');
+      db.prepare('UPDATE brain_observations SET peer_id = ?, created_at = ? WHERE id = ?').run(
+        'alpha',
+        '2026-12-01 12:34:56',
+        id,
+      );
+      expect(await reopen(id, 'project')).toMatchObject({ peer_id: 'alpha', verified: 0 });
+      const readers = await projectReaders();
+      const lookup: SearchBrainCompactParams = { query, tables: ['decisions'] };
+      const hit = { ...evidence, id, _next: { fetch: `cleo memory fetch ${id}` } };
+      for (const read of readers) {
+        await closeAllDatabases();
+        _resetDualScopeDbCache();
+        expect(await read(lookup)).toMatchObject({ results: [hit], total: 1, tokensEstimated: 50 });
+        expect(await read({ ...lookup, peerId: 'beta' })).toMatchObject({ results: [] });
+        expect(await read({ ...lookup, since: '2026-12-01T12:34:57Z' })).toMatchObject({
+          results: [],
+        });
+        expect(await read({ ...lookup, dateEnd: '2026-11-30' })).toMatchObject({ results: [] });
+        expect(
+          await read({
+            ...lookup,
+            tables: ['decisions', 'observations'],
+            peerId: 'alpha',
+            includeGlobal: false,
+          }),
+        ).toMatchObject({ results: [{ id }], total: 1 });
+      }
+      expect(
+        (await getSessionMemoryContext(project, { type: 'task', rootTaskId: 'T4247' }))
+          .recentDecisions,
+      ).toEqual([]);
+      const accessor = await getBrainAccessor(project);
+      await accessor.updateObservation(id, { invalidAt: new Date().toISOString(), verified: true });
+      for (const read of readers) {
+        expect(await read(lookup)).toMatchObject({ results: [] });
+        expect(
+          await read({ ...lookup, includeHistory: true, peerId: 'alpha', includeGlobal: false }),
+        ).toMatchObject({ results: [{ ...hit, verified: true }], total: 1 });
+      }
+      expect(await memoryFind(typed, project)).toMatchObject({
+        data: { results: [{ id: owner, scope: 'global' }] },
+      });
+    });
+
+    it('T15461 keeps a formal decision first and only counts each project observation once', async () => {
+      const { awaitBackgroundOps } = await import('../../store/background-ops.js');
+      const decision = 'Keep the release gate';
+      expect(
+        (
+          await memoryDecisionStore(
+            { decision, rationale: query, confirmationState: 'accepted' },
+            project,
+          )
+        ).success,
+      ).toBe(true);
+      const id = await capture({
+        type: 'decision',
+        title: query,
+        text: 'T4247 handover alternative still under review.',
+      });
+      (await native('project'))
+        .prepare('UPDATE brain_observations SET created_at = ? WHERE id = ?')
+        .run('2099-01-01 00:00:00', id);
+      await reopen(id, 'project');
+      const params: SearchBrainCompactParams = { query, tables: ['decisions'], limit: 1 };
+      const expected = {
+        results: [{ type: 'decision', title: decision }],
+        total: 1,
+        tokensEstimated: 50,
+      };
+      const both = {
+        results: [...expected.results, { ...evidence, id }],
+        total: 2,
+        tokensEstimated: 100,
+      };
+      for (const read of await projectReaders()) {
+        expect(await read(params)).toMatchObject(expected);
+        expect(await read({ ...params, limit: 2 })).toMatchObject(both);
+        expect(await read({ ...params, peerId: 'beta', includeGlobal: false })).toMatchObject({
+          results: [],
+        });
+      }
+      await awaitBackgroundOps();
+      const rows = (await native('project'))
+        .prepare(
+          'SELECT entry_ids, tokens_used FROM brain_retrieval_log WHERE query = ? ORDER BY id',
+        )
+        .all(query);
+      expect(rows).toHaveLength(6);
+      for (const row of rows) {
+        const ids = JSON.parse(String(row.entry_ids));
+        expect(ids).toEqual(
+          row.tokens_used === 50
+            ? [expect.stringMatching(/^D/)]
+            : [expect.stringMatching(/^D/), id],
+        );
+      }
+      expect((await memoryFind(typed, project)).data).toMatchObject(both);
+    });
+
+    it('T15461 honors strict peer scope even in chronological tool reads', async () => {
+      const { searchBrain } = await import('../../brain-tools/brain-search.js');
+      expect(
+        (await memoryDecisionStore({ decision: query, rationale: 'Shared peer' }, project)).success,
+      ).toBe(true);
+      const params: SearchBrainCompactParams = {
+        query,
+        tables: ['decisions'],
+        mode: 'recency',
+        peerId: 'beta',
+      };
+      expect((await searchBrain.invoke({ projectRoot: project, params })).result.total).toBe(1);
+      expect(
+        (
+          await searchBrain.invoke({
+            projectRoot: project,
+            params: { ...params, includeGlobal: false },
+          })
+        ).result.total,
+      ).toBe(0);
+    });
+
+    it('recovers a saved decision after reopen without turning it into an accepted decision', async () => {
+      const id = await capture({
+        title: 'T4247',
+        text: 'Preserve the handover hold until review.',
+        type: 'decision',
+      });
+      await capture({ text: 'T4247 handover unrelated discovery.', type: 'discovery' });
+      expect(await reopen(id, 'project')).toMatchObject({ type: 'decision', verified: 0 });
+      const hit = { id, ...evidence, _next: { fetch: `cleo memory fetch ${id}` } };
+      for (const compact of [false, true]) {
+        expect(await memoryFind({ ...typed, compact }, project)).toMatchObject({
+          success: true,
+          data: { results: [hit], total: 1 },
+        });
+      }
+      expect(await memoryDecisionFind({ query }, project)).toMatchObject({
+        success: true,
+        data: { decisions: [], decisionObservations: [hit], total: 1 },
+      });
+      expect(await memoryDecisionFind({ limit: 0 }, project)).toMatchObject({
+        data: { decisions: [], decisionObservations: [hit], total: 1 },
+      });
+      expect(await memoryFind({ ...typed, query: 'T42%7' }, project)).toMatchObject({
+        data: { results: [] },
+      });
+      expect(await memoryDecisionFind({ taskId: 'T4247' }, project)).toMatchObject({
+        data: { decisions: [], total: 0 },
+      });
+      expect(await memoryFind({ ...typed, dateEnd: '2001-01-01' }, project)).toMatchObject({
+        data: { results: [] },
+      });
+      expect(await reopen(id, 'project')).toMatchObject({ type: 'decision', verified: 0 });
+    });
+
+    it('filters existing records before limiting, preserves authority and respects retirement', async () => {
+      const accessor = await getBrainAccessor(project);
+      const id = 'O-legacy';
+      await accessor.addObservation({
+        id,
+        type: 'decision',
+        title: query,
+        narrative: 'Historical context',
+        sourceType: 'manual',
+        verified: true,
+      });
+      const decision = 'T4247 handover formal decision';
+      expect(
+        (await memoryDecisionStore({ decision, rationale: 'Recorded separately' }, project))
+          .success,
+      ).toBe(true);
+      expect(await memoryDecisionFind({ query, limit: 1 }, project)).toMatchObject({
+        data: { decisions: [{ decision }], total: 1 },
+      });
+      expect(await memoryDecisionFind({ query }, project)).toMatchObject({
+        data: {
+          decisions: [{ decision }],
+          decisionObservations: [{ ...evidence, id, verified: true }],
+          total: 2,
+        },
+      });
+      await accessor.updateObservation(id, { invalidAt: new Date().toISOString() });
+      expect(await memoryDecisionFind({ query }, project)).toMatchObject({ data: { total: 1 } });
+      expect(await memoryFind(typed, project)).toMatchObject({
+        data: { results: [{ type: 'decision' }] },
+      });
+      expect((await memoryFind({ ...typed, includeHistory: true }, project)).data).toMatchObject({
+        results: expect.arrayContaining([
+          expect.objectContaining({ id, ...evidence, verified: true }),
+        ]),
+      });
+    });
+
+    it.each([
+      'project',
+      'global',
+    ] as const)('preserves a %s owner decision ahead of newer exact-title evidence at limit one', async (scope) => {
+      const decision = 'Keep the release gate';
+      const stored = await memoryDecisionStore(
+        { scope, decision, rationale: query, confirmationState: 'accepted', decidedBy: 'owner' },
+        project,
+      );
+      expect(stored.success).toBe(true);
+      // An exact title would otherwise beat the body-only match. Two owner
+      // observations also fill the entire global pool before the final cut.
+      for (const [i, source] of (['project', 'global', 'global'] as const).entries()) {
+        const id = await capture({
+          scope: source,
+          type: 'decision',
+          title: query,
+          text: `Pending handover note ${i} for T4247.`,
+        });
+        (await native(source))
+          .prepare('UPDATE brain_observations SET created_at = ? WHERE id = ?')
+          .run('2099-01-01 00:00:00', id);
+      }
+      if (scope === 'project') {
+        expect(await memoryDecisionFind({ query, limit: 1 }, project)).toMatchObject({
+          data: { decisions: [{ decision }], total: 1 },
+        });
+      }
+      for (const compact of [false, true]) {
+        expect(await memoryFind({ ...typed, limit: 1, compact }, project)).toMatchObject({
+          data: { results: [{ type: 'decision', ...(scope === 'global' ? { scope } : {}) }] },
+        });
+      }
+      const all = await memoryFind({ ...typed, limit: 4 }, project);
+      expect(all).toMatchObject({
+        data: { results: [{ type: 'decision' }, evidence, evidence, evidence] },
+      });
+    });
+
+    it('includes owner evidence in both-brain search once, keeping project filters local', async () => {
+      const id = await capture({
+        text: 'T4247 handover owner rule.',
+        type: 'decision',
+        scope: 'global',
+      });
+      await capture({
+        text: 'T4247 handover owner discovery.',
+        type: 'discovery',
+        scope: 'global',
+      });
+      await reopen(id, 'global');
+      expect(await memoryDecisionFind({ query }, project)).toMatchObject({
+        data: { decisions: [], total: 0 },
+      });
+      expect(await memoryFind({ ...typed, compact: true, limit: 1 }, project)).toMatchObject({
+        data: { results: [{ id, ...evidence, scope: 'global' }], total: 1 },
+      });
+      expect(await memoryFind({ ...typed, dateStart: '2001-01-01' }, project)).toMatchObject({
+        data: { results: [] },
+      });
+      expect(
+        await memoryFind({ query, tables: ['decisions', 'observations'] }, project),
+      ).toMatchObject({
+        data: { total: 2 },
+      });
+    });
+  });
 
   it.each([
     'project',

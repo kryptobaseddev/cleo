@@ -14,8 +14,8 @@
  * @task T14998
  */
 
-import { execFileSync } from 'node:child_process';
 import type {
+  DataAccessor,
   ResumeMergeGap,
   ResumeMergeOrder,
   ResumeMergeQueue,
@@ -26,7 +26,125 @@ import type {
   ResumePr,
   ResumePrMigration,
 } from '@cleocode/contracts';
-import { boundedExecOptions } from '@cleocode/paths';
+import { z } from 'zod';
+import { runBoundedGit } from '../git/bounded-git.js';
+import { MERGE_TRAIN_PR_LIMIT, type TrainPr } from '../tasks/merge-train.js';
+
+const HISTORY_KEY = 'resume.github.last-listing.v1';
+const HISTORY_MAX_AGE_MS = 7 * 24 * 60 * 60 * 1000;
+// Dense dependency graphs can otherwise push all the heads off the first board.
+const WAIT_LIMIT = 8;
+const prNumber = z.int().positive();
+const ids = z.array(prNumber).max(MERGE_TRAIN_PR_LIMIT);
+const history = z
+  .strictObject({
+    historical: z.literal(true),
+    source: z.literal('github'),
+    observedAt: z.iso.datetime({ precision: 3 }),
+    prs: z
+      .array(
+        z.strictObject({
+          number: prNumber,
+          headSha: z.string().regex(/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/i),
+          waitsOn: ids.max(WAIT_LIMIT).nullable(),
+          held: z.literal(true).optional(),
+        }),
+      )
+      .max(MERGE_TRAIN_PR_LIMIT - 1),
+    order: z.strictObject({ migrations: ids, others: ids }).nullable(),
+  })
+  .refine(({ prs }) => new Set(prs.map((p) => p.number)).size === prs.length);
+
+/**
+ * Remember only complete fresh listings on reconciling reads. A cached listing
+ * never advances time, and a historical head never enters the actionable list.
+ *
+ * @param accessor - Project store carried in a portable backup.
+ * @param queue - Current GitHub result after the order calculation.
+ * @param observedAt - Start of the live read, or undefined on read-only boards.
+ * @returns A validated historical listing only on a source outage.
+ * @task T15395
+ */
+export async function resumeQueueHistory(
+  accessor: DataAccessor,
+  queue: ResumeMergeQueue,
+  observedAt?: string,
+): Promise<ResumeMergeQueue['lastSeen']> {
+  const read = () => accessor.getMetaValue<unknown>(HISTORY_KEY);
+  if (queue.listing === 'unavailable') {
+    const previous = await read();
+    if (previous === null) return;
+    const parsed = history.safeParse(previous);
+    if (!parsed.success)
+      // @sync-invariant none:input-shape reject malformed history before display
+      throw new Error('Invalid historical PR listing. Refresh with GitHub online.');
+    const age = Date.now() - Date.parse(parsed.data.observedAt);
+    if (age < 0 || age > HISTORY_MAX_AGE_MS)
+      // @sync-invariant none:local-only historical navigation expires independently of the live queue
+      throw new Error(
+        'Historical PR listing is too old or dated in the future. Refresh with GitHub online.',
+      );
+    return parsed.data;
+  }
+  if (!observedAt || queue.listing !== 'live' || queue.possiblyTruncated) return;
+  const order = queue.order;
+  // One PR can own slots in many folders. A partial ordering must never discard valid heads.
+  const migrations = new Set(order?.migrations.map((slot) => slot.pr));
+  const known =
+    order &&
+    migrations.size + order.others.length === queue.prs.length &&
+    !order.cycle.length &&
+    !order.missing.length &&
+    !queue.migrationsUnread &&
+    !queue.prs.some((pr) => pr.migrationsUnread);
+  let orderKnown = Boolean(known);
+  const snapshot = history.safeParse({
+    historical: true,
+    source: 'github',
+    observedAt,
+    prs: queue.prs.map(({ number, headSha, action, reason }) => {
+      const after = order?.others.find((step) => step.pr === number)?.after;
+      const slots = order?.migrations.filter((slot) => slot.pr === number) ?? [];
+      const waits = new Set(
+        after ?? slots.flatMap((slot) => (slot.waitsOn === null ? [] : [slot.waitsOn])),
+      );
+      const explicit = /^Merge-After: #(\d+) has not merged$/.exec(reason);
+      if (explicit && !waits.has(Number(explicit[1]))) {
+        // A body directive can impose a wait missing from the task graph.
+        orderKnown = false;
+        waits.add(Number(explicit[1]));
+      }
+      return {
+        number,
+        headSha,
+        waitsOn: known && (after || slots.length) && waits.size <= WAIT_LIMIT ? [...waits] : null,
+        ...(action === 'skip' || action === 'rerun' ? { held: true } : {}),
+      };
+    }),
+    order:
+      orderKnown && order && !order.migrations.some((m) => m.rechain)
+        ? {
+            migrations: [...migrations],
+            others: order.others.map((m) => m.pr),
+          }
+        : null,
+  });
+  if (!snapshot.success)
+    // @sync-invariant none:input-shape only a complete validated listing may replace the last read
+    throw new Error('Incomplete or invalid PR heads. Kept the previous listing.');
+  await accessor.transaction(async (tx) => {
+    const previous = history.safeParse(await read());
+    // A later concurrent read wins. A future clock on a restored device must never pin a stale list.
+    if (
+      previous.success &&
+      previous.data.observedAt > observedAt &&
+      Date.parse(previous.data.observedAt) <= Date.now()
+    )
+      return;
+    await tx.setMetaValue(HISTORY_KEY, snapshot.data);
+  });
+  return undefined;
+}
 
 /** One changed file of a PR, with GitHub's change type in lower case (`added`, `modified`, `deleted`, ...). */
 export interface PrFile {
@@ -249,70 +367,69 @@ export async function readPrMigrations(
   };
 }
 
+/** Read only a regular tracked file at an immutable PR head. Never follow
+ * symlinks, replacement refs or the working copy. A miss falls back to gh. */
+async function localMigrationFile(cwd: string, sha: string, path: string) {
+  const deadline = Date.now() + 500;
+  const read = async (args: string[]) => {
+    const r = await runBoundedGit(['--no-replace-objects', ...args], { cwd, deadline });
+    return r.code === 0 && !r.timedOut && !r.overflowed && !r.stderr ? r.stdout : null;
+  };
+  const entry = await read([
+    '--literal-pathspecs',
+    'ls-tree',
+    '--full-tree',
+    '-z',
+    sha,
+    '--',
+    path,
+  ]);
+  const match = /^100(?:644|755) blob ([0-9a-f]{40})\t/.exec(entry ?? '');
+  if (!match || entry !== match[0] + path + '\0') return null;
+  return read(['cat-file', 'blob', match[1]!]);
+}
+
 /**
  * {@link MigrationSource} over `gh`, run in `cwd`: one `gh pr list` for every
- * open PR's paths, then file reads only for the migrations found.
+ * open PR's paths, then file reads only for the migrations found. Same-repo
+ * heads can use the local object store. Branch tips always come from GitHub.
  *
  * @param cwd - A work tree of the repository.
+ * @param snapshot - Reuse the board's PR heads and files when supplied.
  * @returns The source.
  */
-export async function ghMigrationSource(cwd: string): Promise<MigrationSource> {
+export async function ghMigrationSource(
+  cwd: string,
+  snapshot?: readonly TrainPr[],
+): Promise<MigrationSource> {
   const { ghMergeTrainGitHub, MergeTrainApiError } = await import('../tasks/merge-train.js');
-  const { ghQueryTimeoutMs } = await import('../release/github-pr.js');
   const github = ghMergeTrainGitHub(cwd);
-  const gh = async (args: string[], dir: string): Promise<string> => {
-    try {
-      return execFileSync(
-        'gh',
-        args,
-        boundedExecOptions({
-          cwd: dir,
-          encoding: 'utf-8',
-          stdio: ['ignore', 'pipe', 'pipe'],
-          maxBuffer: 64 * 1024 * 1024,
-          timeout: ghQueryTimeoutMs(),
-        }),
-      );
-    } catch (err) {
-      const stderr = (err as { stderr?: unknown }).stderr;
-      const said = typeof stderr === 'string' && stderr.trim() !== '' ? stderr.trim() : String(err);
-      // @sync-invariant none:input-shape a failed gh read leaves the PRs' migrations unread; nothing is written
-      throw new MergeTrainApiError(`gh ${args.slice(0, 2).join(' ')}: ${said}`);
-    }
-  };
+  const heads = new Set(
+    snapshot
+      ?.filter((pr) => pr.headRef && /^[0-9a-f]{40}$/.test(pr.headSha))
+      .map((pr) => pr.headSha),
+  );
   return {
     async prFiles() {
-      const out = await gh(
-        ['pr', 'list', '--state', 'open', '--limit', '100', '--json', 'number,files'],
-        cwd,
-      );
-      const rows = JSON.parse(out) as Array<{
-        number?: unknown;
-        files?: Array<{ path?: unknown; changeType?: unknown }>;
-      }>;
+      const prs = snapshot ?? (await github.openPrs({ includeFiles: true }));
       return new Map(
-        rows.map((row): [number, PrFile[]] => [
-          Number(row.number),
-          (row.files ?? []).map((f) => ({
-            path: String(f.path ?? ''),
-            change: String(f.changeType ?? '').toLowerCase(),
-          })),
-        ]),
+        prs.map((pr): [number, PrFile[]] => {
+          if (!pr.files) {
+            // @sync-invariant none:local-only Missing GitHub paths cannot establish migration safety.
+            throw new MergeTrainApiError(`files unavailable for PR #${pr.number}`);
+          }
+          return [pr.number, pr.files];
+        }),
       );
     },
-    fileAt: (ref, path) => github.fileAt(ref, path),
-    async listDir(ref, dir) {
-      try {
-        const out = await gh(
-          ['api', `repos/{owner}/{repo}/contents/${dir}?ref=${ref}`, '--jq', '.[].name'],
-          cwd,
-        );
-        return out.split('\n').filter((name) => name !== '');
-      } catch (err) {
-        if (err instanceof MergeTrainApiError && /\b404\b|Not Found/.test(err.message)) return [];
-        throw err;
+    async fileAt(ref, path) {
+      if (heads.has(ref)) {
+        const local = await localMigrationFile(cwd, ref, path).catch(() => null);
+        if (local !== null) return local;
       }
+      return github.fileAt(ref, path);
     },
+    listDir: github.listDir,
   };
 }
 

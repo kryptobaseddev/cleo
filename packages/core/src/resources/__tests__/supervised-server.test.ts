@@ -224,6 +224,9 @@ describe('physical footprint (T15059)', () => {
     expect(parseProcStatusBytes('Name:\tnode\nVmRSS:\t  1000 kB\nVmSwap:\t60000000 kB\n')).toBe(
       (1000 + 60_000_000) * 1024,
     );
+    expect(parseProcStatusBytes('VmRSS: 1000 kB\nVmSwap: 0 kB')).toBe(1000 * 1024);
+    expect(parseProcStatusBytes('VmRSS: 1000 kB')).toBeNull();
+    expect(parseProcStatusBytes('VmRSS: 1000 kB', false)).toBe(1000 * 1024);
     expect(parseProcStatusBytes('Name:\tzombie\n')).toBeNull();
   });
 
@@ -296,19 +299,28 @@ describe('superviseServer (T15059)', () => {
     const id = await register({ taskId: 'T7' });
     const other = await register({ taskId: 'T8' });
     const stop = new AbortController();
+    let serverPid = 0;
+    let goneProbes = 0;
     const running = superviseServer(root, id, {
       stop: stop.signal,
-      deps: { ...quiet, sample: () => 1 },
+      deps: {
+        ...quiet,
+        sample: (pid) => {
+          serverPid = pid;
+          return 1;
+        },
+        // Keep a descendant visible for one probe after the real group disappears.
+        groupAlive: (pgid) => {
+          if (groupAlive(pgid)) return true;
+          goneProbes++;
+          return goneProbes === 1;
+        },
+      },
     });
-    let serverPid = 0;
-    expect(
-      await until(() => {
-        void listBackgroundJobs(root).then((jobs) => {
-          serverPid = jobs.find((j) => j.id === id)?.server?.serverPid ?? 0;
-        });
-        return serverPid > 0;
-      }),
-    ).toBe(true);
+    // Sampling starts after registration. The server prints only after installing its handler.
+    expect(await until(() => serverPid > 1 && ready())).toBe(true);
+    const job = (await listBackgroundJobs(root)).find((j) => j.id === id);
+    expect(job?.server?.serverPid).toBe(serverPid);
 
     const signalled: number[] = [];
     const stopped = await stopSupervisedServers(root, 'T7', {
@@ -323,7 +335,8 @@ describe('superviseServer (T15059)', () => {
     });
     expect(stopped).toEqual([id]);
     expect(signalled).toEqual([process.pid]);
-    expect((await running).reason).toBe('dispatch-ended');
+    expect(await running).toMatchObject({ reason: 'dispatch-ended', killed: true });
+    expect(goneProbes).toBeGreaterThanOrEqual(2);
     expect(groupAlive(serverPid)).toBe(false);
     expect((await listBackgroundJobs(root)).map((j) => j.id)).toEqual([other]);
   });

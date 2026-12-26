@@ -18,6 +18,7 @@
  * @task T12981
  */
 
+import { execFileSync } from 'node:child_process';
 import { EventEmitter } from 'node:events';
 import {
   chmodSync,
@@ -34,6 +35,7 @@ import type { AdmissionResult, MemoryPressureReading, ResourceClass } from '@cle
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { GovernedRunInTestRunnerError } from '../../tasks/tool-runner-guard.js';
 import {
+  type AdmissionGrant,
   type AdmissionOutcome,
   type AdmissionRequest,
   type AdmitOptions,
@@ -45,10 +47,12 @@ import {
 import type { ResourceSample } from '../backend.js';
 import { _resetGovernorStateForTest, governorSlotDir, ResourceGovernor } from '../governor.js';
 import { MEASURED_MIN_RUNS, readCountedPeak, readMeasuredPeak } from '../hook-footprint.js';
+import * as footprint from '../process-footprint.js';
 import { listRunJobs, type RunJob, runAdmissionEntries, writeRunJob } from '../run-admission.js';
 import {
   type GovernedChild,
   governedStdio,
+  LIGHT_CEILING_KILL_GRACE_MS,
   type RunGovernedDeps,
   runGoverned,
 } from '../run-governed.js';
@@ -59,6 +63,15 @@ import {
   writeHolderRecord,
 } from '../slot-holder.js';
 import { _resetToolGroupsForTest, activeToolGroups } from '../tool-groups.js';
+
+vi.mock('node:child_process', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('node:child_process')>();
+  return { ...actual, execFileSync: vi.fn(actual.execFileSync) };
+});
+vi.mock('node:fs', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('node:fs')>();
+  return { ...actual, readFileSync: vi.fn(actual.readFileSync) };
+});
 
 type Level = 'ok' | 'hold' | 'backoff';
 
@@ -134,6 +147,8 @@ function harness(opts: {
   ledgerNested?: boolean;
   /** The child's tree usage (T13563). @defaultValue unmeasured */
   treeUsage?: RunGovernedDeps['treeUsage'];
+  treeFootprint?: RunGovernedDeps['treeFootprint'];
+  observeRss?: AdmissionGrant['observeRss'];
 }): Harness {
   const clock = { t: 1_000_000 };
   let calls = 0;
@@ -226,6 +241,7 @@ function harness(opts: {
             ungoverned: null,
             waitedMs: clock.t - t0,
             footprintBytes: nested ? 0 : 1,
+            observeRss: opts.observeRss,
             release: async () => {
               h.released++;
             },
@@ -304,6 +320,7 @@ function harness(opts: {
     groupOf: opts.groupOf ?? (() => null),
     ancestorsOf: opts.ancestorsOf ?? (() => []),
     treeUsage: opts.treeUsage ?? (() => null),
+    treeFootprint: opts.treeFootprint ?? (() => null),
     chargesDir: join(dir, 'hooks'),
   };
   return h;
@@ -355,6 +372,7 @@ describe('a hooked run records its measured peak (T13921)', () => {
     const commands = ['git push', ...(hookSeen ? ['/bin/sh .git/hooks/pre-push'] : [])];
     const h = harness({
       treeUsage: () => ({ cpuMs: 1, rssBytes: rssMb * MIB, processes: 2, commands }),
+      treeFootprint: () => rssMb * MIB,
       onSleep: (n, hh) => {
         if (n === ticks) hh.exit(code);
       },
@@ -382,6 +400,7 @@ describe('a hooked run records its measured peak (T13921)', () => {
       const h = harness({
         // No process in the tree is named after the key.
         treeUsage: () => ({ cpuMs: 1, rssBytes: 800 * MIB, processes: 2, commands: ['node tsc'] }),
+        treeFootprint: () => 800 * MIB,
         onSleep: (n, hh) => {
           if (n === 4) hh.exit(0);
         },
@@ -393,25 +412,83 @@ describe('a hooked run records its measured peak (T13921)', () => {
 });
 
 describe("the ledger charge follows the run's measured tree (T14116)", () => {
-  it('every tree measurement of an admitted run reaches the ledger grant', async () => {
-    const MIB = 1024 ** 2;
-    const seen: number[] = [];
+  const GIB = 1024 ** 3;
+
+  it('does not sample a frozen build or shrink when it resumes after a full window', async () => {
+    writeRunJob(olderJob(), join(dir, 'jobs'));
+    const sample = vi.fn(async () => sampleOf('ok'));
+    const treeFootprint = vi.fn(() => 0.5 * GIB);
     const h = harness({
-      treeUsage: () => ({ cpuMs: 1, rssBytes: 170 * MIB, processes: 2, commands: ['git push'] }),
-      onSleep: (n, hh) => n === 4 && hh.exit(0),
+      levels: ['ok', 'backoff', 'ok'],
+      treeFootprint,
+      onSleep: (n, hh) => {
+        if (n === 2) hh.clock.t += 180_000;
+        if (n === 4) hh.exit(0);
+      },
     });
-    const admitted = h.deps.admit;
     h.deps = {
       ...h.deps,
-      admit: async (req, o) => {
-        const out = await admitted?.(req, o);
-        if (out === undefined || !out.admitted) throw new Error('expected a grant');
-        return { admitted: true, grant: { ...out.grant, observeRss: (b: number) => seen.push(b) } };
-      },
+      admit: (req, opts) =>
+        admit(req, { ...opts, dir: join(dir, 'ledger'), capacityBytes: 24 * GIB, sample, env: {} }),
     };
+    const result = await runGoverned(
+      base(h, { ...BUILD, hookKey: 'cmd:build', footprintBytes: 24 * GIB }),
+    );
+    expect(result).toMatchObject({ kind: 'exited', pauses: 1, pausedMs: 185_000 });
+    expect(treeFootprint).toHaveBeenCalledTimes(2); // At 5 s and 10 s of running time.
+    expect(sample).toHaveBeenCalledTimes(1); // The real ledger admitted but never recharged.
+  });
+
+  it('charges the larger of RSS and physical footprint, including compressed pages', async () => {
+    const MIB = 1024 ** 2;
+    const observeRss = vi.fn();
+    const h = harness({
+      treeUsage: () => ({ cpuMs: 1, rssBytes: 170 * MIB, processes: 2, commands: ['git push'] }),
+      observeRss,
+      treeFootprint: vi
+        .fn((): number | null => null)
+        .mockReturnValueOnce(400 * MIB)
+        .mockReturnValueOnce(100 * MIB),
+      onSleep: (n, hh) => n === 4 && hh.exit(0),
+    });
     await runGoverned(base(h, { ...BUILD, hookKey: 'pre-push:k' }));
-    expect(seen.length).toBeGreaterThanOrEqual(2);
-    expect(new Set(seen)).toEqual(new Set([170 * MIB]));
+    expect(observeRss.mock.calls).toEqual([
+      [400 * MIB, 5000],
+      [170 * MIB, 10_000],
+      [170 * MIB, undefined], // Timed-out footprint: RSS can only raise.
+    ]);
+  });
+
+  it.each([
+    'linux',
+    'darwin',
+  ])('requires a full footprint for non-light runs on %s', async (platform) => {
+    const host = process.platform;
+    const probe = vi
+      .spyOn(footprint, 'processTreeFootprint')
+      .mockReturnValueOnce(footprint.parseProcStatusBytes('VmRSS: 1024 kB\nVmSwap: 1024 kB'))
+      .mockReturnValue(null);
+    const observeRss = vi.fn();
+    const h = harness({
+      treeUsage: () => ({ cpuMs: 1, rssBytes: 1024 ** 2, processes: 1 }),
+      observeRss,
+      onSleep: (n, hh) => n === 4 && hh.exit(0),
+    });
+    const { treeFootprint: _fake, ...deps } = h.deps;
+    try {
+      Object.defineProperty(process, 'platform', { value: platform });
+      await runGoverned(base(h, { ...BUILD, hookKey: 'cmd:build', deps }));
+      expect(probe).toHaveBeenCalledWith(h.child.pid, platform, 'admission');
+      expect(observeRss.mock.calls).toEqual([
+        [2 * 1024 ** 2, 5000],
+        [1024 ** 2, undefined],
+        [1024 ** 2, undefined],
+      ]);
+      expect(readMeasuredPeak('cmd:build', join(dir, 'hooks'))).toBeNull();
+    } finally {
+      Object.defineProperty(process, 'platform', { value: host });
+      probe.mockRestore();
+    }
   });
 });
 
@@ -878,6 +955,8 @@ describe('T13889 queue deadlines', () => {
     'signal',
     'deadline',
   ] as const)('retires its real ledger waiter before returning after %s (T14498)', async (stop) => {
+    // Keep real ledger I/O, but expire the queue only after the waiter has unlocked it.
+    vi.useFakeTimers({ toFake: ['Date', 'setTimeout', 'clearTimeout'] });
     const ledgerDir = join(dir, 'admission');
     const ledgerOpts = {
       dir: ledgerDir,
@@ -892,18 +971,21 @@ describe('T13889 queue deadlines', () => {
     );
     if (!holder.admitted) throw new Error('expected holder');
     const h = harness({});
-    const running = runGoverned({
-      ...base(h, { wait: true, timeoutMs: 500 }),
-      deps: {
-        ...h.deps,
-        now: Date.now,
-        admit: (req, opts) => admit(req, { ...opts, ...ledgerOpts }),
-      },
-    });
     try {
-      await vi.waitFor(() => expect(readLedger(ledgerDir)).toHaveLength(2), { interval: 5 });
-      if (stop === 'signal') h.forward('SIGTERM');
-      expect((await running).kind).toBe(stop === 'signal' ? 'interrupted' : 'deferred');
+      const result = await runGoverned({
+        ...base(h, { wait: true, timeoutMs: 500 }),
+        deps: {
+          ...h.deps,
+          now: Date.now,
+          admit: (req, opts) => admit(req, { ...opts, ...ledgerOpts }),
+          sleep: async () => {
+            expect(readLedger(ledgerDir)).toHaveLength(2);
+            if (stop === 'signal') h.forward('SIGTERM');
+            else vi.advanceTimersByTime(500);
+          },
+        },
+      });
+      expect(result.kind).toBe(stop === 'signal' ? 'interrupted' : 'deferred');
       expect(readLedger(ledgerDir).map((entry) => entry.label)).toEqual(['holder']);
       expect(existsSync(join(ledgerDir, 'ledger.json.lock'))).toBe(false);
       expect(h.spawned).toEqual([]);
@@ -1497,6 +1579,15 @@ describe('runGoverned', () => {
     expect(h.released).toBe(1);
     expect(readdirSync(join(dir, 'jobs'))).toEqual([]);
   });
+
+  it('a spawn failure on bounded --class light releases the grant without ceilingExceeded', async () => {
+    const h = harness({ spawnThrows: true });
+    const r = await runGoverned(base(h, { cls: 'light', argv: ['stylua', '--check', '.'] }));
+    expect(r).toMatchObject({ kind: 'exited', exitCode: null, spawnError: 'ENOENT: no such file' });
+    if (r.kind === 'exited') expect(r.ceilingExceeded).toBeUndefined();
+    expect(h.released).toBe(1);
+    expect(readdirSync(join(dir, 'jobs'))).toEqual([]);
+  });
 });
 
 describe('inside a test runner nothing starts without an injected spawn (T13236)', () => {
@@ -2069,5 +2160,166 @@ describe("cleo run's child lifecycle (T14080, T13002, T12994)", () => {
     expect(h.spawned[0]?.detached).toBe(false);
     expect(h.clock.t - 1_000_000).toBeLessThan(600_000);
     expect(h.acquires).toBe(1);
+  });
+
+  it('T15243 AC1: cleo run --wait under memory pressure immediately emits queue position (position N of M) and aggregated holders', async () => {
+    const notices: string[] = [];
+    const h = harness({ onSample: (n, hh) => n >= 2 && hh.exit(0) });
+    const reading: MemoryPressureReading = {
+      score: 40,
+      fullStall: 0,
+      refuseAbove: 25,
+      resumeAtOrBelow: 15,
+      latched: false,
+      memAvailableBytes: 4 * 1024 ** 3,
+      summary: 'kernel level warning',
+      refusalReason: 'memory pressure 40 is above 25',
+      topConsumers: {
+        sampledAtMs: h.clock.t,
+        processes: [
+          {
+            pid: 83406,
+            command: 'RobloxStudio',
+            footprintBytes: Math.round(9.4 * 1024 ** 3),
+            count: 3,
+            pids: [83406, 91990, 87392],
+          },
+        ],
+      },
+    };
+    h.deps = {
+      ...h.deps,
+      admit: async (_req, opts) => {
+        opts.memoryPressure?.waiting(reading, 0, 1_800_000, { position: 2, total: 5 });
+        return {
+          admitted: true,
+          grant: {
+            id: 'g-1',
+            token: 't',
+            nested: false,
+            ungoverned: null,
+            waitedMs: 2_000,
+            footprintBytes: 6 * 1024 ** 3,
+            release: async () => {},
+          },
+        };
+      },
+    };
+    const r = await runGoverned(
+      base(h, {
+        cls: 'test-run',
+        wait: true,
+        notice: (line) => notices.push(line),
+      }),
+    );
+    expect(r).toMatchObject({ kind: 'exited', exitCode: 0 });
+    expect(notices[0]).toContain('position 2 of 5');
+    expect(notices[0]).toContain('RobloxStudio × 3: 9.4 GiB (pids 83406, 91990, 87392)');
+  });
+
+  it.each([
+    ['linux', 'missing VmSwap'],
+    ['linux', 'vanished child'],
+    ['darwin', 'vanished child'],
+  ])('enforces the light ceiling on %s despite %s and keeps admission strict', async (platform, gap) => {
+    const GIB = 1024 ** 3;
+    const host = process.platform;
+    const observeRss = vi.fn();
+    const h = harness({
+      observeRss,
+      treeUsage: () => ({ cpuMs: 1, rssBytes: GIB, processes: 1 }),
+      onSleep: (n, hh) => n === 2 && hh.exit(0),
+    });
+    const { treeFootprint: _fake, ...deps } = h.deps;
+    const fs = await vi.importActual<typeof import('node:fs')>('node:fs');
+    const swapless = gap === 'missing VmSwap';
+    vi.mocked(execFileSync).mockImplementation((file) =>
+      file === 'ps'
+        ? `500 1\n501 500\n${swapless ? '' : '502 500\n'}`
+        : `node [500]: Footprint: ${GIB} B\nnode [501]: Footprint: ${GIB} B`,
+    );
+    vi.mocked(readFileSync).mockImplementation((path, options) => {
+      if (path === '/proc/502/status') throw new Error('process exited');
+      if (path === '/proc/500/status' || path === '/proc/501/status') {
+        return `VmRSS: ${GIB / 1024} kB\n${swapless ? '' : 'VmSwap: 0 kB'}`;
+      }
+      return fs.readFileSync(path, options);
+    });
+    try {
+      Object.defineProperty(process, 'platform', { value: platform });
+      const result = await runGoverned(base(h, { cls: 'light', deps }));
+      expect(h.signals).toContainEqual([500, 'SIGTERM']);
+      expect(result).toMatchObject({
+        ceilingExceeded: { observedBytes: 2 * GIB, ceilingBytes: 1.5 * GIB },
+      });
+      expect(observeRss.mock.calls).toEqual([[GIB, undefined]]);
+    } finally {
+      Object.defineProperty(process, 'platform', { value: host });
+      vi.mocked(readFileSync).mockReset();
+      vi.mocked(execFileSync).mockReset();
+    }
+  });
+
+  it('T15243 AC4: bounded --class light tree phys_footprint watchdog sends SIGTERM then SIGKILL on excess, and ignores null/within-ceiling', async () => {
+    const GIB = 1024 ** 3;
+    const notices: string[] = [];
+    const seenReqs: AdmissionRequest[] = [];
+    let tick = 0;
+    const h = harness({
+      onSample: (n, hh) => {
+        // Exit only after SIGKILL arrives.
+        if (h.signals.some(([, s]) => s === 'SIGKILL')) hh.exit(null, 'SIGKILL');
+        else if (n > 20) hh.exit(0);
+      },
+    });
+    h.deps = {
+      ...h.deps,
+      admit: async (req) => {
+        seenReqs.push(req);
+        return {
+          admitted: true,
+          grant: {
+            id: 'light-1',
+            token: 't',
+            nested: false,
+            ungoverned: null,
+            waitedMs: 0,
+            footprintBytes: req.footprintBytes,
+            release: async () => {},
+          },
+        };
+      },
+      treeFootprint: (_pid, _platform, purpose) => {
+        if (purpose === 'admission') return null;
+        tick++;
+        if (tick === 1) return null; // unknown: never kills
+        if (tick === 2) return Math.round(1.2 * GIB); // under 1.5 GiB ceiling
+        return Math.round(1.7 * GIB); // over 1.5 GiB ceiling -> SIGTERM then SIGKILL
+      },
+    };
+    const r = await runGoverned(
+      base(h, {
+        cls: 'light',
+        argv: ['pnpm', 'exec', 'vitest', 'run', 'a.test.ts'],
+        pollMs: LIGHT_CEILING_KILL_GRACE_MS,
+        notice: (line) => notices.push(line),
+      }),
+    );
+    expect(seenReqs[0]?.boundedLight).toBe(true);
+    expect(seenReqs[0]?.neverPause).toBeUndefined();
+    expect(h.signals).toEqual([
+      [500, 'SIGCONT'],
+      [500, 'SIGTERM'],
+      [500, 'SIGKILL'],
+    ]);
+    expect(notices.some((n) => n.includes('memory ceiling exceeded'))).toBe(true);
+    expect(r).toMatchObject({
+      kind: 'exited',
+      signal: 'SIGKILL',
+      ceilingExceeded: {
+        observedBytes: Math.round(1.7 * GIB),
+        ceilingBytes: 1536 * 1024 ** 2,
+      },
+    });
   });
 });

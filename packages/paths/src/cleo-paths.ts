@@ -14,7 +14,7 @@ import { createHash } from 'node:crypto';
 import { existsSync, readFileSync, realpathSync, statSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import { homedir } from 'node:os';
-import { dirname, join, resolve } from 'node:path';
+import { basename, dirname, join, resolve } from 'node:path';
 // T11280: node:sqlite is loaded LAZILY (via createRequire below) rather than as
 // an eager top-level value import. @cleocode/paths is imported transitively by
 // core's sqlite.ts; an eager `node:sqlite` import here pulls the native binding
@@ -22,6 +22,7 @@ import { dirname, join, resolve } from 'node:path';
 // sqlite-lazy-init.test.ts (T1331). Only resolveCanonicalCleoDir's nexus-registry
 // lookup actually opens a database.
 import type { DatabaseSync as DatabaseSyncType } from 'node:sqlite';
+import envPaths from 'env-paths';
 import { boundedExecOptions } from './exec-path.js';
 import {
   createPlatformPathsResolver,
@@ -31,6 +32,9 @@ import {
 import { readPortableProjectId, type TrackedIdentityFile } from './portable-project-id.js';
 
 const TEMPLATES_SUBDIR = 'templates';
+
+/** Machine-local background job registry, relative to the project root. */
+export const BACKGROUND_JOBS_FILE = join('.cleo', 'background-jobs.json');
 
 /**
  * Returns the `node:sqlite` `DatabaseSync` constructor, loaded on first use.
@@ -79,6 +83,186 @@ export function getCleoHome(): string {
 }
 
 /**
+ * Strict upper bound (in UTF-8 bytes) on every warm socket path derived by
+ * {@link getWarmSocketPath} (T15741).
+ *
+ * @public
+ */
+export const WARM_SOCKET_MAX_BYTES = 64;
+
+/**
+ * Optional platform/environment overrides for {@link getWarmSocketPath}.
+ *
+ * @public
+ */
+export interface WarmSocketPathOptions {
+  /** Target OS platform (`process.platform` by default). */
+  readonly platform?: NodeJS.Platform;
+  /** Override for `XDG_RUNTIME_DIR` (`process.env.XDG_RUNTIME_DIR` by default). */
+  readonly xdgRuntimeDir?: string;
+  /** Override for POSIX user id (`process.getuid?.()` by default). */
+  readonly uid?: number;
+}
+
+/**
+ * Derive the warm CLI daemon's socket path under a hash-shortened runtime
+ * directory, guaranteed to stay strictly under {@link WARM_SOCKET_MAX_BYTES}
+ * (64 UTF-8 bytes) on every platform regardless of `CLEO_HOME` length (T15741).
+ *
+ * macOS caps Unix domain socket `sun_path` at 104 bytes (`UNIX_PATH_MAX`), so
+ * placing `warm.sock` under `<CLEO_HOME>/run/` fails whenever `CLEO_HOME` is
+ * long (such as macOS's `~/Library/Application Support/cleo` or test sandboxes).
+ *
+ * Derivation (mirrored verbatim in `crates/cleo-warm-client/src/main.rs`):
+ * - `hash12`: first 12 lowercase hex chars of `SHA-256(cleoHome)` after
+ *   trimming trailing `/` and `\` (preserving root `/`).
+ * - Windows: `\\.\pipe\cleo-w-<hash12>` (28 bytes).
+ * - Unix with absolute `XDG_RUNTIME_DIR` where `<xdg>/cleo-w-<hash12>/warm.sock`
+ *   is under 64 UTF-8 bytes: uses that path.
+ * - Unix fallback: `/tmp/cleo-w-<uid>-<hash12>/warm.sock` (omitting `<uid>-`
+ *   if it would reach 64 bytes).
+ *
+ * @param cleoHome - CLEO home directory. @defaultValue getCleoHome()
+ * @param opts - Optional platform/env overrides for cross-platform tests.
+ * @returns Platform-safe socket path strictly shorter than 64 UTF-8 bytes.
+ * @public
+ * @task T15741
+ */
+export function getWarmSocketPath(
+  cleoHome: string = getCleoHome(),
+  opts: WarmSocketPathOptions = {},
+): string {
+  const platform = opts.platform ?? process.platform;
+  const trimmed = cleoHome.length > 1 ? cleoHome.replace(/[\\/]+$/, '') : cleoHome;
+  const normalized = trimmed.length > 0 ? trimmed : cleoHome;
+  const hash12 = createHash('sha256').update(normalized, 'utf8').digest('hex').slice(0, 12);
+  if (platform === 'win32') {
+    return `\\\\.\\pipe\\cleo-w-${hash12}`;
+  }
+  const rawXdg = opts.xdgRuntimeDir ?? process.env['XDG_RUNTIME_DIR'];
+  if (rawXdg?.startsWith('/')) {
+    const xdg = rawXdg.length > 1 ? rawXdg.replace(/\/+$/, '') : rawXdg;
+    const candidate = `${xdg}/cleo-w-${hash12}/warm.sock`;
+    if (Buffer.byteLength(candidate, 'utf8') < WARM_SOCKET_MAX_BYTES) {
+      return candidate;
+    }
+  }
+  const uid = opts.uid ?? (typeof process.getuid === 'function' ? process.getuid() : undefined);
+  if (uid !== undefined && Number.isInteger(uid) && uid >= 0) {
+    const candidate = `/tmp/cleo-w-${uid}-${hash12}/warm.sock`;
+    if (Buffer.byteLength(candidate, 'utf8') < WARM_SOCKET_MAX_BYTES) {
+      return candidate;
+    }
+  }
+  return `/tmp/cleo-w-${hash12}/warm.sock`;
+}
+
+/**
+ * Derive a 12-character lowercase hex key identifying a warm socket path
+ * (first 12 hex chars of `SHA-256(socketPath)`).
+ *
+ * Used to key per-socket `warm-<key>.token`, `warm-<key>.lock`, and
+ * `warm-<key>.json` files under `<CLEO_HOME>/run/` so daemons bound to
+ * different sockets (e.g. differing `XDG_RUNTIME_DIR` values or a legacy
+ * `<CLEO_HOME>/run/warm.sock` daemon idling out after upgrade) never
+ * overwrite or remove each other's token, lock, or state files (T15741).
+ *
+ * Mirrored verbatim in `crates/cleo-warm-client/src/main.rs`.
+ *
+ * @param socketPath - Resolved warm socket path from {@link getWarmSocketPath}.
+ * @returns 12-character lowercase hex digest.
+ * @public
+ * @task T15741
+ */
+export function getWarmSocketKey(socketPath: string): string {
+  return createHash('sha256').update(socketPath, 'utf8').digest('hex').slice(0, 12);
+}
+
+/**
+ * Get the canonical absolute path to CLEO's global `config.json`.
+ *
+ * Lives in the OS config directory (`getCleoPlatformPaths().config`),
+ * overridden by `CLEO_CONFIG_HOME`:
+ *   - Linux:   `$XDG_CONFIG_HOME/cleo/config.json` (`~/.config/cleo/config.json`)
+ *   - macOS:   `~/Library/Preferences/cleo/config.json`
+ *   - Windows: `%APPDATA%\cleo\Config\config.json`
+ *
+ * Single source of truth for every global config reader and writer
+ * (`cleo config --global`, `cleo setup`, first-run detection, LLM config,
+ * logger, sentient daemon, curator, global scaffold, daemon service installer).
+ *
+ * @returns Absolute path to the canonical global `config.json`. Not created.
+ *
+ * @public
+ * @task T15338
+ */
+export function getGlobalConfigPath(): string {
+  return join(cleoResolver.getPlatformPaths().config, 'config.json');
+}
+
+/**
+ * Return whether two config file paths resolve to the same physical file
+ * (identical canonical path, identical canonical parent + basename, or same
+ * `(dev, ino)` on disk).
+ *
+ * @internal
+ */
+function isSameGlobalConfigFile(a: string, b: string): boolean {
+  if (canonicalizePath(a) === canonicalizePath(b)) return true;
+  if (
+    basename(a) === basename(b) &&
+    canonicalizePath(dirname(a)) === canonicalizePath(dirname(b))
+  ) {
+    return true;
+  }
+  if (existsSync(a) && existsSync(b)) {
+    try {
+      const sa = statSync(a);
+      const sb = statSync(b);
+      if (sa.ino !== 0 && sa.dev === sb.dev && sa.ino === sb.ino) return true;
+    } catch {
+      // Fall through to lexical/canonical verdict above.
+    }
+  }
+  return false;
+}
+
+/**
+ * Return every distinct legacy global `config.json` path in descending
+ * precedence order:
+ *   1. `<getCleoHome()>/config.json` (data directory)
+ *   2. `~/.cleo/config.json` (legacy home directory, when distinct)
+ *
+ * Any candidate resolving to the same canonical path or inode as
+ * {@link getGlobalConfigPath} (or as an earlier candidate) is excluded.
+ * Strictly read-only — creates nothing on disk.
+ *
+ * @returns Distinct legacy `config.json` paths.
+ *
+ * @public
+ * @task T15338
+ */
+export function getLegacyGlobalConfigPaths(): string[] {
+  const canonical = getGlobalConfigPath();
+  const candidates = [
+    join(getCleoHome(), 'config.json'),
+    join(resolveLegacyCleoDir(), 'config.json'),
+  ];
+  const distinct: string[] = [];
+  for (const candidate of candidates) {
+    if (isSameGlobalConfigFile(candidate, canonical)) continue;
+    if (distinct.some((prev) => isSameGlobalConfigFile(prev, candidate))) continue;
+    distinct.push(candidate);
+  }
+  return distinct;
+}
+
+/** The platform data directory before a CLEO_HOME override, for locating an earlier installation. */
+export function getDefaultCleoHome(): string {
+  return envPaths('cleo', { suffix: '' }).data;
+}
+
+/**
  * Get the absolute path to CLEO's global state directory.
  *
  * State is data CLEO keeps between runs but can rebuild or lose: warn-once
@@ -91,15 +275,16 @@ export function getCleoHome(): string {
  * macOS and Windows have no XDG state dir, so state lives beside the data it
  * describes and follows a `CLEO_HOME` override.
  *
+ * @param home - Home to inspect on platforms with per-home state.
  * @returns Absolute path of the state directory. Not created.
  *
  * @public
  * @task T12602
  */
-export function getCleoStateDir(): string {
+export function getCleoStateDir(home?: string): string {
   const paths = cleoResolver.getPlatformPaths();
   if (process.platform === 'darwin' || process.platform === 'win32') {
-    return join(paths.data, 'state');
+    return join(home ?? paths.data, 'state');
   }
   // env-paths maps `log` to $XDG_STATE_HOME/<app> on Linux.
   return paths.log;
@@ -198,17 +383,18 @@ export function resolveNexusVaultStatePath(): string {
  * on another device is not read there.
  *
  * @param deviceId - The stable device id (`getStableDeviceId()`).
+ * @param home - Home to inspect on platforms with per-home state.
  * @returns Absolute path of the registry file. Not created.
  * @throws {Error} When `deviceId` is not a plain identifier.
  *
  * @public
  * @task T12342
  */
-export function resolveSyncReplicaRegistryPath(deviceId: string): string {
+export function resolveSyncReplicaRegistryPath(deviceId: string, home?: string): string {
   if (!/^[A-Za-z0-9_-]{1,64}$/.test(deviceId)) {
     throw new Error(`invalid device id for the sync replica registry: ${deviceId}`);
   }
-  return join(getCleoStateDir(), 'sync', `replicas-${deviceId}.json`);
+  return join(getCleoStateDir(home), 'sync', `replicas-${deviceId}.json`);
 }
 
 /**

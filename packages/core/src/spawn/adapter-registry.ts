@@ -253,6 +253,7 @@ export function bridgeSpawnAdapter(
         ...(context.protocolResolution ? { protocolResolution: context.protocolResolution } : {}),
         ...(isLead ? { leadDeniedTools: denied } : {}),
         ...(isLead && context.onLeadStarted ? { onLeadStarted: context.onLeadStarted } : {}),
+        ...(context.onProcessStarted ? { onProcessStarted: context.onProcessStarted } : {}),
         ...(isLead && context.leadTerminalLauncher
           ? { leadTerminalLauncher: context.leadTerminalLauncher }
           : {}),

@@ -7,6 +7,10 @@ import { DatabaseSync } from 'node:sqlite';
 import type { SeverityAttestation, TasksAddParams } from '@cleocode/contracts';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
+  startTestSigningBroker,
+  type TestSigningBrokerEnv,
+} from '../../identity/__tests__/test-signing-broker.js';
+import {
   getCleoIdentity,
   getCleoIdentityPath,
   verifyAuditLine,
@@ -20,6 +24,7 @@ import { canonicalAttestationJson, loadOwnerPubkeys } from '../severity-attestat
 import { taskUpdate, updateTask } from '../update.js';
 
 let env: TestDbEnv;
+let signingBroker: TestSigningBrokerEnv;
 const input: TasksAddParams = {
   title: 'Control policy fixture',
   description: 'An independently authorized severity assertion',
@@ -65,9 +70,11 @@ beforeEach(async () => {
   env = await createTestDb();
   vi.stubEnv('CLEO_DIR', env.cleoDir);
   vi.stubEnv('CLEO_IDENTITY_SEED', 'ab'.repeat(32));
+  signingBroker = await startTestSigningBroker();
 });
 
 afterEach(async () => {
+  await signingBroker.cleanup();
   vi.restoreAllMocks();
   vi.unstubAllEnvs();
   await env.cleanup();
@@ -179,7 +186,7 @@ describe('canonical task mutation controls', () => {
     false,
     true,
   ])('persists a verifiable committed severity assertion with opt-in owner policy=%s', async (restricted) => {
-    const identity = await getCleoIdentity(env.tempDir);
+    const identity = signingBroker.identity;
     await configureOwners(restricted ? [identity.pubkeyHex] : []);
     const result = await addTask(
       {
@@ -211,6 +218,17 @@ describe('canonical task mutation controls', () => {
       ).toBe(true);
     }
     expect(JSON.parse(stored.audit[0].details_json).dependsWaiver).toBe('Independent restoration');
+  });
+
+  it('fails closed with E_SIGNING_BROKER_REQUIRED for agent callers when no signing broker is active', async () => {
+    await signingBroker.cleanup();
+    vi.stubEnv('CLEO_AGENT_ROLE', 'worker');
+    await expect(tasksAddOp(env.tempDir, input)).rejects.toThrow('E_SIGNING_BROKER_REQUIRED');
+    expect(freshRead()).toEqual({ tasks: [], audit: [] });
+    expect(existsSync(getCleoIdentityPath(env.tempDir))).toBe(false);
+    // Re-initialize so afterEach cleanup succeeds idempotently.
+    vi.stubEnv('CLEO_AGENT_ROLE', undefined);
+    signingBroker = await startTestSigningBroker();
   });
 
   it('rejects restricted severity without provisioning an unauthorized missing identity', async () => {
@@ -268,12 +286,10 @@ describe('canonical task mutation controls', () => {
           env.accessor,
         ),
       ).rejects.toMatchObject({ cause: { message: 'fixture receipt fault' } });
-      // Unrestricted first-use identity provisioning is independent project setup.
-      // Task rollback must not delete a signing key that may already be in use.
-      expect(existsSync(getCleoIdentityPath(env.tempDir))).toBe(true);
-      const identityBytes = await readFile(getCleoIdentityPath(env.tempDir));
-      await getCleoIdentity(env.tempDir);
-      expect(await readFile(getCleoIdentityPath(env.tempDir))).toEqual(identityBytes);
+      // Under T15383, severity signing uses the in-memory signing broker and
+      // never creates a shared project key file on disk; rollback leaves zero
+      // committed task/criteria/audit rows.
+      expect(existsSync(getCleoIdentityPath(env.tempDir))).toBe(false);
       expect(freshRead()).toEqual({ tasks: [], audit: [] });
       expect(
         db.prepare('SELECT COUNT(*) AS n FROM main.tasks_task_acceptance_criteria').get()?.n,

@@ -392,6 +392,10 @@ export const brainDecisions = sqliteTable(
     uid: text('uid').$defaultFn(defaultRowUid),
     /** Birth fingerprint (T12894): creation facts hashed once with the uid; never updated. */
     birthFp: text('birth_fp'),
+    /** CLEO session bound to the recording call (T15597); NULL when unbound. */
+    recorderSessionId: text('recorder_session_id'),
+    /** `CLEO_AGENT_ID` of the recording call (T15597): a convention, not an attestation (T15383). */
+    recorderAgentId: text('recorder_agent_id'),
   },
   (table) => [
     uniqueIndex('uq_brain_decisions_uid').on(table.uid),
@@ -607,6 +611,8 @@ export const brainObservations = sqliteTable(
     validatedAt: text('validated_at'),
     /** JSON provenance chain (TEXT per JSON audit). */
     provenanceChain: text('provenance_chain'),
+    /** Immediate replacement in this store. Null for plain retirement or unknown lineage. */
+    supersededBy: text('superseded_by'),
     /**
      * Caller-supplied stable idempotency key (§7 Pattern A · highest leverage);
      * NULL for legacy / non-agent observations. `cleo memory observe` retries and

@@ -17,12 +17,9 @@ on:
   # trigger lets `release-prepare` dispatch CI for the branch explicitly; the
   # resulting check runs attach to the branch-tip SHA, which IS the PR head, so
   # protection is satisfied without a human pushing a commit.
-  workflow_dispatch: # Nightly full run on main. This is where the macOS unit-test and
+  workflow_dispatch:
 
-  # Build & Verify matrix runs (see the `os:` expressions below): macOS no
-  # longer runs on every push to main, because its runner pool was the CI
-  # bottleneck and its 2-shard layout outgrew `timeout-minutes`. Release
-  # preparation keeps its own macOS preflight.
+  # Nightly Linux matrix. macos-main.yml schedules the macOS unit suite.
   schedule:
     - cron: '17 7 * * *'
 
@@ -111,6 +108,7 @@ jobs:
       cant_napi: ${{ github.event_name == 'schedule' && 'true' || steps.filter.outputs.cant_napi }}
       # T13279: path scope of worktree-napi-prebuild.yml, called below.
       worktree_napi: ${{ github.event_name == 'schedule' && 'true' || steps.filter.outputs.worktree_napi }}
+      warm_client: ${{ github.event_name == 'schedule' && 'true' || steps.filter.outputs.warm_client }}
       # T13279: path scope of cleo-supervisor-smoke.yml, called below.
       supervisor_smoke: ${{ github.event_name == 'schedule' && 'true' || steps.filter.outputs.supervisor_smoke }}
       # T13279: path scope of skills-depth-check.yml, called below.
@@ -128,15 +126,14 @@ jobs:
       # T13143: the runners Build, Build & Verify and Unit Tests use, and the
       # unit-test shards per runner (scripts/ci-platform-matrix.mjs). macOS
       # runs in merge groups and on a pull request labelled `macos`, which CI
-      # adds to a darwin-specific one (T14367, owner D11238; macos-main.yml
-      # runs it on main pushes and nightly); Linux shards 8 ways, macOS 8
-      # ways in merge groups and 4 ways on a pull request (T13198, T14104).
+      # adds to a darwin-specific one (T14367, owner D11238).
+      # Linux uses 8 shards. macOS uses 8 in merge groups and 4 on a pull
+      # request (T13198, T14104).
       darwin: ${{ steps.platform.outputs.darwin }}
       build_os: ${{ steps.platform.outputs.build_os }}
       test_matrix: ${{ steps.platform.outputs.test_matrix }}
-      # T14055 (owner D11196): Type Check and the Linux unit shards run on the
-      # engines floor and on Node 26 (NODE_VERSIONS in the same script); a
-      # pull request runs the floor only (T14367, nodeVersions()).
+      # Type Check keeps Node 26 on main pushes even though test_matrix
+      # runs only the floor there. Pull requests use the floor for both.
       node_versions: ${{ steps.platform.outputs.node_versions }}
       # T14385: `true` on a draft pull request. Every heavy job (builds, tests,
       # built-CLI gates, native and smoke gates) skips on it; jobs that need
@@ -294,6 +291,7 @@ jobs:
               # Tests. scripts/__tests__/ci-code-filter-script-deps.test.mjs fails
               # when a package test starts depending on a script not listed here.
               - 'scripts/__tests__/release-run.test.mjs'
+              - 'scripts/ci-affected-test-projects.mjs'
               - 'scripts/compare-fingerprints.mjs'
               - 'scripts/fingerprint-store.mjs'
               - 'scripts/generate-confusables.mjs'
@@ -310,6 +308,8 @@ jobs:
               - 'scripts/lint-row-identity-coverage.mjs'
               - 'scripts/lint-sync-write-invariants.mjs'
               - 'scripts/migrate-nested-nexus.mjs'
+              # Gate 39 must run on the built CLI when its own implementation changes.
+              - 'scripts/check-cli-startup-graph.mjs'
               - 'scripts/release-run.mjs'
               - 'scripts/row-identity-real-store-gate-b.mjs'
               - 'scripts/sweep-manual-doc-writes.mjs'
@@ -374,7 +374,32 @@ jobs:
               - 'pnpm-lock.yaml'
               - 'scripts/native-source-hash.mjs'
               - '.github/workflows/worktree-napi-prebuild.yml'
+            warm_client:
+              - 'crates/cleo-store/**'
+              - 'crates/cleo-warm-client/**'
+              - 'packages/core/migrations/drizzle-cleo-project/**'
+              - 'packages/core/migrations/drizzle-cleo-global/**'
+              - 'packages/core/src/tasks/show.ts'
+              - 'packages/core/src/tasks/engine-converters.ts'
+              - 'packages/core/src/store/converters.ts'
+              - 'packages/core/src/store/restore-marker.ts'
+              - 'packages/core/src/project-scope.ts'
+              - 'packages/core/src/project-tombstone.ts'
+              - 'packages/core/src/sessions/terminal-identity.ts'
+              - 'packages/cleo/bin/**'
+              - 'packages/cleo/src/cli/commands/show.ts'
+              - 'packages/cleo/src/cli/warm/**'
+              - 'packages/cleo/src/cli/help-renderer.ts'
+              - 'packages/cleo/src/cli/__tests__/native-show-parity.test.ts'
+              - 'scripts/bench/installed-warm*.mjs'
+              - 'scripts/render-warm-help.sh'
+              - '.github/workflows/cleo-warm-prebuild.yml'
             supervisor_smoke:
+              - 'crates/cleo-store/**'
+              - 'crates/cleo-warm-client/**'
+              - 'packages/core/migrations/drizzle-cleo-project/**'
+              - 'packages/core/migrations/drizzle-cleo-global/**'
+              - 'packages/cleo/bin/launcher.sh'
               - 'crates/cleo-supervisor/**'
               - 'rust-toolchain.toml'
               - 'Cargo.toml'
@@ -1627,6 +1652,17 @@ jobs:
       - name: Restore shared build output
         run: tar -xzf "$RUNNER_TEMP/build-output/build-output.tgz"
       - run: pnpm install --frozen-lockfile
+      - name: Check capability retirements against the base
+        if: ${{ !cancelled() }}
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.merge_group.base_sha || github.event.before }}
+          TARGET_REF: origin/${{ github.base_ref || 'main' }}
+        run: |
+          if [[ -n "$BASE_SHA" && ! "$BASE_SHA" =~ ^0+$ ]]; then
+            node scripts/capability-manifest.mjs --base "$BASE_SHA" --target "$TARGET_REF"
+          else
+            node scripts/capability-manifest.mjs --target "$TARGET_REF"
+          fi
       - name: Install ripgrep (required for T1605 callsite-coverage validator)
         uses: ./.github/actions/install-ripgrep
       - name: "Canon Drift Check: Run canon drift gate"
@@ -1759,12 +1795,35 @@ jobs:
 
           if [[ $RC -ne 0 ]]; then exit $RC; fi
           exit $ARC
+      - name: "Task/v1 Harness Conformance (T15475): Check out pinned AgentMBX"
+        if: ${{ !cancelled() && needs.changes.outputs.code == 'true' }}
+        uses: actions/checkout@v4
+        with:
+          repository: kryptobaseddev/agentmbx
+          ref: 0c6a20d6d70e3572cd47953e3adb3cbcd372a240
+          path: .agentmbx-conformance
+      - name: "Task/v1 Harness Conformance (T15475): Build the real provider fixture"
+        if: ${{ !cancelled() && needs.changes.outputs.code == 'true' }}
+        working-directory: .agentmbx-conformance
+        run: npm ci && npm run build
+      - name: "Task/v1 Harness Conformance (T15475): Run all provider MCP paths"
+        if: ${{ !cancelled() && needs.changes.outputs.code == 'true' }}
+        env:
+          CLEO_TEST_AGENTMBX_BIN: ${{ github.workspace }}/.agentmbx-conformance/bin/agentmbx.js
+        run: pnpm exec vitest run packages/runtime/src/gateway/mcp/__tests__/task-v1-harness-conformance.test.ts
       # T14670: the BUILT `cleo review verdict` (stub gh, sandbox store) must exit
       # in bounded time and leave no defunct children, inline and with the BRAIN
       # writer thread.
       - name: "Verdict Exit Smoke (T14670): built review verdict exits and reaps"
         if: ${{ !cancelled() && needs.changes.outputs.code == 'true' }}
         run: node scripts/smoke-review-verdict-exit.mjs
+      # T15691 AC4: the BUILT `cleo session status` first open after an upgrade
+      # (9 pending project migrations + 20k sealed untouched synced rows +
+      # pre-migration snapshot) must finish within budget and never re-hash
+      # untouched synced tables.
+      - name: "First-Open Budget Smoke (T15691): built first open stays under budget"
+        if: ${{ !cancelled() && needs.changes.outputs.code == 'true' }}
+        run: node scripts/smoke-first-open-budget.mjs
       # T14367: formerly the Install Test job; runs on code changes, as it did.
       - name: "Install Test: Test global link (simulates global install)"
         if: ${{ !cancelled() && needs.changes.outputs.code == 'true' }}
@@ -1895,8 +1954,7 @@ jobs:
     timeout-minutes: 25
     strategy:
       matrix:
-        # Same OS set as unit-tests (see the rationale there): macOS only on
-        # the nightly schedule and merge_group.
+        # Same OS set as unit-tests, selected by scripts/ci-platform-matrix.mjs.
         os: ${{ fromJson(needs.changes.outputs.build_os) }}
       fail-fast: false
     steps:
@@ -2054,18 +2112,12 @@ jobs:
         # The tradeoff this accepts: a macOS-only regression now lands on main
         # before it is detected, instead of blocking the PR.
         #
-        # 2026-09-29 (owner-approved): macOS moved again, from every push to
-        # main to the NIGHTLY `schedule` run (plus release preparation, which
-        # has its own macOS preflight). On push the macOS shards hit
-        # `timeout-minutes: 55` (build 575 s + 42 min of vitest over 2 shards),
-        # so main went red/cancelled on a timeout, not a failure. A macOS-only
-        # regression is now detected by the next nightly run instead.
         # T13143: `{os, shard, total}` per job from the `changes` job: 8 Linux
         # shards always (the repo is public, so runners are free); 8 macOS
         # shards in merge groups, 4 on a darwin-specific pull request
         # (T13198, T14104: the free plan's 5-job macOS pool) — see
-        # scripts/ci-platform-matrix.mjs. Main pushes run macOS in
-        # macos-main.yml.
+        # scripts/ci-platform-matrix.mjs. T15791: macos-main.yml now
+        # checks main every six hours and on demand.
         # 2026-09-29: 4 shards (was 2). Shard 1 of 2 was the whole PR critical
         # path at ~33 min (~4 min setup + 27-30 min vitest); `--shard` splits
         # by file count, not duration, so halving the files per shard is the
@@ -2350,12 +2402,8 @@ jobs:
         # The tradeoff this accepts: a macOS-only regression now lands on main
         # before it is detected, instead of blocking the PR.
         #
-        # 2026-09-29 (owner-approved): macOS moved again, from every push to
-        # main to the NIGHTLY `schedule` run (plus release preparation, which
-        # has its own macOS preflight). On push the macOS shards hit
-        # `timeout-minutes: 55` (build 575 s + 42 min of vitest over 2 shards),
-        # so main went red/cancelled on a timeout, not a failure. A macOS-only
-        # regression is now detected by the next nightly run instead.
+        # T15791: the main macOS unit suite runs separately in macos-main.yml.
+        # This matrix follows the same PR and merge group rules as unit-tests.
         os: ${{ fromJson(needs.changes.outputs.build_os) }}
       fail-fast: false
     steps:
@@ -2892,6 +2940,82 @@ jobs:
     if: needs.changes.outputs.cant_napi == 'true' && needs.changes.outputs.draft != 'true'
     uses: ./.github/workflows/cant-napi-build.yml
 
+  warm-prebuild:
+    needs: [ changes ]
+    if: needs.changes.outputs.warm_client == 'true' && needs.changes.outputs.draft != 'true' && needs.changes.outputs.version_only != 'true'
+    uses: ./.github/workflows/cleo-warm-prebuild.yml
+
+  # Install the same tarballs on both hosts, with the release's five clients.
+  warm-pack:
+    needs: [ build, warm-prebuild ]
+    runs-on: ubuntu-latest
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24.16.0'
+      - uses: pnpm/action-setup@v4
+        with:
+          version: '10.30.0'
+      - uses: actions/download-artifact@v4
+        with:
+          name: build-output-ubuntu-latest
+          path: ${{ runner.temp }}/build-output
+      - run: tar -xzf "$RUNNER_TEMP/build-output/build-output.tgz"
+      - run: pnpm install --frozen-lockfile
+      - name: Pack baseline with offline help, without binaries
+        working-directory: packages/cleo
+        run: |
+          bash ../../scripts/render-warm-help.sh
+          mkdir "$RUNNER_TEMP/before"
+          pnpm pack --pack-destination "$RUNNER_TEMP/before"
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: warm-*
+          path: packages/cleo/bin/native
+      - name: Run native cleo show parity & safety tests (T15412)
+        env:
+          CLEO_TEST_NATIVE_BIN: ${{ github.workspace }}/packages/cleo/bin/native/warm-linux-x64/cleo-warm
+          CLEO_TEST_REQUIRE_NATIVE_PARITY: '1'
+        run: |
+          chmod +x "$CLEO_TEST_NATIVE_BIN"
+          pnpm exec vitest run packages/cleo/src/cli/__tests__/native-show-parity.test.ts
+      - run: node scripts/bench/installed-warm.mjs --pack "$RUNNER_TEMP/cohort" "$RUNNER_TEMP/before"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: cli-tarballs
+          path: ${{ runner.temp }}/cohort
+          compression-level: 0
+          retention-days: 1
+          if-no-files-found: error
+
+  warm-benchmark:
+    needs: [ warm-pack ]
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24.16.0'
+      - uses: actions/download-artifact@v4
+        with:
+          name: cli-tarballs
+          path: ${{ runner.temp }}/cohort
+      - name: Measure installed CLI (timing is advisory)
+        run: node scripts/bench/installed-warm.mjs "$RUNNER_TEMP/cohort" "$RUNNER_TEMP/warm.md"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: warm-benchmark-${{ matrix.os }}
+          path: ${{ runner.temp }}/warm.md
+          if-no-files-found: error
+
   cleo-supervisor-smoke-gate:
     name: cleo-supervisor smoke
     needs: [ changes ]
@@ -2952,6 +3076,9 @@ jobs:
       - worktree-napi-gate
       - forge-ts-check
       - cant-napi-gate
+      - warm-prebuild
+      - warm-pack
+      - warm-benchmark
       - cleo-supervisor-smoke-gate
       - skills-depth-gate
       - release-pipeline-matrix-gate

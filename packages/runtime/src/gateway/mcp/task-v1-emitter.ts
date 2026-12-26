@@ -1,0 +1,187 @@
+/**
+ * Reverse projection from canonical CLEO dispatch results to durable, signed
+ * AgentMBX task/v1 facts. Transport and store ports are injected in tests; the
+ * default path loads the host's agentmbx/core module in process, never a CLI.
+ *
+ * @task T14981
+ */
+
+import type { DispatchRequest, DispatchResponse } from '@cleocode/contracts/gateway';
+import type { TaskV1ResultMessage } from '@cleocode/contracts/task-v1.js';
+import type {
+  AgentMbxCoreOpener,
+  AgentMbxTransport,
+  MbxKind,
+} from '@cleocode/core/orchestrate/agentmbx';
+import type { TaskV1Outbox } from '@cleocode/core/store/task-v1-outbox.js';
+import {
+  type AgentMbxTaskModule,
+  isTaskV1ProjectionSuppressed,
+  projectTaskV1Result,
+  type TaskV1Codec,
+  taskV1CodecFrom,
+} from './task-v1-projection.js';
+
+/** Dependencies of {@link createTaskV1ProjectionEmitter}. */
+export interface TaskV1ProjectionEmitterOptions {
+  /** Host AgentMBX validators and renderers. */
+  codec: TaskV1Codec;
+  /** Resolve the live task group address. */
+  taskAddress: (task: string) => string;
+  /** Signed in-process transport. */
+  transport: AgentMbxTransport;
+  /** Durable local sequence and receipt store. */
+  outbox: TaskV1Outbox;
+  /** Bare authority mailbox; defaults to cleo-rpc. */
+  as?: string;
+  /** Relay project slug, when the host is linked to one. */
+  project?: string;
+}
+
+/** Dependencies of {@link createTaskV1ResultReporter}. */
+export interface TaskV1ResultReporterOptions {
+  /** Host AgentMBX idempotency-key builder. */
+  codec: TaskV1Codec;
+  /** Resolve the live task group address. */
+  taskAddress: (task: string) => string;
+  /** Signed transport used for the group report. */
+  transport: AgentMbxTransport;
+  /** Bare authority mailbox; defaults to cleo-rpc. */
+  as?: string;
+}
+
+/** Report an actual inbound result to its orchestrator group with retry-safe identity. */
+export function createTaskV1ResultReporter(
+  options: TaskV1ResultReporterOptions,
+): (result: TaskV1ResultMessage) => Promise<void> {
+  return async (result) => {
+    const task = result.metadata.task;
+    const sent = await options.transport.send({
+      as: options.as ?? 'cleo-rpc',
+      to: options.taskAddress(task.task),
+      subject: result.subject,
+      body: result.body,
+      kind: kindOf(result.kind),
+      needsReply: result.needsReply,
+      idempotencyKey: `orchestrator:${options.codec.idempotencyKey(task)}`,
+      metadata: result.metadata,
+    });
+    if (!sent.ok) throw new Error(sent.warning);
+  };
+}
+
+function kindOf(value: string): MbxKind {
+  if (['message', 'request', 'reply', 'status', 'decision', 'alert', 'task'].includes(value)) {
+    return value as MbxKind;
+  }
+  throw new Error(`AgentMBX returned an unsupported task/v1 envelope kind: ${value}`);
+}
+
+/** Create the canonical dispatch-result to task/v1 emitter. */
+export function createTaskV1ProjectionEmitter(
+  options: TaskV1ProjectionEmitterOptions,
+): (request: DispatchRequest, response: DispatchResponse) => Promise<void> {
+  const as = options.as ?? 'cleo-rpc';
+  return async (request, response) => {
+    if (isTaskV1ProjectionSuppressed()) return;
+    const draft = projectTaskV1Result(request, response, 1);
+    if (!draft) return;
+    const task = draft.task;
+    const retryId =
+      request.idempotencyKey === undefined
+        ? null
+        : [request.source, request.sessionId ?? '', request.idempotencyKey].join('\0');
+    const refusalBucket =
+      retryId === null && !response.success
+        ? Math.floor(Date.parse(response.meta.timestamp) / 60_000)
+        : null;
+    const outboxRequestId =
+      retryId ??
+      (refusalBucket !== null && Number.isFinite(refusalBucket)
+        ? [
+            'refusal',
+            request.source,
+            request.sessionId ?? '',
+            task,
+            draft.op,
+            draft.code ?? '',
+            refusalBucket,
+          ].join('\0')
+        : request.requestId);
+    const pending = await options.outbox.enqueue({
+      requestId: outboxRequestId,
+      sender: as,
+      taskId: task,
+      resultForSeq: (seq) => {
+        const input = {
+          ...draft,
+          seq,
+          ...(options.project ? { project: options.project } : {}),
+        };
+        const kind = options.codec.envelopeKind(input);
+        return {
+          body:
+            input.op === 'handoff' && typeof request.params?.reserveUntil === 'string'
+              ? `CLEO handoff applied: reserved for ${input.to} until ${request.params.reserveUntil}`
+              : `CLEO ${input.op} ${input.stage}`,
+          metadata: options.codec.buildMetadata(input),
+          subject: options.codec.subject(input),
+          kind: kind.kind,
+          needsReply: kind.needs_reply,
+          idempotencyKey: options.codec.idempotencyKey(input),
+        };
+      },
+    });
+    if (pending.sentMessageId) return;
+    const result: TaskV1ResultMessage = pending.result;
+    const sent = await options.transport.send({
+      as,
+      to: options.taskAddress(task),
+      subject: result.subject,
+      body: result.body,
+      kind: kindOf(result.kind),
+      needsReply: result.needsReply,
+      idempotencyKey: result.idempotencyKey,
+      metadata: result.metadata,
+    });
+    if (!sent.ok) throw new Error(sent.warning);
+    if (sent.value.id) await options.outbox.markSent(pending.requestId, sent.value.id);
+  };
+}
+
+interface AgentMbxEmitterModule extends AgentMbxTaskModule {
+  taskAddress(task: string): string;
+  openMailbox: AgentMbxCoreOpener;
+}
+
+let localTaskProject: string | undefined;
+
+/** Select the relay slug shared with inbound task/v1 delivery; omit it for local-only delivery. */
+export function configureLocalTaskV1Projection(options: { project?: string }): void {
+  localTaskProject = options.project;
+}
+
+/** Emit one local CLEO result through the host's signed in-process AgentMBX mailbox. */
+export async function emitLocalTaskV1Projection(
+  request: DispatchRequest,
+  response: DispatchResponse,
+  projectRoot: string,
+): Promise<void> {
+  if (isTaskV1ProjectionSuppressed()) return;
+  const { chooseAgentMbxModule } = await import('@cleocode/core/orchestrate/agentmbx-host');
+  const choice = await chooseAgentMbxModule('core', process.env.CLEO_AGENTMBX_CORE);
+  if (!choice.ok) throw new Error(choice.reason);
+  const module = (await import(choice.specifier)) as AgentMbxEmitterModule;
+  const [{ createAgentMbxCoreTransport }, { createTaskV1Outbox }] = await Promise.all([
+    import('@cleocode/core/orchestrate/agentmbx'),
+    import('@cleocode/core/store/task-v1-outbox.js'),
+  ]);
+  const emit = createTaskV1ProjectionEmitter({
+    codec: taskV1CodecFrom(module),
+    taskAddress: (task) => module.taskAddress(task),
+    transport: createAgentMbxCoreTransport(module.openMailbox),
+    outbox: createTaskV1Outbox(projectRoot),
+    ...(localTaskProject === undefined ? {} : { project: localTaskProject }),
+  });
+  await emit(request, response);
+}

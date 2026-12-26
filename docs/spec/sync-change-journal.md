@@ -397,6 +397,7 @@ CREATE TABLE _sync_row_meta (         -- local-only; carried in checkpoint bundl
   PRIMARY KEY (tbl, uid)
 ) WITHOUT ROWID;
 CREATE INDEX _sync_row_meta_tomb ON _sync_row_meta(deleted, hlc) WHERE deleted = 1;
+CREATE INDEX _sync_row_meta_hlc ON _sync_row_meta(hlc);  -- the clock heal on open (§1.4); _sync_op has the same
 ```
 
 Why a side table:
@@ -415,7 +416,7 @@ The existing T12503 CAS token (`updatedAt`, `task-version.ts`) is untouched. It 
 - Resurrection guard (a rule for T12344, recorded here): an incoming insert or update of a uid whose tombstone has a greater HLC does not resurrect it. An update concurrent with a delete is a conflict under T12344's typed rules.
 - GC: retired replicas (§1.5) are ignored. A tombstone is compacted once every live replica in the latest verified checkpoint's `ReplicaHeads` has a `lastReplicaSeq` covering a segment whose `hlcMax` is at least the tombstone HLC, and 30 days have passed. The grace period covers replicas offline since before the checkpoint. A replica that comes back after its tombstones were GC'd must restore from a checkpoint (T12338).
 - **GC never forgets that a uid was deleted (NEW-2, T12782; sizes corrected by R5-5, T12797).**
-  - Compaction keeps a minimal tombstone (`tbl`, `uid`, `hlc`, `deleted = 1`). With the WITHOUT ROWID key and the index, that is about **190 B per row**, not the 60 B v6 stated.
+  - Compaction keeps a minimal tombstone (`tbl`, `uid`, `hlc`, `deleted = 1`). With the WITHOUT ROWID key and its entry in the clock heal's index (`_sync_row_meta_hlc`, §1.4), that is about **265 B per row** (measured), not the 60 B v6 stated.
   - A receiver can therefore always tell a deleted uid from a never-seen one, and a late op can never resurrect a row.
   - A full tombstone is never compacted while any `pending` or `void` inbox transaction references its uid.
 - **Bounding tombstones (R5-5).** Minimal tombstones grow without bound, and every checkpoint bundle carries them. So:
@@ -690,8 +691,8 @@ What remains true is that no *value* can make a trigger fail (the type fuzz test
      - a throw mid-bracket leaves `foreign_keys = 1` on the pooled handle;
      - an ADD-COLUMN-only batch runs no FK check.
 3. **Data written inside a bracket (B, T12775; NEW-8, T12786).**
-   - **Order at a migration (NEW-8):** first run the sealer's pending work (seal live captures, and run the repair diff for every `suspect:` table); then the migration bracket; then the `chash` re-baseline. Re-baselining first would hide earlier uncaptured writes.
-   - **Migration backfills are not emitted.** They are deterministic, and every replica runs them itself. After the bracket, `chash` of the affected sync tables is re-baselined, keyed by the new `SYNC_SET_VERSION`.
+   - **Order at a migration (NEW-8):** first run the sealer's pending work (seal live captures, and run the repair diff for every `suspect:` table a pending file affects); then the migration bracket; then the `chash` re-baseline. Re-baselining first would hide earlier uncaptured writes.
+   - **Migration backfills are not emitted.** They are deterministic, and every replica runs them itself. After the bracket, `chash` of the affected sync tables is re-baselined, keyed by the new `SYNC_SET_VERSION`. The affected tables are the file's touch set (below), the tables it alters, and the tables referencing a row it can write. No other table is hashed, repaired or marked: its rows, `chash` and `suspect:` key are unchanged, so an upgrade costs what it changes, not the size of the store (T15691).
    - **Lint for determinism (NEW-8):** migration SQL may not use `datetime('now')`, `CURRENT_TIMESTAMP`, `random()`, `randomblob()` or other non-deterministic functions in DML on sync tables. A backfill that is not emitted must produce identical values on every replica. DDL defaults are exempt.
    - **Other rewriters** that write data inside a bracket (bundle import, partial restore, twin collapse, exodus, lineage carry-forward) record `total_changes()` before and after. If it changed, every sync table in their **touch set** is marked `suspect:`, and the sealer runs the repair diff over those tables before sealing anything else, emitting `repair` ops.
    - **Touch sets are generated, not hand-written (NEW-8):** the rewriter's directly written tables, plus the FK-action closure (children with CASCADE or SET NULL), plus every table written by triggers on any table in the set, computed transitively from `sqlite_master` and `PRAGMA foreign_key_list`. For bundle import and partial restore, the touch set is the whole sync set.

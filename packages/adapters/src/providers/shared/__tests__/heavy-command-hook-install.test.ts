@@ -67,6 +67,7 @@ import {
   syncJsonStopDispatchHook,
   syncJsonSubagentStartHook,
   syncOpencodeHeavyCommandPlugin,
+  unexcludeLocalSettingsFromGit,
 } from '../heavy-command-hook-install.js';
 
 let dir: string;
@@ -163,7 +164,7 @@ describe.each(SHELLS)('heavyCommandHookCommand under %s', (shell) => {
       'cat test-notes.md',
       'git commit -m "fix the build and install steps"',
       'grep -rn testing src',
-      'cleo show T1',
+      'echo cleo-notes',
     ]) {
       expect(run(heavyCommandHookCommand('claude-code'), payload(command, 'x')), command).toEqual({
         stdout: '',
@@ -171,6 +172,19 @@ describe.each(SHELLS)('heavyCommandHookCommand under %s', (shell) => {
       });
     }
     expect(calls()).toBe(0);
+  });
+
+  it('forwards Claude Code agent_id and bare or qualified cleo calls to the identity check', () => {
+    fakeCleo('echo x >> "$CALLS"; cat');
+    const line = heavyCommandHookCommand('claude-code');
+    for (const input of [
+      payload('cleo show T1'),
+      payload('/opt/bin/cleo review verdict 42'),
+      JSON.stringify({ agent_id: 'reviewer-1', tool_input: { command: 'ls' } }),
+    ]) {
+      expect(run(line, input)).toEqual({ status: 0, stdout: input + '\n' });
+    }
+    expect(calls()).toBe(3);
   });
 
   it('passes a call naming a tool to cleo hook heavy-command and prints its JSON answer', () => {
@@ -591,6 +605,9 @@ describe('installer wiring', () => {
     expect(text.split(LOCAL_SETTINGS_EXCLUDE_MARKER).length - 1).toBe(1);
     expect(text).toContain('/.claude/settings.local.json');
     await new ClaudeCodeInstallProvider().install({ projectDir: project, heavyCommandHook: 'off' });
+    // Off still has identity hooks, so the local settings stay private.
+    expect(ignored()).toBe(true);
+    expect(unexcludeLocalSettingsFromGit(project)).toBe(true);
     expect(readFileSync(exclude, 'utf-8')).not.toContain(LOCAL_SETTINGS_EXCLUDE_MARKER);
     expect(ignored()).toBe(false);
 
@@ -624,8 +641,8 @@ describe('installer wiring', () => {
     execFileSync('git', ['check-ignore', '-q', 'packages/app/.claude/settings.local.json'], {
       cwd: repo,
     });
-    // `off` in the subdirectory removes only its own block.
-    await new ClaudeCodeInstallProvider().install({ projectDir: sub, heavyCommandHook: 'off' });
+    // Explicit cleanup in the subdirectory removes only its own block.
+    expect(unexcludeLocalSettingsFromGit(sub)).toBe(true);
     expect(lines().filter((l) => l.endsWith('.claude/settings.local.json'))).toEqual([
       '/.claude/settings.local.json',
     ]);

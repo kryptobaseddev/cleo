@@ -26,7 +26,6 @@ import type { tasks as coreTasks } from '@cleocode/core';
 import { TASKS_SUGGESTED_NEXT_BUILDERS } from '@cleocode/core/dispatch/suggested-next';
 import { getLogger } from '@cleocode/core/logger';
 import { getProjectRoot } from '@cleocode/core/project-scope';
-import { trackBackgroundOp } from '@cleocode/core/store/background-ops';
 import {
   defineTypedHandler,
   lafsError,
@@ -35,7 +34,7 @@ import {
   typedDispatch,
   wrapCoreResult,
 } from '../adapters/typed.js';
-import type { DispatchResponse, DomainHandler } from '../types.js';
+import type { DispatchResponse, DomainHandler, GatewaySource } from '../types.js';
 import {
   envelopeToEngineResult,
   errorResult,
@@ -148,8 +147,8 @@ const taskReparent = lazyOperation(
 const taskRestore = lazyOperation(
   async () => (await import('@cleocode/core/tasks/engine-wrap')).taskRestore,
 );
-const taskTree = lazyOperation(
-  async () => (await import('@cleocode/core/tasks/engine-wrap')).taskTree,
+const taskContainmentTree = lazyOperation(
+  async () => (await import('@cleocode/core/tasks/engine-wrap')).taskContainmentTree,
 );
 const taskUnarchive = lazyOperation(
   async () => (await import('@cleocode/core/tasks/engine-wrap')).taskUnarchive,
@@ -319,7 +318,7 @@ const _tasksTypedHandler = defineTypedHandler<TasksOps>('tasks', {
 
   tree: async (params) => {
     const projectRoot = getProjectRoot();
-    return wrapCoreResult(await taskTree(projectRoot, params.taskId, params.withBlockers), 'tree');
+    return wrapCoreResult(await taskContainmentTree(projectRoot, params), 'tree');
   },
 
   blockers: async (params) => {
@@ -481,6 +480,7 @@ const _tasksTypedHandler = defineTypedHandler<TasksOps>('tasks', {
       await tasksAddBatchOp(projectRoot, {
         tasks: (params.tasks ?? []) as Parameters<typeof tasksAddBatchOp>[1]['tasks'],
         defaultParent: typeof params.defaultParent === 'string' ? params.defaultParent : undefined,
+        expectedEpoch: typeof params.expectedEpoch === 'number' ? params.expectedEpoch : undefined,
         dryRun: typeof params.dryRun === 'boolean' ? params.dryRun : undefined,
       }),
       'add-batch',
@@ -533,23 +533,12 @@ const _tasksTypedHandler = defineTypedHandler<TasksOps>('tasks', {
       ...(params.abandonReason !== undefined ? { abandonReason: params.abandonReason } : {}),
       // T12503 — optimistic concurrency (--if-match)
       expectedUpdatedAt: params.expectedUpdatedAt,
+      expectedEpoch: params.expectedEpoch,
       // T13637 — the PR `cleo done --pr` named
       prNumber: params.prNumber,
       // T14053 — `--no-integrate`
       noIntegrate: params.noIntegrate,
     });
-    // T14759: correlate reported use only after successful completion.
-    // T12217: teardown must settle the write before closing the store.
-    if (result.success) {
-      void trackBackgroundOp(async () => {
-        try {
-          const { trackTaskMemoryOutcome } = await import('@cleocode/core/memory/quality-feedback');
-          await trackTaskMemoryOutcome(projectRoot, params.taskId, 'success');
-        } catch {
-          // Quality tracking errors must never surface to the complete flow
-        }
-      });
-    }
     return wrapCoreResult(result, 'complete');
   },
 
@@ -1062,8 +1051,13 @@ export class TasksHandler implements DomainHandler {
    *
    * @param operation - The tasks query op name (e.g. 'show', 'list').
    * @param params - Raw params from the dispatcher (narrowed internally).
+   * @param source - Gateway transport requesting the record.
    */
-  async query(operation: string, params?: Record<string, unknown>): Promise<DispatchResponse> {
+  async query(
+    operation: string,
+    params?: Record<string, unknown>,
+    source?: GatewaySource,
+  ): Promise<DispatchResponse> {
     const startTime = Date.now();
 
     if (!QUERY_OPS.has(operation)) {
@@ -1153,6 +1147,18 @@ export class TasksHandler implements DomainHandler {
         operation,
         startTime,
       );
+      // Bare MCP gateways do not install CLI projection middleware. The SDK
+      // keeps all notes for --full and --field, even when a page was requested.
+      if (
+        response.success &&
+        source === 'mcp' &&
+        operation === 'show' &&
+        params?.recentNotes !== undefined
+      ) {
+        const { applyProjectionPlan } = await import('@cleocode/core/dispatch/mvi-projection');
+        response.data = applyProjectionPlan(response.data, 'tasks.show', 'mvi');
+        response.meta.projection = 'mvi';
+      }
       return stampSuggestedNext(response, operation, params ?? {});
     } catch (error) {
       getLogger('domain:tasks').error(
@@ -1224,9 +1230,9 @@ export class TasksHandler implements DomainHandler {
               'mutate',
               'tasks',
               operation,
-              // @sync-invariant none:input-shape a missing REQ-ID or gate is refused before any read; nothing is written
+              // @sync-invariant none:input-shape a missing selector or gate is refused before any read; nothing is written
               'E_INVALID_INPUT',
-              'req (REQ-ID) and gate (AcceptanceGate JSON text) are required; use req replace <task> <REQ-ID> --gate',
+              'Use req replace <task> <REQ-ID|ACn> --gate with gate JSON. For an unnamed gate, supply a unique "req" such as "HOOK-01".',
               startTime,
             );
           }

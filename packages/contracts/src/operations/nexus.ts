@@ -1964,6 +1964,19 @@ export interface NexusProjectsCleanResult {
    * (`foreign-root`). Absent when none.
    */
   otherHost?: NexusProjectsCleanOtherHost[];
+  /**
+   * Exact matched rows eligible for removal (uncapped, unlike the 10-entry
+   * `sample`). Returned on dry-run and applied runs so callers can require
+   * explicit exact-row confirmation before purging (T15340).
+   */
+  candidates?: NexusProjectsCleanRemoval[];
+  /**
+   * Matched rows that were NOT removed because their registered path is absent
+   * on disk or has non-live/divergent location history while
+   * `refuseMissingPaths` is enabled — a missing directory may have moved to an
+   * unscanned location or unmounted volume (T15340). Absent when none.
+   */
+  missingPaths?: NexusProjectsCleanRemoval[];
 }
 
 /** A registry row `nexus.projects.clean` kept because it belongs to another machine (T14013). */

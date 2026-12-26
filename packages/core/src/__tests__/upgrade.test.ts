@@ -285,6 +285,49 @@ describe('runUpgrade locking (T4723)', () => {
     ).toBe(true);
   });
 
+  it('registers the system-tier orchestrator once (T15166)', async () => {
+    writeFileSync(join(cleoDir, 'config.json'), '{}');
+    const record = join(getCleoHome(), 'orchestrator.json');
+    rmSync(record, { force: true });
+    const registration = (r: Awaited<ReturnType<typeof runUpgrade>>) =>
+      r.actions.find((a) => a.action === 'orchestrator_registration');
+
+    const preview = await runUpgrade({ cwd: tmpDir, dryRun: true });
+    expect(registration(preview)?.status).toBe('preview');
+    expect(existsSync(record)).toBe(false);
+
+    const first = await runUpgrade({ cwd: tmpDir });
+    expect(registration(first)?.status).toBe('applied');
+    const bytes = readFileSync(record, 'utf8');
+    expect(JSON.parse(bytes)).toMatchObject({ name: 'cleo', registeredBy: 'upgrade' });
+
+    const second = await runUpgrade({ cwd: tmpDir });
+    expect(registration(second)?.status).toBe('skipped');
+    expect(readFileSync(record, 'utf8')).toBe(bytes);
+  });
+
+  it.each([
+    ['corrupt', '{not json'],
+    ['foreign', JSON.stringify({ schemaVersion: 9, owner: 'someone-else' })],
+  ])('reports a %s orchestrator record as skipped and still succeeds (T15166)', async (_kind, body) => {
+    writeFileSync(join(cleoDir, 'config.json'), '{}');
+    const record = join(getCleoHome(), 'orchestrator.json');
+    mkdirSync(dirname(record), { recursive: true });
+    writeFileSync(record, body);
+
+    const result = await runUpgrade({ cwd: tmpDir });
+    const step = result.actions.find((a) => a.action === 'orchestrator_registration');
+    expect(step?.status).toBe('skipped');
+    expect(step?.reason).toContain(record);
+    expect(step?.fix).toContain('cleo orchestrator register');
+    expect(
+      result.actions.some((a) => a.status === 'error' && a.action === 'orchestrator_registration'),
+    ).toBe(false);
+    expect(result.errors.some((e) => e.includes('orchestrator'))).toBe(false);
+    expect(readFileSync(record, 'utf8')).toBe(body);
+    rmSync(record, { force: true });
+  });
+
   it('should block concurrent migration when lock is held', async () => {
     // Setup: Create valid JSON files that indicate migration needed
     // When config has no engine specified and no tasks.db exists,

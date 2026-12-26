@@ -1,0 +1,497 @@
+{
+  "source": {
+    "repo": "open-goal",
+    "commit": "f701d71732eaddc54aea8c4fde5342e1cb1a1800",
+    "runtime": "bun 1.4.2"
+  },
+  "entries": [
+    {
+      "file": "goal-export__project__cleo__goals-archive__beta.goal.yaml",
+      "lock": "284ef687b99adecfcd40e88464a501fa6955f8643a472351e75c81d75e9c1a8f",
+      "issues": [
+        {
+          "level": "error",
+          "path": "intent.verbatim",
+          "message": "record the owner's own words verbatim; they stay the authoritative source"
+        },
+        {
+          "level": "error",
+          "path": "outcome",
+          "message": "outcome is required: one end state that will be true when the goal is done"
+        },
+        {
+          "level": "error",
+          "path": "non_goals",
+          "message": "list at least one non-goal so the loop does not fill the vacuum"
+        },
+        {
+          "level": "error",
+          "path": "criteria",
+          "message": "at least one criterion is required"
+        }
+      ]
+    },
+    {
+      "file": "goal-export__project__cleo__goals__alpha.goal.yaml",
+      "lock": "6ea6b4c5a9ffc91713e1f1a7d5bb306ccec96ebcff4daf374a8236e80235f8ca",
+      "issues": [
+        {
+          "level": "error",
+          "path": "intent.verbatim",
+          "message": "record the owner's own words verbatim; they stay the authoritative source"
+        },
+        {
+          "level": "error",
+          "path": "outcome",
+          "message": "outcome is required: one end state that will be true when the goal is done"
+        },
+        {
+          "level": "error",
+          "path": "non_goals",
+          "message": "list at least one non-goal so the loop does not fill the vacuum"
+        },
+        {
+          "level": "error",
+          "path": "criteria",
+          "message": "at least one criterion is required"
+        }
+      ]
+    },
+    {
+      "file": "goal-export__project__opencode__goals-archive__gamma.goal.yaml",
+      "lock": "b3fd798f94e09a84f87e10c53b2e05546c97307bbac0c532e085ff152345797e",
+      "issues": [
+        {
+          "level": "error",
+          "path": "intent.verbatim",
+          "message": "record the owner's own words verbatim; they stay the authoritative source"
+        },
+        {
+          "level": "error",
+          "path": "outcome",
+          "message": "outcome is required: one end state that will be true when the goal is done"
+        },
+        {
+          "level": "error",
+          "path": "non_goals",
+          "message": "list at least one non-goal so the loop does not fill the vacuum"
+        },
+        {
+          "level": "error",
+          "path": "criteria",
+          "message": "at least one criterion is required"
+        }
+      ]
+    },
+    {
+      "file": "goal-export__project__opencode__goals__alpha.goal.yaml",
+      "lock": "d34dc56d779e332df0c8ea9313ec54d2bf040b38131c3a95655356ae5bd4516b",
+      "issues": [
+        {
+          "level": "error",
+          "path": "intent.verbatim",
+          "message": "record the owner's own words verbatim; they stay the authoritative source"
+        },
+        {
+          "level": "error",
+          "path": "outcome",
+          "message": "outcome is required: one end state that will be true when the goal is done"
+        },
+        {
+          "level": "error",
+          "path": "non_goals",
+          "message": "list at least one non-goal so the loop does not fill the vacuum"
+        },
+        {
+          "level": "error",
+          "path": "criteria",
+          "message": "at least one criterion is required"
+        }
+      ]
+    },
+    {
+      "file": "goal-export__project__opencode__goals__delta.goal.yaml",
+      "lock": "43bc37e45ec388d3f20cd312668e43ac3d89c257510e6b3d3acf827e9ac8e6b4",
+      "issues": [
+        {
+          "level": "error",
+          "path": "intent.verbatim",
+          "message": "record the owner's own words verbatim; they stay the authoritative source"
+        },
+        {
+          "level": "error",
+          "path": "outcome",
+          "message": "outcome is required: one end state that will be true when the goal is done"
+        },
+        {
+          "level": "error",
+          "path": "non_goals",
+          "message": "list at least one non-goal so the loop does not fill the vacuum"
+        },
+        {
+          "level": "error",
+          "path": "criteria",
+          "message": "at least one criterion is required"
+        }
+      ]
+    },
+    {
+      "file": "opencode__goals-archive__cleo-t001.goal.yaml",
+      "lock": "5ade1bb045423939ead1cf05ad9c64d8720248a4fd0bfaa7026f948b6365be94",
+      "issues": [
+        {
+          "level": "warning",
+          "path": "criteria",
+          "message": "no essential criterion is host-checkable; completion will rest on the verifier and the owner"
+        }
+      ],
+      "contractSha256": "43aad4afe3561d0d90b1e0f5535fef581aca8dade004539420cff6fb56896a4b",
+      "renderSha256": "e844adc66f94584b665f40acfb2a07cdf54b8cedb0d87264a5c0428e45454244",
+      "renderCleoSha256": "59ff21afea78b01d3f9990579f661fc504fd4b87274ec982947c8e0310bc02c2"
+    },
+    {
+      "file": "opencode__goals-archive__dogfood-buildout.goal.yaml",
+      "lock": "9910450c49223a701c65a7bcaab6e071e052b47f95def122c72e3298e8e741ed",
+      "issues": [],
+      "contractSha256": "b27ef144345904079f3fe11c5ccec4ec7f3780ff28564c9b0b36444db17d6996",
+      "renderSha256": "1e709267aa4063269d458a34aeeb8e7beb9c22d71a52b50b2b25ab86a9e818cb",
+      "renderCleoSha256": "b2a6a1d65807eed4b7b821c8a7a3c11322f3c97b353be0f03934c6a391a76b57"
+    },
+    {
+      "file": "opencode__goals-archive__ocg-tick-and-loop-decision.goal.yaml",
+      "lock": "d21b96be1a6816c7c34336ecb77ed66b374f94ffe54430bb646d04dfa06b7116",
+      "issues": [],
+      "contractSha256": "b22c3c98cdbffd6e551884d72a0a48941a8dbb16fc18146062108e7bc9f8397e",
+      "renderSha256": "1a6fa44d104dadc119ca30d06784aee4923b7a0e6b5d9135be3eace0f83499d3",
+      "renderCleoSha256": "c4c0abfebf72acc00c6e4928d273cdaabb1a6f8b537286c57217db149abe1810"
+    },
+    {
+      "file": "opencode__goals-archive__ship-v03-feedback-loop.goal.yaml",
+      "lock": "2bff41e4a945caaf3fa215f401a0f7186f8f0e839aa6fc4bda631811b1aebaca",
+      "issues": [],
+      "contractSha256": "b366b6d614ea8a6afdbc7e99f435885172cce650c38ddaf2592ef3ce9d626bf0",
+      "renderSha256": "4b7d5ac2ed5b21cc7383f6728747026472931780bd8001aea5d2c10bf611c574",
+      "renderCleoSha256": "c279723589a1a7707c5f602b577283f57cf65235b87f80ebe61ae16b58ec4591"
+    },
+    {
+      "file": "opencode__goals__adapter-seam.goal.yaml",
+      "lock": "a556cbea080034e226f1c6ef53af73221124f7236ca65e1e299d3a2185fc3cc6",
+      "issues": [],
+      "contractSha256": "94cda0b49f8e78ef93825e115ff096449254c3286b9e15ecd30b2b8b4a872c67",
+      "renderSha256": "9872eb40810fc0f6bd297ef9983bde84b12b6ffc5c2cf83c547c8095293388df",
+      "renderCleoSha256": "2221e204a5bf871c57f7247fe73c4dc504e81193d568a191f67b1db2f75a607a"
+    },
+    {
+      "file": "opencode__goals__agnostic-goal-store.goal.yaml",
+      "lock": "e7616ab577b4fbb2d0ba54ad1ee7d0960601a62b0a5d7447335a73da26d206cb",
+      "issues": [],
+      "contractSha256": "b1590569fdb15056f7d654d2f6250d814b171c777b80dd231a2cf7679d333de4",
+      "renderSha256": "ffbec7a8643e579f95c82f557ee21fbff36596e73dec4e43a4284a961254b005",
+      "renderCleoSha256": "9caa7d0258efacef688e23d8340437a077990faddf366a6be35e544fa09e7987"
+    },
+    {
+      "file": "opencode__goals__cleo-first-class-integration.goal.yaml",
+      "lock": "6f23c713ebeb783775636001176320b8904dbe08ccc923aea7de530cc5c91822",
+      "issues": [],
+      "contractSha256": "4f18bef823cd4c2f37647bc1bf90961dc495a73fc26ef1874459353bcb22a3ef",
+      "renderSha256": "48c6489d42c9c97c4108b636b3450c6fc1ee5af0bc2ae07104981c8559d848d6",
+      "renderCleoSha256": "d1f636d5139e2c26cd34401cc1bf7a5a87ed6ea692bd8c087b66f1f428f67153"
+    },
+    {
+      "file": "opencode__goals__decision-amendment-round-trips.goal.yaml",
+      "lock": "3e751dfb2a3ae0b2f20de4d5b9d728104b787b077e4684cc99acecbc860880c5",
+      "issues": [],
+      "contractSha256": "d26edb79ccfce34714441a75fb964f42f0c7cd2f4998815f9fdcd3d21e5cdbe7",
+      "renderSha256": "48aca6641473418f0a5d81bf6cc8cc6e191912b601f664de5a5d756b77c17c69",
+      "renderCleoSha256": "d9537faafcaaf7a1195cc1777544d2a2229befe829fef5f03e1acd865918dac4"
+    },
+    {
+      "file": "opencode__goals__defect-hardening.goal.yaml",
+      "lock": "fca33c0800582de4932b1e7bdb37de7f35f5a8c79511d5f30a4b48bd162f4887",
+      "issues": [],
+      "contractSha256": "38e0cf9d8e8e1038d817fc6dad55d4cf1f7598c803f47c9a53afe92c3d95393f",
+      "renderSha256": "9337846cbc7e2e1bd68ebec6b25ac019ec4774c85ee3a1c4acd89569108bba85",
+      "renderCleoSha256": "b3d2fba22a530683150003472b4f3a58c3696c2e973a4df37c36840197c06312"
+    },
+    {
+      "file": "opencode__goals__divergence-guidance-and-target-key.goal.yaml",
+      "lock": "b1de16239446d695f039749f602337b00492bff7afda653f5abb8319fc9821b4",
+      "issues": [],
+      "contractSha256": "25c5807f2badd7f4da60c841ad6dae43201a0144f095ef5edfaefbb1b412db70",
+      "renderSha256": "d651cd1e9a80adb14f299a905e045885f85ea29502c48b8ec4a7336efbfd6d28",
+      "renderCleoSha256": "b6c329e31ae2a34e456bd58e9b2ee2a769457428b81d113410a19a6e7ffd8223"
+    },
+    {
+      "file": "opencode__goals__dogfood-chain-coherence.goal.yaml",
+      "lock": "485735ebd13d145f34dbaca07c0470e050be67252ebbfa0fb0f6eaf330f5231f",
+      "issues": [],
+      "contractSha256": "e64957c39ad1002eb8294feb85d2f9dae644e35d43da6fda0e8775835d963c55",
+      "renderSha256": "9bd62db44b3c0db495a42c473b56a05e04576bf3e328cbc47f8df0455cb9b324",
+      "renderCleoSha256": "b0b879a2b22a61b740cf747620cfd9ceef212ef40682322300f5272b395243f7"
+    },
+    {
+      "file": "opencode__goals__exact-run-integrity-and-lab-triage.goal.yaml",
+      "lock": "faa257ba4db8f35129549700f1b5835d1162de991364f4443662d5fc818d6ee6",
+      "issues": [],
+      "contractSha256": "f1ad583943663175962f21eb64453d8f142397c54a5398fa92cf49b5ab8379cb",
+      "renderSha256": "f88d96c515ad5f57a12316c6b7ee00d6e45eaa291ee336f3f64a99b1d3554552",
+      "renderCleoSha256": "7fd9f36365bae09f37e8c0898abe47ba7b5afcf63a40d14a13251f2f8f6ff9e6"
+    },
+    {
+      "file": "opencode__goals__flaky-host-suite-reproduction.goal.yaml",
+      "lock": "fc9397150956974a7fa47d6f7018b4e84a54ec632b6a09ebb910cde8467cad9e",
+      "issues": [],
+      "contractSha256": "b7f4d0c5fee331bf5696887a927ea858ea3553b82084aaabb9bd2384bbc81edd",
+      "renderSha256": "6f5e66cc73c35f7fc127d61f7c0aaa28122f0a8c7e40315d13d3660de73150ab",
+      "renderCleoSha256": "148accc84ee535f57b9ce7b69151b6b1eecf19956007cb92a51a791bc970dd97"
+    },
+    {
+      "file": "opencode__goals__harness-identity.goal.yaml",
+      "lock": "267672c43855a63f7b1e2f67ac268ad504efe95bc2d529d152f6132ebba61b9f",
+      "issues": [],
+      "contractSha256": "524bd69abd5f9d49da86c857fb0d6fdfd7612656703cf0caafab10083d9ff2bf",
+      "renderSha256": "f0857a716f229eabe70b708638c554c08c4c4a66efee0936901fe0035d777399",
+      "renderCleoSha256": "2759c28854abb2b66b51b5fa103de97f1b816758a43ecbe38e5905f8d21a823b"
+    },
+    {
+      "file": "opencode__goals__host-owned-run-state-integrity.goal.yaml",
+      "lock": "e5ad45328ed933c00d81761594a99a280fc4e28bccfa08654a714eedc2ee59d4",
+      "issues": [],
+      "contractSha256": "1c3eb7d80bae3143d9722d102fb854ce7e95ccd669251124e3cdcc9ace7998a2",
+      "renderSha256": "00e9705dbb68da697836ac0cb50181abf48ccc0b2697e5eb19738b70ec4a3a63",
+      "renderCleoSha256": "e0d56e3bed273dcd2d9a77bc81a9dae3a110a061fd94ff0d1c0af1820daff98d"
+    },
+    {
+      "file": "opencode__goals__proactive-continuation.goal.yaml",
+      "lock": "6c7020ff9443ba49a4ea814f197c66ec2f98703374febbe1f2be403da51fb984",
+      "issues": [],
+      "contractSha256": "2ed27c0308cab45bf503e358e506f09ccc66c81eafb13ec34f35d790d16bcab0",
+      "renderSha256": "55b5d0838fa265ca5b5e506f917c59af554980aa7d0fe3ef77835c99d29c72a1",
+      "renderCleoSha256": "34740c1840170f2062a05f3ac35283e721e4609b8332cdb97b94ebc43d1ec7ab"
+    },
+    {
+      "file": "opencode__goals__real-model-dogfood-evidence.goal.yaml",
+      "lock": "769ffc885a999bcc5bd8077c02b0acd960bdc126b196f587b64277bff7091fb9",
+      "issues": [],
+      "contractSha256": "a0ea6488732a26ab750f4500fe06bb205b7dfee5ab18376320f22f99bec3629d",
+      "renderSha256": "04b80acfbd5a3e25d6030ef197593d95e7536b0114a38b3fd08fe49cd0d92482",
+      "renderCleoSha256": "0824117092ddbe9510447150f7fecc8ba4b30a64d26e408d0b3761ec5be36c54"
+    },
+    {
+      "file": "opencode__goals__resume-and-wait-round-trips.goal.yaml",
+      "lock": "fef788a5aaed441369b418dd03638d4b7f48f1c8a315d7674f0096fdaafd49f0",
+      "issues": [],
+      "contractSha256": "b2d500e73118637d5b3a97659e9712755025c935f351ee5702024bc6101e6f5f",
+      "renderSha256": "758c1ecc6c5eebb8a14bb5daf09156aa5321481afdbfffbcbf7bfaca866f94c9",
+      "renderCleoSha256": "46cc6f9d97d758458846ae395d44e5c9171192874c89486b921d2716ca2b157a"
+    },
+    {
+      "file": "opencode__goals__ship-lab-lifecycle-reporting.goal.yaml",
+      "lock": "425092bb016da36bb0b2a4d5d074898d272f5fbc3a7a595832bc8d73a8c273c7",
+      "issues": [],
+      "contractSha256": "0572433d801350c9bd320b063f34bbbf4679294bb6df1e9b2fd174fdd0f66443",
+      "renderSha256": "f38f5c54f8d9cf01e226b8c2d5185339493d626aa4bb726030f11c4b4f733ab9",
+      "renderCleoSha256": "9eb4003ae7899d460eba829bd3d1fb96648f4f61568f02f8993ee8d49af1e820"
+    },
+    {
+      "file": "opencode__goals__ship-v031-launch-experience.goal.yaml",
+      "lock": "19fcd8af0f6d58232eeaf7350f6b038930b037eba2255f860a47472faa43a140",
+      "issues": [],
+      "contractSha256": "9875e9c2f12f9627192fe3ed64425a0c9d0f7978bd0e716373e5c6c616dce2d4",
+      "renderSha256": "04fd040b16759d66323684a8d3340693eebc1782e5402893e901eb5964a57bc0",
+      "renderCleoSha256": "c2f2c10a4fdafff65c186e22d548b616883c7668ac4f49f4596386982387d5eb"
+    },
+    {
+      "file": "opencode__goals__ship-v032-trust-the-card.goal.yaml",
+      "lock": "13d4fc712de99d85a9d866d98232ac357c724c500ca8863ab71ee620419c93a1",
+      "issues": [],
+      "contractSha256": "212401cc5535e940ad2bff9ff2626b169592f182261e291094c3f2594c471110",
+      "renderSha256": "cc5b6045b388424304c953d394ab2ab8e028bed99911ba9072bbd89caf541e17",
+      "renderCleoSha256": "b05965a60d33f89e49cea4fbe80e3d29a88ed1d537aefa4bb8b61b5a0544dcff"
+    },
+    {
+      "file": "opencode__goals__ship-v033-goal-manager-flow.goal.yaml",
+      "lock": "1ef34fbfead905f629a45cba6c7252987491c78fd291471c6cff9eb2fb784236",
+      "issues": [],
+      "contractSha256": "8f39703ea28444becab1a41511fc4e620d3768d14116b79e8b1c4f54a57f8b93",
+      "renderSha256": "ad004f0992fae3988f894bc5e90b3bb4efc687b21ea0d67e22eb3c9532079a16",
+      "renderCleoSha256": "2c36dbddafff12beaeec48c41749caa1fc376e99bab6ede58437d105011d7967"
+    },
+    {
+      "file": "opencode__goals__tick-records-the-turn.goal.yaml",
+      "lock": "981c5914083c9102e38a01a8fcfcf91660577ceb404769ee4e52dc9709f5502d",
+      "issues": [],
+      "contractSha256": "0093fdcc789b3031b13ae05ee034399177a0f8e39fc928b202da86ef4389b24e",
+      "renderSha256": "f152a7cae155feb0edb216971b47bc931912788e3ca864e5a2636401bd92fcf9",
+      "renderCleoSha256": "2eedfe2b306f85b51b71e4c4011c61c2b8a3406094727180cc8393dc443595d3"
+    },
+    {
+      "file": "opencode__goals__unblock-divergent-goals-and-verifier-timeouts.goal.yaml",
+      "lock": "06bb145582507b7fb25a7196769200fd6c69d91b2fd3f38f6d07a148d662892b",
+      "issues": [],
+      "contractSha256": "e84b4ec0ec323bcf9471b64f4c155de45a57649cd41d69b739bdf52e0f499138",
+      "renderSha256": "36038cb7e3acb8944ee96d6e1e5396d32b857b64ee546eff800b8db1c5ea1fea",
+      "renderCleoSha256": "ffeb724a54cf7f972c3f3bb693aa46b552d3075fe1a685915306b4c0fbe71eff"
+    },
+    {
+      "file": "opencode__goals__verifier-robustness-and-budget.goal.yaml",
+      "lock": "ffa13195d8e06feb13ef966575d94674a23076120c2858e13752998156812218",
+      "issues": [],
+      "contractSha256": "3ce76eab47315af2aa0d14f6388e1d44cd393b0b431715d85e0a4a7025b990eb",
+      "renderSha256": "0a4d4bb504146970e5db2f1ff3aa43e2ae405d57dc7be73f65454c2cdeed8efe",
+      "renderCleoSha256": "28ebcd8a76d90e322f221b33b3f6fad34d22c9b0cdfa9077a24cf33441c2fb73"
+    },
+    {
+      "file": "synthetic__autonomy-full.goal.yaml",
+      "lock": "e729eff1c41fc7e79d325742d6f574b58b7cd218a01699670b33204eaa03cae7",
+      "issues": [],
+      "contractSha256": "f32cba167a0f3dea78101e7b467adf9735f46bb2e327586bdd45f737bca65fbb",
+      "renderSha256": "682a3802c3b9ceab764ded9da8de2761482eb69441bf491498635d9fca867894",
+      "renderCleoSha256": "e8fec371aa17c9bd2d9a89f54d5467b3f34315a3ca162cac1793628bab7c30ff"
+    },
+    {
+      "file": "synthetic__autonomy-narrowed.goal.yaml",
+      "lock": "faa690ad919e325c640821c6f86d715d8541f9de584c12073bd1e9d900f7bcaf",
+      "issues": [
+        {
+          "level": "warning",
+          "path": "autonomy.amend",
+          "message": "\"timeout\" is outside autonomy.level conservative; it is not granted"
+        },
+        {
+          "level": "warning",
+          "path": "autonomy.on_stall",
+          "message": "autonomy.level conservative keeps the stall pause; \"continue\" is not granted"
+        }
+      ],
+      "contractSha256": "d7c1a1349a0b7b92ae1bf92fcfe9db7ac39560a144e23f54d56311f6cac5c2de",
+      "renderSha256": "138633d0a7fc386d170b0b9c723dc816e79de84c875bc337a1eef433be62edbc",
+      "renderCleoSha256": "d03d501bdd6bda15ee1d14c044dda0923c621461f7e5c1db4ed26d90b68afa19"
+    },
+    {
+      "file": "synthetic__autonomy-standard.goal.yaml",
+      "lock": "fc47038acfdcffc54f3e50241d6bac4c366b0b4e2a089c3d108a46990c1cbf5a",
+      "issues": [],
+      "contractSha256": "755365feeb37af7a56e3b099cc6b715c7913701cf7f9fefff75fb711d5ec5113",
+      "renderSha256": "aaaa9f4b3c7a90bdf4ec1167fd75f3f76b6089ed580f083d99fd87f88a2667b5",
+      "renderCleoSha256": "486025e12bdb7ccbb96251ddef0419675f9082b291d6644cc6b2ff0e4b33df8c"
+    },
+    {
+      "file": "synthetic__cleo-rollup.goal.yaml",
+      "lock": "37ec84696f031ce93f5e873ffe5698c64b267c1d53adca237e93bd7310edb1dd",
+      "issues": [
+        {
+          "level": "warning",
+          "path": "cleo.tasks[1].acs",
+          "message": "cleo.tasks[].acs is deprecated - declare the binding on the criterion instead, e.g. proves: [\"T123#AC2\"]; the acs map is still read for compatibility"
+        },
+        {
+          "level": "warning",
+          "path": "criteria[2].proves",
+          "message": "declares no CLEO AC, so this criterion's evidence is not written to any of T100, T101 — add proves: [\"T123#AC1\"] if it should be"
+        },
+        {
+          "level": "warning",
+          "path": "criteria[3].proves",
+          "message": "declares no CLEO AC, so this criterion's evidence is not written to any of T100, T101 — add proves: [\"T123#AC1\"] if it should be"
+        },
+        {
+          "level": "warning",
+          "path": "invariants[0].proves",
+          "message": "declares no CLEO AC, so this criterion's evidence is not written to any of T100, T101 — add proves: [\"T123#AC1\"] if it should be"
+        }
+      ],
+      "contractSha256": "9dc7aca614adf2ed7902efcbc7fd4822f59d589d0440757edcbd651daab2a21f",
+      "renderSha256": "9d9bc2866e32ee1873bde45c4e52e3ee8bee21ffbaa72b7d8b82d7fcb2b11c9d",
+      "renderCleoSha256": "0268f1568674a8deea76e0fc21d631803190cb8d7311f50b960b3385ccd71663"
+    },
+    {
+      "file": "synthetic__delegate-dedup.goal.yaml",
+      "lock": "c6db04169c7228fe119354398d79e4401e1782f3350b66f8340949331f84dc29",
+      "issues": [],
+      "contractSha256": "12b9c59f92087acb330e8b5a0cebda2cafb63154bafeb32fcf608edea1a1a97d",
+      "renderSha256": "d2c2d8cf3b6f3dbac4bc602b21041845ba8cdfcb27158ede7ff0e76cedce7ba2",
+      "renderCleoSha256": "d4073b851448503b2f422d4b18dd6da5d33013e18b8d515b446e69f40fcceb25"
+    },
+    {
+      "file": "synthetic__delegate-empty.goal.yaml",
+      "lock": "806413a1ab88a775245c466a549ede3e381c0035883dab1475d640ca8542a37f",
+      "issues": [],
+      "contractSha256": "a35d88dd6cfb12beec82c055f7ac6da056697dba7ece88d734fcb95b4d861d11",
+      "renderSha256": "8b7dc5a56780b39ffb7fc5cd78b750152a31a11be3d8370b953c552c6019c0a3",
+      "renderCleoSha256": "b914a1d36c7b87b773291e720765ba6bdac04b030d3f17f8ab8c30bbbd845b6d"
+    },
+    {
+      "file": "synthetic__delegate-invalid.goal.yaml",
+      "lock": "ec42c9cd08d91e22f63c4fb9488672e115910840d9ef31bca82181b3aa0a573c",
+      "issues": [
+        {
+          "level": "error",
+          "path": "autonomy.delegate",
+          "message": "unknown owner act class \"approve\"; delegable: rebase, bless"
+        },
+        {
+          "level": "error",
+          "path": "autonomy.delegate",
+          "message": "unknown owner act class \"merge\"; delegable: rebase, bless"
+        },
+        {
+          "level": "error",
+          "path": "autonomy.delegate",
+          "message": "unknown owner act class \"1\"; delegable: rebase, bless"
+        },
+        {
+          "level": "error",
+          "path": "autonomy.delegate",
+          "message": "unknown owner act class \"null\"; delegable: rebase, bless"
+        }
+      ]
+    },
+    {
+      "file": "synthetic__delegate-rebase.goal.yaml",
+      "lock": "278c650f932865546e0add5cb620d10bb0e956f5e1c0580fc0b270335acadfeb",
+      "issues": [],
+      "contractSha256": "45b3a447c1cc364dcb372b592b43fb327f4f0971d659c9277a798398d03e514a",
+      "renderSha256": "f6389e2a61058e62923f6f2f5db330a6728816654e437969a867f4b8016165eb",
+      "renderCleoSha256": "73f63e451ec4aa9898cc88ba6ccf771a05c2e3199b62a642857ce378313ef05c"
+    },
+    {
+      "file": "synthetic__delegate-scalar.goal.yaml",
+      "lock": "885c3a0ba23f0131767ad78b2f3a7d2000e326c8810a945e58bff12505757696",
+      "issues": [
+        {
+          "level": "error",
+          "path": "autonomy.delegate",
+          "message": "delegate must be a list of rebase, bless"
+        }
+      ]
+    },
+    {
+      "file": "synthetic__workstreams.goal.yaml",
+      "lock": "88e323c890f37c7225788890ee93b6d9a79a79c57359411e6211c9b68b6b27a4",
+      "issues": [
+        {
+          "level": "warning",
+          "path": "cleo.tasks[0].acs",
+          "message": "cleo.tasks[].acs is deprecated - declare the binding on the criterion instead, e.g. proves: [\"T123#AC2\"]; the acs map is still read for compatibility"
+        },
+        {
+          "level": "warning",
+          "path": "criteria[0].proves",
+          "message": "declares no CLEO AC, so this criterion's evidence is not written to any of T169 — add proves: [\"T123#AC1\"] if it should be"
+        }
+      ],
+      "contractSha256": "af43bc311ddb7fd9236a65fa829e12def362dedc531b00ae954c4ab9c7003c16",
+      "renderSha256": "13932667e7a8e85bbf2623381867214d8b3b63189adbebbbc1ee7a19f4fac17a",
+      "renderCleoSha256": "ec25eeddd4241511ff6f408ff56f3679028752e1052f590373d9ec68ad388c74"
+    },
+    {
+      "file": "valid.goal.yaml",
+      "lock": "5ca3197480a6d7210e63282f823218287455bd3efd94d61f836c123e2f000dc9",
+      "issues": [],
+      "contractSha256": "a0dac4a8fe1e20b54a52499598b96b9d4d69b28b05637a9d1f9973d6d30c8783",
+      "renderSha256": "0e627a3af88a33d22ca64466bb199cacada1c0223f5f4236998d9f81ed3e8b47",
+      "renderCleoSha256": "4bf42dd4d004a7d2f6309d010b143ebadca8d1217ad3083df146cba3c5040712"
+    }
+  ]
+}

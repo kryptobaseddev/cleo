@@ -15,6 +15,7 @@ import { getDb, resetDbState } from '../../store/sqlite.js';
 import * as schema from '../../store/tasks-schema.js';
 import { computeAcCoverage } from '../ac-coverage-gate.js';
 import { addTask } from '../add.js';
+import { createTaskCommandContext } from '../command-context.js';
 import { deriveTaskEvidence } from '../done-plan.js';
 
 let env: TestDbEnv;
@@ -70,7 +71,9 @@ describe('epic plan agrees with completion (T14073)', () => {
     const plan = await deriveTaskEvidence(epicId, { projectRoot: env.tempDir });
     expect(plan.ready).toBe(false);
     expect(plan.blockers[0]?.message).toContain(`${childId} is not done`);
-    expect(plan.next?.command).toBe(`cleo show ${childId}`);
+    expect(plan.next?.command).toBe(
+      createTaskCommandContext(env.tempDir, env.tempDir).cleo(`cleo show ${childId}`),
+    );
   });
 
   it('with the child done, the epic own criterion is named with the write that binds it', async () => {
@@ -105,7 +108,10 @@ describe('epic plan agrees with completion (T14073)', () => {
       .run();
     expect((await computeAcCoverage(epicId, accessor)).ok).toBe(true);
     const plan = await deriveTaskEvidence(epicId, { projectRoot: env.tempDir });
-    expect(plan.next?.command).toBe(`cleo complete ${epicId}`);
-    expect(plan.commands).toEqual([`cleo complete ${epicId}`]);
+    const complete = createTaskCommandContext(env.tempDir, env.tempDir).cleo(
+      `cleo complete ${epicId}`,
+    );
+    expect(plan.next?.command).toBe(complete);
+    expect(plan.commands).toEqual([complete]);
   });
 });

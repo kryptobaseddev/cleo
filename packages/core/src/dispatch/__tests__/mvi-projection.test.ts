@@ -9,6 +9,7 @@ import { TokenEstimator } from '@cleocode/lafs';
 import { describe, expect, it } from 'vitest';
 import {
   applyProjectionPlan,
+  capEnvelopeData,
   PROJECTION_PLANS,
   projectMVI,
   projectMvi,
@@ -16,6 +17,431 @@ import {
   resolveProjectionMode,
   WITHHELD_KEY,
 } from '../mvi-projection.js';
+
+describe('T15483 project workstream reads on capped session start', () => {
+  const previousSessionId = 'ses_worker';
+  const empty = { sessionId: previousSessionId, agent: 'shared', note: 'Stopped' };
+  const writer = {
+    sessionId: 'ses_writer',
+    agent: 'shared',
+    continuation: { nextActions: ['Verify PRs'] },
+  };
+  const start = (workstreams: unknown[]) => ({
+    id: 'ses_new',
+    scope: { type: 'global' },
+    previousSessionId,
+    previousHandoff: { note: 'Worker stopped' },
+    briefing: { projectHandoff: { workstreams }, padding: '界'.repeat(12000) },
+  });
+  const options = { fullView: 'cleo briefing --full' };
+
+  it('keeps the chain and both exact reads without selecting by agent or repeating instructions', () => {
+    const source = start([empty, writer, { sessionId: 'ses_older', nextAction: 'Older action' }]);
+    const cut = capEnvelopeData(source, options);
+    expect(cut.bytes).toBeLessThanOrEqual(8192);
+    expect(cut.data).toMatchObject({
+      previousSessionId,
+      previousHandoff: { note: 'Worker stopped' },
+      projectHandoffRead: {
+        cli: 'cleo session show ses_writer --include debrief',
+        mcp: {
+          name: 'cleo_session_show',
+          arguments: { sessionId: 'ses_writer', include: 'debrief' },
+        },
+      },
+    });
+    expect(source).not.toHaveProperty('projectHandoffRead');
+    expect(source.briefing.projectHandoff.workstreams).toHaveLength(3);
+  });
+
+  it('T15615 points past generated claim steps to the original written instructions', () => {
+    const generated = {
+      ...writer,
+      sessionId: 'ses_orphan',
+      generatedContinuation: true,
+      nextAction: 'Adopt claim',
+    };
+    const cut = capEnvelopeData(start([generated, writer]), options);
+    expect(cut.data).toHaveProperty('projectHandoffRead.mcp.arguments.sessionId', 'ses_writer');
+    expect(capEnvelopeData(start([generated]), options).data).not.toHaveProperty(
+      'projectHandoffRead',
+    );
+  });
+
+  it('routes an under-cap start only to its own epic and does not alter the full workstream list', () => {
+    const other = { ...writer, sessionId: 'ses_foreign', key: 'epic:T11' };
+    const local = { ...writer, key: 'epic:T10' };
+    const source = start([other, local]);
+    const small = {
+      ...source,
+      scope: { type: 'epic', rootTaskId: 'T10' },
+      briefing: { projectHandoff: source.briefing.projectHandoff },
+    };
+    const result = capEnvelopeData(small, options);
+    expect(result.capped).toBe(false);
+    expect(result.data).toMatchObject({
+      ...small,
+      projectHandoffRead: { mcp: { arguments: { sessionId: 'ses_writer' } } },
+    });
+    for (const scope of [{ type: 'epic', epicId: 'T12' }, { type: 'epic' }, { type: 'invalid' }]) {
+      expect(capEnvelopeData({ ...small, scope }, options).data).not.toHaveProperty(
+        'projectHandoffRead',
+      );
+    }
+  });
+
+  it('points to blockers even when the projected workstream cannot retain the original instructions', () => {
+    const row = { sessionId: 'ses_hold', continuation: { blockers: ['界'.repeat(12000)] } };
+    const cut = capEnvelopeData(start([row]), options);
+    expect(cut.bytes).toBeLessThanOrEqual(8192);
+    expect(cut.data).toHaveProperty('projectHandoffRead.mcp.arguments.sessionId', 'ses_hold');
+  });
+
+  it('omits redundant, absent and unsafe reads without substituting an older writer', () => {
+    for (const rows of [
+      [],
+      [empty],
+      [{ ...writer, sessionId: previousSessionId }],
+      [{ ...writer, sessionId: 'bad; command' }, writer],
+      [{ ...writer, sessionId: 'x'.repeat(500) }],
+    ]) {
+      expect(capEnvelopeData(start(rows), options).data).not.toHaveProperty('projectHandoffRead');
+    }
+  });
+});
+
+it('keeps session identity and live focus intact under a large history (T15400)', () => {
+  const options = { fullView: 'cleo session status --full' };
+  const identity = {
+    hasActiveSession: true,
+    unbound: true,
+    overrideCount: 2,
+    session: { id: 'ses_123', status: 'active', taskWork: { taskId: 'T2', setAt: null } },
+    taskWork: { currentTask: 'T1' },
+  };
+  expect(capEnvelopeData(identity, options).data).toBe(identity);
+  const history = JSON.stringify({ note: '界'.repeat(10000) });
+  const large = {
+    ...identity,
+    session: { handoffJson: history, debriefJson: history, ...identity.session },
+    taskWork: { sessionNotes: Array(3000).fill('past work'), ...identity.taskWork },
+  };
+  const result = capEnvelopeData(large, options);
+  expect(result.bytes).toBeLessThanOrEqual(8192);
+  expect(result.data).toMatchObject(identity);
+  expect(result.data).not.toHaveProperty('session.debriefJson');
+  expect(result.data).not.toHaveProperty('session.handoffJson');
+  expect(large.session.debriefJson).toBe(history);
+  expect(large.taskWork.sessionNotes).toHaveLength(3000);
+});
+
+it('reserves project evidence before unrelated diagnostics in the byte cap (T15163)', () => {
+  const anchorInput = {
+    projectAnchors: {
+      status: 'valid',
+      projectRoot: '/project',
+      file: '/project/.cleo/project.json',
+      expectedProjectId: 'p',
+      projectId: 'p',
+      sha256: 'f'.repeat(64),
+      authority: 'unassessed',
+      conflicts: 'unassessed',
+      roots: [
+        {
+          reference: { kind: 'task', id: 'T10' },
+          status: 'resolved',
+          task: {
+            id: 'T10',
+            liveness: 'unknown',
+            title: '根'.repeat(17000),
+            linkedPrs: [
+              {
+                prNumber: 5,
+                headSha: 'head',
+                refreshedAt: 'now',
+                staleVerdictCount: 1,
+                verdicts: [{ stale: true }],
+              },
+            ],
+          },
+        },
+      ],
+      index: {
+        status: 'mismatched',
+        reference: { kind: 'document', slug: 'project-index', sha256: 'a'.repeat(64) },
+        document: { slug: 'project-index', sha256: 'b'.repeat(64), contentVerified: false },
+      },
+      continuation: { reference: { kind: 'task', id: 'T11' }, status: 'missing', reason: 'gone' },
+      source: {
+        reference: { kind: 'decision', id: 'D12' },
+        status: 'unavailable',
+        reason: '?'.repeat(12000),
+      },
+    },
+    totals: { all: 8000 },
+    open: { active: 33 },
+    next: 'cleo resume',
+  };
+  const payload = {
+    warnings: ['diagnostic'.repeat(3000)],
+    resume: anchorInput,
+    knowledgeCoverage: { text: 'other'.repeat(3000) },
+  };
+  const result = capEnvelopeData(payload, { fullView: 'cleo briefing --full' });
+  expect(result.bytes).toBeLessThanOrEqual(8192);
+  expect(result.bytes).toBe(Buffer.byteLength(JSON.stringify(result.data)));
+  expect(result.data).toMatchObject({
+    resume: {
+      totals: anchorInput.totals,
+      open: anchorInput.open,
+      projectAnchors: {
+        sha256: anchorInput.projectAnchors.sha256,
+        index: anchorInput.projectAnchors.index,
+        continuation: anchorInput.projectAnchors.continuation,
+        roots: [
+          {
+            reference: { id: 'T10' },
+            task: {
+              liveness: 'unknown',
+              linkedPrs: anchorInput.projectAnchors.roots[0]?.task.linkedPrs,
+            },
+          },
+        ],
+        source: { reference: { id: 'D12' }, status: 'unavailable' },
+        authority: 'unassessed',
+      },
+    },
+    _capped: { trimmed: expect.arrayContaining(['/resume']) },
+  });
+  expect(anchorInput.projectAnchors.roots[0]?.task.title).toHaveLength(17000);
+});
+
+it('retains entry points alongside a bounded review history when unrelated fields cannot shrink', () => {
+  const verdicts = Array.from({ length: 1000 }, (_, index) => ({
+    id: String(index),
+    stale: index === 999,
+  }));
+  const pr = {
+    prNumber: 1,
+    headSha: 'a'.repeat(40),
+    staleVerdictCount: 1,
+    refreshedAt: '2026-12-20',
+    verdicts,
+  };
+  const summary = {
+    totals: { all: 501 },
+    open: { active: 5 },
+    projectAnchors: {
+      status: 'valid',
+      authority: 'unassessed',
+      roots: [{ reference: { id: 'T1' }, task: { liveness: 'unknown', linkedPrs: [pr] } }],
+    },
+  };
+  const input = {
+    resume: summary,
+    ...Object.fromEntries(Array.from({ length: 3000 }, (_, i) => ['tiny' + i, i])),
+  };
+  const result = capEnvelopeData(input, { fullView: 'cleo briefing --full' });
+  expect(result.bytes).toBeLessThanOrEqual(8192);
+  expect(result.data).toMatchObject({
+    resume: {
+      totals: summary.totals,
+      projectAnchors: {
+        roots: [
+          {
+            task: {
+              liveness: 'unknown',
+              linkedPrs: [{ ...pr, verdicts: [verdicts[999], verdicts[0]] }],
+            },
+          },
+        ],
+      },
+    },
+    _capped: { trimmed: ['/'] },
+  });
+  expect(pr.verdicts).toHaveLength(1000);
+});
+
+it('retains nested entry points after the smaller middleware cap and an unshrinkable sibling cut', () => {
+  const projectAnchors = {
+    projectId: 'axiom',
+    roots: [{ reference: { id: 'T12' } }],
+    index: { reference: { slug: 'all-work' }, status: 'resolved' },
+    continuation: {
+      reference: { id: 'T18' },
+      status: 'resolved',
+      task: { title: 'A'.repeat(96) + ' · cleo show T18 --field /data/task/notes/25' },
+    },
+  };
+  const essential = {
+    projectAnchors,
+    totals: { all: 4206 },
+    open: { active: 19 },
+    next: 'cleo resume',
+    registeredJobs: {
+      available: true,
+      counts: { held: 4, running: 1, unknown: 0, gone: 0 },
+      preview: Array.from({ length: 4 }, (_, i) => ({
+        id: 'job_' + i,
+        state: 'gone',
+        purpose: 'p'.repeat(96),
+        holdReason: 'r'.repeat(96),
+      })),
+      truncated: true,
+      cli: 'cleo session job list',
+      mcp: 'cleo_session_job_list {}',
+    },
+  };
+  const ready = Array.from({ length: 900 }, (_, i) => 'T' + i);
+  const resume = { ...essential, ready, waitingOn: { owner: { total: 900, ids: ready } } };
+  for (const extras of [{}, Object.fromEntries(ready.map((id) => [id, 1]))]) {
+    const cut = capEnvelopeData(
+      { resume, ...extras },
+      { fullView: 'cleo briefing --full', capBytes: 6553 },
+    );
+    expect(cut.bytes).toBeLessThanOrEqual(6553);
+    expect(cut.data).toMatchObject({ resume: essential, _truncated: true });
+    expect(ready).toHaveLength(900);
+  }
+  const tight = capEnvelopeData({ resume }, { fullView: 'cleo briefing --full', capBytes: 1200 });
+  expect(tight.bytes).toBeLessThanOrEqual(1200);
+  expect(tight.data).toMatchObject({
+    resume: { ...essential, registeredJobs: { ...essential.registeredJobs, preview: [] } },
+  });
+  expect(essential.registeredJobs.preview).toHaveLength(4);
+});
+
+it('keeps ranked memory and whole fetch commands through both startup paths (T15394)', () => {
+  const lesson = {
+    id: 'O-17',
+    rule: 'Check ownership before restarting the watcher',
+    scope: 'project',
+    _next: { fetch: 'cleo memory fetch O-17' },
+  };
+  const ref = { id: 'D42', scope: 'global', _next: { fetch: 'cleo memory fetch D42' } };
+  const input = {
+    lastSession: { handoff: { note: 'Keep the hold' } },
+    lessons: [lesson, { rule: 'history'.repeat(4000) }],
+    currentGuidance: [{ ...ref, title: '長'.repeat(2000) }],
+  };
+  const expected = { lessons: [lesson], currentGuidance: [ref], lastSession: input.lastSession };
+  const direct = capEnvelopeData(input, { fullView: 'cleo briefing --full' });
+  const nested = capEnvelopeData({ id: 's', briefing: input }, { fullView: 'cleo session show' });
+  expect(direct.data).toMatchObject(expected);
+  expect(nested.data).toMatchObject({ id: 's', briefing: expected });
+  const crowded = {
+    ...input,
+    lessons: [{ ...lesson, rule: 'a'.repeat(260) }],
+    currentGuidance: [{ ...ref, title: 'b'.repeat(245) }],
+    history: Object.fromEntries(Array.from({ length: 500 }, (_, i) => [i, true])),
+  };
+  const tight = capEnvelopeData(crowded, { fullView: 'cleo briefing --full', capBytes: 680 });
+  expect(tight.data).toMatchObject({
+    lessons: [{ id: lesson.id, _next: lesson._next }],
+    currentGuidance: [ref],
+    lastSession: input.lastSession,
+  });
+  expect(tight.bytes).toBeLessThanOrEqual(680);
+  const smaller = capEnvelopeData(crowded, { fullView: 'cleo briefing --full', capBytes: 370 });
+  expect(smaller.data).toMatchObject({
+    lastSession: input.lastSession,
+    _capped: { trimmed: expect.arrayContaining(['/lessons', '/currentGuidance']) },
+  });
+  expect(smaller.bytes).toBeLessThanOrEqual(370);
+  for (const key of ['lessons', 'currentGuidance']) {
+    expect(smaller.data).not.toHaveProperty(key);
+  }
+  expect(direct.bytes).toBeLessThanOrEqual(8192);
+  expect(nested.bytes).toBeLessThanOrEqual(8192);
+  expect(input.lessons).toHaveLength(2);
+});
+
+it('keeps the lead handoff ahead of historical coverage in both cold starts (T15369, Axiom bed61a08)', () => {
+  const continuation = { nextActions: ['Check queue'], blockers: ['Wait for independent review'] };
+  const handoff = {
+    note: 'Lead checkpoint',
+    nextAction: 'Check queue',
+    nextActionTruncation: { step: 2, truncated: true, count: 2, originalChars: 600, limit: 500 },
+    actionPrStatus: 'unknown',
+    continuation,
+  };
+  const stored = { knowledgeCoverage: { reasons: ['x'.repeat(3_600_000)] }, ...handoff };
+  const roots = Array.from({ length: 8 }, (_, i) => ({ reference: { id: 'T' + i } }));
+  const resume = {
+    projectAnchors: { roots },
+    totals: { all: 4233 },
+    open: { ready: 2803 },
+    ready: ['T12'],
+  };
+  const knowledgeCoverage = {
+    status: 'stale',
+    reasonCount: 20000,
+    detailsCommand: 'cleo doctor knowledge',
+  };
+  const briefing = {
+    knowledgeCoverage: { ...knowledgeCoverage, reasons: ['y'.repeat(2100)] },
+    lastSession: { endedAt: '2026-12-21', handoff: stored },
+    resume,
+    unownedClaims: { items: [{ taskId: 'T1', spawn: null }, { taskId: 'T2' }] },
+  };
+  const expected = {
+    resume,
+    lastSession: { handoff },
+    knowledgeCoverage,
+    unownedClaims: { items: [{ taskId: 'T1', spawn: null }] },
+  };
+  const plain = capEnvelopeData(briefing, { fullView: 'cleo briefing --full', capBytes: 6553 });
+  expect(plain.data).toMatchObject(expected);
+  expect(plain.bytes).toBeLessThanOrEqual(6553);
+  const start = capEnvelopeData(
+    { id: 'session', briefing, previousDebrief: { handoff: stored } },
+    { fullView: 'cleo session show' },
+  );
+  expect(start.data).toMatchObject({
+    id: 'session',
+    briefing: expected,
+    previousDebrief: { handoff },
+  });
+  expect(start.bytes).toBeLessThanOrEqual(8192);
+  const { resume: _missing, ...noBoard } = briefing;
+  const degraded = capEnvelopeData(
+    {
+      id: 'session',
+      instructionDelivery: { log: 'x'.repeat(50_000) },
+      briefing: noBoard,
+      previousHandoff: stored,
+    },
+    { fullView: 'cleo session show' },
+  );
+  expect(degraded.data).toMatchObject({
+    id: 'session',
+    briefing: { lastSession: { handoff }, unownedClaims: expected.unownedClaims },
+    previousHandoff: handoff,
+  });
+  expect(degraded.bytes).toBeLessThanOrEqual(8192);
+  const heavyRoots = roots.map((root) => ({
+    ...root,
+    status: 'resolved',
+    task: {
+      linkedPrs: Array.from({ length: 20 }, (_, prNumber) => ({
+        prNumber,
+        headSha: 'a'.repeat(40),
+      })),
+    },
+  }));
+  const crowded = capEnvelopeData(
+    { ...briefing, resume: { ...resume, projectAnchors: { roots: heavyRoots } } },
+    { fullView: 'cleo briefing --full', capBytes: 6553 },
+  );
+  expect(crowded.data).toMatchObject({ ...expected, _capped: { trimmed: ['/'] } });
+  expect(Object.keys(crowded.data as object).slice(0, 3)).toEqual([
+    'resume',
+    'unownedClaims',
+    'lastSession',
+  ]);
+  expect(heavyRoots[0]?.task.linkedPrs).toHaveLength(20);
+  expect(stored.knowledgeCoverage.reasons[0]).toHaveLength(3_600_000);
+});
 
 const FULL_TASK = {
   id: 'T9922',

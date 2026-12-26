@@ -21,6 +21,7 @@ import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync }
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { withheldRecoveryCommands } from '@cleocode/core/sessions/briefing-recovery';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
@@ -51,7 +52,10 @@ function sandboxEnv(home: string): NodeJS.ProcessEnv {
 }
 
 /** Run the built CLI synchronously in the sandbox project. */
-function cli(args: string[], extraEnv: NodeJS.ProcessEnv = {}): { json: CliEnvelope; ms: number } {
+function cli(
+  args: string[],
+  extraEnv: NodeJS.ProcessEnv = {},
+): { json: CliEnvelope; ms: number; status: number | null } {
   const t0 = Date.now();
   const r = spawnSync(process.execPath, [CLI_DIST, ...args], {
     cwd: project,
@@ -67,13 +71,20 @@ function cli(args: string[], extraEnv: NodeJS.ProcessEnv = {}): { json: CliEnvel
   } catch {
     throw new Error(`cleo ${args.join(' ')} → status ${r.status}\n${r.stdout}\n${r.stderr}`);
   }
-  return { json, ms };
+  return { json, ms, status: r.status };
 }
 
 /** Minimal LAFS envelope shape read by this test. */
 interface CliEnvelope {
   success: boolean;
-  data?: { id?: string; sessionId?: string; ended?: boolean };
+  data?: {
+    id?: string;
+    sessionId?: string;
+    ended?: boolean;
+    created?: string[];
+    job?: { id: string };
+    restartHold?: { id: string };
+  };
 }
 
 /** Start a session and return its id. */
@@ -132,6 +143,121 @@ describe.skipIf(!CLI_DIST_AVAILABLE)('cleo session end — detached snapshot (T1
     await waitFor(() => !existsSync(join(backupDir(), '.snapshot-gate.lock')), 30_000);
     rmSync(sandbox, { recursive: true, force: true });
   });
+
+  it('T15419: the built passive board pages without recovery and retries stay passive', () => {
+    env.CLEO_WARM = '0';
+    const session = startSession('incumbent');
+    for (const title of ['first area', 'second area']) {
+      expect(
+        cli(
+          [
+            'saga',
+            'create',
+            '--title',
+            title,
+            '--description',
+            'Synthetic project area',
+            '--acceptance',
+            'inspect claims|read board|page tasks|report stale cursor|retain session',
+          ],
+          { CLEO_SESSION_ID: session },
+        ).json.success,
+      ).toBe(true);
+    }
+    const board = ['session', 'board', '--no-prs', '--no-mbx', '--no-git-page', '--limit', '1'];
+    const first = cli(board);
+    expect(first.status).toBe(0);
+    expect(first.json).toMatchObject({
+      success: true,
+      meta: { operation: 'session.board' },
+      data: {
+        mergeQueue: { listing: 'disabled' },
+        tasks: { coverage: { limit: 1, returned: 1, nextCursor: expect.any(String) } },
+      },
+    });
+    expect(first.json.data).not.toHaveProperty('recovery');
+    const tasks = (response: CliEnvelope) =>
+      (response.data as { tasks: { coverage: { nextCursor: string }; items: { id: string }[] } })
+        .tasks;
+    const page = tasks(first.json);
+    const next = [...board, '--cursor', page.coverage.nextCursor];
+    const second = cli(next);
+    expect(second.json.success).toBe(true);
+    expect(tasks(second.json).items).toHaveLength(1);
+    expect(tasks(second.json).items[0]!.id).not.toBe(page.items[0]!.id);
+    const stale = cli([...next, '--state', 'blocked']);
+    expect(stale.status).toBe(6);
+    expect(stale.json).toMatchObject({
+      success: false,
+      error: { codeName: 'E_CURSOR_STALE', fix: expect.stringContaining('cleo session board ') },
+    });
+    expect(cli(['session', 'board', '--jobs', '--limit', '1']).json.success).toBe(true);
+    expect(cli(['session', 'board', '--jobs', '--compact', '--full']).status).toBe(6);
+    expect(cli(['session', 'resume']).json.success).toBe(false);
+    expect(cli(['resume', ...board.slice(2)]).json.data).toHaveProperty('recovery');
+  }, 90_000);
+
+  it('T15364: cold CLI processes retain an unknown-PID hold without inheriting the session', () => {
+    env.CLEO_WARM = '0';
+    const session = startSession('job-owner');
+    const job = ['session', 'job'];
+    const added = cli(
+      [...job, 'add', '--command', 'watch', '--purpose', 'deploy', '--restart', 'check first'],
+      { CLEO_SESSION_ID: session },
+    );
+    const id = added.json.data?.job?.id;
+    if (!id) throw new Error(JSON.stringify(added.json));
+    const reason = 'Wait for the release';
+    const held = cli([...job, 'hold', id, '--reason', reason], { CLEO_SESSION_ID: session });
+    const holdId = held.json.data?.restartHold?.id;
+    if (!holdId) throw new Error(JSON.stringify(held.json));
+
+    // Each lookup and release starts a separate CLI with no original agent or session key.
+    expect(cli(['briefing']).json.data).toMatchObject({
+      resume: {
+        registeredJobs: {
+          counts: { held: 1, unknown: 0 },
+          preview: [{ id, state: 'unknown', holdReason: reason }],
+        },
+      },
+    });
+    expect(cli([...job, 'list', '--id', id]).json.data).toMatchObject({
+      jobs: [{ id, state: 'unknown', restartHold: { id: holdId, reason } }],
+    });
+    expect(cli([...job, 'release', id, '--hold-id', holdId]).json.data).toMatchObject({
+      id,
+      released: holdId,
+    });
+    expect(cli(['resume', '--limit', '1', '--no-prs', '--no-mbx']).json.data).toMatchObject({
+      summary: { registeredJobs: { counts: { held: 0, unknown: 1 } } },
+      stoppedJobs: [],
+    });
+  }, 90_000);
+
+  it('T14963 discloses a truncated action in the session end receipt', () => {
+    const id = startSession('long-action');
+    const end = cli(['session', 'end', '--next-action', 'x'.repeat(600)], {
+      CLEO_SESSION_ID: id,
+      CLEO_SESSION_END_SNAPSHOT: 'inline',
+    });
+    expect(end.json.data).toMatchObject({
+      ended: true,
+      nextActionTruncation: {
+        truncated: true,
+        step: 1,
+        originalChars: 600,
+        limit: 500,
+        count: 1,
+        warning: expect.stringContaining('600'),
+      },
+    });
+    expect(cli(['session', 'handoff']).json.data).toMatchObject({
+      handoff: {
+        nextActionChars: 500,
+        nextActionTruncation: { truncated: true, count: 1, originalChars: 600 },
+      },
+    });
+  }, 60_000);
 
   it('returns at CLI speed and the snapshot appears afterwards', async () => {
     const id = startSession('fast-return');
@@ -195,4 +321,95 @@ describe.skipIf(!CLI_DIST_AVAILABLE)('cleo session end — detached snapshot (T1
       if (!l.result?.snapshotted.includes('tasks')) expect(l.result?.skipped).toBe('covered');
     }
   }, 180_000);
+
+  it('T15369: an independent lead finds the handoff without an old session or task ID', () => {
+    const owner = startSession('outgoing');
+    const session = { CLEO_SESSION_ID: owner };
+    const saga = cli(
+      [
+        'saga',
+        'create',
+        '--title',
+        'Recovery',
+        '--description',
+        'Cold start fixture',
+        '--acceptance',
+        'Board|Ready|Handoff|Blocker|Next',
+      ],
+      session,
+    ).json;
+    const parent = saga.data?.created?.[0];
+    if (!parent) throw new Error(JSON.stringify(saga));
+    const tasks = Array.from({ length: 30 }, (_, i) => ({
+      title: 'Recovery workstream ' + i,
+      type: 'epic',
+      acceptance: ['Checkpoint is visible'],
+    }));
+    const batch = ['add-batch', '--parent', parent, '--params', JSON.stringify({ tasks })];
+    expect(cli([...batch, '--dry-run'], session).json.data).toMatchObject({ insertedCount: 0 });
+    const seeded = cli(batch, session).json;
+    expect(seeded.success, JSON.stringify(seeded)).toBe(true);
+    const note = 'Review the published change. ' + '历史记录。'.repeat(440);
+    const next = 'Check queue';
+    const later = 'Report queue state';
+    const wait = 'Wait for independent review';
+    const end = cli(
+      [
+        'session',
+        'end',
+        '--note',
+        note,
+        '--next-action',
+        next,
+        '--next-action',
+        later,
+        '--blocker',
+        wait,
+      ],
+      { CLEO_SESSION_ID: owner },
+    );
+    expect(end.json.data?.ended).toBe(true);
+    const fresh = join(sandbox, 'new-home');
+    mkdirSync(fresh);
+    env = sandboxEnv(fresh);
+    const incoming = cli(['session', 'start', '--agent', 'incoming', '--briefing']);
+    expect(incoming.json.success).toBe(true);
+    expect(incoming.json.data?.id).not.toBe(owner);
+    const handoff = {
+      note: expect.stringMatching(/^Review the published change/),
+      nextAction: next,
+      continuation: { nextActions: [next, later], blockers: [wait] },
+    };
+    expect(incoming.json.data).toMatchObject({ briefing: { lastSession: { handoff } } });
+    const brief = cli(['briefing']).json.data;
+    expect(brief).toMatchObject({ lastSession: { handoff }, _truncated: true });
+    expect(Object.keys(brief ?? {}).slice(0, 2)).toEqual(['resume', 'lastSession']);
+    const full = cli(['briefing', '--full']).json.data as Record<string, unknown>;
+    expect(full['lastSession']).toMatchObject({
+      handoff: { ...handoff, nextActionChars: next.length },
+    });
+    expect(full['resume']).toMatchObject({ totals: { all: tasks.length + 1 } });
+    expect(Buffer.byteLength(JSON.stringify(full))).toBeGreaterThan(8192);
+    const commands = withheldRecoveryCommands({ _withheld: { currentGuidance: 1024 } }, 'global');
+    const scoped = commands?.['currentGuidance']?.split(' ').slice(1);
+    expect(scoped).toBeDefined();
+    const read = spawnSync(process.execPath, [CLI_DIST, ...(scoped ?? [])], {
+      cwd: project,
+      env,
+      encoding: 'utf8',
+      timeout: 60_000,
+    });
+    expect(read.status, read.stdout).toBe(0);
+    expect(JSON.parse(read.stdout)).toEqual(full['currentGuidance']);
+    for (const key of Object.keys(full)) {
+      const pointer = '/data/' + key;
+      const { stdout, status } = spawnSync(
+        process.execPath,
+        [CLI_DIST, 'briefing', '--field', pointer],
+        { cwd: project, env, encoding: 'utf8', timeout: 60_000 },
+      );
+      expect(status, pointer).toBe(0);
+      if (key === 'resume') expect(JSON.parse(stdout)).toEqual(full[key]);
+    }
+  }, 90_000);
 });

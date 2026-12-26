@@ -8,6 +8,7 @@
 import { execFileSync } from 'node:child_process';
 import { existsSync } from 'node:fs';
 import { join } from 'node:path';
+import { findOnPath } from '@cleocode/paths';
 import type { Provider } from '../../types.js';
 import { debug } from '../logger.js';
 import { getPlatformLocations, resolveProviderProjectPath } from '../paths/standard.js';
@@ -60,13 +61,8 @@ const DEFAULT_DETECTION_CACHE_TTL_MS = 30_000;
 let detectionCache: DetectionCacheState | null = null;
 
 function checkBinary(binary: string): boolean {
-  try {
-    const cmd = process.platform === 'win32' ? 'where' : 'which';
-    execFileSync(cmd, [binary], { stdio: 'pipe' });
-    return true;
-  } catch {
-    return false;
-  }
+  // In process: a `which` per provider cost ~50 ms of every briefing (T15476).
+  return findOnPath(binary) !== null;
 }
 
 function checkDirectory(dir: string): boolean {

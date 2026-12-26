@@ -478,8 +478,8 @@ function checkLafsNapi(): DependencyCheckResult {
  *
  * worktree-napi stays a "feature" dependency on purpose (T14861 review): a stale or missing
  * addon is reported as a doctor warning with the rebuild command, never as a failed required
- * dependency, because only worktree locking needs it (those calls refuse with the same
- * command) and the rest of CLEO keeps working. Published packages ship the prebuilt addon.
+ * dependency. Worktree locking and macOS process identity checks need the addon,
+ * while other commands keep working. Published packages ship the prebuilt addon.
  *
  * @param status - The addon status; the default loads this install's addon.
  * @returns The dependency result.
@@ -505,7 +505,13 @@ export function checkWorktreeNapi(
       ...base,
       installed: true,
       healthy: false,
-      error: `worktree-napi addon is stale: it lacks ${status.missing.join(', ')}, so worktree locks and spawns refuse`,
+      error: [
+        `worktree-napi addon is stale: it lacks ${status.missing.join(', ')}.`,
+        ...(status.missing.includes('readProcessBsdInfo')
+          ? ['Detached leads cannot verify process identity on macOS.']
+          : []),
+        ...(status.missing.includes('tryLockFile') ? ['Worktree locks and spawns refuse.'] : []),
+      ].join(' '),
       suggestedFix: `In a source checkout run from the repo root: ${status.fix}; otherwise reinstall @cleocode/worktree`,
     };
   }

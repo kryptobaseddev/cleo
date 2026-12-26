@@ -22,7 +22,10 @@ import type {
   TaskStatus,
   TaskType,
 } from './index.js';
+import type { SearchBrainCompactParams } from './memory/search.js';
 import type { AdminExportParams, AdminImportParams } from './operations/admin.js';
+import type { MemoryFetchParams } from './operations/memory.js';
+import type { SessionStatusParams } from './operations/session.js';
 
 // ============================================================================
 // Supporting types (previously scattered across core modules)
@@ -348,8 +351,8 @@ export interface SessionsAPI {
   }): Promise<unknown>;
   /** End the current session. */
   end(params?: { note?: string }): Promise<unknown>;
-  /** Get current session status. */
-  status(): Promise<unknown>;
+  /** Inspect a named session or get current session status. */
+  status(params?: SessionStatusParams): Promise<unknown>;
   /** Resume an existing session. */
   resume(sessionId: string): Promise<unknown>;
   /** List sessions with optional filters. */
@@ -402,14 +405,24 @@ export interface SessionsAPI {
 export interface MemoryAPI {
   /** Record a brain observation. */
   observe(params: { text: string; title?: string; type?: BrainObservationType }): Promise<unknown>;
-  /** Find brain entries by query. */
-  find(params: {
-    query: string;
-    limit?: number;
-    tables?: Array<'decisions' | 'patterns' | 'learnings' | 'observations'>;
-  }): Promise<unknown>;
+  /** Search this project's memory, including labeled evidence for decision queries. */
+  find(
+    params: Pick<
+      SearchBrainCompactParams,
+      | 'query'
+      | 'limit'
+      | 'tables'
+      | 'includePartial'
+      | 'includeHistory'
+      | 'dateStart'
+      | 'dateEnd'
+      | 'since'
+      | 'peerId'
+      | 'includeGlobal'
+    >,
+  ): Promise<unknown>;
   /** Fetch brain entries by IDs. */
-  fetch(params: { ids: string[] }): Promise<unknown>;
+  fetch(params: MemoryFetchParams): Promise<unknown>;
   /** Get temporal context around an anchor entry. */
   timeline(params: { anchor: string; depthBefore?: number; depthAfter?: number }): Promise<unknown>;
   /** Search brain entries. */

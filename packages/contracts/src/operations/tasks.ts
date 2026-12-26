@@ -50,9 +50,9 @@ import type {
   TaskMutationEnvelope,
   TaskMutationWarning,
   TaskPlanResult,
-  TaskTreeNode,
   TaskView,
 } from '../tasks/index.js';
+import type { TasksTreeParamsInput, WorkGraphTreeResult } from '../workgraph.js';
 import type { DocsType } from './docs.js';
 import type { JsonSchema, OperationInputContract } from './input-contract.js';
 
@@ -136,21 +136,17 @@ export interface TasksListResult {
 /**
  * Parameters for `tasks.find`.
  *
- * @remarks
- * Re-synced to match `taskFind(projectRoot, query, limit, options)` in the
- * dispatch layer. Legacy contract exposed only `{query, limit}` and hid
- * the 7 additional filter options agents actually need.
- *
- * @task T963 — contract↔impl drift reconciliation (T910 audit)
+ * Supply text, an ID or a filter (status, kind, label, parent or urgent=true).
+ * The search engine rejects requests without a selector.
  */
 export interface TasksFindParams {
-  /** Free-text search query. @task T963 */
-  query: string;
+  /** Free-text search query or full task ID. */
+  query?: string;
   /** Max results. @task T963 */
   limit?: number;
-  /** Exact task ID lookup (bypasses search). @task T963 */
+  /** Case-insensitive task ID fragment. */
   id?: string;
-  /** When true, require exact string match instead of fuzzy. @task T963 */
+  /** Require a case-sensitive full title match. */
   exact?: boolean;
   /** Explicitly allow character-subsequence matching. Default is lexical. */
   fuzzy?: boolean;
@@ -254,6 +250,10 @@ export interface TasksShowParams {
   history?: boolean;
   /** When true, include expanded relation/doc ID lists alongside compact counts. */
   relations?: boolean;
+  /** Return this many complete task notes in storage order, starting at the tail. */
+  recentNotes?: number;
+  /** Exclusive zero-based end from the previous page. Stable across appends. */
+  beforeNote?: number;
 }
 
 /**
@@ -392,22 +392,10 @@ export interface TaskShowAcRowEntry {
   text: string;
 }
 
-// tasks.tree dispatch params (with optional withBlockers flag — dispatch alias)
-export interface TasksTreeDispatchParams {
-  taskId?: string;
-  withBlockers?: boolean;
-}
-/**
- * Result of `tasks.tree` — the hierarchical task tree.
- *
- * @task T1703
- */
-export interface TasksTreeDispatchResult {
-  /** Hierarchical tree of task nodes. */
-  tree: TaskTreeNode[];
-  /** Total number of nodes (tasks) in the tree. */
-  totalNodes: number;
-}
+/** The dispatch operation takes a root. Use core taskTree for the legacy nested tree. */
+export type TasksTreeDispatchParams = TasksTreeParamsInput;
+/** A bounded page of descendants with containment edges and one-based depth. */
+export type TasksTreeDispatchResult = WorkGraphTreeResult;
 
 // tasks.blockers dispatch params (with optional analyze/limit)
 export interface TasksBlockersQueryParams {
@@ -1457,6 +1445,8 @@ export interface TasksAddBatchParams {
   }>;
   /** Optional default parent ID applied when a task spec omits `parent`. */
   defaultParent?: string;
+  /** Reject the batch when the parent's retained claim generation differs (task/v1 fencing). */
+  expectedEpoch?: number;
   /**
    * Dry-run mode: validate each spec and return predicted IDs without
    * writing to the database. Created count is always 0 in dry-run.
@@ -1662,7 +1652,18 @@ export interface TasksUpdateQueryParams {
   priority?: string;
   /** Project-defined task phase, persisted independently of pipelineStage. */
   phase?: string;
-  notes?: string;
+  /** One note or an ordered batch to append atomically. Checkpoints take one note. */
+  notes?: string | string[];
+  /** Bind the exact note as the next action to a PR linked to a project root. */
+  checkpointPr?: number;
+  /** Digest of the ambiguous handoff to confirm for review with checkpointPr. */
+  confirmDirection?: string;
+  /** Bind the action to a separate, open task in this project when no PR is in flight. */
+  checkpointTask?: string;
+  /** Explicit holds for this checkpoint, independent of task status. */
+  checkpointBlockers?: string[];
+  /** Retire the saved lead handoff. A plain note always keeps it. */
+  retireHandoff?: boolean;
   labels?: string[];
   addLabels?: string[];
   removeLabels?: string[];
@@ -1726,6 +1727,10 @@ export interface TasksUpdateQueryParams {
    * @task T12800
    */
   expectedUpdatedAt?: string;
+  /** Reject the update when the retained claim generation differs (task/v1 fencing). */
+  expectedEpoch?: number;
+  /** Act across a live holder only under a verified owner-delegated task/v1 grant. */
+  forceClaim?: boolean;
 }
 /**
  * Result of `tasks.update` — the updated task record with change list.
@@ -1830,6 +1835,8 @@ export interface TasksCompleteQueryParams {
    * @task T12800
    */
   expectedUpdatedAt?: string;
+  /** Reject completion when the retained claim generation differs (task/v1 fencing). */
+  expectedEpoch?: number;
   /**
    * Skip worktree integration (`--no-integrate`): the task branch and worktree
    * are left untouched (T14053).
@@ -1999,6 +2006,10 @@ export interface TasksClaimParams {
   takeOver?: boolean;
   /** Take over a LIVE lease held by another session (`--force-claim`, audited). */
   forceClaim?: boolean;
+  /** Reject the claim when the retained claim generation differs (task/v1 fencing). */
+  expectedEpoch?: number;
+  /** Optional progress note appended atomically with the claim renewal. */
+  note?: string;
 }
 /**
  * Result of `tasks.claim` — the lease now held.
@@ -2057,6 +2068,14 @@ export interface TasksUnclaimParams {
   taskId: string;
   /** Release a lease held by ANOTHER session (`--force-claim`, audited). */
   forceClaim?: boolean;
+  /** Reject the release when the retained claim generation differs (task/v1 fencing). */
+  expectedEpoch?: number;
+  /** Reserve the released task for one full target mailbox address (task/v1 handoff). */
+  reserveFor?: string;
+  /** ISO-8601 reservation expiry, at most 15 minutes ahead and never past the intent horizon. */
+  reserveUntil?: string;
+  /** Handoff note appended atomically with the release. */
+  note?: string;
   /** T14776: release even though the task worktree holds unsaved work (needs `reason`, audited). */
   abandonLocal?: boolean;
   /** T14776: why the unsaved local work may be left behind. */
@@ -2755,6 +2774,7 @@ export const TASKS_ADD_BATCH_INPUT_SCHEMA: JsonSchema = {
       },
     },
     defaultParent: { type: 'string' },
+    expectedEpoch: { type: 'number', minimum: 0 },
     dryRun: { type: 'boolean' },
   },
 };
@@ -2821,7 +2841,17 @@ export const TASKS_UPDATE_INPUT_SCHEMA: JsonSchema = {
     },
     priority: { type: 'string', enum: ['low', 'medium', 'high', 'critical'] },
     phase: { type: 'string' },
-    notes: { type: 'string' },
+    notes: {
+      type: ['string', 'array'],
+      pattern: '\\S',
+      minItems: 1,
+      items: { type: 'string', pattern: '\\S' },
+    },
+    checkpointPr: { type: 'integer', minimum: 1 },
+    confirmDirection: { type: 'string', pattern: '^[a-f0-9]{64}$' },
+    checkpointTask: { type: 'string', minLength: 1 },
+    checkpointBlockers: { type: 'array', items: { type: 'string', minLength: 1 } },
+    retireHandoff: { type: 'boolean' },
     labels: { type: 'array', items: { type: 'string' } },
     addLabels: { type: 'array', items: { type: 'string' } },
     removeLabels: { type: 'array', items: { type: 'string' } },
@@ -2878,6 +2908,7 @@ export const TASKS_UPDATE_INPUT_SCHEMA: JsonSchema = {
     },
     removeRelates: { type: 'array', items: { type: 'string' } },
     expectedUpdatedAt: { type: 'string', minLength: 1 },
+    expectedEpoch: { type: 'number', minimum: 0 },
   },
 };
 

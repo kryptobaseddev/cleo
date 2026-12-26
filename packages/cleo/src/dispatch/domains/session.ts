@@ -3,7 +3,7 @@
  *
  * Handles session lifecycle operations: status, list, show, start, end,
  * resume, suspend, gc, record.decision, decision.log,
- * context.drift, record.assumption, handoff.show, briefing.show, find.
+ * context.drift, record.assumption, handoff.show, briefing.show, board, find.
  *
  * All operations delegate to native engine functions from session-engine.
  * Param extraction is type-safe via OpsFromCore inference (T1444 — T1435
@@ -17,7 +17,10 @@
  * @task T1489 — sole-source Params/Result aliases via contracts re-exports
  */
 
+import { hash } from 'node:crypto';
+import { realpathSync } from 'node:fs';
 import type {
+  SessionOps as SessionContracts,
   SessionEndParams,
   SessionGcParams,
   SessionHandoffShowParams,
@@ -26,10 +29,12 @@ import type {
   SessionResumeParams,
   SessionShowParams,
   SessionStartParams,
+  SessionStatusParams,
   SessionSuspendParams,
 } from '@cleocode/contracts';
 import { getLogger } from '@cleocode/core/logger';
 import { getProjectRoot } from '@cleocode/core/project-scope';
+import type { ResumeBoardOptions } from '@cleocode/core/sessions/resume-board.js';
 import {
   defineTypedHandler,
   lafsError,
@@ -50,12 +55,6 @@ const sessionAdopt = lazyOperation(
 );
 const sessionBriefing = lazyOperation(
   async () => (await import('@cleocode/core/session/engine-ops')).sessionBriefing,
-);
-const sessionComputeDebrief = lazyOperation(
-  async () => (await import('@cleocode/core/session/engine-ops')).sessionComputeDebrief,
-);
-const sessionComputeHandoff = lazyOperation(
-  async () => (await import('@cleocode/core/session/engine-ops')).sessionComputeHandoff,
 );
 const sessionContextDrift = lazyOperation(
   async () => (await import('@cleocode/core/session/engine-ops')).sessionContextDrift,
@@ -106,8 +105,8 @@ const sessionSuspend = lazyOperation(
   async () => (await import('@cleocode/core/session/engine-ops')).sessionSuspend,
 );
 
-async function sessionStatusOp() {
-  return sessionStatus(getProjectRoot());
+async function sessionStatusOp(params: SessionStatusParams) {
+  return sessionStatus(getProjectRoot(), params.sessionId);
 }
 
 async function sessionListOp(params: NonNullable<Parameters<typeof sessionList>[1]>) {
@@ -147,6 +146,288 @@ async function sessionHandoffShowOp(params: SessionHandoffShowParams) {
   return sessionHandoff(getProjectRoot(), scopeFilter);
 }
 
+/** Query only. CLI resume separately opts into reconciling orphaned sessions. */
+async function sessionBoardOp(
+  params: Pick<
+    ResumeBoardOptions,
+    'state' | 'limit' | 'cursor' | 'gitCursor' | 'gitPage' | 'prs' | 'mbx'
+  > & {
+    jobs?: boolean;
+    workers?: boolean;
+    lead?: boolean;
+    resume?: boolean;
+    compact?: boolean;
+    crashCheckpoint?: boolean;
+  },
+) {
+  const {
+    computeFittedResumeBoard,
+    computeLeadContinuity,
+    readLeadCheckpointRecovery,
+    readResumeEpicPage,
+    readResumeJobs,
+    ResumeCursorStaleError,
+    RESUME_STATE_ORDER,
+    RESUME_MAX_LIMIT,
+  } = await import('@cleocode/core/sessions/resume-board.js');
+  const invalid = (message: string) => ({
+    success: false as const,
+    // @sync-invariant none:input-shape Reject unsupported query parameters before reading the board.
+    error: { code: 'E_VALIDATION', message },
+  });
+  const extra = Object.keys(params).find(
+    (key) =>
+      ![
+        'state',
+        'limit',
+        'cursor',
+        'gitCursor',
+        'gitPage',
+        'prs',
+        'mbx',
+        'jobs',
+        'workers',
+        'lead',
+        'resume',
+        'compact',
+        'crashCheckpoint',
+      ].includes(key),
+  );
+  if (extra !== undefined) return invalid(`Unsupported project board parameter: ${extra}`);
+  const { state, limit, cursor, gitCursor, gitPage, prs, mbx } = params;
+  if (gitPage !== undefined && typeof gitPage !== 'boolean')
+    return invalid('gitPage must be a boolean');
+  if (gitPage === false && gitCursor !== undefined)
+    return invalid('A Git cursor requires the Git page');
+  if (params.jobs && gitPage) return invalid('Job inspection cannot request a Git page');
+  if (state !== undefined && !RESUME_STATE_ORDER.includes(state))
+    return invalid(`state must be one of ${RESUME_STATE_ORDER.join(', ')}`);
+  if (limit !== undefined && (!Number.isInteger(limit) || limit < 1 || limit > RESUME_MAX_LIMIT))
+    return invalid(`limit must be an integer from 1 to ${RESUME_MAX_LIMIT}`);
+  if ([prs, mbx, params.jobs].some((v) => v !== undefined && typeof v !== 'boolean'))
+    return invalid('prs, mbx and jobs must be booleans');
+  if ([cursor, gitCursor].some((v) => v !== undefined && (typeof v !== 'string' || !v.trim())))
+    return invalid('cursor and gitCursor must be nonempty strings');
+  if (params.compact !== undefined && typeof params.compact !== 'boolean')
+    return invalid('compact must be a boolean');
+  if (params.lead !== undefined && typeof params.lead !== 'boolean')
+    return invalid('lead must be a boolean');
+  if (params.crashCheckpoint !== undefined && typeof params.crashCheckpoint !== 'boolean')
+    return invalid('crashCheckpoint must be a boolean');
+  if (params.workers !== undefined && typeof params.workers !== 'boolean')
+    return invalid('workers must be a boolean');
+  if (params.resume !== undefined && typeof params.resume !== 'boolean')
+    return invalid('resume must be a boolean');
+  if (params.resume) {
+    if (Object.entries(params).some(([k, v]) => !['resume', 'prs', 'mbx'].includes(k) && v))
+      return invalid('Use resume with only the prs and mbx settings');
+    const view = await computeLeadContinuity(getProjectRoot(), { prs, mbx });
+    if (view) return { success: true as const, data: view };
+    // No typed handoff: the board below, as `cleo resume` prints it.
+  }
+  if (params.workers) {
+    if (
+      params.lead ||
+      params.crashCheckpoint ||
+      params.jobs ||
+      params.compact ||
+      state !== undefined ||
+      limit !== undefined ||
+      gitPage ||
+      gitCursor !== undefined ||
+      prs ||
+      mbx
+    )
+      return invalid('Use workers alone or with its recheck, retry review or release page cursor');
+    if (
+      cursor !== undefined &&
+      !/^(?:workers|ack-retries|releases\.[1-9]\d{0,14})\.[A-Za-z0-9_-]{43}$/.test(cursor)
+    )
+      return invalid(
+        'Pass a worker recheck cursor or a cursor from reviewRetries or finishedOmitted',
+      );
+    const [{ readResumeWorkers }, { OrcaExecutionBackend }] = await Promise.all([
+      import('@cleocode/core/sessions/resume-workers.js'),
+      import('@cleocode/adapters/orca-execution'),
+    ]);
+    return readResumeWorkers(
+      getProjectRoot(),
+      (root) => new OrcaExecutionBackend().activeWorkers(root),
+      cursor,
+    );
+  }
+  if (params.crashCheckpoint && !params.lead) return invalid('crashCheckpoint requires lead');
+  if (params.lead) {
+    if (params.crashCheckpoint) {
+      if (
+        params.jobs ||
+        state !== undefined ||
+        (cursor !== undefined && !['previous', 'tasks', 'workers'].includes(cursor)) ||
+        gitCursor !== undefined ||
+        limit !== undefined ||
+        gitPage !== undefined ||
+        prs !== undefined ||
+        mbx !== undefined ||
+        params.compact !== undefined
+      )
+        return invalid(
+          'Use crashCheckpoint with lead alone, or with cursor=previous, tasks or workers',
+        );
+      if (cursor === 'tasks' || cursor === 'workers') {
+        const { readLeadCheckpointItems } = await import(
+          '@cleocode/core/sessions/lead-checkpoint.js'
+        );
+        return {
+          success: true as const,
+          data: await readLeadCheckpointItems(getProjectRoot(), cursor),
+        };
+      }
+      return {
+        success: true as const,
+        data: await readLeadCheckpointRecovery(getProjectRoot(), cursor === 'previous'),
+      };
+    }
+    if (
+      params.jobs ||
+      state !== undefined ||
+      gitCursor !== undefined ||
+      limit !== undefined ||
+      gitPage
+    )
+      return invalid(
+        'Use lead with only an optional recheck cursor, compact, prs and mbx settings',
+      );
+    if (cursor?.startsWith('holds.')) {
+      const { readSessionHoldPage } = await import('@cleocode/core/sessions/handoff.js');
+      const page = await readSessionHoldPage(getProjectRoot(), cursor);
+      return page
+        ? { success: true as const, data: page }
+        : invalid('Restart the session hold read with --cursor holds.first');
+    }
+    // A plain lead cursor never requests notes on drift. Only a host that
+    // deliberately passes the separately issued refresh cursor opts in.
+    const refresh = cursor?.match(/^refresh\.([A-Za-z0-9_-]{43})\.[A-Za-z0-9_-]{43}$/);
+    if (cursor !== undefined && !refresh && !/^lead\.[A-Za-z0-9_-]{43}$/.test(cursor))
+      return invalid('Pass recheckCursor, refreshCursor or omit cursor');
+    const { readResumeLead } = await import('@cleocode/core/sessions/resume-board.js');
+    const root = getProjectRoot();
+    const board = await readResumeLead(
+      root,
+      mbx !== false,
+      prs === true,
+      params.compact === true,
+      !!refresh,
+    );
+    // Bind the old digest to its scope independently of mutable evidence.
+    // This is a consistency check, never a credential or a transfer.
+    const bind = (digest: string) => {
+      const scope = [
+        realpathSync(root),
+        board.projectId,
+        mbx !== false,
+        prs === true,
+        params.compact === true,
+        digest,
+      ];
+      return 'refresh.' + digest + '.' + hash('sha256', JSON.stringify(scope), 'base64url');
+    };
+    const canRefresh = !!board.projectId && prs === true;
+    const previous = refresh?.[1];
+    const scoped = previous && canRefresh && bind(previous) === cursor;
+    if (cursor === undefined || (scoped && board.recheckCursor !== 'lead.' + previous)) {
+      if (canRefresh && board.recheckCursor) {
+        const expanded = { ...board, refreshCursor: bind(board.recheckCursor.slice(5)) };
+        // Optional metadata cannot displace evidence or a normal recheck.
+        if (Buffer.byteLength(JSON.stringify(expanded)) <= 8192 - 24)
+          return { success: true as const, data: expanded };
+      }
+      return { success: true as const, data: board };
+    }
+    if (!scoped && board.recheckCursor !== cursor) {
+      return {
+        success: false as const,
+        error: {
+          // @sync-invariant none:local-only A passive check never changes sessions or claims.
+          code: 'E_CURSOR_STALE',
+          exitCode: 6,
+          message: 'Lead evidence changed or cannot be rechecked. Discard the retained board.',
+          fix: `Run cleo session board --lead${mbx === false ? ' --no-mbx' : ''}${prs ? ' --prs' : ''}${params.compact ? ' --compact' : ''} or cleo_session_board with lead=true${mbx === false ? ', mbx=false' : ''}${prs ? ', prs=true' : ''}${params.compact ? ', compact=true' : ''} and no cursor.`,
+        },
+      };
+    }
+    return {
+      success: true as const,
+      data: {
+        leadTransfer: board.leadTransfer,
+        unchanged: true,
+        authority: board.authority,
+        projectId: board.projectId,
+        incumbent: board.incumbent,
+        prCheck: board.prCheck,
+        actionPrStatus: board.actionPrStatus,
+        ...('checkpointAge' in board && { checkpointAge: board.checkpointAge }),
+      },
+    };
+  }
+  if (params.jobs && params.compact) return invalid('compact cannot be used with jobs');
+  if (params.jobs) {
+    const result = await readResumeJobs(getProjectRoot(), {
+      state,
+      limit,
+      cursor,
+      gitCursor,
+      prs,
+      mbx,
+    });
+    return 'error' in result ? invalid(result.error) : { success: true as const, data: result };
+  }
+  if (cursor?.startsWith('epics.'))
+    return readResumeEpicPage(getProjectRoot(), { cursor, state, gitCursor, prs, mbx, gitPage });
+  try {
+    const result = await computeFittedResumeBoard(getProjectRoot(), {
+      state,
+      limit,
+      cursor,
+      gitCursor,
+      gitPage,
+      prs,
+      mbx,
+      reconcile: false,
+    });
+    if (!result.withinBudget) {
+      return {
+        success: false as const,
+        error: {
+          // @sync-invariant none:local-only The read-only board exceeds the local response budget.
+          code: 'E_MVI_BUDGET_EXCEEDED',
+          exitCode: 6,
+          message: 'Even one task exceeds the board budget',
+          fix: 'Try limit 1 with prs and mbx set to false.',
+        },
+      };
+    }
+    const { board, ...budget } = params.compact
+      ? (await import('@cleocode/core/dispatch/mvi-projection')).compactResumeBoard(result)
+      : result;
+    return { success: true as const, data: { ...board, _budgetEnforcement: budget } };
+  } catch (error) {
+    if (error instanceof ResumeCursorStaleError) {
+      return {
+        success: false as const,
+        error: {
+          code: error.code,
+          exitCode: 6,
+          message: error.message,
+          fix: error.restartFix(params.compact, 'cleo session board'),
+        },
+      };
+    }
+    if (error instanceof Error && /^not a (?:cleo resume|Git) cursor;/.test(error.message))
+      return invalid(error.message);
+    throw error;
+  }
+}
+
 async function sessionBriefingShowOp(params: NonNullable<Parameters<typeof sessionBriefing>[1]>) {
   return sessionBriefing(getProjectRoot(), params);
 }
@@ -159,6 +440,8 @@ async function sessionEndOp(params: SessionEndParams) {
   // T11346 — thread the optional explicit sessionId through. When absent,
   // sessionEnd resolves the caller's session env-first (never another agent's).
   return sessionEnd(getProjectRoot(), params.note, {
+    nextAction: params.nextAction,
+    continuation: params.continuation,
     sessionSummary: params.sessionSummary,
     ...(params.sessionId ? { sessionId: params.sessionId } : {}),
   });
@@ -252,7 +535,86 @@ async function sessionLintOp(params: SessionLintParams) {
   }
 }
 
+async function sessionJobListOp(
+  params: SessionContracts['job.list'][0],
+): Promise<SessionContracts['job.list'][1]> {
+  const { listBackgroundJobs } = await import('@cleocode/core/sessions/background-jobs.js');
+  const jobs = await listBackgroundJobs(getProjectRoot());
+  // Agent inspection omits launch arguments and log paths. The board provides
+  // recovery instructions for unheld jobs whose processes have exited.
+  return {
+    jobs: jobs
+      .filter(
+        (job) =>
+          (params.id === undefined || params.id === job.id) &&
+          (!params.gone || job.state === 'gone'),
+      )
+      .map(({ id, purpose, pid, sessionId, state, goneReason, nonDurable, restartHold }) => ({
+        id,
+        purpose,
+        pid,
+        sessionId,
+        state,
+        goneReason,
+        nonDurable,
+        restartHold,
+      })),
+  };
+}
+
+async function sessionJobHoldOp(
+  params: SessionContracts['job.hold'][0],
+): Promise<SessionContracts['job.hold'][1]> {
+  const { holdBackgroundJob } = await import('@cleocode/core/sessions/background-jobs.js');
+  return {
+    id: params.id,
+    restartHold: await holdBackgroundJob(getProjectRoot(), params.id, params.reason),
+  };
+}
+
+async function sessionJobReleaseOp(
+  params: SessionContracts['job.release'][0],
+): Promise<SessionContracts['job.release'][1]> {
+  const { releaseBackgroundJob } = await import('@cleocode/core/sessions/background-jobs.js');
+  return releaseBackgroundJob(getProjectRoot(), params.id, params.holdId);
+}
+
+async function sessionDirectiveListOp(
+  params: SessionContracts['directive.list'][0],
+): Promise<SessionContracts['directive.list'][1]> {
+  const { listLeadDirectives } = await import('@cleocode/core/store/lead-directives.js');
+  return { directives: await listLeadDirectives(getProjectRoot(), params.taskId) };
+}
+
+async function sessionDirectiveAddOp(
+  params: SessionContracts['directive.add'][0],
+): Promise<SessionContracts['directive.add'][1]> {
+  const { addLeadDirective } = await import('@cleocode/core/store/lead-directives.js');
+  return addLeadDirective(getProjectRoot(), params);
+}
+
+async function sessionDirectiveReplaceOp(
+  params: SessionContracts['directive.replace'][0],
+): Promise<SessionContracts['directive.replace'][1]> {
+  const { replaceLeadDirective } = await import('@cleocode/core/store/lead-directives.js');
+  return replaceLeadDirective(getProjectRoot(), params);
+}
+
+async function sessionDirectiveRetireOp(
+  params: SessionContracts['directive.retire'][0],
+): Promise<SessionContracts['directive.retire'][1]> {
+  const { retireLeadDirective } = await import('@cleocode/core/store/lead-directives.js');
+  return retireLeadDirective(getProjectRoot(), params);
+}
+
 const coreOps = {
+  'directive.list': sessionDirectiveListOp,
+  'directive.add': sessionDirectiveAddOp,
+  'directive.replace': sessionDirectiveReplaceOp,
+  'directive.retire': sessionDirectiveRetireOp,
+  'job.list': sessionJobListOp,
+  'job.hold': sessionJobHoldOp,
+  'job.release': sessionJobReleaseOp,
   status: sessionStatusOp,
   list: sessionListOp,
   show: sessionShowOp,
@@ -260,6 +622,7 @@ const coreOps = {
   'decision.log': sessionDecisionLogOp,
   'context.drift': sessionContextDriftOp,
   'handoff.show': sessionHandoffShowOp,
+  board: sessionBoardOp,
   'briefing.show': sessionBriefingShowOp,
   start: sessionStartOp,
   end: sessionEndOp,
@@ -284,14 +647,25 @@ type SessionOps = OpsFromCore<typeof coreOps>;
 // ---------------------------------------------------------------------------
 
 const _sessionTypedHandler = defineTypedHandler<SessionOps>('session', {
+  'directive.list': async (params) =>
+    lafsSuccess(await coreOps['directive.list'](params), 'directive.list'),
+  'directive.add': async (params) =>
+    lafsSuccess(await coreOps['directive.add'](params), 'directive.add'),
+  'directive.replace': async (params) =>
+    lafsSuccess(await coreOps['directive.replace'](params), 'directive.replace'),
+  'directive.retire': async (params) =>
+    lafsSuccess(await coreOps['directive.retire'](params), 'directive.retire'),
+  'job.list': async (params) => lafsSuccess(await coreOps['job.list'](params), 'job.list'),
+  'job.hold': async (params) => lafsSuccess(await coreOps['job.hold'](params), 'job.hold'),
+  'job.release': async (params) => lafsSuccess(await coreOps['job.release'](params), 'job.release'),
   // -------------------------------------------------------------------------
   // Query ops
   // -------------------------------------------------------------------------
 
   // Engine guarantees data on success; fallback mirrors empty-state shape.
   // overrideCount included per T1501 / P0-5.
-  status: async (_params: SessionOps['status'][0]) =>
-    wrapCoreResult(await coreOps.status(), 'status', {
+  status: async (params: SessionOps['status'][0]) =>
+    wrapCoreResult(await coreOps.status(params), 'status', {
       hasActiveSession: false as const,
       session: null,
       taskWork: null,
@@ -353,6 +727,12 @@ const _sessionTypedHandler = defineTypedHandler<SessionOps>('session', {
   'handoff.show': async (params: SessionOps['handoff.show'][0]) =>
     wrapCoreResult(await coreOps['handoff.show'](params), 'handoff.show', null),
 
+  board: async (params: SessionOps['board'][0]) =>
+    wrapCoreResult<Extract<SessionOps['board'][1], { success: true }>['data']>(
+      await coreOps.board(params),
+      'board',
+    ),
+
   'briefing.show': async (params: SessionOps['briefing.show'][0]) =>
     wrapCoreResult(await coreOps['briefing.show'](params), 'briefing.show'),
 
@@ -372,6 +752,9 @@ const _sessionTypedHandler = defineTypedHandler<SessionOps>('session', {
         String(result.error?.code ?? 'E_INTERNAL'),
         result.error?.message ?? 'Unknown error',
         'start',
+        // T15649: the conflict's fix names the resume or replace commands.
+        result.error?.fix,
+        result.error?.details as Record<string, unknown> | undefined,
       );
     }
     if (!result.data) {
@@ -420,89 +803,43 @@ const _sessionTypedHandler = defineTypedHandler<SessionOps>('session', {
     return lafsSuccess(sessionData, 'start');
   },
 
-  // SSoT-EXEMPT: orchestrated post-op pipeline — sessionComputeDebrief, persistSessionMemory,
-  // unbindSession (process-context teardown), refreshMemoryBridge — ADR-058
   end: async (params: SessionOps['end'][0]) => {
     const projectRoot = getProjectRoot();
     // T14708: bulk-end stale sessions. Not the caller's own session end, so
-    // none of the debrief, unbind or bridge work below applies.
+    // none of the unbind or bridge work below applies.
     if (params.stale !== undefined) {
       return wrapCoreResult(
         await sessionEndStale(projectRoot, { stale: params.stale, apply: params.apply === true }),
         'end',
       );
     }
-    // End the session first (T140: pass sessionSummary for structured ingestion)
-    const endResult = await coreOps.end(params);
-
-    if (!endResult.success) {
-      return lafsError(
-        String(endResult.error?.code ?? 'E_INTERNAL'),
-        endResult.error?.message ?? 'Unknown error',
-        'end',
-      );
-    }
-
-    // If session ended successfully, compute and persist debrief + handoff data
-    if (endResult.data) {
-      const sessionId = endResult.data.sessionId;
-      if (sessionId) {
-        // T4959: Compute rich debrief (superset of handoff)
-        let debriefResult: {
-          success: boolean;
-          data?: import('@cleocode/core/sessions/handoff.js').DebriefData;
-        } | null = null;
-        try {
-          debriefResult = await sessionComputeDebrief(projectRoot, sessionId, {
-            note: params.note,
-            nextAction: params.nextAction,
-            continuation: params.continuation,
-          });
-        } catch {
-          // Debrief failure — fall back to handoff only
-          try {
-            await sessionComputeHandoff(projectRoot, sessionId, {
-              note: params.note,
-              nextAction: params.nextAction,
-              continuation: params.continuation,
-            });
-          } catch {
-            // Handoff computation failure should not fail the end operation
-          }
-        }
-
-        // Wave 3A: Persist session memory to brain.db (best-effort)
-        if (debriefResult?.success && debriefResult.data) {
-          try {
-            // T13834: from its defining module — the CORE barrel cost every Stop ~1 s.
-            const { persistSessionMemory } = await import(
-              '@cleocode/core/memory/session-memory.js'
-            );
-            await persistSessionMemory(projectRoot, sessionId, debriefResult.data);
-          } catch {
-            // Memory persistence failure should not fail session end
-          }
-        }
+    if (params.continuation) {
+      const { continuationInputError } = await import('@cleocode/core/sessions/handoff.js');
+      const problem = continuationInputError(params.continuation);
+      if (problem) {
+        return lafsError(
+          // @sync-invariant none:input-shape Refuse before session end releases the writer's claims.
+          'E_VALIDATION',
+          problem,
+          'end',
+          'The session is still open. Keep full instructions in task notes and pass their task IDs with --ref.',
+        );
       }
-
+    }
+    // T15648: core saves, releases, commits and reads back. An error names the failed step.
+    const result = await coreOps.end(params);
+    if (result.success) {
       // T4959: Unbind session from process-scoped context
       unbindSession();
+      // Refresh the memory bridge AFTER all session end work completes (T546).
+      try {
+        const { refreshMemoryBridge } = await import('@cleocode/core/memory/memory-bridge.js');
+        await refreshMemoryBridge(projectRoot);
+      } catch {
+        // Best-effort: never block session end on bridge refresh failure
+      }
     }
-
-    // Refresh memory bridge AFTER all session end work completes (T546).
-    // The engine path (session-engine.ts) does not go through core/sessions/index.ts
-    // which has the direct refreshMemoryBridge call, so we must trigger it here.
-    try {
-      const { refreshMemoryBridge } = await import('@cleocode/core/memory/memory-bridge.js');
-      await refreshMemoryBridge(projectRoot);
-    } catch {
-      // Best-effort: never block session end on bridge refresh failure
-    }
-
-    if (!endResult.data) {
-      return lafsError('E_INTERNAL', 'session.end returned no data', 'end');
-    }
-    return lafsSuccess(endResult.data, 'end');
+    return wrapCoreResult(result, 'end');
   },
 
   resume: async (params: SessionOps['resume'][0]) => {
@@ -514,26 +851,21 @@ const _sessionTypedHandler = defineTypedHandler<SessionOps>('session', {
       return lafsError('E_NOT_FOUND', `Session ${params.sessionId} not found`, 'resume');
     }
     if (result.success && result.data) {
-      // T14923 — list the registered background jobs whose process is gone
-      // (a reboot killed them), each with its restart hint. Jobs of EVERY
-      // session are listed, not only the resumed one's: after a reboot the
-      // resuming agent restarts them all. An unreadable registry never fails
-      // the resume; it is reported as `backgroundJobsWarning`.
-      const { listGoneBackgroundJobs } = await import('@cleocode/core/sessions/background-jobs.js');
-      try {
-        const goneBackgroundJobs = await listGoneBackgroundJobs(getProjectRoot());
-        return lafsSuccess({ ...result.data, goneBackgroundJobs }, 'resume');
-      } catch (err) {
-        const reason = err instanceof Error ? err.message : String(err);
-        return lafsSuccess(
-          {
-            ...result.data,
-            goneBackgroundJobs: [],
-            backgroundJobsWarning: `Background job registry .cleo/background-jobs.json is unreadable (${reason}); gone jobs are not listed. Inspect or delete the file, then re-register jobs with cleo session job add.`,
-          },
-          'resume',
-        );
-      }
+      const { registeredJobRecovery } = await import('@cleocode/core/sessions/background-jobs.js');
+      const warnings: string[] = [];
+      const { registeredJobs, stoppedJobs } = await registeredJobRecovery(
+        getProjectRoot(),
+        warnings,
+      );
+      return lafsSuccess(
+        {
+          ...result.data,
+          goneBackgroundJobs: stoppedJobs,
+          ...(registeredJobs && { registeredJobs }),
+          ...(warnings.length && { backgroundJobsWarning: warnings[0] }),
+        },
+        'resume',
+      );
     }
     return wrapCoreResult(result, 'resume');
   },
@@ -623,10 +955,18 @@ const QUERY_OPS = new Set<string>([
   'context.drift',
   'handoff.show',
   'briefing.show',
+  'board',
+  'job.list',
+  'directive.list',
   'lint',
 ]);
 
 const MUTATE_OPS = new Set<string>([
+  'job.hold',
+  'job.release',
+  'directive.add',
+  'directive.replace',
+  'directive.retire',
   'start',
   'end',
   'resume',
@@ -735,19 +1075,7 @@ export class SessionHandler implements DomainHandler {
 
   /** Declared operations for introspection and validation. */
   getSupportedOperations(): { query: string[]; mutate: string[] } {
-    return {
-      query: [
-        'status',
-        'list',
-        'show',
-        'find',
-        'decision.log',
-        'context.drift',
-        'handoff.show',
-        'briefing.show',
-      ],
-      mutate: ['start', 'end', 'resume', 'suspend', 'gc', 'record.decision', 'record.assumption'],
-    };
+    return { query: [...QUERY_OPS], mutate: [...MUTATE_OPS] };
   }
 }
 

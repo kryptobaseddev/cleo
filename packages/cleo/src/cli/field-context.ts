@@ -17,6 +17,8 @@
 import type { FieldExtractionInput, FieldExtractionResolution } from '@cleocode/lafs';
 import { resolveFieldExtraction } from '@cleocode/lafs/fieldExtraction';
 
+import { getProjectionOptOut } from './projection-context.js';
+
 export type { FieldExtractionResolution as FieldContext };
 
 let currentContext: FieldExtractionResolution = {
@@ -38,6 +40,19 @@ export function setFieldContext(ctx: FieldExtractionResolution): void {
  */
 export function getFieldContext(): FieldExtractionResolution {
   return currentContext;
+}
+
+/**
+ * Allow references inside a compact response only when the whole projected
+ * record is returned. A standalone field may omit the reference target.
+ */
+export function allowsCompactProjection(): boolean {
+  return (
+    !getProjectionOptOut() &&
+    !currentContext.field &&
+    !currentContext.fields &&
+    currentContext.mvi !== 'full'
+  );
 }
 
 /**

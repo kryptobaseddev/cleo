@@ -2,7 +2,7 @@
 name: ct-orchestrator
 description: "Pipeline-aware orchestration skill for managing complex workflows through subagent delegation. Use when the user asks to \"orchestrate\", \"orchestrator mode\", \"run as orchestrator\", \"delegate to subagents\", \"coordinate agents\", \"spawn subagents\", \"multi-agent workflow\", \"context-protected workflow\", \"agent farm\", \"HITL orchestration\", \"pipeline management\", or needs to manage complex workflows by delegating work to subagents while protecting the main context window. Enforces ORC-001 through ORC-009 constraints. Provider-neutral — works with any AI agent runtime."
 metadata:
-  version: 4.38.0
+  version: 4.44.0
   tier: core
   install: harness
   covers:
@@ -10,7 +10,7 @@ metadata:
     - packages/core/src/orchestration/spawn-prompt.ts
     - packages/core/src/orchestrate/orca-routing.ts
     - packages/core/src/orchestrate/spawn-ops.ts
-  lastReviewed: 2026-12-18
+  lastReviewed: 2026-12-25
   stability: stable
 ---
 
@@ -33,6 +33,32 @@ atomically by one resume; a replay, including after a crash, refuses with
 An old pending `resume:...` audit trace can be cleared by the owner using
 `cleo orchestrate reject <resumeToken> --reason "clear resume trace"`;
 it cannot approve or resume execution. New traces are already resolved.
+
+When a signing broker is active (`CLEO_SIGNING_BROKER_SOCKET`, in-process
+warm daemon broker, or passed privately from `orchestrateLead`),
+`orchestrateSpawnExecute` (interactive/detached/Orca leads, native workers, and
+Orca worker dispatch forwarding `CLEO_SIGNING_BROKER_SOCKET` into
+`launchRoutedOrcaWorker`) registers each launched harness root process
+`(rootPid, rootStartTime)` on the broker: native spawns hold the child behind a
+core-scratch-backed pre-exec barrier before releasing exec (killing the child
+and failing the spawn if registration fails — never swallowing errors), while
+Orca workers spawn under the Orca app (never descending from the lead) and are
+refused (`E_SIGNING_UNAUTHORIZED`) until post-launch registration binds them.
+No bearer token is ever placed in any agent environment, every spawn adapter
+defensively scrubs legacy signing-token env vars, and `orchestrateSpawn` never
+emits signing tokens in JSON `worktreeEnv`, argv, or logs. Every signing
+request authenticates via exact OS peer credentials and a zero-tolerance
+start-time-verified parent-chain walk (Linux monotonic ticks / macOS
+`worktree-napi` `PROC_PIDTBSDINFO` microseconds) to the nearest registered
+ancestor (revoked roots remain tombstoned so lingering children never fall back
+to lead), and lead `revokeSession` is scoped to the lead's own child sessions.
+Missing agent env (`env -u CLEO_AGENT_ROLE`) means `unattested` (never owner):
+severity attestations never fall back to `.cleo/keys/cleo-identity.json`,
+unattested gate writes are visibly flagged `unattested` in audit and `cleo show
+--full` verification (never counted as signed agent acts), and owner authority
+comes only from the T15381 owner-approval/key path. Honest limit: when agents
+share one OS user, a separate OS user per agent remains the only hard isolation
+guarantee against OS-level tracing.
 
 Worker execution (`spawn-execute`, fanout and lead-dispatched workers) selects
 Orca automatically when the local runtime proves the session's coordinator
@@ -147,7 +173,7 @@ You are the **Orchestrator** — a conductor, never a musician. You coordinate c
 | ORC-005 | Context budget: 10K tokens | Use `cleo orchestrate context` to monitor; delegate at 80% |
 | ORC-006 | Max 3 files per subagent | Cross-file reasoning degrades beyond this scope |
 | ORC-007 | All work traced to epic | No orphaned tasks — every task has a parent epic |
-| ORC-008 | Zero architectural decisions | Architecture MUST be pre-decided in the plan document or by an owner decision (HITL) |
+| ORC-008 | Zero architectural decisions | Architecture MUST be pre-decided in the plan document or by a recorded decision (`ct-council`, `ct-consensus-voter` or non-author review) |
 | ORC-009 | Manifest-mediated handoffs | Read only `key_findings` from pipeline_manifest; subagents read full files |
 | ORC-010 | Continuous dispatch | While ready tasks exist, orchestrator MUST be spawning — never idle while work remains |
 | ORC-011 | Pre-release verification gate | NEVER `git push --tags` without full pipeline green: biome ci packages/, build, test, changelog, version |
@@ -191,7 +217,7 @@ the stage gate (see Plan).
   for findings, the decision, the spec (acceptance criteria) and the decomposition.
 - **Decisions** go to the BRAIN decision store
   (`cleo memory decision-store --decision "..." --rationale "..." --linked-task <epicId>`);
-  owner decisions go through the ask tool first.
+  only closed-list items (see Asking the Owner) go through the ask tool first.
 - **Tasks**: atomic children under the epic, each with `--acceptance` and `--depends`.
   Spawn protocols (research, consensus, specification, decomposition, ...) only pick
   the spawn prompt's stage guidance; they are labels, not gates.
@@ -214,6 +240,8 @@ the stage gate (see Plan).
 
 ### Verify
 
+#### PR review
+
 - PR work (ADR-099): the worker's PR body names each task and its ACs
   (`Closes: T#### AC1,AC2`, or `Refs:` for partial delivery). A reviewer agent that is
   not the author reviews the PR head from `cleo review packet <pr> --task <id>` and
@@ -231,6 +259,9 @@ the stage gate (see Plan).
   an agent's `cleo config set` of it is refused and audited).
   Merge on green `CI`; the merge sweep closes the task. A worker that fails its
   criteria is re-spawned with the feedback.
+
+#### No-PR completion
+
 - No-PR work: `cleo done <id> --plan`, then `cleo verify` per gate, then `cleo complete`.
 
 ### Contribution (cross-cutting)
@@ -380,11 +411,11 @@ cleo orchestrate ready T1575  # Parallel-safe tasks in the current wave
      --acceptance "AC1|AC2|AC3" --description "What and why"
 2. Spawn a Team Lead (sonnet) to write the plan document:
    - Findings → explore codebase, reference apps, gather context
-   - Decision → approach and patterns; owner choices via the ask tool
+   - Decision → approach and patterns, chosen with a decision tool; closed-list items via the ask tool
    - Spec → acceptance criteria every task can prove
    - Decomposition → atomic tasks under the epic with deps + acceptance criteria
 3. Review decomposition — verify tasks are atomic, deps correct, criteria testable
-4. Present plan to human for approval
+4. Get a non-author review of the plan, record the decision, then dispatch (no owner approval step)
 ```
 
 **Planning documents go to the store (T13363 AC2, T13943).** Draft the document
@@ -422,7 +453,9 @@ worktree disposal treats the files as regenerable only when they hold CLEO's exa
 peers through AgentMBX (`mbx_*` tools; the `agentmbx` CLI can only send without the
 session's MCP lease). Spawn prompts carry an `## Agent Coordination (AgentMBX)` section and
 no CONDUIT subscription; `cleo orchestrate spawn <taskId> --lead-mbx <you>` names your
-mailbox in it. Tier-0 prompts stay minimal and have no such section; with
+mailbox in it. Without an address, tier 1 and 2 workers check
+`cleo show <taskId> --recent-notes 3 --field /data/task/notePage` and report the gap if it remains.
+Tier-0 prompts stay minimal and have no such section; with
 `orchestrate.leadWorker.v1` on and `--lead-mbx` given, they carry one line naming your mailbox
 and asking for a report of at most 100 words (conclusion, blocker, proof) (T14429). The conduit messaging verbs, including the `conduit-*` sub-commands of
 orchestrate, were removed (T13955).
@@ -465,7 +498,11 @@ cannot apply), current `LEAD_DENIED_TOOLS` names denied as a second layer (the r
 binary on an absolute path outside the project with args `mcp`, so a repo's `.mcp.json` cannot
 plant it; otherwise the lead gets the runner alone and `data.lead.mcpWarning` says why. A
 provider that cannot strip tools refuses the spawn (`E_LEAD_TOOLS_UNSTRIPPED`). The lead's prompt
-is composed with role `lead` (ct-lead excerpts) and passed as its appended system prompt. It runs
+is composed with role `lead` from named ct-lead sections plus this skill's PR review and Handoff
+Chain Protocol sections, within a shared 6,000-byte skill-text budget. The lead's
+appended system prompt keeps the owner-decision rules and omits signing-broker
+internals. Workers receive the implementation, quality gate and task-closing
+instructions. The lead runs
 in the project root under its OWN CLEO session (no worktree, no worker record). Admission records
 an epic mailbox generated from the configured base, project id and epic id. Names follow
 AgentMBX's 2–40 character lowercase letter/digit/hyphen rule, retaining a full-input hash
@@ -539,25 +576,42 @@ On an idle host every ready task is `admitted` and behaviour is unchanged.
 
 ### 4. Report to Human
 
-After each wave or on request: what completed, blockers needing HITL, next actions.
-Report only when work is done or a decision is needed; no routine status chatter.
+After each wave or on request: what completed, closed-list blockers, next actions.
+Report only when work is done or a closed-list decision is needed; no routine status chatter.
 Answer first: the first line is the result or the decision needed, then only the
 evidence the owner needs (bullets or a small table) and what is unverified.
 
 ## Asking the Owner (HITL ask tool)
 
-Whenever the owner must answer, decide, approve or choose ANYTHING, ask through
-the ask tool (`AskUserQuestion` in Claude Code, or the provider equivalent from
+Agents decide routine choices: merge order, fixes, scope splits, task filing, design,
+reviewers. Use a decision tool (`ct-council`, `ct-consensus-voter`, a non-author
+review or the goal engine, `cleo goal`), record the rationale
+(`cleo memory decision-store` or a task note) and proceed.
+
+For an expired lease or a live lease whose holder session is ended or provably dead, leads and orchestrators run the audited `cleo claim <id> --take-over` and record why without asking the owner. Only `--force-claim` on a live lease held by a live session requires an owner decision.
+
+Ask the owner ONLY for this closed list:
+
+- money or spend;
+- irreversible harm or data loss on ANY data, the owner's own included (force or
+  destructive operations, deletions without a backup, public posts as the owner);
+- secrets or credentials;
+- owner-reserved items: branch-protection or
+  deploy bypasses, kind:human goal criteria that name the owner, and anything the owner
+  explicitly reserved.
+
+Ask those through the ask tool (`AskUserQuestion` in Claude Code, or the provider equivalent from
 CAAMP's `PROVIDER_ASK_TOOLS`) with concrete, detailed, selectable options. Never
 ask inside a response, and never bury a question or decision in prose. Give 2-4
 options, recommended first, each stating what happens and its trade-offs. A relayed
 subagent question with thin options gets filled in before you ask, never passed on bare.
 
 - **Subagent relay.** Subagents never ask the human (most harnesses deny them the
-  ask tool). A subagent that needs a decision returns `blocked` with
+  ask tool). A subagent with a closed-list question returns `blocked` with
   `{question, options[{label, description}], recommended}` in its manifest entry;
   you, the orchestrator, put that question to the owner via your ask tool, then
-  re-spawn or continue with the answer.
+  re-spawn or continue with the answer. A returned routine question is yours to
+  decide, never to forward.
 - **No ask tool, or no answer yet.** Park it with `cleo ask <taskId> --request
   '{question, options[{label, description}], recommended}'` and continue the wave
   with `cleo next`. When the owner answers through your ask tool, record it with
@@ -588,7 +642,7 @@ When operating without continuous HITL oversight, additional constraints apply: 
 
 **Autonomous scope**: task execution, dependency resolution, manifest writes, wave-order spawning, advancing a new epic to implementation before its children exist (when the stage gate is on).
 
-**Requires HITL**: architectural decisions, scope expansion, destructive operations, cross-epic work, git push to main.
+**Decide and record**: architecture, scope changes, cross-epic work, breaking changes, retries, blocked work. **Requires HITL**: only the closed list in Asking the Owner, which includes force or destructive operations and owner-reserved items (branch-protection or deploy bypasses). Never push to main directly; open a PR.
 
 > Full autonomous constraints and injection templates: `references/autonomous-operation.md`
 
@@ -611,7 +665,7 @@ When operating without continuous HITL oversight, additional constraints apply: 
 | `cleo done --from-merge <pr> --dry-run` | Check a PR's `Closes:`/`Refs:` lines before merge |
 | `cleo release cut v2026.MM.N --dry-run` | Preview a release; drop `--dry-run` to tag and publish |
 | `cleo manifest list --filter pending` | Followup items |
-| `cleo resume` | Whole board with each in-flight task's latest intent, wait and decisions (no handoff doc needed) |
+| `cleo resume --board` | Whole board with each in-flight task's latest intent, wait and decisions (no handoff doc needed) |
 
 ## Evidence-Based Completion (ADR-051 / T832)
 

@@ -90,6 +90,8 @@ const tasksShowOutputContract: OperationOutputContract = {
     'Mutation envelopes are FLAT by contrast (/data/created/0, /data/updated/0), which is ' +
     'the asymmetry that produced GH #1225/#1239/#1231. ' +
     '`view` may be null. `acRows` and `relations` are conditional. ' +
+    'With --recent-notes, the default response keeps task id, title, status and ' +
+    '/data/task/notePage (including total). Add --full for the complete record. ' +
     'The default (MVI) projection withholds each `acRows` UUID and names it once in ' +
     '`/data/_withheld` as `acRows/*/id` (T12523); cite a criterion by `alias` (AC1..n). ' +
     '`description`, `acceptance` and `verification` are withheld by the default (MVI) ' +
@@ -100,12 +102,12 @@ const tasksShowOutputContract: OperationOutputContract = {
     'text shown to an agent whose pointer had just failed.',
   dataSchema: {
     type: 'object',
-    required: ['task', 'view', 'attachments'],
+    required: ['task'],
     additionalProperties: true,
     properties: {
       task: {
         type: 'object',
-        description: 'Full task record (id, title, status, priority, type, parentId, ...).',
+        description: 'Task identity and the requested fields.',
         required: ['id', 'title', 'status'],
         properties: {
           id: { type: 'string' },
@@ -134,6 +136,32 @@ const tasksShowOutputContract: OperationOutputContract = {
             description: 'Acceptance criteria (strings or typed gates).',
           },
           notes: { type: 'array', description: 'Timestamped notes; absent when none.' },
+          notePage: {
+            type: 'object',
+            required: ['items', 'total', 'nextBeforeNote'],
+            properties: {
+              items: { type: 'array', items: { type: 'string' } },
+              total: { type: 'integer' },
+              nextBeforeNote: { type: ['integer', 'null'] },
+              newer: {
+                type: 'object',
+                description: 'Later notes and the next tasks.show read in storage order.',
+                required: ['count', 'params'],
+                properties: {
+                  count: { type: 'integer', minimum: 1 },
+                  params: {
+                    type: 'object',
+                    required: ['taskId', 'recentNotes', 'beforeNote'],
+                    properties: {
+                      taskId: { type: 'string' },
+                      recentNotes: { type: 'integer', minimum: 1, maximum: 20 },
+                      beforeNote: { type: 'integer', minimum: 1 },
+                    },
+                  },
+                },
+              },
+            },
+          },
           labels: { type: 'array' },
           files: { type: 'array', description: 'Declared files (`--files`).' },
           depends: { type: 'array' },
@@ -152,7 +180,7 @@ const tasksShowOutputContract: OperationOutputContract = {
       },
       attachments: {
         type: 'array',
-        description: 'Docs attachments linked to this task. Always an array (empty when none).',
+        description: 'Docs attachments linked to this task. Withheld on compact note pages.',
       },
       acRows: {
         type: 'array',
@@ -162,7 +190,7 @@ const tasksShowOutputContract: OperationOutputContract = {
       _withheld: {
         type: 'object',
         description:
-          'Fields the default projection withheld from list elements, e.g. `acRows/*/id` → UTF-8 byte total. Absent with --full.',
+          'UTF-8 bytes withheld by the default projection, e.g. `acRows/*/id` or all of `acRows` on a note page. Absent with --full.',
       },
       relations: {
         type: 'object',
@@ -196,6 +224,7 @@ const tasksShowOutputContract: OperationOutputContract = {
     '/data/task/verification/gates',
     '/data/task/verification/evidence',
     '/data/task/notes',
+    '/data/task/notePage',
     '/data/view/id',
     '/data/view/title',
   ],
@@ -450,7 +479,17 @@ const tasksUpdateOutputContract: OperationOutputContract = {
   shapeNote:
     'The updated task ID (bare string) is at /data/updated/0 — NOT /data/updated/0/id. ' +
     'Use /data/status for the post-mutation status.',
-  dataSchema: { ...TASK_MUTATION_DATA_SCHEMA },
+  dataSchema: {
+    ...TASK_MUTATION_DATA_SCHEMA,
+    properties: {
+      ...TASK_MUTATION_DATA_SCHEMA.properties,
+      handoff: {
+        type: 'string',
+        description:
+          'What happened to the saved lead handoff: saved, kept, replaced or retired. Absent when the task has none.',
+      },
+    },
+  },
   fieldPointers: ['/data/updated/0', '/data/status', '/data/count'],
 };
 

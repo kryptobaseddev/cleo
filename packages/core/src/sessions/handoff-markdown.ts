@@ -130,11 +130,27 @@ export function renderHandoffMarkdown(
     lines.push('');
   }
 
-  if (handoff.nextAction) {
+  const continuation = handoff.continuation;
+  if (handoff.nextActionTruncation) lines.push(`> ${handoff.nextActionTruncation.warning}`, '');
+  if (handoff.nextAction && !continuation?.nextActions?.includes(handoff.nextAction)) {
     lines.push('## Next Action');
     lines.push('');
     lines.push(handoff.nextAction);
     lines.push('');
+  }
+
+  for (const [heading, items] of [
+    ['Recorded blockers', continuation?.blockers],
+    ['Next actions in order', continuation?.nextActions],
+    ['Changed work', continuation?.changedWork],
+    ['Claims at session end', handoff.claimedTaskIdsAtEnd],
+    ['Branches', continuation?.branches],
+    ['Worktrees', continuation?.worktrees],
+    ['Recorded PR heads (unverified)', continuation?.prHeads],
+    ['References', continuation?.refs],
+  ] as const) {
+    if (!items?.length) continue;
+    lines.push(`## ${heading}`, '', ...items.map((item) => `- ${item}`), '');
   }
 
   lines.push('---');

@@ -128,6 +128,10 @@ describe('shouldBump (T10177 — unit-level guard)', () => {
     expect(shouldBump('@cleocode/core', 'workspace:*')).toBe(false);
   });
 
+  it('returns false for @cleocode/goal, released on semver from its own repo (T15534)', () => {
+    expect(shouldBump('@cleocode/goal', '^0.14.3')).toBe(false);
+  });
+
   it('returns false for @cleocode/* with file: ref', () => {
     expect(shouldBump('@cleocode/worktree-napi', 'file:../../crates/worktree-napi')).toBe(false);
   });

@@ -17,6 +17,7 @@ import {
   getCleoHome,
   getCleoPlatformPaths,
   getCleoStateDir,
+  getDefaultCleoHome,
   resolveSyncReplicaRegistryPath,
 } from '../cleo-paths.js';
 import { expandTildePath } from '../platform-paths.js';
@@ -100,6 +101,22 @@ describe('resolveSyncReplicaRegistryPath (T12342, N6)', () => {
     vi.stubEnv('CLEO_HOME', '/opt/cleo');
     expect(resolveSyncReplicaRegistryPath('dev-1')).toBe(
       join('/opt/cleo', 'state', 'sync', 'replicas-dev-1.json'),
+    );
+  });
+
+  it('looks up a known home without changing the caller or guessing a per-home XDG registry', () => {
+    stubPlatform('darwin');
+    const original = getCleoHome();
+    vi.stubEnv('CLEO_HOME', '/opt/worker');
+    expect(getDefaultCleoHome()).toBe(original);
+    expect(resolveSyncReplicaRegistryPath('dev', original)).toBe(
+      join(original, 'state', 'sync', 'replicas-dev.json'),
+    );
+    expect(getCleoHome()).toBe('/opt/worker');
+    stubPlatform('linux');
+    vi.stubEnv('XDG_STATE_HOME', '/xdg/state');
+    expect(resolveSyncReplicaRegistryPath('dev', original)).toBe(
+      join('/xdg/state', 'cleo', 'sync', 'replicas-dev.json'),
     );
   });
 

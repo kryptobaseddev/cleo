@@ -53,6 +53,7 @@ import {
   REVIEW_SECRET_FILE_ENV,
   REVIEWER_AGENT_PREFIX,
   type ReviewDeps,
+  reviewerIsAuthor,
 } from './review-verdict.js';
 
 export { REVIEW_DISPATCH_ACTION } from './review-verdict.js';
@@ -351,15 +352,11 @@ async function judgePr(
       await accessor.queryAuditLog({ taskIds: [line.taskId], actions: CLAIM_AUTHOR_ACTIONS }),
       commitMessages,
     );
-    const { sessionId, agentId } = ctx.dispatcher;
-    if (
-      (sessionId !== null && authors.sessionIds.includes(sessionId)) ||
-      (agentId !== null && authors.agentIds.includes(agentId))
-    )
+    if (reviewerIsAuthor(authors, ctx.dispatcher))
       return skip(
         `the dispatcher is an author of ${line.taskId}; the dispatch must come from someone else`,
       );
-    if (authors.agentIds.includes(agent))
+    if (reviewerIsAuthor(authors, { sessionId: null, agentId: agent }))
       return skip(`the reviewer agent id ${agent} is an author of ${line.taskId}`);
     for (const d of await reviewDispatchesFor(root, line.taskId, pr.number))
       if (d.mode === ctx.mode) heads.add(d.headSha);
@@ -385,7 +382,7 @@ async function judgePr(
       reviewerAgentId: agent,
       reviewerSessionId: '',
       reviewerSecretSha256: '',
-      dispatcherSessionId: sessionId,
+      dispatcherSessionId: ctx.dispatcher.sessionId,
       dispatchedAt: new Date(ctx.now()).toISOString(),
     });
   }
@@ -498,7 +495,11 @@ export async function runReviewDispatch(
     const bound = await resolveBoundSession(root, env);
     const dispatcher = {
       sessionId: bound?.session.id ?? null,
-      agentId: env['CLEO_AGENT_ID'] || null,
+      agentId:
+        bound?.session.agentHandle ||
+        bound?.session.agentIdentifier ||
+        env['CLEO_AGENT_ID'] ||
+        null,
     };
     const ctx = { deps: d, mode, execute, dispatcher, now };
     const prs = [...(await d.openPrs())].sort((a, b) => a.number - b.number);

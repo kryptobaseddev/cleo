@@ -1,6 +1,6 @@
 {
   "name": "@cleocode/cleo",
-  "version": "2026.12.13",
+  "version": "2026.12.19",
   "description": "CLEO CLI — the assembled product consuming @cleocode/core",
   "type": "module",
   "main": "./dist/cli/index.js",
@@ -35,7 +35,7 @@
     "@cleocode/runtime": "workspace:*",
     "@cleocode/worktree": "workspace:*",
     "@earendil-works/pi-tui": "^0.79.1",
-    "agentmbx": "^0.5.69",
+    "agentmbx": "^0.5.112",
     "check-disk-space": "^3.4.0",
     "citty": "^0.2.1",
     "graphology": "^0.26.0",

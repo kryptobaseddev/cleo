@@ -462,6 +462,33 @@ describe('session start returns the session record unless --briefing (T15046)', 
   /** UTF-8 bytes of a value's JSON. */
   const bytes = (value: unknown): number => Buffer.byteLength(JSON.stringify(value), 'utf8');
 
+  it.each([
+    true,
+    false,
+  ])('T15478 discards predecessor PR verdicts on --briefing (debrief %s)', async (rich) => {
+    const accessor = await getTaskAccessor(tempDir);
+    const handoff = { nextAction: 'Merge #3277', actionPrStatus: 'verified-open' };
+    const pred = {
+      ...endedSession(1, false),
+      debriefJson: rich ? JSON.stringify({ handoff }) : undefined,
+      handoffJson: JSON.stringify(handoff),
+    };
+    await accessor.upsertSingleSession(pred);
+    const result = await sessionStart(tempDir, {
+      scope: 'global',
+      agentHandle: 'reader',
+      briefing: true,
+    });
+    const safe = { ...handoff, actionPrStatus: 'unknown' };
+    expect(result.data).toMatchObject({
+      previousSessionId: pred.id,
+      ...(rich ? { previousDebrief: { handoff: safe } } : { previousHandoff: safe }),
+    });
+    const [source] = await accessor.loadSessions({ id: pred.id });
+    expect(source?.handoffJson).toBe(pred.handoffJson);
+    if (rich) expect(source?.debriefJson).toBe(pred.debriefJson);
+  });
+
   it('stays under the envelope cap on a large store; --briefing embeds the briefing', async () => {
     const accessor = await getTaskAccessor(tempDir);
     for (let i = 0; i < ENDED_SESSIONS; i++) {

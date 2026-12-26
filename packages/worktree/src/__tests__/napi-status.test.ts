@@ -30,6 +30,13 @@ describe('worktree-napi staleness (T14861)', () => {
     expect(worktreeNapiStatus(() => addon())).toMatchObject({ loaded: true, missing: [] });
   });
 
+  it('checks for the kernel start time binding on macOS only (T15621)', () => {
+    const stale = worktreeNapiStatus(() => addon(['readProcessBsdInfo']));
+    expect(stale.missing).toEqual(process.platform === 'darwin' ? ['readProcessBsdInfo'] : []);
+    expect(stale.fix).toBe(WORKTREE_NAPI_REBUILD_COMMAND);
+    expect(worktreeNapiStatus(() => addon()).missing).toEqual([]);
+  });
+
   it('never throws when the addon does not load', () => {
     const failed = worktreeNapiStatus(() => {
       throw new Error('dlopen failed');

@@ -109,11 +109,15 @@ function retiredList(retired: readonly CloudRetiredReplica[]): string {
  * One human line for `cleo cloud status`.
  *
  * @param r - Status result.
- * @returns e.g. `Cloud status: ok. Device 0198… (device); project 0190… linked; replica attached; 2 device(s); head 7; 0 open conflict(s).`
+ * @returns The connection verdict and any unmet replication prerequisites.
  */
 export function cloudStatusSummary(r: CloudStatusResult): string {
+  const binding = r.local.replicaBinding;
+  const ownership = binding
+    ? ` Replica ${terminalSafe(r.local.replicaId ?? '')} bound to local device ${terminalSafe(binding.boundDeviceId)} in ${terminalSafe(binding.boundHome ?? 'an unknown CLEO home')} (${binding.matches ? 'current home' : 'home mismatch'}).`
+    : '';
   if (r.verdict === 'not-signed-in') {
-    return `Cloud status: not signed in to ${r.local.apiUrl}. Run \`cleo login nexus\`.${syncSummary(r)}`;
+    return `Cloud status: not signed in to ${r.local.apiUrl}. Run \`cleo login nexus\`.${ownership}${syncSummary(r)}`;
   }
   const s = r.summary;
   const parts = [`device ${r.local.nexusDeviceId ?? 'unknown'} (${s.profile ?? 'no profile'})`];
@@ -127,7 +131,9 @@ export function cloudStatusSummary(r: CloudStatusResult): string {
     if (s.headSeq !== null) parts.push(`head ${s.headSeq}`);
     if (s.openConflicts !== null) parts.push(`${s.openConflicts} open conflict(s)`);
   }
-  return `Cloud status: ${r.verdict}. ${parts.join('; ')}.${devicesClause(r.holders ?? [])}${syncSummary(r)}`;
+  const blocked = (['project', 'global'] as const).filter((scope) => !s.replicationReady[scope]);
+  const note = blocked.length ? ` Replication not ready for ${blocked.join(' and ')}.` : '';
+  return `Cloud status: ${r.verdict}.${note} ${parts.join('; ')}.${ownership}${devicesClause(r.holders ?? [])}${syncSummary(r)}`;
 }
 
 /**

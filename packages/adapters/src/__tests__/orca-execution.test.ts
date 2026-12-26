@@ -5,7 +5,7 @@ import type {
 } from '@cleocode/contracts/orca-execution.js';
 import { ORCA_AGENT_HARNESSES, orcaReplySchema } from '@cleocode/contracts/orca-execution.js';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { OrcaExecutionBackend } from '../orca-execution.js';
+import { OrcaExecutionBackend, runOrcaCommand } from '../orca-execution.js';
 import {
   fixtureAttempt,
   fixtureContext,
@@ -68,6 +68,67 @@ describe('Orca execution process boundary', () => {
   });
 
   afterEach(() => vi.unstubAllEnvs());
+
+  it('T15592 observes local active workers in one bounded read without a run selector', async () => {
+    const backend = new OrcaExecutionBackend(fixtureRunner, 'orca');
+    const receipt = fixtureReply({
+      scope: { source: 'all' },
+      workers: [],
+      page: { total: 0, hasMore: false, nextCursor: null },
+      warnings: ['private detail'],
+      command: 'private prompt',
+    });
+    fixtureRunner.mockResolvedValueOnce(receipt);
+    const page = await backend.activeWorkers('/project');
+    if (typeof page === 'string') throw Error(page);
+    expect(page.result).toEqual({
+      scope: { source: 'all' },
+      workers: [],
+      page: { total: 0, hasMore: false, nextCursor: false },
+      warnings: true,
+    });
+    expect(fixtureRunner).toHaveBeenCalledExactlyOnceWith(
+      'orca',
+      [
+        'orchestration',
+        'worker-list',
+        '--environment',
+        'local',
+        '--terminal-state',
+        'active',
+        '--limit',
+        '100',
+        '--full',
+        '--json',
+      ],
+      '/project',
+      undefined,
+      undefined,
+      3000,
+    );
+    for (const [bad, reason] of [
+      [{ ...receipt, exitCode: null }, 'orca-unavailable'],
+      [{ ...receipt, exitCode: null, timedOut: true }, 'orca-timeout'],
+      [{ ...receipt, exitCode: 1 }, 'orca-command-failed'],
+      [{ ...receipt, stdout: 'broken' }, 'orca-invalid-json'],
+      [fixtureReply({ workers: [] }), 'orca-invalid-response'],
+    ] as const) {
+      fixtureRunner.mockResolvedValueOnce(bad);
+      expect(await backend.activeWorkers('/project')).toBe(reason);
+    }
+  });
+
+  it('T15674 tells a timed-out command from one that exits or cannot start', async () => {
+    const run = (script: string, timeout: number, executable = process.execPath) =>
+      runOrcaCommand(executable, ['-e', script], process.cwd(), undefined, undefined, timeout);
+    expect(await run('setInterval(() => {}, 1000)', 200)).toMatchObject({ timedOut: true });
+    const failed = await run('process.exit(3)', 30_000);
+    expect(failed.exitCode).toBe(3);
+    expect(failed.timedOut).toBeUndefined();
+    const absent = await run('', 30_000, '/absent/orca');
+    expect(absent.exitCode).toBeNull();
+    expect(absent.timedOut).toBeUndefined();
+  });
 
   it('ignores TERM_PROGRAM alone and proves the exact local caller before exposing account availability', async () => {
     for (const key of [

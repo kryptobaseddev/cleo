@@ -1,6 +1,134 @@
 {
   "version": "2.0.0",
   "lastUpdated": "2026-04-06",
+  "hosts": {
+    "opencode": {
+      "kind": "harness",
+      "lifecycle": "active",
+      "adapterVersion": "1.0.0",
+      "testedHostVersions": null,
+      "capabilities": {
+        "tasks": { "contracts": [1], "features": ["cli"], "reason": "The native board and local MCP route are not wired", "fallback": "Use the CLEO CLI directly" },
+        "evidence": { "contracts": [1], "features": ["worker-report", "hook-receipt"], "reason": "Goal outcome receipts come through OpenCode-Goal", "fallback": "Use the CLEO CLI directly" },
+        "goals": { "contracts": [1], "features": ["install", "status"], "reason": "Turn-end ticks and continuation require a verified host hook", "fallback": "Use cleo-goal directly" },
+        "identity": { "contracts": [], "features": [], "reason": "One OpenCode server cannot yet distinguish concurrent sessions safely", "fallback": "Set CLEO_SESSION_ID explicitly" },
+        "presence": { "contracts": [1], "features": ["last-activity"], "reason": "A shared server cannot provide verified per-session live state", "fallback": "Use the CLEO CLI directly" },
+        "hooks": { "contracts": [1], "features": ["pre-tool", "post-tool", "pre-compact"], "reason": "Prompt-submit, session lifecycle and blocking turn-end hooks are not installed", "fallback": "Use the CLEO CLI for lifecycle operations" },
+        "spawn": { "contracts": [1], "features": ["observe", "parallel"], "reason": "Worker isolation, lead tool stripping, exact stop, MCP profiles and model choice are not proven", "fallback": "Refuse launches that require those safety features", "task": "T14306" },
+        "resume": { "contracts": [1], "features": ["after-compact"], "reason": "Automatic session-start resume is not wired", "fallback": "Run cleo briefing at session start" },
+        "context": { "contracts": [1], "features": ["instruction-file", "reference-expansion", "skills", "agent-definitions"], "reason": "OpenCode exposes no CLEO usage monitor or transcript reader", "fallback": "Use the CLEO CLI directly" }
+      }
+    },
+    "claude-code": {
+      "kind": "harness",
+      "lifecycle": "active",
+      "adapterVersion": "1.0.0",
+      "testedHostVersions": null,
+      "capabilities": {
+        "tasks": { "contracts": [1], "features": ["cli"], "reason": "The local MCP route and native board are not wired", "fallback": "Use the CLEO CLI directly" },
+        "evidence": { "contracts": [1], "features": ["worker-report", "hook-receipt"], "reason": "Goal outcome receipts come through OpenCode-Goal", "fallback": "Use the CLEO CLI directly" },
+        "goals": { "contracts": [1], "features": ["install", "status"], "reason": "Goal ticks and continuation require a verified OpenCode-Goal installation", "fallback": "Use cleo-goal directly" },
+        "identity": { "contracts": [1], "features": ["native-session-id", "resumable-id", "subagent-key", "mailbox-claim"] },
+        "presence": { "contracts": [1], "features": ["live-state", "last-activity"] },
+        "hooks": { "contracts": [1], "features": ["session-start", "prompt-submit", "pre-tool", "pre-tool-rewrite", "post-tool", "turn-end", "turn-end-block", "session-end", "subagent-start", "pre-compact"] },
+        "spawn": { "contracts": [1], "features": ["distinct-worker-session", "lead-tool-strip", "exact-stop", "observe", "mcp-profile", "parallel"], "reason": "The spawn provider does not expose model choice", "fallback": "Use the CLEO-selected model" },
+        "resume": { "contracts": [1], "features": ["after-compact"], "reason": "Automatic session-start resume is not wired", "fallback": "Run cleo briefing at session start" },
+        "context": { "contracts": [1], "features": ["instruction-file", "reference-expansion", "skills", "agent-definitions", "usage", "transcript"] }
+      }
+    },
+    "codex": {
+      "kind": "harness",
+      "lifecycle": "active",
+      "adapterVersion": "1.0.0",
+      "testedHostVersions": null,
+      "capabilities": {
+        "tasks": { "contracts": [1], "features": ["cli"], "reason": "The local MCP route and native board are not wired", "fallback": "Use the CLEO CLI directly" },
+        "goals": { "contracts": [1], "features": ["install", "status"], "reason": "Goal ticks and continuation require a verified OpenCode-Goal installation", "fallback": "Use cleo-goal directly" },
+        "identity": { "contracts": [1], "features": ["native-session-id", "resumable-id", "mailbox-claim"], "reason": "Codex subagents do not expose a stable CLEO agent key", "fallback": "Use the CLEO CLI directly" },
+        "presence": { "contracts": [1], "features": ["last-activity"], "reason": "No verified per-session live-state probe is wired", "fallback": "Use the CLEO CLI directly" },
+        "hooks": { "contracts": [1], "features": ["session-start", "prompt-submit", "turn-end", "turn-end-block"], "reason": "Tool, session-end, subagent and compaction hooks are not installed", "fallback": "Use the CLEO CLI for lifecycle operations" },
+        "spawn": { "contracts": [], "features": [], "reason": "Codex spawn code exists but its adapter manifest disables runtime registration", "fallback": "Use the current harness or an explicit Orca launch", "task": "T14306" },
+        "resume": { "contracts": [1], "features": [], "reason": "Automatic resume delivery is not wired", "fallback": "Run cleo briefing at session start" },
+        "context": { "contracts": [1], "features": ["instruction-file", "reference-expansion", "skills", "transcript"], "reason": "Agent-definition writing and usage monitoring are not wired", "fallback": "Use the CLEO CLI directly" }
+      }
+    },
+    "kimi": {
+      "kind": "harness",
+      "lifecycle": "active",
+      "adapterVersion": "1.0.0",
+      "testedHostVersions": null,
+      "capabilities": {
+        "tasks": { "contracts": [1], "features": ["cli"], "reason": "The local MCP route and native board are not wired", "fallback": "Use the CLEO CLI directly" },
+        "identity": { "contracts": [1], "features": ["mailbox-claim"], "reason": "Process identity cannot resume a session or distinguish subagents", "fallback": "Set CLEO_SESSION_ID explicitly for recovery" },
+        "presence": { "contracts": [1], "features": ["last-activity"], "reason": "No verified per-session live-state probe is wired", "fallback": "Use the CLEO CLI directly" },
+        "hooks": { "contracts": [], "features": [], "reason": "No Kimi project hook is installed by the current adapter", "fallback": "Use the CLEO CLI for lifecycle operations", "task": "T15415" },
+        "spawn": { "contracts": [], "features": [], "reason": "The text-only model call is not an agent spawn", "fallback": "Use the CLEO CLI directly" },
+        "resume": { "contracts": [1], "features": [], "reason": "Automatic resume delivery is not wired", "fallback": "Run cleo briefing at session start" },
+        "context": { "contracts": [1], "features": ["instruction-file", "reference-expansion", "skills"], "reason": "Agent-definition writing, usage monitoring and transcript reading are not wired", "fallback": "Use the CLEO CLI directly" }
+      }
+    },
+    "antigravity": {
+      "kind": "harness",
+      "lifecycle": "discovery",
+      "lifecycleReason": "CAAMP registry data exists but CLEO runtime integration is unverified",
+      "adapterVersion": "1.0.0",
+      "testedHostVersions": null,
+      "capabilities": {
+        "context": { "contracts": [1], "features": ["skills"], "reason": "Only the CAAMP skill path is declared; runtime capabilities remain unverified", "fallback": "Use the CLEO CLI directly" }
+      }
+    },
+    "pi": {
+      "kind": "harness",
+      "lifecycle": "frozen",
+      "lifecycleReason": "Frozen under ADR-098",
+      "adapterVersion": "1.0.0",
+      "testedHostVersions": null,
+      "capabilities": {
+        "tasks": { "contracts": [1], "features": ["cli"], "reason": "The local MCP route and native board are not wired", "fallback": "Use the CLEO CLI directly" },
+        "identity": { "contracts": [1], "features": ["native-session-id", "mailbox-claim"], "reason": "Process identity cannot distinguish every subagent", "fallback": "Use the CLEO CLI directly" },
+        "presence": { "contracts": [1], "features": ["last-activity"], "reason": "No verified per-session live-state probe is wired", "fallback": "Use the CLEO CLI directly" },
+        "hooks": { "contracts": [], "features": [], "reason": "Pi hook registration is a no-op and does not install working native hooks", "fallback": "Use the CLEO CLI directly" },
+        "spawn": { "contracts": [1], "features": ["observe", "parallel"], "reason": "Lead tool stripping, exact stop, worker isolation, MCP profiles and model choice are not proven; Pi is frozen under ADR-098", "fallback": "Refuse launches that require those features" },
+        "resume": { "contracts": [1], "features": [], "reason": "Automatic resume delivery is not wired", "fallback": "Run cleo briefing at session start" },
+        "context": { "contracts": [1], "features": ["instruction-file", "reference-expansion", "skills"], "reason": "Agent-definition writing, usage monitoring and transcript reading are not wired", "fallback": "Use the CLEO CLI directly" }
+      }
+    },
+    "orca": {
+      "kind": "workbench",
+      "lifecycle": "active",
+      "adapterVersion": "1.0.0",
+      "testedHostVersions": null,
+      "detection": [{ "type": "process", "pattern": "orca", "description": "Orca workbench process" }],
+      "capabilities": {
+        "tasks": { "contracts": [1], "features": ["cli", "board-view"], "reason": "The local MCP route is not wired", "fallback": "Use the CLEO CLI directly" },
+        "evidence": { "contracts": [1], "features": ["worker-report"], "reason": "Hook and goal evidence belongs to the nested harness and goal runtime", "fallback": "Use the CLEO CLI directly" },
+        "identity": { "contracts": [1], "features": ["mailbox-claim"], "reason": "The nested harness owns native and resumable session identity", "fallback": "Use the CLEO CLI directly" },
+        "presence": { "contracts": [], "features": [], "reason": "Orca has no host-presence integration; use AgentMBX presence instead", "fallback": "Use the CLEO CLI directly" },
+        "spawn": { "contracts": [1], "features": ["distinct-worker-session", "exact-stop", "observe", "model-choice", "parallel"], "reason": "Lead tool stripping and MCP profiles depend on the nested harness", "fallback": "Use the nested harness when it declares the required safety feature" },
+        "resume": { "contracts": [1], "features": [], "reason": "Orca does not inject CLEO resume text automatically", "fallback": "Run cleo briefing in the nested harness" }
+      }
+    },
+    "opencode-goal": {
+      "kind": "goal-runtime",
+      "lifecycle": "active",
+      "adapterVersion": "1.0.0",
+      "testedHostVersions": null,
+      "detection": [{ "type": "cli", "pattern": "cleo-goal", "description": "OpenCode-Goal CLI in PATH" }],
+      "capabilities": {
+        "evidence": { "contracts": [1], "features": ["goal-outcome"], "reason": "Worker and hook receipts belong to the host harness", "fallback": "Use the CLEO CLI directly" },
+        "goals": { "contracts": [1], "features": ["install", "status", "turn-end-tick", "continuation"] }
+      }
+    },
+    "t3-code": {
+      "kind": "workbench",
+      "lifecycle": "discovery",
+      "lifecycleReason": "No CLEO integration exists; host classification is provisional under T15457",
+      "adapterVersion": "1.0.0",
+      "testedHostVersions": null,
+      "detection": [{ "type": "process", "pattern": "t3", "description": "T3 Code process hint" }],
+      "capabilities": {}
+    }
+  },
   "providers": {
     "claude-code": {
       "id": "claude-code",

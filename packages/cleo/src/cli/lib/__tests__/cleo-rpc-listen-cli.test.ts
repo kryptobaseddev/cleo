@@ -36,6 +36,22 @@ describe('parseCloudListenArgs', () => {
     });
   });
 
+  it('pins the registered owner used for delegated claim overrides', () => {
+    expect(
+      parseCloudListenArgs({ org: 'org-a', project: 'proj-1', owner: 'owner-1' }, {}, url).ownerId,
+    ).toBe('owner-1');
+    expect(
+      parseCloudListenArgs(
+        { org: 'org-a', project: 'proj-1' },
+        { CLEO_RPC_OWNER_ID: 'owner-env' },
+        url,
+      ).ownerId,
+    ).toBe('owner-env');
+    expect(
+      parseCloudListenArgs({ org: 'org-a', project: 'proj-1' }, {}, url).ownerId,
+    ).toBeUndefined();
+  });
+
   it('N1: binds the expected sender to --org-slug (lowercased), else $CLEO_RPC_ORG_SLUG', () => {
     expect(
       parseCloudListenArgs({ org: 'OrgId_123', project: 'p', 'org-slug': 'My-Org' }, {}, url),

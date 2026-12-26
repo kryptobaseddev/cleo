@@ -40,12 +40,18 @@ export type MemoryScope = 'project' | 'global';
  * @since SG-ARCH-SOLID Saga T9831 · E-CONTRACTS-FOUNDATION T9832 · T9956 (Phase 0e)
  */
 export interface BrainCompactHit {
+  /** Partial lexical evidence, including a disjunctive full-text hit or a suggested lesson. */
+  partial?: true;
   /** Obsolete decision IDs matching the query whose explicit supersededBy chain resolves to this current hit. */
   matchedHistoricalIds?: string[];
   /** Entry identifier (e.g. `D-arch-001`, `P-feat-042`). */
   id: string;
   /** Source that produced the hit: a BRAIN table, or `doc` for the docs store (T14152). */
   type: 'decision' | 'pattern' | 'learning' | 'observation' | 'doc';
+  /** A decision search matched an observation by category, not a formal decision. */
+  observationType?: 'decision';
+  /** Stored observation verification flag. Does not imply a decision was accepted. */
+  verified?: boolean;
   /** Display title for the entry. */
   title: string;
   /** ISO 8601 creation date. */
@@ -94,6 +100,8 @@ export interface BrainCompactHit {
  * @since SG-ARCH-SOLID Saga T9831 · E-CONTRACTS-FOUNDATION T9832 · T9956 (Phase 0e)
  */
 export interface SearchBrainCompactParams {
+  /** Include partial lexical matches and label them in the result. */
+  includePartial?: boolean;
   /** Explicitly include superseded and invalidated records for historical retrieval. */
   includeHistory?: boolean;
   /** Free-text query (FTS5 + optional vector recall). */
@@ -162,10 +170,21 @@ export interface SearchBrainCompactParams {
  * @since SG-ARCH-SOLID Saga T9831 · E-CONTRACTS-FOUNDATION T9832 · T9956 (Phase 0e)
  */
 export interface SearchBrainCompactResult {
+  /** Eligible partial candidates observed in the bounded pool, before final ranking. */
+  partialMatches?: {
+    atLeast: number;
+    included: boolean;
+    flag: '--include-partial';
+    parameter: 'includePartial';
+  };
   /** Ordered compact hits (best match first). */
   results: BrainCompactHit[];
   /** Total number of matches before `limit` truncation. */
   total: number;
+  /** Attempted memory stores that could not be read. An empty page can be inconclusive. */
+  unavailableScopes?: MemoryScope[];
+  /** With `unavailableScopes`: how to check each unreadable store (T15659). */
+  fix?: string;
   /** Approximate token cost of the returned payload (~chars/4). */
   tokensEstimated: number;
   /**

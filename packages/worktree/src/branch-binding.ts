@@ -233,7 +233,6 @@ export function readBranchBinding(gitRoot: string, branch: string): BranchBindin
  * ```
  */
 export function readBranchBindings(gitRoot: string): Map<string, BranchBindingConfig> {
-  const bindings = new Map<string, BranchBindingConfig>();
   let out = '';
   try {
     out = String(
@@ -245,13 +244,32 @@ export function readBranchBindings(gitRoot: string): Map<string, BranchBindingCo
       }),
     );
   } catch {
-    return bindings; // exit 1: no binding recorded
+    return new Map(); // exit 1: no binding recorded
   }
+  return parseBranchBindings(out);
+}
+
+/**
+ * Decode branch bindings from NUL-terminated Git config records, ignoring other keys.
+ *
+ * @remarks
+ * The inventory can request bindings and filter drivers in the same config probe.
+ *
+ * @param out - Output of git config --null --get-regexp.
+ * @returns Validated task and session bindings by branch.
+ * @example
+ * ```ts
+ * parseBranchBindings('branch.topic.cleotask\nT123\0').get('topic')?.task;
+ * ```
+ */
+export function parseBranchBindings(out: string): Map<string, BranchBindingConfig> {
+  const bindings = new Map<string, BranchBindingConfig>();
   // --null: "<key>\n<value>\0" per entry; the variable name is lowercased by git.
   for (const record of out.split('\0')) {
     const newline = record.indexOf('\n');
     if (newline < 0) continue;
     const key = record.slice(0, newline);
+    if (!key.startsWith('branch.')) continue;
     const value = record.slice(newline + 1).trim();
     const dot = key.lastIndexOf('.');
     const branch = key.slice('branch.'.length, dot);

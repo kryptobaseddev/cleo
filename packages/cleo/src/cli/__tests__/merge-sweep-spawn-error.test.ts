@@ -15,6 +15,7 @@ vi.mock('node:child_process', () => ({
   spawn: () => {
     const child = Object.assign(new EventEmitter(), { unref: () => undefined });
     children.push(child);
+    process.nextTick(() => child.emit('spawn'));
     return child;
   },
 }));
@@ -26,7 +27,7 @@ vi.mock('@cleocode/core/tasks/merge-close.js', async (importOriginal) => ({
 import { startMergeSweep } from '../merge-sweep-spawn.js';
 
 describe('startMergeSweep spawn failure (T14827)', () => {
-  it('listens for the child error event, so an ENOENT spawn failure is swallowed', async () => {
+  it('retains an error listener after the child announces a successful spawn', async () => {
     const root = mkdtempSync(join(tmpdir(), 'sweep-error-'));
     try {
       mkdirSync(join(root, '.cleo'), { recursive: true });
@@ -39,7 +40,6 @@ describe('startMergeSweep spawn failure (T14827)', () => {
         command: 'review',
         prNumber: 7,
         deps: {
-          spawnChild: undefined as never,
           env: { GH_TOKEN: 'x' },
           cwd: root,
           execPath: 'node-missing',
@@ -49,7 +49,7 @@ describe('startMergeSweep spawn failure (T14827)', () => {
       expect(res).toEqual({ started: true });
       expect(children).toHaveLength(1);
       expect(children[0]?.listenerCount('error')).toBeGreaterThan(0);
-      expect(() => children[0]?.emit('error', new Error('spawn ENOENT'))).not.toThrow();
+      expect(() => children[0]?.emit('error', new Error('late child error'))).not.toThrow();
     } finally {
       rmSync(root, { recursive: true, force: true });
     }

@@ -457,6 +457,16 @@ describe('NEW-8 order at a migration: seal and repair, then bracket, then re-bas
     expect(opsOn(db, 'uid-T1').at(-1)?.op.a?.title).toBe('captured edit');
     expect(metaOf(db, 'tasks_tasks', 'uid-T1')?.chash).toBe(liveChash(db, 'uid-T1'));
   });
+
+  it('only the suspect tables a pending migration affects are repaired; the others keep their mark (T15691)', async () => {
+    const db = await baselinedStore();
+    markSuspect(db, 'project', ['tasks_tasks', 'tasks_releases']);
+    migrate(db, 'UPDATE `tasks_tasks` SET `title` = upper(`title`)');
+    expect(suspect(db)).toEqual(['tasks_releases']);
+    // Left for the explicit repair, which can still clear it.
+    repair(db);
+    expect(suspect(db)).toEqual([]);
+  });
 });
 
 describe('baselineRowMeta, the one row-meta initializer (T12987, for T12342)', () => {

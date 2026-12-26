@@ -510,6 +510,25 @@ export async function getSystemHealth(
     });
   }
 
+  // T15350: macOS Spotlight indexing on CLEO worktree/home roots (read-only).
+  if (process.platform === 'darwin') {
+    const { checkSpotlightWorktreeRoots } = await import('../doctor/spotlight.js');
+    const spotlight = await checkSpotlightWorktreeRoots();
+    const incomplete = spotlight.status === 'info' && spotlight.details['incomplete'] === true;
+    checks.push({
+      name: spotlight.id,
+      status: incomplete
+        ? 'info'
+        : spotlight.status === 'passed'
+          ? 'pass'
+          : spotlight.status === 'warning'
+            ? 'warn'
+            : 'fail',
+      message: spotlight.fix ? `${spotlight.message}. Fix: ${spotlight.fix}` : spotlight.message,
+      details: spotlight.details,
+    });
+  }
+
   // T13125: is tool:test evidence scoped to the affected packages, or does
   // every verify run the whole workspace suite? An `info` proposal (a derived
   // affectedCommand to pin) passes; a workspace with no scope at all warns.
@@ -1084,14 +1103,46 @@ export async function checkHeavyCommandHooks(projectRoot: string): Promise<Docto
  * runtime, so a missing bin is informational (`ok`) unless an opted-in npm
  * lookup found the package.
  *
+ * @remarks
+ * When gate writes require signing, the check also authenticates with the
+ * local broker so an agent can diagnose a refused goal close without a write.
+ *
  * @param projectRoot - absolute project root (cwd of `cleo-goal status --json`)
  * @param options - `checkUpdates` asks npm for the latest version (network)
  * @returns the `goal_runtime` check
+ * @example
+ * ```ts
+ * const check = await checkGoalRuntime(process.cwd(), { checkUpdates: false });
+ * if (check.status === 'warning') process.stderr.write(check.message);
+ * ```
  * @task T13819
  */
 export async function checkGoalRuntime(
   projectRoot: string,
   options: { readonly checkUpdates?: boolean } = {},
+): Promise<DoctorCheck> {
+  const runtime = await checkGoalBin(projectRoot, options);
+  if (
+    !process.env['CLEO_AGENT_ROLE']?.trim() &&
+    !process.env['CLEO_SIGNING_BROKER_SOCKET']?.trim() &&
+    process.env['CLEO_REQUIRE_ATTESTATION'] !== '1'
+  )
+    return runtime;
+  const { resolveBrokerClientFromEnv } = await import('../identity/signing-broker.js');
+  const broker = resolveBrokerClientFromEnv(process.env, { allowDefaultSocket: true });
+  if (await broker?.whoami().catch(() => null)) return runtime;
+  const { GOAL_SIGNING_FIX } = await import('../goal/runtime.js');
+  return {
+    ...runtime,
+    status: 'warning',
+    message: `${runtime.message}. Goal close cannot authenticate this process with a signing broker.`,
+    fix: [runtime.fix, GOAL_SIGNING_FIX].filter(Boolean).join(' '),
+  };
+}
+
+async function checkGoalBin(
+  projectRoot: string,
+  options: { readonly checkUpdates?: boolean },
 ): Promise<DoctorCheck> {
   const { GOAL_INSTALL_COMMAND, GOAL_PACKAGE, inspectGoalRuntime, readGoalStatus } = await import(
     '../goal/runtime.js'
@@ -1114,7 +1165,7 @@ export async function checkGoalRuntime(
     };
   }
   // Bounded like --version: a slow machine reports the goal as unknown, not a slow doctor.
-  const status = readGoalStatus(projectRoot, process.env, 2000);
+  const status = await readGoalStatus(projectRoot, process.env, 2000);
   const details = {
     bin: s.bin,
     version: s.version,
@@ -1526,6 +1577,11 @@ export async function coreDoctorReport(projectRoot: string): Promise<DoctorRepor
   checks.push(mapCheckResult(checkTrackedCleoRuntime(projectRoot)));
   checks.push(mapCheckResult(checkRuntimeFileHistory(projectRoot)));
   checks.push(mapCheckResult(checkCloudSyncedProject(projectRoot)));
+  // T15350: macOS Spotlight indexing on CLEO worktree/home roots (read-only).
+  if (process.platform === 'darwin') {
+    const { checkSpotlightWorktreeRoots } = await import('../doctor/spotlight.js');
+    checks.push(mapCheckResult(await checkSpotlightWorktreeRoots()));
+  }
   checks.push(mapCheckResult(checkCoreFilesNotIgnored(projectRoot)));
   checks.push(mapCheckResult(checkLegacyAgentOutputs(projectRoot)));
   // ADR-045: canonical RCASD paths (T708)

@@ -3,26 +3,32 @@
  *
  * Uses node:sqlite (Node.js built-in).
  *
- * Global databases (nexus.db, signaldock.db) are shared across all projects
- * and continue to use module-level caches — they have a single path per
- * machine and never change between requests.
+ * Global databases (`agent-registry` in global `cleo.db`) are shared across all
+ * projects and continue to use a module-level cache — they have a single path
+ * per machine and never change between requests.
  *
- * Per-project databases (brain.db, tasks.db, conduit.db) are resolved from
- * the active {@link ProjectContext} supplied by the SvelteKit `event.locals`
- * injected in `hooks.server.ts`. No cross-request caching is performed for
- * these: opening SQLite with `node:sqlite` is sub-millisecond and caching
- * across different ProjectContexts is precisely the bug this module was
- * rewritten to fix.
+ * Per-project domains (`nexus` code-graph, `brain`, `tasks`, `conduit`) all
+ * live in the consolidated project `.cleo/cleo.db` resolved from the active
+ * {@link ProjectContext} supplied by the SvelteKit `event.locals` injected in
+ * `hooks.server.ts`. No cross-request caching is performed for these: opening
+ * SQLite with `node:sqlite` is sub-millisecond and caching across different
+ * ProjectContexts causes stale project reads. Callers MUST close returned
+ * per-project handles via {@link closeDbHandle} (or use
+ * {@link withStudioReadSnapshot}) once their queries finish.
  */
 
 import { existsSync } from 'node:fs';
 import { createRequire } from 'node:module';
-import { dirname, join } from 'node:path';
 import type { DatabaseSync as _DatabaseSyncType } from 'node:sqlite';
 import { applyPerfPragmas } from '@cleocode/core';
 import { openCleoDbSnapshot } from '@cleocode/core/store/open-cleo-db';
 import { installSchemaWriteGuard } from '@cleocode/core/store/worktree-build-guard';
-import { dbExists, getAgentRegistryDbPath, getNexusDbPath } from '../cleo-home.js';
+import {
+  dbExists,
+  getAgentRegistryDbPath,
+  getConduitDbPath,
+  getTasksDbPath,
+} from '../cleo-home.js';
 import type { ProjectContext } from '../project-context.js';
 
 const _require = createRequire(import.meta.url);
@@ -32,45 +38,56 @@ const { DatabaseSync } = _require('node:sqlite') as {
 };
 
 // ---------------------------------------------------------------------------
-// Global singleton caches (path never changes per process)
+// Global singleton cache (path never changes per process)
 // ---------------------------------------------------------------------------
 
-/** Cached nexus.db connection — global, path is machine-scoped. */
-let nexusDb: DatabaseSync | null = null;
+/** Cached global agent-registry connection — global `cleo.db`, machine-scoped. */
+let agentRegistryDb: DatabaseSync | null = null;
 
-/** Cached signaldock.db connection — global, path is machine-scoped. */
-let signaldockDb: DatabaseSync | null = null;
+/**
+ * Open a fresh per-project SQLite connection for the given path.
+ * Returns null when the database file does not exist on disk.
+ */
+function openProjectDb(path: string): DatabaseSync | null {
+  if (!existsSync(path)) return null;
+  const db = new DatabaseSync(path, { open: true });
+  installSchemaWriteGuard(db); // T12687
+  applyPerfPragmas(db);
+  return db;
+}
+
+/**
+ * Deterministically close a caller-owned SQLite handle, ignoring already-closed
+ * or mock handles that omit `.close()`.
+ *
+ * @param db - Handle returned by a per-project DB getter, or null/undefined.
+ */
+export function closeDbHandle(db: DatabaseSync | null | undefined): void {
+  if (db && typeof db.close === 'function') {
+    try {
+      db.close();
+    } catch {
+      // Handle was already closed; safe to ignore during teardown.
+    }
+  }
+}
 
 // ---------------------------------------------------------------------------
 // Global DB getters (cached per process)
 // ---------------------------------------------------------------------------
 
 /**
- * Returns a read-only connection to the global nexus.db.
- * Returns null when the file does not exist on disk.
- */
-export function getNexusDb(): DatabaseSync | null {
-  if (nexusDb) return nexusDb;
-  const path = getNexusDbPath();
-  if (!dbExists(path)) return null;
-  nexusDb = new DatabaseSync(path, { open: true });
-  installSchemaWriteGuard(nexusDb); // T12687
-  applyPerfPragmas(nexusDb); // apply pragma SSoT (T9045)
-  return nexusDb;
-}
-
-/**
- * Returns a read-only connection to the global signaldock.db.
+ * Returns a read-only connection to the global agent-registry store (`cleo.db`).
  * Returns null when the file does not exist on disk.
  */
 export function getAgentRegistryDb(): DatabaseSync | null {
-  if (signaldockDb) return signaldockDb;
+  if (agentRegistryDb) return agentRegistryDb;
   const path = getAgentRegistryDbPath();
   if (!dbExists(path)) return null;
-  signaldockDb = new DatabaseSync(path, { open: true });
-  installSchemaWriteGuard(signaldockDb); // T12687
-  applyPerfPragmas(signaldockDb); // apply pragma SSoT (T9045)
-  return signaldockDb;
+  agentRegistryDb = new DatabaseSync(path, { open: true });
+  installSchemaWriteGuard(agentRegistryDb); // T12687
+  applyPerfPragmas(agentRegistryDb); // apply pragma SSoT (T9045)
+  return agentRegistryDb;
 }
 
 // ---------------------------------------------------------------------------
@@ -78,60 +95,61 @@ export function getAgentRegistryDb(): DatabaseSync | null {
 // ---------------------------------------------------------------------------
 
 /**
- * Opens a connection to brain.db for the given project context.
+ * Opens a connection to the active project's consolidated `cleo.db` containing
+ * the code-intelligence graph tables (`nexus_nodes`, `nexus_relations`,
+ * `nexus_contracts`, `nexus_code_index`).
+ *
+ * Per ADR-090 / T11538, code-graph tables reside in the project `cleo.db`
+ * (the global `cleo.db` holds only `nexus_project_registry`). Callers must
+ * close the returned handle via {@link closeDbHandle} when finished.
+ *
+ * Returns null when the project store does not exist on disk.
+ *
+ * @param ctx - Active project context from `event.locals.projectCtx`.
+ */
+export function getNexusDb(ctx?: ProjectContext): DatabaseSync | null {
+  const path = ctx ? ctx.tasksDbPath : getTasksDbPath();
+  return openProjectDb(path);
+}
+
+/**
+ * Opens a connection to the project's `cleo.db` containing brain tables.
  *
  * Each call opens a fresh DatabaseSync against the path stored in `ctx`.
  * No per-request caching is performed; this is intentional to ensure project
  * switching takes effect immediately without stale state.
  *
- * Returns null when brain.db does not exist for the project.
+ * Returns null when the project store does not exist.
  *
  * @param ctx - The active project context from `event.locals.projectCtx`.
  */
 export function getBrainDb(ctx: ProjectContext): DatabaseSync | null {
-  const path = ctx.brainDbPath;
-  if (!existsSync(path)) return null;
-  const __db = new DatabaseSync(path, { open: true });
-  installSchemaWriteGuard(__db); // T12687
-  applyPerfPragmas(__db);
-  return __db;
+  return openProjectDb(ctx.brainDbPath);
 }
 
 /**
- * Opens a connection to tasks.db for the given project context.
+ * Opens a connection to the project's `cleo.db` containing task tables.
  *
  * Each call opens a fresh DatabaseSync against the path stored in `ctx`.
- * Returns null when tasks.db does not exist for the project.
+ * Returns null when the project store does not exist.
  *
  * @param ctx - The active project context from `event.locals.projectCtx`.
  */
 export function getTasksDb(ctx: ProjectContext): DatabaseSync | null {
-  const path = ctx.tasksDbPath;
-  if (!existsSync(path)) return null;
-  const __db = new DatabaseSync(path, { open: true });
-  installSchemaWriteGuard(__db); // T12687
-  applyPerfPragmas(__db);
-  return __db;
+  return openProjectDb(ctx.tasksDbPath);
 }
 
 /**
- * Opens a connection to conduit.db for the given project context.
+ * Opens a connection to the project's consolidated `cleo.db` containing
+ * `conduit_messages` and sibling conduit tables (never the retired `conduit.db`).
  *
- * conduit.db lives alongside brain.db in the project's `.cleo/` directory.
- * Its path is derived from the brain.db path since `ProjectContext` does not
- * carry a dedicated conduitDbPath field.
- *
- * Returns null when conduit.db does not exist for the project.
+ * Returns null when the project store does not exist on disk.
  *
  * @param ctx - The active project context from `event.locals.projectCtx`.
  */
 export function getConduitDb(ctx: ProjectContext): DatabaseSync | null {
-  const path = join(dirname(ctx.brainDbPath), 'conduit.db');
-  if (!existsSync(path)) return null;
-  const __db = new DatabaseSync(path, { open: true });
-  installSchemaWriteGuard(__db); // T12687
-  applyPerfPragmas(__db);
-  return __db;
+  const path = ctx.tasksDbPath || getConduitDbPath(ctx.projectPath);
+  return openProjectDb(path);
 }
 
 // ---------------------------------------------------------------------------
@@ -139,10 +157,10 @@ export function getConduitDb(ctx: ProjectContext): DatabaseSync | null {
 // ---------------------------------------------------------------------------
 
 /**
- * Returns existence and path information for all five CLEO databases.
+ * Returns existence and path information for all five CLEO domains.
  *
- * Per-project paths are resolved from the supplied `ctx`; global paths are
- * resolved from the machine-scoped helpers in cleo-home.ts.
+ * Per-project paths are resolved from the supplied `ctx` (project `cleo.db`);
+ * global paths are resolved from the machine-scoped helpers in `cleo-home.ts`.
  *
  * @param ctx - The active project context from `event.locals.projectCtx`.
  */
@@ -153,7 +171,7 @@ export function getDbStatus(ctx: ProjectContext): {
   conduit: boolean;
   // Internal availability flag for the global Agent Registry. The HTTP health
   // RESPONSE exposes it under the `agent-registry` key (T11622); this internal
-  // field name stays `signaldock` to match the endpoint's reader.
+  // field name stays `signaldock` to match existing callers.
   signaldock: boolean;
   nexusPath: string;
   brainPath: string;
@@ -161,18 +179,19 @@ export function getDbStatus(ctx: ProjectContext): {
   conduitPath: string;
   signaldockPath: string;
 } {
-  const conduitPath = join(dirname(ctx.brainDbPath), 'conduit.db');
+  const projectStorePath = ctx.tasksDbPath || getConduitDbPath(ctx.projectPath);
+  const agentRegistryPath = getAgentRegistryDbPath();
   return {
-    nexus: dbExists(getNexusDbPath()),
+    nexus: existsSync(projectStorePath),
     brain: existsSync(ctx.brainDbPath),
     tasks: existsSync(ctx.tasksDbPath),
-    conduit: existsSync(conduitPath),
-    signaldock: dbExists(getAgentRegistryDbPath()),
-    nexusPath: getNexusDbPath(),
+    conduit: existsSync(projectStorePath),
+    signaldock: dbExists(agentRegistryPath),
+    nexusPath: projectStorePath,
     brainPath: ctx.brainDbPath,
     tasksPath: ctx.tasksDbPath,
-    conduitPath,
-    signaldockPath: getAgentRegistryDbPath(),
+    conduitPath: projectStorePath,
+    signaldockPath: agentRegistryPath,
   };
 }
 

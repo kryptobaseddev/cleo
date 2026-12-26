@@ -225,11 +225,19 @@ export type JsonLike = string | number | boolean | null | JsonLike[] | { [key: s
 
 /**
  * Field names whose string value is a secret, matched case-insensitively on
- * the name's END so `refreshToken`, `client_secret` and `apiKey` match while
- * `tokenId`, `maxTokens`, `idempotencyKey` and `keyword` do not.
+ * the name's END so `refreshToken`, `client_secret`, `apiKey`, `keyMaterial`,
+ * and `signingKey` match while `tokenId`, `maxTokens`, `idempotencyKey`, and
+ * `keyword` do not.
  */
 const SECRET_FIELD_RE =
-  /(?:token|secret|password|passwd|passphrase|credentials?|authorization|api[_-]?key|private[_-]?key|access[_-]?key|code[_-]?verifier)$/i;
+  /(?:token|secret|password|passwd|passphrase|credentials?|authorization|api[_-]?key|private[_-]?key|signing[_-]?key|access[_-]?key|key[_-]?material|code[_-]?verifier|owner[_-]?caller)$/i;
+
+/**
+ * Field names whose ENTIRE value (including nested objects such as
+ * `{ password, session: { token } }`) represents secret-bearing caller
+ * credentials and must be collapsed to `[REDACTED]` (T15383).
+ */
+const SECRET_OBJECT_FIELD_RE = /(?:owner[_-]?caller|credentials?|key[_-]?material)$/i;
 
 /**
  * Credential shapes in free text that keep their label and lose only the
@@ -307,7 +315,12 @@ export function redactSecretFields(value: JsonLike): JsonLike {
   const next: { [key: string]: JsonLike } = {};
   for (const [key, child] of Object.entries(value)) {
     const secret = SECRET_FIELD_RE.test(key) || (key === 'value' && namesSecret);
-    const scrubbed = typeof child === 'string' && secret ? REDACTED : redactSecretFields(child);
+    const collapseObject =
+      child !== null && typeof child === 'object' && SECRET_OBJECT_FIELD_RE.test(key);
+    const scrubbed =
+      collapseObject || (typeof child === 'string' && secret)
+        ? REDACTED
+        : redactSecretFields(child);
     if (scrubbed !== child) changed = true;
     next[key] = scrubbed;
   }
@@ -337,4 +350,293 @@ export function redactJsonText(text: string): string {
   }
   const scrubbed = redactSecretFields(parsed);
   return scrubbed === parsed ? text : JSON.stringify(scrubbed);
+}
+
+// ---------------------------------------------------------------------------
+// Shell commands — registered jobs (T15643)
+// ---------------------------------------------------------------------------
+
+/** Shell units by opener: the closer, then the characters that can open a unit inside. */
+const SHELL_UNITS: { readonly [opener: string]: readonly [string, string] } = {
+  "'": ["'", ''],
+  '"': ['"', '\\`$'],
+  '`': ['`', '\\'],
+  '${': ['}', '\\`$"'],
+  '$(': [')', '\\`$"\'('],
+  '(': [')', '\\`$"\'('],
+};
+
+/** End of the quote, escape, expansion or plain character at `at`, or -1 when it never closes. */
+function shellUnitEnd(text: string, at: number, depth = 0): number {
+  const char = text.charAt(at);
+  if (char === '\\') return Math.min(at + 2, text.length);
+  const pair = text.slice(at, at + 2);
+  const opener = pair === '$(' || pair === '${' ? pair : char;
+  const unit = SHELL_UNITS[opener];
+  // A bare parenthesis only nests inside a command substitution.
+  if (!unit || (opener === '(' && depth === 0)) return at + 1;
+  if (depth > 16) return -1;
+  for (let i = at + opener.length; i < text.length; ) {
+    if (text.charAt(i) === unit[0]) return i + 1;
+    i = unit[1].includes(text.charAt(i)) ? shellUnitEnd(text, i, depth + 1) : i + 1;
+    if (i < 0) return -1;
+  }
+  return -1;
+}
+
+/** As {@link shellUnitEnd}, also pairing the escaped quotes of a command nested in double quotes. */
+function argumentUnitEnd(text: string, at: number): number {
+  const escaped = text.startsWith('\\"', at) ? text.indexOf('\\"', at + 2) : -1;
+  return escaped < 0 ? shellUnitEnd(text, at) : escaped + 2;
+}
+
+/** End of the shell word (or text up to `stop`) at `from`, excluding quotes and closers around it. */
+function shellWordEnd(text: string, from: number, stop = /\s/): number {
+  let at = from;
+  let closers = 0;
+  while (at < text.length && !stop.test(text.charAt(at))) {
+    const quote = /^\\?["']/.exec(text.slice(at, at + 2))?.[0];
+    const end = argumentUnitEnd(text, at);
+    // A quote after the start either joins more text to the word or closes an outer quote.
+    if (quote && at > from && (end < 0 || /[\s,:)\]}]/.test(text.charAt(at + quote.length)))) break;
+    closers = end <= at + 1 && /[);,`]/.test(text.charAt(at)) ? closers + 1 : 0;
+    at = end < 0 ? at + 1 : end;
+  }
+  return at - closers;
+}
+
+/** End of the variable reference or command substitution at `at`, or -1 when there is none. */
+function referenceEnd(text: string, at: number): number {
+  const rest = text.slice(at);
+  // A default such as ${TOKEN:-value} can hold a literal secret, so only a bare name counts.
+  const variable = /^\$(?:[A-Za-z_]\w*|[\d@*]|\{\w+\})/.exec(rest)?.[0];
+  if (variable) return at + variable.length;
+  return /^(?:\$\(|`)/.test(rest) ? shellUnitEnd(text, at) : -1;
+}
+
+/** True when a shell word only expands variables or command substitutions, so it holds no secret. */
+function isReference(word: string, separator = ''): boolean {
+  let found = false;
+  for (let at = 0; at < word.length; ) {
+    const rest = word.slice(at);
+    // The command after an operator is not part of the value.
+    if (found && /^[;&|)<>]/.test(rest)) return true;
+    const skip = /^\\?"/.exec(rest)?.[0] ?? (separator && rest.startsWith(separator) && separator);
+    if (skip) {
+      at += skip.length;
+      continue;
+    }
+    const end = referenceEnd(word, at);
+    if (end < 0) return false;
+    found = true;
+    at = end;
+  }
+  return found;
+}
+
+/** A curl login is safe when its password is a reference, or when every part is. */
+function isLoginReference(word: string): boolean {
+  return isReference(word, ':') || isReference(word.replace(/^(?:\\?")?[^\s"'$`\\:]+:/, ''));
+}
+
+/** Replace the shell word at each offset, unless it is only a reference or shorter than `min`. */
+function redactWords(
+  text: string,
+  starts: readonly number[],
+  keep: (word: string) => boolean = isReference,
+  min = 1,
+  wordEnd: (text: string, from: number) => number = shellWordEnd,
+): string {
+  let result = '';
+  let done = 0;
+  for (const start of starts) {
+    if (start < done) continue;
+    const end = wordEnd(text, start);
+    const word = text.slice(start, end);
+    if (word.replace(/\\?["']/g, '').length < min || keep(word)) continue;
+    result += text.slice(done, start) + REDACTED;
+    done = end;
+  }
+  return result + text.slice(done);
+}
+
+/** Offsets just past each match of a label. */
+function labelEnds(text: string, label: RegExp): number[] {
+  return [...text.matchAll(label)].map((match) => match.index + match[0].length);
+}
+
+/** Options that take a login, alone or after curl's short options that take no value. */
+const CURL_LOGIN_RE = /\s(?:-[#:0-46aBfgGiIjJklLMnNOpqRsSvVZ]*[uU]\s*|--(?:proxy-)?user(?:=|\s+))/y;
+
+/** Offsets of every login passed to curl. Operators inside quotes do not end the command. */
+function curlLogins(text: string): number[] {
+  const starts = new Set<number>();
+  const commands = new Set(labelEnds(text, /\bcurl\b/g));
+  for (let at of commands) {
+    while (at < text.length) {
+      // This scan covers any later curl it reaches outside quotes, so text is not rescanned.
+      commands.delete(at);
+      CURL_LOGIN_RE.lastIndex = at;
+      const login = CURL_LOGIN_RE.exec(text);
+      if (login) {
+        at += login[0].length;
+        starts.add(at);
+        at = Math.max(at, shellWordEnd(text, at));
+        continue;
+      }
+      const char = text.charAt(at);
+      // Redirections such as 2>&1 and &>file continue the same command.
+      const redirect = char === '&' && (text.charAt(at - 1) === '>' || text.charAt(at + 1) === '>');
+      if (/[\n;|&]/.test(char) && !redirect) break;
+      const end = argumentUnitEnd(text, at);
+      at = end < 0 ? at + 1 : end;
+    }
+  }
+  return [...starts].sort((a, b) => a - b);
+}
+
+/** Words that mark a variable as a credential. Author, keyword, keyboard and tokenizer names do not. */
+const SECRET_WORD_RE =
+  /secret|pass(?:word|wd|phrase)|token(?!iz)|credential|key(?!word|board)|auth(?!or(?!iz))|^(?:database|redis)_url$/i;
+
+/** PASS, PWD and PAT count only as a whole segment of a name or at its end, as in DB_PASS_2 or SSHPASS. */
+const SECRET_SEGMENT_RE = /(?:^|[_-])(?:pass|pwd|pat)\d*(?:[_-]|$)|(?:pass|pwd|pat)\d*$/i;
+
+/** True when a variable or long option name says its value is a credential. */
+function namesCredential(name: string): boolean {
+  const words = name.startsWith('--') ? SECRET_FIELD_RE : SECRET_WORD_RE;
+  return words.test(name) || SECRET_SEGMENT_RE.test(name);
+}
+
+/** Offsets just past each label whose captured name is a credential's. */
+function credentialValues(text: string, label: RegExp): number[] {
+  return [...text.matchAll(label)]
+    .filter(([, name = '']) => namesCredential(name))
+    .map((match) => match.index + match[0].length);
+}
+
+/** End of the text inside the quote that opens at `open`, or -1 when it closes before `from` or never. */
+function quotedEnd(text: string, open: number, quote: string, from: number): number {
+  const end = quote === '"' ? shellUnitEnd(text, open) - 1 : text.indexOf(quote, from);
+  return end < from ? -1 : end;
+}
+
+/** End of an assigned value. One quoted whole for env, export or docker, as in `-e "NAME=a b"`, ends at its quote. */
+function assignmentEnd(text: string, from: number): number {
+  const offset = Math.max(0, from - 128);
+  const head = /(?:-e|--env|--build-arg|\benv|\bexport)[\s=]*(\\?["'])[\w-]+\+?=$/.exec(
+    text.slice(offset, from),
+  );
+  const quote = head?.[1];
+  if (!quote) return shellWordEnd(text, from);
+  const end = quotedEnd(text, offset + head.index + head[0].lastIndexOf(quote), quote, from);
+  return end < 0 ? shellWordEnd(text, from) : end;
+}
+
+/** A possible header: the quote that opens it, if any, its name and the space after its colon. */
+const HEADER_RE = /(\\?["'])?(?<![\w$-])([\w-]+):([ \t]*)/g;
+
+/** Schemes followed by one credential word. The scheme stays readable. */
+const HEADER_SCHEME_RE = /(?:token|basic|bearer|api-?key)[ \t]+/iy;
+
+/**
+ * True when a {@link HEADER_RE} match is a header that carries a credential.
+ * Names such as `key` also appear in jq filters, image tags and mounts, so
+ * they count only as an `X-` header, after a header option or where a header starts.
+ */
+function isSecretHeader(text: string, match: RegExpMatchArray): boolean {
+  const [, quote, name = '', space] = match;
+  const at = match.index ?? 0;
+  if (!/auth|token|key|secret|cookie/i.test(name)) return false;
+  if (/(?:authorization|private-token|api-key|cookie)$|^x-/i.test(name)) return true;
+  const before = text.slice(Math.max(0, at - 64), at);
+  if (/^-\w*H/.test(name) || /(?:^|\s)(?:-\w*H|--(?:proxy-)?header)[\s=]*$/.test(before))
+    return true;
+  return Boolean(space && (quote || /(?:^|[\r\n]|\\n)[ \t]*$/.test(before)));
+}
+
+/** True when a header value holds only references, optionally as `name=$VALUE` cookie pairs. */
+function isHeaderReference(value: string): boolean {
+  let found = false;
+  for (let at = 0; at < value.length; ) {
+    const skip = /^(?:\\?"|[;, \t]+|[\w.-]+=(?=[$`]))/.exec(value.slice(at))?.[0];
+    const end = skip ? at + skip.length : referenceEnd(value, at);
+    if (end < 0) return false;
+    found ||= !skip;
+    at = end;
+  }
+  return found;
+}
+
+/**
+ * Redact credential header values (T15643). A quoted header ends at its closing
+ * quote. Unquoted, a known scheme or `Name:value` takes one shell word and any
+ * other value takes the rest of the line, since its scheme may be the secret.
+ */
+function redactHeaders(text: string): string {
+  let result = '';
+  let done = 0;
+  for (const match of text.matchAll(HEADER_RE)) {
+    const [label, quote, , space] = match;
+    if (match.index < done || !isSecretHeader(text, match)) continue;
+    let start = match.index + label.length;
+    HEADER_SCHEME_RE.lastIndex = start;
+    const scheme = HEADER_SCHEME_RE.exec(text)?.[0] ?? '';
+    start += scheme.length;
+    const closer = quote ? quotedEnd(text, match.index, quote, start) : -1;
+    const oneWord = scheme || !space || text.startsWith(REDACTED, start);
+    const quoted = closer >= 0;
+    const end = quoted ? closer : shellWordEnd(text, start, oneWord ? /\s/ : /[\r\n]/);
+    const value = text.slice(start, end);
+    if (!value.trim()) continue;
+    if (quoted || !oneWord ? isHeaderReference(value) : isReference(value)) continue;
+    result += text.slice(done, start) + REDACTED;
+    done = end;
+  }
+  return result + text.slice(done);
+}
+
+/**
+ * Scrub credentials from a stored shell command (T15643).
+ *
+ * Covers variables, long options and headers named like a credential, URL
+ * passwords and curl logins. `$VAR` and `$(...)` references stay verbatim, so a
+ * command without literal secrets still runs.
+ *
+ * @remarks Only for commands. These rules also match ordinary prose such as
+ * `key=createdAt`, so audit text uses {@link redactJsonText}.
+ * @param command - Shell command to scrub.
+ * @returns The scrubbed command. Scrubbing it again changes nothing.
+ *
+ * @example
+ * ```ts
+ * redactCommand('DB_PASS=x watch --token $TOKEN'); // → 'DB_PASS=[REDACTED] watch --token $TOKEN'
+ * ```
+ */
+export function redactCommand(command: string): string {
+  let result = command;
+  for (const pattern of SIMPLE_PATTERNS) {
+    pattern.lastIndex = 0;
+    result = result.replace(pattern, REDACTED);
+  }
+  result = result.replace(
+    /\b([a-z][a-z0-9+.-]*:\/\/[^\s:@/]+:)([^\s@/]+)@/gi,
+    (match, label: string, password: string) =>
+      isReference(password) ? match : `${label}${REDACTED}@`,
+  );
+  result = redactHeaders(result);
+  const options = /(?<![\w-])(--(?!no-)[\w-]+)(?:\s|\\\n)+(?!--)/g;
+  result = redactWords(result, credentialValues(result, options));
+  const assignments = /(?<![\w-])([\w-]+)\+?=(?!>)/g;
+  result = redactWords(
+    result,
+    credentialValues(result, assignments),
+    isReference,
+    1,
+    assignmentEnd,
+  );
+  result = redactWords(result, curlLogins(result), isLoginReference);
+  // Code run by the command may assign with spaces, as in python -c.
+  const spaced = /(?<![\w-])([\w-]+)\s+=\s*/g;
+  return redactWords(result, credentialValues(result, spaced), isReference, 8);
 }

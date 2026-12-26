@@ -775,13 +775,13 @@ export async function runReflector(
     for (const p of output.patterns) {
       if (typeof p.pattern !== 'string' || !p.pattern) continue;
       try {
-        await storePattern(projectRoot, {
+        const saved = await storePattern(projectRoot, {
           type: 'workflow',
           pattern: p.pattern.slice(0, 500),
           context: (p.context ?? '').slice(0, 200),
           source: REFLECTOR_SOURCE,
         });
-        patternsStored++;
+        if (saved.stored) patternsStored++;
       } catch {
         /* best-effort */
       }
@@ -795,13 +795,13 @@ export async function runReflector(
       const confidence =
         typeof l.confidence === 'number' ? Math.max(0.1, Math.min(1.0, l.confidence)) : 0.7;
       try {
-        await storeLearning(projectRoot, {
+        const saved = await storeLearning(projectRoot, {
           insight: l.insight.slice(0, 500),
           source: REFLECTOR_SOURCE,
           confidence,
           actionable: confidence >= 0.7,
         });
-        learningsStored++;
+        if (saved.stored) learningsStored++;
       } catch {
         /* best-effort */
       }

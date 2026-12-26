@@ -194,6 +194,8 @@ export interface TaskFieldUpdates {
   claimedAt?: string | null;
   /** ISO-8601 UTC instant the lease lapses unless renewed (T12502). */
   leaseExpiresAt?: string | null;
+  /** Monotonic claim generation, incremented on acquire, take-over and force. */
+  claimEpoch?: number;
 }
 
 /**
@@ -351,6 +353,8 @@ export interface TaskAuditLogRow {
 export interface TaskWriteGuard {
   /** Version the caller read; the write fails with `E_CONFLICT` if the row moved on. */
   expectedUpdatedAt?: string;
+  /** Retained claim generation the caller read; a mismatch fails with `E_TASK_CLAIMED`. */
+  expectedEpoch?: number;
   /**
    * The task as the caller read it. Used only to build the conflict summary:
    * on `E_CONFLICT`, the fields whose stored value differs from this snapshot
@@ -379,7 +383,7 @@ export interface TaskWriteGuard {
  *   caller's session, or held by `handoffFrom` (an orchestrator handing the
  *   task to the agent it spawns). An expired lease still blocks: taking it is
  *   explicit.
- * - `take-over`: `acquire`, or the stored lease has expired. Audited.
+ * - `take-over`: `acquire`, or the lease expired or its holder ended or was orphaned. Audited.
  * - `force`: unconditional, even over a live lease. Audited.
  * - `renew`: only the holder session may extend its lease.
  * - `release`: only the holder session may clear its lease.
@@ -404,6 +408,8 @@ export interface TaskClaimGuard {
    * different named agent is not the caller's own.
    */
   agentId?: string | null;
+  /** Reject the write when the stored claim generation differs. */
+  expectedEpoch?: number;
 }
 
 /**
@@ -416,6 +422,8 @@ export interface TaskClaimGeneration {
   sessionId: string;
   /** The lease expiry that was read (ISO-8601 UTC). */
   leaseExpiresAt: string;
+  /** The claim generation that was read, when epochs are supported. */
+  epoch?: number;
 }
 
 /**
@@ -434,6 +442,10 @@ export interface TaskClaimRequest {
   now?: string;
   /** A session whose live lease `acquire` may take over (spawn hand-off). */
   handoffFrom?: string | null;
+  /** Reject the claim when its stored generation differs. */
+  expectedEpoch?: number;
+  /** Optional progress note appended atomically with the claim renewal. */
+  note?: string;
 }
 
 /**
@@ -447,13 +459,16 @@ export interface TaskClaimedDetails {
   field: 'claimedBySession';
   /** The claimed task. */
   taskId: string;
-  /** The lease currently stored on the task. */
-  holder: TaskClaim;
+  /** The lease and its holder's session metadata, null when unavailable. */
+  holder: TaskClaim & {
+    sessionName: string | null;
+    sessionStatus: SessionStatus | null;
+  };
   /** `true` when the holder's lease has lapsed (take it with `--take-over`). */
   expired: boolean;
   /** The refused caller. */
   requester: { sessionId: string | null; agentId: string | null };
-  /** The flag that would override: `--take-over` (expired) or `--force-claim` (live). */
+  /** Expired leases and ended or orphaned holders allow an audited takeover. */
   override: '--take-over' | '--force-claim';
 }
 
@@ -745,7 +760,7 @@ export interface SessionLoadFilter {
    */
   newestStarted?: { limit?: number; offset?: number };
   /**
-   * With newestStarted: leave the debrief and handoff blobs out of each row
+   * With newestStarted or newestEnded: leave the debrief and handoff blobs out of each row
    * (read back as null), so a list of thousands of sessions stays small (T14888).
    */
   lean?: boolean;
@@ -753,11 +768,12 @@ export interface SessionLoadFilter {
 
 /**
  * Filter for {@link DataAccessor.countSessions}: the row-narrowing fields of
- * {@link SessionLoadFilter}. Ordering and paging fields never apply to a count.
+ * {@link SessionLoadFilter}. Ordering and limits never apply to a count;
+ * `newestEnded.before` counts every ended row past that boundary (T15642).
  */
 export type SessionCountFilter = Pick<
   SessionLoadFilter,
-  'id' | 'status' | 'excludeStatus' | 'scopeType' | 'withHandoff'
+  'id' | 'status' | 'excludeStatus' | 'scopeType' | 'withHandoff' | 'newestEnded'
 >;
 
 // Re-export AcRow at the module level for both transaction + outer accessor use.
@@ -1052,7 +1068,14 @@ export interface DataAccessor {
    */
   unclaimTask(
     taskId: string,
-    release: { sessionId: string | null; force?: boolean; expect?: TaskClaimGeneration },
+    release: {
+      sessionId: string | null;
+      force?: boolean;
+      expect?: TaskClaimGeneration;
+      reserveFor?: string;
+      reserveUntil?: string;
+      note?: string;
+    },
   ): Promise<boolean>;
 
   /**

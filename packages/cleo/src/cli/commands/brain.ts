@@ -19,6 +19,7 @@
  * @what Parent command group with subcommands and progress reporting
  */
 
+import { ExitCode } from '@cleocode/contracts/exit-codes.js';
 import { backfillBrainGraph } from '@cleocode/core/memory/brain-backfill';
 import { exportBrainAsGexf, exportBrainAsJson } from '@cleocode/core/memory/brain-export';
 import {
@@ -28,7 +29,10 @@ import {
 import { purgeBrainNoise } from '@cleocode/core/memory/brain-purge';
 import { getPlasticityStats } from '@cleocode/core/memory/brain-stdp';
 import { migrateEvidenceRepoIds } from '@cleocode/core/memory/evidence-graph-links';
-import { getMemoryQualityReport } from '@cleocode/core/memory/quality-feedback';
+import {
+  getGlobalMemoryUsage,
+  getMemoryQualityReport,
+} from '@cleocode/core/memory/quality-feedback';
 import { getProjectRoot } from '@cleocode/core/project-scope';
 import { defineCommand, showUsage } from 'citty';
 import { asCleoErrorLike, cleoErrorCodeName } from '../cleo-error-like.js';
@@ -386,12 +390,28 @@ const qualityCommand = defineCommand({
       'Show memory quality metrics: retrieval rates, top/never-retrieved entries, quality distribution, and noise ratio.',
   },
   args: {
+    scope: {
+      type: 'string',
+      description:
+        'project (default) or global for owner memory retrieval and application in this project',
+    },
     json: { type: 'boolean', description: 'Output results as JSON' },
   },
-  async run({ args: _args }) {
+  async run({ args }) {
     const root = getProjectRoot();
-
+    if (args.scope !== undefined && args.scope !== 'project' && args.scope !== 'global') {
+      cliError('--scope must be project or global.', 'E_VALIDATION', { name: 'E_VALIDATION' });
+      process.exitCode = ExitCode.VALIDATION_ERROR;
+      return;
+    }
     try {
+      if (args.scope === 'global') {
+        cliOutput(await getGlobalMemoryUsage(root), {
+          command: 'brain-quality',
+          operation: 'brain.quality',
+        });
+        return;
+      }
       const report = await getMemoryQualityReport(root);
 
       cliOutput(

@@ -39,6 +39,33 @@ describe('buildToolTree', () => {
     );
   });
 
+  it('covers inline version and root aliases including descendant paths, usage and operation links', async () => {
+    const tree = await buildToolTree();
+    const paths = new Set(tree.cli.map((c) => c.path));
+    expect(paths.size).toBe(tree.cli.length);
+    expect((await buildToolTree({ command: 'version' })).cli).toEqual([
+      expect.objectContaining({ path: 'version', usage: 'cleo version', args: [] }),
+    ]);
+    for (const [alias, primary] of Object.entries({
+      ls: 'list',
+      rm: 'delete',
+      tags: 'labels',
+      pipeline: 'phase',
+    })) {
+      const actual = await buildToolTree({ command: alias });
+      const canonical = await buildToolTree({ command: primary });
+      expect(actual.cli).toEqual(
+        canonical.cli.map((node) => ({
+          ...node,
+          path: alias + node.path.slice(primary.length),
+          usage: node.usage?.replace('cleo ' + primary, 'cleo ' + alias),
+        })),
+      );
+      expect(actual.operations).toEqual(canonical.operations);
+      for (const node of actual.cli) expect(paths.has(node.path)).toBe(true);
+    }
+  });
+
   it('lists every registry operation exactly once', async () => {
     const tree = await buildToolTree();
     // A query and a mutate operation can share one domain.operation key, so

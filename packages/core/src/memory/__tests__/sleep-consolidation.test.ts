@@ -42,8 +42,8 @@ const {
     }),
   }),
   mockGetBrainNativeDb: vi.fn(),
-  mockStoreLearning: vi.fn().mockResolvedValue({ id: 'L-test-001' }),
-  mockStorePattern: vi.fn().mockResolvedValue({ id: 'P-test-001' }),
+  mockStoreLearning: vi.fn().mockResolvedValue({ id: 'L-test-001', stored: true }),
+  mockStorePattern: vi.fn().mockResolvedValue({ id: 'P-test-001', stored: true }),
   mockLoadConfig: vi.fn(),
   mockResolveKey: vi.fn().mockReturnValue(null),
   mockResolveCredentials: vi.fn().mockReturnValue({

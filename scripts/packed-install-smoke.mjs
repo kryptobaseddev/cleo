@@ -803,7 +803,8 @@ const sha256 = (bytes) => createHash('sha256').update(bytes).digest('hex');
 function withoutLauncherPrelude(pkgName, path, bytes) {
   if (pkgName !== '@cleocode/cleo' || path !== 'bin/cleo.js') return bytes;
   const lines = bytes.toString('utf8').split('\n');
-  if (lines[0] !== '#!/bin/sh' || !lines[1]?.startsWith('":" //;')) return bytes;
+  if ((lines[0] !== '#!/bin/sh' && lines[0] !== '#!/bin/dash') || !lines[1]?.startsWith('":" //;'))
+    return bytes;
   return Buffer.from(['#!/usr/bin/env node', ...lines.slice(2)].join('\n'), 'utf8');
 }
 
@@ -1251,6 +1252,41 @@ export async function verifyPackedRuntime(app, root, env, options = {}) {
   return JSON.parse(processResult.stdout);
 }
 
+const MODEL_PROBE_MS = 240_000;
+
+/**
+ * Retry one timed-out ONNX download without repeating installation or extending
+ * either deadline. Other failures, including native inference errors, propagate.
+ * @param {(timeout: number) => string} probe - Installed embedding probe.
+ * @param {number} deadlineAt - Absolute deadline of the enclosing runtime worker.
+ * @returns {Promise<string>} The real probe's stdout.
+ */
+export async function runPackedEmbedding(probe, deadlineAt) {
+  const start = Date.now();
+  const end = Math.min(deadlineAt, start + MODEL_PROBE_MS);
+  if (end <= start) throw new Error('Packed embedding deadline expired');
+  try {
+    return await probe(end - start);
+  } catch (error) {
+    const backoff = PACKED_INSTALL_BACKOFF_MS[0];
+    if (
+      error?.signal ||
+      !/^Error: Gateway timeout error occurred while trying to load file: "https:\/\/huggingface\.co\/[^"\s]+\/resolve\/[^"\s]+\.onnx"\.$/m.test(
+        error?.stderr ?? '',
+      ) ||
+      end - Date.now() <= backoff
+    )
+      throw error;
+    process.stderr.write(
+      `packed-install-smoke: model download gateway timeout, retrying once in ${backoff} ms\n`,
+    );
+    await new Promise((resolve) => setTimeout(resolve, backoff));
+    const remaining = end - Date.now();
+    if (remaining <= 0) throw error;
+    return probe(remaining);
+  }
+}
+
 /** Keep deliberate Studio descendants alive until the entire observed scope ends. */
 async function verifyPackedRuntimeInScope(app, root, env, deadlineAt) {
   const scope = observePackedScope();
@@ -1495,10 +1531,14 @@ async function verifyPackedRuntimeInScope(app, root, env, deadlineAt) {
     }
     if (!cpus.length || cpus.some((cpu) => !Number.isInteger(cpu)))
       throw new Error('Could not establish bounded CPU affinity.');
-    const output = runWithinScope(
-      'taskset',
-      ['-c', cpus.join(','), process.execPath, '--input-type=module', '-e', EMBEDDING_PROBE],
-      { cwd: app, env: modelEnv, timeout: 240_000 },
+    const output = await runPackedEmbedding(
+      (timeout) =>
+        runWithinScope(
+          'taskset',
+          ['-c', cpus.join(','), process.execPath, '--input-type=module', '-e', EMBEDDING_PROBE],
+          { cwd: app, env: modelEnv, timeout },
+        ),
+      deadlineAt,
     );
     const result = JSON.parse(output);
     if (
@@ -1515,7 +1555,7 @@ async function verifyPackedRuntimeInScope(app, root, env, deadlineAt) {
       throw new Error('Native embedding modules escaped installed package identity.');
     writeFileSync(
       join(root, 'embedding.json'),
-      JSON.stringify({ ...result, cpuAffinity: cpus, deadlineMs: 240_000 }, null, 2),
+      JSON.stringify({ ...result, cpuAffinity: cpus, deadlineMs: MODEL_PROBE_MS }, null, 2),
     );
     writeFileSync(
       join(root, 'model-manifest.json'),
@@ -1774,11 +1814,30 @@ syncBuiltinESMExports();
     writeFileSync(join(root, 'version.txt'), version + '\n');
     assertPackedVersion(version, expected);
     manifest.coverage.cliVersion = 'verified';
+    // Exercise the installed flag parser and dispatch without contacting the host's Orca.
+    const workers = JSON.parse(
+      await runInstalled(process.execPath, [binary, 'session', 'board', '--workers'], {
+        cwd: env.CLEO_ROOT,
+        env: { ...env, ORCA_CLI_COMMAND: join(root, 'absent-orca') },
+        timeout: 30_000,
+        systemdControl,
+      }),
+    );
+    if (
+      !workers.success ||
+      workers.data?.source !== 'orca' ||
+      workers.data.coverage !== 'unavailable'
+    )
+      throw new Error('Installed cleo session board --workers did not report unavailable Orca.');
+    manifest.coverage.workerBoard = 'verified-installed-flag';
     if (process.platform !== 'win32') {
       // T15072: postinstall must have installed the single-process launcher, and
       // an exec of the bin (how users run cleo, through its shebang) must work.
       const installedBin = readFileSync(realpathSync(binary), 'utf8').split('\n');
-      if (installedBin[0] !== '#!/bin/sh' || !installedBin[1]?.startsWith('":" //;'))
+      if (
+        (installedBin[0] !== '#!/bin/sh' && installedBin[0] !== '#!/bin/dash') ||
+        !installedBin[1]?.startsWith('":" //;')
+      )
         throw new Error('Installed CLI is missing the single-process launcher (T15072).');
       const execVersion = (
         await runInstalled(binary, ['--version'], {

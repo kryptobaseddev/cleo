@@ -608,6 +608,7 @@ export type {
   ChangeSetPrCandidate,
   ChangeSetRootSource,
   ChangeSetSource,
+  DefaultBranchMode,
   DoneBlockedDetails,
   DoneNextStep,
   DonePlan,
@@ -621,6 +622,7 @@ export type {
   DonePlanTypedGate,
   DoneRecordResult,
   DoneToolResult,
+  LocalAncestryMode,
   OwedTestFile,
   OwedTestPackage,
   TaskChangeSet,
@@ -836,18 +838,23 @@ export type {
   GoalAmendClass,
   GoalAssumption,
   GoalAutonomy,
+  GoalAutonomyLevel,
+  GoalAutonomyLevelPolicy,
   GoalBudget,
   GoalCheck,
   GoalCheckEvidence,
   GoalCheckExpect,
   GoalCheckKind,
   GoalCleoGate,
+  GoalCleoLinks,
   GoalCommandCheck,
   GoalCommandEvidence,
   GoalContainsCheck,
   GoalContract,
+  GoalContractIssue,
   GoalCriterion,
   GoalCriterionOutcome,
+  GoalDelegableAct,
   GoalDiffCheck,
   GoalDraftEntry,
   GoalFileCheck,
@@ -865,8 +872,19 @@ export type {
   GoalVerifierCheck,
   GoalVerifierEvidence,
   GoalVerifierQuote,
+  GoalWorkstream,
 } from './goal-contract.js';
-export { GOAL_CONTRACT_SCHEMA, GOAL_HOST_CHECK_KINDS } from './goal-contract.js';
+export {
+  GOAL_AMEND_CLASSES,
+  GOAL_AUTONOMY_LEVEL_POLICY,
+  GOAL_AUTONOMY_LEVELS,
+  GOAL_CHECK_KINDS,
+  GOAL_CLEO_GATES,
+  GOAL_CONTRACT_SCHEMA,
+  GOAL_DELEGABLE_ACTS,
+  GOAL_HOST_CHECK_KINDS,
+  GOAL_PRIORITIES,
+} from './goal-contract.js';
 // === CLEO Goal runtime bin wire shapes (T13819 / T13820 / T13821) ===
 export type {
   GoalRuntimeBudgetPart,
@@ -875,7 +893,13 @@ export type {
   GoalRuntimeInstall,
   GoalRuntimePluginEntry,
   GoalRuntimeRunStatus,
+  GoalRuntimeStart,
   GoalRuntimeStatus,
+  GoalStartDelegationKind,
+  GoalStartProvenance,
+  GoalStartRecord,
+  GoalStartRefusalRecord,
+  GoalStartRole,
 } from './goal-runtime.js';
 export { GOAL_RUNTIME_SCHEMA_VERSION } from './goal-runtime.js';
 // === Graph Intelligence Types (T512, T529, T1862, T9145) ===
@@ -999,6 +1023,7 @@ export type {
   KnowledgeRepairState,
   KnowledgeReplacement,
   KnowledgeSymbolCandidate,
+  KnowledgeWithheldRepair,
   TaskKnowledgeEvidence,
 } from './knowledge-health.js';
 export type {
@@ -1318,6 +1343,7 @@ export type {
   MergeReceipt,
   MergeSweepHooks,
   MergeSweepOptions,
+  MergeSweepReclaimedLock,
   MergeSweepReconcile,
   MergeSweepResult,
   MergeTaskOutcome,
@@ -1982,10 +2008,13 @@ export type {
   SessionContextDriftResult,
   SessionDecisionLogParams,
   SessionDecisionLogResult,
+  SessionEndMailbox,
   SessionEndParams,
+  SessionEndRearmJob,
   SessionEndResult,
   SessionEndStaleExclusion,
   SessionEndStaleResult,
+  SessionEndStep,
   SessionFindParams,
   SessionFindResult,
   SessionGcParams,
@@ -2152,6 +2181,7 @@ export type {
   CheckReviewPacketParams,
   CheckReviewVerdictParams,
   ComplianceMetrics,
+  ReviewRefreshReceipt,
   ValidateArchiveStatsParams,
   ValidateArchiveStatsResult,
   ValidateCanonDocsParams,
@@ -2345,6 +2375,7 @@ export { PS_STABLE_ENV } from './process-probe.js';
 export type {
   CiChecksConfig,
   CiJobRequirements,
+  CiScopeGateConfig,
   EcosystemHint,
   EvidenceRepositoryDeclaration,
   FileNamingConvention,
@@ -2399,6 +2430,25 @@ export type {
 export type { AdapterPathProvider } from './provider-paths.js';
 // === Release Channel ===
 export type { ChannelValidationResult, ReleaseChannel } from './release/channel.js';
+// === Release CI Scope Manifest (D11295, T15241) ===
+export type {
+  CiScopeClassification,
+  CiScopeGateVerdict,
+  CiScopeGateVerdicts,
+  CiScopeManifest,
+  CiScopeManifestRef,
+  CiScopeTriggerEvent,
+} from './release/ci-scope-manifest.js';
+export {
+  CI_SCOPE_MANIFEST_DEFAULT_ARTIFACT,
+  CI_SCOPE_MANIFEST_FILENAME,
+  CI_SCOPE_MANIFEST_SCHEMA_VERSION,
+  ciScopeClassificationSchema,
+  ciScopeGateVerdictSchema,
+  ciScopeGateVerdictsSchema,
+  ciScopeManifestSchema,
+  ciScopeTriggerEventSchema,
+} from './release/ci-scope-manifest.js';
 // === Release Evidence Atoms (T9764 + T9838) ===
 export type {
   GhPrViewPayload,
@@ -2564,6 +2614,7 @@ export type {
 } from './results.js';
 export type {
   ImplicitSessionStart,
+  LeadDirective,
   OrphanCloseReason,
   ProjectHandoff,
   ProjectHandoffWorkstream,
@@ -2573,6 +2624,7 @@ export type {
   ResumeBudgetFit,
   ResumeClaim,
   ResumeCoverage,
+  ResumeDirectives,
   ResumeEpicRollup,
   ResumeEvidence,
   ResumeFailedClose,
@@ -3272,7 +3324,17 @@ export {
   type CollectionKey,
   DEFAULT_IDENTITY_FIELD,
 } from './collection-keys.js';
-
+// === Crash-worker recovery inventory (T15780) ===
+export type {
+  CrashWorkerGitState,
+  CrashWorkerRow,
+  CrashWorkersReport,
+  CrashWorkersSummary,
+  CrashWorkersUncleanStop,
+  ProviderFailureKind,
+  UncleanStopSource,
+  WorkerFlightOutcome,
+} from './crash-workers.js';
 // === Typed-decision contracts (T12489 · epic T12486) ===
 export type {
   ChoiceDecisionAnswer,
@@ -3345,7 +3407,6 @@ export type {
   DecisionSiteTextClass,
 } from './decide-sites.js';
 export { DECISION_RUNGS, DECISION_SITE_MODES } from './decide-sites.js';
-
 export type {
   NexusAccountErrorCode,
   NexusAccountMe,
@@ -3504,6 +3565,78 @@ export {
   nexusStreamHeadSchema,
   nexusUserKeysSchema,
 } from './nexus-vault.js';
+// === CLEO Launchpad onboarding state machine and run record (D11298, T15313) ===
+export {
+  isOnboardingState,
+  isOnboardingTerminalState,
+  ONBOARDING_AVENUES,
+  ONBOARDING_ENTITLEMENT_STATUSES,
+  ONBOARDING_EVENT_TYPES,
+  ONBOARDING_OFFER_PREFERENCES,
+  ONBOARDING_PLAN_DISPOSITIONS,
+  ONBOARDING_RUN_SCHEMA_VERSION,
+  ONBOARDING_STAGE_STATUSES,
+  ONBOARDING_STATE_TO_STAGE,
+  ONBOARDING_STATES,
+  ONBOARDING_SYNC_CHOICES,
+  ONBOARDING_TERMINAL_STATES,
+  ONBOARDING_VISUAL_STAGE_META,
+  ONBOARDING_VISUAL_STAGES,
+  type OnboardingAvenue,
+  type OnboardingBackupReceipt,
+  type OnboardingDetectReport,
+  type OnboardingEntitlementState,
+  type OnboardingEntitlementStatus,
+  type OnboardingErrorRecord,
+  type OnboardingEvent,
+  type OnboardingEventType,
+  type OnboardingIndexRecord,
+  type OnboardingMigrationReceipt,
+  type OnboardingOfferPreference,
+  type OnboardingPlan,
+  type OnboardingPlanDisposition,
+  type OnboardingPlanStep,
+  type OnboardingProjectRef,
+  type OnboardingProviderProbe,
+  type OnboardingRunRecord,
+  type OnboardingStageProgressCounter,
+  type OnboardingStageStatus,
+  type OnboardingState,
+  type OnboardingSyncChoice,
+  type OnboardingSyncChoiceState,
+  type OnboardingSyncVerificationReceipt,
+  type OnboardingTerminalState,
+  type OnboardingTraceEntry,
+  type OnboardingUpdateProbe,
+  type OnboardingVisualStageId,
+  type OnboardingVisualStageProgress,
+  onboardingAvenueSchema,
+  onboardingBackupReceiptSchema,
+  onboardingDetectReportSchema,
+  onboardingEntitlementStateSchema,
+  onboardingEntitlementStatusSchema,
+  onboardingErrorRecordSchema,
+  onboardingEventTypeSchema,
+  onboardingIndexRecordSchema,
+  onboardingMigrationReceiptSchema,
+  onboardingOfferPreferenceSchema,
+  onboardingPlanDispositionSchema,
+  onboardingPlanSchema,
+  onboardingPlanStepSchema,
+  onboardingProjectRefSchema,
+  onboardingProviderProbeSchema,
+  onboardingRunRecordSchema,
+  onboardingStageProgressCounterSchema,
+  onboardingStageStatusSchema,
+  onboardingStateSchema,
+  onboardingSyncChoiceSchema,
+  onboardingSyncChoiceStateSchema,
+  onboardingSyncVerificationReceiptSchema,
+  onboardingTraceEntrySchema,
+  onboardingUpdateProbeSchema,
+  onboardingVisualStageIdSchema,
+  onboardingVisualStageProgressSchema,
+} from './onboarding.js';
 // === Independent per-AC PR review (T14122) ===
 export type {
   LinkedPr,
@@ -3527,6 +3660,25 @@ export type {
   ReviewVerdict,
   TaskPrLink,
 } from './review-verdict.js';
+// === Per-agent signing identities & signing broker (T15383) ===
+// Type-only re-export keeps the contracts barrel's runtime module count unchanged (gate 39);
+// runtime constants are imported from `@cleocode/contracts/signing-identity.js` (gate 40).
+export type {
+  ProcessNodeInfo,
+  ProvisionedSessionIdentity,
+  RegisterSessionIdentityInput,
+  SessionIdentityLookup,
+  SessionPublicIdentity,
+  SessionSignatureEnvelope,
+  SignatureAttributionFailureReason,
+  SignatureAttributionResult,
+  SigningAgentRole,
+  SigningBrokerErrorCode,
+  SigningBrokerRequest,
+  SigningBrokerResponse,
+  SigningMode,
+  SocketPeerCredentials,
+} from './signing-identity.js';
 // === Sync schema version, shared by the change journal and the cloud vault (T13034) ===
 export { SYNC_SCHEMA_VERSION } from './sync-schema.js';
 export { isStorableTaskId, isTaskId, TASK_ID_REGEX, type TaskId } from './task-id.js';

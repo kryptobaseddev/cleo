@@ -1332,6 +1332,99 @@ export function planHeavyToolEnv(
 }
 
 /**
+ * Heap ceiling for a bounded `--class light` run, in MiB (T15243, D11296 Q9).
+ */
+export const LIGHT_TOOL_HEAP_MB = 1024;
+
+/**
+ * Worker ceiling for a bounded `--class light` run (T15243, D11296 Q9).
+ */
+export const LIGHT_TOOL_WORKERS = 1;
+
+/**
+ * Plan a bounded `--class light` spawn: strictly capped at
+ * {@link LIGHT_TOOL_HEAP_MB} (1 GiB) V8 old-space heap,
+ * {@link LIGHT_TOOL_WORKERS} (1) worker across all runner env vars, and
+ * workspace concurrency 1, never widened by `CLEO_HEAVY_*` overrides (T15243,
+ * D11296 Q9). Inherited `NODE_OPTIONS` heap or worker counts above the ceiling
+ * are clamped and recorded in `clamped`.
+ *
+ * @param env - The environment the child would otherwise inherit.
+ * @param totalRamGib - Total RAM in GiB; injectable for deterministic tests.
+ * @returns The bounded environment overlay and resource plan.
+ */
+export function planLightToolEnv(
+  env: NodeJS.ProcessEnv = process.env,
+  totalRamGib: number = totalmem() / 1024 ** 3,
+): HeavyToolSpawnPlan {
+  const totalRamMb = Math.floor(totalRamGib * 1024);
+  const budgetMb = LIGHT_TOOL_HEAP_MB;
+  const overlay: Record<string, string> = {};
+  const clamped: HeavyLeverChange[] = [];
+  const kept: string[] = [];
+
+  for (const name of workspaceConcurrencyNames(env)) {
+    planCount(name, env[name], WORKSPACE_CONCURRENCY, false, overlay, clamped, kept);
+  }
+
+  const heap = chooseHeap(env, null, LIGHT_TOOL_HEAP_MB, totalRamMb, LIGHT_TOOL_HEAP_MB);
+  const semi = withSemiSpaceCap(env.NODE_OPTIONS);
+  if (semi.clampedFrom !== null) {
+    clamped.push({
+      name: 'NODE_OPTIONS',
+      from: `--max-semi-space-size=${semi.clampedFrom}`,
+      to: `--max-semi-space-size=${MAX_SEMI_SPACE_MB}`,
+    });
+  }
+  overlay.NODE_OPTIONS = withHeapCeiling(semi.value, heap.heapMb);
+  if (heap.source === 'clamped') {
+    clamped.push({
+      name: 'NODE_OPTIONS',
+      from: heapFlagsText(env.NODE_OPTIONS),
+      to: `--max-old-space-size=${heap.heapMb}`,
+    });
+  }
+
+  for (const key of WORKER_COUNT_VARS) {
+    planCount(key, env[key], LIGHT_TOOL_WORKERS, false, overlay, clamped, kept);
+  }
+  const makeflags = boundMakeflags(env.MAKEFLAGS, LIGHT_TOOL_WORKERS);
+  if (makeflags !== null) {
+    overlay.MAKEFLAGS = makeflags;
+    if (env.MAKEFLAGS && env.MAKEFLAGS.trim() !== '') {
+      clamped.push({ name: 'MAKEFLAGS', from: env.MAKEFLAGS, to: makeflags });
+    }
+  }
+
+  const parts = [
+    `heap ${heap.heapMb} MiB (${heapReason(heap)}) × ${LIGHT_TOOL_WORKERS} worker (bounded light class) × ` +
+      `${WORKSPACE_CONCURRENCY} workspace package at once = ${heap.heapMb} MiB of a ${budgetMb} MiB light budget ` +
+      `(${Math.round(totalRamMb / 1024)} GiB RAM)`,
+  ];
+  if (clamped.length > 0) {
+    parts.push(`clamped ${clamped.map((c) => `${c.name} ${c.from} → ${c.to}`).join(', ')}`);
+  }
+
+  return {
+    overlay,
+    resources: {
+      heapMb: heap.heapMb,
+      heapSource: heap.source,
+      inheritedHeapMb: heap.inherited,
+      workers: LIGHT_TOOL_WORKERS,
+      workersSource: 'plan',
+      workspaceConcurrency: WORKSPACE_CONCURRENCY,
+      budgetMb,
+      totalRamMb,
+      clamped,
+      kept,
+      overBudget: false,
+      summary: parts.join('; '),
+    },
+  };
+}
+
+/**
  * Build the environment overlay for a heavy or memory-bound tool spawn: the
  * `overlay` of {@link planHeavyToolEnv}.
  *

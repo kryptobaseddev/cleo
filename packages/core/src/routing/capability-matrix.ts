@@ -875,6 +875,13 @@ const CAPABILITY_MATRIX: OperationCapability[] = [
   },
   {
     domain: 'memory',
+    operation: 'decision.get',
+    gateway: 'query',
+    mode: 'native',
+    preferredChannel: 'cli',
+  },
+  {
+    domain: 'memory',
     operation: 'pattern.find',
     gateway: 'query',
     mode: 'native',
@@ -1340,6 +1347,13 @@ const CAPABILITY_MATRIX: OperationCapability[] = [
   {
     domain: 'tools',
     operation: 'adapter.show',
+    gateway: 'query',
+    mode: 'native',
+    preferredChannel: 'cli',
+  },
+  {
+    domain: 'tools',
+    operation: 'adapter.capabilities',
     gateway: 'query',
     mode: 'native',
     preferredChannel: 'cli',

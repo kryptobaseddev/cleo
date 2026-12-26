@@ -25,6 +25,8 @@ export interface CliActionOptions {
   errorCode?: string;
   /** Optional metadata to include in the response. */
   meta?: Record<string, unknown>;
+  /** Optional target project directory for the spawned `cleo` process. */
+  cwd?: string;
 }
 
 /**
@@ -50,9 +52,9 @@ export async function executeCliAction(
   args: string[],
   options: CliActionOptions = {},
 ): Promise<CliActionResponse> {
-  const { errorCode = 'CLI_FAILURE', meta } = options;
+  const { errorCode = 'CLI_FAILURE', meta, cwd } = options;
 
-  const result = await runCleoCli(args);
+  const result = cwd ? await runCleoCli(args, { cwd }) : await runCleoCli(args);
 
   if (!result.ok) {
     const reason = result.stderr.trim() || result.stdout.trim() || 'CLI command failed';

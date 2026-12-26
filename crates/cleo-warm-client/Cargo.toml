@@ -3,21 +3,31 @@
 #
 # This file is part of crates/cleo-warm-client in the CleoCode monorepo.
 #
-# cleo-warm-client is the native thin client of the warm CLI daemon (T15090
-# prototype; design: CLEO spec `cli-warm-daemon`). Node's own boot costs
-# ~40-110 ms before a single line of a JS client runs, which alone exceeds the
-# 50 ms target for a warm `cleo show`; this std-only binary starts in ~1 ms.
-# Not published and not yet packaged: distribution is a follow-up task.
+# Native CLI front door (`cleo-native`, installed as `bin/cleo-warm`).
+# Serves hot read-only verbs (`cleo show`, `--version`, `--help`) directly via
+# `cleo-store` with zero daemon and zero Node boot, falls through to the warm
+# daemon for remaining warm-eligible verbs, and `exec`s `node bin/cleo.js` on
+# any unsupported verb/flag, schema mismatch, or native error (ADR-101 Stage 1).
 
 [package]
 name = "cleo-warm-client"
 version.workspace = true
 edition = "2024"
 rust-version = "1.94"
-description = "Native thin client of the CLEO warm CLI daemon (prototype)"
+description = "CLEO native CLI front door (cleo-native / cleo-warm) with read-only SQLite hot path and Node fallback"
 license = "MIT"
 publish = false
 
 [[bin]]
 name = "cleo-warm"
 path = "src/main.rs"
+
+[dependencies]
+cleo-store.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+uuid.workspace = true
+
+[dev-dependencies]
+rusqlite = { version = "0.32", features = ["bundled"] }

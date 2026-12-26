@@ -39,6 +39,15 @@ function refsFromStdin(body: string): HookRefUpdate[] {
   return refs;
 }
 
+/** Identify the native invocation before reading provider JSON or Git ref updates. */
+export function nativeProjectHookOptions(argv: readonly string[]) {
+  const source = flag(argv, 'source') ?? 'agent';
+  if (source !== 'agent' && source !== 'git') throw new Error('HOOK_SOURCE_INVALID');
+  const provider = flag(argv, 'provider') ?? 'claude-code';
+  const event = flag(argv, 'event') ?? (source === 'git' ? 'pre-push' : 'PreToolUse');
+  return { source, provider, event } as const;
+}
+
 /** Normalize actual Git ref updates or native agent JSON; no Claude environment dependency. */
 export function normalizeNativeProjectHook(
   argv: readonly string[],
@@ -46,10 +55,7 @@ export function normalizeNativeProjectHook(
   cwd: string,
 ): ProjectHookNativeRequest {
   if (Buffer.byteLength(body) > 262144) throw new Error('HOOK_INPUT_TOO_LARGE');
-  const source = flag(argv, 'source') ?? 'agent';
-  if (source !== 'agent' && source !== 'git') throw new Error('HOOK_SOURCE_INVALID');
-  const provider = flag(argv, 'provider') ?? 'claude-code';
-  const event = flag(argv, 'event') ?? (source === 'git' ? 'pre-push' : 'PreToolUse');
+  const { source, provider, event } = nativeProjectHookOptions(argv);
   const separator = argv.indexOf('--');
   if (source === 'git')
     return {

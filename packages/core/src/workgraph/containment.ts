@@ -386,13 +386,13 @@ ORDER BY t.parent_id ASC, t.position ASC, t.created_at ASC, t.id ASC`;
     const sql = `WITH RECURSIVE descendants(root_id, id, depth) AS (
   SELECT ? AS root_id, child.id, 1
   FROM tasks_tasks child
-  WHERE child.parent_id = ?
+  WHERE child.parent_id = ? AND child.id <> child.parent_id
   UNION ALL
   SELECT descendants.root_id, child.id, descendants.depth + 1
   FROM descendants
   JOIN tasks_tasks parent ON parent.id = descendants.id
   JOIN tasks_tasks child ON child.parent_id = parent.id
-  WHERE (? IS NULL OR descendants.depth < ?)
+  WHERE child.id <> descendants.root_id AND (? IS NULL OR descendants.depth < ?)
 ), ordered AS (
   SELECT descendants.root_id,
          descendants.depth,

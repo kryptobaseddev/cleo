@@ -13,7 +13,12 @@
  * @saga T11243
  */
 
-import type { OperationDef, ParamDef } from '@cleocode/contracts';
+import type { JsonSchema, OperationDef } from '@cleocode/contracts';
+import {
+  tasksAddBatchInputContract,
+  tasksAddInputContract,
+  tasksUpdateInputContract,
+} from '@cleocode/contracts/operations/tasks.js';
 import { OPERATIONS } from '../registry.js';
 import { operationToToolName } from './tool-naming.js';
 import type { McpInputProperty, McpTool } from './types.js';
@@ -43,24 +48,27 @@ export function stdioOperations(): OperationDef[] {
 }
 
 /**
- * Map a JSON-ish {@link ParamDef} type to its JSON Schema primitive.
- *
- * MCP clients consume standard JSON Schema, so `'array'` widens to `'string'`
- * the same way the CLI's citty bridge does (callers split/parse) and every
- * other type passes through unchanged.
- *
- * @param type - The {@link ParamDef} runtime type.
- * @returns The JSON Schema `type` keyword.
+ * Preserve the item shape from the canonical task schemas. The relation batch
+ * supports both edge aliases. The other untyped arrays contain strings.
  */
-function paramTypeToJsonSchema(type: ParamDef['type']): string {
-  return type === 'array' ? 'string' : type;
+function arrayItems(op: OperationDef, name: string): JsonSchema {
+  const key = op.domain + '.' + op.operation;
+  const schema = [tasksAddInputContract, tasksAddBatchInputContract, tasksUpdateInputContract].find(
+    (contract) => contract.operation === key,
+  )?.schema;
+  const record = (value: unknown): value is JsonSchema =>
+    typeof value === 'object' && value !== null && !Array.isArray(value);
+  const fields = schema?.['properties'];
+  const field = record(fields) ? fields[name] : undefined;
+  if (record(field) && record(field['items'])) return field['items'];
+  return { type: key === 'tasks.relates.add-batch' ? 'object' : 'string' };
 }
 
 /**
  * Build the MCP `inputSchema` for a single operation from its `params`.
  *
  * Hidden params (`hidden: true`) are excluded from the public tool surface,
- * matching the JSON Schema generation policy declared on {@link ParamDef}.
+ * matching the JSON Schema generation policy declared on the operation.
  *
  * @param op - The exposed operation definition.
  * @returns A JSON Schema object describing the tool's input.
@@ -72,7 +80,8 @@ function buildInputSchema(op: OperationDef): McpTool['inputSchema'] {
   for (const param of op.params ?? []) {
     if (param.hidden === true) continue;
     const prop: McpInputProperty = {
-      type: paramTypeToJsonSchema(param.type),
+      type: param.type,
+      ...(param.type === 'array' ? { items: arrayItems(op, param.name) } : {}),
       description: param.description,
     };
     if (param.enum !== undefined && param.enum.length > 0) {

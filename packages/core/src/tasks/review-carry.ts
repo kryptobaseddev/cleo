@@ -59,6 +59,14 @@ const gitSync: GitRunner = (args, cwd, input) =>
     boundedExecOptions({
       cwd,
       encoding: 'latin1',
+      // Nothing outside the commits may change what a diff shows: no system attributes, no
+      // replaced objects, no context width from the environment.
+      env: {
+        ...process.env,
+        GIT_ATTR_NOSYSTEM: '1',
+        GIT_NO_REPLACE_OBJECTS: '1',
+        GIT_DIFF_OPTS: undefined,
+      },
       ...(input !== undefined ? { input: Buffer.from(input, 'latin1') } : {}),
       stdio: ['pipe', 'pipe', 'pipe'],
       maxBuffer: 64 * 1024 * 1024,
@@ -285,6 +293,134 @@ export function fetchPrRefs(
   } catch {
     // Offline or no remote: fall through to what the clone has.
   }
+}
+
+/** The commits a PR's three-dot diff is taken between, as GitHub reports them. */
+export interface PrRefs {
+  /** The base branch name. */
+  base: string;
+  /** `baseRefOid`. */
+  baseSha: string;
+  /** `headRefOid`. */
+  headSha: string;
+}
+
+/**
+ * The merge base of a PR's base and head (T15609), fetching both only when this clone lacks them.
+ *
+ * @param cwd - A work tree of the repository.
+ * @param prNumber - The PR.
+ * @param pr - The PR's base and head.
+ * @param run - The `git` runner.
+ * @returns The merge base sha.
+ * @throws When git lacks a commit after the fetch, or finds no merge base.
+ * @task T15609
+ */
+function prMergeBase(cwd: string, prNumber: number, pr: PrRefs, run: GitRunner): string {
+  const mergeBase = (): string => run(['merge-base', pr.baseSha, pr.headSha], cwd).trim();
+  let sha: string;
+  try {
+    sha = mergeBase();
+  } catch {
+    fetchPrRefs(cwd, pr.base, prNumber, run);
+    sha = mergeBase();
+  }
+  // @sync-invariant none:input-shape a PR with no merge base is refused before anything is written
+  if (!SHA.test(sha)) throw new Error('git merge-base printed no commit');
+  return sha;
+}
+
+/** A PR's three-dot diff and the commit it was taken from (T15609). */
+export interface PrDiff {
+  /** The unified diff at the PR head. */
+  diff: string;
+  /** The merge base of the PR's base and head. */
+  mergeBaseSha: string;
+}
+
+/** A PR's diff as local git reads it ({@link localPrDiff}). */
+export interface LocalPrDiff {
+  /** What `origin`'s `refs/pull/<n>/head` points at. */
+  localHead: string;
+  /** The diff, or null when `localHead` is not the head asked for. */
+  read: PrDiff | null;
+}
+
+/** Git's defaults, which GitHub diffs with, whatever this clone configures. */
+const GH_DIFF_ARGS = [
+  ...DIFF_CONFIG,
+  '-c',
+  'core.quotePath=true',
+  '-c',
+  'core.attributesFile=/dev/null',
+  '-c',
+  'core.bigFileThreshold=1g',
+  '-c',
+  'diff.indentHeuristic=true',
+  '-c',
+  'diff.renameLimit=1000',
+  'diff',
+  '-U3',
+  ...DIFF_FLAGS,
+  '--find-renames',
+  '-O/dev/null',
+  '--submodule=short',
+  '--full-index',
+];
+
+/** No blob, or the empty blob: a file added or removed empty has no hunk to show. */
+const NO_CONTENT = /^(0{40}|e69de29bb2d1d6434b8b29ae775ad8c2e48c5391)$/;
+
+/**
+ * A PR's three-dot diff from local git, shaped as `gh pr diff` prints it (T15609): renames
+ * detected, a binary file named but not printed. GitHub refuses a diff over 20,000 lines; git has
+ * no limit.
+ *
+ * Every changed file's content is shown or the diff is refused. Git attributes (`-diff` in
+ * `.git/info/attributes` or a `.gitattributes`) can print a text file as "Binary files differ",
+ * and no option turns all of them off. So a file with no hunk is taken again with `--text`, unless
+ * its blob is binary by git's own test. `--text` for every file would print real binaries as bytes.
+ *
+ * @param cwd - A work tree of the repository.
+ * @param prNumber - The PR.
+ * @param pr - The PR's base and head.
+ * @param run - The `git` runner (tests inject one).
+ * @returns The head `origin` serves for the PR, and the diff when it is `pr.headSha`.
+ * @throws When git cannot reach `origin`, lacks a commit, finds no merge base or hides a change.
+ * @task T15609
+ */
+export function localPrDiff(
+  cwd: string,
+  prNumber: number,
+  pr: PrRefs,
+  run: GitRunner = gitSync,
+): LocalPrDiff {
+  const ref = 'refs/pull/' + prNumber + '/head';
+  const localHead = run(['ls-remote', 'origin', ref], cwd).split(/\s/)[0] ?? '';
+  if (localHead !== pr.headSha) return { localHead, read: null };
+  const from = prMergeBase(cwd, prNumber, pr, run);
+  const files = (...flags: string[]): string[] =>
+    run([...GH_DIFF_ARGS, ...flags, from, pr.headSha], cwd).split(/(?<=\n)(?=diff --git )/);
+  // Git's own test: a NUL in the first 8000 bytes.
+  const isBinary = (blob: string): boolean =>
+    !NO_CONTENT.test(blob) && run(['cat-file', 'blob', blob], cwd).slice(0, 8000).includes('\0');
+  let asText: string[] | undefined;
+  const shown = files().map((file, i) => {
+    const blobs = /^index ([0-9a-f]{40})\.\.([0-9a-f]{40})/m.exec(file)?.slice(1);
+    // No index line: a pure rename or mode change.
+    if (blobs === undefined || file.includes('\n@@ ')) return file;
+    if (blobs.every((b) => NO_CONTENT.test(b)) || blobs.some(isBinary)) return file;
+    asText ??= files('--text');
+    const text = asText[i] ?? '';
+    const name = file.split('\n', 1)[0] ?? '';
+    if (!text.startsWith(name + '\n') || !text.includes('\n@@ '))
+      // @sync-invariant none:input-shape a diff that hides a change is refused before anything is written
+      throw new Error('git hides the changed text of ' + name);
+    return text;
+  });
+  // The runner reads bytes as latin1; gh's diff is read as UTF-8.
+  const diff = Buffer.from(shown.join(''), 'latin1').toString('utf-8');
+  return { localHead, read: { diff, mergeBaseSha: from } };
 }
 
 /**

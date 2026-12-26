@@ -119,22 +119,30 @@ function output(/** @type {Record<string, string>} */ values) {
 }
 
 async function main() {
-  const [base, head] = process.argv.slice(2);
+  const argv = process.argv.slice(2);
+  const explicitChanged = argv[0] === '--changed' ? argv.slice(1) : null;
+  const [base, head] = explicitChanged === null ? argv : [];
   const root = process.cwd();
   /** @type {Selection | { mode: 'affected', testFiles: string[], reason: string }} */
   let selection;
   try {
     let changed = null;
-    try {
-      changed = execFileSync('git', ['diff', '--name-only', '--no-renames', base, head], {
-        cwd: root,
-        encoding: 'utf8',
-        stdio: ['ignore', 'pipe', 'ignore'],
-      })
-        .split('\n')
-        .filter(Boolean);
-    } catch {
-      changed = null;
+    if (explicitChanged !== null) {
+      if (explicitChanged.length === 0)
+        throw new Error('--changed needs at least one repo-relative path');
+      changed = explicitChanged;
+    } else {
+      try {
+        changed = execFileSync('git', ['diff', '--name-only', '--no-renames', base, head], {
+          cwd: root,
+          encoding: 'utf8',
+          stdio: ['ignore', 'pipe', 'ignore'],
+        })
+          .split('\n')
+          .filter(Boolean);
+      } catch {
+        changed = null;
+      }
     }
     const dist = (/** @type {string} */ m) =>
       import(pathToFileURL(path.join(root, `packages/core/dist/tasks/${m}.js`)).href);

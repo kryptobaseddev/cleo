@@ -1,15 +1,15 @@
 /**
- * `cleo hook subagent-start --provider claude-code`: give every subagent the
- * ct-lean rules (T13667).
+ * `cleo hook subagent-start --provider claude-code`: give each subagent
+ * its own CLEO identity (T15242) and ct-lean rules (T13667).
  *
  * Session-start context reaches the main thread only, so a subagent spawned
  * through the harness (Claude Code's Agent tool) runs without the lean rules
  * unless a SubagentStart hook injects them. CLEO-spawned agents already get
  * them from the spawn prompt. Mirrors Ponytail 5.1.0's `ponytail-subagent.js`
  * (DietrichGebert, MIT): the level-specific rules go in as
- * `hookSpecificOutput.additionalContext`, nothing at level `off`, and
+ * `hookSpecificOutput.additionalContext`, with no lean rules at level `off`.
  * `CLEO_LEAN_SUBAGENT_MATCHER` (a case-insensitive regex over `agent_type`)
- * scopes it to some subagents. Every failure is fail-open: exit 0, no output.
+ * scopes the rules without affecting session binding.
  *
  * @task T13667
  * @epic T13418
@@ -32,15 +32,25 @@ function isRecord(
   return typeof value === 'object' && value !== null && !Array.isArray(value);
 }
 
-function agentTypeOf(stdin: string): string {
+/** A harness agent id safe to include in a shell command. */
+export const AGENT_ID_SHAPE = /^[A-Za-z0-9][A-Za-z0-9._:@-]{0,127}$/;
+
+function parseSubagent(stdin: string) {
   try {
     const raw = JSON.parse(stdin.replace(/^\uFEFF/, '')) as HookJsonValue;
-    const value = isRecord(raw) ? raw.agent_type : undefined;
-    return typeof value === 'string' ? value.trim() : '';
+    if (isRecord(raw)) {
+      return {
+        agentType: typeof raw.agent_type === 'string' ? raw.agent_type.trim() : '',
+        agentId:
+          typeof raw.agent_id === 'string' && AGENT_ID_SHAPE.test(raw.agent_id)
+            ? raw.agent_id
+            : null,
+      };
+    }
   } catch {
-    // Unparseable payload: inject (fail open).
-    return '';
+    // Unparseable payload: still inject the lean rules.
   }
+  return { agentType: '', agentId: null };
 }
 
 /**
@@ -72,19 +82,41 @@ export async function subagentStartHook(
   env: Readonly<Record<string, string | undefined>>,
   cwd: string,
 ): Promise<string> {
-  if (!subagentInScope(env.CLEO_LEAN_SUBAGENT_MATCHER, agentTypeOf(stdin))) return '';
+  const { agentType, agentId } = parseSubagent(stdin);
+  const injectLean = subagentInScope(env.CLEO_LEAN_SUBAGENT_MATCHER, agentType);
+  if (!injectLean && !agentId) return '';
   const { heavyHookProjectRoot } = await import('@cleocode/core/resources/heavy-command.js');
-  const lean = await import('@cleocode/core/orchestration/lean-change.js');
-  const projectRoot = heavyHookProjectRoot(cwd);
+  const projectRoot = env.CLAUDE_PROJECT_DIR || heavyHookProjectRoot(cwd);
   // The session the CLI would bind: CLEO_SESSION_ID, else the terminal binding,
   // which under Claude Code is keyed by CLAUDE_CODE_SESSION_ID.
-  const { resolveBoundSessionId } = await import('@cleocode/core/store/session-store.js');
+  const { ensureAgentSession, resolveBoundSessionId } = await import(
+    '@cleocode/core/store/session-store.js'
+  );
   const sessionId = await resolveBoundSessionId(projectRoot, env).catch(() => null);
-  const { level } = await lean.effectiveLeanLevel({ projectRoot, sessionId, env });
-  const block = lean.buildLeanChangeBlock(level);
-  if (block === null) return '';
+  const context: string[] = [];
+  if (agentId) {
+    const { resolveTerminalKeys } = await import('@cleocode/core/sessions/terminal-identity.js');
+    const child = { ...env, CLEO_AGENT_ID: agentId };
+    const id = await ensureAgentSession(
+      projectRoot,
+      resolveTerminalKeys({ env: child, cwd }),
+      child,
+      sessionId,
+    ).catch(() => null);
+    if (id && AGENT_ID_SHAPE.test(id))
+      context.push(
+        `For CLEO commands, run \`export CLEO_AGENT_ID='${agentId}' CLEO_SESSION_ID='${id}'\`.`,
+      );
+  }
+  if (injectLean) {
+    const lean = await import('@cleocode/core/orchestration/lean-change.js');
+    const { level } = await lean.effectiveLeanLevel({ projectRoot, sessionId, env });
+    const block = lean.buildLeanChangeBlock(level);
+    if (block) context.push(block);
+  }
+  if (!context.length) return '';
   const answer: HookJsonValue = {
-    hookSpecificOutput: { hookEventName: 'SubagentStart', additionalContext: block },
+    hookSpecificOutput: { hookEventName: 'SubagentStart', additionalContext: context.join('\n\n') },
   };
   return `${JSON.stringify(answer)}\n`;
 }

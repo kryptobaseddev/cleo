@@ -22,7 +22,7 @@ import {
   createCleoRpcHandler,
 } from '../cleo-rpc.js';
 import { operationToToolName } from '../tool-naming.js';
-import { exposedOperations } from '../tools-list.js';
+import { buildToolsList, exposedOperations } from '../tools-list.js';
 
 const READS: Record<string, Record<string, unknown>> = {
   'check.review.packet': { prNumber: 7, taskId: 'T1' },
@@ -40,7 +40,7 @@ const READS: Record<string, Record<string, unknown>> = {
   'docs.status': {},
   'memory.find': { query: 'x', limit: 3, lessons: true },
   'memory.timeline': { anchor: 'O-1' },
-  'memory.fetch': { ids: 'O-1' },
+  'memory.fetch': { ids: ['O-1', 'D-2'] },
   'memory.decision.find': { query: 'x', taskId: 'T1' },
   'memory.pattern.find': { query: 'x', minFrequency: 2 },
   'memory.learning.find': { query: 'x', actionableOnly: true },
@@ -131,6 +131,14 @@ describe('T14879 registry exposure', () => {
     expect(CLEO_RPC_REMOTE_OPERATIONS).toContain(VERDICT);
   });
 
+  it('lists a required array of memory IDs for a single or batch fetch (T15606)', () => {
+    const tool = buildToolsList().find((entry) => entry.name === 'cleo_memory_fetch');
+    expect(tool?.inputSchema).toMatchObject({
+      required: ['ids'],
+      properties: { ids: { type: 'array', items: { type: 'string' } } },
+    });
+  });
+
   it('the verdict acts as the caller session, so it is session-bound over cleo-rpc', () => {
     expect(CLEO_RPC_SESSION_BOUND_OPERATIONS).toContain(VERDICT);
     for (const key of Object.keys(READS)) {
@@ -198,10 +206,30 @@ describe('T14879 over cleo-rpc', () => {
     expect(calls).toHaveLength(0);
   });
 
+  it('keeps an explicit status target separate from the connected caller', async () => {
+    const { handler, calls } = gateway();
+    const sessionId = 'ses_20261213000000_abcdef';
+    const target = 'ses_20261212000000_abcdef';
+    const client = createCleoRpcHandler(
+      handler,
+      opts({ resolveSession: () => sessionId, isSessionLive: () => true }),
+    );
+    const res = await client.handle(
+      rpc(
+        'session.status',
+        { sessionId: target },
+        { caller: caller({ scopes: ['cleo:read'], owner_certified: false }) },
+      ),
+      AUTH,
+    );
+    expect(res.status).toBe('ok');
+    expect(calls[0]).toMatchObject({ sessionId, params: { sessionId: target } });
+  });
+
   it.each([
     'session.status',
     'docs.status',
-  ])('%s takes no params over cleo-rpc: any param is refused (#3143 nit)', async (key) => {
+  ])('%s refuses undeclared params over cleo-rpc (#3143 nit)', async (key) => {
     const { handler, calls } = gateway();
     const res = await createCleoRpcHandler(handler, opts()).handle(
       rpc(key, { taskId: 'T1' }),

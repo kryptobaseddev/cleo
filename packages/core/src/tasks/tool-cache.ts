@@ -67,7 +67,7 @@ import { join, matchesGlob, resolve } from 'node:path';
 
 import type { HeavyToolResourcePlan } from '@cleocode/contracts';
 import { ExitCode } from '@cleocode/contracts/exit-codes.js';
-import { boundedExecOptions } from '@cleocode/paths';
+import { boundedExecOptions, cachedGitRead } from '@cleocode/paths';
 import { CleoError } from '../errors.js';
 import { discoveryEnv } from '../git/work-tree.js';
 import { allocateScratch, releaseScratch } from '../paths.js';
@@ -75,7 +75,7 @@ import { ADMISSION_ENV, planFootprintBytes } from '../resources/admission-ledger
 import { canSignalGroup } from '../resources/safe-signal.js';
 import { activeToolGroups, trackToolGroup } from '../resources/tool-groups.js';
 import { isLocked, withLock } from '../store/lock.js';
-import { declaredEvidencePatterns, originDefaultMergeBase } from './affected-packages.js';
+import { declaredEvidencePatterns, defaultBranchMergeBase } from './affected-packages.js';
 import {
   type HeavyToolSpawnPlan,
   planHeavyToolEnv,
@@ -1546,7 +1546,7 @@ interface RuntimePaths {
  */
 function resolveRuntimePaths(root: string, protectedInputs: readonly string[]): RuntimePaths {
   if (!declaresRuntimePaths(root)) return { globs: [], files: [] };
-  const mergeBase = originDefaultMergeBase(root);
+  const mergeBase = defaultBranchMergeBase(root);
   const globs = mergeBase ? declaredEvidencePatterns(root, mergeBase, 'runtimePaths') : [];
   if (globs.length === 0) return { globs: [], files: [] };
   const files = execFileSync(
@@ -1642,7 +1642,7 @@ export const MAX_UNTRACKED_HASH_BYTES = 5 * 1024 * 1024;
  * @task T12958
  */
 export async function captureTreeHash(root: string): Promise<string | null> {
-  return (await captureTree(root)).tree;
+  return cachedGitRead(root, 'tree', async () => (await captureTree(root)).tree);
 }
 
 /**

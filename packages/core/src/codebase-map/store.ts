@@ -23,14 +23,14 @@ export async function storeMapToBrain(
     // Store architectural patterns
     for (const pattern of result.architecture.patterns) {
       try {
-        await storePattern(projectRoot, {
+        const saved = await storePattern(projectRoot, {
           type: 'workflow',
           pattern: `Architecture: ${pattern}`,
           context: `Detected architectural pattern in codebase at ${result.analyzedAt}. Source: codebase-map.`,
           impact: 'medium',
           examples: result.architecture.layers.map((l) => l.path),
         });
-        patternsStored++;
+        if (saved.stored) patternsStored++;
       } catch {
         // best-effort
       }
@@ -46,13 +46,13 @@ export async function storeMapToBrain(
         `Dependencies: ${result.stack.dependencies.filter((d) => !d.dev).length} prod, ${result.stack.dependencies.filter((d) => d.dev).length} dev`,
       ].join('\n');
 
-      await observeBrain(projectRoot, {
+      const saved = await observeBrain(projectRoot, {
         text: `Codebase stack analysis (source: codebase-map):\n${stackSummary}`,
         title: 'Codebase Stack Analysis',
         type: 'discovery',
         sourceType: 'agent',
       });
-      observationsStored++;
+      if (saved.stored !== false) observationsStored++;
     } catch {
       // best-effort
     }
@@ -64,13 +64,13 @@ export async function storeMapToBrain(
           .slice(0, 5)
           .map((f) => `${f.path} (${f.lines} lines)`)
           .join(', ');
-        await storeLearning(projectRoot, {
+        const saved = await storeLearning(projectRoot, {
           insight: `Large files detected that may need refactoring: ${fileList}. Source: codebase-map.`,
           source: 'codebase-map',
           confidence: 0.7,
           actionable: true,
         });
-        learningsStored++;
+        if (saved.stored) learningsStored++;
       } catch {
         // best-effort
       }
@@ -78,13 +78,13 @@ export async function storeMapToBrain(
 
     if (result.concerns.todos.length > 0) {
       try {
-        await storeLearning(projectRoot, {
+        const saved = await storeLearning(projectRoot, {
           insight: `${result.concerns.todos.length} TODO/FIXME comments found in source. Source: codebase-map.`,
           source: 'codebase-map',
           confidence: 0.8,
           actionable: true,
         });
-        learningsStored++;
+        if (saved.stored) learningsStored++;
       } catch {
         // best-effort
       }
@@ -113,13 +113,13 @@ export async function storeMapToBrain(
           .filter(Boolean)
           .join('\n');
 
-        await observeBrain(projectRoot, {
+        const saved = await observeBrain(projectRoot, {
           text: `Codebase integrations (source: codebase-map):\n${integrationSummary}`,
           title: 'Codebase Integrations',
           type: 'discovery',
           sourceType: 'agent',
         });
-        observationsStored++;
+        if (saved.stored !== false) observationsStored++;
       } catch {
         // best-effort
       }

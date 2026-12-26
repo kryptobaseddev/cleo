@@ -439,6 +439,8 @@ describe('retired replica labels (T13109)', () => {
         profile: 'device',
         linked: true,
         replicaAttached: true,
+        replicationReady: { project: false, global: true },
+        replicationReasons: { project: ['home-mismatch'], global: [] },
         devices: 2,
         lastPresenceAt: null,
         lastSyncAt: null,
@@ -452,6 +454,13 @@ describe('retired replica labels (T13109)', () => {
         profile: 'device',
         projectId: 'p-1',
         replicaId: 'r-3',
+        replicaBinding: {
+          boundDeviceId: 'local-owner',
+          boundHome: '/old home',
+          currentDeviceId: 'worker',
+          currentHome: '/worker',
+          matches: false,
+        },
         retiredReplicas: retired,
         linkPath: null,
         credentialsPath: '/tmp/nexus-device.json',
@@ -459,7 +468,11 @@ describe('retired replica labels (T13109)', () => {
       remote: null,
       warnings: [],
     });
+    expect(line).toContain('Replication not ready for project');
     expect(line).toContain('retired here: r-2 retired → r-3; r-1 retired → r-2');
+    expect(line).toContain(
+      'Replica r-3 bound to local device local-owner in /old home (home mismatch)',
+    );
   });
 
   it('status lists the devices holding the project with this machine and presence (T13290)', () => {
@@ -472,6 +485,8 @@ describe('retired replica labels (T13109)', () => {
         profile: 'device',
         linked: true,
         replicaAttached: true,
+        replicationReady: { project: true, global: true },
+        replicationReasons: { project: [], global: [] },
         devices: 2,
         lastPresenceAt: null,
         lastSyncAt: null,
@@ -510,6 +525,7 @@ describe('retired replica labels (T13109)', () => {
       ],
       warnings: [],
     });
+    expect(line).not.toContain('Replication not ready');
     expect(line).toContain(
       'Devices: laptop (0198abcd, this machine, presence fresh); desk (0199ef01, presence stale since 2026-01-02).',
     );

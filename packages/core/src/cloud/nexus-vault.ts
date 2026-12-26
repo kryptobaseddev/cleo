@@ -105,7 +105,12 @@ import { currentDeviceId } from '../nexus/path-map.js';
 import { allocateScratch, getCleoHome, releaseScratch, resolveOrCwd } from '../paths.js';
 import { acquireLock, withLock } from '../store/lock.js';
 import { exportPortableBundle, globalHomeRules } from '../store/portable-bundle.js';
-import { extractPortableBundle, importPortableBundle } from '../store/portable-bundle-import.js';
+import {
+  extractPortableBundle,
+  importPortableBundle,
+  preparePortablePlacement,
+  replacePortableFile as replaceFile,
+} from '../store/portable-bundle-import.js';
 import {
   integrityCheck,
   PROJECT_SECTION_RULES,
@@ -2146,17 +2151,6 @@ async function pushNexusVaultImpl(
   }
 }
 
-/**
- * Replace `dest` atomically (tmp file, then rename): a crash leaves the old
- * file or the new one, never a truncated one.
- */
-function replaceFile(dest: string, from: { text: string } | { copyFrom: string }): void {
-  const tmp = `${dest}.${process.pid}.tmp`;
-  if ('text' in from) fs.writeFileSync(tmp, from.text);
-  else fs.copyFileSync(from.copyFrom, tmp);
-  fs.renameSync(tmp, dest);
-}
-
 /** Where a cut's genesis bundle waits until its checkpoint is stored: beside the store, per stream. */
 function genesisBundlePaths(t: VaultTarget): { dir: string; bundle: string; meta: string } {
   const dir = path.join(path.dirname(t.dbPath), 'sync-genesis');
@@ -3844,10 +3838,13 @@ async function pullVaultOnlyEntries(a: {
         'run `cleo cloud push --force` to keep them (a labelled fork), or `cleo cloud pull --force` to take the cloud copy (a safety backup is taken first)',
       );
     }
+    const original = t.scope === 'global' ? manifest.global?.home : manifest.projects[0];
+    if (!original)
+      throw vaultError('E_NEXUS_VAULT_VERIFY_FAILED', 'Missing verified snapshot section');
+    const { sectionRoot, primaryRel } = sectionScan(t);
+    const { section } = preparePortablePlacement(original, sectionRoot, t.scope === 'global');
     await assertStoreQuiescent(t);
     const safetyBackup = await exportSafetyBundle(t, 'pre-restore', 'cloud-vault-pre-restore');
-    const section = t.scope === 'global' ? manifest.global?.home : manifest.projects[0];
-    const { sectionRoot, primaryRel } = sectionScan(t);
     const globalConfig = t.scope === 'global' ? path.join(t.storeRoot, 'config.json') : null;
     const ownConfigKeys =
       globalConfig !== null && fs.existsSync(globalConfig)
@@ -3870,8 +3867,9 @@ async function pullVaultOnlyEntries(a: {
       if (d.relPath === primaryRel || !placeable(d.relPath, false)) continue;
       const dst = path.join(sectionRoot, d.relPath);
       fs.mkdirSync(path.dirname(dst), { recursive: true });
-      for (const suffix of ['-wal', '-shm']) fs.rmSync(`${dst}${suffix}`, { force: true });
-      replaceFile(dst, { copyFrom: path.join(extractDir, d.bundlePath) });
+      replaceFile(dst, { copyFrom: path.join(extractDir, d.bundlePath) }, () => {
+        for (const suffix of ['-wal', '-shm']) fs.rmSync(`${dst}${suffix}`, { force: true });
+      });
     }
     if (globalConfig !== null && fs.existsSync(globalConfig)) {
       keepGlobalConfigLocalKeys(globalConfig, ownConfigKeys);

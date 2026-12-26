@@ -11,12 +11,19 @@
 
 import { mkdirSync, mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { delimiter, join } from 'node:path';
 import { DatabaseSync, StatementSync } from 'node:sqlite';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import {
+  _resetDualScopeDbCache,
+  getDualScopeNativeDb,
+  openDualScopeDb,
+  resolveDualScopeDbPath,
+} from '../dual-scope-db.js';
 import { brainSchemaAtHead, getBrainDb, getBrainNativeDb } from '../memory-sqlite.js';
 import { readMigrationFilesCached } from '../migration-files.js';
 import { requiredColumnsPresent } from '../migration-manager.js';
+import { getNexusRegistryDb } from '../nexus-sqlite.js';
 import {
   closeAllDatabases,
   getDb,
@@ -25,6 +32,16 @@ import {
   resolveMigrationsFolder,
   tasksSchemaAtHead,
 } from '../sqlite.js';
+import {
+  captureTriggerDrift,
+  hasCaptureStamp,
+  installCaptureTriggers,
+  setCaptureEnabled,
+} from '../sync/capture.js';
+import { loadClock } from '../sync/clock-store.js';
+import { setSyncFlag } from '../sync/flags.js';
+import { encodeHlc } from '../sync/hlc.js';
+import { activeReplica } from '../sync/replica.js';
 
 /** A statement slower than this waited on the held lock. */
 const SLOW_STATEMENT_MS = 1_000;
@@ -33,6 +50,7 @@ describe('T14210 — cold open of a store at head', () => {
   let projectRoot: string;
   let prevCleoDir: string | undefined;
   let prevCwd: string;
+  let prevRoots: string | undefined;
 
   beforeEach(async () => {
     projectRoot = mkdtempSync(join(tmpdir(), 'cleo-cold-open-at-head-'));
@@ -40,6 +58,11 @@ describe('T14210 — cold open of a store at head', () => {
     mkdirSync(join(projectRoot, '.git'), { recursive: true });
     prevCleoDir = process.env['CLEO_DIR'];
     process.env['CLEO_DIR'] = join(projectRoot, '.cleo');
+    // A test process leaves a store outside its isolated roots unbound (T15087).
+    prevRoots = process.env['CLEO_TEST_ALLOWED_DB_ROOTS'];
+    process.env['CLEO_TEST_ALLOWED_DB_ROOTS'] = [prevRoots, projectRoot]
+      .filter(Boolean)
+      .join(delimiter);
     prevCwd = process.cwd();
     process.chdir(projectRoot);
     // An earlier process created, migrated and seeded the store.
@@ -53,6 +76,8 @@ describe('T14210 — cold open of a store at head', () => {
     process.chdir(prevCwd);
     if (prevCleoDir === undefined) delete process.env['CLEO_DIR'];
     else process.env['CLEO_DIR'] = prevCleoDir;
+    if (prevRoots === undefined) delete process.env['CLEO_TEST_ALLOWED_DB_ROOTS'];
+    else process.env['CLEO_TEST_ALLOWED_DB_ROOTS'] = prevRoots;
     rmSync(projectRoot, { recursive: true, force: true });
   });
 
@@ -95,32 +120,213 @@ describe('T14210 — cold open of a store at head', () => {
     return seen;
   }
 
-  /** Hold the write lock from another connection while `fn` runs. */
-  async function underWriteLock(fn: () => Promise<void>): Promise<void> {
-    const locker = new DatabaseSync(getDbPath(projectRoot));
-    locker.exec('BEGIN IMMEDIATE');
+  /** Hold the write lock of each store from another connection while `fn` runs. */
+  async function underWriteLock(
+    fn: () => Promise<void>,
+    paths: readonly string[] = [getDbPath(projectRoot)],
+  ): Promise<void> {
+    const lockers = paths.map((path) => new DatabaseSync(path));
+    for (const locker of lockers) locker.exec('BEGIN IMMEDIATE');
     try {
       await fn();
     } finally {
-      locker.exec('ROLLBACK');
-      locker.close();
+      for (const locker of lockers) {
+        locker.exec('ROLLBACK');
+        locker.close();
+      }
     }
   }
 
   /** The newest cold-open lease epoch the store has granted (0 for none). */
-  function leaseEpoch(): number {
-    const reader = new DatabaseSync(getDbPath(projectRoot));
+  function leaseEpoch(scope: 'project' | 'global' = 'project'): number {
+    const reader = new DatabaseSync(storePath(scope));
     try {
       const row = reader
         .prepare(
-          "SELECT COALESCE(MAX(epoch), 0) AS epoch FROM _writer_leases WHERE scope = 'project' AND lane = 'tasks'",
+          "SELECT COALESCE(MAX(epoch), 0) AS epoch FROM _writer_leases WHERE scope = ? AND lane = 'tasks'",
         )
-        .get() as { epoch: number };
+        .get(scope) as { epoch: number };
       return row.epoch;
     } finally {
       reader.close();
     }
   }
+
+  const storePath = (scope: 'project' | 'global'): string =>
+    scope === 'project' ? getDbPath(projectRoot) : resolveDualScopeDbPath('global');
+
+  /** End the simulated process: the next open of either store is a cold one. */
+  async function endProcess(): Promise<void> {
+    await closeAllDatabases();
+    _resetDualScopeDbCache();
+  }
+
+  /** Open one canonical store as a command does. */
+  const openStore = async (scope: 'project' | 'global'): Promise<DatabaseSync> =>
+    getDualScopeNativeDb(
+      scope === 'project'
+        ? await openDualScopeDb('project', projectRoot)
+        : await openDualScopeDb('global'),
+    );
+
+  /** Turn sync on for both stores, then let one open bind their replicas. */
+  async function syncOn(): Promise<void> {
+    for (const scope of ['project', 'global'] as const) {
+      const native = await openStore(scope);
+      setCaptureEnabled(native, scope, true);
+      for (const flag of ['sync.seal', 'sync.push', 'sync.pull'] as const)
+        setSyncFlag(native, flag, true);
+    }
+    await endProcess();
+    for (const scope of ['project', 'global'] as const)
+      expect(activeReplica(await openStore(scope), scope)).toBeDefined();
+    await endProcess();
+  }
+
+  it('T15633: with sync on, a steady project and global store open under held write locks, with no BEGIN IMMEDIATE', async () => {
+    await syncOn();
+    const epochs = [leaseEpoch('project'), leaseEpoch('global')];
+    let activity: string[] = [];
+    await underWriteLock(async () => {
+      activity = await lockActivity(async () => {
+        await getDb(projectRoot);
+        await getBrainDb(projectRoot);
+        await getNexusRegistryDb(process.env['CLEO_HOME'] ?? '');
+      });
+    }, [storePath('project'), storePath('global')]);
+    expect(activity, activity.join('\n\n')).toEqual([]);
+    expect([leaseEpoch('project'), leaseEpoch('global')]).toEqual(epochs);
+    // The unleased pass still arms capture on this connection.
+    expect(hasCaptureStamp(await openStore('project'))).toBe(true);
+    expect(hasCaptureStamp(await openStore('global'))).toBe(true);
+  }, 120_000);
+
+  it('T15633: with sync on, owed work still takes the lease and is done', async () => {
+    await syncOn();
+    const replica = (db: DatabaseSync): string => activeReplica(db, 'project')?.replicaId ?? '';
+    const trigger = (db: DatabaseSync): string =>
+      (
+        db
+          .prepare(
+            "SELECT name FROM sqlite_master WHERE type = 'trigger' AND tbl_name = 'tasks_tasks' AND name LIKE '\\_sync\\_cap%' ESCAPE '\\' LIMIT 1",
+          )
+          .get() as { name: string }
+      ).name;
+    const cases: Array<{
+      name: string;
+      owe: (db: DatabaseSync) => string;
+      done: (db: DatabaseSync, before: string) => boolean;
+    }> = [
+      {
+        name: 'a missing capture trigger',
+        owe: (db) => {
+          const name = trigger(db);
+          db.exec(`DROP TRIGGER "${name}"`);
+          return name;
+        },
+        done: (db) => captureTriggerDrift(db, 'project').missing.length === 0,
+      },
+      {
+        name: 'an unrecorded covered table',
+        owe: (db) => {
+          db.exec("DELETE FROM _sync_meta WHERE key = 'covered:tasks_tasks'");
+          return '';
+        },
+        done: (db) =>
+          db.prepare("SELECT 1 FROM _sync_meta WHERE key = 'covered:tasks_tasks'").get() !==
+          undefined,
+      },
+      {
+        name: 'a copied store file',
+        owe: (db) => {
+          const before = replica(db);
+          db.exec('UPDATE _sync_replica SET file_ino = file_ino + 1 WHERE retired_at IS NULL');
+          return before;
+        },
+        done: (db, before) => replica(db) !== '' && replica(db) !== before,
+      },
+      {
+        name: 'a clock behind an issued HLC',
+        owe: (db) => {
+          const id = replica(db);
+          const ahead = { phys: Date.now() + 1_000, ctr: 3, replica: id };
+          db.prepare(
+            "INSERT INTO _sync_row_meta (tbl, uid, hlc, origin, version) VALUES ('tasks_tasks', 'u', ?, ?, 1)",
+          ).run(encodeHlc(ahead), id);
+          return String(ahead.phys);
+        },
+        done: (db, before) => String(loadClock(db, replica(db)).phys) === before,
+      },
+    ];
+    for (const c of cases) {
+      const before = c.owe(await openStore('project'));
+      await endProcess();
+      const epoch = leaseEpoch();
+      const reopened = await openStore('project');
+      expect(leaseEpoch(), c.name).toBeGreaterThan(epoch);
+      expect(c.done(reopened, before), c.name).toBe(true);
+      await endProcess();
+    }
+  }, 120_000);
+
+  /**
+   * Open the project store while another process commits `change` right after
+   * the at-head test, at the first statement of the schema pass.
+   */
+  async function openWithRace(change: (other: DatabaseSync) => void): Promise<DatabaseSync> {
+    const prepare = DatabaseSync.prototype.prepare;
+    let raced = false;
+    DatabaseSync.prototype.prepare = function (this: DatabaseSync, ...args) {
+      if (!raced && args[0].includes('count(*) AS n FROM main.cleo_trigger_suspend')) {
+        raced = true;
+        const other = new DatabaseSync(storePath('project'));
+        try {
+          change(other);
+        } finally {
+          other.close();
+        }
+      }
+      return prepare.apply(this, args);
+    };
+    try {
+      return await openStore('project');
+    } finally {
+      DatabaseSync.prototype.prepare = prepare;
+      expect(raced).toBe(true);
+    }
+  }
+
+  it('T15633: a column migration committed between the at-head test and the pass keeps its capture triggers', async () => {
+    await syncOn();
+    const epoch = leaseEpoch();
+    const db = await openWithRace((other) => {
+      other.exec('ALTER TABLE tasks_tasks ADD COLUMN race_col TEXT');
+      expect(installCaptureTriggers(other, 'project').replaced.length).toBeGreaterThan(0);
+    });
+    const triggers = db
+      .prepare(
+        "SELECT name, sql FROM sqlite_master WHERE type = 'trigger' AND tbl_name = 'tasks_tasks' AND name LIKE '\\_sync\\_cap%' ESCAPE '\\' AND sql LIKE '%race_col%'",
+      )
+      .all();
+    expect(triggers.length).toBeGreaterThan(0);
+    expect(captureTriggerDrift(db, 'project')).toEqual({ missing: [], differing: [], extra: [] });
+    expect(leaseEpoch()).toBeGreaterThan(epoch);
+    // The published handle writes again.
+    expect(db.prepare('PRAGMA query_only').get()).toEqual({ query_only: 0 });
+  }, 120_000);
+
+  it('T15633: a row left without a uid between the at-head test and the pass is filled under the lease', async () => {
+    await syncOn();
+    const epoch = leaseEpoch();
+    const db = await openWithRace((other) => {
+      other.exec(
+        "INSERT INTO tasks_tasks (id, title, type, status, priority) VALUES ('T9001', 'raced', 'task', 'pending', 'medium')",
+      );
+    });
+    const row = db.prepare("SELECT uid FROM tasks_tasks WHERE id = 'T9001'").get();
+    expect(row?.['uid']).toEqual(expect.any(String));
+    expect(leaseEpoch()).toBeGreaterThan(epoch);
+  }, 120_000);
 
   it('AC1/AC3: a fresh process binds the tasks and brain domains under a held write lock and reads, with no BEGIN IMMEDIATE', async () => {
     const epoch = leaseEpoch();

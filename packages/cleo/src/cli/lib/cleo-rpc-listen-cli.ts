@@ -17,7 +17,7 @@
  *   - opens only mail from `cleo-rpc@nexus-<org slug>` for THIS org
  *     (`--org-slug`, default `--org` when it is already a slug);
  *   - delivers at least once: a crash between dispatch and ack redelivers the
- *     request; idempotency and single-use jti caches are per process (see
+ *     request; project-scoped durable grant and result stores recover it (see
  *     `startCleoRpcHostListener`);
  *   - runs each call through the daemon gateway (`createCliGatewayHandler`) in
  *     a host session created per remote caller (`org/project/agent_label`),
@@ -38,13 +38,17 @@
 
 import { readFileSync, statSync } from 'node:fs';
 import type { HostPresenceAgent } from '@cleocode/core/cloud/nexus-host-presence.js';
-import type { CleoRpcCaller, CleoRpcListenerLogRecord } from '@cleocode/runtime/gateway/mcp';
+import type { AgentMbxCoreMailbox } from '@cleocode/core/orchestrate/agentmbx';
+import type { CleoRpcListenerLogRecord } from '@cleocode/runtime/gateway/mcp';
 import {
   type AgentMbxRelayModule,
   type AgentMbxRpcCoreMailbox,
+  type AgentMbxTaskModule,
+  allocateCleoRpcSession,
   CLEO_RPC_ORG_SLUG,
   type CleoRpcListenerMailbox,
   cleoRpcNexusSenderFor,
+  configureLocalTaskV1Projection,
   createAgentMbxCoreRpcMailbox,
   createCleoRpcHandler,
   createCleoRpcSessionResolver,
@@ -52,12 +56,15 @@ import {
   createNexusHostGrantSource,
   createNexusOrgSenderPolicy,
   createRelayDirectRpcMailbox,
+  createTaskV1ResultReporter,
+  createTaskV1RpcAdapter,
   describeListenerError,
   exposedOperations,
   type NexusOrgKeySource,
   type NexusOrgSenderPolicy,
   type RelayDirectKeyPair,
   startCleoRpcHostListener,
+  taskV1CodecFrom,
 } from '@cleocode/runtime/gateway/mcp';
 
 /** G11: the sender wiring of one `cleo cloud listen` host (see {@link createNexusOrgSenderPolicy}). */
@@ -113,6 +120,8 @@ export const CLEO_RPC_HOST_MAILBOX = 'cleo-rpc';
 export const CLEO_RPC_ORG_ENV = 'CLEO_RPC_ORG_ID';
 /** Env fallback for `--project`. */
 export const CLEO_RPC_PROJECT_ENV = 'CLEO_RPC_PROJECT_ID';
+/** Env fallback for `--owner`. */
+export const CLEO_RPC_OWNER_ENV = 'CLEO_RPC_OWNER_ID';
 /** Env override: a module specifier or file path for `agentmbx/core`. */
 export const CLEO_AGENTMBX_CORE_ENV = 'CLEO_AGENTMBX_CORE';
 /** Env fallback for `--org-slug`. */
@@ -124,6 +133,8 @@ export const CLEO_CLOUD_ALLOW_INSECURE_LOCALHOST_ENV = 'CLEO_CLOUD_ALLOW_INSECUR
 export interface CloudListenConfig {
   orgId: string;
   projectId: string;
+  /** Registered owner allowed to delegate takeOver/force; overrides fail closed when absent. */
+  ownerId?: string;
   /** Lowercase Nexus org slug; requests are accepted only from `expectedSender`. */
   orgSlug: string;
   /** `cleo-rpc@nexus-<orgSlug>`. */
@@ -221,6 +232,7 @@ export function parseCloudListenArgs(
 ): CloudListenConfig {
   const orgId = str(args, 'org') ?? env[CLEO_RPC_ORG_ENV]?.trim();
   const projectId = str(args, 'project') ?? env[CLEO_RPC_PROJECT_ENV]?.trim();
+  const ownerId = str(args, 'owner') ?? env[CLEO_RPC_OWNER_ENV]?.trim();
   if (!orgId || !projectId) {
     throw new CloudListenError(
       'E_VALIDATION',
@@ -276,6 +288,7 @@ export function parseCloudListenArgs(
   return {
     orgId,
     projectId,
+    ...(ownerId ? { ownerId } : {}),
     orgSlug,
     expectedSender: cleoRpcNexusSenderFor(orgSlug),
     apiUrl: resolveApiUrl(str(args, 'api-url')),
@@ -481,10 +494,12 @@ async function loadAgentMbxRelay(): Promise<AgentMbxRelayModule> {
 }
 
 /** The part of the `agentmbx/core` module the listener uses. */
-interface AgentMbxCoreModule {
-  openMailbox(opts: { as?: string; cli?: string; session?: string }): AgentMbxRpcCoreMailbox & {
-    close(): void;
-  };
+interface AgentMbxCoreModule extends AgentMbxTaskModule {
+  taskAddress(task: string): string;
+  openMailbox(opts: { as?: string; cli?: string; session?: string }): AgentMbxRpcCoreMailbox &
+    AgentMbxCoreMailbox & {
+      close(): void;
+    };
 }
 
 /** Load `agentmbx/core` (`openMailbox`). */
@@ -554,10 +569,11 @@ async function startPresence(
 export async function runCloudListen(args: Args): Promise<Record<string, unknown>> {
   const { resolveNexusApiUrl } = await import('@cleocode/core/cloud/nexus-auth.js');
   const cfg = parseCloudListenArgs(args, process.env, resolveNexusApiUrl);
+  configureLocalTaskV1Projection({ project: cfg.relayDirect?.relayProject });
   const core = cfg.relayDirect ? null : await loadAgentMbxCore();
+  let taskModule: AgentMbxTaskModule | null = core;
   const { createCliGatewayHandler } = await import('../../dispatch/adapters/cli.js');
   const store = await import('@cleocode/core/store/session-store');
-  const { generateSessionId } = await import('@cleocode/core/sessions/session-id');
 
   // A remote caller never acts as this process's own session.
   if (process.env['CLEO_SESSION_ID']) {
@@ -587,6 +603,7 @@ export async function runCloudListen(args: Args): Promise<Record<string, unknown
   } else {
     const rd = cfg.relayDirect as CloudListenRelayDirectConfig;
     const relay = await loadAgentMbxRelay();
+    taskModule = relay;
     const hostKey = readKeyPairFile(rd.hostKeyFile);
     const encKey = readKeyPairFile(rd.encKeyFile);
     const signer = relay.hostSigner(hostKey);
@@ -595,6 +612,11 @@ export async function runCloudListen(args: Args): Promise<Record<string, unknown
       apiUrl: cfg.apiUrl,
       enrolmentId: rd.enrolmentId,
       sign: (m) => signer.sign(m),
+    });
+    const senderHost = cfg.expectedSender.slice(cfg.expectedSender.indexOf('@') + 1);
+    let senderPublicKeys = await nexus.getSenderPublicKeys({
+      orgId: cfg.orgId,
+      host: senderHost,
     });
     mailbox = createRelayDirectRpcMailbox({
       relay,
@@ -605,6 +627,13 @@ export async function runCloudListen(args: Args): Promise<Record<string, unknown
       hostKey,
       encKey,
       grant: (force) => grants.get(force),
+      senderKeys: (host) => (host === senderHost ? senderPublicKeys : undefined),
+      refreshSenderKeys: async (force) => {
+        senderPublicKeys = await nexus.getSenderPublicKeys(
+          { orgId: cfg.orgId, host: senderHost },
+          force === true,
+        );
+      },
       ...(rd.relayPubkey ? { relayPubkey: rd.relayPubkey } : {}),
       onAckError: (err) =>
         writeLog({ level: 'warn', event: 'relay.ack-failed', error: describeListenerError(err) }),
@@ -643,18 +672,8 @@ export async function runCloudListen(args: Args): Promise<Record<string, unknown
   const sessions = createCleoRpcSessionResolver({
     mutateOps,
     isSessionLive: isLive,
-    createSession: async (caller: CleoRpcCaller) => {
-      const id = generateSessionId();
-      await store.createSession({
-        id,
-        name: 'cleo-rpc ' + caller.org_id + '/' + caller.project_id + '/' + caller.agent_label,
-        status: 'active',
-        scope: { type: 'global' },
-        taskWork: { taskId: null, setAt: null },
-        startedAt: new Date().toISOString(),
-        agent: caller.agent_label,
-        agentHandle: caller.agent_label,
-      });
+    createSession: async (caller, auth) => {
+      const id = await allocateCleoRpcSession(caller, auth, store);
       writeLog({ level: 'info', event: 'session.created' });
       return id;
     },
@@ -662,17 +681,30 @@ export async function runCloudListen(args: Args): Promise<Record<string, unknown
       await store.endSession(id, 'cleo cloud listen stopped');
     },
   });
+  const projectRoot = (await import('@cleocode/core/project-scope')).getProjectRoot();
+  const taskReplayStore = (
+    await import('@cleocode/core/store/task-operation-results')
+  ).createTaskV1ReplayStore(projectRoot);
+  const grantStore = (await import('@cleocode/core/store/rpc-grant-usage')).createCleoRpcGrantStore(
+    projectRoot,
+  );
+  const taskOutbox = (await import('@cleocode/core/store/task-v1-outbox.js')).createTaskV1Outbox(
+    projectRoot,
+  );
   const handler = createCleoRpcHandler(createCliGatewayHandler(), {
     expectedOrgId: cfg.orgId,
     expectedProjectId: cfg.projectId,
+    ...(cfg.ownerId ? { expectedOwnerId: cfg.ownerId } : {}),
     // Pins replace the key-set-derived ids; otherwise every published relay key
     // (kid, Nexus fp, AgentMBX fp) not bound to another org (G11). getSenderKeyIds throws on a key-set outage,
     // which the listener turns into "leave unacked and back off".
     allowedSenderKeyIds: wiring.allowedSenderKeyIds,
     verifyMutationGrant: nexus.verifyMutationGrant,
     verifyConfirmTicket: nexus.verifyConfirmTicket,
-    resolveSession: (caller, op) => sessions.resolveSession(caller, op),
+    resolveSession: (caller, op, auth) => sessions.resolveSession(caller, op, auth),
     isSessionLive: isLive,
+    grantStore,
+    ledgerStore: taskReplayStore,
     onError: (r) =>
       writeLog({
         level: 'error',
@@ -683,6 +715,36 @@ export async function runCloudListen(args: Args): Promise<Record<string, unknown
         error: describeListenerError(r.error),
       }),
   });
+
+  const reportResult = core
+    ? createTaskV1ResultReporter({
+        as: cfg.as,
+        codec: taskV1CodecFrom(core),
+        taskAddress: (task) => core.taskAddress(task),
+        transport: (
+          await import('@cleocode/core/orchestrate/agentmbx')
+        ).createAgentMbxCoreTransport(core.openMailbox),
+      })
+    : undefined;
+  const taskHandler = taskModule
+    ? createTaskV1RpcAdapter({
+        codec: taskV1CodecFrom(taskModule),
+        handler,
+        expectedOrgId: cfg.orgId,
+        expectedProjectId: cfg.projectId,
+        ...(cfg.ownerId ? { expectedOwnerId: cfg.ownerId } : {}),
+        expectedTaskProject: cfg.relayDirect
+          ? (cfg.relayDirect as CloudListenRelayDirectConfig).relayProject
+          : cfg.projectId,
+        as: cfg.as,
+        outbox: taskOutbox,
+        ...(cfg.relayDirect ? { taskProject: cfg.relayDirect.relayProject } : {}),
+        allowedSenderKeyIds: wiring.allowedSenderKeyIds,
+        verifyMutationGrant: nexus.verifyMutationGrant,
+        ...(taskReplayStore ? { replayStore: taskReplayStore } : {}),
+        ...(reportResult ? { reportResult } : {}),
+      })
+    : undefined;
 
   const stop = (): void => ac.abort();
   process.once('SIGINT', stop);
@@ -712,6 +774,7 @@ export async function runCloudListen(args: Args): Promise<Record<string, unknown
     const listener = startCleoRpcHostListener({
       mailbox,
       handler,
+      taskHandler,
       signal: ac.signal,
       expectedSender: cfg.expectedSender,
       log: writeLog,

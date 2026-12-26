@@ -1,0 +1,173 @@
+{
+  "source": {
+    "repo": "open-goal",
+    "commit": "f701d71732eaddc54aea8c4fde5342e1cb1a1800",
+    "note": "Tracked goal files are unchanged. Synthetic entries cover workstreams, autonomy.level and CLEO rollup. The autonomy.delegate cases use open-goal test/unit/contract-provider.test.ts and test/unit/delegation.test.ts."
+  },
+  "files": [
+    {
+      "file": "goal-export__project__cleo__goals-archive__beta.goal.yaml",
+      "source": "test/fixtures/goal-export/project/.cleo/goals-archive/beta/goal.yaml"
+    },
+    {
+      "file": "goal-export__project__cleo__goals__alpha.goal.yaml",
+      "source": "test/fixtures/goal-export/project/.cleo/goals/alpha/goal.yaml"
+    },
+    {
+      "file": "goal-export__project__opencode__goals-archive__gamma.goal.yaml",
+      "source": "test/fixtures/goal-export/project/.opencode/goals-archive/gamma/goal.yaml"
+    },
+    {
+      "file": "goal-export__project__opencode__goals__alpha.goal.yaml",
+      "source": "test/fixtures/goal-export/project/.opencode/goals/alpha/goal.yaml"
+    },
+    {
+      "file": "goal-export__project__opencode__goals__delta.goal.yaml",
+      "source": "test/fixtures/goal-export/project/.opencode/goals/delta/goal.yaml"
+    },
+    {
+      "file": "opencode__goals-archive__cleo-t001.goal.yaml",
+      "source": ".opencode/goals-archive/cleo-t001/goal.yaml"
+    },
+    {
+      "file": "opencode__goals-archive__dogfood-buildout.goal.yaml",
+      "source": ".opencode/goals-archive/dogfood-buildout/goal.yaml"
+    },
+    {
+      "file": "opencode__goals-archive__ocg-tick-and-loop-decision.goal.yaml",
+      "source": ".opencode/goals-archive/ocg-tick-and-loop-decision/goal.yaml"
+    },
+    {
+      "file": "opencode__goals-archive__ship-v03-feedback-loop.goal.yaml",
+      "source": ".opencode/goals-archive/ship-v03-feedback-loop/goal.yaml"
+    },
+    {
+      "file": "opencode__goals__adapter-seam.goal.yaml",
+      "source": ".opencode/goals/adapter-seam/goal.yaml"
+    },
+    {
+      "file": "opencode__goals__agnostic-goal-store.goal.yaml",
+      "source": ".opencode/goals/agnostic-goal-store/goal.yaml"
+    },
+    {
+      "file": "opencode__goals__cleo-first-class-integration.goal.yaml",
+      "source": ".opencode/goals/cleo-first-class-integration/goal.yaml"
+    },
+    {
+      "file": "opencode__goals__decision-amendment-round-trips.goal.yaml",
+      "source": ".opencode/goals/decision-amendment-round-trips/goal.yaml"
+    },
+    {
+      "file": "opencode__goals__defect-hardening.goal.yaml",
+      "source": ".opencode/goals/defect-hardening/goal.yaml"
+    },
+    {
+      "file": "opencode__goals__divergence-guidance-and-target-key.goal.yaml",
+      "source": ".opencode/goals/divergence-guidance-and-target-key/goal.yaml"
+    },
+    {
+      "file": "opencode__goals__dogfood-chain-coherence.goal.yaml",
+      "source": ".opencode/goals/dogfood-chain-coherence/goal.yaml"
+    },
+    {
+      "file": "opencode__goals__exact-run-integrity-and-lab-triage.goal.yaml",
+      "source": ".opencode/goals/exact-run-integrity-and-lab-triage/goal.yaml"
+    },
+    {
+      "file": "opencode__goals__flaky-host-suite-reproduction.goal.yaml",
+      "source": ".opencode/goals/flaky-host-suite-reproduction/goal.yaml"
+    },
+    {
+      "file": "opencode__goals__harness-identity.goal.yaml",
+      "source": ".opencode/goals/harness-identity/goal.yaml"
+    },
+    {
+      "file": "opencode__goals__host-owned-run-state-integrity.goal.yaml",
+      "source": ".opencode/goals/host-owned-run-state-integrity/goal.yaml"
+    },
+    {
+      "file": "opencode__goals__proactive-continuation.goal.yaml",
+      "source": ".opencode/goals/proactive-continuation/goal.yaml"
+    },
+    {
+      "file": "opencode__goals__real-model-dogfood-evidence.goal.yaml",
+      "source": ".opencode/goals/real-model-dogfood-evidence/goal.yaml"
+    },
+    {
+      "file": "opencode__goals__resume-and-wait-round-trips.goal.yaml",
+      "source": ".opencode/goals/resume-and-wait-round-trips/goal.yaml"
+    },
+    {
+      "file": "opencode__goals__ship-lab-lifecycle-reporting.goal.yaml",
+      "source": ".opencode/goals/ship-lab-lifecycle-reporting/goal.yaml"
+    },
+    {
+      "file": "opencode__goals__ship-v031-launch-experience.goal.yaml",
+      "source": ".opencode/goals/ship-v031-launch-experience/goal.yaml"
+    },
+    {
+      "file": "opencode__goals__ship-v032-trust-the-card.goal.yaml",
+      "source": ".opencode/goals/ship-v032-trust-the-card/goal.yaml"
+    },
+    {
+      "file": "opencode__goals__ship-v033-goal-manager-flow.goal.yaml",
+      "source": ".opencode/goals/ship-v033-goal-manager-flow/goal.yaml"
+    },
+    {
+      "file": "opencode__goals__tick-records-the-turn.goal.yaml",
+      "source": ".opencode/goals/tick-records-the-turn/goal.yaml"
+    },
+    {
+      "file": "opencode__goals__unblock-divergent-goals-and-verifier-timeouts.goal.yaml",
+      "source": ".opencode/goals/unblock-divergent-goals-and-verifier-timeouts/goal.yaml"
+    },
+    {
+      "file": "opencode__goals__verifier-robustness-and-budget.goal.yaml",
+      "source": ".opencode/goals/verifier-robustness-and-budget/goal.yaml"
+    },
+    {
+      "file": "synthetic__autonomy-full.goal.yaml",
+      "source": "synthetic (cleocode T15397)"
+    },
+    {
+      "file": "synthetic__autonomy-narrowed.goal.yaml",
+      "source": "synthetic (cleocode T15397)"
+    },
+    {
+      "file": "synthetic__autonomy-standard.goal.yaml",
+      "source": "synthetic (cleocode T15397)"
+    },
+    {
+      "file": "synthetic__cleo-rollup.goal.yaml",
+      "source": "synthetic (cleocode T15397)"
+    },
+    {
+      "file": "synthetic__delegate-dedup.goal.yaml",
+      "source": "synthetic (cleocode T15463)"
+    },
+    {
+      "file": "synthetic__delegate-empty.goal.yaml",
+      "source": "synthetic (cleocode T15463)"
+    },
+    {
+      "file": "synthetic__delegate-invalid.goal.yaml",
+      "source": "synthetic (cleocode T15463)"
+    },
+    {
+      "file": "synthetic__delegate-rebase.goal.yaml",
+      "source": "synthetic (cleocode T15463)"
+    },
+    {
+      "file": "synthetic__delegate-scalar.goal.yaml",
+      "source": "synthetic (cleocode T15463)"
+    },
+    {
+      "file": "synthetic__workstreams.goal.yaml",
+      "source": "synthetic (cleocode T15397)"
+    },
+    {
+      "file": "valid.goal.yaml",
+      "source": "test/fixtures/valid.goal.yaml"
+    }
+  ]
+}

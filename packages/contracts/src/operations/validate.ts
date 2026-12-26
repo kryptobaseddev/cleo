@@ -205,6 +205,31 @@ export interface ValidateGateRunResult {
   passed: boolean;
   /** Always false — `--run` observes, `--evidence` attests. */
   persisted: false;
+  /**
+   * Whether each result was cached for a later `--no-run` or attesting write
+   * (T13512), and why not when it was not. A cached pass is keyed on `head`,
+   * the dirty-tree fingerprint, the cwd and the gate's inputs, so a write after
+   * any of those changes misses it.
+   */
+  cache?: {
+    /** HEAD the passes were cached under, or null outside a git checkout. */
+    head: string | null;
+    /**
+     * One entry per result, in `results` order. A gate that runs in a declared
+     * evidence repository (`repo`, T14078) names it and the HEAD its pass is
+     * keyed under there.
+     */
+    entries: Array<{
+      index: number;
+      req?: string;
+      cached: boolean;
+      reason?: string;
+      /** How to repair a refused input before running the gate again. */
+      fix?: string;
+      repo?: string;
+      head?: string | null;
+    }>;
+  };
   /** Present when the task carries no typed gates. */
   note?: string;
 }
@@ -447,6 +472,18 @@ export interface CheckReviewVerdictParams {
    * host process's `CLEO_AGENT_ID`.
    */
   agent?: string;
+  /** Reject the verdict when the retained claim generation differs (task/v1 fencing). */
+  expectedEpoch?: number;
+}
+
+/** A counted verdict may be durable while GitHub still shows the previous review. */
+export interface ReviewRefreshReceipt {
+  /** A detached or coalesced refresh is pending until independently confirmed. */
+  status: 'pending' | 'skipped';
+  /** Why no new child started, when applicable. */
+  reason?: string;
+  /** Recheck just this PR if the status stays stale. */
+  fix: string;
 }
 
 /**
@@ -492,5 +529,8 @@ export type CheckOps = {
   readonly protocol: readonly [ValidateProtocolParams, ValidateProtocolResult];
   readonly 'review.packet': readonly [CheckReviewPacketParams, ReviewPacket];
   readonly 'review.check': readonly [CheckReviewCheckParams, CheckReviewCheckResult];
-  readonly 'review.verdict': readonly [CheckReviewVerdictParams, ReviewVerdict];
+  readonly 'review.verdict': readonly [
+    CheckReviewVerdictParams,
+    ReviewVerdict & { mergeClose?: ReviewRefreshReceipt },
+  ];
 };

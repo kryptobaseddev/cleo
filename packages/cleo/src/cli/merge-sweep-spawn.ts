@@ -13,9 +13,24 @@
 
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
+import type { ReviewRefreshReceipt } from '@cleocode/contracts';
 
 /** Why no sweep started, or null when one did. */
-export type MergeSweepSpawnResult = { started: true } | { started: false; reason: string };
+export type MergeSweepSpawnResult =
+  | { started: true }
+  | { started: false; reason: string; scheduled?: true };
+
+/** Give CLI and remote agents the same recovery command without claiming a detached job succeeded. */
+export function reviewRefreshReceipt(
+  pr: number,
+  result: MergeSweepSpawnResult,
+): ReviewRefreshReceipt {
+  return {
+    status: result.started || result.scheduled ? 'pending' : 'skipped',
+    ...(!result.started ? { reason: result.reason } : {}),
+    fix: `cleo merge-close --pr ${pr}`,
+  };
+}
 
 /** What the spawn reads and starts; tests inject fakes. */
 export interface MergeSweepSpawnOptions {
@@ -34,7 +49,7 @@ export interface MergeSweepSpawnOptions {
   readonly minIntervalMs?: number;
   /** Override for tests. */
   readonly deps?: {
-    readonly spawnChild: (args: string[], cwd: string, env: NodeJS.ProcessEnv) => void;
+    readonly spawnChild?: (args: string[], cwd: string, env: NodeJS.ProcessEnv) => void;
     readonly env: NodeJS.ProcessEnv;
     readonly cwd: string;
     readonly execPath: string;
@@ -65,22 +80,31 @@ export async function startMergeSweep(
 ): Promise<MergeSweepSpawnResult> {
   try {
     const env = opts.deps?.env ?? process.env;
+    const {
+      claimMergeSweep,
+      lazySweepBlockedReason,
+      mergeSweepChildEnv,
+      mergeSweepSpawnAllowed,
+      mergeSweepStoreRoot,
+    } = await import('@cleocode/core/tasks/merge-close.js');
+    // T15505: claim, coalesce and run the sweep in the store owner (the main checkout of a
+    // worktree), so a worktree disposed before the child writes is never recreated.
+    const storeRoot = mergeSweepStoreRoot(root);
+    if (storeRoot === null) return { started: false, reason: 'no CLEO project at ' + root };
     const context = JSON.parse(
-      readFileSync(join(root, '.cleo', 'project-context.json'), 'utf-8'),
+      readFileSync(join(storeRoot, '.cleo', 'project-context.json'), 'utf-8'),
     ) as { evidence?: { ciSatisfies?: unknown } };
     if (context.evidence?.ciSatisfies !== true)
       return { started: false, reason: 'not a ciSatisfies project' };
-    const { claimMergeSweep, lazySweepBlockedReason, mergeSweepChildEnv, mergeSweepSpawnAllowed } =
-      await import('@cleocode/core/tasks/merge-close.js');
     if (!mergeSweepSpawnAllowed(env)) return { started: false, reason: 'sweeps are off here' };
     // T14168: never from a worktree-built CLI, never for release from a worktree.
     const cwd = opts.deps?.cwd ?? process.cwd();
     if ((await lazySweepBlockedReason(opts.command, cwd)) !== null)
       return { started: false, reason: 'blocked for a worktree build' };
-    if (opts.throttled && !claimMergeSweep(root))
+    if (opts.throttled && !claimMergeSweep(storeRoot))
       return { started: false, reason: 'swept within the last 5 minutes' };
     if (opts.minIntervalMs !== undefined && opts.prNumber !== undefined) {
-      const key = root + '#' + String(opts.prNumber);
+      const key = storeRoot + '#' + String(opts.prNumber);
       const now = Date.now();
       const last = lastRefreshStart.get(key);
       if (last !== undefined && now - last < opts.minIntervalMs) {
@@ -89,7 +113,7 @@ export async function startMergeSweep(
           const timer = setTimeout(
             () => {
               trailingRefresh.delete(key);
-              void startMergeSweep(root, { ...opts, minIntervalMs: undefined });
+              void startMergeSweep(storeRoot, { ...opts, minIntervalMs: undefined });
               lastRefreshStart.set(key, Date.now());
             },
             opts.minIntervalMs - (now - last),
@@ -98,7 +122,8 @@ export async function startMergeSweep(
         }
         return {
           started: false,
-          reason: 'refreshed within the last ' + opts.minIntervalMs + ' ms',
+          scheduled: true,
+          reason: 'refresh coalesced within ' + opts.minIntervalMs + ' ms',
         };
       }
       lastRefreshStart.set(key, now);
@@ -111,11 +136,11 @@ export async function startMergeSweep(
       '--quiet',
     ];
     if (opts.deps?.spawnChild) {
-      opts.deps.spawnChild(args, root, mergeSweepChildEnv(env));
+      opts.deps.spawnChild(args, storeRoot, mergeSweepChildEnv(env));
     } else {
       const { spawn } = await import('node:child_process');
       const child = spawn(opts.deps?.execPath ?? process.execPath, args, {
-        cwd: root,
+        cwd: storeRoot,
         detached: true,
         stdio: 'ignore',
         // T14189: never the calling git hook's GIT_DIR / GIT_INDEX_FILE.
@@ -123,8 +148,12 @@ export async function startMergeSweep(
       });
       // T14827: an async spawn failure (ENOENT, EAGAIN) is an 'error' event; with no listener
       // it would crash the review command that only wanted a best-effort refresh.
-      child.on('error', () => undefined);
+      const launched = await new Promise<boolean>((resolve) => {
+        child.once('spawn', () => resolve(true));
+        child.once('error', () => resolve(false));
+      });
       child.unref();
+      if (!launched) return { started: false, reason: 'could not start' };
     }
     return { started: true };
   } catch {

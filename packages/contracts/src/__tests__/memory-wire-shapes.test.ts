@@ -59,9 +59,12 @@ type AssertEquals1<T extends 1> = T;
 // ─── Search: BrainCompactHit shape pin ──────────────────────────────
 
 type _BrainCompactHitShape = {
+  partial?: true;
   matchedHistoricalIds?: string[];
   id: string;
   type: 'decision' | 'pattern' | 'learning' | 'observation' | 'doc';
+  observationType?: 'decision';
+  verified?: boolean;
   title: string;
   date: string;
   relevance?: number;
@@ -78,6 +81,7 @@ type _AssertBrainCompactHitPinned = AssertEquals1<Equals<BrainCompactHit, _Brain
 // ─── Search: SearchBrainCompactParams shape pin ─────────────────────
 
 type _SearchBrainCompactParamsShape = {
+  includePartial?: boolean;
   includeHistory?: boolean;
   query: string;
   limit?: number;
@@ -99,8 +103,16 @@ type _AssertSearchParamsPinned = AssertEquals1<
 // ─── Search: SearchBrainCompactResult shape pin ─────────────────────
 
 type _SearchBrainCompactResultShape = {
+  partialMatches?: {
+    atLeast: number;
+    included: boolean;
+    flag: '--include-partial';
+    parameter: 'includePartial';
+  };
   results: BrainCompactHit[];
   total: number;
+  unavailableScopes?: Array<'project' | 'global'>;
+  fix?: string;
   tokensEstimated: number;
   taskDocs?: Array<{ taskId: string; docs: string[] }>;
   truncated?: MemoryFindTruncation;
@@ -180,6 +192,8 @@ type _AssertFetchedEntryPinned = AssertEquals1<Equals<FetchedBrainEntry, _Fetche
 // ─── Fetch: FetchBrainEntriesResult shape pin ───────────────────────
 
 type _FetchBrainEntriesResultShape = {
+  unavailableScopes?: Array<'project' | 'global'>;
+  unresolved?: string[];
   results: FetchedBrainEntry[];
   notFound: string[];
   tokensEstimated: number;

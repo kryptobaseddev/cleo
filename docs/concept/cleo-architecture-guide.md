@@ -78,7 +78,9 @@ These run beside CLEO and talk to it through the CLI or a published contract:
   for agent harnesses. It knows each provider's config, skills and instruction
   files, and owns the managed instruction blocks CLEO writes into them.
 - **Provider adapters** (`@cleocode/adapters`) deliver CLEO's instructions and
-  hooks into each harness.
+  hooks into each harness. The proposed contract every host adapter will
+  implement (D11306, not built yet) is the
+  [host-plugin contract](../spec/host-plugin-contract.md).
 - **LAFS** (`@cleocode/lafs`) is the envelope format every `cleo` call returns
   ([LAFS envelope contract](../spec/lafs-envelope-contract.md)).
 - **Skills** (`packages/skills/skills/`) are the `ct-*` instructions spawned

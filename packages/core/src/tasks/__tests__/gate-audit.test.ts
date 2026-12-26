@@ -13,6 +13,12 @@ import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 
 import {
+  resetResolvedBrokerClients,
+  SigningBrokerClient,
+  type SigningBrokerServerHandle,
+  startSigningBrokerServer,
+} from '../../identity/signing-broker.js';
+import {
   appendForceBypassLine,
   appendGateAuditLine,
   appendSignedGateAuditLine,
@@ -102,38 +108,85 @@ describe('gate-audit (T832)', () => {
     expect(lines.filter((l) => l.length > 0)).toHaveLength(1);
   });
 
-  it('appendSignedGateAuditLine attaches a _sig envelope (T947)', async () => {
-    // Use deterministic seed so the test does not touch homedir / OS CSPRNG.
-    process.env['CLEO_IDENTITY_SEED'] = '1'.repeat(64);
+  it('appendSignedGateAuditLine fails closed without a broker and attaches session-attributed _sig with one (T947/T15383)', async () => {
+    const record = {
+      timestamp: '2026-04-17T00:00:00.000Z',
+      taskId: 'T947',
+      gate: 'implemented' as const,
+      action: 'set' as const,
+      agent: 'test',
+      sessionId: 'ses_20261221120001_ga0001',
+      passed: true,
+      override: false,
+    };
+
+    // Without an active signing broker, signing MUST fail closed.
+    await expect(appendSignedGateAuditLine(tmpDir, record)).rejects.toMatchObject({
+      code: 'E_SIGNING_BROKER_REQUIRED',
+    });
+
+    const uid = process.getuid?.() ?? 0;
+    const server: SigningBrokerServerHandle = await startSigningBrokerServer({
+      socketPath: join(tmpDir, 'run', 'ga.sock'),
+      removeDirOnClose: true,
+      peerCredentialsResolver: async () => ({ pid: process.pid, uid, pidStartTime: '100' }),
+      processTreeReader: () => ({ pid: process.pid, ppid: 1, startTime: '100', uid }),
+    });
     try {
-      const record = {
-        timestamp: '2026-04-17T00:00:00.000Z',
-        taskId: 'T947',
-        gate: 'implemented' as const,
-        action: 'set' as const,
-        agent: 'test',
-        sessionId: null,
-        passed: true,
-        override: false,
-      };
-      const sig = await appendSignedGateAuditLine(tmpDir, record);
+      const reg = await server.broker!.registerSession(
+        {
+          sessionId: record.sessionId,
+          agentId: 'test',
+          role: 'worker',
+          rootPid: process.pid,
+          rootStartTime: '100',
+        },
+        { adminToken: server.adminToken },
+      );
+      const client = new SigningBrokerClient({ socketPath: server.socketPath });
+      const sig = await appendSignedGateAuditLine(tmpDir, record, client);
       expect(sig.sig).toMatch(/^[0-9a-f]{128}$/);
-      expect(sig.pub).toMatch(/^[0-9a-f]{64}$/);
+      expect(sig.pub).toBe(reg.identity.pubkeyHex);
+      expect(sig.sessionId).toBe(record.sessionId);
 
       const content = await readFile(getGateAuditPath(tmpDir), 'utf-8');
       const parsed = JSON.parse(content.trim());
       expect(parsed._sig).toBeDefined();
       expect(parsed._sig.sig).toBe(sig.sig);
       expect(parsed._sig.pub).toBe(sig.pub);
+      expect(parsed._sig.sessionId).toBe(record.sessionId);
     } finally {
-      delete process.env['CLEO_IDENTITY_SEED'];
+      resetResolvedBrokerClients();
+      await server.close();
     }
   });
 
-  it('verifyAuditHistory counts signed vs unsigned entries (T947)', async () => {
-    process.env['CLEO_IDENTITY_SEED'] = '2'.repeat(64);
+  it('verifyAuditHistory counts signed, attributed, and unsigned entries (T947/T15383)', async () => {
+    const uid = process.getuid?.() ?? 0;
+    const server: SigningBrokerServerHandle = await startSigningBrokerServer({
+      socketPath: join(tmpDir, 'run', 'ga-verify.sock'),
+      removeDirOnClose: true,
+      peerCredentialsResolver: async () => ({ pid: process.pid, uid, pidStartTime: '200' }),
+      processTreeReader: () => ({ pid: process.pid, ppid: 1, startTime: '200', uid }),
+    });
     try {
-      // Unsigned entry
+      await server.broker!.registerSession(
+        {
+          sessionId: 'ses_20261221120002_ga0002',
+          agentId: 'test',
+          role: 'verifier',
+          rootPid: process.pid,
+          rootStartTime: '200',
+        },
+        { adminToken: server.adminToken },
+      );
+      const client = new SigningBrokerClient({ socketPath: server.socketPath });
+      const adminClient = new SigningBrokerClient({
+        socketPath: server.socketPath,
+        adminToken: server.adminToken,
+      });
+
+      // Unsigned legacy entry
       await appendGateAuditLine(tmpDir, {
         timestamp: new Date().toISOString(),
         taskId: 'T100',
@@ -144,24 +197,30 @@ describe('gate-audit (T832)', () => {
         passed: true,
         override: false,
       });
-      // Signed entry
-      await appendSignedGateAuditLine(tmpDir, {
-        timestamp: new Date().toISOString(),
-        taskId: 'T947',
-        gate: 'testsPassed',
-        action: 'set',
-        agent: 'test',
-        sessionId: null,
-        passed: true,
-        override: false,
-      });
-      const report = await verifyAuditHistory(tmpDir);
+      // Broker-signed entry
+      await appendSignedGateAuditLine(
+        tmpDir,
+        {
+          timestamp: new Date().toISOString(),
+          taskId: 'T947',
+          gate: 'testsPassed',
+          action: 'set',
+          agent: 'test',
+          sessionId: 'ses_20261221120002_ga0002',
+          passed: true,
+          override: false,
+        },
+        client,
+      );
+      const report = await verifyAuditHistory(tmpDir, { registry: adminClient });
       expect(report.total).toBe(2);
       expect(report.signed).toBe(1);
       expect(report.verified).toBe(1);
+      expect(report.attributed).toBe(1);
       expect(report.unsigned).toBe(1);
     } finally {
-      delete process.env['CLEO_IDENTITY_SEED'];
+      resetResolvedBrokerClients();
+      await server.close();
     }
   });
 

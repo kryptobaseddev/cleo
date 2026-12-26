@@ -177,6 +177,12 @@ const TXN_KINDS = new Set(['write', 'remint', 'rekey', 'repair', 'exodus', 'impo
 
 const q = (id: string): string => `"${id.replaceAll('"', '""')}"`;
 
+/**
+ * Most image text one batch reads. A row budget alone let one batch hold 80 MB
+ * of session images, all parsed under the write lock on every pass (T15548).
+ */
+const BATCH_IMAGE_CHARS = 8 * 1024 * 1024;
+
 /** Options for {@link sealPending}. */
 export interface SealOptions {
   readonly scope: TableScope;
@@ -185,15 +191,23 @@ export interface SealOptions {
    * @defaultValue the store's active replica (`_sync_replica`)
    */
   readonly replica?: string;
-  /** Most captures to consume; the batch still ends on a group boundary. @defaultValue 5000 */
+  /**
+   * Most captures to consume; the batch still ends on a group boundary, and
+   * earlier once its images reach `imageChars`. Where a batch is cut never
+   * changes a sealed op. @defaultValue 5000
+   */
   readonly budget?: number;
+  /** Most image text one batch reads. @defaultValue 8 MB ({@link BATCH_IMAGE_CHARS}) */
+  readonly imageChars?: number;
   /** Wall clock in ms. @defaultValue Date.now */
   readonly now?: () => number;
   /** Environment for the kill switch. @defaultValue process.env */
   readonly env?: NodeJS.ProcessEnv;
   /**
-   * Stop starting new groups after this long in one transaction, so a batch
-   * never holds the write lock for long (T13032). @defaultValue 200
+   * Stop starting new groups after this long spent sealing in one transaction,
+   * so a batch never holds the write lock for long (T13032). Reading and parsing
+   * the batch does not count: it is bounded by size, and charging it here left
+   * time for one group per pass (T15548). @defaultValue 200
    */
   readonly maxMs?: number;
   /**
@@ -294,6 +308,8 @@ class TableContext {
   private readonly stmts = new Map<string, StatementSync>();
   private readonly sources = new Map<string, ReadonlySet<string>>();
   private readonly stamps = new Map<string, ReadonlySet<string>>();
+  /** The last live D capture's seq per `tbl\0uid`, listed on first use ({@link deletedBirthFp}). */
+  private deletes: Map<string, number> | undefined;
   constructor(
     readonly db: DatabaseSync,
     readonly scope: TableScope,
@@ -383,12 +399,18 @@ class TableContext {
     return row?.f ?? undefined;
   }
 
-  def(table: string): CaptureTableDef {
+  /** The table's definition, read once per pass, or null when it is not in the sync set. */
+  tableDef(table: string): CaptureTableDef | null {
     let d = this.defs.get(table);
     if (d === undefined) {
       d = captureTableDef(this.db, this.scope, table) ?? null;
       this.defs.set(table, d);
     }
+    return d;
+  }
+
+  def(table: string): CaptureTableDef {
+    const d = this.tableDef(table);
     // §2.10: every op's table is in the sync set. A capture of any other table
     // holds its group (reported), never aborts the batch (T13029).
     // @sync-invariant none:input-shape a capture of a table outside the sync set is quarantined, never sealed
@@ -438,6 +460,34 @@ class TableContext {
     if (d.uid !== null) return d.uid;
     const v = d.iu === null ? null : decodeEnc(d.iu);
     return typeof v === 'string' ? v : null;
+  }
+
+  /**
+   * The birth_fp a live D capture of the row records, wherever it sits in the
+   * backlog (T15548): the only source left for a row that was never sealed and
+   * is already gone. The deletes are listed once per pass, without their
+   * images; only a wanted one is read.
+   */
+  deletedBirthFp(table: string, uid: string): string | undefined {
+    if (this.deletes === undefined) {
+      this.deletes = new Map();
+      for (const d of this.db
+        .prepare(
+          `SELECT seq, tbl, uid, CASE WHEN uid IS NULL AND json_valid(img)
+             THEN json_extract(img, '$.${UID_COLUMN}') END AS iu
+           FROM _sync_capture WHERE state = 'live' AND op = 'D' ORDER BY seq`,
+        )
+        .iterate() as Iterable<{ seq: number; tbl: string; uid: string | null; iu: unknown }>) {
+        const u = d.uid ?? (typeof d.iu === 'string' ? str(decodeEnc(d.iu)) : undefined);
+        if (u) this.deletes.set(rowKey(d.tbl, u), d.seq);
+      }
+    }
+    const seq = this.deletes.get(rowKey(table, uid));
+    if (seq === undefined) return undefined;
+    const c = this.stmt(`SELECT ${CAPTURE_COLS} FROM _sync_capture WHERE seq = ?`).get(
+      seq,
+    ) as unknown as CaptureRow;
+    return batchBirths([c]).get(rowKey(table, uid));
   }
 
   /**
@@ -539,13 +589,13 @@ function str(v: WireValue | undefined): string | undefined {
   return typeof v === 'string' ? v : undefined;
 }
 
-/** birth_fp per `tbl\0uid`, as the batch's own images record it (T13030). */
+/** birth_fp per `tbl\0uid`, as capture images record it (T13030). */
 type BatchBirths = Map<string, string>;
 
 const rowKey = (t: string, u: string): string => `${t}\u0000${u}`;
 
 /**
- * The birth_fp every capture of the batch records: I and D images, and both
+ * The birth_fp each of these captures records: I and D images, and both
  * sides of a K. A later op on a row that was since deleted or re-keyed then
  * still carries `bfp` (T13030). Unreadable captures are skipped here; their
  * group reports them.
@@ -588,8 +638,8 @@ function batchBirths(batch: readonly CaptureRow[]): BatchBirths {
 
 /**
  * A minted row's birth_fp when its own image lacks it (T13029, T13030): the
- * batch first, then row meta (kept across a delete or re-key), then the live
- * row.
+ * batch and later re-keys first, then row meta (kept across a delete or
+ * re-key), then the live row, then a delete past the batch (T15548).
  */
 function resolveBirthFp(
   ctx: TableContext,
@@ -599,7 +649,10 @@ function resolveBirthFp(
 ): string | undefined {
   if (uid === null) return undefined;
   return (
-    births.get(rowKey(table, uid)) ?? ctx.metaBirthFp(table, uid) ?? ctx.liveBirthFp(table, uid)
+    births.get(rowKey(table, uid)) ??
+    ctx.metaBirthFp(table, uid) ??
+    ctx.liveBirthFp(table, uid) ??
+    ctx.deletedBirthFp(table, uid)
   );
 }
 
@@ -1428,7 +1481,6 @@ function sealInTransaction(
   now: () => number,
 ): SealReport {
   const ctx = new TableContext(db, opts.scope);
-  const started = performance.now();
   const maxMs = opts.maxMs ?? 200;
   const replica = opts.replica;
   // §1.3: a capture stamped while this clock ran ahead seals no later than
@@ -1439,14 +1491,23 @@ function sealInTransaction(
   // 1. Read a batch. A frame cut by the budget is completed only when it is
   //    the batch's first group (it must seal whole); otherwise it is left for
   //    the next batch, so the extension stays bounded (T13032).
-  let batch = db
+  const imageChars = opts.imageChars ?? BATCH_IMAGE_CHARS;
+  let batch: CaptureRow[] = [];
+  let chars = 0;
+  for (const row of db
     .prepare(`SELECT ${CAPTURE_COLS} FROM _sync_capture WHERE state = 'live' ORDER BY seq LIMIT ?`)
-    .all(budget) as unknown as CaptureRow[];
+    .iterate(budget)) {
+    const c = row as unknown as CaptureRow;
+    batch.push(c);
+    chars += c.img.length;
+    if (chars >= imageChars) break;
+  }
+  const cut = batch.length === budget || chars >= imageChars;
   // T13233: ops sealed from pre-T13222 captures become group-whole, once.
   completeLegacySealedGroups(ctx, new Date(now()).toISOString());
   if (batch.length === 0) return emptyReport(null);
   const lastFrame = batch[batch.length - 1]?.frame ?? null;
-  if (lastFrame !== null && batch.length === budget) {
+  if (lastFrame !== null && cut) {
     if (batch[0]?.frame === lastFrame) {
       const maxSeq = batch[batch.length - 1]?.seq ?? 0;
       batch.push(
@@ -1461,7 +1522,17 @@ function sealInTransaction(
     }
   }
   batch = completeLegacyCaptureGroups(ctx, batch);
-  const births = batchBirths(batch);
+  // Re-keys past the batch count too, so an op's bfp never depends on where the
+  // batch was cut (T15548). They are few, and their images hold only identity.
+  const rekeys = cut
+    ? (db
+        .prepare(
+          `SELECT ${CAPTURE_COLS} FROM _sync_capture WHERE state = 'live' AND op = 'K' AND seq > ? ORDER BY seq`,
+        )
+        .all(batch[batch.length - 1]?.seq ?? 0) as unknown as CaptureRow[])
+    : [];
+  const births = batchBirths([...batch, ...rekeys]);
+  const started = performance.now();
 
   // 2. Group: a validated frame is one transaction; anything else a singleton.
   const frames = new Map<string, { kind: string; actor: string | null }>();
@@ -1966,13 +2037,15 @@ export function syncSetVersion(db: DatabaseSync, scope: TableScope): string {
  * migration ({@link chashBaselineSnapshot}), under the old schema.
  */
 export interface ChashSnapshot {
+  /** The sync-set tables it covers: no other table is read or re-baselined. */
+  readonly tables: readonly string[];
   /** `tbl \0 uid` of live rows whose `chash` equals their live hash. */
   readonly inBaseline: ReadonlySet<string>;
   /** Tables with a live row whose `chash` already differs (an uncaptured edit). */
   readonly divergent: ReadonlySet<string>;
   /** Tables already marked `suspect:` (their repair diff is pending). */
   readonly suspect: ReadonlySet<string>;
-  /** `total_changes()` when the snapshot (or the last re-baseline) was taken. */
+  /** `total_changes()` when the snapshot was taken. */
   readonly changes: number;
   /** The sync-set version at that time. */
   readonly version: string;
@@ -1984,11 +2057,16 @@ export interface ChashRebaseline {
   readonly rows: number;
   /** The sync-set version the baseline now matches. */
   readonly version: string;
-  /** The snapshot to pass to the next migration's re-baseline. */
-  readonly snapshot: ChashSnapshot;
 }
 
 const metaKey = (tbl: string, uid: string): string => `${tbl}\u0000${uid}`;
+
+/** One table's live row-meta rows. */
+function liveMeta(db: DatabaseSync, tbl: string): Array<{ uid: string; chash: string | null }> {
+  return db
+    .prepare('SELECT uid, chash FROM _sync_row_meta WHERE tbl = ? AND deleted = 0')
+    .all(tbl) as Array<{ uid: string; chash: string | null }>;
+}
 
 function totalChanges(db: DatabaseSync): number {
   return (db.prepare('SELECT total_changes() AS n').get() as { n: number }).n;
@@ -2011,13 +2089,21 @@ function suspectTables(db: DatabaseSync): Set<string> {
  * uncaptured edit the repair diff (S3d) must still see (§2.3a rule 3,
  * NEW-8).
  *
- * @param db - The store, before its first pending migration.
+ * A suspect table is not hashed: the re-baseline leaves it to its repair diff.
+ *
+ * @param db - The store, before the migration's statements.
  * @param scope - Its scope.
+ * @param tables - The sync-set tables the migration can affect (default: all).
  */
-export function chashBaselineSnapshot(db: DatabaseSync, scope: TableScope): ChashSnapshot {
+export function chashBaselineSnapshot(
+  db: DatabaseSync,
+  scope: TableScope,
+  tables: readonly string[] = syncSetTables(scope),
+): ChashSnapshot {
   const version = syncSetVersion(db, scope);
   if (!hasTable(db, '_sync_row_meta') || !hasTable(db, '_sync_meta')) {
     return {
+      tables,
       inBaseline: new Set(),
       divergent: new Set(),
       suspect: new Set(),
@@ -2026,7 +2112,7 @@ export function chashBaselineSnapshot(db: DatabaseSync, scope: TableScope): Chas
     };
   }
   const ctx = new TableContext(db, scope);
-  const syncSet = new Set(syncSetTables(scope).filter((t) => hasTable(db, t)));
+  const suspect = suspectTables(db);
   const inBaseline = new Set<string>();
   const divergent = new Set<string>();
   // A row with a live capture differs because of a captured edit the sealer
@@ -2034,17 +2120,16 @@ export function chashBaselineSnapshot(db: DatabaseSync, scope: TableScope): Chas
   const liveCapture = hasTable(db, '_sync_capture')
     ? db.prepare("SELECT 1 FROM _sync_capture WHERE state = 'live' AND tbl = ? AND uid = ? LIMIT 1")
     : null;
-  for (const m of db
-    .prepare('SELECT tbl, uid, chash FROM _sync_row_meta WHERE deleted = 0')
-    .all() as Array<{ tbl: string; uid: string; chash: string | null }>) {
-    if (!syncSet.has(m.tbl)) continue;
-    if (liveCapture?.get(m.tbl, m.uid)) continue;
-    const def = captureTableDef(db, scope, m.tbl);
+  for (const tbl of tables) {
+    const def = suspect.has(tbl) ? null : ctx.tableDef(tbl);
     if (!def) continue;
-    if (chashOf(ctx, def, m.uid) === m.chash) inBaseline.add(metaKey(m.tbl, m.uid));
-    else divergent.add(m.tbl);
+    for (const m of liveMeta(db, tbl)) {
+      if (liveCapture?.get(tbl, m.uid)) continue;
+      if (chashOf(ctx, def, m.uid) === m.chash) inBaseline.add(metaKey(tbl, m.uid));
+      else divergent.add(tbl);
+    }
   }
-  return { inBaseline, divergent, suspect: suspectTables(db), changes: totalChanges(db), version };
+  return { tables, inBaseline, divergent, suspect, changes: totalChanges(db), version };
 }
 
 /**
@@ -2068,8 +2153,8 @@ export function chashBaselineSnapshot(db: DatabaseSync, scope: TableScope): Chas
  *
  * @param db - The store.
  * @param scope - Its scope.
- * @param snapshot - From {@link chashBaselineSnapshot} before the pass, or the
- *   previous re-baseline's `snapshot`.
+ * @param snapshot - From {@link chashBaselineSnapshot}, before the migration's
+ *   statements.
  */
 export function rebaselineChash(
   db: DatabaseSync,
@@ -2080,7 +2165,7 @@ export function rebaselineChash(
   const changes = totalChanges(db);
   const unchanged = changes === snapshot.changes && version === snapshot.version;
   if (unchanged || !hasTable(db, '_sync_row_meta') || !hasTable(db, '_sync_meta')) {
-    return { rows: 0, version, snapshot: { ...snapshot, changes, version } };
+    return { rows: 0, version };
   }
   // Inside the migration's own transaction (the bracket calls it before
   // COMMIT), so a migration and its re-baseline commit or roll back together.
@@ -2101,23 +2186,19 @@ export function rebaselineChash(
       : null;
     const setChash = db.prepare('UPDATE _sync_row_meta SET chash = ? WHERE tbl = ? AND uid = ?');
     let rows = 0;
-    for (const m of db
-      .prepare('SELECT tbl, uid, chash FROM _sync_row_meta WHERE deleted = 0')
-      .all() as Array<{ tbl: string; uid: string; chash: string | null }>) {
-      if (!snapshot.inBaseline.has(metaKey(m.tbl, m.uid)) || skip.has(m.tbl)) continue;
-      if (liveCapture?.get(m.tbl, m.uid)) continue;
-      const def = captureTableDef(db, scope, m.tbl);
+    for (const tbl of snapshot.tables) {
+      const def = skip.has(tbl) ? null : ctx.tableDef(tbl);
       if (!def) continue;
-      const next = chashOf(ctx, def, m.uid);
-      if (next === m.chash) continue;
-      setChash.run(next, m.tbl, m.uid);
-      rows += 1;
+      for (const m of liveMeta(db, tbl)) {
+        if (!snapshot.inBaseline.has(metaKey(tbl, m.uid))) continue;
+        if (liveCapture?.get(tbl, m.uid)) continue;
+        const next = chashOf(ctx, def, m.uid);
+        if (next === m.chash) continue;
+        setChash.run(next, tbl, m.uid);
+        rows += 1;
+      }
     }
     setSealMeta(db, CHASH_BASELINE_KEY, version, new Date().toISOString());
-    return {
-      rows,
-      version,
-      snapshot: { ...snapshot, suspect: suspectTables(db), changes: totalChanges(db), version },
-    };
+    return { rows, version };
   });
 }

@@ -27,7 +27,7 @@
  * @epic T12497
  */
 
-import type { TaskClaim, TaskClaimedDetails, TaskClaimMode } from '@cleocode/contracts';
+import type { Session, TaskClaim, TaskClaimedDetails, TaskClaimMode } from '@cleocode/contracts';
 import { ExitCode } from '@cleocode/contracts/exit-codes.js';
 import { CleoError } from '../errors.js';
 
@@ -50,6 +50,27 @@ export const DISPATCH_TAKEOVER_WINDOW_MS = 10 * 60 * 1000;
 
 /** Default claim lease: 30 minutes, renewed by the holder's activity. */
 export const DEFAULT_TASK_CLAIM_LEASE_MS = 30 * 60 * 1000;
+
+/** Boolean inputs that select one claim lifecycle mode. */
+export interface ClaimModeFlags {
+  /** Renew only the caller's own lease. */
+  renew?: boolean;
+  /**
+   * Take over an expired lease or one left by an ended or orphaned session.
+   * @defaultValue false
+   */
+  takeOver?: boolean;
+  /** Take over even a live lease. */
+  forceClaim?: boolean;
+}
+
+/** Resolve the exact claim mode used by both authorization and dispatch. */
+export function resolveClaimMode(flags: ClaimModeFlags): Exclude<TaskClaimMode, 'release'> {
+  if (flags.renew === true) return 'renew';
+  if (flags.forceClaim === true) return 'force';
+  if (flags.takeOver === true) return 'take-over';
+  return 'acquire';
+}
 
 /**
  * Environment override for the lease length, in whole minutes. Values that
@@ -101,6 +122,8 @@ export interface TaskClaimColumns {
   claimedAt: string | null;
   /** `lease_expires_at`. */
   leaseExpiresAt: string | null;
+  /** `claim_epoch`. */
+  claimEpoch: number | null;
 }
 
 /**
@@ -120,6 +143,7 @@ export function claimFromColumns(row: TaskClaimColumns): TaskClaim | undefined {
     agentId: row.claimedByAgent,
     claimedAt: row.claimedAt ?? '',
     leaseExpiresAt: row.leaseExpiresAt ?? '',
+    epoch: row.claimEpoch ?? 0,
   };
 }
 
@@ -139,6 +163,7 @@ export function claimColumnsOf(claim: TaskClaim | undefined): TaskClaimColumns {
     claimedByAgent: claim?.agentId ?? null,
     claimedAt: claim?.claimedAt ?? null,
     leaseExpiresAt: claim?.leaseExpiresAt ?? null,
+    claimEpoch: claim?.epoch ?? 0,
   };
 }
 
@@ -307,18 +332,21 @@ export function isClaimExpired(claim: TaskClaim, now: string): boolean {
 
 /**
  * Whether a claim write in `mode` by `sessionId` may replace the stored lease.
- * This is the JavaScript mirror of the SQL predicate; the chokepoint uses the
- * SQL form for the write and this form only to explain a refusal.
+ *
+ * @remarks
+ * The store checks this predicate to explain refusals and repeats it in SQL
+ * for the write. Both checks use the same session IDs from the transaction.
  *
  * @param stored - The lease on the row, or `undefined` when unclaimed.
  * @param mode - The claim mode.
  * @param sessionId - The caller's session (`null` when unbound).
  * @param now - ISO-8601 UTC instant for the expiry comparison.
  * @param allowedHolders - Sessions whose lease `acquire` / `take-over` may take
- *   even while live: the spawn hand-off source and the caller's spawn-edge
- *   parent and children (`tasks_sessions.parent_session_id`).
+ *   even while live. Includes spawn hand-offs, trusted spawn relatives
+ *   and, only for explicit takeover, a verified closed holder.
  * @param agentId - The caller's agent (T14269): within one session, a lease
  *   recorded for a different named agent is not the caller's own.
+ * @param expectedEpoch - Claim generation observed by the caller, when supplied.
  * @returns `true` when the write is allowed.
  * @example
  * ```ts
@@ -332,7 +360,10 @@ export function claimAllows(
   now: string,
   allowedHolders: readonly string[] = [],
   agentId: string | null = null,
+  expectedEpoch?: number,
 ): boolean {
+  // @sync-invariant task.claim.stale-epoch a mismatched expected generation is a stale writer
+  if (expectedEpoch !== undefined && (stored?.epoch ?? 0) !== expectedEpoch) return false;
   if (mode === 'force') return true;
   if (mode === 'renew' || mode === 'release') {
     return stored !== undefined && sessionId !== null && stored.sessionId === sessionId;
@@ -372,7 +403,30 @@ export function sameClaimAgent(
 }
 
 /**
+ * Test whether a holder's recorded state permits takeover before lease expiry.
+ *
+ * @remarks
+ * The session-end trigger normally releases claims. A restored claim can
+ * still point to a closed session, while a missing row leaves liveness unknown.
+ *
+ * @param status - Stored session status, or undefined if the row is missing.
+ * @returns True only for a closed session. Silence alone cannot prove death.
+ * @example
+ * ```ts
+ * isClosedClaimHolder('ended'); // true
+ * isClosedClaimHolder(undefined); // false
+ * ```
+ */
+export function isClosedClaimHolder(status: Session['status'] | undefined): boolean {
+  return status === 'ended' || status === 'orphaned';
+}
+
+/**
  * Build the `E_TASK_CLAIMED` refusal.
+ *
+ * @remarks
+ * A lease can still have time left when the session ends. Keep the actual
+ * expiry separate from eligibility for an audited takeover.
  *
  * @param taskId - The claimed task.
  * @param holder - The lease stored on the task.
@@ -382,8 +436,9 @@ export function sameClaimAgent(
  * @param renew - The caller asked to renew its own lease (`cleo claim --renew`,
  *   T14546): the refusal then says the claim is no longer the caller's and
  *   names a hand-off, not an override.
+ * @param session - Holder metadata read inside the claim transaction.
  * @returns A {@link CleoError} with `ExitCode.TASK_CLAIMED` (LAFS
- *   `E_TASK_CLAIMED`) and {@link TaskClaimedDetails} as `details`.
+ *   `E_TASK_CLAIMED`) and `TaskClaimedDetails` as `details`.
  * @example
  * ```ts
  * throw taskClaimedError('T1', holder, { sessionId: 'ses_b', agentId: null }, now);
@@ -394,18 +449,23 @@ export function taskClaimedError(
   holder: TaskClaim,
   requester: { sessionId: string | null; agentId: string | null },
   now: string,
-  verb = 'start',
+  verb = 'claim',
   renew = false,
+  session?: Pick<Session, 'name' | 'status'>,
 ): CleoError {
   const expired = isClaimExpired(holder, now);
-  const override = expired ? '--take-over' : '--force-claim';
+  const takeover = expired || isClosedClaimHolder(session?.status);
   const details: TaskClaimedDetails = {
     field: 'claimedBySession',
     taskId,
-    holder,
+    holder: {
+      ...holder,
+      sessionName: session?.name ?? null,
+      sessionStatus: session?.status ?? null,
+    },
     expired,
     requester,
-    override,
+    override: takeover ? '--take-over' : '--force-claim',
   };
   const who = holder.agentId
     ? `session ${holder.sessionId} (agent ${holder.agentId})`
@@ -426,9 +486,9 @@ export function taskClaimedError(
       },
     );
   }
-  const fix = expired
-    ? `The holder stopped renewing its lease. Take the task over explicitly (audited): cleo ${verb} ${taskId} --take-over`
-    : `Pick another task (cleo next), wait for the lease to expire at ${holder.leaseExpiresAt}, or override the live lease (audited): cleo ${verb} ${taskId} --force-claim`;
+  const fix = takeover
+    ? `${expired ? 'The lease expired' : 'The holder session is ' + session?.status}. Leads and orchestrators can run cleo claim ${taskId} --take-over (audited) and record why.`
+    : `Coordinate with the holder or wait until ${holder.leaseExpiresAt}. Only with an owner decision, run cleo ${verb} ${taskId} --force-claim (audited).`;
   return new CleoError(ExitCode.TASK_CLAIMED, `Task ${taskId} is claimed by ${who}; ${lease}.`, {
     fix,
     details: { ...details },

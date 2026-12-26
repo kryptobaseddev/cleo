@@ -25,16 +25,21 @@ vi.mock('$lib/server/db/connections.js', () => ({
   getBrainDb: vi.fn(),
   getConduitDb: vi.fn(),
   getTasksDb: vi.fn(),
+  closeDbHandle: vi.fn((db: { close?: () => void } | null | undefined) => {
+    db?.close?.();
+  }),
 }));
 
 // Static import of mocked module — hoisting ensures mocks are registered first
 import {
+  closeDbHandle as mockCloseDbHandle,
   getBrainDb as mockGetBrainDb,
   getConduitDb as mockGetConduitDb,
   getTasksDb as mockGetTasksDb,
 } from '$lib/server/db/connections.js';
 
 // Cast to typed mock functions for use in tests
+const closeDbHandle = mockCloseDbHandle as ReturnType<typeof vi.fn>;
 const getBrainDb = mockGetBrainDb as ReturnType<typeof vi.fn>;
 const getConduitDb = mockGetConduitDb as ReturnType<typeof vi.fn>;
 const getTasksDb = mockGetTasksDb as ReturnType<typeof vi.fn>;
@@ -52,6 +57,7 @@ interface MockDbStmt {
 /** Minimal DatabaseSync mock. */
 interface MockDb {
   prepare: (sql: string) => MockDbStmt;
+  close?: () => void;
 }
 
 /** Builds a statement mock with fixed return values. */
@@ -543,5 +549,59 @@ describe('GET /api/brain/stream', () => {
 
     // The signal must be aborted — that's the primary guarantee
     expect(controller.signal.aborted).toBe(true);
+  });
+
+  // -------------------------------------------------------------------------
+  // SQLite handle leak prevention (T15314 · AC5)
+  // -------------------------------------------------------------------------
+
+  it('deterministically closes every SQLite handle opened during init, poll ticks, and disconnect', async () => {
+    let opened = 0;
+    let closed = 0;
+
+    const trackedDb = (): MockDb => {
+      opened += 1;
+      return {
+        prepare(sql: string) {
+          if (sql.includes('MAX(rowid)')) return makeStmt({ max_rowid: 0 });
+          return makeStmt(undefined, []);
+        },
+        close() {
+          closed += 1;
+        },
+      };
+    };
+
+    getBrainDb.mockImplementation(() => trackedDb());
+    getTasksDb.mockImplementation(() => trackedDb());
+    getConduitDb.mockImplementation(() => trackedDb());
+
+    const { GET } = await importHandler();
+    const controller = new AbortController();
+    const req = new Request('http://localhost/api/brain/stream', {
+      signal: controller.signal,
+    });
+
+    const response = GET({
+      request: req,
+      locals: { projectCtx: mockProjectCtx } as App.Locals,
+    }) as Response;
+    const reader = response.body!.getReader();
+    await reader.read();
+
+    // Advance across 5 poll ticks (5 seconds)
+    await vi.advanceTimersByTimeAsync(5_100);
+    expect(opened).toBeGreaterThan(10);
+    expect(closed).toBe(opened);
+
+    // Disconnect client and advance timers further — no new handles open
+    const openedBeforeAbort = opened;
+    controller.abort();
+    await reader.cancel();
+    await vi.advanceTimersByTimeAsync(5_000);
+
+    expect(opened).toBe(openedBeforeAbort);
+    expect(closed).toBe(opened);
+    expect(closeDbHandle).toHaveBeenCalled();
   });
 });

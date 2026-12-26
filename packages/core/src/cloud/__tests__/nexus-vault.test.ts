@@ -100,7 +100,7 @@ import {
   storeHwm,
 } from '../../store/sync/replica.js';
 import { readDeviceRegistry } from '../../store/sync/replica-registry.js';
-import { ensureSyncSchema } from '../../store/sync/schema.js';
+import { ensureSyncSchema, putSyncMeta } from '../../store/sync/schema.js';
 import { collapseTwinTables, setFreezeBuildForTests } from '../../store/twin-collapse.js';
 import {
   buildVaultManifest,
@@ -3275,6 +3275,27 @@ describe('cloud vault global scope', () => {
     expect(va.verdict).toBe('match');
   });
 
+  it('T15423 global push, deep verify and pull leave runner state on its own machine', async () => {
+    const a = await machine('a', DEVICE_A, REPLICA_A);
+    const b = await machine('b', DEVICE_B, REPLICA_B);
+    for (const m of [a, b]) {
+      await seedHome(m, ['p1']);
+      fs.mkdirSync(path.join(m.home, 'run', 'jobs'), { recursive: true });
+    }
+    const job = (m: Machine) => path.join(m.home, 'run', 'jobs', 'active.json');
+    fs.writeFileSync(job(a), 'source runtime');
+    fs.writeFileSync(job(b), 'local runtime');
+    await on(a, () => pushNexusVault(vopts(a, { scope: 'global' })));
+    fs.unlinkSync(job(a));
+    const check = await on(a, () =>
+      verifyNexusVault({ ...vopts(a, { scope: 'global' }), deep: true }),
+    );
+    expect(check.deep?.snapshots[0]?.ok).toBe(true);
+    expect(check.verdict).toBe('match');
+    await on(b, () => restoreNexusVault(vopts(b, { scope: 'global', mode: 'pull', force: true })));
+    expect(fs.readFileSync(job(b), 'utf8')).toBe('local runtime');
+  });
+
   it('CLEO-installed content and the install id stay per machine (T13022)', async () => {
     const a = await machine('a', DEVICE_A, REPLICA_A);
     const b = await machine('b', DEVICE_B, REPLICA_B);
@@ -5544,6 +5565,26 @@ describe('cloud project link stores a new project key with its registration (onb
     return mk;
   }
 
+  /** Give the injected binder's fixed id a real binding for the read-only link preflight. */
+  function seedLinkProject(m: Machine, tasks: number): void {
+    seedProject(m, tasks);
+    const device = `host-${m.name}`;
+    fs.writeFileSync(path.join(m.home, 'device-id'), `${device}\n`);
+    const file = path.join(m.root, '.cleo', 'cleo.db');
+    const db = new DatabaseSync(file);
+    try {
+      db.exec('DROP TABLE _sync_replica');
+      ensureSyncSchema(db);
+      db.prepare(
+        `INSERT INTO _sync_replica (replica_id, scope, nonce, device_id, file_ino, bound_at, bound_why)
+         VALUES (?, 'project', 'n', ?, ?, ?, 'genesis')`,
+      ).run(m.replicaId, device, fs.statSync(file, { bigint: true }).ino, NOW);
+      putSyncMeta(db, `sync.binding_home:${m.replicaId}`, fs.realpathSync(m.home), NOW);
+    } finally {
+      db.close();
+    }
+  }
+
   /** `cleo project link` from `m`: its store is bound to `m.replicaId`. */
   function linkOn(m: Machine, extra: Record<string, unknown> = {}) {
     return on(m, () =>
@@ -5568,7 +5609,7 @@ describe('cloud project link stores a new project key with its registration (onb
     const a = await machine('a', DEVICE_A, REPLICA_A);
     fake.features = FEATURES;
     const mk = escrowed();
-    seedProject(a, 2);
+    seedLinkProject(a, 2);
     const linked = await linkOn(a);
     expect(linked.alreadyLinked).toBe(false);
     expect(linked.initialKeyVersion).toBe(1);
@@ -5599,8 +5640,8 @@ describe('cloud project link stores a new project key with its registration (onb
     const b = await machine('b', DEVICE_B, REPLICA_B);
     fake.features = FEATURES;
     escrowed();
-    seedProject(a, 2);
-    seedProject(b, 1);
+    seedLinkProject(a, 2);
+    seedLinkProject(b, 1);
     await linkOn(a);
     const stored = fake.projectKeys.get(LOCAL_PROJECT);
     const again = await linkOn(a);
@@ -5619,7 +5660,7 @@ describe('cloud project link stores a new project key with its registration (onb
     const a = await machine('a', DEVICE_A, REPLICA_A);
     fake.features = FEATURES;
     escrowed();
-    seedProject(a, 2);
+    seedLinkProject(a, 2);
     fake.addProject(LOCAL_PROJECT, {});
     const linked = await linkOn(a);
     expect(linked.alreadyLinked).toBe(true);
@@ -5652,7 +5693,7 @@ describe('cloud project link stores a new project key with its registration (onb
   ])('%s: link sends the same registration as before and touches no key', async (_name, arrange) => {
     const a = await machine('a', DEVICE_A, REPLICA_A);
     escrowed();
-    seedProject(a, 2);
+    seedLinkProject(a, 2);
     arrange();
     const linked = await linkOn(a);
     expect(linked.alreadyLinked).toBe(false);
@@ -5667,7 +5708,7 @@ describe('cloud project link stores a new project key with its registration (onb
   it('an account with no escrowed key yet: registered without a key, never minting the account key', async () => {
     const a = await machine('a', DEVICE_A, REPLICA_A);
     fake.features = FEATURES;
-    seedProject(a, 2);
+    seedLinkProject(a, 2);
     const linked = await linkOn(a);
     expect(linked.alreadyLinked).toBe(false);
     expect(linked.initialKeyVersion).toBeNull();
@@ -5683,7 +5724,7 @@ describe('cloud project link stores a new project key with its registration (onb
     const a = await machine('a', DEVICE_A, REPLICA_A);
     fake.features = FEATURES;
     const mk = escrowed();
-    seedProject(a, 2);
+    seedLinkProject(a, 2);
     const winner = wrapProjectKey(mk, randomBytes(32), LOCAL_PROJECT, 1);
     fake.beforeProjectPost = () => {
       fake.beforeProjectPost = null;
@@ -5707,7 +5748,7 @@ describe('cloud project link stores a new project key with its registration (onb
     const a = await machine('a', DEVICE_A, REPLICA_A);
     fake.features = FEATURES;
     escrowed();
-    seedProject(a, 2);
+    seedLinkProject(a, 2);
     const d = fake.devices.get(DEVICE_A);
     if (d) d.scopes = ['account:read', 'projects:read', 'projects:write', 'sync:write'];
     const linked = await linkOn(a);
@@ -5723,7 +5764,7 @@ describe('cloud project link stores a new project key with its registration (onb
     const a = await machine('a', DEVICE_A, REPLICA_A);
     fake.features = FEATURES;
     escrowed();
-    seedProject(a, 2);
+    seedLinkProject(a, 2);
     let dropped = false;
     const flaky: FetchLike = async (input, init) => {
       const res = await fake.fetch(input, init);
@@ -5748,7 +5789,7 @@ describe('cloud project link stores a new project key with its registration (onb
     const a = await machine('a', DEVICE_A, REPLICA_A);
     fake.features = FEATURES;
     const mk = escrowed();
-    seedProject(a, 2);
+    seedLinkProject(a, 2);
     const winner = wrapProjectKey(mk, randomBytes(32), LOCAL_PROJECT, 1);
     fake.beforeProjectPost = () => {
       fake.beforeProjectPost = null;
@@ -5795,7 +5836,7 @@ describe('cloud project link stores a new project key with its registration (onb
     const a = await machine('a', DEVICE_A, REPLICA_A);
     fake.features = FEATURES;
     escrowed();
-    seedProject(a, 2);
+    seedLinkProject(a, 2);
     const linked = await linkOn(a, arrange(a));
     expect(linked.alreadyLinked).toBe(false);
     expect(linked.initialKeyVersion).toBeNull();
@@ -5810,7 +5851,7 @@ describe('cloud project link stores a new project key with its registration (onb
     fake.features = FEATURES;
     fake.orgRole = 'member';
     escrowed();
-    seedProject(a, 2);
+    seedLinkProject(a, 2);
     const linked = await linkOn(a);
     // The key was sent, the project created, the key not stored, and the registration not retried.
     expect(sentKey(0)).toBeDefined();
@@ -8040,6 +8081,48 @@ describe('the main brain stream through cloud sync (T13370)', () => {
     _resetDeviceIdCacheForTests();
     return on(m, fn);
   };
+
+  it('T15423 journal pull verifies a legacy global snapshot but never places its runner files or databases', async () => {
+    const a = await machine('a', DEVICE_A, REPLICA_A);
+    const b = await machine('b', DEVICE_B, REPLICA_B);
+    await onM(a, async () => {
+      const db = await globalStore(a);
+      setCaptureEnabled(db, 'global', true, { schemaRoot: SYNC_JOURNAL });
+      setSyncFlag(db, 'sync.seal', true, { schemaRoot: SYNC_JOURNAL, allowUnreleased: true });
+      await enableSyncPush(vopts(a, { scope: 'global', allowUnreleased: true }));
+    });
+    await onM(b, () => restoreNexusVault(vopts(b, { scope: 'global', mode: 'pull', force: true })));
+    await onM(b, () => enableSyncPush(vopts(b, { scope: 'global', allowUnreleased: true })));
+    for (const m of [a, b]) {
+      fs.mkdirSync(path.join(m.home, 'run'), { recursive: true });
+      fs.writeFileSync(path.join(m.home, 'run', 'job.json'), m === a ? 'remote' : 'local');
+    }
+    const db = new DatabaseSync(path.join(a.home, 'run', 'local.db'));
+    db.exec('CREATE TABLE transient(id TEXT)');
+    db.close();
+    fs.writeFileSync(path.join(a.home, 'durable.txt'), 'tracked');
+    // Only the sending device uses pre-T15423 scan rules.
+    const { GLOBAL_HOME_RULES } = await import('../../store/portable-bundle-scan.js');
+    const { run, ...legacy } = GLOBAL_HOME_RULES.excludedDirs;
+    expect(run).toBeTruthy();
+    const restore = GLOBAL_HOME_RULES.excludedDirs;
+    try {
+      GLOBAL_HOME_RULES.excludedDirs = legacy;
+      await onM(a, () => pushNexusVault(vopts(a, { scope: 'global' })));
+    } finally {
+      GLOBAL_HOME_RULES.excludedDirs = restore;
+    }
+    importHooks.beforeImport = () => {
+      throw new Error('expected journal-only placement');
+    };
+    const result = await onM(b, () =>
+      restoreNexusVault(vopts(b, { scope: 'global', mode: 'pull' })),
+    );
+    expect(result.status).toBe('restored');
+    expect(fs.readFileSync(path.join(b.home, 'durable.txt'), 'utf8')).toBe('tracked');
+    expect(fs.readFileSync(path.join(b.home, 'run', 'job.json'), 'utf8')).toBe('local');
+    expect(fs.existsSync(path.join(b.home, 'run', 'local.db'))).toBe(false);
+  });
 
   it("A cuts home:<user>, B restores and joins, and cloud sync carries each device's brain writes and converges a concurrent edit", async () => {
     const a = await machine('a', DEVICE_A, REPLICA_A);

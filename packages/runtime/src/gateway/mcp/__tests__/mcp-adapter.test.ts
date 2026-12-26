@@ -25,7 +25,7 @@ import type { DispatchRequest, DispatchResponse } from '@cleocode/contracts/gate
 import { describe, expect, it, vi } from 'vitest';
 import type { GatewayHandler } from '../../index.js';
 
-vi.mock('@cleocode/core', () => ({
+vi.mock('@cleocode/core/logger', () => ({
   getLogger: () => ({ debug: vi.fn(), info: vi.fn(), warn: vi.fn(), error: vi.fn() }),
 }));
 
@@ -140,7 +140,96 @@ describe('R3-T4 MCP tools/list — default-deny mcpExposed generation', () => {
     }
   });
 
-  it('generated tool SET is the sentient trio + 9 Phase 1.6 + 16 Phase 1.6d + 24 Phase 1.6f + 22 T14879 tools (74 tools)', () => {
+  it('T15488 preserves every stdio array, including object batches and checkpoint holds', () => {
+    const tools = new Map(buildToolsList().map((t) => [t.name, t.inputSchema.properties]));
+    const objects = [
+      'tasks.add-batch.tasks',
+      'tasks.update.relates',
+      'tasks.update.addRelates',
+      'tasks.relates.add-batch.relations',
+      'tasks.relates.add-batch.edges',
+    ];
+    const seen = new Set<string>();
+    for (const op of stdioOperations()) {
+      for (const p of op.params ?? []) {
+        if (p.hidden || p.type !== 'array') continue;
+        const key = op.domain + '.' + op.operation + '.' + p.name;
+        seen.add(key);
+        expect(tools.get(operationToToolName(op))?.[p.name], key).toMatchObject({
+          type: 'array',
+          items: { type: objects.includes(key) ? 'object' : 'string' },
+        });
+      }
+    }
+    for (const key of [...objects, 'memory.find.tables', 'tasks.update.checkpointBlockers'])
+      expect(seen.has(key), key).toBe(true);
+    expect(tools.get('cleo_tasks_update')?.checkpointBlockers?.items).toEqual({
+      type: 'string',
+      minLength: 1,
+    });
+    expect(tools.get('cleo_tasks_add_batch')?.tasks?.items).toMatchObject({ required: ['title'] });
+  });
+
+  it('advertises the local project board without requiring a prior identity (T15277)', async () => {
+    const tool = buildToolsList().find((t) => t.name === 'cleo_session_board');
+    expect(tool).toBeDefined();
+    expect(tool?.inputSchema.required ?? []).toEqual([]);
+    expect(Object.keys(tool?.inputSchema.properties ?? {}).sort()).toEqual([
+      'compact',
+      'crashCheckpoint',
+      'cursor',
+      'gitCursor',
+      'gitPage',
+      'jobs',
+      'lead',
+      'limit',
+      'mbx',
+      'prs',
+      'resume',
+      'state',
+      'workers',
+    ]);
+    expect(tool?.inputSchema.properties.lead).toMatchObject({ type: 'boolean' });
+    expect(tool?.inputSchema.properties.crashCheckpoint).toMatchObject({
+      type: 'boolean',
+      description: expect.stringMatching(/lead=true.*previous, tasks or workers.*No transfer/),
+    });
+    expect(tool?.inputSchema.properties.workers).toMatchObject({
+      type: 'boolean',
+      description: expect.stringContaining('local Orca dispatches for this project'),
+    });
+    const { CLEO_RPC_REMOTE_OPERATIONS } = await import('../cleo-rpc.js');
+    expect(CLEO_RPC_REMOTE_OPERATIONS.includes('session.board')).toBe(false);
+  });
+
+  it('T15595 directs returning leads to the passive board before asking for an ID', () => {
+    const board = buildToolsList().find((tool) => tool.name === 'cleo_session_board');
+    expect(board?.description).toContain('First call with only lead=true');
+    expect(board?.description).toContain('separate task list');
+    expect(board?.description).toContain('No IDs required');
+    expect(board?.inputSchema.properties.compact?.description).toContain('noteParts');
+    expect(board?.inputSchema.properties.lead).toMatchObject({
+      type: 'boolean',
+      description: expect.stringContaining('No transfer'),
+    });
+  });
+
+  it('T15363: advertises local job controls without registering remote mutations', async () => {
+    const tools = new Map(buildToolsList().map((t) => [t.name, t]));
+    const { CLEO_RPC_REMOTE_OPERATIONS } = await import('../cleo-rpc.js');
+    for (const [suffix, required] of [
+      ['list', []],
+      ['hold', ['id', 'reason']],
+      ['release', ['id', 'holdId']],
+    ] as const) {
+      const op = tools.get(`cleo_session_job_${suffix}`);
+      expect(op).toBeDefined();
+      expect(op?.inputSchema.required ?? []).toEqual(required);
+      expect(CLEO_RPC_REMOTE_OPERATIONS).not.toContain(`session.job.${suffix}`);
+    }
+  });
+
+  it('publishes the complete curated stdio tool set', () => {
     const names = buildToolsList()
       .map((t) => t.name)
       .sort();
@@ -153,9 +242,21 @@ describe('R3-T4 MCP tools/list — default-deny mcpExposed generation', () => {
         ...T14879_TOOL_NAMES,
         'cleo_tasks_claim_show',
         'cleo_admin_tool_tree',
+        'cleo_memory_decision_get',
+        'cleo_nexus_impact',
+        'cleo_session_board',
+        'cleo_tools_adapter_capabilities',
+        'cleo_session_job_list',
+        'cleo_session_job_hold',
+        'cleo_session_job_release',
+        // T15642: standing lead directives.
+        'cleo_session_directive_list',
+        'cleo_session_directive_add',
+        'cleo_session_directive_replace',
+        'cleo_session_directive_retire',
       ].sort(),
     );
-    expect(names).toHaveLength(76);
+    expect(names).toHaveLength(87);
   });
 
   it('Phase 1.6d gate tools publish their real input schemas (not empty objects)', () => {
@@ -274,6 +375,146 @@ describe('R3-T4 MCP tools/call — gateway routing', () => {
     };
     return { handler, calls };
   }
+
+  it('T15722 exposes decision lookup locally and preserves the requested store', async () => {
+    const name = 'cleo_memory_decision_get';
+    const schema = buildToolsList().find((tool) => tool.name === name)?.inputSchema;
+    expect(schema?.required).toEqual(['id']);
+    expect(schema?.properties).toMatchObject({ id: { type: 'string' }, scope: { type: 'string' } });
+    const { CLEO_RPC_REMOTE_OPERATIONS } = await import('../cleo-rpc.js');
+    expect(CLEO_RPC_REMOTE_OPERATIONS).not.toContain('memory.decision.get');
+
+    const { handler, calls } = fakeHandler();
+    const inputs = [
+      { id: 'D042' },
+      { id: 'D042', scope: 'project' },
+      { id: 'D042', scope: 'global' },
+    ];
+    for (const input of inputs) {
+      expect((await callTool(handler, name, input)).isError).toBeFalsy();
+    }
+    expect(calls).toEqual(
+      inputs.map((params) =>
+        expect.objectContaining({
+          source: 'mcp',
+          gateway: 'query',
+          domain: 'memory',
+          operation: 'decision.get',
+          params,
+        }),
+      ),
+    );
+  });
+
+  it('T15575 exposes only local Nexus impact and forwards CLI options to the query', async () => {
+    const name = 'cleo_nexus_impact';
+    const tools = buildToolsList().filter((tool) => tool.name.startsWith('cleo_nexus_'));
+    expect(tools.map((tool) => tool.name)).toEqual([name]);
+    expect(tools[0]?.inputSchema.required).toEqual(['symbol']);
+    expect(tools[0]?.inputSchema.properties).toMatchObject({
+      symbol: { type: 'string' },
+      projectId: { type: 'string' },
+      why: { type: 'boolean' },
+      depth: { type: 'number' },
+      coverageDetail: { type: 'boolean' },
+      noRefresh: { type: 'boolean' },
+      allowStale: { type: 'boolean' },
+      requireFresh: { type: 'boolean' },
+    });
+    const { CLEO_RPC_REMOTE_OPERATIONS } = await import('../cleo-rpc.js');
+    expect(CLEO_RPC_REMOTE_OPERATIONS).not.toContain('nexus.impact');
+    const { handler, calls } = fakeHandler();
+    const params = {
+      symbol: 'src/work.ts::deliver',
+      projectId: 'fixture',
+      why: true,
+      depth: 2,
+      coverageDetail: true,
+      noRefresh: true,
+      allowStale: false,
+      requireFresh: true,
+    };
+    expect((await callTool(handler, name, params)).isError).toBeFalsy();
+    expect(calls).toEqual([
+      expect.objectContaining({
+        source: 'mcp',
+        gateway: 'query',
+        domain: 'nexus',
+        operation: 'impact',
+        params,
+      }),
+    ]);
+  });
+
+  it('T15480 exposes host capability reads only on local MCP and forwards compact mode', async () => {
+    const name = 'cleo_tools_adapter_capabilities';
+    const schema = buildToolsList().find((tool) => tool.name === name)?.inputSchema;
+    expect(schema?.required).toEqual(['id']);
+    expect(schema?.properties).toMatchObject({
+      id: { type: 'string' },
+      compact: { type: 'boolean' },
+    });
+    const { CLEO_RPC_REMOTE_OPERATIONS } = await import('../cleo-rpc.js');
+    expect(CLEO_RPC_REMOTE_OPERATIONS).not.toContain('tools.adapter.capabilities');
+    const { handler, calls } = fakeHandler();
+    const params = { id: 'orca', compact: true };
+    expect((await callTool(handler, name, params)).isError).toBeFalsy();
+    expect(calls).toEqual([
+      expect.objectContaining({
+        source: 'mcp',
+        gateway: 'query',
+        domain: 'tools',
+        operation: 'adapter.capabilities',
+        params,
+      }),
+    ]);
+  });
+
+  it('advertises and forwards task note selection through the same query', async () => {
+    const tool = buildToolsList().find((t) => t.name === 'cleo_tasks_show');
+    expect(tool?.inputSchema.properties).toMatchObject({
+      recentNotes: { type: 'number' },
+      beforeNote: { type: 'number' },
+    });
+    const { handler, calls } = fakeHandler();
+    const params = { taskId: 'T1', recentNotes: 3, beforeNote: 7 };
+    const result = await callTool(handler, 'cleo_tasks_show', params);
+    expect(result.isError).toBeFalsy();
+    expect(calls[0]).toMatchObject({
+      gateway: 'query',
+      domain: 'tasks',
+      operation: 'show',
+      params,
+    });
+  });
+
+  it('routes selector-free board reads and both cursors through a query (T15277)', async () => {
+    const { handler, calls } = fakeHandler();
+    const params = { cursor: 'task', gitCursor: 'git', limit: 4, prs: false, mbx: false };
+    const queries = [
+      {},
+      params,
+      { ...params, compact: true },
+      { cursor: 'task', gitPage: false },
+      { jobs: true, limit: 5, cursor: 'jobs-page' },
+      { lead: true, mbx: false, cursor: 'lead.' + 'x'.repeat(43) },
+    ];
+    for (const args of queries) {
+      const result = await callTool(handler, 'cleo_session_board', args);
+      expect(result.isError).toBeFalsy();
+    }
+    expect(calls).toEqual(
+      queries.map((params) =>
+        expect.objectContaining({
+          source: 'mcp',
+          gateway: 'query',
+          domain: 'session',
+          operation: 'board',
+          params,
+        }),
+      ),
+    );
+  });
 
   it('maps tools/call → source:mcp DispatchRequest through the handler', async () => {
     const { handler, calls } = fakeHandler();
