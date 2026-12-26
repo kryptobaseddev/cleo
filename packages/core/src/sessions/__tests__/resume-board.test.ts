@@ -2401,7 +2401,7 @@ describe('project anchors beyond recent sessions', () => {
       note('T9003', 'x'.repeat(9000));
       const row = { sessionId: 'ses_withheld', endedAt: PAST, note: 'STOP: keep the lead' };
       // Ordinary notes make way for a long hold, so size against the roots shown beside one.
-      row.note = row.note.padEnd(5900, 'x');
+      row.note = row.note.padEnd(6300, 'x');
       const accessor = await getTaskAccessor(root);
       await accessor.upsertSingleSession({
         ...session(row.sessionId, 'ended'),
