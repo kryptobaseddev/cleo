@@ -1020,6 +1020,7 @@ describe('crash-safe sessions (T14996)', () => {
     expect(fresh?.continuedFrom).toBeNull();
     expect((await getSession(CRASHED, env.tempDir))?.status).toBe('active');
 
+    vi.stubEnv('CODEX_THREAD_ID', 'cx');
     vi.stubEnv('CLEO_SESSION_ID', fresh?.sessionId ?? '');
     const adopted = await adoptSessionClaims(env.tempDir, CRASHED);
     expect(adopted.adopted).toEqual(['T001', 'T002']);
