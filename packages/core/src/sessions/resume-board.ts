@@ -1191,10 +1191,21 @@ async function readLeadBoard(
       board.incumbent.state === 'live' ? board.incumbent.liveness?.heartbeat_age_s : undefined,
     );
     if (Buffer.byteLength(JSON.stringify(linked)) <= limit) return linked;
-    // Pay for the read with generic hints. If needed, re-fit the same session holds with their cursor.
-    // Keep next and mcp in the fit. The job count replaces both on a full page.
+    // Pay for the read with hints before changing any selected root or session hold.
     const terse = { ...linked, localOrca: undefined, guidance: undefined };
     if (Buffer.byteLength(JSON.stringify(terse)) <= limit) return terse;
+    const pinned = {
+      ...terse,
+      roots: board.roots.map((row) => ({ ...row, title: undefined })),
+      withheldRead: undefined,
+      // prCheck.headsOmitted already names the gap.
+      omittedFields: undefined,
+      leadTransfer: { ...board.leadTransfer, reason: 'No takeover.' },
+    };
+    if (Buffer.byteLength(JSON.stringify(pinned)) <= limit) return pinned;
+    // The job count replaces these pointers on a full board.
+    const bare = { ...pinned, next: undefined, mcp: undefined };
+    if (!jobs && Buffer.byteLength(JSON.stringify(bare)) <= limit) return bare;
     return withSessionHolds(
       {
         ...source,

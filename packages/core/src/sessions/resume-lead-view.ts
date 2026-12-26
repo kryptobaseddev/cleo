@@ -275,7 +275,12 @@ function build(
     hidden.length,
     hidden.length > SHOW_IDS ? `${source.more.board} --limit 500` : `cleo show ${hidden.join(' ')}`,
   );
-  omit('prHeads', heads.length - kept.heads, source.headsRead ?? source.more.lead);
+  // At the STOP boundary the board can supply the revisions or their bound cursor.
+  omit(
+    'prHeads',
+    heads.length - kept.heads,
+    kept.compactReads ? source.more.lead : (source.headsRead ?? source.more.lead),
+  );
   // Each adoption or release is one audit row, and this call wrote the newest ones.
   const log = (action: string, count: number) => `cleo log --operation ${action} --limit ${count}`;
   const [adopted, released] = [recovery?.adopted ?? [], recovery?.released ?? []];
