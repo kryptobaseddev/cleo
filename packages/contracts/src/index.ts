@@ -916,6 +916,7 @@ export type {
   GoalReviewWait,
   GoalTaskWait,
   GoalTimerWait,
+  GoalUnknownWait,
   GoalWaitBase,
   GoalWaitCadence,
   GoalWaitContractVersion,

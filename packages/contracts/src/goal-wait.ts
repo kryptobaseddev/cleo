@@ -17,6 +17,8 @@
  * @task T15869
  */
 
+import type { TaskStatus } from './status-registry.js';
+
 /** Current durable external-wait contract version. */
 export type GoalWaitContractVersion = 1;
 
@@ -30,10 +32,12 @@ export interface GoalWaitCadence {
   factor: number;
 }
 
-/** Durable owner to resume when a wait reaches a terminal outcome. */
+/** Durable goal run to resume when a wait reaches a terminal outcome. */
 export interface GoalWaitHolder {
-  /** Goal identity when the wait belongs to a goal run. */
-  goalSlug?: string;
+  /** Goal identity whose run is waiting. */
+  goalSlug: string;
+  /** Exact run identity under `goalSlug`, preventing resume into an older run. */
+  runId: string;
   /** CLEO task identity associated with the wait. */
   taskId?: string;
   /** Agent session identity associated with the wait. */
@@ -44,9 +48,12 @@ export interface GoalWaitHolder {
 export interface GoalWaitBase {
   /** Contract version carried by the persisted descriptor. */
   version: GoalWaitContractVersion;
-  /** Stable identity of this wait, independent of the condition target. */
+  /** Stable wait identity; each `waitId` maps to exactly one holder. */
   waitId: string;
-  /** Monotonic fence checked on every observation and resume attempt. */
+  /**
+   * Per-holder compare-and-swap fence checked on every observation and resume.
+   * A superseding wait continues this fence instead of restarting it.
+   */
   generation: number;
   /** Holder resumed by the terminal outcome. */
   holder: GoalWaitHolder;
@@ -106,6 +113,8 @@ export interface GoalCiWait extends GoalWaitBase {
   repository: string;
   /** Workflow identity used to distinguish the required check family. */
   workflow: string;
+  /** Required CI result; red CI fails a wait for `success`. */
+  awaits: 'success' | 'completed';
   /** Exact source revision whose run this descriptor observes. */
   headSha: string;
   /** Commit that a qualifying default-branch run must contain. */
@@ -141,6 +150,8 @@ export interface GoalReviewWait extends GoalWaitBase {
   repository: string;
   /** Acceptance-criterion alias whose review verdict is awaited. */
   acceptanceCriterion: string;
+  /** Required review result; any verdict includes a refusal or changes request. */
+  awaits: 'approved' | 'any-verdict';
   /** Reviewed head revision, when the wait is bound to one. */
   headSha?: string;
 }
@@ -153,6 +164,8 @@ export interface GoalIssueWait extends GoalWaitBase {
   ref: string;
   /** Repository in `owner/name` form. */
   repository: string;
+  /** Required issue state transition. */
+  awaits: 'closed' | 'reopened';
 }
 
 /** A wait on an AgentMBX thread or message reaching its required state. */
@@ -163,6 +176,8 @@ export interface GoalMbxWait extends GoalWaitBase {
   ref: string;
   /** Kind of AgentMBX identity carried by `ref`. */
   refKind: 'thread' | 'message';
+  /** Required AgentMBX activity. */
+  awaits: 'reply' | 'ack';
 }
 
 /** A wait for a release tag to become available. */
@@ -191,6 +206,8 @@ export interface GoalCheckWait extends GoalWaitBase {
   repository: string;
   /** Provider check name, including checks such as merge-close. */
   checkName: string;
+  /** Required check result; a failed check fails a wait for `success`. */
+  awaits: 'success' | 'completed';
   /** Exact source revision whose check result is observed. */
   headSha: string;
 }
@@ -202,7 +219,7 @@ export interface GoalTaskWait extends GoalWaitBase {
   /** Stable CLEO task identity. */
   ref: string;
   /** Target statuses that resolve the wait. */
-  awaits: string[];
+  awaits: readonly TaskStatus[];
 }
 
 /** Durable condition an OpenGoal host can evaluate and CLEO can resume from. */
@@ -221,23 +238,53 @@ export type GoalExternalWait =
 /** External condition kinds supported by this contract version. */
 export type GoalExternalWaitKind = GoalExternalWait['kind'];
 
-/** Durable terminal observation recorded for a wait. */
-export interface GoalWaitOutcome {
+/** An unrecognized descriptor retained losslessly for an error outcome. */
+export interface GoalUnknownWait {
+  /** Unrecognized condition discriminant. */
+  kind: string;
+  /** Original serialized descriptor, retained without interpreting its fields. */
+  raw: string;
+}
+
+interface GoalWaitOutcomeBase {
+  /** Contract version carried by the persisted outcome. */
+  version: GoalWaitContractVersion;
   /** Stable identity of the observed wait. */
   waitId: string;
-  /** Generation observed by the evaluator. */
+  /** Per-holder generation observed by the evaluator. */
   generation: number;
-  /** Terminal result that may resume the holder. */
-  outcome: 'resolved' | 'expired' | 'cancelled' | 'superseded' | 'error';
   /** UTC epoch-millisecond instant at which the outcome was observed. */
   observedAt: number;
-  /** Replacement wait created for a superseded target identity. */
-  successorWaitId?: string;
   /** Durable evidence references supporting the outcome. */
   evidence?: readonly string[];
-  /** Terminal evaluation error when `outcome` is `error`. */
-  error?: string;
 }
+
+/** Durable terminal observation recorded for a wait. */
+export type GoalWaitOutcome = GoalWaitOutcomeBase &
+  (
+    | {
+        /** Condition resolved, expired, or was cancelled as defined by its kind. */
+        outcome: 'resolved' | 'expired' | 'cancelled';
+      }
+    | {
+        /** Target identity changed and evaluation continues at a successor wait. */
+        outcome: 'superseded';
+        /** Replacement wait that continues the holder's generation fence. */
+        successorWaitId: string;
+      }
+    | {
+        /** Condition completed unsuccessfully, such as red CI awaiting success. */
+        outcome: 'failed';
+        /** Durable evidence references proving the unsuccessful result. */
+        evidence: readonly string[];
+      }
+    | {
+        /** Evaluation failed or the descriptor kind was unrecognized. */
+        outcome: 'error';
+        /** Terminal evaluation error. */
+        error: string;
+      }
+  );
 
 /**
  * Fenced request to resume a holder from a resolved durable wait.
@@ -246,16 +293,18 @@ export interface GoalWaitOutcome {
  * and every competing or replayed attempt is refused.
  */
 export interface GoalWaitResumeRequest {
+  /** Contract version carried by the resume request. */
+  version: GoalWaitContractVersion;
   /** Stable identity of the wait being resumed. */
   waitId: string;
-  /** Expected generation for the compare-and-swap resume attempt. */
+  /** Expected per-holder generation for the compare-and-swap resume attempt. */
   generation: number;
 }
 
-/** Refusal returned when a fenced resume attempt loses the compare-and-swap. */
+/** Refusal returned when a fenced resume attempt is invalid or loses the race. */
 export interface GoalWaitResumeRefusal {
   /** Machine-readable resume refusal code. */
-  code: 'E_WAIT_STALE_GENERATION' | 'E_WAIT_ALREADY_RESUMED';
+  code: 'E_WAIT_STALE_GENERATION' | 'E_WAIT_ALREADY_RESUMED' | 'E_WAIT_NOT_TERMINAL';
   /** Current persisted generation after the winning resume attempt. */
   currentGeneration: number;
 }
