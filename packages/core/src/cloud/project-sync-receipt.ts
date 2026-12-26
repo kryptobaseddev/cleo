@@ -14,13 +14,13 @@ function receipt(apiUrl: string, dbPath: string, stream: string, replica: string
   return join(getCleoHome(), 'cache', 'project-sync', hash('sha256', key));
 }
 
-/** Record a complete project round trip. Idle, partial and failed runs cannot refresh it. */
+/** Record only complete project round trips, including idle checks that reached the head. */
 export async function recordProjectSync(
   result: CloudSyncStreamResult,
   apiUrl: string,
   dbPath: string,
   replica: string,
-) {
+): Promise<void> {
   if (
     result.scope !== 'project' ||
     !result.streamId ||
@@ -29,17 +29,19 @@ export async function recordProjectSync(
     result.held ||
     result.conflicts ||
     result.head === null ||
-    result.after !== result.head ||
-    !(result.sent || result.received)
+    result.after !== result.head
   )
     return;
   const { writeFileAtomic } = await import('../tools/fs.js');
+  // Keep the legacy transfer stamp intact even when an idle check finishes concurrently.
+  const file = receipt(apiUrl, dbPath, result.streamId, replica);
   await writeFileAtomic({
-    path: receipt(apiUrl, dbPath, result.streamId, replica),
+    path: result.sent || result.received ? file : `${file}.idle`,
     content: new Date().toISOString(),
   });
 }
 
+/** Local sync evidence for a bounded lead view. A sync cannot prove a restore. */
 export interface ProjectSyncHint {
   text: string;
   /** Stable state and receipt time when the displayed age is relative. */
@@ -48,7 +50,7 @@ export interface ProjectSyncHint {
   ageReserve?: number;
 }
 
-/** Read local settings and the last completed transfer without connecting or changing the store. */
+/** Read local sync and transfer evidence without connecting or changing the store. */
 export async function projectSyncHint(root: string, db: DatabaseSync): Promise<ProjectSyncHint> {
   // Match the origin without loading sign-in, network or sync operations at startup.
   const path = nexusLinkPath(root);
@@ -68,15 +70,27 @@ export async function projectSyncHint(root: string, db: DatabaseSync): Promise<P
   );
   const dbPath = join(dirname(path), 'cleo.db');
   const file = receipt(api, dbPath, link.streamId || projectStream(link.remoteProjectId), replica);
-  const at = await readFile(file, 'utf8').catch(() => '');
-  const elapsed = Date.now() - Date.parse(at);
-  const known = at.length === 24 && elapsed >= 0 && new Date(at).toISOString() === at;
-  const minutes = String(Math.floor(elapsed / 60000));
-  const age = known ? `${minutes}m ago` : 'unknown';
+  const [transfer, idle] = await Promise.all(
+    [file, `${file}.idle`].map((path) => readFile(path, 'utf8').catch(() => '')),
+  );
+  const now = Date.now();
+  const age = (stamp = '') => {
+    const elapsed = now - Date.parse(stamp);
+    if (stamp.length !== 24 || !(elapsed >= 0) || new Date(stamp).toISOString() !== stamp)
+      return { at: '', text: 'unknown', reserve: 0 };
+    const minutes = String(Math.floor(elapsed / 60000));
+    // A JavaScript date span has at most 12 decimal digits of minutes.
+    return { at: stamp, text: `${minutes}m ago`, reserve: 12 - minutes.length };
+  };
+  const moved = age(transfer);
+  const checked = age(idle);
+  const synced = checked.at > moved.at ? checked : moved;
   const state = off ? 'Sync disabled' : 'Restore unverified';
   return {
-    text: `${state}. Last transfer ${age}. Check cleo cloud status.`,
-    // A JavaScript date span has at most 12 decimal digits of minutes.
-    ...(known && { key: `${state}:${at}`, ageReserve: 12 - minutes.length }),
+    text: `${state}. Last sync ${synced.text}. Last transfer ${moved.text}. Check cleo cloud status.`,
+    ...(synced.at && {
+      key: `${state}:${synced.at}:${moved.at}`,
+      ageReserve: synced.reserve + moved.reserve,
+    }),
   };
 }
