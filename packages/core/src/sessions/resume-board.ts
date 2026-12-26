@@ -3032,12 +3032,40 @@ async function leadResumeView(
   });
 }
 
-function withProjectSync(view: ResumeLeadView, hint: ProjectSyncHint): ResumeLeadView {
+function finishLeadView(
+  view: ResumeLeadView,
+  { cloud, pages }: Awaited<ReturnType<typeof readLeadWithWait>>,
+): ResumeLeadView {
   const { budget, ...body } = view;
-  const expanded = { ...body, cloud: hint.text };
-  const bytes = Buffer.byteLength(JSON.stringify(expanded));
-  if (bytes + 48 + (hint.ageReserve ?? 0) > budget.limitBytes) return view;
-  return { ...expanded, budget: { ...budget, bytes } };
+  const limit = budget.limitBytes - 48 - (cloud.ageReserve ?? 0);
+  let fitted = fitLeadAddition(body, limit, { ...body, cloud: cloud.text });
+
+  // Finish only the latest pinned warning, after workers, PR heads and sync have taken their space.
+  for (const item of body.omitted ?? []) {
+    if (item.section !== 'holds' || item.count !== 1 || !item.warning?.endsWith('…')) continue;
+    for (const [id, page] of pages) {
+      if (!page || page.beforeNote !== page.total) continue;
+      const selector = readNote(id, page.beforeNote);
+      if (
+        item.read !== selector &&
+        item.read !== selector.replace(/ --field \/data\/task\/notePage$/, '')
+      )
+        continue;
+      const { text } = splitNote(page.note, () => null);
+      const line = text
+        .split(/[\r\n\u2028\u2029]/)
+        .find(isSessionHold)
+        ?.trim();
+      if (!line || line.length > limit || !line.startsWith(item.warning.slice(0, -1))) break;
+      const omitted = fitted.omitted?.map((row) =>
+        row === item ? { ...row, warning: line } : row,
+      );
+      fitted = fitLeadAddition(fitted, Math.min(limit, 8192 - 48), { ...fitted, omitted });
+      break;
+    }
+  }
+  const bytes = Buffer.byteLength(JSON.stringify(fitted));
+  return { ...fitted, budget: { ...budget, bytes } };
 }
 
 /**
@@ -3098,7 +3126,7 @@ export async function computeLeadContinuity(
   const read = await readLeadWithWait(projectRoot, false, prs, false, false, seat.waitSeat);
   const view = await leadResumeView(projectRoot, read, prs, incumbent, notice, recovery);
   if (!view) return view;
-  if (!read.governed && !read.reviewChildTasks) return withProjectSync(view, read.cloud);
+  if (!read.governed && !read.reviewChildTasks) return finishLeadView(view, read);
   // Only spend spare bytes on worker counts and child IDs after fitting the original evidence.
   const { budget, ...base } = view;
   let expanded = {
@@ -3138,12 +3166,12 @@ export async function computeLeadContinuity(
       cursor: null,
       budget: { ...budget, bytes: Buffer.byteLength(JSON.stringify({ ...base, cursor: null })) },
     };
-  return withProjectSync(
+  return finishLeadView(
     {
       ...expanded,
       budget: { bytes, limitBytes: bytes + 48 > budget.limitBytes ? 8192 : budget.limitBytes },
     },
-    read.cloud,
+    read,
   );
 }
 
