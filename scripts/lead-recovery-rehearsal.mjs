@@ -795,8 +795,15 @@ async function readQuestions(env, briefing, board) {
   }));
 }
 
+/** The briefing's resume section by the read it names, and that read's own full form when cut. */
+async function resumeSection(env, command) {
+  let section = await follow(env, command);
+  if (section?.truncated) section = await follow(env, section.full);
+  return section && !section.truncated ? JSON.parse(section.content) : undefined;
+}
+
 // No writer identity, known task IDs or answer key enter the recovery read.
-async function recover(reader) {
+async function recover(reader, { compare = false } = {}) {
   // Every command run with this environment is counted, whichever helper runs it.
   const commands = [];
   const env = { ...reader, [METER]: commands };
@@ -807,13 +814,26 @@ async function recover(reader) {
   const board = first.data;
   // One bounded diagnostic page per changed root, even after multiple wrap-ups.
   const previous = [];
-  // Over its byte cap the briefing keeps only ids and names the read that has the rest.
+  // Over its byte cap the briefing keeps only ids and names the reads that have the rest.
   let briefing = intro.data;
+  let anchors = briefing.resume.projectAnchors;
+  let anchorsRead = 'briefing';
   const cap = briefing._capped;
+  const counted = commands.length;
   if (cap?.trimmed.some((path) => /^\/(openQuestions|resume\/projectAnchors|$)/.test(path))) {
-    const full = await invoke(env, cap.fullView.split(' ').slice(1));
-    briefing = full.data;
+    const section = await resumeSection(env, briefing._withheldFetch?.resume);
+    if (section && board.pendingQuestions?.read) {
+      anchors = section.projectAnchors;
+      anchorsRead = 'resume section';
+    } else {
+      briefing = (await invoke(env, cap.fullView.split(' ').slice(1))).data;
+      anchors = briefing.resume.projectAnchors;
+      anchorsRead = 'full view';
+    }
   }
+  if (!Array.isArray(anchors?.roots) || !anchors.roots.every((root) => root.task))
+    throw Error('Missing root tasks in the ' + anchorsRead);
+  const anchorsCost = totalCost(commands.slice(counted));
   for (const root of board.roots) {
     if (
       !Number.isSafeInteger(root.total) ||
@@ -841,9 +861,12 @@ async function recover(reader) {
   const questions = await readQuestions(env, briefing, board);
   const opening = totalCost(commands.slice(0, 2));
   const extra = totalCost(commands.slice(2));
+  const total = totalCost(commands);
+  // For comparison only, so with the uncounted environment.
+  const fullView = compare && cap && (await invoke(reader, cap.fullView.split(' ').slice(1)));
   return {
     board,
-    anchors: briefing.resume.projectAnchors,
+    anchors,
     questions,
     previous,
     cost: {
@@ -854,6 +877,12 @@ async function recover(reader) {
       extraBytes: extra.bytes,
       extraMs: extra.ms,
       extraTokens: extra.tokens,
+      // On a large project this read is most of the total.
+      anchorsRead,
+      anchorsTokens: anchorsCost.tokens,
+      fullViewTokens: fullView ? fullView.responseTokens() : 0,
+      totalTokens: total.tokens,
+      totalMs: total.ms,
     },
   };
 }
@@ -1002,7 +1031,7 @@ async function recoveryLane(root, mode) {
     const writer = agent('writer', fixtureLeadSession);
     const key = await writeScenario(owned, writer, mode, id);
     const reader = agent('reader');
-    const first = await recover(reader);
+    const first = await recover(reader, { compare: true });
     const session = (await invoke(agent('audit'), ['session', 'status', '--session', key.writer]))
       .data.session;
     const stored = session?.session ?? session;
@@ -1037,7 +1066,7 @@ async function recoveryLane(root, mode) {
     });
     const churn = await exerciseChurn(owned, base, project, id, key);
     services(project, id, currentHead, movedSibling);
-    const later = await recover(agent('after'));
+    const later = await recover(agent('after'), { compare: true });
     const changed = scoreFacts(key, later, mode, 'primary');
     changed.wrapUp =
       later.previous.some((note) => note.endsWith(watcherNote(rounds - 1, writesPerRound - 2))) &&
@@ -1077,6 +1106,7 @@ async function recoveryLane(root, mode) {
       unscannedSessions: later.board.unscannedSessions ?? 0,
       ...later.cost,
       resumeBytes: resumed.bytes,
+      resumeMs: resumed.ms,
       resumeTokens: resumed.responseTokens(),
       churn,
       listing: later.board.prCheck?.state,
@@ -2161,9 +2191,16 @@ export function describeResults(results) {
       });
     for (const { read, missing: names } of row.churn?.failures ?? [])
       missing.push(`read ${read} (${names.join(', ')})`);
+    // The later `cleo resume` is a command of its own, so it is added here.
+    const cost = row.totalTokens
+      ? `. Recovery read ${row.totalTokens + (row.resumeTokens ?? 0)} tokens in ` +
+        `${row.totalMs + (row.resumeMs ?? 0)} ms: first load ${row.firstTokens}, ` +
+        `${row.anchorsRead} ${row.anchorsTokens}, later resume ${row.resumeTokens ?? 0}. ` +
+        `The full view, not counted, is ${row.fullViewTokens}`
+      : '';
     return missing.length
-      ? `RED   ${row.mode}: ${missing.join(', ')}`
-      : `GREEN ${row.mode}: ${Object.keys(row.checks).length} checks`;
+      ? `RED   ${row.mode}: ${missing.join(', ')}${cost}`
+      : `GREEN ${row.mode}: ${Object.keys(row.checks).length} checks${cost}`;
   });
 }
 

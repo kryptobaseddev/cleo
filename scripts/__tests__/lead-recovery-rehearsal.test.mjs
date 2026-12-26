@@ -388,6 +388,14 @@ it('names each miss, an unnoticed control and a scenario that could not finish',
     'RED   control:stale-job: registeredJob did not go red',
     'RED   dense: update 6 E_VALIDATION',
   ]);
+  const cost = {
+    ...{ totalTokens: 90, totalMs: 7, firstTokens: 20, fullViewTokens: 200 },
+    ...{ anchorsRead: 'resume section', anchorsTokens: 60, resumeTokens: 30, resumeMs: 2 },
+  };
+  expect(describeResults([{ mode: 'crash-drift', checks: { stop: true }, ...cost }])).toEqual([
+    'GREEN crash-drift: 1 checks. Recovery read 120 tokens in 9 ms: first load 20, ' +
+      'resume section 60, later resume 30. The full view, not counted, is 200',
+  ]);
 });
 
 it('accepts only a live registered job and the whole question with its options', () => {
