@@ -904,7 +904,7 @@ pub fn has_bound_active_session_candidate_with_ancestor<FAncestor>(
     detect_ancestor: &FAncestor,
 ) -> bool
 where
-    FAncestor: Fn() -> AncestorKind,
+    FAncestor: Fn(bool) -> AncestorKind,
 {
     let has_active = conn
         .query_row(

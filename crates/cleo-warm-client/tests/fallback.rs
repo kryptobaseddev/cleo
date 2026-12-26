@@ -609,7 +609,7 @@ fn seed_valid_native_project(project: &Path) {
         CREATE TABLE main.docs_attachment_refs (attachment_id TEXT NOT NULL, owner_type TEXT NOT NULL, owner_id TEXT NOT NULL);
         CREATE TABLE main.tasks_lifecycle_pipelines (id TEXT PRIMARY KEY, task_id TEXT NOT NULL, current_stage_id TEXT);
         CREATE TABLE main.tasks_lifecycle_stages (id TEXT PRIMARY KEY, pipeline_id TEXT NOT NULL, stage_name TEXT NOT NULL, status TEXT NOT NULL);
-        CREATE TABLE main.tasks_sessions (id TEXT PRIMARY KEY, status TEXT NOT NULL, grade_mode INTEGER, agent_handle TEXT, agent_identifier TEXT);
+        CREATE TABLE main.tasks_sessions (id TEXT PRIMARY KEY, status TEXT NOT NULL, grade_mode INTEGER, agent_handle TEXT, agent_identifier TEXT, started_at TEXT, last_activity TEXT);
         CREATE TABLE main.session_terminal_bindings (binding_key TEXT PRIMARY KEY, key_source TEXT NOT NULL, key_kind TEXT NOT NULL, session_id TEXT NOT NULL, bound_by_provider INTEGER NOT NULL DEFAULT 0);
         INSERT INTO main.tasks_tasks (id, title, description, status, priority, type, role, scope, created_at, position_version)
         VALUES ('T1', 'Native fixture', 'Body', 'pending', 'medium', 'task', 'work', 'feature', '2026-12-21T00:00:00.000Z', 0);",
@@ -1415,4 +1415,87 @@ fn native_stop_falls_back_on_unpaired_surrogates_and_unparseable_stdin_or_transc
     let out_empty = f.run_stop(&["hook", "stop"], &plain, "", &[]);
     assert_eq!(out_empty.status.code(), Some(0));
     assert!(out_empty.stdout.is_empty());
+}
+
+/// Which session a Stop belongs to is Node's decision (T15876): native names none
+/// in the refresh it starts, writes nothing, and starts none for a caller whose
+/// conversation holds no session.
+#[test]
+fn native_stop_never_acts_on_a_session_the_caller_does_not_own() {
+    let f = StopFixture::new();
+    let project = f.real_home.join("owned-project");
+    std::fs::create_dir_all(&project).unwrap();
+    seed_valid_native_project(&project);
+    let db_path = project.join(".cleo/cleo.db");
+    let conn = rusqlite::Connection::open(&db_path).unwrap();
+    conn.execute_batch(
+        "INSERT INTO main.tasks_sessions (id, status, agent_handle, started_at, last_activity) VALUES ('ses_owned', 'active', 'lead', '2026-12-26T00:00:00.000Z', '2026-12-26T00:00:00.000Z');
+         INSERT INTO main.session_terminal_bindings VALUES
+           ('env:CLAUDE_CODE_SESSION_ID=owner', 'CLAUDE_CODE_SESSION_ID', 'provider', 'ses_owned', 1),
+           ('env:CLAUDE_CODE_SESSION_ID=owner|agent:lead', 'CLAUDE_CODE_SESSION_ID', 'agent', 'ses_owned', 1);",
+    )
+    .unwrap();
+    drop(conn);
+    let before = std::fs::read(&db_path).unwrap();
+    let started = f.root.join("started.log");
+    std::fs::write(
+        f.root.join("bin/node"),
+        format!(
+            "#!/bin/sh\nshift\nprintf '%s env=%s\\n' \"$*\" \"$CLEO_SESSION_ID\" >> '{}'\n",
+            started.display()
+        ),
+    )
+    .unwrap();
+    let payload = serde_json::json!({ "cwd": project, "last_assistant_message": "Done." });
+    let stop = |env: &[(&str, &str)]| {
+        let _ = std::fs::remove_file(&started);
+        let mut child = Command::new(env!("CARGO_BIN_EXE_cleo-warm"))
+            .args(["hook", "stop", "--provider", "claude-code"])
+            .current_dir(&project)
+            .env_clear()
+            .env("HOME", &f.real_home)
+            .env("CLEO_HOME", f.real_home.join("cleo-home"))
+            .env("CLEO_WARM_DIRECT", f.root.join("pkg-bin"))
+            .env(
+                "PATH",
+                format!("{}:/usr/bin:/bin", f.root.join("bin").display()),
+            )
+            .envs(env.iter().copied())
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(payload.to_string().as_bytes())
+            .unwrap();
+        let out = child.wait_with_output().unwrap();
+        assert_eq!(out.status.code(), Some(0), "{env:?}");
+        assert!(out.stdout.is_empty(), "{env:?}");
+        assert_eq!(std::fs::read(&db_path).unwrap(), before, "{env:?}");
+        // The refresh is detached: give one that was started time to report itself.
+        for _ in 0..40 {
+            if started.exists() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+        std::fs::read_to_string(&started).unwrap_or_default()
+    };
+    let refresh = "hook stop --provider claude-code --refresh-lead-checkpoint env=";
+
+    // The owner, and callers whose claim to the session native cannot prove: Node decides.
+    let owner = ("CLAUDE_CODE_SESSION_ID", "owner");
+    assert_eq!(stop(&[owner]), format!("{refresh}\n"));
+    for env in [
+        vec![("CLAUDE_CODE_SESSION_ID", "other")],
+        vec![owner, ("CLEO_AGENT_ID", "worker")],
+    ] {
+        let pinned = [env.as_slice(), &[("CLEO_SESSION_ID", "ses_owned")]].concat();
+        assert_eq!(stop(&pinned), format!("{refresh}ses_owned\n"), "{pinned:?}");
+        // Without the id, neither holds a session: nothing is started.
+        assert_eq!(stop(&env), "", "{env:?}");
+    }
 }
