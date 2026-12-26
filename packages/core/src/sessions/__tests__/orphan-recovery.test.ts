@@ -1026,6 +1026,10 @@ describe('crash-safe sessions (T14996)', () => {
 
     vi.stubEnv('CODEX_THREAD_ID', 'cx');
     vi.stubEnv('CLEO_SESSION_ID', fresh?.sessionId ?? '');
+    // Its work may outlive the harness, so adoption waits for the grace window (T15912).
+    await expect(adoptSessionClaims(env.tempDir, CRASHED)).rejects.toThrow('was active');
+    expect((await getSession(CRASHED, env.tempDir))?.status).toBe('active');
+    await env.accessor.upsertSingleSession(session(CRASHED, Date.now() - 6 * MINUTE));
     const adopted = await adoptSessionClaims(env.tempDir, CRASHED);
     expect(adopted.adopted).toEqual(['T001', 'T002']);
     expect((await getSession(CRASHED, env.tempDir))?.status).toBe('ended');
@@ -1125,7 +1129,7 @@ describe('crash-safe sessions (T14996)', () => {
     // Sections excluded from the equality, each asserted on its own below:
     // - generatedAt and the end/close stamps: wall clock of two separate runs;
     // - recovery: only the crash path has something to recover (the close it did);
-    // - orphans: only a crash leaves claims to adopt (a clean end gave them up);
+    // - orphans and summary.crashedSessions: only a crash leaves claims to adopt (a clean end gave them up);
     // - continuity[].continuation, its PR label and projectHandoff: a clean end with no note
     //   records none; a crash derives one (AC2), so the crash board holds MORE.
     // - anchor source identity: each fixture's actual identity is checked above.
@@ -1149,6 +1153,7 @@ describe('crash-safe sessions (T14996)', () => {
           ),
           summary: {
             ...board.summary,
+            crashedSessions: undefined,
             projectAnchors: {
               ...board.summary.projectAnchors,
               projectRoot: '<fixture-root>',
@@ -1162,6 +1167,11 @@ describe('crash-safe sessions (T14996)', () => {
 
     expect(clean.recovery?.closed).toEqual([]);
     expect(clean.orphans).toEqual([]);
+    expect(clean.summary.crashedSessions).toBeUndefined();
+    expect(crashed.summary.crashedSessions).toMatchObject({
+      count: 1,
+      sessions: [{ sessionId: HOLDER, tasks: ['T001', 'T002'] }],
+    });
     expect(crashed.recovery?.closed.map((o) => [o.sessionId, o.reason, o.claims])).toEqual([
       [HOLDER, 'harness-gone', ['T001', 'T002']],
     ]);
@@ -1221,6 +1231,82 @@ describe('crash-safe sessions (T14996)', () => {
     expect(failed.map((f) => [f.sessionId, f.claims])).toEqual([[CRASHED, ['T001', 'T002']]]);
     expect((await getSession(CRASHED, env.tempDir))?.status).toBe('active');
     expect((await env.accessor.loadSingleTask('T002'))?.claim?.sessionId).toBe(CRASHED);
+  });
+
+  it('T15876: a fresh unbound agent adopts only the crashed session it names', async () => {
+    await crash(env, now - 10 * MINUTE);
+    const other = 'ses_20261216100000_crash2';
+    await env.accessor.upsertSingleSession(session(other, now - 10 * MINUTE));
+    await bindTerminalToSession(
+      other,
+      env.tempDir,
+      harnessKeys('codex', 'CODEX_THREAD_ID', 'other', 900021, '/w/T2'),
+    );
+    await env.accessor.claimTask('T003', { sessionId: other, agentId: null, mode: 'acquire' });
+
+    vi.stubEnv('TERM_SESSION_ID', 'w0t0p0:t15876-fresh');
+    expect((await adoptSessionClaims(env.tempDir, CRASHED)).adopted).toEqual(['T001', 'T002']);
+    const holder = (await env.accessor.loadSingleTask('T001'))?.claim?.sessionId ?? '';
+    expect((await getSession(holder, env.tempDir))?.notes).toContain(IMPLICIT_SESSION_NOTE);
+    expect((await env.accessor.loadSingleTask('T002'))?.claim?.sessionId).toBe(holder);
+    expect((await env.accessor.loadSingleTask('T003'))?.claim?.sessionId).toBe(other);
+    expect(await getSession(other, env.tempDir)).toMatchObject({ status: 'active' });
+  });
+
+  it.each([
+    'implicit start',
+    'explicit adoption',
+  ] as const)('T15876: an implicit start and an adoption race for one orphan; %s runs first', async (first) => {
+    await crash(env, now - 10 * MINUTE);
+    const keys = harnessKeys('claude', 'CLAUDE_CODE_SESSION_ID', 'old', 900022, '/w/T1');
+    await closeOrphanedSessions(env.tempDir, { now, isHarnessLive: DEAD, keys });
+    const rival = 'ses_20261216100500_rival1';
+    await env.accessor.upsertSingleSession(session(rival, now));
+    const start = () => startImplicitSession(env.tempDir, { now, isHarnessLive: DEAD, keys });
+    const adopt = () =>
+      adoptOrphanClaims(env.tempDir, CRASHED, { sessionId: rival, agentId: null }).catch(
+        (err: Error) => err,
+      );
+    const runs = first === 'implicit start' ? ([start(), adopt()] as const) : null;
+    const [adopted, started] = runs
+      ? [await runs[1], await runs[0]]
+      : await Promise.all([adopt(), start()]);
+    const startWon = started?.continuedFrom === CRASHED;
+    const winner = startWon ? started.sessionId : rival;
+    expect(adopted instanceof Error).toBe(startWon);
+    expect(started?.adopted).toEqual(startWon ? ['T001', 'T002'] : []);
+    for (const id of ['T001', 'T002'])
+      expect((await env.accessor.loadSingleTask(id))?.claim?.sessionId).toBe(winner);
+    const successor = startWon ? winner : null;
+    expect((await getSession(CRASHED, env.tempDir))?.nextSessionId ?? null).toBe(successor);
+    expect(
+      (await getSession(started?.sessionId ?? '', env.tempDir))?.previousSessionId ?? null,
+    ).toBe(startWon ? CRASHED : null);
+  });
+
+  it.each([
+    ['adopted', `notes_json = '["[orphan-adopted-by:ses_rival]"]'`],
+    ['given a successor', `next_session_id = 'ses_20261216100500_rival2'`],
+  ])('T15876: an implicit start takes nothing from an orphan %s after it chose it', async (_label, change) => {
+    await crash(env, now - 10 * MINUTE);
+    const keys = harnessKeys('claude', 'CLAUDE_CODE_SESSION_ID', 'old', 900023, '/w/T1');
+    await closeOrphanedSessions(env.tempDir, { now, isHarnessLive: DEAD, keys });
+    await env.accessor.upsertSingleSession(session('ses_20261216100500_rival2', now));
+    const db = await getDb(env.tempDir);
+    const table = `main."${getTableName(sessions)}"`;
+    // The rival commits between the choice of the orphan and its adoption.
+    db.run(
+      sql.raw(
+        `CREATE TEMP TRIGGER rival_first AFTER INSERT ON ${table} BEGIN UPDATE "${getTableName(sessions)}" SET ${change} WHERE id = '${CRASHED}'; END`,
+      ),
+    );
+    const started = await startImplicitSession(env.tempDir, { now, isHarnessLive: DEAD, keys });
+    expect(started).toMatchObject({ continuedFrom: null, adopted: [], notice: '' });
+    const own = await getSession(started?.sessionId ?? '', env.tempDir);
+    expect(own?.status).toBe('active');
+    expect(own?.previousSessionId ?? null).toBeNull();
+    expect((await env.accessor.loadSingleTask('T001'))?.claim).toBeUndefined();
+    expect((await env.accessor.loadSingleTask('T002'))?.claim).toBeUndefined();
   });
 
   it('re-review AC4: two concurrent starts never both take a free worktree', async () => {

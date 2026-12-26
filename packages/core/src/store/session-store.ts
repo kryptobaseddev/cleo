@@ -512,8 +512,8 @@ export async function insertHandoffEntry(
   const scope = captureProjectScope(cwd ?? getProjectRoot(), worktreeScope.getStore());
   return inSessionTurn(scope, async () => {
     const db = await getDb(scope.worktreeRoot);
-    // The DDL has no UNIQUE on session_id (T13777): this check is the guard,
-    // under the write lock: a deferred read cannot upgrade past another process's write.
+    // The DDL has no UNIQUE on session_id (T13777): this check is the guard. It takes the
+    // write lock first, so a second process sees the first one's row, not a busy error (T15912).
     db.transaction(
       (tx) => {
         const existing = tx
