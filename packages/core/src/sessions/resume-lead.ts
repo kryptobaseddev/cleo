@@ -420,7 +420,7 @@ export async function linkedCheckpointNote(
     const stale = rows.find((row) => heads.get(row.number) !== row.head);
     if (stale)
       return refuse?.(
-        `The linked revision for PR #${stale.number} is no longer open.`,
+        `PR #${stale.number} moved or closed.`,
         `Run cleo review refresh --task ${root}.` +
           (source.declaredQueue
             ? ` Reconcile openPRs on ${root} with the live heads and refreshed receipts.`

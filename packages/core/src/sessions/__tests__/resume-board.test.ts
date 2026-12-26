@@ -2905,7 +2905,7 @@ describe('project anchors beyond recent sessions', () => {
           await link();
           declare('');
           await expect(save()).rejects.toMatchObject({
-            message: expect.stringContaining('#431'),
+            message: expect.stringContaining('PR #431 moved or closed.'),
             fix: expect.stringContaining('cleo review refresh --task T9002'),
           });
           expect(gh).toHaveBeenCalledTimes(1);
@@ -3973,7 +3973,7 @@ describe('project anchors beyond recent sessions', () => {
             expect(view?.statusReason).toContain('cleo update T9001 --checkpoint-pr 430');
           }
           gh.mockResolvedValueOnce(listing('f'.repeat(40)));
-          await expect(save()).rejects.toThrow('no longer open');
+          await expect(save()).rejects.toThrow('PR #430 moved or closed.');
           gh.mockResolvedValueOnce(listing(head));
           await save();
           gh.mockResolvedValueOnce(listing(head).replace('"repo"', '"another-repo"'));
