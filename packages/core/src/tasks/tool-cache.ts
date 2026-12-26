@@ -67,7 +67,7 @@ import { join, matchesGlob, resolve } from 'node:path';
 
 import type { HeavyToolResourcePlan } from '@cleocode/contracts';
 import { ExitCode } from '@cleocode/contracts/exit-codes.js';
-import { boundedExecOptions, cachedGitRead } from '@cleocode/paths';
+import { boundedExecOptions, cachedGitRead, clearQueryCache } from '@cleocode/paths';
 import { CleoError } from '../errors.js';
 import { discoveryEnv } from '../git/work-tree.js';
 import { allocateScratch, releaseScratch } from '../paths.js';
@@ -1227,7 +1227,13 @@ function spawnCmd(
   spawnTimeoutMs?: number,
   envOverlay?: Readonly<Record<string, string>>,
   baseEnv: NodeJS.ProcessEnv = process.env,
+  preserveQueryCache = false,
 ): Promise<CommandResult> {
+  // T15851: an external tool run may mutate the working tree or git state;
+  // clear any active per-command query cache before spawning and after exit.
+  // Strictly read-only repo probes (captureHead, captureTreeHash) pass
+  // `preserveQueryCache = true` so `done --plan` keeps its read snapshot.
+  if (!preserveQueryCache) clearQueryCache();
   return new Promise((resolve) => {
     const stdoutBuf = new TailBuffer(STREAM_TAIL_CAP_BYTES);
     const stderrBuf = new TailBuffer(STREAM_TAIL_CAP_BYTES);
@@ -1278,6 +1284,7 @@ function spawnCmd(
       clearTimers();
       untrackGroup();
       syncTerminationCleanup();
+      if (!preserveQueryCache) clearQueryCache();
       // T13122: npm's per-run `Unknown env config` warnings (the overlay's
       // pnpm spellings) never reach the failure tail CLEO quotes.
       const stderr = withoutNpmEnvConfigWarnings(stderrBuf.toString());
@@ -1344,6 +1351,7 @@ export async function captureHead(projectRoot: string): Promise<string | null> {
     undefined,
     undefined,
     discoveryEnv(),
+    true,
   );
   if (r.exitCode !== 0) return null;
   return r.stdout.trim() || null;
@@ -1678,6 +1686,7 @@ export async function captureTree(
     undefined,
     undefined,
     base,
+    true,
   );
   if (gitDir.exitCode !== 0) return none();
   const realIndex = join(gitDir.stdout.trim(), 'index');
@@ -1696,9 +1705,17 @@ export async function captureTree(
     } else {
       // No index yet: seed from HEAD. An unborn HEAD leaves the index empty,
       // which is correct — nothing is tracked.
-      await spawnCmd('git', ['read-tree', 'HEAD'], root, undefined, env, base);
+      await spawnCmd('git', ['read-tree', 'HEAD'], root, undefined, env, base, true);
     }
-    const tracked = await spawnCmd('git', ['add', '-u', '--', '.'], root, undefined, env, base);
+    const tracked = await spawnCmd(
+      'git',
+      ['add', '-u', '--', '.'],
+      root,
+      undefined,
+      env,
+      base,
+      true,
+    );
     if (tracked.exitCode !== 0) return none();
     // T13554: declared runtime files keep their HEAD content.
     runtime = resolveRuntimePaths(root, protectedInputs);
@@ -1710,6 +1727,7 @@ export async function captureTree(
         undefined,
         undefined,
         base,
+        true,
       );
       runtimeExcluded =
         dirty.exitCode === 0 ? dirty.stdout.split('\0').filter((p) => p !== '') : [];
@@ -1720,6 +1738,7 @@ export async function captureTree(
         undefined,
         env,
         base,
+        true,
       );
       if (reset.exitCode !== 0) return none(runtime.refusal);
     }
@@ -1756,7 +1775,7 @@ export async function captureTree(
       );
     }
 
-    const tree = await spawnCmd('git', ['write-tree'], root, undefined, env, base);
+    const tree = await spawnCmd('git', ['write-tree'], root, undefined, env, base, true);
     if (tree.exitCode !== 0) return none(runtime.refusal);
     return {
       tree: tree.stdout.trim() || null,

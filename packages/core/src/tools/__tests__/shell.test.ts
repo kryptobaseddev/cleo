@@ -10,7 +10,8 @@
  */
 
 import type { ExecuteShellInput, ExecuteShellResult } from '@cleocode/contracts/tools/atomic';
-import { describe, expect, it } from 'vitest';
+import * as paths from '@cleocode/paths';
+import { describe, expect, it, vi } from 'vitest';
 import { executeShell, runGit, type ShellExecutor } from '../shell.js';
 
 /** Records the input it was called with and returns a canned result. */
@@ -54,6 +55,20 @@ describe('runGit (injected executor)', () => {
       cwd: '/repo',
       timeoutMs: 5000,
     });
+  });
+
+  it('T15851: clears the per-command query cache on git write invocations, not reads', async () => {
+    const spy = vi.spyOn(paths, 'clearQueryCache');
+    try {
+      const { exec } = spyExecutor({ stdout: '', stderr: '', code: 0 });
+      await runGit({ args: ['rev-parse', 'HEAD'], cwd: '/repo' }, exec);
+      expect(spy).not.toHaveBeenCalled();
+
+      await runGit({ args: ['update-ref', 'refs/heads/main', 'HEAD'], cwd: '/repo' }, exec);
+      expect(spy).toHaveBeenCalled();
+    } finally {
+      spy.mockRestore();
+    }
   });
 });
 

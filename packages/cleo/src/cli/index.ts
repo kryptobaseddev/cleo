@@ -152,6 +152,26 @@ alias('pipeline', 'phaseCommand');
 const PLAN_OPT_OUT = new Set(['--', '--no-plan']);
 
 /**
+ * Whether CLI `argv` opens the per-command read-only query cache (T15078, T15851).
+ *
+ * Opens for `resume` and `done --plan`, and declines `done` when `--from-merge`,
+ * `--no-plan`, `--plan=…`, or `--` is present.
+ *
+ * @param argv - CLI arguments after the script path (`process.argv.slice(2)`).
+ * @returns `true` when the invocation should run inside `withQueryCache`.
+ */
+export function shouldOpenCliQueryCache(argv: readonly string[]): boolean {
+  if (argv[0] === 'resume') return true;
+  if (argv[0] !== 'done') return false;
+  return (
+    argv.includes('--plan') &&
+    !argv.some(
+      (arg) => PLAN_OPT_OUT.has(arg) || arg.startsWith('--plan=') || arg.startsWith('--from-merge'),
+    )
+  );
+}
+
+/**
  * Core CLI startup: resolves global flags, optionally runs startup maintenance,
  * wires the main command, and hands off to citty's `runMain`.
  *
@@ -162,13 +182,7 @@ async function startCli(): Promise<void> {
   const { argv, idempotencyKey } = extractIdempotencyKeyArg(process.argv.slice(2));
   setIdempotencyKeyContext(idempotencyKey);
   // Include checkout discovery during startup in the command's read snapshot.
-  const plan =
-    argv[0] === 'done' &&
-    argv.includes('--plan') &&
-    !argv.some(
-      (arg) => PLAN_OPT_OUT.has(arg) || arg.startsWith('--plan=') || arg.startsWith('--from-merge'),
-    );
-  if (argv[0] === 'resume' || plan) {
+  if (shouldOpenCliQueryCache(argv)) {
     const { withQueryCache } = await import('@cleocode/paths');
     return withQueryCache(() => runCli(argv));
   }

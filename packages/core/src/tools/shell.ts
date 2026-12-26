@@ -25,6 +25,7 @@ import type {
   ExecuteShellResult,
   RunGitInput,
 } from '@cleocode/contracts/tools/atomic';
+import { clearQueryCache, isGitWriteInvocation } from '@cleocode/paths';
 import { scrubSubprocessEnv } from './env-scrub.js';
 
 /**
@@ -106,12 +107,18 @@ export function executeShell(
  * const { stdout } = await runGit({ args: ['rev-parse', 'HEAD'], cwd: repo });
  * ```
  */
-export function runGit(
+export async function runGit(
   input: RunGitInput,
   executor: ShellExecutor = defaultShellExecutor,
 ): Promise<ExecuteShellResult> {
-  return executeShell(
-    { command: 'git', args: input.args, cwd: input.cwd, timeoutMs: input.timeoutMs },
-    executor,
-  );
+  const isWrite = isGitWriteInvocation(input.args);
+  if (isWrite) clearQueryCache();
+  try {
+    return await executeShell(
+      { command: 'git', args: input.args, cwd: input.cwd, timeoutMs: input.timeoutMs },
+      executor,
+    );
+  } finally {
+    if (isWrite) clearQueryCache();
+  }
 }

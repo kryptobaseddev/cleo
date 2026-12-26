@@ -1577,6 +1577,82 @@ async function verifyPackedRuntimeInScope(app, root, env, deadlineAt) {
 }
 
 /**
+ * Verify that `packageName` is installed as exactly one distinct copy under
+ * `<appDir>/node_modules` (T15851). Two installed copies of `@cleocode/paths`
+ * create two `AsyncLocalStorage` instances and silently disable the per-command
+ * query cache.
+ *
+ * Walks nested `node_modules` directories and deduplicates by `realpathSync`
+ * so symlinks pointing to the same physical package count once.
+ *
+ * @param {string} appDir - Fixture directory containing `node_modules`.
+ * @param {string} packageName - Package name (e.g. `'@cleocode/paths'`).
+ * @returns {string} Realpath of the single installed copy.
+ */
+export function assertSingleInstalledPackage(appDir, packageName) {
+  const rootModules = join(appDir, 'node_modules');
+  const copies = new Set();
+  const visitedDirs = new Set();
+
+  const walkNodeModules = (nmDir) => {
+    if (!existsSync(nmDir)) return;
+    let realNm;
+    try {
+      realNm = realpathSync(nmDir);
+    } catch {
+      return;
+    }
+    if (visitedDirs.has(realNm)) return;
+    visitedDirs.add(realNm);
+
+    const candidate = join(nmDir, packageName);
+    if (existsSync(join(candidate, 'package.json'))) {
+      try {
+        copies.add(realpathSync(candidate));
+      } catch {
+        copies.add(candidate);
+      }
+    }
+
+    let entries;
+    try {
+      entries = readdirSync(nmDir, { withFileTypes: true });
+    } catch {
+      return;
+    }
+    for (const entry of entries) {
+      if (entry.name === '.bin' || entry.name === '.cache') continue;
+      if (entry.name.startsWith('@')) {
+        const scopeDir = join(nmDir, entry.name);
+        let scoped;
+        try {
+          scoped = readdirSync(scopeDir, { withFileTypes: true });
+        } catch {
+          continue;
+        }
+        for (const sub of scoped) {
+          walkNodeModules(join(scopeDir, sub.name, 'node_modules'));
+        }
+      } else {
+        walkNodeModules(join(nmDir, entry.name, 'node_modules'));
+      }
+    }
+  };
+
+  walkNodeModules(rootModules);
+  const found = [...copies].sort();
+  if (found.length === 0) {
+    throw new Error(`Expected ${packageName} to be installed under ${rootModules}, found none.`);
+  }
+  if (found.length > 1) {
+    throw new Error(
+      `Multiple copies of ${packageName} are installed (${found.length}: ${found.join(', ')}); duplicate copies split AsyncLocalStorage and silently disable the query cache (T15851).`,
+    );
+  }
+  return found[0];
+}
+
+/**
  * Pack every published workspace package, install the CLI from the tarballs and verify it.
  * @param {{installOnly?: boolean}} [options] - `installOnly` (T14629) stops after the
  *   installed `cleo --version` check: the cross-platform install smoke for runners where
@@ -1747,6 +1823,8 @@ async function main({
       pkg.installed = 'expected-packed-files-byte-verified';
       pkg.verifiedFileCount = pkg.files.length;
     }
+    assertSingleInstalledPackage(app, '@cleocode/paths');
+    manifest.coverage.singlePathsCopy = 'verified';
     save();
     // T14062: the dependencies the published packages resolve are the ones CI tested.
     const lockText = readFileSync(join(REPO_ROOT, 'pnpm-lock.yaml'), 'utf8');

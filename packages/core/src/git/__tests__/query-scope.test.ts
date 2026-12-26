@@ -13,7 +13,8 @@ import { createTestDb, type TestDbEnv } from '../../store/__tests__/test-db-help
 import { addTask } from '../../tasks/add.js';
 import { defaultListMergedPrs } from '../../tasks/change-set.js';
 import { planTaskDone } from '../../tasks/done-plan.js';
-import { captureTreeHash } from '../../tasks/tool-cache.js';
+import { captureTreeHash, spawnToolProcess } from '../../tasks/tool-cache.js';
+import { runGit } from '../../tools/shell.js';
 import { resolveOriginDefault } from '../base-ref.js';
 
 vi.mock('node:child_process', async (importOriginal) => {
@@ -204,5 +205,32 @@ it('keeps an inherited repository pointer separate from checkout discovery', asy
     expect(getGitRoot(root)).toBe(root);
     vi.stubEnv('GIT_DIR', join(root, 'missing'));
     expect(() => getGitRoot(root)).toThrow();
+  });
+});
+
+it('T15851: tools/shell.ts runGit writes and tool-cache spawnCmd clear the query cache inside withQueryCache', async () => {
+  await withQueryCache(async () => {
+    // 1. runGit write invalidates a cached negative origin/main answer; a read does not.
+    expect(resolveOriginDefault(root)).toBeNull();
+    vi.clearAllMocks();
+    await runGit({ args: ['rev-parse', 'HEAD'], cwd: root });
+    expect(resolveOriginDefault(root)).toBeNull();
+    expect(queries().filter((q) => q.includes('origin/HEAD'))).toHaveLength(0);
+
+    const writeRes = await runGit({
+      args: ['update-ref', 'refs/remotes/origin/main', 'HEAD'],
+      cwd: root,
+    });
+    expect(writeRes.code).toBe(0);
+    expect(resolveOriginDefault(root)).toBe('origin/main');
+
+    // 2. tool-cache spawnCmd clears the query cache so a subsequent read sees mutations.
+    const delRes = await spawnToolProcess(
+      'git',
+      ['update-ref', '-d', 'refs/remotes/origin/main'],
+      root,
+    );
+    expect(delRes.exitCode).toBe(0);
+    expect(resolveOriginDefault(root)).toBeNull();
   });
 });

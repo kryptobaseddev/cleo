@@ -1,5 +1,5 @@
 /** T14062: the packed install resolves what the lockfile tested and parses fixtures as CI does. */
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -20,6 +20,7 @@ vi.mock('../../packages/core/dist/resources/spawn-wrapper.js', async () => {
 });
 
 import {
+  assertSingleInstalledPackage,
   installedDependencyVersion,
   lockedRuntimeVersions,
   packedLockDrift,
@@ -257,6 +258,35 @@ export async function selectHarnessSpawnProvider(capabilities) {
     });
     await expect(verifyPackedSpawnAdapter(root, root, { ...process.env })).rejects.toThrow(
       'Packed command failed',
+    );
+  });
+});
+
+describe('single @cleocode/paths copy check (T15851)', () => {
+  it('passes when exactly one @cleocode/paths copy is installed (deduplicating symlinks)', () => {
+    const hoisted = installPackage(root, '@cleocode/paths', '1.0.0');
+    const coreDir = installPackage(root, '@cleocode/core', '1.0.0');
+    mkdirSync(join(coreDir, 'node_modules', '@cleocode'), { recursive: true });
+    symlinkSync(hoisted, join(coreDir, 'node_modules', '@cleocode', 'paths'), 'dir');
+
+    const resolved = assertSingleInstalledPackage(root, '@cleocode/paths');
+    expect(resolved).toContain('@cleocode/paths');
+  });
+
+  it('fails when more than one distinct @cleocode/paths copy is installed', () => {
+    installPackage(root, '@cleocode/paths', '1.0.0');
+    const coreDir = installPackage(root, '@cleocode/core', '1.0.0');
+    installPackage(coreDir, '@cleocode/paths', '1.0.0');
+
+    expect(() => assertSingleInstalledPackage(root, '@cleocode/paths')).toThrow(
+      /Multiple copies of @cleocode\/paths/,
+    );
+  });
+
+  it('fails when @cleocode/paths is missing', () => {
+    installPackage(root, '@cleocode/core', '1.0.0');
+    expect(() => assertSingleInstalledPackage(root, '@cleocode/paths')).toThrow(
+      /Expected @cleocode\/paths/,
     );
   });
 });
