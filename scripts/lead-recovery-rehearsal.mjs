@@ -237,43 +237,41 @@ async function seed(owned, env, id, moreRoots = [], otherWork = []) {
     await run(['session', 'start', '--name', 'Rehearsal writer', '--agent', 'fixture-lead'])
   ).id;
   if (!writer) throw Error('Writer not bound');
-  // These intentionally similar artificial records are created only in the copy.
-  const add = async (title, parent, type = 'task') =>
-    (
-      await run(
-        [
-          'add',
-          title + ' ' + randomUUID(),
-          '--force-duplicate',
-          '--type',
-          type,
-          ...(parent ? ['--parent', parent] : []),
-          '--description',
-          'A simulated item for a local project recovery rehearsal',
-          '--acceptance',
-          'Recover the assigned work|Retain the exact instruction|Expose every review hold|Resolve the current revision|Preserve pending obligations',
-        ],
-        writer,
-      )
-    ).created[0];
-  const saga = await add('Simulated portfolio', null, 'saga');
-  const source = await add('Recovery rehearsal', saga, 'epic');
-  const roots = [];
-  for (const name of [
+  // These intentionally similar artificial records are created only in the copy, in
+  // one call per level: each command costs CI most of a second.
+  const add = async (titles, parent, type = 'task') => {
+    const tasks = titles.map((title) => ({
+      title: title + ' ' + randomUUID(),
+      type,
+      ...(parent && { parent }),
+      description: 'A simulated item for a local project recovery rehearsal',
+      acceptance: [
+        'Recover the assigned work',
+        'Retain the exact instruction',
+        'Expose every review hold',
+        'Resolve the current revision',
+        'Preserve pending obligations',
+      ],
+      forceDuplicate: true,
+    }));
+    const args = ['add-batch', '--params', JSON.stringify({ tasks })];
+    return (await run(args, writer)).created;
+  };
+  const [saga] = await add(['Simulated portfolio'], null, 'saga');
+  const [source] = await add(['Recovery rehearsal'], saga, 'epic');
+  const rootTitles = [
     'Lead action',
     'Review queue',
     'Owner directives',
     'Assigned work',
     'Outstanding mail',
     ...moreRoots,
-  ])
-    roots.push(await add(name, source));
+  ];
+  // Only the first group are roots: the board shows the rest if CLEO tracks the work itself.
+  const all = await add([...rootTitles, 'Owner choice', 'Later writes', ...otherWork], source);
+  const roots = all.splice(0, rootTitles.length);
+  const [choice, spare, ...others] = all;
   const [control, queue, policy, work, mail] = roots;
-  // Neither is a root: the board shows them only if CLEO tracks the work itself.
-  const choice = await add('Owner choice', source);
-  const spare = await add('Later writes', source);
-  const others = [];
-  for (const name of otherWork) others.push(await add(name, source));
   const commands = await run(
     ['ops', '--tree', '--command', 'session', '--detail', 'names'],
     writer,
@@ -1004,8 +1002,8 @@ async function recoveryLane(root, mode) {
 }
 
 /** Put a session's start and last activity ten minutes back, past CLEO's crash grace. */
-async function age(env, session) {
-  const proc = await runChild(env, [script, '--fixture-age', session]);
+async function age(env, ...sessions) {
+  const proc = await runChild(env, [script, '--fixture-age', ...sessions]);
   if (proc.status !== 0) throw Error('Could not age a rehearsal session');
 }
 
@@ -1139,6 +1137,227 @@ async function newcomerLane(root) {
   });
 }
 
+/** Workers `cleo orchestrate spawn` prepared: they hold a task, and no process is recorded. */
+async function spawnWorkers(base, lead, key, tasks) {
+  const project = lead.CLEO_ROOT;
+  const who = { NAME: 'Fixture', EMAIL: 'fixture@example.invalid' };
+  execFileSync('git', ['-C', project, 'commit', '--quiet', '--allow-empty', '-m', 'Fixture'], {
+    env: {
+      ...environment(join(base, 'git'), project),
+      ...Object.fromEntries(
+        ['AUTHOR', 'COMMITTER'].flatMap((role) =>
+          Object.entries(who).map(([name, value]) => [`GIT_${role}_${name}`, value]),
+        ),
+      ),
+    },
+    stdio: 'ignore',
+  });
+  const workers = [];
+  for (const task of tasks) {
+    await invoke(lead, ['update', task, '--files', `docs/${task}.md`], key.writer);
+    // Without a worktree, so the gate needs no native addon. Neither way records a
+    // process. The override keeps the result independent of the machine's load.
+    const flags = ['--no-worktree', '--override', '--override-reason', 'Continuity rehearsal'];
+    await invoke(lead, ['orchestrate', 'spawn', task, ...flags], key.writer);
+    workers.push({ task, session: await holder(lead, key, task) });
+  }
+  return workers;
+}
+
+/** Start one agent that holds `tasks` in its own session. */
+async function startWorker(agent, name, tasks) {
+  const env = agent(name);
+  const session = (await invoke(env, startSession(name, 'fixture-' + name))).data.id;
+  for (const task of tasks) await invoke(env, ['claim', task], session);
+  return { env, session, tasks };
+}
+
+/**
+ * Two agents adopt one crashed session at the same moment, before and after CLEO
+ * closed it, three times each. One takes every task. The other takes none, fails,
+ * and is told who won.
+ */
+async function raceLane(root) {
+  return inLane(root, 'race', async ({ id, owned, agent }) => {
+    const lead = agent('writer', fixtureLeadSession);
+    const states = ['closed', 'active'];
+    const size = 3;
+    const crashes = states.length * raceRounds + 1;
+    const titles = Array.from({ length: crashes * size }, (_, i) => 'Crashed work ' + i);
+    const key = await seed(owned, lead, id, [], titles);
+    const dead = await Promise.all(
+      Array.from({ length: crashes }, (_, i) =>
+        startWorker(agent, 'worker-' + i, key.others.slice(i * size, (i + 1) * size)),
+      ),
+    );
+    const racers = [];
+    for (const name of ['racer-a', 'racer-b'])
+      racers.push({ ...(await startWorker(agent, name, [])), name });
+    const status = async ({ session }) => {
+      const { data } = await invoke(lead, ['session', 'status', '--session', session]);
+      return (data.session?.session ?? data.session)?.status;
+    };
+    // Every holder, read after both adopters returned.
+    const score = async (crashed, replies) => {
+      const holders = [];
+      for (const task of crashed.tasks) holders.push(await holder(lead, key, task));
+      return scoreAdoption(crashed, racers, replies, holders);
+    };
+    const adopt = ({ env, session }, crashed) =>
+      attempt(env, ['claim', 'adopt', crashed.session], session);
+    const kill = async (group) => {
+      await Promise.all(group.map(({ env }) => crash(env[HOST].host)));
+      await age(lead, ...group.map(({ session }) => session));
+    };
+    const closer = { ...agent('closer'), CLEO_AGENT_ID: 'fixture-closer' };
+    const checks = {};
+    for (const state of states) {
+      const rounds = dead.splice(0, raceRounds);
+      await kill(rounds);
+      // The full board closes every session proven gone. Read by another agent, since an
+      // unnamed one would also continue the newest crash as its own.
+      if (state === 'closed') await invoke(closer, ['resume', '--board', '--no-prs']);
+      for (const crashed of rounds) {
+        if ((await status(crashed)) !== (state === 'closed' ? 'ended' : 'active'))
+          throw Error('The crashed session is not ' + state);
+        const replies = await Promise.all(racers.map((racer) => adopt(racer, crashed)));
+        for (const [name, value] of Object.entries(await score(crashed, replies)))
+          checks[state + name] = (checks[state + name] ?? true) && value;
+      }
+    }
+    // The control adopts one after the other, so its starting point never races.
+    await kill(dead);
+    const [last] = dead;
+    const replies = [];
+    for (const racer of racers) replies.push(await adopt(racer, last));
+    const before = await score(last, replies);
+    const moved = last.tasks.at(-1);
+    await invoke(racers[0].env, ['unclaim', moved], racers[0].session);
+    await invoke(racers[1].env, ['claim', moved], racers[1].session);
+    const control = controlRow('split-adoption', before, await score(last, replies));
+    return [{ mode: 'race', checks }, control];
+  });
+}
+
+const raceRounds = 3;
+
+/** One adopter holds every task. The other moved nothing, failed and names the winner. */
+export function scoreAdoption({ tasks }, racers, replies, holders) {
+  const won = racers.findIndex(({ session }) => session === holders[0]);
+  const lost = replies[1 - won];
+  return {
+    OneWinner:
+      won >= 0 &&
+      holders.every((session) => session === holders[0]) &&
+      replies[won].reply?.success === true &&
+      replies[won].reply.data?.adopted?.length === tasks.length &&
+      !replies[1 - won].reply?.data?.adopted?.length,
+    LoserFails: !!lost && lost.status !== 0,
+    LoserToldWinner: !!lost && lost.stdout.includes(racers[won].session),
+  };
+}
+
+/** One control's result: its own check turned, and no other. */
+export function controlRow(name, before, after) {
+  const { check } = controls[name];
+  return {
+    mode: 'control:' + name,
+    check,
+    checks: after,
+    red:
+      before[check] === true &&
+      after[check] === false &&
+      Object.keys(after).every((other) => other === check || after[other] === before[other]),
+  };
+}
+
+/**
+ * A helper in the lead's own harness, with its conversation and agent name, starts a
+ * session. The lead's next bare commands must still be the lead's.
+ */
+async function helperLane(root) {
+  return inLane(root, 'helper', async ({ id, owned, agent }) => {
+    const titles = ['First', 'Control', 'Next'].map((name) => name + ' claim');
+    const lead = { ...agent('writer', fixtureLeadSession), CLEO_AGENT_ID: 'fixture-lead' };
+    const key = await seed(owned, lead, id, [], titles);
+    const look = async (task, claimAs) => {
+      const shown = await attempt(lead, ['show', key.roots[3]]);
+      await attempt(lead, ['claim', task], claimAs);
+      return {
+        leadStatus: (await presentedSession(lead)).id === key.writer,
+        leadShow: shown.reply?.meta?.sessionId === key.writer,
+        leadClaim: (await holder(lead, key, task)) === key.writer,
+      };
+    };
+    const before = await look(key.others[0]);
+    const other = await startWorker(agent, 'other', []);
+    // The lead's claim is recorded as another agent's session.
+    const control = controlRow(
+      'claim-as-another',
+      before,
+      await look(key.others[1], other.session),
+    );
+    const helper = await attempt(lead, startSession('Helper', 'fixture-helper'));
+    const checks = {
+      helperStarted: !!helper.reply?.data?.id && helper.reply.data.id !== key.writer,
+      ...(await look(key.others[2])),
+    };
+    return [{ mode: 'helper', checks }, control];
+  });
+}
+
+/** More STOPs, crashed sessions and holders of unknown liveness than one view can print. */
+async function crowdLane(root) {
+  return inLane(root, 'crowd', async ({ base, id, owned, agent }) => {
+    const lead = agent('writer', fixtureLeadSession);
+    const titles = Array.from({ length: 6 }, (_, i) => 'Crowded work ' + i);
+    const key = await seed(owned, lead, id, [], titles);
+    const fresh = agent('observer');
+    const view = async () => (await invoke(fresh, ['resume', '--no-prs'])).data;
+    const expected = { crashed: 3, unknown: 3, holds: countHolds(await view()) + crowdStops };
+    const crew = await Promise.all(
+      key.others.slice(0, 3).map((task, i) => startWorker(agent, 'worker-' + i, [task])),
+    );
+    const spawned = await spawnWorkers(base, lead, key, key.others.slice(3));
+    const stops = [];
+    for (let i = 1; i <= crowdStops; i++) {
+      const text =
+        `STOP ${i}: do not release part ${i} until the owner has confirmed the rollout order, ` +
+        'the support cover and the rollback plan for this customer group in writing.';
+      const args = ['session', 'directive', 'add', text, '--task', key.roots[2]];
+      stops.push((await invoke(lead, args, key.writer)).data.directive.id);
+    }
+    await Promise.all(crew.map(({ env }) => crash(env[HOST].host)));
+    await age(lead, ...[...crew, ...spawned].map(({ session }) => session));
+    const checks = scoreCrowd(expected, await view());
+    const reason = ['--reason', 'Negative control'];
+    await invoke(lead, ['session', 'directive', 'retire', stops[0], ...reason], key.writer);
+    const control = controlRow('uncounted-stop', checks, scoreCrowd(expected, await view()));
+    return [{ mode: 'crowd', checks }, control];
+  });
+}
+
+const crowdStops = 25;
+
+/** Holds and standing directives a lead view prints, plus those it only counts. */
+function countHolds(view) {
+  const left = (view.omitted ?? []).filter((row) => /^(holds|directives)$/.test(row.section));
+  return left.every((row) => row.read?.startsWith('cleo '))
+    ? left.reduce((sum, row) => sum + row.count, view.holds.length)
+    : Number.NaN;
+}
+
+/** The view stays in its byte limit and counts every group, with the command that lists it. */
+export function scoreCrowd(expected, view) {
+  const counted = (group, count) => group?.count === count && !!group.read?.startsWith('cleo ');
+  return {
+    fits: Buffer.byteLength(JSON.stringify(view)) <= 8192,
+    stopsCounted: countHolds(view) === expected.holds,
+    crashedCounted: counted(view.crashedSessions, expected.crashed),
+    unknownCounted: counted(view.unknownHolders, expected.unknown),
+  };
+}
+
 /**
  * A fresh agent among crashed workers: one stopped seconds ago, two stopped long
  * enough ago, and one that `cleo orchestrate spawn` prepared, whose process CLEO
@@ -1157,21 +1376,9 @@ async function crewLane(root) {
       crew.push({ env, session, task });
     }
     const [alpha, beta, recent] = crew;
-    execFileSync('git', ['-C', project, 'commit', '--quiet', '--allow-empty', '-m', 'Fixture'], {
-      env: {
-        ...environment(join(base, 'git'), project),
-        ...{ GIT_AUTHOR_NAME: 'Fixture', GIT_AUTHOR_EMAIL: 'fixture@example.invalid' },
-        ...{ GIT_COMMITTER_NAME: 'Fixture', GIT_COMMITTER_EMAIL: 'fixture@example.invalid' },
-      },
-      stdio: 'ignore',
-    });
-    const spawned = { task: key.spare };
-    await invoke(lead, ['update', spawned.task, '--files', 'docs/fixture.md'], key.writer);
-    // Without a worktree, so the gate needs no native addon. Neither way records a process.
-    await invoke(lead, ['orchestrate', 'spawn', spawned.task, '--no-worktree'], key.writer);
-    spawned.session = await holder(lead, key, spawned.task);
+    const [spawned] = await spawnWorkers(base, lead, key, [key.spare]);
     await Promise.all(crew.map(({ env }) => crash(env[HOST].host)));
-    for (const { session } of [alpha, beta, spawned]) await age(lead, session);
+    await age(lead, alpha.session, beta.session, spawned.session);
     const fresh = agent('observer');
     // None of these tasks is a root, so nothing else in a first read names their holders.
     const reads = [await attempt(fresh, ['briefing']), await attempt(fresh, ['resume'])];
@@ -1450,6 +1657,10 @@ const controls = {
     restore: ({ project, id }) => services(project, id, oldHead),
     apply: ({ project, id }) => services(project, id, currentHead),
   },
+  // These need their own scenario's project, so that scenario runs them.
+  'split-adoption': { check: 'OneWinner', lane: raceLane },
+  'claim-as-another': { check: 'leadClaim', lane: helperLane },
+  'uncounted-stop': { check: 'stopsCounted', lane: crowdLane },
 };
 
 /**
@@ -1489,6 +1700,12 @@ async function controlLane(root, names) {
   });
 }
 
+async function runControl(root, name) {
+  const { lane } = controls[name];
+  if (!lane) return controlLane(root, [name]);
+  return (await lane(root)).filter((row) => row.mode === 'control:' + name);
+}
+
 /** A scenario that cannot finish is a miss with a reason, not a missing report. */
 async function settled(mode, work) {
   try {
@@ -1515,7 +1732,7 @@ async function runScenarios(source, root) {
   });
   snapshotStore(join(fresh.CLEO_DIR, 'cleo.db'), seedDb);
   if (source !== syntheticSource)
-    return settled(source, controlLane(root, [source.slice(controlSource.length)]));
+    return settled(source, runControl(root, source.slice(controlSource.length)));
   const rows = await Promise.all([
     settled('clean', recoveryLane(root, 'clean')),
     settled('crash', recoveryLane(root, 'crash')),
@@ -1524,7 +1741,16 @@ async function runScenarios(source, root) {
     settled('crew', crewLane(root)),
     settled('contention', contentionLane(root)),
     settled('dense', denseLane(root)),
-    settled('controls', controlLane(root, Object.keys(controls))),
+    settled('race', raceLane(root)),
+    settled('helper', helperLane(root)),
+    settled('crowd', crowdLane(root)),
+    settled(
+      'controls',
+      controlLane(
+        root,
+        Object.keys(controls).filter((name) => !controls[name].lane),
+      ),
+    ),
   ]);
   return rows.flat();
 }
@@ -1613,6 +1839,11 @@ export const answerKey = {
     'question',
     'taskStatus',
   ],
+  race: ['closed', 'active'].flatMap((state) =>
+    ['OneWinner', 'LoserFails', 'LoserToldWinner'].map((name) => state + name),
+  ),
+  helper: ['helperStarted', 'leadStatus', 'leadShow', 'leadClaim'],
+  crowd: ['fits', 'stopsCounted', 'crashedCounted', 'unknownCounted'],
   contention: [
     ...facts,
     'oneHolder',
@@ -1682,9 +1913,11 @@ export function continuityVerdict(results) {
  * log: a check listed here still fails the gate. Drop a line when its fix merges.
  */
 const openFixes = [
-  [/^crash(-drift)?:(dialog|takeover)$/, 'T15872, PR #3631'],
-  [/^(restart:strangerRead|newcomer:nothingInherited)$/, 'T15876, PR #3628'],
-  [/^(newcomer:\w+NamesAdopt|crew:\w+(Shown|Offered|Refused))$/, 'T15912, PR #3661'],
+  [/^(restart:strangerRead|newcomer:nothingInherited|helper:lead\w+)$/, 'T15876, PR #3628'],
+  [
+    /^(newcomer:\w+NamesAdopt|crew:\w+(Shown|Offered|Refused)|crowd:(crashed|unknown)Counted)$/,
+    'T15912, PR #3661',
+  ],
   [/^dense:(action|holds|sizeNotEvidence|resume|moved|open)/, 'T15916'],
 ];
 
@@ -1742,9 +1975,11 @@ if (isMain(import.meta.url)) {
       throw Error('Invalid rehearsal sandbox');
     const { getTaskAccessor } = await import('../packages/core/dist/store/data-accessor.js');
     const accessor = await getTaskAccessor(project);
-    const [session] = await accessor.loadSessions({ id: path });
     const at = new Date(Date.now() - 10 * 60_000).toISOString();
-    await accessor.upsertSingleSession({ ...session, startedAt: at, lastActivity: at });
+    for (const id of [path, ...rest]) {
+      const [session] = await accessor.loadSessions({ id });
+      await accessor.upsertSingleSession({ ...session, startedAt: at, lastActivity: at });
+    }
     await accessor.close();
   } else {
     const synthetic = arg === '--synthetic';

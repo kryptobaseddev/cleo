@@ -17,10 +17,13 @@ import {
   answerKey,
   backupPath,
   continuityVerdict,
+  controlRow,
   describeResults,
   recoveredTaskStatus,
   recoveryVerdict,
   rehearseLeadRecovery,
+  scoreAdoption,
+  scoreCrowd,
   scoreDenseBoard,
   scoreLeadRecovery,
   scoreMovedHead,
@@ -325,6 +328,9 @@ function completeGate() {
     'stale-job': 'registeredJob',
     'missing-pr-head': 'pr',
     'stale-pin': 'action',
+    'split-adoption': 'OneWinner',
+    'claim-as-another': 'leadClaim',
+    'uncounted-stop': 'stopsCounted',
   }))
     rows.push({ mode: 'control:' + name, check, checks: { [check]: false }, red: true });
   return rows;
@@ -561,4 +567,50 @@ it('refuses a live store, symlinks and hardlinks even with a dated backup name',
   } finally {
     rmSync(root, { recursive: true, force: true });
   }
+});
+
+it('scores an adoption race by who holds the tasks, not by what either adopter says', () => {
+  const racers = [{ session: 'ses_a' }, { session: 'ses_b' }];
+  const won = { status: 0, stdout: '', reply: { success: true, data: { adopted: ['T1', 'T2'] } } };
+  const lost = { status: 1, stdout: 'claimed by ses_a', reply: { success: false } };
+  const score = (replies, holders) =>
+    scoreAdoption({ tasks: ['T1', 'T2'] }, racers, replies, holders);
+  const all = ['ses_a', 'ses_a'];
+  expect(Object.values(score([won, lost], all))).toEqual([true, true, true]);
+  expect(score([won, lost], ['ses_a', 'ses_b']).OneWinner).toBe(false);
+  expect(score([won, lost], [null, null]).OneWinner).toBe(false);
+  const partial = { ...lost, reply: { data: { adopted: ['T2'] } } };
+  expect(score([won, partial], all).OneWinner).toBe(false);
+  expect(score([won, { ...lost, status: 0 }], all).LoserFails).toBe(false);
+  expect(score([won, { ...lost, stdout: 'the session is live' }], all).LoserToldWinner).toBe(false);
+});
+
+it('scores a crowded view by its size and by every group it counts', () => {
+  const expected = { crashed: 3, unknown: 3, holds: 26 };
+  const read = 'cleo session board --lead';
+  const view = {
+    holds: [{ text: 'STOP' }],
+    omitted: [{ section: 'holds', count: 25, read }],
+    crashedSessions: { count: 3, read },
+    unknownHolders: { count: 3, read },
+  };
+  const red = (changed) =>
+    Object.entries(scoreCrowd(expected, { ...view, ...changed }))
+      .filter(([, value]) => !value)
+      .map(([name]) => name);
+  expect(red({})).toEqual([]);
+  expect(red({ pad: 'x'.repeat(8192) })).toEqual(['fits']);
+  expect(red({ omitted: [{ section: 'holds', count: 24, read }] })).toEqual(['stopsCounted']);
+  expect(red({ omitted: [{ section: 'holds', count: 25 }] })).toEqual(['stopsCounted']);
+  expect(red({ crashedSessions: { count: 3 } })).toEqual(['crashedCounted']);
+  expect(red({ unknownHolders: undefined })).toEqual(['unknownCounted']);
+});
+
+it('accepts a control only when its own check is the one that turned', () => {
+  const before = { OneWinner: true, LoserFails: true };
+  const red = (after, from = before) => controlRow('split-adoption', from, after).red;
+  expect(red({ OneWinner: false, LoserFails: true })).toBe(true);
+  expect(red({ OneWinner: false, LoserFails: false })).toBe(false);
+  expect(red(before)).toBe(false);
+  expect(red({ ...before, OneWinner: false }, { ...before, OneWinner: false })).toBe(false);
 });
