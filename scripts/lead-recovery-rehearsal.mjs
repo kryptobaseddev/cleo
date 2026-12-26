@@ -1360,9 +1360,9 @@ async function helperLane(root) {
       (await invoke(audit, ['session', 'list', '--limit', '100'])).data.sessions.map(
         (row) => row.id,
       );
-    const start = async (env) => {
+    const start = async (env, name = 'fixture-helper') => {
       const before = await sessions();
-      const answer = await attempt(env, startSession('Helper', 'fixture-helper'));
+      const answer = await attempt(env, startSession('Helper', name));
       const refused = scoreRefusedStart(answer, before, await sessions());
       return { id: answer.reply?.data?.id, refused };
     };
@@ -1401,7 +1401,8 @@ async function helperLane(root) {
     await attempt(other.env, ['claim', third], other.session);
     const moved = { ...checks, helperClaim: await helperOwns(third) };
     rows.push(controlRow('helper-claim-as-another', checks, moved));
-    const allowed = await start({ ...lead, CLEO_AGENT_ID: 'fixture-second-helper' });
+    const free = 'fixture-second-helper';
+    const allowed = await start({ ...lead, CLEO_AGENT_ID: free }, free);
     rows.push(
       controlRow('inherited-start-allowed', checks, {
         ...checks,
@@ -1697,10 +1698,17 @@ export function scoreMovedHead(key, { number, saved, current }, view, board) {
       (row) => row.number === number && row.oldSha === saved && row.newSha === current,
     );
   const { resumeAction, resumeHolds } = scoreDenseResume(key, view);
+  const own = view.data.checkpoint?.pr;
   return {
     movedAction: resumeAction,
     movedHolds: resumeHolds,
-    movedMarked: marked(view),
+    // Bare `cleo resume` may mark it on the checkpoint's own PR instead.
+    movedMarked:
+      marked(view) ||
+      (own?.number === number &&
+        own.head === saved &&
+        own.currentHead === current &&
+        own.state === 'moved'),
     movedMarkedOnBoard: marked(board),
     // "Open" beside the saved head reads as open at that exact revision.
     openNotAtSaved: !records([view, board]).some(
@@ -2111,9 +2119,9 @@ export function continuityVerdict(results) {
  * log: a check listed here still fails the gate. Drop a line when its fix merges.
  */
 const openFixes = [
-  [/^(restart:strangerRead|newcomer:nothingInherited)$/, 'T15876, PR #3628'],
+  [/^(restart:strangerRead|newcomer:nothingInherited|helper:\w+)$/, 'T15876, PR #3628'],
   [
-    /^(newcomer:\w+NamesAdopt|crew:\w+(Shown|Offered|Refused)|crowd:(crashed|unknown)Counted)$/,
+    /^(newcomer:\w+NamesAdopt|crew:\w+(Shown|Offered|Refused)|crowd:(crashed|unknown)Counted|race:\w+)$/,
     'T15912, PR #3661',
   ],
   [/^dense:(action|holds|sizeNotEvidence|resume|moved|open)/, 'T15916'],

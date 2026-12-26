@@ -477,6 +477,18 @@ it('requires a moved PR to be marked and never shown as open at the saved head',
   expect(score()).toMatchObject({ movedMarked: true, openNotAtSaved: false });
   row.newSha = moved.saved;
   expect(score()).toMatchObject({ movedMarked: false, movedMarkedOnBoard: false });
+  // Without a row, the checkpoint's own PR may say it, as a whole.
+  const own = { number: 3335, head: moved.saved, currentHead: moved.current, state: 'moved' };
+  const marked = (change) => {
+    resume.checkpoint.pr = { ...own, ...change };
+    return score().movedMarked;
+  };
+  expect(marked({})).toBe(true);
+  expect(marked({ number: 3336 })).toBe(false);
+  expect(marked({ head: moved.current })).toBe(false);
+  expect(marked({ currentHead: moved.saved })).toBe(false);
+  expect(marked({ currentHead: undefined })).toBe(false);
+  expect(marked({ state: 'verified-open' })).toBe(false);
 });
 
 it('does not substitute the task STOP, another session, or stale worker details', () => {
