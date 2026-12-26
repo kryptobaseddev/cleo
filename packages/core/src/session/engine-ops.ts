@@ -40,6 +40,7 @@ import { CleoError } from '../errors.js';
 import { cleoErrorToEngineResult, exodusRefusalToEngineResult } from '../errors-to-engine.js';
 import { pushWarning } from '../output.js';
 import { createPage } from '../pagination.js';
+import { isServingConnection } from '../sessions/connection-session-handle.js';
 import { type ContextInjectionData, injectContext } from '../sessions/context-inject.js';
 import {
   readFocusState,
@@ -748,6 +749,9 @@ export async function sessionStart(
       params.agentHandle ??
       process.env['CLEO_AGENT_ID'] ??
       null;
+    // T15876: a caller whose own name differs from --agent must still be recognised as the one
+    // that started the session. While serving a connection the environment is the host's.
+    const startedBy = isServingConnection() ? undefined : process.env['CLEO_AGENT_ID']?.trim();
 
     // T14864: an omitted --name takes the agent handle (explicit values win), then the
     // generated id.
@@ -779,6 +783,7 @@ export async function sessionStart(
       resumeCount: 0,
       ...(params.grade ? { gradeMode: true } : {}),
       ...(params.agentHandle ? { agentHandle: params.agentHandle } : {}),
+      ...(startedBy && startedBy !== agentIdentifier ? { agent: startedBy } : {}),
       ...(harnessParent ? { parentSessionId: harnessParent } : {}),
       scopeKind,
       scopeId,

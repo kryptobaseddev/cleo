@@ -1568,7 +1568,8 @@ async function matchesCaller(
   agentId = callerAgent(keys),
 ): Promise<boolean> {
   const name = session.agentIdentifier || session.agentHandle;
-  if (agentId && name && name !== agentId) return false;
+  // `agent` holds the CLEO_AGENT_ID that started a session under another --agent name.
+  if (agentId && name && name !== agentId && session.agent !== agentId) return false;
   const provider = keys.find((k) => k.kind === 'provider');
   if (!provider) return true;
   return (await boundConversations(session.id, root)).every((key) => key === provider.key);

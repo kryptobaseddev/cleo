@@ -48,6 +48,7 @@ import {
 import { requireSpawnSession } from '../../spawn/agent-identity.js';
 import { optOutOfForeignKeys } from '../../store/__tests__/test-db-helper.js';
 import {
+  bindTerminalToSession,
   getSession,
   hasActiveSession,
   requireBoundSession,
@@ -58,6 +59,7 @@ import {
 } from '../../store/session-store.js';
 import { safestop } from '../../system/safestop.js';
 import { endSession, startSession } from '../index.js';
+import { duplicateSessions } from '../role-guard.js';
 import { SESSION_ENV_KEY_PRECEDENCE } from '../session-id.js';
 import { setCallerDirectory, TERMINAL_KEY_SOURCES } from '../terminal-identity.js';
 
@@ -303,6 +305,41 @@ describe('unbound callers (T12500)', () => {
         expect((await sessionStatus(tempDir, id)).data?.callerSessionId).toBeNull();
       });
     }
+  });
+
+  it('T15876: a caller that names its session differently still owns it, and only it does', async () => {
+    const caller = { ...TERMINAL_A, CLEO_AGENT_ID: 'agent-a' };
+    const id = await startIn(caller, 'reviewer');
+    expect(await getSession(id, tempDir)).toMatchObject({
+      agentIdentifier: 'reviewer',
+      agent: 'agent-a',
+    });
+    // A second session from the same environment holds its own role, not a copy of the first's.
+    await startIn({ ...TERMINAL_B, CLEO_AGENT_ID: 'agent-a' }, 'reviewer-2');
+    expect(await duplicateSessions(tempDir)).toEqual({});
+    for (const vars of [caller, { ...caller, CLEO_SESSION_ID: id }]) {
+      expect((await inTerminal(vars, () => requireBoundSession('write', tempDir)))?.id).toBe(id);
+    }
+    for (const other of [
+      { ...caller, CLEO_AGENT_ID: 'agent-b' },
+      { ...caller, CLAUDE_CODE_SESSION_ID: 'claude-bbbb' },
+    ]) {
+      for (const vars of [other, { ...other, CLEO_SESSION_ID: id }]) {
+        await expect(
+          inTerminal(vars, () => requireBoundSession('write', tempDir)),
+        ).rejects.toMatchObject({ code: ExitCode.SESSION_UNBOUND });
+      }
+    }
+    expect((await inTerminal(caller, () => sessionEnd(tempDir))).data?.sessionId).toBe(id);
+  });
+
+  it('T15876: a binding row alone does not give an agent a session with another name', async () => {
+    const id = await startIn(TERMINAL_A, 'agent-a');
+    const crossed = { ...TERMINAL_A, CLEO_AGENT_ID: 'agent-b' };
+    await inTerminal(crossed, async () => {
+      await bindTerminalToSession(id, tempDir);
+      expect(await resolveBoundSessionId(tempDir)).toBeNull();
+    });
   });
 
   it.each([

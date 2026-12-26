@@ -11,7 +11,7 @@ use cleo_store::project::{
 };
 use cleo_store::session::{
     AncestorKind, ProcessRow, classify_ancestor_anchor, is_command_string_shell, program_name,
-    resolve_env_terminal_keys,
+    resolve_env_terminal_keys, resolve_session_readonly_with_hooks,
 };
 use cleo_store::show::{
     ShowRequest, execute_show_with_all_hooks, execute_show_with_env, execute_show_with_hooks,
@@ -123,7 +123,10 @@ fn seed_migrated_project_db(path: &Path) -> Result<Connection, Box<dyn std::erro
             status TEXT NOT NULL,
             grade_mode INTEGER,
             agent_handle TEXT,
-            agent_identifier TEXT
+            agent_identifier TEXT,
+            agent TEXT,
+            started_at TEXT,
+            last_activity TEXT
         );
         CREATE TABLE main.session_terminal_bindings (
             binding_key TEXT PRIMARY KEY,
@@ -318,8 +321,8 @@ fn terminal_binding_precedence_and_fallbacks_match_node() -> Result<(), Box<dyn 
             ("ses_proc", "active", None),
         ] {
             conn.execute(
-                "INSERT INTO main.tasks_sessions (id, status, grade_mode, agent_handle)
-                 VALUES (?1, ?2, 0, ?3)",
+                "INSERT INTO main.tasks_sessions (id, status, grade_mode, agent_handle, started_at)
+                 VALUES (?1, ?2, 0, ?3, strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))",
                 rusqlite::params![sid, status, handle],
             )?;
         }
@@ -428,7 +431,7 @@ fn terminal_binding_precedence_and_fallbacks_match_node() -> Result<(), Box<dyn 
                     .find(|(ek, _)| *ek == k)
                     .map(|(_, v)| (*v).to_owned())
             },
-            || ancestor,
+            |_| ancestor,
             || {},
         )?;
         let parsed =
@@ -686,7 +689,7 @@ fn terminal_binding_precedence_and_fallbacks_match_node() -> Result<(), Box<dyn 
     assert!(is_command_string_shell("/bin/bash -lc 'cleo show T1'"));
     assert!(!is_command_string_shell("-zsh"));
     assert_eq!(
-        classify_ancestor_anchor(20, &[], &|pid| match pid {
+        classify_ancestor_anchor(20, &[], false, &|pid| match pid {
             20 => Some(ProcessRow {
                 ppid: 10,
                 command: "bash".to_owned(),
@@ -702,7 +705,7 @@ fn terminal_binding_precedence_and_fallbacks_match_node() -> Result<(), Box<dyn 
         AncestorKind::Harness
     );
     assert_eq!(
-        classify_ancestor_anchor(20, &[], &|pid| match pid {
+        classify_ancestor_anchor(20, &[], false, &|pid| match pid {
             20 => Some(ProcessRow {
                 ppid: 10,
                 command: "bash".to_owned(),
@@ -720,8 +723,8 @@ fn terminal_binding_precedence_and_fallbacks_match_node() -> Result<(), Box<dyn 
 
     // T15661: the launcher's own shell is skipped, a script shell is not.
     // T15662: a shared harness server names no single agent.
-    let under = |harness: &str, launcher_pids: &[u32]| {
-        classify_ancestor_anchor(20, launcher_pids, &|pid| match pid {
+    let walk = |harness: &str, launcher_pids: &[u32], any_harness: bool| {
+        classify_ancestor_anchor(20, launcher_pids, any_harness, &|pid| match pid {
             20 => Some(ProcessRow {
                 ppid: 10,
                 command: "dash".to_owned(),
@@ -735,7 +738,13 @@ fn terminal_binding_precedence_and_fallbacks_match_node() -> Result<(), Box<dyn 
             _ => None,
         })
     };
+    let under = |harness: &str, launcher_pids: &[u32]| walk(harness, launcher_pids, false);
     assert_eq!(under("kimi-code", &[]), AncestorKind::Shell);
+    // T15876: for a provider key, any harness above a shell may own the key.
+    for harness in ["kimi-code", "opencode serve --service"] {
+        assert_eq!(walk(harness, &[], true), AncestorKind::Harness, "{harness}");
+    }
+    assert_eq!(walk("launchd", &[], true), AncestorKind::None);
     for harness in ["kimi-code", "opencode --standalone", "agy --resume x"] {
         assert_eq!(under(harness, &[20]), AncestorKind::Harness, "{harness}");
     }
@@ -743,6 +752,213 @@ fn terminal_binding_precedence_and_fallbacks_match_node() -> Result<(), Box<dyn 
         assert_eq!(under(server, &[20]), AncestorKind::None, "{server}");
     }
 
+    Ok(())
+}
+
+/// T15876: a caller Node may refuse is never answered natively.
+#[test]
+fn unproven_callers_fall_back_to_node() -> Result<(), Box<dyn std::error::Error>> {
+    const CLAUDE: (&str, &str) = ("CLAUDE_CODE_SESSION_ID", "a");
+    const OTHER: (&str, &str) = ("CLAUDE_CODE_SESSION_ID", "b");
+    const TAB: (&str, &str) = ("TERM_SESSION_ID", "tab");
+    const FRESH: &str = "strftime('%Y-%m-%dT%H:%M:%fZ', 'now')";
+    const IDLE: &str = "strftime('%Y-%m-%dT%H:%M:%fZ', 'now', '-61 minutes')";
+
+    let dir = tempfile::tempdir()?;
+    let db_path = dir.path().join("cleo.db");
+    let wt = Path::new("/w/T1");
+    let conn = seed_migrated_project_db(&db_path)?;
+    // One session `s` named `alpha`, started by `starter`, seen at `seen`, with (key, kind, bound_by_provider) rows.
+    let resolve = |seen: &str,
+                   rows: &[(&str, &str, i64)],
+                   env: &[(&str, &str)],
+                   worktree: Option<&Path>,
+                   ancestor: AncestorKind|
+     -> Result<Result<Option<String>, String>, rusqlite::Error> {
+        conn.execute_batch(&format!(
+            "DELETE FROM main.session_terminal_bindings;
+             DELETE FROM main.tasks_sessions;
+             INSERT INTO main.tasks_sessions (id, status, grade_mode, agent_identifier, agent, started_at)
+             VALUES ('s', 'active', 0, 'alpha', 'starter', {seen});"
+        ))?;
+        for (key, kind, by_provider) in rows {
+            conn.execute(
+                "INSERT INTO main.session_terminal_bindings VALUES (?1, 'test', ?2, 's', ?3)",
+                rusqlite::params![key, kind, by_provider],
+            )?;
+        }
+        Ok(resolve_session_readonly_with_hooks(
+            &conn,
+            std::time::SystemTime::now(),
+            "",
+            worktree,
+            &|k| {
+                env.iter()
+                    .find(|(name, _)| *name == k)
+                    .map(|(_, v)| (*v).to_owned())
+            },
+            &|_| ancestor,
+        )
+        .map(|session| session.bound_session_id)
+        .map_err(|e| e.to_string()))
+    };
+    let own = ("env:CLAUDE_CODE_SESSION_ID=a", "provider", 1);
+    let alpha = ("env:CLAUDE_CODE_SESSION_ID=a|agent:alpha", "agent", 1);
+    let starter = ("env:CLAUDE_CODE_SESSION_ID=a|agent:starter", "agent", 1);
+    let beta = ("env:CLAUDE_CODE_SESSION_ID=a|agent:beta", "agent", 1);
+    let tree = ("worktree:/w/T1", "worktree", 1);
+    let by_id = ("CLEO_SESSION_ID", "s");
+    let none = AncestorKind::None;
+
+    // The owner, on every tier, also when idle for a direct binding.
+    type Case<'a> = (
+        &'a str,
+        &'a str,
+        &'a [(&'a str, &'a str, i64)],
+        &'a [(&'a str, &'a str)],
+        Option<&'a Path>,
+        AncestorKind,
+    );
+    let accepted: &[Case<'_>] = &[
+        (
+            "agent key",
+            IDLE,
+            &[alpha],
+            &[CLAUDE, ("CLEO_AGENT_ID", "alpha")],
+            None,
+            none,
+        ),
+        (
+            "agent that started it",
+            IDLE,
+            &[starter],
+            &[CLAUDE, ("CLEO_AGENT_ID", "starter")],
+            None,
+            none,
+        ),
+        ("conversation", IDLE, &[own], &[CLAUDE], None, none),
+        ("worktree", IDLE, &[own, tree], &[CLAUDE], Some(wt), none),
+        ("bare worktree", FRESH, &[tree], &[], Some(wt), none),
+        ("explicit id", IDLE, &[own], &[CLAUDE, by_id], None, none),
+        (
+            "human tab",
+            IDLE,
+            &[("env:TERM_SESSION_ID=tab", "terminal", 0)],
+            &[TAB],
+            None,
+            none,
+        ),
+    ];
+    for (label, seen, rows, env, worktree, ancestor) in accepted {
+        let got = resolve(seen, rows, env, *worktree, *ancestor)?;
+        assert_eq!(got, Ok(Some("s".to_owned())), "{label}");
+    }
+
+    let refused: &[Case<'_>] = &[
+        (
+            "crossed agent key",
+            FRESH,
+            &[beta],
+            &[CLAUDE, ("CLEO_AGENT_ID", "beta")],
+            None,
+            none,
+        ),
+        (
+            "other conversation, explicit id",
+            FRESH,
+            &[own],
+            &[OTHER, by_id],
+            None,
+            none,
+        ),
+        (
+            "other conversation, worktree",
+            FRESH,
+            &[own, tree],
+            &[OTHER],
+            Some(wt),
+            none,
+        ),
+        (
+            "other conversation, agent key only",
+            FRESH,
+            &[alpha, tree],
+            &[OTHER],
+            Some(wt),
+            none,
+        ),
+        (
+            "conversation proof row",
+            FRESH,
+            &[
+                ("env:CLAUDE_CODE_SESSION_ID=a|session:s", "provider", 1),
+                tree,
+            ],
+            &[OTHER],
+            Some(wt),
+            none,
+        ),
+        ("idle worktree", IDLE, &[tree], &[], Some(wt), none),
+        (
+            "idle agent tab",
+            IDLE,
+            &[("env:TERM_SESSION_ID=tab", "terminal", 1)],
+            &[TAB],
+            None,
+            none,
+        ),
+        (
+            "idle adopted key",
+            IDLE,
+            &[("env:CLAUDE_CODE_SESSION_ID=a", "provider", 0)],
+            &[CLAUDE],
+            None,
+            none,
+        ),
+        (
+            "maybe another harness",
+            FRESH,
+            &[own],
+            &[CLAUDE],
+            None,
+            AncestorKind::Harness,
+        ),
+        (
+            "unreadable ancestry",
+            FRESH,
+            &[own],
+            &[CLAUDE],
+            None,
+            AncestorKind::Unverifiable,
+        ),
+        (
+            "recorded process",
+            FRESH,
+            &[
+                alpha,
+                (
+                    "harness:claude:9@Mon#agent=alpha|env:CLAUDE_CODE_SESSION_ID=a",
+                    "harness",
+                    1,
+                ),
+            ],
+            &[CLAUDE, ("CLEO_AGENT_ID", "alpha")],
+            None,
+            none,
+        ),
+        (
+            "configured threshold",
+            FRESH,
+            &[tree],
+            &[("CLEO_UNOWNED_AFTER_MINUTES", "1")],
+            Some(wt),
+            none,
+        ),
+    ];
+    for (label, seen, rows, env, worktree, ancestor) in refused {
+        let got = resolve(seen, rows, env, *worktree, *ancestor)?;
+        assert!(got.is_err(), "{label}: {got:?}");
+    }
     Ok(())
 }
 

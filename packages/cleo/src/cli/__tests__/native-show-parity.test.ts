@@ -34,6 +34,7 @@ import {
   realpathSync,
   rmSync,
   statSync,
+  symlinkSync,
   writeFileSync,
 } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -179,6 +180,8 @@ describe.runIf(posix && nativeBin !== null && nodeCli !== null)(
         CLEO_HOME: join(home, 'cleo-home'),
         CLEO_WARM: '0',
         CLEO_WARM_AUTOSTART: '0',
+        // Every store here is a throwaway, also when the CLI was built in a worktree.
+        CLEO_ALLOW_WORKTREE_BUILD_MIGRATIONS: '1',
         CLEO_NO_UPDATE_NOTICE: '1',
         CLEO_EXECUTION_SESSION_ID: 't15412-parity-exec',
         ...extra,
@@ -257,6 +260,30 @@ describe.runIf(posix && nativeBin !== null && nodeCli !== null)(
         encoding: 'utf8',
         timeout: 30_000,
       });
+    }
+
+    /**
+     * Start one real session via the Node CLI, so every `session_terminal_bindings`
+     * row is created by Node's own binding code.
+     */
+    function startBoundSession(cwd: string, name: string, env: Record<string, string>): string {
+      const res = runNode(
+        cwd,
+        fixtureHome,
+        ['session', 'start', '--scope', 'global', '--name', name, '--agent', name],
+        env,
+      );
+      expect(res.status, `session start ${name}: ${res.stderr} ${res.stdout}`).toBe(0);
+      return (JSON.parse(res.stdout) as { data: { id: string } }).data.id;
+    }
+
+    /** Create a linked worktree of `project` (both git links, no git process). */
+    function linkWorktree(project: string, name: string): string {
+      const wt = join(rootDir, name);
+      mkdirSync(join(project, '.git/worktrees', name), { recursive: true });
+      mkdirSync(wt, { recursive: true });
+      writeFileSync(join(wt, '.git'), `gitdir: ${join(project, '.git/worktrees', name)}\n`);
+      return wt;
     }
 
     /** Copy a seeded fixture store into a valid standalone project root (.git + project-info.json). */
@@ -1170,23 +1197,6 @@ describe.runIf(posix && nativeBin !== null && nodeCli !== null)(
         `gitdir: ${join(bindProject, '.git/worktrees/wt-agent')}\n`,
       );
 
-      // Start one real session via Node CLI per terminal key source so every
-      // `session_terminal_bindings` row is created by Node's own binding code.
-      const startBoundSession = (
-        cwd: string,
-        name: string,
-        env: Record<string, string>,
-      ): string => {
-        const res = runNode(
-          cwd,
-          fixtureHome,
-          ['session', 'start', '--scope', 'global', '--name', name, '--agent', name],
-          env,
-        );
-        expect(res.status, `session start ${name}: ${res.stderr} ${res.stdout}`).toBe(0);
-        return (JSON.parse(res.stdout) as { data: { id: string } }).data.id;
-      };
-
       const tmuxEnv = { TMUX: '/tmp/tmux-parity,100,0', TMUX_PANE: '%1' };
       const itermEnv = { ITERM_SESSION_ID: 'w0t0p0:ITERM-PARITY-1' };
       const termEnv = { TERM_SESSION_ID: 'TERM-PARITY-1' };
@@ -1207,13 +1217,16 @@ describe.runIf(posix && nativeBin !== null && nodeCli !== null)(
       const sesGha = startBoundSession(bindProject, 'gha-sess', ghaEnv);
       const sesGitlab = startBoundSession(bindProject, 'gitlab-sess', gitlabEnv);
       const sesWorktree = startBoundSession(wtBound, 'worktree-sess', {});
-      const sesAgentClaude = startBoundSession(bindProject, 'agent-claude-sess', {
+      const sesAgentClaude = startBoundSession(bindProject, 'worker-alpha', {
         ...claudeEnv,
         CLEO_AGENT_ID: 'worker-alpha',
       });
-      const sesAgentWt = startBoundSession(wtAgent, 'agent-wt-sess', {
+      const sesAgentWt = startBoundSession(wtAgent, 'worker-beta', {
         CLEO_AGENT_ID: 'worker-beta',
       });
+      // T15876: `--agent` names the session; the caller's own name still resolves it.
+      const starterEnv = { ...claudeEnv, CLEO_AGENT_ID: 'worker-gamma' };
+      const sesStarter = startBoundSession(bindProject, 'gamma-role', starterEnv);
 
       const parityCases: Array<{
         label: string;
@@ -1326,6 +1339,12 @@ describe.runIf(posix && nativeBin !== null && nodeCli !== null)(
           env: { CLEO_AGENT_ID: 'worker-beta' },
           expectedSessionId: sesAgentWt,
         },
+        {
+          label: 'agent that started its session under another name',
+          cwd: bindProject,
+          env: starterEnv,
+          expectedSessionId: sesStarter,
+        },
       ];
 
       for (const tc of parityCases) {
@@ -1384,6 +1403,123 @@ describe.runIf(posix && nativeBin !== null && nodeCli !== null)(
         ...claudeEnv,
       });
       expect(procSpy.status, 'session with process-anchored binding must fall back').toBe(91);
+    }, 90_000);
+
+    it('T15876: native never names a session Node refuses', () => {
+      const project = copySeededProject('t15876-refusals');
+      const claude = (id: string) => ({ CLAUDE_CODE_SESSION_ID: id });
+      const tmux = (pane: string) => ({ TMUX: '/tmp/tmux-refuse,100,0', TMUX_PANE: pane });
+      const wtOwned = linkWorktree(project, 't15876-wt-owned');
+      const wtIdle = linkWorktree(project, 't15876-wt-idle');
+      const wtGone = linkWorktree(project, 't15876-wt-gone');
+
+      const owned = startBoundSession(project, 'owned', claude('owner'));
+      startBoundSession(wtOwned, 'wt-owned', claude('wt-owner'));
+      const idle = startBoundSession(wtIdle, 'wt-idle', {});
+      const gone = startBoundSession(wtGone, 'wt-gone', {});
+      startBoundSession(project, 'pane-owned', { ...claude('pane-owner'), ...tmux('%5') });
+
+      const db = new DatabaseSync(join(project, '.cleo/cleo.db'));
+      const bind = db.prepare(
+        `INSERT INTO session_terminal_bindings (binding_key, key_source, key_kind, session_id, bound_by_provider)
+         VALUES (?, ?, ?, ?, 1)`,
+      );
+      // A crossed row, as an earlier release could leave it: the agent's key names another's session.
+      bind.run(
+        'env:CLAUDE_CODE_SESSION_ID=owner|agent:crossed',
+        'CLAUDE_CODE_SESSION_ID',
+        'agent',
+        owned,
+      );
+      bind.run('harness:kimi:999999@Mon Dec 21 00:00:00 2026', 'process', 'harness', gone);
+      const old = new Date(Date.now() - 2 * 60 * 60 * 1000).toISOString();
+      db.prepare('UPDATE tasks_sessions SET started_at = ?, last_activity = ? WHERE id = ?').run(
+        old,
+        old,
+        idle,
+      );
+      db.close();
+
+      const args = ['show', activeTaskId];
+      const cases: Array<{
+        label: string;
+        cwd: string;
+        env: Record<string, string>;
+        /** `false` when native itself answers that nobody is bound. */
+        fallback?: false;
+      }> = [
+        {
+          label: 'another agent name',
+          cwd: project,
+          env: { ...claude('owner'), CLEO_AGENT_ID: 'crossed' },
+        },
+        {
+          label: 'another conversation in the worktree',
+          cwd: wtOwned,
+          env: claude('stranger'),
+        },
+        {
+          label: 'another conversation with the explicit id',
+          cwd: project,
+          env: { ...claude('stranger'), CLEO_SESSION_ID: owned },
+        },
+        { label: 'an idle session nobody proves to own', cwd: wtIdle, env: {} },
+        { label: 'a session proven gone', cwd: wtGone, env: {} },
+        {
+          label: 'a pane another conversation holds',
+          cwd: project,
+          env: { ...claude('stranger'), ...tmux('%5') },
+          fallback: false,
+        },
+      ];
+      for (const tc of cases) {
+        // Node refuses each: no session resolves for this caller.
+        const status = runNode(tc.cwd, fixtureHome, ['session', 'status'], tc.env);
+        expect(JSON.parse(status.stdout), `${tc.label}: Node refuses`).toMatchObject({
+          data: { session: { hasActiveSession: false } },
+        });
+        const nodeRes = runNode(tc.cwd, fixtureHome, args, tc.env);
+        const nativeRes = runNativeWithRealFallback(tc.cwd, fixtureHome, args, tc.env);
+        expect
+          .soft(normalizeEnvelope(nativeRes.stdout), `${tc.label}: parity`)
+          .toBe(normalizeEnvelope(nodeRes.stdout));
+        const spy = runNativeWithFallbackSpy(tc.cwd, fixtureHome, args, tc.env);
+        expect.soft(spy.status, `${tc.label}: fallback`).toBe(tc.fallback === false ? 0 : 91);
+      }
+
+      // The wrong harness: a provider id inherited by another harness's shell.
+      const kimi = join(rootDir, 'kimi');
+      symlinkSync('/bin/bash', kimi);
+      const underKimi = (command: string, commandArgs: string[], env: NodeJS.ProcessEnv) =>
+        spawnSync(kimi, ['-c', '"$@"; exit $?', 'kimi', command, ...commandArgs], {
+          cwd: project,
+          env,
+          encoding: 'utf8',
+          timeout: 30_000,
+        });
+      const cli = nodeCli as NonNullable<typeof nodeCli>;
+      const inherited = claude('owner');
+      const nodeRes = underKimi(
+        cli.cmd,
+        [...cli.prefixArgs, ...args],
+        baseEnv(fixtureHome, { CLEO_NATIVE: '0', ...inherited }),
+      );
+      expect(nodeRes.status, nodeRes.stderr).toBe(0);
+      expect(
+        (JSON.parse(nodeRes.stdout) as { meta: { sessionId?: string } }).meta.sessionId,
+        'wrong harness: Node refuses',
+      ).toBeUndefined();
+      const spy = underKimi(
+        nativeBin as string,
+        args,
+        baseEnv(fixtureHome, {
+          CLEO_NATIVE: '1',
+          CLEO_WARM_DIRECT: BIN_DIR,
+          PATH: `${fakeNodeDir}${delimiter}${process.env.PATH ?? '/usr/bin:/bin'}`,
+          ...inherited,
+        }),
+      );
+      expect.soft(spy.status, 'wrong harness: fallback').toBe(91);
     }, 90_000);
   },
 );

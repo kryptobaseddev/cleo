@@ -64,7 +64,9 @@ async function conflicts(root: string, target?: string) {
   for (const row of rows) {
     if (row.status === 'active' && sessionLastSeenMs(row) < cutoff) expired.add(row.id);
     const keys = roles.get(row.id) ?? new Set<string>();
-    for (const name of [row.handle, row.identifier, row.agent, row.owner]) {
+    // Beside a handle or identifier, `agent` names who started the session, not its role.
+    const legacy = row.handle || row.identifier ? null : row.agent;
+    for (const name of [row.handle, row.identifier, legacy, row.owner]) {
       if (name?.trim()) keys.add(`agent:${name.trim()}`);
     }
     if (row.id === seat?.sessionId) keys.add(seat.agent ? `agent:${seat.agent}` : 'lead');

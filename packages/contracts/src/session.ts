@@ -109,7 +109,12 @@ export interface Session {
   startedAt: string;
   /** ISO 8601 timestamp of when the session ended. @defaultValue undefined */
   endedAt?: string;
-  /** Agent identifier that owns this session. @defaultValue undefined */
+  /**
+   * Agent identifier that owns this session. Beside an `agentHandle` or `agentIdentifier` it is
+   * the `CLEO_AGENT_ID` that started the session under that other name.
+   *
+   * @defaultValue undefined
+   */
   agent?: string;
   /** Timestamped notes appended during the session. @defaultValue undefined */
   notes?: string[];
