@@ -94,6 +94,12 @@ export const backgroundJobs = sqliteTable(
   (table) => [
     index('idx_background_jobs_status').on(table.status),
     index('idx_background_jobs_operation').on(table.operation),
+    index('idx_background_jobs_operation_started_at').on(table.operation, table.startedAt),
+    index('idx_background_jobs_operation_status_started_at').on(
+      table.operation,
+      table.status,
+      table.startedAt,
+    ),
     index('idx_background_jobs_claimed_by').on(table.claimedBy),
     index('idx_background_jobs_started_at').on(table.startedAt),
     unique('uq_background_jobs_scoped_idempotency').on(

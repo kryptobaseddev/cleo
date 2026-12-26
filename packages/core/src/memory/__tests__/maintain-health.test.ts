@@ -267,4 +267,77 @@ describe('steward watchdog (T14751)', () => {
     const overdue = maintainHealthLine(await health(path, 3 * 24 * HOUR));
     expect(overdue).not.toMatch(/unit|scheduler/i);
   });
+
+  it('MH-9: latest attempt lookups use bounded composite indexes without full scan or temp sort (T15809)', async () => {
+    const { path } = await makeProject('indexed');
+    await createStore(path);
+    const { getNativeTasksDb } = await import('../../store/sqlite.js');
+    const { MAINTAIN_OPERATION } = await import('../maintain.js');
+    const db = getNativeTasksDb(path);
+    expect(db).toBeDefined();
+    if (!db) return;
+
+    const explain = (sql: string, params: string[]) =>
+      (db.prepare(`EXPLAIN QUERY PLAN ${sql}`).all(...params) as Array<{ detail: string }>)
+        .map((row) => row.detail)
+        .join('\n');
+
+    const overallPlan = explain(
+      'SELECT id, status, started_at, completed_at, error FROM main.background_jobs WHERE operation = ? ORDER BY started_at DESC LIMIT 1',
+      [MAINTAIN_OPERATION],
+    );
+    expect(overallPlan).toContain('idx_background_jobs_operation_started_at');
+    expect(overallPlan).not.toContain('SCAN main.background_jobs');
+    expect(overallPlan).not.toContain('TEMP B-TREE FOR ORDER BY');
+
+    for (const status of ['complete', 'failed'] as const) {
+      const statusPlan = explain(
+        'SELECT id, status, started_at, completed_at, error FROM main.background_jobs WHERE operation = ? AND status = ? ORDER BY started_at DESC LIMIT 1',
+        [MAINTAIN_OPERATION, status],
+      );
+      expect(statusPlan).toContain('idx_background_jobs_operation_status_started_at');
+      expect(statusPlan).not.toContain('SCAN main.background_jobs');
+      expect(statusPlan).not.toContain('TEMP B-TREE FOR ORDER BY');
+    }
+  });
+
+  it('MH-10: preserves overall, completed, failed, running and no-table behavior (T15809)', async () => {
+    const { path } = await makeProject('mixed');
+    await attempt(path, 'complete');
+    await attempt(path, { error: 'E_MAINTAIN_CONSOLIDATION_FAILED: disk full' });
+    // A newer running attempt must not hide the failed outcome or earlier success.
+    const { getDb } = await import('../../store/sqlite.js');
+    const { DurableJobStore } = await import('../../store/background-jobs.js');
+    const { MAINTAIN_OPERATION } = await import('../maintain.js');
+    const store = new DurableJobStore(await getDb(path), { projectId: 'p', actor: 'test' });
+    const runningId = crypto.randomUUID();
+    store.insert(runningId, MAINTAIN_OPERATION, Date.now());
+
+    const h = await health(path, HOUR);
+    expect(h.state).toBe('failing');
+    expect(h.lastAttempt?.id).toBe(runningId);
+    expect(h.lastAttempt?.status).toBe('running');
+    expect(h.lastSuccessAt).not.toBeNull();
+    expect(h.lastFailure).toMatchObject({
+      code: 'E_MAINTAIN_CONSOLIDATION_FAILED',
+      message: 'disk full',
+    });
+
+    // A store without background_jobs still reports overdue (never maintained).
+    const { DatabaseSync } = await import('node:sqlite');
+    const { readMaintainHealth } = await import('../maintain-health.js');
+    const emptyDb = new DatabaseSync(':memory:');
+    try {
+      const noTable = readMaintainHealth(emptyDb, join(path, '.cleo'));
+      expect(noTable).toMatchObject({
+        state: 'overdue',
+        overdue: true,
+        ageMs: null,
+        lastAttempt: null,
+        lastFailure: null,
+      });
+    } finally {
+      emptyDb.close();
+    }
+  });
 });

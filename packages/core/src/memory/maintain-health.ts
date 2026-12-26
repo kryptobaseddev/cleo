@@ -175,8 +175,12 @@ export function readMaintainHealth(
 ): MaintainHealth {
   const now = options.now ?? Date.now();
   const last = db ? newestAttempt(db) : undefined;
-  const success = db ? newestAttempt(db, 'complete') : undefined;
-  const failedRow = db ? newestAttempt(db, 'failed') : undefined;
+  // When no maintain attempt row exists at all, both status-filtered lookups
+  // are empty; when `last` already has the target status, reuse it directly.
+  const success =
+    db && last ? (last.status === 'complete' ? last : newestAttempt(db, 'complete')) : undefined;
+  const failedRow =
+    db && last ? (last.status === 'failed' ? last : newestAttempt(db, 'failed')) : undefined;
 
   const lastSuccessMs = success ? (success.completed_at ?? success.started_at) : null;
   const rowFailure: MaintainFailureSummary | null = failedRow
@@ -275,11 +279,12 @@ export async function readProjectMaintainHealth(
   projectRoot: string,
   options: MaintainHealthOptions = {},
 ): Promise<MaintainHealth> {
-  const [{ resolveDualScopeDbPath }, { openCleoDbSnapshot }, { resolveCleoDir }] =
+  const [{ resolveDualScopeDbPath }, { openCleoDbSnapshot }, { resolveCleoDir }, { getNativeDb }] =
     await Promise.all([
       import('../store/dual-scope-db.js'),
       import('../store/open-cleo-db.js'),
       import('../paths.js'),
+      import('../store/sqlite.js'),
     ]);
   const cleoDir = resolveCleoDir(projectRoot);
   const dbPath = resolveDualScopeDbPath('project', projectRoot);
@@ -287,6 +292,17 @@ export async function readProjectMaintainHealth(
     return readMaintainHealth(null, cleoDir, options, `no project store at ${dbPath}`);
   if (statSync(dbPath).size === 0)
     return readMaintainHealth(null, cleoDir, options, `the project store at ${dbPath} is empty`);
+  // Reuse the live in-process project handle when already open (e.g. during
+  // `cleo briefing`) to avoid opening a throwaway read-only connection and
+  // paying a redundant `sqlite_master` schema parse (~30 ms on large stores, T15809).
+  const openDb = getNativeDb(projectRoot);
+  if (openDb !== null) {
+    try {
+      return readMaintainHealth(openDb, cleoDir, options);
+    } catch {
+      // Fall through to a fresh read-only snapshot if the cached handle is unavailable.
+    }
+  }
   let snapshot: ReturnType<typeof openCleoDbSnapshot>;
   try {
     snapshot = openCleoDbSnapshot(dbPath, { readOnly: true, applyPragmas: false });
