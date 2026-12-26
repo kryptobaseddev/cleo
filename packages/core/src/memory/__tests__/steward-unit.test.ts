@@ -13,6 +13,7 @@ import {
   readFileSync,
   realpathSync,
   rmSync,
+  symlinkSync,
   writeFileSync,
 } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -24,16 +25,21 @@ import {
   defaultGlobalRoots,
   ensureStewardUnit,
   installRefusal,
+  readStewardRun,
   readStewardUnitRecord,
   readStewardUnitRefusal,
+  recordStewardRun,
   renderStewardLaunchdPlist,
   renderStewardSystemdService,
   renderStewardSystemdTimer,
   resolveCliEntry,
   runStewardTool,
   STEWARD_INTERVAL_SECONDS,
+  STEWARD_SILENT_MS,
+  STEWARD_STUCK_MS,
   type StewardRunResult,
   type StewardUnitEnv,
+  stableNodePath,
   stewardUnitBriefingLine,
   uninstallStewardUnit,
 } from '../steward-unit.js';
@@ -74,6 +80,8 @@ function makeEnv(platform: NodeJS.Platform, over: Partial<StewardUnitEnv> = {}):
     cliPath: touch('prefix', 'lib', 'node_modules', '@cleocode', 'cleo', 'bin', 'cleo.js'),
     homeDir: '/home/me',
     realHomeDir: '/home/me',
+    cleoHomeDir: '/home/me/.local/share/cleo',
+    defaultCleoHomeDir: '/home/me/.local/share/cleo',
     worktreesDir: join(root, 'cleo-home', 'worktrees'),
     globalRoots: () => [join(root, 'prefix', 'lib', 'node_modules')],
     launchAgentsDir: join(root, 'LaunchAgents'),
@@ -450,5 +458,91 @@ describe('review fixes', () => {
     expect(ensureStewardUnit({ env: dev }).status).toBe('skipped');
     expect(readStewardUnitRefusal(dev.stateDir)?.realInstall).toBe(true);
     expect(stewardUnitBriefingLine(dev.stateDir)).toMatch(/^W_STEWARD_UNIT not-installed: HOME/);
+  });
+});
+
+describe('T15926: the unit on disk is the one the owner installed', () => {
+  it('a sandbox CLEO_HOME under the real HOME never replaces or removes the unit', () => {
+    const env = makeEnv('darwin');
+    ensureStewardUnit({ env });
+    const plist = join(root, 'LaunchAgents', 'io.cleocode.maintain.plist');
+    const before = readFileSync(plist, 'utf8');
+    calls = [];
+    const sandbox = makeEnv('darwin', {
+      cleoHomeDir: join(root, 'sandbox'),
+      stateDir: join(root, 'sandbox', 'state'),
+    });
+    const result = ensureStewardUnit({ env: sandbox, force: true });
+    expect(result.status).toBe('skipped');
+    expect(result.reason).toContain(join(root, 'sandbox'));
+    expect(uninstallStewardUnit(sandbox).status).toBe('skipped');
+    expect(calls).toEqual([]);
+    expect(readFileSync(plist, 'utf8')).toBe(before);
+  });
+
+  it('refuses temporary XDG dirs on Linux', () => {
+    const env = makeEnv('linux', { env: { XDG_STATE_HOME: join(root, 'xdg') } });
+    expect(ensureStewardUnit({ env }).reason).toMatch(/^XDG_STATE_HOME .* temporary directory$/);
+    expect(calls).toEqual([]);
+  });
+
+  it.each([
+    'darwin',
+    'linux',
+  ] as const)('reports a %s unit rewritten or deleted behind the record', (platform) => {
+    const env = makeEnv(platform);
+    const unit = ensureStewardUnit({ env }).files[0] ?? '';
+    expect(stewardUnitBriefingLine(env.stateDir)).toBeNull();
+    const text = readFileSync(unit, 'utf8');
+    writeFileSync(unit, text.replaceAll(env.stateDir, '/private/tmp/sandbox/state'));
+    expect(stewardUnitBriefingLine(env.stateDir)).toMatch(
+      /^W_STEWARD_UNIT drift: .*maintain\.log; fix: cleo maintain --install-unit$/,
+    );
+    rmSync(unit);
+    expect(stewardUnitBriefingLine(env.stateDir)).toMatch(/drift: .* is missing/);
+    ensureStewardUnit({ env });
+    expect(stewardUnitBriefingLine(env.stateDir)).toBeNull();
+  });
+
+  it('reports a failed last pass until one succeeds, and a unit that never ran', () => {
+    const env = makeEnv('darwin');
+    ensureStewardUnit({ env });
+    const later = Date.now() + STEWARD_SILENT_MS + 60_000;
+    expect(stewardUnitBriefingLine(env.stateDir, later)).toContain(
+      'no pass has run since the unit',
+    );
+    // A later init reports the unit unchanged; that must not restart the clock.
+    const installedAt = readStewardUnitRecord(env.stateDir)?.installedAt;
+    ensureStewardUnit({ env });
+    expect(readStewardUnitRecord(env.stateDir)?.installedAt).toBe(installedAt);
+
+    const startedAt = new Date().toISOString();
+    recordStewardRun({ startedAt, ok: false, error: 'No CLEO project found' }, env.stateDir);
+    expect(stewardUnitBriefingLine(env.stateDir)).toMatch(
+      /^W_STEWARD_UNIT not-running: the last pass .* failed: No CLEO project found/,
+    );
+    recordStewardRun({ startedAt }, env.stateDir);
+    expect(stewardUnitBriefingLine(env.stateDir)).toBeNull();
+    expect(stewardUnitBriefingLine(env.stateDir, Date.now() + STEWARD_STUCK_MS + 1000)).toContain(
+      'never finished',
+    );
+    recordStewardRun({ startedAt, finishedAt: startedAt, ok: true }, env.stateDir);
+    expect(readStewardRun(env.stateDir)?.ok).toBe(true);
+    expect(stewardUnitBriefingLine(env.stateDir)).toBeNull();
+    expect(stewardUnitBriefingLine(env.stateDir, later)).toContain(
+      `no pass has run since ${startedAt}`,
+    );
+  });
+
+  it('pins the Homebrew opt link instead of the versioned Cellar path', () => {
+    const cellar = realpathSync(touch('brew', 'Cellar', 'node', '26.12.1', 'bin', 'node'));
+    expect(stableNodePath(cellar)).toBe(cellar);
+    const prefix = realpathSync(join(root, 'brew'));
+    mkdirSync(join(prefix, 'opt'));
+    symlinkSync(join(prefix, 'Cellar', 'node', '26.12.1'), join(prefix, 'opt', 'node'));
+    expect(stableNodePath(cellar)).toBe(join(prefix, 'opt', 'node', 'bin', 'node'));
+    const other = realpathSync(touch('brew', 'Cellar', 'node', '25.0.0', 'bin', 'node'));
+    expect(stableNodePath(other)).toBe(other);
+    expect(stableNodePath('/usr/bin/node')).toBe('/usr/bin/node');
   });
 });

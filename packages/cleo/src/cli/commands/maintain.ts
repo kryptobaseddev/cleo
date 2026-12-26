@@ -74,9 +74,13 @@ export const maintainCommand = defineCommand({
       );
       process.exit(ExitCode.INVALID_INPUT);
     }
+    const { capStewardLog, recordStewardRun } = await import('@cleocode/core/memory/steward-unit');
+    const startedAt = new Date().toISOString();
+    // T15926: recorded before any work, so a pass that dies early is reported.
+    recordStewardRun({ startedAt });
     try {
       // T14750: keep the log the scheduler unit appends to bounded.
-      (await import('@cleocode/core/memory/steward-unit')).capStewardLog();
+      capStewardLog();
       const { runMaintain } = await import('@cleocode/core/memory/maintain');
       const result = await runMaintain({
         budget: {
@@ -85,9 +89,16 @@ export const maintainCommand = defineCommand({
           ...(rssMb !== undefined && { maxRssBytes: rssMb * 1024 * 1024 }),
         },
       });
+      recordStewardRun({ startedAt, finishedAt: new Date().toISOString(), ok: true });
       cliOutput(result, { command: 'maintain', operation: 'maintain.run' });
     } catch (err) {
       const message = err instanceof Error ? err.message : String(err);
+      recordStewardRun({
+        startedAt,
+        finishedAt: new Date().toISOString(),
+        ok: false,
+        error: message,
+      });
       cliError(`maintain failed: ${message}`, ExitCode.GENERAL_ERROR, { name: 'E_INTERNAL' });
       process.exit(ExitCode.GENERAL_ERROR);
     }

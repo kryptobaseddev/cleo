@@ -28,9 +28,10 @@
  * Safe by structure, not by environment sniffing ({@link installRefusal}): the
  * unit is installed or re-pinned only when the running CLI's package sits
  * under a known global package root (npm, pnpm, the node prefix, Volta),
- * outside the CLEO worktrees dir and any CLEO source checkout, and `HOME` is
- * the user's real home. A test that spawns
- * a worktree build, or a sandbox `HOME`, never reaches launchctl or systemctl.
+ * outside the CLEO worktrees dir and any CLEO source checkout, `HOME` is the
+ * user's real home, and the CLEO data dir is the default one. A test that spawns
+ * a worktree build, a sandbox `HOME`, or a sandbox `CLEO_HOME` under the real
+ * `HOME` (T15926) never reaches launchctl or systemctl.
  *
  * @task T14750
  * @epic T14723
@@ -49,7 +50,7 @@ import {
 } from 'node:fs';
 import { homedir, tmpdir, userInfo } from 'node:os';
 import { basename, dirname, isAbsolute, join, relative, resolve } from 'node:path';
-import { getCleoHome, getCleoStateDir } from '@cleocode/paths';
+import { getCleoHome, getCleoStateDir, getDefaultCleoHome } from '@cleocode/paths';
 
 /** launchd label of the steward agent. */
 export const STEWARD_LAUNCHD_LABEL = 'io.cleocode.maintain';
@@ -59,6 +60,12 @@ export const STEWARD_SYSTEMD_UNIT = 'cleo-maintain';
 
 /** Seconds between steward runs: every six hours. */
 export const STEWARD_INTERVAL_SECONDS = 6 * 60 * 60;
+
+/** A unit whose newest pass is older than this is reported: four missed runs. */
+export const STEWARD_SILENT_MS = 4 * STEWARD_INTERVAL_SECONDS * 1000;
+
+/** A pass still unfinished after this long was killed or hangs; its budget is minutes. */
+export const STEWARD_STUCK_MS = 60 * 60 * 1000;
 
 /** Most bytes `maintain.log` may hold before it is rotated to `maintain.log.1`. */
 export const STEWARD_LOG_MAX_BYTES = 5 * 1024 * 1024;
@@ -124,6 +131,8 @@ export interface StewardUnitResult {
 export interface StewardUnitRecord extends StewardUnitResult {
   /** ISO time the outcome was recorded. */
   recordedAt: string;
+  /** ISO time the current unit was first loaded; absent in records older than T15926. */
+  installedAt?: string;
 }
 
 /** Result of running an OS tool. */
@@ -149,6 +158,10 @@ export interface StewardUnitEnv {
   homeDir: string;
   /** The user's home from the password database, independent of `HOME`. */
   realHomeDir: string;
+  /** CLEO data dir the CLI runs with; follows `CLEO_HOME`. */
+  cleoHomeDir: string;
+  /** CLEO data dir without a `CLEO_HOME` override: the one a scheduled run uses. */
+  defaultCleoHomeDir: string;
   /** Global package roots (`npm root -g`, `pnpm root -g`, the node prefix, Volta); a CLI must sit under one. */
   globalRoots: () => string[];
   /** CLEO worktrees dir; a CLI inside it is never pinned. */
@@ -286,15 +299,42 @@ export function defaultGlobalRoots(
   return roots.filter((r) => existsSync(r)).map(realOrSelf);
 }
 
+/** Whether `dir` is in the OS temporary directory. */
+function inTempDir(dir: string): boolean {
+  return isInside(dir, tmpdir());
+}
+
+/** XDG base dirs that place CLEO's data, state and units on Linux. */
+const XDG_DIR_VARS = ['XDG_DATA_HOME', 'XDG_STATE_HOME', 'XDG_CONFIG_HOME'] as const;
+
 /**
- * Why `HOME` is not the user's real home (a sandbox or temp `HOME`), or null.
+ * Why `HOME` or the CLEO data dir is a sandbox, or null.
+ *
+ * The unit is per user, not per CLEO home: a sandbox `CLEO_HOME` under the real
+ * `HOME` once replaced the owner's unit with one logging into the sandbox
+ * (T15926). A scheduled run gets no `CLEO_HOME`, so a unit installed under an
+ * override would maintain a different home than the one that installed it.
  *
  * @param env - The environment to check.
  * @returns The refusal reason, or null.
  */
-export function homeRefusal(env: Pick<StewardUnitEnv, 'homeDir' | 'realHomeDir'>): string | null {
-  if (resolve(env.homeDir) !== resolve(env.realHomeDir) || isInside(env.homeDir, tmpdir())) {
+export function homeRefusal(
+  env: Pick<
+    StewardUnitEnv,
+    'homeDir' | 'realHomeDir' | 'cleoHomeDir' | 'defaultCleoHomeDir' | 'env' | 'platform'
+  >,
+): string | null {
+  if (resolve(env.homeDir) !== resolve(env.realHomeDir) || inTempDir(env.homeDir)) {
     return `HOME (${env.homeDir}) is not the user's home (${env.realHomeDir})`;
+  }
+  if (realOrSelf(resolve(env.cleoHomeDir)) !== realOrSelf(resolve(env.defaultCleoHomeDir))) {
+    return `the CLEO home (${env.cleoHomeDir}) is not the default one (${env.defaultCleoHomeDir}) a scheduled run uses`;
+  }
+  if (env.platform === 'linux') {
+    for (const name of XDG_DIR_VARS) {
+      const dir = env.env[name];
+      if (dir && inTempDir(dir)) return `${name} (${dir}) is a temporary directory`;
+    }
   }
   return null;
 }
@@ -342,15 +382,13 @@ export function cliRefusal(
 
 /**
  * Why this machine environment must not install or re-pin the unit, or null
- * when it may: the CLI must be a real global install ({@link cliRefusal}) and
- * `HOME` the user's real home ({@link homeRefusal}).
+ * when it may: the CLI must be a real global install ({@link cliRefusal}), and
+ * `HOME` and the CLEO home the user's real ones ({@link homeRefusal}).
  *
  * @param env - The environment to check.
  * @returns The refusal reason, or null.
  */
-export function installRefusal(
-  env: Pick<StewardUnitEnv, 'cliPath' | 'homeDir' | 'realHomeDir' | 'worktreesDir' | 'globalRoots'>,
-): string | null {
+export function installRefusal(env: StewardUnitEnv): string | null {
   return cliRefusal(env) ?? homeRefusal(env);
 }
 
@@ -380,6 +418,22 @@ export function resolveCliEntry(scriptPath: string): string {
 }
 
 /**
+ * The node path to pin: Homebrew's `<prefix>/opt/<formula>/bin/node` link when
+ * the running binary is that link's target, else the binary itself. The
+ * versioned `Cellar` directory is deleted by the next `brew upgrade`, which
+ * would leave the unit pointing at nothing (T15926).
+ *
+ * @param execPath - The running node binary.
+ * @returns Absolute node path that survives a Homebrew upgrade when one exists.
+ */
+export function stableNodePath(execPath: string): string {
+  const cellar = /^(.*)\/Cellar\/([^/]+)\/[^/]+\/bin\/node$/.exec(execPath);
+  if (!cellar) return execPath;
+  const link = join(cellar[1] ?? '', 'opt', cellar[2] ?? '', 'bin', 'node');
+  return existsSync(link) && realOrSelf(link) === realOrSelf(execPath) ? link : execPath;
+}
+
+/**
  * The real machine environment: the running node and CLI, the user's
  * LaunchAgents and systemd user directories, and the CLEO state dir.
  *
@@ -400,10 +454,12 @@ export function defaultStewardUnitEnv(scriptPath = process.argv[1] ?? ''): Stewa
   const configHome = xdgConfig && isAbsolute(xdgConfig) ? xdgConfig : join(home, '.config');
   return {
     platform: process.platform,
-    nodePath: process.execPath,
+    nodePath: stableNodePath(process.execPath),
     cliPath: resolveCliEntry(scriptPath),
     homeDir: home,
     realHomeDir: realHome,
+    cleoHomeDir: getCleoHome(),
+    defaultCleoHomeDir: getDefaultCleoHome(),
     worktreesDir: join(getCleoHome(), 'worktrees'),
     globalRoots: () => defaultGlobalRoots(process.execPath, runBin, process.env, realHome),
     // launchd only loads user agents from ~/Library/LaunchAgents (T12602).
@@ -554,10 +610,25 @@ export function readStewardUnitRecord(
   }
 }
 
+/** Whether a unit with this outcome is loaded and scheduled. */
+function isActive(status: StewardUnitStatus): boolean {
+  return status === 'installed' || status === 'repinned' || status === 'unchanged';
+}
+
 /** Write the machine record; returns the result unchanged. */
 function record(env: StewardUnitEnv, result: StewardUnitResult): StewardUnitResult {
   mkdirSync(env.stateDir, { recursive: true });
-  const rec: StewardUnitRecord = { ...result, recordedAt: new Date().toISOString() };
+  const now = new Date().toISOString();
+  const active = isActive(result.status);
+  // An unchanged or re-pinned unit keeps its first load time, so a unit that never runs is seen.
+  const installedAt = active
+    ? (readStewardUnitRecord(env.stateDir)?.installedAt ?? now)
+    : undefined;
+  const rec: StewardUnitRecord = {
+    ...result,
+    recordedAt: now,
+    ...(installedAt && { installedAt }),
+  };
   writeFileSync(recordPath(env.stateDir), `${JSON.stringify(rec, null, 2)}\n`, 'utf8');
   rmSync(refusalPath(env.stateDir), { force: true });
   return result;
@@ -821,16 +892,114 @@ export function capStewardLog(
   }
 }
 
+/** The last `cleo maintain` pass on this machine, whatever started it. */
+export interface StewardRunRecord {
+  /** ISO start of the pass. */
+  startedAt: string;
+  /** ISO end; absent while it runs or after it was killed. */
+  finishedAt?: string;
+  /** Whether the pass itself finished; per-project failures are in each store. */
+  ok?: boolean;
+  /** Why the pass failed. */
+  error?: string;
+}
+
+/** Path of the last-run record. */
+function runRecordPath(stateDir: string): string {
+  return join(stateDir, 'last-run.json');
+}
+
 /**
- * One briefing line when this machine has no working steward unit: the
- * install failed or is unsupported, the owner uninstalled it, or the node
- * binary or CLI entry it pins no longer exists (a pruned node version, a
- * replaced global install, a deleted worktree).
+ * Record a pass that started or ended, so a run that dies before it reaches
+ * any project store is still reported. Never throws.
+ *
+ * @param run - The run to record.
+ * @param stateDir - Steward state dir (default: the machine's).
+ */
+export function recordStewardRun(
+  run: StewardRunRecord,
+  stateDir = join(getCleoStateDir(), 'steward'),
+): void {
+  const file = runRecordPath(stateDir);
+  const temp = `${file}.${process.pid}.tmp`;
+  try {
+    mkdirSync(stateDir, { recursive: true });
+    writeFileSync(temp, `${JSON.stringify(run, null, 2)}\n`, 'utf8');
+    renameSync(temp, file);
+  } catch {
+    // The pass and its exit code still report the outcome.
+    rmSync(temp, { force: true });
+  }
+}
+
+/**
+ * Read the last recorded pass.
  *
  * @param stateDir - Steward state dir (default: the machine's).
- * @returns The line, or null when the unit is installed or no outcome is recorded.
+ * @returns The record, or null when none was written or it is unreadable.
  */
-export function stewardUnitBriefingLine(stateDir?: string): string | null {
+export function readStewardRun(
+  stateDir = join(getCleoStateDir(), 'steward'),
+): StewardRunRecord | null {
+  try {
+    return JSON.parse(readFileSync(runRecordPath(stateDir), 'utf8')) as StewardRunRecord;
+  } catch {
+    return null;
+  }
+}
+
+/** How the unit on disk differs from its record, or null. */
+function unitDrift(rec: StewardUnitRecord, stateDir: string): string | null {
+  // The plist or the service holds the paths; the timer, listed second, only the schedule.
+  for (const [index, file] of rec.files.entries()) {
+    let text: string;
+    try {
+      text = readFileSync(file, 'utf8');
+    } catch {
+      return `${file} is missing or unreadable`;
+    }
+    if (index > 0) continue;
+    const quote = rec.platform === 'darwin' ? xml : systemdArg;
+    const log = join(stateDir, 'maintain.log');
+    const missing = [
+      ...[rec.nodePath, rec.cliPath].filter((p) => !text.includes(quote(p))),
+      ...(text.includes(rec.platform === 'darwin' ? xml(log) : log) ? [] : [log]),
+    ];
+    if (missing.length > 0) return `${file} was changed: it no longer names ${missing.join(', ')}`;
+  }
+  return null;
+}
+
+/** Why the scheduled pass is not doing its work, or null. */
+function runProblem(rec: StewardUnitRecord, stateDir: string, now: number): string | null {
+  const run = readStewardRun(stateDir);
+  if (run?.ok === false)
+    return `the last pass (${run.startedAt}) failed: ${run.error ?? 'unknown'}`;
+  const started = Date.parse(run?.startedAt ?? '');
+  if (run !== null && run.finishedAt === undefined && now - started > STEWARD_STUCK_MS)
+    return `the last pass (${run.startedAt}) never finished: it was killed or hangs`;
+  const since = Date.parse(run?.startedAt ?? rec.installedAt ?? '');
+  if (Number.isNaN(since) || now - since <= STEWARD_SILENT_MS) return null;
+  return run === null
+    ? `no pass has run since the unit was installed (${rec.installedAt})`
+    : `no pass has run since ${run.startedAt}`;
+}
+
+/**
+ * One briefing line when this machine has no working steward unit: the
+ * install failed or is unsupported, the owner uninstalled it, the node binary
+ * or CLI entry it pins no longer exists (a pruned node version, a replaced
+ * global install, a deleted worktree), the unit file no longer matches its
+ * record, or its passes fail or stopped running (T15926).
+ *
+ * @param stateDir - Steward state dir (default: the machine's).
+ * @param now - Clock, epoch ms.
+ * @returns The line, or null when the unit works or no outcome is recorded.
+ */
+export function stewardUnitBriefingLine(
+  stateDir = join(getCleoStateDir(), 'steward'),
+  now = Date.now(),
+): string | null {
   const rec = readStewardUnitRecord(stateDir);
   if (rec === null || rec.status === 'skipped') {
     // A dev checkout's refusal stays quiet; a real install that was refused is reported.
@@ -838,9 +1007,15 @@ export function stewardUnitBriefingLine(stateDir?: string): string | null {
     if (refusal === null || !refusal.realInstall) return null;
     return `W_STEWARD_UNIT not-installed: ${refusal.reason}; fix: run \`cleo upgrade\` with the installed cleo and your own HOME`;
   }
-  if (rec.status === 'installed' || rec.status === 'repinned' || rec.status === 'unchanged') {
+  if (isActive(rec.status)) {
     const gone = [rec.nodePath, rec.cliPath].filter((p) => !existsSync(p));
-    if (gone.length === 0) return null;
+    if (gone.length === 0) {
+      const drift = unitDrift(rec, stateDir);
+      if (drift !== null)
+        return `W_STEWARD_UNIT drift: ${drift}; fix: cleo maintain --install-unit`;
+      const problem = runProblem(rec, stateDir, now);
+      return problem === null ? null : `W_STEWARD_UNIT not-running: ${problem}; fix: cleo maintain`;
+    }
     return `W_STEWARD_UNIT stale-path: the steward unit pins ${gone.join(' and ')}, which no longer exist; fix: cleo upgrade (or cleo maintain --install-unit) from the installed cleo`;
   }
   if (rec.status === 'failed' || rec.status === 'unsupported') {

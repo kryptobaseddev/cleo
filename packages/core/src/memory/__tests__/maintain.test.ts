@@ -428,4 +428,22 @@ describe('cleo maintain core (T14749)', () => {
     expect(result.summary).toMatchObject({ total: 2, succeeded: 1, failed: 1 });
     expect(existsSync(join(missing.path, '.cleo', 'cleo.db'))).toBe(false);
   });
+
+  it('MT-10: a pass started outside every project still visits the registered ones (T15926)', async () => {
+    const target = await makeProject('from-root');
+    const { nexusRegister } = await import('../../nexus/registry.js');
+    await nexusRegister(target.path);
+    const { closeAllDatabases } = await import('../../store/sqlite.js');
+    await closeAllDatabases();
+    // launchd and systemd start the unit in `/`.
+    const cwd = vi.spyOn(process, 'cwd').mockReturnValue('/');
+    try {
+      const { runMaintain } = await import('../maintain.js');
+      const result = await runMaintain();
+      const visited = result.projects.find((p) => p.path.endsWith(target.path));
+      expect(visited?.status).toBe('succeeded');
+    } finally {
+      cwd.mockRestore();
+    }
+  });
 });
