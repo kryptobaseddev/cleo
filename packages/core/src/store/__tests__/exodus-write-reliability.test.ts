@@ -54,10 +54,10 @@ vi.mock('../../logger.js', () => ({
   }),
 }));
 
-// The exodus index is partially mocked: buildExodusPlan is replaced, the rest
+// The exodus plan leaf is partially mocked: buildExodusPlan is replaced, the rest
 // (runExodusMigrate / verifyMigration / sourcesPresent) keep their real impls.
-vi.mock('../exodus/index.js', async (importOriginal) => {
-  const actual = await importOriginal<typeof import('../exodus/index.js')>();
+vi.mock('../exodus/plan.js', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../exodus/plan.js')>();
   return { ...actual, buildExodusPlan: vi.fn() };
 });
 

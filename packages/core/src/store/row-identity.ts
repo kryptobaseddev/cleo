@@ -1335,8 +1335,13 @@ export function uidInsertFeeders(
 export function armRowUidTriggers(db: DatabaseSync, scope: TableScope): void {
   if (ROW_IDENTITY[scope].length === 0 || armedUidTriggers.has(db)) return;
   armedUidTriggers.add(db);
-  // Looked up per call, so a spy or shim on the prototype still sees every statement.
+  // Looked up per call when no own wrapper was installed, so a spy or shim on
+  // the prototype still sees every statement. Any own wrapper installed before
+  // arming (such as withSchemaSnapshot's observer or the worktree schema guard)
+  // is preserved in the call chain so later DDL still reaches it (T15131).
   const proto: DatabaseSync = Object.getPrototypeOf(db);
+  const ownPrepare = Object.hasOwn(db, 'prepare') ? db.prepare : null;
+  const ownExec = Object.hasOwn(db, 'exec') ? db.exec : null;
   const rawPrepare = (sql: string) => proto.prepare.call(db, sql);
   // True once the triggers were created outside a transaction: only then do
   // they outlive every ROLLBACK (TEMP DDL rolls back with its transaction).
@@ -1373,22 +1378,23 @@ export function armRowUidTriggers(db: DatabaseSync, scope: TableScope): void {
       if (!present()) installRowUidTriggers(db, scope);
       if (!inTransaction) settled = true;
     } catch (error) {
-      settled = true;
       getLogger('row-identity').error(
         { scope, err: error },
-        'row uid triggers not created; rows keep a NULL uid until a later open',
+        'row uid triggers not created; refusing identity write so no NULL uid is written',
       );
+      // @sync-invariant none:local-only temp uid trigger creation failed; fail loud before an insert writes a NULL uid
+      throw error;
     } finally {
       installing = false;
     }
   };
   db.prepare = (sql: string) => {
     create(sql);
-    return proto.prepare.call(db, sql);
+    return (ownPrepare ?? proto.prepare).call(db, sql);
   };
   db.exec = (sql: string) => {
     create(sql);
-    proto.exec.call(db, sql);
+    (ownExec ?? proto.exec).call(db, sql);
   };
 }
 
@@ -2593,7 +2599,18 @@ export function prepareRowIdentity(
     }
     return report;
   } catch (error) {
-    log.error({ scope, error }, 'row uid fill failed; rows keep a NULL uid until a later open');
+    log.error(
+      { scope, error },
+      'row uid fill failed at open; arming per-connection uid triggers for later writes',
+    );
+    if (options.triggers !== false) {
+      try {
+        registerRowUidFunction(db, scope);
+      } catch {
+        // Keep going: armRowUidTriggers still refuses identity writes loudly if trigger creation fails.
+      }
+      armRowUidTriggers(db, scope);
+    }
     return null;
   }
 }
