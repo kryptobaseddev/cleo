@@ -69,6 +69,7 @@ import type {
   ResumeProjectAnchorReference,
   ResumeProjectAnchorResolution,
   ResumeProjectAnchors,
+  ResumeUnknownHolders,
 } from '@cleocode/contracts/resume.js';
 import { BACKGROUND_JOBS_FILE, readDeclaredProjectIdentity } from '@cleocode/paths';
 import type { ProjectSyncHint } from '../cloud/project-sync-receipt.js';
@@ -916,7 +917,7 @@ export interface ResumeLeadBoard
   unscannedSessions?: number;
   omittedSessionHolds?: number;
   localOrca?: typeof workerLookup;
-  governed?: ResumeLeadView['workers']['governed'];
+  governed?: NonNullable<ResumeLeadView['workers']>['governed'];
   reviewChildTasks?: ResumeLeadView['reviewChildTasks'];
   checkpointAge?: ResumeLeadCheckpointAge;
   ownerWait?: ResumeLeadCheckpointAge['ownerWait'];
@@ -2650,8 +2651,7 @@ async function recordedWorkers(projectRoot: string): Promise<number | null> {
  * a hold or a blocker. Their count and the command that lists them always stay.
  * Holders of unknown liveness may still be working, so they go in only while the
  * action, holds, blockers, directives and status stay exactly as they are and the
- * owner wait, added later, keeps its room. A view that STOPs already fill leaves
- * them to the board (`more.board`) and the briefing.
+ * owner wait, added later, keeps its room. {@link countUnknownHolders} covers the rest.
  */
 async function fitHeldWork(
   projectRoot: string,
@@ -2683,7 +2683,7 @@ async function fitHeldWork(
       }
     }
   }
-  if (!unknownHolders) return best;
+  if (!unknownHolders) return { ...best, unknownHolders };
   const firm = (view: ResumeLeadView) =>
     JSON.stringify([
       view.savedNextAction,
@@ -2710,9 +2710,53 @@ async function fitHeldWork(
       page.floor.budget.bytes + 48 <= 8192 &&
       (!waitFitted || waitFits(page))
     )
-      return page;
+      return { ...page, unknownHolders };
   }
-  return best;
+  return { ...best, unknownHolders };
+}
+
+/**
+ * Add the holders of unknown liveness to a fitted view that had no place for them
+ * (T15912): rows if they fit, else the count and the command that lists them. Nothing
+ * already shown gives way except a worker count of zero. The count is never dropped,
+ * so like the count of jobs it may pass the ceiling, by its own few bytes.
+ */
+async function countUnknownHolders(
+  view: ResumeLeadView,
+  unknownHolders: ResumeUnknownHolders | undefined,
+  spareWorkers: boolean,
+): Promise<ResumeLeadView> {
+  if (!unknownHolders || view.unknownHolders) return view;
+  const { previewHeldWork } = await import('./orphan-recovery.js');
+  const { budget, ...body } = view;
+  const { workers, ...rest } = body;
+  const { count, leadDecides } = unknownHolders;
+  const short = { count, holders: [], read: 'cleo briefing' };
+  const pages = [
+    ...[3, 1, 0].map((rows) => ({ ...body, ...previewHeldWork({ unknownHolders }, rows) })),
+    ...(leadDecides ? [{ ...body, unknownHolders: { ...short, leadDecides } }] : []),
+    { ...body, unknownHolders: short },
+  ];
+  const last =
+    spareWorkers && workers?.recorded === 0
+      ? { ...rest, unknownHolders: short }
+      : { ...body, unknownHolders: short };
+  const size = (page: object) => Buffer.byteLength(JSON.stringify(page));
+  const page = pages.find((next) => size(next) + 48 <= 8192) ?? last;
+  const bytes = size(page);
+  const limitBytes =
+    bytes + 48 <= budget.limitBytes ? budget.limitBytes : Math.max(8192, bytes + 48);
+  return { ...page, budget: { bytes, limitBytes } };
+}
+
+/** The other session that leads now, as `agent@host`. A lapsed or unproven seat decides nothing. */
+export function liveLeadName(
+  incumbent: { state: string; head?: { agent: string; host: string } | null },
+  another: boolean,
+): string | undefined {
+  return incumbent.state === 'live' && another && incumbent.head
+    ? `${incumbent.head.agent}@${incumbent.head.host}`
+    : undefined;
 }
 
 /**
@@ -3049,10 +3093,10 @@ async function leadResumeView(
     }
     return fallback ?? view;
   };
-  const { source, floor } = await fitHeldWork(
+  const { source, floor, unknownHolders } = await fitHeldWork(
     projectRoot,
     uncut,
-    incumbent.state === 'live' && notice && head ? `${head.agent}@${head.host}` : undefined,
+    liveLeadName(incumbent, !!notice),
     read.wait,
     fitLeadView,
   );
@@ -3100,13 +3144,17 @@ async function leadResumeView(
       view.blockers.every((row, i) => alternate.blockers[i] === row) &&
       view.directives.every((row, i) => alternate.directives[i]?.text === row.text)
     )
-      return explain(alternate);
+      return countUnknownHolders(explain(alternate), unknownHolders, !read.governed);
   }
   const bytes = Buffer.byteLength(JSON.stringify(fitted));
-  return explain({
-    ...fitted,
-    budget: { bytes, limitBytes: budget.limitBytes },
-  });
+  return countUnknownHolders(
+    explain({
+      ...fitted,
+      budget: { bytes, limitBytes: budget.limitBytes },
+    }),
+    unknownHolders,
+    !read.governed,
+  );
 }
 
 function withProjectSync(view: ResumeLeadView, hint: ProjectSyncHint): ResumeLeadView {
@@ -3180,7 +3228,7 @@ export async function computeLeadContinuity(
   const { budget, ...base } = view;
   let expanded = {
     ...base,
-    ...(read.governed && { workers: { ...view.workers, governed: read.governed } }),
+    ...(read.governed && view.workers && { workers: { ...view.workers, governed: read.governed } }),
     ...(read.reviewChildTasks && { reviewChildTasks: read.reviewChildTasks }),
   };
   let bytes = Buffer.byteLength(JSON.stringify(expanded));
@@ -3596,8 +3644,8 @@ async function nameLiveLead(projectRoot: string, held: HeldWork): Promise<void> 
     projectRoot,
     readDeclaredProjectIdentity(projectRoot)?.projectId ?? null,
   );
-  if (incumbent.state === 'live' && !mine && 'head' in incumbent && incumbent.head)
-    markLiveLead(held, leadDecidesLine(`${incumbent.head.agent}@${incumbent.head.host}`));
+  const lead = liveLeadName(incumbent, !mine);
+  if (lead) markLiveLead(held, leadDecidesLine(lead));
 }
 
 async function readRegisteredJobs(projectRoot: string, warnings: string[], harnessBudget?: number) {

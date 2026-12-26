@@ -490,11 +490,20 @@ async function stillOrphaned(
   leases: string,
   opts: OrphanProbeOptions,
 ): Promise<boolean> {
+  if (!(await unchangedSince(projectRoot, session, leases))) return false;
+  return isSessionProvenGone(session.id, projectRoot, opts.isHarnessLive);
+}
+
+/** Whether the store shows no change to a session or its leases since it was judged: its row now, or null. */
+async function unchangedSince(
+  projectRoot: string,
+  session: Session,
+  leases: string,
+): Promise<Session | null> {
   const fresh = await getSession(session.id, projectRoot);
-  if (fresh?.status !== 'active') return false;
-  if (sessionLastSeenMs(fresh) > sessionLastSeenMs(session)) return false;
-  if (!(await isSessionProvenGone(session.id, projectRoot, opts.isHarnessLive))) return false;
-  return (await leaseSnapshot(projectRoot, session.id)) === leases;
+  if (fresh?.status !== 'active') return null;
+  if (sessionLastSeenMs(fresh) > sessionLastSeenMs(session)) return null;
+  return (await leaseSnapshot(projectRoot, session.id)) === leases ? fresh : null;
 }
 
 /** Run a best-effort read; a failure yields `fallback`. */
@@ -665,6 +674,20 @@ export async function closeOrphanedSessions(
   return { closed: outcome.closed.map((r) => r.view), kept: outcome.kept, failed: outcome.failed };
 }
 
+/**
+ * Run `work` in one write transaction on the project store, once this process's
+ * background writes are done (T15912). One of those writes the global store; run
+ * between two steps of `work`, it would wait for a process that holds the global
+ * store and waits for this one, and both would stall for the 30 s busy timeout.
+ */
+async function withStoreLocked<T>(projectRoot: string, work: () => Promise<T>): Promise<T> {
+  const { getTaskAccessor } = await import('../store/data-accessor.js');
+  const { settleBackgroundOps } = await import('../store/background-ops.js');
+  const accessor = await getTaskAccessor(projectRoot);
+  await settleBackgroundOps(2000);
+  return accessor.transaction(work);
+}
+
 async function closeOrphans(
   projectRoot: string,
   opts: OrphanProbeOptions,
@@ -755,18 +778,26 @@ async function closeOrphans(
       continuation = earlier.continuation;
     }
     try {
-      await updateSession(
-        session.id,
-        {
-          status: 'ended',
-          endedAt: closedAt,
-          notes: [
-            ...(session.notes ?? []),
-            `Closed by CLEO (${reason}); continuation derived from audit, claims, commits and PRs.`,
-          ],
-        },
-        projectRoot,
-      );
+      // T15912: checked and ended under one write lock, so a second closer can
+      // never rewrite the notes of a session already closed and adopted.
+      const ended = await withStoreLocked(projectRoot, async () => {
+        const fresh = await unchangedSince(projectRoot, session, leases);
+        if (!fresh) return false;
+        await updateSession(
+          session.id,
+          {
+            status: 'ended',
+            endedAt: closedAt,
+            notes: [
+              ...(fresh.notes ?? []),
+              `Closed by CLEO (${reason}); continuation derived from audit, claims, commits and PRs.`,
+            ],
+          },
+          projectRoot,
+        );
+        return true;
+      });
+      if (!ended) continue;
     } catch (err) {
       // Still active with its claims; the next reconcile retries from the handoff.
       outcome.failed.push({
@@ -1204,19 +1235,81 @@ async function claimAudited(
   });
 }
 
-/** Record on the orphan that it was adopted, so it is offered once. */
-async function recordAdoption(
+/** The session that adopted an orphan, from the orphan's notes. */
+function adopterOf(orphan: Session): string | undefined {
+  const note = orphan.notes?.find((text) => text.startsWith(ORPHAN_ADOPTED_NOTE));
+  return note?.slice(ORPHAN_ADOPTED_NOTE.length).replace(/\]$/, '');
+}
+
+/**
+ * Adopt an orphan's claims, once (T15912). One write transaction checks that
+ * nobody adopted it, records the adopter and moves every task, so of two
+ * racing agents one gets everything, and an adopter that dies or fails
+ * halfway leaves the offer and every task as they were.
+ *
+ * @returns What moved, or the session that adopted it first. Then nothing moved.
+ */
+async function adoptOnce(
   projectRoot: string,
   orphanSessionId: string,
-  adopterSessionId: string,
-): Promise<void> {
-  const orphan = await getSession(orphanSessionId, projectRoot);
-  if (!orphan) return;
-  await updateSession(
-    orphanSessionId,
-    { notes: [...(orphan.notes ?? []), `${ORPHAN_ADOPTED_NOTE}${adopterSessionId}]`] },
-    projectRoot,
-  );
+  claimant: { sessionId: string; agentId: string | null },
+): Promise<AdoptOrphanClaimsResult | { takenBy: string }> {
+  const { getTaskAccessor } = await import('../store/data-accessor.js');
+  const { CleoError } = await import('../errors.js');
+  const { ExitCode } = await import('@cleocode/contracts/exit-codes.js');
+  const accessor = await getTaskAccessor(projectRoot);
+  return withStoreLocked(projectRoot, async () => {
+    const orphan = await getSession(orphanSessionId, projectRoot);
+    const parsed = orphan?.status === 'ended' ? parseOrphanHandoff(orphan.handoffJson) : null;
+    const result: AdoptOrphanClaimsResult = {
+      sessionId: orphanSessionId,
+      adopted: [],
+      skipped: [],
+    };
+    if (!orphan || !parsed) {
+      result.skipped.push({
+        taskId: orphanSessionId,
+        reason: 'not a session CLEO closed as orphaned (see cleo resume --board: orphans)',
+      });
+      return result;
+    }
+    const adopter = adopterOf(orphan);
+    if (adopter && adopter !== claimant.sessionId) return { takenBy: adopter };
+    if (!adopter) {
+      await updateSession(
+        orphanSessionId,
+        { notes: [...(orphan.notes ?? []), `${ORPHAN_ADOPTED_NOTE}${claimant.sessionId}]`] },
+        projectRoot,
+      );
+    }
+    const open = new Set(await adoptableTasks(projectRoot, parsed.marker.claims));
+    for (const taskId of parsed.marker.claims) {
+      const task = await accessor.loadSingleTask(taskId);
+      if (task?.claim?.sessionId === claimant.sessionId) {
+        result.adopted.push(taskId);
+        continue;
+      }
+      if (!open.has(taskId)) {
+        result.skipped.push({
+          taskId,
+          reason: task?.claim ? `claimed by ${task.claim.sessionId}` : 'finished or missing',
+        });
+        continue;
+      }
+      try {
+        await claimAudited(projectRoot, taskId, claimant, {
+          fromSession: orphanSessionId,
+          reason: `orphan closed: ${parsed.marker.reason}`,
+        });
+        result.adopted.push(taskId);
+      } catch (err) {
+        // A task reserved for another agent is skipped. Any other failure undoes it all.
+        if (!(err instanceof CleoError) || err.code !== ExitCode.TASK_CLAIMED) throw err;
+        result.skipped.push({ taskId, reason: err.message });
+      }
+    }
+    return result;
+  });
 }
 
 /**
@@ -1225,11 +1318,13 @@ async function recordAdoption(
  * skipped with the reason; one the claimant already holds counts as adopted.
  * Each claim is audited (`task_claim_adopted`, with how the holder was
  * proven gone), and the orphan records the adoption so it is offered once.
+ * All of it commits together or not at all.
  *
  * @param projectRoot - Project root.
  * @param orphanSessionId - The closed orphan.
  * @param claimant - The adopting session and agent.
  * @returns What was adopted and skipped.
+ * @throws CleoError `TASK_CLAIMED`, naming the winner, when another session adopted it first.
  * @task T14996
  */
 export async function adoptOrphanClaims(
@@ -1237,46 +1332,19 @@ export async function adoptOrphanClaims(
   orphanSessionId: string,
   claimant: { sessionId: string; agentId: string | null },
 ): Promise<AdoptOrphanClaimsResult> {
-  const { getTaskAccessor } = await import('../store/data-accessor.js');
-  const accessor = await getTaskAccessor(projectRoot);
-  const orphan = await getSession(orphanSessionId, projectRoot);
-  const parsed = orphan?.status === 'ended' ? parseOrphanHandoff(orphan.handoffJson) : null;
-  const result: AdoptOrphanClaimsResult = { sessionId: orphanSessionId, adopted: [], skipped: [] };
-  if (!parsed) {
-    result.skipped.push({
-      taskId: orphanSessionId,
-      reason: 'not a session CLEO closed as orphaned (see cleo resume --board: orphans)',
-    });
-    return result;
-  }
-  // The offer is spent before any claim moves: a failure here throws with
-  // nothing adopted, never leaving an orphan that can be offered again.
-  await recordAdoption(projectRoot, orphanSessionId, claimant.sessionId);
-  const open = new Set(await adoptableTasks(projectRoot, parsed.marker.claims));
-  for (const taskId of parsed.marker.claims) {
-    const task = await accessor.loadSingleTask(taskId);
-    if (task?.claim?.sessionId === claimant.sessionId) {
-      result.adopted.push(taskId);
-      continue;
-    }
-    if (!open.has(taskId)) {
-      result.skipped.push({
-        taskId,
-        reason: task?.claim ? `claimed by ${task.claim.sessionId}` : 'finished or missing',
-      });
-      continue;
-    }
-    try {
-      await claimAudited(projectRoot, taskId, claimant, {
-        fromSession: orphanSessionId,
-        reason: `orphan closed: ${parsed.marker.reason}`,
-      });
-      result.adopted.push(taskId);
-    } catch (err) {
-      result.skipped.push({ taskId, reason: err instanceof Error ? err.message : String(err) });
-    }
-  }
-  return result;
+  const result = await adoptOnce(projectRoot, orphanSessionId, claimant);
+  if (!('takenBy' in result)) return result;
+  const { CleoError } = await import('../errors.js');
+  const { ExitCode } = await import('@cleocode/contracts/exit-codes.js');
+  // @sync-invariant none:local-only the adoption marker is compared and set in one local transaction
+  throw new CleoError(
+    ExitCode.TASK_CLAIMED,
+    `Session ${orphanSessionId} was already adopted by ${result.takenBy}. Nothing was moved.`,
+    {
+      fix: `Leave its tasks to ${result.takenBy} and run cleo next. If that session is gone too, cleo resume shows how to recover its tasks.`,
+      details: { field: 'sessionId', sessionId: orphanSessionId, adoptedBy: result.takenBy },
+    },
+  );
 }
 
 /**
@@ -1292,7 +1360,7 @@ export async function adoptOrphanClaims(
  * @param projectRoot - Project root.
  * @param orphanSessionId - The orphaned session.
  * @returns What was adopted and skipped.
- * @throws CleoError `TASK_CLAIMED` inside the grace window.
+ * @throws CleoError `TASK_CLAIMED` inside the grace window, or when another session adopted it first.
  * @throws CleoError `SESSION_UNBOUND` when the caller has no session and none can be started.
  * @task T14996
  */
@@ -1344,7 +1412,9 @@ export async function adoptSessionClaims(
       { callerSessionId: sessionId, onlySessionId: orphanSessionId, explicit: true },
       null,
     );
-    if (outcome.closed.length === 0) {
+    // Another adopter may have closed it meanwhile: the adoption below decides who wins.
+    const closed = (await getSession(orphanSessionId, projectRoot))?.status === 'ended';
+    if (outcome.closed.length === 0 && !closed) {
       const failed = outcome.failed[0];
       const reason = failed
         ? `close failed, claims kept by the session: ${failed.message}`
@@ -1475,7 +1545,7 @@ async function startImplicitSessionLocked(
   const { closed } = opts.fresh
     ? { closed: [] }
     : await closeOrphans(projectRoot, { ...opts, callerSessionId: null }, caller);
-  const match =
+  let match =
     opts.fresh || caller.harness === null
       ? null
       : await continuableOrphan(projectRoot, caller, closed);
@@ -1514,11 +1584,13 @@ async function startImplicitSessionLocked(
       return null;
     }
   }
+  // Lost to another session, the orphan is not continued: this start is simply new.
+  const taken = match
+    ? await adoptOnce(projectRoot, match.view.sessionId, { sessionId: id, agentId })
+    : null;
+  if (taken && 'takenBy' in taken) match = null;
   if (match) await updateSession(id, { previousSessionId: match.view.sessionId }, projectRoot);
-  const adopted = match
-    ? (await adoptOrphanClaims(projectRoot, match.view.sessionId, { sessionId: id, agentId }))
-        .adopted
-    : [];
+  const adopted = taken && 'adopted' in taken ? taken.adopted : [];
   const notice = match
     ? `resumed orphan ${match.view.sessionId}${adopted.length > 0 ? `, adopted claims ${adopted.join(', ')}` : ''}`
     : '';
@@ -1667,11 +1739,12 @@ export async function reconcileOnResume(
     if (isExpired()) return expire();
     if (match) {
       const agentId = bound?.session.agentIdentifier ?? process.env['CLEO_AGENT_ID'] ?? null;
-      const { adopted } = await adoptOrphanClaims(projectRoot, match.view.sessionId, {
+      const taken = await adoptOnce(projectRoot, match.view.sessionId, {
         sessionId: callerSessionId,
         agentId,
       });
-      continued = { sessionId: match.view.sessionId, adopted };
+      if ('adopted' in taken)
+        continued = { sessionId: match.view.sessionId, adopted: taken.adopted };
     }
   }
   if (isExpired()) return expire();

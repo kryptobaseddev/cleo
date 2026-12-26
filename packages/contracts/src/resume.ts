@@ -1132,8 +1132,11 @@ export interface ResumeLeadView extends DuplicateSessionReport {
    * A `notice` withholds every re-arm command. Nothing here runs a command.
    */
   harnessJobs?: { items: ResumeLeadJob[]; cli: string };
-  /** Worker dispatches this project recorded as current; null when unreadable. `read` checks them live. */
-  workers: {
+  /**
+   * Worker dispatches this project recorded as current; null when unreadable. `read` checks them live.
+   * Absent only when none are recorded and a full view needs the room.
+   */
+  workers?: {
     recorded: number | null;
     read: string;
     /** Local runners may also be registered jobs. Do not add the two counts. */

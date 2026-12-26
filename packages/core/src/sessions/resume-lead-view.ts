@@ -577,7 +577,7 @@ export function leadViewIncomplete(view: ResumeLeadView): string[] {
   if (view.pendingQuestions?.count === null) gaps.add('owner questions');
   if (view.reviewChildTasks === 'incomplete' || view.reviewChildTasks?.more)
     gaps.add('child task updates');
-  const { governed } = view.workers;
+  const governed = view.workers?.governed;
   if (governed && (governed.unknown || governed.unregistered || governed.gaps?.length))
     gaps.add('governed runs');
   if (rootsWithoutNote.some((root) => root.reason !== 'no-notes')) gaps.add('notes');

@@ -15,6 +15,7 @@ import { sessionBriefing, sessionEnd, sessionResume } from '@cleocode/core/sessi
 import { hostBackgroundJobProbe } from '@cleocode/core/sessions/background-jobs';
 import { computeBriefingRecoverySection } from '@cleocode/core/sessions/briefing';
 import * as recovery from '@cleocode/core/sessions/orphan-recovery';
+import { liveLeadName } from '@cleocode/core/sessions/resume-board';
 import {
   isBindingProcessLive,
   readProcessEntry,
@@ -54,20 +55,21 @@ const row = {
 let root: string;
 
 /** Report the lead seat through a real AgentMBX process. */
-function seat(state: 'none' | 'live') {
+function seat(state: 'none' | 'live' | 'expired') {
   const live = state === 'live';
+  const recorded = state !== 'none';
   const body = {
     key: PROJECT,
-    epoch: live ? 1 : 0,
+    epoch: recorded ? 1 : 0,
     state,
     evidence: null,
-    head: live
+    head: recorded
       ? {
           agent: 'the-lead',
           host: 'box',
           kind: 'owner',
           authority: 'owner',
-          exp: '2099-01-01T00:00:00.000Z',
+          exp: live ? '2099-01-01T00:00:00.000Z' : '2026-01-01T00:00:00.000Z',
         }
       : null,
     liveness: live
@@ -571,4 +573,51 @@ it('reports an unknown count, never none, when the check fails', async () => {
     },
   });
   expect(failed.crashedSessions).toMatchObject({ count: null, sessions: [] });
+});
+
+it('says a lead decides only while that lead is live', async () => {
+  seat('expired');
+  const view = (await resume()) as ResumeLeadView;
+  // The recorded lead is known, but its seat has lapsed.
+  expect(view.incumbent).toMatchObject({ state: 'expired', agent: 'the-lead' });
+  const summary = (await briefing()).resume;
+  for (const group of [
+    view.crashedSessions,
+    view.unknownHolders,
+    summary?.crashedSessions,
+    summary?.unknownHolders,
+  ]) {
+    expect(group?.count).toBeGreaterThan(0);
+    expect(group).not.toHaveProperty('leadDecides');
+  }
+  const head = { agent: 'the-lead', host: 'box' };
+  expect(liveLeadName({ state: 'live', head }, true)).toBe('the-lead@box');
+  expect(liveLeadName({ state: 'live', head }, false)).toBeUndefined();
+  for (const state of ['expired', 'stale', 'unknown'])
+    expect(liveLeadName({ state, head }, true)).toBeUndefined();
+});
+
+it.each([
+  25, 40,
+])('keeps the count and a read of unknown holders beside %i STOPs', async (stops) => {
+  for (let i = 0; i < stops; i++)
+    await updateTask(
+      { taskId: 'T4010', notes: `STOP ${i}. ${'Keep this rule. '.repeat(16)}` },
+      root,
+    );
+  const view = (await resume()) as ResumeLeadView;
+  expect(view.crashedSessions).toMatchObject({ count: 1, read: expect.any(String) });
+  expect(view.unknownHolders).toMatchObject({
+    count: 2,
+    read: expect.stringMatching(/^cleo briefing/),
+  });
+  expect(bytes(view)).toBeLessThanOrEqual(8192);
+  // They cost no STOP its place.
+  getNativeTasksDb(root)!.exec(
+    "UPDATE tasks_tasks SET claimed_by_session = NULL, claimed_at = NULL, lease_expires_at = NULL WHERE id IN ('T5004', 'T5005')",
+  );
+  const without = (await resume()) as ResumeLeadView;
+  expect(without).not.toHaveProperty('unknownHolders');
+  expect(view.holds).toEqual(without.holds);
+  expect(view.holds.length).toBeGreaterThan(5);
 });

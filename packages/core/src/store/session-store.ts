@@ -449,23 +449,27 @@ export async function insertHandoffEntry(
   const scope = captureProjectScope(cwd ?? getProjectRoot(), worktreeScope.getStore());
   return worktreeScope.run(scope, async () => {
     const db = await getDb(scope.worktreeRoot);
-    // The DDL has no UNIQUE on session_id (T13777): this check is the guard.
-    db.transaction((tx) => {
-      const existing = tx
-        .select({ id: schema.sessionHandoffEntries.id })
-        .from(schema.sessionHandoffEntries)
-        .where(eq(schema.sessionHandoffEntries.sessionId, sessionId))
-        .get();
-      if (existing) {
-        // @sync-invariant session.handoff.append-only a second handoff for a session is refused before any write
-        throw new CleoError(
-          ExitCode.ALREADY_EXISTS,
-          `Handoff already persisted for session '${sessionId}'. ` +
-            'session_handoff_entries is write-once (T1609).',
-        );
-      }
-      tx.insert(schema.sessionHandoffEntries).values({ sessionId, handoffJson }).run();
-    });
+    // The DDL has no UNIQUE on session_id (T13777): this check is the guard. It takes the
+    // write lock first, so a second process sees the first one's row, not a busy error (T15912).
+    db.transaction(
+      (tx) => {
+        const existing = tx
+          .select({ id: schema.sessionHandoffEntries.id })
+          .from(schema.sessionHandoffEntries)
+          .where(eq(schema.sessionHandoffEntries.sessionId, sessionId))
+          .get();
+        if (existing) {
+          // @sync-invariant session.handoff.append-only a second handoff for a session is refused before any write
+          throw new CleoError(
+            ExitCode.ALREADY_EXISTS,
+            `Handoff already persisted for session '${sessionId}'. ` +
+              'session_handoff_entries is write-once (T1609).',
+          );
+        }
+        tx.insert(schema.sessionHandoffEntries).values({ sessionId, handoffJson }).run();
+      },
+      { behavior: 'immediate' },
+    );
   });
 }
 
