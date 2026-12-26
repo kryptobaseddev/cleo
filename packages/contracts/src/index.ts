@@ -2678,6 +2678,7 @@ export type {
   ResumeSummary,
   ResumeTask,
   ResumeTaskDecision,
+  ResumeUnknownHolders,
   ResumeWait,
   ResumeWaitingOnGroups,
   SessionContinuation,

@@ -671,6 +671,17 @@ export interface GcSessionsOptions {
   isAlive?: (pid: number) => boolean;
 }
 
+/** Sessions an open worker record names with a running process. */
+export function sessionsWithRunningWorker(
+  records: readonly WorkerRecord[],
+  isAlive: (pid: number) => boolean,
+): Set<string> {
+  const live = new Set<string>();
+  for (const { sessionId, stoppedAt, pid } of records)
+    if (sessionId && stoppedAt === null && pid !== null && isAlive(pid)) live.add(sessionId);
+  return live;
+}
+
 /**
  * Sessions a live agent still runs (T14690): an open worker record naming the
  * session with a live pid, or an unexpired agent-session lease. Read-only.
@@ -680,17 +691,7 @@ async function sessionsWithLiveAgent(
   now: number,
   isAlive: (pid: number) => boolean,
 ): Promise<Set<string>> {
-  const live = new Set<string>();
-  for (const worker of records) {
-    if (
-      worker.sessionId &&
-      worker.stoppedAt === null &&
-      worker.pid !== null &&
-      isAlive(worker.pid)
-    ) {
-      live.add(worker.sessionId);
-    }
-  }
+  const live = sessionsWithRunningWorker(records, isAlive);
   const { AGENT_LEASE_MAX_LIFETIME_MS, readAgentLeasesForCleanup } = await import(
     '../resources/agent-lease.js'
   );

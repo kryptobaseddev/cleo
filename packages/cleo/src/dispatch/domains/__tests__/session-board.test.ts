@@ -635,6 +635,19 @@ describe('session.board is a read-only project query (T15277)', () => {
     expect(output.mock.calls.at(-1)?.[0]).toEqual(board);
   });
 
+  it.each([
+    ['--board', true],
+    ['--limit=5', true],
+    ['--no-prs', false],
+  ])('T15912: resume %s runs recovery: %s', async (flag, reconcile) => {
+    leadResume.mockResolvedValue(null);
+    await runCommand(resumeCommand, { rawArgs: [flag] });
+    expect(read).toHaveBeenCalledExactlyOnceWith(
+      '/local-project',
+      expect.objectContaining({ reconcile }),
+    );
+  });
+
   it('T15303 rejects compact jobs on both transports before reading', async () => {
     await runCommand(resumeCommand, { rawArgs: ['--compact', '--jobs'] });
     expect(process.exitCode).toBe(6);

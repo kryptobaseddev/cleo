@@ -9,19 +9,24 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import type { ResumeCrashedSessions, ResumeLeadView, Session, Task } from '@cleocode/contracts';
 import { capEnvelopeData } from '@cleocode/core/dispatch/mvi-projection';
-import { sessionBriefing, sessionEnd } from '@cleocode/core/session/engine-ops';
+import { recordWorker } from '@cleocode/core/orchestrate/worker-records';
+import { writeAgentLease } from '@cleocode/core/resources/agent-lease';
+import { sessionBriefing, sessionEnd, sessionResume } from '@cleocode/core/session/engine-ops';
+import { hostBackgroundJobProbe } from '@cleocode/core/sessions/background-jobs';
 import { computeBriefingRecoverySection } from '@cleocode/core/sessions/briefing';
 import * as recovery from '@cleocode/core/sessions/orphan-recovery';
 import {
   isBindingProcessLive,
   readProcessEntry,
+  resolveTerminalKeys,
   type TerminalKey,
 } from '@cleocode/core/sessions/terminal-identity';
 import { awaitBackgroundOps } from '@cleocode/core/store/background-ops';
 import { getTaskAccessor } from '@cleocode/core/store/data-accessor';
 import { captureSessionHolds } from '@cleocode/core/store/lead-directives';
-import { bindTerminalToSession } from '@cleocode/core/store/session-store';
+import { bindTerminalToSession, resolveBoundSession } from '@cleocode/core/store/session-store';
 import { closeAllDatabases, getNativeTasksDb } from '@cleocode/core/store/sqlite';
+import { taskClaim } from '@cleocode/core/tasks/engine-wrap-ops';
 import { linkTaskPr } from '@cleocode/core/tasks/pr-link';
 import { updateTask } from '@cleocode/core/tasks/update';
 import { formatProjectManifest } from '@cleocode/paths';
@@ -122,6 +127,28 @@ const harness = (id: string, pid: number, started: string): TerminalKey => ({
 });
 const crash = (id: string, taskIds: string[]) =>
   addSession(id, [provider(id), harness(id, 900001, 'Thu Jan 1 00:00:00 1970')], taskIds);
+
+/** Set when a session was last active. */
+async function lastSeen(id: string, minutesAgo: number) {
+  const accessor = await getTaskAccessor(root);
+  const [session] = await accessor.loadSessions({ id });
+  const lastActivity = new Date(Date.now() - minutesAgo * 60_000).toISOString();
+  await accessor.upsertSingleSession({ ...session!, lastActivity });
+}
+
+/** When the store says it was last active, epoch ms. */
+function seenAt(id: string): number {
+  const row = getNativeTasksDb(root)!
+    .prepare('SELECT last_activity FROM tasks_sessions WHERE id = ?')
+    .get(id);
+  return Date.parse(String(row?.['last_activity']));
+}
+
+/** Act as a new session that holds nothing. */
+async function freshCaller() {
+  await addSession('ses_20261226100009_fresh1', [], []);
+  vi.stubEnv('CLEO_SESSION_ID', 'ses_20261226100009_fresh1');
+}
 
 function manifest(anchored: boolean) {
   writeFileSync(
@@ -243,8 +270,7 @@ it('drops a finished task, and drops the session once the printed command adopte
     "UPDATE tasks_tasks SET status = 'done', pipeline_stage = 'contribution' WHERE id = 'T5002'",
   );
   expect((await resume()).crashedSessions.sessions).toEqual([{ ...row, tasks: ['T5001'] }]);
-  await addSession('ses_20261226100009_fresh1', [], []);
-  vi.stubEnv('CLEO_SESSION_ID', 'ses_20261226100009_fresh1');
+  await freshCaller();
   expect(await recovery.adoptSessionClaims(root, CRASHED)).toMatchObject({ adopted: ['T5001'] });
   expect(await resume()).not.toHaveProperty('crashedSessions');
   expect((await briefing()).resume).not.toHaveProperty('crashedSessions');
@@ -256,8 +282,7 @@ it('adopts from a crashed session nothing ever closed, which reading left open',
   await resume();
   await briefing();
   expect(await status()).toBe('active');
-  await addSession('ses_20261226100009_fresh1', [], []);
-  vi.stubEnv('CLEO_SESSION_ID', 'ses_20261226100009_fresh1');
+  await freshCaller();
   output.mockClear();
   await runCommand(claimCommand, { rawArgs: ['adopt', CRASHED] });
   expect(output.mock.calls[0]![0]).toEqual({
@@ -269,27 +294,194 @@ it('adopts from a crashed session nothing ever closed, which reading left open',
 });
 
 it('tells a reused pid from the crashed process by its start time', async () => {
-  // This live process runs under the pid the crashed session recorded, seconds ago.
+  // This live process runs under the pid the crashed session recorded.
   const reused = 'ses_20261226100011_reuse1';
   await addSession(
     reused,
     [provider('old'), harness('old', process.pid, 'Thu Jan 1 00:00:00 1970')],
     ['T5011'],
   );
-  await (await getTaskAccessor(root)).upsertSingleSession({
-    ...(await (await getTaskAccessor(root)).loadSessions({ id: reused }))[0]!,
-    lastActivity: new Date().toISOString(),
+  await lastSeen(reused, 0);
+  // Dead by start time, but active just now: named, not adoptable yet.
+  const waiting = (await resume()).crashedSessions.sessions.find(
+    (s: { sessionId: string }) => s.sessionId === reused,
+  );
+  expect(waiting).toEqual({
+    sessionId: reused,
+    tasks: ['T5011'],
+    wait: expect.stringMatching(/^Active \d+s ago\. Can be adopted from \S+Z\.$/),
   });
-  // The old session is offered at once. The session of the process now on that pid never is.
+  await lastSeen(reused, 10);
   const { crashedSessions } = (await resume()) as ResumeLeadView;
-  expect(crashedSessions?.sessions.map((s) => s.sessionId).sort()).toEqual([CRASHED, reused]);
-  await addSession('ses_20261226100009_fresh1', [], []);
-  vi.stubEnv('CLEO_SESSION_ID', 'ses_20261226100009_fresh1');
+  expect(crashedSessions?.sessions.map((s) => [s.sessionId, s.adopt]).sort()).toEqual(
+    [CRASHED, reused].map((id) => [id, `cleo claim adopt ${id}`]),
+  );
+  await freshCaller();
   expect(await recovery.adoptSessionClaims(root, reused)).toMatchObject({ adopted: ['T5011'] });
+  // The session of the process now on that pid is live, so it is never offered or adopted.
   expect(await recovery.adoptSessionClaims(root, LIVE)).toMatchObject({
     adopted: [],
     skipped: [{ taskId: LIVE, reason: expect.stringContaining('live') }],
   });
+});
+
+it('names a session active seconds ago without offering it, and adopt refuses it until the grace ends', async () => {
+  await lastSeen(CRASHED, 1);
+  await freshCaller();
+  const before = ownership();
+  const from = new Date(seenAt(CRASHED) + recovery.ORPHAN_HARNESS_GRACE_MS).toISOString();
+  const waiting = {
+    sessionId: CRASHED,
+    tasks: ['T5001', 'T5002'],
+    wait: `Active 1m ago. Can be adopted from ${from}.`,
+  };
+  expect((await resume()).crashedSessions.sessions).toEqual([waiting]);
+  expect((await briefing()).resume?.crashedSessions?.sessions).toEqual([waiting]);
+  await expect(runCommand(claimCommand, { rawArgs: ['adopt', CRASHED] })).rejects.toMatchObject({
+    fix: expect.stringContaining(from),
+  });
+  expect(ownership()).toEqual(before);
+});
+
+it('offers it at once when it was last active before this boot, and waits when boot time is unreadable', async () => {
+  await lastSeen(CRASHED, 1);
+  await freshCaller();
+  const boot = vi.spyOn(hostBackgroundJobProbe, 'bootAtMs').mockImplementation(() => {
+    throw new Error('uptime unavailable');
+  });
+  expect((await resume()).crashedSessions.sessions[0]).toHaveProperty('wait');
+  boot.mockReturnValue(Number.NaN);
+  expect((await resume()).crashedSessions.sessions[0]).toHaveProperty('wait');
+  boot.mockReturnValue(Date.now() - 30_000);
+  expect((await resume()).crashedSessions.sessions).toEqual([row]);
+  expect(await recovery.adoptSessionClaims(root, CRASHED)).toMatchObject({
+    adopted: ['T5001', 'T5002'],
+  });
+});
+
+it('moves only the named session tasks when an unbound caller adopts', async () => {
+  vi.stubEnv('CLAUDE_CODE_SESSION_ID', 'new-conversation');
+  // Two crashes with the caller's own harness signature.
+  const { harness: program } = recovery.harnessSignature(resolveTerminalKeys());
+  const [a, b] = ['ses_20261226100021_orpha1', 'ses_20261226100022_orphb1'] as const;
+  for (const [id, task] of [
+    [a, 'T5031'],
+    [b, 'T5032'],
+  ] as const) {
+    const anchor = harness(id, 900002, 'Thu Jan 1 00:00:00 1970');
+    const key = program?.startsWith('CLAUDE')
+      ? anchor.key.replace('harness:claude', 'proc')
+      : anchor.key.replace('claude', program ?? 'claude');
+    await addSession(id, [provider(id), { ...anchor, key }], [task]);
+  }
+  expect(await recovery.adoptSessionClaims(root, b)).toEqual({
+    sessionId: b,
+    adopted: ['T5032'],
+    skipped: [],
+  });
+  const accessor = await getTaskAccessor(root);
+  expect((await accessor.loadSingleTask('T5031'))?.claim?.sessionId).toBe(a);
+  expect((await accessor.loadSessions({ id: a }))[0]?.status).toBe('active');
+});
+
+it('lists holders of unknown liveness apart from crashes, with take-over only once the lease lapsed', async () => {
+  const lapsed = '2026-01-01T00:00:00.000Z';
+  const db = getNativeTasksDb(root)!;
+  db.prepare('UPDATE tasks_tasks SET lease_expires_at = ? WHERE id = ?').run(lapsed, 'T5005');
+  // An agent lease is a reservation, not proof that the worker runs.
+  writeAgentLease({
+    id: 'spawn-lease',
+    taskId: 'T5005',
+    projectRoot: root,
+    sessionId: SILENT,
+    takenAtMs: Date.now(),
+    expiresAtMs: Date.now() + 60_000,
+  });
+  const before = ownership();
+  const view = (await resume()) as ResumeLeadView;
+  const until = (await (await getTaskAccessor(root)).loadSingleTask('T5004'))?.claim
+    ?.leaseExpiresAt;
+  expect(view.unknownHolders).toEqual({
+    count: 2,
+    holders: [
+      {
+        sessionId: SILENT,
+        lastActivity: new Date(seenAt(SILENT)).toISOString(),
+        tasks: [{ id: 'T5005', takeOver: 'cleo claim T5005 --take-over' }],
+      },
+      {
+        sessionId: UNKNOWN,
+        lastActivity: new Date(seenAt(UNKNOWN)).toISOString(),
+        tasks: [{ id: 'T5004', leaseUntil: until }],
+      },
+    ],
+    read: 'cleo briefing inject --section resume --full',
+  });
+  expect((await briefing()).resume?.unknownHolders).toEqual(view.unknownHolders);
+  expect(JSON.stringify(view.crashedSessions)).not.toMatch(/T5004|T5005/);
+  expect(ownership()).toEqual(before);
+  // The printed command works, and a lease still running refuses it.
+  await freshCaller();
+  expect((await taskClaim(root, { taskId: 'T5005', takeOver: true })).success).toBe(true);
+  expect((await taskClaim(root, { taskId: 'T5004', takeOver: true })).success).toBe(false);
+  // A worker whose recorded process runs is live: neither group lists it.
+  await recordWorker(
+    {
+      taskId: 'T5004',
+      instanceId: 'worker-1',
+      agentId: 'worker-1',
+      provider: 'claude-code',
+      pid: process.pid,
+      pgid: null,
+      worktree: root,
+      leadMailbox: null,
+      sessionId: UNKNOWN,
+    },
+    root,
+  );
+  expect(await resume()).not.toHaveProperty('unknownHolders');
+});
+
+it('keeps the count of unknown holders when their rows are cut', async () => {
+  for (let i = 0; i < 30; i++)
+    await addSession(`ses_20261226120000_quiet${i}`, [], [`T${7000 + i}`]);
+  const { unknownHolders } = (await resume()) as ResumeLeadView;
+  expect(unknownHolders?.count).toBe(32);
+  expect(unknownHolders?.holders.length).toBeLessThan(32);
+  expect(unknownHolders?.read).toBe('cleo briefing inject --section resume --full');
+  const whole = await computeBriefingRecoverySection(root, 'resume');
+  expect(whole).toMatchObject({ unknownHolders: { count: 32 } });
+  expect((whole as { unknownHolders: { holders: unknown[] } }).unknownHolders.holders).toHaveLength(
+    32,
+  );
+});
+
+it("shows a crash in its own tab's plain shell, with the command that continues it", async () => {
+  const tab: TerminalKey = {
+    key: 'env:TERM_SESSION_ID=tab-1',
+    source: 'TERM_SESSION_ID',
+    kind: 'terminal',
+  };
+  const mine = 'ses_20261226100031_mytab1';
+  await addSession(
+    mine,
+    [provider(mine), harness(mine, 900003, 'Thu Jan 1 00:00:00 1970')],
+    ['T5041'],
+  );
+  await bindTerminalToSession(mine, root, [provider(mine), tab]);
+  for (const name of ['TERM_SESSION_ID', 'ITERM_SESSION_ID', 'TMUX_PANE', 'ORCA_TERMINAL_HANDLE'])
+    vi.stubEnv(name, undefined);
+  vi.stubEnv('TERM_SESSION_ID', 'tab-1');
+  const bound = await resolveBoundSession(root, undefined, { readOnly: true, skipRestart: true });
+  expect(bound?.session.id).toBe(mine);
+  const offered = { sessionId: mine, tasks: ['T5041'], resume: `cleo session resume ${mine}` };
+  expect((await resume()).crashedSessions.sessions).toContainEqual(offered);
+  expect((await briefing()).resume?.crashedSessions?.sessions).toContainEqual(offered);
+  // The command continues the session here, with its claims.
+  expect((await sessionResume(root, mine)).success).toBe(true);
+  expect(JSON.stringify((await resume()).crashedSessions)).not.toContain(mine);
+  const task = await (await getTaskAccessor(root)).loadSingleTask('T5041');
+  expect(task?.claim?.sessionId).toBe(mine);
 });
 
 it('counts a live pid whose start time cannot be read as alive, never as dead', async () => {
@@ -303,19 +495,17 @@ it('counts a live pid whose start time cannot be read as alive, never as dead', 
   ).toBe(true);
 });
 
-it('still names a crash that CLEO already closed, and never the caller itself', async () => {
+it('still names a crash that CLEO already closed', async () => {
   await recovery.closeOrphanedSessions(root);
-  expect((await resume()).crashedSessions).toMatchObject({ count: 1, sessions: [row] });
-  const again = 'ses_20261226100010_crash2';
-  await crash(again, ['T5010']);
-  vi.stubEnv('CLEO_SESSION_ID', again);
-  expect((await resume()).crashedSessions).toMatchObject({ count: 1, sessions: [row] });
+  const view = await resume();
+  expect(view.crashedSessions).toMatchObject({ count: 1, sessions: [row] });
+  expect(JSON.stringify(view.unknownHolders)).not.toContain(CRASHED);
 });
 
 it('agrees on both commands while another lead is live: shows adopt, and that the lead decides', async () => {
   seat('live');
   const before = ownership();
-  const leadDecides = 'the-lead@box is the live lead and decides who runs these adopt commands.';
+  const leadDecides = 'the-lead@box is the live lead and decides who runs these commands.';
   for (let i = 0; i < 2; i++) {
     const view = (await resume()) as ResumeLeadView;
     expect(view.notice).toContain('read-only');
@@ -375,10 +565,10 @@ it('keeps the count and one read of the rest when the budget cuts rows', async (
 });
 
 it('reports an unknown count, never none, when the check fails', async () => {
-  const failed = await recovery.readCrashedSessions(root, {
+  const failed = await recovery.readHeldWork(root, {
     isHarnessLive: () => {
       throw new Error('process table unreadable');
     },
   });
-  expect(failed).toMatchObject({ count: null, sessions: [] });
+  expect(failed.crashedSessions).toMatchObject({ count: null, sessions: [] });
 });

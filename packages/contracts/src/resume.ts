@@ -602,11 +602,43 @@ export interface ResumeCrashedSessions {
     /** Tasks beyond the ones shown. */
     moreTasks?: number;
     /** The command that claims them for the caller. It checks the session is gone first. */
-    adopt: string;
+    adopt?: string;
+    /** Instead of `adopt` inside the grace window: how recently it was active, and until when to wait. */
+    wait?: string;
+    /** Instead of `adopt` when the caller already resolves to this session: continues it. */
+    resume?: string;
   }[];
-  /** Set while another live session leads: that lead decides who runs an `adopt` command. */
+  /** Set while another live session leads: that lead decides who runs these commands. */
   leadDecides?: string;
   /** The read-only command that prints every session and task. */
+  read: string;
+}
+
+/**
+ * Sessions holding unfinished tasks that nothing proves live or gone (T15912),
+ * such as a spawned worker that recorded no process. Not a claim that they crashed.
+ */
+export interface ResumeUnknownHolders {
+  /** All of them, however many `holders` shows. */
+  count: number;
+  /** Those with a lapsed lease first, then the most recently active. Cut to the room there is. */
+  holders: {
+    sessionId: string;
+    /** When the session was last active (ISO-8601), null when its row is missing. */
+    lastActivity: string | null;
+    tasks: {
+      id: string;
+      /** The audited take-over, present only once the store would allow it. */
+      takeOver?: string;
+      /** Otherwise when the lease lapses (ISO-8601). */
+      leaseUntil?: string;
+    }[];
+    /** Tasks beyond the ones shown. */
+    moreTasks?: number;
+  }[];
+  /** Set while another live session leads: that lead decides who runs these commands. */
+  leadDecides?: string;
+  /** The read-only command that prints every holder and task. */
   read: string;
 }
 
@@ -971,11 +1003,14 @@ export interface ResumeLeadView extends DuplicateSessionReport {
   cloud?: string;
   /**
    * First when another live session holds the lead seat: names it and marks this view
-   * read-only. Every command in the view is then a read, except `crashedSessions[].adopt`.
+   * read-only. Every command in the view is then a read, except those under
+   * `crashedSessions` and `unknownHolders`.
    */
   notice?: string;
   /** Crashed sessions whose unfinished tasks wait to be adopted, whoever leads (T15912). */
   crashedSessions?: ResumeCrashedSessions;
+  /** Holders of unfinished tasks whose liveness is unknown (T15912). */
+  unknownHolders?: ResumeUnknownHolders;
   /** The saved instruction, absent when the text conflicts with the checkpoint target. */
   savedNextAction?: string;
   /** Context only. The pinned read returns the original, unsplit checkpoint. */
@@ -1431,6 +1466,8 @@ export interface ResumeSummary {
   registeredJobs?: SessionRegisteredJobs;
   /** Crashed sessions whose unfinished tasks wait to be adopted, when any (T15912). */
   crashedSessions?: ResumeCrashedSessions;
+  /** Holders of unfinished tasks whose liveness is unknown (T15912). */
+  unknownHolders?: ResumeUnknownHolders;
   /** Portable roots/index/continuation and source diagnostics, independent of recent sessions. */
   projectAnchors: ResumeProjectAnchors;
   /** Every task by lease-derived status (archived included), uncapped. */

@@ -1016,6 +1016,10 @@ describe('crash-safe sessions (T14996)', () => {
     expect((await getSession(CRASHED, env.tempDir))?.status).toBe('active');
 
     vi.stubEnv('CLEO_SESSION_ID', fresh?.sessionId ?? '');
+    // Its work may outlive the harness, so adoption waits for the grace window (T15912).
+    await expect(adoptSessionClaims(env.tempDir, CRASHED)).rejects.toThrow('was active');
+    expect((await getSession(CRASHED, env.tempDir))?.status).toBe('active');
+    await env.accessor.upsertSingleSession(session(CRASHED, Date.now() - 6 * MINUTE));
     const adopted = await adoptSessionClaims(env.tempDir, CRASHED);
     expect(adopted.adopted).toEqual(['T001', 'T002']);
     expect((await getSession(CRASHED, env.tempDir))?.status).toBe('ended');
