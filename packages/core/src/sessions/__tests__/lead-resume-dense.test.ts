@@ -262,10 +262,11 @@ describe('PRs that changed after the checkpoint (T15916)', () => {
     });
     expect(view?.checkpoint.pr?.currentHead).toBe(heads[0] === HEADS[0] ? undefined : heads[0]);
     expect(view?.statusReason).toContain(`Recheck with ${recheck} before acting.`);
-    for (const n of moved)
-      expect(view?.statusReason).toContain(
-        `PR #${n} moved since the checkpoint: saved ${HEADS[n - 334]}, now ${heads[n - 334]}.`,
-      );
+    for (const n of moved) expect(view?.statusReason).toMatch(new RegExp(`#${n}\\b.* moved since`));
+    const rows = moved.map((number) =>
+      expect.objectContaining({ number, oldSha: HEADS[number - 334], newSha: heads[number - 334] }),
+    );
+    expect(view?.prs.moved ?? view?.prs.headChanges?.rows).toEqual(rows);
     expect(view?.holds.some(({ text }) => text.includes('STOP'))).toBe(true);
   });
 
@@ -386,15 +387,17 @@ describe('an old direction that names no verifiable target (T15916)', () => {
       const page = await board();
       const view = await resume();
       expect(page.handoff.success).toBe(false);
-      const said = [page.handoff.success ? '' : page.handoff.error.message, view?.statusReason];
-      for (const text of said) {
-        if (heads === HEADS) expect(text).not.toMatch(/moved|drift/i);
-        else {
-          expect(text).toContain(
-            `PR #335 moved since the checkpoint: saved ${HEADS[1]}, now ${MOVED[1]}.`,
-          );
-          expect(text).not.toMatch(/PR #33[46] moved/);
-        }
+      const said = page.handoff.success ? '' : page.handoff.error.message;
+      if (heads === HEADS) {
+        expect(`${said} ${view?.statusReason}`).not.toMatch(/moved|drift/i);
+        expect(view?.prs.moved).toBeUndefined();
+      } else {
+        expect(said).toContain(
+          `PR #335 moved since the checkpoint: saved ${HEADS[1]}, now ${MOVED[1]}.`,
+        );
+        expect(said).not.toMatch(/PR #33[46] moved/);
+        expect(view?.statusReason).toContain('PR #335 moved since the checkpoint');
+        expect(view?.prs.moved).toEqual([{ number: 335, oldSha: HEADS[1], newSha: MOVED[1] }]);
       }
       expect(bytes(page)).toBeLessThanOrEqual(8192);
     }
@@ -416,11 +419,6 @@ describe('drift that is not a moved head (T15916)', () => {
       'CI for PR #334 went from success to failure; its head is unchanged.',
     ],
     [
-      'the receipt',
-      () => link('success'),
-      'Only the link receipt for PR #334 was refreshed; its head is unchanged.',
-    ],
-    [
       'the queue root',
       () => note('T2', 'Later progress'),
       'The latest note on T2 (the PR queue) or the project anchors changed; the linked head of PR #334 is unchanged.',
@@ -437,6 +435,21 @@ describe('drift that is not a moved head (T15916)', () => {
     const note = (await computeResumeSummary(root)).projectAnchors.continuation?.latestNote;
     expect(note).toMatchObject({ handoffState: 'drifted', driftCause: cause });
   });
+});
+
+it('does not call a checkpoint drifted when only its link receipt was refreshed (T15916)', async () => {
+  await save();
+  for (const ciState of ['failure', 'success'] as const)
+    await linkTaskPr(
+      root,
+      { taskId: 'T2', prNumber: 334 },
+      { readPr: async () => ({ headSha: HEADS[0]!, state: 'OPEN', ciState }) },
+    );
+  expect(await board()).toMatchObject({ handoffState: 'current', handoff: { success: true } });
+  expect(await resume()).toMatchObject({ status: 'checked', savedNextAction: ACTION });
+  const latest = (await computeResumeSummary(root)).projectAnchors.continuation?.latestNote;
+  expect(latest).toMatchObject({ handoffState: 'current' });
+  expect(latest).not.toHaveProperty('driftCause');
 });
 
 describe('a record that cannot be used (T15916)', () => {

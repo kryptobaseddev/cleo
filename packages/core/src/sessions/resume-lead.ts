@@ -772,7 +772,7 @@ function sourceChange(
   const pr = `PR #${saved.prNumber}`;
   const root = saved.sourceTaskIds[1];
   if (!source) return `The link or saved queue for ${pr} on ${root} no longer resolves.`;
-  const { sourceTaskIds, revisionSha, receiptId } = source.identity;
+  const { sourceTaskIds, revisionSha } = source.identity;
   if (sourceTaskIds[1] !== root) return `${pr} is now linked on ${sourceTaskIds[1]}, not ${root}.`;
   if (revisionSha !== saved.revisionSha)
     return `The link for ${pr} on ${root} now records head ${revisionSha}, saved ${saved.revisionSha}.`;
@@ -780,11 +780,9 @@ function sourceChange(
   const ci = ['success', 'failure', 'pending', 'none'].find(
     (state) => source.digest(saved, headsUnverified, saved.receiptId, state) === queueDigest,
   );
-  if (ci && (ci !== source.ciState || receiptId !== saved.receiptId))
-    return ci === source.ciState
-      ? `Only the link receipt for ${pr} was refreshed; its head is unchanged.`
-      : `CI for ${pr} went from ${ci} to ${source.ciState}; its head is unchanged.`;
-  return `The latest note on ${root} (the PR queue) or the project anchors changed; the linked head of ${pr} is unchanged${receiptId === saved.receiptId ? '' : ', though its receipt was refreshed'}.`;
+  if (ci && ci !== source.ciState)
+    return `CI for ${pr} went from ${ci} to ${source.ciState}; its head is unchanged.`;
+  return `The latest note on ${root} (the PR queue) or the project anchors changed; the linked head of ${pr} is unchanged.`;
 }
 
 /** Join only the visible task notes and, for linked checkpoints, their exact current PR receipt. */
@@ -837,8 +835,10 @@ async function readCheckpointSource(
       source &&
       source.identity.sourceTaskIds[1] === queue &&
       !(source.declaredQueue && parsed.data.headsDigest) &&
-      source.digest(saved, parsed.data.headsUnverified) === parsed.data.queueDigest &&
-      saved.receiptId === source.identity.receiptId &&
+      // A refreshed receipt for the same head, CI and queue is not drift (T15916). The digest
+      // proves everything but the receipt's own ID.
+      source.digest(saved, parsed.data.headsUnverified, saved.receiptId) ===
+        parsed.data.queueDigest &&
       saved.revisionSha === source.identity.revisionSha
     ) {
       // An automatic listing verifies revisions, never instructions in a prose root.
