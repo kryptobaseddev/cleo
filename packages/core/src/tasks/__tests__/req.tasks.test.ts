@@ -1097,6 +1097,9 @@ describe('typed requirement persistence', () => {
     );
     const before = persisted(root, 'SELECT verification_json,updated_at FROM tasks_tasks');
     const beforeBindings = persisted(root, 'SELECT * FROM tasks_evidence_ac_bindings');
+    const runner = await import('../gate-runner.js');
+    const run = runner.runTaskGates;
+    const clock = vi.spyOn(Date, 'now').mockReturnValue(Date.now());
     const context = createOperationExecutionContext(
       {
         projectId: 'requirement-verifier',
@@ -1107,7 +1110,12 @@ describe('typed requirement persistence', () => {
       },
       { deadlineAt: Date.now() + 100 },
     );
-    const startedAt = Date.now();
+    // Expire at gate entry, independent of how long task validation takes on this host.
+    const gates = vi.spyOn(runner, 'runTaskGates').mockImplementationOnce((...args) => {
+      clock.mockReturnValue(context.deadlineAt);
+      return run(...args);
+    });
+    const startedAt = performance.now();
     try {
       const result = await worktreeScope.run(
         captureProjectScope(root, { ...captureProjectScope(root, undefined), execution: context }),
@@ -1122,17 +1130,13 @@ describe('typed requirement persistence', () => {
           }),
       );
       expect(result.success).toBe(false);
-      // T12621: the deadline names the phase that ran out and the remedy.
-      // T14082: which phase it is depends on the runner's speed (a slow macOS
-      // runner ran out before the gate started), so the test asserts what
-      // retention means instead: the admitted 100 ms lifetime ended the write
-      // long before the 10 s gate could finish, never its 30 min timeout.
+      expect(gates.mock.calls[0]?.[2].execution).toBe(context);
       if (result.success) throw new Error('expected a deadline refusal');
       expect(result.error.code).toBe('E_OPERATION_DEADLINE');
-      expect(result.error.message).toMatch(
-        /reached its operation deadline during (task and evidence validation|typed gate execution)\./,
+      expect(result.error.message).toContain(
+        'reached its operation deadline during typed gate execution.',
       );
-      expect(Date.now() - startedAt).toBeLessThan(9_000);
+      expect(performance.now() - startedAt).toBeLessThan(9_000);
       expect(result.error.message).toContain('timeoutMs');
       expect(result.error.message).toContain('cleo verify T121 --run');
       expect(persisted(root, 'SELECT verification_json,updated_at FROM tasks_tasks')).toBe(before);
@@ -1142,6 +1146,8 @@ describe('typed requirement persistence', () => {
       ).toBe('[]');
       expect(() => context.assertActive()).toThrow();
     } finally {
+      gates.mockRestore();
+      clock.mockRestore();
       context.close();
     }
   });

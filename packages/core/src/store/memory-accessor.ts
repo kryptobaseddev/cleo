@@ -993,7 +993,8 @@ export class BrainDataAccessor {
     let query = this.db
       .select()
       .from(brainSchema.brainDecisions)
-      .orderBy(desc(brainSchema.brainDecisions.createdAt));
+      // Decisions have second precision. Break ties by local insertion order.
+      .orderBy(desc(brainSchema.brainDecisions.createdAt), desc(sql`rowid`));
 
     if (conditions.length > 0) {
       query = query.where(and(...conditions)) as typeof query;

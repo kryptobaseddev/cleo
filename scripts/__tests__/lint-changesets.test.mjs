@@ -169,6 +169,8 @@ async function runLint(changesetDir) {
   const child = spawn(
     process.execPath,
     [
+      // A forced exit can stall after writing the last diagnostic (#3431).
+      '--import=data:text/javascript,process.once("beforeExit", () => process.stderr.write("drained\\n"))',
       '--report-on-signal',
       '--report-signal=SIGUSR2',
       `--report-directory=${reportDir}`,
@@ -380,6 +382,8 @@ describe('scripts/lint-changesets.mjs (T9936)', () => {
     const { status, stderr } = await runLint(dir);
     expect(status).toBe(1);
     expect(stderr).toContain('t13281-colon.md');
+    expect(stderr).toContain('summary: cleo run: refuses a whole-suite run');
+    expect(stderr).toMatch(/drained\n$/);
   });
 });
 

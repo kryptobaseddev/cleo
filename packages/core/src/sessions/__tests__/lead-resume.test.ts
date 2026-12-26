@@ -15,6 +15,7 @@ import { getTaskAccessor } from '../../store/data-accessor.js';
 import {
   addLeadDirective,
   captureSessionHolds,
+  listLeadDirectives,
   retireLeadDirective,
 } from '../../store/lead-directives.js';
 import { getNativeTasksDb } from '../../store/sqlite.js';
@@ -524,6 +525,8 @@ describe('cleo resume leads with the typed handoff (T15646)', () => {
 
   it('shows 45 STOPs whole on the lead board with --prs and a matching handoff (T15642)', async () => {
     await addStops(0, 45);
+    const directives = await listLeadDirectives(root);
+    expect(new Set(directives.map((d) => d.createdAt)).size).toBe(45);
     const board = await readResumeLead(root, false, true);
     expect(bytes(board)).toBeLessThanOrEqual(8192);
     expect(board.directives?.current.map((d) => d.text)).toEqual(
