@@ -17,6 +17,7 @@ import {
   SESSION_LIVE_TTL_MS,
   sessionLastSeenMs,
   sessionsHeldByBindings,
+  startOwnSession,
   touchSessionActivity,
 } from '../store/session-store.js';
 import { getDb, getDbPath } from '../store/sqlite.js';
@@ -246,6 +247,11 @@ export async function assertSessionHolder(
   );
   if (!conflict) return;
   const { role, holder, holderBinding } = conflict;
+  // T15876: a helper that inherited the holder's name ends only its own copy and takes a new one.
+  const separate =
+    !holderBinding && role === `agent:${process.env['CLEO_AGENT_ID']?.trim()}`
+      ? `If you are another agent that inherited the name, first run 'cleo session end', then ${await startOwnSession()} Otherwise: `
+      : '';
   // @sync-invariant none:local-only duplicate resumed callers cannot act under a held identity
   throw new CleoError(
     ExitCode.SESSION_AMBIGUOUS,
@@ -255,7 +261,7 @@ export async function assertSessionHolder(
       codeName: 'E_SESSION_DUPLICATE_HOLDER',
       fix: holderBinding
         ? 'Inspect cleo session board --lead. Stop this conversation without ending the shared session.'
-        : `Inspect cleo session board --lead. If ${holder} is live, end your active copy with cleo session end --session ${id}. Otherwise retry cleo session resume ${id} after ${SESSION_LIVE_TTL_MS / 3_600_000} hours without a heartbeat, or end the stale holder from another session with cleo session end --session ${holder}.`,
+        : `${separate}Inspect cleo session board --lead. If ${holder} is live, end your active copy with cleo session end --session ${id}. Otherwise retry cleo session resume ${id} after ${SESSION_LIVE_TTL_MS / 3_600_000} hours without a heartbeat, or end the stale holder from another session with cleo session end --session ${holder}.`,
     },
   );
 }

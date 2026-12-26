@@ -46,7 +46,7 @@ import { requireActiveSession } from '../sessions/session-enforcement.js';
 import { createOperationExecutionContext, trackBackgroundOp } from '../store/background-ops.js';
 import type { DataAccessor, TransactionAccessor } from '../store/data-accessor.js';
 import { getTaskAccessor } from '../store/data-accessor.js';
-import { resolveBoundSessionId } from '../store/session-store.js';
+import { checkedEnvSessionId, resolveBoundSessionId } from '../store/session-store.js';
 import { resolveAuditActor } from '../store/sync/write-actor.js';
 import { assertTaskVersion, nextTaskVersion, taskVersion } from '../store/task-version.js';
 import {
@@ -1110,10 +1110,7 @@ export async function completeTask(
 
   const { receipt } = await wrapWithAgentSession(
     {
-      sessionId:
-        typeof process.env.CLEO_SESSION_ID === 'string' && process.env.CLEO_SESSION_ID.length > 0
-          ? process.env.CLEO_SESSION_ID
-          : undefined,
+      sessionId: (await checkedEnvSessionId(resolveOrCwd(cwd))) ?? undefined,
       agentId: resolveAuditActor(),
       projectRoot: resolveOrCwd(cwd),
       label: `complete:${options.taskId}`,

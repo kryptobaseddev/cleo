@@ -150,8 +150,8 @@ export function resolveSessionIdFromEnv(
   return null;
 }
 
-/** The env session id the current CLI caller was refused, or `null`. */
-let refusedEnvSessionId: string | null = null;
+/** What the env session id of the last CLI caller resolved to. */
+let checkedCaller: { envId: string | null; sessionId: string | null } | null = null;
 
 /**
  * Record whether the CLI caller resolved to a session (T15876), so an envelope never names
@@ -161,18 +161,19 @@ let refusedEnvSessionId: string | null = null;
  * @task T15876
  */
 export function noteCallerSession(sessionId: string | null): void {
-  refusedEnvSessionId = sessionId ? null : resolveSessionIdFromEnv();
+  checkedCaller = { envId: resolveSessionIdFromEnv(), sessionId };
 }
 
 /**
- * {@link resolveSessionIdFromEnv}, without an id {@link noteCallerSession} recorded as refused.
+ * {@link resolveSessionIdFromEnv}, corrected by what {@link noteCallerSession} recorded: the
+ * caller's own session when the env names another one, nothing when the caller was refused.
  *
  * @returns The session id to report for the caller, or `null`.
  * @task T15876
  */
 export function reportedSessionIdFromEnv(): string | null {
   const id = resolveSessionIdFromEnv();
-  return id === refusedEnvSessionId ? null : id;
+  return id !== null && id === checkedCaller?.envId ? checkedCaller.sessionId : id;
 }
 
 /**

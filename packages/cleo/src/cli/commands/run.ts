@@ -302,11 +302,12 @@ export const runCommand = defineCommand({
 
     // T15059: a long-lived server runs supervised in the background, not admitted.
     if (args.class === 'server') {
+      const { checkedEnvSessionId } = await import('@cleocode/core/store/session-store');
       const { startServerFromCli } = await import('@cleocode/core/resources/supervised-server.js');
       const started = await startServerFromCli({
         argv,
         cwd: process.cwd(),
-        sessionId: process.env.CLEO_SESSION_ID ?? null,
+        sessionId: await checkedEnvSessionId(),
         flags: {
           ceilingMb: args['ceiling-mb'],
           idleMinutes: args['idle-min'],
@@ -471,12 +472,13 @@ export const runCommand = defineCommand({
 
     let result: RunGovernedResult;
     try {
+      const { checkedEnvSessionId } = await import('@cleocode/core/store/session-store');
       result = await runGoverned({
         argv: pushHook?.argv ?? argv,
         cls,
         cwd: process.cwd(),
         env: { ...process.env, ...overlay },
-        sessionId: process.env.CLEO_SESSION_ID ?? process.env.CLAUDE_CODE_SESSION_ID ?? null,
+        sessionId: (await checkedEnvSessionId()) ?? process.env.CLAUDE_CODE_SESSION_ID ?? null,
         wait: Boolean(args.wait),
         timeoutMs,
         urgent: args.urgent === true,

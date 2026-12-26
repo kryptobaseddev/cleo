@@ -744,6 +744,21 @@ describe('crash-safe sessions (T14996)', () => {
     expect(stored.map((row) => row.body)).toEqual(bodies);
   });
 
+  it('T15876: a live pid with another start time is a reused pid: its session is closed', async () => {
+    const start = readProcessEntry(process.pid)?.startedAt ?? 'unknown';
+    for (const [id, startedAt] of [
+      ['ses_20261216080000_alive2', start],
+      ['ses_20261216080000_reused', 'Thu Jan 1 00:00:00 1970'],
+    ] as const) {
+      await env.accessor.upsertSingleSession(session(id, now - 3 * 60 * MINUTE));
+      await bindTerminalToSession(id, env.tempDir, [
+        { key: `harness:claude:${process.pid}@${startedAt}`, source: 'process', kind: 'harness' },
+      ]);
+    }
+    const { closed } = await closeOrphanedSessions(env.tempDir, { now, callerSessionId: null });
+    expect(closed.map((row) => row.sessionId)).toEqual(['ses_20261216080000_reused']);
+  });
+
   it('AC6: resume releases claims of offline agents whose harness is gone, never a live one', async () => {
     const live = 'ses_20261216080000_alive1';
     await env.accessor.upsertSingleSession(session(live, now - 3 * 60 * MINUTE));

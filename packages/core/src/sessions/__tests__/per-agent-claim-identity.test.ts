@@ -66,6 +66,7 @@ import {
   endSession,
   ensureAgentSession,
   getSession,
+  isSessionProvenGone,
   readProviderBinding,
   resolveBoundSession,
   unbindSessionTerminals,
@@ -453,6 +454,32 @@ describe('per-agent claim identity in one shared harness session (T14269)', () =
       await expect(take()).rejects.toMatchObject({ code: ExitCode.TASK_CLAIMED });
       const later = new Date(Date.now() + 31 * 60_000).toISOString();
       expect((await take(later))?.sessionId).toBe(own);
+    });
+
+    it('a reused pid proves its session gone; the same process does not', async () => {
+      const pid = Object.keys(sim.table).map(Number)[0] ?? 4242;
+      sim.table[pid] ??= simProc(pid, 1, 'claude');
+      const start = sim.table[pid]?.startedAt;
+      for (const [id, startedAt, gone] of [
+        ['ses_20260101000000_aaaaaa', start, false],
+        ['ses_20260101000000_bbbbbb', 'Thu Jan 1 00:00:00 1970', true],
+      ] as const) {
+        await createSession(
+          {
+            id,
+            name: id,
+            status: 'active',
+            scope: { type: 'global' },
+            taskWork: { taskId: null, setAt: null },
+            startedAt: new Date().toISOString(),
+          },
+          env.tempDir,
+        );
+        await bindTerminalToSession(id, env.tempDir, [
+          { key: `harness:claude:${pid}@${startedAt}`, source: 'process', kind: 'harness' },
+        ]);
+        expect(await isSessionProvenGone(id, env.tempDir), id).toBe(gone);
+      }
     });
 
     it('an old row’s agent field is no alias, even when the caller’s key names the row', async () => {

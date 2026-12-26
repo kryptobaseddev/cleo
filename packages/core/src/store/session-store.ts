@@ -11,6 +11,7 @@
  */
 
 import { execFileSync } from 'node:child_process';
+import { randomBytes } from 'node:crypto';
 import { existsSync } from 'node:fs';
 import type {
   DataAccessor,
@@ -45,7 +46,12 @@ import {
   getCurrentConnectionSessionId,
   isServingConnection,
 } from '../sessions/connection-session-handle.js';
-import { generateSessionId, resolveSessionIdFromEnv } from '../sessions/session-id.js';
+import {
+  generateSessionId,
+  noteCallerSession,
+  resolveSessionIdFromEnv,
+  SESSION_ENV_KEY_PRECEDENCE,
+} from '../sessions/session-id.js';
 import {
   bindingProcess,
   callerAgent,
@@ -1495,12 +1501,7 @@ export async function bindStartedSession(
         .run();
     if (marked && Number(marked.changes) === 1) return bound;
   }
-  // Loaded on refusal only: every store-opening command would otherwise pay for it.
-  const { shellQuote } = await import('../lib/shell-quote.js');
-  const renamed = crossed && name ? shellQuote(name) : null;
-  const start = renamed
-    ? `As a separate agent, run 'CLEO_AGENT_ID=${renamed} cleo session start --agent ${renamed}' and set CLEO_AGENT_ID=${renamed} on every later cleo command.`
-    : "As a separate agent, set CLEO_AGENT_ID=<your agent name> on every cleo command, then run 'cleo session start --agent <your agent name>'.";
+  const start = `As a separate agent, ${await startOwnSession(crossed ? name : null)}`;
   // @sync-invariant none:local-only Terminal bindings are machine-local; a held agent key stops a start here only.
   throw new CleoError(
     ExitCode.SESSION_EXISTS,
@@ -1775,10 +1776,35 @@ async function takesOverConversation(
   return !(await isSessionProvenGone(session.id, root));
 }
 
-function refuseUnbound(operation: string, reason = sessionUnboundMessage(operation)): never {
+/**
+ * Shell commands that give a caller with inherited ids its own session, runnable as printed.
+ *
+ * @param name - The caller's own agent name; a fresh one when it only inherited a name.
+ * @returns The commands, then how a shell that forgets its environment keeps them.
+ * @task T15876
+ */
+export async function startOwnSession(name?: string | null): Promise<string> {
+  // Loaded on refusal only: every store-opening command would otherwise pay for it.
+  const { shellQuote } = await import('../lib/shell-quote.js');
+  const own = shellQuote(name || `agent-${randomBytes(3).toString('hex')}`);
+  const set = `${forgetInheritedSession()}export CLEO_AGENT_ID=${own}`;
+  return `run '${set} && cleo session start --agent ${own}'. In a harness that starts a new shell for every command, put '${set}' before every later cleo command.`;
+}
+
+/** `unset … && ` for the session variables the caller inherited, or nothing. */
+function forgetInheritedSession(): string {
+  const inherited = SESSION_ENV_KEY_PRECEDENCE.filter((key) => process.env[key]);
+  return inherited.length > 0 ? `unset ${inherited.join(' ')} && ` : '';
+}
+
+function refuseUnbound(
+  operation: string,
+  reason = sessionUnboundMessage(operation),
+  fix = SESSION_UNBOUND_FIX,
+): never {
   // @sync-invariant none:local-only the caller cannot prove ownership of the local session
   throw new CleoError(ExitCode.SESSION_UNBOUND, reason, {
-    fix: SESSION_UNBOUND_FIX,
+    fix,
     alternatives: [...SESSION_UNBOUND_ALTERNATIVES],
   });
 }
@@ -3011,7 +3037,20 @@ export async function resolveBoundSession(
         if (await matchesCaller(byEnv, scope.worktreeRoot, keys, agentId))
           return { session: byEnv, via: 'env' as const };
         // A crossed explicit ID remains a conflict even past the live-session TTL.
-        if (options.writeOperation) refuseUnbound(`${options.writeOperation} as ${envId}`);
+        if (options.writeOperation) {
+          const holder = byEnv.agentIdentifier || byEnv.agentHandle;
+          const own = await lookupTerminalBinding(scope.worktreeRoot, keys, {
+            readOnly: true,
+            skipRestart: true,
+          });
+          refuseUnbound(
+            `${options.writeOperation} as ${envId}`,
+            undefined,
+            own?.session.status === 'active' && own.session.id !== envId
+              ? `${envId} is another caller's session. To act as your own session ${own.session.id}, run '${forgetInheritedSession()}cleo session status', and unset the same variables before every later cleo command.`
+              : `${envId} is another caller's session. To act as your own, ${await startOwnSession(agentId === holder ? null : agentId)}`,
+          );
+        }
         return null;
       }
       // env id named a session that does not exist — fall through to the binding.
@@ -3049,6 +3088,45 @@ export async function resolveBoundSessionId(
   options: SessionResolveOptions = {},
 ): Promise<string | null> {
   return (await resolveBoundSession(cwd, env, options))?.session.id ?? null;
+}
+
+/**
+ * The env session id a write, a renewal or an audit row may use (T15876).
+ *
+ * A child inherits `CLEO_SESSION_ID`, so the variable alone proves nothing: every place
+ * that acts on it outside the dispatcher asks here. Never throws, so a hook stays quiet.
+ *
+ * @param cwd - Working directory for DB resolution.
+ * @param env - Environment naming the caller (defaults to `process.env`).
+ * @returns The caller's session; an id with no row as it stands (it is nobody's session);
+ *   `null` when the env names none or names another caller's.
+ * @task T15876
+ */
+export async function checkedEnvSessionId(
+  cwd?: string,
+  env: Readonly<Record<string, string | undefined>> = process.env,
+): Promise<string | null> {
+  const envId = resolveSessionIdFromEnv(env);
+  if (envId === null) return null;
+  const own = await ownEnvSessionId(envId, cwd, env === process.env ? undefined : env);
+  // The envelope of a command outside the dispatcher names the same session as its write.
+  if (env === process.env) noteCallerSession(own);
+  return own;
+}
+
+async function ownEnvSessionId(
+  envId: string,
+  cwd: string | undefined,
+  env: Readonly<Record<string, string | undefined>> | undefined,
+): Promise<string | null> {
+  try {
+    const root = cwd ?? getProjectRoot();
+    if (!existsSync(getDbPath(root))) return envId;
+    const own = await resolveBoundSessionId(root, env, { readOnly: true, skipRestart: true });
+    return own ?? ((await getSession(envId, root)) ? null : envId);
+  } catch {
+    return null;
+  }
 }
 
 /** Options for session resolution (T14863). */

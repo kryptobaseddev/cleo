@@ -911,10 +911,12 @@ const workerExitCommand = defineCommand({
       process.exitCode = 6;
       return;
     }
+    const root = getProjectRoot();
+    const { checkedEnvSessionId } = await import('@cleocode/core/store/session-store');
     const target = args.instance
       ? { instanceId: args.instance }
-      : { sessionId: process.env.CLEO_SESSION_ID };
-    const data = await markWorkerExited(target, status, getProjectRoot());
+      : { sessionId: (await checkedEnvSessionId(root)) ?? undefined };
+    const data = await markWorkerExited(target, status, root);
     cliOutput({ success: true, data }, { command: 'orchestrate worker-exit' });
   },
 });

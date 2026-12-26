@@ -494,7 +494,8 @@ async function recordCarries(
   const accessor = await getTaskAccessor(projectRoot);
   const recorded = async (id: string): Promise<boolean> =>
     (await accessor.queryAuditLog({ ids: [id], limit: 1 })).length > 0;
-  const env = process.env;
+  const { checkedEnvSessionId } = await import('../store/session-store.js');
+  const sessionId = await checkedEnvSessionId(projectRoot);
   for (const { verdict, from, fingerprint } of rows) {
     const id = carryRowId(verdict.id, toHeadSha, fingerprint.patchId);
     if (await recorded(id)) continue;
@@ -504,8 +505,8 @@ async function recordCarries(
         id,
         action: REVIEW_CARRY_FORWARD_ACTION,
         taskId,
-        actor: env['CLEO_AGENT_ID'] || env['CLEO_SESSION_ID'] || 'cleo',
-        sessionId: env['CLEO_SESSION_ID'] ?? null,
+        actor: process.env['CLEO_AGENT_ID'] || sessionId || 'cleo',
+        sessionId,
         timestamp: createdAt,
         details: {
           id,
