@@ -1140,4 +1140,56 @@ describe("a listing's concurrent proof reads (T15084)", () => {
     const withOpts = (await readWorktreeProofReads([path], { requirePushed: true })).get(path);
     expect(withOpts?.commitProof).toEqual({ requirePushed: true });
   });
+
+  it('T15113 AC2: skips or defers .pnpm-store walk when not reached, and matches shared-repo commit proofs', async () => {
+    const paths = fixtures();
+    const clean = paths[0] as string;
+    const dirty = paths[1] as string;
+    const withPnpm = paths[4] as string;
+
+    // With shared projectRoot, results stay identical to unshared reads.
+    const shared = await readWorktreeProofReads(paths, { projectRoot: repo });
+    for (const path of paths) {
+      const a = disposeWorktree({
+        worktreePath: path,
+        taskId: null,
+        reason: 'test',
+        exemptRegenerable: true,
+        dryRun: true,
+        proofReads: shared.get(path),
+      });
+      const b = disposeWorktree({
+        worktreePath: path,
+        taskId: null,
+        reason: 'test',
+        exemptRegenerable: true,
+        dryRun: true,
+      });
+      expect(a).toEqual(b);
+    }
+
+    // Checkouts without .pnpm-store skip the walk (pnpmStore: false).
+    expect(shared.get(clean)?.pnpmStore).toBe(false);
+    expect(shared.get(dirty)?.pnpmStore).toBe(false);
+    // Clean checkout whose only ignored entry is .pnpm-store walks it and returns true.
+    expect(shared.get(withPnpm)?.pnpmStore).toBe(true);
+
+    // When an earlier untracked entry precedes .pnpm-store (alphabetically `.alpha-local` < `.pnpm-store`),
+    // readWorktreeProofReads defers pnpmStore (undefined) so disposeWorktree short-circuits on
+    // the earlier entry without walking .pnpm-store.
+    writeFileSync(join(withPnpm, '.alpha-local'), 'only-here\n');
+    const deferred = (await readWorktreeProofReads([withPnpm], { projectRoot: repo })).get(
+      withPnpm,
+    );
+    expect(deferred?.pnpmStore).toBeUndefined();
+    const kept = disposeWorktree({
+      worktreePath: withPnpm,
+      taskId: null,
+      reason: 'test',
+      exemptRegenerable: true,
+      dryRun: true,
+      proofReads: deferred,
+    });
+    expect(kept.keptReason).toContain('uncommitted or untracked changes');
+  });
 });

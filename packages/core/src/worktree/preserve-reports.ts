@@ -110,11 +110,42 @@ export async function preservedWorkerReports(
   } catch {
     return none;
   }
+  // T15113: pre-check whether any candidate's (taskId, digest) actually has an
+  // attachment ref through a read-only snapshot so `cleo worktree list` never
+  // triggers getDb()/healClock when no preserved report matches.
+  const pending: Array<{
+    readonly path: string;
+    readonly taskId: string;
+    readonly digest: string;
+  }> = [];
   for (const path of candidates) {
     const taskId = taskIdFromWorktreeDir(path);
     const bytes = taskId === null ? null : readWorkerReport(path);
     if (taskId === null || bytes === null) continue;
-    const digest = sha256(bytes);
+    pending.push({ path, taskId, digest: sha256(bytes) });
+  }
+  if (pending.length === 0) return none;
+  let verifyList = pending;
+  try {
+    const { existsSync } = await import('node:fs');
+    const { resolveDualScopeDbPath } = await import('../store/dual-scope-db.js');
+    const dbPath = resolveDualScopeDbPath('project', projectRoot);
+    if (existsSync(dbPath)) {
+      const { openCleoDbSnapshot } = await import('../store/open-cleo-db.js');
+      const snap = openCleoDbSnapshot(dbPath, { readOnly: true });
+      try {
+        const stmt = snap.db.prepare(
+          "SELECT 1 FROM main.attachments a JOIN main.attachment_refs r ON r.attachment_id = a.id WHERE a.sha256 = ? AND r.owner_type = 'task' AND r.owner_id = ? LIMIT 1",
+        );
+        verifyList = pending.filter((p) => stmt.get(p.digest, p.taskId) !== undefined);
+      } finally {
+        snap.close();
+      }
+    }
+  } catch {
+    // Unmigrated or mocked store: fall through to holdsReport().
+  }
+  for (const { path, taskId, digest } of verifyList) {
     if ((await holdsReport(projectRoot, taskId, digest)) !== null)
       byPath.set(canonical(path), [digest]);
   }
