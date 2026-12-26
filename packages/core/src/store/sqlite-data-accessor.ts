@@ -3873,15 +3873,15 @@ async function createOwnedSqliteDataAccessor(
             return null;
           }
           const renewing = before?.sessionId === request.sessionId;
+          const agentId = request.agentId ?? (renewing ? (before?.agentId ?? null) : null);
+          const epoch = before?.epoch ?? task.claimEpoch ?? 0;
+          const nextEpoch = request.mode === 'renew' ? epoch : epoch + 1;
           const lease: TaskClaim = {
             sessionId: request.sessionId,
-            agentId: request.agentId ?? (renewing ? (before?.agentId ?? null) : null),
+            agentId,
             claimedAt: renewing && before ? before.claimedAt : now,
             leaseExpiresAt: leaseExpiresAtFrom(now, request.leaseMs ?? taskClaimLeaseMs()),
-            epoch:
-              request.mode === 'renew'
-                ? (before?.epoch ?? task.claimEpoch ?? 0)
-                : (before?.epoch ?? task.claimEpoch ?? 0) + 1,
+            epoch: nextEpoch,
           };
           await accessor.updateTaskFields(
             taskId,
@@ -3896,6 +3896,18 @@ async function createOwnedSqliteDataAccessor(
             // move the version another writer holds for --if-match.
             { claim: guard, keepVersion: renewing },
           );
+          // Fence stale writers on every acquire, but keep this live dispatch able to report.
+          if (
+            request.mode === 'acquire' &&
+            renewing &&
+            before?.agentId === agentId &&
+            agentId !== null &&
+            epoch > 0 &&
+            !isClaimExpired(before, now)
+          ) {
+            const { advanceWorkerClaimEpoch } = await import('../orchestrate/worker-records.js');
+            advanceWorkerClaimEpoch(await getDb(cwd), taskId, before, nextEpoch);
+          }
           if (request.mode !== 'renew') {
             getNativeTasksDb(cwd)
               ?.prepare(

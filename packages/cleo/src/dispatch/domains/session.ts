@@ -377,6 +377,7 @@ async function sessionBoardOp(
       data: {
         leadTransfer: board.leadTransfer,
         unchanged: true,
+        ...(board.cloud && { cloud: board.cloud }),
         authority: board.authority,
         projectId: board.projectId,
         incumbent: board.incumbent,
