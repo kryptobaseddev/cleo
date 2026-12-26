@@ -71,6 +71,7 @@ import type {
   ResumeProjectAnchors,
 } from '@cleocode/contracts/resume.js';
 import { BACKGROUND_JOBS_FILE, readDeclaredProjectIdentity } from '@cleocode/paths';
+import type { ProjectSyncHint } from '../cloud/project-sync-receipt.js';
 import { readProjectLessonPreview, readTaskMemoryPreview } from '../memory/lessons.js';
 import type { DataAccessor } from '../store/data-accessor.js';
 import { getTaskAccessor } from '../store/data-accessor.js';
@@ -857,6 +858,13 @@ function checkSummaries(ci: ResumeLeadChecks) {
   ];
 }
 
+// Only a visible receipt participates in the recheck, never the age on the reader's clock.
+function cloudCursor(cursor: string | null, hint: ProjectSyncHint) {
+  return (
+    cursor && 'lead.' + hash('sha256', JSON.stringify([cursor, hint.key ?? hint.text]), 'base64url')
+  );
+}
+
 type LeadSnapshot = Awaited<ReturnType<typeof projectLeadSnapshot>>;
 
 type LeadHeads = NonNullable<
@@ -903,6 +911,7 @@ export async function readLeadHeadPage(root: string, cursor: string) {
  */
 export interface ResumeLeadBoard
   extends Omit<LeadSnapshot, 'mcp' | 'next' | 'withheldRead' | 'prCheck'> {
+  cloud?: string;
   mcp?: string;
   next?: LeadSnapshot['next'];
   withheldRead?: string;
@@ -936,7 +945,7 @@ export async function readResumeLead(
   compact = false,
   refresh = false,
 ): Promise<ResumeLeadBoard> {
-  const { board, live, saved, wait } = await readLeadWithWait(
+  const { board, live, saved, wait, cloud } = await readLeadWithWait(
     projectRoot,
     mbx,
     prs,
@@ -967,7 +976,7 @@ export async function readResumeLead(
     };
     return Buffer.byteLength(JSON.stringify(expanded)) <= limit ? expanded : page;
   };
-  const finish = async (page: ResumeLeadBoard): Promise<ResumeLeadBoard> => {
+  const withChecks = async (page: ResumeLeadBoard): Promise<ResumeLeadBoard> => {
     let result = await explain(page);
     const first = result.roots[0];
     const direction = result.ambiguousDirection;
@@ -1019,6 +1028,17 @@ export async function readResumeLead(
       if (Buffer.byteLength(JSON.stringify(terse)) <= ceiling) return terse;
     }
     return result;
+  };
+  const finish = async (page: ResumeLeadBoard): Promise<ResumeLeadBoard> => {
+    const result = await withChecks(page);
+    const expanded = {
+      ...result,
+      cloud: cloud.text,
+      recheckCursor: cloudCursor(result.recheckCursor, cloud),
+    };
+    return Buffer.byteLength(JSON.stringify(expanded)) + (cloud.ageReserve ?? 0) <= limit
+      ? expanded
+      : result;
   };
   if (saved) {
     const { recovery, ...age } = saved;
@@ -1396,6 +1416,7 @@ async function readLeadBoard(
     board: withChildReports(),
     reviewChildTasks: reports?.reviewChildTasks,
     anchors: input.a,
+    cloud: input.cloud,
     governed: governed?.summary,
     plain,
     pages: input.pages,
@@ -1659,15 +1680,20 @@ async function leadInputs(
     : { incumbent: { state: 'skipped' as const }, held: false, waitSeat: null };
   const waitSeat = previousObservation === undefined ? seat.waitSeat : previousObservation;
   const bindings = await readCheckpointBindings(projectRoot, Date.parse(now), found, waitSeat);
-  const live = prs
-    ? await readLeadPrHeads(
-        projectRoot,
-        target ? [target] : [],
-        'withChecks',
-        [...bindings.heads.keys()],
-        bindings.heads.size ? (found.savedAt ?? bindings.checkpoint?.at) : undefined,
-      )
-    : undefined;
+  const [live, cloud] = await Promise.all([
+    prs
+      ? readLeadPrHeads(
+          projectRoot,
+          target ? [target] : [],
+          'withChecks',
+          [...bindings.heads.keys()],
+          bindings.heads.size ? (found.savedAt ?? bindings.checkpoint?.at) : undefined,
+        )
+      : undefined,
+    import('../cloud/project-sync-receipt.js')
+      .then(({ projectSyncHint }) => projectSyncHint(projectRoot, db))
+      .catch((): ProjectSyncHint => ({ text: 'Project sync unknown. Check cleo cloud status.' })),
+  ]);
   const ambiguous =
     saved && saved.sourceTaskIds[0] === continuation
       ? ambiguousDirection(saved, note, handoffRead, seat.incumbent.state === 'live' && !seat.held)
@@ -1682,6 +1708,7 @@ async function leadInputs(
     observation: seat.incumbent,
     waitSeat,
     live,
+    cloud,
     ...checkpointEvidence(bindings, live),
     open: stateCounts(
       db
@@ -2933,6 +2960,14 @@ async function leadResumeView(
   });
 }
 
+function withProjectSync(view: ResumeLeadView, hint: ProjectSyncHint): ResumeLeadView {
+  const { budget, ...body } = view;
+  const expanded = { ...body, cloud: hint.text, cursor: cloudCursor(view.cursor, hint) };
+  const bytes = Buffer.byteLength(JSON.stringify(expanded));
+  if (bytes + 48 + (hint.ageReserve ?? 0) > budget.limitBytes) return view;
+  return { ...expanded, budget: { ...budget, bytes } };
+}
+
 /**
  * The lead's typed handoff, first and within a few KB (T15646). An ended session
  * adds only a STOP or HOLD it left, so none can displace the handoff.
@@ -2990,7 +3025,8 @@ export async function computeLeadContinuity(
   }
   const read = await readLeadWithWait(projectRoot, false, prs, false, false, seat.waitSeat);
   const view = await leadResumeView(projectRoot, read, prs, incumbent, notice, recovery);
-  if (!view || (!read.governed && !read.reviewChildTasks)) return view;
+  if (!view) return view;
+  if (!read.governed && !read.reviewChildTasks) return withProjectSync(view, read.cloud);
   // Only spend spare bytes on worker counts and child IDs after fitting the original evidence.
   const { budget, ...base } = view;
   let expanded = {
@@ -3030,10 +3066,13 @@ export async function computeLeadContinuity(
       cursor: null,
       budget: { ...budget, bytes: Buffer.byteLength(JSON.stringify({ ...base, cursor: null })) },
     };
-  return {
-    ...expanded,
-    budget: { bytes, limitBytes: bytes + 48 > budget.limitBytes ? 8192 : budget.limitBytes },
-  };
+  return withProjectSync(
+    {
+      ...expanded,
+      budget: { bytes, limitBytes: bytes + 48 > budget.limitBytes ? 8192 : budget.limitBytes },
+    },
+    read.cloud,
+  );
 }
 
 /**

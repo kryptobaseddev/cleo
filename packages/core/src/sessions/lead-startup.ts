@@ -85,6 +85,12 @@ const runs = z
   })
   .refine((row) => row.unregistered <= row.active + row.waiting + row.unknown);
 const board = observation.extend({
+  cloud: z
+    .string()
+    .max(128)
+    .regex(/^[ -~]+$/)
+    .optional()
+    .catch(undefined),
   governed: runs.nullish().catch(null),
   reviewChildTasks: z
     .object({

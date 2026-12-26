@@ -924,6 +924,8 @@ export interface ResumeLeadChecks {
 export interface ResumeLeadView {
   /** Descendants updated since the checkpoint second, newest first. Read the named tasks for evidence only. */
   reviewChildTasks?: { ids: string[]; more?: true } | 'incomplete';
+  /** Last local project transfer when space permits. A restore is always unverified here. */
+  cloud?: string;
   /**
    * First when another live session holds the lead seat: names it and marks this view
    * read-only. Every command in the view is then a read.

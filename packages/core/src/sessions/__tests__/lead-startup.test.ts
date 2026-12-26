@@ -81,6 +81,16 @@ describe('lead startup host', () => {
     params: { workers: true },
   };
 
+  it('T15666 keeps a bounded sync line through host startup and drops malformed text', async () => {
+    const line = 'Sync disabled. Last transfer unknown. Check cleo cloud status.';
+    for (const cloud of [line, line.repeat(3), line + '\nnext']) {
+      const start = createLeadStartup(async () => ok({ ...full, cloud }));
+      const result = await start(project);
+      expect(result.board?.cloud).toBe(cloud === line ? line : undefined);
+      expect(result.board?.roots[2]?.note).toBe(full.roots[2]!.note);
+    }
+  });
+
   it('T15798 retains bounded child IDs and refuses to reuse partial or malformed reports', async () => {
     const valid = { ids: ['T12'] };
     for (const reviewChildTasks of [valid, { ...valid, more: true }, { ids: ['private text'] }]) {

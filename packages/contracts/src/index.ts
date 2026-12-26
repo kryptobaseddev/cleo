@@ -3446,6 +3446,7 @@ export type {
   CloudPaging,
   CloudProjectShowResult,
   CloudProjectsResult,
+  CloudRecoveryStatus,
   CloudRetiredReplica,
   CloudStatusGlobalStore,
   CloudStatusHolder,
