@@ -3799,15 +3799,21 @@ async function createOwnedSqliteDataAccessor(
             return null;
           }
           const renewing = before?.sessionId === request.sessionId;
+          const agentId = request.agentId ?? (renewing ? (before?.agentId ?? null) : null);
+          const epoch = before?.epoch ?? task.claimEpoch ?? 0;
+          // Repeating start/claim on the same live grant must not fence out its dispatch report.
+          const sameGrant =
+            request.mode === 'acquire' &&
+            renewing &&
+            before?.agentId === agentId &&
+            epoch > 0 &&
+            !isClaimExpired(before, now);
           const lease: TaskClaim = {
             sessionId: request.sessionId,
-            agentId: request.agentId ?? (renewing ? (before?.agentId ?? null) : null),
+            agentId,
             claimedAt: renewing && before ? before.claimedAt : now,
             leaseExpiresAt: leaseExpiresAtFrom(now, request.leaseMs ?? taskClaimLeaseMs()),
-            epoch:
-              request.mode === 'renew'
-                ? (before?.epoch ?? task.claimEpoch ?? 0)
-                : (before?.epoch ?? task.claimEpoch ?? 0) + 1,
+            epoch: request.mode === 'renew' || sameGrant ? epoch : epoch + 1,
           };
           await accessor.updateTaskFields(
             taskId,

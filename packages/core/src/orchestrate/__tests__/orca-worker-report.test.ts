@@ -51,7 +51,7 @@ import { createTestDb, seedTasks, type TestDbEnv } from '../../store/__tests__/t
 import { tasksAgentInstances } from '../../store/schema/cleo-project/runtime.js';
 import { getSession, setSessionSpawnedBy } from '../../store/session-store.js';
 import { getDb, getNativeTasksDb } from '../../store/sqlite.js';
-import { isLiveClaim, setClaimClock } from '../../store/task-claim.js';
+import { claimClockNow, isLiveClaim, setClaimClock } from '../../store/task-claim.js';
 import { releaseOwnClaim, renewTaskClaim } from '../../task-work/claims.js';
 import { ingestedWorkerReports } from '../../worktree/in-use-probe.js';
 import * as ownProject from '../../worktree/own-project.js';
@@ -221,13 +221,41 @@ describe('Orca canonical worker report ingress', () => {
     expect(readFileSync(join(launch.worktreePath, 'dirty.txt'), 'utf8')).toBe('owner work');
   });
 
-  it('T15886 refuses a delayed report for a later grant to the same session and agent', async () => {
-    await releaseOwnClaim(env.accessor, 'T001', launch.workerSessionId, launch.agentId);
+  it.each([
+    'claim',
+    'start',
+  ])('T15886 settles after the dispatched worker repeats %s', async (command) => {
+    vi.stubEnv('CLEO_SESSION_ID', launch.workerSessionId);
+    vi.stubEnv('CLEO_AGENT_ID', launch.agentId);
+    const before = (await env.accessor.loadSingleTask('T001'))?.claim;
+    if (command === 'claim') {
+      const { taskClaim } = await import('../../tasks/engine-wrap-ops.js');
+      expect((await taskClaim(env.tempDir, { taskId: 'T001' })).success).toBe(true);
+    } else {
+      const { startTask } = await import('../../task-work/index.js');
+      await startTask('T001', env.tempDir, env.accessor);
+    }
+    const after = (await env.accessor.loadSingleTask('T001'))?.claim;
+    expect((await ingest()).reportDelivery?.state).toBe('delivered');
+    expect(after?.epoch).toBe(before?.epoch);
+    await expectCustody('released');
+  });
+
+  it.each([
+    'release',
+    'expiry',
+    'force',
+  ])('T15886 refuses a delayed report for a later grant to the same worker after %s', async (reason) => {
+    if (reason === 'release')
+      await releaseOwnClaim(env.accessor, 'T001', launch.workerSessionId, launch.agentId);
+    if (reason === 'expiry') setClaimClock(() => Date.now() + 86_400_000);
     const replacement = await env.accessor.claimTask('T001', {
       sessionId: launch.workerSessionId,
       agentId: launch.agentId,
-      mode: 'acquire',
+      mode: reason === 'force' ? 'force' : 'acquire',
+      now: claimClockNow(),
     });
+    expect(isLiveClaim(replacement ?? undefined)).toBe(true);
     await expect(ingest()).rejects.toThrow(/claim/);
     expect((await env.accessor.loadSingleTask('T001'))?.claim).toEqual(replacement);
     expect((await listWorkerRecords(env.tempDir))[0]?.report).toBeUndefined();
