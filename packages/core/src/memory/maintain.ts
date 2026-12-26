@@ -132,9 +132,10 @@ export interface MaintainProjectReport extends MaintainTarget {
    * `succeeded` closed its attempt row complete. `failed` closed it failed when
    * one was written (`attemptId` set); a failure before it (no store,
    * `E_BRAIN_STORE_MISSING`, or a store that could not be opened) wrote none.
-   * `skipped` wrote nothing.
+   * `skipped` wrote nothing. `checked`: a check-only pass found a readable
+   * store at its current schema and wrote nothing.
    */
-  status: 'succeeded' | 'failed' | 'skipped';
+  status: 'succeeded' | 'failed' | 'skipped' | 'checked';
   /** Named skip or failure code; absent on success. */
   code?: string;
   /** Detail of a skip or failure, or of an attempt bookkeeping problem. */
@@ -168,7 +169,13 @@ export interface MaintainResult {
   /** Global NEXUS plasticity decay, run once for the pass; null when it did not run. */
   nexusEdgesDecayed: number | null;
   /** Counts by outcome. */
-  summary: { total: number; succeeded: number; failed: number; skipped: number };
+  summary: {
+    total: number;
+    succeeded: number;
+    failed: number;
+    skipped: number;
+    checked: number;
+  };
 }
 
 /** Options of {@link runMaintain}. */
@@ -177,12 +184,21 @@ export interface MaintainOptions {
   budget?: Partial<MaintainBudget>;
   /** Stores to visit; defaults to the local NEXUS-registered projects. */
   targets?: MaintainTarget[];
+  /**
+   * Only check that each store can be read and is at its current schema: no
+   * lock, no attempt row, no BRAIN change, and no `maxProjects` limit. The
+   * scheduled pass runs this way until consolidation is fit to run unattended
+   * (T15928).
+   */
+  checkOnly?: boolean;
 }
 
 /** Pass context handed to one store's visit. */
 export interface MaintainVisitContext {
   /** Budget stop reason now, or null while budget remains. */
   budgetStop: () => Exclude<MaintainStopReason, 'complete' | 'batch-budget'> | null;
+  /** See {@link MaintainOptions.checkOnly}. */
+  checkOnly?: boolean;
   /** Progress as of the end of this visit, given whether the budget stopped it inside. */
   progress: (stoppedInside: MaintainStopReason | null) => MaintainPassProgress;
 }
@@ -354,7 +370,7 @@ export async function maintainProject(
       code: MAINTAIN_FAIL_NO_BRAIN_STORE,
       message: err instanceof Error ? err.message : String(err),
     });
-    recordNoRowFailure(cleoDir, failed);
+    if (!context.checkOnly) recordNoRowFailure(cleoDir, failed);
     return failed;
   }
 
@@ -370,9 +386,10 @@ export async function maintainProject(
       code: MAINTAIN_FAIL_STORE,
       message: err instanceof Error ? err.message : String(err),
     });
-    recordNoRowFailure(cleoDir, failed);
+    if (!context.checkOnly) recordNoRowFailure(cleoDir, failed);
     return failed;
   }
+  if (context.checkOnly) return report('checked');
 
   const { tryAcquireDreamLock, stopOnLockLoss } = await import('./dream-lock.js');
   const lock = await tryAcquireDreamLock(target.path);
@@ -532,7 +549,7 @@ export async function runMaintain(options: MaintainOptions = {}): Promise<Mainta
   const stopAfter = (done: number, stoppedInside: MaintainStopReason | null) => {
     if (stoppedInside) return stoppedInside;
     if (done >= ordered.length) return 'complete';
-    if (done >= budget.maxProjects) return 'batch-budget';
+    if (!options.checkOnly && done >= budget.maxProjects) return 'batch-budget';
     return budgetStop() ?? 'complete';
   };
 
@@ -542,6 +559,7 @@ export async function runMaintain(options: MaintainOptions = {}): Promise<Mainta
     const done = projects.length + 1;
     const report = await maintainProject(target, {
       budgetStop,
+      checkOnly: options.checkOnly,
       // A store the budget stopped inside is not done: it stays remaining.
       progress: (stoppedInside) => ({
         passId,
@@ -592,6 +610,7 @@ export async function runMaintain(options: MaintainOptions = {}): Promise<Mainta
       succeeded: count('succeeded'),
       failed: count('failed'),
       skipped: count('skipped'),
+      checked: count('checked'),
     },
   };
 }

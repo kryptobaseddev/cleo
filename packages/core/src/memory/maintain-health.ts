@@ -7,8 +7,10 @@
  * record `maintain.ts` writes when a visit failed before it could write a row
  * ({@link MAINTAIN_FAILURE_RECORD}), and reports the overdue age, the last
  * attempt and the last named failure. `cleo briefing` shows one line when the
- * project is overdue, failing or has no store, and nothing when it is
- * healthy; `cleo doctor` shows the same as a check with the fix command.
+ * project is failing or has no store; `cleo doctor` shows the same as a check
+ * with the fix command. An overdue project is only noted by doctor: nothing
+ * consolidates on a schedule until that is safe (T15928), so telling every
+ * session to run it would start the pass the schedule must not.
  * Whether the scheduler unit is installed is the steward unit's own report
  * (`steward-unit.ts`, T14750), never re-derived here.
  *
@@ -43,8 +45,8 @@ export const MAINTAIN_FAILURE_RECORD = 'maintain-last-failure.json';
 /** A store with no complete maintain attempt newer than this is overdue. */
 export const MAINTAIN_OVERDUE_MS = 24 * 60 * 60 * 1000;
 
-/** Command that runs a maintenance pass now. */
-export const MAINTAIN_FIX_COMMAND = 'cleo maintain';
+/** Command that consolidates now; the scheduled pass does not (T15928). */
+export const MAINTAIN_FIX_COMMAND = 'cleo maintain --consolidate';
 
 /** Longest failure message carried into a briefing or doctor line. */
 const MESSAGE_MAX = 160;

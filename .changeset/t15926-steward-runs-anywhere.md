@@ -11,4 +11,4 @@ The scheduled `cleo maintain` failed on every run with "No CLEO project found", 
 
 `cleo briefing` and `cleo doctor` now compare the unit file with its record, and report a unit whose last pass failed or that has not run for a day, with the command that fixes it.
 
-Because the scheduled pass now really runs, it is limited to what nobody has to approve: it never calls an AI model (`cleo memory dream` still does), and it skips a store that opening would migrate, naming it with `E_MAINTAIN_MIGRATION_PENDING`.
+`cleo maintain`, which the scheduler runs, now only checks that every registered store can be read and is at its current schema. It changes no memory. Consolidation moves to `cleo maintain --consolidate`, on request only: measured on copies of two real stores it overran its time budget, hid verified memories and queued 232,000 sync rows (T15928). Started that way it calls no AI model (`cleo memory dream` still does) and skips a store that opening would migrate, with `E_MAINTAIN_MIGRATION_PENDING`. The briefing no longer tells every session to run overdue consolidation; `cleo doctor` still notes it.

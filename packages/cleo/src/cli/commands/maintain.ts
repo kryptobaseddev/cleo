@@ -26,7 +26,7 @@ export const maintainCommand = defineCommand({
   meta: {
     name: 'maintain',
     description:
-      'Run one bounded BRAIN maintenance pass across every registered project: per store, take its dream lock, shared with every dream entry (a concurrent run skips it with E_MAINTAIN_LOCKED), record an attempt row before any change, run the reversible consolidation and close the attempt with success or a named failure. Never deletes from synced tables and never runs brain compact or purges.',
+      'Check every registered project: its store can be read and is at its current schema. Changes no memory; this is what the scheduler runs. With --consolidate, run one bounded BRAIN maintenance pass instead: per store, take its dream lock, shared with every dream entry (a concurrent run skips it with E_MAINTAIN_LOCKED), record an attempt row before any change, run the reversible consolidation and close the attempt with success or a named failure. Never deletes from synced tables and never runs brain compact or purges.',
   },
   args: {
     'max-seconds': {
@@ -41,6 +41,11 @@ export const maintainCommand = defineCommand({
     'max-rss-mb': {
       type: 'string',
       description: 'Memory ceiling in MB (default 1024), checked between consolidation steps',
+    },
+    consolidate: {
+      type: 'boolean',
+      description:
+        'Also consolidate BRAIN memory in every visited store: merge, promote, decay and deactivate memories. Heavy, and hides merged memories from search (reversible); the scheduled pass never does it.',
     },
     'install-unit': {
       type: 'boolean',
@@ -83,6 +88,7 @@ export const maintainCommand = defineCommand({
       capStewardLog();
       const { runMaintain } = await import('@cleocode/core/memory/maintain');
       const result = await runMaintain({
+        checkOnly: !args.consolidate,
         budget: {
           ...(seconds !== undefined && { maxDurationMs: seconds * 1000 }),
           ...(maxProjects !== undefined && { maxProjects }),

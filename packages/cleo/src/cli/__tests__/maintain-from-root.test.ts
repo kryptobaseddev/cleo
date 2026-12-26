@@ -55,9 +55,7 @@ it.skipIf(!BUILT || process.platform === 'win32')(
     const { data } = JSON.parse(run.stdout) as {
       data: { projects: Array<{ path: string; status: string }> };
     };
-    expect(data.projects).toEqual([
-      expect.objectContaining({ path: project, status: 'succeeded' }),
-    ]);
+    expect(data.projects).toEqual([expect.objectContaining({ path: project, status: 'checked' })]);
     const state = process.platform === 'darwin' ? join(dir, 'cleo-home') : join(dir, 'state');
     const record = readStewardRun(
       join(state, process.platform === 'darwin' ? 'state' : 'cleo', 'steward'),

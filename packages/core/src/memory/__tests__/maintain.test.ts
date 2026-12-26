@@ -21,7 +21,7 @@
 
 import { type ChildProcess, spawn } from 'node:child_process';
 import { existsSync } from 'node:fs';
-import { mkdir, mkdtemp, readFile, rm, utimes, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, readdir, readFile, rm, utimes, writeFile } from 'node:fs/promises';
 import { createRequire } from 'node:module';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -456,6 +456,42 @@ describe('cleo maintain core (T14749)', () => {
     const { runMaintain } = await import('../maintain.js');
     await runMaintain({ targets: [target] });
     expect(seen).toEqual([false]);
+  });
+
+  it('MT-13: a check-only pass reads every store and writes nothing (T15926)', async () => {
+    const good = await makeProject('check-good');
+    const damaged = await makeProject('check-damaged');
+    const missing = await makeProject('check-missing', { noStore: true });
+    const { closeAllDatabases, getDb } = await import('../../store/sqlite.js');
+    await getDb(good.path);
+    await closeAllDatabases();
+    await writeFile(join(damaged.path, '.cleo', 'cleo.db'), 'not a database '.repeat(500));
+    const listing = async () =>
+      Promise.all(
+        [good, damaged, missing].map(async ({ path }) =>
+          // SQLite's own sidecars aside: any read of a WAL store makes them.
+          (await readdir(join(path, '.cleo'))).filter((name) => !/-(wal|shm)$/.test(name)).sort(),
+        ),
+      );
+    const before = [await listing(), await readFile(join(good.path, '.cleo', 'cleo.db'))];
+
+    lifecycle.standIn = async () => {
+      throw new Error('a check-only pass must not consolidate');
+    };
+    const { runMaintain } = await import('../maintain.js');
+    const result = await runMaintain({
+      targets: [good, damaged, missing],
+      checkOnly: true,
+      budget: { maxProjects: 1 },
+    });
+    const status = (path: string) => result.projects.find((p) => p.path === path)?.status;
+    expect([good, damaged, missing].map(({ path }) => status(path))).toEqual([
+      'checked',
+      'failed',
+      'failed',
+    ]);
+    expect(result.summary).toMatchObject({ total: 3, checked: 1, failed: 2 });
+    expect([await listing(), await readFile(join(good.path, '.cleo', 'cleo.db'))]).toEqual(before);
   });
 
   it('MT-12: a store that opening would migrate is skipped untouched (T15926)', async () => {

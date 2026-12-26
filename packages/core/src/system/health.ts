@@ -627,11 +627,11 @@ export async function getSystemHealth(
       checks.push({
         name: 'brain_maintenance',
         status:
-          maintenance.state === 'no-store'
-            ? 'info'
-            : maintenance.state !== 'healthy' || unit !== null
-              ? 'warn'
-              : 'pass',
+          maintenance.state === 'failing' || (maintenance.state !== 'no-store' && unit !== null)
+            ? 'warn'
+            : maintenance.state === 'healthy'
+              ? 'pass'
+              : 'info',
         message: [
           maintainHealthLine(maintenance) ?? `BRAIN maintenance ran ${maintenance.lastSuccessAt}`,
           ...(unit === null ? [] : [unit]),

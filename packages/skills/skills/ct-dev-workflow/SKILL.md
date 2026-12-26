@@ -182,7 +182,9 @@ prompts when `--lead-mbx` is not given. Without `agentmbx`, both warn and write 
 with the flag off they neither probe nor name one (T14379, T14448).
 `cleo init` and `cleo upgrade` also install or re-pin the machine's steward unit (a launchd
 LaunchAgent or a systemd user timer running `cleo maintain` every six hours, with the absolute
-node and CLI paths of the running CLI) and return it as `stewardUnit`. Only a global install
+node and CLI paths of the running CLI) and return it as `stewardUnit`. That pass checks every
+registered store and changes no memory; `cleo maintain --consolidate` consolidates, on request
+only (T15928). Only a global install
 (the package under `npm root -g`, `pnpm root -g`, the node prefix or Volta, outside any CLEO
 worktree or source checkout) with the real `HOME` touches the unit, so a worktree build or a
 sandbox test never does; CI jobs and `CLEO_STEWARD_UNIT_DISABLE=1` skip it too. Refusals are
