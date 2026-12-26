@@ -1386,7 +1386,7 @@ describe('project anchors beyond recent sessions', () => {
       });
     });
 
-    it('T15666 binds the visible transfer receipt, never its age or a hidden hint', async () => {
+    it('T15666 binds the transfer receipt, never its age or an unrenderable hint', async () => {
       const local = await import('../../cloud/project-sync-receipt.js');
       const spy = vi.spyOn(local, 'projectSyncHint');
       try {
@@ -1436,6 +1436,9 @@ describe('project anchors beyond recent sessions', () => {
         fit.mockReturnValue(tight);
         const result = await computeLeadContinuity(root, { mbx: false, prs: false });
         expect(result?.cursor).toBe(tight.cursor);
+        const board = await read();
+        expect(board.cloud).toContain('Sync disabled');
+        expect(board.recheckCursor).toBe(result?.cursor);
         expect(result?.budget).toEqual(tight.budget);
         expect(result).not.toHaveProperty('cloud');
         if (target === 3976) {
