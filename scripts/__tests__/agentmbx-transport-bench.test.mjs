@@ -463,6 +463,32 @@ describe('AgentMBX sandbox isolation', () => {
     }
   });
 
+  it('T15895: strips session and harness identity env vars while keeping HOME and MBX_HOME', () => {
+    const leaked = {
+      CLAUDE_CODE_SESSION_ID: 'claude-live-session',
+      CLEO_SESSION_ID: 'ses_live_123',
+      CLEO_AGENT_ID: 'live-agent@macbook',
+      CODEX_HOME: '/live/codex',
+      KIMI_SESSION_ID: 'kimi-live-session',
+      KIMI_API_KEY: 'kimi-secret',
+    };
+    const prior = Object.fromEntries(Object.keys(leaked).map((k) => [k, process.env[k]]));
+    try {
+      for (const [k, v] of Object.entries(leaked)) process.env[k] = v;
+      const env = isolatedEnv('/fixture/home', '/fixture/mbx');
+      for (const k of Object.keys(leaked)) {
+        expect(env[k], k).toBeUndefined();
+      }
+      expect(env.HOME).toBe('/fixture/home');
+      expect(env.MBX_HOME).toBe('/fixture/mbx');
+    } finally {
+      for (const [k, v] of Object.entries(prior)) {
+        if (v === undefined) delete process.env[k];
+        else process.env[k] = v;
+      }
+    }
+  });
+
   it('installs locked checkout dependencies and ignores divergent node_modules', async () => {
     const root = mkdtempSync(join(tmpdir(), 'agentmbx-checkout-dependencies-'));
     const checkout = join(root, 'checkout');

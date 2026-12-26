@@ -51,10 +51,17 @@ const trace = (message) => {
 export function isolatedEnv(baseHome, mbxHome, extra = {}) {
   const env = { ...process.env };
   delete env.CLAUDE_CONFIG_DIR;
+  delete env.CLAUDE_CODE_SESSION_ID;
+  delete env.CLEO_SESSION_ID;
+  delete env.CLEO_AGENT_ID;
+  delete env.CODEX_HOME;
   delete env.MBX_HOME;
   delete env.MBX_AGENT;
   delete env.MBX_SESSION;
   delete env.AGENTMBX_DEV;
+  for (const key of Object.keys(env)) {
+    if (key.startsWith('KIMI_')) delete env[key];
+  }
   return {
     ...env,
     HOME: baseHome,
