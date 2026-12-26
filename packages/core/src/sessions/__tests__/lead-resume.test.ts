@@ -28,6 +28,7 @@ import { readLeadStartup } from '../lead-startup.js';
 import {
   computeFittedResumeBoard,
   computeLeadContinuity,
+  readLeadHeadPage,
   readResumeLead,
 } from '../resume-board.js';
 import { fitLeadView, type LeadViewSource, leadViewIncomplete } from '../resume-lead-view.js';
@@ -830,7 +831,7 @@ describe('cleo resume leads with the typed handoff (T15646)', () => {
     });
   });
 
-  it('review 2: counts the PR heads that do not fit and names the command that lists them', async () => {
+  it('T15865 counts missing heads and opens the same listing through Cleo', async () => {
     github('OPEN', 44);
     const view = await read();
     const shown = view?.prs.heads?.length ?? 0;
@@ -840,8 +841,13 @@ describe('cleo resume leads with the typed handoff (T15646)', () => {
     expect(view?.omitted).toContainEqual({
       section: 'prHeads',
       count: 45 - shown,
-      read: 'gh pr list --state open --limit 45 --json number,headRefOid',
+      read: expect.stringMatching(/^cleo session board --lead --cursor heads\.0\./),
     });
+    const command = view?.omitted?.find((row) => row.section === 'prHeads')?.read;
+    const cursor = command!.split(' ').at(-1)!;
+    const page = await readLeadHeadPage(root, cursor);
+    expect(page?.openPrHeads).toHaveLength(45);
+    expect(page?.openPrHeads.slice(0, shown)).toEqual(view?.prs.heads);
     // Heads outrank the notes and task rows, which stay reachable.
     expect(shown).toBeGreaterThan(20);
     expect(view?.directives.every((note) => note.read)).toBe(true);
@@ -853,6 +859,9 @@ describe('cleo resume leads with the typed handoff (T15646)', () => {
     expect(hook?.board).toBeNull();
     expect(hook?.incomplete).toEqual(leadViewIncomplete(hook!.resume!));
     expect(hook?.incomplete).toContain('PR heads');
+    expect(hook?.resume?.omitted?.find((row) => row.section === 'prHeads')?.read).toBe(command);
+    github('OPEN', 45);
+    expect(await readLeadHeadPage(root, cursor)).toBeNull();
   });
 
   it('the seat selects the view, never whether there is one', async () => {
@@ -1043,6 +1052,8 @@ describe('cleo resume leads with the typed handoff (T15646)', () => {
       const view = await read();
       const board = await readResumeLead(root, false, true);
       expect(bytes(board)).toBeLessThanOrEqual(8192);
+      if (board.prCheck.state === 'live' && board.prCheck.headsOmitted)
+        expect(board.headsRead).toMatch(/^cleo session board --lead --cursor heads\.0\./);
       expect(view?.cursor).toBe(board.recheckCursor);
       return {
         jobs: Boolean(board.harnessJobs) || board.next === '3 jobs: cleo session job list',
