@@ -121,6 +121,13 @@ beforeEach(async () => {
     })),
   );
   // The lead started its session in the harness tab: the plain provider key is its.
+  // Simulate the Claude parent too, so a nested host harness cannot reclassify it.
+  sim.table = {
+    1: simProc(1, 0, 'launchd'),
+    100: simProc(100, 1, 'node', 'node /usr/local/bin/claude'),
+    200: simProc(200, 100, 'bash', "/bin/bash -c 'cleo start T001'"),
+  };
+  sim.ppid = 200;
   const now = new Date().toISOString();
   await createSession(
     {
