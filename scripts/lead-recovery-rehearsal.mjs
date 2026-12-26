@@ -955,8 +955,8 @@ async function recoveryLane(root, mode) {
           row.id === key.roots[2] &&
           row.note?.endsWith(watcherNote(rounds - 1, writesPerRound - 1)),
       );
-    // Last, because resume releases a dead writer's claims. The successor then takes
-    // the work over, and every other fact still stands.
+    // Last, because resume may release a dead writer's claims. The successor then takes
+    // the work over the documented way, and every other fact still stands.
     const resumed = await invoke(
       reader,
       ['resume', '--no-prs', '--no-mbx', '--no-git-page', '--limit', '1'],
@@ -965,7 +965,11 @@ async function recoveryLane(root, mode) {
     changed.resume =
       resumed.data.summary?.projectAnchors?.continuation?.latestNote?.lead?.cli ===
       'cleo session board --lead';
-    await attempt(reader, ['start', key.roots[3]], successor.id);
+    await attempt(
+      reader,
+      mode === 'clean' ? ['start', key.roots[3]] : ['claim', 'adopt', key.writer],
+      successor.id,
+    );
     const lease = (await invoke(reader, ['claim', 'show', key.roots[3]], successor.id)).data;
     const { taskStatus: _, ...afterwards } = scoreFacts(
       key,
@@ -1112,11 +1116,12 @@ async function newcomerLane(root) {
     Object.assign(checks, scoreFacts(key, await recover(fresh), 'crash'));
     checks.briefingNamesAdopt = names(await attempt(fresh, ['briefing']));
     checks.resumeNamesAdopt = names(await attempt(fresh, ['resume']));
-    const self = await writeAs(fresh, key, 'First write of the new conversation');
     // T15876 (PR #3628): before it, this write takes the dead session's claims.
-    checks.nothingInherited = !!self && self !== key.writer && (await holder(fresh, key)) !== self;
+    await writeAs(fresh, key, 'First write of the new conversation');
+    checks.nothingInherited = [key.writer, null].includes(await holder(fresh, key));
     await attempt(fresh, adopt);
-    checks.adopted = !!self && (await holder(fresh, key)) === self;
+    const self = (await presentedSession(fresh)).id;
+    checks.adopted = !!self && self !== key.writer && (await holder(fresh, key)) === self;
     const { taskStatus: _, ...kept } = scoreFacts(key, await recover(fresh), 'crash');
     checks.factsAfterAdopt = allTrue(kept);
     return [{ mode: 'newcomer', checks }];
