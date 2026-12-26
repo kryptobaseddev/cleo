@@ -66,7 +66,7 @@ import {
   statSync,
 } from 'node:fs';
 import { createRequire } from 'node:module';
-import { basename, join } from 'node:path';
+import { basename, dirname, join } from 'node:path';
 import type { DatabaseSync } from 'node:sqlite';
 import type {
   StoreFreshnessFinding,
@@ -93,6 +93,7 @@ import {
   storeSnapshotIgnored,
   validStoreRecoverySnapshot,
 } from './recover-malformed-db.js';
+import { isRegisteredProjectPath } from './relocated-store-guard.js';
 import {
   inspectStoreRestoreIntent,
   openUnlessRestoring,
@@ -648,12 +649,36 @@ export function copyRepairWalView(from: string, to: string): number {
   return committed;
 }
 
+/** Why {@link storeEmptied} calls a store damaged. */
+export const STORE_EMPTIED_DETAIL = 'the store file is empty (0 bytes) but was in use before';
+
+/**
+ * Whether an existing store lost all its bytes. SQLite would open it as a new store. A first
+ * open cut short leaves the same file, so this needs evidence of earlier use: a backup or
+ * quarantine, this device's heartbeat stamp (written only after a write to the global store,
+ * `nexus/devices.ts`), or the project's path in the global registry.
+ */
+export function storeEmptied(target: string): boolean {
+  const size = (file: string): number => statSync(file, { throwIfNoEntry: false })?.size ?? 0;
+  if (!existsSync(target) || size(target) > 0 || size(`${target}-wal`) > 0) return false;
+  const home = dirname(target);
+  const global = resolveDualScopeDbPath('global');
+  return (
+    collectStoreSnapshotCandidates(target).length > 0 ||
+    existsSync(join(home, 'quarantine')) ||
+    (target === global
+      ? existsSync(join(home, 'device-heartbeat.stamp'))
+      : isRegisteredProjectPath(global, dirname(home)))
+  );
+}
+
 /** Inspect a disposable live view and every distinct retained snapshot, opened read-only. */
 export function inspectStoreIntegrity(
   target: string,
   fromSnapshot?: string,
 ): StoreIntegrityInspection {
   if (!existsSync(target)) return { healthy: true, detail: 'absent' };
+  if (storeEmptied(target)) return { healthy: false, detail: STORE_EMPTIED_DETAIL };
   const scratch = allocateScratch({ owner: 'store/open-cleo-db', purpose: 'integrity-probe' });
   try {
     const file = join(scratch, 'store.db');
