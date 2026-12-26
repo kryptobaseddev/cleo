@@ -15,6 +15,7 @@ import { validateSchema } from '../../validation/schema-validator.js';
 import {
   createAgentMbxClient,
   ensureLeadMailbox,
+  isMbxReleaseProof,
   leadMailboxName,
   MBX_NAME,
   type MbxRunner,
@@ -218,6 +219,14 @@ describe('AgentMBX lead epochs (T15774)', () => {
       ['identity.release', 1],
     ]);
     expect(run).not.toHaveBeenCalled();
+  });
+
+  it('never promotes malformed persisted request-id support', () => {
+    const proof = { generation: 'a'.repeat(64), seatEpoch: 0 };
+    expect(isMbxReleaseProof(proof)).toBe(true);
+    expect(isMbxReleaseProof({ ...proof, callerRequestId: true })).toBe(true);
+    for (const value of [false, 'true', 'false', 1, null])
+      expect(isMbxReleaseProof({ ...proof, callerRequestId: value })).toBe(false);
   });
 
   it('blocks a fresh unfenced release and never treats an unrelated epoch as proof', async () => {

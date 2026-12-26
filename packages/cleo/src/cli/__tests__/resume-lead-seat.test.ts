@@ -163,12 +163,12 @@ function stub() {
 }
 
 /** A fresh shell in a project whose real AgentMBX process reports this seat. */
-function seat(state: 'none' | 'stale' | 'live') {
+function seat(state: 'none' | 'stale' | 'live', epoch = 1) {
   stub();
   const vacant = state === 'none';
   const lead = {
     key: PROJECT,
-    epoch: vacant ? 0 : 1,
+    epoch: vacant ? 0 : epoch,
     state,
     evidence: null,
     head: vacant
@@ -279,4 +279,18 @@ it('(c) gives the startup hook the same view by seat liveness, never the board',
     expect(context.includes(`\n${NOTICE}. No transfer.`), state).toBe(state === 'live');
     expect(Buffer.byteLength(context), state).toBeLessThan(6000);
   }
+}, 60_000);
+
+it('names the skipped mailbox check after reboot with the lead seat still held at epoch 2 (T15782)', async () => {
+  seat('live', 2);
+  vi.stubEnv('CLAUDE_CODE_SESSION_ID', 'lead-session');
+  const { context, evidence } = await startupHook();
+  expect(evidence).toMatchObject({
+    transferAuthorized: false,
+    resume: { incumbent: { state: 'live', agent: 'the-lead' } },
+  });
+  expect(evidence.resume).not.toHaveProperty('notice');
+  const greeting = context.split('End of Cleo evidence.').at(-1);
+  expect(greeting).toContain('skipped mbx_whoami');
+  expect(context).not.toMatch(/no mailbox identity|session is unbound|lead-session/i);
 }, 60_000);

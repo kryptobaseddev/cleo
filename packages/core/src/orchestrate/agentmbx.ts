@@ -160,12 +160,18 @@ export interface MbxReleaseProof {
   readonly generation: string;
   /** Project seat observed at issue, including zero. */
   readonly seatEpoch: number;
+  /** The issuer accepts an immutable release request ID assigned before dispatch. */
+  readonly callerRequestId?: true;
 }
 
 /** Validate both fresh responses and proofs restored from interrupted ends. */
 export function isMbxReleaseProof(value: unknown): value is MbxReleaseProof {
   const proof = asRecord(value);
-  return isSeatEpoch(proof?.['seatEpoch']) && /^[a-f0-9]{64}$/.test(str(proof, 'generation'));
+  return (
+    isSeatEpoch(proof?.['seatEpoch']) &&
+    /^[a-f0-9]{64}$/.test(str(proof, 'generation')) &&
+    (proof?.['callerRequestId'] === undefined || proof['callerRequestId'] === true)
+  );
 }
 
 /** The adapter surface. */
@@ -200,6 +206,7 @@ export interface AgentMbxClient {
     expectedName?: string,
     expectedEpoch?: number,
     expectedGeneration?: string,
+    requestId?: string,
   ): Promise<MbxOutcome<MbxIdentityStatus>>;
   /**
    * Look up an earlier release by its receipt id (T15648). `proven` only when
@@ -812,7 +819,13 @@ export function createAgentMbxClient(
       }
       return { ok: true, value };
     },
-    async release(session, expectedName, expectedEpoch, expectedGeneration) {
+    async release(session, expectedName, expectedEpoch, expectedGeneration, requestId) {
+      if (
+        requestId !== undefined &&
+        (expectedGeneration === undefined ||
+          !/^[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/.test(requestId))
+      )
+        return invalidSeat;
       if (
         expectedGeneration !== undefined &&
         !isMbxReleaseProof({ generation: expectedGeneration, seatEpoch: expectedEpoch })
@@ -841,6 +854,7 @@ export function createAgentMbxClient(
           ...(expectedGeneration !== undefined
             ? ['--expected-generation', expectedGeneration]
             : []),
+          ...(requestId !== undefined ? ['--request-id', requestId] : []),
           '--wait-ms',
           String(MBX_WAIT_MS),
           '--json',
@@ -851,17 +865,22 @@ export function createAgentMbxClient(
             ...sessionRpcArgs(session),
             ...(epoch !== undefined && { expected_epoch: epoch }),
             ...(expectedGeneration !== undefined && { expected_generation: expectedGeneration }),
+            ...(requestId !== undefined && { request_id: requestId }),
             wait_ms: MBX_WAIT_MS,
           },
         },
       );
-      if (!r.ok) return r;
-      if (!provesRelease(asRecord(parseJson(r.value)), session, name, epoch, expectedGeneration)) {
+      if (!r.ok) return requestId ? { ...r, receiptId: requestId } : r;
+      const receipt = asRecord(parseJson(r.value));
+      if (
+        (requestId !== undefined && receipt?.['id'] !== requestId) ||
+        !provesRelease(receipt, session, name, epoch, expectedGeneration)
+      ) {
         return {
           ok: false,
           warning:
             'AgentMBX did not confirm mailbox release for this provider session. Check the holder before retrying.',
-          ...receiptIdOf(r.value),
+          ...(requestId ? { receiptId: requestId } : receiptIdOf(r.value)),
         };
       }
       seats.set(key, null);
@@ -871,11 +890,37 @@ export function createAgentMbxClient(
       if (proof !== undefined && !isMbxReleaseProof(proof)) return invalidSeat;
       if (!RECEIPT_ID.test(receiptId))
         return { ok: false, warning: `invalid AgentMBX receipt id: ${receiptId}` };
-      // Read directly: a failed or pending receipt is an answer that comes with a non-zero exit.
-      const r = await runnerOf(runner)(['identity', 'result', receiptId, '--json']);
-      if (r.exitCode === 3 && r.stderr.includes('no identity request with that id'))
-        return { ok: true, value: 'missing' };
-      const receipt = r.missing ? null : asRecord(parseJson(r.stdout));
+      let receipt: Record<string, unknown> | null = null;
+      const rpc = await resolveRpc();
+      if (rpc) {
+        try {
+          if ((await rpc.capabilities())?.verbs.includes('identity.result')) {
+            const answer = await rpc.call({
+              verb: 'identity.result',
+              args: { request_id: receiptId },
+            });
+            if (answer.ok) {
+              receipt = asRecord(answer.data);
+              if (
+                receipt?.['id'] === receiptId &&
+                receipt['status'] === 'missing' &&
+                Object.keys(receipt).length === 2
+              )
+                return { ok: true, value: 'missing' };
+            }
+          }
+        } catch {
+          // The CLI can read the same receipt even after a daemon restart.
+          receipt = null;
+        }
+      }
+      if (!receipt) {
+        // Failed and pending receipts are answers with a non-zero exit.
+        const r = await runnerOf(runner)(['identity', 'result', receiptId, '--json']);
+        if (r.exitCode === 3 && r.stderr.includes('no identity request with that id'))
+          return { ok: true, value: 'missing' };
+        receipt = r.missing ? null : asRecord(parseJson(r.stdout));
+      }
       if (receipt?.['id'] !== receiptId)
         return { ok: false, warning: `AgentMBX has no readable receipt ${receiptId}` };
       const target = asRecord(receipt['target']);
@@ -989,7 +1034,11 @@ export function createAgentMbxClient(
         return invalid;
       if (release) {
         const issued = asRecord(inventory?.['release_proof']);
-        const proof = { generation: issued?.['generation'], seatEpoch: issued?.['seat_epoch'] };
+        const proof = {
+          generation: issued?.['generation'],
+          seatEpoch: issued?.['seat_epoch'],
+          ...(inventory?.['release_request_id'] === true && { callerRequestId: true as const }),
+        };
         if (rows.length !== 1 || !isMbxReleaseProof(proof))
           return {
             ok: false,
@@ -1711,6 +1760,13 @@ export function createAgentMbxCoreTransport(open: AgentMbxCoreOpener): AgentMbxT
           },
         };
       } catch (err) {
+        const duplicate = err as { code?: unknown; id?: unknown };
+        if (duplicate.code === 'IDEMPOTENT_DUPLICATE' && typeof duplicate.id === 'string') {
+          return {
+            ok: true,
+            value: { id: duplicate.id, receiptToken: null, duplicate: true },
+          };
+        }
         return { ok: false, warning: coreWarning('send', err) };
       } finally {
         try {

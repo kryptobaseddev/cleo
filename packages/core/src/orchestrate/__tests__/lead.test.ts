@@ -462,6 +462,9 @@ describe('orchestrateLead (T14363)', () => {
       mcp: { servers: ['cleo-lead', 'mbx'], mailbox: 'loaded' },
     });
     expect(ctx?.prompt).toContain(`"action":"register","name":"${EPIC_MAILBOX}","role":"lead"`);
+    expect(ctx?.prompt).toMatch(
+      /mbx_whoami first.*Only if mbx_whoami returns agent: null with no pending identity.*mbx_identity/s,
+    );
     expect(ctx?.prompt).toContain('owner-designated project lead');
     // No claim is attempted for a provider endpoint that does not exist yet.
     expect(provider.state.events).toEqual(['spawn', 'release']);
@@ -740,6 +743,30 @@ describe('orchestrateLead (T14363)', () => {
     expect(releases).toHaveLength(0);
   });
 
+  it('persists a recovered receipt so a later cleanup does not need the broker history', async () => {
+    const { writeLeadRecord, readLeadRecord, releaseLeadMailbox } = await import(
+      '../lead-records.js'
+    );
+    const record = deadRecord();
+    writeLeadRecord(env.tempDir, {
+      ...record,
+      mailboxAttempt: { proof: record.mailboxProof, receiptId: 'saved-91' },
+    });
+    const { client, releases } = fakeMbx(true);
+    client.holder = async () => ({ ok: true, value: null });
+    const lookup = vi.fn(async () => ({ ok: true as const, value: 'proven' as const }));
+    client.releaseReceipt = lookup;
+    for (let i = 0; i < 2; i++) {
+      const current = readLeadRecord(env.tempDir, 'T100');
+      if (!current) throw Error('missing lead');
+      expect(await releaseLeadMailbox(current, env.tempDir, client)).toEqual({
+        mailboxReleased: true,
+      });
+    }
+    expect(lookup).toHaveBeenCalledTimes(1);
+    expect(releases).toHaveLength(0);
+  });
+
   it('keeps a pending release across reaping without touching a new generation of the same provider session', async () => {
     const { writeLeadRecord, readLeadRecord, reapDeadLeads } = await import('../lead-records.js');
     const record = deadRecord();
@@ -939,7 +966,9 @@ describe('orchestrateLead (T14363)', () => {
           mailbox: {
             claimed: false,
             name: EPIC_MAILBOX,
-            warning: expect.stringContaining('mbx_identity'),
+            warning: expect.stringMatching(
+              /mbx_whoami first.*agent: null with no pending identity.*mbx_identity/,
+            ),
           },
         },
       },

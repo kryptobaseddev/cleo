@@ -3,12 +3,14 @@
  * the shape that hid it: thousands of tasks, newer ended sessions that said
  * nothing, and a continuation root holding the only useful instruction.
  */
+import { hash } from 'node:crypto';
 import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import type { Session, Task } from '@cleocode/contracts';
 import { formatProjectManifest } from '@cleocode/paths';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { readProjectResumeAnchors } from '../../project-info.js';
 import { getTaskAccessor } from '../../store/data-accessor.js';
 import {
   addLeadDirective,
@@ -236,6 +238,111 @@ afterEach(async () => {
 });
 
 describe('cleo resume leads with the typed handoff (T15646)', () => {
+  it.each([
+    334, 400,
+  ])('T15799 recovers the pre-T15589 handoff at /128 naming PR #%i', async (pr) => {
+    const context = 'Watch v1/example. Lane 1 has 5 outstanding reviews. See T5001.';
+    const action = `Review PR #${pr}.`;
+    const text = `${context} ${action}`;
+    const heads = Array.from({ length: 5 }, (_, i) => ({
+      number: i ? 399 + i : 334,
+      headRefOid: i ? String(i).repeat(40) : HEAD,
+    }));
+    const queue = JSON.stringify({
+      openPRs: heads.map(({ number, headRefOid }) => ({ number, head: headRefOid })),
+    });
+    const stop = 'STOP: no deployment until the lab signs.';
+    const hold = 'HOLD: keep the release paused.';
+    note('T4010', '2026-12-18 10:00:00 UTC: ' + stop, '2026-12-18 11:00:00 UTC: ' + hold, queue);
+    const link = await linkTaskPr(
+      root,
+      { taskId: 'T4010', prNumber: 334 },
+      { readPr: async () => ({ headSha: HEAD, state: 'OPEN', ciState: 'success' }) },
+    );
+    // v2026.12.19 bound the entire prose field to the receipt, before rootNotes or savedPrQueue.
+    const leadHandoff = {
+      sourceTaskIds: ['T4009', 'T4010'],
+      prNumber: link.prNumber,
+      revisionSha: HEAD,
+      receiptId: link.id,
+      blockers: BLOCKERS,
+      savedNextAction: text,
+    };
+    const queueDigest = hash(
+      'sha256',
+      JSON.stringify([
+        readProjectResumeAnchors(root, PROJECT).sha256,
+        leadHandoff.sourceTaskIds,
+        queue,
+        link.id,
+        HEAD,
+        link.ciState,
+        text,
+        BLOCKERS,
+      ]),
+      'hex',
+    );
+    const checkpoint = '2026-12-19 15:56:00 UTC: ' + JSON.stringify({ leadHandoff, queueDigest });
+    note('T4009', ...Array.from({ length: 127 }, (_, i) => `Progress ${i}`), checkpoint);
+    const repository = {
+      id: 'repo',
+      p334: { number: 334, state: 'OPEN' },
+      pullRequests: { totalCount: heads.length, pageInfo: { hasNextPage: false }, nodes: heads },
+    };
+    const gh = vi
+      .spyOn(train, 'runMergeTrainGh')
+      .mockResolvedValue(JSON.stringify({ data: { repository } }));
+    gh.mockClear();
+    const view = await read();
+    expect(view).toMatchObject({
+      historicalContext: {
+        text: pr === 334 ? context : text,
+        read: 'cleo show T4009 --recent-notes 1 --before-note 128 --field /data/task/notePage',
+      },
+      status: pr === 334 ? 'checked' : 'unconfirmed',
+      holds: [{ text: hold }, { text: stop }],
+      blockers: BLOCKERS,
+      checkpoint: { pr: { number: 334, head: HEAD, state: 'verified-open' } },
+      prs: { state: 'live', heads, savedQueue: 'matches' },
+      transferAuthorized: false,
+    });
+    expect(JSON.stringify(view)).not.toContain('Unexpected number 1');
+    expect(bytes(view)).toBeLessThanOrEqual(view!.budget.limitBytes);
+    expect(JSON.stringify(gh.mock.calls)).not.toContain('p400:pullRequest');
+    const board = await readResumeLead(root, false, true);
+    if (pr === 334) {
+      expect(view?.savedNextAction).toBe(action);
+      expect(board.handoff).toMatchObject({
+        success: true,
+        data: { savedNextAction: action, historicalContext: context, blockers: BLOCKERS },
+      });
+    } else {
+      expect(view).not.toHaveProperty('savedNextAction');
+      expect(board.handoff.success).toBe(false);
+      expect(board.handoff).not.toHaveProperty('data');
+    }
+    expect(board.roots[0]?.note).toBe(checkpoint);
+    await expect(
+      updateTask({ taskId: 'T4009', notes: text, checkpointPr: 334 }, root),
+    ).rejects.toThrow(/checkpoint action conflicts/i);
+    const page = await taskShowOperation(root, {
+      taskId: 'T4009',
+      recentNotes: 1,
+      beforeNote: 128,
+    });
+    expect(page).toMatchObject({ data: { task: { notePage: { items: [checkpoint] } } } });
+    note('T4009', checkpoint.replace('v1/example', 'v2/example'));
+    expect((await readResumeLead(root, false, true)).handoff).toMatchObject({
+      success: false,
+      error: { message: 'Checkpoint source changed.' },
+    });
+    if (pr !== 334) {
+      const stale = await read();
+      expect(stale).not.toHaveProperty('savedNextAction');
+      expect(stale?.historicalContext?.text).toBe(text.replace('v1/example', 'v2/example'));
+    }
+  });
+
   it('prints action, blockers, PR, directives and named tasks under 4 KB on a 3477-task store', async () => {
     const view = await read();
     expect(view).toMatchObject({
@@ -383,11 +490,8 @@ describe('cleo resume leads with the typed handoff (T15646)', () => {
   });
 
   it('shows all 41 STOPs whole, and pages the other directives with a count (T15642)', async () => {
-    const stops = Array.from(
-      { length: 41 },
-      (_, i) => `STOP merging lane ${i} until its independent review is recorded and CI is green.`,
-    );
-    for (const [i, note] of stops.entries()) await captureSessionHolds(root, `ses_${i}`, { note });
+    const stops = Array.from({ length: 41 }, (_, i) => stopText(i));
+    await addStops(0, stops.length);
     const all = await read();
     expect(all?.holds.map((hold) => hold.text)).toEqual(stops.toReversed());
     expect(all?.omitted?.map((entry) => entry.section) ?? []).not.toContain('holds');
@@ -409,8 +513,13 @@ describe('cleo resume leads with the typed handoff (T15646)', () => {
   const stopText = (i: number) =>
     `STOP merging lane ${i} until its independent review is recorded and CI is green.`;
   const addStops = async (from: number, to: number) => {
-    for (let i = from; i < to; i++)
+    // Same-millisecond captures sort by random UUID bits. Give each fixture a distinct instant.
+    const clock = vi.spyOn(Date, 'now');
+    for (let i = from; i < to; i++) {
+      clock.mockReturnValue(Date.parse(AT) + i);
       await captureSessionHolds(root, `ses_${i}`, { note: stopText(i) });
+    }
+    clock.mockRestore();
   };
 
   it('shows 45 STOPs whole on the lead board with --prs and a matching handoff (T15642)', async () => {
@@ -521,14 +630,31 @@ describe('cleo resume leads with the typed handoff (T15646)', () => {
     // The named read returns the rule itself.
     const page = await taskShowOperation(root, { taskId: 'T4009', recentNotes: 1, beforeNote: 1 });
     expect(page).toMatchObject({ data: { task: { notePage: { items: [rule] } } } });
-    // One note page holds 20, so a longer history names the whole list.
-    note('T4010', ...Array.from({ length: 30 }, (_, i) => `Rule ${i}`));
+    // Long histories must remain reachable without fetching every note at once.
+    const rules = Array.from({ length: 30 }, (_, i) => `Rule ${i}`);
+    note('T4010', ...rules);
     expect((await read())?.omitted).toContainEqual({
       section: 'earlierNotes',
       count: 29,
-      read: 'cleo show T4010 --field /data/task/notes',
-      warning,
+      read: 'cleo show T4010 --recent-notes 20 --before-note 29 --field /data/task/notePage',
+      warning: `${warning} Follow nextBeforeNote through note 1.`,
     });
+    const first = await taskShowOperation(root, {
+      taskId: 'T4010',
+      recentNotes: 20,
+      beforeNote: 29,
+    });
+    if (!first.success) throw new Error(first.error.message);
+    expect(first.data.task.notePage).toMatchObject({
+      items: rules.slice(9, 29),
+      nextBeforeNote: 9,
+    });
+    const older = await taskShowOperation(root, {
+      taskId: 'T4010',
+      recentNotes: 20,
+      beforeNote: 9,
+    });
+    expect(older).toMatchObject({ data: { task: { notePage: { items: rules.slice(0, 9) } } } });
   });
 
   it('review 8: only a valid checkpoint on its own root retires a hold, and it says how many', async () => {
@@ -1185,6 +1311,86 @@ describe('fitLeadView', () => {
     expect(bytes(view)).toBeLessThanOrEqual(8192);
   });
 
+  it.each([
+    [false, 1610],
+    [true, 1610],
+    [false, 1695],
+  ] as const)('T15817 keeps all nine blockers ahead of root previews (queue %s, hold bytes %i)', (declared, holdBytes) => {
+    const heads = Array.from({ length: 4 }, (_, i) => ({
+      number: 334 + i,
+      headRefOid: String(i + 1).repeat(40),
+    }));
+    const blockers = [
+      'T4015 STOP. Keep the incumbent.',
+      'Wait for green main before deploying.',
+      'T4279 HOLD until cleared by name.',
+      'Keep all pending reports held.',
+      'Owner decisions D962, D963, D964 are parked.',
+      'Do not send announcements.',
+      'T4061 has the active workers. Do not redispatch.',
+      'Keep the open PR cap.',
+      'CI pending.',
+    ].map((text) => text.padEnd(80, ' '));
+    const holds = [1, 2, 3, 4].map((i) => ({
+      taskId: 'T4010',
+      at: AT,
+      noteNumber: 5 - i,
+      text: `STOP ${i}. `.padEnd(i === 4 ? 9000 : holdBytes, 'x'),
+    }));
+    const input = source({
+      status: 'unconfirmed',
+      statusReason: 'PR queue not verified.',
+      holds,
+      blockers,
+      prs: {
+        state: 'live',
+        heads,
+        savedQueue: 'unknown',
+        ...(declared && { savedPrQueue: { source: 'declared', entries: [[334, HEAD, 'HOLD']] } }),
+      },
+      omitted: Array.from({ length: 6 }, (_, i) => ({
+        section: 'earlierNotes',
+        count: 12,
+        read: `cleo show T${i + 1} --recent-notes 12 --before-note 12 --field /data/task/notePage`,
+        warning: 'May hold standing rules.',
+      })),
+    });
+    const view = fitLeadView(input);
+    expect(view).toMatchObject({
+      status: 'unconfirmed',
+      partial: true,
+      transferAuthorized: false,
+      savedNextAction: ACTION,
+      blockers,
+      prs: { heads },
+    });
+    expect(view.holds.map((h) => h.text)).toEqual(holds.slice(0, 3).map((h) => h.text));
+    if (!declared) {
+      for (const hold of view.holds) expect(hold).toMatchObject({ taskId: 'T4010', at: AT });
+    }
+    expect(view.omitted).toContainEqual({
+      section: 'directives',
+      count: input.directives.length,
+      read: input.more.lead,
+    });
+    expect(view.omitted?.find((row) => row.section === 'holds')?.read).toContain(
+      'cleo show T4010 --recent-notes 1 --before-note 1',
+    );
+    expect(view.omitted?.some((row) => row.section === 'blockers')).toBe(false);
+    expect(bytes(view)).toBeLessThanOrEqual(8192);
+
+    // An oversized last entry must not bring the previews back at the expense of the others.
+    const partial = fitLeadView({ ...input, blockers: [...blockers, 'x'.repeat(9000)] });
+    expect(partial.blockers).toEqual(blockers);
+    expect(partial.omitted).toContainEqual({
+      section: 'blockers',
+      count: 1,
+      read: input.handoffRead,
+    });
+    expect(partial.holds).toEqual(view.holds);
+    expect(bytes(partial)).toBeLessThanOrEqual(8192);
+  });
+
   it('review 6: keeps whole holds ahead of blockers and counts the holds that cannot fit', () => {
     const holds = Array.from({ length: 30 }, (_, i) => ({
       taskId: 'T4010',
@@ -1203,11 +1409,8 @@ describe('fitLeadView', () => {
     expect(view.omitted).toContainEqual({
       section: 'holds',
       count: last,
-      // One page holds 20 notes, so 21 or more need the whole list.
-      read:
-        last > 20
-          ? 'cleo show T4010 --field /data/task/notes'
-          : `cleo show T4010 --recent-notes ${last} --before-note ${last} --field /data/task/notePage`,
+      read: `cleo show T4010 --recent-notes ${Math.min(last, 20)} --before-note ${last} --field /data/task/notePage`,
+      ...(last > 20 && { warning: 'Follow nextBeforeNote through note 1.' }),
     });
   });
 
@@ -1230,7 +1433,7 @@ describe('fitLeadView', () => {
     expect(bytes(many)).toBeLessThanOrEqual(8192);
     const huge = fitLeadView(source({ savedNextAction: '\n'.repeat(9000) }));
     expect(huge.clipped).toBe('cleo show T4009');
-    expect(huge.savedNextAction.length).toBeGreaterThan(500);
+    expect(huge.savedNextAction?.length).toBeGreaterThan(500);
     expect(bytes(huge)).toBeLessThanOrEqual(8192);
   });
 });

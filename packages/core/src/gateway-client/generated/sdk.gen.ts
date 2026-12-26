@@ -31,7 +31,7 @@ export const mutateTasksReqAdd = <ThrowOnError extends boolean = false>(options:
 });
 
 /**
- * Replace a typed requirement gate's definition in place, keeping its AC row and REQ-ID; the superseded gate is kept in AC history (T12988)
+ * Replace a typed gate by REQ-ID or name an unnamed gate by its stored AC number. The criterion keeps its UID, ordinal and history.
  */
 export const mutateTasksReqReplace = <ThrowOnError extends boolean = false>(options: Options<MutateTasksReqReplaceData, ThrowOnError>): RequestResult<MutateTasksReqReplaceResponses, unknown, ThrowOnError> => (options.client ?? client).post<MutateTasksReqReplaceResponses, unknown, ThrowOnError>({
     url: '/v1/tasks/req.replace',

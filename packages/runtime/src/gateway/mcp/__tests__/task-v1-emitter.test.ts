@@ -17,6 +17,7 @@ import { type AgentMbxTaskModule, type TaskV1Codec, withoutTaskV1Projection } fr
 import {
   configureLocalTaskV1Projection,
   createTaskV1ProjectionEmitter,
+  createTaskV1ResultReporter,
   emitLocalTaskV1Projection,
 } from '../task-v1-emitter.js';
 
@@ -112,6 +113,48 @@ function fixture(sendWarning?: string) {
 }
 
 describe('task/v1 local projection emitter', () => {
+  it('reports an actual result to its task group with a stable retry key', async () => {
+    const sent: MbxSendInput[] = [];
+    const report = createTaskV1ResultReporter({
+      codec: {
+        ...codec,
+        idempotencyKey: (task) =>
+          [task.project ?? '-', task.task, task.op, task.stage, task.seq].join(':'),
+      },
+      taskAddress: (task) => `task:${task}`,
+      transport: {
+        send: async (input) => {
+          sent.push(input);
+          return { ok: true, value: { id: 'mbx-report', duplicate: false } };
+        },
+        inbox: async () => ({ ok: true, value: [] }),
+      },
+    });
+    const result: TaskV1ResultMessage = {
+      body: 'CLEO claim applied',
+      subject: 'task/v1 T100 claim applied',
+      kind: 'status',
+      needsReply: false,
+      idempotencyKey: 'task-v1:-:T100:claim:applied:1',
+      metadata: {
+        task: { v: 'task/v1', op: 'claim', stage: 'applied', task: 'T100', seq: 1 },
+      },
+    };
+    await report(result);
+    await report(result);
+    await report({
+      ...result,
+      metadata: { task: { ...result.metadata.task, project: 'other-project' } },
+    });
+    expect(sent).toHaveLength(3);
+    expect(sent.map((input) => input.idempotencyKey)).toEqual([
+      'orchestrator:-:T100:claim:applied:1',
+      'orchestrator:-:T100:claim:applied:1',
+      'orchestrator:other-project:T100:claim:applied:1',
+    ]);
+    expect(sent[0]).toMatchObject({ to: 'task:T100', metadata: result.metadata });
+  });
+
   it('durably enqueues before sending and records acceptance once', async () => {
     const { emit, sent, facts, receipts } = fixture();
     const req = request();

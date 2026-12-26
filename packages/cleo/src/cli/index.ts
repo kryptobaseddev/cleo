@@ -330,7 +330,21 @@ async function startCli(): Promise<void> {
     return;
   }
 
-  if (!isHelpOrVersion) {
+  // GH #1438 — the global scan above reads `--output id`, but citty parses
+  // `strict: false`, where an undeclared `--output` is a BOOLEAN and its value
+  // stays positional. `find`'s optional `query` is the first positional, so
+  // `cleo find --status pending --output id` searched for "id" and returned a
+  // confident subset. Hand citty the `--flag=value` form so the value binds to
+  // the flag; the scan still sees the original vector.
+  const normalizedArgv = normalizeGlobalValueFlags(argv);
+  // Recovery must work without opening a store or writing to the checkout.
+  const [group, action] = normalizedArgv.filter((arg) => !arg.startsWith('-'));
+  const worktreeInventory = group === 'worktrees' || (group === 'doctor' && action === 'worktrees');
+  // Dispatch the manifest's leaf directly. Loading the parent doctor also initializes
+  // the provider registry, which creates a device-id in an empty CLEO home.
+  if (worktreeInventory && group === 'doctor')
+    normalizedArgv.splice(normalizedArgv.indexOf(group), 1);
+  if (!isHelpOrVersion && !worktreeInventory) {
     // T9933 — propagate --quiet to the logger subsystem BEFORE the file
     // logger starts and before startup maintenance, so the logger's start-up
     // warnings (T14644) and the pino fallback stay off stderr.
@@ -366,7 +380,7 @@ async function startCli(): Promise<void> {
   // block, and any failure inside detection is swallowed so the prompt
   // can never break the CLI.
   // ---------------------------------------------------------------------------
-  if (!isHelpOrVersion) {
+  if (!isHelpOrVersion && !worktreeInventory) {
     try {
       await maybePromptFirstRun();
     } catch {
@@ -418,18 +432,10 @@ async function startCli(): Promise<void> {
   // sentinel positional so that validation passes; the value is never used
   // because run() short-circuits to the describe envelope first. Skipped on the
   // help/version fast-path.
-  //
-  // GH #1438 — the global scan above reads `--output id`, but citty parses
-  // `strict: false`, where an undeclared `--output` is a BOOLEAN and its value
-  // stays positional. `find`'s optional `query` is the first positional, so
-  // `cleo find --status pending --output id` searched for "id" and returned a
-  // confident subset. Hand citty the `--flag=value` form so the value binds to
-  // the flag; the scan still sees the original vector.
-  const normalizedArgv = normalizeGlobalValueFlags(argv);
   const dispatchArgv =
     describeFlag && !isHelpOrVersion ? [...normalizedArgv, DESCRIBE_SENTINEL] : normalizedArgv;
 
-  await runMainWithLafsEnvelope(main, dispatchArgv, customShowUsage);
+  await runMainWithLafsEnvelope(main, dispatchArgv, customShowUsage, worktreeInventory);
 }
 
 /** Structural shape of citty's `CLIError` class. */
@@ -482,6 +488,7 @@ async function runMainWithLafsEnvelope(
   cmd: CommandDef,
   rawArgs: string[],
   showUsage: typeof cittyShowUsage,
+  worktreeInventory: boolean,
 ): Promise<void> {
   // GH #1223 — install the AI SDK warning handler HERE, at the one funnel every
   // command passes through, not at `model-runner.ts` module load.
@@ -567,11 +574,12 @@ async function runMainWithLafsEnvelope(
   // command's work was done.
   preloadExitPath();
 
-  await withWarningCollector(collector, async () => {
+  async function prepareCommand() {
     // T15764 — refuse an unknown flag or a stray positional BEFORE the startup
     // bookkeeping below: a refused `cleo cloud sync status` must write no
     // encounter or heartbeat row and start no presence refresh or auto-sync.
     await preflightCommand(subCommands, rawArgs);
+
     // T12354 — record this checkout in the registry path map and WAIT for it,
     // BEFORE the command runs: many commands leave through process.exit (an
     // empty `cleo list` exits 100), skipping any hook placed after them, and a
@@ -585,7 +593,8 @@ async function runMainWithLafsEnvelope(
     // resolution does not refuse at a reroot tombstone for it. (Creating an
     // empty store there is still refused by the store guard.)
     const isDoctor = rawArgs.find((a) => !a.startsWith('-')) === 'doctor';
-    if (isDoctor) setProjectMovedRefusal(false);
+    if (isDoctor || worktreeInventory) setProjectMovedRefusal(false);
+    if (worktreeInventory) return;
     // T13852: `cloud verify`/`cloud status` compare the store with the cloud, so
     // they write neither the encounter nor the heartbeat (both synced rows) first.
     const syncProbe = isSyncProbeInvocation(rawArgs);
@@ -673,6 +682,10 @@ async function runMainWithLafsEnvelope(
           `[cleo][debug] Presence refresh not started: ${error instanceof Error ? error.message : String(error)}\n`,
         );
     }
+  }
+
+  await withWarningCollector(collector, async () => {
+    await prepareCommand();
     try {
       await runCommand(cmd, { rawArgs });
     } catch (err) {

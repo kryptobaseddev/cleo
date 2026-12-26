@@ -35,7 +35,7 @@ describe('platformMatrix', () => {
   const oses = (m) => [...new Set(m.testMatrix.map((j) => j.os))];
 
   it('runs macOS in merge groups and on a macos-labelled pull request only (T14367)', () => {
-    // T14104: the nightly macOS run is macos-main.yml's, not ci.yml's.
+    // T14104: macos-main.yml owns scheduled macOS validation.
     expect(platformMatrix('schedule', true).buildOs).toEqual(['ubuntu-latest']);
     expect(platformMatrix('merge_group', false).buildOs).toEqual(['ubuntu-latest', 'macos-latest']);
     expect(platformMatrix('pull_request', true).buildOs).toEqual(['ubuntu-latest', 'macos-latest']);
@@ -84,9 +84,10 @@ describe('Node versions (T14055, owner D11196; T14367)', () => {
     expect(root.engines.node).toBe(`>=${NODE_FLOOR}`);
   });
 
-  it('a pull request runs the floor only; every other event runs every version', () => {
-    expect(nodeVersions('pull_request')).toEqual([NODE_FLOOR]);
-    for (const event of ['push', 'schedule', 'merge_group', 'workflow_dispatch'])
+  it('runs floor-only unit shards on pull requests and main pushes (T15792)', () => {
+    for (const event of ['pull_request', 'push'])
+      expect(nodeVersions(event), event).toEqual([NODE_FLOOR]);
+    for (const event of ['schedule', 'merge_group', 'workflow_dispatch'])
       expect(nodeVersions(event), event).toEqual(NODE_VERSIONS);
   });
 
@@ -95,6 +96,7 @@ describe('Node versions (T14055, owner D11196; T14367)', () => {
     'push',
     'schedule',
     'merge_group',
+    'workflow_dispatch',
   ])('%s: every Linux shard runs on each of its Node versions, macOS on the floor only', (event) => {
     const m = platformMatrix(event, true).testMatrix;
     for (const node of NODE_VERSIONS) {
@@ -120,17 +122,10 @@ describe('macosDecision (T14367, owner D11238)', () => {
       addLabel: false,
     });
   });
-  it('merge groups always run macOS; push and schedule leave it to macos-main.yml', () => {
+  it('runs macOS in merge groups and keeps main CI on Linux', () => {
     expect(macosDecision('merge_group', false, false)).toEqual({ runMacos: true, addLabel: false });
     for (const event of ['push', 'schedule', 'workflow_dispatch'])
       expect(macosDecision(event, true, true), event).toEqual({ runMacos: false, addLabel: false });
-  });
-  it('macos-main.yml runs macOS on every main push in scope and nightly', () => {
-    const wf = parseYaml(
-      readFileSync(path.join(REPO_ROOT, '.github/workflows/macos-main.yml'), 'utf8'),
-    );
-    expect(wf.on.push.branches).toEqual(['main']);
-    expect(wf.on.schedule?.length ?? 0).toBeGreaterThan(0);
   });
 });
 
@@ -288,11 +283,18 @@ describe('the script on a real diff', () => {
     expect(out.stdout).toContain(`CI adds the '${MACOS_LABEL}' label`);
     // Already labelled: macOS runs, nothing is added.
     expect(run('pull_request', '["macos"]').add_macos_label).toBe('false');
-    // The same commit pushed to main stays on Linux and runs every Node version.
+  });
+
+  it('keeps both type checks on push and reserves the second unit sweep for nightly CI (T15792)', () => {
     const push = run('push');
+    const nightly = run('schedule');
     expect(JSON.parse(push.build_os)).toEqual(['ubuntu-latest']);
-    expect(JSON.parse(push.node_versions)).toEqual(NODE_VERSIONS);
-    expect(JSON.parse(push.test_matrix)).toHaveLength(LINUX_SHARDS * NODE_VERSIONS.length);
+    expect(JSON.parse(push.node_versions)).toEqual([NODE_FLOOR, '26']);
+    expect(JSON.parse(nightly.node_versions)).toEqual([NODE_FLOOR, '26']);
+    const shards = (node) =>
+      Array.from({ length: 8 }, (_, i) => ({ os: 'ubuntu-latest', shard: i + 1, total: 8, node }));
+    expect(JSON.parse(push.test_matrix)).toEqual(shards(NODE_FLOOR));
+    expect(JSON.parse(nightly.test_matrix)).toEqual([...shards(NODE_FLOOR), ...shards('26')]);
   });
 
   it('the macos label turns the macOS legs on for a pull request, whatever it changes', () => {
@@ -377,7 +379,9 @@ describe('ci.yml wiring (T13143)', () => {
     const upload = ci.jobs['unit-tests'].steps.find((s) => s.name?.startsWith('Upload flaky'));
     expect(upload.with.name).toContain('matrix.node');
     // Both matrices are required through the CI aggregate.
-    expect(ci.jobs.ci.needs).toEqual(expect.arrayContaining(['typecheck', 'unit-tests']));
+    expect(ci.jobs.ci.needs).toEqual(
+      expect.arrayContaining(['typecheck', 'unit-tests', 'biome', 'contracts-dep-lint']),
+    );
   });
 
   it('the unit tests shard by the matrix total, not a fixed count', () => {
@@ -400,18 +404,17 @@ describe('ci.yml wiring (T13143)', () => {
   });
 });
 
-describe('macos-main.yml: the newest main push gets a macOS result (T13143, option B)', () => {
+describe('macos-main.yml scheduled validation (T15791)', () => {
   const read = (p) => readFileSync(path.join(REPO_ROOT, p), 'utf8');
   const wf = parseYaml(read('.github/workflows/macos-main.yml'));
   const ci = parseYaml(read('.github/workflows/ci.yml'));
 
-  it('runs on main pushes, nightly and on demand, and never cancels a running run (T14104)', () => {
-    expect(wf.on.push.branches).toEqual(['main']);
-    expect(wf.on.schedule).toHaveLength(1);
-    expect(wf.on).toHaveProperty('workflow_dispatch');
-    // T13187: a running macOS run is never cancelled; pending pushes coalesce.
+  it('runs only every six hours and on demand, preserving the 07:41 UTC run', () => {
+    expect(wf.on).toEqual({
+      schedule: [{ cron: '41 1,7,13,19 * * *' }],
+      workflow_dispatch: null,
+    });
     expect(wf.concurrency).toEqual({ group: 'macos-main', 'cancel-in-progress': false });
-    // T14104: ci.yml's nightly no longer runs macOS, so nothing runs it twice.
     expect(platformMatrix('schedule', true).buildOs).toEqual(['ubuntu-latest']);
   });
 
@@ -452,12 +455,27 @@ describe('macos-main.yml: the newest main push gets a macOS result (T13143, opti
     }
   });
 
-  it("runs on every path ci.yml's code filter tests", () => {
-    const filters = parseYaml(ci.jobs.changes.steps.find((s) => s.id === 'filter').with.filters);
-    for (const p of filters.code) {
-      if (p === '.github/workflows/ci.yml') continue;
-      expect(wf.on.push.paths, p).toContain(p);
-    }
+  it('keeps required checks and PR evidence independent of the macOS schedule', () => {
+    expect(ci.jobs.ci.needs).toEqual(
+      expect.arrayContaining(['contracts-dep-lint', 'biome', 'typecheck', 'unit-tests']),
+    );
+    expect(ci.jobs['contracts-dep-lint'].name).toBe('Contracts Dep Lint');
+    expect(ci.jobs.biome.name).toBe('Lint & Format');
+    expect(ci.jobs.typecheck.name).toMatch(/^Type Check/);
+    expect(ci.jobs['unit-tests'].name).toMatch(/^Unit Tests/);
+  });
+
+  it('keeps the release branch macOS prebuild independent of main pushes', () => {
+    const prepare = parseYaml(read('.github/workflows/release-prepare.yml'));
+    const prebuild = parseYaml(read('.github/workflows/worktree-napi-prebuild.yml'));
+    const dispatch = prepare.jobs.prepare.steps.find(
+      (s) => s.name === 'Trigger CI for the bump-PR',
+    );
+    expect(dispatch.run).toContain('gh workflow run worktree-napi-prebuild.yml --ref "$BRANCH"');
+    expect(prebuild.on).toHaveProperty('workflow_dispatch');
+    expect(prebuild.jobs.build.strategy.matrix.include).toContainEqual(
+      expect.objectContaining({ triple: 'darwin-arm64', runner: expect.stringMatching(/^macos-/) }),
+    );
   });
 });
 
