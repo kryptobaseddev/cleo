@@ -15,7 +15,10 @@ import { goalCommand } from '../commands/goal.js';
 import { getFormatContext, setFormatContext } from '../format-context.js';
 
 const state = vi.hoisted(() => ({ root: '' }));
-vi.mock('@cleocode/core/paths.js', () => ({ getProjectRoot: () => state.root }));
+vi.mock('@cleocode/core/paths.js', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('@cleocode/core/paths.js')>();
+  return { ...actual, getProjectRoot: () => state.root };
+});
 
 const WAIT: GoalTimerWait = {
   version: 1,
@@ -46,6 +49,7 @@ const format = getFormatContext();
 let out: MockInstance<typeof process.stdout.write>;
 
 beforeEach(() => {
+  vi.stubEnv('CLEO_ALLOW_WORKTREE_BUILD_MIGRATIONS', '1');
   state.root = mkdtempSync(join(tmpdir(), 'cleo-goal-wait-cli-'));
   mkdirSync(join(state.root, '.cleo'), { recursive: true });
   setFormatContext({ ...format, format: 'json', quiet: false });
@@ -56,6 +60,7 @@ beforeEach(() => {
 afterEach(() => {
   closeDb();
   vi.restoreAllMocks();
+  vi.unstubAllEnvs();
   setFormatContext(format);
   rmSync(state.root, { recursive: true, force: true });
   process.exitCode = undefined;
@@ -87,6 +92,7 @@ function envelope(): {
 describe('cleo goal wait', () => {
   it('records, shows, lists, resolves and resumes through LAFS envelopes', async () => {
     await runWait('record', { descriptor: JSON.stringify(WAIT) });
+    expect(envelope().error).toBeUndefined();
     expect(envelope()).toMatchObject({ success: true, data: { wait: WAIT } });
 
     await runWait('show', { _: [WAIT.waitId], waitId: WAIT.waitId });

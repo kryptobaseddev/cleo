@@ -1788,6 +1788,31 @@
       "turns_used",
       "updated_at"
     ],
+    "tasks_goal_wait": [
+      "birth_fp",
+      "created_at",
+      "descriptor",
+      "generation",
+      "goal_slug",
+      "kind",
+      "next_check_at",
+      "outcome",
+      "run_id",
+      "status",
+      "uid",
+      "updated_at",
+      "wait_id"
+    ],
+    "tasks_goal_wait_outcome": [
+      "birth_fp",
+      "event_id",
+      "generation",
+      "observed_at",
+      "outcome_kind",
+      "payload",
+      "uid",
+      "wait_id"
+    ],
     "tasks_identity_quarantine": [
       "birth_fp",
       "contested_id",

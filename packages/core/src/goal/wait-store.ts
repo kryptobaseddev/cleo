@@ -315,8 +315,11 @@ export async function resumeGoalWait(
       ok: false,
       refusal: { code, currentGeneration: current.generation },
     });
+    // @sync-invariant none:input-shape a resumed wait cannot be resumed again
     if (current.status === 'resumed') return refuse('E_WAIT_ALREADY_RESUMED');
+    // @sync-invariant none:input-shape a stale continuation cannot advance the current fence
     if (current.generation !== request.generation) return refuse('E_WAIT_STALE_GENERATION');
+    // @sync-invariant none:input-shape a non-terminal wait has no outcome to resume
     if (current.status !== 'outcome' || !current.outcome) return refuse('E_WAIT_NOT_TERMINAL');
     const generation = request.generation + 1;
     const updated = tx
@@ -330,6 +333,7 @@ export async function resumeGoalWait(
         ),
       )
       .run();
+    // @sync-invariant none:input-shape the compare-and-swap lost to another resume attempt
     if (Number(updated.changes) !== 1) return refuse('E_WAIT_STALE_GENERATION');
     return {
       ok: true,
