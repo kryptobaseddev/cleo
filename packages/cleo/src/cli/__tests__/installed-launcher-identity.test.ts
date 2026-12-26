@@ -171,6 +171,13 @@ describe.runIf(runnable)('session identity through the installed launcher', () =
       CLEO_DAEMON_DISABLE: '1',
       CLEO_DISABLE_AUTO_SYNC: '1',
       CLEO_STEWARD_UNIT_DISABLE: '1',
+      // Keep detached post-command workers out of this sandbox (T15885, T15850):
+      // env strips VITEST/CI, so without these `session end` spawns a detached
+      // `session-end-snapshot-entry.js` worker that still writes into `sandbox`
+      // while `afterAll` removes it (ENOTEMPTY).
+      CLEO_SESSION_END_SNAPSHOT: 'inline',
+      CLEO_NO_UPDATE_NOTICE: '1',
+      CLEO_AGENTMBX_DISABLE: '1',
       // A build in a git worktree may create only this throwaway store (T12687).
       CLEO_ALLOW_WORKTREE_BUILD_MIGRATIONS: '1',
     };
@@ -190,13 +197,20 @@ describe.runIf(runnable)('session identity through the installed launcher', () =
     await setup.kill();
   }, 120_000);
 
-  afterEach(() => {
-    for (const child of running) child.kill('SIGKILL');
+  afterEach(async () => {
+    const exits: Promise<unknown>[] = [];
+    for (const child of running) {
+      if (child.exitCode === null && child.signalCode === null) {
+        exits.push(once(child, 'close'));
+        child.kill('SIGKILL');
+      }
+    }
     running.clear();
+    await Promise.all(exits);
   });
 
   afterAll(() => {
-    if (sandbox) rmSync(sandbox, { recursive: true, force: true });
+    if (sandbox) rmSync(sandbox, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
   });
 
   it('a live Kimi lead keeps one session and cannot be adopted', async () => {
