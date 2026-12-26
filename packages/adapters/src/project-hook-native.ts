@@ -85,6 +85,7 @@ export function normalizeNativeProjectHook(
   argv: readonly string[],
   body: string,
   cwd: string,
+  validateLeadStartup = false,
 ): ProjectHookNativeRequest {
   if (Buffer.byteLength(body) > 262144) throw new Error('HOOK_INPUT_TOO_LARGE');
   const { source, provider, event } = nativeProjectHookOptions(argv);
@@ -109,6 +110,7 @@ export function normalizeNativeProjectHook(
   if (!object(payload)) throw new Error('HOOK_AGENT_INPUT_INVALID');
   const nativeEvent = provider === 'antigravity' ? payload.hookEventName : payload.hook_event_name;
   if (
+    validateLeadStartup &&
     event === 'SessionStart' &&
     (provider === 'antigravity' || provider === 'kimi') &&
     (nativeEvent !== event ||
