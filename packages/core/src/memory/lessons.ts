@@ -93,10 +93,71 @@ function preview(row: Record<string, SQLOutputValue>) {
   };
 }
 
+/** Return a valid `T<digits>` token for mention matching, or `null`. */
+function validTaskMentionToken(id: string | undefined): string | null {
+  return id && /^T[0-9]+$/.test(id) ? id : null;
+}
+
+/**
+ * Whether `main.<table>_fts` exists, has all three content-sync triggers, and
+ * matches `main.<table>`'s row count and max rowid (read-only, T15808).
+ * Any absence, drift, or error returns `false` so callers fall back to a full
+ * `INSTR`-prefiltered scan and can never hide a match.
+ */
+function isFts5IndexFresh(
+  db: DatabaseSync,
+  table: 'brain_decisions' | 'brain_observations',
+): boolean {
+  try {
+    const fts = `${table}_fts`;
+    const docsize = `${fts}_docsize`;
+    const objs = db
+      .prepare(
+        `SELECT COUNT(*) AS found FROM main.sqlite_master
+         WHERE (type = 'table' AND name IN (?, ?))
+            OR (type = 'trigger' AND name IN (?, ?, ?))`,
+      )
+      .get(fts, docsize, `${table}_ai`, `${table}_ad`, `${table}_au`) as
+      | { found: number }
+      | undefined;
+    if (!objs || objs.found !== 5) return false;
+    const counts = db
+      .prepare(
+        `SELECT
+           (SELECT COUNT(*) FROM main.${table}) AS rows,
+           (SELECT COALESCE(MAX(rowid), 0) FROM main.${table}) AS maxRowid,
+           (SELECT COUNT(*) FROM main.${docsize}) AS indexed,
+           (SELECT COALESCE(MAX(id), 0) FROM main.${docsize}) AS maxIndexed`,
+      )
+      .get() as { rows: number; maxRowid: number; indexed: number; maxIndexed: number };
+    return counts.rows === counts.indexed && counts.maxRowid === counts.maxIndexed;
+  } catch {
+    return false;
+  }
+}
+
+/** Build an FTS5 column-scoped disjunction for valid `T<digits>` mention tokens. */
+function buildFtsMentionQuery(
+  columns: 'decision rationale' | 'title narrative',
+  taskToken: string | null,
+  epicToken: string | null,
+): string | null {
+  const tokens: string[] = [];
+  if (taskToken) tokens.push(`"${taskToken}"`);
+  if (epicToken && epicToken !== taskToken) tokens.push(`"${epicToken}"`);
+  if (tokens.length === 0) return null;
+  const expr = tokens.length === 1 ? tokens[0] : `(${tokens.join(' OR ')})`;
+  return `{${columns}} : ${expr}`;
+}
+
 /**
  * Read a bounded project preview by explicit context, link or whole task id.
  *
  * @remarks Match private incident text in SQLite without returning it to the board.
+ * Uses indexed links, explicit decision context columns, and fresh FTS5 indexes
+ * to prefilter candidates before checking exact word-boundary `GLOB` mentions,
+ * falling back to an `INSTR`-prefiltered scan whenever FTS5 is absent or stale
+ * (T15808).
  *
  * @param db - The open project connection.
  * @param taskId - The live focus, continuation or first task on the board.
@@ -112,45 +173,106 @@ export function readTaskMemoryPreview(
   taskId: string,
   epicId?: string,
 ): ResumeBoard['taskMemory'] {
-  const mentions = (id: string | undefined) =>
-    id && /^T[0-9]+$/.test(id) ? `*[^a-zA-Z0-9_]${id}[^a-zA-Z0-9_]*` : null;
+  const taskToken = validTaskMentionToken(taskId);
+  const epicToken = validTaskMentionToken(epicId);
+  const taskMention = taskToken ? `*[^a-zA-Z0-9_]${taskToken}[^a-zA-Z0-9_]*` : null;
+  const epicMention = epicToken ? `*[^a-zA-Z0-9_]${epicToken}[^a-zA-Z0-9_]*` : null;
   const matches: NonNullable<ResumeBoard['taskMemory']>['matches'] = [];
+
   for (const type of ['decision', 'lesson'] as const) {
-    const source =
-      type === 'decision'
-        ? `SELECT id, decision AS title, decision || ' ' || rationale AS body,
-           context_task_id AS task, context_epic_id AS epic, created_at,
-           confirmation_state = 'proposed' AS proposed,
-           superseded_by IS NOT NULL OR confirmation_state = 'superseded' AS superseded
-         FROM main.brain_decisions WHERE (invalid_at IS NULL OR superseded_by IS NOT NULL)`
-        : `SELECT id, title, title || ' ' || COALESCE(narrative, '') AS body,
-           NULL AS task, NULL AS epic, created_at, 0 AS proposed, superseded_by IS NOT NULL AS superseded
-         FROM main.brain_observations WHERE type = 'lesson' AND (invalid_at IS NULL OR superseded_by IS NOT NULL)`;
-    const rows = db
-      .prepare(`
-      WITH candidates AS (${source}), links AS (
-        SELECT task_id, memory_id FROM main.brain_memory_links
-        WHERE memory_type = :kind AND task_id IN (:task, :epic)
-      ), ranked AS (
-        SELECT id, title, proposed, superseded, created_at,
-          CASE
-            WHEN task = :task OR epic = :task OR id IN (SELECT memory_id FROM links WHERE task_id = :task)
-              OR (' ' || body || ' ') GLOB :taskMention THEN 1
-            WHEN epic = :epic OR task = :epic OR id IN (SELECT memory_id FROM links WHERE task_id = :epic)
-              OR (' ' || body || ' ') GLOB :epicMention THEN 2
-          END AS relevance
-        FROM candidates
-      )
-      SELECT id, title, proposed, superseded FROM ranked WHERE relevance IS NOT NULL
-      ORDER BY superseded, relevance, proposed, created_at DESC, id DESC LIMIT 2
-    `)
-      .all({
+    const table = type === 'decision' ? 'brain_decisions' : 'brain_observations';
+    const ftsQuery = buildFtsMentionQuery(
+      type === 'decision' ? 'decision rationale' : 'title narrative',
+      taskToken,
+      epicToken,
+    );
+    const useFts = ftsQuery !== null && isFts5IndexFresh(db, table);
+    const runPreviewQuery = (withFts: boolean): Array<Record<string, SQLOutputValue>> => {
+      const ftsCte = withFts
+        ? `, fts_hits AS (
+             SELECT rowid FROM main.${table}_fts
+             WHERE ${table}_fts MATCH :ftsQuery
+           )`
+        : '';
+      const decisionScanFilter = withFts
+        ? `context_task_id IN (:task, :epic)
+             OR context_epic_id IN (:task, :epic)
+             OR id IN (SELECT memory_id FROM links)
+             OR rowid IN (SELECT rowid FROM fts_hits)`
+        : ftsQuery === null
+          ? `context_task_id IN (:task, :epic)
+               OR context_epic_id IN (:task, :epic)
+               OR id IN (SELECT memory_id FROM links)`
+          : `context_task_id IN (:task, :epic)
+               OR context_epic_id IN (:task, :epic)
+               OR id IN (SELECT memory_id FROM links)
+               OR (:taskToken IS NOT NULL AND (INSTR(decision, :taskToken) > 0 OR INSTR(rationale, :taskToken) > 0))
+               OR (:epicToken IS NOT NULL AND (INSTR(decision, :epicToken) > 0 OR INSTR(rationale, :epicToken) > 0))`;
+      const lessonScanFilter = withFts
+        ? `id IN (SELECT memory_id FROM links)
+             OR rowid IN (SELECT rowid FROM fts_hits)`
+        : ftsQuery === null
+          ? `id IN (SELECT memory_id FROM links)`
+          : `id IN (SELECT memory_id FROM links)
+               OR (:taskToken IS NOT NULL AND (INSTR(title, :taskToken) > 0 OR INSTR(COALESCE(narrative, ''), :taskToken) > 0))
+               OR (:epicToken IS NOT NULL AND (INSTR(title, :epicToken) > 0 OR INSTR(COALESCE(narrative, ''), :epicToken) > 0))`;
+      const source =
+        type === 'decision'
+          ? `SELECT id, decision AS title, decision || ' ' || rationale AS body,
+               context_task_id AS task, context_epic_id AS epic, created_at,
+               confirmation_state = 'proposed' AS proposed,
+               superseded_by IS NOT NULL OR confirmation_state = 'superseded' AS superseded
+             FROM main.brain_decisions
+             WHERE (invalid_at IS NULL OR superseded_by IS NOT NULL)
+               AND (${decisionScanFilter})`
+          : `SELECT id, title, title || ' ' || COALESCE(narrative, '') AS body,
+               NULL AS task, NULL AS epic, created_at, 0 AS proposed, superseded_by IS NOT NULL AS superseded
+             FROM main.brain_observations
+             WHERE type = 'lesson'
+               AND (invalid_at IS NULL OR superseded_by IS NOT NULL)
+               AND (${lessonScanFilter})`;
+      const baseParams = {
         kind: type === 'decision' ? 'decision' : 'observation',
         task: taskId,
         epic: epicId ?? null,
-        taskMention: mentions(taskId),
-        epicMention: mentions(epicId),
-      });
+        taskToken,
+        epicToken,
+        taskMention,
+        epicMention,
+      };
+      const params = withFts ? { ...baseParams, ftsQuery } : baseParams;
+      return db
+        .prepare(`
+        WITH links AS (
+          SELECT task_id, memory_id FROM main.brain_memory_links
+          WHERE memory_type = :kind AND task_id IN (:task, :epic)
+        )${ftsCte}, candidates AS (${source}), ranked AS (
+          SELECT id, title, proposed, superseded, created_at,
+            CASE
+              WHEN task = :task OR epic = :task OR id IN (SELECT memory_id FROM links WHERE task_id = :task)
+                OR (:taskToken IS NOT NULL AND INSTR(body, :taskToken) > 0 AND (' ' || body || ' ') GLOB :taskMention) THEN 1
+              WHEN epic = :epic OR task = :epic OR id IN (SELECT memory_id FROM links WHERE task_id = :epic)
+                OR (:epicToken IS NOT NULL AND INSTR(body, :epicToken) > 0 AND (' ' || body || ' ') GLOB :epicMention) THEN 2
+            END AS relevance
+          FROM candidates
+        )
+        SELECT id, title, proposed, superseded FROM ranked WHERE relevance IS NOT NULL
+        ORDER BY superseded, relevance, proposed, created_at DESC, id DESC LIMIT 2
+      `)
+        .all(params) as Array<Record<string, SQLOutputValue>>;
+    };
+
+    let rows: Array<Record<string, SQLOutputValue>>;
+    if (useFts) {
+      try {
+        rows = runPreviewQuery(true);
+      } catch {
+        rows = runPreviewQuery(false);
+      }
+    } else {
+      rows = runPreviewQuery(false);
+    }
+
     for (const row of rows) {
       const { id, rule, _next } = preview(row);
       matches.push({

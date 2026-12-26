@@ -8,7 +8,12 @@ import { mkdir, mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
-import { LESSON_RULE_MAX, lessonRuleError, listLessons } from '../lessons.js';
+import {
+  LESSON_RULE_MAX,
+  lessonRuleError,
+  listLessons,
+  readTaskMemoryPreview,
+} from '../lessons.js';
 
 describe('lessonRuleError (T13949)', () => {
   it('accepts a one-line rule and refuses a missing, multi-line or overlong one', () => {
@@ -208,5 +213,166 @@ describe('project-scope lessons keep their kind through the extraction gate (T13
     expect(plain.stored).not.toBe(false);
     expect(plain.id).not.toBe(first.id);
     expect((await listLessons(root, { scope: 'project' })).map((l) => l.id)).toEqual([first.id]);
+  });
+});
+
+describe('readTaskMemoryPreview prefiltering and fallback (T15808)', () => {
+  let root: string;
+
+  beforeEach(async () => {
+    root = await mkdtemp(join(tmpdir(), 'cleo-lessons-preview-'));
+    await mkdir(join(root, '.cleo'), { recursive: true });
+    process.env['CLEO_DIR'] = join(root, '.cleo');
+  });
+
+  afterEach(async () => {
+    const { closeBrainDb, resetBrainDbState } = await import('../../store/memory-sqlite.js');
+    closeBrainDb();
+    resetBrainDbState();
+    delete process.env['CLEO_DIR'];
+    await rm(root, { recursive: true, force: true });
+  });
+
+  it('AC1/AC2: prefilters via fresh FTS5 and links while preserving task ID boundaries, proposed/superseded state, and top-two ordering', async () => {
+    const { getBrainAccessor } = await import('../../store/memory-accessor.js');
+    const { getBrainNativeDb } = await import('../../store/memory-sqlite.js');
+    const { ensureFts5Tables, rebuildFts5Index } = await import('../brain-search.js');
+
+    const accessor = await getBrainAccessor(root);
+    const db = getBrainNativeDb(root)!;
+    ensureFts5Tables(db);
+
+    // Seed background noise plus boundary, linked, superseded, and proposed records.
+    for (let i = 0; i < 60; i++) {
+      await accessor.addObservation({
+        id: `O-bg-${i}`,
+        type: 'lesson',
+        title: `Unrelated lesson ${i}`,
+        narrative: `Background incident without target mention ${i}`,
+        sourceType: 'manual',
+        createdAt: `2026-10-01 00:${String(i).padStart(2, '0')}:00`,
+      });
+    }
+    await accessor.addObservation({
+      id: 'O-boundary-ext',
+      type: 'lesson',
+      title: 'Mentions T90050 (extended digits must not match)',
+      narrative: 'Also foo_T9005 and T9005_bar must not match',
+      sourceType: 'manual',
+      createdAt: '2026-10-20 00:00:00',
+    });
+    await accessor.addObservation({
+      id: 'O-task-mention',
+      type: 'lesson',
+      title: 'Lesson mentioning T9005 directly',
+      narrative: 'Seen during T9005 review',
+      sourceType: 'manual',
+      createdAt: '2026-10-15 00:00:00',
+    });
+    await accessor.addObservation({
+      id: 'O-task-link',
+      type: 'lesson',
+      title: 'Linked lesson without task id in text',
+      narrative: 'Attached via brain_memory_links',
+      sourceType: 'manual',
+      createdAt: '2026-10-18 00:00:00',
+    });
+    await accessor.addObservation({
+      id: 'O-epic-mention',
+      type: 'lesson',
+      title: 'Epic T9000 rule',
+      narrative: 'Applies across T9000',
+      sourceType: 'manual',
+      createdAt: '2026-10-19 00:00:00',
+    });
+    await accessor.addObservation({
+      id: 'O-superseded',
+      type: 'lesson',
+      title: 'Superseded T9005 lesson',
+      narrative: 'Older T9005 guidance',
+      sourceType: 'manual',
+      createdAt: '2026-10-25 00:00:00',
+    });
+    db.prepare(
+      "UPDATE main.brain_observations SET superseded_by = 'O-task-link', invalid_at = '2026-10-25 01:00:00' WHERE id = 'O-superseded'",
+    ).run();
+    db.prepare(
+      "INSERT INTO main.brain_memory_links (memory_type, memory_id, task_id, link_type, created_at) VALUES ('observation', 'O-task-link', 'T9005', 'applies_to', '2026-10-18 00:00:00')",
+    ).run();
+
+    // Decisions: one confirmed (relevance 1), one proposed (relevance 1, newer), one superseded.
+    db.prepare(
+      `INSERT INTO main.brain_decisions (id, type, decision, rationale, confidence, context_task_id, confirmation_state, created_at)
+       VALUES
+         ('D-confirmed', 'technical', 'Confirmed T9005 decision', 'Rationale', 'high', 'T9005', 'confirmed', '2026-10-10 00:00:00'),
+         ('D-proposed', 'technical', 'Proposed T9005 decision', 'Rationale', 'medium', 'T9005', 'proposed', '2026-10-20 00:00:00'),
+         ('D-superseded', 'technical', 'Old T9005 decision', 'Rationale', 'low', 'T9005', 'superseded', '2026-10-25 00:00:00')`,
+    ).run();
+    rebuildFts5Index(db);
+
+    const preparedSql: string[] = [];
+    const origPrepare = db.prepare.bind(db);
+    db.prepare = ((sql: string) => {
+      preparedSql.push(sql);
+      return origPrepare(sql);
+    }) as typeof db.prepare;
+    let result: ReturnType<typeof readTaskMemoryPreview>;
+    try {
+      result = readTaskMemoryPreview(db, 'T9005', 'T9000');
+    } finally {
+      db.prepare = origPrepare;
+    }
+
+    // Fresh FTS5 index is used for candidate prefiltering.
+    expect(preparedSql.some((s) => s.includes('brain_observations_fts MATCH'))).toBe(true);
+    expect(preparedSql.some((s) => s.includes('brain_decisions_fts MATCH'))).toBe(true);
+
+    expect(result?.taskId).toBe('T9005');
+    const decisions = result?.matches.filter((m) => m.type === 'decision') ?? [];
+    const lessons = result?.matches.filter((m) => m.type === 'lesson') ?? [];
+    // Confirmed ranks before proposed (proposed ASC), superseded is truncated by LIMIT 2.
+    expect(
+      decisions.map((d) => ({ id: d.id, proposed: d.proposed, superseded: d.superseded })),
+    ).toEqual([
+      { id: 'D-confirmed', proposed: false, superseded: false },
+      { id: 'D-proposed', proposed: true, superseded: false },
+    ]);
+    // Both relevance-1 lessons (linked + mention) rank before epic mention and superseded; T90050 / foo_T9005 excluded.
+    expect(lessons.map((l) => l.id)).toEqual(['O-task-link', 'O-task-mention']);
+  });
+
+  it('AC3: missing or stale FTS5 indexes fall back cleanly and never hide a match', async () => {
+    const { getBrainAccessor } = await import('../../store/memory-accessor.js');
+    const { getBrainNativeDb } = await import('../../store/memory-sqlite.js');
+    const { ensureFts5Tables, rebuildFts5Index } = await import('../brain-search.js');
+
+    const accessor = await getBrainAccessor(root);
+    const db = getBrainNativeDb(root)!;
+    ensureFts5Tables(db);
+    await accessor.addObservation({
+      id: 'O-initial',
+      type: 'lesson',
+      title: 'Initial unrelated lesson',
+      narrative: 'Nothing here',
+      sourceType: 'manual',
+      createdAt: '2026-10-01 00:00:00',
+    });
+    rebuildFts5Index(db);
+
+    // Simulate stale index: drop sync trigger and insert a matching row not present in FTS5.
+    db.exec('DROP TRIGGER brain_observations_ai');
+    db.prepare(
+      `INSERT INTO main.brain_observations (id, type, title, narrative, source_type, created_at)
+       VALUES ('O-unindexed', 'lesson', 'Missed by stale FTS for T9111', 'Critical T9111 fix', 'manual', '2026-10-20 00:00:00')`,
+    ).run();
+
+    const staleRes = readTaskMemoryPreview(db, 'T9111');
+    expect(staleRes?.matches.map((m) => m.id)).toEqual(['O-unindexed']);
+
+    // Simulate missing FTS5 table completely.
+    db.exec('DROP TABLE brain_observations_fts');
+    db.exec('DROP TABLE brain_decisions_fts');
+    const missingRes = readTaskMemoryPreview(db, 'T9111');
+    expect(missingRes?.matches.map((m) => m.id)).toEqual(['O-unindexed']);
   });
 });
