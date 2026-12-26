@@ -1657,10 +1657,13 @@ describe('typed requirement persistence', () => {
       ]);
     });
 
-    it('T14574 names the external interpreter script and how to make its pass reusable', async () => {
+    it('T14574 T15858 refuses the external interpreter script without dropping a valid sibling', async () => {
       await cachedGateFixture('process.exit(0);');
       const script = join(dirname(counter), 'outside.mjs');
-      await writeFile(script, 'process.exit(0);');
+      await writeFile(
+        script,
+        `import {writeFileSync} from 'node:fs'; writeFileSync(${JSON.stringify(counter)}, 'x');`,
+      );
       await reqAdd(
         root,
         'T121',
@@ -1679,7 +1682,14 @@ describe('typed requirement persistence', () => {
         taskId: 'T121',
         req: 'VERIFY-121,OUTSIDE-121',
       });
-      expect(preview.passed).toBe(true);
+      expect(preview.passed).toBe(false);
+      expect(runs()).toBe(0);
+      expect(preview.results[1]).toMatchObject({
+        index: 4,
+        result: 'error',
+        durationMs: 0,
+        errorMessage: expect.stringContaining('cleo req replace'),
+      });
       expect(preview.cache?.entries).toEqual([
         { index: 2, req: 'VERIFY-121', cached: true },
         {
@@ -1692,7 +1702,7 @@ describe('typed requirement persistence', () => {
       ]);
     });
 
-    it('T14574 identifies a directory in the task file list even when the command passes', async () => {
+    it('T14574 T15858 refuses a task directory before a counted check can run', async () => {
       await cachedGateFixture('process.exit(0);');
       const task = await accessor.loadSingleTask('T121');
       if (!task) throw new Error('missing task fixture');
@@ -1700,8 +1710,15 @@ describe('typed requirement persistence', () => {
       await accessor.transaction(async (tx) => {
         await tx.upsertSingleTask({ ...task, files: ['inputs'] });
       });
-      const preview = await previewTaskGates(root, { taskId: 'T121', req: 'VERIFY-121' });
-      expect(preview.passed).toBe(true);
+      const preview = await previewTaskGates(root, { taskId: 'T121', req: 'COUNTED-121' });
+      expect(preview.passed).toBe(false);
+      expect(runs()).toBe(0);
+      expect(preview.results[0]).toMatchObject({
+        index: 3,
+        result: 'error',
+        durationMs: 0,
+        errorMessage: expect.stringContaining('cleo update --files'),
+      });
       expect(preview.cache?.entries[0]).toMatchObject({
         cached: false,
         reason: expect.stringContaining(`not an unambiguous regular file: ${join(root, 'inputs')}`),

@@ -42,6 +42,7 @@ import { createOperationExecutionContext } from '../store/background-ops.js';
 import { getTaskAccessor } from '../store/data-accessor.js';
 import {
   captureGateCacheState,
+  type GateCacheState,
   isCacheableGate,
   readAllowCachedGates,
 } from './gate-result-cache.js';
@@ -53,6 +54,14 @@ import {
   runGates,
   typedGateAdmissionMs,
 } from './gate-runner.js';
+
+function gateInputFix(reason: string | undefined): string | undefined {
+  if (reason?.startsWith('Typed input escapes the captured project:'))
+    return 'Move the input inside the gate tree and use cleo req replace with a repo-relative path';
+  if (reason?.startsWith('Typed input is not an unambiguous regular file:'))
+    return 'For a task directory, use cleo update --files to list individual files. For a script, use cleo req replace with a repo-relative regular file';
+  return undefined;
+}
 
 /** Outcome of a typed-gate preview run. */
 export interface TaskGatePreview extends ValidateGateRunResult {
@@ -143,19 +152,41 @@ export async function previewTaskGates(
     { budgetMs: typedGateAdmissionMs(gates) },
   );
   try {
-    // T12621: always execute (the caller asked to run), and cache each pass so
-    // the attesting `cleo verify --gate … --evidence …` reuses it.
-    // A gate whose inputs cannot be captured still runs, uncached; the runner
-    // reports its own error for it exactly as before.
+    // T12621: refresh reusable passes for the attesting write.
     const allowCachedGates = readAllowCachedGates(root);
     // T13649: report the tree the runner keys its cache to, not the store root.
     const typedRoot = resolveTypedGateRoot(root, undefined, undefined, taskId);
-    const cacheState = await captureGateCacheState(typedRoot);
+    let cacheState: GateCacheState | null | undefined;
     const observed: AcceptanceGateResult[] = [];
     const notCachedWhy: Array<string | undefined> = [];
     // T14078: a repo-scoped gate's pass is keyed to its declared repository's HEAD.
     const repoHeads: Array<string | null | undefined> = [];
-    for (const gate of gates) {
+    for (const { gate, originalIndex } of typed) {
+      // T15858: refuse just this gate before fingerprinting the checkout or queuing a process.
+      let captured: Awaited<ReturnType<typeof captureGateInputs>> | undefined;
+      if (isCacheableGate(gate)) {
+        try {
+          captured = await captureGateInputs(task, gate, execution);
+        } catch (error) {
+          execution.assertActive();
+          const reason = error instanceof Error ? error.message : String(error);
+          const fix = gateInputFix(reason);
+          notCachedWhy.push(reason);
+          repoHeads.push(undefined);
+          observed.push({
+            index: originalIndex,
+            req: gate.req,
+            kind: gate.kind,
+            result: 'error',
+            durationMs: 0,
+            errorMessage: fix ? `${reason}. ${fix}` : reason,
+            checkedAt: new Date().toISOString(),
+            checkedBy: execution.identity.actor,
+          });
+          continue;
+        }
+      }
+      if (cacheState === undefined) cacheState = await captureGateCacheState(typedRoot);
       let gateState = cacheState;
       if (gate.repo !== undefined) {
         let repoTree: string | null = null;
@@ -169,15 +200,7 @@ export async function previewTaskGates(
       } else {
         repoHeads.push(undefined);
       }
-      let captureError: string | undefined;
-      const captured = allowCachedGates
-        ? await captureGateInputs(task, gate, execution).catch((error: unknown) => {
-            execution.assertActive();
-            captureError = error instanceof Error ? error.message : String(error);
-            return undefined;
-          })
-        : undefined;
-      const cacheInputsHash = captured?.hash;
+      const cacheInputsHash = allowCachedGates ? captured?.hash : undefined;
       notCachedWhy.push(
         !allowCachedGates
           ? 'evidence.allowCachedGates is false'
@@ -187,7 +210,7 @@ export async function previewTaskGates(
               : 'the project root is not a git checkout (passes are keyed by HEAD)'
             : !isCacheableGate(gate)
               ? `a ${gate.kind} gate is never cached`
-              : captureError,
+              : undefined,
       );
       observed.push(
         ...(await runGates(
@@ -225,11 +248,7 @@ export async function previewTaskGates(
             (result.result === 'pass'
               ? undefined
               : `the gate's result is ${result.result}; only a pass is cached`);
-          const fix = why?.startsWith('Typed input escapes the captured project:')
-            ? 'Move the input inside the gate tree and use cleo req replace with a repo-relative path.'
-            : why?.startsWith('Typed input is not an unambiguous regular file:')
-              ? 'For a task directory, use cleo update --files to list individual files. For a script, use cleo req replace with a repo-relative regular file.'
-              : undefined;
+          const fix = gateInputFix(why);
           return {
             index: result.index,
             ...(result.req ? { req: result.req } : {}),
