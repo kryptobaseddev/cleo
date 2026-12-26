@@ -478,17 +478,35 @@ function provesRelease(
   );
 }
 
-async function duplicateSender(): Promise<MbxOutcome<never> | null> {
-  try {
-    const { assertSessionHolder } = await import('../sessions/role-guard.js');
-    await assertSessionHolder();
-    return null;
-  } catch (error) {
-    return {
-      ok: false,
-      warning: `${String(error)} Check cleo session board --lead before sending.`,
-    };
-  }
+function createDuplicateSenderGuard(): () => Promise<MbxOutcome<never> | null> {
+  let resolution: Promise<MbxOutcome<never> | null> | undefined;
+  return () => {
+    const pending: Promise<MbxOutcome<never> | null> =
+      resolution ??
+      (async (): Promise<MbxOutcome<never> | null> => {
+        try {
+          const { assertSessionHolder } = await import('../sessions/role-guard.js');
+          await assertSessionHolder();
+          return null;
+        } catch (error) {
+          if (error instanceof CleoError && error.codeName === 'E_SESSION_DUPLICATE_HOLDER') {
+            return {
+              ok: false,
+              warning: `${error.message} Check cleo session board --lead before sending.`,
+            };
+          }
+          getLogger('agentmbx').warn(
+            { err: error },
+            'AgentMBX duplicate-sender guard could not resolve the local role; allowing the send.',
+          );
+          return null;
+        }
+      })().finally(() => {
+        resolution = undefined;
+      });
+    resolution = pending;
+    return pending;
+  };
 }
 
 /**
@@ -510,6 +528,7 @@ export function createAgentMbxClient(
   runner?: MbxRunner,
   rpcClient?: MbxRpcClient | null,
 ): AgentMbxClient {
+  const duplicateSender = createDuplicateSenderGuard();
   const useDefaultRpc =
     rpcClient === undefined && runner === undefined && process.env['CLEO_AGENTMBX_DISABLE'] !== '1';
   let defaultRpc: Promise<MbxRpcClient> | null = null;
@@ -1707,6 +1726,7 @@ function coreWarning(op: string, err: unknown): string {
  * @returns A transport backed by in-process mailboxes.
  */
 export function createAgentMbxCoreTransport(open: AgentMbxCoreOpener): AgentMbxTransport {
+  const duplicateSender = createDuplicateSenderGuard();
   return {
     async send(input: MbxSendInput): Promise<MbxOutcome<MbxSendResult>> {
       const blocked = await duplicateSender();
