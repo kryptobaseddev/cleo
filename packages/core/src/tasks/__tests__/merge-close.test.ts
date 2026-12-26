@@ -78,6 +78,7 @@ import {
   MERGE_SWEEP_INTERVAL_MS,
   MERGE_SWEEP_LOCK_STALE_MS,
   MERGE_SWEEP_MAX_PAGES,
+  MERGE_SWEEP_MAX_RUN_MS,
   MERGE_SWEEP_PR_LIMIT,
   MERGE_WAITING_MAX_AGE_MS,
   type MergeCloseDeps,
@@ -3343,6 +3344,43 @@ describe('re-review fixes (#2555 at d95a2597c)', () => {
     expect(lockHolds(lockPath(), token)).toBe(false);
     release?.();
     expect(readFileSync(lockPath(), 'utf-8')).toBe('someone-else');
+  });
+
+  it('T15915: slow retries leave time to judge PRs and drain the backlog across sweeps', async () => {
+    const id = await seedTask(['only criterion']);
+    const ready = pr(2, `Closes: ${id} AC1`);
+    const { deps, world } = fakeDeps([ready]);
+    const path = join(root, '.cleo', 'merge-sweep.json');
+    const waiting = Array.from({ length: 316 }, (_, i) => i + 1);
+    writeFileSync(path, JSON.stringify({ waiting }));
+    const viewed: number[] = [];
+    const slow: MergeCloseDeps = {
+      ...deps,
+      listMergedPrs: async () => [],
+      viewPr: async (_, n) => {
+        viewed.push(n);
+        world.now += 1000;
+        if (n === 1) return null;
+        return n === 2 ? ready : pr(n, 'no task');
+      },
+    };
+    const start = world.now;
+    const first = await sweepMergedClosures(root, { force: true }, slow);
+    expect(first.closed, `${viewed.length} reads before judging`).toEqual([id]);
+    expect(world.now - start).toBeLessThan(MERGE_SWEEP_MAX_RUN_MS);
+    const pending = JSON.parse(readFileSync(path, 'utf-8')).waiting;
+    expect(Object.keys(pending)).toHaveLength(waiting.length - viewed.length + 1);
+    expect(Date.parse(pending[1].nextAt)).toBeGreaterThan(Date.parse(pending[316].nextAt));
+    expect(pending[316].firstAt).toBe(new Date(start).toISOString());
+
+    // Even when #1 is due again, untouched entries get the next turn.
+    const count = viewed.length;
+    world.now += HOUR;
+    await sweepMergedClosures(root, { force: true }, slow);
+    expect(viewed[count]).toBe(count + 1);
+    const rest = JSON.parse(readFileSync(path, 'utf-8')).waiting;
+    expect(rest[316]).toEqual(pending[316]);
+    expect(Object.keys(rest).length).toBeLessThan(Object.keys(pending).length);
   });
 
   it('a sweep past its run cap carries the rest on the waiting list', async () => {
