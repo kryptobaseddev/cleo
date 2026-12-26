@@ -460,9 +460,10 @@ export function fitLeadView(source: LeadViewSource): ResumeLeadView {
   }
 
   const limit = RESUME_LEAD_MAX_BYTES;
-  // Give up the recheck cursor and field projections before a queue read
-  // can force a STOP onto another page. Keep every exact note selector.
-  const compactReads = !!source.prs.savedPrQueue || !!source.ambiguousDirection;
+  // Give up the recheck cursor and field projections before queue evidence
+  // or an outage diagnostic displaces a STOP. Keep every exact note selector.
+  const compactReads =
+    !!source.prs.savedPrQueue || !!source.ambiguousDirection || source.prs.state === 'unavailable';
   const guarded = { ...whole, step: BARE, compactReads, directives: false };
   if (fits(guarded, limit)) return withJobs(guarded, limit);
 
