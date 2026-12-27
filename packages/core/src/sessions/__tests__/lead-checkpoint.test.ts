@@ -1084,7 +1084,7 @@ echo '${JSON.stringify({ data: { repository } })}'
       if (id) await end(id);
       else if (command === 'cleo session end')
         await end((await resolveBoundSessionId(env.tempDir)) ?? 'none');
-      else if (agent) started = await start(agent === '<lead>' ? 'the-lead' : agent);
+      else if (agent) started = await start(agent === 'LEAD_NAME' ? 'the-lead' : agent);
       else expect(command).toMatch(/^cleo session (resume \S+|board --lead)$/);
     }
     return started;
@@ -1123,7 +1123,7 @@ echo '${JSON.stringify({ data: { repository } })}'
     const why = 'CLEO started it by itself';
     await expectNoStanding(implicit, why, `'cleo session end --session ${lead}'`);
     await end(lead);
-    await expectNoStanding(implicit, why, "'cleo session start --agent <lead>'");
+    await expectNoStanding(implicit, why, "'cleo session start --agent LEAD_NAME'");
     expect(await resolveGoalStartAuthority(env.tempDir)).toMatchObject({ reason: 'implicit' });
     await expectLeads(await follow(await refusalOf('Uncertain action'), start));
   });
