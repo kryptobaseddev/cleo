@@ -230,7 +230,7 @@ function landedState(project, state) {
   writeFileSync(join(project, 'bin', 'landed.json'), JSON.stringify(answer));
 }
 
-function services(project, id, head, other = siblingHead, more = [], merged = []) {
+function services(project, id, head, other = siblingHead, more = [], merged = [], end = 'MERGED') {
   const bin = join(project, 'bin');
   mkdirSync(bin, { recursive: true });
   const fake = (name, body) =>
@@ -247,7 +247,7 @@ function services(project, id, head, other = siblingHead, more = [], merged = []
       repository: {
         id: 'test-repo',
         ...Object.fromEntries(open.map(([n]) => ['p' + n, { number: n, state: 'OPEN' }])),
-        ...Object.fromEntries(merged.map((n) => ['p' + n, { number: n, state: 'MERGED' }])),
+        ...Object.fromEntries(merged.map((n) => ['p' + n, { number: n, state: end }])),
         pullRequests: {
           totalCount: open.length,
           nodes: open.map(([number, headRefOid]) => ({ number, headRefOid })),
@@ -260,7 +260,7 @@ function services(project, id, head, other = siblingHead, more = [], merged = []
     'gh',
     `case "$1 $2 $3" in
     ${open.map(([n, at]) => `"pr view ${n}") echo '${JSON.stringify(view(at))}' ;;`).join('\n    ')}
-    ${merged.map((n) => `"pr view ${n}") echo '${JSON.stringify({ ...view(head), state: 'MERGED', mergedAt: '2026-12-20T12:00:00Z' })}' ;;`).join('\n    ')}
+    ${merged.map((n) => `"pr view ${n}") echo '${JSON.stringify({ ...view(head), state: end, mergedAt: end === 'MERGED' ? '2026-12-20T12:00:00Z' : null })}' ;;`).join('\n    ')}
     "pr view ${landedPrefix}"*) cat '${join(bin, 'landed.json')}' ;;
     "api graphql "*) echo '${JSON.stringify(listing)}' ;;
     *) exit 9 ;;
@@ -2711,12 +2711,14 @@ export function activeHolds(value, path = '') {
 
 /** Entries that count holds or directives an answer left out, with the read that prints them. */
 export function countedHolds(value, name = '') {
-  // The warning beside a saved action counts them in its sentence, with the read (T15916).
+  // The warning beside a saved action counts them in its sentence, with the read (T15916). So
+  // does the line about tasks that are closed or no longer under a root (T15688).
   if (typeof value === 'string') {
-    const [, count, read] =
-      /^([1-9]\d*) STOP or HOLD did not fit\. Run (?:.*, then )?(cleo .+?) before acting\b/.exec(
+    const [, count, near, far] =
+      /^([1-9]\d*) STOP or HOLD (?:did not fit\. Run (?:.*, then )?(cleo .+?) before acting\b|outside the lead's roots\. All: (cleo .+)$)/.exec(
         value,
       ) ?? [];
+    const read = near ?? far;
     return read ? [{ count: Number(count), read, source: value }] : [];
   }
   if (!value || typeof value !== 'object') return [];
@@ -3068,6 +3070,63 @@ async function clearedLane(root) {
   });
 }
 
+/**
+ * The lead's own PR ends after a save by this version (T15677). A returning lead had saved the
+ * same action again, after a STOP on another root. A fresh lead must see every hold, that the PR
+ * is merged or closed, and how to save a new checkpoint.
+ */
+async function landedLane(root) {
+  return inLane(root, 'landed', async ({ project, id, owned, agent }) => {
+    const lead = agent('writer', fixtureLeadSession);
+    const key = await seed(owned, lead, id);
+    const holds = {
+      later: `STOP: never ship the later build ${randomUUID()} on your own`,
+      saved: `HOLD: never ship the saved build ${randomUUID()} on your own`,
+      root: key.stop,
+    };
+    await invoke(lead, ['update', key.roots[2], '--note', holds.later], key.writer);
+    await crash(lead[HOST].host);
+    const back = openHarness(owned, lead, fixtureLeadSession);
+    key.blockers = [key.blocker, holds.saved];
+    await checkpoint(back, key, key.action);
+    await crash(back[HOST].host);
+    const { look, checks, misses } = holdReader(agent, holds);
+    await look('after the second save', Object.keys(holds));
+    const gaps = {};
+    for (const end of ['MERGED', 'CLOSED']) {
+      services(project, id, oldHead, siblingHead, [], [pr], end);
+      const reader = agent('lead after ' + end);
+      const word = end.toLowerCase();
+      for (const surface of ['Briefing', 'Board', 'Resume', 'ResumeBoard']) {
+        const view = (await invoke(reader, upgradedViews[surface])).data;
+        const reads = await followHolds(reader, view);
+        const found = scoreLanded(view, reads, word, Object.values(holds));
+        checks[word + 'Holds' + surface] = found.Holds;
+        // The fresh lead reads all four, so one of them may say these two.
+        checks[word + 'Named'] ||= found.Named;
+        checks[word + 'Way'] ||= found.Way;
+        if (!keepsHold(view, reads, key.blocker)) gaps[word + 'Blocker' + surface] = 'T15677';
+      }
+    }
+    return [{ mode: 'landed', checks, gaps, misses }];
+  });
+}
+
+/** What an answer says once the PR of the saved action is merged or closed. */
+export function scoreLanded(view, reads, word, holds) {
+  const about = new RegExp(`#${pr}\\b.*\\b${word}\\b|\\b${word}\\b.*#${pr}\\b`, 'is');
+  return {
+    Holds: holds.every((text) => keepsHold(view, reads, text)),
+    Named:
+      texts([view]).some((text) => about.test(text)) ||
+      records(view).some(
+        (row) =>
+          [row.number, row.prNumber].includes(pr) && String(row.state).toLowerCase() === word,
+      ),
+    Way: texts([view]).some((text) => /cleo update .*--checkpoint/.test(text)),
+  };
+}
+
 /** A STOP on a child of a root still stands after the child is closed or moved away (T15688). */
 async function movedLane(root) {
   return inLane(root, 'moved', async ({ id, owned, agent }) => {
@@ -3264,6 +3323,7 @@ async function runScenarios(source, root) {
     settled('takeover', takeoverLane(root)),
     settled('cleared', clearedLane(root)),
     settled('moved', movedLane(root)),
+    settled('landed', landedLane(root)),
     settled('dense', denseLane(root)),
     settled('buried', buriedLane(root)),
     settled('outlived', outlivedLane(root)),
@@ -3479,6 +3539,16 @@ export const answerKey = {
     'writesById',
     'keepsClaims',
   ],
+  landed: [
+    ...['later', 'saved', 'root'].flatMap((hold) =>
+      ['Briefing', 'Board', 'Resume'].map((surface) => hold + surface),
+    ),
+    ...['merged', 'closed'].flatMap((end) => [
+      ...['Briefing', 'Board', 'Resume', 'ResumeBoard'].map((surface) => end + 'Holds' + surface),
+      end + 'Named',
+      end + 'Way',
+    ]),
+  ],
   moved: ['open', 'closed', 'moved'].flatMap((hold) =>
     ['Briefing', 'Board', 'Resume'].map((surface) => hold + surface),
   ),
@@ -3557,6 +3627,7 @@ const openFixes = [
   [/^takeover:/, 'T15922, PR #3692'],
   [/^(taken-|cleared:)/, 'T15876, PR #3628'],
   [/^moved:/, 'T15688, PR #3670'],
+  [/^landed:(merged|closed)Way$/, 'an owner, found by T15656'],
   // Nothing says that a handoff of 2026.12.19 had no PR head checked.
   [/^upgraded:(free|mixed|open|one)DigestNotCurrent/, 'T15980, PR #3689'],
   // A `ps` slower than a second hides the second copy.

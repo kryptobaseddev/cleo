@@ -35,6 +35,7 @@ import {
   scoreDenseBoard,
   scoreDenseResume,
   scoreJobs,
+  scoreLanded,
   scoreLeadRecovery,
   scoreLeftFiles,
   scoreLeftTask,
@@ -994,6 +995,28 @@ it('keeps a hold by its text or a counted read, never by a retired count or a ma
   expect(keepsHold({ reviewHoldsOn: ['T5'] }, [], text)).toBe(false);
   expect(countedHolds({ omitted: [{ section: 'holds', count: 1, read }] })).toHaveLength(1);
   expect(countedHolds({ omitted: [{ section: 'retiredHolds', count: 1, read }] })).toEqual([]);
+  const list = 'cleo session directive list';
+  const outsideHolds = `2 STOP or HOLD outside the lead's roots. All: ${list}`;
+  expect(countedHolds({ outsideHolds })).toMatchObject([{ count: 2, read: list }]);
+  expect(countedHolds({ outsideHolds: outsideHolds.replace('2', '0') })).toEqual([]);
+});
+
+it('needs the ended PR named, every hold and the command for a new checkpoint', () => {
+  const stop = 'STOP: never ship it';
+  const action = 'Inspect PR #3335';
+  const fix = 'cleo update T1 --checkpoint-pr <n> --note "<next>"';
+  const score = (view, word = 'merged') => scoreLanded(view, [], word, [stop]);
+  const all = { Holds: true, Named: true, Way: true };
+  expect(score({ action, holds: [stop], text: 'PR #3335 has merged.', fix })).toEqual(all);
+  expect(score({ holds: [stop], pr: { number: 3335, state: 'MERGED' }, fix })).toEqual(all);
+  // Another PR, another end, or the number alone does not say it.
+  expect(score({ action, pr: { number: 3336, state: 'MERGED' } }).Named).toBe(false);
+  expect(score({ text: 'PR #3335 has merged.' }, 'closed').Named).toBe(false);
+  expect(score({ action, fix: 'cleo show T1' })).toEqual({
+    Holds: false,
+    Named: false,
+    Way: false,
+  });
 });
 
 it('separates holds in force from history, and a full source from a bare id', () => {
