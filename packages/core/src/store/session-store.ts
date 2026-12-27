@@ -61,6 +61,7 @@ import {
   isResumableProviderKey,
   movedOn,
   parentTerminalKeys,
+  readProcessEntry,
   resolveTerminalKeys,
   TERMINAL_KEY_SOURCES,
   type TerminalKey,
@@ -70,6 +71,7 @@ import {
 import { rowToSession } from './converters.js';
 import { noteSessionStatusWritten, sessionStatsAtEnd } from './db-helpers.js';
 import { assertExodusWriteSafe } from './dual-scope-db.js';
+import { probePidLiveness } from './pid-alive.js';
 import { SESSION_HOLD_CANDIDATE } from './schema/cleo-project/tasks-core.js';
 import { sessionTerminalBindings } from './session-binding-schema.js';
 import { getDb, getDbPath, getNativeTasksDb } from './sqlite.js';
@@ -2061,6 +2063,77 @@ async function matchesCaller(
   return (await boundConversations(session.id, root)).every((key) => key === provider.key);
 }
 
+/** Whether a recorded process still runs. A start time nobody can read proves neither. */
+function processState(key: string): 'alive' | 'gone' | 'unknown' {
+  const proc = bindingProcess(key);
+  const probe = proc ? probePidLiveness(proc.pid) : 'unknown';
+  if (!proc || probe !== 'alive') return probe;
+  const entry = readProcessEntry(proc.pid);
+  if (!entry) return 'unknown';
+  return entry.startedAt === proc.startedAt ? 'alive' : 'gone';
+}
+
+/**
+ * Record the harness process of a caller that acts in a session by `CLEO_SESSION_ID` alone
+ * (T15922). A worker restarted that way would otherwise be judged by its dead process and lose its
+ * claim while it runs.
+ *
+ * Only proof makes room: when every harness process on record is dead, the caller takes their
+ * place. Beside a live one the caller is a second copy and is refused. When nothing proves
+ * either, nothing is written, so the process on record can never be locked out by the caller.
+ */
+async function recordActingProcess(
+  sessionId: string,
+  root: string,
+  keys: readonly TerminalKey[],
+): Promise<void> {
+  const { provider, harnessProcess, pane } = splitTerminalKeys(keys);
+  const caller = harnessProcess ?? (pane?.kind === 'harness' ? pane : undefined);
+  const process = caller?.key.split(/[#|]/)[0];
+  if (!caller || !process) return;
+  const others = async (): Promise<TerminalKey[] | null> => {
+    const stored = (await listSessionBindingKeys([sessionId], root)).get(sessionId) ?? [];
+    return stored.some((k) => k.key.split(/[#|]/)[0] === process) ? null : stored;
+  };
+  // Nearly every write stops here, without a transaction.
+  if (!(await others())) return;
+  const { getTaskAccessor } = await import('./data-accessor.js');
+  await (await getTaskAccessor(root)).transaction(async () => {
+    const stored = await others();
+    if (!stored) return;
+    const states = stored
+      .filter((k) => bindingProcess(k.key) !== null)
+      .map((k) => ({ ...k, state: processState(k.key) }));
+    const live = states.find((k) => k.kind === 'harness' && k.state === 'alive');
+    if (live) {
+      const pid = bindingProcess(live.key)?.pid;
+      // @sync-invariant none:local-only a second process cannot act beside the recorded one
+      throw new CleoError(
+        ExitCode.SESSION_AMBIGUOUS,
+        `Session ${sessionId} is a duplicate. ${sessionId} (pid ${pid}) runs it. Stop this copy.`,
+        {
+          details: { field: 'sessionId', holder: sessionId, holderBinding: `pid ${pid}` },
+          codeName: 'E_SESSION_DUPLICATE_HOLDER',
+          fix: `Continue in the process that runs ${sessionId}. To work separately, ${await startOwnSession()}`,
+        },
+      );
+    }
+    if (stored.length > 0 && states.length === 0) return;
+    if (states.some((k) => k.state === 'unknown')) return;
+    // The conversation is named only when the session has it already: this records a process,
+    // not a new owner.
+    const known = provider && (await boundConversations(sessionId, root)).includes(provider.key);
+    const suffix = `${known ? `|${provider.key}` : ''}|session:${sessionId}`;
+    const db = await getDb(root);
+    const t = sessionTerminalBindings;
+    const replaced = states
+      .filter((k) => k.kind === 'harness' && k.key === `${k.key.split('|')[0]}${suffix}`)
+      .map((k) => k.key);
+    if (replaced.length > 0) db.delete(t).where(inArray(t.bindingKey, replaced)).run();
+    upsertBinding(db, { ...caller, key: `${process}${suffix}` }, sessionId, true);
+  });
+}
+
 /** Provider conversations that own a binding to the session. */
 async function boundConversations(sessionId: string, root: string): Promise<string[]> {
   const db = await getDb(root);
@@ -2275,7 +2348,11 @@ export async function bindResumedSession(
     const conversation = conversationKey([k]);
     return conversation !== undefined && conversation !== provider?.key;
   });
-  if (!provider) return bindCallingTerminalKinds(sessionId, root);
+  if (!provider) {
+    const bound = await bindCallingTerminalKinds(sessionId, root);
+    if (!bound.includes('harness')) await recordActingProcess(sessionId, root, keys);
+    return bound;
+  }
   if (foreign.length > 0 && !(await isLeftBehind(sessionId, root, keys)))
     refuseUnbound(
       'resume',
@@ -3569,12 +3646,16 @@ export async function resolveBoundSession(
     const envId = resolveSessionIdFromEnv(env);
     if (envId) {
       const byEnv = await getSession(envId, scope.worktreeRoot);
-      // An ended session holds nothing: the one started here since is the caller's (T15876).
-      const since =
-        byEnv && byEnv.status !== 'active'
-          ? await resolveTerminalBinding(scope.worktreeRoot, keys, options)
-          : null;
-      if (since) return { ...since, via: 'terminal' as const };
+      // An ended session holds nothing: the one started here since is the caller's (T15876). An
+      // older one is not: the exported id says the caller was someone else (T15875).
+      if (byEnv?.endedAt && byEnv.status !== 'active') {
+        const here = await resolveTerminalBinding(scope.worktreeRoot, keys, { readOnly: true });
+        const since =
+          here && here.session.startedAt > byEnv.endedAt
+            ? await resolveTerminalBinding(scope.worktreeRoot, keys, options)
+            : null;
+        if (since) return { ...since, via: 'terminal' as const };
+      }
       if (byEnv) {
         // Only a live agent binding with a recorded parent edge can supersede the
         // inherited id. An arbitrary CLEO_AGENT_ID cannot redirect an explicit session.
@@ -3583,8 +3664,11 @@ export async function resolveBoundSession(
           if (own?.session.parentSessionId === envId && own.session.agentHandle === agentId)
             return { ...own, via: 'terminal' as const };
         }
-        if (await matchesCaller(byEnv, scope.worktreeRoot, keys, agentId))
+        if (await matchesCaller(byEnv, scope.worktreeRoot, keys, agentId)) {
+          if (byEnv.status === 'active' && options.writeOperation && !options.readOnly)
+            await recordActingProcess(envId, scope.worktreeRoot, keys);
           return { session: byEnv, via: 'env' as const };
+        }
         // A crossed explicit ID remains a conflict even past the live-session TTL.
         if (options.writeOperation) {
           const holder = byEnv.agentIdentifier || byEnv.agentHandle;

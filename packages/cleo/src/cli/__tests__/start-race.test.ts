@@ -23,7 +23,7 @@ import { recordWorker } from '@cleocode/core/orchestrate/worker-records';
 import { readProcessEntry } from '@cleocode/core/sessions/terminal-identity';
 import { awaitBackgroundOps } from '@cleocode/core/store/background-ops';
 import { getTaskAccessor } from '@cleocode/core/store/data-accessor';
-import { bindTerminalToSession } from '@cleocode/core/store/session-store';
+import { bindTerminalToSession, isSessionProvenGone } from '@cleocode/core/store/session-store';
 import { closeAllDatabases, getNativeTasksDb } from '@cleocode/core/store/sqlite';
 import { formatProjectManifest } from '@cleocode/paths';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -992,7 +992,7 @@ describe('a worker that starts by name only in the lead’s conversation', () =>
     ['a new conversation', 'race-restarted', 'cleo session resume $CLEO_SESSION_ID >&2 && '],
     ['no conversation', undefined, ''],
   ])(
-    'T15922: keeps the claim of a killed worker that restarted by its session id alone in %s',
+    'T15922: records the process of a killed worker that restarted by its session id alone in %s',
     async (_where, conversationId, first) => {
       const killed = await shell(
         'cleo session start --field /data/id --agent worker > worker.id && read id < worker.id && export CLEO_SESSION_ID=$id && cleo claim T7001 && kill -9 $$',
@@ -1000,46 +1000,83 @@ describe('a worker that starts by name only in the lead’s conversation', () =>
       );
       expect(killed.code, killed.label).toBe(137);
       const worker = String(holder('T7001'));
-      await insert(LEAD, 'lead', Date.now());
-      const accessor = await getTaskAccessor(root);
-      const takeOver = () =>
-        accessor.claimTask('T7001', { sessionId: LEAD, agentId: null, mode: 'take-over' });
-      const until = async (done: () => boolean) => {
-        for (let i = 0; i < 600 && !done(); i++) await new Promise((r) => setTimeout(r, 100));
-        expect(done()).toBe(true);
-      };
+      const caller = { CLAUDE_CODE_SESSION_ID: conversationId, CLEO_SESSION_ID: worker };
+      expect(await isSessionProvenGone(worker, root)).toBe(true);
+      const bindings = () => query('SELECT * FROM session_terminal_bindings ORDER BY binding_key');
+      const before = bindings();
+      const read = await shell('cleo show T7000', caller);
+      expect(read.code, read.label).toBe(0);
+      expect(bindings()).toEqual(before);
 
       // One write in the new process, then a long silent build.
       const restarted = shell(
-        `${first}cleo update T7000 --note restarted; echo $? > wrote; echo $$ > worker.pid; while [ ! -e stop ]; do sleep 0.1; done`,
-        { CLAUDE_CODE_SESSION_ID: conversationId, CLEO_SESSION_ID: worker },
+        `${first}cleo update T7000 --note restarted; echo $? > wrote; echo $$ > worker.pid; while [ ! -e stop ]; do sleep 0.1; done; cleo update T7000 --note still`,
+        caller,
       );
       try {
-        await until(() => existsSync(join(root, 'worker.pid')));
+        await vi.waitFor(() => expect(existsSync(join(root, 'worker.pid'))).toBe(true), {
+          timeout: 60_000,
+          interval: 100,
+        });
         if (readFileSync(join(root, 'wrote'), 'utf8').trim() !== '0') {
           writeFileSync(join(root, 'stop'), '');
           expect.fail((await restarted).label);
         }
-        expect(notes()).toContain('restarted');
-        vi.useFakeTimers({ toFake: ['Date'], now: Date.now() + 7 * 60_000 });
-        await expect(takeOver()).rejects.toMatchObject({ code: 35 });
-        expect(holder('T7001')).toBe(worker);
+        expect(await isSessionProvenGone(worker, root)).toBe(false);
+        // A second process with the same id is a copy, and never takes the first one's place.
+        const copy = await shell('cleo update T7000 --note second', caller);
+        expect(copy.body.error?.codeName, copy.label).toBe('E_SESSION_AMBIGUOUS');
+        expect(notes()).not.toContain('second');
       } finally {
-        vi.useRealTimers();
         writeFileSync(join(root, 'stop'), '');
-        await restarted;
+        const done = await restarted;
+        expect(done.code, done.label).toBe(0);
       }
-      // The same quiet time with the new process gone too: the lease is free.
-      vi.useFakeTimers({ toFake: ['Date'], now: Date.now() + 7 * 60_000 });
-      try {
-        await takeOver();
-      } finally {
-        vi.useRealTimers();
-      }
-      expect(holder('T7001')).toBe(LEAD);
+      expect(await isSessionProvenGone(worker, root)).toBe(true);
+      // Restarts replace the dead process instead of piling up rows.
+      const rows = bindings().length;
+      const again = await shell('cleo update T7000 --note again', caller);
+      expect(again.code, again.label).toBe(0);
+      expect(bindings()).toHaveLength(rows);
     },
-    120_000,
+    180_000,
   );
+
+  it('T15922: records nothing beside a holder whose process is unknown', async () => {
+    await insert(WORKER, 'worker', Date.now());
+    await bindTerminalToSession(WORKER, root, [provider]);
+    const held = `SELECT * FROM session_terminal_bindings WHERE session_id = '${WORKER}'`;
+    const before = query(held);
+    const wrote = await shell('cleo update T7000 --note byid', {
+      CLAUDE_CODE_SESSION_ID: undefined,
+      CLEO_SESSION_ID: WORKER,
+    });
+    expect(query(held), wrote.label).toEqual(before);
+    const back = await cli('update', 'T7000', '--note', 'holder');
+    expect(back.code, back.label).toBe(0);
+    expect(back.body.meta.sessionId, back.label).toBe(WORKER);
+  }, 120_000);
+
+  it('T15876: never acts as an older session here through an exported id that ended', async () => {
+    const other = (await cli('session', 'start', '--agent', 'other')).body.data.id;
+    await insert(WORKER, 'worker', Date.now());
+    const accessor = await getTaskAccessor(root);
+    const [ended] = (await accessor.loadSessions({})).filter((s) => s.id === WORKER);
+    await accessor.upsertSingleSession({
+      ...ended!,
+      status: 'ended',
+      endedAt: new Date().toISOString(),
+    });
+    const env = { CLEO_SESSION_ID: WORKER };
+    const refused = await shell('cleo claim T7001', env);
+    expect(refused.body.error?.codeName, refused.label).toBe('E_SESSION_UNBOUND');
+    expect(holder('T7001')).toBeNull();
+    const command = printed(refused.body.error.fix).find((c) => c.includes('session start'));
+    const pasted = await shell(`${command} >&2 && cleo claim T7001`, env);
+    expect(pasted.code, pasted.label).toBe(0);
+    expect(holder('T7001')).not.toBe(other);
+    expect(holder('T7001')).not.toBe(WORKER);
+  }, 120_000);
 
   it('names the actor after a start by name only, and stays quiet for a caller that names itself', async () => {
     const started = await cli('session', 'start', '--agent', 'worker');
