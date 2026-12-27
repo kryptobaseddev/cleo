@@ -385,10 +385,12 @@ const IDENTITY_PARAMS = ['takeOver', 'forceClaim', 'checkpointPr', 'checkpointTa
  * @throws CleoError naming the reason when the processes above the call cannot be read.
  */
 async function isUnidentified(
-  req: Pick<DispatchRequest, 'params'>,
+  req: Pick<DispatchRequest, 'operation' | 'params'>,
   refusal: CleoError,
 ): Promise<boolean> {
   if (IDENTITY_PARAMS.some((name) => req.params?.[name] !== undefined)) return false;
+  // A decision binds other agents, so it needs an author.
+  if (['decision.store', 'record.decision'].includes(req.operation)) return false;
   const [{ harnessAbove, resolveTerminalKeys }, { resolveSessionIdFromEnv }] = await Promise.all([
     import('@cleocode/core/sessions/terminal-identity'),
     import('@cleocode/core/sessions/session-id'),

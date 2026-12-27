@@ -29,6 +29,7 @@
  * @epic T12497
  */
 
+import { execFileSync } from 'node:child_process';
 import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -46,6 +47,8 @@ const sim: {
   ppid: number;
   env: Record<string, string>;
 } = { table: {}, ppid: 0, env: {} };
+
+vi.mock('node:child_process', { spy: true });
 
 // Live identity resolution reads the simulated tree instead of the real one.
 vi.mock('../terminal-identity.js', async (importOriginal) => {
@@ -772,6 +775,13 @@ it('T15876: tells a chain without a harness from one it cannot read', async () =
   expect(
     harnessAbove(30, chain({ 30: [20, 'sh -c x'], 20: [10, 'node app.js'], 10: [1, 'claude'] })),
   ).toBe('harness');
+  // Not allowed to start `ps`: this host tells no caller apart, which is no failed read.
+  for (const code of ['EPERM', 'EACCES', 'ENOENT']) {
+    vi.mocked(execFileSync).mockImplementationOnce(() => {
+      throw Object.assign(new Error(`spawnSync ps ${code}`), { code });
+    });
+    expect(harnessAbove(30, () => null)).toBe('no-ps');
+  }
 });
 
 describe('CI and ssh env keys (T12864)', () => {
