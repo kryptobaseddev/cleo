@@ -232,6 +232,7 @@ export async function readBundleManifest(
       entry.on('data', (chunk: Buffer) => chunks.push(Buffer.from(chunk)));
     },
   });
+  // @sync-invariant none:input-shape Manifest size is checked during read-only inspection before any store writes.
   if (tooLarge) throw new Error('Bundle manifest exceeds the inspection size limit');
   return found ? Buffer.concat(chunks).toString('utf8') : null;
 }
