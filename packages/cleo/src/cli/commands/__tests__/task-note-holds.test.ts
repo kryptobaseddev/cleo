@@ -193,7 +193,7 @@ describe('with a saved checkpoint', () => {
     expect(await surfaces.board()).toMatchObject({
       handoffState: 'partial',
       standingHolds: { total: 1, check: expect.stringContaining('Not retired') },
-      leadTransfer: { next: expect.stringMatching(/^Quote standingHolds first/) },
+      leadTransfer: { next: expect.stringMatching(/^Check standingHolds first/) },
     });
     // The hold is read before the action it may cover.
     const view = (await surfaces.resume()) as object;
@@ -284,7 +284,8 @@ describe('with a saved checkpoint', () => {
       },
     });
     expect(await surfaces.resume()).toMatchObject({
-      status: 'partial',
+      // An unreadable root refuses the match altogether.
+      status: 'unconfirmed',
       statusReason: expect.stringContaining('T005'),
     });
   });

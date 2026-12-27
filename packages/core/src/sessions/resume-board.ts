@@ -1067,7 +1067,7 @@ export async function readResumeLead(
   const unshown = await holdsCheck(taskHolds?.standing ?? []);
   // A refused board can still show the saved action, so it counts what it left out too (T15916).
   const finish = async (source: ResumeLeadBoard): Promise<ResumeLeadBoard> => {
-    const page = await finishQuotes(source);
+    const page = quoteTaskHolds(await finishQuotes(source));
     const warning = page.handoff.success ? undefined : unshown(page);
     if (!warning) return page;
     const { leadTransfer } = page;
@@ -1082,6 +1082,43 @@ export async function readResumeLead(
       roots: page.roots.map((row) => ({ ...row, title: undefined })),
     };
     return fitLeadAddition(page, pageLimit, warned, { ...warned, guidance: undefined }, terse);
+  };
+  // The sources come first. A quote they already show in full only repeats it before the action.
+  const quoteTaskHolds = (page: ResumeLeadBoard): ResumeLeadBoard => {
+    const { standingHolds, retiredHolds, leadTransfer } = page;
+    if (!standingHolds && !retiredHolds) return page;
+    const counted = unshown(page);
+    const quoted = (standing: number, retired: number): ResumeLeadBoard => {
+      const next = {
+        ...page,
+        ...(standingHolds && {
+          standingHolds: {
+            ...standingHolds,
+            notes: taskHolds?.older?.notes.slice(0, standing) ?? [],
+          },
+        }),
+        ...(retiredHolds && {
+          retiredHolds: { ...retiredHolds, notes: taskHolds?.since?.notes.slice(0, retired) ?? [] },
+        }),
+      };
+      // What is now quoted no longer counts as out of sight.
+      if (!counted || !leadTransfer.next.includes(counted)) return next;
+      const said = leadTransfer.next.replace(counted, () => unshown(next) ?? '').trim();
+      return { ...next, leadTransfer: { ...leadTransfer, next: said } };
+    };
+    // A refused page still needs room for its own count.
+    const room = page.handoff.success ? limit : limit - 200;
+    const [all, some] = [HOLDS_MAX, 1];
+    return fitLeadAddition(
+      page,
+      room,
+      quoted(all, all),
+      quoted(all, some),
+      quoted(all, 0),
+      quoted(2, 0),
+      quoted(some, 0),
+      quoted(0, some),
+    );
   };
   const finishQuotes = async (page: ResumeLeadBoard): Promise<ResumeLeadBoard> => {
     const result = await withChecks(page);
@@ -2398,7 +2435,7 @@ async function projectLeadSnapshot(
   const result = {
     // A HOLD or STOP outranks the saved action, whatever its evidence says.
     ...(holds && { holds: { ...holds } }),
-    ...(taskHolds && holdFields(taskHolds)),
+    ...(taskHolds && holdFields(taskHolds, true)),
     ...(input.ambiguousDirection && {
       status: 'unconfirmed' as const,
       ambiguousDirection: input.ambiguousDirection,
@@ -2499,17 +2536,7 @@ async function projectLeadSnapshot(
       input.handoffRead,
     );
   }
-  // The total stays exact when an older quote does not fit. A retired one goes first.
-  while (result.retiredHolds?.notes.length && !fits(result))
-    result.retiredHolds = {
-      ...result.retiredHolds,
-      notes: result.retiredHolds.notes.slice(0, -1),
-    };
-  while (result.standingHolds?.notes.length && !fits(result))
-    result.standingHolds = {
-      ...result.standingHolds,
-      notes: result.standingHolds.notes.slice(0, -1),
-    };
+  // The total stays exact when an older quote does not fit.
   while (result.holds && result.holds.notes.length > 1 && !fits(result))
     result.holds.notes = result.holds.notes.slice(0, -1);
   // Later notes on the continuation never displace its handoff. Show them all when they
@@ -3210,11 +3237,15 @@ async function leadTaskHolds(
   };
 }
 
-/** The hold fields the lead board and the briefing share (T15717). */
-function holdFields({ older, since, unreadable }: LeadTaskHolds) {
+/**
+ * The hold fields the lead board and the briefing share (T15717). The board counts first and
+ * quotes in the bytes its sources leave.
+ */
+function holdFields({ older, since, unreadable }: LeadTaskHolds, counted = false) {
+  const notes = counted && { notes: [] };
   return {
-    ...(older && { standingHolds: older }),
-    ...(since && { retiredHolds: since }),
+    ...(older && { standingHolds: { ...older, ...notes } }),
+    ...(since && { retiredHolds: { ...since, ...notes } }),
     ...(unreadable.length && { unreadableNotes: unreadable }),
   };
 }
@@ -3222,7 +3253,7 @@ function holdFields({ older, since, unreadable }: LeadTaskHolds) {
 /** What a reader does first when holds stand that the action does not name. */
 function olderFirst({ older, unreadable }: LeadTaskHolds): string {
   return [
-    older && 'Quote standingHolds first: not retired, so check that none covers this action.',
+    older && 'Check standingHolds first.',
     unreadable.length && `Notes of ${unreadable.join(', ')} cannot be read: holds unknown.`,
   ]
     .filter(Boolean)
@@ -3648,7 +3679,7 @@ async function leadResumeView(
     ...(older && { holdsCheck: older.check }),
     holds: [
       ...standing.filter((hold) => !hold.rule),
-      ...taskHolds,
+      ...taskHolds.map(({ taskId, noteNumber, at, text }) => ({ taskId, noteNumber, at, text })),
       ...fromSessions.holds,
       ...standing.filter((hold) => hold.rule),
     ],

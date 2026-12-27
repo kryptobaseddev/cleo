@@ -20,8 +20,7 @@ import { isoOf } from './resume-intent.js';
 import { unshownHolds } from './resume-lead-view.js';
 
 /** The line that stands with every unretired hold the saved action does not name. */
-export const HOLD_CHECK =
-  'Not retired. Check that it does not cover this action. Retire one: cleo session directive retire <taskId>#<note> --reason <why>';
+export const HOLD_CHECK = 'Not retired. Check that none covers this action.';
 
 /** A STOP or HOLD in one stored task note. */
 export interface TaskHold {

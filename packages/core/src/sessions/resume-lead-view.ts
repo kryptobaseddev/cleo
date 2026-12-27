@@ -362,7 +362,11 @@ function build(
   return {
     ...(source.notice && { notice: source.notice }),
     // An unretired hold may cover the action, so it is read before it (T15717).
-    ...(source.holdsCheck && { holdsCheck: source.holdsCheck, holds: shown }),
+    // Under pressure the line makes way for the holds. The status still says partial.
+    ...(source.holdsCheck && {
+      ...(!kept.compactReads && { holdsCheck: source.holdsCheck }),
+      holds: shown,
+    }),
     ...(source.duplicateSessions && {
       duplicateSessions: source.duplicateSessions,
       moreDuplicates: source.moreDuplicates,
