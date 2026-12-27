@@ -6047,6 +6047,39 @@ describe('sync enable push: the genesis checkpoint (T12343 S4-1b)', () => {
     });
   });
 
+  it('T15950 pushes both linked projects on one home within one interval despite repeated commands in A', async () => {
+    const { m: a, dbPath: aDb } = await journalMachine();
+    const { m: b, dbPath: bDb } = await journalMachine(a);
+    await enableAutoSync(a);
+    await on(b, () => enableSyncPush(vopts(b)));
+    for (const [m, dbPath] of [
+      [a, aDb],
+      [b, bDb],
+    ] as const) {
+      await on(m, async () => {
+        (await storeOf(dbPath)).exec(
+          "INSERT INTO tasks_tasks (id, title, type, status, priority, uid, birth_fp) VALUES ('C1', 'title C1', 'task', 'pending', 'medium', 'uid-C1', 'fp-C1')",
+        );
+      });
+    }
+    const now = new Date();
+    expect
+      .soft(await automatic(a, now))
+      .toEqual({ outcome: 'synced', streams: ['project:synced', 'global:synced'] });
+    expect((await automatic(a, now)).outcome).toBe('throttled');
+    // Even an admitted worker can find the manual sync lock held. Retry B
+    // immediately after it is released, without revisiting the global store.
+    const release = await acquireLock(path.join(a.home, 'cloud-sync.lock'), { retries: 0 });
+    try {
+      expect.soft((await automatic(b, now)).outcome).toBe('busy');
+    } finally {
+      await release();
+    }
+    expect(await automatic(b, now)).toEqual({ outcome: 'synced', streams: ['project:synced'] });
+    for (const id of [STREAM, `project:${OTHER_PROJECT}`])
+      expect(fake.stream(id).segments).toHaveLength(1);
+  });
+
   /**
    * Device B with A's journal checkpoint restored, attached under its own bound
    * replica, and not yet joined.

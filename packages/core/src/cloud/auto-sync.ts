@@ -21,7 +21,7 @@
  */
 
 import { hash } from 'node:crypto';
-import { mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
+import { mkdirSync, readFileSync, renameSync, statSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import type { CloudSyncResult, CloudVaultScope, CloudWarning } from '@cleocode/contracts';
 import { NEXUS_DEFAULT_API_URL } from '@cleocode/contracts/nexus-account.js';
@@ -307,6 +307,18 @@ export async function autoCloudSync(
     const ready = due();
     if (!ready.length) return 'throttled';
     const target = join(cleoHome, 'auto-sync.json');
+    // Upgrade lazily. A nonempty legacy file says this machine ran the old
+    // scheduler, never which project succeeded. Spread first commands across
+    // 4096 ms in their detached workers, before any lock or governor admission.
+    if (
+      reason === 'command' &&
+      ready.includes('project') &&
+      !readAutoSyncState(cleoHome, ids.project, apiUrl).lastAttemptAt &&
+      statSync(target, { throwIfNoEntry: false })?.size
+    ) {
+      const delay = 1 + Number.parseInt(hash('sha256', ids.project).slice(0, 3), 16);
+      await new Promise<void>((resolve) => setTimeout(resolve, delay));
+    }
 
     let held: { release: () => Promise<void>; abandon?: () => Promise<void> };
     // A long synchronous SQLite step can starve the lock refresh past `stale`;

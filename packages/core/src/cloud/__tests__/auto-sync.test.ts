@@ -6,7 +6,7 @@
  * @task T13468
  */
 
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
@@ -138,6 +138,45 @@ describe('autoCloudSync (T13468)', () => {
       expect(readAutoSyncState(home, streamId).lastOkAt).toBeUndefined();
       expect(autoSyncWarning(home, [streamId, 'global'])).toBeNull();
     }
+  });
+
+  it('T15950 never assigns legacy machine-wide evidence to a stream', async () => {
+    const now = new Date();
+    const legacy = {
+      lastAttemptAt: now.toISOString(),
+      lastOkAt: now.toISOString(),
+      lastError: { at: now.toISOString(), code: 'E_OTHER', message: 'wrong project' },
+    };
+    writeFileSync(join(home, 'auto-sync.json'), JSON.stringify(legacy));
+    expect(autoSyncWarning(home, [streamId, 'global'])).toBeNull();
+    expect(readAutoSyncState(home, streamId)).toEqual({});
+    const lock = vi.fn(async () => ({ release: async () => {} }));
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    try {
+      const first = autoCloudSync(
+        project,
+        'command',
+        seams({ now, lock, writerActive: () => false }).opts,
+      );
+      await vi.advanceTimersByTimeAsync(0);
+      expect(lock).not.toHaveBeenCalled();
+      await vi.advanceTimersByTimeAsync(4096);
+      expect(await first).toBe('synced');
+      expect(lock).toHaveBeenCalledTimes(1);
+    } finally {
+      vi.useRealTimers();
+    }
+    expect(readFileSync(join(home, 'auto-sync.json'), 'utf8')).toBe(JSON.stringify(legacy));
+    // An older worker's next write cannot erase a current failure or retry delay.
+    const later = new Date(now.getTime() + AUTO_SYNC_INTERVAL_MS);
+    const response = synced();
+    response.streams[0]!.status = 'failed';
+    response.streams[0]!.refused = 'E_PROJECT: retry later';
+    const attempt = seams({ now: later, sync: async () => response }).opts;
+    expect(await autoCloudSync(project, 'command', attempt)).toBe('failed');
+    writeFileSync(join(home, 'auto-sync.json'), JSON.stringify({ ...legacy, lastError: null }));
+    expect(autoSyncWarning(home, [streamId, 'global'])?.message).toContain('E_PROJECT');
+    expect(await autoCloudSync(project, 'command', attempt)).toBe('throttled');
   });
 
   it('no automatic trigger syncs under CI, VITEST or NODE_ENV=test (T13606)', async () => {
@@ -359,6 +398,8 @@ describe('autoCloudSync (T13468)', () => {
     });
     expect(await autoCloudSync(project, 'session-end', opts)).toBe('busy');
     expect(autoSyncWarning(home)).toBeNull();
+    expect(readAutoSyncState(home, streamId).lastAttemptAt).toBeUndefined();
+    expect(await autoCloudSync(project, 'session-end', seams().opts)).toBe('synced');
   });
 
   it('the default sync-enabled check reads the real stores: absent stores are off', async () => {
