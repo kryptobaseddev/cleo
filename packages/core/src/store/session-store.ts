@@ -2148,9 +2148,17 @@ async function recordActingProcess(
   const caller = harnessProcess ?? (pane?.kind === 'harness' ? pane : undefined);
   const process = caller?.key.split(/[#|]/)[0];
   if (!caller || !process) return;
+  const session = await getSession(sessionId, root);
+  const db = await getDb(root);
+  /** Of a session with an agent name, the other process that was recorded first (T15997). */
+  const holder = (): string | undefined => {
+    const first =
+      session?.agentIdentifier || session?.agentHandle ? firstProcess(db, sessionId) : undefined;
+    return first && !sameProcess(first, process) ? first : undefined;
+  };
   const others = async (): Promise<TerminalKey[] | null> => {
     const stored = (await listSessionBindingKeys([sessionId], root)).get(sessionId) ?? [];
-    return stored.some((k) => k.key.split(/[#|]/)[0] === process) ? null : stored;
+    return stored.some((k) => sameProcess(k.key, process)) && !holder() ? null : stored;
   };
   // Nearly every write stops here, without a transaction.
   if (!(await others())) return;
@@ -2162,14 +2170,20 @@ async function recordActingProcess(
       .filter((k) => bindingProcess(k.key) !== null)
       .map((k) => ({ ...k, state: processState(k.key) }));
     if (stored.length > 0 && states.length === 0) return;
+    // Once the first recorded process of a named session is dead, the others are copies that an
+    // older release refused: the first caller to get here takes its place.
+    const first = holder();
+    if (first && processState(first) !== 'gone') return;
     // A live process keeps its record; the role guard refuses a second copy of a named session.
-    if (states.some((k) => k.state === 'unknown' || (k.kind === 'harness' && k.state === 'alive')))
+    if (
+      !first &&
+      states.some((k) => k.state === 'unknown' || (k.kind === 'harness' && k.state === 'alive'))
+    )
       return;
     // The conversation is named only when the session has it already: this records a process,
     // not a new owner.
     const known = provider && (await boundConversations(sessionId, root)).includes(provider.key);
     const suffix = `${known ? `|${provider.key}` : ''}|session:${sessionId}`;
-    const db = await getDb(root);
     const t = sessionTerminalBindings;
     const replaced = states
       .filter((k) => k.kind === 'harness' && k.key === `${k.key.split('|')[0]}${suffix}`)

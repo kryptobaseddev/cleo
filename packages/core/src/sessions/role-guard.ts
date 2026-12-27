@@ -168,12 +168,17 @@ async function conflicts(root: string, target?: string) {
         continue;
       const pid = bindingProcess(key)?.pid;
       if (target && pid && key !== caller?.key && key.split(/[#|]/)[0] !== first) continue;
-      // The caller's own process, recorded when it acted by CLEO_SESSION_ID alone (T15922), or
-      // for its earlier conversation: exporting this session's id there proves the caller (T15876).
-      const byId = key.endsWith(`|session:${id}`) || resolveSessionIdFromEnv() === id;
-      if (target && caller && pid && key !== caller.key && byId) {
-        if (key.split(/[#|]/)[0] === caller.key.split(/[#|]/)[0]) continue;
-      }
+      // The caller's own process: recorded when it acted by CLEO_SESSION_ID alone (T15922), or
+      // under an earlier conversation, when the caller still names the session itself (T15876).
+      if (
+        target &&
+        caller &&
+        pid &&
+        key !== caller.key &&
+        key.split(/[#|]/)[0] === caller.key.split(/[#|]/)[0] &&
+        (key.endsWith(`|session:${id}`) || resolveSessionIdFromEnv() === id)
+      )
+        continue;
       if (pid && key !== caller?.key && (movedOn(key, keys) || !isBindingProcessLive(key)))
         continue;
       // Shared harness servers may host distinct provider conversations on one PID.

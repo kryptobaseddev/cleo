@@ -1070,6 +1070,33 @@ describe('a worker that starts by name only in the lead’s conversation', () =>
     expect(back.body.meta.sessionId, back.label).toBe(holder('T7001'));
   }, 180_000);
 
+  it('lets one of two write by the exported id alone, at once, beside such a row of a dead holder', async () => {
+    const env = { CLEO_AGENT_ID: 'lead' };
+    const lead = await shell(
+      'cleo session start --agent lead --field /data/id >lead.id; cleo claim T7001',
+      env,
+    );
+    expect(lead.code, lead.label).toBe(0);
+    const row = spawn('sleep', ['120']);
+    try {
+      leaveRow(row.pid ?? 0);
+      const wait = (name: string) => `while [ ! -e ${name} ]; do sleep 0.05; done`;
+      const act = (name: string, other: string) =>
+        shell(
+          `read CLEO_SESSION_ID <lead.id; export CLEO_SESSION_ID; touch ${name}.up; ${wait(`${other}.up`)}; cleo update T7000 --note ${name}; code=$?; touch ${name}.done; ${wait(`${other}.done`)}; exit $code`,
+        );
+      const both = await Promise.all([act('one', 'two'), act('two', 'one')]);
+      const label = both.map((one) => one.label).join('\n');
+      expect(both.map((one) => one.code).sort(), label).toEqual([0, 27]);
+      expect(
+        both.map((_, i) => String(notes()).includes([': one', ': two'][i] ?? '')).sort(),
+        label,
+      ).toEqual([false, true]);
+    } finally {
+      row.kill();
+    }
+  }, 180_000);
+
   /** Shell text as cron or launchd runs it: a bare environment, below init, outside any harness. */
   async function unattended(text: string) {
     writeFileSync(join(root, 'job.sh'), `{ ${text}; } >job.out 2>&1; echo $? >job.code\n`);
@@ -1097,6 +1124,11 @@ describe('a worker that starts by name only in the lead’s conversation', () =>
     try {
       await vi.waitFor(() => expect(existsSync(join(root, 'up'))).toBe(true), 60_000);
       const id = String(holder('T7001'));
+      for (const act of ['cleo done T7000', 'cleo complete T7000']) {
+        const judged = await unattended(act);
+        expect(judged.out, act).not.toContain('E_SESSION');
+        expect(judged.out, act).toMatch(/E_|"success":true/);
+      }
       for (const job of [
         'cleo update T7000 --note cron',
         // A host without `ps`.
