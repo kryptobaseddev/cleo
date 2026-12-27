@@ -107,6 +107,8 @@ interface LlmTracker {
   attempted: number;
   /** Number of {@link callLlm} calls in this run that returned a usable (parsed) answer. */
   answered: number;
+  /** False when this run may not call a model: every step then keeps its candidates. */
+  allowed: boolean;
 }
 
 /** Most prune candidates sent to the model in one call; only these are judged. */
@@ -369,6 +371,7 @@ async function callLlm<T>(
   userContent: string,
   parse: (raw: string) => T | null,
 ): Promise<T | null> {
+  if (!tracker.allowed) return null;
   tracker.attempted++;
   const result = await executeForRole(SLEEP_ROLE, systemPrompt, userContent, {
     projectRoot,
@@ -1213,6 +1216,7 @@ async function stepGenerateInsights(
 export async function runSleepConsolidation(
   projectRoot: string,
   contextEngine?: ContextEngine,
+  callModels = true,
 ): Promise<SleepConsolidationResult> {
   const empty: SleepConsolidationResult = {
     ran: false,
@@ -1235,7 +1239,7 @@ export async function runSleepConsolidation(
     return empty;
   }
 
-  const tracker: LlmTracker = { attempted: 0, answered: 0 };
+  const tracker: LlmTracker = { attempted: 0, answered: 0, allowed: callModels };
   const result: SleepConsolidationResult = {
     ran: true,
     degraded: false,
