@@ -50,6 +50,7 @@ import {
   HeavyHookSharedConfigError,
   heavyCommandHookObject,
   hookFileVisibleToGit,
+  installQuestionObservers,
   isHeavyHookObject,
   isSessionEndHookObject,
   isStopDispatchHookObject,
@@ -424,7 +425,14 @@ async function syncProvider(
         : provider === 'codex'
           ? await syncCodexHeavyCommandHook(projectDir, mode, env, userGlobal)
           : syncOpencodeHeavyCommandPlugin(projectDir, mode);
-    if (provider === 'claude-code') await syncStopDispatch(target);
+    if (provider === 'claude-code') {
+      await syncStopDispatch(target);
+      // T15705: a failure here is reported; without the observers a waiting question goes unseen.
+      const added = await updateJsonConfigFile(projectClaudeSettingsPath(projectDir), (settings) =>
+        installQuestionObservers(hookMap(settings)),
+      );
+      if (added && result === 'unchanged') return { provider, status: 'updated', target };
+    }
     return { provider, status: result, target };
   } catch (err) {
     if (err instanceof HeavyHookSharedConfigError) {
@@ -514,7 +522,8 @@ type JsonHookPresence =
  * The hooks CLEO installs beside the heavy-command hook (T13960): the Stop
  * dispatcher, and for Claude Code the SessionEnd and SubagentStart hooks. A
  * binary updated without a hook re-sync keeps the old set, e.g. a Stop that
- * still ends the session and no SessionEnd, so each is audited too.
+ * still ends the session and no SessionEnd, so each is audited too. Claude
+ * Code's owner-question observers are audited by {@link staleCompanion} (T15705).
  */
 function companionHooks(
   provider: 'claude-code' | 'codex',
@@ -540,6 +549,9 @@ function staleCompanion(
       return `its ${event} hook was written by another CLEO build`;
     }
   }
+  // The installer itself decides, on a copy.
+  if (provider === 'claude-code' && installQuestionObservers(structuredClone(hooks)))
+    return 'its owner-question hooks are missing or outdated';
   return null;
 }
 
@@ -573,7 +585,12 @@ function jsonHookPresence(file: string, provider: 'claude-code' | 'codex'): Json
     for (const hook of group.hooks) {
       if (!isHeavyHookObject(hook)) continue;
       if (JSON.stringify(hook) === expected) {
-        const stale = isPlainObject(hooks) ? staleCompanion(hooks, provider) : null;
+        let stale: string | null;
+        try {
+          stale = isPlainObject(hooks) ? staleCompanion(hooks, provider) : null;
+        } catch (err) {
+          return { kind: 'unreadable', error: errorText(err) };
+        }
         return stale === null
           ? { kind: 'present', current: true }
           : { kind: 'present', current: false, stale };
