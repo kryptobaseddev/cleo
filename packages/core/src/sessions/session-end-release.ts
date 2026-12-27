@@ -32,6 +32,10 @@ import {
 import { resolveSessionIdFromEnv } from './session-id.js';
 import { resolveTerminalKeys, TERMINAL_KEY_SOURCES } from './terminal-identity.js';
 
+/** The adapter's warning when AgentMBX is installed but holds no store in this HOME (T15876). */
+const NEVER_SET_UP =
+  /^agentmbx identity failed \(exit 3\): agentmbx: mailbox is not initialized(?:;|$)/;
+
 /** The part of the AgentMBX adapter a session end needs. */
 export type MailboxReleasePort = Pick<
   AgentMbxClient,
@@ -144,10 +148,12 @@ export async function releaseSessionMailbox(
     refuse(
       `cannot tell whether ${name}, held by ${holder.cli} session ${holder.session}, is this session's mailbox`,
     );
-  // Absent (or disabled) is the one failure that proves there is no lease to
-  // release. A timeout does not, so it refuses.
+  // Absent (or disabled), or never set up in this HOME: the failures that prove
+  // there is no lease to release. A timeout does not, so it refuses. A lead record
+  // naming a mailbox contradicts "never set up", so that refuses too.
   const absent = (warning: string): boolean => {
-    if (!warning.startsWith('agentmbx is not installed')) return false;
+    const neverSetUp = NEVER_SET_UP.test(warning) && leads.every((lead) => !lead.mailbox);
+    if (!warning.startsWith('agentmbx is not installed') && !neverSetUp) return false;
     const unproven = claims.find((claim) => !claim.released);
     // @sync-invariant none:local-only the mailbox lives in AgentMBX, outside cleo.db
     if (unproven) throw unprovable(unproven, warning);

@@ -1108,12 +1108,15 @@ export async function completeTask(
     }
   };
 
+  // An inherited CLEO_SESSION_ID may name another caller's session (T15876).
+  const envSession = process.env.CLEO_SESSION_ID
+    ? await resolveBoundSessionId(resolveOrCwd(cwd), undefined, { readOnly: true }).catch(
+        () => null,
+      )
+    : null;
   const { receipt } = await wrapWithAgentSession(
     {
-      sessionId:
-        typeof process.env.CLEO_SESSION_ID === 'string' && process.env.CLEO_SESSION_ID.length > 0
-          ? process.env.CLEO_SESSION_ID
-          : undefined,
+      sessionId: envSession ?? undefined,
       agentId: resolveAuditActor(),
       projectRoot: resolveOrCwd(cwd),
       label: `complete:${options.taskId}`,

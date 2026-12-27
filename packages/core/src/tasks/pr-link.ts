@@ -214,10 +214,12 @@ async function appendLink(
   link: Omit<TaskPrLink, 'id' | 'by' | 'recordedAt'>,
   env: NodeJS.ProcessEnv,
 ): Promise<TaskPrLink> {
+  const { checkedEnvSessionId } = await import('../store/session-store.js');
+  const sessionId = await checkedEnvSessionId(projectRoot, env);
   const row: TaskPrLink = {
     id: randomUUID(),
     ...link,
-    by: env['CLEO_AGENT_ID'] || env['CLEO_SESSION_ID'] || 'unknown',
+    by: env['CLEO_AGENT_ID'] || sessionId || 'unknown',
     recordedAt: new Date().toISOString(),
   };
   const { getTaskAccessor } = await import('../store/data-accessor.js');
@@ -225,7 +227,7 @@ async function appendLink(
     action: PR_LINK_ACTION,
     taskId: row.taskId,
     actor: row.by,
-    sessionId: env['CLEO_SESSION_ID'] ?? null,
+    sessionId,
     timestamp: row.recordedAt,
     details: row,
   });

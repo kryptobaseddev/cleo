@@ -407,6 +407,8 @@ export function cliOutput(data: unknown, opts: CliOutputOptions): void {
   const fieldCtx = getFieldContext();
   const outputMode = getOutputMode();
   const summary = getSummaryMode();
+  if (outputMode !== 'envelope' || summary || fieldCtx.field)
+    showWarningsWithoutEnvelope(ctx.quiet);
   const matching = formatTaskMatching(data);
   if (
     matching &&
@@ -820,6 +822,17 @@ function showPushedWarningsToHumans(): void {
   const pushed = drainWarnings();
   if (!pushed) return;
   for (const w of pushed) humanWarn(`warning: ${w.message}`);
+}
+
+/**
+ * Print the queued warnings on stderr for an answer that has no envelope to carry them
+ * (`--field`, `--output id`, ...); stdout is unchanged. `--quiet` keeps only the ones that say
+ * which session the command acted in (T15876).
+ */
+function showWarningsWithoutEnvelope(quiet: boolean): void {
+  for (const w of drainWarnings() ?? [])
+    if (!quiet || /^W_SESSION_(ACTING|DISPUTED|CONVERSATION)$/.test(w.code))
+      process.stderr.write(`warning: ${w.message}\n`);
 }
 
 /** Warning to stderr. Silent in --json / --quiet. Use for non-fatal chrome. */

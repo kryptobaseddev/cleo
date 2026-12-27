@@ -2,10 +2,12 @@ import { randomUUID } from 'node:crypto';
 import { connect } from 'node:net';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
+import { isValidSessionId } from '../sessions/session-id.js';
 
 /** AgentMBX daemon verbs supported by MBXRPC1. */
 export const MBX_RPC_VERBS = [
   'version',
+  'session.join',
   'send',
   'inbox',
   'status',
@@ -58,6 +60,8 @@ export interface MbxRpcFailure {
   fix?: string;
   /** Omitted on legacy peers. Null means the structured details were unreadable. */
   receiptId?: string | null;
+  /** The session the peer reports as joined, when supplied on a mismatch. */
+  cleoSessionId?: string;
 }
 
 /** Validated result of an MBXRPC1 call. */
@@ -124,6 +128,50 @@ function isRecord(value: unknown): value is Record<string, unknown> {
   return value !== null && typeof value === 'object' && !Array.isArray(value);
 }
 
+/**
+ * Ask a capable peer to corroborate an already verified local binding. `onMismatch` gets the
+ * session it names instead, when it names one.
+ */
+export async function joinMbxSession(
+  rpc: MbxRpcClient,
+  cli: string,
+  harnessId: string,
+  sessionId: string,
+  onMismatch?: (reported: string) => void,
+): Promise<boolean> {
+  const report = (id: string) => {
+    onMismatch?.(id);
+    return false;
+  };
+  try {
+    const caps = await rpc.capabilities();
+    if (!caps || caps.rpcRevision < 4 || !caps.verbs.includes('session.join')) return true;
+    const result = await rpc.call({
+      verb: 'session.join',
+      args: { cli, harness_session_id: harnessId, cleo_session_id: sessionId },
+    });
+    if (!result.ok) {
+      // Revision 4 also uses E_SESSION_MISMATCH when this conversation has no MCP server.
+      if (result.code !== 'E_SESSION_MISMATCH') return true;
+      const other =
+        result.cleoSessionId ??
+        result.message
+          .split(/[^\w-]+/)
+          .find((id) => id !== sessionId && id !== harnessId && isValidSessionId(id));
+      return !other || other === sessionId || report(other);
+    }
+    if (!isRecord(result.data)) return true;
+    const { harness_session_id: harness, cleo_session_id: cleo } = result.data;
+    return (
+      (typeof harness !== 'string' || !harness || harness === harnessId) &&
+      (typeof cleo !== 'string' || !cleo || cleo === sessionId || report(cleo))
+    );
+  } catch (error) {
+    if (error instanceof MbxRpcTransportError) return true;
+    throw error;
+  }
+}
+
 function isOutcome(value: unknown): value is MbxRpcOutcome {
   return value === 'none' || value === 'unknown' || value === 'committed';
 }
@@ -171,6 +219,10 @@ function parseResponse(encoded: string, id: string): MbxRpcResult {
         code: error['code'],
         message: error['message'],
         outcome: error['outcome'],
+        ...(isRecord(details) &&
+          typeof details['cleo_session_id'] === 'string' && {
+            cleoSessionId: details['cleo_session_id'],
+          }),
         ...(typeof error['fix'] === 'string' ? { fix: error['fix'] } : {}),
         ...(details !== undefined && {
           receiptId:

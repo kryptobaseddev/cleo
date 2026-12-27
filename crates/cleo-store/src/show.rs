@@ -285,7 +285,7 @@ pub fn execute_show_with_all_hooks<FEnv, FAncestor, FAfterRead>(
 ) -> Result<ShowResponse, StoreError>
 where
     FEnv: Fn(&str) -> Option<String>,
-    FAncestor: Fn() -> AncestorKind,
+    FAncestor: Fn(bool) -> AncestorKind,
     FAfterRead: FnOnce(),
 {
     if get_env("CLEO_FORMAT").as_deref() == Some("human") {

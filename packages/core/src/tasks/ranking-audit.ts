@@ -14,7 +14,7 @@
 import type { Task, TaskAuditLogRow } from '@cleocode/contracts';
 import { ExitCode } from '@cleocode/contracts/exit-codes.js';
 import { CleoError } from '../errors.js';
-import { resolveAgentIdFromEnv, resolveSessionIdFromEnv } from '../sessions/session-id.js';
+import { reportedSessionIdFromEnv, resolveAgentIdFromEnv } from '../sessions/session-id.js';
 import { getTaskAccessor } from '../store/data-accessor.js';
 
 /** The audit action a ranking change is recorded under. */
@@ -100,7 +100,7 @@ export function rankingDiff(before: RankingSnapshot, after: RankingSnapshot): Ra
  * @task T12693
  */
 export async function resolveRankingActor(cwd?: string): Promise<RankingActor> {
-  let sessionId = resolveSessionIdFromEnv();
+  let sessionId = reportedSessionIdFromEnv();
   if (!sessionId) {
     try {
       const { resolveBoundSessionId } = await import('../store/session-store.js');

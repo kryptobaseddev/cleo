@@ -475,9 +475,15 @@ const statusCommand = defineCommand({
     const data = response.data as Record<string, unknown> | null;
     if (!data || data['session'] === null || (data['session'] === undefined && !data['id'])) {
       cliOutput(
-        { session: null },
-        { command: 'session', message: 'No active session', operation: 'session.status' },
+        { session: data ?? null },
+        {
+          command: 'session',
+          message: 'No session is bound. Run cleo session start.',
+          operation: 'session.status',
+        },
       );
+      // No data means no active session at all: an unbound read beside one is an answer.
+      if (data?.['otherSessionActive']) return;
       process.exit(ExitCode.NO_DATA);
       return;
     }

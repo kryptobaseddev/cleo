@@ -328,33 +328,85 @@ export function createCliGatewayHandler(): GatewayHandler {
  * @task T12500
  */
 export async function lookupCliSession(
-  req?: Pick<DispatchRequest, 'gateway' | 'domain' | 'operation'>,
+  req?: Pick<DispatchRequest, 'gateway' | 'domain' | 'operation' | 'params'>,
 ): Promise<string | null> {
   try {
-    const { resolveBoundSessionId, takeCrashResumeNotices } = await import(
+    const { requireBoundSession, resolveBoundSessionId, takeCrashResumeNotices } = await import(
       '@cleocode/core/store/session-store'
     );
     // T14863: a pure-read claim op resolves its caller without writing a binding row.
     const status = req?.domain === 'session' && req.operation === 'status';
     const readOnly = status || (req !== undefined && isPureReadClaimOp(req));
-    const id = await resolveBoundSessionId(
-      undefined,
-      undefined,
-      readOnly ? { readOnly } : undefined,
-    );
+    // The role guard needs the actual caller, even when end names a different target.
+    const selected =
+      req?.domain === 'session' && req.operation === 'end' && req.params?.['sessionId'];
+    if (typeof selected === 'string' && selected) {
+      const options = { readOnly: true, skipRestart: true };
+      const caller = await resolveBoundSessionId(undefined, undefined, options);
+      if (caller) return caller;
+      const target = await resolveBoundSessionId(
+        undefined,
+        { ...process.env, CLEO_SESSION_ID: selected },
+        options,
+      );
+      return target === selected ? target : null;
+    }
+    const binding =
+      req?.domain === 'session' && (req.operation === 'start' || req.operation === 'resume');
+    const id =
+      req?.gateway === 'mutate' && !binding
+        ? ((await requireBoundSession(`run ${req.domain}.${req.operation}`))?.id ?? null)
+        : await resolveBoundSessionId(undefined, undefined, { readOnly, reportDispute: !binding });
     // T14996: a session resumed after a crash under the same provider id is reported once.
     for (const notice of takeCrashResumeNotices()) reportSessionNotice(req, notice);
     return id;
   } catch (error) {
     if (
       req?.gateway === 'mutate' &&
-      req.domain !== 'session' &&
       error instanceof CleoError &&
-      error.code === ExitCode.SESSION_AMBIGUOUS
-    )
+      (error.code === ExitCode.SESSION_UNBOUND ||
+        (req.domain !== 'session' && error.code === ExitCode.SESSION_AMBIGUOUS))
+    ) {
+      if (error.code === ExitCode.SESSION_UNBOUND && (await isUnidentified(req, error)))
+        return null;
       throw error;
+    }
     return null;
   }
+}
+
+/** Parameters that act on another session's claim or the lead's checkpoint. */
+const IDENTITY_PARAMS = ['takeOver', 'forceClaim', 'checkpointPr', 'checkpointTask'] as const;
+
+/**
+ * Whether nothing says an agent makes this call: a cron or launchd job, a git hook, a person's
+ * shell (T15876). It then goes on under no other session, warned as before.
+ *
+ * @throws CleoError naming the reason when the processes above the call cannot be read.
+ */
+async function isUnidentified(
+  req: Pick<DispatchRequest, 'operation' | 'params'>,
+  refusal: CleoError,
+): Promise<boolean> {
+  if (IDENTITY_PARAMS.some((name) => req.params?.[name] !== undefined)) return false;
+  // A decision binds other agents, so it needs an author.
+  if (['decision.store', 'record.decision'].includes(req.operation)) return false;
+  const [{ harnessAbove, resolveTerminalKeys }, { resolveSessionIdFromEnv }] = await Promise.all([
+    import('@cleocode/core/sessions/terminal-identity'),
+    import('@cleocode/core/sessions/session-id'),
+  ]);
+  const agent = ['agent', 'provider', 'harness', 'ambiguous'];
+  if (resolveSessionIdFromEnv() || resolveTerminalKeys().some((key) => agent.includes(key.kind)))
+    return false;
+  const above = harnessAbove();
+  // Where `ps` cannot run, no caller is ever told apart: it goes on as before.
+  if (above !== 'unread') return above !== 'harness';
+  // @sync-invariant none:local-only the caller cannot prove that no agent runs it
+  throw new CleoError(
+    ExitCode.SESSION_UNBOUND,
+    `${refusal.message} The processes above this command could not be read, so CLEO cannot tell whether an agent runs it.`,
+    { fix: refusal.fix, alternatives: refusal.alternatives },
+  );
 }
 
 /**
