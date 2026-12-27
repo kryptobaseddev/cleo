@@ -75,6 +75,26 @@ fn derive_warm_socket_with_xdg(cleo_home: &Path, xdg_runtime_dir: Option<&str>) 
     PathBuf::from(format!("/tmp/cleo-w-{uid}-{hash12}/warm.sock"))
 }
 
+/// Put an executable at `to` from a child process (T15876). Tests here fork in parallel: a
+/// child forked while this process holds `to` open for writing keeps that handle until its
+/// own exec, and Linux refuses to run a file someone can still write (ETXTBSY).
+fn install(script: &str, from: &str, to: &Path) {
+    let status = Command::new("/bin/sh")
+        .args(["-c", script, from])
+        .arg(to)
+        .status()
+        .unwrap();
+    assert!(status.success(), "could not install {}", to.display());
+}
+
+fn copy_warm(to: &Path) {
+    install(r#"cp "$0" "$1""#, env!("CARGO_BIN_EXE_cleo-warm"), to);
+}
+
+fn write_script(to: &Path, body: &str) {
+    install(r#"printf %s "$0" > "$1" && chmod 755 "$1""#, body, to);
+}
+
 /// A fresh CLEO home with a fake direct path beside it.
 struct Fixture {
     root: PathBuf,
@@ -96,12 +116,10 @@ impl Fixture {
         std::fs::create_dir_all(root.join("pkg-bin")).unwrap();
         std::fs::write(root.join("package.json"), r#"{"version":"1.0.0"}"#).unwrap();
         let node = root.join("bin/node");
-        std::fs::write(
+        write_script(
             &node,
             "#!/bin/sh\necho \"direct $*\"\necho \"CLEO_WARM=${CLEO_WARM-unset}\"\nexit 7\n",
-        )
-        .unwrap();
-        std::fs::set_permissions(&node, std::fs::Permissions::from_mode(0o755)).unwrap();
+        );
         let sock = derive_warm_socket(&home);
         let token_name = format!("warm-{}.token", warm_socket_key(&sock));
         std::fs::write(home.join("run").join(token_name), "token").unwrap();
@@ -236,11 +254,7 @@ fn never_sends_a_verb_the_daemon_does_not_serve() {
 #[test]
 fn launcher_routes_only_passive_lead_reads_to_the_daemon() {
     let f = Fixture::new();
-    std::fs::copy(
-        env!("CARGO_BIN_EXE_cleo-warm"),
-        f.root.join("bin/cleo-warm"),
-    )
-    .unwrap();
+    copy_warm(&f.root.join("bin/cleo-warm"));
     let mut frames = frame(1, b"lead");
     frames.extend(frame(3, b"0"));
     let daemon = f.daemon(Some(frames));
@@ -301,11 +315,7 @@ fn never_replays_partial_output() {
 #[test]
 fn launcher_probes_are_offline_and_ci_reads_require_opt_in() {
     let f = Fixture::new();
-    std::fs::copy(
-        env!("CARGO_BIN_EXE_cleo-warm"),
-        f.root.join("bin/cleo-warm"),
-    )
-    .unwrap();
+    copy_warm(&f.root.join("bin/cleo-warm"));
     std::fs::write(
         f.root.join("bin/help.txt"),
         "CLEO (cleo v1.0.0)\nUSAGE cleo\n",
@@ -426,8 +436,7 @@ fn offline_miss_never_contacts_daemon_when_ci_or_disabled() {
 fn supervised_fallback_reports_sigabrt_as_cli_aborted_envelope() {
     let f = Fixture::new();
     let node = f.root.join("bin/node");
-    std::fs::write(&node, "#!/bin/sh\nkill -ABRT $$\n").unwrap();
-    std::fs::set_permissions(&node, std::fs::Permissions::from_mode(0o755)).unwrap();
+    write_script(&node, "#!/bin/sh\nkill -ABRT $$\n");
     let path = format!(
         "{}:{}",
         f.root.join("bin").display(),
@@ -1014,14 +1023,12 @@ impl StopFixture {
         std::fs::create_dir_all(root.join("bin")).unwrap();
         std::fs::create_dir_all(root.join("pkg-bin")).unwrap();
         std::fs::write(root.join("package.json"), r#"{"version":"1.0.0"}"#).unwrap();
-        std::fs::copy(env!("CARGO_BIN_EXE_cleo-warm"), root.join("bin/cleo-warm")).unwrap();
+        copy_warm(&root.join("bin/cleo-warm"));
         let node = root.join("bin/node");
-        std::fs::write(
+        write_script(
             &node,
             "#!/bin/sh\nprintf 'NODE_ARGS=%s\\nNODE_STDIN=' \"$*\"\ncat\nprintf '\\n'\nexit 7\n",
-        )
-        .unwrap();
-        std::fs::set_permissions(&node, std::fs::Permissions::from_mode(0o755)).unwrap();
+        );
         Self {
             root,
             real_home,
