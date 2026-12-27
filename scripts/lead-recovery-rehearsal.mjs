@@ -1170,10 +1170,10 @@ async function age(env, ...sessions) {
 }
 
 /** Who a write was recorded as: its session id, or null when the write was refused. */
-async function writeAs(env, key, text, sessionId) {
+async function writeAs(env, key, text, sessionId, auditor = env) {
   const { reply } = await attempt(env, ['update', key.spare, '--note', text], sessionId);
   if (!reply?.success) return null;
-  const { data } = await invoke(env, ['log', '--operation', 'update', '--task', key.spare]);
+  const { data } = await invoke(auditor, ['log', '--operation', 'update', '--task', key.spare]);
   const row = data.entries.find((entry) => entry.details?.notes === text);
   return row?.sessionId ?? 'unattributed';
 }
@@ -2934,15 +2934,18 @@ async function contentionLane(root) {
 }
 
 /**
- * An agent is killed while it holds two tasks. Nobody may take one while it runs, nor while work it
- * started may still run, nor after it came back by its session id alone, however quiet it is. Once
- * it is gone and quiet, two leads try at the same moment and one gets the task (T15922).
+ * An agent is killed while it holds tasks. Nobody may take one while it runs, nor while work it
+ * started may still run, nor after it came back by its session id alone and wrote once, however
+ * quiet it is: in the same conversation, in none, or in a new one. Once it is gone and quiet, two
+ * leads try at the same moment and one gets the task (T15922).
  */
 async function takeoverLane(root) {
   return inLane(root, 'takeover', async ({ id, owned, agent }) => {
     const lead = agent('writer', fixtureLeadSession);
-    const key = await seed(owned, lead, id, [], ['Taken work', 'Kept work'], false);
-    const [taken, other] = key.others;
+    const titles = ['Taken', 'Same', 'Bare', 'Unrecorded', 'Kept'].map((name) => name + ' work');
+    const key = await seed(owned, lead, id, [], titles, false);
+    // A task for each return, so that one lost lease leaves the other checks alone.
+    const [taken, same, bare, unrecorded, other] = key.others;
     for (const task of key.others) await invoke(lead, ['claim', task], key.writer);
     const heirs = [];
     for (const name of ['heir-a', 'heir-b']) {
@@ -2950,19 +2953,19 @@ async function takeoverLane(root) {
       heirs.push({ env, id: (await invoke(env, startSession(name, 'fixture-' + name))).data.id });
     }
     const observer = agent('observer');
-    const take = async ({ env, id }) => {
-      const { reply, status } = await attempt(env, ['claim', taken, '--take-over'], id);
+    const take = async ({ env, id }, task = taken) => {
+      const { reply, status } = await attempt(env, ['claim', task, '--take-over'], id);
       const error = reply?.error;
       return { won: reply?.success === true, status, error, state: error?.details?.holderLiveness };
     };
-    const race = async () => {
-      const tries = await Promise.all(heirs.map(take));
+    const race = async (task) => {
+      const tries = await Promise.all(heirs.map((heir) => take(heir, task)));
       const won = tries.findIndex((row) => row.won);
       const winner = heirs[won]?.id;
       const told = tries.filter((row) => !row.won && row.status === 35).length === 1;
-      return { tries, winner, one: told && (await holder(observer, key, taken)) === winner };
+      return { tries, winner, one: told && (await holder(observer, key, task)) === winner };
     };
-    const kept = async () => (await holder(observer, key, taken)) === key.writer;
+    const kept = async (task = taken) => (await holder(observer, key, task)) === key.writer;
     const live = ({ won, status, state }) => !won && status === 35 && state?.state === 'live';
     const checks = { runningRefused: live(await take(heirs[0])) && (await kept()) };
     await crash(lead[HOST].host);
@@ -2974,15 +2977,35 @@ async function takeoverLane(root) {
         JSON.stringify(early.error).includes(text),
       ) &&
       (await kept());
-    // Another conversation, which knows only the session id.
-    const back = agent('back');
-    await invoke(back, ['session', 'resume', key.writer], key.writer);
-    await age(observer, key.writer);
-    const running = await race();
-    checks.returnedKept = running.tries.every(live) && (await kept());
+    // A new process that knows only the session id writes once and falls silent.
+    const comeBack = async (env, task) => {
+      // The observer reads the log: a second command of this process could record it.
+      const text = 'Back for ' + task;
+      const wrote = (await writeAs(env, key, text, key.writer, observer)) === key.writer;
+      await age(observer, key.writer);
+      const running = await race(task);
+      return { running, held: wrote && running.tries.every(live) && (await kept(task)) };
+    };
+    for (const [name, conversation, task] of [
+      ['returnedSame', fixtureLeadSession, same],
+      ['returnedBare', undefined, bare],
+    ]) {
+      const env = openHarness(owned, lead, conversation);
+      checks[name] = (await comeBack(env, task)).held;
+      await crash(env[HOST].host);
+    }
+    // A conversation CLEO never saw first runs the resume its refusal names.
+    const resumeIn = async (name) => {
+      const env = agent(name);
+      await invoke(env, ['session', 'resume', key.writer], key.writer);
+      return env;
+    };
+    const back = await resumeIn('back');
+    const { running, held } = await comeBack(back, taken);
+    checks.returnedNew = held;
     await crash(back[HOST].host);
     await age(observer, key.writer);
-    const { winner, one } = await race();
+    const { winner, one } = await race(taken);
     checks.oneTakes = one;
     const { data } = await invoke(observer, ['log', '--task', taken, '--limit', '50']);
     const rows = data.entries.filter((row) => row.operation === 'task_claim_takeover');
@@ -2993,11 +3016,89 @@ async function takeoverLane(root) {
       after?.sessionId === winner &&
       details?.proof?.reason === 'process-gone' &&
       details.proof.processes?.some(({ pid }) => pid === back[HOST].host.pid) === true;
-    checks.otherKept = (await holder(observer, key, other)) === key.writer;
+    checks.otherKept = await kept(other);
+    // One more return, whose process CLEO recorded. Then the same without that record.
+    const again = await resumeIn('again');
+    const right = { ...checks, returnedNew: (await comeBack(again, unrecorded)).held };
+    const { pid } = again[HOST].host;
+    await runChild(observer, [script, '--fixture-forget', key.writer, String(pid)]);
+    const lost = await race(unrecorded);
+    const forgotten = lost.tries.every(live) && (await kept(unrecorded));
     return [
       { mode: 'takeover', checks },
       controlRow('running-holder', checks, { ...checks, oneTakes: running.one }),
+      controlRow('unrecorded-return', right, { ...right, returnedNew: forgotten }),
     ];
+  });
+}
+
+/**
+ * The lead runs `/clear`: the same harness process, with its agent id exported, goes on in a new
+ * conversation (T15876). It stays the lead at once, or a refusal names the one command that makes it
+ * so. Another process with that agent id does not become it.
+ */
+async function clearedLane(root) {
+  return inLane(root, 'cleared', async ({ id, owned, agent }) => {
+    const named = { CLEO_AGENT_ID: 'fixture-lead' };
+    const lead = { ...agent('writer', fixtureLeadSession), ...named };
+    const key = await seed(owned, lead, id);
+    const other = { ...agent('other'), ...named };
+    const observer = agent('observer');
+    const checks = {
+      otherRefused: (await writeAs(other, key, 'Written by another process')) !== key.writer,
+    };
+    const cleared = { ...lead, CLAUDE_CODE_SESSION_ID: 'after-clear' };
+    const { reply: briefing } = await attempt(cleared, ['briefing']);
+    checks.briefingAnswers = briefing?.success === true;
+    const back = ['session', 'resume', key.writer];
+    const text = 'Right after the clear';
+    const first = await attempt(cleared, ['update', key.spare, '--note', text]);
+    const { data } = await invoke(observer, ['log', '--operation', 'update', '--task', key.spare]);
+    const author = data.entries.find((entry) => entry.details?.notes === text)?.sessionId;
+    // A write under another session counts only if CLEO says how to come back.
+    const told = JSON.stringify([briefing, first.reply]).includes('cleo ' + back.join(' '));
+    checks.wayNamed = author === key.writer || told;
+    if (author !== key.writer && told) await attempt(cleared, back);
+    checks.staysLead = (await presentedSession(cleared)).id === key.writer;
+    checks.writes = (await writeAs(cleared, key, 'After the clear')) === key.writer;
+    checks.writesById =
+      (await writeAs(cleared, key, 'After the clear, by id', key.writer)) === key.writer;
+    checks.keepsClaims = (await holder(observer, key)) === key.writer;
+    return [{ mode: 'cleared', checks }];
+  });
+}
+
+/** A STOP on a child of a root still stands after the child is closed or moved away (T15688). */
+async function movedLane(root) {
+  return inLane(root, 'moved', async ({ id, owned, agent }) => {
+    const lead = agent('writer', fixtureLeadSession);
+    const key = await seed(owned, lead, id);
+    const parent = key.roots[1];
+    const holds = {};
+    const children = {};
+    // A task with criteria of its own takes no child before they move to one.
+    await invoke(lead, ['decompose', parent], key.writer);
+    for (const name of ['open', 'closed', 'moved']) {
+      const part = {
+        title: `The ${name} part ${randomUUID()}`,
+        type: 'subtask',
+        parent,
+        description: 'A simulated piece of work under a root',
+        acceptance: ['The part is ready', 'Its hold is kept', 'The lead can find it'],
+        forceDuplicate: true,
+      };
+      const args = ['add-batch', '--params', JSON.stringify({ tasks: [part] })];
+      children[name] = (await invoke(lead, args, key.writer)).data.created[0];
+      holds[name] = `STOP: never ship the ${name} part ${randomUUID()} on your own`;
+      await invoke(lead, ['update', children[name], '--note', holds[name]], key.writer);
+    }
+    const reason = ['--reason', 'Not needed any more'];
+    await invoke(lead, ['cancel', children.closed, ...reason], key.writer);
+    await invoke(lead, ['reparent', children.moved, '--to', key.spare], key.writer);
+    await crash(lead[HOST].host);
+    const { look, checks, misses } = holdReader(agent, holds);
+    await look('after the move', Object.keys(holds));
+    return [{ mode: 'moved', checks, misses }];
   });
 }
 
@@ -3075,6 +3176,7 @@ const controls = {
   'read-without-stop': { check: 'resumeOneRoot', lane: buriedLane },
   'uncounted-stop': { check: 'stopsCounted', lane: crowdLane },
   'running-holder': { check: 'oneTakes', lane: takeoverLane },
+  'unrecorded-return': { check: 'returnedNew', lane: takeoverLane },
   'wrong-job': { check: 'registeredJob', lane: denseLane },
   'gone-job-running': { check: 'registeredJob', lane: denseLane },
   'unmentioned-job': { check: 'registeredJob', lane: denseLane },
@@ -3160,6 +3262,8 @@ async function runScenarios(source, root) {
     settled('crew', crewLane(root)),
     settled('contention', contentionLane(root)),
     settled('takeover', takeoverLane(root)),
+    settled('cleared', clearedLane(root)),
+    settled('moved', movedLane(root)),
     settled('dense', denseLane(root)),
     settled('buried', buriedLane(root)),
     settled('outlived', outlivedLane(root)),
@@ -3356,7 +3460,28 @@ export const answerKey = {
     'slowWinnerWrites',
     'newcomerRefused',
   ],
-  takeover: ['runningRefused', 'waitingTold', 'returnedKept', 'oneTakes', 'audited', 'otherKept'],
+  takeover: [
+    'runningRefused',
+    'waitingTold',
+    'returnedSame',
+    'returnedBare',
+    'returnedNew',
+    'oneTakes',
+    'audited',
+    'otherKept',
+  ],
+  cleared: [
+    'otherRefused',
+    'briefingAnswers',
+    'wayNamed',
+    'staysLead',
+    'writes',
+    'writesById',
+    'keepsClaims',
+  ],
+  moved: ['open', 'closed', 'moved'].flatMap((hold) =>
+    ['Briefing', 'Board', 'Resume'].map((surface) => hold + surface),
+  ),
 };
 
 /** Finding a displaced directive in history alone cannot certify a cold start. */
@@ -3430,7 +3555,8 @@ const openFixes = [
   [/^(outlived:(leadStop|checkpoint)|quoted:)/, 'T15717, PR #3670'],
   [/^slots:/, 'T15947, PR #3671'],
   [/^takeover:/, 'T15922, PR #3692'],
-  [/^taken-/, 'T15876, PR #3628'],
+  [/^(taken-|cleared:)/, 'T15876, PR #3628'],
+  [/^moved:/, 'T15688, PR #3670'],
   // Nothing says that a handoff of 2026.12.19 had no PR head checked.
   [/^upgraded:(free|mixed|open|one)DigestNotCurrent/, 'T15980, PR #3689'],
   // A `ps` slower than a second hides the second copy.
@@ -3524,6 +3650,16 @@ if (isMain(import.meta.url)) {
       )
       .run(worker, path);
     if (!changes) throw Error('The lead had no binding to take');
+  } else if (arg === '--fixture-forget') {
+    // The store as it is when CLEO never recorded the process a session came back in.
+    const project = realpathSync(process.env.CLEO_ROOT);
+    if (!/^cleo-lead-drill-[a-zA-Z0-9]{6}$/.test(basename(dirname(dirname(project)))))
+      throw Error('Invalid rehearsal sandbox');
+    const { getDb, getNativeTasksDb } = await import('../packages/core/dist/store/sqlite.js');
+    await getDb(project);
+    getNativeTasksDb(project)
+      .prepare('DELETE FROM session_terminal_bindings WHERE session_id = ? AND binding_key LIKE ?')
+      .run(path, `%:${rest[0]}@%`);
   } else if (arg === '--fixture-upgrade') {
     await upgradeStore(path, ...rest);
   } else if (arg === '--fixture-age') {
@@ -3561,13 +3697,11 @@ if (isMain(import.meta.url)) {
     if (basename(dirname(project)) === 'takeover') {
       // The lease counts as a sign of life too, so its last renewal moves back with the session.
       const { getNativeTasksDb } = await import('../packages/core/dist/store/sqlite.js');
+      const { taskClaimLeaseMs } = await import('../packages/core/dist/store/task-claim.js');
+      const until = new Date(Date.parse(at) + taskClaimLeaseMs()).toISOString();
       const { changes } = getNativeTasksDb(project)
-        .prepare(
-          `UPDATE tasks_tasks
-           SET lease_expires_at = strftime('%Y-%m-%dT%H:%M:%fZ', lease_expires_at, '-10 minutes')
-           WHERE claimed_by_session = ?`,
-        )
-        .run(path);
+        .prepare('UPDATE tasks_tasks SET lease_expires_at = ? WHERE claimed_by_session = ?')
+        .run(until, path);
       if (!changes) throw Error('No lease to age');
     }
     if (basename(dirname(project)) === 'left-saved') {

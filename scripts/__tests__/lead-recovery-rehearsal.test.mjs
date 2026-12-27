@@ -367,6 +367,7 @@ function completeGate() {
     'inherited-start-allowed': 'inheritedRefused',
     'uncounted-stop': 'stopsCounted',
     'running-holder': 'oneTakes',
+    'unrecorded-return': 'returnedNew',
     'wrong-job': 'registeredJob',
     'gone-job-running': 'registeredJob',
     'unmentioned-job': 'registeredJob',
