@@ -854,7 +854,12 @@ async function readCheckpointSource(
       // An automatic listing verifies revisions, never instructions in a prose root.
       return {
         ...engineSuccess(saved),
-        headsUnverified: parsed.data.headsUnverified,
+        // Version 2026.12.19 could save a target without its PR queue, and did not say so (T15980).
+        headsUnverified:
+          parsed.data.headsUnverified ??
+          (source.declaredQueue || parsed.data.headsDigest || saved.savedPrQueue || saved.nextQueue
+            ? undefined
+            : true),
         unboundQueue: source.declaredQueue ? undefined : queue,
       };
     }
@@ -1139,13 +1144,15 @@ async function checkpointPreview(
   const checked = await readCheckpointSource(taskId, sources.notes, projectRoot, sources.manifest);
   const saved = checked.success ? checked.data : checked.drifted;
   if (!saved) return historical;
-  const handoffState = checked.headsUnverified
-    ? undefined
-    : checked.success
-      ? ('current' as const)
-      : ('drifted' as const);
+  const { action, conflict } = checkpointAction(saved);
+  // The lead board refuses an action that conflicts with its target.
+  const handoffState =
+    checked.headsUnverified || (checked.success && conflict)
+      ? undefined
+      : checked.success
+        ? ('current' as const)
+        : ('drifted' as const);
   const { blockers } = saved;
-  const { action } = checkpointAction(saved);
   const target =
     'kind' in saved
       ? `task ${saved.sourceTaskIds[1]} (${saved.taskStatus})`

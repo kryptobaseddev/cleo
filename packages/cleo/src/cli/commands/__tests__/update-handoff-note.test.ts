@@ -268,11 +268,14 @@ it('T15816 pages a 9 KB legacy direction on both boards and both resume surfaces
   });
 });
 
-async function viaMcp(mode: 'lead' | 'resume', mbx = false, prs = true) {
+async function mcp(tool: string, params: Record<string, unknown>) {
   const gateway = createGatewayHandler({ handlers: new Map([['session', new SessionHandler()]]) });
-  const reply = await callTool(gateway, 'cleo_session_board', { [mode]: true, mbx, prs });
+  const reply = await callTool(gateway, tool, params);
   return JSON.parse(reply.content[0]!.text).data;
 }
+
+const viaMcp = (mode: 'lead' | 'resume', mbx = false, prs = true) =>
+  mcp('cleo_session_board', { [mode]: true, mbx, prs });
 
 it('T15816 separates the action, ordered queue and constraints before validating and binding the note', async () => {
   const headSha = 'ab'.repeat(20);
@@ -514,6 +517,155 @@ it('refuses a handoff saved offline until its PR head is checked (T15814)', asyn
   });
   expect(await view()).toMatchObject({ status: 'unconfirmed', savedNextAction: action });
 });
+
+const boardReads: [string, () => Promise<unknown>][] = [
+  ['board', lead],
+  ['board --prs', () => cli(sessionCommand, 'board', '--lead', '--no-mbx', '--prs')],
+  ['resume', () => cli(resumeCommand, '--no-mbx')],
+  ['resume --no-prs', view],
+  ['MCP board', () => viaMcp('lead', false, false)],
+  ['MCP board prs', () => viaMcp('lead')],
+  ['MCP resume', () => viaMcp('resume')],
+  ['MCP resume no prs', () => viaMcp('resume', false, false)],
+];
+const full = ['--board', '--no-mbx', '--no-prs', '--no-git-page'];
+const noteReads: [string, () => Promise<unknown>][] = [
+  ['briefing', () => cli(briefingCommand)],
+  ['briefing --full', () => cli(briefingCommand, '--full')],
+  ['resume --board', resume],
+  ['resume --compact', () => cli(resumeCommand, ...full, '--compact')],
+  ['MCP briefing', () => mcp('cleo_session_briefing_show', {})],
+  ['MCP full board', () => mcp('cleo_session_board', { mbx: false, prs: false })],
+];
+type Board = Partial<{
+  handoff: { success: boolean; error?: { message: string; fix?: string } };
+  statusReason: string;
+  handoffState: string;
+  status: string;
+  holds: { text: string }[] | { notes: { text: string }[] };
+}>;
+type NoteReply = Partial<Record<'resume' | 'summary', BoardReply['summary']>>;
+const noteOf = (reply: unknown) => {
+  const { resume: brief, summary } = reply as NoteReply;
+  return (brief ?? summary)?.projectAnchors.continuation?.latestNote;
+};
+
+it.each([
+  { name: 'its own open PR', prs: [317], merged: [] },
+  { name: 'its own merged PR', prs: [317], merged: [317] },
+  { name: 'another merged PR', prs: [301], merged: [301] },
+  { name: 'two merged PRs', prs: [301, 302], merged: [301, 302] },
+  {
+    name: 'two merged PRs, with a queue note',
+    prs: [301, 302],
+    merged: [301, 302],
+    declared: true,
+  },
+  { name: 'two merged PRs, without a digest', prs: [301, 302], merged: [301, 302], digest: false },
+])('T15980 never calls a .19 handoff naming $name current, on any surface', async ({
+  prs,
+  merged,
+  digest = true,
+  declared = false,
+}) => {
+  const headSha = 'a3'.repeat(20);
+  const heads = [
+    { number: 317, headRefOid: headSha },
+    { number: 318, headRefOid: 'b4'.repeat(20) },
+  ];
+  const openPRs = heads.map(({ number, headRefOid }) => ({ number, head: headRefOid }));
+  const queue = declared ? JSON.stringify({ openPRs }) : 'Queue progress';
+  const github = (gone: readonly number[]) => {
+    const nodes = heads.filter(({ number }) => !gone.includes(number));
+    const states = [317, ...prs].map((number) => [
+      'p' + number,
+      { number, state: gone.includes(number) ? 'MERGED' : 'OPEN' },
+    ]);
+    const repository = {
+      id: 'repo',
+      ...Object.fromEntries(states),
+      pullRequests: { totalCount: nodes.length, pageInfo: { hasNextPage: false }, nodes },
+    };
+    vi.mocked(mergeTrain.runMergeTrainGh).mockResolvedValue(
+      JSON.stringify({ data: { repository } }),
+    );
+  };
+  github([]);
+  await seedTasks(env.accessor, [{ id: 'T002', title: 'Queue root', notes: [queue] }]);
+  expect(await update('--checkpoint-pr', '317', '--note', action)).toMatchObject({
+    handoff: 'replaced',
+  });
+  // The counter-check: a handoff of this version that saved its queue stays current.
+  for (const [name, read] of boardReads) {
+    const board = (await read()) as Board;
+    expect([name, board.handoff?.success ?? board.status === 'checked']).toEqual([name, true]);
+  }
+  for (const [name, read] of noteReads)
+    expect([name, noteOf(await read())?.handoffState]).toEqual([name, 'current']);
+
+  const receipt = await link(headSha);
+  github(merged);
+  const savedNextAction = `Merge ${prs.map((n) => 'PR #' + n).join(', then ')} after its review.`;
+  const holds = ['STOP: no release', 'HOLD: no takeover'];
+  for (const saved of [['Review pending'], holds]) {
+    const sourceTaskIds = ['T001', 'T002'];
+    const leadHandoff = {
+      sourceTaskIds,
+      prNumber: 317,
+      revisionSha: headSha,
+      receiptId: receipt.id,
+      blockers: saved,
+      savedNextAction,
+    };
+    const manifest = readProjectResumeAnchors(env.tempDir, 'handoff-note-project').sha256;
+    const queueDigest = hash(
+      'sha256',
+      JSON.stringify([
+        manifest,
+        sourceTaskIds,
+        queue,
+        receipt.id,
+        headSha,
+        receipt.ciState,
+        savedNextAction,
+        saved,
+      ]),
+      'hex',
+    );
+    const note = JSON.stringify({ leadHandoff, ...(digest && { queueDigest }) });
+    await seedTasks(env.accessor, [
+      { id: 'T001', title: 'Continuation', notes: ['2026-12-19 15:56:00 UTC: ' + note] },
+    ]);
+    const held = saved === holds;
+    for (const [name, read] of boardReads) {
+      const board = (await read()) as Board;
+      const accepted = board.handoff?.success === true || board.status === 'checked';
+      expect([name, accepted, board.handoffState]).not.toContain('current');
+      expect([name, accepted]).toEqual([name, false]);
+      const reason =
+        board.statusReason ?? `${board.handoff?.error?.message} ${board.handoff?.error?.fix}`;
+      expect([name, reason]).toEqual([
+        name,
+        expect.stringMatching(/unverified|not verified|conflicts|mismatch|not open|^Held by /i),
+      ]);
+      // Without a live read, one command checks the action.
+      if (!held && prs[0] === 317 && /^(board|MCP board|.* no.prs)$/.test(name))
+        expect(reason).toContain('Run cleo session board --lead --prs');
+      if (!held) continue;
+      const shown = Array.isArray(board.holds) ? board.holds : board.holds?.notes;
+      expect([name, shown?.map(({ text }) => text).sort()]).toEqual([name, [...holds].sort()]);
+    }
+    for (const [name, read] of noteReads) {
+      const latestNote = noteOf(await read());
+      const state = held ? 'held' : digest ? undefined : 'drifted';
+      expect([name, latestNote?.handoffState]).toEqual([name, state]);
+      expect(latestNote?.text).toMatch(held ? /^Held by / : /^Unverified |^Drifted, verify /);
+      expect(latestNote?.lead?.cli).toBe('cleo session board --lead');
+      if (held)
+        expect(latestNote?.holds?.notes.map(({ text }) => text).sort()).toEqual([...holds].sort());
+    }
+  }
+}, 60_000);
 
 it('keeps the handoff on every surface after plain notes', async () => {
   const before = (await lead()) as { handoff: unknown };
