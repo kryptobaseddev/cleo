@@ -24,6 +24,7 @@ import { getDb, getDbPath } from '../store/sqlite.js';
 import { runWithWriteActorOp } from '../store/sync/write-actor.js';
 import { sessions } from '../store/tasks-schema.js';
 import type { LeadCrashCheckpoint } from './lead-checkpoint.js';
+import { resolveSessionIdFromEnv } from './session-id.js';
 import {
   bindingProcess,
   isBindingProcessLive,
@@ -163,10 +164,17 @@ async function conflicts(root: string, target?: string) {
       if (scoped.has(key) || named.has(`${id} ${key}`) || /^(?!harness:).*\|session:/.test(key))
         continue;
       const pid = bindingProcess(key)?.pid;
-      // The caller's own process, recorded when it acted by CLEO_SESSION_ID alone (T15922).
-      if (target && caller && pid && key !== caller.key && key.endsWith(`|session:${id}`)) {
-        if (key.split(/[#|]/)[0] === caller.key.split(/[#|]/)[0]) continue;
-      }
+      // The caller's own process: recorded when it acted by CLEO_SESSION_ID alone (T15922), or
+      // under an earlier conversation, when the caller still names the session itself (T15876).
+      if (
+        target &&
+        caller &&
+        pid &&
+        key !== caller.key &&
+        key.split(/[#|]/)[0] === caller.key.split(/[#|]/)[0] &&
+        (key.endsWith(`|session:${id}`) || resolveSessionIdFromEnv() === id)
+      )
+        continue;
       if (pid && key !== caller?.key && (movedOn(key, keys) || !isBindingProcessLive(key)))
         continue;
       // Shared harness servers may host distinct provider conversations on one PID.
