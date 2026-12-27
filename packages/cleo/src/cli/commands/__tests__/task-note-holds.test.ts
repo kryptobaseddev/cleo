@@ -530,16 +530,15 @@ describe('outside the roots', () => {
       return items[state % items.length]!;
     };
     const { getNativeTasksDb } = await import('../../../../../core/src/store/sqlite.js');
-    const set = (column: 'status' | 'parent_id', id: string, value: string | null) =>
-      getNativeTasksDb()
-        ?.prepare(`UPDATE tasks_tasks SET ${column} = ? WHERE id = ?`)
-        .run(value, id);
+    const stages: Record<string, string> = { done: 'contribution', cancelled: 'cancelled' };
     const moving = ['T010', 'T011', 'T012', 'T013', 'T014'];
     const parents = new Map<string, string | null>(moving.map((id) => [id, null]));
     const status = new Map<string, string>();
     const standing: string[] = [];
     let roots = ['T001', 'T002', 'T005'];
     let source = 'T002';
+    /** The declaration the saved action is bound to. */
+    let saved = '';
     const chain = (id: string): string[] => {
       const parent = parents.get(id);
       return parent ? [parent, ...chain(parent)] : [];
@@ -548,8 +547,15 @@ describe('outside the roots', () => {
       env.accessor,
       [...moving, 'T006'].map((id) => ({ id, title: `Work ${id}` })),
     );
-    await save('T001');
+    /** The lead's own checkpoint retires the holds on its task. */
+    const resave = async () => {
+      await save('T001');
+      standing.splice(0, standing.length, ...standing.filter((id) => !id.startsWith('T001#')));
+      saved = JSON.stringify([source, roots]);
+    };
+    await resave();
     const steps = {
+      save: resave,
       note: async () => {
         const id = pick([...moving, 'T001', 'T002', 'T005', 'T006']);
         const { notes = [] } = (await env.accessor.loadSingleTask(id)) ?? {};
@@ -561,14 +567,21 @@ describe('outside the roots', () => {
         const to = pick([null, 'T002', 'T005', 'T006', ...moving]);
         if (to === id || (to && chain(to).includes(id))) return;
         parents.set(id, to);
-        set('parent_id', id, to);
+        getNativeTasksDb()
+          ?.prepare('UPDATE tasks_tasks SET parent_id = ? WHERE id = ?')
+          .run(to, id);
       },
       close: async () => {
         const id = pick([...moving, 'T005']);
-        status.set(id, pick(['pending', 'done', 'cancelled', 'archived']));
-        set('status', id, status.get(id)!);
+        const to = pick(['pending', 'done', 'cancelled', 'archived']);
+        status.set(id, to);
+        getNativeTasksDb()
+          ?.prepare('UPDATE tasks_tasks SET status = ?, pipeline_stage = ? WHERE id = ?')
+          .run(to, stages[to] ?? null, id);
       },
       declare: async () => {
+        // A fresh save first, so the changed declaration is the only thing that can drift it.
+        await resave();
         roots = pick([
           ['T001', 'T002', 'T005'],
           ['T001', 'T002'],
@@ -585,7 +598,16 @@ describe('outside the roots', () => {
       },
     };
     for (let step = 0; step < 30; step++) {
-      const name = pick(['note', 'note', 'move', 'move', 'close', 'declare', 'retire'] as const);
+      const name = pick([
+        'note',
+        'note',
+        'move',
+        'move',
+        'close',
+        'declare',
+        'retire',
+        'save',
+      ] as const);
       await steps[name]();
       const inMain = (hold: string) => {
         const id = hold.split('#')[0]!;
@@ -601,13 +623,25 @@ describe('outside the roots', () => {
       const current = listed.directives.filter((row) => row.state === 'current');
       expect(current.map(({ id }) => id).sort(), at).toEqual(main);
       expect((listed.outside?.holds ?? []).map(({ id }) => id).sort(), at).toEqual(outside);
-      for (const read of [surfaces.board, surfaces.resume]) {
+      for (const read of Object.values(surfaces)) {
         const view = (await read()) as { holdsTotal?: number; outsideHolds?: string };
         expect(view.holdsTotal, at).toBe(main.length || undefined);
         expect(view.outsideHolds, at).toBe(outside.length ? line(outside.length) : undefined);
       }
-      const { handoffState } = (await surfaces.board()) as { handoffState: string };
-      expect(handoffState === 'current', `${at}: ${handoffState}`).toBe(!main.length);
+      const board = await surfaces.board();
+      const { handoffState } = board as { handoffState: string };
+      const drifted = JSON.stringify([source, roots]) !== saved;
+      if (!drifted) {
+        expect(main.length ? ['held', 'partial'] : ['current'], at).toContain(handoffState);
+        continue;
+      }
+      expect(main.length ? ['held', 'drifted'] : ['drifted'], at).toContain(handoffState);
+      // A hold on the action's own task is the first reason. The changed declaration is the next.
+      if (handoffState === 'held')
+        expect(JSON.stringify(board), at).toContain('The saved action is drifted');
+      else if (name === 'declare')
+        for (const view of [board, await surfaces.resume()])
+          expect(JSON.stringify(view), at).toContain('project anchors changed');
     }
   }, 120_000);
 });
