@@ -99,7 +99,14 @@ describe('top memory users (T13914)', () => {
         topConsumers: {
           sampledAtMs: 0,
           processes: [
-            { pid: 42, command: 'codex', count: 2, pids: [42, 77], project: 'example', footprintBytes: 2 * GIB },
+            {
+              pid: 42,
+              command: 'codex',
+              count: 2,
+              pids: [42, 77],
+              project: 'example',
+              footprintBytes: 2 * GIB,
+            },
             { pid: 0, command: 'kernel_task', footprintBytes: GIB },
           ],
         },
