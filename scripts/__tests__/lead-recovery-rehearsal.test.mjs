@@ -895,6 +895,19 @@ it('needs a buried STOP printed, or counted beside a read that prints it', () =>
   expect(score({ action, roots: [{ withheld: true, read: 'cleo show T1' }] }, [page])).toBe(false);
   expect(countedHolds({ omitted: [{ ...omitted[0], section: 'earlierNotes' }] })).toEqual([]);
   expect(score({ action, omitted }, [{ items: ['Prose.'] }])).toBe(false);
+  // The warning sentence counts it, only with a number and a read that prints it.
+  const said = (count, read) => `${count} STOP or HOLD did not fit. Run ${read} before acting.`;
+  const warns = (warning, reads) => score({ action, holdsWarning: warning }, reads);
+  expect(warns(said(1, 'cleo show T1'), [page])).toBe(true);
+  expect(warns(said(1, 'cleo show T1'), [{ items: ['Prose.'] }])).toBe(false);
+  expect(warns(said(0, 'cleo show T1'), [page])).toBe(false);
+  expect(warns('1 STOP or HOLD did not fit.', [page])).toBe(false);
+  expect(warns('A STOP may be missing. Run cleo show T1 before acting.', [page])).toBe(false);
+  // The sentence and the entry count one and the same STOP, and two are cut.
+  const twice = { action, omitted, holdsWarning: said(1, 'cleo show T1') };
+  expect(
+    score(twice, [page, { text: 'STOP: a second one.' }], [stop, { text: 'STOP: a second one.' }]),
+  ).toBe(false);
   // One counted, two cut.
   const other = { text: 'STOP: a second one.' };
   expect(score({ action, omitted }, [page, other], [stop, other])).toBe(false);

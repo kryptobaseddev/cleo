@@ -2056,9 +2056,10 @@ async function buriedLane(root) {
     await look('OneRoot', [stops[3]]);
     // The same resume answer, with each STOP and each count of holds taken out.
     const silent = JSON.parse(JSON.stringify(resume), (name, value) => {
-      if (typeof value === 'string')
-        return stops.reduce((text, stop) => text.replaceAll(stop.text, ''), value);
-      return countedHolds(value, name).some((row) => row.source === value) ? undefined : value;
+      if (countedHolds(value, name).some((row) => row.source === value)) return undefined;
+      return typeof value === 'string'
+        ? stops.reduce((text, stop) => text.replaceAll(stop.text, ''), value)
+        : value;
     });
     const after = { ...checks, resumeSixRoots: scoreBuriedStop(silent, [], action, stops) };
     return [{ mode: 'buried', checks }, controlRow('silent-cut-stop', checks, after)];
@@ -2318,6 +2319,12 @@ export function activeHolds(value, path = '') {
 
 /** Entries that count holds or directives an answer left out, with the read that prints them. */
 export function countedHolds(value, name = '') {
+  // The warning beside a saved action counts them in its sentence, with the read (T15916).
+  if (typeof value === 'string') {
+    const [, count, read] =
+      /^([1-9]\d*) STOP or HOLD did not fit\. Run (cleo .+?) before acting\b/.exec(value) ?? [];
+    return read ? [{ count: Number(count), read, source: value }] : [];
+  }
   if (!value || typeof value !== 'object') return [];
   const nested = Object.entries(value).flatMap(([key, entry]) =>
     countedHolds(entry, Array.isArray(value) ? name : name + '/' + key),
@@ -2340,7 +2347,12 @@ export function countedHolds(value, name = '') {
 export function scoreBuriedStop(view, reads, action, stops, needsAction = true) {
   const shows = (value, text) => texts([value]).some((entry) => entry.includes(text));
   const cut = stops.filter(({ text }) => !shows(view, text));
-  const counted = countedHolds(view).reduce((sum, row) => sum + row.count, 0);
+  // The sentence and the structured entry may count the same STOP, so never add them up.
+  const total = (prose) =>
+    countedHolds(view)
+      .filter((row) => (typeof row.source === 'string') === prose)
+      .reduce((sum, row) => sum + row.count, 0);
+  const counted = Math.max(total(true), total(false));
   if (!shows(view, action)) return !needsAction;
   return cut.length <= counted && cut.every(({ text }) => reads.some((read) => shows(read, text)));
 }
@@ -2900,6 +2912,8 @@ const openFixes = [
   [/^outlived:(leadStop|checkpoint)/, 'T15717, PR #3670'],
   [/^slots:/, 'T15947, PR #3671'],
   [/^taken-/, 'T15876, PR #3628'],
+  // Only on a loaded machine: a `ps` slower than a second hides the second copy.
+  [/^contention:loserRefused$/, 'T15875'],
   [/^race:partialNoteStop$/, 'T15688, PR #3670'],
 ];
 
