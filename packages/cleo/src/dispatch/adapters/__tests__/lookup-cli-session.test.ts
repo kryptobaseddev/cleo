@@ -19,10 +19,12 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 // packages that need a build; the real core session store stays unmocked.
 vi.mock('../../domains/lazy.js', () => ({ createLazyDomainHandlers: () => new Map() }));
 
+import { createSessionResolver } from '../../middleware/session-resolver.js';
 import { lookupCliSession } from '../cli.js';
 
 /** Identity env vars that could leak in from the terminal running the suite. */
 const IDENTITY_ENV_VARS = [
+  'CLEO_AGENT_ID',
   'CLEO_SESSION_ID',
   'CLEO_SESSION',
   'CLAUDE_SESSION_ID',
@@ -62,6 +64,7 @@ describe('lookupCliSession (T12499)', () => {
   });
 
   afterEach(async () => {
+    vi.restoreAllMocks();
     vi.unstubAllEnvs();
     try {
       const { closeAllDatabases } = await import('@cleocode/core/internal');
@@ -92,6 +95,49 @@ describe('lookupCliSession (T12499)', () => {
     );
     vi.stubEnv('CLEO_SESSION_ID', id);
     expect(await lookupCliSession()).toBe(id);
+  });
+
+  it('T15876: refuses an unbound conversation before implicit start or mutation', async () => {
+    await createSession(
+      {
+        id: 'ses_20260927000001_bbbbbb',
+        name: 'agent-b',
+        status: 'active',
+        scope: { type: 'global' },
+        taskWork: { taskId: null, setAt: null },
+        startedAt: new Date().toISOString(),
+      },
+      tempDir,
+    );
+    vi.spyOn(process, 'ppid', 'get').mockReturnValue(1);
+    vi.stubEnv('CLAUDE_CODE_SESSION_ID', 'a');
+    vi.stubEnv('CLEO_AGENTMBX_DISABLE', '1');
+    const start = vi.fn(async () => 'implicit');
+    const next = vi.fn();
+    const resolver = createSessionResolver(lookupCliSession, vi.fn(), start);
+    for (const [domain, operation] of [
+      ['tasks', 'add'],
+      ['session', 'record.decision'],
+    ] as const) {
+      expect(
+        await resolver(
+          {
+            source: 'cli',
+            gateway: 'mutate',
+            domain,
+            operation,
+            params: {},
+            requestId: 'unbound',
+          },
+          next,
+        ),
+      ).toMatchObject({
+        success: false,
+        error: { code: 'E_SESSION_UNBOUND', fix: expect.stringContaining('cleo session start') },
+      });
+    }
+    expect(start).not.toHaveBeenCalled();
+    expect(next).not.toHaveBeenCalled();
   });
 
   it('attributes an unbound terminal to NO session, not the newest active one (T12500)', async () => {

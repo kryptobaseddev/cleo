@@ -1280,7 +1280,7 @@
     "packages/core/src/store/service-connections-accessor.ts :: Error": 1,
     "packages/core/src/store/service-connections-accessor.ts :: silent:cascade": 3,
     "packages/core/src/store/service-oauth.ts :: Error": 15,
-    "packages/core/src/store/session-store.ts :: ExitCode.SESSION_UNBOUND": 2,
+    "packages/core/src/store/session-store.ts :: ExitCode.SESSION_UNBOUND": 1,
     "packages/core/src/store/skills-db.ts :: Error": 2,
     "packages/core/src/store/sqlite-backup.ts :: Error": 2,
     "packages/core/src/store/sqlite-data-accessor.ts :: Error": 15,

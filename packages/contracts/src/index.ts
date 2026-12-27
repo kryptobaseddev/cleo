@@ -2640,6 +2640,7 @@ export type {
 export type {
   ImplicitSessionStart,
   LeadDirective,
+  LeadOutsideHolds,
   OrphanCloseReason,
   ProjectHandoff,
   ProjectHandoffWorkstream,

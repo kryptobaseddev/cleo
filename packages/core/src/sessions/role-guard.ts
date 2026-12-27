@@ -11,19 +11,53 @@ import { getTaskAccessor } from '../store/data-accessor.js';
 import { tasksGoal } from '../store/schema/goal.js';
 import { sessionTerminalBindings as bindings } from '../store/session-binding-schema.js';
 import {
-  bindCallingTerminalKinds,
+  bindResumedSession,
+  isDetachedScript,
   isSessionProvenGone,
   resolveBoundSession,
   SESSION_LIVE_TTL_MS,
   sessionLastSeenMs,
   sessionsHeldByBindings,
+  startOwnSession,
   touchSessionActivity,
 } from '../store/session-store.js';
 import { getDb, getDbPath } from '../store/sqlite.js';
 import { runWithWriteActorOp } from '../store/sync/write-actor.js';
 import { sessions } from '../store/tasks-schema.js';
 import type { LeadCrashCheckpoint } from './lead-checkpoint.js';
-import { bindingProcess, isBindingProcessLive, resolveTerminalKeys } from './terminal-identity.js';
+import { resolveSessionIdFromEnv } from './session-id.js';
+import {
+  bindingProcess,
+  harnessAbove,
+  isBindingProcessLive,
+  movedOn,
+  resolveTerminalKeys,
+} from './terminal-identity.js';
+
+/** The key the same process and conversation has without its session's name or id. */
+const withoutAgent = (key: string) =>
+  /^harness:.*\|(agent|session):/.test(key)
+    ? key.replace(/#agent=[^|]*/, '').replace(/\|(agent|session):.*$/, '')
+    : key;
+
+/** The active lead checkpoint. Its schema stays off ordinary writes, as in the claim heartbeat. */
+async function leadSeat(root: string) {
+  const accessor = await getTaskAccessor(root);
+  const stored = await accessor.getMetaValue<LeadCrashCheckpoint>('lead_checkpoint');
+  return stored?.phase === 'active'
+    ? (await import('./lead-checkpoint.js')).parseCheckpoint(stored)
+    : null;
+}
+
+/**
+ * The session that holds the lead's seat.
+ * @param root - Project directory.
+ * @returns Its id, or undefined when no lead checkpoint is active.
+ * @task T15876
+ */
+export async function leadSeatSession(root: string): Promise<string | undefined> {
+  return (await leadSeat(root))?.sessionId;
+}
 
 /**
  * Inspect narrow identity columns only. An inactive target (explicit resume or a
@@ -51,13 +85,7 @@ async function conflicts(root: string, target?: string) {
     .where(target ? or(active, eq(sessions.id, target)) : active)
     .orderBy(sql`${sessions.status} <> 'active'`, sessions.startedAt, sessions.id)
     .all();
-  // Keep the checkpoint schema off ordinary writes, as in the claim heartbeat.
-  const accessor = await getTaskAccessor(root);
-  const stored = await accessor.getMetaValue<LeadCrashCheckpoint>('lead_checkpoint');
-  const seat =
-    stored?.phase === 'active'
-      ? (await import('./lead-checkpoint.js')).parseCheckpoint(stored)
-      : null;
+  const seat = await leadSeat(root);
   const roles = new Map<string, Set<string>>();
   const cutoff = Date.now() - SESSION_LIVE_TTL_MS;
   const expired = new Set<string>();
@@ -120,21 +148,75 @@ async function conflicts(root: string, target?: string) {
     .orderBy(sql`rowid`)
     .all();
   const keys = target ? resolveTerminalKeys() : [];
-  const caller =
-    keys.find((k) => k.kind === 'harness') ??
-    keys.find((k) => k.kind === 'agent' || k.kind === 'provider');
-  if (target && caller && !bound.some((row) => row.key === caller.key))
+  // A detached script of the recorded conversation is its holder's, whatever name it exports: no copy.
+  const script = target !== undefined && (await isDetachedScript(target, root, keys));
+  const caller = script
+    ? undefined
+    : (keys.find((k) => k.kind === 'harness') ??
+      keys.find((k) => k.kind === 'agent' || k.kind === 'provider'));
+  // A session started by name or resumed by id beside another is bound under that name or id. A
+  // caller that names it by CLEO_SESSION_ID alone has the bare key of the same process: one copy, not two (T15876).
+  // Never the reverse: a caller with a name of its own is not the unnamed holder. Nor when another
+  // process was recorded first: then the caller's named row is a refused copy's (T15997).
+  const processOf = (key: string | undefined) => key?.split(/[#|]/)[0];
+  const holding = processOf(bound.find((row) => bindingProcess(row.key))?.key);
+  const beside =
+    target && caller?.kind === 'harness' && holding && processOf(caller.key) !== holding;
+  const named = new Set(
+    (beside ? [] : bound).flatMap((row) => {
+      const bare = withoutAgent(row.key);
+      return bare === row.key ? [] : [`${row.id} ${bare}`];
+    }),
+  );
+  if (
+    target &&
+    caller &&
+    !named.has(`${target} ${caller.key}`) &&
+    !bound.some((row) => row.key === caller.key)
+  )
     bound.push({ id: target, key: caller.key, kind: caller.kind });
   for (const [id, copies] of Map.groupBy(bound, (row) => row.id)) {
     if (copies.length < 2) continue;
     // A provider and the harness scoped to it identify ONE copy. Historical
     // owner rows and proven dead processes cannot hold a role.
-    const scoped = new Set(copies.map((row) => bindingProcess(row.key)?.under));
+    const scoped = new Set(
+      copies.map((row) => bindingProcess(row.key)?.under?.replace(/\|session:.*$/, '')),
+    );
+    // A script whose ancestors cannot be read may as well be a copy: its conversation proves nothing.
+    const unread =
+      caller?.kind === 'provider' &&
+      resolveSessionIdFromEnv() === id &&
+      harnessAbove() === 'unread';
     let holderBinding: string | undefined;
+    const recorded = copies.some((row) => row.key !== caller?.key && bindingProcess(row.key));
+    // Only the process recorded first, or the caller, holds: once it is dead, a copy that an older
+    // release refused but still recorded gives no right to the session (T15997).
+    const first = copies.find((row) => bindingProcess(row.key))?.key.split(/[#|]/)[0];
     for (const { key, kind } of copies) {
-      if (scoped.has(key) || key.includes('|session:')) continue;
+      if (
+        (scoped.has(key) && !(unread && key === caller?.key)) ||
+        named.has(`${id} ${key}`) ||
+        /^(?!harness:).*\|session:/.test(key)
+      )
+        continue;
       const pid = bindingProcess(key)?.pid;
-      if (pid && key !== caller?.key && !isBindingProcessLive(key)) continue;
+      // A conversation without a process holds nothing against a caller that names the session.
+      if (target && !pid && key !== caller?.key && !recorded && resolveSessionIdFromEnv() === id)
+        continue;
+      if (target && pid && key !== caller?.key && key.split(/[#|]/)[0] !== first) continue;
+      // The caller's own process: recorded when it acted by CLEO_SESSION_ID alone (T15922), or
+      // under an earlier conversation, when the caller still names the session itself (T15876).
+      if (
+        target &&
+        caller &&
+        pid &&
+        key !== caller.key &&
+        key.split(/[#|]/)[0] === caller.key.split(/[#|]/)[0] &&
+        (key.endsWith(`|session:${id}`) || resolveSessionIdFromEnv() === id)
+      )
+        continue;
+      if (pid && key !== caller?.key && (movedOn(key, keys) || !isBindingProcessLive(key)))
+        continue;
       // Shared harness servers may host distinct provider conversations on one PID.
       const label =
         pid && holderBinding !== `pid ${pid}`
@@ -178,7 +260,7 @@ export function resumeAsHolder(
       await assertSessionHolder(root, sessionId);
       await activate?.();
       await touchSessionActivity(sessionId, root, Date.now(), 'resume');
-      return bindCallingTerminalKinds(sessionId, root);
+      return bindResumedSession(sessionId, root);
     }),
   );
 }
@@ -246,6 +328,11 @@ export async function assertSessionHolder(
   );
   if (!conflict) return;
   const { role, holder, holderBinding } = conflict;
+  // T15876: a helper that inherited the holder's name ends only its own copy and takes a new one.
+  const separate =
+    !holderBinding && role === `agent:${process.env['CLEO_AGENT_ID']?.trim()}`
+      ? `If you are another agent that inherited the name, first run 'cleo session end', then ${await startOwnSession()} Otherwise: `
+      : '';
   // @sync-invariant none:local-only duplicate resumed callers cannot act under a held identity
   throw new CleoError(
     ExitCode.SESSION_AMBIGUOUS,
@@ -254,8 +341,8 @@ export async function assertSessionHolder(
       details: { field: 'sessionId', ...conflict },
       codeName: 'E_SESSION_DUPLICATE_HOLDER',
       fix: holderBinding
-        ? 'Inspect cleo session board --lead. Stop this conversation without ending the shared session.'
-        : `Inspect cleo session board --lead. If ${holder} is live, end your active copy with cleo session end --session ${id}. Otherwise retry cleo session resume ${id} after ${SESSION_LIVE_TTL_MS / 3_600_000} hours without a heartbeat, or end the stale holder from another session with cleo session end --session ${holder}.`,
+        ? `Continue in the program that runs it (${holderBinding}). If that one is only a copy, close it, then repeat this command. Do not end the shared session. To work separately, ${await startOwnSession()}`
+        : `${separate}Inspect cleo session board --lead. If ${holder} is live, end your active copy with cleo session end --session ${id}. Otherwise retry cleo session resume ${id} after ${SESSION_LIVE_TTL_MS / 3_600_000} hours without a heartbeat.`,
     },
   );
 }

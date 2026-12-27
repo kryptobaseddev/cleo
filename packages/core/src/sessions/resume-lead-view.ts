@@ -12,6 +12,7 @@ import type {
   ResumeLeadView,
 } from '@cleocode/contracts/resume.js';
 import { holdExcerpts } from './handoff.js';
+import { holdsWarning, unshownHolds } from './task-holds.js';
 
 /** Ceiling for the lead view, in UTF-8 bytes of JSON. */
 export const RESUME_LEAD_BYTES = 4096;
@@ -31,6 +32,8 @@ export type LeadHoldSource = ResumeLeadHold & {
   noteNumber?: number;
   /** A standing directive that is not a STOP or HOLD: left out before any hold or blocker is. */
   rule?: true;
+  /** On a task below the roots. There may be hundreds, so one read lists all that do not fit. */
+  below?: true;
 };
 
 /** Everything the view shows, uncut. */
@@ -47,6 +50,8 @@ export interface LeadViewSource
     | 'budget'
   > {
   more: { lead: string; board: string };
+  /** What a view past {@link RESUME_LEAD_BYTES} says instead, so that no hold pays for a check line. */
+  brief?: Pick<ResumeLeadView, 'holdsCheck' | 'outsideHolds' | 'workers'>;
   /** The command that prints the handoff note whole. */
   handoffRead: string;
   /** Re-read the same open revisions when only a prefix fits. */
@@ -131,23 +136,6 @@ function firstHold(text: string, bytes: number): string {
   return others.length ? `${first} (+${others.length} more STOP or HOLD)` : first;
 }
 
-/** How many STOPs and HOLDs of `texts` no shown text carries in full (T15916). */
-export function unshownHolds(
-  texts: readonly string[],
-  shown: readonly (string | undefined)[],
-): number {
-  const flat = (text = '') => text.replace(/\s+/gu, ' ');
-  const seen = shown.map(flat);
-  return texts
-    .flatMap(holdExcerpts)
-    .filter((hold) => !seen.some((text) => text.includes(flat(hold)))).length;
-}
-
-/** The one warning resume, briefing and board put beside a saved action (T15916). */
-export function holdsWarning(count: number, read: string): string {
-  return `${count} STOP or HOLD did not fit. Run ${read} before acting.`;
-}
-
 /** A job as one bounded line. A live one needs no command; a `notice` view names only reads. */
 function jobRow(job: ResumeHarnessJobs['items'][number], readOnly: boolean): ResumeLeadJob {
   const field = (text?: string) => text && firstLine(text, JOB_FIELD_BYTES);
@@ -222,10 +210,10 @@ export function compactNoteRead(item: ResumeLeadOmission): ResumeLeadOmission {
 function heldBack(holds: readonly LeadHoldSource[]): ResumeLeadOmission[] {
   const read = 'cleo session directive list';
   const rules = holds.filter((hold) => hold.rule).length;
-  const standing = holds.filter((hold) => hold.directiveId).length - rules;
+  const standing = holds.filter((hold) => hold.directiveId || hold.below).length - rules;
   const groups = new Map<string | undefined, number[]>();
-  for (const { taskId, noteNumber = 0, directiveId } of holds)
-    if (!directiveId) groups.set(taskId, [...(groups.get(taskId) ?? []), noteNumber]);
+  for (const { taskId, noteNumber = 0, directiveId, below } of holds)
+    if (!directiveId && !below) groups.set(taskId, [...(groups.get(taskId) ?? []), noteNumber]);
   return [
     ...(standing ? [{ section: 'holds' as const, count: standing, read }] : []),
     ...(rules ? [{ section: 'directives' as const, count: rules, read }] : []),
@@ -274,15 +262,18 @@ function build(
   const left = source.holds.filter((hold) => !holds.includes(hold));
   const omitted = [...source.omitted, ...heldBack(left)];
   // One note can carry several holds. Its row counts once, so add the others.
-  const texts = holds.map((hold) => hold.text);
   let several = left.reduce(
-    (n, { rule, text }) => n + (rule ? 0 : Math.max(0, unshownHolds([text], texts) - 1)),
+    (n, { rule, text }) =>
+      n +
+      (rule || holdExcerpts(text).length < 2
+        ? 0
+        : Math.max(0, unshownHolds([{ text }], holds) - 1)),
     0,
   );
   if (kept.pageHistory && source.checkpoint.savedAt) {
     const saved = Date.parse(source.checkpoint.savedAt);
-    holds = holds.filter(({ taskId, noteNumber, at, text }) => {
-      if (!taskId || !noteNumber || !at || !(Date.parse(at) < saved)) return true;
+    holds = holds.filter(({ taskId, noteNumber, at, text, below }) => {
+      if (below || !taskId || !noteNumber || !at || !(Date.parse(at) < saved)) return true;
       several += Math.max(0, holdExcerpts(text).length - 1);
       omitted.push({
         ...noteOmission('holds', taskId, [noteNumber]),
@@ -349,8 +340,28 @@ function build(
       ({ section }) =>
         section === 'holds' || section === 'blockers' || section === 'sessionBlockers',
     );
+  const shown = holds.map(({ noteNumber: _, rule: _rule, below: _below, ...hold }) => {
+    const { directiveId, text } = hold;
+    if (!kept.brief) return hold;
+    if (!directiveId) {
+      if (!kept.compactReads) return hold;
+      const { at: _at, ...identified } = hold;
+      return kept.brief === 'id' ? identified : { text };
+    }
+    return kept.brief === 'id' ? { directiveId, text } : { text };
+  });
   return {
     ...(source.notice && { notice: source.notice }),
+    // An unretired hold may cover the action, so it is read before it (T15717).
+    // Neither the count nor the state makes way for anything.
+    ...(source.holdsCheck && { holdsCheck: source.holdsCheck }),
+    // Paging a hold must never turn stale evidence into a check that can be cleared by reading it.
+    status: partial && source.status === 'checked' ? 'partial' : source.status,
+    ...(partial && !/^(checked|partial)$/.test(source.status) && { partial: true as const }),
+    ...(reason && { statusReason: reason }),
+    ...(source.holdsCheck && { holds: shown }),
+    ...(source.holdsTotal && { holdsTotal: source.holdsTotal }),
+    ...(source.outsideHolds && { outsideHolds: source.outsideHolds }),
     ...(source.duplicateSessions && {
       duplicateSessions: source.duplicateSessions,
       moreDuplicates: source.moreDuplicates,
@@ -366,20 +377,7 @@ function build(
     }),
     ...(source.ambiguousDirection && { ambiguousDirection: source.ambiguousDirection }),
     ...(source.nextQueue && { nextQueue: source.nextQueue }),
-    // Paging a hold must never turn stale evidence into a check that can be cleared by reading it.
-    status: partial && source.status === 'checked' ? 'partial' : source.status,
-    ...(partial && source.status !== 'checked' && { partial: true as const }),
-    ...(reason && { statusReason: reason }),
-    holds: holds.map(({ noteNumber: _, rule: _rule, ...hold }) => {
-      const { directiveId, text } = hold;
-      if (!kept.brief) return hold;
-      if (!directiveId) {
-        if (!kept.compactReads) return hold;
-        const { at: _at, ...identified } = hold;
-        return kept.brief === 'id' ? identified : { text };
-      }
-      return kept.brief === 'id' ? { directiveId, text } : { text };
-    }),
+    holds: shown,
     blockers,
     ...(source.savedNextAction &&
       kept.action !== source.savedNextAction && { clipped: source.handoffRead }),
@@ -414,7 +412,13 @@ function build(
       omitted: kept.compactReads || kept.compactOmissions ? omitted.map(compactNoteRead) : omitted,
     }),
     cursor: kept.compactReads || unseen > 0 ? null : source.cursor,
-    more: source.more,
+    // Without a cursor the recheck link is one more board read. Its bytes go to the holds check.
+    more:
+      source.holdsCheck &&
+      source.holdsCheck === source.brief?.holdsCheck &&
+      (kept.compactReads || unseen > 0 || !source.cursor)
+        ? { board: source.more.board }
+        : source.more,
   };
 }
 
@@ -434,9 +438,20 @@ function build(
  * @returns The view, never above the ceiling in its `budget`.
  */
 export function fitLeadView(source: LeadViewSource): ResumeLeadView {
+  const view = fitSource(source);
+  if (!source.holdsTotal || view.budget.limitBytes === RESUME_LEAD_BYTES) return view;
+  // The board gives the total too. It never costs a text, a note or a PR head here.
+  const without = fitSource({ ...source, holdsTotal: undefined });
+  const { holdsTotal: _total, budget: _budget, ...rest } = view;
+  const { budget: _other, ...same } = without;
+  return JSON.stringify(rest) === JSON.stringify(same) ? view : without;
+}
+
+function fitSource(source: LeadViewSource): ResumeLeadView {
   const heads = source.prs.heads?.length ?? 0;
-  // Room for the budget object itself.
-  const fits = (kept: Kept, limit: number) => size(build(source, kept)) + 48 <= limit;
+  // Room for the budget object itself: exactly its bytes when a hold's check line needs the rest.
+  const budgetBytes = source.brief ? 42 : 48;
+  const fits = (kept: Kept, limit: number) => size(build(source, kept)) + budgetBytes <= limit;
   // The longest prefix of PR heads that fits. All of them need no marker.
   const headsWithin = (kept: Kept, limitBytes: number): number => {
     if (fits({ ...kept, heads }, limitBytes)) return heads;
@@ -502,6 +517,7 @@ export function fitLeadView(source: LeadViewSource): ResumeLeadView {
   for (const limit of source.ambiguousDirection
     ? [RESUME_LEAD_MAX_BYTES]
     : [RESUME_LEAD_BYTES, RESUME_LEAD_MAX_BYTES]) {
+    if (limit === RESUME_LEAD_MAX_BYTES) source = { ...source, ...source.brief };
     for (const step of [...STEPS, BARE])
       if (fits({ ...whole, step, heads }, limit)) return withJobs({ ...whole, step, heads }, limit);
     if (fits({ ...whole, step: BARE }, limit)) return withJobs({ ...whole, step: BARE }, limit);
@@ -511,7 +527,10 @@ export function fitLeadView(source: LeadViewSource): ResumeLeadView {
   // Give up the recheck cursor and field projections before queue evidence
   // or an outage diagnostic displaces a STOP. Keep every exact note selector.
   const compactReads =
-    !!source.prs.savedPrQueue || !!source.ambiguousDirection || source.prs.state === 'unavailable';
+    !!source.holdsCheck ||
+    !!source.prs.savedPrQueue ||
+    !!source.ambiguousDirection ||
+    source.prs.state === 'unavailable';
   const guarded = { ...whole, step: BARE, compactReads, directives: false };
   if (fits(guarded, limit)) return withJobs(guarded, limit);
 

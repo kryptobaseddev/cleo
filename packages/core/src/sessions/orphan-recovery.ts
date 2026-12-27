@@ -56,6 +56,7 @@ import {
   insertHandoffEntry,
   isImplicitSession,
   isSessionProvenGone,
+  linkSessionSuccessor,
   listLiveAgentsUnderProvider,
   listSessionBindingKeys,
   resolveBoundSession,
@@ -70,6 +71,9 @@ import { isClosedClaimHolder, taskClaimLeaseMs } from '../store/task-claim.js';
 import { generateSessionId } from './session-id.js';
 import {
   bindingProcess,
+  callerAgent,
+  conversationKey,
+  hintId,
   isBindingProcessLive,
   resolveTerminalKeys,
   TERMINAL_KEY_SOURCES,
@@ -112,6 +116,8 @@ export function adoptCommand(sessionId: string): string {
  * tab) and its `CLEO_AGENT_ID` agent.
  */
 export interface HarnessSignature {
+  /** Hash only: an orphan handoff can leave the machine. */
+  conversation?: string;
   /** The `worktree:<root>` key, or `null` outside a linked worktree. */
   worktree: string | null;
   /** Harness program (`claude`), provider variable, or tab/pane key; `null` when nothing names one. */
@@ -136,16 +142,13 @@ export function harnessSignature(
 ): HarnessSignature {
   const find = (kind: TerminalKey['kind']): string | null =>
     keys.find((k) => k.kind === kind)?.key ?? null;
-  const agentKey = find('agent');
   const harnessKey = find('harness');
-  const providerKey = find('provider');
-  const agent =
-    (agentKey ? /\|agent:([^|]+)$/.exec(agentKey)?.[1] : undefined) ??
-    (harnessKey ? /#agent=([^|]+)/.exec(harnessKey)?.[1] : undefined) ??
-    null;
+  const providerKey = conversationKey(keys);
+  const agent = callerAgent(keys) ?? null;
   const program = harnessKey ? (/^harness:([^:]+):/.exec(harnessKey)?.[1] ?? null) : null;
   const providerVar = providerKey ? (/^env:([^=]+)=/.exec(providerKey)?.[1] ?? null) : null;
   return {
+    ...(providerKey && { conversation: hintId(providerKey) }),
     worktree: find('worktree'),
     harness: program ?? providerVar ?? find('multiplexer') ?? find('terminal'),
     agent,
@@ -164,6 +167,7 @@ export function sameHarness(a: HarnessSignature, b: HarnessSignature): boolean {
   return (
     a.harness !== null &&
     a.harness === b.harness &&
+    a.conversation === b.conversation &&
     a.worktree === b.worktree &&
     a.agent === b.agent
   );
@@ -1395,12 +1399,14 @@ function adopterOf(orphan: Session): string | undefined {
  * racing agents one gets everything, and an adopter that dies or fails
  * halfway leaves the offer and every task as they were.
  *
+ * @param asSuccessor - The claimant continues the orphan: link the two sessions too.
  * @returns What moved, or the session that adopted it first. Then nothing moved.
  */
 async function adoptOnce(
   projectRoot: string,
   orphanSessionId: string,
   claimant: { sessionId: string; agentId: string | null },
+  asSuccessor = false,
 ): Promise<AdoptOrphanClaimsResult | { takenBy: string }> {
   const { getTaskAccessor } = await import('../store/data-accessor.js');
   const { CleoError } = await import('../errors.js');
@@ -1423,6 +1429,13 @@ async function adoptOnce(
     }
     const adopter = adopterOf(orphan);
     if (adopter && adopter !== claimant.sessionId) return { takenBy: adopter };
+    // Linked in the transaction that moves the claims: a crashed session gets one
+    // successor (T15876), and a start that is not it takes nothing.
+    if (
+      asSuccessor &&
+      !(await linkSessionSuccessor(orphanSessionId, claimant.sessionId, projectRoot))
+    )
+      return { takenBy: orphan.nextSessionId ?? orphanSessionId };
     if (!adopter) {
       await updateSession(
         orphanSessionId,
@@ -1544,13 +1557,13 @@ export async function adoptSessionClaims(
   if (!sessionId) {
     const { CleoError } = await import('../errors.js');
     const { ExitCode } = await import('@cleocode/contracts/exit-codes.js');
-    const { SESSION_UNBOUND_FIX } = await import('../store/session-store.js');
+    const { sessionUnboundFix } = await import('../store/session-store.js');
     // @sync-invariant none:input-shape an unbound adopt is refused before any claim is written
     throw new CleoError(
       ExitCode.SESSION_UNBOUND,
       'Cannot adopt claims: no session is bound to this caller',
       {
-        fix: SESSION_UNBOUND_FIX,
+        fix: sessionUnboundFix(),
       },
     );
   }
@@ -1679,7 +1692,9 @@ async function startImplicitSessionLocked(
     if ((await listLiveAgentsUnderProvider(provider, projectRoot)).length > 0) return null;
   }
   // A start that ran first (here, or in another process) already serves these keys.
-  const existing = await resolveTerminalBinding(projectRoot, keys);
+  const existing = await resolveTerminalBinding(projectRoot, keys, {
+    writeOperation: 'start a session',
+  });
   if (existing) {
     return {
       sessionId: existing.session.id,
@@ -1734,10 +1749,9 @@ async function startImplicitSessionLocked(
   }
   // Lost to another session, the orphan is not continued: this start is simply new.
   const taken = match
-    ? await adoptOnce(projectRoot, match.view.sessionId, { sessionId: id, agentId })
+    ? await adoptOnce(projectRoot, match.view.sessionId, { sessionId: id, agentId }, true)
     : null;
   if (taken && 'takenBy' in taken) match = null;
-  if (match) await updateSession(id, { previousSessionId: match.view.sessionId }, projectRoot);
   const adopted = taken && 'adopted' in taken ? taken.adopted : [];
   const notice = match
     ? `resumed orphan ${match.view.sessionId}${adopted.length > 0 ? `, adopted claims ${adopted.join(', ')}` : ''}`

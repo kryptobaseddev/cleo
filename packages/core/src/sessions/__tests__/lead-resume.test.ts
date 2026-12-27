@@ -386,7 +386,9 @@ describe('cleo resume leads with the typed handoff (T15646)', () => {
         text: pr === 334 ? context : text,
         read: 'cleo show T4009 --recent-notes 1 --before-note 128 --field /data/task/notePage',
       },
-      status: pr === 334 ? 'checked' : 'unconfirmed',
+      // Both holds are older than the checkpoint and nobody retired them (T15717).
+      ...(pr === 334 && { holdsCheck: expect.stringMatching(/^2 /) }),
+      status: pr === 334 ? 'partial' : 'unconfirmed',
       holds: [{ text: hold }, { text: stop }],
       blockers: BLOCKERS,
       checkpoint: { pr: { number: 334, head: HEAD, state: 'verified-open' } },
@@ -463,9 +465,10 @@ describe('cleo resume leads with the typed handoff (T15646)', () => {
         read: 'cleo show T5001 --recent-notes 1',
       },
     });
+    // The state comes before the action it qualifies (T15717).
     expect(Object.keys(view ?? {}).slice(0, 6)).toEqual([
-      'savedNextAction',
       'status',
+      'savedNextAction',
       'holds',
       'blockers',
       'checkpoint',
@@ -606,9 +609,10 @@ describe('cleo resume leads with the typed handoff (T15646)', () => {
       'FYI the changelog is ready.',
       'FYI the docs are published.',
     ]);
-    // A newer typed checkpoint replaces the holds on its own root only.
+    // A checkpoint retires holds only when the verified lead saves it (T15717). This caller is not.
     await updateTask({ taskId: 'T4009', notes: ACTION, checkpointPr: 334 }, root);
     expect((await read())?.holds.map((hold) => hold.taskId ?? hold.sessionId)).toEqual([
+      'T4009',
       'T4010',
       'ses_stopped',
     ]);
@@ -786,7 +790,7 @@ describe('cleo resume leads with the typed handoff (T15646)', () => {
     expect(older).toMatchObject({ data: { task: { notePage: { items: rules.slice(0, 9) } } } });
   });
 
-  it('review 8: only a valid checkpoint on its own root retires a hold, and it says how many', async () => {
+  it('review 8: no checkpoint of an unverified caller retires a hold, and a retirement is counted', async () => {
     const malformed = JSON.stringify({ leadHandoff: { savedNextAction: 'Ship it.' } });
     const misplaced = JSON.stringify({
       leadHandoff: {
@@ -814,8 +818,13 @@ describe('cleo resume leads with the typed handoff (T15646)', () => {
       ],
     });
     expect(held?.omitted?.map((entry) => entry.section)).not.toContain('retiredHolds');
-    // A valid checkpoint retires the hold on its own root, and the view counts it.
+    // Valid, but not saved by the verified lead: both stand (T15717).
     await updateTask({ taskId: 'T4009', notes: ACTION, checkpointPr: 334 }, root);
+    const kept = await read();
+    expect(kept?.holds.map((hold) => hold.taskId)).toEqual(['T4009', 'T4010']);
+    expect(kept?.omitted?.map((entry) => entry.section)).not.toContain('retiredHolds');
+    // The command retires one note, and the view counts it.
+    await retireLeadDirective(root, { id: 'T4009#2', reason: 'Merged by the owner.' });
     const retired = await read();
     expect(retired?.holds.map((hold) => hold.taskId)).toEqual(['T4010']);
     expect(retired?.omitted).toContainEqual({

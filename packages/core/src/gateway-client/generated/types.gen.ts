@@ -7687,7 +7687,7 @@ export type MutateSessionDirectiveReplaceResponse = MutateSessionDirectiveReplac
 export type MutateSessionDirectiveRetireData = {
     body: {
         /**
-         * Current directive id
+         * Current directive id, or <taskId>#<note number> for a hold in a task note
          */
         id: string;
         /**

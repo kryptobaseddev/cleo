@@ -1525,10 +1525,10 @@ function activeTransactionScope(native: DatabaseSync): TaskTransactionScope | un
  * await scheduleTaskBackground(native, async () => applyFrame());
  * ```
  */
-export async function scheduleTaskBackground(
+export async function scheduleTaskBackground<T>(
   native: DatabaseSync,
-  work: () => Promise<unknown>,
-): Promise<unknown> {
+  work: () => Promise<T>,
+): Promise<T> {
   const previous = taskTransactionQueue.get(native) ?? Promise.resolve();
   const released = Promise.withResolvers<void>();
   const tail = previous.then(() => released.promise);
@@ -1543,6 +1543,21 @@ export async function scheduleTaskBackground(
     released.resolve();
     if (taskTransactionQueue.get(native) === tail) taskTransactionQueue.delete(native);
   }
+}
+
+/**
+ * Run `work` in its turn among the writers of one native handle: at once inside the
+ * caller's own transaction, else after every other caller's. A bare write that runs
+ * while another caller's transaction is open joins it, and is lost if it rolls back.
+ *
+ * @param native - The shared native handle.
+ * @param work - The write, with the reads it decides on.
+ * @returns What `work` returned.
+ * @task T15876
+ */
+export async function inWriteTurn<T>(native: DatabaseSync, work: () => Promise<T>): Promise<T> {
+  if (activeTransactionScope(native)) return work();
+  return scheduleTaskBackground(native, work);
 }
 
 /**

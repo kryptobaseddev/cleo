@@ -25,7 +25,7 @@ import { randomUUID } from 'node:crypto';
 import type { GoalJudgeVerdict, GoalKind, GoalRecord, GoalStatus } from '@cleocode/contracts';
 import { and, desc, eq, isNull, sql } from 'drizzle-orm';
 import type { NodeSQLiteDatabase } from 'drizzle-orm/node-sqlite';
-import { resolveAgentIdFromEnv, resolveSessionIdFromEnv } from '../sessions/session-id.js';
+import { reportedSessionIdFromEnv, resolveAgentIdFromEnv } from '../sessions/session-id.js';
 import { tasksGoal } from '../store/schema/goal.js';
 import { jsonbText } from '../store/schema/jsonb.js';
 import { getDb } from '../store/sqlite.js';
@@ -107,7 +107,7 @@ export interface UpdateGoalFields {
  * @task T11377
  */
 export function resolveGoalOwner(): GoalOwner {
-  return { sessionId: resolveSessionIdFromEnv(), agentId: resolveAgentIdFromEnv() };
+  return { sessionId: reportedSessionIdFromEnv(), agentId: resolveAgentIdFromEnv() };
 }
 
 /**

@@ -89,24 +89,27 @@ import { trackBackgroundOp } from '../store/background-ops.js';
 import { getTaskAccessor } from '../store/data-accessor.js';
 import {
   bindCallingTerminal,
-  bindCallingTerminalKinds,
+  bindStartedSession,
+  callerMayTake,
+  checkSessionSelection,
   commitSessionEnd,
   findNewestEndedSession,
   findSessionStartConflicts,
   hasActiveSession,
   leadSessionFix,
+  linkSessionSuccessor,
   readSessionEnd,
   refuseAmbiguousHarness,
   resolveBoundSession,
   resolveHarnessParent,
-  resolveSessionForRead,
   SESSION_UNBOUND_ALTERNATIVES,
-  SESSION_UNBOUND_FIX,
   type SessionBindingSource,
   type SessionEndCommitted,
   type SessionStartConflicts,
   sessionAdoptedEndMessage,
+  sessionUnboundFix,
   sessionUnboundMessage,
+  startOwnSession,
   unbindSessionTerminals,
 } from '../store/session-store.js';
 import { getDbPath } from '../store/sqlite.js';
@@ -539,24 +542,6 @@ export async function taskWorkHistory(
 // Session lifecycle ops
 // ---------------------------------------------------------------------------
 
-/**
- * Whether a READ-ONLY surface is showing a session the caller is not bound to
- * (T12500). `false` when an explicit session id was supplied, when the caller
- * is bound, when no session is active, or when the store cannot be read.
- *
- * @param projectRoot - Project root for DB resolution.
- * @param explicitSessionId - A session id the caller named explicitly.
- * @returns `true` only when the session on display is a newest-active guess.
- */
-async function isCallerUnbound(projectRoot: string, explicitSessionId?: string): Promise<boolean> {
-  if (explicitSessionId) return false;
-  try {
-    return (await resolveSessionForRead(projectRoot)).unbound;
-  } catch {
-    return false;
-  }
-}
-
 /** Wording of the identity that holds the caller's session, per binding tier (T12530). */
 const HELD_VIA_LABEL: Readonly<Record<SessionBindingSource, string>> = {
   terminal: 'This terminal',
@@ -582,12 +567,13 @@ const HELD_VIA_LABEL: Readonly<Record<SessionBindingSource, string>> = {
  * @returns The engine error envelope.
  * @task T12530
  */
-function sessionStartConflictError(
+async function sessionStartConflictError(
   held: SessionStartConflicts['held'],
   blocking: readonly Session[],
   activeCount: number,
   agentHandle: string | undefined,
-): EngineResult<Session & SessionStartWarnings & SessionStartBinding> {
+  projectRoot: string,
+): Promise<EngineResult<Session & SessionStartWarnings & SessionStartBinding>> {
   const counts = { activeSessionCount: activeCount, blockingSessionCount: blocking.length };
   if (held) {
     const id = held.session.id;
@@ -603,17 +589,21 @@ function sessionStartConflictError(
     );
   }
   const conflictId = blocking[0]?.id ?? 'unknown';
+  const mine = blocking[0] ? await callerMayTake(blocking[0], projectRoot) : null;
   // The name itself is taken, so `--agent <handle>` is what just failed: name what works.
   if (agentHandle) {
+    const { shellQuote } = await import('../lib/shell-quote.js');
+    const end = `cleo session end --session ${conflictId}`;
     // @sync-invariant none:local-only Sessions are machine-local; a name conflict stops a start here only.
     return engineError(
       'E_SESSION_CONFLICT',
       `Agent '${agentHandle}' already has an active session (${conflictId}).`,
       {
-        fix:
-          `If it is yours, run 'cleo session resume ${conflictId}' to continue in it, or replace it: ` +
-          `run 'cleo session end --session ${conflictId}', then 'cleo session start --agent ${agentHandle}'. ` +
-          'If another agent runs under that name, start with a different --agent name.',
+        fix: mine
+          ? `Run 'cleo session resume ${conflictId}' to continue in it, or replace it: ` +
+            `run '${mine === 'end' ? end : `cleo session resume ${conflictId} && ${end}`}', then 'cleo session start --agent ${shellQuote(agentHandle)}'. ` +
+            'If another agent runs under that name, start with a different --agent name.'
+          : `It belongs to another conversation, which may still be running. To work separately, ${await startOwnSession()}`,
         details: { activeSessionId: conflictId, ...counts },
       },
     );
@@ -622,8 +612,8 @@ function sessionStartConflictError(
   // is a scripted way to end SOMEONE ELSE's session. Lead with starting your
   // own (`--agent`) or adopting it if it really is yours.
   const own =
-    ` Start your own session alongside it with '--agent <handle>', or, if it is ` +
-    `yours, bind it here with 'cleo session resume ${conflictId}'.`;
+    ` Start your own session alongside it with '--agent <handle>'` +
+    (mine ? `, or, if it is yours, bind it here with 'cleo session resume ${conflictId}'.` : '.');
   // T12308: sessions leak active — an agent that crashes never ends its own.
   // Past one, name the count and `session gc` instead of a per-session drain.
   const bulk =
@@ -637,8 +627,9 @@ function sessionStartConflictError(
     `An active session already exists (${conflictId}).${own}${bulk}`,
     {
       fix:
-        `Run 'cleo session start --agent <handle> …' to start your own session, or ` +
-        `'cleo session resume ${conflictId}' if it is yours. Do not end another agent's session.` +
+        `To work in a session of your own, ${await startOwnSession()} ` +
+        (mine ? `Or run 'cleo session resume ${conflictId}' if it is yours. ` : '') +
+        `Do not end another agent's session.` +
         (activeCount > 1 ? ` Stale backlog: 'cleo session gc --max-age 1'.` : ''),
       details: { activeSessionId: conflictId, ...counts },
     },
@@ -706,178 +697,212 @@ export async function sessionStart(
       }
     }
 
-    // Start guard (T9975 · T12530).
-    // - With `--agent <handle>` the conflict is scoped per handle, so N
-    //   concurrent worktree agents can each hold their own session.
-    // - Without a handle it is scoped per TERMINAL (T12530): only a session the
-    //   caller already owns (same terminal key, env or connection identity), or
-    //   one nobody provably owns, blocks. A session another terminal started is
-    //   that terminal's, so a second terminal starts its own without `--agent`.
-    // T14453: every read below is narrowed in SQL — a whole-table load per
-    // step exhausted a 1.5 GB heap on a store with thousands of sessions.
-    const allActive = (await accessor.loadSessions({ status: 'active' })).filter(
-      (s: Session) => s.status === 'active',
-    );
-    let conflict = params.agentHandle
-      ? { held: null, blocking: allActive.filter((s) => s.agentHandle === params.agentHandle) }
-      : await findSessionStartConflicts(allActive, projectRoot);
-    // T14996: a session CLEO started implicitly that this caller's terminal
-    // owns, and that no other live process runs, is replaced by the explicit
-    // start; the tasks it held move to the new session below, audited. A live
-    // implicit session of another process (a shared handle alone) still conflicts.
-    let supersededClaims: string[] = [];
-    let supersededFrom: string | null = null;
-    const [implicit] = conflict.blocking;
-    if (implicit && conflict.blocking.length === 1 && conflict.held?.session.id === implicit.id) {
-      const recovery = await import('../sessions/orphan-recovery.js');
-      if (await recovery.isSupersedableImplicit(projectRoot, implicit)) {
-        supersededClaims = await recovery.supersedeImplicitSession(projectRoot, implicit.id);
-        supersededFrom = implicit.id;
-        conflict = { held: null, blocking: [] };
-      }
-    }
-    if (conflict.blocking.length > 0) {
-      return sessionStartConflictError(
-        conflict.held,
-        conflict.blocking,
-        allActive.length,
-        params.agentHandle,
+    // T15876: one immediate transaction from the conflict check to the binding, so of two
+    // concurrent starts one wins, and a refused start leaves nothing behind.
+    const opened = await accessor.transaction(async () => {
+      // Start guard (T9975 · T12530).
+      // - With `--agent <handle>` the conflict is scoped per handle, so N
+      //   concurrent worktree agents can each hold their own session.
+      // - Without a handle it is scoped per TERMINAL (T12530): only a session the
+      //   caller already owns (same terminal key, env or connection identity), or
+      //   one nobody provably owns, blocks. A session another terminal started is
+      //   that terminal's, so a second terminal starts its own without `--agent`.
+      // T14453: every read below is narrowed in SQL — a whole-table load per
+      // step exhausted a 1.5 GB heap on a store with thousands of sessions.
+      const allActive = (await accessor.loadSessions({ status: 'active' })).filter(
+        (s: Session) => s.status === 'active',
       );
-    }
+      let conflict = params.agentHandle
+        ? { held: null, blocking: allActive.filter((s) => s.agentHandle === params.agentHandle) }
+        : await findSessionStartConflicts(allActive, projectRoot);
+      // T14996: a session CLEO started implicitly that this caller's terminal
+      // owns, and that no other live process runs, is replaced by the explicit
+      // start; the tasks it held move to the new session below, audited. A live
+      // implicit session of another process (a shared handle alone) still conflicts.
+      let supersededClaims: string[] = [];
+      let supersededFrom: string | null = null;
+      const [implicit] = conflict.blocking;
+      if (implicit && conflict.blocking.length === 1 && conflict.held?.session.id === implicit.id) {
+        const recovery = await import('../sessions/orphan-recovery.js');
+        if (await recovery.isSupersedableImplicit(projectRoot, implicit)) {
+          supersededClaims = await recovery.supersedeImplicitSession(projectRoot, implicit.id);
+          supersededFrom = implicit.id;
+          conflict = { held: null, blocking: [] };
+        }
+      }
+      if (conflict.blocking.length > 0) {
+        return {
+          refused: await sessionStartConflictError(
+            conflict.held,
+            conflict.blocking,
+            allActive.length,
+            params.agentHandle,
+            projectRoot,
+          ),
+        };
+      }
 
-    const now = new Date().toISOString();
-    const sessionId = generateSessionId();
-    // T15649: an Agent-tool worker inherits its lead's harness session id. A session that
-    // already owns that harness session is this one's parent, so this one is never the lead.
-    // A failed lookup records the session as its own parent: unknown, so never the lead.
-    const { parentSessionId: harnessParent, owner } = await resolveHarnessParent(
-      sessionId,
-      projectRoot,
-    );
-    if (owner === 'unknown' || owner?.adopted) {
-      const why =
-        owner === 'unknown'
-          ? 'CLEO could not read which session owns this harness'
-          : `this harness also runs session ${owner.session.id}`;
-      const fix = leadSessionFix({
-        other: owner === 'unknown' ? null : owner.session,
-        restart: true,
-      });
-      pushWarning({
-        // @sync-invariant none:local-only The session starts; only its claim to the machine-local seat is in doubt.
-        code: 'W_LEAD_SEAT_UNVERIFIED',
-        message: `Session ${sessionId} started, but it cannot take the lead seat: ${why}. ${fix}`,
-      });
-    }
+      const now = new Date().toISOString();
+      const sessionId = generateSessionId();
+      // T15649: an Agent-tool worker inherits its lead's harness session id. A session that
+      // already owns that harness session is this one's parent, so this one is never the lead.
+      // A failed lookup records the session as its own parent: unknown, so never the lead.
+      const { parentSessionId: harnessParent, owner } = await resolveHarnessParent(
+        sessionId,
+        projectRoot,
+      );
+      let seatDoubt: string | null = null;
+      if (owner === 'unknown' || owner?.adopted) {
+        const why =
+          owner === 'unknown'
+            ? 'CLEO could not read which session owns this harness'
+            : `this harness also runs session ${owner.session.id}`;
+        const fix = leadSessionFix({
+          other: owner === 'unknown' ? null : owner.session,
+          restart: true,
+        });
+        seatDoubt = `Session ${sessionId} started, but it cannot take the lead seat: ${why}. ${fix}`;
+      }
 
-    // T4959: Chain linking — find most recent ended session for same scope
-    const previousSessionId = await findNewestEndedSession(
-      accessor,
-      { scopeType: scope.type },
-      (s: Session) =>
-        s.scope?.type === scope.type &&
-        (scope.type === 'global' || s.scope?.rootTaskId === scope.rootTaskId)
-          ? s.id
-          : null,
-    );
+      // T4959: Chain linking — find most recent ended session for same scope
+      const predecessor = await findNewestEndedSession(
+        accessor,
+        { scopeType: scope.type },
+        (s: Session) =>
+          s.scope?.type === scope.type &&
+          (scope.type === 'global' || s.scope?.rootTaskId === scope.rootTaskId)
+            ? s.id
+            : null,
+      );
 
-    // T14213: an explicit `--agent` names the session's agent; the
-    // environment's CLEO_AGENT_ID is only the fallback.
-    const agentIdentifier =
-      ((params as Record<string, unknown>).agentIdentifier as string | undefined) ??
-      params.agentHandle ??
-      process.env['CLEO_AGENT_ID'] ??
-      null;
+      // T14213: an explicit `--agent` names the session's agent; the
+      // environment's CLEO_AGENT_ID is only the fallback.
+      const agentIdentifier =
+        ((params as Record<string, unknown>).agentIdentifier as string | undefined) ??
+        params.agentHandle ??
+        process.env['CLEO_AGENT_ID'] ??
+        null;
 
-    // T14864: an omitted --name takes the agent handle (explicit values win), then the
-    // generated id.
-    const sessionName = params.name?.trim() ? params.name : (agentIdentifier ?? null);
-    const startNote = params.note?.trim() ? params.note.trim() : null;
+      // T14864: an omitted --name takes the agent handle (explicit values win), then the
+      // generated id.
+      const sessionName = params.name?.trim() ? params.name : (agentIdentifier ?? null);
+      const startNote = params.note?.trim() ? params.note.trim() : null;
 
-    const rootTaskId = scope.type !== 'global' ? scope.rootTaskId : undefined;
-    const startingTaskId = params.startTask ?? (params.autoStart && rootTaskId ? rootTaskId : null);
+      const rootTaskId = scope.type !== 'global' ? scope.rootTaskId : undefined;
+      const startingTaskId =
+        params.startTask ?? (params.autoStart && rootTaskId ? rootTaskId : null);
 
-    // T9975: Derive denormalised scope columns for fast index queries.
-    const scopeKind = scope.type;
-    const scopeId = scope.type !== 'global' ? (scope.rootTaskId ?? null) : null;
+      // T9975: Derive denormalised scope columns for fast index queries.
+      const scopeKind = scope.type;
+      const scopeId = scope.type !== 'global' ? (scope.rootTaskId ?? null) : null;
 
-    const newSession: Session = {
-      id: sessionId,
-      status: 'active',
-      name: sessionName ?? `session-${sessionId}`,
-      ...(startNote ? { notes: [startNote] } : {}),
-      scope:
-        scope.type === 'global'
-          ? { type: 'global' }
-          : { type: scope.type, rootTaskId: scope.rootTaskId!, includeDescendants: true },
-      taskWork: {
-        taskId: startingTaskId,
-        setAt: now,
-      },
-      startedAt: now,
-      lastActivity: now,
-      resumeCount: 0,
-      ...(params.grade ? { gradeMode: true } : {}),
-      ...(params.agentHandle ? { agentHandle: params.agentHandle } : {}),
-      ...(harnessParent ? { parentSessionId: harnessParent } : {}),
-      scopeKind,
-      scopeId,
-      stats: {
-        tasksCompleted: 0,
-        tasksCreated: 0,
-        tasksUpdated: 0,
-        focusChanges: 0,
-        totalActiveMinutes: 0,
-        suspendCount: 0,
-      },
-    };
+      const newSession: Session = {
+        id: sessionId,
+        status: 'active',
+        name: sessionName ?? `session-${sessionId}`,
+        ...(startNote ? { notes: [startNote] } : {}),
+        scope:
+          scope.type === 'global'
+            ? { type: 'global' }
+            : { type: scope.type, rootTaskId: scope.rootTaskId!, includeDescendants: true },
+        taskWork: {
+          taskId: startingTaskId,
+          setAt: now,
+        },
+        startedAt: now,
+        lastActivity: now,
+        resumeCount: 0,
+        ...(params.grade ? { gradeMode: true } : {}),
+        ...(params.agentHandle ? { agentHandle: params.agentHandle } : {}),
+        ...(harnessParent ? { parentSessionId: harnessParent } : {}),
+        scopeKind,
+        scopeId,
+        stats: {
+          tasksCompleted: 0,
+          tasksCreated: 0,
+          tasksUpdated: 0,
+          focusChanges: 0,
+          totalActiveMinutes: 0,
+          suspendCount: 0,
+        },
+      };
 
-    // T11345 — initialise a FRESH per-session focus_state keyed to THIS
-    // session id. We do NOT inherit the global blob: doing so would import a
-    // concurrent agent's currentTask into the new session (the bleed this
-    // Epic eliminates). `primarySession` records ownership for diagnostics.
-    const sessionFocus: TaskWorkState = {
-      currentTask: null,
-      currentPhase: null,
-      blockedUntil: null,
-      sessionNote: startNote,
-      sessionNotes: startNote ? [{ timestamp: now, note: startNote }] : [],
-      nextAction: null,
-      primarySession: sessionId,
-    };
+      // T11345 — initialise a FRESH per-session focus_state keyed to THIS
+      // session id. We do NOT inherit the global blob: doing so would import a
+      // concurrent agent's currentTask into the new session (the bleed this
+      // Epic eliminates). `primarySession` records ownership for diagnostics.
+      const sessionFocus: TaskWorkState = {
+        currentTask: null,
+        currentPhase: null,
+        blockedUntil: null,
+        sessionNote: startNote,
+        sessionNotes: startNote ? [{ timestamp: now, note: startNote }] : [],
+        nextAction: null,
+        primarySession: sessionId,
+      };
 
-    if (params.startTask) {
-      sessionFocus.currentTask = params.startTask;
-    } else if (params.autoStart && rootTaskId) {
-      sessionFocus.currentTask = rootTaskId;
-    }
+      if (params.startTask) {
+        sessionFocus.currentTask = params.startTask;
+      } else if (params.autoStart && rootTaskId) {
+        sessionFocus.currentTask = rootTaskId;
+      }
 
-    await writeFocusState(accessor, sessionId, sessionFocus);
+      await writeFocusState(accessor, sessionId, sessionFocus);
 
-    // Update file meta
-    const currentMeta = (await accessor.getMetaValue<Record<string, unknown>>('file_meta')) ?? {};
-    currentMeta.lastSessionId = sessionId;
-    currentMeta.generation = ((currentMeta.generation as number) || 0) + 1;
-    await accessor.setMetaValue('file_meta', currentMeta);
+      // Update file meta
+      const currentMeta = (await accessor.getMetaValue<Record<string, unknown>>('file_meta')) ?? {};
+      currentMeta.lastSessionId = sessionId;
+      currentMeta.generation = ((currentMeta.generation as number) || 0) + 1;
+      await accessor.setMetaValue('file_meta', currentMeta);
 
-    // T4959: Set chain fields on new session
-    if (previousSessionId) {
-      newSession.previousSessionId = previousSessionId;
-    }
-    if (agentIdentifier) {
-      newSession.agentIdentifier = agentIdentifier;
-    }
+      if (agentIdentifier) {
+        newSession.agentIdentifier = agentIdentifier;
+      }
 
-    // Insert new session FIRST — FK constraints require the target row to exist
-    // before predecessor.nextSessionId can reference it.
-    await accessor.upsertSingleSession(newSession);
+      // Insert new session FIRST — FK constraints require the target row to exist
+      // before predecessor.nextSessionId can reference it.
+      await accessor.upsertSingleSession(newSession);
+      const previousSessionId =
+        predecessor && (await linkSessionSuccessor(predecessor, sessionId, projectRoot))
+          ? predecessor
+          : null;
+      if (previousSessionId) newSession.previousSessionId = previousSessionId;
 
-    // T12499: bind this terminal / harness to the new session so its later
-    // short-lived `cleo` calls resolve it before any newest-active fallback.
-    // Runs before grade mode below exports CLEO_SESSION_ID into this process.
-    // T14869: report what binds the caller; an env export is needed only
-    // when nothing does.
-    const boundTo = await bindCallingTerminalKinds(sessionId, projectRoot);
+      // T12499: bind this terminal / harness to the new session so its later
+      // short-lived `cleo` calls resolve it.
+      // Runs before grade mode below exports CLEO_SESSION_ID into this process.
+      // T14869: report what binds the caller; an env export is needed only
+      // when nothing does.
+      // T15876: refuses, rolling the start back, when the caller's agent key names another live session.
+      const boundTo = await bindStartedSession(sessionId, projectRoot, agentIdentifier);
+      // Said only now: a refused start has not started.
+      if (seatDoubt)
+        pushWarning({
+          // @sync-invariant none:local-only The session starts; only its claim to the machine-local seat is in doubt.
+          code: 'W_LEAD_SEAT_UNVERIFIED',
+          message: seatDoubt,
+        });
+      return {
+        newSession,
+        agentIdentifier,
+        predecessor,
+        previousSessionId,
+        boundTo,
+        supersededFrom,
+        supersededClaims,
+      };
+    });
+    if (opened.refused) return opened.refused;
+    const {
+      newSession,
+      agentIdentifier,
+      predecessor,
+      previousSessionId,
+      boundTo,
+      supersededFrom,
+      supersededClaims,
+    } = opened;
+    const sessionId = newSession.id;
     if (supersededFrom && supersededClaims.length > 0) {
       const { reclaimTasks } = await import('../sessions/orphan-recovery.js');
       await reclaimTasks(
@@ -886,16 +911,6 @@ export async function sessionStart(
         { sessionId, agentId: agentIdentifier },
         supersededFrom,
       );
-    }
-
-    // Now update predecessor's nextSessionId
-    if (previousSessionId) {
-      const sessions = await accessor.loadSessions({ id: previousSessionId });
-      const pred = sessions.find((s: Session) => s.id === previousSessionId);
-      if (pred) {
-        pred.nextSessionId = sessionId;
-        await accessor.upsertSingleSession(pred);
-      }
     }
 
     // Enable grade mode
@@ -914,7 +929,10 @@ export async function sessionStart(
     const deliveryPromise = refreshGlobalInstructionDelivery();
     if (params.briefing) {
       try {
-        briefing = await computeBriefing(projectRoot, { scope: scopeInput });
+        briefing = await computeBriefing(projectRoot, {
+          scope: scopeInput,
+          activeSessionId: sessionId,
+        });
       } catch (error) {
         // The session has started, so the missing briefing is named, not thrown.
         pushWarning({
@@ -930,21 +948,23 @@ export async function sessionStart(
     const { trackedCleoRuntimeWarning } = await import('../doctor/cleo-runtime-tracking.js');
     const storeSafetyWarning = trackedCleoRuntimeWarning(projectRoot);
 
-    // Load predecessor debrief/handoff and mark consumed
+    // The latest debrief is available on request. Only the linked successor consumes it.
     let previousHandoff: HandoffData | null = null;
-    if (previousSessionId && params.briefing) {
+    if (predecessor && params.briefing) {
       try {
-        const sessions2 = await accessor.loadSessions({ id: previousSessionId });
-        const pred = sessions2.find((s: Session) => s.id === previousSessionId);
+        const sessions2 = await accessor.loadSessions({ id: predecessor });
+        const pred = sessions2.find((s: Session) => s.id === predecessor);
         if (pred) {
           if (pred.debriefJson) {
             previousDebrief = parseHistoricalDebrief(pred.debriefJson as string);
           } else if (pred.handoffJson) {
             previousHandoff = historicalAction(JSON.parse(pred.handoffJson));
           }
-          pred.handoffConsumedAt = new Date().toISOString();
-          pred.handoffConsumedBy = sessionId;
-          await accessor.upsertSingleSession(pred);
+          if (previousSessionId) {
+            pred.handoffConsumedAt = new Date().toISOString();
+            pred.handoffConsumedBy = sessionId;
+            await accessor.upsertSingleSession(pred);
+          }
         }
       } catch {
         // Best-effort
@@ -960,6 +980,12 @@ export async function sessionStart(
       ...(storeSafetyWarning ? { storeSafetyWarnings: [storeSafetyWarning] } : {}),
       boundTo,
       ...(boundTo.length === 0 ? { exportCommand: `export CLEO_SESSION_ID=${sessionId}` } : {}),
+      // T15876: the conversation stayed with its holder; only this name reaches the new session.
+      ...(boundTo.includes('agent') && agentIdentifier && !process.env['CLEO_AGENT_ID']
+        ? {
+            exportCommand: `export CLEO_AGENT_ID=${(await import('../lib/shell-quote.js')).shellQuote(agentIdentifier)}`,
+          }
+        : {}),
       ...(params.briefing ? {} : { _next: { briefing: 'cleo briefing' } }),
     };
 
@@ -977,6 +1003,8 @@ export async function sessionStart(
 
     return engineSuccess(enrichedSession as Session & SessionStartWarnings & SessionStartBinding);
   } catch (err) {
+    if (err instanceof CleoError && err.codeName === 'E_SESSION_CONFLICT')
+      return cleoErrorToEngineResult(err);
     // T13167: a write the store refused (legacy migration deferred or aborted)
     // keeps its typed code and remedy.
     return (
@@ -1042,10 +1070,13 @@ export async function sessionEnd(
           { fix: "Use 'cleo session list --all' to see available sessions." },
         );
       }
+      await checkSessionSelection(activeSession, projectRoot, 'end');
     } else {
       // T12500 — the caller's BOUND session only. The newest active row is
       // another agent's session whenever this terminal never bound one.
-      const bound = await resolveBoundSession(projectRoot);
+      const bound = await resolveBoundSession(projectRoot, undefined, {
+        writeOperation: 'end the session',
+      });
       if (bound?.adopted) {
         // An agent working in a session a human started in its tab may not
         // end it (and strip every other adopter's binding) implicitly.
@@ -1060,7 +1091,7 @@ export async function sessionEnd(
         const ambiguous = resolveTerminalKeys().find((k) => k.kind === 'ambiguous');
         if (ambiguous) await refuseAmbiguousHarness(ambiguous, projectRoot);
         return engineError('E_SESSION_UNBOUND', sessionUnboundMessage('end the session'), {
-          fix: SESSION_UNBOUND_FIX,
+          fix: sessionUnboundFix(),
           alternatives: [...SESSION_UNBOUND_ALTERNATIVES],
         });
       }
@@ -1489,6 +1520,7 @@ export async function sessionResume(
       return engineError('E_NOT_FOUND', `Session '${sessionId}' not found`);
     }
 
+    await checkSessionSelection(session, projectRoot, 'resume');
     const { resumeAsHolder } = await import('../sessions/role-guard.js');
     if (session.status === 'active') {
       // T12500: resuming an already-active session is how a new terminal
@@ -1803,7 +1835,7 @@ export async function sessionRecordDecision(
       const bound = await resolveBoundSession(projectRoot);
       if (!bound && (await hasActiveSession(projectRoot))) {
         return engineError('E_SESSION_UNBOUND', sessionUnboundMessage('record the decision'), {
-          fix: SESSION_UNBOUND_FIX,
+          fix: sessionUnboundFix(),
           alternatives: [...SESSION_UNBOUND_ALTERNATIVES],
         });
       }
@@ -2126,13 +2158,12 @@ export async function sessionBriefing(
     const resolvedSessionId =
       options?.sessionId ?? (await resolveFocusSessionId(projectRoot)) ?? undefined;
 
-    const [briefing, instructionDelivery, unbound] = await Promise.all([
+    const [briefing, instructionDelivery] = await Promise.all([
       computeBriefing(projectRoot, {
         ...options,
         ...(resolvedSessionId ? { activeSessionId: resolvedSessionId } : {}),
       }),
       refreshGlobalInstructionDelivery(),
-      isCallerUnbound(projectRoot, options?.sessionId),
     ]);
     // T12684: a stale focus pointer is a coded warning on the envelope too.
     if (briefing.staleFocus) {
@@ -2148,13 +2179,11 @@ export async function sessionBriefing(
     }
     // T14327: a bound session records the protocol version its briefing
     // delivered (best-effort; a failed write never fails the briefing).
-    if (resolvedSessionId && !unbound) await recordInjectionVersion(projectRoot, resolvedSessionId);
-    // T12500 — read-only: the briefing may describe the newest active session
-    // for an unbound caller, but says so.
+    if (resolvedSessionId) await recordInjectionVersion(projectRoot, resolvedSessionId);
     return engineSuccess({
       ...briefing,
       instructionDelivery,
-      ...(unbound ? { unbound: true as const } : {}),
+      ...(!resolvedSessionId ? { unbound: true as const } : {}),
     });
   } catch (err: unknown) {
     return toEngineError(err, 'E_INTERNAL', 'Failed to compute briefing');

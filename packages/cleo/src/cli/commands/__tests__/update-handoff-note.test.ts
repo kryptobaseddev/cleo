@@ -16,7 +16,10 @@ import { runCommand } from 'citty';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { readProjectResumeAnchors } from '../../../../../core/src/project-info.js';
 import { readResumeLead } from '../../../../../core/src/sessions/resume-board.js';
-import { readLeadHandoff } from '../../../../../core/src/sessions/resume-lead.js';
+import {
+  parseLeadCheckpointNote,
+  readLeadHandoff,
+} from '../../../../../core/src/sessions/resume-lead.js';
 import {
   createTestDb,
   seedTasks,
@@ -268,11 +271,14 @@ it('T15816 pages a 9 KB legacy direction on both boards and both resume surfaces
   });
 });
 
-async function viaMcp(mode: 'lead' | 'resume', mbx = false, prs = true) {
+async function mcp(tool: string, params: Record<string, unknown>) {
   const gateway = createGatewayHandler({ handlers: new Map([['session', new SessionHandler()]]) });
-  const reply = await callTool(gateway, 'cleo_session_board', { [mode]: true, mbx, prs });
+  const reply = await callTool(gateway, tool, params);
   return JSON.parse(reply.content[0]!.text).data;
 }
+
+const viaMcp = (mode: 'lead' | 'resume', mbx = false, prs = true) =>
+  mcp('cleo_session_board', { [mode]: true, mbx, prs });
 
 it('T15816 separates the action, ordered queue and constraints before validating and binding the note', async () => {
   const headSha = 'ab'.repeat(20);
@@ -431,8 +437,9 @@ it.each([
   }
   if (index === 135) {
     expect(checked).toMatchObject({ success: true, data: leadHandoff });
+    // An older hold stands on T002, so the action is never called checked (T15717 AC2).
     for (const result of [current, resumed])
-      expect(result).toMatchObject({ status: 'checked', savedNextAction: text });
+      expect(result).toMatchObject({ status: 'partial', savedNextAction: text });
     return;
   }
   const ambiguousDirection = {
@@ -515,6 +522,208 @@ it('refuses a handoff saved offline until its PR head is checked (T15814)', asyn
   expect(await view()).toMatchObject({ status: 'unconfirmed', savedNextAction: action });
 });
 
+const boardReads: [string, () => Promise<unknown>][] = [
+  ['board', lead],
+  ['board --prs', () => cli(sessionCommand, 'board', '--lead', '--no-mbx', '--prs')],
+  ['resume', () => cli(resumeCommand, '--no-mbx')],
+  ['resume --no-prs', view],
+  ['MCP board', () => viaMcp('lead', false, false)],
+  ['MCP board prs', () => viaMcp('lead')],
+  ['MCP resume', () => viaMcp('resume')],
+  ['MCP resume no prs', () => viaMcp('resume', false, false)],
+];
+const full = ['--board', '--no-mbx', '--no-prs', '--no-git-page'];
+const noteReads: [string, () => Promise<unknown>][] = [
+  ['briefing', () => cli(briefingCommand)],
+  ['briefing --full', () => cli(briefingCommand, '--full')],
+  ['resume --board', resume],
+  ['resume --compact', () => cli(resumeCommand, ...full, '--compact')],
+  ['MCP briefing', () => mcp('cleo_session_briefing_show', {})],
+  ['MCP full board', () => mcp('cleo_session_board', { mbx: false, prs: false })],
+];
+type Board = Partial<{
+  handoff: { success: boolean; error?: { message: string; fix?: string } };
+  statusReason: string;
+  handoffState: string;
+  status: string;
+  recheckCursor: string | null;
+  cursor: string | null;
+  holds: { text: string }[] | { notes: { text: string }[] };
+}>;
+type NoteReply = Partial<Record<'resume' | 'summary', BoardReply['summary']>>;
+const noteOf = (reply: unknown) => {
+  const { resume: brief, summary } = reply as NoteReply;
+  return (brief ?? summary)?.projectAnchors.continuation?.latestNote;
+};
+
+type OldHandoff = {
+  name: string;
+  text: string;
+  /** GitHub at the read. #317 is the bound PR, every other PR in the text has merged. */
+  own?: 'OPEN' | 'MERGED' | 'CLOSED' | 'moved' | 'unreadable';
+  kind?: 'task';
+  queueNote?: true;
+  digest?: false;
+  /** What a live read names. */
+  says?: string;
+};
+const merge = (target: string) => `Merge ${target} after its review.`;
+const openText = 'PR #317 is open; the rest of this older handoff is not checked.';
+
+it.each<OldHandoff>([
+  { name: 'its open PR', text: merge('PR #317'), says: openText },
+  { name: 'its merged PR', text: merge('PR #317'), own: 'MERGED', says: 'matches #317' },
+  { name: 'its closed PR', text: merge('PR #317'), own: 'CLOSED', says: 'matches #317' },
+  { name: 'its moved PR', text: merge('PR #317'), own: 'moved', says: 'PR head moved.' },
+  { name: 'a PR GitHub cannot show', text: merge('PR #317'), own: 'unreadable' },
+  { name: 'no PR', text: 'Continue the review', says: openText },
+  { name: 'another merged PR', text: merge('PR #301'), says: 'matches #301' },
+  { name: 'two merged PRs', text: merge('PR #301, then PR #302'), says: 'matches #301, #302' },
+  { name: 'its open PR, a merged one and a done task', text: merge('PR #317 and #301 for T004') },
+  { name: 'PRs without a sign', text: merge('PRs 301 and 302') },
+  { name: 'a repository', text: merge('owner/repo#301') },
+  { name: 'a URL', text: merge('https://github.com/owner/repo/pull/301') },
+  { name: 'a quoted PR', text: 'The owner said "merge 301 first". Continue.' },
+  { name: 'two merged PRs beside a queue note', text: merge('PR #301 and #302'), queueNote: true },
+  {
+    name: 'its merged PR beside a queue note',
+    text: merge('PR #317'),
+    own: 'MERGED',
+    queueNote: true,
+  },
+  { name: 'a merged PR for a task', text: merge('PR #301'), kind: 'task' },
+  {
+    name: 'no PR for a task',
+    text: 'Continue the audit',
+    kind: 'task',
+    says: 'older handoff is not',
+  },
+  { name: 'merged PRs, without a digest', text: merge('PR #301 and #302'), digest: false },
+])('T15980 never calls a .19 handoff naming $name current, on any surface', async ({
+  text,
+  own = 'OPEN',
+  kind,
+  queueNote,
+  digest = true,
+  says,
+}) => {
+  const headSha = 'a3'.repeat(20);
+  const heads = [
+    { number: 317, headRefOid: headSha },
+    { number: 318, headRefOid: 'b4'.repeat(20) },
+  ];
+  const github = (state: typeof own) => {
+    const gh = vi.mocked(mergeTrain.runMergeTrainGh);
+    if (state === 'unreadable') return gh.mockRejectedValue(new Error('offline'));
+    const closed = state === 'MERGED' || state === 'CLOSED';
+    const nodes = heads
+      .filter(({ number }) => !kind && !(closed && number === 317))
+      .map((row, i) => (i || state !== 'moved' ? row : { ...row, headRefOid: 'c5'.repeat(20) }));
+    const repository = {
+      id: 'repo',
+      p317: { number: 317, state: closed ? state : 'OPEN' },
+      p301: { number: 301, state: 'MERGED' },
+      p302: { number: 302, state: 'MERGED' },
+      pullRequests: { totalCount: nodes.length, pageInfo: { hasNextPage: false }, nodes },
+    };
+    return gh.mockResolvedValue(JSON.stringify({ data: { repository } }));
+  };
+  github('OPEN');
+  const openPRs = heads.map(({ number, headRefOid }) => ({ number, head: headRefOid }));
+  const queue = queueNote ? JSON.stringify({ openPRs }) : 'Queue progress';
+  await seedTasks(env.accessor, [
+    { id: 'T002', title: 'Queue root', notes: [queue] },
+    { id: 'T003', title: 'Audit', updatedAt: '2026-12-19T10:00:00.000Z' },
+    { id: 'T004', title: 'Finished', status: 'done' },
+  ]);
+  const target = kind ? ['--checkpoint-task', 'T003'] : ['--checkpoint-pr', '317'];
+  const first = kind ? 'Continue the audit' : action;
+  expect(await update(...target, '--note', first)).toMatchObject({ handoff: 'replaced' });
+  // The counter-check: a handoff saved by this version stays current.
+  for (const [name, read] of boardReads) {
+    const board = (await read()) as Board;
+    expect([name, board.handoff?.success ?? board.status === 'checked']).toEqual([name, true]);
+  }
+  for (const [name, read] of noteReads)
+    expect([name, noteOf(await read())?.handoffState]).toEqual([name, 'current']);
+
+  const task = await env.accessor.loadSingleTask('T001');
+  const saved = parseLeadCheckpointNote(task?.notes?.at(-1) ?? '')?.leadHandoff;
+  if (!saved) throw new Error('Missing fixture checkpoint');
+  const { savedNextAction: _action, blockers: _blockers, ...current } = saved;
+  const { savedPrQueue: _queue, ...identity } = { savedPrQueue: undefined, ...current };
+  const receipt = await link(headSha);
+  const manifest = readProjectResumeAnchors(env.tempDir, 'handoff-note-project').sha256;
+  const evidence =
+    'kind' in saved
+      ? ['task', saved.sourceTaskIds, saved.taskStatus, saved.taskUpdatedAt, null, null]
+      : [saved.sourceTaskIds, queue, receipt.id, headSha, receipt.ciState];
+  if (!('kind' in saved)) Object.assign(identity, { receiptId: receipt.id });
+  github(own);
+  const holds = ['STOP: no release', 'HOLD: no takeover'];
+  for (const blockers of [['Review pending'], holds]) {
+    const leadHandoff = { ...identity, blockers, savedNextAction: text };
+    const queueDigest = hash(
+      'sha256',
+      JSON.stringify([manifest, ...evidence, text, blockers]),
+      'hex',
+    );
+    // 2026.12.19 wrote these two fields and nothing else.
+    const note = JSON.stringify({ leadHandoff, ...(digest && { queueDigest }) });
+    await seedTasks(env.accessor, [
+      { id: 'T001', title: 'Continuation', notes: ['2026-12-19 15:56:00 UTC: ' + note] },
+    ]);
+    const held = blockers === holds;
+    for (const [name, read] of boardReads) {
+      const board = (await read()) as Board;
+      const accepted = board.handoff?.success === true || board.status === 'checked';
+      expect([name, accepted, board.handoffState]).not.toContain('current');
+      expect([name, accepted]).toEqual([name, false]);
+      const reason =
+        board.statusReason ?? `${board.handoff?.error?.message} ${board.handoff?.error?.fix}`;
+      if (held) {
+        const shown = Array.isArray(board.holds) ? board.holds : board.holds?.notes;
+        expect([name, shown?.map((hold) => hold.text).sort()]).toEqual([name, [...holds].sort()]);
+        continue;
+      }
+      if (digest) expect([name, board.recheckCursor ?? board.cursor ?? null]).toEqual([name, null]);
+      const live = /--prs|board prs|^(MCP )?resume$/.test(name);
+      if (live && says) expect([name, reason]).toEqual([name, expect.stringContaining(says)]);
+      if (live && says?.includes('older'))
+        expect(reason).toContain(
+          `reading the root notes: cleo update T001 ${target.join(' ')} --note "<action>"`,
+        );
+      // Without a live read, the reason is true and names the one command that checks it.
+      if (!live && /#317|^Continue/.test(text) && !text.includes('301'))
+        expect([name, reason]).toEqual([
+          name,
+          'Saved by an older version, PR heads not checked. ' +
+            'Run cleo session board --lead --prs to check the saved heads.',
+        ]);
+    }
+    for (const [name, read] of noteReads) {
+      const latestNote = noteOf(await read());
+      const state = held ? 'held' : digest ? undefined : 'drifted';
+      expect([name, latestNote?.handoffState]).toEqual([name, state]);
+      expect(latestNote?.text).toMatch(
+        held
+          ? /^Held by /
+          : digest
+            ? /^Saved by an older version, PR heads not checked: /
+            : /^Drifted, verify /,
+      );
+      expect(latestNote?.reportedBlockers).toEqual(blockers);
+      expect(latestNote?.lead).toEqual({
+        cli: `cleo session board --lead${digest ? ' --prs' : ''}`,
+        mcp: 'cleo_session_board',
+        params: { lead: true, ...(digest && { prs: true }) },
+      });
+      if (held)
+        expect(latestNote?.holds?.notes.map((hold) => hold.text).sort()).toEqual([...holds].sort());
+    }
+  }
+}, 60_000);
+
 it('keeps the handoff on every surface after plain notes', async () => {
   const before = (await lead()) as { handoff: unknown };
   for (const note of ['Waiting for the second reviewer', 'Rebased, tests rerun']) {
@@ -547,7 +756,7 @@ it.each([
   ['HOLD', 'HOLD: wait for legal, do not merge 317'],
   ['STOP', '**STOP** do not merge 317'],
 ])(
-  'a later %s outranks the saved action on every surface until it is replaced',
+  'a later %s outranks the saved action on every surface until the lead retires it',
   async (_, hold) => {
     await update('--note', hold);
     const plain = ['Rebased, tests rerun', ...Array.from({ length: 25 }, (_, i) => `Status ${i}`)];
@@ -571,13 +780,13 @@ it.each([
         expect(note?.text).not.toContain('Unverified');
       }
     }
-    // Only an explicit new handoff clears it.
+    // This caller is not a verified lead, so its new handoff retires nothing (T15717).
+    // task-note-holds.test.ts covers the lead's own save and the retire command.
     expect(await update('--checkpoint-pr', '317', '--note', action)).toMatchObject({
       handoff: 'replaced',
     });
     const board = await lead();
-    expect(board).toMatchObject({ handoffState: 'current', handoff: { success: true } });
-    expect(board).not.toHaveProperty('holds.total');
+    expect(board).toMatchObject({ handoffState: 'held', holds: { total: 1 } });
   },
   60_000,
 );
@@ -617,7 +826,12 @@ it('orders a STOP on another root by its position, not by the second it was writ
   const stop = (text: string) => cli(updateCommand, 'T002', '--note', text);
   await stop('STOP: old, already settled');
   await update('--checkpoint-pr', '317', '--note', action);
-  expect(await lead()).toMatchObject({ handoffState: 'current', handoff: { success: true } });
+  // The older one still stands beside the action, but does not refuse it (T15717).
+  expect(await lead()).toMatchObject({
+    handoffState: 'partial',
+    standingHolds: { total: 1, notes: [{ taskId: 'T002', beforeNote: 1 }] },
+    handoff: { success: true },
+  });
 
   await stop('STOP: do not merge');
   const holds = {

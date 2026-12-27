@@ -229,7 +229,8 @@ async function startupHook(provider = 'claude-code') {
 
 const lead = {
   savedNextAction: ACTION,
-  status: 'checked',
+  // The HOLD on T4010 is not retired, so the action is never called checked (T15717 AC2).
+  status: 'partial',
   holds: [{ taskId: 'T4010', text: HOLD }],
   blockers: BLOCKERS,
   checkpoint: { taskId: 'T4009', pr: { number: 334, head: HEAD, state: 'verified-open' } },
@@ -251,7 +252,8 @@ it('(a) leads with the compact view in a fresh shell when the seat is vacant, st
     if (state === 'live') vi.stubEnv('CLAUDE_CODE_SESSION_ID', 'lead-session');
     const view = await resume();
     expect(view, state).toMatchObject(lead);
-    expect(Object.keys(view)[0], state).toBe('savedNextAction');
+    // What qualifies the action comes before it (T15717).
+    expect(Object.keys(view).slice(0, 3), state).toEqual(['holdsCheck', 'status', 'holds']);
     expect(view, state).not.toHaveProperty('notice');
     expect(bytes(view), state).toBeLessThanOrEqual(4096);
   }
