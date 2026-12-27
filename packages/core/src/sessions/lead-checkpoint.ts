@@ -36,7 +36,13 @@ import { getDb } from '../store/sqlite.js';
 import { tryCompareAndSetMetaValue } from '../store/sqlite-data-accessor.js';
 import { tasks } from '../store/tasks-schema.js';
 import { isLeadQueue, newestLeadHandoff, parseLeadCheckpointNote } from './handoff-note.js';
-import { NO_CONVERSATION, type Notice, notSavedNotice, showNotice } from './lead-notice.js';
+import {
+  NO_CONVERSATION,
+  type Notice,
+  noticeKnown,
+  notSavedNotice,
+  showNotice,
+} from './lead-notice.js';
 import type { observeLeadSeat, WaitSeat } from './resume-lead.js';
 import { isValidSessionId } from './session-id.js';
 import { TERMINAL_KEY_SOURCES } from './terminal-identity.js';
@@ -1301,19 +1307,23 @@ async function bindingNotice(
   session: Session,
   refusal: SeatRefusal,
 ): Promise<Notice> {
-  const { why, verifiedLead, claim } = refusal;
-  const prior =
-    verifiedLead &&
-    !isChildSession(session) &&
-    !process.env.CLEO_AGENT_ID &&
-    !process.env.CLEO_SESSION_ID
-      ? await findHarnessOwner(root, session, verifiedLead)
-      : null;
+  const { why, claim } = refusal;
+  const free = !process.env.CLEO_AGENT_ID && !process.env.CLEO_SESSION_ID;
+  // A child is refused before AgentMBX is asked who leads this conversation.
+  let { verifiedLead } = refusal;
+  if (free && isChildSession(session)) {
+    const { observeLeadSeat } = await import('./resume-lead.js');
+    const project = readDeclaredProjectIdentity(root)?.projectId ?? null;
+    const { held, incumbent } = await observeLeadSeat(root, project);
+    if (held && 'head' in incumbent) verifiedLead = incumbent.head?.agent;
+  }
+  const prior = verifiedLead && free ? await findHarnessOwner(root, session, verifiedLead) : null;
   const owner = prior && !prior.adopted ? prior.session : null;
   const repair =
     owner &&
     isValidSessionId(owner.id) &&
-    (owner.agentHandle || owner.agentIdentifier) === verifiedLead &&
+    // As in the check itself, a session without a name leads its own conversation.
+    [undefined, null, '', verifiedLead].includes(owner.agentHandle || owner.agentIdentifier) &&
     !isChildSession(owner) &&
     !isImplicitSession(owner)
       ? `If you are the incumbent, run cleo session resume ${owner.id} then cleo session status.`
@@ -1507,13 +1517,15 @@ export async function refreshLeadCrashCheckpoint(
             : NO_CONVERSATION,
         );
     } else {
-      await showNotice(
-        projectRoot,
-        noticeCaller(projectRoot, session),
-        nowMs,
-        output,
-        await bindingNotice(projectRoot, session, seat),
-      );
+      const caller = noticeCaller(projectRoot, session);
+      if (!(await noticeKnown(projectRoot, caller, seat.why, nowMs)))
+        await showNotice(
+          projectRoot,
+          caller,
+          nowMs,
+          output,
+          await bindingNotice(projectRoot, session, seat),
+        );
     }
     return seat.reason;
   }

@@ -7,11 +7,11 @@
  * @task T13913
  */
 
-import { execFileSync } from 'node:child_process';
+import { execFileSync, spawn } from 'node:child_process';
 import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, onTestFinished, vi } from 'vitest';
 
 // session start refreshes GLOBAL provider instruction files; never touch the
 // developer's real files from a test.
@@ -294,7 +294,21 @@ describe('a turn end keeps the bound session (T13962)', () => {
     expect(await readLeadCrashCheckpoint(project)).toMatchObject({ sessionId: id });
   });
 
-  it('T15942 resumes a verified earlier lead without ending a misbound worker or taking its claim', async () => {
+  it.each([
+    'separate',
+    'child',
+  ])('T15942 resumes a verified earlier lead without ending a misbound %s worker or taking its claim', async (kind) => {
+    // A main checkout, whichever kind of checkout runs the suite, inside a live Claude Code.
+    vi.spyOn(process, 'cwd').mockReturnValue(project);
+    const { setCallerDirectory } = await import('@cleocode/core/sessions/terminal-identity.js');
+    setCallerDirectory(project);
+    onTestFinished(() => setCallerDirectory(null));
+    const harness = spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)'], {
+      argv0: 'claude',
+      stdio: 'ignore',
+    });
+    onTestFinished(() => void harness.kill());
+    vi.spyOn(process, 'ppid', 'get').mockReturnValue(harness.pid ?? 1);
     const { id } = await startBoundSession(lead);
     vi.stubEnv('CLEO_AGENTMBX_DISABLE', '0');
     const { bindTerminalToSession } = await import('@cleocode/core/store/session-store.js');
@@ -324,6 +338,7 @@ describe('a turn end keeps the bound session (T13962)', () => {
       agentHandle: 't15764-worker',
       agentIdentifier: 't15764-worker',
       name: 't15764-worker',
+      ...(kind === 'child' && { parentSessionId: id }),
       startedAt: new Date().toISOString(),
     });
     await bindTerminalToSession(worker, project);
@@ -337,6 +352,11 @@ describe('a turn end keeps the bound session (T13962)', () => {
     const fix = /cleo session resume (ses_[a-zA-Z0-9_]+)/.exec(output);
     expect(fix?.[1], output).toBe(id);
     if (!fix) throw new Error('missing switch');
+    if (kind === 'child') {
+      // AgentMBX is asked for the notice alone, so not again once it was shown.
+      expect(await command(worker, 'mutate')).not.toContain('W_LEAD_NOT_RECORDED');
+      expect(await readFile(join(project, 'probes'), 'utf8')).toBe('probe\n');
+    }
     const stdout = vi.spyOn(process.stdout, 'write').mockReturnValue(true);
     await runCommand(sessionCommand, { rawArgs: fix[0].split(' ').slice(2) });
     expect((await resolveBoundSession(project))?.session.id).toBe(id);

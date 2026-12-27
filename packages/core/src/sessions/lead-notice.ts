@@ -73,6 +73,14 @@ export async function showNotice(
   });
 }
 
+/** Whether {@link showNotice} would say nothing new, so a costly notice need not be built. */
+export async function noticeKnown(root: string, caller: string, state: string, now: number) {
+  const accessor = await getTaskAccessor(root);
+  const { data } = notices.safeParse(await accessor.getMetaValue<unknown>('lead_binding_warning'));
+  const last = data?.[caller];
+  return last?.state === state && (!last.text || now - last.issuedAt < NOTICE_WAIT_MS);
+}
+
 /** Forget the text of a notice the caller has seen, unless its state changed since. */
 async function markShown(root: string, caller: string, state: string): Promise<void> {
   await changeNotices(root, Date.now(), ({ [caller]: last, ...others }) =>
