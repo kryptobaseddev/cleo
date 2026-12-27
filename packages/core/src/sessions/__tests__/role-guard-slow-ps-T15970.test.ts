@@ -134,9 +134,30 @@ describe.skipIf(process.platform === 'win32')('a slow ps (T15970)', () => {
     });
   });
 
-  it('refuses nobody where no ps can run', async () => {
-    vi.stubEnv('PATH', join(root, 'none'));
+  it('asks once more when ps was killed', async () => {
+    const once = join(root, 'asked');
+    await fakePs(`[ -e ${once} ] || { : > ${once}; kill -9 $$; }\necho '1 ${START} claude'`);
     await heldBy(process.pid);
+    for (const write of await writes())
+      expect(write).toMatchObject({
+        status: 'rejected',
+        reason: { message: expect.stringContaining('holds agent:the-lead') },
+      });
+  });
+
+  it.each([
+    ['is missing', undefined],
+    ['is not permitted', 0o644],
+  ])('lets the holder and a worker named beside it write where ps %s', async (_how, mode) => {
+    const bin = join(root, 'bin');
+    await mkdir(bin);
+    if (mode) await writeFile(join(bin, 'ps'), '', { mode });
+    vi.stubEnv('PATH', bin);
+    await heldBy(process.ppid);
+    expect(await writes()).toMatchObject(allowed);
+    const { key, ...rest } = harness(process.ppid);
+    const agent = `#agent=the-lead|${provider.key}|agent:the-lead`;
+    await heldBy(process.ppid, { ...rest, key: key.replace(`|${provider.key}`, agent) });
     expect(await writes()).toMatchObject(allowed);
   });
 

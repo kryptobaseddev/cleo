@@ -599,9 +599,10 @@ const SLOW_ROW_TIMEOUT_MS = 5000;
 
 /**
  * {@link readProcessRow}, with `undefined` for a `ps` that ran and named no process, failed or
- * never answered in time. Whether the pid runs is then for {@link isPidAlive} to say.
+ * never answered in time. Whether the pid runs is then for {@link isPidAlive} to say. A `ps` that
+ * did not start or was killed gets one more try.
  */
-function queryProcessRow(pid: number): ProcessRow | null | undefined {
+function queryProcessRow(pid: number, retry = true): ProcessRow | null | undefined {
   if (process.platform === 'win32' || !Number.isInteger(pid) || pid <= 1) return null;
   try {
     const out = execFileSync(
@@ -629,7 +630,11 @@ function queryProcessRow(pid: number): ProcessRow | null | undefined {
   } catch (error) {
     const code = error instanceof Error && 'code' in error ? error.code : undefined;
     if (code === 'ENOENT' || code === 'EACCES' || code === 'EPERM') return null;
-    if (code !== 'ETIMEDOUT' || rowTimeoutMs >= SLOW_ROW_TIMEOUT_MS) return undefined;
+    if (code !== 'ETIMEDOUT') {
+      const exited = error instanceof Error && 'status' in error && error.status !== null;
+      return retry && !exited ? queryProcessRow(pid, false) : undefined;
+    }
+    if (rowTimeoutMs >= SLOW_ROW_TIMEOUT_MS) return undefined;
     rowTimeoutMs = SLOW_ROW_TIMEOUT_MS;
     return queryProcessRow(pid);
   }

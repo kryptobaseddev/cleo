@@ -142,12 +142,14 @@ async function conflicts(root: string, target?: string) {
   const unread = target && !harness ? unreadAncestor() : null;
   const isUnread = (key: string) => unread !== null && bindingProcess(key)?.pid === unread;
   // The pid of the unread process is known. If the session is bound to it in this conversation,
-  // this is the holder. It gets the key a working `ps` would give it.
+  // this is the holder. Where no `ps` can run, the conversation alone has to do: a second copy is
+  // not seen there. Either way the caller gets the key a working `ps` would give it.
+  const conversation = conversationKey(keys);
   const own = bound.find(
     (row) =>
       row.kind === 'harness' &&
-      isUnread(row.key) &&
-      conversationKey([row]) === conversationKey(keys),
+      conversationKey([row]) === conversation &&
+      (unread === null ? conversation !== undefined : isUnread(row.key)),
   );
   const caller =
     harness ??
