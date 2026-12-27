@@ -67,6 +67,7 @@ import {
   TERMINAL_KEY_SOURCES,
   type TerminalKey,
   type TerminalKeyKind,
+  unreadAncestor,
   worktreeKeyFor,
 } from '../sessions/terminal-identity.js';
 import { rowToSession } from './converters.js';
@@ -2449,6 +2450,27 @@ async function besideInProcess(root: string, keys: readonly TerminalKey[]): Prom
   return found;
 }
 
+/** How the caller continues a session by its id alone, which needs no process on record (T15970). */
+const continueById = (id: string): string =>
+  `To continue as ${id}, put '${forgetInheritedSession()}export CLEO_SESSION_ID=${id}' before every later cleo command`;
+
+/**
+ * Whether a resume would not hold for the caller's next command: `ps` does not show its harness, so
+ * none is recorded, and the dead process of its conversation stays the one on record (T15970).
+ */
+async function isResumeLost(id: string, root: string, keys: readonly TerminalKey[]) {
+  const provider = keys.find((k) => k.kind === 'provider');
+  if (!provider || keys.some((k) => k.kind === 'harness' || k.kind === 'agent')) return false;
+  if (resolveSessionIdFromEnv() === id) return false;
+  const stored = (await listSessionBindingKeys([id], root)).get(id) ?? [];
+  const recorded = stored.filter(
+    (k) => bindingProcess(k.key) && [undefined, provider.key].includes(conversationKey([k])),
+  );
+  const unread = unreadAncestor();
+  if (unread !== null) return !recorded.some((k) => bindingProcess(k.key)?.pid === unread);
+  return recorded.length > 0 && !recorded.some((k) => isBindingProcessLive(k.key));
+}
+
 /** The way back to {@link besideInProcess}: naming the session from its own process proves the caller. */
 const wayBackInProcess = (sessions: readonly Session[]): string =>
   sessions
@@ -2506,10 +2528,15 @@ async function refuseUnboundWrite(
   if (mine.length > 0) {
     const shown = mine.slice(-3).reverse();
     const named = (await Promise.all(shown.map(describe))).join('; ');
+    const way = async ({ id }: Session) =>
+      (await isResumeLost(id, root, keys))
+        ? `${continueById(id)}.`
+        : `To continue as ${id}, run '${forgetInheritedSession()}cleo session resume ${id}'.`;
+    const ways = (await Promise.all(shown.map(way))).join(' ');
     refuseUnbound(
       operation,
       `${reason} An earlier session can be continued here: ${named}.`,
-      `${shown.map((s) => `To continue as ${s.id}, run '${forgetInheritedSession()}cleo session resume ${s.id}'.`).join(' ')} ${separate}`,
+      `${ways} ${separate}`,
     );
   }
   const beside = await besideInProcess(root, keys);
@@ -2707,6 +2734,12 @@ export async function bindResumedSession(
       'resume',
       `Cannot resume session ${sessionId}: another conversation just resumed it.`,
       `Continue in that conversation. ${await closeCopy(sessionId, root)}To work separately, ${await startOwnSession()}`,
+    );
+  if (await isResumeLost(sessionId, root, keys))
+    refuseUnbound(
+      'resume',
+      `Cannot resume session ${sessionId}: ps does not show your own process, so it cannot be recorded and the next command would not find the session. Nothing was written.`,
+      `${continueById(sessionId)}, beginning with 'cleo session resume ${sessionId}'.`,
     );
   const db = await getDb(root);
   const t = sessionTerminalBindings;

@@ -30,10 +30,12 @@ import type { LeadCrashCheckpoint } from './lead-checkpoint.js';
 import { resolveSessionIdFromEnv } from './session-id.js';
 import {
   bindingProcess,
+  conversationKey,
   harnessAbove,
   isBindingProcessLive,
   movedOn,
   resolveTerminalKeys,
+  unreadAncestor,
 } from './terminal-identity.js';
 
 /** The key the same process and conversation has without its session's name or id. */
@@ -41,6 +43,9 @@ const withoutAgent = (key: string) =>
   /^harness:.*\|(agent|session):/.test(key)
     ? key.replace(/#agent=[^|]*/, '').replace(/\|(agent|session):.*$/, '')
     : key;
+
+/** Marks a conflict that rests on an incomplete read of the caller, not on a second copy. */
+const UNREAD_CALLER = 'unread pid ';
 
 /** The active lead checkpoint. Its schema stays off ordinary writes, as in the claim heartbeat. */
 async function leadSeat(root: string) {
@@ -168,12 +173,41 @@ async function conflicts(root: string, target?: string) {
     )
     .orderBy(sql`rowid`)
     .all();
+  const harness = keys.find((k) => k.kind === 'harness');
+  // T15970: a slow `ps` hides the caller's harness, and both copies share the provider key.
+  const unreadPid = target && !harness ? unreadAncestor() : null;
+  const isUnread = (key: string) => unreadPid !== null && bindingProcess(key)?.pid === unreadPid;
   // A detached script of the recorded conversation is its holder's, whatever name it exports: no copy.
-  const script = target !== undefined && (await isDetachedScript(target, root, keys));
+  const script =
+    target !== undefined && unreadPid === null && (await isDetachedScript(target, root, keys));
+  // The pid of the unread process is known. If the session is bound to it in this conversation,
+  // this is the holder. Where no `ps` can run, the conversation alone has to do: a second copy is
+  // not seen there. Either way the caller gets the key a working `ps` would give it.
+  const conversation = conversationKey(keys);
+  const same = harness
+    ? []
+    : bound.filter(
+        (row) => row.kind === 'harness' && conversation && conversationKey([row]) === conversation,
+      );
+  const own =
+    same.find((row) => isUnread(row.key)) ??
+    (unreadPid === null && same.length > 0 && harnessAbove() === 'no-ps' ? same[0] : undefined);
   const caller = script
     ? undefined
-    : (keys.find((k) => k.kind === 'harness') ??
+    : (harness ??
+      (own && { ...own, key: withoutAgent(own.key) }) ??
       keys.find((k) => k.kind === 'agent' || k.kind === 'provider'));
+  if (unreadPid !== null && !isUnread(caller?.key ?? '')) {
+    const live = bound.find(({ key, kind }) => kind === 'harness' && isBindingProcessLive(key));
+    if (live)
+      duplicates.push({
+        role: [...roles.get(live.id)!][0]!,
+        holder: live.id,
+        duplicate: live.id,
+        holderBinding: `pid ${bindingProcess(live.key)?.pid}`,
+        duplicateBinding: UNREAD_CALLER + unreadPid,
+      });
+  }
   // A session started by name or resumed by id beside another is bound under that name or id. A
   // caller that names it by CLEO_SESSION_ID alone has the bare key of the same process: one copy, not two (T15876).
   // Never the reverse: a caller with a name of its own is not the unnamed holder. Nor when another
@@ -357,7 +391,19 @@ export async function assertSessionHolder(
     (row) => row.duplicate === id && (!releasingSelf || row.holder === id),
   );
   if (!conflict) return;
-  const { role, holder, holderBinding } = conflict;
+  const { role, holder, holderBinding, duplicateBinding } = conflict;
+  if (duplicateBinding?.startsWith(UNREAD_CALLER)) {
+    // @sync-invariant none:local-only an unread caller cannot act under an identity another process holds
+    throw new CleoError(
+      ExitCode.SESSION_AMBIGUOUS,
+      `The check for a second copy of session ${id} is incomplete: ${holderBinding} holds it, and ps could not read your own process. Nothing was written.`,
+      {
+        details: { field: 'sessionId', ...conflict },
+        codeName: 'E_SESSION_DUPLICATE_HOLDER',
+        fix: 'Run the same command again when the machine is less busy. If ps still fails, inspect cleo session board --lead before any other step.',
+      },
+    );
+  }
   // T15876: a helper that inherited the holder's name ends only its own copy and takes a new one.
   const separate =
     !holderBinding && role === `agent:${process.env['CLEO_AGENT_ID']?.trim()}`
