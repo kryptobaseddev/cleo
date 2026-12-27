@@ -6047,6 +6047,53 @@ describe('sync enable push: the genesis checkpoint (T12343 S4-1b)', () => {
     });
   });
 
+  it('T15945 skips a disconnected host before sync but keeps ambiguous failures visible', async () => {
+    const { AUTO_SYNC_INTERVAL_MS, readAutoSyncState } = await import('../auto-sync.js');
+    const { getNexusCloudStatus, NexusCloudOfflineError } = await import(
+      '../nexus-cloud-status.js'
+    );
+    const { m } = await journalMachine();
+    process.env['CLEO_NEXUS_API_URL'] = API;
+    await on(m, () => enableSyncPush(vopts(m)));
+    const start = Date.now();
+    const run = (slot: number) => automatic(m, new Date(start + slot * AUTO_SYNC_INTERVAL_MS));
+    expect(await run(0)).toEqual({ outcome: 'synced', streams: ['project:synced'] });
+    const before = readAutoSyncState(m.home, STREAM);
+    expect(before.lastOkAt).toBeDefined();
+    const route = (code: string) => Object.assign(new Error('connect'), { code });
+    const network = (code: string) => new TypeError('fetch failed', { cause: route(code) });
+    const transport = vi.spyOn(fake, 'fetch').mockRejectedValue(network('ENETUNREACH'));
+    expect(await run(1)).toEqual({ outcome: 'skipped', streams: [] });
+    expect(transport).toHaveBeenCalled();
+    expect(readAutoSyncState(m.home, STREAM)).toEqual(before);
+    expect(readAutoSyncState(m.home)).toEqual({});
+    const status = await failure(on(m, () => getNexusCloudStatus(vopts(m))));
+    if (!(status instanceof NexusCloudOfflineError)) throw status;
+    expect(status.publicDetails.warnings.some((w) => w.code === 'W_AUTO_SYNC_FAILED')).toBe(false);
+
+    // Node may surface the first address's code even when another refused the connection.
+    const mixed = new AggregateError([route('ENETUNREACH'), route('ECONNREFUSED')]);
+    const cause = Object.assign(mixed, { code: 'ENETUNREACH' });
+    transport.mockRejectedValue(new TypeError('fetch failed', { cause }));
+    expect(await run(2)).toEqual({ outcome: 'failed', streams: [] });
+    expect(readAutoSyncState(m.home, STREAM).lastError?.code).toBe('E_NEXUS_UNREACHABLE');
+
+    // A final unreachable retry cannot disprove an earlier timeout or server response.
+    transport.mockRejectedValue(network('ENETUNREACH'));
+    transport.mockRejectedValueOnce(network('ETIMEDOUT'));
+    expect((await run(3)).outcome).toBe('failed');
+    transport.mockResolvedValueOnce(json(503, { success: false }));
+    expect((await run(4)).outcome).toBe('failed');
+    transport.mockRejectedValue(network('CERT_HAS_EXPIRED'));
+    expect((await run(5)).outcome).toBe('failed');
+    const failed = readAutoSyncState(m.home, STREAM);
+    expect(failed.lastError?.code).toBe('E_NEXUS_UNREACHABLE');
+    expect(failed.lastOkAt).toBe(before.lastOkAt);
+    transport.mockRejectedValue(network('ENETDOWN'));
+    expect((await run(6)).outcome).toBe('skipped');
+    expect(readAutoSyncState(m.home, STREAM)).toEqual(failed);
+  });
+
   it('T15950 pushes both linked projects on one home within one interval despite repeated commands in A', async () => {
     const { m: a, dbPath: aDb } = await journalMachine();
     const { m: b, dbPath: bDb } = await journalMachine(a);

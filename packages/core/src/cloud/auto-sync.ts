@@ -43,6 +43,9 @@ export const AUTO_SYNC_TIMEOUT_MS = 120_000;
 /** Warning code `cleo cloud status` shows for a failed automatic sync. */
 export const W_AUTO_SYNC_FAILED = 'W_AUTO_SYNC_FAILED';
 
+/** A sync that only attempted reads and never had a network route to Nexus. */
+export const OFFLINE_BEFORE_SYNC = Symbol('offline-before-sync');
+
 /** Error codes that mean "nothing to sync here", not a failure. */
 const QUIET_SKIP_CODES = new Set([
   'E_SYNC_DISABLED',
@@ -432,6 +435,12 @@ export async function autoCloudSync(
         return outcome;
       } catch (err) {
         const code = errorCode(err);
+        if (
+          code === 'E_NEXUS_UNREACHABLE' &&
+          err instanceof Error &&
+          err.cause === OFFLINE_BEFORE_SYNC
+        )
+          return 'skipped';
         if (QUIET_SKIP_CODES.has(code)) return 'skipped';
         // T15192: a manual `cloud sync` holds the machine's sync lock.
         if (code === 'E_NEXUS_VAULT_STORE_BUSY') return 'busy';
