@@ -636,6 +636,15 @@ interface HolderOrigin {
 let _origin: HolderOrigin | null | undefined;
 
 /**
+ * Names the host (on Linux its boot and pid namespace too) this process runs in: a pid
+ * recorded with the same key means the same thing here. `null` when it cannot be read.
+ */
+export function processHostKey(): string | null {
+  const origin = ownOrigin();
+  return origin && `${origin.boot}.${origin.namespace}`;
+}
+
+/**
  * This process's {@link HolderOrigin}, read once without spawning; `null` when
  * procfs does not describe this process.
  */

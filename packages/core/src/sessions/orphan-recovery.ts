@@ -39,6 +39,13 @@ import type {
 } from '@cleocode/contracts';
 import type { SQL } from 'drizzle-orm';
 import {
+  AGENT_LEASE_MAX_LIFETIME_MS,
+  agentLeaseFreesAtMs,
+  DEAD_PROCESS_GRACE_MS,
+  lockWorkerLeaseForClose,
+  readAgentLeasesForCleanup,
+} from '../resources/agent-lease.js';
+import {
   claimTerminalForSession,
   createSession,
   ensureAgentSession,
@@ -82,7 +89,7 @@ export const IMPLICIT_SESSION_ENV = 'CLEO_IMPLICIT_SESSION';
  * the session within this window. The same harness and worktree coming back
  * needs no wait: its presence is the restart.
  */
-export const ORPHAN_HARNESS_GRACE_MS = 5 * 60 * 1000;
+export const ORPHAN_HARNESS_GRACE_MS = DEAD_PROCESS_GRACE_MS;
 
 /** Most orphaned sessions {@link listOrphanSessions} returns. */
 const ORPHAN_LIST_LIMIT = 20;
@@ -311,6 +318,7 @@ interface CloseOutcome {
 /** An active session found orphaned. */
 interface OrphanCandidate {
   session: Session;
+  workerLease?: string;
   reason: OrphanCloseReason;
   keys: TerminalKey[];
 }
@@ -339,6 +347,22 @@ async function readBootMs(): Promise<number | null> {
   } catch {
     return null;
   }
+}
+
+// A worker can have a process binding, a lease, or both. A terminal never
+// overrides a live or ambiguous lease. Only one matching, aged proof permits a close.
+function workerLeases(projectRoot: string, now: number): Map<string, string | null> {
+  const held = new Map<string, string | null>();
+  for (const lease of readAgentLeasesForCleanup()) {
+    const id = lease.sessionId;
+    if (!id) continue;
+    const expiry = Math.min(lease.expiresAtMs, lease.takenAtMs + AGENT_LEASE_MAX_LIFETIME_MS);
+    if (expiry <= now) continue;
+    const dead =
+      !held.has(id) && lease.projectRoot === projectRoot && agentLeaseFreesAtMs(lease) <= now;
+    held.set(id, dead ? lease.id : null);
+  }
+  return held;
 }
 
 /**
@@ -384,6 +408,7 @@ async function findOrphanedSessions(
   const offlineMs = unownedThresholdMs(opts.offlineMinutes);
   const { candidates, waiting, kept, reserved } = found;
   let bootMs: number | null | undefined;
+  let workers: Map<string, string | null> | undefined;
   for (const session of active) {
     const verdict = byBinding.get(session.id);
     if (verdict === 'live-harness') continue;
@@ -399,8 +424,14 @@ async function findOrphanedSessions(
       continue;
     }
     const keys = keysBySession.get(session.id) ?? [];
-    // No live and no unknown binding: every process it recorded is dead.
-    const harnessGone = keys.some((k) => bindingProcess(k.key) !== null);
+    workers ??= workerLeases(projectRoot, now);
+    const workerLease = workers.get(session.id);
+    if (workerLease === null) {
+      reserved.push(session.id);
+      continue;
+    }
+    const harnessGone =
+      workerLease !== undefined || keys.some((k) => bindingProcess(k.key) !== null);
     const restarted = caller !== null && sameHarness(harnessSignature(keys), caller);
     if (harnessGone) {
       const seenMs = sessionLastSeenMs(session);
@@ -410,7 +441,7 @@ async function findOrphanedSessions(
         if (bootMs === undefined) bootMs = await readBootMs();
         free = bootMs !== null && seenMs < bootMs - BOOT_SLACK_MS;
       }
-      if (free) candidates.push({ session, reason: 'harness-gone', keys });
+      if (free) candidates.push({ session, reason: 'harness-gone', keys, workerLease });
       else waiting.push({ session, until: seenMs + ORPHAN_HARNESS_GRACE_MS });
     } else if (opts.explicit || (idleMs >= offlineMs && !liveClaims.has(session.id))) {
       // No binding records a process: silence is not proof of death. Report only.
@@ -490,12 +521,38 @@ async function leaseSnapshot(projectRoot: string, sessionId: string): Promise<st
  */
 async function stillOrphaned(
   projectRoot: string,
-  session: Session,
+  candidate: OrphanCandidate,
   leases: string,
   opts: OrphanProbeOptions,
 ): Promise<boolean> {
-  if (!(await unchangedSince(projectRoot, session, leases))) return false;
-  return isSessionProvenGone(session.id, projectRoot, opts.isHarnessLive);
+  if (!(await unchangedSince(projectRoot, candidate.session, leases))) return false;
+  if (candidate.workerLease) return stillDeadWorker(projectRoot, candidate, opts);
+  return isSessionProvenGone(candidate.session.id, projectRoot, opts.isHarnessLive);
+}
+
+// Recheck custody, bindings and the lease after slow reads and at the final write.
+async function stillDeadWorker(
+  projectRoot: string,
+  prior: OrphanCandidate,
+  opts: OrphanProbeOptions,
+): Promise<boolean> {
+  const id = prior.session.id;
+  const { candidates } = await findOrphanedSessions(
+    projectRoot,
+    { ...opts, onlySessionId: id },
+    null,
+  );
+  return candidates.some(
+    ({ session, workerLease, keys }) =>
+      session.id === id &&
+      workerLease === prior.workerLease &&
+      keys.length === prior.keys.length &&
+      keys.every((k) =>
+        prior.keys.some(
+          (old) => old.key === k.key && old.kind === k.kind && old.source === k.source,
+        ),
+      ),
+  );
 }
 
 /** Whether the store shows no change to a session or its leases since it was judged: its row now, or null. */
@@ -656,9 +713,9 @@ function parseOrphanHandoff(
 
 /**
  * Close every orphaned session (T14996). The handoff carrying the derived
- * continuation and the held task ids is written FIRST; only then is the
- * session marked ended (its claims are released by the store's end trigger,
- * exactly as a clean end), its terminal bindings dropped and its worktree
+ * continuation and the held task ids is saved in the same transaction that marks
+ * the session ended (its claims are released by the store's end trigger,
+ * exactly as a clean end). Then its terminal bindings are dropped and its worktree
  * locks given back (keeping those with unsaved work). When the handoff cannot
  * be written the session is left active with its claims and reported in
  * `failed`, so nothing it held disappears. One backup snapshot is requested
@@ -711,7 +768,8 @@ async function closeOrphans(
   const getWorktrees = () =>
     (sharedWorktrees ??= opts.checkouts ?? readWorktreesAsync(projectRoot, gitDeadline()));
   const closedAt = new Date(opts.now ?? Date.now()).toISOString();
-  for (const { session, reason, keys } of candidates) {
+  for (const candidate of candidates) {
+    const { session, reason, keys, workerLease } = candidate;
     if (isExpired()) {
       outcome.timedOut = true;
       break;
@@ -756,37 +814,41 @@ async function closeOrphans(
       break;
     }
     // Judged before the slow reads above: re-check right before the first write.
-    if (!(await stillOrphaned(projectRoot, session, leases, opts))) continue;
+    if (!(await stillOrphaned(projectRoot, candidate, leases, opts))) continue;
     if (isExpired()) {
       outcome.timedOut = true;
       break;
     }
-    if (handoffJson !== null) {
-      try {
-        await insertHandoffEntry(session.id, handoffJson, projectRoot);
-      } catch (err) {
-        handoffError = err instanceof Error ? err.message : String(err);
-      }
-    }
-    if (handoffError !== null) {
-      // An earlier pass may have written it and then failed to end the
-      // session: that handoff is the record, so the close resumes from it.
-      // It is the record only when it names every claim still held; otherwise
-      // the close fails and nothing is released.
-      const earlier = parseOrphanHandoff((await getSession(session.id, projectRoot))?.handoffJson);
-      if (!earlier || claims.some((id) => !earlier.marker.claims.includes(id))) {
-        outcome.failed.push({ sessionId: session.id, claims, message: handoffError });
-        continue;
-      }
-      marker = earlier.marker;
-      continuation = earlier.continuation;
-    }
+    const restarted = new Error('Spawned worker resumed during handoff');
+    let unlock: (() => void) | undefined;
     try {
       // T15912: checked and ended under one write lock, so a second closer can
-      // never rewrite the notes of a session already closed and adopted.
+      // never rewrite the notes of a session already closed and adopted. The write-once
+      // handoff is part of it: one left behind by a refused close would block the next (T15947).
       const ended = await withStoreLocked(projectRoot, async () => {
         const fresh = await unchangedSince(projectRoot, session, leases);
         if (!fresh) return false;
+        if (handoffJson !== null) {
+          try {
+            await insertHandoffEntry(session.id, handoffJson, projectRoot, 'locked');
+          } catch (err) {
+            handoffError = err instanceof Error ? err.message : String(err);
+          }
+        }
+        if (handoffError !== null) {
+          // An older CLEO may have written it and then failed to end the
+          // session: that handoff is the record, so the close resumes from it.
+          // It is the record only when it names every claim still held; otherwise
+          // the close fails and nothing is released.
+          const earlier = parseOrphanHandoff(fresh.handoffJson);
+          if (!earlier || claims.some((id) => !earlier.marker.claims.includes(id))) {
+            // @sync-invariant none:local-only a session whose handoff cannot be saved stays open with its claims
+            throw new Error(handoffError);
+          }
+          marker = earlier.marker;
+          continuation = earlier.continuation;
+        }
+        if (workerLease && !(await stillDeadWorker(projectRoot, candidate, opts))) throw restarted;
         await updateSession(
           session.id,
           {
@@ -799,17 +861,27 @@ async function closeOrphans(
           },
           projectRoot,
         );
+        if (workerLease) {
+          // Lease files can change independently of SQLite. Check again under
+          // their writer lock before committing the handoff and claim release.
+          unlock = lockWorkerLeaseForClose(workerLease);
+          if (workerLeases(projectRoot, opts.now ?? Date.now()).get(session.id) !== workerLease)
+            throw restarted;
+        }
         return true;
       });
       if (!ended) continue;
     } catch (err) {
-      // Still active with its claims; the next reconcile retries from the handoff.
+      if (err === restarted) continue;
+      // Still active with its claims; the next reconcile retries.
       outcome.failed.push({
         sessionId: session.id,
         claims,
         message: err instanceof Error ? err.message : String(err),
       });
       continue;
+    } finally {
+      unlock?.();
     }
     await soft(() => unbindSessionTerminals(session.id, projectRoot), 0);
     await releaseSessionWorktreeLocksAsync(projectRoot, session.id, {
