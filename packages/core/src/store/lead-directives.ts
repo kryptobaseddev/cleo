@@ -11,10 +11,11 @@
 
 import type { LeadDirective, ResumeDirectives } from '@cleocode/contracts';
 import { ExitCode } from '@cleocode/contracts/exit-codes.js';
-import { asc, eq } from 'drizzle-orm';
+import { and, asc, eq, inArray, like } from 'drizzle-orm';
 import { uuidv7 } from '../cloud/uuidv7.js';
 import { CleoError } from '../errors.js';
 import { isSessionHold } from '../sessions/handoff.js';
+import type { HoldRetirement, TaskHoldHistory } from '../sessions/task-holds.js';
 import { getDb } from './sqlite.js';
 import * as schema from './tasks-schema.js';
 
@@ -170,16 +171,179 @@ export function fitDirectives(
   };
 }
 
-/** The declared continuation task, else the first root, else null (project-wide). */
-async function defaultRoot(projectRoot: string): Promise<string | null> {
+/** Retirements of single task notes (T15688), by the note key each one names. The first one counts. */
+function noteRetirements(db: Reader): Map<string, HoldRetirement> {
+  const found = new Map<string, HoldRetirement>();
+  const rows = db
+    .select()
+    .from(schema.leadRecords)
+    .where(
+      and(eq(schema.leadRecords.kind, 'retire'), like(schema.leadRecords.supersedes, 'note:%')),
+    )
+    .orderBy(asc(schema.leadRecords.createdAt), asc(schema.leadRecords.id))
+    .all();
+  for (const row of rows) {
+    if (!row.supersedes || found.has(row.supersedes)) continue;
+    found.set(row.supersedes, {
+      at: row.createdAt,
+      reason: body(row).reason ?? 'reason not recorded',
+      agent: row.agent,
+      sessionId: row.sessionId,
+    });
+  }
+  return found;
+}
+
+/**
+ * {@link noteRetirements} of a project.
+ *
+ * @param projectRoot - Project root.
+ * @returns Each retirement by the note key it names.
+ */
+export async function readNoteRetirements(
+  projectRoot: string,
+): Promise<ReadonlyMap<string, HoldRetirement>> {
+  return noteRetirements(await getDb(projectRoot));
+}
+
+/** The notes of these tasks replayed. A list that is not one counts as unreadable. */
+async function noteHolds(
+  db: Reader,
+  taskIds: readonly string[],
+): Promise<Map<string, TaskHoldHistory>> {
+  const { replayTaskHolds } = await import('../sessions/task-holds.js');
+  const retirements = noteRetirements(db);
+  const rows = db
+    .select({ id: schema.tasks.id, notes: schema.tasks.notesJson })
+    .from(schema.tasks)
+    .where(inArray(schema.tasks.id, [...taskIds]))
+    .all();
+  return new Map(
+    rows.map(({ id, notes }) => {
+      let parsed: unknown;
+      try {
+        parsed = JSON.parse(notes ?? '[]');
+      } catch {
+        // Reported as unreadable by the replay.
+      }
+      return [id, replayTaskHolds(id, Array.isArray(parsed) ? parsed : [undefined], retirements)];
+    }),
+  );
+}
+
+/**
+ * Who wrote these task notes, as recorded in the audit row of the update that added each.
+ * A note written before authors were recorded, or by another command, has none.
+ *
+ * @param projectRoot - Project root.
+ * @param notes - The notes, by task and digest.
+ * @returns The authors found, by digest.
+ */
+export async function readNoteAuthors(
+  projectRoot: string,
+  notes: readonly { taskId: string; digest: string }[],
+): Promise<Map<string, Author>> {
+  const found = new Map<string, Author>();
+  if (!notes.length) return found;
+  const wanted = new Set(notes.map((note) => note.digest));
+  const rows = (await getDb(projectRoot))
+    .select({ details: schema.auditLog.detailsJson })
+    .from(schema.auditLog)
+    .where(
+      and(
+        inArray(schema.auditLog.taskId, [...new Set(notes.map((note) => note.taskId))]),
+        eq(schema.auditLog.action, 'task_updated'),
+        like(schema.auditLog.detailsJson, '%"noteAuthor"%'),
+      ),
+    )
+    .all();
+  for (const { details } of rows) {
+    let author: Partial<Author> & { digests?: unknown };
+    try {
+      author = JSON.parse(details ?? '{}').noteAuthor ?? {};
+    } catch {
+      continue;
+    }
+    const { digests, sessionId = null, agent = null } = author;
+    for (const digest of Array.isArray(digests) ? digests : [])
+      if (wanted.has(digest)) found.set(digest, { sessionId, agent });
+  }
+  return found;
+}
+
+/**
+ * Every directive, then every STOP and HOLD in task notes, each whole and with its state.
+ *
+ * @param projectRoot - Project root.
+ * @param taskId - Only this task. Default: every directive and the notes of the lead's roots.
+ * @returns The rows, and the tasks whose notes could not all be read.
+ * @task T15688
+ */
+export async function listStandingInstructions(
+  projectRoot: string,
+  taskId?: string,
+): Promise<{ directives: LeadDirective[]; unreadableTasks?: string[] }> {
+  const directives = await listLeadDirectives(projectRoot, taskId);
+  const ids = taskId === undefined ? await declaredRoots(projectRoot) : [taskId];
+  if (!ids.length) return { directives };
+  const histories = await noteHolds(await getDb(projectRoot), ids);
+  const holds = [...histories.values()].flatMap(({ standing, retired }) => [
+    ...standing.map((hold) => ({ ...hold, retirement: undefined })),
+    ...retired,
+  ]);
+  const authors = await readNoteAuthors(projectRoot, [
+    ...holds,
+    ...holds.flatMap(({ taskId, retirement }) =>
+      retirement?.digest ? [{ taskId, digest: retirement.digest }] : [],
+    ),
+  ]);
+  const { retiredBy } = await import('../sessions/task-holds.js');
+  const unreadableTasks = [...histories].flatMap(([id, row]) => (row.unreadable ? [id] : []));
+  return {
+    directives: [
+      ...directives,
+      ...holds
+        .sort((a, b) => a.taskId.localeCompare(b.taskId) || a.noteNumber - b.noteNumber)
+        .map(({ taskId, noteNumber, at, text, digest, retirement }): LeadDirective => {
+          const author = authors.get(digest);
+          return {
+            id: `${taskId}#${noteNumber}`,
+            taskId,
+            text,
+            state: retirement ? 'retired' : 'current',
+            ...(retirement && {
+              reason: retirement.reason,
+              ...(retirement.at && { closedAt: retirement.at }),
+              closedBy: retiredBy(retirement, authors.get(retirement.digest ?? '')),
+            }),
+            source: 'task-note',
+            sessionId: author?.sessionId ?? null,
+            agent: author?.agent ?? null,
+            createdAt: at ?? '',
+          };
+        }),
+    ],
+    ...(unreadableTasks.length && { unreadableTasks }),
+  };
+}
+
+/** The declared continuation task, then the other roots. Empty without a valid declaration. */
+async function declaredRoots(projectRoot: string): Promise<string[]> {
   const { readDeclaredProjectIdentity } = await import('@cleocode/paths');
   const identity = readDeclaredProjectIdentity(projectRoot);
-  if (!identity) return null;
+  if (!identity) return [];
   const { readProjectResumeAnchors } = await import('../project-info.js');
   const { declaration } = readProjectResumeAnchors(projectRoot, identity.projectId);
-  if (declaration.status !== 'valid') return null;
-  const { continuation, rootTaskIds } = declaration.anchors;
-  return continuation?.kind === 'task' ? continuation.id : (rootTaskIds[0] ?? null);
+  if (declaration.status !== 'valid') return [];
+  const { continuation, rootTaskIds, source } = declaration.anchors;
+  const tasks = [continuation, source].flatMap((ref) => (ref?.kind === 'task' ? [ref.id] : []));
+  const first = continuation?.kind === 'task' ? [continuation.id] : [];
+  return [...new Set([...first, ...rootTaskIds, ...tasks])];
+}
+
+/** The declared continuation task, else the first root, else null (project-wide). */
+async function defaultRoot(projectRoot: string): Promise<string | null> {
+  return (await declaredRoots(projectRoot))[0] ?? null;
 }
 
 async function caller(projectRoot: string, action: string): Promise<Author> {
@@ -318,19 +482,62 @@ export async function replaceLeadDirective(
   );
 }
 
+/** Retire the hold of one task note (T15688). The note stays; the row names it, who, when and why. */
+async function retireTaskNoteHold(
+  projectRoot: string,
+  taskId: string,
+  noteNumber: number,
+  reason: string,
+): Promise<{ directive: LeadDirective }> {
+  const id = `${taskId}#${noteNumber}`;
+  const author = await caller(projectRoot, 'retire a hold');
+  const db = await getDb(projectRoot);
+  const refuse = (code: ExitCode, message: string, fix: string): never => {
+    // @sync-invariant lead.directive.supersede-current only a standing hold of a plain note is retired here
+    throw new CleoError(code, message, { fix });
+  };
+  const list = `cleo session directive list --task ${taskId}`;
+  const history = (await noteHolds(db, [taskId])).get(taskId);
+  if (!history)
+    return refuse(ExitCode.NOT_FOUND, `Task ${taskId} not found`, 'cleo find "<title words>"');
+  const hold = history.standing.find((row) => row.noteNumber === noteNumber);
+  if (!hold) {
+    const gone = history.retired.find((row) => row.noteNumber === noteNumber);
+    return gone
+      ? refuse(ExitCode.VERSION_CONFLICT, `The hold in ${id} is already retired`, list)
+      : refuse(ExitCode.NOT_FOUND, `Note ${noteNumber} of ${taskId} holds no STOP or HOLD`, list);
+  }
+  const { key } = hold;
+  if (!key)
+    return refuse(
+      ExitCode.VALIDATION_ERROR,
+      `The hold in ${id} is part of a saved checkpoint`,
+      `Save a new checkpoint without it, or withdraw that one: cleo update ${taskId} --retire-handoff`,
+    );
+  // Notes are append-only, so the key read above still names this note. A second retirement
+  // of it by a racing writer changes nothing: the first one counts.
+  insert(db, author, { kind: 'retire', taskId, supersedes: key }, { reason });
+  const { directives } = await listStandingInstructions(projectRoot, taskId);
+  const directive = directives.find((row) => row.id === id);
+  return directive ? { directive } : refuse(ExitCode.NOT_FOUND, `${id} not found`, list);
+}
+
 /**
- * Withdraw a current directive. Its row stays, listed as retired.
+ * Withdraw a current directive, or the STOP or HOLD of one task note. It stays, listed as
+ * retired.
  *
  * @param projectRoot - Project root.
- * @param input - The directive and why it no longer applies.
+ * @param input - The directive id, or `<taskId>#<note number>`, and why it no longer applies.
  * @returns The retired directive.
- * @throws CleoError when the directive is not current or the reason is blank.
+ * @throws CleoError when it does not stand, a checkpoint carries it, or the reason is blank.
  */
 export async function retireLeadDirective(
   projectRoot: string,
   input: { id: string; reason: string },
 ): Promise<{ directive: LeadDirective }> {
   const reason = await required(input.reason, 'reason');
+  const note = /^(T\d+)#([1-9]\d*)$/.exec(input.id);
+  if (note?.[1]) return retireTaskNoteHold(projectRoot, note[1], Number(note[2]), reason);
   const author = await caller(projectRoot, 'retire a directive');
   const db = await getDb(projectRoot);
   return db.transaction(

@@ -1,0 +1,360 @@
+/**
+ * A STOP or HOLD in a task note stays in the next lead's view until it is retired
+ * (T15688, T15717). Real commands, dispatcher, store and readers with a stubbed GitHub runner
+ * and a real AgentMBX process.
+ *
+ * @task T15688
+ * @task T15717
+ */
+import { writeFileSync } from 'node:fs';
+import { join } from 'node:path';
+import type { ResumeProjectAnchors } from '@cleocode/contracts/resume.js';
+import * as mergeTrain from '@cleocode/core/tasks/merge-train.js';
+import { formatProjectManifest } from '@cleocode/paths';
+import { runCommand } from 'citty';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import {
+  bindTestSession,
+  createTestDb,
+  seedTasks,
+  type TestDbEnv,
+} from '../../../../../core/src/store/__tests__/test-db-helper.js';
+import { linkTaskPr } from '../../../../../core/src/tasks/pr-link.js';
+import { resetCliDispatcher } from '../../../dispatch/adapters/cli.js';
+import { cliOutput } from '../../renderers/index.js';
+import { briefingCommand } from '../briefing.js';
+import { resumeCommand } from '../resume.js';
+import { sessionCommand } from '../session.js';
+import { updateCommand } from '../update.js';
+
+vi.mock('../../renderers/index.js', async (original) => ({
+  ...(await original<typeof import('../../renderers/index.js')>()),
+  cliOutput: vi.fn(),
+  cliError: vi.fn(),
+  humanInfo: vi.fn(),
+  humanWarn: vi.fn(),
+}));
+
+const LEAD = 'ses_20261226000000_lead00';
+const WORKERS = ['ses_20261226000001_worka0', 'ses_20261226000002_workb0'] as const;
+const STOP = 'STOP: no transfer until the owner has checked the export';
+const HOLD = 'HOLD: do not merge before the schema review';
+const ACTION = 'Write the release notes';
+const HEAD = 'a3'.repeat(20);
+let env: TestDbEnv;
+
+async function cli(command: Parameters<typeof runCommand>[0], ...rawArgs: string[]) {
+  vi.mocked(cliOutput).mockClear();
+  await runCommand(command, { rawArgs });
+  return vi.mocked(cliOutput).mock.calls.at(-1)?.[0];
+}
+const note = (task: string, text: string) => cli(updateCommand, task, '--note', text);
+const save = (task: string, text = ACTION, ...more: string[]) =>
+  cli(updateCommand, task, '--checkpoint-pr', '317', '--note', text, ...more);
+const retire = (id: string, reason = 'The review is done') =>
+  cli(sessionCommand, 'directive', 'retire', id, '--reason', reason);
+type Anchors = { resume: { projectAnchors: ResumeProjectAnchors } };
+const surfaces = {
+  board: () => cli(sessionCommand, 'board', '--lead', '--no-mbx'),
+  briefing: async () => ((await cli(briefingCommand)) as Anchors).resume.projectAnchors,
+  resume: () => cli(resumeCommand, '--no-mbx', '--no-prs'),
+};
+const names = ['board', 'briefing', 'resume'] as const;
+
+/** Every surface shows these texts in full and calls nothing verified. */
+async function expectShown(...texts: string[]) {
+  for (const name of names) {
+    const view = JSON.stringify(await surfaces[name]());
+    for (const text of texts) expect(view, name).toContain(text);
+    expect(view, name).not.toContain('"handoffState":"current"');
+    expect(view, name).not.toContain('"status":"checked"');
+  }
+}
+const actAs = (session: string, harness: string) => {
+  vi.stubEnv('CLEO_SESSION_ID', session);
+  vi.stubEnv('CLAUDE_CODE_SESSION_ID', harness);
+};
+const asLead = () => actAs(LEAD, 'harness-lead');
+const asWorker = (index: 0 | 1) => actAs(WORKERS[index], `harness-worker-${index}`);
+
+beforeEach(async () => {
+  vi.clearAllMocks();
+  env = await createTestDb();
+  vi.stubEnv('CLEO_DIR', env.cleoDir);
+  vi.stubEnv('CLEO_PROJECT_ROOT', env.tempDir);
+  vi.stubEnv('CLEO_ROOT', env.tempDir);
+  vi.stubEnv('CLEO_IDENTITY_SEED', 'ab'.repeat(32));
+  vi.stubEnv('CLEO_AGENT_ID', undefined);
+  vi.stubEnv('CLEO_AGENT_ROLE', undefined);
+  const nodes = [{ number: 317, headRefOid: HEAD }];
+  const pullRequests = { totalCount: 1, pageInfo: { hasNextPage: false }, nodes };
+  vi.spyOn(mergeTrain, 'runMergeTrainGh').mockResolvedValue(
+    JSON.stringify({ data: { repository: { id: 'repo', pullRequests } } }),
+  );
+  resetCliDispatcher();
+  vi.spyOn(process, 'exit').mockImplementation((code) => {
+    throw new Error(`process.exit(${code})`);
+  });
+  const projectId = 'task-note-holds';
+  writeFileSync(
+    join(env.cleoDir, 'project.json'),
+    formatProjectManifest({
+      schemaVersion: 1,
+      id: projectId,
+      name: 'Holds fixture',
+      resumeAnchors: {
+        schemaVersion: 1,
+        projectId,
+        rootTaskIds: ['T001', 'T002', 'T005'],
+        continuation: { kind: 'task', id: 'T001' },
+        source: { kind: 'task', id: 'T002' },
+      },
+    }),
+  );
+  writeFileSync(join(env.cleoDir, 'project-info.json'), JSON.stringify({ projectId }));
+  // AgentMBX names the lead's harness session.
+  const state = {
+    key: projectId,
+    epoch: 1,
+    state: 'live',
+    evidence: null,
+    head: {
+      agent: 'the-lead',
+      host: 'box',
+      kind: 'owner',
+      authority: 'owner',
+      exp: '2099-01-01T00:00:00.000Z',
+    },
+    liveness: {
+      scope: 'native',
+      state: 'active',
+      authoritative: true,
+      heartbeat_age_s: 1,
+      stale_after_s: 600,
+      session: { cli: 'claude', session_id: 'harness-lead' },
+    },
+  };
+  const binary = join(env.tempDir, 'agentmbx');
+  writeFileSync(
+    binary,
+    `#!/bin/sh\ntest "$1 $2" = 'lead state' || exit 9\necho '${JSON.stringify(state)}'\n`,
+    { mode: 0o700 },
+  );
+  vi.stubEnv('CLEO_AGENTMBX_BIN', binary);
+  vi.stubEnv('CLEO_AGENTMBX_DISABLE', '0');
+  for (const id of [...WORKERS, LEAD]) await bindTestSession(env, id);
+  asLead();
+  await seedTasks(env.accessor, [
+    { id: 'T001', title: 'Continuation' },
+    { id: 'T002', title: 'Queue root' },
+    { id: 'T005', title: 'Third root' },
+    { id: 'T009', title: 'Child task of the PR' },
+  ]);
+  await linkTaskPr(
+    env.tempDir,
+    { taskId: 'T002', prNumber: 317 },
+    { readPr: async () => ({ headSha: HEAD, state: 'OPEN', ciState: 'success' }) },
+  );
+});
+afterEach(async () => {
+  resetCliDispatcher();
+  vi.restoreAllMocks();
+  vi.unstubAllEnvs();
+  await env.cleanup();
+});
+
+describe('without any saved checkpoint', () => {
+  it.each([0, 1, 5])('a HOLD on a root survives %i later routine notes', async (count) => {
+    await note('T005', HOLD);
+    for (let i = 0; i < count; i++) await note('T005', `Progress ${i}`);
+    await expectShown(HOLD);
+  });
+
+  it('a STOP on the lead task survives a later routine note', async () => {
+    await note('T001', STOP);
+    await note('T001', 'Progress');
+    await expectShown(STOP);
+  });
+});
+
+describe('with a saved checkpoint', () => {
+  it('one on the lead task never hides a HOLD on another root', async () => {
+    await note('T005', HOLD);
+    await note('T005', 'Progress');
+    expect(await save('T001')).not.toHaveProperty('retiredHolds');
+    await expectShown(HOLD);
+    expect(await surfaces.board()).toMatchObject({
+      handoffState: 'partial',
+      standingHolds: { total: 1, check: expect.stringContaining('Not retired') },
+      leadTransfer: { next: expect.stringMatching(/^Quote standingHolds first/) },
+    });
+    // The hold is read before the action it may cover.
+    const view = (await surfaces.resume()) as object;
+    expect(view).toMatchObject({ status: 'partial', savedNextAction: ACTION });
+    const keys = Object.keys(view);
+    expect(keys.indexOf('holdsCheck')).toBeLessThan(keys.indexOf('savedNextAction'));
+    expect(keys.indexOf('holds')).toBeLessThan(keys.indexOf('savedNextAction'));
+  });
+
+  it('one on another root retires nothing on the lead task', async () => {
+    await save('T001');
+    await note('T001', STOP);
+    expect(await save('T005')).not.toHaveProperty('retiredHolds');
+    await expectShown(STOP);
+  });
+
+  it('30 later notes from two workers leave a STOP on every surface', async () => {
+    await save('T001');
+    await note('T002', STOP);
+    for (let i = 0; i < 30; i++) {
+      asWorker(i % 2 ? 1 : 0);
+      await note('T002', `Progress ${i}`);
+    }
+    asLead();
+    await expectShown(STOP);
+  }, 120_000);
+
+  it("a STOP on the PR's own child task refuses the action", async () => {
+    await linkTaskPr(
+      env.tempDir,
+      { taskId: 'T009', prNumber: 317 },
+      { readPr: async () => ({ headSha: HEAD, state: 'OPEN', ciState: 'success' }) },
+    );
+    await note('T009', STOP);
+    await note('T009', 'Progress');
+    await save('T001', 'Merge PR #317');
+    await expectShown(STOP);
+    expect(await surfaces.board()).toMatchObject({
+      handoffState: 'held',
+      holds: { total: 1, notes: [{ taskId: 'T009', text: STOP }] },
+      handoff: { success: false },
+    });
+  });
+
+  it('a STOP on a task the action names refuses it', async () => {
+    await note('T009', STOP);
+    await save('T001', 'Finish T009');
+    expect(await surfaces.board()).toMatchObject({ handoffState: 'held' });
+    await expectShown(STOP);
+  });
+
+  it('notes that cannot be read make every surface partial and name the task', async () => {
+    await save('T001');
+    const { getNativeTasksDb } = await import('../../../../../core/src/store/sqlite.js');
+    getNativeTasksDb()
+      ?.prepare(`UPDATE tasks_tasks SET notes_json = '["ok", 7]' WHERE id = 'T005'`)
+      .run();
+    expect(await surfaces.board()).toMatchObject({
+      handoffState: 'partial',
+      unreadableNotes: ['T005'],
+    });
+    expect(await surfaces.briefing()).toMatchObject({ unreadableNotes: ['T005'] });
+    expect(await surfaces.resume()).toMatchObject({
+      status: 'partial',
+      statusReason: expect.stringContaining('T005'),
+    });
+  });
+});
+
+describe('retirement', () => {
+  it("a lead's checkpoint names the STOP first, with a way to keep it and one to undo", async () => {
+    asWorker(0);
+    await note('T001', STOP);
+    asLead();
+    const reply = (await save('T001')) as { retiredHolds: { keep: string; undo: string }[] };
+    expect(Object.keys(reply)[0]).toBe('retiredHolds');
+    expect(reply.retiredHolds).toEqual([
+      {
+        id: 'T001#1',
+        text: STOP,
+        author: expect.stringContaining(WORKERS[0]),
+        keep: `--blocker '${STOP}'`,
+        undo: `cleo session directive add '${STOP}' --task T001`,
+      },
+    ]);
+    const retired = {
+      retiredHolds: {
+        total: 1,
+        notes: [
+          {
+            taskId: 'T001',
+            beforeNote: 1,
+            text: STOP,
+            author: expect.stringContaining(WORKERS[0]),
+            retiredBy: expect.stringMatching(new RegExp(`^checkpoint note 2 \\(.*${LEAD}`)),
+          },
+        ],
+        read: 'cleo session directive list',
+      },
+    };
+    for (const name of names) expect(await surfaces[name](), name).toMatchObject(retired);
+    // It stays retired through routine notes.
+    await note('T001', 'Progress');
+    expect(await surfaces.board()).toMatchObject({ handoffState: 'current', ...retired });
+
+    // The offered undo works.
+    await cli(sessionCommand, 'directive', 'add', STOP, '--task', 'T001');
+    expect(await surfaces.board()).toMatchObject({ directives: { current: [{ text: STOP }] } });
+  });
+
+  it('the offered keep option leaves the STOP standing', async () => {
+    await note('T001', STOP);
+    expect(await save('T001', ACTION, '--blocker', STOP)).not.toHaveProperty('retiredHolds');
+    await expectShown(STOP);
+  });
+
+  it.each([
+    ['a worker', () => asWorker(0)],
+    ['a caller with no session', () => vi.stubEnv('CLEO_SESSION_ID', undefined)],
+  ])('a checkpoint from %s retires nothing', async (_who, act) => {
+    await note('T001', STOP);
+    act();
+    vi.stubEnv('CLAUDE_CODE_SESSION_ID', 'harness-worker-0');
+    expect(await save('T001')).not.toHaveProperty('retiredHolds');
+    asLead();
+    await expectShown(STOP);
+  });
+
+  it('--retire-handoff withdraws only what the checkpoint said', async () => {
+    await note('T005', HOLD);
+    await note('T001', STOP);
+    await save('T001', ACTION, '--blocker', STOP, '--blocker', 'STOP: wait for legal');
+    await note('T001', 'HOLD: a later plain note');
+    const reply = await cli(updateCommand, 'T001', '--retire-handoff');
+    expect(Object.keys(reply as object)[0]).toBe('retiredHolds');
+    await expectShown(HOLD, 'HOLD: a later plain note');
+  });
+
+  it('the command retires one note, on record, and never a later identical STOP', async () => {
+    await save('T001');
+    // One text in one second gives two identical stored notes.
+    vi.setSystemTime(Math.floor(Date.now() / 1000) * 1000);
+    await note('T005', HOLD);
+    await note('T005', HOLD);
+    await retire('T005#1', 'Schema review passed');
+    vi.useRealTimers();
+    await expectShown(HOLD);
+    const board = await surfaces.board();
+    expect(board).toMatchObject({
+      handoffState: 'held',
+      holds: { total: 1, notes: [{ taskId: 'T005', beforeNote: 2 }] },
+      retiredHolds: {
+        total: 1,
+        notes: [
+          {
+            taskId: 'T005',
+            beforeNote: 1,
+            retiredBy: expect.stringMatching(
+              new RegExp(`^cleo session directive retire \\(.*${LEAD}.*Schema review passed$`),
+            ),
+          },
+        ],
+      },
+    });
+    await retire('T005#2');
+    await note('T005', 'Progress');
+    const { continuation } = await surfaces.briefing();
+    expect(continuation?.latestNote).not.toHaveProperty('holds');
+    expect(await surfaces.briefing()).not.toHaveProperty('standingHolds');
+  });
+});

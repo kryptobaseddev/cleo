@@ -1,0 +1,11 @@
+---
+id: t15688-task-note-holds
+tasks: [T15688, T15717]
+kind: fix
+summary: "A STOP or HOLD in a task note stays on the lead board, briefing and resume until it is retired"
+---
+
+Every note of the lead's tasks is replayed at read time, so later notes or a checkpoint on
+another task no longer hide a hold. The verified lead's checkpoint retires holds on its own
+root only, and its reply names each one first, with how to keep it or undo.
+`cleo session directive retire <taskId>#<note>` retires a single note's hold.

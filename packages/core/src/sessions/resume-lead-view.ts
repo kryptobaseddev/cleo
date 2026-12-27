@@ -349,8 +349,20 @@ function build(
       ({ section }) =>
         section === 'holds' || section === 'blockers' || section === 'sessionBlockers',
     );
+  const shown = holds.map(({ noteNumber: _, rule: _rule, ...hold }) => {
+    const { directiveId, text } = hold;
+    if (!kept.brief) return hold;
+    if (!directiveId) {
+      if (!kept.compactReads) return hold;
+      const { at: _at, ...identified } = hold;
+      return kept.brief === 'id' ? identified : { text };
+    }
+    return kept.brief === 'id' ? { directiveId, text } : { text };
+  });
   return {
     ...(source.notice && { notice: source.notice }),
+    // An unretired hold may cover the action, so it is read before it (T15717).
+    ...(source.holdsCheck && { holdsCheck: source.holdsCheck, holds: shown }),
     ...(source.duplicateSessions && {
       duplicateSessions: source.duplicateSessions,
       moreDuplicates: source.moreDuplicates,
@@ -370,16 +382,7 @@ function build(
     status: partial && source.status === 'checked' ? 'partial' : source.status,
     ...(partial && source.status !== 'checked' && { partial: true as const }),
     ...(reason && { statusReason: reason }),
-    holds: holds.map(({ noteNumber: _, rule: _rule, ...hold }) => {
-      const { directiveId, text } = hold;
-      if (!kept.brief) return hold;
-      if (!directiveId) {
-        if (!kept.compactReads) return hold;
-        const { at: _at, ...identified } = hold;
-        return kept.brief === 'id' ? identified : { text };
-      }
-      return kept.brief === 'id' ? { directiveId, text } : { text };
-    }),
+    holds: shown,
     blockers,
     ...(source.savedNextAction &&
       kept.action !== source.savedNextAction && { clipped: source.handoffRead }),
