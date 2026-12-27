@@ -684,7 +684,8 @@ export function sessionsWithRunningWorker(
 
 /**
  * Sessions a live agent still runs (T14690): an open worker record naming the
- * session with a live pid, or an unexpired agent-session lease. Read-only.
+ * session with a live pid, or an unexpired agent-session lease whose recorded
+ * process is not proven dead (T15947). Read-only.
  */
 async function sessionsWithLiveAgent(
   records: readonly WorkerRecord[],
@@ -692,12 +693,12 @@ async function sessionsWithLiveAgent(
   isAlive: (pid: number) => boolean,
 ): Promise<Set<string>> {
   const live = sessionsWithRunningWorker(records, isAlive);
-  const { AGENT_LEASE_MAX_LIFETIME_MS, readAgentLeasesForCleanup } = await import(
-    '../resources/agent-lease.js'
-  );
+  const { AGENT_LEASE_MAX_LIFETIME_MS, isAgentLeaseProcessGone, readAgentLeasesForCleanup } =
+    await import('../resources/agent-lease.js');
   for (const lease of readAgentLeasesForCleanup()) {
     const expires = Math.min(lease.expiresAtMs, lease.takenAtMs + AGENT_LEASE_MAX_LIFETIME_MS);
-    if (lease.sessionId && expires > now) live.add(lease.sessionId);
+    if (lease.sessionId && expires > now && !isAgentLeaseProcessGone(lease))
+      live.add(lease.sessionId);
   }
   return live;
 }
