@@ -958,6 +958,26 @@ fn unproven_callers_fall_back_to_node() -> Result<(), Box<dyn std::error::Error>
         let got = resolve(seen, rows, env, *worktree, *ancestor)?;
         assert!(got.is_err(), "{label}: {got:?}");
     }
+
+    // Only an earlier session that is still active disputes the conversation.
+    for (started, status, disputed) in [
+        ("2020-01-01T00:00:00.000Z", "active", true),
+        ("2020-01-01T00:00:00.000Z", "ended", false),
+        ("2999-01-01T00:00:00.000Z", "active", false),
+    ] {
+        conn.execute("DELETE FROM main.tasks_sessions WHERE id = 'lead'", [])?;
+        conn.execute(
+            "INSERT INTO main.tasks_sessions (id, status, started_at) VALUES ('lead', ?1, ?2)",
+            [status, started],
+        )?;
+        conn.execute(
+            "INSERT OR REPLACE INTO main.session_terminal_bindings
+             VALUES ('env:CLAUDE_CODE_SESSION_ID=a|session:lead', 'test', 'provider', 'lead', 1)",
+            [],
+        )?;
+        let got = resolve(IDLE, &[own], &[CLAUDE], None, none)?;
+        assert_eq!(got.is_err(), disputed, "{started} {status}: {got:?}");
+    }
     Ok(())
 }
 

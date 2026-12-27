@@ -11,7 +11,7 @@ import { getTaskAccessor } from '../store/data-accessor.js';
 import { tasksGoal } from '../store/schema/goal.js';
 import { sessionTerminalBindings as bindings } from '../store/session-binding-schema.js';
 import {
-  bindCallingTerminalKinds,
+  bindResumedSession,
   isSessionProvenGone,
   resolveBoundSession,
   SESSION_LIVE_TTL_MS,
@@ -179,7 +179,7 @@ export function resumeAsHolder(
       await assertSessionHolder(root, sessionId);
       await activate?.();
       await touchSessionActivity(sessionId, root, Date.now(), 'resume');
-      return bindCallingTerminalKinds(sessionId, root);
+      return bindResumedSession(sessionId, root);
     }),
   );
 }
