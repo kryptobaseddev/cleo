@@ -955,6 +955,8 @@ describe('T13889 queue deadlines', () => {
     'signal',
     'deadline',
   ] as const)('retires its real ledger waiter before returning after %s (T14498)', async (stop) => {
+    // Keep real ledger I/O, but expire the queue only after the waiter has unlocked it.
+    vi.useFakeTimers({ toFake: ['Date', 'setTimeout', 'clearTimeout'] });
     const ledgerDir = join(dir, 'admission');
     const ledgerOpts = {
       dir: ledgerDir,
@@ -969,18 +971,21 @@ describe('T13889 queue deadlines', () => {
     );
     if (!holder.admitted) throw new Error('expected holder');
     const h = harness({});
-    const running = runGoverned({
-      ...base(h, { wait: true, timeoutMs: 500 }),
-      deps: {
-        ...h.deps,
-        now: Date.now,
-        admit: (req, opts) => admit(req, { ...opts, ...ledgerOpts }),
-      },
-    });
     try {
-      await vi.waitFor(() => expect(readLedger(ledgerDir)).toHaveLength(2), { interval: 5 });
-      if (stop === 'signal') h.forward('SIGTERM');
-      expect((await running).kind).toBe(stop === 'signal' ? 'interrupted' : 'deferred');
+      const result = await runGoverned({
+        ...base(h, { wait: true, timeoutMs: 500 }),
+        deps: {
+          ...h.deps,
+          now: Date.now,
+          admit: (req, opts) => admit(req, { ...opts, ...ledgerOpts }),
+          sleep: async () => {
+            expect(readLedger(ledgerDir)).toHaveLength(2);
+            if (stop === 'signal') h.forward('SIGTERM');
+            else vi.advanceTimersByTime(500);
+          },
+        },
+      });
+      expect(result.kind).toBe(stop === 'signal' ? 'interrupted' : 'deferred');
       expect(readLedger(ledgerDir).map((entry) => entry.label)).toEqual(['holder']);
       expect(existsSync(join(ledgerDir, 'ledger.json.lock'))).toBe(false);
       expect(h.spawned).toEqual([]);

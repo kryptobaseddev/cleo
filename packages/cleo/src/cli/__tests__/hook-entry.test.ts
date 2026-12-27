@@ -24,6 +24,13 @@ import { join } from 'node:path';
 import type { HeavyCommandPlan, ShellToolInput } from '@cleocode/contracts';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
+const park = vi.hoisted(() => vi.fn(async () => true));
+const finish = vi.hoisted(() => vi.fn(async () => true));
+vi.mock('@cleocode/core/tasks/owner-ask.js', () => ({
+  parkAskToolQuestions: park,
+  finishAskToolQuestions: finish,
+}));
+
 const recordWait = vi.hoisted(() => vi.fn(async () => true));
 vi.mock('@cleocode/core/sessions/owner-wait.js', () => ({ recordOwnerWait: recordWait }));
 
@@ -577,6 +584,7 @@ describe('runHookCli', () => {
     ['PermissionDenied', 'failed'],
   ])('T15699 observes %s silently and never retains the owner payload', async (hook_event_name, phase) => {
     recordWait.mockClear();
+    park.mockClear();
     const event = {
       hook_event_name,
       tool_name: 'AskUserQuestion',
@@ -609,6 +617,66 @@ describe('runHookCli', () => {
     const inherited = capture(JSON.stringify(event), { CLEO_SESSION_ID: 'inherited' });
     expect(await runHookCli(['ask-enforce'], inherited.io)).toBe(0);
     expect(recordWait).toHaveBeenCalledTimes(1);
+    expect(park).toHaveBeenCalledTimes(phase === 'pending' ? 1 : 0);
+    if (phase === 'pending')
+      expect(park).toHaveBeenCalledWith(dir, ctx.io.env, event.tool_use_id, event.tool_input);
+  });
+
+  it('T15872 refuses malformed hook input and subagents before looking up the session', async () => {
+    park.mockClear();
+    for (const input of [
+      '',
+      '{',
+      JSON.stringify({ hook_event_name: 'PreToolUse', agent_id: 'child' }),
+    ]) {
+      const ctx = capture(input);
+      expect(await runHookCli(['ask-enforce', '--park'], ctx.io)).toBe(2);
+      expect(ctx.out).toEqual([]);
+    }
+    expect(park).not.toHaveBeenCalled();
+  });
+
+  it('T15872 warns and allows an unbound main session, mismatched identity or unavailable tool', async () => {
+    const event = {
+      session_id: 'fixture',
+      hook_event_name: 'PreToolUse',
+      tool_name: 'AskUserQuestion',
+      tool_use_id: 'toolu_1',
+      tool_input: { questions: ['PRIVATE'] },
+    };
+    park.mockClear().mockResolvedValueOnce(false);
+    for (const ctx of [
+      capture(JSON.stringify(event)),
+      capture(JSON.stringify(event), { CLAUDE_CODE_SESSION_ID: 'other' }),
+      capture(JSON.stringify({ ...event, tool_name: undefined }), {
+        CLAUDE_CODE_SESSION_ID: 'fixture',
+      }),
+      capture(JSON.stringify(event), { CLAUDE_CODE_SESSION_ID: 'fixture' }),
+    ]) {
+      expect(await runHookCli(['ask-enforce', '--park'], ctx.io)).toBe(0);
+      expect(ctx.out).toEqual([]);
+      expect(ctx.err.join('')).toMatch(/warning/);
+      expect(ctx.err.join('')).not.toContain('PRIVATE');
+    }
+    expect(park).toHaveBeenCalledTimes(1);
+  });
+
+  it('T15872 blocks the dialog on a write failure without printing private data', async () => {
+    park.mockRejectedValueOnce(new Error('PRIVATE'));
+    const ctx = capture(
+      JSON.stringify({
+        session_id: 'fixture',
+        hook_event_name: 'PreToolUse',
+        tool_name: 'AskUserQuestion',
+        tool_use_id: 'toolu_1',
+        tool_input: { questions: ['PRIVATE'] },
+      }),
+      { CLAUDE_CODE_SESSION_ID: 'fixture' },
+    );
+    expect(await runHookCli(['ask-enforce'], ctx.io)).toBe(2);
+    expect(ctx.out).toEqual([]);
+    expect(ctx.err.join('')).toContain('could not save');
+    expect(ctx.err.join('')).not.toContain('PRIVATE');
   });
 
   it.each([

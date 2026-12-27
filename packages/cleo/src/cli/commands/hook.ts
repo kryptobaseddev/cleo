@@ -172,16 +172,25 @@ const askEnforceSubcommand = defineCommand({
       'Stop hook (T13420): block a turn that ends asking the owner in prose without an ask-tool call, and tell the agent to re-ask with its ask tool. Reads the Stop JSON on stdin; prints the harness answer.',
   },
   args: {
+    park: {
+      type: 'boolean',
+      description: 'Save before display in bound main sessions. Block subagents and failed writes.',
+    },
     provider: {
       type: 'string',
       description:
-        'Harness protocol to answer in: claude-code (default), codex, copilot-cli, gemini-cli, cursor, opencode, kimi',
+        'Harness protocol to answer in: claude-code (default), codex, copilot-cli, gemini-cli, cursor, opencode, kimi, antigravity',
     },
   },
   async run({ args }) {
     const { runHookCli } = await import('../hook-entry.js');
     const provider = typeof args.provider === 'string' ? args.provider : 'claude-code';
-    process.exitCode = await runHookCli(['ask-enforce', '--provider', provider]);
+    process.exitCode = await runHookCli([
+      'ask-enforce',
+      '--provider',
+      provider,
+      ...(args.park ? ['--park'] : []),
+    ]);
   },
 });
 
@@ -194,7 +203,7 @@ const stopSubcommand = defineCommand({
   args: {
     provider: {
       type: 'string',
-      description: 'Harness protocol to answer in: claude-code (default), codex, kimi',
+      description: 'Harness protocol to answer in: claude-code (default), codex, kimi, antigravity',
     },
   },
   async run({ args }) {

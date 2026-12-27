@@ -40,6 +40,7 @@ const baseSchema = `CREATE TABLE background_jobs (
   progress INTEGER, heartbeat_at INTEGER NOT NULL, claimed_by TEXT
 )`;
 const execute = promisify(execFile);
+const processTimeoutMs = 10_000;
 let root: string;
 let path: string;
 let native: DatabaseSync;
@@ -84,7 +85,7 @@ import { drizzle } from 'drizzle-orm/node-sqlite';
     import { DurableJobStore } from './jobs.mjs';
     import { createOperationExecutionContext } from './ops.mjs';
     const native = new DatabaseSync(process.argv[2]);
-    native.exec('PRAGMA busy_timeout=3000');
+    native.exec('PRAGMA busy_timeout=${processTimeoutMs}');
     const store = new DurableJobStore(drizzle({client:native}), ['retry','page'].includes(process.argv[3]) ? {projectId:'project-A',actor:'fixture'} : {});
     let result;
     try {
@@ -143,7 +144,7 @@ function readProcess() {
   return JSON.parse(
     execFileSync(process.execPath, [join(bundleRoot, 'client.mjs'), path, 'read'], {
       encoding: 'utf8',
-      timeout: 10_000,
+      timeout: processTimeoutMs,
     }),
   );
 }
@@ -224,13 +225,20 @@ describe('persisted job ownership', () => {
     const results = await Promise.all(
       [0, 1].map(() =>
         execute(process.execPath, [join(bundleRoot, 'client.mjs'), path, 'claim'], {
-          timeout: 10_000,
+          timeout: processTimeoutMs,
         }),
       ),
     );
     const claims = results.map((result) => JSON.parse(result.stdout));
-    expect(claims.filter((result) => result.grant)).toHaveLength(1);
-    expect(claims.filter((result) => result.code === 'E_JOB_NOT_RECLAIMABLE')).toHaveLength(1);
+    const claimSummary = JSON.stringify(claims);
+    expect(
+      claims.filter((result) => result.grant),
+      claimSummary,
+    ).toHaveLength(1);
+    expect(
+      claims.filter((result) => result.code === 'E_JOB_NOT_RECLAIMABLE'),
+      claimSummary,
+    ).toHaveLength(1);
     expect(readProcess().job.attempts).toBe(2);
     expect(() => store.complete('job', {}, Date.now())).toThrow('not owned');
   });
@@ -514,7 +522,7 @@ describe('authentic durable pending work (T12265)', () => {
     const result = JSON.parse(
       execFileSync(process.execPath, [join(bundleRoot, 'client.mjs'), path, 'resume'], {
         encoding: 'utf8',
-        timeout: 10_000,
+        timeout: processTimeoutMs,
       }),
     );
     expect(result.job).toMatchObject({
@@ -549,10 +557,10 @@ describe('authentic durable pending work (T12265)', () => {
     store.defer('job', 'docs.projection', Date.now(), request);
     const results = await Promise.all([
       execute(process.execPath, [join(bundleRoot, 'client.mjs'), path, 'claim'], {
-        timeout: 10_000,
+        timeout: processTimeoutMs,
       }),
       execute(process.execPath, [join(bundleRoot, 'client.mjs'), path, 'claim'], {
-        timeout: 10_000,
+        timeout: processTimeoutMs,
       }),
     ]);
     const parsed = results.map((result) => JSON.parse(result.stdout));

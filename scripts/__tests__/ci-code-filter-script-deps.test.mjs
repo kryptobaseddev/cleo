@@ -187,6 +187,6 @@ describe('ci.yml `code` filter covers the scripts package tests depend on (T1317
     const missing = [...deps]
       .filter(([script]) => !code.some((re) => re.test(script)))
       .map(([script, from]) => `${script} (used by ${from})`);
-    expect(missing, 'add each to the `code` filter in ci.yml and macos-main.yml').toEqual([]);
+    expect(missing, 'add each to the `code` filter in ci.yml').toEqual([]);
   });
 });

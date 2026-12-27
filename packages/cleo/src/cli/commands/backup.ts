@@ -13,9 +13,11 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import readline from 'node:readline';
+import type { PortableImportResult } from '@cleocode/contracts';
 import { resolveErrorRecovery } from '@cleocode/core/errors';
 import { defineCommand } from 'citty';
 import { dispatchFromCli } from '../../dispatch/adapters/cli.js';
+import { allowsCompactProjection } from '../field-context.js';
 import { isSubCommandDispatch } from '../lib/subcommand-guard.js';
 import {
   CLEO_DIR_NAME,
@@ -240,9 +242,7 @@ const exportCommand = defineCommand({
       process.exitCode = 6;
       return;
     }
-    const { exportPortableBundle, PortableBundleError } = await import(
-      '@cleocode/core/store/portable-bundle.js'
-    );
+    const { exportPortableBundle } = await import('@cleocode/core/store/portable-bundle.js');
     const { getProjectRoot } = await import('@cleocode/core');
     const passphrase = args.encrypt === true ? await resolvePassphrase() : undefined;
     if (args.encrypt === true && passphrase === undefined) return;
@@ -260,7 +260,7 @@ const exportCommand = defineCommand({
       humanInfo(`Bundle written to ${result.bundlePath} (${result.size} bytes)`);
       humanInfo(result.memory.notice);
     } catch (err) {
-      reportBundleError(err, err instanceof PortableBundleError ? err : null, 'E_EXPORT_FAILED');
+      await reportBundleError(err, 'E_EXPORT_FAILED');
     }
   },
 });
@@ -350,7 +350,7 @@ const importCommand = defineCommand({
         confirmOwnerStore,
       });
     } catch (err) {
-      reportBundleError(err, null, 'E_IMPORT_FAILED');
+      await reportBundleError(err, 'E_IMPORT_FAILED');
       return;
     }
 
@@ -697,7 +697,6 @@ async function portableImport(
   confirmOwnerStore: boolean,
 ): Promise<void> {
   const core = await import('@cleocode/core/store/portable-bundle-import.js');
-  const { PortableBundleError } = await import('@cleocode/core/store/portable-bundle.js');
   try {
     const needsPass = isBundleEncrypted(bundlePath);
     const passphrase = needsPass ? await resolvePassphrase() : undefined;
@@ -714,30 +713,40 @@ async function portableImport(
       cwd: process.cwd(),
       confirmOwnerStore,
     });
-    cliOutput(result, { command: 'backup', operation: 'backup.import' });
+    cliOutput(await importReport(result), { command: 'backup', operation: 'backup.import' });
   } catch (err) {
-    reportBundleError(err, err instanceof PortableBundleError ? err : null, 'E_IMPORT_FAILED');
+    await reportBundleError(err, 'E_IMPORT_FAILED');
   }
+}
+
+async function importReport(result: PortableImportResult) {
+  if (!allowsCompactProjection()) return result;
+  const { projectPortableImport } = await import('@cleocode/core/store/portable-import-report.js');
+  return projectPortableImport(result);
 }
 
 /**
  * Emit a LAFS error for a failed export/import and set the exit code.
  *
  * @param err - The thrown value.
- * @param bundleErr - The same value when it is a `PortableBundleError`, else null.
  * @param fallbackName - Code name for unexpected errors.
  *
  * @task T12318
  */
-function reportBundleError(
-  err: unknown,
-  bundleErr: { code: string; exitCode: number; details?: unknown } | null,
-  fallbackName: string,
-): void {
+async function reportBundleError(err: unknown, fallbackName: string): Promise<void> {
+  const { PortableBundleError } = await import('@cleocode/core/store/portable-bundle.js');
+  const bundleErr = err instanceof PortableBundleError ? err : null;
   const exitCode = bundleErr?.exitCode ?? 1;
-  cliError(err instanceof Error ? err.message : String(err), exitCode, {
+  const details = bundleErr?.details && (await importReport(bundleErr.details));
+  const message =
+    details && 'receipt' in details
+      ? 'Restored data differs from the bundle. Read details.receipt.path for mismatches.'
+      : err instanceof Error
+        ? err.message
+        : String(err);
+  cliError(message, exitCode, {
     name: bundleErr?.code ?? fallbackName,
-    ...(bundleErr?.details !== undefined ? { details: bundleErr.details } : {}),
+    ...(details && { details }),
   });
   process.exitCode = exitCode;
 }

@@ -835,7 +835,7 @@ export const COMMAND_MANIFEST: readonly CommandManifestEntry[] = [
     exportName: 'goalCommand',
     name: 'goal',
     description:
-      'Draft a goal/v1 contract from task ACs, review and start it, close a run, install CLEO Goal or show status.',
+      'Draft a goal/v1 contract from task ACs, review and start it, close a run, install CLEO Goal, show status or manage durable external waits.',
     load: async () => (await import('../commands/goal.js')).goalCommand as CommandDef,
   },
   {
@@ -1241,7 +1241,7 @@ export const COMMAND_MANIFEST: readonly CommandManifestEntry[] = [
     exportName: 'reviewCommand',
     name: 'review',
     description:
-      'Independent per-criterion PR review by a non-author, bound to the PR head (packet | verdict | add | check | request | dispatch | link | refresh | links)',
+      'Independent per-criterion review by a non-author, bound to a PR head or local evidence (packet | verdict | add | check | request | dispatch | link | refresh | links)',
     load: async () => (await import('../commands/review.js')).reviewCommand as CommandDef,
   },
   {

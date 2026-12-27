@@ -777,14 +777,14 @@ const hostStopDeps: StopServersDeps = {
  * `endWorker`) and when an Orca worker_done report is ingested.
  *
  * @param projectRoot - Absolute project root.
- * @param scope - A task id, or `{ sessionId }`.
+ * @param scope - A task id, or a session optionally narrowed to one task.
  * @param deps - Host operations.
  * @returns Ids of the jobs stopped.
  * @task T15059
  */
 export async function stopSupervisedServers(
   projectRoot: string,
-  scope: string | { readonly sessionId: string },
+  scope: string | { readonly sessionId: string; readonly taskId?: string },
   deps: StopServersDeps = hostStopDeps,
 ): Promise<string[]> {
   const stopped: string[] = [];
@@ -792,7 +792,10 @@ export async function stopSupervisedServers(
     const server = job.server;
     if (server === undefined || server.stoppedAt !== null) continue;
     const ours =
-      typeof scope === 'string' ? server.taskId === scope : job.sessionId === scope.sessionId;
+      typeof scope === 'string'
+        ? server.taskId === scope
+        : job.sessionId === scope.sessionId &&
+          (scope.taskId === undefined || server.taskId === scope.taskId);
     if (!ours) continue;
     await removeBackgroundJob(projectRoot, job.id).catch(() => undefined);
     try {

@@ -149,6 +149,8 @@ alias('ls', 'listCommand');
 alias('tags', 'labelsCommand');
 alias('pipeline', 'phaseCommand');
 
+const PLAN_OPT_OUT = new Set(['--', '--no-plan']);
+
 /**
  * Core CLI startup: resolves global flags, optionally runs startup maintenance,
  * wires the main command, and hands off to citty's `runMain`.
@@ -159,7 +161,21 @@ alias('pipeline', 'phaseCommand');
 async function startCli(): Promise<void> {
   const { argv, idempotencyKey } = extractIdempotencyKeyArg(process.argv.slice(2));
   setIdempotencyKeyContext(idempotencyKey);
+  // Include checkout discovery during startup in the command's read snapshot.
+  const plan =
+    argv[0] === 'done' &&
+    argv.includes('--plan') &&
+    !argv.some(
+      (arg) => PLAN_OPT_OUT.has(arg) || arg.startsWith('--plan=') || arg.startsWith('--from-merge'),
+    );
+  if (argv[0] === 'resume' || plan) {
+    const { withQueryCache } = await import('@cleocode/paths');
+    return withQueryCache(() => runCli(argv));
+  }
+  return runCli(argv);
+}
 
+async function runCli(argv: string[]): Promise<void> {
   // Parse global format + field flags from argv.
   const rawOpts: Record<string, unknown> = {};
   let verboseFlag = false;

@@ -114,6 +114,27 @@ export interface TaskQueryFilters {
    * matches on `description` or `notes` reads only the text it scores.
    */
   summaryKeep?: readonly ('description' | 'notes')[];
+  /**
+   * Urgent filter (`priority IN ('critical','high') OR severity IN ('P0','P1')`, T15805).
+   * Matches {@link isUrgentTask} in SQL so non-urgent rows are never materialized.
+   */
+  urgent?: boolean;
+  /** Exact case-sensitive title equality (`title = ?`, T15805). */
+  exactTitle?: string;
+  /** Case-insensitive ASCII substring match on `id` (`INSTR(LOWER(id), ?) > 0`, T15805). */
+  idContains?: string;
+  /**
+   * Candidate prefilter matching rows where at least one lowercase ASCII term
+   * appears in at least one listed column (T15805). Callers still run full
+   * lexical scoring on the returned candidates and fall back to an unfiltered
+   * read whenever SQL substring matching could narrow coverage.
+   */
+  anyTerms?: {
+    readonly terms: readonly string[];
+    readonly fields: readonly ('id' | 'title' | 'description' | 'notes')[];
+  };
+  /** Skip loading `task_relations` for callers that never inspect `task.relates` (T15805). */
+  skipRelations?: boolean;
   limit?: number;
   offset?: number;
   orderBy?: 'position' | 'createdAt' | 'updatedAt' | 'priority';
@@ -958,8 +979,13 @@ export interface DataAccessor {
   /** Check if a task exists (any status including archived). */
   taskExists(taskId: string): Promise<boolean>;
 
-  /** Load multiple tasks by ID in a single batch query. */
-  loadTasks(taskIds: string[]): Promise<Task[]>;
+  /**
+   * Load multiple tasks by ID in a single batch query.
+   *
+   * When `options?.summary` is true (T15805), reads only summary columns
+   * (archived included) without free text, dependencies, or relations.
+   */
+  loadTasks(taskIds: string[], options?: { summary?: boolean }): Promise<Task[]>;
 
   /**
    * The derived status of one task (archived included), or null when it does
@@ -972,6 +998,15 @@ export interface DataAccessor {
    * row leaves out, keyed by id; an id with no task has no entry (T15079).
    */
   loadTaskText(taskIds: readonly string[]): Promise<Map<string, TaskText>>;
+
+  /**
+   * Load `task_relations` entries for a bounded set of task ids, keyed by task
+   * id (T15805). Allows summary queries with {@link TaskQueryFilters.skipRelations}
+   * to load relations only for printed/disclosed rows.
+   */
+  loadTaskRelations?(
+    taskIds: readonly string[],
+  ): Promise<Map<string, NonNullable<Task['relates']>>>;
 
   // ---- Targeted write methods (Phase 2 modernization) ----
 

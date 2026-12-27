@@ -12,10 +12,12 @@ import { execFileSync, spawn } from 'node:child_process';
 import {
   chmodSync,
   copyFileSync,
+  existsSync,
   mkdirSync,
   mkdtempSync,
   readdirSync,
   readFileSync,
+  realpathSync,
   rmSync,
   statSync,
   symlinkSync,
@@ -43,6 +45,7 @@ import {
   SESSION_END_PROVIDERS,
   STOP_DISPATCH_PROVIDERS,
   type StopDispatchDeps,
+  type StopDispatchProvider,
   sessionEndHook,
   stopDispatch,
   stopInsideCleoProject,
@@ -71,6 +74,31 @@ const ASK_BLOCK = '{"decision":"block","reason":"Re-ask the owner with your ask 
 
 /** The tick command for the default resolved CLEO Goal in these tests. */
 const TICK = '/opt/bin/cleo-goal tick';
+
+// AGY 1.6.4 Stop keys from open-goal T397, docs/proofs/agy/2af5640a2001/hook-observations.jsonl.
+function antigravityStop(cwd = stateDir) {
+  const artifactDirectoryPath = join(stateDir, 'brain', 'agy-1');
+  return {
+    hookEventName: 'Stop',
+    conversationId: 'agy-1',
+    rootConversationId: 'agy-1',
+    cwd,
+    workspacePaths: [stateDir],
+    artifactDirectoryPath,
+    transcriptPath: join(artifactDirectoryPath, '.system_generated', 'logs', 'transcript.jsonl'),
+    modelName: 'gemini-3.6-flash-medium',
+    lastUserInput: 'Run the checks',
+    executionNum: 0,
+    error: '',
+    continuationActive: false,
+    terminationReason: 'NO_TOOL_CALL',
+    fullyIdle: true,
+  };
+}
+
+function stopInput(provider: StopDispatchProvider) {
+  return provider === 'antigravity' ? JSON.stringify(antigravityStop()) : STOP;
+}
 
 function deps(
   run: TickRun,
@@ -224,7 +252,7 @@ describe('long goal continuations (T15711)', () => {
     for (const provider of STOP_DISPATCH_PROVIDERS) {
       const d = deps(run);
       const hooks = { ...d.deps, provider, stateDir: join(stateDir, 'hook state', provider) };
-      const reply = JSON.parse((await stopDispatch(STOP, {}, hooks)).stdout);
+      const reply = JSON.parse((await stopDispatch(stopInput(provider), {}, hooks)).stdout);
       const reason: string =
         provider === 'kimi' ? reply.hookSpecificOutput.permissionDecisionReason : reply.reason;
       expect(reason).toContain(`Budget: turns 23/${turns}`);
@@ -256,7 +284,7 @@ describe('long goal continuations (T15711)', () => {
         expect(reason.length).toBeLessThanOrEqual(MAX_REASON_CHARS);
       reasons.push(reason);
       d.runTick.mockResolvedValueOnce({ started: true, status: null, stdout: '' });
-      expect((await stopDispatch(STOP, {}, hooks)).stdout).toContain(
+      expect((await stopDispatch(stopInput(provider), {}, hooks)).stdout).toContain(
         `Last known run 2a63e611a001, turn 23, ${passed}/${total} proven, active stage S2`,
       );
     }
@@ -359,7 +387,9 @@ describe('long goal continuations (T15711)', () => {
     expect(wrap).toContain('Do not start new substantive work');
     for (const provider of STOP_DISPATCH_PROVIDERS) {
       const d = deps(run);
-      const reply = JSON.parse((await stopDispatch(STOP, {}, { ...d.deps, provider })).stdout);
+      const reply = JSON.parse(
+        (await stopDispatch(stopInput(provider), {}, { ...d.deps, provider })).stdout,
+      );
       const reason: string =
         provider === 'kimi' ? reply.hookSpecificOutput.permissionDecisionReason : reply.reason;
       expect(reason).toContain('  STOP. Fix the build.');
@@ -410,7 +440,7 @@ describe('long goal continuations (T15711)', () => {
     for (const provider of STOP_DISPATCH_PROVIDERS) {
       const d = deps(run);
       const hooks = { ...d.deps, provider, stateDir: file };
-      const reply = JSON.parse((await stopDispatch(STOP, {}, hooks)).stdout);
+      const reply = JSON.parse((await stopDispatch(stopInput(provider), {}, hooks)).stdout);
       const reason: string =
         provider === 'kimi' ? reply.hookSpecificOutput.permissionDecisionReason : reply.reason;
       expect(reason).toContain('could not be saved');
@@ -459,7 +489,9 @@ describe('long goal continuations (T15711)', () => {
       '</goal_status>',
     ].join('\n');
     const d = deps(block(original));
-    const reply = JSON.parse((await stopDispatch(STOP, {}, { ...d.deps, provider })).stdout);
+    const reply = JSON.parse(
+      (await stopDispatch(stopInput(provider), {}, { ...d.deps, provider })).stdout,
+    );
     const reason =
       provider === 'kimi' ? reply.hookSpecificOutput.permissionDecisionReason : reply.reason;
     readFullGoal(reason, original);
@@ -525,11 +557,11 @@ describe('long goal continuations (T15711)', () => {
       if (ending === 'STOP.' && provider !== 'codex') continue;
       const d = deps(run);
       const hooks = { ...d.deps, provider, stateDir: file };
-      const reply = JSON.parse((await stopDispatch(STOP, {}, hooks)).stdout);
+      const reply = JSON.parse((await stopDispatch(stopInput(provider), {}, hooks)).stdout);
       const reason: string =
         provider === 'kimi' ? reply.hookSpecificOutput.permissionDecisionReason : reply.reason;
       if (provider === 'kimi') expect(reply.hookSpecificOutput.permissionDecision).toBe('deny');
-      else expect(reply.decision).toBe('block');
+      else expect(reply.decision).toBe(provider === 'antigravity' ? 'continue' : 'block');
       expect(reason).toContain('STOP');
       expect(reason).toMatch(/failed|could not|cannot|unable|unavailable|not saved/i);
       expect(reason).not.toContain('Full goal text:');
@@ -600,7 +632,7 @@ describe('long goal continuations (T15711)', () => {
     expect(JSON.parse(result.answer)).toEqual(
       provider === 'kimi'
         ? { hookSpecificOutput: { permissionDecision: 'deny', permissionDecisionReason: compact } }
-        : { decision: 'block', reason: compact },
+        : { decision: provider === 'antigravity' ? 'continue' : 'block', reason: compact },
     );
     expect(result.progress).toBe('run 2a63e611a001, turn 23, 316/318 proven, active stage S2');
   });
@@ -1088,6 +1120,104 @@ describe('stopDispatch (T13796)', () => {
     expect(r.stdout).not.toContain('pwned');
   });
 
+  it.each([
+    ['block', '.agents'],
+    ['continue', '.'],
+  ])('renders a %s tick for an Antigravity Stop in %s', async (decision, subdir) => {
+    const { runHookCli } = await import('../hook-entry.js');
+    const cwd = join(stateDir, subdir);
+    mkdirSync(join(stateDir, '.agents', '.cleo'), { recursive: true });
+    mkdirSync(join(stateDir, '.cleo', 'goals'), { recursive: true });
+    const input = JSON.stringify(antigravityStop(cwd));
+    const io = {
+      env: {
+        CLEO_AGENT_ROLE: 'worker',
+        CLEO_ASK_ENFORCE: 'off',
+        CLAUDE_PROJECT_DIR: join(stateDir, '.agents'),
+        ANTIGRAVITY_CONVERSATION_ID: 'agy-1',
+        CLEO_GOAL_TICK_COMMAND: `node -e 'const p=JSON.parse(require("fs").readFileSync(0));process.stdout.write(JSON.stringify({decision:"${decision}",reason:[process.env.CLEO_HOOK_PROVIDER,process.cwd(),p.conversationId].join(" "),injected:true}))'`,
+      },
+      cwd,
+      readStdin: async () => input,
+      writeStdout: vi.fn(),
+      writeStderr: vi.fn(),
+    };
+    expect(await runHookCli(['stop', '--provider', 'antigravity'], io)).toBe(0);
+    expect(JSON.parse(io.writeStdout.mock.calls[0]?.[0])).toEqual({
+      decision: 'continue',
+      reason: `antigravity ${realpathSync(stateDir)} agy-1`,
+    });
+  });
+
+  it.each([
+    { terminationReason: 'USER_CANCELED' },
+    { terminationReason: 'ERROR' },
+    { terminationReason: 'TERMINAL_CUSTOM_HOOK' },
+    { terminationReason: 'INJECTED_RESPONSE' },
+    { terminationReason: 'TERMINAL_STEP_TYPE' },
+    { terminationReason: 'MAX_INVOCATIONS' },
+    { terminationReason: 'MAX_FORCED_INVOCATIONS' },
+    { terminationReason: 'MAX_TOKEN_BUDGET_EXCEEDED' },
+    { terminationReason: 'no_tool_call' },
+    { terminationReason: 'normal' },
+    { terminationReason: undefined },
+    { fullyIdle: false },
+    { fullyIdle: undefined },
+  ])('refreshes and checks the turn without continuing an Antigravity Stop %j', async (fields) => {
+    const answer = '{"decision":"continue","reason":"more"}';
+    const d = deps({ started: true, status: 0, stdout: answer }, async () => answer);
+    const warn = vi.fn();
+    const refreshCheckpoint = vi.fn();
+    const input = JSON.stringify({ ...antigravityStop(), ...fields });
+    const result = await stopDispatch(
+      input,
+      {},
+      { ...d.deps, provider: 'antigravity', warn, refreshCheckpoint },
+    );
+    expect(JSON.parse(result.stdout)).toEqual({ decision: '' });
+    expect(d.runTick).not.toHaveBeenCalled();
+    expect(refreshCheckpoint).toHaveBeenCalledWith(input);
+    expect(d.askEnforce).toHaveBeenCalledWith(input);
+    expect(warn).not.toHaveBeenCalled();
+  });
+
+  it('warns on an unrecognised Antigravity payload instead of ticking a different session', async () => {
+    const d = deps({ started: true, status: 0, stdout: '' });
+    for (const input of [
+      '{',
+      '{}',
+      '{"conversationId":4}',
+      '{"conversationId":"one","cwd":{}}',
+      '{"conversationId":"one","cwd":"../wrong"}',
+      '{"session_id":"one","conversationId":"two"}',
+    ]) {
+      const warn = vi.fn();
+      expect(
+        JSON.parse(
+          (await stopDispatch(input, {}, { ...d.deps, provider: 'antigravity', warn })).stdout,
+        ),
+      ).toEqual({ decision: '' });
+      expect(warn).toHaveBeenCalledWith(expect.stringContaining('Antigravity Stop'));
+    }
+    expect(d.runTick).not.toHaveBeenCalled();
+  });
+
+  it('answers idle and held Antigravity Stops without continuing and retries by conversationId', async () => {
+    const input = JSON.stringify(antigravityStop());
+    const dispatch = async (run: TickRun) => {
+      const hooks = { ...deps(run).deps, provider: 'antigravity' } as const;
+      return JSON.parse((await stopDispatch(input, {}, hooks)).stdout);
+    };
+    expect(await dispatch({ started: true, status: 0, stdout: '' })).toEqual({ decision: '' });
+    expect(await dispatch({ started: true, status: 0, stdout: '{"final":false}' })).toEqual({
+      decision: '',
+    });
+    const interrupted = { started: true, status: null, stdout: '' };
+    expect((await dispatch(interrupted)).decision).toBe('continue');
+    expect((await dispatch(interrupted)).decision).toBe('continue');
+    expect((await dispatch(interrupted)).decision).toBe('');
+  });
+
   it.each(['.cleo', '.opencode'])('Kimi Stop ticks %s/goals with its provider', async (dir) => {
     const { runHookCli } = await import('../hook-entry.js');
     mkdirSync(join(stateDir, dir, 'goals'), { recursive: true });
@@ -1352,6 +1482,90 @@ describe('stopDispatch (T13796)', () => {
       mkdirSync(join(cwd, '.cleo', 'goals'), { recursive: true });
       const input = JSON.stringify({ session_id: 's', cwd });
       await stopDispatch(input, env, { ...real, stateDir, runTick });
+      expect(runTick).toHaveBeenCalledOnce();
+    } finally {
+      vi.unstubAllEnvs();
+    }
+  });
+
+  it.each([
+    'claude-code',
+    'kimi',
+  ] as const)('%s: symlinked or trailing-slash HOME still stops at home before ~/.cleo/goals (T15742)', async (provider) => {
+    const realHome = join(stateDir, 'real-home');
+    const homeLink = join(stateDir, 'home-link');
+    const plain = join(realHome, 'plain');
+    mkdirSync(join(realHome, '.cleo', 'goals'), { recursive: true });
+    mkdirSync(join(realHome, '.opencode', 'goals'), { recursive: true });
+    mkdirSync(plain, { recursive: true });
+    symlinkSync(realHome, homeLink);
+
+    for (const configuredHome of [homeLink, `${realHome}/`, `${homeLink}/`]) {
+      vi.stubEnv('HOME', configuredHome);
+      vi.stubEnv('USERPROFILE', configuredHome);
+      try {
+        const env = {
+          CLEO_AGENT_ROLE: 'worker',
+          CLEO_ASK_ENFORCE: 'off',
+          CLEO_GOAL_TICK_COMMAND: 'exit 0',
+        };
+        const real = processStopDispatchDeps(provider, env);
+        const runTick = vi.fn(real.runTick);
+        for (const dir of [plain, join(homeLink, 'plain'), realHome, homeLink]) {
+          expect(hasGoalWorkspace(JSON.stringify({ cwd: dir }), env)).toBe(false);
+          expect(
+            await stopDispatch(JSON.stringify({ session_id: 's', cwd: dir }), env, {
+              ...real,
+              stateDir,
+              runTick,
+            }),
+          ).toEqual({ stdout: '' });
+        }
+        expect(runTick).not.toHaveBeenCalled();
+      } finally {
+        vi.unstubAllEnvs();
+      }
+    }
+
+    // On case-insensitive filesystems (macOS APFS / Windows), a different-case
+    // cwd under HOME (e.g. HOME=.../real-home vs cwd=.../REAL-HOME/plain) must
+    // still canonicalize via realpathSync.native and stop at home, matching Rust.
+    const upperHome = join(stateDir, 'REAL-HOME');
+    if (existsSync(upperHome)) {
+      vi.stubEnv('HOME', realHome);
+      vi.stubEnv('USERPROFILE', realHome);
+      try {
+        const env = {
+          CLEO_AGENT_ROLE: 'worker',
+          CLEO_ASK_ENFORCE: 'off',
+          CLEO_GOAL_TICK_COMMAND: 'exit 0',
+        };
+        const upperPlain = join(upperHome, 'plain');
+        expect(hasGoalWorkspace(JSON.stringify({ cwd: upperPlain }), env)).toBe(false);
+        expect(stopInsideCleoProject(JSON.stringify({ cwd: upperPlain }), env)).toBe(false);
+      } finally {
+        vi.unstubAllEnvs();
+      }
+    }
+
+    // Outside a CLEO project, a plain folder's own .opencode/goals still ticks for Claude and Kimi.
+    mkdirSync(join(plain, '.opencode', 'goals'), { recursive: true });
+    vi.stubEnv('HOME', `${homeLink}/`);
+    vi.stubEnv('USERPROFILE', `${homeLink}/`);
+    try {
+      const env = {
+        CLEO_AGENT_ROLE: 'worker',
+        CLEO_ASK_ENFORCE: 'off',
+        CLEO_GOAL_TICK_COMMAND: 'exit 0',
+      };
+      const real = processStopDispatchDeps(provider, env);
+      const runTick = vi.fn(real.runTick);
+      expect(hasGoalWorkspace(JSON.stringify({ cwd: plain }), env)).toBe(true);
+      await stopDispatch(JSON.stringify({ session_id: 's', cwd: plain }), env, {
+        ...real,
+        stateDir,
+        runTick,
+      });
       expect(runTick).toHaveBeenCalledOnce();
     } finally {
       vi.unstubAllEnvs();

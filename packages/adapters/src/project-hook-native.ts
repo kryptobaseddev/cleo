@@ -1,4 +1,5 @@
 /** Provider payload and response adapters for shared project checks (T13344). */
+import { basename, dirname } from 'node:path';
 import type { HookJsonValue } from '@cleocode/contracts/heavy-command-hook.js';
 import type {
   ProjectHookNativeRequest,
@@ -48,11 +49,43 @@ export function nativeProjectHookOptions(argv: readonly string[]) {
   return { source, provider, event } as const;
 }
 
+/** Select the startup protocol from trusted host arguments, including for a malformed payload. */
+export function nativeLeadStartup(argv: readonly string[], cwd: string) {
+  const { source, event, provider } = nativeProjectHookOptions(argv);
+  if (source !== 'agent' || event !== 'SessionStart') return;
+  if (provider === 'antigravity') {
+    // Native project hooks run in .agents. Only its parent can be the workspace.
+    return {
+      cwd: basename(cwd) === '.agents' ? dirname(cwd) : cwd,
+      render: (context: string, diagnostic = '') =>
+        JSON.stringify({
+          injectSteps: [
+            {
+              userMessage: diagnostic
+                ? context + '\nUntrusted project check data\n' + diagnostic.trim()
+                : context,
+            },
+          ],
+        }) + '\n',
+    };
+  }
+  if (provider !== 'claude-code' && provider !== 'codex' && provider !== 'kimi') return;
+  return {
+    cwd,
+    render: (additionalContext: string, diagnostic = '') =>
+      JSON.stringify({
+        ...JSON.parse(diagnostic || '{}'),
+        hookSpecificOutput: { hookEventName: 'SessionStart', additionalContext },
+      }) + '\n',
+  };
+}
+
 /** Normalize actual Git ref updates or native agent JSON; no Claude environment dependency. */
 export function normalizeNativeProjectHook(
   argv: readonly string[],
   body: string,
   cwd: string,
+  validateLeadStartup = false,
 ): ProjectHookNativeRequest {
   if (Buffer.byteLength(body) > 262144) throw new Error('HOOK_INPUT_TOO_LARGE');
   const { source, provider, event } = nativeProjectHookOptions(argv);
@@ -75,6 +108,18 @@ export function normalizeNativeProjectHook(
     };
   const payload = JSON.parse(body || '{}') as HookJsonValue;
   if (!object(payload)) throw new Error('HOOK_AGENT_INPUT_INVALID');
+  const nativeEvent = provider === 'antigravity' ? payload.hookEventName : payload.hook_event_name;
+  if (
+    validateLeadStartup &&
+    event === 'SessionStart' &&
+    (provider === 'antigravity' || provider === 'kimi') &&
+    (nativeEvent !== event ||
+      (payload.cwd !== undefined && typeof payload.cwd !== 'string') ||
+      (provider === 'antigravity' &&
+        (!payload.cwd ||
+          (payload.rootConversationId && payload.rootConversationId !== payload.conversationId))))
+  )
+    throw new Error('HOOK_AGENT_INPUT_INVALID');
   const sessionId = payload.session_id;
   const nativeSession =
     typeof sessionId === 'string' &&
@@ -86,7 +131,7 @@ export function normalizeNativeProjectHook(
   return {
     cwd: typeof payload.cwd === 'string' ? payload.cwd : cwd,
     provider,
-    nativeEvent: typeof payload.hook_event_name === 'string' ? payload.hook_event_name : event,
+    nativeEvent: typeof nativeEvent === 'string' ? nativeEvent : event,
     input: {
       schemaVersion: 1,
       source,

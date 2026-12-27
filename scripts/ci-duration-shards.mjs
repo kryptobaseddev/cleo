@@ -7,31 +7,32 @@
  *
  *   - Main's unit shards write each file's duration (`ci-flaky-quarantine.mjs
  *     run --timings`) and upload it as a `test-timings-*` artifact.
- *   - `fetch` (the `changes` job, ONCE per run) downloads those artifacts from
- *     the newest completed main run that has them and merges them into one
- *     file. Every shard reads that same file, so all shards compute the same
+ *   - `fetch` (in `changes` or the shared macOS build) downloads those artifacts
+ *     once per OS from main and merges them into one file per OS.
+ *     Every shard for that OS reads the same file and computes the same
  *     partition; a per-shard fetch could disagree and drop or repeat files.
  *   - `ci-duration-sequencer.mjs` (vitest's `sequence.sequencer`) partitions
  *     the files with {@link partitionByDuration} when `VITEST_SHARD_TIMINGS`
  *     names a file with timings, and falls back to vitest's file-count split
  *     when it does not.
  *
- * Usage: ci-duration-shards.mjs fetch --out <file>
+ * Usage: ci-duration-shards.mjs fetch [--macos] --out <file>
  *   Never fails: no data (or a `gh` error) writes `{"files":{}}`, the fallback.
  *
  * @task T14369
  */
 
 import { spawnSync } from 'node:child_process';
-import { mkdtempSync, readdirSync, readFileSync, statSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
+import { MACOS_SHARDS } from './ci-platform-matrix.mjs';
 
 /** Artifact name prefix the unit shards upload their timings under. */
 export const TIMINGS_ARTIFACT_PREFIX = 'test-timings-';
 
-/** Completed main runs `fetch` tries, newest first, before giving up. */
+/** Completed Linux CI runs to try, newest first. */
 export const MAX_RUNS_TRIED = 5;
 
 /**
@@ -203,17 +204,18 @@ function jsonFiles(/** @type {string} */ dir) {
 }
 
 /**
- * The `fetch` subcommand: merged timings of the newest completed main run of
- * ci.yml (push or nightly) that uploaded any, or none.
+ * Read main's measurements. A failed macOS run can still have all the timings.
+ * Skip partial snapshots so a missing shard cannot hide the slowest files.
  *
+ * @param {boolean} macos - Prefer macos-main.yml over Linux CI (T12768).
  * @returns {{ files: Record<string, number>, runId: number | null }}
  */
-export function fetchTimings() {
+export function fetchTimings(macos = false) {
   const listed = gh([
     'run',
     'list',
     '--workflow',
-    'ci.yml',
+    macos ? 'macos-main.yml' : 'ci.yml',
     '--branch',
     'main',
     '--status',
@@ -230,23 +232,38 @@ export function fetchTimings() {
   } catch {
     runs = [];
   }
-  const candidates = runs
-    .filter((r) => r.event === 'push' || r.event === 'schedule')
-    .slice(0, MAX_RUNS_TRIED);
+  const candidates = macos
+    ? runs
+    : runs.filter((r) => r.event === 'schedule' || r.event === 'push').slice(0, MAX_RUNS_TRIED);
   for (const run of candidates) {
     const dir = mkdtempSync(path.join(tmpdir(), 'shard-timings-'));
-    const ok = gh([
-      'run',
-      'download',
-      String(run.databaseId),
-      '--pattern',
-      `${TIMINGS_ARTIFACT_PREFIX}*`,
-      '--dir',
-      dir,
-    ]);
-    if (ok === null) continue;
-    const files = mergeTimings(jsonFiles(dir).map((f) => readTimingsFile(f) ?? {}));
-    if (Object.keys(files).length > 0) return { files, runId: run.databaseId };
+    try {
+      const ok = gh([
+        'run',
+        'download',
+        String(run.databaseId),
+        '--pattern',
+        `${TIMINGS_ARTIFACT_PREFIX}*`,
+        '--dir',
+        dir,
+      ]);
+      if (ok === null) continue;
+      const paths = macos
+        ? Array.from({ length: MACOS_SHARDS }, (_, i) =>
+            path.join(dir, `${TIMINGS_ARTIFACT_PREFIX}macos-latest-${i + 1}`, 'test-timings.json'),
+          )
+        : jsonFiles(dir);
+      const maps = paths.map(readTimingsFile);
+      if (macos && maps.includes(null)) continue;
+      const files = mergeTimings(maps.filter((m) => m !== null));
+      if (Object.keys(files).length > 0) return { files, runId: run.databaseId };
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  }
+  if (macos) {
+    console.warn('No complete macOS timings on main. Trying Linux CI timings.');
+    return fetchTimings();
   }
   return { files: {}, runId: null };
 }
@@ -256,10 +273,10 @@ function main() {
   const i = rest.indexOf('--out');
   const out = i === -1 ? undefined : rest[i + 1];
   if (sub !== 'fetch' || !out) {
-    console.error('usage: ci-duration-shards.mjs fetch --out <file>');
+    console.error('usage: ci-duration-shards.mjs fetch [--macos] --out <file>');
     return 2;
   }
-  const { files, runId } = fetchTimings();
+  const { files, runId } = fetchTimings(rest.includes('--macos'));
   writeFileSync(out, `${JSON.stringify({ runId, files })}\n`);
   const n = Object.keys(files).length;
   console.log(

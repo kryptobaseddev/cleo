@@ -91,11 +91,9 @@ runs `cleo doctor release-readiness`. The required `CI` check includes
 `Changeset Lint` independently. A push to `main` or a release dispatch does
 not trigger Release Readiness.
 
-**macOS on main.** `macos-main.yml` builds and runs eight floor shards.
-Check its triggers on the revision under review. With `push.paths`, it runs
-on matching pushes to `main` and nightly at 07:41 UTC. The six-hour schedule
-(T15791) drops the push trigger and runs at 01:41, 07:41, 13:41 and 19:41 UTC.
-To check between runs, use `gh workflow run macos-main.yml --ref main`.
+**macOS on main.** `macos-main.yml` builds and runs eight unit shards every
+six hours at 01:41, 07:41, 13:41 and 19:41 UTC. A push does not start this
+workflow. To check between runs, use `gh workflow run macos-main.yml --ref main`.
 A failure on `main` opens or updates the `macos-regression` issue. Neither PR
 merges nor release preparation wait for this scheduled check.
 

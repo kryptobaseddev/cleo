@@ -295,8 +295,8 @@ export async function cleoGo(params: CleoGoParams = {}): Promise<EngineResult<Cl
 
 /**
  * The CLEO Goal runtime and the next step: `/goal start <slug>` when its bin
- * resolves, else the install commands (`cleo goal install` writes only the
- * project's harness config).
+ * resolves, else the install command, then `cleo goal start`, which connects the
+ * harness itself (T15908).
  */
 function goalRuntimeHandoff(slug: string | null): GoalRuntimeHandoff {
   const bin = resolveGoalBin();
@@ -308,11 +308,11 @@ function goalRuntimeHandoff(slug: string | null): GoalRuntimeHandoff {
       next: start ? `In your harness, run: ${start}` : 'CLEO Goal is installed.',
     };
   }
-  const install = [GOAL_INSTALL_COMMAND, 'cleo goal install --harness opencode'];
+  const install = [GOAL_INSTALL_COMMAND];
   return {
     installed: false,
     install,
-    next: `CLEO Goal is not installed: run ${install.join(', then ')}${start ? `; then in your harness run: ${start}` : ''}`,
+    next: `CLEO Goal is not installed: run ${install.join(', then ')}${slug ? `; then run: cleo goal start ${slug}` : ''}`,
   };
 }
 

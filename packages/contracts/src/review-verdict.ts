@@ -26,15 +26,15 @@ export interface ReviewPacketCriterion {
  * reach the reviewer.
  */
 export interface ReviewPacket {
-  /** The PR. */
+  /** The PR number, or zero for local evidence. */
   prNumber: number;
-  /** The PR head the diff was taken at (`headRefOid`). */
+  /** The PR head (`headRefOid`) or the local evidence digest. */
   headSha: string;
   /** The task under review. */
   taskId: string;
   /** The task's criteria, in ordinal order. */
   acs: ReviewPacketCriterion[];
-  /** The PR diff at `headSha`, without the paths in `withheldPaths`. */
+  /** The PR diff without withheld paths, or the local evidence as canonical JSON. */
   diff: string;
   /** Changed paths left out of `diff` because they carry the author's own account (changesets). */
   withheldPaths: string[];
@@ -97,9 +97,9 @@ export interface ReviewVerdict {
    * before this field existed has none.
    */
   acTextSha256?: string;
-  /** The PR. */
+  /** The PR number, or zero for local evidence. */
   prNumber: number;
-  /** The PR head the reviewer judged (`headRefOid`), never the merge sha. */
+  /** The PR head the reviewer judged (`headRefOid`) or the local evidence digest. */
   headSha: string;
   /** Whether the diff implements the criterion. */
   verdict: 'met' | 'unmet';

@@ -21,8 +21,13 @@ import { type EngineResult, engineError, engineSuccess } from '../engine-result.
 import { cleoErrorToEngineResult } from '../errors-to-engine.js';
 import { getTaskAccessor } from '../store/data-accessor.js';
 import { resolveBoundSession } from '../store/session-store.js';
-import { claimClockNow, isLiveClaim, resolveClaimMode } from '../store/task-claim.js';
-import { resolveClaimant } from '../task-work/claims.js';
+import {
+  claimClockNow,
+  isLiveClaim,
+  resolveClaimMode,
+  sameClaimAgent,
+} from '../store/task-claim.js';
+import { resolveClaimAgent, resolveClaimant } from '../task-work/claims.js';
 import type { DepGraphValidateResult, DepValidateScope } from './dep-graph-validator.js';
 import { runValidation } from './dep-graph-validator.js';
 import type { RankingChange } from './ranking-audit.js';
@@ -557,8 +562,17 @@ export async function taskClaimShow(
       () => null,
     );
     const caller = bound?.session.id ?? null;
+    const agent = resolveClaimAgent(bound?.session);
+    let callerState: TasksClaimShowResult['callerState'] = 'unknown';
+    if (!claim) callerState = 'unclaimed';
+    else if (!live) callerState = 'expired';
+    else if (caller && (claim.sessionId !== caller || !sameClaimAgent(claim.agentId, agent)))
+      callerState = 'other';
+    // An unnamed side is compatible for legacy writes but does not identify a worker.
+    else if (caller && claim.agentId && agent) callerState = 'held';
     return engineSuccess({
       taskId,
+      callerState,
       claimed: claim !== undefined,
       live,
       expired: claim !== undefined && !live,

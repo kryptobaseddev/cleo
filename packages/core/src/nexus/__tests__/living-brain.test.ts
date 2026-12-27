@@ -872,11 +872,15 @@ describe('living-brain SDK', () => {
         return content;
       });
       try {
+        vi.useFakeTimers({ toFake: ['Date', 'setTimeout', 'clearTimeout'] });
         const pending = assessKnowledgeCoverage(projectRoot);
         expect(
           await Promise.race([started.then(() => 'read'), pending.then(() => 'finished')]),
         ).toBe('read');
+        vi.advanceTimersByTime(2000);
         const coverage = await pending;
+        // The wall clock can still be a millisecond behind when the timer fires.
+        vi.setSystemTime(Date.now() - 1);
         expect(coverage).toMatchObject({
           status: 'partial',
           maintenanceState: 'pending',
@@ -908,6 +912,7 @@ describe('living-brain SDK', () => {
       } finally {
         finishRead(Buffer.from(fixture.content));
         reader.mockRestore();
+        vi.useRealTimers();
       }
     });
 

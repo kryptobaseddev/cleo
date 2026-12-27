@@ -97,7 +97,12 @@ import { createTaskCommandContext } from './command-context.js';
 import { commandGateCmdProblem } from './command-gate-cmd.js';
 import { testGateArgv } from './command-line.js';
 import { resolveCanonicalProjectRoot } from './evidence.js';
-import { resolveEvidenceRepository, resolveEvidenceTree } from './evidence-tree.js';
+import {
+  evidenceChangeDrift,
+  gitOut,
+  resolveEvidenceRepository,
+  resolveEvidenceTree,
+} from './evidence-tree.js';
 import {
   buildGateCacheEntryBody,
   captureGateCacheState,
@@ -529,7 +534,7 @@ export async function captureGateInputs(
  * points into this project's `.git/worktrees/` is treated as a worktree. That
  * grants nothing a copy of the checkout would not: its typed results are only
  * carried to another tree by content (tracked inputs must hash identically and
- * the recorded HEAD must be merged there).
+ * the recorded change must be merged there).
  *
  * T13649: the evidence declaration (`CLEO_EVIDENCE_GIT_ROOT`, `GIT_WORK_TREE`
  * or `evidence.gitRoot`) is consulted first, as `resolveEvidenceExecutionRoot`
@@ -874,29 +879,6 @@ async function runGateBatch(
 }
 
 /**
- * `git` read in `cwd`; `null` on a non-zero exit or when git is unavailable.
- * Ambient `GIT_DIR`/`GIT_WORK_TREE` are dropped (T13695): the tree is resolved
- * explicitly ({@link resolveTypedGateRoot}), so an inherited repo pointer may
- * only ever make it read another repository.
- */
-function gitOut(cwd: string, args: readonly string[]): string | null {
-  try {
-    return execFileSync(
-      'git',
-      args,
-      boundedExecOptions({
-        cwd,
-        encoding: 'utf-8',
-        env: discoveryEnv(),
-        stdio: ['ignore', 'pipe', 'ignore'],
-      }),
-    ).trim();
-  } catch {
-    return null;
-  }
-}
-
-/**
  * The key a merged-CI proof of one typed gate is stored under (T14484): the
  * task and the gate's requirement id (its acceptance index when it has none).
  *
@@ -1112,13 +1094,19 @@ function reverifyCommand(task: Task, tree: string, storeRoot: string): string {
   );
 }
 
-/**
- * Accept a result bound in ANOTHER tree of this project (T12625): the verified
- * tree was clean, its HEAD is an ancestor of the completing HEAD (the verified
- * commit has been merged here), and the inputs recompute to the same
- * tree-relative digest. The recorded tree itself is never entered — worktrees
- * are auto-cleaned after merge.
- */
+/** A squash or rebase must carry the clean tree or every path of the verified change. */
+function mergeCarriesPass(tree: string, bound: AcceptanceGateTreeBinding, merge: string): boolean {
+  if (!bound.clean || !bound.treeHash || (bound.mergeSha && bound.mergeSha !== merge)) return false;
+  if (gitOut(tree, ['rev-parse', `${bound.headSha}^{tree}`]) !== bound.treeHash) return false;
+  if (gitOut(tree, ['rev-parse', `${merge}^{tree}`]) === bound.treeHash) return true;
+  return (
+    !!bound.baseSha &&
+    gitOut(tree, ['merge-base', bound.headSha, merge]) === bound.baseSha &&
+    evidenceChangeDrift(tree, bound.baseSha, bound.headSha, merge)?.length === 0
+  );
+}
+
+/** Revalidate the clean change and its inputs, returning the PR merge used in place of ancestry. */
 function assertTreeEquivalent(
   task: Task,
   gateLabel: string,
@@ -1127,21 +1115,18 @@ function assertTreeEquivalent(
   projectRoot: string,
   invocation: AcceptanceGateInvocation | undefined,
   artifacts: readonly AcceptanceGateArtifact[],
-): void {
-  const fix = reverifyCommand(task, tree, projectRoot);
+): string | undefined {
+  const implemented = task.verification?.evidence?.implemented?.atoms ?? [];
+  const fix = implemented.some((atom) => atom.kind === 'pr')
+    ? rebindCommand(task, tree, projectRoot)
+    : `${reverifyCommand(task, tree, projectRoot)} --run-typed`;
   const mergeCommit = mergedGateCommit(tree);
   if (mergeCommit) {
-    const verifiedTree = gitOut(tree, ['rev-parse', `${bound.headSha}^{tree}`]);
-    const mergeTree = gitOut(tree, ['rev-parse', `${mergeCommit}^{tree}`]);
     if (
-      bound.clean &&
-      verifiedTree !== null &&
-      verifiedTree === mergeTree &&
-      bound.treeHash === verifiedTree &&
-      (!bound.mergeSha || bound.mergeSha === mergeCommit) &&
+      mergeCarriesPass(tree, bound, mergeCommit) &&
       treeInputsHash(tree, invocation, artifacts) === bound.inputsHash
     )
-      return;
+      return mergeCommit;
     // @sync-invariant none:input-shape a stored typed pass must prove the immutable merge inputs before completion
     throw new TypedRevalidationError(
       `Typed requirement ${gateLabel} ${bound.treeHash ? `inputs do not match merge commit ${mergeCommit.slice(0, 12)}` : 'has no recorded tree hash; re-run verification to migrate the stored pass'}`,
@@ -1165,11 +1150,27 @@ function assertTreeEquivalent(
       `Typed requirement ${gateLabel} was verified on a dirty tree at ${bound.headSha.slice(0, 12)}; its result cannot be carried to ${tree}`,
       fix,
     );
-  if (gitOut(tree, ['merge-base', '--is-ancestor', bound.headSha, 'HEAD']) === null)
-    throw new TypedRevalidationError(
-      `Typed requirement ${gateLabel} was verified at ${bound.headSha.slice(0, 12)}, which is not in ${tree}'s HEAD — merge the verified commit first, or re-verify here`,
-      fix,
-    );
+  let carried: string | undefined;
+  if (gitOut(tree, ['merge-base', '--is-ancestor', bound.headSha, 'HEAD']) === null) {
+    for (const atom of implemented) {
+      if (
+        atom.kind === 'pr' &&
+        atom.taskId === task.id &&
+        atom.headSha === bound.headSha &&
+        /^[0-9a-f]{40}$/.test(atom.mergeCommitSha) &&
+        gitOut(tree, ['merge-base', '--is-ancestor', atom.mergeCommitSha, 'HEAD']) !== null &&
+        mergeCarriesPass(tree, bound, atom.mergeCommitSha)
+      ) {
+        carried = atom.mergeCommitSha;
+        break;
+      }
+    }
+    if (!carried)
+      throw new TypedRevalidationError(
+        `Typed requirement ${gateLabel} was verified at ${bound.headSha.slice(0, 12)}, which is not in ${tree}'s HEAD — record the merged PR or re-run the typed gates here`,
+        fix,
+      );
+  }
   if (treeInputsHash(tree, invocation, artifacts) !== bound.inputsHash)
     throw new TypedRevalidationError(
       `Typed requirement ${gateLabel} inputs changed since verification (${tree})`,
@@ -1179,43 +1180,26 @@ function assertTreeEquivalent(
   // is still there — a later revert leaves the ancestry and the declared gate
   // inputs intact. Every path the verified change touched must still hold the
   // verified bytes here. Without a recorded fork point the change set is
-  // unknown, so the result is not carried across trees at all.
+  // unknown, so only an exact tree match on the recorded PR can stand.
+  if (carried && gitOut(tree, ['rev-parse', 'HEAD^{tree}']) === bound.treeHash) return carried;
+  if (!carried && bound.baseSha === bound.headSha) return;
   if (!bound.baseSha)
     throw new TypedRevalidationError(
       `Typed requirement ${gateLabel} has no recorded fork point, so the verified change cannot be compared in ${tree}`,
       fix,
     );
-  // --no-renames: a rename is listed as the old path's deletion AND the new
-  // path's addition, so a renamed-away path later re-added here is caught.
-  const changed = gitOut(tree, [
-    'diff',
-    '--name-only',
-    '--no-renames',
-    bound.baseSha,
-    bound.headSha,
-  ]);
-  if (changed === null)
+  const drift = evidenceChangeDrift(tree, bound.baseSha, bound.headSha, 'HEAD');
+  if (drift === null)
     throw new TypedRevalidationError(
       `Typed requirement ${gateLabel}: cannot read the verified change ${bound.baseSha.slice(0, 12)}..${bound.headSha.slice(0, 12)} in ${tree}`,
       fix,
     );
-  const paths = changed.split('\n').filter(Boolean);
-  if (paths.length > 0) {
-    const drift = gitOut(tree, [
-      'diff',
-      '--name-only',
-      '--no-renames',
-      bound.headSha,
-      'HEAD',
-      '--',
-      ...paths,
-    ]);
-    if (drift === null || drift !== '')
-      throw new TypedRevalidationError(
-        `Typed requirement ${gateLabel}: the verified change was changed on ${tree} since verification: ${(drift ?? 'unreadable').split('\n').join(', ')}`,
-        fix,
-      );
-  }
+  if (drift.length)
+    throw new TypedRevalidationError(
+      `Typed requirement ${gateLabel}: the verified change was changed on ${tree} since verification: ${drift.join(', ')}`,
+      fix,
+    );
+  return carried;
 }
 
 /**
@@ -1406,15 +1390,25 @@ function reusableStoredPass(
     was.criterionId !== binding.criterionId ||
     was.criterionHash !== binding.criterionHash ||
     was.gateHash !== binding.gateHash ||
-    !isDeepStrictEqual(was.invocation, binding.invocation) ||
-    !isDeepStrictEqual(was.artifacts, binding.artifacts)
+    was.identity?.projectId !== binding.identity.projectId ||
+    was.identity?.projectRoot !== binding.identity.projectRoot
   )
     return null;
-  const mergeSha = mergedGateCommit(tree);
-  if (mergeSha) {
+  const sameInputs =
+    isDeepStrictEqual(was.invocation, binding.invocation) &&
+    isDeepStrictEqual(was.artifacts, binding.artifacts);
+  if (!sameInputs && !isCacheableGate(gate)) return null;
+  // The same checkout path can also have switched from the PR head to its squash.
+  const rewritten =
+    was.tree &&
+    binding.tree &&
+    was.tree.headSha !== binding.tree.headSha &&
+    gitOut(tree, ['merge-base', '--is-ancestor', was.tree.headSha, binding.tree.headSha]) === null;
+  let mergeSha: string | undefined;
+  if (mergedGateCommit(tree) || !sameInputs || was.tree?.mergeSha || rewritten) {
     if (!was.tree) return null;
     try {
-      assertTreeEquivalent(
+      mergeSha = assertTreeEquivalent(
         task,
         gate.req ?? String(index),
         was.tree,
@@ -1423,22 +1417,23 @@ function reusableStoredPass(
         binding.invocation,
         binding.artifacts,
       );
+      if (!sameInputs && !mergeSha) return null;
     } catch {
       return null;
     }
   }
-  const { binding: _old, source: _source, cachedAt: _cachedAt, ...observation } = stored;
   // Re-dated to now, as a cache hit is: a bound result may not precede its capture.
   return {
-    ...observation,
+    ...stored,
     index,
     binding: {
       ...binding,
       ...(was.tree ? { tree: { ...was.tree, ...(mergeSha ? { mergeSha } : {}) } } : {}),
     },
     checkedAt: new Date().toISOString(),
+    checkedBy: binding.identity.actor,
     source: 'cache',
-    cachedAt: was.capturedAt,
+    cachedAt: stored.cachedAt ?? was.capturedAt,
   };
 }
 
@@ -1698,7 +1693,7 @@ async function revalidateTypedResult(
     resolved && binding.invocation && !binding.invocation.environmentKeys
       ? legacyInvocation(gate, resolved, env)
       : resolved;
-  if (mergedGateCommit(tree) && isCacheableGate(gate)) {
+  if ((mergedGateCommit(tree) || binding.tree?.mergeSha) && isCacheableGate(gate)) {
     if (!binding.tree)
       // @sync-invariant none:input-shape legacy receipts without a captured tree cannot prove the merge tree
       throw new TypedRevalidationError(

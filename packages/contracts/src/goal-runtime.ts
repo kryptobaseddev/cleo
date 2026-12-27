@@ -10,9 +10,8 @@
  */
 
 /**
- * Environment variable naming the harness whose Stop the dispatcher is
- * answering (`claude-code`, `codex` or `kimi`), set on the `cleo-goal tick` child so
- * the tick can tell harnesses apart (T13884).
+ * Environment variable naming the target harness on start and the dispatching
+ * harness on Stop. The runtime decides which capabilities it provides.
  */
 export const GOAL_TICK_PROVIDER_ENV = 'CLEO_HOOK_PROVIDER';
 
@@ -46,7 +45,7 @@ export type GoalStartRole = 'owner' | 'orchestrator' | 'lead';
  * - `epic-spawn`: an orchestrator or lead spawned the session for an epic or saga
  * - `spawned-sessions`: a root session that spawned other sessions
  * - `agent-role`: a root session that declares its role in `CLEO_AGENT_ROLE`
- * - `project-lead`: AgentMBX names the session as the project's live lead
+ * - `project-lead`: the session is AgentMBX's live project lead, or holds the project office
  */
 export type GoalStartDelegationKind =
   | 'owner-session'
@@ -58,6 +57,8 @@ export type GoalStartDelegationKind =
 
 /** Who started a goal, for whom, and under which delegation. */
 export interface GoalStartProvenance {
+  /** Calling harness when the actor delegates the run to a different session. */
+  readonly originHarness?: string;
   readonly actor: { readonly sessionId: string; readonly role: GoalStartRole };
   /** The owner, or the session that delegated to the actor. */
   readonly onBehalfOf: { readonly sessionId: string | null; readonly role: GoalStartRole };
@@ -66,6 +67,18 @@ export interface GoalStartProvenance {
   readonly source: 'command';
   readonly command: string;
   readonly authority: 'guardrail';
+}
+
+/** How `cleo goal start` connected the harness's end-of-turn (Stop) hook to the goal (T15908). */
+export interface GoalStartWiring {
+  /** The harness as `cleo goal install --harness` names it; `null` when CLEO has no Stop hook for it. */
+  readonly harness: string | null;
+  /** What the start changed; `not-wired` when CLEO could not connect a hook. */
+  readonly status: 'installed' | 'updated' | 'unchanged' | 'not-wired';
+  /** The hook config file; `null` when not wired. */
+  readonly target: string | null;
+  /** What a person must still do, or check, for the goal to continue. */
+  readonly nextStep?: string;
 }
 
 /** A start in `.cleo/audit/goal-start.jsonl`. */

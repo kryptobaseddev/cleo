@@ -91,7 +91,9 @@ import {
 import { type SchemaObjectType, schemaObjectExists, tableColumns } from './sqlite-native.js';
 import { readSyncFlags } from './sync/flags.js';
 import {
+  atomicDdl,
   hasTriggerSuspendTable,
+  normalizeSql,
   ownedTriggerDdl,
   TRIGGER_SUSPEND_TABLE_DDL,
 } from './sync/trigger-classes.js';
@@ -2643,7 +2645,7 @@ export function brainFtsUpdateTriggerSql(table: string): string {
 }
 
 /**
- * The brain FTS update triggers still in their unscoped form, the ones
+ * The brain FTS update triggers whose scope or body differs from the DDL
  * {@link upgradeBrainFtsUpdateTriggers} rewrites (T14210: the open-time
  * at-head read). Read-only.
  *
@@ -2657,11 +2659,17 @@ export function unscopedBrainFtsUpdateTriggers(db: DatabaseSync): string[] {
       "SELECT name, sql FROM main.sqlite_master WHERE type = 'trigger' AND name IN (?, ?, ?, ?)",
     )
     .all(...BRAIN_FTS.map((f) => `${f.table}_au`)) as Array<{ name: string; sql: string }>;
-  return live.filter(({ sql }) => !/\bAFTER\s+UPDATE\s+OF\b/i.test(sql)).map(({ name }) => name);
+  return live
+    .filter(({ name, sql }) => {
+      // SQLite removes IF NOT EXISTS when it stores the CREATE statement.
+      const expected = brainFtsUpdateTriggerSql(name.slice(0, -3)).replace(' IF NOT EXISTS', '');
+      return normalizeSql(sql) !== normalizeSql(expected);
+    })
+    .map(({ name }) => name);
 }
 
 /**
- * Rewrite every existing unscoped brain FTS update trigger to its scoped form.
+ * Restore each changed FTS update trigger and any content its old body missed.
  * A store without the trigger is left alone (the FTS tables are created
  * lazily by `ensureFts5Tables`). Idempotent; one `sqlite_master` read when
  * there is nothing to do.
@@ -2670,20 +2678,17 @@ export function unscopedBrainFtsUpdateTriggers(db: DatabaseSync): string[] {
  * @returns The triggers rewritten.
  */
 export function upgradeBrainFtsUpdateTriggers(db: DatabaseSync): string[] {
-  const rewritten: string[] = [];
-  for (const name of unscopedBrainFtsUpdateTriggers(db)) {
-    const table = name.slice(0, -'_au'.length);
-    db.exec('SAVEPOINT brain_fts_au');
-    try {
-      db.exec(`DROP TRIGGER ${name}`);
+  const rewritten = unscopedBrainFtsUpdateTriggers(db);
+  if (rewritten.length === 0) return rewritten;
+  atomicDdl(db, () => {
+    for (const name of rewritten) {
+      const table = name.slice(0, -3);
+      db.exec(`DROP TRIGGER main.${name}`);
       db.exec(brainFtsUpdateTriggerSql(table));
-      db.exec('RELEASE brain_fts_au');
-    } catch (err) {
-      db.exec('ROLLBACK TO brain_fts_au');
-      db.exec('RELEASE brain_fts_au');
-      throw err;
+      if (hasTable(db, `${table}_fts`)) {
+        db.exec(`INSERT INTO main.${table}_fts(${table}_fts) VALUES('rebuild')`);
+      }
     }
-    rewritten.push(name);
-  }
+  });
   return rewritten;
 }

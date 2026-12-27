@@ -1097,6 +1097,7 @@ const _docsTypedHandler = defineTypedHandler<DocsTypedOps>('docs', {
   // ── docs.add ───────────────────────────────────────────────────────────────
 
   add: async (params) => {
+    const startedAt = Date.now();
     const {
       ownerId,
       file: filePath,
@@ -1156,6 +1157,8 @@ const _docsTypedHandler = defineTypedHandler<DocsTypedOps>('docs', {
           projectRoot,
           rawAttachedBy ?? 'cleo-docs-add',
           randomUUID(),
+          undefined,
+          startedAt,
         );
         try {
           // T10159 (Saga T9855 / Epic T10157) — resolve the literal `AUTO` token

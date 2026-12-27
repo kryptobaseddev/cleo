@@ -931,6 +931,12 @@ export interface SessionRegisteredJobs {
  * background jobs whose process is gone (T14923).
  */
 export type SessionResumeResult = Session & {
+  /** Last focused task and an independent lease observation. An unavailable read is unknown. */
+  focusClaim?: {
+    taskId: string;
+    state: import('./tasks.js').TasksClaimShowResult['callerState'];
+    check: string;
+  };
   /** Job counts and explicit restart holds from this project. */
   registeredJobs?: SessionRegisteredJobs;
   /**

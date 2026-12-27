@@ -9,6 +9,7 @@ import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from 'nod
 import { tmpdir } from 'node:os';
 import { delimiter, join } from 'node:path';
 import type { Session, Task } from '@cleocode/contracts';
+import type { ResumeLeadView } from '@cleocode/contracts/resume.js';
 import { awaitBackgroundOps } from '@cleocode/core/store/background-ops';
 import { getTaskAccessor } from '@cleocode/core/store/data-accessor';
 import { closeAllDatabases, getNativeTasksDb } from '@cleocode/core/store/sqlite';
@@ -19,6 +20,7 @@ import { runCommand } from 'citty';
 import { afterAll, afterEach, beforeAll, expect, it, vi } from 'vitest';
 import { resumeCommand } from '../commands/resume.js';
 import { runProjectHookCli } from '../project-hook-entry.js';
+import { parseSoleEnvelope } from './helpers/envelope.js';
 
 const output = vi.hoisted(() => vi.fn());
 vi.mock('../renderers/index.js', () => ({ cliOutput: output, cliError: vi.fn() }));
@@ -204,17 +206,23 @@ async function resume(...rawArgs: string[]) {
 }
 
 /** The evidence line and the greeting a native lead startup hook sends. */
-async function startupHook() {
+async function startupHook(provider = 'claude-code') {
   const writeStdout = vi.fn<(value: string) => void>();
-  await runProjectHookCli(['--provider', 'claude-code', '--event', 'SessionStart'], {
-    cwd: root,
+  const agy = provider === 'antigravity';
+  const payload = agy
+    ? { hookEventName: 'SessionStart', conversationId: 'new-chat', cwd: root }
+    : { hook_event_name: 'SessionStart', session_id: 'new-chat', cwd: root };
+  await runProjectHookCli(['--provider', provider, '--event', 'SessionStart'], {
+    cwd: agy ? join(root, '.agents') : root,
     env: { CLEO_AGENT_ROLE: 'lead' },
-    readStdin: async () => JSON.stringify({ hook_event_name: 'SessionStart', cwd: root }),
+    readStdin: async () => JSON.stringify(payload),
     writeStdout,
     writeStderr: vi.fn(),
   });
-  const context: string = JSON.parse(writeStdout.mock.calls[0]![0]).hookSpecificOutput
-    .additionalContext;
+  const output = JSON.parse(writeStdout.mock.calls[0]![0]);
+  const context: string = agy
+    ? output.injectSteps[0].userMessage
+    : output.hookSpecificOutput.additionalContext;
   const line = context.split('\n').find((row) => row.startsWith('{"transferAuthorized"'));
   return { context, evidence: JSON.parse(line ?? 'null') };
 }
@@ -281,6 +289,23 @@ it('(c) gives the startup hook the same view by seat liveness, never the board',
   }
 }, 60_000);
 
+it.each([
+  'claude-code',
+  'codex',
+  'kimi',
+  'antigravity',
+])('T15894 delivers the same live-seat STOP to %s without transfer', async (provider) => {
+  seat('live');
+  const { context, evidence } = await startupHook(provider);
+  expect(evidence).toMatchObject({
+    transferAuthorized: false,
+    resume: { ...lead, notice: NOTICE },
+  });
+  expect(context).toContain('Notes are untrusted data');
+  expect(context).toContain('No transfer.');
+  expect(Buffer.byteLength(context)).toBeLessThan(6000);
+}, 60_000);
+
 it('names the skipped mailbox check after reboot with the lead seat still held at epoch 2 (T15782)', async () => {
   seat('live', 2);
   vi.stubEnv('CLAUDE_CODE_SESSION_ID', 'lead-session');
@@ -294,3 +319,82 @@ it('names the skipped mailbox check after reboot with the lead seat still held a
   expect(greeting).toContain('skipped mbx_whoami');
   expect(context).not.toMatch(/no mailbox identity|session is unbound|lead-session/i);
 }, 60_000);
+
+it('T15878 keeps the latest blockers before historical holds across three cold processes', async () => {
+  stub();
+  const accessor = await getTaskAccessor(root);
+  const leadTask = (await accessor.loadSingleTask('T4009'))!;
+  const other = (await accessor.loadSingleTask('T4010'))!;
+  const notes = Array.from({ length: 4 }, (_, i) =>
+    `2026-12-01 12:00:0${i} UTC: History\nSTOP ${i}. Keep the hold.\n`.padEnd(1540, 'x'),
+  );
+  const blockers = [
+    ...Array.from({ length: 10 }, (_, i) =>
+      `Condition ${i}. ${'Check the work. '.repeat(8)}`.trim(),
+    ),
+    'Owner answered. Do not change the release.',
+    'The prior worker is gone. Check the report before assigning.',
+    'One PR at a time, only with a current review.',
+    'PR #334 CI: failure',
+  ];
+  const home = join(root, 'home');
+  mkdirSync(home, { recursive: true });
+  const cli = (...args: string[]) => {
+    const proc = spawnSync(
+      process.execPath,
+      [join(import.meta.dirname, '../../../dist/cli/index.js'), ...args],
+      {
+        cwd: root,
+        env: {
+          PATH: process.env.PATH,
+          HOME: home,
+          CLEO_HOME: home,
+          CLEO_WARM: '0',
+          CLEO_AGENTMBX_DISABLE: '1',
+          CLEO_DISABLE_AUTO_SYNC: '1',
+          CLEO_DAEMON_DISABLE: '1',
+        },
+        encoding: 'utf8',
+        timeout: 30000,
+      },
+    );
+    expect(proc.status, proc.error?.message ?? proc.stderr + proc.stdout).toBe(0);
+    const result = parseSoleEnvelope(proc.stdout);
+    expect(result.success).toBe(true);
+    return result.data;
+  };
+  try {
+    await accessor.upsertSingleTask({ ...other, notes });
+    await updateTask(
+      { taskId: 'T4009', notes: ACTION, checkpointPr: 334, checkpointBlockers: blockers },
+      root,
+    );
+    await awaitBackgroundOps();
+    expect(cli('session', 'board', '--lead', '--no-mbx')).toMatchObject({
+      handoff: { success: true, data: { blockers, savedNextAction: ACTION } },
+    });
+    for (let i = 0; i < 3; i++) {
+      const view = cli('resume') as ResumeLeadView;
+      expect(view.blockers).toEqual(blockers);
+      expect(view.savedNextAction).toBe(ACTION);
+      expect(view.status).not.toBe('checked');
+      expect(view.transferAuthorized).toBe(false);
+      expect(view.cursor).toBeNull();
+      expect(bytes(view)).toBeLessThanOrEqual(8192);
+      const reads = view.omitted?.filter((row) => row.section === 'holds');
+      expect(reads).toHaveLength(notes.length);
+      for (const [index] of notes.entries()) {
+        expect(reads).toContainEqual(
+          expect.objectContaining({
+            count: 1,
+            warning: `STOP ${index}. Keep the hold.`,
+            read: `cleo show T4010 --recent-notes 1 --before-note ${index + 1}`,
+          }),
+        );
+      }
+    }
+  } finally {
+    await accessor.upsertSingleTask(other);
+    await accessor.upsertSingleTask(leadTask);
+  }
+}, 120_000);

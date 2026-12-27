@@ -14,6 +14,12 @@ type ReadBoard = (projectRoot: string, params: LeadQuery) => Promise<unknown>;
 // Accept the installed board without leadTransfer as well as the newer explicit refusal.
 // Keep the original note strings and checkpoint fields, including a split note's JSON target.
 const observation = z.object({
+  cloud: z
+    .string()
+    .max(128)
+    .regex(/^[ -~]+$/)
+    .optional()
+    .catch(undefined),
   authority: z.literal('evidence-only'),
   projectId: z.string().min(1),
   incumbent: z.looseObject({
@@ -86,6 +92,27 @@ const runs = z
   .refine((row) => row.unregistered <= row.active + row.waiting + row.unknown);
 const board = observation.extend({
   governed: runs.nullish().catch(null),
+  reviewChildTasks: z
+    .object({
+      ids: z
+        .array(z.string().regex(/^[A-Za-z0-9_-]{1,80}$/))
+        .min(1)
+        .max(8),
+      more: z.literal(true).optional(),
+    })
+    .or(z.literal('incomplete'))
+    .optional()
+    .catch('incomplete'),
+  pendingQuestions: z
+    .object({
+      count: count.nullable(),
+      read: z.union([
+        z.string().regex(/^cleo ask show D[0-9]+$/),
+        z.literal('cleo briefing --field /data/openQuestions'),
+      ]),
+    })
+    .optional()
+    .catch({ count: null, read: 'cleo briefing --field /data/openQuestions' }),
   anchors: z.string(),
   source: z.string().nullish(),
   index: z.string().nullish(),
@@ -145,6 +172,11 @@ const board = observation.extend({
   harnessJobs: harnessJobs
     .optional()
     .catch({ available: false, items: [], omitted: 0, cli: JOB_LOOKUP }),
+  headsRead: z
+    .string()
+    .regex(/^cleo session board --lead --cursor heads\.0\.[A-Za-z0-9_-]{43}$/)
+    .optional()
+    .catch(undefined),
   openPrHeads: z
     .array(
       z.object({
@@ -209,6 +241,7 @@ function projectEvidence(value: Board) {
   if (data.index != null && data.index !== 'resolved') incomplete.push('index');
   if (!data.continuation) incomplete.push('continuation');
   if (!data.roots.length) incomplete.push('roots');
+  if (data.pendingQuestions?.count === null) incomplete.push('owner questions');
   if (!recheckCursor) incomplete.push('cursor');
   const { head, liveness, state } = data.incumbent;
   if (
@@ -229,6 +262,8 @@ function projectEvidence(value: Board) {
         data.governed.gaps?.length))
   )
     incomplete.push('governed runs');
+  if (data.reviewChildTasks === 'incomplete' || data.reviewChildTasks?.more)
+    incomplete.push('child task updates');
   const { harnessJobs: jobs, next } = data;
   if ((jobs && (!jobs.available || jobs.omitted)) || (next && next !== 'cleo session board'))
     incomplete.push('jobs');
@@ -309,7 +344,8 @@ export function createLeadStartup(read: ReadBoard) {
           const check = checked.safeParse(reply.data);
           if (check.success) {
             const { unchanged: _, ...fresh } = check.data;
-            value = { ...previous, ...fresh };
+            // An older or budget-limited reader may omit the current age. Never reuse a stale one.
+            value = { ...previous, ...fresh, cloud: fresh.cloud };
           } else if (previous.refreshCursor) {
             // Replace the entire snapshot. No old note, hold or cursor can
             // cross into the new evidence, even if it is a refusal.
@@ -338,7 +374,12 @@ export function createLeadStartup(read: ReadBoard) {
       }
       // A consumer may manipulate its copy while composing model context.
       const result = projectEvidence(value);
-      if (value.recheckCursor && !result.incomplete.includes('governed runs'))
+      if (
+        value.recheckCursor &&
+        value.pendingQuestions?.count !== null &&
+        !result.incomplete.includes('governed runs') &&
+        !result.incomplete.includes('child task updates')
+      )
         retained = { root: projectRoot, value: structuredClone(value) };
       return result;
     } catch {

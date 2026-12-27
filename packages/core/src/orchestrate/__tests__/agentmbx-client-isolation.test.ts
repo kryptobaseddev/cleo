@@ -20,6 +20,10 @@ import {
   withClientIsolation,
 } from '../agentmbx.js';
 
+vi.mock('../../sessions/role-guard.js', () => ({
+  assertSessionHolder: vi.fn().mockResolvedValue(undefined),
+}));
+
 const ok = { exitCode: 0, stdout: JSON.stringify({ id: 'm1' }), stderr: '', missing: false };
 const lead = leadMailboxName('Axiom', 'p-axiom');
 const epicLead = leadMailboxName('Axiom', 'p-axiom', 'T100');

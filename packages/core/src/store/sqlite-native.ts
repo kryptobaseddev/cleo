@@ -404,10 +404,14 @@ interface Snapshot {
   sql?: Map<string, string | null>;
   /** Trigger DDL ran since {@link Snapshot.objects} was read: re-read the trigger names. */
   triggersStale?: boolean;
-  /** Table columns, read in one statement on the first column question. */
+  /** Table and view columns cached inside this snapshot scope. */
   columns?: Map<string, SchemaColumn[]>;
-  /** Whether {@link Snapshot.columns} came from the one-statement read (holds every table). */
+  /** Whether {@link Snapshot.columns} holds every ordinary `main` table from the bulk read. */
   columnsComplete?: boolean;
+  /** Distinct unprefetched ordinary-table single reads taken so far (promotes to bulk on broad use). */
+  singleTableReads?: number;
+  /** Set when the `pragma_table_info(m.name)` join is unavailable on this store; falls back to per-table reads. */
+  bulkJoinUnsupported?: boolean;
 }
 
 interface Scope {
@@ -607,54 +611,151 @@ export function schemaObjectSql(
 }
 
 /**
- * The columns of a `main` table (empty when it does not exist), in
- * declaration order.
+ * Preload column metadata for a bounded set of `main` tables inside an active
+ * {@link withSchemaSnapshot} scope using one narrowed `pragma_table_info` join
+ * (T15807). Avoids scanning every table and view in `sqlite_master` when a
+ * caller only inspects a known subset (such as cold open's `__drizzle_migrations`
+ * and `ROW_IDENTITY` tables). No-op outside a snapshot scope or when the bulk
+ * column map is already complete.
  *
  * @param db - Connection on the store.
- * @param table - The table name.
+ * @param tables - Table names the caller expects to inspect.
+ */
+export function prefetchTableColumns(db: DatabaseSync, tables: Iterable<string>): void {
+  const scope = activeScope(db);
+  if (!scope) return;
+  const snapshot = snapshotOf(db, scope);
+  if (snapshot.columnsComplete || snapshot.bulkJoinUnsupported) return;
+  let columns = snapshot.columns;
+  if (!columns) {
+    columns = new Map<string, SchemaColumn[]>();
+    snapshot.columns = columns;
+  }
+  const needed: string[] = [];
+  const seen = new Set<string>();
+  for (const table of tables) {
+    if (seen.has(table) || columns.has(table)) continue;
+    seen.add(table);
+    if (snapshot.objects.has(key('table', table)) && !snapshot.virtualTables.has(table)) {
+      needed.push(table);
+    }
+  }
+  if (needed.length === 0) return;
+  if (needed.length === 1) {
+    const only = needed[0] as string;
+    columns.set(only, readColumns(db, only));
+    return;
+  }
+  const placeholders = needed.map(() => '?').join(', ');
+  try {
+    const rows = db
+      .prepare(
+        `SELECT m.name AS tbl, p.name AS name, p.type AS type, p.pk AS pk
+           FROM main.sqlite_master m, pragma_table_info(m.name) p
+          WHERE m.type = 'table'
+            AND m.rootpage <> 0
+            AND m.name IN (${placeholders})
+          ORDER BY m.name, p.cid`,
+      )
+      .all(...needed) as Array<{ tbl: string; name: string; type: string; pk: number }>;
+    for (const table of needed) columns.set(table, []);
+    for (const { tbl, name, type, pk } of rows) {
+      const list = columns.get(tbl);
+      if (list) list.push({ name, type, pk });
+    }
+  } catch {
+    for (const table of needed) columns.delete(table);
+    snapshot.bulkJoinUnsupported = true;
+  }
+}
+
+/**
+ * The columns of a `main` table or view (empty when it does not exist), in
+ * declaration order.
+ *
+ * Inside {@link withSchemaSnapshot}:
+ * - missing names return `[]` from the object set with zero SQL queries;
+ * - views and virtual tables are read on demand and cached;
+ * - the first unprefetched ordinary table uses a single `pragma_table_info`
+ *   read, and broader unprefetched access promotes to one table-only bulk read
+ *   (excluding views) with automatic fallback when the `pragma_table_info` join
+ *   is unavailable (T15807).
+ *
+ * @param db - Connection on the store.
+ * @param table - The table or view name.
  */
 export function tableColumns(db: DatabaseSync, table: string): readonly SchemaColumn[] {
   const scope = activeScope(db);
   if (!scope) return readColumns(db, table);
   const snapshot = snapshotOf(db, scope);
-  const columns = snapshot.columns ?? readAllColumns(db, snapshot);
+  let columns = snapshot.columns;
+  if (!columns) {
+    columns = new Map<string, SchemaColumn[]>();
+    snapshot.columns = columns;
+  }
   const cached = columns.get(table);
   if (cached) return cached;
-  // The bulk read holds every ordinary table and view: a name it lacks is
-  // missing, or a virtual table (read on its own, its module may be absent).
-  if (snapshot.columnsComplete && !snapshot.virtualTables.has(table)) return [];
+  const isTable = snapshot.objects.has(key('table', table));
+  const isView = snapshot.objects.has(key('view', table));
+  if (!isTable && !isView) return [];
+  if (isView || snapshot.virtualTables.has(table) || snapshot.bulkJoinUnsupported) {
+    const own = readColumns(db, table);
+    columns.set(table, own);
+    return own;
+  }
+  if (snapshot.columnsComplete) return [];
+  const misses = (snapshot.singleTableReads ?? 0) + 1;
+  snapshot.singleTableReads = misses;
+  if (misses === 1) {
+    const own = readColumns(db, table);
+    columns.set(table, own);
+    return own;
+  }
+  readAllColumns(db, snapshot);
+  const afterBulk = columns.get(table);
+  if (afterBulk) return afterBulk;
+  if (snapshot.columnsComplete) return [];
   const own = readColumns(db, table);
   columns.set(table, own);
   return own;
 }
 
 /**
- * Every ordinary `main` table's and view's columns in one statement. Virtual
- * tables are left out (one whose module is not loaded, such as `vec0`, fails
- * the read) and read when first asked about. Should the read fail anyway, the
- * map starts empty and every table is read when first asked about.
+ * Every ordinary `main` table's columns in one statement (excluding views and
+ * virtual tables, which are read on demand so cold opens never expand view SQL
+ * or touch unloaded virtual-table modules such as `vec0`, T15807). Should the
+ * join fail on a store without a usable `pragma_table_info` join, marks
+ * `bulkJoinUnsupported` so callers fall back to per-table reads.
  */
 function readAllColumns(db: DatabaseSync, snapshot: Snapshot): Map<string, SchemaColumn[]> {
-  const columns = new Map<string, SchemaColumn[]>();
-  snapshot.columns = columns;
+  let columns = snapshot.columns;
+  if (!columns) {
+    columns = new Map<string, SchemaColumn[]>();
+    snapshot.columns = columns;
+  }
   try {
     const rows = db
       .prepare(
         `SELECT m.name AS tbl, p.name AS name, p.type AS type, p.pk AS pk
            FROM main.sqlite_master m, pragma_table_info(m.name) p
-          WHERE m.type IN ('table', 'view')
-            AND (m.type = 'view' OR m.rootpage <> 0)
+          WHERE m.type = 'table'
+            AND m.rootpage <> 0
           ORDER BY m.name, p.cid`,
       )
       .all() as Array<{ tbl: string; name: string; type: string; pk: number }>;
+    const seen = new Set<string>();
     for (const { tbl, name, type, pk } of rows) {
-      const list = columns.get(tbl) ?? [];
-      list.push({ name, type, pk });
-      columns.set(tbl, list);
+      let list = columns.get(tbl);
+      if (!seen.has(tbl)) {
+        list = [];
+        columns.set(tbl, list);
+        seen.add(tbl);
+      }
+      (list as SchemaColumn[]).push({ name, type, pk });
     }
     snapshot.columnsComplete = true;
   } catch {
-    columns.clear();
+    snapshot.bulkJoinUnsupported = true;
   }
   return columns;
 }

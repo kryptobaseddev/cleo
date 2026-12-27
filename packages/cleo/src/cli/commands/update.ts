@@ -157,7 +157,12 @@ export const updateCommand = defineCommand({
     'checkpoint-pr': {
       type: 'string',
       description:
-        'On the project continuation, save --note as the next action for a PR linked to another root with review link',
+        'Save one linked PR action on the continuation. Use "Queue after it: #..." for later PRs and --blocker or "Holds:" for constraints.',
+    },
+    'confirm-direction': {
+      type: 'string',
+      description:
+        'With --checkpoint-pr, bind the pinned historical direction for review, retaining its blockers',
     },
     'checkpoint-task': {
       type: 'string',
@@ -368,6 +373,7 @@ export const updateCommand = defineCommand({
     }
     const checkpoint =
       args['checkpoint-pr'] !== undefined ||
+      args['confirm-direction'] !== undefined ||
       args['checkpoint-task'] !== undefined ||
       args.blocker !== undefined;
     if ((paramsArg !== undefined || paramsFileArg !== undefined) && (checkpoint || notes.length)) {
@@ -566,14 +572,17 @@ export const updateCommand = defineCommand({
       const { count: prCount, values: prs } = readFlags(rawArgs, 'checkpoint-pr');
       const { count: taskCount, values: tasks } = readFlags(rawArgs, 'checkpoint-task');
       const { count: holdCount, values: holds } = readFlags(rawArgs, 'blocker');
+      const { count: confirmations, values: pins } = readFlags(rawArgs, 'confirm-direction');
       if (
         prCount + taskCount !== 1 ||
         (taskCount ? !tasks[0]?.trim() : !/^[1-9]\d*$/.test(prs[0] ?? '')) ||
         holds.length !== holdCount ||
-        notes.length !== 1
+        (confirmations
+          ? confirmations !== 1 || !pins[0] || !prCount || notes.length !== 0
+          : notes.length !== 1)
       ) {
         cliError(
-          'Provide either --checkpoint-pr <number> or --checkpoint-task <id>, one --note <action> and a value for each --blocker.',
+          'Provide one checkpoint target, one --note and a value for each --blocker. For a PR, --confirm-direction replaces --note.',
           ExitCode.VALIDATION_ERROR,
           { name: 'E_VALIDATION_FAILED' },
           { operation: 'tasks.update' },
@@ -584,6 +593,7 @@ export const updateCommand = defineCommand({
       if (tasks[0]) params['checkpointTask'] = tasks[0];
       else params['checkpointPr'] = Number(prs[0]);
       if (holds.length) params['checkpointBlockers'] = holds;
+      if (pins[0]) params['confirmDirection'] = pins[0];
     }
 
     if (args.title !== undefined) params['title'] = args.title;

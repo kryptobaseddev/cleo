@@ -66,6 +66,7 @@ import {
   appendForceBypassLine,
   appendGateAuditLine,
   appendSignedGateAuditLine,
+  evidenceWriter,
 } from '../tasks/gate-audit.js';
 import { describeGateNotes } from '../tasks/gate-notes.js';
 import { readAllowCachedGates } from '../tasks/gate-result-cache.js';
@@ -77,6 +78,7 @@ import {
   GATE_NOT_CACHED_PREFIX,
   revalidateTaskGateResults,
   runTaskGates,
+  TypedRevalidationError,
   typedGateAdmissionMs,
 } from '../tasks/gate-runner.js';
 import {
@@ -1161,7 +1163,7 @@ export async function validateGateVerify(
     if (typedExecution) {
       typedPhase = 'typed gate execution';
       typedExecution.assertActive();
-      verification.gateResults = await runTaskGates(task, initialAcRows, {
+      verification.gateResults = await runTaskGates({ ...task, verification }, initialAcRows, {
         projectRoot,
         execution: typedExecution,
         // T13525: a cache-only run keeps a stored pass that still proves its gate.
@@ -1270,6 +1272,10 @@ export async function validateGateVerify(
     task.updatedAt = now;
 
     const satisfiesBindingRows = buildSatisfiesAcBindingRows(taskId, evidenceStored);
+    const writer =
+      isWriteRequiringEvidence || typedExecution
+        ? await evidenceWriter(projectRoot, sessionId, agent)
+        : null;
     const persistVerification = () =>
       accessor.transaction(async (tx) => {
         if (typedExecution) {
@@ -1290,7 +1296,8 @@ export async function validateGateVerify(
               { fix: `cleo verify ${taskId}` },
             );
           await revalidateTaskGateResults(
-            current,
+            // A PR validated by this write can carry a clean typed pass across a squash.
+            { ...current, verification },
             initialAcRows,
             verification.gateResults ?? [],
             {
@@ -1319,6 +1326,10 @@ export async function validateGateVerify(
           updatedAt: now,
         });
         await tx.insertAcBindings(satisfiesBindingRows);
+        // The gate file can lag this transaction. Never expose evidence without its writer.
+        if (writer) {
+          await tx.appendLog({ action: 'gate.verify', taskId, ...writer });
+        }
         if (typedExecution && verification.gateResults) {
           const results = verification.gateResults;
           await tx.insertAcBindings(
@@ -1336,6 +1347,7 @@ export async function validateGateVerify(
             action: 'gate.verify.typed',
             taskId,
             actor: typedExecution.identity.actor,
+            sessionId: writer?.sessionId,
             details: createTaskGateReceipt(results, verification.passed),
           });
         }
@@ -1665,7 +1677,8 @@ export async function validateGateVerify(
             .join(': ')
         : String(err);
     return engineError(err instanceof CleoError ? err.toLAFSError().code : 'E_GENERAL', message, {
-      fix: `cleo verify ${params.taskId} --explain`,
+      fix:
+        err instanceof TypedRevalidationError ? err.fix : `cleo verify ${params.taskId} --explain`,
     });
   } finally {
     ownedVerificationExecution?.close();

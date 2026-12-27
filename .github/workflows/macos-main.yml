@@ -1,22 +1,10 @@
-# macOS unit tests for main (T13143, owner option B; T14104).
+# T15791: sample main every six hours so a merge burst cannot occupy all
+# five shared macOS runners. Manual dispatch remains available between runs.
+# T13187: let an active run finish even if another run is requested.
 #
-# ci.yml runs macOS only in merge groups and on darwin-specific pull requests.
-# This workflow gives every main push a macOS result (T13143).
-#
-# It is NOT a required check. T13187: a running run is never cancelled
-# (`cancel-in-progress: false`). With `true`, every main push cancelled the run
-# still going, so in a merge burst no macOS verdict ever landed (the last four
-# completed runs were all cancelled, eight shards each, three minutes before
-# they would have finished). With `false`, GitHub keeps the running run and at
-# most ONE pending run per group: each new push replaces the pending one, so a
-# burst coalesces to the newest push instead of queuing every push behind the
-# free plan's five macOS jobs.
-#
-# T14104: this workflow is the ONE place macOS is validated for main. Release
-# never waits on it (release-prepare runs no macOS shards); it runs on every
-# main push, nightly (ci.yml's `schedule` run is Linux only) and on demand
-# (`workflow_dispatch`). A failed run opens or comments on the one open
-# `macos-regression` issue; the merge sweep turns each such issue into a task.
+# ci.yml handles macOS for merge groups and labelled pull requests.
+# T14104: release preparation runs independently. A failure on main opens
+# or updates the macos-regression issue for the merge sweep.
 #
 # The build and test steps mirror ci.yml's `build` and `unit-tests` jobs for
 # macos-latest; scripts/__tests__/ci-platform-matrix.test.mjs checks the pins
@@ -24,49 +12,8 @@
 name: macOS (main)
 
 on:
-  push:
-    branches: [main]
-    # The same paths as ci.yml's `code` filter: a push that changes none of
-    # them changes nothing the unit tests read.
-    paths:
-      - 'packages/**'
-      - 'pnpm-workspace.yaml'
-      - 'package.json'
-      - 'pnpm-lock.yaml'
-      - 'tsconfig*.json'
-      - 'vitest.config.ts'
-      - 'vitest.memory-safe.ts'
-      - 'vitest.repo-guards.ts'
-      - 'build.mjs'
-      - 'docs/adr/**'
-      - '.cleo/cant/**'
-      - '.cleo/deprecations*'
-      - 'scripts/__tests__/release-run.test.mjs'
-      - 'scripts/ci-affected-test-projects.mjs'
-      - 'scripts/compare-fingerprints.mjs'
-      - 'scripts/fingerprint-store.mjs'
-      - 'scripts/generate-confusables.mjs'
-      - 'scripts/heal-malformed-blob-attachments.mjs'
-      - 'scripts/hooks/commit-msg-release-lint.mjs'
-      - 'scripts/inject-consolidation-checks.mjs'
-      - 'scripts/lib/**'
-      - 'scripts/lint-changesets.mjs'
-      - 'scripts/lint-format-error-misuse.mjs'
-      - 'scripts/lint-injection-commands.mjs'
-      - 'scripts/lint-injection-flags.mjs'
-      - 'scripts/lint-no-esm-bare-require.mjs'
-      - 'scripts/lint-no-raw-db-opens.mjs'
-      - 'scripts/lint-row-identity-coverage.mjs'
-      - 'scripts/lint-sync-write-invariants.mjs'
-      - 'scripts/migrate-nested-nexus.mjs'
-      - 'scripts/check-cli-startup-graph.mjs'
-      - 'scripts/release-run.mjs'
-      - 'scripts/row-identity-real-store-gate-b.mjs'
-      - 'scripts/sweep-manual-doc-writes.mjs'
-      - 'crates/**'
-      - '.github/workflows/macos-main.yml'
   schedule:
-    - cron: '41 7 * * *'
+    - cron: '41 1,7,13,19 * * *'
   workflow_dispatch:
 
 concurrency:
@@ -80,6 +27,9 @@ jobs:
   build:
     name: Build (macos-latest)
     runs-on: macos-latest
+    permissions:
+      contents: read
+      actions: read
     timeout-minutes: 25
     steps:
       - uses: actions/checkout@v4
@@ -129,10 +79,15 @@ jobs:
           done
           mkdir -p "$RUNNER_TEMP/build-output"
           tar -czf "$RUNNER_TEMP/build-output/build-output.tgz" -T "$list"
+      # Each shard must partition against the same snapshot (T12768).
+      - name: Fetch macOS shard timings
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: node scripts/ci-duration-shards.mjs fetch --macos --out "$RUNNER_TEMP/build-output/shard-timings.json"
       - uses: actions/upload-artifact@v4
         with:
           name: build-output-macos-main
-          path: ${{ runner.temp }}/build-output/build-output.tgz
+          path: ${{ runner.temp }}/build-output
           compression-level: 0
           retention-days: 1
           if-no-files-found: error
@@ -145,7 +100,7 @@ jobs:
     strategy:
       matrix:
         # Keep in step with MACOS_SHARDS in scripts/ci-platform-matrix.mjs.
-        shard: [1, 2, 3, 4, 5, 6, 7, 8]
+        shard: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10]
       fail-fast: false
     steps:
       - uses: actions/checkout@v4
@@ -178,8 +133,10 @@ jobs:
         uses: ./.github/actions/install-ripgrep
       - name: Generate SvelteKit type stubs (required for studio tests)
         run: pnpm --filter @cleocode/studio exec svelte-kit sync
-      - name: Run unit tests (shard ${{ matrix.shard }}/8)
+      - name: Run unit tests (shard ${{ matrix.shard }}/10)
         shell: bash
+        env:
+          VITEST_SHARD_TIMINGS: ${{ runner.temp }}/build-output/shard-timings.json
         # retry=2 as in ci.yml's macOS shards (T10490).
         # T14902 nit 5: through the same wrapper as ci.yml, so a hung shard is
         # killed after 10 silent minutes with the hung file named, and a runner
@@ -190,7 +147,16 @@ jobs:
           node scripts/ci-flaky-quarantine.mjs run \
             --log /tmp/vitest-shard${{ matrix.shard }}.log \
             --report "$RUNNER_TEMP/flaky-report.json" \
-            -- --shard=${{ matrix.shard }}/8 --retry=2
+            --timings "$RUNNER_TEMP/test-timings.json" \
+            -- --shard=${{ matrix.shard }}/10 --retry=2
+      - name: Upload macOS test timings
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: test-timings-macos-latest-${{ matrix.shard }}
+          path: ${{ runner.temp }}/test-timings.json
+          if-no-files-found: error
+          retention-days: 7
 
   # T14104: a failure files work instead of waiting for someone to notice.
   # One open issue at a time: a new failure comments on it, so the merge sweep

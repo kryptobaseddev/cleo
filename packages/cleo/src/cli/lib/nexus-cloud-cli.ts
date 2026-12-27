@@ -109,7 +109,7 @@ function retiredList(retired: readonly CloudRetiredReplica[]): string {
  * One human line for `cleo cloud status`.
  *
  * @param r - Status result.
- * @returns The connection verdict and any unmet replication prerequisites.
+ * @returns The local recovery verdict, connection and replication prerequisites.
  */
 export function cloudStatusSummary(r: CloudStatusResult): string {
   const binding = r.local.replicaBinding;
@@ -122,6 +122,7 @@ export function cloudStatusSummary(r: CloudStatusResult): string {
   const s = r.summary;
   const parts = [`device ${r.local.nexusDeviceId ?? 'unknown'} (${s.profile ?? 'no profile'})`];
   if (r.local.projectId !== null) {
+    parts.push(`connection ${r.connectionVerdict}`, `project recovery ${s.recovery.project.state}`);
     parts.push(`project ${r.local.projectId} ${s.linked ? 'linked' : 'NOT linked'}`);
     parts.push(s.replicaAttached ? 'replica attached' : 'replica NOT attached');
     if (r.local.retiredReplicas.length > 0) {
@@ -131,6 +132,7 @@ export function cloudStatusSummary(r: CloudStatusResult): string {
     if (s.headSeq !== null) parts.push(`head ${s.headSeq}`);
     if (s.openConflicts !== null) parts.push(`${s.openConflicts} open conflict(s)`);
   }
+  parts.push(`global recovery ${s.recovery.global.state}`);
   const blocked = (['project', 'global'] as const).filter((scope) => !s.replicationReady[scope]);
   const note = blocked.length ? ` Replication not ready for ${blocked.join(' and ')}.` : '';
   return `Cloud status: ${r.verdict}.${note} ${parts.join('; ')}.${ownership}${devicesClause(r.holders ?? [])}${syncSummary(r)}`;

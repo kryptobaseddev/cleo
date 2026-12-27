@@ -491,6 +491,33 @@ export async function getRelations(
 // === GRAPH OPERATIONS ===
 
 /**
+ * Read recent reports below declared roots, excluding the roots themselves.
+ * Include ties at checkpoint precision and undated rows. UNION terminates cycles.
+ * @task T15798
+ */
+export function recentDescendantReports(
+  projectRoot: string,
+  roots: readonly string[],
+  since: string | null,
+  limit: number,
+) {
+  return getNativeDb(projectRoot)
+    ?.prepare(
+      `WITH RECURSIVE roots(id) AS (SELECT value FROM json_each(?)),
+       tree(id) AS (
+         SELECT id FROM tasks_tasks WHERE id IN (SELECT id FROM roots)
+         UNION
+         SELECT t.id FROM tasks_tasks t JOIN tree ON t.parent_id = tree.id WHERE t.archived_at IS NULL
+       )
+       SELECT id, parent_id, status, updated_at, notes_json FROM tasks_tasks
+       WHERE id IN (SELECT id FROM tree) AND id NOT IN (SELECT id FROM roots)
+         AND (? IS NULL OR datetime(updated_at) IS NULL OR datetime(updated_at) >= datetime(?))
+       ORDER BY julianday(updated_at) DESC, id LIMIT ?`,
+    )
+    .all(JSON.stringify(roots), since, since, limit);
+}
+
+/**
  * Read a checkpoint target's status and version under the same snapshot as
  * its claim and containment checks. UNION stops on cycles. Both parent chains
  * must terminate and neither task may appear in the other's ancestry.

@@ -4,9 +4,9 @@
  *
  * The runtime declares core as a peerDependency and loads this module by
  * dynamic import only, never bundled, so a process holds one core. No other
- * core entry point imports it statically (gates 25 and 39). Today it carries
- * the goal/v1 contract runtime; the store, events, binding and rollup APIs of
- * the ADR's draft land here as they are built.
+ * core entry point imports it statically (gates 25 and 39). It carries the
+ * goal/v1 contract runtime and the durable external-wait store used by hosts
+ * that embed CLEO; standalone hosts use the `cleo goal wait` CLI envelopes.
  *
  * @module @cleocode/core/goal
  * @epic T15359
@@ -18,3 +18,5 @@ export const GOAL_API_VERSION = 1 as const;
 
 /** The goal/v1 contract runtime: parse, render, lock, ADR guard and helpers. */
 export * as contract from './contract/index.js';
+/** Durable external-wait storage, terminal outcomes and generation-fenced resume. */
+export * as waits from './wait-store.js';

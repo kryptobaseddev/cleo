@@ -5,7 +5,7 @@
  *
  * Release never waits on GitHub macOS runners (the free plan runs five macOS
  * jobs at once, and the release preflight spent ~75 min queued on them).
- * macOS unit tests run nightly and on demand in macos-main.yml; this command
+ * macOS unit tests run every six hours and on demand in macos-main.yml. This command
  * is the release-time check that the built CLI opens, migrates and writes a
  * real store, the failure v2026.10.10 shipped (orphan view + RENAME). Each
  * durability phase runs it before its stable cut (T14250): a non-zero exit

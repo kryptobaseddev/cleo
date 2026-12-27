@@ -91,6 +91,7 @@ const NON_STATUS_DONE_FIELDS: Array<keyof Omit<UpdateTaskOptions, 'taskId' | 'st
   'removeDepends',
   'notes',
   'checkpointPr',
+  'confirmDirection',
   'checkpointTask',
   'checkpointBlockers',
   'retireHandoff',
@@ -137,6 +138,8 @@ export interface UpdateTaskOptions {
   notes?: TasksUpdateQueryParams['notes'];
   /** Save the note as a lead action, bound to a current linked PR receipt. */
   checkpointPr?: number;
+  /** Pin the exact ambiguous checkpoint before confirming its PR for review. */
+  confirmDirection?: TasksUpdateQueryParams['confirmDirection'];
   /** Bind to a distinct unclaimed task on the same project board. */
   checkpointTask?: string;
   /** Holds to retain without changing the task's blocked status. */
@@ -365,6 +368,7 @@ export async function updateTask(
   }
   const checkpoint =
     options.checkpointPr !== undefined ||
+    options.confirmDirection !== undefined ||
     options.checkpointTask !== undefined ||
     options.checkpointBlockers !== undefined;
   const notes = Array.isArray(options.notes)
@@ -380,6 +384,23 @@ export async function updateTask(
   ) {
     // @sync-invariant none:input-shape Refuse the complete batch before changing the task.
     throw new CleoError(ExitCode.VALIDATION_ERROR, 'Provide one or more nonblank notes.');
+  }
+  if (options.confirmDirection !== undefined) {
+    if (
+      !options.checkpointPr ||
+      options.checkpointTask !== undefined ||
+      options.notes !== undefined
+    ) {
+      // @sync-invariant none:input-shape A confirmation only selects a PR for review.
+      throw new CleoError(
+        ExitCode.VALIDATION_ERROR,
+        'Use --confirm-direction with --checkpoint-pr alone.',
+        {
+          fix: 'Review the direction and run the command from cleo resume.',
+        },
+      );
+    }
+    notes.push(`Review PR #${options.checkpointPr} against the saved direction and all holds.`);
   }
   if (checkpoint && notes.length !== 1) {
     // @sync-invariant none:input-shape Each checkpoint binds exactly one action.
@@ -1211,10 +1232,11 @@ export async function updateTask(
  * ```
  */
 export function toTaskUpdateOptions(params: TasksUpdateQueryParams): UpdateTaskOptions {
-  const { parent, ...fields } = params;
+  const { parent, confirmDirection, ...fields } = params;
   return {
     ...fields,
     parentId: parent,
+    ...(confirmDirection !== undefined && { confirmDirection }),
     status: params.status as TaskStatus | undefined,
     priority: params.priority as TaskPriority | undefined,
     size: params.size as TaskSize | undefined,

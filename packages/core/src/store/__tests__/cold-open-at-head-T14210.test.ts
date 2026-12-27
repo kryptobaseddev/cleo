@@ -410,4 +410,35 @@ describe('T14210 — cold open of a store at head', () => {
     expect(tasksSchemaAtHead(repaired)).toBe(true);
     expect(brainSchemaAtHead(repaired)).toBe(true);
   });
+
+  it('T15807: cold open of a steady store runs only narrowed column probes and never a full-DB scan', async () => {
+    await endProcess();
+    const tableInfoSql: string[] = [];
+    const origPrepare = DatabaseSync.prototype.prepare;
+    DatabaseSync.prototype.prepare = function (
+      this: DatabaseSync,
+      sql: string,
+    ): ReturnType<DatabaseSync['prepare']> {
+      if (/pragma_table_info|PRAGMA\s+table_info/i.test(sql)) {
+        tableInfoSql.push(sql);
+      }
+      return origPrepare.call(this, sql);
+    };
+    try {
+      await getDb(projectRoot);
+    } finally {
+      DatabaseSync.prototype.prepare = origPrepare;
+    }
+    const bulkJoins = tableInfoSql.filter((sql) => sql.includes('pragma_table_info(m.name)'));
+    const singleTableProbes = tableInfoSql.filter((sql) =>
+      sql.includes('SELECT name, type, pk FROM pragma_table_info(?)'),
+    );
+    expect(bulkJoins.length, tableInfoSql.join('\n---\n')).toBeGreaterThan(0);
+    expect(bulkJoins.length, tableInfoSql.join('\n---\n')).toBeLessThanOrEqual(2);
+    expect(singleTableProbes, tableInfoSql.join('\n---\n')).toEqual([]);
+    for (const sql of bulkJoins) {
+      expect(sql).not.toContain("'view'");
+      expect(sql).toContain('m.name IN (');
+    }
+  });
 });

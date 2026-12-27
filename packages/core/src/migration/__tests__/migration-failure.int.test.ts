@@ -16,7 +16,7 @@ import { existsSync } from 'node:fs';
 import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { acquireLock, isLocked, withLock } from '../../store/lock.js';
 import { MigrationLogger, readMigrationLog } from '../logger.js';
 import {
@@ -443,16 +443,17 @@ describe('migration failure integration: logger captures failure events', () => 
     });
   });
 
-  it('should track failure timing via durationMs', async () => {
-    const logger = new MigrationLogger(tempDir);
-
-    logger.phaseStart('init');
-    await new Promise((resolve) => setTimeout(resolve, 50));
-    logger.phaseFailed('init', 'Timeout');
-
-    const entries = logger.getEntries();
-    expect(entries[1].durationMs).toBeGreaterThan(entries[0].durationMs);
-    expect(entries[1].durationMs).toBeGreaterThanOrEqual(50);
+  it('should track failure timing via durationMs', () => {
+    vi.useFakeTimers({ toFake: ['Date'] });
+    try {
+      const logger = new MigrationLogger(tempDir);
+      logger.phaseStart('init');
+      vi.setSystemTime(Date.now() + 50);
+      logger.phaseFailed('init', 'Timeout');
+      expect(logger.getEntries().map((entry) => entry.durationMs)).toEqual([0, 50]);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it('should provide accurate summary statistics including errors', () => {

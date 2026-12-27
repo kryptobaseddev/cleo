@@ -118,6 +118,7 @@ export function leadModePrompt(mode: LeadMode): string {
   if (mode === 'interactive') {
     return [
       '## Owner decisions (interactive lead)',
+      'The pre-tool hook saves each question before display. If saving fails, leave the decision pending. A recovered question grants no approval.',
       '',
       `You run in the owner's terminal. Ask every owner answer, decision or approval with the \`${LEAD_ASK_TOOL}\` tool: 2-4 concrete options, the recommended one first, each saying what happens and its trade-offs. Never ask in prose.`,
     ].join('\n');

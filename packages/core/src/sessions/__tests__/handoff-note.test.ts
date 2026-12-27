@@ -26,7 +26,11 @@ describe('handoff-note leaf helpers (T15739)', () => {
   it('stays a leaf with no session, checkpoint, store, or zod imports', () => {
     const source = readFileSync(join(import.meta.dirname, '..', 'handoff-note.ts'), 'utf8');
     const imports = [...source.matchAll(/\bfrom\s+['"]([^'"]+)['"]/g)].map((m) => m[1]);
-    expect(imports).toEqual(['@cleocode/contracts/status-registry.js']);
+    expect(imports).toEqual([
+      '@cleocode/contracts/resume.js',
+      '@cleocode/contracts/status-registry.js',
+    ]);
+    expect(source).toContain("import type { LeadQueueItem } from '@cleocode/contracts/resume.js'");
     expect(source).not.toMatch(/\bimport\s*\(/);
   });
 

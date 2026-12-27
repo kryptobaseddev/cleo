@@ -66,6 +66,10 @@ export const doctorWorkersCommand = defineCommand({
     const pushPart =
       pushedWithoutReport > 0 ? `, ${pushedWithoutReport} pushed without reporting` : '';
     const message = `${total} worker(s): ${done} done, ${failed} failed, ${lost} lost, ${unknown} unknown${pushPart} (coverage: ${report.coverage}).`;
-    cliOutput(report, { command: 'doctor', operation: 'doctor.workers.run', message });
+    const { duplicateSessions } = await import('@cleocode/core/sessions/role-guard.js');
+    cliOutput(
+      { ...report, ...(await duplicateSessions(projectRoot, true)) },
+      { command: 'doctor', operation: 'doctor.workers.run', message },
+    );
   },
 });

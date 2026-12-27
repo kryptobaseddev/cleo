@@ -28,7 +28,7 @@ import { execFileSync, spawnSync } from 'node:child_process';
 import { existsSync, lstatSync, mkdirSync, readFileSync, statSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { dirname, join } from 'node:path';
-import { JsonConfigParseError } from '@cleocode/caamp';
+import { JsonConfigParseError, updateJsonConfigFile } from '@cleocode/caamp';
 import type {
   HeavyCommandHookMode,
   HeavyCommandHookProvider,
@@ -61,6 +61,8 @@ import {
   opencodeHeavyCommandPluginSource,
   planCodexGlobalHooks,
   planCodexProjectHookMigration,
+  STOP_DISPATCH_HOOK_ID,
+  STOP_DISPATCH_HOOK_TIMEOUT_SEC,
   sessionEndHookObject,
   stopDispatchHookObject,
   subagentStartHookObject,
@@ -71,7 +73,7 @@ import {
   syncJsonStopDispatchHook,
   syncOpencodeHeavyCommandPlugin,
 } from './heavy-command-hook-install.js';
-import { isPlainObject } from './hook-config.js';
+import { appendHookEntry, hookMap, isPlainObject } from './hook-config.js';
 
 /** Every provider the delivery considers, in report order. */
 export const HEAVY_HOOK_DELIVERY_PROVIDERS: readonly HeavyCommandHookProvider[] = Object.freeze([
@@ -270,6 +272,54 @@ export async function syncProjectStopDispatch(
     return { provider, status, target };
   } catch (err) {
     return { provider, status: 'failed', target, reason: errorText(err) };
+  }
+}
+
+/** Antigravity uses a flat Stop array, without a Claude matcher group. */
+async function syncProjectAntigravityStop(
+  projectDir: string,
+): Promise<HeavyHookDeliveryOutcome<'antigravity'>> {
+  const provider = 'antigravity';
+  const dir = join(projectDir, '.agents');
+  const target = join(dir, 'hooks.json');
+  const command = `${STOP_DISPATCH_HOOK_ID} --provider ${provider}`;
+  try {
+    const parent = lstatSync(dir, { throwIfNoEntry: false });
+    if (isUserHomeDir(projectDir) || (parent && !parent.isDirectory())) {
+      return {
+        provider,
+        target,
+        status: 'failed',
+        reason: 'Use a project-local .agents directory outside the home root.',
+      };
+    }
+    if (!parent) mkdirSync(dir, { mode: 0o700 });
+    const file = lstatSync(target, { throwIfNoEntry: false });
+    if (file && !file.isFile()) {
+      return {
+        provider,
+        target,
+        status: 'failed',
+        reason: 'Refusing a redirected or non-file hooks.json.',
+      };
+    }
+    const changed = await updateJsonConfigFile(target, (config) => {
+      const hooks = hookMap(config);
+      if (
+        Array.isArray(hooks.Stop) &&
+        hooks.Stop.some((h) => isPlainObject(h) && h.type === 'command' && h.command === command)
+      )
+        return false;
+      appendHookEntry(hooks, 'Stop', {
+        type: 'command',
+        command,
+        timeout: STOP_DISPATCH_HOOK_TIMEOUT_SEC,
+      });
+      return true;
+    });
+    return { provider, target, status: changed ? 'installed' : 'unchanged' };
+  } catch (err) {
+    return { provider, target, status: 'failed', reason: errorText(err) };
   }
 }
 
@@ -871,6 +921,7 @@ export const heavyHookDeliveryApi: HeavyHookDeliveryApi = Object.freeze({
   syncProjectHeavyCommandHooks,
   syncProjectStopDispatch,
   syncProjectKimiStop,
+  syncProjectAntigravityStop,
   inspectProjectHeavyCommandHooks,
   probeHeavyHookCli,
   planCodexProjectHookMigration: (projectDir: string) => planCodexProjectHookMigration(projectDir),

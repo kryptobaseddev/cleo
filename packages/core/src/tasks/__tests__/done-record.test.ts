@@ -22,6 +22,7 @@ import { existsSync, mkdirSync, readFileSync, realpathSync, rmSync, writeFileSyn
 import { join } from 'node:path';
 import type { DoneBlockedDetails } from '@cleocode/contracts';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { captureProjectScope, worktreeScope } from '../../project-scope.js';
 import { prCacheEntryPath, prRepoIdentity } from '../../release/pr-evidence.js';
 import { createTestDb, type TestDbEnv } from '../../store/__tests__/test-db-helper.js';
 import { resetDbState } from '../../store/sqlite.js';
@@ -38,6 +39,7 @@ import {
   recordTasksDone as recordTasksDoneUncached,
   sharedToolRunner,
 } from '../done-record.js';
+import { previewTaskGates } from '../gate-preview.js';
 import { parseGateJson, reqAdd } from '../req.js';
 import { runToolCached } from '../tool-cache.js';
 import { resolveToolCommand } from '../tool-resolver.js';
@@ -836,6 +838,40 @@ describe('one write is all-or-nothing across gates (review test gaps)', () => {
   });
 });
 
+/** Seed the pr: provenance cache so the real validator never calls gh. */
+function seedPrCache(
+  prNumber: number,
+  title: string,
+  merge: string,
+  paths: string[],
+  headRefOid?: string,
+): void {
+  const mergedAt = '2026-09-28T00:00:00Z';
+  mkdirSync(join(root, '.cleo', 'cache', 'evidence'), { recursive: true });
+  // T13912: the cache is per repository.
+  const repo = prRepoIdentity(root);
+  writeFileSync(
+    prCacheEntryPath(root, prNumber, repo),
+    JSON.stringify({
+      schemaVersion: 2,
+      title,
+      body: '',
+      headRefName: 'feat/batch',
+      headRefOid,
+      changedPaths: paths,
+      changedFileCount: paths.length,
+      key: `pr-${repo}#${prNumber}@${mergedAt}`,
+      repo,
+      prNumber,
+      mergeCommitSha: merge,
+      mergedAt,
+      successCount: 1,
+      totalChecks: 1,
+      capturedAt: new Date().toISOString(),
+    }),
+  );
+}
+
 describe('typed results verified in a worktree complete from main after merge (T12625 round 2)', () => {
   /** Worker flow: typed gate + task change verified inside the task's worktree. */
   async function verifiedInWorktree(
@@ -897,6 +933,116 @@ describe('typed results verified in a worktree complete from main after merge (T
     expect((await env.accessor.loadSingleTask(id))?.status).toBe('done');
   });
 
+  it.each([
+    'preview',
+    'write',
+  ])('T15751: a fresh %s verifies the squash at HEAD with the task worktree still present', async (mode) => {
+    const { id, wt } = await verifiedInWorktree();
+    const head = git(wt, ['rev-parse', 'HEAD']);
+    git(root, ['merge', '-q', '--squash', `task/${id}`]);
+    git(root, ['commit', '-qm', `${id}: squash`]);
+    const merge = git(root, ['rev-parse', 'HEAD']);
+    const before = process.cwd();
+    process.chdir(root);
+    try {
+      const evidence = `tool:test;satisfies:${id}#AC1;satisfies:${id}#AC2`;
+      expect(await completeFromMain(id)).toMatchObject({
+        fix: plannedCleo(
+          root,
+          `cleo verify ${id} --gate testsPassed --evidence '${evidence}' --run-typed`,
+        ),
+      });
+      if (mode === 'preview') {
+        const preview = await previewTaskGates(root, { taskId: id });
+        expect(preview).toMatchObject({ passed: true, persisted: false, cache: { head: merge } });
+        const previous = await env.accessor.loadSingleTask(id);
+        expect(previous?.verification?.gateResults?.[0]?.binding?.tree?.headSha).toBe(head);
+      }
+      const write = await validateGateVerify(root, {
+        taskId: id,
+        gate: 'testsPassed',
+        evidence,
+        runTyped: mode === 'write',
+      });
+      expect(write.success, JSON.stringify(write)).toBe(true);
+      const updated = await env.accessor.loadSingleTask(id);
+      expect(updated?.verification?.gateResults?.[0]).toMatchObject({
+        result: 'pass',
+        source: mode === 'preview' ? 'cache' : 'executed',
+        binding: { tree: { headSha: merge }, invocation: { cwd: realpathSync(root) } },
+      });
+    } finally {
+      process.chdir(before);
+      git(root, ['worktree', 'remove', '--force', wt]);
+    }
+  });
+
+  it.each([
+    'squash',
+    'rebase',
+  ])('T15751: pr: carries the original clean pass through a %s merge and rejects a later revert', async (mode) => {
+    const { id, wt } = await verifiedInWorktree();
+    const head = git(wt, ['rev-parse', 'HEAD']);
+    if (mode === 'squash') {
+      git(root, ['merge', '-q', '--squash', `task/${id}`]);
+      git(root, ['commit', '-qm', `${id}: squash`]);
+    } else {
+      writeFileSync(join(root, 'unrelated.txt'), 'main moved\n');
+      git(root, ['add', 'unrelated.txt']);
+      git(root, ['commit', '-qm', 'advance main']);
+      git(wt, ['rebase', '-q', 'main']);
+      git(root, ['merge', '--ff-only', `task/${id}`]);
+    }
+    git(root, ['worktree', 'remove', '--force', wt]);
+    const merge = git(root, ['rev-parse', 'HEAD']);
+    expect(merge).not.toBe(head);
+    expect(await completeFromMain(id)).toMatchObject({
+      message: expect.stringMatching(/not in .*HEAD/),
+    });
+    const prior = (await env.accessor.loadSingleTask(id))?.verification?.gateResults?.[0];
+    const plan = await worktreeScope.run(
+      { ...captureProjectScope(root, undefined), typedGateCommit: merge },
+      () => deriveTaskEvidence(id, opts({ runTyped: false })),
+    );
+    expect(plan.typedGates[0]?.status).toBe('pass');
+    expect((await env.accessor.loadSingleTask(id))?.verification?.gateResults?.[0]).toEqual(prior);
+    const recordPr = (pr: number) =>
+      validateGateVerify(root, {
+        taskId: id,
+        agent: 'merge-close',
+        gate: 'implemented',
+        evidence: `pr:${pr};files:src/a.ts;satisfies:${id}#AC1;satisfies:${id}#AC2`,
+      });
+    seedPrCache(
+      601,
+      `${id}: wrong PR head`,
+      merge,
+      ['src/a.ts'],
+      git(root, ['rev-parse', 'HEAD^']),
+    );
+    expect(await recordPr(601)).toMatchObject({
+      success: false,
+      error: { code: 'E_GATE_NOT_CACHED' },
+    });
+    seedPrCache(602, `${id}: change src/a.ts`, merge, ['src/a.ts'], head);
+    const write = await recordPr(602);
+    expect(write.success, JSON.stringify(write)).toBe(true);
+    const updated = await env.accessor.loadSingleTask(id);
+    expect(updated?.verification?.gateResults?.[0]).toMatchObject({
+      result: 'pass',
+      source: 'cache',
+      checkedBy: 'merge-close',
+      cachedAt: prior?.cachedAt ?? prior?.binding?.capturedAt,
+      binding: { tree: { headSha: head, mergeSha: merge } },
+    });
+    git(root, ['revert', '--no-edit', 'HEAD']);
+    expect(await completeFromMain(id)).toMatchObject({
+      message: expect.stringContaining('src/a.ts'),
+    });
+    git(root, ['revert', '--no-edit', 'HEAD']);
+    expect(await completeFromMain(id)).toBeNull();
+  });
+
   it('complete from main BEFORE the merge: refused with the exact re-verify command', async () => {
     const { id, wt } = await verifiedInWorktree();
     const error = (await completeFromMain(id)) as { message?: string; fix?: string } | null;
@@ -904,9 +1050,16 @@ describe('typed results verified in a worktree complete from main after merge (T
     expect(error?.fix).toBe(
       plannedCleo(
         root,
-        `cleo verify ${id} --gate testsPassed --evidence 'tool:test;satisfies:${id}#AC1;satisfies:${id}#AC2'`,
+        `cleo verify ${id} --gate testsPassed --evidence 'tool:test;satisfies:${id}#AC1;satisfies:${id}#AC2' --run-typed`,
       ),
     );
+    const refused = await validateGateVerify(root, {
+      taskId: id,
+      gate: 'implemented',
+      evidence: `commit:${git(wt, ['rev-parse', 'HEAD'])};files:src/a.ts;satisfies:${id}#AC1;satisfies:${id}#AC2`,
+      runTyped: true,
+    });
+    expect(refused).toMatchObject({ success: false, error: { fix: error?.fix } });
     expect((await env.accessor.loadSingleTask(id))?.status).not.toBe('done');
     git(root, ['worktree', 'remove', '--force', wt]);
   });
@@ -1197,33 +1350,6 @@ describe('cleo done --if-match (T12503 review MED)', () => {
 });
 
 describe('batch close: several tasks shipped by one PR (T12628)', () => {
-  /** Seed the pr: provenance cache so the real validator never calls gh. */
-  function seedPrCache(prNumber: number, title: string, merge: string, paths: string[]): void {
-    const mergedAt = '2026-09-28T00:00:00Z';
-    mkdirSync(join(root, '.cleo', 'cache', 'evidence'), { recursive: true });
-    // T13912: the cache is per repository.
-    const repo = prRepoIdentity(root);
-    writeFileSync(
-      prCacheEntryPath(root, prNumber, repo),
-      JSON.stringify({
-        schemaVersion: 2,
-        title,
-        body: '',
-        headRefName: 'feat/batch',
-        changedPaths: paths,
-        changedFileCount: paths.length,
-        key: `pr-${repo}#${prNumber}@${mergedAt}`,
-        repo,
-        prNumber,
-        mergeCommitSha: merge,
-        mergedAt,
-        successCount: 1,
-        totalChecks: 1,
-        capturedAt: new Date().toISOString(),
-      }),
-    );
-  }
-
   it('closes three tasks from one PR: tools once, one result each, one blocker does not stop the rest', async () => {
     const ids = [
       await seedTask(['Change src/a.ts to return 2'], 'Alpha parser rewrite'),
