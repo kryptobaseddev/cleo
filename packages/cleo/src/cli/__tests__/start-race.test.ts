@@ -1429,6 +1429,8 @@ describe('a worker that starts by name only in the lead’s conversation', () =>
       }
       for (const job of [
         'cleo update T7000 --note cron',
+        // A person's terminal tab names no agent either.
+        'TERM_SESSION_ID=tab cleo update T7000 --note tab',
         // A host without `ps`.
         `PATH=${root}/bin cleo update T7000 --note bare-host`,
         "cleo add 'Found by a job' --type saga --acceptance a --acceptance b --acceptance c --acceptance d --acceptance e",
