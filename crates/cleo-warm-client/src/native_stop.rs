@@ -182,6 +182,11 @@ pub fn try_native_stop(args: &[String], bin_dir: Option<&Path>) -> StopOutcome {
         workspace.cleo_project_root.as_deref(),
     ) && let Some(dir) = bin_dir
     {
+        if let Some(root) = workspace.cleo_project_root.as_deref()
+            && let Some(message) = take_lead_reminder(root, provider, payload.as_ref())
+        {
+            println!("{}", serde_json::json!({ "systemMessage": message }));
+        }
         spawn_detached_lead_checkpoint_refresh(dir, provider);
     }
 
@@ -851,6 +856,97 @@ fn should_refresh_lead_checkpoint(
         caller_wt.as_deref(),
         &detect,
     )
+}
+
+/// A receipt from lead-checkpoint.ts, never a grant of authority or a saved action.
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct LeadReminder {
+    binding: String,
+    session_id: String,
+    issued_at: u64,
+    // Both fields must be present, even when null. Option<T> also accepts missing fields.
+    saved_at: Value,
+    task_id: Value,
+    pr: Value,
+}
+
+/// Only a small, fresh, private notice can reach this conversation. Never relay file text.
+fn take_lead_reminder(
+    root: &Path,
+    provider: StopProvider,
+    payload: Option<&serde_json::Map<String, Value>>,
+) -> Option<String> {
+    use sha2::{Digest, Sha256};
+    let key = match provider {
+        StopProvider::ClaudeCode => "CLAUDE_CODE_SESSION_ID",
+        StopProvider::Codex => "CODEX_THREAD_ID",
+        StopProvider::Kimi => "KIMI_CODE_SESSION_ID",
+    };
+    let native = std::env::var(key).ok()?;
+    if native.is_empty()
+        || payload
+            .and_then(|p| p.get("session_id"))
+            .is_some_and(|id| id != &native)
+    {
+        return None;
+    }
+    let actor = std::env::var("CLEO_AGENT_ID").unwrap_or_default();
+    let project = root.canonicalize().ok()?;
+    let identity = [project.to_str()?, provider.as_str(), &native, &actor].join("\0");
+    let binding = format!("{:x}", Sha256::digest(identity));
+    let path = crate::cleo_home()?
+        .join("run/lead-reminders")
+        .join(&binding);
+    let stat = path.symlink_metadata().ok()?;
+    if !stat.is_file() || stat.len() > 1024 {
+        return None;
+    }
+    let record: LeadReminder = serde_json::from_slice(&std::fs::read(&path).ok()?).ok()?;
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .ok()?
+        .as_millis();
+    if binding != record.binding
+        || record.session_id.is_empty()
+        || std::env::var("CLEO_SESSION_ID")
+            .is_ok_and(|id| !id.is_empty() && id != record.session_id)
+        || now.checked_sub(record.issued_at.into())? >= 300_000
+        || (!record.saved_at.is_null() && !record.saved_at.is_u64())
+        || (!record.pr.is_null()
+            && record.pr != "select"
+            && record.pr.as_u64().is_none_or(|n| n == 0))
+    {
+        return None;
+    }
+    let state = if record.saved_at.is_u64() {
+        "The saved lead action is stale."
+    } else {
+        "No saved lead action."
+    };
+    let (task, setup) = if !record.task_id.is_null() {
+        let task = record.task_id.as_str()?;
+        let digits = task.strip_prefix('T')?;
+        if !(1..=16).contains(&digits.len()) || !digits.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+        (task, "")
+    } else {
+        (
+            "<continuation-id>",
+            " Declare a continuation task in project.resumeAnchors first.",
+        )
+    };
+    let target = match record.pr.as_u64() {
+        Some(pr) => format!("--checkpoint-pr {pr}"),
+        None if record.pr == "select" => "--checkpoint-pr <linked-number>".to_string(),
+        None => "--checkpoint-task <open-unclaimed-id>".to_string(),
+    };
+    let message = format!(
+        "{state}{setup} Keep all holds with --blocker. Save with cleo update {task} {target} --note \"<next action>\"."
+    );
+    std::fs::remove_file(path).ok()?;
+    Some(message)
 }
 
 /// Start `node <dir>/cleo.js hook stop --provider <p> --refresh-lead-checkpoint`

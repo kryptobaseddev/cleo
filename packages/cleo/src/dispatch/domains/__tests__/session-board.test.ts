@@ -47,6 +47,7 @@ vi.mock('@cleocode/core/sessions/resume-board.js', async (original) => ({
 
 vi.mock('@cleocode/core/sessions/lead-checkpoint.js', () => ({
   readLeadCheckpointItems: itemsRead,
+  warnUnsavedWork: async () => {},
 }));
 
 import { SessionHandler } from '../session.js';

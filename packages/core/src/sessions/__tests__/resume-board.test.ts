@@ -4184,6 +4184,12 @@ describe('project anchors beyond recent sessions', () => {
             expect(view?.transferAuthorized).toBe(false);
             expect(Buffer.byteLength(JSON.stringify(view))).toBeLessThanOrEqual(8192);
             if (movement !== 'none') expect(view?.status).toBe('unconfirmed');
+            // The holds leave no room for the whole command, so the view names its read (T15942).
+            expect(view?.newCheckpoint).toBe(
+              movement === 'merged'
+                ? 'PR #430 was merged. New checkpoint: cleo session board --lead --prs --no-mbx'
+                : undefined,
+            );
           } finally {
             gh.mockRestore();
           }
@@ -6546,6 +6552,7 @@ describe('project anchors beyond recent sessions', () => {
         ownerWait: undefined, // Force overflow even after dropping the extra lookup.
         localOrca: undefined,
         cloud: undefined,
+        checkpointAge: undefined, // Optional too. It gives way before the lookup.
         roots: board.roots.map((item) => ({ ...item, title: undefined })),
       };
       const longer =
@@ -6784,7 +6791,12 @@ describe('project anchors beyond recent sessions', () => {
     expect(named.leadTransfer.reason).toContain(`${longHead.agent}@${longHead.host}`);
     // Measure from the incumbent and evidence alone. The optional worker
     // lookup would otherwise absorb the padding before the repeated name.
-    const required = { ...named, localOrca: undefined, cloud: undefined };
+    const required = {
+      ...named,
+      localOrca: undefined,
+      cloud: undefined,
+      checkpointAge: undefined,
+    };
     const hold = 'Hold ' + 'x'.repeat(8192 - Buffer.byteLength(JSON.stringify(required)) + 80);
     getNativeTasksDb(root)!
       .prepare("UPDATE tasks_tasks SET notes_json = ? WHERE id='T9001'")

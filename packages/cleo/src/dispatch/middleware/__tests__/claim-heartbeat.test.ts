@@ -46,7 +46,11 @@ describe('createClaimHeartbeat (T12502)', () => {
       response(true),
     );
     expect(res.success).toBe(true);
-    expect(renew).toHaveBeenCalledWith(expect.objectContaining({ sessionId: 'ses-a' }), 'ses-a');
+    expect(renew).toHaveBeenCalledWith(
+      expect.objectContaining({ sessionId: 'ses-a' }),
+      'ses-a',
+      expect.any(AbortSignal),
+    );
   });
 
   it('T15902 does not renew a lease after observing or switching sessions on resume', async () => {
