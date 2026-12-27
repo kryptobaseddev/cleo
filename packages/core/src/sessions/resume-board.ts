@@ -2663,6 +2663,7 @@ async function projectLeadSnapshot(
     unboundQueue,
     drifted,
     headsUnverified,
+    older,
     status: _status,
     historicalBlockers: _blockers,
     ambiguousDirection: _ambiguous,
@@ -2675,11 +2676,15 @@ async function projectLeadSnapshot(
     a.sha256,
     result.actionPrStatus === 'merged' && prCheck.state === 'live' ? target : undefined,
   );
-  if (headsUnverified && !live && !holds) {
+  if ((headsUnverified || (older && typed.success)) && !live && !holds) {
     // @sync-invariant none:local-only An offline save needs a live check before use.
-    result.handoff = engineError('E_VALIDATION', 'PR heads were unverified at save time.', {
-      fix: 'Run cleo session board --lead --prs to check the saved heads.',
-    });
+    result.handoff = engineError(
+      'E_VALIDATION',
+      older
+        ? 'Saved by an older version, PR heads not checked.'
+        : 'PR heads were unverified at save time.',
+      { fix: 'Run cleo session board --lead --prs to check the saved heads.' },
+    );
     return incomplete();
   }
   if (!holds && !typed.success) refuse(typed.error);
@@ -2762,7 +2767,12 @@ async function projectLeadSnapshot(
     // board. There is no previously accepted action to invalidate.
     const drift = typed.success && prCheck.state === 'live' && prCheck.savedQueue === 'differs';
     const recheckCursor =
-      partial || warning || drift || result.ambiguousDirection || !input.questions
+      partial ||
+      warning ||
+      drift ||
+      result.ambiguousDirection ||
+      (older && !typed.success) ||
+      !input.questions
         ? null
         : `lead.${hash('sha256', snapshot, 'base64url')}`;
     return { ...projected, recheckCursor };
@@ -2913,12 +2923,20 @@ async function projectLeadSnapshot(
     }
     // A matching primary head cannot establish the rest of an unpinned
     // listing. Keep the original direction for inspection, without a cursor.
-    if (!task && prCheck.state === 'live' && prCheck.savedQueue === 'unknown') {
+    if (prCheck.state === 'live' && (task ? older : prCheck.savedQueue === 'unknown')) {
       result.handoffState = undefined;
+      const checkedPart = task ? 'No PR is open' : `PR #${saved.prNumber} is open`;
+      const flag = task ? `task ${saved.sourceTaskIds[1]}` : `pr ${saved.prNumber}`;
       // @sync-invariant none:local-only Only the current lead can replace its checkpoint.
-      result.handoff = engineError('E_VALIDATION', 'PR queue not verified.', {
-        fix: `Lead after review: cleo update ${continuation} --checkpoint-pr ${saved.prNumber} --note "<action>" --blocker "<each hold>"`,
-      });
+      result.handoff = engineError(
+        'E_VALIDATION',
+        older
+          ? `${checkedPart}; the rest of this older handoff is not checked.`
+          : 'PR queue not verified.',
+        {
+          fix: `Lead after ${older ? 'reading the root notes' : 'review'}: cleo update ${continuation} --checkpoint-${flag} --note "<action>" --blocker "<each hold>"`,
+        },
+      );
       if (!fitNotes()) result.guidance = 'Check all holds.';
       return listIfFits(incomplete());
     }
@@ -3472,7 +3490,7 @@ async function leadResumeView(
         tooLong && `Notes too long to check: ${withheld.join(', ')}.`,
         // The specific cause already says why the read is incomplete.
         !(tooLong && handoff.error.message === 'Incomplete evidence.') && handoff.error.message,
-        notice && incumbent.state === 'live' && handoff.error.message === 'PR queue not verified.'
+        notice && incumbent.state === 'live' && handoff.error.fix?.startsWith('Lead after ')
           ? 'Ask the incumbent to reconcile the open PRs and save the checkpoint again.'
           : handoff.error.fix,
       ]

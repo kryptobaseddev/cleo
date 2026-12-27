@@ -637,6 +637,8 @@ function encodeCheckpoint(
 /** `drifted` is a saved handoff whose evidence changed: shown and labelled, never verified. */
 type CheckedHandoff = EngineResult<ResumeLeadCheckpoint> & {
   headsUnverified?: true;
+  /** Saved by a version that checked no PR heads and did not say so. */
+  older?: boolean;
   unboundQueue?: string;
   drifted?: ResumeLeadCheckpoint;
   /** Which saved source differs now. */
@@ -742,9 +744,12 @@ export async function readLeadHandoff(
     // @sync-invariant none:local-only Preserve the stored instruction for inspection.
     const refused = engineError<ResumeLeadCheckpoint>('E_VALIDATION', conflict, {
       details: 'context-only',
-      fix: targetFix('kind' in saved ? undefined : saved.prNumber),
+      fix:
+        (checked.success && checked.older
+          ? 'Read the root notes, then save a new checkpoint. '
+          : '') + targetFix('kind' in saved ? undefined : saved.prNumber),
     });
-    if (!ambiguous) return refused;
+    if (!ambiguous) return { ...refused, older: checked.success && checked.older };
     return {
       ...(checked.success ? refused : { ...checked, drifted: undefined }),
       status: 'unconfirmed',
@@ -813,6 +818,13 @@ async function readCheckpointSource(
     });
   const saved = parsed.data.leadHandoff;
   const [lead, queue] = saved.sourceTaskIds;
+  // Every save since T15916 counts the root notes. 2026.12.19 did not, and checked no PR heads (T15980).
+  const older =
+    !!parsed.data.queueDigest &&
+    !parsed.data.rootNotes &&
+    !parsed.data.headsDigest &&
+    !parsed.data.headsUnverified &&
+    !('savedPrQueue' in saved && saved.savedPrQueue);
   if ('kind' in saved) {
     const source = await taskSource(projectRoot, continuation, notes, queue, manifest);
     if (
@@ -822,7 +834,7 @@ async function readCheckpointSource(
       source.identity.taskStatus === saved.taskStatus &&
       source.digest(saved) === parsed.data.queueDigest
     )
-      return engineSuccess(saved);
+      return { ...engineSuccess(saved), older };
     return {
       // @sync-invariant none:local-only Stale evidence is never a current action.
       ...engineError<ResumeLeadCheckpoint>('E_VALIDATION', 'Task checkpoint source changed.', {
@@ -854,12 +866,8 @@ async function readCheckpointSource(
       // An automatic listing verifies revisions, never instructions in a prose root.
       return {
         ...engineSuccess(saved),
-        // Version 2026.12.19 could save a target without its PR queue, and did not say so (T15980).
-        headsUnverified:
-          parsed.data.headsUnverified ??
-          (source.declaredQueue || parsed.data.headsDigest || saved.savedPrQueue || saved.nextQueue
-            ? undefined
-            : true),
+        headsUnverified: parsed.data.headsUnverified,
+        older,
         unboundQueue: source.declaredQueue ? undefined : queue,
       };
     }
@@ -1144,29 +1152,29 @@ async function checkpointPreview(
   const checked = await readCheckpointSource(taskId, sources.notes, projectRoot, sources.manifest);
   const saved = checked.success ? checked.data : checked.drifted;
   if (!saved) return historical;
-  const { action, conflict } = checkpointAction(saved);
-  // The lead board refuses an action that conflicts with its target.
+  const older = checked.success && checked.older;
   const handoffState =
-    checked.headsUnverified || (checked.success && conflict)
+    checked.headsUnverified || older
       ? undefined
       : checked.success
         ? ('current' as const)
         : ('drifted' as const);
   const { blockers } = saved;
+  const { action } = checkpointAction(saved);
   const target =
     'kind' in saved
       ? `task ${saved.sourceTaskIds[1]} (${saved.taskStatus})`
       : `PR #${saved.prNumber}`;
   const count = blockers.length;
   const preview = {
-    text: `${held ? 'Drifted, do not follow:' : checked.success ? 'Unverified' : 'Drifted, verify before acting:'} ${target}, ${count} blocker${count === 1 ? '' : 's'}.`,
+    text: `${held ? 'Drifted, do not follow:' : older ? 'Saved by an older version, PR heads not checked:' : checked.success ? 'Unverified' : 'Drifted, verify before acting:'} ${target}, ${count} blocker${count === 1 ? '' : 's'}.`,
     handoffState,
     // Its own field: the cause must never take a blocker's room in the text.
     ...(checked.cause && { driftCause: checked.cause }),
     lead: {
-      cli: 'cleo session board --lead',
+      cli: older ? 'cleo session board --lead --prs' : 'cleo session board --lead',
       mcp: 'cleo_session_board',
-      params: { lead: true },
+      params: { lead: true, ...(older && { prs: true }) },
     },
   } as const;
   // Charge the text and every hold together. The fixed CLI/MCP lookup
