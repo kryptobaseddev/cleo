@@ -40,6 +40,7 @@ export function createLeaseRefusal(): Middleware {
       return await failOnLeaseRefusal(next);
     } catch (error) {
       if (!(error instanceof LeaseUnavailableError)) throw error;
+      // @sync-invariant none:local-only a refused read writes nothing; the holder is a local process
       return {
         success: false,
         meta: {
@@ -52,7 +53,6 @@ export function createLeaseRefusal(): Middleware {
           duration_ms: Date.now() - startedAt,
         },
         error: {
-          // @sync-invariant none:local-only a read refused because another local process holds the store writes nothing
           code: error.codeName,
           exitCode: error.code,
           message: error.message,
