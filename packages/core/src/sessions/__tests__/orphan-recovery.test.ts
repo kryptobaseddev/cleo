@@ -1674,15 +1674,19 @@ describe('crash-safe sessions (T14996)', () => {
         expect((await taskClaim(env.tempDir, { taskId: 'T002' })).error?.message).toContain(
           `pid ${process.pid}`,
         );
-        identity.mockReturnValue([
-          { ...provider, key: provider.key + '-copy' },
-          { ...first, key: first.key + '-copy' },
-        ]);
-        // The first process moved on to a new conversation (/clear); the other copy still holds it.
-        expect((await sessionResume(env.tempDir, RESUMED)).error?.message).toContain(
-          `pid ${process.ppid}`,
-        );
-        identity.mockReturnValue([provider, first]);
+        // The first process moved on to a new conversation (/clear). It was recorded first, so it
+        // still holds the session (T15997): the copy must not lock it out, nor get in itself.
+        const cleared = [
+          { ...provider, key: provider.key + '-cleared' },
+          { ...first, key: first.key + '-cleared' },
+        ];
+        identity.mockReturnValue(cleared);
+        const resumed = await sessionResume(env.tempDir, RESUMED);
+        expect(resumed.success, resumed.error?.message).toBe(true);
+        identity.mockReturnValue([provider, second]);
+        const { error } = await taskClaim(env.tempDir, { taskId: 'T002' });
+        expect(`${error?.message} ${error?.fix}`).toContain(`pid ${process.pid}`);
+        identity.mockReturnValue(cleared);
         expect((await taskClaim(env.tempDir, { taskId: 'T002' })).success).toBe(true);
       } finally {
         identity.mockRestore();
