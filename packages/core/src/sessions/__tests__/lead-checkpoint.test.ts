@@ -55,6 +55,7 @@ import {
   computeLeadContinuity,
   computeResumeBoard,
   computeResumeSummary,
+  readLeadCheckpointRecovery,
   readResumeLead,
 } from '../resume-board.js';
 import { TERMINAL_KEY_SOURCES } from '../terminal-identity.js';
@@ -821,6 +822,94 @@ echo '${JSON.stringify({ data: { repository } })}'
       ]),
     });
   }, 30_000);
+
+  it.each([
+    'never saved',
+    'automatic seed',
+  ])('T15942 recovers attributable work without a saved action (%s)', async (mode) => {
+    if (mode === 'automatic seed') await heartbeatProjectSession(env.tempDir, LEAD);
+    const before = await env.accessor.getMetaValue(LEAD_CHECKPOINT_KEY);
+    await updateTask({ taskId: 'T1', notes: 'Newest lead report' }, env.tempDir, env.accessor);
+    actAs(NEXT_LEAD, 'successor');
+    const lead = await readResumeLead(env.tempDir, false);
+    const briefing = await computeBriefing(env.tempDir);
+    const resume = await computeResumeBoard(env.tempDir, { mbx: false, prs: false });
+    for (const view of [lead, briefing.resume, resume.summary]) {
+      expect(JSON.stringify(view)).toContain('Newest lead report');
+      expect(JSON.stringify(view)).toMatch(/derived.*unconfirmed/i);
+      expect(JSON.stringify(view)).toContain('cleo session board --lead --crash-checkpoint');
+    }
+    expect(lead.leadTransfer.authorized).toBe(false);
+    const facts = await readLeadCheckpointRecovery(env.tempDir);
+    expect(facts).toMatchObject({
+      source: 'derived',
+      transferAuthorized: false,
+      intent: null,
+      tasks: [{ id: 'T3', sessionId: 'ses_worker', latestNote: 'worker progress' }],
+      prs: [{ taskId: 'T2', number: 430, headSha: HEAD }],
+      workers: [{ taskId: 'T3', sessionId: 'ses_worker' }],
+      jobs: [{ purpose: 'watch merges' }],
+    });
+    expect(JSON.stringify(facts)).not.toContain('secret');
+    expect(Buffer.byteLength(JSON.stringify(facts))).toBeLessThanOrEqual(8192);
+    expect(await env.accessor.getMetaValue(LEAD_CHECKPOINT_KEY)).toEqual(before);
+  });
+
+  it('T15942 warns a lead bound to a worker without seating the worker', async () => {
+    await bindTestSession(env, WORKER);
+    await setSessionSpawnedBy(WORKER, LEAD, env.tempDir);
+    actAs(WORKER, LEAD_HARNESS, 'lead');
+    drainWarnings();
+    await heartbeatProjectSession(env.tempDir, WORKER);
+    const warning = drainWarnings()?.find((entry) => entry.code === 'W_LEAD_NOT_RECORDED');
+    expect(warning?.message).toContain(WORKER);
+    expect(warning?.message).toContain('cleo session start --agent the-lead');
+    expect(warning?.message).not.toContain('cleo session end');
+    expect(await readLeadCrashCheckpoint(env.tempDir)).toBeNull();
+    expect(await readLeadCheckpointRecovery(env.tempDir)).toMatchObject({
+      source: 'derived',
+      intent: null,
+      transferAuthorized: false,
+    });
+  });
+
+  it.each([
+    'CLAUDE_CODE_SESSION_ID',
+    'CODEX_THREAD_ID',
+    'KIMI_CODE_SESSION_ID',
+  ])('T15942 a verified %s lead needs neither a role flag nor a hook', async (provider) => {
+    vi.stubEnv('CLAUDE_CODE_SESSION_ID', undefined);
+    vi.stubEnv(provider, LEAD_HARNESS);
+    vi.stubEnv('CLEO_AGENT_ROLE', undefined);
+    drainWarnings();
+    await heartbeatProjectSession(env.tempDir, LEAD);
+    expect(drainWarnings()).toContainEqual(expect.objectContaining({ code: 'W_LEAD_ACTION' }));
+    expect(await readLeadCrashCheckpoint(env.tempDir)).toMatchObject({
+      sessionId: LEAD,
+      intent: null,
+      tasks: [{ id: 'T3' }],
+    });
+  });
+
+  it('T15942 bounds missing and stale action reminders independently of automatic refreshes', async () => {
+    const start = Date.now();
+    const reminder = async (now: number) => {
+      drainWarnings();
+      await heartbeatProjectSession(env.tempDir, LEAD, now);
+      return drainWarnings()?.find((entry) => entry.code === 'W_LEAD_ACTION')?.message;
+    };
+    const command = 'cleo update T1 --checkpoint-pr 430 --note';
+    expect(await reminder(start)).toContain(command);
+    expect(await reminder(start + 1000)).toBeUndefined();
+    await saveAction();
+    expect(await reminder(start + 60_000)).toBeUndefined();
+    // Refreshing the local facts must not make the saved action young again.
+    await refreshLeadCrashCheckpoint(env.tempDir, LEAD, { nowMs: start + 29 * 60_000 });
+    const stale = await reminder(start + 32 * 60_000);
+    expect(stale).toMatch(/stale/i);
+    expect(stale).toContain(command);
+    expect(await reminder(start + 32 * 60_000 + 1000)).toBeUndefined();
+  });
 
   it('seeds on the first ordinary lead mutation without inventing intent', async () => {
     await updateTask({ taskId: 'T1', notes: 'ordinary lead mutation' }, env.tempDir, env.accessor);

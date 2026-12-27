@@ -751,6 +751,21 @@ describe('stopDispatch (T13796)', () => {
     ).toBeUndefined();
   });
 
+  it.each([
+    'claude-code',
+    'codex',
+    'kimi',
+  ] as const)('T15942 reports a lead reminder on %s without blocking or replacing an owner question', async (provider) => {
+    const d = deps({ started: true, status: 0, stdout: '' });
+    const message =
+      'No saved lead action. Use cleo update T1 --checkpoint-pr 430 --note "<action>".';
+    const dispatch = () =>
+      stopDispatch(STOP, {}, { ...d.deps, provider, refreshCheckpoint: async () => message });
+    expect(await dispatch()).toEqual({ stdout: JSON.stringify({ systemMessage: message }) + '\n' });
+    d.askEnforce.mockResolvedValueOnce(ASK_BLOCK);
+    expect(await dispatch()).toEqual({ stdout: ASK_BLOCK });
+  });
+
   it('an ask-enforce step that throws fails open to no answer', async () => {
     const d = deps({ started: true, status: 0, stdout: '' }, async () => {
       throw new Error('classifier missing');
