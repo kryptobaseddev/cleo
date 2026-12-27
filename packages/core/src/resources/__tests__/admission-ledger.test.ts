@@ -2436,8 +2436,9 @@ describe('admit (one ledger, real critical section)', () => {
     if (!refused.admitted) {
       expect(refused.refusal.holders).toEqual([]); // no CLEO run holds anything
       expect(refused.refusal.reason).toContain(
-        'largest memory users: agy pid 4242 17.0 GiB, node pid 77 2.0 GiB (quit or restart them',
+        'largest memory users: agy pid 4242 17.0 GiB, node pid 77 2.0 GiB (wait for pressure to fall',
       );
+      expect(refused.refusal.reason).not.toMatch(/quit|restart/i);
       expect(refused.refusal.memoryPressure?.topConsumers?.processes).toEqual([agy, node]);
     }
     // `cleo doctor tool-locks` reads the same cause from the ledger.

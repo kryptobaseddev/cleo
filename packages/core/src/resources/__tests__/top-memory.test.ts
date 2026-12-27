@@ -75,7 +75,7 @@ describe('top memory users (T13914)', () => {
     ]);
   });
 
-  it('names the users and the remedy after the platform summary, or the summary alone', () => {
+  it('shows agent and system memory without recommending a restart (T16016)', () => {
     const reading: MemoryPressureReading = {
       score: 40,
       fullStall: 0,
@@ -98,12 +98,15 @@ describe('top memory users (T13914)', () => {
         ...reading,
         topConsumers: {
           sampledAtMs: 0,
-          processes: [{ pid: 4242, command: 'agy', footprintBytes: 17 * GIB }],
+          processes: [
+            { pid: 42, command: 'codex', count: 2, pids: [42, 77], project: 'example', footprintBytes: 2 * GIB },
+            { pid: 0, command: 'kernel_task', footprintBytes: GIB },
+          ],
         },
       }),
     ).toBe(
-      'swap 8.6 GiB used; largest memory users: agy pid 4242 17.0 GiB ' +
-        '(quit or restart them to free memory; check with top -o mem)',
+      'swap 8.6 GiB used; largest memory users: codex × 2: 2.0 GiB (pids 42, 77) (example), ' +
+        'kernel_task pid 0 1.0 GiB (wait for pressure to fall or check process ownership with cleo run status and ps)',
     );
   });
 });

@@ -362,11 +362,8 @@ function formatConsumer(p: MemoryConsumer): string {
 }
 
 /**
- * The memory gate's cause in words: the platform signals, then the largest
- * memory users when they were probed and how to free them, e.g.
- * `kernel level warn; swap 8.6 GiB used; largest memory users: agy pid 4242
- * 17.0 GiB, node pid 77 1.8 GiB (quit or restart them to free memory; check
- * with top -o mem)`.
+ * Report the gate's platform signals and largest memory users. A sample
+ * cannot establish which processes the caller owns or can safely stop.
  *
  * @param reading - The gate's readings.
  * @returns One line.
@@ -384,6 +381,6 @@ export function memoryPressureCause(reading: MemoryPressureReading): string {
   const named = top.map(formatConsumer).join(', ');
   return (
     `${reading.summary}; largest memory users: ${named} ` +
-    '(quit or restart them to free memory; check with top -o mem)'
+    '(wait for pressure to fall or check process ownership with cleo run status and ps)'
   );
 }
