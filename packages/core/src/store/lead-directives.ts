@@ -275,7 +275,8 @@ export async function listStandingInstructions(
   taskId?: string,
 ): Promise<{ directives: LeadDirective[]; unreadableTasks?: string[] }> {
   const directives = await listLeadDirectives(projectRoot, taskId);
-  const ids = taskId === undefined ? await declaredRoots(projectRoot) : [taskId];
+  const { ids, roots } =
+    taskId === undefined ? await declaredTasks(projectRoot) : { ids: [taskId], roots: [] };
   const [lead] = ids;
   if (!lead) return { directives };
   const db = await getDb(projectRoot);
@@ -285,7 +286,7 @@ export async function listStandingInstructions(
     // The views also read the tasks of the next action, so this list must hold them too.
     const { readLeadAction, readNotesBelow } = await import('../sessions/task-holds.js');
     const { taskIds } = await readLeadAction(native, lead, histories.get(lead)?.notes ?? []);
-    const below = readNotesBelow(native, ids).map((row) => row.taskId);
+    const below = readNotesBelow(native, roots).map((row) => row.taskId);
     const more = [...new Set([...taskIds, ...below])].filter((id) => !histories.has(id));
     for (const [id, row] of await noteHolds(db, more)) histories.set(id, row);
   }
@@ -329,23 +330,25 @@ export async function listStandingInstructions(
   };
 }
 
-/** The declared continuation task, then the other roots. Empty without a valid declaration. */
-async function declaredRoots(projectRoot: string): Promise<string[]> {
+/** The declared continuation task, then the other roots: alone, and with the source task last. */
+async function declaredTasks(projectRoot: string): Promise<{ ids: string[]; roots: string[] }> {
+  const none = { ids: [], roots: [] };
   const { readDeclaredProjectIdentity } = await import('@cleocode/paths');
   const identity = readDeclaredProjectIdentity(projectRoot);
-  if (!identity) return [];
+  if (!identity) return none;
   const { readProjectResumeAnchors } = await import('../project-info.js');
   const { declaration } = readProjectResumeAnchors(projectRoot, identity.projectId);
-  if (declaration.status !== 'valid') return [];
+  if (declaration.status !== 'valid') return none;
   const { continuation, rootTaskIds, source } = declaration.anchors;
-  const tasks = [continuation, source].flatMap((ref) => (ref?.kind === 'task' ? [ref.id] : []));
   const first = continuation?.kind === 'task' ? [continuation.id] : [];
-  return [...new Set([...first, ...rootTaskIds, ...tasks])];
+  const roots = [...new Set([...first, ...rootTaskIds])];
+  const last = source.kind === 'task' ? [source.id] : [];
+  return { ids: [...new Set([...roots, ...last])], roots };
 }
 
 /** The declared continuation task, else the first root, else null (project-wide). */
 async function defaultRoot(projectRoot: string): Promise<string | null> {
-  return (await declaredRoots(projectRoot))[0] ?? null;
+  return (await declaredTasks(projectRoot)).ids[0] ?? null;
 }
 
 async function caller(projectRoot: string, action: string): Promise<Author> {

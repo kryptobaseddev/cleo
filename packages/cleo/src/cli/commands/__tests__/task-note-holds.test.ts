@@ -80,7 +80,7 @@ const asLead = () => actAs(LEAD, 'harness-lead');
 const asWorker = (index: 0 | 1) => actAs(WORKERS[index], `harness-worker-${index}`);
 
 /** Declare the roots. Only the continuation takes a checkpoint. */
-const declareContinuation = (id: string) =>
+const declareContinuation = (id: string, source = 'T002') =>
   writeFileSync(
     join(env.cleoDir, 'project.json'),
     formatProjectManifest({
@@ -92,7 +92,7 @@ const declareContinuation = (id: string) =>
         projectId,
         rootTaskIds: ['T001', 'T002', 'T005'],
         continuation: { kind: 'task', id },
-        source: { kind: 'task', id: 'T002' },
+        source: { kind: 'task', id: source },
       },
     }),
   );
@@ -329,6 +329,17 @@ describe('below the roots', () => {
     await save('T001', 'Follow up on T012');
     await expectShown(STOP);
     expect(await surfaces.board()).toMatchObject({ handoffState: 'partial' });
+  });
+
+  it("reads the source task but not the tasks below it, which are nobody's root", async () => {
+    declareContinuation('T001', 'T009');
+    await seedTasks(env.accessor, [{ id: 'T014', title: 'Other work', parentId: 'T009' }]);
+    await save('T001');
+    await note('T014', HOLD);
+    expect(await surfaces.board()).toMatchObject({ handoffState: 'current' });
+    expect(await cli(sessionCommand, 'directive', 'list')).toMatchObject({ directives: [] });
+    await note('T009', STOP);
+    expect(await surfaces.board()).toMatchObject({ handoffState: 'held', holds: { total: 1 } });
   });
 
   it('counts tasks whose notes cannot be read and names the command', async () => {

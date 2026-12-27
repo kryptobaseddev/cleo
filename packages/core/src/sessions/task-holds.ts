@@ -15,6 +15,7 @@
  */
 import { hash } from 'node:crypto';
 import type { DatabaseSync } from 'node:sqlite';
+import { subtreeWithClause } from '../tasks/hierarchy.js';
 import { holdExcerpts, isSessionHold, splitNote } from './handoff.js';
 import { isHandoffValue, noteValue, parseLeadCheckpointValue } from './handoff-note.js';
 import { isoOf } from './resume-intent.js';
@@ -266,19 +267,16 @@ export function readNotesBelow(
 ): { taskId: string; notes: unknown }[] {
   return db
     .prepare(
-      `WITH RECURSIVE above(id) AS (SELECT value FROM json_each(?)),
-         tree(id) AS (
-           SELECT id FROM above
-           UNION SELECT t.id FROM tasks_tasks t JOIN tree ON t.parent_id = tree.id)
+      `${subtreeWithClause()}
        SELECT t.id, t.notes_json FROM tree JOIN tasks_tasks t ON t.id = tree.id
        WHERE t.status NOT IN ('done', 'cancelled', 'archived')
-         AND t.id NOT IN (SELECT id FROM above)
+         AND t.id NOT IN (SELECT value FROM json_each(?))
          AND (t.notes_json IS NULL OR t.notes_json LIKE '%stop%' OR t.notes_json LIKE '%hold%'
            OR CASE WHEN json_valid(t.notes_json) THEN json_type(t.notes_json) <> 'array'
                 OR EXISTS (SELECT 1 FROM json_each(t.notes_json) WHERE type <> 'text')
               ELSE 1 END)`,
     )
-    .all(JSON.stringify(taskIds))
+    .all(JSON.stringify(taskIds), JSON.stringify(taskIds))
     .map((row) => ({ taskId: String(row['id']), notes: row['notes_json'] }));
 }
 

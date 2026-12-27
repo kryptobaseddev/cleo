@@ -639,10 +639,14 @@ async function readProjectAnchors(
     };
     const holds =
       found || !leadPages
-        ? await leadTaskHolds(projectRoot, db, now, continuationId, [
-            ...anchors.rootTaskIds,
-            ...(anchors.source.kind === 'task' ? [anchors.source.id] : []),
-          ])
+        ? await leadTaskHolds(
+            projectRoot,
+            db,
+            now,
+            continuationId,
+            anchors.rootTaskIds,
+            anchors.source.kind === 'task' ? [anchors.source.id] : [],
+          )
         : undefined;
     if (found) found.holds = holds;
     const items = result.roots.flatMap(({ task }) => {
@@ -3149,6 +3153,7 @@ async function leadTaskHolds(
   now: string,
   continuation: string | null,
   rootIds: readonly string[],
+  sourceIds: readonly string[] = [],
 ): Promise<LeadTaskHolds> {
   const [
     {
@@ -3186,17 +3191,16 @@ async function leadTaskHolds(
           ...replayTaskHolds(taskId, row['notes_json'], retirements),
         };
       });
-  const roots = load([...new Set([...(continuation ? [continuation] : []), ...rootIds])]);
+  const declared = [...(continuation ? [continuation] : []), ...rootIds];
+  const roots = load([...new Set([...declared, ...sourceIds])]);
   const lead = roots.find((row) => row.taskId === continuation);
   const { found = null, taskIds = [] } =
     lead && continuation ? await readLeadAction(db, continuation, lead.notes) : {};
   const named = taskIds.filter((id) => !roots.some((row) => row.taskId === id));
   const targets = named.length ? load([...new Set(named)]) : [];
-  const below = readNotesBelow(
-    db,
-    roots.map((row) => row.taskId),
-  )
-    .filter(({ taskId }) => !named.includes(taskId))
+  // Not below the source: it may be an epic whose other tasks are nobody's root.
+  const below = readNotesBelow(db, declared)
+    .filter(({ taskId }) => !named.includes(taskId) && !sourceIds.includes(taskId))
     .map(({ taskId, notes }) => ({ taskId, ...replayTaskHolds(taskId, notes, retirements) }));
 
   const newest = (a: TaskHold, b: TaskHold) =>
