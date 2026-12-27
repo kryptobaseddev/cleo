@@ -1109,11 +1109,15 @@ export async function readResumeLead(
     }
     // The dispatcher may still add its refresh cursor (under 144 bytes). Leave it room.
     const pointer = { ...age, recovery: { read: recovery.read } };
+    // Without a stored checkpoint the owner's question stays where readers of older boards look.
+    const derived = saved.at === null;
     // A held or ambiguous action must never appear as a preview.
     const held =
       board.ambiguousDirection || board.handoffState === 'held' || board.handoffState === 'partial';
     for (const entry of held ? [pointer] : [checkpointAge, pointer]) {
-      const placed = { ...board, checkpointAge: entry };
+      const placed = derived
+        ? { ...board, ownerWait: wait, checkpointAge: { ...entry, ownerWait: undefined } }
+        : { ...board, checkpointAge: entry };
       if (Buffer.byteLength(JSON.stringify(placed)) <= limit) return finish(placed);
     }
   }
@@ -3419,6 +3423,8 @@ export async function readLeadCheckpointRecovery(projectRoot: string, previous =
     return {
       ...snapshot,
       ...work,
+      // `at` dates the saved action. These lists are newer.
+      listsReadAt: new Date().toISOString(),
       expansion: { ...snapshot?.expansion, ...work.expansion },
     };
   };

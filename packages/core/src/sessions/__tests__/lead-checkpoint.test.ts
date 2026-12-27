@@ -867,7 +867,12 @@ echo '${JSON.stringify({ data: { repository } })}'
       claimedAt: new Date().toISOString(),
       leaseExpiresAt: new Date(Date.now() + 3_600_000).toISOString(),
     });
+    const readAt = Date.now();
     const view = await readLeadCheckpointRecovery(env.tempDir);
+    // The saved time must not date lists that were read just now.
+    expect(Date.parse('listsReadAt' in view ? view.listsReadAt : '')).toBeGreaterThanOrEqual(
+      readAt,
+    );
     expect(view).toMatchObject({
       at: stored?.at,
       intent: { savedNextAction: 'Merge PR #430', blockers: ['review pending'] },
@@ -977,7 +982,11 @@ echo '${JSON.stringify({ data: { repository } })}'
   };
   const notLead = () => drainWarnings()?.find((entry) => entry.code === 'W_LEAD_NOT_RECORDED');
 
-  it('T15942 a lead whose AgentMBX answers in 200 ms keeps saving and is not told it is no lead', async () => {
+  it.each([
+    'lead',
+    undefined,
+  ])('T15942 a lead whose AgentMBX answers in 200 ms keeps saving and is not told it is no lead (role %s)', async (role) => {
+    vi.stubEnv('CLEO_AGENT_ROLE', role);
     seat(LEAD_HARNESS, 0.2);
     await heartbeatProjectSession(env.tempDir, LEAD);
     expect(notLead()).toBeUndefined();
