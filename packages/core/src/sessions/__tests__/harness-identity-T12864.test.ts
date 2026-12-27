@@ -593,19 +593,17 @@ describe('restart in another Orca profile (T15777)', () => {
     await profile(900002, 'axiom-lead');
     const live = vi.spyOn(terminalIdentity, 'isBindingProcessLive').mockReturnValue(true);
     try {
-      const result = await sessionStatus(root);
-      expect(result).toMatchObject({
-        success: false,
-        error: {
-          code: 'E_SESSION_AMBIGUOUS',
-          details: { candidates: [id] },
-          fix: expect.stringContaining('cleo session start'),
-        },
+      // A read is answered without a session, as in 2026.12.19; a write or a start is refused.
+      expect(await sessionStatus(root)).toMatchObject({
+        success: true,
+        data: { unbound: true, otherSessionActive: true, session: null },
       });
-      expect(result).not.toMatchObject({ error: { fix: expect.stringContaining('resume') } });
-      await expect(ensureAgentSession(root)).rejects.toMatchObject({
-        fix: expect.stringContaining('cleo session start'),
+      const refused = expect.objectContaining({
+        code: ExitCode.SESSION_AMBIGUOUS,
+        details: expect.objectContaining({ candidates: [id] }),
+        fix: expect.stringMatching(/^(?!.*session resume).*cleo session start/s),
       });
+      await expect(ensureAgentSession(root)).rejects.toEqual(refused);
     } finally {
       live.mockRestore();
     }
@@ -653,7 +651,7 @@ describe('restart in another Orca profile (T15777)', () => {
     expect((await getSession(id, root))?.status).toBe('active');
   });
 
-  it('refuses both reads and implicit starts before changing either candidate', async () => {
+  it('refuses an implicit start before changing either candidate, and answers a read without a session', async () => {
     const id = await crash();
     const other = generateSessionId();
     const acc = await getTaskAccessor(root);
@@ -664,14 +662,14 @@ describe('restart in another Orca profile (T15777)', () => {
     await profile(900002, 'axiom-lead');
     const details = { candidates: [id, other].sort() };
     expect(await sessionStatus(root)).toMatchObject({
-      success: false,
-      error: {
-        code: 'E_SESSION_AMBIGUOUS',
-        details,
-        fix: expect.stringContaining('cleo session resume'),
-      },
+      success: true,
+      data: { unbound: true, otherSessionActive: true, session: null },
     });
-    await expect(startImplicitSession(root)).rejects.toMatchObject({ details });
+    await expect(startImplicitSession(root)).rejects.toMatchObject({
+      code: ExitCode.SESSION_AMBIGUOUS,
+      details,
+      fix: expect.stringContaining('cleo session resume'),
+    });
     await expect(ensureAgentSession(root)).rejects.toMatchObject({ details });
     expect((await listSessions({}, root)).map((s) => [s.id, s.status]).sort()).toEqual(
       details.candidates.map((candidate) => [candidate, 'active']),

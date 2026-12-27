@@ -1070,7 +1070,11 @@ describe('a worker that starts by name only in the lead’s conversation', () =>
     expect(back.body.meta.sessionId, back.label).toBe(holder('T7001'));
   }, 180_000);
 
-  it('lets one of two write by the exported id alone, at once, beside such a row of a dead holder', async () => {
+  it.each(
+    (['at the same time', 'one after the other'] as const).flatMap((when) =>
+      [true, false].flatMap((old) => [undefined, 'lead'].map((name) => [when, old, name] as const)),
+    ),
+  )('lets one of two write by the exported id %s once the lead died, with a row of an older release: %s, named %s', async (when, old, name) => {
     const env = { CLEO_AGENT_ID: 'lead' };
     const lead = await shell(
       'cleo session start --agent lead --field /data/id >lead.id; cleo claim T7001',
@@ -1079,15 +1083,20 @@ describe('a worker that starts by name only in the lead’s conversation', () =>
     expect(lead.code, lead.label).toBe(0);
     const row = spawn('sleep', ['120']);
     try {
-      leaveRow(row.pid ?? 0);
-      const wait = (name: string) => `while [ ! -e ${name} ]; do sleep 0.05; done`;
-      const act = (name: string, other: string) =>
+      if (old) leaveRow(row.pid ?? 0);
+      const wait = (file: string) => `while [ ! -e ${file} ]; do sleep 0.05; done`;
+      const act = (self: string, other: string, first: string) =>
         shell(
-          `read CLEO_SESSION_ID <lead.id; export CLEO_SESSION_ID; touch ${name}.up; ${wait(`${other}.up`)}; cleo update T7000 --note ${name}; code=$?; touch ${name}.done; ${wait(`${other}.done`)}; exit $code`,
+          `read CLEO_SESSION_ID <lead.id; export CLEO_SESSION_ID; touch ${self}.up; ${wait(first)}; cleo update T7000 --note ${self}; code=$?; touch ${self}.done; ${wait(`${other}.done`)}; exit $code`,
+          { CLEO_AGENT_ID: name },
         );
-      const both = await Promise.all([act('one', 'two'), act('two', 'one')]);
+      const both = await Promise.all([
+        act('one', 'two', 'two.up'),
+        act('two', 'one', when === 'at the same time' ? 'one.up' : 'one.done'),
+      ]);
       const label = both.map((one) => one.label).join('\n');
-      expect(both.map((one) => one.code).sort(), label).toEqual([0, 27]);
+      const codes = both.map((one) => one.code);
+      expect(when === 'at the same time' ? codes.sort() : codes, label).toEqual([0, 27]);
       expect(
         both.map((_, i) => String(notes()).includes([': one', ': two'][i] ?? '')).sort(),
         label,
