@@ -1077,6 +1077,8 @@ describe('a worker that starts by name only in the lead’s conversation', () =>
       const id = String(holder('T7001'));
       for (const job of [
         'cleo update T7000 --note cron',
+        // A host without `ps`.
+        `PATH=${root}/bin cleo update T7000 --note bare-host`,
         "cleo add 'Found by a job' --type saga --acceptance a --acceptance b --acceptance c --acceptance d --acceptance e",
         "cleo memory observe 'the job saw it' --title job",
         'cleo backup add',

@@ -1416,9 +1416,25 @@ function readLiveRow(pid: number): ProcessRow | null {
   return memoLive(liveRows, String(pid), () => readProcessRow(pid));
 }
 
+/** Whether this host has a `ps` that CLEO may start, whatever it answers. */
+function canRunPs(): boolean {
+  if (process.platform === 'win32') return false;
+  try {
+    execFileSync(
+      'ps',
+      ['-p', String(process.pid)],
+      boundedExecOptions({ timeout: 1000, stdio: 'ignore' }),
+    );
+    return true;
+  } catch (error) {
+    const code = error instanceof Error && 'code' in error ? error.code : undefined;
+    return code !== 'ENOENT' && code !== 'EACCES' && code !== 'EPERM';
+  }
+}
+
 /**
- * Whether an agent harness runs above the caller, read up to init (T15876). `unread` is no proof
- * of either: `ps` is missing, or named no process for an ancestor.
+ * Whether an agent harness runs above the caller, read up to init (T15876). `unread` proves
+ * neither: `ps` ran and failed for an ancestor, twice. `no-ps`: this host has no `ps` CLEO may run.
  *
  * @param ppid - Parent pid to start from. @defaultValue `process.ppid`
  * @param readRow - Process-table reader. @defaultValue the live table
@@ -1427,13 +1443,13 @@ function readLiveRow(pid: number): ProcessRow | null {
  */
 export function harnessAbove(
   ppid: number = process.ppid,
-  readRow: ProcessRowLookup = readLiveRow,
-): 'none' | 'harness' | 'unread' {
+  readRow: ProcessRowLookup = (pid) => readLiveRow(pid) ?? readProcessRow(pid),
+): 'none' | 'harness' | 'unread' | 'no-ps' {
   let pid = ppid;
   for (let depth = 0; depth < 64; depth++) {
     if (pid <= 1) return 'none';
     const row = readRow(pid);
-    if (!row) return 'unread';
+    if (!row) return canRunPs() ? 'unread' : 'no-ps';
     if (KNOWN_HARNESSES.has(programName(row.args ?? row.entry.command))) return 'harness';
     pid = row.entry.ppid;
   }

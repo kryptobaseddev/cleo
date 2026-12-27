@@ -397,7 +397,8 @@ async function isUnidentified(
   if (resolveSessionIdFromEnv() || resolveTerminalKeys().some((key) => agent.includes(key.kind)))
     return false;
   const above = harnessAbove();
-  if (above !== 'unread') return above === 'none';
+  // Where `ps` cannot run, no caller is ever told apart: it goes on as before.
+  if (above !== 'unread') return above !== 'harness';
   // @sync-invariant none:local-only the caller cannot prove that no agent runs it
   throw new CleoError(
     ExitCode.SESSION_UNBOUND,
