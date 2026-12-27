@@ -2926,7 +2926,9 @@ async function projectLeadSnapshot(
     if (prCheck.state === 'live' && (task ? older : prCheck.savedQueue === 'unknown')) {
       result.handoffState = undefined;
       const checkedPart = task ? 'No PR is open' : `PR #${saved.prNumber} is open`;
-      const flag = task ? `task ${saved.sourceTaskIds[1]}` : `pr ${saved.prNumber}`;
+      const flag = task
+        ? `--checkpoint-task ${saved.sourceTaskIds[1]}`
+        : `--checkpoint-pr ${saved.prNumber}`;
       // @sync-invariant none:local-only Only the current lead can replace its checkpoint.
       result.handoff = engineError(
         'E_VALIDATION',
@@ -2934,7 +2936,7 @@ async function projectLeadSnapshot(
           ? `${checkedPart}; the rest of this older handoff is not checked.`
           : 'PR queue not verified.',
         {
-          fix: `Lead after ${older ? 'reading the root notes' : 'review'}: cleo update ${continuation} --checkpoint-${flag} --note "<action>" --blocker "<each hold>"`,
+          fix: `Lead after ${older ? 'reading the root notes' : 'review'}: cleo update ${continuation} ${flag} --note "<action>" --blocker "<each hold>"`,
         },
       );
       if (!fitNotes()) result.guidance = 'Check all holds.';

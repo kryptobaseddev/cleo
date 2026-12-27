@@ -688,7 +688,10 @@ it.each<OldHandoff>([
       if (digest) expect([name, board.recheckCursor ?? board.cursor ?? null]).toEqual([name, null]);
       const live = /--prs|board prs|^(MCP )?resume$/.test(name);
       if (live && says) expect([name, reason]).toEqual([name, expect.stringContaining(says)]);
-      if (live && says?.includes('older')) expect(reason).toContain('reading the root notes');
+      if (live && says?.includes('older'))
+        expect(reason).toContain(
+          `reading the root notes: cleo update T001 ${target.join(' ')} --note "<action>"`,
+        );
       // Without a live read, the reason is true and names the one command that checks it.
       if (!live && /#317|^Continue/.test(text) && !text.includes('301'))
         expect([name, reason]).toEqual([
