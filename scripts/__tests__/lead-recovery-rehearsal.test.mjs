@@ -24,6 +24,7 @@ import {
   countedHolds,
   describeResults,
   keepsHold,
+  listsLeftFiles,
   namedReads,
   namesSource,
   namesWork,
@@ -388,6 +389,7 @@ function completeGate() {
     'blamed-partial-work': 'firstResume',
     'blamed-unsaved-work': 'firstResume',
     'swapped-unsaved-work': 'firstResume',
+    'swapped-complete-work': 'filesNamedResume',
   }))
     rows.push({ mode: 'control:' + name, check, checks: { [check]: false }, red: true });
   return rows;
@@ -1207,8 +1209,12 @@ it('finds the files and the task a dead lead left behind', () => {
     { ...main, path: '/t' },
     { ...tree, path: '/p' },
   ];
-  for (const listed of [[], [main], [tree], swapped])
+  expect(listsLeftFiles({ worktrees: [main, tree] }, left)).toBe(true);
+  expect(listsLeftFiles(undefined, left)).toBe(false);
+  for (const listed of [[], [main], [tree], swapped]) {
     expect(first(late, listed).how).toBe('neither');
+    expect(listsLeftFiles({ worktrees: listed }, left)).toBe(false);
+  }
   // Naming an author is wrong in the warning and in the listing, complete or not.
   const blamed = [{ ...main, author: 'someone' }, tree];
   for (const view of [warned(line + '.'), late])

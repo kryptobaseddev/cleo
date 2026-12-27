@@ -2385,8 +2385,10 @@ async function leftLane(root, mode) {
     git(tree, 'add', '-A');
     git(tree, 'commit', '--quiet', '-m', 'Unpushed');
     const commit = git(tree, 'rev-parse', 'HEAD');
-    const left = ['base.txt', 'untracked.txt', commit];
-    const expected = { main: project, tree, changed: left[0], untracked: left[1], commit };
+    const expected = {
+      ...{ main: project, tree, commit },
+      ...{ changed: 'base.txt', untracked: 'untracked.txt' },
+    };
     const people = [key.writer, worker.session, 'fixture-lead', 'fixture-worker'];
     await Promise.all([lead, worker.env].map((env) => crash(env[HOST].host)));
     const reader = agent('after');
@@ -2416,8 +2418,7 @@ async function leftLane(root, mode) {
         const opening = !first;
         const command = opening ? unsavedWarning(data).command : 'cleo doctor worktrees';
         const inventory = named && (await follow(reader, command));
-        const text = JSON.stringify(inventory ?? null);
-        const filesNamed = left.every((name) => text.includes(name));
+        const filesNamed = listsLeftFiles(inventory, expected);
         if (!opening) {
           if (step === 'second read' && view === 'Resume')
             second = { warning: unsavedWarning(data).warning, ms };
@@ -2454,6 +2455,10 @@ async function leftLane(root, mode) {
       const found = ([view, listing]) => ({
         ...checks,
         firstResume: scoreFirstResume(view, listing, expected, people).how !== 'neither',
+        // A control may turn one check only. The older ones change the listing for `firstResume`.
+        ...(controls[name].check === 'filesNamedResume' && {
+          filesNamedResume: listsLeftFiles(listing, expected),
+        }),
       });
       return controlRow(name, found(before), found(after));
     };
@@ -2480,6 +2485,11 @@ async function leftLane(root, mode) {
         [says(partly), inventory],
         [says(partly), { worktrees: swapped }],
       ),
+      turned(
+        'swapped-complete-work',
+        [says(full), inventory],
+        [says(full), { worktrees: swapped }],
+      ),
     ];
   });
 }
@@ -2499,6 +2509,17 @@ export function unsavedWarning(view) {
   };
 }
 
+/** Whether a listing names each file and commit left behind under its own checkout. */
+export function listsLeftFiles(listing, left) {
+  const at = (path) => listing?.worktrees?.find((row) => row.path === path);
+  const main = at(left.main);
+  return (
+    !!main?.dirtyTracked?.includes(left.changed) &&
+    !!main.untracked?.includes(left.untracked) &&
+    !!at(left.tree)?.localOnlyCommits?.includes(left.commit)
+  );
+}
+
 /**
  * How the first resume after a crash told about the work left behind: it counted it, or it said
  * that it could not finish and the command it named, which the lane ran, lists each file and
@@ -2508,14 +2529,8 @@ export function unsavedWarning(view) {
 export function scoreFirstResume(view, listing, left, people) {
   const { counted, authorUnknown } = scoreLeftFiles(view, people);
   const { warning, command, message } = unsavedWarning(view);
-  const rows = listing?.worktrees ?? [];
-  const at = (path) => rows.find((row) => row.path === path);
-  const main = at(left.main);
-  const delivered =
-    !!main?.dirtyTracked?.includes(left.changed) &&
-    !!main.untracked?.includes(left.untracked) &&
-    !!at(left.tree)?.localOnlyCommits?.includes(left.commit);
-  const said = message + JSON.stringify(rows);
+  const delivered = listsLeftFiles(listing, left);
+  const said = message + JSON.stringify(listing?.worktrees ?? []);
   const blamed =
     people.some((name) => said.includes(name)) || /\bauthor\b(?!\W+(author )?unknown)/.test(said);
   const incomplete = ['check failed', 'not fully checked'].includes(warning) && !!command;
@@ -3356,6 +3371,10 @@ const controls = {
       { check: 'firstResume', lane: (root) => leftLane(root, 'left-unsaved') },
     ]),
   ),
+  'swapped-complete-work': {
+    check: 'filesNamedResume',
+    lane: (root) => leftLane(root, 'left-unsaved'),
+  },
 };
 
 /**
