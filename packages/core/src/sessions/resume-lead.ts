@@ -764,13 +764,14 @@ export function declaredQueueHeads(note?: string): (readonly [number: number, he
 }
 
 /** Name the local source that no longer matches a saved PR checkpoint, so drift never reads as a moved head (T15916). */
-function sourceChange(
+async function sourceChange(
+  projectRoot: string,
   saved: ResumeLeadHandoff,
-  { queueDigest, headsUnverified }: { queueDigest?: string; headsUnverified?: true },
+  { queueDigest, headsUnverified, rootNotes }: z.infer<typeof continuationNote>,
   source: Awaited<ReturnType<typeof linkedSource>>,
-): string {
+): Promise<string> {
   const pr = `PR #${saved.prNumber}`;
-  const root = saved.sourceTaskIds[1];
+  const [lead, root] = saved.sourceTaskIds;
   if (!source) return `The link or saved queue for ${pr} on ${root} no longer resolves.`;
   const { sourceTaskIds, revisionSha, receiptId } = source.identity;
   if (sourceTaskIds[1] !== root) return `${pr} is now linked on ${sourceTaskIds[1]}, not ${root}.`;
@@ -784,7 +785,16 @@ function sourceChange(
     return ci === source.ciState
       ? `Only the link receipt for ${pr} was refreshed; its head is unchanged.`
       : `CI for ${pr} went from ${ci} to ${source.ciState}; its head is unchanged.`;
-  return `The latest note on ${root} (the PR queue) or the project anchors changed; the linked head of ${pr} is unchanged${receiptId === saved.receiptId ? '' : ', though its receipt was refreshed'}.`;
+  const unchanged = `the linked head of ${pr} is unchanged${receiptId === saved.receiptId ? '' : ', though its receipt was refreshed'}.`;
+  const seen = rootNotes?.[root];
+  const { getTaskAccessor } = await import('../store/data-accessor.js');
+  const task = await (await getTaskAccessor(projectRoot)).loadSingleTask(root);
+  const added = (task?.notes?.length ?? 0) - (seen ?? Number.NaN);
+  // The digest covers all three sources at once, so claim only what the note count proves.
+  if (added > 0) return `${root} (the PR queue) has ${added} newer note(s); ${unchanged}`;
+  return added === 0
+    ? `The saved action or its blockers on ${lead}, or the latest note on ${root}, were edited in place, or the project anchors changed; ${unchanged}`
+    : `The saved action on ${lead}, the latest note on ${root} (the PR queue) or the project anchors changed; ${unchanged}`;
 }
 
 /** Join only the visible task notes and, for linked checkpoints, their exact current PR receipt. */
@@ -848,7 +858,7 @@ async function readCheckpointSource(
         unboundQueue: source.declaredQueue ? undefined : queue,
       };
     }
-    const cause = sourceChange(saved, parsed.data, source);
+    const cause = await sourceChange(projectRoot, saved, parsed.data, source);
     return {
       // @sync-invariant none:local-only A changed receipt is not an instruction to mutate the project.
       ...engineError<ResumeLeadCheckpoint>('E_VALIDATION', 'Checkpoint source changed.', {

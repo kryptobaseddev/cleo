@@ -1111,7 +1111,8 @@ describe('cleo resume leads with the typed handoff (T15646)', () => {
       const without = await evidence();
       expect(without.jobs).toBe(false);
       expect(without.board[3]).toBe(partial);
-      expect(without.view[1]).toBe(partial ? 'partial' : 'checked');
+      // The holds leave no room for the root notes, and a cut note is never `checked` (T15916).
+      expect(without.view[1]).toBe('partial');
       for (let i = 0; i < 3; i++)
         await registerBackgroundJob(root, {
           sessionId: 's',
@@ -1478,7 +1479,11 @@ describe('fitLeadView', () => {
         holds: [{ taskId: 'T4010', noteNumber: 3, at: AT, text: 'STOP ' + 'x'.repeat(9000) }],
       }),
     );
-    expect(view).toMatchObject({ status, statusReason, partial: true, transferAuthorized: false });
+    expect(view).toMatchObject({ status, partial: true, transferAuthorized: false });
+    // The reason stays, after the warning that now stands beside every action (T15916).
+    expect(view.statusReason).toBe(
+      `1 STOP or HOLD did not fit. Run omitted[].read before acting. ${statusReason}`,
+    );
     expect(view.omitted).toContainEqual(expect.objectContaining({ section: 'holds', count: 1 }));
     expect(bytes(view)).toBeLessThanOrEqual(8192);
   });

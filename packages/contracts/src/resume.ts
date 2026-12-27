@@ -1335,6 +1335,8 @@ export interface ResumeDirectives {
 
 /** Project-owned declarations and their sourced current metadata before output budgeting. */
 export interface ResumeProjectAnchors {
+  /** How many STOPs and HOLDs on the roots this read does not show in full, and the read that does (T15916). */
+  holdsWarning?: string;
   /** Standing directives, independent of the declaration and of any task note (T15642). */
   directives?: ResumeDirectives;
   /** Optional declaration diagnostics, separate from reference diagnostics. */

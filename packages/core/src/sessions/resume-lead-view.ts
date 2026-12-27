@@ -11,7 +11,7 @@ import type {
   ResumeLeadOmission,
   ResumeLeadView,
 } from '@cleocode/contracts/resume.js';
-import { isSessionHold } from './handoff.js';
+import { holdExcerpts } from './handoff.js';
 
 /** Ceiling for the lead view, in UTF-8 bytes of JSON. */
 export const RESUME_LEAD_BYTES = 4096;
@@ -120,11 +120,32 @@ function firstLine(text: string, bytes: number): string {
   return kept === line && line !== whole ? `${line}…` : kept;
 }
 
-/** Every STOP or HOLD line of a text, each cut to `bytes`; the text's start when none stands alone. */
+/** Every STOP or HOLD of a text, each from its own marker and cut to `bytes`. */
 export function holdLines(text: string, bytes: number): string[] {
-  const lines = text.split(/[\r\n\u2028\u2029]/).filter(isSessionHold);
-  if (lines.length) return lines.map((line) => firstLine(line, bytes));
-  return isSessionHold(text) ? [firstLine(text, bytes)] : [];
+  return holdExcerpts(text).map((hold) => cut(hold, bytes));
+}
+
+/** The first hold of a text on one page, with a count of the others. */
+function firstHold(text: string, bytes: number): string {
+  const [first = cut(text, bytes), ...others] = holdLines(text, bytes);
+  return others.length ? `${first} (+${others.length} more STOP or HOLD)` : first;
+}
+
+/** How many STOPs and HOLDs of `texts` no shown text carries in full (T15916). */
+export function unshownHolds(
+  texts: readonly string[],
+  shown: readonly (string | undefined)[],
+): number {
+  const flat = (text = '') => text.replace(/\s+/gu, ' ');
+  const seen = shown.map(flat);
+  return texts
+    .flatMap(holdExcerpts)
+    .filter((hold) => !seen.some((text) => text.includes(flat(hold)))).length;
+}
+
+/** The one warning resume, briefing and board put beside a saved action (T15916). */
+export function holdsWarning(count: number, read: string): string {
+  return `${count} STOP or HOLD did not fit. Run ${read} before acting.`;
 }
 
 /** A job as one bounded line. A live one needs no command; a `notice` view names only reads. */
@@ -250,15 +271,22 @@ function build(
   const [noteBytes, taskBytes, rows] = step;
   const { heads = [], ...prs } = source.prs;
   const { recovery } = source;
-  const omitted = [...source.omitted, ...heldBack(source.holds.filter((h) => !holds.includes(h)))];
+  const left = source.holds.filter((hold) => !holds.includes(hold));
+  const omitted = [...source.omitted, ...heldBack(left)];
+  // One note can carry several holds. Its row counts once, so add the others.
+  const texts = holds.map((hold) => hold.text);
+  let several = left.reduce(
+    (n, { rule, text }) => n + (rule ? 0 : Math.max(0, unshownHolds([text], texts) - 1)),
+    0,
+  );
   if (kept.pageHistory && source.checkpoint.savedAt) {
     const saved = Date.parse(source.checkpoint.savedAt);
     holds = holds.filter(({ taskId, noteNumber, at, text }) => {
       if (!taskId || !noteNumber || !at || !(Date.parse(at) < saved)) return true;
-      const line = text.split(/[\r\n\u2028\u2029]/).find(isSessionHold);
+      several += Math.max(0, holdExcerpts(text).length - 1);
       omitted.push({
         ...noteOmission('holds', taskId, [noteNumber]),
-        warning: firstLine(line ?? text, 120),
+        warning: firstHold(text, 120),
       });
       return false;
     });
@@ -272,13 +300,20 @@ function build(
   }
   const unseen = omitted.reduce(
     (n, row) => n + (row.section === 'holds' ? (row.count ?? 0) : 0),
-    0,
+    several,
   );
-  // A saved action never reads as checked while a STOP or HOLD is out of sight (T15642).
+  // A saved action never stands alone while a STOP or HOLD is out of sight (T15642, T15916).
+  // Any note may carry a rule, so a cut one leaves the view partial, as on the board.
+  const cutNotes = kept.directives
+    ? source.directives.filter((note) => noteOf(note, noteBytes).read).length
+    : source.directives.length;
   const reason = [
-    unseen > 0 &&
+    unseen > 0 && holdsWarning(unseen, 'omitted[].read'),
+    // Notes left out whole are already counted in `omitted`.
+    cutNotes > 0 &&
+      kept.directives &&
       source.status === 'checked' &&
-      `${unseen} STOP or HOLD did not fit. Run omitted[].read before acting.`,
+      `${cutNotes} note(s) cut: run directives[].read.`,
     kept.reason,
   ]
     .filter(Boolean)
@@ -308,9 +343,12 @@ function build(
   const [adopted, released] = [recovery?.adopted ?? [], recovery?.released ?? []];
   omit('adoptedClaims', adopted.length - rows, log('task_claim_adopted', adopted.length));
   omit('releasedClaims', released.length - rows, log('task_claim_force_release', released.length));
-  const partial = omitted.some(
-    ({ section }) => section === 'holds' || section === 'blockers' || section === 'sessionBlockers',
-  );
+  const partial =
+    cutNotes > 0 ||
+    omitted.some(
+      ({ section }) =>
+        section === 'holds' || section === 'blockers' || section === 'sessionBlockers',
+    );
   return {
     ...(source.notice && { notice: source.notice }),
     ...(source.duplicateSessions && {
@@ -570,8 +608,10 @@ export function fitLeadView(source: LeadViewSource): ResumeLeadView {
   const holds = source.holds.filter((hold) => !hold.rule);
   if (kept.holds.length < holds.length) {
     const before = kept;
-    const quote = (hold: LeadHoldSource, bytes: number): LeadHoldSource => {
-      const text = holdLines(hold.text, bytes)[0] ?? firstLine(hold.text, bytes);
+    const quote = (hold: LeadHoldSource, bytes: number, each: boolean): LeadHoldSource => {
+      const text = each
+        ? holdLines(hold.text, bytes).join('\n') || cut(hold.text, bytes)
+        : firstHold(hold.text, bytes);
       return size(text) < size(hold.text) ? { ...hold, text } : hold;
     };
     const tries: [blockers: readonly string[], whole: readonly LeadHoldSource[]][] = [
@@ -581,13 +621,22 @@ export function fitLeadView(source: LeadViewSource): ResumeLeadView {
       [[], []],
     ];
     const pages = tries.map(([blockers, whole]) =>
-      [240, 120, 60].map((bytes) => ({
+      (
+        [
+          [240, true],
+          [120, true],
+          [60, true],
+          [30, true],
+          [60, false],
+          [30, false],
+        ] as const
+      ).map(([bytes, each]) => ({
         ...settled,
         directives: false,
         compactOmissions: true,
         reason: refusal,
         blockers,
-        holds: holds.map((hold) => (whole.includes(hold) ? hold : quote(hold, bytes))),
+        holds: holds.map((hold) => (whole.includes(hold) ? hold : quote(hold, bytes, each))),
       })),
     );
     // A shorter line before a dropped PR head, and a dropped head before a cut text.

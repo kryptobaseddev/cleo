@@ -199,10 +199,174 @@ describe('long notes (T15916)', () => {
   });
 });
 
+describe('a STOP or HOLD inside a long note (T15916)', () => {
+  const PROSE = 'Status is fine and the queue is moving along. '.repeat(100);
+  const RULE = 'STOP: ZEBRA-RULE never merge #334.';
+  const line = (...holds: string[]) => [PROSE, ...holds.flatMap((hold) => [hold, PROSE])].join('');
+
+  /** Every surface that shows the action, with its warning and the holds it prints. */
+  const surfaces = async () => {
+    const page = await board();
+    const view = await resume();
+    const { holdsWarning } = (await computeResumeSummary(root)).projectAnchors;
+    expect(page.handoff).toMatchObject({ success: true, data: { savedNextAction: ACTION } });
+    expect(view).toMatchObject({ savedNextAction: ACTION, blockers: BLOCKERS });
+    for (const shown of [page, view]) expect(bytes(shown)).toBeLessThanOrEqual(8192);
+    return {
+      page,
+      board: { warning: page.leadTransfer.next, holds: page.roots.flatMap((r) => r.holds ?? []) },
+      resume: { warning: view?.statusReason, holds: view?.holds.map((hold) => hold.text) ?? [] },
+      briefing: holdsWarning,
+    };
+  };
+  const cut = (count: number) => `${count} STOP or HOLD did not fit. Run `;
+
+  it('starts at the STOP, past byte 240 of a one-line note, and counts the cut', async () => {
+    note('T5', line(`Done. ${RULE} `));
+    await save();
+    const shown = await surfaces();
+    for (const { holds } of [shown.board, shown.resume])
+      expect(holds).toEqual([expect.stringMatching(/^STOP: ZEBRA-RULE never merge #334\..*…$/)]);
+    expect(shown.board.warning).toMatch(
+      /^1 STOP or HOLD did not fit\. Run cleo show T5 --recent-notes 1 --before-note 1 before acting\./,
+    );
+    expect(shown.page).toMatchObject({ handoffState: 'partial', recheckCursor: null });
+    expect(shown.resume.warning).toContain(`${cut(1)}omitted[].read before acting.`);
+    expect(shown.briefing).toBe(`${cut(1)}cleo session board --lead before acting.`);
+  });
+
+  it('shows each of two STOPs in one note', async () => {
+    note('T5', line(`${RULE} `, 'HOLD: YAK-RULE keep the tag. '));
+    await save();
+    const shown = await surfaces();
+    for (const holds of [shown.board.holds, shown.resume.holds]) {
+      expect(holds.join('\n')).toContain(RULE);
+      expect(holds.join('\n')).toContain('HOLD: YAK-RULE keep the tag.');
+    }
+    // The first ends where the second starts, but its own prose is cut.
+    expect(shown.board.warning).toContain(cut(2));
+    expect(shown.resume.warning).toContain(cut(2));
+    expect(shown.briefing).toContain(cut(2));
+  });
+
+  it('counts the STOPs of one note that cannot all be shown', async () => {
+    note(
+      'T5',
+      Array.from({ length: 200 }, (_, i) => `STOP: rule ${i} ${'x'.repeat(60)}.`).join('\n'),
+    );
+    await save();
+    const shown = await surfaces();
+    expect(shown.board.holds.length).toBeGreaterThan(0);
+    for (const { warning } of [shown.board, shown.resume])
+      expect(Number(/(\d+) STOP or HOLD did not fit/.exec(warning ?? '')?.[1])).toBeGreaterThan(
+        150,
+      );
+    expect(shown.resume.holds.join()).toContain('STOP: rule 0');
+    expect(shown.briefing).toContain(cut(200));
+  });
+
+  it.each([
+    'STOP:\n- never merge #334\n- never push the tag',
+    '## STOP\n\n1. never merge #334\n2. never push the tag',
+    'STOP: until QA signs off,\nnever merge #334 and never push the tag.',
+  ])('shows the rules on the lines after the marker (%j)', async (rules) => {
+    note('T5', `${PROSE}\n${rules}\n\n${PROSE}`);
+    await save();
+    const shown = await surfaces();
+    for (const { holds } of [shown.board, shown.resume])
+      expect(holds).toEqual([
+        rules
+          .split('\n')
+          .filter((row) => row)
+          .join('\n'),
+      ]);
+    expect(shown.board.warning).not.toContain('STOP or HOLD');
+    expect(shown.briefing).toContain(cut(1));
+  });
+
+  it('shows the STOPs of six roots at once', async () => {
+    for (const [i, id] of ROOTS.slice(2).entries()) note(id, line(`STOP: rule ${i} for ${id}. `));
+    await save();
+    const shown = await surfaces();
+    for (const { holds } of [shown.board, shown.resume])
+      for (const [i, id] of ROOTS.slice(2).entries())
+        expect(holds.some((text) => text.startsWith(`STOP: rule ${i} for ${id}.`))).toBe(true);
+    expect(shown.board.warning).toContain(`${cut(6)}roots[].read of T3, T4, T5, T6, T7, T8 before`);
+    expect(shown.resume.warning).toContain(cut(6));
+    expect(shown.briefing).toContain(cut(6));
+  });
+
+  it.each([
+    'stop: no merges.',
+    '**hold:** the tag.',
+    '[hold] the release.',
+    'Stop all merges.',
+    'Hold merging until QA signs off.',
+    '🛑 STOP merging.',
+  ])('finds %j after prose on the same line', async (hold) => {
+    note('T5', line(`${hold} `));
+    await save();
+    const shown = await surfaces();
+    for (const { holds } of [shown.board, shown.resume])
+      expect(holds).toEqual([expect.stringContaining(hold)]);
+    for (const { holds } of [shown.board, shown.resume])
+      expect(holds[0]?.startsWith(hold)).toBe(true);
+    for (const warning of [shown.board.warning, shown.resume.warning, shown.briefing])
+      expect(warning).toContain(cut(1));
+  });
+
+  it.each(['T5', 'T1'])('is partial on both when a long note of %s is cut', async (id) => {
+    if (id === 'T5') note(id, PROSE + PROSE);
+    await save();
+    if (id === 'T1')
+      await updateTask({ taskId: id, notes: PROSE + PROSE }, root, await getTaskAccessor(root));
+    const page = await board();
+    const view = await resume();
+    expect(page.handoffState).toBe('partial');
+    expect(view).toMatchObject({ status: 'partial', savedNextAction: ACTION });
+    expect(view?.statusReason).toContain('1 note(s) cut: run directives[].read.');
+  });
+
+  it('counts a STOP in an older note of a root', async () => {
+    note('T5', RULE, 'Later progress.');
+    await save();
+    const shown = await surfaces();
+    expect(shown.resume.holds).toEqual([RULE]);
+    expect(shown.board.warning).toContain(
+      `${cut(1)}cleo show T5 --recent-notes 1 --before-note 1 `,
+    );
+    expect(shown.briefing).toContain(cut(1));
+  });
+
+  it('warns beside a saved action that is only shown as unverified', async () => {
+    note('T5', line(`Done. ${RULE} `));
+    await save();
+    github([MOVED[0]!, HEADS[1]!, HEADS[2]!]);
+    const page = await board();
+    expect(page.savedHandoff).toMatchObject({ savedNextAction: ACTION });
+    expect(page.leadTransfer.next).toContain(cut(1));
+    const view = await resume();
+    expect(view).toMatchObject({ status: 'unconfirmed', savedNextAction: ACTION });
+    expect(view?.statusReason).toContain(cut(1));
+  });
+
+  it('adds no warning when every hold is shown', async () => {
+    note('T5', RULE);
+    await save();
+    const shown = await surfaces();
+    expect(shown.page.handoffState).toBe('current');
+    for (const warning of [shown.board.warning, shown.resume.warning ?? ''])
+      expect(warning).not.toContain('STOP or HOLD');
+  });
+});
+
 it('shows the action, every hold and the crashed sessions of a dense project together (T15916, T15912)', async () => {
   const accessor = await getTaskAccessor(root);
   const at = new Date(Date.now() - 10 * 60_000).toISOString();
-  const ids = ['T91', 'T92'].map((taskId) => ({ taskId, sessionId: `ses_20261226100001_${taskId}` }));
+  const ids = ['T91', 'T92'].map((taskId) => ({
+    taskId,
+    sessionId: `ses_20261226100001_${taskId}`,
+  }));
   for (const { taskId, sessionId } of ids) {
     const session: Session = {
       id: sessionId,
@@ -249,7 +413,8 @@ it('shows the action, every hold and the crashed sessions of a dense project tog
       const shown = view?.crashedSessions?.sessions ?? [];
       expect(shown.length).toBeGreaterThan(0);
       for (const { sessionId, adopt } of shown) expect(adopt).toBe(`cleo claim adopt ${sessionId}`);
-      if (heads !== HEADS) expect(view?.statusReason).toContain('PR #335 moved since the checkpoint');
+      if (heads !== HEADS)
+        expect(view?.statusReason).toContain('PR #335 moved since the checkpoint');
       expect(bytes(view)).toBeLessThanOrEqual(8192);
     }
   }
@@ -479,8 +644,23 @@ describe('drift that is not a moved head (T15916)', () => {
     ],
     [
       'the queue root',
+      () => note('T2', 'The queue.', 'Later progress'),
+      'T2 (the PR queue) has 1 newer note(s); the linked head of PR #334 is unchanged.',
+    ],
+    [
+      'the edited queue root',
       () => note('T2', 'Later progress'),
-      'The latest note on T2 (the PR queue) or the project anchors changed; the linked head of PR #334 is unchanged.',
+      'The saved action or its blockers on T1, or the latest note on T2, were edited in place, or the project anchors changed; the linked head of PR #334 is unchanged.',
+    ],
+    [
+      'the edited action',
+      async () => {
+        const task = await (await getTaskAccessor(root)).loadSingleTask('T1');
+        const notes = (task?.notes ?? []).map((text) => text.replace(ACTION, `${ACTION} Now.`));
+        expect(notes).not.toEqual(task?.notes);
+        note('T1', ...notes);
+      },
+      'The saved action or its blockers on T1, or the latest note on T2, were edited in place, or the project anchors changed; the linked head of PR #334 is unchanged.',
     ],
   ])('names %s on the board, the resume and the briefing', async (_, change, cause) => {
     await save();

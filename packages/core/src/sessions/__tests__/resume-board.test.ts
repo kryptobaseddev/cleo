@@ -4013,7 +4013,10 @@ describe('project anchors beyond recent sessions', () => {
                   expect(view?.holds).toHaveLength(25);
                   expect(view?.holds.every((hold) => !!hold.at)).toBe(true);
                 }
-                if (!moved && minimum === older) expect(view?.status).toBe('checked');
+                // A root note left out whole makes the view partial, as on the board (T15916).
+                const left = view?.omitted?.some((row) => row.section === 'directives');
+                if (!moved && minimum === older)
+                  expect(view?.status).toBe(left ? 'partial' : 'checked');
                 const { budget, ...data } = view!;
                 expect(Buffer.byteLength(JSON.stringify(data))).toBe(budget.bytes);
               }

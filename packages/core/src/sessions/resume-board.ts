@@ -54,7 +54,7 @@ import type {
   TaskWaitingOn,
   UnownedClaimsReport,
 } from '@cleocode/contracts';
-import type { EngineErrorPayload } from '@cleocode/contracts/engine-result.js';
+import type { EngineErrorPayload, EngineResult } from '@cleocode/contracts/engine-result.js';
 import type {
   ActionPrStatus,
   ResumeCheckpointFreshness,
@@ -87,6 +87,7 @@ import { OWNER_DECISION_LABEL, openOwnerQuestionIds } from '../tasks/owner-ask.j
 import {
   aggregateProjectHandoff,
   handoffCuts,
+  holdExcerpts,
   isSessionHold,
   prioritizeHandoffs,
   readHandoffWindow,
@@ -712,7 +713,25 @@ async function readProjectAnchors(
         result.continuation = { ...result.continuation, latestNote };
       }
     }
-    return result;
+    const heldBy = result.continuation?.task?.id;
+    if (leadPages || !heldBy) return result;
+    // The briefing shows a saved action and no root's note, so say what it leaves out (T15916).
+    const { unshownHolds, holdsWarning } = await import('./resume-lead-view.js');
+    const latest = result.continuation?.latestNote;
+    const roots = result.roots.flatMap(({ task }) => (task ? [task.id] : []));
+    const standing = await rootHolds(storedNotes(db, [...new Set([heldBy, ...roots])]));
+    const count = unshownHolds(
+      standing.holds.map((hold) => hold.text),
+      [
+        latest?.text,
+        latest?.laterNote?.text,
+        ...(latest?.reportedBlockers ?? []),
+        ...(latest?.holds?.notes.map((hold) => hold.text) ?? []),
+      ],
+    );
+    return count
+      ? { holdsWarning: holdsWarning(count, 'cleo session board --lead'), ...result }
+      : result;
   } catch (error) {
     return { ...origin, reason: error instanceof Error ? error.message : String(error) };
   }
@@ -946,7 +965,7 @@ export async function readResumeLead(
   compact = false,
   refresh = false,
 ): Promise<ResumeLeadBoard> {
-  const { board, live, saved, wait, cloud, pages, headChanges } = await readLeadWithWait(
+  const { board, live, saved, wait, cloud, pages, rootHolds, headChanges } = await readLeadWithWait(
     projectRoot,
     mbx,
     prs,
@@ -1034,7 +1053,26 @@ export async function readResumeLead(
     }
     return result;
   };
-  const finish = async (page: ResumeLeadBoard): Promise<ResumeLeadBoard> => {
+  const unshown = await holdsCheck(rootHolds);
+  // A refused board can still show the saved action, so it counts what it left out too (T15916).
+  const finish = async (source: ResumeLeadBoard): Promise<ResumeLeadBoard> => {
+    const page = await finishQuotes(source);
+    const warning = page.handoff.success ? undefined : unshown(page);
+    if (!warning) return page;
+    const { leadTransfer } = page;
+    const warned = {
+      ...page,
+      leadTransfer: { ...leadTransfer, next: `${warning} ${leadTransfer.next}` },
+    };
+    const terse = {
+      ...warned,
+      guidance: undefined,
+      leadTransfer: { ...leadTransfer, reason: 'No takeover.', next: warning },
+      roots: page.roots.map((row) => ({ ...row, title: undefined })),
+    };
+    return fitLeadAddition(page, pageLimit, warned, { ...warned, guidance: undefined }, terse);
+  };
+  const finishQuotes = async (page: ResumeLeadBoard): Promise<ResumeLeadBoard> => {
     const result = await withChecks(page);
     const expanded = { ...result, cloud: cloud.text };
     const projected =
@@ -1065,35 +1103,45 @@ export async function readResumeLead(
         (n) => n.taskId === row.id && n.beforeNote === row.beforeNote,
       );
       if (held && !match) continue;
-      const line = splitNote(source.note, () => null)
-        .text.split(/[\r\n\u2028\u2029]/)
-        .find(isSessionHold)
-        ?.trim();
-      if (!line) continue;
+      const excerpts = holdExcerpts(splitNote(source.note, () => null).text);
+      if (!excerpts.length) continue;
       const fix = readNote(row.id, row.beforeNote);
       const pinned: ResumeLeadBoard =
         fitted === projected
           ? { ...fitted, handoff: { ...handoff, error: { ...handoff.error, fix } } }
           : fitted;
-      let quoted = pinned;
-      if (line.length <= room) {
-        if (!held) {
-          quoted = {
-            ...pinned,
-            roots: pinned.roots.map((r) =>
-              r.id === row.id ? { ...r, historicalWarning: line } : r,
-            ),
-          };
-        } else if (
-          pinned.holds &&
-          match?.text.endsWith('…') &&
-          line.startsWith(match.text.slice(0, -1))
-        ) {
-          const notes = pinned.holds.notes.map((n) => (n === match ? { ...n, text: line } : n));
-          quoted = { ...pinned, holds: { ...pinned.holds, notes } };
-        }
-      }
-      fitted = fitLeadAddition(fitted, room, quoted, terse(quoted), pinned, terse(pinned));
+      const quote = (line: string): ResumeLeadBoard[] => {
+        if (line.length > room) return [];
+        if (!held)
+          return [
+            {
+              ...pinned,
+              roots: pinned.roots.map((r) =>
+                r.id === row.id ? { ...r, historicalWarning: line } : r,
+              ),
+            },
+          ];
+        if (
+          !pinned.holds ||
+          !match?.text.endsWith('…') ||
+          !line.startsWith(match.text.slice(0, -1))
+        )
+          return [];
+        const notes = pinned.holds.notes.map((n) => (n === match ? { ...n, text: line } : n));
+        return [{ ...pinned, holds: { ...pinned.holds, notes } }];
+      };
+      // Each hold with the lines that belong to it, else its own line.
+      const quoted = [excerpts, excerpts.map((hold) => hold.split('\n', 1)[0] ?? '')]
+        .map((lines) => lines.join('\n'))
+        .flatMap(quote);
+      fitted = fitLeadAddition(
+        fitted,
+        room,
+        ...quoted,
+        ...quoted.map(terse),
+        pinned,
+        terse(pinned),
+      );
     }
     return fitted;
   };
@@ -1545,6 +1593,7 @@ async function readLeadBoard(
     governed: governed?.summary,
     plain,
     pages: input.pages,
+    rootHolds: input.rootHolds,
     live: input.live,
     age: input.age,
     check: input.check,
@@ -1609,6 +1658,19 @@ async function fitLeadDirectives(
 /** Add the recent sessions' holds to a lead board while they fit. */
 function withSessionHolds(board: ResumeLeadBoard, page: SessionHoldPage | null): ResumeLeadBoard {
   const recovery = 'cleo session board --lead --cursor holds.first' as const;
+  // Beside a warning about the roots, never instead of it.
+  const sessionsFirst = (next: string) => {
+    const warning = /^\d+ STOP or HOLD did not fit\..*? before acting\./.exec(
+      board.leadTransfer.next,
+    )?.[0];
+    return (
+      (board.handoffState === 'current' ||
+        (board.handoffState === 'partial' && board.handoff.success)) && {
+        handoffState: 'partial' as const,
+        leadTransfer: { ...board.leadTransfer, next: warning ? `${next} ${warning}` : next },
+      }
+    );
+  };
   if (page) {
     const { holds, nextCursor, unscannedSessions } = page;
     const unreadable = holds.some((row) => row.unreadable);
@@ -1620,10 +1682,7 @@ function withSessionHolds(board: ResumeLeadBoard, page: SessionHoldPage | null):
       recentSessionHolds: holds,
       ...(incomplete && {
         sessionHoldsIncomplete: page.next ?? recovery,
-        ...(board.handoffState === 'current' && {
-          handoffState: 'partial' as const,
-          leadTransfer: { ...board.leadTransfer, next: 'Read sessionHoldsIncomplete first.' },
-        }),
+        ...sessionsFirst('Read sessionHoldsIncomplete first.'),
       }),
       ...(unscannedSessions && { unscannedSessions }),
       recheckCursor:
@@ -1684,10 +1743,7 @@ function withSessionHolds(board: ResumeLeadBoard, page: SessionHoldPage | null):
           openPrHeads: undefined,
           prCheck: { ...board.prCheck, headsOmitted: true as const },
         }),
-      ...(board.handoffState === 'current' && {
-        handoffState: 'partial' as const,
-        leadTransfer: { ...board.leadTransfer, next: 'Read sessionHoldsIncomplete first.' },
-      }),
+      ...sessionsFirst('Read sessionHoldsIncomplete first.'),
       recheckCursor: null,
       sessionHoldsIncomplete: recovery,
       recentSessionHolds: [] as typeof holds,
@@ -1707,10 +1763,7 @@ function withSessionHolds(board: ResumeLeadBoard, page: SessionHoldPage | null):
   const paged = {
     ...board,
     // The action is not current while a session's hold is out of sight.
-    ...(board.handoffState === 'current' && {
-      handoffState: 'partial' as const,
-      leadTransfer: { ...board.leadTransfer, next: 'Run recentSessionHolds first.' },
-    }),
+    ...sessionsFirst('Run recentSessionHolds first.'),
     guidance: undefined,
     recentSessionHolds: recovery,
     ...(page && { omittedSessionHolds: page.holds.length }),
@@ -1814,18 +1867,19 @@ function pendingOwnerQuestions(ids: string[] | null) {
 }
 
 /**
- * A root row without its note: the exact read, and each STOP or HOLD line cut to `bytes`.
- * A note no longer than that pointer stays whole.
+ * A root row without its note: the exact read, and each STOP or HOLD cut to `bytes`, at most
+ * `most` of them. A note no longer than that pointer stays whole.
  */
 async function withheldRow<R extends { id: string }>(
   row: R,
   page: LeadPage,
   continuation: string | null,
   bytes: number,
+  most = Number.POSITIVE_INFINITY,
 ) {
   const { holdLines } = await import('./resume-lead-view.js');
   // The saved handoff shows its own holds, so its root repeats none.
-  const lines = row.id === continuation ? [] : holdLines(page.note, bytes);
+  const lines = row.id === continuation ? [] : holdLines(page.note, bytes).slice(0, most);
   const read = `cleo show ${row.id} --recent-notes 1 --before-note ${page.beforeNote}`;
   if (row.id !== continuation && Buffer.byteLength(page.note) <= read.length)
     return { ...row, title: undefined, note: page.note, withheld: undefined };
@@ -1857,13 +1911,14 @@ async function fitRootNotes<
 ): Promise<T | null> {
   const bytesOf = (value: object) => Buffer.byteLength(JSON.stringify(value));
   const listed = (board: object) => 'openPrHeads' in board && board.openPrHeads !== undefined;
-  for (const bytes of [240, 120, 60]) {
+  const tries: [bytes: number, most?: number][] = [[240], [120], [60], [60, 3], [60, 1], [60, 0]];
+  for (const [bytes, most] of tries) {
     let rows = await Promise.all(
       roots.map(async (row): Promise<R> => {
         const page = pages.get(row.id);
         return !page || row.queueRead || row.noteParts
           ? { ...row, title: undefined }
-          : withheldRow(row, page, continuation, bytes);
+          : withheldRow(row, page, continuation, bytes, most);
       }),
     );
     let board = place(rows);
@@ -2042,6 +2097,53 @@ async function withSavedHandoff(
 /** The refusal when nothing is missing or stale and only the size is in the way (T15916). */
 const handoffTooLarge = 'The saved handoff does not fit this read.';
 
+type RootHold = Awaited<ReturnType<typeof rootHolds>>['holds'][number];
+
+/**
+ * Check a lead board for STOPs and HOLDs on its roots that it does not carry in full
+ * (T15916). The check returns the warning, with their count and exact reads.
+ */
+async function holdsCheck(holds: readonly RootHold[]) {
+  const { unshownHolds, holdsWarning, noteOmission, compactNoteRead } = await import(
+    './resume-lead-view.js'
+  );
+  return (board: {
+    handoff: EngineResult<ResumeLeadCheckpoint>;
+    holds?: ResumeLeadHolds;
+    roots: readonly {
+      id: string;
+      note?: string;
+      read?: string;
+      holds?: string[];
+      historicalWarning?: string;
+    }[];
+  }) => {
+    const { handoff, roots } = board;
+    const quoted = [
+      ...(board.holds?.notes.map((hold) => hold.text) ?? []),
+      ...(handoff.success ? handoff.data.blockers : []),
+    ];
+    let count = 0;
+    const rows: string[] = [];
+    const older: string[] = [];
+    for (const row of roots) {
+      const shown = [...quoted, row.note, row.historicalWarning, ...(row.holds ?? [])];
+      const missing = holds.flatMap(({ taskId, noteNumber, text }) => {
+        const n = taskId === row.id ? unshownHolds([text], shown) : 0;
+        count += n;
+        return n ? [noteNumber] : [];
+      });
+      if (!missing.length) continue;
+      const { read } = compactNoteRead(noteOmission('holds', row.id, missing));
+      if (read === row.read) rows.push(row.id);
+      else older.push(read);
+    }
+    const one = rows.length === 1 ? roots.find((row) => row.id === rows[0])?.read : undefined;
+    const reads = [one ?? (rows.length ? `roots[].read of ${rows.join(', ')}` : ''), ...older];
+    return count ? holdsWarning(count, reads.filter(Boolean).join(', then ')) : undefined;
+  };
+}
+
 /** The first declared source that cannot substantiate a handoff, and how to fix it (T15916). */
 function leadSourceGap(
   a: ResumeProjectAnchors,
@@ -2127,6 +2229,7 @@ async function leadInputs(
       .catch((): ProjectSyncHint => ({ text: 'Project sync unknown. Check cleo cloud status.' })),
   ]);
   const notice = unboundLeadNotice(seat.incumbent);
+  const rootIds = [a.source, ...a.roots].flatMap((r) => (r?.task ? [r.task.id] : []));
   const ambiguous =
     saved && saved.sourceTaskIds[0] === continuation
       ? ambiguousDirection(
@@ -2159,6 +2262,10 @@ async function leadInputs(
         .all(),
     ),
     holds: found.holds,
+    // The saved handoff shows the continuation's own holds.
+    rootHolds: (await rootHolds(storedNotes(db, [...new Set(rootIds)]))).holds.filter(
+      (hold) => hold.taskId !== continuation,
+    ),
     ...(ambiguous &&
       saved && { ambiguousDirection: ambiguous, historicalBlockers: saved.blockers, handoffRead }),
   };
@@ -2183,6 +2290,7 @@ async function projectLeadSnapshot(
   const holds = input.holds && { ...input.holds };
   const { engineError } = await import('@cleocode/contracts/engine-result.js');
   const { compareLeadQueue, readLeadHandoff } = await import('./resume-lead.js');
+  const unshown = await holdsCheck(input.rootHolds);
   const unseen = directives?.omitted?.holds ?? 0;
   const unchecked =
     observation.state === 'skipped' ||
@@ -2597,15 +2705,27 @@ async function projectLeadSnapshot(
       )
       .map(({ id }) => id);
     const left = visibleRoots.filter((row) => row.withheld).length;
+    // The action never stands without this beside it (T15916).
+    const warning = handoff.success ? unshown(projected) : undefined;
+    // Never let a reader reuse, or call current, a board that left a later note out.
+    const partial = visibleRoots.some(
+      (row) => row.withheld || (row.history && !row.history.interveningNotes),
+    );
+    if ((warning || partial) && projected.handoffState === 'current')
+      projected.handoffState = 'partial';
     projected.leadTransfer = {
       ...result.leadTransfer,
       next: !handoff.success
         ? result.leadTransfer.next
-        : history
-          ? `Quote action and every blocker. Then review ${history.params.beforeNote - history.checkpointBeforeNote} later note(s) on ${history.params.taskId} for holds (roots[0].history.params pages them).`
-          : left
-            ? `Quote action and every blocker. ${left} note(s) did not fit: run each roots[].read.`
-            : 'Quote action and every blocker.',
+        : [
+            warning,
+            'Quote action and every blocker.',
+            history
+              ? `Then review ${history.params.beforeNote - history.checkpointBeforeNote} later note(s) on ${history.params.taskId} for holds (roots[0].history.params pages them).`
+              : left && `${left} note(s) did not fit: run each roots[].read.`,
+          ]
+            .filter(Boolean)
+            .join(' '),
       reviewHoldsOn: reviewHoldsOn.length ? reviewHoldsOn : undefined,
     };
     if (listed && prCheck.state === 'live')
@@ -2636,16 +2756,12 @@ async function projectLeadSnapshot(
       ...(queueReference ? [notes.get(continuation)] : []),
       { ...projected, incumbent: role },
     ]);
-    // Never let a reader reuse a board that left a later note out.
-    const partial = visibleRoots.some(
-      (row) => row.withheld || (row.history && !row.history.interveningNotes),
-    );
     // A stable primary cannot make a changed secondary revision safe to reuse.
     // Without a valid handoff the cursor only detects changes to a passive
     // board. There is no previously accepted action to invalidate.
     const drift = typed.success && prCheck.state === 'live' && prCheck.savedQueue === 'differs';
     const recheckCursor =
-      partial || drift || result.ambiguousDirection || !input.questions
+      partial || warning || drift || result.ambiguousDirection || !input.questions
         ? null
         : `lead.${hash('sha256', snapshot, 'base64url')}`;
     return { ...projected, recheckCursor };
@@ -3676,11 +3792,7 @@ function finishLeadView(
         item.read !== selector.replace(/ --field \/data\/task\/notePage$/, '')
       )
         continue;
-      const { text } = splitNote(page.note, () => null);
-      const line = text
-        .split(/[\r\n\u2028\u2029]/)
-        .find(isSessionHold)
-        ?.trim();
+      const [line] = (holdExcerpts(splitNote(page.note, () => null).text)[0] ?? '').split('\n');
       if (!line || line.length > limit || !line.startsWith(item.warning.slice(0, -1))) break;
       const omitted = fitted.omitted?.map((row) =>
         row === item ? { ...row, warning: line } : row,
