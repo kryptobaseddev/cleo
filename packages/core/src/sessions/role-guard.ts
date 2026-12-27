@@ -160,21 +160,20 @@ async function conflicts(root: string, target?: string) {
       copies.map((row) => bindingProcess(row.key)?.under?.replace(/\|session:.*$/, '')),
     );
     let holderBinding: string | undefined;
+    // Only the process recorded first, or the caller, holds: once it is dead, a copy that an older
+    // release refused but still recorded gives no right to the session (T15997).
+    const first = copies.find((row) => bindingProcess(row.key))?.key.split(/[#|]/)[0];
     for (const { key, kind } of copies) {
       if (scoped.has(key) || named.has(`${id} ${key}`) || /^(?!harness:).*\|session:/.test(key))
         continue;
       const pid = bindingProcess(key)?.pid;
-      // The caller's own process: recorded when it acted by CLEO_SESSION_ID alone (T15922), or
-      // under an earlier conversation, when the caller still names the session itself (T15876).
-      if (
-        target &&
-        caller &&
-        pid &&
-        key !== caller.key &&
-        key.split(/[#|]/)[0] === caller.key.split(/[#|]/)[0] &&
-        (key.endsWith(`|session:${id}`) || resolveSessionIdFromEnv() === id)
-      )
-        continue;
+      if (target && pid && key !== caller?.key && key.split(/[#|]/)[0] !== first) continue;
+      // The caller's own process, recorded when it acted by CLEO_SESSION_ID alone (T15922), or
+      // for its earlier conversation: exporting this session's id there proves the caller (T15876).
+      const byId = key.endsWith(`|session:${id}`) || resolveSessionIdFromEnv() === id;
+      if (target && caller && pid && key !== caller.key && byId) {
+        if (key.split(/[#|]/)[0] === caller.key.split(/[#|]/)[0]) continue;
+      }
       if (pid && key !== caller?.key && (movedOn(key, keys) || !isBindingProcessLive(key)))
         continue;
       // Shared harness servers may host distinct provider conversations on one PID.
@@ -301,7 +300,7 @@ export async function assertSessionHolder(
       details: { field: 'sessionId', ...conflict },
       codeName: 'E_SESSION_DUPLICATE_HOLDER',
       fix: holderBinding
-        ? 'Inspect cleo session board --lead. Stop this conversation without ending the shared session.'
+        ? `Continue in the program that runs it (${holderBinding}). If that one is only a copy, close it, then repeat this command. Do not end the shared session. To work separately, ${await startOwnSession()}`
         : `${separate}Inspect cleo session board --lead. If ${holder} is live, end your active copy with cleo session end --session ${id}. Otherwise retry cleo session resume ${id} after ${SESSION_LIVE_TTL_MS / 3_600_000} hours without a heartbeat.`,
     },
   );

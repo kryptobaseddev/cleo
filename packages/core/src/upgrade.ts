@@ -1705,8 +1705,11 @@ export async function runUpgrade(
         actions.push({
           action: 'heavy_command_hook',
           status: 'preview',
-          details: `Would sync the heavy-command hook (${inspection.provider}, ${inspection.state}): ${inspection.detail}`,
-          fix: 'cleo upgrade',
+          details: `Would ${inspection.state === 'blocked' ? 'not ' : ''}sync the heavy-command hook (${inspection.provider}, ${inspection.state}): ${inspection.detail}`,
+          fix:
+            inspection.state === 'blocked' && inspection.remedy
+              ? inspection.remedy
+              : 'cleo upgrade',
         });
       }
     } catch {
@@ -1870,7 +1873,7 @@ async function credentialKdfMigrationActions(
       action: 'credential_kdf_migration',
       status: 'error',
       details: `Credential KDF migration failed: ${err instanceof Error ? err.message : String(err)}`,
-      fix: 'cleo doctor credentials',
+      fix: (err instanceof CleoError && err.fix) || 'cleo doctor credentials',
     });
   }
   return out;

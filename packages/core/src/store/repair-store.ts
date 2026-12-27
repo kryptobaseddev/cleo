@@ -437,6 +437,7 @@ export async function repairStore(opts: StoreRepairOptions): Promise<StoreRepair
     return receipt;
   }
   const scratch = allocateScratch({ owner: 'store/repair-store', purpose: 'repair' });
+  const holderWaitMs = opts.openTime ? 2_000 : undefined;
   let assertCommitGuard = (): void => {};
   const phase = (name: StoreRepairPhase): void => {
     receiptFile(receipt);
@@ -500,14 +501,14 @@ export async function repairStore(opts: StoreRepairOptions): Promise<StoreRepair
           finishCheckpoint(preview, counts);
         } else {
           committed = true;
-          await assertRepairQuiescent(target, receipt.diagnostics);
+          await assertRepairQuiescent(target, receipt.diagnostics, holderWaitMs);
           assertCommitGuard();
           finishCheckpoint(target, counts);
         }
         return receipt;
       }
       if (!opts.dryRun) {
-        await assertRepairQuiescent(target, receipt.diagnostics);
+        await assertRepairQuiescent(target, receipt.diagnostics, holderWaitMs);
         if (current.detail === STORE_EMPTIED_DETAIL && !storeEmptied(target)) {
           // Another process was creating the store; it had no bytes yet.
           receipt.status = 'healthy';
@@ -698,7 +699,12 @@ export async function repairStore(opts: StoreRepairOptions): Promise<StoreRepair
       const proof = join(scratch, 'commit-proof.db');
       copyRepairOriginals(original, proof);
       // SQLite discards a WAL beside a zero-byte main file, so that one is replaced whole.
+      // Its old WAL goes first, or SQLite would replay it over the new image; the copy is quarantined.
       const emptied = statSync(original).size === 0;
+      const dropSidecars = (file: string): void => {
+        for (const s of ['-wal', '-shm', '-journal']) rmSync(file + s, { force: true });
+      };
+      if (emptied) dropSidecars(proof);
       copyFileSync(emptied ? staged : wal, emptied ? proof : `${proof}-wal`);
       verify(proof, counts);
       receipt.integrityOK = true;
@@ -709,7 +715,7 @@ export async function repairStore(opts: StoreRepairOptions): Promise<StoreRepair
       }
       await setImmediate();
       assertCommitGuard();
-      await assertRepairQuiescent(target, receipt.diagnostics);
+      await assertRepairQuiescent(target, receipt.diagnostics, holderWaitMs);
       assertRepairOriginals(target, receipt.files);
       receipt.commitWalSha256 = repairFileHash(wal);
       receipt.commitMainSha256 = repairFileHash(staged);
@@ -735,6 +741,7 @@ export async function repairStore(opts: StoreRepairOptions): Promise<StoreRepair
         const image = join(work, 'install.db');
         copyFileSync(staged, image);
         repairFsync(image);
+        dropSidecars(target);
         renameSync(image, target);
       } else commitRepairImage(wal, target);
       committed = true;

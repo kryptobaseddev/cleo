@@ -95,6 +95,7 @@ import {
 } from './recover-malformed-db.js';
 import { isRegisteredProjectPath } from './relocated-store-guard.js';
 import {
+  heldStoreDamage,
   inspectStoreRestoreIntent,
   openUnlessRestoring,
   repairFileHash,
@@ -532,7 +533,7 @@ export function assertDoctorStoreIntegrity(): void {
     const result = inspectStoreIntegrity(target);
     if (!result.healthy)
       // @sync-invariant none:local-only doctor reports store damage without opening a live writer
-      throw storeCorruptError(target, new Error(result.detail));
+      throw heldStoreDamage(target) ?? storeCorruptError(target, new Error(result.detail));
     if (result.freshness?.some((f) => f.authoritative === false))
       // @sync-invariant none:local-only an informational local rollback notice; no replicated write
       pushWarning({ code: 'W_STORE_RESTORE_INTENT', message: result.detail, context: { target } });
@@ -654,13 +655,16 @@ export const STORE_EMPTIED_DETAIL = 'the store file is empty (0 bytes) but was i
 
 /**
  * Whether an existing store lost all its bytes. SQLite would open it as a new store. A first
- * open cut short leaves the same file, so this needs evidence of earlier use: a backup or
- * quarantine, this device's heartbeat stamp (written only after a write to the global store,
+ * open cut short leaves the same file, so this needs evidence of earlier use: a WAL with
+ * content (SQLite writes page 1 before it creates one, and deletes it on opening such a pair,
+ * also under a process that is still writing to it), a backup or quarantine, this device's heartbeat stamp (written only after a write to the global store,
  * `nexus/devices.ts`), or the project's path in the global registry.
  */
 export function storeEmptied(target: string): boolean {
   const size = (file: string): number => statSync(file, { throwIfNoEntry: false })?.size ?? 0;
-  if (!existsSync(target) || size(target) > 0 || size(`${target}-wal`) > 0) return false;
+  if (!existsSync(target) || size(target) > 0) return false;
+  // A store being created fills its main file before its WAL, so look at the main file again.
+  if (size(`${target}-wal`) > 0) return existsSync(target) && size(target) === 0;
   const home = dirname(target);
   const global = resolveDualScopeDbPath('global');
   return (

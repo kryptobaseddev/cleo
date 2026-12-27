@@ -2663,6 +2663,7 @@ async function projectLeadSnapshot(
     unboundQueue,
     drifted,
     headsUnverified,
+    older,
     status: _status,
     historicalBlockers: _blockers,
     ambiguousDirection: _ambiguous,
@@ -2675,11 +2676,15 @@ async function projectLeadSnapshot(
     a.sha256,
     result.actionPrStatus === 'merged' && prCheck.state === 'live' ? target : undefined,
   );
-  if (headsUnverified && !live && !holds) {
+  if ((headsUnverified || (older && typed.success)) && !live && !holds) {
     // @sync-invariant none:local-only An offline save needs a live check before use.
-    result.handoff = engineError('E_VALIDATION', 'PR heads were unverified at save time.', {
-      fix: 'Run cleo session board --lead --prs to check the saved heads.',
-    });
+    result.handoff = engineError(
+      'E_VALIDATION',
+      older
+        ? 'Saved by an older version, PR heads not checked.'
+        : 'PR heads were unverified at save time.',
+      { fix: 'Run cleo session board --lead --prs to check the saved heads.' },
+    );
     return incomplete();
   }
   if (!holds && !typed.success) refuse(typed.error);
@@ -2762,7 +2767,12 @@ async function projectLeadSnapshot(
     // board. There is no previously accepted action to invalidate.
     const drift = typed.success && prCheck.state === 'live' && prCheck.savedQueue === 'differs';
     const recheckCursor =
-      partial || warning || drift || result.ambiguousDirection || !input.questions
+      partial ||
+      warning ||
+      drift ||
+      result.ambiguousDirection ||
+      (older && !typed.success) ||
+      !input.questions
         ? null
         : `lead.${hash('sha256', snapshot, 'base64url')}`;
     return { ...projected, recheckCursor };
@@ -2913,12 +2923,22 @@ async function projectLeadSnapshot(
     }
     // A matching primary head cannot establish the rest of an unpinned
     // listing. Keep the original direction for inspection, without a cursor.
-    if (!task && prCheck.state === 'live' && prCheck.savedQueue === 'unknown') {
+    if (prCheck.state === 'live' && (task ? older : prCheck.savedQueue === 'unknown')) {
       result.handoffState = undefined;
+      const checkedPart = task ? 'No PR is open' : `PR #${saved.prNumber} is open`;
+      const flag = task
+        ? `--checkpoint-task ${saved.sourceTaskIds[1]}`
+        : `--checkpoint-pr ${saved.prNumber}`;
       // @sync-invariant none:local-only Only the current lead can replace its checkpoint.
-      result.handoff = engineError('E_VALIDATION', 'PR queue not verified.', {
-        fix: `Lead after review: cleo update ${continuation} --checkpoint-pr ${saved.prNumber} --note "<action>" --blocker "<each hold>"`,
-      });
+      result.handoff = engineError(
+        'E_VALIDATION',
+        older
+          ? `${checkedPart}; the rest of this older handoff is not checked.`
+          : 'PR queue not verified.',
+        {
+          fix: `Lead after ${older ? 'reading the root notes' : 'review'}: cleo update ${continuation} ${flag} --note "<action>" --blocker "<each hold>"`,
+        },
+      );
       if (!fitNotes()) result.guidance = 'Check all holds.';
       return listIfFits(incomplete());
     }
@@ -3472,7 +3492,7 @@ async function leadResumeView(
         tooLong && `Notes too long to check: ${withheld.join(', ')}.`,
         // The specific cause already says why the read is incomplete.
         !(tooLong && handoff.error.message === 'Incomplete evidence.') && handoff.error.message,
-        notice && incumbent.state === 'live' && handoff.error.message === 'PR queue not verified.'
+        notice && incumbent.state === 'live' && handoff.error.fix?.startsWith('Lead after ')
           ? 'Ask the incumbent to reconcile the open PRs and save the checkpoint again.'
           : handoff.error.fix,
       ]
@@ -3922,6 +3942,29 @@ async function readLeadContinuity(
 }
 
 /**
+ * Name the command that installs the Claude question hooks when a missing one
+ * may be why the wait is unknown (T15705). The state itself stays unknown.
+ */
+async function withQuestionHookFix<T extends { state: string }>(projectRoot: string, wait: T) {
+  if (wait.state !== 'unknown') return wait;
+  try {
+    const { inspectHeavyCommandHooks, isHeavyHookProblem } = await import(
+      '../resources/heavy-command-hook-delivery.js'
+    );
+    const { inspections } = await inspectHeavyCommandHooks(projectRoot, {
+      providers: ['claude-code'],
+      gitChecks: false,
+    });
+    const problem = inspections.find(isHeavyHookProblem);
+    return problem?.remedy
+      ? { ...wait, hooks: problem.state, fix: problem.remedy.replace(/^run: /, '') }
+      : wait;
+  } catch {
+    return wait; // The adapters module did not load; doctor reports that.
+  }
+}
+
+/**
  * Read the machine snapshot or, when absent, the project's historical lead note.
  *
  * @remarks
@@ -3938,7 +3981,10 @@ async function readLeadContinuity(
 export async function readLeadCheckpointRecovery(projectRoot: string, previous = false) {
   const checkpoints = await import('./lead-checkpoint.js');
   const snapshot = await checkpoints.readLeadCrashCheckpoint(projectRoot, Date.now(), previous);
-  if (snapshot) return snapshot;
+  if (snapshot)
+    return previous
+      ? snapshot
+      : { ...snapshot, ownerWait: await withQuestionHookFix(projectRoot, snapshot.ownerWait) };
 
   // The accessor also returns null for malformed JSON. Distinguish it from a missing row.
   const key = previous ? checkpoints.LEAD_CHECKPOINT_PREVIOUS_KEY : checkpoints.LEAD_CHECKPOINT_KEY;
@@ -3947,7 +3993,10 @@ export async function readLeadCheckpointRecovery(projectRoot: string, previous =
     .get(key);
   // Only a current read may report the live seat. Use the observation without a link back here.
   const read = previous ? undefined : await readLeadWithWait(projectRoot, true, false, false);
-  const live = read && { checkpoint: null, ownerWait: read.observedWait };
+  const live = read && {
+    checkpoint: null,
+    ownerWait: await withQuestionHookFix(projectRoot, read.observedWait),
+  };
   const unavailable = (reason: string, fix = 'cleo session board --lead') => ({
     source: 'unavailable' as const,
     ...live,
@@ -4015,8 +4064,10 @@ export async function readLeadCheckpointRecovery(projectRoot: string, previous =
     ...(view.clipped && { clipped: view.clipped }),
     ...(view.omitted?.length && { omitted: view.omitted }),
   };
-  if (Buffer.byteLength(JSON.stringify(fallback)) <= checkpoints.LEAD_CHECKPOINT_MAX_BYTES)
-    return fallback;
+  // The install command yields to the saved intent when both do not fit.
+  for (const item of [fallback, { ...fallback, ownerWait: read.observedWait }])
+    if (Buffer.byteLength(JSON.stringify(item)) <= checkpoints.LEAD_CHECKPOINT_MAX_BYTES)
+      return item;
   return unavailable(reason + ' The historical checkpoint exceeds the read budget.', fix);
 }
 

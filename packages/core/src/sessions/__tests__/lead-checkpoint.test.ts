@@ -1088,7 +1088,8 @@ echo '${JSON.stringify({ data: { repository } })}'
       else expect(command).toMatch(/^cleo session (resume \S+|board --lead)$/);
     }
     // Without a known name the text says how to find it: the board shows AgentMBX's lead.
-    if (/start a session under the lead's agent name/.test(message)) started = await start('the-lead');
+    if (/start a session under the lead's agent name/.test(message))
+      started = await start('the-lead');
     return started;
   };
   /** The recovery the refused save printed. */

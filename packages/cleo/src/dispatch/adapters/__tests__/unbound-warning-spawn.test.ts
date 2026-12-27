@@ -55,7 +55,7 @@ function cliMerged(
     CLEO_IMPLICIT_SESSION: '0',
   };
   for (const key of SESSION_ENV) delete env[key];
-  Object.assign(env, own);
+  Object.assign(env, { CLAUDE_CODE_SESSION_ID: 'unbound-spawn' }, own);
   const r = spawnSync('sh', ['-c', 'node ' + JSON.stringify(CLI_DIST) + ' ' + args + ' 2>&1'], {
     cwd: root,
     env,

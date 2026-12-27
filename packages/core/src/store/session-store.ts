@@ -1209,6 +1209,33 @@ function upsertBinding(
       },
     })
     .run();
+  if (key.kind !== 'harness') return;
+  // The process recorded first holds. Once it is dead, the next one accepted takes its place,
+  // ahead of the copies an older release refused but still recorded (T15997).
+  const holder = firstProcess(db, sessionId);
+  if (!holder || sameProcess(holder, key.key) || isBindingProcessLive(holder)) return;
+  const t = sessionTerminalBindings;
+  db.run(
+    sql`UPDATE ${t} SET rowid = (SELECT min(rowid) - 1 FROM ${t}) WHERE ${t.bindingKey} = ${key.key}`,
+  );
+}
+
+/** Whether two harness keys name one process, whatever agent or conversation they add. */
+const sameProcess = (a: string, b: string): boolean => a.split(/[#|]/)[0] === b.split(/[#|]/)[0];
+
+/** The harness process recorded first on the session: its holder while it lives (T15997). */
+function firstProcess(
+  db: Awaited<ReturnType<typeof getDb>>,
+  sessionId: string,
+): string | undefined {
+  const t = sessionTerminalBindings;
+  return db
+    .select({ key: t.bindingKey })
+    .from(t)
+    .where(and(eq(t.sessionId, sessionId), eq(t.keyKind, 'harness')))
+    .orderBy(sql`rowid`)
+    .limit(1)
+    .get()?.key;
 }
 
 /** The live session other than `sessionId` that `key` names; one proven gone holds nothing. */
@@ -2009,8 +2036,31 @@ async function sameAgent(a: string, b: string): Promise<boolean> {
 }
 
 /** Whether nothing runs the session any more, or only this process did, before `/clear`. */
-const isLeftBehind = (id: string, root: string, keys: readonly TerminalKey[]) =>
-  isSessionProvenGone(id, root, (key) => !movedOn(key, keys) && isBindingProcessLive(key));
+async function isLeftBehind(
+  id: string,
+  root: string,
+  keys: readonly TerminalKey[],
+): Promise<boolean> {
+  const t = sessionTerminalBindings;
+  const rows = (await getDb(root))
+    .select({ key: t.bindingKey })
+    .from(t)
+    .where(and(eq(t.sessionId, id), eq(t.keyKind, 'harness')))
+    .orderBy(sql`rowid`)
+    .all();
+  // Of several live processes the one recorded first holds: older releases also recorded a copy
+  // they then refused (T15997).
+  const holder = rows.find((row) => isBindingProcessLive(row.key))?.key;
+  const mine = holder && movedOn(holder, keys) ? bindingProcess(holder)?.pid : undefined;
+  return isSessionProvenGone(
+    id,
+    root,
+    (key) =>
+      !movedOn(key, keys) &&
+      (mine === undefined || bindingProcess(key)?.pid === mine) &&
+      isBindingProcessLive(key),
+  );
+}
 
 /** Whether a session other than those this process left behind by `/clear` was active lately. */
 async function hasActivePeer(root: string, keys: readonly TerminalKey[]): Promise<boolean> {
@@ -2256,6 +2306,35 @@ function refuseUnbound(
 }
 
 /**
+ * Sessions this very process recorded for another conversation. Codex and others may run several
+ * in one process, so the new id proves neither that the old one ended nor that this caller is it:
+ * the session is named with a way back, never taken (T15876).
+ */
+async function besideInProcess(root: string, keys: readonly TerminalKey[]): Promise<Session[]> {
+  const own = keys.find((k) => k.key.startsWith('harness:'))?.key.split(/[#|]/)[0];
+  const provider = keys.find((k) => k.kind === 'provider');
+  if (!own || !provider) return [];
+  const t = sessionTerminalBindings;
+  const rows = (await getDb(root)).select({ key: t.bindingKey, id: t.sessionId }).from(t).all();
+  const found: Session[] = [];
+  for (const id of new Set(rows.filter((r) => r.key.split(/[#|]/)[0] === own).map((r) => r.id))) {
+    const session = await getSession(id, root);
+    if (session?.status !== 'active' || !(await matchesAgent(session, root, keys))) continue;
+    if (!(await boundConversations(id, root)).includes(provider.key)) found.push(session);
+  }
+  return found;
+}
+
+/** The way back to {@link besideInProcess}: naming the session from its own process proves the caller. */
+const wayBackInProcess = (sessions: readonly Session[]): string =>
+  sessions
+    .map(
+      (s) =>
+        `If your conversation in this program had session ${s.id}${s.agentHandle ? ` (agent '${s.agentHandle}')` : ''}, put 'export CLEO_SESSION_ID=${s.id}' before every later cleo command. `,
+    )
+    .join('');
+
+/**
  * Refuse a write of a caller without a session. When the caller's agent name, seat or mailbox
  * already has a session, or one crashed in this worktree, the refusal names it, and the command
  * that continues it here when its harness is proven gone (T15876). It is never taken silently.
@@ -2307,6 +2386,15 @@ async function refuseUnboundWrite(
       operation,
       `${reason} An earlier session can be continued here: ${named}.`,
       `${shown.map((s) => `To continue as ${s.id}, run '${forgetInheritedSession()}cleo session resume ${s.id}'.`).join(' ')} ${separate}`,
+    );
+  }
+  const beside = await besideInProcess(root, keys);
+  if (beside.length > 0) {
+    const named = (await Promise.all(beside.slice(-3).map(describe))).join('; ');
+    refuseUnbound(
+      operation,
+      `${reason} This program has a session of another conversation, which may still be running, so it is not taken over: ${named}.`,
+      `${wayBackInProcess(beside.slice(-3))}${separate}`,
     );
   }
   if (live.length > 0) {
@@ -2581,7 +2669,13 @@ async function resolveRestartBinding(
   const recorded = harnessSignature(bindings);
   if (recorded.worktree !== (worktree?.key ?? null)) return null;
   if (identity.source === 'agent' && recorded.harness !== identity.harness) return null;
-  if (!(await isSessionProvenGone(id, root))) return refuse('previous harness may still be live');
+  if (!(await isSessionProvenGone(id, root))) {
+    const back = wayBackInProcess(await besideInProcess(root, keys));
+    return refuse(
+      'previous harness may still be live',
+      `${back}To work separately, ${await startOwnSession()}`,
+    );
+  }
   if (recorded.conversation && !provider) return null;
   if (!(await matchesCaller(session, root, keys))) return null;
   if (!readOnly) {
@@ -2696,14 +2790,26 @@ async function lookupTerminalBinding(
       /**
        * T14741: a harness resumed under the same provider id (`claude
        * --resume`) runs as a new process; record it beside the old one so the
-       * session stays judged live. Only on an owned binding, never an adopted one.
+       * session stays judged live. Only on an owned binding, never an adopted one, and never
+       * beside another live process: this one is a copy, about to be refused (T15997).
        */
       const recordHarness = async (sessionId: string): Promise<void> => {
         if (!harnessProcess || readOnly) return;
         try {
-          if ((await readBinding(db, harnessProcess))?.sessionId !== sessionId) {
-            upsertBinding(db, harnessProcess, sessionId, true);
-          }
+          const own = await readBinding(db, harnessProcess);
+          const holds = () => {
+            const holder = firstProcess(db, sessionId);
+            return holder && !sameProcess(holder, harnessProcess.key) ? holder : null;
+          };
+          if (own?.sessionId === sessionId && !holds()) return;
+          const record = () => {
+            const holder = holds();
+            if (!holder || !isBindingProcessLive(holder))
+              upsertBinding(db, harnessProcess, sessionId, true);
+          };
+          // Of two copies restarted at once only the first may find no live process.
+          if (getNativeTasksDb(scope.worktreeRoot)?.isTransaction) record();
+          else db.transaction(record, { behavior: 'immediate' });
         } catch {
           // Best-effort: resolution already succeeded.
         }
@@ -3193,6 +3299,13 @@ export async function ensureAgentSession(
     }
     if (operation) {
       const owner = parent?.agentIdentifier || parent?.agentHandle;
+      if (parent && owner && (await sameAgent(owner, agentId))) {
+        // The caller names this conversation's own session: it is that agent, or a copy that is
+        // refused here, before it leaves a second session of the name behind (T15997).
+        const { assertSessionHolder } = await import('../sessions/role-guard.js');
+        await assertSessionHolder(scope.worktreeRoot, parent.id);
+        if (casBinding(db, agent, parent.id, existing?.sessionId ?? null, true)) return parent.id;
+      }
       if (
         (owner && owner !== agentId) ||
         (!parent && (await hasActivePeer(scope.worktreeRoot, keys)))
