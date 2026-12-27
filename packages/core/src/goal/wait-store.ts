@@ -60,6 +60,8 @@ export interface GoalWaitResumeSuccess {
 
 /** Refused generation-checked resume. */
 export interface GoalWaitResumeFailure {
+  /** State observed on the requested row, even when the generation points to a successor. */
+  status: string;
   /** Discriminates a refused resume. */
   ok: false;
   /** Machine-readable refusal and current fence. */
@@ -104,6 +106,8 @@ export interface GoalWaitDueFilter {
 
 /** Durable descriptor and its terminal outcome when one has been recorded. */
 export interface GoalWaitSnapshot {
+  /** Current persisted state. Resumed and abandoned rows retain their original outcome. */
+  status: string;
   /** Stored descriptor. */
   wait: GoalExternalWait;
   /** Terminal outcome, absent while the wait is unresolved. */
@@ -615,6 +619,7 @@ export async function getGoalWaitSnapshot(
   const row = getWaitRow(db, waitId);
   if (!row) return null;
   return {
+    status: row.status,
     wait: row.descriptor,
     ...(row.outcome ? { outcome: row.outcome } : {}),
     ...(row.abandonmentReason ? { abandonmentReason: row.abandonmentReason } : {}),
@@ -762,6 +767,7 @@ export async function cancelGoalWait(
       }
       const refuse = (code: GoalWaitResumeRefusal['code']): GoalWaitResumeFailure => ({
         ok: false,
+        status: current.status,
         refusal: { code, currentGeneration: current.generation },
       });
       // @sync-invariant none:input-shape a stale generation cannot cancel the current wait
@@ -876,6 +882,7 @@ export async function resumeGoalWait(
       }
       const refuse = (code: GoalWaitResumeRefusal['code']): GoalWaitResumeFailure => ({
         ok: false,
+        status: current.status,
         refusal: { code, currentGeneration: current.generation },
       });
       if (current.status === 'superseded' && current.outcome?.outcome === 'superseded') {
@@ -883,6 +890,7 @@ export async function resumeGoalWait(
         const successor = getWaitRow(tx, current.outcome.successorWaitId);
         return {
           ok: false,
+          status: current.status,
           refusal: {
             code: 'E_WAIT_STALE_GENERATION', // @sync-invariant none:input-shape superseded continuation is stale
             currentGeneration: successor?.generation ?? current.generation,
@@ -893,6 +901,7 @@ export async function resumeGoalWait(
         const successor = getSuccessorWait(tx, current);
         return {
           ok: false,
+          status: current.status,
           refusal: {
             code: 'E_WAIT_ABANDONED', // @sync-invariant none:input-shape abandoned continuation must use a successor or a new wait
             currentGeneration: successor?.generation ?? current.generation,

@@ -26,6 +26,7 @@
  */
 
 import { ExitCode } from '@cleocode/contracts/exit-codes.js';
+import type { GoalWaitResumeFailure } from '@cleocode/core/goal/wait-store.js';
 import { getProjectRoot } from '@cleocode/core/paths.js';
 import { defineCommand, showUsage } from '../lib/define-cli-command.js';
 import { emitGoalStatus } from '../lib/emit-goal-status.js';
@@ -363,6 +364,32 @@ const waitOutcomeCommand = defineCommand({
   },
 });
 
+/** A stale generation may belong to a successor. Never instruct the caller to replay it. */
+function waitRefused(action: 'resume' | 'cancel', id: string, result: GoalWaitResumeFailure): void {
+  const {
+    status,
+    refusal: { code, currentGeneration },
+  } = result;
+  const inspect = /^[a-zA-Z0-9_][a-zA-Z0-9_.:-]*$/.test(id)
+    ? `Run \`cleo goal wait show ${id}\`.`
+    : 'Run `cleo goal wait show` with the original wait ID as one argument.';
+  let advice = 'Check the holder, status and generation before taking any action.';
+  if (status === 'resumed')
+    advice = 'This wait already resumed. Reconcile the holder’s progress without replaying it.';
+  if (status === 'cancelled') advice = 'This wait was cancelled. Do not resume it.';
+  if (status === 'abandoned')
+    advice = 'This wait was abandoned. Replaying it will not resume it. Check for a successor.';
+  if (status === 'superseded')
+    advice = 'Follow the successorWaitId in the outcome. Do not replay this wait.';
+  if (status === 'waiting' && action === 'resume')
+    advice = 'Wait for a terminal outcome before resuming.';
+  cliError(`Goal wait ${action} refused: ${code}`, code, {
+    details: { currentGeneration, waitStatus: status },
+    fix: `${advice} ${inspect}`,
+  });
+  process.exitCode = 1;
+}
+
 const waitResumeCommand = defineCommand({
   meta: {
     name: 'resume',
@@ -389,15 +416,7 @@ const waitResumeCommand = defineCommand({
         getProjectRoot(),
       );
       if (!result.ok) {
-        cliError(`Goal wait resume refused: ${result.refusal.code}`, result.refusal.code, {
-          details: { currentGeneration: result.refusal.currentGeneration },
-          fix:
-            result.refusal.code === 'E_WAIT_ABANDONED'
-              ? `This wait was abandoned; retrying its generation will not resume it. Run \`cleo goal wait show ${String(args.wait ?? '')}\`, then resume its named successor or record a new wait with a higher generation.`
-              : `Run \`cleo goal wait show ${String(args.wait ?? '')}\` and retry with its current generation.`,
-        });
-        process.exitCode = 1;
-        return;
+        return waitRefused('resume', String(args.wait ?? ''), result);
       }
       cliOutput(
         {
@@ -449,12 +468,7 @@ const waitCancelCommand = defineCommand({
         getProjectRoot(),
       );
       if (!result.ok) {
-        cliError(`Goal wait cancel refused: ${result.refusal.code}`, result.refusal.code, {
-          details: { currentGeneration: result.refusal.currentGeneration },
-          fix: `Run \`cleo goal wait show ${String(args.wait ?? '')}\` and retry with its current generation.`,
-        });
-        process.exitCode = 1;
-        return;
+        return waitRefused('cancel', String(args.wait ?? ''), result);
       }
       cliOutput(
         {

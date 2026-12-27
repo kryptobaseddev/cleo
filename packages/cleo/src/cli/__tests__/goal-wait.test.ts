@@ -80,13 +80,21 @@ async function runWait(verb: WaitVerb, args: Record<string, unknown>): Promise<v
 function envelope(): {
   success: boolean;
   data?: Record<string, unknown>;
-  error?: { code: string; fix?: string | null; details?: { currentGeneration?: number } };
+  error?: {
+    code: string;
+    fix?: string | null;
+    details?: { currentGeneration?: number; waitStatus?: string };
+  };
 } {
   const call = out.mock.calls.at(-1)?.[0];
   return JSON.parse(String(call)) as {
     success: boolean;
     data?: Record<string, unknown>;
-    error?: { code: string; fix?: string | null; details?: { currentGeneration?: number } };
+    error?: {
+      code: string;
+      fix?: string | null;
+      details?: { currentGeneration?: number; waitStatus?: string };
+    };
   };
 }
 
@@ -116,8 +124,17 @@ describe('cleo goal wait', () => {
     await runWait('show', { _: [cancelWait.waitId], waitId: cancelWait.waitId });
     expect(envelope()).toMatchObject({
       success: true,
-      data: { wait: cancelWait, outcome: { outcome: 'cancelled' } },
+      data: { status: 'cancelled', wait: cancelWait, outcome: { outcome: 'cancelled' } },
     });
+
+    await runWait('resume', { wait: cancelWait.waitId, generation: '4' });
+    expect(envelope().error).toMatchObject({
+      code: 'E_WAIT_NOT_TERMINAL',
+      details: { currentGeneration: 4, waitStatus: 'cancelled' },
+    });
+    expect(envelope().error?.fix).toContain('cancelled');
+    expect(envelope().error?.fix).not.toContain('retry with its current generation');
+    process.exitCode = undefined;
 
     const terminalWait: GoalTimerWait = {
       ...WAIT,
@@ -148,7 +165,11 @@ describe('cleo goal wait', () => {
     await runWait('show', { _: [terminalWait.waitId], waitId: terminalWait.waitId });
     expect(envelope()).toMatchObject({
       success: true,
-      data: { outcome: terminalOutcome, abandonmentReason: 'Goal closed by the owner' },
+      data: {
+        status: 'abandoned',
+        outcome: terminalOutcome,
+        abandonmentReason: 'Goal closed by the owner',
+      },
     });
     await runWait('resume', {
       wait: terminalWait.waitId,
@@ -167,13 +188,16 @@ describe('cleo goal wait', () => {
     expect(envelope()).toMatchObject({ success: true, data: { wait: WAIT } });
 
     await runWait('show', { _: [WAIT.waitId], waitId: WAIT.waitId });
-    expect(envelope()).toMatchObject({ success: true, data: { wait: WAIT } });
+    expect(envelope()).toMatchObject({ success: true, data: { status: 'waiting', wait: WAIT } });
 
     await runWait('due', { goal: 'goal-a', run: 'run-a', now: String(T0 + 1_000) });
     expect(envelope()).toMatchObject({ success: true, data: { waits: [WAIT] } });
 
     await runWait('outcome', { outcome: JSON.stringify(OUTCOME) });
     expect(envelope()).toMatchObject({ success: true, data: { outcome: OUTCOME } });
+
+    await runWait('show', { waitId: WAIT.waitId });
+    expect(envelope().data).toMatchObject({ status: 'outcome', wait: WAIT, outcome: OUTCOME });
 
     await runWait('resume', { wait: WAIT.waitId, generation: '4' });
     expect(envelope()).toMatchObject({
@@ -184,15 +208,59 @@ describe('cleo goal wait', () => {
     await runWait('show', { _: [WAIT.waitId], waitId: WAIT.waitId });
     expect(envelope()).toMatchObject({
       success: true,
-      data: { wait: { ...WAIT, generation: 5 }, outcome: OUTCOME },
+      data: { status: 'resumed', wait: { ...WAIT, generation: 5 }, outcome: OUTCOME },
     });
 
     await runWait('resume', { wait: WAIT.waitId, generation: '4' });
     expect(process.exitCode).toBe(1);
     expect(envelope()).toMatchObject({
       success: false,
-      error: { code: 'E_WAIT_STALE_GENERATION', details: { currentGeneration: 5 } },
+      error: {
+        code: 'E_WAIT_STALE_GENERATION',
+        details: { currentGeneration: 5, waitStatus: 'resumed' },
+      },
     });
+    expect(envelope().error?.fix).toContain('cleo goal wait show wait-cli');
+    expect(envelope().error?.fix).not.toContain('retry with its current generation');
+    for (const verb of ['cancel', 'resume'] as const) {
+      process.exitCode = undefined;
+      await runWait(verb, { wait: WAIT.waitId, generation: '5' });
+      expect(envelope().error).toMatchObject({
+        code: 'E_WAIT_ALREADY_RESUMED',
+        details: { currentGeneration: 5, waitStatus: 'resumed' },
+      });
+      expect(envelope().error?.fix).toContain('already resumed');
+      expect(envelope().error?.fix).not.toContain('retry with its current generation');
+    }
+  });
+
+  it('gives safe advice while waiting and follows a successor after supersession', async () => {
+    const waitId = 'wait; echo unsafe';
+    const wait = { ...WAIT, waitId, holder: { ...WAIT.holder, runId: 'run-another' } };
+    await runWait('record', { descriptor: JSON.stringify(wait) });
+    expect(envelope()).toMatchObject({ success: true });
+    await runWait('resume', { wait: waitId, generation: '4' });
+    expect(envelope().error).toMatchObject({
+      code: 'E_WAIT_NOT_TERMINAL',
+      details: { waitStatus: 'waiting' },
+    });
+    expect(envelope().error?.fix).toContain('terminal outcome');
+    expect(envelope().error?.fix).not.toContain(waitId);
+    process.exitCode = undefined;
+    await runWait('record', {
+      descriptor: JSON.stringify({
+        ...wait,
+        waitId: 'successor',
+        generation: 5,
+        supersedesWaitId: waitId,
+      }),
+    });
+    await runWait('resume', { wait: waitId, generation: '4' });
+    expect(envelope().error).toMatchObject({
+      code: 'E_WAIT_STALE_GENERATION',
+      details: { currentGeneration: 5, waitStatus: 'superseded' },
+    });
+    expect(envelope().error?.fix).toContain('successorWaitId');
   });
 
   it('returns a typed error for an unreadable @file', async () => {

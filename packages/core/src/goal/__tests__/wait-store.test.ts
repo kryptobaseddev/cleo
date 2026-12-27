@@ -126,6 +126,7 @@ describe('goal wait store', () => {
       ),
     ).toEqual({
       ok: false,
+      status: 'resumed',
       refusal: { code: 'E_WAIT_STALE_GENERATION', currentGeneration: WAIT.generation + 1 },
     });
     expect(await listDueGoalWaits(WAIT.holder, T0 + 2_000, projectRoot)).toEqual([]);
@@ -140,6 +141,7 @@ describe('goal wait store', () => {
       ),
     ).toEqual({
       ok: false,
+      status: 'waiting',
       refusal: { code: 'E_WAIT_NOT_TERMINAL', currentGeneration: WAIT.generation },
     });
 
@@ -164,6 +166,7 @@ describe('goal wait store', () => {
       ),
     ).toEqual({
       ok: false,
+      status: 'outcome',
       refusal: { code: 'E_WAIT_STALE_GENERATION', currentGeneration: WAIT.generation },
     });
   });
@@ -207,7 +210,10 @@ describe('goal wait store', () => {
       ),
     ).rejects.toMatchObject({ code: 'E_WAIT_SUPERSEDES_HOLDER_MISMATCH' });
     expect(await getGoalWait('wait-foreign', projectRoot)).toBeNull();
-    expect(await getGoalWaitSnapshot(WAIT.waitId, projectRoot)).toEqual({ wait: WAIT });
+    expect(await getGoalWaitSnapshot(WAIT.waitId, projectRoot)).toEqual({
+      status: 'waiting',
+      wait: WAIT,
+    });
   });
 
   it('refuses direct superseded outcomes for missing or foreign successors', async () => {
@@ -229,7 +235,10 @@ describe('goal wait store', () => {
     await expect(
       recordGoalWaitOutcome({ ...missing, successorWaitId: foreign.waitId }, projectRoot),
     ).rejects.toMatchObject({ code: 'E_WAIT_SUPERSEDES_HOLDER_MISMATCH' });
-    expect(await getGoalWaitSnapshot(WAIT.waitId, projectRoot)).toEqual({ wait: WAIT });
+    expect(await getGoalWaitSnapshot(WAIT.waitId, projectRoot)).toEqual({
+      status: 'waiting',
+      wait: WAIT,
+    });
     expect(
       await resumeGoalWait(
         { version: 1, waitId: WAIT.waitId, generation: WAIT.generation },
@@ -237,6 +246,7 @@ describe('goal wait store', () => {
       ),
     ).toEqual({
       ok: false,
+      status: 'waiting',
       refusal: { code: 'E_WAIT_NOT_TERMINAL', currentGeneration: WAIT.generation },
     });
   });
@@ -284,6 +294,7 @@ describe('goal wait store', () => {
       ),
     ).toEqual({
       ok: false,
+      status: 'superseded',
       refusal: { code: 'E_WAIT_STALE_GENERATION', currentGeneration: successor.generation },
     });
   });
@@ -298,6 +309,7 @@ describe('goal wait store', () => {
     await recordGoalWait(WAIT, projectRoot);
     await recordGoalWait(successor, projectRoot);
     expect(await getGoalWaitSnapshot(WAIT.waitId, projectRoot)).toMatchObject({
+      status: 'superseded',
       outcome: { outcome: 'superseded', successorWaitId: successor.waitId },
     });
     expect(await listDueGoalWaits(WAIT.holder, T0 + 1_000, projectRoot)).toEqual([successor]);
@@ -308,6 +320,7 @@ describe('goal wait store', () => {
       ),
     ).toEqual({
       ok: false,
+      status: 'superseded',
       refusal: { code: 'E_WAIT_STALE_GENERATION', currentGeneration: successor.generation },
     });
   });
@@ -326,6 +339,7 @@ describe('goal wait store', () => {
     };
     await recordGoalWait(successor, projectRoot);
     expect(await getGoalWaitSnapshot(WAIT.waitId, projectRoot)).toEqual({
+      status: 'abandoned',
       wait: WAIT,
       outcome: OUTCOME,
     });
@@ -336,6 +350,7 @@ describe('goal wait store', () => {
       ),
     ).toEqual({
       ok: false,
+      status: 'abandoned',
       refusal: { code: 'E_WAIT_ABANDONED', currentGeneration: successor.generation },
     });
     expect(await listDueGoalWaits(WAIT.holder, T0 + 1_000, projectRoot)).toEqual([successor]);
@@ -376,6 +391,7 @@ describe('goal wait store', () => {
     });
     expect(await cancelGoalWait(request, projectRoot)).toEqual(cancelled);
     expect(await getGoalWaitSnapshot(WAIT.waitId, projectRoot)).toMatchObject({
+      status: 'cancelled',
       outcome: { outcome: 'cancelled' },
     });
   });
@@ -393,7 +409,10 @@ describe('goal wait store', () => {
       code: 'E_WAIT_STALE_GENERATION',
     });
     native.exec('DROP TRIGGER ignore_wait_cancel;');
-    expect(await getGoalWaitSnapshot(WAIT.waitId, projectRoot)).toEqual({ wait: WAIT });
+    expect(await getGoalWaitSnapshot(WAIT.waitId, projectRoot)).toEqual({
+      status: 'waiting',
+      wait: WAIT,
+    });
     expect(await listDueGoalWaits(WAIT.holder, T0 + 1_000, projectRoot)).toEqual([WAIT]);
   });
 
@@ -405,6 +424,7 @@ describe('goal wait store', () => {
       code: 'E_WAIT_ABANDON_REASON_REQUIRED',
     });
     expect(await getGoalWaitSnapshot(WAIT.waitId, projectRoot)).toEqual({
+      status: 'outcome',
       wait: WAIT,
       outcome: OUTCOME,
     });
@@ -421,12 +441,14 @@ describe('goal wait store', () => {
       abandonmentReason: 'Goal closed by the owner',
     });
     expect(await getGoalWaitSnapshot(WAIT.waitId, projectRoot)).toEqual({
+      status: 'abandoned',
       wait: WAIT,
       outcome: OUTCOME,
       abandonmentReason: 'Goal closed by the owner',
     });
     expect(await resumeGoalWait(request, projectRoot)).toEqual({
       ok: false,
+      status: 'abandoned',
       refusal: { code: 'E_WAIT_ABANDONED', currentGeneration: WAIT.generation },
     });
   });
@@ -508,6 +530,7 @@ describe('goal wait store', () => {
     expect(results.filter((result) => !result.ok)).toEqual([
       {
         ok: false,
+        status: 'resumed',
         refusal: { code: 'E_WAIT_STALE_GENERATION', currentGeneration: WAIT.generation + 1 },
       },
     ]);
