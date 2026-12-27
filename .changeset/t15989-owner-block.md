@@ -2,7 +2,7 @@
 id: t15989-owner-block
 tasks: [T15989]
 kind: fix
-summary: Keep the current owner question on a parked task when earlier questions remain open
+summary: Keep a later block in place when an earlier owner question is answered
 ---
 
-The session board shows the question named by the task's current block. It gives a count and a command for reading other open questions on that task. An answer to an earlier question stays in history and leaves a later block in place.
+An answer to an earlier question stays in history. Only a block that names that question exactly can reopen the task. If the task is still blocked, the answer reports what holds it and how to lift the block once the owner clears it.

@@ -38,7 +38,7 @@ import type { BrainDecisionRow } from '../store/schema/memory-schema.js';
 export const OWNER_DECISION_LABEL = 'owner-decision';
 
 /** Exact task block linking a parked task to its current owner question. */
-export function ownerDecisionBlock(decisionId: string): string {
+function ownerDecisionBlock(decisionId: string): string {
   return `owner decision ${decisionId}`;
 }
 
@@ -130,6 +130,8 @@ export interface AnswerOwnerResult {
   readonly questionId: string;
   /** The resumed task, or `null` when the answer did not release a block. */
   readonly taskId: string | null;
+  /** The answer was recorded but a different or unidentified hold remains. */
+  readonly stillBlocked?: { taskId: string; blockedBy: string | null; afterOwnerClearance: string };
   /** The chosen option's label. */
   readonly option: string;
   /** Who the answer is attributed to and how it arrived. */
@@ -673,6 +675,7 @@ export async function answerOwner(
     supersededBy: stored.id,
   });
   let resumed: string | null = null;
+  let stillBlocked: AnswerOwnerResult['stillBlocked'];
   if (taskId !== null) {
     // A late answer still belongs in history. Only its own block can be released.
     const { getTaskAccessor } = await import('../store/data-accessor.js');
@@ -690,12 +693,21 @@ export async function answerOwner(
         projectRoot,
       );
       resumed = taskId;
+    } else if (task?.status === 'blocked') {
+      stillBlocked = {
+        taskId,
+        blockedBy: task.blockedBy ?? null,
+        afterOwnerClearance:
+          `cleo update ${taskId} --status pending --clear-blocked-by --remove-labels ${OWNER_DECISION_LABEL}` +
+          (task.updatedAt ? ` --if-match ${task.updatedAt}` : ''),
+      };
     }
   }
   return {
     decisionId: stored.id,
     questionId: asked.id,
     taskId: resumed,
+    ...(stillBlocked && { stillBlocked }),
     option: chosen.label,
     answeredBy: { via, session },
   };
