@@ -492,6 +492,13 @@ const STOPPED_STORE_COMMANDS = new Set([
 ]);
 
 /**
+ * Commands that still show recovery information while another process holds the damaged global
+ * store, with a `W_DB_DAMAGED` warning (T15933). Closing the holders can take a while, and a
+ * recovering agent needs its own project's records meanwhile.
+ */
+const HELD_STORE_READS = new Set(['briefing', 'resume', 'show', 'session board', 'session status']);
+
+/**
  * Drop-in replacement for citty's `runMain` that ALWAYS emits a LAFS envelope
  * on error.
  *
@@ -721,9 +728,11 @@ async function runMainWithLafsEnvelope(
     try {
       // T15933: the startup writes above opened the global store. If it is damaged, stop here,
       // except for the commands that inspect or recover a store and for harness hooks.
-      const verb = rawArgs.find((a) => !a.startsWith('-')) ?? '';
+      const [verb = '', sub = ''] = rawArgs.filter((a) => !a.startsWith('-'));
       if (!worktreeInventory && !STOPPED_STORE_COMMANDS.has(verb))
-        (await import('@cleocode/core/store/dual-scope-db.js')).assertGlobalStoreNotStopped();
+        (await import('@cleocode/core/store/dual-scope-db.js')).assertGlobalStoreNotStopped(
+          HELD_STORE_READS.has(verb) || HELD_STORE_READS.has(`${verb} ${sub}`),
+        );
       await runCommand(cmd, { rawArgs });
     } catch (err) {
       // NOTE: every branch in this catch ends in `settleThenExit`, which exits

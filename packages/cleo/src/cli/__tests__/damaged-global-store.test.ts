@@ -7,13 +7,15 @@
  * @task T15933
  */
 
-import { spawnSync } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
 import {
   chmodSync,
+  copyFileSync,
   existsSync,
   mkdirSync,
   mkdtempSync,
   readdirSync,
+  readFileSync,
   realpathSync,
   rmSync,
   statSync,
@@ -168,6 +170,113 @@ describe.skipIf(!existsSync(CLI_DIST))('a damaged store', () => {
     expect(cli('briefing').envelope.meta?.warnings ?? []).not.toContainEqual(
       expect.objectContaining({ code: 'W_DB_POSSIBLE_LOSS' }),
     );
+  }, 180_000);
+
+  it('names the process that holds the damaged store and what to close, on every command', async () => {
+    initProjects();
+    const script = join(sandbox, 'cleo.js');
+    writeFileSync(
+      script,
+      "const d=new (require('node:sqlite').DatabaseSync)(process.argv[2]);d.prepare('SELECT count(*) FROM nexus_project_registry').get();process.stdout.write('go');setInterval(()=>{},1e6)",
+    );
+    const holder = spawn('node', [script, store], { stdio: ['ignore', 'pipe', 'ignore'] });
+    const exited = new Promise<void>((done) => holder.once('close', () => done()));
+    await new Promise<void>((ready) => holder.stdout.once('data', () => ready()));
+    try {
+      writeFileSync(store, Buffer.alloc(statSync(store).size, 0xa5));
+      const before = readFileSync(store);
+      const fix = expect.stringMatching(
+        new RegExp(`^Close pid ${holder.pid} .*Then run: cleo doctor repair-store$`, 's'),
+      );
+      for (const [command, exit] of [
+        ['maintain', 3],
+        ['doctor', 3],
+        ['doctor --all-projects', 75],
+        ['session start', 3],
+        ['nexus projects list', 3],
+      ] as const) {
+        const { status, envelope } = cli(command);
+        expect(status, command).toBe(exit);
+        expect(envelope, command).toMatchObject({
+          success: false,
+          error: { codeName: 'E_DB_CORRUPT', fix },
+        });
+      }
+      // Recovery information stays readable, but never without the warning.
+      for (const command of ['briefing', 'resume']) {
+        const { envelope } = cli(command);
+        expect(envelope.success, command).toBe(true);
+        const warnings = envelope.meta?.warnings?.filter((w) => w.code === 'W_DB_DAMAGED');
+        expect(warnings, command).toHaveLength(1);
+        expect(warnings?.[0]?.message, command).toContain(`pid ${holder.pid} `);
+        expect(warnings?.[0]?.message, command).toContain('Then run: cleo doctor repair-store');
+      }
+      expect(readFileSync(store).equals(before)).toBe(true);
+    } finally {
+      holder.kill('SIGKILL');
+      await exited;
+    }
+  }, 180_000);
+
+  it.each([
+    ...['upgrade --dry-run', 'doctor --all-projects'].flatMap((command) =>
+      (['global', 'project'] as const).flatMap((scope) =>
+        [true, false].map((held) => ({ command, scope, held, from: 'one' })),
+      ),
+    ),
+    // Outside a project CLEO looks the directory up in the global store before it opens it.
+    ...['upgrade --dry-run', 'doctor --all-projects', 'maintain', 'init', 'briefing'].map(
+      (command) => ({ command, scope: 'global' as const, held: true, from: 'elsewhere' }),
+    ),
+  ])('$command in $from keeps the committed rows of an emptied $scope store (held: $held)', async ({
+    command,
+    scope,
+    held,
+    from,
+  }) => {
+    initProjects();
+    const file = scope === 'global' ? store : projectStore();
+    const script = join(sandbox, 'cleo.js');
+    writeFileSync(
+      script,
+      "const d=new (require('node:sqlite').DatabaseSync)(process.argv[2]);d.exec('PRAGMA journal_mode=WAL;PRAGMA wal_autocheckpoint=0;CREATE TABLE only_in_wal(v);INSERT INTO only_in_wal VALUES(42)');process.stdout.write('go');setInterval(()=>{},1e6)",
+    );
+    const writer = spawn('node', [script, file], { stdio: ['ignore', 'pipe', 'ignore'] });
+    const exited = new Promise<void>((done) => writer.once('close', () => done()));
+    await new Promise<void>((ready) => writer.stdout.once('data', () => ready()));
+    try {
+      if (!held) {
+        writer.kill('SIGKILL');
+        await exited;
+      }
+      const copy = join(sandbox, 'copy.db');
+      copyFileSync(file, copy);
+      writeFileSync(file, '');
+      cli(command, from);
+      const quarantine = join(dirname(file), 'quarantine');
+      const wals = [
+        `${file}-wal`,
+        ...(existsSync(quarantine) ? readdirSync(quarantine) : []).map((dir) =>
+          join(quarantine, dir, 'cleo.db-wal'),
+        ),
+      ].filter((wal) => existsSync(wal) && statSync(wal).size > 0);
+      if (held) expect(wals[0]).toBe(`${file}-wal`);
+      const rows = wals.map((wal) => {
+        copyFileSync(wal, `${copy}-wal`);
+        const db = new DatabaseSync(copy);
+        try {
+          return db.prepare('SELECT v FROM only_in_wal').get()?.v;
+        } catch {
+          return undefined;
+        } finally {
+          db.close();
+        }
+      });
+      expect(rows).toContain(42);
+    } finally {
+      writer.kill('SIGKILL');
+      await exited;
+    }
   }, 180_000);
 
   it.each([
