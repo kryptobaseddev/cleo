@@ -3965,6 +3965,7 @@ describe('project anchors beyond recent sessions', () => {
                 gh.mockResolvedValue(JSON.stringify(payload));
               }
               const seat = { provider: 'claude-code', sessionId: 'ses_live', since: PAST };
+              let baseline: Awaited<ReturnType<typeof computeLeadContinuity>> = null;
               for (const wait of [
                 { state: 'unknown' },
                 { ...seat, state: 'pending', count: 1 },
@@ -4002,13 +4003,25 @@ describe('project anchors beyond recent sessions', () => {
                 const minimum = resumeMin[older / 5]!;
                 check(view, minimum, previewAt.includes(older));
                 const revisions = view?.omitted?.find((row) => row.section === 'prHeads');
-                if (revisions && revisions.read !== view?.more.lead)
+                // The owner lookup can replace more.lead. The PR read must still use the original flags.
+                if (revisions && revisions.read !== 'cleo session board --lead --prs --no-mbx')
                   expect(revisions.read).toMatch(/^cleo session board --lead --cursor heads\.0\./);
-                if (
-                  'sessionId' in wait &&
-                  (wait.state === 'unknown' || view?.checkpoint.ownerWait?.state !== 'pending')
-                )
-                  expect(view?.cursor).toBeNull();
+                if (!('sessionId' in wait)) baseline = view;
+                else {
+                  // T15787. An omitted question needs a read without losing the previous instructions.
+                  expect(view?.holds).toEqual(baseline?.holds);
+                  expect(view?.directives).toEqual(baseline?.directives);
+                  expect(view?.savedNextAction).toBe(baseline?.savedNextAction);
+                  expect(view?.blockers).toEqual(baseline?.blockers);
+                  if (wait.state === 'unknown' || view?.checkpoint.ownerWait?.state !== 'pending') {
+                    expect(view?.cursor).toBeNull();
+                    const hint = view?.checkpoint.ownerWait;
+                    const read = hint?.state === 'unknown' ? hint.read : view?.more.ownerWait;
+                    expect(read).toBe('cleo session board --lead --crash-checkpoint');
+                    const { leadViewIncomplete } = await import('../resume-lead-view.js');
+                    expect(leadViewIncomplete(view!)).toContain('owner wait');
+                  }
+                }
                 if (!rootBytes && !sessionBytes && older === 25 && !moved) {
                   expect(view?.holds).toHaveLength(25);
                   expect(view?.holds.every((hold) => !!hold.at)).toBe(true);
@@ -6172,6 +6185,31 @@ describe('project anchors beyond recent sessions', () => {
         expect(page).toHaveProperty('reviewChildTasks');
         expect(JSON.stringify(page)).not.toContain('private update');
         expect(Buffer.byteLength(JSON.stringify(page))).toBeLessThanOrEqual(8192);
+      }
+      // T15787. Both follow-ups must survive when the lead's identity cannot be verified.
+      const owner = await import('../owner-wait.js');
+      const probe = vi.spyOn(owner, 'readCurrentOwnerWait').mockResolvedValue({
+        state: 'unknown',
+        reason: 'unverified-start',
+        provider: 'claude-code',
+        sessionId: 'ses_live',
+        since: PAST,
+      });
+      try {
+        const waiting = (await resume())!;
+        expect(waiting.holds).toEqual(view.holds);
+        expect(waiting.savedNextAction).toBe(view.savedNextAction);
+        expect(waiting.cursor).toBeNull();
+        expect(leadViewIncomplete(waiting)).toEqual(
+          expect.arrayContaining(['child task updates', 'owner wait']),
+        );
+        const wait = waiting.checkpoint.ownerWait;
+        expect(wait?.state === 'unknown' ? wait.read : waiting.more.ownerWait).toBe(
+          'cleo session board --lead --crash-checkpoint',
+        );
+        expect(Buffer.byteLength(JSON.stringify(waiting))).toBeLessThanOrEqual(8192);
+      } finally {
+        probe.mockRestore();
       }
     });
 

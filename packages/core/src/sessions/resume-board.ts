@@ -1263,6 +1263,8 @@ async function readLeadWithWait(
     ...read,
     // A refreshed link can hide a moved head from the handoff check. The old reviews cannot authorize a cache hit.
     board: { ...board, recheckCursor: headChanges ? null : recheckCursor },
+    // Fit the same evidence before accounting for an unverified owner wait.
+    selectionCursor: headChanges ? null : board.recheckCursor,
     saved,
     wait,
     observedWait: current,
@@ -3615,7 +3617,7 @@ async function leadResumeView(
     workers: { recorded: workers, read: 'cleo session board --workers' },
     harnessJobs: jobs,
     omitted: [...unshown, ...fromSessions.omitted],
-    cursor: ambiguous ? null : read.board.recheckCursor,
+    cursor: ambiguous ? null : read.selectionCursor,
     more: {
       // The flags the cursor was bound to.
       lead: `cleo session board --lead${prs ? ' --prs' : ''} --no-mbx`,
@@ -3740,7 +3742,8 @@ async function leadResumeView(
   // The no-wait view decides which holds, directives, and tasks are shown.
   // Recount the exact UTF-8 bytes including any cursor change. Do not spend
   // the job count exception (above 8 KiB) on optional metadata.
-  const { budget, ...view } = floor;
+  const { budget, ...settled } = floor;
+  const view = { ...settled, cursor: settled.cursor && read.board.recheckCursor };
   const plain = read.wait.state === 'unknown' && !('reason' in read.wait);
   const fallback = plain ? view : { ...view, cursor: null };
   const withWait = {
@@ -3750,24 +3753,19 @@ async function leadResumeView(
       ownerWait: plain ? { state: 'unknown' as const } : read.wait,
     },
   };
-  const lookup = plain
-    ? withWait
-    : {
-        ...fallback,
-        checkpoint: { ...view.checkpoint, ownerWait: unknownWait },
-      };
+  const lookup = {
+    ...fallback,
+    checkpoint: { ...view.checkpoint, ownerWait: unknownWait },
+  };
+  const limit = Math.max(Math.min(8192, budget.limitBytes) - 48, budget.bytes);
   const fitted = fitLeadAddition(
     fallback,
-    Math.max(Math.min(8192, budget.limitBytes) - 48, budget.bytes),
+    limit,
     withWait,
     { ...fallback, checkpoint: withWait.checkpoint },
-    lookup,
-    // Withhold the lookup hint before touching any source timestamp or note range.
-    { ...fallback, checkpoint: { ...view.checkpoint, ownerWait: { state: 'unknown' as const } } },
+    ...(plain ? [] : [lookup]),
   );
-  // A compact queue can already have spent the last few bytes on PR
-  // heads. Let the normal fitter page heads, with the exact count and
-  // lookup, only if the action and the original instructions stay intact.
+  // The optional absence marker can page PR heads, never a hold or its source.
   if (plain && fitted === fallback) {
     const alternate = fitLeadView({ ...source, checkpoint: withWait.checkpoint });
     if (
@@ -3775,18 +3773,25 @@ async function leadResumeView(
       alternate.status === view.status &&
       alternate.cursor === view.cursor &&
       alternate.savedNextAction === view.savedNextAction &&
-      view.holds.every(
-        (row, i) => alternate.holds[i]?.text === row.text && alternate.holds[i]?.at === row.at,
-      ) &&
-      view.blockers.every((row, i) => alternate.blockers[i] === row) &&
-      view.directives.every((row, i) => alternate.directives[i]?.text === row.text)
+      JSON.stringify(alternate.holds) === JSON.stringify(view.holds) &&
+      JSON.stringify(alternate.blockers) === JSON.stringify(view.blockers) &&
+      JSON.stringify(alternate.directives) === JSON.stringify(view.directives)
     )
       return countUnknownHolders(explain(alternate), unknownHolders, !read.governed);
   }
-  const bytes = Buffer.byteLength(JSON.stringify(fitted));
+  // At saturation the specific read replaces the two generic navigation hints.
+  // It is shorter even without --prs, so it fits without touching any evidence.
+  const body =
+    !plain && fitted === fallback
+      ? fitLeadAddition({ ...fallback, more: { ownerWait: unknownWait.read } }, limit, {
+          ...lookup,
+          omitted: lookup.omitted?.map(compactNoteRead),
+        })
+      : fitted;
+  const bytes = Buffer.byteLength(JSON.stringify(body));
   return countUnknownHolders(
     explain({
-      ...fitted,
+      ...body,
       budget: { bytes, limitBytes: budget.limitBytes },
     }),
     unknownHolders,
@@ -3916,12 +3921,12 @@ async function readLeadContinuity(
     expanded = { ...expanded, reviewChildTasks: 'incomplete', cursor: null };
     bytes = Buffer.byteLength(JSON.stringify(expanded));
     if (bytes + 48 > 8192) {
-      // The unbound recheck link costs more than the gap. Keep the full board read.
+      // Never discard the only owner question lookup for an incomplete child report.
       const gap = {
         ...base,
         reviewChildTasks: 'incomplete' as const,
         cursor: null,
-        more: { board: base.more.board },
+        more: base.more.ownerWait ? base.more : { board: base.more.board },
       };
       return { ...gap, budget: { ...budget, bytes: Buffer.byteLength(JSON.stringify(gap)) } };
     }

@@ -673,6 +673,8 @@ export function leadViewIncomplete(view: ResumeLeadView): string[] {
   if (view.clipped) gaps.add('action text');
   if (view.incumbent.state !== 'live') gaps.add('incumbent');
   if (!view.cursor) gaps.add('cursor');
+  const wait = view.checkpoint.ownerWait;
+  if (view.more.ownerWait || (wait?.state === 'unknown' && wait.read)) gaps.add('owner wait');
   if (view.pendingQuestions?.count === null) gaps.add('owner questions');
   if (view.reviewChildTasks === 'incomplete' || view.reviewChildTasks?.more)
     gaps.add('child task updates');

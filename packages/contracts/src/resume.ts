@@ -1194,8 +1194,10 @@ export interface ResumeLeadView extends DuplicateSessionReport {
   omitted?: ResumeLeadOmission[];
   /** Cursor for `more.lead`: that read answers `unchanged` while this evidence stands. Null when it cannot be bound. */
   cursor: string | null;
-  /** The full board and the recheck read. A child report gap may replace the latter when cursor is null. */
-  more: { lead?: string; board: string };
+  /** When no cursor or inline wait fits, the owner question lookup takes priority over navigation. */
+  more:
+    | { lead?: string; board: string; ownerWait?: never }
+    | { ownerWait: 'cleo session board --lead --crash-checkpoint'; lead?: never; board?: never };
   /**
    * Measured UTF-8 bytes of this object without `budget`, and the ceiling it was fitted to:
    * 4096, 8192, or 8288 when only the count of jobs left out passes 8192.
