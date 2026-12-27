@@ -296,6 +296,7 @@ const findCommand = defineCommand({
           query,
           limit: args.limit !== undefined ? parseInt(args.limit, 10) : undefined,
           lessons: true,
+          includeHistory: args.history,
           ...partial,
           compact: args.compact === true,
         },

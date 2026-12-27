@@ -18,6 +18,7 @@ import type { DatabaseSync, SQLOutputValue } from 'node:sqlite';
 import type { ResumeBoard } from '@cleocode/contracts';
 import { ExitCode } from '@cleocode/contracts/exit-codes.js';
 import { CleoError } from '../errors.js';
+import { memoryEligibilityClause } from './eligibility.js';
 
 /** Longest one-line rule a lesson title may hold. */
 export const LESSON_RULE_MAX = 200;
@@ -27,6 +28,8 @@ export type LessonScope = 'project' | 'global' | 'all';
 
 /** One row of the lessons index. */
 export interface LessonEntry {
+  /** Invalidated rule returned only when history was explicitly requested. */
+  historical?: true;
   /** Observation id. */
   id: string;
   /** The one-line rule (the observation title). */
@@ -58,9 +61,11 @@ export function lessonRuleError(title: string | undefined): string | null {
   return null;
 }
 
-const CURRENT_LESSONS = `FROM main.brain_observations
-  WHERE type = 'lesson' AND invalid_at IS NULL
-  ORDER BY created_at DESC, id DESC LIMIT ?`;
+function lessonRows(includeHistory = false) {
+  return `FROM main.brain_observations
+    WHERE type = 'lesson'${memoryEligibilityClause('observations', undefined, includeHistory)}
+    ORDER BY created_at DESC, id DESC LIMIT ?`;
+}
 
 /**
  * Read the newest current lesson on the open project connection. Leave incident
@@ -74,7 +79,7 @@ const CURRENT_LESSONS = `FROM main.brain_observations
  * ```
  */
 export function readProjectLessonPreview(db: DatabaseSync) {
-  const row = db.prepare(`SELECT id, title ${CURRENT_LESSONS}`).get(1);
+  const row = db.prepare(`SELECT id, title ${lessonRows()}`).get(1);
   if (!row) return undefined;
   return preview(row);
 }
@@ -170,12 +175,18 @@ export function readTaskMemoryPreview(
   return matches.length ? { taskId, matches } : undefined;
 }
 
-/** Read current lessons from one store, newest first. */
-function readLessons(db: DatabaseSync, scope: 'project' | 'global', limit: number): LessonEntry[] {
+/** Read lessons from one store, newest first. */
+function readLessons(
+  db: DatabaseSync,
+  scope: 'project' | 'global',
+  limit: number,
+  includeHistory = false,
+): LessonEntry[] {
   return db
-    .prepare(`SELECT id, title, narrative, created_at ${CURRENT_LESSONS}`)
+    .prepare(`SELECT id, title, narrative, created_at, invalid_at ${lessonRows(includeHistory)}`)
     .all(limit)
     .map((row) => ({
+      ...(row.invalid_at !== null ? { historical: true as const } : {}),
       id: String(row.id),
       rule: String(row.title ?? ''),
       why: String(row.narrative ?? ''),
@@ -290,7 +301,7 @@ export async function retireLesson(
 
 /**
  * List current lessons, newest first, from the project brain, the global
- * (main) brain, or both.
+ * (main) brain, or both. Explicit history also returns invalidated rules.
  *
  * With scope `all` each store is read on its own: a store that fails is
  * reported to `onStoreError` and the other store's lessons are still listed.
@@ -312,6 +323,7 @@ export async function listLessons(
   projectRoot: string,
   options: {
     scope?: LessonScope;
+    includeHistory?: boolean;
     limit?: number;
     perStore?: boolean;
     onStoreError?: (scope: 'project' | 'global', error: Error) => void;
@@ -323,11 +335,15 @@ export async function listLessons(
   if (scope !== 'global') {
     readers.push([
       'project',
-      async () => readLessons(await projectBrain(projectRoot), 'project', limit),
+      async () =>
+        readLessons(await projectBrain(projectRoot), 'project', limit, options.includeHistory),
     ]);
   }
   if (scope !== 'project') {
-    readers.push(['global', async () => readLessons(await globalBrain(), 'global', limit)]);
+    readers.push([
+      'global',
+      async () => readLessons(await globalBrain(), 'global', limit, options.includeHistory),
+    ]);
   }
   const lessons: LessonEntry[] = [];
   const errors: Array<['project' | 'global', Error]> = [];

@@ -69,6 +69,11 @@ describe('listLessons (T13949)', () => {
 
     expect(lessons.map((l) => l.id)).toEqual(['O-new', 'O-old']);
     expect(lessons[0]).toMatchObject({ rule: 'New rule', why: 'why O-new', scope: 'project' });
+    const history = await listLessons(root, { scope: 'project', includeHistory: true });
+    expect(history).toEqual([
+      expect.objectContaining({ id: 'O-gone', historical: true }),
+      ...lessons,
+    ]);
   });
 
   it('keeps project lessons when 50 newer global lessons fill the pool, with perStore (T15050)', async () => {

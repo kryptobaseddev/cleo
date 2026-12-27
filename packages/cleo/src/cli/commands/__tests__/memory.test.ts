@@ -307,6 +307,68 @@ describe('explicit memory-use front door (T15117)', () => {
     expect(adapter.data).toEqual(expanded.data);
   });
 
+  it.each([
+    'project',
+    'global',
+  ])('recovers %s lesson history only on request (T15953)', async (scope) => {
+    const query = 'queuecanary';
+    const save = await runMemory([
+      'observe',
+      'Original hold',
+      '--type',
+      'lesson',
+      '--scope',
+      scope,
+      '--title',
+      'Check queuecanary first',
+    ]);
+    const original = JSON.parse(save).data.id;
+    const replace = await runMemory([
+      'lesson-replace',
+      original,
+      'Corrected hold',
+      '--title',
+      'Check all queuecanary heads',
+      '--scope',
+      scope,
+    ]);
+    const replacement = JSON.parse(replace).data.id;
+    const args = ['find', query, '--type', 'lesson', '--compact'];
+    expect(JSON.parse(await runMemory(args)).data.results).toMatchObject([{ id: replacement }]);
+    const partial = [
+      'find',
+      'queuecanary heads missing',
+      '--type',
+      'lesson',
+      '--history',
+      '--include-partial',
+    ];
+    expect(JSON.parse(await runMemory(partial)).data.results).toMatchObject([
+      { id: replacement, partial: true },
+    ]);
+    await runMemory(['lesson-retire', replacement, '--reason', 'Released', '--scope', scope]);
+    expect(JSON.parse(await runMemory(args)).data.results).toEqual([]);
+    expect(JSON.parse(await runMemory(partial)).data.results).toEqual([]);
+    const history = JSON.parse(await runMemory([...args, '--history'])).data;
+    expect(history.results).toHaveLength(2);
+    for (const id of [original, replacement]) {
+      expect(history.results).toContainEqual(
+        expect.objectContaining({
+          id,
+          historical: true,
+          ...(scope === 'global' ? { scope } : {}),
+        }),
+      );
+    }
+    const adapter = await new MemoryHandler().query('find', {
+      query,
+      lessons: true,
+      includeHistory: true,
+      compact: true,
+    });
+    expect(adapter.data).toEqual(history);
+  });
+
   it('answers default questions from the project when the main brain is unreadable (T15659)', async () => {
     await (await getBrainAccessor(project)).addObservation({
       id: 'O-ledger',

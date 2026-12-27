@@ -892,7 +892,8 @@ export function rankAndCapFindHits(
  */
 function compactFindHits(hits: BrainCompactHit[]): BrainCompactHit[] {
   return hits.map(
-    ({ id, type, title, date, _next, scope, partial, observationType, verified }) => ({
+    ({ id, type, title, date, _next, scope, partial, observationType, verified, historical }) => ({
+      ...(historical ? { historical } : {}),
       ...(observationType ? { observationType, verified } : {}),
       ...(scope === 'global' ? { scope } : {}),
       ...(partial ? { partial } : {}),
@@ -932,6 +933,7 @@ function lessonTerms(query: string): string[] {
  * @param limit - The most to return.
  * @param unavailable - Per-request record of failed memory stores.
  * @param scores - Per-request ranking evidence for eligible partial hits.
+ * @param includeHistory - Include literal matches from retired or replaced lessons.
  * @returns Literal hits first, then qualified suggestions, newest first on ties.
  * @task T14321
  */
@@ -942,6 +944,7 @@ async function lessonHits(
   limit: number,
   unavailable: Set<MemoryScope>,
   scores: Map<BrainCompactHit, number>,
+  includeHistory = false,
 ): Promise<BrainCompactHit[]> {
   const words = query.toLowerCase().split(/\s+/).filter(Boolean);
   const named = only || words.some((w) => LESSON_WORD.test(w));
@@ -951,6 +954,7 @@ async function lessonHits(
   if (!named && candidates.length < 2) return [];
   const lessons = await listLessons(root, {
     scope: 'all',
+    includeHistory,
     limit: MEMORY_FIND_ALL_LIMIT,
     onStoreError: (scope) => unavailable.add(scope),
   }).catch(() => {
@@ -965,7 +969,8 @@ async function lessonHits(
     const literal = named && terms.every((t) => text.includes(t));
     let support = 0;
     if (!literal) {
-      if (candidates.length < 2) continue;
+      // Historical evidence must never become a suggested rule.
+      if (l.historical || candidates.length < 2) continue;
       // A term in the rule needs corroboration in the incident or a second
       // rule term. Never suggest a lesson based on an incidental body hit.
       const rule = wordSet(l.rule);
@@ -977,6 +982,7 @@ async function lessonHits(
     }
     const hit: BrainCompactHit = {
       id: l.id,
+      ...(l.historical ? { historical: l.historical } : {}),
       type: 'observation' as const,
       title: l.rule.slice(0, 80),
       date: l.createdAt,
@@ -1077,6 +1083,7 @@ export async function memoryFind(
         params.limit ?? 10,
         unavailable,
         lessonScores,
+        params.includeHistory === true,
       );
       requirePartialCoverage();
       const result: SearchBrainCompactResult = {
