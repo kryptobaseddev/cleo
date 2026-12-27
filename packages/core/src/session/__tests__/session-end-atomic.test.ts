@@ -1105,6 +1105,69 @@ describe('session end mailbox (T15648)', () => {
     });
   });
 
+  describe('AgentMBX installed but unable to list identities (T15876)', () => {
+    const unable = (stderr: string, exitCode: number | null = 3): MbxRunner => {
+      return async (args) =>
+        args[0] === 'status'
+          ? {
+              missing: false,
+              exitCode: 0,
+              stdout: '{"identity":{"name":null,"state":"unbound"}}',
+              stderr: '',
+            }
+          : { missing: false, exitCode, stdout: '', stderr };
+    };
+    const NEVER_SET_UP =
+      'agentmbx: mailbox is not initialized; run agentmbx setup (see: agentmbx identity --help)';
+
+    it('ends a named agent whose HOME never had a mailbox', async () => {
+      fault.mbx = unable(NEVER_SET_UP);
+      expect(await sessionEnd(root, NOTE)).toMatchObject({
+        success: true,
+        data: { ended: true, mailbox: { state: 'unchecked', reason: expect.any(String) } },
+      });
+      expect(await status()).toBe('ended');
+    });
+
+    it.each<[why: string, stderr: string, exitCode: number | null]>([
+      ['a call killed at its time limit', '', null],
+      ['another failure with the same exit code', 'agentmbx: mailbox is locked', 3],
+      ['the same words with another exit code', NEVER_SET_UP, 1],
+    ])('keeps the session open after %s, and a rerun ends it', async (_why, stderr, exitCode) => {
+      fault.mbx = unable(stderr, exitCode);
+      expect(await sessionEnd(root, NOTE)).toMatchObject(refused);
+      expect(await status()).toBe('active');
+      fault.mbx = unable(NEVER_SET_UP);
+      expect(await sessionEnd(root)).toMatchObject({ success: true, data: { ended: true } });
+    });
+
+    it('refuses when a lead record says this session held a mailbox', async () => {
+      writeLeadRecord(root, {
+        epicId: 'T900',
+        processes: [],
+        mode: 'interactive',
+        cleoSessionId: SID,
+        providerSessionId: HARNESS,
+        providerCli: 'claude',
+        mailbox: MAILBOX,
+        mailboxProof: { generation: PROOF.generation, seatEpoch: PROOF.seat_epoch },
+        tempDir: null,
+        startedAt: '2026-12-24T00:00:00.000Z',
+      });
+      fault.mbx = unable(NEVER_SET_UP);
+      expect(await sessionEnd(root, NOTE)).toMatchObject(refused);
+      expect(await status()).toBe('active');
+    });
+
+    it('refuses while an earlier release is unproven', async () => {
+      agentmbx({ answer: PENDING_RELEASE, frees: false });
+      expect(await sessionEnd(root, NOTE)).toMatchObject(refused);
+      fault.mbx = unable(NEVER_SET_UP);
+      expect(await sessionEnd(root)).toMatchObject(refused);
+      expect(await status()).toBe('active');
+    });
+  });
+
   it("releases the mailbox of the session's lead record", async () => {
     exec('DELETE FROM session_terminal_bindings');
     writeLeadRecord(root, {
