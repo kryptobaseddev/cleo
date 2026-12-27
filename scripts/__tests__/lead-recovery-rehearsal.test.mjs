@@ -500,6 +500,10 @@ it('names each miss, an unnoticed control and a scenario that could not finish',
     'GREEN crash-drift: 1 checks. Recovery read 120 tokens in 9 ms: first load 20, ' +
       'resume section 60, later resume 30. The full view, not counted, is 200',
   ]);
+  const churn = { reads: 38, failures: [] };
+  expect(describeResults([{ mode: 'crash-drift', checks: { taskStop: true }, churn }])).toEqual([
+    'GREEN crash-drift: 1 checks. 38 later board reads',
+  ]);
   const gaps = { sectionLinkedPrState: 'T15934' };
   expect(describeResults([{ mode: 'dense', checks: { stop: true }, gaps }])).toEqual([
     'GREEN dense: 1 checks. Known gap, does not fail the gate: sectionLinkedPrState (T15934)',

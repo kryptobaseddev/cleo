@@ -3102,9 +3102,10 @@ async function landedLane(root) {
         const reads = await followHolds(reader, view);
         const found = scoreLanded(view, reads, word, Object.values(holds));
         checks[word + 'Holds' + surface] = found.Holds;
-        // The fresh lead reads all four, so one of them may say these two.
+        // The fresh lead reads all four, so one of them may say this.
         checks[word + 'Named'] ||= found.Named;
-        checks[word + 'Way'] ||= found.Way;
+        // A returning lead starts with these two.
+        if (surface === 'Board' || surface === 'Resume') checks[word + 'Way' + surface] = found.Way;
         if (!keepsHold(view, reads, key.blocker)) gaps[word + 'Blocker' + surface] = 'T15677';
       }
     }
@@ -3127,7 +3128,7 @@ export function scoreLanded(view, reads, word, holds) {
   };
 }
 
-/** A STOP on a child of a root still stands after the child is closed or moved away (T15688). */
+/** A STOP on a child of a root still stands after it is cancelled, completed or moved (T15688). */
 async function movedLane(root) {
   return inLane(root, 'moved', async ({ id, owned, agent }) => {
     const lead = agent('writer', fixtureLeadSession);
@@ -3137,7 +3138,7 @@ async function movedLane(root) {
     const children = {};
     // A task with criteria of its own takes no child before they move to one.
     await invoke(lead, ['decompose', parent], key.writer);
-    for (const name of ['open', 'closed', 'moved']) {
+    for (const name of ['open', 'closed', 'done', 'moved']) {
       const part = {
         title: `The ${name} part ${randomUUID()}`,
         type: 'subtask',
@@ -3153,6 +3154,10 @@ async function movedLane(root) {
     }
     const reason = ['--reason', 'Not needed any more'];
     await invoke(lead, ['cancel', children.closed, ...reason], key.writer);
+    // Completing it by command needs a review, which this store has no PR for.
+    await runChild(lead, [script, '--fixture-done', children.done]);
+    const { data } = await invoke(lead, ['show', children.done], key.writer);
+    if (data.task.status !== 'done') throw Error('The part was not completed');
     await invoke(lead, ['reparent', children.moved, '--to', key.spare], key.writer);
     await crash(lead[HOST].host);
     const { look, checks, misses } = holdReader(agent, holds);
@@ -3546,10 +3551,11 @@ export const answerKey = {
     ...['merged', 'closed'].flatMap((end) => [
       ...['Briefing', 'Board', 'Resume', 'ResumeBoard'].map((surface) => end + 'Holds' + surface),
       end + 'Named',
-      end + 'Way',
+      end + 'WayBoard',
+      end + 'WayResume',
     ]),
   ],
-  moved: ['open', 'closed', 'moved'].flatMap((hold) =>
+  moved: ['open', 'closed', 'done', 'moved'].flatMap((hold) =>
     ['Briefing', 'Board', 'Resume'].map((surface) => hold + surface),
   ),
 };
@@ -3627,7 +3633,7 @@ const openFixes = [
   [/^takeover:/, 'T15922, PR #3692'],
   [/^(taken-|cleared:)/, 'T15876, PR #3628'],
   [/^moved:/, 'T15688, PR #3670'],
-  [/^landed:(merged|closed)Way$/, 'an owner, found by T15656'],
+  [/^landed:(merged|closed)Way/, 'T15942, PR #3672'],
   // Nothing says that a handoff of 2026.12.19 had no PR head checked.
   [/^upgraded:(free|mixed|open|one)DigestNotCurrent/, 'T15980, PR #3689'],
   // A `ps` slower than a second hides the second copy.
@@ -3664,11 +3670,12 @@ export function describeResults(results) {
     const gaps = Object.entries(row.gaps ?? {}).map(([name, task]) => `${name} (${task})`);
     const boards =
       row.closing > 1 ? `. Closing the crashed sessions took ${row.closing} boards` : '';
+    const churn = row.churn ? `. ${row.churn.reads} later board reads` : '';
     const waited = row.deferred ? `. Spawn deferred ${row.deferred} times, then retried` : '';
     const known = gaps.length ? `. Known gap, does not fail the gate: ${gaps.join(', ')}` : '';
     return missing.length
-      ? `RED   ${row.mode}: ${missing.join(', ')}${known}${waited}${boards}${cost}`
-      : `GREEN ${row.mode}: ${Object.keys(row.checks).length} checks${known}${waited}${boards}${cost}`;
+      ? `RED   ${row.mode}: ${missing.join(', ')}${known}${churn}${waited}${boards}${cost}`
+      : `GREEN ${row.mode}: ${Object.keys(row.checks).length} checks${known}${churn}${waited}${boards}${cost}`;
   });
 }
 
@@ -3731,6 +3738,17 @@ if (isMain(import.meta.url)) {
     getNativeTasksDb(project)
       .prepare('DELETE FROM session_terminal_bindings WHERE session_id = ? AND binding_key LIKE ?')
       .run(path, `%:${rest[0]}@%`);
+  } else if (arg === '--fixture-done') {
+    const project = realpathSync(process.env.CLEO_ROOT);
+    if (!/^cleo-lead-drill-[a-zA-Z0-9]{6}$/.test(basename(dirname(dirname(project)))))
+      throw Error('Invalid rehearsal sandbox');
+    const { getDb, getNativeTasksDb } = await import('../packages/core/dist/store/sqlite.js');
+    await getDb(project);
+    getNativeTasksDb(project)
+      .prepare(
+        "UPDATE tasks_tasks SET status = 'done', pipeline_stage = 'contribution', completed_at = ? WHERE id = ?",
+      )
+      .run(new Date().toISOString(), path);
   } else if (arg === '--fixture-upgrade') {
     await upgradeStore(path, ...rest);
   } else if (arg === '--fixture-age') {
