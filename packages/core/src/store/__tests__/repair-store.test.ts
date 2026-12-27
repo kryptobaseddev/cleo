@@ -21,7 +21,9 @@ import { WarningCollector, withWarningCollector } from '@cleocode/lafs';
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import { drainWarnings } from '../../output.js';
 import { snapshotAfterSessionEnd } from '../../sessions/session-end-snapshot.js';
+import { probeDb } from '../../system/project-health.js';
 import { recoverProjectStore } from '../backup-recover.js';
+import { auditAgentRegistryKeys } from '../credential-transfer.js';
 import {
   _resetDualScopeDbCache,
   assertGlobalStoreNotStopped,
@@ -30,7 +32,12 @@ import {
   resolveDualScopeDbPath,
 } from '../dual-scope-db.js';
 import { acquireLock } from '../lock.js';
-import { assertDoctorStoreIntegrity, storeEmptied } from '../open-cleo-db.js';
+import {
+  assertDoctorStoreIntegrity,
+  openCleoDbImmutable,
+  openCleoDbSnapshot,
+  storeEmptied,
+} from '../open-cleo-db.js';
 import { advanceStoreGeneration, readStoreGeneration } from '../recover-malformed-db.js';
 import {
   acknowledgeStoreLossFromDoctor,
@@ -41,7 +48,7 @@ import {
 import { assertRepairQuiescent, repairFileHash } from '../repair-store-files.js';
 import { readStoreDamageNotice } from '../restore-marker.js';
 import { getNativeTasksDb, resetDbState } from '../sqlite.js';
-import { loadSqliteVecExtension } from '../sqlite-native.js';
+import { loadSqliteVecExtension, openNativeDatabase } from '../sqlite-native.js';
 import { OWNER_STORE_REWRITE_AUDIT_FILE } from '../worktree-isolation-guard.js';
 import { createTestDb, type TestDbEnv } from './test-db-helper.js';
 
@@ -368,6 +375,7 @@ it.each([
     ...(failure === 'spawn failure' ? { error: new Error('injected lsof spawn failure') } : {}),
   };
   const probe = vi.spyOn(await import('node:child_process'), 'spawnSync').mockReturnValue(result);
+  probe.mockClear(); // the file-wide mock keeps earlier tests' calls
   const started = Date.now();
   let now = started;
   const clock = vi.spyOn(Date, 'now').mockImplementation(() => now);
@@ -2093,6 +2101,31 @@ describe('opening a badly damaged store (T15933)', () => {
       )
       .run('id-emptied', 'hash-emptied', root, 'emptied');
     expect(storeEmptied(emptied)).toBe(true);
+  });
+
+  it.each([
+    ['a snapshot', (file: string) => openCleoDbSnapshot(file).close()],
+    ['an immutable read', (file: string) => openCleoDbImmutable(file).close()],
+    ['the native opener', (file: string) => openNativeDatabase(file).close()],
+    [
+      'the credential audit of cleo upgrade',
+      (file: string) => auditAgentRegistryKeys(file, { dryRun: true }),
+    ],
+    [
+      'the probe of cleo doctor --all-projects',
+      async (file: string) => {
+        const probe = await probeDb(file);
+        expect(probe).toMatchObject({ sqliteOpenable: false, integrityOk: false });
+        throw new Error(probe.error);
+      },
+    ],
+  ] as const)('%s refuses an emptied store and leaves its WAL alone', async (_name, open) => {
+    const file = join(env.tempDir, 'emptied.db');
+    writeFileSync(file, '');
+    writeFileSync(`${file}-wal`, 'committed rows no other file holds');
+    await expect((async () => open(file))()).rejects.toThrow(/E_DB_CORRUPT.*WAL still holds/);
+    expect(readFileSync(`${file}-wal`, 'utf8')).toBe('committed rows no other file holds');
+    expect(statSync(file).size).toBe(0);
   });
 
   it('keeps the WAL of an emptied store, and never replays it over the repaired one', async () => {

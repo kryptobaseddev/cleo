@@ -16,4 +16,5 @@ every command waited 30 to 90 seconds.
 - An ordinary open waits about 2 seconds for a CLEO holder to exit instead of 15, and one finding
   answers every open in the same command.
 - A zero-byte store with a leftover WAL now counts as damaged. SQLite deleted that WAL, and the
-  commits in it, on the next open, even while another process was still writing to it.
+  commits in it, on the next open, even while another process was still writing to it. This also
+  covers `cleo upgrade --dry-run` and `cleo doctor --all-projects`.

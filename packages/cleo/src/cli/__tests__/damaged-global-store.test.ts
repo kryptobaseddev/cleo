@@ -187,9 +187,15 @@ describe.skipIf(!existsSync(CLI_DIST))('a damaged store', () => {
       const fix = expect.stringMatching(
         new RegExp(`^Close pid ${holder.pid} .*Then run: cleo doctor repair-store$`, 's'),
       );
-      for (const command of ['maintain', 'doctor', 'session start', 'nexus projects list']) {
+      for (const [command, exit] of [
+        ['maintain', 3],
+        ['doctor', 3],
+        ['doctor --all-projects', 75],
+        ['session start', 3],
+        ['nexus projects list', 3],
+      ] as const) {
         const { status, envelope } = cli(command);
-        expect(status, command).toBe(3);
+        expect(status, command).toBe(exit);
         expect(envelope, command).toMatchObject({
           success: false,
           error: { codeName: 'E_DB_CORRUPT', fix },
