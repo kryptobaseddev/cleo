@@ -114,6 +114,22 @@ describe('doctor repair-store', () => {
     await invoke(false, false, true);
     expect(mocks.repair).toHaveBeenCalledWith(expect.objectContaining({ confirmOwnerStore: true }));
   });
+  it.each([
+    false,
+    true,
+  ])('refuses loss acknowledgement during dry-run (global=%s)', async (global) => {
+    await invoke(global, true, false, true);
+    expect(mocks.error).toHaveBeenCalledWith(
+      expect.stringMatching(/--dry-run.*--acknowledge-loss/),
+      6,
+      expect.objectContaining({ name: 'E_VALIDATION', fix: expect.stringContaining('--dry-run') }),
+      expect.anything(),
+    );
+    expect(process.exitCode).toBe(6);
+    expect(mocks.acknowledge).not.toHaveBeenCalled();
+    expect(mocks.repair).not.toHaveBeenCalled();
+    expect(mocks.output).not.toHaveBeenCalled();
+  });
   it('acknowledges a reported loss without repairing anything', async () => {
     mocks.acknowledge.mockResolvedValue([]);
     await invoke(false, false, false, true);

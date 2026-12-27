@@ -38,7 +38,7 @@ import {
   repairStoresFromDoctor,
 } from '../repair-store.js';
 import { assertRepairQuiescent, repairFileHash } from '../repair-store-files.js';
-import { readStoreDamageNotice } from '../restore-marker.js';
+import { readStoreDamageNotice, writeStoreDamageNotice } from '../restore-marker.js';
 import { getNativeTasksDb, resetDbState } from '../sqlite.js';
 import { loadSqliteVecExtension } from '../sqlite-native.js';
 import { OWNER_STORE_REWRITE_AUDIT_FILE } from '../worktree-isolation-guard.js';
@@ -1903,6 +1903,40 @@ describe('opening a badly damaged store (T15933)', () => {
     repairStoresFromDoctor({ projectRoot: env.tempDir, cwd: env.tempDir, scope: 'global' });
 
   it.each([
+    'project',
+    'global',
+  ] as const)('acknowledges loss for only the %s store', async (scope) => {
+    const global = resolveDualScopeDbPath('global');
+    const selected = scope === 'project' ? live : global;
+    const other = scope === 'project' ? global : live;
+    for (const target of [live, global]) {
+      const quarantineDir = join(env.tempDir, target === live ? 'project-loss' : 'global-loss');
+      mkdirSync(quarantineDir);
+      writeStoreDamageNotice({
+        target,
+        quarantineDir,
+        state: 'possible-loss',
+        message: 'missing row',
+      });
+    }
+    const untouched = readStoreDamageNotice(other);
+    expect(untouched?.state).toBe('possible-loss');
+    if (scope === 'project') {
+      drainWarnings();
+      await openDualScopeDbAtPath('project', live);
+      const warning = drainWarnings().find((w) => w.code === 'W_DB_POSSIBLE_LOSS');
+      expect(warning?.message).toContain('cleo doctor repair-store --acknowledge-loss');
+    }
+    const opts = { projectRoot: env.tempDir, scope };
+    expect(await acknowledgeStoreLossFromDoctor(opts)).toEqual([
+      expect.objectContaining({ target: selected, acknowledgedBy: expect.any(String) }),
+    ]);
+    expect(await acknowledgeStoreLossFromDoctor(opts)).toEqual([]);
+    expect(readStoreDamageNotice(selected)).toBeUndefined();
+    expect(readStoreDamageNotice(other)).toEqual(untouched);
+  });
+
+  it.each([
     'destroyed',
     'halved',
     'emptied',
@@ -1966,12 +2000,9 @@ describe('opening a badly damaged store (T15933)', () => {
     expect(repairFileHash(store)).toBe(repaired);
     expect(quarantined(store)).toEqual(attempts);
     await openDualScopeDbAtPath('global', store);
-    expect(drainWarnings()).toContainEqual(
-      expect.objectContaining({
-        code: 'W_DB_POSSIBLE_LOSS',
-        message: expect.stringContaining(backup),
-      }),
-    );
+    const warning = drainWarnings().find((w) => w.code === 'W_DB_POSSIBLE_LOSS');
+    expect(warning?.message).toContain(backup);
+    expect(warning?.message).toContain('cleo doctor repair-store --global --acknowledge-loss');
     const [acknowledged] = await acknowledgeStoreLossFromDoctor({
       projectRoot: env.tempDir,
       scope: 'global',

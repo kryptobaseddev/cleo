@@ -1,7 +1,8 @@
 /** Thin entrypoint for copy-only project/global store recovery. */
+import { ExitCode } from '@cleocode/contracts/exit-codes.js';
 import { getProjectRoot, isMissingProjectError } from '@cleocode/core/project-scope';
 import { defineCommand } from '../lib/define-cli-command.js';
-import { cliOutput } from '../renderers/index.js';
+import { cliError, cliOutput } from '../renderers/index.js';
 
 /** Recover readable rows onto a validated snapshot and atomically publish the result. */
 export const doctorRepairStoreCommand = defineCommand({
@@ -12,7 +13,7 @@ export const doctorRepairStoreCommand = defineCommand({
   args: {
     global: {
       type: 'boolean',
-      description: 'Repair the global store instead of this project',
+      description: 'Select the global store for repair or loss acknowledgement',
       default: false,
     },
     'dry-run': {
@@ -23,7 +24,7 @@ export const doctorRepairStoreCommand = defineCommand({
     'acknowledge-loss': {
       type: 'boolean',
       description:
-        'Acknowledge the possible loss an earlier repair reported (records who and when, repairs nothing)',
+        'Record who checked the selected store for possible loss and when. Incompatible with --dry-run.',
       default: false,
     },
     'confirm-owner-store': {
@@ -33,6 +34,19 @@ export const doctorRepairStoreCommand = defineCommand({
     },
   },
   async run({ args }): Promise<void> {
+    if (args['dry-run'] && args['acknowledge-loss']) {
+      cliError(
+        '--dry-run cannot be combined with --acknowledge-loss.',
+        ExitCode.VALIDATION_ERROR,
+        {
+          name: 'E_VALIDATION',
+          fix: 'Use --dry-run alone to preview a repair. Acknowledge loss separately after checking the affected store.',
+        },
+        { command: 'doctor repair-store' },
+      );
+      process.exitCode = ExitCode.VALIDATION_ERROR;
+      return;
+    }
     let projectRoot = process.cwd();
     if (!args.global) {
       try {
