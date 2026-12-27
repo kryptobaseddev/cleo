@@ -876,6 +876,7 @@ export function processStopDispatchDeps(
               );
               return takeLeadActionReminder(dir, env, native);
             }
+            return undefined;
           },
         }
       : {}),

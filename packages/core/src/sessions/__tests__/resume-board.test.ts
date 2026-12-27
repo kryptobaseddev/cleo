@@ -4158,6 +4158,12 @@ describe('project anchors beyond recent sessions', () => {
             expect(view?.transferAuthorized).toBe(false);
             expect(Buffer.byteLength(JSON.stringify(view))).toBeLessThanOrEqual(8192);
             if (movement !== 'none') expect(view?.status).toBe('unconfirmed');
+            // The holds leave no room for the whole command, so the view names its read (T15942).
+            expect(view?.newCheckpoint).toBe(
+              movement === 'merged'
+                ? 'PR #430 was merged. New checkpoint: cleo session board --lead --prs --no-mbx'
+                : undefined,
+            );
           } finally {
             gh.mockRestore();
           }

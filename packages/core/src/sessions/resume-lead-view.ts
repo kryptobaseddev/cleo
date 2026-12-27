@@ -357,6 +357,7 @@ function build(
     }),
     ...(source.crashedSessions && { crashedSessions: source.crashedSessions }),
     ...(kept.action && { savedNextAction: kept.action }),
+    ...(source.newCheckpoint && { newCheckpoint: source.newCheckpoint }),
     ...(source.pendingQuestions && { pendingQuestions: source.pendingQuestions }),
     ...(source.historicalContext && {
       historicalContext: {
@@ -537,6 +538,10 @@ export function fitLeadView(source: LeadViewSource): ResumeLeadView {
     }
   }
 
+  // The command for a new checkpoint never costs a hold its text. It returns below.
+  const { newCheckpoint } = source;
+  source = { ...source, newCheckpoint: undefined };
+
   // Settle the action first, then add what fits: holds, blockers, other directives.
   const bare: Kept = {
     ...whole,
@@ -655,6 +660,13 @@ export function fitLeadView(source: LeadViewSource): ResumeLeadView {
       }
     }
   }
+  const said = newCheckpoint
+    ? [newCheckpoint, `${newCheckpoint.split('. ', 1)[0]}. New checkpoint: ${source.more.lead}`]
+    : [];
+  const named = said
+    .map((line) => ({ ...source, newCheckpoint: line }))
+    .find((item) => size(build(item, kept)) + 48 <= limit);
+  if (named) source = named;
   addHolds(true);
   return withJobs(kept, limit);
 }

@@ -1035,7 +1035,7 @@ export interface ResumeLeadView extends DuplicateSessionReport {
   /**
    * First when another session holds the seat or the lead mailbox is unbound.
    * The view is read-only: every command in it is a read, except those under
-   * `crashedSessions` and `unknownHolders`. Reclaim guidance does not authorize transfer.
+   * `crashedSessions` and `unknownHolders`, and `newCheckpoint`, which is the lead's. Reclaim guidance does not authorize transfer.
    */
   notice?: string;
   /** Crashed sessions whose unfinished tasks wait to be adopted, whoever leads (T15912). */
@@ -1044,6 +1044,8 @@ export interface ResumeLeadView extends DuplicateSessionReport {
   unknownHolders?: ResumeUnknownHolders;
   /** The saved instruction, absent when the text conflicts with the checkpoint target. */
   savedNextAction?: string;
+  /** The saved PR merged or closed: which, and the command its lead saves a new checkpoint with. */
+  newCheckpoint?: string;
   /** Open decisions across sessions. A failed read has a null count. */
   pendingQuestions?: { count: number | null; read: string };
   /** Context only. The pinned read returns the original, unsplit checkpoint. */
@@ -1396,6 +1398,8 @@ export interface ResumeProjectAnchors {
       handoffState?: 'current' | 'drifted' | 'held';
       /** Which saved source changed, when that is known (T15916). */
       driftCause?: string;
+      /** The saved PR merged or closed: which, and the command its lead saves a new checkpoint with. */
+      newCheckpoint?: string;
       /** Later holds, newest first. Only a new handoff or an explicit retirement clears them. */
       holds?: ResumeLeadHolds;
       /** Newest of the plain notes after the saved handoff in text. They can add holds. */

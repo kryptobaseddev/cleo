@@ -1202,6 +1202,75 @@ export async function readResumeLead(
   );
 }
 
+/** Room for the holds in {@link newCheckpoint}. The view beside a longer set shows each one. */
+const CARRIED_HOLDS_BYTES = 600;
+
+/**
+ * Once the saved PR merged or closed: what happened to it, and the command that saves a new
+ * checkpoint (T15942). It carries every hold that checkpoint would otherwise retire.
+ */
+async function newCheckpoint(
+  projectRoot: string,
+  saved: ResumeLeadCheckpoint | undefined,
+  roots: readonly string[],
+  live?: Pick<LeadHeads, 'states'> & { nodes?: LeadHeads['nodes'] },
+): Promise<string | undefined> {
+  if (!saved || 'kind' in saved || live?.states[saved.prNumber] === 'verified-open') return;
+  const { prNumber, sourceTaskIds } = saved;
+  const [lead, queue] = sourceTaskIds;
+  const { latestPrLinks } = await import('../tasks/pr-link.js');
+  const links = await latestPrLinks(projectRoot, [...new Set([queue, ...roots])]);
+  const states = links.flatMap((row) => (row.prNumber === prNumber ? [row.state] : []));
+  const known = live?.states[prNumber];
+  const end =
+    known === 'merged' || known === 'closed'
+      ? known
+      : states.includes('MERGED')
+        ? 'merged'
+        : states.includes('CLOSED')
+          ? 'closed'
+          : undefined;
+  if (!end) return;
+  const { nodes } = live ?? {};
+  const linked = links.filter(
+    (row) =>
+      row.prNumber !== prNumber &&
+      row.state === 'OPEN' &&
+      (nodes
+        ? nodes.some((pr) => pr.number === row.prNumber && pr.headRefOid === row.headSha)
+        : !['merged', 'closed'].includes(live?.states[row.prNumber] ?? '')),
+  );
+  const either = (all: readonly number[]) => {
+    const numbers = [...new Set(all)];
+    return numbers.length === 1 ? `${numbers[0]}` : `"<${numbers.slice(0, 8).join('|')}>"`;
+  };
+  const unlinked = linked.length ? [] : (nodes ?? []).map((pr) => pr.number);
+  const open = either([...linked.map((row) => row.prNumber), ...unlinked]);
+  const target =
+    linked.length || unlinked.length
+      ? `--checkpoint-pr ${open}`
+      : '--checkpoint-task "<open unclaimed task>"';
+  const link = unlinked.length ? `cleo review link ${open} --task ${queue} && ` : '';
+  const { shellQuoteAlways } = await import('../lib/shell-quote.js');
+  const { declaredQueueHeads } = await import('./resume-lead.js');
+  const notes = storedNotes(nativeDb(projectRoot), [...new Set([lead, queue, ...roots])]);
+  // A saved queue that still lists the PR refuses every new checkpoint.
+  const listed = [...notes].find(
+    ([id, all]) =>
+      id !== lead && declaredQueueHeads(`${all.at(-1)}`).some(([number]) => number === prNumber),
+  );
+  const first = listed ? ` First take it out of openPRs on ${listed[0]}.` : '';
+  // Only a complete listing shows that no PR is open.
+  const unsure = nodes || linked.length ? '' : ' if no other PR is open';
+  const { holds } = await rootHolds(new Map([[lead, notes.get(lead) ?? []]]));
+  const carried = [...new Set(holds.map((hold) => hold.text))]
+    .map((text) => ` --blocker ${shellQuoteAlways(text)}`)
+    .join('');
+  const blockers =
+    Buffer.byteLength(carried) > CARRIED_HOLDS_BYTES ? ' --blocker "<each hold>"' : carried;
+  return `PR #${prNumber} was ${end}.${first} Its lead saves a new checkpoint${unsure}: ${link}cleo update ${lead} ${target} --note "<next action>"${blockers}`;
+}
+
 /** Optional metadata spends only the bytes left by the settled projection.
  * Candidates extend that same selection, never a second source read or a
  * smaller fitting budget. Keep the original evidence if none fit.
@@ -2250,6 +2319,7 @@ async function leadInputs(
     projectId,
     a,
     continuation,
+    newCheckpoint: await newCheckpoint(projectRoot, saved || undefined, rootIds, live ?? undefined),
     pages,
     questions,
     target,
@@ -2398,6 +2468,7 @@ async function projectLeadSnapshot(
       historicalBlockers: input.historicalBlockers,
     }),
     ...input.copies,
+    ...(input.newCheckpoint && { newCheckpoint: input.newCheckpoint }),
     // Put the authority boundary and checked handoff before historical
     // notes. The final mailbox observation describes a holder, not the reader.
     leadTransfer: {
@@ -2883,7 +2954,9 @@ async function projectLeadSnapshot(
             ? 'PR head moved.'
             : 'PR head not open.',
         {
-          fix: 'Refresh PR and lead notes.',
+          fix: input.newCheckpoint
+            ? 'Review every hold, then use newCheckpoint.'
+            : 'Refresh PR and lead notes.',
         },
       );
       const refused = incomplete();
@@ -3542,6 +3615,7 @@ async function leadResumeView(
               ? undefined
               : saved.savedNextAction,
         }),
+    ...(board.newCheckpoint && { newCheckpoint: board.newCheckpoint }),
     ...(board.pendingQuestions && { pendingQuestions: board.pendingQuestions }),
     ...(context && !ambiguous?.read && { historicalContext: { text: context, read: handoffRead } }),
     ...('nextQueue' in saved && { nextQueue: saved.nextQueue }),
@@ -4154,6 +4228,25 @@ type CheckpointRead = Pick<
   'nodes' | 'states' | 'mergesToMainSince' | 'checksTimedOut'
 >;
 
+/** The compact previews say it too. Their PR rows are never a complete listing. */
+async function addNewCheckpoint(
+  projectRoot: string,
+  { projectAnchors }: ResumeSummary,
+  saved: ResumeLeadCheckpoint | undefined,
+  live: CheckpointRead | null | undefined,
+) {
+  const preview = projectAnchors.continuation?.latestNote;
+  if (!preview) return;
+  const roots = projectAnchors.roots.flatMap(({ task }) => (task ? [task.id] : []));
+  const line = await newCheckpoint(
+    projectRoot,
+    saved,
+    roots,
+    live ? { states: live.states } : undefined,
+  );
+  if (line) preview.newCheckpoint = line;
+}
+
 /** Compare before the recovery preview drops all but three rows. */
 function checkpointEvidence(
   { checkpoint, heads, found, ownerWait }: Awaited<ReturnType<typeof readCheckpointBindings>>,
@@ -4379,6 +4472,7 @@ export async function computeResumeSummary(
         )
       : undefined;
   summary.leadCheckpoint = checkpointEvidence(bindings, live, summary, true).age;
+  await addNewCheckpoint(projectRoot, summary, found.handoff, live);
   if (jobs.registeredJobs) summary.registeredJobs = jobs.registeredJobs;
   if (summary.crashedSessions || summary.unknownHolders) await nameLiveLead(projectRoot, summary);
   return summary;
@@ -5936,6 +6030,7 @@ async function readResumeBoardSnapshot(
   const mergeQueue = queueRead.queue;
   const live = await queueEvidence(projectRoot, queueRead, prIds);
   summary.leadCheckpoint = checkpointEvidence(bindings, live, summary).age;
+  await addNewCheckpoint(projectRoot, summary, bindings.found.handoff, live);
   actions?.apply(live?.states);
   const git =
     inventory?.git ??
