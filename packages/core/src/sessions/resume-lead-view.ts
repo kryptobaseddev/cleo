@@ -50,8 +50,8 @@ export interface LeadViewSource
     | 'budget'
   > {
   more: { lead: string; board: string };
-  /** What a view past {@link RESUME_LEAD_BYTES} says instead, so that no hold pays for `holdsCheck`. */
-  brief?: Pick<ResumeLeadView, 'holdsCheck' | 'workers'>;
+  /** What a view past {@link RESUME_LEAD_BYTES} says instead, so that no hold pays for a check line. */
+  brief?: Pick<ResumeLeadView, 'holdsCheck' | 'outsideHolds' | 'workers'>;
   /** The command that prints the handoff note whole. */
   handoffRead: string;
   /** Re-read the same open revisions when only a prefix fits. */
@@ -438,6 +438,16 @@ function build(
  * @returns The view, never above the ceiling in its `budget`.
  */
 export function fitLeadView(source: LeadViewSource): ResumeLeadView {
+  const view = fitSource(source);
+  if (!source.holdsTotal || view.budget.limitBytes === RESUME_LEAD_BYTES) return view;
+  // The board gives the total too. It never costs a text, a note or a PR head here.
+  const without = fitSource({ ...source, holdsTotal: undefined });
+  const { holdsTotal: _total, budget: _budget, ...rest } = view;
+  const { budget: _other, ...same } = without;
+  return JSON.stringify(rest) === JSON.stringify(same) ? view : without;
+}
+
+function fitSource(source: LeadViewSource): ResumeLeadView {
   const heads = source.prs.heads?.length ?? 0;
   // Room for the budget object itself: exactly its bytes when a hold's check line needs the rest.
   const budgetBytes = source.brief ? 42 : 48;

@@ -9,7 +9,7 @@
 import { writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import type { SessionOps } from '@cleocode/contracts/operations/session.js';
-import type { ResumeProjectAnchors } from '@cleocode/contracts/resume.js';
+import type { ResumeLeadView, ResumeProjectAnchors } from '@cleocode/contracts/resume.js';
 import * as mergeTrain from '@cleocode/core/tasks/merge-train.js';
 import { formatProjectManifest } from '@cleocode/paths';
 import { createGatewayHandler } from '@cleocode/runtime/gateway/dispatch';
@@ -520,6 +520,13 @@ describe('outside the roots', () => {
     expect(outside?.more).toHaveLength(10);
     expect(outside?.more).toContain('T100#1');
     expect(await surfaces.board()).toMatchObject({ outsideHolds: line(60) });
+    // In a long view the line is shorter, and the hold on the lead's root stays whole.
+    const long = `STOP: ${'x'.repeat(5000)}`;
+    await note('T005', long);
+    await save('T001');
+    const view = await surfaces.resume();
+    expect(view).toMatchObject({ outsideHolds: '60 outside: cleo session directive list' });
+    expect(JSON.stringify(view)).toContain(long);
   });
 
   // Tasks open, close and move, the roots and the source change: no hold is lost or counted twice.
@@ -539,6 +546,8 @@ describe('outside the roots', () => {
     let source = 'T002';
     /** The declaration the saved action is bound to. */
     let saved = '';
+    /** The saved action is also bound to the latest note of the queue root. */
+    let queueNoted = false;
     const chain = (id: string): string[] => {
       const parent = parents.get(id);
       return parent ? [parent, ...chain(parent)] : [];
@@ -552,6 +561,7 @@ describe('outside the roots', () => {
       await save('T001');
       standing.splice(0, standing.length, ...standing.filter((id) => !id.startsWith('T001#')));
       saved = JSON.stringify([source, roots]);
+      queueNoted = false;
     };
     await resave();
     const steps = {
@@ -560,6 +570,7 @@ describe('outside the roots', () => {
         const id = pick([...moving, 'T001', 'T002', 'T005', 'T006']);
         const { notes = [] } = (await env.accessor.loadSingleTask(id)) ?? {};
         await note(id, `STOP: rule ${standing.length} of ${id}`);
+        queueNoted ||= id === 'T002';
         standing.push(`${id}#${notes.length + 1}`);
       },
       move: async () => {
@@ -630,8 +641,8 @@ describe('outside the roots', () => {
       }
       const board = await surfaces.board();
       const { handoffState } = board as { handoffState: string };
-      const drifted = JSON.stringify([source, roots]) !== saved;
-      if (!drifted) {
+      const redeclared = JSON.stringify([source, roots]) !== saved;
+      if (!redeclared && !queueNoted) {
         expect(main.length ? ['held', 'partial'] : ['current'], at).toContain(handoffState);
         continue;
       }
@@ -639,9 +650,11 @@ describe('outside the roots', () => {
       // A hold on the action's own task is the first reason. The changed declaration is the next.
       if (handoffState === 'held')
         expect(JSON.stringify(board), at).toContain('The saved action is drifted');
-      else if (name === 'declare')
+      else if (queueNoted || name === 'declare')
         for (const view of [board, await surfaces.resume()])
-          expect(JSON.stringify(view), at).toContain('project anchors changed');
+          expect(JSON.stringify(view), at).toMatch(
+            queueNoted ? /T002 \(the PR queue\) has \d+ newer note/ : /project anchors changed/,
+          );
     }
   }, 120_000);
 });
@@ -697,6 +710,18 @@ describe('with more holds than one answer can print', () => {
     expect(
       listed.directives.filter((row) => row.taskId === 'T005').map(({ id, text }) => [id, text]),
     ).toEqual(texts.map((text, i) => [`T005#${i + 1}`, text]));
+  });
+
+  it("counts holds of the action's own task that resume cannot print", async () => {
+    await save('T001');
+    const texts = Array.from({ length: 4 }, (_, i) => textOf(i, 3000));
+    for (const text of texts) await note('T001', text);
+    const view = (await surfaces.resume()) as ResumeLeadView;
+    const shown = view.holds.filter((hold) => texts.includes(hold.text)).length;
+    expect(shown).toBeLessThan(4);
+    const left = view.omitted?.filter((row) => row.section === 'holds' && row.read) ?? [];
+    expect(left.reduce((n, row) => n + (row.count ?? 0), 0)).toBe(4 - shown);
+    expect(await surfaces.board()).toMatchObject({ holdsTotal: 4 });
   });
 
   it('prints no field that only the readers need', async () => {

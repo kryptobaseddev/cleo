@@ -13,7 +13,13 @@ import { existsSync, writeFileSync } from 'node:fs';
 import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { isAbsolute, join, relative } from 'node:path';
-import type { BlobAttachment, ResumeMergeQueue, Session, Task } from '@cleocode/contracts';
+import type {
+  BlobAttachment,
+  ResumeLeadView,
+  ResumeMergeQueue,
+  Session,
+  Task,
+} from '@cleocode/contracts';
 import { estimateTokens } from '@cleocode/lafs';
 import { formatProjectManifest, type ProjectResumeAnchors } from '@cleocode/paths';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -3596,6 +3602,19 @@ describe('project anchors beyond recent sessions', () => {
           }
         });
 
+        /** The total may make way in a full view only while no hold is out of sight uncounted (T15688). */
+        const expectCounted = (
+          view: ResumeLeadView | null | undefined,
+          holds: readonly string[],
+          label: string,
+        ) => {
+          if (view?.holdsTotal) return;
+          const whole = holds.every((text) => view?.holds.some((hold) => hold.text === text));
+          const counted =
+            view?.holdsCheck?.includes('cleo session directive list') ||
+            view?.omitted?.some((row) => row.section === 'holds' && row.count && row.read);
+          expect(whole || counted, `${label}: a hold is out of sight without a count`).toBeTruthy();
+        };
         const checkHolds = async (
           source: 'declared' | 'listing',
           count: number,
@@ -3706,6 +3725,7 @@ describe('project anchors beyond recent sessions', () => {
             if (!confirmed) expect(view?.status, label).toBe('unconfirmed');
             const visible = view?.holds.map((hold) => hold.text);
             if (rootBytes) expect(visible, label).toContain(rootStop);
+            expectCounted(view, rootBytes ? [rootStop] : [], label);
             // Bare resume on bd71a00f54 also fits a 1 KB session STOP
             // beside a 6 KB root STOP for these five small-source cases.
             const lastFits = sourceBytes === 0 && (source === 'listing' || count === 2);
@@ -4006,6 +4026,7 @@ describe('project anchors beyond recent sessions', () => {
                 const view = await computeLeadContinuity(root, { mbx: false, prs: true });
                 const minimum = resumeMin[older / 5]!;
                 check(view, minimum, previewAt.includes(older));
+                expectCounted(view, rootBytes ? [stop] : [], JSON.stringify(wait));
                 const revisions = view?.omitted?.find((row) => row.section === 'prHeads');
                 if (revisions && revisions.read !== 'cleo session board --lead --prs --no-mbx')
                   expect(revisions.read).toMatch(/^cleo session board --lead --cursor heads\.0\./);

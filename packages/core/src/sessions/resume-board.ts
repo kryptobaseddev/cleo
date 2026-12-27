@@ -3156,7 +3156,7 @@ interface LeadTaskHolds {
    */
   unresolvedHolds?: ResumeStandingHolds;
   /** Counts every other hold of the project, which stands on none of these tasks. */
-  outside?: string;
+  outside?: { text: string; brief: string };
   /** Retired by the checkpoint in force or since. */
   since?: ResumeRetiredHolds;
   /** Tasks whose notes could not all be read, and the sentence that says so. */
@@ -3344,7 +3344,7 @@ function holdFields(
     }),
     ...(since && { retiredHolds: { ...since, ...(checkBrief && { notes: [] }) } }),
     ...(unreadable && { unreadableNotes: unreadable.tasks }),
-    ...(outside && { outsideHolds: outside }),
+    ...(outside && { outsideHolds: outside.text }),
   };
 }
 
@@ -3788,13 +3788,18 @@ async function leadResumeView(
           .join(' '),
       }),
     ...(taskHolds.length && { holdsTotal: taskHolds.length }),
-    ...(outside && { outsideHolds: outside }),
+    ...(outside && { outsideHolds: outside.text }),
     ...(unresolvedHolds && {
       holdsCheck: `${unresolvedHolds.total} STOP or HOLD: ${unresolvedHolds.check}`,
+    }),
+    ...((unresolvedHolds || outside) && {
       brief: {
-        holdsCheck: `${unresolvedHolds.total} ${HOLD_CHECK_BRIEF}`,
-        // A zero says little. The worker count is kept when runs add to it.
-        ...(workers === 0 && !read.governed && { workers: undefined }),
+        ...(outside && { outsideHolds: outside.brief }),
+        ...(unresolvedHolds && {
+          holdsCheck: `${unresolvedHolds.total} ${HOLD_CHECK_BRIEF}`,
+          // A zero says little. The worker count is kept when runs add to it.
+          ...(workers === 0 && !read.governed && { workers: undefined }),
+        }),
       },
     }),
     holds: [

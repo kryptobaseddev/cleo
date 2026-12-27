@@ -407,7 +407,7 @@ export async function standingHoldCounts(
     outside.reduce((n, row) => n + row.standing.length, 0),
     outside.filter((row) => row.unreadable).length,
   );
-  return { ...(holdsTotal && { holdsTotal }), ...(line && { outsideHolds: line }) };
+  return { ...(holdsTotal && { holdsTotal }), ...(line && { outsideHolds: line.text }) };
 }
 
 /** The declared continuation task, then the other roots: alone, and with the source task last. */

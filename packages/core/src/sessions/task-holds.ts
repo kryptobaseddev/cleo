@@ -292,12 +292,20 @@ export function readOtherNotes(
  *
  * @param count - Their holds.
  * @param unreadable - Those tasks whose notes cannot be read.
- * @returns One line with the counts and the command that lists them, or undefined without any.
+ * @returns One line with the counts and the command that lists them, and the same where bytes are
+ *   short. Undefined without any.
  */
-export function outsideHoldsLine(count: number, unreadable: number): string | undefined {
+export function outsideHoldsLine(
+  count: number,
+  unreadable: number,
+): { text: string; brief: string } | undefined {
   if (!count && !unreadable) return undefined;
   const unread = unreadable ? `, notes of ${unreadable} task(s) unreadable` : '';
-  return `${count} STOP or HOLD outside the lead's roots${unread}. All: cleo session directive list`;
+  const read = 'cleo session directive list';
+  return {
+    text: `${count} STOP or HOLD outside the lead's roots${unread}. All: ${read}`,
+    brief: `${count} outside${unreadable ? `, ${unreadable} unreadable` : ''}: ${read}`,
+  };
 }
 
 /**
