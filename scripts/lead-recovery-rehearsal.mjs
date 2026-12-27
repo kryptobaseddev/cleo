@@ -2715,7 +2715,7 @@ export function countedHolds(value, name = '') {
   // does the line about tasks that are closed or no longer under a root (T15688).
   if (typeof value === 'string') {
     const [, count, near, far] =
-      /^([1-9]\d*) STOP or HOLD (?:did not fit\. Run (?:.*, then )?(cleo .+?) before acting\b|outside the lead's roots\. All: (cleo .+)$)/.exec(
+      /^([1-9]\d*) (?:STOP or HOLD did not fit\. Run (?:.*, then )?(cleo .+?) before acting\b|(?:STOP or HOLD outside the lead's roots\. All|outside): (cleo .+)$)/.exec(
         value,
       ) ?? [];
     const read = near ?? far;

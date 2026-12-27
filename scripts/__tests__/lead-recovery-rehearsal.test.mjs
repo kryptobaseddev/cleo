@@ -1003,6 +1003,10 @@ it('keeps a hold by its text or a counted read, never by a retired count or a ma
   const outsideHolds = `2 STOP or HOLD outside the lead's roots. All: ${list}`;
   expect(countedHolds({ outsideHolds })).toMatchObject([{ count: 2, read: list }]);
   expect(countedHolds({ outsideHolds: outsideHolds.replace('2', '0') })).toEqual([]);
+  // The short form of a resume that is full.
+  expect(countedHolds({ outsideHolds: `60 outside: ${list}` })).toMatchObject([
+    { count: 60, read: list },
+  ]);
 });
 
 it('needs the ended PR named, every hold and the command for a new checkpoint', () => {
