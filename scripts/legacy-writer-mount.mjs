@@ -36,7 +36,7 @@ async function hold() {
   try {
     await withColdOpenLease('project', db, async (guard) => {
       guard.assertHeld();
-      const queued = db.prepare('SELECT holder_id FROM _writer_queue LIMIT 1');
+      const queued = db.prepare('SELECT holder_id FROM main._writer_queue LIMIT 1');
       process.stdout.write(process.pid + '\n');
       const deadline = performance.now() + 10_000;
       let waiter = queued.get();
@@ -94,7 +94,7 @@ async function contend(dir, legacy, withColdOpenLease) {
     const pid = Number((await lines[Symbol.asyncIterator]().next()).value);
     assert(Number.isSafeInteger(pid) && pid > 1, 'Missing live Linux writer');
     assert.throws(() => process.kill(pid, 0), { code: 'ESRCH' });
-    const active = db.prepare('SELECT * FROM _writer_leases WHERE active = 1');
+    const active = db.prepare('SELECT * FROM main._writer_leases WHERE active = 1');
     const before = active.get();
     assert.equal(before.holder_pid, pid);
     assert.match(before.holder_id, /^pid-\d+:tasks:[0-9a-f]{8}$/);
