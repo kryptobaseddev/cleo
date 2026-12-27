@@ -875,7 +875,7 @@ function summary(/** @type {string} */ text) {
 }
 
 const list = (/** @type {TestRef[]} */ refs) =>
-  refs.map((r) => `- \`${r.file}\` > ${r.test}`).join('\n');
+  refs.map((r) => `- \`${r.file}\` > ${r.test.replace(/[\r\n]+/g, ' ')}`).join('\n');
 
 /** GitHub keeps at most this many error annotations per step. */
 const MAX_ANNOTATIONS = 10;
@@ -1138,12 +1138,17 @@ async function main() {
   return 2;
 }
 
+/** Longest wait (ms) for the reader to take the queued output. */
+const DRAIN_LIMIT_MS = Number(process.env.FLAKY_DRAIN_LIMIT_MS) || 30_000;
+
 /**
  * Exit once the reader took all queued output. A pipe is written
  * asynchronously and process.exit drops what is still queued, which cut the
- * failure details out of the CI step log (T15983).
+ * failure details out of the CI step log (T15983). A reader that stays open but
+ * never reads gets {@link DRAIN_LIMIT_MS}, then the same exit code.
  */
 function exitAfterOutput(/** @type {number} */ code) {
+  setTimeout(() => process.exit(code), DRAIN_LIMIT_MS);
   process.stdout.write('', () => process.stderr.write('', () => process.exit(code)));
 }
 

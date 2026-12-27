@@ -651,8 +651,17 @@ if (process.argv[2] === 'api' && process.argv[3] === 'graphql') process.stdout.w
     expect(await exited).toBe(1);
   }, 60_000);
 
+  it('a reader that never reads cannot hold the exit, nor change its code (T15983)', async () => {
+    const failing = { code: 1, report: rep([A]), stdout: 'x'.repeat(2_000_000) };
+    const env = { FLAKY_DRAIN_LIMIT_MS: '500' };
+    const child = spawn(...invocation(fakeVitest([failing, failing]), [], env));
+    // child.stdout stays open and unread.
+    expect(await new Promise((resolve) => child.once('exit', resolve))).toBe(1);
+    child.stdout.destroy();
+  }, 20_000);
+
   it('annotates each blocking file with its failing tests, escaped, and no flake (T15983)', () => {
-    const odd = { file: A.file, test: 'odd 100%\nname' };
+    const odd = { file: A.file, test: 'odd 100%\n::error::name' };
     const r = run(
       fakeVitest([
         { code: 1, report: rep([A, odd, B]) },
@@ -661,8 +670,9 @@ if (process.argv[2] === 'api' && process.argv[3] === 'graphql') process.stdout.w
     );
     expect(r.code).toBe(1);
     expect(r.out.match(/^::error.*$/gm)).toEqual([
-      `::error file=${A.file},title=Failing tests in ${A.file}::${A.test}: Error: boom%0Aodd 100%25%0Aname: Error: boom`,
+      `::error file=${A.file},title=Failing tests in ${A.file}::${A.test}: Error: boom%0Aodd 100%25%0A::error::name: Error: boom`,
     ]);
+    expect(r.out).toContain(`- \`${A.file}\` > odd 100% ::error::name`);
   });
 
   it('writes at most 10 annotations and names the other files in the last one (T15983)', () => {
