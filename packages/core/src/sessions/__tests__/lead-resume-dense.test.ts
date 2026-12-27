@@ -158,7 +158,9 @@ describe('long notes (T15916)', () => {
       const withheld = page.roots.filter((row) => row.withheld);
       for (const row of withheld)
         expect(row.read).toBe(`cleo show ${row.id} --recent-notes 1 --before-note 1`);
-      expect(page.handoffState).toBe(withheld.length ? 'partial' : 'current');
+      // The STOP on T5 is older than the checkpoint and nobody retired it (T15717).
+      expect(page.handoffState).toBe('partial');
+      expect(page.standingHolds?.total).toBe(1);
       if (withheld.length) {
         shortened++;
         expect(page.recheckCursor).toBeNull();
@@ -208,7 +210,7 @@ describe('a STOP or HOLD inside a long note (T15916)', () => {
   const surfaces = async () => {
     const page = await board();
     const view = await resume();
-    const { holdsWarning } = (await computeResumeSummary(root)).projectAnchors;
+    const { holdsWarning, standingHolds } = (await computeResumeSummary(root)).projectAnchors;
     expect(page.handoff).toMatchObject({ success: true, data: { savedNextAction: ACTION } });
     expect(view).toMatchObject({ savedNextAction: ACTION, blockers: BLOCKERS });
     for (const shown of [page, view]) expect(bytes(shown)).toBeLessThanOrEqual(8192);
@@ -217,6 +219,10 @@ describe('a STOP or HOLD inside a long note (T15916)', () => {
       board: { warning: page.leadTransfer.next, holds: page.roots.flatMap((r) => r.holds ?? []) },
       resume: { warning: view?.statusReason, holds: view?.holds.map((hold) => hold.text) ?? [] },
       briefing: holdsWarning,
+      // The board, then the briefing: what each quotes before the action (T15717).
+      standing: [page.standingHolds, standingHolds].map(
+        (holds) => holds?.notes.map((hold) => hold.text) ?? [],
+      ),
     };
   };
   const cut = (count: number) => `${count} STOP or HOLD did not fit. Run `;
@@ -228,11 +234,11 @@ describe('a STOP or HOLD inside a long note (T15916)', () => {
     for (const { holds } of [shown.board, shown.resume])
       expect(holds).toEqual([expect.stringMatching(/^STOP: ZEBRA-RULE never merge #334\..*…$/)]);
     expect(shown.board.warning).toMatch(
-      /^1 STOP or HOLD did not fit\. Run cleo show T5 --recent-notes 1 --before-note 1 before acting\./,
+      /^1 STOP or HOLD did not fit\. Run cleo session directive list before acting\./,
     );
     expect(shown.page).toMatchObject({ handoffState: 'partial', recheckCursor: null });
     expect(shown.resume.warning).toContain(`${cut(1)}omitted[].read before acting.`);
-    expect(shown.briefing).toBe(`${cut(1)}cleo session board --lead before acting.`);
+    expect(shown.briefing).toBe(`${cut(1)}cleo session directive list before acting.`);
   });
 
   it('shows each of two STOPs in one note', async () => {
@@ -262,7 +268,10 @@ describe('a STOP or HOLD inside a long note (T15916)', () => {
         150,
       );
     expect(shown.resume.holds.join()).toContain('STOP: rule 0');
-    expect(shown.briefing).toContain(cut(200));
+    // Those the briefing now quotes in full are not out of sight (T15717).
+    const quoted = shown.standing[1]!.join('\n').match(/STOP: rule \d+ x{60}\./g) ?? [];
+    expect(quoted.length).toBeGreaterThan(0);
+    expect(shown.briefing).toContain(cut(200 - quoted.length));
   });
 
   it.each([
@@ -281,7 +290,9 @@ describe('a STOP or HOLD inside a long note (T15916)', () => {
           .join('\n'),
       ]);
     expect(shown.board.warning).not.toContain('STOP or HOLD');
-    expect(shown.briefing).toContain(cut(1));
+    // The briefing quotes it on one line instead of only counting it (T15717).
+    expect(shown.briefing).toBeUndefined();
+    expect(shown.standing[1]?.join()).toContain(rules.replace(/\s+/g, ' '));
   });
 
   it('shows the STOPs of six roots at once', async () => {
@@ -291,7 +302,7 @@ describe('a STOP or HOLD inside a long note (T15916)', () => {
     for (const { holds } of [shown.board, shown.resume])
       for (const [i, id] of ROOTS.slice(2).entries())
         expect(holds.some((text) => text.startsWith(`STOP: rule ${i} for ${id}.`))).toBe(true);
-    expect(shown.board.warning).toContain(`${cut(6)}roots[].read of T3, T4, T5, T6, T7, T8 before`);
+    expect(shown.board.warning).toContain(`${cut(6)}cleo session directive list before`);
     expect(shown.resume.warning).toContain(cut(6));
     expect(shown.briefing).toContain(cut(6));
   });
@@ -332,10 +343,10 @@ describe('a STOP or HOLD inside a long note (T15916)', () => {
     await save();
     const shown = await surfaces();
     expect(shown.resume.holds).toEqual([RULE]);
-    expect(shown.board.warning).toContain(
-      `${cut(1)}cleo show T5 --recent-notes 1 --before-note 1 `,
-    );
-    expect(shown.briefing).toContain(cut(1));
+    // Board and briefing quote it instead of only counting it (T15717).
+    expect(shown.standing).toEqual([[RULE], [RULE]]);
+    expect(shown.board.warning).toMatch(/^Check standingHolds first\./);
+    expect(shown.briefing).toBeUndefined();
   });
 
   it('warns beside a saved action that is only shown as unverified', async () => {
@@ -354,7 +365,9 @@ describe('a STOP or HOLD inside a long note (T15916)', () => {
     note('T5', RULE);
     await save();
     const shown = await surfaces();
-    expect(shown.page.handoffState).toBe('current');
+    // Shown is not retired (T15717).
+    expect(shown.page.handoffState).toBe('partial');
+    expect(shown.standing).toEqual([[RULE], [RULE]]);
     for (const warning of [shown.board.warning, shown.resume.warning ?? ''])
       expect(warning).not.toContain('STOP or HOLD');
   });

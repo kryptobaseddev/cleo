@@ -94,6 +94,11 @@ async function checkpointChildBundle(root: string): Promise<string> {
           });
           process.stdout.write('CHECKPOINT_READY:' + JSON.stringify({ started, externalAt }) + '\\n');
           setInterval(() => {}, 1000);
+        } else if (mode === 'hold') {
+          await updateTask({ taskId: 'T1', notes: 'STOP: no transfer' }, root);
+          await updateTask({ taskId: 'T1', notes: 'Progress' }, root);
+          process.stdout.write('CHECKPOINT_READY:{}\\n');
+          setInterval(() => {}, 1000);
         } else {
           const checkpoint = await readLeadCrashCheckpoint(root, Number(process.argv[4]));
           process.stdout.write('CHECKPOINT_READ:' + JSON.stringify(checkpoint) + '\\n');
@@ -656,6 +661,39 @@ echo '${JSON.stringify({ data: { repository } })}'
     });
   });
 
+  it('T15688 keeps a STOP whose writer was killed, through every automatic checkpoint', async () => {
+    const bundle = await checkpointChildBundle(env.tempDir);
+    const writer = spawn(process.execPath, [bundle, env.tempDir, 'hold'], {
+      cwd: env.tempDir,
+      env: {
+        ...process.env,
+        CLEO_SESSION_ID: LEAD,
+        CLEO_DIR: env.cleoDir,
+        CLEO_HOME: join(env.tempDir, '.cleo-home'),
+      },
+      stdio: ['ignore', 'pipe', 'inherit'],
+    });
+    const exited = new Promise<NodeJS.Signals | null>((done) =>
+      writer.once('exit', (_code, signal) => done(signal)),
+    );
+    await Promise.race([
+      new Promise((ready) => writer.stdout.once('data', ready)),
+      exited.then(() => Promise.reject(new Error('the writer exited before it was ready'))),
+    ]);
+    writer.kill('SIGKILL');
+    expect(await exited).toBe('SIGKILL');
+
+    const shown = async () =>
+      expect(await readResumeLead(env.tempDir, false)).toMatchObject({
+        standingHolds: { total: 1, notes: [{ taskId: 'T1', text: 'STOP: no transfer' }] },
+      });
+    await shown();
+    // The hook and crash copies live beside the notes, so none of them retires a hold.
+    await refreshLeadCrashCheckpoint(env.tempDir, LEAD, { force: true });
+    await heartbeatProjectSession(env.tempDir, LEAD);
+    await shown();
+  });
+
   it('commits intent atomically and a fresh reader recovers every seeded item with its age', async () => {
     const db = getNativeTasksDb(env.tempDir);
     if (!db) throw new Error('fixture store is not open');
@@ -1088,7 +1126,8 @@ echo '${JSON.stringify({ data: { repository } })}'
       else expect(command).toMatch(/^cleo session (resume \S+|board --lead)$/);
     }
     // Without a known name the text says how to find it: the board shows AgentMBX's lead.
-    if (/start a session under the lead's agent name/.test(message)) started = await start('the-lead');
+    if (/start a session under the lead's agent name/.test(message))
+      started = await start('the-lead');
     return started;
   };
   /** The recovery the refused save printed. */

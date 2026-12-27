@@ -437,8 +437,9 @@ it.each([
   }
   if (index === 135) {
     expect(checked).toMatchObject({ success: true, data: leadHandoff });
+    // An older hold stands on T002, so the action is never called checked (T15717 AC2).
     for (const result of [current, resumed])
-      expect(result).toMatchObject({ status: 'checked', savedNextAction: text });
+      expect(result).toMatchObject({ status: 'partial', savedNextAction: text });
     return;
   }
   const ambiguousDirection = {
@@ -755,7 +756,7 @@ it.each([
   ['HOLD', 'HOLD: wait for legal, do not merge 317'],
   ['STOP', '**STOP** do not merge 317'],
 ])(
-  'a later %s outranks the saved action on every surface until it is replaced',
+  'a later %s outranks the saved action on every surface until the lead retires it',
   async (_, hold) => {
     await update('--note', hold);
     const plain = ['Rebased, tests rerun', ...Array.from({ length: 25 }, (_, i) => `Status ${i}`)];
@@ -779,13 +780,13 @@ it.each([
         expect(note?.text).not.toContain('Unverified');
       }
     }
-    // Only an explicit new handoff clears it.
+    // This caller is not a verified lead, so its new handoff retires nothing (T15717).
+    // task-note-holds.test.ts covers the lead's own save and the retire command.
     expect(await update('--checkpoint-pr', '317', '--note', action)).toMatchObject({
       handoff: 'replaced',
     });
     const board = await lead();
-    expect(board).toMatchObject({ handoffState: 'current', handoff: { success: true } });
-    expect(board).not.toHaveProperty('holds.total');
+    expect(board).toMatchObject({ handoffState: 'held', holds: { total: 1 } });
   },
   60_000,
 );
@@ -825,7 +826,12 @@ it('orders a STOP on another root by its position, not by the second it was writ
   const stop = (text: string) => cli(updateCommand, 'T002', '--note', text);
   await stop('STOP: old, already settled');
   await update('--checkpoint-pr', '317', '--note', action);
-  expect(await lead()).toMatchObject({ handoffState: 'current', handoff: { success: true } });
+  // The older one still stands beside the action, but does not refuse it (T15717).
+  expect(await lead()).toMatchObject({
+    handoffState: 'partial',
+    standingHolds: { total: 1, notes: [{ taskId: 'T002', beforeNote: 1 }] },
+    handoff: { success: true },
+  });
 
   await stop('STOP: do not merge');
   const holds = {

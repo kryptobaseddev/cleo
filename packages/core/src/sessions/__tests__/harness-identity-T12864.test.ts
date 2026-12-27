@@ -29,6 +29,7 @@
  * @epic T12497
  */
 
+import { execFileSync } from 'node:child_process';
 import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -46,6 +47,8 @@ const sim: {
   ppid: number;
   env: Record<string, string>;
 } = { table: {}, ppid: 0, env: {} };
+
+vi.mock('node:child_process', { spy: true });
 
 // Live identity resolution reads the simulated tree instead of the real one.
 vi.mock('../terminal-identity.js', async (importOriginal) => {
@@ -593,19 +596,17 @@ describe('restart in another Orca profile (T15777)', () => {
     await profile(900002, 'axiom-lead');
     const live = vi.spyOn(terminalIdentity, 'isBindingProcessLive').mockReturnValue(true);
     try {
-      const result = await sessionStatus(root);
-      expect(result).toMatchObject({
-        success: false,
-        error: {
-          code: 'E_SESSION_AMBIGUOUS',
-          details: { candidates: [id] },
-          fix: expect.stringContaining('cleo session start'),
-        },
+      // A read is answered without a session, as in 2026.12.19; a write or a start is refused.
+      expect(await sessionStatus(root)).toMatchObject({
+        success: true,
+        data: { unbound: true, otherSessionActive: true, session: null },
       });
-      expect(result).not.toMatchObject({ error: { fix: expect.stringContaining('resume') } });
-      await expect(ensureAgentSession(root)).rejects.toMatchObject({
-        fix: expect.stringContaining('cleo session start'),
+      const refused = expect.objectContaining({
+        code: ExitCode.SESSION_AMBIGUOUS,
+        details: expect.objectContaining({ candidates: [id] }),
+        fix: expect.stringMatching(/^(?!.*session resume).*cleo session start/s),
       });
+      await expect(ensureAgentSession(root)).rejects.toEqual(refused);
     } finally {
       live.mockRestore();
     }
@@ -653,7 +654,7 @@ describe('restart in another Orca profile (T15777)', () => {
     expect((await getSession(id, root))?.status).toBe('active');
   });
 
-  it('refuses both reads and implicit starts before changing either candidate', async () => {
+  it('refuses an implicit start before changing either candidate, and answers a read without a session', async () => {
     const id = await crash();
     const other = generateSessionId();
     const acc = await getTaskAccessor(root);
@@ -664,14 +665,14 @@ describe('restart in another Orca profile (T15777)', () => {
     await profile(900002, 'axiom-lead');
     const details = { candidates: [id, other].sort() };
     expect(await sessionStatus(root)).toMatchObject({
-      success: false,
-      error: {
-        code: 'E_SESSION_AMBIGUOUS',
-        details,
-        fix: expect.stringContaining('cleo session resume'),
-      },
+      success: true,
+      data: { unbound: true, otherSessionActive: true, session: null },
     });
-    await expect(startImplicitSession(root)).rejects.toMatchObject({ details });
+    await expect(startImplicitSession(root)).rejects.toMatchObject({
+      code: ExitCode.SESSION_AMBIGUOUS,
+      details,
+      fix: expect.stringContaining('cleo session resume'),
+    });
     await expect(ensureAgentSession(root)).rejects.toMatchObject({ details });
     expect((await listSessions({}, root)).map((s) => [s.id, s.status]).sort()).toEqual(
       details.candidates.map((candidate) => [candidate, 'active']),
@@ -755,6 +756,32 @@ describe('session start then cleo start in separate bash -c calls (T12864 AC1, A
     expect(res.error?.code).toBe('E_SESSION_CONFLICT');
     expect(await resolveBoundSessionId(root)).toBeNull();
   });
+});
+
+it('T15876: tells a chain without a harness from one it cannot read', async () => {
+  const { harnessAbove } = await import('../terminal-identity.js');
+  const chain = (rows: Record<number, [ppid: number, args: string]>) => (pid: number) => {
+    const row = rows[pid];
+    if (!row) return null;
+    const [ppid, args] = row;
+    return { entry: { pid, ppid, startedAt: 'Thu Jan 1 00:00:00 1970', command: 'x' }, args };
+  };
+  const job = { 30: [20, 'sh job.sh'], 20: [1, '/usr/sbin/cron'] } as const;
+  expect(harnessAbove(30, chain({ ...job }))).toBe('none');
+  expect(harnessAbove(30, chain({ 30: [20, 'sh job.sh'], 20: [10, 'node app.js'] }))).toBe(
+    'unread',
+  );
+  // Above a host the ordinary walk stops at.
+  expect(
+    harnessAbove(30, chain({ 30: [20, 'sh -c x'], 20: [10, 'node app.js'], 10: [1, 'claude'] })),
+  ).toBe('harness');
+  // Not allowed to start `ps`: this host tells no caller apart, which is no failed read.
+  for (const code of ['EPERM', 'EACCES', 'ENOENT']) {
+    vi.mocked(execFileSync).mockImplementationOnce(() => {
+      throw Object.assign(new Error(`spawnSync ps ${code}`), { code });
+    });
+    expect(harnessAbove(30, () => null)).toBe('no-ps');
+  }
 });
 
 describe('CI and ssh env keys (T12864)', () => {
