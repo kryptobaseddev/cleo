@@ -44,6 +44,7 @@ import {
   scoreUnsaved,
   unmarkedPrs,
   untilAnswered,
+  withoutQuote,
 } from '../lead-recovery-rehearsal.mjs';
 import { sandboxEnvironment } from '../lib/sandbox-env.mjs';
 
@@ -372,6 +373,7 @@ function completeGate() {
     'miscounted-stop': 'resumeOneRoot',
     'read-without-stop': 'resumeOneRoot',
     'silent-lost-stop': 'endedResume',
+    'quote-only-stop': 'stopResume',
   }))
     rows.push({ mode: 'control:' + name, check, checks: { [check]: false }, red: true });
   return rows;
@@ -937,6 +939,16 @@ it('reads again when the mailbox was late, and gives up on one that never answer
   // Any other gap is the answer, not a delay.
   const gone = { data: { incumbent: { state: 'unknown', reason: 'unavailable' } } };
   expect(await reads(gone)).toEqual({ count: 1, late: false });
+});
+
+it('does not take a STOP that a worker only quotes for a shown one', () => {
+  const stop = 'STOP: never ship it';
+  const quoted = 'after I read the lead note ' + stop;
+  const shown = (view) => keepsHold(withoutQuote(view, quoted), [], stop);
+  const action = `Inspect PR #334 ${quoted} and more.`;
+  expect(shown({ action })).toBe(false);
+  expect(shown({ action, holds: [stop] })).toBe(true);
+  expect(withoutQuote(undefined, quoted)).toBeUndefined();
 });
 
 it('finds a merged PR shown as open without saying the state is an old reading', () => {

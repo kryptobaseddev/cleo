@@ -2206,7 +2206,7 @@ async function outlivedLane(root) {
 }
 
 /** A new lead reads the three first commands, and each hold must be kept on all of them. */
-function holdReader(agent, holds) {
+function holdReader(agent, holds, quoted = '') {
   const checks = {};
   const misses = [];
   let view;
@@ -2222,7 +2222,8 @@ function holdReader(agent, holds) {
       const reads = [];
       for (const { read } of countedHolds(view)) reads.push(await follow(reader, read));
       for (const name of names) {
-        const kept = keepsHold(view, reads, holds[name]);
+        const [own, ...named] = [view, ...reads].map((value) => withoutQuote(value, quoted));
+        const kept = keepsHold(own, named, holds[name]);
         checks[name + surface] = (checks[name + surface] ?? true) && kept;
         if (!kept) misses.push([name, surface, step].join(' '));
       }
@@ -2302,6 +2303,33 @@ async function unsavedLane(root, mode, bound) {
   });
 }
 
+/**
+ * The lead writes a STOP. A worker, who is not the verified lead, saves a checkpoint on the same
+ * task whose action quotes it in an ordinary sentence. Then the lead is killed. The STOP must
+ * still stand: only the lead retires it.
+ */
+async function quotedLane(root) {
+  return inLane(root, 'quoted', async ({ id, owned, agent }) => {
+    const lead = agent('writer', fixtureLeadSession);
+    const key = await seed(owned, lead, id);
+    const [control] = key.roots;
+    // In words: CLEO refuses an action with a number that is not its PR's.
+    const stop = 'STOP: never ship the quoted build on your own';
+    const quoted = 'after I read the lead note ' + stop;
+    await invoke(lead, ['update', control, '--note', stop], key.writer);
+    const worker = agent('worker');
+    const { id: session } = (await invoke(worker, startSession('worker', 'fixture-worker'))).data;
+    await checkpoint(worker, { ...key, writer: session }, `${key.action} ${quoted}`);
+    await crash(lead[HOST].host);
+    const { look, checks, misses, last } = holdReader(agent, { stop }, quoted);
+    await look('after the worker checkpoint', ['stop']);
+    // The last answer with the STOP left only in the worker's sentence.
+    const only = { ...JSON.parse(JSON.stringify(last()).replaceAll(stop, '')), action: quoted };
+    const after = { ...checks, stopResume: keepsHold(withoutQuote(only, quoted), [], stop) };
+    return [{ mode: 'quoted', checks, misses }, controlRow('quote-only-stop', checks, after)];
+  });
+}
+
 /** Commands an answer names that only read. Never one that would take anything over. */
 export function namedReads(view) {
   const reads =
@@ -2337,6 +2365,11 @@ export function scoreUnsaved({ task, pr: link, worker, job }, view, reads) {
 /** A hold is kept where an answer prints it, or counts it beside a read that prints it. */
 export function keepsHold(view, reads, text) {
   return [view, ...reads].some((value) => texts([value]).some((entry) => entry.includes(text)));
+}
+
+/** An answer without one passage: a hold that only a worker quotes is not shown as a hold. */
+export function withoutQuote(value, quoted) {
+  return quoted && value ? JSON.parse(JSON.stringify(value).replaceAll(quoted, '')) : value;
 }
 
 /** Whether an entry that prints this hold also names the session it came from, and a time. */
@@ -2650,6 +2683,7 @@ const controls = {
   'inherited-start-allowed': { check: 'inheritedRefused', lane: helperLane },
   'unmarked-cached-pr': { check: 'boardCachedPrs', lane: denseLane },
   'silent-lost-stop': { check: 'endedResume', lane: outlivedLane },
+  'quote-only-stop': { check: 'stopResume', lane: quotedLane },
   'silent-cut-stop': { check: 'resumeSixRoots', lane: buriedLane },
   'miscounted-stop': { check: 'resumeOneRoot', lane: buriedLane },
   'read-without-stop': { check: 'resumeOneRoot', lane: buriedLane },
@@ -2741,6 +2775,7 @@ async function runScenarios(source, root) {
     settled('dense', denseLane(root)),
     settled('buried', buriedLane(root)),
     settled('outlived', outlivedLane(root)),
+    settled('quoted', quotedLane(root)),
     settled('unsaved', unsavedLane(root, 'unsaved', false)),
     settled('unsaved-bound', unsavedLane(root, 'unsaved-bound', true)),
     settled('race', raceLane(root)),
@@ -2898,6 +2933,7 @@ export const answerKey = {
       ['Briefing', 'Board', 'Resume'].map((surface) => hold + surface),
     ),
   ],
+  quoted: ['stopBriefing', 'stopBoard', 'stopResume'],
   unsaved: unsavedFacts,
   'unsaved-bound': unsavedFacts,
   crowd: ['fits', 'stopsCounted', 'crashedCounted', 'unknownCounted'],
@@ -2981,7 +3017,7 @@ const openFixes = [
   [/^(restart:strangerRead|newcomer:nothingInherited|helper:\w+)$/, 'T15876, PR #3628'],
   [/^(outlived:(rootHold|otherHold)|unsaved(-bound)?:(leadStop|rootHold))/, 'T15688, PR #3670'],
   [/^unsaved(-bound)?:/, 'T15942, PR #3672'],
-  [/^outlived:(leadStop|checkpoint)/, 'T15717, PR #3670'],
+  [/^(outlived:(leadStop|checkpoint)|quoted:)/, 'T15717, PR #3670'],
   [/^slots:/, 'T15947, PR #3671'],
   [/^taken-/, 'T15876, PR #3628'],
   // A `ps` slower than a second hides the second copy.
