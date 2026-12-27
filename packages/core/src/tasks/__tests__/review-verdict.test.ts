@@ -1425,16 +1425,9 @@ describe('review identity hardening (T14852)', () => {
     expect(await reviewVerdictsFor(env.tempDir, id, 7)).toEqual([]);
   });
 
-  it('T15876: a normalized author key cannot grant access to a differently named session', async () => {
+  it('AC1: the same agent spelled differently in CLEO_AGENT_ID and the handle is not a disagreement', async () => {
     const id = await claimed();
-    expect(identityKey('Reviewer-One')).toBe(identityKey('reviewer_one@mac-mini'));
-    await expect(
-      verdictFrom(id, 'ses_rev', 'Reviewer-One', 'reviewer_one@mac-mini'),
-    ).rejects.toMatchObject({
-      code: ExitCode.SESSION_UNBOUND,
-    });
-    expect(await reviewVerdictsFor(env.tempDir, id, 7)).toEqual([]);
-    const v = await verdictFrom(id, 'ses_rev', 'Reviewer-One', 'Reviewer-One');
+    const v = await verdictFrom(id, 'ses_rev', 'Reviewer-One', 'reviewer_one@mac-mini');
     expect(v.reviewer).toEqual({ sessionId: 'ses_rev', agentId: 'Reviewer-One' });
   });
 
