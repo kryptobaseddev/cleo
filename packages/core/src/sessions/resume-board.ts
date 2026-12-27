@@ -84,7 +84,11 @@ import { claimClockNow, derivedStatusSqlAt, liveClaimSqlParts } from '../store/t
 import { failOnLeaseRefusal } from '../store/writer-lease.js';
 import { nearestEpicWithClause } from '../tasks/hierarchy.js';
 import type { TrainPr } from '../tasks/merge-train.js';
-import { OWNER_DECISION_LABEL, openOwnerQuestionIds } from '../tasks/owner-ask.js';
+import {
+  OWNER_DECISION_LABEL,
+  openOwnerQuestionIds,
+  ownerDecisionBlock,
+} from '../tasks/owner-ask.js';
 import {
   aggregateProjectHandoff,
   handoffCuts,
@@ -5748,10 +5752,6 @@ async function readResumeBoardSnapshot(
       undefined,
     );
   }
-  const decisionOf = new Map(
-    owner.flatMap((q): Array<[string, string]> => (q.taskId ? [[q.taskId, q.decisionId]] : [])),
-  );
-
   const { byTask: branches, available: checkoutsAvailable } = await checkouts.then(
     ({ byTask }) => ({ byTask, available: true }),
     () => ({ byTask: new Map<string, ResumeBranch>(), available: false }),
@@ -5850,11 +5850,11 @@ async function readResumeBoardSnapshot(
         // gh's open-PR read carries no edit time; a read time is not when it was written.
         return body === undefined ? [] : [{ number: pr.number, body, at: null }];
       });
-  const ownerQuestionOf = new Map(
-    owner.flatMap((q): Array<[string, ResumeOwnerItem]> => (q.taskId ? [[q.taskId, q]] : [])),
-  );
+  const questionByBlock = new Map(owner.map((q) => [ownerDecisionBlock(q.decisionId), q]));
 
   const items: ResumeTask[] = page.rows.map((row) => {
+    const linkedQuestion = questionByBlock.get(row.blocked_by ?? '');
+    const ownerQuestion = linkedQuestion?.taskId === row.id ? linkedQuestion : null;
     const paused = row.state === 'paused' ? respawnOf(row, now, incomplete) : undefined;
     const isInFlight = inFlightSet.has(row.id);
     let intent: ResumeTask['intent'] = null;
@@ -5864,7 +5864,7 @@ async function readResumeBoardSnapshot(
         commit: commits.get(row.id) ?? null,
         linkedPrs: linked.filter((pr) => pr.taskId === row.id),
         prBodies: prBodiesOf(row.id),
-        ownerQuestion: ownerQuestionOf.get(row.id) ?? null,
+        ownerQuestion,
         decisions: decisions.get(row.id) ?? [],
         mbx: mbx.byTask.get(row.id) ?? null,
       });
@@ -5883,8 +5883,8 @@ async function readResumeBoardSnapshot(
       epicId: epics.get(row.id) ?? null,
       blockingDependencies: blockers.get(row.id) ?? [],
       blockedReason: row.blocked_by,
-      waitingOnOwner: row.state === 'waiting-on-owner' || decisionOf.has(row.id),
-      ownerDecisionId: decisionOf.get(row.id) ?? null,
+      waitingOnOwner: row.state === 'waiting-on-owner' || ownerQuestion !== null,
+      ownerDecisionId: ownerQuestion?.decisionId ?? null,
       waitingOn: row.waiting_on,
       wait: waitOf(row.waiting_on, row.waiting_for, row.waiting_until, now),
       intent,

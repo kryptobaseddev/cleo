@@ -37,6 +37,11 @@ import type { BrainDecisionRow } from '../store/schema/memory-schema.js';
 /** Label that parks a task on an open owner question. */
 export const OWNER_DECISION_LABEL = 'owner-decision';
 
+/** Exact task block linking a parked task to its current owner question. */
+export function ownerDecisionBlock(decisionId: string): string {
+  return `owner decision ${decisionId}`;
+}
+
 /** `contextPhase` of a stored owner question. */
 export const OWNER_QUESTION_PHASE = 'owner-question';
 
@@ -99,7 +104,7 @@ export interface OpenOwnerQuestion {
 export interface AnsweredOwnerQuestion {
   /** The answer's D-record id. */
   readonly decisionId: string;
-  /** The task the answer resumed. */
+  /** The task associated with the question, even if its block has since changed. */
   readonly taskId: string | null;
   /** The answer, as stored. */
   readonly answer: string;
@@ -123,7 +128,7 @@ export interface AnswerOwnerResult {
   readonly decisionId: string;
   /** The question it answers. */
   readonly questionId: string;
-  /** The resumed task, now `pending`; `null` for a question that parked no task. */
+  /** The resumed task, or `null` when the answer did not release a block. */
   readonly taskId: string | null;
   /** The chosen option's label. */
   readonly option: string;
@@ -546,7 +551,7 @@ export async function askOwner(
       taskId,
       status: 'blocked',
       addLabels: [OWNER_DECISION_LABEL],
-      blockedBy: `owner decision ${stored.id}`,
+      blockedBy: ownerDecisionBlock(stored.id),
     },
     projectRoot,
   );
@@ -667,22 +672,30 @@ export async function answerOwner(
     confirmationState: 'superseded',
     supersededBy: stored.id,
   });
+  let resumed: string | null = null;
   if (taskId !== null) {
-    const { updateTask } = await import('./update.js');
-    await updateTask(
-      {
-        taskId,
-        status: 'pending',
-        removeLabels: [OWNER_DECISION_LABEL],
-        clearBlockedBy: true,
-      },
-      projectRoot,
-    );
+    // A late answer still belongs in history. Only its own block can be released.
+    const { getTaskAccessor } = await import('../store/data-accessor.js');
+    const task = await (await getTaskAccessor(projectRoot)).loadSingleTask(taskId);
+    if (task?.status === 'blocked' && task.blockedBy === ownerDecisionBlock(asked.id)) {
+      const { updateTask } = await import('./update.js');
+      await updateTask(
+        {
+          taskId,
+          expectedUpdatedAt: task.updatedAt ?? undefined,
+          status: 'pending',
+          removeLabels: [OWNER_DECISION_LABEL],
+          clearBlockedBy: true,
+        },
+        projectRoot,
+      );
+      resumed = taskId;
+    }
   }
   return {
     decisionId: stored.id,
     questionId: asked.id,
-    taskId,
+    taskId: resumed,
     option: chosen.label,
     answeredBy: { via, session },
   };
