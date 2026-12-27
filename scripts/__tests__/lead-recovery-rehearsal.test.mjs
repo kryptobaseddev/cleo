@@ -36,6 +36,8 @@ import {
   scoreDenseResume,
   scoreJobs,
   scoreLeadRecovery,
+  scoreLeftFiles,
+  scoreLeftTask,
   scoreMovedHead,
   scoreOpenWork,
   scoreOwnership,
@@ -1023,4 +1025,38 @@ it('finds what a lead without a checkpoint had, and follows only commands that r
   expect(namedReads({ cli: [...commands, 'cleo show <id>', 'See cleo show T9'] })).toEqual(
     commands.slice(0, 2),
   );
+});
+
+it('finds the files and the task a dead lead left behind', () => {
+  const people = ['ses_1', 'fixture-lead'];
+  const command = 'cleo doctor worktrees';
+  const files = { dirty: 1, untracked: 1, unpushed: 1, command, author: 'author unknown' };
+  const good = { named: true, counted: true, some: true, authorUnknown: true };
+  // The checkpoint names its own session. That says nothing about the files.
+  expect(scoreLeftFiles({ sessionId: 'ses_1', files }, people)).toEqual(good);
+  const line =
+    '2 worktrees checked, 1 dirty, 1 with untracked files, 1 with local commits, author unknown. Run ' +
+    command;
+  expect(scoreLeftFiles({ warnings: [line, 'ses_1 ended'] }, people)).toEqual(good);
+  // A blamed author, a missing kind, a clean project and a bare count.
+  expect(scoreLeftFiles({ files: { ...files, by: 'ses_1' } }, people).authorUnknown).toBe(false);
+  expect(scoreLeftFiles({ files: { ...files, unpushed: 0 } }, people)).toMatchObject({
+    counted: false,
+    some: true,
+  });
+  expect(scoreLeftFiles({ warnings: [line.replaceAll(/\b1 /g, '0 ')] }, people).some).toBe(false);
+  expect(scoreLeftFiles({ files: { ...files, command: undefined } }, people).counted).toBe(false);
+
+  const mark = 'held by the dead lead at 2026-12-27T08:00:00.000Z';
+  const row = { id: 'T9', sessionId: 'ses_1', state: mark };
+  const kept = { deadLeadTask: true, releasedMarked: true };
+  expect(scoreLeftTask({ tasks: [row] }, 'T9', 'ses_1')).toEqual(kept);
+  expect(scoreLeftTask({ tasks: [{ ...row, state: 'held' }] }, 'T9', 'ses_1')).toEqual({
+    ...kept,
+    releasedMarked: false,
+  });
+  // Another holder, or the mark somewhere else in the answer.
+  const lost = { deadLeadTask: false, releasedMarked: false };
+  expect(scoreLeftTask({ tasks: [{ ...row, sessionId: 'ses_2' }] }, 'T9', 'ses_1')).toEqual(lost);
+  expect(scoreLeftTask({ tasks: [], note: mark }, 'T9', 'ses_1')).toEqual(lost);
 });

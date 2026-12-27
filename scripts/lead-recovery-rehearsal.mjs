@@ -162,11 +162,11 @@ async function attempt(env, args, sessionId) {
       return tokenizer.encode(proc.stdout, [], []).length;
     },
   };
-  env[METER]?.push(cost);
   let reply;
   try {
     reply = JSON.parse(proc.stdout);
   } catch {}
+  env[METER]?.push({ ...cost, warnings: reply?.meta?.warnings });
   return { ...proc, ...cost, reply };
 }
 
@@ -263,7 +263,9 @@ function services(project, id, head, other = siblingHead, more = []) {
     *) exit 9 ;;
   esac`,
   );
-  fake('agentmbx', fixtureMailbox(id));
+  // AgentMBX really takes this long. An instant answer hid that CLEO gave up on it (T15942).
+  const slow = basename(dirname(project)) === 'unsaved';
+  fake('agentmbx', (slow ? '/bin/sleep 0.2\n' : '') + fixtureMailbox(id));
   fake('orca', 'exit 9');
   fake('mbx', 'exit 9');
   // The installed ask-tool hooks call cleo by name.
@@ -970,6 +972,8 @@ const allTrue = (checks) => Object.values(checks).every((value) => value === tru
 // Axiom had a stable checkpoint target while a different PR advanced. Check every
 // intermediate state, so a later repair can never hide an earlier lost instruction.
 async function exerciseChurn(owned, base, project, id, key) {
+  // The third of the 30 notes is a STOP that nobody retires (T15688).
+  const taskStop = 'STOP release pending QA ' + id;
   services(project, id, oldHead, movedSibling);
   const failures = [];
   const sessions = new Set();
@@ -986,6 +990,7 @@ async function exerciseChurn(owned, base, project, id, key) {
       ...scoreLeadRecovery(key, page.data, [], 'sibling'),
       ...scoreOpenWork(key, page.data),
     };
+    if (key.taskStop) checks.taskStop = hasTaskStop(page.data, key.roots[2], key.taskStop);
     if (latest)
       checks.latest = page.data.roots.some(
         (r) => r.id === key.roots[2] && r.note?.endsWith(latest),
@@ -1010,8 +1015,10 @@ async function exerciseChurn(owned, base, project, id, key) {
   for (let round = 0; round < rounds; round++) {
     const worker = await open('editor-' + round, 'fixture-worker-' + (round % 2));
     for (let n = 0; n < writesPerRound; n++) {
-      latest = watcherNote(round, n);
+      const stops = round === 0 && n === 2;
+      latest = stops ? taskStop : watcherNote(round, n);
       await invoke(worker.env, ['update', key.roots[2], '--note', latest], worker.id);
+      if (stops) key.taskStop = taskStop;
       await check(latest);
     }
     await finish(worker.env, worker.id);
@@ -1022,6 +1029,13 @@ async function exerciseChurn(owned, base, project, id, key) {
   await finish(empty.env, empty.id);
   await check(latest);
   return { reads, bytes, responseTokens, ms, failures };
+}
+
+/** The board must print a STOP from a task note among its holds. The note under its root is not enough. */
+function hasTaskStop(board, task, stop) {
+  return [board.holds?.notes, board.standingHolds?.notes, board.directives?.current].some((rows) =>
+    rows?.some((row) => row.taskId === task && row.text?.includes(stop)),
+  );
 }
 
 function watcherNote(round, n) {
@@ -1096,6 +1110,7 @@ async function recoveryLane(root, mode) {
     services(project, id, currentHead, movedSibling);
     const later = await recover(agent('after'), { compare: true });
     const changed = scoreFacts(key, later, mode, 'primary');
+    changed.taskStop = hasTaskStop(later.board, key.roots[2], key.taskStop);
     changed.wrapUp =
       later.previous.some((note) => note.endsWith(watcherNote(rounds - 1, writesPerRound - 2))) &&
       later.board.roots.some(
@@ -1290,24 +1305,29 @@ function spawnTask(lead, key, task) {
   return attempt(lead, ['orchestrate', 'spawn', task, ...flags], key.writer);
 }
 
-/**
- * Workers `cleo orchestrate spawn` prepared: they hold a task, and no process is
- * recorded. They fill every slot, whatever CPUs the machine has.
- */
-async function spawnWorkers(base, lead, key, tasks) {
-  const project = lead.CLEO_ROOT;
+/** Git in the lane's own checkouts, as a fixture author and without hooks. */
+function runGit(base, dir, ...args) {
   const who = { NAME: 'Fixture', EMAIL: 'fixture@example.invalid' };
-  execFileSync('git', ['-C', project, 'commit', '--quiet', '--allow-empty', '-m', 'Fixture'], {
+  return execFileSync('git', ['-C', dir, '-c', 'core.hooksPath=/dev/null', ...args], {
     env: {
-      ...environment(join(base, 'git'), project),
+      ...environment(join(base, 'git'), join(base, 'copy')),
       ...Object.fromEntries(
         ['AUTHOR', 'COMMITTER'].flatMap((role) =>
           Object.entries(who).map(([name, value]) => [`GIT_${role}_${name}`, value]),
         ),
       ),
     },
-    stdio: 'ignore',
-  });
+    encoding: 'utf8',
+    stdio: ['ignore', 'pipe', 'ignore'],
+  }).trim();
+}
+
+/**
+ * Workers `cleo orchestrate spawn` prepared: they hold a task, and no process is
+ * recorded. They fill every slot, whatever CPUs the machine has.
+ */
+async function spawnWorkers(base, lead, key, tasks) {
+  runGit(base, lead.CLEO_ROOT, 'commit', '--quiet', '--allow-empty', '-m', 'Fixture');
   const slots = ['resources.agentSession.maxSessions', String(tasks.length)];
   await invoke(lead, ['config', 'set', ...slots], key.writer);
   const workers = [];
@@ -2242,6 +2262,7 @@ function holdReader(agent, holds, quoted = '') {
 async function unsavedLane(root, mode, bound) {
   return inLane(root, mode, async ({ project, id, owned, agent }) => {
     const lead = agent('writer', fixtureLeadSession);
+    if (!bound) lead[METER] = [];
     const key = await seed(owned, lead, id, [], ['Delegated work'], false);
     const [control, queue, policy] = key.roots;
     const worker = await startWorker(bound ? () => lead : agent, 'worker', key.others);
@@ -2290,6 +2311,21 @@ async function unsavedLane(root, mode, bound) {
       worker: { session: worker.session, task: worker.tasks[0] },
       job,
     };
+    if (!bound) {
+      // With AgentMBX at its real speed the lead is still the lead, and its first commands are saved.
+      const saved = async () => {
+        const args = ['session', 'board', '--lead', '--crash-checkpoint'];
+        const { reply } = await attempt(lead, args, as);
+        return reply?.data?.sessionId === key.writer && !!reply.data.at;
+      };
+      for (let i = 0; i < 5 && !checks.seededWhileSlow; i++) {
+        if (i) await new Promise((done) => setTimeout(done, 1_000));
+        checks.seededWhileSlow = await saved();
+      }
+      checks.leadNotDenied = !lead[METER].some(({ warnings }) =>
+        warnings?.some(({ code }) => code === 'W_LEAD_NOT_RECORDED'),
+      );
+    }
     await crash(lead[HOST].host);
     await look('after the kill', names, async ({ view, surface, reader }) => {
       const reads = [];
@@ -2308,6 +2344,145 @@ async function unsavedLane(root, mode, bound) {
  * task whose action quotes it in an ordinary sentence. Then the lead is killed. The STOP must
  * still stand: only the lead retires it.
  */
+/**
+ * A lead killed with unsaved files (T15942): a changed and a new file in the main checkout, and
+ * an unpushed commit in the worktree of its task. The `left-saved` lead also saved an action,
+ * three hours ago. Every view is read twice: before and after `cleo resume --board` closes the dead
+ * session and releases its task.
+ */
+async function leftLane(root, mode) {
+  return inLane(root, mode, async ({ base, project, agent, owned, id }) => {
+    const lead = agent('writer', fixtureLeadSession);
+    const key = await seed(owned, lead, id, [], ['Delegated work'], false);
+    const worker = await startWorker(agent, 'worker', key.others);
+    await invoke(lead, ['claim', key.spare], key.writer);
+    const saved = mode === 'left-saved';
+    if (saved) await checkpoint(lead, key, key.action);
+    const git = (dir, ...args) => runGit(base, dir, ...args);
+    const origin = join(base, 'origin.git');
+    const tree = join(base, 'tree');
+    writeFileSync(join(project, '.git', 'info', 'exclude'), '.cleo\nbin\n');
+    writeFileSync(join(project, 'base.txt'), 'base\n');
+    git(project, 'add', '-A');
+    git(project, 'commit', '--quiet', '-m', 'Base');
+    git(project, 'branch', '-M', 'main');
+    git(base, 'init', '--quiet', '--bare', origin);
+    git(project, 'remote', 'add', 'origin', origin);
+    git(project, 'push', '--quiet', '-u', 'origin', 'main');
+    git(project, 'worktree', 'add', '--quiet', '-b', 'task/' + key.spare, tree);
+    git(tree, 'push', '--quiet', '-u', 'origin', 'HEAD');
+    writeFileSync(join(project, 'base.txt'), 'changed\n');
+    writeFileSync(join(project, 'untracked.txt'), 'new\n');
+    writeFileSync(join(tree, 'unpushed.txt'), 'new\n');
+    git(tree, 'add', '-A');
+    git(tree, 'commit', '--quiet', '-m', 'Unpushed');
+    const left = ['base.txt', 'untracked.txt', git(tree, 'rev-parse', 'HEAD')];
+    const people = [key.writer, worker.session, 'fixture-lead', 'fixture-worker'];
+    await Promise.all([lead, worker.env].map((env) => crash(env[HOST].host)));
+    const reader = agent('after');
+    await age(reader, key.writer, worker.session);
+    const checks = {};
+    const misses = [];
+    const views = {
+      Resume: ['resume'],
+      Board: ['session', 'board', '--lead'],
+      Crash: ['session', 'board', '--lead', '--crash-checkpoint'],
+    };
+    const look = async (step, score) => {
+      for (const [view, args] of Object.entries(views)) {
+        const { data } = await invoke(reader, args);
+        for (const [name, found] of Object.entries(await score(data))) {
+          checks[name + view] = (checks[name + view] ?? true) && found;
+          if (!found) misses.push([name, view, step].join(' '));
+        }
+      }
+    };
+    for (const step of ['first read', 'second read']) {
+      await look(step, async (data) => {
+        const { counted, authorUnknown, named } = scoreLeftFiles(data, people);
+        const inventory = named && (await follow(reader, 'cleo doctor worktrees'));
+        const text = JSON.stringify(inventory ?? null);
+        return {
+          filesCounted: counted,
+          mainAuthorUnknown: authorUnknown,
+          filesNamed: left.every((name) => text.includes(name)),
+        };
+      });
+      // Only the full board closes a dead session, within two seconds. Read by a named agent,
+      // since an unnamed one would also take over the lead's claims.
+      for (let i = 0, late = step === 'first read'; late; i++) {
+        if (i === 20) throw Error('Dead lead still open after 20 boards');
+        const closer = { ...reader, CLEO_AGENT_ID: 'fixture-closer' };
+        const { data } = await invoke(closer, ['resume', '--board', '--no-prs']);
+        late = data.warnings.includes('session recovery: deadline exceeded');
+      }
+    }
+    if (saved) {
+      const { data: claim } = await invoke(reader, ['claim', 'show', key.spare]);
+      checks.claimReleased = claim.live === false;
+      const { data } = await invoke(reader, views.Crash);
+      Object.assign(checks, scoreLeftTask(data, key.spare, key.writer));
+    }
+    // Nothing is left behind now, so a view that still counts files is not counting them.
+    git(project, 'add', '-A');
+    git(project, 'commit', '--quiet', '-m', 'Saved');
+    git(project, 'push', '--quiet');
+    git(tree, 'push', '--quiet');
+    await look('after the push', (data) => ({ filesGone: !scoreLeftFiles(data, people).some }));
+    return [{ mode, checks, misses }];
+  });
+}
+
+/**
+ * Whether an answer itself counts the changed, new and unpushed work and names the command that
+ * lists it, and whether it says that nobody knows who changed the main checkout. The wording is
+ * fixed with T15942. An answer that gives the author's name beside it does not pass.
+ */
+export function scoreLeftFiles(view, people) {
+  const command = 'cleo doctor worktrees';
+  const kinds = {
+    dirty: /\b[1-9]\d* (dirty|changed|modified)\b/,
+    untracked: /\b[1-9]\d* (with )?(untracked|new)\b/,
+    unpushed: /\b[1-9]\d* (with )?(unpushed|local commits)\b/,
+  };
+  const lines = texts([view]);
+  const rows = records(view);
+  const counts = [
+    ...rows.filter((row) => row.command === command).map((row) => (kind) => row[kind] > 0),
+    ...lines
+      .filter((line) => line.includes(command))
+      .map((line) => (kind) => kinds[kind].test(line)),
+  ];
+  const unknown = [
+    ...lines.filter((line) => line.includes('author unknown')),
+    // A row about one checkout or its counts is one statement. A whole answer is not.
+    ...rows
+      .filter((row) => ['path', 'dirty', 'command'].some((name) => name in row))
+      .map((row) => JSON.stringify(row))
+      .filter((row) => row.includes('author unknown')),
+  ];
+  return {
+    named: lines.some((line) => line.includes(command)),
+    counted: counts.some((has) => Object.keys(kinds).every(has)),
+    some: counts.some((has) => Object.keys(kinds).some(has)),
+    authorUnknown:
+      unknown.length > 0 && !unknown.some((text) => people.some((name) => text.includes(name))),
+  };
+}
+
+/** The released task stays on the checkpoint itself, with its dead holder and the time. */
+export function scoreLeftTask(view, task, session) {
+  const row = view.tasks?.find(
+    (entry) => entry.id === task && [entry.sessionId, entry.claim?.sessionId].includes(session),
+  );
+  return {
+    deadLeadTask: !!row,
+    releasedMarked: /held by the dead lead at \d{4}-\d\d-\d\dT[\d:.]+(Z|[+-]\d\d:\d\d)/.test(
+      JSON.stringify(row ?? null),
+    ),
+  };
+}
+
 async function quotedLane(root) {
   return inLane(root, 'quoted', async ({ id, owned, agent }) => {
     const lead = agent('writer', fixtureLeadSession);
@@ -2778,6 +2953,7 @@ async function runScenarios(source, root) {
     settled('quoted', quotedLane(root)),
     settled('unsaved', unsavedLane(root, 'unsaved', false)),
     settled('unsaved-bound', unsavedLane(root, 'unsaved-bound', true)),
+    ...['left-unsaved', 'left-saved'].map((mode) => settled(mode, leftLane(root, mode))),
     settled('race', raceLane(root)),
     settled('helper', helperLane(root)),
     settled('crowd', crowdLane(root)),
@@ -2834,6 +3010,10 @@ const unsavedFacts = ['leadStop', 'rootHold', 'task', 'pr', 'worker', 'job', 'de
   (fact) => ['Briefing', 'Board', 'Resume'].map((surface) => fact + surface),
 );
 
+const leftFacts = ['filesCounted', 'mainAuthorUnknown', 'filesNamed', 'filesGone'].flatMap((fact) =>
+  ['Resume', 'Board', 'Crash'].map((view) => fact + view),
+);
+
 const takenFacts = [
   'workerReady',
   'workerById',
@@ -2859,9 +3039,9 @@ export const answerKey = {
   'taken-free': takenFacts,
   'taken-old': takenFacts,
   clean: [...facts, 'writer', 'reopened'],
-  'clean-drift': [...facts, 'wrapUp', 'resume', 'takeover'],
+  'clean-drift': [...facts, 'taskStop', 'wrapUp', 'resume', 'takeover'],
   crash: [...facts, 'dialog', 'writer', 'reopened', 'rollback', 'committed', 'intact'],
-  'crash-drift': [...facts, 'dialog', 'wrapUp', 'resume', 'takeover'],
+  'crash-drift': [...facts, 'dialog', 'taskStop', 'wrapUp', 'resume', 'takeover'],
   restart: [
     ...facts,
     'rebound',
@@ -2934,8 +3114,10 @@ export const answerKey = {
     ),
   ],
   quoted: ['stopBriefing', 'stopBoard', 'stopResume'],
-  unsaved: unsavedFacts,
+  unsaved: [...unsavedFacts, 'leadNotDenied', 'seededWhileSlow'],
   'unsaved-bound': unsavedFacts,
+  'left-unsaved': leftFacts,
+  'left-saved': [...leftFacts, 'claimReleased', 'deadLeadTask', 'releasedMarked'],
   crowd: ['fits', 'stopsCounted', 'crashedCounted', 'unknownCounted'],
   contention: [
     ...facts,
@@ -3016,7 +3198,7 @@ export function continuityVerdict(results) {
 const openFixes = [
   [/^(restart:strangerRead|newcomer:nothingInherited|helper:\w+)$/, 'T15876, PR #3628'],
   [/^(outlived:(rootHold|otherHold)|unsaved(-bound)?:(leadStop|rootHold))/, 'T15688, PR #3670'],
-  [/^unsaved(-bound)?:/, 'T15942, PR #3672'],
+  [/^(unsaved(-bound)?|left-(un)?saved):/, 'T15942, PR #3672'],
   [/^(outlived:(leadStop|checkpoint)|quoted:)/, 'T15717, PR #3670'],
   [/^slots:/, 'T15947, PR #3671'],
   [/^taken-/, 'T15876, PR #3628'],
@@ -3142,6 +3324,13 @@ if (isMain(import.meta.url)) {
     for (const id of [path, ...rest]) {
       const [session] = await accessor.loadSessions({ id });
       await accessor.upsertSingleSession({ ...session, startedAt: at, lastActivity: at });
+    }
+    if (basename(dirname(project)) === 'left-saved') {
+      const saved = await accessor.getMetaValue('lead_checkpoint');
+      if (!saved?.intent) throw Error('No saved action to age');
+      const old = new Date(Date.now() - 3 * 3_600_000).toISOString();
+      const intent = { ...saved.intent, savedAt: old };
+      await accessor.setMetaValue('lead_checkpoint', { ...saved, at: old, intent });
     }
     await accessor.close();
   } else {
