@@ -2166,6 +2166,58 @@ describe('opening a badly damaged store (T15933)', () => {
     expect(readFileSync(`${store}-wal`, 'utf8')).toBe('committed rows no other file holds');
   });
 
+  describe.each([
+    'project',
+    'global',
+  ] as const)('a missing %s store beside a leftover WAL (T15977)', (scope) => {
+    const rows = 'committed rows no other file holds';
+    let target: string;
+
+    /** Remove the main file and its backups; leave only the WAL. */
+    async function lose(): Promise<void> {
+      await globalWithProjects();
+      target = scope === 'global' ? store : live;
+      rmSync(join(target, '..', 'backups'), { recursive: true, force: true });
+      for (const suffix of ['', '-wal', '-shm']) rmSync(target + suffix, { force: true });
+      writeFileSync(`${target}-wal`, rows);
+    }
+    const open = () =>
+      scope === 'global'
+        ? openDualScopeDbAtPath('global', target)
+        : openDualScopeDbAtPath('project', target, env.tempDir);
+
+    it('is refused as damaged and nothing is created or changed', async () => {
+      await lose();
+      await expect(open()).rejects.toMatchObject({
+        codeName: 'E_DB_CORRUPT',
+        fix: expect.stringContaining('cleo doctor repair-store'),
+      });
+      expect(existsSync(target)).toBe(false);
+      expect(readFileSync(`${target}-wal`, 'utf8')).toBe(rows);
+    });
+
+    it('has its WAL quarantined by repair, which never reports that nothing was wrong', async () => {
+      await lose();
+      const run = repairStore({ projectRoot: env.tempDir, cwd: env.tempDir, scope });
+      const receipt = await run.catch(() => undefined);
+      expect(receipt?.status).not.toBe('absent');
+      const kept = quarantined(target).map((dir) => join(target, '..', 'quarantine', dir));
+      expect(kept).toHaveLength(1);
+      expect(readFileSync(join(kept[0] ?? '', 'cleo.db-wal'), 'utf8')).toBe(rows);
+    });
+
+    it.each([
+      ['no WAL', undefined],
+      ['an empty WAL', ''],
+    ])('opens as a first use with %s', async (_name, wal) => {
+      await lose();
+      rmSync(`${target}-wal`);
+      if (wal !== undefined) writeFileSync(`${target}-wal`, wal);
+      getDualScopeNativeDb(await open());
+      expect(statSync(target).size).toBeGreaterThan(0);
+    });
+  });
+
   it('keeps the WAL of an emptied store, and never replays it over the repaired one', async () => {
     await globalWithProjects();
     const writer = new DatabaseSync(store);

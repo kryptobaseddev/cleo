@@ -279,6 +279,51 @@ describe.skipIf(!existsSync(CLI_DIST))('a damaged store', () => {
     }
   }, 180_000);
 
+  it.each(
+    (['global', 'project'] as const).flatMap((scope) =>
+      [true, false].map((held) => ({ scope, held })),
+    ),
+  )('a missing $scope store beside its WAL is refused, not replaced (held: $held, T15977)', async ({
+    scope,
+    held,
+  }) => {
+    initProjects();
+    const file = scope === 'global' ? store : projectStore();
+    const script = join(sandbox, 'cleo.js');
+    writeFileSync(
+      script,
+      "const d=new (require('node:sqlite').DatabaseSync)(process.argv[2]);d.exec('PRAGMA journal_mode=WAL;PRAGMA wal_autocheckpoint=0;CREATE TABLE only_in_wal(v);INSERT INTO only_in_wal VALUES(42)');process.stdout.write('go');setInterval(()=>{},1e6)",
+    );
+    const writer = spawn('node', [script, file], { stdio: ['ignore', 'pipe', 'ignore'] });
+    const exited = new Promise<void>((done) => writer.once('close', () => done()));
+    await new Promise<void>((ready) => writer.stdout.once('data', () => ready()));
+    try {
+      if (!held) {
+        writer.kill('SIGKILL');
+        await exited;
+      }
+      const wal = readFileSync(`${file}-wal`);
+      rmSync(file);
+      for (const command of ['backup add', 'show T1', 'maintain', 'doctor', 'briefing']) {
+        const { status, envelope } = cli(command);
+        // Recovery information stays readable without the global store, but carries the warning.
+        if (scope === 'global' && command === 'briefing')
+          expect(envelope.meta?.warnings, command).toContainEqual(
+            expect.objectContaining({ code: 'W_DB_DAMAGED' }),
+          );
+        else {
+          expect(status, command).not.toBe(0);
+          expect(envelope.error?.codeName, command).toBe('E_DB_CORRUPT');
+        }
+        expect(existsSync(file), command).toBe(false);
+        expect(readFileSync(`${file}-wal`).equals(wal), command).toBe(true);
+      }
+    } finally {
+      writer.kill('SIGKILL');
+      await exited;
+    }
+  }, 180_000);
+
   it.each([
     { damaged: ['global'], from: 'elsewhere' },
     { damaged: ['project'], from: 'one' },
