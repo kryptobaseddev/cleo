@@ -189,6 +189,11 @@ describe('heavyHookBriefingWarning', () => {
     expect(warning).toMatch(/claude-code \(missing\), codex \(blocked\):/);
     expect(warning).not.toMatch(/kimi|opencode/);
     expect(warning).toMatch(/Remedy: cleo doctor heavy-command-hook --fix/);
+    expect(warning).toContain(
+      'Open questions of a crashed Claude Code lead can also stay unknown until cleo doctor heavy-command-hook --fix or cleo upgrade has run in this project.',
+    );
+    const codex = fakeApi([], [inspection('codex', 'blocked')]);
+    expect(await heavyHookBriefingWarning(project, { api: codex })).not.toContain('Open questions');
     // The briefing skips the git checks (review LOW-5); doctor keeps them.
     expect(api.inspectOptions).toEqual([{ gitChecks: false }]);
   });

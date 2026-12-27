@@ -305,6 +305,10 @@ export async function heavyHookBriefingWarning(
   const list = problems.map((p) => `${p.provider} (${p.state})`).join(', ');
   return (
     `Heavy-command hook not in place for ${list}: agent-run tests, builds and typechecks ` +
-    `bypass the machine-wide resource budget. Remedy: ${HEAVY_HOOK_FIX}`
+    `bypass the machine-wide resource budget. Remedy: ${HEAVY_HOOK_FIX}` +
+    // The question hooks ship beside the heavy-command hook, for Claude Code only (T15705).
+    (problems.some((p) => p.provider === 'claude-code')
+      ? `. Open questions of a crashed Claude Code lead can also stay unknown until ${HEAVY_HOOK_FIX} or cleo upgrade has run in this project.`
+      : '')
   );
 }
