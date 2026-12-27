@@ -110,7 +110,7 @@ export interface OperationDef {
    * lists nor executes these ops. The remote `cleo-rpc` handler refuses the call
    * unless the caller carries a signed confirm ticket bound to the op, the
    * args hash, caller, org, project and expiry (consumed once), on top of
-   * `cleo:write` and an owner-certified caller or mutation grant.
+   * `cleo:write` and a verified mutation grant.
    * Absent / `false` means no confirm ticket is needed.
    *
    * @see Unified MCP Hub architecture v1.3, section 5.1 and rule R5

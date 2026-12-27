@@ -7,8 +7,8 @@
  * sender to {@link createCleoRpcHandler}, which:
  *
  *   0. refuses any sender whose key id is not in `allowedSenderKeyIds` (the
- *      Nexus virtual host key). The envelope body is only trusted for what the
- *      authenticated sender asserts (scopes, owner certification);
+ *      Nexus virtual host key). The body is trusted only for the scopes the
+ *      authenticated sender asserts; `caller.owner_certified` grants nothing;
  *   1. validates the {@link CleoRpcRequest} envelope shape;
  *   2. applies the SAME default-deny `mcpExposed` filter as stdio MCP
  *      ({@link exposedOperations}) AND an explicit remote allowlist
@@ -21,8 +21,8 @@
  *      agent-identity params that differ from `caller.agent_label`;
  *   5. enforces R5 authorization:
  *      - query ops need `cleo:read`;
- *      - mutate ops need `cleo:write` AND an owner-certified caller or a
- *        verified owner-signed mutation grant whose verified claims bind
+ *      - mutate ops need `cleo:write` AND a verified owner-signed mutation
+ *        grant whose verified claims bind
  *        exp / org / project / agent (and op / args when bound, single-use jti);
  *        without one the result is a non-waking `ask` that is NEVER queued;
  *      - approval-gated ops (`mcpApprovalRequired`: `tasks.delete`,
@@ -308,7 +308,7 @@ export interface CleoRpcAuth {
   senderAddress?: string;
 }
 
-/** An owner-signed grant that lets a non-certified caller run a mutate op. */
+/** An owner-signed grant that lets a remote caller run a mutate op. */
 export interface CleoRpcMutationGrant {
   /** Grant identifier issued by the owner (Nexus approvals queue). */
   grant_id: string;
@@ -421,9 +421,9 @@ export interface CleoRpcCaller {
   agent_label: string;
   /** Granted scopes, e.g. `['cleo:read']`. */
   scopes: string[];
-  /** True when the caller session is owner-certified (trusted only from an authenticated sender). */
+  /** Wire compatibility only: Nexus always sends false, and the host never trusts it. */
   owner_certified: boolean;
-  /** Owner-signed mutation grant, when the caller is not owner-certified. */
+  /** Owner-signed mutation grant; every mutate op needs one. */
   mutation_grant?: CleoRpcMutationGrant;
   /** Signed, arg-bound confirm ticket for approval-gated ops (A-tools). */
   confirm_ticket?: string;
@@ -653,7 +653,7 @@ export interface CleoRpcHandlerOptions {
   maxCacheEntries?: number;
   /**
    * Verifies owner-signed mutation grants. When absent, grants are never
-   * accepted (fail closed) and only owner-certified callers may mutate.
+   * accepted (fail closed) and no caller may mutate.
    */
   verifyMutationGrant?: MutationGrantVerifier;
   /**
@@ -1423,34 +1423,24 @@ export function createCleoRpcHandler(
         }
       }
 
-      let grantUse: null | {
-        jti: string;
-        exp: number;
-        delegationRuleId?: string;
-        delegatorOwnerId?: string;
-        forceClaim?: boolean;
-      } = null;
-      if (!c.owner_certified) {
-        const g = await checkGrant(req, def, replayable);
-        if (g === 'lead-unavailable') {
-          return refuse(
-            'lead-delegation-unavailable',
-            req.rpc_id,
-            'Lead-delegated claim overrides are unavailable until Nexus lead registration lands in T15508',
-          );
-        }
-        if (g === false) {
-          // Non-waking ask. Nothing is stored: a later grant needs a fresh call.
-          return {
-            version: CLEO_RPC_VERSION,
-            status: 'ask',
-            reason: 'mutation-grant-required',
-            rpc_id: req.rpc_id,
-            tool,
-            wake: false,
-          };
-        }
-        grantUse = g;
+      const grantUse = await checkGrant(req, def, replayable);
+      if (grantUse === 'lead-unavailable') {
+        return refuse(
+          'lead-delegation-unavailable',
+          req.rpc_id,
+          'Lead-delegated claim overrides are unavailable until Nexus lead registration lands in T15508',
+        );
+      }
+      if (grantUse === false) {
+        // Non-waking ask. Nothing is stored: a later grant needs a fresh call.
+        return {
+          version: CLEO_RPC_VERSION,
+          status: 'ask',
+          reason: 'mutation-grant-required',
+          rpc_id: req.rpc_id,
+          tool,
+          wake: false,
+        };
       }
 
       let confirmUse: { jti: string; exp: number } | null = null;

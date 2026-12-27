@@ -770,13 +770,11 @@ describe('end to end: Nexus-signed tokens through createCleoRpcHandler', () => {
 
   it('allowedSenderKeyIds come from the published relay kids', async () => {
     const { rpc } = await wired();
-    expect(
-      (await rpc.handle(add(caller({ owner_certified: true })), { senderKeyId: 'nx-e2e-old' }))
-        .status,
-    ).toBe('ok');
-    expect(
-      (await rpc.handle(add(caller({ owner_certified: true })), { senderKeyId: 'other' })).status,
-    ).toBe('refused');
+    const c = caller({
+      mutation_grant: grantOf(signJws(nexusKey, CLEO_RPC_GRANT_TYP, grantClaims())),
+    });
+    expect((await rpc.handle(add(c), { senderKeyId: 'nx-e2e-old' })).status).toBe('ok');
+    expect((await rpc.handle(add(c), { senderKeyId: 'other' })).status).toBe('refused');
   });
 
   it('a Nexus single-use grant runs tasks.add once; its replay asks', async () => {
@@ -829,15 +827,25 @@ describe('end to end: Nexus-signed tokens through createCleoRpcHandler', () => {
     expect(calls).toHaveLength(1);
   });
 
-  it('a Nexus confirm ticket runs tasks.delete for an owner-certified caller once', async () => {
+  /** A single-use Nexus grant for the delete request built by `del`. */
+  const delGrant = (jti: string) =>
+    grantOf(
+      signJws(
+        nexusKey,
+        CLEO_RPC_GRANT_TYP,
+        grantClaims({ jti, op: 'tasks.delete', args_sha256: cleoRpcArgsSha256({ taskId: 'T1' }) }),
+      ),
+    );
+
+  it('a Nexus confirm ticket runs tasks.delete once, even under a second grant', async () => {
     const { rpc, calls } = await wired();
     const ticket = signJws(nexusKey, CLEO_RPC_CONFIRM_TYP, confirmClaims());
-    const c = caller({ owner_certified: true, confirm_ticket: ticket });
-    expect(await rpc.handle(del(c), AUTH)).toMatchObject({
+    const c = (jti: string) => caller({ mutation_grant: delGrant(jti), confirm_ticket: ticket });
+    expect(await rpc.handle(del(c('gj-del-1')), AUTH)).toMatchObject({
       status: 'ok',
       tool: 'cleo_tasks_delete',
     });
-    expect(await rpc.handle(del(c, 'again'), AUTH)).toMatchObject({
+    expect(await rpc.handle(del(c('gj-del-2'), 'again'), AUTH)).toMatchObject({
       status: 'refused',
       reason: 'confirm-ticket-invalid',
     });
@@ -880,7 +888,10 @@ describe('end to end: Nexus-signed tokens through createCleoRpcHandler', () => {
     ];
     for (const t of tickets) {
       expect(
-        await rpc.handle(del(caller({ owner_certified: true, confirm_ticket: t })), AUTH),
+        await rpc.handle(
+          del(caller({ mutation_grant: delGrant('gj-del'), confirm_ticket: t })),
+          AUTH,
+        ),
       ).toMatchObject({
         status: 'refused',
         reason: 'confirm-ticket-invalid',

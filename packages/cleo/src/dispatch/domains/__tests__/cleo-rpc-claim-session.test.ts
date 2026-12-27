@@ -23,7 +23,11 @@ import {
   reviewerIsAuthor,
 } from '@cleocode/core/tasks/review-verdict';
 import { createGatewayHandler, type GatewayHandler } from '@cleocode/runtime/gateway/dispatch';
-import { type CleoRpcRequest, createCleoRpcHandler } from '@cleocode/runtime/gateway/mcp';
+import {
+  type CleoRpcRequest,
+  createCleoRpcHandler,
+  type MutationGrantVerifier,
+} from '@cleocode/runtime/gateway/mcp';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { TasksHandler } from '../tasks.js';
 
@@ -33,6 +37,18 @@ const KEY = 'nx-relay-1';
 const AUTH = { senderKeyId: KEY };
 const SES_HOST = 'ses_20261212000001_hostaa';
 const SES_REMOTE = 'ses_20261212000002_remote';
+/** Accepts the fixture grant, including the claim overrides these tests use. */
+const verifyMutationGrant: MutationGrantVerifier = (_grant, request) => ({
+  exp: Math.floor(Date.now() / 1000) + 300,
+  org_id: ORG,
+  project_id: PROJ,
+  agent_label: request.caller.agent_label,
+  delegated_by: 'owner',
+  delegator: { owner_id: 'owner-1' },
+  rule_id: 'rule-1',
+  rule_operations: ['tasks.claim:force', 'tasks.unclaim:force'],
+});
+const TRUST = { allowedSenderKeyIds: [KEY], expectedOwnerId: 'owner-1', verifyMutationGrant };
 
 describe('cleo-rpc tasks.claim / tasks.unclaim with a resolved caller session (T14847)', () => {
   let env: TestDbEnv;
@@ -89,7 +105,12 @@ describe('cleo-rpc tasks.claim / tasks.unclaim with a resolved caller session (T
       project_id: PROJ,
       agent_label: 'kimi-dev',
       scopes: ['cleo:read', 'cleo:write'],
-      owner_certified: true,
+      owner_certified: false,
+      mutation_grant: {
+        grant_id: 'g1',
+        signature: 'sig',
+        expires_at: '2099-01-01T00:00:00.000Z',
+      },
     },
   });
 
@@ -97,7 +118,7 @@ describe('cleo-rpc tasks.claim / tasks.unclaim with a resolved caller session (T
     createCleoRpcHandler(gateway, {
       expectedOrgId: ORG,
       expectedProjectId: PROJ,
-      allowedSenderKeyIds: [KEY],
+      ...TRUST,
       resolveSession: (caller) => (caller.agent_label === 'kimi-dev' ? SES_REMOTE : null),
     });
 
@@ -272,7 +293,7 @@ describe('cleo-rpc tasks.claim / tasks.unclaim with a resolved caller session (T
     const rpc = createCleoRpcHandler(gateway, {
       expectedOrgId: ORG,
       expectedProjectId: PROJ,
-      allowedSenderKeyIds: [KEY],
+      ...TRUST,
     });
     expect(await rpc.handle(rpcReq('claim', 'k-none'), AUTH)).toMatchObject({
       status: 'refused',
@@ -296,7 +317,7 @@ describe('cleo-rpc tasks.claim / tasks.unclaim with a resolved caller session (T
       createCleoRpcHandler(gateway, {
         expectedOrgId: ORG,
         expectedProjectId: PROJ,
-        allowedSenderKeyIds: [KEY],
+        ...TRUST,
         resolveSession,
       });
 
@@ -342,7 +363,7 @@ describe('cleo-rpc tasks.claim / tasks.unclaim with a resolved caller session (T
       const rpc = createCleoRpcHandler(gateway, {
         expectedOrgId: ORG,
         expectedProjectId: PROJ,
-        allowedSenderKeyIds: [KEY],
+        ...TRUST,
       });
       expect(await rpc.handle(rpcReq('update', 'k-upd2', active), AUTH)).toMatchObject({
         status: 'refused',
@@ -355,7 +376,7 @@ describe('cleo-rpc tasks.claim / tasks.unclaim with a resolved caller session (T
       const rpc = createCleoRpcHandler(gateway, {
         expectedOrgId: ORG,
         expectedProjectId: PROJ,
-        allowedSenderKeyIds: [KEY],
+        ...TRUST,
         resolveSession: () => 'ses_20261212999999_nonexistent',
       });
       expect(await rpc.handle(rpcReq('update', 'k-upd3', active), AUTH)).toMatchObject({
