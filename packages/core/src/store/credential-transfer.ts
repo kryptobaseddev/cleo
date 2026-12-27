@@ -76,6 +76,7 @@ import {
   llmAccountToCredentialSync,
   upsertLlmAccount,
 } from './llm-accounts-accessor.js';
+import { assertStoreKeepsWal } from './restore-marker.js';
 import { installSchemaWriteGuard } from './worktree-build-guard.js';
 
 // ---------------------------------------------------------------------------
@@ -274,6 +275,7 @@ interface StoredRow {
 /** Open a database file, run `fn`, always close. Returns `fallback` when the file is absent. */
 function withDb<T>(dbPath: string | undefined, fallback: T, fn: (db: DatabaseSync) => T): T {
   if (dbPath === undefined || !fs.existsSync(dbPath)) return fallback;
+  assertStoreKeepsWal(dbPath);
   const db = new DatabaseSync(dbPath);
   try {
     installSchemaWriteGuard(db); // T12687

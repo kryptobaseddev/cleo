@@ -89,10 +89,12 @@ import {
 } from './resolve-migrations-folder.js';
 import {
   awaitStoreWritable,
+  heldStoreDamage,
   isStoreCorruption,
   openUnlessRestoring,
   readStoreDamageNotice,
   storeCorruptError,
+  storeHeldDamagedError,
 } from './restore-marker.js';
 import {
   AC_UID_GRAVEYARD,
@@ -265,12 +267,18 @@ export type StoreSyncMode = 'live' | 'off';
 /**
  * Refuse a command while the global store is stopped as damaged (T15933). Many commands
  * tolerate a failed global read, so without this they would report success on part of the data.
+ *
+ * @param allowHeld - Let a command that shows recovery information go on while another process
+ *   holds the damaged store; it then carries `W_DB_DAMAGED`.
  */
-export function assertGlobalStoreNotStopped(): void {
+export function assertGlobalStoreNotStopped(allowHeld = false): void {
   const path = resolveDualScopeDbPath('global');
   const notice = readStoreDamageNotice(path);
   // @sync-invariant none:local-only a damaged local store refuses commands until it is repaired
   if (notice?.state === 'stopped') throw storeCorruptError(path, new Error(notice.message));
+  const held = allowHeld ? undefined : heldStoreDamage(path);
+  // @sync-invariant none:local-only a damaged local store refuses commands until it is repaired
+  if (held) throw held;
 }
 
 /** Stores whose possible-loss notice this process already reported. */
@@ -285,6 +293,9 @@ async function assertStoreUsable(path: string): Promise<void> {
   const notice = readStoreDamageNotice(path);
   // @sync-invariant none:local-only corrupt local store opening or recovery was refused
   if (notice?.state === 'stopped') throw storeCorruptError(path, new Error(notice.message));
+  const held = heldStoreDamage(path);
+  // @sync-invariant none:local-only corrupt local store opening or recovery was refused
+  if (held) throw held;
   if (notice && !_lossReported.has(path)) {
     _lossReported.add(path);
     const { pushWarning } = await import('../output.js');
@@ -349,7 +360,19 @@ async function recoverCorruptOpen(
       : await openDualScopeDbAtPath('global', path, cwd, retry);
   } catch (error) {
     if (error instanceof CleoError && /E_WT_STORE_REWRITE/.test(error.message)) throw error;
-    if (error instanceof CleoError && error.codeName === 'E_STORE_IN_USE') throw error;
+    if (error instanceof CleoError && error.codeName === 'E_STORE_IN_USE') {
+      const held = storeHeldDamagedError(path, cause, error);
+      const { pushWarning } = await import('../output.js');
+      pushWarning({
+        // @sync-invariant none:local-only reports local damage; no replicated write rejection
+        code: 'W_DB_DAMAGED',
+        severity: 'warn',
+        message: `${held.message} This answer lacks whatever only that store holds. ${held.fix}`,
+        context: { target: path },
+      });
+      // @sync-invariant none:local-only corrupt local store opening or recovery was refused
+      throw held;
+    }
     // @sync-invariant none:local-only corrupt local store opening or recovery was refused
     throw storeCorruptError(path, error instanceof Error ? error : cause);
   }
