@@ -7,13 +7,14 @@
  * @task T15933
  */
 
-import { spawnSync } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
 import {
   chmodSync,
   existsSync,
   mkdirSync,
   mkdtempSync,
   readdirSync,
+  readFileSync,
   realpathSync,
   rmSync,
   statSync,
@@ -168,6 +169,46 @@ describe.skipIf(!existsSync(CLI_DIST))('a damaged store', () => {
     expect(cli('briefing').envelope.meta?.warnings ?? []).not.toContainEqual(
       expect.objectContaining({ code: 'W_DB_POSSIBLE_LOSS' }),
     );
+  }, 180_000);
+
+  it('names the process that holds the damaged store and what to close, on every command', async () => {
+    initProjects();
+    const script = join(sandbox, 'cleo.js');
+    writeFileSync(
+      script,
+      "const d=new (require('node:sqlite').DatabaseSync)(process.argv[2]);d.prepare('SELECT count(*) FROM nexus_project_registry').get();process.stdout.write('go');setInterval(()=>{},1e6)",
+    );
+    const holder = spawn('node', [script, store], { stdio: ['ignore', 'pipe', 'ignore'] });
+    const exited = new Promise<void>((done) => holder.once('close', () => done()));
+    await new Promise<void>((ready) => holder.stdout.once('data', () => ready()));
+    try {
+      writeFileSync(store, Buffer.alloc(statSync(store).size, 0xa5));
+      const before = readFileSync(store);
+      const fix = expect.stringMatching(
+        new RegExp(`^Close pid ${holder.pid} .*Then run: cleo doctor repair-store$`, 's'),
+      );
+      for (const command of ['maintain', 'doctor', 'session start', 'nexus projects list']) {
+        const { status, envelope } = cli(command);
+        expect(status, command).toBe(3);
+        expect(envelope, command).toMatchObject({
+          success: false,
+          error: { codeName: 'E_DB_CORRUPT', fix },
+        });
+      }
+      // Recovery information stays readable, but never without the warning.
+      for (const command of ['briefing', 'resume']) {
+        const { envelope } = cli(command);
+        expect(envelope.success, command).toBe(true);
+        const warnings = envelope.meta?.warnings?.filter((w) => w.code === 'W_DB_DAMAGED');
+        expect(warnings, command).toHaveLength(1);
+        expect(warnings?.[0]?.message, command).toContain(`pid ${holder.pid} `);
+        expect(warnings?.[0]?.message, command).toContain('Then run: cleo doctor repair-store');
+      }
+      expect(readFileSync(store).equals(before)).toBe(true);
+    } finally {
+      holder.kill('SIGKILL');
+      await exited;
+    }
   }, 180_000);
 
   it.each([

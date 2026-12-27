@@ -629,7 +629,14 @@ export async function dispatchFromCli(
       cliError(
         error.message,
         3,
-        { name: 'E_DB_CORRUPT', fix: 'cleo doctor repair-store' },
+        {
+          name: 'E_DB_CORRUPT',
+          // A store another process holds says what to close first (T15933).
+          fix:
+            'fix' in error && typeof error.fix === 'string'
+              ? error.fix
+              : 'cleo doctor repair-store',
+        },
         { operation: outputOpts?.operation ?? `${domain}.${operation}` },
       );
       process.exitCode = 3;

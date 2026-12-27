@@ -363,6 +363,44 @@ export function storeCorruptError(target: string, cause: Error): CleoError {
   });
 }
 
+/** How long one finding of a held damaged store answers every open in this process. */
+const HELD_DAMAGE_MS = 10_000;
+
+/** Damaged stores another process held open, as this process last found them. */
+const _heldDamage = new Map<string, { error: CleoError; until: number }>();
+
+/**
+ * The error for a damaged store that another process still has open: it cannot be repaired
+ * yet, so it names the holder and what to close before the recovery command (T15933).
+ * Later opens in the same command reuse it ({@link heldStoreDamage}) instead of probing again.
+ *
+ * @param target - Canonical path of the store.
+ * @param damage - What SQLite or the inspection reported.
+ * @param inUse - The E_STORE_IN_USE refusal naming the holder.
+ */
+export function storeHeldDamagedError(target: string, damage: Error, inUse: CleoError): CleoError {
+  // @sync-invariant none:local-only refused local file recovery; no replicated row was written
+  const error = new CleoError(
+    ExitCode.FILE_ERROR,
+    `E_DB_CORRUPT: ${target}: the store is damaged (${damage.message}) and cannot be repaired until no other process has it open. ${inUse.message.replace('E_STORE_IN_USE: ', '')}`,
+    {
+      codeName: 'E_DB_CORRUPT',
+      fix: `${inUse.fix} Then run: cleo doctor repair-store`,
+      cause: inUse,
+    },
+  );
+  _heldDamage.set(target, { error, until: Date.now() + HELD_DAMAGE_MS });
+  return error;
+}
+
+/** The held-and-damaged finding for a store that still answers opens in this process. */
+export function heldStoreDamage(target: string): CleoError | undefined {
+  const held = _heldDamage.get(target);
+  if (held && Date.now() < held.until) return held.error;
+  _heldDamage.delete(target);
+  return;
+}
+
 /** Recognize native corruption and corruption wrapped by a domain opener. */
 export function isStoreCorruption(error: Error): boolean {
   return (
