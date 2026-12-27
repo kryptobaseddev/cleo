@@ -1411,9 +1411,11 @@ export async function syncClaudeCodeHeavyCommandHook(
 }
 
 /**
- * Source of the opencode plugin. opencode runs plugins in-process:
- * `tool.execute.before` may replace `output.args`, and
- * `tool.execute.after` may extend the tool's output. The plugin skips calls
+ * Source of the opencode plugin, one file for both majors: OpenCode 1 calls
+ * `server` for a hooks object, OpenCode 2 calls `setup` and refuses a file
+ * without that default definition (T15966). opencode runs plugins in-process:
+ * the before hook may replace the tool's arguments, and the after hook may
+ * extend its output. The plugin skips calls
  * with no {@link HEAVY_TOOL_WORDS} word, asks
  * `cleo hook heavy-command --provider opencode` for the rest, applies a
  * rewrite and its longer timeout, and appends the hook's context line to the
@@ -1446,28 +1448,60 @@ export function opencodeHeavyCommandPluginSource(): string {
     '  });',
     '}',
     '',
+    '/** What to change in a shell call: {} for a light command, or when cleo cannot answer. */',
+    'async function route(callID, args, cwd) {',
+    "  if (typeof args?.command !== 'string' || !HEAVY.test(args.command)) return {};",
+    "  if (process.env.CLEO_HEAVY_COMMAND_HOOK === 'off') return {};",
+    '  try {',
+    "    const text = await ask({ tool_name: 'bash', tool_input: args, cwd });",
+    "    const answer = JSON.parse(text || '{}');",
+    "    if (typeof answer.context === 'string' && callID) contexts.set(callID, answer.context);",
+    '    return {',
+    "      ...(typeof answer.command === 'string' && { command: answer.command }),",
+    "      ...(typeof answer.timeout === 'number' && { timeout: answer.timeout }),",
+    '    };',
+    '  } catch {',
+    '    return {}; // Fail open.',
+    '  }',
+    '}',
+    '',
+    'function takeContext(callID) {',
+    '  const context = contexts.get(callID);',
+    '  contexts.delete(callID);',
+    '  return context;',
+    '}',
+    '',
+    '// OpenCode 1: a function that returns its hooks.',
     'export const CleoHeavyCommand = async ({ directory }) => ({',
     "  'tool.execute.before': async (input, output) => {",
-    "    if (input?.tool !== 'bash' || typeof output?.args?.command !== 'string') return;",
-    "    if (process.env.CLEO_HEAVY_COMMAND_HOOK === 'off') return;",
-    '    if (!HEAVY.test(output.args.command)) return;',
-    '    try {',
-    "      const text = await ask({ tool_name: 'bash', tool_input: output.args, cwd: directory });",
-    "      const answer = JSON.parse(text || '{}');",
-    "      if (typeof answer.command === 'string') output.args.command = answer.command;",
-    "      if (typeof answer.timeout === 'number') output.args.timeout = answer.timeout;",
-    "      if (typeof answer.context === 'string' && input.callID) contexts.set(input.callID, answer.context);",
-    '    } catch {',
-    '      // Fail open.',
-    '    }',
+    "    if (input?.tool !== 'bash' || !output?.args) return;",
+    '    Object.assign(output.args, await route(input.callID, output.args, directory));',
     '  },',
     "  'tool.execute.after': async (input, output) => {",
-    '    const context = input?.callID ? contexts.get(input.callID) : undefined;',
-    '    if (context === undefined) return;',
-    '    contexts.delete(input.callID);',
-    "    if (typeof output?.output === 'string') output.output += '\\n\\n' + context;",
+    '    const context = takeContext(input?.callID);',
+    "    if (context && typeof output?.output === 'string') output.output += '\\n\\n' + context;",
     '  },',
     '});',
+    '',
+    '// OpenCode 2: a default definition whose setup registers hooks (T15966).',
+    'async function setup(ctx) {',
+    "  if (typeof ctx?.tool?.hook !== 'function') return;",
+    "  await ctx.tool.hook('execute.before', async (event) => {",
+    "    if ((event.tool !== 'shell' && event.tool !== 'bash') || !event.input) return;",
+    '    const cwd = event.input?.workdir ?? ctx.location?.directory;',
+    '    event.input = { ...event.input, ...(await route(event.id, event.input, cwd)) };',
+    '  });',
+    "  await ctx.tool.hook('execute.after', (event) => {",
+    '    const context = takeContext(event.id);',
+    "    if (!context || event.status !== 'completed') return;",
+    '    const { content } = event.result;',
+    "    const added = { type: 'text', text: context };",
+    "    if (typeof content === 'string') event.result = { ...event.result, content: content + '\\n\\n' + context };",
+    '    else if (Array.isArray(content)) event.result = { ...event.result, content: [...content, added] };',
+    '  });',
+    '}',
+    '',
+    "export default { id: 'cleo-heavy-command', server: CleoHeavyCommand, setup };",
     '',
   ].join('\n');
 }
