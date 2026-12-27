@@ -204,8 +204,15 @@ describe.skipIf(!existsSync(join(PKG, 'dist/cli/index.js')))(
       expect(runs.flatMap(({ told }) => told)[0]?.message).toContain('no single agent session id');
       expect(await saved()).toBeUndefined();
       await addSession(OTHER, 'builder');
-      expect((await cleo(OTHER, null)).codes).toEqual([]);
-      expect((await cleo(OTHER, null)).codes).toEqual([]);
+      // A declared lead hears it without a check, so a stuck AgentMBX cannot hold it up.
+      seat('here', 5);
+      const role = { CLEO_AGENT_ROLE: 'lead' };
+      const declared = [await cleo(OTHER, null, role), await cleo(OTHER, null, role)];
+      expect(declared.map(({ codes }) => codes)).toEqual([['W_LEAD_SEAT_UNVERIFIED'], []]);
+      seat('here', 0.17);
+      await addSession('ses_20261227000002_third0', 'third');
+      expect((await cleo('ses_20261227000002_third0', null)).codes).toEqual([]);
+      expect((await cleo('ses_20261227000002_third0', null)).codes).toEqual([]);
     }, 60_000);
 
     it('tells each of two alternating sessions once, and again when the state changes', async () => {

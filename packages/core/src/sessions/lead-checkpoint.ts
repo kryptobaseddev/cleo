@@ -36,6 +36,7 @@ import { getDb } from '../store/sqlite.js';
 import { tryCompareAndSetMetaValue } from '../store/sqlite-data-accessor.js';
 import { tasks } from '../store/tasks-schema.js';
 import { isLeadQueue, newestLeadHandoff, parseLeadCheckpointNote } from './handoff-note.js';
+import { NO_CONVERSATION, type Notice, notSavedNotice, showNotice } from './lead-notice.js';
 import type { observeLeadSeat, WaitSeat } from './resume-lead.js';
 import { isValidSessionId } from './session-id.js';
 import { TERMINAL_KEY_SOURCES } from './terminal-identity.js';
@@ -1286,93 +1287,9 @@ export function takeLeadActionReminder(
   }
 }
 
-/** What each caller (`<session>:<conversation>`) was last told. `text` is still to be shown. */
-const notices = z.record(
-  z.string(),
-  z.object({
-    issuedAt: z.number(),
-    code: z.string(),
-    state: z.string(),
-    text: z.string().optional(),
-  }),
-);
-type Notice = { code: string; state: string; text: string };
-/** A notice that waited longer than this is checked again before anyone sees it. */
-const NOTICE_WAIT_MS = 10 * 60_000;
-/** How long, and for how many callers, CLEO remembers what it said. */
-const NOTICE_KEPT_MS = 7 * 24 * 60 * 60_000;
-const NOTICES_KEPT = 200;
-
-/**
- * Tell each caller once per state that its lead state is not saved (T15942). A notice no
- * response can still carry, after the output budget or at a turn end, waits for the caller's
- * next command. Without `notice` this shows only such a waiting one. `null` forgets the state:
- * the caller is the recorded lead, so losing the seat later is news again.
- */
-async function showNotice(
-  root: string,
-  session: Session,
-  now: number,
-  output: AbortSignal | 'closed' | undefined,
-  notice?: Notice | null,
-): Promise<void> {
-  const key = 'lead_binding_warning';
-  const caller = `${session.id}:${reminderAddress(root, process.env)?.binding.slice(0, 16) ?? ''}`;
-  const accessor = await getTaskAccessor(root);
-  for (let attempt = 0; attempt < 3; attempt++) {
-    const raw = await accessor.getMetaValue<unknown>(key);
-    const parsed = notices.safeParse(raw);
-    const { [caller]: last, ...others } = parsed.success ? parsed.data : {};
-    const expired = !!last?.text && now - last.issuedAt >= NOTICE_WAIT_MS;
-    if (notice === null ? !last : notice === undefined ? !last?.text || expired : false) return;
-    // An unanswered check says nothing new about a caller that already got a notice.
-    if (
-      notice &&
-      last &&
-      !expired &&
-      (last.state === notice.state || notice.code === 'W_LEAD_SEAT_UNVERIFIED')
-    )
-      return;
-    const next = notice ?? last;
-    const shown = output !== 'closed' && !output?.aborted;
-    const kept = Object.entries(others)
-      .filter(([, { issuedAt }]) => now - issuedAt < NOTICE_KEPT_MS)
-      .sort(([, a], [, b]) => b.issuedAt - a.issuedAt)
-      .slice(0, NOTICES_KEPT);
-    const outcome = await tryCompareAndSetMetaValue(
-      root,
-      key,
-      raw,
-      {
-        ...Object.fromEntries(kept),
-        ...(notice !== null &&
-          next && {
-            [caller]: {
-              issuedAt: now,
-              code: next.code,
-              state: next.state,
-              ...(!shown && { text: next.text }),
-            },
-          }),
-      },
-      shown ? {} : { busyTimeoutMs: DIRTY_MARK_WAIT_MS },
-    );
-    // Another caller's notice was stored in between.
-    if (outcome === 'superseded') continue;
-    if (shown && notice !== null && next?.text)
-      pushWarning({ code: next.code, message: next.text });
-    return;
-  }
-}
-
-/** The notice for a session that may be the lead, but whose state CLEO cannot save. */
-function notSavedNotice(because: string, fix: string): Notice {
-  return {
-    // @sync-invariant none:local-only This advisory refuses nothing. The next command checks again.
-    code: 'W_LEAD_SEAT_UNVERIFIED',
-    state: because,
-    text: `The lead state of this session is not being saved, because ${because}. ${fix} Until then keep each next step with cleo update <task> --note "<next step>".`,
-  };
+/** The `<session>:<conversation>` whose notices {@link showNotice} remembers. */
+function noticeCaller(root: string, session: Session): string {
+  return `${session.id}:${reminderAddress(root, process.env)?.binding.slice(0, 16) ?? ''}`;
 }
 
 /** Only name an earlier owner in this conversation if it is also the live verified lead. */
@@ -1538,7 +1455,7 @@ export async function refreshLeadCrashCheckpoint(
   if (stored?.phase === 'ended' && stored.sessionId === sessionId) return 'not-lead';
   // Before the check, which may again be slower than the response. A verified owner has none.
   if (options.command && !(stored?.sessionId === sessionId && stored.seat))
-    await showNotice(projectRoot, session, nowMs, options.output);
+    await showNotice(projectRoot, noticeCaller(projectRoot, session), nowMs, options.output);
   const checkedAt = stored?.sessionId === sessionId && stored.seat && stored.seatCheckedAt;
   // One full wait a minute is enough: a timeout in between keeps the seat as it was.
   const quick =
@@ -1576,7 +1493,7 @@ export async function refreshLeadCrashCheckpoint(
       if (role === 'lead' || maybeLead)
         await showNotice(
           projectRoot,
-          session,
+          noticeCaller(projectRoot, session),
           nowMs,
           output,
           seat.timedOut
@@ -1584,15 +1501,12 @@ export async function refreshLeadCrashCheckpoint(
                 'AgentMBX did not answer in time',
                 `If you lead this project, test it with agentmbx lead state --project ${projectRoot}. Each command checks again and saves once it answers.`,
               )
-            : notSavedNotice(
-                'this shell has no single agent session id to compare with the live lead',
-                'If you lead this project, run cleo from inside the agent session that cleo session board --lead names.',
-              ),
+            : NO_CONVERSATION,
         );
     } else {
       await showNotice(
         projectRoot,
-        session,
+        noticeCaller(projectRoot, session),
         nowMs,
         output,
         await bindingNotice(projectRoot, session, seat),
@@ -1601,7 +1515,8 @@ export async function refreshLeadCrashCheckpoint(
     return seat.reason;
   }
 
-  if (options.command) await showNotice(projectRoot, session, nowMs, options.output, null);
+  if (options.command)
+    await showNotice(projectRoot, noticeCaller(projectRoot, session), nowMs, options.output, null);
   const due = (at: string | null | undefined, throttle: number): boolean =>
     options.force === true || !at || nowMs - Date.parse(at) >= throttle;
   const turnEnd = options.external === true;

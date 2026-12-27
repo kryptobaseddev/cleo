@@ -317,28 +317,33 @@ export async function heartbeatProjectSession(
 const SHELL_CHECK_MS = 10 * 60_000;
 
 /**
- * Whether to check a shell without a provider id for a lead whose state is not saved (T15942).
- * An unnamed shell never leads, and a named one asks rarely, so plain updates stay light.
+ * Whether to ask AgentMBX about a shell without a provider id (T15942). A declared lead is told
+ * without a check that its state is not saved. An unnamed shell never leads, and a named one
+ * asks rarely, so plain updates stay light (T15739).
  */
 async function checksShell(
   projectRoot: string,
   sessionId: string,
   nowMs: number,
+  output?: AbortSignal,
 ): Promise<boolean> {
+  const { NO_CONVERSATION, showNotice } = await import('../sessions/lead-notice.js');
+  const caller = `${sessionId}:`;
+  if (process.env.CLEO_AGENT_ROLE === 'lead') {
+    await showNotice(projectRoot, caller, nowMs, output, NO_CONVERSATION);
+    return false;
+  }
   const session = await getSession(sessionId, projectRoot);
-  const named = session?.agentHandle || session?.agentIdentifier;
-  if (!named && process.env.CLEO_AGENT_ROLE !== 'lead') return false;
+  if (!session?.agentHandle && !session?.agentIdentifier) return false;
   const key = 'lead_shell_check';
-  const accessor = await getTaskAccessor(projectRoot);
-  const previous = await accessor.getMetaValue<Record<string, number>>(key);
+  const previous = await (await getTaskAccessor(projectRoot)).getMetaValue<Record<string, number>>(
+    key,
+  );
   const recent = Object.entries(previous ?? {}).filter(([, at]) => nowMs - at < SHELL_CHECK_MS);
   if (recent.some(([id]) => id === sessionId)) {
-    // The answer came after the last response: let this one show it.
-    const waiting =
-      await accessor.getMetaValue<Record<string, { text?: string }>>('lead_binding_warning');
-    return Object.entries(waiting ?? {}).some(
-      ([caller, { text }]) => caller.startsWith(`${sessionId}:`) && !!text,
-    );
+    // The answer may have come after the last response.
+    await showNotice(projectRoot, caller, nowMs, output);
+    return false;
   }
   const { tryCompareAndSetMetaValue } = await import('../store/sqlite-data-accessor.js');
   const next = { ...Object.fromEntries(recent), [sessionId]: nowMs };
@@ -366,7 +371,7 @@ export async function heartbeatLeadCheckpoint(
       ({ kind, envVar }) => kind === 'provider' && process.env[envVar],
     );
     if (!active && readPortableProjectId(projectRoot).status !== 'valid') return;
-    if (!active && !provider && !(await checksShell(projectRoot, sessionId, nowMs))) return;
+    if (!active && !provider && !(await checksShell(projectRoot, sessionId, nowMs, output))) return;
     const { refreshLeadCrashCheckpoint } = await import('../sessions/lead-checkpoint.js');
     const { trackBackgroundOp } = await import('../store/background-ops.js');
     // AgentMBX can answer after the response. Teardown then waits for the save (T15942).
