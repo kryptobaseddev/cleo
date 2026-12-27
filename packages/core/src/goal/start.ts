@@ -7,11 +7,9 @@ import {
   existsSync,
   mkdirSync,
   openSync,
-  readFileSync,
   realpathSync,
-  statSync,
 } from 'node:fs';
-import { isAbsolute, join } from 'node:path';
+import { join } from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
 import type {
   EngineResult,
@@ -26,8 +24,8 @@ import { ExitCode } from '@cleocode/contracts/exit-codes.js';
 import { GOAL_SLUG_REGEX } from '@cleocode/contracts/goal-contract-schema.js';
 import { GOAL_TICK_PROVIDER_ENV } from '@cleocode/contracts/goal-runtime.js';
 import { z } from 'zod';
-import { isWithin } from '../nexus/stored-roots.js';
 import { safeParseJson } from '../store/parsers.js';
+import { readDraft } from './draft-paths.js';
 import { resolveGoalStartBin } from './runtime.js';
 import type { GoalStartDecision } from './start-authority.js';
 import { goalHarnessOf, wireGoalHarness } from './start-wiring.js';
@@ -120,26 +118,6 @@ function recordRefusal(
   } finally {
     if (journal !== undefined) closeSync(journal);
   }
-}
-
-function readDraft(root: string, slug: string): string {
-  const config = join(root, '.cleo', 'goal-store.json');
-  const goals = existsSync(config)
-    ? z
-        .object({ goalsDir: z.string().trim().min(1).optional() })
-        .parse(JSON.parse(readFileSync(config, 'utf8'))).goalsDir
-    : undefined;
-  if (goals && (isAbsolute(goals) || goals.split(/[\\/]/).includes('..'))) {
-    // @sync-invariant none:input-shape a goal store must stay inside its project
-    throw new Error('Invalid goalsDir in .cleo/goal-store.json');
-  }
-  const active = join(root, goals ?? '.cleo/goals', slug, 'goal.yaml');
-  const path = existsSync(active) ? active : join(root, '.opencode/goals', slug, 'goal.yaml');
-  if (!isWithin(realpathSync(root), realpathSync(path)) || !statSync(path).isFile()) {
-    // @sync-invariant none:input-shape refuse non-files and escapes before reading
-    throw new Error('Expected a goal.yaml file inside this project');
-  }
-  return readFileSync(path, 'utf8');
 }
 
 const receipt = z.object({
@@ -292,7 +270,7 @@ export async function startGoal(
     const {
       contract: { parseContract, formatIssues, isHostCheck },
     } = await import('./api.js');
-    const text = readDraft(projectRoot, slug);
+    const text = await readDraft(projectRoot, slug);
     const { contract, lock, issues } = parseContract(text, { slug, projectRoot });
     if (!contract) {
       // @sync-invariant none:input-shape invalid contracts never reach the runtime
@@ -383,7 +361,7 @@ export async function startGoal(
       formatIssues(issues),
     ];
     process.stderr.write(`${review.map((line) => line.replace(/\p{Cc}/gu, ' ')).join('\n')}\n`);
-    if (readDraft(projectRoot, slug) !== text) {
+    if ((await readDraft(projectRoot, slug)) !== text) {
       const reason = 'Goal changed during launch review.';
       refuse('E_LOCK', reason);
       // @sync-invariant none:local-only draft changed since validation
