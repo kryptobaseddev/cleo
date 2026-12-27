@@ -23,7 +23,11 @@ import { recordWorker } from '@cleocode/core/orchestrate/worker-records';
 import { readProcessEntry } from '@cleocode/core/sessions/terminal-identity';
 import { awaitBackgroundOps } from '@cleocode/core/store/background-ops';
 import { getTaskAccessor } from '@cleocode/core/store/data-accessor';
-import { bindTerminalToSession, isSessionProvenGone } from '@cleocode/core/store/session-store';
+import {
+  bindTerminalToSession,
+  isSessionProvenGone,
+  sessionsHeldByBindings,
+} from '@cleocode/core/store/session-store';
 import { closeAllDatabases, getNativeTasksDb } from '@cleocode/core/store/sqlite';
 import { formatProjectManifest } from '@cleocode/paths';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -987,13 +991,18 @@ describe('a worker that starts by name only in the lead’s conversation', () =>
   }, 180_000);
 
   it.each([
-    ['the same conversation', 'race-worker', ''],
+    ['a write in the same conversation', 'race-worker', 'cleo update T7000 --note restarted'],
     // Refused until the resume the refusal prints.
-    ['a new conversation', 'race-restarted', 'cleo session resume $CLEO_SESSION_ID >&2 && '],
-    ['no conversation', undefined, ''],
+    [
+      'a resume and a write in a new conversation',
+      'race-restarted',
+      'cleo session resume $CLEO_SESSION_ID >&2 && cleo update T7000 --note restarted',
+    ],
+    ['a write without a conversation', undefined, 'cleo update T7000 --note restarted'],
+    ['a resume without a conversation', undefined, 'cleo session resume $CLEO_SESSION_ID'],
   ])(
-    'T15922: records the process of a killed worker that restarted by its session id alone in %s',
-    async (_where, conversationId, first) => {
+    'T15922: records the process of a killed worker that restarted by its session id alone, by %s',
+    async (_how, conversationId, act) => {
       const killed = await shell(
         'cleo session start --field /data/id --agent worker > worker.id && read id < worker.id && export CLEO_SESSION_ID=$id && cleo claim T7001 && kill -9 $$',
         { CLAUDE_CODE_SESSION_ID: 'race-worker' },
@@ -1008,9 +1017,9 @@ describe('a worker that starts by name only in the lead’s conversation', () =>
       expect(read.code, read.label).toBe(0);
       expect(bindings()).toEqual(before);
 
-      // One write in the new process, then a long silent build.
+      // One command in the new process, then a long silent build.
       const restarted = shell(
-        `${first}cleo update T7000 --note restarted; echo $? > wrote; echo $$ > worker.pid; while [ ! -e stop ]; do sleep 0.1; done; cleo update T7000 --note still`,
+        `${act}; echo $? > acted; echo $$ > worker.pid; while [ ! -e stop ]; do sleep 0.1; done; cleo update T7000 --note still && kill -9 $$`,
         caller,
       );
       try {
@@ -1018,11 +1027,11 @@ describe('a worker that starts by name only in the lead’s conversation', () =>
           timeout: 60_000,
           interval: 100,
         });
-        if (readFileSync(join(root, 'wrote'), 'utf8').trim() !== '0') {
+        if (readFileSync(join(root, 'acted'), 'utf8').trim() !== '0') {
           writeFileSync(join(root, 'stop'), '');
           expect.fail((await restarted).label);
         }
-        expect(await isSessionProvenGone(worker, root)).toBe(false);
+        expect((await sessionsHeldByBindings([worker], root)).get(worker)).toBe('live-harness');
         // A second process with the same id is a copy, and never takes the first one's place.
         const copy = await shell('cleo update T7000 --note second', caller);
         expect(copy.body.error?.codeName, copy.label).toBe('E_SESSION_AMBIGUOUS');
@@ -1030,8 +1039,9 @@ describe('a worker that starts by name only in the lead’s conversation', () =>
       } finally {
         writeFileSync(join(root, 'stop'), '');
         const done = await restarted;
-        expect(done.code, done.label).toBe(0);
+        expect(done.code, done.label).toBe(137);
       }
+      expect(notes()).toContain('still');
       expect(await isSessionProvenGone(worker, root)).toBe(true);
       // Restarts replace the dead process instead of piling up rows.
       const rows = bindings().length;
