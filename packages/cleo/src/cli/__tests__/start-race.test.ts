@@ -1020,6 +1020,52 @@ describe('a worker that starts by name only in the lead’s conversation', () =>
     expect(rows).toHaveLength(1);
   }, 180_000);
 
+  /** The row an older release left on the lead's session for a live copy it had refused. */
+  const leaveRow = (pid: number) =>
+    getNativeTasksDb(root)
+      ?.prepare(
+        "INSERT INTO session_terminal_bindings (binding_key, session_id, bound_by_provider, key_kind, key_source) SELECT ? || substr(binding_key, instr(binding_key, '|')), session_id, 1, key_kind, key_source FROM session_terminal_bindings WHERE key_kind = 'harness' LIMIT 1",
+      )
+      .run(`harness:claude:${pid}@${readProcessEntry(pid)?.startedAt}`);
+
+  it('tells a restarted lead which program is in the way when only such a row still lives', async () => {
+    const env = { CLEO_AGENT_ID: 'lead' };
+    const lead = await shell('cleo session start --agent lead >&2; cleo claim T7001', env);
+    expect(lead.code, lead.label).toBe(0);
+    const copy = spawn('sleep', ['120']);
+    try {
+      leaveRow(copy.pid ?? 0);
+      const refused = await shell('cleo update T7000 --note early', env);
+      expect(refused.code, refused.label).toBe(27);
+      expect(refused.body.error.fix).toContain(`pid ${copy.pid}`);
+      expect(refused.body.error.fix).toContain('close it, then repeat this command');
+    } finally {
+      copy.kill();
+      await once(copy, 'close');
+    }
+    const back = await shell('cleo update T7001 --note back', env);
+    expect(back.code, back.label).toBe(0);
+    expect(back.body.meta.sessionId, back.label).toBe(holder('T7001'));
+  }, 180_000);
+
+  it('gives the loser of two simultaneous resumes a command that works', async () => {
+    await insert(LEAD, 'lead', Date.now() - 60_000);
+    await bindTerminalToSession(LEAD, root, [provider, deadHarness]);
+    const resume = (name: string, other: string) =>
+      shell(
+        `cleo session resume ${LEAD} >${name}.json; echo $? >${name}.code; while [ ! -s ${other}.code ]; do sleep 0.1; done; cat ${name}.json; exit $(cat ${name}.code)`,
+        { CLAUDE_CODE_SESSION_ID: name },
+      );
+    const both = await Promise.all([resume('conv-one', 'conv-two'), resume('conv-two', 'conv-one')]);
+    const losers = both.filter((one) => one.code !== 0);
+    expect(losers, both.map((one) => one.label).join('\n')).toHaveLength(1);
+    const command = printed(losers[0]?.body.error.fix).at(-1);
+    const loser = both[0] === losers[0] ? 'conv-one' : 'conv-two';
+    const own = await shell(`${command} >&2 && cleo claim T7001`, { CLAUDE_CODE_SESSION_ID: loser });
+    expect(own.code, own.label).toBe(0);
+    expect(own.body.meta.sessionId, own.label).not.toBe(LEAD);
+  }, 180_000);
+
   it('keeps the lead in its session after /clear beside a row an older release left for a refused copy', async () => {
     const lead = shell(
       [
@@ -1030,12 +1076,7 @@ describe('a worker that starts by name only in the lead’s conversation', () =>
       ].join('\n'),
     );
     await vi.waitFor(() => readFileSync(join(root, 'started')), { timeout: 60_000 });
-    const copy = readProcessEntry(process.pid);
-    getNativeTasksDb(root)
-      ?.prepare(
-        "INSERT INTO session_terminal_bindings (binding_key, session_id, bound_by_provider, key_kind, key_source) SELECT ? || substr(binding_key, instr(binding_key, '|')), session_id, 1, key_kind, key_source FROM session_terminal_bindings WHERE key_kind = 'harness' LIMIT 1",
-      )
-      .run(`harness:claude:${process.pid}@${copy?.startedAt}`);
+    leaveRow(process.pid);
     writeFileSync(join(root, 'go'), '');
     const wrote = await lead;
     expect(wrote.code, wrote.label).toBe(0);
