@@ -887,6 +887,16 @@ function reserveResume(
   // previews eligible for reduction even when nested inside a briefing.
   const prefix = nested ? '/resume' : '';
   const paths = ['projectAnchors', 'totals', 'open', 'next'].map((key) => prefix + '/' + key);
+  // T15942: a missing action is a warning in its own right. The preview lists can shrink.
+  const checkpoint = summary['leadCheckpoint'];
+  if (
+    isRecord(checkpoint) &&
+    isRecord(checkpoint['recovery']) &&
+    checkpoint['recovery']['intent'] == null
+  ) {
+    for (const key of ['ownerWait', 'text', 'freshness', 'recovery/read'])
+      paths.push(prefix + '/leadCheckpoint/' + key);
+  }
   // Keep holds, counts and the registry lookup together, including in the minimal fallback.
   if (isRecord(summary['registeredJobs'])) paths.push(prefix + '/registeredJobs');
   // T15912: crashed and unknown holders never disappear with a cut section.
@@ -1289,6 +1299,12 @@ export function capEnvelopeData(data: unknown, options: EnvelopeCapOptions): Env
     const minimal: Record<string, unknown> = { ...essential, ...disclosure };
     const summary = isRecord(essential['resume']) ? essential['resume'] : essential;
     const anchors = summary['projectAnchors'];
+    // The two-level fallback above copies the whole nested checkpoint. A partial list of
+    // claims or PR heads would be misleading, so keep only the exact read in this preview.
+    const checkpoint = summary['leadCheckpoint'];
+    if (isRecord(checkpoint) && isRecord(checkpoint['recovery'])) {
+      checkpoint['recovery'] = { read: checkpoint['recovery']['read'] };
+    }
     // Try exact memory links before discarding every root task. If they don't
     // buy enough space, keep the original previews for the fallback below.
     const links: Record<string, unknown> = {};

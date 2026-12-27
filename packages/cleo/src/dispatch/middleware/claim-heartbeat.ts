@@ -75,16 +75,21 @@ export function isPureReadClaimOp(
  * @task T14546
  */
 export function createClaimHeartbeat(
-  renew: (req: DispatchRequest, sessionId: string) => Promise<void>,
+  renew: (req: DispatchRequest, sessionId: string, output: AbortSignal) => Promise<void>,
   budgetMs: number = CLAIM_HEARTBEAT_BUDGET_MS,
 ): Middleware {
   // Best-effort: a heartbeat must never fail the command it serves. The race
   // caps async stalls only; lock waits are bounded in the store.
   const beat = async (req: DispatchRequest, sessionId: string): Promise<void> => {
-    const renewal = renew(req, sessionId).catch(() => undefined);
+    const output = new AbortController();
+    const renewal = renew(req, sessionId, output.signal).catch(() => undefined);
     let timer: ReturnType<typeof setTimeout> | undefined;
     const budget = new Promise<void>((resolve) => {
-      timer = setTimeout(resolve, budgetMs);
+      timer = setTimeout(() => {
+        // The lease can finish in the background. No late warning may enter the next response.
+        output.abort();
+        resolve();
+      }, budgetMs);
       timer.unref?.();
     });
     await Promise.race([renewal, budget]);
