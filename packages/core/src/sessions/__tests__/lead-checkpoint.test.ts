@@ -1084,9 +1084,11 @@ echo '${JSON.stringify({ data: { repository } })}'
       if (id) await end(id);
       else if (command === 'cleo session end')
         await end((await resolveBoundSessionId(env.tempDir)) ?? 'none');
-      else if (agent) started = await start(agent === 'LEAD_NAME' ? 'the-lead' : agent);
+      else if (agent) started = await start(agent);
       else expect(command).toMatch(/^cleo session (resume \S+|board --lead)$/);
     }
+    // Without a known name the text says how to find it: the board shows AgentMBX's lead.
+    if (/start a session under the lead's agent name/.test(message)) started = await start('the-lead');
     return started;
   };
   /** The recovery the refused save printed. */
@@ -1123,7 +1125,7 @@ echo '${JSON.stringify({ data: { repository } })}'
     const why = 'CLEO started it by itself';
     await expectNoStanding(implicit, why, `'cleo session end --session ${lead}'`);
     await end(lead);
-    await expectNoStanding(implicit, why, "'cleo session start --agent LEAD_NAME'");
+    await expectNoStanding(implicit, why, "'cleo session end', then start a session under");
     expect(await resolveGoalStartAuthority(env.tempDir)).toMatchObject({ reason: 'implicit' });
     await expectLeads(await follow(await refusalOf('Uncertain action'), start));
   });
@@ -1198,10 +1200,10 @@ echo '${JSON.stringify({ data: { repository } })}'
     expect(drainWarnings()).toContainEqual(
       expect.objectContaining({
         code: 'W_LEAD_SEAT_UNVERIFIED',
-        message: expect.stringContaining("'cleo session end', then 'cleo session start --agent"),
+        message: expect.stringContaining("'cleo session end', then start a session under"),
       }),
     );
-    const recovery = "run 'cleo session end', then 'cleo session start --agent";
+    const recovery = "run 'cleo session end', then start a session under";
     await expectNoStanding(child, 'could not read which session owns its harness', recovery);
     // The lead it hid stays findable, and its end does not settle the unknown parent.
     await end(child);

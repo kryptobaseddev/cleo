@@ -724,12 +724,14 @@ export function movedOn(key: string, keys: readonly TerminalKey[]): boolean {
   const provider = keys.find((k) => k.kind === 'provider');
   const own = keys.find((k) => k.key.startsWith('harness:claude:'))?.key.split(/[#|]/)[0];
   const [process, conversation, more] = key.split('|');
+  // Another agent name in this process may be a subagent that still runs.
+  const agent = callerAgent(keys);
   return (
     !!provider &&
-    process === own &&
+    process?.split('#')[0] === own &&
     !!conversation?.startsWith(`env:${provider.source}=`) &&
     conversation !== provider.key &&
-    more === undefined
+    (more === undefined || (!!agent && more === `agent:${agent}`))
   );
 }
 
