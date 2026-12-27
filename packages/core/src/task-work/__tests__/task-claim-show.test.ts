@@ -6,6 +6,7 @@
 
 import type { Session } from '@cleocode/contracts';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { sessionStart } from '../../session/engine-ops.js';
 import { createTestDb, seedTasks, type TestDbEnv } from '../../store/__tests__/test-db-helper.js';
 import { setClaimClock } from '../../store/task-claim.js';
 import { taskVersion } from '../../store/task-version.js';
@@ -17,6 +18,7 @@ const ENV_KEYS = [
   'CLAUDE_SESSION_ID',
   'AIDER_SESSION_ID',
   'CLEO_AGENT_ID',
+  'CLAUDE_CODE_SESSION_ID',
 ];
 const SES_A = 'ses_20261213000001_aaaaaa';
 const SES_B = 'ses_20261213000002_bbbbbb';
@@ -123,10 +125,14 @@ describe('tasks.claim.show (T14863)', () => {
   });
 
   it('T15902 uses the bound identity for claim, show and renew when the environment differs', async () => {
+    // Only the caller that started the session under another name may act in it (T15876).
     process.env['CLEO_AGENT_ID'] = 'different-worker';
-    await as(SES_A, async () => {
+    process.env['CLAUDE_CODE_SESSION_ID'] = 'claim-show';
+    const started = await sessionStart(env.tempDir, { scope: 'global', agentHandle: 'started' });
+    expect(started.success, started.error?.message).toBe(true);
+    await as(started.data?.id ?? null, async () => {
       const own = await taskClaim(env.tempDir, { taskId: 'T001' });
-      expect(own.data?.claim.agentId).toBe('agent-aaaaaa');
+      expect(own.data?.claim.agentId).toBe('started');
       const read = await taskClaimShow(env.tempDir, { taskId: 'T001' });
       expect(read.data).toMatchObject({ callerState: 'held', claim: own.data?.claim });
       const renew = await taskClaim(env.tempDir, { taskId: 'T001', renew: true });

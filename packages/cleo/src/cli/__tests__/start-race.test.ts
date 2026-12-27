@@ -29,6 +29,7 @@ import {
   sessionsHeldByBindings,
 } from '@cleocode/core/store/session-store';
 import { closeAllDatabases, getNativeTasksDb } from '@cleocode/core/store/sqlite';
+import { buildFreshAcRows } from '@cleocode/core/tasks/ac-table';
 import { formatProjectManifest } from '@cleocode/paths';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
@@ -1120,13 +1121,16 @@ describe('a worker that starts by name only in the lead’s conversation', () =>
   it.each([
     'a dead process',
     'only its old conversation',
+    'nothing',
   ])('lets a live lead write and review in its second session by id, which has %s on record', async (left) => {
     const reviewer = 'ses_20260101000400_eeeeee';
     const author = 'ses_20260101000500_ffffff';
     await insert(reviewer, 'reviewer', Date.now() - 60_000);
     const old = { ...provider, key: 'env:CLAUDE_CODE_SESSION_ID=race-old' };
     const died = { ...deadHarness, key: deadHarness.key.replace(conversation, old.key) };
-    await bindTerminalToSession(reviewer, root, left === 'a dead process' ? [old, died] : [old]);
+    const count = left === 'nothing' ? 0 : left === 'a dead process' ? 2 : 1;
+    const recorded = (rows: (typeof old | typeof died)[]) => rows.slice(0, count);
+    await bindTerminalToSession(reviewer, root, recorded([old, died]));
     // A second one, in which the detached script acts first, with nothing but the id exported.
     const checker = 'ses_20260101000410_eeeee1';
     await insert(checker, 'checker', Date.now() - 60_000);
@@ -1135,14 +1139,13 @@ describe('a worker that starts by name only in the lead’s conversation', () =>
       ...died,
       key: died.key.replace('900001', '900002').replace('race-old', 'race-older'),
     };
-    await bindTerminalToSession(checker, root, left === 'a dead process' ? [older, gone] : [older]);
+    await bindTerminalToSession(checker, root, recorded([older, gone]));
     await insert(author, 'author', Date.now() - 60_000);
     const accessor = await getTaskAccessor(root);
     const task = await accessor.loadSingleTask('T7001');
-    await accessor.upsertSingleTask({
-      ...task,
-      acceptance: ['One', 'Two', 'Three', 'Four'],
-    } as Task);
+    const acceptance = ['One', 'Two', 'Three', 'Four'];
+    await accessor.upsertSingleTask({ ...task, acceptance } as Task);
+    await accessor.transaction((tx) => tx.insertAcRows(buildFreshAcRows('T7001', acceptance)));
     await claim('T7001', author);
     writeFileSync(
       join(root, '.cleo', 'config.json'),
@@ -1157,6 +1160,9 @@ describe('a worker that starts by name only in the lead’s conversation', () =>
         'say script-verdict cleo review verdict local --task T7001 --ac AC2 --met --reason "It does" --packet "$(cat packet)"',
         'say script-lead env CLEO_AGENT_ID=lead cleo update T7000 --note script-lead',
         'say script-bare env -u CLEO_AGENT_ID cleo update T7000 --note script-bare',
+        "L=$(tr -d '\"\\n' <lead.id)",
+        'say script-of-lead env CLEO_SESSION_ID=$L CLEO_AGENT_ID=lead cleo update T7000 --note script-of-lead',
+        'say script-of-id env -u CLEO_AGENT_ID CLEO_SESSION_ID=$L cleo update T7000 --note script-of-id',
         'say script-only env -u CLEO_AGENT_ID CLEO_SESSION_ID=$C cleo review verdict local --task T7001 --ac AC3 --met --reason "It does" --packet "$(cat packet)"',
         'say script-as-lead env CLEO_AGENT_ID=lead cleo review verdict local --task T7001 --ac AC4 --met --reason "It does" --packet "$(cat packet)"',
         'say script-unset env -u CLEO_AGENT_ID cleo review verdict local --task T7001 --ac AC4 --met --reason "It does" --packet "$(cat packet)"',
@@ -1201,7 +1207,9 @@ describe('a worker that starts by name only in the lead’s conversation', () =>
       const id = readFileSync(at('lead.id'), 'utf8').trim();
       const wrote = { own: reviewer, lead1: id, leadname: reviewer, lead2: id, bare: reviewer };
       const script = { 'script-own': reviewer, 'script-lead': reviewer, 'script-bare': reviewer };
-      for (const [name, by] of Object.entries({ ...wrote, ...script })) {
+      // The lead's own script writes beside its live program, by name and id or by the id alone.
+      const ofLead = { 'script-of-lead': id, 'script-of-id': id };
+      for (const [name, by] of Object.entries({ ...wrote, ...script, ...ofLead })) {
         expect(ran(name).code, ran(name).label).toBe(0);
         const said = JSON.parse(readFileSync(at(`${name}.json`), 'utf8'));
         expect(said.meta.sessionId, ran(name).label).toBe(by);
@@ -1254,6 +1262,14 @@ describe('a worker that starts by name only in the lead’s conversation', () =>
     const died = { ...deadHarness, key: deadHarness.key.replace(conversation, old.key) };
     await bindTerminalToSession(reviewer, root, [old, died]);
     await claim('T7001', reviewer);
+    // One with a claim and no process on record: nobody can tell whether it still runs.
+    const checker = 'ses_20260101000410_eeeee1';
+    await insert(checker, 'checker', Date.now() - 60_000);
+    await bindTerminalToSession(checker, root, [
+      { ...old, key: 'env:CLAUDE_CODE_SESSION_ID=race-older' },
+    ]);
+    await addTask('T7002');
+    await claim('T7002', checker);
     const lead = 'ses_20260101000000_aaaaaa';
     await insert(lead, 'lead', Date.now() - 60_000);
     await bindTerminalToSession(lead, root, [provider, deadHarness]);
@@ -1282,6 +1298,12 @@ describe('a worker that starts by name only in the lead’s conversation', () =>
       expect(wrote.code, wrote.label).toBe(0);
       expect(wrote.body.meta.sessionId, wrote.label).toBe(reviewer);
     }
+    const unchecked = await shell('cleo update T7000 --note unchecked', {
+      CLEO_AGENT_ID: 'checker',
+      CLEO_SESSION_ID: checker,
+    });
+    expect(unchecked.code, unchecked.label).toBe(seat === 'without' ? 24 : 0);
+    expect(holder('T7002')).toBe(checker);
     expect(holder('T7001')).toBe(reviewer);
   }, 120_000);
 
@@ -1572,6 +1594,9 @@ describe('a worker that starts by name only in the lead’s conversation', () =>
     const elsewhere = 'env:CLAUDE_CODE_SESSION_ID=race-earlier';
     const row = { source: 'CLAUDE_CODE_SESSION_ID', kind: 'provider' } as const;
     await bindTerminalToSession(LEAD, root, [{ key: elsewhere, ...row }]);
+    // With work of its own: the printed starts below give the caller a session, and one without
+    // claims would then be its second one.
+    await claim('T7001', LEAD);
     // Unknown liveness: unbound write, taken name, another session's end and resume.
     for (const text of [
       'cleo update T7000 --note unbound',

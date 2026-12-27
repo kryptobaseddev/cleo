@@ -1607,5 +1607,56 @@ describe.runIf(posix && nativeBin !== null && nodeCli !== null)(
       );
       expect.soft(spy.status, 'wrong harness: fallback').toBe(91);
     }, 90_000);
+
+    it('T15876: native and Node name the same session for a caller that exports a second one', () => {
+      const project = copySeededProject('t15876-second-session');
+      const claude = (id: string) => ({ CLAUDE_CODE_SESSION_ID: id });
+      const leadEnv = { ...claude('now'), CLEO_AGENT_ID: 'lead' };
+      const lead = startBoundSession(project, 'lead', leadEnv);
+      const unchecked = startBoundSession(project, 'unchecked', claude('earlier'));
+      const died = startBoundSession(project, 'died', claude('crashed'));
+      const db = new DatabaseSync(join(project, '.cleo/cleo.db'));
+      db.prepare(
+        `INSERT INTO session_terminal_bindings (binding_key, key_source, key_kind, session_id, bound_by_provider)
+         VALUES (?, 'process', 'harness', ?, 1)`,
+      ).run(
+        'harness:claude:999999@Mon Dec 21 00:00:00 2026|env:CLAUDE_CODE_SESSION_ID=crashed',
+        died,
+      );
+      db.close();
+
+      const args = ['show', activeTaskId];
+      const cases: Array<[string, Record<string, string>, string | undefined, number]> = [
+        ['the lead in its own', { ...leadEnv, CLEO_SESSION_ID: lead }, lead, 0],
+        [
+          'the lead, no process on record',
+          { ...leadEnv, CLEO_SESSION_ID: unchecked },
+          unchecked,
+          91,
+        ],
+        [
+          'no name, no process on record',
+          { ...claude('now'), CLEO_SESSION_ID: unchecked },
+          unchecked,
+          91,
+        ],
+        ['the lead, a dead process', { ...leadEnv, CLEO_SESSION_ID: died }, died, 91],
+        [
+          'a new conversation, a dead process',
+          { ...claude('new'), CLEO_SESSION_ID: died },
+          died,
+          91,
+        ],
+      ];
+      for (const [label, env, session, spied] of cases) {
+        const node = runNode(project, fixtureHome, args, env);
+        const native = runNativeWithRealFallback(project, fixtureHome, args, env);
+        const { meta } = JSON.parse(node.stdout) as { meta: { sessionId?: string } };
+        expect.soft(meta.sessionId, label).toBe(session);
+        expect.soft(normalizeEnvelope(native.stdout), label).toBe(normalizeEnvelope(node.stdout));
+        const spy = runNativeWithFallbackSpy(project, fixtureHome, args, env);
+        expect.soft(spy.status, `${label}: fallback`).toBe(spied);
+      }
+    }, 90_000);
   },
 );

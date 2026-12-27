@@ -148,11 +148,12 @@ async function conflicts(root: string, target?: string) {
     .orderBy(sql`rowid`)
     .all();
   const keys = target ? resolveTerminalKeys() : [];
-  // A detached script of the recorded conversation is its holder's, whatever name it exports.
+  // A detached script of the recorded conversation is its holder's, whatever name it exports: no copy.
   const script = target !== undefined && (await isDetachedScript(target, root, keys));
-  const caller =
-    keys.find((k) => k.kind === 'harness') ??
-    keys.find((k) => (k.kind === 'agent' && !script) || k.kind === 'provider');
+  const caller = script
+    ? undefined
+    : (keys.find((k) => k.kind === 'harness') ??
+      keys.find((k) => k.kind === 'agent' || k.kind === 'provider'));
   // A session started by name or resumed by id beside another is bound under that name or id. A
   // caller that names it by CLEO_SESSION_ID alone has the bare key of the same process: one copy, not two (T15876).
   // Never the reverse: a caller with a name of its own is not the unnamed holder. Nor when another

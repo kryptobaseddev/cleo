@@ -2244,7 +2244,8 @@ async function namedFromNewConversation(
 
 /**
  * Whether the caller is a script that outlived its shell: it exports the session's id and its
- * recorded conversation, and no agent runs above it (T15876).
+ * recorded conversation, and no agent runs above it (T15876). A process that acted by the id alone
+ * is recorded without a conversation: then the one it has in another session counts.
  */
 export async function isDetachedScript(
   sessionId: string,
@@ -2254,7 +2255,18 @@ export async function isDetachedScript(
   const provider = keys.find((k) => k.kind === 'provider');
   if (!provider || keys.some((k) => k.key.startsWith('harness:'))) return false;
   if (resolveSessionIdFromEnv() !== sessionId || harnessAbove() !== 'none') return false;
-  return (await boundConversations(sessionId, root)).includes(provider.key);
+  if ((await boundConversations(sessionId, root)).includes(provider.key)) return true;
+  const holder = firstProcess(await getDb(root), sessionId);
+  if (!holder || conversationKey([{ key: holder }])) return false;
+  const t = sessionTerminalBindings;
+  const rows = (await getDb(root))
+    .select({ key: t.bindingKey })
+    .from(t)
+    .where(and(eq(t.keyKind, 'harness'), eq(t.boundByProvider, true)))
+    .all();
+  return rows.some(
+    (row) => sameProcess(row.key, holder) && conversationKey([row]) === provider.key,
+  );
 }
 
 /** Provider conversations that own a binding to the session. */
@@ -2507,7 +2519,7 @@ async function checkSessionJoin(
 }
 
 /**
- * Whether an explicit resume may move the session to the caller's conversation (T15876): the
+ * Whether the session may move to the caller's conversation (T15876): the
  * agent name does not contradict it, and every harness process it recorded is dead. Unknown
  * liveness counts as live, so no conversation takes a session another one may still run.
  */
@@ -2517,10 +2529,12 @@ async function mayContinueCrashed(
   keys: readonly TerminalKey[],
 ): Promise<boolean> {
   const agentId = process.env['CLEO_AGENT_ID']?.trim();
-  if (!(await isFree(session.id, root, keys))) return false;
-  if (await matchesAgent(session, root, keys, agentId)) return true;
+  const left = await isLeftBehind(session.id, root, keys);
+  if (left && (await matchesAgent(session, root, keys, agentId))) return true;
+  if (!left && !(await isFree(session.id, root, keys))) return false;
   // A crashed session with claims is resumed under its own name: the caller may be a worker that
-  // inherited its lead's id, and the lead must find its session when it returns.
+  // inherited its lead's id, and the lead must find its session when it returns. Where no process
+  // proves the crash, not even that name is enough.
   const t = schema.tasks;
   const claims = eq(t.claimedBySession, session.id);
   const held = (await getDb(root)).select({ id: t.id }).from(t).where(claims).limit(1).get();
@@ -2531,24 +2545,42 @@ async function mayContinueCrashed(
   return own.id === (await leadSeatSession(root));
 }
 
+/**
+ * {@link mayContinueCrashed} for an explicit resume or end. Where no process proves the crash, a
+ * caller without an agent name may be a worker in its lead's conversation: it does not get it.
+ */
+async function mayResume(
+  session: Session,
+  root: string,
+  keys: readonly TerminalKey[],
+): Promise<boolean> {
+  if (!callerAgent(keys) && !(await isLeftBehind(session.id, root, keys))) return false;
+  return mayContinueCrashed(session, root, keys);
+}
+
 /** Whether no process is on the session's record: its conversation alone holds nothing. */
 async function hasNoProcess(id: string, root: string): Promise<boolean> {
   const stored = (await listSessionBindingKeys([id], root)).get(id) ?? [];
   return stored.every((k) => bindingProcess(k.key) === null);
 }
 
-/** Left behind, or a named session that `CLEO_SESSION_ID` names and no recorded process holds. */
+/**
+ * Left behind, or the caller's second session by {@link ownBesideNamed} with no process on record.
+ * Without that proof a conversation nobody can check may still run it.
+ */
 async function isFree(id: string, root: string, keys: readonly TerminalKey[]): Promise<boolean> {
   if (await isLeftBehind(id, root, keys)) return true;
-  if (resolveSessionIdFromEnv() !== id || !(await hasNoProcess(id, root))) return false;
+  if (!(await hasNoProcess(id, root))) return false;
   const session = await getSession(id, root);
-  return Boolean(session?.agentIdentifier || session?.agentHandle);
+  if (!session?.agentIdentifier && !session?.agentHandle) return false;
+  return (await ownBesideNamed(session, root, keys)) !== null;
 }
 
 /**
- * The caller's own active session under the name it exports, when `CLEO_SESSION_ID` names a second
- * one, as for a lead that also reviews. Null without one, and for the lead's seat: a worker which
- * inherited the lead's id must not take a crashed lead's session.
+ * The caller's own active session, when `CLEO_SESSION_ID` names a second one, as for a lead that
+ * also reviews: the one under the name it exports or, when it exports the second one's name or none,
+ * one of its conversation. Null without one, and for the lead's seat: a worker which inherited the lead's
+ * id must not take a crashed lead's session.
  */
 async function ownBesideNamed(
   session: Session,
@@ -2556,11 +2588,36 @@ async function ownBesideNamed(
   keys: readonly TerminalKey[],
 ): Promise<Session | null> {
   if (resolveSessionIdFromEnv() !== session.id) return null;
-  const own = await lookupTerminalBinding(root, keys, { readOnly: true, skipRestart: true });
-  if (own?.session.status !== 'active' || !(await matchesAgent(own.session, root, keys)))
-    return null;
+  const bound = await lookupTerminalBinding(root, keys, { readOnly: true, skipRestart: true });
+  let own = bound && (await matchesAgent(bound.session, root, keys)) ? bound.session : null;
+  const named = session.agentIdentifier || session.agentHandle;
+  if (!own && named && (await matchesAgent(session, root, keys)))
+    own = await otherOfConversation(session.id, root, keys);
+  if (own?.status !== 'active') return null;
   const { leadSeatSession } = await import('../sessions/role-guard.js');
-  return (await leadSeatSession(root)) === session.id ? null : own.session;
+  return (await leadSeatSession(root)) === session.id ? null : own;
+}
+
+/** Another active session that the caller's conversation started or resumed. */
+async function otherOfConversation(
+  id: string,
+  root: string,
+  keys: readonly TerminalKey[],
+): Promise<Session | null> {
+  const conversation = keys.find((k) => k.kind === 'provider')?.key;
+  if (!conversation) return null;
+  const t = sessionTerminalBindings;
+  const rows = (await getDb(root))
+    .select({ key: t.bindingKey, id: t.sessionId })
+    .from(t)
+    .where(eq(t.boundByProvider, true))
+    .all();
+  for (const row of rows) {
+    if (row.id === id || conversationKey([row]) !== conversation) continue;
+    const other = await getSession(row.id, root);
+    if (other?.status === 'active') return other;
+  }
+  return null;
 }
 
 /**
@@ -2643,7 +2700,7 @@ export async function callerMayTake(
   const keys = resolveTerminalKeys();
   if (await takesOverConversation(session, root, keys)) return null;
   if (await matchesCaller(session, root, keys, process.env['CLEO_AGENT_ID']?.trim())) return 'end';
-  return (await mayContinueCrashed(session, root, keys)) ? 'resume' : null;
+  return (await mayResume(session, root, keys)) ? 'resume' : null;
 }
 
 /** Verify an explicitly selected session before a resume or end can change it. */
@@ -2660,7 +2717,7 @@ export async function checkSessionSelection(
   const keys = resolveTerminalKeys();
   const matches =
     (await matchesCaller(session, root, keys, process.env['CLEO_AGENT_ID']?.trim())) ||
-    (operation === 'resume' && (await mayContinueCrashed(session, root, keys)));
+    (operation === 'resume' && (await mayResume(session, root, keys)));
   if (!matches || (operation === 'resume' && (await takesOverConversation(session, root, keys)))) {
     // Preserve the duplicate-holder diagnostic for an explicitly requested resume.
     if (operation === 'end')
@@ -3971,7 +4028,6 @@ export async function resolveBoundSession(
           return { session: byEnv, via: 'env' as const };
         // A crossed explicit ID remains a conflict even past the live-session TTL.
         if (options.writeOperation) {
-          const holder = byEnv.agentIdentifier || byEnv.agentHandle;
           const own = await lookupTerminalBinding(scope.worktreeRoot, keys, {
             readOnly: true,
             skipRestart: true,
@@ -3984,7 +4040,7 @@ export async function resolveBoundSession(
               'live-harness';
           const second =
             (await ownBesideNamed(byEnv, scope.worktreeRoot, keys)) &&
-            (await isFree(envId, scope.worktreeRoot, keys))
+            (await isLeftBehind(envId, scope.worktreeRoot, keys))
               ? `If ${envId} is your second session, put 'env -u CLEO_AGENT_ID' before this command. `
               : '';
           refuseUnbound(
@@ -3994,7 +4050,7 @@ export async function resolveBoundSession(
               : undefined,
             own?.session.status === 'active' && own.session.id !== envId
               ? `${second}${envId} is another caller's session. To act as your own session ${own.session.id}, run '${forgetInheritedSession()}cleo session status', and unset the same variables before every later cleo command.`
-              : `${envId} is another caller's session. ${await closeCopy(envId, scope.worktreeRoot)}To act as your own, ${await startOwnSession(agentId === holder ? null : agentId)}`,
+              : `${envId} is another caller's session. ${await closeCopy(envId, scope.worktreeRoot)}To act as your own, ${await startOwnSession()}`,
           );
         }
         return null;
