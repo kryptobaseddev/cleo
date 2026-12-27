@@ -1,0 +1,115 @@
+/**
+ * A slow `ps` must not hide a second copy of a conversation, nor lock out the only one (T15970).
+ * A stand-in `ps` answers late. The caller's parent process stands for its harness.
+ */
+import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { getTaskAccessor } from '../../store/data-accessor.js';
+import { bindTerminalToSession } from '../../store/session-store.js';
+import { assertSessionHolder } from '../role-guard.js';
+import { CALLER_START_KEY, TERMINAL_KEY_SOURCES } from '../terminal-identity.js';
+
+const ID = 'ses_20261227090000_lead01';
+const START = 'Sun Dec 27 05:49:21 2026';
+const provider = {
+  key: 'env:CLAUDE_CODE_SESSION_ID=shared',
+  source: 'CLAUDE_CODE_SESSION_ID',
+  kind: 'provider' as const,
+};
+const harness = (pid: number) => ({
+  key: `harness:claude:${pid}@${START}|${provider.key}`,
+  source: 'process',
+  kind: 'harness' as const,
+});
+
+describe.skipIf(process.platform === 'win32')('a slow ps (T15970)', () => {
+  let root: string;
+  let run = 0;
+
+  beforeEach(async () => {
+    root = await mkdtemp(join(tmpdir(), 'cleo-slow-ps-'));
+    await mkdir(join(root, '.cleo'));
+    for (const { envVar } of TERMINAL_KEY_SOURCES) vi.stubEnv(envVar, undefined);
+    for (const name of ['CLEO_AGENT_ID', 'CLEO_DIR', 'CLEO_ROOT']) vi.stubEnv(name, undefined);
+    vi.stubEnv('CLAUDE_CODE_SESSION_ID', 'shared');
+    // Each case is a new caller, so no row read for an earlier one is reused.
+    Reflect.set(globalThis, CALLER_START_KEY, `case-${++run}`);
+    const accessor = await getTaskAccessor(root);
+    const at = new Date().toISOString();
+    await accessor.upsertSingleSession({
+      id: ID,
+      name: 'lead',
+      status: 'active',
+      scope: { type: 'global' },
+      startedAt: at,
+      lastActivity: at,
+      agentHandle: 'the-lead',
+    });
+  });
+
+  afterEach(async () => {
+    Reflect.deleteProperty(globalThis, CALLER_START_KEY);
+    vi.unstubAllEnvs();
+    const { closeAllDatabases } = await import('../../store/sqlite.js');
+    await closeAllDatabases();
+    await rm(root, { recursive: true, force: true });
+  });
+
+  /** Every process is a claude that `ps` names after this many seconds. */
+  const slowPs = async (seconds: number) => {
+    const bin = join(root, 'bin');
+    await mkdir(bin);
+    const answer = `sleep ${seconds}\necho '1 ${START} claude'`;
+    await writeFile(join(bin, 'ps'), `#!/bin/sh\n${answer}\n`, { mode: 0o755 });
+    vi.stubEnv('PATH', `${bin}:${process.env['PATH']}`);
+  };
+  const heldBy = (pid: number) => bindTerminalToSession(ID, root, [provider, harness(pid)]);
+  /** One write that names the session (CLEO_SESSION_ID) and one that finds it by conversation. */
+  const writes = () =>
+    Promise.allSettled([assertSessionHolder(root, ID), assertSessionHolder(root)]);
+  const allowed = [{ status: 'fulfilled' }, { status: 'fulfilled' }];
+
+  it('refuses the second copy when ps takes two seconds', async () => {
+    await slowPs(2);
+    await heldBy(process.pid);
+    for (const write of await writes())
+      expect(write).toMatchObject({
+        status: 'rejected',
+        reason: { message: expect.stringContaining(`(pid ${process.pid}) holds agent:the-lead`) },
+      });
+  }, 60_000);
+
+  it('lets the only holder write when ps takes two seconds', async () => {
+    await slowPs(2);
+    await heldBy(process.ppid);
+    expect(await writes()).toMatchObject(allowed);
+  }, 60_000);
+
+  it('says that the check was incomplete when ps never answers', async () => {
+    await slowPs(30);
+    await heldBy(process.pid);
+    for (const write of await writes())
+      expect(write).toMatchObject({
+        status: 'rejected',
+        reason: {
+          message: expect.stringMatching(/check .* is incomplete.*Nothing was written/),
+          fix: expect.stringContaining('Run the same command again'),
+          details: { duplicateBinding: `unread pid ${process.ppid}` },
+        },
+      });
+  }, 60_000);
+
+  it('knows the only holder by its pid when ps never answers', async () => {
+    await slowPs(30);
+    await heldBy(process.ppid);
+    expect(await writes()).toMatchObject(allowed);
+  }, 60_000);
+
+  it('lets a returning lead write when the bound process is gone and ps never answers', async () => {
+    await slowPs(30);
+    await heldBy(2 ** 30);
+    expect(await writes()).toMatchObject(allowed);
+  }, 60_000);
+});

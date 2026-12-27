@@ -24,7 +24,15 @@ import { getDb, getDbPath } from '../store/sqlite.js';
 import { runWithWriteActorOp } from '../store/sync/write-actor.js';
 import { sessions } from '../store/tasks-schema.js';
 import type { LeadCrashCheckpoint } from './lead-checkpoint.js';
-import { bindingProcess, isBindingProcessLive, resolveTerminalKeys } from './terminal-identity.js';
+import {
+  bindingProcess,
+  isBindingProcessLive,
+  resolveTerminalKeys,
+  unreadAncestor,
+} from './terminal-identity.js';
+
+/** Marks a conflict that rests on an incomplete read of the caller, not on a second copy. */
+const UNREAD_CALLER = 'unread pid ';
 
 /**
  * Inspect narrow identity columns only. An inactive target (explicit resume or a
@@ -121,9 +129,29 @@ async function conflicts(root: string, target?: string) {
     .orderBy(sql`rowid`)
     .all();
   const keys = target ? resolveTerminalKeys() : [];
+  const harness = keys.find((k) => k.kind === 'harness');
+  // T15970: a slow `ps` hides the caller's harness, and both copies share the provider key.
+  const unread = target && !harness ? unreadAncestor() : null;
+  const isUnread = (key: string) => unread !== null && bindingProcess(key)?.pid === unread;
   const caller =
-    keys.find((k) => k.kind === 'harness') ??
+    harness ??
+    // The pid of the unread process is known. If the session is bound to it, this is the holder.
+    bound.find((row) => row.kind === 'harness' && isUnread(row.key)) ??
     keys.find((k) => k.kind === 'agent' || k.kind === 'provider');
+  if (unread !== null && !isUnread(caller?.key ?? '')) {
+    const live = bound.find(
+      ({ key, kind }) =>
+        kind === 'harness' && !key.includes('|session:') && isBindingProcessLive(key),
+    );
+    if (live)
+      duplicates.push({
+        role: [...roles.get(live.id)!][0]!,
+        holder: live.id,
+        duplicate: live.id,
+        holderBinding: `pid ${bindingProcess(live.key)?.pid}`,
+        duplicateBinding: UNREAD_CALLER + unread,
+      });
+  }
   if (target && caller && !bound.some((row) => row.key === caller.key))
     bound.push({ id: target, key: caller.key, kind: caller.kind });
   for (const [id, copies] of Map.groupBy(bound, (row) => row.id)) {
@@ -246,7 +274,19 @@ export async function assertSessionHolder(
     (row) => row.duplicate === id && (!releasingSelf || row.holder === id),
   );
   if (!conflict) return;
-  const { role, holder, holderBinding } = conflict;
+  const { role, holder, holderBinding, duplicateBinding } = conflict;
+  if (duplicateBinding?.startsWith(UNREAD_CALLER)) {
+    // @sync-invariant none:local-only an unread caller cannot act under an identity another process holds
+    throw new CleoError(
+      ExitCode.SESSION_AMBIGUOUS,
+      `The check for a second copy of session ${id} is incomplete: ${holderBinding} holds it, and ps did not answer in time for your own process. Nothing was written.`,
+      {
+        details: { field: 'sessionId', ...conflict },
+        codeName: 'E_SESSION_DUPLICATE_HOLDER',
+        fix: 'Run the same command again when the machine is less busy. If ps stays slow, inspect cleo session board --lead before any other step.',
+      },
+    );
+  }
   // T15876: a helper that inherited the holder's name ends only its own copy and takes a new one.
   const separate =
     !holderBinding && role === `agent:${process.env['CLEO_AGENT_ID']?.trim()}`

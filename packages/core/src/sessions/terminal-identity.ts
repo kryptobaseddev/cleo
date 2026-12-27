@@ -588,6 +588,17 @@ export type ProcessRowLookup = (pid: number) => ProcessRow | null;
  * @returns The row, or `null`.
  */
 export function readProcessRow(pid: number): ProcessRow | null {
+  return queryProcessRow(pid) ?? null;
+}
+
+/** How long `ps` may take to read a row. A loaded machine exceeds it (T15970). */
+let rowTimeoutMs = 1000;
+
+/** The one longer wait after a timeout. Later rows start with it. */
+const SLOW_ROW_TIMEOUT_MS = 5000;
+
+/** {@link readProcessRow}, with `undefined` for a `ps` that never answered in time. */
+function queryProcessRow(pid: number): ProcessRow | null | undefined {
   if (process.platform === 'win32' || !Number.isInteger(pid) || pid <= 1) return null;
   try {
     const out = execFileSync(
@@ -595,7 +606,7 @@ export function readProcessRow(pid: number): ProcessRow | null {
       ['-o', 'ppid=', '-o', 'lstart=', '-o', 'args=', '-p', String(pid)],
       boundedExecOptions({
         encoding: 'utf8',
-        timeout: 1000,
+        timeout: rowTimeoutMs,
         stdio: ['ignore', 'pipe', 'ignore'],
         env: { ...process.env, ...PS_STABLE_ENV },
       }),
@@ -612,8 +623,11 @@ export function readProcessRow(pid: number): ProcessRow | null {
       },
       args: args === '' ? null : args,
     };
-  } catch {
-    return null;
+  } catch (error) {
+    if (!(error instanceof Error && 'code' in error && error.code === 'ETIMEDOUT')) return null;
+    if (rowTimeoutMs >= SLOW_ROW_TIMEOUT_MS) return undefined;
+    rowTimeoutMs = SLOW_ROW_TIMEOUT_MS;
+    return queryProcessRow(pid);
   }
 }
 
@@ -1364,7 +1378,13 @@ const liveAnchors: LiveMemo<AncestorAnchor | null> = new Map();
 const liveProviderChoices: LiveMemo<ProviderChoice> = new Map();
 
 /** Process rows read for the live caller, shared by the provider and the anchor walk. */
-const liveRows: LiveMemo<ProcessRow | null> = new Map();
+const liveRows: LiveMemo<ProcessRow | null | undefined> = new Map();
+
+/** The live caller's part of a memo key: its parent pid and its own start time. */
+function liveCallerPrefix(): string {
+  const callerStart = Reflect.get(globalThis, CALLER_START_KEY);
+  return `${process.ppid}:${typeof callerStart === 'string' ? callerStart : ''}:`;
+}
 
 /**
  * `compute()` memoised for the live caller. Keyed by the parent pid and its
@@ -1373,8 +1393,7 @@ const liveRows: LiveMemo<ProcessRow | null> = new Map();
  * pid must not reuse an earlier caller's value.
  */
 function memoLive<T>(memo: LiveMemo<T>, key: string, compute: () => T): T {
-  const callerStart = Reflect.get(globalThis, CALLER_START_KEY);
-  const memoKey = `${process.ppid}:${typeof callerStart === 'string' ? callerStart : ''}:${key}`;
+  const memoKey = liveCallerPrefix() + key;
   const known = memo.get(memoKey);
   if (known) return known.value;
   const value = compute();
@@ -1388,7 +1407,22 @@ function memoLive<T>(memo: LiveMemo<T>, key: string, compute: () => T): T {
 
 /** {@link readProcessRow}, at most once per pid for the live caller. */
 function readLiveRow(pid: number): ProcessRow | null {
-  return memoLive(liveRows, String(pid), () => readProcessRow(pid));
+  return memoLive(liveRows, String(pid), () => queryProcessRow(pid)) ?? null;
+}
+
+/**
+ * The running ancestor that `ps` could not read in time for the live caller, or `null`
+ * (T15970). {@link resolveTerminalKeys} then names no harness although there may be one.
+ * A `ps` that is missing or refused is not reported: no harness is ever known there.
+ */
+export function unreadAncestor(): number | null {
+  const prefix = liveCallerPrefix();
+  for (const [key, { value }] of liveRows) {
+    if (value !== undefined || !key.startsWith(prefix)) continue;
+    const pid = Number(key.slice(prefix.length));
+    if (isPidAlive(pid)) return pid;
+  }
+  return null;
 }
 
 /** Whether `options` inject no process reader, so the live process table is read. */
