@@ -38,6 +38,7 @@
 import { execFileSync } from 'node:child_process';
 import {
   existsSync,
+  lstatSync,
   mkdirSync,
   readdirSync,
   readFileSync,
@@ -47,7 +48,7 @@ import {
   writeFileSync,
 } from 'node:fs';
 import { homedir, tmpdir } from 'node:os';
-import { dirname, isAbsolute, join, resolve } from 'node:path';
+import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
 import { getProviderAskTool, updateJsonConfigFile } from '@cleocode/caamp';
 import type {
@@ -173,6 +174,74 @@ export function nonDirectoryAncestor(dir: string): string | null {
     if (parent === cur) return null;
     cur = parent;
   }
+}
+
+/**
+ * A Claude Code settings write CLEO refuses because it would change something
+ * other than the project's own, writable file (T15705). Nothing is written.
+ */
+export class ClaudeSettingsRefusedError extends Error {
+  /** What the user can do about it. */
+  readonly remedy: string;
+
+  /**
+   * @param message - the path and the reason.
+   * @param remedy - what the user can do about it.
+   */
+  constructor(message: string, remedy: string) {
+    super(message);
+    this.name = 'ClaudeSettingsRefusedError';
+    this.remedy = remedy;
+  }
+}
+
+function isSymlink(path: string): boolean {
+  try {
+    return lstatSync(path).isSymbolicLink();
+  } catch {
+    return false; // Not there yet, or a file is in the way: the write reports that itself.
+  }
+}
+
+/**
+ * Refuse a project Claude settings file that a link leads outside the project,
+ * or that is read-only: CAAMP's writer follows links and replaces the file by
+ * a rename, so either would be changed. A link that stays inside the project is
+ * fine. Call it directly before each write.
+ *
+ * @param projectDir - the project root.
+ * @param relPath - the settings file, relative to the project.
+ * @returns the absolute settings path.
+ * @throws {@link ClaudeSettingsRefusedError} when CLEO must not write it.
+ */
+export function assertClaudeSettingsWritable(
+  projectDir: string,
+  relPath: string = CLAUDE_LOCAL_SETTINGS,
+): string {
+  const target = join(resolve(projectDir), relPath);
+  for (const path of [dirname(target), target]) {
+    if (!isSymlink(path)) continue;
+    let real: string | null = null;
+    try {
+      real = realpathSync.native(path);
+    } catch {
+      // A dangling link: a write would create a file wherever it points.
+    }
+    const rel = real === null ? '..' : relative(canonical(projectDir), real);
+    if (rel === '..' || rel.startsWith(`..${sep}`) || isAbsolute(rel)) {
+      throw new ClaudeSettingsRefusedError(
+        `${path} is a link to ${real === null ? 'a missing target' : `${real}, outside the project`}, so CLEO does not write through it`,
+        `replace the link ${path} with a ${path === target ? 'file' : 'directory'} of the project's own`,
+      );
+    }
+  }
+  if (existsSync(target) && (statSync(target).mode & 0o200) === 0) {
+    throw new ClaudeSettingsRefusedError(
+      `${target} is read-only, so CLEO does not replace it`,
+      `make ${target} writable (chmod u+w)`,
+    );
+  }
+  return target;
 }
 
 /** Create `dirname(target)`, or throw {@link HeavyHookPathBlockedError} when a file is in the way. */
@@ -1475,28 +1544,29 @@ export async function syncCodexHeavyCommandHook(
  * @param projectDir - the project root.
  * @param mode - the resolved hook mode.
  * @returns what changed in `settings.local.json`.
+ * @throws {@link ClaudeSettingsRefusedError} before the first write when CLEO must not write the file.
  */
 export async function syncClaudeCodeHeavyCommandHook(
   projectDir: string,
   mode: HeavyCommandHookMode,
 ): Promise<HeavyHookSyncResult> {
   const result = await syncJsonHeavyCommandHook(
-    join(projectDir, CLAUDE_LOCAL_SETTINGS),
+    assertClaudeSettingsWritable(projectDir),
     'claude-code',
     // PreToolUse also supplies subagent identity. The hook reads the heavy mode at runtime.
     mode === 'off' ? 'rewrite' : mode,
   );
   excludeLocalSettingsFromGit(projectDir);
-  await syncJsonSubagentStartHook(join(projectDir, CLAUDE_LOCAL_SETTINGS), true);
+  await syncJsonSubagentStartHook(assertClaudeSettingsWritable(projectDir), true);
   try {
     await syncJsonHeavyCommandHook(
-      join(projectDir, '.claude', 'settings.json'),
+      assertClaudeSettingsWritable(projectDir, '.claude/settings.json'),
       'claude-code',
       'off',
     );
   } catch {
-    // Legacy cleanup only (T13124): a shared settings.json that is not valid
-    // JSON is the user's to fix, and Claude Code cannot load a hook from it
+    // Legacy cleanup only (T13124): a shared settings.json that is linked,
+    // read-only or not valid JSON is the user's to fix, and Claude Code cannot load a hook from it
     // anyway. The local install above already succeeded.
   }
   return result;

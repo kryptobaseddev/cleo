@@ -39,9 +39,10 @@ import type {
   HeavyHookInspection,
 } from '@cleocode/contracts';
 import { findOnPath } from '@cleocode/paths';
-import { projectClaudeSettingsPath } from '../claude-code/paths.js';
+import { projectClaudeSettingsPath, UserGlobalClaudeConfigError } from '../claude-code/paths.js';
 import {
   CLAUDE_LOCAL_SETTINGS,
+  ClaudeSettingsRefusedError,
   CODEX_USER_ORDER_REMEDY,
   codexGlobalHooksPath,
   excludeLocalSettingsFromGit,
@@ -218,17 +219,29 @@ function errorText(err: unknown): string {
  * delivery (T14999). Ask-enforce inside it honours `CLEO_ASK_ENFORCE` at run
  * time. Never fails the heavy-command outcome.
  */
-async function syncStopDispatch(target: string): Promise<void> {
+async function syncStopDispatch(projectDir: string): Promise<void> {
   try {
-    await syncJsonStopDispatchHook(target, 'claude-code', true);
+    await syncJsonStopDispatchHook(projectClaudeSettingsPath(projectDir), 'claude-code', true);
   } catch {
     // Fail open: a config the Stop hook cannot be written to keeps the heavy-command result.
   }
   try {
-    await syncJsonSessionEndHook(target, true);
+    await syncJsonSessionEndHook(projectClaudeSettingsPath(projectDir), true);
   } catch {
     // Fail open, as above.
   }
+}
+
+/** Why CLEO must not write the project's Claude settings, with the user's way out, or null (T15705). */
+function claudeRefusal(err: unknown): { readonly reason: string; readonly remedy: string } | null {
+  if (err instanceof ClaudeSettingsRefusedError) return { reason: err.message, remedy: err.remedy };
+  if (err instanceof UserGlobalClaudeConfigError) {
+    return {
+      reason: err.message,
+      remedy: `give the project its own ${err.path}, outside the user-global Claude config`,
+    };
+  }
+  return null;
 }
 
 /**
@@ -267,12 +280,21 @@ export async function syncProjectStopDispatch(
         : await syncJsonStopDispatchHook(target, provider, true);
     if (provider === 'claude-code') {
       // T13913: the Stop no longer ends the session; SessionEnd does.
-      await syncJsonSessionEndHook(target, true);
+      await syncJsonSessionEndHook(projectClaudeSettingsPath(projectDir), true);
       excludeLocalSettingsFromGit(projectDir);
     }
     return { provider, status, target };
   } catch (err) {
-    return { provider, status: 'failed', target, reason: errorText(err) };
+    const refused = claudeRefusal(err);
+    return {
+      provider,
+      status: 'failed',
+      target,
+      reason: errorText(err),
+      ...(refused === null
+        ? {}
+        : { remedy: `${refused.remedy}, then run: cleo goal install --harness claude` }),
+    };
   }
 }
 
@@ -419,6 +441,8 @@ async function syncProvider(
     if (waiting !== null) return waiting;
   }
   try {
+    // T15705: refuse before the first write of any kind.
+    if (provider === 'claude-code') projectClaudeSettingsPath(projectDir);
     const result =
       provider === 'claude-code'
         ? await syncClaudeCodeHeavyCommandHook(projectDir, mode)
@@ -426,7 +450,7 @@ async function syncProvider(
           ? await syncCodexHeavyCommandHook(projectDir, mode, env, userGlobal)
           : syncOpencodeHeavyCommandPlugin(projectDir, mode);
     if (provider === 'claude-code') {
-      await syncStopDispatch(target);
+      await syncStopDispatch(projectDir);
       // T15705: a failure here is reported; without the observers a waiting question goes unseen.
       const added = await updateJsonConfigFile(projectClaudeSettingsPath(projectDir), (settings) =>
         installQuestionObservers(hookMap(settings)),
@@ -435,6 +459,19 @@ async function syncProvider(
     }
     return { provider, status: result, target };
   } catch (err) {
+    const refused = claudeRefusal(err);
+    if (refused !== null) {
+      // Nothing to write is nothing to refuse.
+      const held = presenceOf('claude-code', projectDir, target);
+      if (held.kind === 'present' && held.current) return { provider, status: 'unchanged', target };
+      return {
+        provider,
+        status: 'blocked',
+        target,
+        reason: refused.reason,
+        remedy: `${refused.remedy}, then run: ${HEAVY_HOOK_FIX_COMMAND}`,
+      };
+    }
     if (err instanceof HeavyHookSharedConfigError) {
       return {
         provider,
@@ -738,6 +775,26 @@ function inspectProvider(
   if (provider === 'codex')
     return inspectCodex({ ...base, provider }, projectDir, mode, why, gitChecks);
   const presence = presenceOf(provider, projectDir, target);
+  if (
+    provider === 'claude-code' &&
+    detected &&
+    !(presence.kind === 'present' && presence.current)
+  ) {
+    // T15705: never name a fix that would be refused.
+    try {
+      projectClaudeSettingsPath(projectDir);
+    } catch (err) {
+      const refused = claudeRefusal(err);
+      if (refused !== null) {
+        return {
+          ...base,
+          state: 'blocked',
+          detail: `${refused.reason}; the hooks are missing or out of date`,
+          remedy: `${refused.remedy}, then run: ${HEAVY_HOOK_FIX_COMMAND}`,
+        };
+      }
+    }
+  }
   if (presence.kind === 'unreadable') {
     return {
       ...base,

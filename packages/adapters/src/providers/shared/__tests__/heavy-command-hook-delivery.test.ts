@@ -25,10 +25,14 @@ import { execFileSync } from 'node:child_process';
 import {
   chmodSync,
   existsSync,
+  lstatSync,
   mkdirSync,
   mkdtempSync,
   readFileSync,
+  readlinkSync,
   rmSync,
+  statSync,
+  symlinkSync,
   utimesSync,
   writeFileSync,
 } from 'node:fs';
@@ -340,6 +344,143 @@ describe('Claude question hooks reach new and upgraded projects (T15705)', () =>
     expect(await deliver()).toMatchObject({ status: 'failed', reason: expect.any(String) });
     expect(readFileSync(local(), 'utf-8')).toBe(before);
     expect(inspect()?.state).toBe('unreadable');
+  });
+
+  describe('a settings file CLEO must not write', () => {
+    const old = new Date('2026-01-01T00:00:00Z');
+    /** Everything a write, or a rename over the link, would change. */
+    const facts = (link: string, target: string) => {
+      const at = lstatSync(link);
+      const to = statSync(target);
+      return {
+        link: [at.isSymbolicLink() && readlinkSync(link), at.ino, at.mode, at.mtimeMs],
+        target: [readFileSync(target, 'utf-8'), to.ino, to.mode, to.mtimeMs],
+      };
+    };
+    const outside = (name: string) => {
+      const target = join(dir, 'elsewhere', name);
+      mkdirSync(join(dir, 'elsewhere'), { recursive: true });
+      return target;
+    };
+    const cases: [string, () => { link: string; target: string }, RegExp, RegExp][] = [
+      [
+        'linked outside the project',
+        () => {
+          const target = outside('mine.json');
+          writeFileSync(target, released());
+          rmSync(local());
+          symlinkSync(target, local());
+          return { link: local(), target };
+        },
+        /settings\.local\.json is a link to .*mine\.json, outside the project/,
+        /^replace the link .*settings\.local\.json with a file of the project's own/,
+      ],
+      [
+        'linked to the user-global settings',
+        () => {
+          mkdirSync(join(home, '.claude'));
+          const target = join(home, '.claude', 'settings.json');
+          writeFileSync(target, released());
+          rmSync(local());
+          symlinkSync(target, local());
+          return { link: local(), target };
+        },
+        /is a link to .*home\/\.claude\/settings\.json, outside the project/,
+        /^replace the link/,
+      ],
+      [
+        'in a linked .claude directory',
+        () => {
+          const target = outside('settings.local.json');
+          writeFileSync(target, '{ "mine": true }');
+          symlinkSync(join(dir, 'elsewhere'), join(project, '.claude'));
+          return { link: join(project, '.claude'), target };
+        },
+        /\.claude is a link to .*elsewhere, outside the project/,
+        /^replace the link .*\.claude with a directory of the project's own/,
+      ],
+      [
+        'read-only (0444)',
+        () => {
+          released();
+          chmodSync(local(), 0o444);
+          return { link: local(), target: local() };
+        },
+        /settings\.local\.json is read-only/,
+        /^make .*settings\.local\.json writable \(chmod u\+w\)/,
+      ],
+    ];
+    it.each(
+      cases,
+    )('refuses one %s, and leaves link and target alone', async (_n, make, why, how) => {
+      const { link, target } = make();
+      utimesSync(target, old, old);
+      const before = facts(link, target);
+      const outcome = await deliver();
+      expect(facts(link, target)).toEqual(before);
+      expect(outcome).toMatchObject({
+        status: 'blocked',
+        reason: expect.stringMatching(why),
+        remedy: expect.stringMatching(how),
+      });
+      // The doctor names the reason and never a fix that would be refused.
+      expect(inspect()).toMatchObject({
+        state: 'blocked',
+        detail: expect.stringMatching(why),
+        remedy: expect.stringMatching(how),
+      });
+      const goal = await heavyHookDeliveryApi.syncProjectStopDispatch?.(project, 'claude-code');
+      expect(goal).toMatchObject({ status: 'failed', remedy: expect.stringMatching(how) });
+      expect(facts(link, target)).toEqual(before);
+    });
+
+    it('refuses a dangling link and creates nothing', async () => {
+      mkdirSync(join(project, '.claude'));
+      const target = outside('none.json');
+      symlinkSync(target, local());
+      expect(await deliver()).toMatchObject({
+        status: 'blocked',
+        reason: expect.stringContaining('is a link to a missing target'),
+      });
+      expect(existsSync(target)).toBe(false);
+      expect(readlinkSync(local())).toBe(target);
+    });
+
+    it('never removes the legacy hook through a linked settings.json', async () => {
+      released();
+      const target = outside('shared.json');
+      const shared = JSON.stringify({
+        hooks: { PreToolUse: [heavyCommandHookEntry('claude-code')] },
+      });
+      writeFileSync(target, shared);
+      symlinkSync(target, join(project, '.claude', 'settings.json'));
+      expect(await deliver()).toMatchObject({ status: 'updated' });
+      expect(readFileSync(target, 'utf-8')).toBe(shared);
+      expect(readlinkSync(join(project, '.claude', 'settings.json'))).toBe(target);
+    });
+
+    it('writes through a link that stays inside the project, and keeps the link', async () => {
+      const text = released();
+      const target = join(project, 'config', 'claude.json');
+      mkdirSync(join(project, 'config'));
+      writeFileSync(target, text);
+      rmSync(local());
+      symlinkSync('../config/claude.json', local());
+      expect(await deliver()).toMatchObject({ status: 'updated' });
+      expect(readlinkSync(local())).toBe('../config/claude.json');
+      expect(counts()).toEqual(once);
+      expect(JSON.parse(readFileSync(target, 'utf-8')).permissions).toEqual({
+        allow: ['Bash(ls)'],
+      });
+    });
+
+    it('says nothing when a read-only file already holds the hooks', async () => {
+      released();
+      await deliver();
+      chmodSync(local(), 0o444);
+      expect(await deliver()).toMatchObject({ status: 'unchanged' });
+      expect(inspect()?.state).toBe('installed');
+    });
   });
 
   it('leaves the Stop-only goal install without them', async () => {

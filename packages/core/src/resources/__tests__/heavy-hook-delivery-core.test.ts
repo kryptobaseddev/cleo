@@ -16,7 +16,7 @@ import type {
   HeavyHookDeliveryOutcome,
   HeavyHookInspection,
 } from '@cleocode/contracts';
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
   deliverHeavyCommandHooks,
   heavyHookBriefingWarning,
@@ -132,6 +132,21 @@ describe('deliverHeavyCommandHooks', () => {
   });
 });
 
+it('says a refused write on stderr as well (T15705)', async () => {
+  const stderr = vi.spyOn(process.stderr, 'write').mockReturnValue(true);
+  try {
+    const refused = { provider: 'claude-code', status: 'blocked', target: 't' } as const;
+    await deliverHeavyCommandHooks(project, {
+      api: fakeApi([{ ...refused, reason: 'a link', remedy: 'replace it' }], []),
+    });
+    expect(stderr).toHaveBeenCalledWith(
+      '[cleo] claude-code hooks not written: a link. Remedy: replace it\n',
+    );
+  } finally {
+    stderr.mockRestore();
+  }
+});
+
 describe('heavyHookReportLines', () => {
   it('reports every write and every provider whose hook could not be put in place', () => {
     const lines = heavyHookReportLines([
@@ -190,12 +205,24 @@ describe('heavyHookBriefingWarning', () => {
     expect(warning).not.toMatch(/kimi|opencode/);
     expect(warning).toMatch(/Remedy: cleo doctor heavy-command-hook --fix/);
     expect(warning).toContain(
-      'Open questions of a crashed Claude Code lead can also stay unknown until cleo doctor heavy-command-hook --fix or cleo upgrade has run in this project.',
+      'Open questions of a crashed Claude Code lead can also stay unknown until cleo doctor heavy-command-hook --fix or cleo upgrade has run in this project; only questions asked after that are recorded, an older open question stays unknown.',
     );
     const codex = fakeApi([], [inspection('codex', 'blocked')]);
     expect(await heavyHookBriefingWarning(project, { api: codex })).not.toContain('Open questions');
     // The briefing skips the git checks (review LOW-5); doctor keeps them.
     expect(api.inspectOptions).toEqual([{ gitChecks: false }]);
+  });
+
+  it('names the reason, not the refused fix, when the Claude settings must not be written (T15705)', async () => {
+    const blocked = {
+      ...inspection('claude-code', 'blocked'),
+      detail: 'the file is a link',
+      remedy: 'replace the link',
+    };
+    const warning = await heavyHookBriefingWarning(project, { api: fakeApi([], [blocked]) });
+    expect(warning).toContain('Remedy: replace the link (the file is a link)');
+    expect(warning).toContain('stay unknown until that is done; only questions asked after that');
+    expect(warning).not.toContain('--fix');
   });
 
   it('says nothing when every provider in use is covered, or when the check fails', async () => {
