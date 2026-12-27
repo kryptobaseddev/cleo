@@ -181,7 +181,14 @@ describe('a turn end keeps the bound session (T13962)', () => {
     return { id, io, writeStderr, incumbent };
   };
 
-  const command = async (sessionId: string, gateway: DispatchRequest['gateway']) => {
+  // The first command of this file loads the checkpoint modules, which can outlast the response
+  // budget. The notice then waits for the next command, so a case about its text allows more.
+  const UNHURRIED_MS = 10_000;
+  const command = async (
+    sessionId: string,
+    gateway: DispatchRequest['gateway'],
+    budgetMs?: number,
+  ) => {
     vi.stubEnv('CLEO_ROOT', project);
     vi.stubEnv('CLEO_DIR', join(project, '.cleo'));
     const { heartbeatCliSession } = await import('../../dispatch/adapters/cli.js');
@@ -199,7 +206,7 @@ describe('a turn end keeps the bound session (T13962)', () => {
       source: 'cli',
       requestId: 'req-t15942',
     };
-    const response = await createClaimHeartbeat(heartbeatCliSession)(req, async () => ({
+    const response = await createClaimHeartbeat(heartbeatCliSession, budgetMs)(req, async () => ({
       meta: { ...req, timestamp: new Date().toISOString(), duration_ms: 1 },
       success: true,
       data: {},
@@ -217,15 +224,15 @@ describe('a turn end keeps the bound session (T13962)', () => {
   ] as const)('T15942 an unflagged %s reports an unavailable lead check once in the command envelope', async (gateway) => {
     const { id } = await startBoundSession(lead);
     vi.stubEnv('CLEO_AGENTMBX_DISABLE', '1');
-    expect(await command(id, gateway)).toContain('W_LEAD_NOT_RECORDED');
-    expect(await command(id, gateway)).not.toContain('W_LEAD_NOT_RECORDED');
+    expect(await command(id, gateway, UNHURRIED_MS)).toContain('W_LEAD_NOT_RECORDED');
+    expect(await command(id, gateway, UNHURRIED_MS)).not.toContain('W_LEAD_NOT_RECORDED');
   });
 
   it('T15942 a misbound command looks up its seat once without offering the lead identity', async () => {
     const { id } = await startBoundSession('t15764-worker');
     vi.stubEnv('CLEO_AGENTMBX_DISABLE', '0');
     await writeFile(join(project, 'probes'), '');
-    const output = await command(id, 'mutate');
+    const output = await command(id, 'mutate', UNHURRIED_MS);
     expect(output).toContain('W_LEAD_NOT_RECORDED');
     expect(output).not.toContain('start --agent ' + lead);
     expect(await readFile(join(project, 'probes'), 'utf8')).toEqual('probe\n');
@@ -348,7 +355,7 @@ describe('a turn end keeps the bound session (T13962)', () => {
       mode: 'acquire',
     });
     expect((await resolveBoundSession(project))?.session.id).toBe(worker);
-    const output = await command(worker, 'mutate');
+    const output = await command(worker, 'mutate', UNHURRIED_MS);
     const fix = /cleo session resume (ses_[a-zA-Z0-9_]+)/.exec(output);
     expect(fix?.[1], output).toBe(id);
     if (!fix) throw new Error('missing switch');
