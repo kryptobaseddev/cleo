@@ -1244,6 +1244,47 @@ describe('a worker that starts by name only in the lead’s conversation', () =>
     expect(last.body.meta.sessionId, last.label).toBe(readFileSync(at('lead.id'), 'utf8').trim());
   }, 240_000);
 
+  it.each([
+    'with',
+    'without',
+  ])('lets a lead %s the lead’s seat go on in its second session that still has an old claim', async (seat) => {
+    const reviewer = 'ses_20260101000400_eeeeee';
+    await insert(reviewer, 'reviewer', Date.now() - 60_000);
+    const old = { ...provider, key: 'env:CLAUDE_CODE_SESSION_ID=race-old' };
+    const died = { ...deadHarness, key: deadHarness.key.replace(conversation, old.key) };
+    await bindTerminalToSession(reviewer, root, [old, died]);
+    await claim('T7001', reviewer);
+    const lead = 'ses_20260101000000_aaaaaa';
+    await insert(lead, 'lead', Date.now() - 60_000);
+    await bindTerminalToSession(lead, root, [provider, deadHarness]);
+    const none = { tasks: [], prs: [], workers: [], jobs: [], mail: [], openPrHeads: [] };
+    const omitted = { tasks: 0, prs: 0, workers: 0, jobs: 0, mail: 0, openPrHeads: 0 };
+    if (seat === 'with')
+      await (await getTaskAccessor(root)).setMetaValue('lead_checkpoint', {
+        ...{ version: 1, phase: 'active', at: new Date().toISOString(), externalAt: null },
+        ...{ sessionId: lead, agent: 'lead', officeEpoch: null, taskId: null, intent: null },
+        ...{ ...none, omitted, warnings: [] },
+      });
+    const wrote = await shell(
+      `cleo update T7000 --note mine >&2; CLEO_SESSION_ID=${reviewer} cleo update T7001 --note second`,
+      { CLEO_AGENT_ID: 'lead' },
+    );
+    if (seat === 'without') {
+      expect(wrote.code, wrote.label).toBe(24);
+      expect(wrote.body.error.fix).toContain("put 'env -u CLEO_AGENT_ID' before this command");
+      const again = await shell(
+        `CLEO_SESSION_ID=${reviewer} env -u CLEO_AGENT_ID cleo update T7001 --note second`,
+        { CLEO_AGENT_ID: 'lead' },
+      );
+      expect(again.code, again.label).toBe(0);
+      expect(again.body.meta.sessionId, again.label).toBe(reviewer);
+    } else {
+      expect(wrote.code, wrote.label).toBe(0);
+      expect(wrote.body.meta.sessionId, wrote.label).toBe(reviewer);
+    }
+    expect(holder('T7001')).toBe(reviewer);
+  }, 120_000);
+
   it('keeps a crashed lead’s session from a worker with another name that inherited its id', async () => {
     const lead = await shell(
       'cleo session start --agent lead --field /data/id >lead.id; cleo claim T7001',

@@ -2228,7 +2228,7 @@ async function namedFromNewConversation(
     });
     return true;
   }
-  if (await namesSecondSession(session, root, keys)) {
+  if (await ownBesideNamed(session, root, keys)) {
     const stored = (await listSessionBindingKeys([session.id], root)).get(session.id) ?? [];
     const process = keys.find((k) => k.key.startsWith('harness:'))?.key;
     // Its own process is on record, or it is a detached script of the recorded conversation.
@@ -2524,7 +2524,11 @@ async function mayContinueCrashed(
   const t = schema.tasks;
   const claims = eq(t.claimedBySession, session.id);
   const held = (await getDb(root)).select({ id: t.id }).from(t).where(claims).limit(1).get();
-  return !held && (await namesSecondSession(session, root, keys));
+  const own = await ownBesideNamed(session, root, keys);
+  if (!own || !held) return own !== null;
+  // The seat proves the lead itself, so an old claim of its second session is its own.
+  const { leadSeatSession } = await import('../sessions/role-guard.js');
+  return own.id === (await leadSeatSession(root));
 }
 
 /** Whether no process is on the session's record: its conversation alone holds nothing. */
@@ -2542,21 +2546,21 @@ async function isFree(id: string, root: string, keys: readonly TerminalKey[]): P
 }
 
 /**
- * Whether the caller, under the exported name of its own session, names a second one by
- * `CLEO_SESSION_ID`, as a lead does that also reviews. Never the lead's seat: that would let a
- * worker which inherited the lead's id take a crashed lead's session.
+ * The caller's own active session under the name it exports, when `CLEO_SESSION_ID` names a second
+ * one, as for a lead that also reviews. Null without one, and for the lead's seat: a worker which
+ * inherited the lead's id must not take a crashed lead's session.
  */
-async function namesSecondSession(
+async function ownBesideNamed(
   session: Session,
   root: string,
   keys: readonly TerminalKey[],
-): Promise<boolean> {
-  if (resolveSessionIdFromEnv() !== session.id) return false;
+): Promise<Session | null> {
+  if (resolveSessionIdFromEnv() !== session.id) return null;
   const own = await lookupTerminalBinding(root, keys, { readOnly: true, skipRestart: true });
   if (own?.session.status !== 'active' || !(await matchesAgent(own.session, root, keys)))
-    return false;
+    return null;
   const { leadSeatSession } = await import('../sessions/role-guard.js');
-  return (await leadSeatSession(root)) !== session.id;
+  return (await leadSeatSession(root)) === session.id ? null : own.session;
 }
 
 /**
@@ -3978,13 +3982,18 @@ export async function resolveBoundSession(
             (await matchesAgent(byEnv, scope.worktreeRoot, keys, agentId)) &&
             (await sessionsHeldByBindings([envId], scope.worktreeRoot)).get(envId) !==
               'live-harness';
+          const second =
+            (await ownBesideNamed(byEnv, scope.worktreeRoot, keys)) &&
+            (await isFree(envId, scope.worktreeRoot, keys))
+              ? `If ${envId} is your second session, put 'env -u CLEO_AGENT_ID' before this command. `
+              : '';
           refuseUnbound(
             `${options.writeOperation} as ${envId}`,
             unchecked
               ? `Cannot ${options.writeOperation} as ${envId}: another conversation had this session, and CLEO cannot check whether it still runs.`
               : undefined,
             own?.session.status === 'active' && own.session.id !== envId
-              ? `${envId} is another caller's session. To act as your own session ${own.session.id}, run '${forgetInheritedSession()}cleo session status', and unset the same variables before every later cleo command.`
+              ? `${second}${envId} is another caller's session. To act as your own session ${own.session.id}, run '${forgetInheritedSession()}cleo session status', and unset the same variables before every later cleo command.`
               : `${envId} is another caller's session. ${await closeCopy(envId, scope.worktreeRoot)}To act as your own, ${await startOwnSession(agentId === holder ? null : agentId)}`,
           );
         }
