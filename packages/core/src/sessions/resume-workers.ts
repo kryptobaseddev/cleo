@@ -17,6 +17,7 @@ import {
   isCurrentOrcaWorker,
   listWorkerRecords,
   type WorkerRecord,
+  workerReportKey,
 } from '../orchestrate/worker-records.js';
 
 type Row = NonNullable<OrcaActiveWorkerPage['result']['workers'][number]>;
@@ -40,6 +41,26 @@ function workerRead(cursor: string) {
     mcp: 'cleo_session_board',
     params: { workers: true, cursor },
   };
+}
+
+/** A matching send receipt proves mailbox acceptance only. A timeout can leave a committed send pending. */
+function reportRelay({ report, reportDelivery: delivery, leadMailbox }: WorkerRecord) {
+  if (
+    !report ||
+    !delivery ||
+    !leadMailbox ||
+    delivery.mailbox !== leadMailbox ||
+    delivery.key !== workerReportKey(report.event)
+  )
+    return 'unknown';
+  if (delivery.state === 'pending')
+    return delivery.messageId === null && delivery.deliveredAt === null ? 'pending' : 'unknown';
+  return delivery.state === 'delivered' &&
+    delivery.messageId &&
+    delivery.deliveredAt &&
+    delivery.lastError === null
+    ? 'accepted'
+    : 'unknown';
 }
 
 /** Keep the manifest pointer, never worker prose or mail. Only finished workers add the path. */
@@ -236,6 +257,7 @@ async function projectWorkers(
     const released = match && saved.resourceRelease;
     if (released) releasedActive.add(dispatchId);
     const retiredLive = !active && !released;
+    const report = match ? lastReport(saved.report, a, _meta.runtimeId, gaps) : null;
     return {
       dispatchId,
       runId,
@@ -248,7 +270,7 @@ async function projectWorkers(
             recordId: saved.recordId,
             harness: a.launch.harness,
             worktree: saved.worktree,
-            lastReport: lastReport(saved.report, a, _meta.runtimeId, gaps),
+            lastReport: report && { ...report, mbxRelay: reportRelay(saved) },
           }
         : { binding: conflict === 'ambiguous-binding' ? 'ambiguous' : 'unbound' }),
       ...(!linkedPath && {
@@ -370,7 +392,8 @@ async function projectWorkers(
     const report = lastReport(record.report, execution, runtimeId, gaps);
     if (report) {
       const reportPath = record.report?.event.reportPath;
-      const entry = { ...assignment, lastReport: { ...report, reportPath } };
+      const mbxRelay = conflicts.has(dispatchId) ? 'unknown' : reportRelay(record);
+      const entry = { ...assignment, lastReport: { ...report, reportPath, mbxRelay } };
       if (resourceRelease) released.push({ entry, releasedAt: resourceRelease.releasedAt });
       else finished.push(entry);
     } else if (resourceRelease) {

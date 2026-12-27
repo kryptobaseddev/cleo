@@ -18,7 +18,8 @@ vi.mock('../resume-git.js', () => ({
 }));
 const identity = vi.hoisted(() => vi.fn());
 vi.mock('@cleocode/paths', () => ({ readDeclaredProjectIdentity: identity }));
-vi.mock('../../orchestrate/worker-records.js', () => ({
+vi.mock('../../orchestrate/worker-records.js', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('../../orchestrate/worker-records.js')>()),
   listWorkerRecords: records,
   isCurrentOrcaWorker: (record: { retiredAt?: string }) => !record.retiredAt,
 }));
@@ -438,6 +439,77 @@ describe('T15592 local active Orca evidence', () => {
     expect(await read(snapshot)).toMatchObject({
       data: { gaps: ['report-mismatch'], workers: [{ lastReport: null }], recheckCursor: null },
     });
+  });
+
+  it.each([
+    'live',
+    'finished',
+    'released',
+  ])('rechecks report transport for a %s worker (T16013)', async (state) => {
+    const snapshot = state === 'live' ? page(row()) : page();
+    const saved = record();
+    const { dispatchId, runId, orcaTaskId } = saved.execution;
+    const runtimeId = saved.execution.context.runtimeId;
+    const messageId = 'private-event';
+    const at = '2026-12-24T04:30:00.000Z';
+    const source = {
+      ...saved,
+      leadMailbox: 'private-lead',
+      ...(state === 'released' && { resourceRelease: { dispatchId, releasedAt: at } }),
+      report: {
+        manifestId: 'manifest-1',
+        ingestedAt: at,
+        event: { dispatchId, runId, orcaTaskId, runtimeId, messageId, outcome: 'succeeded' },
+      },
+    };
+    const pending = {
+      key:
+        'cleo-orca-report:' +
+        hash('sha256', JSON.stringify([runtimeId, runId, dispatchId, messageId]), 'hex'),
+      state: 'pending',
+      mailbox: source.leadMailbox,
+      messageId: null,
+      deliveredAt: null,
+      lastError: 'private reason',
+    };
+    const sent = {
+      ...pending,
+      state: 'delivered',
+      messageId: 'private-mail',
+      deliveredAt: at,
+      lastError: null,
+    };
+    const check = async (mbxRelay: string) => {
+      const result = await read(snapshot);
+      const entries = [{ lastReport: { mbxRelay, outcome: 'succeeded' } }];
+      expect(result).toMatchObject({
+        data: state === 'live' ? { workers: entries } : { reconciliation: { finished: entries } },
+      });
+      expect(JSON.stringify(result)).not.toMatch(/private|cleo-orca-report:/);
+      return result;
+    };
+    records.mockResolvedValue([source]);
+    await check('unknown');
+    records.mockResolvedValue([{ ...source, reportDelivery: pending }]);
+    const cursor = cursorOf(await check('pending'));
+    records.mockResolvedValue([{ ...source, reportDelivery: sent }]);
+    expect(await read(snapshot, cursor)).toMatchObject({ error: { code: 'E_CURSOR_STALE' } });
+    await check('accepted');
+    for (const bad of [
+      { key: 'other' },
+      { mailbox: 'other' },
+      { messageId: null },
+      { deliveredAt: null },
+    ]) {
+      records.mockResolvedValue([{ ...source, reportDelivery: { ...sent, ...bad } }]);
+      await check('unknown');
+    }
+    if (state === 'released') {
+      records.mockResolvedValue([{ ...source, taskId: 'T999', reportDelivery: sent }]);
+      expect(await check('unknown')).toMatchObject({
+        data: { coverage: 'partial', recheckCursor: null },
+      });
+    }
   });
 
   it('reports a spawn whose start receipt was lost by record, never as absent or new', async () => {
