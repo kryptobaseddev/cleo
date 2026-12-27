@@ -200,9 +200,7 @@ export const unclaimCommand = defineCommand({
     };
     if (args['dry-run'] === true) {
       const { recoveryClaims } = await import('@cleocode/core/sessions/resume-board.js');
-      const { failOnLeaseRefusal } = await import('@cleocode/core/store/writer-lease.js');
-      const report = await failOnLeaseRefusal(() => listUnownedClaims(getProjectRoot(), options));
-      cliOutput(recoveryClaims(report), {
+      cliOutput(recoveryClaims(await listUnownedClaims(getProjectRoot(), options)), {
         command: 'unclaim',
         operation: 'tasks.unclaim',
       });
