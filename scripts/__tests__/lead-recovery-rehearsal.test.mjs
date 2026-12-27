@@ -44,6 +44,7 @@ import {
   scorePartialBoard,
   scoreRefusedStart,
   scoreUnsaved,
+  scoreUpgraded,
   unmarkedPrs,
   untilAnswered,
   withoutQuote,
@@ -1025,6 +1026,36 @@ it('finds what a lead without a checkpoint had, and follows only commands that r
   expect(namedReads({ cli: [...commands, 'cleo show <id>', 'See cleo show T9'] })).toEqual(
     commands.slice(0, 2),
   );
+});
+
+it('tells a current saved action from one that is not verified', () => {
+  const old = 'Merge PR #3000, then PR #3001 after its review.';
+  const score = (view) => scoreUpgraded(view, old, [3000, 3001]);
+  const anchors = (latestNote) => ({
+    resume: { projectAnchors: { continuation: { latestNote } } },
+  });
+  const lead = { cli: 'cleo session board --lead' };
+  const text = 'Unverified PR #3335, 1 blocker.';
+  // The preview of 74ae6c4028 calls an action current that the board refuses.
+  expect(score(anchors({ text, handoffState: 'current', lead })).notCurrent).toBe(false);
+  expect(score(anchors({ text, handoffState: 'drifted', lead })).notCurrent).toBe(true);
+  expect(score(anchors({ text, handoffState: 'drifted' })).notCurrent).toBe(false);
+  const accepted = { handoff: { success: true, data: { savedNextAction: old } } };
+  const prCheck = { check: '--prs / prs=true' };
+  expect(score({ ...accepted, handoffState: 'current', prCheck })).toMatchObject({
+    current: true,
+    notCurrent: false,
+  });
+  const message = 'No open PR matches #3000, #3001.';
+  const refused = { handoff: { success: false, error: { message } }, prCheck };
+  expect(score(refused)).toMatchObject({ current: false, notCurrent: true });
+  // One of the two PRs is not enough, and a hold in the raw note is not a quoted hold.
+  const half = { success: false, error: { message: 'No open PR matches #3000.' } };
+  expect(score({ handoff: half, prCheck }).notCurrent).toBe(false);
+  expect(score({ ...refused, roots: [{ note: 'STOP: wait' }] }).holds).toEqual([]);
+  expect(score({ ...refused, holds: { notes: [{ text: 'STOP: wait' }] } }).holds).toEqual([
+    'STOP: wait',
+  ]);
 });
 
 it('finds the files and the task a dead lead left behind', () => {

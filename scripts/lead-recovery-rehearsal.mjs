@@ -13,7 +13,7 @@
  * simulated harness process. GitHub and mailbox observations are fixtures.
  */
 import { execFileSync, fork, spawn } from 'node:child_process';
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { once } from 'node:events';
 import {
   constants,
@@ -229,7 +229,7 @@ function landedState(project, state) {
   writeFileSync(join(project, 'bin', 'landed.json'), JSON.stringify(answer));
 }
 
-function services(project, id, head, other = siblingHead, more = []) {
+function services(project, id, head, other = siblingHead, more = [], merged = []) {
   const bin = join(project, 'bin');
   mkdirSync(bin, { recursive: true });
   const fake = (name, body) =>
@@ -246,6 +246,7 @@ function services(project, id, head, other = siblingHead, more = []) {
       repository: {
         id: 'test-repo',
         ...Object.fromEntries(open.map(([n]) => ['p' + n, { number: n, state: 'OPEN' }])),
+        ...Object.fromEntries(merged.map((n) => ['p' + n, { number: n, state: 'MERGED' }])),
         pullRequests: {
           totalCount: open.length,
           nodes: open.map(([number, headRefOid]) => ({ number, headRefOid })),
@@ -1786,6 +1787,7 @@ async function takenLane(root, how) {
   });
 }
 
+const sha256 = (value) => createHash('sha256').update(value).digest('hex');
 const misled = (handle, session) =>
   `Acting as agent '${handle}'. If that is not you, run 'cleo session resume ${session}'.`;
 
@@ -2483,6 +2485,130 @@ export function scoreLeftTask(view, task, session) {
   };
 }
 
+/**
+ * How one read presents a saved action: `current`, or plainly not so, with a reason and the
+ * read that checks it. `holds` are the ones quoted as holds, never the raw saved note.
+ */
+export function scoreUpgraded(view, action, merged) {
+  const note = (view.resume ?? view.summary)?.projectAnchors?.continuation?.latestNote;
+  const shown = note?.text ?? view.handoff?.data?.savedNextAction ?? view.savedNextAction ?? '';
+  const state = note ? note.handoffState : view.handoffState;
+  const accepted = view.handoff?.success === true || view.status === 'checked';
+  const reason = [note?.text, view.status, view.statusReason, view.handoff?.error?.message].join(
+    ' ',
+  );
+  const gone = merged.length > 0 && merged.every((n) => reason.includes('#' + n));
+  const unverified = /unconfirmed|unverified|not verified|drifted/i.test(reason);
+  const read = note?.lead?.cli ?? view.more?.lead ?? view.prCheck?.check ?? view.prCheck?.state;
+  const holds = note ? note.holds : view.holds;
+  return {
+    current: shown.includes(action) && (state === 'current' || (!note && accepted)),
+    notCurrent: state !== 'current' && !accepted && (gone || unverified) && !!read,
+    holds: (holds?.notes ?? holds ?? []).map(({ text }) => text),
+  };
+}
+
+/**
+ * What every lead upgraded from 2026.12.19 has: a typed handoff that pins no PR queue, or one
+ * older still without any digest. Its action names two PRs that merged since, while its own PR
+ * stays open. A handoff of this version comes first, as the counter-check.
+ */
+async function upgradedLane(root) {
+  return inLane(root, 'upgraded', async ({ project, id, owned, agent }) => {
+    const lead = agent('writer', fixtureLeadSession);
+    const key = await seed(owned, lead, id, [], [], false);
+    const merged = landed.slice(0, 2);
+    services(project, id, oldHead, siblingHead, [], merged);
+    landedState(project, 'MERGED');
+    // A STOP or HOLD puts every view on hold and hides whether it checked the action at all.
+    // A newer note withdraws no STOP, so the seeded one goes in the store.
+    const clear = [script, '--fixture-upgrade', key.roots[4], '', 'Clear'];
+    if ((await runChild(lead, clear)).status !== 0) throw Error('Seeded STOP not cleared');
+    key.blockers = ['The nightly result is not in yet'];
+    await checkpoint(lead, key, key.action);
+    await crash(lead[HOST].host);
+    const reader = agent('after');
+    const checks = {};
+    const look = async (kind, score) => {
+      for (const [view, args] of Object.entries(upgradedViews)) {
+        const { data } = await invoke(reader, args);
+        for (const [name, found] of Object.entries(score(data))) checks[kind + name + view] = found;
+      }
+    };
+    await look('new', (data) => ({ Current: scoreUpgraded(data, key.action, []).current }));
+    const old = `Merge PR #${merged[0]}, then PR #${merged[1]} after its review.`;
+    const holds = ['STOP: never publish the upgraded build', 'HOLD: the upgraded queue is closed'];
+    for (const [state, blockers] of Object.entries({ free: key.blockers, held: holds }))
+      for (const kind of ['Digest', 'Plain']) {
+        const taken = [script, '--fixture-upgrade', key.roots[0], key.roots[1], kind];
+        const { status } = await runChild(reader, [...taken, JSON.stringify(blockers), old]);
+        if (status !== 0) throw Error('Handoff not rewritten');
+        await look(state + kind, (data) => {
+          const found = scoreUpgraded(data, old, merged);
+          const quoted = holds.every((text) => found.holds.includes(text));
+          return { NotCurrent: found.notCurrent, ...(state === 'held' && { Holds: quoted }) };
+        });
+      }
+    return [{ mode: 'upgraded', checks }];
+  });
+}
+
+/** Rewrite a handoff note as 2026.12.19 stored it. That version kept no crash checkpoint. */
+async function upgradeStore(task, queue, kind, listed, savedNextAction) {
+  const project = realpathSync(process.env.CLEO_ROOT);
+  if (!/^cleo-lead-drill-[a-zA-Z0-9]{6}$/.test(basename(dirname(dirname(project)))))
+    throw Error('Invalid rehearsal sandbox');
+  const { getDb, getNativeTasksDb } = await import('../packages/core/dist/store/sqlite.js');
+  await getDb(project);
+  const db = getNativeTasksDb(project);
+  const notes = (id) =>
+    JSON.parse(db.prepare('SELECT notes_json FROM tasks_tasks WHERE id = ?').get(id).notes_json);
+  const save = (lines) =>
+    db
+      .prepare('UPDATE tasks_tasks SET notes_json = ? WHERE id = ?')
+      .run(JSON.stringify(lines), task);
+  if (kind === 'Clear') {
+    save([]);
+    return;
+  }
+  const lines = notes(task);
+  const [stamp] = lines.at(-1).match(/^\d{4}-\d\d-\d\d \d\d:\d\d:\d\d UTC: /);
+  const { leadHandoff, queueDigest } = JSON.parse(lines.at(-1).slice(stamp.length));
+  const digest = ({ blockers, savedNextAction, ...saved }) =>
+    sha256(
+      JSON.stringify([
+        sha256(readFileSync(join(project, '.cleo', 'project.json'))),
+        saved.sourceTaskIds,
+        notes(queue).at(-1),
+        saved.receiptId,
+        saved.revisionSha,
+        'success',
+        ...(saved.savedPrQueue ? [JSON.stringify(saved.savedPrQueue)] : []),
+        savedNextAction,
+        blockers,
+      ]),
+    );
+  // The digest of 2026.12.19 is valid only if this formula also gives the one CLEO just wrote.
+  if (queueDigest && digest(leadHandoff) !== queueDigest) throw Error('Unknown digest');
+  const { savedPrQueue: _, ...rest19 } = leadHandoff;
+  const saved = { ...rest19, blockers: JSON.parse(listed), savedNextAction };
+  const note = { leadHandoff: saved, ...(kind === 'Digest' && { queueDigest: digest(saved) }) };
+  lines.splice(-1, 1, stamp + JSON.stringify(note));
+  save(lines);
+  db.prepare("DELETE FROM tasks_schema_meta WHERE key LIKE 'lead_checkpoint%'").run();
+}
+
+const upgradedViews = {
+  Board: ['session', 'board', '--lead'],
+  BoardPrs: ['session', 'board', '--lead', '--prs'],
+  Briefing: ['briefing'],
+  BriefingFull: ['briefing', '--full'],
+  Resume: ['resume'],
+  ResumeFull: ['resume', '--full'],
+  ResumeBoard: ['resume', '--board'],
+  ResumeCompact: ['resume', '--board', '--compact'],
+};
+
 async function quotedLane(root) {
   return inLane(root, 'quoted', async ({ id, owned, agent }) => {
     const lead = agent('writer', fixtureLeadSession);
@@ -2951,6 +3077,7 @@ async function runScenarios(source, root) {
     settled('buried', buriedLane(root)),
     settled('outlived', outlivedLane(root)),
     settled('quoted', quotedLane(root)),
+    settled('upgraded', upgradedLane(root)),
     settled('unsaved', unsavedLane(root, 'unsaved', false)),
     settled('unsaved-bound', unsavedLane(root, 'unsaved-bound', true)),
     ...['left-unsaved', 'left-saved'].map((mode) => settled(mode, leftLane(root, mode))),
@@ -3117,6 +3244,13 @@ export const answerKey = {
   unsaved: [...unsavedFacts, 'leadNotDenied', 'seededWhileSlow'],
   'unsaved-bound': unsavedFacts,
   'left-unsaved': leftFacts,
+  upgraded: Object.keys(upgradedViews).flatMap((view) => [
+    'newCurrent' + view,
+    ...['freeDigest', 'freePlain', 'heldDigest', 'heldPlain'].map(
+      (kind) => kind + 'NotCurrent' + view,
+    ),
+    ...['heldDigest', 'heldPlain'].map((kind) => kind + 'Holds' + view),
+  ]),
   'left-saved': [...leftFacts, 'claimReleased', 'deadLeadTask', 'releasedMarked'],
   crowd: ['fits', 'stopsCounted', 'crashedCounted', 'unknownCounted'],
   contention: [
@@ -3202,6 +3336,8 @@ const openFixes = [
   [/^(outlived:(leadStop|checkpoint)|quoted:)/, 'T15717, PR #3670'],
   [/^slots:/, 'T15947, PR #3671'],
   [/^taken-/, 'T15876, PR #3628'],
+  // The preview skips the check of the action that the lead board does.
+  [/^upgraded:freeDigestNotCurrent/, 'no task yet, checkpointPreview in resume-lead.ts'],
   // A `ps` slower than a second hides the second copy.
   [/^contention:(l|slowL)oserRefused$/, 'T15970, PR #3685'],
   [/^race:partialNoteStop$/, 'T15688, PR #3670'],
@@ -3293,6 +3429,8 @@ if (isMain(import.meta.url)) {
       )
       .run(worker, path);
     if (!changes) throw Error('The lead had no binding to take');
+  } else if (arg === '--fixture-upgrade') {
+    await upgradeStore(path, ...rest);
   } else if (arg === '--fixture-age') {
     // The CLI has no clock to set, so write through CLEO's own accessor, sandbox only.
     const project = realpathSync(process.env.CLEO_ROOT);
