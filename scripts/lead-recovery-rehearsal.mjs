@@ -1266,7 +1266,19 @@ async function newcomerLane(root) {
   });
 }
 
-/** Workers `cleo orchestrate spawn` prepared: they hold a task, and no process is recorded. */
+/**
+ * Without a worktree, so the gate needs no native addon. Neither way records a
+ * process. The override keeps the result independent of the machine's load.
+ */
+function spawnTask(lead, key, task) {
+  const flags = ['--no-worktree', '--override', '--override-reason', 'Continuity rehearsal'];
+  return attempt(lead, ['orchestrate', 'spawn', task, ...flags], key.writer);
+}
+
+/**
+ * Workers `cleo orchestrate spawn` prepared: they hold a task, and no process is
+ * recorded. They fill every slot, whatever CPUs the machine has.
+ */
 async function spawnWorkers(base, lead, key, tasks) {
   const project = lead.CLEO_ROOT;
   const who = { NAME: 'Fixture', EMAIL: 'fixture@example.invalid' };
@@ -1281,20 +1293,18 @@ async function spawnWorkers(base, lead, key, tasks) {
     },
     stdio: 'ignore',
   });
+  const slots = ['resources.agentSession.maxSessions', String(tasks.length)];
+  await invoke(lead, ['config', 'set', ...slots], key.writer);
   const workers = [];
   let deferred = 0;
   for (const task of tasks) {
     await invoke(lead, ['update', task, '--files', `docs/${task}.md`], key.writer);
-    // Without a worktree, so the gate needs no native addon. Neither way records a
-    // process. The override keeps the result independent of the machine's load.
-    const flags = ['--no-worktree', '--override', '--override-reason', 'Continuity rehearsal'];
     // Low memory on a busy runner still defers a spawn (exit 75), before it writes anything.
-    const spawn = () => attempt(lead, ['orchestrate', 'spawn', task, ...flags], key.writer);
-    let spawned = await spawn();
+    let spawned = await spawnTask(lead, key, task);
     for (let i = 0; i < 24 && spawned.status === 75; i++) {
       deferred++;
       await new Promise((done) => setTimeout(done, 5_000));
-      spawned = await spawn();
+      spawned = await spawnTask(lead, key, task);
     }
     if (!spawned.reply?.success) {
       const why = spawned.reply?.error?.message ?? 'no envelope';
@@ -1318,6 +1328,25 @@ async function startWorker(agent, name, tasks) {
  * closed it, three times each. One takes every task. The other takes none, fails,
  * and is told who won.
  */
+/** The next Git command that lists worktrees outlasts the board's two seconds. */
+function slowGitOnce(project) {
+  const [git, slow] = ['git', 'slow-git'].map((name) => join(project, 'bin', name));
+  const wait = `case "$*" in *worktree*) rm "${slow}" 2>/dev/null && exec sleep 3;; esac`;
+  writeFileSync(git, `#!/bin/sh\n${wait}\nexec /usr/bin/git "$@"\n`, { mode: 0o755 });
+  writeFileSync(slow, '');
+}
+
+/** A board whose recovery ran out of time still shows every hold, and how to go on. */
+export function scorePartialBoard(key, board, reads) {
+  return {
+    partialHolds: [key.directive, key.stop, key.blocker].every((text) =>
+      keepsHold(board, reads, text),
+    ),
+    partialSaysIncomplete: board.summary?.claimChecks?.reason === 'deadline',
+    partialNamesNext: /^cleo resume\b/.test(board.summary?.next ?? ''),
+  };
+}
+
 async function raceLane(root) {
   return inLane(root, 'race', async ({ id, owned, agent }) => {
     const lead = agent('writer', fixtureLeadSession);
@@ -1358,13 +1387,21 @@ async function raceLane(root) {
       await kill(rounds);
       // The full board closes every session proven gone. Read by another agent, since an
       // unnamed one would also continue the newest crash as its own.
-      // One board gives this two seconds, and says so when that was not enough. Any
-      // other session left open is a failure.
+      // One board gives this two seconds, so a slow Git leaves sessions open. The first
+      // board always meets one. Without the warning, a session left open is a failure.
+      if (state === 'closed') slowGitOnce(closer.CLEO_ROOT);
       for (let late = state === 'closed'; late; closing++) {
         if (closing === 20) throw Error('Crashed sessions still open after 20 boards');
         const { data } = await invoke(closer, ['resume', '--board', '--no-prs']);
         late = data.warnings.includes('session recovery: deadline exceeded');
+        if (!late) break;
+        const reads = [];
+        for (const { read } of countedHolds(data)) reads.push(await follow(closer, read));
+        const partial = scorePartialBoard(key, data, reads);
+        for (const [name, value] of Object.entries(partial))
+          checks[name] = (checks[name] ?? true) && value;
       }
+      if (state === 'closed') checks.partialSeen = 'partialHolds' in checks;
       for (const crashed of rounds) {
         if ((await status(crashed)) !== (state === 'closed' ? 'ended' : 'active'))
           throw Error('The crashed session is not ' + state);
@@ -1505,9 +1542,7 @@ export function scoreRefusedStart({ reply, status }, before, after) {
 async function crowdLane(root) {
   return inLane(root, 'crowd', async ({ base, id, owned, agent }) => {
     const lead = agent('writer', fixtureLeadSession);
-    // Three crashed workers and two spawned ones. A spawned worker keeps its slot, and
-    // CLEO grants cpus - 2 slots: two on a CI runner with four CPUs.
-    const titles = Array.from({ length: 5 }, (_, i) => 'Crowded work ' + i);
+    const titles = Array.from({ length: 6 }, (_, i) => 'Crowded work ' + i);
     const key = await seed(owned, lead, id, [], titles);
     const fresh = agent('observer');
     const view = async () => (await invoke(fresh, ['resume', '--no-prs'])).data;
@@ -1547,6 +1582,48 @@ async function crowdLane(root) {
     await invoke(lead, ['session', 'directive', 'retire', stops[0], ...reason], key.writer);
     const control = controlRow('uncounted-stop', checks, await look());
     return [{ mode: 'crowd', checks, deferred }, control];
+  });
+}
+
+/**
+ * Two spawned workers fill every slot. Once the grace for a dead harness is over, the
+ * recovered lead gets the slot of each killed worker, and nobody ran a repair. A worker
+ * that is only quiet keeps its slot.
+ */
+async function slotsLane(root) {
+  return inLane(root, 'slots', async ({ base, id, owned, agent }) => {
+    let lead = agent('writer', fixtureLeadSession);
+    const titles = Array.from({ length: 4 }, (_, i) => 'Slot work ' + i);
+    const key = await seed(owned, lead, id, [], titles);
+    const [next, last, ...tasks] = key.others;
+    for (const task of [next, last])
+      await invoke(lead, ['update', task, '--files', `docs/${task}.md`], key.writer);
+    const { workers, deferred } = await spawnWorkers(base, lead, key, tasks);
+    // One machine, so the lead's CLEO home. A first write records the worker's process.
+    const crew = workers.map(({ session }) =>
+      openHarness(owned, { ...lead, CLEO_SESSION_ID: session }, session),
+    );
+    for (const [i, { task, session }] of workers.entries())
+      await invoke(crew[i], ['update', task, '--note', 'Started'], session);
+    // Quiet for ten minutes, twice the grace.
+    await age(lead, ...workers.map(({ session }) => session));
+    const checks = {};
+    const misses = [];
+    // The board is where a returning lead closes what is proven dead.
+    const spawnAfterBoard = async (name, task, free) => {
+      await invoke(lead, ['resume', '--board', '--no-prs'], key.writer);
+      const { status, reply } = await spawnTask(lead, key, task);
+      checks[name] = free ? reply?.success === true : status === 75;
+      if (!checks[name]) misses.push(`${name}: exit ${status}, ${reply?.error?.message}`);
+    };
+    await spawnAfterBoard('quietKeepSlots', next, false);
+    await Promise.all([lead, crew[0]].map((env) => crash(env[HOST].host)));
+    lead = openHarness(owned, lead, fixtureLeadSession);
+    await spawnAfterBoard('deadFreesSlot', next, true);
+    await spawnAfterBoard('quietKeepsLastSlot', last, false);
+    await crash(crew[1][HOST].host);
+    await spawnAfterBoard('lastDeadFreesSlot', last, true);
+    return [{ mode: 'slots', checks, misses, deferred }];
   });
 }
 
@@ -2438,6 +2515,7 @@ async function runScenarios(source, root) {
     settled('race', raceLane(root)),
     settled('helper', helperLane(root)),
     settled('crowd', crowdLane(root)),
+    settled('slots', slotsLane(root)),
     settled(
       'controls',
       controlLane(
@@ -2639,6 +2717,7 @@ const openFixes = [
   [/^(outlived:(rootHold|otherHold)|unsaved:(leadStop|rootHold))/, 'T15688'],
   [/^unsaved(-bound)?:/, 'T15942'],
   [/^outlived:(leadStop|checkpoint)/, 'T15717'],
+  [/^slots:/, 'T15947'],
   [/^(dense:(action|holds|sizeNotEvidence|resume|moved|open)|buried:)/, 'T15916, PR #3668'],
 ];
 
