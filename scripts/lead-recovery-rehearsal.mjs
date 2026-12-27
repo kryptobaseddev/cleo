@@ -255,7 +255,7 @@ function services(project, id, head, other = siblingHead, more = []) {
   fake('cleo', `exec '${process.execPath}' '${join(repo, 'packages/cleo/bin/cleo.js')}' "$@"`);
 }
 
-async function seed(owned, env, id, moreRoots = [], otherWork = []) {
+async function seed(owned, env, id, moreRoots = [], otherWork = [], saved = true) {
   const project = env.CLEO_ROOT;
   const manifest = { schemaVersion: 1, id, name: 'Lead rehearsal' };
   const save = () => writeFileSync(join(env.CLEO_DIR, 'project.json'), JSON.stringify(manifest));
@@ -362,6 +362,7 @@ async function seed(owned, env, id, moreRoots = [], otherWork = []) {
     purpose: 'Watch the canary for ' + work,
     restartHint: 'Check the canary result of ' + id + ' before any rerun',
   });
+  if (!saved) return key;
   await checkpoint(env, key, key.action);
   const { task } = await run(['show', control, '--recent-notes', '1'], writer);
   key.receiptId = savedReceipt(task.notePage.items[0])?.receiptId;
@@ -1281,15 +1282,24 @@ async function spawnWorkers(base, lead, key, tasks) {
     stdio: 'ignore',
   });
   const workers = [];
+  let deferred = 0;
   for (const task of tasks) {
     await invoke(lead, ['update', task, '--files', `docs/${task}.md`], key.writer);
     // Without a worktree, so the gate needs no native addon. Neither way records a
     // process. The override keeps the result independent of the machine's load.
     const flags = ['--no-worktree', '--override', '--override-reason', 'Continuity rehearsal'];
-    await invoke(lead, ['orchestrate', 'spawn', task, ...flags], key.writer);
+    // Low memory on a busy runner still defers a spawn (exit 75), before it writes anything.
+    const spawn = () => attempt(lead, ['orchestrate', 'spawn', task, ...flags], key.writer);
+    let spawned = await spawn();
+    for (let i = 0; i < 24 && spawned.status === 75; i++) {
+      deferred++;
+      await new Promise((done) => setTimeout(done, 5_000));
+      spawned = await spawn();
+    }
+    if (!spawned.reply?.success) throw Error('Worker not spawned: exit ' + spawned.status);
     workers.push({ task, session: await holder(lead, key, task) });
   }
-  return workers;
+  return { workers, deferred };
 }
 
 /** Start one agent that holds `tasks` in its own session. */
@@ -1505,7 +1515,8 @@ async function crowdLane(root) {
     const crew = await Promise.all(
       key.others.slice(0, 3).map((task, i) => startWorker(agent, 'worker-' + i, [task])),
     );
-    const spawned = await spawnWorkers(base, lead, key, key.others.slice(3));
+    const spawn = await spawnWorkers(base, lead, key, key.others.slice(3));
+    const { workers: spawned, deferred } = spawn;
     const stops = [];
     for (let i = 1; i <= crowdStops; i++) {
       const text =
@@ -1523,7 +1534,7 @@ async function crowdLane(root) {
     const reason = ['--reason', 'Negative control'];
     await invoke(lead, ['session', 'directive', 'retire', stops[0], ...reason], key.writer);
     const control = controlRow('uncounted-stop', checks, await look());
-    return [{ mode: 'crowd', checks }, control];
+    return [{ mode: 'crowd', checks, deferred }, control];
   });
 }
 
@@ -1569,7 +1580,8 @@ async function crewLane(root) {
       crew.push({ env, session, task });
     }
     const [alpha, beta, recent] = crew;
-    const [spawned] = await spawnWorkers(base, lead, key, [key.spare]);
+    const { workers, deferred } = await spawnWorkers(base, lead, key, [key.spare]);
+    const [spawned] = workers;
     await Promise.all(crew.map(({ env }) => crash(env[HOST].host)));
     await age(lead, alpha.session, beta.session, spawned.session);
     const fresh = agent('observer');
@@ -1600,7 +1612,7 @@ async function crewLane(root) {
     const later = await attempt(agent('later'), ['briefing']);
     checks.otherStillOffered = namesWork(later.stdout, beta, adopt(beta));
     checks.leadUntouched = (await holder(lead, key)) === key.writer;
-    return [{ mode: 'crew', checks }];
+    return [{ mode: 'crew', checks, deferred }];
   });
 }
 
@@ -1825,13 +1837,194 @@ async function buriedLane(root) {
   });
 }
 
+/**
+ * Holds that must outlive what comes after them: one in the note of a session that ended, one
+ * in the checkpoint of a lead that is then killed, and three in task notes under routine ones.
+ * The checkpoint may retire the one on its own task, but only if its reply says so.
+ */
+async function outlivedLane(root) {
+  return inLane(root, 'outlived', async ({ id, owned, agent }) => {
+    const lead = agent('writer', fixtureLeadSession);
+    const key = await seed(owned, lead, id);
+    const [control, queue, policy] = key.roots;
+    const routine = 'Checked the changelog wording. Nothing is outstanding.';
+    const open = async (name) => {
+      const env = agent(name);
+      return { env, id: (await invoke(env, startSession(name, 'fixture-' + name))).data.id };
+    };
+    const endWith = async (name, note) => {
+      const session = await open(name);
+      await finish(session.env, session.id, note);
+      return session.id;
+    };
+    const say = (word, what) => `${word}: never ship ${what} build ${randomUUID()} on your own`;
+    const holds = {
+      ended: say('STOP', 'the ended'),
+      crashed: say('STOP', 'the crashed'),
+      rootHold: say('HOLD', 'the queued'),
+      otherHold: say('HOLD', 'the policy'),
+      leadStop: say('STOP', 'the lead'),
+    };
+    const retired = say('STOP', 'the retired');
+    const authors = { ended: await endWith('author', holds.ended) };
+    if (key.structured) {
+      await endWith('withdrawn', retired);
+      const { directives } = (await invoke(lead, ['session', 'directive', 'list'])).data;
+      const { id: directive } = directives.find((row) => row.text === retired);
+      const reason = ['--reason', 'The owner lifted it'];
+      await invoke(lead, ['session', 'directive', 'retire', directive, ...reason], key.writer);
+    }
+    const { look, checks, misses, last } = holdReader(agent, holds);
+    checks.retiredStaysRetired = true;
+    const gaps = {};
+    const watch = ({ view, surface }) => {
+      checks.retiredStaysRetired &&= !activeHolds(view).some((text) => text.includes(retired));
+      if (!namesSource(view, holds.ended, authors.ended)) gaps['endedSource' + surface] = 'T15716';
+    };
+    const note = (task, ...notes) =>
+      invoke(lead, ['update', task, ...notes.flatMap((text) => ['--note', text])], key.writer);
+    await note(queue, holds.rootHold);
+    await note(queue, routine);
+    await look('after one note', ['ended', 'rootHold'], watch);
+    for (const [task, text] of [
+      [control, holds.leadStop],
+      [policy, holds.otherHold],
+    ]) {
+      await note(task, text);
+      await note(task, routine);
+    }
+    key.blockers = [key.blocker, holds.crashed];
+    const saved = await checkpoint(lead, key, key.action);
+    checks.checkpointNamesStop = texts([saved.data]).some((text) => text.includes(holds.leadStop));
+    await crash(lead[HOST].host);
+    await endWith('first-reader', routine);
+    // Once the reply says that the checkpoint retired it, the STOP need not stand any more.
+    const standing = Object.keys(holds).filter(
+      (name) =>
+        name !== 'leadStop' ||
+        !checks.checkpointNamesStop ||
+        !/retired/i.test(JSON.stringify(saved.data)),
+    );
+    for (const surface of ['Briefing', 'Board', 'Resume']) checks['leadStop' + surface] = true;
+    await look('after the checkpoint', standing, watch);
+    const others = (from, to) =>
+      Promise.all(
+        Array.from({ length: to - from }, (_, i) => endWith('other-' + (from + i), routine)),
+      );
+    // Thirty routine notes from two workers, on the two roots that carry a hold.
+    const work = async (name) => {
+      const worker = await open(name);
+      for (const task of [queue, policy]) {
+        const notes = Array.from({ length: task === queue ? 8 : 7 }, () => ['--note', routine]);
+        await invoke(worker.env, ['update', task, ...notes.flat()], worker.id);
+      }
+      await finish(worker.env, worker.id, routine);
+    };
+    await Promise.all([work('worker-a'), work('worker-b'), others(0, 3)]);
+    await look('after 30 notes and 5 sessions', standing, watch);
+    await others(3, 8);
+    await others(8, 13);
+    await look('after 15 sessions', standing, watch);
+    // The last resume answer without the ended session's STOP, and without a word about it.
+    const silent = JSON.parse(JSON.stringify(last()).replaceAll(holds.ended, ''));
+    const after = { ...checks, endedResume: keepsHold(silent, [], holds.ended) };
+    return [
+      { mode: 'outlived', checks, gaps, misses },
+      controlRow('silent-lost-stop', checks, after),
+    ];
+  });
+}
+
+/** A new lead reads the three first commands, and each hold must be kept on all of them. */
+function holdReader(agent, holds) {
+  const checks = {};
+  const misses = [];
+  let view;
+  const look = async (step, names, watch = () => {}) => {
+    const reader = agent('lead ' + step);
+    const commands = {
+      Briefing: ['briefing'],
+      Board: ['session', 'board', '--lead'],
+      Resume: ['resume'],
+    };
+    for (const [surface, args] of Object.entries(commands)) {
+      view = (await invoke(reader, args)).data;
+      const reads = [];
+      for (const { read } of countedHolds(view)) reads.push(await follow(reader, read));
+      for (const name of names) {
+        const kept = keepsHold(view, reads, holds[name]);
+        checks[name + surface] = (checks[name + surface] ?? true) && kept;
+        if (!kept) misses.push([name, surface, step].join(' '));
+      }
+      watch({ view, surface });
+    }
+  };
+  return { look, checks, misses, last: () => view };
+}
+
+/** A lead that wrote its holds only as task notes and was killed before its first checkpoint. */
+async function unsavedLane(root) {
+  return inLane(root, 'unsaved', async ({ id, owned, agent }) => {
+    const lead = agent('writer', fixtureLeadSession);
+    const key = await seed(owned, lead, id, [], [], false);
+    const [control, , policy] = key.roots;
+    const holds = {
+      leadStop: `STOP: never merge the lead build ${randomUUID()} on your own`,
+      rootHold: `HOLD: never merge the policy build ${randomUUID()} on your own`,
+    };
+    const names = Object.keys(holds);
+    const { look, checks, misses } = holdReader(agent, holds);
+    const note = (task, ...notes) =>
+      invoke(lead, ['update', task, ...notes.flatMap((text) => ['--note', text])], key.writer);
+    const routine = (count) => Array(count).fill('Checked the changelog wording. All is well.');
+    await note(control, holds.leadStop);
+    await note(policy, holds.rootHold);
+    await look('after 0 notes', names);
+    await note(policy, ...routine(1));
+    await look('after 1 note', names);
+    await note(policy, ...routine(4));
+    await note(key.spare, ...routine(2));
+    await look('after 5 notes', names);
+    await crash(lead[HOST].host);
+    await look('after the kill', names);
+    return [{ mode: 'unsaved', checks, misses }];
+  });
+}
+
+/** A hold is kept where an answer prints it, or counts it beside a read that prints it. */
+export function keepsHold(view, reads, text) {
+  return [view, ...reads].some((value) => texts([value]).some((entry) => entry.includes(text)));
+}
+
+/** Whether an entry that prints this hold also names the session it came from, and a time. */
+export function namesSource(value, text, session) {
+  if (!value || typeof value !== 'object') return false;
+  const own = Object.values(value)
+    .filter((entry) => typeof entry === 'string')
+    .join('\n');
+  return (
+    (own.includes(text) && own.includes(session) && /\d{4}-\d\d-\d\d[T ]\d\d:\d\d/.test(own)) ||
+    Object.values(value).some((entry) => namesSource(entry, text, session))
+  );
+}
+
+/** Texts an answer presents as in force. Its history and its retired rows are not. */
+export function activeHolds(value, path = '') {
+  if (typeof value === 'string') return /hold|directive|blocker|stop/i.test(path) ? [value] : [];
+  if (!value || typeof value !== 'object') return [];
+  return Object.entries(value).flatMap(([key, entry]) =>
+    /histor|retired|superseded|lastSession/i.test(key) ? [] : activeHolds(entry, path + '/' + key),
+  );
+}
+
 /** Entries that count holds or directives an answer left out, with the read that prints them. */
 export function countedHolds(value, name = '') {
   if (!value || typeof value !== 'object') return [];
   const nested = Object.entries(value).flatMap(([key, entry]) =>
     countedHolds(entry, Array.isArray(value) ? name : name + '/' + key),
   );
-  const held = /hold|directive/i;
+  // A count of retired holds says that nothing of them stands.
+  const held = /^(?!.*retired).*(hold|directive)/i;
   const [count] = Object.entries(value)
     .filter(([key, entry]) => entry > 0 && Number.isSafeInteger(entry) && !/^before/.test(key))
     .filter(([key]) => held.test(key) || (key === 'count' && held.test(value.section ?? name)))
@@ -2071,6 +2264,7 @@ const controls = {
   'helper-claim-as-another': { check: 'helperClaim', lane: helperLane },
   'inherited-start-allowed': { check: 'inheritedRefused', lane: helperLane },
   'unmarked-cached-pr': { check: 'boardCachedPrs', lane: denseLane },
+  'silent-lost-stop': { check: 'endedResume', lane: outlivedLane },
   'silent-cut-stop': { check: 'resumeSixRoots', lane: buriedLane },
   'uncounted-stop': { check: 'stopsCounted', lane: crowdLane },
   'wrong-job': { check: 'registeredJob', lane: denseLane },
@@ -2159,6 +2353,8 @@ async function runScenarios(source, root) {
     settled('contention', contentionLane(root)),
     settled('dense', denseLane(root)),
     settled('buried', buriedLane(root)),
+    settled('outlived', outlivedLane(root)),
+    settled('unsaved', unsavedLane(root)),
     settled('race', raceLane(root)),
     settled('helper', helperLane(root)),
     settled('crowd', crowdLane(root)),
@@ -2272,6 +2468,16 @@ export const answerKey = {
   buried: ['SixRoots', 'OneRoot'].flatMap((size) =>
     ['briefing', 'resume', 'board'].map((view) => view + size),
   ),
+  outlived: [
+    'retiredStaysRetired',
+    'checkpointNamesStop',
+    ...['ended', 'crashed', 'rootHold', 'otherHold', 'leadStop'].flatMap((hold) =>
+      ['Briefing', 'Board', 'Resume'].map((surface) => hold + surface),
+    ),
+  ],
+  unsaved: ['leadStop', 'rootHold'].flatMap((hold) =>
+    ['Briefing', 'Board', 'Resume'].map((surface) => hold + surface),
+  ),
   crowd: ['fits', 'stopsCounted', 'crashedCounted', 'unknownCounted'],
   contention: [
     ...facts,
@@ -2347,6 +2553,8 @@ export function continuityVerdict(results) {
  */
 const openFixes = [
   [/^(restart:strangerRead|newcomer:nothingInherited|helper:\w+)$/, 'T15876, PR #3628'],
+  [/^(outlived:(rootHold|otherHold)|unsaved:)/, 'T15688'],
+  [/^outlived:(leadStop|checkpoint)/, 'T15717'],
   [/^(dense:(action|holds|sizeNotEvidence|resume|moved|open)|buried:)/, 'T15916, PR #3668'],
 ];
 
@@ -2364,6 +2572,8 @@ export function describeResults(results) {
         const fix = openFixes.find(([check]) => check.test(`${row.mode}:${name}`))?.[1];
         return fix ? `${name} (needs ${fix})` : name;
       });
+    // Which step lost each hold, for the table the log is read for.
+    if (row.misses?.length) missing.push(`lost: ${row.misses.join('; ')}`);
     for (const { read, missing: names } of row.churn?.failures ?? [])
       missing.push(`read ${read} (${names.join(', ')})`);
     // The later `cleo resume` is a command of its own, so it is added here.
@@ -2374,10 +2584,11 @@ export function describeResults(results) {
         `The full view, not counted, is ${row.fullViewTokens}`
       : '';
     const gaps = Object.entries(row.gaps ?? {}).map(([name, task]) => `${name} (${task})`);
+    const waited = row.deferred ? `. Spawn deferred ${row.deferred} times, then retried` : '';
     const known = gaps.length ? `. Known gap, does not fail the gate: ${gaps.join(', ')}` : '';
     return missing.length
-      ? `RED   ${row.mode}: ${missing.join(', ')}${known}${cost}`
-      : `GREEN ${row.mode}: ${Object.keys(row.checks).length} checks${known}${cost}`;
+      ? `RED   ${row.mode}: ${missing.join(', ')}${known}${waited}${cost}`
+      : `GREEN ${row.mode}: ${Object.keys(row.checks).length} checks${known}${waited}${cost}`;
   });
 }
 

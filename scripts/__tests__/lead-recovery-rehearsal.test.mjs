@@ -14,12 +14,15 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { expect, it } from 'vitest';
 import {
+  activeHolds,
   answerKey,
   backupPath,
   continuityVerdict,
   controlRow,
   countedHolds,
   describeResults,
+  keepsHold,
+  namesSource,
   namesWork,
   recoveredTaskStatus,
   recoveryVerdict,
@@ -353,6 +356,7 @@ function completeGate() {
     'hold-only-in-note': 'resumeHolds',
     'unmarked-cached-pr': 'boardCachedPrs',
     'silent-cut-stop': 'resumeSixRoots',
+    'silent-lost-stop': 'endedResume',
   }))
     rows.push({ mode: 'control:' + name, check, checks: { [check]: false }, red: true });
   return rows;
@@ -772,4 +776,24 @@ it('finds a merged PR shown as open without saying the state is an old reading',
     }),
   ).toEqual([]);
   expect(paths({ next: 'Merge PR #3001' })).toEqual(['/next']);
+});
+
+it('keeps a hold by its text or a counted read, never by a retired count or a mark', () => {
+  const text = 'HOLD: never merge the policy build.';
+  const read = 'cleo show T5';
+  expect(keepsHold({ holds: [{ text }] }, [], text)).toBe(true);
+  expect(keepsHold({}, [{ items: ['2026-12-26 10:00:00 UTC: ' + text] }], text)).toBe(true);
+  expect(keepsHold({ reviewHoldsOn: ['T5'] }, [], text)).toBe(false);
+  expect(countedHolds({ omitted: [{ section: 'holds', count: 1, read }] })).toHaveLength(1);
+  expect(countedHolds({ omitted: [{ section: 'retiredHolds', count: 1, read }] })).toEqual([]);
+});
+
+it('separates holds in force from history, and a full source from a bare id', () => {
+  const text = 'STOP: never ship.';
+  expect(activeHolds({ directives: { current: [{ text }] } })).toEqual([text]);
+  expect(activeHolds({ holds: { retired: [{ text }] }, history: { holds: [text] } })).toEqual([]);
+  const row = { id: 'd1', text, sessionId: 'ses_1', at: '2026-12-26T10:00:00Z' };
+  expect(namesSource({ current: [row] }, text, 'ses_1')).toBe(true);
+  expect(namesSource({ current: [{ id: 'd1', text }] }, text, 'ses_1')).toBe(false);
+  expect(namesSource({ current: [{ ...row, at: undefined }] }, text, 'ses_1')).toBe(false);
 });
