@@ -265,8 +265,8 @@ export async function readNoteAuthors(
  * Every directive, then every STOP and HOLD in task notes, each whole and with its state.
  *
  * @param projectRoot - Project root.
- * @param taskId - Only this task. Default: every directive, and the notes of the lead's roots
- *   and of the tasks its next action is about.
+ * @param taskId - Only this task. Default: every directive, and the notes of the lead's roots,
+ *   of every open task below them and of the tasks its next action is about.
  * @returns The rows, and the tasks whose notes could not all be read.
  * @task T15688
  */
@@ -283,9 +283,10 @@ export async function listStandingInstructions(
   const native = getNativeTasksDb(projectRoot);
   if (taskId === undefined && native) {
     // The views also read the tasks of the next action, so this list must hold them too.
-    const { readLeadAction } = await import('../sessions/task-holds.js');
+    const { readLeadAction, readNotesBelow } = await import('../sessions/task-holds.js');
     const { taskIds } = await readLeadAction(native, lead, histories.get(lead)?.notes ?? []);
-    const more = taskIds.filter((id) => !histories.has(id));
+    const below = readNotesBelow(native, ids).map((row) => row.taskId);
+    const more = [...new Set([...taskIds, ...below])].filter((id) => !histories.has(id));
     for (const [id, row] of await noteHolds(db, more)) histories.set(id, row);
   }
   const holds = [...histories.values()].flatMap(({ standing, retired }) => [

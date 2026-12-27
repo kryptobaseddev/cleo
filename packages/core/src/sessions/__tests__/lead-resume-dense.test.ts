@@ -234,11 +234,11 @@ describe('a STOP or HOLD inside a long note (T15916)', () => {
     for (const { holds } of [shown.board, shown.resume])
       expect(holds).toEqual([expect.stringMatching(/^STOP: ZEBRA-RULE never merge #334\..*…$/)]);
     expect(shown.board.warning).toMatch(
-      /^1 STOP or HOLD did not fit\. Run cleo show T5 --recent-notes 1 --before-note 1 before acting\./,
+      /^1 STOP or HOLD did not fit\. Run cleo session directive list before acting\./,
     );
     expect(shown.page).toMatchObject({ handoffState: 'partial', recheckCursor: null });
     expect(shown.resume.warning).toContain(`${cut(1)}omitted[].read before acting.`);
-    expect(shown.briefing).toBe(`${cut(1)}cleo session board --lead before acting.`);
+    expect(shown.briefing).toBe(`${cut(1)}cleo session directive list before acting.`);
   });
 
   it('shows each of two STOPs in one note', async () => {
@@ -302,7 +302,7 @@ describe('a STOP or HOLD inside a long note (T15916)', () => {
     for (const { holds } of [shown.board, shown.resume])
       for (const [i, id] of ROOTS.slice(2).entries())
         expect(holds.some((text) => text.startsWith(`STOP: rule ${i} for ${id}.`))).toBe(true);
-    expect(shown.board.warning).toContain(`${cut(6)}roots[].read of T3, T4, T5, T6, T7, T8 before`);
+    expect(shown.board.warning).toContain(`${cut(6)}cleo session directive list before`);
     expect(shown.resume.warning).toContain(cut(6));
     expect(shown.briefing).toContain(cut(6));
   });

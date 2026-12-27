@@ -3,7 +3,7 @@
  *
  * The notes are the record: they are append-only, so replaying them in order says which holds
  * still stand. Nothing is indexed, so no crash or older store can leave a hold out. A routine
- * note never retires one. Only these do:
+ * note never retires one, and neither does a checkpoint without a verified lead. Only these do:
  * - a typed checkpoint its author saved as the verified lead, on its own root alone;
  * - `cleo session directive retire <task>#<note>`, for that one note.
  *
@@ -15,10 +15,9 @@
  */
 import { hash } from 'node:crypto';
 import type { DatabaseSync } from 'node:sqlite';
-import { isSessionHold } from './handoff.js';
-import { isHandoffValue, noteValue, parseLeadCheckpointValue, splitNote } from './handoff-note.js';
+import { holdExcerpts, isSessionHold, splitNote } from './handoff.js';
+import { isHandoffValue, noteValue, parseLeadCheckpointValue } from './handoff-note.js';
 import { isoOf } from './resume-intent.js';
-import { unshownHolds } from './resume-lead-view.js';
 
 /** The line that stands with every unretired hold the saved action does not name. */
 export const HOLD_CHECK =
@@ -42,6 +41,54 @@ export interface TaskHold {
    * checkpoint carries the hold: only another checkpoint or `--retire-handoff` ends that.
    */
   key?: string;
+  /** The verified lead's last checkpoint that repeats it. The hold keeps its own note and author. */
+  keptBy?: number;
+}
+
+/** A text a view prints, and the task note it prints when it is one. */
+export interface ShownText {
+  text?: string;
+  taskId?: string;
+  noteNumber?: number;
+}
+
+/** Each STOP or HOLD of a text on one line, to compare whole instructions. */
+function instructions(text: string): string[] {
+  return holdExcerpts(text).map((hold) => hold.replace(/\s+/gu, ' ').trim());
+}
+
+/**
+ * How many STOPs and HOLDs no shown text carries in full (T15916). A text carries one when it
+ * prints the note the hold is in, or gives the whole instruction as a hold itself. A sentence
+ * that only quotes the words does not (T15688).
+ *
+ * @param holds - The holds, each with its source note when a task carries it.
+ * @param shown - What the view prints.
+ * @returns The count.
+ */
+export function unshownHolds(
+  holds: readonly (Pick<TaskHold, 'text'> & Partial<TaskHold>)[],
+  shown: readonly ShownText[],
+): number {
+  const given = new Set(shown.flatMap(({ text = '' }) => instructions(text)));
+  const printed = new Map<string, string>();
+  for (const { taskId, noteNumber, text } of shown) {
+    if (!taskId || !noteNumber || !text) continue;
+    const id = `${taskId}#${noteNumber}`;
+    printed.set(id, `${printed.get(id) ?? ''}\n${text.replace(/\s+/gu, ' ')}`);
+  }
+  let count = 0;
+  for (const { taskId, noteNumber, keptBy, text } of holds) {
+    const notes = [noteNumber, keptBy].map((note) => printed.get(`${taskId}#${note}`));
+    for (const hold of instructions(text))
+      if (!given.has(hold) && !notes.some((note) => note?.includes(hold))) count++;
+  }
+  return count;
+}
+
+/** The one warning resume, briefing and board put beside a saved action (T15916). */
+export function holdsWarning(count: number, read: string): string {
+  return `${count} STOP or HOLD did not fit. Run ${read} before acting.`;
 }
 
 /** Who or what retired a hold, when and why. */
@@ -65,7 +112,7 @@ export type RetiredTaskHold = TaskHold & { retirement: HoldRetirement };
 export interface TaskHoldHistory {
   /** Oldest first. */
   standing: TaskHold[];
-  /** In the order they were retired, except command retirements, which sit at their own note. */
+  /** In the order they were retired. */
   retired: RetiredTaskHold[];
   /** The last checkpoint a verified lead saved, or the last withdrawal, and the time of the one before. */
   leadAct?: { noteNumber: number; at: string | null; previousAt?: string | null };
@@ -99,8 +146,16 @@ function storedList(stored: unknown): readonly unknown[] | null {
   return Array.isArray(list) ? list : null;
 }
 
+/** Whether a command retired a hold before a note was written. Unknown or equal seconds count as before. */
+function retiredBefore(retirement: HoldRetirement, at: string | null): boolean {
+  return !at || !retirement.at || retirement.at.slice(0, 19) <= at.slice(0, 19);
+}
+
 /**
  * Replay one task's notes.
+ *
+ * Every hold that stood before a note either still stands after it, with its own note, key and
+ * author, or is in `retired` with what retired it.
  *
  * @param taskId - The task.
  * @param stored - Its `notes_json` value as stored, or the parsed list, oldest first. Only a
@@ -117,6 +172,14 @@ export function replayTaskHolds(
   let standing: TaskHold[] = [];
   const retired: RetiredTaskHold[] = [];
   const seen = new Map<string, number>();
+  const settle = (when: (retirement: HoldRetirement) => boolean) => {
+    standing = standing.filter((hold) => {
+      const retirement = hold.key ? retirements.get(hold.key) : undefined;
+      if (!retirement || !when(retirement)) return true;
+      retired.push({ ...hold, retirement });
+      return false;
+    });
+  };
   let leadAct: TaskHoldHistory['leadAct'];
   const list = storedList(stored);
   const notes = list ?? [];
@@ -140,21 +203,31 @@ export function replayTaskHolds(
         ...saved.blockers,
         ...('nextQueue' in saved ? (saved.nextQueue?.map((row) => row.text) ?? []) : []),
       ];
-      // A hold the checkpoint repeats is kept: its copy there stands from now on.
-      const dropped = standing.filter((hold) => unshownHolds([hold.text], fields) > 0);
-      // Only the verified lead's own save retires (T15649 marks every other one).
-      const lead = !('unverified' in typed && typed.unverified === true);
-      if (lead) {
+      settle((retirement) => retiredBefore(retirement, at));
+      // Only the verified lead's own save retires (T15649 marks every other one). It keeps a hold
+      // by giving the whole instruction as a hold, never by mentioning it.
+      if (!('unverified' in typed && typed.unverified === true)) {
         leadAct = { noteNumber, at, ...(leadAct && { previousAt: leadAct.at }) };
-        for (const hold of dropped)
-          retired.push({
-            ...hold,
-            retirement: { at, noteNumber, digest, reason: 'Not kept by a new checkpoint' },
-          });
+        const given = new Set(fields.flatMap(instructions));
+        const before = standing;
+        standing = [];
+        for (const hold of before)
+          if (instructions(hold.text).every((text) => given.has(text)))
+            standing.push({ ...hold, keptBy: noteNumber });
+          else
+            retired.push({
+              ...hold,
+              retirement: { at, noteNumber, digest, reason: 'Not kept by a new checkpoint' },
+            });
       }
-      standing = lead ? [] : dropped;
-      for (const text of fields.filter(isSessionHold))
+      // What already stands is not added a second time.
+      const stands = new Set(standing.flatMap((hold) => instructions(hold.text)));
+      for (const text of fields) {
+        const added = instructions(text);
+        if (added.every((hold) => stands.has(hold))) continue;
+        for (const hold of added) stands.add(hold);
         standing.push({ taskId, noteNumber, at, text, digest });
+      }
       continue;
     }
     let { at, text } = splitNote(note, isoOf);
@@ -173,12 +246,57 @@ export function replayTaskHolds(
     const occurrence = (seen.get(digest) ?? 0) + 1;
     seen.set(digest, occurrence);
     const key = `note:${digest}:${occurrence}`;
-    const hold = { taskId, noteNumber, at, text, digest, key };
-    const retirement = retirements.get(key);
-    if (retirement) retired.push({ ...hold, retirement });
-    else standing.push(hold);
+    standing.push({ taskId, noteNumber, at, text, digest, key });
   }
+  settle(() => true);
   return { standing, retired, ...(leadAct && { leadAct }), unreadable, notes };
+}
+
+/**
+ * The open tasks below these, at any depth, whose notes may hold a STOP or HOLD or cannot be
+ * read. One query decides which notes are worth parsing.
+ *
+ * @param db - The project store.
+ * @param taskIds - The tasks to look below. They are not returned themselves.
+ * @returns Each task with its stored notes.
+ */
+export function readNotesBelow(
+  db: Pick<DatabaseSync, 'prepare'>,
+  taskIds: readonly string[],
+): { taskId: string; notes: unknown }[] {
+  return db
+    .prepare(
+      `WITH RECURSIVE above(id) AS (SELECT value FROM json_each(?)),
+         tree(id) AS (
+           SELECT id FROM above
+           UNION SELECT t.id FROM tasks_tasks t JOIN tree ON t.parent_id = tree.id)
+       SELECT t.id, t.notes_json FROM tree JOIN tasks_tasks t ON t.id = tree.id
+       WHERE t.status NOT IN ('done', 'cancelled', 'archived')
+         AND t.id NOT IN (SELECT id FROM above)
+         AND (t.notes_json IS NULL OR t.notes_json LIKE '%stop%' OR t.notes_json LIKE '%hold%'
+           OR CASE WHEN json_valid(t.notes_json) THEN json_type(t.notes_json) <> 'array'
+                OR EXISTS (SELECT 1 FROM json_each(t.notes_json) WHERE type <> 'text')
+              ELSE 1 END)`,
+    )
+    .all(JSON.stringify(taskIds))
+    .map((row) => ({ taskId: String(row['id']), notes: row['notes_json'] }));
+}
+
+/**
+ * Say whose notes could not be read. The list stays short: a store may have hundreds.
+ *
+ * @param taskIds - Those tasks.
+ * @returns The first ids with how many more there are, and one sentence with the count and the
+ *   command that names them all. Undefined when every note was read.
+ */
+export function unreadNotes(taskIds: readonly string[]) {
+  const count = taskIds.length;
+  if (!count) return undefined;
+  const tasks = count > 4 ? [...taskIds.slice(0, 3), `+${count - 3} more`] : [...taskIds];
+  return {
+    tasks,
+    text: `Notes of ${count} task(s) cannot be read: ${tasks.join(', ')}. Holds unknown. All: cleo session directive list.`,
+  };
 }
 
 /**

@@ -78,10 +78,12 @@ STOP or HOLD is out of sight, `handoffState` (or `status` in `cleo resume`) is n
 `checked` but `partial`, and there is no cursor. A `STOP` or `HOLD`
 line in a session-end note or blocker is kept as a directive automatically (`source: session-end`). Retire it once it is resolved.
 
-A STOP or HOLD in a note on a root, or on the task or PR task the next action names, also stands
-until it is retired. Later notes and a checkpoint on another task never hide it. `standingHolds`
-lists those the saved action does not name: check that none covers it. Only a checkpoint the
-verified lead saves on the same task, or the command above, retires one. The save reply lists
+A STOP or HOLD in a note on a root, on any open task below a root, or on the task or PR task the
+next action names, also stands until it is retired. Later notes and a checkpoint on another task
+never hide it. `standingHolds` lists those the saved action does not name: check that none covers
+it. Only a checkpoint the verified lead saves on the same task, or the command above, retires one.
+That checkpoint keeps a hold only when an action, blocker or queue line repeats the whole
+instruction as a STOP or HOLD. Mentioning it retires it. Any other checkpoint retires nothing. The save reply lists
 `retiredHolds` first, each with `keep` (add it to the save) and `undo`.
 
 To find holds that predate the directive ledger, the lead board walks a partial index of

@@ -291,6 +291,97 @@ describe('with a saved checkpoint', () => {
   });
 });
 
+/** T002 has an open child T010 with a child T011, and a closed child T012 with an open child T013. */
+const seedTree = () =>
+  seedTasks(env.accessor, [
+    { id: 'T010', title: 'Open child', parentId: 'T002' },
+    { id: 'T011', title: 'Grandchild', parentId: 'T010' },
+    { id: 'T012', title: 'Closed child', parentId: 'T002', status: 'done' },
+    { id: 'T013', title: 'Open below a closed one', parentId: 'T012' },
+  ]);
+
+describe('below the roots', () => {
+  it.each(['T010', 'T011', 'T013'])('a STOP on %s stands on every surface', async (task) => {
+    await seedTree();
+    asWorker(0);
+    await note(task, STOP);
+    await note(task, 'Progress');
+    asLead();
+    await expectShown(STOP);
+    await save('T001');
+    await note(task, 'More progress');
+    await expectShown(STOP);
+    expect(await surfaces.board()).toMatchObject({
+      handoffState: 'partial',
+      standingHolds: { total: 1, notes: [{ taskId: task, text: STOP }] },
+    });
+    const listed = await cli(sessionCommand, 'directive', 'list');
+    expect(listed).toMatchObject({ directives: [{ id: `${task}#1`, state: 'current' }] });
+    await retire(`${task}#1`);
+    expect(await surfaces.board()).toMatchObject({ handoffState: 'current' });
+  });
+
+  it('a closed task counts only when the action names it', async () => {
+    await seedTree();
+    await note('T012', STOP);
+    await save('T001');
+    expect(await surfaces.board()).toMatchObject({ handoffState: 'current' });
+    await save('T001', 'Follow up on T012');
+    await expectShown(STOP);
+    expect(await surfaces.board()).toMatchObject({ handoffState: 'partial' });
+  });
+
+  it('counts tasks whose notes cannot be read and names the command', async () => {
+    const ids = Array.from({ length: 9 }, (_, i) => `T02${i}`);
+    await seedTasks(
+      env.accessor,
+      ids.map((id) => ({ id, title: `Child ${id}`, parentId: 'T002' })),
+    );
+    await save('T001');
+    const { getNativeTasksDb } = await import('../../../../../core/src/store/sqlite.js');
+    for (const [i, id] of ids.entries())
+      getNativeTasksDb()
+        ?.prepare('UPDATE tasks_tasks SET notes_json = ? WHERE id = ?')
+        .run(['["ok", 7]', '{"a":1}', 'broken'][i % 3] ?? '', id);
+    const said = 'Notes of 9 task(s) cannot be read: T020, T021, T022, +6 more.';
+    expect(await surfaces.board()).toMatchObject({
+      handoffState: 'partial',
+      unreadableNotes: ['T020', 'T021', 'T022', '+6 more'],
+      leadTransfer: { next: expect.stringContaining(said) },
+    });
+    expect(await surfaces.resume()).toMatchObject({
+      status: 'partial',
+      statusReason: expect.stringContaining(
+        `${said} Holds unknown. All: cleo session directive list`,
+      ),
+    });
+    expect(await surfaces.briefing()).toMatchObject({
+      continuation: { latestNote: { handoffState: 'partial' } },
+    });
+    expect(await cli(sessionCommand, 'directive', 'list')).toMatchObject({ unreadableTasks: ids });
+  });
+
+  it('counts 300 holds on 300 tasks in one entry with one command', async () => {
+    await seedTasks(
+      env.accessor,
+      Array.from({ length: 300 }, (_, i) => ({
+        id: `T${1000 + i}`,
+        title: `Child ${i}`,
+        parentId: 'T002',
+        notes: [`2026-12-26 10:00:00 UTC: STOP: rule ${i}`],
+      })),
+    );
+    await save('T001', ACTION, '--blocker', STOP);
+    for (const name of names) {
+      const view = JSON.stringify(await surfaces[name]());
+      if (name !== 'briefing') expect(Buffer.byteLength(view), name).toBeLessThanOrEqual(8192);
+      expect(view, name).toMatch(name === 'resume' ? /"holdsCheck":"300 / : /"total":300\b/);
+      expect(view, name).toContain('cleo session directive list');
+    }
+    await expectShown(STOP);
+  }, 60_000);
+});
+
 /** Every field name in a value, at any depth. */
 const fieldsOf = (value: unknown): string[] =>
   value && typeof value === 'object'
@@ -349,11 +440,16 @@ describe('with more holds than one answer can print', () => {
     await note('T001', STOP);
     await save('T001');
     await note('T002', 'STOP: a later one');
+    // One the lead's next save repeats, and one below a root.
+    await seedTree();
+    await note('T010', HOLD);
+    await note('T001', 'STOP: a repeated one');
+    await save('T001', ACTION, '--blocker', 'STOP: a repeated one');
     const listed = () => cli(sessionCommand, 'directive', 'list');
     for (const [name, read] of Object.entries({ ...surfaces, listed })) {
       const fields = fieldsOf(await read());
       expect(fields, name).not.toHaveLength(0);
-      for (const field of ['digest', 'key', 'noteNumber', 'retirement', 'leadAct', 'brief', 'rule'])
+      for (const field of ['digest', 'key', 'noteNumber', 'retirement', 'keptBy', 'below', 'rule'])
         expect(fields, name).not.toContain(field);
     }
   });
@@ -416,6 +512,53 @@ describe('retirement', () => {
     expect(await save('T001')).not.toHaveProperty('retiredHolds');
     asLead();
     await expectShown(STOP);
+  });
+
+  const mentions = [
+    [STOP, `Continue with the notes. The old line '${STOP}' looks stale`],
+    ['STOP', 'Fix the STOPWATCH test'],
+    ['STOP deploy', 'Document why we do not STOP deploying'],
+  ].flatMap(([hold = '', action = '']) =>
+    (['worker', 'lead'] as const).map((who) => ({ hold, action, who })),
+  );
+  it.each(mentions)('$who saves "$action" and "$hold" is not lost', async (row) => {
+    await note('T001', row.hold);
+    if (row.who === 'worker') asWorker(0);
+    const reply = await save('T001', row.action);
+    asLead();
+    const listed = await cli(sessionCommand, 'directive', 'list');
+    if (row.who === 'worker') {
+      expect(reply).not.toHaveProperty('retiredHolds');
+      expect(listed).toMatchObject({
+        directives: [{ id: 'T001#1', state: 'current', sessionId: LEAD }],
+      });
+      expect(await surfaces.board()).toMatchObject({
+        handoffState: 'held',
+        holds: { total: 1, notes: [{ taskId: 'T001', beforeNote: 1 }] },
+      });
+      for (const name of names)
+        expect(JSON.stringify(await surfaces[name]()), name).not.toMatch(
+          /"handoffState":"current"|"status":"checked"/,
+        );
+      return;
+    }
+    const retired = { retiredHolds: [{ id: 'T001#1', text: row.hold }] };
+    expect(reply).toMatchObject(retired);
+    expect(listed).toMatchObject({ directives: [{ id: 'T001#1', state: 'retired' }] });
+    for (const name of names)
+      expect(await surfaces[name](), name).toMatchObject({ retiredHolds: { total: 1 } });
+  });
+
+  it('a worker who repeats the STOP as a blocker cannot withdraw it', async () => {
+    await note('T001', STOP);
+    asWorker(0);
+    await save('T001', ACTION, '--blocker', STOP);
+    await cli(updateCommand, 'T001', '--retire-handoff');
+    asLead();
+    await expectShown(STOP);
+    expect(await cli(sessionCommand, 'directive', 'list')).toMatchObject({
+      directives: [{ id: 'T001#1', state: 'current', sessionId: LEAD }],
+    });
   });
 
   it('--retire-handoff withdraws only what the checkpoint said', async () => {

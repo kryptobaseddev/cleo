@@ -287,21 +287,6 @@ export function noteValue(note?: string): unknown {
 }
 
 /**
- * A stored task note split from the stamp `tasks.update` wrote.
- *
- * @param note - The whole stored note.
- * @param isoOf - Reads the stamp; pass one that returns null when the time is not needed.
- * @returns The time and the text after it.
- */
-export function splitNote(
-  note: string,
-  isoOf: (stamp?: string) => string | null,
-): { at: string | null; text: string } {
-  const stamp = NOTE_STAMP_RE.exec(note)?.[0] ?? '';
-  return { at: isoOf(stamp.slice(0, 19) || undefined), text: note.slice(stamp.length) };
-}
-
-/**
  * Type guard for a parsed note object carrying the `leadHandoff` wrapper key,
  * regardless of whether its payload is valid.
  *

@@ -1376,9 +1376,12 @@ export interface ResumeProjectAnchors {
   standingHolds?: ResumeStandingHolds;
   /** Holds the saved handoff or a later command retired (T15717). */
   retiredHolds?: ResumeRetiredHolds;
-  /** Tasks whose notes could not all be read, so their holds are unknown (T15688). */
+  /**
+   * Tasks whose notes could not all be read, so their holds are unknown (T15688). Of more than
+   * four, the first three and how many more: `cleo session directive list` names them all.
+   */
   unreadableNotes?: string[];
-  /** How many STOPs and HOLDs on the roots this read does not show in full, and the read that does (T15916). */
+  /** How many STOPs and HOLDs this read does not show in full, and the read that does (T15916). */
   holdsWarning?: string;
   /** Standing directives, independent of the declaration and of any task note (T15642). */
   directives?: ResumeDirectives;
