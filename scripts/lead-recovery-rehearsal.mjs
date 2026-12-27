@@ -1627,6 +1627,67 @@ async function slotsLane(root) {
   });
 }
 
+/**
+ * A worker has the lead's conversation (T15876). `new`: its start took it from the live
+ * lead. `free`: nothing held it, because the lead only ever used its explicit id. `old`:
+ * an earlier CLEO let the worker take it, and the store still says so.
+ */
+async function takenLane(root, how) {
+  const mode = 'taken-' + how;
+  return inLane(root, mode, async ({ id, owned, agent }) => {
+    let lead = agent('writer', how === 'free' ? 'fixture-earlier' : fixtureLeadSession);
+    const titles = ['Delegated work', 'Before', 'After', 'After a restart'];
+    const key = await seed(owned, lead, id, [], titles, false);
+    const reopen = async () => {
+      await crash(lead[HOST].host);
+      lead = openHarness(owned, lead, fixtureLeadSession);
+    };
+    if (how === 'free') await reopen();
+    const [delegated, before, after, later] = key.others;
+    // Only a start that is let through gives a worker.
+    const worker = await startWorker(how === 'old' ? agent : () => lead, 'worker', [
+      delegated,
+    ]).catch(() => null);
+    if (how === 'old') {
+      await crash(worker.env[HOST].host);
+      const taken = [script, '--fixture-take', key.writer, worker.session];
+      if ((await runChild(lead, taken)).status !== 0) throw Error('Conversation not moved');
+    }
+    const plainClaim = async (task) => {
+      const { reply } = await attempt(lead, ['claim', task]);
+      return { reply, at: await holder(lead, key, task) };
+    };
+    const first = await plainClaim(before);
+    await invoke(lead, ['session', 'resume', key.writer]);
+    const next = await plainClaim(after);
+    await reopen();
+    const last = await plainClaim(later);
+    const kept = async ({ session }) => {
+      const { data } = await invoke(lead, ['session', 'status', '--session', session]);
+      const { status } = data.session?.session ?? data.session;
+      return status === 'active' && (await holder(lead, key, delegated)) === session;
+    };
+    const checks = {
+      wrongActorTold: scoreActor(first, key.writer, worker?.session),
+      resumeRestoresLead: next.at === key.writer,
+      leadAfterRestart: last.at === key.writer,
+      workerUntouched: !worker || (await kept(worker)),
+    };
+    return [{ mode, checks }];
+  });
+}
+
+/**
+ * A lead's plain write is stored under the lead. Otherwise the reply, refused or not,
+ * names the way back, and it names the worker when the write went to the worker.
+ */
+export function scoreActor({ reply, at }, lead, worker) {
+  if (at === lead) return true;
+  const said = JSON.stringify([reply?.error, reply?.data, reply?.meta?.warnings]);
+  if (!/cleo session resume\b/.test(said)) return false;
+  return at === null ? reply?.success === false : at === worker && said.includes('fixture-worker');
+}
+
 const crowdStops = 25;
 
 /** Holds and standing directives a lead view prints, plus those it only counts. */
@@ -2053,16 +2114,19 @@ function holdReader(agent, holds) {
 
 /**
  * A lead killed before its first checkpoint (T15942). Its holds are only task notes, and its
- * claim, PR link, worker and job are only their own records. In the `bound` run its terminal
- * writes as the worker's session, so CLEO records none of this as the lead's.
+ * claim, PR link, worker and job are only their own records. In the `bound` run a worker
+ * started in the lead's conversation by `--agent` alone, which moves the conversation to
+ * the worker. The lead's plain commands then write as the worker.
  */
 async function unsavedLane(root, mode, bound) {
   return inLane(root, mode, async ({ project, id, owned, agent }) => {
     const lead = agent('writer', fixtureLeadSession);
     const key = await seed(owned, lead, id, [], ['Delegated work'], false);
     const [control, queue, policy] = key.roots;
-    const worker = await startWorker(agent, 'worker', key.others);
-    const as = bound ? worker.session : key.writer;
+    const worker = await startWorker(bound ? () => lead : agent, 'worker', key.others);
+    if (bound && (await presentedSession(lead)).id !== worker.session)
+      throw Error('The conversation did not move to the worker');
+    const as = bound ? undefined : key.writer;
     const run = (args) => invoke(lead, args, as);
     const third = 3337;
     const head = 'e'.repeat(40);
@@ -2079,6 +2143,7 @@ async function unsavedLane(root, mode, bound) {
         restartHint: 'Read the release result of ' + id + ' first',
       },
     );
+    if (bound) job.sessionId = job.owner = worker.session;
     const holds = {
       leadStop: `STOP: never merge the lead build ${randomUUID()} on your own`,
       rootHold: `HOLD: never merge the policy build ${randomUUID()} on your own`,
@@ -2516,6 +2581,7 @@ async function runScenarios(source, root) {
     settled('helper', helperLane(root)),
     settled('crowd', crowdLane(root)),
     settled('slots', slotsLane(root)),
+    ...['new', 'free', 'old'].map((how) => settled('taken-' + how, takenLane(root, how))),
     settled(
       'controls',
       controlLane(
@@ -2718,6 +2784,7 @@ const openFixes = [
   [/^unsaved(-bound)?:/, 'T15942'],
   [/^outlived:(leadStop|checkpoint)/, 'T15717'],
   [/^slots:/, 'T15947'],
+  [/^taken-/, 'T15876, PR #3628'],
   [/^race:partialNoteStop$/, 'T15688'],
   [/^(dense:(action|holds|sizeNotEvidence|resume|moved|open)|buried:)/, 'T15916, PR #3668'],
 ];
@@ -2783,6 +2850,30 @@ if (isMain(import.meta.url)) {
       '../packages/adapters/dist/providers/claude-code/index.js'
     );
     await new ClaudeCodeHookProvider().registerNativeHooks(process.env.CLEO_ROOT);
+  } else if (arg === '--fixture-take') {
+    // What an earlier CLEO stored when a worker's start took the lead's conversation.
+    const project = realpathSync(process.env.CLEO_ROOT);
+    if (!/^cleo-lead-drill-[a-zA-Z0-9]{6}$/.test(basename(dirname(dirname(project)))))
+      throw Error('Invalid rehearsal sandbox');
+    const { getDb, getNativeTasksDb } = await import('../packages/core/dist/store/sqlite.js');
+    await getDb(project);
+    const db = getNativeTasksDb(project);
+    const [worker] = rest;
+    db.prepare('DELETE FROM session_terminal_bindings WHERE session_id = ?').run(worker);
+    db.prepare(
+      `INSERT INTO session_terminal_bindings
+         (binding_key, key_source, key_kind, session_id, bound_by_provider, bound_at)
+       SELECT binding_key || '|session:' || session_id, key_source, key_kind, session_id,
+              bound_by_provider, bound_at
+       FROM session_terminal_bindings WHERE session_id = ? AND key_kind = 'provider'`,
+    ).run(path);
+    const { changes } = db
+      .prepare(
+        `UPDATE session_terminal_bindings SET session_id = ?
+         WHERE session_id = ? AND binding_key NOT LIKE '%|session:%'`,
+      )
+      .run(worker, path);
+    if (!changes) throw Error('The lead had no binding to take');
   } else if (arg === '--fixture-age') {
     // The CLI has no clock to set, so write through CLEO's own accessor, sandbox only.
     const project = realpathSync(process.env.CLEO_ROOT);

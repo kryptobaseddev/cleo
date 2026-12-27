@@ -28,6 +28,7 @@ import {
   recoveredTaskStatus,
   recoveryVerdict,
   rehearseLeadRecovery,
+  scoreActor,
   scoreAdoption,
   scoreBuriedStop,
   scoreCrowd,
@@ -668,6 +669,21 @@ it('accepts a board whose recovery ran out of time only with its holds and a nex
   expect(red({ holds: [] }, [{ holds: summary.holds }])).toEqual([]);
   expect(red({ claimChecks: undefined })).toEqual(['partialSaysIncomplete']);
   expect(red({ next: undefined })).toEqual(['partialNamesNext']);
+});
+
+it('accepts a write by the wrong agent only when the reply names it and the way back', () => {
+  const back = 'cleo session resume ses_lead';
+  const score = (at, reply) => scoreActor({ at, reply }, 'ses_lead', 'ses_worker');
+  const warned = (message) => ({ success: true, meta: { warnings: [{ message }] } });
+  expect(score('ses_lead', { success: true })).toBe(true);
+  expect(score('ses_worker', { success: true })).toBe(false);
+  expect(score('ses_worker', warned('Acting as fixture-worker'))).toBe(false);
+  expect(score('ses_worker', warned(back))).toBe(false);
+  expect(score('ses_worker', warned('Acting as fixture-worker. Run ' + back))).toBe(true);
+  expect(score('ses_other', warned('Acting as fixture-worker. Run ' + back))).toBe(false);
+  expect(score(null, { success: false, error: { fix: back } })).toBe(true);
+  expect(score(null, { success: false, error: {} })).toBe(false);
+  expect(score(null, warned(back))).toBe(false);
 });
 
 it('scores a crowded view by its size and by what the reads it names return', () => {
