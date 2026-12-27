@@ -1,6 +1,6 @@
 # CLEO Protocol
 
-Version: 2.65.0 | CLI-only dispatch | `cleo <command> [args]`
+Version: 2.66.0 | CLI-only dispatch | `cleo <command> [args]`
 
 <!-- CLEO-INJECTION:section=session-start -->
 ## Universal protocol
