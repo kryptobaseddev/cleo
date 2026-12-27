@@ -7,6 +7,7 @@
  * @task T13913
  */
 
+import { execFileSync } from 'node:child_process';
 import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -356,6 +357,76 @@ describe('a turn end keeps the bound session (T13962)', () => {
     expect(next).toContain('project.resumeAnchors');
     expect(next).toContain('cleo update <continuation-id>');
   });
+
+  it('T15942 every lead read counts unsaved work per checkout until it is gone', async () => {
+    await startBoundSession(lead);
+    vi.stubEnv('CLEO_AGENTMBX_DISABLE', '1');
+    vi.stubEnv('CLEO_ROOT', project);
+    vi.stubEnv('CLEO_DIR', join(project, '.cleo'));
+    const git = (cwd: string, ...args: string[]) =>
+      execFileSync(
+        'git',
+        [
+          '-c',
+          'user.name=F',
+          '-c',
+          'user.email=f@example.invalid',
+          '-c',
+          'commit.gpgsign=false',
+          ...args,
+        ],
+        { cwd, stdio: 'ignore' },
+      );
+    git(project, 'init', '-qb', 'main');
+    await writeFile(join(project, '.git', 'info', 'exclude'), '.cleo\nagentmbx\nprobes\n');
+    await writeFile(join(project, 'base.txt'), 'base');
+    git(project, 'add', 'base.txt');
+    git(project, 'commit', '-qm', 'base');
+    git(home, 'init', '-q', '--bare', 'origin.git');
+    git(project, 'remote', 'add', 'origin', join(home, 'origin.git'));
+    git(project, 'push', '-qu', 'origin', 'main');
+    const tree = join(home, 'T15');
+    git(project, 'worktree', 'add', '-qb', 'task/T15', tree);
+
+    const { runCommand } = await import('citty');
+    const { sessionCommand } = await import('../commands/session.js');
+    const { resumeCommand } = await import('../commands/resume.js');
+    const { drainWarnings } = await import('@cleocode/core/output');
+    const stdout = vi.spyOn(process.stdout, 'write').mockReturnValue(true);
+    const notices = async () => {
+      const found: (string | undefined)[] = [];
+      for (const [command, ...rawArgs] of [
+        [sessionCommand, 'board', '--lead'],
+        [sessionCommand, 'board', '--lead', '--crash-checkpoint'],
+        [resumeCommand, '--no-prs', '--no-mbx'],
+      ] as const) {
+        drainWarnings();
+        stdout.mockClear();
+        await runCommand(command, { rawArgs: [...rawArgs] });
+        const { meta } = JSON.parse(stdout.mock.calls.map(([line]) => String(line)).join(''));
+        const warnings: { code: string; message: string }[] = meta.warnings ?? [];
+        found.push(warnings.find(({ code }) => code === 'W_UNSAVED_WORK')?.message);
+      }
+      return found;
+    };
+    expect(await notices()).toEqual([undefined, undefined, undefined]);
+
+    await writeFile(join(project, 'base.txt'), 'changed');
+    await writeFile(join(tree, 'new.txt'), 'new');
+    git(tree, 'commit', '-q', '--allow-empty', '-m', 'local');
+    for (const notice of [...(await notices()), ...(await notices())]) {
+      expect(notice).toMatch(
+        /: 1 changed, author unknown; .*T15 \(T15\): 1 untracked, 1 unpushed commits\./,
+      );
+      expect(notice).toContain('cleo doctor worktrees');
+      expect(notice).not.toContain('new.txt');
+    }
+
+    git(project, 'checkout', '--', 'base.txt');
+    await rm(join(tree, 'new.txt'));
+    git(tree, 'push', '-q', 'origin', 'task/T15');
+    expect(await notices()).toEqual([undefined, undefined, undefined]);
+  }, 60_000);
 
   it.each([
     false,

@@ -9,7 +9,7 @@
  */
 
 import { hash } from 'node:crypto';
-import { lstatSync, readFileSync, realpathSync, unlinkSync } from 'node:fs';
+import { existsSync, lstatSync, readFileSync, realpathSync, unlinkSync } from 'node:fs';
 import { join } from 'node:path';
 import type { DataAccessor, Session, TransactionAccessor } from '@cleocode/contracts';
 import { ExitCode } from '@cleocode/contracts/exit-codes.js';
@@ -423,6 +423,72 @@ export async function readLeadCheckpointItems(projectRoot: string, section: 'tas
     await claimedTasks(projectRoot, stored?.sessionId ?? ''),
   );
   return { section, total: items.length, items };
+}
+
+/** Most checkouts one lead read inspects, and the longest it waits for them. */
+const UNSAVED_CHECKOUTS = 8;
+const UNSAVED_WAIT_MS = 1000;
+/** Checkouts the warning names. The command in it lists every one. */
+const UNSAVED_NAMED = 5;
+
+/**
+ * Warn about changes, untracked files and commits that exist only on this machine (T15942 AC6).
+ * A crash leaves them behind, and no checkpoint holds them. Never fails the read it serves.
+ *
+ * @remarks
+ * Inspects the main checkout first, then those of saved and claimed tasks and workers, within
+ * a fixed count and wait, and says how many it left unchecked.
+ *
+ * @param projectRoot - Project root.
+ */
+export async function warnUnsavedWork(projectRoot: string): Promise<void> {
+  const command = 'Run cleo doctor worktrees.';
+  const warn = (message: string) =>
+    // @sync-invariant none:local-only This read-only notice changes no task, claim or file.
+    pushWarning({ code: 'W_UNSAVED_WORK', message: `${message} ${command}` });
+  let root = projectRoot;
+  try {
+    const { isGitLinkedCheckout, resolveStoreOwnerRoot } = await import('../project-scope.js');
+    const { auditWorktrees } = await import('../doctor/worktrees.js');
+    root = resolveStoreOwnerRoot(projectRoot);
+    const accessor = await getTaskAccessor(projectRoot);
+    const known = new Set((await claimedTasks(projectRoot, '')).map((task) => task.id));
+    for (const key of [LEAD_CHECKPOINT_KEY, LEAD_CHECKPOINT_PREVIOUS_KEY]) {
+      const saved = parseCheckpoint(await accessor.getMetaValue<unknown>(key));
+      for (const task of saved?.tasks ?? []) known.add(task.id);
+      for (const worker of saved?.workers ?? []) known.add(worker.taskId).add(worker.worktree);
+    }
+    const isMain = (path: string) => !isGitLinkedCheckout(path);
+    const { worktrees, registered, hasRemote } = await auditWorktrees(root, {
+      waitMs: UNSAVED_WAIT_MS,
+      select: (checkouts) => {
+        const rank = ({ path, taskId }: (typeof checkouts)[number]) =>
+          isMain(path) ? 0 : known.has(path) || (taskId && known.has(taskId)) ? 1 : 2;
+        return [...checkouts].sort((a, b) => rank(a) - rank(b)).slice(0, UNSAVED_CHECKOUTS);
+      },
+    });
+    const rows = worktrees.flatMap((tree) => {
+      const counts = [
+        [tree.dirtyTracked?.length, 'changed'],
+        [tree.untracked?.length, 'untracked'],
+        // Without any remote every commit is local, which is no sign of a crash.
+        [hasRemote ? tree.localOnlyCommits?.length : 0, 'unpushed commits'],
+      ].flatMap(([count, label]) => (count ? [`${count} ${label}`] : []));
+      if (!counts.length) return [];
+      if (isMain(tree.path)) counts.push('author unknown');
+      return [`${tree.path}${tree.taskId ? ` (${tree.taskId})` : ''}: ${counts.join(', ')}`];
+    });
+    const unchecked =
+      registered - worktrees.filter((tree) => tree.dirtyTracked && tree.localOnlyCommits).length;
+    const gap = unchecked ? ` ${unchecked} of ${registered} checkouts were not fully checked.` : '';
+    if (rows.length)
+      warn(
+        `Work in ${rows.length} of ${registered} checkouts exists only on this machine. ${rows.slice(0, UNSAVED_NAMED).join('; ')}${rows.length > UNSAVED_NAMED ? `; and ${rows.length - UNSAVED_NAMED} more` : ''}.${gap}`,
+      );
+    else if (gap) warn(`No unsaved work found so far.${gap}`);
+  } catch {
+    if (existsSync(join(root, '.git'))) warn('Unsaved work could not be checked.');
+  }
 }
 
 interface LocalRead {
