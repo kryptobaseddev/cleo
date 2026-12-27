@@ -1186,6 +1186,12 @@ fn native_stop_only_reports_a_fresh_t15942_reminder_for_its_own_session_once() {
             .contains("cleo update T1 --checkpoint-pr 430 --note")
     );
     assert!(stop("ses_lead").is_empty());
+    let mut undeclared = reminder;
+    undeclared["taskId"] = serde_json::Value::Null;
+    std::fs::write(&path, undeclared.to_string()).unwrap();
+    let notice = stop("ses_lead");
+    assert!(notice.contains("project.resumeAnchors"));
+    assert!(notice.contains("cleo update <continuation-id>"));
 }
 
 #[test]

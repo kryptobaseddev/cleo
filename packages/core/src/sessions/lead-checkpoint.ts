@@ -30,13 +30,13 @@ import {
   isSessionProvenGone,
   leadSessionFix,
   resolveBoundSessionId,
-  startOwnSession,
 } from '../store/session-store.js';
 import { getDb } from '../store/sqlite.js';
 import { tryCompareAndSetMetaValue } from '../store/sqlite-data-accessor.js';
 import { tasks } from '../store/tasks-schema.js';
-import { isLeadQueue, parseLeadCheckpointNote } from './handoff-note.js';
+import { isLeadQueue, newestLeadHandoff, parseLeadCheckpointNote } from './handoff-note.js';
 import type { WaitSeat } from './resume-lead.js';
+import { isValidSessionId } from './session-id.js';
 import { TERMINAL_KEY_SOURCES } from './terminal-identity.js';
 
 /** Schema-metadata key holding the latest machine-local lead checkpoint. */
@@ -461,7 +461,7 @@ async function localFacts(
  * No synthetic holder, action, timestamp, or seat is persisted. The expansion reads are passive.
  *
  * @param projectRoot - Project root.
- * @param stored - Last automatic seed, if one exists, for a failed section read.
+ * @param stored - Last checkpoint, if one exists. Retain intent, external facts and failed sections.
  * @returns Bounded work with each row's original ownership and the normal recovery links.
  */
 export async function readDerivedLeadWork(projectRoot: string, stored: LeadCrashCheckpoint | null) {
@@ -471,13 +471,10 @@ export async function readDerivedLeadWork(projectRoot: string, stored: LeadCrash
     stored?.sessionId ?? '',
   );
   return fit({
-    source: 'derived' as const,
-    status: 'unconfirmed' as const,
-    transferAuthorized: false as const,
     sessionId: stored?.sessionId ?? null,
-    intent: null,
+    intent: stored?.intent ?? null,
     ...facts,
-    warnings,
+    warnings: [...new Set([...(stored?.warnings ?? []), ...warnings])],
     omitted,
     mail: stored?.mail ?? [],
     openPrHeads: stored?.openPrHeads ?? [],
@@ -657,16 +654,22 @@ async function whyNotLead(
   projectRoot: string,
   session: Session,
   capture?: (seat: WaitSeat) => void,
-): Promise<(LeadRefusal & { unavailable?: true }) | null> {
+  command = false,
+): Promise<
+  (LeadRefusal & { unavailable?: true; unrelated?: boolean; verifiedLead?: string }) | null
+> {
   // Checked first: a child shares the lead's harness session id, and it costs no mailbox read.
   if (isChildSession(session) || (!capture && isImplicitSession(session))) {
     const doubt = await harnessDoubt(projectRoot, session);
     if (doubt) return doubt;
   }
   const { observeLeadSeat } = await import('./resume-lead.js');
+  // The ordinary command has a 250 ms heartbeat. Give one local probe a fraction of it.
+  const probe = command ? (await import('../orchestrate/agentmbx.js')).runnerOf() : undefined;
   const { incumbent, held, waitSeat } = await observeLeadSeat(
     projectRoot,
     readDeclaredProjectIdentity(projectRoot)?.projectId ?? null,
+    probe ? (args, options) => probe(args, { ...options, timeoutMs: 150 }) : undefined,
   );
   if (!held) {
     const unavailable =
@@ -682,6 +685,7 @@ async function whyNotLead(
     }
     return {
       ...(unavailable && { unavailable: true as const }),
+      ...(command && incumbent.state === 'live' && { unrelated: true }),
       why:
         incumbent.state === 'unknown'
           ? `AgentMBX verified no lead (${incumbent.reason})`
@@ -695,6 +699,7 @@ async function whyNotLead(
   if (name && name !== lead)
     return {
       why: `it runs as ${name}, and the live lead is ${lead}`,
+      verifiedLead: lead,
       fix: leadSessionFix({ restart: true, lead }),
     };
   // Its parent ended. Only the lead's name tells the lead's second session from a worker.
@@ -746,14 +751,20 @@ async function resolveSeat(
   stored: LeadCrashCheckpoint | null,
   session: Session,
   nowMs: number,
+  command = false,
 ): Promise<
   | { allowed: true; transfer?: SeatTransfer }
-  | ({ allowed: false; reason: 'not-lead' | 'seat-held' } & LeadRefusal)
+  | ({
+      allowed: false;
+      reason: 'not-lead' | 'seat-held';
+      unrelated?: boolean;
+      verifiedLead?: string;
+    } & LeadRefusal)
 > {
-  if (stored?.sessionId === session.id) return { allowed: true };
-  const refusal = await whyNotLead(projectRoot, session);
-  if (refusal) return { allowed: false, reason: 'not-lead', why: refusal.why, fix: refusal.fix };
-  if (!stored) return { allowed: true };
+  // A prior checkpoint identifies its writer. It cannot prove who leads this conversation now.
+  const refusal = await whyNotLead(projectRoot, session, undefined, command);
+  if (refusal) return { allowed: false, reason: 'not-lead', ...refusal };
+  if (!stored || stored.sessionId === session.id) return { allowed: true };
   const holder = await getSession(stored.sessionId, projectRoot);
   const ended = stored.phase === 'ended' || holder?.status !== 'active';
   // Unknown liveness keeps the seat: only an ended session or a proven-dead process frees it.
@@ -988,9 +999,8 @@ function reminderMessage({ taskId, pr, savedAt }: z.infer<typeof reminder>): str
   const target = pr
     ? `--checkpoint-pr ${pr === 'select' ? '<linked-number>' : pr}`
     : '--checkpoint-task <open-unclaimed-id>';
-  return taskId
-    ? `${state} Keep all holds with --blocker. Save with cleo update ${taskId} ${target} --note "<next action>".`
-    : `${state} No continuation declared. Check cleo session board --lead.`;
+  const setup = taskId ? '' : ' Declare a continuation task in project.resumeAnchors first.';
+  return `${state}${setup} Keep all holds with --blocker. Save with cleo update ${taskId ?? '<continuation-id>'} ${target} --note "<next action>".`;
 }
 
 /** Consume a bounded notice for this one project and conversation, without opening a store. */
@@ -1021,20 +1031,88 @@ export function takeLeadActionReminder(
   }
 }
 
+/** Only name an earlier owner in this conversation if it is also the live verified lead. */
+async function warnBinding(
+  root: string,
+  session: Session,
+  now: number,
+  reason: string,
+  verifiedLead?: string,
+  output?: AbortSignal,
+) {
+  const key = 'lead_binding_warning';
+  const sessionId = session.id;
+  const binding = reminderAddress(root, process.env)?.binding ?? hash('sha256', sessionId);
+  const previous = await (await getTaskAccessor(root)).getMetaValue<unknown>(key);
+  const last = reminder
+    .pick({ binding: true, sessionId: true, issuedAt: true })
+    .safeParse(previous);
+  if (
+    last.success &&
+    last.data.binding === binding &&
+    last.data.sessionId === sessionId &&
+    now >= last.data.issuedAt &&
+    now - last.data.issuedAt < LEAD_CHECKPOINT_THROTTLE_MS
+  )
+    return;
+  const prior =
+    verifiedLead &&
+    !isChildSession(session) &&
+    !process.env.CLEO_AGENT_ID &&
+    !process.env.CLEO_SESSION_ID
+      ? await findHarnessOwner(root, session, verifiedLead)
+      : null;
+  const owner = prior && !prior.adopted ? prior.session : null;
+  const repair =
+    owner &&
+    isValidSessionId(owner.id) &&
+    (owner.agentHandle || owner.agentIdentifier) === verifiedLead &&
+    !isChildSession(owner) &&
+    !isImplicitSession(owner)
+      ? `If you are the incumbent, run cleo session resume ${owner.id} then cleo session status.`
+      : 'Check cleo session board --lead. This is a read-only check. No earlier lead session was verified here. Coordinate with the session owner before writing.';
+  if (output?.aborted) return;
+  pushWarning({
+    // @sync-invariant none:local-only This advisory never changes a binding or transfers authority.
+    code: 'W_LEAD_NOT_RECORDED',
+    message: `Session ${sessionId} is not recorded as the lead. ${reason}. ${repair}`,
+  });
+  await tryCompareAndSetMetaValue(root, key, previous, { binding, sessionId, issuedAt: now });
+}
+
 /** A receipt limits repeated warnings across short-lived CLI processes. It owns no seat. */
 async function remindLead(
   root: string,
   checkpoint: Pick<LeadCrashCheckpoint, 'sessionId' | 'intent' | 'prs'>,
   now: number,
   command: boolean,
+  output?: AbortSignal,
 ) {
   const { sessionId, intent } = checkpoint;
-  const savedAt = intent?.savedAt ? Date.parse(intent.savedAt) : null;
   const address = reminderAddress(root, process.env);
   if (!address && !command) return;
   // An existing verified seat also receives CLI warnings outside a provider harness.
   const binding = address?.binding ?? hash('sha256', sessionId);
-  const action = intent?.note && parseLeadCheckpointNote(intent.note)?.leadHandoff;
+  const accessor = await getTaskAccessor(root);
+  const project = readDeclaredProjectIdentity(root);
+  const { readProjectResumeAnchors } = await import('../project-info.js');
+  const declaration = project && readProjectResumeAnchors(root, project.projectId).declaration;
+  const anchors = declaration?.status === 'valid' ? declaration.anchors : undefined;
+  const taskId = anchors?.continuation?.kind === 'task' ? anchors.continuation.id : null;
+  // Read legacy intent for advice only. Automatic writes must never claim its authorship.
+  const legacy =
+    !intent && taskId
+      ? newestLeadHandoff(taskId, (await accessor.loadSingleTask(taskId))?.notes ?? [])
+      : null;
+  const stamp =
+    legacy && NOTE_STAMP.test(legacy.note)
+      ? (await import('./resume-intent.js')).isoOf(legacy.note.slice(0, 19))
+      : null;
+  if (legacy && !stamp) return;
+  const saved = intent?.savedAt ?? stamp;
+  const savedAt = saved ? Date.parse(saved) : null;
+  const action =
+    legacy?.saved ?? (intent?.note && parseLeadCheckpointNote(intent.note)?.leadHandoff);
   const moved =
     action &&
     'prNumber' in action &&
@@ -1057,7 +1135,6 @@ async function remindLead(
     }
     return;
   }
-  const accessor = await getTaskAccessor(root);
   const key = 'lead_action_reminder';
   const previous = await accessor.getMetaValue<unknown>(key);
   const prior = reminder.extend({ command: z.boolean() }).safeParse(previous);
@@ -1069,11 +1146,6 @@ async function remindLead(
     now >= prior.data.issuedAt &&
     now - prior.data.issuedAt < LEAD_EXTERNAL_CHECKPOINT_THROTTLE_MS;
   if (recent && (!command || prior.data.command)) return;
-  const project = readDeclaredProjectIdentity(root);
-  const { readProjectResumeAnchors } = await import('../project-info.js');
-  const declaration = project && readProjectResumeAnchors(root, project.projectId).declaration;
-  const anchors = declaration?.status === 'valid' ? declaration.anchors : undefined;
-  const taskId = anchors?.continuation?.kind === 'task' ? anchors.continuation.id : null;
   const links = checkpoint.prs.filter(
     (pr) => pr.state === 'OPEN' && pr.taskId !== taskId && anchors?.rootTaskIds.includes(pr.taskId),
   );
@@ -1090,14 +1162,15 @@ async function remindLead(
           ? 'select'
           : null,
   });
-  if ((await tryCompareAndSetMetaValue(root, key, previous, { ...item, command })) !== 'written')
-    return;
+  if (output?.aborted) return;
   if (command)
     pushWarning({
       // @sync-invariant none:local-only This is a local reminder, never a change in authority.
       code: 'W_LEAD_ACTION',
       message: reminderMessage(item),
     });
+  if ((await tryCompareAndSetMetaValue(root, key, previous, { ...item, command })) !== 'written')
+    return;
   if (!recent && address) await atomicWriteJson(address.path, item, { mode: 0o600 });
 }
 
@@ -1111,7 +1184,7 @@ async function remindLead(
  * @param projectRoot - Project root.
  * @param sessionId - Session doing the work.
  * @param options - `external`: a turn end, which also probes PRs and mail; `force`: ignore throttles.
- * @returns What happened. `not-lead` and `seat-held` wrote nothing.
+ * @returns What happened. `not-lead` and `seat-held` leave the checkpoint untouched.
  */
 export async function refreshLeadCrashCheckpoint(
   projectRoot: string,
@@ -1119,6 +1192,8 @@ export async function refreshLeadCrashCheckpoint(
   options: {
     /** An ordinary CLI heartbeat, which can return a warning in the response. */
     command?: boolean;
+    /** Closed after the command heartbeat budget. Detached Stop has no response here. */
+    output?: AbortSignal;
     external?: boolean;
     force?: boolean;
     nowMs?: number;
@@ -1133,24 +1208,18 @@ export async function refreshLeadCrashCheckpoint(
   const session = await getSession(sessionId, projectRoot);
   if (session?.status !== 'active') return 'not-lead';
   if (stored?.phase === 'ended' && stored.sessionId === sessionId) return 'not-lead';
-  const seat = await resolveSeat(projectRoot, stored, session, nowMs);
+  const seat = await resolveSeat(projectRoot, stored, session, nowMs, options.command);
   if (!seat.allowed) {
-    if (options.command) {
-      const { observeLeadSeat } = await import('./resume-lead.js');
-      const { incumbent, held } = await observeLeadSeat(
-        projectRoot,
-        readDeclaredProjectIdentity(projectRoot)?.projectId ?? null,
-      );
-      if (held && incumbent.state === 'live') {
-        const fix =
-          seat.reason === 'seat-held'
-            ? 'Inspect the incumbent with cleo session board --lead.'
-            : `From the lead terminal, ${await startOwnSession(incumbent.head?.agent)}`;
-        pushWarning({
-          // @sync-invariant none:local-only Rebinding never grants or transfers the lead seat.
-          code: 'W_LEAD_NOT_RECORDED',
-          message: `Session ${sessionId} is not recorded as the lead. ${seat.why}. ${fix}`,
-        });
+    if (options.command && !options.output?.aborted) {
+      if (
+        stored?.sessionId === sessionId &&
+        process.env.CLEO_SESSION_ID === sessionId &&
+        !reminderAddress(projectRoot, process.env)
+      ) {
+        // A shell without a provider may read its previous reminder, never refresh the seat.
+        await remindLead(projectRoot, stored, nowMs, true, options.output);
+      } else if (!seat.unrelated) {
+        await warnBinding(projectRoot, session, nowMs, seat.why, seat.verifiedLead, options.output);
       }
     }
     return seat.reason;
@@ -1174,6 +1243,7 @@ export async function refreshLeadCrashCheckpoint(
       { intent, sessionId, prs: local.facts.prs },
       nowMs,
       !!options.command,
+      options.output,
     ).catch(() => undefined);
   // A turn end also compares notes, so a change whose dirty mark hit a lock is still saved.
   if (!external && !localDue && stored && !itemsChanged(stored, local, turnEnd)) {

@@ -924,23 +924,27 @@ fn take_lead_reminder(
     } else {
         "No saved lead action."
     };
-    let message = if !record.task_id.is_null() {
+    let (task, setup) = if !record.task_id.is_null() {
         let task = record.task_id.as_str()?;
         let digits = task.strip_prefix('T')?;
         if !(1..=16).contains(&digits.len()) || !digits.bytes().all(|b| b.is_ascii_digit()) {
             return None;
         }
-        let target = match record.pr.as_u64() {
-            Some(pr) => format!("--checkpoint-pr {pr}"),
-            None if record.pr == "select" => "--checkpoint-pr <linked-number>".to_string(),
-            None => "--checkpoint-task <open-unclaimed-id>".to_string(),
-        };
-        format!(
-            "{state} Keep all holds with --blocker. Save with cleo update {task} {target} --note \"<next action>\"."
-        )
+        (task, "")
     } else {
-        format!("{state} No continuation declared. Check cleo session board --lead.")
+        (
+            "<continuation-id>",
+            " Declare a continuation task in project.resumeAnchors first.",
+        )
     };
+    let target = match record.pr.as_u64() {
+        Some(pr) => format!("--checkpoint-pr {pr}"),
+        None if record.pr == "select" => "--checkpoint-pr <linked-number>".to_string(),
+        None => "--checkpoint-task <open-unclaimed-id>".to_string(),
+    };
+    let message = format!(
+        "{state}{setup} Keep all holds with --blocker. Save with cleo update {task} {target} --note \"<next action>\"."
+    );
     std::fs::remove_file(path).ok()?;
     Some(message)
 }

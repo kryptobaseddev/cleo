@@ -13,13 +13,9 @@
  */
 
 import { execFileSync } from 'node:child_process';
-import { existsSync } from 'node:fs';
-import { homedir } from 'node:os';
-import { join } from 'node:path';
 import type { Session, TaskAuditLogRow, TaskClaim, TaskClaimMode } from '@cleocode/contracts';
 import { boundedExecOptions, readPortableProjectId } from '@cleocode/paths';
 import { and, eq, gt, inArray, isNull, lte, or } from 'drizzle-orm';
-import { pushWarning } from '../output.js';
 import type { LeadCrashCheckpoint } from '../sessions/lead-checkpoint.js';
 import { TERMINAL_KEY_SOURCES } from '../sessions/terminal-identity.js';
 import type { DataAccessor } from '../store/data-accessor.js';
@@ -218,12 +214,13 @@ export interface SessionHeartbeatResult {
  * empty-intent checkpoint, or takes the seat of a holder that ended or died.
  * Activity and claims are best-effort, cheap in the common case (an indexed
  * read, no write lock), and skip rather than wait on a contended lock; a failure
- * of one never stops the other. Checkpoint code loads only for that lead session.
+ * of one never stops the other. A provider or existing checkpoint triggers the lead check.
  *
  * @param projectRoot - Project root.
  * @param sessionId - The session that just did work.
  * @param nowMs - Clock override for tests.
  * @param source - Only a mutation that landed an activity beat may update worker rows.
+ * @param output - Closed when the caller stops collecting warnings.
  * @returns What the beat did.
  * @example
  * ```ts
@@ -236,6 +233,7 @@ export async function heartbeatProjectSession(
   sessionId: string,
   nowMs: number = Date.now(),
   source: 'mutation' | 'read' = 'mutation',
+  output?: AbortSignal,
 ): Promise<SessionHeartbeatResult> {
   const activityTouched = await touchSessionActivity(sessionId, projectRoot, nowMs).catch(
     () => false,
@@ -311,7 +309,7 @@ export async function heartbeatProjectSession(
   } catch {
     // Best-effort: without a recorded process the worker ends with its session.
   }
-  await heartbeatLeadCheckpoint(projectRoot, sessionId, nowMs);
+  await heartbeatLeadCheckpoint(projectRoot, sessionId, nowMs, output);
   return { activityTouched, leasesRenewed };
 }
 
@@ -323,83 +321,24 @@ export async function heartbeatLeadCheckpoint(
   projectRoot: string,
   sessionId: string,
   nowMs = Date.now(),
+  output?: AbortSignal,
 ) {
   const role = process.env.CLEO_AGENT_ROLE;
-  if (role && role !== 'lead') return;
+  if ((role && role !== 'lead') || output?.aborted) return;
   try {
     const accessor = await getTaskAccessor(projectRoot);
     const checkpoint = await accessor.getMetaValue<LeadCrashCheckpoint>('lead_checkpoint');
     const active = checkpoint?.sessionId === sessionId && checkpoint.phase !== 'ended';
-    if (!active && !holdsLiveLeadSeat(projectRoot)) {
-      if (role === 'lead') {
-        const agent = process.env.CLEO_AGENT_ID;
-        const fix = agent
-          ? await (await import('../store/session-store.js')).startOwnSession(agent)
-          : 'run cleo session start from the lead terminal.';
-        pushWarning({
-          // @sync-invariant none:local-only A failed verification does not change the user's command.
-          code: 'W_LEAD_NOT_RECORDED',
-          message: `Session ${sessionId} is not recorded as project lead. Check cleo session board --lead. If you are the incumbent, ${fix}`,
-        });
-      }
-      return;
-    }
+    // No external lookup or heavy checkpoint imports on plain shell updates (T15739).
+    const provider = TERMINAL_KEY_SOURCES.some(
+      ({ kind, envVar }) => kind === 'provider' && process.env[envVar],
+    );
+    if (!active && (!provider || readPortableProjectId(projectRoot).status !== 'valid')) return;
     const { refreshLeadCrashCheckpoint } = await import('../sessions/lead-checkpoint.js');
-    await refreshLeadCrashCheckpoint(projectRoot, sessionId, { nowMs, command: true });
+    if (!output?.aborted)
+      await refreshLeadCrashCheckpoint(projectRoot, sessionId, { nowMs, command: true, output });
   } catch {
     // The next command retries. Transactional intent remains durable.
-  }
-}
-
-/**
- * Lightweight pre-check before importing `lead-checkpoint.js` without
- * an active checkpoint seat (T15739).
- *
- * Mirrors `observeLeadSeat` in `resume-lead.ts` without pulling `zod`,
- * `resume-lead`, or `lead-checkpoint` into plain mutations from non-lead
- * terminals or epic leads.
- */
-function holdsLiveLeadSeat(projectRoot: string): boolean {
-  if (process.env['CLEO_AGENTMBX_DISABLE'] === '1') return false;
-  const own = TERMINAL_KEY_SOURCES.flatMap(({ kind, envVar }) =>
-    kind === 'provider' && process.env[envVar] ? [process.env[envVar]] : [],
-  );
-  if (own.length === 0) return false;
-  const project = readPortableProjectId(projectRoot);
-  if (project.status !== 'valid') return false;
-  const override = process.env['CLEO_AGENTMBX_BIN']?.trim();
-  const launcher = join(homedir(), '.local', 'share', 'agentmbx', 'bin', 'agentmbx');
-  const bin =
-    override && override.length > 0 ? override : existsSync(launcher) ? launcher : 'agentmbx';
-  try {
-    const stdout = execFileSync(bin, ['lead', 'state', '--project', projectRoot, '--json'], {
-      ...boundedExecOptions({ timeout: 1500 }),
-      encoding: 'utf8',
-    });
-    const parsed = JSON.parse(stdout) as {
-      key?: unknown;
-      state?: unknown;
-      head?: { agent?: unknown } | null;
-      liveness?: {
-        authoritative?: unknown;
-        scope?: unknown;
-        session?: { session_id?: unknown } | null;
-      } | null;
-    };
-    if (
-      parsed.state !== 'live' ||
-      parsed.key !== project.projectId ||
-      parsed.liveness?.authoritative !== true ||
-      parsed.liveness?.scope !== 'native'
-    ) {
-      return false;
-    }
-    const agent = process.env['CLEO_AGENT_ID'];
-    if (agent && agent !== parsed.head?.agent) return false;
-    const seatSessionId = parsed.liveness?.session?.session_id;
-    return typeof seatSessionId === 'string' && own.every((id) => id === seatSessionId);
-  } catch {
-    return false;
   }
 }
 
@@ -420,6 +359,7 @@ function holdsLiveLeadSeat(projectRoot: string): boolean {
  * @param projectRoot - Project root.
  * @param sessionId - The session that just showed activity.
  * @param nowMs - Clock override for tests.
+ * @param output - Closed when the caller stops collecting warnings.
  * @returns Number of leases renewed.
  * @example
  * ```ts
@@ -431,11 +371,13 @@ export async function renewStaleSessionClaims(
   projectRoot: string,
   sessionId: string,
   nowMs: number = Date.now(),
+  output?: AbortSignal,
 ): Promise<number> {
   if (!(await sessionHoldsStaleClaim(sessionId, projectRoot, nowMs))) return 0;
   const { storeWriteBlock } = await import('../store/store-write-guard.js');
   if (await storeWriteBlock(projectRoot, { domain: 'tasks', operation: 'claim' })) return 0;
-  return (await heartbeatProjectSession(projectRoot, sessionId, nowMs, 'read')).leasesRenewed;
+  return (await heartbeatProjectSession(projectRoot, sessionId, nowMs, 'read', output))
+    .leasesRenewed;
 }
 
 /**

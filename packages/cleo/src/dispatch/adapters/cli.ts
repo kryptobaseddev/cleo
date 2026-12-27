@@ -382,32 +382,43 @@ export async function lookupCliSession(
  *
  * @param req - The mutation that just succeeded, or the read about to run.
  * @param sessionId - The bound session that made it.
+ * @param output - Closed when this response can no longer take a heartbeat warning.
  * @task T12502
  * @task T12540
  * @task T14546
  */
-export async function heartbeatCliSession(req: DispatchRequest, sessionId: string): Promise<void> {
+export async function heartbeatCliSession(
+  req: DispatchRequest,
+  sessionId: string,
+  output?: AbortSignal,
+): Promise<void> {
   const projectRoot = getProjectRoot();
   if (req.gateway === 'query') {
     // The probe lives in a module every call already loads; the renewal is
-    // loaded only for the rare read that finds a stale lease (gate 39).
+    // loaded only for a stale lease or a potential lead (gate 39).
     const { sessionHoldsStaleClaim } = await import('@cleocode/core/store/session-store');
     if (!(await sessionHoldsStaleClaim(sessionId, projectRoot))) {
       // A lead can spend a whole turn reading without making a mutation or renewing a claim.
-      if (process.env.CLEO_AGENT_ROLE === 'lead') {
+      const role = process.env.CLEO_AGENT_ROLE;
+      if (role && role !== 'lead') return;
+      const { TERMINAL_KEY_SOURCES } = await import('@cleocode/core/sessions/terminal-identity');
+      if (
+        role === 'lead' ||
+        TERMINAL_KEY_SOURCES.some(({ kind, envVar }) => kind === 'provider' && process.env[envVar])
+      ) {
         const { heartbeatLeadCheckpoint } = await import('@cleocode/core/task-work/claims');
-        await heartbeatLeadCheckpoint(projectRoot, sessionId);
+        await heartbeatLeadCheckpoint(projectRoot, sessionId, Date.now(), output);
       }
       return;
     }
     const { assertSessionHolder } = await import('@cleocode/core/sessions/role-guard.js');
     await assertSessionHolder(projectRoot, sessionId);
     const { renewStaleSessionClaims } = await import('@cleocode/core/task-work/claims');
-    await renewStaleSessionClaims(projectRoot, sessionId);
+    await renewStaleSessionClaims(projectRoot, sessionId, Date.now(), output);
     return;
   }
   const { heartbeatProjectSession } = await import('@cleocode/core/task-work/claims');
-  await heartbeatProjectSession(projectRoot, sessionId);
+  await heartbeatProjectSession(projectRoot, sessionId, Date.now(), 'mutation', output);
 }
 
 /**

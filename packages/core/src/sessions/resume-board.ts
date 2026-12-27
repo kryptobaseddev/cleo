@@ -3412,11 +3412,18 @@ export async function computeLeadContinuity(
 export async function readLeadCheckpointRecovery(projectRoot: string, previous = false) {
   const checkpoints = await import('./lead-checkpoint.js');
   const snapshot = await checkpoints.readLeadCrashCheckpoint(projectRoot, Date.now(), previous);
-  if (snapshot) {
-    if (previous || snapshot.intent) return snapshot;
+  if (snapshot && previous) return snapshot;
+  // Refresh the work lists, never the recorded author, intent, holds, or clock.
+  const current = async () => {
     const work = await checkpoints.readDerivedLeadWork(projectRoot, snapshot);
-    return { ...snapshot, ...work, expansion: { ...snapshot.expansion, ...work.expansion } };
-  }
+    return {
+      ...snapshot,
+      ...work,
+      expansion: { ...snapshot?.expansion, ...work.expansion },
+    };
+  };
+  // An automatic seed cannot displace a .19 continuation saved on the task.
+  if (snapshot?.intent) return current();
 
   // The accessor also returns null for malformed JSON. Distinguish it from a missing row.
   const key = previous ? checkpoints.LEAD_CHECKPOINT_PREVIOUS_KEY : checkpoints.LEAD_CHECKPOINT_KEY;
@@ -3440,12 +3447,18 @@ export async function readLeadCheckpointRecovery(projectRoot: string, previous =
         : 'No previous lead crash checkpoint was recorded.',
       'cleo session board --lead --crash-checkpoint',
     );
-  const reason = present
-    ? 'The crash checkpoint is invalid or unsupported.'
-    : 'No crash checkpoint recorded. Version 2026.12.19 predates crash snapshots (T15649).';
+  const reason = snapshot
+    ? 'The automatic checkpoint contains no saved action.'
+    : present
+      ? 'The crash checkpoint is invalid or unsupported.'
+      : 'No crash checkpoint recorded. Version 2026.12.19 predates crash snapshots (T15649).';
   const derived = async (why: string, fix?: string) => ({
-    ...unavailable(why, fix),
-    ...(await checkpoints.readDerivedLeadWork(projectRoot, null)),
+    ...(!snapshot && unavailable(why, fix)),
+    ...(await current()),
+    source: 'derived' as const,
+    status: 'unconfirmed' as const,
+    transferAuthorized: false as const,
+    freshness: 'unknown' as const,
   });
 
   const { continuation } = read.board;
@@ -3635,7 +3648,11 @@ function checkpointEvidence(
     minutes: checkpoint.ageMinutes,
     text: missing ? `${derived} ${checkpoint.ageText}` : checkpoint.ageText,
     ...check,
-    freshness: check.freshness === 'fresh' ? checkpoint.freshness : check.freshness,
+    freshness: missing
+      ? 'unknown'
+      : check.freshness === 'fresh'
+        ? checkpoint.freshness
+        : check.freshness,
     externalAt: checkpoint.externalAt,
     externalMinutes: checkpoint.externalAgeMinutes,
     externalText: checkpoint.externalAgeText,

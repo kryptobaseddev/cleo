@@ -841,6 +841,7 @@ echo '${JSON.stringify({ data: { repository } })}'
       expect(JSON.stringify(view)).toContain('cleo session board --lead --crash-checkpoint');
     }
     expect(lead.leadTransfer.authorized).toBe(false);
+    expect(lead.checkpointAge?.freshness).toBe('unknown');
     const facts = await readLeadCheckpointRecovery(env.tempDir);
     expect(facts).toMatchObject({
       source: 'derived',
@@ -856,6 +857,53 @@ echo '${JSON.stringify({ data: { repository } })}'
     expect(await env.accessor.getMetaValue(LEAD_CHECKPOINT_KEY)).toEqual(before);
   });
 
+  it('T15942 a saved action retains its blockers while recovery shows newer claims', async () => {
+    await saveAction();
+    const stored = await readLeadCrashCheckpoint(env.tempDir);
+    expect(stored?.tasks.map((task) => task.id)).not.toContain('T2');
+    await env.accessor.updateTaskFields('T2', {
+      claimedBySession: WORKER,
+      claimedByAgent: 'another-worker',
+      claimedAt: new Date().toISOString(),
+      leaseExpiresAt: new Date(Date.now() + 3_600_000).toISOString(),
+    });
+    const view = await readLeadCheckpointRecovery(env.tempDir);
+    expect(view).toMatchObject({
+      at: stored?.at,
+      intent: { savedNextAction: 'Merge PR #430', blockers: ['review pending'] },
+      tasks: expect.arrayContaining([expect.objectContaining({ id: 'T2', sessionId: WORKER })]),
+    });
+    expect(Buffer.byteLength(JSON.stringify(view))).toBeLessThanOrEqual(8192);
+    expect((await readLeadCrashCheckpoint(env.tempDir))?.tasks).toEqual(stored?.tasks);
+  });
+
+  it('T15942 an automatic seed cannot mask a .19 typed continuation and its STOP', async () => {
+    const stop = 'STOP delivery pending review';
+    await updateTask(
+      { taskId: 'T1', notes: 'Review PR #430', checkpointPr: 430, checkpointBlockers: [stop] },
+      env.tempDir,
+      env.accessor,
+    );
+    // A .19 project has a stamped continuation note and no machine snapshot.
+    await env.accessor.setMetaValue(LEAD_CHECKPOINT_KEY, null);
+    const original = await readLeadCheckpointRecovery(env.tempDir);
+    expect(original).toMatchObject({
+      source: 'continuation-note',
+      intent: { savedNextAction: 'Review PR #430', blockers: [stop] },
+    });
+    drainWarnings();
+    await heartbeatProjectSession(env.tempDir, LEAD);
+    const warning = drainWarnings()?.find((entry) => entry.code === 'W_LEAD_ACTION');
+    expect(await readLeadCheckpointRecovery(env.tempDir)).toMatchObject({
+      source: 'continuation-note',
+      intent: { savedNextAction: 'Review PR #430', blockers: [stop] },
+      holds: [{ text: stop }],
+      transferAuthorized: false,
+    });
+    expect(warning).toBeUndefined();
+    expect(await readLeadCrashCheckpoint(env.tempDir)).toMatchObject({ intent: null });
+  });
+
   it('T15942 warns a lead bound to a worker without seating the worker', async () => {
     await bindTestSession(env, WORKER);
     await setSessionSpawnedBy(WORKER, LEAD, env.tempDir);
@@ -864,7 +912,8 @@ echo '${JSON.stringify({ data: { repository } })}'
     await heartbeatProjectSession(env.tempDir, WORKER);
     const warning = drainWarnings()?.find((entry) => entry.code === 'W_LEAD_NOT_RECORDED');
     expect(warning?.message).toContain(WORKER);
-    expect(warning?.message).toContain('cleo session start --agent the-lead');
+    expect(warning?.message).toContain('cleo session board --lead');
+    expect(warning?.message).not.toContain('session start --agent');
     expect(warning?.message).not.toContain('cleo session end');
     expect(await readLeadCrashCheckpoint(env.tempDir)).toBeNull();
     expect(await readLeadCheckpointRecovery(env.tempDir)).toMatchObject({
@@ -881,7 +930,7 @@ echo '${JSON.stringify({ data: { repository } })}'
     await heartbeatProjectSession(env.tempDir, LEAD);
     const warning = drainWarnings()?.find((entry) => entry.code === 'W_LEAD_NOT_RECORDED');
     expect(warning?.message).toContain('cleo session board --lead');
-    expect(warning?.message).toContain('cleo session start --agent the-lead');
+    expect(warning?.message).not.toContain('session start --agent');
     expect(warning?.message).not.toContain('cleo session end');
     expect(await readLeadCrashCheckpoint(env.tempDir)).toBeNull();
     expect(await readLeadCheckpointRecovery(env.tempDir)).toMatchObject({

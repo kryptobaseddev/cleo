@@ -7,7 +7,7 @@
  * @task T13913
  */
 
-import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -26,8 +26,14 @@ vi.mock('@cleocode/core/injection.js', () => ({
 import { sessionStart } from '@cleocode/core/session/engine-ops.js';
 import { SESSION_ENV_KEY_PRECEDENCE } from '@cleocode/core/sessions/session-id.js';
 import { TERMINAL_KEY_SOURCES } from '@cleocode/core/sessions/terminal-identity.js';
-import { getSession, requireBoundSession } from '@cleocode/core/store/session-store.js';
+import {
+  getSession,
+  requireBoundSession,
+  resolveBoundSession,
+} from '@cleocode/core/store/session-store.js';
 import { addTask } from '@cleocode/core/tasks/add.js';
+import { createClaimHeartbeat } from '../../dispatch/middleware/claim-heartbeat.js';
+import type { DispatchRequest } from '../../dispatch/types.js';
 import { type HookIo, runHookCli } from '../hook-entry.js';
 
 /** Every env var the session resolvers read, cleared so the host terminal cannot leak in. */
@@ -118,7 +124,8 @@ describe('a turn end keeps the bound session (T13962)', () => {
     expect(added.task.id).toMatch(/^T\d+$/);
   });
 
-  it('refreshes a terminal-bound lead without CLEO_SESSION_ID', async () => {
+  const lead = 't15649-terminal-lead';
+  const startBoundSession = async (agentHandle: string) => {
     // AgentMBX names this harness session as the project's live lead.
     await writeFile(
       join(project, '.cleo', 'project.json'),
@@ -130,7 +137,7 @@ describe('a turn end keeps the bound session (T13962)', () => {
       state: 'live',
       evidence: null,
       head: {
-        agent: 't15649-terminal-lead',
+        agent: lead,
         host: 'box',
         kind: 'owner',
         authority: 'owner',
@@ -146,19 +153,22 @@ describe('a turn end keeps the bound session (T13962)', () => {
       },
     };
     const binary = join(project, 'agentmbx');
-    await writeFile(
-      binary,
-      `#!/bin/sh\ntest "$1 $2" = 'lead state' || exit 9\necho '${JSON.stringify(state)}'\n`,
-      { mode: 0o700 },
-    );
+    const incumbent = async (agent: string) => {
+      state.head.agent = agent;
+      await writeFile(
+        binary,
+        `#!/bin/sh\ntest "$1 $2" = 'lead state' || exit 9\necho probe >> '${project}/probes'\necho '${JSON.stringify(state)}'\n`,
+        { mode: 0o700 },
+      );
+    };
+    await incumbent(lead);
     vi.stubEnv('CLEO_AGENTMBX_BIN', binary);
     const started = await sessionStart(project, {
       scope: 'global',
-      name: 't15649-terminal-lead',
-      agentHandle: 't15649-terminal-lead',
+      name: agentHandle,
+      agentHandle,
     });
     const id = started.data?.id ?? '';
-    vi.stubEnv('CLEO_AGENT_ROLE', 'lead');
     const writeStderr = vi.fn();
     const io: HookIo = {
       readStdin: async () => '',
@@ -167,6 +177,208 @@ describe('a turn end keeps the bound session (T13962)', () => {
       env: { ...TERMINAL },
       cwd: project,
     };
+    return { id, io, writeStderr, incumbent };
+  };
+
+  const command = async (sessionId: string, gateway: DispatchRequest['gateway']) => {
+    vi.stubEnv('CLEO_ROOT', project);
+    vi.stubEnv('CLEO_DIR', join(project, '.cleo'));
+    const { heartbeatCliSession } = await import('../../dispatch/adapters/cli.js');
+    const { drainWarnings, formatSuccess } = await import('@cleocode/core/output');
+    drainWarnings();
+    const req: DispatchRequest = {
+      gateway,
+      sessionId,
+      domain: 'tasks',
+      operation: gateway === 'query' ? 'show' : 'update',
+      params: {},
+      source: 'cli',
+      requestId: 'req-t15942',
+    };
+    const response = await createClaimHeartbeat(heartbeatCliSession)(req, async () => ({
+      meta: { ...req, timestamp: new Date().toISOString(), duration_ms: 1 },
+      success: true,
+      data: {},
+    }));
+    return formatSuccess(response.data, undefined, 'tasks.' + req.operation);
+  };
+
+  it.each([
+    'mutate',
+    'query',
+  ] as const)('T15942 an unflagged %s reports an unavailable lead check once in the command envelope', async (gateway) => {
+    const { id } = await startBoundSession(lead);
+    vi.stubEnv('CLEO_AGENTMBX_DISABLE', '1');
+    expect(await command(id, gateway)).toContain('W_LEAD_NOT_RECORDED');
+    expect(await command(id, gateway)).not.toContain('W_LEAD_NOT_RECORDED');
+  });
+
+  it('T15942 a misbound command looks up its seat once without offering the lead identity', async () => {
+    const { id } = await startBoundSession('t15764-worker');
+    vi.stubEnv('CLEO_AGENTMBX_DISABLE', '0');
+    await writeFile(join(project, 'probes'), '');
+    const output = await command(id, 'mutate');
+    expect(output).toContain('W_LEAD_NOT_RECORDED');
+    expect(output).not.toContain('start --agent ' + lead);
+    expect(await readFile(join(project, 'probes'), 'utf8')).toEqual('probe\n');
+    const check = 'cleo session board --lead';
+    expect(output).toContain(check);
+    const { runCommand } = await import('citty');
+    const { sessionCommand } = await import('../commands/session.js');
+    const stdout = vi.spyOn(process.stdout, 'write').mockReturnValue(true);
+    await runCommand(sessionCommand, { rawArgs: check.split(' ').slice(2) });
+    const board = stdout.mock.calls.map(([line]) => String(line)).join('');
+    expect(board).toContain('leadTransfer');
+    expect(board).toContain('"authorized":false');
+    expect(output).toContain('read-only check');
+    expect(output).not.toContain('cleo session resume');
+    expect((await resolveBoundSession(project))?.session.id).toBe(id);
+  });
+
+  it('T15942 a clean terminal cannot assume an occupied conversation by naming the lead', async () => {
+    const { id } = await startBoundSession('t15764-worker');
+    vi.stubEnv('CLEO_ROOT', project);
+    vi.stubEnv('CLEO_DIR', join(project, '.cleo'));
+    vi.stubEnv('CLEO_AGENTMBX_DISABLE', '0');
+    vi.stubEnv('CLAUDE_CODE_SESSION_ID', undefined);
+    vi.stubEnv('CLEO_AGENT_ID', lead);
+    const { runCommand } = await import('citty');
+    const { sessionCommand } = await import('../commands/session.js');
+    const { isLeadSession } = await import('@cleocode/core/sessions/lead-checkpoint.js');
+    const { getTaskAccessor } = await import('@cleocode/core/store/data-accessor.js');
+    vi.spyOn(process.stdout, 'write').mockReturnValue(true);
+    await runCommand(sessionCommand, { rawArgs: ['start', '--agent', lead] });
+    const sessions = await (await getTaskAccessor(project)).loadSessions({ status: 'active' });
+    const fresh = sessions.find((session) => session.agentHandle === lead);
+    if (!fresh) throw new Error('missing independent session');
+    vi.stubEnv('CLEO_SESSION_ID', fresh.id);
+    expect(await isLeadSession(project, fresh)).toBe(false);
+    vi.stubEnv('CLAUDE_CODE_SESSION_ID', TERMINAL.CLAUDE_CODE_SESSION_ID);
+    expect(await isLeadSession(project, fresh)).toBe(false);
+    vi.stubEnv('CLEO_AGENT_ID', undefined);
+    vi.stubEnv('CLEO_SESSION_ID', undefined);
+    expect((await resolveBoundSession(project))?.session.id).toBe(id);
+    expect((await getSession(id, project))?.status).toBe('active');
+  });
+
+  it('T15942 a timed-out AgentMBX lookup warns once without recording a checkpoint', async () => {
+    const { id } = await startBoundSession(lead);
+    vi.stubEnv('CLEO_AGENTMBX_DISABLE', '0');
+    await writeFile(join(project, 'agentmbx'), '#!/bin/sh\nexec /bin/sleep 2\n');
+    const output = await command(id, 'query');
+    expect(output).toContain('W_LEAD_NOT_RECORDED');
+    expect(output).toContain('timeout');
+    const { readLeadCrashCheckpoint } = await import('@cleocode/core/sessions/lead-checkpoint.js');
+    expect(await readLeadCrashCheckpoint(project)).toBeNull();
+  });
+
+  it('T15942 resumes a verified earlier lead without ending a misbound worker or taking its claim', async () => {
+    const { id } = await startBoundSession(lead);
+    vi.stubEnv('CLEO_AGENTMBX_DISABLE', '0');
+    const { bindTerminalToSession } = await import('@cleocode/core/store/session-store.js');
+    const { getTaskAccessor } = await import('@cleocode/core/store/data-accessor.js');
+    const { runCommand } = await import('citty');
+    const { sessionCommand } = await import('../commands/session.js');
+    const accessor = await getTaskAccessor(project);
+    const original = await getSession(id, project);
+    if (!original) throw new Error('lead session missing');
+    const added = await addTask(
+      {
+        type: 'saga',
+        title: 'Work held by the worker',
+        description: 'Switching the terminal must preserve the worker and its claim.',
+        acceptance: ['AC1: bound', 'AC2: active', 'AC3: claim retained'],
+      },
+      project,
+    );
+    // .19 left the earlier owner's agent-qualified key but moved the bare key.
+    vi.stubEnv('CLEO_AGENT_ID', lead);
+    await bindTerminalToSession(id, project);
+    vi.stubEnv('CLEO_AGENT_ID', undefined);
+    const worker = 'ses_20261225122112_da671d';
+    await accessor.upsertSingleSession({
+      ...original,
+      id: worker,
+      agentHandle: 't15764-worker',
+      agentIdentifier: 't15764-worker',
+      name: 't15764-worker',
+      startedAt: new Date().toISOString(),
+    });
+    await bindTerminalToSession(worker, project);
+    await accessor.claimTask(added.task.id, {
+      sessionId: worker,
+      agentId: 't15764-worker',
+      mode: 'acquire',
+    });
+    expect((await resolveBoundSession(project))?.session.id).toBe(worker);
+    const output = await command(worker, 'mutate');
+    const fix = /cleo session resume (ses_[a-zA-Z0-9_]+)/.exec(output);
+    expect(fix?.[1], output).toBe(id);
+    if (!fix) throw new Error('missing switch');
+    const stdout = vi.spyOn(process.stdout, 'write').mockReturnValue(true);
+    await runCommand(sessionCommand, { rawArgs: fix[0].split(' ').slice(2) });
+    expect((await resolveBoundSession(project))?.session.id).toBe(id);
+    stdout.mockClear();
+    await runCommand(sessionCommand, { rawArgs: ['status'] });
+    expect(stdout.mock.calls.map(([line]) => String(line)).join('')).toContain(id);
+    expect((await getSession(worker, project))?.status).toBe('active');
+    expect((await accessor.loadSingleTask(added.task.id))?.claim?.sessionId).toBe(worker);
+  });
+
+  it('T15942 a slow local read cannot consume the next command warning after output closed', async () => {
+    const { id } = await startBoundSession(lead);
+    vi.stubEnv('CLEO_AGENTMBX_DISABLE', '0');
+    const links = await import('@cleocode/core/tasks/pr-link.js');
+    const list = links.latestPrLinks;
+    vi.spyOn(links, 'latestPrLinks').mockImplementationOnce(async (...args) => {
+      await new Promise((resolve) => setTimeout(resolve, 350));
+      return list(...args);
+    });
+    const first = await command(id, 'mutate');
+    await new Promise((resolve) => setTimeout(resolve, 450));
+    const next = await command(id, 'mutate');
+    expect(first).not.toContain('W_LEAD_ACTION');
+    expect(next).toContain('W_LEAD_ACTION');
+    expect(next).toContain('project.resumeAnchors');
+    expect(next).toContain('cleo update <continuation-id>');
+  });
+
+  it.each([
+    false,
+    true,
+  ])('T15942 Stop never writes as a parentless worker holding an old conversation binding (prior checkpoint %s)', async (previous) => {
+    const worker = 't15764-worker';
+    const { id, io, writeStderr, incumbent } = await startBoundSession(worker);
+    const { readLeadCrashCheckpoint, refreshLeadCrashCheckpoint } = await import(
+      '@cleocode/core/sessions/lead-checkpoint.js'
+    );
+    vi.stubEnv('CLEO_AGENTMBX_DISABLE', '0');
+    expect(process.env.CLEO_SESSION_ID).toBeUndefined();
+    expect(await resolveBoundSession(project, io.env)).toMatchObject({
+      via: 'terminal',
+      session: { id, status: 'active', agentHandle: worker },
+    });
+    expect((await getSession(id, project))?.parentSessionId ?? null).toBeNull();
+    if (previous) {
+      // The session really held the seat once. Its old checkpoint cannot authorize a new Stop.
+      await incumbent(worker);
+      expect(await refreshLeadCrashCheckpoint(project, id, { nowMs: Date.now() - 120_000 })).toBe(
+        'refreshed',
+      );
+      await incumbent(lead);
+    }
+    const before = await readLeadCrashCheckpoint(project);
+    expect(
+      await runHookCli(['stop', '--provider', 'claude-code', '--refresh-lead-checkpoint'], io),
+    ).toBe(0);
+    expect((await readLeadCrashCheckpoint(project))?.at).toBe(before?.at);
+    expect(writeStderr).toHaveBeenCalledWith(expect.stringContaining('skipped: not-lead'));
+    expect((await getSession(id, project))?.status).toBe('active');
+  });
+
+  it('refreshes a terminal-bound lead without CLEO_SESSION_ID', async () => {
+    const { id, io, writeStderr } = await startBoundSession(lead);
+    vi.stubEnv('CLEO_AGENT_ROLE', 'lead');
     const { readLeadCrashCheckpoint } = await import('@cleocode/core/sessions/lead-checkpoint.js');
     // The declared role alone is refused.
     vi.stubEnv('CLEO_AGENTMBX_DISABLE', '1');
