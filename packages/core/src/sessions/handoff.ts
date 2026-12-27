@@ -569,34 +569,73 @@ const holdNoun = /^[\t\p{Zs}-]+music\b/iu;
 const sentenceEnd = /[.!?](?=\s|$)|[\r\n\u2028\u2029]/u;
 const releaseCondition = /\b(?:until|pending|awaiting|unless)\b/iu;
 
+function isHoldSentence(sentence: string): boolean {
+  const match = directive.exec(sentence);
+  if (!match) return false;
+  const prefix = match[1]!;
+  const word = match[2]!;
+  const rest = sentence.slice(match[0].length);
+  // List markers are decoration, never a reason to classify the line.
+  // Only punctuation paired with the keyword makes it explicit.
+  if (
+    /^(?:\*\*)?[\t\p{Zs}]*:/u.test(rest) ||
+    (prefix.endsWith('[') && rest.startsWith(']')) ||
+    (prefix.endsWith('(') && rest.startsWith(')')) ||
+    (/["'“‘]$/u.test(prefix) && /^["'”’]/u.test(rest))
+  )
+    return true;
+
+  // Stop-gap, stop-loss and hold music are nouns even in uppercase.
+  if ((word.toUpperCase() === 'HOLD' ? holdNoun : stopNoun).test(rest)) return false;
+  if (word === word.toUpperCase()) return true;
+  return (
+    (word === 'Stop' || word === 'Hold') &&
+    (/^[\t\p{Zs}]+all\b/iu.test(rest) || releaseCondition.test(rest))
+  );
+}
+
 /** Recognize explicit markers, capitalized commands and conditional instructions. @internal */
 export function isSessionHold(text: string): boolean {
-  for (const sentence of text.split(sentenceEnd)) {
-    const match = directive.exec(sentence);
-    if (!match) continue;
-    const prefix = match[1]!;
-    const word = match[2]!;
-    const rest = sentence.slice(match[0].length);
-    // List markers are decoration, never a reason to classify the line.
-    // Only punctuation paired with the keyword makes it explicit.
-    if (
-      /^(?:\*\*)?[\t\p{Zs}]*:/u.test(rest) ||
-      (prefix.endsWith('[') && rest.startsWith(']')) ||
-      (prefix.endsWith('(') && rest.startsWith(')')) ||
-      (/["'“‘]$/u.test(prefix) && /^["'”’]/u.test(rest))
-    )
-      return true;
+  return text.split(sentenceEnd).some(isHoldSentence);
+}
 
-    // Stop-gap, stop-loss and hold music are nouns even in uppercase.
-    if ((word.toUpperCase() === 'HOLD' ? holdNoun : stopNoun).test(rest)) continue;
-    if (word === word.toUpperCase()) return true;
-    if (
-      (word === 'Stop' || word === 'Hold') &&
-      (/^[\t\p{Zs}]+all\b/iu.test(rest) || releaseCondition.test(rest))
-    )
-      return true;
+const lineEnd = /\r\n|[\r\n\u2028\u2029]/u;
+const bareMarker = /^[^\p{L}\p{N}]*(?:STOP|HOLD)[^\p{L}\p{N}]*$/iu;
+const listItem = /^\s*(?:[-*+•☐]|\d+[.)])\s|^\s+\S/u;
+
+/**
+ * Every STOP or HOLD of a text, each from the sentence {@link isSessionHold} accepts (T15916).
+ * It runs to the end of its line or the next hold. The next line belongs to it too when the
+ * marker stands alone, the line is unfinished, or a list follows.
+ * @internal
+ */
+export function holdExcerpts(text: string): string[] {
+  const starts: number[] = [];
+  let from = 0;
+  for (const sentence of text.split(sentenceEnd)) {
+    if (isHoldSentence(sentence)) starts.push(from);
+    // Every separator is one code unit.
+    from += sentence.length + 1;
   }
-  return false;
+  return starts.map((start, i) => {
+    const [first = '', ...rest] = text
+      .slice(start, starts[i + 1])
+      .trim()
+      .split(lineEnd);
+    const kept = [first];
+    let last = first;
+    for (const line of rest) {
+      const open = bareMarker.test(last) || /:[*_]*\s*$/u.test(last);
+      if (!line.trim()) {
+        if (!open) break;
+        continue;
+      }
+      if (!open && /[.!?][^\p{L}\p{N}]*$/u.test(last) && !listItem.test(line)) break;
+      kept.push(line);
+      last = line;
+    }
+    return kept.join('\n').trimEnd();
+  });
 }
 
 function evidenceClass(row: HandoffEvidence) {
