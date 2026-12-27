@@ -588,6 +588,21 @@ export type ProcessRowLookup = (pid: number) => ProcessRow | null;
  * @returns The row, or `null`.
  */
 export function readProcessRow(pid: number): ProcessRow | null {
+  return queryProcessRow(pid) ?? null;
+}
+
+/** How long `ps` may take to read a row. A loaded machine exceeds it (T15970). */
+let rowTimeoutMs = 1000;
+
+/** The one longer wait after a timeout. Later rows start with it. */
+const SLOW_ROW_TIMEOUT_MS = 5000;
+
+/**
+ * {@link readProcessRow}, with `undefined` for a `ps` that ran and named no process, failed or
+ * never answered in time. Whether the pid runs is then for {@link isPidAlive} to say. A `ps` that
+ * did not start or was killed gets one more try.
+ */
+function queryProcessRow(pid: number, retry = true): ProcessRow | null | undefined {
   if (process.platform === 'win32' || !Number.isInteger(pid) || pid <= 1) return null;
   try {
     const out = execFileSync(
@@ -595,13 +610,13 @@ export function readProcessRow(pid: number): ProcessRow | null {
       ['-o', 'ppid=', '-o', 'lstart=', '-o', 'args=', '-p', String(pid)],
       boundedExecOptions({
         encoding: 'utf8',
-        timeout: 1000,
+        timeout: rowTimeoutMs,
         stdio: ['ignore', 'pipe', 'ignore'],
         env: { ...process.env, ...PS_STABLE_ENV },
       }),
     ).trim();
     const match = /^(\d+)\s+(\S+\s+\S+\s+\S+\s+\S+\s+\S+)\s*(.*)$/.exec(out);
-    if (!match) return null;
+    if (!match) return undefined;
     const args = (match[3] ?? '').trim();
     return {
       entry: {
@@ -612,8 +627,16 @@ export function readProcessRow(pid: number): ProcessRow | null {
       },
       args: args === '' ? null : args,
     };
-  } catch {
-    return null;
+  } catch (error) {
+    const code = error instanceof Error && 'code' in error ? error.code : undefined;
+    if (code === 'ENOENT' || code === 'EACCES' || code === 'EPERM') return null;
+    if (code !== 'ETIMEDOUT') {
+      const exited = error instanceof Error && 'status' in error && error.status !== null;
+      return retry && !exited ? queryProcessRow(pid, false) : undefined;
+    }
+    if (rowTimeoutMs >= SLOW_ROW_TIMEOUT_MS) return undefined;
+    rowTimeoutMs = SLOW_ROW_TIMEOUT_MS;
+    return queryProcessRow(pid);
   }
 }
 
@@ -1389,7 +1412,13 @@ const liveAnchors: LiveMemo<AncestorAnchor | null> = new Map();
 const liveProviderChoices: LiveMemo<ProviderChoice> = new Map();
 
 /** Process rows read for the live caller, shared by the provider and the anchor walk. */
-const liveRows: LiveMemo<ProcessRow | null> = new Map();
+const liveRows: LiveMemo<ProcessRow | null | undefined> = new Map();
+
+/** The live caller's part of a memo key: its parent pid and its own start time. */
+function liveCallerPrefix(): string {
+  const callerStart = Reflect.get(globalThis, CALLER_START_KEY);
+  return `${process.ppid}:${typeof callerStart === 'string' ? callerStart : ''}:`;
+}
 
 /**
  * `compute()` memoised for the live caller. Keyed by the parent pid and its
@@ -1398,8 +1427,7 @@ const liveRows: LiveMemo<ProcessRow | null> = new Map();
  * pid must not reuse an earlier caller's value.
  */
 function memoLive<T>(memo: LiveMemo<T>, key: string, compute: () => T): T {
-  const callerStart = Reflect.get(globalThis, CALLER_START_KEY);
-  const memoKey = `${process.ppid}:${typeof callerStart === 'string' ? callerStart : ''}:${key}`;
+  const memoKey = liveCallerPrefix() + key;
   const known = memo.get(memoKey);
   if (known) return known.value;
   const value = compute();
@@ -1413,7 +1441,22 @@ function memoLive<T>(memo: LiveMemo<T>, key: string, compute: () => T): T {
 
 /** {@link readProcessRow}, at most once per pid for the live caller. */
 function readLiveRow(pid: number): ProcessRow | null {
-  return memoLive(liveRows, String(pid), () => readProcessRow(pid));
+  return memoLive(liveRows, String(pid), () => queryProcessRow(pid)) ?? null;
+}
+
+/**
+ * The running ancestor that `ps` could not read for the live caller, or `null` (T15970).
+ * {@link resolveTerminalKeys} then names no harness although there may be one. A `ps` that is
+ * missing or that a sandbox does not let run is not reported: no harness is ever known there.
+ */
+export function unreadAncestor(): number | null {
+  const prefix = liveCallerPrefix();
+  for (const [key, { value }] of liveRows) {
+    if (value !== undefined || !key.startsWith(prefix)) continue;
+    const pid = Number(key.slice(prefix.length));
+    if (isPidAlive(pid)) return pid;
+  }
+  return null;
 }
 
 /** Whether this host has a `ps` that CLEO may start, whatever it answers. */
