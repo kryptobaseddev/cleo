@@ -392,7 +392,14 @@ export async function heartbeatCliSession(req: DispatchRequest, sessionId: strin
     // The probe lives in a module every call already loads; the renewal is
     // loaded only for the rare read that finds a stale lease (gate 39).
     const { sessionHoldsStaleClaim } = await import('@cleocode/core/store/session-store');
-    if (!(await sessionHoldsStaleClaim(sessionId, projectRoot))) return;
+    if (!(await sessionHoldsStaleClaim(sessionId, projectRoot))) {
+      // A lead can spend a whole turn reading without making a mutation or renewing a claim.
+      if (process.env.CLEO_AGENT_ROLE === 'lead') {
+        const { heartbeatLeadCheckpoint } = await import('@cleocode/core/task-work/claims');
+        await heartbeatLeadCheckpoint(projectRoot, sessionId);
+      }
+      return;
+    }
     const { assertSessionHolder } = await import('@cleocode/core/sessions/role-guard.js');
     await assertSessionHolder(projectRoot, sessionId);
     const { renewStaleSessionClaims } = await import('@cleocode/core/task-work/claims');

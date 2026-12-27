@@ -3412,7 +3412,11 @@ export async function computeLeadContinuity(
 export async function readLeadCheckpointRecovery(projectRoot: string, previous = false) {
   const checkpoints = await import('./lead-checkpoint.js');
   const snapshot = await checkpoints.readLeadCrashCheckpoint(projectRoot, Date.now(), previous);
-  if (snapshot) return snapshot;
+  if (snapshot) {
+    if (previous || snapshot.intent) return snapshot;
+    const work = await checkpoints.readDerivedLeadWork(projectRoot, snapshot);
+    return { ...snapshot, ...work, expansion: { ...snapshot.expansion, ...work.expansion } };
+  }
 
   // The accessor also returns null for malformed JSON. Distinguish it from a missing row.
   const key = previous ? checkpoints.LEAD_CHECKPOINT_PREVIOUS_KEY : checkpoints.LEAD_CHECKPOINT_KEY;
@@ -3439,12 +3443,20 @@ export async function readLeadCheckpointRecovery(projectRoot: string, previous =
   const reason = present
     ? 'The crash checkpoint is invalid or unsupported.'
     : 'No crash checkpoint recorded. Version 2026.12.19 predates crash snapshots (T15649).';
+  const derived = async (why: string, fix?: string) => ({
+    ...unavailable(why, fix),
+    ...(await checkpoints.readDerivedLeadWork(projectRoot, null)),
+  });
 
   const { continuation } = read.board;
   if (!continuation)
-    return unavailable(reason + ' ' + (read.anchors.reason ?? 'No task continuation is declared.'));
+    return derived(reason + ' ' + (read.anchors.reason ?? 'No task continuation is declared.'));
   const page = read.pages.get(continuation);
   const note = page?.checkpoint ?? page?.note;
+  const { isHandoffValue, noteValue } = await import('./handoff-note.js');
+  const value = note && noteValue(note);
+  if (!isHandoffValue(value))
+    return derived(reason, page ? readNote(continuation, page.beforeNote) : undefined);
   const view = await leadResumeView(projectRoot, read, false, read.board.incumbent);
   if (!view || !page || !note)
     return unavailable(
@@ -3455,8 +3467,6 @@ export async function readLeadCheckpointRecovery(projectRoot: string, previous =
     );
 
   const { notesRead } = await import('./resume-lead-view.js');
-  const { noteValue } = await import('./handoff-note.js');
-  const value = noteValue(note);
   const { readLeadCheckpointHeads } = await import('./resume-lead.js');
   const number = page.checkpointBeforeNote ?? page.beforeNote;
   const fix = notesRead(continuation, [number]);
@@ -3499,7 +3509,7 @@ async function readCheckpointBindings(
   projectRoot: string,
   nowMs: number,
   found: AnchorEvidence,
-  waitSeat: WaitSeat | null = null,
+  waitSeat?: WaitSeat | null,
 ) {
   const stored = await (await getTaskAccessor(projectRoot)).getMetaValue<unknown>(
     'lead_checkpoint',
@@ -3511,7 +3521,7 @@ async function readCheckpointBindings(
           projectRoot,
           nowMs,
           false,
-          waitSeat,
+          waitSeat ?? null,
         );
   const note = checkpoint?.intent?.note;
   const saved =
@@ -3537,7 +3547,12 @@ async function readCheckpointBindings(
       }
     }
   }
-  return { checkpoint, heads, found };
+  // A derived age still has to carry an outstanding owner question on the lead board.
+  const ownerWait =
+    !checkpoint && !found.handoff && waitSeat !== undefined
+      ? await (await import('./owner-wait.js')).readCurrentOwnerWait(projectRoot, waitSeat)
+      : undefined;
+  return { checkpoint, heads, found, ownerWait };
 }
 
 type CheckpointRead = Pick<
@@ -3547,7 +3562,7 @@ type CheckpointRead = Pick<
 
 /** Compare before the recovery preview drops all but three rows. */
 function checkpointEvidence(
-  { checkpoint, heads, found }: Awaited<ReturnType<typeof readCheckpointBindings>>,
+  { checkpoint, heads, found, ownerWait }: Awaited<ReturnType<typeof readCheckpointBindings>>,
   live: CheckpointRead | null | undefined,
   summary?: ResumeSummary,
   briefing = false,
@@ -3590,6 +3605,26 @@ function checkpointEvidence(
       preview.handoffState = 'drifted';
   }
   const result = { check: heads.size ? check : undefined };
+  // Do not scan all workers, jobs and links on every briefing. The named read gathers
+  // them once, from their own records, without trusting the caller as a lead.
+  const missing = !found.handoff && !checkpoint?.intent;
+  const derived = 'Derived from local records, unconfirmed. No saved lead action.';
+  if (!checkpoint && missing) {
+    const age: ResumeLeadCheckpointAge = {
+      ...(ownerWait && {
+        ownerWait: ownerWait.state === 'unknown' ? { ...unknownWait, ...ownerWait } : ownerWait,
+      }),
+      at: null,
+      minutes: null,
+      text: derived,
+      freshness: 'unknown',
+      externalAt: null,
+      externalMinutes: null,
+      externalText: null,
+      recovery: { read: 'cleo session board --lead --crash-checkpoint' },
+    };
+    return { ...result, age };
+  }
   if (!checkpoint) return { ...result, age: undefined };
   const age: ResumeLeadCheckpointAge = {
     ownerWait:
@@ -3598,7 +3633,7 @@ function checkpointEvidence(
         : checkpoint.ownerWait,
     at: checkpoint.at,
     minutes: checkpoint.ageMinutes,
-    text: checkpoint.ageText,
+    text: missing ? `${derived} ${checkpoint.ageText}` : checkpoint.ageText,
     ...check,
     freshness: check.freshness === 'fresh' ? checkpoint.freshness : check.freshness,
     externalAt: checkpoint.externalAt,

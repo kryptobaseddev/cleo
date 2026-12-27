@@ -1423,10 +1423,10 @@ export interface ResumeCheckpointFreshness {
 
 /** Last-checkpoint timing shown on resume surfaces; it never grants lead authority. */
 export interface ResumeLeadCheckpointAge extends ResumeCheckpointFreshness {
-  /** ISO time of the last local checkpoint. */
-  at: string;
-  /** Whole minutes since the local checkpoint. */
-  minutes: number;
+  /** ISO time of the last local checkpoint. Null for derived work with no save. */
+  at: string | null;
+  /** Whole minutes since the local checkpoint. Null when none was saved. */
+  minutes: number | null;
   /** Human-readable checkpoint age. */
   text: string;
   /** ISO time of the last successful external-fact refresh. */

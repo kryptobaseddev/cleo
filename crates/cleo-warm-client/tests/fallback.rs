@@ -1157,8 +1157,16 @@ fn native_stop_only_reports_a_fresh_t15942_reminder_for_its_own_session_once() {
         String::from_utf8(out.stdout).unwrap()
     };
     assert!(stop("ses_lead").is_empty());
+    for missing in ["savedAt", "taskId", "pr"] {
+        let mut incomplete = reminder.clone();
+        incomplete.as_object_mut().unwrap().remove(missing);
+        std::fs::write(&path, incomplete.to_string()).unwrap();
+        assert!(stop("ses_lead").is_empty());
+    }
     for (field, value) in [
         ("binding", serde_json::json!("foreign")),
+        ("pr", serde_json::json!(0)),
+        ("savedAt", serde_json::json!(-1)),
         ("taskId", serde_json::json!("T1 && exit 7")),
         ("issuedAt", serde_json::json!(0)),
     ] {

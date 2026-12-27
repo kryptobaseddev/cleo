@@ -8,14 +8,18 @@
  * A transfer is recorded in the checkpoint and keeps the old holder's last one.
  */
 
+import { hash } from 'node:crypto';
+import { lstatSync, readFileSync, realpathSync, unlinkSync } from 'node:fs';
+import { join } from 'node:path';
 import type { DataAccessor, Session, TransactionAccessor } from '@cleocode/contracts';
 import { ExitCode } from '@cleocode/contracts/exit-codes.js';
 import type { LeadQueueItem } from '@cleocode/contracts/resume.js';
-import { readDeclaredProjectIdentity } from '@cleocode/paths';
+import { getCleoHome, readDeclaredProjectIdentity } from '@cleocode/paths';
 import { desc, isNotNull } from 'drizzle-orm';
 import { z } from 'zod';
 import { CleoError } from '../errors.js';
 import { pushWarning } from '../output.js';
+import { atomicWriteJson } from '../store/atomic.js';
 import { getTaskAccessor } from '../store/data-accessor.js';
 import {
   findHarnessOwner,
@@ -26,12 +30,14 @@ import {
   isSessionProvenGone,
   leadSessionFix,
   resolveBoundSessionId,
+  startOwnSession,
 } from '../store/session-store.js';
 import { getDb } from '../store/sqlite.js';
 import { tryCompareAndSetMetaValue } from '../store/sqlite-data-accessor.js';
 import { tasks } from '../store/tasks-schema.js';
-import { isLeadQueue } from './handoff-note.js';
+import { isLeadQueue, parseLeadCheckpointNote } from './handoff-note.js';
 import type { WaitSeat } from './resume-lead.js';
+import { TERMINAL_KEY_SOURCES } from './terminal-identity.js';
 
 /** Schema-metadata key holding the latest machine-local lead checkpoint. */
 export const LEAD_CHECKPOINT_KEY = 'lead_checkpoint';
@@ -45,6 +51,8 @@ const DIRTY_MARK_WAIT_MS = 250;
 export const LEAD_CHECKPOINT_THROTTLE_MS = 60_000;
 /** Minimum interval between detached external-fact refreshes. */
 export const LEAD_EXTERNAL_CHECKPOINT_THROTTLE_MS = 5 * 60_000;
+/** Whole minutes before the board or a saved action is stale. */
+const CHECKPOINT_AGING_MINUTES = 30;
 /** Maximum serialized checkpoint size, matching the lead-board budget. */
 export const LEAD_CHECKPOINT_MAX_BYTES = 8192;
 /** Shortest action a full checkpoint keeps, in characters. The whole action stays on the task. */
@@ -87,6 +95,8 @@ const checkpointSchema = z.object({
   taskId: text.nullable(),
   intent: z
     .object({
+      /** First saves predate this field. A refresh must never reset the action's clock. */
+      savedAt: iso.optional(),
       note: text.nullable(),
       noteOmitted: z.literal(true).optional(),
       savedNextAction: text,
@@ -194,11 +204,15 @@ export function parseCheckpoint(value: unknown): LeadCrashCheckpoint | null {
   return parsed.success ? parsed.data : null;
 }
 
-function size(checkpoint: LeadCrashCheckpoint): number {
+function size(checkpoint: object): number {
   return Buffer.byteLength(JSON.stringify(checkpoint));
 }
 
-function fit(checkpoint: LeadCrashCheckpoint): LeadCrashCheckpoint {
+function fit<
+  T extends Pick<LeadCrashCheckpoint, Section | 'omitted' | 'intent'> & {
+    sessionId: string | null;
+  },
+>(checkpoint: T): T {
   const budget = LEAD_CHECKPOINT_MAX_BYTES - READ_RESERVE_BYTES;
   const fitted = {
     ...checkpoint,
@@ -442,6 +456,45 @@ async function localFacts(
   return { facts: { tasks: claimed, prs, workers, jobs }, omitted, warnings };
 }
 
+/**
+ * Reconstruct attributable evidence on demand, even for a project without a verified writer.
+ * No synthetic holder, action, timestamp, or seat is persisted. The expansion reads are passive.
+ *
+ * @param projectRoot - Project root.
+ * @param stored - Last automatic seed, if one exists, for a failed section read.
+ * @returns Bounded work with each row's original ownership and the normal recovery links.
+ */
+export async function readDerivedLeadWork(projectRoot: string, stored: LeadCrashCheckpoint | null) {
+  const { facts, warnings, omitted } = await localFacts(
+    projectRoot,
+    stored,
+    stored?.sessionId ?? '',
+  );
+  return fit({
+    source: 'derived' as const,
+    status: 'unconfirmed' as const,
+    transferAuthorized: false as const,
+    sessionId: stored?.sessionId ?? null,
+    intent: null,
+    ...facts,
+    warnings,
+    omitted,
+    mail: stored?.mail ?? [],
+    openPrHeads: stored?.openPrHeads ?? [],
+    expansion: {
+      ...workReads,
+      holds: 'cleo session board --lead',
+    },
+  });
+}
+
+const workReads = {
+  tasks: `${CHECKPOINT_READ} --cursor tasks`,
+  prs: 'cleo review links',
+  workers: `${CHECKPOINT_READ} --cursor workers`,
+  jobs: 'cleo session job list',
+};
+
 /** Whether a skipped or throttled save left a change the checkpoint does not hold. */
 async function isDirty(accessor: DataAccessor, stored: LeadCrashCheckpoint): Promise<boolean> {
   const marked = iso.safeParse(await accessor.getMetaValue<unknown>(LEAD_CHECKPOINT_DIRTY_KEY));
@@ -496,10 +549,7 @@ export async function readLeadCrashCheckpoint(
     ownerWait,
     ...(dirty && { dirty }),
     expansion: {
-      tasks: `${CHECKPOINT_READ} --cursor tasks`,
-      prs: 'cleo review links',
-      workers: `${CHECKPOINT_READ} --cursor workers`,
-      jobs: 'cleo session job list',
+      ...workReads,
       mail: mailbox ? `agentmbx inbox ${mailbox}` : 'agentmbx inbox',
       openPrHeads: 'cleo session board --lead --prs',
       ...(stored.intent?.noteOmitted && stored.taskId
@@ -514,7 +564,7 @@ export async function readLeadCrashCheckpoint(
     freshness:
       ageMinutes <= 5
         ? ('fresh' as const)
-        : ageMinutes <= 30
+        : ageMinutes <= CHECKPOINT_AGING_MINUTES
           ? ('aging' as const)
           : ('stale' as const),
     externalAgeMinutes,
@@ -775,6 +825,7 @@ export async function prepareLeadCrashCheckpoint(
         officeEpoch: null,
         taskId,
         intent: {
+          savedAt: new Date(nowMs).toISOString(),
           note,
           savedNextAction: parsed.leadHandoff.savedNextAction,
           ...('nextQueue' in parsed.leadHandoff && { nextQueue: parsed.leadHandoff.nextQueue }),
@@ -902,6 +953,154 @@ async function defaultExternalReader(): Promise<LeadCheckpointExternalReader> {
   };
 }
 
+// A Stop can run natively without Node or a store. Keep only validated selectors, never
+// note text or an executable instruction. The native reader mirrors this shape (T15942).
+const reminder = z
+  .object({
+    binding: z.string().length(64),
+    sessionId: text,
+    issuedAt: z.number().int().nonnegative(),
+    savedAt: z.number().int().nonnegative().nullable(),
+    taskId: z
+      .string()
+      .regex(/^T[0-9]{1,16}$/)
+      .nullable(),
+    pr: z.union([z.number().int().positive(), z.literal('select')]).nullable(),
+  })
+  .strict();
+
+function reminderAddress(projectRoot: string, env: NodeJS.ProcessEnv) {
+  const providers = TERMINAL_KEY_SOURCES.filter(
+    ({ kind, envVar }) => kind === 'provider' && env[envVar],
+  );
+  if (providers.length !== 1 || !providers[0]) return;
+  const { origin, envVar } = providers[0];
+  const native = env[envVar];
+  const binding = hash(
+    'sha256',
+    [realpathSync.native(projectRoot), origin, native, env.CLEO_AGENT_ID].join('\0'),
+  );
+  return { binding, native, path: join(getCleoHome(), 'run', 'lead-reminders', binding) };
+}
+
+function reminderMessage({ taskId, pr, savedAt }: z.infer<typeof reminder>): string {
+  const state = savedAt === null ? 'No saved lead action.' : 'The saved lead action is stale.';
+  const target = pr
+    ? `--checkpoint-pr ${pr === 'select' ? '<linked-number>' : pr}`
+    : '--checkpoint-task <open-unclaimed-id>';
+  return taskId
+    ? `${state} Keep all holds with --blocker. Save with cleo update ${taskId} ${target} --note "<next action>".`
+    : `${state} No continuation declared. Check cleo session board --lead.`;
+}
+
+/** Consume a bounded notice for this one project and conversation, without opening a store. */
+export function takeLeadActionReminder(
+  projectRoot: string,
+  env: NodeJS.ProcessEnv,
+  native?: string,
+): string | undefined {
+  try {
+    const address = reminderAddress(projectRoot, env);
+    if (!address || (native && native !== address.native)) return;
+    const stat = lstatSync(address.path);
+    if (!stat.isFile() || stat.size > 1024) return;
+    const item = reminder.parse(JSON.parse(readFileSync(address.path, 'utf8')));
+    const age = Date.now() - item.issuedAt;
+    if (
+      item.binding !== address.binding ||
+      (env.CLEO_SESSION_ID && item.sessionId !== env.CLEO_SESSION_ID) ||
+      age < 0 ||
+      age >= LEAD_EXTERNAL_CHECKPOINT_THROTTLE_MS
+    )
+      return;
+    unlinkSync(address.path);
+    return reminderMessage(item);
+  } catch {
+    // A malformed, absent, or concurrently consumed notice must never hold a turn open.
+    return;
+  }
+}
+
+/** A receipt limits repeated warnings across short-lived CLI processes. It owns no seat. */
+async function remindLead(
+  root: string,
+  checkpoint: Pick<LeadCrashCheckpoint, 'sessionId' | 'intent' | 'prs'>,
+  now: number,
+  command: boolean,
+) {
+  const { sessionId, intent } = checkpoint;
+  const savedAt = intent?.savedAt ? Date.parse(intent.savedAt) : null;
+  const address = reminderAddress(root, process.env);
+  if (!address && !command) return;
+  // An existing verified seat also receives CLI warnings outside a provider harness.
+  const binding = address?.binding ?? hash('sha256', sessionId);
+  const action = intent?.note && parseLeadCheckpointNote(intent.note)?.leadHandoff;
+  const moved =
+    action &&
+    'prNumber' in action &&
+    checkpoint.prs.some(
+      (pr) =>
+        pr.number === action.prNumber &&
+        (pr.state !== 'OPEN' || (pr.headSha && pr.headSha !== action.revisionSha)),
+    );
+  if (
+    savedAt !== null &&
+    !moved &&
+    Math.floor((now - savedAt) / 60_000) <= CHECKPOINT_AGING_MINUTES
+  ) {
+    if (command && address) {
+      try {
+        unlinkSync(address.path);
+      } catch {
+        // Usually there is no pending notice.
+      }
+    }
+    return;
+  }
+  const accessor = await getTaskAccessor(root);
+  const key = 'lead_action_reminder';
+  const previous = await accessor.getMetaValue<unknown>(key);
+  const prior = reminder.extend({ command: z.boolean() }).safeParse(previous);
+  const recent =
+    prior.success &&
+    prior.data.sessionId === sessionId &&
+    prior.data.binding === binding &&
+    prior.data.savedAt === savedAt &&
+    now >= prior.data.issuedAt &&
+    now - prior.data.issuedAt < LEAD_EXTERNAL_CHECKPOINT_THROTTLE_MS;
+  if (recent && (!command || prior.data.command)) return;
+  const project = readDeclaredProjectIdentity(root);
+  const { readProjectResumeAnchors } = await import('../project-info.js');
+  const declaration = project && readProjectResumeAnchors(root, project.projectId).declaration;
+  const anchors = declaration?.status === 'valid' ? declaration.anchors : undefined;
+  const taskId = anchors?.continuation?.kind === 'task' ? anchors.continuation.id : null;
+  const links = checkpoint.prs.filter(
+    (pr) => pr.state === 'OPEN' && pr.taskId !== taskId && anchors?.rootTaskIds.includes(pr.taskId),
+  );
+  const item = reminder.parse({
+    binding,
+    sessionId,
+    savedAt,
+    issuedAt: now,
+    taskId,
+    pr:
+      links.length === 1
+        ? links[0]?.number
+        : checkpoint.prs.some((pr) => pr.state === 'OPEN')
+          ? 'select'
+          : null,
+  });
+  if ((await tryCompareAndSetMetaValue(root, key, previous, { ...item, command })) !== 'written')
+    return;
+  if (command)
+    pushWarning({
+      // @sync-invariant none:local-only This is a local reminder, never a change in authority.
+      code: 'W_LEAD_ACTION',
+      message: reminderMessage(item),
+    });
+  if (!recent && address) await atomicWriteJson(address.path, item, { mode: 0o600 });
+}
+
 /**
  * Seed or refresh a lead's checkpoint without changing its intent or waiting for a write lock.
  *
@@ -918,6 +1117,8 @@ export async function refreshLeadCrashCheckpoint(
   projectRoot: string,
   sessionId: string,
   options: {
+    /** An ordinary CLI heartbeat, which can return a warning in the response. */
+    command?: boolean;
     external?: boolean;
     force?: boolean;
     nowMs?: number;
@@ -933,7 +1134,27 @@ export async function refreshLeadCrashCheckpoint(
   if (session?.status !== 'active') return 'not-lead';
   if (stored?.phase === 'ended' && stored.sessionId === sessionId) return 'not-lead';
   const seat = await resolveSeat(projectRoot, stored, session, nowMs);
-  if (!seat.allowed) return seat.reason === 'seat-held' ? 'seat-held' : 'not-lead';
+  if (!seat.allowed) {
+    if (options.command) {
+      const { observeLeadSeat } = await import('./resume-lead.js');
+      const { incumbent, held } = await observeLeadSeat(
+        projectRoot,
+        readDeclaredProjectIdentity(projectRoot)?.projectId ?? null,
+      );
+      if (held && incumbent.state === 'live') {
+        const fix =
+          seat.reason === 'seat-held'
+            ? 'Inspect the incumbent with cleo session board --lead.'
+            : `From the lead terminal, ${await startOwnSession(incumbent.head?.agent)}`;
+        pushWarning({
+          // @sync-invariant none:local-only Rebinding never grants or transfers the lead seat.
+          code: 'W_LEAD_NOT_RECORDED',
+          message: `Session ${sessionId} is not recorded as the lead. ${seat.why}. ${fix}`,
+        });
+      }
+    }
+    return seat.reason;
+  }
 
   const due = (at: string | null | undefined, throttle: number): boolean =>
     options.force === true || !at || nowMs - Date.parse(at) >= throttle;
@@ -944,6 +1165,16 @@ export async function refreshLeadCrashCheckpoint(
     due(stored?.at, LEAD_CHECKPOINT_THROTTLE_MS) ||
     (turnEnd && stored !== null && (await isDirty(accessor, stored)));
   const local = await localFacts(projectRoot, stored, sessionId);
+  const intent = stored?.intent
+    ? { ...stored.intent, savedAt: stored.intent.savedAt ?? stored.at }
+    : null;
+  if (options.command || turnEnd)
+    await remindLead(
+      projectRoot,
+      { intent, sessionId, prs: local.facts.prs },
+      nowMs,
+      !!options.command,
+    ).catch(() => undefined);
   // A turn end also compares notes, so a change whose dirty mark hit a lock is still saved.
   if (!external && !localDue && stored && !itemsChanged(stored, local, turnEnd)) {
     if (!turnEnd && itemsChanged(stored, local, true) && !(await isDirty(accessor, stored)))
@@ -961,7 +1192,7 @@ export async function refreshLeadCrashCheckpoint(
     agent: session.agentIdentifier ?? session.agentHandle ?? session.agent ?? null,
     officeEpoch: stored?.officeEpoch ?? null,
     taskId: stored?.taskId ?? null,
-    intent: stored?.intent ?? null,
+    intent,
     ...local.facts,
     mail: stored?.mail ?? [],
     openPrHeads: stored?.openPrHeads ?? [],

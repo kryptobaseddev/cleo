@@ -49,6 +49,7 @@ import {
   readLeadCheckpointItems,
   readLeadCrashCheckpoint,
   refreshLeadCrashCheckpoint,
+  takeLeadActionReminder,
 } from '../lead-checkpoint.js';
 import { startImplicitSession } from '../orphan-recovery.js';
 import {
@@ -873,6 +874,23 @@ echo '${JSON.stringify({ data: { repository } })}'
     });
   });
 
+  it('T15942 warns an unverified caller without trusting a lead role or creating a seat', async () => {
+    vi.stubEnv('CLEO_AGENTMBX_DISABLE', '1');
+    vi.stubEnv('CLEO_AGENT_ID', 'the-lead');
+    drainWarnings();
+    await heartbeatProjectSession(env.tempDir, LEAD);
+    const warning = drainWarnings()?.find((entry) => entry.code === 'W_LEAD_NOT_RECORDED');
+    expect(warning?.message).toContain('cleo session board --lead');
+    expect(warning?.message).toContain('cleo session start --agent the-lead');
+    expect(warning?.message).not.toContain('cleo session end');
+    expect(await readLeadCrashCheckpoint(env.tempDir)).toBeNull();
+    expect(await readLeadCheckpointRecovery(env.tempDir)).toMatchObject({
+      source: 'derived',
+      transferAuthorized: false,
+      tasks: [{ id: 'T3', sessionId: 'ses_worker' }],
+    });
+  });
+
   it.each([
     'CLAUDE_CODE_SESSION_ID',
     'CODEX_THREAD_ID',
@@ -889,6 +907,15 @@ echo '${JSON.stringify({ data: { repository } })}'
       intent: null,
       tasks: [{ id: 'T3' }],
     });
+  });
+
+  it('T15942 reminds a verified seat in a shell with no provider or Stop hook', async () => {
+    await refreshLeadCrashCheckpoint(env.tempDir, LEAD);
+    vi.stubEnv('CLAUDE_CODE_SESSION_ID', undefined);
+    vi.stubEnv('CLEO_AGENT_ROLE', undefined);
+    drainWarnings();
+    await heartbeatProjectSession(env.tempDir, LEAD);
+    expect(drainWarnings()).toContainEqual(expect.objectContaining({ code: 'W_LEAD_ACTION' }));
   });
 
   it('T15942 bounds missing and stale action reminders independently of automatic refreshes', async () => {
@@ -909,6 +936,23 @@ echo '${JSON.stringify({ data: { repository } })}'
     expect(stale).toMatch(/stale/i);
     expect(stale).toContain(command);
     expect(await reminder(start + 32 * 60_000 + 1000)).toBeUndefined();
+  });
+
+  it('T15942 forwards only one reminder to the same conversation and bound session', async () => {
+    await heartbeatProjectSession(env.tempDir, LEAD);
+    const read = (id: string, native: string) =>
+      takeLeadActionReminder(env.tempDir, { ...process.env, CLEO_SESSION_ID: id }, native);
+    expect(read(WORKER, LEAD_HARNESS)).toBeUndefined();
+    expect(read(LEAD, 'different')).toBeUndefined();
+    expect(read(LEAD, LEAD_HARNESS)).toContain('cleo update T1 --checkpoint-pr 430');
+    expect(read(LEAD, LEAD_HARNESS)).toBeUndefined();
+  });
+
+  it('T15942 suppresses an outstanding turn reminder when the lead saves the action', async () => {
+    await heartbeatProjectSession(env.tempDir, LEAD);
+    await saveAction();
+    await heartbeatProjectSession(env.tempDir, LEAD);
+    expect(takeLeadActionReminder(env.tempDir, process.env, LEAD_HARNESS)).toBeUndefined();
   });
 
   it('seeds on the first ordinary lead mutation without inventing intent', async () => {

@@ -19,6 +19,7 @@ import { join } from 'node:path';
 import type { Session, TaskAuditLogRow, TaskClaim, TaskClaimMode } from '@cleocode/contracts';
 import { boundedExecOptions, readPortableProjectId } from '@cleocode/paths';
 import { and, eq, gt, inArray, isNull, lte, or } from 'drizzle-orm';
+import { pushWarning } from '../output.js';
 import type { LeadCrashCheckpoint } from '../sessions/lead-checkpoint.js';
 import { TERMINAL_KEY_SOURCES } from '../sessions/terminal-identity.js';
 import type { DataAccessor } from '../store/data-accessor.js';
@@ -310,27 +311,49 @@ export async function heartbeatProjectSession(
   } catch {
     // Best-effort: without a recorded process the worker ends with its session.
   }
-  try {
-    const checkpoint = await accessor.getMetaValue<LeadCrashCheckpoint>('lead_checkpoint');
-    // The role only decides whether to ask: check the live AgentMBX seat lightly
-    // first so non-lead sessions never load lead-checkpoint or resume-lead (T15739).
-    const holdsActiveSeat = checkpoint?.sessionId === sessionId && checkpoint.phase !== 'ended';
-    if (
-      holdsActiveSeat ||
-      (process.env['CLEO_AGENT_ROLE'] === 'lead' && holdsLiveLeadSeat(projectRoot))
-    ) {
-      const { refreshLeadCrashCheckpoint } = await import('../sessions/lead-checkpoint.js');
-      await refreshLeadCrashCheckpoint(projectRoot, sessionId, { nowMs });
-    }
-  } catch {
-    // The next mutation retries; transactional intent remains durable.
-  }
+  await heartbeatLeadCheckpoint(projectRoot, sessionId, nowMs);
   return { activityTouched, leasesRenewed };
 }
 
 /**
- * Lightweight pre-check before importing `lead-checkpoint.js` when
- * `CLEO_AGENT_ROLE=lead` is set without an active checkpoint seat (T15739).
+ * Let an ordinary command refresh the verified lead's local facts without renewing claims.
+ * Unflagged provider sessions can lead. A role flag only asks for the check.
+ */
+export async function heartbeatLeadCheckpoint(
+  projectRoot: string,
+  sessionId: string,
+  nowMs = Date.now(),
+) {
+  const role = process.env.CLEO_AGENT_ROLE;
+  if (role && role !== 'lead') return;
+  try {
+    const accessor = await getTaskAccessor(projectRoot);
+    const checkpoint = await accessor.getMetaValue<LeadCrashCheckpoint>('lead_checkpoint');
+    const active = checkpoint?.sessionId === sessionId && checkpoint.phase !== 'ended';
+    if (!active && !holdsLiveLeadSeat(projectRoot)) {
+      if (role === 'lead') {
+        const agent = process.env.CLEO_AGENT_ID;
+        const fix = agent
+          ? await (await import('../store/session-store.js')).startOwnSession(agent)
+          : 'run cleo session start from the lead terminal.';
+        pushWarning({
+          // @sync-invariant none:local-only A failed verification does not change the user's command.
+          code: 'W_LEAD_NOT_RECORDED',
+          message: `Session ${sessionId} is not recorded as project lead. Check cleo session board --lead. If you are the incumbent, ${fix}`,
+        });
+      }
+      return;
+    }
+    const { refreshLeadCrashCheckpoint } = await import('../sessions/lead-checkpoint.js');
+    await refreshLeadCrashCheckpoint(projectRoot, sessionId, { nowMs, command: true });
+  } catch {
+    // The next command retries. Transactional intent remains durable.
+  }
+}
+
+/**
+ * Lightweight pre-check before importing `lead-checkpoint.js` without
+ * an active checkpoint seat (T15739).
  *
  * Mirrors `observeLeadSeat` in `resume-lead.ts` without pulling `zod`,
  * `resume-lead`, or `lead-checkpoint` into plain mutations from non-lead
