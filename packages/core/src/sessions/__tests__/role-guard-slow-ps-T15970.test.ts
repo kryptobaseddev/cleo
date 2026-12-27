@@ -2,13 +2,17 @@
  * A slow `ps` must not hide a second copy of a conversation, nor lock out the only one (T15970).
  * A stand-in `ps` answers late. The caller's parent process stands for its harness.
  */
-import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { chmod, mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { getTaskAccessor } from '../../store/data-accessor.js';
-import { bindTerminalToSession } from '../../store/session-store.js';
-import { assertSessionHolder } from '../role-guard.js';
+import {
+  bindTerminalToSession,
+  listSessionBindingKeys,
+  requireBoundSession,
+} from '../../store/session-store.js';
+import { assertSessionHolder, resumeAsHolder } from '../role-guard.js';
 import { CALLER_START_KEY, TERMINAL_KEY_SOURCES } from '../terminal-identity.js';
 
 const ID = 'ses_20261227090000_lead01';
@@ -159,6 +163,36 @@ describe.skipIf(process.platform === 'win32')('a slow ps (T15970)', () => {
     const agent = `#agent=the-lead|${provider.key}|agent:the-lead`;
     await heldBy(process.ppid, { ...rest, key: key.replace(`|${provider.key}`, agent) });
     expect(await writes()).toMatchObject(allowed);
+  });
+
+  it.each([
+    ['fails', 0o755],
+    ['is not permitted', 0o644],
+  ])('names the exported id, not a resume that would not hold, when ps %s', async (_how, mode) => {
+    await fakePs('exit 1');
+    await chmod(join(root, 'bin', 'ps'), mode);
+    if (mode === 0o644) vi.stubEnv('PATH', join(root, 'bin'));
+    const accessor = await getTaskAccessor(root);
+    const resume = () => resumeAsHolder(root, accessor, ID);
+    const recorded = async () => (await listSessionBindingKeys([ID], root)).get(ID);
+    await heldBy(2 ** 30);
+    const before = await recorded();
+    const byId = expect.stringContaining(`export CLEO_SESSION_ID=${ID}' before every later`);
+    await expect(requireBoundSession('write', root)).rejects.toMatchObject({ fix: byId });
+    await expect(resume()).rejects.toMatchObject({
+      message: expect.stringContaining('Nothing was written'),
+      fix: byId,
+    });
+    expect(await recorded()).toEqual(before);
+    vi.stubEnv('CLEO_SESSION_ID', ID);
+    await expect(resume()).resolves.toBeDefined();
+    await expect(assertSessionHolder(root, ID)).resolves.toBeUndefined();
+  });
+
+  it('lets the recorded holder resume its own session when ps fails', async () => {
+    await fakePs('exit 1');
+    await heldBy(process.ppid);
+    await expect(resumeAsHolder(root, await getTaskAccessor(root), ID)).resolves.toBeDefined();
   });
 
   it('counts a lead that was resumed by its session id alone as a holder', async () => {
