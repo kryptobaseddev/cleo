@@ -1445,12 +1445,16 @@ function memoLive<T>(memo: LiveMemo<T>, key: string, compute: () => T): T {
  */
 export const LAUNCHER_PARENT_KEY: unique symbol = Symbol.for('cleocode.sessions.launcherParent');
 
-/** The parent of the launcher that started this process; an inherited value names another launcher. */
+/**
+ * The parent of the launcher that started this process. An inherited value names another launcher,
+ * and one that leads back to the launcher or to this process is no parent.
+ */
 function launcherParent(): number | null {
   const passed = Reflect.get(globalThis, LAUNCHER_PARENT_KEY);
   const match = typeof passed === 'string' ? /^(\d+):(\d+)$/.exec(passed) : null;
   if (!match || match[1] === match[2]) return null;
-  return Number(match[1]) === process.ppid ? Number(match[2]) : null;
+  const parent = Number(match[2]);
+  return Number(match[1]) === process.ppid && parent !== process.pid ? parent : null;
 }
 
 /**

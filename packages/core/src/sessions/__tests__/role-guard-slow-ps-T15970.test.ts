@@ -142,10 +142,15 @@ describe.skipIf(process.platform === 'win32')('a slow ps (T15970)', () => {
     const passed = (value: string) => Reflect.set(globalThis, LAUNCHER_PARENT_KEY, value);
 
     it('knows the holder by the parent the launcher passed', async () => {
-      await fakePs(script);
-      await heldBy(process.pid);
-      passed(`${process.ppid}:${process.pid}`);
-      expect(await writes()).toMatchObject(allowed);
+      const holder = spawn('/bin/sleep', ['60'], { stdio: 'ignore' });
+      try {
+        await fakePs(script);
+        await heldBy(Number(holder.pid));
+        passed(`${process.ppid}:${holder.pid}`);
+        expect(await writes()).toMatchObject(allowed);
+      } finally {
+        holder.kill();
+      }
     }, 60_000);
 
     it('refuses a second copy, whose launcher passes its own parent', async () => {
@@ -166,6 +171,7 @@ describe.skipIf(process.platform === 'win32')('a slow ps (T15970)', () => {
 
     it.each([
       ['a launcher that names itself', () => `${process.ppid}:${process.ppid}`],
+      ['a launcher whose parent is its own child', () => `${process.ppid}:${process.pid}`],
       ['a value inherited from another launcher', () => `${process.pid}:${process.pid}`],
       ['a malformed value', () => `${process.ppid}:${process.pid}:1`],
     ])(
@@ -185,10 +191,15 @@ describe.skipIf(process.platform === 'win32')('a slow ps (T15970)', () => {
   });
 
   it('believes a working ps, not the launcher', async () => {
-    await slowPs(0);
-    await heldBy(process.pid);
-    Reflect.set(globalThis, LAUNCHER_PARENT_KEY, `${process.ppid}:${process.pid}`);
-    for (const write of await writes()) expect(write).toMatchObject({ status: 'rejected' });
+    const other = spawn('/bin/sleep', ['60'], { stdio: 'ignore' });
+    try {
+      await slowPs(0);
+      await heldBy(Number(other.pid));
+      Reflect.set(globalThis, LAUNCHER_PARENT_KEY, `${process.ppid}:${other.pid}`);
+      for (const write of await writes()) expect(write).toMatchObject({ status: 'rejected' });
+    } finally {
+      other.kill();
+    }
   });
 
   it('refuses another conversation of the holder process when ps fails', async () => {
