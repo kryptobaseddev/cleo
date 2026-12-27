@@ -1027,48 +1027,55 @@ describe('a worker that starts by name only in the lead’s conversation', () =>
       .run(`harness:claude:${pid}@${readProcessEntry(pid)?.startedAt}`);
 
   it.each([
-    'lead',
-    'copy',
-  ] as const)('gives a dead lead’s session to the %s when it acts first, never to both', async (winner) => {
-    const env = { CLEO_AGENT_ID: 'lead' };
-    const lead = await shell('cleo session start --agent lead >&2; cleo claim T7001', env);
-    expect(lead.code, lead.label).toBe(0);
-    const other = winner === 'lead' ? 'copy' : 'lead';
-    const wait = (name: string) => `while [ ! -e ${name} ]; do sleep 0.1; done`;
-    const act = (name: string) =>
-      `cleo update T7000 --note ${name} >${name}.json; echo $? >${name}.code`;
-    const run = (name: string) =>
-      shell(
-        `echo $$ >${name}.pid; ${wait(`${name}.go`)}; ${act(name)}; touch ${name}.done; ${wait(`${name}.stop`)}`,
-        env,
-      );
-    const at = (name: string) => join(root, name);
-    const seen = (name: string) =>
-      vi.waitFor(() => expect(existsSync(at(name))).toBe(true), 60_000);
-    const both = [run('lead'), run('copy')];
-    try {
-      await seen('copy.pid');
-      await vi.waitFor(() => expect(readFileSync(at('copy.pid'), 'utf8')).toMatch(/\d\n/), 5_000);
-      leaveRow(Number(readFileSync(at('copy.pid'), 'utf8')));
-      for (const name of [winner, other]) {
-        writeFileSync(at(`${name}.go`), '');
-        await seen(`${name}.done`);
+    ['lead', 'name'],
+    ['copy', 'name'],
+    ['lead', 'session id'],
+    ['copy', 'session id'],
+  ] as const)(
+    'gives a dead lead’s session to the %s when it acts first by its %s, never to both',
+    async (winner, by) => {
+      const named = { CLEO_AGENT_ID: 'lead' };
+      const lead = await shell('cleo session start --agent lead >&2; cleo claim T7001', named);
+      expect(lead.code, lead.label).toBe(0);
+      const env = by === 'name' ? named : { CLEO_SESSION_ID: String(holder('T7001')) };
+      const other = winner === 'lead' ? 'copy' : 'lead';
+      const wait = (name: string) => `while [ ! -e ${name} ]; do sleep 0.1; done`;
+      const act = (name: string) =>
+        `cleo update T7000 --note ${name} >${name}.json; echo $? >${name}.code`;
+      const run = (name: string) =>
+        shell(
+          `echo $$ >${name}.pid; ${wait(`${name}.go`)}; ${act(name)}; touch ${name}.done; ${wait(`${name}.stop`)}`,
+          env,
+        );
+      const at = (name: string) => join(root, name);
+      const seen = (name: string) =>
+        vi.waitFor(() => expect(existsSync(at(name))).toBe(true), 60_000);
+      const both = [run('lead'), run('copy')];
+      try {
+        await seen('copy.pid');
+        await vi.waitFor(() => expect(readFileSync(at('copy.pid'), 'utf8')).toMatch(/\d\n/), 5_000);
+        leaveRow(Number(readFileSync(at('copy.pid'), 'utf8')));
+        for (const name of [winner, other]) {
+          writeFileSync(at(`${name}.go`), '');
+          await seen(`${name}.done`);
+        }
+        const said = (name: string) => readFileSync(at(`${name}.json`), 'utf8');
+        expect(readFileSync(at(`${winner}.code`), 'utf8').trim(), said(winner)).toBe('0');
+        expect(readFileSync(at(`${other}.code`), 'utf8').trim(), said(other)).toBe('27');
+        const { fix } = JSON.parse(said(other)).error;
+        expect(fix).toContain(`pid ${readFileSync(at(`${winner}.pid`), 'utf8').trim()}`);
+        expect(fix).toContain('close it, then repeat this command');
+      } finally {
+        for (const name of ['lead', 'copy'])
+          for (const step of ['go', 'stop']) writeFileSync(at(`${name}.${step}`), '');
+        await Promise.all(both);
       }
-      const said = (name: string) => readFileSync(at(`${name}.json`), 'utf8');
-      expect(readFileSync(at(`${winner}.code`), 'utf8').trim(), said(winner)).toBe('0');
-      expect(readFileSync(at(`${other}.code`), 'utf8').trim(), said(other)).toBe('27');
-      const { fix } = JSON.parse(said(other)).error;
-      expect(fix).toContain(`pid ${readFileSync(at(`${winner}.pid`), 'utf8').trim()}`);
-      expect(fix).toContain('close it, then repeat this command');
-    } finally {
-      for (const name of ['lead', 'copy'])
-        for (const step of ['go', 'stop']) writeFileSync(at(`${name}.${step}`), '');
-      await Promise.all(both);
-    }
-    const back = await shell('cleo update T7001 --note back', env);
-    expect(back.code, back.label).toBe(0);
-    expect(back.body.meta.sessionId, back.label).toBe(holder('T7001'));
-  }, 180_000);
+      const back = await shell('cleo update T7001 --note back', env);
+      expect(back.code, back.label).toBe(0);
+      expect(back.body.meta.sessionId, back.label).toBe(holder('T7001'));
+    },
+    180_000,
+  );
 
   it('lets one of two write by the exported id alone, at once, beside such a row of a dead holder', async () => {
     const env = { CLEO_AGENT_ID: 'lead' };

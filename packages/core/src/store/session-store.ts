@@ -2188,8 +2188,9 @@ async function recordActingProcess(
     const replaced = states
       .filter((k) => k.kind === 'harness' && k.key === `${k.key.split('|')[0]}${suffix}`)
       .map((k) => k.key);
-    if (replaced.length > 0) db.delete(t).where(inArray(t.bindingKey, replaced)).run();
+    // First the new row: it takes the dead holder's place only while that one is on record.
     upsertBinding(db, { ...caller, key: `${process}${suffix}` }, sessionId, true);
+    if (replaced.length > 0) db.delete(t).where(inArray(t.bindingKey, replaced)).run();
   });
 }
 

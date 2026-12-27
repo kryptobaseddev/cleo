@@ -138,9 +138,14 @@ async function conflicts(root: string, target?: string) {
     keys.find((k) => k.kind === 'agent' || k.kind === 'provider');
   // A session started by name or resumed by id beside another is bound under that name or id. A
   // caller that names it by CLEO_SESSION_ID alone has the bare key of the same process: one copy, not two (T15876).
-  // Never the reverse: a caller with a name of its own is not the unnamed holder.
+  // Never the reverse: a caller with a name of its own is not the unnamed holder. Nor when another
+  // process was recorded first: then the caller's named row is a refused copy's (T15997).
+  const processOf = (key: string | undefined) => key?.split(/[#|]/)[0];
+  const holding = processOf(bound.find((row) => bindingProcess(row.key))?.key);
+  const beside =
+    target && caller?.kind === 'harness' && holding && processOf(caller.key) !== holding;
   const named = new Set(
-    bound.flatMap((row) => {
+    (beside ? [] : bound).flatMap((row) => {
       const bare = withoutAgent(row.key);
       return bare === row.key ? [] : [`${row.id} ${bare}`];
     }),
