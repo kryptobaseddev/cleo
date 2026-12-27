@@ -1282,9 +1282,10 @@ export interface ResumeLeadHolds {
 
 /** Read declared roots and the possibly unconfirmed incumbent observation without changing sessions or claims. */
 export interface ResumeLeadRead {
-  cli: 'cleo session board --lead';
+  /** With `--prs` when the saved handoff never had its PR heads checked. */
+  cli: 'cleo session board --lead' | 'cleo session board --lead --prs';
   mcp: 'cleo_session_board';
-  params: { lead: true };
+  params: { lead: true; prs?: true };
 }
 
 /** A standing directive of a root task, with what became of it (T15642). */

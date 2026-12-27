@@ -134,6 +134,58 @@ describe('cleo ask', () => {
     ).toEqual([answered.decisionId]);
   });
 
+  it('T15989 a late answer leaves the newer owner question in force', async () => {
+    const first = await askOwner(env.tempDir, 'T001', request, headless(ASKER));
+    // Reopening the task leaves its earlier question in the owner's inbox.
+    await updateTask({ taskId: 'T001', status: 'pending', clearBlockedBy: true }, env.tempDir);
+    const current = await askOwner(
+      env.tempDir,
+      'T001',
+      { ...request, question: 'Which store keeps the index?' },
+      headless(ASKER),
+    );
+    const late = await answerOwner(
+      env.tempDir,
+      { decisionId: first.decisionId, option: 'Redis' },
+      headless(OWNER),
+    );
+    expect(late.taskId).toBeNull();
+    expect(late.stillBlocked?.blockedBy).toBe(`owner decision ${current.decisionId}`);
+    expect((await showOwnerQuestion(env.tempDir, first.decisionId)).answer?.option).toBe('Redis');
+    expect(await env.accessor.loadSingleTask('T001')).toMatchObject({
+      status: 'blocked',
+      blockedBy: `owner decision ${current.decisionId}`,
+      labels: expect.arrayContaining(['owner-decision']),
+    });
+    await answerOwner(
+      env.tempDir,
+      { decisionId: current.decisionId, option: 'SQLite' },
+      headless(OWNER),
+    );
+    expect((await env.accessor.loadSingleTask('T001'))?.status).toBe('pending');
+  });
+
+  it('T15989 never treats a previous owner question as the current block', async () => {
+    const asked = await askOwner(env.tempDir, 'T001', request, headless(ASKER));
+    await updateTask({ taskId: 'T001', blockedBy: 'deployment freeze' }, env.tempDir);
+    const late = await answerOwner(
+      env.tempDir,
+      { decisionId: asked.decisionId, option: 'Redis' },
+      headless(OWNER),
+    );
+    expect(late.stillBlocked).toEqual({
+      taskId: 'T001',
+      blockedBy: 'deployment freeze',
+      afterOwnerClearance: expect.stringContaining(
+        'cleo update T001 --status pending --clear-blocked-by',
+      ),
+    });
+    expect(await env.accessor.loadSingleTask('T001')).toMatchObject({
+      status: 'blocked',
+      blockedBy: 'deployment freeze',
+    });
+  });
+
   it('refuses a malformed question before anything is written', async () => {
     await expect(
       askOwner(env.tempDir, 'T001', { ...request, recommended: 'Postgres' }, headless(ASKER)),

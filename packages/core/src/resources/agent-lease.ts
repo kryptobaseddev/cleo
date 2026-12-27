@@ -31,6 +31,8 @@ import { dirname, isAbsolute, join } from 'node:path';
 // store's session writers, so it must add nothing to the CLI's read paths
 // (gate 39) and needs no dynamic import (which deadlocked `cleo session end`).
 import { getCleoHome } from '@cleocode/paths';
+import { probePidLiveness } from '../store/pid-alive.js';
+import { processHostKey } from '../store/writer-lease.js';
 
 /** One packet spawn's hold on an `agent-session` slot. */
 export interface AgentSessionLease {
@@ -57,6 +59,8 @@ export interface AgentSessionLease {
   readonly pgid?: number | null;
   /** When the worker process started (epoch ms). */
   readonly procStartedAtMs?: number | null;
+  /** Where `pid` means something: the {@link processHostKey} of who recorded it (T15947). */
+  readonly procHost?: string | null;
   /** True once a heartbeat looked for the worker process, found or not (probe once). */
   readonly procProbed?: boolean;
 }
@@ -66,6 +70,12 @@ export interface AgentSessionLease {
  * renewed: a clock jump or a stuck heartbeat cannot hold a slot forever.
  */
 export const AGENT_LEASE_MAX_LIFETIME_MS = 24 * 60 * 60_000;
+
+/**
+ * How long a session, or the slot of a spawned one, stays untouched after its last sign of
+ * life once its process is proven dead: a resumed session may still come back to it.
+ */
+export const DEAD_PROCESS_GRACE_MS = 5 * 60_000;
 
 /** Where leases live: beside the `agent-session` slot locks, machine-wide. */
 export function agentLeaseDir(): string {
@@ -156,14 +166,59 @@ function projectRootGone(projectRoot: string): boolean {
 }
 
 /**
- * The leases still held at `nowMs`. Expired ones, and those whose project
+ * Whether the worker process a lease recorded is proven dead (T15947): recorded on this
+ * host with its start time, its pid gone, and nothing left in its own process group.
+ * A spawn that has recorded no process yet, a pid now in use (by anything), a probe that
+ * fails, another host or container, and a lease from an older CLEO all answer false.
+ *
+ * @param lease - The lease.
+ * @returns `true` only with proof.
+ */
+export function isAgentLeaseProcessGone(lease: AgentSessionLease): boolean {
+  const { pid, pgid, procStartedAtMs, procHost } = lease;
+  if (!pid || pid <= 1 || !procStartedAtMs || !procHost || procHost !== processHostKey())
+    return false;
+  return (
+    probePidLiveness(pid) === 'gone' && (!pgid || pgid <= 1 || probePidLiveness(-pgid) === 'gone')
+  );
+}
+
+/**
+ * When a lease stops counting unless it is renewed (epoch ms): at its expiry, or, once its
+ * process is proven dead, {@link DEAD_PROCESS_GRACE_MS} after it was last written.
+ *
+ * @param lease - The lease.
+ */
+export function agentLeaseFreesAtMs(lease: AgentSessionLease): number {
+  const capped = Math.min(lease.expiresAtMs, lease.takenAtMs + AGENT_LEASE_MAX_LIFETIME_MS);
+  if (!isAgentLeaseProcessGone(lease)) return capped;
+  try {
+    return Math.min(capped, statSync(leasePath(lease.id)).mtimeMs + DEAD_PROCESS_GRACE_MS);
+  } catch {
+    return capped;
+  }
+}
+
+/**
+ * The leases that hold a slot at `nowMs`: {@link unexpiredAgentLeases} without those whose
+ * process is proven dead and that nothing renewed for the grace period (T15947). Such a
+ * lease is not removed: a resumed session's heartbeat brings it back.
+ *
+ * @param nowMs - The clock.
+ */
+export function liveAgentLeases(nowMs: number = Date.now()): AgentSessionLease[] {
+  return unexpiredAgentLeases(nowMs).filter((lease) => agentLeaseFreesAtMs(lease) > nowMs);
+}
+
+/**
+ * The leases not expired at `nowMs`, whether or not their process still runs. Expired ones, and those whose project
  * root no longer exists (a removed project or worktree runs no session,
  * T14154), are removed as they are found, so an abandoned spawn frees its
  * slot once its lease lapses or its project is gone.
  *
  * @param nowMs - The clock.
  */
-export function liveAgentLeases(nowMs: number = Date.now()): AgentSessionLease[] {
+export function unexpiredAgentLeases(nowMs: number = Date.now()): AgentSessionLease[] {
   const live: AgentSessionLease[] = [];
   for (const lease of readLeases()) {
     const capped = Math.min(lease.expiresAtMs, lease.takenAtMs + AGENT_LEASE_MAX_LIFETIME_MS);
@@ -276,7 +331,7 @@ export function releaseAgentLeasesForSessions(sessionIds: ReadonlySet<string>): 
  */
 export function renewAgentLeasesForSession(sessionId: string, expiresAtMs: number): number {
   let renewed = 0;
-  for (const lease of liveAgentLeases()) {
+  for (const lease of unexpiredAgentLeases()) {
     const capped = Math.min(expiresAtMs, lease.takenAtMs + AGENT_LEASE_MAX_LIFETIME_MS);
     if (lease.sessionId !== sessionId || lease.expiresAtMs >= capped) continue;
     const next = updateAgentLease(lease.id, (cur) =>
@@ -287,6 +342,9 @@ export function renewAgentLeasesForSession(sessionId: string, expiresAtMs: numbe
   return renewed;
 }
 
+/** The fields of a lease that records no process. */
+export const NO_PROCESS = { pid: null, pgid: null, procStartedAtMs: null, procHost: null } as const;
+
 /** A worker process to record on its task's leases (T14805). */
 export interface AgentLeaseProcess {
   readonly pid: number | null;
@@ -296,14 +354,25 @@ export interface AgentLeaseProcess {
 
 /**
  * Record the worker process on a lease (T14805). Best-effort: a lease that lapsed or
- * was released meanwhile is left alone.
+ * was released meanwhile is left alone. A probe that found none clears a process that is
+ * proven dead (T15947): the session just showed it still runs.
  *
  * @param id - The lease id.
  * @param proc - The worker process, or null when a probe found none.
  * @returns True when the lease was updated.
  */
 export function setAgentLeaseProcess(id: string, proc: AgentLeaseProcess | null): boolean {
-  return updateAgentLease(id, (cur) => ({ ...cur, ...(proc ?? {}), procProbed: true })) !== null;
+  return (
+    updateAgentLease(id, (cur) => ({
+      ...cur,
+      ...(proc
+        ? { ...proc, procHost: processHostKey() }
+        : isAgentLeaseProcessGone(cur)
+          ? NO_PROCESS
+          : {}),
+      procProbed: true,
+    })) !== null
+  );
 }
 
 // ---- The file lock (T14805) ----
@@ -359,6 +428,20 @@ function takeOverStale(lock: string, staleMs: number): void {
  * @param opts - The wait and staleness limits.
  */
 export function withFileLock<T>(lock: string, fn: () => T, opts: FileLockOptions): T {
+  const release = acquireFileLock(lock, opts);
+  try {
+    return fn();
+  } finally {
+    release();
+  }
+}
+
+/** Hold a worker's lease through the orphan transaction commit. A busy lease vetoes the close. */
+export function lockWorkerLeaseForClose(id: string): () => void {
+  return acquireFileLock(leasePath(id) + '.lock', { ...LEASE_LOCK_OPTS, waitMs: 0 });
+}
+
+function acquireFileLock(lock: string, opts: FileLockOptions): () => void {
   mkdirSync(dirname(lock), { recursive: true });
   const token = process.pid + ':' + randomUUID();
   const deadline = Date.now() + opts.waitMs;
@@ -387,13 +470,11 @@ export function withFileLock<T>(lock: string, fn: () => T, opts: FileLockOptions
       sleepMs(10 + Math.floor(Math.random() * 15));
     }
   }
-  try {
-    return fn();
-  } finally {
+  return () => {
     try {
       if (readFileSync(lock, 'utf8') === token) rmSync(lock, { force: true });
     } catch {
       // already gone (taken over as stale)
     }
-  }
+  };
 }
