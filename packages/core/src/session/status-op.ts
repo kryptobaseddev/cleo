@@ -19,9 +19,10 @@ import { isValidSessionId } from '../sessions/session-id.js';
 import { getTaskAccessor } from '../store/data-accessor.js';
 import {
   getSession,
+  hasActiveSession,
   resolveBoundSessionId,
   resolveSessionForRead,
-  SESSION_UNBOUND_FIX,
+  sessionUnboundFix,
 } from '../store/session-store.js';
 
 /**
@@ -72,7 +73,8 @@ export async function sessionStatus(
         taskWork: null,
         overrideCount: 0,
         unbound: true as const,
-        fix: SESSION_UNBOUND_FIX,
+        ...((await hasActiveSession(projectRoot)) && { otherSessionActive: true as const }),
+        fix: sessionUnboundFix(),
       });
     }
     // T11345 — read the per-session focus_state key for the resolved session.

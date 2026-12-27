@@ -1674,15 +1674,44 @@ describe('crash-safe sessions (T14996)', () => {
         expect((await taskClaim(env.tempDir, { taskId: 'T002' })).error?.message).toContain(
           `pid ${process.pid}`,
         );
-        identity.mockReturnValue([
-          { ...provider, key: provider.key + '-copy' },
-          { ...first, key: first.key + '-copy' },
-        ]);
-        expect((await sessionResume(env.tempDir, RESUMED)).error?.message).toContain(
-          `pid ${process.pid}`,
-        );
-        identity.mockReturnValue([provider, first]);
-        expect((await taskClaim(env.tempDir, { taskId: 'T002' })).success).toBe(true);
+        // The first process moved on to a new conversation (/clear). It was recorded first, so it
+        // still holds the session (T15997): the copy must not lock it out, nor get in itself.
+        const cleared = [
+          { ...provider, key: provider.key + '-cleared' },
+          { ...first, key: first.key + '-cleared' },
+        ];
+        const claimant = async () =>
+          (await env.accessor.loadSingleTask('T002'))?.claim?.sessionId ?? null;
+        /** The copy, in the old conversation: refused for resume and claim, by the holder's pid. */
+        const copyIsRefused = async (held: string | null) => {
+          identity.mockReturnValue([provider, second]);
+          for (const act of [
+            () => sessionResume(env.tempDir, RESUMED),
+            () => taskClaim(env.tempDir, { taskId: 'T002' }),
+          ]) {
+            const { success, error } = await act();
+            expect(success).toBe(false);
+            expect(`${error?.message} ${error?.fix}`).toContain(`pid ${process.pid}`);
+          }
+          expect(await claimant()).toBe(held);
+        };
+        // Without the exported id the first is offered its session, not continued in it.
+        vi.stubEnv('CLEO_SESSION_ID', undefined);
+        identity.mockReturnValue(cleared);
+        expect(await sessionStore.resolveBoundSessionId(env.tempDir)).toBeNull();
+        expect(await sessionStore.requireBoundSession('claim', env.tempDir)).toBeNull();
+        const left = await getSession(RESUMED, env.tempDir);
+        expect(left && (await sessionStore.callerMayTake(left, env.tempDir))).toBe('resume');
+        await copyIsRefused(null);
+        vi.stubEnv('CLEO_SESSION_ID', RESUMED);
+        await copyIsRefused(null);
+        // With it, the first resumes and claims, and the copy stays out.
+        identity.mockReturnValue(cleared);
+        const resumed = await sessionResume(env.tempDir, RESUMED);
+        expect(resumed.success, resumed.error?.message).toBe(true);
+        const claimed = await taskClaim(env.tempDir, { taskId: 'T002' });
+        expect(claimed.success, claimed.error?.message).toBe(true);
+        await copyIsRefused(RESUMED);
       } finally {
         identity.mockRestore();
       }

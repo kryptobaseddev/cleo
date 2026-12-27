@@ -123,6 +123,11 @@ export async function requireActiveSession(
     return { allowed: true, mode, session };
   }
 
+  // A job that no agent runs has no session of its own. As before, the project's active one
+  // satisfies the rule, and the write is not attributed to it (T15876).
+  const { hasActiveSession } = await import('../store/session-store.js');
+  if (await hasActiveSession(cwd)) return { allowed: true, mode, session: null };
+
   // No active session
   if (mode === 'strict') {
     throw new CleoError(

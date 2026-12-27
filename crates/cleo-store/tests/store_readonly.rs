@@ -768,6 +768,22 @@ fn unproven_callers_fall_back_to_node() -> Result<(), Box<dyn std::error::Error>
     let wt = Path::new("/w/T1");
     let conn = seed_migrated_project_db(&db_path)?;
     // One session `s` named `alpha`, seen at `seen`, with (key, kind, bound_by_provider) rows.
+    let ask = |env: &[(&str, &str)], worktree: Option<&Path>, ancestor: AncestorKind| {
+        resolve_session_readonly_with_hooks(
+            &conn,
+            std::time::SystemTime::now(),
+            "",
+            worktree,
+            &|k| {
+                env.iter()
+                    .find(|(name, _)| *name == k)
+                    .map(|(_, v)| (*v).to_owned())
+            },
+            &|_| ancestor,
+        )
+        .map(|session| session.bound_session_id)
+        .map_err(|e| e.to_string())
+    };
     let resolve = |seen: &str,
                    rows: &[(&str, &str, i64)],
                    env: &[(&str, &str)],
@@ -786,20 +802,7 @@ fn unproven_callers_fall_back_to_node() -> Result<(), Box<dyn std::error::Error>
                 rusqlite::params![key, kind, by_provider],
             )?;
         }
-        Ok(resolve_session_readonly_with_hooks(
-            &conn,
-            std::time::SystemTime::now(),
-            "",
-            worktree,
-            &|k| {
-                env.iter()
-                    .find(|(name, _)| *name == k)
-                    .map(|(_, v)| (*v).to_owned())
-            },
-            &|_| ancestor,
-        )
-        .map(|session| session.bound_session_id)
-        .map_err(|e| e.to_string()))
+        Ok(ask(env, worktree, ancestor))
     };
     let own = ("env:CLAUDE_CODE_SESSION_ID=a", "provider", 1);
     let alpha = ("env:CLAUDE_CODE_SESSION_ID=a|agent:alpha", "agent", 1);
@@ -957,6 +960,30 @@ fn unproven_callers_fall_back_to_node() -> Result<(), Box<dyn std::error::Error>
     for (label, seen, rows, env, worktree, ancestor) in refused {
         let got = resolve(seen, rows, env, *worktree, *ancestor)?;
         assert!(got.is_err(), "{label}: {got:?}");
+    }
+
+    // Only an earlier session that is still active disputes the conversation.
+    for (started, status, disputed) in [
+        ("2020-01-01T00:00:00.000Z", "active", true),
+        ("2020-01-01T00:00:00.000Z", "ended", false),
+        ("2999-01-01T00:00:00.000Z", "active", false),
+    ] {
+        // Seeds `s` and clears the rest, so the earlier holder goes in after it.
+        assert_eq!(
+            resolve(IDLE, &[own], &[CLAUDE], None, none)?,
+            Ok(Some("s".to_owned()))
+        );
+        conn.execute(
+            "INSERT INTO main.tasks_sessions (id, status, started_at) VALUES ('lead', ?1, ?2)",
+            [status, started],
+        )?;
+        conn.execute(
+            "INSERT INTO main.session_terminal_bindings
+             VALUES ('env:CLAUDE_CODE_SESSION_ID=a|session:lead', 'test', 'provider', 'lead', 1)",
+            [],
+        )?;
+        let got = ask(&[CLAUDE], None, none);
+        assert_eq!(got.is_err(), disputed, "{started} {status}: {got:?}");
     }
     Ok(())
 }

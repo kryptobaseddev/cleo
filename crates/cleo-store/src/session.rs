@@ -753,6 +753,31 @@ fn session_has_process_binding(conn: &Connection, session_id: &str) -> Result<bo
     Ok(exists.is_some())
 }
 
+/// Whether an earlier session, still active, also names this conversation
+/// (T15649 kept its row). Node decides whether it disputes the binding (T15876).
+fn has_earlier_holder(
+    conn: &Connection,
+    provider_key: &str,
+    session_id: &str,
+) -> Result<bool, StoreError> {
+    let exists: Option<i64> = conn
+        .query_row(
+            "SELECT 1
+             FROM main.session_terminal_bindings b
+             JOIN main.tasks_sessions s ON s.id = b.session_id
+             WHERE instr(b.binding_key, ?1 || '|session:') = 1
+               AND b.bound_by_provider = 1
+               AND b.session_id <> ?2
+               AND s.status = 'active'
+               AND s.started_at < (SELECT started_at FROM main.tasks_sessions WHERE id = ?2)
+             LIMIT 1",
+            [provider_key, session_id],
+            |r| r.get(0),
+        )
+        .optional()?;
+    Ok(exists.is_some())
+}
+
 /// The provider conversation keys among the caller's terminal identity keys.
 fn provider_keys(keys: &[(TerminalKeyKind, String)]) -> Vec<&str> {
     keys.iter()
@@ -1215,6 +1240,9 @@ where
         if let Some(row) = read_binding(conn, prov_key)?
             && let Some(meta) = load_active_session(conn, &row.session_id)?
         {
+            if has_earlier_holder(conn, prov_key, &row.session_id)? {
+                return Err(StoreError::Unsupported("disputed-conversation"));
+            }
             let direct = row.bound_by_provider;
             return accept(row, &meta, direct);
         }

@@ -687,6 +687,31 @@ export function conversationKey(keys: readonly Pick<TerminalKey, 'key'>[]): stri
   return undefined;
 }
 
+/**
+ * Whether the caller's own process recorded this key for an earlier conversation. `/clear` gives a
+ * running Claude Code a new conversation id, and it runs one at a time, so the old one is over
+ * (T15876). Other harnesses may run several in one process: there a live process stays a holder.
+ *
+ * @param key - A recorded binding key.
+ * @param keys - The caller's identity keys.
+ * @returns `true` when only the caller's process, before its `/clear`, held the key.
+ * @task T15876
+ */
+export function movedOn(key: string, keys: readonly TerminalKey[]): boolean {
+  const provider = keys.find((k) => k.kind === 'provider');
+  const own = keys.find((k) => k.key.startsWith('harness:claude:'))?.key.split(/[#|]/)[0];
+  const [process, conversation, more] = key.split('|');
+  // Another agent name in this process may be a subagent that still runs.
+  const agent = callerAgent(keys);
+  return (
+    !!provider &&
+    process?.split('#')[0] === own &&
+    !!conversation?.startsWith(`env:${provider.source}=`) &&
+    conversation !== provider.key &&
+    (more === undefined || (!!agent && more === `agent:${agent}`))
+  );
+}
+
 /** Hash of a provider key; the file never stores the key itself. */
 export function hintId(providerKey: string): string {
   return createHash('sha256').update(providerKey).digest('hex').slice(0, 32);
@@ -1389,6 +1414,46 @@ function memoLive<T>(memo: LiveMemo<T>, key: string, compute: () => T): T {
 /** {@link readProcessRow}, at most once per pid for the live caller. */
 function readLiveRow(pid: number): ProcessRow | null {
   return memoLive(liveRows, String(pid), () => readProcessRow(pid));
+}
+
+/** Whether this host has a `ps` that CLEO may start, whatever it answers. */
+function canRunPs(): boolean {
+  if (process.platform === 'win32') return false;
+  try {
+    execFileSync(
+      'ps',
+      ['-p', String(process.pid)],
+      boundedExecOptions({ timeout: 1000, stdio: 'ignore' }),
+    );
+    return true;
+  } catch (error) {
+    const code = error instanceof Error && 'code' in error ? error.code : undefined;
+    return code !== 'ENOENT' && code !== 'EACCES' && code !== 'EPERM';
+  }
+}
+
+/**
+ * Whether an agent harness runs above the caller, read up to init (T15876). `unread` proves
+ * neither: `ps` ran and failed for an ancestor, twice. `no-ps`: this host has no `ps` CLEO may run.
+ *
+ * @param ppid - Parent pid to start from. @defaultValue `process.ppid`
+ * @param readRow - Process-table reader. @defaultValue the live table
+ * @returns `none` only when every ancestor was read and none is a harness.
+ * @task T15876
+ */
+export function harnessAbove(
+  ppid: number = process.ppid,
+  readRow: ProcessRowLookup = (pid) => readLiveRow(pid) ?? readProcessRow(pid),
+): 'none' | 'harness' | 'unread' | 'no-ps' {
+  let pid = ppid;
+  for (let depth = 0; depth < 64; depth++) {
+    if (pid <= 1) return 'none';
+    const row = readRow(pid);
+    if (!row) return canRunPs() ? 'unread' : 'no-ps';
+    if (KNOWN_HARNESSES.has(programName(row.args ?? row.entry.command))) return 'harness';
+    pid = row.entry.ppid;
+  }
+  return 'unread';
 }
 
 /** Whether `options` inject no process reader, so the live process table is read. */

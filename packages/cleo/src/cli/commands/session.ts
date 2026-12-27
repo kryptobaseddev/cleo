@@ -482,6 +482,8 @@ const statusCommand = defineCommand({
           operation: 'session.status',
         },
       );
+      // No data means no active session at all: an unbound read beside one is an answer.
+      if (data?.['otherSessionActive']) return;
       process.exit(ExitCode.NO_DATA);
       return;
     }

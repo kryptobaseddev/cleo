@@ -211,8 +211,18 @@ describe.skipIf(!existsSync(join(PKG, 'dist/cli/index.js')))(
       ['--output', 'table'],
       ['--output', 'silent'],
       ['--summary'],
+    ])('shows the notice once beside the answer of %s %s', async (...flags) => {
+      seat('elsewhere');
+      const { stdout, stderr } = await run(LEAD, 'here', {}, ['show', 'T1', ...flags]);
+      expect(stdout).not.toContain('not recorded as the lead');
+      expect(stderr.split('not recorded as the lead')).toHaveLength(2);
+      expect((await cleo(LEAD, 'here')).codes).toEqual([]);
+    }, 60_000);
+
+    it.each([
+      ['--field', 'title', '--quiet'],
       ['a closed output'],
-    ])('keeps the notice for the next command after %s %s', async (...flags) => {
+    ])('keeps the notice for the next command after %s %s %s', async (...flags) => {
       seat('elsewhere');
       const closed = flags[0] === 'a closed output';
       const args = ['show', 'T1', ...(closed ? [] : flags)];

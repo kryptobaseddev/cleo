@@ -43,7 +43,10 @@ let root: string;
 const ACC = ' --acceptance "a one" --acceptance "b two" --acceptance "c three"';
 
 /** Run the CLI in the fixture project, with stderr and stdout merged as a pipe would see them. */
-function cliMerged(args: string): { merged: string; status: number | null } {
+function cliMerged(
+  args: string,
+  own: NodeJS.ProcessEnv = {},
+): { merged: string; status: number | null } {
   // A live peer makes an unbound write unsafe even when implicit start is disabled.
   const env: NodeJS.ProcessEnv = {
     ...process.env,
@@ -52,6 +55,7 @@ function cliMerged(args: string): { merged: string; status: number | null } {
     CLEO_IMPLICIT_SESSION: '0',
   };
   for (const key of SESSION_ENV) delete env[key];
+  Object.assign(env, { CLAUDE_CODE_SESSION_ID: 'unbound-spawn' }, own);
   const r = spawnSync('sh', ['-c', 'node ' + JSON.stringify(CLI_DIST) + ' ' + args + ' 2>&1'], {
     cwd: root,
     env,
@@ -97,6 +101,18 @@ describe.skipIf(!CLI_DIST_AVAILABLE)('unbound warning through the real CLI (T148
       error: { codeName: 'E_SESSION_UNBOUND', fix: expect.stringContaining('cleo session start') },
     });
     expect(merged).not.toContain(OTHER);
+  });
+
+  it('T15876: the command the refusal prints works at once, and the write then succeeds', () => {
+    const add = 'add --type saga --title "unbound remedy"' + ACC;
+    const { fix } = (JSON.parse(cliMerged(add).merged.trim()) as { error: { fix: string } }).error;
+    const agent = /'export CLEO_AGENT_ID=(\S+) && cleo session start --agent \1'/.exec(fix)?.[1];
+    expect(agent, fix).toBeTruthy();
+    const env = { CLEO_AGENT_ID: agent, CLAUDE_CODE_SESSION_ID: 'unbound-remedy' };
+    const started = cliMerged(`session start --agent ${agent}`, env);
+    expect(started.status, started.merged).toBe(0);
+    const wrote = cliMerged(add, env);
+    expect(wrote.status, wrote.merged).toBe(0);
   });
 
   it.each(['--human', '--human --quiet'])('prints the remedy even with %s', (args) => {

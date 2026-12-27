@@ -1491,15 +1491,8 @@ echo '${JSON.stringify({ data: { repository } })}'
   });
 
   it('a session started inside the lead harness is its child, never the lead', async () => {
-    vi.spyOn(process, 'ppid', 'get').mockReturnValue(1);
-    await updateSession(LEAD, { status: 'ended', endedAt: new Date().toISOString() }, env.tempDir);
-    vi.stubEnv('CLEO_SESSION_ID', undefined);
+    const start = await inLeadHarness();
     vi.stubEnv('CLEO_AGENT_ROLE', undefined);
-    const start = async (agentHandle?: string) => {
-      const started = await sessionStart(env.tempDir, { agentHandle });
-      if (!started.success || !started.data) throw new Error(JSON.stringify(started));
-      return started.data.id;
-    };
     const expectChild = async (id: string, parent: string) => {
       const session = await getSession(id, env.tempDir);
       expect(session?.parentSessionId).toBe(parent);
@@ -1507,7 +1500,6 @@ echo '${JSON.stringify({ data: { repository } })}'
       expect(await isLeadSession(env.tempDir, session)).toBe(false);
       await heartbeatProjectSession(env.tempDir, id);
       expect(await refreshLeadCrashCheckpoint(env.tempDir, id, { force: true })).toBe('not-lead');
-      // The shared provider key now names the child, so no CLEO_SESSION_ID is needed to act as it.
       await expectUnverified('Worker action', `it is a child of session ${parent}`);
       expect(await readLeadCrashCheckpoint(env.tempDir)).toBeNull();
       expect(await resolveGoalStartAuthority(env.tempDir)).toMatchObject({
@@ -1522,9 +1514,8 @@ echo '${JSON.stringify({ data: { repository } })}'
     // Even one that takes the lead's own name.
     const first = await start('the-lead');
     await expectChild(first, lead);
-    // Ending the first child drops the shared key; the next one still finds the lead.
-    await updateSession(first, { status: 'ended', endedAt: new Date().toISOString() }, env.tempDir);
-    await unbindSessionTerminals(first, env.tempDir);
+    // The next child still finds the lead after the first one ended.
+    await end(first);
     await expectChild(await start('worker-b'), lead);
 
     vi.stubEnv('CLEO_SESSION_ID', lead);
@@ -1545,18 +1536,25 @@ echo '${JSON.stringify({ data: { repository } })}'
     expect(next && (await isLeadSession(env.tempDir, next))).toBe(false);
   });
 
-  /** Start real sessions in the lead's harness, with no parent set by hand. */
+  /**
+   * Start real sessions in the lead's harness, with no parent set by hand, and act as each one.
+   * The conversation stays with its live holder (T15876), so a later session is named explicitly.
+   */
   const inLeadHarness = async () => {
     vi.spyOn(process, 'ppid', 'get').mockReturnValue(1);
     await updateSession(LEAD, { status: 'ended', endedAt: new Date().toISOString() }, env.tempDir);
     vi.stubEnv('CLEO_SESSION_ID', undefined);
     return async (agentHandle?: string) => {
+      vi.stubEnv('CLEO_SESSION_ID', undefined);
       const started = await sessionStart(env.tempDir, { agentHandle });
       if (!started.success || !started.data) throw new Error(JSON.stringify(started));
-      return started.data.id;
+      const { id, boundTo } = started.data;
+      if (boundTo?.includes('agent')) vi.stubEnv('CLEO_SESSION_ID', id);
+      return id;
     };
   };
   const end = async (id: string) => {
+    if (process.env['CLEO_SESSION_ID'] === id) vi.stubEnv('CLEO_SESSION_ID', undefined);
     await updateSession(id, { status: 'ended', endedAt: new Date().toISOString() }, env.tempDir);
     await unbindSessionTerminals(id, env.tempDir);
   };
@@ -1593,9 +1591,12 @@ echo '${JSON.stringify({ data: { repository } })}'
       if (id) await end(id);
       else if (command === 'cleo session end')
         await end((await resolveBoundSessionId(env.tempDir)) ?? 'none');
-      else if (agent) started = await start(agent === '<lead>' ? 'the-lead' : agent);
+      else if (agent) started = await start(agent);
       else expect(command).toMatch(/^cleo session (resume \S+|board --lead)$/);
     }
+    // Without a known name the text says how to find it: the board shows AgentMBX's lead.
+    if (/start a session under the lead's agent name/.test(message))
+      started = await start('the-lead');
     return started;
   };
   /** The recovery the refused save printed. */
@@ -1620,15 +1621,19 @@ echo '${JSON.stringify({ data: { repository } })}'
   it('an implicit session never takes the seat or starts a goal, also after the lead ends', async () => {
     const start = await inLeadHarness();
     const lead = await start('the-lead');
-    // The helper's end frees the shared key, so an unnamed update finds no session.
-    await end(await start('helper'));
+    // As after an older release's helper took the shared key and ended: only the proof row is left.
+    getNativeTasksDb(env.tempDir)
+      ?.prepare(
+        "UPDATE session_terminal_bindings SET binding_key = binding_key || '|session:' || session_id WHERE session_id = ? AND key_kind = 'provider' AND instr(binding_key, '|session:') = 0",
+      )
+      .run(lead);
     const implicit = (await startImplicitSession(env.tempDir))?.sessionId ?? '';
     expect(await resolveBoundSessionId(env.tempDir)).toBe(implicit);
     expect((await sessionOf(implicit)).parentSessionId).toBe(lead);
     const why = 'CLEO started it by itself';
     await expectNoStanding(implicit, why, `'cleo session end --session ${lead}'`);
     await end(lead);
-    await expectNoStanding(implicit, why, "'cleo session start --agent <lead>'");
+    await expectNoStanding(implicit, why, "'cleo session end', then start a session under");
     expect(await resolveGoalStartAuthority(env.tempDir)).toMatchObject({ reason: 'implicit' });
     await expectLeads(await follow(await refusalOf('Uncertain action'), start));
   });
@@ -1703,10 +1708,10 @@ echo '${JSON.stringify({ data: { repository } })}'
     expect(drainWarnings()).toContainEqual(
       expect.objectContaining({
         code: 'W_LEAD_SEAT_UNVERIFIED',
-        message: expect.stringContaining("'cleo session end', then 'cleo session start --agent"),
+        message: expect.stringContaining("'cleo session end', then start a session under"),
       }),
     );
-    const recovery = "run 'cleo session end', then 'cleo session start --agent";
+    const recovery = "run 'cleo session end', then start a session under";
     await expectNoStanding(child, 'could not read which session owns its harness', recovery);
     // The lead it hid stays findable, and its end does not settle the unknown parent.
     await end(child);

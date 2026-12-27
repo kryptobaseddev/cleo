@@ -793,7 +793,7 @@ describe('retirement', () => {
 
   it.each([
     ['a worker', () => asWorker(0)],
-    // T15876 refuses this one before it writes: other sessions are active.
+    // T15876 refuses a typed lead checkpoint from it before anything is written.
     ['a caller with no session', () => vi.stubEnv('CLEO_SESSION_ID', undefined), 24],
   ])('a checkpoint from %s retires nothing', async (_who, act, refused?: number) => {
     await note('T001', STOP);

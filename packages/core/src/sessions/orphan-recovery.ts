@@ -1481,13 +1481,13 @@ export async function adoptSessionClaims(
   if (!sessionId) {
     const { CleoError } = await import('../errors.js');
     const { ExitCode } = await import('@cleocode/contracts/exit-codes.js');
-    const { SESSION_UNBOUND_FIX } = await import('../store/session-store.js');
+    const { sessionUnboundFix } = await import('../store/session-store.js');
     // @sync-invariant none:input-shape an unbound adopt is refused before any claim is written
     throw new CleoError(
       ExitCode.SESSION_UNBOUND,
       'Cannot adopt claims: no session is bound to this caller',
       {
-        fix: SESSION_UNBOUND_FIX,
+        fix: sessionUnboundFix(),
       },
     );
   }
@@ -1616,7 +1616,9 @@ async function startImplicitSessionLocked(
     if ((await listLiveAgentsUnderProvider(provider, projectRoot)).length > 0) return null;
   }
   // A start that ran first (here, or in another process) already serves these keys.
-  const existing = await resolveTerminalBinding(projectRoot, keys);
+  const existing = await resolveTerminalBinding(projectRoot, keys, {
+    writeOperation: 'start a session',
+  });
   if (existing) {
     return {
       sessionId: existing.session.id,

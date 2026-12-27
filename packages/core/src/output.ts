@@ -57,6 +57,8 @@ const pendingWarnings: Warning[] = [];
  * @epic T4663
  */
 export function pushWarning(warning: Warning, onShown?: () => void): void {
+  // One command may resolve its session several times; the same line is said once.
+  if (pendingWarnings.some((w) => w.code === warning.code && w.message === warning.message)) return;
   pendingWarnings.push(warning);
   if (onShown) shownListeners.set(warning, onShown);
 }

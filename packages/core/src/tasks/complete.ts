@@ -46,7 +46,7 @@ import { requireActiveSession } from '../sessions/session-enforcement.js';
 import { createOperationExecutionContext, trackBackgroundOp } from '../store/background-ops.js';
 import type { DataAccessor, TransactionAccessor } from '../store/data-accessor.js';
 import { getTaskAccessor } from '../store/data-accessor.js';
-import { checkedEnvSessionId, resolveBoundSessionId } from '../store/session-store.js';
+import { resolveBoundSessionId } from '../store/session-store.js';
 import { resolveAuditActor } from '../store/sync/write-actor.js';
 import { assertTaskVersion, nextTaskVersion, taskVersion } from '../store/task-version.js';
 import {
@@ -1108,9 +1108,15 @@ export async function completeTask(
     }
   };
 
+  // An inherited CLEO_SESSION_ID may name another caller's session (T15876).
+  const envSession = process.env.CLEO_SESSION_ID
+    ? await resolveBoundSessionId(resolveOrCwd(cwd), undefined, { readOnly: true }).catch(
+        () => null,
+      )
+    : null;
   const { receipt } = await wrapWithAgentSession(
     {
-      sessionId: (await checkedEnvSessionId(resolveOrCwd(cwd))) ?? undefined,
+      sessionId: envSession ?? undefined,
       agentId: resolveAuditActor(),
       projectRoot: resolveOrCwd(cwd),
       label: `complete:${options.taskId}`,
