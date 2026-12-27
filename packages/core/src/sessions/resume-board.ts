@@ -988,13 +988,8 @@ export async function readResumeLead(
   compact = false,
   refresh = false,
 ): Promise<ResumeLeadBoard> {
-  const { board, live, saved, wait, cloud, pages, taskHolds, headChanges } = await readLeadWithWait(
-    projectRoot,
-    mbx,
-    prs,
-    compact,
-    refresh,
-  );
+  const read = await readLeadWithWait(projectRoot, mbx, prs, compact, refresh);
+  const { board, live, saved, wait, cloud, pages, taskHolds, headChanges } = read;
   // T15773: only explain references visible on this page. A diagnostic may
   // spend spare bytes, never displace a hold, job, crash receipt or cursor.
   // Reserve 144 bytes for the refresh cursor the dispatcher may still add.
@@ -1080,6 +1075,13 @@ export async function readResumeLead(
   const { HOLD_CHECK } = await import('./task-holds.js');
   // A refused board can still show the saved action, so it counts what it left out too (T15916).
   const finish = async (source: ResumeLeadBoard): Promise<ResumeLeadBoard> => {
+    const page = await finishHolds(source);
+    if (page.newCheckpoint || page.handoffState === 'current') return page;
+    // Without --prs nobody asked whether the saved PR ended. Every hold comes first.
+    const way = await read.unlessOpen();
+    return way ? fitLeadAddition(page, limit, { ...page, newCheckpoint: way }) : page;
+  };
+  const finishHolds = async (source: ResumeLeadBoard): Promise<ResumeLeadBoard> => {
     const page = quoteTaskHolds(await finishQuotes(source));
     const warning = page.handoff.success ? undefined : unshown(page);
     if (!warning) return page;
@@ -1269,12 +1271,15 @@ const CARRIED_HOLDS_BYTES = 600;
 /**
  * Once the saved PR merged or closed: what happened to it, and the command that saves a new
  * checkpoint (T15942). It carries every hold that checkpoint would otherwise retire.
+ *
+ * @param unlessOpen - Also give the command when nobody checked that PR lately, on that condition.
  */
 async function newCheckpoint(
   projectRoot: string,
   saved: ResumeLeadCheckpoint | undefined,
   roots: readonly string[],
   live?: Pick<LeadHeads, 'states'> & { nodes?: LeadHeads['nodes'] },
+  unlessOpen = false,
 ): Promise<string | undefined> {
   if (!saved || 'kind' in saved || live?.states[saved.prNumber] === 'verified-open') return;
   const { prNumber, sourceTaskIds } = saved;
@@ -1291,7 +1296,7 @@ async function newCheckpoint(
         : states.includes('CLOSED')
           ? 'closed'
           : undefined;
-  if (!end) return;
+  if (!end && !unlessOpen) return;
   const { nodes } = live ?? {};
   const linked = links.filter(
     (row) =>
@@ -1332,7 +1337,10 @@ async function newCheckpoint(
     .join('');
   const blockers =
     Buffer.byteLength(carried) > CARRIED_HOLDS_BYTES ? ' --blocker "<each hold>"' : carried;
-  return `PR #${prNumber} was ${end}.${first} Its lead saves a new checkpoint${unsure}: ${link}cleo update ${lead} ${target} --note "<next action>"${blockers}`;
+  const opening = end
+    ? `PR #${prNumber} was ${end}.${first} Its`
+    : `${first} Unless PR #${prNumber} is still open, its`.trim();
+  return `${opening} lead saves a new checkpoint${unsure}: ${link}cleo update ${lead} ${target} --note "<next action>"${blockers}`;
 }
 
 /** Optional metadata spends only the bytes left by the settled projection.
@@ -1742,6 +1750,7 @@ async function readLeadBoard(
     plain,
     pages: input.pages,
     taskHolds: input.taskHolds,
+    unlessOpen: input.unlessOpen,
     live: input.live,
     age: input.age,
     check: input.check,
@@ -2393,6 +2402,8 @@ async function leadInputs(
     a,
     continuation,
     newCheckpoint: await newCheckpoint(projectRoot, saved || undefined, rootIds, live ?? undefined),
+    unlessOpen: () =>
+      newCheckpoint(projectRoot, saved || undefined, rootIds, live ?? undefined, true),
     pages,
     questions,
     target,

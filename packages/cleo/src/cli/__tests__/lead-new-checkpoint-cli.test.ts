@@ -238,6 +238,21 @@ describe.skipIf(!existsSync(join(PKG, 'dist/cli/index.js')))(
       if (!held) expect(status).toBe('checked');
     }, 120_000);
 
+    it('a held board that asked no one about the PR gives the command on that condition', () => {
+      const board = () => cleo(...VIEWS.board);
+      expect(board()).not.toHaveProperty('newCheckpoint');
+      cleo('update', 'T1', '--note', HOLD);
+      github([432]);
+      const { newCheckpoint, handoffState } = board();
+      expect(handoffState).toBe('held');
+      const line = `cleo update T1 --checkpoint-pr 432 --note "<next action>" --blocker ${quote(HOLD)}`;
+      expect(newCheckpoint).toBe(
+        `Unless PR #431 is still open, its lead saves a new checkpoint: ${line}`,
+      );
+      github([431, 432]);
+      expect(cleo(...VIEWS.boardPrs)).not.toHaveProperty('newCheckpoint');
+    }, 60_000);
+
     it('links an open PR first, and names a saved queue that still lists the old one', () => {
       github([433]);
       const { resume, boardPrs } = VIEWS;
