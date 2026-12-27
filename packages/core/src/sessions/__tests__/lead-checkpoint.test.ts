@@ -1112,7 +1112,7 @@ echo '${JSON.stringify({ data: { repository } })}'
     expect(notLead()?.message).toContain('the-lead');
   });
 
-  it('T15942 two sessions that are both not the lead are each told once a minute', async () => {
+  it('T15942 two sessions that are both not the lead are each told once', async () => {
     seat('new-lead-harness');
     const at = Date.now();
     const told = [];

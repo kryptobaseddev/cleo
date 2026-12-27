@@ -313,6 +313,38 @@ export async function heartbeatProjectSession(
   return { activityTouched, leasesRenewed };
 }
 
+/** How often a named session in a shell without a provider id asks who leads. */
+const SHELL_CHECK_MS = 10 * 60_000;
+
+/**
+ * Whether to check a shell without a provider id for a lead whose state is not saved (T15942).
+ * An unnamed shell never leads, and a named one asks rarely, so plain updates stay light.
+ */
+async function checksShell(
+  projectRoot: string,
+  sessionId: string,
+  nowMs: number,
+): Promise<boolean> {
+  const session = await getSession(sessionId, projectRoot);
+  const named = session?.agentHandle || session?.agentIdentifier;
+  if (!named && process.env.CLEO_AGENT_ROLE !== 'lead') return false;
+  const key = 'lead_shell_check';
+  const accessor = await getTaskAccessor(projectRoot);
+  const previous = await accessor.getMetaValue<Record<string, number>>(key);
+  const recent = Object.entries(previous ?? {}).filter(([, at]) => nowMs - at < SHELL_CHECK_MS);
+  if (recent.some(([id]) => id === sessionId)) {
+    // The answer came after the last response: let this one show it.
+    const waiting =
+      await accessor.getMetaValue<Record<string, { text?: string }>>('lead_binding_warning');
+    return Object.entries(waiting ?? {}).some(
+      ([caller, { text }]) => caller.startsWith(`${sessionId}:`) && !!text,
+    );
+  }
+  const { tryCompareAndSetMetaValue } = await import('../store/sqlite-data-accessor.js');
+  const next = { ...Object.fromEntries(recent), [sessionId]: nowMs };
+  return (await tryCompareAndSetMetaValue(projectRoot, key, previous, next)) === 'written';
+}
+
 /**
  * Let an ordinary command refresh the verified lead's local facts without renewing claims.
  * Unflagged provider sessions can lead. A role flag only asks for the check.
@@ -333,7 +365,8 @@ export async function heartbeatLeadCheckpoint(
     const provider = TERMINAL_KEY_SOURCES.some(
       ({ kind, envVar }) => kind === 'provider' && process.env[envVar],
     );
-    if (!active && (!provider || readPortableProjectId(projectRoot).status !== 'valid')) return;
+    if (!active && readPortableProjectId(projectRoot).status !== 'valid') return;
+    if (!active && !provider && !(await checksShell(projectRoot, sessionId, nowMs))) return;
     const { refreshLeadCrashCheckpoint } = await import('../sessions/lead-checkpoint.js');
     const { trackBackgroundOp } = await import('../store/background-ops.js');
     // AgentMBX can answer after the response. Teardown then waits for the save (T15942).
