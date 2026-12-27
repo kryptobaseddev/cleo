@@ -24,6 +24,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
+import { pipeline } from 'node:stream/promises';
 import zlib from 'node:zlib';
 import { ExitCode } from '@cleocode/contracts';
 import { runCommand } from 'citty';
@@ -279,11 +280,52 @@ describe('T363 cleo backup inspect', () => {
     });
   });
 
-  it('T15965 rejects a manifest larger than the inspection limit', async () => {
-    const { readBundleManifest } = await import('@cleocode/core/store/portable-bundle-import.js');
-    const source = path.join(tmpDir, 'manifest.tar.gz');
-    fs.writeFileSync(source, buildTarGz(buildManifest()));
-    await expect(readBundleManifest(source, 16)).rejects.toThrow(/size limit/);
+  it.each([
+    '',
+    'plain text',
+  ])('T15965 refuses non-gzip input %j before listing entries', async (input) => {
+    const file = path.join(tmpDir, 'invalid.tar.gz');
+    fs.writeFileSync(file, input);
+    setFormatContext({ format: 'json', source: 'default', quiet: false });
+    await runInspect(file);
+    expect(process.exitCode).toBe(71);
+    expect(JSON.parse(stdoutParts.join(''))).toMatchObject({
+      error: {
+        codeName: 'E_DECOMPRESS_FAILED',
+        message: expect.stringMatching(/not a gzip bundle/i),
+      },
+    });
+  });
+
+  it.each([
+    'payload',
+    'manifest.json',
+  ])('T15965 bounds compressed reads for a large %s', async (name) => {
+    const file = path.join(tmpDir, 'compressed.tar.gz');
+    const block = Buffer.alloc(1024 * 1024);
+    const end =
+      name === 'payload' ? zlib.gunzipSync(buildTarGz(buildManifest())) : Buffer.alloc(1024);
+    await pipeline(
+      [buildTarHeader(name, 129 * block.length), ...Array(129).fill(block), end],
+      zlib.createGzip({ level: 1 }),
+      fs.createWriteStream(file),
+    );
+    expect(fs.statSync(file).size).toBeLessThan(block.length);
+    const reads = vi.spyOn(fs, 'read');
+    setFormatContext({ format: 'json', source: 'default', quiet: false });
+    await runInspect(file);
+    const result = JSON.parse(stdoutParts.join(''));
+    if (name === 'payload') {
+      expect(result).toMatchObject({ success: true, data: { manifestHashMatches: true } });
+    } else {
+      expect(process.exitCode).toBe(71);
+      expect(result.error.message).toMatch(/^Bundle manifest exceeds .*size limit/);
+      expect(result.error.fix).toContain('128 MiB');
+    }
+    // The inflater can expand each compressed read in one turn. Assert the input bound, not machine-specific RSS.
+    const sizes = reads.mock.calls.map(([, buf]) => (Buffer.isBuffer(buf) ? buf.length : 0));
+    expect(Math.max(...sizes)).toBeGreaterThan(0);
+    expect(Math.max(...sizes)).toBeLessThanOrEqual(64 * 1024);
   });
 
   describe('unencrypted bundle', () => {

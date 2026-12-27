@@ -141,7 +141,8 @@ function printInspectReport(
  * Exit codes:
  * - `0` — success (including encrypted-only report when no passphrase given)
  * - `4` — bundle file not found
- * - `71` — manifest not found inside tarball
+ * - `71` — invalid compression or oversized manifest
+ * - `74` — manifest not found inside tarball
  * - `70` — decryption failed (wrong passphrase)
  *
  * @param bundlePath - Path to the `.cleobundle.tar.gz` or
@@ -234,11 +235,24 @@ async function inspectTarball(
   displayPath: string,
   encrypted: boolean,
 ): Promise<void> {
-  const { readBundleManifest } = await import('@cleocode/core/store/portable-bundle-import.js');
+  const { hasGzipHeader, readBundleManifest } = await import(
+    '@cleocode/core/store/portable-bundle-import.js'
+  );
+  const maxMiB = 128;
   let manifestContent: string | null;
   try {
-    manifestContent = await readBundleManifest(tarPath, 128 * 1024 * 1024);
+    if (!hasGzipHeader(tarPath)) throw new Error('not a gzip bundle');
+    manifestContent = await readBundleManifest(tarPath, maxMiB * 1024 * 1024);
   } catch (err) {
+    const { PortableBundleError } = await import('@cleocode/core/store/portable-bundle.js');
+    if (err instanceof PortableBundleError) {
+      cliError(err.message, err.exitCode, {
+        name: err.code,
+        fix: `Inspect a bundle with a manifest of at most ${maxMiB} MiB. Export fewer projects or files together.`,
+      });
+      process.exitCode = err.exitCode;
+      return;
+    }
     const msg = err instanceof Error ? err.message : String(err);
     cliError(`Failed to decompress bundle: ${msg}`, 71, { name: 'E_DECOMPRESS_FAILED' });
     process.exitCode = 71;

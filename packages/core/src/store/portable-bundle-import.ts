@@ -177,6 +177,23 @@ export function applyPathMappings(original: string, maps: readonly PathMapping[]
   return best ? relocatePath(original, best.from, best.to) : original;
 }
 
+function readBundleHeader(bundlePath: string): Buffer {
+  const header = Buffer.alloc(9);
+  const fd = fs.openSync(bundlePath, 'r');
+  try {
+    fs.readSync(fd, header, 0, header.length, 0);
+    return header;
+  } finally {
+    fs.closeSync(fd);
+  }
+}
+
+/** Inspection requires a gzip stream even though the tar reader accepts plain tar. */
+export function hasGzipHeader(file: string): boolean {
+  const header = readBundleHeader(file);
+  return header[0] === 0x1f && header[1] === 0x8b;
+}
+
 /**
  * Peek at a bundle and report whether it is a portable (manifest v2) bundle.
  *
@@ -187,14 +204,7 @@ export function applyPathMappings(original: string, maps: readonly PathMapping[]
  * @returns `v2`, `v1`, or `unknown`.
  */
 export async function detectBundleFormat(bundlePath: string): Promise<'v1' | 'v2' | 'unknown'> {
-  const header = Buffer.alloc(9);
-  const fd = fs.openSync(bundlePath, 'r');
-  try {
-    fs.readSync(fd, header, 0, 9, 0);
-  } finally {
-    fs.closeSync(fd);
-  }
-  const version = encryptedBundleVersion(header);
+  const version = encryptedBundleVersion(readBundleHeader(bundlePath));
   if (version !== null) return version === STREAM_FORMAT_VERSION ? 'v2' : 'v1';
   try {
     const text = await readBundleManifest(bundlePath);
@@ -220,6 +230,8 @@ export async function readBundleManifest(
   const chunks: Buffer[] = [];
   await tarList({
     file,
+    // The inflater can expand a whole compressed read before the entry filter runs.
+    maxReadSize: 64 * 1024,
     filter: (name) => name === 'manifest.json' || name === './manifest.json',
     onReadEntry: (entry) => {
       if (entry.type !== 'File' && entry.type !== 'OldFile') return;
@@ -232,8 +244,13 @@ export async function readBundleManifest(
       entry.on('data', (chunk: Buffer) => chunks.push(Buffer.from(chunk)));
     },
   });
-  // @sync-invariant none:input-shape Manifest size is checked during read-only inspection before any store writes.
-  if (tooLarge) throw new Error('Bundle manifest exceeds the inspection size limit');
+  if (tooLarge) {
+    // @sync-invariant none:input-shape Reject the oversized manifest before any store writes.
+    throw new PortableBundleError(
+      'E_BUNDLE_FORMAT',
+      `Bundle manifest exceeds the inspection size limit of ${maxBytes} bytes.`,
+    );
+  }
   return found ? Buffer.concat(chunks).toString('utf8') : null;
 }
 
