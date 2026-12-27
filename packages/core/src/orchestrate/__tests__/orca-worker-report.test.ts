@@ -1164,6 +1164,13 @@ describe('Orca canonical worker report ingress', () => {
     const first = await ingest();
     expect(first.reportDelivery?.state).toBe('pending');
     expect(first.reportDelivery?.lastError).toContain(failure);
+    if (fixtureMail.loseAck) {
+      // The send committed even though no attempt returned a receipt.
+      expect([...fixtureMail.bodies.values()]).toEqual([REPORT]);
+      const [stored] = await listWorkerRecords(env.tempDir);
+      expect(stored?.reportDelivery?.lastError).toMatch(/^UNDELIVERED: .*unconfirmed/);
+      expect(stored?.reportDelivery?.lastError).not.toContain('did not receive');
+    }
     orcaFixture.show = fixtureReleasedShow();
     await observeOrcaWorker(record.recordId, env.tempDir, new OrcaExecutionBackend(fixtureRunner));
     rmSync(join(launch.worktreePath, 'worker-report.txt'));
@@ -1231,7 +1238,9 @@ describe('Orca canonical worker report ingress', () => {
       const sleep = vi.fn(async () => {});
       const kept = await relayOrcaWorkerReport(record.recordId, env.tempDir, client, { sleep });
       expect(kept.reportDelivery?.state).toBe('pending');
-      expect(kept.reportDelivery?.lastError).toMatch(/^UNDELIVERED: .*T001 after 3 attempts/);
+      expect(kept.reportDelivery?.lastError).toMatch(
+        /^UNDELIVERED: .*unconfirmed.*T001 after 3 attempts/,
+      );
       expect(kept.reportDelivery?.lastError).toContain('relay-report ' + record.recordId);
       expect(sendKeys(runner)).toHaveLength(3);
       expect(fixtureMail.bodies.size).toBe(0);
@@ -1250,7 +1259,9 @@ describe('Orca canonical worker report ingress', () => {
         sleep: async () => {},
       });
       expect(kept.reportDelivery?.state).toBe('pending');
-      expect(kept.reportDelivery?.lastError).toMatch(/^UNDELIVERED: .*T001 after 1 attempt \(/);
+      expect(kept.reportDelivery?.lastError).toMatch(
+        /^UNDELIVERED: .*unconfirmed.*T001 after 1 attempt \(/,
+      );
       expect(sendKeys(runner)).toHaveLength(1);
       const stored = (await listWorkerRecords(env.tempDir))[0]?.reportDelivery;
       expect(stored?.lastError).toMatch(/^UNDELIVERED: /);

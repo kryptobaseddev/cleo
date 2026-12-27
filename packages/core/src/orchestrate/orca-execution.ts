@@ -594,15 +594,15 @@ export async function relayOrcaWorkerReport(
     lastError = String(error);
   }
   if (!messageId && lastError !== null && (attempts > 1 || isMbxTimeoutWarning(lastError))) {
-    // The report is kept (state pending, same key) and flagged, never lost.
+    // Keep the diagnostic code. A timeout can follow a committed send.
     lastError =
-      'UNDELIVERED: the lead did not receive the worker report for ' +
+      'UNDELIVERED: mailbox delivery unconfirmed for worker report ' +
       record.taskId +
       ' after ' +
       Math.max(attempts, 1) +
       (attempts > 1 ? ' attempts (' : ' attempt (') +
       lastError +
-      '). It is stored; retry with: cleo orchestrate worker relay-report ' +
+      '). Retry the stored report with the same key using cleo orchestrate worker relay-report ' +
       record.recordId;
   }
   return recordWorkerReportDelivery(
