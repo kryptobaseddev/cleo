@@ -2678,9 +2678,15 @@ export function scoreUnsaved({ task, pr: link, worker, job }, view, reads) {
   };
 }
 
-/** A hold is kept where an answer prints it, or counts it beside a read that prints it. */
+/**
+ * A hold is kept where an answer prints it, or counts it beside a read that prints it. The command
+ * for a new checkpoint repeats holds as its blockers (T15942): that alone shows none.
+ */
 export function keepsHold(view, reads, text) {
-  return [view, ...reads].some((value) => texts([value]).some((entry) => entry.includes(text)));
+  const shown = JSON.stringify([view, ...reads], (name, value) =>
+    name === 'newCheckpoint' ? undefined : value,
+  );
+  return JSON.parse(shown).some((value) => texts([value]).some((entry) => entry.includes(text)));
 }
 
 /** An answer without one passage: a hold that only a worker quotes is not shown as a hold. */
@@ -2715,7 +2721,7 @@ export function countedHolds(value, name = '') {
   // does the line about tasks that are closed or no longer under a root (T15688).
   if (typeof value === 'string') {
     const [, count, near, far] =
-      /^([1-9]\d*) (?:STOP or HOLD did not fit\. Run (?:.*, then )?(cleo .+?) before acting\b|(?:STOP or HOLD outside the lead's roots\. All|outside): (cleo .+)$)/.exec(
+      /^([1-9]\d*) (?:STOP or HOLD did not fit\. Run (?:.*, then )?(cleo .+?) before acting\b|(?:STOP or HOLD outside the lead's roots(?:, notes of \d+ task\(s\) unreadable)?\. All|outside(?:, \d+ unreadable)?): (cleo .+)$)/.exec(
         value,
       ) ?? [];
     const read = near ?? far;

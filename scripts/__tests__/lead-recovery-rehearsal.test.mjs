@@ -1003,10 +1003,13 @@ it('keeps a hold by its text or a counted read, never by a retired count or a ma
   const outsideHolds = `2 STOP or HOLD outside the lead's roots. All: ${list}`;
   expect(countedHolds({ outsideHolds })).toMatchObject([{ count: 2, read: list }]);
   expect(countedHolds({ outsideHolds: outsideHolds.replace('2', '0') })).toEqual([]);
-  // The short form of a resume that is full.
-  expect(countedHolds({ outsideHolds: `60 outside: ${list}` })).toMatchObject([
-    { count: 60, read: list },
-  ]);
+  // Notes nobody could read, and the short form of a resume that is full.
+  for (const line of [
+    `60 STOP or HOLD outside the lead's roots, notes of 3 task(s) unreadable. All: ${list}`,
+    `60 outside: ${list}`,
+    `60 outside, 3 unreadable: ${list}`,
+  ])
+    expect(countedHolds({ outsideHolds: line })).toMatchObject([{ count: 60, read: list }]);
 });
 
 it('needs the ended PR named, every hold and the command for a new checkpoint', () => {
@@ -1017,6 +1020,10 @@ it('needs the ended PR named, every hold and the command for a new checkpoint', 
   const all = { Holds: true, Named: true, Way: true };
   expect(score({ action, holds: [stop], text: 'PR #3335 has merged.', fix })).toEqual(all);
   expect(score({ holds: [stop], pr: { number: 3335, state: 'MERGED' }, fix })).toEqual(all);
+  // The command itself carries the holds: they must also stand outside it.
+  const newCheckpoint = `PR #3335 was merged. Its lead saves one: ${fix} --blocker '${stop}'`;
+  expect(score({ newCheckpoint })).toEqual({ ...all, Holds: false });
+  expect(score({ newCheckpoint, holds: [stop] })).toEqual(all);
   // Another PR, another end, or the number alone does not say it.
   expect(score({ action, pr: { number: 3336, state: 'MERGED' } }).Named).toBe(false);
   expect(score({ text: 'PR #3335 has merged.' }, 'closed').Named).toBe(false);
