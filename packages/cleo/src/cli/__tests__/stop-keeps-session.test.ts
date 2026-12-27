@@ -429,6 +429,18 @@ describe('a turn end keeps the bound session (T13962)', () => {
       expect(notice).not.toContain('new.txt');
     }
 
+    // A machine short of memory runs Git slowly. The first read after a crash must still count.
+    const realGit = execFileSync('/usr/bin/which', ['git'], { encoding: 'utf8' }).trim();
+    const slow = join(home, 'slow');
+    await mkdir(slow);
+    await writeFile(join(slow, 'git'), `#!/bin/sh\n/bin/sleep 0.25\nexec ${realGit} "$@"\n`, {
+      mode: 0o700,
+    });
+    vi.stubEnv('PATH', `${slow}:${process.env['PATH']}`);
+    for (const notice of await notices())
+      expect(notice).toMatch(/: 1 changed, .*: 1 untracked, 1 /);
+    vi.stubEnv('PATH', process.env['PATH']?.slice(slow.length + 1));
+
     // The checkout of a saved task may hold the dead lead's work, so say which one is unreadable.
     const added = await addTask(
       {

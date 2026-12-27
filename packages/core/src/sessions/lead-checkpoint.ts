@@ -430,7 +430,7 @@ export async function readLeadCheckpointItems(projectRoot: string, section: 'tas
 
 /** Most checkouts one lead read inspects, and the longest it waits for them. */
 const UNSAVED_CHECKOUTS = 8;
-const UNSAVED_WAIT_MS = 1000;
+const UNSAVED_WAIT_MS = 3000;
 /** Checkouts the warning names. The command in it lists every one. */
 const UNSAVED_NAMED = 5;
 
