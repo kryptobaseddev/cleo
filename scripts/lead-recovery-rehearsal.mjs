@@ -2384,7 +2384,9 @@ async function leftLane(root, mode) {
     writeFileSync(join(tree, 'unpushed.txt'), 'new\n');
     git(tree, 'add', '-A');
     git(tree, 'commit', '--quiet', '-m', 'Unpushed');
-    const left = ['base.txt', 'untracked.txt', git(tree, 'rev-parse', 'HEAD')];
+    const commit = git(tree, 'rev-parse', 'HEAD');
+    const left = ['base.txt', 'untracked.txt', commit];
+    const expected = { main: project, tree, changed: left[0], untracked: left[1], commit };
     const people = [key.writer, worker.session, 'fixture-lead', 'fixture-worker'];
     await Promise.all([lead, worker.env].map((env) => crash(env[HOST].host)));
     const reader = agent('after');
@@ -2399,15 +2401,16 @@ async function leftLane(root, mode) {
     const look = async (step, score) => {
       for (const [view, args] of Object.entries(views)) {
         const { data, warnings, ms } = await invoke(reader, args);
-        for (const [name, found] of Object.entries(await score([data, warnings], ms))) {
+        for (const [name, found] of Object.entries(await score([data, warnings], ms, view))) {
           checks[name + view] = (checks[name + view] ?? true) && found;
           if (!found) misses.push([name, view, step].join(' '));
         }
       }
     };
     let first;
+    let second;
     for (const step of ['first read', 'second read']) {
-      await look(step, async (data, ms) => {
+      await look(step, async (data, ms, view) => {
         const { counted, authorUnknown, named } = scoreLeftFiles(data, people);
         // The very first resume may say that it ran out of time. Then its own command has to deliver.
         const opening = !first;
@@ -2415,9 +2418,12 @@ async function leftLane(root, mode) {
         const inventory = named && (await follow(reader, command));
         const text = JSON.stringify(inventory ?? null);
         const filesNamed = left.every((name) => text.includes(name));
-        if (!opening)
+        if (!opening) {
+          if (step === 'second read' && view === 'Resume')
+            second = { warning: unsavedWarning(data).warning, ms };
           return { filesCounted: counted, mainAuthorUnknown: authorUnknown, filesNamed };
-        first = { data, inventory, ms, ...scoreFirstResume(data, inventory, left, people) };
+        }
+        first = { data, inventory, ms, ...scoreFirstResume(data, inventory, expected, people) };
         return { first: first.how !== 'neither', filesNamed };
       });
       // Only the full board closes a dead session, within two seconds. Read by a named agent,
@@ -2442,37 +2448,43 @@ async function leftLane(root, mode) {
     git(tree, 'push', '--quiet');
     await look('after the push', (data) => ({ filesGone: !scoreLeftFiles(data, people).some }));
     const { data, inventory, ...answered } = first;
-    const row = { mode, checks, misses, first: answered };
+    const row = { mode, checks, misses, resumes: { first: answered, second } };
     if (saved) return [row];
     const turned = (name, before, after) => {
       const found = ([view, listing]) => ({
         ...checks,
-        firstResume: scoreFirstResume(view, listing, left, people).how !== 'neither',
+        firstResume: scoreFirstResume(view, listing, expected, people).how !== 'neither',
       });
       return controlRow(name, found(before), found(after));
     };
-    // The answer without its warning, then one whose command lists nothing.
     const [body, warnings] = data;
     const silent = [body, warnings?.filter(({ code }) => code !== 'W_UNSAVED_WORK')];
-    const late = [
+    const says = (message) => [
       {},
-      [
-        {
-          code: 'W_UNSAVED_WORK',
-          message:
-            'No unsaved work found so far. 2 of 2 checkouts were not fully checked. Run cleo doctor worktrees.',
-        },
-      ],
+      [{ code: 'W_UNSAVED_WORK', message: message + ' Run cleo doctor worktrees.' }],
     ];
+    const partly = `Work in 1 of 2 checkouts exists only on this machine. ${project}: 1 changed, 1 untracked, author unknown. 1 of 2 checkouts were not fully checked.`;
+    const full = `Work in 2 of 2 checkouts exists only on this machine. ${project}: 1 changed, 1 untracked, author unknown; ${tree}: 1 unpushed commits.`;
+    const blamed = (text) => says(text.replace('author unknown', 'author ' + key.writer));
+    const paths = { [project]: tree, [tree]: project };
+    const worktrees = inventory?.worktrees ?? [];
+    const swapped = worktrees.map((entry) => ({ ...entry, path: paths[entry.path] }));
     return [
       row,
       turned('silent-unsaved-work', [data, inventory], [silent, inventory]),
-      turned('undelivered-unsaved-work', [late, inventory], [late, { worktrees: [] }]),
+      turned('undelivered-unsaved-work', [says(partly), inventory], [says(partly), {}]),
+      turned('blamed-partial-work', [says(partly), inventory], [blamed(partly), inventory]),
+      turned('blamed-unsaved-work', [says(full), inventory], [blamed(full), inventory]),
+      turned(
+        'swapped-unsaved-work',
+        [says(partly), inventory],
+        [says(partly), { worktrees: swapped }],
+      ),
     ];
   });
 }
 
-/** The kind of warning about unsaved work in an answer, without its text, and the command it names. */
+/** The warning about unsaved work in an answer, its kind and the command it names. */
 export function unsavedWarning(view) {
   const message = records(view).find((row) => row.code === 'W_UNSAVED_WORK')?.message ?? '';
   const kinds = [
@@ -2481,6 +2493,7 @@ export function unsavedWarning(view) {
     ['', message ? 'complete' : 'none'],
   ];
   return {
+    message,
     warning: kinds.find(([text]) => message.includes(text))[1],
     command: /\bRun (cleo [a-z -]+)\.$/.exec(message)?.[1],
   };
@@ -2488,20 +2501,28 @@ export function unsavedWarning(view) {
 
 /**
  * How the first resume after a crash told about the work left behind: it counted it, or it said
- * that it could not finish and the command it named, which the lane ran, lists every file and
- * commit. That listing has no author, so it must name nobody. Anything else is `neither`.
+ * that it could not finish and the command it named, which the lane ran, lists each file and
+ * commit under its own checkout. That listing has no author. Naming one, there or in the
+ * warning, is `neither`, like anything else.
  */
-export function scoreFirstResume(view, listing, [changed, untracked, commit], people) {
+export function scoreFirstResume(view, listing, left, people) {
   const { counted, authorUnknown } = scoreLeftFiles(view, people);
-  const { warning, command } = unsavedWarning(view);
+  const { warning, command, message } = unsavedWarning(view);
   const rows = listing?.worktrees ?? [];
+  const at = (path) => rows.find((row) => row.path === path);
+  const main = at(left.main);
   const delivered =
-    rows.some((row) => row.dirtyTracked?.includes(changed) && row.untracked?.includes(untracked)) &&
-    rows.some((row) => row.localOnlyCommits?.includes(commit)) &&
-    !people.some((name) => JSON.stringify(rows).includes(name));
+    !!main?.dirtyTracked?.includes(left.changed) &&
+    !!main.untracked?.includes(left.untracked) &&
+    !!at(left.tree)?.localOnlyCommits?.includes(left.commit);
+  const said = message + JSON.stringify(rows);
+  const blamed =
+    people.some((name) => said.includes(name)) || /\bauthor\b(?!\W+(author )?unknown)/.test(said);
   const incomplete = ['check failed', 'not fully checked'].includes(warning) && !!command;
-  const said = incomplete && delivered ? 'said incomplete, command delivered' : 'neither';
-  return { how: counted && authorUnknown ? 'counted' : said, warning };
+  let how = 'neither';
+  if (!blamed && counted && authorUnknown) how = 'counted';
+  else if (!blamed && incomplete && delivered) how = 'said incomplete, command delivered';
+  return { how, warning };
 }
 
 /**
@@ -3323,11 +3344,18 @@ const controls = {
   'unmentioned-job': { check: 'registeredJob', lane: denseLane },
   'similar-blocker': { check: 'resumeHolds', lane: denseLane },
   'hold-only-in-note': { check: 'resumeHolds', lane: denseLane },
-  'silent-unsaved-work': { check: 'firstResume', lane: (root) => leftLane(root, 'left-unsaved') },
-  'undelivered-unsaved-work': {
-    check: 'firstResume',
-    lane: (root) => leftLane(root, 'left-unsaved'),
-  },
+  ...Object.fromEntries(
+    [
+      'silent-unsaved',
+      'undelivered-unsaved',
+      'blamed-partial',
+      'blamed-unsaved',
+      'swapped-unsaved',
+    ].map((name) => [
+      name + '-work',
+      { check: 'firstResume', lane: (root) => leftLane(root, 'left-unsaved') },
+    ]),
+  ),
 };
 
 /**
@@ -3731,13 +3759,14 @@ export function describeResults(results) {
       row.closing > 1 ? `. Closing the crashed sessions took ${row.closing} boards` : '';
     const churn = row.churn ? `. ${row.churn.reads} later board reads` : '';
     const waited = row.deferred ? `. Spawn deferred ${row.deferred} times, then retried` : '';
-    const first = row.first
-      ? `. First resume: ${row.first.how}, warning ${row.first.warning}, ${row.first.ms} ms`
+    const { first, second } = row.resumes ?? {};
+    const resumes = first
+      ? `. First resume: ${first.how}, warning ${first.warning}, ${first.ms} ms; second: warning ${second?.warning}, ${second?.ms} ms`
       : '';
     const known = gaps.length ? `. Known gap, does not fail the gate: ${gaps.join(', ')}` : '';
     return missing.length
-      ? `RED   ${row.mode}: ${missing.join(', ')}${first}${known}${churn}${waited}${boards}${cost}`
-      : `GREEN ${row.mode}: ${Object.keys(row.checks).length} checks${first}${known}${churn}${waited}${boards}${cost}`;
+      ? `RED   ${row.mode}: ${missing.join(', ')}${resumes}${known}${churn}${waited}${boards}${cost}`
+      : `GREEN ${row.mode}: ${Object.keys(row.checks).length} checks${resumes}${known}${churn}${waited}${boards}${cost}`;
   });
 }
 

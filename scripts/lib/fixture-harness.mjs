@@ -9,23 +9,15 @@ import { spawn } from 'node:child_process';
 
 const running = new Set();
 
-/** Kill a command with what it started: the CLI is a child of its launcher. */
-function killAll(child) {
-  try {
-    process.kill(-child.pid, 'SIGKILL');
-  } catch {}
-}
-
 // The rehearsal went away: take the active command along, then exit.
 process.on('disconnect', () => {
-  for (const child of running) killAll(child);
+  for (const child of running) child.kill('SIGKILL');
   process.exit();
 });
 
 process.on('message', ({ id, file, args, env, input, fault }) => {
   const child = spawn(file, args, {
     env,
-    detached: true,
     // The injected fault reports through its own pipe before it kills the command.
     stdio: fault ? ['ignore', 'ignore', 'ignore', 'pipe'] : ['pipe', 'pipe', 'ignore'],
   });
@@ -33,7 +25,7 @@ process.on('message', ({ id, file, args, env, input, fault }) => {
   let stdout = '';
   child.stdio[fault ? 3 : 1].setEncoding('utf8').on('data', (chunk) => {
     stdout += chunk;
-    if (stdout.length > 8 * 1024 * 1024) killAll(child);
+    if (stdout.length > 8 * 1024 * 1024) child.kill('SIGKILL');
   });
   child.stdin?.on('error', () => {}).end(input);
   child.on('close', (status, signal) => {

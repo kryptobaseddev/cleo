@@ -284,10 +284,9 @@ async function sessionBoardOp(
         };
       }
       const { warnUnsavedWork } = await import('@cleocode/core/sessions/lead-checkpoint.js');
-      const [data] = await Promise.all([
-        readLeadCheckpointRecovery(getProjectRoot(), cursor === 'previous'),
-        warnUnsavedWork(getProjectRoot()),
-      ]);
+      const data = await readLeadCheckpointRecovery(getProjectRoot(), cursor === 'previous');
+      // Not beside the read: a large store blocks this process and uses up Git's time (T16024).
+      await warnUnsavedWork(getProjectRoot());
       return { success: true as const, data };
     }
     if (
@@ -331,7 +330,6 @@ async function sessionBoardOp(
     const { readResumeLead } = await import('@cleocode/core/sessions/resume-board.js');
     const root = getProjectRoot();
     const { warnUnsavedWork } = await import('@cleocode/core/sessions/lead-checkpoint.js');
-    const unsaved = warnUnsavedWork(root);
     const board = await readResumeLead(
       root,
       mbx !== false,
@@ -339,7 +337,8 @@ async function sessionBoardOp(
       params.compact === true,
       !!refresh,
     );
-    await unsaved;
+    // After the read, as above.
+    await warnUnsavedWork(root);
     // Bind the old digest to its scope independently of mutable evidence.
     // This is a consistency check, never a credential or a transfer.
     const bind = (digest: string) => {

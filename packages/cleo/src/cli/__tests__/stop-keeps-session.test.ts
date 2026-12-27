@@ -456,6 +456,38 @@ describe('a turn end keeps the bound session (T13962)', () => {
       expect(notice).not.toContain('new.txt');
     }
 
+    // A large store blocks this process for longer than Git may take (T16024).
+    const board = await import('@cleocode/core/sessions/resume-board.js');
+    const { liveGitProcessCount } = await import('@cleocode/core/git/bounded-git.js');
+    const busy = async () => {
+      for (let i = 0; i < 100 && !liveGitProcessCount(); i++)
+        await new Promise((resolve) => setTimeout(resolve, 10));
+      // Outside a timer callback, as after a file read: expired timers then run before Git's output.
+      await new Promise((resolve) => setImmediate(resolve));
+      Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 2500);
+    };
+    const { readResumeLead, readLeadCheckpointRecovery, computeLeadContinuity } = board;
+    const beside = [
+      vi.spyOn(board, 'readResumeLead').mockImplementation(async (...args) => {
+        await busy();
+        return readResumeLead(...args);
+      }),
+      vi.spyOn(board, 'readLeadCheckpointRecovery').mockImplementation(async (...args) => {
+        await busy();
+        return readLeadCheckpointRecovery(...args);
+      }),
+      vi.spyOn(board, 'computeLeadContinuity').mockImplementation(async (...args) => {
+        await busy();
+        return computeLeadContinuity(...args);
+      }),
+    ];
+    for (const notice of await notices())
+      expect(notice).toMatch(/: 1 changed, .*: 1 untracked, 1 /);
+    for (const spy of beside) {
+      expect(spy).toHaveBeenCalled();
+      spy.mockRestore();
+    }
+
     // A machine short of memory runs Git slowly. The first read after a crash must still count.
     const realGit = execFileSync('/usr/bin/which', ['git'], { encoding: 'utf8' }).trim();
     const slow = join(home, 'slow');
@@ -498,7 +530,7 @@ describe('a turn end keeps the bound session (T13962)', () => {
     await rm(join(tree, 'new.txt'));
     git(tree, 'push', '-q', 'origin', 'task/T15');
     expect(await notices()).toEqual([undefined, undefined, undefined]);
-  }, 60_000);
+  }, 90_000);
 
   it.each([
     false,

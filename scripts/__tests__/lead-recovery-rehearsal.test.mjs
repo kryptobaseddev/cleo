@@ -381,6 +381,11 @@ function completeGate() {
     'read-without-stop': 'resumeOneRoot',
     'silent-lost-stop': 'endedResume',
     'quote-only-stop': 'stopResume',
+    'silent-unsaved-work': 'firstResume',
+    'undelivered-unsaved-work': 'firstResume',
+    'blamed-partial-work': 'firstResume',
+    'blamed-unsaved-work': 'firstResume',
+    'swapped-unsaved-work': 'firstResume',
   }))
     rows.push({ mode: 'control:' + name, check, checks: { [check]: false }, red: true });
   return rows;
@@ -493,10 +498,16 @@ it('names each miss, an unnoticed control and a scenario that could not finish',
     'RED   dense: update 6 E_VALIDATION',
     'RED   taken-free: session resume 24 E_SESSION_UNBOUND, wrongActorTold',
   ]);
-  const first = { how: 'counted', warning: 'complete', ms: 9 };
-  expect(describeResults([{ mode: 'left-saved', checks: { firstResume: true }, first }])).toEqual([
-    'GREEN left-saved: 1 checks. First resume: counted, warning complete, 9 ms',
-  ]);
+  const resumes = {
+    first: { how: 'counted', warning: 'complete', ms: 9 },
+    second: { warning: 'complete', ms: 5 },
+  };
+  expect(describeResults([{ mode: 'left-saved', checks: { firstResume: true }, resumes }])).toEqual(
+    [
+      'GREEN left-saved: 1 checks. First resume: counted, warning complete, 9 ms; ' +
+        'second: warning complete, 5 ms',
+    ],
+  );
   const cost = {
     ...{ totalTokens: 90, totalMs: 7, firstTokens: 20, fullViewTokens: 200 },
     ...{ anchorsRead: 'resume section', anchorsTokens: 60, resumeTokens: 30, resumeMs: 2 },
@@ -1134,27 +1145,21 @@ it('finds the files and the task a dead lead left behind', () => {
   expect(scoreLeftFiles({ files: { ...files, command: undefined } }, people).counted).toBe(false);
 
   // The first resume may run out of time. Then the command it names has to list everything.
-  const left = ['base.txt', 'untracked.txt', 'f'.repeat(40)];
-  const listing = {
-    worktrees: [
-      {
-        path: '/p',
-        dirtyTracked: ['base.txt'],
-        untracked: ['untracked.txt'],
-        localOnlyCommits: [],
-      },
-      { path: '/t', dirtyTracked: [], untracked: [], localOnlyCommits: [left[2]] },
-    ],
+  const commit = 'f'.repeat(40);
+  const left = {
+    ...{ main: '/p', tree: '/t', commit },
+    ...{ changed: 'base.txt', untracked: 'untracked.txt' },
   };
+  const main = { path: '/p', dirtyTracked: ['base.txt'], untracked: ['untracked.txt'] };
+  const tree = { path: '/t', dirtyTracked: [], untracked: [], localOnlyCommits: [commit] };
   const warned = (message) => [{}, [{ code: 'W_UNSAVED_WORK', message }]];
-  const first = (view, listed = listing) => scoreFirstResume(view, listed, left, people);
+  const first = (view, worktrees = [main, tree]) =>
+    scoreFirstResume(view, { worktrees }, left, people);
   const partly = 'No unsaved work found so far. 2 of 2 checkouts were not fully checked.';
+  const late = warned(`${partly} Run ${command}.`);
   const said = 'said incomplete, command delivered';
   expect(first(warned(line + '.'))).toEqual({ how: 'counted', warning: 'complete' });
-  expect(first(warned(`${partly} Run ${command}.`))).toEqual({
-    how: said,
-    warning: 'not fully checked',
-  });
+  expect(first(late)).toEqual({ how: said, warning: 'not fully checked' });
   expect(first(warned(`Unsaved work could not be checked. Run ${command}.`))).toEqual({
     how: said,
     warning: 'check failed',
@@ -1162,9 +1167,23 @@ it('finds the files and the task a dead lead left behind', () => {
   expect(first([{}, []])).toEqual({ how: 'neither', warning: 'none' });
   expect(first(warned(partly)).how).toBe('neither');
   expect(first(warned(`No unsaved work. Run ${command}.`)).how).toBe('neither');
-  const [main, tree] = listing.worktrees;
-  for (const worktrees of [[], [main], [tree], [{ ...main, by: 'ses_1' }, tree]])
-    expect(first(warned(`${partly} Run ${command}.`), { worktrees }).how).toBe('neither');
+  const swapped = [
+    { ...main, path: '/t' },
+    { ...tree, path: '/p' },
+  ];
+  for (const listed of [[], [main], [tree], swapped])
+    expect(first(late, listed).how).toBe('neither');
+  // Naming an author is wrong in the warning and in the listing, complete or not.
+  const blamed = [{ ...main, author: 'someone' }, tree];
+  for (const view of [warned(line + '.'), late])
+    for (const listed of [blamed, [{ ...main, by: 'ses_1' }, tree]])
+      expect(first(view, listed).how).toBe('neither');
+  for (const name of ['ses_1', 'someone']) {
+    expect(first(warned(line.replace('unknown', name) + '.')).how).toBe('neither');
+    expect(first(warned(`/p: 1 changed, author ${name}. ${partly} Run ${command}.`)).how).toBe(
+      'neither',
+    );
+  }
 
   const mark = 'held by the dead lead at 2026-12-27T08:00:00.000Z';
   const row = { id: 'T9', sessionId: 'ses_1', state: mark };
