@@ -55,6 +55,7 @@ import { truncateString } from '../render/helpers.js';
 import { atomicWrite, safeReadFile } from '../store/atomic.js';
 import type { DataAccessor } from '../store/data-accessor.js';
 import { getTaskAccessor } from '../store/data-accessor.js';
+import { failOnLeaseRefusal } from '../store/writer-lease.js';
 import {
   getReadinessDependencyBlockers,
   loadReadinessDependencyLookup,
@@ -479,11 +480,21 @@ async function recoveryInventory(root: string, accessor: DataAccessor, window?: 
  * Compute the complete session briefing.
  * Normalized Core signature: (projectRoot, params) → Result.
  * Aggregates data from all 6+ sources.
+ * @throws {LeaseUnavailableError} When a store lease holder kept a section from
+ *   being read: a briefing without its decisions or owner questions is no briefing (T15932).
  * @task T1450
  */
 export async function computeBriefing(
   projectRoot: string,
   params: SessionBriefingShowParams = {},
+): Promise<SessionBriefing> {
+  return failOnLeaseRefusal(() => composeBriefing(projectRoot, params));
+}
+
+/** Build every briefing section; each reports its own failure as a warning. */
+async function composeBriefing(
+  projectRoot: string,
+  params: SessionBriefingShowParams,
 ): Promise<SessionBriefing> {
   // T15476: these two only wait on subprocesses, so they overlap the store reads
   // below. Each is awaited, and its failure handled, where its section is built.
