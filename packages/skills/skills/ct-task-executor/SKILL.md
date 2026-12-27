@@ -393,7 +393,8 @@ cleo claim T1234 --force-claim # live lease and live holder require an owner dec
 
 Leads and orchestrators take over an expired lease or a live lease whose holder
 session is ended or provably dead without asking the owner. The command checks
-this: a killed holder is accepted after 5 minutes without a beat or renewal. A
+this: a killed holder is accepted 5 minutes after its last beat and 6 after its last
+lease renewal. A command it left running does not extend that. A
 refusal says why, until when the lease runs and what to run next. Workers should
 never force a live claim to get unblocked: pick another task (`cleo next`) or
 report the conflict to your orchestrator.

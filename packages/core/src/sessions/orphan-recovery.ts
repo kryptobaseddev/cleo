@@ -590,12 +590,14 @@ export async function judgeClaimHolder(
     { onlySessionId: sessionId, explicit: true, now },
     null,
   );
-  // A queued `cleo run` renews the lease without a session beat, so a renewal is a sign of
-  // life too. A lease granted for longer than usual does not show when it was renewed.
+  // A queued `cleo run` renews the lease every CLAIM_KEEPALIVE_MS without a session beat, so a
+  // renewal counts until the next one is a minute late. A run that executes renews nothing.
+  // A lease granted for longer than usual does not show when it was renewed.
+  const { CLAIM_KEEPALIVE_MS } = await import('../resources/claim-keepalive.js');
   const renewedAt = Date.parse(claim.leaseExpiresAt) - taskClaimLeaseMs();
   const until = Math.max(
     found.waiting[0]?.until ?? 0,
-    renewedAt <= now ? renewedAt + ORPHAN_HARNESS_GRACE_MS : 0,
+    renewedAt <= now ? renewedAt + CLAIM_KEEPALIVE_MS + 60_000 : 0,
   );
   const gone = found.candidates[0];
   if (found.waiting.length > 0 || (gone && until > now)) {

@@ -474,12 +474,12 @@ describe('leased task claims (T12502)', () => {
       });
     });
 
-    it('waits 5 minutes after the last beat or renewal of a killed holder', async () => {
+    it('waits 5 minutes after the last beat and 6 after the last renewal of a killed holder', async () => {
       await kill(await holder(1));
       const early = await takeOver();
       const from = /From (\S+), run cleo claim T001 --take-over/.exec(early.error?.fix ?? '')?.[1];
-      expect(Date.parse(from ?? '') - Date.now()).toBeGreaterThan(3 * MINUTE);
-      expect(Date.parse(from ?? '') - Date.now()).toBeLessThanOrEqual(4 * MINUTE);
+      expect(Date.parse(from ?? '') - Date.now()).toBeGreaterThan(4 * MINUTE);
+      expect(Date.parse(from ?? '') - Date.now()).toBeLessThanOrEqual(5 * MINUTE);
 
       // A run queued by the dead harness still renews the lease, without a session beat.
       const at = new Date(Date.now() - 10 * MINUTE).toISOString();
@@ -491,6 +491,17 @@ describe('leased task claims (T12502)', () => {
       expect(await renewClaimsForSession(env.accessor, SES_A)).toBe(2);
       expect((await takeOver()).error?.fix).toContain('may still be running');
       expect(await takeOvers()).toEqual([]);
+
+      // The next renewal is due after CLAIM_KEEPALIVE_MS; one that is a little late still counts.
+      const renewedAt = Date.now();
+      vi.useFakeTimers({ toFake: ['Date'], now: renewedAt + CLAIM_KEEPALIVE_MS + 30_000 });
+      try {
+        expect((await takeOver()).error?.fix).toContain('may still be running');
+        vi.setSystemTime(renewedAt + CLAIM_KEEPALIVE_MS + 61_000);
+        expect((await takeOver()).data?.claim.sessionId).toBe(SES_B);
+      } finally {
+        vi.useRealTimers();
+      }
     });
 
     it.each(['running', 'stopped'])('refuses a %s holder', async (state) => {
