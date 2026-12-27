@@ -508,37 +508,43 @@ export async function setSessionInjectionVersion(
  * @param sessionId - The session that is being handed off.
  * @param handoffJson - Serialised HandoffData or DebriefData JSON string.
  * @param cwd - Optional working directory (resolves tasks.db location).
+ * @param mode - Use locked only inside the orphan close transaction.
  * @task T1609
  */
 export async function insertHandoffEntry(
   sessionId: string,
   handoffJson: string,
   cwd?: string,
+  mode: 'standalone' | 'locked' = 'standalone',
 ): Promise<void> {
   const scope = captureProjectScope(cwd ?? getProjectRoot(), worktreeScope.getStore());
   return inSessionTurn(scope, async () => {
     const db = await getDb(scope.worktreeRoot);
     // The DDL has no UNIQUE on session_id (T13777): this check is the guard. It takes the
     // write lock first, so a second process sees the first one's row, not a busy error (T15912).
-    db.transaction(
-      (tx) => {
-        const existing = tx
-          .select({ id: schema.sessionHandoffEntries.id })
-          .from(schema.sessionHandoffEntries)
-          .where(eq(schema.sessionHandoffEntries.sessionId, sessionId))
-          .get();
-        if (existing) {
-          // @sync-invariant session.handoff.append-only a second handoff for a session is refused before any write
-          throw new CleoError(
-            ExitCode.ALREADY_EXISTS,
-            `Handoff already persisted for session '${sessionId}'. ` +
-              'session_handoff_entries is write-once (T1609).',
-          );
-        }
-        tx.insert(schema.sessionHandoffEntries).values({ sessionId, handoffJson }).run();
-      },
-      { behavior: 'immediate' },
-    );
+    const insert = (tx: Pick<typeof db, 'select' | 'insert'>) => {
+      const existing = tx
+        .select({ id: schema.sessionHandoffEntries.id })
+        .from(schema.sessionHandoffEntries)
+        .where(eq(schema.sessionHandoffEntries.sessionId, sessionId))
+        .get();
+      if (existing) {
+        // @sync-invariant session.handoff.append-only a second handoff for a session is refused before any write
+        throw new CleoError(
+          ExitCode.ALREADY_EXISTS,
+          `Handoff already persisted for session '${sessionId}'. ` +
+            'session_handoff_entries is write-once (T1609).',
+        );
+      }
+      tx.insert(schema.sessionHandoffEntries).values({ sessionId, handoffJson }).run();
+    };
+    if (mode === 'standalone') db.transaction(insert, { behavior: 'immediate' });
+    else {
+      if (!getNativeTasksDb(scope.worktreeRoot)?.isTransaction)
+        // @sync-invariant none:input-shape a locked insert outside a transaction is a caller error
+        throw new Error('A locked handoff requires the caller’s write transaction');
+      insert(db);
+    }
   });
 }
 
@@ -3243,7 +3249,7 @@ export const SESSION_ACTIVITY_THROTTLE_MS = 60 * 1000;
  * @param sessionId - The bound session that just did work.
  * @param cwd - Working directory for DB resolution.
  * @param nowMs - Clock override for tests.
- * @param mode - Use `resume` only inside the winning resume transaction.
+ * @param mode - Use `resume` and `progress` only inside the respective write transaction.
  * @returns `true` when `lastActivity` was written, `false` when throttled,
  *   skipped, or the session is not active.
  * @example
@@ -3256,7 +3262,7 @@ export async function touchSessionActivity(
   sessionId: string,
   cwd?: string,
   nowMs: number = Date.now(),
-  mode: 'best-effort' | 'resume' = 'best-effort',
+  mode: 'best-effort' | 'resume' | 'progress' = 'best-effort',
 ): Promise<boolean> {
   const scope = captureProjectScope(cwd ?? getProjectRoot(), worktreeScope.getStore());
   return worktreeScope.run(scope, async () => {
@@ -3267,6 +3273,16 @@ export async function touchSessionActivity(
       .where(eq(schema.sessions.id, sessionId))
       .limit(1)
       .all();
+    if (mode === 'progress' && row?.status !== 'active') {
+      // @sync-invariant none:local-only a closed worker cannot append progress after its claims were released
+      throw new CleoError(
+        ExitCode.SESSION_NOT_FOUND,
+        `Session ${sessionId} is no longer active. Progress was not saved.`,
+        {
+          fix: 'Check cleo session board and the current task holder before retrying from an active session.',
+        },
+      );
+    }
     if (row?.status !== 'active') return false;
     const due = nowMs - SESSION_ACTIVITY_THROTTLE_MS;
     if ((Date.parse(row.lastActivity ?? '') || 0) > due) return false;
@@ -3288,7 +3304,7 @@ export async function touchSessionActivity(
           .run().changes,
       );
     const changes =
-      mode === 'resume'
+      mode !== 'best-effort'
         ? write()
         : runHeartbeatWrite(db, getNativeTasksDb(scope.worktreeRoot), write);
     return (changes ?? 0) > 0;

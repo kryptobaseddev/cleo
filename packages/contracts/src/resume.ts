@@ -854,6 +854,8 @@ export interface AmbiguousDirection {
   read?: string;
   /** Omitted while another lead holds the seat. */
   confirmCommand?: string;
+  /** Set instead while another lead holds the seat: who can settle this, and how (T15916). */
+  settledBy?: string;
 }
 
 /**
@@ -883,6 +885,35 @@ export interface ResumeTaskHandoff extends Pick<ResumeLeadHandoff, 'blockers' | 
 
 /** A checked local observation, with the original PR encoding preserved. */
 export type ResumeLeadCheckpoint = ResumeLeadHandoff | ResumeTaskHandoff;
+
+/** A saved PR against GitHub now (T15916). Open and still at the saved head are separate facts. */
+export interface ResumeSavedPr {
+  number: number;
+  /** Its state on GitHub now. Says nothing about its revision. */
+  onGitHub: 'open' | 'merged' | 'closed' | 'not-open' | 'unknown';
+  revision: 'saved-head' | 'moved since the checkpoint' | 'unknown';
+  /** The head when the checkpoint was saved. Never evidence of the current one. */
+  oldSha: string;
+  /** The head now, when it differs. */
+  newSha?: string;
+  /** The saved action names this PR: recheck it before acting. */
+  actionDependsOnIt?: boolean;
+}
+
+/** A saved handoff whose evidence no longer matches (T15916). Shown and marked, never verified. */
+export interface ResumeSavedHandoff {
+  warning: 'Not verified. Recheck before acting.';
+  recheck: 'cleo session board --lead --prs';
+  savedNextAction?: string;
+  blockers?: readonly string[];
+  /** Set instead of the action and blockers when the visible saved note already carries them. */
+  shownAt?:
+    | '/roots/0/note'
+    | '/roots/0/history/historicalCheckpoint'
+    | '/roots/0/queueRead/historical';
+  /** The action's PR, then each other saved PR not at its saved head. */
+  prs?: ResumeSavedPr[];
+}
 
 /** One task note as the lead resume shows it (T15646). A cut note names the read that returns it whole. */
 export interface ResumeLeadNote {
@@ -1050,7 +1081,17 @@ export interface ResumeLeadView extends DuplicateSessionReport {
     /** Native tool lifecycle for the last recorded lead. Never approval. */
     ownerWait?: ResumeLeadCheckpointAge['ownerWait'];
     /** The checkpoint PR with its saved head and live state, for a PR handoff. */
-    pr?: { number: number; head: string; state: ActionPrStatus };
+    pr?: {
+      number: number;
+      /** The head when the checkpoint was saved, not necessarily the current one. */
+      head: string;
+      /** `moved`: open, but no longer at `head`. */
+      state: ActionPrStatus | 'moved';
+      /** Whether it is still at the saved head. Absent when PRs were not read. */
+      revision?: ResumeSavedPr['revision'];
+      /** The head now, when it moved. */
+      currentHead?: string;
+    };
     /** The checkpoint task and its saved status, for a task handoff. */
     task?: { id: string; status: TaskStatus };
   };
@@ -1241,9 +1282,10 @@ export interface ResumeLeadHolds {
 
 /** Read declared roots and the possibly unconfirmed incumbent observation without changing sessions or claims. */
 export interface ResumeLeadRead {
-  cli: 'cleo session board --lead';
+  /** With `--prs` when the saved handoff never had its PR heads checked. */
+  cli: 'cleo session board --lead' | 'cleo session board --lead --prs';
   mcp: 'cleo_session_board';
-  params: { lead: true };
+  params: { lead: true; prs?: true };
 }
 
 /** A standing directive of a root task, with what became of it (T15642). */
@@ -1294,6 +1336,8 @@ export interface ResumeDirectives {
 
 /** Project-owned declarations and their sourced current metadata before output budgeting. */
 export interface ResumeProjectAnchors {
+  /** How many STOPs and HOLDs on the roots this read does not show in full, and the read that does (T15916). */
+  holdsWarning?: string;
   /** Standing directives, independent of the declaration and of any task note (T15642). */
   directives?: ResumeDirectives;
   /** Optional declaration diagnostics, separate from reference diagnostics. */
@@ -1350,6 +1394,8 @@ export interface ResumeProjectAnchors {
       /** `drifted` means the evidence behind the saved handoff in text changed. Verify before acting.
        * `held` means a HOLD or STOP outranks it. Never follow the saved action. */
       handoffState?: 'current' | 'drifted' | 'held';
+      /** Which saved source changed, when that is known (T15916). */
+      driftCause?: string;
       /** Later holds, newest first. Only a new handoff or an explicit retirement clears them. */
       holds?: ResumeLeadHolds;
       /** Newest of the plain notes after the saved handoff in text. They can add holds. */

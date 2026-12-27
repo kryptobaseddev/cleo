@@ -37,6 +37,7 @@ import { createBudgetEnforcement } from '../middleware/budget-enforcement.js';
 import { createClaimHeartbeat, isPureReadClaimOp } from '../middleware/claim-heartbeat.js';
 import { createFieldFilter } from '../middleware/field-filter.js';
 import { createIdempotency } from '../middleware/idempotency.js';
+import { createLeaseRefusal } from '../middleware/lease-refusal.js';
 import { createMutateMinimalEnvelope } from '../middleware/mutate-minimal-envelope.js';
 import { createMviRecordProjection } from '../middleware/mvi-record-projection.js';
 import { createSanitizer } from '../middleware/sanitizer.js';
@@ -547,6 +548,7 @@ export function createCliDispatcher(): Dispatcher {
       createAudit(), // T4959: CLI now gets audit trail
       createIdempotency(), // T10600: duplicate retry protection after audit wraps the response
       createTelemetry(), // T624: opt-in self-improvement telemetry
+      createLeaseRefusal(), // T15932: a read that a lease holder kept data from fails instead of omitting it
     ],
   });
 }

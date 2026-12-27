@@ -10,7 +10,7 @@ metadata:
     - packages/core/src/orchestration/spawn-prompt.ts
     - packages/core/src/orchestrate/orca-routing.ts
     - packages/core/src/orchestrate/spawn-ops.ts
-  lastReviewed: 2026-12-26
+  lastReviewed: 2026-12-27
   stability: stable
 ---
 
@@ -572,7 +572,11 @@ document it left out. A worker reads one with that command when its task needs i
 - If a `cleo orchestrate spawn` returns `E_RESOURCE_DEFERRED` (the hard gate
   denied an `agent-session` slot under pressure), treat it as a retryable deferral:
   wait `details.retryAfterMs` and re-spawn. No worktree/process was provisioned,
-  so there is nothing to clean up.
+  so there is nothing to clean up. When spawned sessions hold every slot, the message names
+  them, their age and when the next slot is freed. A killed worker needs no manual release:
+  once its recorded process is proven gone and five minutes pass without a renewal, its slot
+  is free, and the next `cleo resume` closes its session and releases its claims. A running,
+  starting, foreign-host or unreadable worker keeps its slot until its lease expires (T15947).
 
 On an idle host every ready task is `admitted` and behaviour is unchanged.
 

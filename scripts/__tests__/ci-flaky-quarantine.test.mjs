@@ -6,7 +6,7 @@
  * @task T13145
  */
 
-import { spawnSync } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
 import {
   chmodSync,
   existsSync,
@@ -19,6 +19,7 @@ import {
 import { createRequire } from 'node:module';
 import { devNull, tmpdir } from 'node:os';
 import path from 'node:path';
+import { setTimeout as delay } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { parseCLI } from 'vitest/node';
@@ -457,7 +458,8 @@ const out = process.argv.find((x) => x.startsWith('--outputFile.json=')).slice('
 if (a.report !== null) writeFileSync(out, a.report);
 console.log('fake vitest attempt ' + n);
 if (a.stdout) console.log(a.stdout);
-process.exit(a.code);
+// Exit only once the pipe took everything, as vitest does.
+process.stdout.write('', () => process.exit(a.code));
 `,
     );
     return JSON.stringify([process.execPath, script]);
@@ -503,9 +505,11 @@ if (process.argv[2] === 'api' && process.argv[3] === 'graphql') process.stdout.w
       : [];
   const attempts = () => Number(readFileSync(path.join(dir, 'attempts'), 'utf8'));
 
-  function run(vitest, issues = [], extraEnv = {}, subcommand = 'run') {
-    const out = path.join(dir, 'flaky.json');
-    const r = spawnSync(
+  const flakyJson = () => path.join(dir, 'flaky.json');
+
+  /** The spawn arguments of the script's subcommand against the stand-ins. */
+  function invocation(vitest, issues = [], extraEnv = {}, subcommand = 'run') {
+    return [
       process.execPath,
       subcommand === 'run'
         ? [
@@ -514,7 +518,7 @@ if (process.argv[2] === 'api' && process.argv[3] === 'graphql') process.stdout.w
             '--log',
             path.join(dir, 'log'),
             '--report',
-            out,
+            flakyJson(),
             '--timings',
             path.join(dir, 'timings.json'),
             '--',
@@ -534,7 +538,12 @@ if (process.argv[2] === 'api' && process.argv[3] === 'graphql') process.stdout.w
           ...extraEnv,
         },
       },
-    );
+    ];
+  }
+
+  function run(...args) {
+    const out = flakyJson();
+    const r = spawnSync(...invocation(...args));
     return {
       code: r.status,
       out: r.stdout + r.stderr,
@@ -616,6 +625,62 @@ if (process.argv[2] === 'api' && process.argv[3] === 'graphql') process.stdout.w
     );
     expect(r.code).toBe(1);
     expect(r.out).toContain('failed on the re-run too');
+  });
+
+  it('a reader slower than the output still gets all of it before the exit (T15983)', async () => {
+    const tail = [
+      ` FAIL  ${A.file} > ${A.test}`,
+      'Error: boom',
+      ' Test Files  1 failed (1)',
+      '      Tests  1 failed (1)',
+    ].join('\n');
+    // 2 MB of passing tests per run, then vitest's failure details and summary.
+    const stdout = `${' ✓ packages/core/src/fine.test.ts (1 test)\n'.repeat(50_000)}${tail}`;
+    const failing = { code: 1, report: rep([A]), stdout };
+    const child = spawn(...invocation(fakeVitest([failing, failing])));
+    const exited = new Promise((resolve) => child.once('exit', resolve));
+    const chunks = [];
+    for await (const chunk of child.stdout) {
+      chunks.push(chunk);
+      await delay(5);
+    }
+    const out = Buffer.concat(chunks).toString('utf8');
+    expect(out.length).toBeGreaterThan(4_000_000);
+    expect(out.split(tail)).toHaveLength(3); // the first run and the re-run
+    expect(out.slice(-2_000)).toContain(`- \`${A.file}\` > ${A.test}`);
+    expect(await exited).toBe(1);
+  }, 60_000);
+
+  it('a reader that never reads cannot hold the exit, nor change its code (T15983)', async () => {
+    const failing = { code: 1, report: rep([A]), stdout: 'x'.repeat(2_000_000) };
+    const env = { FLAKY_DRAIN_LIMIT_MS: '500' };
+    const child = spawn(...invocation(fakeVitest([failing, failing]), [], env));
+    // child.stdout stays open and unread.
+    expect(await new Promise((resolve) => child.once('exit', resolve))).toBe(1);
+    child.stdout.destroy();
+  }, 20_000);
+
+  it('annotates each blocking file with its failing tests, escaped, and no flake (T15983)', () => {
+    const odd = { file: A.file, test: 'odd 100%\n::error::name' };
+    const r = run(
+      fakeVitest([
+        { code: 1, report: rep([A, odd, B]) },
+        { code: 1, report: rep([A, odd], [B]) },
+      ]),
+    );
+    expect(r.code).toBe(1);
+    expect(r.out.match(/^::error.*$/gm)).toEqual([
+      `::error file=${A.file},title=Failing tests in ${A.file}::${A.test}: Error: boom%0Aodd 100%25%0A::error::name: Error: boom`,
+    ]);
+    expect(r.out).toContain(`- \`${A.file}\` > odd 100% ::error::name`);
+  });
+
+  it('writes at most 10 annotations and names the other files in the last one (T15983)', () => {
+    const many = Array.from({ length: 12 }, (_, i) => ({ file: `f${i}.test.ts`, test: 't' }));
+    const lines = run(fakeVitest([{ code: 1, report: rep(many) }])).out.match(/^::error.*$/gm);
+    expect(lines).toHaveLength(10);
+    expect(lines[9]).toContain('file=f9.test.ts');
+    expect(lines[9]).toContain('Also failing: f10.test.ts, f11.test.ts');
   });
 
   it('a crash with no report blocks and is not retried', () => {

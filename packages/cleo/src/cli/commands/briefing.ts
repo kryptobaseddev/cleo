@@ -114,11 +114,14 @@ const briefingInjectCommand = defineCommand({
     if (recovery.isBriefingRecoverySection(sectionName)) {
       // T15051: a briefing section withheld by the token ceiling, bounded.
       const { getProjectRoot } = await import('@cleocode/core/paths.js');
+      const { failOnLeaseRefusal } = await import('@cleocode/core/store/writer-lease.js');
       cliOutput(
-        await recovery.readBriefingRecoverySection(getProjectRoot(), sectionName, {
-          full: Boolean(args.full),
-          scope: args.scope ? String(args.scope) : undefined,
-        }),
+        await failOnLeaseRefusal(() =>
+          recovery.readBriefingRecoverySection(getProjectRoot(), sectionName, {
+            full: Boolean(args.full),
+            scope: args.scope ? String(args.scope) : undefined,
+          }),
+        ),
         { command: 'briefing-inject', operation: 'briefing.inject' },
       );
       return;
