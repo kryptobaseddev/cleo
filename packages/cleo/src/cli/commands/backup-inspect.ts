@@ -19,7 +19,6 @@
  */
 
 import fs from 'node:fs';
-import os from 'node:os';
 import path from 'node:path';
 import { ExitCode } from '@cleocode/contracts/exit-codes.js';
 import {
@@ -186,7 +185,8 @@ async function inspectAction(bundlePath: string): Promise<void> {
     const { decryptBundle, decryptFileStream } = await import(
       '@cleocode/core/store/backup-crypto.js'
     );
-    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'cleo-inspect-'));
+    const { allocateScratch, releaseScratch } = await import('@cleocode/core/paths.js');
+    const dir = allocateScratch({ owner: 'store/backup-inspect', purpose: 'decrypt' });
     const tmpPath = path.join(dir, 'bundle.tar.gz');
     try {
       try {
@@ -209,7 +209,7 @@ async function inspectAction(bundlePath: string): Promise<void> {
       }
       await inspectTarball(tmpPath, resolved, encrypted);
     } finally {
-      fs.rmSync(dir, { recursive: true, force: true });
+      releaseScratch(dir);
     }
     return;
   }
