@@ -1225,19 +1225,47 @@ function upsertBinding(
 /** Whether two harness keys name one process, whatever agent or conversation they add. */
 const sameProcess = (a: string, b: string): boolean => a.split(/[#|]/)[0] === b.split(/[#|]/)[0];
 
-/** The harness process recorded first on the session: its holder while it lives (T15997). */
+/**
+ * The recorded process that holds a session: the first one (T15997). To a caller that gives an agent
+ * name but no conversation and is not on record itself, the first one that still runs: only a name
+ * would let it past a lead that v2026.12.19 recorded beside a dead process (T16018).
+ *
+ * @param recorded - Stored binding keys, first recorded first.
+ * @param keys - The caller's identity keys; none for the first process whoever asks.
+ * @returns The holder's key, or undefined when no process is on record.
+ * @task T16018
+ */
+export function holdingProcess(
+  recorded: readonly string[],
+  keys: readonly TerminalKey[] = [],
+): string | undefined {
+  const processes = recorded.filter((key) => bindingProcess(key));
+  const caller = keys.find((k) => k.key.startsWith('harness:'))?.key;
+  const byNameOnly =
+    caller &&
+    callerAgent(keys) &&
+    !keys.some((k) => k.kind === 'provider') &&
+    !processes.some((key) => sameProcess(key, caller));
+  return (byNameOnly && processes.find((key) => isBindingProcessLive(key))) || processes[0];
+}
+
+/** The {@link holdingProcess} of a stored session. */
 function firstProcess(
   db: Awaited<ReturnType<typeof getDb>>,
   sessionId: string,
+  keys?: readonly TerminalKey[],
 ): string | undefined {
   const t = sessionTerminalBindings;
-  return db
+  const rows = db
     .select({ key: t.bindingKey })
     .from(t)
     .where(and(eq(t.sessionId, sessionId), eq(t.keyKind, 'harness')))
     .orderBy(sql`rowid`)
-    .limit(1)
-    .get()?.key;
+    .all();
+  return holdingProcess(
+    rows.map((row) => row.key),
+    keys,
+  );
 }
 
 /** The live session other than `sessionId` that `key` names; one proven gone holds nothing. */
@@ -2176,7 +2204,7 @@ async function recordActingProcess(
   const named = Boolean(session?.agentIdentifier || session?.agentHandle);
   /** Of a session with an agent name, the other process that was recorded first (T15997). */
   const holder = (): string | undefined => {
-    const first = named ? firstProcess(db, sessionId) : undefined;
+    const first = named ? firstProcess(db, sessionId, keys) : undefined;
     return first && !sameProcess(first, process) ? first : undefined;
   };
   const others = async (): Promise<TerminalKey[] | null> => {
@@ -3021,7 +3049,7 @@ async function lookupTerminalBinding(
         try {
           const own = await readBinding(db, harnessProcess);
           const holds = () => {
-            const holder = firstProcess(db, sessionId);
+            const holder = firstProcess(db, sessionId, keys);
             return holder && !sameProcess(holder, harnessProcess.key) ? holder : null;
           };
           if (own?.sessionId === sessionId && !holds()) return;
