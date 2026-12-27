@@ -2113,17 +2113,32 @@ async function matchesCaller(
   if (!provider) return true;
   if ((await boundConversations(session.id, root)).every((key) => key === provider.key))
     return true;
-  const process = keys.find((k) => k.key.startsWith('harness:'))?.key;
-  const stored = (await listSessionBindingKeys([session.id], root)).get(session.id) ?? [];
-  const mine = process ? stored.filter((k) => sameProcess(k.key, process)) : [];
   // `/clear` changes the conversation, not the exported id: naming the session from a process it
   // recorded proves the caller. A child that inherited the id elsewhere has another process.
-  if (resolveSessionIdFromEnv() === session.id) return mine.length > 0;
-  // A resume by v2026.12.19 kept the dead conversation beside the caller's own: each of them is
-  // the session's, in this process or a restarted one, until another process runs it (T15876).
+  if (resolveSessionIdFromEnv() === session.id) {
+    const process = keys.find((k) => k.key.startsWith('harness:'))?.key;
+    const stored = (await listSessionBindingKeys([session.id], root)).get(session.id) ?? [];
+    return !!process && stored.some((k) => sameProcess(k.key, process));
+  }
+  return isOneOfItsConversations(session.id, root, keys);
+}
+
+/**
+ * A resume by v2026.12.19 kept the dead conversation beside the caller's own: each of them is the
+ * session's, in this process or a restarted one, until another process runs it (T15876).
+ */
+async function isOneOfItsConversations(
+  id: string,
+  root: string,
+  keys: readonly TerminalKey[],
+): Promise<boolean> {
+  const provider = keys.find((k) => k.kind === 'provider');
+  const process = keys.find((k) => k.key.startsWith('harness:'))?.key;
+  const stored = (await listSessionBindingKeys([id], root)).get(id) ?? [];
   return (
+    !!provider &&
     stored.some((k) => bindingProcess(k.key) && conversationKey([k]) === provider.key) &&
-    !stored.some((k) => !mine.includes(k) && isBindingProcessLive(k.key))
+    !stored.some((k) => !(process && sameProcess(k.key, process)) && isBindingProcessLive(k.key))
   );
 }
 
@@ -2655,7 +2670,11 @@ export async function bindResumedSession(
     if (!bound.includes('harness')) await recordActingProcess(sessionId, root, keys);
     return bound;
   }
-  if (foreign.length > 0 && !(await isFree(sessionId, root, keys)))
+  if (
+    foreign.length > 0 &&
+    !(await isFree(sessionId, root, keys)) &&
+    !(await isOneOfItsConversations(sessionId, root, keys))
+  )
     refuseUnbound(
       'resume',
       `Cannot resume session ${sessionId}: another conversation just resumed it.`,
