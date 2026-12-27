@@ -1296,7 +1296,10 @@ async function spawnWorkers(base, lead, key, tasks) {
       await new Promise((done) => setTimeout(done, 5_000));
       spawned = await spawn();
     }
-    if (!spawned.reply?.success) throw Error('Worker not spawned: exit ' + spawned.status);
+    if (!spawned.reply?.success) {
+      const why = spawned.reply?.error?.message ?? 'no envelope';
+      throw Error(`Worker not spawned: exit ${spawned.status}, deferred ${deferred} times: ${why}`);
+    }
     workers.push({ task, session: await holder(lead, key, task) });
   }
   return { workers, deferred };
@@ -1349,12 +1352,19 @@ async function raceLane(root) {
     };
     const closer = { ...agent('closer'), CLEO_AGENT_ID: 'fixture-closer' };
     const checks = {};
+    let closing = 0;
     for (const state of states) {
       const rounds = dead.splice(0, raceRounds);
       await kill(rounds);
       // The full board closes every session proven gone. Read by another agent, since an
       // unnamed one would also continue the newest crash as its own.
-      if (state === 'closed') await invoke(closer, ['resume', '--board', '--no-prs']);
+      // One board gives this two seconds, and says so when that was not enough. Any
+      // other session left open is a failure.
+      for (let late = state === 'closed'; late; closing++) {
+        if (closing === 20) throw Error('Crashed sessions still open after 20 boards');
+        const { data } = await invoke(closer, ['resume', '--board', '--no-prs']);
+        late = data.warnings.includes('session recovery: deadline exceeded');
+      }
       for (const crashed of rounds) {
         if ((await status(crashed)) !== (state === 'closed' ? 'ended' : 'active'))
           throw Error('The crashed session is not ' + state);
@@ -1373,7 +1383,7 @@ async function raceLane(root) {
     await invoke(racers[0].env, ['unclaim', moved], racers[0].session);
     await invoke(racers[1].env, ['claim', moved], racers[1].session);
     const control = controlRow('split-adoption', before, await score(last, replies));
-    return [{ mode: 'race', checks }, control];
+    return [{ mode: 'race', checks, closing }, control];
   });
 }
 
@@ -1495,7 +1505,9 @@ export function scoreRefusedStart({ reply, status }, before, after) {
 async function crowdLane(root) {
   return inLane(root, 'crowd', async ({ base, id, owned, agent }) => {
     const lead = agent('writer', fixtureLeadSession);
-    const titles = Array.from({ length: 6 }, (_, i) => 'Crowded work ' + i);
+    // Three crashed workers and two spawned ones. A spawned worker keeps its slot, and
+    // CLEO grants cpus - 2 slots: two on a CI runner with four CPUs.
+    const titles = Array.from({ length: 5 }, (_, i) => 'Crowded work ' + i);
     const key = await seed(owned, lead, id, [], titles);
     const fresh = agent('observer');
     const view = async () => (await invoke(fresh, ['resume', '--no-prs'])).data;
@@ -2656,11 +2668,13 @@ export function describeResults(results) {
         `The full view, not counted, is ${row.fullViewTokens}`
       : '';
     const gaps = Object.entries(row.gaps ?? {}).map(([name, task]) => `${name} (${task})`);
+    const boards =
+      row.closing > 1 ? `. Closing the crashed sessions took ${row.closing} boards` : '';
     const waited = row.deferred ? `. Spawn deferred ${row.deferred} times, then retried` : '';
     const known = gaps.length ? `. Known gap, does not fail the gate: ${gaps.join(', ')}` : '';
     return missing.length
-      ? `RED   ${row.mode}: ${missing.join(', ')}${known}${waited}${cost}`
-      : `GREEN ${row.mode}: ${Object.keys(row.checks).length} checks${known}${waited}${cost}`;
+      ? `RED   ${row.mode}: ${missing.join(', ')}${known}${waited}${boards}${cost}`
+      : `GREEN ${row.mode}: ${Object.keys(row.checks).length} checks${known}${waited}${boards}${cost}`;
   });
 }
 
