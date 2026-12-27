@@ -234,10 +234,7 @@ describe('with a saved checkpoint', () => {
     ]);
     await save('T001');
     for (const name of names) {
-      const start = performance.now();
       const view = JSON.stringify(await surfaces[name]());
-      // Shown by the reporter to compare builds. A wall-clock limit here would only flake.
-      console.info(`10001 notes: ${name} ${Math.round(performance.now() - start)} ms`);
       expect(Buffer.byteLength(view), name).toBeLessThanOrEqual(
         name === 'briefing' ? 65_536 : 8192,
       );
@@ -281,7 +278,10 @@ describe('with a saved checkpoint', () => {
     });
     expect(await surfaces.briefing()).toMatchObject({
       unreadableNotes: ['T005'],
-      continuation: { latestNote: { handoffState: 'partial' } },
+      // The briefing withholds the action itself.
+      continuation: {
+        latestNote: { text: expect.stringMatching(/^Saved checkpoint unavailable/) },
+      },
     });
     expect(await surfaces.resume()).toMatchObject({
       status: 'partial',

@@ -68,6 +68,7 @@ cleo session directive add "Ship stable releases, not only canaries"   # --task 
 cleo session directive list                                           # with ids and states
 cleo session directive replace <id> "<new text>" --reason "<why>"     # the old one stays listed as superseded
 cleo session directive retire <id> --reason "<why>"                   # stays listed as retired
+cleo session directive retire <taskId>#<note> --reason "<why>"        # the STOP or HOLD of one task note
 ```
 
 An `add` is never refused for size. A read short of room drops each row's source, then its id
@@ -76,6 +77,12 @@ An `add` is never refused for size. A read short of room drops each row's source
 STOP or HOLD is out of sight, `handoffState` (or `status` in `cleo resume`) is not `current` or
 `checked` but `partial`, and there is no cursor. A `STOP` or `HOLD`
 line in a session-end note or blocker is kept as a directive automatically (`source: session-end`). Retire it once it is resolved.
+
+A STOP or HOLD in a note on a root, or on the task or PR task the next action names, also stands
+until it is retired. Later notes and a checkpoint on another task never hide it. `standingHolds`
+lists those the saved action does not name: check that none covers it. Only a checkpoint the
+verified lead saves on the same task, or the command above, retires one. The save reply lists
+`retiredHolds` first, each with `keep` (add it to the save) and `undo`.
 
 To find holds that predate the directive ledger, the lead board walks a partial index of
 ended sessions, newest first. Each batch starts after the previous end time and session ID.
