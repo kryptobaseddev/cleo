@@ -362,11 +362,13 @@ function build(
   return {
     ...(source.notice && { notice: source.notice }),
     // An unretired hold may cover the action, so it is read before it (T15717).
-    // Under pressure the line makes way for the holds. The status still says partial.
-    ...(source.holdsCheck && {
-      ...(!kept.compactReads && { holdsCheck: source.holdsCheck }),
-      holds: shown,
-    }),
+    // Neither the count nor the state makes way for anything.
+    ...(source.holdsCheck && { holdsCheck: source.holdsCheck }),
+    // Paging a hold must never turn stale evidence into a check that can be cleared by reading it.
+    status: partial && source.status === 'checked' ? 'partial' : source.status,
+    ...(partial && source.status !== 'checked' && { partial: true as const }),
+    ...(reason && { statusReason: reason }),
+    ...(source.holdsCheck && { holds: shown }),
     ...(source.duplicateSessions && {
       duplicateSessions: source.duplicateSessions,
       moreDuplicates: source.moreDuplicates,
@@ -382,10 +384,6 @@ function build(
     }),
     ...(source.ambiguousDirection && { ambiguousDirection: source.ambiguousDirection }),
     ...(source.nextQueue && { nextQueue: source.nextQueue }),
-    // Paging a hold must never turn stale evidence into a check that can be cleared by reading it.
-    status: partial && source.status === 'checked' ? 'partial' : source.status,
-    ...(partial && source.status !== 'checked' && { partial: true as const }),
-    ...(reason && { statusReason: reason }),
     holds: shown,
     blockers,
     ...(source.savedNextAction &&
@@ -518,7 +516,10 @@ export function fitLeadView(source: LeadViewSource): ResumeLeadView {
   // Give up the recheck cursor and field projections before queue evidence
   // or an outage diagnostic displaces a STOP. Keep every exact note selector.
   const compactReads =
-    !!source.prs.savedPrQueue || !!source.ambiguousDirection || source.prs.state === 'unavailable';
+    !!source.holdsCheck ||
+    !!source.prs.savedPrQueue ||
+    !!source.ambiguousDirection ||
+    source.prs.state === 'unavailable';
   const guarded = { ...whole, step: BARE, compactReads, directives: false };
   if (fits(guarded, limit)) return withJobs(guarded, limit);
 

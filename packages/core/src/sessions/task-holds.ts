@@ -14,13 +14,15 @@
  * @epic T15641
  */
 import { hash } from 'node:crypto';
+import type { DatabaseSync } from 'node:sqlite';
 import { isSessionHold } from './handoff.js';
 import { isHandoffValue, noteValue, parseLeadCheckpointValue, splitNote } from './handoff-note.js';
 import { isoOf } from './resume-intent.js';
 import { unshownHolds } from './resume-lead-view.js';
 
 /** The line that stands with every unretired hold the saved action does not name. */
-export const HOLD_CHECK = 'Not retired. Check that none covers this action.';
+export const HOLD_CHECK =
+  'Not retired. Check that none covers this action. All: cleo session directive list';
 
 /** A STOP or HOLD in one stored task note. */
 export interface TaskHold {
@@ -175,6 +177,39 @@ export function replayTaskHolds(
     else standing.push(hold);
   }
   return { standing, retired, ...(leadAct && { leadAct }), unreadable, notes };
+}
+
+/**
+ * The lead's saved handoff and the tasks its next action is about: those it names, the linked
+ * task of a task checkpoint, and every task linked to a PR it names. They are often no root.
+ *
+ * @param db - The project store.
+ * @param continuation - The lead's task.
+ * @param notes - Its notes, oldest first.
+ * @returns The handoff in force, if any, and the task ids.
+ */
+export async function readLeadAction(
+  db: Pick<DatabaseSync, 'prepare'>,
+  continuation: string,
+  notes: readonly unknown[],
+) {
+  const { newestLeadHandoff, actionReferences } = await import('./resume-lead.js');
+  const { tasksLinkedToPrs } = await import('../tasks/pr-link.js');
+  const found = newestLeadHandoff(continuation, notes);
+  const saved = found?.saved;
+  const last = notes.findLast((note) => typeof note === 'string' && note.trim());
+  // Without a handoff the newest note is all that says what comes next.
+  const action = saved?.savedNextAction ?? (typeof last === 'string' ? last : '');
+  const prs = [
+    ...(actionReferences(action) ?? []),
+    ...(saved && 'prNumber' in saved ? [saved.prNumber] : []),
+  ];
+  const taskIds = new Set([
+    ...(action.match(/\bT\d+\b/g) ?? []),
+    ...(saved && 'kind' in saved ? [saved.sourceTaskIds[1]] : []),
+    ...(prs.length ? tasksLinkedToPrs(db, prs) : []),
+  ]);
+  return { found, taskIds: [...taskIds] };
 }
 
 /**

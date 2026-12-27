@@ -16,7 +16,7 @@ import { uuidv7 } from '../cloud/uuidv7.js';
 import { CleoError } from '../errors.js';
 import { isSessionHold } from '../sessions/handoff.js';
 import type { HoldRetirement, TaskHoldHistory } from '../sessions/task-holds.js';
-import { getDb } from './sqlite.js';
+import { getDb, getNativeTasksDb } from './sqlite.js';
 import * as schema from './tasks-schema.js';
 
 /**
@@ -265,7 +265,8 @@ export async function readNoteAuthors(
  * Every directive, then every STOP and HOLD in task notes, each whole and with its state.
  *
  * @param projectRoot - Project root.
- * @param taskId - Only this task. Default: every directive and the notes of the lead's roots.
+ * @param taskId - Only this task. Default: every directive, and the notes of the lead's roots
+ *   and of the tasks its next action is about.
  * @returns The rows, and the tasks whose notes could not all be read.
  * @task T15688
  */
@@ -275,8 +276,18 @@ export async function listStandingInstructions(
 ): Promise<{ directives: LeadDirective[]; unreadableTasks?: string[] }> {
   const directives = await listLeadDirectives(projectRoot, taskId);
   const ids = taskId === undefined ? await declaredRoots(projectRoot) : [taskId];
-  if (!ids.length) return { directives };
-  const histories = await noteHolds(await getDb(projectRoot), ids);
+  const [lead] = ids;
+  if (!lead) return { directives };
+  const db = await getDb(projectRoot);
+  const histories = await noteHolds(db, ids);
+  const native = getNativeTasksDb(projectRoot);
+  if (taskId === undefined && native) {
+    // The views also read the tasks of the next action, so this list must hold them too.
+    const { readLeadAction } = await import('../sessions/task-holds.js');
+    const { taskIds } = await readLeadAction(native, lead, histories.get(lead)?.notes ?? []);
+    const more = taskIds.filter((id) => !histories.has(id));
+    for (const [id, row] of await noteHolds(db, more)) histories.set(id, row);
+  }
   const holds = [...histories.values()].flatMap(({ standing, retired }) => [
     ...standing.map((hold) => ({ ...hold, retirement: undefined })),
     ...retired,
