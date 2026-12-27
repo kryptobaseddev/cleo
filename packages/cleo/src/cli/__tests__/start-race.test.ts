@@ -840,7 +840,7 @@ describe('a worker that starts by name only in the lead’s conversation', () =>
     const lead = holder('T7001');
     const dead = query('SELECT * FROM session_terminal_bindings ORDER BY rowid DESC');
     const running = shell(
-      `cleo session resume ${lead} >&2 && touch up; while [ ! -e go ]; do sleep 0.1; done; cleo update T7001 --note upgraded >&2 && cleo session resume ${lead} >&2 && cleo update T7001 --note still`,
+      `cleo session resume ${lead} >&2 && touch up; while [ ! -e go ]; do sleep 0.1; done; cleo update T7001 --note upgraded >&2 && cleo session resume ${lead} >&2 && touch back; while [ ! -e done ]; do sleep 0.1; done; cleo update T7001 --note still`,
       { ...named, CLAUDE_CODE_SESSION_ID: 'race-second' },
     );
     try {
@@ -854,8 +854,23 @@ describe('a worker that starts by name only in the lead’s conversation', () =>
             .map((value) => (typeof value === 'number' ? value : `'${value}'`))
             .join(', ')} FROM session_terminal_bindings RETURNING session_id`,
         );
+      // Before and after the lead's own resume, a second live process of its conversation gets nothing.
+      const refuseCopy = async () => {
+        for (const command of [`session resume ${lead}`, 'update T7001 --note copy']) {
+          const copy = await shell(`cleo ${command}`, {
+            ...named,
+            CLAUDE_CODE_SESSION_ID: 'race-second',
+          });
+          expect(copy.code, copy.label).not.toBe(0);
+        }
+      };
+      await refuseCopy();
+      writeFileSync(join(root, 'go'), '');
+      await vi.waitFor(() => expect(existsSync(join(root, 'back'))).toBe(true), 60_000);
+      await refuseCopy();
     } finally {
       writeFileSync(join(root, 'go'), '');
+      writeFileSync(join(root, 'done'), '');
     }
     const wrote = await running;
     expect(wrote.code, wrote.label).toBe(0);
