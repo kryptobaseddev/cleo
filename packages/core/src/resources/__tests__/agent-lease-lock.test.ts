@@ -71,16 +71,19 @@ describe('agent lease updates (T14805)', () => {
   it('20 processes updating one lease each keep their own field', async () => {
     writeAgentLease(lease({ id: 'shared' }));
     // A child process per updater, each changing its own counter under the lease lock.
+    // The copy runs alone, so its own-package imports, which the lock never calls, go.
     const lockSource = join(home, 'lock.mjs');
     const { stripTypeScriptTypes } = await import('node:module');
     writeFileSync(
       lockSource,
       stripTypeScriptTypes(
         readFileSync(new URL('../agent-lease.ts', import.meta.url), 'utf8'),
-      ).replace(
-        "import { getCleoHome } from '@cleocode/paths';",
-        "const getCleoHome = () => '/nonexistent';",
-      ),
+      )
+        .replace(
+          "import { getCleoHome } from '@cleocode/paths';",
+          "const getCleoHome = () => '/nonexistent';",
+        )
+        .replace(/^import .* from '\.\..*;$/gm, ''),
     );
     const leaseFile = join(home, 'locks', 'resource-agent-session', 'leases', 'shared.json');
     const script = join(home, 'child.mjs');

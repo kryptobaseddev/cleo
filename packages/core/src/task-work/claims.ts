@@ -209,6 +209,60 @@ export interface SessionHeartbeatResult {
 }
 
 /**
+ * Record the session and executor beat together. Progress already holds the task
+ * write lock, so it can reject a closed session before saving its note.
+ * @internal
+ */
+export async function recordSessionActivity(
+  projectRoot: string,
+  sessionId: string,
+  nowMs: number,
+  source: 'read' | 'mutation' | 'progress',
+): Promise<boolean> {
+  const touched = await touchSessionActivity(
+    sessionId,
+    projectRoot,
+    nowMs,
+    source === 'progress' ? 'progress' : 'best-effort',
+  );
+  if (touched && source !== 'read') {
+    try {
+      const db = await getDb(projectRoot);
+      const due = and(
+        eq(tasksAgentInstances.sessionId, sessionId),
+        eq(tasksAgentInstances.agentType, 'executor'),
+        isNull(tasksAgentInstances.stoppedAt),
+        lte(
+          tasksAgentInstances.lastHeartbeat,
+          new Date(nowMs - SESSION_ACTIVITY_THROTTLE_MS).toISOString(),
+        ),
+      );
+      // Probe the session index first. Even a zero-row UPDATE takes the writer lock.
+      if (
+        db
+          .select({ id: tasksAgentInstances.id })
+          .from(tasksAgentInstances)
+          .where(due)
+          .limit(1)
+          .get()
+      ) {
+        const write = () =>
+          db
+            .update(tasksAgentInstances)
+            .set({ lastHeartbeat: new Date(nowMs).toISOString() })
+            .where(due)
+            .run();
+        if (source === 'progress') write();
+        else runHeartbeatWrite(db, getNativeTasksDb(projectRoot), write);
+      }
+    } catch {
+      // An unavailable worker registry must not prevent claim renewal.
+    }
+  }
+  return touched;
+}
+
+/**
  * The ONE activity heartbeat a bound session's successful mutation triggers
  * (T12540 · T12502): refresh the session's `lastActivity` (throttled to once
  * per `SESSION_ACTIVITY_THROTTLE_MS`), extend its claim leases, and refresh a
@@ -236,42 +290,9 @@ export async function heartbeatProjectSession(
   nowMs: number = Date.now(),
   source: 'mutation' | 'read' = 'mutation',
 ): Promise<SessionHeartbeatResult> {
-  const activityTouched = await touchSessionActivity(sessionId, projectRoot, nowMs).catch(
+  const activityTouched = await recordSessionActivity(projectRoot, sessionId, nowMs, source).catch(
     () => false,
   );
-  if (activityTouched && source === 'mutation') {
-    try {
-      const db = await getDb(projectRoot);
-      const due = and(
-        eq(tasksAgentInstances.sessionId, sessionId),
-        eq(tasksAgentInstances.agentType, 'executor'),
-        isNull(tasksAgentInstances.stoppedAt),
-        lte(
-          tasksAgentInstances.lastHeartbeat,
-          new Date(nowMs - SESSION_ACTIVITY_THROTTLE_MS).toISOString(),
-        ),
-      );
-      // Probe the session index first. Even a zero-row UPDATE takes the writer lock.
-      if (
-        db
-          .select({ id: tasksAgentInstances.id })
-          .from(tasksAgentInstances)
-          .where(due)
-          .limit(1)
-          .get()
-      ) {
-        runHeartbeatWrite(db, getNativeTasksDb(projectRoot), () =>
-          db
-            .update(tasksAgentInstances)
-            .set({ lastHeartbeat: new Date(nowMs).toISOString() })
-            .where(due)
-            .run(),
-        );
-      }
-    } catch {
-      // An unavailable worker registry must not prevent claim renewal.
-    }
-  }
   const accessor = await getTaskAccessor(projectRoot);
   const leasesRenewed = await renewClaimsForSession(
     accessor,

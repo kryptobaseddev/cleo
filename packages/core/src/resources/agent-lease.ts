@@ -428,6 +428,20 @@ function takeOverStale(lock: string, staleMs: number): void {
  * @param opts - The wait and staleness limits.
  */
 export function withFileLock<T>(lock: string, fn: () => T, opts: FileLockOptions): T {
+  const release = acquireFileLock(lock, opts);
+  try {
+    return fn();
+  } finally {
+    release();
+  }
+}
+
+/** Hold a worker's lease through the orphan transaction commit. A busy lease vetoes the close. */
+export function lockWorkerLeaseForClose(id: string): () => void {
+  return acquireFileLock(leasePath(id) + '.lock', { ...LEASE_LOCK_OPTS, waitMs: 0 });
+}
+
+function acquireFileLock(lock: string, opts: FileLockOptions): () => void {
   mkdirSync(dirname(lock), { recursive: true });
   const token = process.pid + ':' + randomUUID();
   const deadline = Date.now() + opts.waitMs;
@@ -456,13 +470,11 @@ export function withFileLock<T>(lock: string, fn: () => T, opts: FileLockOptions
       sleepMs(10 + Math.floor(Math.random() * 15));
     }
   }
-  try {
-    return fn();
-  } finally {
+  return () => {
     try {
       if (readFileSync(lock, 'utf8') === token) rmSync(lock, { force: true });
     } catch {
       // already gone (taken over as stale)
     }
-  }
+  };
 }

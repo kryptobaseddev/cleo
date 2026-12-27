@@ -54,10 +54,16 @@ afterEach(async () => {
 });
 
 /** A worker in its own process group, as spawn-execute starts one. */
-async function worker(command = 'exec sleep 120'): Promise<number> {
-  const child = spawn('sh', ['-c', command], { detached: true, stdio: 'ignore' });
+async function worker(withChild = false): Promise<number> {
+  const command = withChild ? 'sleep 120 & echo $!; wait' : 'exec sleep 120';
+  const child = spawn('sh', ['-c', command], {
+    detached: true,
+    stdio: ['ignore', 'pipe', 'ignore'],
+  });
   children.push(child);
-  await once(child, 'spawn');
+  // Wait for the child to join the group before killing its parent.
+  if (withChild) await once(child.stdout, 'data');
+  else await once(child, 'spawn');
   return child.pid as number;
 }
 
@@ -163,7 +169,7 @@ describe('a killed worker frees its agent-session slot (T15947)', () => {
   });
 
   it('keeps the slot while the worker left something running in its own group', async () => {
-    hold(await worker('sleep 120 & wait'));
+    hold(await worker(true));
     const group = children[0]?.pid as number;
     await kill(children[0] as ChildProcess);
     quiet(pastGrace);
