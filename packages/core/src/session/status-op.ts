@@ -19,6 +19,7 @@ import { isValidSessionId } from '../sessions/session-id.js';
 import { getTaskAccessor } from '../store/data-accessor.js';
 import {
   getSession,
+  hasActiveSession,
   resolveBoundSessionId,
   resolveSessionForRead,
   sessionUnboundFix,
@@ -72,6 +73,7 @@ export async function sessionStatus(
         taskWork: null,
         overrideCount: 0,
         unbound: true as const,
+        ...((await hasActiveSession(projectRoot)) && { otherSessionActive: true as const }),
         fix: sessionUnboundFix(),
       });
     }

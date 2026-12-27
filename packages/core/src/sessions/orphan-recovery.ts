@@ -1616,7 +1616,9 @@ async function startImplicitSessionLocked(
     if ((await listLiveAgentsUnderProvider(provider, projectRoot)).length > 0) return null;
   }
   // A start that ran first (here, or in another process) already serves these keys.
-  const existing = await resolveTerminalBinding(projectRoot, keys);
+  const existing = await resolveTerminalBinding(projectRoot, keys, {
+    writeOperation: 'start a session',
+  });
   if (existing) {
     return {
       sessionId: existing.session.id,

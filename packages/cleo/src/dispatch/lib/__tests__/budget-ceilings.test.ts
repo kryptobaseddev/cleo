@@ -15,11 +15,7 @@ it('bounds session status without changing selection, binding or the stored debr
   const project = join(sandbox, 'project');
   const home = join(sandbox, 'home');
   const cli = resolve(import.meta.dirname, '../../../../dist/cli/index.js');
-  const status = (
-    id?: string,
-    args: string[] = [],
-    code = id ? ExitCode.SUCCESS : ExitCode.NO_DATA,
-  ) => {
+  const status = (id?: string, args: string[] = [], code = ExitCode.SUCCESS) => {
     const result = spawnSync(process.execPath, [cli, 'session', 'status', ...args], {
       cwd: project,
       encoding: 'utf8',
@@ -47,7 +43,7 @@ it('bounds session status without changing selection, binding or the stored debr
     vi.stubEnv('CLEO_DIR', join(project, '.cleo'));
     vi.stubEnv('CLEO_HOME', home);
     const accessor = await getTaskAccessor(project);
-    const empty = parseSoleEnvelope(status()).data;
+    const empty = parseSoleEnvelope(status(undefined, [], ExitCode.NO_DATA)).data;
     expect(empty).toMatchObject({
       session: { unbound: true, hasActiveSession: false, session: null },
     });
@@ -72,7 +68,10 @@ it('bounds session status without changing selection, binding or the stored debr
     await awaitBackgroundOps();
     await closeAllDatabases();
     const unbound = parseSoleEnvelope(status()).data;
-    expect(unbound).toEqual(empty);
+    // Another caller's session is reported as active, never shown as this caller's.
+    expect(unbound).toMatchObject({
+      session: { unbound: true, otherSessionActive: true, hasActiveSession: false, session: null },
+    });
     expect(unbound).not.toHaveProperty('session._capped');
     const compact = status(id);
     expect(Buffer.byteLength(compact)).toBeLessThan(9000);

@@ -68,6 +68,8 @@ export interface SessionStatusResult {
     | 'harness';
   /** No session belongs to this caller. */
   unbound?: true;
+  /** Unbound, while another caller's session is active in the project. */
+  otherSessionActive?: true;
   /** How to establish a binding before attempting a write. */
   fix?: string;
   /** True when the selected session is active. */

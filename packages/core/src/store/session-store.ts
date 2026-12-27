@@ -11,7 +11,7 @@
  */
 
 import { execFileSync } from 'node:child_process';
-import { randomBytes } from 'node:crypto';
+import { createHash } from 'node:crypto';
 import { existsSync } from 'node:fs';
 import type {
   DataAccessor,
@@ -2060,7 +2060,14 @@ async function matchesCaller(
   if (!(await matchesAgent(session, root, keys, agentId))) return false;
   const provider = keys.find((k) => k.kind === 'provider');
   if (!provider) return true;
-  return (await boundConversations(session.id, root)).every((key) => key === provider.key);
+  if ((await boundConversations(session.id, root)).every((key) => key === provider.key))
+    return true;
+  // `/clear` changes the conversation, not the exported id: naming the session from a process it
+  // recorded proves the caller. A child that inherited the id elsewhere has another process.
+  if (resolveSessionIdFromEnv() !== session.id) return false;
+  const process = keys.find((k) => k.key.startsWith('harness:'))?.key.split(/[#|]/)[0];
+  const stored = (await listSessionBindingKeys([session.id], root)).get(session.id) ?? [];
+  return !!process && stored.some((k) => k.key.split(/[#|]/)[0] === process);
 }
 
 /** Whether a recorded process still runs. A start time nobody can read proves neither. */
@@ -2169,7 +2176,26 @@ export async function startOwnSession(name?: string | null): Promise<string> {
   return ownSessionCommands(shellQuote(name || freshAgentName()));
 }
 
-const freshAgentName = () => `agent-${randomBytes(3).toString('hex')}`;
+/**
+ * A free agent name for the caller, the same on every print: its own `CLEO_AGENT_ID` while no
+ * active session has it, else one from its full conversation id (codex ids share a prefix).
+ */
+function freshAgentName(): string {
+  const active = getNativeTasksDb()?.prepare(
+    "SELECT 1 FROM tasks_sessions WHERE status = 'active' AND lower(?) IN (lower(agent_handle), lower(agent_identifier))",
+  );
+  const own = process.env['CLEO_AGENT_ID']?.trim();
+  // Another name would need quoting, which this text cannot nest.
+  if (own && /^[\w.@-]+$/.test(own) && !active?.get(own)) return own;
+  const keys = resolveTerminalKeys();
+  const harness = keys.find((k) => k.key.startsWith('harness:'))?.key.split(/[#|]/)[0];
+  const caller = keys.find((k) => k.kind === 'provider')?.key ?? harness ?? '';
+  const base = `agent-${createHash('sha256').update(caller).digest('hex').slice(0, 6)}`;
+  let name = base;
+  // Several agents may share the conversation, such as subagents.
+  for (let next = 2; active?.get(name); next++) name = `${base}-${next}`;
+  return name;
+}
 
 /** The text of {@link startOwnSession} for a name that is already safe to paste. */
 function ownSessionCommands(own: string): string {
@@ -2468,6 +2494,19 @@ async function resolveRestartBinding(
   const candidates = matches();
   const [id] = candidates;
   if (!id) return null;
+  // After `/clear` the exported name, in the process the session recorded, still proves the caller:
+  // a new conversation id alone would not, so without the name it is only offered (T15876).
+  if (agent && candidates.length === 1) {
+    const left = await getSession(id, root);
+    const rows = (await listSessionBindingKeys([id], root)).get(id) ?? [];
+    if (left && rows.some((k) => movedOn(k.key, keys)) && (await isLeftBehind(id, root, keys))) {
+      if (!readOnly) {
+        await checkSessionJoin(id, provider, root);
+        await bindResumedSession(id, root);
+      }
+      return { session: left, adopted: false, bindingSource: 'agent' };
+    }
+  }
   // An unbound child in a still-owned provider is not a restarted lead.
   if (provider && (await findHarnessOwner(root, undefined, undefined, keys))) return null;
   const refuse = (
@@ -2574,7 +2613,17 @@ export async function resolveTerminalBinding(
   const resolve = async (): Promise<TerminalBinding | null> => {
     const current = await lookupTerminalBinding(cwd, keys, options);
     if (current || options.skipRestart) return current;
-    return resolveRestartBinding(cwd ?? getProjectRoot(), keys, options.readOnly);
+    try {
+      return await resolveRestartBinding(cwd ?? getProjectRoot(), keys, options.readOnly);
+    } catch (err) {
+      // A read is answered without a session: only a write or a start is refused (T15876).
+      if (options.writeOperation || !(err instanceof CleoError)) throw err;
+      if (err.code !== ExitCode.SESSION_AMBIGUOUS) throw err;
+      const { pushWarning } = await import('../output.js');
+      // @sync-invariant none:local-only a read only reports that the caller has no session
+      pushWarning({ code: 'W_SESSION_DISPUTED', message: `${err.message}. ${err.fix ?? ''}` });
+      return null;
+    }
   };
   if (options.readOnly) return resolve();
   // It may bind, and a caller that writes must not act on another's uncommitted session.
@@ -2805,10 +2854,9 @@ export function leadSessionFix(options: {
   lead?: string;
 }): string {
   const { other, restart, lead } = options;
-  const start = `'cleo session end', then 'cleo session start --agent ${lead ?? 'LEAD_NAME'}'`;
-  const named =
-    restart && !lead ? " Replace LEAD_NAME with the name 'cleo session board --lead' shows." : '';
-  if (!other) return `If this is the lead, run ${start}.${named}`;
+  // Without the name there is no command to paste: a placeholder would become an agent's name.
+  const start = `'cleo session end', then ${lead ? `'cleo session start --agent ${lead}'` : "start a session under the lead's agent name, which 'cleo session board --lead' shows"}`;
+  if (!other) return `If this is the lead, run ${start}.`;
   const end = `'cleo session end --session ${other.id}'${restart ? `, then ${start}` : ''}`;
   // Another agent name of the caller's would have the resume and the end below refused.
   const caller = process.env['CLEO_AGENT_ID']?.trim();
@@ -2816,8 +2864,8 @@ export function leadSessionFix(options: {
   const forget = caller && name && caller !== name ? "First run 'unset CLEO_AGENT_ID'. " : '';
   // An implicit session cannot lead either, so there is nothing to continue in.
   return isImplicitSession(other)
-    ? `${forget}If this is the lead, run ${end}.${named}`
-    : `${forget}If this is the lead, run 'cleo session resume ${other.id}' to continue in that session, or lead from a new one: run ${end}.${named}`;
+    ? `${forget}If this is the lead, run ${end}.`
+    : `${forget}If this is the lead, run 'cleo session resume ${other.id}' to continue in that session, or lead from a new one: run ${end}.`;
 }
 
 /** A live session that shares the caller's harness session, from {@link findHarnessOwner}. */
