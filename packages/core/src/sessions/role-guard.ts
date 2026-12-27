@@ -26,6 +26,7 @@ import { sessions } from '../store/tasks-schema.js';
 import type { LeadCrashCheckpoint } from './lead-checkpoint.js';
 import {
   bindingProcess,
+  conversationKey,
   isBindingProcessLive,
   movedOn,
   resolveTerminalKeys,
@@ -140,10 +141,17 @@ async function conflicts(root: string, target?: string) {
   // T15970: a slow `ps` hides the caller's harness, and both copies share the provider key.
   const unread = target && !harness ? unreadAncestor() : null;
   const isUnread = (key: string) => unread !== null && bindingProcess(key)?.pid === unread;
+  // The pid of the unread process is known. If the session is bound to it in this conversation,
+  // this is the holder. It gets the key a working `ps` would give it.
+  const own = bound.find(
+    (row) =>
+      row.kind === 'harness' &&
+      isUnread(row.key) &&
+      conversationKey([row]) === conversationKey(keys),
+  );
   const caller =
     harness ??
-    // The pid of the unread process is known. If the session is bound to it, this is the holder.
-    bound.find((row) => row.kind === 'harness' && isUnread(row.key)) ??
+    (own && { ...own, key: withoutAgent(own.key) }) ??
     keys.find((k) => k.kind === 'agent' || k.kind === 'provider');
   if (unread !== null && !isUnread(caller?.key ?? '')) {
     const live = bound.find(({ key, kind }) => kind === 'harness' && isBindingProcessLive(key));
@@ -299,11 +307,11 @@ export async function assertSessionHolder(
     // @sync-invariant none:local-only an unread caller cannot act under an identity another process holds
     throw new CleoError(
       ExitCode.SESSION_AMBIGUOUS,
-      `The check for a second copy of session ${id} is incomplete: ${holderBinding} holds it, and ps did not answer in time for your own process. Nothing was written.`,
+      `The check for a second copy of session ${id} is incomplete: ${holderBinding} holds it, and ps could not read your own process. Nothing was written.`,
       {
         details: { field: 'sessionId', ...conflict },
         codeName: 'E_SESSION_DUPLICATE_HOLDER',
-        fix: 'Run the same command again when the machine is less busy. If ps stays slow, inspect cleo session board --lead before any other step.',
+        fix: 'Run the same command again when the machine is less busy. If ps still fails, inspect cleo session board --lead before any other step.',
       },
     );
   }

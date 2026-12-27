@@ -597,7 +597,10 @@ let rowTimeoutMs = 1000;
 /** The one longer wait after a timeout. Later rows start with it. */
 const SLOW_ROW_TIMEOUT_MS = 5000;
 
-/** {@link readProcessRow}, with `undefined` for a `ps` that never answered in time. */
+/**
+ * {@link readProcessRow}, with `undefined` for a `ps` that ran and named no process, failed or
+ * never answered in time. Whether the pid runs is then for {@link isPidAlive} to say.
+ */
 function queryProcessRow(pid: number): ProcessRow | null | undefined {
   if (process.platform === 'win32' || !Number.isInteger(pid) || pid <= 1) return null;
   try {
@@ -612,7 +615,7 @@ function queryProcessRow(pid: number): ProcessRow | null | undefined {
       }),
     ).trim();
     const match = /^(\d+)\s+(\S+\s+\S+\s+\S+\s+\S+\s+\S+)\s*(.*)$/.exec(out);
-    if (!match) return null;
+    if (!match) return undefined;
     const args = (match[3] ?? '').trim();
     return {
       entry: {
@@ -624,8 +627,9 @@ function queryProcessRow(pid: number): ProcessRow | null | undefined {
       args: args === '' ? null : args,
     };
   } catch (error) {
-    if (!(error instanceof Error && 'code' in error && error.code === 'ETIMEDOUT')) return null;
-    if (rowTimeoutMs >= SLOW_ROW_TIMEOUT_MS) return undefined;
+    const code = error instanceof Error && 'code' in error ? error.code : undefined;
+    if (code === 'ENOENT' || code === 'EACCES' || code === 'EPERM') return null;
+    if (code !== 'ETIMEDOUT' || rowTimeoutMs >= SLOW_ROW_TIMEOUT_MS) return undefined;
     rowTimeoutMs = SLOW_ROW_TIMEOUT_MS;
     return queryProcessRow(pid);
   }
@@ -1434,9 +1438,9 @@ function readLiveRow(pid: number): ProcessRow | null {
 }
 
 /**
- * The running ancestor that `ps` could not read in time for the live caller, or `null`
- * (T15970). {@link resolveTerminalKeys} then names no harness although there may be one.
- * A `ps` that is missing or refused is not reported: no harness is ever known there.
+ * The running ancestor that `ps` could not read for the live caller, or `null` (T15970).
+ * {@link resolveTerminalKeys} then names no harness although there may be one. A `ps` that is
+ * missing or that a sandbox does not let run is not reported: no harness is ever known there.
  */
 export function unreadAncestor(): number | null {
   const prefix = liveCallerPrefix();

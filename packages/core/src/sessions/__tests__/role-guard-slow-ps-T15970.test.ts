@@ -57,14 +57,14 @@ describe.skipIf(process.platform === 'win32')('a slow ps (T15970)', () => {
     await rm(root, { recursive: true, force: true });
   });
 
-  /** Every process is a claude that `ps` names after this many seconds. */
-  const slowPs = async (seconds: number) => {
+  const fakePs = async (script: string) => {
     const bin = join(root, 'bin');
     await mkdir(bin);
-    const answer = `sleep ${seconds}\necho '1 ${START} claude'`;
-    await writeFile(join(bin, 'ps'), `#!/bin/sh\n${answer}\n`, { mode: 0o755 });
+    await writeFile(join(bin, 'ps'), `#!/bin/sh\n${script}\n`, { mode: 0o755 });
     vi.stubEnv('PATH', `${bin}:${process.env['PATH']}`);
   };
+  /** Every process is a claude that `ps` names after this many seconds. */
+  const slowPs = (seconds: number) => fakePs(`sleep ${seconds}\necho '1 ${START} claude'`);
   const heldBy = (pid: number, key = harness(pid)) =>
     bindTerminalToSession(ID, root, [provider, key]);
   /** One write that names the session (CLEO_SESSION_ID) and one that finds it by conversation. */
@@ -101,6 +101,44 @@ describe.skipIf(process.platform === 'win32')('a slow ps (T15970)', () => {
         },
       });
   }, 60_000);
+
+  describe.each([
+    ['fails', 'exit 1'],
+    ['prints nothing', 'exit 0'],
+  ])('when ps %s', (_how, script) => {
+    it('refuses the second copy', async () => {
+      await fakePs(script);
+      await heldBy(process.pid);
+      for (const write of await writes())
+        expect(write).toMatchObject({
+          status: 'rejected',
+          reason: { details: { duplicateBinding: `unread pid ${process.ppid}` } },
+        });
+    });
+
+    it('knows the holder by its pid, also one started by name', async () => {
+      await fakePs(script);
+      const { key, ...rest } = harness(process.ppid);
+      const agent = `#agent=the-lead|${provider.key}|agent:the-lead`;
+      await heldBy(process.ppid, { ...rest, key: key.replace(`|${provider.key}`, agent) });
+      expect(await writes()).toMatchObject(allowed);
+    });
+  });
+
+  it('refuses another conversation of the holder process when ps fails', async () => {
+    await fakePs('exit 1');
+    await heldBy(process.ppid);
+    vi.stubEnv('CLAUDE_CODE_SESSION_ID', 'another');
+    await expect(assertSessionHolder(root, ID)).rejects.toMatchObject({
+      details: { duplicateBinding: `unread pid ${process.ppid}` },
+    });
+  });
+
+  it('refuses nobody where no ps can run', async () => {
+    vi.stubEnv('PATH', join(root, 'none'));
+    await heldBy(process.pid);
+    expect(await writes()).toMatchObject(allowed);
+  });
 
   it('counts a lead that was resumed by its session id alone as a holder', async () => {
     await slowPs(30);
