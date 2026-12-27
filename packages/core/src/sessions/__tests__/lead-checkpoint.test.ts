@@ -16,7 +16,7 @@ import { resolveGoalStartAuthority } from '../../goal/start-authority.js';
 import { writeLeadRecord } from '../../orchestrate/lead-records.js';
 import { leadRecordsDir } from '../../orchestrate/lead-records-dir.js';
 import { recordWorker } from '../../orchestrate/worker-records.js';
-import { drainWarnings } from '../../output.js';
+import { drainWarnings, takeWarningReceipt } from '../../output.js';
 import { writeProjectResumeAnchors } from '../../project-info.js';
 import { sessionStart, sessionStatus } from '../../session/engine-ops.js';
 import {
@@ -25,6 +25,7 @@ import {
   seedTasks,
   type TestDbEnv,
 } from '../../store/__tests__/test-db-helper.js';
+import { awaitBackgroundOps } from '../../store/background-ops.js';
 import { addLeadDirective } from '../../store/lead-directives.js';
 import {
   bindTerminalToSession,
@@ -981,7 +982,15 @@ echo '${JSON.stringify({ data: { repository } })}'
     await heartbeatProjectSession(env.tempDir, sessionId, Date.parse(before.at) + 120_000);
     return (await readLeadCrashCheckpoint(env.tempDir))?.at !== before.at;
   };
-  const notLead = () => drainWarnings()?.find((entry) => entry.code === 'W_LEAD_NOT_RECORDED');
+  /** The warnings of a command whose output was written, as the CLI confirms them. */
+  const printed = async () => {
+    const warnings = drainWarnings();
+    takeWarningReceipt()?.();
+    await awaitBackgroundOps();
+    return warnings;
+  };
+  const notLead = async () =>
+    (await printed())?.find((entry) => entry.code === 'W_LEAD_NOT_RECORDED');
 
   it.each([
     'lead',
@@ -990,20 +999,20 @@ echo '${JSON.stringify({ data: { repository } })}'
     vi.stubEnv('CLEO_AGENT_ROLE', role);
     seat(LEAD_HARNESS, 0.2);
     await heartbeatProjectSession(env.tempDir, LEAD);
-    expect(notLead()).toBeUndefined();
+    expect(await notLead()).toBeUndefined();
     expect(await refreshes()).toBe(true);
-    expect(notLead()).toBeUndefined();
+    expect(await notLead()).toBeUndefined();
   });
 
   it('T15942 a timed-out check is unknown: only the verified owner keeps saving, and nobody is warned', async () => {
     await heartbeatProjectSession(env.tempDir, LEAD);
     seat(LEAD_HARNESS, 5);
     expect(await refreshes()).toBe(true);
-    expect(notLead()).toBeUndefined();
+    expect(await notLead()).toBeUndefined();
     // Another conversation of the same session, and an owner no check ever verified.
     vi.stubEnv('CLAUDE_CODE_SESSION_ID', 'another-harness');
     expect(await refreshes()).toBe(false);
-    expect(notLead()).toBeUndefined();
+    expect(await notLead()).toBeUndefined();
     vi.stubEnv('CLAUDE_CODE_SESSION_ID', LEAD_HARNESS);
     const { seat: _, ...old } =
       (await env.accessor.getMetaValue<Record<string, unknown>>(LEAD_CHECKPOINT_KEY)) ?? {};
@@ -1063,14 +1072,14 @@ echo '${JSON.stringify({ data: { repository } })}'
     vi.stubEnv('CLEO_AGENT_ROLE', undefined);
     drainWarnings();
     await heartbeatProjectSession(env.tempDir, LEAD);
-    expect(notLead()?.message).toContain('the-lead');
+    expect((await notLead())?.message).toContain('the-lead');
     expect(await readLeadCrashCheckpoint(env.tempDir)).toBeNull();
     // An agent working under its own name never claimed to lead.
     const session = await getSession(LEAD, env.tempDir);
     if (!session) throw new Error('missing session');
     await env.accessor.upsertSingleSession({ ...session, agentHandle: 'reviewer' });
     await heartbeatProjectSession(env.tempDir, LEAD, Date.now() + 120_000);
-    expect(notLead()).toBeUndefined();
+    expect(await notLead()).toBeUndefined();
   });
 
   const nextTo = async (sessionId: string, conversation: string, name: string, parent?: string) => {
@@ -1096,7 +1105,7 @@ echo '${JSON.stringify({ data: { repository } })}'
       const beat = heartbeatLeadCheckpoint(env.tempDir, LEAD, at + afterMs, response.signal);
       setTimeout(() => response.abort(), 250);
       await beat;
-      return notLead()?.message;
+      return (await notLead())?.message;
     };
     expect(await command(0)).toBeUndefined();
     expect(await command(1000)).toContain('The live lead is the-lead');
@@ -1109,7 +1118,7 @@ echo '${JSON.stringify({ data: { repository } })}'
     const at = Date.now();
     await refreshLeadCrashCheckpoint(env.tempDir, LEAD, { external: true, nowMs: at });
     await heartbeatProjectSession(env.tempDir, LEAD, at + 1000);
-    expect(notLead()?.message).toContain('the-lead');
+    expect((await notLead())?.message).toContain('the-lead');
   });
 
   it('T15942 two sessions that are both not the lead are each told once', async () => {
@@ -1124,7 +1133,7 @@ echo '${JSON.stringify({ data: { repository } })}'
         await nextTo(sessionId, conversation, 'the-lead');
         drainWarnings();
         await heartbeatProjectSession(env.tempDir, sessionId, at + i * 1000);
-        told.push(!!notLead());
+        told.push(!!(await notLead()));
       }
     expect(told).toEqual([true, true, false, false, false, false]);
   });
@@ -1138,11 +1147,11 @@ echo '${JSON.stringify({ data: { repository } })}'
     vi.stubEnv('CLEO_AGENT_ID', 'sub');
     drainWarnings();
     await heartbeatProjectSession(env.tempDir, NEXT_LEAD);
-    expect(notLead()).toBeUndefined();
+    expect(await notLead()).toBeUndefined();
     // The lead itself, bound to that child, still is.
     vi.stubEnv('CLEO_AGENT_ID', 'the-lead');
     await heartbeatProjectSession(env.tempDir, NEXT_LEAD);
-    expect(notLead()?.message).toContain(NEXT_LEAD);
+    expect((await notLead())?.message).toContain(NEXT_LEAD);
   });
 
   it('T15942 names the command that moves the seat to this conversation, not its provider id', async () => {
@@ -1150,7 +1159,7 @@ echo '${JSON.stringify({ data: { repository } })}'
     vi.stubEnv('CLEO_AGENT_ROLE', undefined);
     drainWarnings();
     await heartbeatProjectSession(env.tempDir, LEAD);
-    const message = notLead()?.message;
+    const message = (await notLead())?.message;
     expect(message).toContain(
       'agentmbx identity claim the-lead --cli claude --session "$CLAUDE_CODE_SESSION_ID"',
     );
@@ -1180,7 +1189,7 @@ echo '${JSON.stringify({ data: { repository } })}'
       drainWarnings();
       const from = performance.now();
       await heartbeatProjectSession(env.tempDir, LEAD, at + afterMs);
-      return [performance.now() - from > 1400, drainWarnings()?.map(({ code }) => code) ?? []];
+      return [performance.now() - from > 1400, (await printed())?.map(({ code }) => code) ?? []];
     };
     expect(await run(0)).toEqual([true, ['W_LEAD_SEAT_UNVERIFIED']]);
     expect(await run(1000)).toEqual([false, []]);

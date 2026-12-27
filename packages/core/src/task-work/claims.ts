@@ -330,6 +330,7 @@ async function checksShell(
   const { NO_CONVERSATION, showNotice } = await import('../sessions/lead-notice.js');
   const caller = `${sessionId}:`;
   if (process.env.CLEO_AGENT_ROLE === 'lead') {
+    await showNotice(projectRoot, caller, nowMs, output);
     await showNotice(projectRoot, caller, nowMs, output, NO_CONVERSATION);
     return false;
   }

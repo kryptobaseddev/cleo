@@ -185,7 +185,10 @@ describe('a turn end keeps the bound session (T13962)', () => {
     vi.stubEnv('CLEO_ROOT', project);
     vi.stubEnv('CLEO_DIR', join(project, '.cleo'));
     const { heartbeatCliSession } = await import('../../dispatch/adapters/cli.js');
-    const { drainWarnings, formatSuccess } = await import('@cleocode/core/output');
+    const { drainWarnings, formatSuccess, takeWarningReceipt } = await import(
+      '@cleocode/core/output'
+    );
+    const { awaitBackgroundOps } = await import('@cleocode/core/store/background-ops');
     drainWarnings();
     const req: DispatchRequest = {
       gateway,
@@ -201,7 +204,11 @@ describe('a turn end keeps the bound session (T13962)', () => {
       success: true,
       data: {},
     }));
-    return formatSuccess(response.data, undefined, 'tasks.' + req.operation);
+    const envelope = formatSuccess(response.data, undefined, 'tasks.' + req.operation);
+    // The CLI confirms a notice once the envelope was written.
+    takeWarningReceipt()?.();
+    await awaitBackgroundOps();
+    return envelope;
   };
 
   it.each([

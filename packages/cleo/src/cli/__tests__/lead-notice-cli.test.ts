@@ -65,15 +65,15 @@ async function addSession(id: string, name: string | null, parent?: string) {
   } as Session);
 }
 
-/** Run one command as `session` inside `conversation`, and return its lead notices. */
-async function cleo(
+/** Run one command as `session` inside `conversation`, and return what it wrote. */
+async function run(
   session: string,
   conversation: string | null,
-  extra: Record<string, string> = {},
-  args = ['update', 'T1', '--note', 'Progress'],
+  extra: Record<string, string>,
+  args: string[],
+  closed = false,
 ) {
   const home = join(root, 'home');
-  const from = performance.now();
   const child = spawn(process.execPath, [join(PKG, 'bin/cleo.js'), ...args], {
     cwd: root,
     env: {
@@ -91,13 +91,30 @@ async function cleo(
       ...(conversation && { CLAUDE_CODE_SESSION_ID: conversation }),
       ...extra,
     },
-    stdio: ['ignore', 'pipe', 'ignore'],
+    stdio: ['ignore', 'pipe', 'pipe'],
   });
   let stdout = '';
+  let stderr = '';
   child.stdout.on('data', (chunk) => {
     stdout += chunk;
   });
+  child.stderr.on('data', (chunk) => {
+    stderr += chunk;
+  });
+  if (closed) child.stdout.destroy();
   await once(child, 'close');
+  return { stdout, stderr };
+}
+
+/** Run one command, and return its lead notices. */
+async function cleo(
+  session: string,
+  conversation: string | null,
+  extra: Record<string, string> = {},
+  args = ['update', 'T1', '--note', 'Progress'],
+) {
+  const from = performance.now();
+  const { stdout } = await run(session, conversation, extra, args);
   const reply = JSON.parse(stdout) as {
     success: boolean;
     meta: { warnings?: { code: string; message: string }[] };
@@ -185,6 +202,34 @@ describe.skipIf(!existsSync(join(PKG, 'dist/cli/index.js')))(
         'not being saved, because AgentMBX did not answer in time',
       );
       expect(await saved()).toBeUndefined();
+    }, 60_000);
+
+    it.each([
+      ['--field', '/data/task/id'],
+      ['--field', 'title'],
+      ['--output', 'id'],
+      ['--output', 'table'],
+      ['--output', 'silent'],
+      ['--summary'],
+      ['a closed output'],
+    ])('keeps the notice for the next command after %s %s', async (...flags) => {
+      seat('elsewhere');
+      const closed = flags[0] === 'a closed output';
+      const args = ['show', 'T1', ...(closed ? [] : flags)];
+      const { stdout, stderr } = await run(LEAD, 'here', {}, args, closed);
+      expect(stdout + stderr).not.toContain('not recorded as the lead');
+      const plain = [await cleo(LEAD, 'here', {}, ['show', 'T1']), await cleo(LEAD, 'here')];
+      expect(plain.map(({ codes }) => codes)).toEqual([['W_LEAD_NOT_RECORDED'], []]);
+    }, 60_000);
+
+    it('saves the lead at the turn end once AgentMBX answers within the full wait', async () => {
+      seat('here', 0.6);
+      expect(await saved()).toBeUndefined();
+      await cleo(LEAD, 'here');
+      expect(await saved()).toBeUndefined();
+      const stop = ['hook', 'stop', '--provider', 'claude-code', '--refresh-lead-checkpoint'];
+      await run(LEAD, 'here', {}, stop);
+      expect(await saved()).toBe(LEAD);
     }, 60_000);
 
     it('tells a declared lead too, and waits in full for only one command a minute', async () => {
