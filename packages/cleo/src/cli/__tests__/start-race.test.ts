@@ -1056,12 +1056,17 @@ describe('a worker that starts by name only in the lead’s conversation', () =>
         `cleo session resume ${LEAD} >${name}.json; echo $? >${name}.code; while [ ! -s ${other}.code ]; do sleep 0.1; done; cat ${name}.json; exit $(cat ${name}.code)`,
         { CLAUDE_CODE_SESSION_ID: name },
       );
-    const both = await Promise.all([resume('conv-one', 'conv-two'), resume('conv-two', 'conv-one')]);
+    const both = await Promise.all([
+      resume('conv-one', 'conv-two'),
+      resume('conv-two', 'conv-one'),
+    ]);
     const losers = both.filter((one) => one.code !== 0);
     expect(losers, both.map((one) => one.label).join('\n')).toHaveLength(1);
     const command = printed(losers[0]?.body.error.fix).at(-1);
     const loser = both[0] === losers[0] ? 'conv-one' : 'conv-two';
-    const own = await shell(`${command} >&2 && cleo claim T7001`, { CLAUDE_CODE_SESSION_ID: loser });
+    const own = await shell(`${command} >&2 && cleo claim T7001`, {
+      CLAUDE_CODE_SESSION_ID: loser,
+    });
     expect(own.code, own.label).toBe(0);
     expect(own.body.meta.sessionId, own.label).not.toBe(LEAD);
   }, 180_000);
