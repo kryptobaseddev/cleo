@@ -14,6 +14,7 @@ import {
   bindResumedSession,
   isDetachedScript,
   isSessionProvenGone,
+  listSessionBindingKeys,
   resolveBoundSession,
   SESSION_LIVE_TTL_MS,
   sessionLastSeenMs,
@@ -114,11 +115,22 @@ async function conflicts(root: string, target?: string) {
       groups.set(key, group);
     }
   }
+  const keys = target ? resolveTerminalKeys() : [];
+  const mine = new Set(keys.map((k) => k.key));
+  /** A session only this process runs: it never stands in the way of the caller's other one (T15876). */
+  const isOwn = async (id: string) => {
+    const stored = (await listSessionBindingKeys([id], root)).get(id) ?? [];
+    return (
+      stored.some((k) => (k.kind === 'agent' || k.kind === 'harness') && mine.has(k.key)) &&
+      !stored.some((k) => !mine.has(k.key) && isBindingProcessLive(k.key))
+    );
+  };
   for (const [role, ids] of groups) {
     if (ids.length < 2) continue;
     // The checkpoint wins while active. A dead session being resumed never displaces a live one.
     const live: string[] = [];
     for (const id of ids) {
+      if (target && id !== target && (await isOwn(id))) continue;
       // Expiry releases only the role. A live process still holds it even while idle.
       if (expired.has(id)) {
         if ((await sessionsHeldByBindings([id], root)).get(id) !== 'live-harness') continue;
@@ -147,7 +159,6 @@ async function conflicts(root: string, target?: string) {
     )
     .orderBy(sql`rowid`)
     .all();
-  const keys = target ? resolveTerminalKeys() : [];
   // A detached script of the recorded conversation is its holder's, whatever name it exports: no copy.
   const script = target !== undefined && (await isDetachedScript(target, root, keys));
   const caller = script
@@ -200,8 +211,14 @@ async function conflicts(root: string, target?: string) {
       )
         continue;
       const pid = bindingProcess(key)?.pid;
-      // A conversation without a process holds nothing against a caller that names the session.
-      if (target && !pid && key !== caller?.key && !recorded && resolveSessionIdFromEnv() === id)
+      // A conversation without a process holds nothing against a caller that names the session, and
+      // a caller's own key nothing against its process: a plain shell has one beside the other.
+      if (
+        target &&
+        !pid &&
+        key !== caller?.key &&
+        (mine.has(key) || (!recorded && resolveSessionIdFromEnv() === id))
+      )
         continue;
       if (target && pid && key !== caller?.key && key.split(/[#|]/)[0] !== first) continue;
       // The caller's own process: recorded when it acted by CLEO_SESSION_ID alone (T15922), or
@@ -333,6 +350,15 @@ export async function assertSessionHolder(
     !holderBinding && role === `agent:${process.env['CLEO_AGENT_ID']?.trim()}`
       ? `If you are another agent that inherited the name, first run 'cleo session end', then ${await startOwnSession()} Otherwise: `
       : '';
+  // Only the caller's own copy may be ended: one it tried to resume may be a crashed lead's (T15876).
+  const current = await resolveBoundSession(root, undefined, {
+    readOnly: true,
+    skipRestart: true,
+  }).catch(() => null);
+  const leave =
+    current?.session.id === id
+      ? `end your active copy with cleo session end --session ${id}`
+      : 'continue in the program that runs it';
   // @sync-invariant none:local-only duplicate resumed callers cannot act under a held identity
   throw new CleoError(
     ExitCode.SESSION_AMBIGUOUS,
@@ -342,7 +368,7 @@ export async function assertSessionHolder(
       codeName: 'E_SESSION_DUPLICATE_HOLDER',
       fix: holderBinding
         ? `Continue in the program that runs it (${holderBinding}). If that one is only a copy, close it, then repeat this command. Do not end the shared session. To work separately, ${await startOwnSession()}`
-        : `${separate}Inspect cleo session board --lead. If ${holder} is live, end your active copy with cleo session end --session ${id}. Otherwise retry cleo session resume ${id} after ${SESSION_LIVE_TTL_MS / 3_600_000} hours without a heartbeat.`,
+        : `${separate}Inspect cleo session board --lead. If ${holder} is live, ${leave}. Otherwise retry cleo session resume ${id} after ${SESSION_LIVE_TTL_MS / 3_600_000} hours without a heartbeat.`,
     },
   );
 }
