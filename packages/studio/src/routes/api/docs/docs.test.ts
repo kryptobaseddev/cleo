@@ -2,6 +2,7 @@ import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { type Actor, Akb, sqlite } from '@cleocode/akb-core';
+import type { BlobAttachment } from '@cleocode/contracts';
 import type { KnowledgeRecord, KnowledgeSearch } from '@cleocode/contracts/docs-library.js';
 import { observeBrain } from '@cleocode/core/memory/retrieval/observe';
 import { createAttachmentStore } from '@cleocode/core/store/attachment-store';
@@ -54,29 +55,38 @@ afterEach(() => {
   rmSync(root, { recursive: true, force: true });
 });
 
-function event(query: string, init?: RequestInit) {
+function blob(bytes: Buffer, mime = 'text/markdown'): Omit<BlobAttachment, 'sha256'> {
+  return { kind: 'blob', storageKey: '', mime, size: bytes.byteLength };
+}
+
+function event(query: string, init?: RequestInit): Parameters<typeof GET>[0] {
   const url = new URL('http://localhost/api/docs?' + query);
+  const active = projects[0];
+  const path = getTasksDbPath(active.projectPath);
   return {
     url,
     getClientAddress: () => '127.0.0.1',
     request: new Request(url, init),
-    locals: { projectCtx: { ...projects[0], tasksDbExists: true, brainDbExists: true } },
-  } as Parameters<typeof GET>[0];
+    locals: {
+      projectCtx: {
+        ...active,
+        tasksDbPath: path,
+        brainDbPath: path,
+        tasksDbExists: true,
+        brainDbExists: true,
+      },
+    },
+  };
 }
 
 it('keeps identical slugs distinct, reads live heads and rejects stale or wrong-project writes', async () => {
   for (const { projectId, projectPath } of projects) {
     const bytes = Buffer.from('# ' + projectId + ' orchard\n\n[[guide]]\n');
     await withStudioProjectScope(projectPath, () =>
-      createAttachmentStore().put(
-        bytes,
-        { kind: 'blob', storageKey: '', mime: 'text/markdown', size: bytes.byteLength },
-        'task',
-        'T100',
-        'test',
-        projectPath,
-        { slug: 'orchard-page', type: 'note' },
-      ),
+      createAttachmentStore().put(bytes, blob(bytes), 'task', 'T100', 'test', projectPath, {
+        slug: 'orchard-page',
+        type: 'note',
+      }),
     );
   }
   const search: KnowledgeSearch = await (await GET(event('source=page&q=orchard'))).json();
@@ -106,6 +116,9 @@ it('keeps identical slugs distinct, reads live heads and rejects stale or wrong-
   await expect(
     GET(event(url, { headers: { origin: 'https://other.example' } })),
   ).rejects.toMatchObject({ status: 403 });
+  await expect(GET(event(url, { headers: { host: 'other.example' } }))).rejects.toMatchObject({
+    status: 403,
+  });
 });
 
 it('finds identical heads across projects and refuses a reassigned project path', async () => {
@@ -114,15 +127,10 @@ it('finds identical heads across projects and refuses a reassigned project path'
   );
   for (const { projectPath } of projects) {
     await withStudioProjectScope(projectPath, () =>
-      createAttachmentStore().put(
-        bytes,
-        { kind: 'blob', storageKey: '', mime: 'text/markdown', size: bytes.byteLength },
-        'task',
-        'T100',
-        'test',
-        projectPath,
-        { slug: 'manual', type: 'note' },
-      ),
+      createAttachmentStore().put(bytes, blob(bytes), 'task', 'T100', 'test', projectPath, {
+        slug: 'manual',
+        type: 'note',
+      }),
     );
   }
   const doc: KnowledgeRecord = await (await GET(event('project=alpha&id=manual'))).json();
@@ -174,7 +182,7 @@ it('preserves standalone HTML fragments through an inline update', async () => {
   await withStudioProjectScope(projectPath, () =>
     createAttachmentStore().put(
       bytes,
-      { kind: 'blob', storageKey: '', mime: 'text/html', size: bytes.byteLength },
+      blob(bytes, 'text/html'),
       'task',
       'T100',
       'test',

@@ -189,4 +189,21 @@
   .studio-main:focus {
     outline: none;
   }
+
+  @media (width <= 640px) {
+    .studio-header {
+      flex-wrap: wrap;
+      height: auto;
+      padding: var(--space-2) var(--space-4);
+      gap: var(--space-2);
+    }
+
+    .studio-nav {
+      flex-basis: 100%;
+    }
+
+    .studio-main {
+      padding: var(--space-4);
+    }
+  }
 </style>

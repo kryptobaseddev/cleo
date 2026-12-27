@@ -245,8 +245,9 @@ describe('T14197 — docs full-text index', () => {
     for (let n = 0; n < 15; n++) {
       const slug = 3000 + n;
       const start = performance.now();
-      expect(await searchDocsFts(projectRoot, `marker${slug}`, 10)).toEqual([`doc-${slug}`]);
+      const hits = await searchDocsFts(projectRoot, `marker${slug}`, 10);
       repeats.push(performance.now() - start);
+      expect(hits).toEqual([`doc-${slug}`]);
     }
     process.stdout.write(
       `docs-fts: 15 distinct indexed lookups, median ms ${repeats.sort((a, b) => a - b)[7]}\n`,

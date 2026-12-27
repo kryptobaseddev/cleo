@@ -22,6 +22,10 @@ import { runCleoCli } from '$lib/server/spawn-cli.js';
 import type { RequestHandler } from './$types';
 
 type Project = ReturnType<typeof listRegisteredProjects>[number];
+type DocsEvent = Pick<
+  Parameters<RequestHandler>[0],
+  'url' | 'request' | 'locals' | 'getClientAddress'
+>;
 const headers = { 'cache-control': 'private, no-store', 'x-content-type-options': 'nosniff' };
 const batch = 25;
 
@@ -33,6 +37,7 @@ function local(url: URL, request: Request, address: string) {
   if (
     !['127.0.0.1', '::1', '::ffff:127.0.0.1'].includes(address) ||
     !['127.0.0.1', 'localhost', '[::1]'].includes(url.hostname) ||
+    (request.headers.has('host') && request.headers.get('host') !== url.host) ||
     request.headers.get('sec-fetch-site') === 'cross-site' ||
     (request.headers.has('origin') && request.headers.get('origin') !== url.origin)
   )
@@ -76,7 +81,7 @@ async function openRecord(
   if (source === 'memory') {
     const result = await fetchBrainEntries(root, { ids: [id] });
     const entry = result.results[0];
-    if (!entry) return null;
+    if (!entry?.data || typeof entry.data !== 'object') return null;
     const content = JSON.stringify(entry.data, null, 2);
     const fields: Record<string, string> = {};
     for (const [key, value] of Object.entries(entry.data)) {
@@ -212,7 +217,7 @@ async function searchProject(p: Project, params: URLSearchParams, result: Knowle
 }
 
 /** List and search registered projects, or dereference one project-qualified result. */
-export const GET: RequestHandler = async ({ url, request, getClientAddress }) => {
+export const GET = async ({ url, request, getClientAddress }: DocsEvent) => {
   local(url, request, getClientAddress());
   const params = url.searchParams;
   const project = params.get('project');
@@ -252,7 +257,7 @@ export const GET: RequestHandler = async ({ url, request, getClientAddress }) =>
 const saving = new Set<string>();
 
 /** Only the selected project can be edited. The hook also requires a same-origin mutation. */
-export const POST: RequestHandler = async ({ url, request, locals, getClientAddress }) => {
+export const POST = async ({ url, request, locals, getClientAddress }: DocsEvent) => {
   local(url, request, getClientAddress());
   const project = url.searchParams.get('project');
   const slug = url.searchParams.get('id') ?? '';

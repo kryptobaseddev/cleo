@@ -400,8 +400,13 @@ export async function browseDocs(
   const term = query.trim();
   const { limit = 100, offset = 0 } = filter;
   let take = Math.max(32, limit + offset);
-  let slugs = term ? await searchDocsFts(projectRoot, term, take) : null;
-  if (term && slugs === null) throw new Error('Document index unavailable');
+  async function ranked() {
+    const hits = await searchDocsFts(projectRoot, term, take);
+    // @sync-invariant none:local-only unavailable derived FTS reads must not look like empty results
+    if (hits === null) throw new Error('Document index unavailable');
+    return hits;
+  }
+  let slugs = term ? await ranked() : null;
   const { native } = await bindTasksDomain(projectRoot);
   let docs = currentCatalog(projectRoot, native)?.docs;
   if (!docs) {
@@ -430,7 +435,6 @@ export async function browseDocs(
     }
     if (!slugs || slugs.length < take || matches.length >= limit) return matches;
     take *= 2;
-    slugs = await searchDocsFts(projectRoot, term, take);
-    if (!slugs) throw new Error('Document index unavailable');
+    slugs = await ranked();
   }
 }
