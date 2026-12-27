@@ -281,7 +281,7 @@ const _lossReported = new Set<string>();
  * again; report a repair that may have lost rows; and refuse a store emptied to zero bytes,
  * which SQLite would open as a new one (T15933).
  */
-async function assertStoreUsable(path: string): Promise<void> {
+async function assertStoreUsable(path: string, scope: DualScope): Promise<void> {
   const notice = readStoreDamageNotice(path);
   // @sync-invariant none:local-only corrupt local store opening or recovery was refused
   if (notice?.state === 'stopped') throw storeCorruptError(path, new Error(notice.message));
@@ -292,7 +292,7 @@ async function assertStoreUsable(path: string): Promise<void> {
       // @sync-invariant none:local-only reports an earlier local repair; no replicated write rejection
       code: 'W_DB_POSSIBLE_LOSS',
       severity: 'warn',
-      message: `Recovered with possible loss on ${notice.at}. ${notice.message} Once checked: cleo doctor repair-store --acknowledge-loss`,
+      message: `Recovered with possible loss on ${notice.at}. ${notice.message} Once checked: cleo doctor repair-store${scope === 'global' ? ' --global' : ''} --acknowledge-loss`,
       context: { target: path, quarantineDir: notice.quarantineDir },
     });
   }
@@ -1355,7 +1355,7 @@ async function openDedicatedDualScopeDb(
 
   execution?.assertActive();
   // T13258: constructNativeDb never opens a store file a restore is replacing.
-  await assertStoreUsable(dbPath);
+  await assertStoreUsable(dbPath, scope);
   const nativeDb = constructNativeDb(dbPath);
 
   // Every operation after construction is wrapped so any exception —
@@ -1663,7 +1663,7 @@ export async function openDualScopeDbAtPath(
       // the open falls back to a plain handle (T15378, constructNativeDb).
       execution?.assertActive();
       // T13258: constructNativeDb never opens a store file a restore is replacing.
-      await assertStoreUsable(normalizedPath);
+      await assertStoreUsable(normalizedPath, scope);
       const nativeDb = constructNativeDb(normalizedPath);
       openingNative = nativeDb;
 

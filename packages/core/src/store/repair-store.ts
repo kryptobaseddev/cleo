@@ -107,16 +107,18 @@ export async function repairStoresFromDoctor(
   return stores;
 }
 
-/** Acknowledge possible loss with the same store selection as {@link repairStoresFromDoctor}. */
+/** Acknowledge one store. Outside a project only the global store applies. */
 export async function acknowledgeStoreLossFromDoctor(
   opts: Pick<StoreRepairOptions, 'projectRoot' | 'scope'>,
 ): Promise<StoreDamageNotice[]> {
   const { resolveDualScopeDbPath } = await import('./dual-scope-db.js');
   const { resolveAuditActor } = await import('./sync/write-actor.js');
   const project = opts.scope === 'global' ? undefined : await projectStorePath(opts.projectRoot);
-  return [resolveDualScopeDbPath('global'), project].flatMap(
-    (target) => (target && acknowledgeStoreLoss(target, resolveAuditActor())) || [],
+  const notice = acknowledgeStoreLoss(
+    project ?? resolveDualScopeDbPath('global'),
+    resolveAuditActor(),
   );
+  return notice ? [notice] : [];
 }
 
 /** The table that shows at a glance whether a store kept its contents. */
