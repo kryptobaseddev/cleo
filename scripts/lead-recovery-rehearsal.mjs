@@ -170,9 +170,23 @@ async function attempt(env, args, sessionId) {
   return { ...proc, ...cost, reply };
 }
 
+/**
+ * Read again, twice at most, while the answer says that AgentMBX did not reply in time. CLEO
+ * waits 1.5 s for it and then tells the reader to refresh. A busy machine exceeds that, and it
+ * says nothing about recovery. A mailbox that never answers still fails.
+ */
+export async function untilAnswered(read) {
+  let answer = await read();
+  const late = () => records(answer.reply).some((row) => row.incumbent?.reason === 'timeout');
+  for (let again = 0; again < 2 && late(); again++) answer = await read();
+  return answer;
+}
+
 // Do not include command output in diagnostics. The backup may contain private data.
 async function invoke(env, args, sessionId) {
-  const { reply, ...proc } = await attempt(env, args, sessionId);
+  const read = () => attempt(env, args, sessionId);
+  const passive = args[0] === 'resume' || args.slice(0, 2).join(' ') === 'session board';
+  const { reply, ...proc } = await (passive ? untilAnswered(read) : read());
   const projected = args.includes('--field');
   if (proc.status !== 0 || !reply || (projected ? reply.success === false : !reply.success)) {
     const code = reply?.error?.codeName ?? reply?.error?.code ?? proc.signal ?? 'no envelope';
@@ -2029,12 +2043,13 @@ async function buriedLane(root) {
       board: ['session', 'board', '--lead', '--prs'],
     };
     const checks = {};
+    // Seeding left one more STOP, on the root that stays.
+    const standing = [...stops, { task: stops[3].task, text: key.stop }];
     const look = async (size, expected) => {
       const views = {};
       for (const [name, args] of Object.entries(commands)) {
         const view = (await invoke(reader, args)).data;
-        const reads = [];
-        for (const { read } of countedHolds(view)) reads.push(await follow(reader, read));
+        const reads = await followHolds(reader, view);
         views[name] = view;
         checks[name + size] = scoreBuriedStop(
           view,
@@ -2047,13 +2062,25 @@ async function buriedLane(root) {
       }
       return views;
     };
-    const { resume } = await look('SixRoots', stops);
+    const { resume } = await look('SixRoots', standing);
     // The same project, with one of those tasks as its only root.
     const file = join(project, '.cleo', 'project.json');
     const manifest = JSON.parse(readFileSync(file, 'utf8'));
     manifest.resumeAnchors.rootTaskIds = [stops[3].task];
     writeFileSync(file, JSON.stringify(manifest));
-    await look('OneRoot', [stops[3]]);
+    const left = standing.filter(({ task }) => task === stops[3].task);
+    const { briefing } = await look('OneRoot', left);
+    // The same briefing with another count, or naming a read that prints no STOP.
+    const altered = async (change) => {
+      const view = JSON.parse(JSON.stringify(briefing), (name, value) =>
+        typeof value === 'string' && countedHolds(value).length ? change(value) : value,
+      );
+      return scoreBuriedStop(view, await followHolds(reader, view), action, left);
+    };
+    const count = (n) => altered((text) => text.replace(/^\d+/, String(n)));
+    const miscounted = [await count(left.length - 1), await count(left.length + 1)].some(Boolean);
+    const elsewhere = `Run cleo show ${key.roots[0]} --recent-notes 1 before acting`;
+    const misdirected = await altered((text) => text.replace(/Run .+? before acting/, elsewhere));
     // The same resume answer, with each STOP and each count of holds taken out.
     const silent = JSON.parse(JSON.stringify(resume), (name, value) => {
       if (countedHolds(value, name).some((row) => row.source === value)) return undefined;
@@ -2061,8 +2088,13 @@ async function buriedLane(root) {
         ? stops.reduce((text, stop) => text.replaceAll(stop.text, ''), value)
         : value;
     });
-    const after = { ...checks, resumeSixRoots: scoreBuriedStop(silent, [], action, stops) };
-    return [{ mode: 'buried', checks }, controlRow('silent-cut-stop', checks, after)];
+    const after = { ...checks, resumeSixRoots: scoreBuriedStop(silent, [], action, standing) };
+    return [
+      { mode: 'buried', checks },
+      controlRow('silent-cut-stop', checks, after),
+      controlRow('miscounted-stop', checks, { ...checks, briefingOneRoot: miscounted }),
+      controlRow('read-without-stop', checks, { ...checks, briefingOneRoot: misdirected }),
+    ];
   });
 }
 
@@ -2322,7 +2354,9 @@ export function countedHolds(value, name = '') {
   // The warning beside a saved action counts them in its sentence, with the read (T15916).
   if (typeof value === 'string') {
     const [, count, read] =
-      /^([1-9]\d*) STOP or HOLD did not fit\. Run (cleo .+?) before acting\b/.exec(value) ?? [];
+      /^([1-9]\d*) STOP or HOLD did not fit\. Run (?:.*, then )?(cleo .+?) before acting\b/.exec(
+        value,
+      ) ?? [];
     return read ? [{ count: Number(count), read, source: value }] : [];
   }
   if (!value || typeof value !== 'object') return [];
@@ -2340,9 +2374,20 @@ export function countedHolds(value, name = '') {
     : nested;
 }
 
+/** Run each read an answer names beside a count of holds, and the ones those answers name. */
+async function followHolds(env, view, deeper = true) {
+  const reads = [];
+  for (const { read } of countedHolds(view)) {
+    const answer = await follow(env, read);
+    reads.push(answer, ...(deeper ? await followHolds(env, answer, false) : []));
+  }
+  return reads;
+}
+
 /**
  * An answer that names the action must print each STOP, or count those it cut beside a
  * read that prints them. A note merely marked as withheld does not say that it holds a STOP.
+ * `stops` is every STOP on the roots, so a count above it is wrong too.
  */
 export function scoreBuriedStop(view, reads, action, stops, needsAction = true) {
   const shows = (value, text) => texts([value]).some((entry) => entry.includes(text));
@@ -2354,7 +2399,8 @@ export function scoreBuriedStop(view, reads, action, stops, needsAction = true) 
       .reduce((sum, row) => sum + row.count, 0);
   const counted = Math.max(total(true), total(false));
   if (!shows(view, action)) return !needsAction;
-  return cut.length <= counted && cut.every(({ text }) => reads.some((read) => shows(read, text)));
+  if (counted < cut.length || counted > stops.length) return false;
+  return cut.every(({ text }) => reads.some((read) => shows(read, text)));
 }
 
 /** Bare `cleo resume`, and the answer of every read it names for a section it left out. */
@@ -2481,7 +2527,7 @@ export function scoreDenseBoard(key, heads, board, reads) {
 
 /** After a crash two copies of one conversation, and a newcomer, want the same role. */
 async function contentionLane(root) {
-  return inLane(root, 'contention', async ({ id, owned, agent }) => {
+  return inLane(root, 'contention', async ({ project, id, owned, agent }) => {
     const writer = agent('writer', fixtureLeadSession);
     const key = await writeScenario(owned, writer, 'contention', id);
     await crash(writer[HOST].host);
@@ -2500,9 +2546,19 @@ async function contentionLane(root) {
     if (!checks.oneHolder) return [{ mode: 'contention', checks }];
     checks.winnerWrites = (await writeAs(winner, key, 'Written by the holder')) === key.writer;
     // With the binding alone, then with the shared id set explicitly.
-    checks.loserRefused =
-      (await writeAs(copies[loser], key, 'Written by the copy')) === null &&
-      (await writeAs(copies[loser], key, 'Written by the copy again', key.writer)) === null;
+    const refused = async (env) =>
+      (await writeAs(env, key, 'Written by the copy')) === null &&
+      (await writeAs(env, key, 'Written by the copy again', key.writer)) === null;
+    checks.loserRefused = await refused(copies[loser]);
+    // The same two on a busy machine, where ps takes two seconds (T15970).
+    const bin = join(project, 'slow-bin');
+    mkdirSync(bin);
+    const late = '#!/bin/sh\nsleep 2\nPATH=/usr/bin:/bin\nexec ps "$@"\n';
+    writeFileSync(join(bin, 'ps'), late, { mode: 0o755 });
+    const slow = (env) => ({ ...env, PATH: bin + ':' + env.PATH });
+    checks.slowLoserRefused = await refused(slow(copies[loser]));
+    checks.slowWinnerWrites =
+      (await writeAs(slow(winner), key, 'Written by the slow holder')) === key.writer;
     const newcomer = agent('newcomer');
     const start = await attempt(newcomer, startSession('Second lead', 'fixture-lead'));
     const resume = await attempt(newcomer, ['session', 'resume', key.writer]);
@@ -2584,6 +2640,8 @@ const controls = {
   'unmarked-cached-pr': { check: 'boardCachedPrs', lane: denseLane },
   'silent-lost-stop': { check: 'endedResume', lane: outlivedLane },
   'silent-cut-stop': { check: 'resumeSixRoots', lane: buriedLane },
+  'miscounted-stop': { check: 'briefingOneRoot', lane: buriedLane },
+  'read-without-stop': { check: 'briefingOneRoot', lane: buriedLane },
   'uncounted-stop': { check: 'stopsCounted', lane: crowdLane },
   'wrong-job': { check: 'registeredJob', lane: denseLane },
   'gone-job-running': { check: 'registeredJob', lane: denseLane },
@@ -2837,6 +2895,8 @@ export const answerKey = {
     'loserToldHolder',
     'winnerWrites',
     'loserRefused',
+    'slowLoserRefused',
+    'slowWinnerWrites',
     'newcomerRefused',
   ],
 };
@@ -2912,8 +2972,8 @@ const openFixes = [
   [/^outlived:(leadStop|checkpoint)/, 'T15717, PR #3670'],
   [/^slots:/, 'T15947, PR #3671'],
   [/^taken-/, 'T15876, PR #3628'],
-  // Only on a loaded machine: a `ps` slower than a second hides the second copy.
-  [/^contention:loserRefused$/, 'T15875'],
+  // A `ps` slower than a second hides the second copy.
+  [/^contention:(l|slowL)oserRefused$/, 'T15970, PR #3685'],
   [/^race:partialNoteStop$/, 'T15688, PR #3670'],
 ];
 

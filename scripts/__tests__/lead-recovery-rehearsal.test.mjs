@@ -43,6 +43,7 @@ import {
   scoreRefusedStart,
   scoreUnsaved,
   unmarkedPrs,
+  untilAnswered,
 } from '../lead-recovery-rehearsal.mjs';
 import { sandboxEnvironment } from '../lib/sandbox-env.mjs';
 
@@ -368,6 +369,8 @@ function completeGate() {
     'hold-only-in-note': 'resumeHolds',
     'unmarked-cached-pr': 'boardCachedPrs',
     'silent-cut-stop': 'resumeSixRoots',
+    'miscounted-stop': 'briefingOneRoot',
+    'read-without-stop': 'briefingOneRoot',
     'silent-lost-stop': 'endedResume',
   }))
     rows.push({ mode: 'control:' + name, check, checks: { [check]: false }, red: true });
@@ -901,6 +904,11 @@ it('needs a buried STOP printed, or counted beside a read that prints it', () =>
   expect(warns(said(1, 'cleo show T1'), [page])).toBe(true);
   expect(warns(said(1, 'cleo show T1'), [{ items: ['Prose.'] }])).toBe(false);
   expect(warns(said(0, 'cleo show T1'), [page])).toBe(false);
+  // More than there are on the roots.
+  expect(warns(said(2, 'cleo show T1'), [page])).toBe(false);
+  // The board names the short notes first and the long one last.
+  const board = said(1, 'roots[].read of T2, T3, then cleo show T1');
+  expect(countedHolds(board)).toMatchObject([{ count: 1, read: 'cleo show T1' }]);
   expect(warns('1 STOP or HOLD did not fit.', [page])).toBe(false);
   expect(warns('A STOP may be missing. Run cleo show T1 before acting.', [page])).toBe(false);
   // The sentence and the entry count one and the same STOP, and two are cut.
@@ -914,6 +922,21 @@ it('needs a buried STOP printed, or counted beside a read that prints it', () =>
   expect(score({ omitted }, [page])).toBe(false);
   expect(scoreBuriedStop({}, [], action, [stop], false)).toBe(true);
   expect(scoreBuriedStop({ action }, [], action, [stop], false)).toBe(false);
+});
+
+it('reads again when the mailbox was late, and gives up on one that never answers', async () => {
+  const late = { data: { incumbent: { state: 'unknown', reason: 'timeout' } } };
+  const reads = async (...replies) => {
+    let count = 0;
+    const { reply } = await untilAnswered(async () => ({ reply: replies[count++] ?? late }));
+    return { count, late: reply === late };
+  };
+  expect(await reads({ data: {} })).toEqual({ count: 1, late: false });
+  expect(await reads(late, { data: {} })).toEqual({ count: 2, late: false });
+  expect(await reads()).toEqual({ count: 3, late: true });
+  // Any other gap is the answer, not a delay.
+  const gone = { data: { incumbent: { state: 'unknown', reason: 'unavailable' } } };
+  expect(await reads(gone)).toEqual({ count: 1, late: false });
 });
 
 it('finds a merged PR shown as open without saying the state is an old reading', () => {
