@@ -37,6 +37,8 @@ vi.mock('node:fs', async (importOriginal) => {
   return {
     ...actual,
     existsSync: vi.fn((path: string) => {
+      // Absent, like the file on disk that the real statSync would look for.
+      if (typeof path === 'string' && path.includes('settings.local.json')) return false;
       if (typeof path === 'string' && path.includes('.claude')) return true;
       if (typeof path === 'string' && path.includes('.mcp.json')) return false;
       if (typeof path === 'string' && path.includes('CLAUDE.md')) return false;
@@ -306,7 +308,7 @@ describe('ClaudeCodeInstallProvider', () => {
       const result = await installProvider.install({
         projectDir: '/tmp/test-project',
       });
-      expect(result.success).toBe(true);
+      expect(result.success, String(result.details?.settingsErrors)).toBe(true);
       expect(result.installedAt).toBeTruthy();
       expect(typeof result.instructionFileUpdated).toBe('boolean');
     });
