@@ -4216,6 +4216,29 @@ async function readLeadContinuity(
 }
 
 /**
+ * Name the command that installs the Claude question hooks when a missing one
+ * may be why the wait is unknown (T15705). The state itself stays unknown.
+ */
+async function withQuestionHookFix<T extends { state: string }>(projectRoot: string, wait: T) {
+  if (wait.state !== 'unknown') return wait;
+  try {
+    const { inspectHeavyCommandHooks, isHeavyHookProblem } = await import(
+      '../resources/heavy-command-hook-delivery.js'
+    );
+    const { inspections } = await inspectHeavyCommandHooks(projectRoot, {
+      providers: ['claude-code'],
+      gitChecks: false,
+    });
+    const problem = inspections.find(isHeavyHookProblem);
+    return problem?.remedy
+      ? { ...wait, hooks: problem.state, fix: problem.remedy.replace(/^run: /, '') }
+      : wait;
+  } catch {
+    return wait; // The adapters module did not load; doctor reports that.
+  }
+}
+
+/**
  * Read the machine snapshot or, when absent, the project's historical lead note.
  *
  * @remarks
@@ -4235,7 +4258,10 @@ export async function readLeadCheckpointRecovery(projectRoot: string, previous =
   if (snapshot) {
     // The snapshot is a copy. What stands now is read now.
     const { standingHoldCounts } = await import('../store/lead-directives.js');
-    return { ...snapshot, ...(await standingHoldCounts(projectRoot)) };
+    const holds = await standingHoldCounts(projectRoot);
+    if (previous) return { ...snapshot, ...holds };
+    const ownerWait = await withQuestionHookFix(projectRoot, snapshot.ownerWait);
+    return { ...snapshot, ownerWait, ...holds };
   }
 
   // The accessor also returns null for malformed JSON. Distinguish it from a missing row.
@@ -4245,7 +4271,10 @@ export async function readLeadCheckpointRecovery(projectRoot: string, previous =
     .get(key);
   // Only a current read may report the live seat. Use the observation without a link back here.
   const read = previous ? undefined : await readLeadWithWait(projectRoot, true, false, false);
-  const live = read && { checkpoint: null, ownerWait: read.observedWait };
+  const live = read && {
+    checkpoint: null,
+    ownerWait: await withQuestionHookFix(projectRoot, read.observedWait),
+  };
   const unavailable = (reason: string, fix = 'cleo session board --lead') => ({
     source: 'unavailable' as const,
     ...live,
@@ -4315,8 +4344,10 @@ export async function readLeadCheckpointRecovery(projectRoot: string, previous =
     ...(view.clipped && { clipped: view.clipped }),
     ...(view.omitted?.length && { omitted: view.omitted }),
   };
-  if (Buffer.byteLength(JSON.stringify(fallback)) <= checkpoints.LEAD_CHECKPOINT_MAX_BYTES)
-    return fallback;
+  // The install command yields to the saved intent when both do not fit.
+  for (const item of [fallback, { ...fallback, ownerWait: read.observedWait }])
+    if (Buffer.byteLength(JSON.stringify(item)) <= checkpoints.LEAD_CHECKPOINT_MAX_BYTES)
+      return item;
   return unavailable(reason + ' The historical checkpoint exceeds the read budget.', fix);
 }
 

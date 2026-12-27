@@ -15,21 +15,31 @@ import {
 } from 'node:fs';
 import { createRequire } from 'node:module';
 import { tmpdir } from 'node:os';
-import { basename, join } from 'node:path';
+import { basename, join, parse } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { WarningCollector, withWarningCollector } from '@cleocode/lafs';
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import { drainWarnings } from '../../output.js';
+import { resolveProjectByCwd } from '../../paths.js';
 import { snapshotAfterSessionEnd } from '../../sessions/session-end-snapshot.js';
+import { probeDb } from '../../system/project-health.js';
 import { recoverProjectStore } from '../backup-recover.js';
+import { auditAgentRegistryKeys } from '../credential-transfer.js';
 import {
   _resetDualScopeDbCache,
+  assertGlobalStoreNotStopped,
   getDualScopeNativeDb,
   openDualScopeDbAtPath,
   resolveDualScopeDbPath,
 } from '../dual-scope-db.js';
+import { listLlmAccountRowsSync } from '../llm-accounts-accessor.js';
 import { acquireLock } from '../lock.js';
-import { assertDoctorStoreIntegrity, storeEmptied } from '../open-cleo-db.js';
+import {
+  assertDoctorStoreIntegrity,
+  openCleoDbImmutable,
+  openCleoDbSnapshot,
+  storeEmptied,
+} from '../open-cleo-db.js';
 import { advanceStoreGeneration, readStoreGeneration } from '../recover-malformed-db.js';
 import {
   acknowledgeStoreLossFromDoctor,
@@ -38,9 +48,9 @@ import {
   repairStoresFromDoctor,
 } from '../repair-store.js';
 import { assertRepairQuiescent, repairFileHash } from '../repair-store-files.js';
-import { readStoreDamageNotice } from '../restore-marker.js';
+import { assertStoreKeepsWal, readStoreDamageNotice } from '../restore-marker.js';
 import { getNativeTasksDb, resetDbState } from '../sqlite.js';
-import { loadSqliteVecExtension } from '../sqlite-native.js';
+import { loadSqliteVecExtension, openNativeDatabase } from '../sqlite-native.js';
 import { OWNER_STORE_REWRITE_AUDIT_FILE } from '../worktree-isolation-guard.js';
 import { createTestDb, type TestDbEnv } from './test-db-helper.js';
 
@@ -54,6 +64,7 @@ const proc = vi.hoisted(() => ({
   state: 'S',
   exitAfterProbe: false,
   scans: 0,
+  creating: '',
 }));
 vi.mock('node:timers/promises', async (original) => {
   const timers = await original<typeof import('node:timers/promises')>();
@@ -87,7 +98,11 @@ vi.mock('node:fs', async (original) => {
         });
       if (proc.enabled && (args[0] === '/proc/self' || args[0] === '/proc/424242'))
         return fs.statSync(proc.statPath);
-      return fs.statSync(...args);
+      const stat = fs.statSync(...args);
+      // Another process fills the main file of the store it creates right after this look.
+      if (proc.creating && args[0] === `${proc.creating}-wal`)
+        fs.writeFileSync(proc.creating, 'page one');
+      return stat;
     },
     readFileSync: (...args: Parameters<typeof fs.readFileSync>) => {
       if (proc.enabled && args[0] === '/proc/locks') return '';
@@ -367,6 +382,7 @@ it.each([
     ...(failure === 'spawn failure' ? { error: new Error('injected lsof spawn failure') } : {}),
   };
   const probe = vi.spyOn(await import('node:child_process'), 'spawnSync').mockReturnValue(result);
+  probe.mockClear(); // the file-wide mock keeps earlier tests' calls
   const started = Date.now();
   let now = started;
   const clock = vi.spyOn(Date, 'now').mockImplementation(() => now);
@@ -1662,14 +1678,15 @@ CREATE TABLE "vectors_vector_chunks00"(rowid PRIMARY KEY,vectors BLOB NOT NULL);
     expect(repairFileHash(live)).toBe(before);
   });
 
-  it('returns E_STORE_IN_USE when a failed open finds a live store holder', async () => {
+  it('reports damage, and what to close first, when a failed open finds a live store holder', async () => {
     damageIndex('__drizzle_migrations');
     const held = new DatabaseSync(live, { readOnly: true });
     held.exec('BEGIN; SELECT name FROM sqlite_schema LIMIT 1');
     try {
+      // T15933 AC1: "in use" alone hid the damage from every caller that tolerates a busy store.
       await expect(openDualScopeDbAtPath('project', live)).rejects.toMatchObject({
-        codeName: 'E_STORE_IN_USE',
-        fix: expect.stringContaining('normal shutdown'),
+        codeName: 'E_DB_CORRUPT',
+        fix: expect.stringMatching(/normal shutdown.*Then run: cleo doctor repair-store$/s),
       });
     } finally {
       held.close();
@@ -2094,6 +2111,83 @@ describe('opening a badly damaged store (T15933)', () => {
   });
 
   it.each([
+    ['a snapshot', (file: string) => openCleoDbSnapshot(file).close()],
+    ['an immutable read', (file: string) => openCleoDbImmutable(file).close()],
+    ['the native opener', (file: string) => openNativeDatabase(file).close()],
+    [
+      'the credential audit of cleo upgrade',
+      (file: string) => auditAgentRegistryKeys(file, { dryRun: true }),
+    ],
+    [
+      'the probe of cleo doctor --all-projects',
+      async (file: string) => {
+        const probe = await probeDb(file);
+        expect(probe).toMatchObject({ sqliteOpenable: false, integrityOk: false });
+        throw new Error(probe.error);
+      },
+    ],
+  ] as const)('%s refuses an emptied store and leaves its WAL alone', async (_name, open) => {
+    const file = join(env.tempDir, 'emptied.db');
+    writeFileSync(file, '');
+    writeFileSync(`${file}-wal`, 'committed rows no other file holds');
+    await expect((async () => open(file))()).rejects.toThrow(/E_DB_CORRUPT.*WAL still holds/);
+    expect(readFileSync(`${file}-wal`, 'utf8')).toBe('committed rows no other file holds');
+    expect(statSync(file).size).toBe(0);
+  });
+
+  it.each([
+    ['storeEmptied', (file: string) => expect(storeEmptied(file)).toBe(false)],
+    ['assertStoreKeepsWal', (file: string) => assertStoreKeepsWal(file)],
+  ] as const)('%s does not call a store that another process is creating emptied', (_name, check) => {
+    const file = join(env.tempDir, 'new.db');
+    writeFileSync(file, '');
+    writeFileSync(`${file}-wal`, 'frames');
+    proc.creating = file;
+    try {
+      check(file);
+    } finally {
+      proc.creating = '';
+    }
+  });
+
+  it.each([
+    ['the account list', () => listLlmAccountRowsSync()],
+    ['the project lookup outside any project', () => resolveProjectByCwd(parse(tmpdir()).root)],
+  ] as const)('%s keeps the WAL of an emptied global store', async (_name, open) => {
+    _resetDualScopeDbCache();
+    vi.stubEnv('CLEO_ROOT', undefined);
+    vi.stubEnv('CLEO_DIR', undefined);
+    store = resolveDualScopeDbPath('global');
+    mkdirSync(join(store, '..'), { recursive: true });
+    writeFileSync(store, '');
+    writeFileSync(`${store}-wal`, 'committed rows no other file holds');
+    await (async () => open())().catch(() => undefined);
+    vi.unstubAllEnvs();
+    expect(readFileSync(`${store}-wal`, 'utf8')).toBe('committed rows no other file holds');
+  });
+
+  it('keeps the WAL of an emptied store, and never replays it over the repaired one', async () => {
+    await globalWithProjects();
+    const writer = new DatabaseSync(store);
+    writer.exec(
+      "PRAGMA wal_autocheckpoint=0; UPDATE nexus_project_registry SET name='from-old-wal' WHERE name='one'",
+    );
+    const wal = readFileSync(`${store}-wal`);
+    writer.close();
+    writeFileSync(store, '');
+    writeFileSync(`${store}-wal`, wal);
+    expect(storeEmptied(store)).toBe(true);
+    await expect(openDualScopeDbAtPath('global', store)).rejects.toMatchObject({
+      codeName: 'E_DB_CORRUPT',
+    });
+    expect(readFileSync(`${store}-wal`).equals(wal)).toBe(true);
+    expect((await repairGlobal())[0]).toMatchObject({ status: 'repaired', possibleLoss: true });
+    expect(projects()).toEqual(['one']);
+    const kept = quarantined(store).map((d) => join(store, '..', 'quarantine', d, 'cleo.db-wal'));
+    expect(kept.some((f) => existsSync(f) && readFileSync(f).equals(wal))).toBe(true);
+  }, 60_000);
+
+  it.each([
     'validate',
     'commit',
     'checkpoint',
@@ -2121,6 +2215,81 @@ describe('opening a badly damaged store (T15933)', () => {
     expect(readStoreDamageNotice(store)?.state).toBe('possible-loss');
     expect((await repairGlobal())[0]?.status).toBe('healthy');
   }, 60_000);
+
+  // AC1, AC3: on a machine with a daemon, a damaged store is always held.
+  it.each([
+    { scope: 'global', holder: 'idle', damage: 'destroyed' },
+    { scope: 'global', holder: 'writing', damage: 'destroyed' },
+    { scope: 'global', holder: 'writing', damage: 'emptied' },
+    { scope: 'project', holder: 'writing', damage: 'destroyed' },
+  ] as const)('reports a $damage $scope store that a $holder process holds, from one probe', async ({
+    scope,
+    holder,
+    damage,
+  }) => {
+    let file = live;
+    if (scope === 'global') {
+      await globalWithProjects();
+      file = store;
+    }
+    // Named like CLEO, which is what made every open wait for its exit. The writer also checkpoints.
+    const script = join(env.tempDir, 'cleo.js');
+    const write =
+      "d.exec('CREATE TABLE IF NOT EXISTS churn(b BLOB)');setInterval(()=>{try{d.exec('INSERT INTO churn VALUES(randomblob(9000));PRAGMA wal_checkpoint(PASSIVE)')}catch{}},20);";
+    writeFileSync(
+      script,
+      `const d=new (require('node:sqlite').DatabaseSync)(process.argv[2]);d.exec('PRAGMA journal_mode=WAL');d.prepare('SELECT count(*) FROM sqlite_schema').get();${holder === 'writing' ? write : 'setInterval(()=>{},1e6);'}process.stdout.write('go')`,
+    );
+    const child = spawn(process.execPath, [script, file], { stdio: ['ignore', 'pipe', 'ignore'] });
+    const exited = new Promise<void>((resolve) => child.once('close', () => resolve()));
+    await new Promise<void>((resolve) => child.stdout.once('data', () => resolve()));
+    drainWarnings();
+    try {
+      if (damage === 'emptied') writeFileSync(file, '');
+      else destroy(file);
+      const before = repairFileHash(file);
+      const walInode = statSync(`${file}-wal`).ino;
+      const open = (): Promise<unknown> => openDualScopeDbAtPath(scope, file);
+      const damaged = {
+        codeName: 'E_DB_CORRUPT',
+        message: expect.stringMatching(new RegExp(`the store is damaged.*pid ${child.pid} `, 's')),
+        fix: expect.stringMatching(
+          new RegExp(`^Close pid ${child.pid} .*Then run: cleo doctor repair-store$`, 's'),
+        ),
+      };
+      const started = Date.now();
+      await expect(open()).rejects.toMatchObject(damaged);
+      expect(Date.now() - started).toBeLessThan(12_000); // was 15 s and more, for every open
+      const probe = vi.mocked(spawnSync).mockClear();
+      for (let i = 0; i < 3; i++) await expect(open()).rejects.toMatchObject(damaged);
+      expect(probe).not.toHaveBeenCalled();
+      expect(drainWarnings()?.map((w) => w.code)).toEqual(['W_DB_DAMAGED']);
+      if (scope === 'global') {
+        expect(() => assertGlobalStoreNotStopped()).toThrow(/the store is damaged/);
+        expect(() => assertGlobalStoreNotStopped(true)).not.toThrow();
+      }
+      if (holder === 'idle') expect(repairFileHash(file)).toBe(before);
+      // The holder's own WAL is still in place: SQLite deletes it on opening an emptied store.
+      expect(statSync(`${file}-wal`).ino).toBe(walInode);
+      expect(quarantined(file)).toEqual([]);
+      expect(readStoreDamageNotice(file)).toBeUndefined();
+    } finally {
+      child.kill('SIGKILL');
+      await exited;
+    }
+    // With the holder gone the finding expires, and the store stops or recovers as before.
+    const later = Date.now() + 11_000;
+    const clock = vi.spyOn(Date, 'now').mockImplementation(() => later);
+    try {
+      await expect(openDualScopeDbAtPath(scope, file)).rejects.toMatchObject({
+        codeName: 'E_DB_CORRUPT',
+        fix: 'cleo doctor repair-store',
+      });
+    } finally {
+      clock.mockRestore();
+    }
+    expect(quarantined(file)).toHaveLength(1);
+  }, 90_000);
 
   it('never mistakes a writer killed around a checkpoint, or a locked file, for damage', async () => {
     await globalWithProjects();

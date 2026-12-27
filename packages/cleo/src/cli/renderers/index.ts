@@ -932,7 +932,11 @@ export function cliError(
   ) {
     code = 3;
     // @sync-invariant none:local-only normalize local SQLite failure output without a row write
-    details = { ...details, name: 'E_DB_CORRUPT', fix: 'cleo doctor repair-store' };
+    // Keep a fix that says what to close first; otherwise callers' generic hints are replaced.
+    const repair = 'cleo doctor repair-store';
+    const given = details?.fix;
+    const fix = typeof given === 'string' && given.includes(repair) ? given : repair;
+    details = { ...details, name: 'E_DB_CORRUPT', fix };
   }
   const ctx = getFormatContext();
   const outputMode = getOutputMode();

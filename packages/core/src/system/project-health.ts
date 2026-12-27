@@ -33,6 +33,7 @@ import { runWithConcurrency } from '../lib/concurrency.js';
 import { getLogger } from '../logger.js';
 import type { NexusIndexHealth } from '../nexus/index-health.js';
 import { getCleoHome, tryResolveCleoDir } from '../paths.js';
+import { assertStoreKeepsWal } from '../store/restore-marker.js';
 
 // Cross-OS correct: createRequire for node:sqlite (Vitest/Vite cannot resolve
 // the `node:` prefix as a bare ESM specifier). Matches the pattern used in
@@ -606,6 +607,7 @@ export async function probeDb(dbPath: string, expectedVersion?: number): Promise
 
   let db: DatabaseSync | null = null;
   try {
+    assertStoreKeepsWal(dbPath);
     db = new DatabaseSyncCtor(dbPath, { readOnly: true, timeout: 5000 });
     result.sqliteOpenable = true;
 
