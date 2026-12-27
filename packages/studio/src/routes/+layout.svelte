@@ -30,6 +30,7 @@
   const navItems = $derived([
     { href: '/brain', label: 'Brain', description: '5-substrate living canvas', exact: true },
     { href: '/brain/overview', label: 'Memory', description: 'BRAIN dashboard (decisions, observations, quality)', exact: false },
+    { href: '/docs', label: 'Docs', description: 'Search documents, pages and knowledge across projects', exact: false },
     { href: '/code', label: 'Code', description: 'Code intelligence', exact: false },
     { href: '/tasks', label: 'Tasks', description: 'Task management', exact: false },
     { href: '/tasks/kanban', label: 'Board', description: 'Agent-lifecycle dispatcher board (read-only)', exact: false },
@@ -147,6 +148,9 @@
   }
 
   .studio-nav {
+    overflow-x: auto;
+    min-width: 0;
+    scrollbar-width: thin;
     display: flex;
     gap: var(--space-1);
     margin-left: auto;
