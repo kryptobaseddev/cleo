@@ -308,6 +308,10 @@ impl RestoreGuard {
             return Err(StoreError::Unsupported("store-restoring"));
         }
         let pre_db_id = file_identity(db_path)?;
+        // `SQLite` deletes the WAL beside an emptied store on opening it (T15933); Node reports it.
+        if std::fs::metadata(db_path).is_ok_and(|meta| meta.len() == 0) {
+            return Err(StoreError::Unsupported("store-emptied"));
+        }
         let wal_path = wal_path_for(db_path);
         let pre_wal_id = optional_file_identity(&wal_path)?;
         Ok(Self {

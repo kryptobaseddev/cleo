@@ -187,6 +187,8 @@ export function openUnlessRestoring<T extends { close(): void }>(dbPath: string,
 export function assertStoreKeepsWal(dbPath: string): void {
   if (statSync(dbPath, { throwIfNoEntry: false })?.size !== 0) return;
   if (!statSync(`${dbPath}-wal`, { throwIfNoEntry: false })?.size) return;
+  // Another process may be creating the store: SQLite fills the main file before its WAL.
+  if (statSync(dbPath, { throwIfNoEntry: false })?.size !== 0) return;
   // @sync-invariant none:local-only a damaged local store is not opened; nothing is written
   throw (
     heldStoreDamage(dbPath) ??

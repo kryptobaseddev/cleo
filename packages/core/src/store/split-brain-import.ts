@@ -61,6 +61,7 @@ import { randomBytes } from 'node:crypto';
 import { DatabaseSync } from 'node:sqlite';
 import { buildAcRowId } from '../tasks/ac-table.js';
 import { dropCycleClosingEdges, type SkippedDependencyEdge } from './dependency-cycles.js';
+import { assertStoreKeepsWal } from './restore-marker.js';
 import { parseStoreTimestamp } from './row-identity.js';
 
 // Parsing CLEO's mixed timestamp formats moved to row-identity.ts (T12341),
@@ -328,6 +329,8 @@ class InsertPlan {
  */
 export function importSplitBrain(options: SplitBrainImportOptions): SplitBrainReport {
   const dryRun = options.dryRun !== false;
+  assertStoreKeepsWal(options.sourcePath);
+  assertStoreKeepsWal(options.targetPath);
   // db-open-allowed: a split-brain import reads a foreign store file by path; it is not this project's handle
   const source = new DatabaseSync(options.sourcePath, { readOnly: true });
   // db-open-allowed: the target is an explicit store file, opened read-only for a dry run

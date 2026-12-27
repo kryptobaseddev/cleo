@@ -10,6 +10,7 @@
 import { spawn, spawnSync } from 'node:child_process';
 import {
   chmodSync,
+  copyFileSync,
   existsSync,
   mkdirSync,
   mkdtempSync,
@@ -213,6 +214,62 @@ describe.skipIf(!existsSync(CLI_DIST))('a damaged store', () => {
       expect(readFileSync(store).equals(before)).toBe(true);
     } finally {
       holder.kill('SIGKILL');
+      await exited;
+    }
+  }, 180_000);
+
+  it.each(
+    ['upgrade --dry-run', 'doctor --all-projects'].flatMap((command) =>
+      (['global', 'project'] as const).flatMap((scope) =>
+        [true, false].map((held) => ({ command, scope, held })),
+      ),
+    ),
+  )('$command keeps the committed rows of an emptied $scope store (held: $held)', async ({
+    command,
+    scope,
+    held,
+  }) => {
+    initProjects();
+    const file = scope === 'global' ? store : projectStore();
+    const script = join(sandbox, 'cleo.js');
+    writeFileSync(
+      script,
+      "const d=new (require('node:sqlite').DatabaseSync)(process.argv[2]);d.exec('PRAGMA journal_mode=WAL;PRAGMA wal_autocheckpoint=0;CREATE TABLE only_in_wal(v);INSERT INTO only_in_wal VALUES(42)');process.stdout.write('go');setInterval(()=>{},1e6)",
+    );
+    const writer = spawn('node', [script, file], { stdio: ['ignore', 'pipe', 'ignore'] });
+    const exited = new Promise<void>((done) => writer.once('close', () => done()));
+    await new Promise<void>((ready) => writer.stdout.once('data', () => ready()));
+    try {
+      if (!held) {
+        writer.kill('SIGKILL');
+        await exited;
+      }
+      const copy = join(sandbox, 'copy.db');
+      copyFileSync(file, copy);
+      writeFileSync(file, '');
+      cli(command);
+      const quarantine = join(dirname(file), 'quarantine');
+      const wals = [
+        `${file}-wal`,
+        ...(existsSync(quarantine) ? readdirSync(quarantine) : []).map((dir) =>
+          join(quarantine, dir, 'cleo.db-wal'),
+        ),
+      ].filter((wal) => existsSync(wal) && statSync(wal).size > 0);
+      if (held) expect(wals[0]).toBe(`${file}-wal`);
+      const rows = wals.map((wal) => {
+        copyFileSync(wal, `${copy}-wal`);
+        const db = new DatabaseSync(copy);
+        try {
+          return db.prepare('SELECT v FROM only_in_wal').get()?.v;
+        } catch {
+          return undefined;
+        } finally {
+          db.close();
+        }
+      });
+      expect(rows).toContain(42);
+    } finally {
+      writer.kill('SIGKILL');
       await exited;
     }
   }, 180_000);

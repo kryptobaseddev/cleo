@@ -936,6 +936,21 @@ fn optimistic_read_falls_back_when_restore_marker_appears_between_read_and_emit(
     Ok(())
 }
 
+#[test]
+fn an_emptied_store_falls_back_and_keeps_its_wal() -> Result<(), Box<dyn std::error::Error>> {
+    let dir = tempfile::tempdir()?;
+    let db_path = dir.path().join("cleo.db");
+    let wal_path = dir.path().join("cleo.db-wal");
+    std::fs::write(&db_path, "")?;
+    std::fs::write(&wal_path, "committed rows")?;
+    assert!(matches!(
+        ProjectStore::open_readonly(&db_path).err(),
+        Some(StoreError::Unsupported("store-emptied"))
+    ));
+    assert_eq!(std::fs::read_to_string(&wal_path)?, "committed rows");
+    Ok(())
+}
+
 #[cfg(unix)]
 #[test]
 fn optimistic_read_falls_back_when_db_or_wal_inode_swaps_between_read_and_emit()

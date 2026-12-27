@@ -31,6 +31,7 @@ import { basename, dirname, join } from 'node:path';
 import type { DatabaseSync } from 'node:sqlite';
 import { getLogger } from '../logger.js';
 import { snapshotRecoveryReason } from './recover-malformed-db.js';
+import { assertStoreKeepsWal } from './restore-marker.js';
 
 /**
  * Format a Date as `YYYYMMDD-HHmmss` (local time) — mirrors the helper of
@@ -273,6 +274,7 @@ export function readMarkerSnapshots(backupDir: string): MarkerSnapshots {
     const { DatabaseSync: Ctor } = createRequire(import.meta.url)('node:sqlite') as {
       DatabaseSync: new (path: string, opts: { readOnly: boolean }) => DatabaseSync;
     };
+    assertStoreKeepsWal(store);
     db = new Ctor(store, { readOnly: true }); // db-open-allowed: leaf module; read-only marker read during rotation
     for (const table of ['tasks_schema_meta', 'brain_schema_meta']) {
       const present = db

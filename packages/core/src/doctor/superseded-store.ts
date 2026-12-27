@@ -42,6 +42,7 @@ import { DatabaseSync } from 'node:sqlite';
 import { resolveCleoDir } from '../paths.js';
 import { loadPriorRecoveries, priorRecoveries } from '../store/exodus/prior-recoveries.js';
 import { TASK_ID_COLLISIONS_SQL } from '../store/exodus/task-id-collision-sql.js';
+import { assertStoreKeepsWal } from '../store/restore-marker.js';
 
 /**
  * A store file that has been superseded by `cleo.db` but still exists under the
@@ -122,6 +123,7 @@ function countRows(dbPath: string, table: string): number | null {
   let db: DatabaseSync | null = null;
   try {
     // db-open-allowed: read-only forensic probe of a SUPERSEDED file no accessor owns — routing it through the chokepoint would register a live handle for the very store we are proving is dead
+    assertStoreKeepsWal(dbPath);
     db = new DatabaseSync(dbPath, { readOnly: true }); // db-open-allowed: read-only probe of a superseded, unowned file
     const exists = db
       .prepare("SELECT 1 AS ok FROM sqlite_master WHERE type='table' AND name = ?")
@@ -158,6 +160,7 @@ function countMissingById(
   let db: DatabaseSync | null = null;
   try {
     // db-open-allowed: read-only forensic comparison of a SUPERSEDED file against the live store (same rationale as countRows)
+    assertStoreKeepsWal(livePath);
     db = new DatabaseSync(livePath, { readOnly: true }); // db-open-allowed: read-only probe of a superseded, unowned file
     db.exec(`ATTACH DATABASE '${supersededPath.replace(/'/g, "''")}' AS superseded`);
     const row = db
@@ -190,6 +193,7 @@ function countShadowedTasks(
 ): number | null {
   let db: DatabaseSync | null = null;
   try {
+    assertStoreKeepsWal(livePath);
     db = new DatabaseSync(livePath, { readOnly: true }); // db-open-allowed: read-only probe of a superseded, unowned file
     db.exec(`ATTACH DATABASE '${supersededPath.replace(/'/g, "''")}' AS legacy`);
     // A table without the columns that tell two tasks apart cannot show a

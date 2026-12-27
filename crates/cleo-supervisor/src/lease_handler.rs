@@ -386,6 +386,14 @@ impl LeaseArbiter {
 
     /// Open a connection at an explicit path with the shared pragmas.
     fn open_at(scope: DbScope, path: &Path) -> Result<rusqlite::Connection, LeaseResponse> {
+        // `SQLite` deletes the WAL beside an emptied store on opening it (T15933).
+        if std::fs::metadata(path).is_ok_and(|meta| meta.len() == 0) {
+            return Err(LeaseResponse::LeaseDenied(crate::lease_ipc::LeaseDenied {
+                scope,
+                code: E_LEASE_DB_UNAVAILABLE.to_string(),
+                message: format!("cleo.db at {} is empty (0 bytes)", path.display()),
+            }));
+        }
         let conn = rusqlite::Connection::open(path).map_err(|e| {
             LeaseResponse::LeaseDenied(crate::lease_ipc::LeaseDenied {
                 scope,
@@ -842,6 +850,19 @@ mod tests {
             }
             other => panic!("expected LeaseGranted, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn an_emptied_store_is_denied_and_keeps_its_wal() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("cleo.db");
+        let wal = dir.path().join("cleo.db-wal");
+        std::fs::write(&path, "").expect("write");
+        std::fs::write(&wal, "committed rows").expect("write");
+        let resolver: ScopeDbResolver = Arc::new(move |_scope| Ok(path.clone()));
+        let resp = LeaseArbiter::new(resolver).handle(acquire("h1", 30_000));
+        assert!(matches!(resp, LeaseResponse::LeaseDenied(d) if d.code == E_LEASE_DB_UNAVAILABLE));
+        assert_eq!(std::fs::read_to_string(&wal).expect("wal kept"), "committed rows");
     }
 
     #[test]

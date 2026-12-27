@@ -663,7 +663,8 @@ export const STORE_EMPTIED_DETAIL = 'the store file is empty (0 bytes) but was i
 export function storeEmptied(target: string): boolean {
   const size = (file: string): number => statSync(file, { throwIfNoEntry: false })?.size ?? 0;
   if (!existsSync(target) || size(target) > 0) return false;
-  if (size(`${target}-wal`) > 0) return true;
+  // A store being created fills its main file before its WAL, so look at the main file again.
+  if (size(`${target}-wal`) > 0) return existsSync(target) && size(target) === 0;
   const home = dirname(target);
   const global = resolveDualScopeDbPath('global');
   return (

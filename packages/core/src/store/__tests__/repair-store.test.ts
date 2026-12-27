@@ -18,11 +18,16 @@ import { tmpdir } from 'node:os';
 import { basename, join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { WarningCollector, withWarningCollector } from '@cleocode/lafs';
+import { releaseCanonicalCleoDirLookup, resolveCanonicalCleoDir } from '@cleocode/paths';
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
+import { scanSupersededStores } from '../../doctor/superseded-store.js';
+import { scanWorktreeStores } from '../../doctor/worktree-stores.js';
 import { drainWarnings } from '../../output.js';
 import { snapshotAfterSessionEnd } from '../../sessions/session-end-snapshot.js';
 import { probeDb } from '../../system/project-health.js';
 import { recoverProjectStore } from '../backup-recover.js';
+import { readMarkerSnapshots } from '../backup-sidecar.js';
+import { checkConduitDbHealth, openFreshConduitDb } from '../conduit-sqlite.js';
 import { auditAgentRegistryKeys } from '../credential-transfer.js';
 import {
   _resetDualScopeDbCache,
@@ -31,6 +36,7 @@ import {
   openDualScopeDbAtPath,
   resolveDualScopeDbPath,
 } from '../dual-scope-db.js';
+import { listLlmAccountRowsSync } from '../llm-accounts-accessor.js';
 import { acquireLock } from '../lock.js';
 import {
   assertDoctorStoreIntegrity,
@@ -38,7 +44,9 @@ import {
   openCleoDbSnapshot,
   storeEmptied,
 } from '../open-cleo-db.js';
+import { integrityCheck, vacuumSnapshot } from '../portable-bundle-scan.js';
 import { advanceStoreGeneration, readStoreGeneration } from '../recover-malformed-db.js';
+import { isRegisteredProjectPath } from '../relocated-store-guard.js';
 import {
   acknowledgeStoreLossFromDoctor,
   inspectStoreIntegrity,
@@ -46,9 +54,11 @@ import {
   repairStoresFromDoctor,
 } from '../repair-store.js';
 import { assertRepairQuiescent, repairFileHash } from '../repair-store-files.js';
-import { readStoreDamageNotice } from '../restore-marker.js';
+import { assertStoreKeepsWal, readStoreDamageNotice } from '../restore-marker.js';
+import { importSplitBrain } from '../split-brain-import.js';
 import { getNativeTasksDb, resetDbState } from '../sqlite.js';
 import { loadSqliteVecExtension, openNativeDatabase } from '../sqlite-native.js';
+import { buildVaultManifest } from '../vault-manifest.js';
 import { OWNER_STORE_REWRITE_AUDIT_FILE } from '../worktree-isolation-guard.js';
 import { createTestDb, type TestDbEnv } from './test-db-helper.js';
 
@@ -62,6 +72,7 @@ const proc = vi.hoisted(() => ({
   state: 'S',
   exitAfterProbe: false,
   scans: 0,
+  creating: '',
 }));
 vi.mock('node:timers/promises', async (original) => {
   const timers = await original<typeof import('node:timers/promises')>();
@@ -95,7 +106,11 @@ vi.mock('node:fs', async (original) => {
         });
       if (proc.enabled && (args[0] === '/proc/self' || args[0] === '/proc/424242'))
         return fs.statSync(proc.statPath);
-      return fs.statSync(...args);
+      const stat = fs.statSync(...args);
+      // Another process fills the main file of the store it creates right after this look.
+      if (proc.creating && args[0] === `${proc.creating}-wal`)
+        fs.writeFileSync(proc.creating, 'page one');
+      return stat;
     },
     readFileSync: (...args: Parameters<typeof fs.readFileSync>) => {
       if (proc.enabled && args[0] === '/proc/locks') return '';
@@ -388,7 +403,11 @@ it.each([
   try {
     await expect(assertRepairQuiescent(live, [])).rejects.toMatchObject({
       codeName: 'E_STORE_IN_USE',
-      message: expect.stringContaining('Cannot prove the store is closed'),
+      // No holder was seen, so neither the text nor the fix may claim one.
+      message: expect.stringMatching(
+        /^E_STORE_IN_USE: It could not be determined whether another process has the store open\. Cannot prove the store is closed/,
+      ),
+      fix: expect.stringMatching(/^Retry when the machine is less busy\./),
     });
     expect(now - started).toBe(15_000);
     expect(probe).toHaveBeenCalledTimes(4);
@@ -2126,6 +2145,74 @@ describe('opening a badly damaged store (T15933)', () => {
     await expect((async () => open(file))()).rejects.toThrow(/E_DB_CORRUPT.*WAL still holds/);
     expect(readFileSync(`${file}-wal`, 'utf8')).toBe('committed rows no other file holds');
     expect(statSync(file).size).toBe(0);
+  });
+
+  it.each([
+    ['storeEmptied', (file: string) => expect(storeEmptied(file)).toBe(false)],
+    ['assertStoreKeepsWal', (file: string) => assertStoreKeepsWal(file)],
+  ] as const)('%s does not call a store that another process is creating emptied', (_name, check) => {
+    const file = join(env.tempDir, 'new.db');
+    writeFileSync(file, '');
+    writeFileSync(`${file}-wal`, 'frames');
+    proc.creating = file;
+    try {
+      check(file);
+    } finally {
+      proc.creating = '';
+    }
+  });
+
+  it.each([
+    ['vacuumSnapshot', (file: string) => vacuumSnapshot(file, `${file}.copy`)],
+    ['integrityCheck', (file: string) => integrityCheck(file)],
+    ['listLlmAccountRowsSync', (file: string) => listLlmAccountRowsSync({ dbPath: file })],
+    ['isRegisteredProjectPath', (file: string) => isRegisteredProjectPath(file, env.tempDir)],
+    [
+      'readMarkerSnapshots',
+      (file: string) => readMarkerSnapshots(join(file, '..', 'backups', 'sqlite')),
+    ],
+    [
+      'openFreshConduitDb',
+      () => openFreshConduitDb(env.tempDir).exec('SELECT * FROM sqlite_schema'),
+    ],
+    ['checkConduitDbHealth', () => checkConduitDbHealth(env.tempDir)],
+    ['scanSupersededStores', () => scanSupersededStores(env.tempDir)],
+    [
+      'scanWorktreeStores',
+      () => {
+        const worktreeBase = join(env.tempDir, 'worktrees');
+        mkdirSync(join(worktreeBase, 'T1', '.cleo'), { recursive: true });
+        const copy = new DatabaseSync(join(worktreeBase, 'T1', '.cleo', 'cleo.db'));
+        copy.exec('CREATE TABLE tasks_tasks(id, updated_at)');
+        copy.close();
+        scanWorktreeStores(env.tempDir, { worktreeBase });
+      },
+    ],
+    [
+      'buildVaultManifest',
+      (file: string) =>
+        buildVaultManifest(file, { scope: 'project', hashKey: new Uint8Array(32), root: null }),
+    ],
+    [
+      'importSplitBrain',
+      (file: string) => importSplitBrain({ sourcePath: file, targetPath: file, dryRun: true }),
+    ],
+    ['resolveCanonicalCleoDir', () => resolveCanonicalCleoDir('any-project')],
+  ] as const)('%s never deletes the WAL of an emptied store', async (_name, open) => {
+    _resetDualScopeDbCache();
+    releaseCanonicalCleoDirLookup();
+    const files = [live, resolveDualScopeDbPath('global')];
+    for (const file of files) {
+      mkdirSync(join(file, '..'), { recursive: true });
+      writeFileSync(file, '');
+      writeFileSync(`${file}-wal`, 'committed rows no other file holds');
+    }
+    const superseded = join(env.cleoDir, 'tasks.db');
+    writeFileSync(superseded, 'older than the live store');
+    utimesSync(superseded, 1, 1);
+    for (const file of files) await (async () => open(file))().catch(() => undefined);
+    for (const file of files)
+      expect(readFileSync(`${file}-wal`, 'utf8')).toBe('committed rows no other file holds');
   });
 
   it('keeps the WAL of an emptied store, and never replays it over the repaired one', async () => {

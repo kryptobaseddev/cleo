@@ -73,6 +73,7 @@ import { getGlobalSaltPath } from './global-salt.js';
 import { getBrainDb, getBrainNativeDb } from './memory-sqlite.js';
 import { getNexusDb, getNexusNativeDb } from './nexus-sqlite.js';
 import { snapshotRecoveryReason, stampStoreSnapshot } from './recover-malformed-db.js';
+import { assertStoreKeepsWal } from './restore-marker.js';
 import { getSkillsNativeDb, openSkillsDb } from './skills-db.js';
 import {
   readSnapshotGeneration,
@@ -367,6 +368,7 @@ function buildRawFileVacuumOpener(
     // T12508: an existing file that cannot be opened (locked, corrupt) THROWS
     // here. That is a failure, not an absent database; the gate reports it
     // and every caller stays non-fatal.
+    assertStoreKeepsWal(path);
     const { DatabaseSync } = await import('node:sqlite');
     return new DatabaseSync(path, { readOnly: true });
   };
