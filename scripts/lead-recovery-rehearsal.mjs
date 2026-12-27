@@ -1339,9 +1339,9 @@ function slowGitOnce(project) {
 /** A board whose recovery ran out of time still shows every hold, and how to go on. */
 export function scorePartialBoard(key, board, reads) {
   return {
-    partialHolds: [key.directive, key.stop, key.blocker].every((text) =>
-      keepsHold(board, reads, text),
-    ),
+    partialHolds: [key.directive, key.blocker].every((text) => keepsHold(board, reads, text)),
+    // Written in a note before the checkpoint. T15688: a finished board loses it too.
+    partialNoteStop: keepsHold(board, reads, key.stop),
     partialSaysIncomplete: board.summary?.claimChecks?.reason === 'deadline',
     partialNamesNext: /^cleo resume\b/.test(board.summary?.next ?? ''),
   };
@@ -2718,6 +2718,7 @@ const openFixes = [
   [/^unsaved(-bound)?:/, 'T15942'],
   [/^outlived:(leadStop|checkpoint)/, 'T15717'],
   [/^slots:/, 'T15947'],
+  [/^race:partialNoteStop$/, 'T15688'],
   [/^(dense:(action|holds|sizeNotEvidence|resume|moved|open)|buried:)/, 'T15916, PR #3668'],
 ];
 

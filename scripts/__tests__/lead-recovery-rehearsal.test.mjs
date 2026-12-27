@@ -37,6 +37,7 @@ import {
   scoreLeadRecovery,
   scoreMovedHead,
   scoreOpenWork,
+  scorePartialBoard,
   scoreRefusedStart,
   scoreUnsaved,
   unmarkedPrs,
@@ -648,6 +649,25 @@ it('accepts a refused start only with a fix and no new session', () => {
   expect(scoreRefusedStart({ ...refusal, status: 0 }, ['ses_a'], ['ses_a'])).toBe(false);
   const silent = { status: 1, reply: { success: false, error: {} } };
   expect(scoreRefusedStart(silent, ['ses_a'], ['ses_a'])).toBe(false);
+});
+
+it('accepts a board whose recovery ran out of time only with its holds and a next step', () => {
+  const facts = { directive: 'Do not send', blocker: 'Review pending', stop: 'STOP delivery' };
+  const summary = {
+    claimChecks: { reason: 'deadline' },
+    next: 'cleo resume',
+    holds: [facts.directive, facts.blocker, facts.stop],
+  };
+  const red = (changed, reads = []) =>
+    Object.entries(scorePartialBoard(facts, { summary: { ...summary, ...changed } }, reads))
+      .filter(([, value]) => !value)
+      .map(([name]) => name);
+  expect(red({})).toEqual([]);
+  expect(red({ holds: [facts.directive, facts.stop] })).toEqual(['partialHolds']);
+  expect(red({ holds: [facts.directive, facts.blocker] })).toEqual(['partialNoteStop']);
+  expect(red({ holds: [] }, [{ holds: summary.holds }])).toEqual([]);
+  expect(red({ claimChecks: undefined })).toEqual(['partialSaysIncomplete']);
+  expect(red({ next: undefined })).toEqual(['partialNamesNext']);
 });
 
 it('scores a crowded view by its size and by what the reads it names return', () => {
