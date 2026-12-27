@@ -28,6 +28,8 @@ export type LessonScope = 'project' | 'global' | 'all';
 
 /** One row of the lessons index. */
 export interface LessonEntry {
+  /** Lexical support for a partial search match. Absent for literal hits and plain lists. */
+  partialSupport?: number;
   /** Invalidated rule returned only when history was explicitly requested. */
   historical?: true;
   /** Observation id. */
@@ -175,24 +177,52 @@ export function readTaskMemoryPreview(
   return matches.length ? { taskId, matches } : undefined;
 }
 
-/** Read lessons from one store, newest first. */
+type LessonMatch = (lesson: LessonEntry) => 'exact' | number;
+
+function lessonOrder(a: LessonEntry, b: LessonEntry): number {
+  const left = a.partialSupport ?? Number.MAX_SAFE_INTEGER;
+  const right = b.partialSupport ?? Number.MAX_SAFE_INTEGER;
+  return right - left || (a.createdAt < b.createdAt ? 1 : a.createdAt > b.createdAt ? -1 : 0);
+}
+
+/** Read newest first. For search, bound matches, never the number of unrelated rows scanned. */
 function readLessons(
   db: DatabaseSync,
   scope: 'project' | 'global',
   limit: number,
   includeHistory = false,
+  match?: LessonMatch,
 ): LessonEntry[] {
-  return db
+  const rows = db
     .prepare(`SELECT id, title, narrative, created_at, invalid_at ${lessonRows(includeHistory)}`)
-    .all(limit)
-    .map((row) => ({
-      ...(row.invalid_at !== null ? { historical: true as const } : {}),
+    .iterate(match ? -1 : limit);
+  const lessons: LessonEntry[] = [];
+  let exact = 0;
+  for (const row of rows) {
+    const lesson: LessonEntry = {
+      ...(row.invalid_at !== null ? { historical: true } : {}),
       id: String(row.id),
       rule: String(row.title ?? ''),
       why: String(row.narrative ?? ''),
       createdAt: String(row.created_at ?? ''),
       scope,
-    }));
+    };
+    if (match) {
+      const score = match(lesson);
+      if (!score) continue;
+      if (score === 'exact') exact++;
+      else lesson.partialSupport = score;
+    }
+    lessons.push(lesson);
+    if (exact === limit) break;
+    // An older exact match can still displace a suggestion. Keep a bounded pool.
+    if (match && lessons.length >= 2 * limit) {
+      lessons.sort(lessonOrder);
+      lessons.length = limit;
+    }
+  }
+  if (match && lessons.length > limit) return lessons.sort(lessonOrder).slice(0, limit);
+  return lessons;
 }
 
 /** The project brain's native handle. */
@@ -310,10 +340,11 @@ export async function retireLesson(
  *
  * @param projectRoot - Project whose brain is read for `project` / `all`.
  * @param options - `scope` (default `all`), `limit` (default 50),
+ *   `match` (exact, positive partial support or zero for a miss),
  *   `perStore` (keep each store's `limit` newest rather than the `limit`
  *   newest overall, so one store never crowds the other out; T15050) and
  *   `onStoreError`, told which store failed under scope `all`.
- * @returns Lessons merged across the requested stores, newest first.
+ * @returns Lessons merged across stores, literal matches first, then support and recency.
  * @example
  * ```ts
  * const lessons = await listLessons(root, { scope: 'all', limit: 20 });
@@ -324,6 +355,7 @@ export async function listLessons(
   options: {
     scope?: LessonScope;
     includeHistory?: boolean;
+    match?: LessonMatch;
     limit?: number;
     perStore?: boolean;
     onStoreError?: (scope: 'project' | 'global', error: Error) => void;
@@ -336,13 +368,20 @@ export async function listLessons(
     readers.push([
       'project',
       async () =>
-        readLessons(await projectBrain(projectRoot), 'project', limit, options.includeHistory),
+        readLessons(
+          await projectBrain(projectRoot),
+          'project',
+          limit,
+          options.includeHistory,
+          options.match,
+        ),
     ]);
   }
   if (scope !== 'project') {
     readers.push([
       'global',
-      async () => readLessons(await globalBrain(), 'global', limit, options.includeHistory),
+      async () =>
+        readLessons(await globalBrain(), 'global', limit, options.includeHistory, options.match),
     ]);
   }
   const lessons: LessonEntry[] = [];
@@ -361,8 +400,6 @@ export async function listLessons(
     throw new Error(errors.map(([store, error]) => `${store} brain: ${error.message}`).join('; '));
   }
   for (const [store, error] of errors) options.onStoreError?.(store, error);
-  const newestFirst = lessons.sort((a, b) =>
-    a.createdAt < b.createdAt ? 1 : a.createdAt > b.createdAt ? -1 : 0,
-  );
-  return options.perStore ? newestFirst : newestFirst.slice(0, limit);
+  lessons.sort(lessonOrder);
+  return options.perStore ? lessons : lessons.slice(0, limit);
 }

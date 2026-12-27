@@ -955,31 +955,26 @@ async function lessonHits(
   const lessons = await listLessons(root, {
     scope: 'all',
     includeHistory,
-    limit: MEMORY_FIND_ALL_LIMIT,
+    limit: Math.min(limit, MEMORY_FIND_ALL_LIMIT),
+    match(l) {
+      const text = named ? `${l.rule} ${l.why}`.toLowerCase() : '';
+      if (named && terms.every((t) => text.includes(t))) return 'exact';
+      // Historical evidence must never become a suggested rule.
+      if (l.historical || candidates.length < 2) return 0;
+      const rule = wordSet(l.rule);
+      const matched = candidates.filter((term) => rule.has(term));
+      if (!matched.length) return 0;
+      const why = wordSet(l.why);
+      const support = matched.length + matched.filter((term) => why.has(term)).length;
+      return support >= 2 ? support : 0;
+    },
     onStoreError: (scope) => unavailable.add(scope),
   }).catch(() => {
     // Under scope 'all', listLessons throws only if both readers failed.
     unavailable.add('project').add('global');
     return [];
   });
-  const exact: BrainCompactHit[] = [];
-  const partial: BrainCompactHit[] = [];
-  for (const l of lessons) {
-    const text = named ? `${l.rule} ${l.why}`.toLowerCase() : '';
-    const literal = named && terms.every((t) => text.includes(t));
-    let support = 0;
-    if (!literal) {
-      // Historical evidence must never become a suggested rule.
-      if (l.historical || candidates.length < 2) continue;
-      // A term in the rule needs corroboration in the incident or a second
-      // rule term. Never suggest a lesson based on an incidental body hit.
-      const rule = wordSet(l.rule);
-      const matched = candidates.filter((term) => rule.has(term));
-      if (!matched.length) continue;
-      const why = wordSet(l.why);
-      support = matched.length + matched.filter((term) => why.has(term)).length;
-      if (support < 2) continue;
-    }
+  return lessons.map((l) => {
     const hit: BrainCompactHit = {
       id: l.id,
       ...(l.historical ? { historical: l.historical } : {}),
@@ -989,17 +984,12 @@ async function lessonHits(
       _next: memoryFindHitNext(l.id),
       ...(l.scope === 'global' ? { scope: 'global' as const } : {}),
     };
-    if (literal) {
-      exact.push(hit);
-      if (exact.length === limit) break;
-    } else {
+    if (l.partialSupport) {
       hit.partial = true;
-      scores.set(hit, support);
-      partial.push(hit);
+      scores.set(hit, l.partialSupport);
     }
-  }
-  partial.sort((a, b) => (scores.get(b) ?? 0) - (scores.get(a) ?? 0));
-  return exact.concat(partial).slice(0, limit);
+    return hit;
+  });
 }
 
 /**
@@ -1060,6 +1050,12 @@ export async function memoryFind(
     };
     const lessonScores = new Map<BrainCompactHit, number>();
     if (params.lessons === true) {
+      if (params.limit !== undefined && (!Number.isSafeInteger(params.limit) || params.limit < 0)) {
+        // @sync-invariant none:input-shape invalid page sizes are refused before reading either store
+        return engineError('E_INVALID_INPUT', 'Lesson search needs a non-negative integer limit.', {
+          fix: 'Omit the limit for the default page or supply a non-negative integer such as --limit 10.',
+        });
+      }
       if (
         params.agent !== undefined ||
         params.dateStart ||
