@@ -594,6 +594,23 @@ function isHoldSentence(sentence: string): boolean {
   );
 }
 
+const noteStamp = /^\d{4}-\d\d-\d\d \d\d:\d\d:\d\d UTC: /;
+
+/**
+ * A stored task note split from the stamp `tasks.update` wrote.
+ *
+ * @param note - The whole stored note.
+ * @param isoOf - Reads the stamp; pass one that returns null when the time is not needed.
+ * @returns The time and the text after it.
+ */
+export function splitNote(
+  note: string,
+  isoOf: (stamp?: string) => string | null,
+): { at: string | null; text: string } {
+  const stamp = noteStamp.exec(note)?.[0] ?? '';
+  return { at: isoOf(stamp.slice(0, 19) || undefined), text: note.slice(stamp.length) };
+}
+
 /** Recognize explicit markers, capitalized commands and conditional instructions. @internal */
 export function isSessionHold(text: string): boolean {
   return text.split(sentenceEnd).some(isHoldSentence);
