@@ -326,8 +326,10 @@ export const SOAK_CHECKS = Object.freeze([
   {
     name: 'session-start',
     command: (ctx) => [ctx.bin, ['session', 'start', '--scope', 'global', '--name', 'Canary soak']],
-    verify: (result) => {
+    verify: (result, ctx) => {
       const data = successData(result);
+      // A node host identifies no agent: each later call names its session (T15876).
+      ctx.env.CLEO_SESSION_ID = String(data.id);
       return `session ${String(data.id)} started`;
     },
   },

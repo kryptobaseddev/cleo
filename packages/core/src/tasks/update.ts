@@ -227,6 +227,11 @@ export interface UpdateTaskOptions {
   expectedEpoch?: number;
   /** Act across a live holder only under a verified owner-delegated task/v1 grant. */
   forceClaim?: boolean;
+  /**
+   * The agent session writing this note: the update is refused once it is closed (T15947).
+   * CLEO's own notices leave it out, since some report exactly that a session ended.
+   */
+  progressSession?: string | null;
 }
 
 /**
@@ -346,8 +351,24 @@ function rebaseTaskUpdate(
   return next;
 }
 
+/** A STOP or HOLD this save retired, and how to put it back (T15717). */
+export interface RetiredHoldReceipt {
+  /** `<taskId>#<note number>` of the note that held it. */
+  id: string;
+  /** The hold in full. */
+  text: string;
+  /** Who wrote it, or that nobody was recorded. */
+  author: string;
+  /** Options that keep it: save the checkpoint again with them added. Absent for `--retire-handoff`. */
+  keep?: string;
+  /** Puts it back at once, as a standing directive. */
+  undo: string;
+}
+
 /** Result of updating a task. */
 export interface UpdateTaskResult {
+  /** Holds this update retired. Listed before anything else in the reply. */
+  retiredHolds?: RetiredHoldReceipt[];
   task: Task;
   changes: string[];
   /** What this update did to the task's saved lead handoff. Absent when it has none. */
@@ -451,6 +472,7 @@ export async function updateTask(
     return {
       task,
       changes: [...(written?.changes ?? []), 'status'],
+      ...(written?.retiredHolds && { retiredHolds: written.retiredHolds }),
       ...(written?.handoff && { handoff: written.handoff }),
     };
   }
@@ -735,6 +757,13 @@ export async function updateTask(
   const stamp = now.replace('T', ' ').replace(/\.\d+Z$/, ' UTC');
   const timestampedNotes = notes.map((note) => `${stamp}: ${note}`);
   applyCollectionOps(task, options, timestampedNotes);
+  const retiredHolds =
+    checkpoint || options.retireHandoff
+      ? await holdsRetiredBySave(resolveOrCwd(cwd), options.taskId, history, timestampedNotes)
+      : [];
+  const noteAuthor = timestampedNotes.length
+    ? await noteAuthorOf(cwd, options.taskId, timestampedNotes)
+    : undefined;
 
   validateDependencyWaiver(options.priority, options.dependsWaiver, task.depends ?? []);
 
@@ -971,6 +1000,15 @@ export async function updateTask(
         fix: `Use 'cleo find "${options.taskId}"' to search`,
       });
     }
+    if (options.progressSession) {
+      const { recordSessionActivity } = await import('../task-work/claims.js');
+      await recordSessionActivity(
+        resolveOrCwd(cwd),
+        options.progressSession,
+        Date.now(),
+        'progress',
+      );
+    }
     assertTaskVersion(options.taskId, current, options.expectedUpdatedAt, baseline);
     if (options.expectedEpoch !== undefined) {
       const claim = current.claim
@@ -1179,6 +1217,7 @@ export async function updateTask(
           ? { severityAttestation: { ...severityAttestation, status: 'committed' } }
           : {}),
         ...(options.reason !== undefined ? { reason: options.reason } : {}),
+        ...(noteAuthor && { noteAuthor }),
         ...(acceptanceAuthorization
           ? { acceptanceOverride: { ...acceptanceAuthorization, status: 'committed' } }
           : {}),
@@ -1209,7 +1248,57 @@ export async function updateTask(
     if (agentTitle) pushWarning({ code: 'W_AGENT_NAME_IN_TITLE', message: agentTitle });
   }
 
-  return { task: written, changes, ...(handoff && { handoff }) };
+  return {
+    ...(retiredHolds.length && { retiredHolds }),
+    task: written,
+    changes,
+    ...(handoff && { handoff }),
+  };
+}
+
+/** Who adds these notes, for the update's own audit row. The digests tie each note to it. */
+async function noteAuthorOf(cwd: string | undefined, taskId: string, notes: readonly string[]) {
+  const { resolveBoundSession } = await import('../store/session-store.js');
+  const { noteDigest } = await import('../sessions/task-holds.js');
+  const session = (await resolveBoundSession(cwd))?.session;
+  return {
+    sessionId: session?.id ?? null,
+    agent: process.env['CLEO_AGENT_ID'] || session?.agentIdentifier || session?.agent || null,
+    digests: notes.map((note) => noteDigest(taskId, note)),
+  };
+}
+
+/** The holds that `added` retires on its task, each with the way to keep it or put it back. */
+async function holdsRetiredBySave(
+  projectRoot: string,
+  taskId: string,
+  history: readonly string[],
+  added: readonly string[],
+): Promise<RetiredHoldReceipt[]> {
+  const [{ replayTaskHolds, authorName }, directives, { shellQuoteAlways }] = await Promise.all([
+    import('../sessions/task-holds.js'),
+    import('../store/lead-directives.js'),
+    import('../lib/shell-quote.js'),
+  ]);
+  const { retired } = replayTaskHolds(
+    taskId,
+    [...history, ...added],
+    await directives.readNoteRetirements(projectRoot),
+  );
+  const now = retired.filter((hold) => (hold.retirement.noteNumber ?? 0) > history.length);
+  const authors = await directives.readNoteAuthors(projectRoot, now);
+  const { holdExcerpts } = await import('../sessions/handoff.js');
+  return now.map(({ noteNumber, text, digest, retirement }) => {
+    const words = holdExcerpts(text).join('\n');
+    const quoted = shellQuoteAlways(words);
+    return {
+      id: `${taskId}#${noteNumber}`,
+      text: words,
+      author: authorName(authors.get(digest)),
+      ...(!retirement.withdrawn && { keep: `--blocker ${quoted}` }),
+      undo: `cleo session directive add ${quoted} --task ${taskId}`,
+    };
+  });
 }
 
 // ---------------------------------------------------------------------------
@@ -1265,16 +1354,24 @@ export async function taskUpdate(
   taskId: string,
   updates: Omit<TasksUpdateQueryParams, 'taskId'>,
 ): Promise<
-  EngineResult<{ task: TaskRecord; changes?: string[]; handoff?: UpdateTaskResult['handoff'] }>
+  EngineResult<
+    Pick<UpdateTaskResult, 'retiredHolds' | 'handoff'> & { task: TaskRecord; changes?: string[] }
+  >
 > {
   try {
+    const options = toTaskUpdateOptions({ ...updates, taskId });
+    if (options.notes !== undefined) {
+      // Captured first: a competing close can unbind the terminal.
+      const { resolveBoundSessionId } = await import('../store/session-store.js');
+      options.progressSession = await resolveBoundSessionId(projectRoot, undefined, {
+        readOnly: true,
+        skipRestart: true,
+      });
+    }
     const accessor = await getTaskAccessor(projectRoot);
-    const result = await updateTask(
-      toTaskUpdateOptions({ ...updates, taskId }),
-      projectRoot,
-      accessor,
-    );
+    const result = await updateTask(options, projectRoot, accessor);
     return engineSuccess({
+      ...(result.retiredHolds && { retiredHolds: result.retiredHolds }),
       task: taskToRecord(result.task),
       changes: result.changes,
       ...(result.handoff && { handoff: result.handoff }),

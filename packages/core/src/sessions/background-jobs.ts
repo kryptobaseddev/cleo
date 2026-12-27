@@ -278,7 +278,7 @@ export async function registerBackgroundJob(
     // @sync-invariant none:input-shape local job target
     throw new CleoError(ExitCode.INVALID_INPUT, '--target must name a task (T123) or PR (#123)');
   }
-  const owner = input.owner ?? input.sessionId;
+  const owner = input.owner ?? (input.sessionId || 'unbound');
   const remoteId = input.remoteId?.trim();
   const host = input.host?.trim() ?? (kind === 'remote' ? undefined : hostname());
   if (!owner.trim() || host === '' || remoteId === '' || (kind === 'remote' && !remoteId)) {

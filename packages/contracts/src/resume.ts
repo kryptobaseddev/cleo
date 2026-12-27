@@ -1042,6 +1042,14 @@ export interface ResumeLeadView extends DuplicateSessionReport {
   crashedSessions?: ResumeCrashedSessions;
   /** Holders of unfinished tasks whose liveness is unknown (T15912). */
   unknownHolders?: ResumeUnknownHolders;
+  /** Unretired holds in `holds` that the saved action does not name: check them first (T15717). */
+  holdsCheck?: string;
+  /** Every unretired hold in the notes of the lead's tasks: the board's number (T15688). */
+  holdsTotal?: number;
+  /** Counts the holds on all other tasks. They never change `status` (T15688). */
+  outsideHolds?: string;
+  /** Holds the saved handoff or a later command retired (T15717). */
+  retiredHolds?: ResumeRetiredHolds;
   /** The saved instruction, absent when the text conflicts with the checkpoint target. */
   savedNextAction?: string;
   /** Open decisions across sessions. A failed read has a null count. */
@@ -1265,7 +1273,7 @@ export interface ResumeProjectAnchorResolution {
 
 /** A HOLD or STOP saved in the lead handoff or written after it. It outranks the saved action. */
 export interface ResumeHandoffHold extends ResumeLeadHold {
-  /** The open anchor root that carries the note. */
+  /** The open anchor root that carries the note, or the task the saved action is about. */
   taskId: string;
   /** Reads the full note: `cleo show <taskId> --recent-notes 1 --before-note <beforeNote>`. */
   beforeNote: number;
@@ -1280,16 +1288,45 @@ export interface ResumeLeadHolds {
   notes: ResumeHandoffHold[];
 }
 
+/** Unretired holds the saved action does not name. They may still cover it (T15717). */
+export interface ResumeStandingHolds extends ResumeLeadHolds {
+  /** What to do before acting, and how to retire one. */
+  check: string;
+}
+
+/** A STOP or HOLD in a task note that no longer stands, with who wrote and who retired it (T15717). */
+export interface ResumeRetiredHold {
+  taskId: string;
+  /** Reads the full note: `cleo show <taskId> --recent-notes 1 --before-note <beforeNote>`. */
+  beforeNote: number;
+  /** The hold itself, cut like task intent. */
+  text: string;
+  /** Who wrote it, or that the store has no author for the note. */
+  author: string;
+  /** What retired it: a checkpoint note or the retire command, with its author, time and reason. */
+  retiredBy: string;
+}
+
+/** Holds retired since the saved handoff, or by it. `total` also counts those not quoted (T15717). */
+export interface ResumeRetiredHolds {
+  total: number;
+  /** Newest retirement first. */
+  notes: ResumeRetiredHold[];
+  /** Lists every one in full. */
+  read: string;
+}
+
 /** Read declared roots and the possibly unconfirmed incumbent observation without changing sessions or claims. */
 export interface ResumeLeadRead {
-  cli: 'cleo session board --lead';
+  /** With `--prs` when the saved handoff never had its PR heads checked. */
+  cli: 'cleo session board --lead' | 'cleo session board --lead --prs';
   mcp: 'cleo_session_board';
-  params: { lead: true };
+  params: { lead: true; prs?: true };
 }
 
 /** A standing directive of a root task, with what became of it (T15642). */
 export interface LeadDirective {
-  /** Record id, the handle to replace or retire it. */
+  /** Record id, the handle to replace or retire it. A task note's is `<taskId>#<note number>`. */
   id: string;
   /** The root task it stands on; null for a project-wide directive. */
   taskId: string | null;
@@ -1305,14 +1342,36 @@ export interface LeadDirective {
   closedAt?: string;
   /** Why it was replaced or retired, when recorded. */
   reason?: string;
-  /** Set when CLEO captured it from a STOP or HOLD written only at session end. */
-  source?: 'session-end';
-  /** Session that wrote it. */
+  /** Who retired a task note's hold, when recorded (T15688). */
+  closedBy?: string;
+  /**
+   * `session-end` when CLEO captured it from a STOP or HOLD written only at session end.
+   * `task-note` when it is read from a STOP or HOLD in a task note and has no row of its own.
+   */
+  source?: 'session-end' | 'task-note';
+  /** Session that wrote it; null when not recorded. */
   sessionId: string | null;
-  /** Agent that wrote it. */
+  /** Agent that wrote it; null when not recorded. */
   agent: string | null;
   /** When it was written (ISO-8601). */
   createdAt: string;
+}
+
+/** Unretired STOP and HOLD notes on tasks that are not the lead's: closed, moved out of the roots, or below the source only (T15688). */
+export interface LeadOutsideHolds {
+  /** All of them, the number the lead views give. */
+  total: number;
+  /** The newest, each whole. */
+  holds: (Pick<LeadDirective, 'id' | 'text' | 'sessionId' | 'agent' | 'createdAt'> & {
+    /** The task the note is on. */
+    taskId: string;
+    /** That task's status. */
+    taskStatus: string;
+    /** The command that retires this hold. */
+    retire: string;
+  })[];
+  /** The ids of all others. `cleo session directive list --task <taskId>` shows their text. */
+  more?: string[];
 }
 
 /** The standing directives a lead reads first, each whole; what did not fit is counted (T15642). */
@@ -1335,7 +1394,20 @@ export interface ResumeDirectives {
 
 /** Project-owned declarations and their sourced current metadata before output budgeting. */
 export interface ResumeProjectAnchors {
-  /** How many STOPs and HOLDs on the roots this read does not show in full, and the read that does (T15916). */
+  /** Every unretired hold in the notes of the lead's tasks, those in `standingHolds` included (T15688). */
+  holdsTotal?: number;
+  /** Counts the holds on all other tasks. They never change the state of the action (T15688). */
+  outsideHolds?: string;
+  /** Unretired holds on the lead's tasks that nothing below quotes. Read them before any action (T15717). */
+  standingHolds?: ResumeStandingHolds;
+  /** Holds the saved handoff or a later command retired (T15717). */
+  retiredHolds?: ResumeRetiredHolds;
+  /**
+   * Tasks whose notes could not all be read, so their holds are unknown (T15688). Of more than
+   * four, the first three and how many more: `cleo session directive list` names them all.
+   */
+  unreadableNotes?: string[];
+  /** How many STOPs and HOLDs this read does not show in full, and the read that does (T15916). */
   holdsWarning?: string;
   /** Standing directives, independent of the declaration and of any task note (T15642). */
   directives?: ResumeDirectives;
@@ -1391,8 +1463,9 @@ export interface ResumeProjectAnchors {
       /** Unverified, never clipped. Use the lead read for holds that exceed the preview budget. */
       reportedBlockers?: readonly string[];
       /** `drifted` means the evidence behind the saved handoff in text changed. Verify before acting.
-       * `held` means a HOLD or STOP outranks it. Never follow the saved action. */
-      handoffState?: 'current' | 'drifted' | 'held';
+       * `held` means a HOLD or STOP outranks it. Never follow the saved action.
+       * `partial` means a hold stands that it does not name: read `standingHolds` first. */
+      handoffState?: 'current' | 'drifted' | 'held' | 'partial';
       /** Which saved source changed, when that is known (T15916). */
       driftCause?: string;
       /** Later holds, newest first. Only a new handoff or an explicit retirement clears them. */

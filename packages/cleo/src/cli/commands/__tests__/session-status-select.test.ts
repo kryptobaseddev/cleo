@@ -1,5 +1,5 @@
 import { spawnSync } from 'node:child_process';
-import { mkdirSync } from 'node:fs';
+import { mkdirSync, symlinkSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import type { Session } from '@cleocode/contracts';
 import { allocateScratch, releaseScratch } from '@cleocode/core/paths.js';
@@ -22,6 +22,7 @@ describe('session status explicit selection', () => {
     root = join(home, 'project');
     mkdirSync(join(root, '.cleo'), { recursive: true });
     mkdirSync(join(root, '.git'));
+    symlinkSync('/bin/bash', join(home, 'claude'));
     vi.stubEnv('CLEO_ROOT', root);
     vi.stubEnv('CLEO_DIR', join(root, '.cleo'));
     vi.stubEnv('CLEO_HOME', join(home, 'global'));
@@ -52,8 +53,9 @@ describe('session status explicit selection', () => {
     vi.unstubAllEnvs();
     releaseScratch(home);
   });
-  function status(...args: string[]) {
-    const r = spawnSync(process.execPath, [cli, 'session', 'status', ...args], {
+  function run(args: string[], sessionId?: string, below: string[] = []) {
+    const [program = '', ...argv] = [...below, process.execPath, cli, ...args];
+    const r = spawnSync(program, argv, {
       cwd: root,
       encoding: 'utf8',
       timeout: 15000,
@@ -61,7 +63,9 @@ describe('session status explicit selection', () => {
         PATH: process.env.PATH,
         HOME: home,
         CLEO_HOME: join(home, 'global'),
-        CLEO_SESSION_ID: caller,
+        CLEO_SESSION_ID: sessionId,
+        TERM_SESSION_ID: 'unbound-terminal',
+        CLEO_AGENTMBX_DISABLE: '1',
         CLEO_WARM: '0',
         CLEO_STEWARD_UNIT_DISABLE: '1',
         CLEO_DAEMON_DISABLE: '1',
@@ -69,8 +73,44 @@ describe('session status explicit selection', () => {
       },
     });
     expect(r.error).toBeUndefined();
+    return r;
+  }
+  function status(...args: string[]) {
+    const r = run(['session', 'status', ...args], caller);
     return { exit: r.status, bytes: Buffer.byteLength(r.stdout), ...parseSoleEnvelope(r.stdout) };
   }
+  it('T15876: both status views explain an unbound caller and writes fail before implicit start', () => {
+    const json = run(['session', 'status', '--full']);
+    expect(parseSoleEnvelope(json.stdout)).toMatchObject({
+      data: {
+        session: {
+          hasActiveSession: false,
+          unbound: true,
+          session: null,
+          fix: expect.stringContaining('cleo session start'),
+        },
+      },
+    });
+    expect(json.stdout).not.toContain(caller);
+    const human = run(['session', 'status', '--human']);
+    expect(human.stdout).toMatch(/no session is bound/i);
+    expect(human.stdout).toContain('cleo session start');
+    expect(human.stdout).not.toContain(caller);
+    const bound = run(['session', 'status', '--human'], caller);
+    expect(bound.stdout).toContain(caller);
+    expect(bound.stdout).toContain('env');
+    // Below an agent's program: without one above it, a tab is a person's, and it may write.
+    const write = run(['add', 'Crossed write', '--acceptance', 'Must never be saved'], undefined, [
+      join(home, 'claude'),
+      '-c',
+      '"$0" "$@"; exit $?',
+    ]);
+    expect(parseSoleEnvelope(write.stdout)).toMatchObject({
+      success: false,
+      error: { codeName: 'E_SESSION_UNBOUND', fix: expect.stringContaining('cleo session start') },
+    });
+  });
+
   it('selects an ended row over the active caller', () => {
     const compact = status('--session', target);
     expect(compact.bytes).toBeLessThan(9000);

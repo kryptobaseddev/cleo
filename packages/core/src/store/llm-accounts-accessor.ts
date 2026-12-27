@@ -36,6 +36,7 @@ import {
 } from '../llm/credentials-store.js';
 import { getCleoHome } from '../paths.js';
 import type { CleoGlobalDb } from './dual-scope-db.js';
+import { assertStoreKeepsWal } from './restore-marker.js';
 
 const _require = createRequire(import.meta.url);
 
@@ -109,6 +110,7 @@ function dbPathOf(opts: LlmAccountsOptions): string {
 export function listLlmAccountRowsSync(opts: LlmAccountsOptions = {}): LlmAccountRow[] {
   const path = dbPathOf(opts);
   if (!existsSync(path)) return [];
+  assertStoreKeepsWal(path);
   const { DatabaseSync } = _require('node:sqlite') as {
     DatabaseSync: new (
       ...args: ConstructorParameters<typeof _DatabaseSyncType>

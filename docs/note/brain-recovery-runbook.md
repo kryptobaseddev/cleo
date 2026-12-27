@@ -17,9 +17,24 @@ cleo doctor repair-store
 It preserves the original store and salvages readable data in one operation. A
 healthy store with no pending repair is a no-op, including a second run after
 a successful repair. `E_DB_CORRUPT`
-always supplies `cleo doctor repair-store` as its fix. Ordinary store opens try
-the same repair automatically when they can prove that nobody holds the store;
-the command's warning includes the recovery receipt.
+always supplies `cleo doctor repair-store` as its fix. An ordinary store open
+repairs by itself only when every table was read completely, so no row was lost,
+and nobody else holds the store. Otherwise it replaces nothing: commands stop
+with `E_DB_CORRUPT` until this command runs, even when a good backup exists,
+because the backup is older than the store. A zero-byte store that was in use
+before is treated the same way.
+
+When rows may be lost, the receipt has `possibleLoss: true`, a `missing`
+sentence and `missingTaskIds: null` (unknown) unless commit messages name some.
+Every command then repeats the warning `W_DB_POSSIBLE_LOSS` until someone has
+checked it:
+
+```bash
+cleo doctor repair-store --acknowledge-loss
+```
+
+That records who and when in `acknowledged-loss.json` beside the damaged
+original, which is kept.
 
 The project store is `.cleo/cleo.db`. It contains tasks, brain, conduit and the
 other project domains together. Legacy `.cleo/tasks.db` and `.cleo/brain.db`

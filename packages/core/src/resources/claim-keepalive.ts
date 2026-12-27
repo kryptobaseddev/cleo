@@ -126,8 +126,8 @@ async function worktreeClaimHolder(root: string, worktree: TaskWorktree): Promis
  * Identity comes only from the process, never from the command line (a
  * command can print or comment any session id):
  *
- * 1. a session id in the process's own environment (`CLEO_SESSION_ID` & co.,
- *    as `resolveSessionIdFromEnv` reads them), when its session row exists;
+ * 1. a session id in the process's own environment (`CLEO_SESSION_ID` & co.),
+ *    when `checkedEnvSessionId` finds it is the caller's own (T15876);
  * 2. else the task worktree the process runs in, through the worktree lock
  *    spawn wrote for it, and only while that lock's session and agent hold the
  *    task's claim.
@@ -175,13 +175,18 @@ export async function renewClaimsOfHookProcess(
     if (nowMs - last >= 0 && nowMs - last < CLAIM_KEEPALIVE_MS) return 0;
 
     const { getProjectRoot } = await import('../paths.js');
-    const { getSession } = await import('../store/session-store.js');
+    const { checkedEnvSessionId, getSession } = await import('../store/session-store.js');
     const { renewStaleSessionClaims } = await import('../task-work/claims.js');
     const root = options.projectRoot ?? getProjectRoot(options.cwd);
     // An env id with no session row (a harness's own id) falls through to the worktree.
-    let session = envSession === null ? null : await getSession(envSession, root);
+    const own = await checkedEnvSessionId(root, options.env);
+    // T15876: another caller's session. No stamp either: it would silence the holder's beat.
+    if (envSession !== null && own === null) return 0;
+    let session = own === null ? null : await getSession(own, root);
     if (session === null && worktree !== null) {
       const holder = await worktreeClaimHolder(root, worktree);
+      const env = { ...options.env, CLEO_SESSION_ID: holder ?? '' };
+      if (holder !== null && (await checkedEnvSessionId(root, env)) !== holder) return 0;
       session = holder === null ? null : await getSession(holder, root);
     }
     const renewed =

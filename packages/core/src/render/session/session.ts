@@ -10,7 +10,27 @@
 import { BOLD, DIM, GREEN, NC } from '../colors.js';
 import { formatLabel } from '../format-label.js';
 
+/** Render the CLI session wrapper, a session list or a flat session record. */
 export function renderSession(data: Record<string, unknown>, quiet: boolean): string {
+  const result = data['session'];
+  if (result && typeof result === 'object' && 'hasActiveSession' in result) {
+    if ('unbound' in result && result.unbound) {
+      const fix =
+        'fix' in result && typeof result.fix === 'string' ? result.fix : 'Run cleo session start.';
+      return quiet ? '' : `No session is bound. ${fix}`;
+    }
+    const selected = 'session' in result && result.session;
+    if (selected && typeof selected === 'object' && 'id' in selected) {
+      return renderSession(
+        {
+          sessionId: selected.id,
+          status: 'status' in selected ? selected.status : undefined,
+          bindingSource: 'bindingSource' in result ? result.bindingSource : undefined,
+        },
+        quiet,
+      );
+    }
+  }
   const sessionId = data['sessionId'] as string | undefined;
   const status = data['status'] as string | undefined;
   const sessions = data['sessions'] as Array<Record<string, unknown>> | undefined;

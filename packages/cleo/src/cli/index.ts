@@ -476,6 +476,29 @@ function asCittyCliError(value: unknown): CittyCliError | null {
 }
 
 /**
+ * Commands that still run while the damaged global store is stopped (T15933): they inspect or
+ * recover a store, install a fixed CLEO, or (`hook`, `run`) serve a harness or a build and
+ * report no store data.
+ */
+const STOPPED_STORE_COMMANDS = new Set([
+  'doctor',
+  'backup',
+  'restore',
+  'self-update',
+  'upgrade',
+  'hook',
+  'run',
+  'version',
+]);
+
+/**
+ * Commands that still show recovery information while another process holds the damaged global
+ * store, with a `W_DB_DAMAGED` warning (T15933). Closing the holders can take a while, and a
+ * recovering agent needs its own project's records meanwhile.
+ */
+const HELD_STORE_READS = new Set(['briefing', 'resume', 'show', 'session board', 'session status']);
+
+/**
  * Drop-in replacement for citty's `runMain` that ALWAYS emits a LAFS envelope
  * on error.
  *
@@ -703,6 +726,13 @@ async function runMainWithLafsEnvelope(
   await withWarningCollector(collector, async () => {
     await prepareCommand();
     try {
+      // T15933: the startup writes above opened the global store. If it is damaged, stop here,
+      // except for the commands that inspect or recover a store and for harness hooks.
+      const [verb = '', sub = ''] = rawArgs.filter((a) => !a.startsWith('-'));
+      if (!worktreeInventory && !STOPPED_STORE_COMMANDS.has(verb))
+        (await import('@cleocode/core/store/dual-scope-db.js')).assertGlobalStoreNotStopped(
+          HELD_STORE_READS.has(verb) || HELD_STORE_READS.has(`${verb} ${sub}`),
+        );
       await runCommand(cmd, { rawArgs });
     } catch (err) {
       // NOTE: every branch in this catch ends in `settleThenExit`, which exits
