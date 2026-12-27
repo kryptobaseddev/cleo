@@ -281,10 +281,10 @@ export async function heartbeatProjectSession(
   // T14133: a working spawned session keeps its agent-session lease with its
   // claims, only while it is active: an ended session's lease stays released.
   try {
-    const { liveAgentLeases, renewAgentLeasesForSession } = await import(
+    const { unexpiredAgentLeases, renewAgentLeasesForSession } = await import(
       '../resources/agent-lease.js'
     );
-    if (liveAgentLeases(nowMs).some((l) => l.sessionId === sessionId)) {
+    if (unexpiredAgentLeases(nowMs).some((l) => l.sessionId === sessionId)) {
       const { getSession } = await import('../store/session-store.js');
       if ((await getSession(sessionId, projectRoot))?.status === 'active') {
         renewAgentLeasesForSession(sessionId, nowMs + taskClaimLeaseMs());
@@ -294,18 +294,23 @@ export async function heartbeatProjectSession(
     // Best-effort: the lease lapses with its TTL, as an idle claim does.
   }
   // T14805: the worker's own first heartbeat records its harness process on its lease
-  // (once), so the task's completion can end a packet-spawned worker too.
+  // (once), so the task's completion can end a packet-spawned worker too. A session that
+  // beats although its recorded process is dead was resumed: its new process replaces the
+  // old one, or the live session would lose its slot (T15947).
   try {
-    if (process.env['CLEO_SESSION_ID'] === sessionId) {
-      const { liveAgentLeases, setAgentLeaseProcess } = await import('../resources/agent-lease.js');
-      const unprobed = liveAgentLeases(nowMs).filter(
-        (l) => l.sessionId === sessionId && l.procProbed !== true && (l.pid ?? null) === null,
-      );
-      if (unprobed.length > 0) {
-        const { findSessionHarnessRoot } = await import('../orchestrate/worker-process.js');
-        const proc = findSessionHarnessRoot(sessionId);
-        for (const l of unprobed) setAgentLeaseProcess(l.id, proc);
-      }
+    const own = process.env['CLEO_SESSION_ID'] === sessionId;
+    const { isAgentLeaseProcessGone, setAgentLeaseProcess, unexpiredAgentLeases } = await import(
+      '../resources/agent-lease.js'
+    );
+    const due = unexpiredAgentLeases(nowMs).filter(
+      (l) =>
+        l.sessionId === sessionId &&
+        ((own && l.procProbed !== true && (l.pid ?? null) === null) || isAgentLeaseProcessGone(l)),
+    );
+    if (due.length > 0) {
+      const { findSessionHarnessRoot } = await import('../orchestrate/worker-process.js');
+      const proc = own ? findSessionHarnessRoot(sessionId) : null;
+      for (const l of due) setAgentLeaseProcess(l.id, proc);
     }
   } catch {
     // Best-effort: without a recorded process the worker ends with its session.

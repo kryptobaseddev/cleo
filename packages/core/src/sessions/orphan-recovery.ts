@@ -38,6 +38,7 @@ import type {
   SessionContinuation,
 } from '@cleocode/contracts';
 import type { SQL } from 'drizzle-orm';
+import { DEAD_PROCESS_GRACE_MS } from '../resources/agent-lease.js';
 import {
   claimTerminalForSession,
   createSession,
@@ -78,7 +79,7 @@ export const IMPLICIT_SESSION_ENV = 'CLEO_IMPLICIT_SESSION';
  * the session within this window. The same harness and worktree coming back
  * needs no wait: its presence is the restart.
  */
-export const ORPHAN_HARNESS_GRACE_MS = 5 * 60 * 1000;
+export const ORPHAN_HARNESS_GRACE_MS = DEAD_PROCESS_GRACE_MS;
 
 /** Most orphaned sessions {@link listOrphanSessions} returns. */
 const ORPHAN_LIST_LIMIT = 20;

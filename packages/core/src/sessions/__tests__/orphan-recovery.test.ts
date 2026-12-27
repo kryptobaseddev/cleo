@@ -21,6 +21,7 @@
  */
 
 import { spawn } from 'node:child_process';
+import { once } from 'node:events';
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import type { ResumeBoard, Session } from '@cleocode/contracts';
@@ -29,6 +30,7 @@ import { eq, getTableName, sql } from 'drizzle-orm';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { createGoal } from '../../goal/store.js';
 import { createAgentMbxClient } from '../../orchestrate/agentmbx.js';
+import { setAgentLeaseProcess, writeAgentLease } from '../../resources/agent-lease.js';
 import {
   sessionComputeDebrief,
   sessionEnd,
@@ -315,6 +317,32 @@ describe('crash-safe sessions (T14996)', () => {
     );
     expect((await taskClaim(env.tempDir, { taskId: 'T003' })).success).toBe(true);
     expect((await readResumeLead(env.tempDir, false)).duplicateSessions).toBeUndefined();
+  });
+
+  it('T15947: a spawned worker killed with its lease is recovered, a running one is not', async () => {
+    await crash(env, now - 10 * MINUTE);
+    const child = spawn('sleep', ['120'], { stdio: 'ignore' });
+    await once(child, 'spawn');
+    writeAgentLease({
+      id: 'L1',
+      taskId: 'T001',
+      projectRoot: env.tempDir,
+      sessionId: CRASHED,
+      takenAtMs: now - 10 * MINUTE,
+      expiresAtMs: now + 20 * MINUTE,
+    });
+    const close = async () =>
+      (await closeOrphanedSessions(env.tempDir, { now, isHarnessLive: DEAD, keys: [] })).closed;
+    // Still starting: no process is recorded.
+    expect(await close()).toEqual([]);
+    setAgentLeaseProcess('L1', { pid: child.pid as number, pgid: null, procStartedAtMs: now });
+    expect(await close()).toEqual([]);
+    expect((await env.accessor.loadSingleTask('T001'))?.claim).toBeDefined();
+    const exited = once(child, 'exit');
+    child.kill('SIGKILL');
+    await exited;
+    expect((await close()).map((o) => o.sessionId)).toEqual([CRASHED]);
+    expect((await env.accessor.loadSingleTask('T001'))?.claim).toBeUndefined();
   });
 
   it('AC1: a killed harness yields the same resume board as a clean session end', async () => {
