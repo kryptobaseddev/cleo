@@ -1052,6 +1052,48 @@ describe('a worker that starts by name only in the lead’s conversation', () =>
     180_000,
   );
 
+  it('T15922: lets two live processes write in an unnamed session, and records the second once the first died', async () => {
+    const at = (name: string) => join(root, name);
+    const reached = (name: string) =>
+      vi.waitFor(() => expect(existsSync(at(name))).toBe(true), { timeout: 60_000, interval: 100 });
+    const pause = (name: string) => `while [ ! -e ${name} ]; do sleep 0.1; done`;
+    const recorded = (id: string) =>
+      query(`SELECT binding_key AS k FROM session_terminal_bindings WHERE session_id = '${id}'`)
+        .map((row) => /^harness:claude:(\d+)@/.exec(String(row['k']))?.[1])
+        .filter((pid) => pid !== undefined);
+    const first = shell(
+      `cleo session start --field /data/id > s.id && cleo update T7000 --note one; echo $$ > first.pid; ${pause('first.end')}`,
+    );
+    let second: Promise<Result> | undefined;
+    try {
+      await reached('first.pid');
+      const id = readFileSync(at('s.id'), 'utf8').trim();
+      const pid = readFileSync(at('first.pid'), 'utf8').trim();
+      expect(recorded(id)).toEqual([pid]);
+      second = shell(
+        `cleo update T7000 --note two; echo $$ > second.pid; ${pause('second.go')}; cleo update T7000 --note three; echo $? > third; ${pause('second.end')}`,
+        { CLEO_SESSION_ID: id },
+      );
+      await reached('second.pid');
+      expect(notes()).toContain('two');
+      expect(recorded(id)).toEqual([pid]);
+      const still = await sessionsHeldByBindings([id], root);
+      expect(still.get(id)).toBe('live-harness');
+
+      writeFileSync(at('first.end'), '');
+      await first;
+      expect(await isSessionProvenGone(id, root)).toBe(true);
+      writeFileSync(at('second.go'), '');
+      await reached('third');
+      expect(notes()).toContain('three');
+      expect(recorded(id)).toContain(readFileSync(at('second.pid'), 'utf8').trim());
+      expect((await sessionsHeldByBindings([id], root)).get(id)).toBe('live-harness');
+    } finally {
+      for (const name of ['first.end', 'second.go', 'second.end']) writeFileSync(at(name), '');
+      await Promise.all([first, second]);
+    }
+  }, 180_000);
+
   it('T15922: records nothing beside a holder whose process is unknown', async () => {
     await insert(WORKER, 'worker', Date.now());
     await bindTerminalToSession(WORKER, root, [provider]);

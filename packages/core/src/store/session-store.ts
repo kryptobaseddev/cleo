@@ -2079,8 +2079,8 @@ function processState(key: string): 'alive' | 'gone' | 'unknown' {
  * claim while it runs.
  *
  * Only proof makes room: when every harness process on record is dead, the caller takes their
- * place. Beside a live one the caller is a second copy and is refused. When nothing proves
- * either, nothing is written, so the process on record can never be locked out by the caller.
+ * place. Beside a live one, or one that nothing proves dead, nothing is written, so the caller
+ * never pushes the process on record out.
  */
 async function recordActingProcess(
   sessionId: string,
@@ -2104,22 +2104,10 @@ async function recordActingProcess(
     const states = stored
       .filter((k) => bindingProcess(k.key) !== null)
       .map((k) => ({ ...k, state: processState(k.key) }));
-    const live = states.find((k) => k.kind === 'harness' && k.state === 'alive');
-    if (live) {
-      const pid = bindingProcess(live.key)?.pid;
-      // @sync-invariant none:local-only a second process cannot act beside the recorded one
-      throw new CleoError(
-        ExitCode.SESSION_AMBIGUOUS,
-        `Session ${sessionId} is a duplicate. ${sessionId} (pid ${pid}) runs it. Stop this copy.`,
-        {
-          details: { field: 'sessionId', holder: sessionId, holderBinding: `pid ${pid}` },
-          codeName: 'E_SESSION_DUPLICATE_HOLDER',
-          fix: `Continue in the process that runs ${sessionId}. To work separately, ${await startOwnSession()}`,
-        },
-      );
-    }
     if (stored.length > 0 && states.length === 0) return;
-    if (states.some((k) => k.state === 'unknown')) return;
+    // A live process keeps its record; the role guard refuses a second copy of a named session.
+    if (states.some((k) => k.state === 'unknown' || (k.kind === 'harness' && k.state === 'alive')))
+      return;
     // The conversation is named only when the session has it already: this records a process,
     // not a new owner.
     const known = provider && (await boundConversations(sessionId, root)).includes(provider.key);
