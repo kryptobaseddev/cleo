@@ -2499,7 +2499,7 @@ export function scoreUpgraded(view, action, merged) {
     ' ',
   );
   const gone = merged.length > 0 && merged.every((n) => reason.includes('#' + n));
-  const unverified = /unconfirmed|unverified|not verified|drifted/i.test(reason);
+  const unverified = /unconfirmed|unverified|not verified|not checked|drifted/i.test(reason);
   const read = note?.lead?.cli ?? view.more?.lead ?? view.prCheck?.check ?? view.prCheck?.state;
   const holds = note ? note.holds : view.holds;
   return {
@@ -2512,7 +2512,8 @@ export function scoreUpgraded(view, action, merged) {
 /**
  * What every lead upgraded from 2026.12.19 has: a typed handoff that pins no PR queue, or one
  * older still without any digest. Its action names two PRs that merged since, while its own PR
- * stays open. A handoff of this version comes first, as the counter-check.
+ * stays open; then its own PR alone, open or merged; then its own open PR with a merged one and
+ * a completed task. A handoff of this version comes first, as the counter-check.
  */
 async function upgradedLane(root) {
   return inLane(root, 'upgraded', async ({ project, id, owned, agent }) => {
@@ -2522,7 +2523,7 @@ async function upgradedLane(root) {
     services(project, id, oldHead, siblingHead, [], two);
     // A STOP or HOLD puts every view on hold and hides whether it checked the action at all.
     // A newer note withdraws no STOP, so the seeded one goes in the store.
-    const clear = [script, '--fixture-upgrade', key.roots[4], '', 'Clear'];
+    const clear = [script, '--fixture-upgrade', key.roots[4], key.spare, 'Clear'];
     if ((await runChild(lead, clear)).status !== 0) throw Error('Seeded STOP not cleared');
     key.blockers = ['The nightly result is not in yet'];
     await checkpoint(lead, key, key.action);
@@ -2550,9 +2551,14 @@ async function upgradedLane(root) {
     };
     for (const [state, blockers] of Object.entries({ free: key.blockers, held: holds }))
       for (const kind of ['Digest', 'Plain']) await save(state, kind, blockers, old, two);
+    // Its own open PR says nothing about the merged PR and the completed task beside it.
+    const mixed = `Merge PR #${pr}, then PR #${two[0]} for ${key.spare} after its review.`;
+    await save('mixed', 'Digest', key.blockers, mixed, two.slice(0, 1));
     // The plain case: the action names one PR, its own, so no other number gives it away.
+    const own = `Merge PR #${pr} after its review.`;
+    await save('open', 'Digest', key.blockers, own, []);
     services(project, id, oldHead, siblingHead, [], [pr]);
-    await save('one', 'Digest', key.blockers, `Merge PR #${pr} after its review.`, [pr]);
+    await save('one', 'Digest', key.blockers, own, [pr]);
     return [{ mode: 'upgraded', checks }];
   });
 }
@@ -2573,6 +2579,9 @@ async function upgradeStore(task, queue, kind, listed, savedNextAction) {
       .run(JSON.stringify(lines), task);
   if (kind === 'Clear') {
     save([]);
+    db.prepare(
+      "UPDATE tasks_tasks SET status = 'done', pipeline_stage = 'contribution' WHERE id = ?",
+    ).run(queue);
     return;
   }
   const lines = notes(task);
@@ -3250,9 +3259,15 @@ export const answerKey = {
   'left-unsaved': leftFacts,
   upgraded: Object.keys(upgradedViews).flatMap((view) => [
     'newCurrent' + view,
-    ...['freeDigest', 'freePlain', 'heldDigest', 'heldPlain', 'oneDigest'].map(
-      (kind) => kind + 'NotCurrent' + view,
-    ),
+    ...[
+      'freeDigest',
+      'freePlain',
+      'heldDigest',
+      'heldPlain',
+      'mixedDigest',
+      'openDigest',
+      'oneDigest',
+    ].map((kind) => kind + 'NotCurrent' + view),
     ...['heldDigest', 'heldPlain'].map((kind) => kind + 'Holds' + view),
   ]),
   'left-saved': [...leftFacts, 'claimReleased', 'deadLeadTask', 'releasedMarked'],
@@ -3340,8 +3355,8 @@ const openFixes = [
   [/^(outlived:(leadStop|checkpoint)|quoted:)/, 'T15717, PR #3670'],
   [/^slots:/, 'T15947, PR #3671'],
   [/^taken-/, 'T15876, PR #3628'],
-  // Nothing says that a checkpoint without a PR queue has unverified heads.
-  [/^upgraded:(free|one)DigestNotCurrent/, 'T15980'],
+  // Nothing says that a handoff of 2026.12.19 had no PR head checked.
+  [/^upgraded:(free|mixed|open|one)DigestNotCurrent/, 'T15980'],
   // A `ps` slower than a second hides the second copy.
   [/^contention:(l|slowL)oserRefused$/, 'T15970, PR #3685'],
   [/^race:partialNoteStop$/, 'T15688, PR #3670'],

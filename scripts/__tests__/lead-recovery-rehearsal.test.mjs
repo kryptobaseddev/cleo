@@ -1049,6 +1049,9 @@ it('tells a current saved action from one that is not verified', () => {
   const message = 'No open PR matches #3000, #3001.';
   const refused = { handoff: { success: false, error: { message } }, prCheck };
   expect(score(refused)).toMatchObject({ current: false, notCurrent: true });
+  const older = 'Saved by an older version, PR heads not checked: PR #3335, 1 blocker.';
+  expect(score(anchors({ text: older, lead })).notCurrent).toBe(true);
+  expect(score(anchors({ text: older, handoffState: 'current', lead })).notCurrent).toBe(false);
   // One of the two PRs is not enough, and a hold in the raw note is not a quoted hold.
   const half = { success: false, error: { message: 'No open PR matches #3000.' } };
   expect(score({ handoff: half, prCheck }).notCurrent).toBe(false);
