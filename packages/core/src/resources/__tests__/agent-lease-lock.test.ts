@@ -76,9 +76,7 @@ describe('agent lease updates (T14805)', () => {
     const { stripTypeScriptTypes } = await import('node:module');
     writeFileSync(
       lockSource,
-      stripTypeScriptTypes(
-        readFileSync(new URL('../agent-lease.ts', import.meta.url), 'utf8'),
-      )
+      stripTypeScriptTypes(readFileSync(new URL('../agent-lease.ts', import.meta.url), 'utf8'))
         .replace(
           "import { getCleoHome } from '@cleocode/paths';",
           "const getCleoHome = () => '/nonexistent';",
