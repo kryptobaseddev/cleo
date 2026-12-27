@@ -877,6 +877,32 @@ function summary(/** @type {string} */ text) {
 const list = (/** @type {TestRef[]} */ refs) =>
   refs.map((r) => `- \`${r.file}\` > ${r.test}`).join('\n');
 
+/** GitHub keeps at most this many error annotations per step. */
+const MAX_ANNOTATIONS = 10;
+
+/**
+ * Name the blocking failures in error annotations, which `gh api` reads
+ * without the log (T15983): one per file, the last naming the files left over.
+ */
+function annotate(/** @type {TestRef[]} */ refs, /** @type {Map<string, string>} */ messages) {
+  const escapeData = (/** @type {string} */ s) =>
+    plain(s).replace(/%/g, '%25').replace(/\r/g, '%0D').replace(/\n/g, '%0A');
+  const property = (/** @type {string} */ s) =>
+    escapeData(s).replace(/:/g, '%3A').replace(/,/g, '%2C');
+  const files = [...new Set(refs.map((r) => r.file))];
+  const extra = files.slice(MAX_ANNOTATIONS);
+  files.slice(0, MAX_ANNOTATIONS).forEach((file, i) => {
+    const lines = refs
+      .filter((r) => r.file === file)
+      .map((r) => `${r.test}: ${messages.get(keyOf(r)) ?? ''}`);
+    if (i === MAX_ANNOTATIONS - 1 && extra.length > 0)
+      lines.unshift(`Also failing: ${extra.join(', ')}`);
+    console.log(
+      `::error file=${property(file)},title=${property(`Failing tests in ${file}`)}::${escapeData(lines.join('\n'))}`,
+    );
+  });
+}
+
 /** The `run` subcommand. */
 async function runCommand(/** @type {string[]} */ argv) {
   const sep = argv.indexOf('--');
@@ -914,19 +940,20 @@ async function runCommand(/** @type {string[]} */ argv) {
     console.warn(
       '::warning::The flaky quarantine could not be read; no failure is quarantined in this run.',
     );
+  const first = existsSync(firstReport)
+    ? parseVitestReport(readFileSync(firstReport, 'utf8'), repoRoot)
+    : null;
   if (firstRun.unhandled) {
     // An error outside any test is unattributable even when some failures are
     // attributable: a re-run of the failing files would hide it.
     summary(
       "### Unit tests reported an error outside any test\n\nvitest's output has an `Unhandled Errors` section or an `Errors` summary line. It cannot be attributed to a test, so it is not retried.",
     );
+    if (first) annotate(first.failures, first.messages);
     return firstRun.code === 0 ? 1 : firstRun.code;
   }
   if (firstRun.code === 0) return 0;
 
-  const first = existsSync(firstReport)
-    ? parseVitestReport(readFileSync(firstReport, 'utf8'), repoRoot)
-    : null;
   if (first === null || first.failures.length === 0) {
     summary(
       `### Unit tests failed without an attributable test\n\nvitest exited ${firstRun.code} ${first === null ? 'without a readable JSON report' : 'with no failing test in its report'} (a crash, a heap or signal kill, or an unhandled error). Not retried.`,
@@ -939,6 +966,7 @@ async function runCommand(/** @type {string[]} */ argv) {
     summary(
       `### ${files.length} files have failing tests\n\nMore than ${MAX_RERUN_FILES}: a broad failure, not a flake. Not retried.\n\n${list(first.failures)}`,
     );
+    annotate(first.failures, first.messages);
     return 1;
   }
   console.log(
@@ -952,6 +980,7 @@ async function runCommand(/** @type {string[]} */ argv) {
     summary(
       `### The failing files could not be re-run\n\n${err instanceof Error ? err.message : String(err)}. Not retried, so the failures block.\n\n${list(first.failures)}`,
     );
+    annotate(first.failures, first.messages);
     return firstRun.code === 0 ? 1 : firstRun.code;
   }
   const rerunReport = path.join(work, 'rerun.json');
@@ -961,6 +990,7 @@ async function runCommand(/** @type {string[]} */ argv) {
     summary(
       '### The re-run reported an error outside any test\n\nNot attributable to a test, so it blocks.',
     );
+    annotate(first.failures, first.messages);
     return 1;
   }
   const rerun = existsSync(rerunReport)
@@ -994,6 +1024,7 @@ async function runCommand(/** @type {string[]} */ argv) {
     );
   if (outcome.blocking.length > 0) {
     summary(`### Failing tests (failed on the re-run too)\n\n${list(outcome.blocking)}`);
+    annotate(outcome.blocking, messages);
     return 1;
   }
   return 0;
@@ -1107,12 +1138,18 @@ async function main() {
   return 2;
 }
 
+/**
+ * Exit once the reader took all queued output. A pipe is written
+ * asynchronously and process.exit drops what is still queued, which cut the
+ * failure details out of the CI step log (T15983).
+ */
+function exitAfterOutput(/** @type {number} */ code) {
+  process.stdout.write('', () => process.stderr.write('', () => process.exit(code)));
+}
+
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
-  main().then(
-    (code) => process.exit(code),
-    (err) => {
-      console.error(err);
-      process.exit(1);
-    },
-  );
+  main().then(exitAfterOutput, (err) => {
+    console.error(err);
+    exitAfterOutput(1);
+  });
 }
