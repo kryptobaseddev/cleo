@@ -3,7 +3,12 @@
   import { renderPage } from './render.js';
   import type { Snippet } from 'svelte';
 
-  let { content, project, card, htmlPage = false }: {
+  let {
+    content,
+    project,
+    card,
+    htmlPage = false,
+  }: {
     content: string;
     htmlPage?: boolean;
     project: string;
@@ -16,12 +21,12 @@
   let unavailable = $state(false);
 
   // Only the declarative query component runs in Studio. HTML never receives its data.
-  const {srcdoc, query, interactive} = $derived(renderPage(source, htmlPage, running));
+  const { srcdoc, query, interactive } = $derived(renderPage(source, htmlPage, running));
 
   $effect(() => {
     const next = content;
     running = false;
-    const timer = setTimeout(() => source = next, 120);
+    const timer = setTimeout(() => (source = next), 120);
     return () => clearTimeout(timer);
   });
 
@@ -34,7 +39,10 @@
     const controller = new AbortController();
     async function refresh() {
       try {
-        const response = await fetch('/api/docs?' + new URLSearchParams({project:scope,q:q || ''}),{signal:controller.signal});
+        const response = await fetch(
+          '/api/docs?' + new URLSearchParams({ project: scope, q: q || '' }),
+          { signal: controller.signal },
+        );
         if (!response.ok) throw new Error();
         const data: KnowledgeSearch = await response.json();
         if (!controller.signal.aborted) {
@@ -46,34 +54,64 @@
       }
     }
     void refresh();
-    const timer = setInterval(() => { if (!document.hidden) void refresh(); }, 15000);
-    return () => { controller.abort(); clearInterval(timer); };
+    const timer = setInterval(() => {
+      if (!document.hidden) void refresh();
+    }, 15000);
+    return () => {
+      controller.abort();
+      clearInterval(timer);
+    };
   });
 </script>
 
 {#if interactive}
   <div class="run">
-    <button onclick={() => running = !running}>{running ? 'Stop scripts' : 'Run page'}</button>
+    <button onclick={() => (running = !running)}>{running ? 'Stop scripts' : 'Run page'}</button>
     <small>Scripts run in a sandbox. Only run pages you trust.</small>
   </div>
 {/if}
 {#key running}
-  <iframe title="Document preview" sandbox={running ? 'allow-scripts' : ''} referrerpolicy="no-referrer" {srcdoc}></iframe>
+  <iframe
+    title="Document preview"
+    sandbox={running ? 'allow-scripts' : ''}
+    referrerpolicy="no-referrer"
+    {srcdoc}
+  ></iframe>
 {/key}
 {#if query}
   <section>
     <strong>Live results · {query}</strong>
     {#if unavailable}<p>Refresh failed.</p>{/if}
     {#if results}
-      {#each results.hits.slice(0,6) as hit}{@render card(hit)}{:else}<p>No matches.</p>{/each}
+      {#each results.hits.slice(0, 6) as hit}{@render card(hit)}{:else}<p>No matches.</p>{/each}
       {#each results.issues as issue}<p>{issue}</p>{/each}
     {:else if !unavailable}<p>Searching…</p>{/if}
   </section>
 {/if}
 
 <style>
-  iframe{width:100%;min-height:22rem;flex:1;border:0;background:var(--bg-elev-1)}
-  .run,section{padding:1rem;border-block:1px solid var(--border)}
-  button{color:var(--accent);background:var(--accent-soft);padding:.45rem .75rem;border:0;border-radius:.4rem;cursor:pointer}
-  small{margin-left:.6rem;color:var(--text-dim)}
+  iframe {
+    width: 100%;
+    min-height: 22rem;
+    flex: 1;
+    border: 0;
+    background: var(--bg-elev-1);
+  }
+  .run,
+  section {
+    padding: 1rem;
+    border-block: 1px solid var(--border);
+  }
+  button {
+    color: var(--accent);
+    background: var(--accent-soft);
+    padding: 0.45rem 0.75rem;
+    border: 0;
+    border-radius: 0.4rem;
+    cursor: pointer;
+  }
+  small {
+    margin-left: 0.6rem;
+    color: var(--text-dim);
+  }
 </style>
