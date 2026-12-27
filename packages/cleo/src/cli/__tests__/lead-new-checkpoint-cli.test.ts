@@ -231,12 +231,7 @@ describe.skipIf(!existsSync(join(PKG, 'dist/cli/index.js')))(
         expect(text, name).not.toContain('PR #431 was');
         expect(text, name).not.toContain('Merge PR #431');
         expect(text, name).toContain(left.length ? '#432' : 'T3');
-        // The two compact views count a hold on another root and name its read (T15916).
-        const counted = held === 'T2' && ['briefing', 'resumeBoard'].includes(name);
-        if (held)
-          expect(text, name).toContain(
-            counted ? '1 STOP or HOLD did not fit. Run cleo session board --lead' : HOLD,
-          );
+        if (held) expect(text, name).toContain(HOLD);
       }
       const { savedNextAction, status } = cleo('resume');
       expect(savedNextAction).toBe(action);

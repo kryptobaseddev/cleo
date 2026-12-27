@@ -164,7 +164,7 @@ describe.skipIf(!existsSync(join(PKG, 'dist/cli/index.js')))(
       await awaitBackgroundOps();
       await closeAllDatabases();
       vi.unstubAllEnvs();
-      rmSync(root, { recursive: true, force: true });
+      rmSync(root, { recursive: true, force: true, maxRetries: 3, retryDelay: 200 });
     });
 
     it('shows a refusal that came after the response with the next command, once', async () => {

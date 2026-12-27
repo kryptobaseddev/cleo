@@ -793,12 +793,14 @@ describe('retirement', () => {
 
   it.each([
     ['a worker', () => asWorker(0)],
-    ['a caller with no session', () => vi.stubEnv('CLEO_SESSION_ID', undefined)],
-  ])('a checkpoint from %s retires nothing', async (_who, act) => {
+    // T15876 refuses this one before it writes: other sessions are active.
+    ['a caller with no session', () => vi.stubEnv('CLEO_SESSION_ID', undefined), 24],
+  ])('a checkpoint from %s retires nothing', async (_who, act, refused?: number) => {
     await note('T001', STOP);
     act();
     vi.stubEnv('CLAUDE_CODE_SESSION_ID', 'harness-worker-0');
-    expect(await save('T001')).not.toHaveProperty('retiredHolds');
+    if (refused) await expect(save('T001')).rejects.toThrow(`process.exit(${refused})`);
+    else expect(await save('T001')).not.toHaveProperty('retiredHolds');
     asLead();
     await expectShown(STOP);
   });
