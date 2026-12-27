@@ -1870,7 +1870,7 @@ async function credentialKdfMigrationActions(
       action: 'credential_kdf_migration',
       status: 'error',
       details: `Credential KDF migration failed: ${err instanceof Error ? err.message : String(err)}`,
-      fix: 'cleo doctor credentials',
+      fix: (err instanceof CleoError && err.fix) || 'cleo doctor credentials',
     });
   }
   return out;
