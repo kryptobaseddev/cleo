@@ -262,6 +262,7 @@ export function _resetWriterLeaseStateForTest(): void {
   _inflightAcquire.clear();
   _blockedSince.clear();
   _warnedHolders.clear();
+  _announcedWaits.clear();
   _nativeDbResolver = defaultNativeDbResolver;
   _dbPathResolver = resolveDualScopeDbPath;
 }
@@ -775,10 +776,11 @@ function blockedSince(row: ActiveLeaseRow): number {
 /**
  * Whether the holder of an active row provably no longer runs (T15932). A
  * holder from this host and pid namespace is gone as soon as the kernel does
- * not know its pid. So is one without an origin (an older CLEO), except on
- * Linux, where such a pid may name a live process in another container and no
- * reading of the row or of this host tells: that one must also outlive its TTL,
- * as must a holder known to be from elsewhere. Doubt answers false.
+ * not know its pid. A holder known to be from elsewhere, or without an origin
+ * (an older CLEO), must also outlive its TTL unrenewed: it may run in a
+ * container that shares this store, on macOS too, where its pid means nothing
+ * here, and an older CLEO recorded nothing that ties its pid to a host.
+ * Doubt answers false.
  *
  * @param row - The active row another holder owns.
  * @param judged - This acquire's earlier answers for live pids, so a wait probes a holder once.
@@ -793,9 +795,7 @@ async function isHolderGone(
   if (liveness === 'gone') {
     const own = ownOrigin();
     const holder = parseOrigin(row);
-    const here = holder
-      ? holder.boot === own?.boot && holder.namespace === own.namespace
-      : process.platform !== 'linux';
+    const here = own !== null && holder?.boot === own.boot && holder.namespace === own.namespace;
     return here || silentMs > row.ttl_ms || 'at-ttl';
   }
   const key = `${row.holder_id}:${row.epoch}`;
@@ -821,7 +821,25 @@ function waitDeadline(
   const since = blockedSince(row);
   const window = Math.min(since, begun) + windowMs;
   if (verdict !== 'at-ttl') return window;
-  return Math.max(window, Math.min(row.heartbeat_at, since) + row.ttl_ms + TTL_WAIT_SLACK_MS);
+  return Math.max(window, since + row.ttl_ms + TTL_WAIT_SLACK_MS);
+}
+
+/** How long a wait stays silent; ordinary contention ends well within it. */
+const WAIT_NOTICE_AFTER_MS = 1_000;
+
+/** Holders whose wait this process has already announced. */
+const _announcedWaits = new Set<string>();
+
+/** Say once on stderr what a wait that has lasted a moment is for, and its longest time. */
+function announceWait(scope: LeaseScope, row: ActiveLeaseRow, deadline: number): void {
+  const now = Date.now();
+  const key = `${row.holder_id}:${row.epoch}`;
+  if (_announcedWaits.has(key) || now - blockedSince(row) < WAIT_NOTICE_AFTER_MS) return;
+  _announcedWaits.add(key);
+  const line =
+    `[cleo] Waiting for the ${scope} store: process ${row.holder_pid} is recorded as writing to it and is not proven to have ended. ` +
+    `Longest wait: ${Math.max(1, Math.ceil((deadline - now) / 1_000))} s. It is safe to interrupt this command and run it again.\n`;
+  process.stderr.write(line); // json-stream-hygiene-allowed: progress while waiting; stdout carries the one envelope
 }
 
 /** Refusals by a holder inside the current {@link failOnLeaseRefusal} call. */
@@ -859,7 +877,8 @@ function refusedBy(
 /**
  * Run a composite read whose sections survive their own failures, and fail it
  * when a lease holder kept any section from being read, so an answer with data
- * missing for that reason is never returned as complete (T15932).
+ * missing for that reason is never returned as complete (T15932). An enclosing
+ * call fails too, even when the code between them catches the error.
  *
  * @param run - The composite read.
  * @returns Its result, when no lease was refused.
@@ -878,6 +897,8 @@ export async function failOnLeaseRefusal<T>(run: () => Promise<T>): Promise<T> {
     return result;
   } catch (error) {
     throw refused[0] ?? error;
+  } finally {
+    _refusals.getStore()?.push(...refused);
   }
 }
 
@@ -1530,6 +1551,7 @@ async function performFirstAcquire(
         waitDeadline(claim, verdict, begun, acquireWindowMs),
         opts?.execution?.deadlineAt ?? Infinity,
       );
+      announceWait(scope, claim, deadline);
       if (Date.now() >= deadline) {
         if (enqueued) dequeueWaiter(native, scope, lane, holderId, opts?.execution !== undefined);
         opts?.execution?.assertActive();
@@ -2263,6 +2285,7 @@ async function runColdOpenLease<T>(
         waitDeadline(claim, verdict, begun, acquireWindowMs),
         opts?.execution?.deadlineAt ?? Infinity,
       );
+      announceWait(scope, claim, deadline);
       if (Date.now() >= deadline) {
         if (enqueued) dequeueWaiter(nativeDb, scope, lane, holderId, opts?.execution !== undefined);
         opts?.execution?.assertActive();

@@ -335,14 +335,45 @@ describe.skipIf(process.platform === 'win32')('T15932: dead and reused lease hol
     await kill(dead);
     setId(/@.*$/, ''); // 2026.12.19 writes `pid-<pid>:<lane>:<8 hex>`
     expect(row().holder_id).toMatch(/^pid-\d+:tasks:[0-9a-f]{8}$/);
-    // On Linux the pid may belong to another container, so the TTL decides: leave
-    // more of it than the 30 s window, which is where the first read gave up.
-    const linux = process.platform === 'linux';
-    if (linux) shiftTimes(-26_000);
+    // Nothing ties that pid to this host, so the TTL decides: leave more of it than
+    // the 30 s window, which is where the first read gave up.
+    shiftTimes(-26_000);
+    const stderr = vi.spyOn(process.stderr, 'write').mockReturnValue(true);
     const begun = performance.now();
     expect(await withColdOpenLease('project', db, async () => row().epoch)).toBe(epoch + 1);
-    expect(performance.now() - begun).toBeLessThan(linux ? 40_000 : 5_000);
+    const elapsed = performance.now() - begun;
+    expect(elapsed).toBeGreaterThan(30_000);
+    expect(elapsed).toBeLessThan(40_000);
+    const lines = stderr.mock.calls
+      .map(([text]) => String(text))
+      .filter((t) => t.startsWith('[cleo] Waiting'));
+    expect(lines).toHaveLength(1);
+    expect(lines[0]).toMatch(/Longest wait: \d+ s\. It is safe to interrupt/);
   }, 60_000);
+
+  it('keeps the renewed lease of an older CLEO in a container, whose pid is not known here', async () => {
+    const live = await holder(2_000);
+    const pid = live.pid as number;
+    const id = row().holder_id;
+    const gone = spawn('sleep', ['120'], { stdio: 'ignore' });
+    await kill(gone);
+    setId(/@.*$/, '');
+    reusePid(gone.pid as number);
+    const renewal = setInterval(() => {
+      db.prepare('UPDATE _writer_leases SET heartbeat_at = ? WHERE active = 1').run(Date.now());
+    }, 200);
+    try {
+      await expectKept();
+    } finally {
+      clearInterval(renewal);
+    }
+    db.prepare('UPDATE _writer_leases SET holder_id = ?, holder_pid = ? WHERE active = 1').run(
+      id,
+      pid,
+    );
+    live.send('done');
+    expect(await message(live)).toEqual({ kept: true });
+  });
 
   it('fails a composite read that went on without a refused section', async () => {
     await holder();
@@ -353,6 +384,12 @@ describe.skipIf(process.platform === 'win32')('T15932: dead and reused lease hol
     await expect(failOnLeaseRefusal(read)).rejects.toMatchObject({
       codeName: 'E_LEASE_UNAVAILABLE',
     });
+    // A caller that swallows the inner failure still fails.
+    const outer = async (): Promise<string> => {
+      await failOnLeaseRefusal(read).catch(() => undefined);
+      return 'complete?';
+    };
+    await expect(failOnLeaseRefusal(outer)).rejects.toBeInstanceOf(LeaseUnavailableError);
     expect(await failOnLeaseRefusal(async () => 'complete')).toBe('complete');
   });
 
