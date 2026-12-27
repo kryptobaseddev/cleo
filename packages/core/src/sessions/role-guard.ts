@@ -12,6 +12,7 @@ import { tasksGoal } from '../store/schema/goal.js';
 import { sessionTerminalBindings as bindings } from '../store/session-binding-schema.js';
 import {
   bindResumedSession,
+  holdingProcess,
   isDetachedScript,
   isSessionProvenGone,
   listSessionBindingKeys,
@@ -72,6 +73,7 @@ async function conflicts(root: string, target?: string) {
     .select({
       id: sessions.id,
       status: sessions.status,
+      name: sessions.name,
       startedAt: sessions.startedAt,
       lastActivity: sessions.lastActivity,
       handle: sessions.agentHandle,
@@ -90,6 +92,8 @@ async function conflicts(root: string, target?: string) {
   const roles = new Map<string, Set<string>>();
   const cutoff = Date.now() - SESSION_LIVE_TTL_MS;
   const expired = new Set<string>();
+  // The first write of a named caller starts a session like this one, always with its keys.
+  const byFirstWrite = new Set(rows.filter((r) => r.name === `agent ${r.handle}`).map((r) => r.id));
   for (const row of rows) {
     if (row.status === 'active' && sessionLastSeenMs(row) < cutoff) expired.add(row.id);
     const keys = roles.get(row.id) ?? new Set<string>();
@@ -118,12 +122,13 @@ async function conflicts(root: string, target?: string) {
   const keys = target ? resolveTerminalKeys() : [];
   const mine = new Set(keys.map((k) => k.key));
   /**
-   * A session nobody else runs: only this process does, or it has nobody on record, as one that its
-   * caller left for another. It never stands in the way of the target (T15876).
+   * A session nobody else runs: only this process does, or a first write started it and its caller
+   * took the keys along to another. It never stands in the way of the target (T15876). Any other
+   * session without a record may be run by a host that identifies nobody: its heartbeat holds it.
    */
   const isIdle = async (id: string) => {
     const stored = (await listSessionBindingKeys([id], root)).get(id) ?? [];
-    if (stored.length === 0) return id !== seat?.sessionId;
+    if (stored.length === 0) return byFirstWrite.has(id) && id !== seat?.sessionId;
     return (
       stored.some((k) => (k.kind === 'agent' || k.kind === 'harness') && mine.has(k.key)) &&
       !stored.some((k) => !mine.has(k.key) && isBindingProcessLive(k.key))
@@ -174,7 +179,12 @@ async function conflicts(root: string, target?: string) {
   // Never the reverse: a caller with a name of its own is not the unnamed holder. Nor when another
   // process was recorded first: then the caller's named row is a refused copy's (T15997).
   const processOf = (key: string | undefined) => key?.split(/[#|]/)[0];
-  const holding = processOf(bound.find((row) => bindingProcess(row.key))?.key);
+  const holding = processOf(
+    holdingProcess(
+      bound.map((row) => row.key),
+      keys,
+    ),
+  );
   const beside =
     target && caller?.kind === 'harness' && holding && processOf(caller.key) !== holding;
   const named = new Set(
@@ -206,7 +216,6 @@ async function conflicts(root: string, target?: string) {
     const recorded = copies.some((row) => row.key !== caller?.key && bindingProcess(row.key));
     // Only the process recorded first, or the caller, holds: once it is dead, a copy that an older
     // release refused but still recorded gives no right to the session (T15997).
-    const first = copies.find((row) => bindingProcess(row.key))?.key.split(/[#|]/)[0];
     for (const { key, kind } of copies) {
       if (
         (scoped.has(key) && !(unread && key === caller?.key)) ||
@@ -224,7 +233,7 @@ async function conflicts(root: string, target?: string) {
         (mine.has(key) || (!recorded && resolveSessionIdFromEnv() === id))
       )
         continue;
-      if (target && pid && key !== caller?.key && key.split(/[#|]/)[0] !== first) continue;
+      if (target && pid && key !== caller?.key && processOf(key) !== holding) continue;
       // The caller's own process: recorded when it acted by CLEO_SESSION_ID alone (T15922), or
       // under an earlier conversation, when the caller still names the session itself (T15876).
       if (
