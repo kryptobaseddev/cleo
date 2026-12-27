@@ -1,5 +1,5 @@
 import { spawnSync } from 'node:child_process';
-import { mkdirSync } from 'node:fs';
+import { mkdirSync, symlinkSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import type { Session } from '@cleocode/contracts';
 import { allocateScratch, releaseScratch } from '@cleocode/core/paths.js';
@@ -22,6 +22,7 @@ describe('session status explicit selection', () => {
     root = join(home, 'project');
     mkdirSync(join(root, '.cleo'), { recursive: true });
     mkdirSync(join(root, '.git'));
+    symlinkSync('/bin/bash', join(home, 'claude'));
     vi.stubEnv('CLEO_ROOT', root);
     vi.stubEnv('CLEO_DIR', join(root, '.cleo'));
     vi.stubEnv('CLEO_HOME', join(home, 'global'));
@@ -52,8 +53,9 @@ describe('session status explicit selection', () => {
     vi.unstubAllEnvs();
     releaseScratch(home);
   });
-  function run(args: string[], sessionId?: string) {
-    const r = spawnSync(process.execPath, [cli, ...args], {
+  function run(args: string[], sessionId?: string, below: string[] = []) {
+    const [program = '', ...argv] = [...below, process.execPath, cli, ...args];
+    const r = spawnSync(program, argv, {
       cwd: root,
       encoding: 'utf8',
       timeout: 15000,
@@ -97,7 +99,12 @@ describe('session status explicit selection', () => {
     const bound = run(['session', 'status', '--human'], caller);
     expect(bound.stdout).toContain(caller);
     expect(bound.stdout).toContain('env');
-    const write = run(['add', 'Crossed write', '--acceptance', 'Must never be saved']);
+    // Below an agent's program: without one above it, a tab is a person's, and it may write.
+    const write = run(['add', 'Crossed write', '--acceptance', 'Must never be saved'], undefined, [
+      join(home, 'claude'),
+      '-c',
+      '"$0" "$@"; exit $?',
+    ]);
     expect(parseSoleEnvelope(write.stdout)).toMatchObject({
       success: false,
       error: { codeName: 'E_SESSION_UNBOUND', fix: expect.stringContaining('cleo session start') },

@@ -453,7 +453,7 @@ describe('a worker that starts by name only in the lead’s conversation', () =>
   beforeEach(async () => {
     await addTask('T7000');
     await addTask('T7001');
-    for (const program of ['claude', 'codex', 'kimi', 'agy'])
+    for (const program of ['claude', 'codex', 'kimi', 'agy', 'plainsh'])
       symlinkSync('/bin/bash', join(root, program));
     mkdirSync(join(root, 'bin'));
     writeFileSync(join(root, 'bin/cleo'), `#!/bin/sh\nexec '${process.execPath}' '${CLI}' "$@"\n`, {
@@ -783,6 +783,65 @@ describe('a worker that starts by name only in the lead’s conversation', () =>
       /E_SESSION_(DUPLICATE_HOLDER|AMBIGUOUS)/,
     );
     expect(notes()).not.toContain('second');
+  }, 180_000);
+
+  it.each([
+    ['a plain shell', 'plainsh', undefined],
+    ['a new conversation', 'claude', 'race-new'],
+  ])(
+    'gives a crashed lead its worktree session back in %s, after a write without a name there',
+    async (_where, program, conversationId) => {
+      const git = (...args: string[]) =>
+        spawnSync('git', ['-c', 'user.name=t', '-c', 'user.email=t@t', ...args], { cwd: root });
+      expect(git('commit', '-q', '--no-verify', '--allow-empty', '-m', 'x').status).toBe(0);
+      expect(git('worktree', 'add', '-q', join(root, 'wt'), '-b', 'wt').status).toBe(0);
+      const there = `cd '${join(root, 'wt')}'`;
+      const started = await shell(
+        `${there} && cleo session start --agent lead >&2 && cleo claim T7001`,
+        { CLEO_AGENT_ID: 'lead' },
+      );
+      expect(started.code, started.label).toBe(0);
+      const lead = holder('T7001');
+      const nobody = { CLAUDE_CODE_SESSION_ID: undefined };
+      const stray = await shell(`${there} && cleo update T7000 --note stray`, nobody, 'plainsh');
+      expect(stray.code, stray.label).toBe(0);
+      expect(stray.body.meta.sessionId, stray.label).not.toBe(lead);
+
+      // As in v2026.12.19: the first write gets a session of its own, and the resume leaves it.
+      const back = await shell(
+        `${there} && cleo update T7000 --note first >&2 && cleo session resume ${lead} >&2 && cleo update T7001 --note back`,
+        { CLEO_AGENT_ID: 'lead', CLAUDE_CODE_SESSION_ID: conversationId },
+        program,
+      );
+      expect(back.code, back.label).toBe(0);
+      expect(back.body.meta.sessionId, back.label).toBe(lead);
+      expect(holder('T7001')).toBe(lead);
+    },
+    180_000,
+  );
+
+  it('keeps a crashed lead’s session from a second live process of the returned lead’s conversation', async () => {
+    const crashed = await shell('cleo session start --agent lead >&2 && cleo claim T7001', {
+      CLEO_AGENT_ID: 'lead',
+    });
+    expect(crashed.code, crashed.label).toBe(0);
+    const lead = holder('T7001');
+    const copy = `'${join(root, 'claude')}' -c "cleo session resume ${lead} >copy.json; cleo update T7000 --note copy >&2; true"`;
+    // The first process has a session of its own; the copy shares its conversation and name only.
+    const first = await shell(
+      `cleo session start --agent lead --field /data/id > own.id && ${copy} && cleo update T7000 --note own`,
+      { CLEO_AGENT_ID: 'lead', CLAUDE_CODE_SESSION_ID: 'race-new' },
+    );
+    expect(first.code, first.label).toBe(0);
+    const own = readFileSync(join(root, 'own.id'), 'utf8').trim();
+    expect(first.body.meta.sessionId, first.label).toBe(own);
+    expect(own).not.toBe(lead);
+    const answer = JSON.parse(readFileSync(join(root, 'copy.json'), 'utf8'));
+    expect(answer.success, JSON.stringify(answer)).toBe(false);
+    expect(answer.error.message).toContain(`${own} holds agent:lead`);
+    expect(answer.error.fix).not.toContain(`session end --session ${lead}`);
+    expect(String(notes())).not.toContain('copy');
+    expect(holder('T7001')).toBe(lead);
   }, 180_000);
 
   it('never lets a named worker act by the inherited id of an unnamed lead', async () => {
@@ -1370,6 +1429,8 @@ describe('a worker that starts by name only in the lead’s conversation', () =>
       }
       for (const job of [
         'cleo update T7000 --note cron',
+        // A person's terminal tab names no agent either.
+        'TERM_SESSION_ID=tab cleo update T7000 --note tab',
         // A host without `ps`.
         `PATH=${root}/bin cleo update T7000 --note bare-host`,
         "cleo add 'Found by a job' --type saga --acceptance a --acceptance b --acceptance c --acceptance d --acceptance e",
