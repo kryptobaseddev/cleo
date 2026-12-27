@@ -2115,10 +2115,31 @@ async function matchesCaller(
     return true;
   // `/clear` changes the conversation, not the exported id: naming the session from a process it
   // recorded proves the caller. A child that inherited the id elsewhere has another process.
-  if (resolveSessionIdFromEnv() !== session.id) return false;
-  const process = keys.find((k) => k.key.startsWith('harness:'))?.key.split(/[#|]/)[0];
-  const stored = (await listSessionBindingKeys([session.id], root)).get(session.id) ?? [];
-  return !!process && stored.some((k) => k.key.split(/[#|]/)[0] === process);
+  if (resolveSessionIdFromEnv() === session.id) {
+    const process = keys.find((k) => k.key.startsWith('harness:'))?.key;
+    const stored = (await listSessionBindingKeys([session.id], root)).get(session.id) ?? [];
+    return !!process && stored.some((k) => sameProcess(k.key, process));
+  }
+  return isOneOfItsConversations(session.id, root, keys);
+}
+
+/**
+ * A resume by v2026.12.19 kept the dead conversation beside the caller's own: each of them is the
+ * session's, in this process or a restarted one, until another process runs it (T15876).
+ */
+async function isOneOfItsConversations(
+  id: string,
+  root: string,
+  keys: readonly TerminalKey[],
+): Promise<boolean> {
+  const provider = keys.find((k) => k.kind === 'provider');
+  const process = keys.find((k) => k.key.startsWith('harness:'))?.key;
+  const stored = (await listSessionBindingKeys([id], root)).get(id) ?? [];
+  return (
+    !!provider &&
+    stored.some((k) => bindingProcess(k.key) && conversationKey([k]) === provider.key) &&
+    !stored.some((k) => !(process && sameProcess(k.key, process)) && isBindingProcessLive(k.key))
+  );
 }
 
 /** Whether a recorded process still runs. A start time nobody can read proves neither. */
@@ -2649,7 +2670,11 @@ export async function bindResumedSession(
     if (!bound.includes('harness')) await recordActingProcess(sessionId, root, keys);
     return bound;
   }
-  if (foreign.length > 0 && !(await isFree(sessionId, root, keys)))
+  if (
+    foreign.length > 0 &&
+    !(await isFree(sessionId, root, keys)) &&
+    !(await isOneOfItsConversations(sessionId, root, keys))
+  )
     refuseUnbound(
       'resume',
       `Cannot resume session ${sessionId}: another conversation just resumed it.`,
@@ -3761,6 +3786,7 @@ export async function sessionsHeldByBindings(
       );
       // T14996: for crash recovery a worktree key names a checkout, not a
       // process: once the session recorded a process, it is judged by that record.
+      // So is the key of a named agent there, as a plain shell binds it (T15876).
       const worktreeJudged = options.judgeWorktreeByProcess === true && procs.length > 0;
       if (
         sessionRows.some(
@@ -3769,7 +3795,7 @@ export async function sessionsHeldByBindings(
             // T15649: a kept owner row is judged as the provider key it came from.
             !judged.has(r.bindingKey.replace(/\|session:[^|]*$/, '')) &&
             !(harnessRecorded && r.boundByProvider) &&
-            !(worktreeJudged && r.keyKind === 'worktree'),
+            !(worktreeJudged && r.bindingKey.startsWith('worktree:')),
         )
       ) {
         held.set(sessionId, 'liveness-unknown');
