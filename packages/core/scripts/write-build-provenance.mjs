@@ -21,7 +21,7 @@
  */
 
 import { execFileSync } from 'node:child_process';
-import { mkdirSync, writeFileSync } from 'node:fs';
+import { mkdirSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { dirname, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
@@ -47,6 +47,35 @@ if (gitDir && commonDir) {
     resolve(gitDir) !== resolve(commonDir) ? git('rev-parse', '--show-toplevel') : null;
 }
 
-const out = resolve(packageRoot, 'dist', 'build-provenance.json');
-mkdirSync(dirname(out), { recursive: true });
-writeFileSync(out, `${JSON.stringify(stamp, null, 2)}\n`);
+const dist = resolve(packageRoot, 'dist');
+mkdirSync(dist, { recursive: true });
+
+function writeStamp(data) {
+  const out = resolve(dist, 'build-provenance.json');
+  const temp = `${out}.${process.pid}.tmp`;
+  try {
+    writeFileSync(temp, `${JSON.stringify(data, null, 2)}\n`, { flag: 'wx' });
+    renameSync(temp, out);
+  } finally {
+    rmSync(temp, { force: true });
+  }
+}
+
+// Publish the worktree guard BEFORE attempting the optional projection. Until
+// the final atomic swap, even a killed build can only select canonical text.
+writeStamp(stamp);
+const artifacts = ['cleo-reference.akb', 'akb-reference-reader.mjs', 'akb-reference-LICENSE'];
+function clearReference() {
+  for (const file of artifacts) rmSync(resolve(dist, file), { force: true });
+}
+clearReference();
+if (process.env.CLEO_BUILD_AKB_REFERENCE === '1') {
+  try {
+    const { packageReference } = await import('./package-reference.mjs');
+    const reference = await packageReference();
+    writeStamp({ ...stamp, reference });
+  } catch (error) {
+    clearReference();
+    throw error;
+  }
+}

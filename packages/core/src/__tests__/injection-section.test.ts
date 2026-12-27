@@ -8,11 +8,22 @@
  * @task T12580
  */
 
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { spawnSync } from 'node:child_process';
+import { hash } from 'node:crypto';
+import {
+  copyFileSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  readdirSync,
+  rmSync,
+  writeFileSync,
+} from 'node:fs';
+import { createRequire } from 'node:module';
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
   CLEO_REFERENCE_TEMPLATE,
   extractInjectionSection,
@@ -21,12 +32,20 @@ import {
   PROJECT_REFERENCE_FILE,
   readInjectionSection,
 } from '../injection.js';
+import * as scaffold from '../scaffold.js';
+import {
+  publicReferenceSections,
+  REFERENCE_PACKAGE_VERSION,
+  verifiedReferenceHit,
+} from '../templates/injection-sections.js';
 
 const section = (name: string, body: string): string =>
   `<!-- CLEO-INJECTION:section=${name} -->\n${body}\n<!-- /CLEO-INJECTION:section=${name} -->\n`;
 
 const dirs: string[] = [];
 afterEach(() => {
+  vi.restoreAllMocks();
+  vi.unstubAllEnvs();
   for (const dir of dirs.splice(0)) rmSync(dir, { recursive: true, force: true });
 });
 
@@ -151,5 +170,182 @@ describe('section helpers', () => {
     expect(extractInjectionSection(text, 'a')).toBe('one');
     expect(extractInjectionSection(text, 'missing')).toBeNull();
     expect(listInjectionSections(text)).toEqual(['a', 'b']);
+  });
+});
+
+describe('bundled public reference (T15831)', () => {
+  it('uses every named public section, with the same bytes as the ordinary lookup', () => {
+    const template = new URL(`../../templates/${CLEO_REFERENCE_TEMPLATE}`, import.meta.url);
+    const bytes = readFileSync(template);
+    const sections = publicReferenceSections(bytes);
+    expect(sections.map(({ id }) => id)).toEqual(listInjectionSections(bytes.toString('utf8')));
+    vi.stubEnv('CLEO_AKB_REFERENCE', '0');
+    for (const { id, text } of sections) {
+      const baseline = readInjectionSection(id);
+      expect(baseline.source).toMatch(/CLEO-REFERENCE\.md$/);
+      expect(baseline.content).toBe(text);
+      expect(baseline).not.toHaveProperty('reference');
+    }
+  });
+
+  it.each([
+    ['no sections', ''],
+    ['duplicates', section('a', 'one') + section('a', 'two')],
+    ['empty', section('a', ' ')],
+    ['nested', section('a', section('b', 'two'))],
+    ['unclosed', section('a', 'one').split('<!-- /')[0]],
+    ['malformed', section('a', 'one') + section('B', 'two')],
+    ['damaged UTF-8', Buffer.concat([Buffer.from(section('a', 'one')), Buffer.of(0xff)])],
+  ])('rejects %s instead of building a partial index', (_name, input) => {
+    expect(() => publicReferenceSections(Buffer.from(input))).toThrow();
+  });
+
+  it('requires a current nonblank package body before consulting the pilot', () => {
+    const root = mkdtempSync(join(tmpdir(), 'cleo-reference-source-'));
+    dirs.push(root);
+    mkdirSync(join(root, 'templates'));
+    const bundled = join(root, 'templates', CLEO_REFERENCE_TEMPLATE);
+    vi.spyOn(scaffold, 'getPackageRoot').mockReturnValue(root);
+    vi.stubEnv('CLEO_HOME', join(root, 'home'));
+    vi.stubEnv('CLEO_AKB_REFERENCE', '1');
+    const read = () => readInjectionSection('nexus', undefined, root);
+    const miss = () => {
+      const result = read();
+      expect(result).toMatchObject({ content: null, source: null });
+      expect(result).not.toHaveProperty('reference');
+      expect(result.available).not.toContain('nexus');
+    };
+
+    miss();
+    writeFileSync(bundled, section('nexus', 'Updated procedure'));
+    expect(read()).toMatchObject({
+      content: 'Updated procedure',
+      source: bundled,
+      reference: { via: 'canonical' },
+    });
+    writeFileSync(bundled, '');
+    miss();
+    writeFileSync(bundled, section('renamed', 'Updated procedure'));
+    miss();
+
+    // A declared but blank protocol section still takes precedence over a
+    // same-name project section. A project cannot supply the missing procedure.
+    writeFileSync(bundled, section('nexus', ' \t\r\n '));
+    writeFileSync(
+      join(root, PROJECT_REFERENCE_FILE),
+      section('nexus', 'Project override') + section('house-rules', 'Project only'),
+    );
+    miss();
+    expect(read().available).toContain('house-rules');
+  });
+
+  it('keeps the canonical text on an interrupted build, reset or damaged install', () => {
+    // Load the actual leaf at a different bundle depth under a private copy of
+    // the package manifest. All damaged bytes stay inside this fixture.
+    const root = mkdtempSync(join(tmpdir(), 'cleo-reference-'));
+    dirs.push(root);
+    const dist = join(root, 'dist');
+    mkdirSync(dist);
+    mkdirSync(join(root, 'templates'));
+    copyFileSync(new URL('../../package.json', import.meta.url), join(root, 'package.json'));
+    const entry = join(dist, 'injection.mts');
+    copyFileSync(new URL('../templates/injection-sections.ts', import.meta.url), entry);
+    const load = createRequire(import.meta.url);
+    const leaf: typeof import('../templates/injection-sections.js') = load(entry);
+    const template = join(root, 'templates', CLEO_REFERENCE_TEMPLATE);
+    const stamp = join(dist, 'build-provenance.json');
+    const content = 'café';
+    const bytes = Buffer.from(section('a', content));
+    const reference = {
+      version: REFERENCE_PACKAGE_VERSION,
+      source: hash('sha256', bytes),
+      digest: hash('sha256', 'payload'),
+      readerDigest: hash('sha256', 'reader'),
+    };
+    const fallback = (reason: string) =>
+      expect(leaf.lookupReferenceSection(bytes, 'a', content)).toEqual({
+        content,
+        reference: { via: 'canonical', reason },
+      });
+    writeFileSync(template, bytes);
+    fallback('ENOENT');
+    writeFileSync(stamp, '{');
+    fallback('INVALID');
+    writeFileSync(stamp, JSON.stringify({ schema: 1, linkedWorktree: root }));
+    fallback('INVALID');
+    writeFileSync(stamp, JSON.stringify({ schema: 1, reference }));
+    writeFileSync(template, section('a', content).replaceAll('\n', '\r\n'));
+    fallback('STALE_BASE');
+    const updated = Buffer.from(section('a', 'updated'));
+    writeFileSync(template, updated);
+    expect(leaf.lookupReferenceSection(updated, 'a', 'updated')).toEqual({
+      content: 'updated',
+      reference: { via: 'canonical', reason: 'STALE_BASE' },
+    });
+    writeFileSync(template, bytes);
+    fallback('ENOENT');
+    const artifact = join(dist, 'cleo-reference.akb');
+    writeFileSync(artifact, 'truncated');
+    fallback('BAD_DIGEST');
+    writeFileSync(artifact, 'payload');
+    writeFileSync(join(dist, 'akb-reference-reader.mjs'), 'corrupt');
+    fallback('BAD_DIGEST');
+  });
+
+  it.each(['0', '1'])('retains the ordinary build stamp on an incomplete install (opt-in %s)', (flag) => {
+    const root = mkdtempSync(join(tmpdir(), 'cleo-stamp-'));
+    dirs.push(root);
+    const dist = join(root, 'dist');
+    mkdirSync(dist);
+    mkdirSync(join(root, 'scripts'));
+    for (const script of ['write-build-provenance.mjs', 'package-reference.mjs']) {
+      copyFileSync(new URL(`../../scripts/${script}`, import.meta.url), join(root, 'scripts', script));
+    }
+    for (const file of ['cleo-reference.akb', 'akb-reference-reader.mjs', 'akb-reference-LICENSE']) {
+      writeFileSync(join(dist, file), 'stale');
+    }
+    // Missing compiled leaves must abort an opted-in build after installing
+    // its ordinary stamp. A disabled rebuild must need neither the leaves nor SDK.
+    const result = spawnSync(process.execPath, ['scripts/write-build-provenance.mjs'], {
+      cwd: root,
+      env: {
+        PATH: process.env['PATH'],
+        HOME: root,
+        GIT_CEILING_DIRECTORIES: dirname(root),
+        CLEO_BUILD_AKB_REFERENCE: flag,
+      },
+    });
+    expect(result.status).toBe(flag === '0' ? 0 : 1);
+    expect(readdirSync(dist)).toEqual(['build-provenance.json']);
+    const stamp = JSON.parse(readFileSync(join(dist, 'build-provenance.json'), 'utf8'));
+    expect(stamp).toEqual({ schema: 1, gitHead: null, builtAt: expect.any(String) });
+  });
+
+  it('requires exactly the canonical id, text, source and title-free citation', () => {
+    const id = 'a';
+    const text = 'body';
+    const source = hash('sha256', section(id, text));
+    const citation = `${id}@${hash('sha256', JSON.stringify({ id, text }))}`;
+    const hit = { id, text, source, citation };
+    expect(verifiedReferenceHit(hit, source, id, text)).toEqual({
+      content: text,
+      reference: { via: 'akb', source, citation },
+    });
+    for (const key of ['id', 'text', 'source', 'title', 'citation']) {
+      expect(() => verifiedReferenceHit({ ...hit, [key]: 'other' }, source, id, text)).toThrow(
+        'MISMATCH',
+      );
+    }
+  });
+
+  it('never tries the reader for core, project, custom or missing sections', () => {
+    const dir = templatesDir('', section('nexus', 'custom'));
+    writeFileSync(join(dir, PROJECT_REFERENCE_FILE), section('house-rules', 'project'));
+    vi.stubEnv('CLEO_AKB_REFERENCE', '1');
+    expect(readInjectionSection('work-loop')).not.toHaveProperty('reference');
+    expect(readInjectionSection('nexus', dir)).toMatchObject({ content: 'custom' });
+    expect(readInjectionSection('nexus', dir)).not.toHaveProperty('reference');
+    expect(readInjectionSection('house-rules', undefined, dir)).not.toHaveProperty('reference');
+    expect(readInjectionSection('does-not-exist')).not.toHaveProperty('reference');
   });
 });
