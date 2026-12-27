@@ -3041,6 +3041,7 @@ async function holdLaneLease(
     const { resolve } = await import('node:path');
     const { randomUUID } = await import('node:crypto');
     const { liveAgentLeases } = await import('../resources/agent-lease.js');
+    const { processHostKey } = await import('../store/writer-lease.js');
     const { taskClaimLeaseMs } = await import('../store/task-claim.js');
     const root = resolve(projectRoot);
     const now = Date.now();
@@ -3052,7 +3053,9 @@ async function holdLaneLease(
         : null;
     // A packet spawn has no process to record yet: its first heartbeat probes for one.
     const known = pid !== null || pgid !== null;
-    const proc = known ? { pid, pgid, procStartedAtMs: now, procProbed: true } : {};
+    const proc = known
+      ? { pid, pgid, procStartedAtMs: now, procHost: processHostKey(), procProbed: true }
+      : {};
     const held = liveAgentLeases().find((l) => l.taskId === taskId && l.projectRoot === root);
     const updated =
       held === undefined

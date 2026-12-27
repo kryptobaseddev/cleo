@@ -21,14 +21,20 @@
  */
 
 import { spawn } from 'node:child_process';
+import { once } from 'node:events';
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import type { ResumeBoard, Session } from '@cleocode/contracts';
 import { readDeclaredProjectIdentity } from '@cleocode/paths';
 import { eq, getTableName, sql } from 'drizzle-orm';
-import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, assert, beforeEach, describe, expect, it, vi } from 'vitest';
 import { createGoal } from '../../goal/store.js';
 import { createAgentMbxClient } from '../../orchestrate/agentmbx.js';
+import {
+  readAgentLeasesForCleanup,
+  setAgentLeaseProcess,
+  writeAgentLease,
+} from '../../resources/agent-lease.js';
 import {
   sessionComputeDebrief,
   sessionEnd,
@@ -123,13 +129,14 @@ function session(id: string, lastSeenMs: number): Session {
 }
 
 /** A claude harness in worktree /w/T1, last seen at `lastSeenMs`, that held T001 and T002 and died. */
-async function crash(env: TestDbEnv, lastSeenMs: number): Promise<void> {
+async function crash(env: TestDbEnv, lastSeenMs: number, bound = true): Promise<void> {
   await env.accessor.upsertSingleSession(session(CRASHED, lastSeenMs));
-  await bindTerminalToSession(
-    CRASHED,
-    env.tempDir,
-    harnessKeys('claude', 'CLAUDE_CODE_SESSION_ID', 'old', 900001, '/w/T1'),
-  );
+  if (bound)
+    await bindTerminalToSession(
+      CRASHED,
+      env.tempDir,
+      harnessKeys('claude', 'CLAUDE_CODE_SESSION_ID', 'old', 900001, '/w/T1'),
+    );
   for (const taskId of ['T001', 'T002']) {
     await env.accessor.claimTask(taskId, { sessionId: CRASHED, agentId: null, mode: 'acquire' });
   }
@@ -315,6 +322,184 @@ describe('crash-safe sessions (T14996)', () => {
     );
     expect((await taskClaim(env.tempDir, { taskId: 'T003' })).success).toBe(true);
     expect((await readResumeLead(env.tempDir, false)).duplicateSessions).toBeUndefined();
+  });
+
+  it.each([
+    true,
+    false,
+  ])('T15947: worker with terminal binding %s, running then killed', async (bound) => {
+    await crash(env, now - 10 * MINUTE, bound);
+    const child = spawn('sleep', ['120'], { stdio: 'ignore' });
+    await once(child, 'spawn');
+    writeAgentLease({
+      id: 'L1',
+      taskId: 'T001',
+      projectRoot: env.tempDir,
+      sessionId: CRASHED,
+      takenAtMs: now - 10 * MINUTE,
+      expiresAtMs: now + 20 * MINUTE,
+    });
+    const close = async () =>
+      (
+        await closeOrphanedSessions(env.tempDir, {
+          now: now + 10 * MINUTE,
+          isHarnessLive: DEAD,
+          keys: [],
+        })
+      ).closed;
+    // Still starting: no process is recorded.
+    expect(await close()).toEqual([]);
+    setAgentLeaseProcess('L1', { pid: child.pid as number, pgid: null, procStartedAtMs: now });
+    expect(await close()).toEqual([]);
+    expect((await env.accessor.loadSingleTask('T001'))?.claim).toBeDefined();
+    const exited = once(child, 'exit');
+    child.kill('SIGKILL');
+    await exited;
+    expect((await closeOrphanedSessions(env.tempDir, { now, keys: [] })).closed).toEqual([]);
+    if (!bound) {
+      // A recent, expired or unrelated lease cannot establish death for this session.
+      const [lease] = readAgentLeasesForCleanup();
+      assert.isDefined(lease);
+      for (const change of [
+        { projectRoot: join(env.tempDir, 'other') },
+        { expiresAtMs: now },
+        { procHost: 'other-host' },
+        { procStartedAtMs: null },
+        { pid: process.pid },
+      ]) {
+        writeAgentLease({ ...lease, ...change });
+        expect(await close()).toEqual([]);
+      }
+      writeAgentLease(lease);
+      // An unverified terminal cannot be overruled by a worker lease.
+      await bindTerminalToSession(CRASHED, env.tempDir, [
+        { key: 'env:CODEX_THREAD_ID=new', source: 'CODEX_THREAD_ID', kind: 'provider' },
+      ]);
+      expect(await close()).toEqual([]);
+      expect(await sessionStore.unbindSessionTerminals(CRASHED, env.tempDir)).toBeGreaterThan(0);
+      // A worker reconnects while the continuation is being saved.
+      const save = sessionStore.insertHandoffEntry;
+      const restart = vi
+        .spyOn(sessionStore, 'insertHandoffEntry')
+        .mockImplementationOnce(async (...args) => {
+          const result = await save(...args);
+          setAgentLeaseProcess('L1', { pid: process.pid, pgid: null, procStartedAtMs: now });
+          return result;
+        });
+      try {
+        expect(await close()).toEqual([]);
+        expect(restart).toHaveBeenCalledOnce();
+        expect((await env.accessor.loadSingleTask('T001'))?.claim?.sessionId).toBe(CRASHED);
+      } finally {
+        restart.mockRestore();
+      }
+      expect((await getSession(CRASHED, env.tempDir))?.handoffJson).toBeFalsy();
+      await env.accessor.claimTask('T003', { sessionId: CRASHED, agentId: null, mode: 'acquire' });
+      expect((await env.accessor.loadSingleTask('T003'))?.claim?.sessionId).toBe(CRASHED);
+      writeAgentLease(lease);
+    }
+    const latest = await closeOrphanedSessions(env.tempDir, {
+      now: now + 10 * MINUTE,
+      isHarnessLive: DEAD,
+      keys: [],
+    });
+    expect(latest.failed).toEqual([]);
+    expect(latest.closed.map((o) => o.sessionId)).toEqual([CRASHED]);
+    if (!bound) expect(latest.closed[0]?.claims).toContain('T003');
+    expect((await env.accessor.loadSingleTask('T001'))?.claim).toBeUndefined();
+  });
+
+  /** The lease of a spawned worker of the crashed session, whose real process was killed. */
+  async function killedWorkerLease(): Promise<void> {
+    const child = spawn('sleep', ['120'], { stdio: 'ignore' });
+    await once(child, 'spawn');
+    writeAgentLease({
+      id: 'L1',
+      taskId: 'T001',
+      projectRoot: env.tempDir,
+      sessionId: CRASHED,
+      takenAtMs: now - 10 * MINUTE,
+      expiresAtMs: now + 20 * MINUTE,
+    });
+    setAgentLeaseProcess('L1', { pid: child.pid as number, pgid: null, procStartedAtMs: now });
+    const exited = once(child, 'exit');
+    child.kill('SIGKILL');
+    await exited;
+  }
+
+  it('T15947: a killed worker whose earlier close saved the handoff but never ended is closed from it', async () => {
+    await crash(env, now - 10 * MINUTE, false);
+    await killedWorkerLease();
+    const orphan = {
+      reason: 'harness-gone',
+      closedAt: new Date(now).toISOString(),
+      claims: ['T001', 'T002'],
+      signature: {},
+    };
+    await insertHandoffEntry(CRASHED, JSON.stringify({ orphan }), env.tempDir);
+    const { closed, failed } = await closeOrphanedSessions(env.tempDir, {
+      now: now + 10 * MINUTE,
+      isHarnessLive: DEAD,
+      keys: [],
+    });
+    expect(failed).toEqual([]);
+    expect(closed.map((o) => [o.sessionId, o.claims])).toEqual([[CRASHED, ['T001', 'T002']]]);
+    expect((await env.accessor.loadSingleTask('T001'))?.claim).toBeUndefined();
+  });
+
+  it.each([
+    'bound lease',
+    'bound provider',
+    'bound recent',
+    'unbound lease',
+    'late renewal',
+  ])('T15947: preserves claims and handoff slot on %s', async (scenario) => {
+    await crash(env, now - 10 * MINUTE, scenario.startsWith('bound'));
+    await killedWorkerLease();
+    const reconnect = () =>
+      setAgentLeaseProcess('L1', { pid: process.pid, pgid: null, procStartedAtMs: now });
+    const save = sessionStore.insertHandoffEntry;
+    const end = sessionStore.updateSession;
+    let injected = false;
+    const insert = vi
+      .spyOn(sessionStore, 'insertHandoffEntry')
+      .mockImplementationOnce(async (...args) => {
+        await save(...args);
+        if (scenario === 'bound lease') injected = reconnect();
+        if (scenario === 'bound provider') {
+          const added = await bindTerminalToSession(CRASHED, env.tempDir, [
+            { key: 'env:CODEX_THREAD_ID=new', source: 'CODEX_THREAD_ID', kind: 'provider' },
+          ]);
+          injected = added.length > 0;
+        }
+      });
+    const update = vi
+      .spyOn(sessionStore, 'updateSession')
+      .mockImplementationOnce(async (...args) => {
+        if (scenario === 'unbound lease') injected = reconnect();
+        const result = await end(...args);
+        if (scenario === 'late renewal') injected = reconnect();
+        return result;
+      });
+    try {
+      const outcome = await closeOrphanedSessions(env.tempDir, {
+        now: now + (scenario === 'bound recent' ? 1 : 10) * MINUTE,
+        isHarnessLive: DEAD,
+        keys: [],
+      });
+      expect(injected).toBe(scenario !== 'bound recent');
+      expect(outcome.failed).toEqual([]);
+      expect(outcome.closed).toEqual([]);
+      const fresh = await getSession(CRASHED, env.tempDir);
+      expect(fresh?.status).toBe('active');
+      expect(fresh?.handoffJson).toBeFalsy();
+      expect((await env.accessor.loadSingleTask('T001'))?.claim?.sessionId).toBe(CRASHED);
+      if (scenario.endsWith('lease') || scenario === 'late renewal')
+        expect(readAgentLeasesForCleanup()[0]?.pid).toBe(process.pid);
+    } finally {
+      insert.mockRestore();
+      update.mockRestore();
+    }
   });
 
   it('AC1: a killed harness yields the same resume board as a clean session end', async () => {
