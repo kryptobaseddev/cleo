@@ -3170,13 +3170,14 @@ async function leadTaskHolds(
 
   const all = [...roots, ...targets];
   const retired = all.flatMap((row) => row.retired);
-  // Only the lead's last save or withdrawal and what followed it. The list keeps the rest.
+  // What the lead's last save retired. A command or a withdrawal may be another session's, so
+  // it stays in view through one more save: the lead may save before looking (T15717).
   const boundary = lead?.leadAct;
   const since = retired
-    .filter(({ taskId, retirement: { at, noteNumber } }) =>
-      noteNumber
+    .filter(({ taskId, retirement: { at, noteNumber, withdrawn } }) =>
+      noteNumber && !withdrawn
         ? taskId === continuation && noteNumber === boundary?.noteNumber
-        : !boundary?.at || !at || at >= boundary.at,
+        : !boundary?.previousAt || !at || at >= boundary.previousAt,
     )
     .sort((a, b) => (b.retirement.at ?? '').localeCompare(a.retirement.at ?? ''));
   const quoted = since.slice(0, HOLDS_MAX);

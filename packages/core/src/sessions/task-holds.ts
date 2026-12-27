@@ -64,8 +64,8 @@ export interface TaskHoldHistory {
   standing: TaskHold[];
   /** In the order they were retired, except command retirements, which sit at their own note. */
   retired: RetiredTaskHold[];
-  /** The last checkpoint a verified lead saved or withdrew. */
-  leadAct?: { noteNumber: number; at: string | null };
+  /** The last checkpoint a verified lead saved, or the last withdrawal, and the time of the one before. */
+  leadAct?: { noteNumber: number; at: string | null; previousAt?: string | null };
   /** The list is not one, or some entries are not text, so what they said is unknown. */
   unreadable: boolean;
   /** The parsed list that was replayed. Empty when it is not one. */
@@ -142,7 +142,7 @@ export function replayTaskHolds(
       // Only the verified lead's own save retires (T15649 marks every other one).
       const lead = !('unverified' in typed && typed.unverified === true);
       if (lead) {
-        leadAct = { noteNumber, at };
+        leadAct = { noteNumber, at, ...(leadAct && { previousAt: leadAct.at }) };
         for (const hold of dropped)
           retired.push({
             ...hold,
@@ -158,7 +158,7 @@ export function replayTaskHolds(
     const digest = noteDigest(taskId, note);
     if (typed?.leadHandoff === null) {
       // `--retire-handoff` withdraws what the checkpoint itself said, never a plain note.
-      leadAct = { noteNumber, at };
+      leadAct = { noteNumber, at, ...(leadAct && { previousAt: leadAct.at }) };
       const withdrawn = standing.filter((hold) => !hold.key);
       standing = standing.filter((hold) => hold.key);
       const reason = 'Its checkpoint was withdrawn with --retire-handoff';

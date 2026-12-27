@@ -359,6 +359,66 @@ describe('retirement', () => {
     await expectShown(HOLD, 'HOLD: a later plain note');
   });
 
+  it('the command works without AgentMBX and records who, what and why', async () => {
+    vi.stubEnv('CLEO_AGENTMBX_DISABLE', '1');
+    vi.stubEnv('CLEO_AGENTMBX_BIN', join(env.tempDir, 'absent'));
+    vi.stubEnv('CLAUDE_CODE_SESSION_ID', undefined);
+    await note('T001', STOP);
+    // Nobody is a verified lead here, so a save cannot do it.
+    expect(await save('T001')).not.toHaveProperty('retiredHolds');
+    await expectShown(STOP);
+    await retire('T001#1', 'The owner checked the export');
+    const listed = (await cli(sessionCommand, 'directive', 'list')) as { directives: object[] };
+    expect(listed.directives).toContainEqual(
+      expect.objectContaining({
+        id: 'T001#1',
+        text: STOP,
+        state: 'retired',
+        reason: 'The owner checked the export',
+        closedAt: expect.any(String),
+        closedBy: expect.stringContaining(LEAD),
+      }),
+    );
+    expect(await surfaces.board()).not.toHaveProperty('holds.total');
+  });
+
+  it("a worker cannot clear a lead's STOP unseen, even if the lead saves before looking", async () => {
+    await save('T001');
+    await note('T001', STOP);
+    asWorker(0);
+    await retire('T001#2', 'Looked fine to me');
+    asLead();
+    const seen = {
+      retiredHolds: {
+        total: 1,
+        notes: [
+          {
+            text: STOP,
+            author: expect.stringContaining(LEAD),
+            retiredBy: expect.stringMatching(new RegExp(`${WORKERS[0]}.*Looked fine to me$`)),
+          },
+        ],
+      },
+    };
+    for (const name of names) expect(await surfaces[name](), name).toMatchObject(seen);
+    await save('T001');
+    for (const name of names) expect(await surfaces[name](), name).toMatchObject(seen);
+  });
+
+  it("a worker's --retire-handoff shows the lead which STOP it withdrew", async () => {
+    await save('T001', ACTION, '--blocker', STOP);
+    asWorker(0);
+    await cli(updateCommand, 'T001', '--retire-handoff');
+    asLead();
+    await save('T001');
+    for (const name of names)
+      expect(await surfaces[name](), name).toMatchObject({
+        retiredHolds: {
+          notes: [{ text: STOP, retiredBy: expect.stringContaining(WORKERS[0]) }],
+        },
+      });
+  });
+
   it('the command retires one note, on record, and never a later identical STOP', async () => {
     await save('T001');
     // One text in one second gives two identical stored notes.
