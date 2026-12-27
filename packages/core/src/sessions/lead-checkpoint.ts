@@ -90,6 +90,8 @@ const checkpointSchema = z.object({
   phase: z.enum(['active', 'ending', 'ended']),
   /** Hashed conversation that AgentMBX last named as this session's live lead seat. */
   seat: text.optional(),
+  /** When AgentMBX last got the full wait to confirm or deny the seat. */
+  seatCheckedAt: text.optional(),
   at: iso,
   externalAt: iso.nullable(),
   sessionId: text,
@@ -817,7 +819,7 @@ async function whyNotLead(
   projectRoot: string,
   session: Session,
   capture?: (seat: WaitSeat) => void,
-  refresh?: { stored: LeadCrashCheckpoint | null; command?: boolean },
+  refresh?: { stored: LeadCrashCheckpoint | null; command?: boolean; waitMs?: number },
 ): Promise<SeatRefusal | null> {
   // Checked first: a child shares the lead's harness session id, and it costs no mailbox read.
   if (isChildSession(session) || (!capture && isImplicitSession(session))) {
@@ -827,14 +829,13 @@ async function whyNotLead(
   const { observeLeadSeat } = await import('./resume-lead.js');
   const own = refresh?.stored?.sessionId === session.id ? refresh.stored : null;
   // A stuck AgentMBX must not hold every other agent's command as long as the lead's.
-  const probe =
-    refresh?.command && !own && process.env.CLEO_AGENT_ROLE !== 'lead'
-      ? (await import('../orchestrate/agentmbx.js')).runnerOf()
-      : undefined;
+  const others = refresh?.command && !own && process.env.CLEO_AGENT_ROLE !== 'lead';
+  const timeoutMs = refresh?.waitMs ?? (others ? 500 : undefined);
+  const probe = timeoutMs ? (await import('../orchestrate/agentmbx.js')).runnerOf() : undefined;
   const seat = await observeLeadSeat(
     projectRoot,
     readDeclaredProjectIdentity(projectRoot)?.projectId ?? null,
-    probe && ((args, options) => probe(args, { ...options, timeoutMs: 500 })),
+    probe && ((args, options) => probe(args, { ...options, timeoutMs })),
   );
   const { incumbent, held, waitSeat } = seat;
   if (!held) {
@@ -925,7 +926,7 @@ async function resolveSeat(
   stored: LeadCrashCheckpoint | null,
   session: Session,
   nowMs: number,
-  refresh?: { command?: boolean },
+  refresh?: { command?: boolean; waitMs?: number },
 ): Promise<
   | { allowed: true; transfer?: SeatTransfer }
   | ({ allowed: false; reason: 'not-lead' | 'seat-held' } & SeatRefusal)
@@ -1004,6 +1005,7 @@ export async function prepareLeadCrashCheckpoint(
         version: 1,
         phase: 'active',
         seat: await conversationSeat(projectRoot),
+        seatCheckedAt: new Date(nowMs).toISOString(),
         at: new Date(nowMs).toISOString(),
         externalAt: stored?.externalAt ?? null,
         sessionId,
@@ -1383,8 +1385,13 @@ export async function refreshLeadCrashCheckpoint(
   const session = await getSession(sessionId, projectRoot);
   if (session?.status !== 'active') return 'not-lead';
   if (stored?.phase === 'ended' && stored.sessionId === sessionId) return 'not-lead';
+  const checkedAt = stored?.sessionId === sessionId && stored.seat && stored.seatCheckedAt;
+  // One full wait a minute is enough: a timeout in between keeps the seat as it was.
+  const quick =
+    !!options.command && !!checkedAt && nowMs - Date.parse(checkedAt) < LEAD_CHECKPOINT_THROTTLE_MS;
   const seat = await resolveSeat(projectRoot, stored, session, nowMs, {
     command: options.command,
+    ...(quick && { waitMs: 150 }),
   });
   if (!seat.allowed) {
     // A later timeout must not count as the old seat.
@@ -1415,6 +1422,7 @@ export async function refreshLeadCrashCheckpoint(
   const localDue =
     seat.transfer !== undefined ||
     due(stored?.at, LEAD_CHECKPOINT_THROTTLE_MS) ||
+    due(stored?.seatCheckedAt, LEAD_CHECKPOINT_THROTTLE_MS) ||
     (turnEnd && stored !== null && (await isDirty(accessor, stored)));
   const local = await localFacts(projectRoot, stored, sessionId);
   const intent = stored?.intent
@@ -1440,6 +1448,7 @@ export async function refreshLeadCrashCheckpoint(
     version: 1,
     phase: 'active',
     seat: (await conversationSeat(projectRoot)) ?? stored?.seat,
+    seatCheckedAt: quick ? stored?.seatCheckedAt : new Date(nowMs).toISOString(),
     at: new Date(nowMs).toISOString(),
     externalAt: stored?.externalAt ?? null,
     sessionId,

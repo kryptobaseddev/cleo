@@ -1001,6 +1001,36 @@ echo '${JSON.stringify({ data: { repository } })}'
     expect(await refreshes()).toBe(false);
   }, 30_000);
 
+  it('T15942 a stuck AgentMBX gets one full wait a minute, however often the lead saves', async () => {
+    await heartbeatProjectSession(env.tempDir, LEAD);
+    const start = Date.parse((await readLeadCrashCheckpoint(env.tempDir))?.at ?? '');
+    seat(LEAD_HARNESS, 5);
+    const took = async (afterMs: number) => {
+      const from = performance.now();
+      await heartbeatProjectSession(env.tempDir, LEAD, start + afterMs);
+      return performance.now() - from;
+    };
+    expect(await took(30_000)).toBeLessThan(1000);
+    expect(await took(70_000)).toBeGreaterThan(1400);
+    expect(await took(80_000)).toBeLessThan(1000);
+    // Saves between the full checks must not postpone the next one.
+    for (const [afterMs, claimedBySession] of [
+      [90_000, LEAD],
+      [110_000, null],
+    ] as const) {
+      await env.accessor.updateTaskFields('T2', {
+        claimedBySession,
+        claimedByAgent: claimedBySession,
+        claimedAt: claimedBySession && new Date().toISOString(),
+        leaseExpiresAt: claimedBySession && new Date(Date.now() + 3_600_000).toISOString(),
+      });
+      expect(await took(afterMs)).toBeLessThan(1000);
+      const saved = await readLeadCrashCheckpoint(env.tempDir);
+      expect(Date.parse(saved?.at ?? '')).toBe(start + afterMs);
+    }
+    expect(await took(135_000)).toBeGreaterThan(1400);
+  });
+
   it('T15942 an owner AgentMBX has since replaced cannot save during a later timeout', async () => {
     await heartbeatProjectSession(env.tempDir, LEAD);
     seat('new-lead-harness');
