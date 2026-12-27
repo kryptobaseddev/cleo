@@ -11,6 +11,7 @@ import { formatProjectManifest } from '@cleocode/paths';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { readProjectResumeAnchors } from '../../project-info.js';
 import { getTaskAccessor } from '../../store/data-accessor.js';
+import { listStandingInstructions } from '../../store/lead-directives.js';
 import { bindTerminalToSession } from '../../store/session-store.js';
 import { getNativeTasksDb } from '../../store/sqlite.js';
 import * as train from '../../tasks/merge-train.js';
@@ -663,6 +664,8 @@ describe('a passive reader after a lead restart (T15916, T15901)', () => {
       for (const blocker of blockers) expect(text).toContain(blocker);
       expect(text).toContain('STOP: after restart');
     }
+    // The command the board names has the exact STOP.
+    expect(JSON.stringify(await listStandingInstructions(root))).toContain(stop);
     for (const current of [page, view])
       expect(JSON.stringify(current)).not.toMatch(/incomplete evidence/i);
     const live = { state: 'live', open: heads.length, savedQueue: queue };
@@ -692,7 +695,10 @@ describe('a passive reader after a lead restart (T15916, T15901)', () => {
       expect(page.handoff).toMatchObject({
         success: false,
         error: {
-          message: queue === 'differs' ? 'Saved PR queue changed.' : 'PR queue not verified.',
+          message:
+            queue === 'differs'
+              ? 'Saved PR queue changed.'
+              : 'PR #334 is open; the rest of this older handoff is not checked.',
         },
       });
       expect(page.handoffState).not.toBe('current');

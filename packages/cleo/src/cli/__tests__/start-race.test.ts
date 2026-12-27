@@ -978,7 +978,7 @@ describe('a worker that starts by name only in the lead’s conversation', () =>
       expect(own.code, own.label).toBe(0);
       expect(own.body.meta.sessionId).toBe(readFileSync(join(root, 'own.id'), 'utf8').trim());
       const refused = JSON.parse(readFileSync(join(root, 'copy.json'), 'utf8'));
-      expect(refused.error?.codeName, JSON.stringify(refused)).toBe('E_SESSION_DUPLICATE_HOLDER');
+      expect(refused.error?.codeName, JSON.stringify(refused)).toBe('E_SESSION_AMBIGUOUS');
       expect(refused.error.message).toContain('ps could not read your own process');
       expect(String(notes())).toContain('own');
       expect(String(notes())).not.toContain('copy');

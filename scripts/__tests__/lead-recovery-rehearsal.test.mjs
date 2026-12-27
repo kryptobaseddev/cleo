@@ -1,10 +1,12 @@
 import { execFileSync, fork } from 'node:child_process';
 import { once } from 'node:events';
 import {
+  copyFileSync,
   existsSync,
   linkSync,
   mkdtempSync,
   readdirSync,
+  readFileSync,
   realpathSync,
   rmSync,
   symlinkSync,
@@ -479,6 +481,40 @@ it('cannot certify a board missing its STOP or ignore a new failure outside the 
     expect(continuityVerdict(changed).passed).toBe(false);
   }
 });
+
+it('takes a command and what it started along when the rehearsal goes away', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'fixture-harness-'));
+  const program = join(dir, 'claude.mjs');
+  const file = join(dir, 'pid');
+  copyFileSync(new URL('../lib/fixture-harness.mjs', import.meta.url), program);
+  const host = fork(program, [], { execArgv: [] });
+  let started;
+  try {
+    const wait = 'setInterval(() => {}, 1000);';
+    const launcher = `const { pid } = require('node:child_process').spawn(process.execPath, ['-e', ${JSON.stringify(wait)}], { stdio: 'ignore' });
+      const fs = require('node:fs'); fs.writeFileSync(${JSON.stringify(file + '.new')}, String(pid)); fs.renameSync(${JSON.stringify(file + '.new')}, ${JSON.stringify(file)}); ${wait}`;
+    host.send({ id: 1, file: process.execPath, args: ['-e', launcher], env: process.env });
+    await expect.poll(() => existsSync(file), { timeout: 10_000 }).toBe(true);
+    started = Number(readFileSync(file, 'utf8'));
+    expect(started).toBeGreaterThan(1);
+    const exited = once(host, 'exit');
+    host.disconnect();
+    await exited;
+    const runs = () => {
+      try {
+        return process.kill(started, 0);
+      } catch {
+        return false;
+      }
+    };
+    await expect.poll(runs, { timeout: 10_000 }).toBe(false);
+    started = undefined;
+  } finally {
+    host.kill('SIGKILL');
+    if (started > 1) process.kill(started, 'SIGKILL');
+    rmSync(dir, { recursive: true, force: true });
+  }
+}, 30_000);
 
 it('names each miss, an unnoticed control and a scenario that could not finish', () => {
   expect(

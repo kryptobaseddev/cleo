@@ -2,6 +2,7 @@
  * A slow `ps` must not hide a second copy of a conversation, nor lock out the only one (T15970).
  * A stand-in `ps` answers late. The caller's parent process stands for its harness.
  */
+import { spawn } from 'node:child_process';
 import { chmod, mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -147,11 +148,24 @@ describe.skipIf(process.platform === 'win32')('a slow ps (T15970)', () => {
       expect(await writes()).toMatchObject(allowed);
     }, 60_000);
 
+    it('refuses a second copy, whose launcher passes its own parent', async () => {
+      const other = spawn('/bin/sleep', ['60'], { stdio: 'ignore' });
+      try {
+        await fakePs(script);
+        await heldBy(process.pid);
+        passed(`${process.ppid}:${other.pid}`);
+        for (const write of await writes())
+          expect(write).toMatchObject({
+            status: 'rejected',
+            reason: { details: { duplicateBinding: `unread pid ${other.pid}` } },
+          });
+      } finally {
+        other.kill();
+      }
+    }, 60_000);
+
     it.each([
-      [
-        'a second copy, whose launcher passes its own parent',
-        () => `${process.ppid}:${process.ppid}`,
-      ],
+      ['a launcher that names itself', () => `${process.ppid}:${process.ppid}`],
       ['a value inherited from another launcher', () => `${process.pid}:${process.pid}`],
       ['a malformed value', () => `${process.ppid}:${process.pid}:1`],
     ])(

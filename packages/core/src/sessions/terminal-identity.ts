@@ -1449,7 +1449,8 @@ export const LAUNCHER_PARENT_KEY: unique symbol = Symbol.for('cleocode.sessions.
 function launcherParent(): number | null {
   const passed = Reflect.get(globalThis, LAUNCHER_PARENT_KEY);
   const match = typeof passed === 'string' ? /^(\d+):(\d+)$/.exec(passed) : null;
-  return match && Number(match[1]) === process.ppid ? Number(match[2]) : null;
+  if (!match || match[1] === match[2]) return null;
+  return Number(match[1]) === process.ppid ? Number(match[2]) : null;
 }
 
 /**
