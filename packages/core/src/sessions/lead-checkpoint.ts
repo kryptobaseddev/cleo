@@ -14,8 +14,9 @@ import { join } from 'node:path';
 import type { DataAccessor, Session, TransactionAccessor } from '@cleocode/contracts';
 import { ExitCode } from '@cleocode/contracts/exit-codes.js';
 import type { LeadQueueItem } from '@cleocode/contracts/resume.js';
+import { TERMINAL_TASK_STATUSES } from '@cleocode/contracts/status-registry.js';
 import { getCleoHome, readDeclaredProjectIdentity } from '@cleocode/paths';
-import { desc, isNotNull } from 'drizzle-orm';
+import { and, desc, inArray, isNotNull, notInArray } from 'drizzle-orm';
 import { z } from 'zod';
 import { CleoError } from '../errors.js';
 import { pushWarning } from '../output.js';
@@ -35,7 +36,7 @@ import { getDb } from '../store/sqlite.js';
 import { tryCompareAndSetMetaValue } from '../store/sqlite-data-accessor.js';
 import { tasks } from '../store/tasks-schema.js';
 import { isLeadQueue, newestLeadHandoff, parseLeadCheckpointNote } from './handoff-note.js';
-import type { WaitSeat } from './resume-lead.js';
+import type { observeLeadSeat, WaitSeat } from './resume-lead.js';
 import { isValidSessionId } from './session-id.js';
 import { TERMINAL_KEY_SOURCES } from './terminal-identity.js';
 
@@ -87,6 +88,8 @@ const omitted = z.object({
 const checkpointSchema = z.object({
   version: z.literal(1),
   phase: z.enum(['active', 'ending', 'ended']),
+  /** Hashed conversation that AgentMBX last named as this session's live lead seat. */
+  seat: text.optional(),
   at: iso,
   externalAt: iso.nullable(),
   sessionId: text,
@@ -331,6 +334,49 @@ async function claimedTasks(projectRoot: string, holder: string): Promise<LocalF
     .sort((a, b) => Number(b.sessionId === holder) - Number(a.sessionId === holder));
 }
 
+/** A claim, and who held it at the last save when that is no longer its holder. */
+type RecoveredTask = LocalFacts['tasks'][number] & { heldBy?: string };
+
+/**
+ * Current claims beside the ones the checkpoint saved (T15942). Closing a dead lead's session
+ * frees its claims, so the current list alone would lose its unfinished work.
+ */
+async function savedAndCurrent(
+  projectRoot: string,
+  stored: LeadCrashCheckpoint | null,
+  current: LocalFacts['tasks'],
+): Promise<RecoveredTask[]> {
+  if (!stored?.tasks.length) return current;
+  const dead = (await getSession(stored.sessionId, projectRoot))?.status !== 'active';
+  const heldBy = ({ sessionId }: RecoveredTask) =>
+    `held by ${sessionId === stored.sessionId ? `the ${dead ? 'dead ' : ''}lead` : `session ${sessionId}`} at ${stored.at}`;
+  const saved = new Map(stored.tasks.map((task) => [task.id, task]));
+  const held = current.map((task) => {
+    const before = saved.get(task.id);
+    saved.delete(task.id);
+    return before && before.sessionId !== task.sessionId
+      ? { ...task, heldBy: heldBy(before) }
+      : task;
+  });
+  const db = await getDb(projectRoot);
+  const open = await db
+    .select({ id: tasks.id, notes: tasks.notesJson })
+    .from(tasks)
+    .where(
+      and(
+        inArray(tasks.id, [...saved.keys()]),
+        notInArray(tasks.status, [...TERMINAL_TASK_STATUSES]),
+      ),
+    )
+    .all();
+  const freed = open.flatMap(({ id, notes }) => {
+    const task = saved.get(id);
+    return task ? [{ ...task, latestNote: latestNote(notes), heldBy: heldBy(task) }] : [];
+  });
+  const own = (task: RecoveredTask) => Number(task.sessionId === stored.sessionId);
+  return [...held, ...freed].sort((a, b) => own(b) - own(a));
+}
+
 /** Every worker record, running first and each part newest first, without writing anything. */
 async function workerItems(
   projectRoot: string,
@@ -354,7 +400,7 @@ async function workerItems(
 }
 
 /**
- * Every claimed task or worker record, unbounded, in the order the checkpoint keeps them
+ * Every claimed or last saved task, or every worker record, unbounded, in the order the checkpoint keeps them
  * (T15649). A pure read: unlike `cleo orchestrate status` it settles no exited worker and
  * reaps no dead lead.
  *
@@ -371,7 +417,11 @@ export async function readLeadCheckpointItems(projectRoot: string, section: 'tas
   }
   const accessor = await getTaskAccessor(projectRoot);
   const stored = parseCheckpoint(await accessor.getMetaValue<unknown>(LEAD_CHECKPOINT_KEY));
-  const items = await claimedTasks(projectRoot, stored?.sessionId ?? '');
+  const items = await savedAndCurrent(
+    projectRoot,
+    stored,
+    await claimedTasks(projectRoot, stored?.sessionId ?? ''),
+  );
   return { section, total: items.length, items };
 }
 
@@ -474,6 +524,7 @@ export async function readDerivedLeadWork(projectRoot: string, stored: LeadCrash
     sessionId: stored?.sessionId ?? null,
     intent: stored?.intent ?? null,
     ...facts,
+    tasks: await savedAndCurrent(projectRoot, stored, facts.tasks),
     warnings: [...new Set([...(stored?.warnings ?? []), ...warnings])],
     omitted,
     mail: stored?.mail ?? [],
@@ -649,29 +700,79 @@ async function checkHarness(
   }
 }
 
-/** Why the calling session is not the verified project lead, or `null` when it is. */
+/** A refusal, with what the check proved about the seat. */
+interface SeatRefusal extends LeadRefusal {
+  unavailable?: true;
+  unrelated?: boolean;
+  verifiedLead?: string;
+  /** AgentMBX did not answer in time. Nothing speaks for or against the session. */
+  timedOut?: true;
+  /** AgentMBX names another live lead than the one the checkpoint recorded. */
+  replaced?: boolean;
+}
+
+/** The conversation hash a checkpoint keeps, short because every byte counts against its budget. */
+async function conversationSeat(projectRoot: string): Promise<string | undefined> {
+  const { callerWaitIdentity } = await import('./resume-lead.js');
+  const projectId = readDeclaredProjectIdentity(projectRoot)?.projectId ?? null;
+  return (await callerWaitIdentity(projectId))?.slice(0, 16);
+}
+
+/**
+ * Whether the checkpoint's own session may refresh it although this call cannot prove the
+ * seat: AgentMBX timed out, or the shell carries no provider id. Only a seat AgentMBX once
+ * verified counts, so a worker that wrongly owns an old checkpoint never advances it.
+ */
+async function keepsSeat(
+  projectRoot: string,
+  stored: LeadCrashCheckpoint,
+  session: Session,
+  { incumbent, waitSeat }: Awaited<ReturnType<typeof observeLeadSeat>>,
+): Promise<boolean> {
+  const { CLEO_AGENT_ROLE: role, CLEO_AGENT_ID: agent } = process.env;
+  const name = session.agentHandle || session.agentIdentifier;
+  if (role === 'worker' || role === 'subagent' || (agent && agent !== name)) return false;
+  const provider = TERMINAL_KEY_SOURCES.some(
+    ({ kind, envVar }) => kind === 'provider' && process.env[envVar],
+  );
+  if (provider && (!stored.seat || (await conversationSeat(projectRoot)) !== stored.seat))
+    return false;
+  if (incumbent.state === 'unknown') return !!stored.seat && incumbent.reason === 'timeout';
+  if (!waitSeat || (name && name !== incumbent.head?.agent)) return false;
+  // A checkpoint from before this field existed has only the lead's own name to go by.
+  return stored.seat ? waitSeat.native.startsWith(stored.seat) : !!name;
+}
+
+/**
+ * Why the calling session is not the verified project lead, or `null` when it is.
+ * `refresh` holds the checkpoint an existing owner may keep current, see {@link keepsSeat}.
+ */
 async function whyNotLead(
   projectRoot: string,
   session: Session,
   capture?: (seat: WaitSeat) => void,
-  command = false,
-): Promise<
-  (LeadRefusal & { unavailable?: true; unrelated?: boolean; verifiedLead?: string }) | null
-> {
+  refresh?: { stored: LeadCrashCheckpoint | null; command?: boolean },
+): Promise<SeatRefusal | null> {
   // Checked first: a child shares the lead's harness session id, and it costs no mailbox read.
   if (isChildSession(session) || (!capture && isImplicitSession(session))) {
     const doubt = await harnessDoubt(projectRoot, session);
     if (doubt) return doubt;
   }
   const { observeLeadSeat } = await import('./resume-lead.js');
-  // The ordinary command has a 250 ms heartbeat. Give one local probe a fraction of it.
-  const probe = command ? (await import('../orchestrate/agentmbx.js')).runnerOf() : undefined;
-  const { incumbent, held, waitSeat } = await observeLeadSeat(
+  const own = refresh?.stored?.sessionId === session.id ? refresh.stored : null;
+  // A stuck AgentMBX must not hold every other agent's command as long as the lead's.
+  const probe =
+    refresh?.command && !own && process.env.CLEO_AGENT_ROLE !== 'lead'
+      ? (await import('../orchestrate/agentmbx.js')).runnerOf()
+      : undefined;
+  const seat = await observeLeadSeat(
     projectRoot,
     readDeclaredProjectIdentity(projectRoot)?.projectId ?? null,
-    probe ? (args, options) => probe(args, { ...options, timeoutMs: 150 }) : undefined,
+    probe && ((args, options) => probe(args, { ...options, timeoutMs: 500 })),
   );
+  const { incumbent, held, waitSeat } = seat;
   if (!held) {
+    if (own && (await keepsSeat(projectRoot, own, session, seat))) return null;
     const unavailable =
       !!capture &&
       !waitSeat &&
@@ -683,13 +784,19 @@ async function whyNotLead(
       const doubt = await checkHarness(projectRoot, session, undefined, true);
       if (doubt) return doubt;
     }
+    const { CLEO_AGENT_ROLE: role, CLEO_AGENT_ID: agent } = process.env;
+    const name = agent || session.agentHandle || session.agentIdentifier;
+    const live = incumbent.state === 'live' ? incumbent.head?.agent : undefined;
     return {
       ...(unavailable && { unavailable: true as const }),
-      ...(command && incumbent.state === 'live' && { unrelated: true }),
+      // Another agent working under its own name never claimed the seat. Everyone else is told.
+      unrelated: !!live && !!name && name !== live && role !== 'lead' && !own,
+      ...(incumbent.state === 'unknown' && incumbent.reason === 'timeout' && { timedOut: true }),
+      replaced: !!(own?.seat && waitSeat && !waitSeat.native.startsWith(own.seat)),
       why:
         incumbent.state === 'unknown'
           ? `AgentMBX verified no lead (${incumbent.reason})`
-          : 'AgentMBX does not name it as the live lead',
+          : `AgentMBX does not name it as the live lead${live ? `. The live lead is ${live}` : ''}`,
       fix: "The seat follows AgentMBX's live lead. Run 'cleo session board --lead' to see who that is, then save again from that lead's own session.",
     };
   }
@@ -700,6 +807,7 @@ async function whyNotLead(
     return {
       why: `it runs as ${name}, and the live lead is ${lead}`,
       verifiedLead: lead,
+      replaced: true,
       fix: leadSessionFix({ restart: true, lead }),
     };
   // Its parent ended. Only the lead's name tells the lead's second session from a worker.
@@ -751,18 +859,18 @@ async function resolveSeat(
   stored: LeadCrashCheckpoint | null,
   session: Session,
   nowMs: number,
-  command = false,
+  refresh?: { command?: boolean },
 ): Promise<
   | { allowed: true; transfer?: SeatTransfer }
-  | ({
-      allowed: false;
-      reason: 'not-lead' | 'seat-held';
-      unrelated?: boolean;
-      verifiedLead?: string;
-    } & LeadRefusal)
+  | ({ allowed: false; reason: 'not-lead' | 'seat-held' } & SeatRefusal)
 > {
   // A prior checkpoint identifies its writer. It cannot prove who leads this conversation now.
-  const refusal = await whyNotLead(projectRoot, session, undefined, command);
+  const refusal = await whyNotLead(
+    projectRoot,
+    session,
+    undefined,
+    refresh && { ...refresh, stored },
+  );
   if (refusal) return { allowed: false, reason: 'not-lead', ...refusal };
   if (!stored || stored.sessionId === session.id) return { allowed: true };
   const holder = await getSession(stored.sessionId, projectRoot);
@@ -829,6 +937,7 @@ export async function prepareLeadCrashCheckpoint(
       checkpoint: fit({
         version: 1,
         phase: 'active',
+        seat: await conversationSeat(projectRoot),
         at: new Date(nowMs).toISOString(),
         externalAt: stored?.externalAt ?? null,
         sessionId,
@@ -1208,17 +1317,25 @@ export async function refreshLeadCrashCheckpoint(
   const session = await getSession(sessionId, projectRoot);
   if (session?.status !== 'active') return 'not-lead';
   if (stored?.phase === 'ended' && stored.sessionId === sessionId) return 'not-lead';
-  const seat = await resolveSeat(projectRoot, stored, session, nowMs, options.command);
+  const seat = await resolveSeat(projectRoot, stored, session, nowMs, {
+    command: options.command,
+  });
   if (!seat.allowed) {
+    // A later timeout must not count as the old seat.
+    if (stored?.seat && stored.sessionId === sessionId && seat.replaced)
+      await tryCompareAndSetMetaValue(projectRoot, LEAD_CHECKPOINT_KEY, raw, {
+        ...stored,
+        seat: undefined,
+      });
     if (options.command && !options.output?.aborted) {
       if (
         stored?.sessionId === sessionId &&
         process.env.CLEO_SESSION_ID === sessionId &&
         !reminderAddress(projectRoot, process.env)
       ) {
-        // A shell without a provider may read its previous reminder, never refresh the seat.
+        // A shell without a provider that lost the seat may still read its previous reminder.
         await remindLead(projectRoot, stored, nowMs, true, options.output);
-      } else if (!seat.unrelated) {
+      } else if (!seat.unrelated && !seat.timedOut) {
         await warnBinding(projectRoot, session, nowMs, seat.why, seat.verifiedLead, options.output);
       }
     }
@@ -1256,6 +1373,7 @@ export async function refreshLeadCrashCheckpoint(
   const next: LeadCrashCheckpoint = {
     version: 1,
     phase: 'active',
+    seat: (await conversationSeat(projectRoot)) ?? stored?.seat,
     at: new Date(nowMs).toISOString(),
     externalAt: stored?.externalAt ?? null,
     sessionId,

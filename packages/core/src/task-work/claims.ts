@@ -335,8 +335,16 @@ export async function heartbeatLeadCheckpoint(
     );
     if (!active && (!provider || readPortableProjectId(projectRoot).status !== 'valid')) return;
     const { refreshLeadCrashCheckpoint } = await import('../sessions/lead-checkpoint.js');
+    const { trackBackgroundOp } = await import('../store/background-ops.js');
+    // AgentMBX can answer after the response. Teardown then waits for the save (T15942).
     if (!output?.aborted)
-      await refreshLeadCrashCheckpoint(projectRoot, sessionId, { nowMs, command: true, output });
+      await trackBackgroundOp(
+        refreshLeadCrashCheckpoint(projectRoot, sessionId, {
+          nowMs,
+          command: true,
+          output,
+        }).catch(() => undefined),
+      );
   } catch {
     // The next command retries. Transactional intent remains durable.
   }

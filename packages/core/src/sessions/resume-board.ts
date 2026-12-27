@@ -3508,7 +3508,7 @@ export async function readLeadCheckpointRecovery(projectRoot: string, previous =
     ...(view.historicalContext && { historicalContext: view.historicalContext }),
     holds: view.holds,
     openPrHeads,
-    expansion: { note: fix, holds: 'cleo session board --lead' },
+    expansion: { ...snapshot?.expansion, note: fix, holds: 'cleo session board --lead' },
     ...(view.clipped && { clipped: view.clipped }),
     ...(view.omitted?.length && { omitted: view.omitted }),
   };

@@ -261,15 +261,29 @@ describe('a turn end keeps the bound session (T13962)', () => {
     expect((await getSession(id, project))?.status).toBe('active');
   });
 
-  it('T15942 a timed-out AgentMBX lookup warns once without recording a checkpoint', async () => {
+  it('T15942 a timed-out AgentMBX lookup neither denies the lead nor records a checkpoint', async () => {
     const { id } = await startBoundSession(lead);
     vi.stubEnv('CLEO_AGENTMBX_DISABLE', '0');
     await writeFile(join(project, 'agentmbx'), '#!/bin/sh\nexec /bin/sleep 2\n');
-    const output = await command(id, 'query');
-    expect(output).toContain('W_LEAD_NOT_RECORDED');
-    expect(output).toContain('timeout');
+    // Unknown is not a refusal: a real lead was told it is no lead whenever the answer was slow.
+    expect(await command(id, 'query')).not.toContain('W_LEAD_NOT_RECORDED');
     const { readLeadCrashCheckpoint } = await import('@cleocode/core/sessions/lead-checkpoint.js');
     expect(await readLeadCrashCheckpoint(project)).toBeNull();
+  });
+
+  it('T15942 a check slower than the response budget still saves before the process ends', async () => {
+    const { id } = await startBoundSession(lead);
+    vi.stubEnv('CLEO_AGENTMBX_DISABLE', '0');
+    vi.stubEnv('CLEO_AGENT_ROLE', 'lead');
+    const binary = join(project, 'agentmbx');
+    const answer = await readFile(binary, 'utf8');
+    await writeFile(binary, answer.replace('\necho probe', '\n/bin/sleep 0.4\necho probe'));
+    const { readLeadCrashCheckpoint } = await import('@cleocode/core/sessions/lead-checkpoint.js');
+    const { awaitLocalWriteOps } = await import('@cleocode/core/store/background-ops.js');
+    expect(await command(id, 'query')).not.toContain('W_LEAD_NOT_RECORDED');
+    // What the CLI teardown waits for before it closes the store.
+    await awaitLocalWriteOps();
+    expect(await readLeadCrashCheckpoint(project)).toMatchObject({ sessionId: id });
   });
 
   it('T15942 resumes a verified earlier lead without ending a misbound worker or taking its claim', async () => {
