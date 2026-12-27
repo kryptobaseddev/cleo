@@ -12,7 +12,7 @@
  *
  * Best-effort and bounded: a store with no sync flag on, a signed-out
  * device or an unlinked project is a quiet skip; any other failure
- * (offline, refused) is recorded in `<CLEO_HOME>/auto-sync.json`, which
+ * (offline, refused) is recorded per stream in `<CLEO_HOME>/cache/auto-sync/`, which
  * `cleo cloud status` reports as one {@link W_AUTO_SYNC_FAILED} warning.
  * Single-flight across processes under a lock, admitted by the governor as
  * `db-heavy` (skipped, not queued, under pressure). Never throws.
@@ -20,12 +20,16 @@
  * @task T13468
  */
 
+import { hash } from 'node:crypto';
 import { mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
-import { join } from 'node:path';
-import type { CloudWarning } from '@cleocode/contracts';
+import { dirname, join } from 'node:path';
+import type { CloudSyncResult, CloudVaultScope, CloudWarning } from '@cleocode/contracts';
+import { NEXUS_DEFAULT_API_URL } from '@cleocode/contracts/nexus-account.js';
 import { getLogger } from '../logger.js';
 import { getCleoHome, resolveCleoDir } from '../paths.js';
 import { UNRELEASED_FLAGS } from '../store/sync/flags.js';
+import { readNexusProjectLink } from './nexus-link-file.js';
+import { projectStream } from './streams.js';
 
 /** Default minimum gap between tick-driven syncs. */
 export const AUTO_SYNC_INTERVAL_MS = 15 * 60_000;
@@ -57,7 +61,7 @@ export interface AutoSyncState {
   /** When the last attempt succeeded (ISO), else absent. */
   lastOkAt?: string;
   /** The last failure, cleared by a success. */
-  lastError?: { at: string; code: string; message: string } | null;
+  lastError?: { at: string; streamId: string; code: string; message: string } | null;
 }
 
 /** Outcome of {@link autoCloudSync}. */
@@ -77,7 +81,7 @@ export interface AutoSyncOptions {
   /** CLEO home holding the global store and the state file. */
   cleoHome?: string;
   /** Runs the sync; defaults to `cloudSync`. */
-  sync?: (projectRoot: string) => Promise<unknown>;
+  sync?: (projectRoot: string, scope?: CloudVaultScope) => Promise<CloudSyncResult>;
   /** Whether a store has a journal push/pull flag on; defaults to a read-only check. */
   syncEnabled?: (dbPath: string) => Promise<boolean>;
   /** Governor admission; `null` = deferred. */
@@ -136,32 +140,45 @@ export function autoSyncIntervalMs(): number | null {
   return min === 0 ? null : min * 60_000;
 }
 
-/** Path of the state file. */
-function statePath(cleoHome: string): string {
-  return join(cleoHome, 'auto-sync.json');
+/** The cache, like project-sync receipts, stays out of global snapshots. */
+function statePath(cleoHome: string, streamId: string, apiUrl?: string): string {
+  const origin = new URL(apiUrl ?? process.env['CLEO_NEXUS_API_URL'] ?? NEXUS_DEFAULT_API_URL)
+    .origin;
+  const key = hash('sha256', JSON.stringify([origin, streamId]));
+  return join(cleoHome, 'cache', 'auto-sync', `${key}.json`);
 }
 
 /**
- * Read the automatic sync state. Missing or malformed means empty.
+ * Read one stream's state. Legacy auto-sync.json has no stream identity.
+ * Its times and failures cannot safely be attributed to any stream.
  *
  * @param cleoHome - CLEO home. @defaultValue getCleoHome()
+ * @param streamId - Project stream. Omit for the shared global store.
+ * @param apiUrl - Nexus origin, defaulting to the configured server.
  * @returns The state.
  */
-export function readAutoSyncState(cleoHome: string = getCleoHome()): AutoSyncState {
+export function readAutoSyncState(
+  cleoHome: string = getCleoHome(),
+  streamId = 'global',
+  apiUrl?: string,
+): AutoSyncState {
   try {
-    return JSON.parse(readFileSync(statePath(cleoHome), 'utf-8')) as AutoSyncState;
+    const state = JSON.parse(
+      readFileSync(statePath(cleoHome, streamId, apiUrl), 'utf-8'),
+    ) as AutoSyncState;
+    return state?.lastAttemptAt && Number.isFinite(Date.parse(state.lastAttemptAt)) ? state : {};
   } catch {
     return {};
   }
 }
 
-function writeState(cleoHome: string, state: AutoSyncState): void {
+function writeState(file: string, state: AutoSyncState): void {
   try {
-    mkdirSync(cleoHome, { recursive: true });
+    mkdirSync(dirname(file), { recursive: true });
     // tmp then rename, so a concurrent reader never sees a torn record.
-    const tmp = `${statePath(cleoHome)}.${process.pid}.tmp`;
-    writeFileSync(tmp, `${JSON.stringify(state)}\n`);
-    renameSync(tmp, statePath(cleoHome));
+    const tmp = `${file}.${process.pid}.tmp`;
+    writeFileSync(tmp, `${JSON.stringify(state)}\n`, { mode: 0o600 });
+    renameSync(tmp, file);
   } catch {
     // Best-effort: a lost record only loses the throttle and the warning.
   }
@@ -172,14 +189,25 @@ function writeState(cleoHome: string, state: AutoSyncState): void {
  * the last failure is newer than the last success.
  *
  * @param cleoHome - CLEO home. @defaultValue getCleoHome()
+ * @param streams - Enabled local streams to report. Defaults to the global store.
+ * @param apiUrl - Nexus origin, defaulting to the configured server.
  * @returns The warning, or `null`.
  */
-export function autoSyncWarning(cleoHome: string = getCleoHome()): CloudWarning | null {
-  const s = readAutoSyncState(cleoHome);
-  if (!s.lastError) return null;
+export function autoSyncWarning(
+  cleoHome: string = getCleoHome(),
+  streams: readonly string[] = ['global'],
+  apiUrl?: string,
+): CloudWarning | null {
+  const messages: string[] = [];
+  for (const id of streams) {
+    const error = readAutoSyncState(cleoHome, id, apiUrl).lastError;
+    if (error)
+      messages.push(`${error.streamId} failed at ${error.at} (${error.code}): ${error.message}`);
+  }
+  if (!messages.length) return null;
   return {
     code: W_AUTO_SYNC_FAILED,
-    message: `automatic sync failed at ${s.lastError.at} (${s.lastError.code}): ${s.lastError.message}; run \`cleo cloud sync\` to retry`,
+    message: `automatic sync: ${messages.join('; ')}. Run \`cleo cloud sync\` to retry`,
   };
 }
 
@@ -187,15 +215,14 @@ export function autoSyncWarning(cleoHome: string = getCleoHome()): CloudWarning 
 async function storeSyncEnabled(dbPath: string): Promise<boolean> {
   const { existsSync } = await import('node:fs');
   if (!existsSync(dbPath)) return false;
-  const [{ openCleoDbSnapshot }, { readSyncFlags }] = await Promise.all([
+  const [{ openCleoDbSnapshot }, { isSyncFlagOn }] = await Promise.all([
     import('../store/open-cleo-db.js'),
     import('../store/sync/flags.js'),
   ]);
   let snap: ReturnType<typeof openCleoDbSnapshot> | undefined;
   try {
     snap = openCleoDbSnapshot(dbPath, { readOnly: true, applyPragmas: false });
-    const f = readSyncFlags(snap.db);
-    return f['sync.push'] || f['sync.pull'];
+    return isSyncFlagOn(snap.db, 'sync.push') || isSyncFlagOn(snap.db, 'sync.pull');
   } catch {
     return false;
   } finally {
@@ -254,17 +281,32 @@ export async function autoCloudSync(
     if (autoSyncSuppressedBy(opts.env ?? process.env) !== null) return 'disabled';
     const gap = reason === 'session-end' ? AUTO_SYNC_SESSION_END_MIN_MS : autoSyncIntervalMs();
     if (gap === null) return 'disabled';
-    const due = (): boolean => {
-      const last = readAutoSyncState(cleoHome).lastAttemptAt;
-      return last === undefined || now.getTime() - Date.parse(last) >= gap;
+    // The link identifies the stream even when the local replica disagrees.
+    // Leave that refusal to cloudSync instead of treating it as unconfigured.
+    const apiUrl = process.env['CLEO_NEXUS_API_URL'] ?? NEXUS_DEFAULT_API_URL;
+    const link = readNexusProjectLink(projectRoot, apiUrl);
+    const ids = {
+      project: link ? link.streamId || projectStream(link.remoteProjectId) : '',
+      global: 'global',
     };
-    if (!due()) return 'throttled';
-
+    const stores = {
+      project: join(resolveCleoDir(projectRoot), 'cleo.db'),
+      global: join(cleoHome, 'cleo.db'),
+    };
     const enabled = opts.syncEnabled ?? storeSyncEnabled;
-    const any =
-      (await enabled(join(resolveCleoDir(projectRoot), 'cleo.db'))) ||
-      (await enabled(join(cleoHome, 'cleo.db')));
-    if (!any) return 'skipped';
+    const scopes: CloudVaultScope[] = [];
+    for (const scope of ['project', 'global'] as const) {
+      if (ids[scope] && (await enabled(stores[scope]))) scopes.push(scope);
+    }
+    if (!scopes.length) return 'skipped';
+    const due = () =>
+      scopes.filter((scope) => {
+        const last = readAutoSyncState(cleoHome, ids[scope], apiUrl).lastAttemptAt;
+        return !last || now.getTime() - Date.parse(last) >= gap;
+      });
+    const ready = due();
+    if (!ready.length) return 'throttled';
+    const target = join(cleoHome, 'auto-sync.json');
 
     let held: { release: () => Promise<void>; abandon?: () => Promise<void> };
     // A long synchronous SQLite step can starve the lock refresh past `stale`;
@@ -280,9 +322,9 @@ export async function autoCloudSync(
         (async (onLost: (err: Error) => void) => {
           const { acquireAbandonableLock } = await import('../store/lock.js');
           mkdirSync(cleoHome, { recursive: true });
-          // The lock needs its target to exist; appending nothing creates it.
-          writeFileSync(statePath(cleoHome), '', { flag: 'a' });
-          return acquireAbandonableLock(statePath(cleoHome), {
+          // Keep the legacy file as a shared lock target across upgrades.
+          writeFileSync(target, '', { flag: 'a' });
+          return acquireAbandonableLock(target, {
             retries: 0,
             stale: AUTO_SYNC_TIMEOUT_MS * 3,
             onCompromised: onLost,
@@ -293,35 +335,52 @@ export async function autoCloudSync(
       return 'busy';
     }
     try {
-      if (!due()) return 'throttled';
+      const pending = due();
+      if (!pending.length) return 'throttled';
       // T15192: a CLI writer at work goes first; the next trigger syncs. A writer is
       // seen only by its live writer lease (`_writer_leases`), which every write
       // through the store's accessors and bulk lanes holds; one without a lease (raw
       // SQL on the file) is not seen here, and gets in between apply frames instead.
-      const stores = [join(resolveCleoDir(projectRoot), 'cleo.db'), join(cleoHome, 'cleo.db')];
-      for (const db of stores) {
+      for (const scope of pending) {
+        const db = stores[scope];
         if (opts.writerActive ? opts.writerActive(db) : await storeWriterActive(db)) {
           return 'deferred';
         }
       }
       const admission = await (opts.admit ?? defaultAdmit)();
       if (admission === null) return 'deferred';
-      const state = readAutoSyncState(cleoHome);
-      writeState(cleoHome, { ...state, lastAttemptAt: now.toISOString() });
+      // Commit only real attempts. A busy manual lock must leave the next
+      // trigger eligible, just like a writer lease or a deferred admission.
+      const lastAttemptAt = now.toISOString();
+      const failed = async (
+        scope: CloudVaultScope,
+        streamId: string,
+        code: string,
+        detail: string,
+      ) => {
+        const { redactNexusDeviceSecrets } = await import('./nexus-device.js');
+        const message = redactNexusDeviceSecrets(detail).split('\n', 1)[0]?.slice(0, 500) || code;
+        writeState(statePath(cleoHome, ids[scope], apiUrl), {
+          ...readAutoSyncState(cleoHome, ids[scope], apiUrl),
+          lastAttemptAt,
+          lastError: { at: new Date().toISOString(), streamId, code, message },
+        });
+        log.warn({ reason, scope, code }, 'automatic cloud sync failed');
+      };
       // The sync itself, kept so the lock and admission outlive a timeout (T13500).
-      let inFlight: Promise<unknown> | undefined;
+      let inFlight: Promise<CloudSyncResult> | undefined;
       try {
         const sync =
           opts.sync ??
-          (async (root: string) => {
+          (async (root: string, scope?: CloudVaultScope) => {
             const { cloudSync } = await import('./nexus-vault.js');
-            return cloudSync({ projectRoot: root });
+            return cloudSync({ projectRoot: root, scope });
           });
         let timer: ReturnType<typeof setTimeout> | undefined;
-        inFlight = sync(projectRoot);
-        await Promise.race([
+        inFlight = pending.length === 1 ? sync(projectRoot, pending[0]) : sync(projectRoot);
+        const result = await Promise.race([
           inFlight,
-          new Promise((_, reject) => {
+          new Promise<never>((_, reject) => {
             timer = setTimeout(
               () =>
                 reject(
@@ -334,25 +393,38 @@ export async function autoCloudSync(
             timer.unref?.();
           }),
         ]).finally(() => clearTimeout(timer));
-        writeState(cleoHome, {
-          ...state,
-          lastAttemptAt: now.toISOString(),
-          lastOkAt: new Date().toISOString(),
-          lastError: null,
-        });
-        return 'synced';
+        let outcome: AutoSyncOutcome = 'skipped';
+        for (const { scope, streamId, status, refused } of result.streams) {
+          if (!pending.includes(scope)) continue;
+          if (status === 'failed' || status === 'refused') {
+            // failureText emits CODE: message. Leg refusals carry free text.
+            const prefix = /^(E_[A-Z0-9_]+):\s*/.exec(refused ?? '');
+            const code =
+              prefix?.[1] ?? (status === 'refused' ? 'E_NEXUS_SYNC_REFUSED' : 'E_AUTO_SYNC');
+            await failed(
+              scope,
+              streamId ?? ids[scope],
+              code,
+              refused?.slice(prefix?.[0].length ?? 0) || status,
+            );
+            outcome = 'failed';
+          } else if (status === 'synced') {
+            writeState(statePath(cleoHome, ids[scope], apiUrl), {
+              lastAttemptAt,
+              lastOkAt: new Date().toISOString(),
+              lastError: null,
+            });
+            if (outcome !== 'failed') outcome = 'synced';
+          }
+        }
+        return outcome;
       } catch (err) {
         const code = errorCode(err);
         if (QUIET_SKIP_CODES.has(code)) return 'skipped';
         // T15192: a manual `cloud sync` holds the machine's sync lock.
         if (code === 'E_NEXUS_VAULT_STORE_BUSY') return 'busy';
         const message = err instanceof Error ? err.message : String(err);
-        writeState(cleoHome, {
-          ...state,
-          lastAttemptAt: now.toISOString(),
-          lastError: { at: new Date().toISOString(), code, message },
-        });
-        log.warn({ reason, code, message }, 'automatic cloud sync failed');
+        for (const scope of pending) await failed(scope, ids[scope], code, message);
         return 'failed';
       } finally {
         // A timed-out sync keeps running: hold the lock and admission until it
@@ -366,7 +438,7 @@ export async function autoCloudSync(
       else await held.release().catch(() => undefined);
     }
   } catch (err) {
-    log.warn({ err, reason }, 'automatic cloud sync skipped');
+    log.warn({ reason, code: errorCode(err) }, 'automatic cloud sync skipped');
     return 'failed';
   }
 }

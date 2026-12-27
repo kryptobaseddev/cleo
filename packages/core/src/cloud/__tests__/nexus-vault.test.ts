@@ -33,6 +33,7 @@ import path from 'node:path';
 import type { DatabaseSync as _DatabaseSyncType } from 'node:sqlite';
 import { gunzipSync } from 'node:zlib';
 import {
+  type CloudVaultScope,
   type CloudWarning,
   NEXUS_FEATURE_MANIFEST_SNAPSHOT_AUTHORITATIVE,
   NEXUS_FEATURE_PROJECT_INITIAL_KEY,
@@ -1651,7 +1652,7 @@ function seedProject(m: Machine, tasks: number): void {
 }
 
 /** This project's link to the fake server, attached from `m`'s device. */
-function link(m: Machine): void {
+function link(m: Machine, remoteProjectId = REMOTE_PROJECT, localProjectId = LOCAL_PROJECT): void {
   fs.mkdirSync(path.join(m.root, '.cleo'), { recursive: true });
   fs.writeFileSync(
     path.join(m.root, '.cleo', 'nexus-link.json'),
@@ -1660,11 +1661,11 @@ function link(m: Machine): void {
       links: {
         [API]: {
           apiUrl: API,
-          localProjectId: LOCAL_PROJECT,
-          remoteProjectId: REMOTE_PROJECT,
+          localProjectId,
+          remoteProjectId,
           organizationId: ORG,
           label: 'demo',
-          streamId: STREAM,
+          streamId: `project:${remoteProjectId}`,
           linkedAt: NOW,
           replicaId: m.replicaId,
           nexusDeviceId: m.deviceId,
@@ -5912,19 +5913,23 @@ describe('sync enable push: the genesis checkpoint (T12343 S4-1b)', () => {
    * Device A by default; device B attaches to the project A registered.
    */
   async function journalMachine(
-    device: 'a' | 'b' = 'a',
+    device: 'a' | 'b' | Machine = 'a',
     { bare = false }: { bare?: boolean } = {},
   ): Promise<{ m: Machine; dbPath: string }> {
-    const m =
-      device === 'a'
+    // An existing device gets a second linked project on the same CLEO home.
+    const other = typeof device !== 'string';
+    const projectId = other ? OTHER_PROJECT : LOCAL_PROJECT;
+    const m = other
+      ? { ...device, root: path.join(base, 'other') }
+      : device === 'a'
         ? await machine('a', DEVICE_A, REPLICA_A)
         : await machine('b', DEVICE_B, REPLICA_B);
     const cleo = path.join(m.root, '.cleo');
     fs.mkdirSync(cleo, { recursive: true });
-    fs.writeFileSync(path.join(cleo, 'project-id'), `${LOCAL_PROJECT}\n`);
+    fs.writeFileSync(path.join(cleo, 'project-id'), `${projectId}\n`);
     fs.writeFileSync(
       path.join(cleo, 'project-info.json'),
-      JSON.stringify({ projectId: LOCAL_PROJECT, name: 'demo' }),
+      JSON.stringify({ projectId, name: 'demo' }),
     );
     const dbPath = path.join(cleo, 'cleo.db');
     const replicaId = await on(m, async () => {
@@ -5944,14 +5949,103 @@ describe('sync enable push: the genesis checkpoint (T12343 S4-1b)', () => {
       return ensureProjectReplica(db, { dbPath, mode: 'live' }).replicaId;
     });
     m.replicaId = replicaId;
-    if (device === 'a') fake.addProject(REMOTE_PROJECT, { [replicaId]: DEVICE_A });
+    if (other) fake.addProject(OTHER_PROJECT, { [replicaId]: m.deviceId });
+    else if (device === 'a') fake.addProject(REMOTE_PROJECT, { [replicaId]: DEVICE_A });
     else fake.replicas.get(REMOTE_PROJECT)?.set(replicaId, DEVICE_B);
-    link(m);
+    link(m, other ? OTHER_PROJECT : REMOTE_PROJECT, projectId);
     return { m, dbPath };
   }
 
   const storeOf = async (dbPath: string) =>
     getDualScopeNativeDb(await openDualScopeDbAtPath('project', dbPath));
+
+  async function enableAutoSync(m: Machine) {
+    process.env['CLEO_NEXUS_API_URL'] = API;
+    await on(m, () => enableSyncPush(vopts(m)));
+    await on(m, async () => {
+      const db = getDualScopeNativeDb(
+        await openDualScopeDbAtPath('global', path.join(m.home, 'cleo.db')),
+      );
+      setCaptureEnabled(db, 'global', true, { schemaRoot: SYNC_JOURNAL });
+      setSyncFlag(db, 'sync.seal', true, { schemaRoot: SYNC_JOURNAL });
+      await enableSyncPush(vopts(m, { scope: 'global' }));
+    });
+  }
+
+  async function automatic(m: Machine, now: Date) {
+    const { autoCloudSync } = await import('../auto-sync.js');
+    const streams: string[] = [];
+    const outcome = await on(m, () =>
+      autoCloudSync(m.root, 'command', {
+        env: {},
+        now,
+        admit: async () => ({ release: async () => {} }),
+        sync: async (_root: string, scope?: CloudVaultScope) => {
+          const result = await cloudSync(vopts(m, { scope }));
+          streams.push(...result.streams.map((s) => `${s.scope}:${s.status}`));
+          return result;
+        },
+      }),
+    );
+    return { outcome, streams };
+  }
+
+  it('T15945 records a project replica mismatch even when the global stream succeeds', async () => {
+    const { readAutoSyncState, AUTO_SYNC_INTERVAL_MS } = await import('../auto-sync.js');
+    const { getNexusCloudStatus } = await import('../nexus-cloud-status.js');
+    const { m } = await journalMachine();
+    await enableAutoSync(m);
+    const start = new Date();
+    expect((await automatic(m, start)).outcome).toBe('synced');
+    const good = readAutoSyncState(m.home, STREAM).lastOkAt;
+    expect(good).toBeDefined();
+    fake.replicas.get(REMOTE_PROJECT)?.set(REPLICA_A, DEVICE_A);
+    link({ ...m, replicaId: REPLICA_A });
+    const next = new Date(start.getTime() + AUTO_SYNC_INTERVAL_MS);
+    const result = await automatic(m, next);
+    expect(result.streams).toEqual(['project:failed', 'global:synced']);
+    expect(result.outcome).toBe('failed');
+    expect(readAutoSyncState(m.home, STREAM)).toMatchObject({
+      lastAttemptAt: next.toISOString(),
+      lastOkAt: good,
+      lastError: {
+        streamId: STREAM,
+        code: 'E_NEXUS_SYNC_REFUSED',
+        message: expect.stringContaining(m.replicaId),
+      },
+    });
+    expect(readAutoSyncState(m.home)).toMatchObject({
+      lastAttemptAt: next.toISOString(),
+      lastOkAt: expect.any(String),
+      lastError: null,
+    });
+    const warnings = async (project: Machine) =>
+      on(project, async () =>
+        (await getNexusCloudStatus(vopts(project))).warnings.filter(
+          (w) => w.code === 'W_AUTO_SYNC_FAILED',
+        ),
+      );
+    expect((await warnings(m))[0]?.message).toContain(STREAM);
+    expect((await automatic(m, next)).outcome).toBe('throttled');
+    const { m: other } = await journalMachine(m);
+    expect(await warnings(other)).toEqual([]);
+    await on(other, () => enableSyncPush(vopts(other)));
+    expect(await automatic(other, next)).toEqual({
+      outcome: 'synced',
+      streams: ['project:synced'],
+    });
+    expect((await warnings(m))[0]?.message).toContain(STREAM);
+    await on(m, async () => {
+      const db = await storeOf(path.join(m.root, '.cleo', 'cleo.db'));
+      setSyncFlag(db, 'sync.push', false);
+      setSyncFlag(db, 'sync.pull', false);
+    });
+    expect(await warnings(m)).toEqual([]);
+    expect(await automatic(m, new Date(next.getTime() + AUTO_SYNC_INTERVAL_MS))).toEqual({
+      outcome: 'synced',
+      streams: ['global:synced'],
+    });
+  });
 
   /**
    * Device B with A's journal checkpoint restored, attached under its own bound

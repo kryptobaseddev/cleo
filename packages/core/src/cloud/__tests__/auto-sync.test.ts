@@ -6,10 +6,11 @@
  * @task T13468
  */
 
-import { mkdirSync, mkdtempSync, rmSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
+import type { CloudSyncResult, CloudSyncStreamResult } from '@cleocode/contracts';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
   AUTO_SYNC_INTERVAL_MS,
@@ -24,6 +25,35 @@ import {
 let dir: string;
 let home: string;
 let project: string;
+const api = 'https://api.nexus.test';
+const streamId = 'project:demo';
+
+function synced(): CloudSyncResult {
+  const project: CloudSyncStreamResult = {
+    scope: 'project',
+    streamId,
+    status: 'synced',
+    refused: null,
+    skipped: [],
+    sealed: 0,
+    built: 0,
+    sent: 0,
+    duplicates: 0,
+    received: 0,
+    staged: 0,
+    redelivered: 0,
+    applied: 0,
+    held: 0,
+    conflicts: 0,
+    after: 0,
+    head: 0,
+  };
+  return {
+    apiUrl: api,
+    warnings: [],
+    streams: [project, { ...project, scope: 'global', streamId: 'home:user' }],
+  };
+}
 
 beforeEach(() => {
   dir = mkdtempSync(join(tmpdir(), 'cleo-auto-sync-'));
@@ -31,6 +61,26 @@ beforeEach(() => {
   project = join(dir, 'project');
   mkdirSync(join(project, '.cleo'), { recursive: true });
   mkdirSync(home, { recursive: true });
+  vi.stubEnv('CLEO_DIR', join(project, '.cleo'));
+  vi.stubEnv('CLEO_NEXUS_API_URL', api);
+  writeFileSync(
+    join(project, '.cleo', 'nexus-link.json'),
+    JSON.stringify({
+      version: 1,
+      links: {
+        [api]: {
+          apiUrl: api,
+          localProjectId: 'demo',
+          remoteProjectId: 'demo',
+          organizationId: 'org',
+          label: 'demo',
+          streamId,
+          linkedAt: new Date().toISOString(),
+          replicaId: 'replica',
+        },
+      },
+    }),
+  );
   vi.stubEnv('CLEO_AUTO_SYNC_INTERVAL_MIN', '');
 });
 
@@ -41,7 +91,7 @@ afterEach(() => {
 
 /** Seams: sync on, admitted, a free lock, and a counting sync. */
 function seams(over: Partial<AutoSyncOptions> = {}) {
-  const sync = vi.fn(async () => ({}));
+  const sync = vi.fn(async () => synced());
   const opts: AutoSyncOptions = {
     cleoHome: home,
     syncEnabled: async () => true,
@@ -58,6 +108,38 @@ function seams(over: Partial<AutoSyncOptions> = {}) {
 }
 
 describe('autoCloudSync (T13468)', () => {
+  it('T15945 keeps a refusal visible while a different stream succeeds, then clears it on recovery', async () => {
+    const response = synced();
+    response.streams[1]!.status = 'refused';
+    response.streams[1]!.refused = 'push refused';
+    const now = new Date();
+    const { opts } = seams({ now, sync: async () => response });
+    expect(await autoCloudSync(project, 'tick', opts)).toBe('failed');
+    expect(readAutoSyncState(home).lastError).toMatchObject({
+      streamId: 'home:user',
+      code: 'E_NEXUS_SYNC_REFUSED',
+      message: 'push refused',
+    });
+    expect(readAutoSyncState(home).lastOkAt).toBeUndefined();
+    expect(readAutoSyncState(home, streamId).lastOkAt).toBeDefined();
+    expect(autoSyncWarning(home, [streamId, 'global'])?.message).toContain('home:user');
+    expect(await autoCloudSync(project, 'tick', opts)).toBe('throttled');
+    const later = new Date(now.getTime() + AUTO_SYNC_INTERVAL_MS);
+    expect(await autoCloudSync(project, 'tick', seams({ now: later }).opts)).toBe('synced');
+    expect(autoSyncWarning(home, [streamId, 'global'])).toBeNull();
+  });
+
+  it('T15945 never counts a disabled, unattached or paused stream as successful or failed', async () => {
+    for (const status of ['disabled', 'not-attached', 'paused'] as const) {
+      const response = synced();
+      for (const stream of response.streams) stream.status = status;
+      const { opts } = seams({ sync: async () => response });
+      expect(await autoCloudSync(project, 'tick', opts)).toBe('skipped');
+      expect(readAutoSyncState(home, streamId).lastOkAt).toBeUndefined();
+      expect(autoSyncWarning(home, [streamId, 'global'])).toBeNull();
+    }
+  });
+
   it('no automatic trigger syncs under CI, VITEST or NODE_ENV=test (T13606)', async () => {
     for (const env of [{ CI: 'true' }, { VITEST: 'true' }, { NODE_ENV: 'test' }]) {
       for (const reason of ['session-end', 'tick', 'command'] as const) {
@@ -163,7 +245,9 @@ describe('autoCloudSync (T13468)', () => {
         };
       };
       let finish: () => void = () => {};
-      const sync = vi.fn(() => new Promise<unknown>((resolve) => (finish = () => resolve({}))));
+      const sync = vi.fn(
+        () => new Promise<CloudSyncResult>((resolve) => (finish = () => resolve(synced()))),
+      );
       const start = new Date('2026-10-11T00:00:00Z');
       const { opts } = seams({ lock, sync, now: start });
       const first = autoCloudSync(project, 'session-end', opts);
@@ -184,7 +268,7 @@ describe('autoCloudSync (T13468)', () => {
 
   it('two concurrent session ends sync once under the real lock', async () => {
     const sync = vi.fn(
-      () => new Promise((resolve) => setTimeout(() => resolve({}), 50)) as Promise<unknown>,
+      () => new Promise<CloudSyncResult>((resolve) => setTimeout(() => resolve(synced()), 50)),
     );
     const { lock: _lock, ...base } = seams({ sync }).opts;
     const outcomes = await Promise.all([
@@ -206,7 +290,7 @@ describe('autoCloudSync (T13468)', () => {
       },
       sync: vi.fn(async () => {
         lose?.(new Error('lock compromised'));
-        return {};
+        return synced();
       }),
     });
     expect(await autoCloudSync(project, 'session-end', opts)).toBe('synced');
