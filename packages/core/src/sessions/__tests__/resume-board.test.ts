@@ -1,3 +1,4 @@
+import { writeFileSync as await0 } from 'node:fs';
 /**
  * `cleo resume` cold start (T14919): a fresh session that knows only the
  * project path, on a store holding more open tasks than the briefing cap,
@@ -3975,6 +3976,7 @@ describe('project anchors beyond recent sessions', () => {
                   const json = JSON.stringify(value);
                   const has = (text: string) => json.includes(JSON.stringify(text));
                   const label = JSON.stringify(wait);
+                  if (Buffer.byteLength(json) > 8192) (await0('/private/tmp/claude-501/s/898914683910/scratchpad/over.json', json));
                   expect(Buffer.byteLength(json), label).toBeLessThanOrEqual(8192);
                   if (rootBytes) expect(has(stop), label).toBe(true);
                   if (sessionBytes && minimum >= 0) expect(has(newest), label).toBe(true);
