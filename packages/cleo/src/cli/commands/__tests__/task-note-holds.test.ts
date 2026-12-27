@@ -40,6 +40,7 @@ const WORKERS = ['ses_20261226000001_worka0', 'ses_20261226000002_workb0'] as co
 const STOP = 'STOP: no transfer until the owner has checked the export';
 const HOLD = 'HOLD: do not merge before the schema review';
 const ACTION = 'Write the release notes';
+const projectId = 'task-note-holds';
 const HEAD = 'a3'.repeat(20);
 let env: TestDbEnv;
 
@@ -78,6 +79,24 @@ const actAs = (session: string, harness: string) => {
 const asLead = () => actAs(LEAD, 'harness-lead');
 const asWorker = (index: 0 | 1) => actAs(WORKERS[index], `harness-worker-${index}`);
 
+/** Declare the roots. Only the continuation takes a checkpoint. */
+const declareContinuation = (id: string) =>
+  writeFileSync(
+    join(env.cleoDir, 'project.json'),
+    formatProjectManifest({
+      schemaVersion: 1,
+      id: projectId,
+      name: 'Holds fixture',
+      resumeAnchors: {
+        schemaVersion: 1,
+        projectId,
+        rootTaskIds: ['T001', 'T002', 'T005'],
+        continuation: { kind: 'task', id },
+        source: { kind: 'task', id: 'T002' },
+      },
+    }),
+  );
+
 beforeEach(async () => {
   vi.clearAllMocks();
   env = await createTestDb();
@@ -96,22 +115,7 @@ beforeEach(async () => {
   vi.spyOn(process, 'exit').mockImplementation((code) => {
     throw new Error(`process.exit(${code})`);
   });
-  const projectId = 'task-note-holds';
-  writeFileSync(
-    join(env.cleoDir, 'project.json'),
-    formatProjectManifest({
-      schemaVersion: 1,
-      id: projectId,
-      name: 'Holds fixture',
-      resumeAnchors: {
-        schemaVersion: 1,
-        projectId,
-        rootTaskIds: ['T001', 'T002', 'T005'],
-        continuation: { kind: 'task', id: 'T001' },
-        source: { kind: 'task', id: 'T002' },
-      },
-    }),
-  );
+  declareContinuation('T001');
   writeFileSync(join(env.cleoDir, 'project-info.json'), JSON.stringify({ projectId }));
   // AgentMBX names the lead's harness session.
   const state = {
@@ -202,6 +206,7 @@ describe('with a saved checkpoint', () => {
   it('one on another root retires nothing on the lead task', async () => {
     await save('T001');
     await note('T001', STOP);
+    declareContinuation('T005');
     expect(await save('T005')).not.toHaveProperty('retiredHolds');
     await expectShown(STOP);
   });
@@ -216,6 +221,29 @@ describe('with a saved checkpoint', () => {
     asLead();
     await expectShown(STOP);
   }, 120_000);
+
+  it('thousands of later notes leave a STOP on every surface', async () => {
+    const stamp = '2026-12-26 10:00:00 UTC: ';
+    const later = Array.from(
+      { length: 5000 },
+      (_, i) => `${stamp}Progress ${i} ${'x'.repeat(200)}`,
+    );
+    await seedTasks(env.accessor, [
+      { id: 'T002', title: 'Queue root', notes: later },
+      { id: 'T005', title: 'Third root', notes: [stamp + STOP, ...later] },
+    ]);
+    await save('T001');
+    for (const name of names) {
+      const start = performance.now();
+      const view = JSON.stringify(await surfaces[name]());
+      // Shown by the reporter to compare builds. A wall-clock limit here would only flake.
+      console.info(`10001 notes: ${name} ${Math.round(performance.now() - start)} ms`);
+      expect(Buffer.byteLength(view), name).toBeLessThanOrEqual(
+        name === 'briefing' ? 65_536 : 8192,
+      );
+    }
+    await expectShown(STOP);
+  }, 60_000);
 
   it("a STOP on the PR's own child task refuses the action", async () => {
     await linkTaskPr(
@@ -251,7 +279,10 @@ describe('with a saved checkpoint', () => {
       handoffState: 'partial',
       unreadableNotes: ['T005'],
     });
-    expect(await surfaces.briefing()).toMatchObject({ unreadableNotes: ['T005'] });
+    expect(await surfaces.briefing()).toMatchObject({
+      unreadableNotes: ['T005'],
+      continuation: { latestNote: { handoffState: 'partial' } },
+    });
     expect(await surfaces.resume()).toMatchObject({
       status: 'partial',
       statusReason: expect.stringContaining('T005'),

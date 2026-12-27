@@ -2449,12 +2449,11 @@ async function projectLeadSnapshot(
     ),
     // The saved action still shows when its evidence changed. Verify it before acting.
     // `partial`: a STOP or HOLD is out of sight, so the action cannot be current.
-    handoffState: (holds ? 'held' : unseen ? 'partial' : undefined) as
-      | 'current'
-      | 'drifted'
-      | 'held'
-      | 'partial'
-      | undefined,
+    handoffState: (holds
+      ? 'held'
+      : unseen || taskHolds?.unreadable.length
+        ? 'partial'
+        : undefined) as 'current' | 'drifted' | 'held' | 'partial' | undefined,
     projectId,
     anchors: a.status,
     ...(input.questions?.length !== 0 && {
