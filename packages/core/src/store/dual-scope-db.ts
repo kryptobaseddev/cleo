@@ -50,7 +50,7 @@
  * @see packages/core/migrations/drizzle-cleo-global — global migrations
  */
 
-import { existsSync, mkdirSync } from 'node:fs';
+import { existsSync, mkdirSync, statSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import { basename, dirname, join, resolve } from 'node:path';
 import type { DatabaseSync } from 'node:sqlite';
@@ -91,6 +91,7 @@ import {
   awaitStoreWritable,
   isStoreCorruption,
   openUnlessRestoring,
+  readStoreDamageNotice,
   storeCorruptError,
 } from './restore-marker.js';
 import {
@@ -261,6 +262,47 @@ export interface OpenDualScopeAtPathOptions {
 /** How a chokepoint open treats sync: see {@link OpenDualScopeAtPathOptions.syncMode}. */
 export type StoreSyncMode = 'live' | 'off';
 
+/**
+ * Refuse a command while the global store is stopped as damaged (T15933). Many commands
+ * tolerate a failed global read, so without this they would report success on part of the data.
+ */
+export function assertGlobalStoreNotStopped(): void {
+  const path = resolveDualScopeDbPath('global');
+  const notice = readStoreDamageNotice(path);
+  // @sync-invariant none:local-only a damaged local store refuses commands until it is repaired
+  if (notice?.state === 'stopped') throw storeCorruptError(path, new Error(notice.message));
+}
+
+/** Stores whose possible-loss notice this process already reported. */
+const _lossReported = new Set<string>();
+
+/**
+ * Before SQLite touches a store file: refuse one already found damaged, without examining it
+ * again; report a repair that may have lost rows; and refuse a store emptied to zero bytes,
+ * which SQLite would open as a new one (T15933).
+ */
+async function assertStoreUsable(path: string): Promise<void> {
+  const notice = readStoreDamageNotice(path);
+  // @sync-invariant none:local-only corrupt local store opening or recovery was refused
+  if (notice?.state === 'stopped') throw storeCorruptError(path, new Error(notice.message));
+  if (notice && !_lossReported.has(path)) {
+    _lossReported.add(path);
+    const { pushWarning } = await import('../output.js');
+    pushWarning({
+      // @sync-invariant none:local-only reports an earlier local repair; no replicated write rejection
+      code: 'W_DB_POSSIBLE_LOSS',
+      severity: 'warn',
+      message: `Recovered with possible loss on ${notice.at}. ${notice.message} Once checked: cleo doctor repair-store --acknowledge-loss`,
+      context: { target: path, quarantineDir: notice.quarantineDir },
+    });
+  }
+  if (statSync(path, { throwIfNoEntry: false })?.size !== 0) return;
+  const { STORE_EMPTIED_DETAIL, storeEmptied } = await import('./open-cleo-db.js');
+  // The text makes this a corruption error, so the ordinary recovery path takes it.
+  // @sync-invariant none:local-only an emptied local store goes to recovery; nothing is written
+  if (storeEmptied(path)) throw new Error(`file is not a database: ${STORE_EMPTIED_DETAIL}`);
+}
+
 /** Retry a corrupt canonical store only after the lossless repair proves exclusive access. */
 async function recoverCorruptOpen(
   scope: DualScope,
@@ -269,6 +311,8 @@ async function recoverCorruptOpen(
   options: OpenDualScopeAtPathOptions | undefined,
   cause: Error,
 ): Promise<DualScopeDbHandle> {
+  // @sync-invariant none:local-only corrupt local store opening or recovery was refused
+  if (cause instanceof CleoError && cause.codeName === 'E_DB_CORRUPT') throw cause;
   const root = cwd ?? dirname(dirname(path));
   const canonical =
     scope === 'project'
@@ -278,7 +322,7 @@ async function recoverCorruptOpen(
     // @sync-invariant none:local-only corrupt local store opening or recovery was refused
     throw storeCorruptError(path, cause);
   try {
-    const { repairStore } = await import('./repair-store.js');
+    const { describeStoreRepair, repairStore } = await import('./repair-store.js');
     const receipt = await repairStore({
       scope,
       projectRoot: root,
@@ -293,7 +337,10 @@ async function recoverCorruptOpen(
       // @sync-invariant none:local-only reports the local recovery receipt; no replicated write rejection
       code: 'W_DB_REPAIRED',
       severity: 'warn',
-      message: `Repaired ${path}; receipt: ${receipt.quarantineDir ?? 'concurrent repair'}`,
+      message:
+        receipt.status === 'repaired'
+          ? describeStoreRepair(receipt)
+          : `${path} is sound again; another process repaired it`,
       context: { receipt },
     });
     const retry = { ...options, repairOnCorruption: false };
@@ -1308,6 +1355,7 @@ async function openDedicatedDualScopeDb(
 
   execution?.assertActive();
   // T13258: constructNativeDb never opens a store file a restore is replacing.
+  await assertStoreUsable(dbPath);
   const nativeDb = constructNativeDb(dbPath);
 
   // Every operation after construction is wrapped so any exception —
@@ -1615,6 +1663,7 @@ export async function openDualScopeDbAtPath(
       // the open falls back to a plain handle (T15378, constructNativeDb).
       execution?.assertActive();
       // T13258: constructNativeDb never opens a store file a restore is replacing.
+      await assertStoreUsable(normalizedPath);
       const nativeDb = constructNativeDb(normalizedPath);
       openingNative = nativeDb;
 

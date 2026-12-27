@@ -80,6 +80,27 @@ function liveElsewhere(globalDbPath: string, projectId: string, root: string): s
   }
 }
 
+/** Whether the global registry already lists `root` as a project here. Read-only; no proof is `false`. */
+export function isRegisteredProjectPath(globalDbPath: string, root: string): boolean {
+  if (!existsSync(globalDbPath)) return false;
+  const { DatabaseSync: Ctor } = _require('node:sqlite') as {
+    DatabaseSync: new (path: string, opts: { readOnly: boolean }) => DatabaseSync;
+  };
+  let db: DatabaseSync | null = null;
+  try {
+    db = new Ctor(globalDbPath, { readOnly: true }); // db-open-allowed: read-only registry probe before an emptied project store is opened
+    return (
+      db
+        .prepare('SELECT 1 FROM nexus_project_registry WHERE project_path IN (?, ?)')
+        .get(root, real(root)) !== undefined
+    );
+  } catch {
+    return false;
+  } finally {
+    db?.close();
+  }
+}
+
 /** A root a project was relocated away from, and the proof. */
 export interface RelocatedRoot {
   /** The relocated project. */

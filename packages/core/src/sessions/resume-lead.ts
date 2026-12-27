@@ -265,14 +265,19 @@ async function linkedSource(
   const revisionSha = link.headSha;
   return {
     identity: { sourceTaskIds, prNumber: pr, revisionSha, receiptId: link.id },
-    digest: (action: ResumeLeadHandoff, headsUnverified?: true) =>
+    digest: (
+      action: ResumeLeadHandoff,
+      headsUnverified?: true,
+      receiptId = link.id,
+      ciState: string = link.ciState,
+    ) =>
       checkpointDigest(action, [
         manifest,
         sourceTaskIds,
         notes.get(link.taskId),
-        link.id,
+        receiptId,
         revisionSha,
-        link.ciState,
+        ciState,
         // Preserve existing checkpoint digests byte-for-byte when absent.
         ...(action.nextQueue ? ['nextQueue', JSON.stringify(action.nextQueue)] : []),
         ...(action.savedPrQueue ? [JSON.stringify(action.savedPrQueue)] : []),
@@ -369,6 +374,7 @@ export function ambiguousDirection(
   note: string,
   read?: string,
   readOnly = false,
+  lead?: { agent: string; host: string },
 ): AmbiguousDirection | undefined {
   if ('kind' in saved || !checkpointAction(saved).conflict) return;
   const text = saved.savedNextAction;
@@ -401,6 +407,10 @@ export function ambiguousDirection(
     ...(!readOnly && {
       confirmCommand: `cleo update ${task} --checkpoint-pr ${saved.prNumber} --confirm-direction ${hash('sha256', note, 'hex')}`,
     }),
+    ...(readOnly &&
+      lead && {
+        settledBy: `Only the current lead, ${lead.agent}@${lead.host}, can settle this. That lead runs cleo session board --lead, which gives it the exact confirmation command.`,
+      }),
   };
 }
 
@@ -629,6 +639,8 @@ type CheckedHandoff = EngineResult<ResumeLeadCheckpoint> & {
   headsUnverified?: true;
   unboundQueue?: string;
   drifted?: ResumeLeadCheckpoint;
+  /** Which saved source differs now. */
+  cause?: string;
   ambiguousDirection?: AmbiguousDirection;
   status?: 'unconfirmed';
   historicalBlockers?: readonly string[];
@@ -745,6 +757,46 @@ export async function readLeadHandoff(
   return checked;
 }
 
+/** The heads a separate declared queue note saved, when the checkpoint carries none (T15916). @internal */
+export function declaredQueueHeads(note?: string): (readonly [number: number, head: string])[] {
+  const queue = queueNote.safeParse(noteValue(note));
+  return queue.success ? queue.data.openPRs.map(({ number, head }) => [number, head]) : [];
+}
+
+/** Name the local source that no longer matches a saved PR checkpoint, so drift never reads as a moved head (T15916). */
+async function sourceChange(
+  projectRoot: string,
+  saved: ResumeLeadHandoff,
+  { queueDigest, headsUnverified, rootNotes }: z.infer<typeof continuationNote>,
+  source: Awaited<ReturnType<typeof linkedSource>>,
+): Promise<string> {
+  const pr = `PR #${saved.prNumber}`;
+  const [lead, root] = saved.sourceTaskIds;
+  if (!source) return `The link or saved queue for ${pr} on ${root} no longer resolves.`;
+  const { sourceTaskIds, revisionSha, receiptId } = source.identity;
+  if (sourceTaskIds[1] !== root) return `${pr} is now linked on ${sourceTaskIds[1]}, not ${root}.`;
+  if (revisionSha !== saved.revisionSha)
+    return `The link for ${pr} on ${root} now records head ${revisionSha}, saved ${saved.revisionSha}.`;
+  // Restoring one saved value must reproduce the digest exactly, so the cause is proven.
+  const ci = ['success', 'failure', 'pending', 'none'].find(
+    (state) => source.digest(saved, headsUnverified, saved.receiptId, state) === queueDigest,
+  );
+  if (ci && (ci !== source.ciState || receiptId !== saved.receiptId))
+    return ci === source.ciState
+      ? `Only the link receipt for ${pr} was refreshed; its head is unchanged.`
+      : `CI for ${pr} went from ${ci} to ${source.ciState}; its head is unchanged.`;
+  const unchanged = `the linked head of ${pr} is unchanged${receiptId === saved.receiptId ? '' : ', though its receipt was refreshed'}.`;
+  const seen = rootNotes?.[root];
+  const { getTaskAccessor } = await import('../store/data-accessor.js');
+  const task = await (await getTaskAccessor(projectRoot)).loadSingleTask(root);
+  const added = (task?.notes?.length ?? 0) - (seen ?? Number.NaN);
+  // The digest covers all three sources at once, so claim only what the note count proves.
+  if (added > 0) return `${root} (the PR queue) has ${added} newer note(s); ${unchanged}`;
+  return added === 0
+    ? `The saved action or its blockers on ${lead}, or the latest note on ${root}, were edited in place, or the project anchors changed; ${unchanged}`
+    : `The saved action on ${lead}, the latest note on ${root} (the PR queue) or the project anchors changed; ${unchanged}`;
+}
+
 /** Join only the visible task notes and, for linked checkpoints, their exact current PR receipt. */
 async function readCheckpointSource(
   continuation: string,
@@ -806,11 +858,13 @@ async function readCheckpointSource(
         unboundQueue: source.declaredQueue ? undefined : queue,
       };
     }
+    const cause = await sourceChange(projectRoot, saved, parsed.data, source);
     return {
       // @sync-invariant none:local-only A changed receipt is not an instruction to mutate the project.
       ...engineError<ResumeLeadCheckpoint>('E_VALIDATION', 'Checkpoint source changed.', {
-        fix: 'Recheck the queue and PR link before saving a new action.',
+        fix: `${cause} Recheck the queue and PR link before saving a new action.`,
       }),
+      cause,
       drifted: lead === continuation ? saved : undefined,
     };
   }
@@ -826,14 +880,27 @@ async function readCheckpointSource(
     matches.length !== 1 ||
     matches[0]?.receiptId !== saved.receiptId ||
     matches[0].head !== saved.revisionSha
-  )
+  ) {
+    const [row] = matches;
+    const listed = `The queue on ${queue} lists PR #${saved.prNumber}`;
+    const cause = !other.success
+      ? `The latest note on ${queue} is not a PR queue.`
+      : matches.length !== 1
+        ? `${listed} ${matches.length} times.`
+        : row?.head !== saved.revisionSha
+          ? `${listed} at ${row?.head}, saved ${saved.revisionSha}.`
+          : row.receiptId !== saved.receiptId
+            ? `${listed} with another receipt; its head is unchanged.`
+            : undefined;
     return {
       // @sync-invariant none:local-only Conflicting evidence disables the passive view only.
       ...engineError<ResumeLeadCheckpoint>('E_VALIDATION', 'Handoff mismatch.', {
-        fix: 'Reconcile sources, PR head and receipt.',
+        fix: `${cause ? `${cause} ` : ''}Reconcile sources, PR head and receipt.`,
       }),
+      cause,
       drifted: lead === continuation && queue !== lead ? saved : undefined,
     };
+  }
   // A legacy receipt proves the selected PR fields only. Without a digest,
   // even a matching queue can carry new instructions outside those fields.
   return { ...engineSuccess(saved), unboundQueue: queue };
@@ -1087,6 +1154,8 @@ async function checkpointPreview(
   const preview = {
     text: `${held ? 'Drifted, do not follow:' : checked.success ? 'Unverified' : 'Drifted, verify before acting:'} ${target}, ${count} blocker${count === 1 ? '' : 's'}.`,
     handoffState,
+    // Its own field: the cause must never take a blocker's room in the text.
+    ...(checked.cause && { driftCause: checked.cause }),
     lead: {
       cli: 'cleo session board --lead',
       mcp: 'cleo_session_board',

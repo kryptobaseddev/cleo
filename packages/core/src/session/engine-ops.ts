@@ -920,8 +920,14 @@ export async function sessionStart(
           scope: scopeInput,
           activeSessionId: sessionId,
         });
-      } catch {
-        // Best-effort — briefing failure should not fail session start
+      } catch (error) {
+        // The session has started, so the missing briefing is named, not thrown.
+        pushWarning({
+          // @sync-invariant none:local-only advisory; the session row is already written
+          code: 'W_BRIEFING_UNAVAILABLE',
+          severity: 'warn',
+          message: `The session started without its briefing: ${error instanceof Error ? error.message : String(error)}. Run cleo briefing.`,
+        });
       }
     }
     const instructionDelivery = await deliveryPromise;

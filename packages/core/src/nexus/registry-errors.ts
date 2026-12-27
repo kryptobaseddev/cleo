@@ -36,7 +36,9 @@ export class NexusRegistryReadError extends CleoError {
       ExitCode.NEXUS_REGISTRY_CORRUPT,
       `Cannot read the project registry (${operation}): ${reason}`,
       {
-        fix: 'Run `cleo doctor` to check the global store; `cleo backup list` shows snapshots to restore.',
+        fix:
+          (cause instanceof CleoError ? cause.fix : undefined) ??
+          'Run `cleo doctor` to check the global store; `cleo backup list` shows snapshots to restore.',
         details: {
           field: 'registry',
           expected: 'a readable global cleo.db',
@@ -52,14 +54,18 @@ export class NexusRegistryReadError extends CleoError {
 
 /**
  * Wrap a registry read failure in {@link NexusRegistryReadError}, passing
- * errors that are already typed through unchanged.
+ * errors that are already typed through unchanged. A damaged store
+ * (`E_DB_CORRUPT`) is wrapped too and keeps its repair command, because the
+ * engine wrappers collapse a code they do not know to `E_INTERNAL` (T15933).
  *
  * @param operation - What was being read.
  * @param error - The caught value.
  * @returns A typed error to throw.
  */
 export function toRegistryReadError(operation: string, error: unknown): CleoError {
-  return error instanceof CleoError ? error : new NexusRegistryReadError(operation, error);
+  return error instanceof CleoError && error.codeName !== 'E_DB_CORRUPT'
+    ? error
+    : new NexusRegistryReadError(operation, error);
 }
 
 /**
