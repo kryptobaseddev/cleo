@@ -622,19 +622,24 @@ export async function getSystemHealth(
         : readMaintainHealth(null, cleoDir, {}, `no readable project store at ${dbPath}`);
       // The scheduler unit is the steward unit's own report (T14750): quiet
       // when installed or for a dev checkout.
-      const { stewardUnitBriefingLine } = await import('../memory/steward-unit.js');
+      const { readStewardRun, stewardUnitBriefingLine } = await import('../memory/steward-unit.js');
       const unit = stewardUnitBriefingLine();
+      const unread = readStewardRun()?.failed ?? 0;
       checks.push({
         name: 'brain_maintenance',
         status:
-          maintenance.state === 'no-store'
-            ? 'info'
-            : maintenance.state !== 'healthy' || unit !== null
-              ? 'warn'
-              : 'pass',
+          maintenance.state === 'failing' ||
+          (maintenance.state !== 'no-store' && (unit !== null || unread > 0))
+            ? 'warn'
+            : maintenance.state === 'healthy'
+              ? 'pass'
+              : 'info',
         message: [
           maintainHealthLine(maintenance) ?? `BRAIN maintenance ran ${maintenance.lastSuccessAt}`,
           ...(unit === null ? [] : [unit]),
+          ...(unread === 0
+            ? []
+            : [`The last scheduled pass could not read ${unread} project(s); see: cleo maintain`]),
         ].join('. '),
         details: { ...maintenance, unit },
       });

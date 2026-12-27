@@ -318,6 +318,37 @@ describe('runSleepConsolidation', () => {
     await expect(runSleepConsolidation('/tmp/project')).resolves.not.toThrow();
   });
 
+  it('calls no model when the caller forbids it, and keeps every candidate (T15926)', async () => {
+    setApiKey(FAKE_API_KEY);
+    const stale = (id: string) => ({
+      id,
+      title: 'Same title',
+      narrative: 'Same text',
+      quality_score: 0.1,
+      citation_count: 0,
+      memory_tier: 'short',
+      created_at: '2026-01-01 00:00:00',
+      embedding: makeEmbedding(1.0),
+    });
+    const db = () => buildMockNativeDb({ obsRows: [stale('O-001'), stale('O-002')] });
+
+    // The same rows do reach the model when it is allowed.
+    mockGetBrainNativeDb.mockReturnValue(db());
+    mockExecuteForRole.mockResolvedValue(null);
+    await runSleepConsolidation('/tmp/project');
+    expect(mockExecuteForRole).toHaveBeenCalled();
+
+    mockExecuteForRole.mockClear();
+    mockGetBrainNativeDb.mockReturnValue(db());
+    const result = await runSleepConsolidation('/tmp/project', undefined, false);
+    expect(mockExecuteForRole).not.toHaveBeenCalled();
+    expect(result).toMatchObject({
+      ran: true,
+      mergeDuplicates: { merged: 0 },
+      pruneStale: { pruned: 0 },
+    });
+  });
+
   it('defaults to enabled=true when config load fails', async () => {
     mockLoadConfig.mockRejectedValue(new Error('Config unavailable'));
     mockGetBrainNativeDb.mockReturnValue(buildMockNativeDb({}));
