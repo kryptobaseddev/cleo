@@ -26,6 +26,7 @@
  */
 
 import type {
+  ClaimHolderLiveness,
   ImplicitSessionStart,
   OrphanCloseReason,
   ResumeCrashedSessions,
@@ -36,6 +37,7 @@ import type {
   ResumeUnknownHolders,
   Session,
   SessionContinuation,
+  TaskClaim,
 } from '@cleocode/contracts';
 import type { SQL } from 'drizzle-orm';
 import {
@@ -65,6 +67,7 @@ import {
   unbindSessionTerminals,
   updateSession,
 } from '../store/session-store.js';
+import { isClosedClaimHolder, taskClaimLeaseMs } from '../store/task-claim.js';
 import { generateSessionId } from './session-id.js';
 import {
   bindingProcess,
@@ -553,6 +556,80 @@ async function stillDeadWorker(
         ),
       ),
   );
+}
+
+/**
+ * Judge the holder of a running claim lease for `--take-over` (T15922), by the
+ * same proof that lets a dead session be closed. Read-only: called inside the
+ * claim's write transaction, so a holder that comes back is seen or waits.
+ *
+ * @param projectRoot - Project root.
+ * @param claim - The running lease.
+ * @returns `gone` with the proof, or why the holder is not proven gone.
+ * @task T15922
+ */
+export async function judgeClaimHolder(
+  projectRoot: string,
+  claim: TaskClaim,
+): Promise<ClaimHolderLiveness> {
+  const { sessionId } = claim;
+  const session = await getSession(sessionId, projectRoot);
+  if (!session) return { state: 'unknown', why: 'its session record is missing' };
+  const lastSeen = new Date(sessionLastSeenMs(session)).toISOString();
+  if (isClosedClaimHolder(session.status)) {
+    return {
+      state: 'gone',
+      reason: 'session-ended',
+      sessionStatus: session.status,
+      lastSeen,
+      processes: [],
+    };
+  }
+  if (session.status !== 'active') {
+    return { state: 'unknown', why: `its session is ${session.status}` };
+  }
+  const now = Date.now();
+  const found = await findOrphanedSessions(
+    projectRoot,
+    { onlySessionId: sessionId, explicit: true, now },
+    null,
+  );
+  // A queued `cleo run` renews the lease every CLAIM_KEEPALIVE_MS without a session beat, so a
+  // renewal counts until the next one is a minute late. A run that executes renews nothing.
+  // A lease granted for longer than usual does not show when it was renewed.
+  const { CLAIM_KEEPALIVE_MS } = await import('../resources/claim-keepalive.js');
+  const renewedAt = Date.parse(claim.leaseExpiresAt) - taskClaimLeaseMs();
+  const until = Math.max(
+    found.waiting[0]?.until ?? 0,
+    renewedAt <= now ? renewedAt + CLAIM_KEEPALIVE_MS + 60_000 : 0,
+  );
+  const gone = found.candidates[0];
+  if (found.waiting.length > 0 || (gone && until > now)) {
+    return { state: 'waiting', until: new Date(until).toISOString() };
+  }
+  if (gone) {
+    return {
+      state: 'gone',
+      reason: 'process-gone',
+      sessionStatus: session.status,
+      lastSeen,
+      processes: gone.keys.flatMap(({ key }) => {
+        const proc = bindingProcess(key);
+        return proc ? [{ pid: proc.pid, startedAt: proc.startedAt }] : [];
+      }),
+      ...(gone.workerLease && { agentLease: gone.workerLease }),
+    };
+  }
+  if (found.reserved.length > 0) {
+    return {
+      state: 'unknown',
+      why: 'a worker record, an agent lease or an Orca dispatch still reserves its session',
+    };
+  }
+  if (found.kept.length > 0) {
+    return { state: 'unknown', why: 'it recorded no process that can be checked on this machine' };
+  }
+  return { state: 'live' };
 }
 
 /** Whether the store shows no change to a session or its leases since it was judged: its row now, or null. */
@@ -1192,7 +1269,6 @@ export async function readHeldWork(
       for (const id of sessionsWithRunningWorker(records, probes.isAlive ?? isPidAlive))
         unproven.delete(id);
     }
-    const { isClosedClaimHolder } = await import('../store/task-claim.js');
     const at = new Date(now).toISOString();
     const holders = [...byHolder]
       .filter(([id, [row]]) => id !== own && (row?.status !== 'active' || unproven.has(id)))
