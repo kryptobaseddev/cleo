@@ -3341,7 +3341,7 @@ const openFixes = [
   [/^slots:/, 'T15947, PR #3671'],
   [/^taken-/, 'T15876, PR #3628'],
   // Nothing says that a checkpoint without a PR queue has unverified heads.
-  [/^upgraded:(free|one)DigestNotCurrent/, 'no task yet, readCheckpointSource in resume-lead.ts'],
+  [/^upgraded:(free|one)DigestNotCurrent/, 'T15980'],
   // A `ps` slower than a second hides the second copy.
   [/^contention:(l|slowL)oserRefused$/, 'T15970, PR #3685'],
   [/^race:partialNoteStop$/, 'T15688, PR #3670'],
