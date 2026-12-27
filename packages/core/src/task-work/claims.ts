@@ -13,9 +13,6 @@
  */
 
 import { execFileSync } from 'node:child_process';
-import { existsSync } from 'node:fs';
-import { homedir } from 'node:os';
-import { join } from 'node:path';
 import type { Session, TaskAuditLogRow, TaskClaim, TaskClaimMode } from '@cleocode/contracts';
 import { boundedExecOptions, readPortableProjectId } from '@cleocode/paths';
 import { and, eq, gt, inArray, isNull, lte, or } from 'drizzle-orm';
@@ -271,12 +268,13 @@ export async function recordSessionActivity(
  * empty-intent checkpoint, or takes the seat of a holder that ended or died.
  * Activity and claims are best-effort, cheap in the common case (an indexed
  * read, no write lock), and skip rather than wait on a contended lock; a failure
- * of one never stops the other. Checkpoint code loads only for that lead session.
+ * of one never stops the other. A provider or existing checkpoint triggers the lead check.
  *
  * @param projectRoot - Project root.
  * @param sessionId - The session that just did work.
  * @param nowMs - Clock override for tests.
  * @param source - Only a mutation that landed an activity beat may update worker rows.
+ * @param output - Closed when the caller stops collecting warnings.
  * @returns What the beat did.
  * @example
  * ```ts
@@ -289,6 +287,7 @@ export async function heartbeatProjectSession(
   sessionId: string,
   nowMs: number = Date.now(),
   source: 'mutation' | 'read' = 'mutation',
+  output?: AbortSignal,
 ): Promise<SessionHeartbeatResult> {
   const activityTouched = await recordSessionActivity(projectRoot, sessionId, nowMs, source).catch(
     () => false,
@@ -336,73 +335,83 @@ export async function heartbeatProjectSession(
   } catch {
     // Best-effort: without a recorded process the worker ends with its session.
   }
-  try {
-    const checkpoint = await accessor.getMetaValue<LeadCrashCheckpoint>('lead_checkpoint');
-    // The role only decides whether to ask: check the live AgentMBX seat lightly
-    // first so non-lead sessions never load lead-checkpoint or resume-lead (T15739).
-    const holdsActiveSeat = checkpoint?.sessionId === sessionId && checkpoint.phase !== 'ended';
-    if (
-      holdsActiveSeat ||
-      (process.env['CLEO_AGENT_ROLE'] === 'lead' && holdsLiveLeadSeat(projectRoot))
-    ) {
-      const { refreshLeadCrashCheckpoint } = await import('../sessions/lead-checkpoint.js');
-      await refreshLeadCrashCheckpoint(projectRoot, sessionId, { nowMs });
-    }
-  } catch {
-    // The next mutation retries; transactional intent remains durable.
-  }
+  await heartbeatLeadCheckpoint(projectRoot, sessionId, nowMs, output);
   return { activityTouched, leasesRenewed };
 }
 
+/** How often a named session in a shell without a provider id asks who leads. */
+const SHELL_CHECK_MS = 10 * 60_000;
+
 /**
- * Lightweight pre-check before importing `lead-checkpoint.js` when
- * `CLEO_AGENT_ROLE=lead` is set without an active checkpoint seat (T15739).
- *
- * Mirrors `observeLeadSeat` in `resume-lead.ts` without pulling `zod`,
- * `resume-lead`, or `lead-checkpoint` into plain mutations from non-lead
- * terminals or epic leads.
+ * Whether to ask AgentMBX about a shell without a provider id (T15942). A declared lead is told
+ * without a check that its state is not saved. An unnamed shell never leads, and a named one
+ * asks rarely, so plain updates stay light (T15739).
  */
-function holdsLiveLeadSeat(projectRoot: string): boolean {
-  if (process.env['CLEO_AGENTMBX_DISABLE'] === '1') return false;
-  const own = TERMINAL_KEY_SOURCES.flatMap(({ kind, envVar }) =>
-    kind === 'provider' && process.env[envVar] ? [process.env[envVar]] : [],
-  );
-  if (own.length === 0) return false;
-  const project = readPortableProjectId(projectRoot);
-  if (project.status !== 'valid') return false;
-  const override = process.env['CLEO_AGENTMBX_BIN']?.trim();
-  const launcher = join(homedir(), '.local', 'share', 'agentmbx', 'bin', 'agentmbx');
-  const bin =
-    override && override.length > 0 ? override : existsSync(launcher) ? launcher : 'agentmbx';
-  try {
-    const stdout = execFileSync(bin, ['lead', 'state', '--project', projectRoot, '--json'], {
-      ...boundedExecOptions({ timeout: 1500 }),
-      encoding: 'utf8',
-    });
-    const parsed = JSON.parse(stdout) as {
-      key?: unknown;
-      state?: unknown;
-      head?: { agent?: unknown } | null;
-      liveness?: {
-        authoritative?: unknown;
-        scope?: unknown;
-        session?: { session_id?: unknown } | null;
-      } | null;
-    };
-    if (
-      parsed.state !== 'live' ||
-      parsed.key !== project.projectId ||
-      parsed.liveness?.authoritative !== true ||
-      parsed.liveness?.scope !== 'native'
-    ) {
-      return false;
-    }
-    const agent = process.env['CLEO_AGENT_ID'];
-    if (agent && agent !== parsed.head?.agent) return false;
-    const seatSessionId = parsed.liveness?.session?.session_id;
-    return typeof seatSessionId === 'string' && own.every((id) => id === seatSessionId);
-  } catch {
+async function checksShell(
+  projectRoot: string,
+  sessionId: string,
+  nowMs: number,
+  output?: AbortSignal,
+): Promise<boolean> {
+  const { NO_CONVERSATION, showNotice } = await import('../sessions/lead-notice.js');
+  const caller = `${sessionId}:`;
+  if (process.env.CLEO_AGENT_ROLE === 'lead') {
+    await showNotice(projectRoot, caller, nowMs, output);
+    await showNotice(projectRoot, caller, nowMs, output, NO_CONVERSATION);
     return false;
+  }
+  const session = await getSession(sessionId, projectRoot);
+  if (!session?.agentHandle && !session?.agentIdentifier) return false;
+  const key = 'lead_shell_check';
+  const previous = await (await getTaskAccessor(projectRoot)).getMetaValue<Record<string, number>>(
+    key,
+  );
+  const recent = Object.entries(previous ?? {}).filter(([, at]) => nowMs - at < SHELL_CHECK_MS);
+  if (recent.some(([id]) => id === sessionId)) {
+    // The answer may have come after the last response.
+    await showNotice(projectRoot, caller, nowMs, output);
+    return false;
+  }
+  const { tryCompareAndSetMetaValue } = await import('../store/sqlite-data-accessor.js');
+  const next = { ...Object.fromEntries(recent), [sessionId]: nowMs };
+  return (await tryCompareAndSetMetaValue(projectRoot, key, previous, next)) === 'written';
+}
+
+/**
+ * Let an ordinary command refresh the verified lead's local facts without renewing claims.
+ * Unflagged provider sessions can lead. A role flag only asks for the check.
+ */
+export async function heartbeatLeadCheckpoint(
+  projectRoot: string,
+  sessionId: string,
+  nowMs = Date.now(),
+  output?: AbortSignal,
+) {
+  const role = process.env.CLEO_AGENT_ROLE;
+  if ((role && role !== 'lead') || output?.aborted) return;
+  try {
+    const accessor = await getTaskAccessor(projectRoot);
+    const checkpoint = await accessor.getMetaValue<LeadCrashCheckpoint>('lead_checkpoint');
+    const active = checkpoint?.sessionId === sessionId && checkpoint.phase !== 'ended';
+    // No external lookup or heavy checkpoint imports on plain shell updates (T15739).
+    const provider = TERMINAL_KEY_SOURCES.some(
+      ({ kind, envVar }) => kind === 'provider' && process.env[envVar],
+    );
+    if (!active && readPortableProjectId(projectRoot).status !== 'valid') return;
+    if (!active && !provider && !(await checksShell(projectRoot, sessionId, nowMs, output))) return;
+    const { refreshLeadCrashCheckpoint } = await import('../sessions/lead-checkpoint.js');
+    const { trackBackgroundOp } = await import('../store/background-ops.js');
+    // AgentMBX can answer after the response. Teardown then waits for the save (T15942).
+    if (!output?.aborted)
+      await trackBackgroundOp(
+        refreshLeadCrashCheckpoint(projectRoot, sessionId, {
+          nowMs,
+          command: true,
+          output,
+        }).catch(() => undefined),
+      );
+  } catch {
+    // The next command retries. Transactional intent remains durable.
   }
 }
 
@@ -423,6 +432,7 @@ function holdsLiveLeadSeat(projectRoot: string): boolean {
  * @param projectRoot - Project root.
  * @param sessionId - The session that just showed activity.
  * @param nowMs - Clock override for tests.
+ * @param output - Closed when the caller stops collecting warnings.
  * @returns Number of leases renewed.
  * @example
  * ```ts
@@ -434,11 +444,13 @@ export async function renewStaleSessionClaims(
   projectRoot: string,
   sessionId: string,
   nowMs: number = Date.now(),
+  output?: AbortSignal,
 ): Promise<number> {
   if (!(await sessionHoldsStaleClaim(sessionId, projectRoot, nowMs))) return 0;
   const { storeWriteBlock } = await import('../store/store-write-guard.js');
   if (await storeWriteBlock(projectRoot, { domain: 'tasks', operation: 'claim' })) return 0;
-  return (await heartbeatProjectSession(projectRoot, sessionId, nowMs, 'read')).leasesRenewed;
+  return (await heartbeatProjectSession(projectRoot, sessionId, nowMs, 'read', output))
+    .leasesRenewed;
 }
 
 /**

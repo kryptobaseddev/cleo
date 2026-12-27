@@ -1119,6 +1119,82 @@ fn native_stop_finishes_without_node_when_no_goal_workspace_exists() {
 }
 
 #[test]
+fn native_stop_only_reports_a_fresh_t15942_reminder_for_its_own_session_once() {
+    use sha2::{Digest, Sha256};
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    let f = StopFixture::new();
+    let project = f.real_home.join("project");
+    let notices = f.real_home.join("run/lead-reminders");
+    std::fs::create_dir_all(project.join(".cleo")).unwrap();
+    std::fs::create_dir_all(&notices).unwrap();
+    let root = project.canonicalize().unwrap();
+    let identity = [root.to_str().unwrap(), "claude-code", "native-id", "agent"].join("\0");
+    let binding = format!("{:x}", Sha256::digest(identity));
+    let path = notices.join(&binding);
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as u64;
+    let reminder = serde_json::json!({
+        "binding": binding, "sessionId": "ses_lead", "issuedAt": now,
+        "savedAt": null, "taskId": "T1", "pr": 430
+    });
+    let stop = |session: &str| {
+        let out = f.run_stop(
+            &["hook", "stop", "--provider", "claude-code"],
+            &project,
+            r#"{"session_id":"native-id","last_assistant_message":"Done."}"#,
+            &[
+                ("CLEO_HOME", f.real_home.to_str().unwrap()),
+                ("CLEO_AGENT_ROLE", "lead"),
+                ("CLEO_AGENT_ID", "agent"),
+                ("CLEO_SESSION_ID", session),
+                ("CLAUDE_CODE_SESSION_ID", "native-id"),
+            ],
+        );
+        assert_eq!(out.status.code(), Some(0));
+        String::from_utf8(out.stdout).unwrap()
+    };
+    assert!(stop("ses_lead").is_empty());
+    for missing in ["savedAt", "taskId", "pr"] {
+        let mut incomplete = reminder.clone();
+        incomplete.as_object_mut().unwrap().remove(missing);
+        std::fs::write(&path, incomplete.to_string()).unwrap();
+        assert!(stop("ses_lead").is_empty());
+    }
+    for (field, value) in [
+        ("binding", serde_json::json!("foreign")),
+        ("pr", serde_json::json!(0)),
+        ("savedAt", serde_json::json!(-1)),
+        ("taskId", serde_json::json!("T1 && exit 7")),
+        ("issuedAt", serde_json::json!(0)),
+    ] {
+        let mut bad = reminder.clone();
+        bad[field] = value;
+        std::fs::write(&path, bad.to_string()).unwrap();
+        assert!(stop("ses_lead").is_empty());
+    }
+    std::fs::write(&path, reminder.to_string()).unwrap();
+    assert!(stop("ses_other").is_empty());
+    let line: serde_json::Value = serde_json::from_str(&stop("ses_lead")).unwrap();
+    assert!(line.get("decision").is_none());
+    assert!(
+        line["systemMessage"]
+            .as_str()
+            .unwrap()
+            .contains("cleo update T1 --checkpoint-pr 430 --note")
+    );
+    assert!(stop("ses_lead").is_empty());
+    let mut undeclared = reminder;
+    undeclared["taskId"] = serde_json::Value::Null;
+    std::fs::write(&path, undeclared.to_string()).unwrap();
+    let notice = stop("ses_lead");
+    assert!(notice.contains("project.resumeAnchors"));
+    assert!(notice.contains("cleo update <continuation-id>"));
+}
+
+#[test]
 fn native_stop_falls_through_to_node_with_intact_stdin_when_goal_workspace_present() {
     let f = StopFixture::new();
     let plain = f.real_home.join("plain-goals");

@@ -283,10 +283,12 @@ async function sessionBoardOp(
           data: await readLeadCheckpointItems(getProjectRoot(), cursor),
         };
       }
-      return {
-        success: true as const,
-        data: await readLeadCheckpointRecovery(getProjectRoot(), cursor === 'previous'),
-      };
+      const { warnUnsavedWork } = await import('@cleocode/core/sessions/lead-checkpoint.js');
+      const [data] = await Promise.all([
+        readLeadCheckpointRecovery(getProjectRoot(), cursor === 'previous'),
+        warnUnsavedWork(getProjectRoot()),
+      ]);
+      return { success: true as const, data };
     }
     if (
       params.jobs ||
@@ -328,6 +330,8 @@ async function sessionBoardOp(
       return invalid('Pass recheckCursor, refreshCursor or omit cursor');
     const { readResumeLead } = await import('@cleocode/core/sessions/resume-board.js');
     const root = getProjectRoot();
+    const { warnUnsavedWork } = await import('@cleocode/core/sessions/lead-checkpoint.js');
+    const unsaved = warnUnsavedWork(root);
     const board = await readResumeLead(
       root,
       mbx !== false,
@@ -335,6 +339,7 @@ async function sessionBoardOp(
       params.compact === true,
       !!refresh,
     );
+    await unsaved;
     // Bind the old digest to its scope independently of mutable evidence.
     // This is a consistency check, never a credential or a transfer.
     const bind = (digest: string) => {
