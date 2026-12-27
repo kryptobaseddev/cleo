@@ -371,6 +371,7 @@ function completeGate() {
     'helper-claim-as-another': 'helperClaim',
     'inherited-start-allowed': 'inheritedRefused',
     'uncounted-stop': 'stopsCounted',
+    'copy-writes-as-lead': 'loserRefused',
     'running-holder': 'oneTakes',
     'unrecorded-return': 'returnedNew',
     'wrong-job': 'registeredJob',

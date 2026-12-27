@@ -3044,7 +3044,11 @@ async function contentionLane(root) {
       resume.reply?.success === false &&
       (await writeAs(newcomer, key, 'Written by the newcomer')) !== key.writer;
     Object.assign(checks, scoreFacts(key, await recover(winner), 'crash'));
-    return [{ mode: 'contention', checks }];
+    // Once the holder is dead the copy may take over, so the same writes now go through.
+    await crash(winner[HOST].host);
+    await attempt(copies[loser], ['session', 'resume', key.writer]);
+    const after = { ...checks, loserRefused: await refused(copies[loser]) };
+    return [{ mode: 'contention', checks }, controlRow('copy-writes-as-lead', checks, after)];
   });
 }
 
@@ -3352,6 +3356,7 @@ const controls = {
   'miscounted-stop': { check: 'resumeOneRoot', lane: buriedLane },
   'read-without-stop': { check: 'resumeOneRoot', lane: buriedLane },
   'uncounted-stop': { check: 'stopsCounted', lane: crowdLane },
+  'copy-writes-as-lead': { check: 'loserRefused', lane: contentionLane },
   'running-holder': { check: 'oneTakes', lane: takeoverLane },
   'unrecorded-return': { check: 'returnedNew', lane: takeoverLane },
   'wrong-job': { check: 'registeredJob', lane: denseLane },
