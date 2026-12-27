@@ -160,10 +160,14 @@ async function conflicts(root: string, target?: string) {
       copies.map((row) => bindingProcess(row.key)?.under?.replace(/\|session:.*$/, '')),
     );
     let holderBinding: string | undefined;
+    // Only the process recorded first, or the caller, holds: once it is dead, a copy that an older
+    // release refused but still recorded gives no right to the session (T15997).
+    const first = copies.find((row) => bindingProcess(row.key))?.key.split(/[#|]/)[0];
     for (const { key, kind } of copies) {
       if (scoped.has(key) || named.has(`${id} ${key}`) || /^(?!harness:).*\|session:/.test(key))
         continue;
       const pid = bindingProcess(key)?.pid;
+      if (target && pid && key !== caller?.key && key.split(/[#|]/)[0] !== first) continue;
       // The caller's own process, recorded when it acted by CLEO_SESSION_ID alone (T15922), or
       // for its earlier conversation: exporting this session's id there proves the caller (T15876).
       const byId = key.endsWith(`|session:${id}`) || resolveSessionIdFromEnv() === id;

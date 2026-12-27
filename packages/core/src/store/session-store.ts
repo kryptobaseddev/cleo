@@ -1209,6 +1209,33 @@ function upsertBinding(
       },
     })
     .run();
+  if (key.kind !== 'harness') return;
+  // The process recorded first holds. Once it is dead, the next one accepted takes its place,
+  // ahead of the copies an older release refused but still recorded (T15997).
+  const holder = firstProcess(db, sessionId);
+  if (!holder || sameProcess(holder, key.key) || isBindingProcessLive(holder)) return;
+  const t = sessionTerminalBindings;
+  db.run(
+    sql`UPDATE ${t} SET rowid = (SELECT min(rowid) - 1 FROM ${t}) WHERE ${t.bindingKey} = ${key.key}`,
+  );
+}
+
+/** Whether two harness keys name one process, whatever agent or conversation they add. */
+const sameProcess = (a: string, b: string): boolean => a.split(/[#|]/)[0] === b.split(/[#|]/)[0];
+
+/** The harness process recorded first on the session: its holder while it lives (T15997). */
+function firstProcess(
+  db: Awaited<ReturnType<typeof getDb>>,
+  sessionId: string,
+): string | undefined {
+  const t = sessionTerminalBindings;
+  return db
+    .select({ key: t.bindingKey })
+    .from(t)
+    .where(and(eq(t.sessionId, sessionId), eq(t.keyKind, 'harness')))
+    .orderBy(sql`rowid`)
+    .limit(1)
+    .get()?.key;
 }
 
 /** The live session other than `sessionId` that `key` names; one proven gone holds nothing. */
@@ -2731,19 +2758,16 @@ async function lookupTerminalBinding(
       const recordHarness = async (sessionId: string): Promise<void> => {
         if (!harnessProcess || readOnly) return;
         try {
-          if ((await readBinding(db, harnessProcess))?.sessionId === sessionId) return;
-          const pid = bindingProcess(harnessProcess.key)?.pid;
-          const t = sessionTerminalBindings;
+          const own = await readBinding(db, harnessProcess);
+          const holds = () => {
+            const holder = firstProcess(db, sessionId);
+            return holder && !sameProcess(holder, harnessProcess.key) ? holder : null;
+          };
+          if (own?.sessionId === sessionId && !holds()) return;
           const record = () => {
-            const recorded = db
-              .select({ key: t.bindingKey })
-              .from(t)
-              .where(and(eq(t.sessionId, sessionId), eq(t.keyKind, 'harness')))
-              .all();
-            const held = recorded.some(
-              ({ key }) => bindingProcess(key)?.pid !== pid && isBindingProcessLive(key),
-            );
-            if (!held) upsertBinding(db, harnessProcess, sessionId, true);
+            const holder = holds();
+            if (!holder || !isBindingProcessLive(holder))
+              upsertBinding(db, harnessProcess, sessionId, true);
           };
           // Of two copies restarted at once only the first may find no live process.
           if (getNativeTasksDb(scope.worktreeRoot)?.isTransaction) record();
