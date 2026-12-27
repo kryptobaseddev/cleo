@@ -45,7 +45,6 @@ import {
   relocatedJsonText,
 } from './portable-bundle-relocate.js';
 import { CREDENTIAL_COLUMNS, credentialRemedy, sha256File } from './portable-bundle-scan.js';
-import { assertStoreKeepsWal } from './restore-marker.js';
 import { ROW_IDENTITY, syncedRowsWhere, UID_COLUMN } from './row-identity-registry.js';
 import { applyPerfPragmas } from './sqlite-pragmas.js';
 import { readBareAccounts, settleRestoredBareAccounts } from './sync/flags.js';
@@ -279,7 +278,6 @@ export function buildVaultManifest(
   const skipped: string[] = [];
   const localRows: Record<string, number> = {};
   const authored: string[] = [];
-  assertStoreKeepsWal(dbPath);
   const db = new DatabaseSync(dbPath, { readOnly: true });
   try {
     applyPerfPragmas(db, { enableWal: false });
@@ -884,7 +882,6 @@ export function carryMachineState(
   };
   // No store here yet (a project restored onto this machine): carry against an
   // empty one, so no machine state or non-syncing cell of the pusher's arrives.
-  if (liveDbPath !== null) assertStoreKeepsWal(liveDbPath);
   const live =
     liveDbPath === null
       ? new DatabaseSync(':memory:') // schema-guard-exempt: an empty in-memory stand-in for a store this machine does not have; only read

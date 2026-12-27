@@ -17,7 +17,5 @@ every command waited 30 to 90 seconds.
   answers every open in the same command.
 - A zero-byte store with a leftover WAL now counts as damaged. SQLite deleted that WAL, and the
   commits in it, on the next open, even while another process was still writing to it. This also
-  covers `cleo upgrade --dry-run`, `cleo doctor --all-projects` and every other direct open of a
-  live store: backup, vault, credential, conduit and registry reads, Studio and the native client.
-- When the check for other processes fails or times out, the message says that a holder could not be
-  determined instead of asking to close one.
+  covers `cleo upgrade --dry-run`, `cleo doctor --all-projects`, and commands run outside a
+  project, such as `cleo maintain` and `cleo init`.

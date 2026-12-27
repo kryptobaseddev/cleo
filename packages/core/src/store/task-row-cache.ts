@@ -36,7 +36,6 @@
 import { statSync } from 'node:fs';
 import { DatabaseSync } from 'node:sqlite';
 import type { QueryTasksResult } from '@cleocode/contracts';
-import { assertStoreKeepsWal } from './restore-marker.js';
 
 /** `globalThis` key of the shared cache state. */
 export const TASK_ROW_CACHE_KEY: unique symbol = Symbol.for('cleocode.core.taskRowCache');
@@ -168,7 +167,6 @@ function currentEntry(state: CacheState, dbPath: string): { entry: StoreEntry; v
   }
   if (!entry) {
     // Read-only and only ever asked for data_version: no pragmas, no writes.
-    assertStoreKeepsWal(dbPath);
     const probe = new DatabaseSync(dbPath, { readOnly: true });
     entry = { probe, fileId, version: Number.NaN, results: new Map() };
     state.stores.set(dbPath, entry);

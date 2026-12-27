@@ -33,7 +33,6 @@ import { create as tarCreate } from 'tar';
 import { allocateScratch, getCleoHome, getProjectRoot, releaseScratch } from '../paths.js';
 import { encryptBundle } from './backup-crypto.js';
 import { getGlobalSaltPath } from './global-salt.js';
-import { assertStoreKeepsWal } from './restore-marker.js';
 import { applyPerfPragmas } from './sqlite-pragmas.js';
 import { assertT310Ready } from './t310-readiness.js';
 
@@ -344,7 +343,6 @@ function vacuumIntoStaging(srcPath: string, destPath: string): boolean {
   if (!fs.existsSync(srcPath)) {
     return false;
   }
-  assertStoreKeepsWal(srcPath);
   let db: DatabaseSync | null = null;
   try {
     db = new DatabaseSync(srcPath); // schema-guard-exempt: snapshot source: checkpoint + VACUUM INTO only, no schema change

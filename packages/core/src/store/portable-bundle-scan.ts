@@ -18,7 +18,7 @@ import type { DatabaseSync as _DatabaseSyncType } from 'node:sqlite';
 import type { PortableExclusion, PortableSymlinkEntry } from '@cleocode/contracts';
 import { DB_INVENTORY } from '@cleocode/contracts/db-inventory.js';
 import { resolveDualScopeDbPath } from './dual-scope-db.js';
-import { assertStoreKeepsWal, RESTORE_MARKER_SUFFIX } from './restore-marker.js';
+import { RESTORE_MARKER_SUFFIX } from './restore-marker.js';
 import { applyPerfPragmas } from './sqlite-pragmas.js';
 import { TRIGGER_SUSPEND_TABLE, withTriggersSuspended } from './sync/trigger-classes.js';
 
@@ -493,7 +493,6 @@ export function scanSection(
  */
 export function vacuumSnapshot(srcPath: string, destPath: string): void {
   fs.mkdirSync(path.dirname(destPath), { recursive: true });
-  assertStoreKeepsWal(srcPath);
   const db = new DatabaseSync(srcPath, { readOnly: true });
   try {
     applyPerfPragmas(db, { enableWal: false });
@@ -554,7 +553,6 @@ export function countRows(dbPath: string): {
  * @returns `ok` or the first reported problem.
  */
 export function integrityCheck(dbPath: string): string {
-  assertStoreKeepsWal(dbPath);
   const db = new DatabaseSync(dbPath, { readOnly: true });
   try {
     const row = db.prepare('PRAGMA integrity_check').get() as

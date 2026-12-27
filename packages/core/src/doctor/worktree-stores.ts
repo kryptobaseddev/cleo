@@ -41,7 +41,6 @@ import { DatabaseSync } from 'node:sqlite';
 import { pathToFileURL } from 'node:url';
 import { computeProjectHash, resolveWorktreeRootForHash } from '@cleocode/paths';
 import { listRegisteredWorktrees } from '@cleocode/worktree';
-import { assertStoreKeepsWal } from '../store/restore-marker.js';
 
 /** File name of the consolidated project store. */
 const PROJECT_STORE_FILENAME = 'cleo.db';
@@ -239,7 +238,6 @@ function openForInspection(path: string): DatabaseSync {
     hasWal = false;
   }
   if (hasWal) {
-    assertStoreKeepsWal(path);
     // db-open-allowed: read-only forensic probe; a chokepoint open would run migrations and take a writer lease for a report
     return new DatabaseSync(path, { readOnly: true }); // db-open-allowed: read-only forensic probe
   }

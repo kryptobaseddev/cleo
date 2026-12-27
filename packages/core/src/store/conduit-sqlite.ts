@@ -96,7 +96,6 @@ import {
   resolveConsolidatedJournalSiblings,
   resolveCorePackageMigrationsFolder,
 } from './resolve-migrations-folder.js';
-import { assertStoreKeepsWal } from './restore-marker.js';
 import { applyPerfPragmas } from './sqlite-pragmas.js';
 import { installSchemaWriteGuard } from './worktree-build-guard.js';
 
@@ -566,7 +565,6 @@ export function checkConduitDbHealth(projectRoot: string): {
     };
   }
 
-  assertStoreKeepsWal(dbPath);
   const db = new DatabaseSync(dbPath);
   installSchemaWriteGuard(db); // T12687
   // Health-check is a short-lived read of pragma + sqlite_master state.
@@ -629,7 +627,6 @@ export function checkConduitDbHealth(projectRoot: string): {
  */
 export function openFreshConduitDb(projectRoot: string): DatabaseSync {
   const dbPath = getConduitDbPath(projectRoot);
-  assertStoreKeepsWal(dbPath);
   const db = new DatabaseSync(dbPath);
   applyPerfPragmas(db);
   installSchemaWriteGuard(db); // T12687

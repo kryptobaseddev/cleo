@@ -178,16 +178,13 @@ export async function assertRepairQuiescent(
       }
       // A last probe cut short by the deadline must not lose the holder already seen.
       const who = describe(holders) || lastHolder;
-      const unknown = error instanceof StoreInspectionPending && !lastHolder;
       // @sync-invariant none:local-only unproved local quiescence prevents publication
       throw new CleoError(
         ExitCode.LOCK_TIMEOUT,
-        `E_STORE_IN_USE: ${unknown ? 'It could not be determined whether another process has the store open. ' : ''}${error.message}${who ? `; ${who}` : ''}`,
+        `E_STORE_IN_USE: ${error.message}${who ? `; ${who}` : ''}`,
         {
           codeName: 'E_STORE_IN_USE',
-          fix: unknown
-            ? `Retry when the machine is less busy. If the check still fails, close the programs that use ${target}.`
-            : `Close ${who || 'the application holding the store lock'} using its owning terminal or normal shutdown so it releases ${target}.`,
+          fix: `Close ${who || 'the application holding the store lock'} using its owning terminal or normal shutdown so it releases ${target}.`,
           cause: error,
         },
       );

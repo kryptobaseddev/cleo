@@ -31,7 +31,6 @@ import {
   projectMovedError,
   readValidProjectTombstone,
 } from '../project-tombstone.js';
-import { assertStoreKeepsWal } from './restore-marker.js';
 
 const _require = createRequire(import.meta.url);
 
@@ -58,7 +57,6 @@ function liveElsewhere(globalDbPath: string, projectId: string, root: string): s
   };
   let db: DatabaseSync | null = null;
   try {
-    assertStoreKeepsWal(globalDbPath);
     db = new Ctor(globalDbPath, { readOnly: true }); // db-open-allowed: read-only registry probe before a project store is created
     const paths = new Set([root, real(root)]);
     const states = db
@@ -90,7 +88,6 @@ export function isRegisteredProjectPath(globalDbPath: string, root: string): boo
   };
   let db: DatabaseSync | null = null;
   try {
-    assertStoreKeepsWal(globalDbPath);
     db = new Ctor(globalDbPath, { readOnly: true }); // db-open-allowed: read-only registry probe before an emptied project store is opened
     return (
       db

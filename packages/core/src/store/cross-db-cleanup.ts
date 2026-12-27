@@ -509,8 +509,6 @@ export async function agentExistsInAgentRegistryDb(
     const { existsSync } = await import('node:fs');
     const dbPath = getGlobalAgentRegistryDbPath();
     if (!existsSync(dbPath)) return false;
-    const { assertStoreKeepsWal } = await import('./restore-marker.js');
-    assertStoreKeepsWal(dbPath);
 
     const { createRequire } = await import('node:module');
     const _require = createRequire(import.meta.url);

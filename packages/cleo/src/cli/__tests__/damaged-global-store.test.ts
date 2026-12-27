@@ -218,16 +218,21 @@ describe.skipIf(!existsSync(CLI_DIST))('a damaged store', () => {
     }
   }, 180_000);
 
-  it.each(
-    ['upgrade --dry-run', 'doctor --all-projects'].flatMap((command) =>
+  it.each([
+    ...['upgrade --dry-run', 'doctor --all-projects'].flatMap((command) =>
       (['global', 'project'] as const).flatMap((scope) =>
-        [true, false].map((held) => ({ command, scope, held })),
+        [true, false].map((held) => ({ command, scope, held, from: 'one' })),
       ),
     ),
-  )('$command keeps the committed rows of an emptied $scope store (held: $held)', async ({
+    // Outside a project CLEO looks the directory up in the global store before it opens it.
+    ...['upgrade --dry-run', 'doctor --all-projects', 'maintain', 'init', 'briefing'].map(
+      (command) => ({ command, scope: 'global' as const, held: true, from: 'elsewhere' }),
+    ),
+  ])('$command in $from keeps the committed rows of an emptied $scope store (held: $held)', async ({
     command,
     scope,
     held,
+    from,
   }) => {
     initProjects();
     const file = scope === 'global' ? store : projectStore();
@@ -247,7 +252,7 @@ describe.skipIf(!existsSync(CLI_DIST))('a damaged store', () => {
       const copy = join(sandbox, 'copy.db');
       copyFileSync(file, copy);
       writeFileSync(file, '');
-      cli(command);
+      cli(command, from);
       const quarantine = join(dirname(file), 'quarantine');
       const wals = [
         `${file}-wal`,

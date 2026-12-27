@@ -97,7 +97,6 @@ import {
   resolveConsolidatedJournalSiblings,
   resolveCorePackageMigrationsFolder,
 } from './resolve-migrations-folder.js';
-import { assertStoreKeepsWal } from './restore-marker.js';
 import * as nexusSchema from './schema/nexus-schema.js';
 // isSqliteBusy is a pure predicate with no node:sqlite dependency — import it
 // from its canonical leaf home (with-retry.ts) rather than sqlite.ts so this
@@ -293,7 +292,6 @@ function ensureGlobalRegistryAttached(nativeDb: DatabaseSync): void {
   // file to exist; SQLite creates it if absent, but it will then lack the
   // consolidated registry schema. Registry readers tolerate a missing table
   // (try/catch), so a bare ATTACH is sufficient and non-fatal here.
-  assertStoreKeepsWal(globalPath);
   nativeDb.exec(`ATTACH DATABASE '${escaped}' AS ${NEXUS_GLOBAL_ATTACH_ALIAS}`);
   // T12687: keep no-op CREATE IF NOT EXISTS on the attached schema allowed.
   refreshSchemaWriteGuard(nativeDb);

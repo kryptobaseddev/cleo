@@ -63,7 +63,6 @@ import {
   getGlobalAgentRegistryNativeDb,
 } from './agent-registry-store.js';
 import { ensureConduitDb, getConduitDbPath } from './conduit-sqlite.js';
-import { assertStoreKeepsWal } from './restore-marker.js';
 import { applyPerfPragmas } from './sqlite-pragmas.js';
 import { installSchemaWriteGuard } from './worktree-build-guard.js';
 
@@ -355,7 +354,6 @@ async function openGlobalDb(): Promise<DatabaseSync> {
  */
 function openConduitDb(projectRoot: string): DatabaseSync {
   const dbPath = getConduitDbPath(projectRoot);
-  assertStoreKeepsWal(dbPath);
   const db = new DatabaseSync(dbPath);
   applyPerfPragmas(db); // replaces inline PRAGMA calls with SSoT set (T9023)
   installSchemaWriteGuard(db); // T12687

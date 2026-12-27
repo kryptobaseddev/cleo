@@ -22,7 +22,6 @@ import { createRequire } from 'node:module';
 import type { DatabaseSync as _DatabaseSyncType } from 'node:sqlite';
 import { applyPerfPragmas } from '@cleocode/core';
 import { openCleoDbSnapshot } from '@cleocode/core/store/open-cleo-db';
-import { assertStoreKeepsWal } from '@cleocode/core/store/restore-marker';
 import { installSchemaWriteGuard } from '@cleocode/core/store/worktree-build-guard';
 import {
   dbExists,
@@ -51,7 +50,6 @@ let agentRegistryDb: DatabaseSync | null = null;
  */
 function openProjectDb(path: string): DatabaseSync | null {
   if (!existsSync(path)) return null;
-  assertStoreKeepsWal(path);
   const db = new DatabaseSync(path, { open: true });
   installSchemaWriteGuard(db); // T12687
   applyPerfPragmas(db);
@@ -86,7 +84,6 @@ export function getAgentRegistryDb(): DatabaseSync | null {
   if (agentRegistryDb) return agentRegistryDb;
   const path = getAgentRegistryDbPath();
   if (!dbExists(path)) return null;
-  assertStoreKeepsWal(path);
   agentRegistryDb = new DatabaseSync(path, { open: true });
   installSchemaWriteGuard(agentRegistryDb); // T12687
   applyPerfPragmas(agentRegistryDb); // apply pragma SSoT (T9045)

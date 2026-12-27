@@ -993,15 +993,10 @@ function dataVersion(db: DatabaseSyncType): number {
  * @returns The lookup, or null when the file is absent or cannot be opened.
  */
 function registryLookupFor(globalDbPath: string): RegistryLookup | null {
-  let file: { dev: number; ino: number; size: number };
+  let file: { dev: number; ino: number };
   try {
     file = statSync(globalDbPath);
   } catch {
-    releaseCanonicalCleoDirLookup();
-    return null;
-  }
-  // An emptied store holds no registry, and SQLite would delete the WAL beside it (T15933).
-  if (file.size === 0) {
     releaseCanonicalCleoDirLookup();
     return null;
   }
