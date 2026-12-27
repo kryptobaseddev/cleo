@@ -3116,13 +3116,10 @@ async function leadTaskHolds(
       .all(JSON.stringify(ids))
       .map((row) => {
         const taskId = text(row, 'id');
-        // A list that cannot be read is one unreadable entry.
-        const notes = parseNotes(textOrNull(row, 'notes_json')) ?? [undefined];
         return {
           taskId,
-          notes,
           open: textOrNull(row, 'state') !== null,
-          ...replayTaskHolds(taskId, notes, retirements),
+          ...replayTaskHolds(taskId, row['notes_json'], retirements),
         };
       });
   const roots = load([...new Set([...(continuation ? [continuation] : []), ...rootIds])]);

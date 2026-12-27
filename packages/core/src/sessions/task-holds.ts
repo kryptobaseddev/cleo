@@ -66,8 +66,10 @@ export interface TaskHoldHistory {
   retired: RetiredTaskHold[];
   /** The last checkpoint a verified lead saved or withdrew. */
   leadAct?: { noteNumber: number; at: string | null };
-  /** Some entries are not text, so what they said is unknown. */
+  /** The list is not one, or some entries are not text, so what they said is unknown. */
   unreadable: boolean;
+  /** The parsed list that was replayed. Empty when it is not one. */
+  notes: readonly unknown[];
 }
 
 /**
@@ -81,24 +83,41 @@ export function noteDigest(taskId: string, note: string): string {
   return hash('sha256', JSON.stringify([taskId, note]), 'hex');
 }
 
+/** The stored note list, or null for anything else. */
+function storedList(stored: unknown): readonly unknown[] | null {
+  let list = stored;
+  if (typeof stored === 'string') {
+    try {
+      list = JSON.parse(stored);
+    } catch {
+      return null;
+    }
+  }
+  return Array.isArray(list) ? list : null;
+}
+
 /**
  * Replay one task's notes.
  *
  * @param taskId - The task.
- * @param notes - Its stored notes, oldest first.
+ * @param stored - Its `notes_json` value as stored, or the parsed list, oldest first. Only a
+ *   list says anything: every writer stores `[]` for a task without notes, so null, undefined
+ *   and malformed JSON are unreadable, never "no holds".
  * @param retirements - Command retirements by {@link TaskHold.key}.
  * @returns What stands, what was retired, and whether any entry could not be read.
  */
 export function replayTaskHolds(
   taskId: string,
-  notes: readonly unknown[],
+  stored: unknown,
   retirements: ReadonlyMap<string, HoldRetirement> = new Map(),
 ): TaskHoldHistory {
   let standing: TaskHold[] = [];
   const retired: RetiredTaskHold[] = [];
   const seen = new Map<string, number>();
   let leadAct: TaskHoldHistory['leadAct'];
-  let unreadable = false;
+  const list = storedList(stored);
+  const notes = list ?? [];
+  let unreadable = !list;
   for (const [index, note] of notes.entries()) {
     if (typeof note !== 'string') {
       unreadable = true;
@@ -156,7 +175,7 @@ export function replayTaskHolds(
     if (retirement) retired.push({ ...hold, retirement });
     else standing.push(hold);
   }
-  return { standing, retired, ...(leadAct && { leadAct }), unreadable };
+  return { standing, retired, ...(leadAct && { leadAct }), unreadable, notes };
 }
 
 /**

@@ -206,7 +206,7 @@ export async function readNoteRetirements(
   return noteRetirements(await getDb(projectRoot));
 }
 
-/** The notes of these tasks replayed. A list that is not one counts as unreadable. */
+/** The notes of these tasks replayed. */
 async function noteHolds(
   db: Reader,
   taskIds: readonly string[],
@@ -218,17 +218,7 @@ async function noteHolds(
     .from(schema.tasks)
     .where(inArray(schema.tasks.id, [...taskIds]))
     .all();
-  return new Map(
-    rows.map(({ id, notes }) => {
-      let parsed: unknown;
-      try {
-        parsed = JSON.parse(notes ?? '[]');
-      } catch {
-        // Reported as unreadable by the replay.
-      }
-      return [id, replayTaskHolds(id, Array.isArray(parsed) ? parsed : [undefined], retirements)];
-    }),
-  );
+  return new Map(rows.map(({ id, notes }) => [id, replayTaskHolds(id, notes, retirements)]));
 }
 
 /**
