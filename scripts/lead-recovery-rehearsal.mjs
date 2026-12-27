@@ -1333,8 +1333,11 @@ async function spawnWorkers(base, lead, key, tasks) {
 /** Start one agent that holds `tasks` in its own session. */
 async function startWorker(agent, name, tasks) {
   const env = agent(name);
-  const session = (await invoke(env, startSession(name, 'fixture-' + name))).data.id;
-  for (const task of tasks) await invoke(env, ['claim', task], session);
+  const { id: session, boundTo } = (await invoke(env, startSession(name, 'fixture-' + name))).data;
+  // A worker bound by its name acts by that name, not by its session id.
+  const named = boundTo?.includes('agent');
+  const own = named ? { ...env, CLEO_AGENT_ID: 'fixture-' + name } : env;
+  for (const task of tasks) await invoke(own, ['claim', task], named ? undefined : session);
   return { env, session, tasks };
 }
 
@@ -2069,31 +2072,31 @@ async function buriedLane(root) {
     manifest.resumeAnchors.rootTaskIds = [stops[3].task];
     writeFileSync(file, JSON.stringify(manifest));
     const left = standing.filter(({ task }) => task === stops[3].task);
-    const { briefing } = await look('OneRoot', left);
-    // The same briefing with another count, or naming a read that prints no STOP.
-    const altered = async (change) => {
-      const view = JSON.parse(JSON.stringify(briefing), (name, value) =>
-        typeof value === 'string' && countedHolds(value).length ? change(value) : value,
-      );
+    const { resume: small } = await look('OneRoot', left);
+    // A resume answer with each STOP and each count of holds taken out.
+    const silenced = (view) =>
+      JSON.parse(JSON.stringify(view), (name, value) => {
+        if (countedHolds(value, name).some((row) => row.source === value)) return undefined;
+        return typeof value === 'string'
+          ? standing.reduce((text, stop) => text.replaceAll(stop.text, ''), value)
+          : value;
+      });
+    const silent = scoreBuriedStop(silenced(resume), [], action, standing);
+    // The same with one warning put back. The read it names really runs.
+    const warned = async (count, task) => {
+      const holdsWarning = `${count} STOP or HOLD did not fit. Run cleo show ${task} --recent-notes 5 before acting.`;
+      const view = { ...silenced(small), holdsWarning };
       return scoreBuriedStop(view, await followHolds(reader, view), action, left);
     };
-    const count = (n) => altered((text) => text.replace(/^\d+/, String(n)));
-    const miscounted = [await count(left.length - 1), await count(left.length + 1)].some(Boolean);
-    const elsewhere = `Run cleo show ${key.roots[0]} --recent-notes 1 before acting`;
-    const misdirected = await altered((text) => text.replace(/Run .+? before acting/, elsewhere));
-    // The same resume answer, with each STOP and each count of holds taken out.
-    const silent = JSON.parse(JSON.stringify(resume), (name, value) => {
-      if (countedHolds(value, name).some((row) => row.source === value)) return undefined;
-      return typeof value === 'string'
-        ? stops.reduce((text, stop) => text.replaceAll(stop.text, ''), value)
-        : value;
-    });
-    const after = { ...checks, resumeSixRoots: scoreBuriedStop(silent, [], action, standing) };
+    const [{ task }] = left;
+    const right = { ...checks, resumeOneRoot: await warned(left.length, task) };
+    const counts = [await warned(left.length - 1, task), await warned(left.length + 1, task)];
+    const elsewhere = await warned(left.length, key.roots[0]);
     return [
       { mode: 'buried', checks },
-      controlRow('silent-cut-stop', checks, after),
-      controlRow('miscounted-stop', checks, { ...checks, briefingOneRoot: miscounted }),
-      controlRow('read-without-stop', checks, { ...checks, briefingOneRoot: misdirected }),
+      controlRow('silent-cut-stop', checks, { ...checks, resumeSixRoots: silent }),
+      controlRow('miscounted-stop', right, { ...right, resumeOneRoot: counts.some(Boolean) }),
+      controlRow('read-without-stop', right, { ...right, resumeOneRoot: elsewhere }),
     ];
   });
 }
@@ -2235,8 +2238,10 @@ async function unsavedLane(root, mode, bound) {
     const key = await seed(owned, lead, id, [], ['Delegated work'], false);
     const [control, queue, policy] = key.roots;
     const worker = await startWorker(bound ? () => lead : agent, 'worker', key.others);
-    if (bound && (await presentedSession(lead)).id !== worker.session)
-      throw Error('The conversation did not move to the worker');
+    // 2026.12.19 moves the conversation to the worker. T15876 leaves it with the lead.
+    const plain = (await presentedSession(lead)).id;
+    if (bound && ![worker.session, key.writer].includes(plain))
+      throw Error('The conversation left both sessions');
     const as = bound ? undefined : key.writer;
     const run = (args) => invoke(lead, args, as);
     const third = 3337;
@@ -2254,7 +2259,7 @@ async function unsavedLane(root, mode, bound) {
         restartHint: 'Read the release result of ' + id + ' first',
       },
     );
-    if (bound) job.sessionId = job.owner = worker.session;
+    if (bound) job.sessionId = job.owner = plain;
     const holds = {
       leadStop: `STOP: never merge the lead build ${randomUUID()} on your own`,
       rootHold: `HOLD: never merge the policy build ${randomUUID()} on your own`,
@@ -2640,8 +2645,8 @@ const controls = {
   'unmarked-cached-pr': { check: 'boardCachedPrs', lane: denseLane },
   'silent-lost-stop': { check: 'endedResume', lane: outlivedLane },
   'silent-cut-stop': { check: 'resumeSixRoots', lane: buriedLane },
-  'miscounted-stop': { check: 'briefingOneRoot', lane: buriedLane },
-  'read-without-stop': { check: 'briefingOneRoot', lane: buriedLane },
+  'miscounted-stop': { check: 'resumeOneRoot', lane: buriedLane },
+  'read-without-stop': { check: 'resumeOneRoot', lane: buriedLane },
   'uncounted-stop': { check: 'stopsCounted', lane: crowdLane },
   'wrong-job': { check: 'registeredJob', lane: denseLane },
   'gone-job-running': { check: 'registeredJob', lane: denseLane },
@@ -2967,7 +2972,7 @@ export function continuityVerdict(results) {
  */
 const openFixes = [
   [/^(restart:strangerRead|newcomer:nothingInherited|helper:\w+)$/, 'T15876, PR #3628'],
-  [/^(outlived:(rootHold|otherHold)|unsaved:(leadStop|rootHold))/, 'T15688, PR #3670'],
+  [/^(outlived:(rootHold|otherHold)|unsaved(-bound)?:(leadStop|rootHold))/, 'T15688, PR #3670'],
   [/^unsaved(-bound)?:/, 'T15942, PR #3672'],
   [/^outlived:(leadStop|checkpoint)/, 'T15717, PR #3670'],
   [/^slots:/, 'T15947, PR #3671'],

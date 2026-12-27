@@ -369,8 +369,8 @@ function completeGate() {
     'hold-only-in-note': 'resumeHolds',
     'unmarked-cached-pr': 'boardCachedPrs',
     'silent-cut-stop': 'resumeSixRoots',
-    'miscounted-stop': 'briefingOneRoot',
-    'read-without-stop': 'briefingOneRoot',
+    'miscounted-stop': 'resumeOneRoot',
+    'read-without-stop': 'resumeOneRoot',
     'silent-lost-stop': 'endedResume',
   }))
     rows.push({ mode: 'control:' + name, check, checks: { [check]: false }, red: true });
