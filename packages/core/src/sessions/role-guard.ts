@@ -12,6 +12,7 @@ import { tasksGoal } from '../store/schema/goal.js';
 import { sessionTerminalBindings as bindings } from '../store/session-binding-schema.js';
 import {
   bindResumedSession,
+  holdingProcess,
   isDetachedScript,
   isSessionProvenGone,
   listSessionBindingKeys,
@@ -174,7 +175,12 @@ async function conflicts(root: string, target?: string) {
   // Never the reverse: a caller with a name of its own is not the unnamed holder. Nor when another
   // process was recorded first: then the caller's named row is a refused copy's (T15997).
   const processOf = (key: string | undefined) => key?.split(/[#|]/)[0];
-  const holding = processOf(bound.find((row) => bindingProcess(row.key))?.key);
+  const holding = processOf(
+    holdingProcess(
+      bound.map((row) => row.key),
+      keys,
+    ),
+  );
   const beside =
     target && caller?.kind === 'harness' && holding && processOf(caller.key) !== holding;
   const named = new Set(
@@ -206,7 +212,6 @@ async function conflicts(root: string, target?: string) {
     const recorded = copies.some((row) => row.key !== caller?.key && bindingProcess(row.key));
     // Only the process recorded first, or the caller, holds: once it is dead, a copy that an older
     // release refused but still recorded gives no right to the session (T15997).
-    const first = copies.find((row) => bindingProcess(row.key))?.key.split(/[#|]/)[0];
     for (const { key, kind } of copies) {
       if (
         (scoped.has(key) && !(unread && key === caller?.key)) ||
@@ -224,7 +229,7 @@ async function conflicts(root: string, target?: string) {
         (mine.has(key) || (!recorded && resolveSessionIdFromEnv() === id))
       )
         continue;
-      if (target && pid && key !== caller?.key && key.split(/[#|]/)[0] !== first) continue;
+      if (target && pid && key !== caller?.key && processOf(key) !== holding) continue;
       // The caller's own process: recorded when it acted by CLEO_SESSION_ID alone (T15922), or
       // under an earlier conversation, when the caller still names the session itself (T15876).
       if (
