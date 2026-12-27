@@ -516,7 +516,7 @@ describe('a worker that starts by name only in the lead’s conversation', () =>
     ] as const) {
       const scalar = await cli(...write, ...mode, '--quiet');
       expect(scalar.out, scalar.label).toBe(out);
-      expect(same(scalar.err), scalar.label).toBe(`warning: ${text}\n`);
+      expect(scalar.err, scalar.label).toBe(`warning: ${text}\n`);
     }
     const list = await shell('cleo session list --status active --output id');
     expect(list.out, list.label).toContain(LEAD);
@@ -819,7 +819,11 @@ describe('a worker that starts by name only in the lead’s conversation', () =>
   it('suggests one name per conversation, or the caller’s own, and finds that session after a restart', async () => {
     await insert(LEAD, 'lead', Date.now() - 60_000);
     const suggested = async (thread: string, agent?: string) => {
-      const env = { CLAUDE_CODE_SESSION_ID: undefined, CODEX_THREAD_ID: thread, CLEO_AGENT_ID: agent };
+      const env = {
+        CLAUDE_CODE_SESSION_ID: undefined,
+        CODEX_THREAD_ID: thread,
+        CLEO_AGENT_ID: agent,
+      };
       const status = await shell('cleo session status', env, 'codex');
       expect(status.code, status.label).toBe(0);
       return /--agent ([^' ]+)'/.exec(status.body.data.session.fix)?.[1];
@@ -963,6 +967,76 @@ describe('a worker that starts by name only in the lead’s conversation', () =>
     180_000,
   );
 
+  it.each([
+    ['before', 'CLEO_AGENT_ID=lead'],
+    ['after', 'CLEO_AGENT_ID=lead'],
+    ['before', 'unnamed=1'],
+  ])(
+    'keeps the lead in its session when a refused copy tried %s its /clear and still runs, started with %s',
+    async (when, named) => {
+      // The copy tries in the old conversation, then after a /clear of its own.
+      const tries =
+        'cleo update T7000 --note copy >copy1.json; export CLAUDE_CODE_SESSION_ID=race-copy; cleo update T7000 --note copy >copy2.json; touch tried; exec sleep 60';
+      const copy = `CLEO_AGENT_ID=lead CLAUDE_CODE_SESSION_ID=race-conversation ./claude -c '${tries}' >&2 & while [ ! -e tried ]; do sleep 0.1; done`;
+      const clear = 'export CLEO_AGENT_ID=lead CLAUDE_CODE_SESSION_ID=race-cleared';
+      const wrote = await shell(
+        [
+          `trap 'kill %1' EXIT; export ${named}`,
+          'cleo session start --agent lead >&2; cleo claim T7001 >&2',
+          ...(when === 'before' ? [copy, clear] : [clear, copy]),
+          'cleo update T7001 --note cleared',
+        ].join('\n'),
+      );
+      expect(wrote.code, wrote.label).toBe(0);
+      expect(wrote.body.meta.sessionId, wrote.label).toBe(holder('T7001'));
+      for (const name of ['copy1.json', 'copy2.json'])
+        expect(JSON.parse(readFileSync(join(root, name), 'utf8')).success, name).toBe(false);
+      expect(query('SELECT id FROM tasks_sessions'), wrote.label).toHaveLength(1);
+      expect(String(notes())).not.toContain('copy');
+    },
+    180_000,
+  );
+
+  it('lets a second process write in an unnamed session, without recording it beside the live one', async () => {
+    const wrote = await shell(
+      [
+        'cleo session start >&2; cleo claim T7001 >&2',
+        './claude -c "cleo update T7000 --note second >second.json; true"',
+        'cleo update T7001 --note first',
+      ].join('\n'),
+    );
+    expect(wrote.code, wrote.label).toBe(0);
+    const second = JSON.parse(readFileSync(join(root, 'second.json'), 'utf8'));
+    expect(second.meta.sessionId, JSON.stringify(second)).toBe(holder('T7001'));
+    expect(wrote.body.meta.sessionId, wrote.label).toBe(holder('T7001'));
+    const rows = query(
+      "SELECT DISTINCT substr(binding_key, 1, instr(binding_key, '|') - 1) AS process FROM session_terminal_bindings WHERE key_kind = 'harness'",
+    );
+    expect(rows).toHaveLength(1);
+  }, 180_000);
+
+  it('keeps the lead in its session after /clear beside a row an older release left for a refused copy', async () => {
+    const lead = shell(
+      [
+        'export CLEO_AGENT_ID=lead',
+        'cleo session start --agent lead >&2; cleo claim T7001 >&2; touch started',
+        'while [ ! -e go ]; do sleep 0.1; done; export CLAUDE_CODE_SESSION_ID=race-cleared',
+        'cleo update T7001 --note cleared',
+      ].join('\n'),
+    );
+    await vi.waitFor(() => readFileSync(join(root, 'started')), { timeout: 60_000 });
+    const copy = readProcessEntry(process.pid);
+    getNativeTasksDb(root)
+      ?.prepare(
+        "INSERT INTO session_terminal_bindings (binding_key, session_id, bound_by_provider, key_kind, key_source) SELECT ? || substr(binding_key, instr(binding_key, '|')), session_id, 1, key_kind, key_source FROM session_terminal_bindings WHERE key_kind = 'harness' LIMIT 1",
+      )
+      .run(`harness:claude:${process.pid}@${copy?.startedAt}`);
+    writeFileSync(join(root, 'go'), '');
+    const wrote = await lead;
+    expect(wrote.code, wrote.label).toBe(0);
+    expect(wrote.body.meta.sessionId, wrote.label).toBe(holder('T7001'));
+  }, 180_000);
+
   it('gives neither an inherited name nor the old conversation the lead’s session while it runs', async () => {
     // Each nested program is a process of its own, below the lead's, which still runs.
     const nested = (conversation: string, name: string) =>
@@ -1002,13 +1076,16 @@ describe('a worker that starts by name only in the lead’s conversation', () =>
   it.each([
     ['claude', 'CLAUDE_CODE_SESSION_ID', undefined],
     ['claude', 'CLAUDE_CODE_SESSION_ID', 'lead'],
+    ['codex', 'CODEX_THREAD_ID', undefined],
+    ['codex', 'CODEX_THREAD_ID', 'lead'],
   ])(
     'keeps a lead that exported its session id in its session after /clear: %s, %s, named %s',
     async (program, conversation, name) => {
       const caller = { CLAUDE_CODE_SESSION_ID: undefined, [conversation]: 'race-first' };
       const wrote = await shell(
         [
-          "id=$(cleo session start --agent lead --field /data/id | tr -d '\"')",
+          // No start inside $(…): that forks a second process of the harness.
+          'cleo session start --agent lead --field /data/id > lead.id && read id < lead.id',
           'cleo claim T7001 >&2',
           `export CLEO_SESSION_ID=$id ${conversation}=race-cleared${name ? ` CLEO_AGENT_ID=${name}` : ''}`,
           ...['briefing', 'session status', 'current'].map((read) => `cleo ${read} >&2`),
@@ -1040,6 +1117,28 @@ describe('a worker that starts by name only in the lead’s conversation', () =>
     expect(line(wrote, 'W_SESSION_ACTING') ?? '', wrote.label).not.toContain(
       'without an agent name',
     );
+  }, 180_000);
+
+  it.each([
+    undefined,
+    'lead',
+  ])('names the earlier lead and a way back after a codex thread changed, named %s', async (name) => {
+    const wrote = await shell(
+      [
+        'cleo session start --agent lead >&2 && cleo claim T7001 >&2',
+        `export CODEX_THREAD_ID=race-codex-new${name ? ` CLEO_AGENT_ID=${name}` : ''}`,
+        '{ cleo update T7000 --note refused >refused.json; cat refused.json >&2; }',
+        "eval $(grep -o 'export CLEO_SESSION_ID=ses_[0-9a-z_]*' refused.json)",
+        'cleo update T7001 --note back',
+      ].join(' && '),
+      { CLAUDE_CODE_SESSION_ID: undefined, CODEX_THREAD_ID: 'race-codex' },
+      'codex',
+    );
+    expect(wrote.code, wrote.label).toBe(0);
+    expect(wrote.body.meta.sessionId, wrote.label).toBe(holder('T7001'));
+    const refused = JSON.parse(readFileSync(join(root, 'refused.json'), 'utf8'));
+    expect(refused.error.fix).toContain("(agent 'lead')");
+    expect(String(notes())).not.toContain('refused');
   }, 180_000);
 
   it('gives another harness a command that works at once after its conversation changed', async () => {
