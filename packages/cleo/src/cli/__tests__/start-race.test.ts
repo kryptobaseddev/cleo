@@ -5,7 +5,15 @@
  */
 import { spawn, spawnSync } from 'node:child_process';
 import { once } from 'node:events';
-import { mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import {
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  realpathSync,
+  rmSync,
+  symlinkSync,
+  writeFileSync,
+} from 'node:fs';
 import { createServer } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -49,6 +57,8 @@ async function run(argv: string[], caller: NodeJS.ProcessEnv = {}, stdin = '') {
     },
     stdio: ['pipe', 'pipe', 'pipe', 'pipe'],
   });
+  // The shell may exit before it reads.
+  child.stdin?.on('error', () => {});
   child.stdin?.end(stdin);
   const read = ['', '', '', ''];
   for (const fd of [1, 2, 3])
@@ -890,6 +900,107 @@ describe('a worker that starts by name only in the lead’s conversation', () =>
     const back = `cleo session resume ${own}`;
     expect(line(wrote, 'W_SESSION_ACTING'), wrote.label).toContain(`run '${back}' to act as`);
   }, 180_000);
+
+  it.each([
+    ['from the start', 'export CLEO_AGENT_ID=lead &&', false],
+    ['only after /clear', '', false],
+    ['from the start, beside another agent', 'export CLEO_AGENT_ID=lead &&', true],
+  ])(
+    'keeps a lead that exported its name in its session after /clear, named %s',
+    async (_when, named, peer) => {
+      if (peer) await insert('ses_20260101000300_dddddd', 'peer', Date.now());
+      const lead = `${named} cleo session start --agent lead >&2 && cleo claim T7001 >&2`;
+      const cleared = 'export CLEO_AGENT_ID=lead CLAUDE_CODE_SESSION_ID=race-cleared';
+      const reads = ['briefing', 'session status', 'current'].map((read) => `cleo ${read} >&2`);
+      const save = 'cleo update T7000 --note cleared';
+      const again = 'export CLAUDE_CODE_SESSION_ID=race-cleared-again';
+      const wrote = await shell(
+        [
+          lead,
+          cleared,
+          ...reads,
+          `${save} >first.json`,
+          'cat first.json >&2',
+          again,
+          ...reads,
+          save,
+        ].join(' && '),
+      );
+      expect(wrote.code, wrote.label).toBe(0);
+      const own = holder('T7001');
+      expect(own).toBeTruthy();
+      expect(wrote.body.meta.sessionId, wrote.label).toBe(own);
+    },
+    180_000,
+  );
+
+  it('gives neither an inherited name nor the old conversation the lead’s session while it runs', async () => {
+    // Each nested program is a process of its own, below the lead's, which still runs.
+    const nested = (conversation: string, name: string) =>
+      `CLAUDE_CODE_SESSION_ID=${conversation} ${root}/claude -c "cleo update T7000 --note ${name} >${name}.json; true" >&2`;
+    const lead = await shell(
+      [
+        'export CLEO_AGENT_ID=lead',
+        'cleo session start --agent lead >&2',
+        'cleo claim T7001 >&2',
+        nested('race-child', 'child'),
+        'export CLAUDE_CODE_SESSION_ID=race-cleared',
+        'cleo update T7001 --note cleared >&2',
+        nested('race-child', 'child-after'),
+        nested('race-conversation', 'old'),
+        'cleo update T7001 --note still-lead',
+      ].join(' && '),
+    );
+    expect(lead.code, lead.label).toBe(0);
+    const own = holder('T7001');
+    expect(lead.body.meta.sessionId, lead.label).toBe(own);
+    for (const name of ['child', 'child-after', 'old']) {
+      const answer = readFileSync(join(root, `${name}.json`), 'utf8');
+      expect(JSON.parse(answer).success, `${name}: ${answer}`).toBe(false);
+    }
+    expect(String(notes())).not.toMatch(/child|old/);
+
+    // The lead's process is gone: its old conversation gets the session back.
+    const old = { CLEO_AGENT_ID: 'lead' };
+    const first = await shell('cleo update T7000 --note back', old);
+    const command = first.code === 0 ? 'true' : `cleo session resume ${own}`;
+    if (first.code !== 0) expect(first.body.error.fix, first.label).toContain(command);
+    const back = await shell(`${command} >&2 && cleo update T7001 --note back`, old);
+    expect(back.code, back.label).toBe(0);
+    expect(back.body.meta.sessionId, back.label).toBe(own);
+  }, 180_000);
+
+  it.each([
+    ['claude', 'CLAUDE_CODE_SESSION_ID', undefined],
+    ['claude', 'CLAUDE_CODE_SESSION_ID', 'lead'],
+  ])(
+    'keeps a lead that exported its session id in its session after /clear: %s, %s, named %s',
+    async (program, conversation, name) => {
+      const caller = { CLAUDE_CODE_SESSION_ID: undefined, [conversation]: 'race-first' };
+      const wrote = await shell(
+        [
+          "id=$(cleo session start --agent lead --field /data/id | tr -d '\"')",
+          'cleo claim T7001 >&2',
+          `export CLEO_SESSION_ID=$id ${conversation}=race-cleared${name ? ` CLEO_AGENT_ID=${name}` : ''}`,
+          ...['briefing', 'session status', 'current'].map((read) => `cleo ${read} >&2`),
+          'cleo update T7001 --note cleared',
+        ].join(' && '),
+        caller,
+        program,
+      );
+      expect(wrote.code, wrote.label).toBe(0);
+      expect(wrote.body.meta.sessionId, wrote.label).toBe(holder('T7001'));
+      // The id alone proves nothing in another process.
+      const other = await shell(
+        'cleo update T7000 --note other',
+        { ...caller, [conversation]: 'race-other', CLEO_SESSION_ID: String(holder('T7001')) },
+        program,
+      );
+      if (other.code === 0)
+        expect(other.body.meta.sessionId, other.label).not.toBe(holder('T7001'));
+    },
+    180_000,
+  );
 
   it('gives the claims back after /clear, with the printed command, in the running process', async () => {
     const wrote = await shell(

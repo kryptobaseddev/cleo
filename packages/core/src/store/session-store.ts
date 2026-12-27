@@ -2058,7 +2058,14 @@ async function matchesCaller(
   if (!(await matchesAgent(session, root, keys, agentId))) return false;
   const provider = keys.find((k) => k.kind === 'provider');
   if (!provider) return true;
-  return (await boundConversations(session.id, root)).every((key) => key === provider.key);
+  if ((await boundConversations(session.id, root)).every((key) => key === provider.key))
+    return true;
+  // `/clear` changes the conversation, not the exported id: naming the session from a process it
+  // recorded proves the caller. A child that inherited the id elsewhere has another process.
+  if (resolveSessionIdFromEnv() !== session.id) return false;
+  const process = keys.find((k) => k.key.startsWith('harness:'))?.key.split(/[#|]/)[0];
+  const stored = (await listSessionBindingKeys([session.id], root)).get(session.id) ?? [];
+  return !!process && stored.some((k) => k.key.split(/[#|]/)[0] === process);
 }
 
 /** Provider conversations that own a binding to the session. */
@@ -2403,6 +2410,19 @@ async function resolveRestartBinding(
   const candidates = matches();
   const [id] = candidates;
   if (!id) return null;
+  // After `/clear` the exported name, in the process the session recorded, still proves the caller:
+  // a new conversation id alone would not, so without the name it is only offered (T15876).
+  if (agent && candidates.length === 1) {
+    const left = await getSession(id, root);
+    const rows = (await listSessionBindingKeys([id], root)).get(id) ?? [];
+    if (left && rows.some((k) => movedOn(k.key, keys)) && (await isLeftBehind(id, root, keys))) {
+      if (!readOnly) {
+        await checkSessionJoin(id, provider, root);
+        await bindResumedSession(id, root);
+      }
+      return { session: left, adopted: false, bindingSource: 'agent' };
+    }
+  }
   // An unbound child in a still-owned provider is not a restarted lead.
   if (provider && (await findHarnessOwner(root, undefined, undefined, keys))) return null;
   const refuse = (
@@ -2509,7 +2529,17 @@ export async function resolveTerminalBinding(
   const resolve = async (): Promise<TerminalBinding | null> => {
     const current = await lookupTerminalBinding(cwd, keys, options);
     if (current || options.skipRestart) return current;
-    return resolveRestartBinding(cwd ?? getProjectRoot(), keys, options.readOnly);
+    try {
+      return await resolveRestartBinding(cwd ?? getProjectRoot(), keys, options.readOnly);
+    } catch (err) {
+      // A read is answered without a session: only a write or a start is refused (T15876).
+      if (options.writeOperation || !(err instanceof CleoError)) throw err;
+      if (err.code !== ExitCode.SESSION_AMBIGUOUS) throw err;
+      const { pushWarning } = await import('../output.js');
+      // @sync-invariant none:local-only a read only reports that the caller has no session
+      pushWarning({ code: 'W_SESSION_DISPUTED', message: `${err.message}. ${err.fix ?? ''}` });
+      return null;
+    }
   };
   if (options.readOnly) return resolve();
   // It may bind, and a caller that writes must not act on another's uncommitted session.
