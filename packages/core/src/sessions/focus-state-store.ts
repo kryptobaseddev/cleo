@@ -348,13 +348,13 @@ export async function requireFocusSessionId(operation: string, cwd?: string): Pr
   await ensureAgentSession(cwd);
   const sessionId = await resolveFocusSessionId(cwd);
   if (sessionId) return sessionId;
-  const { SESSION_UNBOUND_ALTERNATIVES, SESSION_UNBOUND_FIX } = await import(
+  const { SESSION_UNBOUND_ALTERNATIVES, sessionUnboundFix } = await import(
     '../store/session-store.js'
   );
   const { resolveTerminalKeys } = await import('./terminal-identity.js');
   const stableTerminal = resolveTerminalKeys().some((k) => k.kind !== 'ppid');
   throw new CleoError(ExitCode.SESSION_UNBOUND, focusUnboundMessage(operation, stableTerminal), {
-    fix: SESSION_UNBOUND_FIX,
+    fix: sessionUnboundFix(),
     alternatives: [...SESSION_UNBOUND_ALTERNATIVES],
   });
 }

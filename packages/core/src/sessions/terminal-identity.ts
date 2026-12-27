@@ -701,6 +701,29 @@ export function conversationKey(keys: readonly Pick<TerminalKey, 'key'>[]): stri
   return undefined;
 }
 
+/**
+ * Whether the caller's own process recorded this key for an earlier conversation. `/clear` gives a
+ * running Claude Code a new conversation id, and it runs one at a time, so the old one is over
+ * (T15876). Other harnesses may run several in one process: there a live process stays a holder.
+ *
+ * @param key - A recorded binding key.
+ * @param keys - The caller's identity keys.
+ * @returns `true` when only the caller's process, before its `/clear`, held the key.
+ * @task T15876
+ */
+export function movedOn(key: string, keys: readonly TerminalKey[]): boolean {
+  const provider = keys.find((k) => k.kind === 'provider');
+  const own = keys.find((k) => k.key.startsWith('harness:claude:'))?.key.split(/[#|]/)[0];
+  const [process, conversation, more] = key.split('|');
+  return (
+    !!provider &&
+    process === own &&
+    !!conversation?.startsWith(`env:${provider.source}=`) &&
+    conversation !== provider.key &&
+    more === undefined
+  );
+}
+
 /** Hash of a provider key; the file never stores the key itself. */
 export function hintId(providerKey: string): string {
   return createHash('sha256').update(providerKey).digest('hex').slice(0, 32);

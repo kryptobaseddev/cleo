@@ -90,6 +90,7 @@ import { getTaskAccessor } from '../store/data-accessor.js';
 import {
   bindCallingTerminal,
   bindStartedSession,
+  callerMayTake,
   checkSessionSelection,
   commitSessionEnd,
   findNewestEndedSession,
@@ -102,12 +103,13 @@ import {
   resolveBoundSession,
   resolveHarnessParent,
   SESSION_UNBOUND_ALTERNATIVES,
-  SESSION_UNBOUND_FIX,
   type SessionBindingSource,
   type SessionEndCommitted,
   type SessionStartConflicts,
   sessionAdoptedEndMessage,
+  sessionUnboundFix,
   sessionUnboundMessage,
+  startOwnSession,
   unbindSessionTerminals,
 } from '../store/session-store.js';
 import { getDbPath } from '../store/sqlite.js';
@@ -565,12 +567,13 @@ const HELD_VIA_LABEL: Readonly<Record<SessionBindingSource, string>> = {
  * @returns The engine error envelope.
  * @task T12530
  */
-function sessionStartConflictError(
+async function sessionStartConflictError(
   held: SessionStartConflicts['held'],
   blocking: readonly Session[],
   activeCount: number,
   agentHandle: string | undefined,
-): EngineResult<Session & SessionStartWarnings & SessionStartBinding> {
+  projectRoot: string,
+): Promise<EngineResult<Session & SessionStartWarnings & SessionStartBinding>> {
   const counts = { activeSessionCount: activeCount, blockingSessionCount: blocking.length };
   if (held) {
     const id = held.session.id;
@@ -586,17 +589,21 @@ function sessionStartConflictError(
     );
   }
   const conflictId = blocking[0]?.id ?? 'unknown';
+  const mine = blocking[0] ? await callerMayTake(blocking[0], projectRoot) : null;
   // The name itself is taken, so `--agent <handle>` is what just failed: name what works.
   if (agentHandle) {
+    const { shellQuote } = await import('../lib/shell-quote.js');
+    const end = `cleo session end --session ${conflictId}`;
     // @sync-invariant none:local-only Sessions are machine-local; a name conflict stops a start here only.
     return engineError(
       'E_SESSION_CONFLICT',
       `Agent '${agentHandle}' already has an active session (${conflictId}).`,
       {
-        fix:
-          `From the original conversation, run 'cleo session resume ${conflictId}' to continue in it, or replace it: ` +
-          `run 'cleo session end --session ${conflictId}', then 'cleo session start --agent ${agentHandle}'. ` +
-          'If another agent runs under that name, start with a different --agent name.',
+        fix: mine
+          ? `Run 'cleo session resume ${conflictId}' to continue in it, or replace it: ` +
+            `run '${mine === 'end' ? end : `cleo session resume ${conflictId} && ${end}`}', then 'cleo session start --agent ${shellQuote(agentHandle)}'. ` +
+            'If another agent runs under that name, start with a different --agent name.'
+          : `It belongs to another conversation, which may still be running. To work separately, ${await startOwnSession()}`,
         details: { activeSessionId: conflictId, ...counts },
       },
     );
@@ -605,8 +612,8 @@ function sessionStartConflictError(
   // is a scripted way to end SOMEONE ELSE's session. Lead with starting your
   // own (`--agent`) or adopting it if it really is yours.
   const own =
-    ` Start your own session alongside it with '--agent <handle>', or, if it is ` +
-    `yours, bind it here with 'cleo session resume ${conflictId}'.`;
+    ` Start your own session alongside it with '--agent <handle>'` +
+    (mine ? `, or, if it is yours, bind it here with 'cleo session resume ${conflictId}'.` : '.');
   // T12308: sessions leak active — an agent that crashes never ends its own.
   // Past one, name the count and `session gc` instead of a per-session drain.
   const bulk =
@@ -620,8 +627,9 @@ function sessionStartConflictError(
     `An active session already exists (${conflictId}).${own}${bulk}`,
     {
       fix:
-        `Run 'cleo session start --agent <handle> …' to start your own session, or ` +
-        `'cleo session resume ${conflictId}' if it is yours. Do not end another agent's session.` +
+        `To work in a session of your own, ${await startOwnSession()} ` +
+        (mine ? `Or run 'cleo session resume ${conflictId}' if it is yours. ` : '') +
+        `Do not end another agent's session.` +
         (activeCount > 1 ? ` Stale backlog: 'cleo session gc --max-age 1'.` : ''),
       details: { activeSessionId: conflictId, ...counts },
     },
@@ -724,11 +732,12 @@ export async function sessionStart(
       }
       if (conflict.blocking.length > 0) {
         return {
-          refused: sessionStartConflictError(
+          refused: await sessionStartConflictError(
             conflict.held,
             conflict.blocking,
             allActive.length,
             params.agentHandle,
+            projectRoot,
           ),
         };
       }
@@ -742,6 +751,7 @@ export async function sessionStart(
         sessionId,
         projectRoot,
       );
+      let seatDoubt: string | null = null;
       if (owner === 'unknown' || owner?.adopted) {
         const why =
           owner === 'unknown'
@@ -751,11 +761,7 @@ export async function sessionStart(
           other: owner === 'unknown' ? null : owner.session,
           restart: true,
         });
-        pushWarning({
-          // @sync-invariant none:local-only The session starts; only its claim to the machine-local seat is in doubt.
-          code: 'W_LEAD_SEAT_UNVERIFIED',
-          message: `Session ${sessionId} started, but it cannot take the lead seat: ${why}. ${fix}`,
-        });
+        seatDoubt = `Session ${sessionId} started, but it cannot take the lead seat: ${why}. ${fix}`;
       }
 
       // T4959: Chain linking — find most recent ended session for same scope
@@ -869,6 +875,13 @@ export async function sessionStart(
       // when nothing does.
       // T15876: refuses, rolling the start back, when the caller's agent key names another live session.
       const boundTo = await bindStartedSession(sessionId, projectRoot, agentIdentifier);
+      // Said only now: a refused start has not started.
+      if (seatDoubt)
+        pushWarning({
+          // @sync-invariant none:local-only The session starts; only its claim to the machine-local seat is in doubt.
+          code: 'W_LEAD_SEAT_UNVERIFIED',
+          message: seatDoubt,
+        });
       return {
         newSession,
         agentIdentifier,
@@ -920,8 +933,14 @@ export async function sessionStart(
           scope: scopeInput,
           activeSessionId: sessionId,
         });
-      } catch {
-        // Best-effort — briefing failure should not fail session start
+      } catch (error) {
+        // The session has started, so the missing briefing is named, not thrown.
+        pushWarning({
+          // @sync-invariant none:local-only advisory; the session row is already written
+          code: 'W_BRIEFING_UNAVAILABLE',
+          severity: 'warn',
+          message: `The session started without its briefing: ${error instanceof Error ? error.message : String(error)}. Run cleo briefing.`,
+        });
       }
     }
     const instructionDelivery = await deliveryPromise;
@@ -1072,7 +1091,7 @@ export async function sessionEnd(
         const ambiguous = resolveTerminalKeys().find((k) => k.kind === 'ambiguous');
         if (ambiguous) await refuseAmbiguousHarness(ambiguous, projectRoot);
         return engineError('E_SESSION_UNBOUND', sessionUnboundMessage('end the session'), {
-          fix: SESSION_UNBOUND_FIX,
+          fix: sessionUnboundFix(),
           alternatives: [...SESSION_UNBOUND_ALTERNATIVES],
         });
       }
@@ -1816,7 +1835,7 @@ export async function sessionRecordDecision(
       const bound = await resolveBoundSession(projectRoot);
       if (!bound && (await hasActiveSession(projectRoot))) {
         return engineError('E_SESSION_UNBOUND', sessionUnboundMessage('record the decision'), {
-          fix: SESSION_UNBOUND_FIX,
+          fix: sessionUnboundFix(),
           alternatives: [...SESSION_UNBOUND_ALTERNATIVES],
         });
       }

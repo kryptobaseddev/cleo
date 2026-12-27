@@ -1311,7 +1311,7 @@
     "packages/core/src/store/worktree-isolation-guard.ts :: ExitCode.CONFIG_ERROR": 3,
     "packages/core/src/store/writer-lease-schema.ts :: Error": 1,
     "packages/core/src/store/writer-lease.ts :: Error": 3,
-    "packages/core/src/store/writer-lease.ts :: LeaseUnavailableError": 14,
+    "packages/core/src/store/writer-lease.ts :: LeaseUnavailableError": 12,
     "packages/core/src/store/writer-lease.ts :: TypeError": 2,
     "packages/core/src/store/writer-lease.ts :: WriterLeaseRequiredError": 1,
     "packages/core/src/system/backup.ts :: Error": 2,

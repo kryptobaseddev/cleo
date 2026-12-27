@@ -21,7 +21,7 @@ import {
   getSession,
   resolveBoundSessionId,
   resolveSessionForRead,
-  SESSION_UNBOUND_FIX,
+  sessionUnboundFix,
 } from '../store/session-store.js';
 
 /**
@@ -72,7 +72,7 @@ export async function sessionStatus(
         taskWork: null,
         overrideCount: 0,
         unbound: true as const,
-        fix: SESSION_UNBOUND_FIX,
+        fix: sessionUnboundFix(),
       });
     }
     // T11345 — read the per-session focus_state key for the resolved session.

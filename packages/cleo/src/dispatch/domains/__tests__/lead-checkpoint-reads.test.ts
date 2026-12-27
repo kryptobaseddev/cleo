@@ -214,26 +214,26 @@ describe('printed lead commands, through the built CLI (T15649)', () => {
     const other = { PATH: root, CLAUDE_CODE_SESSION_ID: 'harness-2' };
     const start = (env: Record<string, string>) =>
       run(['session', 'start', '--agent', 'the-lead'], env);
+    const refused = (env: Record<string, string>) => {
+      const { status, envelope } = start(env);
+      expect(status).not.toBe(0);
+      expect(envelope).toMatchObject({ success: false, error: { codeName: 'E_SESSION_CONFLICT' } });
+      const fix = envelope.error?.fix ?? '';
+      return [...fix.matchAll(/'(?:export CLEO_AGENT_ID=\S+ && )?(cleo session [^']+)'/g)].map(
+        ([, command = '']) => command,
+      );
+    };
     const first = (start(owner).envelope.data as Session).id;
-    const { status, envelope } = start(other);
-    expect(status).not.toBe(0);
-    expect(envelope).toMatchObject({ success: false, error: { codeName: 'E_SESSION_CONFLICT' } });
-    const fix = envelope.error?.fix ?? '';
-    const commands = [...fix.matchAll(/'(cleo session [^']+)'/g)].map(
-      ([, command = '']) => command,
-    );
+    // Another conversation may neither resume nor end it: it is told only how to work separately.
+    const separate = refused(other);
+    expect(separate).toEqual([expect.stringMatching(/^cleo session start --agent agent-\w+$/)]);
+    expect(runPrinted(separate[0]!, other).status).toBe(0);
+    const commands = refused(owner);
     expect(commands).toEqual([
       `cleo session resume ${first}`,
       `cleo session end --session ${first}`,
       'cleo session start --agent the-lead',
     ]);
-    for (const command of commands.slice(0, 2)) {
-      expect(runPrinted(command, other).envelope, command).toMatchObject({
-        success: false,
-        error: { codeName: 'E_SESSION_UNBOUND' },
-      });
-      expect(runPrinted(command, owner).status, command).toBe(0);
-    }
-    expect(runPrinted(commands[2]!, other).status).toBe(0);
+    for (const command of commands) expect(runPrinted(command, owner).status, command).toBe(0);
   }, 300_000);
 });

@@ -238,7 +238,7 @@ export async function convertStickyToSessionNote(
   }
 
   const { readSessions, saveSessions } = await import('../sessions/index.js');
-  const { hasActiveSession, resolveBoundSession, SESSION_UNBOUND_FIX, sessionUnboundMessage } =
+  const { hasActiveSession, resolveBoundSession, sessionUnboundFix, sessionUnboundMessage } =
     await import('../store/session-store.js');
 
   try {
@@ -258,7 +258,7 @@ export async function convertStickyToSessionNote(
           success: false,
           error: {
             code: 'E_SESSION_UNBOUND',
-            message: `${sessionUnboundMessage('convert the sticky note into a session note')} ${SESSION_UNBOUND_FIX}`,
+            message: `${sessionUnboundMessage('convert the sticky note into a session note')} ${sessionUnboundFix()}`,
           },
         };
       }

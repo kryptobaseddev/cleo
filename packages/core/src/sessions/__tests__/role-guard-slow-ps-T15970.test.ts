@@ -65,7 +65,8 @@ describe.skipIf(process.platform === 'win32')('a slow ps (T15970)', () => {
     await writeFile(join(bin, 'ps'), `#!/bin/sh\n${answer}\n`, { mode: 0o755 });
     vi.stubEnv('PATH', `${bin}:${process.env['PATH']}`);
   };
-  const heldBy = (pid: number) => bindTerminalToSession(ID, root, [provider, harness(pid)]);
+  const heldBy = (pid: number, key = harness(pid)) =>
+    bindTerminalToSession(ID, root, [provider, key]);
   /** One write that names the session (CLEO_SESSION_ID) and one that finds it by conversation. */
   const writes = () =>
     Promise.allSettled([assertSessionHolder(root, ID), assertSessionHolder(root)]);
@@ -98,6 +99,17 @@ describe.skipIf(process.platform === 'win32')('a slow ps (T15970)', () => {
           fix: expect.stringContaining('Run the same command again'),
           details: { duplicateBinding: `unread pid ${process.ppid}` },
         },
+      });
+  }, 60_000);
+
+  it('counts a lead that was resumed by its session id alone as a holder', async () => {
+    await slowPs(30);
+    const { key, ...rest } = harness(process.pid);
+    await heldBy(process.pid, { ...rest, key: `${key}|session:${ID}` });
+    for (const write of await writes())
+      expect(write).toMatchObject({
+        status: 'rejected',
+        reason: { details: { duplicateBinding: `unread pid ${process.ppid}` } },
       });
   }, 60_000);
 

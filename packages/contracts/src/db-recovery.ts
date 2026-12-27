@@ -209,8 +209,11 @@ export interface StoreRepairReceipt {
   files: StoreRepairFile[];
   /** Per-table accounting. */
   tables: Record<string, StoreRepairTable>;
-  /** Commit-message task IDs since the snapshot missing from the repaired store. */
-  missingTaskIds: string[];
+  /**
+   * Commit-message task IDs since the snapshot missing from the repaired store.
+   * `null` when none was found but rows may be lost: unknown, see `missing`.
+   */
+  missingTaskIds: string[] | null;
   /** Extraction failures and unavailable optional tools. */
   diagnostics: string[];
   /** Freshness evidence that triggered a lossless union instead of deletion inference. */
@@ -219,6 +222,38 @@ export interface StoreRepairReceipt {
   recovery?: StoreRepairRecovery;
   /** True only after integrity, foreign-key, and base-count verification. */
   integrityOK: boolean;
+  /** When the damaged main file was last written. */
+  damagedAt?: string;
+  /** Whether rows the store had may be missing from the result (T15933). */
+  possibleLoss?: boolean;
+  /** With `possibleLoss`: what may be missing or wrongly back, and the evidence for it. */
+  missing?: string;
+}
+
+/**
+ * What a damaged store last came to, kept beside it as `<store>.damage.json` (T15933).
+ * `stopped`: opens refuse until `cleo doctor repair-store` runs. `possible-loss`: a repair
+ * could not prove it kept every row, and nobody has acknowledged that yet.
+ */
+export interface StoreDamageNotice {
+  /** Version of this notice format. */
+  version: 1;
+  /** Canonical path of the store. */
+  target: string;
+  /** Whether the store is still damaged, or repaired with possible loss. */
+  state: 'stopped' | 'possible-loss';
+  /** What was found or restored, with counts and dates. */
+  message: string;
+  /** Directory holding the damaged original and the repair receipt. */
+  quarantineDir: string;
+  /** UTC time of the notice. */
+  at: string;
+  /** Identity of the damaged files, so a store changed since is examined again. */
+  signature?: string;
+  /** Who acknowledged the possible loss. */
+  acknowledgedBy?: string;
+  /** UTC time of the acknowledgement. */
+  acknowledgedAt?: string;
 }
 
 /** Inputs for the lossless, copy-only whole-store recovery pipeline. */

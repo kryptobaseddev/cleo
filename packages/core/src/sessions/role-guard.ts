@@ -27,9 +27,16 @@ import type { LeadCrashCheckpoint } from './lead-checkpoint.js';
 import {
   bindingProcess,
   isBindingProcessLive,
+  movedOn,
   resolveTerminalKeys,
   unreadAncestor,
 } from './terminal-identity.js';
+
+/** The key the same process and conversation has without its session's name or id. */
+const withoutAgent = (key: string) =>
+  /^harness:.*\|(agent|session):/.test(key)
+    ? key.replace(/#agent=[^|]*/, '').replace(/\|(agent|session):.*$/, '')
+    : key;
 
 /** Marks a conflict that rests on an incomplete read of the caller, not on a second copy. */
 const UNREAD_CALLER = 'unread pid ';
@@ -139,10 +146,7 @@ async function conflicts(root: string, target?: string) {
     bound.find((row) => row.kind === 'harness' && isUnread(row.key)) ??
     keys.find((k) => k.kind === 'agent' || k.kind === 'provider');
   if (unread !== null && !isUnread(caller?.key ?? '')) {
-    const live = bound.find(
-      ({ key, kind }) =>
-        kind === 'harness' && !key.includes('|session:') && isBindingProcessLive(key),
-    );
+    const live = bound.find(({ key, kind }) => kind === 'harness' && isBindingProcessLive(key));
     if (live)
       duplicates.push({
         role: [...roles.get(live.id)!][0]!,
@@ -152,7 +156,21 @@ async function conflicts(root: string, target?: string) {
         duplicateBinding: UNREAD_CALLER + unread,
       });
   }
-  if (target && caller && !bound.some((row) => row.key === caller.key))
+  // A session started by name or resumed by id beside another is bound under that name or id. A
+  // caller that names it by CLEO_SESSION_ID alone has the bare key of the same process: one copy, not two (T15876).
+  // Never the reverse: a caller with a name of its own is not the unnamed holder.
+  const named = new Set(
+    bound.flatMap((row) => {
+      const bare = withoutAgent(row.key);
+      return bare === row.key ? [] : [`${row.id} ${bare}`];
+    }),
+  );
+  if (
+    target &&
+    caller &&
+    !named.has(`${target} ${caller.key}`) &&
+    !bound.some((row) => row.key === caller.key)
+  )
     bound.push({ id: target, key: caller.key, kind: caller.kind });
   for (const [id, copies] of Map.groupBy(bound, (row) => row.id)) {
     if (copies.length < 2) continue;
@@ -161,9 +179,11 @@ async function conflicts(root: string, target?: string) {
     const scoped = new Set(copies.map((row) => bindingProcess(row.key)?.under));
     let holderBinding: string | undefined;
     for (const { key, kind } of copies) {
-      if (scoped.has(key) || key.includes('|session:')) continue;
+      if (scoped.has(key) || named.has(`${id} ${key}`) || /^(?!harness:).*\|session:/.test(key))
+        continue;
       const pid = bindingProcess(key)?.pid;
-      if (pid && key !== caller?.key && !isBindingProcessLive(key)) continue;
+      if (pid && key !== caller?.key && (movedOn(key, keys) || !isBindingProcessLive(key)))
+        continue;
       // Shared harness servers may host distinct provider conversations on one PID.
       const label =
         pid && holderBinding !== `pid ${pid}`
@@ -301,7 +321,7 @@ export async function assertSessionHolder(
       codeName: 'E_SESSION_DUPLICATE_HOLDER',
       fix: holderBinding
         ? 'Inspect cleo session board --lead. Stop this conversation without ending the shared session.'
-        : `${separate}Inspect cleo session board --lead. If ${holder} is live, end your active copy with cleo session end --session ${id}. Otherwise retry cleo session resume ${id} after ${SESSION_LIVE_TTL_MS / 3_600_000} hours without a heartbeat, or end the stale holder from another session with cleo session end --session ${holder}.`,
+        : `${separate}Inspect cleo session board --lead. If ${holder} is live, end your active copy with cleo session end --session ${id}. Otherwise retry cleo session resume ${id} after ${SESSION_LIVE_TTL_MS / 3_600_000} hours without a heartbeat.`,
     },
   );
 }
