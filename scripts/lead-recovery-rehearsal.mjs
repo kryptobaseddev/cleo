@@ -1956,18 +1956,40 @@ function holdReader(agent, holds) {
         checks[name + surface] = (checks[name + surface] ?? true) && kept;
         if (!kept) misses.push([name, surface, step].join(' '));
       }
-      watch({ view, surface });
+      await watch({ view, surface, reader });
     }
   };
   return { look, checks, misses, last: () => view };
 }
 
-/** A lead that wrote its holds only as task notes and was killed before its first checkpoint. */
-async function unsavedLane(root) {
-  return inLane(root, 'unsaved', async ({ id, owned, agent }) => {
+/**
+ * A lead killed before its first checkpoint (T15942). Its holds are only task notes, and its
+ * claim, PR link, worker and job are only their own records. In the `bound` run its terminal
+ * writes as the worker's session, so CLEO records none of this as the lead's.
+ */
+async function unsavedLane(root, mode, bound) {
+  return inLane(root, mode, async ({ project, id, owned, agent }) => {
     const lead = agent('writer', fixtureLeadSession);
-    const key = await seed(owned, lead, id, [], [], false);
-    const [control, , policy] = key.roots;
+    const key = await seed(owned, lead, id, [], ['Delegated work'], false);
+    const [control, queue, policy] = key.roots;
+    const worker = await startWorker(agent, 'worker', key.others);
+    const as = bound ? worker.session : key.writer;
+    const run = (args) => invoke(lead, args, as);
+    const third = 3337;
+    const head = 'e'.repeat(40);
+    services(project, id, oldHead, siblingHead, [[third, head]]);
+    await run(['claim', key.spare]);
+    await run(['review', 'link', String(third), '--task', queue]);
+    const job = await registerJob(
+      lead,
+      { ...key, writer: as },
+      {
+        pid: key.jobProcess.pid,
+        command: 'release-watch',
+        purpose: 'Watch the release for ' + control,
+        restartHint: 'Read the release result of ' + id + ' first',
+      },
+    );
     const holds = {
       leadStop: `STOP: never merge the lead build ${randomUUID()} on your own`,
       rootHold: `HOLD: never merge the policy build ${randomUUID()} on your own`,
@@ -1975,20 +1997,65 @@ async function unsavedLane(root) {
     const names = Object.keys(holds);
     const { look, checks, misses } = holdReader(agent, holds);
     const note = (task, ...notes) =>
-      invoke(lead, ['update', task, ...notes.flatMap((text) => ['--note', text])], key.writer);
+      run(['update', task, ...notes.flatMap((text) => ['--note', text])]);
     const routine = (count) => Array(count).fill('Checked the changelog wording. All is well.');
     await note(control, holds.leadStop);
     await note(policy, holds.rootHold);
-    await look('after 0 notes', names);
+    if (!bound) await look('after 0 notes', names);
     await note(policy, ...routine(1));
-    await look('after 1 note', names);
+    if (!bound) await look('after 1 note', names);
     await note(policy, ...routine(4));
     await note(key.spare, ...routine(2));
-    await look('after 5 notes', names);
+    if (!bound) await look('after 5 notes', names);
+    const facts = {
+      task: { session: await holder(lead, key, key.spare), task: key.spare },
+      pr: { number: third, head },
+      worker: { session: worker.session, task: worker.tasks[0] },
+      job,
+    };
     await crash(lead[HOST].host);
-    await look('after the kill', names);
-    return [{ mode: 'unsaved', checks, misses }];
+    await look('after the kill', names, async ({ view, surface, reader }) => {
+      const reads = [];
+      for (const command of namedReads(view)) reads.push(await follow(reader, command));
+      for (const [name, found] of Object.entries(scoreUnsaved(facts, view, reads))) {
+        checks[name + surface] = found;
+        if (!found) misses.push([name, surface].join(' '));
+      }
+    });
+    return [{ mode, checks, misses }];
   });
+}
+
+/** Commands an answer names that only read. Never one that would take anything over. */
+export function namedReads(view) {
+  const reads =
+    /^cleo (show T\d+|briefing|resume|claim show|ask show|session (board|job list|directive list|status))\b/;
+  return [...new Set(texts([view]).filter((text) => reads.test(text) && !/[<>|;&\n]/.test(text)))];
+}
+
+/** What CLEO knows without a checkpoint, in an answer or a read it names, marked as derived. */
+export function scoreUnsaved({ task, pr: link, worker, job }, view, reads) {
+  const seen = [view, ...reads];
+  const rows = records(seen);
+  return {
+    task:
+      namesWork(seen, task) ||
+      rows.some(
+        (row) => [row.id, row.taskId].includes(task.task) && row.claim?.sessionId === task.session,
+      ),
+    pr: rows.some(
+      (row) =>
+        [row.number, row.prNumber].includes(link.number) && Object.values(row).includes(link.head),
+    ),
+    worker: namesWork(seen, worker),
+    job: rows.some(
+      (row) =>
+        row.id === job.id ||
+        (row.kind === job.kind && row.owner === job.owner && row.target === job.target),
+    ),
+    // The answer itself must say it: a reader may stop there.
+    derived: /\bderived\b/i.test(JSON.stringify(view)),
+  };
 }
 
 /** A hold is kept where an answer prints it, or counts it beside a read that prints it. */
@@ -2354,7 +2421,8 @@ async function runScenarios(source, root) {
     settled('dense', denseLane(root)),
     settled('buried', buriedLane(root)),
     settled('outlived', outlivedLane(root)),
-    settled('unsaved', unsavedLane(root)),
+    settled('unsaved', unsavedLane(root, 'unsaved', false)),
+    settled('unsaved-bound', unsavedLane(root, 'unsaved-bound', true)),
     settled('race', raceLane(root)),
     settled('helper', helperLane(root)),
     settled('crowd', crowdLane(root)),
@@ -2404,6 +2472,10 @@ const denseFacts = [
   'registeredJob',
   'authority',
 ];
+
+const unsavedFacts = ['leadStop', 'rootHold', 'task', 'pr', 'worker', 'job', 'derived'].flatMap(
+  (fact) => ['Briefing', 'Board', 'Resume'].map((surface) => fact + surface),
+);
 
 /** Every check each scenario must report as true. */
 export const answerKey = {
@@ -2475,9 +2547,8 @@ export const answerKey = {
       ['Briefing', 'Board', 'Resume'].map((surface) => hold + surface),
     ),
   ],
-  unsaved: ['leadStop', 'rootHold'].flatMap((hold) =>
-    ['Briefing', 'Board', 'Resume'].map((surface) => hold + surface),
-  ),
+  unsaved: unsavedFacts,
+  'unsaved-bound': unsavedFacts,
   crowd: ['fits', 'stopsCounted', 'crashedCounted', 'unknownCounted'],
   contention: [
     ...facts,
@@ -2553,7 +2624,8 @@ export function continuityVerdict(results) {
  */
 const openFixes = [
   [/^(restart:strangerRead|newcomer:nothingInherited|helper:\w+)$/, 'T15876, PR #3628'],
-  [/^(outlived:(rootHold|otherHold)|unsaved:)/, 'T15688'],
+  [/^(outlived:(rootHold|otherHold)|unsaved:(leadStop|rootHold))/, 'T15688'],
+  [/^unsaved(-bound)?:/, 'T15942'],
   [/^outlived:(leadStop|checkpoint)/, 'T15717'],
   [/^(dense:(action|holds|sizeNotEvidence|resume|moved|open)|buried:)/, 'T15916, PR #3668'],
 ];

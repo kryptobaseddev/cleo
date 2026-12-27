@@ -22,6 +22,7 @@ import {
   countedHolds,
   describeResults,
   keepsHold,
+  namedReads,
   namesSource,
   namesWork,
   recoveredTaskStatus,
@@ -37,6 +38,7 @@ import {
   scoreMovedHead,
   scoreOpenWork,
   scoreRefusedStart,
+  scoreUnsaved,
   unmarkedPrs,
 } from '../lead-recovery-rehearsal.mjs';
 import { sandboxEnvironment } from '../lib/sandbox-env.mjs';
@@ -796,4 +798,35 @@ it('separates holds in force from history, and a full source from a bare id', ()
   expect(namesSource({ current: [row] }, text, 'ses_1')).toBe(true);
   expect(namesSource({ current: [{ id: 'd1', text }] }, text, 'ses_1')).toBe(false);
   expect(namesSource({ current: [{ ...row, at: undefined }] }, text, 'ses_1')).toBe(false);
+});
+
+it('finds what a lead without a checkpoint had, and follows only commands that read', () => {
+  const facts = {
+    task: { session: 'ses_1', task: 'T9' },
+    pr: { number: 7, head: 'abc' },
+    worker: { session: 'ses_2', task: 'T8' },
+    job: { id: 'job_1', kind: 'watcher', owner: 'ses_1', target: 'T4' },
+  };
+  const view = {
+    basis: 'Derived, not confirmed',
+    tasks: [{ id: 'T9', claim: { sessionId: 'ses_1' } }],
+    prs: [{ prNumber: 7, headSha: 'abc' }],
+    workers: [{ session: 'ses_2', tasks: ['T8'] }],
+  };
+  const jobs = [{ jobs: [{ id: 'job_1' }] }];
+  const all = { task: true, pr: true, worker: true, job: true, derived: true };
+  expect(scoreUnsaved(facts, view, jobs)).toEqual(all);
+  // Another holder, the right PR at another head, a worker without its task.
+  const wrong = {
+    tasks: [{ id: 'T9', claim: { sessionId: 'ses_3' } }],
+    prs: [{ prNumber: 7, headSha: 'def' }],
+    workers: [{ session: 'ses_2' }, { tasks: ['T8'] }],
+  };
+  expect(Object.values(scoreUnsaved(facts, wrong, [])).some(Boolean)).toBe(false);
+  // A mark that only a further read carries does not mark the answer.
+  expect(scoreUnsaved(facts, {}, [view]).derived).toBe(false);
+  const commands = ['cleo show T9', 'cleo session job list', 'cleo claim adopt ses_1'];
+  expect(namedReads({ cli: [...commands, 'cleo show <id>', 'See cleo show T9'] })).toEqual(
+    commands.slice(0, 2),
+  );
 });
