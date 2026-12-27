@@ -28,12 +28,14 @@ import {
   readSync,
   renameSync,
   rmSync,
+  statSync,
   writeFileSync,
   writeSync,
 } from 'node:fs';
 import { hostname } from 'node:os';
-import { dirname } from 'node:path';
+import { dirname, join } from 'node:path';
 import type {
+  StoreDamageNotice,
   StoreRestoreIntent,
   StoreRestoreIntentMarker,
 } from '@cleocode/contracts/db-recovery.js';
@@ -352,6 +354,7 @@ export function writeRestoreMarker(dbPath: string, kind: RestoreMarker['kind']):
 
 /** A corruption error always names the single supported recovery command. */
 export function storeCorruptError(target: string, cause: Error): CleoError {
+  if (cause instanceof CleoError && cause.codeName === 'E_DB_CORRUPT') return cause;
   // @sync-invariant none:local-only refused local file recovery; no replicated row was written
   return new CleoError(ExitCode.FILE_ERROR, `E_DB_CORRUPT: ${target}: ${cause.message}`, {
     codeName: 'E_DB_CORRUPT',
@@ -367,6 +370,74 @@ export function isStoreCorruption(error: Error): boolean {
     ('errcode' in error && typeof error.errcode === 'number' && (error.errcode & 255) === 11) ||
     (error.cause instanceof Error && isStoreCorruption(error.cause))
   );
+}
+
+/** Identity of a store's data files; changes with any write or replacement. */
+function storeSignature(target: string): string {
+  return ['', '-wal']
+    .map((suffix) => {
+      const stat = statSync(target + suffix, { throwIfNoEntry: false });
+      return stat?.size ? `${stat.ino}:${stat.size}:${stat.mtimeMs}` : '';
+    })
+    .join('|');
+}
+
+/** Replace the damage notice beside a store ({@link StoreDamageNotice}). */
+export function writeStoreDamageNotice(
+  notice: Pick<StoreDamageNotice, 'target' | 'state' | 'message' | 'quarantineDir'>,
+): void {
+  const file = `${notice.target}.damage.json`;
+  const temporary = `${notice.target}.damage.${process.pid}.json`;
+  const full: StoreDamageNotice = {
+    version: 1,
+    ...notice,
+    at: new Date().toISOString(),
+    signature: storeSignature(notice.target),
+  };
+  writeFileSync(temporary, `${JSON.stringify(full, null, 2)}\n`, { mode: 0o600 });
+  renameSync(temporary, file);
+}
+
+/**
+ * The notice that still applies to a store: an unacknowledged possible loss, or a stop
+ * whose damaged files have not changed since. Costs one `existsSync` on a sound store.
+ */
+export function readStoreDamageNotice(target: string): StoreDamageNotice | undefined {
+  const file = `${target}.damage.json`;
+  if (!existsSync(file)) return;
+  try {
+    const notice = JSON.parse(readFileSync(file, 'utf8')) as StoreDamageNotice;
+    if (notice.version !== 1 || notice.target !== target) return;
+    if (notice.state === 'possible-loss') return notice;
+    return notice.state === 'stopped' && notice.signature === storeSignature(target)
+      ? notice
+      : undefined;
+  } catch {
+    return;
+  }
+}
+
+/**
+ * Acknowledge a repair's possible loss: the notice moves beside the damaged original,
+ * naming who acknowledged it and when. The original stays.
+ *
+ * @returns The acknowledged notice, or undefined when the store has none.
+ */
+export function acknowledgeStoreLoss(target: string, by: string): StoreDamageNotice | undefined {
+  const notice = readStoreDamageNotice(target);
+  if (notice?.state !== 'possible-loss') return;
+  const acknowledged = {
+    ...notice,
+    acknowledgedBy: by,
+    acknowledgedAt: new Date().toISOString(),
+  };
+  writeFileSync(
+    join(notice.quarantineDir, 'acknowledged-loss.json'),
+    `${JSON.stringify(acknowledged, null, 2)}\n`,
+    { mode: 0o600 },
+  );
+  rmSync(`${target}.damage.json`, { force: true });
+  return acknowledged;
 }
 
 /** Read a validated rollback marker; malformed metadata grants no recovery authority. */
