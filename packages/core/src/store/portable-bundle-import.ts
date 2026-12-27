@@ -196,25 +196,10 @@ export async function detectBundleFormat(bundlePath: string): Promise<'v1' | 'v2
   }
   const version = encryptedBundleVersion(header);
   if (version !== null) return version === STREAM_FORMAT_VERSION ? 'v2' : 'v1';
-  const found: { text: string | null } = { text: null };
   try {
-    await tarList({
-      file: bundlePath,
-      filter: (p) => p === 'manifest.json',
-      onReadEntry: (entry) => {
-        const chunks: Buffer[] = [];
-        entry.on('data', (c: Buffer) => chunks.push(c));
-        entry.on('end', () => {
-          found.text = Buffer.concat(chunks).toString('utf-8');
-        });
-      },
-    });
-  } catch {
-    return 'unknown';
-  }
-  if (found.text === null) return 'unknown';
-  try {
-    const parsed = JSON.parse(found.text) as { format?: unknown; manifestVersion?: unknown };
+    const text = await readBundleManifest(bundlePath);
+    if (text === null) return 'unknown';
+    const parsed = JSON.parse(text) as { format?: unknown; manifestVersion?: unknown };
     if (parsed.format === 'cleo-portable-bundle') return 'v2';
     if (typeof parsed.manifestVersion === 'string' && parsed.manifestVersion.startsWith('1.')) {
       return 'v1';
@@ -223,6 +208,32 @@ export async function detectBundleFormat(bundlePath: string): Promise<'v1' | 'v2
     return 'unknown';
   }
   return 'unknown';
+}
+
+/** Stream through the archive, retaining only the root manifest. Never extract payload files. */
+export async function readBundleManifest(
+  file: string,
+  maxBytes = Infinity,
+): Promise<string | null> {
+  let found = false;
+  let tooLarge = false;
+  const chunks: Buffer[] = [];
+  await tarList({
+    file,
+    filter: (name) => name === 'manifest.json' || name === './manifest.json',
+    onReadEntry: (entry) => {
+      if (entry.type !== 'File' && entry.type !== 'OldFile') return;
+      found = true;
+      chunks.length = 0;
+      if (entry.size > maxBytes) {
+        tooLarge = true;
+        return;
+      }
+      entry.on('data', (chunk: Buffer) => chunks.push(Buffer.from(chunk)));
+    },
+  });
+  if (tooLarge) throw new Error('Bundle manifest exceeds the inspection size limit');
+  return found ? Buffer.concat(chunks).toString('utf8') : null;
 }
 
 function invalidPlacement(): never {

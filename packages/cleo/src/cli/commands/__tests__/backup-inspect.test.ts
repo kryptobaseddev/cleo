@@ -238,6 +238,54 @@ describe('T363 cleo backup inspect', () => {
   // Unencrypted bundle
   // -------------------------------------------------------------------------
 
+  it.each([
+    false,
+    true,
+  ])('T15965 streams portable manifests without reading the archive into a buffer (encrypted %s)', async (encrypted) => {
+    const { encryptFileStream } = await import('@cleocode/core/store/backup-crypto.js');
+    const manifest = buildManifest({
+      manifestVersion: '2.0.0',
+      format: 'cleo-portable-bundle',
+      projects: [{ databases: [{}, {}], files: [{ relPath: 'private-path' }] }],
+      global: null,
+    });
+    const source = path.join(tmpDir, 'plain.tar.gz');
+    const bundle = encrypted ? path.join(tmpDir, 'sealed.tar.gz') : source;
+    fs.writeFileSync(source, buildTarGz(manifest));
+    if (encrypted) {
+      process.env['CLEO_BACKUP_PASSPHRASE'] = 'fixture';
+      await encryptFileStream(source, bundle, 'fixture');
+    }
+    const read = vi.spyOn(fs, 'readFileSync');
+    setFormatContext({ format: 'json', source: 'default', quiet: false });
+    await runInspect(bundle);
+    expect(read.mock.calls.some(([name]) => name === bundle)).toBe(false);
+    expect(process.exitCode).toBe(0);
+    const text = stdoutParts.join('');
+    expect(text).not.toContain('private-path');
+    expect(JSON.parse(text)).toMatchObject({
+      success: true,
+      data: {
+        manifestVersion: '2.0.0',
+        scope: 'project',
+        encrypted,
+        projects: 1,
+        sections: 1,
+        databases: 2,
+        files: 1,
+        manifestHashMatches: true,
+        payloadVerified: false,
+      },
+    });
+  });
+
+  it('T15965 rejects a manifest larger than the inspection limit', async () => {
+    const { readBundleManifest } = await import('@cleocode/core/store/portable-bundle-import.js');
+    const source = path.join(tmpDir, 'manifest.tar.gz');
+    fs.writeFileSync(source, buildTarGz(buildManifest()));
+    await expect(readBundleManifest(source, 16)).rejects.toThrow(/size limit/);
+  });
+
   describe('unencrypted bundle', () => {
     it('prints manifest contents including scope, databases, json files', async () => {
       const bundlePath = writeBundleFile(tmpDir);

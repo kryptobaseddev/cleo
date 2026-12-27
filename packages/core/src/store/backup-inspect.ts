@@ -180,6 +180,32 @@ export function verifyManifestHash(raw: string, manifest: Record<string, unknown
 // Formatting helpers
 // ---------------------------------------------------------------------------
 
+/** Only report manifest metadata. Payload verification belongs to the restore path. */
+export function summarizeBundleManifest(manifest: Record<string, unknown>) {
+  const backup = manifest['backup'] as Record<string, unknown> | undefined;
+  const global = manifest['global'] as Record<string, unknown> | undefined;
+  const projects: unknown[] = Array.isArray(manifest['projects']) ? manifest['projects'] : [];
+  const sections =
+    manifest['format'] === 'cleo-portable-bundle'
+      ? [...projects, global?.['home'], global?.['config']].filter(Boolean)
+      : [manifest];
+  const count = (key: string) =>
+    sections.reduce<number>((n, section) => {
+      const values = (section as Record<string, unknown>)[key];
+      return n + (Array.isArray(values) ? values.length : 0);
+    }, 0);
+  return {
+    manifestVersion:
+      typeof manifest['manifestVersion'] === 'string' ? manifest['manifestVersion'] : null,
+    scope: typeof backup?.['scope'] === 'string' ? backup['scope'] : null,
+    projects: projects.length,
+    sections: sections.length,
+    databases: count('databases'),
+    files: count('files') + count('json'),
+    payloadVerified: false,
+  };
+}
+
 /**
  * Formats a byte count into a human-readable string (B, KB, MB).
  *
