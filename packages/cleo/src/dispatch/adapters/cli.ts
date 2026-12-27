@@ -355,7 +355,7 @@ export async function lookupCliSession(
     const id =
       req?.gateway === 'mutate' && !binding
         ? ((await requireBoundSession(`run ${req.domain}.${req.operation}`))?.id ?? null)
-        : await resolveBoundSessionId(undefined, undefined, { readOnly });
+        : await resolveBoundSessionId(undefined, undefined, { readOnly, reportDispute: !binding });
     // T14996: a session resumed after a crash under the same provider id is reported once.
     for (const notice of takeCrashResumeNotices()) reportSessionNotice(req, notice);
     return id;

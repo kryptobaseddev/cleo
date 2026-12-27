@@ -25,6 +25,7 @@ import {
   and,
   desc,
   eq,
+  gt,
   inArray,
   isNotNull,
   isNull,
@@ -1124,6 +1125,15 @@ interface BindingRow {
 const STARTED_UNDER_OTHER_NAME = 'session-start';
 
 /**
+ * `key_source` of a conversation key whose start, resume or switch checked for an earlier
+ * holder (T15876). A row without it may have been taken from a live lead by an older release.
+ */
+const CONVERSATION_CHECKED = 'conversation-checked';
+
+/** `key_source` of a conversation a named start took from a session CLEO had started itself. */
+const CONVERSATION_FOLLOWED = 'conversation-followed';
+
+/**
  * Read one binding row by key (T12500).
  *
  * @param db - Project DB handle.
@@ -1195,6 +1205,138 @@ async function otherLiveHolder(
   const row = await readBinding(db, key);
   if (!row || row.sessionId === sessionId) return null;
   return (await isSessionProvenGone(row.sessionId, root)) ? null : getSession(row.sessionId, root);
+}
+
+/** The tasks a session holds under a lease that has not expired. */
+async function leasedTasks(
+  db: Awaited<ReturnType<typeof getDb>>,
+  sessionId: string,
+): Promise<string[]> {
+  const t = schema.tasks;
+  const rows = await db
+    .select({ id: t.id })
+    .from(t)
+    .where(and(eq(t.claimedBySession, sessionId), gt(t.leaseExpiresAt, new Date().toISOString())))
+    .orderBy(t.id)
+    .all();
+  return rows.map((row) => row.id);
+}
+
+/** A live session with a prior right to a conversation, and the tasks it holds (T15876). */
+interface ConversationHolder {
+  readonly session: Session;
+  readonly tasks: readonly string[];
+  /** `false`: CLEO started it implicitly and it holds no task, so a named start may follow it. */
+  readonly keeps: boolean;
+}
+
+async function conversationHolder(
+  db: Awaited<ReturnType<typeof getDb>>,
+  session: Session,
+): Promise<ConversationHolder> {
+  const tasks = await leasedTasks(db, session.id);
+  return { session, tasks, keeps: tasks.length > 0 || !isImplicitSession(session) };
+}
+
+/**
+ * The active session a plain call from here acts in through its conversation. One whose harness
+ * died still counts when this caller would resume it: its lead may not have run a command yet.
+ */
+async function currentHolder(
+  db: Awaited<ReturnType<typeof getDb>>,
+  keys: readonly TerminalKey[],
+  sessionId: string,
+  root: string,
+): Promise<ConversationHolder | null> {
+  const { agent, worktree, provider, harnessProcess } = splitTerminalKeys(keys);
+  if (agent || !provider) return null;
+  // In a linked worktree the worktree key decides; a teammate's shared key never moves there.
+  const id = (await readBinding(db, worktree ?? provider))?.sessionId;
+  const holder = id && id !== sessionId ? await getSession(id, root) : null;
+  if (holder?.status !== 'active') return null;
+  if (!(await boundConversations(holder.id, root)).includes(provider.key)) return null;
+  const { verdict } = await crashResumeOf(root, db, holder.id, provider, harnessProcess, worktree);
+  return verdict === 'mismatch' ? null : conversationHolder(db, holder);
+}
+
+/**
+ * The live sessions an older release moved this conversation away from when `session` started,
+ * oldest first (T15649 kept a row for each).
+ */
+async function earlierHolders(
+  db: Awaited<ReturnType<typeof getDb>>,
+  provider: TerminalKey,
+  session: Session,
+  root: string,
+): Promise<ConversationHolder[]> {
+  const t = sessionTerminalBindings;
+  const prefix = `${provider.key}|session:`;
+  const rows = await db
+    .select({ id: t.sessionId })
+    .from(t)
+    .where(and(eq(t.boundByProvider, true), sql`instr(${t.bindingKey}, ${prefix}) = 1`))
+    .all();
+  const found: ConversationHolder[] = [];
+  for (const { id } of rows) {
+    const other = id === session.id ? null : await getSession(id, root);
+    if (other?.status !== 'active' || other.startedAt >= session.startedAt) continue;
+    const holder = await conversationHolder(db, other);
+    // A teammate in its own worktree leaves the same row without ever holding the conversation.
+    const keys = (await listSessionBindingKeys([id], root)).get(id) ?? [];
+    found.push(keys.some((k) => k.kind === 'worktree') ? { ...holder, keeps: false } : holder);
+  }
+  return found.sort((a, b) => a.session.startedAt.localeCompare(b.session.startedAt));
+}
+
+/** A session as a message names it: its id, its agent and the tasks it holds. */
+function describeHolder({ session, tasks }: Pick<ConversationHolder, 'session' | 'tasks'>): string {
+  const name = session.agentIdentifier || session.agentHandle;
+  const who = name
+    ? `agent '${name}'`
+    : isImplicitSession(session)
+      ? 'started automatically'
+      : 'no agent name';
+  return `${session.id} (${who}${tasks.length > 0 ? `, holds ${tasks.join(', ')}` : ''})`;
+}
+
+/**
+ * Report, or for a write refuse or name, a conversation that an older release may have bound to
+ * the wrong session (T15876). Call it before anything is written.
+ */
+async function checkConversation(
+  db: Awaited<ReturnType<typeof getDb>>,
+  provider: TerminalKey,
+  session: Session,
+  root: string,
+  keySource: string,
+  options: SessionResolveOptions,
+): Promise<void> {
+  if (keySource === CONVERSATION_CHECKED) return;
+  if (!options.writeOperation && !options.reportDispute) return;
+  const earlier = await earlierHolders(db, provider, session, root);
+  const rivals = keySource === CONVERSATION_FOLLOWED ? [] : earlier.filter((h) => h.keeps);
+  const name = session.agentIdentifier || session.agentHandle;
+  const { pushWarning } = await import('../output.js');
+  if (rivals.length > 0) {
+    const { shellQuote } = await import('../lib/shell-quote.js');
+    const self = { session, tasks: await leasedTasks(db, session.id) };
+    const reason = `This conversation is bound to session ${describeHolder(self)}, but ${rivals.map(describeHolder).join(' and ')} had it first and is still active, so CLEO cannot tell which one you are.`;
+    const fix = `${rivals.map((h) => `To act as ${h.session.id}, run 'cleo session resume ${h.session.id}'.`).join(' ')} To act as ${session.id}, put 'export ${name ? `CLEO_AGENT_ID=${shellQuote(name)} ` : ''}CLEO_SESSION_ID=${session.id}' before every cleo command.`;
+    if (options.writeOperation)
+      refuseUnbound(options.writeOperation, `Cannot ${options.writeOperation}: ${reason}`, fix);
+    // @sync-invariant none:local-only a read only reports the machine-local binding in dispute
+    pushWarning({ code: 'W_SESSION_DISPUTED', message: `${reason} ${fix}` });
+  } else if (options.writeOperation && name) {
+    const known = earlier.at(-1)?.session.id;
+    const back = known
+      ? `'cleo session resume ${known}'`
+      : `'cleo session list --status active', then 'cleo session resume <id>'`;
+    pushWarning({
+      // @sync-invariant none:local-only the write runs; the line names who it is attributed to
+      code: 'W_SESSION_ACTING',
+      message: `Acting as agent '${name}' in session ${session.id}. If that is not you, run ${back}.`,
+    });
+  }
 }
 
 /**
@@ -1438,12 +1580,16 @@ export async function bindCallingTerminal(sessionId: string, cwd?: string): Prom
  *
  * @param sessionId - The started / resumed / switched-to session.
  * @param cwd - Working directory for DB resolution.
+ * @param keys - Identity keys, most specific first (defaults to the live terminal's).
+ * @param conversationSource - The `key_source` to record on the conversation key.
  * @returns Bound key kinds, most specific first.
  * @task T14869
  */
 export async function bindCallingTerminalKinds(
   sessionId: string,
   cwd?: string,
+  keys: readonly TerminalKey[] = resolveTerminalKeys(),
+  conversationSource = CONVERSATION_CHECKED,
 ): Promise<TerminalKeyKind[]> {
   try {
     const envId = resolveSessionIdFromEnv();
@@ -1451,7 +1597,16 @@ export async function bindCallingTerminalKinds(
     // naming an ended row must not stop the new session from being bound —
     // unbound, it would block every terminal's start as unclaimed.
     if (envId !== null && (await getSession(envId, cwd))?.status === 'active') return [];
-    const bound = await bindTerminalToSession(sessionId, cwd);
+    const bound = await bindTerminalToSession(sessionId, cwd, keys);
+    const conversation = bound.find((k) => k.kind === 'provider');
+    if (conversation) {
+      const t = sessionTerminalBindings;
+      (await getDb(cwd))
+        .update(t)
+        .set({ keySource: conversationSource })
+        .where(and(eq(t.bindingKey, conversation.key), eq(t.sessionId, sessionId)))
+        .run();
+    }
     return [...new Set(bound.map((k) => k.kind))];
   } catch {
     // Best-effort — without a binding, mutations from this terminal are
@@ -1469,6 +1624,9 @@ export async function bindCallingTerminalKinds(
  * session, and one named differently from `CLEO_AGENT_ID` must end up holding it, or its
  * own caller could not resolve it.
  *
+ * A start never takes the conversation from another live session either: the new session gets
+ * its own agent key in it, and a warning says how the caller names itself.
+ *
  * @param sessionId - The inserted session.
  * @param root - Project root.
  * @param name - The agent name the session was started under.
@@ -1481,15 +1639,28 @@ export async function bindStartedSession(
   root: string,
   name: string | null,
 ): Promise<TerminalKeyKind[]> {
-  const key = ownAgentKey(resolveTerminalKeys());
   const db = await getDb(root);
+  let keys: readonly TerminalKey[] = resolveTerminalKeys();
+  const current = await currentHolder(db, keys, sessionId, root);
+  const provider = keys.find((k) => k.kind === 'provider');
+  const own = name?.trim();
+  if (current?.keeps && provider && own)
+    keys = [{ ...provider, key: `${provider.key}|agent:${own}`, kind: 'agent' }, ...keys];
+  const key = ownAgentKey(keys);
   const holder = key ? await otherLiveHolder(db, key, sessionId, root) : null;
   // While serving a connection the keys are the host's: leave a held one alone.
-  if (isServingConnection()) return holder ? [] : bindCallingTerminalKinds(sessionId, root);
+  if (isServingConnection())
+    return holder || current ? [] : bindCallingTerminalKinds(sessionId, root);
   const caller = process.env['CLEO_AGENT_ID']?.trim();
   const crossed = Boolean(caller && name && name !== caller);
   if (!holder) {
-    const bound = await bindCallingTerminalKinds(sessionId, root);
+    const bound = await bindCallingTerminalKinds(
+      sessionId,
+      root,
+      keys,
+      current ? CONVERSATION_FOLLOWED : CONVERSATION_CHECKED,
+    );
+    if (current && own && bound.length > 0) await reportKeptConversation(sessionId, own, current);
     if (!crossed) return bound;
     const t = sessionTerminalBindings;
     const marked =
@@ -1506,7 +1677,7 @@ export async function bindStartedSession(
   throw new CleoError(
     ExitCode.SESSION_EXISTS,
     holder
-      ? `CLEO_AGENT_ID=${caller} already has an active session (${holder.id}, agent '${holder.agentIdentifier || holder.agentHandle || caller}'); starting '${name ?? caller}' under the same CLEO_AGENT_ID would take over its binding.`
+      ? `CLEO_AGENT_ID=${caller ?? own} already has an active session (${holder.id}, agent '${holder.agentIdentifier || holder.agentHandle || caller || own}'); starting '${name ?? caller}' under the same CLEO_AGENT_ID would take over its binding.`
       : `A session named '${name}' could not be bound to CLEO_AGENT_ID=${caller}, so this caller could not use it.`,
     {
       codeName: 'E_SESSION_CONFLICT',
@@ -1521,6 +1692,25 @@ export async function bindStartedSession(
       },
     },
   );
+}
+
+/** Say in a start's answer who has the conversation now, and the command for each way on. */
+async function reportKeptConversation(
+  sessionId: string,
+  name: string,
+  current: ConversationHolder,
+): Promise<void> {
+  const { pushWarning } = await import('../output.js');
+  const { shellQuote } = await import('../lib/shell-quote.js');
+  const other = describeHolder(current);
+  const back = `run 'cleo session resume ${current.session.id}'`;
+  pushWarning({
+    // @sync-invariant none:local-only the start succeeds; the line names who has the local conversation
+    code: 'W_SESSION_CONVERSATION',
+    message: current.keeps
+      ? `Session ${sessionId} started, but this conversation stays with ${other}, so a plain cleo command acts as that session. To work as '${name}', put 'export CLEO_AGENT_ID=${shellQuote(name)}' before every cleo command. To stay in ${current.session.id}, ${back}.`
+      : `Session ${sessionId} (agent '${name}') took this conversation over from ${other}. If that session is yours, ${back}.`,
+  });
 }
 
 /**
@@ -2088,6 +2278,14 @@ async function lookupTerminalBinding(
               worktree,
             );
             if (resume.verdict === 'mismatch') return null;
+            await checkConversation(
+              db,
+              provider,
+              session,
+              scope.worktreeRoot,
+              own.keySource,
+              options,
+            );
             if (resume.verdict === 'resume' && !readOnly) {
               await checkSessionJoin(session.id, provider);
               await recordCrashResume(scope.worktreeRoot, session.id, resume, harnessProcess);
@@ -3133,6 +3331,8 @@ async function ownEnvSessionId(
 export interface SessionResolveOptions {
   /** Refuse an explicit identity conflict on a write. Reads report no binding. */
   readonly writeOperation?: string;
+  /** Warn when an earlier live session disputes the caller's conversation (T15876). */
+  readonly reportDispute?: boolean;
   /** Explicit inspection must not depend on resolving an ambiguous restart. */
   readonly skipRestart?: boolean;
   /**
@@ -3154,7 +3354,7 @@ export interface ReadSessionResolution {
 
 /** Read the caller's session without substituting a peer's active row. */
 export async function resolveSessionForRead(cwd?: string): Promise<ReadSessionResolution> {
-  const bound = await resolveBoundSession(cwd);
+  const bound = await resolveBoundSession(cwd, undefined, { reportDispute: true });
   return bound
     ? { session: bound.session, unbound: false, bindingSource: bound.bindingSource ?? bound.via }
     : { session: null, unbound: true };
@@ -3455,7 +3655,9 @@ export function sessionAdoptedEndMessage(sessionId: string): string {
 export async function requireOwnedSessionForEnd(cwd?: string): Promise<Session | null> {
   const scope = captureProjectScope(cwd ?? getProjectRoot(), worktreeScope.getStore());
   return worktreeScope.run(scope, async () => {
-    const bound = await resolveBoundSession(scope.worktreeRoot);
+    const bound = await resolveBoundSession(scope.worktreeRoot, undefined, {
+      writeOperation: 'end the session',
+    });
     if (bound?.adopted) {
       throw new CleoError(ExitCode.SESSION_UNBOUND, sessionAdoptedEndMessage(bound.session.id), {
         fix: `Run 'cleo session end --session ${bound.session.id}' only if ending the shared session is intended.`,

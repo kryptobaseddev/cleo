@@ -961,6 +961,12 @@ export async function sessionStart(
       ...(storeSafetyWarning ? { storeSafetyWarnings: [storeSafetyWarning] } : {}),
       boundTo,
       ...(boundTo.length === 0 ? { exportCommand: `export CLEO_SESSION_ID=${sessionId}` } : {}),
+      // T15876: the conversation stayed with its holder; only this name reaches the new session.
+      ...(boundTo.includes('agent') && agentIdentifier && !process.env['CLEO_AGENT_ID']
+        ? {
+            exportCommand: `export CLEO_AGENT_ID=${(await import('../lib/shell-quote.js')).shellQuote(agentIdentifier)}`,
+          }
+        : {}),
       ...(params.briefing ? {} : { _next: { briefing: 'cleo briefing' } }),
     };
 
