@@ -271,7 +271,7 @@ describe('per-agent claim identity in one shared harness session (T14269)', () =
         success: false,
         error: {
           code: 'E_SESSION_CONFLICT',
-          fix: expect.stringContaining('CLEO_AGENT_ID=worker cleo session start --agent worker'),
+          fix: expect.stringContaining('export CLEO_AGENT_ID=worker && cleo session start --agent worker'),
           details: { callerAgent: 'lead', requestedAgent: 'worker', activeSessionId: lead },
         },
       });

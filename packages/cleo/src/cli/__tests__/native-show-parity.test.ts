@@ -1446,7 +1446,7 @@ describe.runIf(posix && nativeBin !== null && nodeCli !== null)(
       const lead = startBoundSession(project, 'lead', leadEnv);
       const refused = runNode(project, fixtureHome, startArgs('worker'), leadEnv);
       expect(refused.status, refused.stdout).not.toBe(0);
-      expect(refused.stdout).toContain('CLEO_AGENT_ID=worker cleo session start --agent worker');
+      expect(refused.stdout).toContain('export CLEO_AGENT_ID=worker && cleo session start --agent worker');
       expect(shownTo(leadEnv)).toBe(lead);
 
       const workerEnv = { ...conversation, CLEO_AGENT_ID: 'worker' };
