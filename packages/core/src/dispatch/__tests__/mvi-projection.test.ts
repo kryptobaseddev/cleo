@@ -311,6 +311,51 @@ it('retains nested entry points after the smaller middleware cap and an unshrink
   expect(essential.registeredJobs.preview).toHaveLength(4);
 });
 
+it('T15942 fits task-note holds, an owner wait and the recovery warning in the smaller fallback', () => {
+  const read = 'cleo session board --lead --crash-checkpoint';
+  const leadCheckpoint = {
+    ownerWait: { state: 'unknown', read },
+    text: 'Derived from local records, unconfirmed. No saved lead action.',
+    freshness: 'unknown',
+    recovery: { read },
+  };
+  const resume = {
+    projectAnchors: {
+      roots: [{ reference: { id: 'T10' } }],
+      standingHolds: {
+        total: 1,
+        notes: [{ taskId: 'T10', beforeNote: 1, text: 'HOLD until T11 is verified.' }],
+      },
+    },
+    totals: { all: 50 },
+    open: { active: 2 },
+    next: 'cleo resume',
+    leadCheckpoint,
+  };
+  const recovery = {
+    read,
+    intent: null,
+    tasks: ['T10'],
+    workers: ['worker-10'],
+    jobs: ['job-10'],
+    mail: [{ id: '01MAIL', subject: 'Review the hold before proceeding' }],
+    openPrHeads: [{ number: 12, headRefOid: 'a'.repeat(40) }],
+    available: { tasks: 1, workers: 1, jobs: 1, mail: 1 },
+    omitted: { tasks: 0, workers: 0, jobs: 0, mail: 0 },
+  };
+  const cut = capEnvelopeData(
+    {
+      resume: { ...resume, leadCheckpoint: { ...leadCheckpoint, recovery } },
+      ...Object.fromEntries(Array.from({ length: 400 }, (_, i) => ['x' + i, i])),
+    },
+    { fullView: 'cleo briefing --full', capBytes: 1024 },
+  );
+  expect(cut.bytes).toBeLessThanOrEqual(1024);
+  expect(cut.data).toMatchObject({ resume, _capped: { trimmed: ['/'] } });
+  expect(cut.data).toHaveProperty('resume.leadCheckpoint.recovery', { read });
+  expect(recovery.tasks).toEqual(['T10']);
+});
+
 it('keeps ranked memory and whole fetch commands through both startup paths (T15394)', () => {
   const lesson = {
     id: 'O-17',

@@ -115,6 +115,78 @@ describe('briefing _withheldFetch (T15051)', () => {
   });
 });
 
+it.each([
+  'preview',
+  'fallback',
+])('T15942 keeps derived recovery on a default briefing (%s)', async (mode) => {
+  const read = 'cleo session board --lead --crash-checkpoint';
+  const text = 'Derived from local records, unconfirmed. No saved lead action.';
+  const ownerWait =
+    mode === 'fallback'
+      ? { state: 'unknown', read }
+      : {
+          state: 'pending',
+          provider: 'codex',
+          sessionId: 'ses_lead',
+          since: meta.timestamp,
+          count: 1,
+        };
+  const standingHolds = {
+    total: 1,
+    notes: [{ taskId: 'T10', beforeNote: 2, text: 'STOP until the owner replies.' }],
+    check: 'Read the task note before acting.',
+  };
+  const essential = {
+    projectAnchors: { roots: [{ reference: { id: 'T10' } }], standingHolds },
+    totals: { all: 127 },
+    open: { active: 3 },
+    next: 'cleo resume',
+  };
+  const leadCheckpoint = {
+    ownerWait,
+    at: null,
+    minutes: null,
+    text,
+    freshness: 'unknown',
+    externalAt: null,
+    externalMinutes: null,
+    externalText: null,
+    recovery:
+      mode === 'fallback'
+        ? { read }
+        : {
+            read,
+            intent: null,
+            mail: Array.from({ length: 3 }, () => ({ subject: 'notice'.repeat(600) })),
+          },
+  };
+  const result = await createBudgetEnforcement()(
+    { ...briefingRequest(), params: {} },
+    async () => ({
+      success: true,
+      meta: { ...meta },
+      data: {
+        lastSession: null,
+        resume: { ...essential, leadCheckpoint },
+        ...(mode === 'fallback' &&
+          Object.fromEntries(Array.from({ length: 1500 }, (_, i) => ['z' + i, i]))),
+      },
+    }),
+  );
+  expect(result.success).toBe(true);
+  expect(result.meta['_budgetEnforcement']).toMatchObject({ budget: 4000, withinBudget: true });
+  expect(Buffer.byteLength(JSON.stringify(result.data))).toBeLessThanOrEqual(8192);
+  if (mode === 'fallback') expect(result.data).toHaveProperty('_capped.trimmed', ['/']);
+  expect(result.data).toMatchObject({
+    resume: {
+      ...essential,
+      leadCheckpoint: { ownerWait, text, freshness: 'unknown', recovery: { read } },
+    },
+    _truncated: true,
+    _withheldFetch: { resume: 'cleo briefing inject --section resume' },
+  });
+});
+
 it('keeps a cold project entry point through both real caps, including fetch metadata (T15163)', async () => {
   const anchorInput = {
     projectAnchors: {
