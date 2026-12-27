@@ -1231,7 +1231,7 @@ export const OPERATIONS: OperationDef[] = [
     domain: 'session',
     operation: 'directive.list',
     description:
-      'List standing lead directives with their state: current, superseded or retired. Read only.',
+      'List standing lead directives and the STOPs and HOLDs in task notes with their state: current, superseded or retired. Read only.',
     tier: 1,
     idempotent: true,
     sessionRequired: false,
@@ -4928,13 +4928,19 @@ export const OPERATIONS: OperationDef[] = [
     gateway: 'mutate',
     domain: 'session',
     operation: 'directive.retire',
-    description: 'Withdraw a current standing directive. It stays listed as retired.',
+    description:
+      'Withdraw a current standing directive, or the STOP or HOLD of one task note. It stays listed as retired.',
     tier: 1,
     idempotent: false,
     sessionRequired: false,
     requiredParams: ['id', 'reason'],
     params: [
-      { name: 'id', type: 'string', required: true, description: 'Current directive id' },
+      {
+        name: 'id',
+        type: 'string',
+        required: true,
+        description: 'Current directive id, or <taskId>#<note number> for a hold in a task note',
+      },
       { name: 'reason', type: 'string', required: true, description: 'Why it no longer applies' },
     ] satisfies ParamDef[],
     mcpExposed: true,
