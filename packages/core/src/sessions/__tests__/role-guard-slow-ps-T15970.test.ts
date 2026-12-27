@@ -13,7 +13,11 @@ import {
   requireBoundSession,
 } from '../../store/session-store.js';
 import { assertSessionHolder, resumeAsHolder } from '../role-guard.js';
-import { CALLER_START_KEY, TERMINAL_KEY_SOURCES } from '../terminal-identity.js';
+import {
+  CALLER_START_KEY,
+  LAUNCHER_PARENT_KEY,
+  TERMINAL_KEY_SOURCES,
+} from '../terminal-identity.js';
 
 const ID = 'ses_20261227090000_lead01';
 const START = 'Sun Dec 27 05:49:21 2026';
@@ -55,6 +59,7 @@ describe.skipIf(process.platform === 'win32')('a slow ps (T15970)', () => {
 
   afterEach(async () => {
     Reflect.deleteProperty(globalThis, CALLER_START_KEY);
+    Reflect.deleteProperty(globalThis, LAUNCHER_PARENT_KEY);
     vi.unstubAllEnvs();
     const { closeAllDatabases } = await import('../../store/sqlite.js');
     await closeAllDatabases();
@@ -127,6 +132,42 @@ describe.skipIf(process.platform === 'win32')('a slow ps (T15970)', () => {
       await heldBy(process.ppid, { ...rest, key: key.replace(`|${provider.key}`, agent) });
       expect(await writes()).toMatchObject(allowed);
     });
+  });
+
+  describe.each([
+    ['fails', 'exit 1'],
+    ['never answers', 'sleep 30'],
+  ])('behind the launcher when ps %s', (_how, script) => {
+    const passed = (value: string) => Reflect.set(globalThis, LAUNCHER_PARENT_KEY, value);
+
+    it('knows the holder by the parent the launcher passed', async () => {
+      await fakePs(script);
+      await heldBy(process.pid);
+      passed(`${process.ppid}:${process.pid}`);
+      expect(await writes()).toMatchObject(allowed);
+    }, 60_000);
+
+    it.each([
+      ['a second copy, whose launcher passes its own parent', () => `${process.ppid}:${process.ppid}`],
+      ['a value inherited from another launcher', () => `${process.pid}:${process.pid}`],
+      ['a malformed value', () => `${process.ppid}:${process.pid}:1`],
+    ])('refuses %s', async (_what, value) => {
+      await fakePs(script);
+      await heldBy(process.pid);
+      passed(value());
+      for (const write of await writes())
+        expect(write).toMatchObject({
+          status: 'rejected',
+          reason: { details: { duplicateBinding: `unread pid ${process.ppid}` } },
+        });
+    }, 60_000);
+  });
+
+  it('believes a working ps, not the launcher', async () => {
+    await slowPs(0);
+    await heldBy(process.pid);
+    Reflect.set(globalThis, LAUNCHER_PARENT_KEY, `${process.ppid}:${process.pid}`);
+    for (const write of await writes()) expect(write).toMatchObject({ status: 'rejected' });
   });
 
   it('refuses another conversation of the holder process when ps fails', async () => {

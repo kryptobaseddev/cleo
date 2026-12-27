@@ -80,6 +80,15 @@ enforceNodeVersion();
 // exists, drop it from the environment so no spawned tool inherits it.
 releaseCliThreadpoolEnv();
 
+// T15970: who started this process's launcher, for the identity walk when `ps` fails
+// (LAUNCHER_PARENT_KEY in core terminal-identity.ts). No child inherits it.
+Reflect.set(
+  globalThis,
+  Symbol.for('cleocode.sessions.launcherParent'),
+  process.env['CLEO_LAUNCHER_PARENT'],
+);
+delete process.env['CLEO_LAUNCHER_PARENT'];
+
 // T13126 — answer the module resolutions that dominate CLI startup without
 // Node re-parsing each package's whole `exports` map per import edge
 // (nodejs/node#66485). Every command module and all of CORE arrive through

@@ -600,9 +600,13 @@ const SLOW_ROW_TIMEOUT_MS = 5000;
 /**
  * {@link readProcessRow}, with `undefined` for a `ps` that ran and named no process, failed or
  * never answered in time. Whether the pid runs is then for {@link isPidAlive} to say. A `ps` that
- * did not start or was killed gets one more try.
+ * did not start or was killed gets one more try. `patient`: wait once longer after a timeout.
  */
-function queryProcessRow(pid: number, retry = true): ProcessRow | null | undefined {
+function queryProcessRow(
+  pid: number,
+  retry = true,
+  patient = true,
+): ProcessRow | null | undefined {
   if (process.platform === 'win32' || !Number.isInteger(pid) || pid <= 1) return null;
   try {
     const out = execFileSync(
@@ -632,9 +636,9 @@ function queryProcessRow(pid: number, retry = true): ProcessRow | null | undefin
     if (code === 'ENOENT' || code === 'EACCES' || code === 'EPERM') return null;
     if (code !== 'ETIMEDOUT') {
       const exited = error instanceof Error && 'status' in error && error.status !== null;
-      return retry && !exited ? queryProcessRow(pid, false) : undefined;
+      return retry && !exited ? queryProcessRow(pid, false, patient) : undefined;
     }
-    if (rowTimeoutMs >= SLOW_ROW_TIMEOUT_MS) return undefined;
+    if (!patient || rowTimeoutMs >= SLOW_ROW_TIMEOUT_MS) return undefined;
     rowTimeoutMs = SLOW_ROW_TIMEOUT_MS;
     return queryProcessRow(pid);
   }
@@ -1439,9 +1443,31 @@ function memoLive<T>(memo: LiveMemo<T>, key: string, compute: () => T): T {
   return value;
 }
 
-/** {@link readProcessRow}, at most once per pid for the live caller. */
+/**
+ * Set on `globalThis` by the CLI entry to what its launcher passed in `CLEO_LAUNCHER_PARENT`:
+ * `<launcher pid>:<pid of the launcher's parent>` (T15970).
+ */
+export const LAUNCHER_PARENT_KEY: unique symbol = Symbol.for('cleocode.sessions.launcherParent');
+
+/** The parent of the launcher that started this process; an inherited value names another launcher. */
+function launcherParent(): number | null {
+  const passed = Reflect.get(globalThis, LAUNCHER_PARENT_KEY);
+  const match = typeof passed === 'string' ? /^(\d+):(\d+)$/.exec(passed) : null;
+  return match && Number(match[1]) === process.ppid ? Number(match[2]) : null;
+}
+
+/**
+ * {@link readProcessRow}, at most once per pid for the live caller. CLEO's launcher stands between
+ * the CLI and its caller: when `ps` cannot read it, the walk goes on at the parent it passed.
+ */
 function readLiveRow(pid: number): ProcessRow | null {
-  return memoLive(liveRows, String(pid), () => queryProcessRow(pid)) ?? null;
+  const read = (): ProcessRow | null | undefined => {
+    const parent = pid === process.ppid ? launcherParent() : null;
+    if (parent === null) return queryProcessRow(pid);
+    const launcher = { pid, ppid: parent, startedAt: '', command: 'cleo' };
+    return queryProcessRow(pid, true, false) ?? { entry: launcher, args: null };
+  };
+  return memoLive(liveRows, String(pid), read) ?? null;
 }
 
 /**
