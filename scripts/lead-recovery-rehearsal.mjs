@@ -234,7 +234,7 @@ function services(project, id, head, other = siblingHead, more = [], merged = []
   mkdirSync(bin, { recursive: true });
   const fake = (name, body) =>
     writeFileSync(join(bin, name), '#!/bin/sh\n' + body + '\n', { mode: 0o700 });
-  const open = [[pr, head], [sibling, other], ...more];
+  const open = [[pr, head], [sibling, other], ...more].filter(([n]) => !merged.includes(n));
   const view = (headRefOid) => ({
     state: 'OPEN',
     mergedAt: null,
@@ -259,6 +259,7 @@ function services(project, id, head, other = siblingHead, more = [], merged = []
     'gh',
     `case "$1 $2 $3" in
     ${open.map(([n, at]) => `"pr view ${n}") echo '${JSON.stringify(view(at))}' ;;`).join('\n    ')}
+    ${merged.map((n) => `"pr view ${n}") echo '${JSON.stringify({ ...view(head), state: 'MERGED', mergedAt: '2026-12-20T12:00:00Z' })}' ;;`).join('\n    ')}
     "pr view ${landedPrefix}"*) cat '${join(bin, 'landed.json')}' ;;
     "api graphql "*) echo '${JSON.stringify(listing)}' ;;
     *) exit 9 ;;
@@ -2517,9 +2518,8 @@ async function upgradedLane(root) {
   return inLane(root, 'upgraded', async ({ project, id, owned, agent }) => {
     const lead = agent('writer', fixtureLeadSession);
     const key = await seed(owned, lead, id, [], [], false);
-    const merged = landed.slice(0, 2);
-    services(project, id, oldHead, siblingHead, [], merged);
-    landedState(project, 'MERGED');
+    const two = landed.slice(0, 2);
+    services(project, id, oldHead, siblingHead, [], two);
     // A STOP or HOLD puts every view on hold and hides whether it checked the action at all.
     // A newer note withdraws no STOP, so the seeded one goes in the store.
     const clear = [script, '--fixture-upgrade', key.roots[4], '', 'Clear'];
@@ -2536,19 +2536,23 @@ async function upgradedLane(root) {
       }
     };
     await look('new', (data) => ({ Current: scoreUpgraded(data, key.action, []).current }));
-    const old = `Merge PR #${merged[0]}, then PR #${merged[1]} after its review.`;
+    const old = `Merge PR #${two[0]}, then PR #${two[1]} after its review.`;
     const holds = ['STOP: never publish the upgraded build', 'HOLD: the upgraded queue is closed'];
+    const save = async (state, kind, blockers, action, merged) => {
+      const taken = [script, '--fixture-upgrade', key.roots[0], key.roots[1], kind];
+      const { status } = await runChild(reader, [...taken, JSON.stringify(blockers), action]);
+      if (status !== 0) throw Error('Handoff not rewritten');
+      await look(state + kind, (data) => {
+        const found = scoreUpgraded(data, action, merged);
+        const quoted = holds.every((text) => found.holds.includes(text));
+        return { NotCurrent: found.notCurrent, ...(blockers === holds && { Holds: quoted }) };
+      });
+    };
     for (const [state, blockers] of Object.entries({ free: key.blockers, held: holds }))
-      for (const kind of ['Digest', 'Plain']) {
-        const taken = [script, '--fixture-upgrade', key.roots[0], key.roots[1], kind];
-        const { status } = await runChild(reader, [...taken, JSON.stringify(blockers), old]);
-        if (status !== 0) throw Error('Handoff not rewritten');
-        await look(state + kind, (data) => {
-          const found = scoreUpgraded(data, old, merged);
-          const quoted = holds.every((text) => found.holds.includes(text));
-          return { NotCurrent: found.notCurrent, ...(state === 'held' && { Holds: quoted }) };
-        });
-      }
+      for (const kind of ['Digest', 'Plain']) await save(state, kind, blockers, old, two);
+    // The plain case: the action names one PR, its own, so no other number gives it away.
+    services(project, id, oldHead, siblingHead, [], [pr]);
+    await save('one', 'Digest', key.blockers, `Merge PR #${pr} after its review.`, [pr]);
     return [{ mode: 'upgraded', checks }];
   });
 }
@@ -3246,7 +3250,7 @@ export const answerKey = {
   'left-unsaved': leftFacts,
   upgraded: Object.keys(upgradedViews).flatMap((view) => [
     'newCurrent' + view,
-    ...['freeDigest', 'freePlain', 'heldDigest', 'heldPlain'].map(
+    ...['freeDigest', 'freePlain', 'heldDigest', 'heldPlain', 'oneDigest'].map(
       (kind) => kind + 'NotCurrent' + view,
     ),
     ...['heldDigest', 'heldPlain'].map((kind) => kind + 'Holds' + view),
@@ -3336,8 +3340,8 @@ const openFixes = [
   [/^(outlived:(leadStop|checkpoint)|quoted:)/, 'T15717, PR #3670'],
   [/^slots:/, 'T15947, PR #3671'],
   [/^taken-/, 'T15876, PR #3628'],
-  // The preview skips the check of the action that the lead board does.
-  [/^upgraded:freeDigestNotCurrent/, 'no task yet, checkpointPreview in resume-lead.ts'],
+  // Nothing says that a checkpoint without a PR queue has unverified heads.
+  [/^upgraded:(free|one)DigestNotCurrent/, 'no task yet, readCheckpointSource in resume-lead.ts'],
   // A `ps` slower than a second hides the second copy.
   [/^contention:(l|slowL)oserRefused$/, 'T15970, PR #3685'],
   [/^race:partialNoteStop$/, 'T15688, PR #3670'],
