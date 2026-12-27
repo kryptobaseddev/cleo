@@ -5,7 +5,16 @@
  */
 import { spawn, spawnSync } from 'node:child_process';
 import { once } from 'node:events';
-import { mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import {
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  realpathSync,
+  rmSync,
+  symlinkSync,
+  writeFileSync,
+} from 'node:fs';
 import { createServer } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -976,6 +985,61 @@ describe('a worker that starts by name only in the lead’s conversation', () =>
     await leadSwitchesBack(`cleo session resume ${lead}`, lead);
     workerIsIntact();
   }, 180_000);
+
+  it.each([
+    ['the same conversation', 'race-worker', ''],
+    // Refused until the resume the refusal prints.
+    ['a new conversation', 'race-restarted', 'cleo session resume $CLEO_SESSION_ID >&2 && '],
+    ['no conversation', undefined, ''],
+  ])(
+    'T15922: keeps the claim of a killed worker that restarted by its session id alone in %s',
+    async (_where, conversationId, first) => {
+      const killed = await shell(
+        'cleo session start --field /data/id --agent worker > worker.id && read id < worker.id && export CLEO_SESSION_ID=$id && cleo claim T7001 && kill -9 $$',
+        { CLAUDE_CODE_SESSION_ID: 'race-worker' },
+      );
+      expect(killed.code, killed.label).toBe(137);
+      const worker = String(holder('T7001'));
+      await insert(LEAD, 'lead', Date.now());
+      const accessor = await getTaskAccessor(root);
+      const takeOver = () =>
+        accessor.claimTask('T7001', { sessionId: LEAD, agentId: null, mode: 'take-over' });
+      const until = async (done: () => boolean) => {
+        for (let i = 0; i < 600 && !done(); i++) await new Promise((r) => setTimeout(r, 100));
+        expect(done()).toBe(true);
+      };
+
+      // One write in the new process, then a long silent build.
+      const restarted = shell(
+        `${first}cleo update T7000 --note restarted; echo $? > wrote; echo $$ > worker.pid; while [ ! -e stop ]; do sleep 0.1; done`,
+        { CLAUDE_CODE_SESSION_ID: conversationId, CLEO_SESSION_ID: worker },
+      );
+      try {
+        await until(() => existsSync(join(root, 'worker.pid')));
+        if (readFileSync(join(root, 'wrote'), 'utf8').trim() !== '0') {
+          writeFileSync(join(root, 'stop'), '');
+          expect.fail((await restarted).label);
+        }
+        expect(notes()).toContain('restarted');
+        vi.useFakeTimers({ toFake: ['Date'], now: Date.now() + 7 * 60_000 });
+        await expect(takeOver()).rejects.toMatchObject({ code: 35 });
+        expect(holder('T7001')).toBe(worker);
+      } finally {
+        vi.useRealTimers();
+        writeFileSync(join(root, 'stop'), '');
+        await restarted;
+      }
+      // The same quiet time with the new process gone too: the lease is free.
+      vi.useFakeTimers({ toFake: ['Date'], now: Date.now() + 7 * 60_000 });
+      try {
+        await takeOver();
+      } finally {
+        vi.useRealTimers();
+      }
+      expect(holder('T7001')).toBe(LEAD);
+    },
+    120_000,
+  );
 
   it('names the actor after a start by name only, and stays quiet for a caller that names itself', async () => {
     const started = await cli('session', 'start', '--agent', 'worker');
