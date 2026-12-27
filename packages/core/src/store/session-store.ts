@@ -2179,7 +2179,7 @@ export async function checkSessionSelection(
     refuseUnbound(
       operation,
       reason,
-      `Continue in the conversation that runs ${session.id}. To work separately, ${await startOwnSession()}`,
+      `Continue in the conversation that runs ${session.id}${splitTerminalKeys(keys).provider ? '' : `, or set CLEO_SESSION_ID=${session.id} in a script of that session`}. To work separately, ${await startOwnSession()}`,
     );
   }
   await checkSessionJoin(session.id, splitTerminalKeys(keys).provider);
