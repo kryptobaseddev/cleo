@@ -1720,6 +1720,8 @@ async function takenLane(root, how) {
     await asWorker(env, ['claim', delegated]);
     const workerReady = await kept();
     if (!workerReady) throw Error('Worker did not hold the delegated task before recovery');
+    // CLEO-INJECTION.md tells a host of several agents to set only CLEO_SESSION_ID for each.
+    const workerById = (await writeAs(env, key, 'Written by the worker id', session)) === session;
     if (how === 'old') {
       await crash(env[HOST].host);
       const taken = [script, '--fixture-take', key.writer, session];
@@ -1731,7 +1733,11 @@ async function takenLane(root, how) {
       return { reply, at: await holder(lead, key, task) };
     };
     const first = await plainClaim(before);
-    const checks = { workerReady, wrongActorTold: scoreActor(first, key.writer, session) };
+    const checks = {
+      workerReady,
+      workerById,
+      wrongActorTold: scoreActor(first, key.writer, session),
+    };
     let error;
     try {
       await invoke(lead, ['session', 'resume', key.writer]);
@@ -2795,6 +2801,7 @@ const unsavedFacts = ['leadStop', 'rootHold', 'task', 'pr', 'worker', 'job', 'de
 
 const takenFacts = [
   'workerReady',
+  'workerById',
   'wrongActorTold',
   'resumeRestoresLead',
   'leadAfterRestart',
