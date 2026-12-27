@@ -2113,12 +2113,18 @@ async function matchesCaller(
   if (!provider) return true;
   if ((await boundConversations(session.id, root)).every((key) => key === provider.key))
     return true;
+  const process = keys.find((k) => k.key.startsWith('harness:'))?.key;
+  const stored = (await listSessionBindingKeys([session.id], root)).get(session.id) ?? [];
+  const mine = process ? stored.filter((k) => sameProcess(k.key, process)) : [];
   // `/clear` changes the conversation, not the exported id: naming the session from a process it
   // recorded proves the caller. A child that inherited the id elsewhere has another process.
-  if (resolveSessionIdFromEnv() !== session.id) return false;
-  const process = keys.find((k) => k.key.startsWith('harness:'))?.key.split(/[#|]/)[0];
-  const stored = (await listSessionBindingKeys([session.id], root)).get(session.id) ?? [];
-  return !!process && stored.some((k) => k.key.split(/[#|]/)[0] === process);
+  if (resolveSessionIdFromEnv() === session.id) return mine.length > 0;
+  // A resume by v2026.12.19 kept the dead conversation beside the caller's own: each of them is
+  // the session's, in this process or a restarted one, until another process runs it (T15876).
+  return (
+    stored.some((k) => bindingProcess(k.key) && conversationKey([k]) === provider.key) &&
+    !stored.some((k) => !mine.includes(k) && isBindingProcessLive(k.key))
+  );
 }
 
 /** Whether a recorded process still runs. A start time nobody can read proves neither. */
@@ -3761,6 +3767,7 @@ export async function sessionsHeldByBindings(
       );
       // T14996: for crash recovery a worktree key names a checkout, not a
       // process: once the session recorded a process, it is judged by that record.
+      // So is the key of a named agent there, as a plain shell binds it (T15876).
       const worktreeJudged = options.judgeWorktreeByProcess === true && procs.length > 0;
       if (
         sessionRows.some(
@@ -3769,7 +3776,7 @@ export async function sessionsHeldByBindings(
             // T15649: a kept owner row is judged as the provider key it came from.
             !judged.has(r.bindingKey.replace(/\|session:[^|]*$/, '')) &&
             !(harnessRecorded && r.boundByProvider) &&
-            !(worktreeJudged && r.keyKind === 'worktree'),
+            !(worktreeJudged && r.bindingKey.startsWith('worktree:')),
         )
       ) {
         held.set(sessionId, 'liveness-unknown');

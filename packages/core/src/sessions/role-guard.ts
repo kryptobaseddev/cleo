@@ -117,9 +117,13 @@ async function conflicts(root: string, target?: string) {
   }
   const keys = target ? resolveTerminalKeys() : [];
   const mine = new Set(keys.map((k) => k.key));
-  /** A session only this process runs: it never stands in the way of the caller's other one (T15876). */
-  const isOwn = async (id: string) => {
+  /**
+   * A session nobody else runs: only this process does, or it has nobody on record, as one that its
+   * caller left for another. It never stands in the way of the target (T15876).
+   */
+  const isIdle = async (id: string) => {
     const stored = (await listSessionBindingKeys([id], root)).get(id) ?? [];
+    if (stored.length === 0) return id !== seat?.sessionId;
     return (
       stored.some((k) => (k.kind === 'agent' || k.kind === 'harness') && mine.has(k.key)) &&
       !stored.some((k) => !mine.has(k.key) && isBindingProcessLive(k.key))
@@ -130,7 +134,7 @@ async function conflicts(root: string, target?: string) {
     // The checkpoint wins while active. A dead session being resumed never displaces a live one.
     const live: string[] = [];
     for (const id of ids) {
-      if (target && id !== target && (await isOwn(id))) continue;
+      if (target && id !== target && (await isIdle(id))) continue;
       // Expiry releases only the role. A live process still holds it even while idle.
       if (expired.has(id)) {
         if ((await sessionsHeldByBindings([id], root)).get(id) !== 'live-harness') continue;

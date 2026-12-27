@@ -785,28 +785,33 @@ describe('a worker that starts by name only in the lead’s conversation', () =>
     expect(notes()).not.toContain('second');
   }, 180_000);
 
+  /** A lead whose session lives in a linked worktree crashed; then someone wrote there without a name. */
+  async function crashInWorktree() {
+    const git = (...args: string[]) =>
+      spawnSync('git', ['-c', 'user.name=t', '-c', 'user.email=t@t', ...args], { cwd: root });
+    expect(git('commit', '-q', '--no-verify', '--allow-empty', '-m', 'x').status).toBe(0);
+    expect(git('worktree', 'add', '-q', join(root, 'wt'), '-b', 'wt').status).toBe(0);
+    const there = `cd '${join(root, 'wt')}'`;
+    const started = await shell(
+      `${there} && cleo session start --agent lead >&2 && cleo claim T7001`,
+      { CLEO_AGENT_ID: 'lead' },
+    );
+    expect(started.code, started.label).toBe(0);
+    const lead = holder('T7001');
+    const nobody = { CLAUDE_CODE_SESSION_ID: undefined };
+    const stray = await shell(`${there} && cleo update T7000 --note stray`, nobody, 'plainsh');
+    expect(stray.code, stray.label).toBe(0);
+    expect(stray.body.meta.sessionId, stray.label).not.toBe(lead);
+    return { lead, there };
+  }
+
   it.each([
     ['a plain shell', 'plainsh', undefined],
     ['a new conversation', 'claude', 'race-new'],
   ])(
     'gives a crashed lead its worktree session back in %s, after a write without a name there',
     async (_where, program, conversationId) => {
-      const git = (...args: string[]) =>
-        spawnSync('git', ['-c', 'user.name=t', '-c', 'user.email=t@t', ...args], { cwd: root });
-      expect(git('commit', '-q', '--no-verify', '--allow-empty', '-m', 'x').status).toBe(0);
-      expect(git('worktree', 'add', '-q', join(root, 'wt'), '-b', 'wt').status).toBe(0);
-      const there = `cd '${join(root, 'wt')}'`;
-      const started = await shell(
-        `${there} && cleo session start --agent lead >&2 && cleo claim T7001`,
-        { CLEO_AGENT_ID: 'lead' },
-      );
-      expect(started.code, started.label).toBe(0);
-      const lead = holder('T7001');
-      const nobody = { CLAUDE_CODE_SESSION_ID: undefined };
-      const stray = await shell(`${there} && cleo update T7000 --note stray`, nobody, 'plainsh');
-      expect(stray.code, stray.label).toBe(0);
-      expect(stray.body.meta.sessionId, stray.label).not.toBe(lead);
-
+      const { lead, there } = await crashInWorktree();
       // As in v2026.12.19: the first write gets a session of its own, and the resume leaves it.
       const back = await shell(
         `${there} && cleo update T7000 --note first >&2 && cleo session resume ${lead} >&2 && cleo update T7001 --note back`,
@@ -816,24 +821,64 @@ describe('a worker that starts by name only in the lead’s conversation', () =>
       expect(back.code, back.label).toBe(0);
       expect(back.body.meta.sessionId, back.label).toBe(lead);
       expect(holder('T7001')).toBe(lead);
+
+      // The session it left, still active under its name, does not block it after the next crash.
+      const again = await shell(
+        `${there} && cleo session resume ${lead} >&2 && cleo update T7001 --note again`,
+        { CLEO_AGENT_ID: 'lead', CLAUDE_CODE_SESSION_ID: 'race-third' },
+      );
+      expect(again.code, again.label).toBe(0);
+      expect(again.body.meta.sessionId, again.label).toBe(lead);
     },
     180_000,
   );
 
-  it('keeps a crashed lead’s session from a second live process of the returned lead’s conversation', async () => {
-    const crashed = await shell('cleo session start --agent lead >&2 && cleo claim T7001', {
-      CLEO_AGENT_ID: 'lead',
-    });
+  it('keeps a running lead in its session that an older release resumed beside the dead conversation', async () => {
+    const named = { CLEO_AGENT_ID: 'lead' };
+    const crashed = await shell('cleo session start --agent lead >&2 && cleo claim T7001', named);
     expect(crashed.code, crashed.label).toBe(0);
     const lead = holder('T7001');
-    const copy = `'${join(root, 'claude')}' -c "cleo session resume ${lead} >copy.json; cleo update T7000 --note copy >&2; true"`;
+    const dead = query('SELECT * FROM session_terminal_bindings ORDER BY rowid DESC');
+    const running = shell(
+      `cleo session resume ${lead} >&2 && touch up; while [ ! -e go ]; do sleep 0.1; done; cleo update T7001 --note still`,
+      { ...named, CLAUDE_CODE_SESSION_ID: 'race-second' },
+    );
+    try {
+      await vi.waitFor(() => expect(existsSync(join(root, 'up'))).toBe(true), 60_000);
+      // v2026.12.19 left these rows in place, ahead of the new ones.
+      for (const row of dead)
+        query(
+          `INSERT INTO session_terminal_bindings (rowid, ${Object.keys(row).join(', ')}) SELECT min(rowid) - 1, ${Object.values(
+            row,
+          )
+            .map((value) => (typeof value === 'number' ? value : `'${value}'`))
+            .join(', ')} FROM session_terminal_bindings RETURNING session_id`,
+        );
+    } finally {
+      writeFileSync(join(root, 'go'), '');
+    }
+    const wrote = await running;
+    expect(wrote.code, wrote.label).toBe(0);
+    expect(wrote.body.meta.sessionId, wrote.label).toBe(lead);
+    // The same conversation in a new process returns by itself.
+    const restarted = await shell('cleo update T7001 --note restarted', {
+      ...named,
+      CLAUDE_CODE_SESSION_ID: 'race-second',
+    });
+    expect(restarted.code, restarted.label).toBe(0);
+    expect(restarted.body.meta.sessionId, restarted.label).toBe(lead);
+  }, 180_000);
+
+  it('keeps a crashed lead’s session from a second live process of the returned lead’s conversation', async () => {
+    const { lead, there } = await crashInWorktree();
+    const copy = `'${join(root, 'claude')}' -c "cleo session resume ${lead} >'${root}/copy.json'; cleo update T7000 --note copy >&2; true"`;
     // The first process has a session of its own; the copy shares its conversation and name only.
     const first = await shell(
-      `cleo session start --agent lead --field /data/id > own.id && ${copy} && cleo update T7000 --note own`,
+      `${there} && cleo update T7000 --note first >'${root}/first.json' && ${copy} && cleo update T7000 --note own`,
       { CLEO_AGENT_ID: 'lead', CLAUDE_CODE_SESSION_ID: 'race-new' },
     );
     expect(first.code, first.label).toBe(0);
-    const own = readFileSync(join(root, 'own.id'), 'utf8').trim();
+    const own = JSON.parse(readFileSync(join(root, 'first.json'), 'utf8')).meta.sessionId;
     expect(first.body.meta.sessionId, first.label).toBe(own);
     expect(own).not.toBe(lead);
     const answer = JSON.parse(readFileSync(join(root, 'copy.json'), 'utf8'));
