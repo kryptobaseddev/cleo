@@ -884,6 +884,62 @@ describe('a worker that starts by name only in the lead’s conversation', () =>
     expect(restarted.body.meta.sessionId, restarted.label).toBe(lead);
   }, 180_000);
 
+  it('keeps a running lead’s session from a plain shell that gives only its name (T16018)', async () => {
+    const { lead, there } = await crashInWorktree();
+    const named = { CLEO_AGENT_ID: 'lead' };
+    const byName = { ...named, CLAUDE_CODE_SESSION_ID: undefined };
+    const rows = () =>
+      query(
+        `SELECT * FROM session_terminal_bindings WHERE session_id = '${lead}' ORDER BY rowid DESC`,
+      );
+    const crashed = rows();
+    // v2026.12.19 stored the worktree and name of a plain shell that resumed, but no process.
+    const visit = await shell(`${there} && cleo session resume ${lead}`, byName, 'plainsh');
+    expect(visit.code, visit.label).toBe(0);
+    const left = [
+      ...rows().filter((row) => String(row['binding_key']).endsWith('/wt|agent:lead')),
+      ...crashed,
+    ];
+    expect(left.length).toBe(crashed.length + 1);
+    const running = shell(
+      `${there} && cleo session resume ${lead} >&2 && echo $$ > '${root}/up'; while [ ! -e '${root}/go' ]; do sleep 0.1; done; cleo update T7001 --note still`,
+      { ...named, CLAUDE_CODE_SESSION_ID: 'race-second' },
+    );
+    const take = (command: string) => shell(`${there} && cleo ${command}`, byName, 'plainsh');
+    try {
+      await vi.waitFor(
+        () => expect(readFileSync(join(root, 'up'), 'utf8')).toMatch(/\d+\n/),
+        60_000,
+      );
+      const pid = readFileSync(join(root, 'up'), 'utf8').trim();
+      for (const row of left)
+        query(
+          `INSERT OR IGNORE INTO session_terminal_bindings (rowid, ${Object.keys(row).join(', ')}) SELECT min(rowid) - 1, ${Object.values(
+            row,
+          )
+            .map((value) => (typeof value === 'number' ? value : `'${value}'`))
+            .join(', ')} FROM session_terminal_bindings RETURNING session_id`,
+        );
+      const before = rows();
+      expect(String(before.at(-1)?.['binding_key'])).not.toContain('race-second');
+      for (const command of ['update T7001 --note taken', `session resume ${lead}`]) {
+        const refused = await take(command);
+        expect(refused.code, refused.label).not.toBe(0);
+        expect(refused.body.error.message, refused.label).toContain(`(pid ${pid})`);
+      }
+      expect(rows()).toEqual(before);
+    } finally {
+      writeFileSync(join(root, 'go'), '');
+    }
+    const wrote = await running;
+    expect(wrote.code, wrote.label).toBe(0);
+    expect(wrote.body.meta.sessionId, wrote.label).toBe(lead);
+    // With the lead gone too, the same shell gets the session, as in v2026.12.19.
+    const back = await take(`session resume ${lead} >&2 && cleo update T7001 --note back`);
+    expect(back.code, back.label).toBe(0);
+    expect(back.body.meta.sessionId, back.label).toBe(lead);
+  }, 180_000);
+
   it('keeps a crashed lead’s session from a second live process of the returned lead’s conversation', async () => {
     const { lead, there } = await crashInWorktree();
     const copy = `'${join(root, 'claude')}' -c "cleo session resume ${lead} >'${root}/copy.json'; cleo update T7000 --note copy >&2; true"`;
