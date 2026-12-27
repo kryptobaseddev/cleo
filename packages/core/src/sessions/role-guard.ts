@@ -72,6 +72,7 @@ async function conflicts(root: string, target?: string) {
     .select({
       id: sessions.id,
       status: sessions.status,
+      name: sessions.name,
       startedAt: sessions.startedAt,
       lastActivity: sessions.lastActivity,
       handle: sessions.agentHandle,
@@ -90,6 +91,8 @@ async function conflicts(root: string, target?: string) {
   const roles = new Map<string, Set<string>>();
   const cutoff = Date.now() - SESSION_LIVE_TTL_MS;
   const expired = new Set<string>();
+  // The first write of a named caller starts a session like this one, always with its keys.
+  const byFirstWrite = new Set(rows.filter((r) => r.name === `agent ${r.handle}`).map((r) => r.id));
   for (const row of rows) {
     if (row.status === 'active' && sessionLastSeenMs(row) < cutoff) expired.add(row.id);
     const keys = roles.get(row.id) ?? new Set<string>();
@@ -118,12 +121,13 @@ async function conflicts(root: string, target?: string) {
   const keys = target ? resolveTerminalKeys() : [];
   const mine = new Set(keys.map((k) => k.key));
   /**
-   * A session nobody else runs: only this process does, or it has nobody on record, as one that its
-   * caller left for another. It never stands in the way of the target (T15876).
+   * A session nobody else runs: only this process does, or a first write started it and its caller
+   * took the keys along to another. It never stands in the way of the target (T15876). Any other
+   * session without a record may be run by a host that identifies nobody: its heartbeat holds it.
    */
   const isIdle = async (id: string) => {
     const stored = (await listSessionBindingKeys([id], root)).get(id) ?? [];
-    if (stored.length === 0) return id !== seat?.sessionId;
+    if (stored.length === 0) return byFirstWrite.has(id) && id !== seat?.sessionId;
     return (
       stored.some((k) => (k.kind === 'agent' || k.kind === 'harness') && mine.has(k.key)) &&
       !stored.some((k) => !mine.has(k.key) && isBindingProcessLive(k.key))
