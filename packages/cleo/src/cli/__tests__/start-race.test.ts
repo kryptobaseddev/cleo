@@ -1855,6 +1855,21 @@ describe('a worker that starts by name only in the lead’s conversation', () =>
         CLEO_AGENT_ID: agent,
       };
       expect(await isSessionProvenGone(worker, root)).toBe(true);
+      await insert(LEAD, 'lead', Date.now());
+      const accessor = await getTaskAccessor(root);
+      /** The lead's take-over after seven quiet minutes. */
+      const takeOver = async () => {
+        vi.useFakeTimers({ toFake: ['Date'], now: Date.now() + 7 * 60_000 });
+        try {
+          return await accessor.claimTask('T7001', {
+            sessionId: LEAD,
+            agentId: null,
+            mode: 'take-over',
+          });
+        } finally {
+          vi.useRealTimers();
+        }
+      };
       const bindings = () => query('SELECT * FROM session_terminal_bindings ORDER BY binding_key');
       const before = bindings();
       const read = await shell('cleo show T7000', caller);
@@ -1876,6 +1891,8 @@ describe('a worker that starts by name only in the lead’s conversation', () =>
           expect.fail((await restarted).label);
         }
         expect((await sessionsHeldByBindings([worker], root)).get(worker)).toBe('live-harness');
+        await expect(takeOver()).rejects.toMatchObject({ code: 35 });
+        expect(holder('T7001')).toBe(worker);
         // A second process with the same id is a copy, and never takes the first one's place.
         const copy = await shell('cleo update T7000 --note second', caller);
         expect(copy.body.error?.codeName, copy.label).toBe('E_SESSION_AMBIGUOUS');
@@ -1901,6 +1918,9 @@ describe('a worker that starts by name only in the lead’s conversation', () =>
       const again = await shell('cleo update T7000 --note again', caller);
       expect(again.code, again.label).toBe(0);
       expect(bindings()).toHaveLength(rows);
+      // With the last process gone too, the lease is free.
+      await takeOver();
+      expect(holder('T7001')).toBe(LEAD);
     },
     180_000,
   );

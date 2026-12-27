@@ -213,7 +213,7 @@ export const COMMAND_MANIFEST: readonly CommandManifestEntry[] = [
     exportName: 'claimCommand',
     name: 'claim',
     description:
-      "Take, renew (--renew) or override (--take-over expired or closed holder, --force-claim live holder) your session's leased claim on a task",
+      "Take, renew (--renew) or override (--take-over expired lease or ended or dead holder, --force-claim live holder) your session's leased claim on a task",
     load: async () => (await import('../commands/claim.js')).claimCommand as CommandDef,
   },
   {

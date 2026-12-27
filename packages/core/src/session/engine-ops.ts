@@ -459,7 +459,7 @@ export { taskCurrentGet } from './task-current.js';
  *
  * @param projectRoot - Absolute path to the project root
  * @param taskId - Task ID to start working on
- * @param options - Claim overrides: `takeOver` (expired lease), `forceClaim` (live lease)
+ * @param options - Claim overrides: `takeOver` (expired lease or dead holder), `forceClaim` (live lease)
  * @returns EngineResult with taskId, previousTask and the claim lease held
  *
  * @task T1573

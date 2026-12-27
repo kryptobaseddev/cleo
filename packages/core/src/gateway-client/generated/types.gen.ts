@@ -6942,7 +6942,7 @@ export type MutateTasksStartData = {
          */
         taskId: string;
         /**
-         * Take over another session's EXPIRED claim lease (audited)
+         * Take over a lease that expired, or whose holder session ended or process is proven dead (audited)
          */
         takeOver?: boolean;
         /**
@@ -7171,7 +7171,7 @@ export type MutateTasksClaimData = {
          */
         renew?: boolean;
         /**
-         * Take over another session's EXPIRED lease (audited)
+         * Take over a lease that expired, or whose holder session ended or process is proven dead (audited)
          */
         takeOver?: boolean;
         /**
@@ -7194,7 +7194,7 @@ export type MutateTasksClaimData = {
 
 export type MutateTasksClaimResponses = {
     /**
-     * The lease now held by your session is at /data/claim; renew it with --renew. Another holder fails with E_TASK_CLAIMED (exit 35): --take-over (expired) or --force-claim (live).
+     * The lease now held by your session is at /data/claim; renew it with --renew. Another holder fails with E_TASK_CLAIMED (exit 35): --take-over (expired lease, or ended or dead holder) or --force-claim (live holder, owner decision).
      */
     200: {
         success: true;
@@ -7975,7 +7975,7 @@ export type MutateOrchestratePivotData = {
          */
         blocksFrom?: boolean;
         /**
-         * Take over another session's EXPIRED claim on toTaskId (audited)
+         * Take over a lease that expired, or whose holder session ended or process is proven dead, on toTaskId (audited)
          */
         takeOver?: boolean;
         /**
