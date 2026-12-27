@@ -36,7 +36,7 @@ import {
 } from '../../store/session-store.js';
 import { getNativeTasksDb } from '../../store/sqlite.js';
 import { setClaimClock } from '../../store/task-claim.js';
-import { heartbeatProjectSession } from '../../task-work/claims.js';
+import { heartbeatLeadCheckpoint, heartbeatProjectSession } from '../../task-work/claims.js';
 import { linkTaskPr } from '../../tasks/pr-link.js';
 import { updateTask } from '../../tasks/update.js';
 import { registerBackgroundJob } from '../background-jobs.js';
@@ -46,6 +46,7 @@ import {
   LEAD_CHECKPOINT_KEY,
   LEAD_CHECKPOINT_THROTTLE_MS,
   type LeadCrashCheckpoint,
+  readDerivedLeadWork,
   readLeadCheckpointItems,
   readLeadCrashCheckpoint,
   refreshLeadCrashCheckpoint,
@@ -1072,6 +1073,119 @@ echo '${JSON.stringify({ data: { repository } })}'
     expect(notLead()).toBeUndefined();
   });
 
+  const nextTo = async (sessionId: string, conversation: string, name: string, parent?: string) => {
+    const lead = await getSession(LEAD, env.tempDir);
+    if (!lead) throw new Error('missing session');
+    await env.accessor.upsertSingleSession({
+      ...lead,
+      id: sessionId,
+      agentHandle: name,
+      agentIdentifier: name,
+      parentSessionId: parent,
+    });
+    actAs(sessionId, conversation);
+  };
+
+  it('T15942 a refusal that comes after the response is shown by the next command, once', async () => {
+    seat('new-lead-harness', 0.3);
+    vi.stubEnv('CLEO_AGENT_ROLE', undefined);
+    const at = Date.now();
+    drainWarnings();
+    const command = async (afterMs: number) => {
+      const response = new AbortController();
+      const beat = heartbeatLeadCheckpoint(env.tempDir, LEAD, at + afterMs, response.signal);
+      setTimeout(() => response.abort(), 250);
+      await beat;
+      return notLead()?.message;
+    };
+    expect(await command(0)).toBeUndefined();
+    expect(await command(1000)).toContain('The live lead is the-lead');
+    expect(await command(2000)).toBeUndefined();
+  });
+
+  it('T15942 a refusal found at a turn end is shown by the next command', async () => {
+    seat('new-lead-harness', 0.6);
+    vi.stubEnv('CLEO_AGENT_ROLE', undefined);
+    const at = Date.now();
+    await refreshLeadCrashCheckpoint(env.tempDir, LEAD, { external: true, nowMs: at });
+    await heartbeatProjectSession(env.tempDir, LEAD, at + 1000);
+    expect(notLead()?.message).toContain('the-lead');
+  });
+
+  it('T15942 two sessions that are both not the lead are each told once a minute', async () => {
+    seat('new-lead-harness');
+    const at = Date.now();
+    const told = [];
+    for (let i = 0; i < 3; i++)
+      for (const [sessionId, conversation] of [
+        [LEAD, 'one'],
+        [NEXT_LEAD, 'two'],
+      ] as const) {
+        await nextTo(sessionId, conversation, 'the-lead');
+        drainWarnings();
+        await heartbeatProjectSession(env.tempDir, sessionId, at + i * 1000);
+        told.push(!!notLead());
+      }
+    expect(told).toEqual([true, true, false, false, false, false]);
+  });
+
+  it('T15942 a named subagent in the conversation of the lead is not told it is no lead', async () => {
+    await heartbeatProjectSession(env.tempDir, LEAD);
+    const lead = await getSession(LEAD, env.tempDir);
+    if (!lead) throw new Error('missing session');
+    await env.accessor.upsertSingleSession({ ...lead, agentHandle: 'the-lead' });
+    await nextTo(NEXT_LEAD, LEAD_HARNESS, 'sub', LEAD);
+    vi.stubEnv('CLEO_AGENT_ID', 'sub');
+    drainWarnings();
+    await heartbeatProjectSession(env.tempDir, NEXT_LEAD);
+    expect(notLead()).toBeUndefined();
+    // The lead itself, bound to that child, still is.
+    vi.stubEnv('CLEO_AGENT_ID', 'the-lead');
+    await heartbeatProjectSession(env.tempDir, NEXT_LEAD);
+    expect(notLead()?.message).toContain(NEXT_LEAD);
+  });
+
+  it('T15942 names the command that moves the seat to this conversation, not its provider id', async () => {
+    seat('new-lead-harness');
+    vi.stubEnv('CLEO_AGENT_ROLE', undefined);
+    drainWarnings();
+    await heartbeatProjectSession(env.tempDir, LEAD);
+    const message = notLead()?.message;
+    expect(message).toContain(
+      'agentmbx identity claim the-lead --cli claude --session "$CLAUDE_CODE_SESSION_ID"',
+    );
+    expect(message).not.toContain(LEAD_HARNESS);
+  });
+
+  it('T15942 with a stuck AgentMBX only one of several simultaneous commands waits longer', async () => {
+    seat('new-lead-harness', 5);
+    await nextTo(NEXT_LEAD, 'agent', 'worker');
+    const at = Date.now();
+    const took = () =>
+      Promise.all(
+        Array.from({ length: 4 }, async () => {
+          const from = performance.now();
+          await heartbeatLeadCheckpoint(env.tempDir, NEXT_LEAD, at);
+          return performance.now() - from;
+        }),
+      );
+    expect((await took()).filter((ms) => ms >= 450)).toHaveLength(1);
+    expect((await took()).filter((ms) => ms >= 450)).toHaveLength(0);
+  });
+
+  it('T15942 a declared lead AgentMBX cannot confirm is told, and waits in full once a minute', async () => {
+    seat(LEAD_HARNESS, 5);
+    const at = Date.now();
+    const run = async (afterMs: number) => {
+      drainWarnings();
+      const from = performance.now();
+      await heartbeatProjectSession(env.tempDir, LEAD, at + afterMs);
+      return [performance.now() - from > 1400, drainWarnings()?.map(({ code }) => code) ?? []];
+    };
+    expect(await run(0)).toEqual([true, ['W_LEAD_SEAT_UNVERIFIED']]);
+    expect(await run(1000)).toEqual([false, []]);
+  }, 30_000);
+
   it('T15942 shows the claims a dead lead lost beside the current ones', async () => {
     const claim = (id: string, sessionId: string | null) =>
       env.accessor.updateTaskFields(id, {
@@ -1843,6 +1957,12 @@ echo '${JSON.stringify({ data: { repository } })}'
       prs: 120 - saved.prs.length,
       workers: 18 - saved.workers.length,
     });
+    expect(saved.ageText).toContain(`${saved.omitted.tasks} more tasks not listed`);
+    const work = await readDerivedLeadWork(env.tempDir, saved);
+    expect(work.omitted.tasks).toBeGreaterThan(0);
+    expect(work.warnings).toContainEqual(
+      expect.stringContaining(`${work.omitted.tasks} more tasks not listed`),
+    );
     expect(saved.expansion).toMatchObject({
       tasks: 'cleo session board --lead --crash-checkpoint --cursor tasks',
       prs: 'cleo review links',

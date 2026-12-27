@@ -359,7 +359,7 @@ describe('a turn end keeps the bound session (T13962)', () => {
   });
 
   it('T15942 every lead read counts unsaved work per checkout until it is gone', async () => {
-    await startBoundSession(lead);
+    const { id } = await startBoundSession(lead);
     vi.stubEnv('CLEO_AGENTMBX_DISABLE', '1');
     vi.stubEnv('CLEO_ROOT', project);
     vi.stubEnv('CLEO_DIR', join(project, '.cleo'));
@@ -421,6 +421,32 @@ describe('a turn end keeps the bound session (T13962)', () => {
       expect(notice).toContain('cleo doctor worktrees');
       expect(notice).not.toContain('new.txt');
     }
+
+    // The checkout of a saved task may hold the dead lead's work, so say which one is unreadable.
+    const added = await addTask(
+      {
+        type: 'saga',
+        title: 'Work of the dead lead',
+        description: 'Its checkout can no longer be read.',
+        acceptance: ['AC1: named', 'AC2: counted', 'AC3: readable again'],
+      },
+      project,
+    );
+    const { getTaskAccessor } = await import('@cleocode/core/store/data-accessor.js');
+    await (await getTaskAccessor(project)).claimTask(added.task.id, {
+      sessionId: id,
+      agentId: lead,
+      mode: 'acquire',
+    });
+    const damaged = join(home, added.task.id);
+    git(project, 'worktree', 'add', '-qb', `task/${added.task.id}`, damaged);
+    const link = await readFile(join(damaged, '.git'), 'utf8');
+    await writeFile(join(damaged, '.git'), 'gitdir: /nowhere\n');
+    for (const notice of await notices())
+      expect(notice).toMatch(
+        new RegExp(`1 of 3 checkouts were not fully checked, among them \\S*${added.task.id} `),
+      );
+    await writeFile(join(damaged, '.git'), link);
 
     git(project, 'checkout', '--', 'base.txt');
     await rm(join(tree, 'new.txt'));

@@ -482,7 +482,19 @@ export async function warnUnsavedWork(projectRoot: string): Promise<void> {
     });
     const unchecked =
       registered - worktrees.filter((tree) => tree.dirtyTracked && tree.localOnlyCommits).length;
-    const gap = unchecked ? ` ${unchecked} of ${registered} checkouts were not fully checked.` : '';
+    // An unreadable checkout of known work matters more than one nobody claimed.
+    const unread = worktrees.filter(
+      (tree) =>
+        !(tree.dirtyTracked && tree.localOnlyCommits) &&
+        (isMain(tree.path) || known.has(tree.path) || (tree.taskId && known.has(tree.taskId))),
+    );
+    const named = unread
+      .slice(0, UNSAVED_NAMED)
+      .map((tree) => `${tree.path}${tree.taskId ? ` (${tree.taskId})` : ''}`)
+      .join(', ');
+    const gap = unchecked
+      ? ` ${unchecked} of ${registered} checkouts were not fully checked${named && `, among them ${named}`}.`
+      : '';
     if (rows.length)
       warn(
         `Work in ${rows.length} of ${registered} checkouts exists only on this machine. ${rows.slice(0, UNSAVED_NAMED).join('; ')}${rows.length > UNSAVED_NAMED ? `; and ${rows.length - UNSAVED_NAMED} more` : ''}.${gap}`,
@@ -588,7 +600,7 @@ export async function readDerivedLeadWork(projectRoot: string, stored: LeadCrash
     stored,
     stored?.sessionId ?? '',
   );
-  return fit({
+  const work = fit({
     sessionId: stored?.sessionId ?? null,
     intent: stored?.intent ?? null,
     ...facts,
@@ -602,6 +614,9 @@ export async function readDerivedLeadWork(projectRoot: string, stored: LeadCrash
       holds: 'cleo session board --lead',
     },
   });
+  if (work.omitted.tasks)
+    work.warnings.push(`${work.omitted.tasks} more tasks not listed. Run ${workReads.tasks}.`);
+  return work;
 }
 
 const workReads = {
@@ -676,7 +691,8 @@ export async function readLeadCrashCheckpoint(
       ...(stored.transfer && !previous ? { previous: `${CHECKPOINT_READ} --cursor previous` } : {}),
     },
     ageMinutes,
-    ageText: `the last checkpoint was ${ageMinutes} minutes old`,
+    // Say here what size left out: these claims may be freed before anyone reads the count.
+    ageText: `the last checkpoint was ${ageMinutes} minutes old${stored.omitted.tasks ? `, ${stored.omitted.tasks} more tasks not listed` : ''}`,
     freshness:
       ageMinutes <= 5
         ? ('fresh' as const)
@@ -773,6 +789,8 @@ interface SeatRefusal extends LeadRefusal {
   unavailable?: true;
   unrelated?: boolean;
   verifiedLead?: string;
+  /** The command that makes this conversation the lead once the live one has left. */
+  claim?: string;
   /** AgentMBX did not answer in time. Nothing speaks for or against the session. */
   timedOut?: true;
   /** AgentMBX names another live lead than the one the checkpoint recorded. */
@@ -811,6 +829,41 @@ async function keepsSeat(
   return stored.seat ? waitSeat.native.startsWith(stored.seat) : !!name;
 }
 
+/** How long a command waits for AgentMBX when its session owns no verified checkpoint. */
+const GUEST_WAIT_MS = 200;
+
+/**
+ * Take the project's one longer AgentMBX wait of this minute (T15942). The compare-and-set
+ * lets one of several simultaneous commands win. A shorter wait never uses up a longer one.
+ */
+async function takeLongWait(projectRoot: string, waitMs: number, nowMs: number): Promise<boolean> {
+  const key = 'lead_seat_wait';
+  const previous = await (await getTaskAccessor(projectRoot)).getMetaValue<unknown>(key);
+  const last = z.object({ at: z.number(), waitMs: z.number() }).safeParse(previous);
+  if (
+    last.success &&
+    last.data.waitMs >= waitMs &&
+    nowMs >= last.data.at &&
+    nowMs - last.data.at < LEAD_CHECKPOINT_THROTTLE_MS
+  )
+    return false;
+  const outcome = await tryCompareAndSetMetaValue(projectRoot, key, previous, {
+    at: nowMs,
+    waitMs,
+  });
+  return outcome === 'written';
+}
+
+/** Whether a child session works under its own name, not under that of the session above it. */
+async function isNamedHelper(projectRoot: string, session: Session): Promise<boolean> {
+  const { CLEO_AGENT_ROLE: role, CLEO_AGENT_ID: agent } = process.env;
+  const parentId = session.spawnedBySessionId ?? session.parentSessionId;
+  if (role === 'lead' || !agent || !parentId || parentId === session.id) return false;
+  const parent = await getSession(parentId, projectRoot);
+  const above = parent?.agentHandle || parent?.agentIdentifier;
+  return agent === (session.agentHandle || session.agentIdentifier) && !!above && above !== agent;
+}
+
 /**
  * Why the calling session is not the verified project lead, or `null` when it is.
  * `refresh` holds the checkpoint an existing owner may keep current, see {@link keepsSeat}.
@@ -819,24 +872,36 @@ async function whyNotLead(
   projectRoot: string,
   session: Session,
   capture?: (seat: WaitSeat) => void,
-  refresh?: { stored: LeadCrashCheckpoint | null; command?: boolean; waitMs?: number },
+  refresh?: {
+    stored: LeadCrashCheckpoint | null;
+    command?: boolean;
+    waitMs?: number;
+    nowMs: number;
+  },
 ): Promise<SeatRefusal | null> {
   // Checked first: a child shares the lead's harness session id, and it costs no mailbox read.
   if (isChildSession(session) || (!capture && isImplicitSession(session))) {
     const doubt = await harnessDoubt(projectRoot, session);
-    if (doubt) return doubt;
+    if (doubt) return { ...doubt, unrelated: await isNamedHelper(projectRoot, session) };
   }
   const { observeLeadSeat } = await import('./resume-lead.js');
+  const { runnerOf } = await import('../orchestrate/agentmbx.js');
   const own = refresh?.stored?.sessionId === session.id ? refresh.stored : null;
-  // A stuck AgentMBX must not hold every other agent's command as long as the lead's.
-  const others = refresh?.command && !own && process.env.CLEO_AGENT_ROLE !== 'lead';
-  const timeoutMs = refresh?.waitMs ?? (others ? 500 : undefined);
-  const probe = timeoutMs ? (await import('../orchestrate/agentmbx.js')).runnerOf() : undefined;
-  const seat = await observeLeadSeat(
-    projectRoot,
-    readDeclaredProjectIdentity(projectRoot)?.projectId ?? null,
-    probe && ((args, options) => probe(args, { ...options, timeoutMs })),
-  );
+  const observe = (timeoutMs?: number) => {
+    const probe = timeoutMs ? runnerOf() : undefined;
+    return observeLeadSeat(
+      projectRoot,
+      readDeclaredProjectIdentity(projectRoot)?.projectId ?? null,
+      probe && ((args, options) => probe(args, { ...options, timeoutMs })),
+    );
+  };
+  // A stuck AgentMBX must not hold every agent's command: only one of them waits longer.
+  const guest = refresh?.command && !own?.seat;
+  let seat = await observe(guest ? GUEST_WAIT_MS : refresh?.waitMs);
+  if (guest && seat.incumbent.state === 'unknown' && seat.incumbent.reason === 'timeout') {
+    const waitMs = own || process.env.CLEO_AGENT_ROLE === 'lead' ? 1500 : 500;
+    if (await takeLongWait(projectRoot, waitMs, refresh.nowMs)) seat = await observe(waitMs);
+  }
   const { incumbent, held, waitSeat } = seat;
   if (!held) {
     if (own && (await keepsSeat(projectRoot, own, session, seat))) return null;
@@ -854,16 +919,26 @@ async function whyNotLead(
     const { CLEO_AGENT_ROLE: role, CLEO_AGENT_ID: agent } = process.env;
     const name = agent || session.agentHandle || session.agentIdentifier;
     const live = incumbent.state === 'live' ? incumbent.head?.agent : undefined;
+    const here = await conversationSeat(projectRoot);
+    const elsewhere = !!live && !!here && !!waitSeat && !waitSeat.native.startsWith(here);
+    const provider = TERMINAL_KEY_SOURCES.find(
+      ({ mailboxCli, envVar }) => mailboxCli && process.env[envVar],
+    );
     return {
       ...(unavailable && { unavailable: true as const }),
       // Another agent working under its own name never claimed the seat. Everyone else is told.
       unrelated: !!live && !!name && name !== live && role !== 'lead' && !own,
       ...(incumbent.state === 'unknown' && incumbent.reason === 'timeout' && { timedOut: true }),
       replaced: !!(own?.seat && waitSeat && !waitSeat.native.startsWith(own.seat)),
+      // The variable, never its value: a stored notice must not hold a provider session id.
+      ...(elsewhere &&
+        provider && {
+          claim: `agentmbx identity claim ${live} --cli ${provider.mailboxCli} --session "$${provider.envVar}"`,
+        }),
       why:
         incumbent.state === 'unknown'
           ? `AgentMBX verified no lead (${incumbent.reason})`
-          : `AgentMBX does not name it as the live lead${live ? `. The live lead is ${live}` : ''}`,
+          : `AgentMBX does not name it as the live lead${live ? `. The live lead is ${live}${elsewhere ? ' in another conversation' : ''}` : ''}`,
       fix: "The seat follows AgentMBX's live lead. Run 'cleo session board --lead' to see who that is, then save again from that lead's own session.",
     };
   }
@@ -936,7 +1011,7 @@ async function resolveSeat(
     projectRoot,
     session,
     undefined,
-    refresh && { ...refresh, stored },
+    refresh && { ...refresh, stored, nowMs },
   );
   if (refusal) return { allowed: false, reason: 'not-lead', ...refusal };
   if (!stored || stored.sessionId === session.id) return { allowed: true };
@@ -1208,30 +1283,68 @@ export function takeLeadActionReminder(
   }
 }
 
-/** Only name an earlier owner in this conversation if it is also the live verified lead. */
-async function warnBinding(
+/** Notices by caller. `text` is one no response has shown yet. */
+const notices = z.record(
+  z.string(),
+  z.object({ issuedAt: z.number(), code: z.string().optional(), text: z.string().optional() }),
+);
+/** A notice that waited longer than this says too little about the session now. */
+const NOTICE_KEPT_MS = 10 * 60_000;
+
+/**
+ * Show a notice at most once a minute for each caller (T15942). One that no response can still
+ * carry, after the output budget or at a turn end, waits for the caller's next command. Without
+ * `notice` this shows only such a waiting one.
+ */
+async function showNotice(
   root: string,
   session: Session,
   now: number,
-  reason: string,
-  verifiedLead?: string,
-  output?: AbortSignal,
-) {
+  output: AbortSignal | 'closed' | undefined,
+  notice?: () => Promise<{ code: string; text: string }>,
+): Promise<void> {
   const key = 'lead_binding_warning';
-  const sessionId = session.id;
-  const binding = reminderAddress(root, process.env)?.binding ?? hash('sha256', sessionId);
-  const previous = await (await getTaskAccessor(root)).getMetaValue<unknown>(key);
-  const last = reminder
-    .pick({ binding: true, sessionId: true, issuedAt: true })
-    .safeParse(previous);
-  if (
-    last.success &&
-    last.data.binding === binding &&
-    last.data.sessionId === sessionId &&
-    now >= last.data.issuedAt &&
-    now - last.data.issuedAt < LEAD_CHECKPOINT_THROTTLE_MS
-  )
+  const caller = hash(
+    'sha256',
+    [reminderAddress(root, process.env)?.binding, session.id].join('\0'),
+  ).slice(0, 16);
+  const accessor = await getTaskAccessor(root);
+  let message: { code: string; text: string } | undefined;
+  for (let attempt = 0; attempt < 3; attempt++) {
+    const raw = await accessor.getMetaValue<unknown>(key);
+    const parsed = notices.safeParse(raw);
+    const kept = Object.entries(parsed.success ? parsed.data : {}).filter(
+      ([, { issuedAt }]) => now >= issuedAt && now - issuedAt < NOTICE_KEPT_MS,
+    );
+    const last = kept.find(([name]) => name === caller)?.[1];
+    if (notice) {
+      if (last && now - last.issuedAt < LEAD_CHECKPOINT_THROTTLE_MS) return;
+      message ??= await notice();
+    } else {
+      if (!last?.text || !last.code) return;
+      message = { code: last.code, text: last.text };
+    }
+    const shown = output !== 'closed' && !output?.aborted;
+    const outcome = await tryCompareAndSetMetaValue(
+      root,
+      key,
+      raw,
+      {
+        ...Object.fromEntries(kept),
+        [caller]: { issuedAt: now, ...(!shown && message) },
+      },
+      shown ? {} : { busyTimeoutMs: DIRTY_MARK_WAIT_MS },
+    );
+    // Another caller's notice was stored in between.
+    if (outcome === 'superseded') continue;
+    if (shown) pushWarning({ code: message.code, message: message.text });
     return;
+  }
+}
+
+/** Only name an earlier owner in this conversation if it is also the live verified lead. */
+async function bindingNotice(root: string, session: Session, refusal: SeatRefusal) {
+  const { why, verifiedLead, claim } = refusal;
   const prior =
     verifiedLead &&
     !isChildSession(session) &&
@@ -1247,14 +1360,14 @@ async function warnBinding(
     !isChildSession(owner) &&
     !isImplicitSession(owner)
       ? `If you are the incumbent, run cleo session resume ${owner.id} then cleo session status.`
-      : 'Check cleo session board --lead. This is a read-only check. No earlier lead session was verified here. Coordinate with the session owner before writing.';
-  if (output?.aborted) return;
-  pushWarning({
+      : claim
+        ? `Continue in that conversation. If this one replaces it, run ${claim} here once that one has ended or released the name. See who leads with cleo session board --lead.`
+        : 'Check cleo session board --lead. This is a read-only check. No earlier lead session was verified here. Coordinate with the session owner before writing.';
+  return {
     // @sync-invariant none:local-only This advisory never changes a binding or transfers authority.
     code: 'W_LEAD_NOT_RECORDED',
-    message: `Session ${sessionId} is not recorded as the lead. ${reason}. ${repair}`,
-  });
-  await tryCompareAndSetMetaValue(root, key, previous, { binding, sessionId, issuedAt: now });
+    text: `Session ${session.id} is not recorded as the lead. ${why}. ${repair}`,
+  };
 }
 
 /** A receipt limits repeated warnings across short-lived CLI processes. It owns no seat. */
@@ -1385,6 +1498,9 @@ export async function refreshLeadCrashCheckpoint(
   const session = await getSession(sessionId, projectRoot);
   if (session?.status !== 'active') return 'not-lead';
   if (stored?.phase === 'ended' && stored.sessionId === sessionId) return 'not-lead';
+  // Before the check, which may again be slower than the response. A verified owner has none.
+  if (options.command && !(stored?.sessionId === sessionId && stored.seat))
+    await showNotice(projectRoot, session, nowMs, options.output);
   const checkedAt = stored?.sessionId === sessionId && stored.seat && stored.seatCheckedAt;
   // One full wait a minute is enough: a timeout in between keeps the seat as it was.
   const quick =
@@ -1400,17 +1516,29 @@ export async function refreshLeadCrashCheckpoint(
         ...stored,
         seat: undefined,
       });
-    if (options.command && !options.output?.aborted) {
-      if (
-        stored?.sessionId === sessionId &&
-        process.env.CLEO_SESSION_ID === sessionId &&
-        !reminderAddress(projectRoot, process.env)
-      ) {
-        // A shell without a provider that lost the seat may still read its previous reminder.
+    const role = process.env.CLEO_AGENT_ROLE;
+    const output = options.command ? options.output : 'closed';
+    if (
+      options.command &&
+      stored?.sessionId === sessionId &&
+      process.env.CLEO_SESSION_ID === sessionId &&
+      !reminderAddress(projectRoot, process.env)
+    ) {
+      // A shell without a provider that lost the seat may still read its previous reminder.
+      if (!options.output?.aborted)
         await remindLead(projectRoot, stored, nowMs, true, options.output);
-      } else if (!seat.unrelated && !seat.timedOut) {
-        await warnBinding(projectRoot, session, nowMs, seat.why, seat.verifiedLead, options.output);
-      }
+    } else if (seat.timedOut) {
+      // Unknown is no refusal, but a declared lead without a checkpoint must know it has none.
+      if (role === 'lead' && stored?.sessionId !== sessionId)
+        await showNotice(projectRoot, session, nowMs, output, async () => ({
+          // @sync-invariant none:local-only This advisory refuses nothing. The next command checks again.
+          code: 'W_LEAD_SEAT_UNVERIFIED',
+          text: `AgentMBX did not answer in time, so CLEO has no lead checkpoint of session ${sessionId} yet. Its claims and notes are kept, and each command checks again. Test AgentMBX with agentmbx lead state --project ${projectRoot}.`,
+        }));
+    } else if (!seat.unrelated && role !== 'worker' && role !== 'subagent') {
+      await showNotice(projectRoot, session, nowMs, output, () =>
+        bindingNotice(projectRoot, session, seat),
+      );
     }
     return seat.reason;
   }
