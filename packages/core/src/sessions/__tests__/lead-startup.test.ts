@@ -16,8 +16,15 @@ const status = {
   leadTransfer: { authorized: false },
   incumbent: {
     state: 'live',
+    epoch: 4,
     head: { agent: 'lead', host: 'box' },
-    liveness: { scope: 'native', authoritative: true, heartbeat_age_s: 4 },
+    liveness: {
+      scope: 'native',
+      state: 'active',
+      authoritative: true,
+      heartbeat_age_s: 4,
+      stale_after_s: 600,
+    },
   },
   prCheck: { state: 'live', open: 1, savedQueue: 'matches' },
   actionPrStatus: 'open',
@@ -57,6 +64,58 @@ const ok = (data: object) => ({ success: true, data });
 const stale = { success: false, error: { codeName: 'E_CURSOR_STALE' } };
 
 describe('lead startup host', () => {
+  it.each([
+    { state: 'unknown', heartbeat_age_s: 314 },
+    { state: 'released' },
+    { state: undefined },
+    { heartbeat_age_s: 600 },
+    { stale_after_s: '600' },
+    { stale_after_s: undefined },
+    { stale_after_s: Infinity },
+  ])('T15959 preserves holds but never caches contradictory liveness %o', async (fields) => {
+    const incumbent = {
+      ...status.incumbent,
+      liveness: { ...status.incumbent.liveness, ...fields },
+    };
+    const read = vi
+      .fn()
+      .mockResolvedValueOnce(ok({ ...full, incumbent }))
+      .mockResolvedValueOnce(ok(full));
+    const startup = createLeadStartup(read);
+    const result = await startup(project);
+    expect(result.incomplete).toContain('incumbent');
+    expect(result.board?.roots).toEqual(full.roots);
+    expect(result.transferAuthorized).toBe(false);
+    expect((await startup(project)).incomplete).toEqual([]);
+    expect(read).toHaveBeenNthCalledWith(2, project.projectRoot, query);
+  });
+
+  it.each([
+    { ...status.incumbent, epoch: 5 },
+    { ...status.incumbent, head: { agent: 'other', host: 'box' } },
+    { ...status.incumbent, head: { agent: 'lead', host: 'other' } },
+    { ...status.incumbent, liveness: { ...status.incumbent.liveness, state: 'unknown' } },
+    { state: 'stale', evidence: 'unknown' },
+  ])('T15959 fully rereads instead of carrying a checkpoint across an incompatible recheck %o', async (incumbent) => {
+    const next = {
+      ...full,
+      handoff: { success: false },
+      roots: [{ ...full.roots[0], note: 'STOP new hold' }],
+    };
+    const read = vi
+      .fn()
+      .mockResolvedValueOnce(ok(full))
+      .mockResolvedValueOnce(ok({ ...status, unchanged: true, incumbent }))
+      .mockResolvedValueOnce(ok(next));
+    const startup = createLeadStartup(read);
+    await startup(project);
+    const result = await startup(project);
+    expect(read.mock.calls.map((call) => call[1])).toEqual([query, { ...query, cursor }, query]);
+    expect(result.board?.roots).toEqual(next.roots);
+    expect(result.board?.handoff.success).toBe(false);
+    expect(result.transferAuthorized).toBe(false);
+  });
+
   it('T15865 retains only an exact first-page command while flagging missing revisions', async () => {
     const command = 'cleo session board --lead --cursor heads.0.' + 'a'.repeat(43);
     for (const headsRead of [command, command + ' extra']) {

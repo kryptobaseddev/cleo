@@ -233,6 +233,27 @@ export async function readLeadStartup(cwd: string) {
   return { ...(await read({ projectRoot, projectId })), resume: null };
 }
 
+// The appointment can outlive the process. In particular a recent heartbeat
+// alone cannot turn an unknown or released holder into a live lead.
+function hasCurrentLead({ state, head, liveness, evidence, epoch }: Board['incumbent']) {
+  return (
+    state === 'live' &&
+    evidence == null &&
+    typeof epoch === 'number' &&
+    Number.isSafeInteger(epoch) &&
+    epoch > 0 &&
+    !!head?.agent &&
+    !!head.host &&
+    liveness?.authoritative === true &&
+    liveness.scope === 'native' &&
+    (liveness.state === 'active' || liveness.state === 'idle') &&
+    typeof liveness.stale_after_s === 'number' &&
+    Number.isFinite(liveness.stale_after_s) &&
+    liveness.heartbeat_age_s !== null &&
+    liveness.heartbeat_age_s < liveness.stale_after_s
+  );
+}
+
 function projectEvidence(value: Board) {
   const { recheckCursor, refreshCursor: _refreshCursor, ...data } = value;
   const incomplete: string[] = [];
@@ -243,15 +264,7 @@ function projectEvidence(value: Board) {
   if (!data.roots.length) incomplete.push('roots');
   if (data.pendingQuestions?.count === null) incomplete.push('owner questions');
   if (!recheckCursor) incomplete.push('cursor');
-  const { head, liveness, state } = data.incumbent;
-  if (
-    state !== 'live' ||
-    !head ||
-    !liveness?.authoritative ||
-    liveness.scope !== 'native' ||
-    liveness.heartbeat_age_s === null
-  )
-    incomplete.push('incumbent');
+  if (!hasCurrentLead(data.incumbent)) incomplete.push('incumbent');
   if (!data.handoff.success) incomplete.push('handoff');
   if (
     data.governed === null ||
@@ -344,8 +357,15 @@ export function createLeadStartup(read: ReadBoard) {
           const check = checked.safeParse(reply.data);
           if (check.success) {
             const { unchanged: _, ...fresh } = check.data;
-            // An older or budget-limited reader may omit the current age. Never reuse a stale one.
-            value = { ...previous, ...fresh, cloud: fresh.cloud };
+            // A contradictory "unchanged" reply must go through the full read below.
+            const seat = fresh.incumbent;
+            if (
+              hasCurrentLead(seat) &&
+              seat.epoch === previous.incumbent.epoch &&
+              seat.head?.agent === previous.incumbent.head?.agent &&
+              seat.head?.host === previous.incumbent.head?.host
+            )
+              value = { ...previous, ...fresh, cloud: fresh.cloud };
           } else if (previous.refreshCursor) {
             // Replace the entire snapshot. No old note, hold or cursor can
             // cross into the new evidence, even if it is a refusal.
@@ -377,6 +397,7 @@ export function createLeadStartup(read: ReadBoard) {
       if (
         value.recheckCursor &&
         value.pendingQuestions?.count !== null &&
+        !result.incomplete.includes('incumbent') &&
         !result.incomplete.includes('governed runs') &&
         !result.incomplete.includes('child task updates')
       )
