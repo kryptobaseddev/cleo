@@ -2,22 +2,27 @@
  * A dense project or a moved PR never takes the saved handoff away (T15916): size shortens
  * notes, stale evidence is marked, and only a missing or foreign record is refused.
  */
+import { hash } from 'node:crypto';
 import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import type { Session, Task } from '@cleocode/contracts';
 import { formatProjectManifest } from '@cleocode/paths';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { readProjectResumeAnchors } from '../../project-info.js';
 import { getTaskAccessor } from '../../store/data-accessor.js';
 import { bindTerminalToSession } from '../../store/session-store.js';
 import { getNativeTasksDb } from '../../store/sqlite.js';
 import * as train from '../../tasks/merge-train.js';
-import { linkTaskPr } from '../../tasks/pr-link.js';
+import { latestPrLinks, linkTaskPr } from '../../tasks/pr-link.js';
+import { taskShowOperation } from '../../tasks/show.js';
 import { updateTask } from '../../tasks/update.js';
+import { parseLeadCheckpointNote } from '../handoff-note.js';
 import { computeLeadContinuity, computeResumeSummary, readResumeLead } from '../resume-board.js';
 
 const PROJECT = 'dense-lead-project';
 const AT = '2026-12-01T00:00:00.000Z';
+const QUEUE = 'Queue root';
 const ACTION = 'Merge PR #334 after its review, then dispatch T5.';
 const STOP = 'STOP: keep the release tag unpushed until QA signs off.';
 const ROOTS = Array.from({ length: 8 }, (_, i) => `T${i + 1}`);
@@ -39,7 +44,7 @@ const note = (id: string, ...notes: string[]) =>
 
 const github = (heads: readonly string[], states: Record<number, string> = {}) => {
   const nodes = heads.flatMap((headRefOid, i) =>
-    states[PRS[i]!] ? [] : [{ number: PRS[i]!, headRefOid }],
+    states[334 + i] ? [] : [{ number: 334 + i, headRefOid }],
   );
   return vi.spyOn(train, 'runMergeTrainGh').mockResolvedValue(
     JSON.stringify({
@@ -71,8 +76,8 @@ const anchors = (rootTaskIds: string[]) =>
     }),
   );
 
-const save = async (blockers = BLOCKERS) => {
-  github(HEADS);
+const save = async (blockers = BLOCKERS, heads = HEADS) => {
+  github(heads);
   note('T1');
   await updateTask(
     { taskId: 'T1', notes: ACTION, checkpointPr: 334, checkpointBlockers: blockers },
@@ -125,7 +130,7 @@ beforeEach(async () => {
     { taskId: 'T2', prNumber: 334 },
     { readPr: async () => ({ headSha: HEADS[0]!, state: 'OPEN', ciState: 'success' }) },
   );
-  note('T2', 'Queue root');
+  note('T2', QUEUE);
 });
 
 afterEach(async () => {
@@ -524,6 +529,195 @@ describe('PRs that changed after the checkpoint (T15916)', () => {
   });
 });
 
+/** Fixture process answering AgentMBX lead state. */
+const incumbent = async (stateName: 'stale' | 'live' = 'live', epoch = 1, agent = 'the-lead') => {
+  const binary = join(root, 'agentmbx');
+  const state = {
+    key: PROJECT,
+    epoch,
+    state: stateName,
+    evidence: stateName === 'live' ? null : 'unknown',
+    head: {
+      agent,
+      host: 'box',
+      kind: 'owner',
+      authority: 'owner',
+      exp: '2099-01-01T00:00:00.000Z',
+    },
+    liveness: {
+      scope: 'native',
+      state: stateName === 'live' ? 'active' : 'released',
+      authoritative: true,
+      heartbeat_age_s: 1,
+      stale_after_s: 600,
+      session: { cli: 'claude', session_id: agent + '-session' },
+    },
+  };
+  await writeFile(binary, `#!/bin/sh\necho '${JSON.stringify(state)}'\n`, { mode: 0o700 });
+  vi.stubEnv('CLEO_AGENTMBX_BIN', binary);
+  vi.stubEnv('CLEO_AGENTMBX_DISABLE', '0');
+};
+
+describe('a passive reader after a lead restart (T15916, T15901)', () => {
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
+  // v2026.12.19 bound the receipt and queue note, before headsDigest, savedPrQueue and rootNotes.
+  const legacySave = async (blockers: string[]) => {
+    const [link] = await latestPrLinks(root, ['T2']);
+    if (!link?.headSha) throw Error('Missing fixture receipt');
+    const manifest = readProjectResumeAnchors(root, PROJECT).sha256;
+    const sourceTaskIds = ['T1', 'T2'] as const;
+    const leadHandoff = {
+      sourceTaskIds,
+      prNumber: link.prNumber,
+      revisionSha: link.headSha,
+      receiptId: link.id,
+      blockers,
+      savedNextAction: ACTION,
+    };
+    const queueDigest = hash(
+      'sha256',
+      JSON.stringify([
+        manifest,
+        sourceTaskIds,
+        QUEUE,
+        link.id,
+        link.headSha,
+        link.ciState,
+        ACTION,
+        blockers,
+      ]),
+      'hex',
+    );
+    const checkpoint = JSON.stringify({ leadHandoff, queueDigest });
+
+    const stamp = new Date().toISOString().slice(0, 19).replace('T', ' ');
+    note('T1', stamp + ' UTC: ' + checkpoint);
+  };
+
+  it.each([
+    ['unchanged listing', 'matches'],
+    ['fifth PR', 'differs'],
+    ['fifth PR after a v2026.12.19 save', 'unknown'],
+  ])('keeps every hold and distinguishes the saved queue from live heads – %s', async (_, queue) => {
+    const t0 = Date.now();
+    vi.useFakeTimers({ toFake: ['Date'], now: t0 });
+    const initial = [...HEADS, '7'.repeat(40)];
+    const blockers = BLOCKERS.map((text) => text.padEnd(210, 'x'));
+    const stop =
+      'STOP: after restart, keep the release paused until the new lead verifies ' +
+      Array.from({ length: 24 }, (_, i) => 'review ' + (i + 1)).join(', ') +
+      ' and the owner signs off.';
+    const pinned = 'Progress. '.repeat(550) + '\n' + stop;
+    for (const id of ROOTS.slice(2)) note(id, 'Progress. '.repeat(28));
+    note('T7', 'Previous review', pinned);
+    if (queue === 'unknown') {
+      github(initial);
+      await legacySave(blockers);
+    } else await save(blockers, initial);
+
+    await incumbent('stale', 4, 'old-lead');
+    const old = await readResumeLead(root, true, true);
+    expect(old).toMatchObject({
+      incumbent: { state: 'stale', epoch: 4, liveness: { state: 'released' } },
+      handoff: { success: false, error: { message: expect.stringMatching(/AgentMBX.*stale/) } },
+      leadTransfer: { authorized: false },
+      prCheck: { state: 'live', open: 4, savedQueue: queue === 'unknown' ? 'unknown' : 'matches' },
+    });
+
+    vi.setSystemTime(t0 + 3000);
+    await incumbent('live', 5, 'replacement');
+    const heads = queue === 'matches' ? initial : [...initial, '8'.repeat(40)];
+    github(heads);
+    vi.stubEnv('CLAUDE_CODE_SESSION_ID', 'fresh-reader');
+    const page = await readResumeLead(root, true, true);
+    const view = await computeLeadContinuity(root, { prs: true });
+
+    if (!view) throw Error('Missing passive resume');
+    const read = 'cleo show T7 --recent-notes 1 --before-note 2';
+    for (const shown of [old, page]) {
+      expect(bytes(shown)).toBeLessThanOrEqual(8192);
+      const text = JSON.stringify(shown);
+      expect(shown.roots[6]).toMatchObject({ id: 'T7', withheld: true, beforeNote: 2, read });
+      if (!text.includes(stop))
+        expect(shown.leadTransfer.next).toContain('STOP or HOLD did not fit. Run ' + read);
+      expect(text).toContain(ACTION);
+      for (const blocker of blockers) expect(text).toContain(blocker);
+      expect(text).toContain('STOP: after restart');
+    }
+    for (const current of [page, view])
+      expect(JSON.stringify(current)).not.toMatch(/incomplete evidence/i);
+    const live = { state: 'live', open: heads.length, savedQueue: queue };
+    expect(page.roots.map((row) => row.id)).toEqual(ROOTS);
+    expect(page).toMatchObject({
+      incumbent: { state: 'live', epoch: 5, head: { agent: 'replacement' } },
+      authority: 'evidence-only',
+      leadTransfer: { authorized: false },
+      prCheck: live,
+      recheckCursor: null,
+    });
+    expect(page.openPrHeads).toEqual(
+      heads.map((headRefOid, i) => ({ number: 334 + i, headRefOid })),
+    );
+    expect(page.prCheck.headChanges).toBeUndefined();
+    expect(bytes(view)).toBeLessThanOrEqual(8192);
+    expect(view).toMatchObject({
+      prs: live,
+      savedNextAction: ACTION,
+      transferAuthorized: false,
+      status: queue === 'matches' ? 'partial' : 'unconfirmed',
+    });
+    if (queue === 'matches') {
+      expect(page.handoff.success).toBe(true);
+      expect(page.handoffState).toBe('partial');
+    } else {
+      expect(page.handoff).toMatchObject({
+        success: false,
+        error: {
+          message: queue === 'differs' ? 'Saved PR queue changed.' : 'PR queue not verified.',
+        },
+      });
+      expect(page.handoffState).not.toBe('current');
+      if (queue === 'differs') expect(page.handoffState).toBe('drifted');
+    }
+
+    expect(view.holds.some(({ text }) => text.includes('STOP: after restart'))).toBe(true);
+    if (!view.holds.some(({ text }) => text.includes(stop))) {
+      expect(view.statusReason).toContain('STOP or HOLD did not fit');
+      expect(view.omitted).toContainEqual(
+        expect.objectContaining({ section: 'holds', read: expect.stringContaining(read) }),
+      );
+    }
+    const exact = await taskShowOperation(root, { taskId: 'T7', recentNotes: 1, beforeNote: 2 });
+    expect(exact).toMatchObject({
+      success: true,
+      data: { task: { notePage: { items: [pinned] } } },
+    });
+
+    // The full STOP may displace blockers on resume. Every missing blocker must be counted and pinned.
+    const shown = view.blockers.length;
+    expect(view.blockers).toEqual(blockers.slice(0, shown));
+    const missing = view.omitted?.filter((item) => item.section === 'blockers') ?? [];
+    if (shown === blockers.length) expect(missing).toEqual([]);
+    else {
+      expect(missing).toMatchObject([
+        {
+          count: blockers.length - shown,
+          read: expect.stringMatching(
+            /^cleo show T1 --recent-notes 1 --before-note 1(?: --field \/data\/task\/notePage)?$/,
+          ),
+        },
+      ]);
+      const source = await taskShowOperation(root, { taskId: 'T1', recentNotes: 1, beforeNote: 1 });
+      if (!source.success) throw Error(source.error.message);
+      const saved = source.data.task.notePage?.items[0];
+      expect(saved && parseLeadCheckpointNote(saved)?.leadHandoff.blockers).toEqual(blockers);
+    }
+  });
+});
+
 describe('an old direction that names no verifiable target (T15916)', () => {
   const OLD = 'T4708 part 1 running';
 
@@ -546,35 +740,6 @@ describe('an old direction that names no verifiable target (T15916)', () => {
       ...(number === 334 && { receiptId: saved.receiptId }),
     }));
     note('T2', `2026-12-01 00:00:00 UTC: ${JSON.stringify({ openPRs })}`);
-  };
-
-  /** A real AgentMBX process answering that another harness session leads this project. */
-  const incumbent = async () => {
-    const binary = join(root, 'agentmbx');
-    const state = {
-      key: PROJECT,
-      epoch: 1,
-      state: 'live',
-      evidence: null,
-      head: {
-        agent: 'the-lead',
-        host: 'box',
-        kind: 'owner',
-        authority: 'owner',
-        exp: '2099-01-01T00:00:00.000Z',
-      },
-      liveness: {
-        scope: 'native',
-        state: 'active',
-        authoritative: true,
-        heartbeat_age_s: 1,
-        stale_after_s: 600,
-        session: { cli: 'claude', session_id: 'lead-session' },
-      },
-    };
-    await writeFile(binary, `#!/bin/sh\necho '${JSON.stringify(state)}'\n`, { mode: 0o700 });
-    vi.stubEnv('CLEO_AGENTMBX_BIN', binary);
-    vi.stubEnv('CLEO_AGENTMBX_DISABLE', '0');
   };
 
   it('names the live lead and its next step to a passive reader, never a write', async () => {

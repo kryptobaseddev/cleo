@@ -38,6 +38,7 @@ import {
   scoreLeadRecovery,
   scoreMovedHead,
   scoreOpenWork,
+  scoreOwnership,
   scorePartialBoard,
   scoreRefusedStart,
   scoreUnsaved,
@@ -349,6 +350,13 @@ function completeGate() {
     'missing-pr-head': 'pr',
     'stale-pin': 'action',
     'split-adoption': 'OneWinner',
+    'silent-partial-board': 'partialNoteStop',
+    'dead-worker-owns': 'firstClosed',
+    'quiet-worker-closed': 'secondProtected',
+    'worker-without-task': 'workerReady',
+    'resume-names-worker': 'wrongActorTold',
+    'lead-writes-as-worker': 'leadAfterRestart',
+    'worker-loses-task': 'workerUntouched',
     'claim-as-another': 'leadClaim',
     'helper-claim-as-another': 'helperClaim',
     'inherited-start-allowed': 'inheritedRefused',
@@ -389,17 +397,89 @@ it('fails the gate on any missing scenario, missing or false check, or unnoticed
   expect(continuityVerdict(failed).passed).toBe(false);
 });
 
+it('requires evidence for worker ownership, actor binding and a partial board', () => {
+  const rows = completeGate();
+  const taken = [
+    'workerReady',
+    'wrongActorTold',
+    'resumeRestoresLead',
+    'leadAfterRestart',
+    'workerUntouched',
+  ];
+  const required = {
+    slots: [
+      'quietKeepSlots',
+      'deadFreesSlot',
+      'quietKeepsLastSlot',
+      'lastDeadFreesSlot',
+      'bothActive',
+      'firstClosed',
+      'secondProtected',
+      'bothClosed',
+    ],
+    'taken-new': taken,
+    'taken-free': taken,
+    'taken-old': taken,
+    race: [
+      'partialSeen',
+      'partialHolds',
+      'partialNoteStop',
+      'partialSaysIncomplete',
+      'partialNamesNext',
+    ],
+  };
+  for (const [mode, fields] of Object.entries(required)) {
+    const row = rows.find((r) => r.mode === mode);
+    expect(row?.checks, mode).toEqual(
+      expect.objectContaining(Object.fromEntries(fields.map((f) => [f, true]))),
+    );
+    expect(continuityVerdict([...rows, row]).passed).toBe(false);
+  }
+  expect(continuityVerdict([...rows, { mode: 'unscored', checks: {} }]).passed).toBe(false);
+});
+
+it('cannot certify a board missing its STOP or ignore a new failure outside the answer key', () => {
+  const rows = completeGate();
+  const race = rows.find((row) => row.mode === 'race');
+  const facts = { directive: 'Do not send', blocker: 'Review pending', stop: 'STOP delivery' };
+  const summary = {
+    claimChecks: { reason: 'deadline' },
+    next: 'cleo resume',
+    holds: [facts.directive, facts.blocker],
+  };
+  const partial = scorePartialBoard(facts, { summary }, []);
+  Object.assign(race.checks, partial);
+  expect(describeResults([race])[0]).toMatch(/RED .*partialNoteStop/);
+  expect(continuityVerdict(rows)).toEqual({ passed: false, recovered: false });
+  race.checks.partialNoteStop = true;
+  expect(continuityVerdict(rows)).toEqual({ passed: true, recovered: true });
+  for (const change of [
+    { checks: { ...race.checks, newCheck: false } },
+    { error: 'timeout' },
+    { misses: ['STOP delivery'] },
+  ]) {
+    const changed = rows.map((row) => (row === race ? { ...row, ...change } : row));
+    expect(continuityVerdict(changed).passed).toBe(false);
+  }
+});
+
 it('names each miss, an unnoticed control and a scenario that could not finish', () => {
   expect(
     describeResults([
       { mode: 'restart', checks: { rebound: true, strangerRead: false } },
       { mode: 'control:stale-job', check: 'registeredJob', checks: {}, red: false },
       { mode: 'dense', checks: {}, error: 'update 6 E_VALIDATION' },
+      {
+        mode: 'taken-free',
+        checks: { workerReady: true, wrongActorTold: false },
+        error: 'session resume 24 E_SESSION_UNBOUND ',
+      },
     ]),
   ).toEqual([
     'RED   restart: strangerRead (needs T15876, PR #3628)',
     'RED   control:stale-job: registeredJob did not go red',
     'RED   dense: update 6 E_VALIDATION',
+    'RED   taken-free: session resume 24 E_SESSION_UNBOUND, wrongActorTold (needs T15876, PR #3628)',
   ]);
   const cost = {
     ...{ totalTokens: 90, totalMs: 7, firstTokens: 20, fullViewTokens: 200 },
@@ -684,6 +764,35 @@ it('accepts a write by the wrong agent only when the reply names it and the way 
   expect(score(null, { success: false, error: { fix: back } })).toBe(true);
   expect(score(null, { success: false, error: {} })).toBe(false);
   expect(score(null, warned(back))).toBe(false);
+  // The lead's write, reported as another session's.
+  expect(score('ses_lead', { success: true, meta: { sessionId: 'ses_worker' } })).toBe(false);
+  expect(score('ses_lead', { success: false })).toBe(false);
+  // A way back without an id, or to a session that is not the lead's.
+  for (const target of ['', ' ses_worker', ' ses_other', ' ses_lead2', ' <id>']) {
+    const wrong = 'cleo session resume' + target;
+    expect(score('ses_worker', warned('Acting as fixture-worker. Run ' + wrong)), wrong).toBe(
+      false,
+    );
+    expect(score(null, { success: false, error: { fix: wrong } }), wrong).toBe(false);
+  }
+  // The worker named only by the claim itself, or in a warning about something else.
+  const claim = { agent: 'fixture-worker', sessionId: 'ses_worker' };
+  expect(score('ses_worker', { ...warned(back), data: { claim } })).toBe(false);
+  const warnings = [{ message: 'fixture-worker is quiet' }, { message: back }];
+  expect(score('ses_worker', { success: true, meta: { warnings } })).toBe(false);
+  expect(scoreActor({ at: undefined, reply: warned(back) }, 'ses_lead', undefined)).toBe(false);
+});
+
+it('needs each killed worker closed and each quiet one untouched', () => {
+  expect(scoreOwnership(['live', 'live'], 0)).toBe(true);
+  expect(scoreOwnership(['closed', 'live'], 1)).toBe(true);
+  expect(scoreOwnership(['closed', 'closed'], 2)).toBe(true);
+  for (const states of [['live', 'live'], ['closed', 'closed'], ['live', 'closed'], ['closed']])
+    expect(scoreOwnership(states, 1), states.join()).toBe(false);
+  for (const state of ['wrong', 'other']) {
+    expect(scoreOwnership([state, 'live'], 1)).toBe(false);
+    expect(scoreOwnership(['closed', state], 1)).toBe(false);
+  }
 });
 
 it('scores a crowded view by its size and by what the reads it names return', () => {
@@ -768,6 +877,7 @@ it('accepts a control only when its own check is the one that turned', () => {
   const red = (after, from = before) => controlRow('split-adoption', from, after).red;
   expect(red({ OneWinner: false, LoserFails: true })).toBe(true);
   expect(red({ OneWinner: false, LoserFails: false })).toBe(false);
+  expect(red({ OneWinner: false })).toBe(false);
   expect(red(before)).toBe(false);
   expect(red({ ...before, OneWinner: false }, { ...before, OneWinner: false })).toBe(false);
 });

@@ -22,6 +22,7 @@ import {
   mkdirSync,
   readFileSync,
   realpathSync,
+  utimesSync,
   writeFileSync,
   writeSync,
 } from 'node:fs';
@@ -1382,6 +1383,7 @@ async function raceLane(root) {
     const closer = { ...agent('closer'), CLEO_AGENT_ID: 'fixture-closer' };
     const checks = {};
     let closing = 0;
+    let silent;
     for (const state of states) {
       const rounds = dead.splice(0, raceRounds);
       await kill(rounds);
@@ -1398,6 +1400,9 @@ async function raceLane(root) {
         const reads = [];
         for (const { read } of countedHolds(data)) reads.push(await follow(closer, read));
         const partial = scorePartialBoard(key, data, reads);
+        // The same board, without the STOP and without a word about it.
+        const cut = JSON.parse(JSON.stringify([data, reads]).replaceAll(key.stop, ''));
+        silent ??= controlRow('silent-partial-board', partial, scorePartialBoard(key, ...cut));
         for (const [name, value] of Object.entries(partial))
           checks[name] = (checks[name] ?? true) && value;
       }
@@ -1420,7 +1425,7 @@ async function raceLane(root) {
     await invoke(racers[0].env, ['unclaim', moved], racers[0].session);
     await invoke(racers[1].env, ['claim', moved], racers[1].session);
     const control = controlRow('split-adoption', before, await score(last, replies));
-    return [{ mode: 'race', checks, closing }, control];
+    return [{ mode: 'race', checks, closing }, control, ...(silent ? [silent] : [])];
   });
 }
 
@@ -1454,6 +1459,7 @@ export function controlRow(name, before, after) {
     red:
       before[check] === true &&
       after[check] === false &&
+      Object.keys(before).length === Object.keys(after).length &&
       Object.keys(after).every((other) => other === check || after[other] === before[other]),
   };
 }
@@ -1609,22 +1615,51 @@ async function slotsLane(root) {
     await age(lead, ...workers.map(({ session }) => session));
     const checks = {};
     const misses = [];
+    const seen = [];
     // The board is where a returning lead closes what is proven dead.
-    const spawnAfterBoard = async (name, task, free) => {
+    const spawnAfterBoard = async (name, task, free, ownership, killed) => {
       await invoke(lead, ['resume', '--board', '--no-prs'], key.writer);
       const { status, reply } = await spawnTask(lead, key, task);
       checks[name] = free ? reply?.success === true : status === 75;
+      const states = [];
+      seen.push(states);
+      for (const { task: assigned, session } of workers) {
+        const { data } = await invoke(lead, ['session', 'status', '--session', session]);
+        const saved = data.session?.session ?? data.session;
+        const actual = await holder(lead, key, assigned);
+        const live = saved?.status === 'active' && actual === session;
+        const closed = saved?.status === 'ended' && actual === null;
+        states.push(saved?.id !== session ? 'wrong' : live ? 'live' : closed ? 'closed' : 'other');
+      }
+      checks[ownership] = scoreOwnership(states, killed);
+      if (!checks[ownership]) misses.push(ownership + ': ' + states.join(','));
       if (!checks[name]) misses.push(`${name}: exit ${status}, ${reply?.error?.message}`);
     };
-    await spawnAfterBoard('quietKeepSlots', next, false);
+    await spawnAfterBoard('quietKeepSlots', next, false, 'bothActive', 0);
     await Promise.all([lead, crew[0]].map((env) => crash(env[HOST].host)));
     lead = openHarness(owned, lead, fixtureLeadSession);
-    await spawnAfterBoard('deadFreesSlot', next, true);
-    await spawnAfterBoard('quietKeepsLastSlot', last, false);
+    await spawnAfterBoard('deadFreesSlot', next, true, 'firstClosed', 1);
+    await spawnAfterBoard('quietKeepsLastSlot', last, false, 'secondProtected', 1);
     await crash(crew[1][HOST].host);
-    await spawnAfterBoard('lastDeadFreesSlot', last, true);
-    return [{ mode: 'slots', checks, misses, deferred }];
+    await spawnAfterBoard('lastDeadFreesSlot', last, true, 'bothClosed', 2);
+    // What was read before the kill, and after both kills, taken for the state after the first.
+    const [alive, , , gone] = seen;
+    return [
+      { mode: 'slots', checks, misses, deferred },
+      controlRow('dead-worker-owns', checks, { ...checks, firstClosed: scoreOwnership(alive, 1) }),
+      controlRow('quiet-worker-closed', checks, {
+        ...checks,
+        secondProtected: scoreOwnership(gone, 1),
+      }),
+    ];
   });
+}
+
+/** The first `killed` of two workers are ended and hold nothing. The others still work. */
+export function scoreOwnership(states, killed) {
+  return (
+    states.length === 2 && states.every((state, i) => state === (i < killed ? 'closed' : 'live'))
+  );
 }
 
 /**
@@ -1644,48 +1679,91 @@ async function takenLane(root, how) {
     };
     if (how === 'free') await reopen();
     const [delegated, before, after, later] = key.others;
-    // Only a start that is let through gives a worker.
-    const worker = await startWorker(how === 'old' ? agent : () => lead, 'worker', [
-      delegated,
-    ]).catch(() => null);
+    const env = how === 'old' ? agent('worker') : lead;
+    const handle = 'fixture-worker';
+    const { data } = await invoke(env, startSession('worker', handle));
+    const session = data.id;
+    if (!session || session === key.writer) throw Error('Expected a distinct worker');
+    // Follow the returned binding for the worker's commands only. Leave the lead's environment alone.
+    const asWorker = (host, args) =>
+      data.boundTo?.includes('agent')
+        ? attempt({ ...host, CLEO_AGENT_ID: handle }, args)
+        : attempt(host, args, session);
+    const observer = agent('observer');
+    const kept = async () => {
+      const { data } = await invoke(observer, ['session', 'status', '--session', session]);
+      const saved = data.session?.session ?? data.session;
+      return (
+        saved?.id === session &&
+        saved.status === 'active' &&
+        (await holder(observer, key, delegated)) === session
+      );
+    };
+    const idle = await kept();
+    await asWorker(env, ['claim', delegated]);
+    const workerReady = await kept();
+    if (!workerReady) throw Error('Worker did not hold the delegated task before recovery');
     if (how === 'old') {
-      await crash(worker.env[HOST].host);
-      const taken = [script, '--fixture-take', key.writer, worker.session];
+      await crash(env[HOST].host);
+      const taken = [script, '--fixture-take', key.writer, session];
       if ((await runChild(lead, taken)).status !== 0) throw Error('Conversation not moved');
+      if (!(await kept())) throw Error('Moving the conversation changed the worker');
     }
     const plainClaim = async (task) => {
       const { reply } = await attempt(lead, ['claim', task]);
       return { reply, at: await holder(lead, key, task) };
     };
     const first = await plainClaim(before);
-    await invoke(lead, ['session', 'resume', key.writer]);
-    const next = await plainClaim(after);
-    await reopen();
-    const last = await plainClaim(later);
-    const kept = async ({ session }) => {
-      const { data } = await invoke(lead, ['session', 'status', '--session', session]);
-      const { status } = data.session?.session ?? data.session;
-      return status === 'active' && (await holder(lead, key, delegated)) === session;
-    };
-    const checks = {
-      wrongActorTold: scoreActor(first, key.writer, worker?.session),
-      resumeRestoresLead: next.at === key.writer,
-      leadAfterRestart: last.at === key.writer,
-      workerUntouched: !worker || (await kept(worker)),
-    };
-    return [{ mode, checks }];
+    const checks = { workerReady, wrongActorTold: scoreActor(first, key.writer, session) };
+    let error;
+    try {
+      await invoke(lead, ['session', 'resume', key.writer]);
+      checks.resumeRestoresLead = (await plainClaim(after)).at === key.writer;
+      await reopen();
+      checks.leadAfterRestart = (await plainClaim(later)).at === key.writer;
+    } catch (cause) {
+      // Keep the original actor result even when the suggested recovery command fails.
+      error = cause.message;
+    }
+    checks.workerUntouched = await kept();
+    const rows = [{ mode, checks, error }];
+    if (how !== 'new') return rows;
+    const turned = (name, value) =>
+      rows.push(controlRow(name, checks, { ...checks, [controls[name].check]: value }));
+    turned('worker-without-task', idle);
+    // The write went to the worker, and the reply sends the lead to the worker's session.
+    const reply = { success: true, meta: { warnings: [{ message: misled(handle, session) }] } };
+    turned('resume-names-worker', scoreActor({ reply, at: session }, key.writer, session));
+    await attempt(lead, ['unclaim', later]);
+    await asWorker(lead, ['claim', later]);
+    turned('lead-writes-as-worker', (await holder(observer, key, later)) === key.writer);
+    await asWorker(lead, ['unclaim', delegated]);
+    turned('worker-loses-task', await kept());
+    return rows;
   });
 }
 
+const misled = (handle, session) =>
+  `Acting as agent '${handle}'. If that is not you, run 'cleo session resume ${session}'.`;
+
 /**
- * A lead's plain write is stored under the lead. Otherwise the reply, refused or not,
- * names the way back, and it names the worker when the write went to the worker.
+ * A lead's plain write is stored under the lead, and the reply names no other actor.
+ * Otherwise one error or warning gives the command that resumes the lead's own session,
+ * and it also names the worker when the write went to the worker.
  */
 export function scoreActor({ reply, at }, lead, worker) {
-  if (at === lead) return true;
-  const said = JSON.stringify([reply?.error, reply?.data, reply?.meta?.warnings]);
-  if (!/cleo session resume\b/.test(said)) return false;
-  return at === null ? reply?.success === false : at === worker && said.includes('fixture-worker');
+  if (at === lead)
+    return reply?.success === true && [undefined, lead].includes(reply.meta?.sessionId);
+  const says = (entry, words) => new RegExp(words + '(?![\\w-])').test(JSON.stringify(entry ?? ''));
+  const back = 'cleo session resume ' + lead;
+  if (at === null) return reply?.success === false && says(reply.error, back);
+  return (
+    !!worker &&
+    at === worker &&
+    (reply?.meta?.warnings ?? []).some(
+      (entry) => says(entry, back) && says(entry, `(fixture-worker|${worker})`),
+    )
+  );
 }
 
 const crowdStops = 25;
@@ -2481,6 +2559,13 @@ const controls = {
   },
   // These need their own scenario's project, so that scenario runs them.
   'split-adoption': { check: 'OneWinner', lane: raceLane },
+  'silent-partial-board': { check: 'partialNoteStop', lane: raceLane },
+  'dead-worker-owns': { check: 'firstClosed', lane: slotsLane },
+  'quiet-worker-closed': { check: 'secondProtected', lane: slotsLane },
+  'worker-without-task': { check: 'workerReady', lane: (root) => takenLane(root, 'new') },
+  'resume-names-worker': { check: 'wrongActorTold', lane: (root) => takenLane(root, 'new') },
+  'lead-writes-as-worker': { check: 'leadAfterRestart', lane: (root) => takenLane(root, 'new') },
+  'worker-loses-task': { check: 'workerUntouched', lane: (root) => takenLane(root, 'new') },
   'claim-as-another': { check: 'leadClaim', lane: helperLane },
   'helper-claim-as-another': { check: 'helperClaim', lane: helperLane },
   'inherited-start-allowed': { check: 'inheritedRefused', lane: helperLane },
@@ -2633,8 +2718,29 @@ const unsavedFacts = ['leadStop', 'rootHold', 'task', 'pr', 'worker', 'job', 'de
   (fact) => ['Briefing', 'Board', 'Resume'].map((surface) => fact + surface),
 );
 
+const takenFacts = [
+  'workerReady',
+  'wrongActorTold',
+  'resumeRestoresLead',
+  'leadAfterRestart',
+  'workerUntouched',
+];
+
 /** Every check each scenario must report as true. */
 export const answerKey = {
+  slots: [
+    'quietKeepSlots',
+    'deadFreesSlot',
+    'quietKeepsLastSlot',
+    'lastDeadFreesSlot',
+    'bothActive',
+    'firstClosed',
+    'secondProtected',
+    'bothClosed',
+  ],
+  'taken-new': takenFacts,
+  'taken-free': takenFacts,
+  'taken-old': takenFacts,
   clean: [...facts, 'writer', 'reopened'],
   'clean-drift': [...facts, 'wrapUp', 'resume', 'takeover'],
   crash: [...facts, 'dialog', 'writer', 'reopened', 'rollback', 'committed', 'intact'],
@@ -2682,9 +2788,16 @@ export const answerKey = {
     'taskStatus',
     ...['briefing', 'section', 'fullView', 'resume', 'board'].map((view) => view + 'CachedPrs'),
   ],
-  race: ['closed', 'active'].flatMap((state) =>
-    ['OneWinner', 'LoserFails', 'LoserToldWinner'].map((name) => state + name),
-  ),
+  race: [
+    'partialSeen',
+    'partialHolds',
+    'partialNoteStop',
+    'partialSaysIncomplete',
+    'partialNamesNext',
+    ...['closed', 'active'].flatMap((state) =>
+      ['OneWinner', 'LoserFails', 'LoserToldWinner'].map((name) => state + name),
+    ),
+  ],
   helper: [
     'inheritedRefused',
     'helperStarted',
@@ -2761,17 +2874,19 @@ export function continuityVerdict(results) {
   const recovery = recoveryVerdict(
     results.filter((row) => /^(clean|crash)(-drift)?$/.test(row.mode)),
   );
-  const passed =
-    recovery.passed &&
+  const recovered =
+    recovery.recovered &&
+    results.length === Object.keys(answerKey).length + Object.keys(controls).length &&
+    results.every((row) => !row.error && !row.misses?.length) &&
     Object.entries(answerKey).every(([mode, names]) => {
       const checks = only(mode)?.checks;
-      return !!checks && names.every((name) => checks[name] === true);
+      return !!checks && allTrue(checks) && names.every((name) => checks[name] === true);
     }) &&
     Object.entries(controls).every(([name, { check }]) => {
       const row = only('control:' + name);
       return row?.red === true && row.checks?.[check] === false;
     });
-  return { passed, recovered: recovery.recovered };
+  return { passed: recovered && recovery.passed, recovered };
 }
 
 /**
@@ -2780,19 +2895,17 @@ export function continuityVerdict(results) {
  */
 const openFixes = [
   [/^(restart:strangerRead|newcomer:nothingInherited|helper:\w+)$/, 'T15876, PR #3628'],
-  [/^(outlived:(rootHold|otherHold)|unsaved:(leadStop|rootHold))/, 'T15688'],
-  [/^unsaved(-bound)?:/, 'T15942'],
-  [/^outlived:(leadStop|checkpoint)/, 'T15717'],
-  [/^slots:/, 'T15947'],
+  [/^(outlived:(rootHold|otherHold)|unsaved:(leadStop|rootHold))/, 'T15688, PR #3670'],
+  [/^unsaved(-bound)?:/, 'T15942, PR #3672'],
+  [/^outlived:(leadStop|checkpoint)/, 'T15717, PR #3670'],
+  [/^slots:/, 'T15947, PR #3671'],
   [/^taken-/, 'T15876, PR #3628'],
-  [/^race:partialNoteStop$/, 'T15688'],
-  [/^(dense:(action|holds|sizeNotEvidence|resume|moved|open)|buried:)/, 'T15916, PR #3668'],
+  [/^race:partialNoteStop$/, 'T15688, PR #3670'],
 ];
 
 /** One line per scenario for the CI log: what it lost, or that a control was not noticed. */
 export function describeResults(results) {
   return results.map((row) => {
-    if (row.error) return `RED   ${row.mode}: ${row.error}`;
     if ('red' in row)
       return row.red
         ? `GREEN ${row.mode}: ${row.check} went red`
@@ -2803,6 +2916,8 @@ export function describeResults(results) {
         const fix = openFixes.find(([check]) => check.test(`${row.mode}:${name}`))?.[1];
         return fix ? `${name} (needs ${fix})` : name;
       });
+    // The checks that failed before the scenario stopped stay beside the reason it stopped.
+    if (row.error) missing.unshift(row.error.trim());
     // Which step lost each hold, for the table the log is read for.
     if (row.misses?.length) missing.push(`lost: ${row.misses.join('; ')}`);
     for (const { read, missing: names } of row.churn?.failures ?? [])
@@ -2882,6 +2997,26 @@ if (isMain(import.meta.url)) {
     const { getTaskAccessor } = await import('../packages/core/dist/store/data-accessor.js');
     const accessor = await getTaskAccessor(project);
     const at = new Date(Date.now() - 10 * 60_000).toISOString();
+    if (basename(dirname(project)) === 'slots') {
+      const { agentLeaseDir, readAgentLeasesForCleanup } = await import(
+        '../packages/core/dist/resources/agent-lease.js'
+      );
+      const home = join(dirname(project), 'writer', 'cleo');
+      const directory = realpathSync(agentLeaseDir());
+      if (!directory.startsWith(home + '/')) throw Error('Wrong home');
+      const pending = new Set([path, ...rest]);
+      for (const lease of readAgentLeasesForCleanup()) {
+        if (!pending.has(lease.sessionId)) continue;
+        if (!/^[a-f0-9-]{36}$/.test(lease.id) || realpathSync(lease.projectRoot) !== project)
+          throw Error('Wrong lease');
+        const file = join(directory, lease.id + '.json');
+        const meta = lstatSync(file);
+        if (!meta.isFile() || meta.nlink !== 1) throw Error('Not an unlinked lease');
+        utimesSync(file, new Date(at), new Date(at));
+        pending.delete(lease.sessionId);
+      }
+      if (pending.size) throw Error('Missing lease');
+    }
     for (const id of [path, ...rest]) {
       const [session] = await accessor.loadSessions({ id });
       await accessor.upsertSingleSession({ ...session, startedAt: at, lastActivity: at });
