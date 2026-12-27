@@ -536,9 +536,8 @@ export function memoryGateWaitingLine(
 }
 
 /**
- * The E_RESOURCE_EXTERNAL_PRESSURE remedy in one line (T14282): the pressure
- * is another program's, which ones, and what to do. It never offers a switch
- * that turns admission off.
+ * The E_RESOURCE_EXTERNAL_PRESSURE remedy in one line (T14282). Only a ledger
+ * wait establishes outside pressure. A spawn can be refused during a CLEO run.
  *
  * @param details - the verdict's details.
  * @returns One line, e.g. `memory pressure 38 is above 25; waited 2m 00s while
@@ -550,8 +549,10 @@ export function externalPressureFix(details: ExternalPressureDetails): string {
   const criterion =
     r.refusalReason ??
     `memory pressure ${r.score}, full avg10 ${r.fullStall} (refusal criterion not recorded)`;
-  const wait =
-    details.waitedMs > 0 ? `; waited ${duration(details.waitedMs)} while CLEO held nothing` : '';
+  const attribution =
+    details.waitedMs > 0
+      ? `waited ${duration(details.waitedMs)} while CLEO held nothing: the memory is held outside CLEO by`
+      : 'largest memory users (ownership unknown):';
   const named =
     details.topProcesses.length === 0
       ? 'processes the memory probe could not list (check with top -o mem)'
@@ -566,9 +567,8 @@ export function externalPressureFix(details: ExternalPressureDetails): string {
           })
           .join(', ');
   return (
-    `${criterion}${wait}: the memory is held outside CLEO by ${named}. Nothing was started, ` +
-    'and waiting longer will not free it. Report these processes to whoever runs them, or quit ' +
-    'them; retry once the refusing criterion clears. ' +
+    `${criterion}; ${attribution} ${named}. Nothing was started. ` +
+    'Check cleo run status and process ownership. Retry when pressure clears. ' +
     'Prefer CI as evidence meanwhile (ci:<pr>).'
   );
 }

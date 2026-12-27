@@ -372,6 +372,29 @@ describe('memoryGateReporter', () => {
     ).toContain('memory pressure 0, full avg10 0 (refusal criterion not recorded)');
   });
 
+  it('does not attribute a spawn refusal to external processes without a ledger wait (T16009)', () => {
+    const reading = evaluateMemoryGate(sampleAt(38), false).reading;
+    if (!reading) throw new Error('expected a reading');
+    for (const topProcesses of [
+      [{ pid: 3862, command: 'esbuild', rssBytes: 4 * GIB, project: 'cleocode' }],
+      [],
+    ]) {
+      const fix = externalPressureFix({
+        topProcesses,
+        expectedAdmitAt: null,
+        waitedMs: 0,
+        memoryPressure: reading,
+      });
+      expect(fix).toContain('memory pressure 38 is above 25');
+      expect(fix).toContain(
+        topProcesses.length ? 'esbuild pid 3862 4.0 GiB (cleocode)' : 'could not list',
+      );
+      expect(fix).toContain('ownership unknown');
+      expect(fix).toContain('cleo run status');
+      expect(fix).not.toMatch(/outside CLEO|held nothing|quit|will not free/);
+    }
+  });
+
   it('isCriticalMemory: a full stall, the macOS critical level or nearly full swap (T14206)', () => {
     expect(isCriticalMemory(sampleAt(40))).toBe(false);
     expect(isCriticalMemory(sampleAt(40, { full: 12 }))).toBe(true);
