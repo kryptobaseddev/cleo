@@ -2789,10 +2789,9 @@ export function leadSessionFix(options: {
   lead?: string;
 }): string {
   const { other, restart, lead } = options;
-  const start = `'cleo session end', then 'cleo session start --agent ${lead ?? 'LEAD_NAME'}'`;
-  const named =
-    restart && !lead ? " Replace LEAD_NAME with the name 'cleo session board --lead' shows." : '';
-  if (!other) return `If this is the lead, run ${start}.${named}`;
+  // Without the name there is no command to paste: a placeholder would become an agent's name.
+  const start = `'cleo session end', then ${lead ? `'cleo session start --agent ${lead}'` : "start a session under the lead's agent name, which 'cleo session board --lead' shows"}`;
+  if (!other) return `If this is the lead, run ${start}.`;
   const end = `'cleo session end --session ${other.id}'${restart ? `, then ${start}` : ''}`;
   // Another agent name of the caller's would have the resume and the end below refused.
   const caller = process.env['CLEO_AGENT_ID']?.trim();
@@ -2800,8 +2799,8 @@ export function leadSessionFix(options: {
   const forget = caller && name && caller !== name ? "First run 'unset CLEO_AGENT_ID'. " : '';
   // An implicit session cannot lead either, so there is nothing to continue in.
   return isImplicitSession(other)
-    ? `${forget}If this is the lead, run ${end}.${named}`
-    : `${forget}If this is the lead, run 'cleo session resume ${other.id}' to continue in that session, or lead from a new one: run ${end}.${named}`;
+    ? `${forget}If this is the lead, run ${end}.`
+    : `${forget}If this is the lead, run 'cleo session resume ${other.id}' to continue in that session, or lead from a new one: run ${end}.`;
 }
 
 /** A live session that shares the caller's harness session, from {@link findHarnessOwner}. */
