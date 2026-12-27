@@ -757,6 +757,25 @@ describe('session start then cleo start in separate bash -c calls (T12864 AC1, A
   });
 });
 
+it('T15876: tells a chain without a harness from one it cannot read', async () => {
+  const { harnessAbove } = await import('../terminal-identity.js');
+  const chain = (rows: Record<number, [ppid: number, args: string]>) => (pid: number) => {
+    const row = rows[pid];
+    if (!row) return null;
+    const [ppid, args] = row;
+    return { entry: { pid, ppid, startedAt: 'Thu Jan 1 00:00:00 1970', command: 'x' }, args };
+  };
+  const job = { 30: [20, 'sh job.sh'], 20: [1, '/usr/sbin/cron'] } as const;
+  expect(harnessAbove(30, chain({ ...job }))).toBe('none');
+  expect(harnessAbove(30, chain({ 30: [20, 'sh job.sh'], 20: [10, 'node app.js'] }))).toBe(
+    'unread',
+  );
+  // Above a host the ordinary walk stops at.
+  expect(
+    harnessAbove(30, chain({ 30: [20, 'sh -c x'], 20: [10, 'node app.js'], 10: [1, 'claude'] })),
+  ).toBe('harness');
+});
+
 describe('CI and ssh env keys (T12864)', () => {
   it('GitHub Actions: one key per run attempt and job; steps of one job share it', () => {
     const job = { GITHUB_RUN_ID: '9001', GITHUB_RUN_ATTEMPT: '1', GITHUB_JOB: 'test' };

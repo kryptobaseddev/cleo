@@ -366,10 +366,44 @@ export async function lookupCliSession(
       error instanceof CleoError &&
       (error.code === ExitCode.SESSION_UNBOUND ||
         (req.domain !== 'session' && error.code === ExitCode.SESSION_AMBIGUOUS))
-    )
+    ) {
+      if (error.code === ExitCode.SESSION_UNBOUND && (await isUnidentified(req, error)))
+        return null;
       throw error;
+    }
     return null;
   }
+}
+
+/** Parameters that act on another session's claim or the lead's checkpoint. */
+const IDENTITY_PARAMS = ['takeOver', 'forceClaim', 'checkpointPr', 'checkpointTask'] as const;
+
+/**
+ * Whether nothing says an agent makes this call: a cron or launchd job, a git hook, a person's
+ * shell (T15876). It then goes on under no other session, warned as before.
+ *
+ * @throws CleoError naming the reason when the processes above the call cannot be read.
+ */
+async function isUnidentified(
+  req: Pick<DispatchRequest, 'params'>,
+  refusal: CleoError,
+): Promise<boolean> {
+  if (IDENTITY_PARAMS.some((name) => req.params?.[name] !== undefined)) return false;
+  const [{ harnessAbove, resolveTerminalKeys }, { resolveSessionIdFromEnv }] = await Promise.all([
+    import('@cleocode/core/sessions/terminal-identity'),
+    import('@cleocode/core/sessions/session-id'),
+  ]);
+  const agent = ['agent', 'provider', 'harness', 'ambiguous'];
+  if (resolveSessionIdFromEnv() || resolveTerminalKeys().some((key) => agent.includes(key.kind)))
+    return false;
+  const above = harnessAbove();
+  if (above !== 'unread') return above === 'none';
+  // @sync-invariant none:local-only the caller cannot prove that no agent runs it
+  throw new CleoError(
+    ExitCode.SESSION_UNBOUND,
+    `${refusal.message} The processes above this command could not be read, so CLEO cannot tell whether an agent runs it.`,
+    { fix: refusal.fix, alternatives: refusal.alternatives },
+  );
 }
 
 /**
