@@ -158,7 +158,8 @@ export interface PreToolUseHookOutput {
  *   project, or the project is the user's home directory (whose provider
  *   configs are user-global, which CLEO never writes).
  * - `blocked` — a path the hook must live under exists but is not a
- *   directory (a stray `.codex` file, say); nothing was written.
+ *   directory (a stray `.codex` file, say), or Claude Code's settings file is
+ *   read-only or a link that leads outside the project; nothing was written.
  * - `unsupported` — the provider cannot take a project-level hook (Kimi reads
  *   hooks only from its global config).
  * - `needs-consent` — the config is the project's own (Codex's committable
