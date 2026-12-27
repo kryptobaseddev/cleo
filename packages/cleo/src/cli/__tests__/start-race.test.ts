@@ -497,19 +497,18 @@ describe('a worker that starts by name only in the lead’s conversation', () =>
     await taken('unbound');
     const json = await cli(...write);
     expect(json.code, json.label).toBe(0);
-    // Every print offers a new free name.
-    const same = (printed = '') => printed.replaceAll(/agent-[0-9a-f]{6}/g, 'agent-new');
-    const text = same(line(json, 'W_SESSION_ACTING'));
-    expect(text, json.label).toBe(
+    // Every print offers this caller the same free name.
+    const text = line(json, 'W_SESSION_ACTING') ?? '';
+    expect(text.replaceAll(/agent-[0-9a-f]{6}/g, 'agent-new'), json.label).toBe(
       `Acting as agent 'worker' in session ${WORKER}. If that is not you, run 'cleo session list --status active' and resume your own session by its id. With no session of your own there, run 'export CLEO_AGENT_ID=agent-new && cleo session start --agent agent-new'. In a harness that starts a new shell for every command, put 'export CLEO_AGENT_ID=agent-new' before every later cleo command.`,
     );
     const quiet = await cli(...write, '--quiet');
-    expect(same(line(quiet, 'W_SESSION_ACTING')), quiet.label).toBe(text);
+    expect(line(quiet, 'W_SESSION_ACTING'), quiet.label).toBe(text);
     expect(quiet.err).toBe('');
     const field = await cli(...write, '--field', '/data/count');
     expect(field.out, field.label).toBe('1\n');
     // Each call here is a new harness process, so the restart notice is on stderr too.
-    expect(same(field.err), field.label).toContain(`warning: ${text}\n`);
+    expect(field.err, field.label).toContain(`warning: ${text}\n`);
     for (const [mode, out] of [
       [['--field', '/data/count'], '1\n'],
       [['--output', 'id'], 'T7000\n'],
@@ -815,6 +814,36 @@ describe('a worker that starts by name only in the lead’s conversation', () =>
     const wrote = await shell('cleo update T7000 --note again', env);
     expect(wrote.code, wrote.label).toBe(0);
     expect(wrote.body.meta.sessionId, wrote.label).toBe(again.body.data.id);
+  }, 180_000);
+
+  it('suggests one name per conversation, or the caller’s own, and finds that session after a restart', async () => {
+    await insert(LEAD, 'lead', Date.now() - 60_000);
+    const suggested = async (thread: string, agent?: string) => {
+      const env = { CLAUDE_CODE_SESSION_ID: undefined, CODEX_THREAD_ID: thread, CLEO_AGENT_ID: agent };
+      const status = await shell('cleo session status', env, 'codex');
+      expect(status.code, status.label).toBe(0);
+      return /--agent ([^' ]+)'/.exec(status.body.data.session.fix)?.[1];
+    };
+    // Codex ids of consecutive conversations share their first characters.
+    const first = await suggested('01a2b6d9-234b-7000');
+    expect(first).toMatch(/^agent-[0-9a-f]{6}$/);
+    expect(await suggested('01a2b6d9-234b-7000')).toBe(first);
+    expect(await suggested('01a2b6d9-3783-7000')).not.toBe(first);
+    expect(await suggested('01a2b6d9-234b-7000', 'me')).toBe('me');
+    expect(await suggested('01a2b6d9-234b-7000', 'lead')).toBe(first);
+
+    // The earlier session of a caller named 'me' has ended, and its id is still exported.
+    const ended = (await cli('session', 'start', '--agent', 'me')).body.data.id;
+    await cli('session', 'end', '--session', ended);
+    const env = { CLEO_AGENT_ID: 'me', CLEO_SESSION_ID: ended };
+    const refused = await shell('cleo claim T7001', env);
+    expect(refused.body.error?.fix, refused.label).toContain('--agent me');
+    const [command = ''] = printed(refused.body.error.fix);
+    const started = await shell(`${command} >&2 && cleo claim T7001`, env);
+    expect(started.code, started.label).toBe(0);
+    const restarted = await shell('cleo update T7001 --note restarted', env);
+    expect(restarted.code, restarted.label).toBe(0);
+    expect(restarted.body.meta.sessionId, restarted.label).toBe(holder('T7001'));
   }, 180_000);
 
   it('names AgentMBX when it ties the conversation to another live session, with a way on', async () => {

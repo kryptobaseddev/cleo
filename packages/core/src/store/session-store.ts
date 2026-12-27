@@ -11,7 +11,7 @@
  */
 
 import { execFileSync } from 'node:child_process';
-import { randomBytes } from 'node:crypto';
+import { createHash } from 'node:crypto';
 import { existsSync } from 'node:fs';
 import type {
   DataAccessor,
@@ -2115,7 +2115,26 @@ export async function startOwnSession(name?: string | null): Promise<string> {
   return ownSessionCommands(shellQuote(name || freshAgentName()));
 }
 
-const freshAgentName = () => `agent-${randomBytes(3).toString('hex')}`;
+/**
+ * A free agent name for the caller, the same on every print: its own `CLEO_AGENT_ID` while no
+ * active session has it, else one from its full conversation id (codex ids share a prefix).
+ */
+function freshAgentName(): string {
+  const active = getNativeTasksDb()?.prepare(
+    "SELECT 1 FROM tasks_sessions WHERE status = 'active' AND lower(?) IN (lower(agent_handle), lower(agent_identifier))",
+  );
+  const own = process.env['CLEO_AGENT_ID']?.trim();
+  // Another name would need quoting, which this text cannot nest.
+  if (own && /^[\w.@-]+$/.test(own) && !active?.get(own)) return own;
+  const keys = resolveTerminalKeys();
+  const harness = keys.find((k) => k.key.startsWith('harness:'))?.key.split(/[#|]/)[0];
+  const caller = keys.find((k) => k.kind === 'provider')?.key ?? harness ?? '';
+  const base = `agent-${createHash('sha256').update(caller).digest('hex').slice(0, 6)}`;
+  let name = base;
+  // Several agents may share the conversation, such as subagents.
+  for (let next = 2; active?.get(name); next++) name = `${base}-${next}`;
+  return name;
+}
 
 /** The text of {@link startOwnSession} for a name that is already safe to paste. */
 function ownSessionCommands(own: string): string {
