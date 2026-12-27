@@ -7,13 +7,12 @@
  * @task T12512
  */
 
-import { createHash } from 'node:crypto';
 import { mkdir, mkdtemp, readdir, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import type { StoreRepairReceipt } from '@cleocode/contracts/db-recovery.js';
 import { eq } from 'drizzle-orm';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import type { EngineResult } from '../../engine-result.js';
 import { drainWarnings } from '../../output.js';
 import { getCleoHome } from '../../paths.js';
 import { awaitBackgroundOps } from '../../store/background-ops.js';
@@ -84,37 +83,42 @@ async function breakRegistry(): Promise<void> {
   native.exec('DROP TABLE nexus_global.nexus_project_registry');
 }
 
-/** An automatic empty-schema recovery must preserve the rejected original and expose its receipt. */
-async function expectQuarantinedOriginal(original: string): Promise<void> {
-  const root = join(getCleoHome(), 'quarantine');
-  const dirs = await readdir(root);
+/** Overwrite the global store with bytes that are no database. */
+async function destroyGlobalStore(): Promise<string> {
+  const { getNexusRegistryDbPath } = await import('../../store/nexus-sqlite.js');
+  const store = getNexusRegistryDbPath(getCleoHome());
+  await writeFile(store, 'this is not a sqlite database'.repeat(200));
+  return store;
+}
+
+/**
+ * A damaged global store stops the read (T15933): the caller gets the typed error with the
+ * repair command, the damaged file stays in place, a copy is quarantined, and no empty store
+ * is presented as the registry.
+ */
+async function expectStoppedByDamage(
+  read: () => Promise<EngineResult<unknown>>,
+  store: string,
+): Promise<void> {
+  const original = await readFile(store);
+  // The second read must stop as well, not find a replacement.
+  for (let attempt = 0; attempt < 2; attempt++) {
+    const result = await read();
+    expect(result.success).toBe(false);
+    expect(result.error).toMatchObject({
+      code: 'E_NEXUS_REGISTRY_READ',
+      exitCode: 75,
+      fix: 'cleo doctor repair-store',
+    });
+    expect(result.error?.message).toContain('E_DB_CORRUPT');
+    expect(result.error?.message).toContain(store);
+  }
+  expect((await readFile(store)).equals(original)).toBe(true);
+  const quarantine = join(getCleoHome(), 'quarantine');
+  const dirs = await readdir(quarantine);
   expect(dirs).toHaveLength(1);
-  const dir = join(root, dirs[0] ?? '');
-  expect(await readFile(join(dir, 'cleo.db'), 'utf8')).toBe(original);
-  const receipt = JSON.parse(
-    await readFile(join(dir, 'receipt.json'), 'utf8'),
-  ) as StoreRepairReceipt;
-  expect(receipt).toMatchObject({
-    scope: 'global',
-    status: 'repaired',
-    integrityOK: true,
-    snapshot: null,
-    quarantineDir: dir,
-  });
-  expect(receipt.files).toContainEqual(
-    expect.objectContaining({
-      name: 'cleo.db',
-      sha256: createHash('sha256').update(original).digest('hex'),
-    }),
-  );
-  expect(drainWarnings()).toContainEqual(
-    expect.objectContaining({
-      code: 'W_DB_REPAIRED',
-      context: expect.objectContaining({
-        receipt: expect.objectContaining({ quarantineDir: dir, status: 'repaired' }),
-      }),
-    }),
-  );
+  expect((await readFile(join(quarantine, dirs[0] ?? '', 'cleo.db'))).equals(original)).toBe(true);
+  expect((drainWarnings() ?? []).map((warning) => warning.code)).not.toContain('W_DB_REPAIRED');
 }
 
 describe('AC1/AC3 — a corrupt registry read is a typed error, never [] or null', () => {
@@ -141,14 +145,12 @@ describe('AC1/AC3 — a corrupt registry read is a typed error, never [] or null
     }
   });
 
-  it('a non-database global store is quarantined and auto-repaired with a receipt through the fleet view', async () => {
-    const { getNexusRegistryDbPath } = await import('../../store/nexus-sqlite.js');
-    const original = 'this is not a sqlite database'.repeat(200);
-    await writeFile(getNexusRegistryDbPath(getCleoHome()), original);
-    const fleet = await nexusProjectsFleet('', {});
-    expect(fleet.success).toBe(true);
-    expect(fleet.data?.total).toBe(0);
-    await expectQuarantinedOriginal(original);
+  it('a non-database global store stops every registry view and is never replaced', async () => {
+    const store = await destroyGlobalStore();
+    await expectStoppedByDamage(() => nexusProjectsFleet('', {}), store);
+    await expectStoppedByDamage(() => nexusProjectsList(), store);
+    await expectStoppedByDamage(() => nexusStatus(), store);
+    await expect(nexusList()).rejects.toMatchObject({ fix: 'cleo doctor repair-store' });
   });
 
   it('an empty but readable registry is still an empty list, not an error', async () => {
@@ -216,13 +218,20 @@ describe('AC1 — every other registry reader fails typed, never empty (T12512 f
     expectTypedFailure(await nexusGraph());
   });
 
-  it('the git-state probe preserves a non-database original when automatic repair succeeds', async () => {
-    const { getNexusRegistryDbPath } = await import('../../store/nexus-sqlite.js');
+  it('the git-state probe stops on a non-database global store and never replaces it', async () => {
     const { nexusProjectsStatus } = await import('../registry.js');
-    const original = 'this is not a sqlite database'.repeat(200);
-    await writeFile(getNexusRegistryDbPath(getCleoHome()), original);
-    expect((await nexusProjectsStatus('', {})).success).toBe(true);
-    await expectQuarantinedOriginal(original);
+    const store = await destroyGlobalStore();
+    await expectStoppedByDamage(() => nexusProjectsStatus('', {}), store);
+  });
+
+  it('a health check of a damaged global store names the repair command', async () => {
+    const { checkAllRegisteredProjects } = await import('../../system/project-health.js');
+    await destroyGlobalStore();
+    const report = await checkAllRegisteredProjects({ includeGlobal: false });
+    expect(report.registryError).toMatchObject({
+      code: 'E_NEXUS_REGISTRY_READ',
+      fix: 'cleo doctor repair-store',
+    });
   });
 
   it('the hygiene loop reports an unreadable registry instead of 0/0 healthy', async () => {
