@@ -934,7 +934,8 @@ export function cliError(
     // @sync-invariant none:local-only normalize local SQLite failure output without a row write
     // Keep a fix that says what to close first; otherwise callers' generic hints are replaced.
     const repair = 'cleo doctor repair-store';
-    const fix = details?.fix?.includes(repair) ? details.fix : repair;
+    const given = details?.fix;
+    const fix = typeof given === 'string' && given.includes(repair) ? given : repair;
     details = { ...details, name: 'E_DB_CORRUPT', fix };
   }
   const ctx = getFormatContext();
