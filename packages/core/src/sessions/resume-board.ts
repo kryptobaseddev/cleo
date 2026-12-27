@@ -70,8 +70,10 @@ import type {
   ResumeProjectAnchorReference,
   ResumeProjectAnchorResolution,
   ResumeProjectAnchors,
+  ResumeRetiredHolds,
   ResumeSavedHandoff,
   ResumeSavedPr,
+  ResumeStandingHolds,
   ResumeUnknownHolders,
 } from '@cleocode/contracts/resume.js';
 import { BACKGROUND_JOBS_FILE, readDeclaredProjectIdentity } from '@cleocode/paths';
@@ -94,12 +96,14 @@ import {
   readHandoffWindow,
   readSessionHoldPage,
   selectHandoffWorkstreams,
+  splitNote,
 } from './handoff.js';
 import type { HeldWork, OrphanProbeOptions } from './orphan-recovery.js';
 import type { HeadCommit, MbxIntentReader } from './resume-intent.js';
 import type { WaitSeat } from './resume-lead.js';
 import type { LeadHoldSource, LeadViewSource } from './resume-lead-view.js';
 import type { MigrationSource, PrMigrationReadout } from './resume-merge-order.js';
+import type { RetiredTaskHold, TaskHold } from './task-holds.js';
 
 /** State classes in board order: work in hand first, then what waits, then what can start. */
 export const RESUME_STATE_ORDER: readonly ResumeStateClass[] = [
@@ -378,7 +382,7 @@ function waitingOnGroups(rows: SqlRow[]): ResumeWaitingOnGroups {
 }
 
 interface AnchorEvidence {
-  holds?: ResumeLeadHolds;
+  holds?: LeadTaskHolds;
   handoff?: ResumeLeadCheckpoint;
   savedAt?: string | null;
 }
@@ -448,7 +452,6 @@ async function readProjectAnchors(
     if (anchors.source.kind === 'task') linkIds.add(anchors.source.id);
     let links: Promise<LinkedPr[]> | undefined;
     let preview: ResumeIntentEntry | undefined;
-    const histories = new Map<string, string>();
     const { latestTaskNote, isoOf, INTENT_TEXT_MAX } = await import('./resume-intent.js');
     const resolved = new Map<string, Promise<ResumeProjectAnchorResolution>>();
     const resolveReference = (
@@ -482,9 +485,6 @@ async function readProjectAnchors(
             if (!row)
               return { reference, status: 'missing', reason: 'Task not found in this project.' };
             const history = textOrNull(row, 'anchor_notes');
-            // A closed root's notes are history, never a hold on the next action.
-            if (history && (taskId === continuationId || textOrNull(row, 'state')))
-              histories.set(taskId, history);
             const saved = taskId === continuationId ? await savedHandoff(taskId, history) : null;
             if (found && saved) {
               found.handoff = saved.saved;
@@ -637,7 +637,17 @@ async function readProjectAnchors(
       ...(anchors.continuation && { continuation: await resolveReference(anchors.continuation) }),
       source: await resolveReference(anchors.source),
     };
-    const holds = continuationId ? await handoffHolds(histories, continuationId) : undefined;
+    const holds =
+      found || !leadPages
+        ? await leadTaskHolds(
+            projectRoot,
+            db,
+            now,
+            continuationId,
+            anchors.rootTaskIds,
+            anchors.source.kind === 'task' ? [anchors.source.id] : [],
+          )
+        : undefined;
     if (found) found.holds = holds;
     const items = result.roots.flatMap(({ task }) => {
       const read = task && task.id !== continuationId && reads.get(task.id);
@@ -673,7 +683,7 @@ async function readProjectAnchors(
             page?.checkpoint ?? page?.note,
             openLeadSources(result, pages),
             INTENT_TEXT_MAX,
-            holds,
+            holds?.held,
           );
           if (checkpoint) {
             // A withheld page can only produce the large-note warning.
@@ -714,25 +724,33 @@ async function readProjectAnchors(
         result.continuation = { ...result.continuation, latestNote };
       }
     }
-    const heldBy = result.continuation?.task?.id;
-    if (leadPages || !heldBy) return result;
+    if (leadPages || !holds) return result;
     // The briefing shows a saved action and no root's note, so say what it leaves out (T15916).
-    const { unshownHolds, holdsWarning } = await import('./resume-lead-view.js');
+    const { unshownHolds, holdsWarning } = await import('./task-holds.js');
     const latest = result.continuation?.latestNote;
-    const roots = result.roots.flatMap(({ task }) => (task ? [task.id] : []));
-    const standing = await rootHolds(storedNotes(db, [...new Set([heldBy, ...roots])]));
-    const count = unshownHolds(
-      standing.holds.map((hold) => hold.text),
-      [
-        latest?.text,
-        latest?.laterNote?.text,
-        ...(latest?.reportedBlockers ?? []),
-        ...(latest?.holds?.notes.map((hold) => hold.text) ?? []),
-      ],
-    );
-    return count
-      ? { holdsWarning: holdsWarning(count, 'cleo session board --lead'), ...result }
-      : result;
+    const count = unshownHolds(holds.standing, [
+      { text: latest?.text },
+      { text: latest?.laterNote?.text },
+      ...(latest?.reportedBlockers ?? []).map((text) => ({ text })),
+      ...quotedNotes(latest?.holds, holds.unresolvedHolds),
+    ]);
+    // The state stands before the action it qualifies.
+    if (
+      latest?.handoffState === 'current' &&
+      result.continuation &&
+      (count || holds.unresolvedHolds || holds.unreadable)
+    ) {
+      const { handoffState: _, ...note } = latest;
+      result.continuation = {
+        ...result.continuation,
+        latestNote: { handoffState: 'partial', ...note },
+      };
+    }
+    return {
+      ...(count && { holdsWarning: holdsWarning(count, 'cleo session directive list') }),
+      ...holdFields(holds),
+      ...result,
+    };
   } catch (error) {
     return { ...origin, reason: error instanceof Error ? error.message : String(error) };
   }
@@ -838,15 +856,19 @@ export async function prepareLeadCheckpoint(
       );
     }
     // Replacing a checkpoint retires its root holds. Carry them forward, even on a rebind.
-    const { holds } = await rootHolds(
-      storedNotes(nativeDb(projectRoot), [...sources.notes.keys()]),
+    const { standing: holds } = await leadTaskHolds(
+      projectRoot,
+      nativeDb(projectRoot),
+      claimClockNow(),
+      continuation,
+      [...sources.notes.keys()],
     );
     input = {
       ...input,
       checkpointBlockers: [
         ...new Set([
           ...saved.blockers,
-          ...holds.map((row) => row.text),
+          ...holds.flatMap((row) => (row.below ? [] : [row.text])),
           saved.savedNextAction,
           ...(input.checkpointBlockers ?? []),
         ]),
@@ -966,7 +988,7 @@ export async function readResumeLead(
   compact = false,
   refresh = false,
 ): Promise<ResumeLeadBoard> {
-  const { board, live, saved, wait, cloud, pages, rootHolds, headChanges } = await readLeadWithWait(
+  const { board, live, saved, wait, cloud, pages, taskHolds, headChanges } = await readLeadWithWait(
     projectRoot,
     mbx,
     prs,
@@ -1054,10 +1076,11 @@ export async function readResumeLead(
     }
     return result;
   };
-  const unshown = await holdsCheck(rootHolds);
+  const unshown = await holdsCheck(taskHolds?.standing ?? []);
+  const { HOLD_CHECK } = await import('./task-holds.js');
   // A refused board can still show the saved action, so it counts what it left out too (T15916).
   const finish = async (source: ResumeLeadBoard): Promise<ResumeLeadBoard> => {
-    const page = await finishQuotes(source);
+    const page = quoteTaskHolds(await finishQuotes(source));
     const warning = page.handoff.success ? undefined : unshown(page);
     if (!warning) return page;
     const { leadTransfer } = page;
@@ -1072,6 +1095,44 @@ export async function readResumeLead(
       roots: page.roots.map((row) => ({ ...row, title: undefined })),
     };
     return fitLeadAddition(page, pageLimit, warned, { ...warned, guidance: undefined }, terse);
+  };
+  // The sources come first. A quote they already show in full only repeats it before the action.
+  const quoteTaskHolds = (page: ResumeLeadBoard): ResumeLeadBoard => {
+    const { standingHolds, retiredHolds, leadTransfer } = page;
+    if (!standingHolds && !retiredHolds) return page;
+    const counted = unshown(page);
+    const quoted = (standing: number, retired: number): ResumeLeadBoard => {
+      const next = {
+        ...page,
+        ...(standingHolds && {
+          standingHolds: {
+            ...standingHolds,
+            ...(standing > 0 && { check: HOLD_CHECK }),
+            notes: taskHolds?.unresolvedHolds?.notes.slice(0, standing) ?? [],
+          },
+        }),
+        ...(retiredHolds && {
+          retiredHolds: { ...retiredHolds, notes: taskHolds?.since?.notes.slice(0, retired) ?? [] },
+        }),
+      };
+      // What is now quoted no longer counts as out of sight.
+      if (!counted || !leadTransfer.next.includes(counted)) return next;
+      const said = leadTransfer.next.replace(counted, () => unshown(next) ?? '').trim();
+      return { ...next, leadTransfer: { ...leadTransfer, next: said } };
+    };
+    // A refused page still needs room for its own count.
+    const room = page.handoff.success ? limit : limit - 200;
+    const [all, some] = [HOLDS_MAX, 1];
+    return fitLeadAddition(
+      page,
+      room,
+      quoted(all, all),
+      quoted(all, some),
+      quoted(all, 0),
+      quoted(2, 0),
+      quoted(some, 0),
+      quoted(0, some),
+    );
   };
   const finishQuotes = async (page: ResumeLeadBoard): Promise<ResumeLeadBoard> => {
     const result = await withChecks(page);
@@ -1262,8 +1323,11 @@ async function newCheckpoint(
   const first = listed ? ` First take it out of openPRs on ${listed[0]}.` : '';
   // Only a complete listing shows that no PR is open.
   const unsure = nodes || linked.length ? '' : ' if no other PR is open';
-  const { holds } = await rootHolds(new Map([[lead, notes.get(lead) ?? []]]));
-  const carried = [...new Set(holds.map((hold) => hold.text))]
+  const { replayTaskHolds } = await import('./task-holds.js');
+  const { readNoteRetirements } = await import('../store/lead-directives.js');
+  const retirements = await readNoteRetirements(projectRoot);
+  const { standing } = replayTaskHolds(lead, notes.get(lead) ?? [], retirements);
+  const carried = [...new Set(standing.map((hold) => hold.text))]
     .map((text) => ` --blocker ${shellQuoteAlways(text)}`)
     .join('');
   const blockers =
@@ -1561,6 +1625,16 @@ async function readLeadBoard(
           roots: roots.map((row) => ({ ...row, title: undefined })),
         };
         if (fits(terse)) return terse;
+        // Generic pointers give way to the queue, as they do to a hold. `headsOmitted` still
+        // says the live heads are left out, and `headsRead` returns them.
+        const concise = {
+          ...terse,
+          next: undefined,
+          mcp: undefined,
+          omittedFields: undefined,
+          leadTransfer: { ...board.leadTransfer, reason: 'No takeover.' },
+        };
+        if (fits(concise)) return concise;
       }
     }
     return board;
@@ -1667,7 +1741,7 @@ async function readLeadBoard(
     governed: governed?.summary,
     plain,
     pages: input.pages,
-    rootHolds: input.rootHolds,
+    taskHolds: input.taskHolds,
     live: input.live,
     age: input.age,
     check: input.check,
@@ -1896,7 +1970,8 @@ async function checkpointParts(note: string, data: ResumeLeadCheckpoint, compact
 }
 
 const refreshLeadSources = 'Refresh and verify all lead sources.';
-const resolveLeadHolds = 'Resolve every hold, then save a new checkpoint or use --retire-handoff.';
+const resolveLeadHolds =
+  'Resolve each, then cleo session directive retire <taskId>#<beforeNote> --reason <why>.';
 const readNote = (id: string, before: number) =>
   `cleo show ${id} --recent-notes 1 --before-note ${before} --field /data/task/notePage`;
 
@@ -2171,51 +2246,49 @@ async function withSavedHandoff(
 /** The refusal when nothing is missing or stale and only the size is in the way (T15916). */
 const handoffTooLarge = 'The saved handoff does not fit this read.';
 
-type RootHold = Awaited<ReturnType<typeof rootHolds>>['holds'][number];
-
 /**
- * Check a lead board for STOPs and HOLDs on its roots that it does not carry in full
- * (T15916). The check returns the warning, with their count and exact reads.
+ * Check a lead board for STOPs and HOLDs on the lead's tasks that it does not carry in full
+ * (T15916). The check returns the warning, with their count and the command that prints them.
  */
-async function holdsCheck(holds: readonly RootHold[]) {
-  const { unshownHolds, holdsWarning, noteOmission, compactNoteRead } = await import(
-    './resume-lead-view.js'
-  );
+async function holdsCheck(holds: readonly TaskHold[]) {
+  const { unshownHolds, holdsWarning } = await import('./task-holds.js');
   return (board: {
     handoff: EngineResult<ResumeLeadCheckpoint>;
     holds?: ResumeLeadHolds;
+    standingHolds?: ResumeLeadHolds;
     roots: readonly {
       id: string;
+      beforeNote?: number;
       note?: string;
-      read?: string;
       holds?: string[];
       historicalWarning?: string;
     }[];
   }) => {
     const { handoff, roots } = board;
-    const quoted = [
-      ...(board.holds?.notes.map((hold) => hold.text) ?? []),
-      ...(handoff.success ? handoff.data.blockers : []),
-    ];
-    let count = 0;
-    const rows: string[] = [];
-    const older: string[] = [];
-    for (const row of roots) {
-      const shown = [...quoted, row.note, row.historicalWarning, ...(row.holds ?? [])];
-      const missing = holds.flatMap(({ taskId, noteNumber, text }) => {
-        const n = taskId === row.id ? unshownHolds([text], shown) : 0;
-        count += n;
-        return n ? [noteNumber] : [];
-      });
-      if (!missing.length) continue;
-      const { read } = compactNoteRead(noteOmission('holds', row.id, missing));
-      if (read === row.read) rows.push(row.id);
-      else older.push(read);
-    }
-    const one = rows.length === 1 ? roots.find((row) => row.id === rows[0])?.read : undefined;
-    const reads = [one ?? (rows.length ? `roots[].read of ${rows.join(', ')}` : ''), ...older];
-    return count ? holdsWarning(count, reads.filter(Boolean).join(', then ')) : undefined;
+    const count = unshownHolds(holds, [
+      ...quotedNotes(board.holds, board.standingHolds),
+      ...(handoff.success ? handoff.data.blockers.map((text) => ({ text })) : []),
+      ...roots.flatMap(({ id, beforeNote, note, historicalWarning, holds: lines = [] }) =>
+        [note, historicalWarning, ...lines].map((text) => ({
+          taskId: id,
+          noteNumber: beforeNote,
+          text,
+        })),
+      ),
+    ]);
+    return count ? holdsWarning(count, 'cleo session directive list') : undefined;
   };
+}
+
+/** The holds a view quotes, each with its source note. */
+function quotedNotes(...lists: (ResumeLeadHolds | undefined)[]) {
+  return lists.flatMap((list) =>
+    (list?.notes ?? []).map(({ taskId, beforeNote, text }) => ({
+      taskId,
+      noteNumber: beforeNote,
+      text,
+    })),
+  );
 }
 
 /** The first declared source that cannot substantiate a handoff, and how to fix it (T15916). */
@@ -2336,11 +2409,7 @@ async function leadInputs(
         .prepare(`WITH ${boardCte(now)} SELECT state, COUNT(*) AS n FROM board GROUP BY state`)
         .all(),
     ),
-    holds: found.holds,
-    // The saved handoff shows the continuation's own holds.
-    rootHolds: (await rootHolds(storedNotes(db, [...new Set(rootIds)]))).holds.filter(
-      (hold) => hold.taskId !== continuation,
-    ),
+    taskHolds: found.holds,
     ...(ambiguous &&
       saved && { ambiguousDirection: ambiguous, historicalBlockers: saved.blockers, handoffRead }),
   };
@@ -2362,10 +2431,14 @@ async function projectLeadSnapshot(
   reserve = 0,
 ) {
   const { projectRoot, projectId, a, continuation, pages, target, observation, live, open } = input;
-  const holds = input.holds && { ...input.holds };
+  const { taskHolds } = input;
+  const holds = taskHolds?.held && { ...taskHolds.held };
+  // Unretired holds the action does not name, or notes nobody could read: never current.
+  const unresolved = !!taskHolds && (!!taskHolds.unresolvedHolds || !!taskHolds.unreadable);
   const { engineError } = await import('@cleocode/contracts/engine-result.js');
   const { compareLeadQueue, readLeadHandoff } = await import('./resume-lead.js');
-  const unshown = await holdsCheck(input.rootHolds);
+  const { HOLD_CHECK_BRIEF } = await import('./task-holds.js');
+  const unshown = await holdsCheck(taskHolds?.standing ?? []);
   const unseen = directives?.omitted?.holds ?? 0;
   const unchecked =
     observation.state === 'skipped' ||
@@ -2462,6 +2535,15 @@ async function projectLeadSnapshot(
   const result = {
     // A HOLD or STOP outranks the saved action, whatever its evidence says.
     ...(holds && { holds: { ...holds } }),
+    ...(taskHolds && holdFields(taskHolds, HOLD_CHECK_BRIEF)),
+    // The saved action still shows when its evidence changed. Verify it before acting.
+    // `partial`: a STOP or HOLD is out of sight, so the action cannot be current.
+    handoffState: (holds ? 'held' : unseen || taskHolds?.unreadable ? 'partial' : undefined) as
+      | 'current'
+      | 'drifted'
+      | 'held'
+      | 'partial'
+      | undefined,
     ...(input.ambiguousDirection && {
       status: 'unconfirmed' as const,
       ambiguousDirection: input.ambiguousDirection,
@@ -2483,7 +2565,9 @@ async function projectLeadSnapshot(
         ? 'Held. Quote and obey holds.notes first. The saved action is drifted: never follow it.'
         : unseen
           ? 'Partial. Run directives.omitted.read and obey every STOP or HOLD first.'
-          : 'Unverified. See roots[].note.',
+          : unresolved
+            ? `${unresolvedFirst(taskHolds)} The rest is unverified. See roots[].note.`
+            : 'Unverified. See roots[].note.',
       reviewHoldsOn: undefined as string[] | undefined,
     },
     // Part of the base projection, so an oversized note is withheld before a directive is.
@@ -2509,14 +2593,6 @@ async function projectLeadSnapshot(
               : refreshLeadSources,
       },
     ),
-    // The saved action still shows when its evidence changed. Verify it before acting.
-    // `partial`: a STOP or HOLD is out of sight, so the action cannot be current.
-    handoffState: (holds ? 'held' : unseen ? 'partial' : undefined) as
-      | 'current'
-      | 'drifted'
-      | 'held'
-      | 'partial'
-      | undefined,
     projectId,
     anchors: a.status,
     ...(input.questions?.length !== 0 && {
@@ -2792,7 +2868,7 @@ async function projectLeadSnapshot(
     const partial = visibleRoots.some(
       (row) => row.withheld || (row.history && !row.history.interveningNotes),
     );
-    if ((warning || partial) && projected.handoffState === 'current')
+    if ((warning || partial || unresolved) && projected.handoffState === 'current')
       projected.handoffState = 'partial';
     projected.leadTransfer = {
       ...result.leadTransfer,
@@ -2800,6 +2876,7 @@ async function projectLeadSnapshot(
         ? result.leadTransfer.next
         : [
             warning,
+            taskHolds && unresolved && unresolvedFirst(taskHolds),
             'Quote action and every blocker.',
             history
               ? `Then review ${history.params.beforeNote - history.checkpointBeforeNote} later note(s) on ${history.params.taskId} for holds (roots[0].history.params pages them).`
@@ -3135,34 +3212,134 @@ async function savedHandoff(taskId: string, history: string | null | undefined) 
   return newestLeadHandoff(taskId, parseNotes(history) ?? []);
 }
 
+/** Holds below the roots that a resume view tries to fit. */
+const VIEW_BELOW_MAX = 20;
+
 /** Quoted holds per read. The total is always reported, so an unquoted one is never silent. */
 const HOLDS_MAX = 3;
 
+/** `below`: on an open task under the roots that the next action does not name. */
+type LeadTaskHold = TaskHold & { below?: true };
+
+/** Every STOP and HOLD on the lead's tasks, by what it means for the saved action (T15688, T15717). */
+interface LeadTaskHolds {
+  /**
+   * Every one in `held` or `unresolvedHolds`, newest first within each part: the saved
+   * checkpoint's own, the action's own tasks', the roots', then the other tasks below the roots.
+   */
+  standing: LeadTaskHold[];
+  retired: RetiredTaskHold[];
+  /** Outranks the saved handoff: in it, later than it on an open root, or on the action's own task. */
+  held?: ResumeLeadHolds;
+  /**
+   * Stands on or below a root, or on a closed task the action names, and may cover the action.
+   * Without a saved handoff that is every one.
+   */
+  unresolvedHolds?: ResumeStandingHolds;
+  /** Counts every other hold of the project, which stands on none of these tasks. */
+  outside?: { text: string; brief: string };
+  /** Retired by the checkpoint in force or since. */
+  since?: ResumeRetiredHolds;
+  /** Tasks whose notes could not all be read, and the sentence that says so. */
+  unreadable?: { tasks: string[]; text: string };
+}
+
 /**
- * The {@link rootHolds} that outrank the saved handoff: saved in it, or written after it on
- * any open root. Plain notes never clear one. A new handoff or a retirement does (T15639).
+ * Read the notes of the lead's tasks once and sort their holds. Besides the declared roots
+ * these are every open task below them, the tasks the next action names and those linked to a PR
+ * it names. A hold on a closed one of those is shown, but does not refuse the action. Holds on
+ * all other tasks are only counted, so every hold of the project is in exactly one group. The
+ * checkpoint's time orders a hold against the action. It never retires one.
  */
-async function handoffHolds(
-  histories: ReadonlyMap<string, string>,
-  continuation: string,
-): Promise<ResumeLeadHolds | undefined> {
-  const found = await savedHandoff(continuation, histories.get(continuation));
-  if (!found) return;
-  const { isoOf, holdQuote } = await import('./resume-intent.js');
-  const { ambiguousDirection } = await import('./resume-lead.js');
-  const ambiguous = ambiguousDirection(found.saved, found.note);
-  const savedAt = splitNote(found.note, isoOf).at;
-  const notes = new Map([...histories].map(([id, json]) => [id, parseNotes(json) ?? []]));
-  const holds = (await rootHolds(notes)).holds.filter(({ taskId, noteNumber, at }) => {
+async function leadTaskHolds(
+  projectRoot: string,
+  db: DatabaseSync,
+  now: string,
+  continuation: string | null,
+  rootIds: readonly string[],
+  sourceIds: readonly string[] = [],
+): Promise<LeadTaskHolds> {
+  const [
+    {
+      replayTaskHolds,
+      readLeadAction,
+      readOtherNotes,
+      unreadNotes,
+      outsideHoldsLine,
+      authorName,
+      retiredBy,
+      HOLD_CHECK,
+    },
+    { readNoteRetirements, readNoteAuthors },
+    { holdQuote, isoOf },
+    { ambiguousDirection },
+  ] = await Promise.all([
+    import('./task-holds.js'),
+    import('../store/lead-directives.js'),
+    import('./resume-intent.js'),
+    import('./resume-lead.js'),
+  ]);
+  const retirements = await readNoteRetirements(projectRoot);
+  const load = (ids: readonly string[]) =>
+    db
+      .prepare(
+        `WITH ${boardCte(now)} SELECT t.id, t.notes_json, b.state
+           FROM tasks_tasks t LEFT JOIN board b ON b.id = t.id
+           WHERE t.id IN (SELECT value FROM json_each(?))`,
+      )
+      .all(JSON.stringify(ids))
+      .map((row) => {
+        const taskId = text(row, 'id');
+        return {
+          taskId,
+          open: textOrNull(row, 'state') !== null,
+          ...replayTaskHolds(taskId, row['notes_json'], retirements),
+        };
+      });
+  const declared = [...(continuation ? [continuation] : []), ...rootIds];
+  const roots = load([...new Set([...declared, ...sourceIds])]);
+  const lead = roots.find((row) => row.taskId === continuation);
+  const { found = null, taskIds = [] } =
+    lead && continuation ? await readLeadAction(db, continuation, lead.notes) : {};
+  const named = taskIds.filter((id) => !roots.some((row) => row.taskId === id));
+  const targets = named.length ? load([...new Set(named)]) : [];
+  const others = readOtherNotes(db, declared)
+    .filter(({ taskId }) => !named.includes(taskId) && !sourceIds.includes(taskId))
+    .map(({ taskId, notes, below }) => ({
+      taskId,
+      below,
+      ...replayTaskHolds(taskId, notes, retirements),
+    }));
+  // Not below the source: it may be an epic whose other tasks are nobody's root.
+  const below = others.filter((row) => row.below);
+  const outside = others.filter((row) => !row.below);
+
+  const newest = (a: TaskHold, b: TaskHold) =>
+    (b.at ?? '').localeCompare(a.at ?? '') || b.noteNumber - a.noteNumber;
+  const onTargets = (open: boolean) =>
+    targets.flatMap((row) => (row.open === open ? row.standing : [])).sort(newest);
+  const own = onTargets(true);
+  const rootHolds = roots.flatMap((row) => row.standing).sort(newest);
+  // What the lead saved in the checkpoint in force keeps its place before any note's hold.
+  const inForce = (hold: TaskHold) =>
+    hold.taskId === continuation && (hold.keptBy ?? hold.noteNumber) === found?.noteNumber;
+  const kept = rootHolds.filter(inForce);
+  const onRoots = rootHolds.filter((hold) => !inForce(hold));
+  const ambiguous = found && ambiguousDirection(found.saved, found.note);
+  const savedAt = found ? splitNote(found.note, isoOf).at : null;
+  const outranks = ({ taskId, noteNumber, at }: TaskHold) => {
+    const root = roots.find((row) => row.taskId === taskId);
+    if (!found || !root) return false;
     if (taskId === continuation || ambiguous) return true;
+    // A closed root's notes are history, never an order later than the action.
+    if (!root.open) return false;
     // Notes are append-only, so the count recorded at the save orders another root exactly.
     const seen = found.rootNotes?.[taskId];
-    if (seen !== undefined && seen <= (notes.get(taskId)?.length ?? 0)) return noteNumber > seen;
+    if (seen !== undefined && seen <= root.notes.length) return noteNumber > seen;
     // Without a count only stamps order the roots. The same second may be later, so it holds.
     return !!at && !!savedAt && at >= savedAt;
-  });
-  if (!holds.length) return;
-  return {
+  };
+  const quote = (holds: readonly TaskHold[]): ResumeLeadHolds => ({
     total: holds.length,
     notes: holds.slice(0, HOLDS_MAX).map(({ taskId, at, noteNumber, text: hold }) => ({
       taskId,
@@ -3170,7 +3347,93 @@ async function handoffHolds(
       beforeNote: noteNumber,
       text: holdQuote(hold),
     })),
+  });
+  const standing: LeadTaskHold[] = [
+    ...kept,
+    ...own,
+    ...onRoots,
+    ...onTargets(false),
+    ...below
+      .flatMap((row) => row.standing)
+      .sort(newest)
+      .map((hold) => ({ ...hold, below: true as const })),
+  ];
+  const held = [...kept, ...(found ? own : []), ...onRoots.filter(outranks)];
+  const outranking = new Set<TaskHold>(held);
+  const unresolved = standing.filter((hold) => !outranking.has(hold));
+
+  const all = [...roots, ...targets, ...below];
+  const unreadable = unreadNotes(all.flatMap((row) => (row.unreadable ? [row.taskId] : [])));
+  const outsideLine = outsideHoldsLine(
+    outside.reduce((n, row) => n + row.standing.length, 0),
+    outside.filter((row) => row.unreadable).length,
+  );
+  const retired = all.flatMap((row) => row.retired);
+  // What the lead's last save retired. A command or a withdrawal may be another session's, so
+  // it stays in view through one more save: the lead may save before looking (T15717).
+  const boundary = lead?.leadAct;
+  const since = retired
+    .filter(({ taskId, retirement: { at, noteNumber, withdrawn } }) =>
+      noteNumber && !withdrawn
+        ? taskId === continuation && noteNumber === boundary?.noteNumber
+        : !boundary?.previousAt || !at || at >= boundary.previousAt,
+    )
+    .sort((a, b) => (b.retirement.at ?? '').localeCompare(a.retirement.at ?? ''));
+  const quoted = since.slice(0, HOLDS_MAX);
+  const authors = await readNoteAuthors(
+    projectRoot,
+    quoted.flatMap(({ taskId, digest, retirement }) => [
+      { taskId, digest },
+      ...(retirement.digest ? [{ taskId, digest: retirement.digest }] : []),
+    ]),
+  );
+  return {
+    standing,
+    retired,
+    ...(held.length && { held: quote(held) }),
+    ...(unresolved.length && { unresolvedHolds: { check: HOLD_CHECK, ...quote(unresolved) } }),
+    ...(outsideLine && { outside: outsideLine }),
+    ...(since.length && {
+      since: {
+        total: since.length,
+        notes: quoted.map(({ taskId, noteNumber, text: hold, digest, retirement }) => ({
+          taskId,
+          beforeNote: noteNumber,
+          text: holdQuote(hold),
+          author: authorName(authors.get(digest)),
+          retiredBy: retiredBy(retirement, authors.get(retirement.digest ?? '')),
+        })),
+        read: 'cleo session directive list' as const,
+      },
+    }),
+    ...(unreadable && { unreadable }),
   };
+}
+
+/**
+ * The hold fields the lead board and the briefing share (T15717). The board counts first and
+ * quotes in the bytes its sources leave.
+ */
+function holdFields(
+  { standing, unresolvedHolds, outside, since, unreadable }: LeadTaskHolds,
+  checkBrief?: string,
+) {
+  return {
+    ...(standing.length && { holdsTotal: standing.length }),
+    ...(unresolvedHolds && {
+      standingHolds: { ...unresolvedHolds, ...(checkBrief && { check: checkBrief, notes: [] }) },
+    }),
+    ...(since && { retiredHolds: { ...since, ...(checkBrief && { notes: [] }) } }),
+    ...(unreadable && { unreadableNotes: unreadable.tasks }),
+    ...(outside && { outsideHolds: outside.text }),
+  };
+}
+
+/** What a reader does first when holds stand that the action does not name. */
+function unresolvedFirst({ unresolvedHolds, unreadable }: LeadTaskHolds): string {
+  return [unresolvedHolds && 'Check standingHolds first.', unreadable?.text]
+    .filter(Boolean)
+    .join(' ');
 }
 
 /** Every stored note of these tasks, oldest first. An unreadable list is absent: the view names that root. */
@@ -3184,56 +3447,6 @@ function storedNotes(db: DatabaseSync, ids: readonly string[]): Map<string, unkn
     if (notes) found.set(text(row, 'id'), notes);
   }
   return found;
-}
-
-/** A stored task note split from the stamp `tasks.update` wrote. */
-function splitNote(note: string, isoOf: (stamp?: string) => string | null) {
-  const stamp = /^(\d{4}-\d\d-\d\d \d\d:\d\d:\d\d) UTC: /.exec(note);
-  return { at: isoOf(stamp?.[1]), text: stamp ? note.slice(stamp[0].length) : note };
-}
-
-/**
- * Every STOP or HOLD on the declared roots, newest first (T15646). A valid typed
- * checkpoint replaces the holds before it on its own root: those are `retired`, as note
- * numbers, never dropped. A hold saved in the checkpoint itself, as its action or a
- * blocker, stands (T15639). Nothing else retires a task note yet, so an older hold on any
- * other root still stands.
- */
-async function rootHolds(notes: ReadonlyMap<string, readonly unknown[]>) {
-  const [{ isoOf }, { newestLeadHandoff }] = await Promise.all([
-    import('./resume-intent.js'),
-    import('./resume-lead.js'),
-  ]);
-  const holds: (LeadHoldSource & { taskId: string; noteNumber: number })[] = [];
-  const retired = new Map<string, number[]>();
-  for (const [taskId, all] of notes) {
-    const found = newestLeadHandoff(taskId, all);
-    const checkpoint = found?.noteNumber ?? 0;
-    const replaced: number[] = [];
-    for (const [index, note] of all.entries()) {
-      if (typeof note !== 'string') continue;
-      const { at, text: body } = splitNote(note, isoOf);
-      const noteNumber = index + 1;
-      // Read the checkpoint's own fields, never its JSON as prose.
-      const texts =
-        found && noteNumber === checkpoint
-          ? [
-              found.saved.savedNextAction,
-              ...found.saved.blockers,
-              ...('nextQueue' in found.saved
-                ? (found.saved.nextQueue?.map((row) => row.text) ?? [])
-                : []),
-            ]
-          : [body];
-      for (const hold of texts.filter(isSessionHold)) {
-        if (noteNumber < checkpoint) replaced.push(noteNumber);
-        else holds.push({ taskId, noteNumber, at, text: hold });
-      }
-    }
-    retired.set(taskId, replaced);
-  }
-  holds.sort((a, b) => (b.at ?? '').localeCompare(a.at ?? '') || b.noteNumber - a.noteNumber);
-  return { holds, retired };
 }
 
 /** What the session hold page adds to the lead view, and what it could not show. */
@@ -3350,6 +3563,13 @@ async function fitHeldWork(
     )
       return { ...page, unknownHolders };
   }
+  // A brief view already gave up what the count takes. Settle it first, so that nothing added
+  // later spends its bytes and the view stays under the ceiling.
+  if (uncut.brief) {
+    const { count } = unknownHolders;
+    const counted = { count, holders: [], read: 'cleo briefing' };
+    return { ...fit({ ...best.source, unknownHolders: counted }), unknownHolders };
+  }
   return { ...best, unknownHolders };
 }
 
@@ -3450,8 +3670,17 @@ async function leadResumeView(
   const newest = pages.get(continuation);
   const superseded = newest?.beforeNote !== savedAt;
   const { listLeadDirectives } = await import('../store/lead-directives.js');
-  const [{ holds: taskHolds, retired }, workers, recorded] = await Promise.all([
-    rootHolds(notes),
+  const { HOLD_CHECK_BRIEF } = await import('./task-holds.js');
+  const {
+    standing: taskHolds = [],
+    retired = [],
+    unresolvedHolds,
+    outside,
+    unreadable,
+  } = read.taskHolds ?? {};
+  // More could never fit, and each one costs another try. The rest are counted.
+  const unlisted = Math.max(0, taskHolds.filter((hold) => hold.below).length - VIEW_BELOW_MAX);
+  const [workers, recorded] = await Promise.all([
     recordedWorkers(projectRoot),
     listLeadDirectives(projectRoot),
   ]);
@@ -3488,7 +3717,9 @@ async function leadResumeView(
   // older one may be a standing rule nobody recorded as a directive (T15642).
   const unshown = sources.flatMap((id): ResumeLeadOmission[] => {
     const all = notes.get(id) ?? [];
-    const replaced = retired.get(id) ?? [];
+    const replaced = [
+      ...new Set(retired.flatMap((hold) => (hold.taskId === id ? [hold.noteNumber] : []))),
+    ];
     const shown = new Set([
       ...replaced,
       ...taskHolds.filter((hold) => hold.taskId === id).map((hold) => hold.noteNumber),
@@ -3521,7 +3752,7 @@ async function leadResumeView(
       [
         saved.savedNextAction,
         ...standing.map((hold) => hold.text),
-        ...taskHolds.map((hold) => hold.text),
+        ...taskHolds.flatMap((hold) => (hold.below ? [] : [hold.text])),
         ...saved.blockers,
         target,
         ...directives.map((d) => d.text),
@@ -3622,7 +3853,7 @@ async function leadResumeView(
     status: ambiguous
       ? 'unconfirmed'
       : handoff.success
-        ? missingSessions
+        ? missingSessions || unresolvedHolds || unreadable
           ? 'partial'
           : 'checked'
         : superseded
@@ -3630,12 +3861,40 @@ async function leadResumeView(
           : 'unconfirmed',
     ...(reason && { statusReason: reason }),
     ...(handoff.success &&
-      missingSessions && {
-        statusReason: 'Session holds are incomplete. Run omitted[].read before acting.',
+      (missingSessions || unreadable) && {
+        statusReason: [
+          missingSessions && 'Session holds are incomplete. Run omitted[].read before acting.',
+          unreadable?.text,
+        ]
+          .filter(Boolean)
+          .join(' '),
       }),
+    ...(taskHolds.length && { holdsTotal: taskHolds.length }),
+    ...(outside && { outsideHolds: outside.text }),
+    ...(unresolvedHolds && {
+      holdsCheck: `${unresolvedHolds.total} STOP or HOLD: ${unresolvedHolds.check}`,
+    }),
+    ...((unresolvedHolds || outside) && {
+      brief: {
+        ...(outside && { outsideHolds: outside.brief }),
+        ...(unresolvedHolds && {
+          holdsCheck: `${unresolvedHolds.total} ${HOLD_CHECK_BRIEF}`,
+          // A zero says little. The worker count is kept when runs add to it.
+          ...(workers === 0 && !read.governed && { workers: undefined }),
+        }),
+      },
+    }),
     holds: [
       ...standing.filter((hold) => !hold.rule),
-      ...taskHolds,
+      ...taskHolds
+        .slice(0, taskHolds.length - unlisted)
+        .map(({ taskId, noteNumber, at, text, below }) => ({
+          taskId,
+          noteNumber,
+          at,
+          text,
+          ...(below && { below }),
+        })),
       ...fromSessions.holds,
       ...standing.filter((hold) => hold.rule),
     ],
@@ -3692,7 +3951,13 @@ async function leadResumeView(
       }),
     workers: { recorded: workers, read: 'cleo session board --workers' },
     harnessJobs: jobs,
-    omitted: [...unshown, ...fromSessions.omitted],
+    omitted: [
+      ...unshown,
+      ...(unlisted
+        ? [{ section: 'holds' as const, count: unlisted, read: 'cleo session directive list' }]
+        : []),
+      ...fromSessions.omitted,
+    ],
     cursor: ambiguous ? null : read.board.recheckCursor,
     more: {
       // The flags the cursor was bound to.
@@ -3872,6 +4137,23 @@ async function leadResumeView(
   );
 }
 
+/** Name what was retired in spare bytes: each hold, else its count. `omitted` counts them anyway. */
+function withRetiredHolds(view: ResumeLeadView, since?: ResumeRetiredHolds): ResumeLeadView {
+  if (!since) return view;
+  const { budget, ...body } = view;
+  const fitted = fitLeadAddition(
+    body,
+    8192 - 48,
+    ...[since.notes, since.notes.slice(0, 1), []].map((notes) => ({
+      ...body,
+      retiredHolds: { ...since, notes },
+    })),
+  );
+  const bytes = Buffer.byteLength(JSON.stringify(fitted));
+  const limitBytes = bytes + 48 > budget.limitBytes ? 8192 : budget.limitBytes;
+  return { ...fitted, budget: { bytes, limitBytes } };
+}
+
 function finishLeadView(
   view: ResumeLeadView,
   { cloud, pages }: Awaited<ReturnType<typeof readLeadWithWait>>,
@@ -3968,8 +4250,9 @@ async function readLeadContinuity(
     if (typeof result !== 'symbol') recovery = result;
   }
   const read = await readLeadWithWait(projectRoot, false, prs, false, false, seat.waitSeat);
-  const view = await leadResumeView(projectRoot, read, prs, incumbent, notice, recovery);
-  if (!view) return view;
+  const bare = await leadResumeView(projectRoot, read, prs, incumbent, notice, recovery);
+  if (!bare) return bare;
+  const view = withRetiredHolds(bare, read.taskHolds?.since);
   if (!read.governed && !read.reviewChildTasks) return finishLeadView(view, read);
   // Only spend spare bytes on worker counts and child IDs after fitting the original evidence.
   const { budget, ...base } = view;
@@ -4059,14 +4342,19 @@ async function withQuestionHookFix<T extends { state: string }>(projectRoot: str
 export async function readLeadCheckpointRecovery(projectRoot: string, previous = false) {
   const checkpoints = await import('./lead-checkpoint.js');
   const snapshot = await checkpoints.readLeadCrashCheckpoint(projectRoot, Date.now(), previous);
-  if (snapshot && previous) return snapshot;
-  // Refresh the work lists, never the recorded author, intent, holds, or clock.
+  // The snapshot is a copy. The holds that stand now are read now.
+  const holds = snapshot && {
+    ...(await (await import('../store/lead-directives.js')).standingHoldCounts(projectRoot)),
+  };
+  if (snapshot && previous) return { ...snapshot, ...holds };
+  // Refresh the work lists, never the recorded author, intent, or clock.
   const current = async () => {
     const work = await checkpoints.readDerivedLeadWork(projectRoot, snapshot);
     return {
       ...snapshot,
       ...(snapshot && { ownerWait: await withQuestionHookFix(projectRoot, snapshot.ownerWait) }),
       ...work,
+      ...holds,
       // `at` dates the saved action. These lists are newer.
       listsReadAt: new Date().toISOString(),
       expansion: { ...snapshot?.expansion, ...work.expansion },
@@ -4160,6 +4448,8 @@ export async function readLeadCheckpointRecovery(projectRoot: string, previous =
     },
     ...(view.historicalContext && { historicalContext: view.historicalContext }),
     holds: view.holds,
+    ...(view.holdsTotal && { holdsTotal: view.holdsTotal }),
+    ...(view.outsideHolds && { outsideHolds: view.outsideHolds }),
     openPrHeads,
     expansion: { ...snapshot?.expansion, note: fix, holds: 'cleo session board --lead' },
     ...(view.clipped && { clipped: view.clipped }),

@@ -45,6 +45,7 @@ import { computeBriefing } from '../briefing.js';
 import {
   isLeadSession,
   LEAD_CHECKPOINT_KEY,
+  LEAD_CHECKPOINT_PREVIOUS_KEY,
   LEAD_CHECKPOINT_THROTTLE_MS,
   type LeadCrashCheckpoint,
   readDerivedLeadWork,
@@ -97,6 +98,11 @@ async function checkpointChildBundle(root: string): Promise<string> {
             },
           });
           process.stdout.write('CHECKPOINT_READY:' + JSON.stringify({ started, externalAt }) + '\\n');
+          setInterval(() => {}, 1000);
+        } else if (mode === 'hold') {
+          await updateTask({ taskId: 'T1', notes: 'STOP: no transfer' }, root);
+          await updateTask({ taskId: 'T1', notes: 'Progress' }, root);
+          process.stdout.write('CHECKPOINT_READY:{}\\n');
           setInterval(() => {}, 1000);
         } else {
           const checkpoint = await readLeadCrashCheckpoint(root, Number(process.argv[4]));
@@ -660,6 +666,39 @@ echo '${JSON.stringify({ data: { repository } })}'
     });
   });
 
+  it('T15688 keeps a STOP whose writer was killed, through every automatic checkpoint', async () => {
+    const bundle = await checkpointChildBundle(env.tempDir);
+    const writer = spawn(process.execPath, [bundle, env.tempDir, 'hold'], {
+      cwd: env.tempDir,
+      env: {
+        ...process.env,
+        CLEO_SESSION_ID: LEAD,
+        CLEO_DIR: env.cleoDir,
+        CLEO_HOME: join(env.tempDir, '.cleo-home'),
+      },
+      stdio: ['ignore', 'pipe', 'inherit'],
+    });
+    const exited = new Promise<NodeJS.Signals | null>((done) =>
+      writer.once('exit', (_code, signal) => done(signal)),
+    );
+    await Promise.race([
+      new Promise((ready) => writer.stdout.once('data', ready)),
+      exited.then(() => Promise.reject(new Error('the writer exited before it was ready'))),
+    ]);
+    writer.kill('SIGKILL');
+    expect(await exited).toBe('SIGKILL');
+
+    const shown = async () =>
+      expect(await readResumeLead(env.tempDir, false)).toMatchObject({
+        standingHolds: { total: 1, notes: [{ taskId: 'T1', text: 'STOP: no transfer' }] },
+      });
+    await shown();
+    // The hook and crash copies live beside the notes, so none of them retires a hold.
+    await refreshLeadCrashCheckpoint(env.tempDir, LEAD, { force: true });
+    await heartbeatProjectSession(env.tempDir, LEAD);
+    await shown();
+  });
+
   it('commits intent atomically and a fresh reader recovers every seeded item with its age', async () => {
     const db = getNativeTasksDb(env.tempDir);
     if (!db) throw new Error('fixture store is not open');
@@ -882,6 +921,31 @@ echo '${JSON.stringify({ data: { repository } })}'
     });
     expect(Buffer.byteLength(JSON.stringify(view))).toBeLessThanOrEqual(8192);
     expect((await readLeadCrashCheckpoint(env.tempDir))?.tasks).toEqual(stored?.tasks);
+  });
+
+  it('T15942 both snapshots give the hold counts of now, the current one beside the newer work', async () => {
+    await saveAction();
+    const taken = await readLeadCrashCheckpoint(env.tempDir);
+    await env.accessor.setMetaValue(LEAD_CHECKPOINT_PREVIOUS_KEY, taken);
+    // Written behind the back of the lead, so neither snapshot knows them. T3 is no root.
+    for (const id of ['T1', 'T3'])
+      await env.accessor.updateTaskFields(id, {
+        notesJson: JSON.stringify(['2026-12-27 08:00:00 UTC: STOP: wait for the owner']),
+        claimedBySession: WORKER,
+        claimedByAgent: 'another-worker',
+        claimedAt: new Date().toISOString(),
+        leaseExpiresAt: new Date(Date.now() + 3_600_000).toISOString(),
+      });
+    const counts = { holdsTotal: 1, outsideHolds: expect.stringMatching(/^1 /) };
+    const previous = await readLeadCheckpointRecovery(env.tempDir, true);
+    expect(previous).toMatchObject({ ...counts, at: taken?.at });
+    expect(previous).not.toHaveProperty('listsReadAt');
+    expect(await readLeadCheckpointRecovery(env.tempDir)).toMatchObject({
+      ...counts,
+      at: taken?.at,
+      listsReadAt: expect.any(String),
+      tasks: expect.arrayContaining([expect.objectContaining({ id: 'T1', sessionId: WORKER })]),
+    });
   });
 
   it('T15942 an automatic seed cannot mask a .19 typed continuation and its STOP', async () => {

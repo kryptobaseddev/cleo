@@ -606,8 +606,8 @@ async function sessionJobReleaseOp(
 async function sessionDirectiveListOp(
   params: SessionContracts['directive.list'][0],
 ): Promise<SessionContracts['directive.list'][1]> {
-  const { listLeadDirectives } = await import('@cleocode/core/store/lead-directives.js');
-  return { directives: await listLeadDirectives(getProjectRoot(), params.taskId) };
+  const { listStandingInstructions } = await import('@cleocode/core/store/lead-directives.js');
+  return listStandingInstructions(getProjectRoot(), params.taskId);
 }
 
 async function sessionDirectiveAddOp(

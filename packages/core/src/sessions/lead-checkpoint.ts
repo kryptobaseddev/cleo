@@ -1050,7 +1050,8 @@ async function resolveSeat(
  * @param nowMs - Clock.
  * @returns The prepared checkpoint; `'unverified'` when the caller may not hold the seat, so
  *   the note is saved with that mark and the seat stays as it is; `null` when there is no
- *   active session or typed note, or the checkpoint could not be built.
+ *   typed note, or the checkpoint of a verified lead could not be built. Only a verified
+ *   lead's save retires a hold (T15717), so an unproven one is never `null`.
  */
 export async function prepareLeadCrashCheckpoint(
   projectRoot: string,
@@ -1060,14 +1061,16 @@ export async function prepareLeadCrashCheckpoint(
 ): Promise<PreparedLeadCheckpoint | 'unverified' | null> {
   const sessionId = await resolveBoundSessionId(projectRoot);
   const session = sessionId ? await getSession(sessionId, projectRoot) : null;
-  if (!sessionId || session?.status !== 'active') return null;
+  if (!sessionId || session?.status !== 'active') return 'unverified';
   const { parseLeadCheckpointNote } = await import('./resume-lead.js');
   const parsed = parseLeadCheckpointNote(note);
   if (!parsed) return null;
   const accessor = await getTaskAccessor(projectRoot);
   const stored = parseCheckpoint(await accessor.getMetaValue<unknown>(LEAD_CHECKPOINT_KEY));
+  let verified = false;
   try {
     const seat = await resolveSeat(projectRoot, stored, session, nowMs);
+    verified = seat.allowed;
     if (!seat.allowed) {
       pushWarning({
         // @sync-invariant none:local-only The typed task note is saved. Only the machine-local copy is skipped.
@@ -1116,7 +1119,7 @@ export async function prepareLeadCrashCheckpoint(
       code: 'W_LEAD_CHECKPOINT_SKIPPED',
       message: `Your note is saved on ${taskId}, but no crash checkpoint: ${error instanceof Error ? error.message : String(error)}`,
     });
-    return null;
+    return verified ? null : 'unverified';
   }
 }
 

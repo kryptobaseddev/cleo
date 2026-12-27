@@ -11,7 +11,7 @@
  */
 
 import type { WorktreeRecoverySummary } from '../doctor.js';
-import type { LeadDirective } from '../resume.js';
+import type { LeadDirective, LeadOutsideHolds } from '../resume.js';
 import type { Session, SessionStartResult } from '../session.js';
 import type { MemoryCompactHit, RetrievalBundle } from './memory.js';
 
@@ -1139,8 +1139,20 @@ export type SessionOps = {
     { id: string; holdId: string },
     { id: string; released: string },
   ];
-  /** Every standing directive with its state, superseded and retired ones included (T15642). */
-  readonly 'directive.list': readonly [{ taskId?: string }, { directives: LeadDirective[] }];
+  /**
+   * Every standing directive with its state, superseded and retired ones included (T15642),
+   * then every STOP and HOLD in the notes of that task, or of the lead's roots (T15688).
+   */
+  readonly 'directive.list': readonly [
+    { taskId?: string },
+    {
+      directives: LeadDirective[];
+      /** Unretired holds outside the lead's roots. `directives` has none of them. */
+      outside?: LeadOutsideHolds;
+      /** Tasks whose notes could not all be read, so their holds are unknown. */
+      unreadableTasks?: string[];
+    },
+  ];
   /** Record a standing directive on a root task. */
   readonly 'directive.add': readonly [
     { text: string; taskId?: string },
@@ -1151,7 +1163,7 @@ export type SessionOps = {
     { id: string; text: string; reason?: string },
     { directive: LeadDirective; superseded: LeadDirective },
   ];
-  /** Withdraw a current directive; it stays recorded as retired. */
+  /** Withdraw a current directive or one task note's hold (`<taskId>#<note>`); it stays recorded as retired. */
   readonly 'directive.retire': readonly [
     { id: string; reason: string },
     { directive: LeadDirective },
