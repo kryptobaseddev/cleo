@@ -155,12 +155,18 @@ async function conflicts(root: string, target?: string) {
     if (copies.length < 2) continue;
     // A provider and the harness scoped to it identify ONE copy. Historical
     // owner rows and proven dead processes cannot hold a role.
-    const scoped = new Set(copies.map((row) => bindingProcess(row.key)?.under));
+    const scoped = new Set(
+      copies.map((row) => bindingProcess(row.key)?.under?.replace(/\|session:.*$/, '')),
+    );
     let holderBinding: string | undefined;
     for (const { key, kind } of copies) {
       if (scoped.has(key) || named.has(`${id} ${key}`) || /^(?!harness:).*\|session:/.test(key))
         continue;
       const pid = bindingProcess(key)?.pid;
+      // The caller's own process, recorded when it acted by CLEO_SESSION_ID alone (T15922).
+      if (target && caller && pid && key !== caller.key && key.endsWith(`|session:${id}`)) {
+        if (key.split(/[#|]/)[0] === caller.key.split(/[#|]/)[0]) continue;
+      }
       if (pid && key !== caller?.key && (movedOn(key, keys) || !isBindingProcessLive(key)))
         continue;
       // Shared harness servers may host distinct provider conversations on one PID.
