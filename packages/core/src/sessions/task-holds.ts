@@ -254,30 +254,50 @@ export function replayTaskHolds(
 }
 
 /**
- * The open tasks below these, at any depth, whose notes may hold a STOP or HOLD or cannot be
- * read. One query decides which notes are worth parsing.
+ * Every other task whose notes may hold a STOP or HOLD or cannot be read. One query decides
+ * which notes are worth parsing.
  *
  * @param db - The project store.
- * @param taskIds - The tasks to look below. They are not returned themselves.
- * @returns Each task with its stored notes.
+ * @param rootIds - The declared roots. They are not returned themselves.
+ * @returns Each task with its stored notes. `below` when it is open and under a root, at any depth.
  */
-export function readNotesBelow(
+export function readOtherNotes(
   db: Pick<DatabaseSync, 'prepare'>,
-  taskIds: readonly string[],
-): { taskId: string; notes: unknown }[] {
+  rootIds: readonly string[],
+): { taskId: string; status: string; notes: unknown; below: boolean }[] {
   return db
     .prepare(
       `${subtreeWithClause()}
-       SELECT t.id, t.notes_json FROM tree JOIN tasks_tasks t ON t.id = tree.id
-       WHERE t.status NOT IN ('done', 'cancelled', 'archived')
-         AND t.id NOT IN (SELECT value FROM json_each(?))
+       SELECT t.id, t.status, t.notes_json, t.status NOT IN ('done', 'cancelled', 'archived')
+           AND t.id IN (SELECT id FROM tree) AS below
+       FROM tasks_tasks t
+       WHERE t.id NOT IN (SELECT value FROM json_each(?))
          AND (t.notes_json IS NULL OR t.notes_json LIKE '%stop%' OR t.notes_json LIKE '%hold%'
            OR CASE WHEN json_valid(t.notes_json) THEN json_type(t.notes_json) <> 'array'
                 OR EXISTS (SELECT 1 FROM json_each(t.notes_json) WHERE type <> 'text')
               ELSE 1 END)`,
     )
-    .all(JSON.stringify(taskIds), JSON.stringify(taskIds))
-    .map((row) => ({ taskId: String(row['id']), notes: row['notes_json'] }));
+    .all(JSON.stringify(rootIds), JSON.stringify(rootIds))
+    .map((row) => ({
+      taskId: String(row['id']),
+      status: String(row['status']),
+      notes: row['notes_json'],
+      below: row['below'] === 1,
+    }));
+}
+
+/**
+ * Say that holds stand on tasks that are neither the lead's nor open below a root: closed, moved
+ * away, or below the source only. They never change the state of the saved action.
+ *
+ * @param count - Their holds.
+ * @param unreadable - Those tasks whose notes cannot be read.
+ * @returns One line with the counts and the command that lists them, or undefined without any.
+ */
+export function outsideHoldsLine(count: number, unreadable: number): string | undefined {
+  if (!count && !unreadable) return undefined;
+  const unread = unreadable ? `, notes of ${unreadable} task(s) unreadable` : '';
+  return `${count} STOP or HOLD outside the lead's roots${unread}. All: cleo session directive list`;
 }
 
 /**

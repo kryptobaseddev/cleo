@@ -360,6 +360,8 @@ function build(
     ...(partial && !/^(checked|partial)$/.test(source.status) && { partial: true as const }),
     ...(reason && { statusReason: reason }),
     ...(source.holdsCheck && { holds: shown }),
+    ...(source.holdsTotal && { holdsTotal: source.holdsTotal }),
+    ...(source.outsideHolds && { outsideHolds: source.outsideHolds }),
     ...(source.duplicateSessions && {
       duplicateSessions: source.duplicateSessions,
       moreDuplicates: source.moreDuplicates,

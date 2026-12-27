@@ -209,6 +209,60 @@ export interface SessionHeartbeatResult {
 }
 
 /**
+ * Record the session and executor beat together. Progress already holds the task
+ * write lock, so it can reject a closed session before saving its note.
+ * @internal
+ */
+export async function recordSessionActivity(
+  projectRoot: string,
+  sessionId: string,
+  nowMs: number,
+  source: 'read' | 'mutation' | 'progress',
+): Promise<boolean> {
+  const touched = await touchSessionActivity(
+    sessionId,
+    projectRoot,
+    nowMs,
+    source === 'progress' ? 'progress' : 'best-effort',
+  );
+  if (touched && source !== 'read') {
+    try {
+      const db = await getDb(projectRoot);
+      const due = and(
+        eq(tasksAgentInstances.sessionId, sessionId),
+        eq(tasksAgentInstances.agentType, 'executor'),
+        isNull(tasksAgentInstances.stoppedAt),
+        lte(
+          tasksAgentInstances.lastHeartbeat,
+          new Date(nowMs - SESSION_ACTIVITY_THROTTLE_MS).toISOString(),
+        ),
+      );
+      // Probe the session index first. Even a zero-row UPDATE takes the writer lock.
+      if (
+        db
+          .select({ id: tasksAgentInstances.id })
+          .from(tasksAgentInstances)
+          .where(due)
+          .limit(1)
+          .get()
+      ) {
+        const write = () =>
+          db
+            .update(tasksAgentInstances)
+            .set({ lastHeartbeat: new Date(nowMs).toISOString() })
+            .where(due)
+            .run();
+        if (source === 'progress') write();
+        else runHeartbeatWrite(db, getNativeTasksDb(projectRoot), write);
+      }
+    } catch {
+      // An unavailable worker registry must not prevent claim renewal.
+    }
+  }
+  return touched;
+}
+
+/**
  * The ONE activity heartbeat a bound session's successful mutation triggers
  * (T12540 · T12502): refresh the session's `lastActivity` (throttled to once
  * per `SESSION_ACTIVITY_THROTTLE_MS`), extend its claim leases, and refresh a
@@ -236,42 +290,9 @@ export async function heartbeatProjectSession(
   nowMs: number = Date.now(),
   source: 'mutation' | 'read' = 'mutation',
 ): Promise<SessionHeartbeatResult> {
-  const activityTouched = await touchSessionActivity(sessionId, projectRoot, nowMs).catch(
+  const activityTouched = await recordSessionActivity(projectRoot, sessionId, nowMs, source).catch(
     () => false,
   );
-  if (activityTouched && source === 'mutation') {
-    try {
-      const db = await getDb(projectRoot);
-      const due = and(
-        eq(tasksAgentInstances.sessionId, sessionId),
-        eq(tasksAgentInstances.agentType, 'executor'),
-        isNull(tasksAgentInstances.stoppedAt),
-        lte(
-          tasksAgentInstances.lastHeartbeat,
-          new Date(nowMs - SESSION_ACTIVITY_THROTTLE_MS).toISOString(),
-        ),
-      );
-      // Probe the session index first. Even a zero-row UPDATE takes the writer lock.
-      if (
-        db
-          .select({ id: tasksAgentInstances.id })
-          .from(tasksAgentInstances)
-          .where(due)
-          .limit(1)
-          .get()
-      ) {
-        runHeartbeatWrite(db, getNativeTasksDb(projectRoot), () =>
-          db
-            .update(tasksAgentInstances)
-            .set({ lastHeartbeat: new Date(nowMs).toISOString() })
-            .where(due)
-            .run(),
-        );
-      }
-    } catch {
-      // An unavailable worker registry must not prevent claim renewal.
-    }
-  }
   const accessor = await getTaskAccessor(projectRoot);
   const leasesRenewed = await renewClaimsForSession(
     accessor,
@@ -281,10 +302,10 @@ export async function heartbeatProjectSession(
   // T14133: a working spawned session keeps its agent-session lease with its
   // claims, only while it is active: an ended session's lease stays released.
   try {
-    const { liveAgentLeases, renewAgentLeasesForSession } = await import(
+    const { unexpiredAgentLeases, renewAgentLeasesForSession } = await import(
       '../resources/agent-lease.js'
     );
-    if (liveAgentLeases(nowMs).some((l) => l.sessionId === sessionId)) {
+    if (unexpiredAgentLeases(nowMs).some((l) => l.sessionId === sessionId)) {
       const { getSession } = await import('../store/session-store.js');
       if ((await getSession(sessionId, projectRoot))?.status === 'active') {
         renewAgentLeasesForSession(sessionId, nowMs + taskClaimLeaseMs());
@@ -294,18 +315,23 @@ export async function heartbeatProjectSession(
     // Best-effort: the lease lapses with its TTL, as an idle claim does.
   }
   // T14805: the worker's own first heartbeat records its harness process on its lease
-  // (once), so the task's completion can end a packet-spawned worker too.
+  // (once), so the task's completion can end a packet-spawned worker too. A session that
+  // beats although its recorded process is dead was resumed: its new process replaces the
+  // old one, or the live session would lose its slot (T15947).
   try {
-    if (process.env['CLEO_SESSION_ID'] === sessionId) {
-      const { liveAgentLeases, setAgentLeaseProcess } = await import('../resources/agent-lease.js');
-      const unprobed = liveAgentLeases(nowMs).filter(
-        (l) => l.sessionId === sessionId && l.procProbed !== true && (l.pid ?? null) === null,
-      );
-      if (unprobed.length > 0) {
-        const { findSessionHarnessRoot } = await import('../orchestrate/worker-process.js');
-        const proc = findSessionHarnessRoot(sessionId);
-        for (const l of unprobed) setAgentLeaseProcess(l.id, proc);
-      }
+    const own = process.env['CLEO_SESSION_ID'] === sessionId;
+    const { isAgentLeaseProcessGone, setAgentLeaseProcess, unexpiredAgentLeases } = await import(
+      '../resources/agent-lease.js'
+    );
+    const due = unexpiredAgentLeases(nowMs).filter(
+      (l) =>
+        l.sessionId === sessionId &&
+        ((own && l.procProbed !== true && (l.pid ?? null) === null) || isAgentLeaseProcessGone(l)),
+    );
+    if (due.length > 0) {
+      const { findSessionHarnessRoot } = await import('../orchestrate/worker-process.js');
+      const proc = own ? findSessionHarnessRoot(sessionId) : null;
+      for (const l of due) setAgentLeaseProcess(l.id, proc);
     }
   } catch {
     // Best-effort: without a recorded process the worker ends with its session.

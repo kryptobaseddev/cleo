@@ -227,6 +227,11 @@ export interface UpdateTaskOptions {
   expectedEpoch?: number;
   /** Act across a live holder only under a verified owner-delegated task/v1 grant. */
   forceClaim?: boolean;
+  /**
+   * The agent session writing this note: the update is refused once it is closed (T15947).
+   * CLEO's own notices leave it out, since some report exactly that a session ended.
+   */
+  progressSession?: string | null;
 }
 
 /**
@@ -995,6 +1000,15 @@ export async function updateTask(
         fix: `Use 'cleo find "${options.taskId}"' to search`,
       });
     }
+    if (options.progressSession) {
+      const { recordSessionActivity } = await import('../task-work/claims.js');
+      await recordSessionActivity(
+        resolveOrCwd(cwd),
+        options.progressSession,
+        Date.now(),
+        'progress',
+      );
+    }
     assertTaskVersion(options.taskId, current, options.expectedUpdatedAt, baseline);
     if (options.expectedEpoch !== undefined) {
       const claim = current.claim
@@ -1345,12 +1359,17 @@ export async function taskUpdate(
   >
 > {
   try {
+    const options = toTaskUpdateOptions({ ...updates, taskId });
+    if (options.notes !== undefined) {
+      // Captured first: a competing close can unbind the terminal.
+      const { resolveBoundSessionId } = await import('../store/session-store.js');
+      options.progressSession = await resolveBoundSessionId(projectRoot, undefined, {
+        readOnly: true,
+        skipRestart: true,
+      });
+    }
     const accessor = await getTaskAccessor(projectRoot);
-    const result = await updateTask(
-      toTaskUpdateOptions({ ...updates, taskId }),
-      projectRoot,
-      accessor,
-    );
+    const result = await updateTask(options, projectRoot, accessor);
     return engineSuccess({
       ...(result.retiredHolds && { retiredHolds: result.retiredHolds }),
       task: taskToRecord(result.task),

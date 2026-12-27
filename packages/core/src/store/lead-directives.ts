@@ -9,7 +9,7 @@
  * @epic T15641
  */
 
-import type { LeadDirective, ResumeDirectives } from '@cleocode/contracts';
+import type { LeadDirective, LeadOutsideHolds, ResumeDirectives } from '@cleocode/contracts';
 import { ExitCode } from '@cleocode/contracts/exit-codes.js';
 import { and, asc, eq, inArray, like } from 'drizzle-orm';
 import { uuidv7 } from '../cloud/uuidv7.js';
@@ -261,34 +261,94 @@ export async function readNoteAuthors(
   return found;
 }
 
+/** Outside holds listed with their text. The ids of all others follow. */
+const OUTSIDE_LISTED = 50;
+
 /**
  * Every directive, then every STOP and HOLD in task notes, each whole and with its state.
  *
  * @param projectRoot - Project root.
  * @param taskId - Only this task. Default: every directive, and the notes of the lead's roots,
- *   of every open task below them and of the tasks its next action is about.
+ *   of every open task below them and of the tasks its next action is about. Unretired holds on
+ *   all other tasks are a group of their own, so each hold is in exactly one.
  * @returns The rows, and the tasks whose notes could not all be read.
  * @task T15688
  */
 export async function listStandingInstructions(
   projectRoot: string,
   taskId?: string,
-): Promise<{ directives: LeadDirective[]; unreadableTasks?: string[] }> {
+): Promise<{
+  directives: LeadDirective[];
+  outside?: LeadOutsideHolds;
+  unreadableTasks?: string[];
+}> {
+  const { directives, outside, unreadable } = await readInstructions(projectRoot, taskId);
+  const holds = outside
+    .flatMap((row) => row.standing.map((hold) => ({ ...hold, taskStatus: row.status })))
+    .sort((a, b) => (b.at ?? '').localeCompare(a.at ?? '') || a.taskId.localeCompare(b.taskId));
+  const listed = holds.slice(0, OUTSIDE_LISTED);
+  const authors = await readNoteAuthors(projectRoot, listed);
+  const idOf = (hold: { taskId: string; noteNumber: number }) =>
+    `${hold.taskId}#${hold.noteNumber}`;
+  const unreadableTasks = [
+    ...unreadable,
+    ...outside.flatMap((row) => (row.unreadable ? [row.taskId] : [])),
+  ];
+  return {
+    directives,
+    ...(holds.length && {
+      outside: {
+        total: holds.length,
+        holds: listed.map((hold) => ({
+          id: idOf(hold),
+          taskId: hold.taskId,
+          taskStatus: hold.taskStatus,
+          text: hold.text,
+          sessionId: authors.get(hold.digest)?.sessionId ?? null,
+          agent: authors.get(hold.digest)?.agent ?? null,
+          createdAt: hold.at ?? '',
+          retire: `cleo session directive retire ${idOf(hold)} --reason "<why>"`,
+        })),
+        ...(holds.length > listed.length && { more: holds.slice(listed.length).map(idOf) }),
+      },
+    }),
+    ...(unreadableTasks.length && { unreadableTasks }),
+  };
+}
+
+/** The rows of {@link listStandingInstructions}, with the notes outside the lead's tasks replayed. */
+async function readInstructions(
+  projectRoot: string,
+  taskId?: string,
+): Promise<{
+  directives: LeadDirective[];
+  unreadable: string[];
+  outside: (TaskHoldHistory & { taskId: string; status: string })[];
+}> {
   const directives = await listLeadDirectives(projectRoot, taskId);
   const { ids, roots } =
     taskId === undefined ? await declaredTasks(projectRoot) : { ids: [taskId], roots: [] };
   const [lead] = ids;
-  if (!lead) return { directives };
+  if (!lead) return { directives, unreadable: [], outside: [] };
   const db = await getDb(projectRoot);
   const histories = await noteHolds(db, ids);
+  const outside: (TaskHoldHistory & { taskId: string; status: string })[] = [];
   const native = getNativeTasksDb(projectRoot);
+  const { readLeadAction, readOtherNotes, replayTaskHolds, retiredBy } = await import(
+    '../sessions/task-holds.js'
+  );
   if (taskId === undefined && native) {
     // The views also read the tasks of the next action, so this list must hold them too.
-    const { readLeadAction, readNotesBelow } = await import('../sessions/task-holds.js');
     const { taskIds } = await readLeadAction(native, lead, histories.get(lead)?.notes ?? []);
-    const below = readNotesBelow(native, roots).map((row) => row.taskId);
-    const more = [...new Set([...taskIds, ...below])].filter((id) => !histories.has(id));
-    for (const [id, row] of await noteHolds(db, more)) histories.set(id, row);
+    const named = taskIds.filter((id) => !histories.has(id));
+    for (const [id, row] of await noteHolds(db, named)) histories.set(id, row);
+    const retirements = noteRetirements(db);
+    for (const { taskId: id, status, notes, below } of readOtherNotes(native, roots)) {
+      if (histories.has(id)) continue;
+      const row = replayTaskHolds(id, notes, retirements);
+      if (below) histories.set(id, row);
+      else outside.push({ taskId: id, status, ...row });
+    }
   }
   const holds = [...histories.values()].flatMap(({ standing, retired }) => [
     ...standing.map((hold) => ({ ...hold, retirement: undefined })),
@@ -300,8 +360,6 @@ export async function listStandingInstructions(
       retirement?.digest ? [{ taskId, digest: retirement.digest }] : [],
     ),
   ]);
-  const { retiredBy } = await import('../sessions/task-holds.js');
-  const unreadableTasks = [...histories].flatMap(([id, row]) => (row.unreadable ? [id] : []));
   return {
     directives: [
       ...directives,
@@ -326,8 +384,30 @@ export async function listStandingInstructions(
           };
         }),
     ],
-    ...(unreadableTasks.length && { unreadableTasks }),
+    unreadable: [...histories].flatMap(([id, row]) => (row.unreadable ? [id] : [])),
+    outside,
   };
+}
+
+/**
+ * The hold counts every lead view gives, for a view that reads no board (T15688).
+ *
+ * @param projectRoot - Project root.
+ * @returns The lead's holds, and the line about all others.
+ */
+export async function standingHoldCounts(
+  projectRoot: string,
+): Promise<{ holdsTotal?: number; outsideHolds?: string }> {
+  const { directives, outside } = await readInstructions(projectRoot);
+  const { outsideHoldsLine } = await import('../sessions/task-holds.js');
+  const holdsTotal = directives.filter(
+    (row) => row.source === 'task-note' && row.state === 'current',
+  ).length;
+  const line = outsideHoldsLine(
+    outside.reduce((n, row) => n + row.standing.length, 0),
+    outside.filter((row) => row.unreadable).length,
+  );
+  return { ...(holdsTotal && { holdsTotal }), ...(line && { outsideHolds: line }) };
 }
 
 /** The declared continuation task, then the other roots: alone, and with the source task last. */

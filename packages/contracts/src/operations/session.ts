@@ -11,7 +11,7 @@
  */
 
 import type { WorktreeRecoverySummary } from '../doctor.js';
-import type { LeadDirective } from '../resume.js';
+import type { LeadDirective, LeadOutsideHolds } from '../resume.js';
 import type { Session, SessionStartResult } from '../session.js';
 import type { MemoryCompactHit, RetrievalBundle } from './memory.js';
 
@@ -1133,6 +1133,8 @@ export type SessionOps = {
     { taskId?: string },
     {
       directives: LeadDirective[];
+      /** Unretired holds outside the lead's roots. `directives` has none of them. */
+      outside?: LeadOutsideHolds;
       /** Tasks whose notes could not all be read, so their holds are unknown. */
       unreadableTasks?: string[];
     },

@@ -80,7 +80,10 @@ line in a session-end note or blocker is kept as a directive automatically (`sou
 
 A STOP or HOLD in a note on a root, on any open task below a root, or on the task or PR task the
 next action names, also stands until it is retired. Later notes and a checkpoint on another task
-never hide it. `standingHolds` lists those the saved action does not name: check that none covers
+never hide it. `holdsTotal` counts them, the same in every view. `outsideHolds` counts all others
+in one line: on closed tasks, on tasks moved out of the roots, and on those below the source only.
+They do not change `status` or `handoffState`. `cleo session directive list` shows them under
+`outside`, each with the task's status and the command that retires it. `standingHolds` lists those the saved action does not name: check that none covers
 it. Only a checkpoint the verified lead saves on the same task, or the command above, retires one.
 That checkpoint keeps a hold only when an action, blocker or queue line repeats the whole
 instruction as a STOP or HOLD. Mentioning it retires it. Any other checkpoint retires nothing. The save reply lists

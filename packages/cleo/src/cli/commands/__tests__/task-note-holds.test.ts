@@ -8,9 +8,12 @@
  */
 import { writeFileSync } from 'node:fs';
 import { join } from 'node:path';
+import type { SessionOps } from '@cleocode/contracts/operations/session.js';
 import type { ResumeProjectAnchors } from '@cleocode/contracts/resume.js';
 import * as mergeTrain from '@cleocode/core/tasks/merge-train.js';
 import { formatProjectManifest } from '@cleocode/paths';
+import { createGatewayHandler } from '@cleocode/runtime/gateway/dispatch';
+import { callTool } from '@cleocode/runtime/gateway/mcp';
 import { runCommand } from 'citty';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
@@ -21,6 +24,7 @@ import {
 } from '../../../../../core/src/store/__tests__/test-db-helper.js';
 import { linkTaskPr } from '../../../../../core/src/tasks/pr-link.js';
 import { resetCliDispatcher } from '../../../dispatch/adapters/cli.js';
+import { SessionHandler } from '../../../dispatch/domains/session.js';
 import { cliOutput } from '../../renderers/index.js';
 import { briefingCommand } from '../briefing.js';
 import { resumeCommand } from '../resume.js';
@@ -80,7 +84,7 @@ const asLead = () => actAs(LEAD, 'harness-lead');
 const asWorker = (index: 0 | 1) => actAs(WORKERS[index], `harness-worker-${index}`);
 
 /** Declare the roots. Only the continuation takes a checkpoint. */
-const declareContinuation = (id: string, source = 'T002') =>
+const declareContinuation = (id: string, source = 'T002', rootTaskIds = ['T001', 'T002', 'T005']) =>
   writeFileSync(
     join(env.cleoDir, 'project.json'),
     formatProjectManifest({
@@ -90,7 +94,7 @@ const declareContinuation = (id: string, source = 'T002') =>
       resumeAnchors: {
         schemaVersion: 1,
         projectId,
-        rootTaskIds: ['T001', 'T002', 'T005'],
+        rootTaskIds,
         continuation: { kind: 'task', id },
         source: { kind: 'task', id: source },
       },
@@ -321,11 +325,14 @@ describe('below the roots', () => {
     expect(await surfaces.board()).toMatchObject({ handoffState: 'current' });
   });
 
-  it('a closed task counts only when the action names it', async () => {
+  it('a closed task is only counted, until the action names it', async () => {
     await seedTree();
     await note('T012', STOP);
     await save('T001');
-    expect(await surfaces.board()).toMatchObject({ handoffState: 'current' });
+    expect(await surfaces.board()).toMatchObject({
+      handoffState: 'current',
+      outsideHolds: expect.stringMatching(/^1 STOP or HOLD outside/),
+    });
     await save('T001', 'Follow up on T012');
     await expectShown(STOP);
     expect(await surfaces.board()).toMatchObject({ handoffState: 'partial' });
@@ -337,7 +344,10 @@ describe('below the roots', () => {
     await save('T001');
     await note('T014', HOLD);
     expect(await surfaces.board()).toMatchObject({ handoffState: 'current' });
-    expect(await cli(sessionCommand, 'directive', 'list')).toMatchObject({ directives: [] });
+    expect(await cli(sessionCommand, 'directive', 'list')).toMatchObject({
+      directives: [],
+      outside: { total: 1, holds: [{ id: 'T014#1' }] },
+    });
     await note('T009', STOP);
     expect(await surfaces.board()).toMatchObject({ handoffState: 'held', holds: { total: 1 } });
   });
@@ -391,6 +401,215 @@ describe('below the roots', () => {
     }
     await expectShown(STOP);
   }, 60_000);
+});
+
+async function mcp(tool: string, params: Record<string, unknown>) {
+  const gateway = createGatewayHandler({ handlers: new Map([['session', new SessionHandler()]]) });
+  return JSON.parse((await callTool(gateway, tool, params)).content[0]!.text).data;
+}
+
+/** Every view of the lead, those only a flag or MCP gives included. */
+const views: Record<string, () => Promise<unknown>> = {
+  ...surfaces,
+  'board --compact': () => cli(sessionCommand, 'board', '--lead', '--no-mbx', '--compact'),
+  'board --crash-checkpoint': () => cli(sessionCommand, 'board', '--lead', '--crash-checkpoint'),
+  'resume --board': async () =>
+    (
+      (await cli(resumeCommand, '--board', '--no-mbx', '--no-prs')) as Record<
+        'summary',
+        Anchors['resume']
+      >
+    ).summary.projectAnchors,
+  'MCP briefing': async () => (await mcp('cleo_session_briefing_show', {})).resume.projectAnchors,
+  'MCP lead': () => mcp('cleo_session_board', { lead: true, mbx: false, prs: false }),
+  'MCP resume': () => mcp('cleo_session_board', { resume: true, mbx: false, prs: false }),
+};
+
+type Listed = SessionOps['directive.list'][1];
+const directives = () => cli(sessionCommand, 'directive', 'list');
+
+describe('outside the roots', () => {
+  const line = (count: number) =>
+    `${count} STOP or HOLD outside the lead's roots. All: cleo session directive list`;
+
+  it('counts closed, moved and source-only tasks in one line, and the state ignores them', async () => {
+    declareContinuation('T001', 'T006');
+    await seedTree();
+    await seedTasks(env.accessor, [
+      { id: 'T006', title: 'Source epic' },
+      { id: 'T007', title: 'Below the source only', parentId: 'T006' },
+      { id: 'T014', title: 'Cancelled', parentId: 'T002', status: 'cancelled' },
+      { id: 'T015', title: 'Archived', parentId: 'T002', status: 'archived' },
+      { id: 'T016', title: 'Moved away', parentId: 'T002' },
+    ]);
+    const outside = ['T007', 'T012', 'T014', 'T015', 'T016'];
+    for (const id of outside) await note(id, `${STOP} ${id}`);
+    await seedTasks(env.accessor, [
+      { id: 'T016', title: 'Moved away', notes: [`2026-12-26 10:00:00 UTC: ${STOP} T016`] },
+    ]);
+    await save('T001');
+    for (const [name, read] of Object.entries(views)) {
+      const view = await read();
+      expect(view, name).toMatchObject({ outsideHolds: line(5) });
+      expect(view, name).not.toHaveProperty('holdsTotal');
+      expect(JSON.stringify(view), name).not.toContain(STOP);
+    }
+    expect(await surfaces.board()).toMatchObject({ handoffState: 'current' });
+    expect(await surfaces.briefing()).toMatchObject({
+      continuation: { latestNote: { handoffState: 'current' } },
+    });
+    expect(JSON.stringify(await surfaces.resume())).not.toMatch(/"status":"partial"|holdsCheck/);
+    const listed = (await directives()) as Listed;
+    expect(listed.directives).toEqual([]);
+    expect(listed.outside?.total).toBe(5);
+    expect(Object.fromEntries(listed.outside!.holds.map((h) => [h.taskId, h.taskStatus]))).toEqual({
+      T007: 'pending',
+      T012: 'done',
+      T014: 'cancelled',
+      T015: 'archived',
+      T016: 'pending',
+    });
+    expect(listed.outside?.holds.find((hold) => hold.taskId === 'T007')).toMatchObject({
+      id: 'T007#1',
+      text: `${STOP} T007`,
+      sessionId: LEAD,
+      retire: 'cleo session directive retire T007#1 --reason "<why>"',
+    });
+    await retire('T007#1');
+    expect(await surfaces.board()).toMatchObject({ outsideHolds: line(4) });
+  });
+
+  it('puts every hold in one group, and every view gives the same total', async () => {
+    await seedTree();
+    await note('T005', HOLD); // unresolved: on a root, before the action
+    await note('T011', STOP); // unresolved: below a root
+    await note('T012', STOP); // outside: closed
+    await save('T001', ACTION, '--blocker', 'STOP: ask before any export'); // main: the action's own
+    for (const [name, read] of Object.entries(views))
+      expect(await read(), name).toMatchObject({ holdsTotal: 3, outsideHolds: line(1) });
+    expect(await surfaces.board()).toMatchObject({
+      handoffState: 'held',
+      holds: { total: 1 },
+      standingHolds: { total: 2 },
+    });
+    const listed = (await directives()) as Listed;
+    expect(listed.directives.map(({ id }) => id)).toEqual(['T001#1', 'T005#1', 'T011#1']);
+    expect(listed.outside).toMatchObject({ total: 1, holds: [{ id: 'T012#1' }] });
+    // Without a saved copy the crash checkpoint is read from the note, and says the same.
+    const { getNativeTasksDb } = await import('../../../../../core/src/store/sqlite.js');
+    getNativeTasksDb()?.exec("DELETE FROM tasks_schema_meta WHERE key = 'lead_checkpoint'");
+    expect(await views['board --crash-checkpoint']?.()).toMatchObject({
+      source: 'continuation-note',
+      holdsTotal: 3,
+      outsideHolds: line(1),
+    });
+  });
+
+  it('lists 50 with their text and names all others', async () => {
+    await seedTasks(
+      env.accessor,
+      Array.from({ length: 60 }, (_, i) => ({
+        id: `T1${String(i).padStart(2, '0')}`,
+        title: `Old ${i}`,
+        status: 'done' as const,
+        notes: [`2026-12-26 10:00:${String(i).padStart(2, '0')} UTC: STOP: rule ${i}`],
+      })),
+    );
+    const { outside } = (await directives()) as Listed;
+    expect(outside).toMatchObject({ total: 60, holds: { length: 50, 0: { id: 'T159#1' } } });
+    expect(outside?.more).toHaveLength(10);
+    expect(outside?.more).toContain('T100#1');
+    expect(await surfaces.board()).toMatchObject({ outsideHolds: line(60) });
+  });
+
+  // Tasks open, close and move, the roots and the source change: no hold is lost or counted twice.
+  it.each([1, 2, 3, 4])('random history %i keeps every hold in one group', async (seed) => {
+    let state = seed * 7919;
+    const pick = <T>(items: readonly T[]): T => {
+      state = (state * 48271) % 2147483647;
+      return items[state % items.length]!;
+    };
+    const { getNativeTasksDb } = await import('../../../../../core/src/store/sqlite.js');
+    const set = (column: 'status' | 'parent_id', id: string, value: string | null) =>
+      getNativeTasksDb()
+        ?.prepare(`UPDATE tasks_tasks SET ${column} = ? WHERE id = ?`)
+        .run(value, id);
+    const moving = ['T010', 'T011', 'T012', 'T013', 'T014'];
+    const parents = new Map<string, string | null>(moving.map((id) => [id, null]));
+    const status = new Map<string, string>();
+    const standing: string[] = [];
+    let roots = ['T001', 'T002', 'T005'];
+    let source = 'T002';
+    const chain = (id: string): string[] => {
+      const parent = parents.get(id);
+      return parent ? [parent, ...chain(parent)] : [];
+    };
+    await seedTasks(
+      env.accessor,
+      [...moving, 'T006'].map((id) => ({ id, title: `Work ${id}` })),
+    );
+    await save('T001');
+    const steps = {
+      note: async () => {
+        const id = pick([...moving, 'T001', 'T002', 'T005', 'T006']);
+        const { notes = [] } = (await env.accessor.loadSingleTask(id)) ?? {};
+        await note(id, `STOP: rule ${standing.length} of ${id}`);
+        standing.push(`${id}#${notes.length + 1}`);
+      },
+      move: async () => {
+        const id = pick(moving);
+        const to = pick([null, 'T002', 'T005', 'T006', ...moving]);
+        if (to === id || (to && chain(to).includes(id))) return;
+        parents.set(id, to);
+        set('parent_id', id, to);
+      },
+      close: async () => {
+        const id = pick([...moving, 'T005']);
+        status.set(id, pick(['pending', 'done', 'cancelled', 'archived']));
+        set('status', id, status.get(id)!);
+      },
+      declare: async () => {
+        roots = pick([
+          ['T001', 'T002', 'T005'],
+          ['T001', 'T002'],
+          ['T001', 'T002', 'T010'],
+        ]);
+        source = pick(['T002', 'T006', 'T009']);
+        declareContinuation('T001', source, roots);
+      },
+      retire: async () => {
+        if (!standing.length) return;
+        const id = pick(standing);
+        await retire(id);
+        standing.splice(standing.indexOf(id), 1);
+      },
+    };
+    for (let step = 0; step < 30; step++) {
+      const name = pick(['note', 'note', 'move', 'move', 'close', 'declare', 'retire'] as const);
+      await steps[name]();
+      const inMain = (hold: string) => {
+        const id = hold.split('#')[0]!;
+        const open = (status.get(id) ?? 'pending') === 'pending';
+        return (
+          [...roots, source].includes(id) || (open && chain(id).some((up) => roots.includes(up)))
+        );
+      };
+      const main = standing.filter(inMain).sort();
+      const outside = standing.filter((hold) => !inMain(hold)).sort();
+      const at = `seed ${seed}, step ${step}, ${name}`;
+      const listed = (await directives()) as Listed;
+      const current = listed.directives.filter((row) => row.state === 'current');
+      expect(current.map(({ id }) => id).sort(), at).toEqual(main);
+      expect((listed.outside?.holds ?? []).map(({ id }) => id).sort(), at).toEqual(outside);
+      for (const read of [surfaces.board, surfaces.resume]) {
+        const view = (await read()) as { holdsTotal?: number; outsideHolds?: string };
+        expect(view.holdsTotal, at).toBe(main.length || undefined);
+        expect(view.outsideHolds, at).toBe(outside.length ? line(outside.length) : undefined);
+      }
+      const { handoffState } = (await surfaces.board()) as { handoffState: string };
+      expect(handoffState === 'current', `${at}: ${handoffState}`).toBe(!main.length);
+    }
+  }, 120_000);
 });
 
 /** Every field name in a value, at any depth. */
