@@ -1493,8 +1493,9 @@ describe('crash-safe sessions (T14996)', () => {
           { ...provider, key: provider.key + '-copy' },
           { ...first, key: first.key + '-copy' },
         ]);
+        // The first process moved on to a new conversation (/clear); the other copy still holds it.
         expect((await sessionResume(env.tempDir, RESUMED)).error?.message).toContain(
-          `pid ${process.pid}`,
+          `pid ${process.ppid}`,
         );
         identity.mockReturnValue([provider, first]);
         expect((await taskClaim(env.tempDir, { taskId: 'T002' })).success).toBe(true);
