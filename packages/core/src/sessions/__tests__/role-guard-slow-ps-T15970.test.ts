@@ -148,19 +148,26 @@ describe.skipIf(process.platform === 'win32')('a slow ps (T15970)', () => {
     }, 60_000);
 
     it.each([
-      ['a second copy, whose launcher passes its own parent', () => `${process.ppid}:${process.ppid}`],
+      [
+        'a second copy, whose launcher passes its own parent',
+        () => `${process.ppid}:${process.ppid}`,
+      ],
       ['a value inherited from another launcher', () => `${process.pid}:${process.pid}`],
       ['a malformed value', () => `${process.ppid}:${process.pid}:1`],
-    ])('refuses %s', async (_what, value) => {
-      await fakePs(script);
-      await heldBy(process.pid);
-      passed(value());
-      for (const write of await writes())
-        expect(write).toMatchObject({
-          status: 'rejected',
-          reason: { details: { duplicateBinding: `unread pid ${process.ppid}` } },
-        });
-    }, 60_000);
+    ])(
+      'refuses %s',
+      async (_what, value) => {
+        await fakePs(script);
+        await heldBy(process.pid);
+        passed(value());
+        for (const write of await writes())
+          expect(write).toMatchObject({
+            status: 'rejected',
+            reason: { details: { duplicateBinding: `unread pid ${process.ppid}` } },
+          });
+      },
+      60_000,
+    );
   });
 
   it('believes a working ps, not the launcher', async () => {

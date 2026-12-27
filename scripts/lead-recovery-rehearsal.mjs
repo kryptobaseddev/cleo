@@ -3712,8 +3712,7 @@ export function describeResults(results) {
       return row.red
         ? `GREEN ${row.mode}: ${row.check} went red`
         : `RED   ${row.mode}: ${row.check} did not go red`;
-    const missing = Object.keys(row.checks)
-      .filter((name) => row.checks[name] !== true);
+    const missing = Object.keys(row.checks).filter((name) => row.checks[name] !== true);
     // The checks that failed before the scenario stopped stay beside the reason it stopped.
     if (row.error) missing.unshift(row.error.trim());
     // Which step lost each hold, for the table the log is read for.

@@ -965,22 +965,26 @@ describe('a worker that starts by name only in the lead’s conversation', () =>
   it.each([
     ['node bin/cleo.js', `exec '${process.execPath}' '${PACKAGE}/bin/cleo.js' "$@"`],
     ['the installed sh launcher', `CLEO_PKG_DIR='${PACKAGE}'\n. "$CLEO_PKG_DIR/bin/launcher.sh"`],
-  ])('T16024: through %s, a lead writes while ps fails and its copy is refused', async (_how, start) => {
-    writeFileSync(join(root, 'bin/cleo'), `#!/bin/sh\n${start}\n`);
-    writeFileSync(join(root, 'failing-ps'), '#!/bin/sh\nexit 1\n', { mode: 0o755 });
-    const copy = `'${root}/claude' -c "cleo update T7000 --note copy >copy.json; true"`;
-    const own = await shell(
-      `cleo session start --agent lead --field /data/id >own.id && mv failing-ps bin/ps && ${copy} && cleo update T7000 --note own`,
-      { CLEO_AGENT_ID: 'lead' },
-    );
-    expect(own.code, own.label).toBe(0);
-    expect(own.body.meta.sessionId).toBe(readFileSync(join(root, 'own.id'), 'utf8').trim());
-    const refused = JSON.parse(readFileSync(join(root, 'copy.json'), 'utf8'));
-    expect(refused.error?.codeName, JSON.stringify(refused)).toBe('E_SESSION_DUPLICATE_HOLDER');
-    expect(refused.error.message).toContain('ps could not read your own process');
-    expect(String(notes())).toContain('own');
-    expect(String(notes())).not.toContain('copy');
-  }, 120_000);
+  ])(
+    'T16024: through %s, a lead writes while ps fails and its copy is refused',
+    async (_how, start) => {
+      writeFileSync(join(root, 'bin/cleo'), `#!/bin/sh\n${start}\n`);
+      writeFileSync(join(root, 'failing-ps'), '#!/bin/sh\nexit 1\n', { mode: 0o755 });
+      const copy = `'${root}/claude' -c "cleo update T7000 --note copy >copy.json; true"`;
+      const own = await shell(
+        `cleo session start --agent lead --field /data/id >own.id && mv failing-ps bin/ps && ${copy} && cleo update T7000 --note own`,
+        { CLEO_AGENT_ID: 'lead' },
+      );
+      expect(own.code, own.label).toBe(0);
+      expect(own.body.meta.sessionId).toBe(readFileSync(join(root, 'own.id'), 'utf8').trim());
+      const refused = JSON.parse(readFileSync(join(root, 'copy.json'), 'utf8'));
+      expect(refused.error?.codeName, JSON.stringify(refused)).toBe('E_SESSION_DUPLICATE_HOLDER');
+      expect(refused.error.message).toContain('ps could not read your own process');
+      expect(String(notes())).toContain('own');
+      expect(String(notes())).not.toContain('copy');
+    },
+    120_000,
+  );
 
   it('never lets a named worker act by the inherited id of an unnamed lead', async () => {
     const lead = (await cli('session', 'start')).body.data.id;

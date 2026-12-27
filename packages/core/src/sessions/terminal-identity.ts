@@ -602,11 +602,7 @@ const SLOW_ROW_TIMEOUT_MS = 5000;
  * never answered in time. Whether the pid runs is then for {@link isPidAlive} to say. A `ps` that
  * did not start or was killed gets one more try. `patient`: wait once longer after a timeout.
  */
-function queryProcessRow(
-  pid: number,
-  retry = true,
-  patient = true,
-): ProcessRow | null | undefined {
+function queryProcessRow(pid: number, retry = true, patient = true): ProcessRow | null | undefined {
   if (process.platform === 'win32' || !Number.isInteger(pid) || pid <= 1) return null;
   try {
     const out = execFileSync(
