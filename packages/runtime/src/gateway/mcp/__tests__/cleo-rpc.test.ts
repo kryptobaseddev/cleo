@@ -586,6 +586,30 @@ describe('caller.owner_certified never replaces a verified grant', () => {
     expect(rpc.idempotencyEntries()).toBe(0);
     expect(rpc.consumedJtiEntries()).toBe(0);
   });
+
+  it('covers a plain mutation and both confirm-ticket mutations', () => {
+    const gated = MUTATES.filter((op) => op.mcpApprovalRequired === true);
+    expect(gated.map((op) => op.domain + '.' + op.operation).sort()).toEqual([
+      'pipeline.stage.reset',
+      'tasks.delete',
+    ]);
+    expect(MUTATES.some((op) => op.domain === 'tasks' && op.operation === 'add')).toBe(true);
+  });
+
+  it('a read still needs cleo:read when the body says true', async () => {
+    const { handler, calls } = fakeGateway();
+    const res = await createCleoRpcHandler(handler, opts()).handle(
+      req({
+        gateway: 'query',
+        operation: 'show',
+        params: { taskId: 'T1' },
+        caller: caller({ owner_certified: true, scopes: ['cleo:write'] }),
+      }),
+      FROM_NEXUS,
+    );
+    expect(res).toMatchObject({ status: 'refused', reason: 'scope-missing' });
+    expect(calls).toHaveLength(0);
+  });
 });
 
 describe('cleo-rpc mutation grants (verified claims)', () => {
