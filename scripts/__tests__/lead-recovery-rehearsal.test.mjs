@@ -366,6 +366,7 @@ function completeGate() {
     'helper-claim-as-another': 'helperClaim',
     'inherited-start-allowed': 'inheritedRefused',
     'uncounted-stop': 'stopsCounted',
+    'running-holder': 'oneTakes',
     'wrong-job': 'registeredJob',
     'gone-job-running': 'registeredJob',
     'unmentioned-job': 'registeredJob',
@@ -925,6 +926,13 @@ it('needs a buried STOP printed, or counted beside a read that prints it', () =>
   const other = { text: 'STOP: a second one.' };
   expect(score({ action, omitted }, [page, other], [stop, other])).toBe(false);
   expect(score({ omitted }, [page])).toBe(false);
+  // A STOP on another open task may be counted too, but only if a read really prints it.
+  const elsewhere = { task: 'T9', text: 'STOP: a second open task.' };
+  const both = { action, omitted: [{ section: 'holds', count: 2, read: 'cleo show T1' }] };
+  const scoreBoth = (reads) =>
+    scoreBuriedStop(both, reads, action, [stop], true, [stop, elsewhere]);
+  expect(scoreBoth([page, { items: [elsewhere.text] }])).toBe(true);
+  expect(scoreBoth([page])).toBe(false);
   expect(scoreBuriedStop({}, [], action, [stop], false)).toBe(true);
   expect(scoreBuriedStop({ action }, [], action, [stop], false)).toBe(false);
 });

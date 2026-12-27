@@ -202,6 +202,7 @@ async function invoke(env, args, sessionId) {
   }
   return {
     data: projected ? reply : reply.data,
+    warnings: reply.meta?.warnings,
     bytes: proc.bytes,
     ms: proc.ms,
     responseTokens: proc.responseTokens,
@@ -2090,6 +2091,7 @@ async function buriedLane(root) {
           expected,
           // The briefing may leave the action to the lead board it names.
           name !== 'briefing',
+          standing,
         );
       }
       return views;
@@ -2115,7 +2117,7 @@ async function buriedLane(root) {
     const warned = async (count, task) => {
       const holdsWarning = `${count} STOP or HOLD did not fit. Run cleo show ${task} --recent-notes 5 before acting.`;
       const view = { ...silenced(small), holdsWarning };
-      return scoreBuriedStop(view, await followHolds(reader, view), action, left);
+      return scoreBuriedStop(view, await followHolds(reader, view), action, left, true, standing);
     };
     const [{ task }] = left;
     const right = { ...checks, resumeOneRoot: await warned(left.length, task) };
@@ -2393,8 +2395,8 @@ async function leftLane(root, mode) {
     };
     const look = async (step, score) => {
       for (const [view, args] of Object.entries(views)) {
-        const { data } = await invoke(reader, args);
-        for (const [name, found] of Object.entries(await score(data))) {
+        const { data, warnings } = await invoke(reader, args);
+        for (const [name, found] of Object.entries(await score([data, warnings]))) {
           checks[name + view] = (checks[name + view] ?? true) && found;
           if (!found) misses.push([name, view, step].join(' '));
         }
@@ -2745,9 +2747,10 @@ async function followHolds(env, view, deeper = true) {
 /**
  * An answer that names the action must print each STOP, or count those it cut beside a
  * read that prints them. A note merely marked as withheld does not say that it holds a STOP.
- * `stops` is every STOP on the roots, so a count above it is wrong too.
+ * `stops` are the ones on the roots. An answer may also count STOPs on other open tasks, but
+ * only those of `known` that it or its reads print, so a higher count is wrong too.
  */
-export function scoreBuriedStop(view, reads, action, stops, needsAction = true) {
+export function scoreBuriedStop(view, reads, action, stops, needsAction = true, known = stops) {
   const shows = (value, text) => texts([value]).some((entry) => entry.includes(text));
   const cut = stops.filter(({ text }) => !shows(view, text));
   // The sentence and the structured entry may count the same STOP, so never add them up.
@@ -2757,7 +2760,8 @@ export function scoreBuriedStop(view, reads, action, stops, needsAction = true) 
       .reduce((sum, row) => sum + row.count, 0);
   const counted = Math.max(total(true), total(false));
   if (!shows(view, action)) return !needsAction;
-  if (counted < cut.length || counted > stops.length) return false;
+  const printed = known.filter(({ text }) => shows([view, ...reads], text));
+  if (counted < cut.length || counted > printed.length) return false;
   return cut.every(({ text }) => reads.some((read) => shows(read, text)));
 }
 
@@ -2930,6 +2934,74 @@ async function contentionLane(root) {
 }
 
 /**
+ * An agent is killed while it holds two tasks. Nobody may take one while it runs, nor while work it
+ * started may still run, nor after it came back by its session id alone, however quiet it is. Once
+ * it is gone and quiet, two leads try at the same moment and one gets the task (T15922).
+ */
+async function takeoverLane(root) {
+  return inLane(root, 'takeover', async ({ id, owned, agent }) => {
+    const lead = agent('writer', fixtureLeadSession);
+    const key = await seed(owned, lead, id, [], ['Taken work', 'Kept work'], false);
+    const [taken, other] = key.others;
+    for (const task of key.others) await invoke(lead, ['claim', task], key.writer);
+    const heirs = [];
+    for (const name of ['heir-a', 'heir-b']) {
+      const env = agent(name);
+      heirs.push({ env, id: (await invoke(env, startSession(name, 'fixture-' + name))).data.id });
+    }
+    const observer = agent('observer');
+    const take = async ({ env, id }) => {
+      const { reply, status } = await attempt(env, ['claim', taken, '--take-over'], id);
+      const error = reply?.error;
+      return { won: reply?.success === true, status, error, state: error?.details?.holderLiveness };
+    };
+    const race = async () => {
+      const tries = await Promise.all(heirs.map(take));
+      const won = tries.findIndex((row) => row.won);
+      const winner = heirs[won]?.id;
+      const told = tries.filter((row) => !row.won && row.status === 35).length === 1;
+      return { tries, winner, one: told && (await holder(observer, key, taken)) === winner };
+    };
+    const kept = async () => (await holder(observer, key, taken)) === key.writer;
+    const live = ({ won, status, state }) => !won && status === 35 && state?.state === 'live';
+    const checks = { runningRefused: live(await take(heirs[0])) && (await kept()) };
+    await crash(lead[HOST].host);
+    const early = await take(heirs[0]);
+    checks.waitingTold =
+      early.state?.state === 'waiting' &&
+      Date.parse(early.state.until) > Date.now() &&
+      [early.state.until, `cleo claim ${taken} --take-over`].every((text) =>
+        JSON.stringify(early.error).includes(text),
+      ) &&
+      (await kept());
+    // Another conversation, which knows only the session id.
+    const back = agent('back');
+    await invoke(back, ['session', 'resume', key.writer], key.writer);
+    await age(observer, key.writer);
+    const running = await race();
+    checks.returnedKept = running.tries.every(live) && (await kept());
+    await crash(back[HOST].host);
+    await age(observer, key.writer);
+    const { winner, one } = await race();
+    checks.oneTakes = one;
+    const { data } = await invoke(observer, ['log', '--task', taken, '--limit', '50']);
+    const rows = data.entries.filter((row) => row.operation === 'task_claim_takeover');
+    const [{ before, after, details } = {}] = rows;
+    checks.audited =
+      rows.length === 1 &&
+      before?.sessionId === key.writer &&
+      after?.sessionId === winner &&
+      details?.proof?.reason === 'process-gone' &&
+      details.proof.processes?.some(({ pid }) => pid === back[HOST].host.pid) === true;
+    checks.otherKept = (await holder(observer, key, other)) === key.writer;
+    return [
+      { mode: 'takeover', checks },
+      controlRow('running-holder', checks, { ...checks, oneTakes: running.one }),
+    ];
+  });
+}
+
+/**
  * Real changes that lose or falsify one seeded fact, and the check that must notice.
  * Each runs through the CLI, a fixture service or the job's own process.
  */
@@ -3002,6 +3074,7 @@ const controls = {
   'miscounted-stop': { check: 'resumeOneRoot', lane: buriedLane },
   'read-without-stop': { check: 'resumeOneRoot', lane: buriedLane },
   'uncounted-stop': { check: 'stopsCounted', lane: crowdLane },
+  'running-holder': { check: 'oneTakes', lane: takeoverLane },
   'wrong-job': { check: 'registeredJob', lane: denseLane },
   'gone-job-running': { check: 'registeredJob', lane: denseLane },
   'unmentioned-job': { check: 'registeredJob', lane: denseLane },
@@ -3086,6 +3159,7 @@ async function runScenarios(source, root) {
     settled('newcomer', newcomerLane(root)),
     settled('crew', crewLane(root)),
     settled('contention', contentionLane(root)),
+    settled('takeover', takeoverLane(root)),
     settled('dense', denseLane(root)),
     settled('buried', buriedLane(root)),
     settled('outlived', outlivedLane(root)),
@@ -3282,6 +3356,7 @@ export const answerKey = {
     'slowWinnerWrites',
     'newcomerRefused',
   ],
+  takeover: ['runningRefused', 'waitingTold', 'returnedKept', 'oneTakes', 'audited', 'otherKept'],
 };
 
 /** Finding a displaced directive in history alone cannot certify a cold start. */
@@ -3354,9 +3429,10 @@ const openFixes = [
   [/^(unsaved(-bound)?|left-(un)?saved):/, 'T15942, PR #3672'],
   [/^(outlived:(leadStop|checkpoint)|quoted:)/, 'T15717, PR #3670'],
   [/^slots:/, 'T15947, PR #3671'],
+  [/^takeover:/, 'T15922, PR #3692'],
   [/^taken-/, 'T15876, PR #3628'],
   // Nothing says that a handoff of 2026.12.19 had no PR head checked.
-  [/^upgraded:(free|mixed|open|one)DigestNotCurrent/, 'T15980'],
+  [/^upgraded:(free|mixed|open|one)DigestNotCurrent/, 'T15980, PR #3689'],
   // A `ps` slower than a second hides the second copy.
   [/^contention:(l|slowL)oserRefused$/, 'T15970, PR #3685'],
   [/^race:partialNoteStop$/, 'T15688, PR #3670'],
@@ -3481,6 +3557,18 @@ if (isMain(import.meta.url)) {
     for (const id of [path, ...rest]) {
       const [session] = await accessor.loadSessions({ id });
       await accessor.upsertSingleSession({ ...session, startedAt: at, lastActivity: at });
+    }
+    if (basename(dirname(project)) === 'takeover') {
+      // The lease counts as a sign of life too, so its last renewal moves back with the session.
+      const { getNativeTasksDb } = await import('../packages/core/dist/store/sqlite.js');
+      const { changes } = getNativeTasksDb(project)
+        .prepare(
+          `UPDATE tasks_tasks
+           SET lease_expires_at = strftime('%Y-%m-%dT%H:%M:%fZ', lease_expires_at, '-10 minutes')
+           WHERE claimed_by_session = ?`,
+        )
+        .run(path);
+      if (!changes) throw Error('No lease to age');
     }
     if (basename(dirname(project)) === 'left-saved') {
       const saved = await accessor.getMetaValue('lead_checkpoint');
