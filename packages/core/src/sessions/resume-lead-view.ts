@@ -47,6 +47,8 @@ export interface LeadViewSource
     | 'budget'
   > {
   more: { lead: string; board: string };
+  /** What a view past {@link RESUME_LEAD_BYTES} says instead, so that no hold pays for `holdsCheck`. */
+  brief?: Pick<ResumeLeadView, 'holdsCheck' | 'workers'>;
   /** The command that prints the handoff note whole. */
   handoffRead: string;
   /** Re-read the same open revisions when only a prefix fits. */
@@ -366,7 +368,7 @@ function build(
     ...(source.holdsCheck && { holdsCheck: source.holdsCheck }),
     // Paging a hold must never turn stale evidence into a check that can be cleared by reading it.
     status: partial && source.status === 'checked' ? 'partial' : source.status,
-    ...(partial && source.status !== 'checked' && { partial: true as const }),
+    ...(partial && !/^(checked|partial)$/.test(source.status) && { partial: true as const }),
     ...(reason && { statusReason: reason }),
     ...(source.holdsCheck && { holds: shown }),
     ...(source.duplicateSessions && {
@@ -419,7 +421,13 @@ function build(
       omitted: kept.compactReads || kept.compactOmissions ? omitted.map(compactNoteRead) : omitted,
     }),
     cursor: kept.compactReads || unseen > 0 ? null : source.cursor,
-    more: source.more,
+    // Without a cursor the recheck link is one more board read. Its bytes go to the holds check.
+    more:
+      source.holdsCheck &&
+      source.holdsCheck === source.brief?.holdsCheck &&
+      (kept.compactReads || unseen > 0 || !source.cursor)
+        ? { board: source.more.board }
+        : source.more,
   };
 }
 
@@ -440,8 +448,9 @@ function build(
  */
 export function fitLeadView(source: LeadViewSource): ResumeLeadView {
   const heads = source.prs.heads?.length ?? 0;
-  // Room for the budget object itself.
-  const fits = (kept: Kept, limit: number) => size(build(source, kept)) + 48 <= limit;
+  // Room for the budget object itself: exactly its bytes when a hold's check line needs the rest.
+  const budgetBytes = source.brief ? 42 : 48;
+  const fits = (kept: Kept, limit: number) => size(build(source, kept)) + budgetBytes <= limit;
   // The longest prefix of PR heads that fits. All of them need no marker.
   const headsWithin = (kept: Kept, limitBytes: number): number => {
     if (fits({ ...kept, heads }, limitBytes)) return heads;
@@ -507,6 +516,7 @@ export function fitLeadView(source: LeadViewSource): ResumeLeadView {
   for (const limit of source.ambiguousDirection
     ? [RESUME_LEAD_MAX_BYTES]
     : [RESUME_LEAD_BYTES, RESUME_LEAD_MAX_BYTES]) {
+    if (limit === RESUME_LEAD_MAX_BYTES) source = { ...source, ...source.brief };
     for (const step of [...STEPS, BARE])
       if (fits({ ...whole, step, heads }, limit)) return withJobs({ ...whole, step, heads }, limit);
     if (fits({ ...whole, step: BARE }, limit)) return withJobs({ ...whole, step: BARE }, limit);

@@ -131,7 +131,9 @@ export const MBX_TASKS_MAX = 10;
 /** One line, collapsed and cut to {@link INTENT_TEXT_MAX}. */
 function line(text: string): string {
   const flat = text.replace(/\s+/g, ' ').trim();
-  return flat.length > INTENT_TEXT_MAX ? `${flat.slice(0, INTENT_TEXT_MAX - 1)}…` : flat;
+  if (flat.length <= INTENT_TEXT_MAX) return flat;
+  // Never half a surrogate pair: it is not valid UTF-8.
+  return `${flat.slice(0, INTENT_TEXT_MAX - 1).replace(/[\uD800-\uDBFF]$/, '')}…`;
 }
 
 /** A stored `YYYY-MM-DD HH:MM:SS` (UTC) or ISO stamp as ISO-8601; null when unreadable. */

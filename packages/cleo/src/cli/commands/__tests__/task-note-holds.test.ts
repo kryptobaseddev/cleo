@@ -291,6 +291,74 @@ describe('with a saved checkpoint', () => {
   });
 });
 
+/** Every field name in a value, at any depth. */
+const fieldsOf = (value: unknown): string[] =>
+  value && typeof value === 'object'
+    ? Object.entries(value).flatMap(([name, inner]) => [name, ...fieldsOf(inner)])
+    : [];
+
+describe('with more holds than one answer can print', () => {
+  const stamp = '2026-12-26 10:00:00 UTC: ';
+  const textOf = (i: number, bytes: number) =>
+    `STOP ${i}: ${'Δ🐾 é"'.repeat(Math.ceil(bytes / 11))}`.trimEnd();
+  it.each([
+    [1, 7000],
+    [3, 2500],
+    [12, 600],
+    [40, 900],
+    [300, 60],
+  ])('counts %i of %i bytes before the action and the command prints them all', async (count, bytes) => {
+    const texts = Array.from({ length: count }, (_, i) => textOf(i, bytes));
+    const notes = texts.map((text) => stamp + text);
+    await seedTasks(env.accessor, [
+      { id: 'T005', title: 'Third root', notes: [...notes, `${stamp}Progress`] },
+    ]);
+    for (const own of [[], ['STOP: ask the lead before any export']]) {
+      await save('T001', ACTION, ...own.flatMap((text) => ['--blocker', text]));
+      for (const name of ['board', 'resume'] as const) {
+        const view = JSON.stringify(await surfaces[name]());
+        expect(Buffer.byteLength(view), name).toBeLessThanOrEqual(8192);
+        // The count, the state and the command come before the action, whatever else is cut.
+        const before = view.slice(0, view.indexOf('"savedNextAction"'));
+        expect(before, name).toMatch(
+          name === 'board'
+            ? new RegExp(`"total":${count}\\b`)
+            : new RegExp(`"holdsCheck":"${count} `),
+        );
+        expect(before, name).toContain('cleo session directive list');
+        expect(before, name).toMatch(/"(handoffState|status)":"(partial|held|unconfirmed)"/);
+        // What the lead saved keeps its place before any note's hold.
+        for (const text of own) expect(view, name).toContain(text);
+      }
+      const briefing = await surfaces.briefing();
+      expect(briefing).toMatchObject({
+        standingHolds: { total: count, check: expect.stringContaining('directive list') },
+      });
+      for (const text of own) expect(JSON.stringify(briefing)).toContain(text);
+    }
+    const listed = (await cli(sessionCommand, 'directive', 'list')) as {
+      directives: { id: string; taskId: string; text: string }[];
+    };
+    expect(
+      listed.directives.filter((row) => row.taskId === 'T005').map(({ id, text }) => [id, text]),
+    ).toEqual(texts.map((text, i) => [`T005#${i + 1}`, text]));
+  });
+
+  it('prints no field that only the readers need', async () => {
+    await note('T005', HOLD);
+    await note('T001', STOP);
+    await save('T001');
+    await note('T002', 'STOP: a later one');
+    const listed = () => cli(sessionCommand, 'directive', 'list');
+    for (const [name, read] of Object.entries({ ...surfaces, listed })) {
+      const fields = fieldsOf(await read());
+      expect(fields, name).not.toHaveLength(0);
+      for (const field of ['digest', 'key', 'noteNumber', 'retirement', 'leadAct', 'brief', 'rule'])
+        expect(fields, name).not.toContain(field);
+    }
+  });
+});
+
 describe('retirement', () => {
   it("a lead's checkpoint names the STOP first, with a way to keep it and one to undo", async () => {
     asWorker(0);

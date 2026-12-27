@@ -23,6 +23,8 @@ import { unshownHolds } from './resume-lead-view.js';
 /** The line that stands with every unretired hold the saved action does not name. */
 export const HOLD_CHECK =
   'Not retired. Check that none covers this action. All: cleo session directive list';
+/** {@link HOLD_CHECK} where bytes are short, after the count. */
+export const HOLD_CHECK_BRIEF = 'open: cleo session directive list';
 
 /** A STOP or HOLD in one stored task note. */
 export interface TaskHold {

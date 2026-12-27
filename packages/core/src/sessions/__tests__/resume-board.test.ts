@@ -2635,7 +2635,12 @@ describe('project anchors beyond recent sessions', () => {
       expect(board.recheckCursor).toBeNull();
       expect(board.leadTransfer.authorized).toBe(false);
       expect(board.handoffState).toBeUndefined();
-      expect(JSON.stringify(board)).not.toContain('STOP: stale');
+      // Nobody retired it, so it stands with its source and never as the current warning (T15688).
+      const stale = { taskId: 'T9003', beforeNote: 1, text: 'STOP: stale' };
+      expect(board).toMatchObject({
+        standingHolds: { notes: expect.arrayContaining([expect.objectContaining(stale)]) },
+      });
+      expect(JSON.stringify(board.roots)).not.toContain('STOP: stale');
 
       put('HOLD: ' + '🐾'.repeat(3000));
       const huge = await refused();
@@ -2644,7 +2649,7 @@ describe('project anchors beyond recent sessions', () => {
       put('Review the inventory');
       const plain = await refused();
       expect(plain.roots[2]).not.toHaveProperty('historicalWarning');
-      expect(JSON.stringify(plain)).not.toContain('STOP: stale');
+      expect(JSON.stringify(plain.roots)).not.toContain('STOP: stale');
     });
 
     it('T15901 finishes only the pinned hold when earlier notes have the same clipped prefix', async () => {
@@ -4002,7 +4007,7 @@ describe('project anchors beyond recent sessions', () => {
                 const minimum = resumeMin[older / 5]!;
                 check(view, minimum, previewAt.includes(older));
                 const revisions = view?.omitted?.find((row) => row.section === 'prHeads');
-                if (revisions && revisions.read !== view?.more.lead)
+                if (revisions && revisions.read !== 'cleo session board --lead --prs --no-mbx')
                   expect(revisions.read).toMatch(/^cleo session board --lead --cursor heads\.0\./);
                 if (
                   'sessionId' in wait &&
@@ -6709,7 +6714,13 @@ describe('project anchors beyond recent sessions', () => {
       expect(board.leadTransfer.authorized).toBe(false);
       expect(board.leadTransfer.reason).toContain(live ? 'live incumbent' : 'cannot assume');
       if (!live) expect(board.leadTransfer.reason).not.toContain('@');
-      expect(Object.keys(board).slice(0, 3)).toEqual(['leadTransfer', 'authority', 'handoff']);
+      // The state comes before the action it qualifies (T15717).
+      expect(Object.keys(board).slice(0, 4)).toEqual([
+        'handoffState',
+        'leadTransfer',
+        'authority',
+        'handoff',
+      ]);
       expect(Buffer.byteLength(JSON.stringify(board))).toBeLessThanOrEqual(8192);
       return board.recheckCursor;
     };
@@ -6730,7 +6741,12 @@ describe('project anchors beyond recent sessions', () => {
     expect(absent).not.toBe(current);
     const skipped = await readResumeLead(root, false);
     expect(skipped.incumbent).toMatchObject({ check: 'AgentMBX', state: 'skipped' });
-    expect(Object.keys(skipped).slice(0, 3)).toEqual(['leadTransfer', 'authority', 'handoff']);
+    expect(Object.keys(skipped).slice(0, 4)).toEqual([
+      'handoffState',
+      'leadTransfer',
+      'authority',
+      'handoff',
+    ]);
     expect(skipped.open).toEqual(shared.open);
     expect(skipped.leadTransfer).toMatchObject({
       authorized: false,
