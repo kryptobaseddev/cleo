@@ -62,8 +62,9 @@ const surfaces = {
 const names = ['board', 'briefing', 'resume'] as const;
 
 /** Every surface shows these texts in full and calls nothing verified. */
-async function expectShown(...texts: string[]) {
-  for (const name of names) {
+const expectShown = (...texts: string[]) => expectShownOn(names, ...texts);
+async function expectShownOn(on: readonly (typeof names)[number][], ...texts: string[]) {
+  for (const name of on) {
     const view = JSON.stringify(await surfaces[name]());
     for (const text of texts) expect(view, name).toContain(text);
     expect(view, name).not.toContain('"handoffState":"current"');
@@ -163,17 +164,19 @@ afterEach(async () => {
   await env.cleanup();
 });
 
+// Each command lost these after a different number of notes, so each is its own case.
 describe('without any saved checkpoint', () => {
-  it.each([0, 1, 5])('a HOLD on a root survives %i later routine notes', async (count) => {
-    await note('T005', HOLD);
-    for (let i = 0; i < count; i++) await note('T005', `Progress ${i}`);
-    await expectShown(HOLD);
-  });
-
-  it('a STOP on the lead task survives a later routine note', async () => {
-    await note('T001', STOP);
-    await note('T001', 'Progress');
-    await expectShown(STOP);
+  const cases = [
+    ['a HOLD on another root', 'T005', HOLD],
+    ['a STOP on the lead task', 'T001', STOP],
+  ].flatMap(([what, task, text]) =>
+    [0, 1, 5].flatMap((count) => names.map((name) => ({ what, task, text, count, name }))),
+  );
+  it.each(cases)('$name shows $what after $count later notes', async (row) => {
+    const { task = '', text = '', count, name } = row;
+    await note(task, text);
+    for (let i = 0; i < count; i++) await note(task, `Progress ${i}`);
+    await expectShownOn([name], text);
   });
 });
 

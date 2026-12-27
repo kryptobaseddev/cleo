@@ -1042,6 +1042,10 @@ export interface ResumeLeadView extends DuplicateSessionReport {
   crashedSessions?: ResumeCrashedSessions;
   /** Holders of unfinished tasks whose liveness is unknown (T15912). */
   unknownHolders?: ResumeUnknownHolders;
+  /** Unretired holds in `holds` that the saved action does not name: check them first (T15717). */
+  holdsCheck?: string;
+  /** Holds the saved handoff or a later command retired (T15717). */
+  retiredHolds?: ResumeRetiredHolds;
   /** The saved instruction, absent when the text conflicts with the checkpoint target. */
   savedNextAction?: string;
   /** Open decisions across sessions. A failed read has a null count. */

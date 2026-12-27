@@ -105,9 +105,10 @@ export function replayTaskHolds(
       continue;
     }
     const noteNumber = index + 1;
-    const typed = note.includes('"leadHandoff"') ? noteValue(note) : undefined;
-    const parsed = isHandoffValue(typed) ? parseLeadCheckpointValue(typed) : null;
-    if (parsed?.leadHandoff.sourceTaskIds[0] === taskId) {
+    const value = note.includes('"leadHandoff"') ? noteValue(note) : undefined;
+    const typed = isHandoffValue(value) ? value : undefined;
+    const parsed = typed ? parseLeadCheckpointValue(typed) : null;
+    if (typed && parsed?.leadHandoff.sourceTaskIds[0] === taskId) {
       const { leadHandoff: saved } = parsed;
       const { at } = splitNote(note, isoOf);
       const digest = noteDigest(taskId, note);
@@ -136,7 +137,7 @@ export function replayTaskHolds(
     }
     let { at, text } = splitNote(note, isoOf);
     const digest = noteDigest(taskId, note);
-    if (isHandoffValue(typed) && typed.leadHandoff === null) {
+    if (typed?.leadHandoff === null) {
       // `--retire-handoff` withdraws what the checkpoint itself said, never a plain note.
       leadAct = { noteNumber, at };
       const withdrawn = standing.filter((hold) => !hold.key);

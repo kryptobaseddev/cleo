@@ -64,16 +64,16 @@ import type {
   ResumeLeadChecks,
   ResumeLeadHandoff,
   ResumeLeadHolds,
-  ResumeRetiredHolds,
-  ResumeStandingHolds,
   ResumeLeadOmission,
   ResumeLeadQueueRead,
   ResumeLeadView,
   ResumeProjectAnchorReference,
   ResumeProjectAnchorResolution,
   ResumeProjectAnchors,
+  ResumeRetiredHolds,
   ResumeSavedHandoff,
   ResumeSavedPr,
+  ResumeStandingHolds,
   ResumeUnknownHolders,
 } from '@cleocode/contracts/resume.js';
 import { BACKGROUND_JOBS_FILE, readDeclaredProjectIdentity } from '@cleocode/paths';
@@ -2501,9 +2501,16 @@ async function projectLeadSnapshot(
     );
   }
   // The total stays exact when an older quote does not fit. A retired one goes first.
-  for (const key of ['retiredHolds', 'standingHolds'] as const)
-    while (result[key]?.notes.length && !fits(result))
-      result[key] = { ...result[key], notes: result[key].notes.slice(0, -1) };
+  while (result.retiredHolds?.notes.length && !fits(result))
+    result.retiredHolds = {
+      ...result.retiredHolds,
+      notes: result.retiredHolds.notes.slice(0, -1),
+    };
+  while (result.standingHolds?.notes.length && !fits(result))
+    result.standingHolds = {
+      ...result.standingHolds,
+      notes: result.standingHolds.notes.slice(0, -1),
+    };
   while (result.holds && result.holds.notes.length > 1 && !fits(result))
     result.holds.notes = result.holds.notes.slice(0, -1);
   // Later notes on the continuation never displace its handoff. Show them all when they
