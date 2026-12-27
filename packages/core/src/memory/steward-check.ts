@@ -305,7 +305,9 @@ async function runCheck(
     finding = await check.detect();
     // A pass was killed in this repair. Keep the files when they are good now
     // (the repair finished, or something newer replaced them), else undo it.
-    if (state.pending && !context.dryRun) {
+    // Undoing writes machine files, so it needs the same permission as a repair.
+    const mayUndo = finding === null || context.repairRefusal() === null;
+    if (state.pending && !context.dryRun && mayUndo) {
       if (finding !== null) {
         restoreBackup(state.pending);
         state.repairError = 'the pass was killed during the repair';
@@ -316,6 +318,8 @@ async function runCheck(
     }
   } catch (err) {
     state.inconclusive = errorText(err);
+    // Counts as this check's turn, so a check that always throws cannot starve the others.
+    state.checkedAt = new Date(now()).toISOString();
     return { id, status: 'inconclusive', message: state.inconclusive };
   }
 
@@ -341,9 +345,16 @@ async function runCheck(
   if (!mayRepair(state, now()) || context.repairRefusal() !== null) return found;
   if (context.dryRun) return { ...found, status: 'would-repair' };
 
-  const backup = takeBackup(context.stateDir, id, files);
+  // Counted before the backup, so one that fails backs off like any other attempt.
   state.attempts = (state.attempts ?? 0) + 1;
   state.attemptedAt = at;
+  let backup: StewardBackup;
+  try {
+    backup = takeBackup(context.stateDir, id, files);
+  } catch (err) {
+    state.repairError = `the backup failed: ${errorText(err)}`;
+    return { ...found, message: `${message} (not repaired: ${state.repairError})` };
+  }
   state.pending = backup;
   await save();
   let failure: string | null;

@@ -197,7 +197,8 @@ export function ensureGlobalSchemas(_opts?: Record<string, unknown>): SchemaInst
       const sourceVersion = readVersionFromPath(source);
       const targetVersion = readVersionFromPath(target);
 
-      if (sourceVersion !== targetVersion) {
+      // The same rule as checkGlobalSchemas: an unversioned bundled file proves nothing stale.
+      if (sourceVersion !== null && sourceVersion !== targetVersion) {
         copyFileSync(source, target);
         updated++;
       }

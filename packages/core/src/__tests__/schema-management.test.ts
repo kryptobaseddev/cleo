@@ -2,7 +2,15 @@
  * Tests for centralized schema management.
  */
 
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
+import {
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readdirSync,
+  readFileSync,
+  rmSync,
+  writeFileSync,
+} from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -178,6 +186,20 @@ describe('schema-management', () => {
       expect(result.installed).toBe(0);
       expect(result.updated).toBe(1);
       expect(result.total).toBe(1);
+    });
+
+    it('writes only what checkGlobalSchemas reports, so a backup of that list is complete (T15925)', () => {
+      const bundled = join(mockPackageRoot, 'schemas');
+      mkdirSync(mockGlobalSchemasDir, { recursive: true });
+      writeFileSync(join(bundled, 'missing.schema.json'), makeSchema('1.0.0'));
+      // Bundled without a version, installed with one, as adr-frontmatter can be.
+      writeFileSync(join(bundled, 'unversioned.schema.json'), '{}');
+      const installed = join(mockGlobalSchemasDir, 'unversioned.schema.json');
+      writeFileSync(installed, makeSchema('9.0.0'));
+
+      expect(checkGlobalSchemas()).toMatchObject({ missing: ['missing.schema.json'], stale: [] });
+      expect(ensureGlobalSchemas()).toMatchObject({ installed: 1, updated: 0 });
+      expect(readFileSync(installed, 'utf-8')).toBe(makeSchema('9.0.0'));
     });
 
     it('returns zeros when no bundled schemas exist', () => {

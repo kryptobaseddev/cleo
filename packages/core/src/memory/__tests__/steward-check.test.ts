@@ -156,6 +156,42 @@ describe('repairs', () => {
     expect(readStewardChecks(stateDir).shipped?.attempts).toBeUndefined();
   });
 
+  it('counts a backup that fails as an attempt, so it backs off too', async () => {
+    mkdirSync(target);
+    const apply = vi.fn(async () => {});
+    const detect = vi.fn(async () => ({ message: 'bad', fix: 'cleo upgrade', files: [target] }));
+    const check = fileCheck('', { apply, detect });
+    const first = (await run([check])).checks[0];
+    expect(first).toMatchObject({ status: 'found', fix: 'cleo upgrade' });
+    expect(first?.message).toContain('the backup failed');
+    expect((await run([check])).checks[0]?.message).toBe('bad');
+    expect(readStewardChecks(stateDir).shipped).toMatchObject({
+      attempts: 1,
+      repairError: expect.stringContaining('the backup failed'),
+    });
+    expect(apply).not.toHaveBeenCalled();
+  });
+
+  it('does not undo a killed repair without permission', async () => {
+    writeFileSync(target, 'half');
+    const backups = join(stateDir, 'backups', 'shipped');
+    mkdirSync(backups, { recursive: true });
+    writeFileSync(join(backups, '0'), 'damaged');
+    const pending = { dir: backups, files: [{ path: target, copy: '0' }] };
+    writeFileSync(
+      join(stateDir, 'self-check.json'),
+      JSON.stringify({
+        shipped: { attempts: 1, attemptedAt: new Date(clock).toISOString(), pending },
+      }),
+    );
+    await run([fileCheck()], { repairRefusal: () => 'a worktree build' });
+    expect(readFileSync(target, 'utf8')).toBe('half');
+    expect(readStewardChecks(stateDir).shipped?.pending).toEqual(pending);
+    await run([fileCheck()]);
+    expect(readFileSync(target, 'utf8')).toBe('damaged');
+    expect(readStewardChecks(stateDir).shipped?.pending).toBeUndefined();
+  });
+
   it('only reports without permission, for a report check, or for undeclared files', async () => {
     const apply = vi.fn(async () => {});
     const undeclared = async () => ({ message: 'm', fix: 'f' });
@@ -213,6 +249,20 @@ describe('the pass', () => {
     expect(second.checks.map((c) => c.id)).toEqual(['b']);
     clock += 5000;
     expect((await run(checks)).checks.map((c) => c.id)).toEqual(['a', 'b']);
+  });
+
+  it('lets the others run when one check uses the whole budget and throws', async () => {
+    const throwing = healthy('throwing', {
+      intervalMs: 1000,
+      detect: async () => {
+        clock += 100;
+        throw new Error('busy');
+      },
+    });
+    const checks = [throwing, healthy('starved', { intervalMs: 1000 })];
+    expect((await run(checks, { budgetMs: 100 })).remaining).toEqual(['starved']);
+    const second = await run(checks, { budgetMs: 100 });
+    expect(second.checks.map((c) => c.id)).toEqual(['starved', 'throwing']);
   });
 
   it('never throws: an unusable state dir is reported', async () => {

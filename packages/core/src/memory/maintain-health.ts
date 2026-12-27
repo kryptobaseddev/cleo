@@ -338,7 +338,7 @@ export interface StewardBackup {
 
 /** What is remembered of one check between passes. */
 export interface StewardCheckState {
-  /** ISO time the check last ran to an answer. */
+  /** ISO time the check last ran, answered or not. */
   checkedAt?: string;
   /** The unresolved problem, absent when healthy. */
   finding?: { message: string; fix: string; since: string };
