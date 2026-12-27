@@ -404,7 +404,8 @@ export interface TaskWriteGuard {
  *   caller's session, or held by `handoffFrom` (an orchestrator handing the
  *   task to the agent it spawns). An expired lease still blocks: taking it is
  *   explicit.
- * - `take-over`: `acquire`, or the lease expired or its holder ended or was orphaned. Audited.
+ * - `take-over`: `acquire`, or the lease expired, or its holder's session ended or its process is
+ *   proven gone ({@link ClaimHolderLiveness}). Audited.
  * - `force`: unconditional, even over a live lease. Audited.
  * - `renew`: only the holder session may extend its lease.
  * - `release`: only the holder session may clear its lease.
@@ -431,7 +432,35 @@ export interface TaskClaimGuard {
   agentId?: string | null;
   /** Reject the write when the stored claim generation differs. */
   expectedEpoch?: number;
+  /** The holder of a running lease, judged in this write transaction (T15922). */
+  holderLiveness?: ClaimHolderLiveness;
 }
+
+/**
+ * What CLEO can establish about the holder of a running claim lease (T15922).
+ * Only `gone` lets `--take-over` replace it, and the audit row records it as
+ * the proof.
+ *
+ * @task T15922
+ */
+export type ClaimHolderLiveness =
+  | {
+      state: 'gone';
+      /** The session was closed, or every process it recorded is gone. */
+      reason: 'session-ended' | 'process-gone';
+      sessionStatus: SessionStatus;
+      /** The session's last sign of life (ISO-8601 UTC). */
+      lastSeen: string;
+      /** The recorded processes found gone. */
+      processes: { pid: number; startedAt: string }[];
+      /** The agent lease whose recorded process is gone, when one backs the proof. */
+      agentLease?: string;
+    }
+  /** Its process is gone, but work it started may still run until `until` (ISO-8601 UTC). */
+  | { state: 'waiting'; until: string }
+  /** Nothing proves it live or gone. */
+  | { state: 'unknown'; why: string }
+  | { state: 'live' };
 
 /**
  * The claim lease a caller read (T14996): its holder and expiry. A renewal or
@@ -489,8 +518,10 @@ export interface TaskClaimedDetails {
   expired: boolean;
   /** The refused caller. */
   requester: { sessionId: string | null; agentId: string | null };
-  /** Expired leases and ended or orphaned holders allow an audited takeover. */
+  /** Expired leases and holders proven gone allow an audited takeover. */
   override: '--take-over' | '--force-claim';
+  /** What is known of the holder of a running lease; absent when it was not judged. */
+  holderLiveness?: ClaimHolderLiveness;
 }
 
 /**

@@ -2002,7 +2002,7 @@ export interface TasksClaimParams {
   agentId?: string;
   /** Renew the caller's own lease instead of taking one (`--renew`). */
   renew?: boolean;
-  /** Take over an EXPIRED lease held by another session (`--take-over`, audited). */
+  /** Take over a lease that expired, or whose holder session ended or process is proven dead (`--take-over`, audited). */
   takeOver?: boolean;
   /** Take over a LIVE lease held by another session (`--force-claim`, audited). */
   forceClaim?: boolean;
@@ -2105,7 +2105,7 @@ export interface TasksUnclaimResult {
 export interface TasksStartQueryParams {
   /** Task to start. */
   taskId: string;
-  /** Take over an EXPIRED lease held by another session (`--take-over`). */
+  /** Take over a lease that expired, or whose holder session ended or process is proven dead (`--take-over`). */
   takeOver?: boolean;
   /** Take over a LIVE lease held by another session (`--force-claim`). */
   forceClaim?: boolean;

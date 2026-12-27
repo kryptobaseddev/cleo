@@ -125,7 +125,6 @@ import {
   claimFromColumns,
   derivedStatusSqlParts,
   isClaimExpired,
-  isClosedClaimHolder,
   leaseExpiresAtFrom,
   liveClaimSqlParts,
   sameClaimAgent,
@@ -1875,6 +1874,7 @@ function assertClaimAllowed(
     'claim',
     guard.mode === 'renew',
     holderSession,
+    guard.holderLiveness,
   );
 }
 
@@ -3196,8 +3196,8 @@ async function createOwnedSqliteDataAccessor(
                 .get()
             : undefined;
         // BEGIN IMMEDIATE keeps this proof stable through both the guard and the SQL compare-and-set.
-        if (claimGuard?.mode === 'take-over' && holder && isClosedClaimHolder(holder.status)) {
-          allowedHolders.push(holder.id);
+        if (claimGuard?.mode === 'take-over' && claimGuard.holderLiveness?.state === 'gone') {
+          if (current.claimedBySession) allowedHolders.push(current.claimedBySession);
         } else if (
           claimGuard?.mode === 'acquire' &&
           holder?.status === 'ended' &&
@@ -3873,6 +3873,17 @@ async function createOwnedSqliteDataAccessor(
             return null;
           }
           const renewing = before?.sessionId === request.sessionId;
+          if (
+            before &&
+            !renewing &&
+            (request.mode === 'acquire' || request.mode === 'take-over') &&
+            !isClaimExpired(before, now) &&
+            !(await claimAllowedHolders(await getDb(cwd), guard)).includes(before.sessionId)
+          ) {
+            // T15922: judged under this write lock, so a holder that comes back is seen or waits.
+            const { judgeClaimHolder } = await import('../sessions/orphan-recovery.js');
+            guard.holderLiveness = await judgeClaimHolder(cwd ?? getProjectRoot(), before);
+          }
           const agentId = request.agentId ?? (renewing ? (before?.agentId ?? null) : null);
           const epoch = before?.epoch ?? task.claimEpoch ?? 0;
           const nextEpoch = request.mode === 'renew' ? epoch : epoch + 1;
@@ -3926,7 +3937,7 @@ async function createOwnedSqliteDataAccessor(
           }
           const replaced = before && before.sessionId !== request.sessionId ? before : undefined;
           if (replaced) {
-            // An explicit takeover can also recover a live lease left by a closed session.
+            // An explicit takeover can also recover a running lease whose holder is proven gone.
             const handoff = request.mode === 'acquire' && !isClaimExpired(replaced, now);
             await accessor.appendLog({
               action: handoff
@@ -3941,6 +3952,8 @@ async function createOwnedSqliteDataAccessor(
               details: {
                 mode: request.mode,
                 leaseExpired: replaced.leaseExpiresAt <= now,
+                ...(request.mode === 'take-over' &&
+                  guard.holderLiveness && { proof: guard.holderLiveness }),
               },
               before: replaced,
               after: lease,

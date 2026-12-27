@@ -27,7 +27,13 @@
  * @epic T12497
  */
 
-import type { Session, TaskClaim, TaskClaimedDetails, TaskClaimMode } from '@cleocode/contracts';
+import type {
+  ClaimHolderLiveness,
+  Session,
+  TaskClaim,
+  TaskClaimedDetails,
+  TaskClaimMode,
+} from '@cleocode/contracts';
 import { ExitCode } from '@cleocode/contracts/exit-codes.js';
 import { CleoError } from '../errors.js';
 
@@ -56,7 +62,7 @@ export interface ClaimModeFlags {
   /** Renew only the caller's own lease. */
   renew?: boolean;
   /**
-   * Take over an expired lease or one left by an ended or orphaned session.
+   * Take over an expired lease, or one whose holder session ended or whose process is proven dead.
    * @defaultValue false
    */
   takeOver?: boolean;
@@ -343,7 +349,7 @@ export function isClaimExpired(claim: TaskClaim, now: string): boolean {
  * @param now - ISO-8601 UTC instant for the expiry comparison.
  * @param allowedHolders - Sessions whose lease `acquire` / `take-over` may take
  *   even while live. Includes spawn hand-offs, trusted spawn relatives
- *   and, only for explicit takeover, a verified closed holder.
+ *   and, only for explicit takeover, a holder proven gone.
  * @param agentId - The caller's agent (T14269): within one session, a lease
  *   recorded for a different named agent is not the caller's own.
  * @param expectedEpoch - Claim generation observed by the caller, when supplied.
@@ -429,6 +435,28 @@ export function isClosedClaimHolder(status: Session['status'] | undefined): bool
   return status === 'ended' || status === 'orphaned';
 }
 
+/** Why a running lease stands, and the next command that works (T15922). */
+function liveNextStep(
+  taskId: string,
+  who: string,
+  expiresAt: string,
+  verb: string,
+  liveness?: ClaimHolderLiveness,
+): string {
+  const takeOver = `cleo claim ${taskId} --take-over (audited)`;
+  if (liveness?.state === 'waiting') {
+    const from = liveness.until < expiresAt ? liveness.until : expiresAt;
+    return `The holder process is gone, but work it started may still be running. From ${from}, run ${takeOver}.`;
+  }
+  const why =
+    liveness?.state === 'live'
+      ? 'The holder is running. '
+      : liveness?.state === 'unknown'
+        ? `The holder is not proven dead: ${liveness.why}. `
+        : '';
+  return `${why}Ask ${who} for a hand-off, or wait until ${expiresAt} and, if the lease was not renewed, run ${takeOver}. Overriding it earlier needs an owner decision: cleo ${verb} ${taskId} --force-claim (audited).`;
+}
+
 /**
  * Build the `E_TASK_CLAIMED` refusal.
  *
@@ -445,6 +473,7 @@ export function isClosedClaimHolder(status: Session['status'] | undefined): bool
  *   T14546): the refusal then says the claim is no longer the caller's and
  *   names a hand-off, not an override.
  * @param session - Holder metadata read inside the claim transaction.
+ * @param liveness - What is known of the holder of a running lease (T15922).
  * @returns A {@link CleoError} with `ExitCode.TASK_CLAIMED` (LAFS
  *   `E_TASK_CLAIMED`) and `TaskClaimedDetails` as `details`.
  * @example
@@ -460,13 +489,14 @@ export function taskClaimedError(
   verb = 'claim',
   renew = false,
   session?: Pick<Session, 'name' | 'status'>,
+  liveness?: ClaimHolderLiveness,
 ): CleoError {
   const expired = isClaimExpired(holder, now);
   const otherWorker =
     renew &&
     holder.sessionId === requester.sessionId &&
     !sameClaimAgent(holder.agentId, requester.agentId);
-  const takeover = expired || isClosedClaimHolder(session?.status);
+  const takeover = expired || liveness?.state === 'gone';
   const details: TaskClaimedDetails = {
     field: 'claimedBySession',
     taskId,
@@ -478,6 +508,7 @@ export function taskClaimedError(
     expired,
     requester,
     override: takeover ? '--take-over' : '--force-claim',
+    ...(liveness && { holderLiveness: liveness }),
   };
   const who = holder.agentId
     ? `session ${holder.sessionId} (agent ${holder.agentId})`
@@ -502,8 +533,8 @@ export function taskClaimedError(
     otherWorker && !expired
       ? `The holder session is ${session?.status ?? 'unknown'}. Coordinate with ${holder.agentId} or wait until ${holder.leaseExpiresAt}. After that, if the lease is still expired, a lead or orchestrator can run cleo claim ${taskId} --take-over (audited).`
       : takeover
-        ? `${expired ? 'The lease expired' : 'The holder session is ' + session?.status}. Leads and orchestrators can run cleo claim ${taskId} --take-over (audited) and record why.`
-        : `Coordinate with the holder or wait until ${holder.leaseExpiresAt}. Only with an owner decision, run cleo ${verb} ${taskId} --force-claim (audited).`;
+        ? `${expired ? 'The lease expired' : session?.status === 'active' ? 'The holder process is gone' : 'The holder session is ' + session?.status}. Leads and orchestrators can run cleo claim ${taskId} --take-over (audited) and record why.`
+        : liveNextStep(taskId, who, holder.leaseExpiresAt, verb, liveness);
   return new CleoError(ExitCode.TASK_CLAIMED, `Task ${taskId} is claimed by ${who}; ${lease}.`, {
     fix,
     details: { ...details },

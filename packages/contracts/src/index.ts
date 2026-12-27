@@ -391,6 +391,7 @@ export type {
   AcRow,
   ArchiveFields,
   ArchiveFile,
+  ClaimHolderLiveness,
   DataAccessor,
   DataAccessorAgentInstance,
   QueryTasksResult,

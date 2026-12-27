@@ -4521,7 +4521,8 @@ export const OPERATIONS: OperationDef[] = [
         name: 'takeOver',
         type: 'boolean',
         required: false,
-        description: "Take over another session's EXPIRED claim lease (audited)",
+        description:
+          'Take over a lease that expired, or whose holder session ended or process is proven dead (audited)',
         cli: { flag: 'take-over' },
       },
       {
@@ -4671,7 +4672,8 @@ export const OPERATIONS: OperationDef[] = [
         name: 'takeOver',
         type: 'boolean',
         required: false,
-        description: "Take over another session's EXPIRED lease (audited)",
+        description:
+          'Take over a lease that expired, or whose holder session ended or process is proven dead (audited)',
       },
       {
         name: 'forceClaim',
@@ -5149,7 +5151,8 @@ export const OPERATIONS: OperationDef[] = [
         name: 'takeOver',
         type: 'boolean',
         required: false,
-        description: "Take over another session's EXPIRED claim on toTaskId (audited)",
+        description:
+          'Take over a lease that expired, or whose holder session ended or process is proven dead, on toTaskId (audited)',
         cli: { flag: 'take-over' },
       },
       {
