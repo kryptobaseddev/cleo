@@ -176,25 +176,28 @@ export function openUnlessRestoring<T extends { close(): void }>(dbPath: string,
 }
 
 /**
- * Refuse to open a store file emptied to zero bytes beside a WAL with content. SQLite deletes
- * that WAL when it opens the pair, read-only too, and with it commits no other file holds
- * (T15933). Raw openers of a live store that bypass {@link openUnlessRestoring} call this first.
+ * Refuse to open a store file that is missing or emptied to zero bytes beside a WAL with
+ * content. SQLite deletes that WAL when it opens the pair, read-only too, and with it commits no
+ * other file holds (T15933, T15977). Raw openers of a live store that bypass {@link openUnlessRestoring} call this first.
  *
  * @param dbPath - The store file about to be opened.
  * @throws {CleoError} `E_DB_CORRUPT` naming the recovery command; nothing is opened.
  * @task T15933
  */
 export function assertStoreKeepsWal(dbPath: string): void {
-  if (statSync(dbPath, { throwIfNoEntry: false })?.size !== 0) return;
+  if (statSync(dbPath, { throwIfNoEntry: false })?.size) return;
   if (!statSync(`${dbPath}-wal`, { throwIfNoEntry: false })?.size) return;
   // Another process may be creating the store: SQLite fills the main file before its WAL.
-  if (statSync(dbPath, { throwIfNoEntry: false })?.size !== 0) return;
+  const main = statSync(dbPath, { throwIfNoEntry: false });
+  if (main?.size) return;
   // @sync-invariant none:local-only a damaged local store is not opened; nothing is written
   throw (
     heldStoreDamage(dbPath) ??
     storeCorruptError(
       dbPath,
-      new Error('the store file is empty (0 bytes) but its WAL still holds changes'),
+      new Error(
+        `the store file is ${main ? 'empty (0 bytes)' : 'missing'} but its WAL still holds changes`,
+      ),
     )
   );
 }

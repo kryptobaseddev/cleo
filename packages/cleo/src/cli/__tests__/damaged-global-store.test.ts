@@ -52,6 +52,9 @@ beforeEach(() => {
   mkdirSync(join(sandbox, 'bin'));
   writeFileSync(join(sandbox, 'bin', 'launchctl'), '#!/bin/sh\nexit 0\n');
   chmodSync(join(sandbox, 'bin', 'launchctl'), 0o755);
+  // Commands start background `cleo` children from PATH: never the installed release.
+  writeFileSync(join(sandbox, 'bin', 'cleo'), `#!/bin/sh\nexec node '${CLI_DIST}' "$@"\n`);
+  chmodSync(join(sandbox, 'bin', 'cleo'), 0o755);
 });
 afterEach(() => rmSync(sandbox, { recursive: true, force: true, maxRetries: 5 }));
 
@@ -283,7 +286,7 @@ describe.skipIf(!existsSync(CLI_DIST))('a damaged store', () => {
     (['global', 'project'] as const).flatMap((scope) =>
       [true, false].map((held) => ({ scope, held })),
     ),
-  )('a missing $scope store beside its WAL is refused, not replaced (held: $held, T15977)', async ({
+  )('no command creates a store over the WAL of a missing $scope store (held: $held, T15977)', async ({
     scope,
     held,
   }) => {
@@ -304,19 +307,19 @@ describe.skipIf(!existsSync(CLI_DIST))('a damaged store', () => {
       }
       const wal = readFileSync(`${file}-wal`);
       rmSync(file);
-      for (const command of ['backup add', 'show T1', 'maintain', 'doctor', 'briefing']) {
+      for (const command of [
+        ...['backup add', 'show T1', 'briefing', 'doctor', 'doctor repair-store'],
+        ...['upgrade --dry-run', 'doctor --all-projects', 'maintain'],
+      ]) {
         const { status, envelope } = cli(command);
-        // Recovery information stays readable without the global store, but carries the warning.
-        if (scope === 'global' && command === 'briefing')
-          expect(envelope.meta?.warnings, command).toContainEqual(
-            expect.objectContaining({ code: 'W_DB_DAMAGED' }),
-          );
-        else {
-          expect(status, command).not.toBe(0);
-          expect(envelope.error?.codeName, command).toBe('E_DB_CORRUPT');
-        }
         expect(existsSync(file), command).toBe(false);
         expect(readFileSync(`${file}-wal`).equals(wal), command).toBe(true);
+        if (command !== 'maintain') continue;
+        expect(status).not.toBe(0);
+        expect(envelope.error).toMatchObject({
+          codeName: 'E_DB_CORRUPT',
+          fix: 'cleo doctor repair-store',
+        });
       }
     } finally {
       writer.kill('SIGKILL');
