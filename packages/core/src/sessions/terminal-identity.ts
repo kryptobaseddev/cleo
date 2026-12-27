@@ -1445,7 +1445,7 @@ function memoLive<T>(memo: LiveMemo<T>, key: string, compute: () => T): T {
 
 /**
  * Set on `globalThis` by the CLI entry to what its launcher passed in `CLEO_LAUNCHER_PARENT`:
- * `<launcher pid>:<pid of the launcher's parent>` (T15970).
+ * `<launcher pid>:<pid of the launcher's parent>` (T16024).
  */
 export const LAUNCHER_PARENT_KEY: unique symbol = Symbol.for('cleocode.sessions.launcherParent');
 

@@ -43,7 +43,8 @@ import { snapshotStore } from './release-mac-smoke.mjs';
 const script = fileURLToPath(import.meta.url);
 const guardPid = process.ppid;
 const repo = resolve(dirname(script), '..');
-const cli = join(repo, 'packages/cleo/dist/cli/index.js');
+// What an agent runs. Its launcher stands between the harness and the CLI (T16024).
+const cli = join(repo, 'packages/cleo/bin/cleo.js');
 const oldHead = 'a'.repeat(40);
 const currentHead = 'b'.repeat(40);
 const pr = 3335;
@@ -461,8 +462,10 @@ async function writerProcess(task, id, point) {
     }
     return statement;
   };
-  process.argv = [process.execPath, cli, 'update', task, '--note', marker];
-  await import(pathToFileURL(cli).href);
+  // In this process, so that the fault hits the store connection. The launcher would start another.
+  const app = join(repo, 'packages/cleo/dist/cli/index.js');
+  process.argv = [process.execPath, app, 'update', task, '--note', marker];
+  await import(pathToFileURL(app).href);
 }
 
 const faultMarkers = { torn: 'Uncommitted ', committed: 'Committed ' };
@@ -2395,23 +2398,27 @@ async function leftLane(root, mode) {
     };
     const look = async (step, score) => {
       for (const [view, args] of Object.entries(views)) {
-        const { data, warnings } = await invoke(reader, args);
-        for (const [name, found] of Object.entries(await score([data, warnings]))) {
+        const { data, warnings, ms } = await invoke(reader, args);
+        for (const [name, found] of Object.entries(await score([data, warnings], ms))) {
           checks[name + view] = (checks[name + view] ?? true) && found;
           if (!found) misses.push([name, view, step].join(' '));
         }
       }
     };
+    let first;
     for (const step of ['first read', 'second read']) {
-      await look(step, async (data) => {
+      await look(step, async (data, ms) => {
         const { counted, authorUnknown, named } = scoreLeftFiles(data, people);
-        const inventory = named && (await follow(reader, 'cleo doctor worktrees'));
+        // The very first resume may say that it ran out of time. Then its own command has to deliver.
+        const opening = !first;
+        const command = opening ? unsavedWarning(data).command : 'cleo doctor worktrees';
+        const inventory = named && (await follow(reader, command));
         const text = JSON.stringify(inventory ?? null);
-        return {
-          filesCounted: counted,
-          mainAuthorUnknown: authorUnknown,
-          filesNamed: left.every((name) => text.includes(name)),
-        };
+        const filesNamed = left.every((name) => text.includes(name));
+        if (!opening)
+          return { filesCounted: counted, mainAuthorUnknown: authorUnknown, filesNamed };
+        first = { data, inventory, ms, ...scoreFirstResume(data, inventory, left, people) };
+        return { first: first.how !== 'neither', filesNamed };
       });
       // Only the full board closes a dead session, within two seconds. Read by a named agent,
       // since an unnamed one would also take over the lead's claims.
@@ -2434,8 +2441,67 @@ async function leftLane(root, mode) {
     git(project, 'push', '--quiet');
     git(tree, 'push', '--quiet');
     await look('after the push', (data) => ({ filesGone: !scoreLeftFiles(data, people).some }));
-    return [{ mode, checks, misses }];
+    const { data, inventory, ...answered } = first;
+    const row = { mode, checks, misses, first: answered };
+    if (saved) return [row];
+    const turned = (name, before, after) => {
+      const found = ([view, listing]) => ({
+        ...checks,
+        firstResume: scoreFirstResume(view, listing, left, people).how !== 'neither',
+      });
+      return controlRow(name, found(before), found(after));
+    };
+    // The answer without its warning, then one whose command lists nothing.
+    const [body, warnings] = data;
+    const silent = [body, warnings?.filter(({ code }) => code !== 'W_UNSAVED_WORK')];
+    const late = [
+      {},
+      [
+        {
+          code: 'W_UNSAVED_WORK',
+          message:
+            'No unsaved work found so far. 2 of 2 checkouts were not fully checked. Run cleo doctor worktrees.',
+        },
+      ],
+    ];
+    return [
+      row,
+      turned('silent-unsaved-work', [data, inventory], [silent, inventory]),
+      turned('undelivered-unsaved-work', [late, inventory], [late, { worktrees: [] }]),
+    ];
   });
+}
+
+/** The kind of warning about unsaved work in an answer, without its text, and the command it names. */
+export function unsavedWarning(view) {
+  const message = records(view).find((row) => row.code === 'W_UNSAVED_WORK')?.message ?? '';
+  const kinds = [
+    ['could not be checked', 'check failed'],
+    ['not fully checked', 'not fully checked'],
+    ['', message ? 'complete' : 'none'],
+  ];
+  return {
+    warning: kinds.find(([text]) => message.includes(text))[1],
+    command: /\bRun (cleo [a-z -]+)\.$/.exec(message)?.[1],
+  };
+}
+
+/**
+ * How the first resume after a crash told about the work left behind: it counted it, or it said
+ * that it could not finish and the command it named, which the lane ran, lists every file and
+ * commit. That listing has no author, so it must name nobody. Anything else is `neither`.
+ */
+export function scoreFirstResume(view, listing, [changed, untracked, commit], people) {
+  const { counted, authorUnknown } = scoreLeftFiles(view, people);
+  const { warning, command } = unsavedWarning(view);
+  const rows = listing?.worktrees ?? [];
+  const delivered =
+    rows.some((row) => row.dirtyTracked?.includes(changed) && row.untracked?.includes(untracked)) &&
+    rows.some((row) => row.localOnlyCommits?.includes(commit)) &&
+    !people.some((name) => JSON.stringify(rows).includes(name));
+  const incomplete = ['check failed', 'not fully checked'].includes(warning) && !!command;
+  const said = incomplete && delivered ? 'said incomplete, command delivered' : 'neither';
+  return { how: counted && authorUnknown ? 'counted' : said, warning };
 }
 
 /**
@@ -2929,6 +2995,11 @@ async function contentionLane(root) {
     checks.slowLoserRefused = await refused(slow(copies[loser]));
     checks.slowWinnerWrites =
       (await writeAs(slow(winner), key, 'Written by the slow holder')) === key.writer;
+    // And where ps fails outright, so that only the launcher can say who called (T16024).
+    writeFileSync(join(bin, 'ps'), '#!/bin/sh\nexit 1\n');
+    checks.brokenLoserRefused = await refused(slow(copies[loser]));
+    checks.brokenWinnerWrites =
+      (await writeAs(slow(winner), key, 'Written without ps')) === key.writer;
     const newcomer = agent('newcomer');
     const start = await attempt(newcomer, startSession('Second lead', 'fixture-lead'));
     const resume = await attempt(newcomer, ['session', 'resume', key.writer]);
@@ -3252,6 +3323,11 @@ const controls = {
   'unmentioned-job': { check: 'registeredJob', lane: denseLane },
   'similar-blocker': { check: 'resumeHolds', lane: denseLane },
   'hold-only-in-note': { check: 'resumeHolds', lane: denseLane },
+  'silent-unsaved-work': { check: 'firstResume', lane: (root) => leftLane(root, 'left-unsaved') },
+  'undelivered-unsaved-work': {
+    check: 'firstResume',
+    lane: (root) => leftLane(root, 'left-unsaved'),
+  },
 };
 
 /**
@@ -3402,6 +3478,7 @@ const unsavedFacts = ['leadStop', 'rootHold', 'task', 'pr', 'worker', 'job', 'de
 const leftFacts = ['filesCounted', 'mainAuthorUnknown', 'filesNamed', 'filesGone'].flatMap((fact) =>
   ['Resume', 'Board', 'Crash'].map((view) => fact + view),
 );
+leftFacts.push('firstResume');
 
 const takenFacts = [
   'workerReady',
@@ -3529,6 +3606,8 @@ export const answerKey = {
     'loserRefused',
     'slowLoserRefused',
     'slowWinnerWrites',
+    'brokenLoserRefused',
+    'brokenWinnerWrites',
     'newcomerRefused',
   ],
   takeover: [
@@ -3626,27 +3705,6 @@ export function continuityVerdict(results) {
   return { passed: recovered && recovery.passed, recovered };
 }
 
-/**
- * Fixes in flight for checks that fail on main. This only names the reason in the
- * log: a check listed here still fails the gate. Drop a line when its fix merges.
- */
-const openFixes = [
-  [/^(restart:strangerRead|newcomer:nothingInherited|helper:\w+)$/, 'T15876, PR #3628'],
-  [/^(outlived:(rootHold|otherHold)|unsaved(-bound)?:(leadStop|rootHold))/, 'T15688, PR #3670'],
-  [/^(unsaved(-bound)?|left-(un)?saved):/, 'T15942, PR #3672'],
-  [/^(outlived:(leadStop|checkpoint)|quoted:)/, 'T15717, PR #3670'],
-  [/^slots:/, 'T15947, PR #3671'],
-  [/^takeover:/, 'T15922, PR #3692'],
-  [/^(taken-|cleared:)/, 'T15876, PR #3628'],
-  [/^moved:/, 'T15688, PR #3670'],
-  [/^landed:(merged|closed)Way/, 'T15942, PR #3672'],
-  // Nothing says that a handoff of 2026.12.19 had no PR head checked.
-  [/^upgraded:(free|mixed|open|one)DigestNotCurrent/, 'T15980, PR #3689'],
-  // A `ps` slower than a second hides the second copy.
-  [/^contention:(l|slowL)oserRefused$/, 'T15970, PR #3685'],
-  [/^race:partialNoteStop$/, 'T15688, PR #3670'],
-];
-
 /** One line per scenario for the CI log: what it lost, or that a control was not noticed. */
 export function describeResults(results) {
   return results.map((row) => {
@@ -3655,11 +3713,7 @@ export function describeResults(results) {
         ? `GREEN ${row.mode}: ${row.check} went red`
         : `RED   ${row.mode}: ${row.check} did not go red`;
     const missing = Object.keys(row.checks)
-      .filter((name) => row.checks[name] !== true)
-      .map((name) => {
-        const fix = openFixes.find(([check]) => check.test(`${row.mode}:${name}`))?.[1];
-        return fix ? `${name} (needs ${fix})` : name;
-      });
+      .filter((name) => row.checks[name] !== true);
     // The checks that failed before the scenario stopped stay beside the reason it stopped.
     if (row.error) missing.unshift(row.error.trim());
     // Which step lost each hold, for the table the log is read for.
@@ -3678,10 +3732,13 @@ export function describeResults(results) {
       row.closing > 1 ? `. Closing the crashed sessions took ${row.closing} boards` : '';
     const churn = row.churn ? `. ${row.churn.reads} later board reads` : '';
     const waited = row.deferred ? `. Spawn deferred ${row.deferred} times, then retried` : '';
+    const first = row.first
+      ? `. First resume: ${row.first.how}, warning ${row.first.warning}, ${row.first.ms} ms`
+      : '';
     const known = gaps.length ? `. Known gap, does not fail the gate: ${gaps.join(', ')}` : '';
     return missing.length
-      ? `RED   ${row.mode}: ${missing.join(', ')}${known}${churn}${waited}${boards}${cost}`
-      : `GREEN ${row.mode}: ${Object.keys(row.checks).length} checks${known}${churn}${waited}${boards}${cost}`;
+      ? `RED   ${row.mode}: ${missing.join(', ')}${first}${known}${churn}${waited}${boards}${cost}`
+      : `GREEN ${row.mode}: ${Object.keys(row.checks).length} checks${first}${known}${churn}${waited}${boards}${cost}`;
   });
 }
 

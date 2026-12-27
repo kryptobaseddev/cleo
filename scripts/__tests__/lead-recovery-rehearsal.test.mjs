@@ -34,6 +34,7 @@ import {
   scoreCrowd,
   scoreDenseBoard,
   scoreDenseResume,
+  scoreFirstResume,
   scoreJobs,
   scoreLanded,
   scoreLeadRecovery,
@@ -477,7 +478,7 @@ it('cannot certify a board missing its STOP or ignore a new failure outside the 
 it('names each miss, an unnoticed control and a scenario that could not finish', () => {
   expect(
     describeResults([
-      { mode: 'restart', checks: { rebound: true, strangerRead: false } },
+      { mode: 'contention', checks: { oneHolder: true, brokenWinnerWrites: false } },
       { mode: 'control:stale-job', check: 'registeredJob', checks: {}, red: false },
       { mode: 'dense', checks: {}, error: 'update 6 E_VALIDATION' },
       {
@@ -487,10 +488,14 @@ it('names each miss, an unnoticed control and a scenario that could not finish',
       },
     ]),
   ).toEqual([
-    'RED   restart: strangerRead (needs T15876, PR #3628)',
+    'RED   contention: brokenWinnerWrites',
     'RED   control:stale-job: registeredJob did not go red',
     'RED   dense: update 6 E_VALIDATION',
-    'RED   taken-free: session resume 24 E_SESSION_UNBOUND, wrongActorTold (needs T15876, PR #3628)',
+    'RED   taken-free: session resume 24 E_SESSION_UNBOUND, wrongActorTold',
+  ]);
+  const first = { how: 'counted', warning: 'complete', ms: 9 };
+  expect(describeResults([{ mode: 'left-saved', checks: { firstResume: true }, first }])).toEqual([
+    'GREEN left-saved: 1 checks. First resume: counted, warning complete, 9 ms',
   ]);
   const cost = {
     ...{ totalTokens: 90, totalMs: 7, firstTokens: 20, fullViewTokens: 200 },
@@ -1127,6 +1132,39 @@ it('finds the files and the task a dead lead left behind', () => {
   });
   expect(scoreLeftFiles({ warnings: [line.replaceAll(/\b1 /g, '0 ')] }, people).some).toBe(false);
   expect(scoreLeftFiles({ files: { ...files, command: undefined } }, people).counted).toBe(false);
+
+  // The first resume may run out of time. Then the command it names has to list everything.
+  const left = ['base.txt', 'untracked.txt', 'f'.repeat(40)];
+  const listing = {
+    worktrees: [
+      {
+        path: '/p',
+        dirtyTracked: ['base.txt'],
+        untracked: ['untracked.txt'],
+        localOnlyCommits: [],
+      },
+      { path: '/t', dirtyTracked: [], untracked: [], localOnlyCommits: [left[2]] },
+    ],
+  };
+  const warned = (message) => [{}, [{ code: 'W_UNSAVED_WORK', message }]];
+  const first = (view, listed = listing) => scoreFirstResume(view, listed, left, people);
+  const partly = 'No unsaved work found so far. 2 of 2 checkouts were not fully checked.';
+  const said = 'said incomplete, command delivered';
+  expect(first(warned(line + '.'))).toEqual({ how: 'counted', warning: 'complete' });
+  expect(first(warned(`${partly} Run ${command}.`))).toEqual({
+    how: said,
+    warning: 'not fully checked',
+  });
+  expect(first(warned(`Unsaved work could not be checked. Run ${command}.`))).toEqual({
+    how: said,
+    warning: 'check failed',
+  });
+  expect(first([{}, []])).toEqual({ how: 'neither', warning: 'none' });
+  expect(first(warned(partly)).how).toBe('neither');
+  expect(first(warned(`No unsaved work. Run ${command}.`)).how).toBe('neither');
+  const [main, tree] = listing.worktrees;
+  for (const worktrees of [[], [main], [tree], [{ ...main, by: 'ses_1' }, tree]])
+    expect(first(warned(`${partly} Run ${command}.`), { worktrees }).how).toBe('neither');
 
   const mark = 'held by the dead lead at 2026-12-27T08:00:00.000Z';
   const row = { id: 'T9', sessionId: 'ses_1', state: mark };

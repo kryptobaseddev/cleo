@@ -90,7 +90,7 @@ trap 'cleo_forward HUP' HUP
 # With the cap in execArgv, bin/cleo.js imports the CLI in-process.
 # CLEO_LAUNCHER_PIDS names this shell (and any enclosing cleo's), so the CLI
 # never takes it for the calling agent (T15661, core terminal-identity.ts).
-# CLEO_LAUNCHER_PARENT names this shell's own parent, for when `ps` fails (T15970).
+# CLEO_LAUNCHER_PARENT names this shell's own parent, for when `ps` fails (T16024).
 exec 3<&0
 CLEO_LAUNCHER_PIDS="$$${CLEO_LAUNCHER_PIDS:+ $CLEO_LAUNCHER_PIDS}" CLEO_LAUNCHER_PARENT="$$:$PPID" \
   node "--max-old-space-size=$cleo_mb" --disable-warning=ExperimentalWarning \

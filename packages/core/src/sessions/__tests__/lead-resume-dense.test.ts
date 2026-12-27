@@ -655,7 +655,10 @@ describe('a passive reader after a lead restart (T15916, T15901)', () => {
       const text = JSON.stringify(shown);
       expect(shown.roots[6]).toMatchObject({ id: 'T7', withheld: true, beforeNote: 2, read });
       if (!text.includes(stop))
-        expect(shown.leadTransfer.next).toContain('STOP or HOLD did not fit. Run ' + read);
+        // The board names the one command that lists every hold; the row above has the note's own.
+        expect(shown.leadTransfer.next).toContain(
+          '1 STOP or HOLD did not fit. Run cleo session directive list before acting.',
+        );
       expect(text).toContain(ACTION);
       for (const blocker of blockers) expect(text).toContain(blocker);
       expect(text).toContain('STOP: after restart');

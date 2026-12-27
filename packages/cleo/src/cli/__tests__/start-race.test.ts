@@ -965,7 +965,7 @@ describe('a worker that starts by name only in the lead’s conversation', () =>
   it.each([
     ['node bin/cleo.js', `exec '${process.execPath}' '${PACKAGE}/bin/cleo.js' "$@"`],
     ['the installed sh launcher', `CLEO_PKG_DIR='${PACKAGE}'\n. "$CLEO_PKG_DIR/bin/launcher.sh"`],
-  ])('T15970: through %s, a lead writes while ps fails and its copy is refused', async (_how, start) => {
+  ])('T16024: through %s, a lead writes while ps fails and its copy is refused', async (_how, start) => {
     writeFileSync(join(root, 'bin/cleo'), `#!/bin/sh\n${start}\n`);
     writeFileSync(join(root, 'failing-ps'), '#!/bin/sh\nexit 1\n', { mode: 0o755 });
     const copy = `'${root}/claude' -c "cleo update T7000 --note copy >copy.json; true"`;

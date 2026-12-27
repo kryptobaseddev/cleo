@@ -80,7 +80,7 @@ enforceNodeVersion();
 // exists, drop it from the environment so no spawned tool inherits it.
 releaseCliThreadpoolEnv();
 
-// T15970: who started this process's launcher, for the identity walk when `ps` fails
+// T16024: who started this process's launcher, for the identity walk when `ps` fails
 // (LAUNCHER_PARENT_KEY in core terminal-identity.ts). No child inherits it.
 Reflect.set(
   globalThis,

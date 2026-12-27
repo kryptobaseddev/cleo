@@ -211,7 +211,7 @@ async function runCliChild(capArgs) {
     {
       stdio: 'inherit',
       cwd: process.cwd(),
-      // T15970: this process hides the caller from the child when `ps` fails.
+      // T16024: this process hides the caller from the child when `ps` fails.
       env: { ...process.env, CLEO_LAUNCHER_PARENT: `${process.pid}:${process.ppid}` },
     },
   );
