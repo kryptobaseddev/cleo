@@ -954,7 +954,8 @@ describe('a worker that starts by name only in the lead’s conversation', () =>
     expect(own).not.toBe(lead);
     const answer = JSON.parse(readFileSync(join(root, 'copy.json'), 'utf8'));
     expect(answer.success, JSON.stringify(answer)).toBe(false);
-    expect(answer.error.message).toContain(`${own} holds agent:lead`);
+    // The first process is on record, so the refusal names it.
+    expect(answer.error.message).toMatch(new RegExp(`${own} \\(pid \\d+\\) holds agent:lead`));
     expect(answer.error.fix).not.toContain(`session end --session ${lead}`);
     expect(String(notes())).not.toContain('copy');
     expect(holder('T7001')).toBe(lead);
