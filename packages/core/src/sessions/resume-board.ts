@@ -5850,11 +5850,13 @@ async function readResumeBoardSnapshot(
         // gh's open-PR read carries no edit time; a read time is not when it was written.
         return body === undefined ? [] : [{ number: pr.number, body, at: null }];
       });
-  const questionByBlock = new Map(owner.map((q) => [ownerDecisionBlock(q.decisionId), q]));
+  const questionsByTask = Map.groupBy(owner, (q) => q.taskId);
 
   const items: ResumeTask[] = page.rows.map((row) => {
-    const linkedQuestion = questionByBlock.get(row.blocked_by ?? '');
-    const ownerQuestion = linkedQuestion?.taskId === row.id ? linkedQuestion : null;
+    const questions = questionsByTask.get(row.id) ?? [];
+    const ownerQuestion =
+      questions.find((q) => ownerDecisionBlock(q.decisionId) === row.blocked_by) ?? null;
+    const other = questions.filter((q) => q !== ownerQuestion);
     const paused = row.state === 'paused' ? respawnOf(row, now, incomplete) : undefined;
     const isInFlight = inFlightSet.has(row.id);
     let intent: ResumeTask['intent'] = null;
@@ -5885,6 +5887,9 @@ async function readResumeBoardSnapshot(
       blockedReason: row.blocked_by,
       waitingOnOwner: row.state === 'waiting-on-owner' || ownerQuestion !== null,
       ownerDecisionId: ownerQuestion?.decisionId ?? null,
+      ...(other.length > 0 && {
+        otherOwnerQuestions: pendingOwnerQuestions(other.map((q) => q.decisionId)),
+      }),
       waitingOn: row.waiting_on,
       wait: waitOf(row.waiting_on, row.waiting_for, row.waiting_until, now),
       intent,

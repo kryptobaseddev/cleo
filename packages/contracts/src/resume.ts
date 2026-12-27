@@ -373,6 +373,8 @@ export interface ResumeTask {
   waitingOnOwner: boolean;
   /** The owner question it waits on, when known. */
   ownerDecisionId: string | null;
+  /** Other open questions on this task, separate from its current block. */
+  otherOwnerQuestions?: ResumeLeadView['pendingQuestions'];
   /** Its stored waiting-on value (owner, person, pr, lab, ci), when set (T14921). */
   waitingOn: TaskWaitingOn | null;
   /** The structured wait with its trigger (T14997); null when the task waits on nothing. */

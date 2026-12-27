@@ -143,22 +143,28 @@ describe('cleo ask', () => {
       { ...request, question: 'Which store keeps the index?' },
       headless(ASKER),
     );
-    const read = () =>
-      computeResumeBoard(env.tempDir, { prs: false, mbx: false, gitPage: false, limit: 10 });
-    const board = await read();
+    const board = await computeResumeBoard(env.tempDir, {
+      prs: false,
+      mbx: false,
+      gitPage: false,
+      limit: 10,
+    });
     expect(board.ownerInput.map((q) => q.decisionId).sort()).toEqual(
       [first.decisionId, current.decisionId].sort(),
     );
     const row = board.tasks.items.find((item) => item.id === 'T001');
-    expect(row?.ownerDecisionId).toBe(current.decisionId);
-    expect(row?.intent?.sources.find((s) => s.source === 'ask')?.ref).toBe(current.decisionId);
+    expect.soft(row?.ownerDecisionId).toBe(current.decisionId);
+    expect.soft(row?.intent?.sources.find((s) => s.source === 'ask')?.ref).toBe(current.decisionId);
+    expect
+      .soft(row?.otherOwnerQuestions)
+      .toEqual({ count: 1, read: `cleo ask show ${first.decisionId}` });
 
     const late = await answerOwner(
       env.tempDir,
       { decisionId: first.decisionId, option: 'Redis' },
       headless(OWNER),
     );
-    expect(late.taskId).toBeNull();
+    expect.soft(late.taskId).toBeNull();
     expect((await showOwnerQuestion(env.tempDir, first.decisionId)).answer?.option).toBe('Redis');
     expect(await env.accessor.loadSingleTask('T001')).toMatchObject({
       status: 'blocked',
@@ -178,7 +184,7 @@ describe('cleo ask', () => {
     const asked = await askOwner(env.tempDir, 'T001', request, headless(ASKER));
     await updateTask({ taskId: 'T001', blockedBy: 'deployment freeze' }, env.tempDir);
     const board = await computeResumeBoard(env.tempDir, { prs: false, mbx: false, gitPage: false });
-    expect(board.tasks.items.find((row) => row.id === 'T001')?.ownerDecisionId).toBeNull();
+    expect.soft(board.tasks.items.find((row) => row.id === 'T001')?.ownerDecisionId).toBeNull();
     await answerOwner(
       env.tempDir,
       { decisionId: asked.decisionId, option: 'Redis' },
