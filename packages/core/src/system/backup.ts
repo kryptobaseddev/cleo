@@ -71,6 +71,7 @@ import {
 import { dirname, join, resolve } from 'node:path';
 import type { StoreRestoreResult } from '@cleocode/contracts';
 import { ExitCode } from '@cleocode/contracts/exit-codes.js';
+import type { AdminBackupEntry } from '@cleocode/contracts/operations/admin.js';
 import { CleoError } from '../errors.js';
 import { shellQuote } from '../lib/shell-quote.js';
 import { getLogger } from '../logger.js';
@@ -88,6 +89,7 @@ import {
 import { resolveDualScopeDbPath } from '../store/dual-scope-db.js';
 import type { AbandonableLock } from '../store/lock.js';
 import { stampStoreSnapshot } from '../store/recover-malformed-db.js';
+import type { captureSnapshotProject } from '../store/snapshot-project.js';
 import { getNativeDb } from '../store/sqlite.js';
 import { listSqliteBackupsAll } from '../store/sqlite-backup.js';
 import {
@@ -186,13 +188,14 @@ function snapshotToTemp(
   db: { exec: (sql: string) => void } | null,
   destPath: string,
   target: string,
+  project?: ReturnType<typeof captureSnapshotProject>,
 ): string | null {
   if (!db) return null;
   db.exec('PRAGMA wal_checkpoint(TRUNCATE)');
   const temp = `${destPath}.${process.pid}-${randomBytes(4).toString('hex')}.tmp`;
   try {
     db.exec(`VACUUM INTO '${temp.replace(/'/g, "''")}'`);
-    stampStoreSnapshot(db, temp, target);
+    stampStoreSnapshot(db, temp, target, false, project);
     // Persist the acknowledgement now; a later refused restore must not flush it into live.
     db.exec('PRAGMA wal_checkpoint(TRUNCATE)');
   } catch (err) {
@@ -226,8 +229,9 @@ function safeSqliteSnapshot(
   db: { exec: (sql: string) => void } | null,
   destPath: string,
   target: string,
+  project: ReturnType<typeof captureSnapshotProject>,
 ): boolean {
-  const temp = snapshotToTemp(db, destPath, target);
+  const temp = snapshotToTemp(db, destPath, target, project);
   if (temp === null) return false;
   try {
     publishNoClobber(temp, destPath);
@@ -279,6 +283,8 @@ export interface BackupCaptureError {
 
 /** Result shape returned by {@link createBackup}. */
 export interface BackupResult {
+  /** Exact declaration embedded in the local project store image, if available. */
+  projectManifest?: AdminBackupEntry['projectManifest'];
   /** Recovery snapshots kept past rotation, with the evidence that pins each one. */
   retainedSnapshots?: Readonly<Record<string, string>>;
   /** Unique backup identifier (timestamped). */
@@ -409,6 +415,13 @@ export async function createBackup(
    * so a store-less backup is visible instead of plausible-looking.
    */
   const captureErrors: BackupCaptureError[] = [];
+  const project = (await import('../store/snapshot-project.js')).captureSnapshotProject(cleoDir);
+  if (project.status === 'invalid')
+    captureErrors.push({
+      target: 'project.json',
+      error:
+        'Cannot verify the project declaration. Check cleo briefing before relying on board recovery.',
+    });
 
   // SQLite via VACUUM INTO.
   for (const target of sqliteTargets) {
@@ -427,6 +440,7 @@ export async function createBackup(
             native,
             join(backupDir, `${target.file}.${backupId}`),
             join(cleoDir, target.file),
+            project,
           );
           break;
         } catch (err) {
@@ -455,6 +469,9 @@ export async function createBackup(
     }
   }
 
+  const projectMeta = backedUp.includes(PROJECT_STORE_BACKUP_FILE)
+    ? { projectManifest: { status: project.status, sha256: project.sha256 } }
+    : {};
   // JSON via atomic write.
   for (const file of jsonTargets) {
     const src = join(cleoDir, file);
@@ -510,6 +527,7 @@ export async function createBackup(
           note: opts?.note,
           files: backedUp,
           scope: 'project',
+          ...projectMeta,
           ...(backedUp.includes('cleo.db') ? { contains: [...PROJECT_STORE_CONTENTS] } : {}),
           ...(captureErrors.length > 0 ? { captureErrors } : {}),
           ...(docsMeta !== null ? { docsBytes: docsMeta } : {}),
@@ -545,6 +563,7 @@ export async function createBackup(
     timestamp,
     type: btype,
     files: backedUp,
+    ...projectMeta,
     ...(Object.keys(retainedSnapshots).length > 0 ? { retainedSnapshots } : {}),
     ...(captureErrors.length > 0 ? { captureErrors } : {}),
   };
@@ -552,6 +571,8 @@ export async function createBackup(
 
 /** A single backup entry returned by listSystemBackups. */
 export interface BackupEntry {
+  /** Project declaration captured in a manual snapshot, when known. */
+  projectManifest?: AdminBackupEntry['projectManifest'];
   /** Unique backup identifier (timestamped). */
   backupId: string;
   /** Backup category (`snapshot`, `safety`, `migration`). */
@@ -760,6 +781,14 @@ function readMetaSidecarsFromDir(
             files: meta.files ?? [],
           };
           if (meta.note !== undefined) entry.note = meta.note;
+          const status = meta.projectManifest?.status;
+          if (status === 'included' || status === 'absent' || status === 'invalid') {
+            const sha256 = meta.projectManifest?.sha256;
+            entry.projectManifest = {
+              status,
+              ...(typeof sha256 === 'string' && /^[a-f0-9]{64}$/.test(sha256) ? { sha256 } : {}),
+            };
+          }
           if (legacy) entry.legacy = true;
           if (meta.scope === 'project' || meta.scope === 'global') entry.scope = meta.scope;
           // An older sidecar names the store by its labels; they are all cleo.db.
@@ -1189,6 +1218,10 @@ export function restoreBackup(
 
   const restored: string[] = [];
   for (const file of meta.files ?? []) {
+    // The verified store restore owns project identity, never the generic JSON copier.
+    if (file !== 'config.json' && file !== 'project-info.json' && !STORE_FILE_LABELS.has(file))
+      continue;
+    if (file === 'project-info.json' && existsSync(join(cleoDir, file))) continue;
     // T13240: the live store is never plain-copied over: `cleo restore
     // backup --id` (restoreStoreSnapshot) verifies the file, refuses live
     // writers, handles the WAL and keeps the replaced store.

@@ -1067,7 +1067,15 @@ async function snapshotOne(
       // Escape single quotes in path (path is programmatic, but be safe).
       db.exec(`VACUUM INTO '${tmp.replace(/'/g, "''")}'`);
       if (source !== null && basename(source) === 'cleo.db')
-        stampStoreSnapshot(db, tmp, source, mode === 'routine');
+        stampStoreSnapshot(
+          db,
+          tmp,
+          source,
+          mode === 'routine',
+          target.tier === 'project'
+            ? (await import('./snapshot-project.js')).captureSnapshotProject(dirname(source))
+            : undefined,
+        );
       commitSnapshotFile(tmp, dest);
     } catch (err) {
       rmSync(tmp, { force: true });

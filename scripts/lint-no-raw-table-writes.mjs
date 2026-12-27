@@ -664,6 +664,15 @@ const MARKER_RE = /\/\/\s*gate-28:\s*staged-snapshot\s+([A-Za-z_$][\w$]*)/;
  * accessor (journal spec §4.6, wave W3).
  */
 export const STAGED_SNAPSHOT = {
+  'packages/core/src/store/recover-malformed-db.ts': {
+    _store_generation: {
+      stampSnapshotProject: {
+        count: 1,
+        reason:
+          'T15975 embeds project.json only in the attached private VACUUM image before publication',
+      },
+    },
+  },
   'packages/core/src/store/credential-transfer.ts': {
     accounts: {
       redactCredentialCiphertexts: {

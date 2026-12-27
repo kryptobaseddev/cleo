@@ -68,7 +68,6 @@ import { readBackupSidecar } from './backup-sidecar.js';
 import { resolveDualScopeDbPath } from './dual-scope-db.js';
 import { openCleoDbSnapshot } from './open-cleo-db.js';
 import { planMigrationSnapshot, writeMigrationSnapshot } from './pre-repair-snapshot.js';
-import { restoreStoreSnapshot } from './restore-store.js';
 
 /**
  * Context handed to a migration step's `run`.
@@ -872,6 +871,7 @@ export async function rollbackMigrationStep(
   params: MigrationRollbackParams,
 ): Promise<MigrationRollbackReport> {
   const sampleSize = params.sampleSize ?? DEFAULT_VERIFICATION_SAMPLE_SIZE;
+  const { restoreStoreSnapshot } = await import('./restore-store.js');
   const result = await restoreStoreSnapshot({
     projectRoot: params.projectRoot,
     cwd: params.cwd,
@@ -886,6 +886,7 @@ export async function rollbackMigrationStep(
   if (!result.restored) {
     failures.push('restoreStoreSnapshot did not place the snapshot');
   }
+  if (result.partial) failures.push(...(result.warnings ?? ['Incomplete store restore']));
   const restored = openCleoDbSnapshot(result.target, { readOnly: true });
   try {
     for (const expected of params.before) {

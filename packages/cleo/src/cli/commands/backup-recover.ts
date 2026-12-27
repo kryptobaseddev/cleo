@@ -25,7 +25,7 @@
  * @saga T10281
  */
 
-import type { DbRole } from '@cleocode/contracts';
+import type { DbRole, StoreRestoreResult } from '@cleocode/contracts';
 import { DB_INVENTORY } from '@cleocode/contracts/db-inventory.js';
 import { ExitCode } from '@cleocode/contracts/exit-codes.js';
 import { CleoError, getLogger, getProjectRoot } from '@cleocode/core';
@@ -144,6 +144,7 @@ async function executeStoreRecover(role: DbRole, args: Record<string, unknown>):
       confirmOwnerStore: readBoolFlag(args, 'confirm-owner-store'),
       cwd: process.cwd(),
     });
+    if (result.partial) return reportPartialRestore(result, operation);
     cliOutput(result, { command: 'backup', operation });
   } catch (err) {
     const coded = err instanceof BackupRecoverError || err instanceof CleoError;
@@ -153,6 +154,25 @@ async function executeStoreRecover(role: DbRole, args: Record<string, unknown>):
     cliError(message, code, { name: 'E_RECOVERY_FAILED', ...(fix ? { fix } : {}) }, { operation });
     process.exitCode = code;
   }
+}
+
+/** Both CLI recovery paths must expose the undo receipt on incomplete recovery. */
+export function reportPartialRestore(result: StoreRestoreResult, operation: string): void {
+  const fix =
+    result.projectManifest?.state === 'unverified'
+      ? 'Check project.json and the continuation with cleo briefing. See the restore warnings before resuming.'
+      : 'cleo docs doctor --repair can backfill missing bytes';
+  cliError(
+    `E_RESTORE_PARTIAL: restored only in part: ${(result.warnings ?? []).join('; ')}`,
+    ExitCode.CHECKSUM_MISMATCH,
+    {
+      name: 'E_RESTORE_PARTIAL',
+      details: result,
+      fix: result.undo ? `${fix}. Undo with ${result.undo}` : fix,
+    },
+    { operation },
+  );
+  process.exitCode = ExitCode.CHECKSUM_MISMATCH;
 }
 
 // ---------------------------------------------------------------------------

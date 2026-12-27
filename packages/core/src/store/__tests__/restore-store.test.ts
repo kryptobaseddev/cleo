@@ -19,14 +19,21 @@ import {
   readFileSync,
   statSync,
   truncateSync,
+  unlinkSync,
   writeFileSync,
 } from 'node:fs';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
-import { listSystemBackups, restoreBackup } from '../../system/backup.js';
+import {
+  createBackup,
+  listSystemBackups,
+  restoreBackup,
+  restoreBackupById,
+} from '../../system/backup.js';
 import { restoreStoreSnapshot } from '../restore-store.js';
 import { getNativeTasksDb, resetDbState } from '../sqlite.js';
+import { vacuumIntoBackup } from '../sqlite-backup.js';
 import { createTestDb, seedTasks, type TestDbEnv } from './test-db-helper.js';
 
 let env: TestDbEnv;
@@ -75,6 +82,163 @@ beforeEach(async () => {
 afterEach(async () => {
   resetDbState();
   await env.cleanup();
+});
+
+describe('T15975: recover the board with its project store', () => {
+  const file = () => join(env.tempDir, '.cleo', 'project.json');
+  function declare(root = 'T001', next = 'T001', name = 'Board') {
+    const { projectId: id } = JSON.parse(
+      readFileSync(join(env.tempDir, '.cleo', 'project-info.json'), 'utf8'),
+    );
+    const body = JSON.stringify({
+      schemaVersion: 1,
+      id,
+      name,
+      extra: 'retained',
+      resumeAnchors: {
+        schemaVersion: 1,
+        projectId: id,
+        rootTaskIds: [root],
+        continuation: { kind: 'task', id: next },
+        source: { kind: 'task', id: 'T001' },
+      },
+    });
+    writeFileSync(file(), body);
+    return body;
+  }
+
+  it('a single snapshot carries the exact declaration to an empty project, never during preview', async () => {
+    const body = declare();
+    const result = await createBackup(env.tempDir);
+    const snap = join(backups, 'cleo.db.' + result.backupId);
+    expect(
+      JSON.parse(readFileSync(join(backups, result.backupId + '.meta.json'), 'utf8'))
+        .projectManifest,
+    ).toMatchObject({ status: 'included' });
+    expect(
+      listSystemBackups(env.tempDir).find((entry) => entry.backupId === result.backupId)
+        ?.projectManifest,
+    ).toEqual(result.projectManifest);
+    resetDbState();
+    unlinkSync(file());
+    unlinkSync(live);
+    const before = await restore({ snapshot: snap, dryRun: true });
+    expect(before.projectManifest?.state).toBe('would-restore');
+    expect(existsSync(file())).toBe(false);
+    const after = await restore({ snapshot: snap });
+    expect(after.projectManifest?.state).toBe('restored');
+    expect(after.partial).toBeUndefined();
+    expect(readFileSync(file(), 'utf8')).toBe(body);
+    expect(taskIds(live)).toEqual(['T001']);
+  });
+
+  it('a required session-end snapshot refreshes an earlier restored declaration', async () => {
+    declare();
+    const { backupId } = await createBackup(env.tempDir);
+    await restore({ backupId });
+    const latest = declare('T001', 'T001', 'Changed since restore');
+    await vacuumIntoBackup({ cwd: env.tempDir, mode: 'required', alwaysSnapshot: true });
+    const name = readdirSync(backups).find((entry) => /^tasks-.*\.db$/.test(entry));
+    expect(name).toBeDefined();
+    unlinkSync(file());
+    const result = await restore({ snapshot: join(backups, name ?? '') });
+    expect(result.projectManifest?.state).toBe('restored');
+    expect(readFileSync(file(), 'utf8')).toBe(latest);
+  });
+
+  it('the MCP backup-id path keeps newer local metadata', async () => {
+    declare();
+    const { backupId } = await createBackup(env.tempDir);
+    const newer = declare('T001', 'T001', 'Renamed');
+    const result = await restoreBackupById(env.tempDir, { backupId, cwd: env.tempDir });
+    expect(result.store?.projectManifest?.state).toBe('retained');
+    expect(readFileSync(file(), 'utf8')).toBe(newer);
+  });
+
+  it('refuses a changed declaration for the same project before replacing the store', async () => {
+    declare();
+    const { backupId } = await createBackup(env.tempDir);
+    await seedTasks(env.accessor, [{ id: 'T002', title: 'new work', type: 'task' }]);
+    const newer = declare('T002');
+    await expect(restore({ backupId })).rejects.toThrow(/resume anchors differ/);
+    expect(taskIds(live)).toEqual(['T001', 'T002']);
+    expect(readFileSync(file(), 'utf8')).toBe(newer);
+  });
+
+  it('fails before a swap if the embedded bytes do not match their digest', async () => {
+    declare();
+    const { backupId } = await createBackup(env.tempDir);
+    const copy = new DatabaseSync(join(backups, 'cleo.db.' + backupId));
+    try {
+      copy.exec(
+        "UPDATE _store_generation SET project_json=json_set(project_json,'$.sha256','wrong')",
+      );
+    } finally {
+      copy.close();
+    }
+    await seedTasks(env.accessor, [{ id: 'T002', title: 'new work', type: 'task' }]);
+    await expect(restore({ backupId })).rejects.toThrow(/damaged project.json/);
+    expect(taskIds(live)).toEqual(['T001', 'T002']);
+  });
+
+  it('keeps a racing declaration and reports partial recovery', async () => {
+    declare();
+    const { backupId } = await createBackup(env.tempDir);
+    unlinkSync(file());
+    const result = await restoreStoreSnapshot({
+      projectRoot: env.tempDir,
+      cwd: env.tempDir,
+      backupId,
+      beforeSwap: () => declare('T001', 'T001', 'Writer'),
+    });
+    expect(result.partial).toBe(true);
+    expect(result.projectManifest?.state).toBe('unverified');
+    expect(readFileSync(file(), 'utf8')).toContain('Writer');
+    expect(staged()).toEqual([]);
+  });
+
+  it('does not claim a complete board with an unresolved pinned document', async () => {
+    const body = JSON.parse(declare());
+    body.resumeAnchors.continuation = {
+      kind: 'document',
+      slug: 'missing-board',
+      sha256: 'a'.repeat(64),
+    };
+    writeFileSync(file(), JSON.stringify(body));
+    const { backupId } = await createBackup(env.tempDir);
+    const result = await restore({ backupId });
+    expect(result.partial).toBe(true);
+    expect(result.projectManifest?.state).toBe('unverified');
+    expect(result.warnings?.join(' ')).toContain('missing-board');
+  });
+
+  it.each([
+    ['T999', 'T001'],
+    ['T001', 'T999'],
+  ])('refuses an unresolved root or continuation %s / %s before replacing anything', async (root, next) => {
+    const original = declare(root, next);
+    const { backupId } = await createBackup(env.tempDir);
+    await seedTasks(env.accessor, [{ id: 'T002', title: 'new work', type: 'task' }]);
+    await expect(restore({ backupId })).rejects.toThrow(/T999/);
+    expect(readFileSync(file(), 'utf8')).toBe(original);
+    expect(taskIds(live)).toEqual(['T001', 'T002']);
+  });
+
+  it('refuses a different project identity before replacing the store', async () => {
+    declare();
+    const { backupId } = await createBackup(env.tempDir);
+    const other = JSON.stringify({ schemaVersion: 1, id: 'eeeeeeeeeeee', name: 'Other' });
+    writeFileSync(file(), other);
+    await expect(restore({ backupId })).rejects.toThrow(/project identity/);
+    expect(readFileSync(file(), 'utf8')).toBe(other);
+  });
+
+  it('distinguishes old store-only snapshots from verified board recovery', async () => {
+    const result = await restore({ snapshot: snapshot('legacy.db') });
+    expect(result.restored).toBe(true);
+    expect(result.projectManifest?.state).toBe('unverified');
+    expect(result.warnings?.join(' ')).toContain('project.json');
+  });
 });
 
 describe('restoreStoreSnapshot (T13240)', () => {

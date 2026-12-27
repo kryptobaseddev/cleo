@@ -62,6 +62,11 @@ export interface StoreRestoreResult {
   readonly target: string;
   readonly source: StoreRestoreSource;
   readonly verification: StoreRestoreVerification;
+  /** Board declaration recovery is independent of SQLite integrity. Never grants a lead lease. */
+  readonly projectManifest?: {
+    readonly state: 'would-restore' | 'restored' | 'retained' | 'undeclared' | 'unverified';
+    readonly sha256?: string;
+  };
   /** The replaced store, kept (`null` on a dry run, or when there was no live store). */
   readonly kept: StoreRestoreKept | null;
   /** Live-file sidecars removed so the restored file is not read with the old journal. */
@@ -74,8 +79,8 @@ export interface StoreRestoreResult {
    */
   readonly docsBytes?: StoreRestoreDocsBytes;
   /**
-   * `true` when the store was placed but part of the backup was not (a docs
-   * byte that was missing or failed verification): the restore is not a
+   * `true` when the store was placed but a captured declaration or docs
+   * byte could not be recovered or verified. The restore is not a
    * clean success and the CLI exits non-zero (T13709).
    */
   readonly partial?: boolean;

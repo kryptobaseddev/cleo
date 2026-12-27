@@ -55,6 +55,7 @@ import type {
 } from '@cleocode/contracts/db-recovery.js';
 import { getCleoHome } from '@cleocode/paths';
 import { inspectStoreRestoreIntent, repairFileHash } from './restore-marker.js';
+import type { captureSnapshotProject } from './snapshot-project.js';
 import { loadSqliteVecExtension, openNativeDatabase } from './sqlite-native.js';
 
 /**
@@ -956,6 +957,28 @@ export function advanceStoreGeneration(
   return writeStoreGeneration(db, target, randomUUID(), `'${parents}'`, 'main');
 }
 
+/** Write only to the private image. Its local generation row travels even with a single copied file. */
+function stampSnapshotProject(
+  db: Pick<DatabaseSync, 'prepare'>,
+  project: ReturnType<typeof captureSnapshotProject>,
+) {
+  if (
+    !db
+      .prepare(
+        "SELECT 1 FROM pragma_table_info('_store_generation','cleo_snapshot_generation') WHERE name='project_json'",
+      )
+      .get()
+  ) {
+    db.prepare(
+      'ALTER TABLE cleo_snapshot_generation._store_generation ADD COLUMN project_json TEXT',
+    ).run();
+  }
+  // gate-28: staged-snapshot stampSnapshotProject
+  db.prepare('UPDATE cleo_snapshot_generation._store_generation SET project_json=? WHERE id=1').run(
+    JSON.stringify(project),
+  );
+}
+
 /**
  * Stamp a completed private VACUUM image, then acknowledge that checkpoint in live.
  * Its ancestry comes from the same consistent view as its rows; publication follows acknowledgement.
@@ -966,6 +989,7 @@ export function stampStoreSnapshot(
   snapshot: string,
   target: string,
   nonBlocking = false,
+  project?: ReturnType<typeof captureSnapshotProject>,
 ): void {
   const current = randomUUID();
   const timeout = nonBlocking ? db.prepare?.('PRAGMA busy_timeout').get()?.timeout : undefined;
@@ -975,6 +999,10 @@ export function stampStoreSnapshot(
     db.exec(`ATTACH DATABASE '${snapshot.replaceAll("'", "''")}' AS cleo_snapshot_generation`);
     try {
       writeStoreGeneration(db, target, current, "'[]'", 'cleo_snapshot_generation');
+      if (project && db.prepare) stampSnapshotProject({ prepare: db.prepare.bind(db) }, project);
+      else if (project?.status === 'included')
+        // @sync-invariant none:local-only a private snapshot cannot carry the project declaration
+        throw new Error('Cannot embed project.json without a prepared statement');
       writeStoreGeneration(
         db,
         target,
