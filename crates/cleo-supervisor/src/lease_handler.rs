@@ -489,7 +489,10 @@ impl LeaseArbiter {
                 Some(row) => {
                     // A different holder owns the row. Reclaim IFF stale (TTL
                     // expired AND pid dead). SQLite serializes this inside BEGIN
-                    // IMMEDIATE so two reclaimers cannot both win.
+                    // IMMEDIATE so two reclaimers cannot both win. Node also
+                    // replaces a holder it proves gone from the origin in
+                    // `holder_id` (T15932); this narrower rule never takes a
+                    // lease Node would keep.
                     let stale = now.saturating_sub(row.heartbeat_at) > row.ttl_ms
                         && !is_pid_alive(row.holder_pid);
                     if stale {
