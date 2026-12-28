@@ -27,11 +27,13 @@
 import { readFileSync } from 'node:fs';
 import { dirname } from 'node:path';
 import type { DatabaseSync } from 'node:sqlite';
+import { isDeepStrictEqual } from 'node:util';
 import type {
   MemoryAnswerTallies,
   MemoryAnswerTally,
   MemoryComparison,
   MemoryFindComparison,
+  MemoryIndexUse,
   MemoryQuestions,
   MemoryRowKind,
 } from '@cleocode/contracts/memory/akb-compare.js';
@@ -289,26 +291,35 @@ function savedIndex(file: string): AkbSearchIndex {
 }
 
 /**
- * Search with an index, and tell whether AKB used it, which it does not say. It
- * reads `spaceFirst` once for the index, and again only when it goes on to search
- * the whole store. The engine is pinned by its hash, and a test shows both cases.
+ * Search with an index, and infer whether AKB used it, which it does not say. It
+ * reads the content only when it looks into the index. It reads `spaceFirst` once
+ * then, and again only when it goes on to search the whole store. The engine is
+ * pinned by its hash, and tests show all three cases.
  */
 async function searchIndexed(
   reader: AkbReader,
   actor: AkbActor,
   query: string,
   index: AkbSearchIndex,
-): Promise<{ hits: AkbSearchHit[]; used: boolean }> {
+): Promise<{ hits: AkbSearchHit[]; use: 'hits' | 'refusals' | 'bypassed' }> {
+  let consulted = false;
   let reads = 0;
   const hits = await reader.search(actor, query, {
-    index,
+    index: {
+      digest: index.digest,
+      get content() {
+        consulted = true;
+        return index.content;
+      },
+    },
     limit: ASKED,
     get spaceFirst() {
       reads++;
       return false;
     },
   });
-  return { hits, used: reads === 1 };
+  if (!consulted) return { hits, use: 'bypassed' };
+  return { hits, use: reads === 1 ? 'hits' : 'refusals' };
 }
 
 /** What a comparison needs. */
@@ -457,9 +468,23 @@ export async function compareMemoryAkb({
           .filter((name) => types.has(name.split(':', 1)[0] ?? ''))
           .slice(0, FIRST);
       const saved = savedIndex(file);
-      const index = { hits: 0, refusals: 0, differing: [] as string[] };
+      const index = {
+        hits: 0,
+        refusals: 0,
+        bypassed: 0,
+        differing: [] as number[],
+        rescored: [] as number[],
+      } satisfies MemoryIndexUse;
+      const space = memorySpace(scope);
+      /** Whether the plan opens what was found to an ordinary reader, in this space. */
+      const mayFind = (hit: AkbSearchHit): boolean => {
+        const planned = hit.space === space ? byKey.get(hit.key) : undefined;
+        return planned !== undefined && planned.audience !== 'restricted';
+      };
+      const labelOf = (hit: AkbSearchHit): string =>
+        hit.space === space ? (held.names.get(hit.key) ?? hit.key) : `${hit.space}/${hit.key}`;
       const find: MemoryFindComparison[] = [];
-      for (const query of new Set(questions.find)) {
+      for (const [nth, query] of questions.find.entries()) {
         const sqlite = await timed(timing.find, 'sqlite', async () => {
           const nameOf = ({ type, id }: { type: string; id: string }) => `${type}:${id}`;
           if (scope.scope === 'project') return searchBrainSnapshot(db, query, FIRST).map(nameOf);
@@ -471,17 +496,18 @@ export async function compareMemoryAkb({
         const indexed = await timed(timing.find, 'indexed', () =>
           searchIndexed(reader, ordinary, query, saved),
         );
-        index[indexed.used ? 'hits' : 'refusals']++;
-        // Of the raw answers: a node, a document or the eleventh hit discloses as much.
-        const forbidden = [...without, ...indexed.hits].filter(({ key }) => {
-          const name = held.names.get(key);
-          return !byKey.has(key) || (name !== undefined && kindOf(name) === 'private');
-        });
+        index[indexed.use]++;
+        // The raw answers: a node, a tie or the eleventh hit counts as much as the first.
+        const forbidden = [...without, ...indexed.hits].filter((hit) => !mayFind(hit));
+        const [plain, byIndex] = [without, indexed.hits].map((hits) => ({
+          order: hits.map((hit) => [hit.space, hit.key]),
+          scores: hits.map(({ score }) => score),
+        }));
+        if (!isDeepStrictEqual(plain?.order, byIndex?.order)) index.differing.push(nth);
+        else if (!isDeepStrictEqual(plain?.scores, byIndex?.scores)) index.rescored.push(nth);
         const akb = namesOf(without);
-        if (namesOf(indexed.hits).join() !== akb.join()) index.differing.push(query);
         const staysInSqlite = sqlite.filter((name) => kindOf(name) === 'private');
         find.push({
-          query,
           overlap: sqlite.flatMap((name, at) =>
             akb.includes(name) ? [{ name, sqlite: at + 1, akb: akb.indexOf(name) + 1 }] : [],
           ),
@@ -491,7 +517,7 @@ export async function compareMemoryAkb({
               return { name, closed: memories.get(name)?.entry?.audience === 'restricted' };
             }),
           extras: akb.filter((name) => !sqlite.includes(name)),
-          disclosed: [...new Set(forbidden.map(({ key }) => held.names.get(key) ?? key))],
+          disclosed: [...new Set(forbidden.map(labelOf))],
           staysInSqlite,
         });
       }
