@@ -240,8 +240,7 @@ export async function worktreeReaperInUseProbe(
       const workers = await listWorkerRecords(
         projectRoot,
         true,
-        (row) =>
-          row.taskId === taskId || (row.metadataJson ?? '').includes(basename(worktreePath)),
+        (row) => row.taskId === taskId || (row.metadataJson ?? '').includes(basename(worktreePath)),
       );
       if (
         workers.some(
