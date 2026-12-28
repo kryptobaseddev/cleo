@@ -34,7 +34,8 @@ A real cut requires the invoking checkout to be at `origin/main`. Stable cuts
 also require `cleo docs rot --strict` to be clean and a passing real-store smoke
 receipt for the exact selected commit; prereleases report those two findings as
 warnings. A lower release still running blocks the cut unless explicitly allowed
-with `--allow-in-flight`.
+with `--allow-in-flight`; for a stable cut only a running stable release counts,
+so an automatic canary does not block it (T16071).
 
 The required checks come from `CLEO_PR_REQUIRED_WORKFLOWS` when set, else
 `release.prRequiredWorkflows` in `.cleo/project-context.json`, else the built-in

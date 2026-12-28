@@ -42,7 +42,9 @@ describe('unproven', () => {
   it('names jobs that ci.yml has', () => {
     const { jobs } = workflow('ci.yml');
     const names = Object.entries(jobs).map(([id, job]) => job.name ?? id);
-    expect(names).toEqual(expect.arrayContaining(['CI', 'Contracts Dep Lint', 'Continuity Gate']));
+    expect(names).toEqual(expect.arrayContaining(['Contracts Dep Lint', 'Continuity Gate']));
+    // Named `CI` except on a draft PR.
+    expect(jobs.ci.name).toMatch(/\|\| 'CI' \}\}$/);
     expect(names.some((name) => name.startsWith('Unit Tests ('))).toBe(true);
   });
 });
