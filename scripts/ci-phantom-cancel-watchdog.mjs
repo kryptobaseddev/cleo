@@ -39,6 +39,13 @@
  * guard exists to prevent: it re-enters the ref's concurrency group and can
  * cancel the ref's current-head run.
  *
+ * Last check before a re-run (T16083): the scan lists completed runs only, so
+ * it cannot see a queued or running sibling. A PR marked ready gets a full run
+ * on the SAME commit as its draft run; re-running the draft run cancelled that
+ * full run (observed 2026-12-28 on #3681). All runs of the commit are read
+ * again, and the run is left alone when a sibling on its ref is still active or
+ * newer.
+ *
  * Why the extra checks: all runs of a workflow share the concurrency group
  * `<workflow>-<ref>`. Re-running a stale head re-enters that group and GitHub
  * CANCELS the ref's current-head run to make room (observed 2026-11-11 on
@@ -55,6 +62,7 @@
  *
  * @task T12103
  * @task T14488
+ * @task T16083
  */
 
 import { execFileSync } from 'node:child_process';
@@ -71,6 +79,7 @@ import { fileURLToPath } from 'node:url';
  * @property {number} workflowDatabaseId
  * @property {string} headBranch
  * @property {string} headSha
+ * @property {string} status `completed`, or how the run is still active
  * @property {string} conclusion
  * @property {string} createdAt
  * @property {number} number
@@ -268,6 +277,28 @@ export function isSupersededByNewerHead(run, allRuns) {
 }
 
 /**
+ * Whether another run of the same workflow on `run`'s commit and ref is not
+ * finished. Re-running `run` would cancel it. A sibling whose PR the API does
+ * not name counts when it is on the same branch.
+ *
+ * @param {GhRun} run
+ * @param {GhRun[]} allRuns every run of the commit, whatever its status
+ * @returns {boolean}
+ */
+export function hasActiveSibling(run, allRuns) {
+  const identity = headIdentityOf(run);
+  return allRuns.some(
+    (other) =>
+      other.databaseId !== run.databaseId &&
+      other.workflowDatabaseId === run.workflowDatabaseId &&
+      other.headSha === run.headSha &&
+      other.status !== 'completed' &&
+      (headIdentityOf(other) === identity ||
+        (headIdentityOf(other) === null && other.headBranch === run.headBranch)),
+  );
+}
+
+/**
  * Classify `run.headSha` against the resolved current head of its ref.
  *
  * `unknown` (no resolved head) is a SKIP, never a re-run: an unverifiable head
@@ -309,6 +340,7 @@ export function isWithinAgeWindow(run, now) {
  * @property {number} workflow_id
  * @property {string} head_branch
  * @property {string} head_sha
+ * @property {string} status
  * @property {string | null} conclusion
  * @property {string} created_at
  * @property {number} run_number
@@ -331,6 +363,7 @@ function mapApiRun(apiRun) {
     workflowDatabaseId: apiRun.workflow_id,
     headBranch: apiRun.head_branch,
     headSha: apiRun.head_sha,
+    status: apiRun.status,
     conclusion: apiRun.conclusion,
     createdAt: apiRun.created_at,
     number: apiRun.run_number,
@@ -361,6 +394,24 @@ function listRecentRuns(exec, limit, slug) {
   const out = exec(['api', `repos/${slug}/actions/runs?status=completed&per_page=${perPage}`]);
   const parsed = JSON.parse(out);
   return (parsed.workflow_runs ?? []).map(mapApiRun);
+}
+
+/**
+ * List the runs of `run`'s workflow on its commit, active ones included.
+ *
+ * @param {ExecFn} exec
+ * @param {GhRun} run
+ * @param {string} slug `owner/repo`
+ * @returns {GhRun[] | null} `null` when they cannot be read
+ */
+function listRunsOfCommit(exec, run, slug) {
+  const path = `repos/${slug}/actions/workflows/${run.workflowDatabaseId}/runs`;
+  try {
+    const out = exec(['api', `${path}?head_sha=${run.headSha}&per_page=100`]);
+    return JSON.parse(out).workflow_runs.map(mapApiRun);
+  } catch {
+    return null;
+  }
 }
 
 /**
@@ -499,7 +550,8 @@ export function createHeadResolver({ exec, repo }) {
  * A run is eligible only when it is a phantom cancel, is not superseded (by a
  * newer attempt of its sha or a newer run of its ref at another sha), its
  * headSha is CONFIRMED to still be the ref's head (an unresolvable head is
- * skipped), and it is inside the age window.
+ * skipped), it is inside the age window, and no active or newer run of its
+ * commit exists on its ref (runs that cannot be read count as unknown).
  *
  * @param {object} opts
  * @param {ExecFn} opts.exec
@@ -513,6 +565,7 @@ export function createHeadResolver({ exec, repo }) {
  *   phantomRuns: Array<{ id: number, workflow: string, branch: string, url: string, phantomJobs: string[] }>,
  *   rerun: number[],
  *   skippedSuperseded: number[],
+ *   skippedActive: number[],
  *   skippedHeadUnknown: number[],
  *   skippedTooOld: number[],
  *   skippedNotPhantom: number[],
@@ -529,6 +582,7 @@ export async function runWatchdog({ exec, dryRun, limit, now = new Date(), repo 
     phantomRuns: [],
     rerun: [],
     skippedSuperseded: [],
+    skippedActive: [],
     skippedHeadUnknown: [],
     skippedTooOld: [],
     skippedNotPhantom: [],
@@ -564,6 +618,19 @@ export async function runWatchdog({ exec, dryRun, limit, now = new Date(), repo 
     }
     if (!isWithinAgeWindow(run, now)) {
       summary.skippedTooOld.push(run.databaseId);
+      continue;
+    }
+    const siblings = listRunsOfCommit(exec, run, slug);
+    if (siblings === null) {
+      summary.skippedHeadUnknown.push(run.databaseId);
+      continue;
+    }
+    if (hasActiveSibling(run, siblings)) {
+      summary.skippedActive.push(run.databaseId);
+      continue;
+    }
+    if (!isLatestForTuple(run, siblings)) {
+      summary.skippedSuperseded.push(run.databaseId);
       continue;
     }
     summary.phantomRuns.push({
@@ -659,6 +726,9 @@ async function main() {
     }
     if (summary.skippedSuperseded.length > 0) {
       console.log(`  skipped (superseded): ${summary.skippedSuperseded.join(', ')}`);
+    }
+    if (summary.skippedActive.length > 0) {
+      console.log(`  skipped (another run is active): ${summary.skippedActive.join(', ')}`);
     }
     if (summary.skippedHeadUnknown.length > 0) {
       console.log(`  skipped (head unknown): ${summary.skippedHeadUnknown.join(', ')}`);

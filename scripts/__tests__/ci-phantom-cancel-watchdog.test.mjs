@@ -6,17 +6,19 @@
  * branch name and a head sha), the head resolution through the REAL resolver
  * with an injected `gh` fetch, the "unknown head means skip" rule, the 7-day
  * age guard, dry-run mutation safety, and a replay of the 2026-11-11 #2788
- * phantom re-run. All `gh` interaction is dependency-injected via a fake exec
- * function — no network, no CLI, and never a real rerun.
+ * phantom re-run, and the active or newer sibling check (T16083). All `gh`
+ * interaction is dependency-injected via a fake exec function — no network, no CLI, and never a real rerun.
  *
  * @task T12103
  * @task T14488
+ * @task T16083
  */
 
 import { describe, expect, it } from 'vitest';
 import {
   classifyHead,
   createHeadResolver,
+  hasActiveSibling,
   headIdentityOf,
   headTargetForRun,
   isLatestForTuple,
@@ -42,6 +44,7 @@ function makeRun(overrides = {}) {
     workflowDatabaseId: 10,
     headBranch: 'feat/x',
     headSha: 'abc123',
+    status: 'completed',
     conclusion: 'cancelled',
     createdAt: '2026-08-20T10:00:00Z',
     number: 5,
@@ -76,6 +79,7 @@ function toApiRun(run) {
     workflow_id: run.workflowDatabaseId,
     head_branch: run.headBranch,
     head_sha: run.headSha,
+    status: run.status,
     conclusion: run.conclusion,
     created_at: run.createdAt,
     run_number: run.number,
@@ -100,13 +104,21 @@ function apiPaths(calls) {
  * Build a fake `gh` exec.
  *
  * - the Actions-API run list serves `runs` (completed runs)
+ * - a workflow's run list for one commit serves `commitRuns` (any status)
  * - `gh run view` serves `jobsByRunId`, `gh run rerun` records the call
  * - ref-head lookups read `heads`, keyed `pulls/<number>` or
  *   `commits/<branch>`; a missing key THROWS, modelling an API error, a
  *   deleted branch or a permission problem
  * - `failures` forces a lookup to throw even when `heads` has the key
  */
-function makeFakeExec({ runs = [], jobsByRunId = {}, heads = {}, failures = [], repo = REPO }) {
+function makeFakeExec({
+  runs = [],
+  commitRuns = runs,
+  jobsByRunId = {},
+  heads = {},
+  failures = [],
+  repo = REPO,
+}) {
   const calls = [];
   const exec = (argv) => {
     calls.push(argv);
@@ -117,6 +129,13 @@ function makeFakeExec({ runs = [], jobsByRunId = {}, heads = {}, failures = [], 
       }
       if (path.startsWith(`repos/${repo}/actions/runs?`)) {
         return JSON.stringify({ workflow_runs: runs.map(toApiRun) });
+      }
+      const ofCommit = /\/actions\/workflows\/(\d+)\/runs\?head_sha=(\w+)&per_page=100$/.exec(path);
+      if (ofCommit) {
+        const found = commitRuns.filter(
+          (r) => r.workflowDatabaseId === Number(ofCommit[1]) && r.headSha === ofCommit[2],
+        );
+        return JSON.stringify({ workflow_runs: found.map(toApiRun) });
       }
       const pull = /^repos\/([^/]+\/[^/]+)\/pulls\/(\d+)$/.exec(path);
       if (pull) {
@@ -597,6 +616,7 @@ describe('runWatchdog — moved ref head (T14488)', () => {
     expect(apiPaths(calls)).toEqual([
       `repos/${REPO}/actions/runs?status=completed&per_page=30`,
       `repos/${REPO}/commits/${branch}`,
+      `repos/${REPO}/actions/workflows/10/runs?head_sha=${currentSha}&per_page=100`,
     ]);
   });
 
@@ -866,5 +886,79 @@ describe('runWatchdog — 2026-11-11 #2788 replay (T14488)', () => {
     expect(apiPaths(calls).filter((p) => p.includes('/pulls/'))).toEqual([
       `repos/${REPO}/pulls/2788`,
     ]);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Replay: 2026-12-28, #3681 went from draft to ready on one commit (T16083).
+//
+// The watchdog re-ran the cancelled draft run 52215623187 while the full run
+// 52215664736 of the same commit was active, and GitHub cancelled the full run.
+// ---------------------------------------------------------------------------
+
+describe('runWatchdog — active or newer run of the same commit (T16083)', () => {
+  const sha = 'ef32d18a0d39f811146540b10932eca34082fda4';
+  const pr3681 = {
+    workflowDatabaseId: 213594554,
+    headBranch: 'task/T15957-studio-docs',
+    headSha: sha,
+    event: 'pull_request',
+    pullRequests: [3681],
+  };
+  const draft = makeRun({ ...pr3681, databaseId: 52215623187, number: 11722 });
+  const full = (status, conclusion = null) =>
+    makeRun({ ...pr3681, databaseId: 52215664736, number: 11723, status, conclusion });
+
+  const watch = async (commitRuns, failures = []) => {
+    // The completed list shows only the draft run, as it did that night.
+    const { exec, calls } = makeFakeExec({
+      runs: [draft],
+      commitRuns,
+      jobsByRunId: phantomJobsFor(draft.databaseId),
+      heads: { 'pulls/3681': sha },
+      failures,
+    });
+    const summary = await runWatchdog({ exec, dryRun: false, limit: 30, now: NOW, repo: REPO });
+    expect(rerunIds(calls)).toEqual(summary.rerun);
+    return summary;
+  };
+
+  it.each(['queued', 'in_progress', 'waiting', 'pending'])(
+    'does nothing while the full run is %s',
+    async (status) => {
+      const summary = await watch([full(status), draft]);
+      expect(summary.skippedActive).toEqual([draft.databaseId]);
+      expect(summary.rerun).toEqual([]);
+    },
+  );
+
+  it('does nothing while an older run of the commit was started again', async () => {
+    const older = makeRun({ ...pr3681, databaseId: 1, number: 11700, status: 'in_progress' });
+    expect((await watch([draft, older])).skippedActive).toEqual([draft.databaseId]);
+  });
+
+  it('never re-runs the draft run once the full run finished', async () => {
+    for (const conclusion of ['success', 'failure', 'cancelled']) {
+      const summary = await watch([full('completed', conclusion), draft]);
+      expect(summary.skippedSuperseded).toEqual([draft.databaseId]);
+      expect(summary.rerun).toEqual([]);
+    }
+  });
+
+  it('does nothing when the runs of the commit cannot be read', async () => {
+    const summary = await watch([draft], ['/actions/workflows/']);
+    expect(summary.skippedHeadUnknown).toEqual([draft.databaseId]);
+    expect(summary.rerun).toEqual([]);
+  });
+
+  it('still re-runs the only run of the commit', async () => {
+    expect((await watch([draft])).rerun).toEqual([draft.databaseId]);
+  });
+
+  it('ignores active runs of another PR or workflow, not one without a PR number', () => {
+    const active = full('in_progress');
+    expect(hasActiveSibling(draft, [draft, { ...active, pullRequests: [9] }])).toBe(false);
+    expect(hasActiveSibling(draft, [draft, { ...active, workflowDatabaseId: 1 }])).toBe(false);
+    expect(hasActiveSibling(draft, [draft, { ...active, pullRequests: [] }])).toBe(true);
   });
 });
