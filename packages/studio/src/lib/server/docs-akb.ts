@@ -172,7 +172,8 @@ export async function readAkb(
   return {
     project,
     source: 'akb',
-    id: key,
+    // A superseded key resolves to its successor. Expand must pair that key with its citation.
+    id: entry.key,
     title: entry.title,
     citation: entry.citation,
     citations: entry.citations,
