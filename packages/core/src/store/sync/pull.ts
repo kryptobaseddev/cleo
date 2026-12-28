@@ -678,12 +678,14 @@ export async function pullStream(
   if (o.serverRetirements !== undefined) confirmRetirements(db, o.stream, o.serverRetirements);
   const apply = await recordingFailure(db, o.stream, now, async () => {
     const secrets = o.openSecrets ? await o.openSecrets() : undefined;
+    const { numberReport } = await import('./number-collisions.js');
     return applyStagedTxns(db, {
       scope: o.scope,
       stream: o.stream,
       replica: o.replica,
       now,
       seal: o.seal,
+      numberReport,
       ...(o.apply ?? {}),
       ...(secrets ? { secrets } : {}),
     });

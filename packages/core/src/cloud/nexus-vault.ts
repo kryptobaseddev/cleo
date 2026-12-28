@@ -3466,6 +3466,7 @@ async function syncOneStream(
     conflicts: apply?.conflict ?? 0,
     after: legs.pullSkipped ? null : pull.after,
     head: legs.pullSkipped ? null : pull.head,
+    ...(apply?.numbers ? { numbers: apply.numbers } : {}),
   });
   if (scope === 'project' && mode === 'sync') {
     const replica = pull.rebind?.replicaId ?? session.t.replicaId;
