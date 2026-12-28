@@ -48,6 +48,7 @@ import { CREDENTIAL_COLUMNS, credentialRemedy, sha256File } from './portable-bun
 import { ROW_IDENTITY, syncedRowsWhere, UID_COLUMN } from './row-identity-registry.js';
 import { applyPerfPragmas } from './sqlite-pragmas.js';
 import { readBareAccounts, settleRestoredBareAccounts } from './sync/flags.js';
+import { digestCell, rowDigestText } from './sync/row-digest.js';
 import {
   hasTriggerSuspendTable,
   TRIGGER_SUSPEND_TABLE,
@@ -245,15 +246,6 @@ export function isVaultManifestTable(scope: TableScope, name: string): boolean {
   return isPortableTableClass(c.class) && c.class !== 'portable-secret';
 }
 
-function canonicalValue(v: unknown, relocate: ((s: string) => string) | null): unknown {
-  if (v === null || v === undefined) return null;
-  if (typeof v === 'bigint') return { i: v.toString() };
-  if (typeof v === 'number') return Number.isInteger(v) ? { i: String(v) } : { f: v };
-  if (typeof v === 'string') return relocate ? relocate(v) : v;
-  if (v instanceof Uint8Array) return { b: Buffer.from(v).toString('hex') };
-  return String(v);
-}
-
 function quoteIdent(name: string): string {
   return `"${name.replace(/"/g, '""')}"`;
 }
@@ -353,12 +345,12 @@ export function buildVaultManifest(
         for (const row of select.iterate()) {
           const cells = Object.entries(row as Record<string, unknown>);
           const values = cells.map(([col, v]) =>
-            cleared.has(col) ? null : canonicalValue(v, relocatorOf(col)),
+            cleared.has(col) ? null : digestCell(v, relocatorOf(col)),
           );
-          digests.push(crypto.createHash('sha256').update(JSON.stringify(values)).digest());
+          digests.push(crypto.createHash('sha256').update(rowDigestText(values)).digest());
           if (readSide.size > 0) {
             const kept = values.map((v, i) => (readSide.has(cells[i]![0]) ? null : v));
-            authoredDigests.push(crypto.createHash('sha256').update(JSON.stringify(kept)).digest());
+            authoredDigests.push(crypto.createHash('sha256').update(rowDigestText(kept)).digest());
           }
         }
         const tableMac = (ds: Buffer[]) => {
