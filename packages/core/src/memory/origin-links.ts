@@ -13,18 +13,22 @@
  * |-----------------------|-------------------------------------------|
  * | calling session       | `<entry> --produced_by--> session:<id>`   |
  * | session's current task| `<entry> --produced_by--> task:<id>`      |
- * | task named by caller  | `<entry> --applies_to--> task:<id>`       |
+ * | task id in the entry  | `<entry> --applies_to--> task:<id>`       |
  * | document named        | `<entry> --derived_from--> llmtxt:<sha>`  |
  *
  * @module memory/origin-links
  * @task T16078
  */
 
+import { AsyncLocalStorage } from 'node:async_hooks';
 import type { Session } from '@cleocode/contracts';
 import { ExitCode } from '@cleocode/contracts/exit-codes.js';
 import { isTaskId } from '@cleocode/contracts/task-id.js';
 import { CleoError } from '../errors.js';
-import { getCurrentConnectionSessionId } from '../sessions/connection-session-handle.js';
+import {
+  getCurrentConnectionSessionId,
+  isServingConnection,
+} from '../sessions/connection-session-handle.js';
 import { taskExistsInTasksDbFresh } from '../store/cross-db-cleanup.js';
 import { linkMemoryToTask } from './brain-links.js';
 import { type BrainEdgeType, upsertGraphNode, writeGraphBatch } from './graph-auto-populate.js';
@@ -40,17 +44,36 @@ export interface MemoryOriginReport {
   notLinked: Array<{ kind: MemoryOriginKind; id?: string; reason: string }>;
 }
 
-/** Tasks and document the caller named, checked before the entry is written. */
-export interface NamedMemoryOrigins {
-  /** Task ids. */
-  tasks: string[];
-  /** The document's name as shown to readers, and its content hash. */
-  document?: { id: string; sha256: string };
+/** A document an entry came from. */
+export interface MemoryOriginDocument {
+  /** Its slug, or the reference the caller gave. */
+  id: string;
+  /** Its content hash. */
+  sha256: string;
+}
+
+const callerSessionHidden = new AsyncLocalStorage<true>();
+
+/**
+ * Run memory writes that record older work, such as an import, without
+ * crediting them to the session that happens to run them.
+ *
+ * @param write - The writes to run.
+ * @returns Whatever `write` returns.
+ * @example
+ * ```ts
+ * await withoutCallerSession(() => importMemoryFiles(options));
+ * ```
+ */
+export function withoutCallerSession<T>(write: () => T): T {
+  return callerSessionHidden.run(true, write);
 }
 
 /**
  * The caller's own active session, or `undefined` when none is resolved.
- * The background daemon has one only through a caller's connection.
+ *
+ * In a server or the background daemon the environment and terminal are the
+ * host's, so only a session named by the caller's connection counts.
  *
  * @param projectRoot - Project whose sessions are read.
  * @returns The active session bound to this caller.
@@ -61,11 +84,12 @@ export interface NamedMemoryOrigins {
  * ```
  */
 export async function activeCallerSession(projectRoot: string): Promise<Session | undefined> {
-  const daemon = process.env['CLEO_SENTIENT_DAEMON'] === '1';
-  if (daemon && getCurrentConnectionSessionId() === null) return undefined;
+  if (callerSessionHidden.getStore()) return undefined;
+  const hosted = isServingConnection() || process.env['CLEO_SENTIENT_DAEMON'] === '1';
+  if (hosted && getCurrentConnectionSessionId() === null) return undefined;
   const { resolveBoundSession } = await import('../store/session-store.js');
   const bound = await resolveBoundSession(projectRoot);
-  return bound?.session.status === 'active' && (!daemon || bound.via === 'connection')
+  return bound?.session.status === 'active' && (!hosted || bound.via === 'connection')
     ? bound.session
     : undefined;
 }
@@ -80,36 +104,53 @@ function unknownOrigin(kind: 'task' | 'document', id: string): CleoError {
 }
 
 /**
- * Check the tasks and document a caller named, before anything is written.
+ * Refuse a task a caller named as an origin when it is malformed or unknown.
  *
- * @param projectRoot - Project holding the tasks and documents.
- * @param names - Values that may be task ids (others are ignored), and a document slug, id or SHA-256.
- * @returns The named origins that exist.
- * @throws CleoError `E_NOT_FOUND` for an unknown task or document.
+ * @param projectRoot - Project holding the task.
+ * @param id - The named task id.
+ * @throws CleoError `E_VALIDATION` for a malformed id, `E_NOT_FOUND` for an unknown task.
  * @example
  * ```ts
- * const named = await resolveNamedOrigins(root, ['T123'], 'design-note');
+ * await requireOriginTask(root, 'T123');
  * ```
  */
-export async function resolveNamedOrigins(
-  projectRoot: string,
-  names: readonly string[] = [],
-  document?: string,
-): Promise<NamedMemoryOrigins> {
-  const tasks = [...new Set(names.filter(isTaskId))];
-  for (const id of tasks) {
-    // An unreadable store is not proof of absence, as in linkMemoryToTask.
-    if (!(await taskExistsInTasksDbFresh(id, null, projectRoot).catch(() => true))) {
-      throw unknownOrigin('task', id);
-    }
+export async function requireOriginTask(projectRoot: string, id: string): Promise<void> {
+  if (!isTaskId(id)) {
+    // @sync-invariant none:input-shape a malformed task id is refused before any write
+    throw new CleoError(ExitCode.VALIDATION_ERROR, `"${id}" is not a task id. Nothing stored.`, {
+      codeName: 'E_VALIDATION',
+      fix: 'Name a task id such as T123, or store the entry without it.',
+    });
   }
-  if (document === undefined) return { tasks };
+  // An unreadable store is not proof of absence, as in linkMemoryToTask.
+  if (!(await taskExistsInTasksDbFresh(id, null, projectRoot).catch(() => true))) {
+    throw unknownOrigin('task', id);
+  }
+}
+
+/**
+ * Find the document a caller named as an origin, before anything is written.
+ *
+ * @param projectRoot - Project holding the document.
+ * @param reference - Document slug, id or SHA-256; `undefined` when none was named.
+ * @returns The document, or `undefined` when none was named.
+ * @throws CleoError `E_NOT_FOUND` for an unknown document.
+ * @example
+ * ```ts
+ * const document = await resolveOriginDocument(root, 'design-note');
+ * ```
+ */
+export async function resolveOriginDocument(
+  projectRoot: string,
+  reference?: string,
+): Promise<MemoryOriginDocument | undefined> {
+  if (reference === undefined) return undefined;
   const { createAttachmentStore } = await import('../store/attachment-store.js');
   const store = createAttachmentStore();
-  const bySlug = await store.findBySlug(document, projectRoot);
-  const sha256 = (bySlug?.metadata ?? (await store.getMetadata(document, projectRoot)))?.sha256;
-  if (!sha256) throw unknownOrigin('document', document);
-  return { tasks, document: { id: bySlug?.slug ?? document, sha256 } };
+  const bySlug = await store.findBySlug(reference, projectRoot);
+  const sha256 = (bySlug?.metadata ?? (await store.getMetadata(reference, projectRoot)))?.sha256;
+  if (!sha256) throw unknownOrigin('document', reference);
+  return { id: bySlug?.slug ?? reference, sha256 };
 }
 
 /**
@@ -118,27 +159,37 @@ export async function resolveNamedOrigins(
  * failed link is reported instead.
  *
  * Automatic links follow `brain.autoCapture`; named ones are always written.
+ * The task fields also hold free text, so only existing task ids in them are
+ * linked, and an unknown id is reported rather than refused.
  *
  * @param projectRoot - Project holding the entry.
- * @param entry - The stored or merged entry; `content` is the text its graph node hashes.
- * @param named - Result of {@link resolveNamedOrigins}.
+ * @param entry - The stored or merged entry, with what its graph node holds.
+ * @param named - Text that may be task ids, and the source document.
  * @returns What was linked and what was not.
  * @example
  * ```ts
  * const originLinks = await linkMemoryOrigins(
  *   root,
- *   { kind: 'learning', id: 'L-1', label: 'Insight', content: 'Insight' },
- *   { tasks: [] },
+ *   { kind: 'learning', id: 'L-1', text: 'Insight', content: 'Insight', qualityScore: 0.5, metadata: {} },
+ *   { tasks: ['T123'] },
  * );
  * ```
  */
 export async function linkMemoryOrigins(
   projectRoot: string,
-  entry: { kind: 'learning' | 'pattern'; id: string; label: string; content: string },
-  named: NamedMemoryOrigins,
+  entry: {
+    kind: 'learning' | 'pattern';
+    id: string;
+    text: string;
+    content: string;
+    qualityScore: number | null;
+    metadata: Record<string, unknown>;
+  },
+  named: { tasks?: readonly string[]; document?: MemoryOriginDocument },
 ): Promise<MemoryOriginReport> {
   const report: MemoryOriginReport = { linked: [], notLinked: [] };
   const fromId = `${entry.kind}:${entry.id}`;
+  const tasks = [...new Set((named.tasks ?? []).filter(isTaskId))];
 
   const link = async (
     kind: MemoryOriginKind,
@@ -155,10 +206,10 @@ export async function linkMemoryOrigins(
         projectRoot,
         fromId,
         entry.kind,
-        entry.label,
-        0.5,
+        entry.text,
+        entry.qualityScore ?? 0.5,
         entry.content,
-        undefined,
+        entry.metadata,
         undefined,
         { explicit: true, ifAbsent: true },
       );
@@ -179,7 +230,7 @@ export async function linkMemoryOrigins(
       linkMemoryToTask(projectRoot, entry.kind, entry.id, id, type),
     );
 
-  for (const id of named.tasks) await linkTask(id, 'applies_to', false);
+  for (const id of tasks) await linkTask(id, 'applies_to', false);
   if (named.document) {
     const { id, sha256 } = named.document;
     await link('document', id, 'derived_from', false, undefined, sha256);
@@ -200,7 +251,7 @@ export async function linkMemoryOrigins(
     const current = session.taskWork?.taskId;
     if (!current) {
       report.notLinked.push({ kind: 'task', reason: 'the session has no focused task' });
-    } else if (!named.tasks.includes(current)) {
+    } else if (!tasks.includes(current)) {
       await linkTask(current, 'produced_by', true);
     }
   } catch (error) {

@@ -48,7 +48,6 @@
 
 import { existsSync, readFileSync } from 'node:fs';
 import { ExitCode } from '@cleocode/contracts/exit-codes.js';
-import { isTaskId } from '@cleocode/contracts/task-id.js';
 import { CleoError } from '@cleocode/core/errors';
 import { getDreamStatus, triggerManualDream } from '@cleocode/core/memory/dream-cycle';
 import { runLockedConsolidation } from '@cleocode/core/memory/dream-lock';
@@ -121,12 +120,20 @@ const storeCommand = defineCommand({
   async run({ args }) {
     const memType = args.type;
     const linkedTask = args['linked-task'];
-    // Core links task ids only, so any other value would be dropped without a word (T16078).
-    if (linkedTask && !isTaskId(linkedTask)) {
-      cliError(`--linked-task must be a task id, got "${linkedTask}"`, 'E_VALIDATION', {
-        name: 'E_VALIDATION',
-      });
-      process.exit(1);
+    if (linkedTask) {
+      // Checked here: core gets it in a field that also holds free text, so it only reports (T16078).
+      const { requireOriginTask } = await import('@cleocode/core/memory/origin-links');
+      try {
+        await requireOriginTask(getProjectRoot(), linkedTask);
+      } catch (err) {
+        const typed = asCleoErrorLike(err);
+        cliError(
+          err instanceof Error ? err.message : String(err),
+          typed ? typed.code : 'E_INTERNAL',
+          typed ? { name: cleoErrorCodeName(typed), fix: typed.fix } : { name: 'E_INTERNAL' },
+        );
+        process.exit(typed ? typed.code : 1);
+      }
     }
 
     if (memType === 'pattern') {
@@ -1953,16 +1960,20 @@ const importCommand = defineCommand({
     const projectRoot = getProjectRoot();
 
     try {
-      const result = await importMemoryFiles({
-        sourceDir,
-        dryRun: isDryRun,
-        projectRoot,
-        cleoDirName: CLEO_DIR_NAME,
-        hasheFileName: MIGRATE_MEMORY_HASHES_JSON,
-        // dispatchRaw: one failing (or duplicate) entry must not print an
-        // envelope or exit the whole import (T13949).
-        dispatch: dispatchRaw,
-      });
+      const { withoutCallerSession } = await import('@cleocode/core/memory/origin-links');
+      // Imported files were written earlier, elsewhere: credit no session with them (T16078).
+      const result = await withoutCallerSession(() =>
+        importMemoryFiles({
+          sourceDir,
+          dryRun: isDryRun,
+          projectRoot,
+          cleoDirName: CLEO_DIR_NAME,
+          hasheFileName: MIGRATE_MEMORY_HASHES_JSON,
+          // dispatchRaw: one failing (or duplicate) entry must not print an
+          // envelope or exit the whole import (T13949).
+          dispatch: dispatchRaw,
+        }),
+      );
 
       cliOutput(
         {

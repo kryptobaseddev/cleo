@@ -79,7 +79,7 @@ import {
 import { lessonRuleError, listLessons, requireCurrentLesson, retireLesson } from './lessons.js';
 // T419: async reinforcement queue for mental-model writes (ULTRAPLAN L5)
 import { isMentalModelObservation, mentalModelQueue } from './mental-model-queue.js';
-import { activeCallerSession, linkMemoryOrigins, resolveNamedOrigins } from './origin-links.js';
+import { activeCallerSession, linkMemoryOrigins, resolveOriginDocument } from './origin-links.js';
 // BRAIN memory imports (T4770)
 import {
   patternStats,
@@ -1604,7 +1604,8 @@ export async function memoryLessonRetire(
  * @remarks
  * Persists a detected pattern (success or failure) to brain.db for future scoring.
  * Links it to the calling session, its current task, the task ids in `examples`
- * and `linkedDoc` (T16078). An unknown named task or document is refused first.
+ * and `linkedDoc` (T16078). An unknown `linkedDoc` is refused before the write; an
+ * unknown task id is reported in `originLinks.notLinked`.
  *
  * @example
  * ```typescript
@@ -1617,13 +1618,20 @@ export async function memoryPatternStore(
 ): Promise<EngineResult> {
   try {
     const root = resolveRoot(projectRoot);
-    const named = await resolveNamedOrigins(root, params.examples, params.linkedDoc);
+    const document = await resolveOriginDocument(root, params.linkedDoc);
     const result = await storePattern(root, params);
-    const { id, pattern, context } = result;
+    const { id, pattern, context, qualityScore, type, impact } = result;
     const originLinks = await linkMemoryOrigins(
       root,
-      { kind: 'pattern', id, label: pattern, content: pattern + context },
-      named,
+      {
+        kind: 'pattern',
+        id,
+        text: pattern,
+        content: pattern + context,
+        qualityScore,
+        metadata: { type, impact: impact ?? undefined },
+      },
+      { tasks: params.examples, document },
     );
     return { success: true, data: { ...result, originLinks } };
   } catch (error) {
@@ -1711,7 +1719,8 @@ export async function memoryPatternStats(projectRoot?: string): Promise<EngineRe
  * Creates a new learning entry in brain.db with an L-prefixed ID.
  * Links it to the calling session, its current task, the task ids in
  * `applicableTypes` (where `--linked-task` puts them) and `linkedDoc` (T16078).
- * An unknown named task or document is refused first.
+ * An unknown `linkedDoc` is refused before the write; an unknown task id is
+ * reported in `originLinks.notLinked`.
  *
  * @example
  * ```typescript
@@ -1724,13 +1733,20 @@ export async function memoryLearningStore(
 ): Promise<EngineResult> {
   try {
     const root = resolveRoot(projectRoot);
-    const named = await resolveNamedOrigins(root, params.applicableTypes, params.linkedDoc);
+    const document = await resolveOriginDocument(root, params.linkedDoc);
     const result = await storeLearning(root, params);
-    const { id, insight, application } = result;
+    const { id, insight, application, qualityScore, source, confidence, actionable } = result;
     const originLinks = await linkMemoryOrigins(
       root,
-      { kind: 'learning', id, label: insight, content: insight + (application ?? '') },
-      named,
+      {
+        kind: 'learning',
+        id,
+        text: insight,
+        content: insight + (application ?? ''),
+        qualityScore,
+        metadata: { source, confidence, actionable },
+      },
+      { tasks: params.applicableTypes, document },
     );
     return { success: true, data: { ...result, originLinks } };
   } catch (error) {
