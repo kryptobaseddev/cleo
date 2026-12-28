@@ -3,14 +3,26 @@
  * file: each export builds a complete new one beside the old, from one
  * read-only snapshot, proves it by reading it back, and only then renames it
  * into place. Until that rename the earlier file is not touched, and what fails
- * after it is reported, not thrown. Exports may run at the same time: each
- * writes under a name of its own, and the last rename wins.
+ * after it is reported, not thrown.
+ *
+ * Every change names where the export comes from, and a file is only replaced by
+ * an export of the same project or global store and the same device (T16246).
+ * Exports of one origin may run at the same time: each writes under a name of its
+ * own, and the last rename wins, also when its snapshot is the older one.
+ *
+ * What another writer puts at a name that was free is never overwritten: the file
+ * is placed by a hard link, which fails if the name is taken. On a file system
+ * without hard links the export fails. An existing file is looked at once more
+ * right before the rename, but Node has no rename that also compares. So on Linux
+ * and macOS alike a writer that arrives between those two calls is overwritten,
+ * and the same holds for the saved index, which AKB ignores when it does not fit.
  *
  * SQLite stays the store of record. Nothing calls this but its tests and its
  * benchmark. It refuses to run in the default CLEO home, and to read a store
  * that lies there or in a folder named `.cleo`: no real store without the owner.
  *
  * @task T16181
+ * @task T16246
  * @epic T14723
  * @see docs store `akb-memory-pilot-design`
  * @module memory/pilot/akb-export
@@ -20,6 +32,7 @@ import { randomBytes } from 'node:crypto';
 import {
   closeSync,
   fsyncSync,
+  linkSync,
   lstatSync,
   openSync,
   readdirSync,
@@ -45,6 +58,7 @@ import type {
   MemoryAkbPlan,
   MemoryAkbReport,
   MemoryCarriedRow,
+  MemoryExportOrigin,
   MemoryTableAccount,
 } from '@cleocode/contracts/memory/akb-export.js';
 import type { MemoryBackendName, MemoryStoreScope } from '@cleocode/contracts/memory/backend.js';
@@ -54,7 +68,14 @@ import { CleoError } from '../../errors.js';
 import { probePidLiveness } from '../../store/pid-alive.js';
 import { liesIn, loadAkbEngine } from './akb-engine.js';
 import { MEMORY_AKB_SCHEMA, memorySpace, planAkbEntries } from './akb-plan.js';
-import { memoryReader, proveMemoryAkb } from './akb-proof.js';
+import {
+  isDeviceLabel,
+  memoryOrigin,
+  memoryReader,
+  originRef,
+  proveMemoryAkb,
+  readMemoryOrigin,
+} from './akb-proof.js';
 import { exportMemoryTables } from './export.js';
 import { memoryTablePlan } from './table-plan.js';
 
@@ -67,6 +88,30 @@ const refuse = (message: string, fix: string, details?: MemoryAkbReport['proof']
     ...(details ? { details: { field: 'file', ...details } } : {}),
   });
 
+/**
+ * Refuse a store that may be a real one.
+ *
+ * @param storePath - The `cleo.db` that is about to be read.
+ * @throws {CleoError} When it lies in the default CLEO home or in a folder named `.cleo`.
+ * @task T16181
+ */
+export function refuseRealStore(storePath: string): void {
+  if (liesIn(storePath, getDefaultCleoHome())) {
+    // @sync-invariant none:input-shape refused before anything is opened
+    throw refuse(`${storePath} is in the default CLEO home`, 'The pilot reads other stores only.');
+  }
+  const folders = [storePath, canonicalizePath(storePath)].flatMap((path) =>
+    resolve(path).split(sep),
+  );
+  if (folders.some((name) => name.toLowerCase() === '.cleo')) {
+    // @sync-invariant none:input-shape refused before anything is opened
+    throw refuse(
+      `${storePath} is in a folder named .cleo, so it may be a real store`,
+      'The pilot reads no real store without the owner. Use a synthetic one in another folder.',
+    );
+  }
+}
+
 /** What an export asks for. */
 export interface MemoryAkbExportOptions {
   /** The `brain.backend` setting. Anything but `akb` is refused. */
@@ -77,6 +122,11 @@ export interface MemoryAkbExportOptions {
   readonly scope: MemoryStoreScope;
   /** The AKB file, in the `akb-pilot` folder of a CLEO home that is not the default one. */
   readonly file: string;
+  /**
+   * An opaque label for this device: make one with `crypto.randomUUID()` for the pilot
+   * and keep it. Never the machine's own id, which cannot be told from a random one.
+   */
+  readonly device: string;
 }
 
 /**
@@ -88,7 +138,7 @@ export interface MemoryAkbExportOptions {
  *
  * @param engine - The engine that opened the store.
  * @param store - The store, opened with {@link MEMORY_AKB_SCHEMA}.
- * @param scope - The store the plan was made from.
+ * @param origin - Where the plan comes from. Every change names it.
  * @param entries - The plan's entries.
  * @throws When AKB refuses an entry, or would leave one waiting for a review.
  * @task T16181
@@ -96,17 +146,17 @@ export interface MemoryAkbExportOptions {
 export async function writeMemoryEntries(
   engine: Pick<AkbPilotEngine, 'importRecords'>,
   store: AkbStore,
-  scope: MemoryStoreScope,
+  origin: MemoryExportOrigin,
   entries: readonly MemoryAkbEntry[],
 ): Promise<void> {
-  const space = memorySpace(scope);
+  const space = origin.scope;
   const writer: AkbActor = {
     id: 'cleo-memory-export',
     kind: 'system',
     audience: 'restricted',
     spaces: [space],
   };
-  const sources: AkbEvidence[] = [{ type: 'system', ref: 'cleo:memory-export' }];
+  const sources: AkbEvidence[] = [{ type: 'system', ref: originRef(origin) }];
   const newEntry = (entry: MemoryAkbEntry): AkbNewEntry => {
     const { key, kind, title, audience, from, to, data } = entry;
     return { space, key, kind, title, audience, valid: { from, ...(to ? { to } : {}) }, data };
@@ -219,6 +269,65 @@ function removeAbandoned(target: string): void {
   }
 }
 
+/** A file that may be replaced, or a free name. */
+interface Earlier {
+  /** What tells this file and its saved index from any other. */
+  readonly seen: string;
+  /** None when there is no file. */
+  readonly origin?: MemoryExportOrigin;
+}
+
+/** What tells a file and its saved index from any other at the same names. */
+const identityOf = (target: string): string =>
+  [target, `${target}.index.json`]
+    .map((path) => {
+      const found = lstatSync(path, { bigint: true, throwIfNoEntry: false });
+      if (!found) return 'none';
+      const { dev, ino, size, mtimeNs, ctimeNs } = found;
+      return [dev, ino, size, mtimeNs, ctimeNs].join(':');
+    })
+    .join(' ');
+
+/** Look at what an export would replace, and refuse unless it has the same scope and device. */
+async function judgeEarlier(
+  engine: AkbPilotEngine,
+  target: string,
+  scope: MemoryStoreScope,
+  device: string,
+): Promise<Earlier> {
+  const seen = identityOf(target);
+  if (!lstatSync(target, { throwIfNoEntry: false })) return { seen };
+  // Refuses what is not an AKB store.
+  const reader = await engine.openStore(target);
+  let origin: MemoryExportOrigin | undefined;
+  try {
+    origin = await readMemoryOrigin(reader);
+  } finally {
+    await reader.close();
+  }
+  if (origin?.scope === memorySpace(scope) && origin.device === device) return { seen, origin };
+  let why = 'its changes do not all name one origin';
+  if (origin) {
+    why = `it is from another ${origin.device === device ? 'project or store' : 'device'}`;
+  }
+  // @sync-invariant none:local-only the earlier AKB file stays, and no synced row is written
+  throw refuse(
+    `${target} is not replaced: ${why}`,
+    'It was left as it is, with its index. Export to another name, or move it away yourself.',
+  );
+}
+
+/** Give a file a second name, unless that name is taken. */
+function linkIfFree(path: string, name: string): boolean {
+  try {
+    linkSync(path, name);
+    return true;
+  } catch (error) {
+    if (error instanceof Error && 'code' in error && error.code === 'EEXIST') return false;
+    throw error;
+  }
+}
+
 /**
  * Export the memory of one store into a new AKB file and put it in place once
  * it is proven.
@@ -230,11 +339,12 @@ function removeAbandoned(target: string): void {
  * @param options - What to export, and where to.
  * @returns Where every row went, and the proof.
  * @throws When the pilot is off, the store or the file lies in the default CLEO
- *   home, the store lies in a folder named `.cleo`, or the proof fails. The
- *   earlier AKB file is then as it was.
+ *   home, the store lies in a folder named `.cleo`, the device label is not opaque, no
+ *   row can be carried, the file there is not an earlier export of this store from
+ *   this device, or the proof fails. That file and its index are then as they were.
  * @example
  * ```ts
- * await exportMemoryToAkb({ backend: 'akb', storePath, scope: { scope: 'global' }, file });
+ * await exportMemoryToAkb({ backend: 'akb', storePath, scope: { scope: 'global' }, file, device });
  * ```
  * @task T16181
  */
@@ -243,25 +353,19 @@ export async function exportMemoryToAkb({
   storePath,
   scope,
   file,
+  device,
 }: MemoryAkbExportOptions): Promise<MemoryAkbReport> {
   const engine = loadAkbEngine(backend);
-  if (liesIn(storePath, getDefaultCleoHome())) {
-    // @sync-invariant none:input-shape refused before anything is opened
-    throw refuse(`${storePath} is in the default CLEO home`, 'The pilot reads other stores only.');
-  }
-  const folders = [storePath, canonicalizePath(storePath)].flatMap((path) =>
-    resolve(path).split(sep),
-  );
-  if (folders.some((name) => name.toLowerCase() === '.cleo')) {
+  refuseRealStore(storePath);
+  if (!isDeviceLabel(device)) {
     // @sync-invariant none:input-shape refused before anything is opened
     throw refuse(
-      `${storePath} is in a folder named .cleo, so it may be a real store`,
-      'The pilot reads no real store without the owner. Use a synthetic one in another folder.',
+      'The device label is not a random UUID (version 4) in lower case',
+      'Make one with crypto.randomUUID(). Never use a name or an id of the machine.',
     );
   }
   const target = resolve(file);
-  // Refuses to replace what is not an AKB store.
-  if (lstatSync(target, { throwIfNoEntry: false })) await (await engine.openStore(target)).close();
+  let earlier = await judgeEarlier(engine, target, scope, device);
 
   const unique = `${process.pid}-${randomBytes(4).toString('hex')}`;
   const partial = `${partialPrefix(target)}${unique}.partial`;
@@ -269,6 +373,7 @@ export async function exportMemoryToAkb({
     const store = await engine.openForExport(partial, { schema: MEMORY_AKB_SCHEMA });
     let report: MemoryExportReport;
     let plan: MemoryAkbPlan;
+    let origin: MemoryExportOrigin;
     let index: AkbSearchIndex | null;
     try {
       // The loader has checked the home and the folder by now.
@@ -276,7 +381,15 @@ export async function exportMemoryToAkb({
       const rows: MemoryCarriedRow[] = [];
       report = exportMemoryTables(storePath, scope.scope, (row) => rows.push(row));
       plan = planAkbEntries(rows, scope);
-      await writeMemoryEntries(engine, store, scope, plan.entries);
+      if (plan.entries.length === 0) {
+        // @sync-invariant none:local-only the new AKB file is dropped, and no synced row is written
+        throw refuse(
+          'The store holds no row to carry, so its export could not name its origin',
+          'Export a store that holds a memory. The earlier file was kept.',
+        );
+      }
+      origin = memoryOrigin(scope, device, report, earlier.origin?.source);
+      await writeMemoryEntries(engine, store, origin, plan.entries);
       index = await store.searchIndex(memoryReader(scope, 'personal'));
     } finally {
       await store.close();
@@ -285,7 +398,7 @@ export async function exportMemoryToAkb({
     const reader = await engine.openStore(partial);
     let proof: MemoryAkbReport['proof'];
     try {
-      proof = await proveMemoryAkb(reader, scope, { report, plan });
+      proof = await proveMemoryAkb(reader, scope, { report, plan, origin });
     } finally {
       await reader.close();
     }
@@ -305,10 +418,20 @@ export async function exportMemoryToAkb({
       leftOut: report.leftOut,
       held: plan.held.map(({ table, key, reason }) => ({ table, key, reason })),
       proof,
+      origin,
     };
     flush(partial);
     if (index) flush(`${partial}.index`, JSON.stringify(index));
-    renameSync(partial, target);
+    for (;;) {
+      if (identityOf(target) !== earlier.seen) {
+        earlier = await judgeEarlier(engine, target, scope, device);
+        continue;
+      }
+      // Nothing may be awaited between that look and this.
+      if (earlier.origin) renameSync(partial, target);
+      else if (!linkIfFree(partial, target)) continue;
+      break;
+    }
 
     // The new file is in place, so from here on nothing may throw.
     const indexFile = `${target}.index.json`;
