@@ -58,7 +58,11 @@ it('a failed projection is a warning on a successful docs update reply', async (
     rawArgs: ['update', 'spec', '--content', '# Spec\n\ntwo\n'],
   });
 
-  const line = stdout.join('').split('\n').find((text) => text.startsWith('{')) ?? '{}';
+  const line =
+    stdout
+      .join('')
+      .split('\n')
+      .find((text) => text.startsWith('{')) ?? '{}';
   const reply = JSON.parse(line) as {
     success?: boolean;
     data?: { changed?: boolean };
