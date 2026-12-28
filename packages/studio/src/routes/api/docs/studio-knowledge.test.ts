@@ -316,9 +316,20 @@ it('checks live, public AKB citations in one space without copying or changing i
     expect(hits?.[0]?.citation).toBe('project:orchard/crop.size@1');
     expect(await searchAkb(projects[0], 'wages', 10)).toEqual([]);
     expect(await searchAkb(projects[0], 'outside', 10)).toEqual([]);
+    const current = await kb.get(author, 'crop.size', { spaces: [space] });
+    if (!current) throw new Error('Missing public fixture');
     await kb.submit(author, {
       reason: 'new harvest',
-      ops: [{ op: 'update', space, key: 'crop.size', base: 1, set: { data: { value: 50 } } }],
+      ops: [
+        {
+          op: 'update',
+          space,
+          key: 'crop.size',
+          base: current.rev,
+          read: current.valid,
+          set: { data: { value: 50 } },
+        },
+      ],
     });
     const checkpoint = await kb.checkpoint();
     const entry = await readAkb(projects[0], 'crop.size', 'project:orchard/crop.size@1');
@@ -326,6 +337,12 @@ it('checks live, public AKB citations in one space without copying or changing i
     expect(entry?.content).toContain('50');
     expect(await readAkb(projects[0], 'crop.size', 'project:other/crop.size@1')).toBeNull();
     expect(await kb.checkpoint()).toEqual(checkpoint);
+    await kb.submit(author, {
+      reason: 'withdraw the public fact',
+      ops: [{ op: 'retire', space, key: 'crop.size', base: 2 }],
+    });
+    expect(await searchAkb(projects[0], 'harvest', 10)).toEqual([]);
+    expect(await readAkb(projects[0], 'crop.size', 'project:orchard/crop.size@2')).toBeNull();
   } finally {
     await kb.close();
   }
