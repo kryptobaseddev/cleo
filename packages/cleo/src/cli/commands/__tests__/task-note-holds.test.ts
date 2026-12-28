@@ -1187,7 +1187,12 @@ describe('a save by a session that is not the verified lead (T16164)', () => {
       expect(view, name).toMatchObject({ unverified: true });
       expect(view, name).not.toHaveProperty('unverifiedSave');
       if (!isAnchors(name)) expect(text, name).toContain(MARKER);
+      expect(text, name).not.toMatch(/"handoffState":"current"|"status":"(checked|partial)"/);
     }
+    expect(await surfaces.resume()).toMatchObject({
+      status: 'unconfirmed',
+      statusReason: 'No verified lead saved this handoff.',
+    });
     expect(await save('T001', 'Again')).toMatchObject({ handoff: 'replaced' });
     await expect(retireHandoff()).rejects.toThrow('process.exit(6)');
     asLead();

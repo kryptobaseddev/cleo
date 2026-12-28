@@ -395,7 +395,7 @@ interface AnchorEvidence {
   handoff?: ResumeLeadCheckpoint;
   savedAt?: string | null;
   labels?: ResumeHandoffLabels;
-  /** Nobody could say who leads when the handoff in force was saved (T16164). */
+  /** No verified lead saved the handoff in force, though the project may have one (T16164). */
   provisional?: boolean;
 }
 
@@ -664,7 +664,7 @@ async function readProjectAnchors(
           )
         : undefined;
     const { handoff } = inForce;
-    const provisional = handoff?.seat === 'provisional';
+    const provisional = handoff?.seat === 'provisional' || handoff?.seat === 'beside';
     const labels =
       handoff && continuationId
         ? await handoffLabels(projectRoot, continuationId, handoff)
@@ -4044,7 +4044,7 @@ async function leadResumeView(
     ...(handoff.success &&
       (missingSessions || unreadable || read.provisional) && {
         statusReason: [
-          read.provisional && 'Nobody could confirm who led when this handoff was saved.',
+          read.provisional && 'No verified lead saved this handoff.',
           missingSessions && 'Session holds are incomplete. Run omitted[].read before acting.',
           unreadable?.text,
         ]
