@@ -838,6 +838,7 @@
             <BrainLoadingSkeleton height="100%" />
           {:then { default: SvgRenderer }}
             <SvgRenderer
+              autoFit
               bind:this={renderer}
               nodes={renderGraph.nodes}
               edges={renderGraph.edges}

@@ -105,9 +105,9 @@
           <span class="stat-label">active</span>
         </span>
         <span class="sep" aria-hidden="true">·</span>
-        <span class="stat-group">
+        <span class="stat-group" title="Connections to other groups on the map">
           <span class="stat-val">{bridgeCount}</span>
-          <span class="stat-label">{bridgeCount === 1 ? 'link' : 'links'}</span>
+          <span class="stat-label">{bridgeCount === 1 ? 'cross-link' : 'cross-links'}</span>
         </span>
       </div>
     </div>
