@@ -1093,6 +1093,51 @@ describe('cloud status (E3, §4.4)', () => {
     expect(server.calls.every((c) => c.method === 'GET')).toBe(true);
   });
 
+  it('T16195 names server and local conflicts apart and is never ok while a store holds something', async () => {
+    const { status, homeRow } = await readyStores();
+    const server = {
+      ...status,
+      stream: { ...status.stream, headSeq: 0 },
+      replica: { ...status.replica, lastSyncAt: NOW },
+    };
+    const read = () =>
+      getNexusCloudStatus(
+        opts(
+          mockServer({
+            '/v1/status': () => ok(server),
+            '/v1/account/home/replicas': () => ok({ replicas: [homeRow], stream: homeHead }),
+          }).fetch,
+        ),
+      );
+    const none = (r: Awaited<ReturnType<typeof read>>) =>
+      r.remote?.checks.find((c) => c.id === 'conflicts.none')?.ok;
+    const store = async (scope: 'project' | 'global', sql: string) => {
+      const path = join(scope === 'project' ? join(projectRoot, '.cleo') : home, 'cleo.db');
+      getDualScopeNativeDb(await openDualScopeDbAtPath(scope, path)).exec(sql);
+      _resetDualScopeDbCache(scope);
+    };
+    const conflictIn = (stream: string) =>
+      `INSERT INTO _sync_conflict (stream, seq, txn_idx, op_idx, kind, tbl, uid, columns_json, resolution, op_hlc, origin, created_at)
+       VALUES ('${stream}', 1, 0, 0, 'field', 'tasks_tasks', 'u', '["title"]', 'incoming-applied', 'h', 'r', '${NOW}')`;
+    expect((await read()).verdict).toBe('ok');
+
+    await store('project', conflictIn(`project:${PROJECT_ID}`));
+    const local = await read();
+    expect(local.verdict).toBe('attention');
+    expect(local.summary).toMatchObject({
+      openConflicts: 1,
+      serverOpenConflicts: 0,
+      localOpenConflicts: 1,
+    });
+    expect(none(local)).toBe(false);
+    expect(local.summary.recovery.project.state).toBe('conflicts');
+
+    await store('project', "UPDATE _sync_conflict SET resolved_at = 'x'");
+    expect((await read()).verdict).toBe('ok');
+    await store('global', conflictIn(`home:${USER}`));
+    expect((await read()).verdict).toBe('attention');
+  });
+
   it('T15624 Axiom has a healthy connection with all project switches off and no home attachment', async () => {
     const { status } = await readyStores('missing');
     await configureSync('project', false);
