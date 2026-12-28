@@ -47,6 +47,19 @@ export {
   testCountSummarySchema,
   testGateSchema,
 } from './acceptance-gate-schema.js';
+// === Account tasks (T16053 · tasks that belong to no project) ===
+export type {
+  AccountTask,
+  AccountTaskList,
+  AccountTaskOpenStatus,
+  AccountTaskPriority,
+  AccountTaskStatus,
+} from './account-tasks.js';
+export {
+  ACCOUNT_TASK_OPEN_STATUSES,
+  ACCOUNT_TASK_PRIORITIES,
+  ACCOUNT_TASK_STATUSES,
+} from './account-tasks.js';
 // === Provider Adapter Contracts ===
 export type { AdapterHealthStatus, CLEOProviderAdapter } from './adapter.js';
 // === Agent Registry (credential management) ===

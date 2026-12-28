@@ -902,6 +902,8 @@ export const ROW_IDENTITY: Readonly<Record<TableScope, readonly RowIdentitySpec[
     // The Nexus audit log (T13777): a UUID id, so natural over it; the
     // project and session ids are soft and stay raw.
     { table: 'nexus_audit_log', kind: 'natural', key: ['id'], task: 'T13777' },
+    // Tasks outside every project (T16053): a UUIDv7 id.
+    { table: 'account_tasks', kind: 'natural', key: ['id'], task: 'T16053' },
   ],
 };
 

@@ -2392,6 +2392,18 @@
       "scope",
       "ticket"
     ],
+    "account_tasks": [
+      "closed_at",
+      "created_at",
+      "id",
+      "note",
+      "outcome",
+      "priority",
+      "status",
+      "title",
+      "uid",
+      "updated_at"
+    ],
     "accounts": [
       "auth_type",
       "cooldown_reset_at",

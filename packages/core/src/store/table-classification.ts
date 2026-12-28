@@ -2075,6 +2075,12 @@ const GLOBAL_TABLES: Readonly<Record<string, TableRegistryEntry>> = {
     source: 'cleo-dev ruling 2026-09-28',
     note: 'seeded from models.dev by llm/catalog-seeder.ts; not in the narrow derived set',
   },
+  account_tasks: {
+    class: 'portable-personal',
+    status: 'resolved',
+    source: 'drizzle-cleo-global t16053 (T16053)',
+    note: "the owner's tasks that belong to no project; the home stream carries them to every device",
+  },
   nexus_audit_log: {
     class: 'portable-personal',
     status: 'resolved',

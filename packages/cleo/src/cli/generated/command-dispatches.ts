@@ -22,6 +22,14 @@ export interface CommandToolIndexEntry {
 
 export const COMMAND_TOOL_INDEX: readonly CommandToolIndexEntry[] = [
   {
+    name: 'account-task',
+    description:
+      'Tasks that belong to no project, on every device of your account (any directory).',
+    dispatches: [],
+    load: async () =>
+      (await import('../commands/account-task.js')).accountTaskCommand as CommandDef,
+  },
+  {
     name: 'adapter',
     description: 'Provider adapter management and host capability reports',
     dispatches: [

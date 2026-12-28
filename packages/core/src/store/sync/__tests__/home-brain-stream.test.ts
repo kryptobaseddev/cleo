@@ -301,6 +301,48 @@ describe('the main brain stream (home:<user>) end to end (T13370)', () => {
     expect(contentChecksums(b.db)).toEqual(contentChecksums(a.db));
   });
 
+  it('an account task made on A reaches B, and a close there keeps an edit made on A (T16053)', async () => {
+    const { a, b } = await twoDevices();
+    const stream = fakeStream();
+    const id = '0192ffff-7f00-7000-8000-000000016053';
+    const task = (db: DatabaseSync) =>
+      db
+        .prepare('SELECT title, status, outcome, closed_at FROM account_tasks WHERE id = ?')
+        .get(id);
+    write(
+      a.db,
+      `INSERT INTO account_tasks (id, title, created_at, updated_at) VALUES
+         ('${id}', 'Renew the domain', '2026-12-28T06:00:00.000Z', '2026-12-28T06:00:00.000Z')`,
+    );
+    await push(a, stream);
+    await pull(b, stream);
+    expect(rowHashes(b.db, 'account_tasks')).toEqual(rowHashes(a.db, 'account_tasks'));
+    expect(task(b.db)).toMatchObject({ title: 'Renew the domain', status: 'pending' });
+
+    write(
+      a.db,
+      `UPDATE account_tasks SET title = 'Renew both domains', updated_at = '2026-12-28T07:00:00.000Z'`,
+    );
+    write(
+      b.db,
+      `UPDATE account_tasks SET status = 'done', outcome = 'receipt', closed_at = '2026-12-28T07:01:00.000Z',
+         updated_at = '2026-12-28T07:01:00.000Z'`,
+    );
+    await push(a, stream);
+    await pull(b, stream);
+    await push(b, stream);
+    await pull(a, stream);
+    const merged = {
+      title: 'Renew both domains',
+      status: 'done',
+      outcome: 'receipt',
+      closed_at: '2026-12-28T07:01:00.000Z',
+    };
+    expect(task(a.db)).toEqual(merged);
+    expect(task(b.db)).toEqual(merged);
+    expect(contentChecksums(b.db)).toEqual(contentChecksums(a.db));
+  });
+
   it('natural-key rows replay on B by derived uid: same counts and hashes through insert, update and delete (T12895)', async () => {
     const NATURAL = ['brain_page_edges', 'brain_memory_links', 'brain_sticky_tags'] as const;
     const counts = (db: DatabaseSync) => NATURAL.map((t) => rowHashes(db, t).length);

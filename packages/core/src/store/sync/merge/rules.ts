@@ -142,6 +142,8 @@ export const SYNC_MERGE_RULES: Readonly<Record<string, MergeRuleSet>> = {
   brain_decisions: { bookkeeping: MEMORY_READ_BOOKKEEPING },
   brain_patterns: { bookkeeping: MEMORY_READ_BOOKKEEPING },
   brain_learnings: { bookkeeping: MEMORY_READ_BOOKKEEPING },
+  // A status and what it stands for move together (T16053).
+  account_tasks: { groups: [['status', 'closed_at', 'outcome']] },
   tasks_tasks: {
     // Status and its stamps move together, taken from the winning op.
     groups: [['status', 'completed_at', 'cancelled_at', 'cancellation_reason']],

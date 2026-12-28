@@ -30,6 +30,14 @@ export interface CommandManifestEntry {
 
 export const COMMAND_MANIFEST: readonly CommandManifestEntry[] = [
   {
+    exportName: 'accountTaskCommand',
+    name: 'account-task',
+    description:
+      'Tasks that belong to no project, on every device of your account (any directory).',
+    load: async () =>
+      (await import('../commands/account-task.js')).accountTaskCommand as CommandDef,
+  },
+  {
     exportName: 'adapterCommand',
     name: 'adapter',
     description: 'Provider adapter management and host capability reports',
