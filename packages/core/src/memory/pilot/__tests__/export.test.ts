@@ -168,6 +168,15 @@ describe('what is exported', () => {
     });
   });
 
+  it.each(SCOPES)('%s: names a derived table the store does not have', (scope) => {
+    const { leftOut } = exportMemoryTables(stores.paths[scope], scope);
+    // No global store has the vector table; a project store lacks it without the extension.
+    const absent = scope === 'global' ? ['brain_embeddings'] : stores.absent[scope];
+    const named = leftOut.filter(({ reason }) => reason.startsWith('not in this store; derived'));
+    expect(named.map(({ table }) => table)).toEqual(expect.arrayContaining([...absent]));
+    expect(named.some(({ table }) => table === 'brain_embeddings')).toBe(absent.length > 0);
+  });
+
   it('counts the learned edges, but not among the carried ones', () => {
     const path = copyOf('project');
     const before = exportMemoryTables(path, 'project');
@@ -312,7 +321,8 @@ describe('the rows file', () => {
     if (process.platform !== 'win32') expect(statSync(rowsPath).mode & 0o777).toBe(0o600);
     const lines = readFileSync(rowsPath, 'utf8').trimEnd().split('\n');
     const rows = lines.map(
-      (line) => JSON.parse(line) as { table: string; cells: Record<string, [string, string] | null> },
+      (line) =>
+        JSON.parse(line) as { table: string; cells: Record<string, [string, string] | null> },
     );
     for (const { table, carried } of report.tables) {
       expect(rows.filter((row) => row.table === table).length, table).toBe(carried?.rows ?? 0);
