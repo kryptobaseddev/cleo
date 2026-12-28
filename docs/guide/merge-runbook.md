@@ -317,7 +317,7 @@ and no dist-tag move anywhere.
 For a tag `v2026.X.Y`, the Publish job:
 
 1. publishes every package as `2026.X.Y-rc.ci.<run number>` under the `candidate`
-   dist-tag (not `canary`, which an automatic canary may be publishing to), from the tagged commit's build. pnpm pins each @cleocode
+   dist-tag (not `canary`, which an automatic canary can move between a failed run and its re-run), from the tagged commit's build. pnpm pins each @cleocode
    dependency at the candidate's exact version, so the candidate is a coherent
    set;
 2. proves the candidate installable from npm: `scripts/execute-payload.mjs`
@@ -370,7 +370,11 @@ installed CLIs show the stronger HOTFIX notice once it is `latest` (see
   `Continuity Gate` and every unit-test shard at `success`; a skipped job does not count.
   `release.yml` then verifies the tag again before it publishes.
 - **Pace.** At most one an hour, and none while another `release.yml` run is active. A running
-  canary does not block a stable cut, and stable notes start from the last stable tag.
+  canary does not block a stable cut: the tag is pushed at once, and its run waits for the canary's.
+  Releases run one at a time, and a waiting run is never dropped (`queue: max` in `release.yml`).
+  Stable notes start from the last stable tag.
+- **Failed start.** A canary that was tagged but has no `release.yml` run is started again by the
+  next look, with the same tag.
 - **Stop switch.** `gh variable set AUTO_CANARY --body off` stops new canaries;
   `gh variable delete AUTO_CANARY` starts them again. Cancel a running one with `gh run cancel <id>`.
 - **Rolling back.** A published canary cannot be withdrawn and the dist-tag is not moved. Set the

@@ -3,7 +3,7 @@
 import { readFileSync } from 'node:fs';
 import { describe, expect, it } from 'vitest';
 import { parse as parseYaml } from 'yaml';
-import { nextCanaryVersion, unproven } from '../auto-canary.mjs';
+import { main, nextCanaryVersion, unproven } from '../auto-canary.mjs';
 
 const workflow = (name) =>
   parseYaml(readFileSync(new URL(`../../.github/workflows/${name}`, import.meta.url), 'utf8'));
@@ -68,6 +68,100 @@ describe('nextCanaryVersion', () => {
     expect(nextCanaryVersion(['v2026.12.20'], new Date('2027-01-01T00:00:00Z'))).toBe(
       '2027.1.1-canary.1',
     );
+  });
+});
+
+describe('one tick', () => {
+  const stable = 'v2026.12.20';
+
+  /** A repository with one tested commit; `failDispatch` makes the next dispatch fail. */
+  function world() {
+    const w = { tags: [stable], runs: [], calls: [], failDispatch: false, active: [] };
+    w.run = (cmd, args) => {
+      const line = [cmd, ...args].join(' ');
+      w.calls.push(line);
+      if (line === 'git tag --list v*') return w.tags.join('\n');
+      if (line.startsWith('git for-each-ref'))
+        return w.tags.length > 1 ? String(Date.now() / 1000) : '';
+      if (line.startsWith('git rev-list'))
+        return w.tags.length > 1 ? 'newer' : 'newer\ntested\nolder';
+      if (line.startsWith('gh run list')) return JSON.stringify(w.active);
+      if (line.includes('/ci.yml/runs?')) {
+        return JSON.stringify([
+          { id: 3, head_sha: 'newer', status: 'completed', conclusion: 'cancelled' },
+          { id: 2, head_sha: 'tested', status: 'completed', conclusion: 'success' },
+        ]);
+      }
+      if (line.includes('/runs/2/jobs'))
+        return green()
+          .map((job) => JSON.stringify(job))
+          .join('\n');
+      const asked = /release\.yml\/runs\?branch=([^&]+)&/.exec(line);
+      if (asked) return String(w.runs.filter((tag) => tag === asked[1]).length);
+      if (line.includes('/git/tags')) return '{"sha":"object"}';
+      if (line.includes('/git/refs')) {
+        w.tags.push(/refs\/tags\/(\S+)/.exec(line)[1]);
+        return '{}';
+      }
+      if (line.startsWith('gh workflow run release.yml')) {
+        if (w.failDispatch) throw new Error('HTTP 502');
+        w.runs.push(/--ref (\S+)/.exec(line)[1]);
+        return '';
+      }
+      throw new Error(`unexpected: ${line}`);
+    };
+    return w;
+  }
+  const canary = () => {
+    const now = new Date();
+    return `v${nextCanaryVersion([stable], now)}`;
+  };
+
+  it('tags the newest tested commit and reads the CI runs in one call', () => {
+    const w = world();
+    main(false, w.run);
+    expect(w.tags).toEqual([stable, canary()]);
+    expect(w.runs).toEqual([canary()]);
+    expect(w.calls.filter((c) => c.includes('object=tested'))).toHaveLength(1);
+    expect(w.calls.filter((c) => c.includes('/ci.yml/runs?'))).toHaveLength(1);
+    // The cancelled run cannot pass, so its jobs are not read.
+    expect(w.calls.filter((c) => c.includes('/jobs?'))).toHaveLength(1);
+    // Started: the next tick starts nothing.
+    main(false, w.run);
+    expect(w.runs).toHaveLength(1);
+    expect(w.tags).toHaveLength(2);
+  });
+
+  it('starts a tag whose dispatch failed on the next tick, with no second tag', () => {
+    const w = world();
+    w.failDispatch = true;
+    expect(() => main(false, w.run)).toThrow('HTTP 502');
+    expect(w.tags).toEqual([stable, canary()]);
+    expect(w.runs).toEqual([]);
+    main(true, w.run);
+    w.failDispatch = false;
+    expect(w.runs).toEqual([]);
+    main(false, w.run);
+    expect(w.runs).toEqual([canary()]);
+    expect(w.tags).toHaveLength(2);
+  });
+
+  it('does nothing while a release runs or waits', () => {
+    const w = world();
+    w.active = [{ databaseId: 1, status: 'pending', headBranch: 'v2026.12.21' }];
+    main(false, w.run);
+    expect(w.calls).toHaveLength(1);
+  });
+});
+
+describe('release.yml', () => {
+  it('runs one release at a time and never drops a waiting one', () => {
+    // Without `queue: max` a third run cancels the waiting one, which may be a stable cut.
+    expect(workflow('release.yml').concurrency).toEqual({
+      group: 'release',
+      queue: 'max',
+      'cancel-in-progress': false,
+    });
   });
 });
 

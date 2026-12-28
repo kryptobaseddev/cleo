@@ -66,36 +66,29 @@ export function nextCanaryVersion(tags, now) {
  * @param {string[]} args - Arguments.
  * @returns {string} Trimmed stdout; a failure throws.
  */
-function run(cmd, args) {
+function exec(cmd, args) {
   return execFileSync(cmd, args, { encoding: 'utf8', timeout: 60_000 }).trim();
 }
 
 /**
- * @param {string} sha - Commit on main.
- * @returns {string | null} Why it is not proven, or null.
+ * One tick: finish a tagged canary that has no release run, else tag and start the next one.
+ *
+ * @param {boolean} dryRun - Print the choice without tagging or dispatching.
+ * @param {(cmd: string, args: string[]) => string} [run] - Runs a command; tests replace it.
  */
-function unprovenCommit(sha) {
-  const { workflow_runs: runs } = JSON.parse(
+export function main(dryRun, run = exec) {
+  const runs = (workflow, query, jq) =>
     run('gh', [
       'api',
-      `repos/{owner}/{repo}/actions/workflows/ci.yml/runs?head_sha=${sha}&event=push&branch=main&per_page=1`,
-    ]),
-  );
-  if (runs.length === 0) return 'no CI push run';
-  if (runs[0].status !== 'completed') return `CI ${runs[0].status}`;
-  const pages = JSON.parse(
-    run('gh', [
-      'api',
-      '--paginate',
-      '--slurp',
-      `repos/{owner}/{repo}/actions/runs/${runs[0].id}/jobs?per_page=100`,
-    ]),
-  );
-  return unproven(pages.flatMap((page) => page.jobs));
-}
+      `repos/{owner}/{repo}/actions/workflows/${workflow}/runs?${query}`,
+      ...['--jq', jq],
+    ]);
+  // A tag created with GITHUB_TOKEN starts no workflow; a dispatch does.
+  const dispatch = (version) => {
+    const tag = `v${version}`;
+    run('gh', ['workflow', 'run', 'release.yml', '--ref', tag, '-f', `version=${version}`]);
+  };
 
-/** @param {boolean} dryRun - Print the choice without tagging. */
-function main(dryRun) {
   const active = JSON.parse(
     run('gh', [
       ...['run', 'list', '--workflow', 'release.yml', '--limit', '30'],
@@ -105,6 +98,20 @@ function main(dryRun) {
   if (active) {
     const { databaseId, headBranch, status } = active;
     console.log(`No canary: release run ${databaseId} (${headBranch}) is ${status}`);
+    return;
+  }
+
+  const version = nextCanaryVersion(run('git', ['tag', '--list', 'v*']).split('\n'), new Date());
+  // A dispatch that failed leaves a tag that hides its commit from the search below.
+  const last = version.replace(/\d+$/, (n) => String(Number(n) - 1));
+  if (
+    !last.endsWith('.0') &&
+    runs('release.yml', `branch=v${last}&per_page=1`, '.total_count') === '0'
+  ) {
+    console.log(
+      `${dryRun ? 'Would start' : 'Starting'} v${last}: tagged, but it has no release run`,
+    );
+    if (!dryRun) dispatch(last);
     return;
   }
 
@@ -125,8 +132,36 @@ function main(dryRun) {
   ])
     .split('\n')
     .filter(Boolean);
+  if (unreleased.length === 0) {
+    console.log('No canary: every commit is released');
+    return;
+  }
+  // One list for all candidates, newest run first; jobs are read only for a run that can pass.
+  const pushes = JSON.parse(
+    runs(
+      'ci.yml',
+      'event=push&branch=main&per_page=50',
+      '[.workflow_runs[] | {id, head_sha, status, conclusion}]',
+    ),
+  );
   const sha = unreleased.find((candidate) => {
-    const reason = unprovenCommit(candidate);
+    const push = pushes.find((r) => r.head_sha === candidate);
+    let reason;
+    if (!push) reason = 'no CI push run';
+    else if (push.status !== 'completed') reason = `CI ${push.status}`;
+    else if (push.conclusion === 'cancelled') reason = 'CI cancelled';
+    else {
+      const jobs = run('gh', [
+        ...['api', '--paginate', `repos/{owner}/{repo}/actions/runs/${push.id}/jobs?per_page=100`],
+        ...['--jq', '.jobs[] | {name, conclusion}'],
+      ]);
+      reason = unproven(
+        jobs
+          .split('\n')
+          .filter(Boolean)
+          .map((line) => JSON.parse(line)),
+      );
+    }
     if (reason) console.log(`Skip ${candidate}: ${reason}`);
     return reason === null;
   });
@@ -135,7 +170,6 @@ function main(dryRun) {
     return;
   }
 
-  const version = nextCanaryVersion(run('git', ['tag', '--list', 'v*']).split('\n'), new Date());
   console.log(`${dryRun ? 'Would release' : 'Releasing'} ${sha} as ${version}`);
   if (dryRun) return;
 
@@ -151,14 +185,8 @@ function main(dryRun) {
     ...['api', '-X', 'POST', 'repos/{owner}/{repo}/git/refs'],
     ...['-f', `ref=refs/tags/${tag}`, '-f', `sha=${object.sha}`],
   ]);
-  // A tag created with GITHUB_TOKEN starts no workflow; a dispatch does.
-  const dispatch = ['workflow', 'run', 'release.yml', '--ref', tag, '-f', `version=${version}`];
-  try {
-    run('gh', dispatch);
-  } catch (err) {
-    console.error(`::error::${tag} has no release run. Start it: gh ${dispatch.join(' ')}`);
-    throw err;
-  }
+  // When this fails the job fails; the next tick starts the tag again.
+  dispatch(version);
 }
 
 if (isMain(import.meta.url)) main(process.argv.includes('--dry-run'));
