@@ -169,10 +169,7 @@ describe('one successful use against none', () => {
     expect((await budgetOrder(learned.root)).sort()).toEqual([RIVAL.id, USED.id]);
   });
 
-  // Known failure, T16113: text search returns raw rows with `quality_score`, while
-  // retrieveWithBudget reads `qualityScore` and falls back to 0.5 for every row.
-  // When T16113 is fixed this turns red: change `it.fails` to `it`.
-  it.fails('T16113: flips the order in retrieveWithBudget', async () => {
+  it('flips the order in retrieveWithBudget (T16113)', async () => {
     const learned = await runArm([RIVAL, USED], [SUCCESS]);
     expect(await budgetOrder(learned.root)).toEqual([USED.id, RIVAL.id]);
   });
@@ -182,6 +179,124 @@ describe('one successful use against none', () => {
     const settled = learnings(db);
     expect(recomputeDerivedQualities(db, NOW)).toEqual({ updated: 0, boosted: 0, penalized: 0 });
     expect(learnings(db)).toEqual(settled);
+  });
+});
+
+type MemoryTable = 'decisions' | 'learnings' | 'observations' | 'patterns';
+
+/** Add a row whose text, dates and citations are the same for every id of a table. */
+async function addTwin(
+  root: string,
+  table: MemoryTable,
+  id: string,
+  qualityScore: number | null,
+): Promise<void> {
+  const accessor = await getBrainAccessor(root);
+  const text = 'ledger rotation needs a lock';
+  const shared = {
+    id,
+    qualityScore,
+    citationCount: 3,
+    updatedAt: SEEDED_AT,
+    validAt: SEEDED_AT,
+  };
+  if (table === 'decisions') {
+    await accessor.addDecision({
+      ...shared,
+      type: 'technical',
+      decision: text,
+      rationale: 'synthetic',
+      confidence: 'medium',
+      createdAt: SEEDED_AT,
+    });
+  } else if (table === 'learnings') {
+    await accessor.addLearning({
+      ...shared,
+      insight: text,
+      source: 'synthetic',
+      confidence: 0.7,
+      createdAt: SEEDED_AT,
+    });
+  } else if (table === 'observations') {
+    await accessor.addObservation({
+      ...shared,
+      type: 'discovery',
+      title: text,
+      narrative: text,
+      createdAt: SEEDED_AT,
+    });
+  } else {
+    await accessor.addPattern({
+      ...shared,
+      type: 'workflow',
+      pattern: text,
+      context: 'synthetic',
+      extractedAt: SEEDED_AT,
+    });
+  }
+}
+
+/** Count LIKE searches; for the LIKE strategy, make every full-text query fail. */
+function searchBy(strategy: 'FTS' | 'LIKE', db: DatabaseSync): { likeReads: () => number } {
+  const prepare = db.prepare.bind(db);
+  let likeReads = 0;
+  vi.spyOn(db, 'prepare').mockImplementation((sql) => {
+    if (strategy === 'LIKE' && sql.includes(' MATCH ?')) throw new Error('FTS unavailable');
+    if (sql.includes(' LIKE ? OR ')) likeReads++;
+    return prepare(sql);
+  });
+  return { likeReads: () => likeReads };
+}
+
+describe.each(['FTS', 'LIKE'] as const)('stored quality in retrieveWithBudget, %s', (strategy) => {
+  describe.each<MemoryTable>([
+    'decisions',
+    'learnings',
+    'observations',
+    'patterns',
+  ])('%s', (table) => {
+    // Text search returns twins in one fixed order, so each case also runs with
+    // the ids swapped: only the stored quality can put a different one first.
+    it.each([
+      ['X-1', 'X-2'],
+      ['X-2', 'X-1'],
+    ])('scores by the stored value, null as 0.5, and hides a low one: %s first', async (high, low) => {
+      const root = await openStore();
+      await addTwin(root, table, 'X-1', high === 'X-1' ? 0.9 : 0.4);
+      await addTwin(root, table, 'X-2', high === 'X-2' ? 0.9 : 0.4);
+      await addTwin(root, table, 'X-null', null);
+      await addTwin(root, table, 'X-hidden', 0.2);
+      const { likeReads } = searchBy(strategy, await brain(root));
+
+      const { entries } = await retrieveWithBudget(root, QUERY, 5000);
+      expect(entries.map((entry) => entry.id)).toEqual([high, 'X-null', low]);
+      // Text match 0.5 * weight 0.5 * quality; a pattern gets 0.1 on top.
+      const boost = table === 'patterns' ? 0.1 : 0;
+      for (const [i, quality] of [0.9, 0.5, 0.4].entries()) {
+        expect(entries[i]?.score).toBeCloseTo(0.25 * quality + boost, 9);
+      }
+      expect(likeReads() > 0).toBe(strategy === 'LIKE');
+    });
+
+    it.each([
+      ['X-1', 'X-2'],
+      ['X-2', 'X-1'],
+    ])('one successful use puts %s before its twin', async (used, other) => {
+      const root = await openStore();
+      await addTwin(root, table, 'X-1', 0.6);
+      await addTwin(root, table, 'X-2', 0.6);
+      const db = await brain(root);
+      await trackMemoryUsage(root, used, true, 'T1', 'success');
+      expect(recomputeDerivedQualities(db, NOW).boosted).toBe(1);
+      expect(recomputeDerivedQualities(db, NOW).updated).toBe(0);
+      const { likeReads } = searchBy(strategy, db);
+
+      const { entries } = await retrieveWithBudget(root, QUERY, 5000);
+      expect(entries.map((entry) => entry.id)).toEqual([used, other]);
+      // A quality 0.05 higher, times the text score of 0.25.
+      expect((entries[0]?.score ?? 0) - (entries[1]?.score ?? 0)).toBeCloseTo(0.0125, 9);
+      expect(likeReads() > 0).toBe(strategy === 'LIKE');
+    });
   });
 });
 
