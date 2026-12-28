@@ -333,7 +333,7 @@ export function keyWhere(def: CaptureTableDef): string {
 }
 
 /** A bindable SQLite value for a decoded key part. */
-function bindable(v: WireValue): string | number | bigint | Uint8Array | null {
+export function bindable(v: WireValue): string | number | bigint | Uint8Array | null {
   if (v === null || typeof v === 'string' || typeof v === 'number') return v;
   if ('$i' in v) return BigInt(v.$i);
   if ('$r' in v) return Number(v.$r);
