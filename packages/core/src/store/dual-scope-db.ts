@@ -93,8 +93,10 @@ import {
   isStoreCorruption,
   openUnlessRestoring,
   readStoreDamageNotice,
+  restoreMarkerBlocks,
   storeCorruptError,
   storeHeldDamagedError,
+  storeSignature,
 } from './restore-marker.js';
 import {
   AC_UID_GRAVEYARD,
@@ -733,6 +735,8 @@ interface CacheEntry {
   handle: DualScopeDbHandle | null;
   nativeDb: DatabaseSync | null;
   initPromise: Promise<DualScopeDbHandle> | null;
+  /** {@link fileIdentity} of the file `nativeDb` opened. */
+  file?: string;
 }
 
 const _cache = new Map<CacheKey, CacheEntry>();
@@ -1265,6 +1269,54 @@ async function openSchemaAtHead(
   }
 }
 
+/** Which file a path names now: changes when another file is moved onto it. */
+function fileIdentity(path: string): string | undefined {
+  const stat = statSync(path, { throwIfNoEntry: false });
+  return stat && `${stat.dev}:${stat.ino}`;
+}
+
+/** Signature of each store {@link storeOpensClean} last found clean. */
+const _cleanStores = new Map<string, string>();
+
+/**
+ * Whether a new process would open this canonical store with nothing to repair, migrate or
+ * report. A long-lived process answers from handles it already holds, which never look at the
+ * file again, so it asks this first and leaves any doubt to a new process (T15847).
+ *
+ * @remarks Runs the read-only checks of an ordinary open on a separate connection, and only
+ * when the files changed since the last clean answer. Damage those checks do not read is not
+ * found here, nor by an ordinary open. A sound file moved onto the path is also refused while
+ * this process still has the earlier one open.
+ *
+ * @param scope - The store's scope.
+ * @param path - Its canonical path.
+ * @returns False when a new process would find work or damage, or when that is unknown.
+ */
+export async function storeOpensClean(scope: DualScope, path: string): Promise<boolean> {
+  if (readStoreDamageNotice(path) || heldStoreDamage(path) || restoreMarkerBlocks(path))
+    return false;
+  const open = _cache.get(cacheKey(scope, resolve(path)));
+  if (open?.nativeDb?.isOpen && open.file !== fileIdentity(path)) return false;
+  const signature = storeSignature(path);
+  if (_cleanStores.get(path) === signature) return true;
+  const { openCleoDbSnapshot } = await import('./open-cleo-db.js');
+  try {
+    const { db, close } = openCleoDbSnapshot(path);
+    try {
+      const folder = resolveCorePackageMigrationsFolder(migrationsSetName(scope));
+      const sync = { mode: resolveStoreSyncMode(scope, path), dbPath: path };
+      if (!(await withSchemaSnapshot(db, () => openSchemaAtHead(scope, db, folder, sync))))
+        return false;
+    } finally {
+      close();
+    }
+  } catch {
+    return false;
+  }
+  _cleanStores.set(path, signature);
+  return true;
+}
+
 /** The store's live schema cookie: any committed schema change moves it. */
 function liveSchemaVersion(nativeDb: DatabaseSync): number {
   const row = nativeDb.prepare('PRAGMA main.schema_version').get() as { schema_version: number };
@@ -1688,6 +1740,7 @@ export async function openDualScopeDbAtPath(
       // T13258: constructNativeDb never opens a store file a restore is replacing.
       await assertStoreUsable(normalizedPath);
       const nativeDb = constructNativeDb(normalizedPath);
+      const file = fileIdentity(normalizedPath);
       openingNative = nativeDb;
 
       // constructNativeDb applied the canonical pragmas (T11829) and the T12687
@@ -1867,6 +1920,7 @@ export async function openDualScopeDbAtPath(
           entry.initPromise = null;
           entry.handle = built;
           entry.nativeDb = nativeDb;
+          entry.file = file;
           published = true;
         }
 

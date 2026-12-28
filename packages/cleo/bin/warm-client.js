@@ -11,8 +11,8 @@
  * path cannot answer before any output: no daemon, no token, a refused
  * request (auth, version skew, stale install, unsupported verb, closing), a
  * socket path the platform cannot bind, or no answer within the first-byte
- * timeout. Only read commands are sent, so a request the client abandoned and
- * the daemon still runs is harmless.
+ * timeout. Context reads acknowledge a dispatch offer before the daemon
+ * can execute. After that acknowledgment a lost reply is a failure.
  *
  * On a miss, task reads (never version or help probes) start a daemon
  * detached for later calls ({@link autostartWarmDaemon}, T15091) and still
@@ -30,18 +30,28 @@ import { connect } from 'node:net';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { getWarmSocketKey, getWarmSocketPath } from '@cleocode/paths';
-import { isWarmCommand } from './warm-commands.js';
+import { isContextRead, isWarmCommand } from './warm-commands.js';
 
 export { WARM_COMMANDS } from './warm-commands.js';
 
 /** Must equal WARM_PROTOCOL_VERSION in src/cli/warm/protocol.ts. */
 export const WARM_PROTOCOL_VERSION = 2;
 /** Frame kinds; must equal WARM_FRAME_* in src/cli/warm/protocol.ts. */
-export const WARM_FRAMES = Object.freeze({ stdout: 1, stderr: 2, exit: 3, refuse: 4 });
+export const WARM_FRAMES = Object.freeze({ stdout: 1, stderr: 2, exit: 3, refuse: 4, dispatch: 5 });
 /** Longest Unix socket path every supported platform binds (macOS sun_path is 104 bytes). */
 const MAX_SOCKET_PATH = 103;
 /** Default wait for the daemon's first frame before falling back. */
 const DEFAULT_FIRST_FRAME_MS = 3000;
+/** Match the native client. E_WARM_TIMEOUT and malformed frames do not prove refusal. */
+const BEFORE_DISPATCH = new Set([
+  'E_WARM_AUTH',
+  'E_WARM_VERSION',
+  'E_WARM_PROTOCOL',
+  'E_WARM_BAD_REQUEST',
+  'E_WARM_UNSUPPORTED',
+  'E_WARM_CLOSING',
+  'E_WARM_STALE',
+]);
 /** Must equal WARM_LOCK_STALE_MS in src/cli/warm/lifecycle.ts. */
 export const WARM_LOCK_STALE_MS = 30_000;
 /** Must equal WARM_DAEMON_HEAP_MB in src/cli/warm/lifecycle.ts. */
@@ -361,6 +371,7 @@ export async function tryWarmCli(args, opts = {}) {
   return new Promise((resolve) => {
     const socket = connect(paths.socket);
     let started = false;
+    const context = isContextRead(args);
     let settled = false;
     let pending = Buffer.alloc(0);
     const settle = (/** @type {number | null} */ value) => {
@@ -392,11 +403,13 @@ export async function tryWarmCli(args, opts = {}) {
       stderr.write(Buffer.from('[cleo] warm daemon connection lost before the command finished\n'));
       settle(1);
     };
-    const timer = setTimeout(() => {
-      if (!started) settle(null);
-    }, firstFrameMs);
-    socket.once('connect', () => socket.write(JSON.stringify(request) + '\n'));
+    let timer = setTimeout(() => lost(undefined), firstFrameMs);
+    socket.once('connect', () => {
+      if (settled) return;
+      socket.write(JSON.stringify(request) + '\n');
+    });
     socket.on('data', (chunk) => {
+      if (settled) return;
       pending = pending.length ? Buffer.concat([pending, chunk]) : chunk;
       while (pending.length >= 5) {
         const kind = pending.readUInt8(0);
@@ -404,13 +417,23 @@ export async function tryWarmCli(args, opts = {}) {
         if (pending.length < 5 + length) break;
         const payload = pending.subarray(5, 5 + length);
         pending = pending.subarray(5 + length);
-        if (kind === WARM_FRAMES.stdout || kind === WARM_FRAMES.stderr) {
+        if (kind === WARM_FRAMES.dispatch && !length && context && !started) {
+          // Commit before the ACK can leave. No disconnect or timeout can now replay.
+          started = true;
+          clearTimeout(timer);
+          timer = setTimeout(() => lost(undefined), 30_000);
+          socket.write('+');
+        } else if (kind === WARM_FRAMES.stdout || kind === WARM_FRAMES.stderr) {
+          if (!started) clearTimeout(timer);
           started = true;
           (kind === WARM_FRAMES.stdout ? stdout : stderr).write(payload);
         } else if (kind === WARM_FRAMES.exit) {
-          const code = Number(payload.toString('utf8'));
-          return settle(Number.isInteger(code) ? code : 1);
+          const code = payload.toString('utf8');
+          return settle(/^\d{1,3}$/.test(code) && Number(code) <= 255 ? Number(code) : 1);
+        } else if (kind === WARM_FRAMES.refuse && !started && BEFORE_DISPATCH.has(payload.toString('utf8'))) {
+          return settle(null);
         } else {
+          if (context && !started) return settle(1);
           return lost(undefined);
         }
       }

@@ -44,6 +44,32 @@ const WARM_COMMANDS: [&str; 7] = [
     "--version",
     "--help",
 ];
+/// Must equal MEMORY_READ_FLAGS in warm-commands.js (T16149).
+#[cfg(unix)]
+const MEMORY_READ_FLAGS: [&str; 22] = [
+    "--type",
+    "--docs",
+    "--no-docs",
+    "--history",
+    "--pattern-type",
+    "--min-confidence",
+    "--actionable",
+    "--limit",
+    "--include-partial",
+    "--no-include-partial",
+    "--exact-only",
+    "--compact",
+    "--agent",
+    "--json",
+    "--human",
+    "--quiet",
+    "--field",
+    "--fields",
+    "--mvi",
+    "--full",
+    "--output",
+    "--summary",
+];
 /// Longest Unix socket path every supported platform binds.
 const MAX_SOCKET_PATH: usize = 103;
 /// Strict upper bound (bytes) on every hash-shortened warm socket path (T15741).
@@ -361,7 +387,21 @@ fn offline(arg: &str) -> Option<String> {
     }
 }
 
-/// Only the passive lead view is eligible within the session family (T15594).
+/// `memory find` and `memory fetch` with nothing but flags known to read.
+#[cfg(unix)]
+fn is_memory_read(args: &[String]) -> bool {
+    let [_, read, rest @ ..] = args else {
+        return false;
+    };
+    (read == "find" || read == "fetch")
+        && !rest.is_empty()
+        && rest.iter().all(|arg| {
+            let flag = arg.split('=').next().unwrap_or_default();
+            !arg.starts_with('-') || MEMORY_READ_FLAGS.contains(&flag)
+        })
+}
+
+/// Exact passive lead view (T15594).
 /// Match bin/warm-commands.js, including the fixed-size base64url digest.
 #[cfg(unix)]
 fn is_warm_lead_read(args: &[String]) -> bool {
@@ -582,7 +622,15 @@ fn warm(args: &[String], started_ms: u128, prime: &mut bool) -> Option<u8> {
         return None;
     }
     let verb = args.first()?;
-    if (!WARM_COMMANDS.contains(&verb.as_str()) && !is_warm_lead_read(args))
+    // Match isContextRead in warm-commands.js. Never admit an entire command family.
+    let context = match verb.as_str() {
+        "briefing" => !args.iter().skip(1).any(|arg| arg == "inject"),
+        "session" => args.get(1).is_some_and(|arg| arg == "status"),
+        "docs" => args.get(1).is_some_and(|arg| arg == "fetch") && args.len() >= 3,
+        "memory" => is_memory_read(args),
+        _ => false,
+    };
+    if (!context && !WARM_COMMANDS.contains(&verb.as_str()) && !is_warm_lead_read(args))
         || args.iter().skip(1).any(|a| a == "--help" || a == "-h")
     {
         return None;
@@ -651,9 +699,9 @@ fn warm(args: &[String], started_ms: u128, prime: &mut bool) -> Option<u8> {
         Unusable(String),
     }
 
-    // A full Unix socket backlog can block even connect(). Only the main thread
-    // writes output, so a timeout can safely exec the direct CLI.
-    let (tx, rx) = std::sync::mpsc::sync_channel(1);
+    // The reader may acknowledge dispatch only once the waiting caller takes
+    // the offer. A timeout racing that handoff drops rx, preventing a second run.
+    let (tx, rx) = std::sync::mpsc::sync_channel(0);
     let connect_path = socket_path.clone();
     std::thread::Builder::new()
         .spawn(move || {
@@ -675,8 +723,12 @@ fn warm(args: &[String], started_ms: u128, prime: &mut bool) -> Option<u8> {
                 return;
             }
             while let Some(frame) = read_frame(&mut stream) {
-                let done = frame.0 >= 3;
+                let offer = context && frame.0 == 5 && frame.1.is_empty();
+                let done = frame.0 >= 3 && !offer;
                 if tx.send(WarmEvent::Frame(frame)).is_err() || done {
+                    break;
+                }
+                if offer && stream.write_all(b"+").is_err() {
                     break;
                 }
             }
@@ -705,6 +757,7 @@ fn warm(args: &[String], started_ms: u128, prime: &mut bool) -> Option<u8> {
             Err(_) => return lost(started, &mut err),
         };
         match kind {
+            5 if context && !started && payload.is_empty() => started = true,
             1 | 2 => {
                 started = true;
                 let sink: &mut dyn Write = if kind == 1 { &mut out } else { &mut err };
@@ -720,7 +773,21 @@ fn warm(args: &[String], started_ms: u128, prime: &mut bool) -> Option<u8> {
                     .and_then(|s| s.parse().ok())
                     .or_else(|| lost(started, &mut err));
             }
-            _ => return lost(started, &mut err),
+            4 if !started
+                && matches!(
+                    payload.as_slice(),
+                    b"E_WARM_AUTH"
+                        | b"E_WARM_VERSION"
+                        | b"E_WARM_PROTOCOL"
+                        | b"E_WARM_BAD_REQUEST"
+                        | b"E_WARM_UNSUPPORTED"
+                        | b"E_WARM_CLOSING"
+                        | b"E_WARM_STALE"
+                ) =>
+            {
+                return None;
+            }
+            _ => return lost(started || context, &mut err),
         }
     }
 }
@@ -743,7 +810,7 @@ fn warm(_args: &[String], _started_ms: u128, _prime: &mut bool) -> Option<u8> {
     None
 }
 
-/// A broken stream: before output, fall back; after it, report and fail.
+/// After acknowledging dispatch or relaying output, a broken stream cannot be replayed.
 fn lost(started: bool, err: &mut dyn Write) -> Option<u8> {
     if !started {
         return None;

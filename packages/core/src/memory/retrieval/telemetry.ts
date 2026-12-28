@@ -37,12 +37,11 @@ export async function scheduleRetrievalTelemetry(
   const ids = [...entryIds];
   return worktreeScope.run(scope, async () => {
     const sessionId = await getCurrentSessionId(scope.worktreeRoot);
-    trackBackgroundOp(
-      () =>
-        worktreeScope.run(scope, () =>
-          logRetrieval(scope.worktreeRoot, query, ids, source, tokensUsed, sessionId),
-        ),
-      scope.execution,
-    );
+    const write = () =>
+      worktreeScope.run(scope, () =>
+        logRetrieval(scope.worktreeRoot, query, ids, source, tokensUsed, sessionId),
+      );
+    if (scope.deferUntilResponse) scope.deferUntilResponse('retrieval log', write);
+    else trackBackgroundOp(write, scope.execution);
   });
 }

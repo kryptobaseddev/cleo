@@ -1033,7 +1033,9 @@ export function matchConjunctiveFirst<T>(
 
 /**
  * Reset the cached FTS5 availability flag and the initialized-path marker.
- * Used in tests to force re-detection and a rebuild on the next search.
+ * Forces re-detection, and a rebuild if an index is stale, on the next search:
+ * in tests, and for each warm daemon request, which must answer as a new
+ * process does (T16149).
  *
  * @task T12101 — also clears the per-path rebuild marker (was a
  * process-wide boolean before T12101).

@@ -18,14 +18,14 @@
  *   a {@link WarmExit} sentinel instead of ending the daemon).
  *
  * Requests run one at a time, each under a deadline: a request still running
- * at its deadline is answered (a refusal when it wrote nothing, so the client
- * falls back; else exit 1) and the daemon closes, so a hung command can never
+ * at its deadline gets exit 1 (or a refusal for a replayable command with no
+ * output) and the daemon closes, so a hung command can never
  * wedge the queue behind it. Reads are never stale: every SQLite statement
  * sees the latest committed write of any other process (WAL), and the store
  * handles are the only state kept between requests that a write can change.
  *
- * Refusals ({@link WARM_FRAME_REFUSE}) are sent only before the first output
- * byte, so the client can always fall back to the direct path silently.
+ * For a context read, a refusal ({@link WARM_FRAME_REFUSE}) guarantees
+ * that the command was never dispatched.
  *
  * @task T15090
  */
@@ -43,13 +43,15 @@ import {
 } from 'node:fs';
 import { createServer, type Server, type Socket } from 'node:net';
 import { dirname } from 'node:path';
+import type { WorktreeScope } from '@cleocode/core/project-scope';
 import { CALLER_START_KEY } from '@cleocode/core/sessions/terminal-identity.js';
-import { isWarmCommand } from '../../../bin/warm-commands.js';
+import { isContextRead, isWarmCommand } from '../../../bin/warm-commands.js';
 import { warmGuard } from '../../../bin/warm-lock.js';
 import { socketIsLive } from './lifecycle.js';
 import {
   checkWarmRequestShape,
   encodeWarmFrame,
+  WARM_FRAME_DISPATCH,
   WARM_FRAME_EXIT,
   WARM_FRAME_REFUSE,
   WARM_FRAME_STDERR,
@@ -77,8 +79,10 @@ export interface WarmServerOptions {
   readonly tokenPath: string;
   /** The daemon's `@cleocode/cleo` version; requests from another version are refused. */
   readonly version: string;
-  /** Runs the CLI for the current request (argv, env and cwd are already applied). */
-  readonly run: () => Promise<void>;
+  /** Check whether a context read can run passively before offering dispatch. */
+  readonly preflight?: () => Promise<boolean>;
+  /** Run an admitted request, optionally scheduling writes after the reply. */
+  readonly run: (deferUntilResponse?: WorktreeScope['deferUntilResponse']) => Promise<void>;
   /** Value `process.argv[1]` takes during a request (the CLI entry path). */
   readonly entryPath: string;
   /** Files whose change (an upgrade in place of the CLI or core) makes the daemon refuse and exit. */
@@ -108,6 +112,8 @@ interface RequestScope {
   readonly socket: Socket;
   readonly ppid: number;
   readonly ppidStart: string;
+  /** No caller-visible output is allowed until the client acknowledges dispatch. */
+  phase: 'preflight' | 'noisy' | 'running';
   /** Whether any output frame was sent (a refusal is possible only before). */
   wrote: boolean;
   done: boolean;
@@ -137,7 +143,9 @@ function virtualiseProcess(): void {
     const routed = (chunk: Uint8Array | string, ...rest: unknown[]): boolean => {
       const scope = requestScope.getStore();
       if (!scope) return original(chunk, ...rest);
-      if (!scope.done && !scope.socket.destroyed) {
+      if (scope.phase !== 'running') {
+        scope.phase = 'noisy';
+      } else if (!scope.done && !scope.socket.destroyed) {
         const encoding = typeof rest[0] === 'string' ? (rest[0] as BufferEncoding) : 'utf8';
         const bytes = typeof chunk === 'string' ? Buffer.from(chunk, encoding) : chunk;
         scope.wrote = true;
@@ -348,11 +356,16 @@ export async function startWarmServer(opts: WarmServerOptions): Promise<WarmServ
   const server: Server = createServer((socket) => {
     resetIdle();
     let buffered = '';
-    socket.on('data', (chunk: Buffer) => {
-      buffered += chunk.toString('utf8');
+    socket.setEncoding('utf8');
+    socket.on('data', (chunk: string) => {
+      buffered += chunk;
       const nl = buffered.indexOf('\n');
       if (nl < 0) {
-        if (buffered.length > 1_048_576) refuse(socket, 'E_WARM_BAD_REQUEST');
+        if (buffered.length > 1_048_576) {
+          // A refusal promises that no later chunk can dispatch this request.
+          socket.removeAllListeners('data');
+          refuse(socket, 'E_WARM_BAD_REQUEST');
+        }
         return;
       }
       const line = buffered.slice(0, nl);
@@ -388,6 +401,31 @@ export async function startWarmServer(opts: WarmServerOptions): Promise<WarmServ
     socket.end(encodeWarmFrame(WARM_FRAME_REFUSE, code));
   }
 
+  /** Whether `work` is still unsettled at the request deadline. */
+  async function overruns(work: Promise<void>): Promise<boolean> {
+    let deadline: NodeJS.Timeout | undefined;
+    const late = await Promise.race([
+      work.then(() => false),
+      new Promise<boolean>((r) => {
+        deadline = setTimeout(() => r(true), requestTimeoutMs);
+      }),
+    ]);
+    clearTimeout(deadline);
+    return late;
+  }
+
+  /** A timed-out caller cannot ACK a queued request, even across a socket close race. */
+  async function confirmDispatch(scope: RequestScope): Promise<boolean> {
+    const { socket } = scope;
+    if (opts.preflight && !(await opts.preflight())) return false;
+    if (scope.phase !== 'preflight' || scope.done || socket.destroyed) return false;
+    return new Promise((resolve) => {
+      socket.once('close', () => resolve(false));
+      socket.once('data', (ack: string) => resolve(ack === '+'));
+      socket.write(encodeWarmFrame(WARM_FRAME_DISPATCH, ''));
+    });
+  }
+
   /** Run one request with the caller's process view, then restore the daemon's. */
   async function serve(request: WarmRequest, socket: Socket): Promise<void> {
     if (socket.destroyed) return;
@@ -397,13 +435,22 @@ export async function startWarmServer(opts: WarmServerOptions): Promise<WarmServ
       void close('stale');
       return;
     }
+    const context = isContextRead(request.argv);
+    const afterResponse: Array<{
+      readonly name: string;
+      readonly work: () => Promise<void>;
+      state: 'not started' | 'unfinished' | 'settled';
+    }> = [];
+    // Set at a deadline: this caller's work may still run, and nothing more may start.
+    let abandoned = false;
     let finish: (code: number) => void = () => {};
     const finished = new Promise<void>((resolve) => {
       finish = (code: number) => {
         if (scope.done) return;
         scope.done = true;
         scope.exitCode = code;
-        socket.end(encodeWarmFrame(WARM_FRAME_EXIT, String(code)));
+        if (scope.phase !== 'running') refuse(socket, 'E_WARM_UNSUPPORTED');
+        else socket.end(encodeWarmFrame(WARM_FRAME_EXIT, String(code)));
         resolve();
       };
     });
@@ -411,6 +458,7 @@ export async function startWarmServer(opts: WarmServerOptions): Promise<WarmServ
       socket,
       ppid: request.ppid,
       ppidStart: request.ppidStart,
+      phase: context ? 'preflight' : 'running',
       wrote: false,
       done: false,
       exitCode: 0,
@@ -426,29 +474,38 @@ export async function startWarmServer(opts: WarmServerOptions): Promise<WarmServ
     try {
       process.chdir(request.cwd);
       process.argv = [process.execPath, opts.entryPath, ...request.argv];
-      const ran = requestScope.run(scope, () =>
-        opts.run().then(
-          () => scope.finish(normaliseExitCode(process.exitCode)),
-          (error: unknown) => {
-            if (error instanceof WarmExit) return;
-            const message = error instanceof Error ? (error.stack ?? error.message) : String(error);
-            process.stderr.write(`[cleo warm] request failed: ${message}\n`);
-            scope.finish(1);
-          },
-        ),
-      );
-      let deadline: NodeJS.Timeout | undefined;
-      const timedOut = await Promise.race([
-        finished.then(() => false),
-        new Promise<boolean>((r) => {
-          deadline = setTimeout(() => r(true), requestTimeoutMs);
-        }),
-      ]);
-      clearTimeout(deadline);
-      if (timedOut) {
+      const ran = requestScope.run(scope, async () => {
+        try {
+          if (context) {
+            if (!(await confirmDispatch(scope)) || scope.done || scope.phase !== 'preflight')
+              return scope.finish(1);
+            scope.phase = 'running';
+          }
+          await opts.run(
+            context
+              ? (name, work) =>
+                  afterResponse.push({
+                    name,
+                    work: AsyncLocalStorage.bind(work),
+                    state: 'not started',
+                  })
+              : undefined,
+          );
+          scope.finish(normaliseExitCode(process.exitCode));
+        } catch (error) {
+          if (error instanceof WarmExit) return;
+          const message = error instanceof Error ? (error.stack ?? error.message) : String(error);
+          process.stderr.write(`[cleo warm] request failed: ${message}\n`);
+          scope.finish(1);
+        }
+      });
+      if (await overruns(finished)) {
         // The command still runs and holds the process: answer the caller,
         // then close, so nothing waits behind it.
-        if (!scope.wrote) {
+        abandoned = true;
+        if (scope.phase !== 'running') {
+          scope.finish(1);
+        } else if (!scope.wrote && !context) {
           scope.done = true;
           refuse(socket, 'E_WARM_TIMEOUT');
         } else {
@@ -471,18 +528,58 @@ export async function startWarmServer(opts: WarmServerOptions): Promise<WarmServ
         scope.finish(1);
       }
     } finally {
+      // The response is complete. Settle optional work before another caller can
+      // replace cwd and process.env. A failed job can never change the exit code.
+      if (afterResponse.length) {
+        const settle = async () => {
+          if (!socket.destroyed && !socket.writableFinished) {
+            await new Promise<void>((resolve) => {
+              socket.once('finish', resolve);
+              socket.once('close', () => resolve());
+            });
+          }
+          if (abandoned) return;
+          await Promise.all(
+            afterResponse.map(async (job) => {
+              job.state = 'unfinished';
+              try {
+                await job.work();
+              } catch {
+                // Optional work: the caller already has its answer.
+              }
+              job.state = 'settled';
+            }),
+          );
+        };
+        // Like a hung command, a hung job or a caller that never reads ends the daemon.
+        if (await overruns(settle())) {
+          abandoned = true;
+          socket.destroy();
+          void close('request-timeout');
+        }
+        const dropped = afterResponse.filter((job) => job.state !== 'settled');
+        if (dropped.length)
+          process.stderr.write(
+            `[cleo warm] dropped after ${requestTimeoutMs} ms: ${dropped.map((job) => `${job.name} (${job.state})`).join(', ')}\n`,
+          );
+      }
       process.exitCode = undefined;
-      process.argv = savedArgv;
-      swapEnv(savedEnv);
       restoreOut();
       restoreErr();
-      try {
-        process.chdir(savedCwd);
-      } catch {
-        // The daemon's own cwd vanished; nothing resolves against it.
+      // Abandoned work keeps its caller's view: this daemon is closing and serves nobody else.
+      if (!abandoned) {
+        process.argv = savedArgv;
+        swapEnv(savedEnv);
+        try {
+          process.chdir(savedCwd);
+        } catch {
+          // The daemon's own cwd vanished; nothing resolves against it.
+        }
       }
-      served++;
-      opts.onServed?.(served);
+      if (scope.phase === 'running') {
+        served++;
+        opts.onServed?.(served);
+      }
       resetIdle();
       if (process.memoryUsage().rss / 1_048_576 > maxRssMb) void close('memory');
     }

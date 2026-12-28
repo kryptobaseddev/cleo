@@ -10,7 +10,7 @@
 //! arguments and `CLEO_WARM`, and exits 7.
 #![cfg(unix)]
 
-use std::io::{BufRead, BufReader, Write};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::UnixListener;
 use std::path::{Path, PathBuf};
@@ -226,10 +226,72 @@ fn falls_back_when_the_daemon_never_answers() {
 }
 
 #[test]
+fn queued_context_read_falls_back_without_an_offer() {
+    let f = Fixture::new();
+    let daemon = f.daemon(None);
+    let out = f.run(&["briefing"]);
+    assert_eq!(out.status.code(), Some(7));
+    assert!(String::from_utf8_lossy(&out.stdout).ends_with(" briefing\nCLEO_WARM=0\n"));
+    daemon.join().unwrap();
+}
+
+#[test]
+fn accepted_context_reads_wait_past_the_queue_deadline_and_never_replay() {
+    for args in [
+        &["briefing"][..],
+        &["session", "status"],
+        &["docs", "fetch", "example"],
+        &["memory", "find", "two words", "--limit=0"],
+        &["memory", "fetch", "O-1", "--field", "/data/results"],
+    ] {
+        let f = Fixture::new();
+        let listener = UnixListener::bind(f.socket()).unwrap();
+        let daemon = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut line = String::new();
+            let mut reader = BufReader::new(stream.try_clone().unwrap());
+            reader.read_line(&mut line).unwrap();
+            stream.write_all(&frame(5, b"")).unwrap();
+            let mut ack = [0];
+            reader.read_exact(&mut ack).unwrap();
+            assert_eq!(&ack, b"+");
+            let request: serde_json::Value = serde_json::from_str(&line).unwrap();
+            if request["argv"][0] == "briefing" {
+                std::thread::sleep(std::time::Duration::from_millis(350));
+                stream.write_all(&frame(3, b"0")).unwrap();
+            }
+            request
+        });
+        let out = f.run(args);
+        let expected = if args[0] == "briefing" { 0 } else { 1 };
+        assert_eq!(out.status.code(), Some(expected), "{args:?}");
+        assert!(out.stdout.is_empty());
+        assert_eq!(daemon.join().unwrap()["argv"], serde_json::json!(args));
+    }
+}
+
+#[test]
+fn only_a_pre_dispatch_refusal_allows_replay_of_context_reads() {
+    for (reason, code) in [("E_WARM_VERSION", 7), ("E_WARM_TIMEOUT", 1), ("bogus", 1)] {
+        let f = Fixture::new();
+        let daemon = f.daemon(Some(frame(4, reason.as_bytes())));
+        assert_eq!(f.run(&["briefing"]).status.code(), Some(code));
+        daemon.join().unwrap();
+    }
+}
+
+#[test]
 fn never_sends_a_verb_the_daemon_does_not_serve() {
     let f = Fixture::new();
-    let out = f.run(&["add", "x"]);
-    assert_eq!(out.status.code(), Some(7));
+    for args in [
+        &["add", "x"][..],
+        &["memory", "find"],
+        &["memory", "observe", "x"],
+        &["memory", "find", "x", "--unknown=1"],
+        &["memory", "fetch", "O-1", "--session", "ses_example"],
+    ] {
+        assert_eq!(f.run(args).status.code(), Some(7), "{args:?}");
+    }
     assert!(!f.socket().exists());
 }
 

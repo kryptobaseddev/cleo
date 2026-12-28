@@ -9,6 +9,7 @@
  * @epic T5149
  */
 
+import { worktreeScope } from '../project-scope.js';
 import { getBrainAccessor } from '../store/memory-accessor.js';
 import { typedAll } from '../store/typed-query.js';
 import { embedText, getEmbeddingProvider, isEmbeddingAvailable } from './brain-embedding.js';
@@ -105,7 +106,10 @@ export async function searchSimilarWithStatus(
   if (sqliteExtensionLoadingUnsupported()) {
     return { results: [], unavailable: SQLITE_WITHOUT_EXTENSIONS_REASON };
   }
-  if (!isEmbeddingAvailable()) return { results: [], unavailable: 'no embedding provider' };
+  // Opening a store registers a provider late, so a warm request may meet one that a new
+  // process does not have here yet. Goes when T16150 is fixed.
+  if (worktreeScope.getStore()?.withoutVectorSearch || !isEmbeddingAvailable())
+    return { results: [], unavailable: 'no embedding provider' };
 
   const maxResults = limit ?? 10;
 
