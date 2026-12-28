@@ -26,7 +26,6 @@ import type {
   SyncCatalog,
   SyncCatalogTable,
   SyncColumn,
-  SyncDisplayIdMention,
   SyncForeignKey,
   SyncIdentity,
   SyncKeyClash,
@@ -49,10 +48,8 @@ const KEY_CLASHES: Readonly<
   project: {
     tasks_tasks: { idempotency_key: 'refuse' },
     tasks_task_acceptance_criteria: {
-      // The AC number: every local writer allocates max + 1 (tasks/ac-table.ts).
-      // A device still voids a received clash (T15958).
-      'task_id,ordinal': 'next-free',
-      // A text criterion's source key spells its ordinal, so it moves with it.
+      // T16060 is changing what a device does here: answer it when that lands.
+      'task_id,ordinal': 'undecided, T16060',
       'task_id,source_key': 'refuse',
     },
     tasks_evidence_ac_bindings: { 'evidence_atom_id,ac_id,binding_type': 'refuse' },
@@ -68,28 +65,6 @@ const KEY_CLASHES: Readonly<
   global: {
     brain_observations: { idempotency_key: 'refuse' },
   },
-};
-
-/**
- * Texts a device rewrites when it renumbers a row, by the numbered table
- * (`repointDecisionReferencesNative` and `rederiveAcIdsNative` in
- * `sqlite-data-accessor.ts`). A scope without the column's table leaves it out.
- */
-const DISPLAY_ID_MENTIONS: Readonly<Record<string, readonly SyncDisplayIdMention[]>> = {
-  tasks_tasks: [
-    {
-      table: 'tasks_task_acceptance_criteria',
-      column: 'source_key',
-      before: 'child:',
-      whole: true,
-    },
-  ],
-  brain_decisions: [
-    { table: 'brain_page_nodes', column: 'id', before: 'decision:', whole: true },
-    { table: 'brain_page_edges', column: 'from_id', before: 'decision:', whole: true },
-    { table: 'brain_page_edges', column: 'to_id', before: 'decision:', whole: true },
-    { table: 'tasks_tasks', column: 'verification_json', before: 'decision:', whole: false },
-  ],
 };
 
 interface ColumnRow {
@@ -139,28 +114,13 @@ function columnsOf(
   );
 }
 
-function identityOf(
-  db: DatabaseSync,
-  scope: TableScope,
-  spec: RowIdentitySpec,
-  report: Report,
-): SyncIdentity {
+function identityOf(spec: RowIdentitySpec): SyncIdentity {
   const displayId = DISPLAY_KEYS[spec.table];
-  const mentions = (DISPLAY_ID_MENTIONS[spec.table] ?? []).filter((m) =>
-    rowIdentitySpec(scope, m.table),
-  );
-  for (const m of mentions) {
-    if (!tableInfo(db, m.table).some((c) => c.name === m.column)) {
-      report(`DISPLAY_ID_MENTIONS names ${m.table}.${m.column}, which does not exist`);
-    }
-  }
   return {
     kind: spec.kind,
     key: spec.key,
     ...(spec.localKey ? { localKey: spec.localKey } : {}),
-    ...(displayId
-      ? { displayId: { ...displayId, ...(mentions.length > 0 ? { mentions } : {}) } }
-      : {}),
+    ...(displayId ? { displayId } : {}),
     ...(spec.symmetric ? { symmetric: spec.symmetric } : {}),
     ...(spec.localWhenNull ? { localWhenNull: spec.localWhenNull } : {}),
     ...(spec.localUnlessFirst ? { localUnlessFirst: spec.localUnlessFirst } : {}),
@@ -345,7 +305,7 @@ function rowsTable(
     sync: 'rows',
     class: cls.class,
     ...(rowRouting ? { rowRouting: { column: rowRouting.column, routes: rowRouting.routes } } : {}),
-    identity: identityOf(db, scope, spec, report),
+    identity: identityOf(spec),
     ...(def.appendOnly ? { appendOnly: true } : {}),
     columns: columnsOf(scope, def, spec, info),
     ...(def.retired ? { retired: [...def.retired].sort() } : {}),

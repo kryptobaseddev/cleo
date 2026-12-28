@@ -98,8 +98,14 @@ export interface SyncForeignKey {
  * - `suffix-uid`: the row with the greater uid takes
  *   `<value>-<last 8 hex digits of its uid>`.
  * - `refuse`: the later write does not stand.
+ * - `undecided, T<number>`: that task settles it. Do not guess an answer.
  */
-export type SyncKeyClash = 'same-row' | 'next-free' | 'suffix-uid' | 'refuse';
+export type SyncKeyClash =
+  | 'same-row'
+  | 'next-free'
+  | 'suffix-uid'
+  | 'refuse'
+  | `undecided, T${number}`;
 
 /** A primary key or UNIQUE index that holds across devices. */
 export interface SyncUniqueKey {
@@ -109,24 +115,12 @@ export interface SyncUniqueKey {
   readonly onClash: SyncKeyClash;
 }
 
-/** A column that spells a display id inside a longer text, for example `decision:D001`. */
-export interface SyncDisplayIdMention {
-  readonly table: string;
-  readonly column: string;
-  /** The text before the id. */
-  readonly before: string;
-  /** Whether the column holds only that text, or has it anywhere in a longer one. */
-  readonly whole: boolean;
-}
-
 /** A counter display id, for example `T001`. */
 export interface SyncDisplayId {
   readonly column: string;
   readonly prefix: string;
   /** Minimum digits, zero-padded. */
   readonly width: number;
-  /** What a renumbering rewrites besides the references. */
-  readonly mentions?: readonly SyncDisplayIdMention[];
 }
 
 /** How rows of a table are told apart. */

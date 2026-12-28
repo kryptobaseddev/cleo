@@ -978,23 +978,6 @@ function exempt(
   return Object.fromEntries(tables.map((table) => [table, exemption]));
 }
 
-/** A table whose local key is a counter display id. */
-export interface DisplayKeyTable {
-  /** The key column. */
-  readonly column: string;
-  /** Prefix of the counter (`T`, `D`, `SN-`). */
-  readonly prefix: string;
-  /** Minimum digits (zero-padded). */
-  readonly width: number;
-}
-
-/** Tables whose key the origin re-mints when two devices allocate it (T13405). */
-export const DISPLAY_KEYS: Readonly<Record<string, DisplayKeyTable>> = {
-  tasks_tasks: { column: 'id', prefix: 'T', width: 3 },
-  brain_decisions: { column: 'id', prefix: 'D', width: 3 },
-  brain_sticky_notes: { column: 'id', prefix: 'SN-', width: 3 },
-};
-
 /**
  * Bare tables the twin collapse DRAINS into their prefixed twin (T13115,
  * T13777, T14399), bare name → twin name. Kept here, a module every open already loads, so
@@ -1337,3 +1320,20 @@ export function rowIdentityColumns(scope: TableScope, table: string): string[] {
     ...(spec.storedRefUids ?? []).map((ref) => ref.column),
   ];
 }
+
+/** A table whose local key is a counter display id. */
+export interface DisplayKeyTable {
+  /** The key column. */
+  readonly column: string;
+  /** Prefix of the counter (`T`, `D`, `SN-`). */
+  readonly prefix: string;
+  /** Minimum digits (zero-padded). */
+  readonly width: number;
+}
+
+/** Tables whose key the origin re-mints (T13405). */
+export const DISPLAY_KEYS: Readonly<Record<string, DisplayKeyTable>> = {
+  tasks_tasks: { column: 'id', prefix: 'T', width: 3 },
+  brain_decisions: { column: 'id', prefix: 'D', width: 3 },
+  brain_sticky_notes: { column: 'id', prefix: 'SN-', width: 3 },
+};
