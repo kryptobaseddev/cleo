@@ -175,7 +175,10 @@ export interface AkbImportReceipt {
   readonly results: (AkbSubmitResult & { undone?: true })[] | null;
 }
 
-/** A store opened read-only. Close it. */
+/**
+ * A store opened read-only. Close it. It answers with what the file holds, however old:
+ * nothing here asks CLEO's store. For an answer use `openCurrentMemoryExport`.
+ */
 export interface AkbReader {
   /** `null` for an entry that is missing and for one this caller may not read. */
   get(

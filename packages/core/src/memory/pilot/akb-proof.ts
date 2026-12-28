@@ -64,8 +64,18 @@ const LABEL = '[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{1
 const DEVICE = new RegExp(`^${LABEL}$`);
 const ORIGIN = new RegExp(
   `^cleo:memory-export\\?scope=(shared:host|project:[a-p]{40})&device=(${LABEL})` +
-    '&source=([0-9a-f]{64})&replaces=([0-9a-f]{64}|none)$',
+    '&source=([0-9a-f]{64})(?:&rules=([0-9a-f]{64}))?&replaces=([0-9a-f]{64}|none)$',
 );
+
+/**
+ * The mark of the rules that make entries of rows: the SHA-256 of the files that hold
+ * them. The same rows give another file under other rules, which only this tells.
+ * `__tests__/akb-origin.test.ts` fails when one of the files changes and this does not,
+ * and names the new value.
+ *
+ * @task T16246
+ */
+export const MEMORY_PLAN_RULES = '8a7c09fe0f4d71ff71ef17bc2997aedf289012314692d6f649eb281e4733d702';
 
 /**
  * Whether a device label looks opaque. That it is not the machine's own id,
@@ -78,7 +88,7 @@ const ORIGIN = new RegExp(
 export const isDeviceLabel = (label: string): boolean => DEVICE.test(label);
 
 /**
- * The origin that an export of one snapshot names.
+ * The origin that an export of one snapshot names, made by the rules of this version.
  *
  * @param scope - The store.
  * @param device - The caller's label for the device.
@@ -100,6 +110,7 @@ export const memoryOrigin = (
       rowDigest({ table, rows, digest, carriedRows: carried?.rows, carried: carried?.digest }),
     ),
   ),
+  rules: MEMORY_PLAN_RULES,
   replaces,
 });
 
@@ -110,17 +121,18 @@ export const memoryOrigin = (
  * @returns The `ref` of the evidence.
  * @task T16246
  */
-export const originRef = ({ scope, device, source, replaces }: MemoryExportOrigin): string =>
-  `cleo:memory-export?scope=${scope}&device=${device}&source=${source}&replaces=${replaces ?? 'none'}`;
+export const originRef = ({ scope, device, source, rules, replaces }: MemoryExportOrigin): string =>
+  `cleo:memory-export?scope=${scope}&device=${device}&source=${source}` +
+  `${rules === null ? '' : `&rules=${rules}`}&replaces=${replaces ?? 'none'}`;
 
 /** The origin that the stored evidence of a change names, if it names one and nothing else. */
 function originIn(evidence: string): MemoryExportOrigin | undefined {
   const items: Array<{ ref?: unknown }> = JSON.parse(evidence);
   const ref = String(items[0]?.ref);
-  const [, scope, device, source, replaces] = ORIGIN.exec(ref) ?? [];
+  const [, scope, device, source, rules = null, replaces] = ORIGIN.exec(ref) ?? [];
   if (!scope || !device || !source || !replaces) return undefined;
   if (!isDeepStrictEqual(items, [{ type: 'system', ref }])) return undefined;
-  return { scope, device, source, replaces: replaces === 'none' ? null : replaces };
+  return { scope, device, source, rules, replaces: replaces === 'none' ? null : replaces };
 }
 
 /**
@@ -141,11 +153,15 @@ export async function readMemoryOrigin(reader: AkbReader): Promise<MemoryExportO
 /**
  * Say how a file stands to a source, from what both hold and never from a path or a date.
  *
+ * A check of content only. The device is taken from the file, so it is not compared, and
+ * who may be trusted with which store is for the one who reads for an answer to settle.
+ *
  * @param file - The file's origin, from {@link readMemoryOrigin}.
  * @param scope - The store that the source is.
  * @param report - The source as it is now.
  * @param latest - The origin of the current export, when there is one.
- * @returns `current` when both have the same digest, `direct predecessor` when the
+ * @returns `current` when both have the same digest and the file was made by the rules of
+ *   this version, `direct predecessor` when the
  *   current export names the file as the one it replaced, else only `not current`.
  * @task T16246
  */
@@ -157,7 +173,7 @@ export function memoryFileState(
 ): MemoryFileState {
   const now = memoryOrigin(scope, file.device, report, file.source);
   if (file.scope !== now.scope) return 'not current';
-  if (file.source === now.source) return 'current';
+  if (file.source === now.source && file.rules === now.rules) return 'current';
   return latest && originRef(latest) === originRef(now) ? 'direct predecessor' : 'not current';
 }
 
@@ -193,7 +209,8 @@ export interface Holdings {
 }
 
 /**
- * A caller of one store's memory.
+ * A caller of one store's memory, for the export, its checks and the checked reader
+ * (akb-read.ts). Naming a caller proves nothing about them, nor that a file is current.
  *
  * @param scope - The store.
  * @param audience - The most this caller may read.
@@ -319,7 +336,7 @@ export function heldRow({ data }: Pick<StoredEntry, 'data'>): MemoryCarriedRow |
  * @returns Every carried row with the cells and types it had in SQLite, in no order. Private.
  * @example
  * ```ts
- * const rows = await takeBackMemoryRows(await engine.openStore(path));
+ * const rows = await takeBackMemoryRows(reader);
  * ```
  * @task T16181
  */

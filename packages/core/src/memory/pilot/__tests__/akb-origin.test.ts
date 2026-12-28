@@ -6,6 +6,8 @@
  * @epic T14723
  */
 
+import { spawnSync } from 'node:child_process';
+import { hash } from 'node:crypto';
 import {
   copyFileSync,
   existsSync,
@@ -35,6 +37,7 @@ import { loadAkbEngine } from '../akb-engine.js';
 import { exportMemoryToAkb } from '../akb-export.js';
 import { MEMORY_AKB_SCHEMA, memorySpace, planAkbEntries } from '../akb-plan.js';
 import {
+  MEMORY_PLAN_RULES,
   memoryFileState,
   memoryOrigin,
   originRef,
@@ -43,6 +46,7 @@ import {
   takeBackMemoryRows,
 } from '../akb-proof.js';
 import { cellsDigest, exportMemoryTables } from '../export.js';
+import { bundleChild } from './bundle-child.js';
 import { buildSyntheticStores, type SyntheticStores } from './synthetic-store.js';
 
 /** What another writer does while the new file is proven, and right before it is linked. */
@@ -200,6 +204,28 @@ function placeFirst(): void {
 }
 
 describe('the origin', () => {
+  it('marks the rules of the plan, and the mark follows every change of them', () => {
+    const folder = new URL('../', import.meta.url);
+    const read = (path: string) =>
+      readFileSync(new URL(path.replace(/\.js$/, '.ts'), folder), 'utf8').replaceAll('\r\n', '\n');
+    // How rows are read, which of them stay, how dates are read, and what they become.
+    const rules = ['./akb-plan.js', './export.js', './table-plan.js'];
+    const dates = '../../store/sync/timestamp-canon.js';
+    // What else they import raises errors, opens stores, or decides what `source` covers.
+    const others = [
+      '../../errors.js',
+      '../../store/migration-safety.js',
+      '../../store/open-cleo-db.js',
+      '../../store/table-classification.js',
+    ];
+    const imported = rules.flatMap((path) =>
+      [...read(path).matchAll(/ from '(\.[^']+)'/g)].map(([, from]) => from),
+    );
+    expect([...rules, dates, ...others]).toEqual(expect.arrayContaining(imported));
+    // When this fails, set MEMORY_PLAN_RULES to the value found: older files are then outdated.
+    expect(MEMORY_PLAN_RULES).toBe(hash('sha256', [...rules, dates].map(read).join('\n')));
+  });
+
   it.each([
     ['nothing', ''],
     ['a name', 'office-laptop'],
@@ -280,8 +306,14 @@ describe('a file that is there', () => {
     expect(contents()).toEqual(before);
   });
 
-  const ref = (device: string): string =>
-    originRef({ scope: memorySpace(PROJECT), device, source: 'a'.repeat(64), replaces: null });
+  const ref = (device: string, rules: string | null = MEMORY_PLAN_RULES): string =>
+    originRef({
+      scope: memorySpace(PROJECT),
+      device,
+      source: 'a'.repeat(64),
+      rules,
+      replaces: null,
+    });
   it.each([
     ['no change', []],
     ['changes without an origin', ['cleo:memory-export']],
@@ -301,14 +333,37 @@ describe('a file that is there', () => {
   }, 120_000);
 
   it.each([
-    ['takes the place of the earlier file', true, 'proof'],
-    ['takes the free name', false, 'proof'],
-    ['takes the free name at the last moment', false, 'link'],
+    ['no mark', null],
+    ['another mark', 'c'.repeat(64)],
+  ])(
+    'is not current with %s of the rules, and is replaced',
+    async (_what, rules) => {
+      file = await fileWith([ref(DEVICE, rules)]);
+      const origin = await reading(file, readMemoryOrigin);
+      expect(origin?.rules).toBe(rules);
+      // The rows are the same: only the mark tells such a file from one made now.
+      const { report } = sourceOf(store);
+      const same = memoryOrigin(PROJECT, DEVICE, report);
+      expect(memoryFileState(same, PROJECT, report)).toBe('current');
+      expect(memoryFileState({ ...same, rules }, PROJECT, report)).toBe('not current');
+      expect((await exportFrom(store)).origin).toEqual({ ...same, replaces: 'a'.repeat(64) });
+    },
+    120_000,
+  );
+
+  // One of this device may be newer, and is not the one that the proven file says it replaced.
+  it.each([
+    ['of this device takes the place of the earlier file', DEVICE, true, 'proof'],
+    ['of this device takes the free name', DEVICE, false, 'proof'],
+    ['of this device takes the free name at the last moment', DEVICE, false, 'link'],
+    ['of another device takes the place of the earlier file', OTHER_DEVICE, true, 'proof'],
+    ['of another device takes the free name', OTHER_DEVICE, false, 'proof'],
+    ['of another device takes the free name at the last moment', OTHER_DEVICE, false, 'link'],
   ] as const)(
-    'is not replaced when it %s while the export runs',
-    async (_when, earlier, moment) => {
-      const foreign = await fileWith([ref(OTHER_DEVICE)]);
-      const [bytes, index] = [readFileSync(foreign), Buffer.from('its saved index')];
+    'is not replaced when one %s while the export runs',
+    async (_when, device, earlier, moment) => {
+      const other = await fileWith([ref(device)]);
+      const [bytes, index] = [readFileSync(other), Buffer.from('its saved index')];
       if (earlier) {
         copyFileSync(first.file, file);
         copyFileSync(`${first.file}.index.json`, `${file}.index.json`);
@@ -320,7 +375,7 @@ describe('a file that is there', () => {
         writeFileSync(file, bytes, { mode: 0o600 });
         writeFileSync(`${file}.index.json`, index);
       };
-      await expect(exportFrom(store)).rejects.toThrow('it is from another device');
+      await expect(exportFrom(store)).rejects.toThrow('it has changed since this export began');
       expect(arrived).toBe(1);
       expect(readFileSync(file).equals(bytes)).toBe(true);
       expect(readFileSync(`${file}.index.json`).equals(index)).toBe(true);
@@ -476,6 +531,77 @@ it('recovers: a second export holds the newer writes, an older copy is told from
     expect([table, restored.get(table)?.carried]).toEqual([table, expected]);
   }
 }, 120_000);
+
+describe('in a fresh process', () => {
+  /** What a file holds and how it stands to a store, alone and by the current export. */
+  const CHILD = `
+    import { writeFileSync } from 'node:fs';
+    import { loadAkbEngine } from '../akb-engine.ts';
+    import { memoryFileState, readMemoryOrigin, takeBackMemoryRows } from '../akb-proof.ts';
+    import { exportMemoryTables } from '../export.ts';
+    const [, , out, file, storePath, ...given] = process.argv;
+    const [scope, latest] = given.map((one) => JSON.parse(one));
+    const reader = await loadAkbEngine('akb').openStore(file);
+    const origin = await readMemoryOrigin(reader);
+    const counts = {};
+    for (const { table } of await takeBackMemoryRows(reader)) counts[table] = (counts[table] ?? 0) + 1;
+    await reader.close();
+    const report = exportMemoryTables(storePath, scope.scope);
+    const states = [undefined, latest].map((one) => memoryFileState(origin, scope, report, one));
+    writeFileSync(out, JSON.stringify({ origin, counts, states }));
+  `;
+  let child: string;
+  beforeAll(async () => {
+    child = join(root, 'reopen.mjs');
+    await bundleChild(CHILD, child);
+  }, 60_000);
+
+  it.each<MemoryStoreScope>([
+    PROJECT,
+    { scope: 'global' },
+  ])('the older of two files of the $scope store is told from the newer, and each gives back its own rows', async (scope) => {
+    const before = copyOf(stores.paths[scope.scope]);
+    const after = copyOf(
+      before,
+      `INSERT INTO brain_observations (id, type, title, narrative, created_at)
+           VALUES ('O-newer', 'discovery', 'Newer', 'a newer note', '2026-03-01 00:00:00');`,
+    );
+    const older = await exportFrom(before, { scope });
+    const bytes = readFileSync(file);
+    const newer = await exportFrom(after, { scope });
+    const reopened = (): unknown => {
+      const out = join(mkdtempSync(join(root, 'reopened-')), 'found.json');
+      const given = [scope, newer.origin].map((one) => JSON.stringify(one));
+      const run = spawnSync(process.execPath, [child, out, file, after, ...given], {
+        encoding: 'utf8',
+        env: process.env,
+        timeout: 60_000,
+      });
+      expect(run.status, run.stderr).toBe(0);
+      return JSON.parse(readFileSync(out, 'utf8'));
+    };
+    const countsOf = ({ tables }: MemoryAkbReport): Record<string, number> =>
+      Object.fromEntries(
+        tables.flatMap(({ table, carried }) => (carried > 0 ? [[table, carried]] : [])),
+      );
+    const counts = countsOf(older);
+    const observations = Number(counts['brain_observations']);
+    expect(observations).toBeGreaterThan(0);
+    expect(countsOf(newer)).toEqual({ ...counts, brain_observations: observations + 1 });
+
+    expect(reopened()).toEqual({
+      origin: newer.origin,
+      counts: countsOf(newer),
+      states: ['current', 'current'],
+    });
+    writeFileSync(file, bytes);
+    expect(reopened()).toEqual({
+      origin: older.origin,
+      counts,
+      states: ['not current', 'direct predecessor'],
+    });
+  }, 120_000);
+});
 
 it('tells a copy of a store without its log from the store', async () => {
   const live = copyOf(store);
