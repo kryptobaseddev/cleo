@@ -86,6 +86,8 @@ export function appendWorktreeAuditEntry(
       ...(entry.taskId !== undefined ? { taskId: entry.taskId } : {}),
       ...(entry.reason !== undefined ? { reason: entry.reason } : {}),
       ...(entry.error !== undefined ? { error: entry.error } : {}),
+      ...(entry.regenerable !== undefined ? { regenerable: entry.regenerable } : {}),
+      ...(entry.mergedLogs !== undefined ? { mergedLogs: entry.mergedLogs } : {}),
     };
     appendFileSync(filePath, `${JSON.stringify(record)}\n`, { encoding: 'utf-8' });
   } catch (err) {
