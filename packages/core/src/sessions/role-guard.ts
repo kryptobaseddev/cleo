@@ -261,6 +261,11 @@ async function conflicts(root: string, target?: string, quiet = false) {
       harnessAbove() === 'unread';
     let holderBinding: string | undefined;
     const recorded = copies.some((row) => row.key !== caller?.key && bindingProcess(row.key));
+    const crashed =
+      recorded &&
+      !copies.some(
+        ({ key }) => key !== caller?.key && bindingProcess(key) && isBindingProcessLive(key),
+      );
     // Only the process recorded first, or the caller, holds: once it is dead, a copy that an older
     // release refused but still recorded gives no right to the session (T15997).
     for (const { key, kind } of copies) {
@@ -272,13 +277,14 @@ async function conflicts(root: string, target?: string, quiet = false) {
         continue;
       const pid = bindingProcess(key)?.pid;
       // A conversation without a process holds nothing against a caller that names the session or
-      // whose process holds it (T16259), and a caller's own key nothing against its process: a plain
+      // whose process holds it, nor once every process on record is dead (T16259), and a caller's own key nothing against its process: a plain
       // shell has one beside the other.
       if (
         target &&
         !pid &&
         key !== caller?.key &&
         (quiet ||
+          crashed ||
           mine.has(key) ||
           (holding && processOf(caller?.key) === holding) ||
           (!recorded && resolveSessionIdFromEnv() === id))

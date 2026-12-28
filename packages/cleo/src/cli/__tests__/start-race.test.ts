@@ -1099,11 +1099,13 @@ describe('a worker that starts by name only in the lead’s conversation', () =>
         const other = await shell(`cleo ${command}`, caller);
         expect(other.code, other.label).not.toBe(0);
       }
-      const hook = await shell(
-        `echo '{"hook_event_name":"Stop","session_id":"x"}' | cleo hook stop --provider claude-code`,
-        caller,
-      );
-      expect(hook.label).not.toContain('"sessionId":"' + id);
+      for (const refresh of ['', ' --refresh-lead-checkpoint']) {
+        const hook = await shell(
+          `echo '{"hook_event_name":"Stop","session_id":"x"}' | cleo hook stop --provider claude-code${refresh}`,
+          caller,
+        );
+        expect(hook.label).not.toContain('"sessionId":"' + id);
+      }
       expect(kept()).toEqual(before);
     };
     /** The tasks of `work`, with T7001 as the declared continuation, so that it takes a checkpoint. */
@@ -1164,6 +1166,11 @@ describe('a worker that starts by name only in the lead’s conversation', () =>
         expect(wrote.code, wrote.label).toBe(0);
         expect(wrote.body.meta.sessionId, wrote.label).toBe(lead);
         expect(holder('T7002')).toBe(lead);
+        // The lead's program ended: its helper does not become the lead, its own conversation does.
+        await foreign(helper);
+        const back = await shell('cleo update T7000 --note back', byId ? inherited : named);
+        expect(back.code, back.label).toBe(0);
+        expect(back.body.meta.sessionId, back.label).toBe(lead);
         expect(String(notes())).not.toContain('foreign');
       },
       180_000,
@@ -1195,7 +1202,8 @@ describe('a worker that starts by name only in the lead’s conversation', () =>
         expect(query('SELECT id FROM tasks_sessions')).toEqual([{ id: lead }]);
         // A helper with its own name still gets its own session.
         const helper = await shell('cleo update T7000 --note helper', { CLEO_AGENT_ID: 'worker' });
-        if (helper.code === 0) expect(helper.body.meta.sessionId, helper.label).not.toBe(lead);
+        expect(helper.code, helper.label).toBe(0);
+        expect(helper.body.meta.sessionId, helper.label).not.toBe(lead);
         expect(holder('T7002')).toBe(lead);
       },
       180_000,
@@ -1217,6 +1225,18 @@ describe('a worker that starts by name only in the lead’s conversation', () =>
         await refusedEverywhere({ ...caller, CLAUDE_CODE_SESSION_ID: 'race-helper' }, lead);
         const { fix } = (await foreign(caller)).body.error;
         expect(fix).toContain(`'cleo session resume ${lead}' in `);
+        // Too early, by its name alone, or trying to end it: never told to leave its claims behind.
+        for (const [command, env] of [
+          [`session resume ${lead}`, caller],
+          ['update T7000 --note foreign', named],
+          [`session end --session ${lead}`, caller],
+        ] as const) {
+          const early = await shell(`cleo ${command}`, env);
+          expect(early.code, early.label).not.toBe(0);
+          expect(early.body.error.fix, early.label).not.toContain('session start');
+          if (!command.includes('end'))
+            expect(early.body.error.fix).toContain(' seconds, or reopen');
+        }
         const quiet = new Date(Date.now() - 6 * 60_000).toISOString();
         query(
           `UPDATE tasks_sessions SET started_at = '${quiet}', last_activity = '${quiet}' WHERE id = '${lead}' RETURNING id`,
@@ -1227,6 +1247,51 @@ describe('a worker that starts by name only in the lead’s conversation', () =>
         );
         expect(back.code, back.label).toBe(0);
         expect(back.body.meta.sessionId, back.label).toBe(lead);
+      },
+      180_000,
+    );
+
+    it.each([
+      ['no process and no helper', false, false],
+      ['no process and two helpers', false, true],
+      ['its process and no helper', true, false],
+      ['its process and two helpers', true, true],
+    ])(
+      'T16259: the exported id of an unnamed session means that session where v2026.12.19 started it, with %s on record',
+      async (_, process, helpers) => {
+        // The rows of a `cleo session start` by the published v2026.12.19, with no lead checkpoint.
+        const [lead, at] = ['ses_20261228211338_7cdbc7', new Date().toISOString()];
+        query(
+          `INSERT INTO tasks_sessions (id, name, status, scope_json, started_at, last_activity) VALUES ('${lead}', 'session-${lead}', 'active', '{"type":"global"}', '${at}', '${at}') RETURNING id`,
+        );
+        const rows = [[conversation, 'provider', 'CLAUDE_CODE_SESSION_ID']];
+        if (process)
+          rows.push([
+            `harness:claude:99999999@Mon Dec 28 21:13:35 2026|${conversation}`,
+            'harness',
+            'process',
+          ]);
+        for (const [key, kind, source] of rows)
+          query(
+            `INSERT INTO session_terminal_bindings (binding_key, key_kind, key_source, session_id, bound_by_provider, bound_at) VALUES ('${key}', '${kind}', '${source}', '${lead}', 1, '${at}') RETURNING session_id`,
+          );
+        if (helpers) recordHelpers();
+        await addTask('T7002');
+        await addTask('T7003');
+        for (const [name, task] of [
+          ['lead', 'T7002'],
+          ['any-other', 'T7003'],
+        ]) {
+          const caller = { CLEO_AGENT_ID: name, CLEO_SESSION_ID: lead };
+          const wrote = await shell(
+            `cleo update T7000 --note first >&2 && cleo claim ${task} >&2 && cleo update T7000 --note second`,
+            caller,
+          );
+          expect(wrote.code, wrote.label).toBe(0);
+          expect(wrote.body.meta.sessionId, wrote.label).toBe(lead);
+        }
+        expect([holder('T7002'), holder('T7003')]).toEqual([lead, lead]);
+        expect(query('SELECT id FROM tasks_sessions')).toEqual([{ id: lead }]);
       },
       180_000,
     );
@@ -1261,9 +1326,18 @@ describe('a worker that starts by name only in the lead’s conversation', () =>
         "DELETE FROM session_terminal_bindings WHERE binding_key LIKE '%race-conversation%' RETURNING session_id",
       );
       const { fix } = (await foreign(caller)).body.error;
-      expect(fix).toContain("put 'env -u CLEO_AGENT_ID' before this command");
+      expect(fix).toContain(`'cleo session resume ${lead}' in `);
+      expect(fix).toContain('continue in the conversation that started it');
+      expect(fix).not.toContain('env -u');
       expect(fix).not.toContain('session start');
-      const way = await shell('env -u CLEO_AGENT_ID cleo update T7000 --note way', caller);
+      const quiet = new Date(Date.now() - 6 * 60_000).toISOString();
+      query(
+        `UPDATE tasks_sessions SET started_at = '${quiet}', last_activity = '${quiet}' WHERE id = '${lead}' RETURNING id`,
+      );
+      const way = await shell(
+        `cleo session resume ${lead} >&2 && cleo update T7000 --note way`,
+        caller,
+      );
       expect(way.code, way.label).toBe(0);
       expect(way.body.meta.sessionId, way.label).toBe(lead);
       expect(String(notes())).not.toContain('foreign');

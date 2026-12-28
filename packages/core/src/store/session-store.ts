@@ -2289,6 +2289,24 @@ async function recordActingProcess(
 }
 
 /**
+ * Whether the caller's conversation is on record without a process beside the one that started the
+ * session and has run it since: a helper that v2026.12.19 stored. The end of the lead's process does
+ * not make it the lead; only an explicit resume does (T16259).
+ */
+async function isRecordedHelper(
+  session: Session,
+  root: string,
+  keys: readonly TerminalKey[],
+): Promise<boolean> {
+  const provider = keys.find((k) => k.kind === 'provider')?.key;
+  const stored = (await listSessionBindingKeys([session.id], root)).get(session.id) ?? [];
+  const own = stored.filter((k) => conversationKey([k]) === provider);
+  if (!provider || own.length === 0 || own.some((k) => bindingProcess(k.key))) return false;
+  const first = await startingConversation(session, root);
+  return stored.some((k) => bindingProcess(k.key) && conversationKey([k]) === first);
+}
+
+/**
  * Whether a caller in a NEW conversation may act in the session its `CLEO_SESSION_ID` names
  * (T15876). The messages of CLEO name that variable as the way back, and scripts rely on it.
  *
@@ -2304,6 +2322,7 @@ async function namedFromNewConversation(
 ): Promise<boolean> {
   // A hook or an inspection never acts for a conversation that has not written yet.
   if (session.status !== 'active' || options.skipRestart) return false;
+  if (await isRecordedHelper(session, root, keys)) return false;
   if (await mayContinueCrashed(session, root, keys)) {
     if (!options.writeOperation || options.readOnly) return true;
     const tasks = await leasedTasks(await getDb(root), session.id);
@@ -2474,7 +2493,8 @@ async function quietResume(
 /**
  * How the agent of a session that carries claims or the lead's checkpoint gets back into it: a new
  * session would leave them behind (T16259). Null when it carries nothing, or the caller gives
- * another agent's name.
+ * another agent's name. Where no command brings the caller back, it may be a worker that inherited
+ * the id: only that one is told how to start its own.
  */
 async function wayBack(
   session: Session,
@@ -2498,11 +2518,8 @@ async function wayBack(
     .limit(1)
     .get();
   if (!lead && !claim) return null;
-  const back =
-    unnamed && agent && (await hasNoProcess(session.id, root))
-      ? `If it is yours, put 'env -u CLEO_AGENT_ID' before this command and every later one. `
-      : await quietResume(session, root, keys);
-  return `${session.id} still holds ${[claim && 'task claims', lead && "the lead's checkpoint"].filter(Boolean).join(' and ')}, which a new session would leave behind. ${back}${await closeCopy(session.id, root)}Otherwise continue in the conversation that runs it.`;
+  const back = await quietResume(session, root, keys);
+  return `${session.id} still holds ${[claim && 'task claims', lead && "the lead's checkpoint"].filter(Boolean).join(' and ')}, which a new session would leave behind. ${back}${await closeCopy(session.id, root)}${back ? 'Otherwise continue' : 'Continue'} in the conversation that ${(await hasNoProcess(session.id, root)) ? 'started' : 'runs'} it.${back ? '' : ` Only if you are another agent that inherited its id or name, ${await startOwnSession()}`}`;
 }
 
 function refuseUnbound(
@@ -2637,10 +2654,12 @@ async function refuseUnboundWrite(
   }
   if (live.length > 0) {
     const named = (await Promise.all(live.slice(-3).map(describe))).join('; ');
+    const back = await Promise.all(live.slice(-3).map((s) => wayBack(s, root, keys, caller)));
     refuseUnbound(
       operation,
       `${reason} The same agent has a session in another conversation, which may still be running: ${named}.`,
-      `${(await Promise.all(live.slice(-3).map((s) => closeCopy(s.id, root)))).join('')}${separate}`,
+      back.filter(Boolean).join(' ') ||
+        `${(await Promise.all(live.slice(-3).map((s) => closeCopy(s.id, root)))).join('')}${separate}`,
     );
   }
   refuseUnbound(operation);
@@ -2726,7 +2745,8 @@ async function mayResume(
  * How long the caller must still wait before it may resume a session that v2026.12.19 stored
  * without a process, so that nothing can prove its crash (T16097). Zero or less: now.
  *
- * @returns Milliseconds; null when the rule does not apply: another name or none, a process on
+ * @returns Milliseconds; null when the rule does not apply: a caller without a name or with
+ *   another one than the session (one that v2026.12.19 stored without a name has none), a process on
  *   record, the caller's own conversation, or a caller whose own process could not be recorded.
  */
 async function quietWaitMs(
@@ -2737,7 +2757,6 @@ async function quietWaitMs(
   const agentId = process.env['CLEO_AGENT_ID']?.trim();
   const { provider } = splitTerminalKeys(keys);
   if (session.status !== 'active' || !agentId) return null;
-  if (!session.agentIdentifier && !session.agentHandle) return null;
   if (!keys.some((k) => k.key.startsWith('harness:'))) return null;
   const stored = (await listSessionBindingKeys([session.id], root)).get(session.id) ?? [];
   if (stored.length === 0 || stored.some((k) => bindingProcess(k.key))) return null;
@@ -2947,6 +2966,12 @@ export async function checkSessionSelection(
     (await matchesCaller(session, root, keys, process.env['CLEO_AGENT_ID']?.trim())) ||
     (operation === 'resume' && (await mayResume(session, root, keys)));
   if (!matches || (operation === 'resume' && (await takesOverConversation(session, root, keys)))) {
+    // Its own agent would leave the claims or the checkpoint behind (T16259).
+    const carries = await wayBack(session, root, keys, process.env['CLEO_AGENT_ID']?.trim());
+    const separate =
+      carries && (await quietResume(session, root, keys))
+        ? ''
+        : `${carries ? 'Only if you are another agent' : 'To work separately'}, ${await startOwnSession()}`;
     // Preserve the duplicate-holder diagnostic for an explicitly requested resume.
     if (operation === 'end')
       refuseUnbound(
@@ -2954,7 +2979,7 @@ export async function checkSessionSelection(
         `Cannot end session ${session.id}: it belongs to another agent or conversation.`,
         (await callerMayTake(session, root)) === 'resume'
           ? `Its conversation is gone. If it is yours, run 'cleo session resume ${session.id} && cleo session end'.`
-          : `Continue in the conversation that runs ${session.id}. ${await closeCopy(session.id, root)}To work separately, ${await startOwnSession()}`,
+          : `Continue in the conversation that runs ${session.id}. ${await closeCopy(session.id, root)}${separate}`,
       );
     let reason = `Cannot resume session ${session.id}: it belongs to another agent, or to a conversation that may still be running.`;
     const { assertSessionHolder } = await import('../sessions/role-guard.js');
@@ -2972,7 +2997,7 @@ export async function checkSessionSelection(
     refuseUnbound(
       operation,
       reason,
-      `${later}Continue in the conversation that runs ${session.id}${splitTerminalKeys(keys).provider ? '' : `, or set CLEO_SESSION_ID=${session.id} in a script of that session`}. ${await closeCopy(session.id, root)}To work separately, ${await startOwnSession()}`,
+      `${later}Continue in the conversation that runs ${session.id}${splitTerminalKeys(keys).provider ? '' : `, or set CLEO_SESSION_ID=${session.id} in a script of that session`}. ${await closeCopy(session.id, root)}${separate}`,
     );
   }
   await checkSessionJoin(session.id, splitTerminalKeys(keys).provider, root);
@@ -3180,6 +3205,25 @@ async function unnamedLeadSession(
   const name = await leadSeatAgent(root, session.id);
   if (!name || !(await sameAgent(name, agent))) return null;
   return (await matchesCaller(session, root, keys)) ? session : null;
+}
+
+/**
+ * Whether v2026.12.19 started this session, without a name, in the caller's conversation: later
+ * releases mark that row. The exported id then means this session under any name (T16259).
+ */
+async function startedHereUnnamed(
+  session: Session,
+  root: string,
+  keys: readonly TerminalKey[],
+): Promise<boolean> {
+  const { provider } = splitTerminalKeys(keys);
+  if (!provider || session.agentIdentifier || session.agentHandle) return false;
+  const row = await readBinding(await getDb(root), provider);
+  return (
+    row?.sessionId === session.id &&
+    row.keySource === provider.source &&
+    (await startingConversation(session, root)) === provider.key
+  );
 }
 
 async function lookupTerminalBinding(
@@ -3647,6 +3691,7 @@ export async function refuseAmbiguousHarness(caller: TerminalKey, cwd: string): 
  * @param env - Environment naming the caller (defaults to `process.env`).
  * @param parentSessionId - Parent resolved by the harness's SubagentStart hook.
  * @param operation - A guarded write cannot allocate a session over a conflicting live binding.
+ * @param reviewer - A named reviewer never acts as the session whose id it inherited.
  * @returns The agent's session id, or `null` when the caller has no agent key or is governed elsewhere.
  * @task T14269
  */
@@ -3656,6 +3701,7 @@ export async function ensureAgentSession(
   env: Readonly<Record<string, string | undefined>> = process.env,
   parentSessionId?: string | null,
   operation?: string,
+  reviewer = false,
 ): Promise<string | null> {
   const { worktree, provider } = splitTerminalKeys(keys);
   const agentId = env['CLEO_AGENT_ID']?.trim();
@@ -3700,6 +3746,13 @@ export async function ensureAgentSession(
       return null;
     const lead = parentSessionId ? null : await unnamedLeadSession(scope.worktreeRoot, keys);
     if (lead && (!explicit || explicit.id === lead.id)) return lead.id;
+    if (
+      explicit?.status === 'active' &&
+      !parentSessionId &&
+      !reviewer &&
+      (await startedHereUnnamed(explicit, scope.worktreeRoot, keys))
+    )
+      return explicit.id;
     const parent = parentSessionId
       ? await getSession(parentSessionId, scope.worktreeRoot).then((s) =>
           s?.status === 'active' ? s : null,
