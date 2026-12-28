@@ -267,8 +267,18 @@ export interface CloudSyncPushEnableResult {
 export interface CloudNumberReport {
   /** Rows that took a new number: what they were called, and are called now. */
   renumbered: Array<{ from: string; to: string; title: string | null }>;
-  /** Rows not listed until they get one: `own` ones are held here, others wait to arrive. */
-  waiting: Array<{ id: string; title: string | null; own: boolean; reason: string }>;
+  /**
+   * Rows not listed until they get one: `own` ones are held here, others wait to
+   * arrive. `device` is the Nexus device whose row must give up the number, or
+   * null when that is this device or unknown (T16168).
+   */
+  waiting: Array<{
+    id: string;
+    title: string | null;
+    own: boolean;
+    reason: string;
+    device: string | null;
+  }>;
 }
 
 /** One stream of `cleo cloud sync` (T12996). */
