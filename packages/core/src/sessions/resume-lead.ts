@@ -1659,6 +1659,11 @@ export async function callerWaitIdentity(
   return own.size === 1 && id ? nativeWaitIdentity(project, id) : null;
 }
 
+/** AgentMBX lets another agent take a lost seat only in these modes, and only with a signed mode (T16193). */
+const claimMode = z.object({
+  mode: z.object({ mode: z.enum(['balanced', 'yolo']), authorized: z.literal(true) }),
+});
+
 /** The harness session behind a live lead. Compared here only: the id never leaves this module. */
 const seatHolder = z.object({
   liveness: z.object({ session: z.object({ session_id: z.string().min(1) }) }),
@@ -1674,7 +1679,8 @@ const seatHolder = z.object({
  * @param expected - The declared project id.
  * @param runner - Replaces the AgentMBX CLI (tests).
  * @returns The observation, `held`, false whenever it cannot be proven, and `missing` when
- *   AgentMBX is not installed or disabled, which is no failed read.
+ *   AgentMBX is not installed or disabled, which is no failed read. `claimable` when the lead
+ *   mode lets another agent claim a seat that is lost.
  */
 export async function observeLeadSeat(root: string, expected: string | null, runner?: MbxRunner) {
   let raw: unknown;
@@ -1694,6 +1700,7 @@ export async function observeLeadSeat(root: string, expected: string | null, run
       held: false,
       waitSeat: null,
       ...(raw === NOT_INSTALLED && { missing: true as const }),
+      ...(claimMode.safeParse(raw).success && { claimable: true as const }),
     };
   // Wait evidence follows one native lease, even when the same named lead
   // restarts. Never persist the provider's raw session identifier.

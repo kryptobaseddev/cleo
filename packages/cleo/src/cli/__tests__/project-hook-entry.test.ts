@@ -75,6 +75,25 @@ describe('native shared hook entry', () => {
     );
   });
 
+  it('T16193 puts no refusal behind the notice of a free lead seat', async () => {
+    const seatFree = 'The lead seat is free: no running program holds it. To take it, call X';
+    const read = async (evidence: object) => {
+      const streams = io('{"hook_event_name":"SessionStart"}', 'lead');
+      lead.mockResolvedValue({ transferAuthorized: false, incomplete: ['incumbent'], ...evidence });
+      await runProjectHookCli(['--provider', 'claude-code', '--event', 'SessionStart'], streams);
+      return JSON.parse(vi.mocked(streams.writeStdout).mock.calls[0]![0]).hookSpecificOutput
+        .additionalContext as string;
+    };
+    const resume = { notice: seatFree, prs: { heads: [] } };
+    const free = await read({ board: null, resume, seatFree });
+    expect(free).toContain(`${seatFree}. No other work before that. Missing evidence`);
+    expect(free).toContain('Do nothing but take the seat.');
+    expect(free).not.toMatch(/No transfer|Work is on hold|Do not act|exact refusal/);
+    const held = await read({ board: null, resume: { ...resume, notice: 'incumbent live' } });
+    expect(held).toContain('incumbent live. No transfer. Work is on hold.');
+    expect(held).toContain('Do not act.');
+  });
+
   it.each([
     'claude-code',
     'codex',

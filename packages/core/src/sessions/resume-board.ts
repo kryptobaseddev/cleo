@@ -1515,18 +1515,19 @@ async function readLeadBoard(
   ]);
   const rules = all.filter((d) => d.state === 'current').map((d) => d.text);
   const endHolds = holds?.holds.flatMap((row) => [row.note ?? '', ...(row.blockers ?? [])]) ?? [];
+  // Any standing STOP or HOLD, whatever it is about, and any other instruction that may name the seat.
   const seatBarred =
     !holds ||
     !!holds.nextCursor ||
     holds.holds.some((row) => row.unreadable) ||
     !input.taskHolds ||
     input.taskHolds.barsSeat ||
-    [...rules, ...endHolds].some((said) =>
-      isSessionHold(said) ? barsSeat(said) : seatWords.test(said),
-    ) ||
-    (!!input.saved &&
-      [input.saved.savedNextAction, ...input.saved.blockers].some((said) => seatWords.test(said)));
-  input.seatFree = freeSeatNotice(input.observation, seatBarred);
+    [
+      ...rules,
+      ...endHolds,
+      ...(input.saved ? [input.saved.savedNextAction, ...input.saved.blockers] : []),
+    ].some((said) => isSessionHold(said) || seatWords.test(said));
+  input.seatFree = freeSeatNotice(input.observation, input.claimable, seatBarred);
   const attachHolds = (source: LeadSnapshot): ResumeLeadBoard => {
     const board = withSessionHolds(source, holds);
     if (!input.live || board.prCheck.state !== 'live' || !board.prCheck.headsOmitted) return board;
@@ -2064,13 +2065,9 @@ const resolveLeadHolds =
 const readNote = (id: string, before: number) =>
   `cleo show ${id} --recent-notes 1 --before-note ${before} --field /data/task/notePage`;
 
-/** Texts that may speak of who leads. They match too much on purpose: a doubt keeps the seat closed. */
+/** Words that may speak of who leads. They match too much on purpose: a doubt keeps the sentence away. */
 const seatWords =
-  /take[\s-]?over|tak(?:e|es|ing) over|\bseats?\b|incumbent|succe(?:ssor|ssion|ed)|reclaim/iu;
-const leadWords = /\bleads?\b|\bproject\b|everything|\ball (?:work|agents|sessions)\b|\bresum/iu;
-const bareHold = /^[^\p{L}\p{N}]*(?:STOP|HOLD)[^\p{L}\p{N}]*$/imu;
-const barsSeat = (hold: string) =>
-  seatWords.test(hold) || leadWords.test(hold) || bareHold.test(hold);
+  /\blead(?:s|ers?|ership|ing)?\b|\bseats?\b|take[\s-]?over|tak(?:e|es|en|ing) over|hand[\s-]?over|transfer|claim|incumbent|succe(?:ssor|ssion)/iu;
 
 /** What only a free seat's notice starts with. */
 const SEAT_FREE = 'The lead seat is free';
@@ -2081,21 +2078,33 @@ const SEAT_FREE = 'The lead seat is free';
  * runs is not proof, and neither is any other state. A worker is never told.
  *
  * @param seat - The lead as AgentMBX reports it.
- * @param barred - A hold may forbid a new lead, or some holds could not be read.
+ * @param claimable - The lead mode lets another agent claim it. AgentMBX refuses any other claim.
+ * @param barred - A hold stands or an instruction may forbid a new lead, or some are unread.
  * @returns The sentence with its one command, or undefined.
  */
-function freeSeatNotice(seat: ObservedSeat, barred: boolean): string | undefined {
+function freeSeatNotice(
+  seat: ObservedSeat,
+  claimable: boolean | undefined,
+  barred: boolean,
+): string | undefined {
   const { CLEO_AGENT_ROLE: role } = process.env;
-  if (barred || role === 'worker' || role === 'subagent') return;
+  if (!claimable || barred || role === 'worker' || role === 'subagent') return;
   if (seat.state !== 'stale' || seat.evidence !== 'lease-lost') return;
   if (!unboundLeadNotice(seat) || !seat.head || !claimableSeat(seat.head.agent, seat.epoch)) return;
   const claim = { action: 'claim', name: seat.head.agent, expected_epoch: seat.epoch };
   return `${SEAT_FREE}: no running program holds it. To take it, call mbx_identity ${JSON.stringify(claim)}`;
 }
 
+/**
+ * The sentence that says the lead seat is free, or undefined for any other notice (T16193).
+ * @internal
+ */
+export const freeSeatOf = (notice: unknown): string | undefined =>
+  typeof notice === 'string' && notice.startsWith(SEAT_FREE) ? notice : undefined;
+
 /** The short reason of a board that must save bytes. It never contradicts a free seat's notice. */
 const briefReason = ({ notice }: { notice?: string }) =>
-  notice?.startsWith(SEAT_FREE) ? 'Read-only.' : 'No takeover.';
+  freeSeatOf(notice) ? 'Read-only.' : 'No takeover.';
 
 type ObservedSeat =
   | Awaited<ReturnType<typeof import('./resume-lead.js').observeLeadSeat>>['incumbent']
@@ -2482,7 +2491,12 @@ async function leadInputs(
       : undefined;
   const seat = mbx
     ? await observeLeadSeat(projectRoot, projectId)
-    : { incumbent: { state: 'skipped' as const }, held: false, waitSeat: null };
+    : {
+        incumbent: { state: 'skipped' as const },
+        held: false,
+        waitSeat: null,
+        claimable: undefined,
+      };
   const waitSeat = previousObservation === undefined ? seat.waitSeat : previousObservation;
   // A dead seat can no longer attest a native wait. Pending decisions survive it.
   const questions = openOwnerQuestionIds(db);
@@ -2533,6 +2547,7 @@ async function leadInputs(
     target,
     observation: seat.incumbent,
     notice,
+    claimable: seat.claimable,
     /** Replaces `notice` once every hold is read (T16193). */
     seatFree: undefined as string | undefined,
     copies: await (await import('./role-guard.js')).duplicateSessions(projectRoot),
@@ -3459,7 +3474,7 @@ interface LeadTaskHolds {
   since?: ResumeRetiredHolds;
   /** Tasks whose notes could not all be read, and the sentence that says so. */
   unreadable?: { tasks: string[]; text: string };
-  /** A hold on any task of the project may forbid a new lead, or some notes are unreadable. */
+  /** A STOP or HOLD stands on any task of the project, or some notes are unreadable. */
   barsSeat: boolean;
 }
 
@@ -3615,9 +3630,7 @@ async function leadTaskHolds(
   return {
     standing,
     retired,
-    barsSeat: [...all, ...outside].some(
-      (row) => row.unreadable || row.standing.some((hold) => barsSeat(hold.text)),
-    ),
+    barsSeat: [...all, ...outside].some((row) => row.unreadable || row.standing.length > 0),
     ...(held.length && { held: quote(held) }),
     ...(unresolved.length && { unresolvedHolds: { check: HOLD_CHECK, ...quote(unresolved) } }),
     ...(outsideLine && { outside: outsideLine }),
@@ -4481,6 +4494,7 @@ async function readLeadContinuity(
         incumbent: { check: 'AgentMBX' as const, state: 'skipped' as const },
         held: false,
         waitSeat: null,
+        claimable: undefined,
       };
   // A live incumbent elsewhere or a lost lead mailbox makes this read-only. The seat selects
   // the view, never whether there is one: that lead decides who adopts crashed work.
@@ -4507,7 +4521,7 @@ async function readLeadContinuity(
     read,
     prs,
     incumbent,
-    freeSeatNotice(incumbent, read.seatBarred) ?? notice,
+    freeSeatNotice(incumbent, seat.claimable, read.seatBarred) ?? notice,
     recovery,
   );
   if (!bare) return bare;

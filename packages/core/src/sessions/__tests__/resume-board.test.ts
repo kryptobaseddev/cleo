@@ -5526,12 +5526,9 @@ describe('project anchors beyond recent sessions', () => {
 
       seat.evidence = 'lease-lost';
       const notice = async () => (await readResumeLead(root)).leadTransfer.notice;
-      // T16193: the lease is proven lost, so the seat is free and the one command takes it.
-      const free =
-        'The lead seat is free: no running program holds it. To take it, call mbx_identity {"action":"claim","name":"fixture-lead","expected_epoch":3}';
-      expect(await notice()).toBe(free);
+      expect(await notice()).toBe(board.leadTransfer.notice);
       seat.liveness.state = 'dead';
-      expect(await notice()).toBe(free);
+      expect(await notice()).toBe(board.leadTransfer.notice);
       seat.liveness.state = 'stale';
       expect(await notice()).toBeUndefined();
       seat.liveness.state = 'released';
@@ -5549,10 +5546,14 @@ describe('project anchors beyond recent sessions', () => {
         '../../store/lead-directives.js'
       );
       vi.stubEnv('CLEO_SESSION_ID', 'ses_live');
+      // The usual blocker "Keep release on hold" may be a hold itself.
+      const quiet = { blockers: ['Review pending'] };
+      continuation(quiet);
       const reply = liveMailbox(12);
       const base = JSON.parse(reply.stdout);
       const free = {
         ...base,
+        mode: { mode: 'balanced', source: 'global', authorized: true },
         state: 'stale',
         evidence: 'lease-lost',
         liveness: { ...base.liveness, state: 'released' },
@@ -5591,29 +5592,63 @@ describe('project anchors beyond recent sessions', () => {
         ['seen by another machine', { ...free, liveness: { ...free.liveness, scope: 'peer' } }],
         ['revoked', { ...free, state: 'revoked' }],
         ['no answer', {}],
+        // AgentMBX refuses the claim in these lead modes, so the sentence would mislead.
+        ['strict mode', { ...free, mode: { ...free.mode, mode: 'strict' } }],
+        ['unsigned mode', { ...free, mode: { ...free.mode, authorized: false } }],
+        ['no mode', { ...free, mode: undefined }],
       ];
       for (const [label, state] of states) {
         seat = state;
         await silent(label);
       }
 
+      seat = { ...free, mode: { ...free.mode, mode: 'yolo' } };
+      expect(await texts()).toEqual([said, said]);
       seat = free;
       vi.stubEnv('CLEO_AGENT_ROLE', 'worker');
       await silent('a worker');
       vi.stubEnv('CLEO_AGENT_ROLE', '');
-      // A hold about something else does not close the seat.
-      const { directive: other } = await addLeadDirective(root, {
-        text: 'STOP: do not publish before CI is green.',
-      });
+      // An instruction that names neither the seat nor a hold leaves the sentence.
+      await addLeadDirective(root, { text: 'Write short commit messages.' });
       expect(await texts()).toEqual([said, said]);
-      await retireLeadDirective(root, { id: other.id, reason: 'done' });
-      for (const text of ['HOLD: no takeover of this project.', 'Nobody may take over the seat.']) {
+      for (const text of [
+        'STOP: do not publish before CI is green.',
+        'HOLD: no takeover of this project.',
+        'No new lead until Monday.',
+        'Nobody may take over the seat.',
+        'HOLD: no transfer',
+        'STOP: do not claim the mailbox',
+        'STOP: do not call mbx_identity',
+        'HOLD: do not take the role',
+        'STOP: nobody else may continue here',
+        'STOP until the owner is back',
+        'STOP: wait for the owner before any work',
+      ]) {
         const { id } = (await addLeadDirective(root, { text })).directive;
         await silent(text);
         await retireLeadDirective(root, { id, reason: 'over' });
-        expect(await texts()).toEqual([said, said]);
+        expect(await texts(), text).toEqual([said, said]);
       }
-      note('T9003', 'STOP: no new lead until the owner is back.');
+      const accessor = await getTaskAccessor(root);
+      const { isSessionHold } = await import('../handoff.js');
+      // Not a text from above: an ended session's words that a directive retired no longer stand.
+      for (const text of ['No new lead until Monday.', 'STOP until the owner answers']) {
+        continuation({ blockers: [text] });
+        await silent(`saved blocker: ${text}`);
+        continuation({ ...quiet, savedNextAction: text });
+        await silent(`saved next action: ${text}`);
+        continuation(quiet);
+        const ended = session('ses_seat_end', 'ended');
+        const left: object[] = [{ continuation: { nextActions: [], blockers: [text] } }];
+        if (isSessionHold(text)) left.push({ note: text });
+        for (const handoff of left) {
+          await accessor.upsertSingleSession({ ...ended, handoffJson: JSON.stringify(handoff) });
+          await silent(`session end: ${JSON.stringify(handoff)}`);
+        }
+        await accessor.upsertSingleSession({ ...ended, handoffJson: null });
+      }
+      expect(await texts()).toEqual([said, said]);
+      note('T9003', 'STOP: do not publish before CI is green.');
       await silent('a hold on a task');
     });
 
