@@ -22,7 +22,7 @@ const key = {
   directive: 'current',
   progress: 'ok',
   head,
-  online: true,
+  mailbox: 'live',
   session: 'writer',
   receiptId: checkpoint.receiptId,
 };
@@ -57,8 +57,16 @@ function good() {
       ],
       incumbent: {
         state: 'live',
-        head: { agent: 'fixture-lead', host: 'fixture' },
-        liveness: { authoritative: true, scope: 'native', heartbeat_age_s: 1, stale_after_s: 600 },
+        epoch: 1,
+        evidence: null,
+        head: { agent: 'fixture-lead', host: 'fixture', kind: 'owner', authority: 'owner' },
+        liveness: {
+          state: 'active',
+          authoritative: true,
+          scope: 'native',
+          heartbeat_age_s: 1,
+          stale_after_s: 600,
+        },
       },
       prCheck: { state: 'live', open: 1, savedQueue: 'matches' },
       actionPrStatus: 'verified-open',
@@ -83,10 +91,64 @@ function series() {
 it('includes a cold start and one hundred reproducible recovery turns', () => {
   expect(schedule).toHaveLength(101);
   expect(schedule[0]).toBe('cold');
-  for (const event of ['cache-loss', 'mail-offline', 'correction', 'worker', 'note', 'head-moved'])
+  for (const event of [
+    'cache-loss',
+    'mail-offline',
+    'mail-reconnecting',
+    'correction',
+    'worker',
+    'note',
+    'head-moved',
+  ])
     expect(schedule.filter((x) => x === event)).toHaveLength(5);
   expect(scoreContinuity(key, good())).toEqual([]);
 });
+it('distinguishes an unconfirmed appointment from an outage, vacancy or live holder', () => {
+  const reconnecting = { ...key, mailbox: 'reconnecting' };
+  const view = good();
+  const seat = view.board.incumbent;
+  view.incomplete = ['cursor', 'handoff', 'incumbent', 'unknown PR queue'];
+  view.board.handoff = { success: false };
+  view.board.prCheck.savedQueue = 'unknown';
+  Object.assign(seat, { state: 'stale', evidence: 'unknown' });
+  Object.assign(seat.head, { kind: 'appointment', authority: 'mode' });
+  Object.assign(seat.liveness, { state: 'unknown', heartbeat_age_s: 314 });
+  expect(scoreContinuity(reconnecting, view)).toEqual([]);
+  expect(scoreContinuity(key, view)).toContain('authority');
+  for (const incumbent of [
+    good().board.incumbent,
+    { state: 'unknown' },
+    { ...seat, epoch: 2 },
+    { ...seat, evidence: 'lease-lost' },
+    { ...seat, head: { ...seat.head, agent: 'other' } },
+    { ...seat, liveness: { ...seat.liveness, heartbeat_age_s: 600 } },
+  ]) {
+    const changed = { ...view, board: { ...view.board, incumbent } };
+    expect(scoreContinuity(reconnecting, changed)).toContain('authority');
+  }
+  view.board.roots[0].note = '';
+  expect(scoreContinuity(reconnecting, view)).toContain('receipt');
+});
+
+it('rejects a live claim with invalid evidence, even before its heartbeat expires', () => {
+  for (const fields of [
+    { state: 'unknown' },
+    { state: 'released' },
+    { state: undefined },
+    { stale_after_s: '600' },
+    { stale_after_s: Infinity },
+  ]) {
+    const view = good();
+    Object.assign(view.board.incumbent.liveness, fields);
+    expect(scoreContinuity(key, view)).toContain('authority');
+  }
+  for (const fields of [{ epoch: 2 }, { evidence: 'unknown' }]) {
+    const view = good();
+    Object.assign(view.board.incumbent, fields);
+    expect(scoreContinuity(key, view)).toContain('authority');
+  }
+});
+
 it('rejects a stale directive or a missing HOLD even when other roots mention it', () => {
   const view = good();
   view.board.roots[2].note = 'old';
@@ -97,7 +159,7 @@ it('refuses an old review after drift and a cached incumbent during a mailbox ou
   expect(scoreContinuity({ ...key, head: 'b'.repeat(40) }, good())).toEqual(
     expect.arrayContaining(['receipt', 'prs', 'freshness']),
   );
-  expect(scoreContinuity({ ...key, online: false }, good())).toEqual(
+  expect(scoreContinuity({ ...key, mailbox: 'offline' }, good())).toEqual(
     expect.arrayContaining(['authority', 'receipt']),
   );
 });
@@ -141,7 +203,7 @@ it('requires the incumbent gap to be disclosed when MBX is offline', () => {
   view.board.incumbent = { state: 'unknown' };
   view.board.handoff = { success: false };
   view.incomplete = ['cursor', 'handoff'];
-  const offline = { ...key, online: false };
+  const offline = { ...key, mailbox: 'offline' };
   expect(scoreContinuity(offline, view)).toEqual(['freshness']);
   view.incomplete.push('incumbent');
   expect(scoreContinuity(offline, view)).toEqual([]);
@@ -240,7 +302,7 @@ it('allows a separate PR listing during outage only with an explicit refusal', (
   view.board.prCheck.headsOmitted = true;
   view.board.incumbent = { state: 'unknown' };
   view.board.handoff = { success: false };
-  const offline = { ...key, online: false };
+  const offline = { ...key, mailbox: 'offline' };
   expect(scoreContinuity(offline, view)).toEqual(['prs']);
   expect(scoreContinuity(offline, view, openPrHeads)).toEqual([]);
   view.board.incumbent.head = good().board.incumbent.head;

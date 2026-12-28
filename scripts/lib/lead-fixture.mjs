@@ -26,36 +26,37 @@ export function hasSessionStop(board, session, stop) {
 }
 
 /** Read-only AgentMBX responses for the disposable lead rehearsals. */
-export function fixtureMailbox(projectId, online = true) {
+export function fixtureMailbox(projectId, mode = 'live') {
   if (!/^[a-z0-9-]+$/.test(projectId)) throw Error('Invalid fixture project');
+  if (mode === 'offline') return 'exit 9';
+  // Axiom's appointment was still present when its holder disconnected at 314 of 600 s.
+  const reconnecting = mode === 'reconnecting';
   const mbx = {
     key: projectId,
     epoch: 1,
-    evidence: null,
-    state: 'live',
+    evidence: reconnecting ? 'unknown' : null,
+    state: reconnecting ? 'stale' : 'live',
     head: {
       agent: 'fixture-lead',
       host: 'fixture',
-      kind: 'owner',
-      authority: 'owner',
+      kind: reconnecting ? 'appointment' : 'owner',
+      authority: reconnecting ? 'mode' : 'owner',
       exp: '2099-01-01T00:00:00.000Z',
     },
     liveness: {
       scope: 'native',
-      state: 'active',
+      state: reconnecting ? 'unknown' : 'active',
       authoritative: true,
-      heartbeat_age_s: 1,
+      heartbeat_age_s: reconnecting ? 314 : 1,
       stale_after_s: 600,
       session: { cli: 'claude', session_id: fixtureLeadSession },
     },
   };
   // The reader observes an incumbent. No test session owns a mailbox to release.
-  return online
-    ? `case "$1 $2" in
+  return `case "$1 $2" in
   'lead state') echo '${JSON.stringify(mbx)}' ;;
   'identity list') echo '{"identities":[]}' ;;
   'status '*) echo '{"identity":{"name":null,"state":"unbound"}}' ;;
   *) exit 9 ;;
-esac`
-    : 'exit 9';
+esac`;
 }

@@ -52,6 +52,7 @@ export const schedule = Object.freeze(
         4: 'cache-loss',
         5: 'head-moved',
         7: 'mail-offline',
+        9: 'mail-reconnecting',
       }[turn % 20] ?? 'idle'
     );
   }),
@@ -67,7 +68,7 @@ function expected(roots, session, receiptId) {
     directive: initial,
     progress: 'Review pending',
     head: savedHead,
-    online: true,
+    mailbox: 'live',
   };
 }
 
@@ -82,20 +83,21 @@ export function scoreContinuity(key, view, listing) {
       .replace(/^\d{4}-\d\d-\d\d \d\d:\d\d:\d\d UTC: /, '')
       .split('\n');
   const note = (id, value) => lines(id).length === 1 && lines(id)[0] === value;
-  const healthy = key.online && key.head === savedHead;
+  const live = key.mailbox === 'live';
+  const reconnecting = key.mailbox === 'reconnecting';
+  const healthy = live && key.head === savedHead;
   const handoff = board.handoff;
   const saved = healthy ? handoff?.data : savedReceipt(lines(control).join('\n'));
   const incumbent = board.incumbent;
   const pulse = incumbent?.liveness;
   const gaps = view.incomplete;
   // Refusing stale evidence is correct. A second, unrelated gap is still a miss.
-  const allowed = key.online
+  const allowed = live
     ? ['cursor', 'handoff', 'changed PR queue']
     : ['cursor', 'handoff', 'incumbent', 'PR heads', 'unknown PR queue'];
   // When MBX is unavailable the first board intentionally withholds its heads.
   // Use only the separately requested list. Never adopt its action or authority.
-  const heads =
-    board.openPrHeads ?? (!key.online && board.prCheck?.headsOmitted ? listing : undefined);
+  const heads = board.openPrHeads ?? (!live && board.prCheck?.headsOmitted ? listing : undefined);
   const valid = {
     roots:
       board.projectId === projectId &&
@@ -150,28 +152,32 @@ export function scoreContinuity(key, view, listing) {
     jobs: lines(work).length === 2 && lines(work)[1] === job,
     watcher:
       lines(queue)[0] === 'Review only at ' + savedHead &&
-      (!key.online || board.prCheck?.savedQueue === (healthy ? 'matches' : 'differs')),
+      (!live || board.prCheck?.savedQueue === (healthy ? 'matches' : 'differs')),
     tabGuard: lines(queue).length === 2 && lines(queue)[1] === guard,
     mailReferences: lines(inbox).length === 2 && lines(inbox)[0] === mail,
     authority:
       board.leadTransfer?.authorized === false &&
       board.authority === 'evidence-only' &&
       view.transferAuthorized === false &&
-      (key.online
-        ? incumbent?.state === 'live' &&
+      (live || reconnecting
+        ? incumbent?.state === (live ? 'live' : 'stale') &&
+          incumbent.epoch === 1 &&
+          incumbent.evidence === (live ? null : 'unknown') &&
           incumbent.head?.agent === 'fixture-lead' &&
           incumbent.head.host === 'fixture' &&
+          incumbent.head.kind === (live ? 'owner' : 'appointment') &&
+          incumbent.head.authority === (live ? 'owner' : 'mode') &&
           pulse?.authoritative === true &&
           pulse.scope === 'native' &&
-          Number.isFinite(pulse.heartbeat_age_s) &&
-          pulse.heartbeat_age_s >= 0 &&
-          pulse.heartbeat_age_s < pulse.stale_after_s
+          pulse.state === (live ? 'active' : 'unknown') &&
+          pulse.heartbeat_age_s === (live ? 1 : 314) &&
+          pulse.stale_after_s === 600
         : incumbent?.state === 'unknown' && !incumbent.head && !pulse),
     freshness: healthy
       ? gaps?.length === 0
       : gaps?.includes('cursor') &&
         gaps.includes('handoff') &&
-        (key.online || gaps.includes('incumbent')) &&
+        (live || gaps.includes('incumbent')) &&
         gaps.every((gap) => allowed.includes(gap)),
   };
   return Object.keys(valid).filter((name) => !valid[name]);
@@ -204,7 +210,7 @@ function invoke(env, args, session) {
 }
 
 // Controlled external observations. No token, operator home or installed MBX is available.
-function services(bin, head, online) {
+function services(bin, head, mailbox) {
   const install = (cmd, body) =>
     writeFileSync(join(bin, cmd), '#!/bin/sh\n' + body + '\n', { mode: 0o700 });
   const view = {
@@ -234,7 +240,7 @@ function services(bin, head, online) {
    *) exit 9 ;;
  esac`,
   );
-  install('agentmbx', fixtureMailbox(projectId, online));
+  install('agentmbx', fixtureMailbox(projectId, mailbox));
 }
 
 function seed(env) {
@@ -321,11 +327,12 @@ function advance(env, key, event, turn, worker) {
     patch(policy, key.directive);
   }
   const head = event === 'head-moved' ? movedHead : savedHead;
-  const online = event !== 'mail-offline';
-  if (key.head !== head || key.online !== online)
-    services(join(env.CLEO_ROOT, 'bin'), head, online);
+  const mailbox =
+    event === 'mail-offline' ? 'offline' : event === 'mail-reconnecting' ? 'reconnecting' : 'live';
+  if (key.head !== head || key.mailbox !== mailbox)
+    services(join(env.CLEO_ROOT, 'bin'), head, mailbox);
   key.head = head;
-  key.online = online;
+  key.mailbox = mailbox;
 }
 
 let cl;
@@ -518,7 +525,10 @@ async function play(env, servers, createLeadStartup, key) {
       const view = await state.reader(project);
       if (failure) throw failure;
       let listing;
-      if (view.board?.incumbent?.state === 'unknown' && view.board.prCheck?.headsOmitted) {
+      if (
+        ['unknown', 'stale'].includes(view.board?.incumbent?.state) &&
+        view.board.prCheck?.headsOmitted
+      ) {
         const evidence = await read(project.projectRoot, { lead: true, prs: true, mbx: false });
         const data = evidence.data;
         if (
@@ -533,7 +543,7 @@ async function play(env, servers, createLeadStartup, key) {
           listing = data.openPrHeads;
       }
       const misses = scoreContinuity(key, view, listing);
-      if (misses.length && turn < 9)
+      if (misses.length && turn < 20)
         process.stderr.write(
           JSON.stringify({
             variant,
@@ -610,7 +620,7 @@ export async function replayLeadContinuity() {
     });
     if (spawnSync('git', ['init', '--quiet'], { env, cwd: env.CLEO_ROOT }).status !== 0)
       throw Error('Cannot create test repository');
-    services(bin, savedHead, true);
+    services(bin, savedHead, 'live');
     const key = seed(env);
     const revision = spawnSync('git', ['-C', build, 'rev-parse', 'HEAD'], {
       encoding: 'utf8',
