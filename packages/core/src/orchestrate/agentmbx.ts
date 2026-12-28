@@ -1162,19 +1162,24 @@ export async function listLiveMailboxes(runner?: MbxRunner): Promise<MbxOutcome<
  *
  * @param projectRoot - The project directory.
  * @param runner - Process runner (default {@link runAgentMbx}).
- * @returns Name, harness CLI, provider session and process of each holder. Empty when AgentMBX is
- *   absent, disabled or unreadable: that is no evidence of a holder.
+ * @returns Name, harness CLI, provider session and process of each holder; none when AgentMBX is
+ *   absent or disabled. A warning when it is there and its answer failed or is incomplete: a holder
+ *   may be missing from it.
  */
 export async function listMailboxHolders(
   projectRoot: string,
   runner?: MbxRunner,
-): Promise<Array<Required<MbxSession> & { name: string; pid?: number }>> {
+): Promise<MbxOutcome<Array<Required<MbxSession> & { name: string; pid?: number }>>> {
   const args = ['identity', 'list', '--project', resolve(projectRoot), '--json'];
   const r = await runnerOf(runner)(args);
-  if (r.missing || r.exitCode !== 0) return [];
+  if (r.missing) return { ok: true, value: [] };
+  if (r.exitCode !== 0)
+    return { ok: false, warning: `agentmbx identity list failed (exit ${r.exitCode ?? 'killed'})` };
+  const incomplete = { ok: false, warning: 'agentmbx identity list: incomplete answer' } as const;
   const rows = asRecord(parseJson(r.stdout))?.['identities'];
-  if (!Array.isArray(rows)) return [];
-  return rows.map(asRecord).flatMap((row) => {
+  if (!Array.isArray(rows)) return incomplete;
+  const value: Array<Required<MbxSession> & { name: string; pid?: number }> = [];
+  for (const row of rows.map(asRecord)) {
     const holder = asRecord(row?.['holder']);
     const [name, cli, session, pid] = [
       str(row, 'name'),
@@ -1182,10 +1187,12 @@ export async function listMailboxHolders(
       str(holder, 'session_id'),
       holder?.['pid'],
     ];
-    if (row?.['registered'] !== true || row['retired'] === true) return [];
-    if (!['held', 'idle'].includes(str(row, 'state')) || !name || !cli || !session) return [];
-    return [{ name, cli, session, ...(typeof pid === 'number' && pid > 0 && { pid }) }];
-  });
+    if (row?.['registered'] === false || row?.['retired'] === true) continue;
+    if (name && row?.['state'] === 'available') continue;
+    if (!name || !str(row, 'state') || !cli || !session) return incomplete;
+    value.push({ name, cli, session, ...(typeof pid === 'number' && pid > 0 && { pid }) });
+  }
+  return { ok: true, value };
 }
 
 /**

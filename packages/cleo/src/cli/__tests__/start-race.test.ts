@@ -1295,6 +1295,44 @@ describe('a worker that starts by name only in the lead’s conversation', () =>
       180_000,
     );
 
+    it('T16276: a resume waits while AgentMBX does not answer, and works once it does or is absent', async () => {
+      const lead = await startUnder19();
+      const quiet = new Date(Date.now() - 6 * 60_000).toISOString();
+      query(
+        `UPDATE tasks_sessions SET started_at = '${quiet}', last_activity = '${quiet}' WHERE id = '${lead}' RETURNING id`,
+      );
+      const binary = join(root, 'bin/agentmbx');
+      const codex = {
+        ...named,
+        CLAUDE_CODE_SESSION_ID: undefined,
+        CODEX_THREAD_ID: 'race-codex',
+        CLEO_AGENTMBX_DISABLE: undefined,
+        CLEO_AGENTMBX_BIN: binary,
+        MBX_HOME: join(root, 'mbx'),
+      };
+      const before = kept();
+      const partial = { identities: [{ name: 'lead', registered: true, state: 'held' }] };
+      for (const answer of ['exit 75', 'echo broken', `echo '${JSON.stringify(partial)}'`]) {
+        writeFileSync(binary, `#!/bin/sh\n${answer}\n`, { mode: 0o755 });
+        const refused = await shell(`cleo session resume ${lead}`, codex, 'codex');
+        expect(refused.body.error?.codeName, refused.label).toBe('E_SESSION_UNBOUND');
+        expect(refused.body.error.message, refused.label).toContain('AgentMBX did not say');
+        expect(refused.body.error.fix, refused.label).toContain('Repeat this command');
+        expect(kept()).toEqual(before);
+      }
+      writeFileSync(binary, '#!/bin/sh\necho \'{"identities":[]}\'\n', { mode: 0o755 });
+      const taken = await shell(`cleo session resume ${lead}`, codex, 'codex');
+      expect(taken.code, taken.label).toBe(0);
+      // The next conversation finds the last program gone, and no AgentMBX at all.
+      const absent = {
+        ...codex,
+        CODEX_THREAD_ID: 'race-codex-2',
+        CLEO_AGENTMBX_BIN: `${binary}-none`,
+      };
+      const again = await shell(`cleo session resume ${lead}`, absent, 'codex');
+      expect(again.code, again.label).toBe(0);
+    }, 180_000);
+
     it('T16276: a harness without a conversation id does not get a named session by its id, a plain script does', async () => {
       const lead = await startUnder19();
       const nobody = { CLAUDE_CODE_SESSION_ID: undefined, CLEO_SESSION_ID: lead };

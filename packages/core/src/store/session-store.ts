@@ -2994,18 +2994,19 @@ export async function callerMayTake(
 }
 
 /**
- * The mailbox that shows another conversation still runs this session (T16276): the one of its
- * agent name, or any that the conversation which started it holds. v2026.12.19 recorded no process
- * for a named agent, so its quiet session can still be in use.
+ * Why the mailboxes speak against a resume (T16276): another live conversation holds the one of the
+ * session's agent, or the conversation that started the session holds any. v2026.12.19 recorded no
+ * process for a named agent, so its quiet session can still be in use. An AgentMBX that is there
+ * but does not answer proves nothing, so the resume waits for its answer.
  *
  * Undefined for the conversation or program on record, when the mailbox was given up or its holder's
- * process is gone, and without AgentMBX, which leaves the rules of the session's own record.
+ * process is gone, and with AgentMBX absent or switched off: then the session's own record decides.
  */
-async function mailboxOfLiveHolder(
+async function mailboxObjection(
   session: Session,
   root: string,
   keys: readonly TerminalKey[],
-): Promise<string | undefined> {
+): Promise<{ reason: string; fix: string } | undefined> {
   if (session.status !== 'active' || process.env['CLEO_AGENTMBX_DISABLE'] === '1') return undefined;
   const provider = keys.find((k) => k.kind === 'provider')?.key;
   const own = keys.find((k) => k.key.startsWith('harness:'))?.key;
@@ -3022,7 +3023,13 @@ async function mailboxOfLiveHolder(
   const only = new Set(conversations).size === 1 ? conversations[0] : undefined;
   const started = (await startingConversation(session, root)) ?? only;
   const { listMailboxHolders } = await import('../orchestrate/agentmbx.js');
-  for (const holder of await listMailboxHolders(root)) {
+  const holders = await listMailboxHolders(root);
+  if (!holders.ok)
+    return {
+      reason: `AgentMBX did not say who holds its mailbox (${holders.warning}), so its agent may still be working. Nothing was written.`,
+      fix: "Repeat this command. If it keeps failing, run 'agentmbx doctor'.",
+    };
+  for (const holder of holders.value) {
     const source = TERMINAL_KEY_SOURCES.find((s) => s.mailboxCli === holder.cli)?.envVar;
     const conversation = `env:${source}=${holder.session}`;
     if (!names.includes(holder.name) && conversation !== started) continue;
@@ -3032,7 +3039,10 @@ async function mailboxOfLiveHolder(
       if (probePidLiveness(holder.pid) === 'gone') continue;
     } else if (conversations.includes(conversation) && (await isLeftBehind(session.id, root, keys)))
       continue;
-    return holder.name;
+    return {
+      reason: `another conversation still holds its mailbox '${holder.name}', so its agent may still be working.`,
+      fix: `Continue in that conversation. To move its work here, close that program or release the mailbox there, then repeat this command. To work separately, ${await startOwnSession()}`,
+    };
   }
   return undefined;
 }
@@ -3087,12 +3097,12 @@ export async function checkSessionSelection(
       `${later}Continue in the conversation that runs ${session.id}${splitTerminalKeys(keys).provider ? '' : `, or set CLEO_SESSION_ID=${session.id} in a script of that session`}. ${await closeCopy(session.id, root)}${separate}`,
     );
   }
-  const mailbox = operation === 'resume' && (await mailboxOfLiveHolder(session, root, keys));
-  if (mailbox)
+  const objection = operation === 'resume' && (await mailboxObjection(session, root, keys));
+  if (objection)
     refuseUnbound(
       operation,
-      `Cannot resume session ${session.id}: another conversation still holds its mailbox '${mailbox}', so its agent may still be working.`,
-      `Continue in that conversation. To move its work here, close that program or release the mailbox there, then repeat this command. To work separately, ${await startOwnSession()}`,
+      `Cannot resume session ${session.id}: ${objection.reason}`,
+      objection.fix,
     );
   await checkSessionJoin(session.id, splitTerminalKeys(keys).provider, root);
 }
