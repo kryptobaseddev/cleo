@@ -95,7 +95,6 @@ export async function activeCallerSession(projectRoot: string): Promise<Session 
 }
 
 function unknownOrigin(kind: 'task' | 'document', id: string): CleoError {
-  // @sync-invariant none:input-shape an unknown named origin is refused before any write
   return new CleoError(ExitCode.NOT_FOUND, `Unknown ${kind} ${id}. Nothing was stored.`, {
     codeName: 'E_NOT_FOUND',
     fix: `Check it with ${kind === 'task' ? `cleo show ${id}` : `cleo docs fetch ${id}`}, or store the entry without it.`,
@@ -124,6 +123,7 @@ export async function requireOriginTask(projectRoot: string, id: string): Promis
   }
   // An unreadable store is not proof of absence, as in linkMemoryToTask.
   if (!(await taskExistsInTasksDbFresh(id, null, projectRoot).catch(() => true))) {
+    // @sync-invariant none:input-shape an unknown named task is refused before any write
     throw unknownOrigin('task', id);
   }
 }
@@ -149,7 +149,10 @@ export async function resolveOriginDocument(
   const store = createAttachmentStore();
   const bySlug = await store.findBySlug(reference, projectRoot);
   const sha256 = (bySlug?.metadata ?? (await store.getMetadata(reference, projectRoot)))?.sha256;
-  if (!sha256) throw unknownOrigin('document', reference);
+  if (!sha256) {
+    // @sync-invariant none:input-shape an unknown named document is refused before any write
+    throw unknownOrigin('document', reference);
+  }
   return { id: bySlug?.slug ?? reference, sha256 };
 }
 

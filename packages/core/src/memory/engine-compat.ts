@@ -79,7 +79,6 @@ import {
 import { lessonRuleError, listLessons, requireCurrentLesson, retireLesson } from './lessons.js';
 // T419: async reinforcement queue for mental-model writes (ULTRAPLAN L5)
 import { isMentalModelObservation, mentalModelQueue } from './mental-model-queue.js';
-import { activeCallerSession, linkMemoryOrigins, resolveOriginDocument } from './origin-links.js';
 // BRAIN memory imports (T4770)
 import {
   patternStats,
@@ -1443,6 +1442,7 @@ export async function memoryObserve(
           let caller: Session | undefined;
           if (params.sourceSessionId === undefined || params.agent === undefined) {
             try {
+              const { activeCallerSession } = await import('./origin-links.js');
               caller = await activeCallerSession(contextRoot);
             } catch (error) {
               pushWarning({
@@ -1618,6 +1618,8 @@ export async function memoryPatternStore(
 ): Promise<EngineResult> {
   try {
     const root = resolveRoot(projectRoot);
+    // Loaded here, so that reading memory does not pay for it.
+    const { linkMemoryOrigins, resolveOriginDocument } = await import('./origin-links.js');
     const document = await resolveOriginDocument(root, params.linkedDoc);
     const result = await storePattern(root, params);
     const { id, pattern, context, qualityScore, type, impact } = result;
@@ -1733,6 +1735,8 @@ export async function memoryLearningStore(
 ): Promise<EngineResult> {
   try {
     const root = resolveRoot(projectRoot);
+    // Loaded here, so that reading memory does not pay for it.
+    const { linkMemoryOrigins, resolveOriginDocument } = await import('./origin-links.js');
     const document = await resolveOriginDocument(root, params.linkedDoc);
     const result = await storeLearning(root, params);
     const { id, insight, application, qualityScore, source, confidence, actionable } = result;
