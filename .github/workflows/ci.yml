@@ -2057,6 +2057,10 @@ jobs:
         if: *verify-linux
         shell: bash
         run: node scripts/check-cli-startup-graph.mjs
+      - name: Cost of the vendored AKB engine (T16148, timing is advisory)
+        if: *verify-linux
+        shell: bash
+        run: node scripts/bench/akb-engine.mjs
       # T13686: the generated gateway client is derived from the OPERATIONS
       # registry; an op added without `pnpm --filter @cleocode/core run gen:sdk`
       # fails here. It reads the core dist the step above just built.
