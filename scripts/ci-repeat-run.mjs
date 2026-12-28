@@ -118,7 +118,12 @@ function main() {
     const file = join(out, `run-${i}.json`);
     const args = ['exec', 'vitest', 'run', input.test, '--reporter=json', `--outputFile=${file}`];
     if (testName) args.push('--testNamePattern', testName);
-    const child = spawnSync('pnpm', args, { stdio: ['ignore', 'ignore', 'inherit'] });
+    const probe = join(out, 'probe.txt');
+    const child = spawnSync('pnpm', args, {
+      stdio: ['ignore', 'ignore', 'inherit'],
+      env: { ...process.env, PROBE_OUT: probe },
+    });
+    console.log(readFileSync(probe, 'utf8'));
     let counts = { numTotalTests: 0, numPassedTests: 0, numFailedTests: 0, files: [] };
     try {
       counts = runCounts(JSON.parse(readFileSync(file, 'utf8')));
