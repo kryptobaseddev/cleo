@@ -79,14 +79,7 @@ import {
   repointOwnDecisionText,
   settleLostUidCollisions,
 } from '../collision-settle.js';
-import {
-  conflictIncomingOp,
-  listConflicts,
-  recordConflictOnce,
-  recordConflicts,
-  resolveConflict,
-  resolveHeldConflicts,
-} from '../conflicts.js';
+import { recordConflictOnce, recordConflicts, resolveHeldConflicts } from '../conflicts.js';
 import {
   clearFieldLeaves,
   type FieldFrontier,
@@ -800,7 +793,7 @@ function effect(
  * unrelated edit of it; two valid ops that merge into a bad tree each carry
  * one of those columns, so nothing introduced is missed (T13244).
  */
-function treeShapePage(ops: readonly LedgerOp[]): PageRow[] {
+export function treeShapePage(ops: readonly LedgerOp[]): PageRow[] {
   return ops
     .filter(
       (o) =>
@@ -1021,7 +1014,7 @@ function withKeyTrade<T>(
 }
 
 /** Everything one op's apply needs. */
-interface OpContext {
+export interface OpContext {
   readonly db: DatabaseSync;
   readonly api: ApplyApi;
   readonly st: StagedTxn;
@@ -1159,7 +1152,7 @@ function cascadeDelete(
  * Decide and apply one op against the store as it is now, inside its own
  * savepoint: a guard refusal rolls back only this op and records it.
  */
-function applyOne(
+export function applyOne(
   c: OpContext,
   opIdx: number,
   op: LedgerOp,
@@ -1411,7 +1404,7 @@ interface RebasePlan {
 }
 
 /** The rows a transaction's ops write (a re-key's both uids). */
-function touchedRows(ops: readonly LedgerOp[]): TouchedRow[] {
+export function touchedRows(ops: readonly LedgerOp[]): TouchedRow[] {
   return ops.flatMap((o) =>
     o.o === 'K' && o.nu && o.nu !== o.u
       ? [
@@ -2679,162 +2672,4 @@ export function applyStagedTxns(db: DatabaseSync, opts: ApplyStagedOptions): App
       : null,
     deferred,
   };
-}
-
-/** One refused insert {@link retryRefusedInserts} looked at. */
-export interface RetriedInsert {
-  /** The conflict that recorded the refusal. */
-  readonly id: number;
-  readonly table: string;
-  readonly uid: string;
-  /** `present`: the row was already here; `refused`: still refused, the conflict stays open. */
-  readonly outcome: 'restored' | 'present' | 'refused';
-  /** Why it is still refused, or null. */
-  readonly reason: string | null;
-}
-
-/** What {@link retryRefusedInserts} did, or would do. */
-export interface RetryReport {
-  readonly items: readonly RetriedInsert[];
-  /** Rows per table looked at, before and after. */
-  readonly rows: Readonly<Record<string, { readonly before: number; readonly after: number }>>;
-}
-
-/** Carries a dry run's report out of the frame it rolls back. */
-class RetryDryRun extends Error {
-  readonly report: RetryReport;
-  constructor(report: RetryReport) {
-    super('dry run');
-    this.report = report;
-  }
-}
-
-/** Whether the row holds what `op` wrote, or a newer write per column. */
-function holdsInsert(state: RowState, op: LedgerOp): boolean {
-  return (
-    state.live &&
-    Object.entries(op.a ?? {}).every(([col, value]) => {
-      const f = state.fields[col];
-      return f === undefined
-        ? value === null
-        : canonicalJson(f.value) === canonicalJson(value) || f.hlc > op.h;
-    })
-  );
-}
-
-/**
- * Apply again the inserts a guard or constraint refused (`cleo cloud conflicts
- * retry`, T15944): the op as it stands in the inbox, with its uid and HLC, so
- * the row is the one every other device derives from the stream and nothing new
- * is synced. A conflict is resolved only once its row is read back. An insert
- * still refused changes nothing and its conflict stays open. Idempotent.
- *
- * All of it is one frame. A dry run does the same work and rolls it back.
- *
- * @param db - The store; must not be inside a transaction.
- * @param opts - Scope, this replica, the time, and `dryRun`.
- * @returns Every refused insert looked at, and row counts before and after.
- */
-export function retryRefusedInserts(
-  db: DatabaseSync,
-  opts: {
-    readonly scope: TableScope;
-    readonly replica: string;
-    readonly nowIso: string;
-    readonly dryRun: boolean;
-  },
-): RetryReport {
-  const blocked = checkApplyPreconditions(db);
-  // @sync-invariant none:local-only the store refuses every apply until it is repaired
-  if (blocked !== null) throw new Error(`retry: ${blocked}`);
-  try {
-    return withApplyFrame<RetryReport>(db, opts.scope, null, (api, selectActor) => {
-      if (api.frame === null) {
-        // @sync-invariant none:local-only without a frame label the sealer would send every restored row as a new write
-        throw new Error('retry: change capture is off on this connection; nothing was restored');
-      }
-      const items: RetriedInsert[] = [];
-      const rows: Record<string, { before: number; after: number }> = {};
-      const count = (table: string): number =>
-        Number(
-          (
-            db.prepare(`SELECT count(*) AS n FROM main."${table}"`).get() as {
-              n: number;
-            }
-          ).n,
-        );
-      for (const conflict of listConflicts(db, { open: true })) {
-        if (conflict.kind !== 'guard' || conflict.resolution !== 'op-voided') continue;
-        const { op, txn, deviceId } = conflictIncomingOp(db, conflict);
-        const def = captureTableDef(db, opts.scope, conflict.table);
-        if (!op || !txn || !def || op.o !== 'I') continue;
-        const { id, table, uid, stream, seq, txnIdx } = conflict;
-        rows[table] ??= { before: count(table), after: 0 };
-        const state = (): RowState => loadRowState(db, api, def, uid, opts.replica);
-        const key = { stream, seq, txnIdx };
-        const st: StagedTxn = {
-          key,
-          parts: [key],
-          replicaId: conflict.origin,
-          replicaSeq: 0,
-          deviceId: deviceId ?? '',
-          schemaVersion: txn.v,
-          status: 'staged',
-          txn,
-        };
-        let outcome: RetriedInsert['outcome'] = 'present';
-        let reason: string | null = null;
-        if (!state().live) {
-          selectActor(txn.actor ? JSON.stringify(txn.actor) : null);
-          const touchPos = capturePosition(db);
-          db.exec('SAVEPOINT retry_insert');
-          const { result } = applyOne(
-            {
-              db,
-              api,
-              st,
-              defs: (t) => captureTableDef(db, opts.scope, t) ?? null,
-              replica: opts.replica,
-              nowIso: opts.nowIso,
-            },
-            conflict.opIdx,
-            op,
-          );
-          const broken = checkTaskTreeShape(db, treeShapePage([op]))[0];
-          outcome = 'restored';
-          if (result !== 'applied' || broken) {
-            const last = listConflicts(db, { open: true }).findLast((c) => c.id > id);
-            reason = broken
-              ? broken.message
-              : (last?.rule ?? last?.kind ?? 'a later write deleted the row');
-            outcome = 'refused';
-            db.exec('ROLLBACK TO retry_insert');
-          } else if (
-            conflict.origin !== opts.replica &&
-            // A store that changed its replica id still wrote its own journal.
-            db.prepare('SELECT 1 FROM _sync_txn WHERE txn = ?').get(txn.txn) === undefined
-          ) {
-            recordForeignTouches(db, touchedRows([op]), touchPos);
-          }
-          db.exec('RELEASE retry_insert');
-        }
-        if (outcome !== 'refused') {
-          if (holdsInsert(state(), op)) resolveConflict(db, id, opts.nowIso);
-          else {
-            outcome = 'refused';
-            reason = 'the row read back differs from the insert';
-          }
-        }
-        items.push({ id, table, uid, outcome, reason });
-      }
-      for (const [table, n] of Object.entries(rows)) n.after = count(table);
-      const report: RetryReport = { items, rows };
-      // @sync-invariant none:local-only control flow: rolls the dry run back, caught below
-      if (opts.dryRun) throw new RetryDryRun(report);
-      return report;
-    });
-  } catch (err) {
-    if (err instanceof RetryDryRun) return err.report;
-    throw err;
-  }
 }

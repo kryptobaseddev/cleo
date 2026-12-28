@@ -56,12 +56,8 @@ import {
   undoBudget,
   unsequencedLocalTxns,
 } from '../../sequencing.js';
-import {
-  type ApplyReport,
-  type ApplyStagedOptions,
-  applyStagedTxns,
-  retryRefusedInserts,
-} from '../applier.js';
+import { type ApplyReport, type ApplyStagedOptions, applyStagedTxns } from '../applier.js';
+import { retryRefusedInserts } from '../retry-refused.js';
 
 const SYNC_SCHEMA = resolve(import.meta.dirname, '../../../../../migrations/sync-journal');
 const STREAM = 'project:t13193-rebase';

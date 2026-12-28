@@ -27,8 +27,8 @@ import type {
 } from '@cleocode/contracts';
 import { getDualScopeNativeDb, openDualScopeDb } from '../store/dual-scope-db.js';
 import { vacuumIntoBackup } from '../store/sqlite-backup.js';
-import { retryRefusedInserts } from '../store/sync/apply/applier.js';
 import { type ConflictKeep, resolveConflictKeeping } from '../store/sync/apply/resolve-conflict.js';
+import { retryRefusedInserts } from '../store/sync/apply/retry-refused.js';
 import {
   conflictCounts,
   conflictDetail,
