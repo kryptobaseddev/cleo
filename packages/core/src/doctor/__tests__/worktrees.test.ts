@@ -225,6 +225,25 @@ it('reports the first briefing after a reboot with an unfinished session, then a
       { key: 'harness:codex:90000001@Thu Jan 1 00:00:00 1970', source: 'process', kind: 'harness' },
     ]);
     expect((await brief()).worktreeRecovery?.dirty).toBe(1);
+    expect((await brief()).worktreeRecovery).toBeUndefined();
+    // T16277: closed just now, but ended when its killed end was given the note.
+    const orphan = {
+      reason: 'harness-gone',
+      closedAt: new Date(Date.now() + 1000).toISOString(),
+      claims: [],
+      signature: {},
+    };
+    await env.accessor.upsertSingleSession({
+      id: 'ses_noted',
+      status: 'ended',
+      name: 'noted',
+      scope: { type: 'global' },
+      taskWork: { taskId: null, setAt: null },
+      startedAt,
+      endedAt: startedAt,
+      handoffJson: JSON.stringify({ note: 'kept', orphan }),
+    });
+    expect((await brief()).worktreeRecovery?.dirty).toBe(1);
   } finally {
     await env.cleanup();
     vi.unstubAllEnvs();

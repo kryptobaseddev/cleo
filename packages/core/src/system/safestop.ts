@@ -26,6 +26,7 @@ export interface UncancelResult {
 /**
  * Safe stop: signal clean shutdown for agents. It ends the caller's bound
  * session (T12500) as `cleo session end --note` does, with `handoff` as the note (T16277).
+ * `-` is no note: it asks for the handoff document of the ended session in the output.
  */
 export async function safestop(
   projectRoot: string,
@@ -41,25 +42,36 @@ export async function safestop(
   const reason = opts?.reason ?? 'Manual safestop';
   let sessionEnded = false;
   let warnings: string[] = [];
+  const show = opts?.handoff === '-';
+  const note = show ? undefined : opts?.handoff;
+  let handoff = note;
 
   if (!dryRun && opts?.noSessionEnd) {
-    if (opts.handoff) warnings.push('The session stays open, so the handoff note was not stored.');
+    if (note) warnings.push('The session stays open, so the handoff note was not stored.');
+    if (show) warnings.push('The session stays open, so there is no handoff to show.');
   } else if (!dryRun) {
     // Loaded on use, so the barrels that export this module do not load the session engine.
     const { sessionEnd } = await import('../session/engine-ops.js');
-    const ended = await sessionEnd(projectRoot, opts?.handoff);
+    const ended = await sessionEnd(projectRoot, note);
     sessionEnded = ended.success;
     // Non-fatal: a stop goes on without the end, but says what became of the note.
     warnings = ended.success
       ? (ended.data.warnings ?? [])
       : [[ended.error.message, ended.error.fix].filter(Boolean).join(' Fix: ')];
+    if (show && ended.success) {
+      const { getHandoff } = await import('../sessions/handoff.js');
+      const { renderHandoffMarkdown } = await import('../sessions/handoff-markdown.js');
+      const { sessionId } = ended.data;
+      const stored = await getHandoff(projectRoot, sessionId);
+      if (stored) handoff = renderHandoffMarkdown(stored, { sessionId });
+    }
   }
 
   return {
     stopped: !dryRun,
     reason,
     sessionEnded,
-    handoff: opts?.handoff,
+    handoff,
     dryRun,
     ...(warnings.length > 0 && { warnings }),
   };

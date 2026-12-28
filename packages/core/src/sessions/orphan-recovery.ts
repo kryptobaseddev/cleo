@@ -775,6 +775,11 @@ export async function deriveSessionContinuation(
   });
 }
 
+/** Whether a session was active after `at` (ISO-8601). */
+function workedAfter(session: Pick<Session, 'startedAt' | 'lastActivity'>, at: string): boolean {
+  return sessionLastSeenMs(session) > Date.parse(at);
+}
+
 /** Read a closed orphan's marker and continuation from its handoff JSON. */
 function parseOrphanHandoff(
   json: string | null | undefined,
@@ -878,9 +883,12 @@ async function closeOrphans(
       const { computeHandoff } = await import('./handoff.js');
       uncommitted = await readUncommittedEnd(session, projectRoot);
       const given = uncommitted?.inputs;
-      // Steps the agent gave replace the derived ones; a note alone stands beside them.
+      // Steps the agent gave replace the derived ones, unless it worked on after a refused
+      // end: then they are old. A note stands beside the derived ones.
       const derived =
-        given && hasEndInputs({ nextAction: given.nextAction, continuation: given.continuation })
+        uncommitted &&
+        hasEndInputs({ ...uncommitted.inputs, note: undefined }) &&
+        !(continuation?.nextActions.length && workedAfter(session, uncommitted.savedAt))
           ? null
           : continuation;
       const handoff = await computeHandoff(projectRoot, {
@@ -893,6 +901,8 @@ async function closeOrphans(
             }
           : {}),
       });
+      // The recovery shows the steps that are stored.
+      if (!derived) continuation = handoff.continuation ?? null;
       handoffJson = JSON.stringify({
         ...handoff,
         ...(derived?.nextActions.length && { generatedContinuation: true }),

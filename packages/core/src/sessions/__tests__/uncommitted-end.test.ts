@@ -169,10 +169,24 @@ describe('an end killed before it committed (T16277)', () => {
       inputs: { nextAction: 'Ship it' },
       savedAt: new Date().toISOString(),
     });
-    await closeOrphan();
+    const { closed } = await closeOrphan();
     const handoff = await handoffOf(KILLED);
     expect(handoff.nextAction).toBe('Ship it');
     expect(handoff.generatedContinuation).toBeUndefined();
+    expect(closed[0]?.continuation).toEqual(handoff.continuation);
+  });
+
+  it('keeps the derived steps when the session worked on after a refused end', async () => {
+    await env.accessor.claimTask('T001', { sessionId: KILLED, agentId: null, mode: 'acquire' });
+    await savedOnly({
+      inputs: { note: 'STILL TOLD', nextAction: 'Old step' },
+      savedAt: new Date(Date.now() - 40 * MINUTE).toISOString(),
+    });
+    await closeOrphan();
+    const handoff = await handoffOf(KILLED);
+    expect(handoff.note).toBe('STILL TOLD');
+    expect(handoff.nextAction).toContain('continue T001');
+    expect(handoff.generatedContinuation).toBe(true);
   });
 
   it('replaces the handoff a resumed session logged before, not one logged after', async () => {

@@ -37,10 +37,10 @@ source "${SCRIPT_DIR}/cleo-precompact-core.sh"
 cleo_core_run_precompact "precompact-emergency"
 
 # Gemini-CLI-specific status banner (only when a session was actually saved).
-if [[ -n "${CLEO_PRECOMPACT_STOPPED:-}" ]]; then
+if [[ -n "${CLEO_PRECOMPACT_HANDOFF:-}" ]]; then
     echo ""
     echo "[CLEO] Emergency Safestop executed at Gemini CLI PreCompress event."
-    echo "       Safestop ran. The next cleo briefing shows the handoff of the ended session."
+    echo "       Session ended. Handoff saved to: ${CLEO_PRECOMPACT_HANDOFF}"
     if [[ -n "${CLEO_PRECOMPACT_SESSION_ID:-}" ]]; then
         echo "       Resume with: cleo session resume ${CLEO_PRECOMPACT_SESSION_ID}"
     fi

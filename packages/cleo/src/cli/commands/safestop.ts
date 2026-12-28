@@ -35,7 +35,8 @@ export const safestopCommand = defineCommand({
     },
     handoff: {
       type: 'string',
-      description: 'Note for the next session, stored as cleo session end --note stores it',
+      description:
+        'Note for the next session, stored as cleo session end --note stores it (use - to print the handoff document instead)',
     },
     'no-session-end': {
       type: 'boolean',

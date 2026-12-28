@@ -1852,7 +1852,10 @@ export interface AdminSafestopParams {
   reason?: string;
   /** Commit any staged changes before stopping. */
   commit?: boolean;
-  /** Note for the next session, stored as `session.end` stores its `note` (T16277). */
+  /**
+   * Note for the next session, stored as `session.end` stores its `note` (T16277).
+   * `-` stores no note and returns the handoff document of the ended session.
+   */
   handoff?: string;
   /** Skip ending the active session. Nothing is stored then, `handoff` included. */
   noSessionEnd?: boolean;
@@ -1868,7 +1871,7 @@ export interface AdminSafestopResult {
   reason: string;
   /** Whether the active session was ended. */
   sessionEnded: boolean;
-  /** Handoff note given. It is stored when `sessionEnded` is true. */
+  /** Handoff note given, stored when `sessionEnded` is true; for `-`, the handoff document. */
   handoff?: string;
   /** Whether this was a dry run. */
   dryRun: boolean;

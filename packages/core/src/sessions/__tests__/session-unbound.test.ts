@@ -425,6 +425,14 @@ describe('unbound callers (T12500)', () => {
     expect(last?.handoff.note).toBe('SAFESTOP NOTE');
   });
 
+  it('T16277: safestop --handoff - prints the handoff document and stores no note', async () => {
+    const id = await startIn(TERMINAL_A, 'agent-a');
+    const stopped = await inTerminal(TERMINAL_A, () => safestop(tempDir, { handoff: '-' }));
+    expect(stopped.sessionEnded).toBe(true);
+    expect(stopped.handoff).toContain(id);
+    expect((await getLastHandoff(tempDir))?.handoff.note).toBeNull();
+  });
+
   it('safestop and switch from an unbound terminal end or suspend nobody', async () => {
     const sessionA = await startIn(TERMINAL_A, 'agent-a');
     const sessionB = await startIn(TERMINAL_B, 'agent-b');
