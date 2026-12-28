@@ -109,7 +109,7 @@ describe.skipIf(process.platform !== 'linux')('a slot', () => {
     const command = ['sh', '-c', `touch ${join(root, job)}; exec sleep ${seconds}`];
     const child = spawn(
       'python3',
-      ['-I', join(DIR, 'slots.py'), 'run', job, `vm-${job}`, '0', '0', ...command],
+      ['-I', join(DIR, 'slots.py'), 'run', job, `vm-${job}`, '0', '0', '25', ...command],
       { env },
     );
     children.push(child);
@@ -118,12 +118,21 @@ describe.skipIf(process.platform !== 'linux')('a slot', () => {
   const started = (job) =>
     expect.poll(() => existsSync(join(root, job)), { timeout: 15_000 }).toBe(true);
 
-  it('leaves the host to others after a job', { timeout: 60_000 }, async () => {
-    const gap = { GAP_MINUTES: '10' };
+  it('runs jobs back to back in a block, then leaves the host to others', {
+    timeout: 60_000,
+  }, async () => {
+    const gap = { GAP_MINUTES: '10', BLOCK_MINUTES: '60' };
+    const minutesAgo = (n) => Date.now() / 1000 - n * 60;
     expect(await run('one', 0, gap).exit).toBe(0);
-    run('two', 0, gap);
+    expect(await run('two', 0, gap).exit).toBe(0);
+    // 20 minutes left are too few for a job that needs 25.
+    writeFileSync(join(root, 'slots', 'block'), String(minutesAgo(40)));
+    run('three', 0, gap);
     await new Promise((resolve) => setTimeout(resolve, 4000));
-    expect(existsSync(join(root, 'two'))).toBe(false);
+    expect(existsSync(join(root, 'three'))).toBe(false);
+    const last = { vm: 'vm-two', mem: 0, at: minutesAgo(12), end: minutesAgo(11) };
+    writeFileSync(join(root, 'slots', '0.json'), JSON.stringify(last));
+    await started('three');
   });
 
   it('starts nothing while the host is kept free', { timeout: 60_000 }, async () => {

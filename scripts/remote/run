@@ -17,7 +17,7 @@
 # --mem   GiB; the default is the size of a slot on the host.
 # Exit: 0 every step passed, 1 a step failed, 2 usage, 3 the job did not reach the host,
 #       4 the result could not be fetched (ask again with wait),
-#       75 stopped because the host's CI needed the room (run it again), 124 over 45 minutes.
+#       75 stopped because the host needed the room (run it again), 124 over 45 minutes.
 #
 # Hosts: CLEO_REMOTE_HOSTS="name=user@address ..." in $CLEO_REMOTE_CONFIG, which defaults to
 # ~/.config/cleo/remote.env. The first one listed is used, and a job waits for its turn there; another

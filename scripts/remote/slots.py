@@ -1,13 +1,14 @@
 #!/usr/bin/env python3
 """CLEO's own VM slots on a host whose first job is CI. host.sh uses it when host.env sets OWN_SLOTS.
 
-slots.py run <job> <vm> <GiB> <short job: 0|1> <command...>      wait for a slot, then run the command in it
+slots.py run <job> <vm> <GiB> <short: 0|1> <minutes> <command...>    wait for a slot, then run the command in it
 slots.py check <vm>                                              exit 3 when this VM has to make room
 slots.py capacity                                                one line: would a job start now?
 slots.py free <who> | resume                                     stop our VMs and start none | start again
 
 Limits come from the environment (host.env). A lock lives as long as the process that holds it, so a
-killed job frees its slot without any cleanup. After every VM the host is left to others for GAP_MINUTES.
+killed job frees its slot without any cleanup. Our VMs follow each other for at most BLOCK_MINUTES, then the
+host is left to others for GAP_MINUTES. <minutes> is what must be left of a running block for the job to start.
 OWN_SLOT_DIR/first, one job id per line, is the operator's list of jobs that go before all others.
 """
 import contextlib
@@ -90,6 +91,8 @@ class Slots:
         self.count = int(env["OWN_SLOTS"])
         self.shared = Path(env["AGENT_LOCK"])
         self.gap = int(env.get("GAP_MINUTES", 0)) * 60
+        self.block = int(env.get("BLOCK_MINUTES", 60)) * 60
+        self.block_start = self.root / "block"
         self.hold = self.root / "hold"
         self.conf = {"total": int(env["TOTAL_LIMIT_GIB"]), "start_free": int(env["START_FREE_GIB"]),
                      "max_ci": int(env.get("ADMIT_MAX_CI_VMS", -1)), "min_available": int(env.get("WATCHDOG_MIN_AVAIL_GIB", 0))}
@@ -115,8 +118,8 @@ class Slots:
         first = first.read_text().split() if first.exists() else []
         return sorted(live, key=lambda path: order(path.stem, live[path], first))
 
-    def gap_left(self):
-        """Seconds until the host was left alone long enough. A slot whose job was killed ends when we see it."""
+    def last_end(self):
+        """When our last VM ended. A slot whose job was killed ends when we see it."""
         ends = [0]
         for n in range(self.count):
             info = self.root / f"{n}.json"
@@ -126,37 +129,47 @@ class Slots:
                     last["end"] = time.time()
                     info.write_text(json.dumps(last))
                 ends.append(last["end"])
-        return max(ends) + self.gap - time.time()
+        return max(ends)
 
-    def why_not(self, mem):
+    def block_left(self):
+        """Seconds left of the running block, or None when a new one may begin."""
+        if not self.gap or (not self.running()[0] and time.time() - self.last_end() >= self.gap):
+            return None
+        start = float(self.block_start.read_text()) if self.block_start.exists() else 0
+        return start + self.block - time.time()
+
+    def why_not(self, mem, minutes):
         if self.hold.exists():
             hours = (time.time() - self.hold.stat().st_mtime) / 3600
             return f"kept free by {self.hold.read_text().strip() or 'an operator'} for {hours:.0f} h, until: run resume"
         ours, _ = self.running()
         if len(ours) >= self.count:
             return f"all {self.count} slots are taken"
-        if self.gap_left() > 0:
+        left = self.block_left()
+        if left is not None and left < minutes * 60:
             return "the gap for other projects' jobs"
         try:
             return refusal(list_vms(), ours, mem, available_gib(), held(self.shared), self.conf)
         except (OSError, ValueError, subprocess.SubprocessError) as error:
             return f"cannot read the VM list: {error}"
 
-    def take(self, ticket, vm, mem):
+    def take(self, ticket, vm, mem, minutes):
         """Reserve a slot: (open lock, "") or (None, reason)."""
         with self.guard():
             if self.waiting()[0] != ticket:
                 return None, "earlier jobs wait"
-            why = self.why_not(mem)
+            why = self.why_not(mem, minutes)
             if why:
                 return None, why
+            if self.block_left() is None:
+                self.block_start.write_text(str(time.time()))
             n = next(n for n in range(self.count) if not held(self.root / f"{n}.lock"))
             (self.root / f"{n}.json").write_text(json.dumps({"vm": vm, "mem": mem, "at": time.time()}))
             slot = (self.root / f"{n}.lock").open("a+")
             fcntl.flock(slot, fcntl.LOCK_EX | fcntl.LOCK_NB)
             return slot, ""
 
-    def run(self, job, vm, mem, short, command):
+    def run(self, job, vm, mem, short, minutes, command):
         path = self.root / f"{job}.ticket"
         with self.guard():
             ticket = path.open("x+")
@@ -175,7 +188,7 @@ class Slots:
             signal.signal(sig, stop)
         slot = None
         while not stopped and not slot:
-            slot, why = self.take(path, vm, mem)
+            slot, why = self.take(path, vm, mem, minutes)
             if not slot:
                 if why != last:
                     print("WAIT", why, flush=True)
@@ -191,14 +204,14 @@ class Slots:
         code = child.wait()
         slot.close()
         with self.guard():
-            self.gap_left()  # notes the end
+            self.last_end()  # notes it
         return code
 
 
 def main(argv):
     slots = Slots(os.environ)
     if argv[0] == "run":
-        return slots.run(argv[1], argv[2], int(argv[3]), argv[4] == "1", argv[5:])
+        return slots.run(argv[1], argv[2], int(argv[3]), argv[4] == "1", int(argv[5]), argv[6:])
     with slots.guard():
         if argv[0] == "free":
             slots.hold.write_text(argv[1] if len(argv) > 1 else "")
@@ -207,12 +220,13 @@ def main(argv):
             slots.hold.unlink(missing_ok=True)
             return 0
         if argv[0] == "check":
-            if slots.hold.exists():
+            left = slots.block_left()
+            if slots.hold.exists() or (left is not None and left < 60):  # the last minute is for the clean-up
                 return 3
             ours, starts = slots.running()
             return 3 if must_stop(argv[1], list_vms(), ours, starts, available_gib(), slots.conf) else 0
         ours, waiting = slots.running()[0], len(slots.waiting())
-        why = slots.why_not(int(os.environ["SLOT_MEM_GIB"])) or ("earlier jobs wait" if waiting else "")
+        why = slots.why_not(int(os.environ["SLOT_MEM_GIB"]), 25) or ("earlier jobs wait" if waiting else "")
         print(f"ADMIT={int(not why)} RUNNING={len(ours)}/{slots.count} WAITING={waiting} WHY={why or 'ready'}")
     return 0
 

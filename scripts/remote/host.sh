@@ -141,7 +141,7 @@ manifest() { python3 -I "$DIR/manifest.py" "$DIR" "$@" || echo MANIFEST_FAILED; 
 
 # Waits for the host's turn; only the run itself is inside the time limit.
 cmd_queued() {
-  local t0 vm rc short=0
+  local t0 vm rc short=0 minutes=25
   t0=$(date +%s); vm="agent-rv-${ID:0:40}-$t0"
   # The kill delay covers one VM start (300 s), which bash cannot interrupt, plus the cleanup.
   local job=(timeout -k 600 "$RUN_TIMEOUT" bash "$DIR/host.sh" __run "$ID" "$vm" "$t0")
@@ -149,7 +149,9 @@ cmd_queued() {
     [ "$MEM" -le "$SLOT_MEM_GIB" ] || { echo "SLOT_BUSY: a slot has $SLOT_MEM_GIB GiB"; manifest "$vm" true 2 "$t0"; return 2; }
     # Short: the build is stored already, or only named test files run.
     if [ -f "$CACHE/build/$SHA.tgz" ] || { [ ! -s "$DIR/cmd.sh" ] && [ "$(spec TYPECHECK)$(spec BUILD)" = 00 ]; }; then short=1; fi
-    python3 -I "$DIR/slots.py" run "$ID" "$vm" "$MEM" "$short" "${job[@]}"
+    # A command may use the whole time limit; the other steps usually end within 25 minutes.
+    [ ! -s "$DIR/cmd.sh" ] || minutes=55
+    python3 -I "$DIR/slots.py" run "$ID" "$vm" "$MEM" "$short" "$minutes" "${job[@]}"
   elif [ -n "${QUEUE_PROGRAM:-}" ]; then
     python3 "$QUEUE_PROGRAM" --directory "$QUEUE_DIR" --lock "$AGENT_LOCK" --max-vms "$MAX_AGENT_VMS" \
       --mem "$MEM" run "$ID" "$vm" "${job[@]}"
@@ -179,7 +181,7 @@ cmd_admit() {
   "$@"
 }
 
-# CI goes first: true when this VM has to stop now.
+# True when this VM has to stop now: CI goes first, and a block of our VMs has an end.
 make_room() {
   # Only exit 3 means stop: a VM list that cannot be read for a moment ends no job.
   if [ -n "${OWN_SLOTS:-}" ]; then python3 -I "$DIR/slots.py" check "$1" 2>/dev/null; [ $? = 3 ]
@@ -272,7 +274,7 @@ phase() {
   exec_pid=$!
   while kill -0 "$exec_pid" 2>/dev/null; do
     if make_room "$vm"; then
-      echo "STOPPED: CI needs the room; run the job again"; evicted=1 result=75; exit 75
+      echo "STOPPED: the host needs the room; run the job again"; evicted=1 result=75; exit 75
     fi
     sleep 5
   done
