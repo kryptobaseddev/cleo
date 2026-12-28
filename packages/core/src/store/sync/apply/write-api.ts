@@ -49,6 +49,12 @@ import {
   SECRET_INTENT,
 } from '../apply-intent.js';
 import { type CaptureTableDef, captureTableDef, enc } from '../capture.js';
+import {
+  CRITERION_SQL,
+  criterionId,
+  type StoredCriterion,
+  staleIdHolder,
+} from '../criterion-id.js';
 import { moveFieldState } from '../field-leave.js';
 import { syncSetTables } from '../flags.js';
 import { realOfWire } from '../row-digest.js';
@@ -575,16 +581,71 @@ export function createApplyWriteApi(
       : { ...values, ordinal: place };
   };
 
+  const criterionBy = (column: 'id' | 'uid', value: string): StoredCriterion | undefined =>
+    prepare(`${CRITERION_SQL} WHERE ${column} = ?`).get(value) as StoredCriterion | undefined;
+
+  /** Give a criterion the id its content gives, or its uid while another one holds that. */
+  const giveOwnId = (c: StoredCriterion & { readonly uid: string }): void => {
+    const id = criterionId(c);
+    setFields(CRITERIA, c.uid, { id: criterionBy('id', id) === undefined ? id : c.uid });
+  };
+
+  /** Give the freed `id` to the criterion on `task` that waits for it under its uid. */
+  const passOnId = (task: LedgerWireValue | undefined, id: string): void => {
+    const waiting = prepare(`${CRITERION_SQL} WHERE task_id = ? AND id = uid ORDER BY uid`).all(
+      String(task),
+    ) as Array<StoredCriterion & { readonly uid: string }>;
+    const next = waiting.find((c) => criterionId(c) === id);
+    if (next) giveOwnId(next);
+  };
+
+  /**
+   * Update a criterion. An edit moves its derived id, which its op does not
+   * name (T16294); an id that was not derived stays. Two criteria never share
+   * one: while another holds it by right, the edited one goes by its uid.
+   */
+  const setCriterion = (
+    uid: string,
+    fields: Readonly<Record<string, LedgerWireValue>>,
+  ): StoredEncs => {
+    const values = makeRoom(uid, fields);
+    const row = criterionBy('uid', uid);
+    const edits = ['text', 'kind', 'source_key'].some((c) => values[c] !== undefined);
+    let id = values.id;
+    if (row && id === undefined && edits && (row.id === criterionId(row) || row.id === uid)) {
+      const next = {
+        task: values.task_id ?? row.task,
+        kind: values.kind ?? row.kind,
+        text: values.text ?? row.text,
+        source: values.source_key === undefined ? row.source : values.source_key,
+      };
+      const own = criterionId(next);
+      const stale = staleIdHolder(db, uid, own, next);
+      if (stale) giveOwnId(stale);
+      const holder = criterionBy('id', own);
+      id = holder === undefined || holder.uid === uid ? own : uid;
+    }
+    if (!row || id === undefined || id === row.id) return setFields(CRITERIA, uid, values);
+    const stored = setFields(CRITERIA, uid, { ...values, id });
+    passOnId(row.task, row.id);
+    return stored;
+  };
+
   return {
     writeFields(table, uid, fields) {
       assertActive();
-      return setFields(table, uid, table === CRITERIA ? makeRoom(uid, fields) : fields);
+      return table === CRITERIA ? setCriterion(uid, fields) : setFields(table, uid, fields);
     },
 
     insertRow(table, uid, fields) {
       assertActive();
       const def = defOf(table);
       const values = table === CRITERIA ? makeRoom(uid, fields) : fields;
+      if (table === CRITERIA && typeof values.id === 'string') {
+        const { task_id: task, kind, text, source_key: source } = values;
+        const stale = staleIdHolder(db, uid, values.id, { task, kind, text, source });
+        if (stale) giveOwnId(stale);
+      }
       const cols = Object.keys(values).sort();
       checkColumns(def, cols);
       // The insert capture reads identity from the live row; a trigger-filled
@@ -622,6 +683,7 @@ export function createApplyWriteApi(
       assertActive();
       defOf(table);
       const nulled = children(table, uid).filter((c) => c.key.onDelete === 'SET NULL');
+      const criterion = table === CRITERIA ? criterionBy('uid', uid) : undefined;
       const res = prepare(`DELETE FROM main.${ident(table)} WHERE ${ident(UID_COLUMN)} = ?`).run(
         uid,
       );
@@ -630,6 +692,7 @@ export function createApplyWriteApi(
         { tbl: table, uid, col: INTENT_DELETE, enc: '' },
         ...nulled.map((c) => ({ tbl: c.key.child, uid: c.uid, col: c.key.from, enc: 'NULL' })),
       ]);
+      if (criterion) passOnId(criterion.task, criterion.id);
       return true;
     },
 
