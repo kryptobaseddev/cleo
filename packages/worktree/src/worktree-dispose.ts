@@ -1080,17 +1080,18 @@ function disposeChecked(opts: DisposeWorktreeOptions, releaseLock: boolean): Dis
   }
 
   let archive: WorktreeArchiveReceipt | undefined;
-  if (unpreserved !== null) {
+  if (unpreserved !== null || opts.archive === true) {
     const written = archiveWorktree(worktreePath, gitRoot, projectRoot, {
       taskId: opts.taskId,
       reason: opts.reason,
     });
     if ('error' in written) {
       const failed = `archive failed (${written.error}); nothing removed`;
-      return keep(failed, { unpreserved, failed });
+      return keep(failed, { failed, ...(unpreserved !== null ? { unpreserved } : {}) });
     }
     archive = written;
-  } else {
+  }
+  if (unpreserved === null) {
     const failedLog = mergeLogs(worktreePath, projectRoot, logs);
     if (failedLog !== null) {
       const failed = `could not copy ${failedLog} into the main checkout; nothing removed`;

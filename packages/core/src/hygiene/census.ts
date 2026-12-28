@@ -61,7 +61,10 @@ import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { Worker } from 'node:worker_threads';
 import type { WorktreeInfo, WorktreeStatusCategory } from '@cleocode/contracts';
-import type { WorktreeLockRecord } from '@cleocode/contracts/operations/worktree.js';
+import type {
+  WorktreeLockRecord,
+  WorktreeStaleLock,
+} from '@cleocode/contracts/operations/worktree.js';
 import {
   boundedExecOptions,
   computeProjectHash,
@@ -114,6 +117,8 @@ export interface CensusRow {
   nodeModules: 'absent' | 'symlink' | 'real';
   /** Apparent bytes of a `real` `node_modules` (symlinks count as 0); 0 otherwise (T14440). */
   nodeModulesBytes: number;
+  /** Merged, but locked for a task that never closed (T15348); reported, never removed here. */
+  staleLock?: WorktreeStaleLock;
   /** Selected by the TTL and retained-size budget, including in a dry run. */
   selected?: boolean;
   /** Set when `--apply` removed it. */
@@ -748,6 +753,7 @@ export async function collectWorktreeCensus(opts: WorktreeCensusOptions): Promis
         dirtyFiles: null,
         nodeModules: nm,
         nodeModulesBytes: 0,
+        ...(worktree.staleLock ? { staleLock: worktree.staleLock } : {}),
       };
       // A known task id without readable task state is not a taskless orphan.
       if (row.taskStatus === null && (row.taskId !== null || row.category === 'redundant')) {

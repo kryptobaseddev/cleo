@@ -718,6 +718,8 @@ export interface DisposeWorktreeOptions {
    * dependents and evidence guard still keeps the worktree.
    */
   force?: boolean;
+  /** Archive the checkout before removing it even though the proof holds (T15348: its task is still open). */
+  archive?: boolean;
   /** Report what would happen; never write, archive or remove. */
   dryRun?: boolean;
   /**
@@ -1026,6 +1028,37 @@ export interface WorktreeInfo {
   source: WorktreeSource;
   /** Present when a disposal kept this worktree: what still needed it (T13701). */
   kept?: WorktreeKeepMarker;
+  /** Present when this merged worktree is locked for a task that never closed (T15348). */
+  staleLock?: WorktreeStaleLock;
+}
+
+/**
+ * The lock of a merged worktree whose holder is gone while its task stayed
+ * pending: the task, not the work, is what kept the checkout.
+ *
+ * @task T15348
+ */
+export interface WorktreeStaleLock {
+  /** The task that is still pending. */
+  taskId: string;
+  /** The pull request that merged the worktree's HEAD. */
+  prNumber: number;
+  /** ISO-8601 time CLEO locked the worktree. */
+  lockedAt: string;
+  /** Whole days since then. */
+  lockAgeDays: number;
+}
+
+/**
+ * A task still pending although pull requests from its branch were merged.
+ *
+ * @task T15348
+ */
+export interface TaskOpenAfterMerge {
+  /** The pending task. */
+  taskId: string;
+  /** Its merged pull requests, newest first. */
+  prNumbers: number[];
 }
 
 /**
@@ -1217,6 +1250,10 @@ export interface PrunedWorktreeOutcome {
   branchDeleted: boolean;
   /** Error message when prune failed (set only on `pruned=false` + error path). */
   error?: string;
+  /** The stale lock this worktree was pruned for, or would be under --dry-run (T15348). */
+  staleLock?: WorktreeStaleLock;
+  /** The archive written before the removal (T15348). */
+  archive?: WorktreeArchiveReceipt;
   /** Set (with `pruned=false`) when the worktree was kept because something still needs its files (T13700). */
   kept?: WorktreeDisposalBlockers;
 }

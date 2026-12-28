@@ -168,6 +168,11 @@ function renderOrphanPreamble(wt: WorktreeInfo): string {
     `  Branch: ${wt.branch}${wt.isMerged ? ' (merged to main)' : ''}`,
     `  Task status: ${wt.owningTaskStatus ?? '(missing)'}`,
     `  Last activity: ${wt.lastActivity}`,
+    ...(wt.staleLock
+      ? [
+          `  Stale lock: PR #${wt.staleLock.prNumber} merged, ${wt.staleLock.taskId} still pending, locked ${wt.staleLock.lockAgeDays} days; archived before removal`,
+        ]
+      : []),
     '',
   ].join('\n');
 }

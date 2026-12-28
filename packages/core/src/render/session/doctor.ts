@@ -8,6 +8,7 @@
  */
 
 import type { WorktreeRecoveryEntry, WorktreeRecoverySummary } from '@cleocode/contracts/doctor.js';
+import type { TaskOpenAfterMerge } from '@cleocode/contracts/operations/worktree.js';
 import { BOLD, DIM, GREEN, NC, RED, YELLOW } from '../colors.js';
 
 /** Show every recovery row, including unavailable checks and paths with control characters. */
@@ -43,7 +44,16 @@ export function renderDoctor(data: Record<string, unknown>, quiet: boolean): str
   const summary = data['summary'] as WorktreeRecoverySummary | undefined;
   if (summary?.command === 'cleo doctor worktrees' && Array.isArray(data['worktrees'])) {
     const rows: WorktreeRecoveryEntry[] = data['worktrees'];
-    return quiet ? String(summary.total) : rows.map(renderWorktree).join('\n');
+    if (quiet) return String(summary.total);
+    const open = data['openAfterMerge'] as TaskOpenAfterMerge[] | null | undefined;
+    const openLines =
+      open === null
+        ? ['Tasks still pending after their merge: not checked, the task store is unavailable']
+        : (open ?? []).map(
+            (task) =>
+              `${task.taskId}  still pending after merge of ${task.prNumbers.map((n) => `#${n}`).join(', ')}`,
+          );
+    return [...rows.map(renderWorktree), ...openLines].join('\n');
   }
   // T9393-followup: dispatcher returns `overall: 'pass'|'warning'|'fail'`,
   // per-check `status: 'pass'|'warn'|'fail'`. The previous implementation read

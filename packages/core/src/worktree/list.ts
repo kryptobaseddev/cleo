@@ -60,6 +60,7 @@ import type {
   EngineResult,
   ListWorktreesOpts,
   ListWorktreesResult,
+  TaskOpenAfterMerge,
   WorktreeInfo,
   WorktreeProofReads,
   WorktreeSource,
@@ -77,8 +78,10 @@ import {
   enumerateWorktrees,
   type PorcelainEntry,
   readSentinelIndex,
+  taskIdFromBranch,
   worktreeTaskId,
 } from './sentinel-index.js';
+import { findStaleLock, type MergedPullRequest, readMergedPullRequests } from './stale-lock.js';
 
 export { enumerateWorktrees, taskIdFromBranch } from './sentinel-index.js';
 
@@ -143,6 +146,9 @@ export async function listWorktrees(
   let reports: (worktreePath: string) => string[] = () => [];
   // T15084: every candidate's git reads, made concurrently before the proofs run.
   let proofReads = new Map<string, WorktreeProofReads>();
+  // T15348: worktrees whose lock holder is already proven gone. Prune also checks
+  // workers, leases and open processes, which is too slow for every listed row.
+  const staleLocked = new Set<string>();
   /**
    * T14274: what the one disposal proof says, for a disposal candidate. A dry
    * run: nothing is written, archived or removed (prune re-proves with the
@@ -159,7 +165,9 @@ export async function listWorktrees(
       // that rebuilds it survives: a detached checkout of a main commit too.
       exemptRegenerable: opts.exemptRegenerable !== false,
       ingestedReportDigests: reports(path),
-      inUse: worktreeInUseProbe(readWorktreeTaskLock, projectRoot, taskId, path),
+      inUse: staleLocked.has(path)
+        ? undefined
+        : worktreeInUseProbe(readWorktreeTaskLock, projectRoot, taskId, path),
       dryRun: true,
       dependentsScan,
       ...(proofReads.has(path) ? { proofReads: proofReads.get(path) } : {}),
@@ -390,6 +398,26 @@ export async function listWorktrees(
   // disposal proof runs, one by one and unchanged, on its own fresh reads.
   const stateUnavailable = (draft: ListedDraft) =>
     draft.head.taskId !== null && !taskStatusResult.success;
+  // T15348: a merged worktree locked for a task that never closed is a candidate too.
+  let mergedPrs: MergedPullRequest[] | undefined;
+  const mergedOnce = () => {
+    mergedPrs ??= mainBranch ? readMergedPullRequests(projectRoot, mainBranch) : [];
+    return mergedPrs;
+  };
+  const headByPath = new Map(porcelainEntries.map((entry) => [entry.path, entry.head]));
+  for (const draft of drafts) {
+    const { path, taskId } = draft.head;
+    if (taskId === null || isPrimaryWorktree(path, primaryWorktreePath)) continue;
+    const staleLock = await findStaleLock(
+      projectRoot,
+      { ...draft.head, head: headByPath.get(path) ?? null },
+      mergedOnce,
+    );
+    if (!staleLock) continue;
+    draft.head.staleLock = staleLock;
+    draft.candidate = true;
+    staleLocked.add(path);
+  }
   const proving = new Set(
     drafts.filter((d) => d.candidate && loadTaskStatuses && !stateUnavailable(d)),
   );
@@ -716,6 +744,32 @@ export async function loadOwningTaskStatuses(
       { fix: 'Run cleo doctor to diagnose the task store.' },
     );
   }
+}
+
+/**
+ * Every task still pending although a pull request from its branch was merged
+ * (T15348): a `Refs:`-only PR, a folded task or a missed sweep. Newest merge
+ * first, one row per task. Read from local git and the task store.
+ *
+ * @param projectRoot - Project root.
+ * @returns The tasks with their merged pull requests, or the store error.
+ */
+export async function listTasksOpenAfterMerge(
+  projectRoot: string,
+): Promise<EngineResult<TaskOpenAfterMerge[]>> {
+  const mainBranch = resolveMainBranch(projectRoot);
+  const prsByTask = new Map<string, number[]>();
+  for (const pr of mainBranch ? readMergedPullRequests(projectRoot, mainBranch) : []) {
+    const taskId = taskIdFromBranch(pr.branch);
+    if (taskId) prsByTask.set(taskId, [...(prsByTask.get(taskId) ?? []), pr.prNumber]);
+  }
+  const statuses = await loadOwningTaskStatuses([...prsByTask.keys()], projectRoot);
+  if (!statuses.success) return statuses;
+  return engineSuccess(
+    [...prsByTask]
+      .filter(([taskId]) => statuses.data.get(taskId) === 'pending')
+      .map(([taskId, prNumbers]) => ({ taskId, prNumbers })),
+  );
 }
 
 /**
