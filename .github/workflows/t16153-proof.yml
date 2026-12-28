@@ -1,0 +1,49 @@
+# Temporary proof for T16153. This branch is never merged.
+name: T16153 proof
+on:
+  push:
+    branches: ['proof/t16153']
+permissions:
+  contents: read
+  actions: read
+jobs:
+  cases:
+    name: ${{ matrix.name }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { name: 'before f349200340, head script', ref: 'f349200340a93caa24137232222fda30c3fe5b22', run: '52200217397', script: 'lead-recovery-rehearsal.mjs' }
+          - { name: 'after e0d08ffafe, head script', ref: 'e0d08ffafe322cb4002c9b550a1d92d92783534e', run: '52248067636', script: 'lead-recovery-rehearsal.mjs' }
+          - { name: 'before e0d08ffafe, six cases', ref: 'e0d08ffafe322cb4002c9b550a1d92d92783534e', run: '52248067636', script: 'proof-six.mjs' }
+          - { name: 'after 346730dcce, six cases', ref: '346730dcce17d62ddbbf4939af6cf747375d0ae6', run: '52343543733', script: 'proof-six.mjs' }
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ matrix.ref }}
+      - uses: actions/checkout@v4
+        with:
+          path: proof
+          sparse-checkout: scripts
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24.16.0'
+      - uses: pnpm/action-setup@v4
+        with:
+          version: '10.30.0'
+          run_install: false
+      - uses: actions/download-artifact@v4
+        with:
+          name: build-output-ubuntu-latest
+          path: ${{ runner.temp }}/build-output
+          run-id: ${{ matrix.run }}
+          github-token: ${{ github.token }}
+      - run: tar -xzf "$RUNNER_TEMP/build-output/build-output.tgz"
+      - run: pnpm install --frozen-lockfile
+      - run: |
+          cp proof/scripts/${{ matrix.script }} scripts/lead-recovery-rehearsal.mjs
+          cp proof/scripts/lib/*.mjs scripts/lib/
+          npm install --global --no-audit --no-fund --prefix "$RUNNER_TEMP/release" @cleocode/cleo@2026.12.19
+          node scripts/lead-recovery-rehearsal.mjs --upgrade-from "$RUNNER_TEMP/release"
