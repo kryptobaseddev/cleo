@@ -18,10 +18,10 @@ import type {
   BrainObservationRow,
   BrainPatternRow,
 } from '../store/schema/memory-schema.js';
+import { camelRow } from '../store/typed-query.js';
 import type { SimilaritySearch } from './brain-similarity.js';
 import { searchSimilarWithStatus } from './brain-similarity.js';
 import { autoRowExclusionClause, memoryEligibilityClause } from './eligibility.js';
-import { camelRow } from './global-brain.js';
 import { QUALITY_SCORE_THRESHOLD } from './quality-scoring.js';
 import { rankFtsAcrossTables } from './recall-ranking.js';
 

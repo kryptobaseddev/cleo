@@ -15,7 +15,7 @@
  */
 
 import { createHash, randomBytes } from 'node:crypto';
-import type { DatabaseSync, SQLOutputValue } from 'node:sqlite';
+import type { DatabaseSync } from 'node:sqlite';
 import type {
   BrainCompactHit,
   FetchedBrainEntry,
@@ -26,6 +26,7 @@ import type {
 import { memoryFindHitNext } from '../mvi-helpers.js';
 import { addGlobalDecision, addGlobalObservation } from '../store/memory-accessor.js';
 import type { BrainDecisionRow } from '../store/schema/memory-schema.js';
+import { camelRow } from '../store/typed-query.js';
 import { ISO_UTC_SQL_FORMAT, toIsoUtc } from './brain-dates.js';
 import { resolveDecisionRecorder } from './decision-recorder.js';
 import { autoRowExclusionClause, memoryEligibilityClause } from './eligibility.js';
@@ -405,25 +406,6 @@ export async function fetchGlobalBrain(ids: readonly string[]): Promise<FetchedB
     const table = type === 'observation' ? 'brain_observations' : 'brain_decisions';
     const row = db.prepare(`SELECT * FROM main.${table} WHERE id = ?`).get(id);
     if (row) out.push({ id, type, data: camelRow(row), scope: 'global' });
-  }
-  return out;
-}
-
-/**
- * A raw row in the shape project fetch returns (the drizzle row): camelCase
- * keys, `verified` and `actionable` as booleans.
- *
- * @param row - A `SELECT *` row of a brain memory table.
- * @returns The same values under the drizzle property names.
- * @internal
- */
-export function camelRow(
-  row: Record<string, SQLOutputValue>,
-): Record<string, SQLOutputValue | boolean> {
-  const out: Record<string, SQLOutputValue | boolean> = {};
-  for (const [key, value] of Object.entries(row)) {
-    out[key.replace(/_([a-z])/g, (_m, c: string) => c.toUpperCase())] =
-      key === 'verified' || key === 'actionable' ? value === 1 : value;
   }
   return out;
 }
