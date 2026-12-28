@@ -300,6 +300,10 @@ fn falls_back_when_the_number_was_two_tasks() -> Result<(), Box<dyn std::error::
         conn.execute_batch(
             "INSERT INTO main.tasks_tasks (id, title, description, status, priority, role, scope, created_at, position_version)
              VALUES ('T1', 'Kept it', '', 'pending', 'medium', 'work', 'feature', '2026-12-21T00:00:00.000Z', 0);
+             CREATE TABLE main.tasks_display_id_aliases (
+                uid TEXT PRIMARY KEY NOT NULL, entity_table TEXT NOT NULL, display_id TEXT NOT NULL,
+                entity_uid TEXT NOT NULL, reason TEXT NOT NULL, created_at TEXT NOT NULL
+             );
              INSERT INTO main.tasks_display_id_aliases (uid, entity_table, display_id, entity_uid, reason, created_at)
              VALUES ('alias-1', 'tasks_tasks', 'T1', 'other-task', 'collision-remint', '2026-12-21T00:00:00.000Z');",
         )?;
