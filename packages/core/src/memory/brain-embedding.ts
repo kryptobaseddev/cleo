@@ -11,6 +11,8 @@
  * @task T5386
  */
 
+import { worktreeScope } from '../project-scope.js';
+
 /** Contract for embedding providers (local models, API services, etc.). */
 export interface EmbeddingProvider {
   /** Convert text into a fixed-dimension float vector. */
@@ -158,4 +160,22 @@ export async function ensureEmbeddingProvider(projectRoot?: string): Promise<boo
     return false;
   }
   return currentProvider !== null;
+}
+
+/**
+ * Settle the embedding provider for this caller before a search, instead of racing the
+ * registration that opening the store schedules (T15847).
+ *
+ * In a warm request the process may still hold what an earlier caller left. A failed model load
+ * is forgotten, and a provider is dropped when this project's config turns embeddings off. The
+ * local provider keeps nothing else of a project, so one already registered serves this caller.
+ *
+ * @param projectRoot - Project whose config decides `brain.embedding.enabled`.
+ */
+export async function settleEmbeddingProvider(projectRoot: string): Promise<void> {
+  const warm = worktreeScope.getStore()?.deferUntilResponse !== undefined;
+  if (warm) (await import('./embedding-local.js')).forgetFailedLoad();
+  // Best effort, as when the store opens: without a provider the search says so.
+  const registered = await ensureEmbeddingProvider(projectRoot).catch(() => false);
+  if (warm && !registered) clearEmbeddingProvider();
 }

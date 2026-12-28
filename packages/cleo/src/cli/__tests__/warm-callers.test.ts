@@ -205,6 +205,7 @@ describe.skipIf(process.platform === 'win32' || (!BUILT && !process.env['CI']))(
       const HELPER = 'ses_20261227000001_help00';
       const FIRST = 'ses_20261227000002_first0';
       const SECOND = 'ses_20261227000003_second';
+      const PLAIN = 'ses_20261227000004_plain0';
       const one: Caller = {
         root: await project('one', { [LEAD]: 'lead' }),
         env: { CLEO_SESSION_ID: LEAD, CLEO_AGENT_ID: 'lead', CLAUDE_CODE_SESSION_ID: 'here' },
@@ -213,6 +214,14 @@ describe.skipIf(process.platform === 'win32' || (!BUILT && !process.env['CI']))(
         root: await project('two', { [HELPER]: 'helper' }),
         env: { CLEO_SESSION_ID: HELPER, CLEO_AGENT_ID: 'helper' },
       };
+      const plain: Caller = {
+        root: await project('plain', { [PLAIN]: 'plain' }),
+        env: { CLEO_SESSION_ID: PLAIN, CLEO_AGENT_ID: 'plain' },
+      };
+      writeFileSync(
+        join(plain.root, '.cleo/config.json'),
+        JSON.stringify({ brain: { embedding: { enabled: false } } }),
+      );
       const disputed: Caller = {
         root: await project('three', { [FIRST]: 'lead', [SECOND]: 'worker' }),
         env: { CLAUDE_CODE_SESSION_ID: 'shared' },
@@ -268,8 +277,6 @@ describe.skipIf(process.platform === 'win32' || (!BUILT && !process.env['CI']))(
           ['session', 'status'],
           ['docs', 'fetch', 'shared'],
           ['briefing'],
-          // By now the first ones have registered an embedding provider in the daemon.
-          ['briefing'],
           ['session', 'status'],
         ])
           for (const caller of [one, two]) answers.push(await same(caller, args));
@@ -279,6 +286,15 @@ describe.skipIf(process.platform === 'win32' || (!BUILT && !process.env['CI']))(
         );
         expect(answers[2]).toContain(`Written in ${one.root}`);
         expect(answers[3]).toContain(`Written in ${two.root}`);
+
+        // Whoever asked before, the caller's own config decides about the embedding provider.
+        for (const caller of [plain, one, plain, two, two]) {
+          const vectors =
+            caller === plain ? 'no embedding provider' : 'no embeddings stored for model';
+          expect(await same(caller, ['briefing'])).toContain(
+            `Vector search unavailable (${vectors}`,
+          );
+        }
 
         // Memory: each project has its own, and a global lesson reaches both.
         const remember = async (caller: Caller, title: string, ...flags: string[]) => {

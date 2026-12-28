@@ -193,6 +193,15 @@ export function isEmbeddingPipelineLoaded(): boolean {
 }
 
 /**
+ * Let the next embed try the model again after a failed load. The warm daemon calls it for a new
+ * caller, whose own process would try once (T15847). A loaded model stays.
+ */
+export function forgetFailedLoad(): void {
+  _loadFailed = false;
+  _loadError = null;
+}
+
+/**
  * Reset the module-level pipeline state. Test-only.
  *
  * @internal

@@ -1173,17 +1173,17 @@ export async function runWarmCliRequest(
         '@cleocode/core/project-scope'
       );
       const scope = captureProjectScope(getProjectRoot(), worktreeScope.getStore());
-      const verb = process.argv[2] ?? '';
+      // Of `memory`, only find and fetch are served.
+      const memory = process.argv[2] === 'memory';
       // A new process compares the full-text index with its tables before it searches.
-      if (verb === 'memory') {
+      if (memory) {
         const { resetFts5Cache } = await import('@cleocode/core/memory/brain-search');
         resetFts5Cache();
       }
-      // A new process searches before its embedding provider is registered. Here one may be left
-      // by an earlier request, or land at any moment. Of `memory`, only find and fetch are
-      // served. Goes when T16150 is fixed.
-      const withoutVectorSearch = ['briefing', 'memory'].includes(verb);
-      await worktreeScope.run({ ...scope, deferUntilResponse, withoutVectorSearch }, startCli);
+      // They search before a new process has registered its embedding provider. Here one may be
+      // left by an earlier request, or land at any moment. Goes when T16150 is fixed.
+      const scoped = { ...scope, deferUntilResponse, withoutVectorSearch: memory };
+      await worktreeScope.run(scoped, startCli);
     });
   } finally {
     warmRequest = false;

@@ -35,7 +35,7 @@ afterEach(() => clearEmbeddingProvider());
 it.each([
   true,
   false,
-])('a late provider is asked unless the scope says no vectors: %s (T15847)', async (withoutVectorSearch) => {
+])('a late provider is asked unless the scope says no vectors: %s (T16149)', async (withoutVectorSearch) => {
   const isAvailable = vi.fn(() => false);
   const scope = {
     worktreeRoot: '/none',
