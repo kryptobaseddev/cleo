@@ -16,7 +16,7 @@ import { lazyCommand, preflightCommand } from '../../lazy-command.js';
 import { runCommand } from '../../lib/define-cli-command.js';
 import * as cloudCli from '../../lib/nexus-cloud-cli.js';
 import * as vaultCli from '../../lib/nexus-vault-cli.js';
-import { assertNoPositionals, rejectPositionals } from '../../lib/strict-args.js';
+import { acceptExtraWords, assertNoStrayWords } from '../../lib/strict-args.js';
 import * as renderers from '../../renderers/index.js';
 
 vi.mock('../../lib/nexus-vault-cli.js', () => ({
@@ -173,9 +173,12 @@ describe('preflightCommand (T15764)', () => {
   it('runs before the startup bookkeeping in the CLI entry point', () => {
     const here = dirname(fileURLToPath(import.meta.url));
     const source = readFileSync(join(here, '..', '..', 'index.ts'), 'utf-8');
-    const preflight = source.indexOf('await preflightCommand(subCommands, rawArgs)');
+    const preflight = source.indexOf('await preflightCommand(subCommands, normalizedArgv)');
     expect(preflight).toBeGreaterThan(-1);
     for (const later of [
+      'await runStartupMaintenance()',
+      'await maybeSpawnMergeSweep(',
+      'await maybeSpawnCensus(',
       'recordProjectEncounter(undefined',
       'heartbeatThisDevice()',
       'startProjectPresenceRefresh(',
@@ -187,20 +190,32 @@ describe('preflightCommand (T15764)', () => {
   });
 });
 
-describe('assertNoPositionals (T15764)', () => {
+describe('assertNoStrayWords (T15764, T16069)', () => {
   const schema = { scope: { type: 'string' as const }, json: { type: 'boolean' as const } };
+  const withId = { ...schema, id: { type: 'positional' as const } };
+  const check = (rawArgs: string[], args: Parameters<typeof assertNoStrayWords>[2] = schema) =>
+    assertNoStrayWords({}, rawArgs, args, 'x');
 
-  it('judges only declared commands and never counts the --describe sentinel', () => {
-    const undeclared = {};
-    expect(() => assertNoPositionals(undeclared, ['status'], schema, 'x')).not.toThrow();
-    const declared = rejectPositionals({});
-    expect(() =>
-      assertNoPositionals(declared, ['--describe', '__cleo_describe__'], schema, 'x'),
-    ).not.toThrow();
-    expect(() => assertNoPositionals(declared, ['--field', '/data'], schema, 'x')).not.toThrow();
-    expect(() => assertNoPositionals(declared, ['--scope', 'global'], schema, 'x')).not.toThrow();
-    expect(() => assertNoPositionals(declared, ['status'], schema, 'x')).toThrow(
+  it('never counts a flag value or the --describe sentinel', () => {
+    expect(() => check(['--describe', '__cleo_describe__'])).not.toThrow();
+    expect(() => check(['--field', '/data'])).not.toThrow();
+    expect(() => check(['--scope', 'global'])).not.toThrow();
+    expect(() => check(['status'])).toThrow(
       /'x' takes no positional argument, got 'status'.*cleo x --help/,
     );
+  });
+
+  it('allows the declared positionals and refuses the word after them', () => {
+    expect(() => check(['T1', '--json'], withId)).not.toThrow();
+    expect(() => check(['T1', 'T2'], withId)).toThrow(/takes only <id>.*got extra 'T2'/);
+    // `--id T1` fills the positional, so a further word is stray.
+    expect(() => check(['--id', 'T1'], withId)).not.toThrow();
+    expect(() => check(['--id', 'T1', 'T2'], withId)).toThrow(/got extra 'T2'/);
+  });
+
+  it('leaves a command that declares extra words alone', () => {
+    const command = {};
+    acceptExtraWords(command);
+    expect(() => assertNoStrayWords(command, ['a', 'b'], schema, 'x')).not.toThrow();
   });
 });

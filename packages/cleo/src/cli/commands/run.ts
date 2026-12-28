@@ -93,6 +93,7 @@ import {
 import { GovernedRunInTestRunnerError } from '@cleocode/core/tasks/tool-runner-guard.js';
 import { defineCommand, runCommand as runCitty } from '../lib/define-cli-command.js';
 import { negatedFlag } from '../lib/negated-flag.js';
+import { acceptExtraWords } from '../lib/strict-args.js';
 import { type CliErrorDetails, cliError, cliOutput } from '../renderers/index.js';
 
 function commandAfterDashes(rawArgs: readonly string[]): string[] {
@@ -572,6 +573,8 @@ export const runCommand = defineCommand({
     });
   },
 });
+// The words after `--` are the command to run.
+acceptExtraWords(runCommand);
 
 /** The project root for project-declared heavy scripts (T14162), when inside a project. */
 function projectRootOption(): { projectRoot?: string } {

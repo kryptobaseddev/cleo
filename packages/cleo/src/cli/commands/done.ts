@@ -22,6 +22,7 @@ import { dispatchRaw } from '../../dispatch/adapters/cli.js';
 import { withoutOutputPointer } from '../field-context.js';
 import { defineCommand } from '../lib/define-cli-command.js';
 import { negatedFlag } from '../lib/negated-flag.js';
+import { acceptExtraWords } from '../lib/strict-args.js';
 import { cliError, cliOutput } from '../renderers/index.js';
 import { completeCommandArgs, completeDispatchParams } from './complete.js';
 
@@ -369,3 +370,5 @@ export const doneCommand = defineCommand({
     );
   },
 });
+// `cleo done T1 T2 T3` closes every id.
+acceptExtraWords(doneCommand);

@@ -1,7 +1,7 @@
 ---
 name: ct-dev-workflow
 description: Development workflow orchestration for task-driven development with atomic commits, conventional commit messages, and systematic release processes. Enforces task traceability, branch discipline, smart test scope selection, and GitHub Actions integration. Use when committing code, creating releases, managing branches, or following contribution protocols. Triggers on commit operations, release preparation, or workflow compliance needs.
-version: 3.32.0
+version: 3.33.0
 protocol: contribution
 dependencies: []
 sharedResources:
@@ -14,7 +14,7 @@ compatibility:
   - gemini-cli
 license: MIT
 metadata:
-  version: 3.32.0
+  version: 3.33.0
   tier: core
   install: harness
   covers:
@@ -191,7 +191,9 @@ sandbox test never does; CI jobs and `CLEO_STEWARD_UNIT_DISABLE=1` skip it too. 
 recorded; a refused real install (`not-installed`), a failed install, or a pinned path that
 vanished (`stale-path`) shows as `W_STEWARD_UNIT` in the briefing, and `cleo maintain --uninstall-unit` removes it and records an opt-out (T14750).
 It probes CLEO_PROJECT_HOOK_V1 before invoking the implemented CLI adapter;
-missing or incompatible runners warn and allow. `cleo hook run --probe -- execution`
+missing or incompatible runners warn and allow. Only `cleo hook run` takes further words, after
+`--`; any other `cleo hook` command refuses a stray word with `E_UNEXPECTED_ARGUMENT` (T16069).
+`cleo hook run --probe -- execution`
 answers EXEC or INERT (older builds answer V1; stable builds before 2026.10.17 are
 inert). Every ungated push, including a hooks-inert `cleo` first on PATH, prints one
 pre-push stderr line `WARNING: push NOT gated by project hooks: <reason>`, flagging a
