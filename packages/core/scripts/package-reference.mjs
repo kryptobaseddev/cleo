@@ -13,6 +13,13 @@ import {
   verifiedReferenceHit,
 } from '../dist/templates/injection-sections.js';
 
+/** Trusted SHA-256 pins, kept away from the files they guard so that both cannot change together. */
+const VENDORED = {
+  LICENSE: 'a5374df24f9d702c33a6f9faf7c8c6a0c98302dd047ad53ce0e55e5e2e8ddcb1',
+  'build-reference.js': '249f0d1ef4b9a2b54c639f3b98139d1eb26f68376e4a15d4d68ba6169062f026',
+  'reference.js': 'c945a31bf96969a1e4b6d8cb21d81f1e1e786f527d23a71cf9aaf55169ddcbf0',
+};
+
 /** Stage only the vendored AKB reader, its license and the data its builder derives (T16048). */
 export async function packageReference() {
   const template = new URL(`../templates/${CLEO_REFERENCE_TEMPLATE}`, import.meta.url);
@@ -32,14 +39,27 @@ export async function packageReference() {
   assert.equal(manifest.version, REFERENCE_PACKAGE_VERSION);
   const pinned = (name) => {
     const file = readFileSync(new URL(name, vendor));
-    assert.equal(hash('sha256', file), manifest.files[name], `Vendored ${name} failed its SHA-256`);
+    assert.equal(hash('sha256', file), VENDORED[name], `Vendored ${name} failed its SHA-256`);
     return file;
   };
   const license = pinned('LICENSE');
   const reader = pinned('reference.js');
-  pinned('build-reference.js');
+  const code = pinned('build-reference.js');
 
-  const { buildReference } = await import(new URL('build-reference.js', vendor).href);
+  // Run the checked bytes themselves: a plain import would read the file again.
+  const builder = new URL('build-reference.js', vendor).href;
+  const loading = registerHooks({
+    load(url, context, nextLoad) {
+      if (url !== builder) return nextLoad(url, context);
+      return { format: 'module', source: code, shortCircuit: true };
+    },
+  });
+  let buildReference;
+  try {
+    ({ buildReference } = await import(builder));
+  } finally {
+    loading.deregister();
+  }
   const { content, digest } = buildReference(sections, source);
   assert.equal(typeof content, 'string');
   assert.equal(digest, hash('sha256', content));

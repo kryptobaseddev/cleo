@@ -8,10 +8,5 @@
     "integrity": "sha512-+PnxJ5ybwMBF6JBhdY6e0iNPYZWYLPonK0TKFf4d/B5dLQ3A2zNarBoHRflKWBWXinrwi5nt2sJAUA8mTXWAOA==",
     "repository": "https://github.com/kryptobaseddev/akb-core",
     "commit": "138fe9de8adb9c5d5a82d7adba87e3d97681e63f"
-  },
-  "files": {
-    "LICENSE": "a5374df24f9d702c33a6f9faf7c8c6a0c98302dd047ad53ce0e55e5e2e8ddcb1",
-    "build-reference.js": "249f0d1ef4b9a2b54c639f3b98139d1eb26f68376e4a15d4d68ba6169062f026",
-    "reference.js": "c945a31bf96969a1e4b6d8cb21d81f1e1e786f527d23a71cf9aaf55169ddcbf0"
   }
 }

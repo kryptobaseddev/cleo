@@ -361,7 +361,7 @@ describe('vendored AKB builder and reader (T16048)', () => {
   function fixture(): string {
     const root = mkdtempSync(join(tmpdir(), 'cleo-vendor-'));
     dirs.push(root);
-    for (const path of ['package.json', 'scripts', 'templates', 'vendor']) {
+    for (const path of ['.npmignore', 'package.json', 'scripts', 'templates', 'vendor']) {
       cpSync(join(core, path), join(root, path), { recursive: true });
     }
     mkdirSync(join(root, 'dist', 'templates'), { recursive: true });
@@ -373,11 +373,32 @@ describe('vendored AKB builder and reader (T16048)', () => {
       join(root, 'dist/sessions/briefing-recovery.js'),
       'export const isBriefingRecoverySection = () => false;\n',
     );
+    // Every child process gets a fixed clock and no network. SWAP replaces the
+    // builder on disk as soon as the packager has read it.
+    writeFileSync(
+      join(root, 'preload.mjs'),
+      `import fs from 'node:fs';
+      import { syncBuiltinESMExports } from 'node:module';
+      import net from 'node:net';
+      net.Socket.prototype.connect = globalThis.fetch = () => { throw new Error('network'); };
+      const { NOW, SWAP } = process.env;
+      globalThis.Date = class extends Date {
+        constructor(...args) { super(...(args.length ? args : [NOW])); }
+        static now() { return new this().getTime(); }
+      };
+      const read = fs.readFileSync;
+      if (SWAP) fs.readFileSync = (path, ...rest) => {
+        const bytes = read(path, ...rest);
+        if (String(path).endsWith('/vendor/akb/build-reference.js')) fs.writeFileSync(path, SWAP);
+        return bytes;
+      };
+      syncBuiltinESMExports();`,
+    );
     return root;
   }
 
-  function node(root: string, args: string[]) {
-    return spawnSync(process.execPath, args, {
+  function node(root: string, args: string[], env: Record<string, string> = {}) {
+    return spawnSync(process.execPath, ['--import', './preload.mjs', ...args], {
       cwd: root,
       encoding: 'utf8',
       env: {
@@ -385,19 +406,21 @@ describe('vendored AKB builder and reader (T16048)', () => {
         HOME: root,
         GIT_CEILING_DIRECTORIES: dirname(root),
         CLEO_BUILD_AKB_REFERENCE: '1',
+        TZ: 'UTC',
+        NOW: '2001-01-01T00:00:00.000Z',
+        ...env,
       },
     });
   }
-  const build = (root: string) => node(root, ['scripts/write-build-provenance.mjs']);
+  const build = (root: string, env?: Record<string, string>) =>
+    node(root, ['scripts/write-build-provenance.mjs'], env);
   const stamp = (root: string) =>
     JSON.parse(readFileSync(join(root, 'dist/build-provenance.json'), 'utf8'));
 
-  /** Look up every public section in a fresh process whose network calls throw. */
+  /** Look up every public section in a fresh process. */
   function lookup(root: string) {
     const code = `
-      import net from 'node:net';
       import { readFileSync } from 'node:fs';
-      net.Socket.prototype.connect = globalThis.fetch = () => { throw new Error('network'); };
       const leaf = await import('./dist/templates/injection-sections.js');
       const bytes = readFileSync('templates/CLEO-REFERENCE.md');
       console.log(JSON.stringify(leaf.publicReferenceSections(bytes).map(({ id, text }) => {
@@ -415,12 +438,12 @@ describe('vendored AKB builder and reader (T16048)', () => {
     const vendor = join(core, 'vendor/akb');
     const manifest = JSON.parse(readFileSync(join(vendor, 'manifest.json'), 'utf8'));
     expect(manifest.version).toBe(REFERENCE_PACKAGE_VERSION);
-    expect(manifest.files).toEqual({
+    const pins = {
       LICENSE: 'a5374df24f9d702c33a6f9faf7c8c6a0c98302dd047ad53ce0e55e5e2e8ddcb1',
       'build-reference.js': '249f0d1ef4b9a2b54c639f3b98139d1eb26f68376e4a15d4d68ba6169062f026',
       'reference.js': 'c945a31bf96969a1e4b6d8cb21d81f1e1e786f527d23a71cf9aaf55169ddcbf0',
-    });
-    for (const [name, digest] of Object.entries(manifest.files)) {
+    };
+    for (const [name, digest] of Object.entries(pins)) {
       const bytes = readFileSync(join(vendor, name));
       expect(hash('sha256', bytes)).toBe(digest);
       expect(bytes.toString('utf8')).toContain('Permission is hereby granted, free of charge');
@@ -443,9 +466,14 @@ describe('vendored AKB builder and reader (T16048)', () => {
 
   it('packages the same bytes twice, reads them offline and falls back on damage', () => {
     const [root, again] = [fixture(), fixture()];
-    for (const dir of [root, again]) {
-      const result = build(dir);
+    const clocks = [
+      { dir: root, TZ: 'Pacific/Kiritimati', NOW: '2001-02-03T04:05:06.000Z' },
+      { dir: again, TZ: 'America/Los_Angeles', NOW: '2042-11-12T13:14:15.000Z' },
+    ];
+    for (const { dir, ...env } of clocks) {
+      const result = build(dir, env);
       expect(result.status, result.stderr).toBe(0);
+      expect(stamp(dir).builtAt).toBe(env.NOW);
     }
     for (const file of staged) {
       const bytes = readFileSync(join(root, 'dist', file));
@@ -461,12 +489,45 @@ describe('vendored AKB builder and reader (T16048)', () => {
     }
   });
 
+  it('ships the staged files without the vendored folder', () => {
+    const root = fixture();
+    const result = build(root);
+    expect(result.status, result.stderr).toBe(0);
+    const pack = ['pack', '--dry-run', '--json', '--ignore-scripts', '--offline'];
+    const out = execFileSync('npm', pack, {
+      cwd: root,
+      encoding: 'utf8',
+      shell: process.platform === 'win32',
+    });
+    const [report]: { files: { path: string }[] }[] = Object.values(JSON.parse(out));
+    const packed = report.files.map(({ path }) => path.replaceAll('\\', '/'));
+    expect(packed).toEqual(expect.arrayContaining(staged.map((file) => `dist/${file}`)));
+    expect(packed.filter((path) => path.startsWith('vendor/'))).toEqual([]);
+  });
+
+  it('runs the builder bytes it checked, not a second read of the file', () => {
+    const root = fixture();
+    const SWAP = "export const buildReference = () => { throw new Error('swapped'); };";
+    const result = build(root, { SWAP });
+    expect(result.status, result.stderr).toBe(0);
+    expect(readFileSync(join(root, 'vendor/akb/build-reference.js'), 'utf8')).toBe(SWAP);
+    for (const hit of lookup(root)) expect(hit).toEqual({ same: true, via: 'akb' });
+  });
+
   it.each(['build-reference.js', 'reference.js', 'LICENSE'])('refuses a changed %s', (name) => {
     const root = fixture();
     // The marker proves a changed builder is refused before it runs.
     const marker = join(root, 'ran');
     const change = `\nprocess.getBuiltinModule('fs').writeFileSync(${JSON.stringify(marker)}, '');\n`;
-    appendFileSync(join(root, 'vendor/akb', name), change);
+    const file = join(root, 'vendor/akb', name);
+    appendFileSync(file, change);
+    // A matching digest in the manifest beside the file must not help.
+    const manifest = join(root, 'vendor/akb/manifest.json');
+    const files = { [name]: hash('sha256', readFileSync(file)) };
+    writeFileSync(
+      manifest,
+      JSON.stringify({ ...JSON.parse(readFileSync(manifest, 'utf8')), files }),
+    );
     const result = build(root);
     expect(result.status).toBe(1);
     expect(result.stderr).toContain(`Vendored ${name} failed its SHA-256`);
