@@ -66,6 +66,7 @@ import {
   syncSetTables,
 } from './capture.js';
 import { sealWallCeiling, tickClock, withImmediateTransaction } from './clock-store.js';
+import { CRITERIA, placeOf } from './criterion-place.js';
 import {
   actorOpOf,
   clearFieldLeaves,
@@ -566,6 +567,8 @@ function columnValue(
     // @sync-invariant none:input-shape an undecodable capture value is quarantined, never sealed
     throw new SealInputError(`${def.table}.${col}: ${(err as Error).message}`);
   }
+  // A parked ordinal is local: other devices know the place it stands for (T16060).
+  if (def.table === CRITERIA && col === 'ordinal' && typeof v === 'number') return placeOf(v);
   return wireTimestamp(ctx.timestamps(def.table), col, v);
 }
 

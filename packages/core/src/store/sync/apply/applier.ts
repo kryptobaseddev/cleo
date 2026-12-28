@@ -450,6 +450,12 @@ function uidCollision(
   };
 }
 
+/** Whether the live row already has a newer value of `col` than the update `op` brings. */
+function outdated(db: DatabaseSync, def: CaptureTableDef, op: LedgerOp, col: string): boolean {
+  const meta = op.o === 'U' ? readRowMetaFull(db, op.t, op.u) : undefined;
+  return meta !== undefined && !meta.deleted && (fieldHlcsOf(def, meta)[col] ?? meta.hlc) > op.h;
+}
+
 /**
  * The local-key collision an insert would hit, or null (T12341 §6.4 step 7,
  * T13397): a minted row whose local key (a display id, never the uid or a
@@ -467,7 +473,7 @@ function keyCollision(
 ): MergeConflict | null {
   const counter = foldKeyColumn(op.t);
   const holder = counter ? foreignKeyHolder(db, op, claims) : null;
-  if (counter && holder !== null && !goneInTxn(holder)) {
+  if (counter && holder !== null && !goneInTxn(holder) && !outdated(db, def, op, counter)) {
     return {
       kind: 'key-collision',
       table: op.t,
@@ -1426,7 +1432,20 @@ function followDisplayKey(
       .all(move.from) as Array<{ uid: string }>;
     for (const r of rows) c.api.writeFields(ref.table, r.uid, { [ref.column]: move.to });
   }
-  if (table === 'tasks_tasks') followLocalTaskRefs(c.db, c.defs, move.from, move.to);
+  if (table !== 'tasks_tasks') return;
+  // Its parent's child criterion names it in a text key. The re-mint does not
+  // write it when its origin had already deleted the criterion (T16060).
+  const child = c.db
+    .prepare(
+      `SELECT uid, task_id AS task FROM main.${CRITERIA} WHERE source_key = ? AND uid IS NOT NULL`,
+    )
+    .all(`child:${move.from}`) as Array<{ uid: string; task: string }>;
+  const taken = c.db.prepare(`SELECT 1 FROM main.${CRITERIA} WHERE task_id = ? AND source_key = ?`);
+  for (const r of child) {
+    if (taken.get(r.task, `child:${move.to}`) !== undefined) continue;
+    c.api.writeFields(CRITERIA, r.uid, { source_key: `child:${move.to}` });
+  }
+  followLocalTaskRefs(c.db, c.defs, move.from, move.to);
 }
 
 /** What a scoped rebase does around one incoming transaction (§3.5 Rule 3). */
@@ -1437,6 +1456,8 @@ interface RebasePlan {
   readonly replay: readonly UnsequencedTxn[];
   /** The local transaction the incoming one echoes, when it is ours. */
   readonly own: UnsequencedTxn | null;
+  /** Every unsequenced local transaction in local commit order, rewound or not. */
+  readonly locals: readonly UnsequencedTxn[];
 }
 
 /** The rows a transaction's ops write (a re-key's both uids). */
@@ -1639,7 +1660,8 @@ function planOwnRebase(
   defs: (table: string) => CaptureTableDef | null,
   exclude: ReadonlySet<string>,
 ): RebasePlan | null {
-  const locals = unsequencedLocalTxns(db).filter((l) => !exclude.has(l.txn));
+  const all = unsequencedLocalTxns(db);
+  const locals = all.filter((l) => !exclude.has(l.txn));
   const own = locals.find((l) => l.txn === st.txn.txn) ?? null;
   if (!own) return null;
   const reach = new Set(footprintOf(db, st.txn.ops, defs).keys());
@@ -1648,7 +1670,7 @@ function planOwnRebase(
     locals.map((l) => [l.txn, [...footprintOf(db, l.ops, defs).keys()]] as const),
   );
   const rewind = scopeRewind(db, locals, footprints, reach, new Set([own.txn]));
-  return rewind ? { rewind, replay: rewind.filter((l) => l !== own), own } : null;
+  return rewind ? { rewind, replay: rewind.filter((l) => l !== own), own, locals: all } : null;
 }
 
 /**
@@ -1705,7 +1727,7 @@ function planPageRebase(
   }
   const rewind = scopeRewind(db, locals, footprints, reach, scope);
   for (const l of rewind ?? []) inPlace.delete(l.txn);
-  return { plan: rewind ? { rewind, replay: rewind, own: null } : null, inPlace };
+  return { plan: rewind ? { rewind, replay: rewind, own: null, locals } : null, inPlace };
 }
 
 /**
@@ -1807,6 +1829,12 @@ function rewindTxns(c: OpContext, plan: RebasePlan): Rewound {
     const key = col ? c.api.readRow(op.t, op.u)?.[col] : undefined;
     if (typeof key === 'string') claims.set(keyClaim(op.t, key), op.u);
   }
+  // A re-mint need not be rewound itself: its rows may be out of the plan's reach.
+  const renamesAfter = (l: UnsequencedTxn): Array<readonly LedgerOp[]> =>
+    plan.locals
+      .slice(plan.locals.findIndex((r) => r.txn === l.txn) + 1)
+      .map((r) => r.ops)
+      .filter(isDisplayRename);
   // T13868: rewind skips append-only children, so undoing a parent's INSERT
   // leaves them pointing at it until the stream or the replay puts it back.
   // Rewind, apply and replay share this frame's transaction: check FKs at COMMIT.
@@ -1874,7 +1902,12 @@ function rewindTxns(c: OpContext, plan: RebasePlan): Rewound {
           park(def, op.u, local);
           if (Object.keys(local).length > 0) c.api.writeFields(op.t, op.u, local);
         } else if (op.o === 'D' && !absent && !exists(op.u)) {
-          const vals = toLocal(c.db, def, before);
+          // The later re-mints stay, so the row returns under the keys they gave.
+          const [back] = underLaterKeys([{ ...op, o: 'I', a: before }], renamesAfter(l));
+          const keys = Object.entries(back?.a ?? {}).filter(
+            (e): e is [string, string] => typeof e[1] === 'string',
+          );
+          const vals = toLocal(c.db, def, { ...before, ...Object.fromEntries(keys) });
           if (def.identity.includes(BIRTH_FP_COLUMN) && vals[BIRTH_FP_COLUMN] == null && op.bfp) {
             vals[BIRTH_FP_COLUMN] = op.bfp;
           }
@@ -1901,16 +1934,8 @@ function rewindTxns(c: OpContext, plan: RebasePlan): Rewound {
     }
   });
   const ownOps: Rewound['ownOps'] = (txn, ops) => {
-    const at = plan.rewind.findIndex((l) => l.txn === txn);
-    if (at < 0) return ops;
-    const renames = plan.rewind.slice(at + 1).filter((l) => isDisplayRename(l.ops));
-    return underHeldKeys(
-      c.db,
-      underLaterKeys(
-        ops,
-        renames.map((l) => l.ops),
-      ),
-    );
+    const own = plan.rewind.find((l) => l.txn === txn);
+    return own ? underHeldKeys(c.db, underLaterKeys(ops, renamesAfter(own))) : ops;
   };
   return { kept, after, claims, ownOps };
 }
@@ -2363,7 +2388,14 @@ function applyInPage(x: PageContext, staged: StagedTxn): InPageResult {
   if (!isWithinSkew(parseHlc(st.txn.hlc), x.nowMs)) {
     return stop('held-skew', `HLC ${st.txn.hlc} is beyond the skew bound`);
   }
-  const waits = st.txn.ops.find((o) => x.held.has(rowKey(o.t, o.u)));
+  // Another device's re-mint does not wait for a live row it moves: the merge
+  // orders each field by its HLC, and the transaction ahead may wait for the
+  // number it frees (T16060). An own echo keeps its turn: sequenced before an
+  // older own transaction on the row, that one's next rewind would undo it.
+  const passes = st.txn.kind === 'remint' && st.replicaId !== opts.replica;
+  const waits = st.txn.ops.find(
+    (o) => x.held.has(rowKey(o.t, o.u)) && !(passes && o.o === 'U' && rowExists(api, o.t, o.u)),
+  );
   if (waits) {
     const aliased = aliasWaitingRekeys(x, st);
     return {
@@ -2684,7 +2716,7 @@ export function applyStagedTxns(db: DatabaseSync, opts: ApplyStagedOptions): App
           // Replay what the page rewound and did not decide by its echo.
           if (rebase) {
             const replay = rebase.rewind.filter((l) => !decided.has(l.txn));
-            for (const t of replayTxns(c0, { rewind: rebase.rewind, replay, own: null }, rw)) {
+            for (const t of replayTxns(c0, { ...rebase, replay, own: null }, rw)) {
               heldTxns.add(t);
             }
           }

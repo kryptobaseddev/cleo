@@ -7,8 +7,8 @@
  * criterion; the store shows it there, or parks it off the list while a
  * criterion with a better claim has that place. A parked ordinal is negative
  * and still tells the place, so which criterion is shown where depends only on
- * the merged rows, never on the order they came in. The device that placed the
- * parked one then writes it a free place ({@link remintLostKeyCollisions}).
+ * the merged rows, never on the order they came in. The device that finds one
+ * parked then writes it a free place ({@link remintLostKeyCollisions}).
  *
  * @module store/sync/criterion-place
  * @task T16060

@@ -149,7 +149,8 @@ function push(d: Device): number {
   return txns.length;
 }
 
-function pull(d: Device, afterSeal: (d: Device) => void = () => {}): ApplyReport {
+/** Apply what was published; a negative `pageMs` commits every transaction in its own page. */
+function pull(d: Device, afterSeal: (d: Device) => void = () => {}, pageMs?: number): ApplyReport {
   for (; d.cursor < published.length; d.cursor++) {
     const s = published[d.cursor] as { replicaId: string; txns: LedgerTxn[] };
     stageTxns(
@@ -171,6 +172,7 @@ function pull(d: Device, afterSeal: (d: Device) => void = () => {}): ApplyReport
     stream: STREAM,
     replica: d.id,
     now: () => Date.now(),
+    ...(pageMs === undefined ? {} : { pageMs }),
     seal: () => {
       seal(d);
       afterSeal(d);
@@ -489,63 +491,6 @@ describe('devices that allocated the same T number offline (T16060)', () => {
     }
   }
 
-  it('any mix of list edits on three devices ends in one list, with nothing refused', async () => {
-    const devices = await shared('a', 'b', 'c');
-    let seed = 7;
-    const pick = (n: number): number => {
-      seed = (Math.imul(seed, 1103515245) + 12345) >>> 0;
-      return (seed >>> 8) % n;
-    };
-    const list = (d: Device): Array<{ uid: string; kind: string; ordinal: number }> =>
-      d.db
-        .prepare(
-          "SELECT uid, kind, ordinal FROM tasks_task_acceptance_criteria WHERE task_id = 'T001' ORDER BY ordinal",
-        )
-        .all() as Array<{ uid: string; kind: string; ordinal: number }>;
-    /** Number the list as `uids`, as an edit of the whole list does. */
-    const renumber = (uids: readonly string[]): string =>
-      [-1, 1]
-        .flatMap((sign) =>
-          uids.map(
-            (uid, i) =>
-              `UPDATE tasks_task_acceptance_criteria SET ordinal = ${sign * (i + 1)} WHERE uid = '${uid}'`,
-          ),
-        )
-        .join('; ');
-    for (let n = 1; n <= 60; n++) {
-      const d = devices[pick(3)] as Device;
-      const rows = list(d);
-      const uids = rows.map((r) => r.uid);
-      const top = Math.max(0, ...rows.map((r) => r.ordinal));
-      const step = pick(6);
-      const fp = `fp-${pick(1000)}-${n}`;
-      if (step < 2) write(d, childAt(`T${100 + n}`, `child${n}`, top + 1, fp));
-      else if (step === 2)
-        write(d, `${textAt(`text${n}`, top + 1, fp)}; ${renumber([`uid-text${n}`, ...uids])}`);
-      else if (step === 3 && uids.length > 1) write(d, renumber([...uids].reverse()));
-      else if (step === 4 && uids.length > 2) {
-        const [gone, ...rest] = uids;
-        write(
-          d,
-          `DELETE FROM tasks_task_acceptance_criteria WHERE uid = '${gone}'; ${renumber(rest)}`,
-        );
-      } else sync(d);
-    }
-    quiet(devices);
-    const [first] = devices as [Device];
-    expect(list(first).length).toBeGreaterThan(5);
-    for (const d of devices) {
-      expect(list(d)).toEqual(list(first));
-      expect(list(d).every((r) => r.ordinal > 0)).toBe(true);
-      expect(listHeldOps(d.db)).toEqual([]);
-      expect(all(d, "SELECT reason FROM _sync_inbox WHERE status = 'pending'")).toEqual([]);
-      const refused = listConflicts(d.db, { open: true }).filter((c) =>
-        ['guard', 'key-collision'].includes(c.kind),
-      );
-      expect(refused).toEqual([]);
-    }
-  });
-
   it('a store that got a new replica id still renumbers the task it published before', async () => {
     const [a, b] = (await shared('a', 'b')) as [Device, Device];
     const fa = await addChild(a, 'alpha');
@@ -711,11 +656,192 @@ describe('devices that allocated the same T number offline (T16060)', () => {
   }
 });
 
+/** The numbers a run of {@link randomEdits} draws, the same for one seed. */
+function draws(seed: number): (n: number) => number {
+  let at = seed;
+  return (n) => {
+    at = (Math.imul(at, 1103515245) + 12345) >>> 0;
+    return (at >>> 8) % n;
+  };
+}
+
+/**
+ * Edit `lists` criteria lists at random on every device, syncing after about one
+ * edit in `every`, then sync until all is quiet. A new child takes the next number its
+ * device knows, so devices give numbers and places twice.
+ *
+ * @returns What was done to each list, for the failure message.
+ */
+function randomEdits(
+  devices: readonly Device[],
+  seed: number,
+  lists: number,
+  every: number,
+): Map<string, string[]> {
+  const pick = draws(seed);
+  const [first] = devices as [Device];
+  const log = new Map(Array.from({ length: lists }, (_, i) => [`T${1000 + i}`, [] as string[]]));
+  const criterion = (key: string, task: string, kind: string, source: string): string =>
+    `INSERT INTO tasks_task_acceptance_criteria (id, task_id, ordinal, text, kind, source_key, uid, birth_fp)
+       VALUES ('ac-${key}', '${task}', -999, '${key}', '${kind}', ${source}, '${key}', 'fp-${pick(1000)}-${key}');`;
+  for (const task of log.keys()) {
+    write(
+      first,
+      `INSERT INTO tasks_tasks (id, title, type, status, priority) VALUES ('${task}', 'list ${task}', 'epic', 'pending', 'medium');
+       ${criterion(`${task}-0`, task, 'text', 'NULL')} UPDATE tasks_task_acceptance_criteria SET ordinal = 1 WHERE uid = '${task}-0'`,
+    );
+  }
+  for (const d of [first, ...devices]) sync(d);
+  for (let step = 1; step <= 10; step++) {
+    for (const [task, done] of log) {
+      const d = devices[pick(devices.length)] as Device;
+      const list = listOf(d, task).map((r) => r.uid);
+      const key = `${task}-${step}`;
+      /** Give the list this order, as an edit of the whole list does. */
+      const order = (uids: readonly string[], before = ''): void => {
+        const place = (sign: number): string =>
+          uids
+            .map(
+              (uid, i) =>
+                `UPDATE tasks_task_acceptance_criteria SET ordinal = ${sign * (i + 1)} WHERE uid = '${uid}';`,
+            )
+            .join('');
+        write(d, before + place(-1) + place(1));
+        done.push(`${d.id.slice(4, 5)}: ${uids.map((u) => u.slice(6)).join(' ')}`);
+      };
+      const at = pick(list.length + 1);
+      const what = pick(10);
+      if (what < 4) {
+        const { n } = d.db
+          .prepare('SELECT max(CAST(substr(id, 2) AS INTEGER)) + 1 AS n FROM tasks_tasks')
+          .get() as { n: number };
+        order(
+          [...list, key],
+          `INSERT INTO tasks_tasks (id, title, type, status, priority, parent_id, uid, birth_fp)
+             VALUES ('T${n}', '${key}', 'task', 'pending', 'medium', '${task}', 'task-${key}', 'fp-${pick(1000)}-${key}');
+           ${criterion(key, task, 'child_task', `'child:T${n}'`)}`,
+        );
+      } else if (what < 6) {
+        order([...list.slice(0, at), key, ...list.slice(at)], criterion(key, task, 'text', 'NULL'));
+      } else if (what === 6) order([...list].reverse());
+      else if (what === 7) order([...list.slice(at), ...list.slice(0, at)]);
+      else if (what === 8 && at < list.length) {
+        order(
+          list.filter((_, i) => i !== at),
+          `DELETE FROM tasks_task_acceptance_criteria WHERE uid = '${list[at]}';`,
+        );
+      }
+      if (pick(every) === 0) {
+        sync(d);
+        expect(parkedOn(d), `seed ${seed}: a parked place outlives a sync`).toEqual([]);
+      }
+    }
+  }
+  quiet(devices);
+  return log;
+}
+
+const listOf = (d: Device, task: string): Array<{ uid: string; ordinal: number }> =>
+  d.db
+    .prepare(
+      'SELECT uid, ordinal FROM tasks_task_acceptance_criteria WHERE task_id = ? ORDER BY ordinal',
+    )
+    .all(task) as Array<{ uid: string; ordinal: number }>;
+
+const parkedOn = (d: Device): Array<Record<string, unknown>> =>
+  all(d, 'SELECT uid, ordinal FROM tasks_task_acceptance_criteria WHERE ordinal < 1');
+
+describe('random edits end in equal stores, whatever the order (T16060)', () => {
+  // Each seed of three lists failed once while this was written, and so did 14.
+  for (const { names, lists, every, seeds } of [
+    { names: ['a', 'b'], lists: 3, every: 6, seeds: [511, 528] },
+    { names: ['a', 'b', 'c'], lists: 3, every: 6, seeds: [203, 211, 226, 237, 252, 645] },
+    { names: ['a', 'b', 'c'], lists: 50, every: 25, seeds: [14] },
+  ] as const) {
+    for (const seed of seeds) {
+      it(`${names.length} devices, ${lists} lists, seed ${seed}`, async () => {
+        const devices: Device[] = [];
+        for (const name of names) devices.push(await device(name));
+        const log = randomEdits(devices, seed, lists, every);
+        const [first] = devices as [Device];
+        for (const d of devices) {
+          for (const [task, done] of log) {
+            expect(listOf(d, task), `seed ${seed}, list ${task}: ${done.join(' | ')}`).toEqual(
+              listOf(first, task),
+            );
+          }
+          const tasks = 'SELECT uid, id, title, parent_id FROM tasks_tasks ORDER BY uid';
+          expect(all(d, tasks), `seed ${seed}`).toEqual(all(first, tasks));
+          expect(parkedOn(d), `seed ${seed}`).toEqual([]);
+          expect(listHeldOps(d.db), `seed ${seed}`).toEqual([]);
+          expect(
+            all(
+              d,
+              "SELECT reason FROM _sync_inbox WHERE status NOT IN ('applied', 'conflict', 'void')",
+            ),
+            `seed ${seed}: a transaction waits`,
+          ).toEqual([]);
+          expect(
+            listConflicts(d.db, { open: true }).filter((c) =>
+              ['guard', 'key-collision'].includes(c.kind),
+            ),
+            `seed ${seed}: a write was refused`,
+          ).toEqual([]);
+          expect(
+            all(
+              d,
+              "SELECT body FROM _sync_op WHERE json_extract(body, '$.a.ordinal') < 1 OR json_extract(body, '$.b.ordinal') < 1",
+            ),
+            `seed ${seed}: a parked place was published`,
+          ).toEqual([]);
+        }
+      }, 180_000);
+    }
+  }
+});
+
+it('an own move keeps its turn behind an own write that still waits (T16060)', async () => {
+  const [a, b] = [await device('a'), await device('b')];
+  const add = (uid: string, ordinal: number): string =>
+    `INSERT INTO tasks_task_acceptance_criteria (id, task_id, ordinal, text, kind, uid, birth_fp)
+       VALUES ('ac-${uid}', 'T1000', ${ordinal}, '${uid}', 'text', '${uid}', 'fp-${uid}');`;
+  const set = (uid: string, what: string): string =>
+    `UPDATE tasks_task_acceptance_criteria SET ${what} WHERE uid = '${uid}';`;
+  write(
+    a,
+    `INSERT INTO tasks_tasks (id, title, type, status, priority) VALUES ('T1000', 'list', 'epic', 'pending', 'medium');
+     ${add('one', 1)} ${add('two', 2)}`,
+  );
+  for (const d of [a, b, a]) sync(d);
+  // The insert of 'three' reaches b after the write that needs it, so that write waits.
+  write(a, add('three', 3));
+  push(a);
+  const late = published.pop() as (typeof published)[number];
+  write(a, set('three', "text = 'a'") + set('one', "text = 'a'"));
+  push(a);
+  // b's first write waits behind it on 'one'; the move of 'two' after it does not touch 'one'.
+  write(b, set('one', "text = 'b'") + set('two', 'ordinal = 5'));
+  b.db.exec('BEGIN IMMEDIATE');
+  const frame = openCaptureFrame(b.db, 'remint', null);
+  b.db.exec(set('two', 'ordinal = 6'));
+  finishCaptureFrame(b.db, frame);
+  b.db.exec('COMMIT');
+  const places = (d: Device) => listOf(d, 'T1000').map((r) => `${r.uid} ${r.ordinal}`);
+  for (let round = 0; round < 3; round++) {
+    push(b);
+    pull(b, undefined, -1); // the move's echo comes in a later page than the waiting write
+    expect(places(b), `sync ${round + 1}`).toEqual(['one 1', 'two 6']);
+  }
+  published.push(late);
+  quiet([a, b]);
+  for (const d of [a, b]) expect(places(d)).toEqual(['one 1', 'three 3', 'two 6']);
+});
+
 /**
  * Leave the device as a release before T16060 left it: its own unsequenced
- * task taken out by the rewind and held, since the other task has its number.
+ * row of `table` taken out by the rewind and held, since another has its number.
  */
-function strand(d: Device): void {
+function strand(d: Device, table = 'tasks_tasks'): void {
   d.db.exec('BEGIN IMMEDIATE; PRAGMA defer_foreign_keys = ON');
   withTriggersSuspended(d.db, ['capture', 'guard', 'side-effect'], 'rewind', () => {
     const ops = all(
@@ -725,7 +851,7 @@ function strand(d: Device): void {
           AND NOT EXISTS (SELECT 1 FROM _sync_sequenced s WHERE s.txn = o.txn)
         ORDER BY t.local_seq DESC, o.idx DESC`,
     ) as Array<{ txn: string; idx: number; body: string }>;
-    expect(ops.some((o) => LedgerOp.parse(JSON.parse(o.body)).t === 'tasks_tasks')).toBe(true);
+    expect(ops.some((o) => LedgerOp.parse(JSON.parse(o.body)).t === table)).toBe(true);
     for (const o of ops) {
       const op = LedgerOp.parse(JSON.parse(o.body));
       const afterMeta = readRowMetaFull(d.db, op.t, op.u) ?? null;
@@ -736,7 +862,7 @@ function strand(d: Device): void {
         idx: o.idx,
         op,
         exists: false,
-        reason: 'UNIQUE constraint failed: tasks_tasks.id',
+        reason: `UNIQUE constraint failed: ${table}.id`,
         afterMeta,
         kept: null,
         nowIso: new Date().toISOString(),
@@ -757,6 +883,40 @@ describe('a store an earlier release left stuck recovers on its next syncs (T160
     for (let round = 0; round < 4; round++) for (const d of [a, b]) sync(d);
     settled([a, b], ['alpha', 'beta'], fa < fb ? 'alpha' : 'beta');
   });
+
+  for (const [table, text, insert] of [
+    [
+      'brain_decisions',
+      'decision',
+      (name: string, i: number) =>
+        `INSERT INTO brain_decisions (id, type, decision, rationale, confidence, created_at)
+           VALUES ('D001', 'technical', '${name}', 'why', 'high', '2026-09-01 09:00:0${i}')`,
+    ],
+    [
+      'brain_sticky_notes',
+      'content',
+      (name: string, i: number) =>
+        `INSERT INTO brain_sticky_notes (id, content, created_at)
+           VALUES ('SN-001', '${name}', '2026-09-01 09:00:0${i}')`,
+    ],
+  ] as const) {
+    it(`${table}: own rows held on both devices come back, one under a new number`, async () => {
+      const devices = [await device('a'), await device('b')];
+      for (const [i, d] of devices.entries()) write(d, insert(`row ${i}`, i));
+      for (const d of devices) push(d);
+      for (const d of devices) strand(d, table);
+      const rows = (d: Device) =>
+        all(d, `SELECT uid, id, ${text} AS text FROM ${table} ORDER BY 3`);
+      for (const d of devices) expect(rows(d)).toEqual([]);
+      quiet(devices);
+      converged(devices);
+      for (const d of devices) {
+        expect(rows(d)).toEqual(rows(devices[0] as Device));
+        expect(rows(d).map((r) => r.text)).toEqual(['row 0', 'row 1']);
+        expect(new Set(rows(d).map((r) => r.id)).size).toBe(2);
+      }
+    });
+  }
 
   it('briefing and show name the held task, then its new number', async () => {
     const [a, b] = (await shared('a', 'b')) as [Device, Device];

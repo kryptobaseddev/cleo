@@ -57,9 +57,7 @@ import {
   openCaptureFrame,
 } from './capture.js';
 import { CRITERIA, parkedCriteria, placeOf } from './criterion-place.js';
-import { parseHlc } from './hlc.js';
 import { type StagedTxn, stagedTxns } from './inbox.js';
-import { readRowMetaFull } from './row-meta.js';
 import { hasTable } from './schema.js';
 import { markAliasAnnounced, owedAnnouncements } from './uid-alias.js';
 
@@ -242,7 +240,7 @@ export function settleLostUidCollisions(db: DatabaseSync, opts: SettleOptions): 
  * Its origin gives it the next free key in a local `remint` frame, so the
  * held insert places on the next pass and every receiver folds the rename
  * into the insert it holds ({@link foldDisplayRemints}). A criterion parked off
- * its place gets the next free one from the device that placed it (T16060).
+ * its place gets the next free one from the device that sees it (T16060).
  *
  * Driven by the open conflicts, not by the uid re-key: a re-mint that fails
  * (a kill, `SQLITE_BUSY`) leaves the conflict open, and the next apply re-mints
@@ -292,29 +290,28 @@ export function remintLostKeyCollisions(db: DatabaseSync, opts: SettleOptions): 
       .all(HELD_KEY_SUFFIX) as Array<{ uid: string; fp: string }>;
     for (const r of held) remint(table, r.uid, r.fp);
   }
-  // The device that placed a parked criterion gives it the next free place.
-  for (const uid of parkedCriteria(db)) {
-    if (placedHere(db, opts, uid)) settle(() => moveCriterion(db, uid));
-  }
+  // A parked criterion takes the next free place, on whichever device sees the
+  // clash: the one that placed it may never come back. Two devices that move
+  // it merge like any two edits, the newest place wins.
+  for (const uid of parkedCriteria(db)) settle(() => moveCriterion(db, uid));
   // Read under the keys the ops would take here: a rename can collide too.
   const defs = (table: string) => captureTableDef(db, opts.scope, table) ?? null;
   const staged = open.length > 0 ? foldDisplayRemints(db, stagedTxns(db, opts.stream), defs) : [];
-  for (const c of open) {
-    const col = displayKeyColumn(c.tbl);
-    if (!col) continue;
-    const st = staged.find((s) => s.key.seq === c.seq && s.key.txnIdx === c.txnIdx);
-    const op = st?.txn.ops[c.opIdx];
-    const key = op?.a?.[col];
-    if (!op?.bfp || typeof key !== 'string') continue;
+  // Every staged key, not only the open conflicts: a transaction that waits for
+  // another reason shows no clash yet, and the one it waits for may need this move.
+  for (const op of staged.flatMap((st) => st.txn.ops)) {
+    const col = op.o === 'I' || op.o === 'U' ? displayKeyColumn(op.t) : null;
+    const key = col ? op.a?.[col] : undefined;
+    if (!col || !op.bfp || typeof key !== 'string') continue;
     const holder = db
       .prepare(
-        `SELECT ${q(UID_COLUMN)} AS uid, ${q(BIRTH_FP_COLUMN)} AS fp FROM main.${q(c.tbl)} WHERE ${q(col)} = ?`,
+        `SELECT ${q(UID_COLUMN)} AS uid, ${q(BIRTH_FP_COLUMN)} AS fp FROM main.${q(op.t)} WHERE ${q(col)} = ?`,
       )
       .get(key) as { uid: string | null; fp: string | null } | undefined;
     // Only the loser (the greater fingerprint) moves, and only by its origin.
     if (!holder?.uid || !holder.fp || holder.uid === op.u || !(op.bfp < holder.fp)) continue;
-    if (!authoredFpHere(db, c.tbl, holder.fp, opts)) continue;
-    remint(c.tbl, holder.uid, holder.fp);
+    if (!authoredFpHere(db, op.t, holder.fp, opts)) continue;
+    remint(op.t, holder.uid, holder.fp);
   }
   return out;
 }
@@ -476,19 +473,7 @@ export function foldKeyColumn(table: string): string | null {
     : displayKeyColumn(table);
 }
 
-/**
- * Whether this replica, or one it succeeded, last wrote the place of the live
- * criterion `uid`: the replica of the ordinal's field HLC, else the row HLC.
- */
-function placedHere(db: DatabaseSync, opts: SettleOptions, uid: string): boolean {
-  const meta = readRowMetaFull(db, CRITERIA, uid);
-  if (!meta) return true; // never replicated: a local row
-  const fields: Record<string, string> = meta.fhlc ? JSON.parse(meta.fhlc) : {};
-  const writer = parseHlc(fields.ordinal ?? meta.hlc).replica;
-  return heirOf(db, opts.stream, writer) === opts.replica;
-}
-
-/** PLACE WRITER ONLY: move a criterion that lost its place to the next free one. */
+/** Move a criterion that lost its place to the next free one. */
 function moveCriterion(db: DatabaseSync, uid: string): DisplayRemint {
   const { from, to } = moveAcOrdinalNative(db, uid);
   return {
@@ -518,8 +503,9 @@ export function isDisplayRename(ops: readonly LedgerOp[]): boolean {
 /**
  * `ops` under the keys later re-mints of the same origin gave their rows
  * (T16060): an insert takes every column a re-mint wrote, an update only the
- * columns it writes itself; the latest re-mint wins. The re-mints still apply
- * after it, and then change nothing.
+ * columns it writes itself; the latest re-mint wins. A criterion deleted before
+ * the re-mint is in none, and gives up the keys named after the old number too.
+ * The re-mints still apply after it, and then change nothing.
  *
  * @param ops - A transaction's ops.
  * @param renames - The ops of the origin's later re-mints, in order.
@@ -530,17 +516,43 @@ export function underLaterKeys(
   renames: Iterable<readonly LedgerOp[]>,
 ): readonly LedgerOp[] {
   const later = new Map<string, { readonly bfp: string | undefined; readonly a: LedgerOp['a'] }>();
+  const tasks = new Set<string>(); // renumbered tasks
+  const children = new Map<OpValue, OpValue>(); // child criterion key -> its new one
   for (const rename of renames) {
     for (const u of rename) {
       if (u.o !== 'U' || !u.a) continue;
       const k = `${u.t}\u0000${u.u}`;
       later.set(k, { bfp: u.bfp, a: { ...later.get(k)?.a, ...u.a } });
+      if (u.t !== 'tasks_tasks' || typeof u.a.id !== 'string') continue;
+      tasks.add(u.u);
+      const from = `child:${String(u.b?.id).replace(HELD_KEY_SUFFIX, '')}`;
+      const to = `child:${u.a.id}`;
+      for (const [old, now] of children) if (now === from) children.set(old, to);
+      if (!children.has(from)) children.set(from, to);
+      // A criterion an earlier re-mint moved and a delete then took: it follows too.
+      for (const [row, l] of later) {
+        if (l.a?.source_key === from) later.set(row, { ...l, a: { ...l.a, source_key: to } });
+      }
     }
   }
   if (later.size === 0) return ops;
   let changed = false;
   const out = ops.map((op) => {
     const to = later.get(`${op.t}\u0000${op.u}`);
+    if (!to && op.t === CRITERIA && op.o !== 'D' && op.a) {
+      // Deleted before its task got the new number, so no re-mint names it.
+      const child = children.get(op.a.source_key ?? null);
+      if (child === undefined && !tasks.has(String(op.a.task_id))) return op;
+      changed = true;
+      return {
+        ...op,
+        a: {
+          ...op.a,
+          ...('id' in op.a ? { id: op.u } : {}),
+          ...(child ? { source_key: child } : {}),
+        },
+      };
+    }
     if (!to?.a || !op.a || (to.bfp && op.bfp && to.bfp !== op.bfp)) return op;
     const own = op.a;
     const set = Object.entries(to.a).filter(([col]) => op.o === 'I' || col in own);
