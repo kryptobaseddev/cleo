@@ -39,6 +39,8 @@ import {
   providerListOutputContract,
   providerShowOutputContract,
 } from './entities.js';
+import type { JsonSchema } from './input-contract.js';
+import type { MemoryDecisionGetResult, MemoryDecisionRecorder } from './memory.js';
 import type {
   OperationOutputContract,
   OperationOutputContractRegistry,
@@ -798,6 +800,69 @@ const adminConfigUnsetOutputContract: OperationOutputContract = {
   fieldPointers: ['/data/key', '/data/scope', '/data/removed'],
 };
 
+/** A decision and its recording context in one store (T16154). */
+const memoryDecisionGetOutputContract: OperationOutputContract = {
+  operation: 'memory.decision.get',
+  shapeNote:
+    'Check confirmationState before using a decision. Follow supersededBy in the same scope when present. A swept decision may have no successor.',
+  dataSchema: {
+    type: 'object',
+    required: [
+      'id',
+      'decision',
+      'rationale',
+      'decidedBy',
+      'confirmationState',
+      'linkedTask',
+      'scope',
+      'createdAt',
+      'supersededBy',
+      'recorder',
+    ],
+    properties: {
+      id: { type: 'string' },
+      decision: { type: 'string' },
+      rationale: { type: 'string' },
+      decidedBy: {
+        type: 'string',
+        enum: ['owner', 'council', 'agent'],
+        description: 'Attribution recorded by the caller. Verify authority separately.',
+      },
+      confirmationState: { type: 'string', enum: ['proposed', 'accepted', 'superseded'] },
+      linkedTask: { type: ['string', 'null'] },
+      scope: { type: 'string', enum: ['project', 'global'] },
+      createdAt: { type: 'string', format: 'date-time' },
+      supersededBy: { type: ['string', 'null'] },
+      recorder: {
+        type: 'object',
+        required: ['sessionId', 'agentId'],
+        properties: {
+          sessionId: { type: ['string', 'null'] },
+          agentId: {
+            type: ['string', 'null'],
+            description: 'Caller-supplied agent ID. This does not prove identity.',
+          },
+        } satisfies Record<keyof MemoryDecisionRecorder, JsonSchema>,
+      },
+    } satisfies Record<keyof MemoryDecisionGetResult, JsonSchema>,
+  },
+  // CLI field errors show only the first five suggestions.
+  fieldPointers: [
+    '/data/confirmationState',
+    '/data/supersededBy',
+    '/data/scope',
+    '/data/decision',
+    '/data/recorder',
+    '/data/id',
+    '/data/rationale',
+    '/data/decidedBy',
+    '/data/linkedTask',
+    '/data/createdAt',
+    '/data/recorder/sessionId',
+    '/data/recorder/agentId',
+  ],
+};
+
 // ---------------------------------------------------------------------------
 // Registry
 // ---------------------------------------------------------------------------
@@ -815,6 +880,7 @@ export const OUTPUT_CONTRACTS: OperationOutputContractRegistry = {
   // through to the generic contract with an EMPTY pointer list.
   'check.gate.set': checkGateSetOutputContract,
   'check.gate.status': checkGateStatusOutputContract,
+  'memory.decision.get': memoryDecisionGetOutputContract,
   'tasks.show': tasksShowOutputContract,
   'tasks.list': tasksListOutputContract,
   'tasks.find': tasksFindOutputContract,

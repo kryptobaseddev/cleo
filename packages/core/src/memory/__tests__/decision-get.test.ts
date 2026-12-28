@@ -6,8 +6,10 @@
 
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
-import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, assert, beforeEach, describe, expect, it, vi } from 'vitest';
 import { recordAgentExecution } from '../../agents/execution-learning.js';
+import { describeOperation } from '../../dispatch/describe-operation.js';
+import { validateAgainstSchema } from '../../json-schema-validator.js';
 import {
   bindConnectionSession,
   runWithConnectionHandle,
@@ -62,6 +64,44 @@ afterEach(async () => {
 });
 
 describe('memory decision-get (T15597)', () => {
+  it.each([
+    'project',
+    'global',
+  ] as const)('describes the %s decision and its successor (T16154)', async (scope) => {
+    const contract = describeOperation('memory.decision.get')?.outputContract;
+    assert(contract);
+    callAs('', '');
+    const id = await store({ scope, confirmationState: 'accepted' });
+    const next = await store({
+      scope,
+      decision: 'Move to Postgres',
+      confirmationState: 'accepted',
+      supersedes: id,
+    });
+    const previous = (await memoryDecisionGet({ id, scope }, env.tempDir)).data;
+    const current = (await memoryDecisionGet({ id: next, scope }, env.tempDir)).data;
+    expect(previous).toMatchObject({ scope, confirmationState: 'superseded', supersededBy: next });
+    expect(current).toMatchObject({
+      scope,
+      supersededBy: null,
+      recorder: { agentId: null, sessionId: null },
+    });
+    const { dataSchema, fieldPointers } = contract;
+    validateAgainstSchema(previous, dataSchema);
+    validateAgainstSchema(current, dataSchema);
+    expect(() => validateAgainstSchema({ ...current, scope: 'merged' }, dataSchema)).toThrow();
+    expect(() => validateAgainstSchema({ ...previous, recorder: {} }, dataSchema)).toThrow();
+    expect(fieldPointers).toEqual(
+      expect.arrayContaining([
+        '/data/confirmationState',
+        '/data/supersededBy',
+        '/data/scope',
+        '/data/recorder/sessionId',
+        '/data/recorder/agentId',
+      ]),
+    );
+  });
+
   it('returns the agreed shape with the bound session and CLEO_AGENT_ID', async () => {
     callAs(SESSION, 'open-goal-decider');
     const id = await store({ taskId: 'T001', confirmationState: 'accepted' });

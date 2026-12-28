@@ -2804,12 +2804,30 @@ export type QueryMemoryDecisionGetData = {
 
 export type QueryMemoryDecisionGetResponses = {
     /**
-     * Generic query result — the precise /data shape is not individually contracted. Run with --full to see the verbose record, or --describe for the operation contract.
+     * Check confirmationState before using a decision. Follow supersededBy in the same scope when present. A swept decision may have no successor.
      */
     200: {
         success: true;
         data: {
-            [key: string]: unknown;
+            id: string;
+            decision: string;
+            rationale: string;
+            /**
+             * Attribution recorded by the caller. Verify authority separately.
+             */
+            decidedBy: 'owner' | 'council' | 'agent';
+            confirmationState: 'proposed' | 'accepted' | 'superseded';
+            linkedTask: string | null;
+            scope: 'project' | 'global';
+            createdAt: string;
+            supersededBy: string | null;
+            recorder: {
+                sessionId: string | null;
+                /**
+                 * Caller-supplied agent ID. This does not prove identity.
+                 */
+                agentId: string | null;
+            };
         };
         /**
          * LAFS response metadata.
