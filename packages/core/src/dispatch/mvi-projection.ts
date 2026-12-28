@@ -949,9 +949,10 @@ function reserveResume(
         if (!isRecord(pr) || !Array.isArray(pr['verdicts']) || jsonBytes(pr['verdicts']) <= 1024)
           continue;
         const verdicts = pr['verdicts'];
+        const unmet = unmetCriteria(pr);
+        if (unmet.length > 0) pr['unmet'] = unmet;
         pr['verdicts'] = [true, false].flatMap((stale) => {
-          const rows = verdicts.filter((v) => isRecord(v) && v['stale'] === stale);
-          const verdict = rows.find((v) => v['verdict'] === 'unmet') ?? rows[0];
+          const verdict = verdicts.find((v) => isRecord(v) && v['stale'] === stale);
           return isRecord(verdict) ? [verdict] : [];
         });
       }
@@ -960,6 +961,24 @@ function reserveResume(
     paths,
     ...(jsonBytes(anchors) < before ? { trimmed: nested ? '/resume' : '/projectAnchors' } : {}),
   };
+}
+
+/** Criteria a current verdict on this PR calls unmet, eight at most plus a count of the rest. */
+function unmetCriteria(pr: Record<string, unknown>): unknown[] {
+  if (Array.isArray(pr['unmet'])) return pr['unmet'];
+  const all = (Array.isArray(pr['verdicts']) ? pr['verdicts'] : []).flatMap((v) =>
+    isRecord(v) && v['verdict'] === 'unmet' && v['stale'] !== true ? [v['ac']] : [],
+  );
+  return all.length > 8 ? [...all.slice(0, 8), `(+${all.length - 8} more)`] : all;
+}
+
+/** A note preview in short. A hold is never cut, and any other cut is marked. */
+function shortNoteText(note: Record<string, unknown>): unknown {
+  const { text, handoffState, lead } = note;
+  if (typeof text !== 'string' || handoffState === 'held' || text.length <= 200) return text;
+  // A checkpoint preview opens with what was not verified and its blocker count.
+  const opening = lead ? /^.*?\d+ blockers?\./s.exec(text)?.[0] : undefined;
+  return `${opening && opening.length <= 200 ? opening : text.slice(0, 200)}…`;
 }
 
 /**
@@ -998,11 +1017,7 @@ function fitRootRecords(anchors: Record<string, unknown>, read: string, over: ()
   }));
   reduce(({ id, title, status, stateClass, claim, linkedPrs }) => {
     const unmet = (Array.isArray(linkedPrs) ? linkedPrs : []).flatMap((pr) =>
-      isRecord(pr) && Array.isArray(pr['verdicts'])
-        ? pr['verdicts'].flatMap((v) =>
-            isRecord(v) && v['verdict'] === 'unmet' ? [`#${pr['prNumber']} ${v['ac']}`] : [],
-          )
-        : [],
+      isRecord(pr) ? unmetCriteria(pr).map((ac) => `#${pr['prNumber']} ${ac}`) : [],
     );
     return { id, title, status, stateClass, claim, ...(unmet.length > 0 && { unmet }) };
   });
@@ -1010,18 +1025,15 @@ function fitRootRecords(anchors: Record<string, unknown>, read: string, over: ()
   if (over()) Reflect.deleteProperty(anchors, 'rootNotes');
   const continuation = anchors['continuation'];
   if (over() && isRecord(continuation) && isRecord(continuation['latestNote'])) {
-    const { source, at, ref, text, handoffState, actionPrStatus, lead, fetch } =
-      continuation['latestNote'];
-    // A checkpoint preview opens with what was not verified and its blocker count.
-    const state =
-      lead && typeof text === 'string' ? /^.*?\d+ blockers?\./s.exec(text)?.[0] : undefined;
+    const note = continuation['latestNote'];
+    const { source, at, ref, handoffState, actionPrStatus, lead, fetch } = note;
     anchors['continuation'] = {
       ...continuation,
       latestNote: {
         source,
         at,
         ref,
-        ...(state && { text: state }),
+        text: shortNoteText(note),
         handoffState,
         actionPrStatus,
         lead,
