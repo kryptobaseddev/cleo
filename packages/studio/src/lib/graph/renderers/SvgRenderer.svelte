@@ -183,6 +183,7 @@
   let viewBoxH = $state(700);
 
   let simNodes: SimGraphNode[] = $state([]);
+  const simNodeById = $derived(new Map(simNodes.map((node) => [node.id, node] as const)));
   let simLinks: SimGraphEdge[] = $state([]);
   let manualView = false;
   let simulation: d3.Simulation<SimGraphNode, SimGraphEdge> | null = null;
@@ -614,7 +615,7 @@
     end: 'source' | 'target',
   ): SimGraphNode | null {
     const v = link[end];
-    if (typeof v === 'string') return simNodes.find((n) => n.id === v) ?? null;
+    if (typeof v === 'string') return simNodeById.get(v) ?? null;
     return v;
   }
 
@@ -668,7 +669,7 @@
     for (const cluster of clusters) {
       if (cluster.memberIds.length < 3) continue;
       const members = cluster.memberIds
-        .map((id) => simNodes.find((n) => n.id === id))
+        .map((id) => simNodeById.get(id))
         .filter((n): n is SimGraphNode => !!n && n.x !== undefined && n.y !== undefined);
       if (members.length < 3) continue;
       let sx = 0;

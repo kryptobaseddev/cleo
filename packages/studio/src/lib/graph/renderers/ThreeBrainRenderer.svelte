@@ -678,17 +678,6 @@
     nodeIndexById = new Map(graphNodes.map((n, i) => [n.id, i]));
     graphEdges = es.filter((e) => nodeIndexById.has(e.source) && nodeIndexById.has(e.target));
 
-    // Classify edges as bridge (cross-substrate) or synaptic (within substrate).
-    bridgeEdgeIndices = [];
-    for (let i = 0; i < graphEdges.length; i++) {
-      const e = graphEdges[i];
-      const srcIdx = nodeIndexById.get(e.source) ?? 0;
-      const tgtIdx = nodeIndexById.get(e.target) ?? 0;
-      if (graphNodes[srcIdx]?.substrate !== graphNodes[tgtIdx]?.substrate) {
-        bridgeEdgeIndices.push(i);
-      }
-    }
-
     // Build simulation nodes, preserving previous positions where available.
     const positionsById = new Map(simNodes.map((node) => [node.id, node]));
     simNodes = graphNodes.map((n) => {
@@ -704,8 +693,12 @@
     });
 
     // Build links — bridge edges get a stronger spring coefficient.
+    bridgeEdgeIndices = [];
     simLinks = graphEdges.map((e, i) => {
-      const isBridge = bridgeEdgeIndices.includes(i);
+      const srcIdx = nodeIndexById.get(e.source) ?? 0;
+      const tgtIdx = nodeIndexById.get(e.target) ?? 0;
+      const isBridge = graphNodes[srcIdx]?.substrate !== graphNodes[tgtIdx]?.substrate;
+      if (isBridge) bridgeEdgeIndices.push(i);
       return {
         source: e.source,
         target: e.target,

@@ -201,8 +201,8 @@
     const kind = ALL_EDGE_KINDS.includes(e.type as EdgeKind)
       ? (e.type as EdgeKind)
       : ('relates_to' satisfies EdgeKind);
-    const sourceSubstrate = rawGraph.nodes.find((n) => n.id === e.source)?.substrate;
-    const targetSubstrate = rawGraph.nodes.find((n) => n.id === e.target)?.substrate;
+    const sourceSubstrate = filteredRaw.byId.get(e.source)?.substrate;
+    const targetSubstrate = filteredRaw.byId.get(e.target)?.substrate;
     const isBridge = sourceSubstrate !== undefined && targetSubstrate !== undefined
       && sourceSubstrate !== targetSubstrate;
     return {
@@ -243,7 +243,7 @@
   const requestedKind = $derived(page.url.searchParams.get('type'));
   const memoryKind = $derived(soloSubstrate === 'brain' &&
     (requestedKind === 'observation' || requestedKind === 'decision') ? requestedKind : null);
-  let filteredRaw = $derived.by<{ nodes: BrainNode[]; edges: BrainEdge[] }>(() => {
+  const filteredRaw = $derived.by(() => {
     const filteredNodes = rawGraph.nodes.filter((n) => {
       if (!effectiveSubstrates.has(n.substrate)) return false;
       if (memoryKind && n.kind !== memoryKind) return false;
@@ -253,24 +253,23 @@
       }
       return true;
     });
-    const allowedIds = new Set(filteredNodes.map((n) => n.id));
+    const byId = new Map(filteredNodes.map((n) => [n.id, n] as const));
     const filteredEdges = rawGraph.edges.filter((e) => {
-      if (!allowedIds.has(e.source) || !allowedIds.has(e.target)) return false;
+      if (!byId.has(e.source) || !byId.has(e.target)) return false;
       const kind = (ALL_EDGE_KINDS.includes(e.type as EdgeKind) ? e.type : 'relates_to') as EdgeKind;
       if (!enabledKinds.has(kind)) return false;
       return true;
     });
-    return { nodes: filteredNodes, edges: filteredEdges };
+    return { nodes: filteredNodes, edges: filteredEdges, byId };
   });
 
   let renderGraph = $derived.by<{ nodes: GraphNode[]; edges: GraphEdge[] }>(() => {
-    const { nodes: ns, edges: es } = filteredRaw;
+    const { nodes: ns, edges: es, byId } = filteredRaw;
     // Include the server-computed cross-substrate bridges (already in kit
     // GraphEdge shape with meta.isBridge=true) in degree and render edges.
     const serverBridges = data.bridges ?? [];
-    const nodeIdSet = new Set(ns.map((n) => n.id));
     const visibleBridges = serverBridges.filter(
-      (b) => nodeIdSet.has(b.source) && nodeIdSet.has(b.target),
+      (b) => byId.has(b.source) && byId.has(b.target),
     );
 
     const degree = new Map<string, number>();
@@ -282,7 +281,8 @@
       degree.set(b.source, (degree.get(b.source) ?? 0) + 1);
       degree.set(b.target, (degree.get(b.target) ?? 0) + 1);
     }
-    const maxDegree = Math.max(1, ...degree.values());
+    let maxDegree = 1;
+    for (const count of degree.values()) maxDegree = Math.max(maxDegree, count);
     const intraEdges = es.map((e, i) => toGraphEdge(e, i));
     const allEdges = [...intraEdges, ...visibleBridges];
     // Bridges-only filter: strip intra-substrate edges when toggle is on.
@@ -313,8 +313,8 @@
     };
     for (const edge of renderGraph.edges) {
       if ((edge.meta as { isBridge?: boolean } | undefined)?.isBridge !== true) continue;
-      const srcNode = renderGraph.nodes.find((n) => n.id === edge.source);
-      const tgtNode = renderGraph.nodes.find((n) => n.id === edge.target);
+      const srcNode = filteredRaw.byId.get(edge.source);
+      const tgtNode = filteredRaw.byId.get(edge.target);
       if (srcNode) counts[srcNode.substrate] = (counts[srcNode.substrate] ?? 0) + 1;
       if (tgtNode) counts[tgtNode.substrate] = (counts[tgtNode.substrate] ?? 0) + 1;
     }
@@ -457,8 +457,8 @@
               (e) => e.source === ev.fromId && e.target === ev.toId,
             );
             if (match) {
-              const srcNode = renderGraph.nodes.find((n) => n.id === match.source);
-              const tgtNode = renderGraph.nodes.find((n) => n.id === match.target);
+              const srcNode = filteredRaw.byId.get(match.source);
+              const tgtNode = filteredRaw.byId.get(match.target);
               enqueueFire(match.id, srcNode?.substrate, tgtNode?.substrate);
             }
           },
