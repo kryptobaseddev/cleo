@@ -125,6 +125,7 @@ export async function observeBrain(
     sourceSessionId,
     sourceType,
     agent,
+    peerId,
     sourceConfidence: sourceConfidenceParam,
     crossRef,
     attachmentRefs,
@@ -288,6 +289,7 @@ export async function observeBrain(
     sourceSessionId: validSessionId,
     sourceType: sourceType ?? 'agent',
     agent: agent ?? null,
+    ...(peerId ? { peerId } : {}),
     qualityScore,
     createdAt: now,
     // T549 Wave 1-A: tier/type/confidence assigned at write time

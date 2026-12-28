@@ -221,6 +221,7 @@ type _ObserveBrainParamsShape = {
   sourceSessionId?: string;
   sourceType?: BrainObservationSourceType;
   agent?: string;
+  peerId?: string;
   sourceConfidence?: BrainSourceConfidence;
   crossRef?: string[];
   attachmentRefs?: string[];

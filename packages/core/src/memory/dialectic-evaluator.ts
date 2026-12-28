@@ -43,12 +43,14 @@
 
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
+import type { DatabaseSync } from 'node:sqlite';
 import type { DialecticInsights, DialecticTurn } from '@cleocode/contracts';
 import { getCleoStateDir } from '@cleocode/paths';
 import type { NodeSQLiteDatabase } from 'drizzle-orm/node-sqlite';
 import { z } from 'zod';
 import { getLogger } from '../logger.js';
 import { resolveTraitProjectId, upsertUserProfileTrait } from '../nexus/user-profile.js';
+import { typedGet } from '../store/typed-query.js';
 import { observeBrain } from './brain-retrieval.js';
 import { resolveLlmBackend } from './llm-backend-resolver.js';
 import { appendNarrativeDelta } from './session-narrative.js';
@@ -638,8 +640,8 @@ export async function applyInsights(
         sourceSessionId: sessionId,
         sourceType: 'agent',
         agent: activePeerId,
-        // Wave 2: peer_id field; observeBrain will thread this through once
-        // the peer_id column exists on brain_observations (T1084 migration applied).
+        // T16123: the host's peer, not `insight.peerId`, which the model wrote.
+        peerId: activePeerId,
         // The sourceConfidence maps insight confidence → agent tier.
         sourceConfidence: insight.confidence >= 0.8 ? 'task-outcome' : 'agent',
       });
@@ -661,4 +663,35 @@ export async function applyInsights(
 
   // Suppress unused parameter warning — brainDb may be used by future callers
   void brainDb;
+}
+
+/**
+ * Count the peer insights stored in the shared `global` pool (T16123).
+ *
+ * Before T16123 {@link applyInsights} stored every insight there. Such a row is
+ * recognised by its shape, a narrative that starts with `[<title>] `, because no
+ * column names the writer. Retired rows are included, and so are insights saved
+ * while no peer was active, which belong in the shared pool. Reads only, and
+ * returns counts, never content.
+ *
+ * @param db - Open native handle of the store to count in; read-only is enough.
+ * @returns `total` matching rows, and `peerRecorded`, those whose `agent` column
+ *   still names the peer.
+ *
+ * @task T16123
+ */
+export function countInsightsWithoutPeer(db: DatabaseSync): {
+  total: number;
+  peerRecorded: number;
+} {
+  const row = typedGet<{ total: number; peerRecorded: number }>(
+    db.prepare(
+      `SELECT COUNT(*) AS total,
+              COALESCE(SUM(agent IS NOT NULL AND agent != 'global'), 0) AS peerRecorded
+       FROM brain_observations
+       WHERE peer_id = 'global' AND source_type = 'agent'
+         AND substr(narrative, 1, length(title) + 3) = '[' || title || '] '`,
+    ),
+  );
+  return { total: row?.total ?? 0, peerRecorded: row?.peerRecorded ?? 0 };
 }

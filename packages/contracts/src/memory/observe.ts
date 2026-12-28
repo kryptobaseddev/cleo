@@ -79,6 +79,12 @@ export interface ObserveBrainParams {
   /** T417: agent provenance — the name of the spawned agent producing this observation. */
   agent?: string;
   /**
+   * T16123: peer the observation belongs to, stored as `peer_id`. A peer-filtered
+   * search by any other peer does not return it. The host sets it, never a model.
+   * Omitted: `global`, shared with every peer.
+   */
+  peerId?: string;
+  /**
    * T549 Wave 1-A: source reliability level.
    * Overrides the default routing. If omitted, routing is determined automatically:
    * - sourceType 'session-debrief' → 'task-outcome'
