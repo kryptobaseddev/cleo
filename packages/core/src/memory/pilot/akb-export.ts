@@ -52,7 +52,7 @@ import type { MemoryExportReport } from '@cleocode/contracts/memory/table-plan.j
 import { canonicalizePath, getDefaultCleoHome } from '@cleocode/paths';
 import { CleoError } from '../../errors.js';
 import { probePidLiveness } from '../../store/pid-alive.js';
-import { loadAkbEngine } from './akb-engine.js';
+import { liesIn, loadAkbEngine } from './akb-engine.js';
 import { MEMORY_AKB_SCHEMA, memorySpace, planAkbEntries } from './akb-plan.js';
 import { memoryReader, proveMemoryAkb } from './akb-proof.js';
 import { exportMemoryTables } from './export.js';
@@ -235,13 +235,13 @@ export async function exportMemoryToAkb({
   file,
 }: MemoryAkbExportOptions): Promise<MemoryAkbReport> {
   const engine = loadAkbEngine(backend);
-  const live = canonicalizePath(getDefaultCleoHome());
-  const real = canonicalizePath(storePath);
-  if (`${real}${sep}`.startsWith(`${live}${sep}`)) {
+  if (liesIn(storePath, getDefaultCleoHome())) {
     // @sync-invariant none:input-shape refused before anything is opened
     throw refuse(`${storePath} is in the default CLEO home`, 'The pilot reads other stores only.');
   }
-  const folders = [...resolve(storePath).split(sep), ...real.split(sep)];
+  const folders = [storePath, canonicalizePath(storePath)].flatMap((path) =>
+    resolve(path).split(sep),
+  );
   if (folders.some((name) => name.toLowerCase() === '.cleo')) {
     // @sync-invariant none:input-shape refused before anything is opened
     throw refuse(

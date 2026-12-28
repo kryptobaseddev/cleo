@@ -21,7 +21,7 @@ import {
   writeFileSync,
 } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { dirname, join } from 'node:path';
+import { basename, dirname, join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import type { TableScope } from '@cleocode/contracts';
@@ -623,6 +623,16 @@ describe('the pilot is refused', () => {
     vi.stubEnv('CLEO_HOME', undefined);
     await expect(exportTo(file, 'global', copyOf('global'))).rejects.toThrow(/default CLEO home/);
     expect(existsSync(pilot)).toBe(false);
+  });
+
+  it('for a store in the default CLEO home in other letter case', async ({ skip }) => {
+    const usual = getDefaultCleoHome();
+    mkdirSync(usual, { recursive: true });
+    const other = join(dirname(usual), basename(usual).toUpperCase());
+    skip(!existsSync(other), 'this file system tells upper from lower case');
+    // No such file: it is refused by its folder.
+    const asked = exportTo(join(pilot, 'global.akb'), 'global', join(other, 'none', 'cleo.db'));
+    await expect(asked).rejects.toThrow(/is in the default CLEO home/);
   });
 
   it.each(['.cleo', '.CLEO'])('for a store in a folder named %s', async (folder) => {
