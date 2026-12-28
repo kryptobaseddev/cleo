@@ -18,6 +18,7 @@ import { LedgerActor, LedgerOp, type LedgerTxn } from '@cleocode/contracts/ledge
 import { SYNC_SCHEMA_VERSION } from '@cleocode/contracts/sync-schema.js';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { drainWarnings } from '../../../../output.js';
+import { allocateNextTaskId } from '../../../../sequence/index.js';
 import { computeBriefing } from '../../../../sessions/briefing.js';
 import { addTask } from '../../../../tasks/add.js';
 import { showTask } from '../../../../tasks/show.js';
@@ -26,7 +27,6 @@ import {
   getDualScopeNativeDb,
   openDualScopeDbAtPath,
 } from '../../../dual-scope-db.js';
-import { advanceTaskIdSequence } from '../../../sqlite-data-accessor.js';
 import { finishCaptureFrame, openCaptureFrame, setCaptureEnabled } from '../../capture.js';
 import { listConflicts } from '../../conflicts.js';
 import { setSyncFlag } from '../../flags.js';
@@ -334,7 +334,7 @@ describe('devices that allocated the same T number offline (T16060)', () => {
     it(`children with different numbers take the same place, order ${order.join('-')}: both stay`, async () => {
       const devices = (await shared('a', 'b')) as [Device, Device];
       await addChild(devices[0], 'alpha');
-      advanceTaskIdSequence(devices[1].db, 1);
+      expect(await allocateNextTaskId(devices[1].root)).toBe('T002');
       await addChild(devices[1], 'beta', 'T003');
       for (let round = 0; round < 3; round++) for (const i of order) sync(devices[i] as Device);
       settled(devices, ['alpha', 'beta'], 'alpha');
@@ -597,8 +597,14 @@ describe('a store an earlier release left stuck recovers on its next syncs (T160
     const fb = await addChild(b, 'beta');
     const [win, lose, title] = fa < fb ? [a, b, 'beta'] : [b, a, 'alpha'];
     writeFileSync(join(lose.root, '.cleo', 'nexus-link.json'), '{"version":1,"links":{}}');
+    const cite = (doc: string): void =>
+      write(
+        lose,
+        `INSERT INTO brain_page_edges (from_id, to_id, edge_type) VALUES ('doc:${doc}', 'task:T002', 'cites')`,
+      );
+    cite('before');
     push(win);
-    push(lose);
+    seal(lose);
     const stop = (when: string): void => {
       lose.db.exec('DROP TRIGGER IF EXISTS test_stop');
       if (when) {
@@ -618,8 +624,12 @@ describe('a store an earlier release left stuck recovers on its next syncs (T160
     ).toEqual([
       `This device also made a task T002, "${title}". Sync holds it until it gets a new number; nothing is lost. Run cleo cloud sync.`,
     ]);
+    // Written while the other task is T002 here: it means that one.
+    clock = Date.now() + 1;
+    cite('after');
     // Placed, but the sync was cut off before the new number.
     stop("UPDATE OF id ON tasks_tasks WHEN OLD.id LIKE '%~held'");
+    push(lose);
     expect(() => pull(lose)).toThrow('cut off');
     expect(
       ((await computeBriefing(lose.root)).warnings ?? []).filter((l) =>
@@ -631,6 +641,20 @@ describe('a store an earlier release left stuck recovers on its next syncs (T160
     stop('');
     for (let round = 0; round < 3; round++) for (const d of [win, lose]) sync(d);
     settled([a, b], ['alpha', 'beta'], win === a ? 'alpha' : 'beta');
+    for (const d of [a, b]) {
+      expect(
+        all(
+          d,
+          `SELECT e.from_id AS doc, t.title = '${title}' AS own FROM brain_page_edges e
+             JOIN tasks_tasks t ON e.to_id = 'task:' || t.id
+            WHERE e.edge_type = 'cites' ORDER BY e.from_id`,
+        ),
+        'an edge names the other task',
+      ).toEqual([
+        { doc: 'doc:after', own: 0 },
+        { doc: 'doc:before', own: 1 },
+      ]);
+    }
   });
 
   it('a re-mint sealed with a criterion moving from no task never empties it', async () => {
