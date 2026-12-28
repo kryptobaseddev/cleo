@@ -423,6 +423,46 @@ describe('Session Memory', () => {
       ).toMatchObject(outcome);
     });
 
+    it.each([
+      'Retry on SQLITE_BUSY',
+      'Reject malformed JSON',
+      'Say unable to open database',
+    ])('a refused insert of "%s" is not taken for a store that is out', async (decision) => {
+      const { getBrainDb, getBrainNativeDb } = await import('../../store/memory-sqlite.js');
+      const { persistSessionMemory } = await import('../session-memory.js');
+
+      await getBrainDb(tempDir);
+      getBrainNativeDb(tempDir)?.exec(
+        "CREATE TRIGGER refuse_decision BEFORE INSERT ON brain_observations WHEN NEW.type = 'decision' BEGIN SELECT RAISE(ABORT, 'refused'); END;",
+      );
+      const debrief = makeDebrief({
+        decisions: [{ id: 'DEC-001', decision, rationale: 'Reason', taskId: 'T100' }],
+      });
+      const result = await persistSessionMemory(tempDir, 'S-001', debrief);
+      expect(result).toMatchObject({
+        observationsCreated: 1,
+        errors: [expect.stringContaining('refused')],
+      });
+      await expectStored(result.observationIds);
+
+      // Without a code, only the words before the statement's parameters count.
+      gate.verdict = {
+        action: 'rejected',
+        id: null,
+        reason: `gate-error: Failed query: insert into "x" values (?)\nparams: ${decision}`,
+      };
+      expect(await persistSessionMemory(tempDir, 'S-001', debrief)).not.toHaveProperty('storeOut');
+    });
+
+    it('tries nothing after an earlier step found the store out', async () => {
+      const { persistSessionMemory } = await import('../session-memory.js');
+
+      expect(await persistSessionMemory(tempDir, 'S-001', makeDebrief(), true)).toMatchObject({
+        observationsCreated: 0,
+        errors: [expect.stringContaining('Not tried'), expect.stringContaining('Not tried')],
+      });
+    });
+
     it('accumulates errors without throwing (best-effort)', async () => {
       const { persistSessionMemory } = await import('../session-memory.js');
 

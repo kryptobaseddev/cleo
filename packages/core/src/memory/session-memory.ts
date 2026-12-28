@@ -44,6 +44,8 @@ export interface SessionMemoryResult {
    * or could not be opened, one line each (best-effort -- they never fail the operation)
    */
   errors: string[];
+  /** Set when the store was busy or could not be opened, so the rest was not tried. */
+  storeOut?: true;
 }
 
 /** A memory item to be persisted to brain.db. */
@@ -156,39 +158,41 @@ function emptyResult(): SessionMemoryResult {
   };
 }
 
+/** Primary SQLite result codes of a store that is out: BUSY, CORRUPT, CANTOPEN, NOTADB. */
+const STORE_OUT_CODES: readonly number[] = [5, 11, 14, 26];
+
 /**
  * Whether a failure means the store itself is out: busy (a SQLite lock, the
  * writer lease, a restore in progress), impossible to open, or corrupt. The
  * next item would fail the same way, after waiting up to 30 s for a lock.
  *
- * The gate and the writer thread hand over only the message of an error, so
- * the texts count as well as the codes.
+ * A code decides when there is one. The gate and the writer thread hand over
+ * only a message, so text is the fallback, read without the `params:` a failed
+ * query appends: those are the item's own words, not the store's.
  */
 async function isStoreOut(err: unknown): Promise<boolean> {
-  const { isSqliteBusy } = await import('../store/with-retry.js');
-  const { isStoreCorruption } = await import('../store/restore-marker.js');
-  if (isSqliteBusy(err) || (err instanceof Error && isStoreCorruption(err))) return true;
   let current = err;
   for (let depth = 0; depth < 5 && current instanceof Error; depth++) {
     if ('code' in current && current.code === ExitCode.LOCK_TIMEOUT) return true;
-    // Primary result code 14 is SQLITE_CANTOPEN; extended codes keep it in the low byte.
-    if (
-      'errcode' in current &&
-      typeof current.errcode === 'number' &&
-      (current.errcode & 0xff) === 14
-    ) {
-      return true;
-    }
-    if (/E_LEASE_UNAVAILABLE|SQLITE_CANTOPEN|unable to open database/i.test(current.message)) {
-      return true;
+    if ('errcode' in current && typeof current.errcode === 'number') {
+      // Extended codes keep the primary one in the low byte.
+      return STORE_OUT_CODES.includes(current.errcode & 0xff);
     }
     current = current.cause;
   }
-  return false;
+  const { isSqliteBusy } = await import('../store/with-retry.js');
+  const { isStoreCorruption } = await import('../store/restore-marker.js');
+  const text = new Error(boundedErrorMessage(err));
+  return (
+    isSqliteBusy(text) ||
+    isStoreCorruption(text) ||
+    /E_LEASE_UNAVAILABLE|SQLITE_CANTOPEN|unable to open database/i.test(text.message)
+  );
 }
 
 /** Name each item left behind by a store that is out ({@link isStoreOut}). */
 function reportNotTried(items: MemoryItem[], result: SessionMemoryResult): void {
+  result.storeOut = true;
   for (const item of items) {
     result.errors.push(`Not tried, the store is busy or cannot be opened: ${item.title}`);
   }
@@ -252,12 +256,14 @@ async function recordItem(
  * @param projectRoot - Project root directory
  * @param sessionId - The session that just ended
  * @param debrief - Rich debrief data from sessionComputeDebrief()
+ * @param storeOut - An earlier step just found the store out: try nothing, report every item
  * @returns What was stored, merged, deferred, rejected and linked, and what failed
  */
 export async function persistSessionMemory(
   projectRoot: string,
   sessionId: string,
   debrief: DebriefData | null | undefined,
+  storeOut = false,
 ): Promise<SessionMemoryResult> {
   const result = emptyResult();
 
@@ -265,6 +271,10 @@ export async function persistSessionMemory(
 
   const items = extractMemoryItems(sessionId, debrief);
   if (items.length === 0) return result;
+  if (storeOut) {
+    reportNotTried(items, result);
+    return result;
+  }
 
   // Dynamic imports to avoid circular dependencies and loading brain.db
   // unless actually needed

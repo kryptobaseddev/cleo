@@ -1472,6 +1472,7 @@ async function afterSessionEnd(
   };
   // T140: build the summarization prompt and ingest a structured summary.
   let memoryPrompt: string | undefined;
+  let storeOut = false;
   await attempt('session summary not recorded', async () => {
     const { loadConfig } = await import('../config.js');
     if ((await loadConfig(projectRoot)).brain?.summarization?.enabled) {
@@ -1480,13 +1481,15 @@ async function afterSessionEnd(
     }
     if (sessionSummary) {
       const { ingestStructuredSummary } = await import('../memory/session-memory.js');
-      countMemory(await ingestStructuredSummary(projectRoot, sessionId, sessionSummary));
+      const ingested = await ingestStructuredSummary(projectRoot, sessionId, sessionSummary);
+      storeOut = ingested.storeOut === true;
+      countMemory(ingested);
     }
   });
   // T13834: from its defining module — the CORE barrel cost every end ~1 s.
   await attempt('session memory not recorded', async () => {
     const { persistSessionMemory } = await import('../memory/session-memory.js');
-    countMemory(await persistSessionMemory(projectRoot, sessionId, debrief));
+    countMemory(await persistSessionMemory(projectRoot, sessionId, debrief, storeOut));
   });
   const memory = Object.values(counts).some((count) => count > 0) ? counts : undefined;
   // T1263. T14120: no brain noise scan here; it held the end for ~120 s on a
