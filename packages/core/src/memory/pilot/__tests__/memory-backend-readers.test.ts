@@ -1,6 +1,7 @@
 /**
- * Nothing that ships reads `brain.backend` yet, and no package depends on AKB
- * (T16115). The first real reader changes this list on purpose.
+ * Nothing that ships reads `brain.backend` yet (T16115), and only Studio depends
+ * on the AKB package: it reads project documents there, no memory (T15957). The
+ * first real reader changes these lists on purpose.
  *
  * A search of the text: it sees the reader's name and the setting's path, not a
  * `backend` taken out of a `brain` object by destructuring.
@@ -55,12 +56,12 @@ it('the pilot is given the backend and does not read it', () => {
   ]);
 });
 
-it('no package names the AKB package', () => {
+it('only Studio names the AKB package, for project documents', () => {
   const manifests = gitLines(['ls-files', '--', ':(glob)**/package.json']);
   expect(manifests).toContain('packages/core/package.json');
   expect(
     manifests.filter((file) =>
       readFileSync(join(ROOT, file), 'utf8').includes('@cleocode/akb-core'),
     ),
-  ).toEqual([]);
+  ).toEqual(['packages/studio/package.json']);
 });

@@ -485,6 +485,21 @@ function buildPeerClause(
   };
 }
 
+/** Rank current project memories on an existing snapshot without repair or telemetry. */
+export function searchBrainSnapshot(db: DatabaseSync, query: string, limit: number) {
+  // @sync-invariant none:local-only report a missing or incomplete derived memory index to the reader
+  if (staleFts5Tables(db).length) throw new Error('Memory index unavailable');
+  const found = searchWithFts5(
+    db,
+    query,
+    ['decisions', 'patterns', 'learnings', 'observations'],
+    limit,
+  );
+  return rankFtsAcrossTables(found)
+    .filter((hit) => !found.partialTypes?.some((type) => type === hit.type))
+    .slice(0, limit);
+}
+
 /**
  * Search using FTS5 MATCH with BM25 ranking.
  */
