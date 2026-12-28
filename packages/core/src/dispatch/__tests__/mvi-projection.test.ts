@@ -488,6 +488,191 @@ it('keeps the lead handoff ahead of historical coverage in both cold starts (T15
   expect(stored.knowledgeCoverage.reasons[0]).toHaveLength(3_600_000);
 });
 
+describe('T16096 root records of a capped briefing', () => {
+  const identity = (i: number) => ({
+    id: 'T' + i,
+    title: 'Area ' + i,
+    status: 'pending',
+    stateClass: 'ready',
+    claim: i === 5 ? { agentId: 'worker-5' } : null,
+  });
+  const pr = (prNumber: number, verdicts: object[] = []) => ({
+    prNumber,
+    headSha: 'a'.repeat(40),
+    state: 'OPEN',
+    ciState: 'success',
+    refreshedAt: '2026-12-28T00:24:30.814Z',
+    verdicts,
+    staleVerdictCount: 0,
+  });
+  const verdict = (ac: string, result: string, stale = false) => ({
+    id: '060a0d8a-3e50-47b7-a32a-6150f3fd3ec2',
+    ac,
+    verdict: result,
+    reviewer: { sessionId: 'ses_20261228002433_5920af', agentId: 'reviewer' },
+    headSha: 'a'.repeat(40),
+    stale,
+    createdAt: '2026-12-28T00:24:34.616Z',
+  });
+  const reviewed = [verdict('AC1', 'met'), verdict('AC2', 'met'), verdict('AC3', 'unmet')];
+  const briefing = (total: number, holdBytes: number, note = {}, verdicts = reviewed) => {
+    const roots = Array.from({ length: total }, (_, i) => ({
+      reference: { kind: 'task', id: 'T' + i },
+      status: 'resolved',
+      task: {
+        ...identity(i),
+        liveness: 'unknown',
+        lastEvidence: null,
+        linkedPrs: i === 1 ? [pr(9101, verdicts)] : [],
+      },
+    }));
+    return {
+      lastSession: { endedAt: '2026-12-28', handoff: { note: 'STOP: do not publish.' } },
+      resume: {
+        projectAnchors: {
+          projectRoot: '/work/' + 'p'.repeat(90),
+          sha256: 'f'.repeat(64),
+          roots,
+          rootNotes: {
+            mcp: 'cleo_tasks_show',
+            items: roots.slice(1).map(({ task: { id: taskId } }) => ({
+              total: 3,
+              params: { taskId, recentNotes: 1, beforeNote: 3 },
+              cli: `cleo show ${taskId} --recent-notes 1 --before-note 3 --field /data/task/notePage`,
+            })),
+          },
+          continuation: {
+            ...roots[0],
+            latestNote: {
+              ref: 'T0',
+              handoffState: 'drifted',
+              text: 'Drifted, verify before acting: PR #9101, 2 blockers. Saved action: Publish.',
+              lead: { cli: 'cleo session board --lead' },
+              driftCause: 'd'.repeat(600),
+              fetch: { cli: 'cleo show T0 --recent-notes 1' },
+              ...note,
+            },
+          },
+        },
+        totals: { all: 19 },
+        open: { ready: 16 },
+        registeredJobs: { counts: { held: 1 }, preview: [{ hold: 'h'.repeat(holdBytes) }] },
+      },
+      projectHandoff: { workstreams: ['w'.repeat(6000)] },
+      ...Object.fromEntries(Array.from({ length: 400 }, (_, i) => ['x' + i, i])),
+    };
+  };
+  const cut = (...args: Parameters<typeof briefing>) => {
+    const result = capEnvelopeData(briefing(...args), {
+      fullView: 'cleo briefing --full',
+    });
+    expect(result.bytes).toBeLessThanOrEqual(8192);
+    expect(result.data).toHaveProperty('lastSession.handoff.note', 'STOP: do not publish.');
+    return result.data;
+  };
+  const records = (total: number) =>
+    Array.from({ length: total }, (_, i) => ({ status: 'resolved', task: identity(i) }));
+
+  it('keeps 8 of 8 with the unmet verdict when only the evidence detail is too much', () => {
+    const data = cut(8, 3400);
+    expect(data).toMatchObject({
+      resume: {
+        projectAnchors: {
+          roots: records(8),
+          rootNotes: { items: { length: 7 } },
+          continuation: { latestNote: { text: expect.stringContaining('Saved action') } },
+        },
+      },
+    });
+    expect(data).toHaveProperty('resume.projectAnchors.roots.1.task.linkedPrs.0.verdicts.2', {
+      ac: 'AC3',
+      verdict: 'unmet',
+      stale: false,
+    });
+    expect(data).not.toHaveProperty('resume.projectAnchors.rootsWithheld');
+  });
+
+  it.each([
+    ['the note reads', 4800, 'd'.repeat(600)],
+    ['then the checkpoint detail', 5600, undefined],
+  ])('gives up %s before any of 8 records', (_what, holdBytes, driftCause) => {
+    const data = cut(8, holdBytes);
+    expect(data).toMatchObject({
+      resume: {
+        projectAnchors: {
+          roots: records(8),
+          continuation: { latestNote: { ref: 'T0', handoffState: 'drifted' } },
+        },
+      },
+    });
+    expect(data).not.toHaveProperty('resume.projectAnchors.rootNotes');
+    expect(data).toHaveProperty(
+      'resume.projectAnchors.continuation.latestNote.text',
+      'Drifted, verify before acting: PR #9101, 2 blockers. Saved action: Publish.',
+    );
+    const { latestNote } = (
+      data as {
+        resume: { projectAnchors: { continuation: { latestNote: { driftCause?: string } } } };
+      }
+    ).resume.projectAnchors.continuation;
+    expect(latestNote.driftCause).toBe(driftCause);
+    // The review detail is gone, the fact that a criterion is unmet is not.
+    expect(data).not.toHaveProperty('resume.projectAnchors.roots.1.task.linkedPrs');
+    expect(data).toHaveProperty('resume.projectAnchors.roots.1.task.unmet', ['#9101 AC3']);
+    expect(data).not.toHaveProperty('resume.projectAnchors.rootsWithheld');
+  });
+
+  it('never cuts a held note and marks any other cut', () => {
+    const text = `Held by T4: 2 blockers. STOP: ${'do not publish. '.repeat(20)}`;
+    const path = 'resume.projectAnchors.continuation.latestNote';
+    const held = cut(8, 5400, { handoffState: 'held', text });
+    expect(held).toHaveProperty(`${path}.text`, text);
+    expect(held).not.toHaveProperty(`${path}.driftCause`);
+    const opening = 'Unverified PR #9101, 2 blockers.';
+    const long = `${opening} Saved action: ${'Publish. '.repeat(30)}`;
+    expect(cut(8, 5600, { text: long })).toHaveProperty(`${path}.text`, `${opening}…`);
+    expect(cut(8, 5600, { text: long, lead: undefined })).toHaveProperty(
+      `${path}.text`,
+      `${long.slice(0, 200)}…`,
+    );
+  });
+
+  it('names every current unmet criterion of a long review history, never a stale one', () => {
+    const verdicts = [
+      verdict('AC1', 'unmet', true),
+      verdict('AC2', 'met'),
+      ...Array.from({ length: 10 }, (_, i) => verdict(`AC${i + 3}`, 'unmet')),
+    ];
+    const unmet = 'resume.projectAnchors.roots.1.task.unmet';
+    expect(cut(8, 4800, {}, verdicts.slice(0, 4))).toHaveProperty(unmet, [
+      '#9101 AC3',
+      '#9101 AC4',
+    ]);
+    expect(cut(8, 4800, {}, verdicts)).toHaveProperty(unmet, [
+      ...Array.from({ length: 8 }, (_, i) => `#9101 AC${i + 3}`),
+      '#9101 (+2 more)',
+    ]);
+    expect(cut(8, 4800, {}, verdicts.slice(0, 2))).not.toHaveProperty(unmet);
+  });
+
+  it('counts the records that do not fit and names their read', () => {
+    const data = cut(40, 2700) as {
+      resume: {
+        projectAnchors: {
+          roots: { task?: object }[];
+          rootsWithheld: { count: number; read: string };
+        };
+      };
+    };
+    const { roots, rootsWithheld } = data.resume.projectAnchors;
+    const kept = roots.filter((root) => root.task);
+    expect(roots).toHaveLength(40);
+    expect(kept.length).toBeGreaterThan(8);
+    expect(kept).toMatchObject(records(kept.length));
+    expect(rootsWithheld).toEqual({ count: 40 - kept.length, read: 'cleo briefing --full' });
+  });
+});
+
 const FULL_TASK = {
   id: 'T9922',
   title: 'MVI projection default',

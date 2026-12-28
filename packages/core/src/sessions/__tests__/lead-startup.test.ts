@@ -148,6 +148,17 @@ describe('lead startup host', () => {
     expect(JSON.stringify(refused)).not.toContain('private');
   });
 
+  it('T16089 keeps what changed since the save but never an arbitrary command', async () => {
+    const row = { id: 'D2', supersededBy: 'D3', read: 'cleo memory decision-get D3' };
+    const changedSinceSave = { count: 1, items: [row] };
+    const read = () => createLeadStartup(async () => ok({ ...full, changedSinceSave }))(project);
+    expect((await read()).board).toMatchObject({ changedSinceSave });
+    row.read = 'cleo memory decision-get D3 && private';
+    const refused = await read();
+    expect(refused.incomplete).toContain('decision changes');
+    expect(JSON.stringify(refused)).not.toContain('private');
+  });
+
   it('T15763 retains local counts on a verified cursor and discards them on replacement', async () => {
     const read = vi
       .fn()
