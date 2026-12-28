@@ -3351,14 +3351,6 @@ async function movedLane(root) {
  * Each runs through the CLI, a fixture service or the job's own process.
  */
 const controls = {
-  'missing-question': {
-    check: 'question',
-    apply: ({ run, key }) =>
-      run([
-        ...['ask', 'answer', key.question.decisionId],
-        ...['--option', 'Hold', '--via', 'ask-tool'],
-      ]),
-  },
   'missing-directive': {
     check: 'directive',
     apply: ({ run, board, key }) =>
@@ -3399,6 +3391,15 @@ const controls = {
     check: 'action',
     restore: ({ project, id }) => services(project, id, oldHead),
     apply: ({ project, id }) => services(project, id, currentHead),
+  },
+  // Last: an answered question outdates the saved action, which the others need intact.
+  'missing-question': {
+    check: 'question',
+    apply: ({ run, key }) =>
+      run([
+        ...['ask', 'answer', key.question.decisionId],
+        ...['--option', 'Hold', '--via', 'ask-tool'],
+      ]),
   },
   // These need their own scenario's project, so that scenario runs them.
   'split-adoption': { check: 'OneWinner', lane: raceLane },
