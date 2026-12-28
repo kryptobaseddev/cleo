@@ -19,6 +19,7 @@ import {
   runSteps,
   SMOKE_STEPS,
   smokeStores,
+  snapshotStore,
 } from '../release-mac-smoke.mjs';
 
 /**
@@ -135,6 +136,56 @@ describe('release-mac-smoke (T14250)', () => {
     expect(real.testing.command).toBe('pnpm run test');
   });
 
+  it('drops foreign writer leases and waiters from the copy, never from the source (T16045)', () => {
+    const src = join(root, 'leased.db');
+    const dest = join(root, 'copy', 'cleo.db');
+    const db = new DatabaseSync(src);
+    db.exec(
+      `CREATE TABLE _writer_leases (holder_pid INTEGER, active INTEGER);
+       INSERT INTO _writer_leases VALUES (${process.pid}, 1), (99998, 1), (7, 0);
+       CREATE TABLE _writer_queue (holder_id TEXT); INSERT INTO _writer_queue VALUES ('w');
+       CREATE TABLE t (id INTEGER); INSERT INTO t VALUES (1);`,
+    );
+    db.close();
+    snapshotStore(src, dest);
+    const read = (file, sql) => {
+      const store = new DatabaseSync(file, { readOnly: true });
+      const rows = store.prepare(sql).all();
+      store.close();
+      return rows.length;
+    };
+    const active = 'SELECT * FROM _writer_leases WHERE active = 1';
+    expect(read(dest, active)).toBe(0);
+    expect(read(dest, 'SELECT * FROM _writer_leases')).toBe(1);
+    expect(read(dest, 'SELECT * FROM _writer_queue')).toBe(0);
+    expect(read(dest, 'SELECT * FROM t')).toBe(1);
+    expect(read(src, active)).toBe(2);
+    expect(read(src, 'SELECT * FROM _writer_queue')).toBe(1);
+  });
+
+  it('names a lease wait and the limit in the result, apart from the time (T16045)', () => {
+    const waiter = join(root, 'waiter.cjs');
+    const line = 'Waiting for the project store: process 42 is recorded as writing to it.';
+    writeFileSync(
+      waiter,
+      `if (process.argv[2] === 'wait') process.stderr.write(${JSON.stringify(`[cleo] note\n[cleo] ${line}\n`)});
+       setTimeout(() => console.log(JSON.stringify({ success: true })), 200);`,
+    );
+    const { results } = runSteps({
+      cli: waiter,
+      env: { PATH: process.env.PATH },
+      cwd: root,
+      out: join(root, 'out'),
+      steps: [
+        { argv: ['wait'], budgetMs: 50 },
+        { argv: ['go'], budgetMs: 30_000 },
+      ],
+    });
+    expect(results[0]).toMatchObject({ ok: false, budgetMs: 50, leaseWait: line });
+    expect(results[0].error).toContain('process 42');
+    expect(results[1]).toMatchObject({ ok: true, budgetMs: 30_000, leaseWait: null });
+  });
+
   it('fails (exit 1) when the copy cannot open or migrate', () => {
     const broken = project(
       'broken',
@@ -248,9 +299,9 @@ describe('release-mac-smoke (T14250)', () => {
       }).results[0];
     expect(run(100)).toMatchObject({ ok: false, exit: 0 });
     expect(run(100).error).toMatch(/over its 0\.1s budget/);
-    expect(run(60_000)).toMatchObject({ ok: true, error: null, load: expect.any(Number) });
+    expect(run(30_000)).toMatchObject({ ok: true, error: null, load: expect.any(Number) });
     const firstOpen = SMOKE_STEPS.find((s) => s.argv.join(' ') === 'session status');
-    expect(firstOpen?.budgetMs).toBe(60_000);
+    expect(firstOpen?.budgetMs).toBe(30_000);
   });
 
   it('the sandbox environment takes the session-end snapshot inline (T15548)', () => {

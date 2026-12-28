@@ -72,6 +72,9 @@ export const DISABLED_TEST_EXIT = 97;
 const STORE_FAILURE =
   /no such table|error in view|database disk image is malformed|migration\S* fail/i;
 
+/** The stderr line of a command that waited for a writer lease; group 1 names the store and holder. */
+const LEASE_WAIT = /^\[cleo\] (Waiting for the \S+ store: process \d+.*)$/m;
+
 /**
  * A smoke step. `argv` may name `{var}` placeholders filled from earlier
  * steps' `save` pointers (dot paths into the stdout envelope); `check`
@@ -99,10 +102,11 @@ const STORE_FAILURE =
 export const SMOKE_STEPS = Object.freeze([
   { argv: ['--version'], save: { cliVersion: 'data.version' } },
   // The first store open snapshots the copy, seals its backlog and migrates it.
-  // The budget is the regression check of T15691 (196 s before it, 14 s after),
-  // with room for a loaded Mac; the longer timeout only lets a slow open
-  // finish, so the receipt shows its time and the load it ran under.
-  { argv: ['session', 'status'], timeoutMs: 180_000, budgetMs: 60_000 },
+  // The budget is the regression check of T15691 (196 s before it, 14 s after)
+  // and the release rule: a first open over 30 s fails (19 to 23 s at load 17
+  // to 25). The longer timeout only lets a slow open finish, so the receipt
+  // shows its time and the load it ran under.
+  { argv: ['session', 'status'], timeoutMs: 180_000, budgetMs: 30_000 },
   { argv: ['briefing'] },
   { argv: ['current'] },
   { argv: ['next'] },
@@ -245,7 +249,9 @@ function git(args) {
 
 /**
  * `VACUUM INTO` a staged file from a read-only connection, then rename it into
- * place; a failed copy leaves nothing behind.
+ * place; a failed copy leaves nothing behind. The copy drops the source's active
+ * writer leases and waiters: they belong to the source, so a command on the copy
+ * would only wait for them (43 s instead of 21 s on a real-store copy, T16045).
  *
  * @param {string} src - Live SQLite store.
  * @param {string} dest - Snapshot path.
@@ -257,10 +263,23 @@ export function snapshotStore(src, dest) {
   const db = new DatabaseSync(src, { readOnly: true }); // db-open-allowed: read-only snapshot source (T14104)
   try {
     db.exec(`VACUUM INTO '${staged.replace(/'/g, "''")}'`);
+    dropForeignLeases(staged);
     renameSync(staged, dest);
   } catch (err) {
     rmSync(staged, { force: true });
     throw err;
+  } finally {
+    db.close();
+  }
+}
+
+/** Delete the active writer leases and the waiters of a store copy; a missing table is skipped. */
+function dropForeignLeases(copy) {
+  const db = new DatabaseSync(copy); // db-open-allowed: the smoke's own staged copy, never a live store
+  const has = db.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?");
+  try {
+    if (has.get('_writer_leases')) db.exec('DELETE FROM _writer_leases WHERE active = 1');
+    if (has.get('_writer_queue')) db.exec('DELETE FROM _writer_queue');
   } finally {
     db.close();
   }
@@ -346,8 +365,9 @@ function parseEnvelope(stdout) {
  * stderr under `out`.
  *
  * @param {{cli: string, env: NodeJS.ProcessEnv, cwd: string, out: string, steps?: readonly SmokeStep[]}} opts
- * @returns {{vars: Record<string, string>, results: Array<{argv: string[], exit: number|string, ok: boolean, error: string|null, ms: number, load?: number}>}}
- *   `load` is the one-minute load average when the step started.
+ * @returns {{vars: Record<string, string>, results: Array<{argv: string[], exit: number|string, ok: boolean, error: string|null, ms: number, load?: number, budgetMs?: number, leaseWait?: string|null}>}}
+ *   `load` is the one-minute load average when the step started, `budgetMs` the
+ *   step's limit, and `leaseWait` the CLI's own line when it waited for a writer lease.
  */
 export function runSteps({ cli, env, cwd, out, steps = SMOKE_STEPS }) {
   mkdirSync(out, { recursive: true });
@@ -383,6 +403,7 @@ export function runSteps({ cli, env, cwd, out, steps = SMOKE_STEPS }) {
     const ms = Date.now() - started;
     const exit = r.status ?? (r.signal ? `signal ${r.signal}` : 'error');
     const envelope = parseEnvelope(r.stdout ?? '');
+    const leaseWait = LEASE_WAIT.exec(r.stderr ?? '')?.[1] ?? null;
     let error = null;
     // A signal handler can turn the timeout's SIGTERM into an ordinary exit code (T15548).
     if (r.error?.code === 'ETIMEDOUT') {
@@ -393,7 +414,7 @@ export function runSteps({ cli, env, cwd, out, steps = SMOKE_STEPS }) {
       error = envelope.error?.message ?? 'envelope success:false';
     else if (step.check) error = step.check(envelope ?? {});
     if (error === null && ms > (step.budgetMs ?? Number.POSITIVE_INFINITY)) {
-      error = `took ${(ms / 1000).toFixed(1)}s, over its ${step.budgetMs / 1000}s budget`;
+      error = `took ${(ms / 1000).toFixed(1)}s, over its ${step.budgetMs / 1000}s budget${leaseWait ? ` (${leaseWait})` : ''}`;
     }
     if (error === null && envelope) {
       for (const [name, path] of Object.entries(step.save ?? {})) {
@@ -409,6 +430,8 @@ export function runSteps({ cli, env, cwd, out, steps = SMOKE_STEPS }) {
       error,
       ms,
       load,
+      budgetMs: step.budgetMs,
+      leaseWait,
     });
     console.error(
       `${error === null ? 'ok  ' : 'FAIL'} cleo ${argv.join(' ')}${error ? ` (${error})` : ''}`,
