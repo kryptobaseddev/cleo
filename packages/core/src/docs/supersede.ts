@@ -293,9 +293,11 @@ export async function supersedeDoc(
   const { reason } = params;
   const cwd = projectRoot;
   // T14288: either slug may be an old alias; resolve each to its doc's live slug.
-  const { resolveDocRef } = await import('./slug-rename.js');
-  const oldSlug = (await resolveDocRef(cwd, params.oldSlug))?.slug ?? params.oldSlug;
-  const newSlug = (await resolveDocRef(cwd, params.newSlug))?.slug ?? params.newSlug;
+  const { resolveDocRef, unmigratedDocWriteError } = await import('./slug-rename.js');
+  const oldRef = await resolveDocRef(cwd, params.oldSlug);
+  const newRef = await resolveDocRef(cwd, params.newSlug);
+  const oldSlug = oldRef?.slug ?? params.oldSlug;
+  const newSlug = newRef?.slug ?? params.newSlug;
 
   if (oldSlug === newSlug) {
     throw new CleoError(
@@ -320,6 +322,11 @@ export async function supersedeDoc(
   }
   // T12535: fail fast on a store degraded by a failed twin collapse.
   assertTwinCollapseWritable(db, 'attachments');
+  // D11279: a doc served read-only (its automatic migration failed) is never written.
+  for (const ref of [oldRef, newRef]) {
+    // @sync-invariant none:input-shape a doc whose migration failed is refused before any write; nothing was written
+    if (ref?.identity === 'legacy') throw unmigratedDocWriteError(ref);
+  }
   {
     const now = new Date().toISOString();
 

@@ -215,9 +215,9 @@ describe('no behaviour change on a plain doc (T14288 3b-1)', () => {
         })),
       });
 
-    // Before: no identity, so every surface reads the registry row (the pre-PR path).
+    // Before: the store is unmigrated; the first read gives the doc its
+    // identity on its own (D11279), and the readers show the row's bytes.
     const before = await snapshot();
-    expect((await resolveDocRef(env.tempDir, 'reader-plain'))?.identity).toBe('legacy');
 
     await migrate();
     expect((await resolveDocRef(env.tempDir, 'reader-plain'))?.identity).toBe('uid');

@@ -87,6 +87,15 @@ async function patchRow(slug: string, patch: Record<string, unknown>): Promise<v
   const { attachments } = await import('../../store/tasks-schema.js');
   const db = await getDb(tempDir);
   await db.update(attachments).set(patch).where(eq(attachments.slug, slug)).run();
+  // A seeded doc has its identity (T14288); every writer mirrors the row's
+  // metadata onto it, and so does this raw patch.
+  const row = await db
+    .select({ id: attachments.id })
+    .from(attachments)
+    .where(eq(attachments.slug, slug))
+    .get();
+  const { mirrorConduitDocMeta } = await import('../../store/conduit-doc-history.js');
+  if (row) await mirrorConduitDocMeta(tempDir, { rowId: row.id });
 }
 
 /** Write one docs-versioning audit line for `slug` with `revisions` entries. */
@@ -333,8 +342,11 @@ describe('runDocsDoctor — apply (T13447)', () => {
 
     const actions = res.report.repairs.map((r) => `${r.kind}:${r.action}`).sort();
     // The seeds are mirrored into the blob store at put time (T13653), so no
-    // legacy-blob-coverage backfill entries are planned.
+    // legacy-blob-coverage backfill entries are planned. Every slugged put now
+    // gives its doc an identity (T14288), so fix-skew's two audit revisions
+    // with no version rows are a history gap the doctor backfills.
     expect(actions).toEqual([
+      'conduit-history-gaps:backfill-conduit-versions',
       'dangling-pointers:archive-dangling',
       'doc-version-skew:set-doc-version',
       // Two provenance rows: fix-prov derived links (applied), fix-skew had
@@ -1319,7 +1331,27 @@ describe('runDocsDoctor — archive-publication (T14632)', () => {
       const updated = await updateDocBySlug(tempDir, { slug: 'adr-two', content: CURRENT });
       expect(updated.ok).toBe(true);
     } else {
-      await seedSlug('adr-two', CURRENT);
+      // An older build's doc: a registry row with no identity (D11279).
+      const bytes = Buffer.from(CURRENT);
+      const blobFile = join(tempDir, '.cleo', 'blobs', 'blobs', sha(CURRENT));
+      mkdirSync(join(tempDir, '.cleo', 'blobs', 'blobs'), { recursive: true });
+      writeFileSync(blobFile, bytes);
+      const { getDb } = await import('../../store/sqlite.js');
+      const { attachments } = await import('../../store/tasks-schema.js');
+      await (await getDb(tempDir))
+        .insert(attachments)
+        .values({
+          id: 'att-adr-two',
+          sha256: sha(CURRENT),
+          attachmentJson: JSON.stringify({
+            kind: 'blob',
+            mime: 'text/markdown',
+            sha256: sha(CURRENT),
+          }),
+          slug: 'adr-two',
+          createdAt: '2026-09-01T00:00:00.000Z',
+        })
+        .run();
     }
     const { CleoBlobStore } = await import('../../store/llmtxt-blob-adapter.js');
     const blobs = new CleoBlobStore({ projectRoot: tempDir });
@@ -1556,7 +1588,7 @@ describe('runDocsDoctor — archive-publication (T14632)', () => {
     expect(drainWarnings()?.map((w) => w.code)).toContain('W_DOCS_DOCTOR_ARCHIVE_AUDIT_FAILED');
   });
 
-  it('refuses an unadopted doc with no store change and names the migrate step', async () => {
+  it('gives an unadopted doc its identity on its own, then archives the blob into it (D11279)', async () => {
     await seedRenumbered(false);
     const result = await doctor({
       apply: true,
@@ -1565,14 +1597,12 @@ describe('runDocsDoctor — archive-publication (T14632)', () => {
     });
     expect(result.ok).toBe(true);
     if (!result.ok) return;
-    const [plan] = ledgerPlans(result.report);
-    expect(plan).toMatchObject({ action: 'republish-or-prune', applied: false });
-    expect(plan?.detail).toContain('cleo docs migrate');
-    expect(await ledgerPaths()).toEqual(['docs/ADR-1.md', 'docs/ADR-2.md']);
+    expect(ledgerPlans(result.report)).toMatchObject([
+      { action: 'archive-publication', applied: true },
+    ]);
     const { listConduitHistorySha256Set } = await import('../../store/conduit-doc-history.js');
-    expect((await listConduitHistorySha256Set(tempDir)).has(sha(OLD))).toBe(false);
-    expect(existsSync(join(tempDir, '.cleo', 'audit', 'docs-publications-prune.jsonl'))).toBe(
-      false,
-    );
+    expect((await listConduitHistorySha256Set(tempDir)).has(sha(OLD))).toBe(true);
+    const { resolveDocRef } = await import('../slug-rename.js');
+    expect((await resolveDocRef(tempDir, 'adr-two', { quiet: true }))?.identity).toBe('uid');
   });
 });
