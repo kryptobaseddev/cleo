@@ -139,7 +139,7 @@ import {
   markAliasPlaced,
   recordUidAlias,
 } from '../uid-alias.js';
-import { widenFootprint } from './footprints.js';
+import { uniqueKeyHolders, widenFootprint } from './footprints.js';
 import { type ApplyApi, withApplyFrame } from './frame.js';
 import { parentDeletePolicy } from './parent-delete.js';
 import { checkApplyPreconditions, checkTaskTreeShape, type PageRow } from './post-apply.js';
@@ -648,8 +648,14 @@ function valuesOf(next: RowState, cols: readonly string[]): Record<string, Ledge
   return out;
 }
 
-/** {@link valuesOf} with reference uids translated to the targets' local keys. */
+/**
+ * {@link valuesOf} with reference uids translated to the targets' local keys,
+ * and the local keys the op left out derived from their stored uids (T15944).
+ * One whose row is not here stays out, so the table's own guard decides.
+ */
 function localValues(
+  db: DatabaseSync,
+  def: CaptureTableDef,
   next: RowState,
   cols: readonly string[],
   refKeys: ReadonlyMap<string, LedgerWireValue>,
@@ -658,6 +664,12 @@ function localValues(
   for (const c of Object.keys(out)) {
     const key = refKeys.get(c);
     if (key !== undefined && out[c] !== null) out[c] = key;
+  }
+  for (const [col, src] of def.refSources ?? []) {
+    const uid = out[src.uidColumn];
+    if (typeof uid !== 'string') continue;
+    const ref = resolveRef(db, src, uid);
+    if (ref.kind === 'row') out[col] = ref.key;
   }
   return out;
 }
@@ -686,7 +698,7 @@ function effect(
     case 'insert': {
       // The sealer sends the birth fingerprint as `bfp`, not in `a` (identity
       // columns are read from the live row at capture); the insert needs it.
-      const values = localValues(out.next, out.written, d.refKeys);
+      const values = localValues(db, def, out.next, out.written, d.refKeys);
       if (def.identity.includes(BIRTH_FP_COLUMN) && values[BIRTH_FP_COLUMN] == null && op.bfp) {
         values[BIRTH_FP_COLUMN] = op.bfp;
       }
@@ -713,7 +725,7 @@ function effect(
               canonicalJson(before.fields[c].value) !==
                 canonicalJson(out.next.fields[c]?.value ?? null),
           );
-      api.writeFields(op.t, op.u, localValues(out.next, changed, d.refKeys));
+      api.writeFields(op.t, op.u, localValues(db, def, out.next, changed, d.refKeys));
       api.setMergedRowMeta(op.t, op.u, { ...meta, fieldHlc: liveHlcs(), tombstone: null });
       break;
     }
@@ -863,6 +875,137 @@ function applyOrder(
   return order;
 }
 
+/** What the rest of the transaction still writes to a row. */
+interface OwedWrite {
+  /** Ops still to come on the row. */
+  left: number;
+  readonly columns: Set<string>;
+  /** Whether one of them removes the row. */
+  removes: boolean;
+}
+
+/** A parked column: the value the row held, and the spare one it holds now. */
+interface ParkedValue {
+  readonly held: LedgerWireValue;
+  readonly spare: LedgerWireValue;
+}
+
+/**
+ * The UNIQUE keys the rows of one transaction trade among themselves (T15958).
+ * Renumbering criteria seals as net ops (1 to 2, 2 to 3), so whichever is
+ * written first takes a key its sibling still holds. The holder is parked on a
+ * spare value until its own op moves it.
+ */
+interface KeyTrade {
+  /** Rows a later op of the transaction still writes, by {@link rowKey}. */
+  readonly owed: Map<string, OwedWrite>;
+  /** Parked columns, by {@link rowKey}. */
+  readonly parked: Map<string, Map<string, ParkedValue>>;
+}
+
+/** A parked row never moved off its spare value: the ops must apply without parking. */
+class KeyTradeRefused extends Error {}
+
+/** The trade of these ops; `removes` is the op kind that takes its row away (I when rewinding). */
+function tradeOf(ops: readonly LedgerOp[], removes: 'D' | 'I'): KeyTrade {
+  const owed = new Map<string, OwedWrite>();
+  for (const op of ops) {
+    const key = rowKey(op.t, op.u);
+    const o = owed.get(key) ?? { left: 0, columns: new Set<string>(), removes: false };
+    o.left += 1;
+    if (op.o === removes) o.removes = true;
+    if (op.o === 'U') for (const col of Object.keys(op.a ?? {})) o.columns.add(col);
+    owed.set(key, o);
+  }
+  return { owed, parked: new Map() };
+}
+
+/** Park the siblings holding a UNIQUE key `values` gives the row `uid`; returns the rows parked. */
+function parkKeyHolders(
+  c: OpContext,
+  trade: KeyTrade | undefined,
+  def: CaptureTableDef,
+  uid: string,
+  values: Readonly<Record<string, LedgerWireValue>>,
+): string[] {
+  const out: string[] = [];
+  if (!trade || trade.owed.size === 0) return out;
+  for (const holder of uniqueKeyHolders(c.db, def, uid, values)) {
+    const key = rowKey(def.table, holder.uid);
+    const owed = trade.owed.get(key);
+    const column = holder.columns.find(
+      (col) => !def.refs.has(col) && (owed?.removes || owed?.columns.has(col)),
+    );
+    if (!owed || column === undefined) continue;
+    const held = c.api.readRow(def.table, holder.uid)?.[column] ?? null;
+    const cols = trade.parked.get(key) ?? new Map<string, ParkedValue>();
+    trade.parked.set(key, cols);
+    // One spare per parked row, outside every real ordinal.
+    const spare =
+      typeof held === 'number' ? -(2 ** 40) - trade.parked.size : `parked:${holder.uid}`;
+    c.api.writeFields(def.table, holder.uid, { [column]: spare });
+    cols.set(column, { held, spare });
+    out.push(key);
+  }
+  return out;
+}
+
+/** The row's state for a merge: a parked column reads as the value the row held. */
+function rowStateIn(c: OpContext, def: CaptureTableDef, uid: string): RowState {
+  const state = loadRowState(c.db, c.api, def, uid, c.replica);
+  const parked = c.trade?.parked.get(rowKey(def.table, uid));
+  if (!parked || !state.live) return state;
+  const fields = { ...state.fields };
+  for (const [col, p] of parked) {
+    const f = fields[col];
+    if (f) fields[col] = { ...f, value: p.held };
+  }
+  return { ...state, fields };
+}
+
+/** Close one op's part of the trade: its row is parked no more once it moved or went. */
+function settleTrade(c: OpContext, trade: KeyTrade | undefined, op: LedgerOp): void {
+  if (!trade) return;
+  const key = rowKey(op.t, op.u);
+  const owed = trade.owed.get(key);
+  if (owed) {
+    owed.left -= 1;
+    if (owed.left === 0) trade.owed.delete(key);
+  }
+  const parked = trade.parked.get(key);
+  if (!parked) return;
+  const row = c.api.readRow(op.t, op.u);
+  for (const [col, p] of parked) if (!row || row[col] !== p.spare) parked.delete(col);
+  if (parked.size === 0) trade.parked.delete(key);
+}
+
+/**
+ * Apply a transaction's ops inside the caller's savepoint `sp`, parking the
+ * UNIQUE keys its rows trade. When a parked row keeps its key after all (its op
+ * was refused or lost the merge), the savepoint is rolled back and the ops apply
+ * again without parking, so the op that wanted the key is a guard conflict.
+ */
+function withKeyTrade<T>(
+  c: OpContext,
+  sp: string,
+  ops: readonly LedgerOp[],
+  run: (c: OpContext) => T,
+): T {
+  const trade = tradeOf(ops, 'D');
+  const moves = decisionMoves.get(c.db)?.length ?? 0;
+  try {
+    const out = run({ ...c, trade });
+    // @sync-invariant none:local-only control flow: caught below, nothing is refused
+    if (trade.parked.size > 0) throw new KeyTradeRefused();
+    return out;
+  } catch (err) {
+    if (!(err instanceof KeyTradeRefused)) throw err;
+    c.db.exec(`ROLLBACK TO ${sp}`);
+    decisionMoves.get(c.db)?.splice(moves);
+    return run(c);
+  }
+}
+
 /** Everything one op's apply needs. */
 interface OpContext {
   readonly db: DatabaseSync;
@@ -888,6 +1031,8 @@ interface OpContext {
    * successor's reconcile; a void (the op refused) is still recorded.
    */
   readonly history?: boolean;
+  /** The UNIQUE keys this transaction's rows trade; absent when nothing is parked (T15958). */
+  readonly trade?: KeyTrade;
 }
 
 const voidWith = (
@@ -1053,7 +1198,7 @@ function applyOne(
       opHlc: op.h,
     });
   }
-  const before = loadRowState(c.db, c.api, def, op.u, c.replica);
+  const before = rowStateIn(c, def, op.u);
   const { out, renameLocal } = yieldDocSlug(
     c.db,
     op,
@@ -1065,6 +1210,7 @@ function applyOne(
         actorOp: (c.replay ? c.replay.actor?.op : c.st.txn.actor?.op) ?? null,
       },
     ),
+    c.trade,
   );
   const live =
     out.effect === 'delete'
@@ -1085,7 +1231,12 @@ function applyOne(
   const keyMove = displayKeyMove(def, before, out);
   const sp = `apply_op_${opIdx}`;
   c.db.exec(`SAVEPOINT ${sp}`);
+  let parked: readonly string[] = [];
   try {
+    if (out.effect === 'insert' || out.effect === 'update') {
+      const values = localValues(c.db, def, out.next, out.written, refKeys);
+      parked = parkKeyHolders(c, c.trade, def, op.u, values);
+    }
     // A display key that moves leaves its referrers behind until they follow.
     if (keyMove) c.db.exec('PRAGMA defer_foreign_keys = ON');
     if (renameLocal) c.api.writeFields(op.t, renameLocal.uid, { slug: renameLocal.slug });
@@ -1120,6 +1271,7 @@ function applyOne(
     c.db.exec(`ROLLBACK TO ${sp}`);
     c.db.exec(`RELEASE ${sp}`);
     if (!isGuardRefusal(err)) throw err;
+    for (const key of parked) c.trade?.parked.delete(key);
     return voidWith(c, opIdx, {
       kind: 'guard',
       table: op.t,
@@ -1143,6 +1295,9 @@ const DOC_SLUG_TABLE = 'docs_attachments';
  * ops arrive in, and a `key-collision` conflict records it. Same-content docs
  * never get here: their natural uid over sha256 is one row.
  *
+ * A holder whose slug a later op of the same transaction moves does not
+ * collide: the two rows trade it (T15958).
+ *
  * @returns The outcome to apply, and the local row to rename first when the
  *   local row yields.
  */
@@ -1150,6 +1305,7 @@ function yieldDocSlug(
   db: DatabaseSync,
   op: LedgerOp,
   out: OpOutcome,
+  trade: KeyTrade | undefined,
 ): { readonly out: OpOutcome; readonly renameLocal: { uid: string; slug: string } | null } {
   const none = { out, renameLocal: null };
   if (op.t !== DOC_SLUG_TABLE || !out.next.live || !out.written.includes('slug')) return none;
@@ -1161,6 +1317,8 @@ function yieldDocSlug(
     )
     .get(field.value, op.u) as { uid: string | null } | undefined;
   if (!holder?.uid) return none;
+  const owed = trade?.owed.get(rowKey(DOC_SLUG_TABLE, holder.uid));
+  if (owed?.removes || owed?.columns.has('slug')) return none;
   const loser = holder.uid > op.u ? holder.uid : op.u;
   const slug = yieldedDocSlug(field.value, loser);
   const conflicts = [
@@ -1496,7 +1654,11 @@ function planPageRebase(
   return { plan: rewind ? { rewind, replay: rewind, own: null } : null, inPlace };
 }
 
-/** Wire values with references turned into local keys (unresolvable ones drop to NULL). */
+/**
+ * Wire values with references turned into local keys (unresolvable ones drop
+ * to NULL). A key derived from a stored uid (T15944) falls back to that uid: a
+ * rewind restores a row the store already held, and its uid is what names it.
+ */
 function toLocal(
   db: DatabaseSync,
   def: CaptureTableDef,
@@ -1512,6 +1674,12 @@ function toLocal(
     } else {
       out[col] = v;
     }
+  }
+  for (const [col, src] of def.refSources ?? []) {
+    const uid = values[src.uidColumn];
+    if (typeof uid !== 'string' || col in values) continue;
+    const ref = resolveRef(db, src, uid);
+    out[col] = ref.kind === 'row' ? ref.key : uid;
   }
   return out;
 }
@@ -1534,7 +1702,7 @@ function restoreKept(
 function resnapshotOp(c: OpContext, l: UnsequencedTxn, i: number, op: LedgerOp): void {
   const def = c.defs(op.t);
   if (!def) return;
-  const state = loadRowState(c.db, c.api, def, op.u, c.replica);
+  const state = rowStateIn(c, def, op.u);
   const now: Record<string, LedgerWireValue> = {};
   const cols = op.o === 'U' ? Object.keys(op.a ?? {}) : Object.keys(state.fields);
   for (const col of cols) {
@@ -1590,11 +1758,17 @@ function rewindTxns(c: OpContext, plan: RebasePlan): Rewound {
       // rows whose references it inserts later in the same transaction.
       const journalOnly = l.journalOnly;
       adoptNaturalRows(c.db, c.api, c.defs, l.ops);
+      const trade = tradeOf(l.ops, 'I');
+      const park = (def: CaptureTableDef, uid: string, vals: Record<string, LedgerWireValue>) =>
+        parkKeyHolders(c, trade, def, uid, vals);
       for (let i = l.ops.length - 1; i >= 0; i--) {
         const op = l.ops[i] as LedgerOp;
         const def = c.defs(op.t);
         const undo = readRowUndo(c.db, l.txn, i);
-        if (!def || !undo || def.appendOnly) continue;
+        if (!def || !undo || def.appendOnly) {
+          settleTrade(c, trade, op);
+          continue;
+        }
         const exists = (uid: string): boolean => c.api.readRow(op.t, uid) !== null;
         // A held op is decided again: lift its hold, keep what it kept.
         const held = heldOp(c.db, l.txn, i);
@@ -1617,6 +1791,7 @@ function rewindTxns(c: OpContext, plan: RebasePlan): Rewound {
           // Its last replay sat on a row the stream had inserted too (a natural
           // twin): rewinding restores that row, never deletes it (D2).
           const local = toLocal(c.db, def, undo.values);
+          park(def, op.u, local);
           if (Object.keys(local).length > 0) c.api.writeFields(op.t, op.u, local);
         } else if (op.o === 'I' && exists(op.u)) {
           kept.set(rowKey(op.t, op.u), {
@@ -1629,12 +1804,14 @@ function rewindTxns(c: OpContext, plan: RebasePlan): Rewound {
           const vals: Record<string, LedgerWireValue> = {};
           for (const col of cols) if (col in before) vals[col] = before[col] as LedgerWireValue;
           const local = toLocal(c.db, def, vals);
+          park(def, op.u, local);
           if (Object.keys(local).length > 0) c.api.writeFields(op.t, op.u, local);
         } else if (op.o === 'D' && !absent && !exists(op.u)) {
           const vals = toLocal(c.db, def, before);
           if (def.identity.includes(BIRTH_FP_COLUMN) && vals[BIRTH_FP_COLUMN] == null && op.bfp) {
             vals[BIRTH_FP_COLUMN] = op.bfp;
           }
+          park(def, op.u, vals);
           c.api.insertRow(op.t, op.u, vals);
         } else if (op.o === 'K' && op.nu && exists(op.nu)) {
           c.api.rekeyRow(op.t, op.nu, op.u, op.obfp ?? null);
@@ -1645,6 +1822,12 @@ function rewindTxns(c: OpContext, plan: RebasePlan): Rewound {
         after.set(opKey(l.txn, i), readRowMetaFull(c.db, op.t, op.u) ?? null);
         restoreRowMeta(c.db, op.t, op.u, undo.meta);
         restoreFieldState(c.db, op.t, op.u, undo.state);
+        settleTrade(c, trade, op);
+      }
+      // A row its undo left parked gets its value back, or the frame fails: never a spare.
+      for (const [key, cols] of trade.parked) {
+        const op = l.ops.find((o) => rowKey(o.t, o.u) === key) as LedgerOp;
+        for (const [col, p] of cols) c.api.writeFields(op.t, op.u, { [col]: p.held });
       }
     }
   });
@@ -1679,17 +1862,24 @@ function replayTxns(c: OpContext, plan: RebasePlan, rw: Rewound): string[] {
       };
       let holds: Array<{ readonly idx: number; readonly reason: string }> = [];
       c.db.exec('SAVEPOINT replay_txn');
-      l.ops.forEach((op, i) => {
-        if (isAppendOnly(c.defs, op)) return; // never rewound, so never replayed
-        resnapshotOp(c, l, i, op);
-        const had = exists(op);
-        refused = null;
-        const r = applyOne(rc, i, op);
-        if (op.o === 'I' || op.o === 'D') {
-          accountRebaseRows(c.db, op.t, Number(exists(op)) - Number(had));
-        }
-        restoreKept(c, op, r.result, rw.kept);
-        if (r.result === 'void') holds.push({ idx: i, reason: refused ?? 'refused on replay' });
+      withKeyTrade(rc, 'replay_txn', l.ops, (tc) => {
+        holds = [];
+        l.ops.forEach((op, i) => {
+          if (isAppendOnly(c.defs, op)) {
+            settleTrade(tc, tc.trade, op);
+            return; // never rewound, so never replayed
+          }
+          resnapshotOp(tc, l, i, op);
+          const had = exists(op);
+          refused = null;
+          const r = applyOne(tc, i, op);
+          if (op.o === 'I' || op.o === 'D') {
+            accountRebaseRows(c.db, op.t, Number(exists(op)) - Number(had));
+          }
+          restoreKept(c, op, r.result, rw.kept);
+          if (r.result === 'void') holds.push({ idx: i, reason: refused ?? 'refused on replay' });
+          settleTrade(tc, tc.trade, op);
+        });
       });
       // Gate C over the replay too (T13268): a replayed transaction that
       // breaks a post-apply check stays rewound whole, as its echo will be
@@ -1929,17 +2119,21 @@ function applyInPage(x: PageContext, st: StagedTxn): InPageResult {
   // Gate C (§3.6): the whole transaction is one savepoint, so a broken
   // multi-row invariant rolls all of it back (the page's rewind stays).
   db.exec('SAVEPOINT apply_txn');
-  const results = applyOrder(st.txn.ops, defs).map((i) => {
-    const op = st.txn.ops[i] as LedgerOp;
-    const r = applyOne(c, i, op);
-    n += r.conflicts;
-    // A rewound own insert applies again here: put back what it kept.
-    if (rewoundEcho && r.result === 'applied' && op.o === 'I') {
-      withTriggersSuspended(db, ['capture', 'side-effect'], 'forward', () => {
-        restoreKept(c, op, r.result, x.rw.kept);
-      });
-    }
-    return r.result;
+  const results = withKeyTrade(c, 'apply_txn', st.txn.ops, (tc) => {
+    n = 0;
+    return applyOrder(st.txn.ops, defs).map((i) => {
+      const op = st.txn.ops[i] as LedgerOp;
+      const r = applyOne(tc, i, op);
+      n += r.conflicts;
+      // A rewound own insert applies again here: put back what it kept.
+      if (rewoundEcho && r.result === 'applied' && op.o === 'I') {
+        withTriggersSuspended(db, ['capture', 'side-effect'], 'forward', () => {
+          restoreKept(c, op, r.result, x.rw.kept);
+        });
+      }
+      settleTrade(tc, tc.trade, op);
+      return r.result;
+    });
   });
   // Every per-transaction post-apply check, by name (the registry's runtime gates).
   const violations = [...checkTaskTreeShape(db, treeShapePage(st.txn.ops))];

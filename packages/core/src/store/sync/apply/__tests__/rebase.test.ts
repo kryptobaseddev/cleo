@@ -19,6 +19,7 @@ import { SYNC_SCHEMA_VERSION } from '@cleocode/contracts/sync-schema.js';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { readStoreSyncStream } from '../../../../cloud/nexus-cloud-status.js';
 import { runSyncRepair } from '../../../../doctor/sync-repair.js';
+import { acTextHash } from '../../../../tasks/ac-identity.js';
 import { showTask } from '../../../../tasks/show.js';
 import {
   _resetDualScopeDbCache,
@@ -1552,5 +1553,268 @@ describe('a rewind claims back the UNIQUE key it freed (T15148)', () => {
     for (const r of [a, b]) sync(r);
     expect(slugs(b)).toEqual(slugs(a));
     expect(outcome(a, take)).toBe('applied');
+  });
+});
+
+describe('rows of one transaction trading a UNIQUE key (T15958)', () => {
+  const crit = (i: number) =>
+    `INSERT INTO tasks_task_acceptance_criteria (id, task_id, ordinal, text, uid) VALUES ('c${i}', 'X', ${i}, 'criterion ${i}', 'c${i}')`;
+  /** Renumber as the criteria writer does: every row parked, then placed. */
+  const renumber = (to: Readonly<Record<string, number>>) =>
+    Object.entries(to)
+      .flatMap(([id, o], k) => [
+        [k, `UPDATE tasks_task_acceptance_criteria SET ordinal = ${-1 - k} WHERE id = '${id}'`],
+        [1000 + k, `UPDATE tasks_task_acceptance_criteria SET ordinal = ${o} WHERE id = '${id}'`],
+      ])
+      .sort((p, q) => Number(p[0]) - Number(q[0]))
+      .map((p) => p[1])
+      .join('; ');
+  const ordinals = (r: Replica) =>
+    Object.fromEntries(
+      (
+        r.db.prepare('SELECT uid, ordinal FROM tasks_task_acceptance_criteria').all() as Array<{
+          uid: string;
+          ordinal: number;
+        }>
+      ).map((x) => [x.uid, x.ordinal]),
+    );
+  const conflicts = (r: Replica) => n(r.db, 'SELECT count(*) AS n FROM _sync_conflict');
+
+  async function withCriteria(): Promise<[Replica, Replica, Replica]> {
+    const rs = await threeReplicas();
+    publish(rs[0], write(rs[0], [1, 2, 3].map(crit).join('; ')));
+    for (const r of rs) sync(r);
+    expect(ordinals(rs[1])).toEqual({ c1: 1, c2: 2, c3: 3 });
+    return rs;
+  }
+
+  for (const [name, to] of [
+    ['a shift up', { c1: 2, c2: 3, c3: 4 }],
+    ['a shift down', { c1: 0, c2: 1, c3: 2 }],
+    ['a cycle', { c1: 2, c2: 3, c3: 1 }],
+    ['a swap of two', { c1: 2, c2: 1, c3: 3 }],
+  ] as const) {
+    it(`${name} applies on a peer, and rewinds and replays on its origin`, async () => {
+      const [a, b, c] = await withCriteria();
+      const move = write(a, renumber(to));
+      publish(b, write(b, "UPDATE tasks_task_acceptance_criteria SET text = 'from B' WHERE uid = 'c2'"));
+      expect(sync(a), 'the renumbering was rewound and replayed').toMatchObject({ rebased: 1 });
+      expect(ordinals(a)).toEqual(to);
+      publish(a, move);
+      for (const r of [a, b, c]) sync(r);
+      for (const r of [a, b, c]) {
+        expect(ordinals(r), r.id).toEqual(to);
+        expect(conflicts(r), r.id).toBe(0);
+      }
+      expect(outcome(a, move)).toBe('applied');
+    });
+  }
+
+  it('a delete that frees the ordinal its sibling takes applies and rewinds', async () => {
+    const [a, b, c] = await withCriteria();
+    const move = write(
+      a,
+      "DELETE FROM tasks_task_acceptance_criteria WHERE id = 'c1'; UPDATE tasks_task_acceptance_criteria SET ordinal = 1 WHERE id = 'c2'",
+    );
+    publish(b, write(b, "UPDATE tasks_task_acceptance_criteria SET text = 'from B' WHERE uid = 'c2'"));
+    expect(sync(a)).toMatchObject({ rebased: 1 });
+    publish(a, move);
+    for (const r of [a, b, c]) sync(r);
+    for (const r of [a, b, c]) expect(ordinals(r), r.id).toEqual({ c2: 1, c3: 3 });
+  });
+
+  it('a delete in the middle with the rest renumbered applies and rewinds', async () => {
+    const [a, b, c] = await withCriteria();
+    const move = write(
+      a,
+      "DELETE FROM tasks_task_acceptance_criteria WHERE id = 'c1'; UPDATE tasks_task_acceptance_criteria SET ordinal = 1 WHERE id = 'c2'; UPDATE tasks_task_acceptance_criteria SET ordinal = 2 WHERE id = 'c3'",
+    );
+    publish(
+      b,
+      write(b, "UPDATE tasks_task_acceptance_criteria SET text = 'from B' WHERE uid = 'c3'"),
+    );
+    expect(sync(a)).toMatchObject({ rebased: 1 });
+    publish(a, move);
+    for (const r of [a, b, c]) sync(r);
+    for (const r of [a, b, c]) {
+      expect(ordinals(r), r.id).toEqual({ c2: 1, c3: 2 });
+      expect(conflicts(r), r.id).toBe(0);
+    }
+  });
+
+  it('two devices renumbering the same list at once end with the same order', async () => {
+    const [a, b, c] = await withCriteria();
+    const ours = write(a, renumber({ c1: 2, c2: 3, c3: 4 }));
+    const theirs = write(b, renumber({ c1: 3, c2: 1, c3: 2 }));
+    publish(a, ours);
+    publish(b, theirs);
+    for (const r of [a, b, c]) sync(r);
+    for (const r of [a, b, c]) {
+      expect(ordinals(r), r.id).toEqual(ordinals(c));
+      expect(Object.keys(ordinals(r)).sort(), 'no row is lost').toEqual(['c1', 'c2', 'c3']);
+      expect(
+        Object.values(ordinals(r)).every((o) => o > 0),
+        r.id,
+      ).toBe(true);
+    }
+  });
+
+  const sha = (ch: string) => ch.repeat(64);
+  const doc = (id: string, s: string, slug: string) =>
+    `INSERT INTO docs_attachments (id, sha256, attachment_json, created_at, ref_count, slug, type, uid)
+       VALUES ('${id}', '${s}', '{}', '2026-12-18T00:00:00.000Z', 0, '${slug}', 'note', '${id}')`;
+  it.each([
+    {
+      table: 'tasks_tasks',
+      key: 'idempotency_key',
+      make: `${addTask('K1', 'k1')}; ${addTask('K2', 'k2')}; UPDATE tasks_tasks SET idempotency_key = 'one' WHERE id = 'K1'; UPDATE tasks_tasks SET idempotency_key = 'two' WHERE id = 'K2'`,
+    },
+    {
+      table: 'tasks_releases',
+      key: 'version',
+      make: "INSERT INTO tasks_releases (id, version) VALUES ('k1', 'one'); INSERT INTO tasks_releases (id, version) VALUES ('k2', 'two')",
+    },
+    {
+      table: 'docs_attachments',
+      key: 'slug',
+      make: `${doc('k1', sha('a'), 'one')}; ${doc('k2', sha('b'), 'two')}`,
+    },
+  ])('$table: two rows trading their $key applies on a peer and rewinds', async ({
+    table,
+    key,
+    make,
+  }) => {
+    const rs = await threeReplicas();
+    const [a, b, c] = rs;
+    if (table === 'docs_attachments') {
+      for (const r of rs) {
+        r.db.exec(
+          'CREATE UNIQUE INDEX IF NOT EXISTS uniq_docs_attachments_slug ON docs_attachments (slug) WHERE slug IS NOT NULL',
+        );
+      }
+    }
+    publish(a, write(a, make));
+    for (const r of rs) sync(r);
+    const keys = (r: Replica) =>
+      (
+        r.db.prepare(`SELECT uid, ${key} AS k FROM ${table} WHERE ${key} IS NOT NULL`).all() as Array<{
+          uid: string;
+          k: string;
+        }>
+      )
+        .map((x) => [x.k, x.uid])
+        .sort();
+    const [[, one], [, two]] = keys(b) as [[string, string], [string, string]];
+    const move = write(
+      a,
+      `UPDATE ${table} SET ${key} = 'spare' WHERE uid = '${one}'; UPDATE ${table} SET ${key} = 'one' WHERE uid = '${two}'; UPDATE ${table} SET ${key} = 'two' WHERE uid = '${one}'`,
+    );
+    publish(a, move);
+    for (const r of rs) sync(r);
+    for (const r of rs) {
+      expect(keys(r), r.id).toEqual([
+        ['one', two],
+        ['two', one],
+      ]);
+      expect(conflicts(r), r.id).toBe(0);
+    }
+    // The echo of `first` meets the later trade on the same rows, so both rewind.
+    const first = write(a, `UPDATE ${table} SET ${key} = 'three' WHERE uid = '${one}'`);
+    const back = write(
+      a,
+      `UPDATE ${table} SET ${key} = 'spare' WHERE uid = '${one}'; UPDATE ${table} SET ${key} = 'three' WHERE uid = '${two}'; UPDATE ${table} SET ${key} = 'one' WHERE uid = '${one}'`,
+    );
+    publish(a, first);
+    expect(sync(a)).toMatchObject({ rebased: 1 });
+    publish(a, back);
+    for (const r of [a, b, c]) sync(r);
+    for (const r of rs) {
+      expect(keys(r), r.id).toEqual([
+        ['one', one],
+        ['three', two],
+      ]);
+    }
+  });
+
+  it('a row that keeps its ordinal after all leaves no spare value, and every replica agrees', async () => {
+    const [a, b, c] = await withCriteria();
+    const swap = write(a, renumber({ c1: 2, c2: 1 }));
+    // Newer, so c2's move in the swap loses to it.
+    const newer = write(b, "UPDATE tasks_task_acceptance_criteria SET ordinal = 9 WHERE id = 'c2'");
+    publish(b, newer);
+    publish(a, swap);
+    for (const r of [a, b, c]) sync(r);
+    for (const r of [a, b, c]) {
+      expect(Object.values(ordinals(r)).every((o) => o >= 0), r.id).toBe(true);
+      expect(ordinals(r), r.id).toEqual(ordinals(c));
+    }
+  });
+});
+
+describe('an evidence binding names its criterion by uid (T15944)', () => {
+  const bindings = (r: Replica) =>
+    r.db
+      .prepare('SELECT uid, ac_id, ac_uid, binding_type FROM tasks_evidence_ac_bindings ORDER BY uid')
+      .all();
+  const bind = (uid: string, acId: string, acUid: string) =>
+    `INSERT INTO tasks_evidence_ac_bindings (id, evidence_atom_id, ac_id, binding_type, uid, ac_uid) VALUES ('${uid}', 'atom-${uid}', '${acId}', 'satisfies', '${uid}', '${acUid}')`;
+  const criterion = (id: string) =>
+    `INSERT INTO tasks_task_acceptance_criteria (id, task_id, ordinal, text, uid) VALUES ('${id}', 'X', 1, 'criterion', 'crit')`;
+
+  it('lands on a peer under the local id of the criterion, and survives its own rewind', async () => {
+    const [a, b, c] = await threeReplicas();
+    publish(a, write(a, criterion('ac-local')));
+    for (const r of [a, b, c]) sync(r);
+    const made = write(a, bind('bind', 'ac-local', 'crit'));
+    const sealed = a.db.prepare('SELECT body FROM _sync_op WHERE txn = ?').get(made) as {
+      body: string;
+    };
+    expect(JSON.parse(sealed.body).a, 'the local id never travels').not.toHaveProperty('ac_id');
+    // The foreign write meets a row of the binding's transaction footprint.
+    const again = write(a, "UPDATE tasks_task_acceptance_criteria SET text = 'mine' WHERE uid = 'crit'; UPDATE tasks_evidence_ac_bindings SET binding_type = 'direct' WHERE uid = 'bind'");
+    publish(b, write(b, "UPDATE tasks_task_acceptance_criteria SET ordinal = 5 WHERE uid = 'crit'"));
+    expect(sync(a)).toMatchObject({ rebased: 1 });
+    publish(a, made, again);
+    for (const r of [a, b, c]) sync(r);
+    for (const r of [a, b, c]) {
+      expect(bindings(r), r.id).toEqual([
+        { uid: 'bind', ac_id: 'ac-local', ac_uid: 'crit', binding_type: 'direct' },
+      ]);
+      expect(n(r.db, 'SELECT count(*) AS n FROM _sync_conflict'), r.id).toBe(0);
+    }
+  });
+
+  it('a binding recorded for an older text arrives and keeps the hash that shows it is stale', async () => {
+    const [a, b] = await threeReplicas();
+    publish(a, write(a, criterion('ac-local')));
+    for (const r of [a, b]) sync(r);
+    const old = acTextHash('criterion');
+    const made = write(
+      a,
+      `${bind('bind', 'ac-local', 'crit')}; UPDATE tasks_evidence_ac_bindings SET ac_text_hash = '${old}' WHERE uid = 'bind'`,
+    );
+    publish(
+      b,
+      write(b, "UPDATE tasks_task_acceptance_criteria SET text = 'new text' WHERE uid = 'crit'"),
+    );
+    publish(a, made);
+    for (const r of [a, b]) sync(r);
+    for (const r of [a, b]) {
+      const got = r.db
+        .prepare(
+          'SELECT b.ac_text_hash AS hash, c.text FROM tasks_evidence_ac_bindings b JOIN tasks_task_acceptance_criteria c ON c.id = b.ac_id',
+        )
+        .get() as { hash: string; text: string };
+      expect(got, r.id).toEqual({ hash: old, text: 'new text' });
+      expect(acTextHash(got.text), 'readers mark it stale by this difference').not.toBe(got.hash);
+    }
+  });
+
+  it('a binding whose criterion is not here stays an open conflict', async () => {
+    const [a, b] = await threeReplicas();
+    publish(a, write(a, bind('lost', 'gone-local', 'gone')));
+    for (const r of [a, b]) sync(r);
+    expect(bindings(b)).toEqual([]);
+    expect(n(b.db, "SELECT count(*) AS n FROM _sync_conflict WHERE tbl = 'tasks_evidence_ac_bindings'")).toBe(1);
   });
 });
