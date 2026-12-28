@@ -28,6 +28,7 @@ import {
   rmSync,
   writeFileSync,
 } from 'node:fs';
+import { hostname } from 'node:os';
 import { basename, dirname, join, resolve, sep } from 'node:path';
 import { ExitCode } from '@cleocode/contracts/exit-codes.js';
 import type {
@@ -198,9 +199,19 @@ function attempt(step: () => void): boolean {
 /** What an export writes before the rename: the file, SQLite's files beside it, and the index. */
 const PARTS = ['', '-wal', '-shm', '-journal', '.index'];
 
-/** Remove what killed exports to `target` left. Theirs is known by the process id in the name. */
+/**
+ * How the partial files of this host begin. A process id says nothing on another
+ * host that shares the folder. The loader refuses some signs that a name may hold.
+ */
+const partialPrefix = (target: string): string =>
+  `${target}.${hostname().replace(/[^\w.-]/g, '_')}.`;
+
+/**
+ * Remove what killed exports of this host to `target` left, known by the process
+ * id in the name. Those of other hosts, or from before this one was renamed, stay.
+ */
 function removeAbandoned(target: string): void {
-  const prefix = `${basename(target)}.`;
+  const prefix = basename(partialPrefix(target));
   for (const name of readdirSync(dirname(target))) {
     const [, pid, part] = /^(\d+)-[0-9a-f]{8}\.partial(.*)$/.exec(name.slice(prefix.length)) ?? [];
     if (!name.startsWith(prefix) || part === undefined || !PARTS.includes(part)) continue;
@@ -253,7 +264,8 @@ export async function exportMemoryToAkb({
   // Refuses to replace what is not an AKB store.
   if (lstatSync(target, { throwIfNoEntry: false })) await (await engine.openStore(target)).close();
 
-  const partial = `${target}.${process.pid}-${randomBytes(4).toString('hex')}.partial`;
+  const unique = `${process.pid}-${randomBytes(4).toString('hex')}`;
+  const partial = `${partialPrefix(target)}${unique}.partial`;
   try {
     const store = await engine.openForExport(partial, { schema: MEMORY_AKB_SCHEMA });
     let report: MemoryExportReport;

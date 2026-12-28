@@ -20,7 +20,7 @@ import {
   symlinkSync,
   writeFileSync,
 } from 'node:fs';
-import { tmpdir } from 'node:os';
+import { hostname, tmpdir } from 'node:os';
 import { basename, dirname, join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { fileURLToPath, pathToFileURL } from 'node:url';
@@ -480,10 +480,14 @@ describe('the earlier file', () => {
   it('has what dead exports left removed, and nothing else', async () => {
     const file = join(pilot, 'project.akb');
     const dead = spawnSync(process.execPath, ['-e', '0']).pid;
-    const left = `project.akb.${dead}-0123abcd.partial`;
+    const host = hostname().replace(/[^\w.-]/g, '_');
+    const left = `project.akb.${host}.${dead}-0123abcd.partial`;
     const others = [
-      `project.akb.${process.pid}-0123abcd.partial`,
-      `other.akb.${dead}-0123abcd.partial`,
+      `project.akb.${host}.${process.pid}-0123abcd.partial`,
+      // The process may still run on the other host.
+      `project.akb.not-${host}.${dead}-0123abcd.partial`,
+      `project.akb.${dead}-0123abcd.partial`,
+      `other.akb.${host}.${dead}-0123abcd.partial`,
       `${left}.txt`,
       'project.akb.partial',
     ];
