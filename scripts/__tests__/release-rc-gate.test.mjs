@@ -233,8 +233,12 @@ describe('the Publish step runs the release candidate gate (T13181)', () => {
     expect(log.find((l) => l.startsWith('soak '))).toContain(`--out ${receipt.with.path}`);
     expect(receipt.with.name).toBe(`canary-soak-\${{ needs.build-verify.outputs.version }}`);
     expect(receipt.if).toBe("needs.build-verify.outputs.dist_tag == 'canary'");
-    expect(publishStep.env.PROVEN_CANARY).toBe(`\${{ steps.canary_proof.outputs.version }}`);
-    expect(step('Look for a proven canary of this commit').id).toBe('canary_proof');
+    const build = releaseYaml.jobs['build-verify'];
+    expect(publishStep.env.PROVEN_CANARY).toBe(`\${{ needs.build-verify.outputs.proven_canary }}`);
+    expect(build.outputs.proven_canary).toBe(`\${{ steps.canary_proof.outputs.version }}`);
+    expect(build.steps.find((s) => s.id === 'canary_proof').if).toBe(
+      "steps.version.outputs.rc_version != ''",
+    );
   });
 
   it('a re-run after the release published skips the candidate (and every publish)', () => {
@@ -681,6 +685,94 @@ describe('workflow guards (owner decision: OIDC only)', () => {
     );
     expect(sync.run).toContain('scripts/release-sync-versions.sh');
     expect(publishStep.run).toContain('scripts/release-sync-versions.sh "$RC_VERSION"');
+  });
+});
+
+describe('a stable release reuses the build of its proven canary (T16253)', () => {
+  const steps = releaseYaml.jobs['build-verify'].steps;
+  const step = steps.find((s) => s.id === 'canary_build');
+  const CANARY = '2026.10.5-canary.2';
+
+  /** Run the step in a repository of one commit; `change` spoils the canary's build. */
+  const reuse = (change = () => {}) => {
+    const repo = path.join(dir, 'repo');
+    const built = path.join(dir, 'built');
+    const put = (root, file, text) => {
+      mkdirSync(path.dirname(path.join(root, file)), { recursive: true });
+      writeFileSync(path.join(root, file), text);
+    };
+    const env = {
+      PATH: `${path.join(dir, 'fake')}:${process.env.PATH}`,
+      HOME: dir,
+      GIT_CONFIG_NOSYSTEM: '1',
+      GIT_CONFIG_GLOBAL: path.join(dir, 'gitconfig'),
+    };
+    const git = (...args) => execFileSync('git', args, { cwd: repo, env, encoding: 'utf8' });
+    put(repo, 'packages/core/package.json', '{"version":"main"}');
+    put(repo, 'CHANGELOG.md', 'main');
+    put(repo, '.gitignore', 'dist\nstudio-dist\n');
+    git('init', '-q');
+    git('add', '.');
+    git('-c', 'user.name=t', '-c', 'user.email=t@t', 'commit', '-qm', 'one');
+    const gitHead = git('rev-parse', 'HEAD').trim();
+    const stamp = (s) => put(built, 'packages/core/dist/build-provenance.json', JSON.stringify(s));
+    stamp({ release: true, gitHead });
+    put(built, 'packages/core/dist/index.js', 'built');
+    put(built, 'packages/cleo/studio-dist/client/app.js', 'built');
+    put(built, 'packages/core/package.json', `{"version":"${CANARY}"}`);
+    put(built, 'CHANGELOG.md', CANARY);
+    change({ built, stamp, put, gitHead });
+    // Stand-ins: gh hands over the canary's artifact; macOS has no `timeout`.
+    put(
+      dir,
+      'fake/gh',
+      `#!/bin/bash\n[[ "$*" == *"run download 9 --name release-build-output"* ]] || exit 1\nmkdir -p "\${!#}"\ntar -czf "\${!#}/build-output.tgz" -C '${built}' .\n`,
+    );
+    put(dir, 'fake/timeout', '#!/bin/bash\nshift\nexec "$@"\n');
+    for (const bin of ['gh', 'timeout']) chmodSync(path.join(dir, 'fake', bin), 0o755);
+    const out = path.join(dir, 'reuse-out');
+    writeFileSync(out, '');
+    execFileSync('bash', ['-eo', 'pipefail', '-c', step.run], {
+      cwd: repo,
+      env: { ...env, CANARY, RUN_ID: '9', RUNNER_TEMP: dir, GITHUB_OUTPUT: out },
+      stdio: ['ignore', 'pipe', 'pipe'],
+    });
+    return {
+      reused: readFileSync(out, 'utf8').includes('reused=true'),
+      dist: existsSync(path.join(repo, 'packages/core/dist/index.js')),
+      changed: git('status', '--porcelain').trim(),
+    };
+  };
+
+  it("takes the build and none of the canary's versions or CHANGELOG", () => {
+    expect(reuse()).toEqual({ reused: true, dist: true, changed: '' });
+  });
+
+  it.each([
+    ['of another commit', ({ stamp }) => stamp({ release: true, gitHead: 'b'.repeat(40) })],
+    ['that is not a release build', ({ stamp, gitHead }) => stamp({ release: false, gitHead })],
+    [
+      'that carries the canary version',
+      ({ built, put }) => put(built, 'packages/core/dist/v.js', `"${CANARY}"`),
+    ],
+    [
+      'without the Studio',
+      ({ built }) => rmSync(path.join(built, 'packages/cleo/studio-dist'), { recursive: true }),
+    ],
+  ])('builds again after a build %s, from a clean tree', (_name, change) => {
+    expect(reuse(change)).toEqual({ reused: false, dist: false, changed: '' });
+  });
+
+  it('skips only the build steps, before the versions are written', () => {
+    const skipped = steps.filter((s) => s.if === "steps.canary_build.outputs.reused != 'true'");
+    expect(skipped.map((s) => s.name)).toEqual([
+      'Clean dist + tsbuildinfo (prevent stale cache)',
+      'Build',
+      'Build Studio bundle and stage into packages/cleo',
+    ]);
+    expect(steps.indexOf(step)).toBeLessThan(
+      steps.findIndex((s) => s.name === 'Sync package versions from tag'),
+    );
   });
 });
 
