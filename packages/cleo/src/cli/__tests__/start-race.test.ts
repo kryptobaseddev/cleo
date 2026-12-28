@@ -7,8 +7,8 @@ import { recordWorker } from '@cleocode/core/orchestrate/worker-records';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import {
   addTask,
-  cleo,
   CLI,
+  cleo,
   crash,
   helperStart,
   query,

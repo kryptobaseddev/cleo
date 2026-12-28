@@ -1,8 +1,8 @@
 import { describe, expect, it } from 'vitest';
 import {
   addTask,
-  claim,
   CLI,
+  claim,
   cli,
   holder,
   LEAD,
