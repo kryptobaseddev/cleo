@@ -548,8 +548,9 @@ describe('T16096 root records of a capped briefing', () => {
             latestNote: {
               ref: 'T0',
               handoffState: 'drifted',
-              text: 'Drifted, verify before acting.',
-              driftCause: 'd'.repeat(160),
+              text: 'Drifted, verify before acting: PR #9101, 2 blockers. Saved action: Publish.',
+              lead: { cli: 'cleo session board --lead' },
+              driftCause: 'd'.repeat(600),
               fetch: { cli: 'cleo show T0 --recent-notes 1' },
             },
           },
@@ -574,13 +575,13 @@ describe('T16096 root records of a capped briefing', () => {
     Array.from({ length: total }, (_, i) => ({ status: 'resolved', task: identity(i) }));
 
   it('keeps 8 of 8 with the unmet verdict when only the evidence detail is too much', () => {
-    const data = cut(8, 3900);
+    const data = cut(8, 3400);
     expect(data).toMatchObject({
       resume: {
         projectAnchors: {
           roots: records(8),
           rootNotes: { items: { length: 7 } },
-          continuation: { latestNote: { text: 'Drifted, verify before acting.' } },
+          continuation: { latestNote: { text: expect.stringContaining('Saved action') } },
         },
       },
     });
@@ -592,8 +593,11 @@ describe('T16096 root records of a capped briefing', () => {
     expect(data).not.toHaveProperty('resume.projectAnchors.rootsWithheld');
   });
 
-  it('gives up note history before any of 8 records', () => {
-    const data = cut(8, 5400);
+  it.each([
+    ['the note reads', 4800, 'd'.repeat(600), ' Saved action: Publish.'],
+    ['then the checkpoint detail', 5600, undefined, ''],
+  ])('gives up %s before any of 8 records', (_what, holdBytes, driftCause, action) => {
+    const data = cut(8, holdBytes);
     expect(data).toMatchObject({
       resume: {
         projectAnchors: {
@@ -603,7 +607,19 @@ describe('T16096 root records of a capped briefing', () => {
       },
     });
     expect(data).not.toHaveProperty('resume.projectAnchors.rootNotes');
-    expect(data).not.toHaveProperty('resume.projectAnchors.continuation.latestNote.text');
+    expect(data).toHaveProperty(
+      'resume.projectAnchors.continuation.latestNote.text',
+      `Drifted, verify before acting: PR #9101, 2 blockers.${action}`,
+    );
+    const { latestNote } = (
+      data as {
+        resume: { projectAnchors: { continuation: { latestNote: { driftCause?: string } } } };
+      }
+    ).resume.projectAnchors.continuation;
+    expect(latestNote.driftCause).toBe(driftCause);
+    // The review detail is gone, the fact that a criterion is unmet is not.
+    expect(data).not.toHaveProperty('resume.projectAnchors.roots.1.task.linkedPrs');
+    expect(data).toHaveProperty('resume.projectAnchors.roots.1.task.unmet', ['#9101 AC3']);
     expect(data).not.toHaveProperty('resume.projectAnchors.rootsWithheld');
   });
 

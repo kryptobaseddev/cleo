@@ -950,7 +950,8 @@ function reserveResume(
           continue;
         const verdicts = pr['verdicts'];
         pr['verdicts'] = [true, false].flatMap((stale) => {
-          const verdict = verdicts.find((v) => isRecord(v) && v['stale'] === stale);
+          const rows = verdicts.filter((v) => isRecord(v) && v['stale'] === stale);
+          const verdict = rows.find((v) => v['verdict'] === 'unmet') ?? rows[0];
           return isRecord(verdict) ? [verdict] : [];
         });
       }
@@ -963,8 +964,9 @@ function reserveResume(
 
 /**
  * Shrink an over-budget briefing around its root records (T16096): evidence detail goes
- * first, then note history. Only then does a root lose its id, title, status and claim,
- * from the last one, counted beside the command that prints them all.
+ * first, then the note reads, then the checkpoint's detail. Only then does a root lose its
+ * id, title, status and claim, from the last one, counted beside the command that prints
+ * them all.
  */
 function fitRootRecords(anchors: Record<string, unknown>, read: string, over: () => boolean) {
   if (!Array.isArray(anchors['roots'])) return;
@@ -994,17 +996,37 @@ function fitRootRecords(anchors: Record<string, unknown>, read: string, over: ()
         ),
       }),
   }));
-  reduce(({ id, title, status, stateClass, claim }) => ({ id, title, status, stateClass, claim }));
-  if (!over()) return;
+  reduce(({ id, title, status, stateClass, claim, linkedPrs }) => {
+    const unmet = (Array.isArray(linkedPrs) ? linkedPrs : []).flatMap((pr) =>
+      isRecord(pr) && Array.isArray(pr['verdicts'])
+        ? pr['verdicts'].flatMap((v) =>
+            isRecord(v) && v['verdict'] === 'unmet' ? [`#${pr['prNumber']} ${v['ac']}`] : [],
+          )
+        : [],
+    );
+    return { id, title, status, stateClass, claim, ...(unmet.length > 0 && { unmet }) };
+  });
   // The resume section command in _withheldFetch lists every note read dropped here.
-  Reflect.deleteProperty(anchors, 'rootNotes');
+  if (over()) Reflect.deleteProperty(anchors, 'rootNotes');
   const continuation = anchors['continuation'];
-  if (isRecord(continuation) && isRecord(continuation['latestNote'])) {
-    const { source, at, ref, handoffState, actionPrStatus, lead, fetch } =
+  if (over() && isRecord(continuation) && isRecord(continuation['latestNote'])) {
+    const { source, at, ref, text, handoffState, actionPrStatus, lead, fetch } =
       continuation['latestNote'];
+    // A checkpoint preview opens with what was not verified and its blocker count.
+    const state =
+      lead && typeof text === 'string' ? /^.*?\d+ blockers?\./s.exec(text)?.[0] : undefined;
     anchors['continuation'] = {
       ...continuation,
-      latestNote: { source, at, ref, handoffState, actionPrStatus, lead, fetch },
+      latestNote: {
+        source,
+        at,
+        ref,
+        ...(state && { text: state }),
+        handoffState,
+        actionPrStatus,
+        lead,
+        fetch,
+      },
     };
   }
   let count = 0;

@@ -18,7 +18,7 @@ import { holdsWarning, unshownHolds } from './task-holds.js';
 /** Ceiling for the lead view, in UTF-8 bytes of JSON. */
 export const RESUME_LEAD_BYTES = 4096;
 
-/** Ceiling when the action, holds and blockers leave no room under {@link RESUME_LEAD_BYTES}. */
+/** Ceiling when the action, holds and blockers leave no room under {@link RESUME_LEAD_BYTES}, for a root note included. */
 export const RESUME_LEAD_MAX_BYTES = 8192;
 
 /** A source note before it is cut: its text and the command that prints it whole. */
@@ -541,7 +541,19 @@ function fitSource(source: LeadViewSource): ResumeLeadView {
     : [RESUME_LEAD_BYTES, RESUME_LEAD_MAX_BYTES]) {
     if (limit === RESUME_LEAD_MAX_BYTES) source = { ...source, ...source.brief };
     for (const step of [...STEPS, BARE])
-      if (fits({ ...whole, step, heads }, limit)) return withJobs({ ...whole, step, heads }, limit);
+      if (fits({ ...whole, step, heads }, limit)) {
+        // A bare "…" says nothing. Print text past the first ceiling, with 1 KB left for what is added later.
+        const text =
+          limit === RESUME_LEAD_BYTES &&
+          source.directives.some((note) => noteOf(note, step[0]).text === '…') &&
+          STEPS.find(
+            (roomy) =>
+              roomy[0] && fits({ ...whole, step: roomy, heads }, RESUME_LEAD_MAX_BYTES - 1024),
+          );
+        return text
+          ? withJobs({ ...whole, step: text, heads }, RESUME_LEAD_MAX_BYTES)
+          : withJobs({ ...whole, step, heads }, limit);
+      }
     if (fits({ ...whole, step: BARE }, limit)) return withJobs({ ...whole, step: BARE }, limit);
   }
 

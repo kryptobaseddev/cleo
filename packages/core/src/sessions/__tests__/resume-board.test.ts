@@ -1679,6 +1679,17 @@ describe('project anchors beyond recent sessions', () => {
       // A crashed lead's seat refuses the board on its own.
       if (state === 'live')
         expect(before).toMatchObject({ handoff: { success: true, data: { savedNextAction } } });
+      else {
+        expect(before).toMatchObject({
+          handoff: {
+            success: false,
+            error: { message: expect.stringContaining('the AgentMBX lead seat is stale') },
+          },
+          leadTransfer: { authorized: false },
+          recheckCursor: null,
+        });
+        expect(JSON.stringify(before.roots)).toContain(savedNextAction);
+      }
       expect(before).not.toHaveProperty('changedSinceSave');
 
       const successor = await decide('Publish only from the release branch', old.id);

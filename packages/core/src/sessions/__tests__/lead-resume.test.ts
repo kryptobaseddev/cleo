@@ -589,8 +589,11 @@ describe('cleo resume leads with the typed handoff (T15646)', () => {
       const unconfirmed = async () => {
         const [board, view] = await reads();
         expect(board).toMatchObject({
+          incumbent: { state: crashed ? 'stale' : 'live' },
           handoff: { success: false, error: { message: boardWhy(why) } },
+          leadTransfer: { authorized: false },
           recheckCursor: null,
+          changedSinceSave: { items: [expect.objectContaining({ cited: true })] },
         });
         if (!crashed) expect(board).toMatchObject({ handoffState: 'drifted' });
         expect(view).toMatchObject({
@@ -656,11 +659,16 @@ describe('cleo resume leads with the typed handoff (T15646)', () => {
       const why = `${open} was answered: Ship.`;
       const [board, view] = await reads();
       expect(board).toMatchObject({
+        incumbent: { state: crashed ? 'stale' : 'live' },
         handoff: { success: false, error: { message: boardWhy(why) } },
+        leadTransfer: { authorized: false },
+        recheckCursor: null,
+        changedSinceSave: { items: [expect.objectContaining({ cited: true })] },
       });
       expect(view).toMatchObject({
         status: 'unconfirmed',
         statusReason: expect.stringContaining(why),
+        cursor: null,
       });
       // Citing a question that was answered before the save is a normal reference.
       await new Promise((resolve) => setTimeout(resolve, 1100));
@@ -1416,6 +1424,31 @@ describe('fitLeadView', () => {
     ).toEqual(Array(4).fill(stop));
     expect(view.status).toBe('partial');
     expect(bytes(view)).toBeLessThanOrEqual(8192);
+  });
+
+  it.each([
+    [10, 4096],
+    [26, 8192],
+  ])('T16096 prints the text of every root note beside %i blockers', (count, limitBytes) => {
+    const text = 'The queue holds PR #9101, then #9102. '.repeat(5);
+    const view = fitLeadView(
+      source({
+        blockers: Array.from(
+          { length: count },
+          (_, i) => `Condition ${i}. ${'Check. '.repeat(10)}`,
+        ),
+        directives: source().directives.map((note) => ({ ...note, text })),
+        inFlight: [],
+        prs: { state: 'live', heads: [{ number: 9101, headRefOid: HEAD }] },
+      }),
+    );
+    for (const note of view.directives) expect(text).toContain(note.text.slice(0, 80));
+    expect(view.directives.map((note) => note.text)).not.toContain('…');
+    expect(view.blockers).toHaveLength(count);
+    expect(view).not.toHaveProperty('omitted');
+    expect(view.budget.limitBytes).toBe(limitBytes);
+    // Room stays for the lines added after the fit.
+    expect(bytes(view)).toBeLessThanOrEqual(limitBytes === 4096 ? 4096 : 8192 - 1024);
   });
 
   it('cuts directives, tasks and heads before the action or a blocker, and says what it cut', () => {
