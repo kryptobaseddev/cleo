@@ -309,7 +309,11 @@ it('T16104 leaves a project with only metadata untouched', async () => {
   vi.stubEnv('CLEO_DIR', dir);
   vi.stubEnv('CLAUDE_PROJECT_DIR', root);
   vi.stubEnv('CLEO_SESSION_ID', undefined);
-  expect(await preToolUse()).toBe(2);
+  const { code, message } = await runDialog('PreToolUse');
+  expect(code).toBe(2);
+  expect(message).toContain('This project has no CLEO store yet');
+  expect(message).toContain('cleo init --here');
+  expect(message).not.toContain('cleo ask');
   expect(existsSync(resolve(dir, 'cleo.db'))).toBe(false);
 });
 

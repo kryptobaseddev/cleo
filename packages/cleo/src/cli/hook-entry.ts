@@ -1391,13 +1391,21 @@ async function runAskEnforce(rest: readonly string[], io: HookIo): Promise<numbe
       if (rest.includes('--park')) {
         if (observed === 'unbound') {
           const { getProjectRoot } = await import('@cleocode/core/paths.js');
+          let root: string;
           try {
-            getProjectRoot(io.env.CLAUDE_PROJECT_DIR || io.cwd);
+            root = getProjectRoot(io.env.CLAUDE_PROJECT_DIR || io.cwd);
           } catch {
             io.writeStderr(
               'CLEO warning: main session or ask tool unavailable. Opening without saving the question.\n',
             );
             return 0;
+          }
+          const { dbExists } = await import('@cleocode/core/store/sqlite.js');
+          if (!dbExists(root)) {
+            io.writeStderr(
+              'This project has no CLEO store yet. The question was not saved. For a new project, run cleo init --here at its root and retry. For an existing project, restore its store first.\n',
+            );
+            return 2;
           }
           io.writeStderr(
             "CLEO could not identify the main conversation or its question tool. The question was not saved. Use cleo ask <taskId> --request '<question JSON>' on the intended task.\n",
