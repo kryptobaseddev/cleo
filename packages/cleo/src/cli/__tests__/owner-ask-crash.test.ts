@@ -1,6 +1,7 @@
 /** A native dialog stays open until its harness dies. No Stop or tool result. */
 import { spawn } from 'node:child_process';
 import { once } from 'node:events';
+import { existsSync, mkdirSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import * as mbx from '@cleocode/core/orchestrate/agentmbx.js';
@@ -16,7 +17,7 @@ import {
   type TestDbEnv,
 } from '@cleocode/core/store/__tests__/test-db-helper';
 import { BrainDataAccessor } from '@cleocode/core/store/memory-accessor.js';
-import { bindTerminalToSession } from '@cleocode/core/store/session-store.js';
+import { bindTerminalToSession, endSession } from '@cleocode/core/store/session-store.js';
 import { closeAllDatabases } from '@cleocode/core/store/sqlite.js';
 import {
   answerOwner,
@@ -269,6 +270,49 @@ it('T16104 keeps the unassigned dialog through a cold read and accepts only its 
   expect(await postToolUse(exact)).toMatch(/pending/);
 });
 
+it.each([
+  'ended',
+  'foreign',
+  'unknown',
+])('T16104 saves the native dialog without attribution when the exported session is %s', async (kind) => {
+  const root = fixture.tempDir;
+  if (kind === 'ended') await endSession(asker, undefined, root);
+  if (kind === 'foreign') {
+    await bindTerminalToSession(asker, root, [
+      {
+        key: 'env:CLAUDE_CODE_SESSION_ID=other',
+        source: 'CLAUDE_CODE_SESSION_ID',
+        kind: 'provider',
+      },
+    ]);
+  }
+  vi.stubEnv('CLEO_SESSION_ID', kind === 'unknown' ? 'ses_20261225000002_654abc' : asker);
+  expect(await preToolUse()).toBe(0);
+  await closeAllDatabases();
+  const [saved] = await listOpenOwnerQuestions(root);
+  expect(saved).toMatchObject({ binding: 'unassigned', conversationId: native });
+  expect(await postToolUse({ [question.question]: 'Wait' })).toBe('');
+  await closeAllDatabases();
+  expect(await showOwnerQuestion(root, saved!.decisionId)).toMatchObject({
+    sessionId: null,
+    answer: { option: 'Wait' },
+    via: 'ask-tool',
+    answerConversationId: native,
+  });
+});
+
+it('T16104 leaves a project with only metadata untouched', async () => {
+  const root = resolve(fixture.tempDir, 'metadata-only');
+  const dir = resolve(root, '.cleo');
+  mkdirSync(dir, { recursive: true });
+  vi.stubEnv('CLEO_ROOT', root);
+  vi.stubEnv('CLEO_DIR', dir);
+  vi.stubEnv('CLAUDE_PROJECT_DIR', root);
+  vi.stubEnv('CLEO_SESSION_ID', undefined);
+  expect(await preToolUse()).toBe(2);
+  expect(existsSync(resolve(dir, 'cleo.db'))).toBe(false);
+});
+
 it('T16104 leaves an interrupted unassigned question open and never accepts a child', async () => {
   vi.stubEnv('CLEO_SESSION_ID', undefined);
   expect(await preToolUse()).toBe(0);
@@ -296,7 +340,7 @@ it.each([
   await seedTasks(fixture.accessor, [{ id: 'T011' }, { id: 'T012' }]);
   const before = await fixture.accessor.loadSingleTask('T011');
   const first = { ...question, header: 'T011', question: 'Which box size do we order?' };
-  const second = { ...question, question: 'For T011, which tape for T011?' };
+  const second = { ...question, question: 'For T011, which tape for T011, not T404?' };
   const both = { ...question, header: 'T012', question: 'What about T011?' };
   const missing = { ...question, question: 'Check T404 or AT011?' };
   const questions = [first, second, both, missing];

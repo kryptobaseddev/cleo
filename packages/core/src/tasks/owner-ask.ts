@@ -174,7 +174,9 @@ export interface ShowOwnerQuestionResult extends NativeQuestionSource {
   readonly source: string | null;
   /** ISO 8601 time of the answer, or null while open. */
   readonly answeredAt: string | null;
-  /** CLEO session that recorded the answer; null while open or recorded before T15597. */
+  /** Native conversation that recorded an unassigned answer. */
+  readonly answerConversationId?: string;
+  /** CLEO session that recorded the answer, if any. */
   readonly sessionId: string | null;
 }
 
@@ -260,9 +262,10 @@ async function storeOwnerQuestion(
   taskId: string | null,
   request: OwnerQuestionRequest,
   env: Env,
+  unassigned?: string,
 ): Promise<BrainDecisionRow> {
   const { resolveBoundSessionId } = await import('../store/session-store.js');
-  const session = await resolveBoundSessionId(projectRoot, env);
+  const session = unassigned ? null : await resolveBoundSessionId(projectRoot, env);
   const agent = env['CLEO_AGENT_ID'] ?? null;
   const askedAt = new Date().toISOString();
   const question = request.question.trim();
@@ -273,7 +276,9 @@ async function storeOwnerQuestion(
     decision: `Owner question on ${subject} (${askedAt}): ${question}`,
     rationale: [
       `Recommended: ${request.recommended.trim()}.`,
-      `${ASKED_BY}${session ?? 'none'}${agent ? ` (agent ${agent})` : ''}.`,
+      unassigned
+        ? `Asked by conversation ${unassigned}.`
+        : `${ASKED_BY}${session ?? 'none'}${agent ? ` (agent ${agent})` : ''}.`,
       ...(taskId === null || subject.startsWith('ask-tool') ? [UNPARKED_MARK] : []),
     ].join(' '),
     confidence: 'medium',
@@ -283,6 +288,7 @@ async function storeOwnerQuestion(
     ),
     ...(taskId !== null ? { contextTaskId: taskId } : {}),
     contextPhase: OWNER_QUESTION_PHASE,
+    unassignedConversationId: unassigned,
     confirmationState: 'proposed',
     decidedBy: 'agent',
     env,
@@ -341,8 +347,11 @@ async function askToolContext(cwd: string, env: Env, callId?: string) {
       return null;
     throw error;
   }
+  const { dbExists } = await import('../store/sqlite.js');
+  if (!dbExists(root)) return null;
   const { resolveBoundSession, isChildSession } = await import('../store/session-store.js');
-  const session = (await resolveBoundSession(root, env, { readOnly: true }))?.session;
+  // Observing a dialog must not adopt an exported session from another conversation.
+  const session = (await resolveBoundSession(root, { ...env }, { readOnly: true }))?.session;
   if (
     (session && isChildSession(session) && env.CLEO_AGENT_ROLE !== 'lead') ||
     env.CLEO_AGENT_ROLE === 'worker' ||
@@ -352,20 +361,20 @@ async function askToolContext(cwd: string, env: Env, callId?: string) {
     throw new CleoError(ExitCode.AUTONOMOUS_BOUNDARY, 'Subagents must relay owner questions');
   }
   const conversation = env.CLAUDE_CODE_SESSION_ID;
-  if (
-    !conversation ||
-    !/^[A-Za-z0-9_.:-]{1,160}$/.test(conversation) ||
-    (session && session.status !== 'active') ||
-    (env.CLEO_SESSION_ID && env.CLEO_SESSION_ID !== session?.id)
-  )
-    return null;
+  if (!conversation || !/^[A-Za-z0-9_.:-]{1,160}$/.test(conversation)) return null;
   const { getTaskAccessor } = await import('../store/data-accessor.js');
   // A cold brain bind can require its own schema lease before BEGIN IMMEDIATE.
   if (callId) await getBrainAccessor(root);
   // Claude asks serially. A new call or resumed session invalidates the old callback.
-  const sessionId = session?.id ?? null;
+  const sessionId =
+    session?.status === 'active' && (!env.CLEO_SESSION_ID || env.CLEO_SESSION_ID === session.id)
+      ? session.id
+      : null;
   const key = 'owner_ask:' + hash('sha256', JSON.stringify([sessionId, conversation]));
-  const call = hash('sha256', JSON.stringify([session?.resumeCount ?? 0, callId]));
+  const call = hash(
+    'sha256',
+    JSON.stringify([sessionId ? (session?.resumeCount ?? 0) : 0, callId]),
+  );
   return {
     root,
     key,
@@ -444,9 +453,8 @@ export async function parkAskToolQuestions(cwd: string, env: Env, callId: string
     for (const [index, request] of requests.entries()) {
       const header = dialog.questions[index]!.header ?? '';
       const names = new Set((header + ' ' + request.question).match(/\bT\d+\b/g));
-      const [name] = names;
-      const taskId =
-        names.size === 1 && name && (await accessor.loadSingleTask(name)) ? name : null;
+      const tasks = await accessor.loadTasks([...names], { summary: true });
+      const taskId = tasks.length === 1 ? tasks[0]!.id : null;
       const matches = pending.filter(
         (row) =>
           matchesQuestion(row, sessionId, request, unassigned) &&
@@ -459,7 +467,8 @@ export async function parkAskToolQuestions(cwd: string, env: Env, callId: string
         throw new CleoError(ExitCode.VALIDATION_ERROR, 'Ambiguous owner question');
       }
       const subject = unassigned ? 'ask-tool@' + unassigned : 'ask-tool';
-      const row = matches[0] ?? (await storeOwnerQuestion(root, subject, taskId, request, env));
+      const row =
+        matches[0] ?? (await storeOwnerQuestion(root, subject, taskId, request, env, unassigned));
       if (row.recorderSessionId !== sessionId) {
         // @sync-invariant none:local-only roll back if a session appeared during capture
         throw new CleoError(ExitCode.SESSION_UNBOUND, 'Question binding changed');
@@ -675,11 +684,10 @@ async function recordAnswer(
   }
 
   const { resolveBoundSessionId, getSessionOwnerAuth } = await import('../store/session-store.js');
-  const session = await resolveBoundSessionId(projectRoot, env);
+  const session = unassigned ? null : await resolveBoundSessionId(projectRoot, env);
   const agent = env['CLEO_AGENT_ID'] ?? null;
   if (unassigned) {
     if (
-      session !== null ||
       asked.recorderSessionId !== null ||
       input.via !== 'ask-tool' ||
       nativeSource(asked)?.conversationId !== unassigned ||
@@ -722,7 +730,9 @@ async function recordAnswer(
   const relay = [
     `${ANSWERED_VIA}${via}`,
     input.source ? ` (source ${input.source})` : '',
-    `, recorded by session ${session ?? 'none'}${agent ? ` (agent ${agent})` : ''}.`,
+    unassigned
+      ? `, recorded by conversation ${unassigned}.`
+      : `, recorded by session ${session ?? 'none'}${agent ? ` (agent ${agent})` : ''}.`,
   ].join('');
   const { storeDecision } = await import('../memory/decisions.js');
   const stored = await storeDecision(projectRoot, {
@@ -735,6 +745,7 @@ async function recordAnswer(
     outcome: 'success',
     ...(taskId !== null ? { contextTaskId: taskId } : {}),
     contextPhase: OWNER_ANSWER_PHASE,
+    unassignedConversationId: unassigned,
     supersedes: asked.id,
     confirmationState: 'accepted',
     decidedBy: 'owner',
@@ -935,17 +946,29 @@ function answerLabel(decision: string): string {
 function parseAnswerProvenance(
   rationale: string,
   chosen: OwnerQuestionOption,
-): { note: string | null; via: OwnerAnswerVia | null; source: string | null } | null {
+): {
+  note: string | null;
+  via: OwnerAnswerVia | null;
+  source: string | null;
+  answerConversationId?: string;
+} | null {
   const head = `${chosen.label}: ${chosen.description}. `;
   if (!rationale.startsWith(head)) return null;
   const rest = rationale.slice(head.length);
   const at = rest.indexOf(ANSWERED_VIA);
   if (at < 0 || at !== rest.lastIndexOf(ANSWERED_VIA)) return null;
-  const relay = rest
-    .slice(at + ANSWERED_VIA.length)
-    .match(
-      /^(owner-session|ask-tool|mbx-owner)(?: \(source ([^()]+)\))?, recorded by session [^\s()]+(?: \(agent [^()]*\))?\.$/,
-    );
+  const receipt = rest.slice(at + ANSWERED_VIA.length);
+  const native = /^ask-tool, recorded by conversation ([A-Za-z0-9_.:-]{1,160})\.$/.exec(receipt);
+  if (native)
+    return {
+      note: rest.slice(0, at).trim() || null,
+      via: 'ask-tool',
+      source: null,
+      answerConversationId: native[1],
+    };
+  const relay = receipt.match(
+    /^(owner-session|ask-tool|mbx-owner)(?: \(source ([^()]+)\))?, recorded by session [^\s()]+(?: \(agent [^()]*\))?\.$/,
+  );
   if (relay === null) return null;
   const via = relay[1] === 'ask-tool' || relay[1] === 'mbx-owner' ? relay[1] : null;
   const source = relay[2] ?? null;
@@ -1007,6 +1030,9 @@ export async function showOwnerQuestion(
           answeredBy: provenance === null ? null : decidedBy,
           via: provenance?.via ?? null,
           source: provenance?.source ?? null,
+          ...(provenance?.answerConversationId && {
+            answerConversationId: provenance.answerConversationId,
+          }),
         }),
     answeredAt: row !== null && chosen !== undefined ? toIsoUtc(row.createdAt) : null,
     sessionId: row !== null && chosen !== undefined ? row.recorderSessionId : null,
