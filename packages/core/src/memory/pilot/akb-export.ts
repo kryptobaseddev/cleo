@@ -18,7 +18,6 @@
 
 import { randomBytes } from 'node:crypto';
 import {
-  chmodSync,
   closeSync,
   fsyncSync,
   lstatSync,
@@ -307,7 +306,6 @@ export async function exportMemoryToAkb({
       held: plan.held.map(({ table, key, reason }) => ({ table, key, reason })),
       proof,
     };
-    chmodSync(partial, 0o600);
     flush(partial);
     if (index) flush(`${partial}.index`, JSON.stringify(index));
     renameSync(partial, target);

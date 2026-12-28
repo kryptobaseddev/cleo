@@ -24,7 +24,16 @@
  */
 
 import { hash } from 'node:crypto';
-import { existsSync, lstatSync, mkdirSync, readFileSync, realpathSync, statSync } from 'node:fs';
+import {
+  closeSync,
+  existsSync,
+  lstatSync,
+  mkdirSync,
+  openSync,
+  readFileSync,
+  realpathSync,
+  statSync,
+} from 'node:fs';
 import { createRequire, isBuiltin, registerHooks } from 'node:module';
 import { basename, dirname, join, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
@@ -260,6 +269,9 @@ async function openForExport(
   { schema }: AkbExportOptions = {},
 ): Promise<AkbStore> {
   const file = await checkStore(path, true);
+  // SQLite would make it readable to others in a folder that is open to them. It
+  // gives the -wal, -shm and -journal the mode of the file.
+  if (!existsSync(file)) closeSync(openSync(file, 'wx', 0o600));
   const store = await attach(engine, engine.sqlite(file, { readOnly: false }), { schema });
   return guardUpdates(store, engine.AkbError);
 }

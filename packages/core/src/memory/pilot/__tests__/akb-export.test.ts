@@ -8,6 +8,7 @@
 
 import { spawnSync } from 'node:child_process';
 import {
+  chmodSync,
   copyFileSync,
   existsSync,
   mkdirSync,
@@ -573,7 +574,8 @@ describe('the earlier file', () => {
     expect(readdirSync(pilot).sort()).toEqual([...DONE, ...others].sort());
   }, 120_000);
 
-  describe.skipIf(process.platform === 'win32')('after a kill', () => {
+  const NOT_ON_WINDOWS = 'not on Windows, which has no SIGKILL and no file modes';
+  describe.skipIf(process.platform === 'win32')(`after a kill (${NOT_ON_WINDOWS})`, () => {
     const HERE = dirname(fileURLToPath(import.meta.url));
     /**
      * An export that kills its own process just before the nth call of one function. Of the
@@ -585,6 +587,8 @@ describe('the earlier file', () => {
       import { DatabaseSync } from 'node:sqlite';
       import { exportMemoryToAkb } from '../akb-export.ts';
       const [, , storePath, file, call, nth] = process.argv;
+      // The usual one, under which new files can be read by everyone.
+      process.umask(0o022);
       let left = Number(nth);
       let writing = false;
       const deadly = (name, real) => function (...args) {
@@ -660,16 +664,16 @@ describe('the earlier file', () => {
     }, 60_000);
 
     it.each([
-      ['before its first commit', 'exec', 1, 'none'],
+      ['before its first commit', 'exec', 1, 'none', ['']],
       // The first commit makes the tables, the second holds the first rows.
-      ['between two commits of rows', 'exec', 3, 'some'],
-      ['when the file is proven', 'fsyncSync', 1, 'all'],
-      ['when the index is written', 'fsyncSync', 2, 'all'],
-      ['before the rename', 'renameSync', 1, 'all'],
-      ['between the file and its index', 'renameSync', 2, 'in place'],
+      ['between two commits of rows', 'exec', 3, 'some', ['', '-wal', '-shm']],
+      ['when the file is proven', 'fsyncSync', 1, 'all', ['']],
+      ['when the index is written', 'fsyncSync', 2, 'all', ['', '.index']],
+      ['before the rename', 'renameSync', 1, 'all', ['', '.index']],
+      ['between the file and its index', 'renameSync', 2, 'in place', ['.index']],
     ] as const)(
-      '%s, a whole file is in place and the next export works',
-      async (_when, call, nth, stage) => {
+      '%s, a whole file is in place, only the owner can read what is left, and the next export works',
+      async (_when, call, nth, stage, parts) => {
         const file = join(pilot, 'project.akb');
         const secret = 'quokkasecret';
         const store = copyOf(
@@ -680,6 +684,8 @@ describe('the earlier file', () => {
         const source = sourceOf(store);
         await exportTo(file, 'project', store);
         const before = readFileSync(file);
+        // A folder that was there before the pilot, open to every user of the machine.
+        chmodSync(pilot, 0o755);
 
         const killed = spawnSync(process.execPath, [child, store, file, call, String(nth)], {
           encoding: 'utf8',
@@ -687,7 +693,12 @@ describe('the earlier file', () => {
           timeout: 60_000,
         });
         expect(killed.signal, killed.stderr).toBe('SIGKILL');
-        expect(readdirSync(pilot).some((name) => name.includes('.partial'))).toBe(true);
+        const names = readdirSync(pilot);
+        const left = names.flatMap((name) => name.split('.partial').slice(1));
+        expect(left).toEqual(expect.arrayContaining([...parts]));
+        for (const name of names) {
+          expect([name, statSync(join(pilot, name)).mode & 0o777]).toEqual([name, 0o600]);
+        }
         const [rows, all] = [committed(), source.plan.entries.length];
         if (stage === 'some') {
           expect(rows).toBeGreaterThan(0);
