@@ -988,12 +988,19 @@ export function leadDecisionRows(
       active AS NOT MATERIALIZED (
         SELECT id, supersedes FROM main.brain_decisions d
         WHERE d.decision_category != 'agent_dispatch' ${current}),
-      -- Older stores can record a replacement without retiring its target (T15660).
-      conflicts(old, newer) AS (
-        SELECT a.id, b.id FROM active a JOIN active b ON b.supersedes = a.id
-        WHERE a.id != b.id AND (a.id IN selected OR b.id IN selected)),
+      -- A one-sided replacement can itself be retired. Follow its successors
+      -- to the live endpoint before deciding whether two instructions conflict.
+      replacements(old, first, id) AS (
+        SELECT a.id, b.id, b.id FROM active a JOIN main.brain_decisions b ON b.supersedes = a.id
+        WHERE a.id != b.id AND b.decision_category != 'agent_dispatch'
+        UNION SELECT r.old, r.first, d.superseded_by
+        FROM replacements r JOIN main.brain_decisions d ON d.id = r.id
+        WHERE d.superseded_by IS NOT NULL AND d.decision_category != 'agent_dispatch'),
+      conflicts(old, first, newer) AS (
+        SELECT r.old, r.first, r.id FROM replacements r JOIN active a ON a.id = r.id
+        WHERE r.old != r.id AND (r.old IN selected OR r.id IN selected OR r.first IN selected)),
       evidence(id) AS (SELECT id FROM selected UNION SELECT old FROM conflicts
-        UNION SELECT newer FROM conflicts)
+        UNION SELECT r.id FROM replacements r JOIN conflicts c ON c.old = r.old AND c.first = r.first)
       SELECT s.id, d.context_task_id, d.context_epic_id, d.decision, d.superseded_by, d.supersedes,
         CASE WHEN d.id IS NULL THEN 'unavailable'
           WHEN s.id IN (SELECT old FROM conflicts) OR s.id IN (SELECT newer FROM conflicts)
@@ -1102,7 +1109,7 @@ export function decisionsChangedSince(
   savedAt: string | null,
   saved: string,
 ): DecisionChanges | undefined {
-  const named = new Set<string>(saved.toUpperCase().match(/\bD\d+\b/g) ?? []);
+  const named = new Set<string>(saved.toUpperCase().match(/\bD\d{3,}\b/g) ?? []);
   const columns = `d.id, d.decision, d.context_phase AS phase, d.superseded_by AS next,
     datetime(COALESCE(d.invalid_at, s.created_at)) >= datetime(?) AS since
     FROM main.brain_decisions d LEFT JOIN main.brain_decisions s ON s.id = d.superseded_by`;

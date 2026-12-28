@@ -2419,7 +2419,7 @@ function leadDecisionScope(
 ) {
   const saved = intent ? [intent.savedNextAction, ...intent.blockers].join(' ') : '';
   const roots = anchors.roots.flatMap(({ task }) => (task ? [task.id] : []));
-  const citations = [...new Set(saved.toUpperCase().match(/\bD\d+\b/g) ?? [])];
+  const citations = [...new Set(saved.toUpperCase().match(/\bD\d{3,}\b/g) ?? [])];
   return { roots, citations };
 }
 
@@ -2563,7 +2563,7 @@ async function leadInputs(
       ? {
           changed: changes?.changed ?? { count: 0, items: [] },
           outdated: {
-            message: `Conflicting accepted decisions include ${decisions.conflict}. Check both sources.`,
+            message: `Conflicting accepted decisions include ${decisions.conflict}. Check both sources. After confirmation, record the agreed text with --supersedes <old-id>.`,
             fix: decisions.read,
             details: 'decision-replaced' as const,
           },

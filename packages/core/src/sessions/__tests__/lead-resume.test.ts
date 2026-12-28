@@ -723,6 +723,31 @@ describe('cleo resume leads with the typed handoff (T15646)', () => {
       expect((await reads())[1]?.decisions?.items).toEqual([{ id: old.id, text: old.decision }]);
     });
 
+    it('T16210: keeps a one-sided conflict visible after a second replacement', async () => {
+      const old = await decide('Use green');
+      const middle = await decide('Use red');
+      const db = getNativeTasksDb(root)!;
+      db.prepare('UPDATE brain_decisions SET supersedes = ? WHERE id = ?').run(old.id, middle.id);
+      const latest = await decide('Use blue', middle.id);
+      await save(`${ACTION} Check ${old.id}.`, [...BLOCKERS, 'D01: Keep shipping on hold']);
+
+      const [, view] = await reads();
+      expect(view).toMatchObject({
+        status: 'unconfirmed',
+        decisions: { count: 0, items: [] },
+      });
+      for (const scope of ['focus', old.id, latest.id]) {
+        const page = await readLeadDecisionPage(root, `decisions.${scope}`);
+        expect(page?.items.map((row) => [row.id, row.status]).sort()).toEqual([
+          [old.id, 'conflict'],
+          [middle.id, 'superseded'],
+          [latest.id, 'conflict'],
+        ]);
+      }
+      db.prepare('UPDATE brain_decisions SET invalid_at = ? WHERE id = ?').run(AT, latest.id);
+      expect((await reads())[1]?.decisions?.items).toEqual([{ id: old.id, text: old.decision }]);
+    });
+
     it('T16207: names the decisions in force on the roots, newest first, and counts the rest', async () => {
       await save(ACTION);
       const view = async () => (await reads())[1];
