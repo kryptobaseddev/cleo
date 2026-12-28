@@ -11,16 +11,16 @@
  */
 
 import type { DatabaseSync } from 'node:sqlite';
-import type { LedgerWireValue } from '@cleocode/contracts/ledger';
+import type { LedgerValue } from '@cleocode/contracts/ledger';
 import { buildAcRowId } from '../../tasks/ac-identity.js';
 import { CRITERIA } from '../row-identity-registry.js';
 
 /** What a criterion's id is derived from; `task` is the task's display id. */
 export interface CriterionContent {
-  readonly task: LedgerWireValue | undefined;
-  readonly kind: LedgerWireValue | undefined;
-  readonly text: LedgerWireValue | undefined;
-  readonly source: LedgerWireValue | undefined;
+  readonly task: LedgerValue | undefined;
+  readonly kind: LedgerValue | undefined;
+  readonly text: LedgerValue | undefined;
+  readonly source: LedgerValue | undefined;
 }
 
 /** A stored criterion. */
