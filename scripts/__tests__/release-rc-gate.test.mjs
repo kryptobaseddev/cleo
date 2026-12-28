@@ -110,7 +110,7 @@ function runPublish({
   );
   script(
     'execute-payload.mjs',
-    `import { appendFileSync, mkdirSync, writeFileSync } from 'node:fs';\nconst a = process.argv.slice(2);\nappendFileSync(${JSON.stringify(log)}, 'payload ' + a.join(' ') + '\\n');\nappendFileSync(${JSON.stringify(log)}, 'budget ' + ['POSTDEPLOY_TIMEOUT_MS', 'POSTDEPLOY_BACKOFF', 'POSTDEPLOY_MAX_INTERVAL_MS'].map((k) => k + '=' + (process.env[k] ?? '')).join(' ') + '\\n');\nconst out = a[a.indexOf('--output-dir') + 1];\nconst v = a[a.indexOf('--version') + 1];\nif (${JSON.stringify(payloadVerdict ?? '')}) { mkdirSync(out, { recursive: true }); writeFileSync(out + '/deploy-summary-' + v + '.json', JSON.stringify({ verdict: ${JSON.stringify(payloadVerdict ?? '')} })); }\nif (a.includes('--before-package')) Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ${stableGateMs});\nprocess.exit(a.includes('--before-package') ? ${stablePayloadExit} : ${payloadExit});\n`,
+    `import { appendFileSync, mkdirSync, writeFileSync } from 'node:fs';\nconst a = process.argv.slice(2);\nappendFileSync(${JSON.stringify(log)}, 'payload ' + a.join(' ') + '\\n');\nappendFileSync(${JSON.stringify(log)}, 'budget ' + ['POSTDEPLOY_TIMEOUT_MS', 'POSTDEPLOY_INTERVAL_MS'].map((k) => k + '=' + (process.env[k] ?? '')).join(' ') + '\\n');\nconst out = a[a.indexOf('--output-dir') + 1];\nconst v = a[a.indexOf('--version') + 1];\nif (${JSON.stringify(payloadVerdict ?? '')}) { mkdirSync(out, { recursive: true }); writeFileSync(out + '/deploy-summary-' + v + '.json', JSON.stringify({ verdict: ${JSON.stringify(payloadVerdict ?? '')} })); }\nif (a.includes('--before-package')) Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ${stableGateMs});\nprocess.exit(a.includes('--before-package') ? ${stablePayloadExit} : ${payloadExit});\n`,
   );
   script(
     'release-canary-soak.mjs',
@@ -196,6 +196,27 @@ describe('the Publish step runs the release candidate gate (T13181)', () => {
     // Every phase publishes through OIDC provenance; no token flag anywhere.
     expect(
       log.filter((l) => l.startsWith('publish ')).every((l) => l.includes('--provenance')),
+    ).toBe(true);
+  });
+
+  it('uploads the candidate at once and the release in dependency waves, never rebuilding (T16287)', () => {
+    const { log, stdout } = runPublish({ rc: RC });
+    const waves = [...stdout.matchAll(/^=== wave (\d): (.*) ===$/gm)].map((m) => [
+      Number(m[1]),
+      m[2].split(' ').length,
+    ]);
+    expect(waves).toEqual([
+      [5, 17],
+      [6, 1],
+      [1, 4],
+      [2, 1],
+      [3, 4],
+      [4, 4],
+      [5, 4],
+      [6, 1],
+    ]);
+    expect(
+      log.filter((l) => l.startsWith('publish ')).every((l) => l.includes('--ignore-scripts')),
     ).toBe(true);
   });
 
@@ -382,10 +403,10 @@ describe('T14516 — stable dependencies are installable before the CLI reaches 
     );
   });
 
-  it('waits out registry propagation with a bounded backoff before halting the CLI wave (T14615)', () => {
+  it('waits out registry propagation, looking every 15 s, before halting the CLI wave (T14615)', () => {
     // v2026.11.12: core's tarball 404'd ~20 min after publish; 15 min halted wave 6.
     expect(publishStep.run).toContain(
-      'BLOCKING_GATE_BUDGET=(POSTDEPLOY_TIMEOUT_MS=1800000 POSTDEPLOY_BACKOFF=2 POSTDEPLOY_MAX_INTERVAL_MS=60000)',
+      'BLOCKING_GATE_BUDGET=(POSTDEPLOY_TIMEOUT_MS=1800000 POSTDEPLOY_INTERVAL_MS=15000)',
     );
     expect(releaseYaml.jobs.publish['timeout-minutes']).toBeGreaterThanOrEqual(210);
   });
@@ -401,7 +422,7 @@ describe('T14516 — stable dependencies are installable before the CLI reaches 
       `payload --version ${VERSION} --dist-tag latest --before-package cleo --output-dir /tmp/stable-dependencies`,
     );
     expect(rcBudget).toBe(
-      'budget POSTDEPLOY_TIMEOUT_MS=1800000 POSTDEPLOY_BACKOFF=2 POSTDEPLOY_MAX_INTERVAL_MS=60000',
+      'budget POSTDEPLOY_TIMEOUT_MS=1800000 POSTDEPLOY_INTERVAL_MS=15000',
     );
     expect(stableBudget).toBe(rcBudget);
     // Shared, not copied: the literal budget appears exactly once in the step.

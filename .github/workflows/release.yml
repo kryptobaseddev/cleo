@@ -776,9 +776,7 @@ jobs:
           node -e 'if (JSON.parse(require("fs").readFileSync("packages/core/dist/build-provenance.json", "utf8")).release !== true) { console.error("::error::packages/core/dist is not stamped as a release build"); process.exit(1); }'
           echo "Restored the build-verify output (dist/, studio-dist/, synced manifests)."
 
-      # `pnpm publish` runs each package's prepack/prepublishOnly lifecycle
-      # (lafs, animations, caamp, cleo-os rebuild themselves), which needs the
-      # toolchain in node_modules.
+      # The release scripts below run the built CLI, which needs node_modules.
       - name: Install dependencies
         timeout-minutes: 10
         run: pnpm install --frozen-lockfile
@@ -1003,9 +1001,10 @@ jobs:
           # gate in this step shares (the stable dependency gate and the
           # release candidate gate). v2026.11.12's core tarball 404'd for ~20
           # min after npm accepted it, so a 15 min budget at a fixed interval
-          # fails the job on lag alone. Wait up to 30 min, backing off
-          # 15s -> 60s between polls; every poll logs each package's stalled rung.
-          BLOCKING_GATE_BUDGET=(POSTDEPLOY_TIMEOUT_MS=1800000 POSTDEPLOY_BACKOFF=2 POSTDEPLOY_MAX_INTERVAL_MS=60000)
+          # fails the job on lag alone. Wait up to 30 min and look every 15s:
+          # npm's scan sets the wait, so a longer interval only adds to it
+          # (T16287). Every poll logs each package's stalled rung.
+          BLOCKING_GATE_BUDGET=(POSTDEPLOY_TIMEOUT_MS=1800000 POSTDEPLOY_INTERVAL_MS=15000)
           # T14646: a deadline bounds every `pnpm publish`, so a publish npm
           # sits on fails here with its package named instead of running into
           # the job timeout. Waves 1-5 (17 packages, each historically done in
@@ -1024,7 +1023,10 @@ jobs:
           publish_release() {
             local VERSION="$1"
             local TAG="$2"
-            PUBLISH_ARGS="--tag $TAG --access public --no-git-checks --provenance"
+            # --ignore-scripts: publish the build that Build & Verify checked.
+            # Four packages would otherwise rebuild themselves here, two of
+            # them deleting a dist another package may be reading (T16287).
+            PUBLISH_ARGS="--tag $TAG --access public --no-git-checks --provenance --ignore-scripts"
             # Publishes run in background subshells, which cannot append to a
             # parent array; failures are collected in a file instead.
             FAILED_LOG="/tmp/publish-failed-$VERSION.txt"
@@ -1184,6 +1186,9 @@ jobs:
             WAVE_LOG_DIR=/tmp
             # shellcheck source=scripts/release-publish-waves.sh
             source scripts/release-publish-waves.sh
+            # Nobody installs from the candidate tag, so its waves 1-5 upload
+            # at once: npm scans a version from its upload on (T16287).
+            next_wave() { [[ "$TAG" == "candidate" ]] || run_wave "$1"; }
 
             # Waves are the dependency levels of the published @cleocode/*
             # graph (dependencies + peerDependencies + optionalDependencies).
@@ -1194,10 +1199,10 @@ jobs:
             publish_pkg lafs
             publish_pkg agents
             publish_pkg skills
-            run_wave 1
+            next_wave 1
             # Wave 2 — contracts depends on lafs.
             publish_pkg contracts
-            run_wave 2
+            next_wave 2
             # Wave 3 — contracts/paths only. worktree carries the bundled
             # worktree-napi binaries (staged above; OIDC-only, no per-platform
             # @cleocode/worktree-napi-* packages).
@@ -1205,7 +1210,7 @@ jobs:
             publish_pkg git-shim
             publish_pkg animations
             publish_pkg nexus
-            run_wave 3
+            next_wave 3
             # Wave 4 — a dependency CYCLE: core -> adapters -> caamp -> cant ->
             # core (caamp also peers on core). No order satisfies a cycle, so its
             # members publish together, after everything they need outside it.
@@ -1213,7 +1218,7 @@ jobs:
             publish_pkg caamp
             publish_pkg cant
             publish_pkg adapters
-            run_wave 4
+            next_wave 4
             # Wave 5 — depend on core (and earlier waves).
             publish_pkg brain
             publish_pkg runtime
