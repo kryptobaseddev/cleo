@@ -1060,8 +1060,12 @@ async function composeBriefing(
         ? [`ranking leverage over the first ${taskCap.cap} of ${global.total} open tasks`]
         : []),
     ];
-    // @sync-invariant none:local-only advisory read-path warning; the briefing writes nothing
-    const message = `W_TASKS_CAPPED: the briefing read ${parts.join(' and ')}; tasks past the cap are not listed.`;
+    // A focused task can lie beyond the sample. The project board pages the whole population.
+    const totals = resume?.open ? ' Full project counts in resume.open.' : '';
+    const message =
+      `W_TASKS_CAPPED: briefing used ${parts.join(' and ')}.${totals} Page project tasks (PRs unchecked) with ` +
+      'cleo session board --limit 5 --no-git-page --no-prs --field /data/tasks or ' +
+      'cleo_session_board {"limit":5,"gitPage":false,"prs":false}. Pass the task page’s coverage.nextCursor as --cursor or cursor.';
     warnings.push(message);
     // @sync-invariant none:local-only advisory read-path warning; the briefing writes nothing
     pushWarning({ code: 'W_TASKS_CAPPED', severity: 'warn', message, context: taskCap });
