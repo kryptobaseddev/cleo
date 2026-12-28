@@ -1286,6 +1286,7 @@ export function reconcileJournal(
         }
 
         insertJournalEntry(nativeDb, migration.hash, migration.folderMillis, migration.name ?? '');
+        recordMigrationRun(nativeDb, [migration.name ?? '']); // it changed the schema (T16107)
       }
     }
   }

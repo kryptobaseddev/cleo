@@ -540,6 +540,25 @@ describe('T16107 — a candidate build is not a release', () => {
     }
   });
 
+  it('completing a partly applied migration is recorded too', () => {
+    const r = scratchRepos();
+    openAndMigrate(r.store, lineage(join(r.main, '..', 'released'), [BASE]));
+    const native = new DatabaseSync(r.store);
+    native.exec('ALTER TABLE `t` ADD COLUMN `shape` text');
+    native.close();
+    const partly: [string, string] = [
+      SLICE2[0],
+      `${SLICE2[1]}\n--> statement-breakpoint\nALTER TABLE \`t\` ADD COLUMN \`size\` text;`,
+    ];
+    openAndMigrate(r.store, lineage(join(dirname(r.main), 'next'), [BASE, partly]));
+    expect(columns(r.store)).toEqual(['id', 'shape', 'size']);
+    const runs = readFileSync(migrationRunsPath(r.store), 'utf8').trim().split('\n');
+    expect(runs.map((line) => (JSON.parse(line) as { migrations: string[] }).migrations)).toEqual([
+      [BASE[0]],
+      [SLICE2[0]],
+    ]);
+  });
+
   it('a packed candidate leaves a real store unchanged; the release stamp migrates it', () => {
     const r = scratchRepos();
     openAndMigrate(r.store, lineage(join(r.main, '..', 'released'), [BASE]));
