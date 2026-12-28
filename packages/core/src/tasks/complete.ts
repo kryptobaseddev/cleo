@@ -538,6 +538,7 @@ export async function completeTask(
   cwd?: string,
   accessor?: DataAccessor,
 ): Promise<CompleteTaskResult> {
+  if (options.notes) (await import('./handoff-guard.js')).refuseHandoffText(options.notes);
   const capturedExecution = worktreeScope.getStore()?.execution;
   const completionRoot = resolve(resolveOrCwd(cwd));
   const acc = accessor ?? (await getTaskAccessor(completionRoot));
