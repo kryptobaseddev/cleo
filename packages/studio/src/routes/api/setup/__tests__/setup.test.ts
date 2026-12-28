@@ -142,7 +142,8 @@ function makeEvent(args: {
   return {
     request: new Request(`http://x/api/setup/section/${args.name}`, init),
     params: { name: args.name },
-  } as unknown as Parameters<typeof import('../section/[name]/+server.js').POST>[0];
+    locals: { projectCtx: { projectPath: '/selected' } },
+  } as Parameters<typeof import('../section/[name]/+server.js').POST>[0];
 }
 
 // -----------------------------------------------------------------------------
@@ -191,7 +192,7 @@ describe('POST /api/setup/section/:name — dispatch', () => {
     const res = await POST(
       makeEvent({
         name: 'project-conventions',
-        body: { strictness: 'strict' },
+        body: { strictness: 'strict', projectRoot: '/untrusted' },
       }),
     );
     expect(res.status).toBe(200);
@@ -208,6 +209,7 @@ describe('POST /api/setup/section/:name — dispatch', () => {
     expect(recordedRuns).toHaveLength(1);
     expect(recordedRuns[0]?.section).toBe('project-conventions');
     expect(recordedRuns[0]?.options['strictness']).toBe('strict');
+    expect(recordedRuns[0]?.options['projectRoot']).toBe('/selected');
     // The handler defaults to non-interactive mode for the HTTP surface.
     expect(recordedRuns[0]?.options['nonInteractive']).toBe(true);
   });
