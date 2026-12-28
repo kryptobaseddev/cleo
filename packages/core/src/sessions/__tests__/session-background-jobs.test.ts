@@ -12,6 +12,7 @@ import {
   BACKGROUND_JOBS_FILE,
   type BackgroundJobProbe,
   holdBackgroundJob,
+  inspectBackgroundJob,
   listBackgroundJobs,
   listGoneBackgroundJobs,
   probeBackgroundJob,
@@ -99,7 +100,13 @@ describe('background job registry (T14923)', () => {
     expect(await listGoneBackgroundJobs(root, { ...p, startedAt: () => 'new' })).toMatchObject([
       { id: job.id, state: 'gone', goneReason: 'pid-reused', restartHint: 'watch --pr 42' },
     ]);
-    expect(probeBackgroundJob({ ...job, pidStart: undefined }, p).state).toBe('unknown');
+    const unrecorded = probeBackgroundJob({ ...job, pidStart: undefined }, p);
+    expect(inspectBackgroundJob(unrecorded)).toMatchObject({
+      state: 'unknown',
+      unknownReason: expect.stringContaining(
+        'pid 10 is alive, but its start time was not recorded',
+      ),
+    });
     expect(probeBackgroundJob(job, { ...p, startedAt: () => null }).state).toBe('unknown');
     expect(probeBackgroundJob(job, { ...p, isAlive: () => null }).state).toBe('unknown');
   });

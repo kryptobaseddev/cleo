@@ -2235,9 +2235,16 @@ async function recordActingProcess(
     // The conversation is named only when the session has it already: this records a process,
     // not a new owner.
     const known = provider && (await boundConversations(sessionId, root)).includes(provider.key);
-    const suffix = `${known ? `|${provider.key}` : ''}|session:${sessionId}`;
+    // v2026.12.19 stored a named agent without its process. Under that agent's row the process also
+    // proves its death (T16097).
+    const agentRow =
+      provider && stored.find((k) => k.key.startsWith(`${provider.key}|agent:`))?.key;
+    const tag = agentRow ? `#agent=${agentRow.split('|agent:')[1]}` : '';
+    const suffix = agentRow
+      ? `|${agentRow}`
+      : `${known ? `|${provider.key}` : ''}|session:${sessionId}`;
     const t = sessionTerminalBindings;
-    const key = `${process}${suffix}`;
+    const key = `${process}${tag}${suffix}`;
     const replaced = states
       .filter((k) => k.kind === 'harness' && k.key === `${k.key.split('|')[0]}${suffix}`)
       .map((k) => k.key)
@@ -2350,6 +2357,7 @@ async function takesOverConversation(
   for (const key of agent ? [agent, worktree] : [worktree, pane ?? tab]) {
     if (key && (await readBinding(db, key))?.sessionId === session.id) return false;
   }
+  if (await isQuietUnrecorded(session.id, root, keys)) return false;
   return !(await isSessionProvenGone(session.id, root));
 }
 
@@ -2631,7 +2639,55 @@ async function mayResume(
   keys: readonly TerminalKey[],
 ): Promise<boolean> {
   if (!callerAgent(keys) && !(await isLeftBehind(session.id, root, keys))) return false;
+  if (await isQuietUnrecorded(session.id, root, keys)) return true;
   return mayContinueCrashed(session, root, keys);
+}
+
+/**
+ * How long the caller must still wait before it may resume a session that v2026.12.19 stored
+ * without a process, so that nothing can prove its crash (T16097). Zero or less: now.
+ *
+ * @returns Milliseconds; null when the rule does not apply: another name or none, a process on
+ *   record, the caller's own conversation, or a caller whose own process could not be recorded.
+ */
+async function quietWaitMs(
+  session: Session,
+  root: string,
+  keys: readonly TerminalKey[],
+): Promise<number | null> {
+  const agentId = process.env['CLEO_AGENT_ID']?.trim();
+  const { provider } = splitTerminalKeys(keys);
+  if (session.status !== 'active' || !agentId) return null;
+  if (!session.agentIdentifier && !session.agentHandle) return null;
+  if (!keys.some((k) => k.key.startsWith('harness:'))) return null;
+  const stored = (await listSessionBindingKeys([session.id], root)).get(session.id) ?? [];
+  if (stored.length === 0 || stored.some((k) => bindingProcess(k.key))) return null;
+  if (stored.some((k) => keys.some((own) => own.key === k.key))) return null;
+  if (provider && stored.some((k) => conversationKey([k]) === provider.key)) return null;
+  if (!(await matchesAgent(session, root, keys, agentId))) return null;
+  const { DEAD_PROCESS_GRACE_MS } = await import('../resources/agent-lease.js');
+  return sessionLastSeenMs(session) + DEAD_PROCESS_GRACE_MS - Date.now();
+}
+
+/**
+ * Whether an explicit resume by the same agent may take a session that has no process on record and
+ * was quiet for 5 minutes (`DEAD_PROCESS_GRACE_MS`). The caller's process is recorded with the resume, so
+ * an earlier copy that still runs is refused on its next write (T16097).
+ *
+ * @param sessionId - The session being resumed.
+ * @param root - Project root.
+ * @param keys - The caller's identity keys.
+ * @returns `true` when the resume goes through without proof of a crash.
+ * @task T16097
+ */
+export async function isQuietUnrecorded(
+  sessionId: string,
+  root: string,
+  keys: readonly TerminalKey[] = resolveTerminalKeys(),
+): Promise<boolean> {
+  const session = await getSession(sessionId, root);
+  const wait = session && (await quietWaitMs(session, root, keys));
+  return typeof wait === 'number' && wait <= 0;
 }
 
 /** Whether no process is on the session's record: its conversation alone holds nothing. */
@@ -2705,6 +2761,7 @@ async function otherOfConversation(
  *
  * @param sessionId - The session being resumed.
  * @param root - Project root.
+ * @param quiet - {@link isQuietUnrecorded}, asked before the resume counted as activity.
  * @returns Bound key kinds, most specific first.
  * @throws CleoError `E_SESSION_UNBOUND` when another conversation may still run it.
  * @task T15876
@@ -2712,6 +2769,7 @@ async function otherOfConversation(
 export async function bindResumedSession(
   sessionId: string,
   root: string,
+  quiet = false,
 ): Promise<TerminalKeyKind[]> {
   const keys = resolveTerminalKeys();
   const { agent, provider, harnessProcess } = splitTerminalKeys(keys);
@@ -2727,6 +2785,7 @@ export async function bindResumedSession(
   }
   if (
     foreign.length > 0 &&
+    !quiet &&
     !(await isFree(sessionId, root, keys)) &&
     !(await isOneOfItsConversations(sessionId, root, keys))
   )
@@ -2822,11 +2881,16 @@ export async function checkSessionSelection(
       if (!(err instanceof CleoError) || err.code !== ExitCode.SESSION_AMBIGUOUS) throw err;
       reason = err.message;
     }
+    const wait = await quietWaitMs(session, root, keys);
+    const later =
+      wait && wait > 0
+        ? `${session.id} has no process on record, so CLEO cannot prove that its program is gone. If it is, run 'cleo session resume ${session.id}' in ${Math.ceil(wait / 1000)} seconds, or reopen the same conversation, which continues at once. `
+        : '';
     // Never advise the resume that was just refused.
     refuseUnbound(
       operation,
       reason,
-      `Continue in the conversation that runs ${session.id}${splitTerminalKeys(keys).provider ? '' : `, or set CLEO_SESSION_ID=${session.id} in a script of that session`}. ${await closeCopy(session.id, root)}To work separately, ${await startOwnSession()}`,
+      `${later}Continue in the conversation that runs ${session.id}${splitTerminalKeys(keys).provider ? '' : `, or set CLEO_SESSION_ID=${session.id} in a script of that session`}. ${await closeCopy(session.id, root)}To work separately, ${await startOwnSession()}`,
     );
   }
   await checkSessionJoin(session.id, splitTerminalKeys(keys).provider, root);

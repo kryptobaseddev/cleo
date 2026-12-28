@@ -913,6 +913,8 @@ export interface SessionBackgroundJobStatus extends SessionBackgroundJob {
   state: 'running' | 'gone' | 'unknown';
   /** Evidence that the original process is gone. */
   goneReason: 'reboot' | 'exited' | 'pid-reused' | null;
+  /** Why an `unknown` state is not settled, when the pid itself is alive (T16097). */
+  unknownReason?: string;
   /**
    * `true` when the job's command or restart hint names a session scratchpad
    * or temp directory, which a reboot or temp cleanup deletes: move the script
@@ -933,7 +935,7 @@ export interface SessionJobInspection
     Partial<
       Pick<
         SessionBackgroundJobStatus,
-        'kind' | 'owner' | 'target' | 'host' | 'remoteId' | 'registeredAt'
+        'unknownReason' | 'kind' | 'owner' | 'target' | 'host' | 'remoteId' | 'registeredAt'
       >
     > {
   /** Lifts the hold once its reason no longer applies. Never starts the job. */

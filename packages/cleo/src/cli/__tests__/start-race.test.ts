@@ -941,6 +941,89 @@ describe('a worker that starts by name only in the lead’s conversation', () =>
     expect(back.body.meta.sessionId, back.label).toBe(lead);
   }, 180_000);
 
+  describe('T16097: a lead that v2026.12.19 stored with its conversation and name only', () => {
+    const named = { CLEO_AGENT_ID: 'lead' };
+    const second = { ...named, CLAUDE_CODE_SESSION_ID: 'race-second' };
+    const until = (name: string) => `while [ ! -e ${name} ]; do sleep 0.1; done`;
+    const seen = (name: string) =>
+      vi.waitFor(() => expect(existsSync(join(root, name))).toBe(true), 60_000);
+
+    async function startUnder19() {
+      const started = await shell('cleo session start --agent lead >&2 && cleo claim T7001', named);
+      expect(started.code, started.label).toBe(0);
+      query("DELETE FROM session_terminal_bindings WHERE key_kind <> 'agent' RETURNING session_id");
+      expect(query('SELECT binding_key AS k FROM session_terminal_bindings')).toEqual([
+        { k: `${conversation}|agent:lead` },
+      ]);
+      return String(holder('T7001'));
+    }
+
+    it('returns after a crash once it wrote by its id, and is protected while it runs', async () => {
+      const lead = await startUnder19();
+      const running = shell(
+        `cleo update T7001 --note upgraded >&2 && echo $$ > pid && touch up; ${until('go')}; cleo update T7001 --note still`,
+        { ...named, CLEO_SESSION_ID: lead },
+      );
+      try {
+        await seen('up');
+        const refused = await shell(`cleo session resume ${lead}`, second);
+        expect(refused.code, refused.label).not.toBe(0);
+        const pid = readFileSync(join(root, 'pid'), 'utf8').trim();
+        expect(refused.body.error.message, refused.label).toContain(`(pid ${pid})`);
+      } finally {
+        writeFileSync(join(root, 'go'), '');
+      }
+      const wrote = await running;
+      expect(wrote.code, wrote.label).toBe(0);
+      expect(wrote.body.meta.sessionId, wrote.label).toBe(lead);
+      const back = await shell(
+        `cleo session resume ${lead} >&2 && cleo update T7001 --note back`,
+        second,
+      );
+      expect(back.code, back.label).toBe(0);
+      expect(back.body.meta.sessionId, back.label).toBe(lead);
+    }, 180_000);
+
+    it('returns after 5 quiet minutes without a process on record, and its earlier copy is refused', async () => {
+      const lead = await startUnder19();
+      const early = await shell(`cleo session resume ${lead}`, second);
+      expect(early.code, early.label).not.toBe(0);
+      expect(early.body.error.fix, early.label).toMatch(
+        new RegExp(
+          `'cleo session resume ${lead}' in \\d+ seconds, or reopen the same conversation`,
+        ),
+      );
+      const quiet = new Date(Date.now() - 6 * 60_000).toISOString();
+      query(
+        `UPDATE tasks_sessions SET started_at = '${quiet}', last_activity = '${quiet}' WHERE id = '${lead}' RETURNING id`,
+      );
+      const other = await shell(`cleo session resume ${lead}`, {
+        ...second,
+        CLEO_AGENT_ID: 'worker',
+      });
+      expect(other.code, other.label).not.toBe(0);
+      const copy = shell(`${until('go')}; cleo update T7001 --note copy`, {
+        ...named,
+        CLEO_SESSION_ID: lead,
+      });
+      const back = shell(
+        `cleo session resume ${lead} > resumed.json; touch go; ${until('done')}; cleo update T7001 --note back`,
+        second,
+      );
+      try {
+        const refused = await copy;
+        expect(refused.code, refused.label).not.toBe(0);
+      } finally {
+        writeFileSync(join(root, 'done'), '');
+      }
+      const wrote = await back;
+      expect(wrote.code, wrote.label).toBe(0);
+      expect(wrote.body.meta.sessionId, wrote.label).toBe(lead);
+      const resumed = JSON.parse(readFileSync(join(root, 'resumed.json'), 'utf8'));
+      expect(JSON.stringify(resumed.meta.warnings)).toContain('had no process on record');
+    }, 180_000);
+  });
+
   it('keeps a crashed lead’s session from a second live process of the returned lead’s conversation', async () => {
     const { lead, there } = await crashInWorktree();
     const copy = `'${join(root, 'claude')}' -c "cleo session resume ${lead} >'${root}/copy.json'; cleo update T7000 --note copy >&2; true"`;
