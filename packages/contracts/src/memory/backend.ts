@@ -239,7 +239,7 @@ export interface MemoryRestoreReport {
  */
 export interface MemoryBackend {
   /** Entries by id, and the ids that have none. */
-  fetch(
+  read(
     scope: MemoryStoreScope,
     ids: readonly string[],
     caller: MemoryCaller,
