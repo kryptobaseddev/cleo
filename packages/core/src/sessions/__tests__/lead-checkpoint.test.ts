@@ -1028,6 +1028,23 @@ echo '${JSON.stringify({ data: { repository } })}'
     });
   });
 
+  it('T16229 never infers an installed version from a missing checkpoint', async () => {
+    const missing = await readLeadCheckpointRecovery(env.tempDir);
+    expect(missing).toMatchObject({
+      reason: expect.stringContaining('cleo --version'),
+      transferAuthorized: false,
+    });
+    expect(missing).toMatchObject({ reason: expect.not.stringMatching(/\d{4}\.\d+\.\d+/) });
+    expect(await readLeadCheckpointRecovery(env.tempDir, true)).toMatchObject({
+      reason: 'No previous lead crash checkpoint was recorded.',
+    });
+    await env.accessor.setMetaValue(LEAD_CHECKPOINT_KEY, { invalid: true });
+    expect(await readLeadCheckpointRecovery(env.tempDir)).toMatchObject({
+      reason: expect.stringContaining('invalid or unsupported'),
+      transferAuthorized: false,
+    });
+  });
+
   it('T15942 an automatic seed cannot mask a .19 typed continuation and its STOP', async () => {
     const stop = 'STOP delivery pending review';
     await updateTask(

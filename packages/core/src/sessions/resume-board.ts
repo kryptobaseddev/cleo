@@ -4837,7 +4837,7 @@ export async function readLeadCheckpointRecovery(projectRoot: string, previous =
     ? 'The automatic checkpoint contains no saved action.'
     : present
       ? 'The crash checkpoint is invalid or unsupported.'
-      : 'No crash checkpoint recorded. Version 2026.12.19 predates crash snapshots (T15649).';
+      : 'No crash checkpoint recorded. Run cleo --version to check the current CLI.';
   const derived = async (why: string, fix?: string) => ({
     ...(!snapshot && unavailable(why, fix)),
     ...(await current()),
