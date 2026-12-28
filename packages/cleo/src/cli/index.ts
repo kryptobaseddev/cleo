@@ -111,14 +111,9 @@ export const CLI_VERSION = getPackageVersion();
 let warmRequest: false | 'read' | WorktreeScope['deferUntilResponse'] = false;
 
 /** Use the same bookkeeping on both paths, after the reply for passive reads. */
-async function runOrDefer(work: () => Promise<void>): Promise<void> {
+async function runOrDefer(name: string, work: () => Promise<void>): Promise<void> {
   if (typeof warmRequest !== 'function') return work();
-  warmRequest(async () => {
-    await work();
-    // A lead check still waiting for AgentMBX reads this caller's environment.
-    const { awaitBackgroundOps } = await import('@cleocode/core/store/background-ops');
-    await awaitBackgroundOps();
-  });
+  warmRequest(name, work);
 }
 
 // ---------------------------------------------------------------------------
@@ -402,8 +397,8 @@ async function runCli(argv: string[]): Promise<void> {
     const { showUpdateNotice } = await import('./lib/update-notice.js');
     showUpdateNotice({ version: CLI_VERSION, argv, quiet: rawOpts['quiet'] === true });
     await runStartupMaintenance();
-    await runOrDefer(() => maybeSpawnMergeSweep(argv[0]));
-    await runOrDefer(() => maybeSpawnCensus(argv[0]));
+    await runOrDefer('merge sweep start', () => maybeSpawnMergeSweep(argv[0]));
+    await runOrDefer('census start', () => maybeSpawnCensus(argv[0]));
   }
 
   // ---------------------------------------------------------------------------
@@ -647,7 +642,17 @@ async function runMainWithLafsEnvelope(
     const isDoctor = rawArgs.find((a) => !a.startsWith('-')) === 'doctor';
     if (isDoctor || worktreeInventory) setProjectMovedRefusal(false);
     if (worktreeInventory) return;
-    await runOrDefer(() => recordUsage(isDoctor));
+    const deferred = typeof warmRequest === 'function';
+    await runOrDefer(
+      'project encounter, device heartbeat and background writes such as the lead checkpoint',
+      async () => {
+        await recordUsage(isDoctor);
+        // A lead check still waiting for AgentMBX reads this caller's environment. One cut off
+        // at the deadline leaves the saved time old, so the lead's next command saves it.
+        if (deferred)
+          await (await import('@cleocode/core/store/background-ops')).awaitBackgroundOps();
+      },
+    );
   }
 
   // T12354: direct commands await the encounter before process.exit can

@@ -41,7 +41,7 @@ export async function scheduleRetrievalTelemetry(
       worktreeScope.run(scope, () =>
         logRetrieval(scope.worktreeRoot, query, ids, source, tokensUsed, sessionId),
       );
-    if (scope.deferUntilResponse) scope.deferUntilResponse(write);
+    if (scope.deferUntilResponse) scope.deferUntilResponse('retrieval log', write);
     else trackBackgroundOp(write, scope.execution);
   });
 }

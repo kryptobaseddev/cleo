@@ -436,7 +436,13 @@ export async function startWarmServer(opts: WarmServerOptions): Promise<WarmServ
       return;
     }
     const context = isContextRead(request.argv);
-    const afterResponse: Array<() => Promise<void>> = [];
+    const afterResponse: Array<{
+      readonly name: string;
+      readonly work: () => Promise<void>;
+      state: 'not started' | 'unfinished' | 'settled';
+    }> = [];
+    // Set at a deadline: this caller's work may still run, and nothing more may start.
+    let abandoned = false;
     let finish: (code: number) => void = () => {};
     const finished = new Promise<void>((resolve) => {
       finish = (code: number) => {
@@ -476,7 +482,14 @@ export async function startWarmServer(opts: WarmServerOptions): Promise<WarmServ
             scope.phase = 'running';
           }
           await opts.run(
-            context ? (work) => afterResponse.push(AsyncLocalStorage.bind(work)) : undefined,
+            context
+              ? (name, work) =>
+                  afterResponse.push({
+                    name,
+                    work: AsyncLocalStorage.bind(work),
+                    state: 'not started',
+                  })
+              : undefined,
           );
           scope.finish(normaliseExitCode(process.exitCode));
         } catch (error) {
@@ -489,6 +502,7 @@ export async function startWarmServer(opts: WarmServerOptions): Promise<WarmServ
       if (await overruns(finished)) {
         // The command still runs and holds the process: answer the caller,
         // then close, so nothing waits behind it.
+        abandoned = true;
         if (scope.phase !== 'running') {
           scope.finish(1);
         } else if (!scope.wrote && !context) {
@@ -524,20 +538,43 @@ export async function startWarmServer(opts: WarmServerOptions): Promise<WarmServ
               socket.once('close', () => resolve());
             });
           }
-          await Promise.allSettled(afterResponse.map(async (work) => work()));
+          if (abandoned) return;
+          await Promise.all(
+            afterResponse.map(async (job) => {
+              job.state = 'unfinished';
+              try {
+                await job.work();
+              } catch {
+                // Optional work: the caller already has its answer.
+              }
+              job.state = 'settled';
+            }),
+          );
         };
         // Like a hung command, a hung job or a caller that never reads ends the daemon.
-        if (await overruns(settle())) void close('request-timeout');
+        if (await overruns(settle())) {
+          abandoned = true;
+          socket.destroy();
+          void close('request-timeout');
+        }
+        const dropped = afterResponse.filter((job) => job.state !== 'settled');
+        if (dropped.length)
+          process.stderr.write(
+            `[cleo warm] dropped after ${requestTimeoutMs} ms: ${dropped.map((job) => `${job.name} (${job.state})`).join(', ')}\n`,
+          );
       }
       process.exitCode = undefined;
-      process.argv = savedArgv;
-      swapEnv(savedEnv);
       restoreOut();
       restoreErr();
-      try {
-        process.chdir(savedCwd);
-      } catch {
-        // The daemon's own cwd vanished; nothing resolves against it.
+      // Abandoned work keeps its caller's view: this daemon is closing and serves nobody else.
+      if (!abandoned) {
+        process.argv = savedArgv;
+        swapEnv(savedEnv);
+        try {
+          process.chdir(savedCwd);
+        } catch {
+          // The daemon's own cwd vanished; nothing resolves against it.
+        }
       }
       if (scope.phase === 'running') {
         served++;
