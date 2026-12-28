@@ -86,9 +86,13 @@ describe('native shared hook entry', () => {
     };
     const resume = { notice: seatFree, prs: { heads: [] } };
     const free = await read({ board: null, resume, seatFree });
-    expect(free).toContain(`${seatFree}. No other work before that. Missing evidence`);
-    expect(free).toContain('Do nothing but take the seat.');
-    expect(free).not.toMatch(/No transfer|Work is on hold|Do not act|exact refusal/);
+    expect(free).toContain(
+      `${seatFree}. Work is on hold until the seat is taken. Missing evidence`,
+    );
+    expect(free).toContain('Do not act before that.');
+    expect(free).not.toMatch(
+      /No transfer|Work is on hold\.|Do not act\.|take the seat\.|exact refusal/,
+    );
     const held = await read({ board: null, resume: { ...resume, notice: 'incumbent live' } });
     expect(held).toContain('incumbent live. No transfer. Work is on hold.');
     expect(held).toContain('Do not act.');
