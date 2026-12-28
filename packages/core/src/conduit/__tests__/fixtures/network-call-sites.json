@@ -77,6 +77,7 @@
   "lafs/src/a2a/streaming.ts :: return fetch(input, init);",
   "lafs/src/health/index.ts :: const response = await fetch(config.url, {",
   "runtime/src/gateway/mcp/cleo-rpc-relay-direct.ts :: const f: RelayDirectFetch = o.fetch ?? ((url, init) => fetch(url, init));",
+  "runtime/src/gateway/mcp/cleo-rpc-relay-direct.ts :: o.fetch ?? ((url, init) => fetch(url, { ...init, signal: AbortSignal.timeout(10_000) }));",
   "studio/src/lib/brain-streaming.ts :: response = await fetch(`/api/brain/chunks?${params.toString()}`, { signal });",
   "studio/src/lib/components/ProjectSelector.svelte :: const res = await fetch('/api/project/switch', {",
   "studio/src/lib/components/admin/AuditLogPanel.svelte :: const res = await fetch('/api/project/audit');",
