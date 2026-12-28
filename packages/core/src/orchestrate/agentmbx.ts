@@ -342,6 +342,7 @@ export function resolveAgentMbxBin(
  */
 export const runAgentMbx: MbxRunner = (args, opts) =>
   new Promise((resolve) => {
+    const seatRead = args[0] === 'lead' && args[1] === 'state';
     const child = execFile(
       resolveAgentMbxBin(),
       [...args],
@@ -352,20 +353,21 @@ export const runAgentMbx: MbxRunner = (args, opts) =>
           args[0] === 'search' ||
           args[0] === 'status' ||
           (args[0] === 'inbox' && args[1] === '--backlog') ||
-          (args[0] === 'lead' && args[1] === 'state')
+          seatRead
             ? 'SIGKILL'
             : 'SIGTERM',
         maxBuffer: 4 * 1024 * 1024,
         env: { ...process.env, MBX_BUSY_DEADLINE_MS: String(MBX_BUSY_DEADLINE_MS) },
       },
       (err, stdout, stderr) => {
-        const code = err ? err.code : 0;
+        // A deadline can close stdout just as the child exits zero. Keep the seat retry eligible.
+        const code = err ? err.code : seatRead && child.killed ? null : 0;
         // A spawn error other than a missing binary (EACCES, ENOEXEC...) is an answer, not a
         // timeout: report 126 (cannot execute) so a send is never retried as if it timed out.
         const cannotRun = typeof code === 'string' && code !== 'ENOENT';
         resolve({
           missing: code === 'ENOENT',
-          exitCode: typeof code === 'number' ? code : cannotRun ? 126 : err ? null : 0,
+          exitCode: typeof code === 'number' ? code : cannotRun ? 126 : null,
           stdout: String(stdout),
           stderr: cannotRun && err ? String(stderr) || err.message : String(stderr),
         });
