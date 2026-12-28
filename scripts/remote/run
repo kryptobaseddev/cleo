@@ -1,0 +1,155 @@
+#!/bin/bash
+# Run CLEO tests, the type check, a build or a command for an EXACT commit on a remote runner host,
+# in a VM of its own. Nothing heavy runs on this machine. Only committed work is tested.
+#
+#   scripts/remote/run [--sha <commit>] [--test <file>]... [--typecheck] [--build] [--cmd '<shell>']
+#                      [--as <name>] [--mem 8..16] [--cpus 1..8] [--host auto|<name>] [--out <dir>] [--no-wait]
+#   scripts/remote/run status <job> | wait <job> [--out <dir>] | capacity
+#
+# --sha   default HEAD. A commit GitHub does not have goes only to the host, into a repository of
+#         this job that is deleted when the job ends; its logs are deleted once they are fetched.
+# --test  a vitest file of the root config, relative to the repository; repeat for more files. Every
+#         named file must really run. (*.integration.test.ts files need --cmd.)
+# --cmd   shell run after install and build, from the repository root.
+# Results: manifest.json, host.log and results/ (one log per step, vitest.json) in --out.
+# Exit: 0 every step passed, 1 a step failed, 2 usage, 3 the commit did not reach the host,
+#       75 stopped because the host's CI needed the room (run it again), 124 over 45 minutes.
+#
+# Hosts come from GCI_HOSTS="name=user@address=..." in $CLEO_REMOTE_CONFIG; the first host in
+# CLEO_REMOTE_PREFER (default: the last one listed) is used unless it is full and another is free.
+set -euo pipefail
+CONFIG=${CLEO_REMOTE_CONFIG:-$HOME/.config/git-ci-keaton/config.env}
+HERE=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
+die() { echo "remote run: $*" >&2; exit 2; }
+[ -f "$CONFIG" ] || die "no host list at $CONFIG"
+# shellcheck disable=SC1090
+GCI_HOSTS=$(. "$CONFIG" && echo "${GCI_HOSTS:-}")
+OPTS=(-o BatchMode=yes -o ConnectTimeout=45 -o StrictHostKeyChecking=yes)
+NAME="" ADDR=""
+
+names() { local h; for h in $GCI_HOSTS; do echo "${h%%=*}"; done; }
+use() {
+  local h rest
+  for h in $GCI_HOSTS; do
+    [ "${h%%=*}" = "$1" ] || continue
+    rest=${h#*=}; NAME=$1 ADDR=${rest%%=*}; return
+  done
+  die "unknown host $1 (known: $(names | tr '\n' ' '))"
+}
+on() { ssh "${OPTS[@]}" "$ADDR" "$@"; }
+capacity() { on '. /srv/cleo/host.env && $CAPACITY_COMMAND' </dev/null 2>/dev/null || echo "ADMIT=0 unreachable"; }
+valid_id() { [[ "$1" =~ ^[a-z0-9][a-z0-9-]{2,60}$ ]] || die "bad job id"; }
+find_job() {
+  local h; valid_id "$1"
+  for h in $(names); do use "$h"; on test -d "/srv/cleo/jobs/$1" </dev/null && return; done
+  die "no host has job $1"
+}
+
+wait_job() { # <id> <out>
+  local s last="" misses=0
+  while :; do
+    if s=$(on bash "/srv/cleo/jobs/$1/host.sh" status "$1" </dev/null); then
+      misses=0; [ "$s" = "$last" ] || echo "$(date +%T) $s"; last=$s
+      case "$s" in DONE*) break ;; esac
+    else
+      misses=$((misses + 1)); [ "$misses" -lt 10 ] || die "host $NAME does not answer; later: scripts/remote/run wait $1"
+    fi
+    sleep 10
+  done
+  mkdir -p "$2"
+  rsync -a -e "ssh ${OPTS[*]}" --include=/manifest.json --include=/host.log --include='/results/***' --exclude='*' \
+    "$ADDR:/srv/cleo/jobs/$1/" "$2/"
+  # A private commit leaves nothing behind: its logs quote its code.
+  if on test -f "/srv/cleo/jobs/$1/private" </dev/null; then
+    on rm -rf "/srv/cleo/jobs/$1" </dev/null && echo "private job removed from $NAME"
+  fi
+  python3 -I - "$2/manifest.json" <<'PY'
+import json, sys
+m = json.load(open(sys.argv[1]))
+print(f"{m['job']}  commit {m['sha']}  exit {m['exitCode']}  commit verified {m['commitVerifiedInVm']}  VM deleted {m['vm']['deleted']}")
+for line in m["phases"]: print(" ", line)
+if m["vitest"]: print("  tests", json.dumps(m["vitest"]))
+if m["fatal"]: print("  FATAL", m["fatal"])
+sys.exit(0)
+PY
+  echo "results in $2"
+  s=$(python3 -I -c 'import json,sys; print(json.load(open(sys.argv[1]))["exitCode"])' "$2/manifest.json")
+  return "$s"
+}
+
+case "${1:-}" in
+  capacity) for h in $(names); do use "$h"; echo "$h $(capacity)"; done; exit ;;
+  status) find_job "${2:?job}"; echo "$NAME $(on bash "/srv/cleo/jobs/$2/host.sh" status "$2" </dev/null)"; exit ;;
+  wait)
+    find_job "${2:?job}"; out=$PWD/.cleo-remote/$2; [ "${3:-}" != --out ] || out=${4:?dir}
+    rc=0; wait_job "$2" "$out" || rc=$?; exit "$rc" ;;
+esac
+
+SHA=HEAD AS=${CLEO_AGENT_ID:-agent} MEM=8 CPUS=4 TYPECHECK=0 BUILD=0 CMD="" TARGET=auto OUT="" WAIT=1 TESTS=()
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --typecheck) TYPECHECK=1; shift; continue ;;
+    --build) BUILD=1; shift; continue ;;
+    --no-wait) WAIT=0; shift; continue ;;
+    -h|--help) sed -n '2,23p' "$0"; exit 0 ;;
+  esac
+  [ $# -ge 2 ] || die "$1 needs a value (see --help)"
+  case "$1" in
+    --sha) SHA=$2 ;;
+    --test) TESTS+=("$2") ;;
+    --cmd) CMD=$2 ;;
+    --as) AS=$2 ;;
+    --mem) MEM=$2 ;;
+    --cpus) CPUS=$2 ;;
+    --host) TARGET=$2 ;;
+    --out) OUT=$2 ;;
+    *) die "unknown option $1 (see --help)" ;;
+  esac
+  shift 2
+done
+[ ${#TESTS[@]} -gt 0 ] || [ "$TYPECHECK$BUILD" != 00 ] || [ -n "$CMD" ] || die "nothing to run (see --help)"
+[[ "$MEM" =~ ^(8|9|1[0-6])$ && "$CPUS" =~ ^[1-8]$ ]] || die "--mem 8..16, --cpus 1..8"
+REPO=$(git rev-parse --show-toplevel)
+SHA=$(git -C "$REPO" rev-parse --verify "$SHA^{commit}")
+for f in ${TESTS[@]+"${TESTS[@]}"}; do
+  [[ "$f" =~ ^[A-Za-z0-9_][A-Za-z0-9_./-]*$ ]] || die "bad test path $f"
+  git -C "$REPO" cat-file -e "$SHA:$f" 2>/dev/null || die "$f is not in commit $SHA"
+done
+AS=$(printf %s "$AS" | tr 'A-Z' 'a-z' | tr -c 'a-z0-9-' '-' | cut -c1-20)
+ID="cleo-$AS-${SHA:0:8}-$(date +%s)$((RANDOM % 90 + 10))"
+valid_id "$ID"
+OUT=${OUT:-$REPO/.cleo-remote/$ID}
+
+if [ "$TARGET" != auto ]; then
+  use "$TARGET"
+else
+  use "${CLEO_REMOTE_PREFER:-$(names | tail -1)}"; first=$NAME
+  if [ "$MEM" -le 8 ] && [[ "$(capacity)" != ADMIT=1* ]]; then
+    for h in $(names); do
+      [ "$h" != "$first" ] || continue
+      use "$h"; [[ "$(capacity)" != ADMIT=1* ]] || break
+      use "$first"
+    done
+  fi
+fi
+
+SPEC=$(mktemp -d); trap 'rm -rf "$SPEC"' EXIT
+cp "$HERE/host.sh" "$HERE/vm.sh" "$HERE/manifest.py" "$SPEC/"
+printf 'SHA=%s\nMEM_GIB=%s\nCPUS=%s\nTYPECHECK=%s\nBUILD=%s\nREQUESTED_BY=%s\n' "$SHA" "$MEM" "$CPUS" "$TYPECHECK" "$BUILD" "$AS" > "$SPEC/spec.env"
+[ ${#TESTS[@]} -eq 0 ] || printf '%s\n' "${TESTS[@]}" > "$SPEC/test.txt"
+[ -z "$CMD" ] || printf '%s\n' "$CMD" > "$SPEC/cmd.sh"
+D=/srv/cleo/jobs/$ID
+# COPYFILE_DISABLE: no macOS metadata files in the archive.
+where=$(COPYFILE_DISABLE=1 tar czf - -C "$SPEC" . | on "umask 077; mkdir '$D' && tar xzf - --no-same-owner -C '$D' && bash '$D/host.sh' prepare '$ID'")
+if [ "$where" = PRIVATE ]; then
+  echo "commit is not on GitHub: sending it to $NAME only"
+  on touch "$D/private" </dev/null
+  GIT_SSH_COMMAND="ssh ${OPTS[*]}" git -C "$REPO" push -q --no-verify "ssh://$ADDR$D/private.git" "$SHA:refs/agents/$ID" || { echo "remote run: push failed" >&2; exit 3; }
+elif [ "$where" != PUBLIC ]; then
+  echo "remote run: host $NAME could not prepare the job: $where" >&2; exit 3
+fi
+on bash "$D/host.sh" start "$ID" </dev/null
+echo "job $ID on $NAME  commit $SHA"
+[ "$WAIT" = 1 ] || { echo "later: scripts/remote/run wait $ID"; exit 0; }
+rc=0; wait_job "$ID" "$OUT" || rc=$?
+exit "$rc"
