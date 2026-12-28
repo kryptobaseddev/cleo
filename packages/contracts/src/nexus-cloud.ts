@@ -240,6 +240,8 @@ export const NEXUS_STATUS_CHECK_IDS = [
   'device.certified',
   'project.registered',
   'project.writable',
+  // Added by the CLI from GET /v1/projects/:id/relay-link (T16090).
+  'project.relay-link',
   'replica.attached',
   'presence.fresh',
   'replica.synced',

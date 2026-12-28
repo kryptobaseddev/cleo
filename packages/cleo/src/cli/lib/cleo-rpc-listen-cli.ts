@@ -24,6 +24,8 @@
  *     never in this process's own `CLEO_SESSION_ID` (cleared at start);
  *   - stops on SIGINT / SIGTERM after in-flight calls finish, ending the
  *     caller sessions it created;
+ *   - in relay-direct mode, links this folder's Nexus project to the relay project
+ *     it serves, once at start (T16090); a refusal is logged with its fix;
  *   - in relay-direct mode, posts host presence every 60 s (T14884): the
  *     host's live local agentmbx mailboxes (name, harness, status only, from
  *     `agentmbx identity list`) to `POST /v1/host/presence`, signed with the
@@ -534,6 +536,28 @@ export async function hostPresenceAgents(): Promise<HostPresenceAgent[]> {
   return live.value;
 }
 
+/** T16090: tell Nexus which relay project serves this folder's project. Never stops the listener. */
+async function linkRelayProject(
+  cfg: CloudListenConfig,
+  projectRoot: string,
+  signal: AbortSignal,
+): Promise<void> {
+  const relaySlug = (cfg.relayDirect as CloudListenRelayDirectConfig).relayProject;
+  const out = await import('@cleocode/core/cloud/nexus-relay-link.js')
+    .then((m) => m.sendProjectRelayLink({ projectRoot, apiUrl: cfg.apiUrl, relaySlug, signal }))
+    .catch((err: unknown) => ({
+      linked: false as const,
+      reason: describeListenerError(err),
+      fix: 'run cleo upgrade',
+    }));
+  if (signal.aborted) return;
+  writeLog(
+    out.linked
+      ? { level: 'info', event: 'project.relay-linked', reason: relaySlug }
+      : { level: 'warn', event: 'project.relay-link-missing', reason: out.reason + '. ' + out.fix },
+  );
+}
+
 /** Start the presence loop for a relay-direct listener. */
 async function startPresence(
   cfg: CloudListenConfig,
@@ -770,6 +794,9 @@ export async function runCloudListen(args: Args): Promise<Record<string, unknown
       (cfg.signerKeys ? ' (pinned signer keys)' : '') +
       (cfg.allowInsecureLocalhost ? ' (insecure localhost allowed)' : ''),
   });
+  const linking = cfg.relayDirect ? linkRelayProject(cfg, projectRoot, ac.signal) : null;
+  // With --once the poll can end first, so the link is sent before it.
+  if (cfg.once) await linking;
   try {
     const listener = startCleoRpcHostListener({
       mailbox,

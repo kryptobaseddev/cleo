@@ -778,6 +778,31 @@ describe('cloud status (E3, §4.4)', () => {
     expect(server.calls[0]?.url.searchParams.has('replicaId')).toBe(false);
   });
 
+  it('names the relay project Nexus reads the board through, or says it is missing (T16090)', async () => {
+    await signIn();
+    linkProject();
+    bindReplica();
+    const relayCheck = async (answer: Handler) => {
+      const server = mockServer({
+        '/v1/status': () => ok(remote),
+        [`/v1/projects/${PROJECT_ID}/relay-link`]: answer,
+      });
+      const result = await getNexusCloudStatus(opts(server.fetch));
+      return result.remote?.checks.find((c) => c.id === 'project.relay-link');
+    };
+    expect(await relayCheck(() => ok({ relaySlug: 'orchard', available: [] }))).toMatchObject({
+      ok: true,
+      required: false,
+      detail: 'served as orchard',
+    });
+    expect(await relayCheck(() => ok({ relaySlug: null, available: [] }))).toMatchObject({
+      ok: false,
+      required: false,
+      detail: expect.stringContaining('cleo cloud listen'),
+    });
+    expect(await relayCheck(() => fail(404, 'E_NOT_FOUND'))).toBeUndefined();
+  });
+
   it('outside a project asks about the device only', async () => {
     await signIn();
     const outside = join(base, 'empty');
