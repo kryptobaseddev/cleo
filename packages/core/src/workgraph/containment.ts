@@ -438,12 +438,13 @@ LIMIT ?`;
     const sql = `WITH RECURSIVE summary_descendants(root_id, id, depth) AS (
   SELECT ? AS root_id, child.id, 1
   FROM tasks_tasks child
-  WHERE child.parent_id = ?
+  WHERE child.parent_id = ? AND child.id <> child.parent_id
   UNION ALL
   SELECT summary_descendants.root_id, child.id, summary_descendants.depth + 1
   FROM summary_descendants
   JOIN tasks_tasks parent ON parent.id = summary_descendants.id
   JOIN tasks_tasks child ON child.parent_id = parent.id
+  WHERE child.id <> summary_descendants.root_id
 )
 SELECT summary_descendants.root_id,
        summary_descendants.depth,
@@ -484,12 +485,13 @@ ORDER BY sort_cursor ASC`;
     const sql = `WITH RECURSIVE ready_frontier_scope(root_id, id) AS (
   SELECT ? AS root_id, child.id
   FROM tasks_tasks child
-  WHERE child.parent_id = ?
+  WHERE child.parent_id = ? AND child.id <> child.parent_id
   UNION ALL
   SELECT ready_frontier_scope.root_id, child.id
   FROM ready_frontier_scope
   JOIN tasks_tasks parent ON parent.id = ready_frontier_scope.id
   JOIN tasks_tasks child ON child.parent_id = parent.id
+  WHERE child.id <> ready_frontier_scope.root_id
 )
 SELECT ready_frontier_scope.root_id,
        t.id,

@@ -358,6 +358,8 @@ describe('SqliteWorkGraphContainmentQueryService', () => {
 
     expect(db.prepared).toHaveLength(1);
     expect(db.prepared[0]?.sql).toContain('WITH RECURSIVE summary_descendants');
+    expect(db.prepared[0]?.sql).toContain('child.id <> child.parent_id');
+    expect(db.prepared[0]?.sql).toContain('child.id <> summary_descendants.root_id');
     expect(db.prepared[0]?.sql).not.toContain('task_relations');
     expect(result.direct.total).toBe(2);
     expect(result.direct.byStatus).toEqual({ blocked: 1, done: 1 });
@@ -454,6 +456,8 @@ describe('SqliteWorkGraphContainmentQueryService', () => {
 
     expect(db.prepared).toHaveLength(1);
     expect(db.prepared[0]?.sql).toContain('ready_frontier_scope');
+    expect(db.prepared[0]?.sql).toContain('child.id <> child.parent_id');
+    expect(db.prepared[0]?.sql).toContain('child.id <> ready_frontier_scope.root_id');
     expect(db.prepared[0]?.sql).toContain('t.role = ?');
     expect(db.prepared[0]?.params).toEqual(['E1', 'E1', 'worker']);
     expect(result.groups.ready.map((task) => task.id)).toEqual(['T-ready']);

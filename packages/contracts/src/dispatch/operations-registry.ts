@@ -447,7 +447,7 @@ export const OPERATIONS: OperationDef[] = [
         name: 'role',
         type: 'string',
         required: false,
-        description: 'Optional assignee/role lane filter',
+        description: 'Optional task kind filter (stored role, e.g. work or bug)',
       },
     ] satisfies ParamDef[],
     mcpExposed: true,

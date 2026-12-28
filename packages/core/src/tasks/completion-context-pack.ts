@@ -99,6 +99,7 @@ async function collectRelatedTasks(
   relationDepth: number,
 ): Promise<{ task: Task; relatedTasks: Task[] }> {
   const task = await accessor.loadSingleTask(taskId);
+  // @sync-invariant none:local-only no task to evaluate in this read-only project query
   if (!task) throw new Error(`Task ${taskId} not found`);
 
   const tasks = new Map<string, Task>([[task.id, task]]);
@@ -132,7 +133,10 @@ export async function buildCompletionContextPack(
   options: CompletionContextPackOptions = {},
 ): Promise<CompletionContextPack> {
   const limit = clampPositiveInteger(options.limit, DEFAULT_LIMIT);
-  const relationDepth = clampPositiveInteger(options.relationDepth, DEFAULT_RELATION_DEPTH);
+  const relationDepth =
+    options.relationDepth === 0
+      ? 0
+      : clampPositiveInteger(options.relationDepth, DEFAULT_RELATION_DEPTH);
   const { task, relatedTasks } = await collectRelatedTasks(taskId, accessor, relationDepth);
   const relatedTaskMap = new Map(relatedTasks.map((task) => [task.id, task]));
   const relatedTaskIds = relatedTasks.map((task) => task.id);

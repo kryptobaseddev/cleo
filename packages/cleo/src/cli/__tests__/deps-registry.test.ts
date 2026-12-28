@@ -59,6 +59,17 @@ it('renders a containment page even if its parent is on a previous page', () => 
   );
 });
 
+it('T16213 discovers each workgraph read and resolves the required task scope', () => {
+  const entry = COMMAND_TOOL_INDEX.find((command) => command.name === 'workgraph');
+  expect(entry?.dispatches).toEqual(
+    expect.arrayContaining(['tasks.rollup', 'tasks.frontier', 'tasks.completion.evaluate']),
+  );
+  for (const op of ['rollup', 'frontier', 'completion.evaluate']) {
+    const scope = op === 'completion.evaluate' ? 'taskId' : 'rootId';
+    expect(resolve('query', 'tasks', op)?.def.requiredParams).toEqual([scope]);
+  }
+});
+
 it('discovers the optional containment reader on tree and requires a root', () => {
   expect(COMMAND_TOOL_INDEX.find((entry) => entry.name === 'tree')?.dispatches).toEqual([
     'tasks.tree',
