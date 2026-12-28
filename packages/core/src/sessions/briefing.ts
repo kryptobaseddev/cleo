@@ -1006,8 +1006,10 @@ async function composeBriefing(
       ]);
       const db = store.getDualScopeNativeDb(await store.openDualScopeDb('project', projectRoot));
       const since = new Date(Date.now() - RENUMBERED_DAYS * 86_400_000).toISOString();
-      for (const line of numberReportLines(numberReport(db, since)).slice(0, 5)) {
-        warnings.push(`W_SYNC_NUMBERS: ${line}`);
+      const lines = numberReportLines(numberReport(db, since));
+      for (const line of lines.slice(0, 5)) warnings.push(`W_SYNC_NUMBERS: ${line}`);
+      if (lines.length > 5) {
+        warnings.push(`W_SYNC_NUMBERS: ${lines.length - 5} more. Run cleo cloud conflicts --all`);
       }
     }
   } catch (error) {
