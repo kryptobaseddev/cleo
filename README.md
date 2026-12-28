@@ -20,17 +20,16 @@
 
 **The one plan and one memory for your coding agents.**
 
+Your coding agents don't share a plan or a memory. Every new tool or session
+starts from zero.
+
 Cleo is the system of record for your software project. Plan in one place,
 then work in Claude Code, Codex, Gemini or another coding agent. Switch
 providers and keep the same tasks, decisions and evidence.
 
-Tell your lead agent what you want. It splits the work, hands each part to an
-agent, and has another agent check the result. You keep the tools and
+Tell your lead agent what you want. It can split the work, hand parts to other
+agents and have another one check the result. You keep the tools and
 subscriptions you already have.
-
-> It's made me a 100x developer.
->
-> *The developer who built Cleo, and builds with it every day*
 
 ## Install
 
@@ -74,6 +73,10 @@ to manage devices and see which coding agents are working.
 | **What you get** | Tasks, memory, docs, code intelligence and multi-agent work | Your projects, devices and live agents in one place |
 | **Account** | None | `cleo login nexus`, or sign in at cleocode.dev |
 
+Inside a project, `cleo login nexus` offers to back that project up, encrypted, to
+your Cleo Nexus account. An agent that runs it without a terminal links and
+uploads the project without being asked.
+
 Cleo works fully without Nexus. Machines that run only Cleo don't talk to each
 other across networks.
 
@@ -85,8 +88,8 @@ Your agent normally runs these commands for you. This is what happens underneath
 cleo session start --scope global --name "first session"
 
 # Work is a tree: a saga at the root, epics under it, tasks under those.
-# By default every task needs at least 3 acceptance criteria, and an epic
-# needs 5 plus a description.
+# Aim for at least 3 acceptance criteria per task. An epic needs at least 5
+# plus a description.
 cleo saga create --title "Ship the auth hardening" \
   --acceptance "login is rate limited|sessions expire|both are documented"
 cleo add "Auth hardening" --type epic --parent T001 \
@@ -107,7 +110,9 @@ Then do the work and close it.
   (`cleo review packet <pr> --task T003`, then `cleo review verdict`), and
   merge on green CI. The merge sweep records the evidence and closes the task.
 - **Without a pull request:** `cleo done T003 --plan` names the evidence each
-  gate needs; record it with `cleo verify`, then `cleo complete T003`.
+  gate needs. Record it with `cleo verify`, have another agent check
+  `cleo review packet local --task T003` and record `cleo review verdict local`
+  for each criterion, then run `cleo complete T003`.
 
 Finish with `cleo memory observe "<what you learned>" --title "<short title>"`
 and `cleo session end --note "<handoff>"`. The next session starts with

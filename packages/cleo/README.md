@@ -2,6 +2,8 @@
 
 **The one plan and one memory for your coding agents.**
 
+Your coding agents don't share a plan or a memory. Every new tool or session starts from zero.
+
 Cleo is a provider-independent system of record for software projects. Set the plan in one place and give every coding agent the same tasks, decisions and evidence. Your agents keep working in the tools you choose.
 
 [Install and set up Cleo](https://cleocode.dev/#install) · [npm](https://www.npmjs.com/package/@cleocode/cleo) · [Source code](https://github.com/kryptobaseddev/cleo)
@@ -25,7 +27,7 @@ cleo saga create --title "Ship the auth hardening" --acceptance "login is rate l
 cleo next
 ```
 
-To see your projects and coding agents on the web and on your phone, run `cleo login nexus` and open [Cleo Nexus](https://cleocode.dev/overview). The local CLI works without an account.
+To see your projects and coding agents on the web and on your phone, run `cleo login nexus` and open [Cleo Nexus](https://cleocode.dev/overview). Inside a project it offers to back that project up, encrypted, to your Cleo Nexus account. The local CLI works without an account.
 
 ## Finding commands
 
