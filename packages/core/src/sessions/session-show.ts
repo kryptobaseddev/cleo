@@ -6,10 +6,11 @@
  * @task T1450 — normalized (projectRoot, params) signature
  */
 
-import type { Session, SessionShowParams } from '@cleocode/contracts';
+import type { Session, SessionAutoEnd, SessionShowParams } from '@cleocode/contracts';
 import { ExitCode } from '@cleocode/contracts/exit-codes.js';
 import { CleoError } from '../errors.js';
 import { getTaskAccessor } from '../store/data-accessor.js';
+import { readAutoEnd } from './auto-end.js';
 
 /**
  * Show a specific session by ID.
@@ -19,13 +20,14 @@ import { getTaskAccessor } from '../store/data-accessor.js';
 export async function showSession(
   projectRoot: string,
   params: SessionShowParams,
-): Promise<Session> {
+): Promise<Session & { autoEnd?: SessionAutoEnd }> {
   const accessor = await getTaskAccessor(projectRoot);
   const sessions = await accessor.loadSessions({ id: params.sessionId });
 
   const session = sessions.find((s) => s.id === params.sessionId);
   if (session) {
-    return session;
+    const autoEnd = readAutoEnd(session);
+    return autoEnd ? { ...session, autoEnd } : session;
   }
 
   throw new CleoError(ExitCode.SESSION_NOT_FOUND, `Session '${params.sessionId}' not found`);

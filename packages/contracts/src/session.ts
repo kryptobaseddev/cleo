@@ -93,6 +93,18 @@ export interface SessionTaskWork {
   setAt: string | null;
 }
 
+/** How CLEO ended a session nobody asked it to end (T16284). */
+export interface SessionAutoEnd {
+  /** Why. */
+  reason: string;
+  /** The command that did it: its verbs and flag names, without values. */
+  command: string;
+  /** The session that ran the command, when it was bound to one. */
+  bySession?: string;
+  /** ISO 8601 time, equal to the session's `endedAt`. */
+  at: string;
+}
+
 /** Session domain type — plain interface aligned with Drizzle sessions table. */
 export interface Session {
   /** Unique session identifier (e.g. `"ses_20260401..."`) . */

@@ -68,6 +68,7 @@ import {
   updateSession,
 } from '../store/session-store.js';
 import { isClosedClaimHolder, taskClaimLeaseMs } from '../store/task-claim.js';
+import { autoEndNote } from './auto-end.js';
 import { generateSessionId } from './session-id.js';
 import {
   bindingProcess,
@@ -934,6 +935,7 @@ async function closeOrphans(
             notes: [
               ...(fresh.notes ?? []),
               `Closed by CLEO (${reason}); continuation derived from audit, claims, commits and PRs.`,
+              autoEndNote({ reason, at: closedAt }),
             ],
           },
           projectRoot,
@@ -1001,7 +1003,10 @@ async function closeOrphans(
 }
 
 /** Of `taskIds`, the open ones no session holds: what can still be adopted. */
-async function adoptableTasks(projectRoot: string, taskIds: readonly string[]): Promise<string[]> {
+export async function adoptableTasks(
+  projectRoot: string,
+  taskIds: readonly string[],
+): Promise<string[]> {
   if (taskIds.length === 0) return [];
   const { and, inArray, isNull, notInArray } = await import('drizzle-orm');
   const { TERMINAL_TASK_STATUSES } = await import('@cleocode/contracts/status-registry.js');
@@ -1787,7 +1792,16 @@ async function startImplicitSessionLocked(
       [],
     );
     if (bound === null || bound.length === 0) {
-      await updateSession(id, { status: 'ended', endedAt: startedAt }, projectRoot);
+      const reason = 'another process bound this terminal first';
+      await updateSession(
+        id,
+        {
+          status: 'ended',
+          endedAt: startedAt,
+          notes: [IMPLICIT_SESSION_NOTE, autoEndNote({ reason, at: startedAt })],
+        },
+        projectRoot,
+      );
       if (bound === null) return joinWinner(projectRoot, keys, closed);
       return null;
     }
@@ -1851,9 +1865,16 @@ export async function supersedeImplicitSession(
   sessionId: string,
 ): Promise<string[]> {
   const held = (await heldTasks(projectRoot, sessionId)).map((t) => t.id);
+  const at = new Date().toISOString();
+  const reason = 'implicit session replaced by an explicit session start of the same caller';
+  const notes = (await getSession(sessionId, projectRoot))?.notes ?? [];
   await updateSession(
     sessionId,
-    { status: 'ended', endedAt: new Date().toISOString() },
+    {
+      status: 'ended',
+      endedAt: at,
+      notes: [...notes, autoEndNote({ reason, at })],
+    },
     projectRoot,
   );
   await unbindSessionTerminals(sessionId, projectRoot);
