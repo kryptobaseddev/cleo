@@ -556,6 +556,8 @@ export function applyRunUndo(
 }
 
 function setPruneFlag(db: DatabaseSync, ids: readonly string[], flag: 0 | 1): void {
+  // A store that never ran the drizzle-brain lineage has no such column (T13719).
+  if (ids.length === 0) return;
   db.prepare(
     `UPDATE ${q('brain_observations')} SET prune_candidate = ? WHERE id IN (SELECT value FROM json_each(?))`,
   ).run(flag, JSON.stringify(ids));

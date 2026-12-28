@@ -11,6 +11,7 @@ import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import type { DatabaseSync } from 'node:sqlite';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { ensureFts5Tables } from '../../../memory/brain-search.js';
 import { _resetDualScopeDbCache, openDualScopeDbAtPath } from '../../dual-scope-db.js';
 import { openCleoDbSnapshot } from '../../open-cleo-db.js';
 import { finishCaptureFrame, openCaptureFrame, setCaptureEnabled } from '../capture.js';
@@ -33,6 +34,9 @@ beforeEach(async () => {
   dbPath = join(dir, 'project', '.cleo', 'cleo.db');
   const handle = await openDualScopeDbAtPath('project', dbPath);
   db = handle.db.$client as DatabaseSync;
+  // Added by the drizzle-brain lineage (T13719), which this opener does not run.
+  db.exec('ALTER TABLE brain_observations ADD COLUMN prune_candidate INTEGER DEFAULT 0');
+  ensureFts5Tables(db);
   setCaptureEnabled(db, 'project', true, { schemaRoot: SYNC_SCHEMA });
   db.exec("INSERT INTO _sync_meta (key, value, updated_at) VALUES ('undo_enabled', '1', '')");
   for (const id of ['O-1', 'O-2', 'O-3']) observation(id);
