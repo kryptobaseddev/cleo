@@ -1,7 +1,7 @@
 /**
  * Builds one synthetic project store and one synthetic global store for the
- * AKB memory pilot tests: every planned table filled, and every awkward row
- * findable by name (T16116).
+ * AKB memory pilot tests: every planned table that accepts a row filled, and
+ * every awkward row findable by name (T16116).
  *
  * The stores come from CLEO's own opening code; only the rows are made here.
  * The table plan decides which tables need rows, so a newly planned table
@@ -453,6 +453,29 @@ function templates(src: Source): Readonly<Record<string, Template>> {
     relation_type: i === 0 ? 'supersedes' : 'related',
   });
   const adrTask: Template = (i) => ({ adr_id: key('adr', i), task_id: TASK, link_type: 'related' });
+  // A table and its older name, which the product no longer writes, hold the same rows.
+  const stickyTag: Template = (i) => ({ sticky_id: key('note', i), tag: 'synthetic' });
+  const session: Template = (i) => ({
+    id: key('session', i),
+    name: 'synthetic session',
+    agent: AGENT,
+    started_at: iso(ms(i)),
+    last_activity: iso(ms(i)),
+    ...ended(i, { status: 'ended', ended_at: iso(ms(i) + 3_600_000) }),
+  });
+  const handoff: Template = (i) => ({
+    id: i + 1,
+    session_id: key('session', i),
+    handoff_json: JSON.stringify({ note: src.text(`handoff:${i}`) }),
+    created_at: at(i),
+  });
+  const releaseLink: Template = (i) => ({
+    brain_entry_id: memory('brain_decisions', i),
+    release_id: key('release', i),
+    link_type: 'documented-in',
+    created_at: iso(ms(i)),
+    created_by: AGENT,
+  });
 
   return {
     // Memory, beside the four typed tables that have cases of their own
@@ -464,7 +487,8 @@ function templates(src: Source): Readonly<Record<string, Template>> {
       updated_at: later(i),
       ...ended(i, { status: 'archived' }),
     }),
-    brain_sticky_tags: (i) => ({ sticky_id: key('note', i), tag: 'synthetic' }),
+    brain_sticky_tags: stickyTag,
+    sticky_tags: stickyTag,
     brain_attention: (i) => ({
       id: key('attention', i),
       content: src.text(`attention:${i}`),
@@ -524,20 +548,10 @@ function templates(src: Source): Readonly<Record<string, Template>> {
       seq: 1,
       ts: iso(ms(i)),
     }),
-    tasks_sessions: (i) => ({
-      id: key('session', i),
-      name: 'synthetic session',
-      agent: AGENT,
-      started_at: iso(ms(i)),
-      last_activity: iso(ms(i)),
-      ...ended(i, { status: 'ended', ended_at: iso(ms(i) + 3_600_000) }),
-    }),
-    tasks_session_handoff_entries: (i) => ({
-      id: i + 1,
-      session_id: key('session', i),
-      handoff_json: JSON.stringify({ note: src.text(`handoff:${i}`) }),
-      created_at: at(i),
-    }),
+    tasks_sessions: session,
+    sessions: session,
+    tasks_session_handoff_entries: handoff,
+    session_handoff_entries: handoff,
     // Row 1 is retired by row 0, as a lead's directive is.
     tasks_lead_records: (i) => ({
       id: key('directive', i),
@@ -743,13 +757,8 @@ function templates(src: Source): Readonly<Record<string, Template>> {
     tasks_adr_relations: adrRelation,
     adr_task_links: adrTask,
     tasks_adr_task_links: adrTask,
-    tasks_brain_release_links: (i) => ({
-      brain_entry_id: memory('brain_decisions', i),
-      release_id: key('release', i),
-      link_type: 'documented-in',
-      created_at: iso(ms(i)),
-      created_by: AGENT,
-    }),
+    tasks_brain_release_links: releaseLink,
+    brain_release_links: releaseLink,
 
     // Messages
     conduit_conversations: (i) => ({
@@ -951,40 +960,59 @@ const insertSql = (table: string, row: Row): string => {
 };
 
 /**
- * Every planned memory or document table of a store, frozen copies and the
- * inner tables of search indexes aside.
+ * Why no row can enter a table: the message of a trigger that aborts every
+ * insert. A trigger with a condition refuses some rows only, so it does not count.
+ */
+function refusalOf(db: DatabaseSync, table: string): string | null {
+  const always =
+    /\sBEFORE INSERT ON \S+\s+(?:FOR EACH ROW\s+)?BEGIN\s+SELECT RAISE\(\s*ABORT,\s*'((?:[^']|'')*)'\s*\);\s*END$/i;
+  const triggers = db
+    .prepare("SELECT sql FROM sqlite_master WHERE type = 'trigger' AND tbl_name = ?")
+    .all(table) as Array<{ sql: string }>;
+  for (const { sql } of triggers) {
+    const message = always.exec(sql)?.[1];
+    if (message !== undefined) return message.replaceAll("''", "'");
+  }
+  return null;
+}
+
+/**
+ * Every planned memory or document table of a store, frozen copies included and
+ * the inner tables of search indexes aside.
  *
  * @param db - A synthetic store.
  * @param scope - Which of the two it is.
- * @returns Names, sorted, and whether this file makes the rows or the product does.
+ * @returns Names, sorted; whether this file makes the rows; and the reason the
+ *   store gives when it refuses every row, else `null`.
  */
 export function plannedTables(
   db: DatabaseSync,
   scope: TableScope,
-): Array<{ name: string; needsTemplate: boolean }> {
+): Array<{ name: string; needsTemplate: boolean; refuses: string | null }> {
   const tables = db
     .prepare("SELECT name, sql FROM sqlite_master WHERE type = 'table' ORDER BY name")
     .all() as Array<{ name: string; sql: string | null }>;
-  const planned: Array<{ name: string; needsTemplate: boolean }> = [];
+  const planned: ReturnType<typeof plannedTables> = [];
   for (const { name, sql } of tables) {
     const plan = memoryTablePlan(scope, name);
     // A table the plan does not know is the plan's own test to report.
     if (!plan || plan.dates === null) continue;
     const known = classifyTable(scope, name);
-    // Frozen copies refuse writes, and their live twin is planned itself.
-    if (known.kind === 'entry' && known.entry.status === 'frozen-legacy') continue;
     const virtual = /^CREATE VIRTUAL/i.test(sql ?? '');
     // The parts of a search index follow the index.
     if (known.kind === 'pattern' && !virtual) continue;
     // Body links come from the document writer, search rows from their triggers.
     const product = virtual || plan.home === 'derived' || name === 'docs_wikilinks';
-    planned.push({ name, needsTemplate: !product });
+    // Of the frozen copies only those of the documents refuse writes (store/twin-collapse.ts).
+    const refuses = refusalOf(db, name);
+    planned.push({ name, needsTemplate: !product && refuses === null, refuses });
   }
   return planned;
 }
 
 /**
- * Planned tables that hold no row. The build ends by requiring none.
+ * Planned tables that hold no row. The build ends by requiring that only those
+ * that refuse every row are empty.
  *
  * @param db - A synthetic store.
  * @param scope - Which of the two it is.
@@ -1022,10 +1050,14 @@ function fill(db: DatabaseSync, src: Source, count: number): Map<string, Synthet
   withImmediateTransaction(db, () => {
     db.exec('PRAGMA defer_foreign_keys = ON');
     if (src.scope === 'project') {
-      // The bare ADR links refer to a task.
+      // The bare ADR links refer to a task, and the bare release links to a release.
       const created_at = sqlText(SYNTHETIC_EPOCH_MS);
       const task = { id: TASK, title: 'Synthetic task', status: 'pending', created_at };
       db.prepare(insertSql('tasks', task)).run(...Object.values(task));
+      for (const [i, stage] of STAGES.entries()) {
+        const release = { id: `synthetic-release-${stage}`, version: `2026.1.${i}`, created_at };
+        db.prepare(insertSql('releases', release)).run(...Object.values(release));
+      }
     }
     for (const [table, name, inserted] of rows) {
       db.prepare(insertSql(table, inserted)).run(...Object.values(inserted));
@@ -1130,7 +1162,8 @@ function requireEmptyDirectory(dir: string): string {
  * @param options - Where, from what seed and how large.
  * @returns The paths and the named rows.
  * @throws When the directory is missing, a link or not empty, when the project
- *   would resolve to any other store, or when a planned table got no row.
+ *   would resolve to any other store, or when a planned table that accepts rows
+ *   got none.
  */
 export async function buildSyntheticStores(
   options: SyntheticStoreOptions,
@@ -1153,7 +1186,10 @@ export async function buildSyntheticStores(
     const named = fill(db, src, options.rows);
     buildTree(db, src);
     await finish?.(src, named);
-    const empty = emptyPlannedTables(db, scope);
+    const refusing = plannedTables(db, scope).filter(({ refuses }) => refuses !== null);
+    const empty = emptyPlannedTables(db, scope).filter(
+      (table) => !refusing.some(({ name }) => name === table),
+    );
     if (empty.length > 0) {
       throw new Error(`synthetic ${scope} store: planned tables left empty: ${empty.join(', ')}`);
     }
