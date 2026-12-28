@@ -349,7 +349,13 @@ export function probeBackgroundJob(
   if (job.pid === null) return unverified;
   const alive = probe.isAlive(job.pid);
   if (alive === false) return { ...job, state: 'gone', goneReason: 'exited', nonDurable };
-  if (!alive || !job.pidStart) return unverified;
+  if (!alive) return unverified;
+  // v2026.12.19 stored no start time.
+  if (!job.pidStart)
+    return {
+      ...unverified,
+      unknownReason: `pid ${job.pid} is alive, but its start time was not recorded, so it may be another program`,
+    };
   const start = probe.startedAt?.(job.pid);
   if (!start) return unverified;
   return start === job.pidStart
@@ -557,7 +563,10 @@ export function isRestartCandidate(job: SessionBackgroundJobStatus): boolean {
  */
 export function inspectBackgroundJob(job: SessionBackgroundJobStatus): SessionJobInspection {
   const { id, purpose, pid, sessionId, state, goneReason, nonDurable, restartHold } = job;
-  const view = { id, purpose, pid, sessionId, state, goneReason, nonDurable, restartHold };
+  const view = {
+    ...{ id, purpose, pid, sessionId, state, goneReason, nonDurable, restartHold },
+    ...(job.unknownReason && { unknownReason: job.unknownReason }),
+  };
   if (restartHold === undefined) return view;
   const { kind, owner, target, host, remoteId, registeredAt } = job;
   return {

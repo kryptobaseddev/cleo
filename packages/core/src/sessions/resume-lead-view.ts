@@ -11,13 +11,14 @@ import type {
   ResumeLeadOmission,
   ResumeLeadView,
 } from '@cleocode/contracts/resume.js';
+import { cutChanges } from '../tasks/owner-ask.js';
 import { DIRECTIVE_BUDGET_BYTES, holdExcerpts, holdsWarning } from './handoff.js';
 import { unshownHolds } from './task-holds.js';
 
 /** Ceiling for the lead view, in UTF-8 bytes of JSON. */
 export const RESUME_LEAD_BYTES = 4096;
 
-/** Ceiling when the action, holds and blockers leave no room under {@link RESUME_LEAD_BYTES}. */
+/** Ceiling when the action, holds and blockers leave no room under {@link RESUME_LEAD_BYTES}, for a root note included. */
 export const RESUME_LEAD_MAX_BYTES = 8192;
 
 /** A source note before it is cut: its text and the command that prints it whole. */
@@ -381,6 +382,7 @@ function build(
     }),
     ...(source.crashedSessions && { crashedSessions: source.crashedSessions }),
     ...(kept.action && { savedNextAction: kept.action }),
+    ...(source.changedSinceSave && { changedSinceSave: source.changedSinceSave }),
     ...(source.newCheckpoint && { newCheckpoint: source.newCheckpoint }),
     ...(source.pendingQuestions && { pendingQuestions: source.pendingQuestions }),
     ...(source.historicalContext && {
@@ -452,6 +454,25 @@ function build(
  * @returns The view, never above the ceiling in its `budget`.
  */
 export function fitLeadView(source: LeadViewSource): ResumeLeadView {
+  const { changedSinceSave: changed } = source;
+  if (!changed?.items.length) return fitTotal(source);
+  const listed = (rows: number) =>
+    fitTotal({
+      ...source,
+      changedSinceSave: cutChanges(changed, rows),
+    });
+  // The count always stays. A row never costs a hold, a blocker or the status.
+  const bare = listed(0);
+  const firm = ({ status, savedNextAction, holds, blockers }: ResumeLeadView) =>
+    JSON.stringify([status, savedNextAction, holds, blockers]);
+  for (const rows of [changed.items.length, 1]) {
+    const view = listed(rows);
+    if (firm(view) === firm(bare)) return view;
+  }
+  return bare;
+}
+
+function fitTotal(source: LeadViewSource): ResumeLeadView {
   const view = fitSource(source);
   if (!source.holdsTotal || view.budget.limitBytes === RESUME_LEAD_BYTES) return view;
   // The board gives the total too. It never costs a text, a note or a PR head here.
@@ -533,7 +554,19 @@ function fitSource(source: LeadViewSource): ResumeLeadView {
     : [RESUME_LEAD_BYTES, RESUME_LEAD_MAX_BYTES]) {
     if (limit === RESUME_LEAD_MAX_BYTES) source = { ...source, ...source.brief };
     for (const step of [...STEPS, BARE])
-      if (fits({ ...whole, step, heads }, limit)) return withJobs({ ...whole, step, heads }, limit);
+      if (fits({ ...whole, step, heads }, limit)) {
+        // A bare "…" says nothing. Print text past the first ceiling, with 1 KB left for what is added later.
+        const text =
+          limit === RESUME_LEAD_BYTES &&
+          source.directives.some((note) => noteOf(note, step[0]).text === '…') &&
+          STEPS.find(
+            (roomy) =>
+              roomy[0] && fits({ ...whole, step: roomy, heads }, RESUME_LEAD_MAX_BYTES - 1024),
+          );
+        return text
+          ? withJobs({ ...whole, step: text, heads }, RESUME_LEAD_MAX_BYTES)
+          : withJobs({ ...whole, step, heads }, limit);
+      }
     if (fits({ ...whole, step: BARE }, limit)) return withJobs({ ...whole, step: BARE }, limit);
   }
 
@@ -738,6 +771,7 @@ export function leadViewIncomplete(view: ResumeLeadView): string[] {
   if (view.incumbent.state !== 'live') gaps.add('incumbent');
   if (!view.cursor) gaps.add('cursor');
   if (view.pendingQuestions?.count === null) gaps.add('owner questions');
+  if (view.changedSinceSave?.count === null) gaps.add('decision changes');
   if (view.reviewChildTasks === 'incomplete' || view.reviewChildTasks?.more)
     gaps.add('child task updates');
   const governed = view.workers?.governed;

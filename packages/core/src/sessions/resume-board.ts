@@ -86,7 +86,12 @@ import { claimClockNow, derivedStatusSqlAt, liveClaimSqlParts } from '../store/t
 import { failOnLeaseRefusal } from '../store/writer-lease.js';
 import { nearestEpicWithClause } from '../tasks/hierarchy.js';
 import type { TrainPr } from '../tasks/merge-train.js';
-import { OWNER_DECISION_LABEL, openOwnerQuestionIds } from '../tasks/owner-ask.js';
+import {
+  cutChanges,
+  decisionsChangedSince,
+  OWNER_DECISION_LABEL,
+  openOwnerQuestionIds,
+} from '../tasks/owner-ask.js';
 import {
   aggregateProjectHandoff,
   handoffCuts,
@@ -968,6 +973,7 @@ export interface ResumeLeadBoard
   localOrca?: typeof workerLookup;
   governed?: NonNullable<ResumeLeadView['workers']>['governed'];
   reviewChildTasks?: ResumeLeadView['reviewChildTasks'];
+  changedSinceSave?: ResumeLeadView['changedSinceSave'];
   checkpointAge?: ResumeLeadCheckpointAge;
   ownerWait?: ResumeLeadCheckpointAge['ownerWait'];
   omittedFields?: string[];
@@ -1649,9 +1655,41 @@ async function readLeadBoard(
     }
     return board;
   };
-  const board = all.length
-    ? await fitLeadDirectives((fit) => render(fitDirectives(all, lead, fit), fit.otherBytes === 0))
-    : await render();
+  /** Say what the saved action may no longer know. Only hints make way, never a hold or note. */
+  const withChanges = (page: ResumeLeadBoard): ResumeLeadBoard => {
+    const changed = input.changes?.changed;
+    if (!changed) return page;
+    const recheckCursor =
+      page.recheckCursor &&
+      `lead.${hash('sha256', JSON.stringify([page.recheckCursor, changed]), 'base64url')}`;
+    const limit = leadByteLimit(
+      page.incumbent.state === 'live' ? page.incumbent.liveness?.heartbeat_age_s : undefined,
+    );
+    const terse = { ...page, guidance: undefined, localOrca: undefined };
+    for (const rows of [changed.items.length, 1, 0])
+      for (const base of [page, terse]) {
+        const next = { ...base, recheckCursor, changedSinceSave: cutChanges(changed, rows) };
+        if (Buffer.byteLength(JSON.stringify(next)) <= limit) return next;
+      }
+    // The shorter reason pays for the count.
+    const last = {
+      ...terse,
+      mcp: undefined,
+      recheckCursor,
+      changedSinceSave: { count: changed.count, items: [] },
+      leadTransfer: { ...page.leadTransfer, reason: 'No takeover.' },
+    };
+    if (Buffer.byteLength(JSON.stringify(last)) <= limit) return last;
+    // Without the count the page is incomplete, so it gives no cursor to confirm.
+    return { ...page, recheckCursor: null };
+  };
+  const board = withChanges(
+    all.length
+      ? await fitLeadDirectives((fit) =>
+          render(fitDirectives(all, lead, fit), fit.otherBytes === 0),
+        )
+      : await render(),
+  );
   // Bare resume fits standing directives independently, against the same sources.
   const plain = async () => (all.length ? render() : board);
   /** Add registered jobs in the bytes the finished board left, and bind its cursor to them. */
@@ -1746,6 +1784,7 @@ async function readLeadBoard(
   return {
     board: withChildReports(),
     reviewChildTasks: reports?.reviewChildTasks,
+    changes: input.changes,
     anchors: input.a,
     cloud: input.cloud,
     governed: governed?.summary,
@@ -2408,6 +2447,13 @@ async function leadInputs(
       newCheckpoint(projectRoot, saved || undefined, rootIds, live ?? undefined, true),
     pages,
     questions,
+    changes:
+      found.handoff &&
+      decisionsChangedSince(
+        db,
+        found.savedAt ?? null,
+        [found.handoff.savedNextAction, ...found.handoff.blockers].join(' '),
+      ),
     target,
     observation: seat.incumbent,
     notice,
@@ -2857,6 +2903,16 @@ async function projectLeadSnapshot(
   if (live && prCheck.state === 'live') {
     const verified = typed.success && !('kind' in typed.data);
     prCheck.savedQueue = compareLeadQueue(notes, live, verified ? continuation : undefined);
+  }
+  const outdated = input.changes?.outdated;
+  if (outdated && typed.success && !holds) {
+    result.handoffState = 'drifted';
+    refuse({
+      // @sync-invariant none:local-only A passive read refuses an action that rests on a replaced decision.
+      code: 'E_VALIDATION',
+      ...outdated,
+    });
+    return listIfFits(incomplete());
   }
   // Bind the actual projection, including a refusal at the byte boundary.
   // Never displace source notes to fit a duplicate payload or a cursor.
@@ -3807,9 +3863,11 @@ async function leadResumeView(
   const withheld = board.roots.flatMap((row) => (row.withheld ? [row.id] : []));
   const tooLong =
     withheld.length > 0 && !handoff.success && handoff.error.message === handoffTooLarge;
+  const outdated = read.changes?.outdated?.message;
   const reason = handoff.success
     ? undefined
     : [
+        outdated && !handoff.error.message.includes(outdated) && outdated,
         prCheck.state === 'unavailable' &&
           'GitHub could not be read, so open PR heads are unchecked.',
         tooLong && `Notes too long to check: ${withheld.join(', ')}.`,
@@ -3863,6 +3921,7 @@ async function leadResumeView(
         }),
     ...(board.newCheckpoint && { newCheckpoint: board.newCheckpoint }),
     ...(board.pendingQuestions && { pendingQuestions: board.pendingQuestions }),
+    ...(read.changes && { changedSinceSave: read.changes.changed }),
     ...(context && !ambiguous?.read && { historicalContext: { text: context, read: handoffRead } }),
     ...('nextQueue' in saved && { nextQueue: saved.nextQueue }),
     status: ambiguous
@@ -3871,7 +3930,7 @@ async function leadResumeView(
         ? missingSessions || unresolvedHolds || unreadable
           ? 'partial'
           : 'checked'
-        : superseded
+        : superseded && handoff.error.details !== 'decision-replaced'
           ? 'superseded'
           : 'unconfirmed',
     ...(reason && { statusReason: reason }),
