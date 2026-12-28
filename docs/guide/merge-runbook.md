@@ -267,12 +267,12 @@ learned. Both are recorded where an operator can see them.
   The **Preflight test decision** in the run summary and **Preflight evidence**
   in the bump-PR body list the Node versions tested and link the reused main run,
   if any.
-- **Native binary reuse.** cant-napi (8 triples + WASI) and worktree-napi
-  (4 triples) are stamped with a native SOURCE hash
-  (`node scripts/native-source-hash.mjs cant|worktree`) instead of the commit
+- **Native binary reuse.** cant-napi (8 triples + WASI), worktree-napi
+  (4 triples) and the native CLI clients (5 platforms) are stamped with a native SOURCE hash
+  (`node scripts/native-source-hash.mjs cant|worktree|warm`) instead of the commit
   SHA. A verified bundle is cached under that hash (`cant-napi-bundle-v1-<hash>`,
-  `worktree-napi-bundle-v1-<hash>`); a release whose native source is unchanged
-  restores it and skips the native builds. The publish job recomputes both
+  `worktree-napi-bundle-v1-<hash>`, `cleo-warm-bundle-v1-<hash>`); a release whose native
+  source is unchanged restores it and skips the native builds. The publish job recomputes the
   hashes from the tagged commit and refuses any binary that lacks the stamp.
   To force a rebuild, delete the cache entry:
   `gh cache delete cant-napi-bundle-v1-<hash>`.

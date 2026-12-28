@@ -2838,14 +2838,20 @@ jobs:
     if: needs.changes.outputs.cant_napi == 'true' && needs.changes.outputs.draft != 'true'
     uses: ./.github/workflows/cant-napi-build.yml
 
+  # T16070: every main push, not only one that changes the client: a superseded
+  # main run is cancelled, and its successor's diff would not show the change.
+  # Unchanged source restores the cached bundle and builds nothing.
   warm-prebuild:
     needs: [ changes ]
-    if: needs.changes.outputs.warm_client == 'true' && needs.changes.outputs.draft != 'true' && needs.changes.outputs.version_only != 'true'
+    if: >-
+      needs.changes.outputs.draft != 'true' && needs.changes.outputs.version_only != 'true' &&
+      (needs.changes.outputs.warm_client == 'true' || (github.event_name == 'push' && github.ref == 'refs/heads/main'))
     uses: ./.github/workflows/cleo-warm-prebuild.yml
 
   # Install the same tarballs on both hosts, with the release's five clients.
   warm-pack:
-    needs: [ build, warm-prebuild ]
+    needs: [ changes, build, warm-prebuild ]
+    if: needs.changes.outputs.warm_client == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 12
     steps:
@@ -2872,6 +2878,7 @@ jobs:
         with:
           pattern: warm-*
           path: packages/cleo/bin/native
+          merge-multiple: true
       - name: Run native cleo show parity & safety tests (T15412)
         env:
           CLEO_TEST_NATIVE_BIN: ${{ github.workspace }}/packages/cleo/bin/native/warm-linux-x64/cleo-warm

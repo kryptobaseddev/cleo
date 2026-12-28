@@ -50,7 +50,16 @@ const MAX_SOCKET_PATH: usize = 103;
 #[cfg(unix)]
 const WARM_SOCKET_MAX_BYTES: usize = 64;
 
+/// Source hash (`scripts/native-source-hash.mjs warm`) CI builds this client
+/// from; the release refuses a client that lacks its own (T16070).
+static SOURCE_REV: &str = match option_env!("CLEO_WARM_SOURCE_REV") {
+    Some(rev) => rev,
+    None => "unversioned",
+};
+
 fn main() -> ExitCode {
+    // Keeps the otherwise unread hash in the stripped, LTO-built binary.
+    std::hint::black_box(SOURCE_REV);
     // With the pid, identifies this process even after its pid is recycled.
     let started_ms = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)

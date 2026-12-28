@@ -1,5 +1,12 @@
 name: Native warm clients
 
+# T16070: cached by NATIVE SOURCE, like worktree-napi-prebuild.yml. Every client
+# carries `node scripts/native-source-hash.mjs warm`; the `gate` job saves the
+# verified 5-platform bundle under that hash, and a run whose source is unchanged
+# restores it and starts no build (no macOS runner). ci.yml calls this on every
+# main push, so a tag run finds main's bundle. The release recomputes the hash
+# from the tagged commit and refuses a client that does not carry it.
+
 on:
   workflow_call:
 
@@ -7,8 +14,34 @@ permissions:
   contents: read
 
 jobs:
+  source-hash:
+    name: native source hash
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      hash: ${{ steps.hash.outputs.hash }}
+      hit: ${{ steps.probe.outputs.cache-hit }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Compute the native client source hash
+        id: hash
+        run: |
+          set -euo pipefail
+          hash="$(node scripts/native-source-hash.mjs warm)"
+          echo "hash=$hash" >> "$GITHUB_OUTPUT"
+          echo "::notice::native client source hash: $hash"
+      - name: Look up a verified bundle for this source
+        id: probe
+        uses: actions/cache/restore@v4
+        with:
+          path: native-bundle/warm
+          key: cleo-warm-bundle-v1-${{ steps.hash.outputs.hash }}
+          lookup-only: true
+
   build:
     name: ${{ matrix.platform }}
+    needs: source-hash
+    if: needs.source-hash.outputs.hit != 'true'
     timeout-minutes: 15
     strategy:
       matrix:
@@ -31,6 +64,7 @@ jobs:
           sudo apt-get install -y --no-install-recommends musl-tools
       - run: cargo build --locked --release --target ${{ matrix.target }} -p cleo-warm-client
         env:
+          CLEO_WARM_SOURCE_REV: ${{ needs.source-hash.outputs.hash }}
           CARGO_PROFILE_RELEASE_STRIP: symbols
           CARGO_PROFILE_RELEASE_LTO: fat
           CARGO_PROFILE_RELEASE_CODEGEN_UNITS: 1
@@ -43,8 +77,68 @@ jobs:
         run: |
           ls -lh target/${{ matrix.target }}/release/cleo-warm
           file target/${{ matrix.target }}/release/cleo-warm | grep -E 'static(-pie)? linked|statically linked'
+      # The artifact holds `warm-<platform>/<client>`, the layout of the cached
+      # bundle, so consumers download both the same way (merge-multiple).
+      - name: Stage the client under its platform directory
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p "native-bundle/warm/warm-${{ matrix.platform }}"
+          cp "target/${{ matrix.target }}/release/cleo-warm${{ runner.os == 'Windows' && '.exe' || '' }}" "native-bundle/warm/warm-${{ matrix.platform }}/"
       - uses: actions/upload-artifact@v4
         with:
           name: warm-${{ matrix.platform }}
-          path: target/${{ matrix.target }}/release/cleo-warm${{ runner.os == 'Windows' && '.exe' || '' }}
+          path: native-bundle/warm
+          if-no-files-found: error
+
+  # The only place a bundle enters or leaves the cache.
+  gate:
+    name: gate
+    needs: [ source-hash, build ]
+    if: always()
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    env:
+      SOURCE_HASH: ${{ needs.source-hash.outputs.hash }}
+      HIT: ${{ needs.source-hash.outputs.hit }}
+    steps:
+      - name: Every platform built (or a verified bundle exists)
+        run: |
+          if [[ "${{ needs.source-hash.result }}" != "success" ]]; then
+            echo "::error::could not compute the native client source hash"
+            exit 1
+          fi
+          if [[ "$HIT" != "true" && "${{ needs.build.result }}" != "success" ]]; then
+            echo "::error::native client build: ${{ needs.build.result }}"
+            exit 1
+          fi
+      - uses: actions/checkout@v4
+      - name: Restore the verified bundle (cache hit)
+        if: env.HIT == 'true'
+        uses: actions/cache/restore@v4
+        with:
+          path: native-bundle/warm
+          key: cleo-warm-bundle-v1-${{ env.SOURCE_HASH }}
+          fail-on-cache-miss: true
+      - name: Download this run's clients (cache miss)
+        if: env.HIT != 'true'
+        uses: actions/download-artifact@v4
+        with:
+          path: native-bundle/warm
+          pattern: warm-*
+          merge-multiple: true
+      - name: Every client present and built from this source
+        run: bash scripts/verify-warm-clients.sh native-bundle/warm "$SOURCE_HASH"
+      - name: Save the verified bundle under its source hash
+        if: env.HIT != 'true' && github.event_name != 'pull_request'
+        uses: actions/cache/save@v4
+        with:
+          path: native-bundle/warm
+          key: cleo-warm-bundle-v1-${{ env.SOURCE_HASH }}
+      - name: Publish the cached bundle as this run's artifact
+        if: env.HIT == 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: warm-bundle
+          path: native-bundle/warm
           if-no-files-found: error
