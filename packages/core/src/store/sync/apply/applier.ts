@@ -95,7 +95,14 @@ import {
   underHeldKeys,
   underLaterKeys,
 } from '../collision-settle.js';
-import { recordConflictOnce, recordConflicts, resolveHeldConflicts } from '../conflicts.js';
+import {
+  type ConflictSite,
+  heldRefusals,
+  recordConflictOnce,
+  recordConflicts,
+  reopenIndexRefusals,
+  resolveHeldConflicts,
+} from '../conflicts.js';
 import {
   clearFieldLeaves,
   type FieldFrontier,
@@ -725,6 +732,12 @@ function localValues(
   return out;
 }
 
+/** Where op `i` of a transaction is recorded: its index in the whole one, also when only some apply. */
+const siteOf = (st: StagedTxn, i: number): ConflictSite => ({
+  ...st.key,
+  opIdx: st.opIdx?.[i] ?? i,
+});
+
 /** Perform one decided op through the write API; returns the conflicts recorded. */
 function effect(
   db: DatabaseSync,
@@ -827,7 +840,7 @@ function effect(
             .map(([col, f]) => [col, f.value]),
         )
       : null;
-    recordConflicts(db, { ...st.key, opIdx }, out.conflicts, st.replicaId, nowIso, local);
+    recordConflicts(db, siteOf(st, opIdx), out.conflicts, st.replicaId, nowIso, local);
   }
   return out.conflicts.length;
 }
@@ -1098,7 +1111,7 @@ const voidWith = (
   conflict: MergeConflict,
 ): { readonly result: OpResult; readonly conflicts: number } => {
   if (!c.replay) {
-    recordConflicts(c.db, { ...c.st.key, opIdx }, [conflict], c.st.replicaId, c.nowIso);
+    recordConflicts(c.db, siteOf(c.st, opIdx), [conflict], c.st.replicaId, c.nowIso);
   } else {
     c.replay.onVoid?.([conflict]);
   }
@@ -2448,7 +2461,7 @@ function applyInPage(x: PageContext, staged: StagedTxn): InPageResult {
     if (plan.kind === 'pending' && plan.collision) {
       recordConflictOnce(
         db,
-        { ...st.key, opIdx: plan.collision.opIdx },
+        siteOf(st, plan.collision.opIdx),
         plan.collision.conflict,
         st.replicaId,
         nowIso,
@@ -2608,6 +2621,17 @@ export function applyStagedTxns(db: DatabaseSync, opts: ApplyStagedOptions): App
     opts.numberReport?.(db, NUMBERS_SINCE) ?? { renumbered: [], waiting: [] };
   const known = new Set(report().renumbered.map((r) => `${r.from}>${r.to}`));
   reopenRefusedSchema(db, opts.stream);
+  reopenIndexRefusals(db, opts.stream, (parts) =>
+    markTxns(db, parts, 'staged', { nowIso: new Date(now()).toISOString() }),
+  );
+  const refused = heldRefusals(db, opts.stream);
+  /** The rest of a transaction with a refused op was applied then: only that op has a turn. */
+  const onlyRefused = (st: StagedTxn): StagedTxn => {
+    const only = refused.get(`${st.key.seq}:${st.key.txnIdx}`);
+    if (!only) return st;
+    const opIdx = [...st.txn.ops.keys()].filter((i) => only.has(i));
+    return { ...st, opIdx, txn: { ...st.txn, ops: st.txn.ops.filter((_, i) => only.has(i)) } };
+  };
   inheritRetiredTxns(db, opts.scope, opts.replica);
   opts.seal?.();
   const sequencingOn = hasTable(db, '_sync_sequenced');
@@ -2639,7 +2663,7 @@ export function applyStagedTxns(db: DatabaseSync, opts: ApplyStagedOptions): App
       const prepare = (st: StagedTxn) =>
         followUidAliases(
           db,
-          withOpenedSecrets(withoutLocalColumns(st, defs), defs, opts.secrets),
+          withOpenedSecrets(withoutLocalColumns(onlyRefused(st), defs), defs, opts.secrets),
           defs,
         );
       let staged: StagedTxn[] = [];

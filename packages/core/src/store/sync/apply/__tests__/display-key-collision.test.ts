@@ -12,7 +12,7 @@ import { allocateNextTaskId } from '../../../../sequence/index.js';
 import { addTask } from '../../../../tasks/add.js';
 import { listConflicts } from '../../conflicts.js';
 import { listHeldOps, renumberedTask } from '../../held.js';
-import { numberReportLines } from '../../number-collisions.js';
+import { numberReport, numberReportLines } from '../../number-collisions.js';
 import {
   addChild,
   all,
@@ -201,10 +201,26 @@ describe('devices that allocated the same T number offline (T16060)', () => {
     const fb = await addChild(b, 'beta');
     const [win, lose, title] = fa < fb ? [a, b, 'beta'] : [b, a, 'alpha'];
     push(lose);
+    // A third device that has the losing task first names the same device.
+    const third = await device('c');
+    sync(third);
+    push(win);
+    expect(sync(third).numbers?.waiting).toEqual([
+      expect.objectContaining({ id: 'T002', own: false, device: `dev-${lose.id.slice(4, 8)}` }),
+    ]);
     // The winner's device has the other task waiting, and says which.
     expect(sync(win).numbers?.waiting).toEqual([
-      expect.objectContaining({ id: 'T002', title, own: false }),
+      expect.objectContaining({
+        id: 'T002',
+        title,
+        own: false,
+        device: `dev-${lose.id.slice(4, 8)}`,
+      }),
     ]);
+    const waits = numberReportLines(numberReport(win.db, '1970-01-01')).join();
+    expect(waits).toContain(
+      `Device dev-${lose.id.slice(4, 8)} must give its T002 a new number: update CLEO`,
+    );
     const given = sync(lose).numbers;
     const moved = all(lose, `SELECT id FROM tasks_tasks WHERE title = '${title}'`)[0]?.id as string;
     expect(given).toEqual({ renumbered: [{ from: 'T002', to: moved, title }], waiting: [] });
