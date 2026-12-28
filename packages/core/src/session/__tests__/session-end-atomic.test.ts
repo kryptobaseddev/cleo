@@ -1130,16 +1130,39 @@ describe('session end mailbox (T15648)', () => {
   });
 
   // One harness process: the parent and its subagent share the provider session.
-  it.each([
-    ['named', `${KEY}|agent:lead`, 'agent', 'lead'],
-    ['unnamed', KEY, 'provider', null],
-  ])('T16293: ends a %s subagent and never releases the mailbox of its parent', async (_who, key, kind, agent) => {
-    const PARENT = 'ses_20261224000001_abcdef';
-    exec('DELETE FROM session_terminal_bindings');
-    await setAgent(PARENT, MAILBOX);
-    bind(`${KEY}|agent:${MAILBOX}`, PARENT, 'agent');
-    bind(key, SID, kind);
-    if (!agent) exec(`UPDATE tasks_sessions SET agent_identifier = NULL WHERE id = '${SID}'`);
+  const PARENT = 'ses_20261224000001_abcdef';
+  const CHILD_OF_PARENT = `parent_session_id = '${PARENT}'`;
+  it.each<[who: string, parentName: string | null, setup: string[]]>([
+    [
+      'a named subagent',
+      MAILBOX,
+      [
+        `UPDATE session_terminal_bindings SET binding_key = '${KEY}|agent:lead', key_kind = 'agent' WHERE session_id = '${SID}'`,
+        `UPDATE tasks_sessions SET agent_identifier = 'lead' WHERE id = '${SID}'`,
+      ],
+    ],
+    ['an unnamed subagent', MAILBOX, []],
+    ['an unnamed subagent whose parent has another name', 'other-lead', []],
+    [
+      'an unnamed subagent of an unnamed parent',
+      null,
+      [`UPDATE tasks_sessions SET ${CHILD_OF_PARENT} WHERE id = '${SID}'`],
+    ],
+    [
+      'an unnamed subagent whose parent has ended',
+      MAILBOX,
+      [
+        `UPDATE tasks_sessions SET ${CHILD_OF_PARENT} WHERE id = '${SID}'`,
+        `UPDATE tasks_sessions SET status = 'ended' WHERE id = '${PARENT}'`,
+        `DELETE FROM session_terminal_bindings WHERE session_id = '${PARENT}'`,
+      ],
+    ],
+  ])('T16293: ends %s and never releases the mailbox of its parent', async (_who, parentName, setup) => {
+    await setAgent(PARENT, parentName ?? 'none');
+    if (parentName) bind(`${KEY}|agent:${parentName}`, PARENT, 'agent');
+    else exec(`UPDATE tasks_sessions SET agent_identifier = NULL WHERE id = '${PARENT}'`);
+    exec(`UPDATE tasks_sessions SET agent_identifier = NULL WHERE id = '${SID}'`);
+    for (const sql of setup) exec(sql);
     const box = agentmbx();
 
     expect(await sessionEnd(root, NOTE)).toMatchObject(leftAlone);
@@ -1147,8 +1170,18 @@ describe('session end mailbox (T15648)', () => {
     expect(box.released).toEqual([]);
     expect(box.held).toBe(true);
     expect(freshProcess()).toMatchObject({ status: 'ended', handoff: { note: NOTE }, saved: 0 });
-    const [parent] = await (await getTaskAccessor(root)).loadSessions({ id: PARENT });
-    expect(parent?.status).toBe('active');
+  });
+
+  it('T16293: releases the mailbox of a named parent whose unnamed subagent owns the harness key', async () => {
+    exec('DELETE FROM session_terminal_bindings');
+    await setAgent(PARENT, 'none');
+    exec(`UPDATE tasks_sessions SET agent_identifier = NULL WHERE id = '${PARENT}'`);
+    bind(KEY, PARENT, 'provider');
+    await setAgent(SID, MAILBOX);
+    bind(`${KEY}|agent:${MAILBOX}`, SID, 'agent');
+    const box = agentmbx();
+    expect(await sessionEnd(root, NOTE)).toMatchObject(released);
+    expect(box.released).toEqual([`claude:${HARNESS}`]);
   });
 
   it.each([
@@ -1281,7 +1314,10 @@ describe('session end mailbox (T15648)', () => {
     const box = agentmbx();
     expect(await sessionEnd(root, NOTE)).toMatchObject({
       success: true,
-      data: { mailbox: { state: 'unchecked', reason: expect.stringContaining('belongs to') } },
+      data: {
+        mailbox: { state: 'unchecked', reason: expect.stringContaining('belongs to') },
+        warnings: expect.arrayContaining([expect.stringContaining('belongs to active session')]),
+      },
     });
     expect(box.released).toEqual([]);
   });

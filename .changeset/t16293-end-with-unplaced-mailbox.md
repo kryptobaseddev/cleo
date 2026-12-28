@@ -9,4 +9,4 @@ summary: A subagent can end its own session again when its harness holds a mailb
 
 The session now ends. That mailbox is left alone, and `warnings` names it and its holder. `mailbox.state` is `unchecked`, never `not-held`. A failed or unproven release of the session's own mailbox still keeps the session open.
 
-A session without an agent name no longer claims the mailbox of another active session in the same harness.
+A session without an agent name no longer claims a mailbox when it has a parent or shares its harness session. A mailbox that carries the session's own agent name is released even when a subagent owns the harness key.
