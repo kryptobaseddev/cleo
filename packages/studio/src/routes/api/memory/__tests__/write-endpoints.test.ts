@@ -2,8 +2,8 @@
  * Smoke tests for the /api/memory/* endpoints (T990 Wave 1D).
  *
  * Covers:
- *   - observe / decision-store / verify (POST); what the three store routes write
- *     is covered against a real store in store-through-core.test.ts
+ *   - observe / decision-store (POST); what the store routes and verify write is
+ *     covered against a real store in store-through-core.test.ts
  *   - find / patterns / learnings / pending-verify / reason-why (GET)
  *
  * Each test seeds an ephemeral on-disk SQLite at a tmp path, builds a
@@ -30,7 +30,6 @@ import { POST as observePOST } from '../observe/+server.js';
 import { GET as patternsGET } from '../patterns/+server.js';
 import { GET as pendingGET } from '../pending-verify/+server.js';
 import { GET as reasonWhyGET } from '../reason-why/+server.js';
-import { POST as verifyPOST } from '../verify/+server.js';
 
 const _require = createRequire(import.meta.url);
 const { DatabaseSync: SqliteCtor } = _require('node:sqlite') as {
@@ -303,61 +302,6 @@ describe('POST /api/memory/decision-store', () => {
       });
       const res = await decisionPOST(asEv<typeof decisionPOST>(ev));
       expect(res.status).toBe(400);
-    } finally {
-      cleanupCtx(dir);
-    }
-  });
-});
-
-describe('POST /api/memory/verify', () => {
-  // T9616 follow-up: depends on observe POST writing a row first; see comment
-  // above on the observe describe block.
-  it.todo('routes an id prefix to the correct table', async () => {
-    const { ctx, dir } = makeTmpCtx();
-    try {
-      const obsRes = await observePOST(
-        asEv<typeof observePOST>(
-          event(ctx, 'http://localhost/x', 'POST', { title: 'To verify', text: 'body' }),
-        ),
-      );
-      const obsBody = (await obsRes.json()) as { data?: { id: string } };
-      const id = obsBody.data?.id ?? '';
-      expect(id).toMatch(/^O-/);
-
-      const res = await verifyPOST(
-        asEv<typeof verifyPOST>(event(ctx, 'http://localhost/x', 'POST', { id })),
-      );
-      const body = (await res.json()) as {
-        success: boolean;
-        data?: { id: string; table: string; verified: number };
-      };
-      expect(body.success).toBe(true);
-      expect(body.data?.table).toBe('brain_observations');
-      expect(body.data?.verified).toBe(1);
-    } finally {
-      cleanupCtx(dir);
-    }
-  });
-
-  it('rejects unknown id prefixes', async () => {
-    const { ctx, dir } = makeTmpCtx();
-    try {
-      const res = await verifyPOST(
-        asEv<typeof verifyPOST>(event(ctx, 'http://localhost/x', 'POST', { id: 'X-unknown' })),
-      );
-      expect(res.status).toBe(400);
-    } finally {
-      cleanupCtx(dir);
-    }
-  });
-
-  it('returns 404 when id is missing from its table', async () => {
-    const { ctx, dir } = makeTmpCtx();
-    try {
-      const res = await verifyPOST(
-        asEv<typeof verifyPOST>(event(ctx, 'http://localhost/x', 'POST', { id: 'O-ghost' })),
-      );
-      expect(res.status).toBe(404);
     } finally {
       cleanupCtx(dir);
     }

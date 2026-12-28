@@ -32,10 +32,12 @@ import {
 import { getBrainDb, getBrainNativeDb } from '../store/memory-sqlite.js';
 import type { BrainDecisionRow, NewBrainDecisionRow } from '../store/schema/memory-schema.js';
 import { getDb } from '../store/sqlite.js';
+import { linkMemoryToTask } from './brain-links.js';
 import { autoCrossLinkDecision } from './decision-cross-link.js';
 import { resolveDecisionRecorder } from './decision-recorder.js';
 import { scheduleEmbedding } from './embedding-backfill.js';
 import { addGraphEdge, upsertGraphNode } from './graph-auto-populate.js';
+import type { MemoryOriginReport } from './origin-links.js';
 import { computeDecisionQuality } from './quality-scoring.js';
 
 /** Parameters for storing a new decision. */
@@ -94,6 +96,9 @@ export interface StoreDecisionParams {
   /** Environment naming the recording call (T15597); defaults to `process.env`. */
   env?: Readonly<Record<string, string | undefined>>;
 }
+
+/** A stored decision; `originLinks` is there when the call named a task or an epic. */
+export type StoredDecision = BrainDecisionRow & { originLinks?: MemoryOriginReport };
 
 /** Parameters for searching decisions. */
 export interface SearchDecisionParams {
@@ -608,15 +613,71 @@ async function brainHandle(projectRoot: string): Promise<DatabaseSync> {
 }
 
 /**
+ * Link a stored decision to the task and epic a call named, and report each
+ * link (T16184). Never throws: the decision is already stored. Named links are
+ * written whatever `brain.autoCapture` says, as in `linkMemoryOrigins`.
+ */
+async function linkDecisionContext(
+  projectRoot: string,
+  row: BrainDecisionRow,
+  named: { task?: string; epic?: string },
+  report: MemoryOriginReport,
+): Promise<void> {
+  const fromId = `decision:${row.id}`;
+  for (const kind of ['task', 'epic'] as const) {
+    const id = named[kind];
+    if (!id) continue;
+    try {
+      // The column holds one task. Any other needs the link that task lookups read.
+      if (kind === 'task' && id !== row.contextTaskId) {
+        await linkMemoryToTask(projectRoot, 'decision', row.id, id, 'applies_to');
+      }
+      await upsertGraphNode(
+        projectRoot,
+        fromId,
+        'decision',
+        row.decision.substring(0, 200),
+        row.qualityScore ?? 0.5,
+        row.decision + row.rationale,
+        { type: row.type, confidence: row.confidence },
+        undefined,
+        { explicit: true, ifAbsent: true },
+      );
+      const explicit = { explicit: true };
+      const toId = `${kind}:${id}`;
+      await upsertGraphNode(projectRoot, toId, kind, id, 1.0, '', undefined, undefined, explicit);
+      await addGraphEdge(
+        projectRoot,
+        fromId,
+        toId,
+        'applies_to',
+        1.0,
+        'auto:store-decision',
+        undefined,
+        explicit,
+      );
+      report.linked.push({ kind, id });
+    } catch (error) {
+      const reason = error instanceof Error ? error.message : String(error);
+      report.notLinked.push({ kind, id, reason });
+    }
+  }
+}
+
+/**
  * Store a new decision or update an existing one if a duplicate is found.
  * Duplicate detection: same decision text (case-insensitive).
+ *
+ * A duplicate is linked to the task and epic named now. Its context columns are
+ * filled when empty and never replaced (T16184). An unknown task or epic is not
+ * linked, and `originLinks.notLinked` names it.
  *
  * @task T5155
  */
 export async function storeDecision(
   projectRoot: string,
   params: StoreDecisionParams,
-): Promise<BrainDecisionRow> {
+): Promise<StoredDecision> {
   if (!params.decision?.trim()) {
     throw new Error('Decision text is required');
   }
@@ -735,12 +796,17 @@ export async function storeDecision(
   // Write-guard: validate cross-db task references before writing
   let validEpicId = params.contextEpicId;
   let validTaskId = params.contextTaskId;
+  const originLinks: MemoryOriginReport = { linked: [], notLinked: [] };
+  const withLinks = (row: BrainDecisionRow): StoredDecision =>
+    params.contextTaskId || params.contextEpicId ? { ...row, originLinks } : row;
   if (validEpicId || validTaskId) {
     const tasksDb = await getDb(projectRoot);
     if (validEpicId && !(await taskExistsInTasksDb(validEpicId, tasksDb))) {
+      originLinks.notLinked.push({ kind: 'epic', id: validEpicId, reason: 'no such task' });
       validEpicId = undefined;
     }
     if (validTaskId && !(await taskExistsInTasksDb(validTaskId, tasksDb))) {
+      originLinks.notLinked.push({ kind: 'task', id: validTaskId, reason: 'no such task' });
       validTaskId = undefined;
     }
   }
@@ -772,15 +838,18 @@ export async function storeDecision(
     // T15597: the recorder vouches for the row's state, task and decider, so
     // they only change together. A call that states a confirmation state
     // re-records the decision: all of them are its own. A call that states none
-    // leaves them; if it is another caller and rewrites the rationale, no single
-    // call wrote the row, so the recorder becomes unknown (null).
+    // leaves them; if it is another caller and rewrites the rationale or adds the
+    // task, no single call wrote the row, so the recorder becomes unknown (null).
+    // So it does when a restating call names another task than the row keeps (T16184).
     const restates = params.confirmationState !== undefined;
     const decidedBy = params.decidedBy ?? (restates ? 'agent' : undefined);
+    const taskId =
+      restates && !params.contextTaskId ? null : (duplicate.contextTaskId ?? validTaskId ?? null);
     const sameRecord =
-      params.rationale.trim() === duplicate.rationale ||
+      (params.rationale.trim() === duplicate.rationale && taskId === duplicate.contextTaskId) ||
       (recorder.sessionId === duplicate.recorderSessionId &&
         recorder.agentId === duplicate.recorderAgentId);
-    const taskId = restates ? (validTaskId ?? null) : duplicate.contextTaskId;
+    const vouchesForTask = taskId === (params.contextTaskId ?? null);
     const updatedQuality = computeDecisionQuality({
       confidence: params.confidence,
       rationale: params.rationale.trim(),
@@ -804,12 +873,13 @@ export async function storeDecision(
           : duplicate.alternativesJson,
         updatedAt: now,
         qualityScore: updatedQuality,
+        contextTaskId: taskId,
+        contextEpicId: duplicate.contextEpicId ?? validEpicId ?? null,
         ...(restates
           ? {
               confirmationState: params.confirmationState,
-              contextTaskId: taskId,
-              recorderSessionId: recorder.sessionId,
-              recorderAgentId: recorder.agentId,
+              recorderSessionId: vouchesForTask ? recorder.sessionId : null,
+              recorderAgentId: vouchesForTask ? recorder.agentId : null,
             }
           : sameRecord && params.decidedBy === undefined
             ? {}
@@ -839,7 +909,14 @@ export async function storeDecision(
       /* best-effort */
     });
 
-    return updated!;
+    await linkDecisionContext(
+      projectRoot,
+      updated!,
+      { task: validTaskId, epic: validEpicId },
+      originLinks,
+    );
+
+    return withLinks(updated!);
   }
 
   // T549 Wave 1-A: Tier routing for decisions.
@@ -961,31 +1038,12 @@ export async function storeDecision(
       { type: saved.type, confidence: saved.confidence },
     );
 
-    // Link decision → task when a task context is present.
-    if (validTaskId) {
-      await upsertGraphNode(projectRoot, `task:${validTaskId}`, 'task', validTaskId, 1.0, '');
-      await addGraphEdge(
-        projectRoot,
-        `decision:${saved.id}`,
-        `task:${validTaskId}`,
-        'applies_to',
-        1.0,
-        'auto:store-decision',
-      );
-    }
-
-    // Link decision → epic when an epic context is present.
-    if (validEpicId) {
-      await upsertGraphNode(projectRoot, `epic:${validEpicId}`, 'epic', validEpicId, 1.0, '');
-      await addGraphEdge(
-        projectRoot,
-        `decision:${saved.id}`,
-        `epic:${validEpicId}`,
-        'applies_to',
-        1.0,
-        'auto:store-decision',
-      );
-    }
+    await linkDecisionContext(
+      projectRoot,
+      saved,
+      { task: validTaskId, epic: validEpicId },
+      originLinks,
+    );
 
     // Cross-link decision → referenced file/symbol nodes (T626 phase 1).
     // Awaited (T13565): a fire-and-forget cross-link outlived the call, so at
@@ -1004,7 +1062,7 @@ export async function storeDecision(
   // Similarity identifies reconciliation candidates; it cannot establish authority.
   // Replacement requires an explicit sourced operation from the calling agent.
 
-  return saved;
+  return withLinks(saved);
 }
 
 /**

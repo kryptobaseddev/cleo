@@ -22,9 +22,10 @@ import {
 import { getDualScopeNativeDb, openDualScopeDb } from '../../store/dual-scope-db.js';
 import { getBrainAccessor } from '../../store/memory-accessor.js';
 import { getBrainNativeDb } from '../../store/memory-sqlite.js';
+import { getLinkedDecisions } from '../brain-links.js';
 import { migrateClaudeMem } from '../claude-mem-migration.js';
 import { storeDecision } from '../decisions.js';
-import { memoryDecisionGet, memoryDecisionStore } from '../engine-compat.js';
+import { memoryDecisionGet, memoryDecisionStore, memoryGraphNeighbors } from '../engine-compat.js';
 
 const SESSION = 'ses_20261223000000_a1b2c3';
 const OTHER = 'ses_20261223000000_d4e5f6';
@@ -52,7 +53,10 @@ beforeEach(async () => {
   env = await createTestDb();
   vi.stubEnv('CLEO_DIR', env.cleoDir);
   vi.stubEnv('CLEO_HOME', join(env.tempDir, 'home'));
-  await seedTasks(env.accessor, [{ id: 'T001', title: 'Pick a store', status: 'pending' }]);
+  await seedTasks(env.accessor, [
+    { id: 'T001', title: 'Pick a store', status: 'pending' },
+    { id: 'T002', title: 'Ship the store', status: 'pending' },
+  ]);
   for (const id of [SESSION, OTHER]) await bindTestSession(env, id);
 });
 
@@ -240,5 +244,102 @@ describe('memory decision-get (T15597)', () => {
     });
     const project = await memoryDecisionGet({ id }, env.tempDir);
     expect(project.error).toMatchObject({ code: 'E_NOT_FOUND', fix: expect.any(String) });
+  });
+});
+
+describe('a repeated decision and the task it names (T16184)', () => {
+  const repeat = (extra: Partial<Parameters<typeof storeDecision>[1]> = {}) =>
+    storeDecision(env.tempDir, {
+      type: 'technical',
+      decision: 'Use SQLite',
+      rationale: 'One file',
+      confidence: 'medium',
+      ...extra,
+    });
+  const read = async (id: string) => (await memoryDecisionGet({ id }, env.tempDir)).data;
+  /** The task and epic edges of a decision, one entry for each edge. */
+  const linkedTo = async (id: string) => {
+    const result = await memoryGraphNeighbors({ nodeId: `decision:${id}` }, env.tempDir);
+    const { neighbors } = result.data as { neighbors: Array<{ id: string }> };
+    return neighbors
+      .map((n) => n.id)
+      .filter((n) => /^(task|epic):/.test(n))
+      .sort();
+  };
+
+  it('fills an empty task and epic, and the first recorder does not vouch for them', async () => {
+    callAs(OTHER, 'approver');
+    const id = await store({ confirmationState: 'accepted' });
+    callAs(SESSION, 'worker');
+    const again = await repeat({ contextTaskId: 'T002', contextEpicId: 'T001' });
+    expect(again).toMatchObject({
+      id,
+      contextTaskId: 'T002',
+      contextEpicId: 'T001',
+      originLinks: {
+        linked: [
+          { kind: 'task', id: 'T002' },
+          { kind: 'epic', id: 'T001' },
+        ],
+        notLinked: [],
+      },
+    });
+    expect(await linkedTo(id)).toEqual(['epic:T001', 'task:T002']);
+    expect(await read(id)).toMatchObject({
+      linkedTask: 'T002',
+      recorder: { sessionId: null, agentId: null },
+    });
+  });
+
+  it('keeps the first task, links the new one, and the new task finds the decision', async () => {
+    callAs(SESSION, 'worker');
+    const id = await store({ taskId: 'T001' });
+    const again = await memoryDecisionStore(
+      { decision: 'Use SQLite', rationale: 'One file', taskId: 'T002' },
+      env.tempDir,
+    );
+    expect(again.data).toMatchObject({
+      id,
+      originLinks: { linked: [{ kind: 'task', id: 'T002' }], notLinked: [] },
+    });
+    expect(await read(id)).toMatchObject({
+      linkedTask: 'T001',
+      recorder: { sessionId: SESSION, agentId: 'worker' },
+    });
+    expect(await linkedTo(id)).toEqual(['task:T001', 'task:T002']);
+    expect((await getLinkedDecisions(env.tempDir, 'T002')).map((d) => d.id)).toEqual([id]);
+  });
+
+  it('adds no second link for a task it already has', async () => {
+    callAs(SESSION, 'worker');
+    const id = await store({ taskId: 'T001' });
+    for (const contextTaskId of ['T001', 'T002', 'T002']) await repeat({ contextTaskId });
+    expect(await linkedTo(id)).toEqual(['task:T001', 'task:T002']);
+    const links = await (await getBrainAccessor(env.tempDir)).getLinksForMemory('decision', id);
+    expect(links.map((l) => l.taskId)).toEqual(['T002']);
+  });
+
+  it('links nothing to an unknown task and says so', async () => {
+    callAs(SESSION, 'worker');
+    const id = await store();
+    const again = await repeat({ contextTaskId: 'T999' });
+    expect(again.originLinks).toEqual({
+      linked: [],
+      notLinked: [{ kind: 'task', id: 'T999', reason: 'no such task' }],
+    });
+    expect(await linkedTo(id)).toEqual([]);
+    expect(await read(id)).toMatchObject({ linkedTask: null });
+  });
+
+  it('an approval that names another task is not recorded for the task the row keeps', async () => {
+    callAs(OTHER, 'worker');
+    const id = await store({ taskId: 'T001' });
+    callAs(SESSION, 'open-goal-decider');
+    await repeat({ contextTaskId: 'T002', confirmationState: 'accepted' });
+    expect(await read(id)).toMatchObject({
+      linkedTask: 'T001',
+      confirmationState: 'accepted',
+      recorder: { sessionId: null, agentId: null },
+    });
   });
 });

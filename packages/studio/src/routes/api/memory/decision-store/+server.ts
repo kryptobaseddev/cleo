@@ -10,13 +10,13 @@
  *     contextEpicId?: string,
  *     contextPhase?: string
  *   }
- *   → LAFS envelope { success, data: { id, createdAt } }
+ *   → LAFS envelope { success, data: { id, createdAt, originLinks? } }
  *
  * Stores through core's `storeDecision`, as `cleo memory decision-store` does, in
  * the selected project's store. Core opens it, and so migrates it when it is behind; a
  * project without a store answers 503 and none is created.
- * A repeated decision updates the existing one. A named task or epic that does not
- * exist is refused, since core would drop it without a word.
+ * A repeated decision updates the existing one and links it to the task and epic named
+ * now. One that does not exist is refused before anything is stored.
  *
  * @task T990
  * @wave 1D
@@ -27,7 +27,7 @@ import { getErrorDefinition } from '@cleocode/core/error-catalog';
 import { cleoErrorToEngineResult } from '@cleocode/core/errors-to-engine';
 import { toIsoUtc } from '@cleocode/core/memory/brain-dates.js';
 import { storeDecision } from '@cleocode/core/memory/decisions.js';
-import { requireOriginTask } from '@cleocode/core/memory/origin-links.js';
+import { type MemoryOriginReport, requireOriginTask } from '@cleocode/core/memory/origin-links.js';
 import { runWithConnectionHandle } from '@cleocode/core/sessions/connection-session-handle.js';
 import { json } from '@sveltejs/kit';
 import { dbExists, withStudioProjectScope } from '$lib/server/cleo-home.js';
@@ -46,6 +46,8 @@ import type { RequestHandler } from './$types';
 export interface DecisionStoreData {
   id: string;
   createdAt: string;
+  /** What a named task or epic was linked to; absent when none was named. */
+  originLinks?: MemoryOriginReport;
 }
 
 export const POST: RequestHandler = async ({ locals, request }) => {
@@ -98,6 +100,7 @@ export const POST: RequestHandler = async ({ locals, request }) => {
         return engineSuccess<DecisionStoreData>({
           id: row.id,
           createdAt: toIsoUtc(row.createdAt),
+          originLinks: row.originLinks,
         });
       } catch (e) {
         return cleoErrorToEngineResult<DecisionStoreData>(e, 'E_DECISION_STORE');

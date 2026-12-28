@@ -1,7 +1,7 @@
 /**
- * The decision, learning and pattern store routes write through core (T16184):
- * the entry has the row and the links core gives it, no session is credited, and
- * a refusal or a duplicate is core's own answer.
+ * The decision, learning and pattern store routes and the verify route write
+ * through core (T16184): the entry has the row and the links core gives it, no
+ * session is credited, and a refusal or a duplicate is core's own answer.
  *
  * Real project stores in a temp dir. An ambient CLEO_DIR names a third project
  * throughout, as it can when Studio shows another project than its own.
@@ -31,6 +31,7 @@ import type { ProjectContext } from '$lib/server/project-context.js';
 import { POST as decisionPOST } from '../decision-store/+server.js';
 import { POST as learningPOST } from '../learning-store/+server.js';
 import { POST as patternPOST } from '../pattern-store/+server.js';
+import { POST as verifyPOST } from '../verify/+server.js';
 
 vi.mock('@cleocode/core/memory/brain-embedding.js', async (importOriginal) => ({
   ...(await importOriginal<typeof import('@cleocode/core/memory/brain-embedding.js')>()),
@@ -49,6 +50,8 @@ interface StoreReply {
     createdAt: string;
     deduplicated?: boolean;
     originLinks?: MemoryOriginReport;
+    table?: string;
+    promotedAt?: string | null;
   };
   error?: { code: string; message: string };
 }
@@ -295,6 +298,21 @@ describe('refusals (T16184)', () => {
     expect(await rows('decision', shown)).toEqual([]);
   });
 
+  it('links a repeated decision to the task named now, and refuses an unknown one', async () => {
+    const first = await post(decisionPOST, decision);
+    const again = await post(decisionPOST, { ...decision, taskId: 'T1' });
+    expect(again.reply.data).toMatchObject({
+      id: first.reply.data?.id,
+      originLinks: { linked: [{ kind: 'task', id: 'T1' }], notLinked: [] },
+    });
+    const before = await entry('decision', shown);
+    expect(before.neighbors).toEqual(['task:T1']);
+
+    const unknown = await post(decisionPOST, { ...decision, rationale: 'Other', taskId: 'T999' });
+    expect(unknown.status).toBe(404);
+    expect(await entry('decision', shown)).toEqual(before);
+  });
+
   it('keeps the epic and the phase of a decision', async () => {
     await post(decisionPOST, { ...decision, contextEpicId: 'T2', contextPhase: 'build' });
     const stored = await entry('decision', shown);
@@ -324,5 +342,68 @@ describe('refusals (T16184)', () => {
       message: expect.stringContaining('confidence 0.10'),
     });
     expect(await rows('learning', shown)).toEqual([]);
+  });
+});
+
+describe('POST /api/memory/verify (T16184)', () => {
+  const isVerified = (kind: Kind | 'observation', id: string) =>
+    withStudioProjectScope(shown, async () => {
+      const accessor = await getBrainAccessor(shown);
+      if (kind === 'observation') return (await accessor.getObservation(id))?.verified;
+      if (kind === 'decision') return (await accessor.getDecision(id))?.verified;
+      return kind === 'learning'
+        ? (await accessor.getLearning(id))?.verified
+        : (await accessor.getPattern(id))?.verified;
+    });
+
+  it.each(KINDS)('verifies a $kind the store route wrote', async ({ kind, route }) => {
+    const id = (await route()).reply.data?.id ?? '';
+    expect(await isVerified(kind, id)).toBe(false);
+    const { status, reply } = await post(verifyPOST, { id });
+    expect(reply).toMatchObject({ success: true, data: { id, table: `brain_${kind}s` } });
+    expect(status).toBe(200);
+    expect(reply.data?.promotedAt).toMatch(/^\d{4}-\d{2}-\d{2}T.*Z$/);
+    expect(await isVerified(kind, id)).toBe(true);
+
+    const again = await post(verifyPOST, { id });
+    expect(again.status).toBe(200);
+    expect(again.reply.data?.promotedAt).toBeNull();
+  });
+
+  it('verifies an observation, and a decision with an id from an older Studio', async () => {
+    await withStudioProjectScope(shown, async () => {
+      const accessor = await getBrainAccessor(shown);
+      await accessor.addObservation({
+        id: 'O-1a2b3c4d',
+        type: 'discovery',
+        title: 'Index age',
+        sourceType: 'manual',
+      });
+      await accessor.addDecision({
+        id: 'D-1a2b3c4d',
+        type: 'technical',
+        ...decision,
+        confidence: 'medium',
+      });
+    });
+    for (const [kind, id] of [
+      ['observation', 'O-1a2b3c4d'],
+      ['decision', 'D-1a2b3c4d'],
+    ] as const) {
+      expect((await post(verifyPOST, { id })).status).toBe(200);
+      expect(await isVerified(kind, id)).toBe(true);
+    }
+  });
+
+  it('answers 404 for an unknown id and 503 without a store', async () => {
+    for (const id of ['D999', 'O-ghost', 'X-unknown']) {
+      const { status, reply } = await post(verifyPOST, { id });
+      expect(status).toBe(404);
+      expect(reply.error?.code).toBe('E_NOT_FOUND');
+    }
+    const empty = join(root, 'empty');
+    mkdirSync(join(empty, '.cleo'), { recursive: true });
+    expect((await post(verifyPOST, { id: 'D001' }, empty)).status).toBe(503);
+    expect(existsSync(join(empty, '.cleo/cleo.db'))).toBe(false);
   });
 });

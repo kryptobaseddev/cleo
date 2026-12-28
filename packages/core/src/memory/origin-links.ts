@@ -34,7 +34,7 @@ import { linkMemoryToTask } from './brain-links.js';
 import { type BrainEdgeType, upsertGraphNode, writeGraphBatch } from './graph-auto-populate.js';
 
 /** What a memory entry can be linked to. */
-export type MemoryOriginKind = 'session' | 'task' | 'document';
+export type MemoryOriginKind = 'session' | 'task' | 'epic' | 'document';
 
 /** What was linked to a stored entry, and what was not and why. */
 export interface MemoryOriginReport {
