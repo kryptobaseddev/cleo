@@ -16,6 +16,7 @@ import { ExitCode } from '@cleocode/contracts/exit-codes.js';
 import type { SessionJobInspection } from '@cleocode/contracts/operations/session.js';
 import type { LeadQueueItem } from '@cleocode/contracts/resume.js';
 import { TERMINAL_TASK_STATUSES } from '@cleocode/contracts/status-registry.js';
+import type { Warning } from '@cleocode/lafs';
 import { getCleoHome, readDeclaredProjectIdentity } from '@cleocode/paths';
 import { and, desc, inArray, isNotNull, notInArray } from 'drizzle-orm';
 import { z } from 'zod';
@@ -470,12 +471,16 @@ const UNSAVED_NAMED = 5;
  * a fixed count and wait, and says how many it left unchecked.
  *
  * @param projectRoot - Project root.
+ * @param reply - Deliver a path-free notice to this request. Only the local CLI queues paths.
  */
-export async function warnUnsavedWork(projectRoot: string): Promise<void> {
+export async function warnUnsavedWork(
+  projectRoot: string,
+  reply?: (warning: Warning) => void,
+): Promise<void> {
   const command = 'Run cleo doctor worktrees.';
   const warn = (message: string) =>
     // @sync-invariant none:local-only This read-only notice changes no task, claim or file.
-    pushWarning({ code: 'W_UNSAVED_WORK', message: `${message} ${command}` });
+    (reply ?? pushWarning)({ code: 'W_UNSAVED_WORK', message: `${message} ${command}` });
   let root = projectRoot;
   try {
     const { isGitLinkedCheckout, resolveStoreOwnerRoot } = await import('../project-scope.js');
@@ -516,18 +521,23 @@ export async function warnUnsavedWork(projectRoot: string): Promise<void> {
         !(tree.dirtyTracked && tree.localOnlyCommits) &&
         (isMain(tree.path) || known.has(tree.path) || (tree.taskId && known.has(tree.taskId))),
     );
-    const named = unread
-      .slice(0, UNSAVED_NAMED)
-      .map((tree) => `${tree.path}${tree.taskId ? ` (${tree.taskId})` : ''}`)
-      .join(', ');
+    const named = reply
+      ? ''
+      : unread
+          .slice(0, UNSAVED_NAMED)
+          .map((tree) => `${tree.path}${tree.taskId ? ` (${tree.taskId})` : ''}`)
+          .join(', ');
     const gap = unchecked
       ? ` ${unchecked} of ${registered} checkouts were not fully checked${named && `, among them ${named}`}.`
       : '';
-    if (rows.length)
+    if (rows.length) {
+      const details = reply
+        ? ''
+        : ` ${rows.slice(0, UNSAVED_NAMED).join('; ')}${rows.length > UNSAVED_NAMED ? `; and ${rows.length - UNSAVED_NAMED} more` : ''}.`;
       warn(
-        `Work in ${rows.length} of ${registered} checkouts exists only on this machine. ${rows.slice(0, UNSAVED_NAMED).join('; ')}${rows.length > UNSAVED_NAMED ? `; and ${rows.length - UNSAVED_NAMED} more` : ''}.${gap}`,
+        `Work in ${rows.length} of ${registered} checkouts exists only on this machine.${details}${gap}`,
       );
-    else if (gap) warn(`No unsaved work found so far.${gap}`);
+    } else if (gap) warn(`No unsaved work found so far.${gap}`);
   } catch {
     if (existsSync(join(root, '.git'))) warn('Unsaved work could not be checked.');
   }

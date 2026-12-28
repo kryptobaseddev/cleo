@@ -44,7 +44,7 @@ import {
   wrapCoreResult,
 } from '../adapters/typed.js';
 import { bindSession, unbindSession } from '../context/session-context.js';
-import type { DispatchResponse, DomainHandler } from '../types.js';
+import type { DispatchResponse, DomainHandler, GatewaySource } from '../types.js';
 import { envelopeToEngineResult, handleErrorResult, unsupportedOp, wrapResult } from './_base.js';
 import { lazyOperation } from './lazy.js';
 
@@ -283,10 +283,7 @@ async function sessionBoardOp(
           data: await readLeadCheckpointItems(getProjectRoot(), cursor),
         };
       }
-      const { warnUnsavedWork } = await import('@cleocode/core/sessions/lead-checkpoint.js');
       const data = await readLeadCheckpointRecovery(getProjectRoot(), cursor === 'previous');
-      // Not beside the read: a large store blocks this process and uses up Git's time (T16024).
-      await warnUnsavedWork(getProjectRoot());
       return { success: true as const, data };
     }
     if (
@@ -329,7 +326,6 @@ async function sessionBoardOp(
       return invalid('Pass recheckCursor, refreshCursor or omit cursor');
     const { readResumeLead } = await import('@cleocode/core/sessions/resume-board.js');
     const root = getProjectRoot();
-    const { warnUnsavedWork } = await import('@cleocode/core/sessions/lead-checkpoint.js');
     const board = await readResumeLead(
       root,
       mbx !== false,
@@ -337,8 +333,6 @@ async function sessionBoardOp(
       params.compact === true,
       !!refresh,
     );
-    // After the read, as above.
-    await warnUnsavedWork(root);
     // Bind the old digest to its scope independently of mutable evidence.
     // This is a consistency check, never a credential or a transfer.
     const bind = (digest: string) => {
@@ -1016,8 +1010,13 @@ export class SessionHandler implements DomainHandler {
    *
    * @param operation - The session query op name (e.g. 'status', 'list').
    * @param params - Raw params from the dispatcher (narrowed internally).
+   * @param source - Caller transport supplied by the dispatcher.
    */
-  async query(operation: string, params?: Record<string, unknown>): Promise<DispatchResponse> {
+  async query(
+    operation: string,
+    params?: Record<string, unknown>,
+    source?: GatewaySource,
+  ): Promise<DispatchResponse> {
     const startTime = Date.now();
 
     if (!QUERY_OPS.has(operation)) {
@@ -1033,7 +1032,27 @@ export class SessionHandler implements DomainHandler {
         operation as keyof SessionOps & string,
         params ?? {},
       );
-      return wrapResult(envelopeToEngineResult(envelope), 'query', 'session', operation, startTime);
+      const response = wrapResult(
+        envelopeToEngineResult(envelope),
+        'query',
+        'session',
+        operation,
+        startTime,
+      );
+      if (response.success && operation === 'board' && (params?.lead || params?.resume)) {
+        const cursor = params.cursor;
+        // Detail pages add no new recovery decision. Rechecks still need fresh Git evidence.
+        if (typeof cursor === 'string' && /^(tasks$|workers$|heads\.|holds\.)/.test(cursor))
+          return response;
+        // Scan after the board. A large synchronous read can exhaust Git's deadline (T16024).
+        const { warnUnsavedWork } = await import('@cleocode/core/sessions/lead-checkpoint.js');
+        if (source === 'cli') await warnUnsavedWork(getProjectRoot());
+        else
+          await warnUnsavedWork(getProjectRoot(), (warning) => {
+            response.meta.warnings = [warning];
+          });
+      }
+      return response;
     } catch (error) {
       getLogger('domain:session').error(
         { gateway: 'query', domain: 'session', operation, err: error },
