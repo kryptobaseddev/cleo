@@ -180,7 +180,7 @@ describe('a new document version in the graph (T16080)', () => {
     await rm(info);
     const v2 = await update('spec', '# Spec\n\ntwo\n');
     expect(failures()).toHaveLength(1);
-    expect((await createAttachmentStore().findBySlug('spec', root))?.sha256).toBe(v2);
+    expect((await createAttachmentStore().findBySlug('spec', root))?.metadata.sha256).toBe(v2);
 
     await writeFile(info, JSON.stringify({ projectId: 'fixture-project', projectRoot: root }));
     await update('spec', '# Spec\n\ntwo\n');
@@ -218,7 +218,7 @@ describe('a new document version in the graph (T16080)', () => {
     const [warning] = failures();
     expect(warning?.message).toContain('edge fault');
     expect(warning?.message).toContain("'spec' is saved");
-    expect((await createAttachmentStore().findBySlug('spec', root))?.sha256).toBe(v2);
+    expect((await createAttachmentStore().findBySlug('spec', root))?.metadata.sha256).toBe(v2);
     expect(edges('documents')).toEqual([]);
 
     allowEdges();
