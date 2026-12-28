@@ -4291,9 +4291,10 @@ if (isMain(import.meta.url)) {
         command: 'node scripts/lead-recovery-rehearsal.mjs ' + process.argv.slice(2).join(' '),
         ms: Math.round(performance.now() - start),
         services: 'fixture GitHub and MBX',
-        scope: synthetic || release
-          ? 'Synthetic facts on a generated store. No provider or mailbox transfer tested.'
-          : 'Synthetic facts on a local backup. No provider or mailbox transfer tested.',
+        scope:
+          synthetic || release
+            ? 'Synthetic facts on a generated store. No provider or mailbox transfer tested.'
+            : 'Synthetic facts on a local backup. No provider or mailbox transfer tested.',
         responseTokenEncoding: 'cl100k_base',
         results,
       }) + '\n',
