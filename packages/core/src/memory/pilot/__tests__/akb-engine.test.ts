@@ -22,7 +22,7 @@ import {
   writeFileSync,
 } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { dirname, join } from 'node:path';
+import { basename, dirname, join } from 'node:path';
 import { DatabaseSync, StatementSync } from 'node:sqlite';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import type { AkbActor, AkbOp, AkbStore } from '@cleocode/contracts/memory/akb-engine.js';
@@ -373,17 +373,28 @@ describe('AKB pilot stores (T16148)', () => {
     expect(readdirSync(outside)).toEqual([]);
   });
 
-  it('refuses the default CLEO home, named, linked or by leaving CLEO_HOME out', async () => {
+  it('refuses the default CLEO home, named, linked, from inside or by leaving CLEO_HOME out', async () => {
     // In the sandbox of the test setup, which also refuses writes to the real one.
     const usual = getDefaultCleoHome();
     mkdirSync(usual, { recursive: true });
     const link = join(home, 'link');
     symlinkSync(usual, link, 'junction');
-    for (const value of [undefined, '', usual, link]) {
+    for (const value of [undefined, '', usual, link, join(usual, 'inner'), join(link, 'inner')]) {
       vi.stubEnv('CLEO_HOME', value);
       const path = join(value || usual, 'akb-pilot', 'new.db');
       await expect(openForExport(path), String(value)).rejects.toThrow('default CLEO home');
     }
+    expect(existsSync(join(usual, 'akb-pilot'))).toBe(false);
+  });
+
+  it('refuses the default CLEO home in other letter case', async ({ skip }) => {
+    const usual = getDefaultCleoHome();
+    mkdirSync(usual, { recursive: true });
+    const other = join(dirname(usual), basename(usual).toUpperCase());
+    skip(!existsSync(other), 'this file system tells upper from lower case');
+    vi.stubEnv('CLEO_HOME', other);
+    const asked = openForExport(join(other, 'akb-pilot', 'new.db'));
+    await expect(asked).rejects.toThrow('default CLEO home');
     expect(existsSync(join(usual, 'akb-pilot'))).toBe(false);
   });
 
