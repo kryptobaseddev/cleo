@@ -1621,9 +1621,11 @@ export interface ResumeLeadCheckpointAge extends ResumeCheckpointFreshness {
 /** Latest project goal across harnesses. Proof counts cover goal criteria, not linked tasks. */
 export type ResumeGoal =
   | { status: 'none' }
-  | { status: 'unknown'; read: 'cleo goal status' }
+  | { status: 'unknown' | 'withheld'; read: 'cleo goal status' }
   | {
       status: Exclude<GoalRuntimeRunStatus, 'none'>;
+      /** The runtime selects one run. Other project goals can still be active. */
+      selection?: 'latest-live' | 'latest-finished';
       goal: string;
       runId: string;
       proven: number;

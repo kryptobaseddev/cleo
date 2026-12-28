@@ -152,6 +152,7 @@ describe('goal status in-process (T15534)', () => {
     expect(existsSync(sentinel)).toBe(false);
     expect(brief.resume?.goal).toMatchObject({
       goal: 'ship-a',
+      selection: 'latest-live',
       runId: expect.any(String),
       status: 'running',
       proven: 0,
@@ -170,6 +171,20 @@ describe('goal status in-process (T15534)', () => {
     expect(goal).toMatchObject({ next: { id: 'C1', status: 'unknown' }, read: 'cleo goal status' });
     expect(goal).not.toHaveProperty('next.statement');
     expect(Buffer.byteLength(JSON.stringify(goal))).toBeLessThanOrEqual(384);
+  });
+
+  it('T15374 never recommends continuing an unfinished criterion of a terminal run', async () => {
+    const { readResumeGoal } = await import('../runtime.js');
+    liveGoal();
+    const path = join(root, '.opencode', 'goals', 'ship-a', 'run.json');
+    const saved = JSON.parse(readFileSync(path, 'utf8'));
+    const env = runtime('exports');
+    for (const status of ['aborted', 'failed', 'superseded', 'complete']) {
+      writeFileSync(path, JSON.stringify({ ...saved, status }));
+      const goal = await readResumeGoal(root, env);
+      expect(goal).toMatchObject({ status, selection: 'latest-finished', total: 1, proven: 0 });
+      expect(goal).not.toHaveProperty('next');
+    }
   });
 
   it('distinguishes no project goal from a runtime with no in-process read', async () => {

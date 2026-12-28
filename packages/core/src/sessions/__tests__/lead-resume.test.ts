@@ -468,12 +468,18 @@ describe('cleo resume leads with the typed handoff (T15646)', () => {
     );
     expect(page.capped).toBe(true);
     expect(page.data).toMatchObject({ resume: { goal } });
+    get.mockResolvedValue({ ...goal, updatedAt: 124 });
+    expect((await readResumeLead(root, false, true)).recheckCursor).toBe(board.recheckCursor);
     get.mockResolvedValue({ ...goal, status: 'paused', updatedAt: 124 });
     const after = await readResumeLead(root, false, true);
     expect(after.recheckCursor).toBeTruthy();
     expect(after.recheckCursor).not.toBe(board.recheckCursor);
     get.mockResolvedValue({ status: 'unknown', read: 'cleo goal status' });
-    expect((await read())?.cursor).toBeNull();
+    const unavailable = await read();
+    expect(unavailable?.cursor).toBeTruthy();
+    expect(unavailable?.cursor).not.toBe(after.recheckCursor);
+    expect(leadViewIncomplete(unavailable!)).toContain('goal');
+    expect((await readResumeLead(root, false, true)).recheckCursor).toBe(unavailable?.cursor);
   });
 
   it('prints action, blockers, PR, directives and named tasks under 4 KB on a 3477-task store', async () => {
@@ -903,6 +909,7 @@ describe('cleo resume leads with the typed handoff (T15646)', () => {
     const directives = await listLeadDirectives(root);
     expect(new Set(directives.map((d) => d.createdAt)).size).toBe(45);
     const board = await readResumeLead(root, false, true);
+    expect(board.goal).toEqual({ status: 'none' });
     expect(bytes(board)).toBeLessThanOrEqual(8192);
     expect(board.directives?.current.map((d) => d.text)).toEqual(
       Array.from({ length: 45 }, (_, i) => stopText(i)),
@@ -923,6 +930,31 @@ describe('cleo resume leads with the typed handoff (T15646)', () => {
     expect(tight.directives?.current.map((d) => d.text)).toEqual(
       Array.from({ length: 75 }, (_, i) => stopText(i)),
     );
+  });
+
+  it('T15374 keeps a goal read on a full board without displacing STOPs', async () => {
+    await addStops(0, 75);
+    await mkdir(join(root, '.cleo', 'goals'));
+    const runtime = await import('../../goal/runtime.js');
+    const goal = {
+      status: 'running',
+      runId: 'active-run',
+      goal: 'release',
+      updatedAt: 123,
+      proven: 0,
+      total: 1,
+      counts: { fail: 1 },
+      next: { id: 'C1', status: 'fail', statement: 'Δ'.repeat(85) },
+      read: 'cleo goal status',
+    } as const;
+    expect(bytes(goal)).toBeLessThanOrEqual(384);
+    vi.spyOn(runtime, 'readResumeGoal').mockResolvedValue(goal);
+    const full = await readResumeLead(root, false, true);
+    expect(bytes(full)).toBeLessThanOrEqual(8192);
+    expect(full.directives?.current.map((d) => d.text)).toEqual(
+      Array.from({ length: 75 }, (_, i) => stopText(i)),
+    );
+    expect(full.goal).toEqual({ status: 'withheld', read: 'cleo goal status' });
   });
 
   it('calls the board and resume partial, with no cursor, when a STOP does not fit (T15642)', async () => {

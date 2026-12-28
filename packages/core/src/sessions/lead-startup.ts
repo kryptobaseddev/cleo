@@ -72,9 +72,10 @@ const goalRead = z.literal('cleo goal status');
 const goal: z.ZodType<ResumeGoal> = z
   .discriminatedUnion('status', [
     z.object({ status: z.literal('none') }),
-    z.object({ status: z.literal('unknown'), read: goalRead }),
+    z.object({ status: z.enum(['unknown', 'withheld']), read: goalRead }),
     z.object({
       status: z.enum(GOAL_RUN_STATES),
+      selection: z.enum(['latest-live', 'latest-finished']).optional(),
       goal: z.string().min(1),
       runId: z.string().min(1),
       proven: count,
@@ -294,7 +295,7 @@ function projectEvidence(value: Board) {
   if (!data.continuation) incomplete.push('continuation');
   if (!data.roots.length) incomplete.push('roots');
   if (data.pendingQuestions?.count === null) incomplete.push('owner questions');
-  if (data.goal?.status === 'unknown') incomplete.push('goal');
+  if (data.goal?.status === 'unknown' || data.goal?.status === 'withheld') incomplete.push('goal');
   if (data.changedSinceSave?.count === null) incomplete.push('decision changes');
   if (!recheckCursor) incomplete.push('cursor');
   const { head, liveness, state } = data.incumbent;

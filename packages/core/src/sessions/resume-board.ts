@@ -956,7 +956,7 @@ export async function readLeadHeadPage(root: string, cursor: string) {
  * Keep one shape so declaration emit need not enumerate every combination.
  */
 export interface ResumeLeadBoard
-  extends Omit<LeadSnapshot, 'mcp' | 'next' | 'withheldRead' | 'prCheck'> {
+  extends Omit<LeadSnapshot, 'mcp' | 'next' | 'withheldRead' | 'prCheck' | 'goal'> {
   goal?: ResumeSummary['goal'];
   roots: Array<LeadSnapshot['roots'][number] & { historicalWarning?: string }>;
   cloud?: string;
@@ -1147,10 +1147,7 @@ export async function readResumeLead(
   };
   const finishQuotes = async (page: ResumeLeadBoard): Promise<ResumeLeadBoard> => {
     const checked = await withChecks(page);
-    const result =
-      read.goal.status === 'none'
-        ? checked
-        : fitLeadAddition(checked, limit, { ...checked, goal: read.goal });
+    const result = fitLeadAddition(checked, limit, { ...checked, goal: read.goal });
     const expanded = { ...result, cloud: cloud.text };
     const projected =
       Buffer.byteLength(JSON.stringify(expanded)) + (cloud.ageReserve ?? 0) <= limit
@@ -1400,12 +1397,11 @@ async function readLeadWithWait(
       'lead.' +
       hash('sha256', JSON.stringify([recheckCursor, cloud.key ?? cloud.text]), 'base64url');
   }
-  // A goal can change without a single task, note or PR changing.
+  // A goal may progress independently. A tick alone must not invalidate a cached board.
   if (recheckCursor && read.goal.status !== 'none') {
+    const progress = { ...read.goal, updatedAt: undefined };
     recheckCursor =
-      read.goal.status === 'unknown'
-        ? null
-        : 'lead.' + hash('sha256', JSON.stringify([recheckCursor, read.goal]), 'base64url');
+      'lead.' + hash('sha256', JSON.stringify([recheckCursor, progress]), 'base64url');
   }
   const changes = read.check?.prChanges;
   const headChanges =
@@ -2683,6 +2679,9 @@ async function projectLeadSnapshot(
     ),
     projectId,
     anchors: a.status,
+    // Reserve the read before fitting optional details, then expand it in finishQuotes.
+    goal:
+      'runId' in input.goal ? { status: 'withheld' as const, read: input.goal.read } : input.goal,
     ...(input.questions?.length !== 0 && {
       pendingQuestions: pendingOwnerQuestions(input.questions),
     }),

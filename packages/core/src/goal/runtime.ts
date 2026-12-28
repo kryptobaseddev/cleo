@@ -761,9 +761,11 @@ export async function readResumeGoal(
       return unavailable;
     const counts = Object.create(null) as Record<string, number>;
     for (const row of criteria) counts[row.status] = (counts[row.status] ?? 0) + 1;
-    const first = criteria.find((row) => row.status !== 'pass');
+    const finished = ['complete', 'failed', 'aborted', 'superseded'].includes(status);
+    const first = !finished && criteria.find((row) => row.status !== 'pass');
     const summary: ResumeGoal = {
       status,
+      selection: finished ? 'latest-finished' : 'latest-live',
       goal,
       runId,
       proven,
@@ -775,6 +777,7 @@ export async function readResumeGoal(
     };
     // Drop an oversized statement whole. Never cut an identifier or an instruction.
     const fits = () => Buffer.byteLength(JSON.stringify(summary)) <= RESUME_GOAL_BYTES;
+    if (!fits()) delete summary.selection;
     if (!fits()) return unavailable;
     if (first && summary.next && first.statement.length <= RESUME_GOAL_BYTES) {
       summary.next.statement = first.statement;
