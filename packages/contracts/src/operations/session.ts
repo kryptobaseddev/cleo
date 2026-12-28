@@ -921,6 +921,25 @@ export interface SessionBackgroundJobStatus extends SessionBackgroundJob {
   nonDurable: boolean;
 }
 
+/**
+ * What a job read may show without its launch arguments, restart hint or log paths.
+ * The optional fields are set for a job on hold only (T16039).
+ */
+export interface SessionJobInspection
+  extends Pick<
+      SessionBackgroundJobStatus,
+      'id' | 'purpose' | 'pid' | 'sessionId' | 'state' | 'goneReason' | 'nonDurable' | 'restartHold'
+    >,
+    Partial<
+      Pick<
+        SessionBackgroundJobStatus,
+        'kind' | 'owner' | 'target' | 'host' | 'remoteId' | 'registeredAt'
+      >
+    > {
+  /** Lifts the hold once its reason no longer applies. Never starts the job. */
+  releaseCommand?: string;
+}
+
 /** Local job recovery status from a single registry snapshot. */
 export interface SessionRegisteredJobs {
   /** A failed registry read cannot establish that there are no holds. */
@@ -1113,24 +1132,7 @@ export interface SessionLintResult {
  */
 export type SessionOps = {
   /** Local inspection excludes command lines, server arguments and restart hints. */
-  readonly 'job.list': readonly [
-    { id?: string; gone?: boolean },
-    {
-      jobs: Array<
-        Pick<
-          SessionBackgroundJobStatus,
-          | 'id'
-          | 'purpose'
-          | 'pid'
-          | 'sessionId'
-          | 'state'
-          | 'goneReason'
-          | 'nonDurable'
-          | 'restartHold'
-        >
-      >;
-    },
-  ];
+  readonly 'job.list': readonly [{ id?: string; gone?: boolean }, { jobs: SessionJobInspection[] }];
   /** Withhold recovery suggestions until the condition has been checked. */
   readonly 'job.hold': readonly [
     { id: string; reason: string },

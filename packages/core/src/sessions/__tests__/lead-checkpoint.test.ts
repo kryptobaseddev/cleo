@@ -40,7 +40,13 @@ import { setClaimClock } from '../../store/task-claim.js';
 import { heartbeatLeadCheckpoint, heartbeatProjectSession } from '../../task-work/claims.js';
 import { linkTaskPr } from '../../tasks/pr-link.js';
 import { updateTask } from '../../tasks/update.js';
-import { registerBackgroundJob } from '../background-jobs.js';
+import {
+  holdBackgroundJob,
+  listBackgroundJobs,
+  registerBackgroundJob,
+  releaseBackgroundJob,
+  removeBackgroundJob,
+} from '../background-jobs.js';
 import { computeBriefing } from '../briefing.js';
 import {
   isLeadSession,
@@ -921,6 +927,80 @@ echo '${JSON.stringify({ data: { repository } })}'
     });
     expect(Buffer.byteLength(JSON.stringify(view))).toBeLessThanOrEqual(8192);
     expect((await readLeadCrashCheckpoint(env.tempDir))?.tasks).toEqual(stored?.tasks);
+  });
+
+  it('T16039 every checkpoint read follows the present hold and keeps the stored command', async () => {
+    await saveAction();
+    const stored = await env.accessor.getMetaValue<LeadCrashCheckpoint>(LEAD_CHECKPOINT_KEY);
+    await env.accessor.setMetaValue(LEAD_CHECKPOINT_PREVIOUS_KEY, stored);
+    const id = stored?.jobs[0]?.id ?? '';
+    const jobs = async () => {
+      const now = await readLeadCrashCheckpoint(env.tempDir);
+      const views = [
+        now,
+        await readDerivedLeadWork(env.tempDir, now),
+        await readLeadCheckpointRecovery(env.tempDir),
+        await readLeadCheckpointRecovery(env.tempDir, true),
+      ];
+      return views.map((view) => (view && 'jobs' in view ? view.jobs : undefined));
+    };
+    const plain = await jobs();
+    for (const view of plain)
+      expect(view).toMatchObject([
+        {
+          id,
+          command: expect.any(String),
+          restartHint: expect.stringContaining('restart watcher'),
+        },
+      ]);
+
+    const hold = await holdBackgroundJob(env.tempDir, id, 'Wait for the owner');
+    for (const view of await jobs()) {
+      expect(view).toMatchObject([
+        {
+          id,
+          purpose: 'watch merges',
+          restartHold: hold,
+          releaseCommand: `cleo session job release ${id} --hold-id ${hold.id}`,
+        },
+      ]);
+      expect(JSON.stringify(view)).not.toMatch(/run watcher|restart watcher/);
+    }
+    expect(await env.accessor.getMetaValue(LEAD_CHECKPOINT_KEY)).toEqual(stored);
+
+    await releaseBackgroundJob(env.tempDir, id, hold.id);
+    expect(await jobs()).toEqual(plain);
+
+    const registry = join(env.cleoDir, 'background-jobs.json');
+    const saved = readFileSync(registry, 'utf8');
+    writeFileSync(registry, '{not json');
+    const unreadable = await jobs();
+    writeFileSync(registry, saved);
+    await removeBackgroundJob(env.tempDir, id);
+    const [current, derived, recovery, previous] = await jobs();
+    // The derived lists hold only what the registry has now.
+    expect([derived, recovery]).toEqual([[], []]);
+    for (const view of [...unreadable, current, previous]) {
+      expect(view).toMatchObject([{ id, hold: 'hold unknown, check the job' }]);
+      expect(JSON.stringify(view)).not.toMatch(/run watcher|restart watcher/);
+    }
+  });
+
+  it('T16039 long hold reasons keep the checkpoint read within its budget', async () => {
+    for (let i = 0; i < 30; i++)
+      await registerBackgroundJob(env.tempDir, {
+        command: 'w',
+        purpose: 'p',
+        restartHint: 'w',
+        sessionId: LEAD,
+      });
+    await saveAction();
+    for (const { id } of await listBackgroundJobs(env.tempDir))
+      await holdBackgroundJob(env.tempDir, id, 'r'.repeat(300));
+    const read = await readLeadCrashCheckpoint(env.tempDir);
+    expect(Buffer.byteLength(JSON.stringify(read))).toBeLessThanOrEqual(8192);
+    expect((read?.jobs.length ?? 0) + (read?.omitted.jobs ?? 0)).toBe(31);
+    expect(read?.omitted.jobs).toBeGreaterThan(0);
   });
 
   it('T15942 both snapshots give the hold counts of now, the current one beside the newer work', async () => {

@@ -28,6 +28,7 @@ import { ExitCode } from '@cleocode/contracts/exit-codes.js';
 import type {
   SessionBackgroundJob,
   SessionBackgroundJobStatus,
+  SessionJobInspection,
   SessionRegisteredJobs,
 } from '@cleocode/contracts/operations/session.js';
 import type { ResumeBoard, ResumeHarnessJobs, ResumeSummary } from '@cleocode/contracts/resume.js';
@@ -538,6 +539,36 @@ export async function registeredJobRecovery(
  */
 export function isRestartCandidate(job: SessionBackgroundJobStatus): boolean {
   return job.state === 'gone' && job.restartHold === undefined;
+}
+
+/**
+ * The fields of a job that are safe to show an agent: no launch arguments,
+ * restart hint or log paths. A job on hold also names its owner and target and
+ * how to lift the hold.
+ *
+ * @param job - A probed registration.
+ * @returns The view; the registry keeps the stored values.
+ * @example
+ * ```ts
+ * const jobs = (await listBackgroundJobs(root)).map(inspectBackgroundJob);
+ * ```
+ * @task T16039
+ */
+export function inspectBackgroundJob(job: SessionBackgroundJobStatus): SessionJobInspection {
+  const { id, purpose, pid, sessionId, state, goneReason, nonDurable, restartHold } = job;
+  const view = { id, purpose, pid, sessionId, state, goneReason, nonDurable, restartHold };
+  if (restartHold === undefined) return view;
+  const { kind, owner, target, host, remoteId, registeredAt } = job;
+  return {
+    ...view,
+    kind,
+    owner,
+    target,
+    host,
+    remoteId,
+    registeredAt,
+    releaseCommand: `cleo session job release ${id} --hold-id ${restartHold.id}`,
+  };
 }
 
 /** Persist an intentional restart hold without changing the process or its instructions. */

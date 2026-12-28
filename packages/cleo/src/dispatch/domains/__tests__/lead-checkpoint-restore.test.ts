@@ -5,7 +5,12 @@ import { join, resolve } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { allocateScratch, releaseScratch } from '@cleocode/core/paths.js';
 import {
+  holdBackgroundJob,
+  registerBackgroundJob,
+} from '@cleocode/core/sessions/background-jobs.js';
+import {
   LEAD_CHECKPOINT_KEY,
+  LEAD_CHECKPOINT_PREVIOUS_KEY,
   type LeadCrashCheckpoint,
 } from '@cleocode/core/sessions/lead-checkpoint.js';
 import { computeLeadContinuity } from '@cleocode/core/sessions/resume-board.js';
@@ -121,6 +126,39 @@ it('preserves the complete current crash snapshot through project backup export 
   await restore();
   expect(await (await getTaskAccessor(root)).getMetaValue(LEAD_CHECKPOINT_KEY)).toEqual(stored);
   expect(await board(crash)).toMatchObject({ success: true, data: stored });
+});
+
+it('shows no command of a held or unregistered job in the crash checkpoint read (T16039)', async () => {
+  const { id } = await registerBackgroundJob(root, {
+    command: './held-command',
+    purpose: 'watch merges',
+    restartHint: './held-restart',
+    sessionId,
+  });
+  const job = {
+    id,
+    sessionId,
+    purpose: 'watch merges',
+    command: './held-command',
+    restartHint: './held-restart',
+    pid: null,
+    registeredAt: at,
+    state: 'gone' as const,
+  };
+  const jobs = [job, { ...job, id: 'job_0000lost' }];
+  const accessor = await getTaskAccessor(root);
+  await accessor.setMetaValue(LEAD_CHECKPOINT_KEY, { ...stored, jobs });
+  await accessor.setMetaValue(LEAD_CHECKPOINT_PREVIOUS_KEY, { ...stored, jobs });
+  const hold = await holdBackgroundJob(root, id, 'Wait for the owner');
+  const current = await board(crash);
+  const previous = await board({ ...crash, cursor: 'previous' });
+  const held = { id, restartHold: hold, releaseCommand: expect.stringContaining(hold.id) };
+  expect(current).toMatchObject({ success: true, data: { jobs: [held] } });
+  expect(previous).toMatchObject({
+    success: true,
+    data: { jobs: [held, { id: 'job_0000lost', hold: 'hold unknown, check the job' }] },
+  });
+  expect(JSON.stringify([current, previous])).not.toMatch(/held-(?:command|restart)/);
 });
 
 it('recovers the .19 stamped note and queue after a lead disappears before session end', async () => {

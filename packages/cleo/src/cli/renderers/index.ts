@@ -145,6 +145,7 @@ function humanRenderers(): Record<string, HumanRenderer> {
     // which renderTree handles via its data.waves branch (T1194/T1195).
     orchestrate: r.renderTree,
     session: r.renderSession,
+    'session job list': r.renderJobList,
     version: r.renderVersion,
     // T1593 — `cleo briefing` reads tasks.db + brain.db (NEVER markdown handoffs).
     briefing: r.renderBriefing,

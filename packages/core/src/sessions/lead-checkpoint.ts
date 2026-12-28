@@ -13,6 +13,7 @@ import { existsSync, lstatSync, readFileSync, realpathSync, unlinkSync } from 'n
 import { join } from 'node:path';
 import type { DataAccessor, Session, TransactionAccessor } from '@cleocode/contracts';
 import { ExitCode } from '@cleocode/contracts/exit-codes.js';
+import type { SessionJobInspection } from '@cleocode/contracts/operations/session.js';
 import type { LeadQueueItem } from '@cleocode/contracts/resume.js';
 import { TERMINAL_TASK_STATUSES } from '@cleocode/contracts/status-registry.js';
 import { getCleoHome, readDeclaredProjectIdentity } from '@cleocode/paths';
@@ -193,6 +194,18 @@ export interface PreparedLeadCheckpoint {
   readonly holder: string | null;
 }
 
+type LeadJob = LeadCrashCheckpoint['jobs'][number];
+/** A saved job as a read shows it: its command only while the registry has it without a hold (T16039). */
+type LeadJobRead = Omit<LeadJob, 'command' | 'restartHint'> &
+  Partial<Pick<LeadJob, 'command' | 'restartHint'>> &
+  Pick<SessionJobInspection, 'restartHold' | 'releaseCommand'> & {
+    /** Set when the registry no longer has the job or cannot be read. */
+    hold?: typeof HOLD_UNKNOWN;
+  };
+/** A checkpoint as its readers get it. The stored one keeps every job's command. */
+type LeadCheckpointRead = Omit<LeadCrashCheckpoint, 'jobs'> & { jobs: LeadJobRead[] };
+const HOLD_UNKNOWN = 'hold unknown, check the job';
+
 type LocalFacts = Pick<LeadCrashCheckpoint, 'tasks' | 'prs' | 'workers' | 'jobs'>;
 type SeatTransfer = NonNullable<LeadCrashCheckpoint['transfer']>;
 const NO_FACTS: LocalFacts = { tasks: [], prs: [], workers: [], jobs: [] };
@@ -221,7 +234,7 @@ function size(checkpoint: object): number {
 }
 
 function fit<
-  T extends Pick<LeadCrashCheckpoint, Section | 'omitted' | 'intent'> & {
+  T extends Pick<LeadCheckpointRead, Section | 'omitted' | 'intent'> & {
     sessionId: string | null;
   },
 >(checkpoint: T): T {
@@ -352,7 +365,7 @@ type RecoveredTask = LocalFacts['tasks'][number] & { heldBy?: string };
  */
 async function savedAndCurrent(
   projectRoot: string,
-  stored: LeadCrashCheckpoint | null,
+  stored: LeadCheckpointRead | null,
   current: LocalFacts['tasks'],
 ): Promise<RecoveredTask[]> {
   if (!stored?.tasks.length) return current;
@@ -512,19 +525,19 @@ export async function warnUnsavedWork(projectRoot: string): Promise<void> {
   }
 }
 
-interface LocalRead {
-  facts: LocalFacts;
+interface LocalRead<J = LeadJob> {
+  facts: Omit<LocalFacts, 'jobs'> & { jobs: J[] };
   /** Counts of items the last checkpoint left out and this read did not list again. */
   omitted: LeadCrashCheckpoint['omitted'];
   warnings: string[];
 }
 
 /** Read the board state; a failed section keeps the stored items and their omitted count. */
-async function localFacts(
+async function localFacts<J extends LeadJobRead>(
   projectRoot: string,
-  stored: LeadCrashCheckpoint | null,
+  stored: (Omit<LeadCrashCheckpoint, 'jobs'> & { jobs: J[] }) | null,
   holder: string,
-): Promise<LocalRead> {
+): Promise<LocalRead<J | LeadJob>> {
   const previous = stored ?? NO_FACTS;
   const warnings: string[] = [];
   // Only an external probe lists mail and PR heads again.
@@ -571,7 +584,7 @@ async function localFacts(
       );
     }),
     fallback('workers', previous.workers, () => workerItems(projectRoot, () => undefined)),
-    fallback('jobs', previous.jobs, async () => {
+    fallback<(J | LeadJob)[]>('jobs', previous.jobs, async () => {
       const [{ listBackgroundJobs }, { redactCommandLine }] = await Promise.all([
         import('./background-jobs.js'),
         import('../resources/run-admission.js'),
@@ -594,6 +607,32 @@ async function localFacts(
 }
 
 /**
+ * Saved jobs as they may be shown now (T16039). The checkpoint stores no hold, so each job is
+ * matched with the registry when it is read: a held job shows its hold and how to lift it, and
+ * one the registry no longer has shows no command either.
+ */
+async function jobsUnderPresentHolds(
+  projectRoot: string,
+  jobs: readonly LeadJobRead[],
+): Promise<LeadJobRead[]> {
+  if (!jobs.length) return [];
+  const { inspectBackgroundJob, listBackgroundJobs } = await import('./background-jobs.js');
+  // Only the holds are needed, so no process is probed.
+  const present = await listBackgroundJobs(projectRoot, {
+    isAlive: () => null,
+    bootAtMs: () => 0,
+  }).catch(() => []);
+  const registered = new Map(present.map((job) => [job.id, inspectBackgroundJob(job)]));
+  return jobs.map((job) => {
+    const { command: _command, restartHint: _hint, ...shown } = job;
+    const now = registered.get(job.id);
+    if (!now) return { ...shown, hold: HOLD_UNKNOWN };
+    if (!now.restartHold) return job;
+    return { ...shown, restartHold: now.restartHold, releaseCommand: now.releaseCommand };
+  });
+}
+
+/**
  * Reconstruct attributable evidence on demand, even for a project without a verified writer.
  * No synthetic holder, action, timestamp, or seat is persisted. The expansion reads are passive.
  *
@@ -601,7 +640,7 @@ async function localFacts(
  * @param stored - Last checkpoint, if one exists. Retain intent, external facts and failed sections.
  * @returns Bounded work with each row's original ownership and the normal recovery links.
  */
-export async function readDerivedLeadWork(projectRoot: string, stored: LeadCrashCheckpoint | null) {
+export async function readDerivedLeadWork(projectRoot: string, stored: LeadCheckpointRead | null) {
   const { facts, warnings, omitted } = await localFacts(
     projectRoot,
     stored,
@@ -612,6 +651,7 @@ export async function readDerivedLeadWork(projectRoot: string, stored: LeadCrash
     intent: stored?.intent ?? null,
     ...facts,
     tasks: await savedAndCurrent(projectRoot, stored, facts.tasks),
+    jobs: await jobsUnderPresentHolds(projectRoot, facts.jobs),
     warnings: [...new Set([...(stored?.warnings ?? []), ...warnings])],
     omitted,
     mail: stored?.mail ?? [],
@@ -682,8 +722,10 @@ export async function readLeadCrashCheckpoint(
       ? null
       : Math.max(0, Math.floor((nowMs - Date.parse(stored.externalAt)) / 60_000));
   const mailbox = process.env['CLEO_LEAD_MAILBOX'];
-  return {
+  const read = {
     ...stored,
+    jobs: await jobsUnderPresentHolds(projectRoot, stored.jobs),
+    omitted: { ...stored.omitted },
     ownerWait,
     ...(dirty && { dirty }),
     expansion: {
@@ -712,6 +754,12 @@ export async function readLeadCrashCheckpoint(
         ? null
         : `the external facts were ${externalAgeMinutes} minutes old`,
   };
+  // A hold's reason can outgrow the command it replaces. The jobs read lists what is left out.
+  while (read.jobs.length > 0 && size(read) > LEAD_CHECKPOINT_MAX_BYTES) {
+    read.jobs.pop();
+    read.omitted.jobs++;
+  }
+  return read;
 }
 
 /** Why a session may not hold the lead seat, and the command that changes it. */
