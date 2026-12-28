@@ -162,7 +162,8 @@ const briefingInjectCommand = defineCommand({
       const code = 'W_AKB_REFERENCE_FALLBACK';
       const message = `Using CLEO-REFERENCE.md because the AKB read failed (${reference.reason}).`;
       if (getFieldContext().field) {
-        if (!isQuiet()) process.stderr.write(`${code} ${message}\n`);
+        // --field prints the raw value, so no envelope carries the warning.
+        if (!isQuiet()) process.stderr.write(`${code} ${message}\n`); // json-stream-hygiene-allowed: --field has no envelope
       } else {
         pushWarning({ code, message, context: { reason: reference.reason } });
       }

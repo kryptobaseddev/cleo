@@ -56,6 +56,7 @@ export function listInjectionSections(content: string): string[] {
 
 /** Reject malformed, nested or duplicate pairs before the public list can deduplicate them. */
 export function publicReferenceSections(bytes: Buffer) {
+  // @sync-invariant none:local-only reads the packaged reference and writes no row
   if (!isUtf8(bytes)) throw new Error('Invalid UTF-8 in CLEO-REFERENCE.md');
   const text = bytes.toString('utf8');
   const names = listInjectionSections(text);
@@ -71,10 +72,12 @@ export function publicReferenceSections(bytes: Buffer) {
     expected.length !== markers.length ||
     markers.some((m, i) => m !== expected[i])
   ) {
+    // @sync-invariant none:local-only reads the packaged reference and writes no row
     throw new Error('Missing, duplicate or malformed public reference markers');
   }
   return names.map((id) => {
     const textBody = extractInjectionSection(text, id);
+    // @sync-invariant none:local-only reads the packaged reference and writes no row
     if (!textBody) throw new Error(`Empty public reference section ${id}`);
     return { id, text: textBody };
   });
@@ -84,6 +87,7 @@ export function publicReferenceSections(bytes: Buffer) {
 export const REFERENCE_PACKAGE_VERSION = '0.12.0';
 
 function fail(code: string): never {
+  // @sync-invariant none:local-only reads the packaged reference and writes no row
   throw Object.assign(new Error(code), { code });
 }
 
