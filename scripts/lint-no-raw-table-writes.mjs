@@ -486,6 +486,18 @@ export const EXEMPT = {
     },
   },
   'packages/core/src/store/sync/schema.ts': { _sync_meta: { count: 1, reason: SYNC_BOOKKEEPING } },
+  'packages/core/src/store/sync/undo-run.ts': {
+    _sync_capture: {
+      count: 2,
+      reason:
+        "run undo (local-only): takes one unframed run's unsealed captures out of THIS store's queue, and its way back puts them in again (T16063)",
+    },
+    _sync_undo: {
+      count: 2,
+      reason:
+        'run undo (local-only): the undo images of those captures go and come back with them (T16063)',
+    },
+  },
   'packages/core/src/store/sync/repair.ts': {
     _sync_capture: {
       count: 2,

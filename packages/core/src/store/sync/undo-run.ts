@@ -180,16 +180,16 @@ function referencedBy(
   const node = `observation:${id}`;
   const edges = prepare(
     `SELECT json_array(${enc('from_id')}, ${enc('to_id')}, ${enc('edge_type')}) AS rk
-     FROM brain_page_edges WHERE from_id = ? OR to_id = ?`,
+     FROM main.brain_page_edges WHERE from_id = ? OR to_id = ?`,
   ).all(node, node) as Array<{ rk: string }>;
   if (edges.some((e) => !runRows.has(keyOf({ tbl: 'brain_page_edges', rk: e.rk })))) {
     return 'a graph edge of another writer references it';
   }
-  if (prepare('SELECT 1 FROM brain_memory_links WHERE memory_id = ? LIMIT 1').get(id)) {
+  if (prepare('SELECT 1 FROM main.brain_memory_links WHERE memory_id = ? LIMIT 1').get(id)) {
     return 'a memory link references it';
   }
   const superseded = prepare(
-    `SELECT json_array(${enc('id')}) AS rk FROM brain_observations WHERE superseded_by = ?`,
+    `SELECT json_array(${enc('id')}) AS rk FROM main.brain_observations WHERE superseded_by = ?`,
   ).all(id) as Array<{ rk: string }>;
   return superseded.some((o) => !runRows.has(keyOf({ tbl: 'brain_observations', rk: o.rk })))
     ? 'another observation was superseded by it later'
@@ -214,12 +214,12 @@ function flaggedByRun(
     );
   }
   const was = before.prepare(
-    'SELECT 1 FROM brain_observations WHERE id = ? AND COALESCE(prune_candidate, 0) = 0',
+    'SELECT 1 FROM main.brain_observations WHERE id = ? AND COALESCE(prune_candidate, 0) = 0',
   );
   return (
     db
       .prepare(
-        `SELECT id, json_array(${enc('id')}) AS rk FROM brain_observations WHERE prune_candidate = 1`,
+        `SELECT id, json_array(${enc('id')}) AS rk FROM main.brain_observations WHERE prune_candidate = 1`,
       )
       .all() as Array<{ id: string; rk: string }>
   )
