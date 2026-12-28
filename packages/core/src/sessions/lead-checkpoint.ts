@@ -459,6 +459,7 @@ export async function readLeadCheckpointItems(projectRoot: string, section: 'tas
 /** Most checkouts one lead read inspects, and the longest it waits for them. */
 const UNSAVED_CHECKOUTS = 8;
 const UNSAVED_WAIT_MS = 3000;
+const MCP_UNSAVED_WAIT_MS = 1000;
 /** Checkouts the warning names. The command in it lists every one. */
 const UNSAVED_NAMED = 5;
 
@@ -495,7 +496,7 @@ export async function warnUnsavedWork(
     }
     const isMain = (path: string) => !isGitLinkedCheckout(path);
     const { worktrees, registered, hasRemote } = await auditWorktrees(root, {
-      waitMs: UNSAVED_WAIT_MS,
+      waitMs: reply ? MCP_UNSAVED_WAIT_MS : UNSAVED_WAIT_MS,
       select: (checkouts) => {
         const rank = ({ path, taskId }: (typeof checkouts)[number]) =>
           isMain(path) ? 0 : known.has(path) || (taskId && known.has(taskId)) ? 1 : 2;
@@ -513,12 +514,11 @@ export async function warnUnsavedWork(
       if (isMain(tree.path)) counts.push('author unknown');
       return [`${tree.path}${tree.taskId ? ` (${tree.taskId})` : ''}: ${counts.join(', ')}`];
     });
-    const unchecked =
-      registered - worktrees.filter((tree) => tree.dirtyTracked && tree.localOnlyCommits).length;
+    const unchecked = registered - worktrees.filter((tree) => !tree.unassessed.length).length;
     // An unreadable checkout of known work matters more than one nobody claimed.
     const unread = worktrees.filter(
       (tree) =>
-        !(tree.dirtyTracked && tree.localOnlyCommits) &&
+        tree.unassessed.length > 0 &&
         (isMain(tree.path) || known.has(tree.path) || (tree.taskId && known.has(tree.taskId))),
     );
     const named = reply

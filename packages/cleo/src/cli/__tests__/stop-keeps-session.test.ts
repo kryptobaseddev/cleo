@@ -525,6 +525,13 @@ describe('a turn end keeps the bound session (T13962)', () => {
     vi.stubEnv('PATH', `${slow}:${process.env['PATH']}`);
     for (const notice of await notices())
       expect(notice).toMatch(/: 1 changed, .*: 1 untracked, 1 /);
+    // Five sequential Git calls at 250 ms each exceed the shared MCP budget.
+    expect(await mcpWarnings(resume)).toMatchObject([
+      {
+        code: 'W_UNSAVED_WORK',
+        message: expect.stringContaining('2 of 2 checkouts were not fully checked'),
+      },
+    ]);
     vi.stubEnv('PATH', process.env['PATH']?.slice(slow.length + 1));
 
     // The checkout of a saved task may hold the dead lead's work, so say which one is unreadable.
