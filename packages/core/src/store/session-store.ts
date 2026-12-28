@@ -72,7 +72,7 @@ import {
 } from '../sessions/terminal-identity.js';
 import { rowToSession } from './converters.js';
 import { noteSessionStatusWritten, sessionStatsAtEnd } from './db-helpers.js';
-import { assertExodusWriteSafe } from './dual-scope-db.js';
+import { assertExodusWriteSafe, resolveDualScopeDbPath, storeOpensClean } from './dual-scope-db.js';
 import { probePidLiveness } from './pid-alive.js';
 import { SESSION_HOLD_CANDIDATE } from './schema/cleo-project/tasks-core.js';
 import { sessionTerminalBindings } from './session-binding-schema.js';
@@ -4240,10 +4240,8 @@ export async function resolveBoundSession(
 export async function canReadSessionPassively(root: string): Promise<boolean> {
   if (process.env['CLEO_SESSION_GRADE'] === 'true' || !existsSync(getDbPath(root))) return false;
   // Every direct call examines and reports a damaged store. A daemon's open handle does not (T15933).
-  const [{ heldStoreDamage, readStoreDamageNotice }, { resolveDualScopeDbPath }] =
-    await Promise.all([import('./restore-marker.js'), import('./dual-scope-db.js')]);
-  for (const path of [getDbPath(root), resolveDualScopeDbPath('global')])
-    if (readStoreDamageNotice(path) || heldStoreDamage(path)) return false;
+  if (!(await storeOpensClean('global', resolveDualScopeDbPath('global')))) return false;
+  if (!(await storeOpensClean('project', getDbPath(root)))) return false;
   const bound = await resolveBoundSession(root, undefined, { readOnly: true, skipRestart: true });
   if (bound?.session.gradeMode) return false;
   if (bound && (await sessionHoldsStaleClaim(bound.session.id, root))) return false;

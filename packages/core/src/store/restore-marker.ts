@@ -437,7 +437,7 @@ export function isStoreCorruption(error: Error): boolean {
 }
 
 /** Identity of a store's data files; changes with any write or replacement. */
-function storeSignature(target: string): string {
+export function storeSignature(target: string): string {
   return ['', '-wal']
     .map((suffix) => {
       const stat = statSync(target + suffix, { throwIfNoEntry: false });

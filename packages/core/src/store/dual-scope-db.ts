@@ -93,8 +93,10 @@ import {
   isStoreCorruption,
   openUnlessRestoring,
   readStoreDamageNotice,
+  restoreMarkerBlocks,
   storeCorruptError,
   storeHeldDamagedError,
+  storeSignature,
 } from './restore-marker.js';
 import {
   AC_UID_GRAVEYARD,
@@ -1263,6 +1265,45 @@ async function openSchemaAtHead(
   } catch {
     return false;
   }
+}
+
+/** Signature of each store {@link storeOpensClean} last found clean. */
+const _cleanStores = new Map<string, string>();
+
+/**
+ * Whether a new process would open this canonical store with nothing to repair, migrate or
+ * report. A long-lived process answers from handles it already holds, which never look at the
+ * file again, so it asks this first and leaves any doubt to a new process (T15847).
+ *
+ * @remarks Runs the read-only checks of an ordinary open on a separate connection, and only
+ * when the files changed since the last clean answer. Damage those checks do not read is not
+ * found here, nor by an ordinary open.
+ *
+ * @param scope - The store's scope.
+ * @param path - Its canonical path.
+ * @returns False when a new process would find work or damage, or when that is unknown.
+ */
+export async function storeOpensClean(scope: DualScope, path: string): Promise<boolean> {
+  if (readStoreDamageNotice(path) || heldStoreDamage(path) || restoreMarkerBlocks(path))
+    return false;
+  const signature = storeSignature(path);
+  if (_cleanStores.get(path) === signature) return true;
+  const { openCleoDbSnapshot } = await import('./open-cleo-db.js');
+  try {
+    const { db, close } = openCleoDbSnapshot(path);
+    try {
+      const folder = resolveCorePackageMigrationsFolder(migrationsSetName(scope));
+      const sync = { mode: resolveStoreSyncMode(scope, path), dbPath: path };
+      if (!(await withSchemaSnapshot(db, () => openSchemaAtHead(scope, db, folder, sync))))
+        return false;
+    } finally {
+      close();
+    }
+  } catch {
+    return false;
+  }
+  _cleanStores.set(path, signature);
+  return true;
 }
 
 /** The store's live schema cookie: any committed schema change moves it. */
