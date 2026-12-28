@@ -26,7 +26,6 @@
 
   let query = $state('');
   let open = $state(false);
-  let results = $state<GraphNode[]>([]);
   let activeIndex = $state(-1);
 
   const substratePalette: Record<string, string> = {
@@ -38,9 +37,8 @@
   };
 
   // Only a node in the loaded graph can be selected or focused.
-  function handleInput(): void {
+  const results = $derived.by(() => {
     const term = query.trim().toLowerCase();
-    activeIndex = -1;
     const matches: GraphNode[] = [];
     if (term.length >= 2) {
       for (const node of nodes) {
@@ -50,12 +48,16 @@
         }
       }
     }
-    results = matches;
-    open = matches.length > 0;
+    return matches;
+  });
+
+  function handleInput(): void {
+    activeIndex = -1;
+    open = true;
   }
 
   function handleKeyDown(e: KeyboardEvent): void {
-    if (!open) return;
+    if (!open || results.length === 0) return;
     if (e.key === 'ArrowDown') {
       e.preventDefault();
       activeIndex = Math.min(activeIndex + 1, results.length - 1);
@@ -73,8 +75,7 @@
 
   function selectResult(node: GraphNode): void {
     query = node.label;
-    open = false;
-    results = [];
+    closeDropdown();
     onResultSelect?.(node);
   }
 
@@ -110,10 +111,11 @@
       autocomplete="off"
       spellcheck={false}
       aria-label="Search brain nodes"
-      aria-expanded={open}
+      aria-expanded={open && results.length > 0}
+      aria-controls={open && results.length > 0 ? 'brain-search-results' : undefined}
       aria-autocomplete="list"
       aria-haspopup="listbox"
-      aria-activedescendant={activeIndex >= 0 ? `brain-search-result-${activeIndex}` : undefined}
+      aria-activedescendant={open && results[activeIndex] ? `brain-search-result-${activeIndex}` : undefined}
       role="combobox"
       bind:value={query}
       oninput={handleInput}
@@ -126,7 +128,7 @@
       <button
         type="button"
         class="search-clear"
-        onclick={() => { query = ''; results = []; open = false; }}
+        onclick={() => { query = ''; closeDropdown(); }}
         aria-label="Clear search"
         tabindex="-1"
       >
