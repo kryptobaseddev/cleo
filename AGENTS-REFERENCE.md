@@ -172,17 +172,28 @@ PR-gated pipeline. **NO direct pushes to `main`.** All PRs target `main` and mer
 
 > Deliberate exception (T12152): branch protection sets `enforce_admins: false`, so a repo admin CAN merge without `CI` — the owner's intended escape hatch, not a vulnerability or evidence the pipeline is broken. Force-pushes and deletions stay blocked; `required_status_checks.strict: false` (owner decision 2026-09-29): a PR merges once its own `CI` is green without re-running after every other merge, and main-push CI catches any break from combining PRs.
 
-**Verbs:** `plan` → `open` → `reconcile` (or `rollback`). The legacy `start`/`verify`/`publish` verbs were removed in T9540; the `ship` shim was deleted in T10103.
+**Verbs:** `cut` → `reconcile` is the normal path; `plan` → `open` → `reconcile` (or `rollback`) is for a frozen candidate. The legacy `start`/`verify`/`publish` verbs were removed in T9540; the `ship` shim was deleted in T10103.
 
 **Branches:** `feat/T####-<slug>` or `task/T####-<slug>` (feature) · `release/v<version>` (cut by `release-prepare` GHA workflow).
 
 **Per-task evidence gating (ADR-051):** record gates individually BEFORE `cleo complete` — atom grammar in CLEO-INJECTION.md.
 
-**Shipping:**
+**Shipping (normal path):** `cut` tags a green main commit and `release.yml` publishes it, then opens the CHANGELOG and version PR. No plan file or bump PR is needed first.
 
 ```bash
-cleo release plan v2026.MM.N --epic TXXXX        # or --tasks TXXXX,TYYYY
-cleo release open v2026.MM.N                     # dispatches release-prepare; --commit-plan to bundle
+node scripts/release-mac-smoke.mjs --sha <sha>               # stable only: receipt for exactly that commit
+cleo release cut v2026.MM.N --sha <sha> --lead <file>        # report only, creates no tag
+cleo release cut v2026.MM.N --sha <sha> --lead <file> --yes  # tags; release.yml does the rest
+cleo release reconcile v2026.MM.N                            # after publishing: provenance tables
+```
+
+Run it in a checkout at `origin/main` with `gh` signed in. The commit needs green required checks on its main push. A stable cut also needs clean `cleo docs rot --strict`, no lower stable release still running, and every changeset merged through a PR. An agent may confirm when `release.agentCut` covers the version. Canaries of main are cut by `auto-canary.yml`, not by hand. Rules: `docs/reference/verb-matrix.md`.
+
+**Shipping a frozen candidate** (a release from a chosen commit while main moves on): put the plan on its own branch and open the bump PR from it. The smoke receipt must be for the head of that branch.
+
+```bash
+cleo release plan v2026.MM.N --epic TXXXX        # or --tasks TXXXX,TYYYY; commit plan + CHANGELOG.md on release/plan-v2026.MM.N
+cleo release open v2026.MM.N --ref release/plan-v2026.MM.N
 cleo release pr-status v2026.MM.N                # poll PR + CI
 git tag -a v2026.MM.N -m "Release v2026.MM.N"    # explicit — auto-tag is retired
 git push origin v2026.MM.N

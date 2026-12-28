@@ -5,12 +5,13 @@
  * @task T723
  */
 
-import { spawnSync } from 'node:child_process';
+import { execFile } from 'node:child_process';
 import { existsSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
+import { promisify } from 'node:util';
 import { derivedStatusSqlAt } from '@cleocode/core/store/task-claim';
 import { error } from '@sveltejs/kit';
-import { getTasksDb } from '$lib/server/db/connections.js';
+import { closeDbHandle, getTasksDb } from '$lib/server/db/connections.js';
 import type { PageServerLoad } from './$types';
 
 export interface DepTask {
@@ -32,7 +33,7 @@ export interface TaskDetail {
   size: string | null;
   phase: string | null;
   created_at: string;
-  updated_at: string;
+  updated_at: string | null;
   completed_at: string | null;
   assignee: string | null;
   session_id: string | null;
@@ -154,198 +155,195 @@ function loadManifestEntries(projectPath: string, taskId: string): ManifestEntry
  * Query git log for commits whose subject line mentions the task ID.
  * Returns up to 20 matching commits, each with their changed files.
  */
-function loadLinkedCommits(projectPath: string, taskId: string): LinkedCommit[] {
+async function loadLinkedCommits(projectPath: string, taskId: string): Promise<LinkedCommit[]> {
+  if (!/^T[0-9]+$/i.test(taskId)) return [];
   try {
-    const result = spawnSync(
+    // One child process for the whole history. NUL separates file names,
+    // including names containing newlines. Match whole task ids only.
+    const { stdout } = await promisify(execFile)(
       'git',
-      ['log', '--all', '--oneline', '--format=%H|%s|%ai', `--grep=${taskId}`, '-n', '20'],
+      [
+        'log',
+        '--all',
+        '-n',
+        '20',
+        '--extended-regexp',
+        '--grep=(^|[^[:alnum:]])' + taskId + '([^[:alnum:]]|$)',
+        '--format=%x00%H%x00%ai%x00%s',
+        '--name-only',
+        '-z',
+      ],
       { cwd: projectPath, encoding: 'utf8', timeout: 5000 },
     );
-
-    if (result.status !== 0 || !result.stdout?.trim()) return [];
-
     const commits: LinkedCommit[] = [];
-
-    for (const line of result.stdout.trim().split('\n')) {
-      const parts = line.split('|');
-      if (parts.length < 2) continue;
-      const sha = parts[0]?.trim() ?? '';
-      const subject = parts[1]?.trim() ?? '';
-      const date = parts[2]?.trim() ?? '';
-      if (!sha) continue;
-
-      // Get files changed in this commit
-      const filesResult = spawnSync(
-        'git',
-        ['diff-tree', '--no-commit-id', '-r', '--name-only', sha],
-        { cwd: projectPath, encoding: 'utf8', timeout: 3000 },
-      );
-      const files =
-        filesResult.status === 0 ? filesResult.stdout.trim().split('\n').filter(Boolean) : [];
-
+    for (const entry of stdout.split(/\0(?=[a-f0-9]{40,64}\0)/)) {
+      const [sha, date, subject, ...paths] = entry.split('\0');
+      if (!sha || !date || !subject) continue;
+      const files = paths.filter(Boolean);
+      if (files.length) files[0] = files[0].replace(/^\n/, '');
       commits.push({ sha: sha.slice(0, 8), subject, date, files });
     }
-
     return commits;
   } catch {
     return [];
   }
 }
 
-export const load: PageServerLoad = ({ locals, params }) => {
+export const load: PageServerLoad = async ({ locals, params }) => {
   const db = getTasksDb(locals.projectCtx);
   if (!db) {
-    error(503, 'tasks.db unavailable');
+    error(503, 'Project task data unavailable');
   }
 
   const { id } = params;
 
-  const row = db
-    .prepare(
-      `SELECT id, title, description, ${derivedStatusSqlAt()} AS status, priority, type, parent_id,
-              pipeline_stage, size, phase, labels_json, acceptance_json,
-              verification_json, notes_json, created_at, updated_at, completed_at,
-              assignee, session_id
-       FROM tasks_tasks WHERE id = ?`,
-    )
-    .get(id) as
-    | {
-        id: string;
-        title: string;
-        description: string | null;
-        status: string;
-        priority: string;
-        type: string;
-        parent_id: string | null;
-        pipeline_stage: string | null;
-        size: string | null;
-        phase: string | null;
-        labels_json: string | null;
-        acceptance_json: string | null;
-        verification_json: string | null;
-        notes_json: string | null;
-        created_at: string;
-        updated_at: string;
-        completed_at: string | null;
-        assignee: string | null;
-        session_id: string | null;
+  try {
+    const row = db
+      .prepare(
+        `SELECT id, title, description, ${derivedStatusSqlAt()} AS status, priority, type, parent_id,
+                pipeline_stage, size, phase, labels_json, acceptance_json,
+                verification_json, notes_json, created_at, updated_at, completed_at,
+                assignee, session_id
+         FROM tasks_tasks WHERE id = ?`,
+      )
+      .get(id) as
+      | {
+          id: string;
+          title: string;
+          description: string | null;
+          status: string;
+          priority: string;
+          type: string | null;
+          parent_id: string | null;
+          pipeline_stage: string | null;
+          size: string | null;
+          phase: string | null;
+          labels_json: string | null;
+          acceptance_json: string | null;
+          verification_json: string | null;
+          notes_json: string | null;
+          created_at: string;
+          updated_at: string | null;
+          completed_at: string | null;
+          assignee: string | null;
+          session_id: string | null;
+        }
+      | undefined;
+
+    if (!row) {
+      error(404, `Task ${id} not found`);
+    }
+
+    let verification: TaskDetail['verification'] = null;
+    try {
+      if (row.verification_json) {
+        verification = JSON.parse(row.verification_json);
       }
-    | undefined;
-
-  if (!row) {
-    error(404, `Task ${id} not found`);
-  }
-
-  let verification: TaskDetail['verification'] = null;
-  try {
-    if (row.verification_json) {
-      verification = JSON.parse(row.verification_json);
+    } catch {
+      // ignore parse errors
     }
-  } catch {
-    // ignore parse errors
-  }
 
-  let acceptance: string[] = [];
-  try {
-    if (row.acceptance_json) {
-      acceptance = JSON.parse(row.acceptance_json);
+    let acceptance: string[] = [];
+    try {
+      if (row.acceptance_json) {
+        acceptance = JSON.parse(row.acceptance_json);
+      }
+    } catch {
+      // ignore
     }
-  } catch {
-    // ignore
-  }
 
-  let labels: string[] = [];
-  try {
-    if (row.labels_json) {
-      labels = JSON.parse(row.labels_json);
+    let labels: string[] = [];
+    try {
+      if (row.labels_json) {
+        labels = JSON.parse(row.labels_json);
+      }
+    } catch {
+      // ignore
     }
-  } catch {
-    // ignore
-  }
 
-  let notes: string[] = [];
-  try {
-    if (row.notes_json) {
-      notes = JSON.parse(row.notes_json);
+    let notes: string[] = [];
+    try {
+      if (row.notes_json) {
+        notes = JSON.parse(row.notes_json);
+      }
+    } catch {
+      // ignore
     }
-  } catch {
-    // ignore
+
+    const task: TaskDetail = {
+      id: row.id,
+      title: row.title,
+      description: row.description,
+      status: row.status,
+      priority: row.priority,
+      type: row.type ?? 'task',
+      parent_id: row.parent_id,
+      pipeline_stage: row.pipeline_stage,
+      size: row.size,
+      phase: row.phase,
+      created_at: row.created_at,
+      updated_at: row.updated_at,
+      completed_at: row.completed_at,
+      assignee: row.assignee,
+      session_id: row.session_id,
+      verification,
+      acceptance,
+      labels,
+      notes,
+      upstream: [],
+      downstream: [],
+    };
+
+    const subtasks = db
+      .prepare(
+        `SELECT id, title, ${derivedStatusSqlAt()} AS status, priority, type, pipeline_stage, size,
+                verification_json, acceptance_json, created_at, completed_at
+         FROM tasks_tasks WHERE parent_id = ?
+         ORDER BY position ASC, created_at ASC`,
+      )
+      .all(id) as SubtaskRow[];
+
+    // Deps: upstream (tasks this depends on) and downstream (tasks blocked by this)
+    const upstream = db
+      .prepare(
+        `SELECT t.id, t.title, ${derivedStatusSqlAt('t')} AS status, t.priority
+         FROM tasks_tasks t
+         INNER JOIN tasks_task_dependencies td ON td.depends_on = t.id
+         WHERE td.task_id = ?
+         ORDER BY t.id ASC`,
+      )
+      .all(id) as DepTask[];
+
+    const downstream = db
+      .prepare(
+        `SELECT t.id, t.title, ${derivedStatusSqlAt('t')} AS status, t.priority
+         FROM tasks_tasks t
+         INNER JOIN tasks_task_dependencies td ON td.task_id = t.id
+         WHERE td.depends_on = ?
+         ORDER BY t.id ASC`,
+      )
+      .all(id) as DepTask[];
+
+    // Merge deps into task
+    task.upstream = upstream;
+    task.downstream = downstream;
+
+    // Parent breadcrumb
+    let parent: { id: string; title: string; type: string } | null = null;
+    if (row.parent_id) {
+      parent =
+        (db.prepare('SELECT id, title, type FROM tasks_tasks WHERE id = ?').get(row.parent_id) as
+          | { id: string; title: string; type: string }
+          | undefined) ?? null;
+    }
+    return {
+      task,
+      subtasks,
+      parent,
+      manifestEntries: loadManifestEntries(locals.projectCtx.projectPath, id),
+      linkedCommits: await loadLinkedCommits(locals.projectCtx.projectPath, id),
+    };
+  } finally {
+    closeDbHandle(db);
   }
-
-  const task: TaskDetail = {
-    id: row.id,
-    title: row.title,
-    description: row.description,
-    status: row.status,
-    priority: row.priority,
-    type: row.type,
-    parent_id: row.parent_id,
-    pipeline_stage: row.pipeline_stage,
-    size: row.size,
-    phase: row.phase,
-    created_at: row.created_at,
-    updated_at: row.updated_at,
-    completed_at: row.completed_at,
-    assignee: row.assignee,
-    session_id: row.session_id,
-    verification,
-    acceptance,
-    labels,
-    notes,
-    upstream: [],
-    downstream: [],
-  };
-
-  const subtasks = db
-    .prepare(
-      `SELECT id, title, ${derivedStatusSqlAt()} AS status, priority, type, pipeline_stage, size,
-              verification_json, acceptance_json, created_at, completed_at
-       FROM tasks_tasks WHERE parent_id = ?
-       ORDER BY position ASC, created_at ASC`,
-    )
-    .all(id) as SubtaskRow[];
-
-  // Deps: upstream (tasks this depends on) and downstream (tasks blocked by this)
-  const upstream = db
-    .prepare(
-      `SELECT t.id, t.title, ${derivedStatusSqlAt('t')} AS status, t.priority
-       FROM tasks_tasks t
-       INNER JOIN tasks_task_dependencies td ON td.depends_on = t.id
-       WHERE td.task_id = ?
-       ORDER BY t.id ASC`,
-    )
-    .all(id) as DepTask[];
-
-  const downstream = db
-    .prepare(
-      `SELECT t.id, t.title, ${derivedStatusSqlAt('t')} AS status, t.priority
-       FROM tasks_tasks t
-       INNER JOIN tasks_task_dependencies td ON td.task_id = t.id
-       WHERE td.depends_on = ?
-       ORDER BY t.id ASC`,
-    )
-    .all(id) as DepTask[];
-
-  // Merge deps into task
-  task.upstream = upstream;
-  task.downstream = downstream;
-
-  // Parent breadcrumb
-  let parent: { id: string; title: string; type: string } | null = null;
-  if (row.parent_id) {
-    parent =
-      (db.prepare('SELECT id, title, type FROM tasks_tasks WHERE id = ?').get(row.parent_id) as
-        | { id: string; title: string; type: string }
-        | undefined) ?? null;
-  }
-
-  const projectPath = locals.projectCtx.projectPath;
-
-  // MANIFEST entries linked to this task
-  const manifestEntries = loadManifestEntries(projectPath, id);
-
-  // Git commits linked to this task
-  const linkedCommits = loadLinkedCommits(projectPath, id);
-
-  return { task, subtasks, parent, manifestEntries, linkedCommits };
 };

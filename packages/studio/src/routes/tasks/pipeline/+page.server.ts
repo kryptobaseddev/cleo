@@ -17,7 +17,7 @@
  */
 
 import { derivedStatusSqlAt } from '@cleocode/core/store/task-claim';
-import { getTasksDb } from '$lib/server/db/connections.js';
+import { closeDbHandle, getTasksDb } from '$lib/server/db/connections.js';
 import type { PageServerLoad } from './$types';
 
 /**
@@ -163,6 +163,8 @@ export const load: PageServerLoad = ({ locals }) => {
     return { columns };
   } catch {
     return { columns: [] };
+  } finally {
+    closeDbHandle(db);
   }
 };
 

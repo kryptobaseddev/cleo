@@ -20,6 +20,14 @@ permissions:
   id-token: write
   actions: read # T14102: verify-tag reads the tagged commit's push-run jobs
 
+# T16071: one release at a time, canary or stable; the others wait in order.
+# `queue: max` keeps up to 100 waiting runs. The default keeps one, and a third
+# run would cancel it, so a canary could drop a waiting stable release.
+concurrency:
+  group: release
+  queue: max
+  cancel-in-progress: false
+
 jobs:
   # worktree-napi: 4 triples. The reusable workflow builds them — or, when the
   # native SOURCE is unchanged since a verified build, restores that bundle
@@ -99,7 +107,7 @@ jobs:
           # Determine npm dist-tag from version suffix.
           #
           # A stable version is gated by a release candidate first (T13181):
-          # Publish puts `<version>-rc.ci.<run number>` on the `canary` dist-tag
+          # Publish puts `<version>-rc.ci.<run number>` on the `candidate` dist-tag
           # through OIDC, proves that rc installable from npm and runs the
           # sandbox soak against it, and only then publishes `<version>` to
           # `latest` from the same commit, also through OIDC. No npm token is
@@ -207,7 +215,11 @@ jobs:
           pnpm -r exec -- sh -c 'rm -rf dist tsconfig.tsbuildinfo' 2>/dev/null || true
           echo "All dist directories + tsbuildinfo files wiped"
 
+      # T16107: only this build is stamped as a release. Any other build
+      # refuses to change the schema of a store outside a temp folder.
       - name: Build
+        env:
+          CLEO_RELEASE_BUILD: '1'
         run: pnpm run build
 
       # T12011: Build the Studio SvelteKit bundle and stage it into
@@ -760,6 +772,8 @@ jobs:
           rm build-output.tgz
           test -f packages/cleo/dist/cli/index.js
           test -d packages/cleo/studio-dist/client
+          # T16107: without the release stamp an installed CLI could not migrate its stores.
+          node -e 'if (JSON.parse(require("fs").readFileSync("packages/core/dist/build-provenance.json", "utf8")).release !== true) { console.error("::error::packages/core/dist is not stamped as a release build"); process.exit(1); }'
           echo "Restored the build-verify output (dist/, studio-dist/, synced manifests)."
 
       # `pnpm publish` runs each package's prepack/prepublishOnly lifecycle
@@ -956,6 +970,15 @@ jobs:
       # waves run in order. Before the stable CLI reaches latest, its earlier
       # waves must be installable, not merely accepted by npm.
 
+      # T16253: a canary of this very commit that installed from npm and passed
+      # the soak already proved what the candidate round would prove again.
+      - name: Look for a proven canary of this commit
+        id: canary_proof
+        if: needs.build-verify.outputs.rc_version != ''
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: echo "version=$(node scripts/canary-proof.mjs "$(git rev-parse HEAD)")" >> "$GITHUB_OUTPUT"
+
       # npm Trusted Publishing via OIDC — no NPM_TOKEN secret needed.
       # Requires: each @cleocode/* package on npmjs.com configured with
       # GitHub Actions trusted publishing (Settings → Publishing access).
@@ -963,12 +986,17 @@ jobs:
         env:
           TAG: ${{ needs.build-verify.outputs.dist_tag }}
           RC_VERSION: ${{ needs.build-verify.outputs.rc_version }}
+          PROVEN_CANARY: ${{ steps.canary_proof.outputs.version }}
         run: |
           # `publish_release <version> <dist-tag>` publishes every package at
           # that version under that tag through OIDC, in dependency waves. It
           # runs twice for a stable version (T13181): the release candidate to
-          # `canary`, then — once that candidate installs from npm and passes
-          # the sandbox soak — the release itself to `latest`. VERSION and TAG
+          # `candidate`, then — once that candidate installs from npm and passes
+          # the sandbox soak — the release itself to `latest`. The candidate has
+          # its own tag because a canary can publish between a failed stable
+          # run and its re-run, and the gate below needs the tag to stay on the
+          # candidate (T16071).
+          # VERSION and TAG
           # are function-local, so every helper below reads the phase's values.
           #
           # T14615/T14630: the one propagation budget every BLOCKING registry
@@ -1004,7 +1032,7 @@ jobs:
 
             # Returns 0 if @cleocode/$1@$VERSION is already on npm (idempotent re-runs).
             # Uses explicit @VERSION qualifier so the check is correct regardless of
-            # which dist-tag (canary/beta/dev) was used and regardless of npm registry
+            # which dist-tag (candidate/canary/beta/dev) was used and regardless of npm registry
             # cache state for the "latest" pointer.
             already_published() {
               local pkg="$1"
@@ -1277,17 +1305,20 @@ jobs:
           # A re-run after the release itself published skips the candidate:
           # `latest` already carries this version.
           FINAL_ON_NPM=$(timeout -k 10 "$NPM_VIEW_TIMEOUT_S" npm view "@cleocode/cleo@$VERSION" version 2>/dev/null || true)
-          if [[ -n "$RC_VERSION" && "$FINAL_ON_NPM" != "$VERSION" ]]; then
-            echo "=== Release candidate $RC_VERSION -> canary ==="
+          if [[ -n "$RC_VERSION" && -n "${PROVEN_CANARY:-}" ]]; then
+            echo "=== Release candidate skipped: $PROVEN_CANARY is this commit, installed from npm and passed the soak (T16253) ===" \
+              | tee -a "$GITHUB_STEP_SUMMARY"
+          elif [[ -n "$RC_VERSION" && "$FINAL_ON_NPM" != "$VERSION" ]]; then
+            echo "=== Release candidate $RC_VERSION -> candidate ==="
             scripts/release-sync-versions.sh "$RC_VERSION"
-            publish_release "$RC_VERSION" canary
+            publish_release "$RC_VERSION" candidate
             # The gate. Both are blocking: no continue-on-error, no `|| true`.
             # The candidate must resolve from npm (metadata, tarball and the
-            # canary dist-tag, every package), within the same bounded backoff
+            # candidate dist-tag, every package), within the same bounded backoff
             # budget as the stable dependency gate (T14630) ...
             env "${BLOCKING_GATE_BUDGET[@]}" node scripts/execute-payload.mjs \
               --version "$RC_VERSION" \
-              --dist-tag canary \
+              --dist-tag candidate \
               --output-dir /tmp/rc-postdeploy
             # ... and install and run from npm in a sandbox (install, coherent
             # @cleocode versions, --version, init, session, saga/epic write,
@@ -1317,6 +1348,18 @@ jobs:
               echo "::warning::canary ${VERSION}: npm accepted every package but some were not installable within 900s (registry propagation). The soak is skipped; the Post-Deploy Execution Payload job and release-installability-watch.yml take over."
             fi
           fi
+
+      # T16253: read by canary-proof.mjs when a stable release tags this commit.
+      # Absent when the soak was skipped, which is then no proof.
+      - name: Upload canary soak receipt
+        if: needs.build-verify.outputs.dist_tag == 'canary'
+        uses: actions/upload-artifact@v4
+        with:
+          name: canary-soak-${{ needs.build-verify.outputs.version }}
+          path: /tmp/canary-postdeploy/canary-soak.json
+          if-no-files-found: ignore
+          overwrite: true
+          retention-days: 30
 
       # Consumed by release-verdict to render the call -> created -> delay table
       # alongside the registry's own creation timestamps (gh#1479).
