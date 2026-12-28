@@ -59,6 +59,10 @@ export interface AkbNewEntry {
  */
 export type AkbOp =
   | (AkbNewEntry & { readonly op: 'create' })
+  | (AkbNewEntry & {
+      readonly op: 'supersede';
+      readonly replaces: { readonly space?: string; readonly key: string; readonly base: number }[];
+    })
   | {
       readonly op: 'update';
       readonly space?: string;

@@ -364,6 +364,32 @@ describe('the proof', () => {
   }, 120_000);
 });
 
+it('carries one row that replaced two hundred', async () => {
+  const file = join(pilot, 'project.akb');
+  const last = idOf('project', 'brain_observations:current');
+  const store = copyOf(
+    'project',
+    `WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 200)
+     INSERT INTO brain_observations (id, type, title, narrative, created_at, invalid_at, superseded_by)
+     SELECT 'O-old-' || i, 'discovery', 'Synthetic', 'old note ' || i,
+       '2025-12-01 00:00:00', '2026-02-01 00:00:00', '${last}' FROM n;`,
+  );
+  const report = await exportTo(file, 'project', store);
+  expect(report.proof.ok).toBe(true);
+  const reader = await loadAkbEngine('akb').openStore(file);
+  try {
+    const { tables } = await reader.dump();
+    const byId = new Map(tables['akb_entry']?.map(({ id, key }) => [id, key]));
+    const counts = new Map<unknown, number>();
+    for (const { successor_id: id } of tables['akb_successor'] ?? []) {
+      counts.set(byId.get(id), (counts.get(byId.get(id)) ?? 0) + 1);
+    }
+    expect(Math.max(...counts.values())).toBe(200);
+  } finally {
+    await reader.close();
+  }
+}, 120_000);
+
 describe('the earlier file', () => {
   it('stays until the new one is proven, and when the export fails or was killed', async () => {
     const file = join(pilot, 'project.akb');

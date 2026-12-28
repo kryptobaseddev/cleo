@@ -27,9 +27,12 @@ import { dirname, resolve, sep } from 'node:path';
 import { ExitCode } from '@cleocode/contracts/exit-codes.js';
 import type {
   AkbActor,
+  AkbEvidence,
   AkbImportRecord,
+  AkbNewEntry,
   AkbPilotEngine,
   AkbStore,
+  AkbSubmitResult,
 } from '@cleocode/contracts/memory/akb-engine.js';
 import type {
   MemoryAkbEntry,
@@ -82,38 +85,17 @@ function readRows(path: string): MemoryCarriedRow[] {
   return rows;
 }
 
-/** Entries in batches. One and all it replaced share a batch, the older first, as AKB asks. */
-function* batches(entries: readonly MemoryAkbEntry[]): Generator<MemoryAkbEntry[]> {
-  const byKey = new Map(entries.map((entry) => [entry.key, entry]));
-  const lines = new Map<string, MemoryAkbEntry[]>();
-  for (const entry of entries) {
-    let last = entry;
-    // Ends, because each successor began later than the one before it.
-    for (let next: MemoryAkbEntry | undefined = entry; next; ) {
-      last = next;
-      next = next.successor === undefined ? undefined : byKey.get(next.successor);
-    }
-    const line = lines.get(last.key);
-    if (line) line.push(entry);
-    else lines.set(last.key, [entry]);
-  }
-  let batch: MemoryAkbEntry[] = [];
-  for (const line of lines.values()) {
-    batch.push(...line.sort((a, b) => (a.from < b.from ? -1 : a.from > b.from ? 1 : 0)));
-    if (batch.length < BATCH) continue;
-    yield batch;
-    batch = [];
-  }
-  if (batch.length > 0) yield batch;
-}
-
 /**
  * Publish every entry of a plan into an empty AKB store.
+ *
+ * What replaces nothing goes in by batches. What replaces something is sent by
+ * itself, the older first: `importRecords` would list every replaced key in its
+ * reason, which AKB limits to 10,000 characters.
  *
  * @param engine - The engine that opened the store.
  * @param store - The store, opened with {@link MEMORY_AKB_SCHEMA}.
  * @param scope - The store the plan was made from.
- * @param entries - The plan's entries, in its order.
+ * @param entries - The plan's entries.
  * @throws When AKB refuses an entry, or would leave one waiting for a review.
  * @task T16181
  */
@@ -130,32 +112,52 @@ export async function writeMemoryEntries(
     audience: 'restricted',
     spaces: [space],
   };
-  const replaced = new Map<string, string[]>();
+  const sources: AkbEvidence[] = [{ type: 'system', ref: 'cleo:memory-export' }];
+  const newEntry = (entry: MemoryAkbEntry): AkbNewEntry => {
+    const { key, kind, title, audience, from, to, data } = entry;
+    return { space, key, kind, title, audience, valid: { from, ...(to ? { to } : {}) }, data };
+  };
+  const requirePublished = (results: readonly AkbSubmitResult[], count: number): void => {
+    if (results.length === count && results.every(({ status }) => status === 'published')) return;
+    // @sync-invariant none:local-only the new AKB file is dropped, and no synced row is written
+    throw refuse('AKB did not publish every entry', 'Check the policy of the AKB schema.');
+  };
+  const replaced = new Map<string, Array<{ space: string; key: string; base: number }>>();
   for (const { key, successor } of entries) {
     if (successor === undefined) continue;
-    replaced.set(successor, [...(replaced.get(successor) ?? []), key]);
+    const others = replaced.get(successor) ?? [];
+    replaced.set(successor, others);
+    others.push({ space, key, base: 1 });
   }
-  let count = 0;
-  for (const batch of batches(entries)) {
-    const records = batch.map((entry): AkbImportRecord => {
-      const { key, kind, title, audience, from, to, data } = entry;
-      const replaces = replaced.get(key);
-      return {
-        id: key,
-        date: from,
-        entry: { space, key, kind, title, audience, valid: { from, ...(to ? { to } : {}) }, data },
-        sources: [{ type: 'system', ref: 'cleo:memory-export' }],
-        ...(replaces ? { replaces } : {}),
-      };
-    });
-    const name = `rows-${count++}`;
-    const { digest } = await engine.importRecords(store, writer, name, records);
-    const { results } = await engine.importRecords(store, writer, name, records, { apply: digest });
-    if (results?.length !== records.length || results.some((r) => r.status !== 'published')) {
-      // @sync-invariant none:local-only the new AKB file is dropped, and no synced row is written
-      throw refuse('AKB did not publish every entry', 'Check the policy of the AKB schema.');
+
+  let batch = 0;
+  const importAll = async (some: readonly MemoryAkbEntry[]): Promise<void> => {
+    for (let at = 0; at < some.length; at += BATCH) {
+      const records = some.slice(at, at + BATCH).map((entry): AkbImportRecord => {
+        return { id: entry.key, date: entry.from, entry: newEntry(entry), sources };
+      });
+      const name = `rows-${batch++}`;
+      const { digest } = await engine.importRecords(store, writer, name, records);
+      const done = await engine.importRecords(store, writer, name, records, { apply: digest });
+      requirePublished(done.results ?? [], records.length);
     }
+  };
+  const tie = ({ kind }: MemoryAkbEntry): boolean => kind === 'memory_tie';
+  await importAll(entries.filter((entry) => !tie(entry) && !replaced.has(entry.key)));
+  // Each successor began later than what it replaced, so by date the older is always there.
+  const successors = entries
+    .filter(({ key }) => replaced.has(key))
+    .sort((a, b) => (a.from < b.from ? -1 : a.from > b.from ? 1 : 0));
+  for (const entry of successors) {
+    const replaces = replaced.get(entry.key) ?? [];
+    const result = await store.submit(writer, {
+      reason: 'Carry a memory and what it replaced',
+      evidence: sources,
+      ops: [{ op: 'supersede', ...newEntry(entry), replaces }],
+    });
+    requirePublished([result], 1);
   }
+  await importAll(entries.filter(tie));
 }
 
 /** Where the rows of every table went. */
