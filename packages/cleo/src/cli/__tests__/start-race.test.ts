@@ -977,31 +977,39 @@ describe('a worker that starts by name only in the lead’s conversation', () =>
       return String(holder('T7001'));
     }
 
-    it('returns after a crash once it wrote by its id, and is protected while it runs', async () => {
-      const lead = await startUnder19();
-      const running = shell(
-        `cleo update T7001 --note upgraded >&2 && echo $$ > pid && touch up; ${until('go')}; cleo update T7001 --note still`,
-        { ...named, CLEO_SESSION_ID: lead },
-      );
-      try {
-        await seen('up');
-        const refused = await shell(`cleo session resume ${lead}`, second);
-        expect(refused.code, refused.label).not.toBe(0);
-        const pid = readFileSync(join(root, 'pid'), 'utf8').trim();
-        expect(refused.body.error.message, refused.label).toContain(`(pid ${pid})`);
-      } finally {
-        writeFileSync(join(root, 'go'), '');
-      }
-      const wrote = await running;
-      expect(wrote.code, wrote.label).toBe(0);
-      expect(wrote.body.meta.sessionId, wrote.label).toBe(lead);
-      const back = await shell(
-        `cleo session resume ${lead} >&2 && cleo update T7001 --note back`,
-        second,
-      );
-      expect(back.code, back.label).toBe(0);
-      expect(back.body.meta.sessionId, back.label).toBe(lead);
-    }, 180_000);
+    it.each([
+      ['CLEO_AGENT_ID', named, named],
+      ['only --agent', {}, {}],
+      ['only --agent, then CLEO_AGENT_ID', {}, named],
+    ])(
+      'started with %s, returns after a crash once it wrote by its id, and is protected while it runs',
+      async (_, caller, writer) => {
+        const lead = await startUnder19(caller);
+        const running = shell(
+          `cleo update T7001 --note upgraded >&2 && echo $$ > pid && touch up; ${until('go')}; cleo update T7001 --note still`,
+          { ...writer, CLEO_SESSION_ID: lead },
+        );
+        try {
+          await seen('up');
+          const refused = await shell(`cleo session resume ${lead}`, second);
+          expect(refused.code, refused.label).not.toBe(0);
+          const pid = readFileSync(join(root, 'pid'), 'utf8').trim();
+          expect(refused.body.error.message, refused.label).toContain(`(pid ${pid})`);
+        } finally {
+          writeFileSync(join(root, 'go'), '');
+        }
+        const wrote = await running;
+        expect(wrote.code, wrote.label).toBe(0);
+        expect(wrote.body.meta.sessionId, wrote.label).toBe(lead);
+        const back = await shell(
+          `cleo session resume ${lead} >&2 && cleo update T7001 --note back`,
+          second,
+        );
+        expect(back.code, back.label).toBe(0);
+        expect(back.body.meta.sessionId, back.label).toBe(lead);
+      },
+      180_000,
+    );
 
     it.each([
       ['CLEO_AGENT_ID', named],

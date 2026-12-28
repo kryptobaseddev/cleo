@@ -3898,7 +3898,13 @@ export async function sessionsHeldByBindings(
         continue;
       }
       // Every process key here is dead; an env key is judged by one scoped to it.
-      const judged = new Set(procs.map((k) => bindingProcess(k)?.under));
+      // A process recorded for a write by session id also judges its bare conversation (T16097).
+      const judged = new Set(
+        procs.flatMap((k) => {
+          const under = bindingProcess(k)?.under;
+          return [under, under?.replace(/\|session:[^|]*$/, '')];
+        }),
+      );
       // T14741: a provider bind also writes the tab / pane key it ran in
       // (`bound_by_provider = 1`). Once a harness record is scoped to a
       // provider-bound key, those rows are judged by the session's harness
