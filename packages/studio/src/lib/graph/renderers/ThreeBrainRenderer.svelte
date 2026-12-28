@@ -22,7 +22,7 @@
         nexus      → CORTEX      (emerald)
         tasks      → PREFRONTAL  (amber)
         conduit    → CALLOSUM    (violet)
-        signaldock → BRAINSTEM   (rose)
+        agents → BRAINSTEM   (rose)
     - OrbitControls: drag = orbit, right-drag = pan, scroll = zoom.
       autoRotate = false by contract. enableDamping = true, 0.08.
     - Camera fits to bounding sphere on first layout (18% margin).
@@ -61,6 +61,7 @@
     forceZ,
   } from 'd3-force-3d';
 
+  import { SUBSTRATE_LABELS } from '../cluster-label-layer.svelte';
   import HoverLabel from '../hover-label.svelte';
   import { assertNoFaceUp } from '../no-face-up.js';
   import { resolveEdgeStyleForWebGL } from '../edge-kinds.js';
@@ -105,6 +106,7 @@
      * operator directive — the living-brain view needs the web visible.
      */
     showSynapses?: boolean;
+    breathingPaused?: boolean;
     /**
      * Substrate to drill-down into. When set, the camera animates to
      * that substrate's cortical region, dims non-members to 0.14, and
@@ -124,6 +126,7 @@
     pulsingNodes = new Set<string>(),
     pendingFires = [],
     showSynapses = true,
+    breathingPaused = $bindable(false),
     focusSubstrate = null,
   }: Props = $props();
 
@@ -141,19 +144,7 @@
     'agent-registry': 'var(--danger)',
   };
 
-  /**
-   * Substrate header text (upper-case) for the ATC callout label.
-   * Real CLEO substrate identifiers — not brain-anatomy metaphors. The
-   * variable name stays `CORTICAL_NAME` so existing test greps still
-   * find it; the values are the honest substrate names.
-   */
-  const CORTICAL_NAME: Record<SubstrateId, string> = {
-    brain: 'BRAIN',
-    nexus: 'NEXUS',
-    tasks: 'TASKS',
-    conduit: 'CONDUIT',
-    'agent-registry': 'SIGNALDOCK',
-  };
+  const CORTICAL_NAME = SUBSTRATE_LABELS;
 
   /** Per-substrate content noun used in the callout (`{N} {NOUN}`). */
   const SUBSTRATE_NOUN: Record<SubstrateId, string> = {
@@ -175,7 +166,7 @@
    *   CORTEX (nexus)         — outer-shell distributed, averaged to
    *                            near-origin so nexus wraps as a surface
    *   CALLOSUM (conduit)     — midline
-   *   BRAINSTEM (signaldock) — inferior, posterior
+   *   BRAINSTEM (agents) — inferior, posterior
    */
   const SUBSTRATE_ANCHOR: Record<SubstrateId, [number, number, number]> = {
     tasks: [-80, 60, 100],
@@ -212,7 +203,7 @@
   let hoverX = $state(0);
   let hoverY = $state(0);
   let prefersReducedMotion = $state(false);
-  let breathingPaused = $state(false);
+
 
   const firingQueue = new FiringQueue(FIRE_DURATION_MS);
   /** Resolved substrate RGB cache — refreshed on every rebuild. */
@@ -289,9 +280,10 @@
   });
 
   $effect(() => {
+    const visible = showSynapses;
     if (!refs) return;
-    refs.edgeLines.visible = showSynapses;
-    refs.bridgeLines.visible = showSynapses;
+    refs.edgeLines.visible = visible;
+    refs.bridgeLines.visible = visible;
   });
 
   $effect(() => {
@@ -322,6 +314,8 @@
     assertNoFaceUp({ drawLabels: false, renderLabels: false });
 
     refs = initScene(canvasEl, hostEl, css2dRoot);
+    refs.edgeLines.visible = showSynapses;
+    refs.bridgeLines.visible = showSynapses;
     rebuildGraph(nodes, edges);
     startRenderLoop();
   });
@@ -551,13 +545,6 @@
           break;
         case ' ':
           breathingPaused = !breathingPaused;
-          if (simulation) {
-            if (breathingPaused) {
-              simulation.alpha(0).alphaTarget(0);
-            } else if (!prefersReducedMotion) {
-              simulation.alpha(IDLE_ALPHA).alphaTarget(IDLE_ALPHA).restart();
-            }
-          }
           ev.preventDefault();
           break;
       }
@@ -653,7 +640,7 @@
           vAlpha = alpha;
           vec4 mv = modelViewMatrix * vec4(position, 1.0);
           gl_Position = projectionMatrix * mv;
-          gl_PointSize = size * breath * (350.0 / -mv.z);
+          gl_PointSize = clamp(size * breath * (820.0 / -mv.z), 5.0, 48.0);
         }
       `,
       fragmentShader: /* glsl */ `
@@ -703,8 +690,9 @@
     }
 
     // Build simulation nodes, preserving previous positions where available.
-    simNodes = graphNodes.map((n, i) => {
-      const prev = simulation?.nodes()[i];
+    const positionsById = new Map(simNodes.map((node) => [node.id, node]));
+    simNodes = graphNodes.map((n) => {
+      const prev = positionsById.get(n.id);
       const anchor = SUBSTRATE_ANCHOR[n.substrate];
       const spread = 80 + (n.weight ?? 0.3) * 60;
       return {
@@ -750,15 +738,11 @@
       .alphaDecay(0.025)
       .velocityDecay(0.45);
 
-    // Warmup — 300 synchronous ticks for a stable initial layout.
-    simulation.tick(300);
-
-    // Keep the simulation alive at very low alpha so the brain breathes.
-    if (prefersReducedMotion || breathingPaused) {
-      simulation.alpha(0).alphaTarget(0);
-    } else {
-      simulation.alpha(IDLE_ALPHA).alphaTarget(IDLE_ALPHA).restart();
-    }
+    // The render loop owns the clock. D3's timer would otherwise advance the
+    // layout a second time per frame, including when the canvas is hidden.
+    simulation.stop();
+    simulation.tick(1);
+    simulation.alphaTarget(prefersReducedMotion || breathingPaused ? 0 : IDLE_ALPHA);
 
     // Allocate node geometry buffers.
     const count = graphNodes.length;
@@ -1104,6 +1088,11 @@
   // Render loop
   // ---------------------------------------------------------------------------
 
+  /** Fit the visible subset from the page controls. */
+  export function fitView(): void {
+    fitCameraToCurrentSubset();
+  }
+
   function startRenderLoop(): void {
     if (!refs) return;
     const edgesByIdLookup = new Map<string, GraphEdge>();
@@ -1276,23 +1265,11 @@
       const c = centroids.get(sub);
       const memberCount = c?.n ?? 0;
 
-      if (!c || memberCount === 0) {
-        // Zero visible nodes — fade label, show dash.
-        h.obj.position.set(
-          SUBSTRATE_ANCHOR[sub][0],
-          SUBSTRATE_ANCHOR[sub][1] + 30,
-          SUBSTRATE_ANCHOR[sub][2],
-        );
-        h.countEl.textContent = '\u2014';
-        h.fireEl.textContent = 'FIRING 0.0%';
-        if (focusSubstrate === null) {
-          h.obj.element.style.opacity = '0.15';
-        }
-        continue;
-      }
+      h.obj.visible = memberCount > 0;
+      if (!c || !h.obj.visible) continue;
 
       h.obj.position.set(c.x, c.y + 24, c.z);
-      h.countEl.textContent = `${formatCount(memberCount)} ${SUBSTRATE_NOUN[sub]}`;
+      h.countEl.textContent = `${formatCount(memberCount)} ${memberCount === 1 ? (sub === 'brain' ? 'MEMORY' : SUBSTRATE_NOUN[sub].slice(0, -1)) : SUBSTRATE_NOUN[sub]}`;
 
       const arr = fireStreakCounts.get(sub) ?? [];
       const totalFires = arr.reduce((a, b) => a + b, 0);
@@ -1381,6 +1358,7 @@
       h.obj.parent?.remove(h.obj);
     }
     clusterLabels = [];
+    r.composer.dispose();
     r.renderer.dispose();
     firingQueue.clear();
   }
@@ -1444,17 +1422,13 @@
     align-items: center;
     gap: 6px;
     padding: 6px 10px;
-    color: color-mix(in srgb, var(--cluster-accent, var(--text)) 92%, transparent);
-    background: color-mix(in srgb, var(--bg-elev-2) 72%, transparent);
+    color: var(--text);
+    background: var(--bg-elev-2);
     border: 1px solid color-mix(in srgb, var(--cluster-accent, var(--border)) 38%, transparent);
     border-radius: 999px;
     white-space: nowrap;
     text-transform: uppercase;
     font-weight: 600;
-    text-shadow: 0 0 14px color-mix(in srgb, var(--cluster-accent, var(--bg)) 60%, transparent);
-    box-shadow:
-      0 4px 20px color-mix(in srgb, var(--bg) 80%, transparent),
-      0 0 0 0.5px color-mix(in srgb, var(--cluster-accent, var(--border)) 20%, transparent);
     transform: translate(-50%, -100%);
     pointer-events: none;
     backdrop-filter: blur(8px);

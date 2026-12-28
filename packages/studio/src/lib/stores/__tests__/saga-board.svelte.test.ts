@@ -174,6 +174,18 @@ describe('SagaBoardStore', () => {
     cleanup();
   });
 
+  it('uses the server snapshot until a successful retry, including an empty result', async () => {
+    const hydrate = vi.fn(staticHydrator([]).hydrate).mockRejectedValueOnce(new Error('offline'));
+    const board = createSagaBoard({ hydrator: { hydrate } });
+    await board.hydrate();
+    expect(board.hydrated).toBe(false);
+    expect(board.error).toBe('offline');
+    await board.hydrate();
+    expect(board.hydrated).toBe(true);
+    expect(board.error).toBeNull();
+    expect(board.total).toBe(0);
+  });
+
   it('a live event re-hydrates the board (the poll replacement)', async () => {
     const hydrate = vi.fn(async () => ({ rows: [ROW('T1', 'pending')], activeWorkerIds: [] }));
     const sub = captureSubscription();
@@ -187,6 +199,9 @@ describe('SagaBoardStore', () => {
     expect(hydrate).toHaveBeenCalledTimes(1);
 
     board.connect();
+    sub.emit({ event: 'connected' });
+    sub.emit({ event: 'heartbeat' });
+    expect(hydrate).toHaveBeenCalledTimes(1);
     sub.emit({ event: 'updated' });
     // The live event triggers a second hydration.
     await vi.waitFor(() => expect(hydrate).toHaveBeenCalledTimes(2));

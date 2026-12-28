@@ -13,8 +13,7 @@
     - BrainMonitorPanel: Region Monitor + Node Detail with bridge listing.
     - SubstrateLegend with click/dbl-click/shift-click interactions.
     - BrainControlsDock: synapses, bridges-only, breathing-pause, reset.
-    - BrainSearchBar: header search with API + client-side fallback.
-    - BrainStreamIndicator: streaming dot-pulse + warmup progress bar.
+    - BrainSearchBar: search within visible nodes.
     - Full keyboard shortcut layer (1-5, 0, f, /, Esc, b, s).
 
   Aesthetic: "Living cortical nebula." Pitch-black canvas, neon-glass
@@ -35,25 +34,15 @@
     BrainSubstrate,
   } from '@cleocode/brain';
 
-  import LivingBrainCosmograph from '$lib/components/LivingBrainCosmograph.svelte';
+  import { SUBSTRATE_LABELS } from '$lib/graph/cluster-label-layer.svelte';
   import Badge from '$lib/ui/Badge.svelte';
-  import Breadcrumb from '$lib/ui/Breadcrumb.svelte';
   import Tabs from '$lib/ui/Tabs.svelte';
   import type { TabItem } from '$lib/ui/Tabs.svelte';
 
-  import {
-    ALL_EDGE_KINDS,
-    ALL_SUBSTRATES,
-    ThreeBrainRenderer,
-    createSseBridge,
-    type BrainLiveStatus,
-    type EdgeKind,
-    type FireEvent,
-    type GraphEdge,
-    type GraphNode,
-    type SseBridgeHandle,
-    type SubstrateId,
-  } from '$lib/graph/index.js';
+  import { ALL_EDGE_KINDS } from '$lib/graph/edge-kinds.js';
+  import type { BrainLiveStatus } from '$lib/graph/live/brain-events.js';
+  import { createSseBridge, type SseBridgeHandle } from '$lib/graph/live/sse-bridge.js';
+  import { ALL_SUBSTRATES, type EdgeKind, type FireEvent, type GraphEdge, type GraphNode, type SubstrateId } from '$lib/graph/types.js';
   import { mockBrain } from '$lib/graph/mock.js';
 
   import {
@@ -61,7 +50,6 @@
     BrainLoadingSkeleton,
     BrainMonitorPanel,
     BrainSearchBar,
-    BrainStreamIndicator,
     SubstrateLegend,
     type BridgeEvent,
     type RegionStats,
@@ -71,9 +59,7 @@
   // Types
   // ---------------------------------------------------------------------------
 
-  interface PageData {
-    graph: BrainGraph;
-  }
+  import type { PageData } from './$types';
 
   let { data }: { data: PageData } = $props();
 
@@ -99,24 +85,6 @@
   };
 
   // ---------------------------------------------------------------------------
-  // Load phase state
-  // ---------------------------------------------------------------------------
-
-  /**
-   * Load phase:
-   *   'skeleton' — Phase 0: server HTML delivered, renderer not yet mounted.
-   *   'streaming' — Phase 1/2: tier-0 nodes displayed, remainder streaming in.
-   *   'ready'     — Phase 2 complete: all nodes rendered.
-   */
-  let loadPhase = $state<'skeleton' | 'streaming' | 'ready'>('skeleton');
-
-  /** Simulation warmup progress [0..100] — driven by ThreeBrainRenderer when available. */
-  let warmupProgress = $state(0);
-
-  /** Whether we are currently streaming remaining tier-1+ nodes. */
-  let isStreaming = $state(false);
-
-  // ---------------------------------------------------------------------------
   // Filter state
   // ---------------------------------------------------------------------------
 
@@ -127,7 +95,9 @@
   let minWeight = $state(0);
   let useTimeSlider = $state(false);
   let sliderIndex = $state(0);
-  let viewMode = $state<'3d' | 'flat'>('3d');
+  let viewMode = $state<'3d' | 'flat'>(
+    page.url.searchParams.get('view') === '3d' ? '3d' : 'flat',
+  );
 
   let selectedNode = $state<GraphNode | null>(null);
   let hoveredNode = $state<GraphNode | null>(null);
@@ -142,10 +112,12 @@
    * Solo substrate — when set, all other substrates are hidden. Double-click
    * a SubstrateLegend chip to enter, double-click again to exit.
    */
-  let soloSubstrate = $state<SubstrateId | null>(null);
+  let soloSubstrate = $state<SubstrateId | null>(
+    ALL_SUBSTRATES.find((id) => id === page.url.searchParams.get('scope')) ?? null,
+  );
 
   /** Whether the 3D renderer draws edge line segments. */
-  let showSynapses = $state(false);
+  let showSynapses = $state(true);
 
   /** When true, hide intra-substrate edges and show only bridge edges. */
   let showBridgesOnly = $state(false);
@@ -268,9 +240,13 @@
     return enabledSubstrates;
   });
 
+  const requestedKind = $derived(page.url.searchParams.get('type'));
+  const memoryKind = $derived(soloSubstrate === 'brain' &&
+    (requestedKind === 'observation' || requestedKind === 'decision') ? requestedKind : null);
   let filteredRaw = $derived.by<{ nodes: BrainNode[]; edges: BrainEdge[] }>(() => {
     const filteredNodes = rawGraph.nodes.filter((n) => {
       if (!effectiveSubstrates.has(n.substrate)) return false;
+      if (memoryKind && n.kind !== memoryKind) return false;
       if ((n.weight ?? 1) < minWeight) return false;
       if (filterDate !== null && n.createdAt !== null && n.createdAt.slice(0, 10) > filterDate) {
         return false;
@@ -327,14 +303,6 @@
   // Region monitor derived stats
   // ---------------------------------------------------------------------------
 
-  const REGION_NAMES: Record<SubstrateId, string> = {
-    brain: 'BRAIN',
-    nexus: 'NEXUS',
-    tasks: 'TASKS',
-    conduit: 'CONDUIT',
-    'agent-registry': 'SIGNALDOCK',
-  };
-
   /**
    * Bridge edge count per substrate — edges where source and target have
    * different substrates, involving this substrate.
@@ -356,7 +324,7 @@
   const regionStats = $derived<RegionStats[]>(
     ALL_SUBSTRATES.map((s) => ({
       substrate: s,
-      regionName: REGION_NAMES[s],
+      regionName: SUBSTRATE_LABELS[s],
       neuronCount: rawGraph.counts.nodes[s] ?? 0,
       firingRate: (firingHistory[s]?.slice(-5) ?? []).reduce((a, b) => a + b, 0)
         / Math.max(1, (firingHistory[s]?.slice(-5) ?? []).length),
@@ -414,22 +382,6 @@
   }
 
   onMount(() => {
-    // Phase 0 → Phase 1 transition: renderer mounts immediately.
-    loadPhase = 'streaming';
-
-    // Simulate warmup progress from 0 → 100 as the d3 sim cools.
-    // In a real integration, ThreeBrainRenderer would emit a warmup event.
-    let warmupStep = 0;
-    const warmupTimer = setInterval(() => {
-      warmupStep += Math.random() * 8 + 4;
-      warmupProgress = Math.min(100, warmupStep);
-      if (warmupProgress >= 100) {
-        clearInterval(warmupTimer);
-        loadPhase = 'ready';
-        isStreaming = false;
-      }
-    }, 120);
-
     // Start firing rate sampler.
     firingRateInterval = setInterval(sampleFiringRates, 1000);
 
@@ -477,14 +429,11 @@
         truncated: false,
       } as BrainGraph;
       connectionStatus = 'disconnected';
-      isStreaming = false;
     } else {
-      isStreaming = true;
       bridge = createSseBridge({
         callbacks: {
           onStatus: (s) => {
             connectionStatus = s as BrainConnectionStatus;
-            if (s === 'connected') isStreaming = false;
           },
           onNodeCreate: (ev) => {
             const exists = rawGraph.nodes.some((n) => n.id === ev.node.id);
@@ -536,11 +485,6 @@
       });
     }
 
-    // Restore view from URL params.
-    const view = page.url.searchParams.get('view');
-    if (view === 'flat' || view === '2d' || view === 'gpu') {
-      viewMode = 'flat';
-    }
   });
 
   onDestroy(() => {
@@ -619,11 +563,13 @@
     enabledSubstrates = new Set<SubstrateId>([...ALL_SUBSTRATES]);
   }
 
+  interface MapControls {
+    fitView(): void;
+  }
+
+  let renderer = $state<MapControls>();
   function resetView(): void {
-    // ThreeBrainRenderer listens for a `fitView` prop change or emits on `f`.
-    // We dispatch a keyboard event so it handles it internally.
-    const fakeEvent = new KeyboardEvent('keydown', { key: 'f', bubbles: true });
-    document.dispatchEvent(fakeEvent);
+    renderer?.fitView();
   }
 
   function toggleEdgeKind(k: EdgeKind): void {
@@ -662,6 +608,7 @@
 
   /** Global keyboard shortcuts. */
   function handleKeyDown(e: KeyboardEvent): void {
+    if (e.defaultPrevented) return;
     const tag = (document.activeElement as HTMLElement)?.tagName;
     const inInput = tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT';
 
@@ -725,8 +672,8 @@
   }
 
   const tabItems: TabItem[] = [
-    { value: '3d', label: '3D canvas' },
-    { value: 'flat', label: 'Flat 2D' },
+    { value: '3d', label: '3D map' },
+    { value: 'flat', label: '2D map' },
   ];
 
   function statusTone(status: BrainLiveStatus): 'success' | 'warning' | 'danger' | 'neutral' {
@@ -743,7 +690,7 @@
 <svelte:window onkeydown={handleKeyDown} />
 <svelte:head>
   <title>Brain — CLEO Studio</title>
-  <meta name="description" content="Living 3D neural map of CLEO's BRAIN, NEXUS, TASKS, CONDUIT, and SIGNALDOCK substrates." />
+  <meta name="description" content="Explore the connections between project memory, code, tasks, messages and agents." />
 </svelte:head>
 
 <div class="brain-shell" data-brain-shell>
@@ -752,7 +699,8 @@
        ========================================================================= -->
   <header class="brain-header">
     <div class="brain-header-top">
-      <Breadcrumb items={[{ label: 'CLEO Studio', href: '/' }, { label: 'Brain' }]} />
+      <h1 class="hero-title">Project map</h1>
+      <div><Tabs items={tabItems} bind:value={viewMode} label="Map view" /></div>
 
       <!-- Search bar -->
       <BrainSearchBar
@@ -784,18 +732,11 @@
       </div>
     </div>
 
-    <div class="brain-header-hero">
-      <div class="hero-label">Living substrate · macro view</div>
-      <h1 class="hero-title">Cortical nebula of CLEO.</h1>
-      <p class="hero-sub">
-        One pane, five substrates, one physics. Click any node to open its provenance;
-        hover to trace live synapses across BRAIN, NEXUS, TASKS, CONDUIT, and SIGNALDOCK.
-      </p>
-    </div>
+    {#if memoryKind}
+      <p>Showing {memoryKind}s. <button type="button" onclick={() => handleSubstrateSolo(null)}>Show all records</button></p>
+    {/if}
 
     <div class="brain-controls cluster-flow">
-      <Tabs items={tabItems} bind:value={viewMode} label="Canvas mode" />
-
       <!-- Enhanced substrate legend -->
       <SubstrateLegend
         {enabledSubstrates}
@@ -846,9 +787,10 @@
         {/if}
       </div>
 
-      <!-- Keyboard shortcut legend (compact) -->
+      <details>
+        <summary>Shortcuts</summary>
       <div class="kbd-strip" aria-label="Keyboard shortcuts">
-        <span class="kbd-item"><kbd>1–5</kbd> focus substrate</span>
+        <span class="kbd-item"><kbd>1–5</kbd> focus group</span>
         <span class="kbd-item"><kbd>0</kbd> clear</span>
         <span class="kbd-item"><kbd>f</kbd> fit</span>
         <span class="kbd-item"><kbd>/</kbd> search</span>
@@ -856,6 +798,7 @@
         <span class="kbd-item"><kbd>b</kbd> bridges</span>
         <span class="kbd-item"><kbd>Esc</kbd> dismiss</span>
       </div>
+      </details>
     </div>
   </header>
 
@@ -864,45 +807,68 @@
        ========================================================================= -->
   <main id="main" class="brain-body" tabindex="-1">
     <section class="brain-canvas-wrap" aria-label="Brain canvas">
-      <!-- Phase 0: skeleton (shown until renderer mounts) -->
-      <BrainLoadingSkeleton visible={loadPhase === 'skeleton'} height="100%" />
-
       <!-- Edge grid overlay -->
       <div class="edge-rail" aria-hidden="true"></div>
 
       <!-- Canvas host -->
-      <div class="brain-canvas-host" class:skeleton-visible={loadPhase === 'skeleton'}>
+      <div class="brain-canvas-host">
         {#if viewMode === '3d'}
-          <ThreeBrainRenderer
-            nodes={renderGraph.nodes}
-            edges={renderGraph.edges}
-            onNodeSelect={handleNodeSelect}
-            onCanvasClear={closePanel}
-            onHover={handleHover}
-            {pulsingNodes}
-            {pendingFires}
-            {showSynapses}
-            {focusSubstrate}
-            height="100%"
-          />
+          {#await import('$lib/graph/renderers/ThreeBrainRenderer.svelte')}
+            <BrainLoadingSkeleton height="100%" />
+          {:then { default: ThreeBrainRenderer }}
+            <ThreeBrainRenderer
+              bind:this={renderer}
+              bind:breathingPaused
+              nodes={renderGraph.nodes}
+              edges={renderGraph.edges}
+              onNodeSelect={handleNodeSelect}
+              onCanvasClear={closePanel}
+              onHover={handleHover}
+              {pulsingNodes}
+              {pendingFires}
+              {showSynapses}
+              {focusSubstrate}
+              height="100%"
+            />
+          {:catch}
+            <p role="alert">Map unavailable. Try the other view or reload.</p>
+          {/await}
+        {:else if renderGraph.nodes.length <= 300 && page.url.searchParams.get('view') !== 'gpu'}
+          {#await import('$lib/graph/renderers/SvgRenderer.svelte')}
+            <BrainLoadingSkeleton height="100%" />
+          {:then { default: SvgRenderer }}
+            <SvgRenderer
+              bind:this={renderer}
+              nodes={renderGraph.nodes}
+              edges={renderGraph.edges}
+              onNodeClick={handleNodeSelect}
+              onNodeHover={handleHover}
+              selectedNodeId={selectedNode?.id}
+              nodeRenderer={renderGraph.nodes.length <= 32 ? 'card' : 'circle'}
+              showLabels={renderGraph.nodes.length <= 32 ? 'full' : 'none'}
+              ariaLabel="Project connections"
+            />
+          {:catch}
+            <p role="alert">Map unavailable. Try the other view or reload.</p>
+          {/await}
         {:else}
-          <LivingBrainCosmograph
-            nodes={renderGraph.nodes}
-            edges={renderGraph.edges}
-            onNodeSelect={handleNodeSelect}
-            onCanvasClear={closePanel}
-            height="100%"
-            pulsingNodes={pulsingNodes}
-            onInitFailed={() => { viewMode = '3d'; }}
-          />
+          {#await import('$lib/components/LivingBrainCosmograph.svelte')}
+            <BrainLoadingSkeleton height="100%" />
+          {:then { default: LivingBrainCosmograph }}
+            <LivingBrainCosmograph
+              bind:this={renderer}
+              nodes={renderGraph.nodes}
+              edges={renderGraph.edges}
+              onNodeSelect={handleNodeSelect}
+              onCanvasClear={closePanel}
+              height="100%"
+              pulsingNodes={pulsingNodes}
+            />
+          {:catch}
+            <p role="alert">Map unavailable. Try the other view or reload.</p>
+          {/await}
         {/if}
       </div>
-
-      <!-- Phase 1/2: streaming + warmup indicator -->
-      <BrainStreamIndicator
-        streaming={isStreaming}
-        warmupProgress={warmupProgress}
-      />
 
       <!-- Hover hint -->
       {#if hoveredNode && !selectedNode}
@@ -944,7 +910,7 @@
                     aria-hidden="true"
                   ></span>
                   <span class="row-label">{hub.label}</span>
-                  <span class="row-meta">{hub.substrate}</span>
+                  <span class="row-meta">{SUBSTRATE_LABELS[hub.substrate]}</span>
                 </button>
               </li>
             {/each}
@@ -958,6 +924,7 @@
        Controls dock
        ========================================================================= -->
   <BrainControlsDock
+    spatial={viewMode === '3d'}
     {enabledKinds}
     {showSynapses}
     {showBridgesOnly}
@@ -976,17 +943,9 @@
      ========================================================================= */
   .brain-shell {
     display: grid;
-    grid-template-rows: auto 1fr auto;
-    gap: var(--space-4);
-    height: calc(100vh - 3rem - 4rem);
-    min-height: 640px;
-    padding: var(--space-4);
-    background: radial-gradient(
-      ellipse 80% 60% at 50% -10%,
-      color-mix(in srgb, var(--accent) 18%, transparent),
-      transparent 70%
-    ),
-    var(--bg);
+    grid-template-rows: auto minmax(26rem, 1fr) auto;
+    gap: var(--space-3);
+    min-height: calc(100dvh - 10rem);
     color: var(--text);
   }
 
@@ -1033,43 +992,8 @@
     color: var(--text-faint);
   }
 
-  .brain-header-hero {
-    display: flex;
-    flex-direction: column;
-    gap: var(--space-1);
-    max-width: 720px;
-  }
-
-  .hero-label {
-    font-family: var(--font-mono);
-    font-size: var(--text-2xs);
-    text-transform: uppercase;
-    letter-spacing: 0.2em;
-    color: var(--accent);
-  }
-
-  .hero-title {
-    font-family: var(--font-sans);
-    font-size: var(--text-2xl);
-    font-weight: 700;
-    letter-spacing: -0.01em;
-    line-height: var(--leading-tight);
-    margin: 0;
-    background: linear-gradient(
-      180deg,
-      var(--text) 0%,
-      color-mix(in srgb, var(--text) 60%, var(--accent) 40%) 100%
-    );
-    -webkit-background-clip: text;
-    background-clip: text;
-    color: transparent;
-  }
-
-  .hero-sub {
-    font-size: var(--text-sm);
-    color: var(--text-dim);
-    max-width: 640px;
-  }
+  .hero-title { margin: 0; font-size: var(--text-xl); }
+  summary { font-size: var(--text-xs); color: var(--text-dim); cursor: pointer; }
 
   .brain-controls {
     padding: var(--space-3);
@@ -1178,7 +1102,8 @@
 
   @media (max-width: 960px) {
     .brain-body {
-      grid-template-columns: 1fr;
+      grid-template-columns: minmax(0, 1fr);
+      grid-template-rows: 24rem auto;
     }
   }
 
@@ -1199,11 +1124,6 @@
     position: absolute;
     inset: 0;
     transition: opacity var(--ease-slow);
-  }
-
-  .brain-canvas-host.skeleton-visible {
-    opacity: 0;
-    pointer-events: none;
   }
 
   .edge-rail {
@@ -1256,7 +1176,7 @@
     gap: var(--space-3);
     min-width: 0;
     overflow-y: auto;
-    max-height: 100%;
+    max-height: max(26rem, calc(100dvh - 23rem));
   }
 
   /* Hub panel */

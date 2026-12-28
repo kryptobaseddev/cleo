@@ -8,6 +8,48 @@
 import { existsSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { describe, expect, it } from 'vitest';
+import { mapSource, studioNavigation } from '../../../lib/navigation.js';
+
+describe('Studio navigation', () => {
+  it('opens scoped source records and keeps unsupported node types out of unrelated views', () => {
+    expect(mapSource('brain:O-42', 'observation', 'a b')).toBe(
+      '/docs?project=a+b&source=memory&id=O-42',
+    );
+    expect(mapSource('nexus:lib/file:read', 'symbol')).toBe('/code/symbol/lib%2Ffile%3Aread');
+    expect(mapSource('tasks:T4', 'task')).toBe('/tasks/T4');
+    expect(mapSource('tasks:T4', 'session')).toBeNull();
+    expect(mapSource('brain:O-42', 'observation')).toBeNull();
+    expect(mapSource('conduit:abc', 'message')).toBeNull();
+  });
+
+  it('keeps memory, code, dispatch and credentials in their sections', () => {
+    for (const [path, section] of [
+      ['/brain/decisions', 'Brain'],
+      ['/code/symbol/start', 'Brain'],
+      ['/tasks/kanban', 'Tasks'],
+      ['/studio/alpha/T100', 'Tasks'],
+      ['/brain/causal', 'Tasks'],
+      ['/keys', 'Vault'],
+      ['/settings/vault', 'Vault'],
+    ] as const) {
+      const nav = studioNavigation(path, 'alpha');
+      expect(nav.main.filter((item) => item.active).map((item) => item.label)).toEqual([section]);
+      expect(nav.section.filter((item) => item.active)).toHaveLength(1);
+    }
+  });
+
+  it('opens the lightweight overview and status board with no project-specific console by default', () => {
+    const { main, section } = studioNavigation('/tasks');
+    expect(main.map((item) => item.href)).toEqual([
+      '/brain/overview',
+      '/docs',
+      '/tasks?view=kanban',
+      '/settings/vault',
+      '/projects',
+    ]);
+    expect(section.some((item) => item.href.startsWith('/studio/'))).toBe(false);
+  });
+});
 
 /**
  * Absolute path to packages/studio/src/routes.

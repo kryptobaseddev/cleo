@@ -32,7 +32,9 @@
  * @saga T11555
  */
 
-import type { TaskPriority, TaskStatus } from '@cleocode/contracts';
+import type { Task, TaskPriority, TaskStatus } from '@cleocode/contracts';
+import type { TaskView } from '@cleocode/core/tasks';
+import type { AgentLifecycleSignal } from '@cleocode/core/tasks/agent-lifecycle-lane';
 import type { TaskRow, TasksResponse } from '../../routes/api/tasks/+server.js';
 
 // ---------------------------------------------------------------------------
@@ -360,10 +362,33 @@ export interface BoardSnapshotRow {
   parentId: string | null;
   /** Raw `verification_json` for the gate dots, or null. */
   verificationJson: string | null;
+  /** Lifecycle data from the same rollup as the task row. */
+  signal?: AgentLifecycleSignal;
+}
+
+/** Keep server-rendered lanes and browser refreshes on the same gate and dependency data. */
+export function boardSignal(
+  task: Pick<Task, 'status' | 'blockedBy' | 'depends'>,
+  view: Pick<TaskView, 'gatesStatus' | 'readyToComplete' | 'nextAction'> | undefined,
+  workerActive: boolean,
+): AgentLifecycleSignal {
+  const depends = task.depends ?? [];
+  return {
+    status: task.status,
+    blockedBy: task.blockedBy ?? null,
+    depends,
+    unmetDependsCount: view?.nextAction === 'blocked-on-deps' ? depends.length : 0,
+    gates: view?.gatesStatus ?? null,
+    readyToComplete: view?.readyToComplete ?? false,
+    nextAction: view?.nextAction,
+    workerActive,
+    prAwaiting: false,
+    hitlPending: false,
+  };
 }
 
 /** Map a `/api/tasks` legacy row to the board snapshot shape. */
-function toSnapshotRow(row: TaskRow): BoardSnapshotRow {
+function toSnapshotRow(row: TaskRow, view?: TaskView): BoardSnapshotRow {
   return {
     id: row.id,
     title: row.title,
@@ -372,6 +397,11 @@ function toSnapshotRow(row: TaskRow): BoardSnapshotRow {
     size: row.size,
     parentId: row.parent_id,
     verificationJson: row.verification_json,
+    signal: boardSignal(
+      { status: row.status as TaskStatus, blockedBy: row.blocked_by, depends: row.depends },
+      view,
+      view?.status === 'active',
+    ),
   };
 }
 
@@ -399,7 +429,8 @@ export function httpBoardHydrator(fetchImpl: typeof fetch = fetch): BoardHydrato
         throw new Error(`Failed to hydrate board snapshot (${res.status})`);
       }
       const body = (await res.json()) as TasksResponse;
-      const rows = body.tasks.map(toSnapshotRow);
+      const views = new Map(body.views.map((view) => [view.id, view]));
+      const rows = body.tasks.map((row) => toSnapshotRow(row, views.get(row.id)));
       // The active-worker set is derived from the canonical views: a task an
       // agent is actively executing holds `status === 'active'` (the claim
       // marks it active), so that is the running-worker signal the board's

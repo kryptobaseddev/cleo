@@ -15,9 +15,9 @@
   const names = $derived(new Map(data.projects.map((p) => [p.projectId, p.name])));
   const selected = $derived(page.url.searchParams.get('id'));
   const standalone = $derived(page.url.searchParams.get('view') === 'page');
-  let scope = $state('');
+  let scope = $state(selected ? '' : (page.url.searchParams.get('project') ?? ''));
   let source = $state('');
-  let query = $state('');
+  let query = $state(page.url.searchParams.get('q')?.slice(0, 256) ?? '');
   let offset = $state(0);
   let result = $state<KnowledgeSearch>();
   let tag = '';
@@ -608,7 +608,7 @@
   }
   button.primary {
     background: var(--accent);
-    color: var(--bg);
+    color: var(--on-accent);
     font-weight: 600;
   }
   .filters > * {
@@ -626,7 +626,7 @@
   }
   a,
   b {
-    color: var(--accent);
+    color: var(--link);
   }
   a.hit {
     border: 1px solid transparent;

@@ -43,7 +43,6 @@ import {
   AGENT_LIFECYCLE_LANE_LABELS,
   AGENT_LIFECYCLE_LANES,
   type AgentLifecycleLane,
-  type AgentLifecycleSignal,
   resolveAgentLifecycleLane,
 } from '@cleocode/core/tasks/agent-lifecycle-lane';
 import type { BoardCard, BoardLane } from '$lib/components/board/board-types.js';
@@ -103,34 +102,6 @@ function buildLanes(): BoardLane[] {
   }));
 }
 
-/**
- * Project a board snapshot row + the active-worker set onto the framework-free
- * {@link AgentLifecycleSignal} the shared resolver consumes.
- *
- * The lightweight `/api/tasks` snapshot does not carry gate/dep detail, so the
- * signal is derived from status + worker activity — the same conservative
- * mapping `+page.server.ts` uses for the read-only board. The resolver's
- * precedence ladder (`cancelled > done > blocked > review > running > ready >
- * backlog`) does the rest.
- *
- * @param row - The board snapshot row.
- * @param workerActive - Whether an active session claims this task.
- * @returns The normalised signal.
- */
-function toSignal(row: BoardSnapshotRow, workerActive: boolean): AgentLifecycleSignal {
-  return {
-    status: row.status,
-    blockedBy: null,
-    depends: [],
-    unmetDependsCount: 0,
-    gates: null,
-    readyToComplete: false,
-    prAwaiting: false,
-    hitlPending: false,
-    workerActive,
-  };
-}
-
 /** Project a board snapshot row onto a presentational {@link BoardCard}. */
 function toCard(row: BoardSnapshotRow, workerActive: boolean): BoardCard {
   return {
@@ -166,6 +137,7 @@ export class SagaBoardStore {
   #connected = $state(false);
   /** Whether a hydration is currently in flight. */
   #loading = $state(false);
+  #lastRefresh = $state(0);
   /** The most recent hydration error message, or null. */
   #error = $state<string | null>(null);
 
@@ -198,6 +170,11 @@ export class SagaBoardStore {
     return this.#loading;
   }
 
+  /** Whether a successful snapshot is available, even after a later network error. */
+  get hydrated(): boolean {
+    return this.#lastRefresh !== 0;
+  }
+
   /** The last hydration error, or null. */
   get error(): string | null {
     return this.#error;
@@ -215,7 +192,11 @@ export class SagaBoardStore {
       .map((row) => {
         const workerActive = this.#activeWorkerIds.has(row.id);
         const card = toCard(row, workerActive);
-        const resolved = resolveAgentLifecycleLane(toSignal(row, workerActive));
+        const resolved = resolveAgentLifecycleLane({
+          ...row.signal,
+          status: row.status,
+          workerActive,
+        });
         const lane = this.#laneOverride[row.id] ?? resolved;
         return { ...card, lane };
       });
@@ -252,6 +233,7 @@ export class SagaBoardStore {
     try {
       const { rows, activeWorkerIds } = await this.#deps.hydrator.hydrate();
       this.#rows = rows;
+      this.#lastRefresh = Date.now();
       this.#activeWorkerIds = new Set(activeWorkerIds);
       this.#laneOverride = {};
       this.#error = null;
@@ -286,8 +268,11 @@ export class SagaBoardStore {
   }
 
   /** React to a live board event: re-hydrate unless one is already in flight. */
-  #onLiveEvent(_event: BoardEvent): void {
-    if (this.#loading) return;
+  #onLiveEvent(event: BoardEvent): void {
+    if (this.#loading || event.event === 'connected') return;
+    // Some gateways only emit heartbeats. Retain a slow reconciliation there
+    // while actual changes still trigger an immediate refresh.
+    if (event.event === 'heartbeat' && Date.now() - this.#lastRefresh < 30_000) return;
     void this.hydrate();
   }
 

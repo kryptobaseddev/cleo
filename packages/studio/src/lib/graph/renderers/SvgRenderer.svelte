@@ -248,6 +248,7 @@
     });
     const projectedLinks: SimGraphEdge[] = nextEdges.map((e) => ({ ...e }));
 
+    const firstPaint = simNodes.length === 0;
     simNodes = projected;
     simLinks = projectedLinks;
 
@@ -273,7 +274,13 @@
       )
       .force('charge', d3.forceManyBody<SimGraphNode>().strength(-320))
       .force('center', d3.forceCenter(width / 2, height / 2))
-      .force('collide', d3.forceCollide<SimGraphNode>(38));
+      .force('collide', d3.forceCollide<SimGraphNode>(nodeRenderer === 'card' ? 58 : 38))
+      .alphaMin(0.01);
+
+    if (firstPaint && nodeRenderer === 'card') {
+      simulation.tick(1);
+      fitView();
+    }
 
     if (reducedMotion) {
       // Tick synchronously for N iterations, then stop.
@@ -294,18 +301,6 @@
           physicsPaused = true;
         });
       physicsPaused = false;
-      // Stop once alpha drops.
-      const interval = setInterval(() => {
-        if (!simulation) {
-          clearInterval(interval);
-          return;
-        }
-        if (simulation.alpha() < 0.01) {
-          simulation.stop();
-          physicsPaused = true;
-          clearInterval(interval);
-        }
-      }, 250);
     }
   }
 
@@ -321,7 +316,6 @@
     }
 
     statusColors = readStatusColors();
-    startSimulation(nodes, visibleEdges);
   });
 
   onDestroy(() => {
@@ -376,6 +370,10 @@
    * the same palette; card nodes use the status colour as a left stripe.
    */
   function nodeFillFor(node: SimGraphNode): string {
+    if (node.substrate === 'brain') return 'var(--info)';
+    if (node.substrate === 'nexus') return 'var(--success)';
+    if (node.substrate === 'conduit') return 'var(--accent)';
+    if (node.substrate === 'agent-registry') return 'var(--danger)';
     const status = (node.meta?.['status'] as string | undefined) ?? 'pending';
     return statusColors[status] ?? statusColors['pending'] ?? 'var(--status-pending)';
   }
@@ -550,7 +548,7 @@
   /**
    * Fit the viewport to the full node set (centred at (0, 0)).
    */
-  function resetView(): void {
+  export function fitView(): void {
     if (simNodes.length === 0) {
       viewBoxX = 0;
       viewBoxY = 0;
@@ -577,10 +575,10 @@
       return;
     }
     const pad = 80;
-    viewBoxX = minX - pad;
-    viewBoxY = minY - pad;
     viewBoxW = Math.max(300, maxX - minX + pad * 2);
     viewBoxH = Math.max(300, maxY - minY + pad * 2);
+    viewBoxX = (minX + maxX - viewBoxW) / 2;
+    viewBoxY = (minY + maxY - viewBoxH) / 2;
   }
 
   // Legend derivation — distinct kinds present in the current edge set.
@@ -878,7 +876,7 @@
                 pointer-events="none"
                 fill={nodeRenderer === 'card' ? 'var(--accent)' : 'var(--bg)'}
               >
-                {n.id}
+                {nodeRenderer === 'card' && n.id.length > 13 ? n.id.slice(0, 12) + '…' : n.id}
               </text>
               <text
                 class="node-label"
@@ -924,7 +922,7 @@
       <button
         type="button"
         class="tb-btn"
-        onclick={resetView}
+        onclick={fitView}
         aria-label="Reset view"
       >
         Reset view

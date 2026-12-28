@@ -127,12 +127,12 @@
 <div class="pipeline-view" role="main" onkeydown={handleKeydown} tabindex="-1">
   <HeroHeader
     eyebrow="PIPELINE"
-    title="RCASD-IVTR+C"
+    title="Task pipeline"
     subtitle="Stage swim-lanes across every non-archived task. Arrow keys to navigate · Enter to open."
     meta={`${totalTasks} tasks · ${columns.length} stages`}
   >
     {#snippet actions()}
-      <Button variant="ghost" size="sm" href="/tasks">← Tasks</Button>
+      <Button variant="ghost" size="sm" href="/tasks?view=kanban">← Tasks</Button>
       <Button variant="ghost" size="sm" href="/tasks/sessions">Sessions</Button>
     {/snippet}
   </HeroHeader>

@@ -173,15 +173,13 @@ describe('ThreeBrainRenderer — T990 Agent-B rebuild contract', () => {
   });
 
   it('maps substrates to CLEO substrate names via CORTICAL_NAME', () => {
-    // Real CLEO substrate identifiers — not brain-anatomy metaphors.
-    // The variable name `CORTICAL_NAME` is kept for backwards-compatibility
-    // with existing source greps.
-    expect(source).toMatch(/CORTICAL_NAME/);
-    expect(source).toMatch(/brain:\s*'BRAIN'/);
-    expect(source).toMatch(/nexus:\s*'NEXUS'/);
-    expect(source).toMatch(/tasks:\s*'TASKS'/);
-    expect(source).toMatch(/conduit:\s*'CONDUIT'/);
-    expect(source).toMatch(/'agent-registry':\s*'SIGNALDOCK'/);
+    expect(source).toContain('const CORTICAL_NAME = SUBSTRATE_LABELS');
+  });
+
+  it('does not run a second force timer or block paint on a synchronous warmup', () => {
+    expect(source).toContain('simulation.stop()');
+    expect(source).not.toContain('.restart()');
+    expect(source).not.toMatch(/simulation\.tick\(\d{2,}\)/);
   });
 
   it('declares SUBSTRATE_NOUN for per-substrate content-kind labels', () => {
@@ -241,11 +239,11 @@ describe('cluster-label-layer — Agent-B contract', () => {
 
   it('exports CORTICAL_REGIONS mapping all five substrates', () => {
     expect(CORTICAL_REGIONS).toBeDefined();
-    expect(CORTICAL_REGIONS.brain).toBe('BRAIN');
-    expect(CORTICAL_REGIONS.nexus).toBe('NEXUS');
+    expect(CORTICAL_REGIONS.brain).toBe('MEMORY');
+    expect(CORTICAL_REGIONS.nexus).toBe('CODE');
     expect(CORTICAL_REGIONS.tasks).toBe('TASKS');
-    expect(CORTICAL_REGIONS.conduit).toBe('CONDUIT');
-    expect(CORTICAL_REGIONS['agent-registry']).toBe('SIGNALDOCK');
+    expect(CORTICAL_REGIONS.conduit).toBe('MESSAGES');
+    expect(CORTICAL_REGIONS['agent-registry']).toBe('AGENTS');
   });
 
   it('renders exactly 5 labels via {#each points}', () => {

@@ -16,7 +16,7 @@
   deep link is shareable.
 
   Operator-console aesthetic: a compact mono command bar (project ▸ saga
-  breadcrumb · live indicator · theme switcher) over a full-bleed canvas.
+  breadcrumb · live indicator) over a full-bleed canvas.
   This is a RESKIN — it reuses every existing token + component, forks no
   design system, and stays Svelte-5 runes throughout.
 
@@ -34,8 +34,6 @@
   import { goto } from '$app/navigation';
   import { Badge } from '$lib/ui';
   import WorkGraphView from '$lib/components/WorkGraphView.svelte';
-  import ThemeSwitcher from '$lib/components/shell/ThemeSwitcher.svelte';
-  import { createThemeStore } from '$lib/stores/theme.svelte.js';
   import SagaKanbanPane from './SagaKanbanPane.svelte';
   import type { PageData } from './$types';
 
@@ -44,12 +42,6 @@
   }
 
   let { data }: Props = $props();
-
-  // ---- Theme rune (client-only hydrate) ----
-  const theme = createThemeStore();
-  $effect(() => {
-    theme.hydrate();
-  });
 
   // ---- View toggle (workgraph | kanban), URL-round-tripped ----
   type ShellView = 'workgraph' | 'kanban';
@@ -101,7 +93,7 @@
   <!-- Operator command bar -->
   <header class="command-bar">
     <nav class="crumbs" aria-label="Breadcrumb">
-      <a class="crumb" href="/projects">{data.projectName}</a>
+      <a class="crumb" href={'/studio/' + encodeURIComponent(data.projectId)}>{data.projectName}</a>
       <span class="sep" aria-hidden="true">▸</span>
       <span class="crumb current" title={sagaTitle}>
         <code>{data.sagaId}</code>
@@ -135,9 +127,6 @@
       </button>
     </div>
 
-    <div class="bar-right">
-      <ThemeSwitcher {theme} />
-    </div>
   </header>
 
   <!-- Canvas -->
@@ -278,11 +267,6 @@
   .toggle-btn:focus-visible {
     outline: none;
     box-shadow: var(--shadow-focus);
-  }
-
-  .bar-right {
-    display: inline-flex;
-    align-items: center;
   }
 
   .canvas {

@@ -49,6 +49,18 @@ export const load: PageServerLoad = async ({ params, locals }): Promise<SagaShel
       ? locals.projectCtx
       : (resolveProjectContext(projectId) ?? null);
 
+  // The live board uses the active project cookie. Never mount a board for
+  // a different project than its server-rendered graph.
+  if (ctx && ctx.projectId !== locals.projectCtx.projectId) {
+    return {
+      projectId,
+      projectName: ctx.name,
+      sagaId,
+      saga: null,
+      explorer: null,
+      error: 'Select ' + ctx.name + ' in the project menu to open this board.',
+    };
+  }
   if (!ctx?.tasksDbExists) {
     return {
       projectId,
