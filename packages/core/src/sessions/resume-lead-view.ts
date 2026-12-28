@@ -122,7 +122,7 @@ const JOB_TEXT_BYTES = 240;
 const JOB_FIELD_BYTES = 80;
 
 /** The first line of a text, cut to `bytes` and marked with an ellipsis when anything is missing. */
-function firstLine(text: string, bytes: number): string {
+export function firstLine(text: string, bytes: number): string {
   const whole = text.trim();
   const line = whole.split(/[\r\n\u2028\u2029]/, 1)[0] ?? '';
   const kept = cut(line, bytes);
@@ -384,6 +384,9 @@ function build(
     ...(source.crashedSessions && { crashedSessions: source.crashedSessions }),
     ...(kept.action && { savedNextAction: kept.action }),
     ...(source.changedSinceSave && { changedSinceSave: source.changedSinceSave }),
+    ...(source.unverified && { unverified: source.unverified }),
+    ...(source.lastVerified && { lastVerified: source.lastVerified }),
+    ...(source.unverifiedSave && { unverifiedSave: source.unverifiedSave }),
     ...(source.newCheckpoint && { newCheckpoint: source.newCheckpoint }),
     ...(source.pendingQuestions && { pendingQuestions: source.pendingQuestions }),
     ...(source.historicalContext && {

@@ -27,7 +27,7 @@ import { cleoErrorToEngineResult } from '../errors-to-engine.js';
 import { pushWarning } from '../output.js';
 import { resolveOrCwd } from '../paths.js';
 import type { OwnerCaller } from '../security/override-cap-setting.js';
-import { isHandoffNote, newestLeadHandoff } from '../sessions/handoff-note.js';
+import { type HandoffSeat, newestLeadHandoff } from '../sessions/handoff-note.js';
 import type { PreparedLeadCheckpoint } from '../sessions/lead-checkpoint.js';
 import { requireActiveSession } from '../sessions/session-enforcement.js';
 import type { DataAccessor } from '../store/data-accessor.js';
@@ -57,6 +57,7 @@ import {
   validateChildStageCeiling,
   validateEpicStageAdvancement,
 } from './epic-enforcement.js';
+import { refuseHandoffText } from './handoff-guard.js';
 import { childTypeForParentType } from './hierarchy.js';
 import { exceedsMaxDepth, resolveHierarchyPolicy } from './hierarchy-policy.js';
 import {
@@ -371,7 +372,10 @@ export interface UpdateTaskResult {
   retiredHolds?: RetiredHoldReceipt[];
   task: Task;
   changes: string[];
-  /** What this update did to the task's saved lead handoff. Absent when it has none. */
+  /**
+   * What this update did to the task's saved lead handoff. Absent when it has none. `kept` also
+   * for a checkpoint that is not the lead's: it is stored beside the handoff in force.
+   */
   handoff?: 'saved' | 'kept' | 'replaced' | 'retired';
 }
 
@@ -487,25 +491,23 @@ export async function updateTask(
   await requireActiveSession('tasks.update', cwd);
 
   let durableCheckpoint: PreparedLeadCheckpoint | null = null;
+  /** Store the checkpoint note as an unverified save, and say whether it took force. */
+  const markSave = async (seat: HandoffSeat) => {
+    const { markUnverified } = await import('../sessions/resume-lead.js');
+    notes[0] = markUnverified(notes[0] ?? '', seat);
+    if (newestLeadHandoff(options.taskId, [...history, notes[0]])?.newer) handoff = 'kept';
+  };
   // Only an explicit flag replaces or retires a saved lead handoff (T15639).
   let handoff: UpdateTaskResult['handoff'];
   const history = task.notes ?? [];
-  if (!checkpoint && !options.retireHandoff && notes.some(isHandoffNote)) {
-    // @sync-invariant none:input-shape A plain note never replaces or retires a handoff.
-    throw new CleoError(
-      ExitCode.VALIDATION_ERROR,
-      'A plain note cannot save or retire a lead handoff.',
-      {
-        fix: 'Use --checkpoint-pr <number> or --checkpoint-task <id> to save one, --retire-handoff to retire it.',
-      },
-    );
-  }
+  let saved: ReturnType<typeof newestLeadHandoff> = null;
+  if (!checkpoint && !options.retireHandoff) refuseHandoffText(...notes);
   if (
     checkpoint ||
     options.retireHandoff ||
     (notes.length > 0 && history.some((note) => note.includes('"leadHandoff"')))
   ) {
-    const saved = newestLeadHandoff(options.taskId, history);
+    saved = newestLeadHandoff(options.taskId, history);
     if (options.retireHandoff) {
       if (checkpoint || !saved) {
         // @sync-invariant none:input-shape Retire exactly one saved handoff, never while saving another.
@@ -521,15 +523,23 @@ export async function updateTask(
           },
         );
       }
+      const { unprovenWriter } = await import('../sessions/lead-checkpoint.js');
+      const writer = await unprovenWriter(resolveOrCwd(cwd));
+      if (writer && writer.seat !== 'none') {
+        // @sync-invariant none:local-only Only the verified lead withdraws a handoff (T16164).
+        throw new CleoError(
+          ExitCode.VALIDATION_ERROR,
+          `Only the verified lead retires the handoff on ${options.taskId}. This call is not verified: ${writer.why}.`,
+          { fix: `${writer.fix} Then retry --retire-handoff. Use --note alone to add a note.` },
+        );
+      }
+      const { markUnverified } = await import('../sessions/resume-lead.js');
       options = {
         ...options,
         expectedUpdatedAt: options.expectedUpdatedAt ?? task.updatedAt ?? undefined,
       };
-      notes.splice(
-        0,
-        notes.length,
-        JSON.stringify({ leadHandoff: null, note: notes.join('\n') || undefined }),
-      );
+      const retired = JSON.stringify({ leadHandoff: null, note: notes.join('\n') || undefined });
+      notes.splice(0, notes.length, writer ? markUnverified(retired, writer.seat) : retired);
       handoff = 'retired';
     } else if (checkpoint) {
       handoff = saved ? 'replaced' : 'saved';
@@ -552,10 +562,8 @@ export async function updateTask(
     notes[0] = action;
     const { prepareLeadCrashCheckpoint } = await import('../sessions/lead-checkpoint.js');
     const prepared = await prepareLeadCrashCheckpoint(resolveOrCwd(cwd), options.taskId, action);
-    if (prepared === 'unverified') {
-      const { markUnverified } = await import('../sessions/resume-lead.js');
-      notes[0] = markUnverified(action);
-    } else durableCheckpoint = prepared;
+    if (typeof prepared === 'string') await markSave(prepared);
+    else durableCheckpoint = prepared;
     options = {
       ...options,
       expectedUpdatedAt: options.expectedUpdatedAt ?? task.updatedAt ?? undefined,
@@ -755,13 +763,13 @@ export async function updateTask(
   if (options.removeDepends?.length) changes.push('depends');
 
   const stamp = now.replace('T', ' ').replace(/\.\d+Z$/, ' UTC');
-  const timestampedNotes = notes.map((note) => `${stamp}: ${note}`);
+  let timestampedNotes = notes.map((note) => `${stamp}: ${note}`);
   applyCollectionOps(task, options, timestampedNotes);
-  const retiredHolds =
+  let retiredHolds =
     checkpoint || options.retireHandoff
       ? await holdsRetiredBySave(resolveOrCwd(cwd), options.taskId, history, timestampedNotes)
       : [];
-  const noteAuthor = timestampedNotes.length
+  let noteAuthor = timestampedNotes.length
     ? await noteAuthorOf(cwd, options.taskId, timestampedNotes)
     : undefined;
 
@@ -1030,6 +1038,16 @@ export async function updateTask(
         },
       );
     }
+    if (durableCheckpoint) {
+      const { commitLeadCrashCheckpoint } = await import('../sessions/lead-checkpoint.js');
+      if (!(await commitLeadCrashCheckpoint(acc, tx, durableCheckpoint))) {
+        // Another session leads now, so this save retires nothing and stays beside (T16164).
+        await markSave('beside');
+        timestampedNotes = notes.map((note) => `${stamp}: ${note}`);
+        retiredHolds = [];
+        noteAuthor = await noteAuthorOf(cwd, options.taskId, timestampedNotes);
+      }
+    }
     written = rebaseTaskUpdate(current, task, changes, options, timestampedNotes);
     written.updatedAt = nextTaskVersion(current, now);
     // T13474: the resulting labels hold at most one known gate profile, and a
@@ -1079,11 +1097,6 @@ export async function updateTask(
           );
 
     await tx.upsertSingleTask(written);
-
-    if (durableCheckpoint) {
-      const { commitLeadCrashCheckpoint } = await import('../sessions/lead-checkpoint.js');
-      await commitLeadCrashCheckpoint(acc, tx, durableCheckpoint);
-    }
 
     // T13474: every gate profile change is audited in the same write.
     if (gateProfileOf(current) !== gateProfileOf(written)) {

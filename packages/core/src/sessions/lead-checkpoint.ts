@@ -32,11 +32,17 @@ import {
   isSessionProvenGone,
   leadSessionFix,
   resolveBoundSessionId,
+  sessionsHeldByBindings,
 } from '../store/session-store.js';
 import { getDb } from '../store/sqlite.js';
 import { tryCompareAndSetMetaValue } from '../store/sqlite-data-accessor.js';
 import { tasks } from '../store/tasks-schema.js';
-import { isLeadQueue, newestLeadHandoff, parseLeadCheckpointNote } from './handoff-note.js';
+import {
+  type HandoffSeat,
+  isLeadQueue,
+  newestLeadHandoff,
+  parseLeadCheckpointNote,
+} from './handoff-note.js';
 import {
   NO_CONVERSATION,
   type Notice,
@@ -319,12 +325,14 @@ function clipNote(note: string): string {
   return note.length > 240 ? note.slice(0, 239) + '…' : note;
 }
 
-function latestNote(json: string | null): string | null {
+function latestNote(taskId: string, json: string | null): string | null {
   if (!json) return null;
   try {
     const notes = JSON.parse(json) as unknown;
     if (!Array.isArray(notes)) return null;
-    const last = notes.at(-1);
+    // A save beside the lead's handoff is no progress note of the task (T16164).
+    const besides = json.includes('leadHandoff') && newestLeadHandoff(taskId, notes)?.besides;
+    const last = notes.findLast((_, i) => !(besides || []).includes(i + 1));
     return typeof last === 'string' ? clipNote(last) : null;
   } catch {
     return null;
@@ -351,7 +359,7 @@ async function claimedTasks(projectRoot: string, holder: string): Promise<LocalF
     .flatMap((row) => {
       if (!row.sessionId) return [];
       const { notes, ...task } = row;
-      return [{ ...task, sessionId: row.sessionId, latestNote: latestNote(notes) }];
+      return [{ ...task, sessionId: row.sessionId, latestNote: latestNote(row.id, notes) }];
     })
     .sort((a, b) => Number(b.sessionId === holder) - Number(a.sessionId === holder));
 }
@@ -393,7 +401,7 @@ async function savedAndCurrent(
     .all();
   const freed = open.flatMap(({ id, notes }) => {
     const task = saved.get(id);
-    return task ? [{ ...task, latestNote: latestNote(notes), heldBy: heldBy(task) }] : [];
+    return task ? [{ ...task, latestNote: latestNote(id, notes), heldBy: heldBy(task) }] : [];
   });
   const own = (task: RecoveredTask) => Number(task.sessionId === stored.sessionId);
   return [...held, ...freed].sort((a, b) => own(b) - own(a));
@@ -852,6 +860,8 @@ interface SeatRefusal extends LeadRefusal {
   timedOut?: true;
   /** AgentMBX names another live lead than the one the checkpoint recorded. */
   replaced?: boolean;
+  /** What AgentMBX answered. Absent when it was not asked. */
+  observed?: Awaited<ReturnType<typeof observeLeadSeat>>;
 }
 
 /** The conversation hash a checkpoint keeps, short because every byte counts against its budget. */
@@ -982,6 +992,7 @@ async function whyNotLead(
       ({ mailboxCli, envVar }) => mailboxCli && process.env[envVar],
     );
     return {
+      observed: seat,
       ...(unavailable && { unavailable: true as const }),
       // Another agent working under its own name never claimed the seat. Everyone else is told.
       unrelated: !!live && !!name && name !== live && role !== 'lead' && !own,
@@ -1005,6 +1016,7 @@ async function whyNotLead(
   const lead = 'head' in incumbent ? incumbent.head?.agent : undefined;
   if (name && name !== lead)
     return {
+      observed: seat,
       why: `it runs as ${name}, and the live lead is ${lead}`,
       verifiedLead: lead,
       replaced: true,
@@ -1013,13 +1025,14 @@ async function whyNotLead(
   // Its parent ended. Only the lead's name tells the lead's second session from a worker.
   if (session.parentSessionId && !name)
     return {
+      observed: seat,
       why: `it was started inside the harness of session ${session.parentSessionId} without the lead's name`,
       fix: leadSessionFix({ restart: true, lead }),
     };
   // An implicit session can report another question from the same verified
   // native lead. It still cannot write a checkpoint or start a goal.
   const doubt = await checkHarness(projectRoot, session, lead, !!capture && !!waitSeat);
-  if (doubt) return doubt;
+  if (doubt) return { ...doubt, observed: seat };
   if (waitSeat) capture?.(waitSeat);
   return null;
 }
@@ -1094,6 +1107,117 @@ async function resolveSeat(
   };
 }
 
+/** Why a session's save is unverified, and its class. */
+interface UnprovenWriter extends LeadRefusal {
+  seat: HandoffSeat;
+  /** The caller's session, when it has one. */
+  sessionId?: string;
+}
+
+/**
+ * Class an unproven author, in this order (T16164). Doubt about the caller is no proof that
+ * somebody else leads, and nothing here takes a holder for alive because nobody proved it dead.
+ */
+async function classifyUnproven(
+  projectRoot: string,
+  stored: LeadCrashCheckpoint | null,
+  session: Session | null,
+  refusal?: SeatRefusal & { reason: 'not-lead' | 'seat-held' },
+): Promise<HandoffSeat> {
+  // With `seat-held`, AgentMBX itself named the caller. Only an older holder is in the way.
+  if (refusal?.reason !== 'seat-held') {
+    const { observeLeadSeat } = await import('./resume-lead.js');
+    const projectId = readDeclaredProjectIdentity(projectRoot)?.projectId ?? null;
+    const { incumbent, missing } =
+      refusal?.observed ?? (await observeLeadSeat(projectRoot, projectId));
+    if (incumbent.state === 'live') return 'beside';
+    // A stored checkpoint proves that this project once had a verified lead.
+    if (!stored && !isHelper(session))
+      if (missing || (incumbent.state === 'unknown' && incumbent.reason === 'no-local-record'))
+        return 'none';
+  }
+  const holder = stored && stored.phase !== 'ended' ? stored.sessionId : null;
+  if (holder && holder !== session?.id) {
+    const active = (await getSession(holder, projectRoot))?.status === 'active';
+    const held = active && (await sessionsHeldByBindings([holder], projectRoot)).get(holder);
+    if (held === 'live-harness') return 'beside';
+  }
+  return isHelper(session) ? 'beside' : 'provisional';
+}
+
+/** Whether the caller was spawned, or runs in the role of a worker or subagent. */
+function isHelper(session: Session | null): boolean {
+  const { CLEO_AGENT_ROLE: role } = process.env;
+  return !!session?.spawnedBySessionId || role === 'worker' || role === 'subagent';
+}
+
+/** Judge once whether this call's session may save or withdraw a handoff as the verified lead. */
+async function judgeWriter(
+  projectRoot: string,
+  nowMs: number,
+): Promise<
+  | {
+      lead: true;
+      session: Session;
+      stored: LeadCrashCheckpoint | null;
+      transfer?: SeatTransfer;
+    }
+  | ({ lead: false } & UnprovenWriter)
+> {
+  let session: Session | null = null;
+  let stored: LeadCrashCheckpoint | null = null;
+  let refusal: (SeatRefusal & { reason: 'not-lead' | 'seat-held' }) | undefined;
+  let { why, fix }: LeadRefusal = {
+    why: 'no active session is bound to this call',
+    fix: "Run 'cleo session start', then save again.",
+  };
+  try {
+    const accessor = await getTaskAccessor(projectRoot);
+    stored = parseCheckpoint(await accessor.getMetaValue<unknown>(LEAD_CHECKPOINT_KEY));
+    const sessionId = await resolveBoundSessionId(projectRoot);
+    const bound = sessionId ? await getSession(sessionId, projectRoot) : null;
+    if (bound?.status === 'active') {
+      session = bound;
+      const seat = await resolveSeat(projectRoot, stored, session, nowMs);
+      if (seat.allowed) return { lead: true, session, stored, transfer: seat.transfer };
+      refusal = seat;
+      ({ why, fix } = seat);
+    }
+  } catch (error) {
+    why = `its seat could not be checked (${error instanceof Error ? error.message : String(error)})`;
+    fix = 'Save it again; if it repeats, run cleo doctor.';
+  }
+  let seat: HandoffSeat;
+  try {
+    seat = await classifyUnproven(projectRoot, stored, session, refusal);
+  } catch {
+    // What failed proves nobody's life.
+    seat = isHelper(session) ? 'beside' : 'provisional';
+  }
+  return { lead: false, seat, why, fix, ...(session && { sessionId: session.id }) };
+}
+
+/**
+ * Whether the caller may withdraw a saved handoff: as its verified lead, or in a project that
+ * never had an AgentMBX lead. The same decision classes a save (T16164).
+ *
+ * @param projectRoot - Project whose lead is checked.
+ * @returns `null` for the verified lead, else the class of the caller with its reason and fix.
+ * @task T16164
+ */
+export async function unprovenWriter(projectRoot: string): Promise<UnprovenWriter | null> {
+  const writer = await judgeWriter(projectRoot, Date.now());
+  return writer.lead ? null : writer;
+}
+
+/** What an unverified save does, by its class. */
+const UNVERIFIED_SAVE: Record<HandoffSeat, string> = {
+  beside: "marked unverified. It never replaces the lead's handoff and shows beside it",
+  provisional:
+    'marked unverified. Nobody could confirm who leads, so it is in force, unconfirmed, until a verified lead saves',
+  none: 'marked unverified. It is in force: this project has no AgentMBX lead to check it against',
+};
+
 /**
  * Prepare the intent checkpoint committed by the enclosing task transaction. It never
  * refuses the task note: only the seat needs a verified lead.
@@ -1102,8 +1226,8 @@ async function resolveSeat(
  * @param taskId - Continuation task receiving the note.
  * @param note - Typed lead checkpoint note.
  * @param nowMs - Clock.
- * @returns The prepared checkpoint; `'unverified'` when the caller may not hold the seat, so
- *   the note is saved with that mark and the seat stays as it is; `null` when there is no
+ * @returns The prepared checkpoint; the class of the save when the caller may not hold the seat,
+ *   so the note is saved with that mark and the seat stays as it is; `null` when there is no
  *   typed note, or the checkpoint of a verified lead could not be built. Only a verified
  *   lead's save retires a hold (T15717), so an unproven one is never `null`.
  */
@@ -1112,29 +1236,24 @@ export async function prepareLeadCrashCheckpoint(
   taskId: string,
   note: string,
   nowMs = Date.now(),
-): Promise<PreparedLeadCheckpoint | 'unverified' | null> {
-  const sessionId = await resolveBoundSessionId(projectRoot);
-  const session = sessionId ? await getSession(sessionId, projectRoot) : null;
-  if (!sessionId || session?.status !== 'active') return 'unverified';
-  const { parseLeadCheckpointNote } = await import('./resume-lead.js');
+): Promise<PreparedLeadCheckpoint | HandoffSeat | null> {
   const parsed = parseLeadCheckpointNote(note);
   if (!parsed) return null;
-  const accessor = await getTaskAccessor(projectRoot);
-  const stored = parseCheckpoint(await accessor.getMetaValue<unknown>(LEAD_CHECKPOINT_KEY));
-  let verified = false;
+  const writer = await judgeWriter(projectRoot, nowMs);
+  if (!writer.lead) {
+    const who = writer.sessionId ? `Session ${writer.sessionId}` : 'This call';
+    pushWarning({
+      // @sync-invariant none:local-only The typed task note is saved. Only the machine-local copy is skipped.
+      code: 'W_LEAD_SEAT_UNVERIFIED',
+      message: `Your note is saved on ${taskId}, ${UNVERIFIED_SAVE[writer.seat]}. ${who} did not take the lead checkpoint seat: ${writer.why}. ${writer.fix}`,
+    });
+    return writer.seat;
+  }
+  const { session, stored } = writer;
+  const sessionId = session.id;
   try {
-    const seat = await resolveSeat(projectRoot, stored, session, nowMs);
-    verified = seat.allowed;
-    if (!seat.allowed) {
-      pushWarning({
-        // @sync-invariant none:local-only The typed task note is saved. Only the machine-local copy is skipped.
-        code: 'W_LEAD_SEAT_UNVERIFIED',
-        message: `Your note is saved on ${taskId}, marked unverified. Session ${sessionId} did not take the lead checkpoint seat: ${seat.why}. ${seat.fix}`,
-      });
-      return 'unverified';
-    }
     const local = await localFacts(projectRoot, stored, sessionId);
-    const transfer = seat.transfer ?? stored?.transfer;
+    const transfer = writer.transfer ?? stored?.transfer;
     return {
       holder: stored?.sessionId ?? null,
       checkpoint: fit({
@@ -1173,24 +1292,25 @@ export async function prepareLeadCrashCheckpoint(
       code: 'W_LEAD_CHECKPOINT_SKIPPED',
       message: `Your note is saved on ${taskId}, but no crash checkpoint: ${error instanceof Error ? error.message : String(error)}`,
     });
-    return verified ? null : 'unverified';
+    return null;
   }
 }
 
 /**
  * Write a prepared checkpoint inside the caller's task transaction, archiving a
  * replaced holder's last checkpoint. When another session took the seat since the
- * save was prepared, only the task note is saved and a warning says so.
+ * save was prepared, only the task note is saved, marked, and a warning says so.
  *
  * @param accessor - Accessor whose connection owns the transaction.
  * @param tx - The task transaction.
  * @param prepared - From {@link prepareLeadCrashCheckpoint}.
+ * @returns `false` when the seat was lost, so the note must be stored as an unverified save.
  */
 export async function commitLeadCrashCheckpoint(
   accessor: DataAccessor,
   tx: TransactionAccessor,
   prepared: PreparedLeadCheckpoint,
-): Promise<void> {
+): Promise<boolean> {
   const { checkpoint, holder } = prepared;
   const current = parseCheckpoint(await accessor.getMetaValue<unknown>(LEAD_CHECKPOINT_KEY));
   const currentHolder = current?.sessionId ?? null;
@@ -1198,13 +1318,14 @@ export async function commitLeadCrashCheckpoint(
     pushWarning({
       // @sync-invariant none:local-only A lost seat race keeps the task note and reports the skipped checkpoint.
       code: 'W_LEAD_SEAT_TAKEN',
-      message: `Session ${currentHolder} took the lead checkpoint seat first. Your note is saved on ${checkpoint.taskId}, but the crash checkpoint is unchanged.`,
+      message: `Session ${currentHolder} took the lead checkpoint seat first. Your note is saved on ${checkpoint.taskId}, ${UNVERIFIED_SAVE.beside}. The crash checkpoint is unchanged.`,
     });
-    return;
+    return false;
   }
   if (current && currentHolder !== checkpoint.sessionId)
     await tx.setMetaValue(LEAD_CHECKPOINT_PREVIOUS_KEY, current);
   await tx.setMetaValue(LEAD_CHECKPOINT_KEY, checkpoint);
+  return true;
 }
 
 /** Whether two saved notes are one note: a save holds its own note without the task's stamp. */

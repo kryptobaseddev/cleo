@@ -51,6 +51,7 @@ import {
   validateChildStageCeiling,
   validateEpicCreation,
 } from './epic-enforcement.js';
+import { refuseHandoffText } from './handoff-guard.js';
 import { childTypeForParentType } from './hierarchy.js';
 import { exceedsMaxDepth, resolveHierarchyPolicy } from './hierarchy-policy.js';
 import { resolveDefaultPipelineStage, validatePipelineStage } from './pipeline-stage.js';
@@ -1234,6 +1235,7 @@ export async function addTask(
   cwd?: string,
   accessor?: DataAccessor,
 ): Promise<AddTaskResult> {
+  refuseHandoffText(options.notes);
   const normalizedAcceptance = normalizeAcceptance(options.acceptance);
   // Validate title (early-exit — can't proceed without a title)
   try {
