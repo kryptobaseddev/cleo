@@ -148,12 +148,23 @@ afterAll(() => {
 });
 
 describe('synthetic memory stores', () => {
-  it.each(SCOPES)('%s: fills every planned table, and notices one left empty', (scope) => {
+  it.each([
+    ['project', ['attachment_refs', 'attachments']],
+    ['global', []],
+  ] as const)('%s: fills every planned table but those that refuse rows', (scope, refusing) => {
     const { db } = openWithVectors(first.paths[scope]);
     try {
-      expect(emptyPlannedTables(db, scope)).toEqual([]);
+      expect(emptyPlannedTables(db, scope)).toEqual(refusing);
+      const refused = plannedTables(db, scope).filter(({ refuses }) => refuses !== null);
+      expect(refused.map(({ name }) => name)).toEqual(refusing);
+      for (const { name, refuses } of refused) {
+        expect(refuses, name).toContain('docs moved to docs_attachments');
+        // The store itself says so, before it looks at the row.
+        expect(() => db.exec(`INSERT INTO "${name}" DEFAULT VALUES`), name).toThrow(refuses ?? '');
+      }
+      // One left empty is noticed.
       db.exec('BEGIN; DELETE FROM brain_modulators');
-      expect(emptyPlannedTables(db, scope)).toEqual(['brain_modulators']);
+      expect(emptyPlannedTables(db, scope)).toEqual([...refusing, 'brain_modulators']);
       db.exec('ROLLBACK');
     } finally {
       db.close();
