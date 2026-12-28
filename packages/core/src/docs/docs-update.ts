@@ -53,6 +53,7 @@ import {
   isScannableTextMime,
   linksJsonOrNull,
 } from './derive-links.js';
+import { textAttachmentMime } from './docs-fts.js';
 import type { DocUpdatePreview, ProjectDocUpdateInput } from './section-write-path.js';
 import {
   preserveIncomingSupersessionOnReuse,
@@ -967,7 +968,12 @@ export async function updateDocBySlug(
   // creating a duplicate.
   // T13918: a file keeps the type `docs add` infers from its extension (a
   // `.md` stays text/markdown, read back as `content`), not octet-stream.
-  const mime = hasFile ? mimeFromPath(params.file as string) : 'text/plain';
+  // Inline edits to an HTML page must not turn it into a plain text attachment.
+  const mime = hasFile
+    ? mimeFromPath(params.file as string)
+    : textAttachmentMime(ref.row.attachmentJson)?.split(';')[0] === 'text/html'
+      ? 'text/html'
+      : 'text/plain';
   // T13357: re-derive mention links from the new body; topics carry over
   // from the old row (labels do not flow through the update path).
   const derivedRelatedTasks =
