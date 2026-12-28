@@ -29,6 +29,21 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
+  # T16152: a release that must build on macOS does not queue behind the
+  # scheduled `macOS (main)` run. Nothing waits for this job.
+  macos-priority:
+    name: Free the macOS runners
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      actions: write # cancel the scheduled run
+    steps:
+      - uses: actions/checkout@v4
+      - run: node scripts/release-macos-priority.mjs release
+        env:
+          GH_TOKEN: ${{ github.token }}
+
   # worktree-napi: 4 triples. The reusable workflow builds them — or, when the
   # native SOURCE is unchanged since a verified build, restores that bundle
   # from the Actions cache and skips the build matrix (see the source-hash

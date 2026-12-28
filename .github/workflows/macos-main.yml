@@ -24,8 +24,30 @@ permissions:
   contents: read
 
 jobs:
+  # T16152: a scheduled run ends here while a release still needs the macOS
+  # runners; release.yml cancels one that is already running.
+  release-first:
+    name: Let a release go first
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    continue-on-error: true
+    permissions:
+      contents: read
+      actions: read
+    outputs:
+      wait: ${{ steps.check.outputs.wait }}
+    steps:
+      - uses: actions/checkout@v4
+      - id: check
+        if: github.event_name == 'schedule'
+        run: node scripts/release-macos-priority.mjs scheduled
+        env:
+          GH_TOKEN: ${{ github.token }}
+
   build:
     name: Build (macos-latest)
+    needs: [release-first]
+    if: needs.release-first.outputs.wait != 'true'
     runs-on: macos-latest
     permissions:
       contents: read

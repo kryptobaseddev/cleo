@@ -48,7 +48,7 @@
  * publish job recomputes it from the tagged commit and refuses any binary
  * that does not carry it (`lint-no-committed-native-binaries.mjs --packed`).
  *
- * Usage: `node scripts/native-source-hash.mjs <cant|worktree>` prints the hex
+ * Usage: `node scripts/native-source-hash.mjs <cant|worktree|warm|supervisor>` prints the hex
  * digest on stdout. REPO_ROOT is `process.cwd()` so tests can target a
  * synthetic repository.
  */
@@ -135,6 +135,18 @@ export const NATIVE_SOURCE_SETS = {
     projections: [],
     napiCli: null,
   },
+  // The process supervisor (T16152): a plain cargo binary with no path dependency.
+  supervisor: {
+    paths: [
+      'crates/cleo-supervisor',
+      ...SHARED_PATHS,
+      '.github/workflows/cleo-supervisor-prebuild.yml',
+      'scripts/native-source-hash.mjs',
+    ],
+    exclude: [],
+    projections: [],
+    napiCli: null,
+  },
 };
 
 /**
@@ -173,7 +185,7 @@ export function pinnedNapiCliVersion(text, file) {
 /**
  * Compute the native source hash for one addon.
  *
- * @param {keyof typeof NATIVE_SOURCE_SETS} addon - `cant`, `worktree` or `warm`
+ * @param {keyof typeof NATIVE_SOURCE_SETS} addon - `cant`, `worktree`, `warm` or `supervisor`
  * @param {string} [root] - repository root (defaults to cwd)
  * @returns {string} lowercase hex sha256
  */
@@ -231,6 +243,6 @@ if (process.argv[1]?.endsWith('native-source-hash.mjs')) {
     console.error(`usage: native-source-hash.mjs <${Object.keys(NATIVE_SOURCE_SETS).join('|')}>`);
     process.exit(2);
   }
-  const name = /** @type {'cant' | 'worktree' | 'warm'} */ (addon);
+  const name = /** @type {keyof typeof NATIVE_SOURCE_SETS} */ (addon);
   process.stdout.write(`${computeNativeSourceHash(name)}\n`);
 }

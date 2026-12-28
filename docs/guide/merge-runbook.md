@@ -97,6 +97,13 @@ workflow. To check between runs, use `gh workflow run macos-main.yml --ref main`
 A failure on `main` opens or updates the `macos-regression` issue. Neither PR
 merges nor release preparation wait for this scheduled check.
 
+A release goes before a scheduled run (T16152). `release.yml` looks up the four
+native bundles (worktree, cant, warm client, supervisor) in main's cache. When
+one is missing, the release must build it on macOS and cancels the scheduled
+run. A scheduled run that starts while a release still has a macOS job ends at
+once. The next one starts within six hours. A run started by hand is never
+cancelled.
+
 **macOS at release.** After opening the bump PR, `release-prepare.yml`
 dispatches `worktree-napi-prebuild.yml` on the release branch alongside CI.
 A cache miss builds the native addon for Darwin ARM64 on macOS. Before
