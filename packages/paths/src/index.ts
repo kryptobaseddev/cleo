@@ -164,4 +164,5 @@ export {
   type WorktreeRootMarker,
   workerMcpClaudeSettings,
   worktreeOwnerFromPath,
+  worktreeRemovalHeld,
 } from './worktree-paths.js';

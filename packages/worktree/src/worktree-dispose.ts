@@ -56,12 +56,12 @@ import type {
 } from '@cleocode/contracts';
 import {
   boundedExecOptions,
-  getGlobalConfigPath,
   isWorkerMcpClaudeSettings,
   WORKER_MCP_CLAUDE_IGNORE,
   WORKER_MCP_CODEX_IGNORE,
   WORKER_MCP_CODEX_MARKER,
   WORKER_MCP_PROFILE_FILES,
+  worktreeRemovalHeld,
 } from '@cleocode/paths';
 import {
   destroyWorktree as napiDestroyWorktree,
@@ -853,29 +853,6 @@ function removeCheckout(gitRoot: string, worktreePath: string): boolean {
   }
   git(gitRoot, ['worktree', 'prune']);
   return !existsSync(worktreePath);
-}
-
-/**
- * Why `worktree.holdRemoval` keeps this project's worktrees and branches, or `null` when it
- * does not (T16296). The project's config and the global one are read; either one holds, and
- * one that exists but cannot be read holds too, since it may say so.
- *
- * @param projectRoot - The main checkout.
- * @returns The reason, naming the file, or `null`.
- */
-export function worktreeRemovalHeld(projectRoot: string): string | null {
-  for (const file of [join(projectRoot, '.cleo', 'config.json'), getGlobalConfigPath()]) {
-    try {
-      const config: { worktree?: { holdRemoval?: unknown } } | null = JSON.parse(
-        readFileSync(file, 'utf8'),
-      );
-      if (config?.worktree?.holdRemoval === true) return `worktree.holdRemoval is on in ${file}`;
-    } catch (err) {
-      if ((err as NodeJS.ErrnoException).code === 'ENOENT') continue;
-      return `${file} could not be read, so worktree.holdRemoval may be on`;
-    }
-  }
-  return null;
 }
 
 /**

@@ -39,6 +39,7 @@ import {
   boundedExecOptions,
   computeProjectHash,
   resolveWorktreeRootsForHash,
+  worktreeRemovalHeld,
 } from '@cleocode/paths';
 import {
   disposeWorktree,
@@ -47,7 +48,6 @@ import {
   pruneWorktreeRegistry,
   readWorktreeTaskLock,
   unprovenContent,
-  worktreeRemovalHeld,
 } from '@cleocode/worktree';
 import { discoveryEnv } from '../git/work-tree.js';
 import { appendWorktreeAuditEntry, resolveWorktreeAuditActor } from './audit.js';

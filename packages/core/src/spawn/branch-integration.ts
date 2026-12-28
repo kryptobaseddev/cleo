@@ -23,7 +23,7 @@ import type {
   WorktreeIntegrationPlan,
   WorktreeMergeResult,
 } from '@cleocode/contracts';
-import { execGitSync } from '@cleocode/paths';
+import { execGitSync, worktreeRemovalHeld } from '@cleocode/paths';
 import {
   getGitRoot,
   gitSilent,
@@ -32,7 +32,6 @@ import {
   isCleoProvisionedWorktree,
   locateTaskWorktree,
   WORKTREE_LIFECYCLE_AUDIT_FILE,
-  worktreeRemovalHeld,
 } from '@cleocode/worktree';
 import { shellQuoteAlways } from '../lib/shell-quote.js';
 import { resolveAuditActor } from '../store/sync/write-actor.js';

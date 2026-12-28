@@ -42,6 +42,7 @@ import {
   pathEnvKey,
   prependPathEntry,
   resolveWorktreeRootForHash,
+  worktreeRemovalHeld,
 } from '@cleocode/paths';
 import { shellQuoteAlways } from '../lib/shell-quote.js';
 import { type LocalOnlySpawn, publishInstructionLines } from './publish-instruction.js';
@@ -58,7 +59,6 @@ import {
   locateTaskWorktree,
   pruneWorktrees,
   readWorktreeProvisioning,
-  worktreeRemovalHeld,
 } from '@cleocode/worktree';
 import { resolveAuditActor } from '../store/sync/write-actor.js';
 import { resolveSpawnLockHolder } from './worktree-lock-holder.js';
