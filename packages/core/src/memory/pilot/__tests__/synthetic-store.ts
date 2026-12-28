@@ -414,6 +414,15 @@ function templates(src: Source): Readonly<Record<string, Template>> {
     created_at: at(i),
     ...ended(i, { status: 'done', claimed_at: at(i), claimed_by: AGENT, completed_at: later(i) }),
   });
+  const staged: Template = (i) => ({
+    id: key('staged', i),
+    source_table: 'brain_observations',
+    source_id: memory('brain_observations', i),
+    sweep_run_id: 'synthetic-sweep',
+    action: i === 1 ? 'purge' : 'keep',
+    created_at: at(i),
+    ...ended(i, { validation_status: 'applied', new_invalid_at: later(i) }),
+  });
   const manifestEntry: Template = (i) => ({
     id: key('entry', i),
     title: src.text(`entry:${i}`),
@@ -633,15 +642,9 @@ function templates(src: Source): Readonly<Record<string, Template>> {
       created_at: at(i),
       ...ended(i, { status: 'approved', approved_at: later(i), approved_by: AGENT }),
     }),
-    brain_observations_staging: (i) => ({
-      id: key('staged', i),
-      source_table: 'brain_observations',
-      source_id: memory('brain_observations', i),
-      sweep_run_id: 'synthetic-sweep',
-      action: i === 1 ? 'purge' : 'keep',
-      created_at: at(i),
-      ...ended(i, { validation_status: 'applied', new_invalid_at: later(i) }),
-    }),
+    brain_observations_staging: staged,
+    // Its older name: new project stores still get this table, beside the renamed one.
+    brain_v2_candidate: staged,
     brain_deriver_queue: queue,
     deriver_queue: queue,
     brain_schema_meta: (i) => ({ key: key('meta', i), value: '1' }),
