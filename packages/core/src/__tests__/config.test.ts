@@ -12,7 +12,13 @@ import { join } from 'node:path';
 import type { ProjectResumeAnchors } from '@cleocode/paths';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { getConfigValue as getScopedConfigValue, unsetConfigValue } from '../config/registry.js';
-import { getConfigValue, getRawConfigValue, loadConfig, setConfigValue } from '../config.js';
+import {
+  getConfigValue,
+  getRawConfigValue,
+  loadConfig,
+  readMemoryBackendSetting,
+  setConfigValue,
+} from '../config.js';
 import { readProjectResumeAnchors } from '../project-info.js';
 
 vi.mock('node:fs', async (importOriginal) => {
@@ -224,6 +230,82 @@ describe('getConfigValue', () => {
     process.env['CLEO_DIR'] = cleoDir;
     const config = await loadConfig(join(tempDir, 'project'));
     expect(config.leadRollup?.mode).toBe('active');
+  });
+});
+
+describe('readMemoryBackendSetting (T16115)', () => {
+  let tempDir: string;
+  let projectDir: string;
+
+  beforeEach(async () => {
+    tempDir = await mkdtemp(join(tmpdir(), 'cleo-config-backend-'));
+    projectDir = join(tempDir, 'project');
+    await mkdir(join(projectDir, '.cleo'), { recursive: true });
+    await mkdir(join(tempDir, 'global'));
+    vi.stubEnv('CLEO_HOME', join(tempDir, 'data'));
+    vi.stubEnv('CLEO_CONFIG_HOME', join(tempDir, 'global'));
+    vi.stubEnv('CLEO_DIR', join(projectDir, '.cleo'));
+  });
+
+  afterEach(async () => {
+    vi.unstubAllEnvs();
+    await rm(tempDir, { recursive: true, force: true });
+  });
+
+  const writeProject = (text: string) => writeFile(join(projectDir, '.cleo', 'config.json'), text);
+  const writeGlobal = (text: string) => writeFile(join(tempDir, 'global', 'config.json'), text);
+
+  it('is sqlite without a problem when nothing is set', async () => {
+    expect(await readMemoryBackendSetting(projectDir)).toEqual({ backend: 'sqlite' });
+    await writeProject('{"brain":{"autoCapture":true}}');
+    expect(await readMemoryBackendSetting(projectDir)).toEqual({ backend: 'sqlite' });
+  });
+
+  it('accepts both values, and the project wins over the global config', async () => {
+    await writeGlobal('{"brain":{"backend":"akb"}}');
+    expect(await readMemoryBackendSetting(projectDir)).toEqual({ backend: 'akb' });
+    await writeProject('{"brain":{"backend":"sqlite"}}');
+    expect(await readMemoryBackendSetting(projectDir)).toEqual({ backend: 'sqlite' });
+  });
+
+  it.each([
+    '{"brain":{"backend":"postgres"}}',
+    '{"brain":{"backend":"AKB"}}',
+    '{"brain":{"backend":null}}',
+    '{"brain":{"backend":true}}',
+    '{"brain":"akb"}',
+    '[]',
+  ])('counts %s as sqlite and reports it, whatever the global config says', async (text) => {
+    await writeGlobal('{"brain":{"backend":"akb"}}');
+    await writeProject(text);
+    const setting = await readMemoryBackendSetting(projectDir);
+    expect(setting.backend).toBe('sqlite');
+    expect(setting.problem).toContain('brain.backend in the project config');
+  });
+
+  it('counts an unreadable project config as sqlite and reports it', async () => {
+    await writeGlobal('{"brain":{"backend":"akb"}}');
+    await writeProject('{"brain":{"backend":"akb"');
+    const setting = await readMemoryBackendSetting(projectDir);
+    expect(setting.backend).toBe('sqlite');
+    expect(setting.problem).toContain('cannot be read');
+  });
+
+  it('reports an unreadable global config, without its content', async () => {
+    await writeProject('{"brain":{"backend":"akb"}}');
+    await writeGlobal('synthetic-secret');
+    const setting = await readMemoryBackendSetting(projectDir);
+    expect(setting.backend).toBe('sqlite');
+    expect(setting.problem).toContain('cannot be read');
+    expect(setting.problem).not.toContain('synthetic');
+  });
+
+  it('adds nothing to the config the CLI shows while it is unset', async () => {
+    expect((await loadConfig(projectDir)).brain).not.toHaveProperty('backend');
+    expect(await getConfigValue('brain.backend', projectDir)).toEqual({
+      value: undefined,
+      source: 'default',
+    });
   });
 });
 

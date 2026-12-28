@@ -11,6 +11,7 @@
 import { existsSync } from 'node:fs';
 import type { CleoConfig, ConfigSource, ResolvedValue } from '@cleocode/contracts';
 import { ExitCode } from '@cleocode/contracts/exit-codes.js';
+import type { MemoryBackendSetting } from '@cleocode/contracts/memory/backend.js';
 import { DEFAULT_ORCA_AGENTS } from '@cleocode/contracts/orca-execution.js';
 import type { ProjectResumeAnchors } from '@cleocode/paths';
 import { migrateLegacyConfigKeys, resolveLegacyConfigKey } from './config/legacy-keys.js';
@@ -410,6 +411,55 @@ export async function getRawConfigValue(key: string, cwd?: string): Promise<unkn
  */
 export async function getRawConfig(cwd?: string): Promise<Record<string, unknown> | null> {
   return readJson<Record<string, unknown>>(getConfigPath(cwd));
+}
+
+/**
+ * Read `brain.backend`, the switch for the AKB memory pilot (T16115): the
+ * project config first, then the global one, else `sqlite`.
+ *
+ * Unlike {@link loadConfig}, which skips an unreadable global config without a
+ * word, any file that cannot be read and any other value count as `sqlite` and
+ * come back with a `problem`. The problem names no file content, since the
+ * global config can hold provider keys.
+ *
+ * It is not in {@link DEFAULTS}, so no config output changes while it is unset.
+ *
+ * @param projectRoot - Project whose config is read.
+ * @returns The backend to use, and why the configured value was not used.
+ * @task T16115
+ */
+export async function readMemoryBackendSetting(projectRoot: string): Promise<MemoryBackendSetting> {
+  let layers: [scope: string, config: unknown][];
+  try {
+    layers = [
+      ['project', await readJson(getConfigPath(projectRoot))],
+      ['global', readGlobalConfigSync({ throwOnMalformed: true })],
+    ];
+  } catch {
+    return {
+      backend: 'sqlite',
+      problem: 'A CLEO config file cannot be read, so brain.backend counts as "sqlite".',
+    };
+  }
+  for (const [scope, config] of layers) {
+    if (config === null) continue;
+    let value: unknown = config;
+    for (const key of ['brain', 'backend']) {
+      if (value === undefined) break;
+      // Not an object: null is no valid value, so it is reported below.
+      value =
+        typeof value === 'object' && value !== null && !Array.isArray(value)
+          ? (value as Record<string, unknown>)[key]
+          : null;
+    }
+    if (value === undefined) continue;
+    if (value === 'sqlite' || value === 'akb') return { backend: value };
+    return {
+      backend: 'sqlite',
+      problem: `brain.backend in the ${scope} config is neither "sqlite" nor "akb", so it counts as "sqlite".`,
+    };
+  }
+  return { backend: 'sqlite' };
 }
 
 /**
