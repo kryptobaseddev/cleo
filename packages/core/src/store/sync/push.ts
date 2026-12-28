@@ -56,10 +56,15 @@ const SEAL_PASSES = 8;
 /** `_sync_meta` key set while push is paused for a clock ahead of the server's (`cleo doctor`). */
 export const CLOCK_AHEAD_KEY = 'sync.clock_ahead';
 
-/** Uploads one persisted segment; resolves with the server's seq, `duplicate` when it was stored already. */
+/**
+ * Uploads one persisted segment; resolves with the server's seq, `duplicate` when it was stored already, or with
+ * `planRefused`: the server takes nothing new until the workspace has a plan.
+ */
 export type SegmentUploader = (
   segment: PersistedSegment,
-) => Promise<{ readonly seq: number; readonly duplicate: boolean }>;
+) => Promise<
+  { readonly seq: number; readonly duplicate: boolean } | { readonly planRefused: string }
+>;
 
 /** Options for {@link pushStream}. */
 export interface PushStreamOptions {
@@ -102,7 +107,9 @@ export interface PushStreamOptions {
  * - `genesis-pending`: the genesis checkpoint is not stored yet;
  * - `store-behind`: the server holds a later segment of this replica;
  * - `reconcile-pending`: the store rebound at open and has not reconciled
- *   against the stream yet (§1.5 N7, T13335).
+ *   against the stream yet (§1.5 N7, T13335);
+ * - `plan`: the server takes no new changes without a running plan. Segments
+ *   before the refusal may be stored; the rest stay unsent.
  */
 export type PushRefusal =
   | 'schema-missing'
@@ -110,7 +117,8 @@ export type PushRefusal =
   | 'no-genesis'
   | 'genesis-pending'
   | 'store-behind'
-  | 'reconcile-pending';
+  | 'reconcile-pending'
+  | 'plan';
 
 /** What {@link pushStream} did. */
 export interface PushStreamReport {
@@ -271,6 +279,18 @@ export async function pushStream(
   let lastServerSeq: number | null = null;
   for (const seg of unpushedSegments(db, o.stream, o.replica)) {
     const stored = await o.upload(seg);
+    if ('planRefused' in stored) {
+      return empty(o.stream, {
+        refused: stored.planRefused,
+        refusedKind: 'plan',
+        sealed,
+        built,
+        pushed,
+        duplicates,
+        lastServerSeq,
+        held,
+      });
+    }
     markSegmentPushed(db, {
       stream: o.stream,
       replica: o.replica,
