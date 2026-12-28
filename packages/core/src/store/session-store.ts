@@ -2307,6 +2307,49 @@ async function isRecordedHelper(
 }
 
 /**
+ * Whether the session changes hands, so that its exported id alone is no proof (T16276). A helper
+ * inherits the id and the name, so once the program that ran a named session is gone, a caller CLEO
+ * has not seen there takes it over only with an explicit `cleo session resume`.
+ *
+ * Never for a script without an agent program, a session nobody ran yet (a spawned worker's first
+ * write), the program or conversation on record, or a session without a name whose caller gives none.
+ */
+async function needsHandover(
+  session: Session,
+  root: string,
+  keys: readonly TerminalKey[],
+): Promise<boolean> {
+  if (session.status !== 'active') return false;
+  if (!session.agentIdentifier && !session.agentHandle && !callerAgent(keys)) return false;
+  const provider = keys.find((k) => k.kind === 'provider')?.key;
+  const process = keys.find((k) => k.key.startsWith('harness:'))?.key;
+  if (!provider && !process) return false;
+  const stored = (await listSessionBindingKeys([session.id], root)).get(session.id) ?? [];
+  if (process && stored.some((k) => sameProcess(k.key, process))) return false;
+  const conversations = await boundConversations(session.id, root);
+  if (stored.some((k) => bindingProcess(k.key))) {
+    if (provider && conversations.includes(provider)) return false;
+    if (!(await isLeftBehind(session.id, root, keys))) return false;
+    if (conversations.length > 0 || !provider) return true;
+    // Only a process is on record: the conversation of another session here may have started it.
+    return !(
+      (await ownBesideNamed(session, root, keys)) ||
+      (await isDetachedScript(session.id, root, keys))
+    );
+  }
+  if (conversations.length === 0 || !process) return false;
+  if (!provider) return true;
+  // v2026.12.19 recorded a helper's resume like a start: a later one is not the conversation that
+  // started the session. Later releases mark the row they checked.
+  const checked = stored.some((k) => k.source.startsWith('conversation-'));
+  return (
+    !checked &&
+    conversations.every((key) => key === provider) &&
+    (await startingConversation(session, root)) !== provider
+  );
+}
+
+/**
  * Whether a caller in a NEW conversation may act in the session its `CLEO_SESSION_ID` names
  * (T15876). The messages of CLEO name that variable as the way back, and scripts rely on it.
  *
@@ -4336,18 +4379,26 @@ export async function resolveBoundSession(
           if (own?.session.parentSessionId === envId && own.session.agentHandle === agentId)
             return { ...own, via: 'terminal' as const };
         }
-        if (await matchesCaller(byEnv, scope.worktreeRoot, keys, agentId)) {
+        const handover = await needsHandover(byEnv, scope.worktreeRoot, keys);
+        if (!handover && (await matchesCaller(byEnv, scope.worktreeRoot, keys, agentId))) {
           if (byEnv.status === 'active' && options.writeOperation && !options.readOnly)
             await recordActingProcess(envId, scope.worktreeRoot, keys);
           return { session: byEnv, via: 'env' as const };
         }
         if (
+          !handover &&
           (env ?? process.env) === process.env &&
           (await namedFromNewConversation(byEnv, scope.worktreeRoot, keys, options))
         )
           return { session: byEnv, via: 'env' as const };
         // A crossed explicit ID remains a conflict even past the live-session TTL.
         if (options.writeOperation) {
+          if (handover && (await matchesAgent(byEnv, scope.worktreeRoot, keys, agentId)))
+            refuseUnbound(
+              `${options.writeOperation} as ${envId}`,
+              `Cannot ${options.writeOperation} as ${envId}: CLEO has not seen this conversation in that session, and an inherited id does not prove who you are.`,
+              `If you continue its work, take it over with 'cleo session resume ${envId}', then repeat the command. If you are another agent, ${await startOwnSession()}`,
+            );
           const own = await lookupTerminalBinding(scope.worktreeRoot, keys, {
             readOnly: true,
             skipRestart: true,

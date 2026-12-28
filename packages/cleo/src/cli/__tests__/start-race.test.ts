@@ -685,17 +685,22 @@ describe('a worker that starts by name only in the lead’s conversation', () =>
     180_000,
   );
 
-  it('continues a crashed lead whose id is still exported, and leaves the worker its conversation', async () => {
+  it('hands a crashed lead whose id is still exported over by a resume only', async () => {
     const started = await shell('cleo session start --agent lead', {
       CLAUDE_CODE_SESSION_ID: 'race-earlier',
     });
     const lead = started.body.data.id;
     const worker = (await cli('session', 'start', '--agent', 'worker')).body.data.id;
     const exported = (text: string) => shell(text, { CLEO_SESSION_ID: lead });
-    // The exported id is enough: every process of that session is gone (T15876).
-    await leadSwitchesBack('true', lead, exported);
+    // Changed by T16276: a helper inherits the id too, so it no longer hands the session over.
+    const refused = await exported('cleo update T7000 --note inherited');
+    expect(refused.body.error?.codeName, refused.label).toBe('E_SESSION_UNBOUND');
+    expect(refused.body.error.fix, refused.label).toContain(`'cleo session resume ${lead}'`);
+    expect(notes()).not.toContain('inherited');
     const plainly = await cli(...write);
     expect(plainly.body.meta.sessionId, plainly.label).toBe(worker);
+    await leadSwitchesBack(`cleo session resume ${lead}`, lead, exported);
+    expect(session(worker)).toBe('active');
   }, 180_000);
 
   it.each([
@@ -1175,6 +1180,92 @@ describe('a worker that starts by name only in the lead’s conversation', () =>
       },
       180_000,
     );
+
+    it.each([
+      ['claude', 'CLAUDE_CODE_SESSION_ID', 'its conversation'],
+      ['codex', 'CODEX_THREAD_ID', 'its conversation'],
+      ['kimi', 'KIMI_CODE_SESSION_ID', 'its conversation'],
+      ['agy', 'ANTIGRAVITY_CONVERSATION_ID', 'its conversation'],
+      ['claude', 'CLAUDE_CODE_SESSION_ID', 'no conversation'],
+      ['codex', 'CODEX_THREAD_ID', 'no conversation'],
+      ['kimi', 'KIMI_CODE_SESSION_ID', 'no conversation'],
+      ['agy', 'ANTIGRAVITY_CONVERSATION_ID', 'no conversation'],
+    ])(
+      'T16276: after its program ended, an unseen %s conversation (%s) with the inherited id and name needs a resume, with %s on record',
+      async (program, variable, record) => {
+        const lead = await startUnder19();
+        await prepareWork();
+        const wrote = await shell('cleo update T7000 --note lead', {
+          ...named,
+          CLEO_SESSION_ID: lead,
+        });
+        expect(wrote.code, wrote.label).toBe(0);
+        if (record === 'no conversation')
+          query(
+            `UPDATE session_terminal_bindings SET binding_key = substr(binding_key, 1, instr(replace(binding_key, '#', '|'), '|') - 1) || '|session:${lead}' WHERE key_kind = 'harness' RETURNING session_id`,
+          );
+        if (record === 'no conversation')
+          query(
+            "DELETE FROM session_terminal_bindings WHERE key_kind <> 'harness' RETURNING session_id",
+          );
+        const left = query('SELECT binding_key AS k FROM session_terminal_bindings').map((row) =>
+          String(row['k']),
+        );
+        expect(left.some((key) => /^harness:claude:\d+@/.test(key))).toBe(true);
+        expect(left.some((key) => key.includes(conversation))).toBe(record === 'its conversation');
+        const helper = {
+          ...named,
+          CLAUDE_CODE_SESSION_ID: undefined,
+          [variable]: 'race-unseen',
+          CLEO_SESSION_ID: lead,
+        };
+        const before = kept();
+        for (const command of ['update T7000 --note foreign', 'claim T7002', 'session end']) {
+          const refused = await shell(`cleo ${command}`, helper, program);
+          expect(refused.body.error?.codeName, refused.label).toBe('E_SESSION_UNBOUND');
+          expect(refused.body.error.fix, refused.label).toContain(`'cleo session resume ${lead}'`);
+        }
+        expect(kept()).toEqual(before);
+        const taken = await shell(
+          `cleo session resume ${lead} >&2 && cleo update T7000 --note taken`,
+          helper,
+          program,
+        );
+        expect(taken.code, taken.label).toBe(0);
+        expect(taken.body.meta.sessionId, taken.label).toBe(lead);
+      },
+      180_000,
+    );
+
+    it('T16276: a harness without a conversation id does not get a named session by its id, a plain script does', async () => {
+      const lead = await startUnder19();
+      const nobody = { CLAUDE_CODE_SESSION_ID: undefined, CLEO_SESSION_ID: lead };
+      const before = kept();
+      const refused = await shell('cleo update T7000 --note foreign', nobody);
+      expect(refused.body.error?.codeName, refused.label).toBe('E_SESSION_UNBOUND');
+      expect(kept()).toEqual(before);
+      const script = await shell('cleo update T7000 --note script', nobody, 'plainsh');
+      expect(script.code, script.label).toBe(0);
+      expect(script.body.meta.sessionId, script.label).toBe(lead);
+    }, 180_000);
+
+    it('T16276: a helper that is the only conversation on record, bound after the start, is not the holder', async () => {
+      const lead = await startUnder19();
+      query(
+        `UPDATE session_terminal_bindings SET bound_at = strftime('%Y-%m-%dT%H:%M:%fZ', bound_at, '+30 seconds') WHERE session_id = '${lead}' RETURNING session_id`,
+      );
+      const inherited = { ...named, CLEO_SESSION_ID: lead };
+      const before = kept();
+      const refused = await shell('cleo update T7000 --note foreign', inherited);
+      expect(refused.body.error?.codeName, refused.label).toBe('E_SESSION_UNBOUND');
+      expect(kept()).toEqual(before);
+      const taken = await shell(
+        `cleo session resume ${lead} >&2 && cleo update T7000 --note taken`,
+        inherited,
+      );
+      expect(taken.code, taken.label).toBe(0);
+      expect(taken.body.meta.sessionId, taken.label).toBe(lead);
+    }, 180_000);
 
     it.each([
       ['with', true],
@@ -2273,15 +2364,13 @@ console.log(JSON.stringify(tables.map((name) => db.prepare('SELECT * FROM ' + na
 
   it.each([
     ['a write in the same conversation', 'race-worker', 'cleo update T7000 --note restarted'],
-    ['a write in a new conversation', 'race-restarted', 'cleo update T7000 --note restarted'],
     [
-      'a write in a new conversation, with its agent name',
+      'a resume and a write in a new conversation, with its agent name',
       'race-restarted',
-      'cleo update T7000 --note restarted',
+      'cleo session resume $CLEO_SESSION_ID && cleo update T7000 --note restarted',
       'worker',
     ],
     ['a resume in a new conversation', 'race-restarted', 'cleo session resume $CLEO_SESSION_ID'],
-    ['a write without a conversation', undefined, 'cleo update T7000 --note restarted'],
     ['a resume without a conversation', undefined, 'cleo session resume $CLEO_SESSION_ID'],
   ])(
     'T15922: records the process of a killed worker that restarted by its session id alone, by %s',
@@ -2318,6 +2407,14 @@ console.log(JSON.stringify(tables.map((name) => db.prepare('SELECT * FROM ' + na
       const read = await shell('cleo show T7000', caller);
       expect(read.code, read.label).toBe(0);
       expect(bindings()).toEqual(before);
+      // T16276: only its own conversation continues by the id alone; anyone else may have inherited it.
+      if (conversationId !== 'race-worker') {
+        const refused = await shell('cleo update T7000 --note inherited', caller);
+        expect(refused.body.error?.codeName, refused.label).toBe('E_SESSION_UNBOUND');
+        expect(refused.body.error.fix, refused.label).toContain(`'cleo session resume ${worker}'`);
+        expect(notes()).not.toContain('inherited');
+        expect(bindings()).toEqual(before);
+      }
 
       // One command in the new process, then a long silent build.
       const restarted = shell(
@@ -2349,16 +2446,13 @@ console.log(JSON.stringify(tables.map((name) => db.prepare('SELECT * FROM ' + na
         writeFileSync(join(root, 'stop'), '');
         const done = await restarted;
         expect(done.code, done.label).toBe(137);
-        // Said once, by the write that continues the session in another conversation.
-        const said = done.label.split(`CLEO_SESSION_ID names session ${worker} (agent 'worker'`);
-        const continued = conversationId === 'race-restarted' && act.startsWith('cleo update');
-        expect(said.length - 1, done.label).toBe(continued ? 1 : 0);
       }
       expect(notes()).toContain('still');
       expect(await isSessionProvenGone(worker, root)).toBe(true);
       // Restarts replace the dead process instead of piling up rows.
       const rows = bindings().length;
-      const again = await shell('cleo update T7000 --note again', caller);
+      const resume = conversationId ? '' : 'cleo session resume $CLEO_SESSION_ID >&2 && ';
+      const again = await shell(`${resume}cleo update T7000 --note again`, caller);
       expect(again.code, again.label).toBe(0);
       expect(bindings()).toHaveLength(rows);
       // With the last process gone too, the lease is free.
