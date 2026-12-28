@@ -8,6 +8,8 @@
 #                   this script stores build output, and only a plain --build of main fills the rest.
 # <root>/jobs/<id>/ spec, logs, results. For a commit that is not on GitHub this is a link into memory
 #                   (/run): a restart clears it, and a timer of the job removes it (see cmd_sweep).
+# <root>/vms/<id>   name of the job's VM. Its disk, with a clone of the commit, outlives a restart, so the
+#                   record stays until the VM is proven gone; "host.sh reap" removes what a dead job left.
 #
 # Without OWN_SLOTS a job takes a place in the host's shared queue, whose program, locks and limits
 # belong to other projects. With OWN_SLOTS it uses CLEO's own slots (slots.py).
@@ -16,7 +18,8 @@ set -uo pipefail
 ROOT=${CLEO_REMOTE_ROOT:-/srv/cleo}
 MIRROR=$ROOT/mirror.git
 CACHE=$ROOT/cache
-RAM=/run/cleo-remote
+VMS=$ROOT/vms
+RAM=${CLEO_REMOTE_RAM:-/run/cleo-remote}
 RUN_TIMEOUT=2700
 PRIVATE_LOG_MINUTES=120 PRIVATE_START_MINUTES=15
 ADMIT_MIN_AVAIL_GIB=0 ADMIT_MAX_CI_VMS=-1 WATCHDOG_MIN_AVAIL_GIB=0 QEMU_OOM_SCORE_ADJ=0 MAX_AGENT_VMS=1
@@ -29,7 +32,29 @@ if [ -n "${OWN_SLOTS:-}" ]; then DEFAULT_MEM=$SLOT_MEM_GIB; else DEFAULT_MEM=8; 
 die() { echo "remote host: $*" >&2; exit 2; }
 stamp() { date -u +%FT%TZ; }
 avail_gib() { awk '/^MemAvailable:/ { printf "%d", $2 / 1048576 }' /proc/meminfo; }
-vm_exists() { incus info "$1" </dev/null >/dev/null 2>&1; }
+
+# Deletes the VM recorded for job <id>. True only when a VM list that was really read does not have it.
+drop_vm() {
+  local record=$VMS/$1 vm list
+  [ -e "$record" ] || return 0
+  vm=$(cat "$record") && [ -n "$vm" ] || return 1
+  timeout -k 5 60 incus delete -f "$vm" </dev/null >/dev/null 2>&1
+  list=$(timeout -k 5 60 incus list -c n --format csv </dev/null 2>/dev/null) || return 1
+  ! grep -qxF -- "$vm" <<< "$list" && rm -f "$record"
+}
+
+# After a start of the host, every few minutes and with every new job: VMs whose job has no process, and
+# job folders whose client died before "prepare".
+if [ "${1:-}" = reap ]; then
+  for record in "$VMS"/*; do
+    [ -e "$record" ] || continue
+    id=${record##*/}
+    if [ -e "$ROOT/jobs/$id/alive" ] && ! flock -x -n "$ROOT/jobs/$id/alive" true; then continue; fi
+    drop_vm "$id" || echo "VM of $id is not proven gone"
+  done
+  find "$ROOT/jobs" -mindepth 1 -maxdepth 1 -type d -mmin +60 ! -exec test -e {}/started \; -exec rm -rf {} +
+  exit 0
+fi
 
 ACTION=${1:-} ID=${2:-}
 [[ "$ID" =~ ^[a-z0-9][a-z0-9-]{2,60}$ ]] || die "bad job id"
@@ -53,6 +78,9 @@ cmd_prepare() {
   umask 022 # the unprivileged user in the VM reads both repositories; the job folder itself stays closed
   find "$ROOT/jobs" -mindepth 1 -maxdepth 1 \( -xtype l -o -type d -mtime +7 \) -exec rm -rf {} + 2>/dev/null
   sed -i "s/^MEM_GIB=.*/MEM_GIB=$MEM/" "$DIR/spec.env"
+  # The copy that cron runs (see the guide).
+  cp "$DIR/host.sh" "$ROOT/host.sh.$ID" && mv "$ROOT/host.sh.$ID" "$ROOT/host.sh"
+  bash "$ROOT/host.sh" reap >&2
   on_github || flock "$MIRROR/fetch.lock" timeout -k 10 600 git -C "$MIRROR" fetch -q --prune origin </dev/null
   if on_github; then echo PUBLIC; return; fi
   install -d -m 700 "$RAM" && cp -a "$DIR" "$RAM/$ID" && rm -rf "$DIR" && ln -s "$RAM/$ID" "$DIR" \
@@ -67,12 +95,11 @@ cmd_prepare() {
 # Every minute for a private job: nothing of it stays once no process of the job lives. An unstarted
 # job gets the time of a push, finished logs the time to be fetched.
 cmd_sweep() {
-  is_private && flock -x -n "$DIR/alive" true || return 0
+  is_private && flock -x -n "$DIR/alive" true && drop_vm "$ID" || return 0
   local keep=0 file=$DIR/private
   if [ -f "$DIR/manifest.json" ]; then keep=$PRIVATE_LOG_MINUTES file=$DIR/manifest.json
   elif [ ! -f "$DIR/started" ]; then keep=$PRIVATE_START_MINUTES; fi
   [ $(( $(date +%s) - $(stat -c %Y "$file") )) -ge $((keep * 60)) ] || return 0
-  [ ! -s "$DIR/vm" ] || timeout -k 5 60 incus delete -f "$(cat "$DIR/vm")" </dev/null >/dev/null 2>&1
   remove_job
 }
 
@@ -92,6 +119,7 @@ cmd_cancel() {
 # The client has the results.
 cmd_release() {
   [ -f "$DIR/manifest.json" ] || die "job $ID is not finished"
+  drop_vm "$ID" || die "the VM of $ID is not proven gone; the host tries again"
   if is_private; then remove_job; echo REMOVED; else echo KEPT; fi
 }
 
@@ -167,25 +195,24 @@ native_key() {
 cmd_run() {
   local vm=$1 t0=$2 exec_pid="" result=99 deleted=unknown evicted=0
   exec 9>>"$DIR/alive"; flock -s 9
-  echo "$vm" > "$DIR/vm"
+  mkdir -p "$VMS" && echo "$vm" > "$VMS/$ID" && sync "$VMS/$ID" || { echo "no VM record"; exit 4; }
   echo "HOST_START $(stamp) job=$ID sha=$SHA vm=$vm"
 
   # shellcheck disable=SC2329 # called by the trap
   cleanup() {
     trap - EXIT; trap '' TERM INT HUP
     [ -z "$exec_pid" ] || kill "$exec_pid" 2>/dev/null
-    if [ "$evicted" = 0 ] && vm_exists "$vm"; then
+    if [ "$evicted" = 0 ] && incus info "$vm" </dev/null >/dev/null 2>&1; then
       timeout -k 5 60 incus exec "$vm" -- tar czf /root/results.tgz -C /root/results . </dev/null >/dev/null 2>&1
       timeout -k 5 60 incus file pull "$vm/root/results.tgz" "$DIR/results.tgz" </dev/null >/dev/null 2>&1 \
         && mkdir -p "$DIR/results" && tar xzf "$DIR/results.tgz" --no-same-owner -C "$DIR/results" && rm -f "$DIR/results.tgz"
     fi
-    for pause in 5 10 20 0; do
-      vm_exists "$vm" || break
-      timeout -k 5 60 incus delete -f "$vm" </dev/null >/dev/null 2>&1
-      vm_exists "$vm" || break
+    deleted=false
+    for pause in 0 5 10 20; do
       sleep "$pause"
+      if drop_vm "$ID"; then deleted=true; break; fi
     done
-    if vm_exists "$vm"; then deleted=false; echo "VM_DELETE_FAILED $vm"; else deleted=true; fi
+    [ "$deleted" = true ] || echo "VM_DELETE_FAILED $vm"
     rm -rf "$DIR/private.git"
     echo "HOST_END $(stamp) exit=$result vmDeleted=$deleted"
     manifest "$vm" "$deleted" "$result" "$t0"
@@ -205,7 +232,7 @@ cmd_run() {
 
   # Ephemeral, and it powers itself off: a VM is removed even when this script is killed.
   local tb; tb=$(date +%s)
-  if ! { timeout -k 5 300 incus init "$VM_IMAGE" "$vm" --vm --ephemeral -c limits.memory="${MEM}GiB" -c limits.cpu="$CPUS" </dev/null >/dev/null \
+  if ! { timeout -k 5 300 incus init "$VM_IMAGE" "$vm" --vm --ephemeral -c boot.autostart=false -c limits.memory="${MEM}GiB" -c limits.cpu="$CPUS" </dev/null >/dev/null \
     && incus config device add "$vm" cache disk source="$CACHE" "${cache[@]}" </dev/null >/dev/null \
     && incus config device add "$vm" mirror disk source="$MIRROR" path="$MIRROR" readonly=true </dev/null >/dev/null; }; then
     echo BOOT_FAILED; result=4; exit 4

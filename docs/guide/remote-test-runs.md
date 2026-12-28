@@ -36,6 +36,12 @@ A commit GitHub does not have goes only to the host, into a repository of that o
 is in the memory of the host, so a restart clears it. The commit is deleted when the job ends, and its
 build output is never stored for later jobs.
 
+The disk of the job's machine holds a clone of the commit, and a restart does not clear that. So the name
+of the machine is recorded in `/srv/cleo/vms` before it is created. The record, the job's folder and its
+timer stay until a list of machines, really read from the host, no longer has it. Until then the host tries
+again: every minute by the job's timer, and every 5 minutes by `host.sh reap`, also after a restart. That
+clean-up runs with every new job too, and `run` does not report a job as removed before it is.
+
 Logs quote code, so they go too: right after `run` or `run wait` has a complete, readable copy. If that
 never happens, the host removes the folder by itself. A timer of the job checks every minute whether a
 process of the job still lives:
@@ -86,7 +92,15 @@ CLEO_REMOTE_HOSTS="name=user@address other=user@address"
 
 Each host needs `/srv/cleo` with `mirror.git` (a bare mirror of the public repository: branches and pull
 request heads, `gc.auto=0`), empty `cache` and `jobs` folders, and `host.env`. The scripts travel with
-every job, so there is nothing else to install or update. `host.env` sets:
+every job, and every job refreshes `/srv/cleo/host.sh`, the copy for the clean-up. Install that clean-up
+once per host, as `/etc/cron.d/cleo-remote`:
+
+```
+PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+*/5 * * * * root bash /srv/cleo/host.sh reap >/dev/null 2>&1
+```
+
+Without it, machines left behind by a restart stay until the next job is sent. `host.env` sets:
 
 | Name | Meaning |
 |---|---|
