@@ -422,6 +422,20 @@ describe('MemoryHandler (brain.db backed)', () => {
     });
   });
 
+  it.each([
+    ['pattern.store', { pattern: 'Search, then fetch', context: 'Lookup' }, memoryPatternStore],
+    ['learning.store', { insight: 'Search, then fetch', source: 'manual' }, memoryLearningStore],
+  ])('mutate: %s passes the named source document to core (T16179)', async (op, params, store) => {
+    vi.mocked(store).mockResolvedValue({ success: true, data: { id: 'E001' } });
+
+    await handler.mutate(op, { ...params, linkedDoc: 'origin-design' });
+
+    expect(store).toHaveBeenCalledWith(
+      expect.objectContaining({ linkedDoc: 'origin-design' }),
+      '/mock/project',
+    );
+  });
+
   // =========================================================================
   // Mutate: memory.pattern.store
   // =========================================================================

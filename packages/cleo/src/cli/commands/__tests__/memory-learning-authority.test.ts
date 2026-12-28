@@ -15,6 +15,7 @@ import * as graph from '@cleocode/core/memory/graph-auto-populate';
 import { storeLearning } from '@cleocode/core/memory/learnings';
 import { storePattern } from '@cleocode/core/memory/patterns';
 import { captureProjectScope, worktreeScope } from '@cleocode/core/project-scope';
+import { createAttachmentStore } from '@cleocode/core/store/attachment-store';
 import { awaitBackgroundOps } from '@cleocode/core/store/background-ops';
 import {
   _resetDualScopeDbCache,
@@ -549,6 +550,47 @@ describe('origin of a CLI memory write (T16078)', () => {
       const envelope = await run(storeArgs('A named origin must exist', '--linked-task', task));
       expect(envelope).toMatchObject({ success: false, error: { codeName } });
       expect(db.prepare('SELECT id FROM main.brain_learnings').all()).toEqual([]);
+    });
+  });
+
+  describe.each([
+    ['learning', 'brain_learnings'],
+    ['pattern', 'brain_patterns'],
+  ])('--doc on a %s (T16179)', (type, table) => {
+    const storeWithDoc = (reference: string) =>
+      run(storeArgs('Read the design before changing the store', '--doc', reference).with(2, type));
+
+    it.each(['slug', 'id', 'sha256'] as const)('links the document named by %s', async (by) => {
+      await scoped(async () => {
+        const store = createAttachmentStore();
+        const { id, sha256 } = await store.put(
+          Buffer.from('# Design', 'utf8'),
+          { kind: 'blob', storageKey: '', mime: 'text/markdown', size: 8 },
+          'task',
+          'T1',
+          'memory-doc-test',
+          project,
+          { slug: 'origin-design', type: 'note' },
+        );
+        const envelope = await storeWithDoc({ slug: 'origin-design', id, sha256 }[by]);
+        expect(envelope).toMatchObject({ success: true });
+        expect(
+          db
+            .prepare('SELECT to_id, edge_type FROM main.brain_page_edges WHERE from_id = ?')
+            .all(`${type}:${envelope.data.id}`),
+        ).toContainEqual({ to_id: `llmtxt:${sha256}`, edge_type: 'derived_from' });
+      });
+    });
+
+    it('refuses an unknown document and stores nothing', async () => {
+      vi.spyOn(exits, 'settleThenExit').mockRejectedValue(new Error('exit after refusal'));
+      await scoped(async () => {
+        expect(await storeWithDoc('no-such-doc')).toMatchObject({
+          success: false,
+          error: { codeName: 'E_NOT_FOUND' },
+        });
+        expect(db.prepare(`SELECT id FROM main.${table}`).all()).toEqual([]);
+      });
     });
   });
 

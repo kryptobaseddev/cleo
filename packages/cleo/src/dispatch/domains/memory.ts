@@ -1804,6 +1804,7 @@ export class MemoryHandler implements DomainHandler {
               mitigation: paramString(params, 'mitigation'),
               examples: paramStringArray(params, 'examples'),
               successRate: paramNumber(params, 'successRate'),
+              linkedDoc: paramString(params, 'linkedDoc'),
             },
             projectRoot,
           );
@@ -1831,6 +1832,7 @@ export class MemoryHandler implements DomainHandler {
               actionable: paramBool(params, 'actionable'),
               application: paramString(params, 'application'),
               applicableTypes: paramStringArray(params, 'applicableTypes'),
+              linkedDoc: paramString(params, 'linkedDoc'),
             },
             projectRoot,
           );

@@ -996,6 +996,8 @@ export interface MemoryPatternStoreParams {
   successRate?: number;
   /** Origin tag (e.g. `auto`, `agent`). Routes source confidence. */
   source?: string;
+  /** Source document by slug, id or SHA-256; an unknown one is refused and nothing is stored. */
+  linkedDoc?: string;
 }
 /** Result of `memory.pattern.store`. */
 export interface MemoryPatternStoreResult {
@@ -1025,6 +1027,8 @@ export interface MemoryLearningStoreParams {
   application?: string;
   /** Types/domains this learning applies to. */
   applicableTypes?: string[];
+  /** Source document by slug, id or SHA-256; an unknown one is refused and nothing is stored. */
+  linkedDoc?: string;
 }
 /** Result of `memory.learning.store`. */
 export interface MemoryLearningStoreResult {

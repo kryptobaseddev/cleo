@@ -112,6 +112,11 @@ const storeCommand = defineCommand({
       type: 'string',
       description: 'Task ID to link this memory to',
     },
+    doc: {
+      type: 'string',
+      description:
+        'Source document by slug, id or SHA-256; an unknown one is refused and nothing is stored',
+    },
     json: {
       type: 'boolean',
       description: 'Output as JSON',
@@ -147,6 +152,7 @@ const storeCommand = defineCommand({
           context: args.context || 'Unspecified context',
           impact: args.impact as string | undefined,
           examples: linkedTask ? [linkedTask] : [],
+          linkedDoc: args.doc,
         },
         { command: 'memory', operation: 'memory.pattern.store' },
       );
@@ -161,6 +167,7 @@ const storeCommand = defineCommand({
           confidence: args.confidence !== undefined ? parseFloat(args.confidence) : 0.5,
           actionable: !!args.actionable,
           applicableTypes: linkedTask ? [linkedTask] : [],
+          linkedDoc: args.doc,
         },
         { command: 'memory', operation: 'memory.learning.store' },
       );
