@@ -421,9 +421,7 @@ describe('T14516 — stable dependencies are installable before the CLI reaches 
     const stableBudget = budgetOf(
       `payload --version ${VERSION} --dist-tag latest --before-package cleo --output-dir /tmp/stable-dependencies`,
     );
-    expect(rcBudget).toBe(
-      'budget POSTDEPLOY_TIMEOUT_MS=1800000 POSTDEPLOY_INTERVAL_MS=15000',
-    );
+    expect(rcBudget).toBe('budget POSTDEPLOY_TIMEOUT_MS=1800000 POSTDEPLOY_INTERVAL_MS=15000');
     expect(stableBudget).toBe(rcBudget);
     // Shared, not copied: the literal budget appears exactly once in the step.
     expect(publishStep.run.split('POSTDEPLOY_TIMEOUT_MS=1800000')).toHaveLength(2);
