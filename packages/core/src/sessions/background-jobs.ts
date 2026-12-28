@@ -42,7 +42,7 @@ import { CleoError } from '../errors.js';
 import { atomicWriteJson } from '../store/atomic.js';
 import { withLock } from '../store/lock.js';
 import { probePidLiveness } from '../store/pid-alive.js';
-import { readProcessEntry } from './terminal-identity.js';
+import { readProcessRow } from './terminal-identity.js';
 
 export { BACKGROUND_JOBS_FILE };
 
@@ -125,7 +125,8 @@ export const hostBackgroundJobProbe: BackgroundJobProbe = {
     return state === 'unknown' ? null : state === 'alive';
   },
   // shortcut: ps resolves starts to seconds, use kernel timestamps for subsecond PID recycling.
-  startedAt: (pid) => readProcessEntry(pid)?.startedAt ?? null,
+  // The row read waits once longer for a slow `ps`: a busy machine must not hide a live job (T16110).
+  startedAt: (pid) => readProcessRow(pid)?.entry.startedAt ?? null,
   bootAtMs() {
     return Date.now() - uptime() * 1000;
   },

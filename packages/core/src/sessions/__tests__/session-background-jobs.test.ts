@@ -67,6 +67,31 @@ describe('background job registry (T14923)', () => {
     expect(onDisk.jobs[0].id).toBe(job.id);
   });
 
+  it.skipIf(process.platform === 'win32')(
+    'T16110: a live job reads as running when ps takes longer than a second',
+    async () => {
+      const slow = join(root, 'ps');
+      writeFileSync(slow, '#!/bin/sh\nsleep 1.5\nPATH=/usr/bin:/bin\nexec ps "$@"\n', {
+        mode: 0o755,
+      });
+      vi.stubEnv('PATH', `${root}:${process.env['PATH']}`);
+      try {
+        const job = await registerBackgroundJob(root, {
+          command: 'watch',
+          purpose: 'p',
+          restartHint: 'r',
+          pid: process.pid,
+          sessionId: 'ses_a',
+        });
+        expect(job.pidStart).toEqual(expect.any(String));
+        expect(await listBackgroundJobs(root)).toMatchObject([{ id: job.id, state: 'running' }]);
+      } finally {
+        vi.unstubAllEnvs();
+      }
+    },
+    20_000,
+  );
+
   it('refuses a job without a restart hint', async () => {
     await expect(
       registerBackgroundJob(root, {
