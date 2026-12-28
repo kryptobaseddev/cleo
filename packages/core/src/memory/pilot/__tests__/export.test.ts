@@ -11,17 +11,16 @@ import {
   existsSync,
   mkdirSync,
   mkdtempSync,
-  readdirSync,
   readFileSync,
   rmSync,
-  statSync,
   writeFileSync,
 } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { dirname, join } from 'node:path';
+import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { inspect } from 'node:util';
 import type { TableScope } from '@cleocode/contracts';
+import type { MemoryCarriedRow } from '@cleocode/contracts/memory/akb-export.js';
 import type {
   MemoryExportReport,
   MemoryTableDigest,
@@ -396,50 +395,15 @@ describe('the source', () => {
   });
 });
 
-describe('the rows file', () => {
-  it('holds the carried rows only, for its owner only', () => {
-    const rowsPath = join(emptyDir(), 'rows.jsonl');
-    const report = exportMemoryTables(stores.paths.project, 'project', { rowsPath });
-    expect(readdirSync(dirname(rowsPath))).toEqual(['rows.jsonl']);
-    if (process.platform !== 'win32') expect(statSync(rowsPath).mode & 0o777).toBe(0o600);
-    const lines = readFileSync(rowsPath, 'utf8').trimEnd().split('\n');
-    const rows = lines.map(
-      (line) =>
-        JSON.parse(line) as { table: string; cells: Record<string, [string, string] | null> },
-    );
-    for (const { table, carried } of report.tables) {
-      expect(rows.filter((row) => row.table === table).length, table).toBe(carried?.rows ?? 0);
-    }
-    const note = stores.named.project.get('brain_sticky_notes:current')?.inserted;
-    expect(rows.map(({ cells }) => cells['content'])).toContainEqual(['text', note?.['content']]);
-  });
-
-  it('is refused in a git repository and over another file, and removed on failure', () => {
-    const repository = emptyDir();
-    mkdirSync(join(repository, '.git'));
-    mkdirSync(join(repository, 'inner'));
-    const run = (rowsPath: string) => () =>
-      exportMemoryTables(stores.paths.project, 'project', { rowsPath });
-    expect(run(join(repository, 'inner', 'rows.jsonl'))).toThrow(/git repository/);
-    expect(readdirSync(join(repository, 'inner'))).toEqual([]);
-
-    for (const name of ['rows.jsonl', 'rows.jsonl.partial']) {
-      const taken = join(emptyDir(), name);
-      writeFileSync(taken, 'mine');
-      const rowsPath = join(dirname(taken), 'rows.jsonl');
-      // The store does not exist either: the file is refused before it is opened.
-      const early = () => exportMemoryTables(join(root, 'no-store.db'), 'project', { rowsPath });
-      expect(early).toThrow(`${name} already exists. Remove it if no export is running.`);
-      expect(readFileSync(taken, 'utf8')).toBe('mine');
-      expect(readdirSync(dirname(taken))).toEqual([name]);
-    }
-
-    const dir = emptyDir();
-    during.table = 'brain_decisions';
-    during.run = () => {
-      throw new Error('stopped');
-    };
-    expect(run(join(dir, 'rows.jsonl'))).toThrow('stopped');
-    expect(readdirSync(dir)).toEqual([]);
-  });
+it('hands out the carried rows only, as they are stored', () => {
+  const rows: MemoryCarriedRow[] = [];
+  const report = exportMemoryTables(stores.paths.project, 'project', (row) => rows.push(row));
+  for (const { table, carried } of report.tables) {
+    expect(rows.filter((row) => row.table === table).length, table).toBe(carried?.rows ?? 0);
+  }
+  const note = stores.named.project.get('brain_sticky_notes:current')?.inserted;
+  const contents = rows.flatMap(({ cells }) => cells.filter(({ column }) => column === 'content'));
+  expect(contents.map(({ value }) => Buffer.from(value as Uint8Array).toString())).toContain(
+    note?.['content'],
+  );
 });

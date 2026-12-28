@@ -100,7 +100,7 @@ interface Source {
 
 function sourceOf(store: string): Source {
   const rows: MemoryCarriedRow[] = [];
-  const report = exportMemoryTables(store, 'project', { onRow: (row) => rows.push(row) });
+  const report = exportMemoryTables(store, 'project', (row) => rows.push(row));
   return { report, rows, plan: planAkbEntries(rows, scopeOf('project')) };
 }
 

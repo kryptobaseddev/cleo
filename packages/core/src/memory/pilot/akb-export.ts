@@ -263,7 +263,7 @@ export async function exportMemoryToAkb({
       // The loader has checked the home and the folder by now.
       removeAbandoned(target);
       const rows: MemoryCarriedRow[] = [];
-      report = exportMemoryTables(storePath, scope.scope, { onRow: (row) => rows.push(row) });
+      report = exportMemoryTables(storePath, scope.scope, (row) => rows.push(row));
       plan = planAkbEntries(rows, scope);
       await writeMemoryEntries(engine, store, scope, plan.entries);
       index = await store.searchIndex(memoryReader(scope, 'personal'));

@@ -70,7 +70,7 @@ async function phases(storePath, file) {
   const engine = loadAkbEngine('akb');
   const rows = [];
   const report = await timed('read', () =>
-    exportMemoryTables(storePath, 'global', { onRow: (row) => rows.push(row) }),
+    exportMemoryTables(storePath, 'global', (row) => rows.push(row)),
   );
   const plan = await timed('plan', () => planAkbEntries(rows, scope));
   const store = await engine.openForExport(file, { schema: MEMORY_AKB_SCHEMA });

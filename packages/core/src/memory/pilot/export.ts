@@ -22,17 +22,6 @@
  * @module memory/pilot/export
  */
 
-import {
-  closeSync,
-  fsyncSync,
-  linkSync,
-  lstatSync,
-  openSync,
-  realpathSync,
-  unlinkSync,
-  writeFileSync,
-} from 'node:fs';
-import { basename, dirname, join, resolve } from 'node:path';
 import type { DatabaseSync } from 'node:sqlite';
 import type { TableScope } from '@cleocode/contracts';
 import { ExitCode } from '@cleocode/contracts/exit-codes.js';
@@ -45,7 +34,6 @@ import type {
   MemoryTableDigest,
   MemoryTablePlan,
 } from '@cleocode/contracts/memory/table-plan.js';
-import { gitRootOf } from '../../doctor/system-health.js';
 import { CleoError } from '../../errors.js';
 import { combineDigests, rowDigest } from '../../store/migration-safety.js';
 import { openCleoDbSnapshot } from '../../store/open-cleo-db.js';
@@ -171,7 +159,7 @@ function* rowsOf(
 }
 
 /**
- * One line of the rows file: each cell is `null` or `[type, value]`, and bytes are base64.
+ * A row as one line of text: each cell is `null` or `[type, value]`, and bytes are base64.
  *
  * @param table - The physical name.
  * @param cells - The cells of one row.
@@ -203,8 +191,11 @@ function readCell(column: string, cell: unknown): Cell {
       return { column, type: 'text', value: Buffer.from(value, 'base64') };
     if (type === 'blob') return { column, type, value: Buffer.from(value, 'base64') };
   }
-  // @sync-invariant none:input-shape a line that no rows file holds; nothing is written
-  throw new CleoError(ExitCode.VALIDATION_ERROR, `The cell ${column} is not one of a rows file`);
+  // @sync-invariant none:input-shape a line that rowLine did not write; nothing is written
+  throw new CleoError(
+    ExitCode.VALIDATION_ERROR,
+    `The cell ${column} is not one that rowLine writes`,
+  );
 }
 
 /**
@@ -228,8 +219,8 @@ export function readRowLine(line: string): MemoryCarriedRow {
     const cells = Object.entries(row.cells).map(([column, cell]) => readCell(column, cell));
     return { table: row.table, cells };
   }
-  // @sync-invariant none:input-shape a line that no rows file holds; nothing is written
-  throw new CleoError(ExitCode.VALIDATION_ERROR, 'The line is not a row of a rows file');
+  // @sync-invariant none:input-shape a line that rowLine did not write; nothing is written
+  throw new CleoError(ExitCode.VALIDATION_ERROR, 'The line is not one that rowLine writes');
 }
 
 /**
@@ -245,41 +236,32 @@ export function cellsDigest(cells: readonly Cell[]): string {
   );
 }
 
-/**
- * Create the rows file, for its owner only, under a temporary name beside its
- * own. Refuses when either name is taken: a killed process leaves its `.partial`
- * file, private rows included, until someone removes it.
- */
-function createRowsFile(path: string): { path: string; partial: string; fd: number } {
-  const full = resolve(path);
-  const real = join(realpathSync(dirname(full)), basename(full));
-  const repository = gitRootOf(dirname(real));
-  if (repository !== null) {
-    throw new CleoError(
-      ExitCode.INVALID_INPUT,
-      `The rows hold private text and may not be written into the git repository ${repository}`,
-      { fix: 'Pass a path outside every git repository.' },
-    );
-  }
-  const partial = `${real}.partial`;
-  for (const taken of [real, partial]) {
-    if (!lstatSync(taken, { throwIfNoEntry: false })) continue;
-    throw new CleoError(
-      ExitCode.INVALID_INPUT,
-      `${taken} already exists. Remove it if no export is running.`,
-      { fix: 'Remove the file, or pass another path.' },
-    );
-  }
-  return { path: real, partial, fd: openSync(partial, 'wx', 0o600) };
-}
-
 const rowSet = (digests: readonly string[]): MemoryRowSet => ({
   rows: digests.length,
   digest: combineDigests(digests),
 });
 
-/** Read one store, and hand over each carried row. */
-function readStore(
+/**
+ * Count and digest every memory and document table of one store, from one
+ * consistent snapshot, without writing to it.
+ *
+ * Rows are streamed; only one digest per row of the current table is kept.
+ *
+ * @param storePath - The `cleo.db` to read.
+ * @param scope - Which of the two stores it is.
+ * @param onRow - Is given each carried row. They hold private text. Rows that
+ *   stay in SQLite are not handed out.
+ * @returns The digests, and everything they do not cover. Private: see the module.
+ * @throws {CleoError} When a table without a plan holds rows or cannot be read, or when a
+ *   planned table is missing.
+ * @example
+ * ```ts
+ * const before = exportMemoryTables(path, 'project');
+ * before.tables.find(({ table }) => table === 'brain_decisions')?.rows;
+ * ```
+ * @task T16117
+ */
+export function exportMemoryTables(
   storePath: string,
   scope: TableScope,
   onRow?: (row: MemoryCarriedRow) => void,
@@ -311,53 +293,5 @@ function readStore(
     return { scope, tables, leftOut };
   } finally {
     snapshot.close();
-  }
-}
-
-/**
- * Count and digest every memory and document table of one store, from one
- * consistent snapshot, without writing to it.
- *
- * Rows are streamed; only one digest per row of the current table is kept.
- *
- * @param storePath - The `cleo.db` to read.
- * @param scope - Which of the two stores it is.
- * @param options - `rowsPath` also writes the carried rows there as JSON lines,
- *   readable by the owner only. `onRow` is given each of them instead, and no
- *   file is made. They hold private text. Rows that stay in SQLite are left out.
- * @returns The digests, and everything they do not cover. Private: see the module.
- * @throws {CleoError} When a table without a plan holds rows or cannot be read, when a planned
- *   table is missing, or when `rowsPath` lies in a git repository or is taken.
- * @example
- * ```ts
- * const before = exportMemoryTables(path, 'project');
- * before.tables.find(({ table }) => table === 'brain_decisions')?.rows;
- * ```
- * @task T16117
- */
-export function exportMemoryTables(
-  storePath: string,
-  scope: TableScope,
-  options:
-    | { readonly rowsPath: string }
-    | { readonly onRow?: (row: MemoryCarriedRow) => void } = {},
-): MemoryExportReport {
-  if (!('rowsPath' in options)) return readStore(storePath, scope, options.onRow);
-  const file = createRowsFile(options.rowsPath);
-  let open = true;
-  try {
-    const report = readStore(storePath, scope, ({ table, cells }) =>
-      writeFileSync(file.fd, rowLine(table, cells)),
-    );
-    // A late write error shows here, before the file gets its final name.
-    fsyncSync(file.fd);
-    open = false;
-    closeSync(file.fd);
-    // Unlike a rename, a link never replaces a file that is already there.
-    linkSync(file.partial, file.path);
-    return report;
-  } finally {
-    if (open) closeSync(file.fd);
-    unlinkSync(file.partial);
   }
 }
