@@ -73,12 +73,12 @@ to manage devices and see which coding agents are working.
 | **What you get** | Tasks, memory, docs, code intelligence and multi-agent work | Your projects, devices and live agents in one place |
 | **Account** | None | `cleo login nexus`, or sign in at cleocode.dev |
 
-Inside a project, `cleo login nexus` offers to back that project up, encrypted, to
-your Cleo Nexus account. An agent that runs it without a terminal links and
-uploads the project without being asked.
+Inside a project, `cleo login nexus` asks whether to link that project and upload
+an encrypted copy to your Cleo Nexus account. When an agent runs it without a
+terminal, it does both without asking.
 
-Cleo works fully without Nexus. Machines that run only Cleo don't talk to each
-other across networks.
+Cleo works fully without Nexus. Each machine then keeps its own projects, tasks
+and memory, and Cleo doesn't sync them between machines.
 
 ## Your first task
 

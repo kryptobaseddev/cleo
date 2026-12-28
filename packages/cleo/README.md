@@ -27,7 +27,7 @@ cleo saga create --title "Ship the auth hardening" --acceptance "login is rate l
 cleo next
 ```
 
-To see your projects and coding agents on the web and on your phone, run `cleo login nexus` and open [Cleo Nexus](https://cleocode.dev/overview). Inside a project it offers to back that project up, encrypted, to your Cleo Nexus account. The local CLI works without an account.
+To see your projects and coding agents on the web and on your phone, run `cleo login nexus` and open [Cleo Nexus](https://cleocode.dev/overview). Inside a project it asks whether to link that project and upload an encrypted copy to your Cleo Nexus account. The local CLI works without an account.
 
 ## Finding commands
 
