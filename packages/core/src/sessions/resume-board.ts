@@ -3691,22 +3691,30 @@ async function recordedWorkers(projectRoot: string): Promise<number | null> {
  * `settleCount` puts their count into the fit, where optional text gives way to it.
  */
 async function fitHeldWork(
-  projectRoot: string,
+  held: HeldWork,
   uncut: LeadViewSource,
   liveLead: string | undefined,
   ownerWait: ResumeLeadCheckpointAge['ownerWait'],
   fitLeadView: (source: LeadViewSource) => ResumeLeadView,
   settleCount = !!uncut.brief,
 ) {
-  const { readHeldWork, previewHeldWork, rankHolders, leadDecidesLine } = await import(
-    './orphan-recovery.js'
-  );
-  const all = await readHeldWork(projectRoot);
-  if (all.unknownHolders)
-    all.unknownHolders.holders = rankHolders(
-      all.unknownHolders.holders,
-      new Set(uncut.inFlight.map(({ id }) => id)),
-    );
+  const { previewHeldWork, rankHolders, leadDecidesLine } = await import('./orphan-recovery.js');
+  const all = { ...held };
+  if (all.unknownHolders) {
+    // What T16207 adds takes only spare bytes, later: running holders, lapse times, their count.
+    const { lapsedTasks: _, ...unknown } = all.unknownHolders;
+    const quiet = unknown.holders.filter((row) => !row.running);
+    const named = new Set(quiet.flatMap(({ tasks }) => tasks).map(({ id }) => id));
+    const holders = rankHolders(quiet, named).map((row) => ({
+      ...row,
+      tasks: row.tasks.map((task) =>
+        task.takeOver ? { id: task.id, takeOver: task.takeOver } : task,
+      ),
+    }));
+    all.unknownHolders = holders.length
+      ? { ...unknown, count: holders.length, holders }
+      : undefined;
+  }
   if (liveLead) markLiveLead(all, leadDecidesLine(liveLead));
   const { crashedSessions, unknownHolders } = all;
   const fit = (source: LeadViewSource) => ({ source, floor: fitLeadView(source) });
@@ -3760,13 +3768,8 @@ async function fitHeldWork(
   // A brief view already gave up what the count takes. Settle it first, so that nothing added
   // later spends its bytes and the view stays under the ceiling.
   if (settleCount) {
-    const { count, lapsedTasks, leadDecides } = unknownHolders;
-    const counted = {
-      count,
-      ...(lapsedTasks && { lapsedTasks }),
-      holders: [],
-      read: 'cleo briefing',
-    };
+    const { count, leadDecides } = unknownHolders;
+    const counted = { count, holders: [], read: 'cleo briefing' };
     const short = fit({ ...best.source, unknownHolders: counted });
     // Who decides stays too, while it costs no action, hold or blocker.
     const named =
@@ -3792,13 +3795,8 @@ async function countUnknownHolders(
   const { previewHeldWork } = await import('./orphan-recovery.js');
   const { budget, ...body } = view;
   const { workers, ...rest } = body;
-  const { count, lapsedTasks, leadDecides } = unknownHolders;
-  const short = {
-    count,
-    ...(lapsedTasks && { lapsedTasks }),
-    holders: [],
-    read: 'cleo briefing',
-  };
+  const { count, leadDecides } = unknownHolders;
+  const short = { count, holders: [], read: 'cleo briefing' };
   const pages = [
     ...[3, 1, 0].map((rows) => ({ ...body, ...previewHeldWork({ unknownHolders }, rows) })),
     ...(leadDecides ? [{ ...body, unknownHolders: { ...short, leadDecides } }] : []),
@@ -3835,6 +3833,7 @@ export function liveLeadName(
  * @param read - The lead board and its sources.
  * @param prs - Whether that read asked GitHub.
  * @param incumbent - The recorded lead, read separately.
+ * @param readHeld - Reads crashed sessions and holders of unknown liveness.
  * @param notice - Read-only when another session leads or the lead mailbox is unbound.
  * @param recovery - What the caller reconciled first, if anything.
  * @returns The view, or null when the continuation root has no typed handoff.
@@ -3844,6 +3843,7 @@ async function leadResumeView(
   read: Awaited<ReturnType<typeof readLeadWithWait>>,
   prs: boolean,
   incumbent: ResumeLeadBoard['incumbent'],
+  readHeld: () => Promise<HeldWork>,
   notice?: string,
   recovery?: ResumeRecovery,
 ): Promise<ResumeLeadView | null> {
@@ -4062,7 +4062,6 @@ async function leadResumeView(
     ...read.labels,
     ...(board.newCheckpoint && { newCheckpoint: board.newCheckpoint }),
     ...(board.pendingQuestions && { pendingQuestions: board.pendingQuestions }),
-    ...countedFacts({ ...read, root: projectRoot }),
     ...(read.changes && { changedSinceSave: read.changes.changed }),
     ...(context && !ambiguous?.read && { historicalContext: { text: context, read: handoffRead } }),
     ...('nextQueue' in saved && { nextQueue: saved.nextQueue }),
@@ -4295,7 +4294,7 @@ async function leadResumeView(
   };
   const finish = async (settleCount?: true): Promise<ResumeLeadView> => {
     const { source, floor, unknownHolders } = await fitHeldWork(
-      projectRoot,
+      await readHeld(),
       uncut,
       liveLeadName(incumbent, !!notice),
       read.wait,
@@ -4409,8 +4408,11 @@ function countedFacts({
   };
 }
 
-/** The view, then with ever fewer rows that rank below a count: what goes is counted instead. */
-function leanerViews(view: Omit<ResumeLeadView, 'budget'>): Omit<ResumeLeadView, 'budget'>[] {
+/** The view, then with ever fewer rows that rank below a count. No hold, action or root note goes. */
+function leanerViews(
+  view: Omit<ResumeLeadView, 'budget'>,
+  headsPage = 'cleo session board --lead --prs --no-mbx',
+): Omit<ResumeLeadView, 'budget'>[] {
   const { cloud: _, ...local } = view;
   const inFlight = view.inFlight.map(({ note: _note, ...row }) => row);
   const untitled = inFlight.map(({ title: _title, ...row }) => row);
@@ -4424,51 +4426,26 @@ function leanerViews(view: Omit<ResumeLeadView, 'budget'>): Omit<ResumeLeadView,
     const before = page.omitted?.find((row) => row.section === section);
     const rest = page.omitted?.filter((row) => row !== before) ?? [];
     const count = before ? before.count && before.count + rows : rows;
-    pages.push({ ...page, omitted: [...rest, { section, count, read }] });
+    pages.push({
+      ...page,
+      omitted: [...rest, { section, count, read: before?.read ?? read }],
+    });
   };
   const last = () => pages.at(-1) ?? view;
   const { harnessJobs, ...jobless } = last();
   if (harnessJobs) leave(jobless, 'jobs', harnessJobs.items.length, harnessJobs.cli);
   const { heads, ...prs } = last().prs;
   // A view that hides a head cannot be rechecked by its cursor.
-  if (heads?.length)
-    leave(
-      { ...last(), prs, cursor: null },
-      'prHeads',
-      heads.length,
-      view.more.lead ?? 'cleo session board --lead --prs',
-    );
+  if (heads?.length) leave({ ...last(), prs, cursor: null }, 'prHeads', heads.length, headsPage);
   if (untitled.length)
     leave({ ...last(), inFlight: [] }, 'tasks', untitled.length, `${view.more.board} --limit 500`);
-  const { rootsWithoutNote, ...noted } = last();
-  // An unreadable root stays named: it is a gap, not a detail.
-  if (rootsWithoutNote?.every(({ reason }) => reason === 'no-notes'))
-    leave(noted, 'rootsWithoutNote', rootsWithoutNote.length, view.more.lead ?? view.more.board);
-  const { directives } = last();
-  if (directives.length)
-    leave(
-      { ...last(), directives: [] },
-      'directives',
-      directives.length,
-      view.more.lead ?? view.more.board,
-    );
   return pages;
 }
 
-async function finishLeadView(
-  root: string,
+function finishLeadView(
   view: ResumeLeadView,
-  {
-    live,
-    cloud,
-    pages,
-    unmet,
-    moved,
-    decisions,
-    jobs,
-    registeredJobs,
-  }: Awaited<ReturnType<typeof readLeadWithWait>>,
-): Promise<ResumeLeadView> {
+  { cloud, pages }: Awaited<ReturnType<typeof readLeadWithWait>>,
+): ResumeLeadView {
   const { budget, ...body } = view;
   const limit = budget.limitBytes - 48 - (cloud.ageReserve ?? 0);
   let fitted: typeof body = fitLeadAddition(body, limit, { ...body, cloud: cloud.text });
@@ -4493,15 +4470,58 @@ async function finishLeadView(
       break;
     }
   }
-  const settled = fitted;
+  return { ...fitted, budget: { ...budget, bytes: Buffer.byteLength(JSON.stringify(fitted)) } };
+}
+
+/**
+ * Add what T16207 names to a finished view. Only spare bytes and folded lower rows pay for it:
+ * the action, status, holds, blockers and notes stay as they are, whatever the size.
+ */
+async function addLeadFacts(
+  root: string,
+  view: ResumeLeadView,
+  {
+    live,
+    cloud,
+    unmet,
+    moved,
+    decisions,
+    jobs,
+    registeredJobs,
+  }: Awaited<ReturnType<typeof readLeadWithWait>>,
+  { unknownHolders: held }: HeldWork,
+  liveLead: string | undefined,
+): Promise<ResumeLeadView> {
+  const { budget, ...settled } = view;
+  let fitted: typeof settled = settled;
   // Verdicts, heads and decisions each have their count. Their rows take spare bytes in this
   // order, so decisions are the first to give way (T16207).
   const spare = 8192 - 48 - (cloud.ageReserve ?? 0);
   // A count the fit had no room for is paid by the rows that rank below it, never by a hold.
+  const headsPage = live ? headRead(root, live, 0) : undefined;
+  if (held?.lapsedTasks) {
+    const { previewHeldWork, rankHolders, leadDecidesLine } = await import('./orphan-recovery.js');
+    const { count, lapsedTasks } = held;
+    const shown = fitted.unknownHolders;
+    const unknownHolders = {
+      ...held,
+      ...(liveLead && { leadDecides: leadDecidesLine(liveLead) }),
+      holders: rankHolders(held.holders, new Set(fitted.inFlight.map(({ id }) => id))),
+    };
+    const counted = { holders: [], read: 'cleo briefing', ...shown, count, lapsedTasks };
+    fitted = fitLeadAddition(
+      fitted,
+      spare,
+      ...[3, 1]
+        .filter((rows) => rows >= (shown?.holders.length ?? 0))
+        .map((rows) => ({ ...settled, ...previewHeldWork({ unknownHolders }, rows) })),
+      ...leanerViews(fitted, headsPage).map((page) => ({ ...page, unknownHolders: counted })),
+    );
+  }
   const facts = countedFacts({ root, live, unmet, moved, decisions });
   for (const key of ['unmetVerdicts', 'movedHeads', 'decisions'] as const) {
-    if (!facts[key] || fitted[key]) continue;
-    const pages = leanerViews(fitted);
+    if (!facts[key]) continue;
+    const pages = leanerViews(fitted, headsPage);
     const last = pages.at(-1) ?? fitted;
     const { count, read } = facts[key];
     fitted = fitLeadAddition(
@@ -4513,6 +4533,12 @@ async function finishLeadView(
         : []),
     );
   }
+  // Folded rows can leave the room that the owner wait had been missing.
+  if (fitted !== settled && !fitted.checkpoint.ownerWait)
+    fitted = fitLeadAddition(fitted, spare, {
+      ...fitted,
+      checkpoint: { ...fitted.checkpoint, ownerWait: { state: 'unknown' as const } },
+    });
   const { unmetVerdicts, movedHeads } = fitted;
   // No command lists the saved heads of every source, so a PR without a row keeps its own here.
   const someMoved = (shown: number) => ({
@@ -4528,7 +4554,7 @@ async function finishLeadView(
     fitted = fitLeadAddition(
       fitted,
       spare,
-      ...leanerViews(fitted).map((page) => ({ ...page, movedHeads: someMoved(0) })),
+      ...leanerViews(fitted, headsPage).map((page) => ({ ...page, movedHeads: someMoved(0) })),
     );
   if (unmetVerdicts && unmet) {
     const items = unmet.map((row) => ({
@@ -4552,7 +4578,7 @@ async function finishLeadView(
         ...fitted,
         unmetVerdicts: some(items.length - 1 - i),
       })),
-      ...leanerViews(fitted).map((page) => ({ ...page, unmetVerdicts: some(0) })),
+      ...leanerViews(fitted, headsPage).map((page) => ({ ...page, unmetVerdicts: some(0) })),
     );
   }
   if (movedHeads)
@@ -4588,7 +4614,7 @@ async function finishLeadView(
     );
   }
   const bytes = Buffer.byteLength(JSON.stringify(fitted));
-  const grown = fitted !== settled && bytes + 48 > budget.limitBytes;
+  const grown = bytes > budget.bytes && bytes + 48 > budget.limitBytes;
   return { ...fitted, budget: { bytes, limitBytes: grown ? 8192 : budget.limitBytes } };
 }
 
@@ -4656,10 +4682,22 @@ async function readLeadContinuity(
     if (typeof result !== 'symbol') recovery = result;
   }
   const read = await readLeadWithWait(projectRoot, false, prs, false, false, seat.waitSeat);
-  const bare = await leadResumeView(projectRoot, read, prs, incumbent, notice, recovery);
+  const { readHeldWork } = await import('./orphan-recovery.js');
+  let held: Promise<HeldWork> | undefined;
+  const readHeld = () => (held ??= readHeldWork(projectRoot));
+  const bare = await leadResumeView(projectRoot, read, prs, incumbent, readHeld, notice, recovery);
   if (!bare) return bare;
-  const view = withRetiredHolds(bare, read.taskHolds?.since);
-  if (!read.governed && !read.reviewChildTasks) return finishLeadView(projectRoot, view, read);
+  const view = expandLeadView(withRetiredHolds(bare, read.taskHolds?.since), read);
+  const lead = liveLeadName(incumbent, !!notice);
+  return addLeadFacts(projectRoot, view, read, await readHeld(), lead);
+}
+
+/** Add worker counts and child tasks, then finish the view. */
+function expandLeadView(
+  view: ResumeLeadView,
+  read: Awaited<ReturnType<typeof readLeadWithWait>>,
+): ResumeLeadView {
+  if (!read.governed && !read.reviewChildTasks) return finishLeadView(view, read);
   // Only spend spare bytes on worker counts and child IDs after fitting the original evidence.
   const { budget, ...base } = view;
   let expanded = {
@@ -4700,7 +4738,6 @@ async function readLeadContinuity(
       budget: { ...budget, bytes: Buffer.byteLength(JSON.stringify({ ...base, cursor: null })) },
     };
   return finishLeadView(
-    projectRoot,
     {
       ...expanded,
       budget: { bytes, limitBytes: bytes + 48 > budget.limitBytes ? 8192 : budget.limitBytes },
@@ -4819,7 +4856,10 @@ export async function readLeadCheckpointRecovery(projectRoot: string, previous =
   const value = note && noteValue(note);
   if (!isHandoffValue(value))
     return derived(reason, page ? readNote(continuation, page.beforeNote) : undefined);
-  const view = await leadResumeView(projectRoot, read, false, read.board.incumbent);
+  const { readHeldWork } = await import('./orphan-recovery.js');
+  const view = await leadResumeView(projectRoot, read, false, read.board.incumbent, () =>
+    readHeldWork(projectRoot),
+  );
   if (!view || !page || !note)
     return unavailable(
       reason + ` No current lead checkpoint could be read from ${continuation}.`,

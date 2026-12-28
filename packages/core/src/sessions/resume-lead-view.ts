@@ -389,9 +389,6 @@ function build(
     ...(source.unverifiedSave && { unverifiedSave: source.unverifiedSave }),
     ...(source.newCheckpoint && { newCheckpoint: source.newCheckpoint }),
     ...(source.pendingQuestions && { pendingQuestions: source.pendingQuestions }),
-    ...(source.unmetVerdicts && { unmetVerdicts: source.unmetVerdicts }),
-    ...(source.movedHeads && { movedHeads: source.movedHeads }),
-    ...(source.decisions && { decisions: source.decisions }),
     ...(source.historicalContext && {
       historicalContext: {
         ...source.historicalContext,
@@ -461,32 +458,6 @@ function build(
  * @returns The view, never above the ceiling in its `budget`.
  */
 export function fitLeadView(source: LeadViewSource): ResumeLeadView {
-  // Not even their counts cost a hold, a blocker or the action. The first to go is first (T16207).
-  const counted = (['decisions', 'movedHeads', 'unmetVerdicts'] as const).filter(
-    (key) => source[key],
-  );
-  if (!counted.length) return fitChanges(source);
-  const bare = fitChanges({
-    ...source,
-    decisions: undefined,
-    movedHeads: undefined,
-    unmetVerdicts: undefined,
-  });
-  let kept = source;
-  for (const key of counted) {
-    const view = fitChanges(kept);
-    // Nor the line that the saved PR merged or closed.
-    if (firm(view) === firm(bare) && view.newCheckpoint === bare.newCheckpoint) return view;
-    kept = { ...kept, [key]: undefined };
-  }
-  return bare;
-}
-
-/** What no optional row may change. */
-const firm = ({ status, savedNextAction, holds, blockers }: ResumeLeadView) =>
-  JSON.stringify([status, savedNextAction, holds, blockers]);
-
-function fitChanges(source: LeadViewSource): ResumeLeadView {
   const { changedSinceSave: changed } = source;
   if (!changed?.items.length) return fitTotal(source);
   const listed = (rows: number) =>
@@ -496,6 +467,8 @@ function fitChanges(source: LeadViewSource): ResumeLeadView {
     });
   // The count always stays. A row never costs a hold, a blocker or the status.
   const bare = listed(0);
+  const firm = ({ status, savedNextAction, holds, blockers }: ResumeLeadView) =>
+    JSON.stringify([status, savedNextAction, holds, blockers]);
   for (const rows of [changed.items.length, 1]) {
     const view = listed(rows);
     if (firm(view) === firm(bare)) return view;

@@ -6,7 +6,7 @@ import { hash } from 'node:crypto';
 import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import type { Session, Task } from '@cleocode/contracts';
+import type { ResumeLeadView, Session, Task } from '@cleocode/contracts';
 import { formatProjectManifest } from '@cleocode/paths';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { readProjectResumeAnchors } from '../../project-info.js';
@@ -185,6 +185,14 @@ describe('long notes (T15916)', () => {
     expect(shortened).toBeGreaterThan(0);
   });
 
+  /** What no added row may change (T16207). */
+  const kept = (view: ResumeLeadView) => {
+    const { status, statusReason, savedNextAction, newCheckpoint, pendingQuestions } = view;
+    const { holds, holdsTotal, blockers, directives, checkpoint } = view;
+    const action = { status, statusReason, savedNextAction, newCheckpoint, pendingQuestions };
+    return { ...action, holds, holdsTotal, blockers, directives, savedAt: checkpoint.savedAt };
+  };
+
   it.each([
     'x',
     'Δ',
@@ -210,10 +218,10 @@ describe('long notes (T15916)', () => {
       fill(size, char);
       await save();
       inForce(false);
-      const { status, savedNextAction, holds, blockers } = (await resume())!;
+      const base = kept((await resume())!);
       inForce(true);
       const view = (await resume())!;
-      expect(view, String(size)).toMatchObject({ status, savedNextAction, holds, blockers });
+      expect(kept(view), String(size)).toEqual(base);
       expect(bytes(view)).toBeLessThanOrEqual(8192);
       expect(JSON.stringify(view)).not.toMatch(/\\ud[89ab]/i);
       expect(view.decisions).toMatchObject({
@@ -231,10 +239,10 @@ describe('long notes (T15916)', () => {
       for (const id of ROOTS.slice(5)) note(id, 'Short');
       await save();
       inForce(false);
-      const { status, savedNextAction, holds, blockers } = (await resume())!;
+      const base = kept((await resume())!);
       inForce(true);
       const view = (await resume())!;
-      expect(view, String(length)).toMatchObject({ status, savedNextAction, holds, blockers });
+      expect(kept(view), String(length)).toEqual(base);
       expect(bytes(view)).toBeLessThanOrEqual(8192);
     }
   });
@@ -255,24 +263,21 @@ describe('long notes (T15916)', () => {
       getNativeTasksDb(root)!
         .prepare('UPDATE brain_decisions SET invalid_at = ?')
         .run(yes ? null : AT);
-    const missing: unknown[] = [];
+    let counted = 0;
     for (let size = 200; size < 1400; size += 50) {
       note('T3', ...Array.from({ length: 11 }, (_, i) => `HOLD ${i}: ${'y'.repeat(size)}`));
       await save();
       inForce(false);
-      const { status, savedNextAction, holds, blockers } = (await resume())!;
+      const base = kept((await resume())!);
       inForce(true);
       const view = (await resume())!;
-      expect(view, String(size)).toMatchObject({ status, savedNextAction, holds, blockers });
+      expect(kept(view), String(size)).toEqual(base);
       expect(bytes(view)).toBeLessThanOrEqual(8192);
-      if (view.decisions?.count !== 30)
-        missing.push([
-          size,
-          bytes(view),
-          Object.fromEntries(Object.entries(view).map(([key, value]) => [key, bytes([value])])),
-        ]);
+      // Only a full answer may lack the count (T16215).
+      if (view.decisions?.count === 30) counted++;
+      else expect(bytes(view), String(size)).toBeGreaterThan(8192 - 48 - 120);
     }
-    expect(missing).toEqual([]);
+    expect(counted).toBeGreaterThan(0);
   }, 120_000);
 
   it('gives each of many long holds a line, and counts the cut ones with their read', async () => {
