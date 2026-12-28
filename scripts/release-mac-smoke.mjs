@@ -495,8 +495,6 @@ export function smokeStores({ cli, projects, globalDb, out, sha = null, remove =
     let run;
     try {
       const env = sandboxEnvironment(sandbox);
-      // The copies may need a migration from this build; only sandbox stores are opened (T12687).
-      env.CLEO_ALLOW_WORKTREE_BUILD_MIGRATIONS = '1';
       copyProjectState(projectCleo, join(env.CLEO_ROOT, '.cleo'));
       snapshotStore(globalDb, join(env.CLEO_HOME, 'cleo.db'));
       run = runSteps({ cli, env, cwd: env.CLEO_ROOT, out: join(out, basename(projectDir)) });

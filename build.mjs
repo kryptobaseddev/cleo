@@ -221,7 +221,8 @@ function collectCoreEntryPoints() {
   }
 
   // T13344: public wildcard leaves used by the project hook hot path and cold delivery.
-  for (const leaf of ['tools/fs', 'hooks/project-state', 'hooks/project-runner', 'git/hooks-install', 'git/work-tree']) {
+  // T15187: the merge rules Cleo Nexus runs (./sync/merge).
+  for (const leaf of ['tools/fs', 'hooks/project-state', 'hooks/project-runner', 'git/hooks-install', 'git/work-tree', 'store/sync/merge/shared']) {
     entries.push({ in: `packages/core/src/${leaf}.ts`, out: leaf });
   }
   return entries;
