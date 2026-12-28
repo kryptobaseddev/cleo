@@ -3669,7 +3669,8 @@ async function recordedWorkers(projectRoot: string): Promise<number | null> {
  * a hold or a blocker. Their count and the command that lists them always stay.
  * Holders of unknown liveness may still be working, so they go in only while the
  * action, holds, blockers, directives and status stay exactly as they are and the
- * owner wait, added later, keeps its room. {@link countUnknownHolders} covers the rest.
+ * owner wait, added later, keeps its room. {@link countUnknownHolders} covers the rest, unless
+ * `settleCount` puts their count into the fit, where optional text gives way to it.
  */
 async function fitHeldWork(
   projectRoot: string,
@@ -3677,6 +3678,7 @@ async function fitHeldWork(
   liveLead: string | undefined,
   ownerWait: ResumeLeadCheckpointAge['ownerWait'],
   fitLeadView: (source: LeadViewSource) => ResumeLeadView,
+  settleCount = !!uncut.brief,
 ) {
   const { readHeldWork, previewHeldWork, leadDecidesLine } = await import('./orphan-recovery.js');
   const all = await readHeldWork(projectRoot);
@@ -3732,10 +3734,15 @@ async function fitHeldWork(
   }
   // A brief view already gave up what the count takes. Settle it first, so that nothing added
   // later spends its bytes and the view stays under the ceiling.
-  if (uncut.brief) {
-    const { count } = unknownHolders;
+  if (settleCount) {
+    const { count, leadDecides } = unknownHolders;
     const counted = { count, holders: [], read: 'cleo briefing' };
-    return { ...fit({ ...best.source, unknownHolders: counted }), unknownHolders };
+    const short = fit({ ...best.source, unknownHolders: counted });
+    // Who decides stays too, while it costs no action, hold or blocker.
+    const named =
+      leadDecides && fit({ ...best.source, unknownHolders: { ...counted, leadDecides } });
+    const page = named && firm(named.floor) === firm(short.floor) ? named : short;
+    return { ...page, unknownHolders };
   }
   return { ...best, unknownHolders };
 }
@@ -3743,8 +3750,8 @@ async function fitHeldWork(
 /**
  * Add the holders of unknown liveness to a fitted view that had no place for them
  * (T15912): rows if they fit, else the count and the command that lists them. Nothing
- * already shown gives way except a worker count of zero. The count is never dropped,
- * so like the count of jobs it may pass the ceiling, by its own few bytes.
+ * already shown gives way except a worker count of zero. The count is never dropped:
+ * when it passes the ceiling, the view is fitted again with it (T16165).
  */
 async function countUnknownHolders(
   view: ResumeLeadView,
@@ -4250,68 +4257,75 @@ async function leadResumeView(
     }
     return fallback ?? view;
   };
-  const { source, floor, unknownHolders } = await fitHeldWork(
-    projectRoot,
-    uncut,
-    liveLeadName(incumbent, !!notice),
-    read.wait,
-    fitLeadView,
-  );
-  // The no-wait view decides which holds, directives, and tasks are shown.
-  // Recount the exact UTF-8 bytes including any cursor change. Do not spend
-  // the job count exception (above 8 KiB) on optional metadata.
-  const { budget, ...view } = floor;
-  const plain = read.wait.state === 'unknown' && !('reason' in read.wait);
-  const fallback = plain ? view : { ...view, cursor: null };
-  const withWait = {
-    ...view,
-    checkpoint: {
-      ...view.checkpoint,
-      ownerWait: plain ? { state: 'unknown' as const } : read.wait,
-    },
+  const finish = async (settleCount?: true): Promise<ResumeLeadView> => {
+    const { source, floor, unknownHolders } = await fitHeldWork(
+      projectRoot,
+      uncut,
+      liveLeadName(incumbent, !!notice),
+      read.wait,
+      fitLeadView,
+      settleCount,
+    );
+    // The no-wait view decides which holds, directives, and tasks are shown.
+    // Recount the exact UTF-8 bytes including any cursor change. Do not spend
+    // the job count exception (above 8 KiB) on optional metadata.
+    const { budget, ...view } = floor;
+    const plain = read.wait.state === 'unknown' && !('reason' in read.wait);
+    const fallback = plain ? view : { ...view, cursor: null };
+    const withWait = {
+      ...view,
+      checkpoint: {
+        ...view.checkpoint,
+        ownerWait: plain ? { state: 'unknown' as const } : read.wait,
+      },
+    };
+    const lookup = plain
+      ? withWait
+      : {
+          ...fallback,
+          checkpoint: { ...view.checkpoint, ownerWait: unknownWait },
+        };
+    const fitted = fitLeadAddition(
+      fallback,
+      Math.max(Math.min(8192, budget.limitBytes) - 48, budget.bytes),
+      withWait,
+      { ...fallback, checkpoint: withWait.checkpoint },
+      lookup,
+      // Withhold the lookup hint before touching any source timestamp or note range.
+      { ...fallback, checkpoint: { ...view.checkpoint, ownerWait: { state: 'unknown' as const } } },
+    );
+    // A compact queue can already have spent the last few bytes on PR
+    // heads. Let the normal fitter page heads, with the exact count and
+    // lookup, only if the action and the original instructions stay intact.
+    if (plain && fitted === fallback) {
+      const alternate = fitLeadView({ ...source, checkpoint: withWait.checkpoint });
+      if (
+        alternate.budget.limitBytes <= budget.limitBytes &&
+        alternate.status === view.status &&
+        alternate.cursor === view.cursor &&
+        alternate.savedNextAction === view.savedNextAction &&
+        view.holds.every(
+          (row, i) => alternate.holds[i]?.text === row.text && alternate.holds[i]?.at === row.at,
+        ) &&
+        view.blockers.every((row, i) => alternate.blockers[i] === row) &&
+        view.directives.every((row, i) => alternate.directives[i]?.text === row.text)
+      )
+        return countUnknownHolders(explain(alternate), unknownHolders, !read.governed);
+    }
+    const bytes = Buffer.byteLength(JSON.stringify(fitted));
+    return countUnknownHolders(
+      explain({
+        ...fitted,
+        budget: { bytes, limitBytes: budget.limitBytes },
+      }),
+      unknownHolders,
+      !read.governed,
+    );
   };
-  const lookup = plain
-    ? withWait
-    : {
-        ...fallback,
-        checkpoint: { ...view.checkpoint, ownerWait: unknownWait },
-      };
-  const fitted = fitLeadAddition(
-    fallback,
-    Math.max(Math.min(8192, budget.limitBytes) - 48, budget.bytes),
-    withWait,
-    { ...fallback, checkpoint: withWait.checkpoint },
-    lookup,
-    // Withhold the lookup hint before touching any source timestamp or note range.
-    { ...fallback, checkpoint: { ...view.checkpoint, ownerWait: { state: 'unknown' as const } } },
-  );
-  // A compact queue can already have spent the last few bytes on PR
-  // heads. Let the normal fitter page heads, with the exact count and
-  // lookup, only if the action and the original instructions stay intact.
-  if (plain && fitted === fallback) {
-    const alternate = fitLeadView({ ...source, checkpoint: withWait.checkpoint });
-    if (
-      alternate.budget.limitBytes <= budget.limitBytes &&
-      alternate.status === view.status &&
-      alternate.cursor === view.cursor &&
-      alternate.savedNextAction === view.savedNextAction &&
-      view.holds.every(
-        (row, i) => alternate.holds[i]?.text === row.text && alternate.holds[i]?.at === row.at,
-      ) &&
-      view.blockers.every((row, i) => alternate.blockers[i] === row) &&
-      view.directives.every((row, i) => alternate.directives[i]?.text === row.text)
-    )
-      return countUnknownHolders(explain(alternate), unknownHolders, !read.governed);
-  }
-  const bytes = Buffer.byteLength(JSON.stringify(fitted));
-  return countUnknownHolders(
-    explain({
-      ...fitted,
-      budget: { bytes, limitBytes: budget.limitBytes },
-    }),
-    unknownHolders,
-    !read.governed,
-  );
+  // The count of unknown holders is never dropped. When it finds no room at the end, fit the
+  // view again with it, before the optional text spends those bytes (T16165).
+  const view = await finish();
+  return view.unknownHolders && view.budget.bytes + 48 > 8192 ? finish(true) : view;
 }
 
 /** Name what was retired in spare bytes: each hold, else its count. `omitted` counts them anyway. */
