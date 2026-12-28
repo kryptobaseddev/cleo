@@ -419,6 +419,7 @@ describe('POST /api/memory/learning-store', () => {
         insight: 'SQLite WAL requires sidecar journaling discipline',
         source: 'T5158',
         confidence: 0.6,
+        applicableTypes: ['storage'],
       };
       const res1 = await learningPOST(
         asEv<typeof learningPOST>(event(ctx, 'http://localhost/x', 'POST', body)),
@@ -429,6 +430,14 @@ describe('POST /api/memory/learning-store', () => {
       };
       expect(b1.success).toBe(true);
       expect(b1.data?.deduplicated).toBe(false);
+
+      const list = await learningsGET(
+        asEv<typeof learningsGET>(event(ctx, 'http://localhost/api/memory/learnings?q=storage')),
+      );
+      expect(await list.json()).toMatchObject({
+        filtered: 1,
+        learnings: [{ insight: body.insight, applicableTypes: ['storage'] }],
+      });
 
       const res2 = await learningPOST(
         asEv<typeof learningPOST>(
