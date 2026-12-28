@@ -622,7 +622,9 @@ export interface ResumeCrashedSessions {
 export interface ResumeUnknownHolders {
   /** All of them, however many `holders` shows. */
   count: number;
-  /** Those with a lapsed lease first, then the most recently active. Cut to the room there is. */
+  /** Tasks with a lapsed lease over all holders, shown below or not (T16207). */
+  lapsedTasks?: number;
+  /** Lapsed ones first, and of those the ones no other part of the view names. Cut to the room there is. */
   holders: {
     sessionId: string;
     /** When the session was last active (ISO-8601), null when its row is missing. */
@@ -631,7 +633,7 @@ export interface ResumeUnknownHolders {
     running?: true;
     tasks: {
       id: string;
-      /** When the lease of a running holder lapsed (ISO-8601), and the read that shows it. */
+      /** When the lease lapsed (ISO-8601), and the read that shows the claim. */
       leaseExpired?: string;
       check?: string;
       /** The audited take-over, present only once the store would allow it. */
@@ -988,7 +990,11 @@ export interface ResumeLeadOmission {
     /** Ended sessions not checked for a STOP or HOLD. */
     | 'sessions'
     /** Registered jobs. */
-    | 'jobs';
+    | 'jobs'
+    /** Accepted decisions of the roots (T16207). */
+    | 'decisions'
+    /** Declared roots that supplied no note. */
+    | 'rootsWithoutNote';
   /** How many; null when the source could not be read. */
   count: number | null;
   read: string;
@@ -1131,15 +1137,21 @@ export interface ResumeLeadView extends DuplicateSessionReport, ResumeHandoffLab
   unmetVerdicts?: {
     count: number | null;
     items: { pr: number; task: string; acs: string[]; read: string }[];
-    /** Lists them all, when some are not in `items`. */
+    /** When some are not in `items`: judges one PR of `rest` on its live head. */
     read?: string;
+    /** The PRs without a row, by task and criteria, as in `T5002 AC1,AC2`. */
+    rest?: Record<string, number[]>;
   };
   /** PRs of the checkpoint whose live head differs from the recorded one, with both (T16207). */
   movedHeads?: {
     count: number;
     items: { number: number; recorded: string; live: string }[];
-    /** Prints the recorded heads, when some are not in `items`. */
+    /** When some are not in `items`: prints every live head. */
     read?: string;
+    /** What `read` prints, and where the recorded heads are. */
+    shows?: string;
+    /** The PRs without a row, each with the first 7 digits of its recorded head. */
+    rest?: Record<string, string>;
   };
   /** Unverified legacy text, preserved without shortening or executing it. */
   ambiguousDirection?: AmbiguousDirection;

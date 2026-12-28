@@ -984,10 +984,17 @@ export function decisionsInForce(
   taskIds: readonly string[],
 ): RootDecisions | undefined {
   try {
+    // The memory store adds this column when it first opens. Before that nothing has expired.
+    const expires = db
+      .prepare(
+        "SELECT 1 FROM pragma_table_info('brain_decisions', 'main') WHERE name = 'expired_at'",
+      )
+      .get();
     // `place` is the position in `decision-find`, so that one command reaches the oldest too.
     const rows = db
       .prepare(`SELECT id, decision, place FROM (
-        SELECT id, decision, context_task_id, confirmation_state, created_at, expired_at,
+        SELECT id, decision, context_task_id, confirmation_state, created_at,
+          ${expires ? 'expired_at' : 'NULL'} AS expired_at,
           ROW_NUMBER() OVER (ORDER BY created_at DESC, rowid DESC) AS place
         FROM main.brain_decisions WHERE decision_category != 'agent_dispatch'
           ${memoryEligibilityClause('decisions')})

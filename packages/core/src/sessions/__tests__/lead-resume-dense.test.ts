@@ -239,6 +239,42 @@ describe('long notes (T15916)', () => {
     }
   });
 
+  it('T16207: counts the decisions beside many long holds', async () => {
+    const { storeDecision } = await import('../../memory/decisions.js');
+    for (let i = 0; i < 30; i++)
+      await storeDecision(root, {
+        type: 'technical',
+        decision: `Decision ${i} ${'x'.repeat(600)}`,
+        rationale: 'Fixture',
+        confidence: 'high',
+        contextTaskId: ROOTS[i % 8],
+        confirmationState: 'accepted',
+        _skipGate: true,
+      });
+    const inForce = (yes: boolean) =>
+      getNativeTasksDb(root)!
+        .prepare('UPDATE brain_decisions SET invalid_at = ?')
+        .run(yes ? null : AT);
+    const missing: unknown[] = [];
+    for (let size = 200; size < 1400; size += 50) {
+      note('T3', ...Array.from({ length: 11 }, (_, i) => `HOLD ${i}: ${'y'.repeat(size)}`));
+      await save();
+      inForce(false);
+      const { status, savedNextAction, holds, blockers } = (await resume())!;
+      inForce(true);
+      const view = (await resume())!;
+      expect(view, String(size)).toMatchObject({ status, savedNextAction, holds, blockers });
+      expect(bytes(view)).toBeLessThanOrEqual(8192);
+      if (view.decisions?.count !== 30)
+        missing.push([
+          size,
+          bytes(view),
+          Object.fromEntries(Object.entries(view).map(([key, value]) => [key, bytes([value])])),
+        ]);
+    }
+    expect(missing).toEqual([]);
+  }, 120_000);
+
   it('gives each of many long holds a line, and counts the cut ones with their read', async () => {
     const line = (i: number) => `HOLD ${i}: ` + '界'.repeat(500);
     note('T3', ...Array.from({ length: 20 }, (_, i) => line(i)));

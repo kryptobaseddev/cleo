@@ -21,6 +21,7 @@ import {
 import { getNativeTasksDb } from '../../store/sqlite.js';
 import * as train from '../../tasks/merge-train.js';
 import { linkTaskPr } from '../../tasks/pr-link.js';
+import { checkPrReviews } from '../../tasks/review-verdict.js';
 import { taskShowOperation } from '../../tasks/show.js';
 import { updateTask } from '../../tasks/update.js';
 import { parseLeadCheckpointNote } from '../handoff-note.js';
@@ -127,10 +128,10 @@ async function seat(holder: string, crashed = false) {
 }
 
 /** One answer from GitHub: the checkpoint PR's state and the open heads. */
-function github(state: 'OPEN' | 'MERGED' = 'OPEN', others = 0) {
+function github(state: 'OPEN' | 'MERGED' = 'OPEN', others = 0, head = HEAD) {
   const nodes = [
     ...(state === 'OPEN' ? [{ number: 334, headRefOid: HEAD }] : []),
-    ...Array.from({ length: others }, (_, i) => ({ number: 400 + i, headRefOid: HEAD })),
+    ...Array.from({ length: others }, (_, i) => ({ number: 400 + i, headRefOid: head })),
   ];
   return vi.spyOn(train, 'runMergeTrainGh').mockResolvedValue(
     JSON.stringify({
@@ -1359,22 +1360,31 @@ describe('cleo resume leads with the typed handoff (T15646)', () => {
           }),
         );
     await updateTask({ taskId: 'T5002', acceptance: ['One', 'Two', 'Three'] }, root);
-    github('OPEN', 3);
     await link(400, OLD);
     await link(401, HEAD);
-    await blocked(['Review of #400 is missing', 'CI of #401 is red']);
-    const before = await read();
-    expect(before?.checkpoint.prChanges).toEqual({ headMoved: [400] });
-    expect(before?.movedHeads).toEqual({
-      count: 1,
-      items: [{ number: 400, recorded: OLD, live: HEAD }],
-    });
-    expect(before).not.toHaveProperty('unmetVerdicts');
+    const named = ['Review of #400 is missing', 'CI of #401 is red'];
+    // The recorded head comes from the listing at the save, else from the last receipt before it.
+    for (const listed of [1, 0]) {
+      github('OPEN', listed, OLD);
+      await blocked(named);
+      github('OPEN', 3);
+      const view = await read();
+      expect(view?.checkpoint.prChanges).toEqual({ headMoved: [400] });
+      expect(view?.movedHeads).toEqual({
+        count: 1,
+        items: [{ number: 400, recorded: OLD, live: HEAD }],
+      });
+    }
     // A receipt taken after the save cannot hide the move.
     await new Promise((resolve) => setTimeout(resolve, 1100));
     await link(400, HEAD);
     expect((await read())?.movedHeads?.count).toBe(1);
 
+    await blocked(named);
+    const before = await read();
+    expect(before).not.toHaveProperty('movedHeads');
+    expect(before).not.toHaveProperty('unmetVerdicts');
+    expect(before?.cursor).toMatch(/^lead\./);
     judge('met', 401, 'AC1', 'met');
     judge('unmet', 401, 'AC3', 'unmet');
     judge('older', 401, 'AC2', 'unmet', { headSha: OLD });
@@ -1383,14 +1393,21 @@ describe('cleo resume leads with the typed handoff (T15646)', () => {
     const unmet = await read();
     expect(unmet?.unmetVerdicts).toEqual({
       count: 1,
-      items: [{ pr: 401, task: 'T5002', acs: ['AC3'], read: 'cleo review check 401 --task T5002' }],
+      items: [
+        {
+          pr: 401,
+          task: 'T5002',
+          acs: ['AC3'],
+          read: 'cleo review check 401 --task T5002 --ac AC3',
+        },
+      ],
     });
     expect(unmet?.cursor).not.toBe(before?.cursor);
     judge('answer', 401, 'AC3', 'met', { answers: 'unmet', createdAt: FUTURE });
     expect(await read()).not.toHaveProperty('unmetVerdicts');
 
     // Many of both: the counts are exact and no blocker pays for a row.
-    github('OPEN', 60);
+    github('OPEN', 0);
     const many = Array.from({ length: 60 }, (_, i) => 400 + i);
     for (const pr of many) {
       await link(pr, OLD);
@@ -1398,13 +1415,46 @@ describe('cleo resume leads with the typed handoff (T15646)', () => {
     }
     const blockers = many.map((pr) => `CI of #${pr} is red`);
     await blocked(blockers);
+    github('OPEN', 60);
     const full = (await read())!;
     expect(bytes(full)).toBeLessThanOrEqual(8192);
     expect(full).toMatchObject({ savedNextAction: ACTION, blockers });
-    for (const field of [full.unmetVerdicts, full.movedHeads]) {
-      expect(field).toMatchObject({ count: 60, read: 'cleo review links' });
-      expect(field?.items.length).toBeLessThan(60);
-    }
+    // What has no row is still named, and the named read shows it as it is on GitHub now.
+    const { unmetVerdicts, movedHeads, checkpoint } = full;
+    expect(unmetVerdicts).toMatchObject({
+      count: 60,
+      read: 'cleo review check <pr> --task <task> --ac <ac>',
+    });
+    expect([
+      ...unmetVerdicts!.items.map(({ pr }) => pr),
+      ...(unmetVerdicts?.rest?.['T5002 AC2'] ?? []),
+    ]).toEqual(many);
+    const deps = {
+      prHead: async () => HEAD,
+      prDiff: async () => null,
+      prCommitMessages: async () => null,
+      prBody: async () => 'Closes: T5002 AC1',
+    };
+    // As the command calls it: without --ac it hides a criterion that the PR does not claim.
+    const left = unmetVerdicts?.rest?.['T5002 AC2']?.at(-1);
+    expect(left).toBe(459);
+    const unmetGap = expect.objectContaining({ ac: 'AC2', kind: 'unmet' });
+    const [claimed] = await checkPrReviews(root, 459, ['T5002'], { deps, claimedFromBody: true });
+    expect(claimed?.gaps).not.toContainEqual(unmetGap);
+    const [check] = await checkPrReviews(root, 459, ['T5002'], { deps, acs: ['AC2'] });
+    expect(check?.gaps).toEqual([unmetGap]);
+    // The visible and the named ones are all 60, each with the head recorded at the save.
+    expect(movedHeads).toMatchObject({ count: 60, shows: 'live heads; saved ones are in rest' });
+    expect(movedHeads?.items.length).toBeLessThan(60);
+    const saved = {
+      ...Object.fromEntries(movedHeads!.items.map((row) => [row.number, row.recorded.slice(0, 7)])),
+      ...movedHeads?.rest,
+    };
+    expect(saved).toEqual(Object.fromEntries(many.map((pr) => [pr, OLD.slice(0, 7)])));
+    expect(checkpoint.prChanges?.headMoved).toEqual(many);
+    const page = await readLeadHeadPage(root, movedHeads!.read!.split(' ').at(-1)!);
+    const live = new Map(page?.openPrHeads.map((pr) => [pr.number, pr.headRefOid]));
+    expect(many.filter((pr) => live.get(pr) !== HEAD)).toEqual([]);
   }, 60_000);
 
   it('T16207: counts the jobs that no row names', async () => {

@@ -3698,8 +3698,15 @@ async function fitHeldWork(
   fitLeadView: (source: LeadViewSource) => ResumeLeadView,
   settleCount = !!uncut.brief,
 ) {
-  const { readHeldWork, previewHeldWork, leadDecidesLine } = await import('./orphan-recovery.js');
+  const { readHeldWork, previewHeldWork, rankHolders, leadDecidesLine } = await import(
+    './orphan-recovery.js'
+  );
   const all = await readHeldWork(projectRoot);
+  if (all.unknownHolders)
+    all.unknownHolders.holders = rankHolders(
+      all.unknownHolders.holders,
+      new Set(uncut.inFlight.map(({ id }) => id)),
+    );
   if (liveLead) markLiveLead(all, leadDecidesLine(liveLead));
   const { crashedSessions, unknownHolders } = all;
   const fit = (source: LeadViewSource) => ({ source, floor: fitLeadView(source) });
@@ -3753,8 +3760,13 @@ async function fitHeldWork(
   // A brief view already gave up what the count takes. Settle it first, so that nothing added
   // later spends its bytes and the view stays under the ceiling.
   if (settleCount) {
-    const { count, leadDecides } = unknownHolders;
-    const counted = { count, holders: [], read: 'cleo briefing' };
+    const { count, lapsedTasks, leadDecides } = unknownHolders;
+    const counted = {
+      count,
+      ...(lapsedTasks && { lapsedTasks }),
+      holders: [],
+      read: 'cleo briefing',
+    };
     const short = fit({ ...best.source, unknownHolders: counted });
     // Who decides stays too, while it costs no action, hold or blocker.
     const named =
@@ -3780,8 +3792,13 @@ async function countUnknownHolders(
   const { previewHeldWork } = await import('./orphan-recovery.js');
   const { budget, ...body } = view;
   const { workers, ...rest } = body;
-  const { count, leadDecides } = unknownHolders;
-  const short = { count, holders: [], read: 'cleo briefing' };
+  const { count, lapsedTasks, leadDecides } = unknownHolders;
+  const short = {
+    count,
+    ...(lapsedTasks && { lapsedTasks }),
+    holders: [],
+    read: 'cleo briefing',
+  };
   const pages = [
     ...[3, 1, 0].map((rows) => ({ ...body, ...previewHeldWork({ unknownHolders }, rows) })),
     ...(leadDecides ? [{ ...body, unknownHolders: { ...short, leadDecides } }] : []),
@@ -4045,19 +4062,7 @@ async function leadResumeView(
     ...read.labels,
     ...(board.newCheckpoint && { newCheckpoint: board.newCheckpoint }),
     ...(board.pendingQuestions && { pendingQuestions: board.pendingQuestions }),
-    ...(read.unmet?.length !== 0 && {
-      unmetVerdicts: {
-        count: read.unmet?.length ?? null,
-        items: [],
-        read: 'cleo review links',
-      },
-    }),
-    ...(read.moved.length && {
-      movedHeads: { count: read.moved.length, items: [], read: 'cleo review links' },
-    }),
-    ...(read.decisions && {
-      decisions: { count: read.decisions.count, items: [], read: read.decisions.read },
-    }),
+    ...countedFacts({ ...read, root: projectRoot }),
     ...(read.changes && { changedSinceSave: read.changes.changed }),
     ...(context && !ambiguous?.read && { historicalContext: { text: context, read: handoffRead } }),
     ...('nextQueue' in saved && { nextQueue: saved.nextQueue }),
@@ -4376,9 +4381,85 @@ function withRetiredHolds(view: ResumeLeadView, since?: ResumeRetiredHolds): Res
   return { ...fitted, budget: { bytes, limitBytes } };
 }
 
+/** The facts that are at least counted, each with the command that lists it (T16207). */
+function countedFacts({
+  root,
+  live,
+  unmet,
+  moved,
+  decisions,
+}: Pick<Awaited<ReturnType<typeof readLeadBoard>>, 'live' | 'unmet' | 'moved' | 'decisions'> & {
+  root: string;
+}): Pick<ResumeLeadView, 'unmetVerdicts' | 'movedHeads' | 'decisions'> {
+  const verdicts = 'cleo review check <pr> --task <task> --ac <ac>';
+  return {
+    ...(unmet?.length !== 0 && {
+      unmetVerdicts: { count: unmet?.length ?? null, items: [], read: verdicts },
+    }),
+    ...(moved.length &&
+      live && {
+        movedHeads: {
+          count: moved.length,
+          items: [],
+          read: headRead(root, live, 0),
+          shows: 'live heads only',
+        },
+      }),
+    ...(decisions && { decisions: { count: decisions.count, items: [], read: decisions.read } }),
+  };
+}
+
+/** The view, then with ever fewer rows that rank below a count: what goes is counted instead. */
+function leanerViews(view: Omit<ResumeLeadView, 'budget'>): Omit<ResumeLeadView, 'budget'>[] {
+  const { cloud: _, ...local } = view;
+  const inFlight = view.inFlight.map(({ note: _note, ...row }) => row);
+  const untitled = inFlight.map(({ title: _title, ...row }) => row);
+  const pages = [view, local, { ...local, inFlight }, { ...local, inFlight: untitled }];
+  const leave = (
+    page: (typeof pages)[number],
+    section: ResumeLeadOmission['section'],
+    rows: number,
+    read: string,
+  ) => {
+    const before = page.omitted?.find((row) => row.section === section);
+    const rest = page.omitted?.filter((row) => row !== before) ?? [];
+    const count = before ? before.count && before.count + rows : rows;
+    pages.push({ ...page, omitted: [...rest, { section, count, read }] });
+  };
+  const last = () => pages.at(-1) ?? view;
+  const { harnessJobs, ...jobless } = last();
+  if (harnessJobs) leave(jobless, 'jobs', harnessJobs.items.length, harnessJobs.cli);
+  const { heads, ...prs } = last().prs;
+  // A view that hides a head cannot be rechecked by its cursor.
+  if (heads?.length)
+    leave(
+      { ...last(), prs, cursor: null },
+      'prHeads',
+      heads.length,
+      view.more.lead ?? 'cleo session board --lead --prs',
+    );
+  if (untitled.length)
+    leave({ ...last(), inFlight: [] }, 'tasks', untitled.length, `${view.more.board} --limit 500`);
+  const { rootsWithoutNote, ...noted } = last();
+  // An unreadable root stays named: it is a gap, not a detail.
+  if (rootsWithoutNote?.every(({ reason }) => reason === 'no-notes'))
+    leave(noted, 'rootsWithoutNote', rootsWithoutNote.length, view.more.lead ?? view.more.board);
+  const { directives } = last();
+  if (directives.length)
+    leave(
+      { ...last(), directives: [] },
+      'directives',
+      directives.length,
+      view.more.lead ?? view.more.board,
+    );
+  return pages;
+}
+
 async function finishLeadView(
+  root: string,
   view: ResumeLeadView,
   {
+    live,
     cloud,
     pages,
     unmet,
@@ -4390,7 +4471,7 @@ async function finishLeadView(
 ): Promise<ResumeLeadView> {
   const { budget, ...body } = view;
   const limit = budget.limitBytes - 48 - (cloud.ageReserve ?? 0);
-  let fitted = fitLeadAddition(body, limit, { ...body, cloud: cloud.text });
+  let fitted: typeof body = fitLeadAddition(body, limit, { ...body, cloud: cloud.text });
 
   // Finish only the latest pinned warning, after workers, PR heads and sync have taken their space.
   for (const item of body.omitted ?? []) {
@@ -4412,23 +4493,66 @@ async function finishLeadView(
       break;
     }
   }
+  const settled = fitted;
   // Verdicts, heads and decisions each have their count. Their rows take spare bytes in this
   // order, so decisions are the first to give way (T16207).
   const spare = 8192 - 48 - (cloud.ageReserve ?? 0);
+  // A count the fit had no room for is paid by the rows that rank below it, never by a hold.
+  const facts = countedFacts({ root, live, unmet, moved, decisions });
+  for (const key of ['unmetVerdicts', 'movedHeads', 'decisions'] as const) {
+    if (!facts[key] || fitted[key]) continue;
+    const pages = leanerViews(fitted);
+    const last = pages.at(-1) ?? fitted;
+    const { count, read } = facts[key];
+    fitted = fitLeadAddition(
+      fitted,
+      spare,
+      ...pages.map((page) => ({ ...page, [key]: facts[key] })),
+      ...(key === 'decisions' && read
+        ? [{ ...last, omitted: [...(last.omitted ?? []), { section: key, count, read }] }]
+        : []),
+    );
+  }
   const { unmetVerdicts, movedHeads } = fitted;
+  // No command lists the saved heads of every source, so a PR without a row keeps its own here.
+  const someMoved = (shown: number) => ({
+    ...movedHeads,
+    count: moved.length,
+    items: moved.slice(0, shown),
+    shows: 'live heads; saved ones are in rest',
+    rest: Object.fromEntries(
+      moved.slice(shown).map(({ number, recorded }) => [number, recorded.slice(0, 7)]),
+    ),
+  });
+  if (movedHeads)
+    fitted = fitLeadAddition(
+      fitted,
+      spare,
+      ...leanerViews(fitted).map((page) => ({ ...page, movedHeads: someMoved(0) })),
+    );
   if (unmetVerdicts && unmet) {
     const items = unmet.map((row) => ({
       ...row,
-      read: `cleo review check ${row.pr} --task ${row.task}`,
+      read: `cleo review check ${row.pr} --task ${row.task} --ac ${row.acs.join()}`,
     }));
+    // A PR without a row keeps what the read needs. Without --ac it leaves out what the PR does not claim.
+    const some = (shown: number) => {
+      const rest: Record<string, number[]> = {};
+      for (const { task, acs, pr } of unmet.slice(shown)) {
+        const key = `${task} ${acs.join()}`;
+        rest[key] = [...(rest[key] ?? []), pr];
+      }
+      return { ...unmetVerdicts, items: items.slice(0, shown), rest };
+    };
     fitted = fitLeadAddition(
       fitted,
       spare,
       { ...fitted, unmetVerdicts: { count: items.length, items } },
       ...items.slice(1).map((_, i) => ({
         ...fitted,
-        unmetVerdicts: { ...unmetVerdicts, items: items.slice(0, -1 - i) },
+        unmetVerdicts: some(items.length - 1 - i),
       })),
+      ...leanerViews(fitted).map((page) => ({ ...page, unmetVerdicts: some(0) })),
     );
   }
   if (movedHeads)
@@ -4438,7 +4562,7 @@ async function finishLeadView(
       { ...fitted, movedHeads: { count: moved.length, items: moved } },
       ...moved.slice(1).map((_, i) => ({
         ...fitted,
-        movedHeads: { ...movedHeads, items: moved.slice(0, -1 - i) },
+        movedHeads: someMoved(moved.length - 1 - i),
       })),
     );
   const { counts, cli } = registeredJobs ?? {};
@@ -4464,8 +4588,8 @@ async function finishLeadView(
     );
   }
   const bytes = Buffer.byteLength(JSON.stringify(fitted));
-  const limitBytes = bytes + 48 > budget.limitBytes ? 8192 : budget.limitBytes;
-  return { ...fitted, budget: { bytes, limitBytes } };
+  const grown = fitted !== settled && bytes + 48 > budget.limitBytes;
+  return { ...fitted, budget: { bytes, limitBytes: grown ? 8192 : budget.limitBytes } };
 }
 
 /**
@@ -4535,7 +4659,7 @@ async function readLeadContinuity(
   const bare = await leadResumeView(projectRoot, read, prs, incumbent, notice, recovery);
   if (!bare) return bare;
   const view = withRetiredHolds(bare, read.taskHolds?.since);
-  if (!read.governed && !read.reviewChildTasks) return finishLeadView(view, read);
+  if (!read.governed && !read.reviewChildTasks) return finishLeadView(projectRoot, view, read);
   // Only spend spare bytes on worker counts and child IDs after fitting the original evidence.
   const { budget, ...base } = view;
   let expanded = {
@@ -4576,6 +4700,7 @@ async function readLeadContinuity(
       budget: { ...budget, bytes: Buffer.byteLength(JSON.stringify({ ...base, cursor: null })) },
     };
   return finishLeadView(
+    projectRoot,
     {
       ...expanded,
       budget: { bytes, limitBytes: bytes + 48 > budget.limitBytes ? 8192 : budget.limitBytes },

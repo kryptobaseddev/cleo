@@ -475,7 +475,8 @@ export function fitLeadView(source: LeadViewSource): ResumeLeadView {
   let kept = source;
   for (const key of counted) {
     const view = fitChanges(kept);
-    if (firm(view) === firm(bare)) return view;
+    // Nor the line that the saved PR merged or closed.
+    if (firm(view) === firm(bare) && view.newCheckpoint === bare.newCheckpoint) return view;
     kept = { ...kept, [key]: undefined };
   }
   return bare;
