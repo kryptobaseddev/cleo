@@ -290,6 +290,78 @@ describe('unbound callers (T12500)', () => {
     );
   });
 
+  /** A session whose recorded process is gone; `conversation` null records the process alone. */
+  async function crashed(handle: string, conversation: string | null): Promise<string> {
+    const id = await startIn({ CLAUDE_CODE_SESSION_ID: conversation ?? 'claude-gone' }, handle);
+    const { getNativeTasksDb } = await import('../../store/sqlite.js');
+    if (!conversation)
+      getNativeTasksDb(tempDir)?.exec(
+        `DELETE FROM session_terminal_bindings WHERE session_id = '${id}'`,
+      );
+    await bindTerminalToSession(id, tempDir, [
+      {
+        key: `harness:claude:999999999@gone${conversation ? `|env:CLAUDE_CODE_SESSION_ID=${conversation}` : ''}`,
+        source: 'process',
+        kind: 'harness',
+      },
+    ]);
+    return id;
+  }
+  const statusFix = async () => ((await sessionStatus(tempDir)).data as { fix?: string }).fix;
+  const LIST = 'cleo session list --status active';
+
+  it('T16178: does not print a resume that would be lost because ps does not show the caller', async () => {
+    const gone = await crashed('lead', null);
+    const caller = { CLAUDE_CODE_SESSION_ID: 'claude-new' };
+    const resumed = await inTerminal(caller, () => sessionResume(tempDir, gone));
+    expect(resumed.error?.message).toContain('ps does not show your own process');
+    expect(first(await inTerminal(caller, statusFix))).toBe(LIST);
+  });
+
+  it('T16178: does not print the resume of a crashed session whose name a living one holds', async () => {
+    const { readProcessEntry } = await import('../terminal-identity.js');
+    const gone = await crashed('lead', 'claude-gone');
+    expect(first(await inTerminal(TERMINAL_C, statusFix))).toBe(`cleo session resume ${gone}`);
+    const { getTaskAccessor } = await import('../../store/data-accessor.js');
+    const at = new Date().toISOString();
+    const live = 'ses_20260101000000_aaaaaa';
+    await (await getTaskAccessor(tempDir)).upsertSingleSession({
+      id: live,
+      name: live,
+      status: 'active',
+      scope: { type: 'global' },
+      taskWork: { taskId: null, setAt: null },
+      startedAt: at,
+      lastActivity: at,
+      agentHandle: 'lead',
+      agentIdentifier: 'lead',
+    });
+    await bindTerminalToSession(live, tempDir, [
+      {
+        key: `harness:claude:${process.pid}@${readProcessEntry(process.pid)?.startedAt}|env:CLAUDE_CODE_SESSION_ID=claude-live`,
+        source: 'process',
+        kind: 'harness',
+      },
+    ]);
+    const refused = await inTerminal(TERMINAL_C, () => sessionResume(tempDir, gone));
+    expect(refused.success).toBe(false);
+    expect(first(await inTerminal(TERMINAL_C, statusFix))).toBe(LIST);
+    const write = await inTerminal(TERMINAL_C, () =>
+      requireBoundSession('test', tempDir).catch((e: CleoError) => e),
+    );
+    expect(first((write as CleoError).fix)).toBe(LIST);
+  });
+
+  it('T16178: an inherited id of an active session nobody can check names the list first', async () => {
+    const lead = await startIn(TERMINAL_A, 'lead');
+    const write = await inTerminal(
+      { CLAUDE_CODE_SESSION_ID: 'claude-new', CLEO_AGENT_ID: 'lead', CLEO_SESSION_ID: lead },
+      () => requireBoundSession('test', tempDir).catch((e: CleoError) => e),
+    );
+    expect((write as CleoError).message).toContain('cannot check whether it still runs');
+    expect(first((write as CleoError).fix)).toBe(LIST);
+  });
+
   it('decisions from an unbound terminal are refused, not filed under the newest session', async () => {
     await startIn(TERMINAL_A, 'agent-a');
     await startIn(TERMINAL_B, 'agent-b');

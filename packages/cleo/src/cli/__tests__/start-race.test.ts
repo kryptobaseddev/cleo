@@ -1011,6 +1011,30 @@ describe('a worker that starts by name only in the lead’s conversation', () =>
       180_000,
     );
 
+    it('T16178: tells a fresh conversation without a name whose session it is, and that name opens it', async () => {
+      const lead = await startUnder19();
+      const quiet = new Date(Date.now() - 6 * 60_000).toISOString();
+      query(
+        `UPDATE tasks_sessions SET started_at = '${quiet}', last_activity = '${quiet}' WHERE id = '${lead}' RETURNING id`,
+      );
+      const fresh = { CLAUDE_CODE_SESSION_ID: 'race-second' };
+      const wrote = await shell('cleo update T7001 --note fresh', fresh);
+      expect(wrote.body.error?.codeName, wrote.label).toBe('E_SESSION_UNBOUND');
+      expect(printed(wrote.body.error.fix)[0], wrote.label).toBe(
+        'cleo session list --status active',
+      );
+      const refused = await shell(`cleo session resume ${lead}`, fresh);
+      expect(refused.code, refused.label).not.toBe(0);
+      const name = /put '(CLEO_AGENT_ID=\S+)' before this/.exec(refused.body.error.fix)?.[1];
+      expect(name, refused.label).toBe('CLEO_AGENT_ID=lead');
+      const back = await shell(
+        `${name} cleo session resume ${lead} >&2 && ${name} cleo update T7001 --note back`,
+        fresh,
+      );
+      expect(back.code, back.label).toBe(0);
+      expect(back.body.meta.sessionId, back.label).toBe(lead);
+    }, 180_000);
+
     it.each([
       ['CLEO_AGENT_ID', named],
       ['only --agent', {}],

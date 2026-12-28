@@ -2484,6 +2484,18 @@ async function isResumeLost(id: string, root: string, keys: readonly TerminalKey
   return recorded.length > 0 && !recorded.some((k) => isBindingProcessLive(k.key));
 }
 
+/** Whether a resume is refused because another session holds the name, seat or goal of this one. */
+async function isRoleHeld(id: string, root: string): Promise<boolean> {
+  const { assertSessionHolder } = await import('../sessions/role-guard.js');
+  try {
+    await assertSessionHolder(root, id);
+    return false;
+  } catch (err) {
+    if (err instanceof CleoError && err.code === ExitCode.SESSION_AMBIGUOUS) return true;
+    throw err;
+  }
+}
+
 /** The way back to {@link besideInProcess}: naming the session from its own process proves the caller. */
 const wayBackInProcess = (sessions: readonly Session[]): string =>
   sessions
@@ -2532,7 +2544,12 @@ async function refuseUnboundWrite(
   const separate = `To work separately, ${await startOwnSession()}`;
   const mine: Session[] = [];
   const live: Session[] = [];
-  for (const session of found) ((await callerMayTake(session, root)) ? mine : live).push(session);
+  for (const session of found) {
+    if (!(await callerMayTake(session, root))) live.push(session);
+    // A newer living holder of its name or seat refuses the resume, so it is not offered.
+    else if ((await isResumeLost(session.id, root, keys)) || !(await isRoleHeld(session.id, root)))
+      mine.push(session);
+  }
   const describe = async (session: Session) => {
     const holder = describeHolder({ session, tasks: await leasedTasks(db, session.id) });
     return `${holder}, last active ${new Date(sessionLastSeenMs(session)).toISOString()}`;
@@ -2659,8 +2676,8 @@ async function quietWaitMs(
   session: Session,
   root: string,
   keys: readonly TerminalKey[],
+  agentId = process.env['CLEO_AGENT_ID']?.trim(),
 ): Promise<number | null> {
-  const agentId = process.env['CLEO_AGENT_ID']?.trim();
   const { provider } = splitTerminalKeys(keys);
   if (session.status !== 'active' || !agentId) return null;
   if (!session.agentIdentifier && !session.agentHandle) return null;
@@ -2887,9 +2904,15 @@ export async function checkSessionSelection(
       if (!(err instanceof CleoError) || err.code !== ExitCode.SESSION_AMBIGUOUS) throw err;
       reason = err.message;
     }
-    const wait = await quietWaitMs(session, root, keys);
-    const later =
-      wait && wait > 0
+    const caller = process.env['CLEO_AGENT_ID']?.trim();
+    const name = session.agentIdentifier || session.agentHandle || '';
+    const wait = await quietWaitMs(session, root, keys, caller || name);
+    const later = !caller
+      ? // Only its agent's name opens it again, and a fresh conversation does not know that name (T16178).
+        wait !== null && /^[\w.@-]+$/.test(name)
+        ? `${session.id} has no process on record, so only its agent '${name}' may continue it. If that is you, put 'CLEO_AGENT_ID=${name}' before this and every later cleo command. `
+        : ''
+      : wait && wait > 0
         ? `${session.id} has no process on record, so CLEO cannot prove that its program is gone. If it is, run 'cleo session resume ${session.id}' in ${Math.ceil(wait / 1000)} seconds, or reopen the same conversation, which continues at once. `
         : '';
     // Never advise the resume that was just refused.
@@ -4213,7 +4236,7 @@ export async function resolveBoundSession(
               : undefined,
             own?.session.status === 'active' && own.session.id !== envId
               ? `${second}${envId} is another caller's session. To act as your own session ${own.session.id}, run '${forgetInheritedSession()}cleo session status', and unset the same variables before every later cleo command.`
-              : `${byEnv.status === 'active' ? '' : await wayBack(scope.worktreeRoot)}${envId} is another caller's session. ${await closeCopy(envId, scope.worktreeRoot)}To act as your own, ${await startOwnSession()}`,
+              : `${byEnv.status === 'active' && !unchecked ? '' : await wayBack(scope.worktreeRoot)}${envId} is another caller's session. ${await closeCopy(envId, scope.worktreeRoot)}To act as your own, ${await startOwnSession()}`,
           );
         }
         return null;
@@ -4549,8 +4572,12 @@ async function wayBack(root: string): Promise<string> {
   const free = active.filter((id) => recorded.has(id) && held.get(id) !== 'live-harness');
   if (free.length === 0) return '';
   const only = free.length === 1 && free[0] ? await getSession(free[0], root) : null;
-  // By id only with proof that its program is gone, and when the resume would accept this caller.
-  return only && (await isSessionProvenGone(only.id, root)) && (await callerMayTake(only, root))
+  // By id only with proof that its program is gone, and when the resume would go through here.
+  return only &&
+    (await isSessionProvenGone(only.id, root)) &&
+    (await callerMayTake(only, root)) &&
+    !(await isResumeLost(only.id, root, resolveTerminalKeys())) &&
+    !(await isRoleHeld(only.id, root))
     ? `To return to session ${only.id}, which no running program holds, ${resumeCommand(only.id)}. `
     : "To return to a session you had, run 'cleo session list --status active' and resume it by its id. ";
 }
