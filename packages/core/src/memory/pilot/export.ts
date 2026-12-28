@@ -36,6 +36,7 @@ import { basename, dirname, join, resolve } from 'node:path';
 import type { DatabaseSync } from 'node:sqlite';
 import type { TableScope } from '@cleocode/contracts';
 import { ExitCode } from '@cleocode/contracts/exit-codes.js';
+import type { MemoryCarriedRow, MemoryCell } from '@cleocode/contracts/memory/akb-export.js';
 import type {
   MemoryExportReport,
   MemoryLeftOut,
@@ -51,14 +52,8 @@ import { openCleoDbSnapshot } from '../../store/open-cleo-db.js';
 import { classifyTable, getTableRegistry } from '../../store/table-classification.js';
 import { memoryRowStays, memoryTablePlan } from './table-plan.js';
 
-type Value = string | number | bigint | Uint8Array | null;
-
-/** One cell as stored: its SQLite type, and text as bytes, so no decoding can hide a change. */
-interface Cell {
-  readonly column: string;
-  readonly type: string;
-  readonly value: Value;
-}
+type Cell = MemoryCell;
+type Value = Cell['value'];
 
 const q = (name: string): string => `"${name.replaceAll('"', '""')}"`;
 
@@ -175,18 +170,79 @@ function* rowsOf(
   }
 }
 
-/** One line of the rows file: each cell is `null` or `[type, value]`, and bytes are base64. */
-function rowLine(table: string, cells: readonly Cell[]): string {
+/**
+ * One line of the rows file: each cell is `null` or `[type, value]`, and bytes are base64.
+ *
+ * @param table - The physical name.
+ * @param cells - The cells of one row.
+ * @returns JSON with a line end, which {@link readRowLine} reads back.
+ */
+export function rowLine(table: string, cells: readonly Cell[]): string {
   type Entry = [column: string, cell: [type: string, value: string] | null];
   const row = cells.map(({ column, type, value }): Entry => {
     if (value === null) return [column, null];
-    if (!(value instanceof Uint8Array)) return [column, [type, String(value)]];
+    if (!(value instanceof Uint8Array)) {
+      return [column, [type, Object.is(value, -0) ? '-0' : String(value)]];
+    }
     const bytes = Buffer.from(value);
     const text = bytes.toString('utf8');
     if (type === 'text' && Buffer.from(text, 'utf8').equals(bytes)) return [column, [type, text]];
     return [column, [type === 'text' ? 'text-base64' : type, bytes.toString('base64')]];
   });
   return `${JSON.stringify({ table, cells: Object.fromEntries(row) })}\n`;
+}
+
+function readCell(column: string, cell: unknown): Cell {
+  if (cell === null) return { column, type: 'null', value: null };
+  const [type, value]: unknown[] = Array.isArray(cell) ? cell : [];
+  if (typeof value === 'string') {
+    if (type === 'integer') return { column, type, value: BigInt(value) };
+    if (type === 'real') return { column, type, value: Number(value) };
+    if (type === 'text') return { column, type, value: Buffer.from(value, 'utf8') };
+    if (type === 'text-base64')
+      return { column, type: 'text', value: Buffer.from(value, 'base64') };
+    if (type === 'blob') return { column, type, value: Buffer.from(value, 'base64') };
+  }
+  // @sync-invariant none:input-shape a line that no rows file holds; nothing is written
+  throw new CleoError(ExitCode.VALIDATION_ERROR, `The cell ${column} is not one of a rows file`);
+}
+
+/**
+ * Read back one line that {@link rowLine} wrote, every cell with its type.
+ *
+ * @param line - The line, with or without its end.
+ * @returns The same row.
+ * @throws When the line is no such row.
+ */
+export function readRowLine(line: string): MemoryCarriedRow {
+  const row: unknown = JSON.parse(line);
+  if (
+    typeof row === 'object' &&
+    row !== null &&
+    'table' in row &&
+    typeof row.table === 'string' &&
+    'cells' in row &&
+    typeof row.cells === 'object' &&
+    row.cells !== null
+  ) {
+    const cells = Object.entries(row.cells).map(([column, cell]) => readCell(column, cell));
+    return { table: row.table, cells };
+  }
+  // @sync-invariant none:input-shape a line that no rows file holds; nothing is written
+  throw new CleoError(ExitCode.VALIDATION_ERROR, 'The line is not a row of a rows file');
+}
+
+/**
+ * The digest of one row, as the report combines them.
+ *
+ * @param cells - Every cell but those of stripped columns.
+ * @returns Lowercase hex. The order of the cells does not matter.
+ */
+export function cellsDigest(cells: readonly Cell[]): string {
+  // The type is part of the name, so text and equal bytes differ.
+  return rowDigest(
+    Object.fromEntries(cells.map(({ column, type, value }) => [`${type} ${column}`, value])),
+  );
 }
 
 /**
@@ -238,10 +294,7 @@ function readStore(storePath: string, scope: TableScope, rowsFd?: number): Memor
       const all: string[] = [];
       const carried: string[] = [];
       for (const cells of rowsOf(db, table, skipped)) {
-        // The type is part of the name, so text and equal bytes differ.
-        const digest = rowDigest(
-          Object.fromEntries(cells.map(({ column, type, value }) => [`${type} ${column}`, value])),
-        );
+        const digest = cellsDigest(cells);
         all.push(digest);
         const decides = cells.filter(({ column }) => deciding.includes(column));
         const row = Object.fromEntries(decides.map(({ column, value }) => [column, textOf(value)]));
