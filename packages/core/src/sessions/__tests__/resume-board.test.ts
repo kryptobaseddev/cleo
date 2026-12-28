@@ -1629,6 +1629,113 @@ describe('project anchors beyond recent sessions', () => {
       );
     });
 
+    it.each([
+      'live',
+      'stale',
+    ] as const)('T16089 names what was answered or replaced since the save (%s lead)', async (state) => {
+      const { askOwnerUnparked, answerOwner } = await import('../../tasks/owner-ask.js');
+      const { storeDecision } = await import('../../memory/decisions.js');
+      const { computeLeadContinuity } = await import('../resume-board.js');
+      const mbx = await import('../../orchestrate/agentmbx.js');
+      const reply = liveMailbox(12);
+      const seat = JSON.parse(reply.stdout);
+      if (state === 'stale') {
+        Object.assign(seat, { state, evidence: 'lease-lost' });
+        seat.liveness.state = 'dead';
+      }
+      vi.spyOn(mbx, 'runnerOf').mockReturnValue(async () => ({
+        ...reply,
+        stdout: JSON.stringify(seat),
+      }));
+      const decide = (decision: string, supersedes?: string) =>
+        storeDecision(root, {
+          type: 'technical',
+          decision,
+          rationale: 'Fixture',
+          confidence: 'high',
+          confirmationState: 'accepted',
+          supersedes,
+          _skipGate: true,
+        });
+      const env = { CLEO_SESSION_ID: 'ses_live', CLAUDE_CODE_SESSION_ID: 'lead' };
+      const old = await decide('Publish from any branch');
+      const { decisionId } = await askOwnerUnparked(
+        root,
+        'ask-tool',
+        {
+          question: 'Which colour has the label?',
+          options: [
+            { label: 'Blue', description: 'Blue label' },
+            { label: 'Green', description: 'Green label' },
+          ],
+          recommended: 'Blue',
+        },
+        env,
+      );
+      const savedNextAction = `Publish as ${old.id} says. Ask the owner which colour the label has.`;
+      continuation({ savedNextAction });
+      const before = await readResumeLead(root);
+      expect(before).toMatchObject({ incumbent: { state } });
+      // A crashed lead's seat refuses the board on its own.
+      if (state === 'live')
+        expect(before).toMatchObject({ handoff: { success: true, data: { savedNextAction } } });
+      else {
+        expect(before).toMatchObject({
+          handoff: {
+            success: false,
+            error: { message: expect.stringContaining('the AgentMBX lead seat is stale') },
+          },
+          leadTransfer: { authorized: false },
+          recheckCursor: null,
+        });
+        expect(JSON.stringify(before.roots)).toContain(savedNextAction);
+      }
+      expect(before).not.toHaveProperty('changedSinceSave');
+
+      const successor = await decide('Publish only from the release branch', old.id);
+      await answerOwner(root, { decisionId, via: 'ask-tool', option: 'Green' }, env);
+      const replaced = {
+        id: old.id,
+        cited: true,
+        supersededBy: successor.id,
+        decision: 'Publish only from the release branch',
+        read: `cleo memory decision-get ${successor.id}`,
+      };
+      const changedSinceSave = {
+        count: 2,
+        items: [replaced, { id: decisionId, answer: 'Green', read: `cleo ask show ${decisionId}` }],
+      };
+      const both = async () => [
+        await readResumeLead(root),
+        await computeLeadContinuity(root, { prs: false }),
+      ];
+      for (const result of await both()) {
+        expect(result).toMatchObject({ incumbent: { state }, changedSinceSave });
+        expect(result).not.toHaveProperty('ambiguousDirection');
+        expect(Buffer.byteLength(JSON.stringify(result))).toBeLessThanOrEqual(8192);
+      }
+      if (state === 'live')
+        expect((await readResumeLead(root)).recheckCursor).not.toBe(before.recheckCursor);
+
+      for (const name of ['Alpha', 'Beta'])
+        await decide(`${name} rule in force`, (await decide(`${name} rule at first`)).id);
+      for (const result of await both()) {
+        expect(result?.changedSinceSave?.count).toBe(4);
+        expect(result?.changedSinceSave?.items).toHaveLength(3);
+        expect(result?.changedSinceSave?.more).toBe('cleo memory decision-find --limit 20');
+        expect(result?.changedSinceSave?.items[0]).toEqual(replaced);
+      }
+
+      // A long hold takes the rows' place, never the count's.
+      const stop = 'STOP '.padEnd(5500, 'x');
+      note('T9003', stop);
+      for (const result of await both()) {
+        expect(JSON.stringify(result)).toContain(stop);
+        expect(result?.changedSinceSave?.count).toBe(4);
+        expect(Buffer.byteLength(JSON.stringify(result))).toBeLessThanOrEqual(8192);
+      }
+    });
+
     it('T15760 keeps governed counts discoverable, attempt-bound, and below holds in priority', async () => {
       const local = await import('../resume-governed.js');
       const { computeLeadContinuity } = await import('../resume-board.js');
@@ -2775,10 +2882,16 @@ describe('project anchors beyond recent sessions', () => {
         );
       const save = async (checkpointPr = 430, notes = saved.savedNextAction) => {
         const { updateTask } = await import('../../tasks/update.js');
-        return updateTask(
+        const result = await updateTask(
           { taskId: 'T9001', notes, checkpointPr, checkpointBlockers: saved.blockers },
           root,
         );
+        // These saves are the verified lead's: drop the mark of a save without AgentMBX (T16164).
+        result.task.notes = result.task.notes?.map((text) =>
+          text.replace(/,"seat":"[a-z]+","unverified":true(?=\}$)/, ''),
+        );
+        note('T9001', ...(result.task.notes ?? []));
+        return result;
       };
       const openHead = async (number: number) => {
         const train = await import('../../tasks/merge-train.js');
@@ -4140,10 +4253,24 @@ describe('project anchors beyond recent sessions', () => {
           'none',
           'secondary',
           'merged',
+          'merged, one decision',
         ] as const)('fits root and standing STOPs before an ordinary rule and saved queue (%s)', async (movement) => {
           const { addLeadDirective } = await import('../../store/lead-directives.js');
           const { computeLeadContinuity } = await import('../resume-board.js');
           const train = await import('../../tasks/merge-train.js');
+          const merged = movement.startsWith('merged');
+          if (movement === 'merged, one decision') {
+            const { storeDecision } = await import('../../memory/decisions.js');
+            await storeDecision(root, {
+              type: 'technical',
+              decision: 'Publish from the main branch',
+              rationale: 'Fixture',
+              confidence: 'high',
+              contextTaskId: 'T9001',
+              confirmationState: 'accepted',
+              _skipGate: true,
+            });
+          }
           const payload = JSON.parse(listing());
           const repo = payload.data.repository;
           const items = Array.from({ length: 40 }, (_, i) => ({
@@ -4165,7 +4292,7 @@ describe('project anchors beyond recent sessions', () => {
             note('T9003', rootStop);
             await save();
             if (movement === 'secondary') nodes[1]!.headRefOid = other;
-            if (movement === 'merged') {
+            if (merged) {
               repo.p430.state = 'MERGED';
               nodes.shift();
               repo.pullRequests.totalCount = nodes.length;
@@ -4186,7 +4313,7 @@ describe('project anchors beyond recent sessions', () => {
             if (movement !== 'none') expect(view?.status).toBe('unconfirmed');
             // The holds leave no room for the whole command, so the view names its read (T15942).
             expect(view?.newCheckpoint).toBe(
-              movement === 'merged'
+              merged
                 ? 'PR #430 was merged. New checkpoint: cleo session board --lead --prs --no-mbx'
                 : undefined,
             );
