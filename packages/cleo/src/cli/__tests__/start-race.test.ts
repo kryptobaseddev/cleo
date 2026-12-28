@@ -773,6 +773,9 @@ describe('a worker that starts by name only in the lead’s conversation', () =>
       ([, command = '']) => command,
     );
 
+  /** The printed command that starts an own session. */
+  const startOf = (text: string) => printed(text).find((c) => c.includes('session start')) ?? '';
+
   it('lets a worker act by its session id alone in the lead’s process, but not a second copy', async () => {
     // One harness process: the lead's, in which the worker started by name.
     const start = 'cleo session start --field /data/id --agent';
@@ -1138,7 +1141,8 @@ console.log(JSON.stringify(tables.map((name) => db.prepare('SELECT * FROM ' + na
     expect(ended.code, ended.label).toBe(0);
     const refused = await shell("cleo update T7000 --note 'after end'", env);
     expect(refused.body.error?.codeName, refused.label).toBe('E_SESSION_UNBOUND');
-    const [command = ''] = printed(refused.body.error.fix);
+    // The way back to an active session stands first (T16178); this caller has none there.
+    const command = startOf(refused.body.error.fix);
     const pasted = await shell(`${command} >&2 && cleo update T7000 --note pasted`, env);
     expect(pasted.code, pasted.label).toBe(0);
     expect(pasted.body.meta.sessionId, pasted.label).not.toBe(first);
@@ -1179,7 +1183,8 @@ console.log(JSON.stringify(tables.map((name) => db.prepare('SELECT * FROM ' + na
     const env = { CLEO_AGENT_ID: 'me', CLEO_SESSION_ID: ended };
     const refused = await shell('cleo claim T7001', env);
     expect(refused.body.error?.fix, refused.label).toContain('--agent me');
-    const [command = ''] = printed(refused.body.error.fix);
+    // The way back to an active session stands first (T16178); this caller has none there.
+    const command = startOf(refused.body.error.fix);
     const started = await shell(`${command} >&2 && cleo claim T7001`, env);
     expect(started.code, started.label).toBe(0);
     const restarted = await shell('cleo update T7001 --note restarted', env);
