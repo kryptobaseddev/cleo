@@ -1231,7 +1231,7 @@ export const OPERATIONS: OperationDef[] = [
     domain: 'session',
     operation: 'directive.list',
     description:
-      'List standing lead directives with their state: current, superseded or retired. Read only.',
+      'List standing lead directives and the STOPs and HOLDs in task notes with their state: current, superseded or retired. Read only.',
     tier: 1,
     idempotent: true,
     sessionRequired: false,
@@ -4521,7 +4521,8 @@ export const OPERATIONS: OperationDef[] = [
         name: 'takeOver',
         type: 'boolean',
         required: false,
-        description: "Take over another session's EXPIRED claim lease (audited)",
+        description:
+          'Take over a lease that expired, or whose holder session ended or process is proven dead (audited)',
         cli: { flag: 'take-over' },
       },
       {
@@ -4671,7 +4672,8 @@ export const OPERATIONS: OperationDef[] = [
         name: 'takeOver',
         type: 'boolean',
         required: false,
-        description: "Take over another session's EXPIRED lease (audited)",
+        description:
+          'Take over a lease that expired, or whose holder session ended or process is proven dead (audited)',
       },
       {
         name: 'forceClaim',
@@ -4928,13 +4930,19 @@ export const OPERATIONS: OperationDef[] = [
     gateway: 'mutate',
     domain: 'session',
     operation: 'directive.retire',
-    description: 'Withdraw a current standing directive. It stays listed as retired.',
+    description:
+      'Withdraw a current standing directive, or the STOP or HOLD of one task note. It stays listed as retired.',
     tier: 1,
     idempotent: false,
     sessionRequired: false,
     requiredParams: ['id', 'reason'],
     params: [
-      { name: 'id', type: 'string', required: true, description: 'Current directive id' },
+      {
+        name: 'id',
+        type: 'string',
+        required: true,
+        description: 'Current directive id, or <taskId>#<note number> for a hold in a task note',
+      },
       { name: 'reason', type: 'string', required: true, description: 'Why it no longer applies' },
     ] satisfies ParamDef[],
     mcpExposed: true,
@@ -5149,7 +5157,8 @@ export const OPERATIONS: OperationDef[] = [
         name: 'takeOver',
         type: 'boolean',
         required: false,
-        description: "Take over another session's EXPIRED claim on toTaskId (audited)",
+        description:
+          'Take over a lease that expired, or whose holder session ended or process is proven dead, on toTaskId (audited)',
         cli: { flag: 'take-over' },
       },
       {

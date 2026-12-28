@@ -283,10 +283,11 @@ async function sessionBoardOp(
           data: await readLeadCheckpointItems(getProjectRoot(), cursor),
         };
       }
-      return {
-        success: true as const,
-        data: await readLeadCheckpointRecovery(getProjectRoot(), cursor === 'previous'),
-      };
+      const { warnUnsavedWork } = await import('@cleocode/core/sessions/lead-checkpoint.js');
+      const data = await readLeadCheckpointRecovery(getProjectRoot(), cursor === 'previous');
+      // Not beside the read: a large store blocks this process and uses up Git's time (T16024).
+      await warnUnsavedWork(getProjectRoot());
+      return { success: true as const, data };
     }
     if (
       params.jobs ||
@@ -328,6 +329,7 @@ async function sessionBoardOp(
       return invalid('Pass recheckCursor, refreshCursor or omit cursor');
     const { readResumeLead } = await import('@cleocode/core/sessions/resume-board.js');
     const root = getProjectRoot();
+    const { warnUnsavedWork } = await import('@cleocode/core/sessions/lead-checkpoint.js');
     const board = await readResumeLead(
       root,
       mbx !== false,
@@ -335,6 +337,8 @@ async function sessionBoardOp(
       params.compact === true,
       !!refresh,
     );
+    // After the read, as above.
+    await warnUnsavedWork(root);
     // Bind the old digest to its scope independently of mutable evidence.
     // This is a consistency check, never a credential or a transfer.
     const bind = (digest: string) => {
@@ -557,7 +561,9 @@ async function sessionLintOp(params: SessionLintParams) {
 async function sessionJobListOp(
   params: SessionContracts['job.list'][0],
 ): Promise<SessionContracts['job.list'][1]> {
-  const { listBackgroundJobs } = await import('@cleocode/core/sessions/background-jobs.js');
+  const { inspectBackgroundJob, listBackgroundJobs } = await import(
+    '@cleocode/core/sessions/background-jobs.js'
+  );
   const jobs = await listBackgroundJobs(getProjectRoot());
   // Agent inspection omits launch arguments and log paths. The board provides
   // recovery instructions for unheld jobs whose processes have exited.
@@ -568,16 +574,7 @@ async function sessionJobListOp(
           (params.id === undefined || params.id === job.id) &&
           (!params.gone || job.state === 'gone'),
       )
-      .map(({ id, purpose, pid, sessionId, state, goneReason, nonDurable, restartHold }) => ({
-        id,
-        purpose,
-        pid,
-        sessionId,
-        state,
-        goneReason,
-        nonDurable,
-        restartHold,
-      })),
+      .map(inspectBackgroundJob),
   };
 }
 
@@ -601,8 +598,8 @@ async function sessionJobReleaseOp(
 async function sessionDirectiveListOp(
   params: SessionContracts['directive.list'][0],
 ): Promise<SessionContracts['directive.list'][1]> {
-  const { listLeadDirectives } = await import('@cleocode/core/store/lead-directives.js');
-  return { directives: await listLeadDirectives(getProjectRoot(), params.taskId) };
+  const { listStandingInstructions } = await import('@cleocode/core/store/lead-directives.js');
+  return listStandingInstructions(getProjectRoot(), params.taskId);
 }
 
 async function sessionDirectiveAddOp(

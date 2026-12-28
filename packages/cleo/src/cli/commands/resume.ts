@@ -181,6 +181,9 @@ export const resumeCommand = defineCommand({
       args['git-page'] === true ||
       skipGitPage ||
       [state, limit, cursor, gitCursor].some((option) => option !== undefined);
+    // Counted after the board's own reads: a large store blocks this process, and Git's time
+    // would run out before its answer is read (T16024).
+    const { warnUnsavedWork } = await import('@cleocode/core/sessions/lead-checkpoint.js');
     if (!wantsBoard) {
       const { computeLeadContinuity } = await import('@cleocode/core/sessions/resume-board.js');
       const view = await computeLeadContinuity(getProjectRoot(), {
@@ -188,6 +191,7 @@ export const resumeCommand = defineCommand({
         mbx: !negatedFlag(args, 'mbx'),
       });
       if (view) {
+        await warnUnsavedWork(getProjectRoot());
         cliOutput(view, { command: 'resume', operation: RESUME_BOARD_OPERATION });
         return;
       }
@@ -214,6 +218,7 @@ export const resumeCommand = defineCommand({
       process.exitCode = 6;
     });
     if (!result) return;
+    await warnUnsavedWork(getProjectRoot());
     const served = result.board.tasks?.coverage.limit;
     if (!result.withinBudget) {
       cliError('Even a one-row resume page exceeds its token budget', 6, {

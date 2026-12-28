@@ -142,8 +142,10 @@ describe('Session lifecycle', () => {
     expect(noSession).toBeNull();
 
     // Start one
-    await startSession(tempDir, { name: 'Test', scope: 'global' });
+    const started = await startSession(tempDir, { name: 'Test', scope: 'global' });
 
+    // This caller has no identity of its own, so it names its session (T15876).
+    vi.stubEnv('CLEO_SESSION_ID', started.id);
     const active = await sessionStatus(tempDir, {});
     expect(active).not.toBeNull();
     expect(active!.status).toBe('active');

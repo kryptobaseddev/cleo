@@ -121,11 +121,19 @@ class StoreInspectionPending extends Error {
  * Prove quiescence without SQLite-opening the damaged file. Wait at most 15 seconds
  * for CLEO teardown or incomplete handle probes to resolve, rechecking every handle and lock.
  * Persistent holders or unknown inspections return E_STORE_IN_USE with a shutdown fix.
+ * `holderWaitMs` shortens only the wait for a proven holder: an ordinary open must not
+ * wait 15 seconds for a daemon that stays (T15933).
  * The first-open lock and restore marker must remain held throughout the wait.
  */
-export async function assertRepairQuiescent(target: string, diagnostics: string[]): Promise<void> {
-  const deadline = Date.now() + 15_000;
+export async function assertRepairQuiescent(
+  target: string,
+  diagnostics: string[],
+  holderWaitMs = 15_000,
+): Promise<void> {
+  const started = Date.now();
+  const deadline = started + 15_000;
   let waited = false;
+  let lastHolder = '';
   for (;;) {
     try {
       await checkRepairQuiescent(target, diagnostics, deadline);
@@ -140,6 +148,13 @@ export async function assertRepairQuiescent(target: string, diagnostics: string[
         pid,
         command: readProcessArgs(pid),
       }));
+      const describe = (list: typeof holders): string =>
+        list
+          .map(
+            ({ pid, command }) =>
+              `pid ${pid} (${command === null ? 'command unavailable' : redactCommandLine(command)})`,
+          )
+          .join(', ');
       const cleoOnly =
         holders.length > 0 &&
         holders.every(
@@ -154,18 +169,15 @@ export async function assertRepairQuiescent(target: string, diagnostics: string[
         holders.every(({ command }) => command === null || command.endsWith('<defunct>'));
       if (
         (error instanceof StoreInspectionPending || cleoOnly || exiting) &&
-        Date.now() < deadline
+        Date.now() < (error instanceof StoreHolder ? started + holderWaitMs : deadline)
       ) {
         waited = true;
+        if (error instanceof StoreHolder) lastHolder = describe(holders);
         await setTimeout(Math.min(200, Math.max(1, deadline - Date.now())));
         continue;
       }
-      const who = holders
-        .map(
-          ({ pid, command }) =>
-            `pid ${pid} (${command === null ? 'command unavailable' : redactCommandLine(command)})`,
-        )
-        .join(', ');
+      // A last probe cut short by the deadline must not lose the holder already seen.
+      const who = describe(holders) || lastHolder;
       // @sync-invariant none:local-only unproved local quiescence prevents publication
       throw new CleoError(
         ExitCode.LOCK_TIMEOUT,
@@ -319,7 +331,8 @@ async function checkRepairQuiescent(
     ...new Set(records.filter((line) => line.startsWith('p')).map((line) => Number(line.slice(1)))),
   ];
   if (
-    (probe.status !== 0 && !(probe.status === 1 && records.length === 0)) ||
+    // lsof also exits 1 beside a complete listing when one path, such as a replaced WAL, has no opener.
+    (probe.status !== 0 && probe.status !== 1) ||
     unexpected ||
     records.some((line) => !/^(?:p[1-9]\d*|f(?!NOFD)\S+)$/.test(line)) ||
     (records.length > 0 && pids.length === 0) ||
