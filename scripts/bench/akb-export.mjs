@@ -11,6 +11,10 @@
  * imports the vendored engine itself, as the loader hands out neither. It also
  * says what the bytes of the file are.
  *
+ * The phases of the export are measured one by one, with the memory that each one
+ * takes and what stays alive after it. A thread reads the resident memory while the
+ * phase runs, as most of them block this one.
+ *
  * It only runs when called: CI does not.
  *
  * Every row is printed as soon as it is known. After five minutes the script
@@ -26,6 +30,9 @@ import { tmpdir } from 'node:os';
 import { delimiter, join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { fileURLToPath, pathToFileURL } from 'node:url';
+import { setFlagsFromString } from 'node:v8';
+import { runInNewContext } from 'node:vm';
+import { Worker } from 'node:worker_threads';
 import { sandboxEnvironment } from '../lib/sandbox-env.mjs';
 
 const SIZES = [100, 1_000, 10_000];
@@ -33,6 +40,8 @@ const SIZES = [100, 1_000, 10_000];
 const SAMPLES = 5;
 /** All of it, with some seconds left to clean up. */
 const MOST_MS = 290_000;
+/** Milliseconds between two looks at the memory of a phase. */
+const LOOK_MS = 2;
 /** How many entries each reading process gets, and the reads that are shown. */
 const READS = 10;
 const SHOWN = [1, 2, 3, READS];
@@ -71,21 +80,71 @@ async function makeStore(path, count) {
   db.close();
 }
 
-/** The steps of the export, one after the other, each with its time. */
+/**
+ * Watch the resident memory of this process from a thread. `during` gives the
+ * highest value seen while a step ran, not the running maximum of the process.
+ */
+async function watchMemory() {
+  const now = new Int32Array(new SharedArrayBuffer(4));
+  // One place for each phase, so that a late look never counts for the next.
+  const peaks = new Float64Array(new SharedArrayBuffer(8 * 100));
+  const look = `
+    const { now, peaks, every } = require('node:worker_threads').workerData;
+    for (;;) {
+      const at = Atomics.load(now, 0);
+      peaks[at] = Math.max(peaks[at], process.memoryUsage.rss());
+      Atomics.wait(now, 0, at, every);
+    }`;
+  const thread = new Worker(look, { eval: true, workerData: { now, peaks, every: LOOK_MS } });
+  await new Promise((resolve, reject) => thread.once('online', resolve).once('error', reject));
+  let last = 0;
+  return {
+    async during(step) {
+      const before = process.memoryUsage.rss();
+      const at = ++last;
+      Atomics.store(now, 0, at);
+      const result = await step();
+      const after = process.memoryUsage.rss();
+      Atomics.store(now, 0, 0);
+      return { result, before, peak: Math.max(before, peaks[at], after), after };
+    },
+    stop: () => thread.terminate(),
+  };
+}
+
+/** The steps of the export, one after the other, each with its time and memory. */
 async function phases(storePath, file) {
   const { loadAkbEngine } = await load('memory/pilot/akb-engine');
   const { exportMemoryTables } = await load('memory/pilot/export');
   const { MEMORY_AKB_SCHEMA, planAkbEntries } = await load('memory/pilot/akb-plan');
-  const { memoryReader, proveMemoryAkb } = await load('memory/pilot/akb-proof');
+  const { memoryReader, proveMemoryAkb, takeBackMemoryRows } = await load('memory/pilot/akb-proof');
   const { writeMemoryEntries } = await load('memory/pilot/akb-export');
-  const times = {};
-  const timed = async (name, step) => {
-    const start = performance.now();
-    const result = await step();
-    times[name] = performance.now() - start;
-    return result;
+  setFlagsFromString('--expose-gc');
+  const collect = runInNewContext('gc');
+  /** Bytes in use after a collection, in the heap and outside it. */
+  const alive = () => {
+    collect();
+    const { heapUsed, external } = process.memoryUsage();
+    return heapUsed + external;
   };
   const engine = loadAkbEngine('akb');
+  const memory = await watchMemory();
+  const measured = {};
+  let kept = alive();
+  const timed = async (name, step) => {
+    let time = 0;
+    const { result, ...rss } = await memory.during(async () => {
+      const start = performance.now();
+      const answer = await step();
+      time = performance.now() - start;
+      return answer;
+    });
+    // Not timed. Each phase starts without the garbage of the one before.
+    const now = alive();
+    measured[name] = { time, ...rss, alive: now, added: now - kept };
+    kept = now;
+    return result;
+  };
   const rows = [];
   const report = await timed('read', () =>
     exportMemoryTables(storePath, 'global', (row) => rows.push(row)),
@@ -93,13 +152,21 @@ async function phases(storePath, file) {
   const plan = await timed('plan', () => planAkbEntries(rows, scope));
   const store = await engine.openForExport(file, { schema: MEMORY_AKB_SCHEMA });
   await timed('write', () => writeMemoryEntries(engine, store, scope, plan.entries));
-  await timed('index', () => store.searchIndex(memoryReader(scope, 'personal')));
+  const index = await timed('index', () => store.searchIndex(memoryReader(scope, 'personal')));
   await store.close();
   const reader = await engine.openStore(file);
   const proof = await timed('prove', () => proveMemoryAkb(reader, scope, { report, plan }));
   await reader.close();
   assert.equal(proof.ok, true);
-  return times;
+  const again = await engine.openStore(file);
+  const back = await timed('take back', () => takeBackMemoryRows(again));
+  await again.close();
+  await memory.stop();
+  // Used here, so that all of it was alive until now, as in the export.
+  assert(index);
+  assert.equal(back.length, plan.entries.length);
+  assert.equal(rows.length, plan.entries.length + plan.held.length);
+  return measured;
 }
 
 const sizeOf = (path) => statSync(path, { throwIfNoEntry: false })?.size ?? 0;
@@ -314,6 +381,8 @@ Node ${process.version} on ${process.platform}-${process.arch} Â· files cached Â
 
 The export and its phases are **single runs**: read them as a size, not as a precise figure. The phases come from a second export, step by step. Only the reading times are medians, of ${SAMPLES} fresh processes each; "first" and "start" count from the start of the process.
 
+"peak memory" of the whole export is the highest the process ever had. For each phase it is the highest of that phase alone, looked at every ${LOOK_MS} ms. After each phase the garbage is collected, which the export itself does not do, so the phases need less than the whole export. Resident memory that was freed may stay with the process: read "in use" for what is kept.
+
 "default" reads through the pilot's loader, which checks the engine's bytes and the file before it opens it. "pinned" opens the file with \`shipped\` and names one checkpoint in every read; it skips the loader and its checks, so compare the gets apart from the start and the open.
 
 | Memories | Measure | Value | From |
@@ -428,11 +497,21 @@ The export and its phases are **single runs**: read them as a size, not as a pre
       ]);
 
       doing = `${size}: the phases`;
-      const times = run('phases', store, file('phases'));
-      if (!times) return false;
+      const phasesDone = run('phases', store, file('phases'));
+      if (!phasesDone) return false;
       print(
         'single run',
-        Object.entries(times).map(([name, value]) => [`phase: ${name}`, ms(value)]),
+        Object.entries(phasesDone).flatMap(
+          ([name, { time, before, peak, after, alive, added }]) => [
+            [`phase: ${name}`, ms(time)],
+            [`${name}: resident before`, mib(before)],
+            [`${name}: resident at its peak`, mib(peak)],
+            [`${name}: its own part of the peak`, mib(peak - before)],
+            [`${name}: resident after`, mib(after)],
+            [`${name}: still in use after a collection`, mib(alive)],
+            [`${name}: in use more than before it`, mib(added)],
+          ],
+        ),
       );
       return true;
     };
