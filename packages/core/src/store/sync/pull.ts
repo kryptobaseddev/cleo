@@ -694,7 +694,15 @@ export async function pullStream(
   const atHead = refused === null && cursor.after >= head && apply.deferred === 0;
   const rebind =
     o.rebind !== undefined && atHead
-      ? rebindAtHead(db, { ...o.rebind, scope: o.scope, stream: o.stream, cursor })
+      ? rebindAtHead(db, {
+          ...o.rebind,
+          scope: o.scope,
+          stream: o.stream,
+          cursor,
+          ...(o.apply?.undoBudgetBytes !== undefined
+            ? { undoBudgetBytes: o.apply.undoBudgetBytes }
+            : {}),
+        })
       : null;
   return {
     stream: o.stream,

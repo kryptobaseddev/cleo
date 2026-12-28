@@ -3562,6 +3562,7 @@ export {
   type CloudConflictField,
   type CloudConflictResolveResult,
   type CloudConflictsResult,
+  type CloudConflictsRetryResult,
   type CloudDeviceOverviewResult,
   type CloudDeviceOverviewRow,
   type CloudJournalActivityDevice,
