@@ -300,6 +300,9 @@ export interface CloudSyncStreamResult {
   redelivered: number;
   /** Transactions applied; still held (pending, clock skew, or a newer schema); in conflict. */
   applied: number;
+  /** Own transactions skipped on proof that the store holds them; transactions applied in a rebase. */
+  proven: number;
+  rebased: number;
   held: number;
   conflicts: number;
   /** The stream position this store has staged up to, and the server's head (null when not pulled). */
@@ -645,6 +648,32 @@ export interface CloudConflictsResult {
   /** All conflicts in the store. */
   total: number;
   conflicts: CloudConflict[];
+  warnings: CloudWarning[];
+}
+
+/** `cleo cloud conflicts retry [--apply]` (T15944). */
+export interface CloudConflictsRetryResult {
+  scope: CloudVaultScope;
+  /** True unless `--apply` was given: everything was rolled back. */
+  dryRun: boolean;
+  restored: number;
+  /** Rows that were already here; their conflicts close. */
+  present: number;
+  /** Still refused: their conflicts stay open. */
+  refused: number;
+  /** Open conflicts of any kind, before and after. */
+  open: { before: number; after: number };
+  /** Rows per table looked at, before and after. */
+  rows: Record<string, { before: number; after: number }>;
+  items: {
+    id: number;
+    table: string;
+    uid: string;
+    outcome: 'restored' | 'present' | 'refused';
+    reason: string | null;
+  }[];
+  /** Whether a store backup was written first (`cleo backup list`). */
+  backup: boolean;
   warnings: CloudWarning[];
 }
 

@@ -620,9 +620,9 @@ export const EXEMPT = {
       reason: 'sequenced own txns (local-only): echoes the stream sequenced (T13193)',
     },
     _sync_undo: {
-      count: 2,
+      count: 3,
       reason:
-        "undo log (local-only): a sequenced own txn's undo, and a netted-away frame's, are dropped (§3.5 drop rule, T13193)",
+        "undo log (local-only): a sequenced own txn's undo, a netted-away frame's (§3.5 drop rule, T13193), and a sealed unframed write's, which nothing reads again (T16102), are dropped",
     },
   },
   'packages/core/src/store/sync/structural.ts': {

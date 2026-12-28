@@ -241,9 +241,13 @@ function uniqueKeyFootprint(db: DatabaseSync, def: CaptureTableDef, op: LedgerOp
       // (T13274). The op left those parts as they were, so its before-image key
       // holds them too, unless a later op moved them: that op claims its own key.
       // A local key that never travels is claimed by the uid it stands for (T15944).
-      const named = cols.map((c) =>
-        image !== undefined && c in image ? c : (def.refSources?.get(c)?.uidColumn ?? c),
-      );
+      // A row that stores no such uid claims its local key.
+      const named = cols.map((c) => {
+        const uidColumn = def.refSources?.get(c)?.uidColumn;
+        if (uidColumn === undefined || (image !== undefined && c in image)) return c;
+        const held = image?.[uidColumn] ?? currentWire(db, def, op.u, [uidColumn])[uidColumn];
+        return held === undefined || held === null ? c : uidColumn;
+      });
       const missing = op.o === 'U' ? named.filter((c) => !(image !== undefined && c in image)) : [];
       if (missing.length === cols.length) continue; // the key does not move
       const current = missing.length > 0 ? currentWire(db, def, op.u, missing) : {};

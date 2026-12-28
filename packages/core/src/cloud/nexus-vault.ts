@@ -3295,6 +3295,8 @@ const syncStreamResult = (
   staged: 0,
   redelivered: 0,
   applied: 0,
+  proven: 0,
+  rebased: 0,
   held: 0,
   conflicts: 0,
   after: null,
@@ -3454,6 +3456,8 @@ async function syncOneStream(
     staged: pull.staged,
     redelivered: pull.redelivered,
     applied: apply?.applied ?? 0,
+    proven: apply?.proven ?? 0,
+    rebased: apply?.rebased ?? 0,
     held:
       (apply?.pending ?? 0) +
       (apply?.heldSkew ?? 0) +
