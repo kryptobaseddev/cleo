@@ -1,5 +1,5 @@
 <p align="center">
-  <a href="https://cleocode.dev"><img src="docs/assets/banner.png" alt="Your AI tools have never met. CLEO gives them one plan, one memory and one lead." width="100%" /></a>
+  <a href="https://cleocode.dev"><img src="docs/assets/banner.png" alt="Your AI tools have never met. Cleo gives them one plan, one memory and one lead." width="100%" /></a>
 </p>
 
 <p align="center">
@@ -16,19 +16,19 @@
   <a href="https://nodejs.org/"><img src="https://img.shields.io/badge/node-%3E%3D24.16.0-brightgreen.svg" alt="Node.js 24.16.0 or newer" /></a>
 </p>
 
-# CLEO
+# Cleo Code
 
 You pay for Claude, Codex, Gemini and Kimi. You open them in Cursor, VS Code and
 three terminals. None of them knows what the others did, so you carry the
 context between them.
 
-**CLEO gives them one plan, one memory and one lead.** Tell your lead agent what
+**Cleo gives them one plan, one memory and one lead.** Tell your lead agent what
 you want. It splits the work, hands each part to an agent, and has another agent
 check the result. You keep the tools and subscriptions you already have.
 
 > It's made me a 100x developer.
 >
-> *The developer who built CLEO, and builds with it every day*
+> *The developer who built Cleo, and builds with it every day*
 
 ## Install
 
@@ -52,22 +52,22 @@ Windows, pnpm and upgrades are covered in the [install guide](docs/guide/install
   one agent, session and tool to the next.
 - **"Done" comes with proof.** A task closes on commits, tests and a review
   tied to its acceptance criteria. An agent's word isn't enough.
-- **A bad merge can't scramble your plan.** Git keeps your code. CLEO keeps
+- **A bad merge can't scramble your plan.** Git keeps your code. Cleo keeps
   tasks and memory in its own local store, outside your branches.
-- **You aren't locked in.** Any agent that can run a command can use CLEO.
+- **You aren't locked in.** Any agent that can run a command can use Cleo.
   It includes adapters for Claude Code, Codex, Cursor, Gemini, Kimi, OpenCode
   and Pi.
 
 ## Free on your machines, connected with Nexus
 
-| | CLEO | Cleo Nexus |
+| | Cleo | Cleo Nexus |
 |---|---|---|
 | **What it is** | The open source tool in this repo | The hosted app at [cleocode.dev](https://cleocode.dev) |
 | **Where it runs** | On each of your machines, as many as you like | In your browser, or on your phone's Home Screen |
 | **What you get** | Tasks, memory, docs, code intelligence and multi-agent work | Your projects, devices and live agents in one place |
-| **Account** | None | Sign in at cleocode.dev |
+| **Account** | None | `cleo login nexus`, or sign in at cleocode.dev |
 
-CLEO works fully without Nexus. Machines that run only CLEO don't talk to each
+Cleo works fully without Nexus. Machines that run only Cleo don't talk to each
 other across networks.
 
 ## Your first task
@@ -120,8 +120,8 @@ and `cleo session end --note "<handoff>"`. The next session starts with
 | **Memory (BRAIN)** | Observations, decisions and lessons kept across sessions and searchable | `cleo memory observe`, `cleo memory find`, `cleo briefing` |
 | **Code intelligence (Nexus)** | A symbol graph of your repo: callers, blast radius, impact before you edit | `cleo nexus analyze`, `cleo nexus impact <symbol>` |
 | **Release** | One command tags the newest commit on main with green CI and publishes from changesets | `cleo release cut <version> --dry-run` |
-| **Multi-agent work** | A lead splits an epic into waves; `cleo orchestrate spawn` prepares a worker's prompt for any harness, and `cleo orchestrate spawn-execute` can start a harness CLI through a provider adapter. Each worker gets its own worktree and session binding. AgentMBX is the messaging layer between agents: `--lead-mbx` names the lead's mailbox in the worker's prompt | `cleo orchestrate start <epic>`, `cleo orchestrate spawn <task>` |
-| **Autonomous runs (CLEO Goal)** | CLEO Goal (`@cleocode/goal`, bin `cleo-goal`) is the one autonomous driver: it keeps a harness working toward a goal through that harness's own hook. CLEO drafts the goal from task criteria and closes tasks from the run's evidence | `cleo goal draft`, `cleo goal start`, `cleo goal status` |
+| **Multi-agent work** | A lead splits an epic into waves; `cleo orchestrate spawn` prepares a worker's prompt for any harness, and `cleo orchestrate spawn-execute` can start a harness CLI through a provider adapter. Each worker gets its own worktree and session binding. Agents message each other through the `agentmbx` package: `--lead-mbx` names the lead's mailbox in the worker's prompt | `cleo orchestrate start <epic>`, `cleo orchestrate spawn <task>` |
+| **Autonomous runs (Cleo Goal)** | Cleo Goal (`@cleocode/goal`, bin `cleo-goal`) is the one autonomous driver: it keeps a harness working toward a goal through that harness's own hook. Cleo drafts the goal from task criteria and closes tasks from the run's evidence | `cleo goal draft`, `cleo goal start`, `cleo goal status` |
 
 </details>
 
@@ -130,7 +130,7 @@ returns a single JSON envelope on stdout, so any agent can read it.
 
 ## Docs that don't rot
 
-Agents write a lot of documentation, and most of it goes stale. CLEO keeps one
+Agents write a lot of documentation, and most of it goes stale. Cleo keeps one
 home per document, gives it a stable name, and flags it when the code it covers
 has changed.
 
@@ -159,7 +159,7 @@ The CLI is `@cleocode/cleo`, and it installs the rest.
 | [`@cleocode/nexus`](packages/nexus) | Code intelligence and the cross-project registry |
 | [`@cleocode/caamp`](packages/caamp) | Provider registry and agent package management |
 | [`@cleocode/adapters`](packages/adapters) | Provider adapters (Claude Code, Codex, Cursor, Gemini, Kimi, OpenCode and more) |
-| [`@cleocode/skills`](packages/skills) | The `ct-*` skills that teach agents how to use CLEO |
+| [`@cleocode/skills`](packages/skills) | The `ct-*` skills that teach agents how to use Cleo |
 | [`@cleocode/cant`](packages/cant) | The CANT agent-definition language |
 
 </details>
@@ -184,7 +184,7 @@ cut from main with `cleo release cut`.
 
 ## Support
 
-If CLEO helps your work, star the repo or [buy a coffee](https://ko-fi.com/H2H815OTBU).
+If Cleo helps your work, star the repo or [buy a coffee](https://ko-fi.com/H2H815OTBU).
 
 ## License
 
