@@ -25,6 +25,8 @@ export interface KnowledgeRef {
   detail?: string;
   sha256?: string;
   citation?: string;
+  /** Identifies the reviewed AKB projection used by this search hit. */
+  artifactDigest?: string;
   marks?: string[];
   stale?: boolean;
   trust?: string;
@@ -38,6 +40,15 @@ export interface KnowledgeRecord extends KnowledgeRef {
   version?: string | null;
   links: KnowledgeRef[];
   citations?: string[];
+  requestedCitation?: string;
+  citationStatus?: 'current' | 'changed';
+  provenance?: {
+    documentId: string;
+    path: string;
+    commit: string;
+    digest: string;
+    algorithm: 'sha256';
+  };
 }
 
 /** A bounded page of references with explicit coverage. */

@@ -110,10 +110,10 @@ importers:
     dependencies:
       '@ai-sdk/anthropic':
         specifier: ^3.0.69
-        version: 3.0.69(zod@4.6.7)
+        version: 3.0.69(zod@4.3.6)
       '@ai-sdk/openai':
         specifier: ^2.0.53
-        version: 2.0.103(zod@4.6.7)
+        version: 2.0.103(zod@4.3.6)
       '@cleocode/caamp':
         specifier: workspace:*
         version: link:../caamp
@@ -125,7 +125,7 @@ importers:
         version: link:../paths
       ai:
         specifier: ^6.0.168
-        version: 6.0.168(zod@4.6.7)
+        version: 6.0.168(zod@4.3.6)
     devDependencies:
       '@cleocode/core':
         specifier: workspace:*
@@ -342,7 +342,7 @@ importers:
         version: 0.24.8
       llmtxt:
         specifier: ^2026.5.15
-        version: 2026.5.15(@cleocode/lafs@packages+lafs)(drizzle-orm@1.0.0-rc.4(@opentelemetry/api@1.9.0)(@sinclair/typebox@0.34.49)(@types/mssql@9.1.9(@azure/core-client@1.10.1))(better-sqlite3@12.9.0)(mssql@11.0.1(@azure/core-client@1.10.1))(postgres@3.4.9)(typebox@1.1.38)(zod@4.6.7))(onnxruntime-node@1.24.3)(postgres@3.4.9)
+        version: 2026.5.15(@cleocode/lafs@packages+lafs)(drizzle-orm@1.0.0-rc.4(@opentelemetry/api@1.9.0)(@sinclair/typebox@0.34.49)(@types/mssql@9.1.9(@azure/core-client@1.10.1))(better-sqlite3@12.9.0)(mssql@11.0.1(@azure/core-client@1.10.1))(postgres@3.4.9)(typebox@1.1.38)(zod@4.3.6))(onnxruntime-node@1.24.3)(postgres@3.4.9)
       node-cron:
         specifier: ^4.2.1
         version: 4.2.1
@@ -410,7 +410,7 @@ importers:
         version: link:../paths
       '@mariozechner/pi-coding-agent':
         specifier: '>=0.60.0'
-        version: 0.66.0(@modelcontextprotocol/sdk@1.30.1(zod@4.6.7))(ws@8.20.0)(zod@4.6.7)
+        version: 0.66.0(@modelcontextprotocol/sdk@1.30.1(zod@4.3.6))(ws@8.20.0)(zod@4.3.6)
       '@sinclair/typebox':
         specifier: ^0.34.49
         version: 0.34.49
@@ -680,7 +680,7 @@ importers:
         version: link:../contracts
       drizzle-orm:
         specifier: 1.0.0-rc.4
-        version: 1.0.0-rc.4(@opentelemetry/api@1.9.0)(@sinclair/typebox@0.34.49)(@types/mssql@9.1.9(@azure/core-client@1.10.1))(better-sqlite3@12.9.0)(mssql@11.0.1(@azure/core-client@1.10.1))(postgres@3.4.9)(typebox@1.1.38)(zod@4.6.7)
+        version: 1.0.0-rc.4(@opentelemetry/api@1.9.0)(@sinclair/typebox@0.34.49)(@types/mssql@9.1.9(@azure/core-client@1.10.1))(better-sqlite3@12.9.0)(mssql@11.0.1(@azure/core-client@1.10.1))(postgres@3.4.9)(typebox@1.1.38)(zod@4.3.6)
       graphology:
         specifier: ^0.26.0
         version: 0.26.0(graphology-types@0.24.8)
@@ -764,7 +764,7 @@ importers:
         version: link:../core
       drizzle-orm:
         specifier: 1.0.0-rc.4
-        version: 1.0.0-rc.4(@opentelemetry/api@1.9.0)(@sinclair/typebox@0.34.49)(@types/mssql@9.1.9(@azure/core-client@1.10.1))(better-sqlite3@12.9.0)(mssql@11.0.1(@azure/core-client@1.10.1))(postgres@3.4.9)(typebox@1.1.38)(zod@4.6.7)
+        version: 1.0.0-rc.4(@opentelemetry/api@1.9.0)(@sinclair/typebox@0.34.49)(@types/mssql@9.1.9(@azure/core-client@1.10.1))(better-sqlite3@12.9.0)(mssql@11.0.1(@azure/core-client@1.10.1))(postgres@3.4.9)(typebox@1.1.38)(zod@4.3.6)
       js-yaml:
         specifier: ^4.1.0
         version: 4.1.1
@@ -793,7 +793,7 @@ importers:
     devDependencies:
       '@modelcontextprotocol/sdk':
         specifier: 1.30.1
-        version: 1.30.1(zod@4.6.7)
+        version: 1.30.1(zod@4.3.6)
       agentmbx:
         specifier: ^0.5.112
         version: 0.5.112
@@ -817,16 +817,16 @@ importers:
         version: 1.80.0
       '@ai-sdk/anthropic':
         specifier: '*'
-        version: 3.0.69(zod@4.6.7)
+        version: 3.0.69(zod@4.3.6)
       '@ai-sdk/openai-compatible':
         specifier: '*'
-        version: 2.0.41(zod@4.6.7)
+        version: 2.0.41(zod@4.3.6)
       '@ai-sdk/provider-utils':
         specifier: '*'
-        version: 4.0.23(zod@4.6.7)
+        version: 4.0.23(zod@4.3.6)
       '@cleocode/akb-core':
-        specifier: 0.10.0
-        version: 0.10.0
+        specifier: 0.11.0
+        version: 0.11.0
       '@cleocode/brain':
         specifier: workspace:*
         version: link:../brain
@@ -874,7 +874,7 @@ importers:
         version: 3.3.1
       llmtxt:
         specifier: ^2026.5.15
-        version: 2026.5.15(@cleocode/lafs@packages+lafs)(drizzle-orm@1.0.0-rc.4(@opentelemetry/api@1.9.0)(@sinclair/typebox@0.34.49)(@types/mssql@9.1.9(@azure/core-client@1.10.1))(better-sqlite3@12.9.0)(mssql@11.0.1(@azure/core-client@1.10.1))(postgres@3.4.9)(typebox@1.1.38)(zod@4.6.7))(onnxruntime-node@1.24.3)(postgres@3.4.9)
+        version: 2026.5.15(@cleocode/lafs@packages+lafs)(drizzle-orm@1.0.0-rc.4(@opentelemetry/api@1.9.0)(@sinclair/typebox@0.34.49)(@types/mssql@9.1.9(@azure/core-client@1.10.1))(better-sqlite3@12.9.0)(mssql@11.0.1(@azure/core-client@1.10.1))(postgres@3.4.9)(typebox@1.1.38)(zod@4.3.6))(onnxruntime-node@1.24.3)(postgres@3.4.9)
       loro-crdt:
         specifier: '*'
         version: 1.11.0
@@ -1443,8 +1443,8 @@ packages:
   '@clack/prompts@1.2.0':
     resolution: {integrity: sha512-4jmztR9fMqPMjz6H/UZXj0zEmE43ha1euENwkckKKel4XpSfokExPo5AiVStdHSAlHekz4d0CA/r45Ok1E4D3w==}
 
-  '@cleocode/akb-core@0.10.0':
-    resolution: {integrity: sha512-nW3z0Kgr1TvAHJDcpAz4Sh32A94Kkt35w/tlGvlYcnTe0kx5uQ68+pmDRIkRTq6CNiXpPo06XvJVoj2ZHaoXSQ==}
+  '@cleocode/akb-core@0.11.0':
+    resolution: {integrity: sha512-FVQH7rEFBmlW3Otjr9xkZpXxgWdeBhrzf5HkPRQLcnFF0GbTONVUmrEwvawroABqbHD2vUS5nq06o5tVkZe3oQ==}
     engines: {node: '>=22.18'}
     hasBin: true
     peerDependencies:
@@ -6381,18 +6381,12 @@ snapshots:
       '@ai-sdk/provider-utils': 4.0.23(zod@4.3.6)
       zod: 4.3.6
 
-  '@ai-sdk/anthropic@3.0.69(zod@4.6.7)':
+  '@ai-sdk/gateway@3.0.104(zod@4.3.6)':
     dependencies:
       '@ai-sdk/provider': 3.0.8
-      '@ai-sdk/provider-utils': 4.0.23(zod@4.6.7)
-      zod: 4.6.7
-
-  '@ai-sdk/gateway@3.0.104(zod@4.6.7)':
-    dependencies:
-      '@ai-sdk/provider': 3.0.8
-      '@ai-sdk/provider-utils': 4.0.23(zod@4.6.7)
+      '@ai-sdk/provider-utils': 4.0.23(zod@4.3.6)
       '@vercel/oidc': 3.2.0
-      zod: 4.6.7
+      zod: 4.3.6
 
   '@ai-sdk/gateway@3.0.99(zod@4.3.6)':
     dependencies:
@@ -6407,24 +6401,18 @@ snapshots:
       '@ai-sdk/provider-utils': 4.0.23(zod@4.3.6)
       zod: 4.3.6
 
-  '@ai-sdk/openai-compatible@2.0.41(zod@4.6.7)':
-    dependencies:
-      '@ai-sdk/provider': 3.0.8
-      '@ai-sdk/provider-utils': 4.0.23(zod@4.6.7)
-      zod: 4.6.7
-
-  '@ai-sdk/openai@2.0.103(zod@4.6.7)':
+  '@ai-sdk/openai@2.0.103(zod@4.3.6)':
     dependencies:
       '@ai-sdk/provider': 2.0.1
-      '@ai-sdk/provider-utils': 3.0.23(zod@4.6.7)
-      zod: 4.6.7
+      '@ai-sdk/provider-utils': 3.0.23(zod@4.3.6)
+      zod: 4.3.6
 
-  '@ai-sdk/provider-utils@3.0.23(zod@4.6.7)':
+  '@ai-sdk/provider-utils@3.0.23(zod@4.3.6)':
     dependencies:
       '@ai-sdk/provider': 2.0.1
       '@standard-schema/spec': 1.1.0
       eventsource-parser: 3.0.6
-      zod: 4.6.7
+      zod: 4.3.6
 
   '@ai-sdk/provider-utils@4.0.23(zod@4.3.6)':
     dependencies:
@@ -6432,13 +6420,6 @@ snapshots:
       '@standard-schema/spec': 1.1.0
       eventsource-parser: 3.0.6
       zod: 4.3.6
-
-  '@ai-sdk/provider-utils@4.0.23(zod@4.6.7)':
-    dependencies:
-      '@ai-sdk/provider': 3.0.8
-      '@standard-schema/spec': 1.1.0
-      eventsource-parser: 3.0.6
-      zod: 4.6.7
 
   '@ai-sdk/provider@2.0.1':
     dependencies:
@@ -6448,11 +6429,11 @@ snapshots:
     dependencies:
       json-schema: 0.4.0
 
-  '@anthropic-ai/sdk@0.73.0(zod@4.6.7)':
+  '@anthropic-ai/sdk@0.73.0(zod@4.3.6)':
     dependencies:
       json-schema-to-ts: 3.1.1
     optionalDependencies:
-      zod: 4.6.7
+      zod: 4.3.6
 
   '@anthropic-ai/sdk@0.88.0(zod@4.3.6)':
     dependencies:
@@ -7193,7 +7174,7 @@ snapshots:
       fast-wrap-ansi: 0.1.6
       sisteransi: 1.0.5
 
-  '@cleocode/akb-core@0.10.0':
+  '@cleocode/akb-core@0.11.0':
     dependencies:
       '@modelcontextprotocol/server': 2.6.0
       ajv: 8.21.0
@@ -7539,14 +7520,14 @@ snapshots:
       '@shikijs/types': 3.23.0
       '@shikijs/vscode-textmate': 10.0.2
 
-  '@google/genai@1.49.0(@modelcontextprotocol/sdk@1.30.1(zod@4.6.7))':
+  '@google/genai@1.49.0(@modelcontextprotocol/sdk@1.30.1(zod@4.3.6))':
     dependencies:
       google-auth-library: 10.6.2
       p-retry: 4.6.2
       protobufjs: 7.5.4
       ws: 8.20.0
     optionalDependencies:
-      '@modelcontextprotocol/sdk': 1.30.1(zod@4.6.7)
+      '@modelcontextprotocol/sdk': 1.30.1(zod@4.3.6)
     transitivePeerDependencies:
       - bufferutil
       - supports-color
@@ -7830,9 +7811,9 @@ snapshots:
       std-env: 3.10.0
       yoctocolors: 2.1.2
 
-  '@mariozechner/pi-agent-core@0.66.0(@modelcontextprotocol/sdk@1.30.1(zod@4.6.7))(ws@8.20.0)(zod@4.6.7)':
+  '@mariozechner/pi-agent-core@0.66.0(@modelcontextprotocol/sdk@1.30.1(zod@4.3.6))(ws@8.20.0)(zod@4.3.6)':
     dependencies:
-      '@mariozechner/pi-ai': 0.66.0(@modelcontextprotocol/sdk@1.30.1(zod@4.6.7))(ws@8.20.0)(zod@4.6.7)
+      '@mariozechner/pi-ai': 0.66.0(@modelcontextprotocol/sdk@1.30.1(zod@4.3.6))(ws@8.20.0)(zod@4.3.6)
     transitivePeerDependencies:
       - '@modelcontextprotocol/sdk'
       - aws-crt
@@ -7842,21 +7823,21 @@ snapshots:
       - ws
       - zod
 
-  '@mariozechner/pi-ai@0.66.0(@modelcontextprotocol/sdk@1.30.1(zod@4.6.7))(ws@8.20.0)(zod@4.6.7)':
+  '@mariozechner/pi-ai@0.66.0(@modelcontextprotocol/sdk@1.30.1(zod@4.3.6))(ws@8.20.0)(zod@4.3.6)':
     dependencies:
-      '@anthropic-ai/sdk': 0.73.0(zod@4.6.7)
+      '@anthropic-ai/sdk': 0.73.0(zod@4.3.6)
       '@aws-sdk/client-bedrock-runtime': 3.1027.0
-      '@google/genai': 1.49.0(@modelcontextprotocol/sdk@1.30.1(zod@4.6.7))
+      '@google/genai': 1.49.0(@modelcontextprotocol/sdk@1.30.1(zod@4.3.6))
       '@mistralai/mistralai': 1.14.1
       '@sinclair/typebox': 0.34.49
       ajv: 8.18.0
       ajv-formats: 3.0.1(ajv@8.18.0)
       chalk: 5.6.2
-      openai: 6.26.0(ws@8.20.0)(zod@4.6.7)
+      openai: 6.26.0(ws@8.20.0)(zod@4.3.6)
       partial-json: 0.1.7
       proxy-agent: 6.5.0
       undici: 7.24.7
-      zod-to-json-schema: 3.25.2(zod@4.6.7)
+      zod-to-json-schema: 3.25.2(zod@4.3.6)
     transitivePeerDependencies:
       - '@modelcontextprotocol/sdk'
       - aws-crt
@@ -7866,11 +7847,11 @@ snapshots:
       - ws
       - zod
 
-  '@mariozechner/pi-coding-agent@0.66.0(@modelcontextprotocol/sdk@1.30.1(zod@4.6.7))(ws@8.20.0)(zod@4.6.7)':
+  '@mariozechner/pi-coding-agent@0.66.0(@modelcontextprotocol/sdk@1.30.1(zod@4.3.6))(ws@8.20.0)(zod@4.3.6)':
     dependencies:
       '@mariozechner/jiti': 2.6.5
-      '@mariozechner/pi-agent-core': 0.66.0(@modelcontextprotocol/sdk@1.30.1(zod@4.6.7))(ws@8.20.0)(zod@4.6.7)
-      '@mariozechner/pi-ai': 0.66.0(@modelcontextprotocol/sdk@1.30.1(zod@4.6.7))(ws@8.20.0)(zod@4.6.7)
+      '@mariozechner/pi-agent-core': 0.66.0(@modelcontextprotocol/sdk@1.30.1(zod@4.3.6))(ws@8.20.0)(zod@4.3.6)
+      '@mariozechner/pi-ai': 0.66.0(@modelcontextprotocol/sdk@1.30.1(zod@4.3.6))(ws@8.20.0)(zod@4.3.6)
       '@mariozechner/pi-tui': 0.66.0
       '@silvia-odwyer/photon-node': 0.3.4
       ajv: 8.18.0
@@ -7961,29 +7942,6 @@ snapshots:
       raw-body: 3.0.2
       zod: 4.3.6
       zod-to-json-schema: 3.25.2(zod@4.3.6)
-    transitivePeerDependencies:
-      - supports-color
-    optional: true
-
-  '@modelcontextprotocol/sdk@1.30.1(zod@4.6.7)':
-    dependencies:
-      '@hono/node-server': 1.19.14(hono@4.12.12)
-      ajv: 8.18.0
-      ajv-formats: 3.0.1(ajv@8.18.0)
-      content-type: 1.0.5
-      cors: 2.8.6
-      cross-spawn: 7.0.6
-      eventsource: 3.0.7
-      eventsource-parser: 3.0.6
-      express: 5.2.1
-      express-rate-limit: 8.3.2(express@5.2.1)
-      hono: 4.12.12
-      jose: 6.2.2
-      json-schema-typed: 8.0.2
-      pkce-challenge: 5.0.1
-      raw-body: 3.0.2
-      zod: 4.6.7
-      zod-to-json-schema: 3.25.2(zod@4.6.7)
     transitivePeerDependencies:
       - supports-color
 
@@ -8965,13 +8923,13 @@ snapshots:
       '@opentelemetry/api': 1.9.0
       zod: 4.3.6
 
-  ai@6.0.168(zod@4.6.7):
+  ai@6.0.168(zod@4.3.6):
     dependencies:
-      '@ai-sdk/gateway': 3.0.104(zod@4.6.7)
+      '@ai-sdk/gateway': 3.0.104(zod@4.3.6)
       '@ai-sdk/provider': 3.0.8
-      '@ai-sdk/provider-utils': 4.0.23(zod@4.6.7)
+      '@ai-sdk/provider-utils': 4.0.23(zod@4.3.6)
       '@opentelemetry/api': 1.9.0
-      zod: 4.6.7
+      zod: 4.3.6
 
   ajv-formats@3.0.1(ajv@8.18.0):
     optionalDependencies:
@@ -9588,17 +9546,6 @@ snapshots:
       postgres: 3.4.9
       typebox: 1.1.38
       zod: 4.3.6
-
-  drizzle-orm@1.0.0-rc.4(@opentelemetry/api@1.9.0)(@sinclair/typebox@0.34.49)(@types/mssql@9.1.9(@azure/core-client@1.10.1))(better-sqlite3@12.9.0)(mssql@11.0.1(@azure/core-client@1.10.1))(postgres@3.4.9)(typebox@1.1.38)(zod@4.6.7):
-    optionalDependencies:
-      '@opentelemetry/api': 1.9.0
-      '@sinclair/typebox': 0.34.49
-      '@types/mssql': 9.1.9(@azure/core-client@1.10.1)
-      better-sqlite3: 12.9.0
-      mssql: 11.0.1(@azure/core-client@1.10.1)
-      postgres: 3.4.9
-      typebox: 1.1.38
-      zod: 4.6.7
 
   dunder-proto@1.0.1:
     dependencies:
@@ -10454,20 +10401,6 @@ snapshots:
       onnxruntime-node: 1.24.3
       postgres: 3.4.9
 
-  llmtxt@2026.5.15(@cleocode/lafs@packages+lafs)(drizzle-orm@1.0.0-rc.4(@opentelemetry/api@1.9.0)(@sinclair/typebox@0.34.49)(@types/mssql@9.1.9(@azure/core-client@1.10.1))(better-sqlite3@12.9.0)(mssql@11.0.1(@azure/core-client@1.10.1))(postgres@3.4.9)(typebox@1.1.38)(zod@4.6.7))(onnxruntime-node@1.24.3)(postgres@3.4.9):
-    dependencies:
-      '@noble/ed25519': 3.1.0
-      '@noble/hashes': 2.2.0
-      loro-crdt: 1.11.0
-      nanoid: 5.1.9
-      yjs: 13.6.30
-      zod: 4.3.6
-    optionalDependencies:
-      '@cleocode/lafs': link:packages/lafs
-      drizzle-orm: 1.0.0-rc.4(@opentelemetry/api@1.9.0)(@sinclair/typebox@0.34.49)(@types/mssql@9.1.9(@azure/core-client@1.10.1))(better-sqlite3@12.9.0)(mssql@11.0.1(@azure/core-client@1.10.1))(postgres@3.4.9)(typebox@1.1.38)(zod@4.6.7)
-      onnxruntime-node: 1.24.3
-      postgres: 3.4.9
-
   load-tsconfig@0.2.5: {}
 
   locate-character@3.0.0: {}
@@ -11188,11 +11121,6 @@ snapshots:
     optionalDependencies:
       ws: 8.20.0
       zod: 4.3.6
-
-  openai@6.26.0(ws@8.20.0)(zod@4.6.7):
-    optionalDependencies:
-      ws: 8.20.0
-      zod: 4.6.7
 
   p-retry@4.6.2:
     dependencies:
@@ -12610,10 +12538,6 @@ snapshots:
   zod-to-json-schema@3.25.2(zod@4.3.6):
     dependencies:
       zod: 4.3.6
-
-  zod-to-json-schema@3.25.2(zod@4.6.7):
-    dependencies:
-      zod: 4.6.7
 
   zod@4.3.6: {}
 

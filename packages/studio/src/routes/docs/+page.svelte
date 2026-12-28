@@ -51,6 +51,7 @@
   function urlFor(ref: KnowledgeRef, full = false) {
     const params = new URLSearchParams({ project: ref.project, source: ref.source, id: ref.id });
     if (ref.citation) params.set('citation', ref.citation);
+    if (ref.artifactDigest) params.set('artifactDigest', ref.artifactDigest);
     if (full) params.set('view', 'page');
     return '/docs?' + params;
   }
@@ -124,6 +125,11 @@
         tag = response.headers.get('etag') ?? '';
         record = next;
       } catch (cause) {
+        if (!controller.signal.aborted && prior?.source === 'akb' && record === prior) {
+          record = undefined;
+          tag = '';
+          refresh++;
+        }
         if (!controller.signal.aborted)
           error = cause instanceof Error ? cause.message : 'Could not refresh';
       } finally {
@@ -419,7 +425,7 @@
                 <dd>{value}</dd>
               {/each}
             </dl>
-            <details open={!Object.keys(record.fields ?? {}).length}>
+            <details open={!!record.provenance || !Object.keys(record.fields ?? {}).length}>
               <summary>Full record</summary>
               <pre>{record.content}</pre>
             </details>

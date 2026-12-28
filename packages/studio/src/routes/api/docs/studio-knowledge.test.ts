@@ -1,7 +1,10 @@
+import { execFileSync } from 'node:child_process';
+import { createHash } from 'node:crypto';
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { type Actor, Akb, sqlite } from '@cleocode/akb-core';
+import { buildGitDocs, type GitDocs } from '@cleocode/akb-core/git';
 import type { BlobAttachment } from '@cleocode/contracts';
 import type { KnowledgeRecord, KnowledgeSearch } from '@cleocode/contracts/docs-library.js';
 import { observeBrain } from '@cleocode/core/memory/retrieval/observe';
@@ -251,26 +254,129 @@ it('checks live, public AKB citations in one space without copying or changing i
         },
       ],
     });
-    expect(await searchAkb('alpha', 'harvest', 10)).toBeNull();
+    expect(await searchAkb(projects[0], 'harvest', 10)).toBeNull();
     vi.stubEnv('CLEO_STUDIO_AKB', JSON.stringify({ alpha: { space, path, subject: 'reader' } }));
-    const hits = await searchAkb('alpha', 'harvest', 10);
+    const hits = await searchAkb(projects[0], 'harvest', 10);
     expect(hits?.[0]?.citation).toBe('project:orchard/crop.size@1');
-    expect(await searchAkb('alpha', 'wages', 10)).toEqual([]);
-    expect(await searchAkb('alpha', 'outside', 10)).toEqual([]);
+    expect(await searchAkb(projects[0], 'wages', 10)).toEqual([]);
+    expect(await searchAkb(projects[0], 'outside', 10)).toEqual([]);
     await kb.submit(author, {
       reason: 'new harvest',
       ops: [{ op: 'update', space, key: 'crop.size', base: 1, set: { data: { value: 50 } } }],
     });
     const checkpoint = await kb.checkpoint();
-    const entry = await readAkb('alpha', 'crop.size', 'project:orchard/crop.size@1');
+    const entry = await readAkb(projects[0], 'crop.size', 'project:orchard/crop.size@1');
     expect(entry?.citations).toContain('project:orchard/crop.size@2');
     expect(entry?.content).toContain('50');
-    expect(await readAkb('alpha', 'crop.size', 'project:other/crop.size@1')).toBeNull();
+    expect(await readAkb(projects[0], 'crop.size', 'project:other/crop.size@1')).toBeNull();
     expect(await kb.checkpoint()).toEqual(checkpoint);
   } finally {
     await kb.close();
   }
 });
+
+function publish(project: (typeof projects)[number], rev: number) {
+  const { projectPath: cwd, projectId } = project;
+  const git = (...args: string[]) =>
+    execFileSync(
+      'git',
+      [
+        '-C',
+        cwd,
+        '--git-dir=.git',
+        '--work-tree=.',
+        '-c',
+        'user.name=Orchard',
+        '-c',
+        'user.email=orchard@example.invalid',
+        '-c',
+        'commit.gpgsign=false',
+        ...args,
+      ],
+      { encoding: 'utf8' },
+    ).trim();
+  if (rev === 2) git('init', '-q');
+  const path = 'handbook.md';
+  const body = projectId + ' orchard harvest ' + rev + '\n[[guide]]\n';
+  writeFileSync(join(cwd, path), body);
+  git('add', path);
+  git('commit', '-qm', 'Approved handbook');
+  const commit = git('rev-parse', 'HEAD');
+  const space = 'project:orchard';
+  const files: GitDocs['files'] = [
+    {
+      key: 'manual',
+      path,
+      documentId: 'stable-manual',
+      rev,
+      sha256: createHash('sha256').update(body).digest('hex'),
+    },
+  ];
+  const file = buildGitDocs({ root: cwd, projectId, audience: 'public', space, files }, commit);
+  const manifest = join(root, projectId + '.manifest');
+  const artifact = join(root, projectId + '.artifact');
+  const pin = join(root, projectId + '.pin');
+  writeFileSync(manifest, JSON.stringify(files));
+  writeFileSync(artifact, file.content);
+  writeFileSync(pin, file.digest);
+  return { space, subject: 'reader', git: { manifest, artifact, pin } };
+}
+
+it('opens only the reviewed Git projection, rejects changed pins and keeps equal keys in their own projects', async () => {
+  for (const { projectPath } of projects) {
+    await withStudioProjectScope(projectPath, () =>
+      observeBrain(projectPath, {
+        title: 'Orchard',
+        text: 'Synthetic fruit harvest',
+        type: 'discovery',
+      }),
+    );
+  }
+  const alpha = publish(projects[0], 2);
+  const beta = publish(projects[1], 2);
+  vi.stubEnv('CLEO_STUDIO_AKB', JSON.stringify({ alpha, beta }));
+  writeFileSync(join(projects[0].projectPath, 'handbook.md'), 'unreviewed draft');
+  const search = async (): Promise<KnowledgeSearch> =>
+    (await GET(event('source=akb&q=harvest'))).json();
+  const found = await search();
+  expect(found.issues).toEqual([]);
+  expect(found.hits.map((h) => h.project)).toEqual(['alpha', 'beta']);
+  const [first, second] = found.hits;
+  expect(first.artifactDigest).toMatch(/^[a-f0-9]{64}$/);
+  expect(first.artifactDigest).not.toBe(second.artifactDigest);
+  const lookup = 'project=alpha&source=akb&id=manual&citation=project:orchard/manual@';
+  const pinned = '&artifactDigest=' + first.artifactDigest;
+  expect(await (await GET(event(lookup + '1' + pinned))).json()).toMatchObject({
+    content: 'alpha orchard harvest 2\n[[guide]]\n',
+    links: [{ project: 'alpha', source: 'doc', id: 'guide' }],
+    citationStatus: 'changed',
+    requestedCitation: 'project:orchard/manual@1',
+    citation: 'project:orchard/manual@2',
+    provenance: { documentId: 'stable-manual', path: 'handbook.md', algorithm: 'sha256' },
+  });
+  for (const query of [
+    lookup + '3',
+    lookup + '02',
+    lookup.replace('id=manual', 'id=other') + '2',
+    lookup.replace('orchard', 'other') + '2',
+    lookup + '2&artifactDigest=' + second.artifactDigest,
+  ]) {
+    await expect(GET(event(query))).rejects.toMatchObject({ status: 404 });
+  }
+  publish(projects[0], 3);
+  await expect(GET(event(lookup + '2' + pinned))).rejects.toMatchObject({ status: 404 });
+  expect(await (await GET(event(lookup + '3'))).json()).toMatchObject({
+    content: 'alpha orchard harvest 3\n[[guide]]\n',
+    citationStatus: 'current',
+  });
+  rmSync(alpha.git.pin);
+  await expect(GET(event(lookup + '3'))).rejects.toMatchObject({ status: 409 });
+  const partial = await search();
+  expect(partial.issues).toEqual(['alpha · AKB unavailable']);
+  expect(partial.hits.map((h) => h.project)).toEqual(['beta']);
+  vi.stubEnv('CLEO_STUDIO_AKB', JSON.stringify({ alpha: beta }));
+  await expect(GET(event(lookup + '2'))).rejects.toMatchObject({ status: 409 });
+}, 30000);
 
 it('keeps script consent separate from Markdown and never evaluates query examples', () => {
   const example = '```mdx\n<CleoQuery q="private" />\n```\n';

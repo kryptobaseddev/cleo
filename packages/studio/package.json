@@ -24,7 +24,7 @@
   },
   "dependencies": {
     "3d-force-graph": "^1.80.0",
-    "@cleocode/akb-core": "0.10.0",
+    "@cleocode/akb-core": "0.11.0",
     "@cleocode/brain": "workspace:*",
     "@cleocode/cant": "workspace:*",
     "@cleocode/caamp": "workspace:*",

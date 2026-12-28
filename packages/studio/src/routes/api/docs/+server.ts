@@ -75,9 +75,20 @@ async function openRecord(
   source: string,
   id: string,
   citation: string,
+  artifactDigest?: string,
 ): Promise<KnowledgeRecord | null> {
   const { projectId: project, projectPath: root } = p;
-  if (source === 'akb') return readAkb(project, id, citation);
+  if (source === 'akb') {
+    try {
+      const entry = await readAkb(p, id, citation, artifactDigest);
+      if (entry?.provenance) {
+        entry.links = extractWikilinkTargets(entry.content).map((target) => linked(project, target));
+      }
+      return entry;
+    } catch {
+      error(409, 'AKB source unavailable or changed. Refresh the search.');
+    }
+  }
   if (source === 'memory') {
     const result = await fetchBrainEntries(root, { ids: [id] });
     const entry = result.results[0];
@@ -204,7 +215,7 @@ async function searchProject(p: Project, params: URLSearchParams, result: Knowle
   }
   if (!source || source === 'akb') {
     try {
-      const hits = await searchAkb(project, query, offset + batch + 1);
+      const hits = await searchAkb(p, query, offset + batch + 1);
       if (!hits) result.unconfigured.push(project);
       else {
         result.more ||= hits.length > offset + batch;
@@ -227,6 +238,7 @@ export const GET = async ({ url, request, getClientAddress }: DocsEvent) => {
     !['', 'doc', 'page', 'memory', 'akb'].includes(source) ||
     (params.get('q')?.length ?? 0) > 256 ||
     (params.has('sha256') && !/^[a-f0-9]{64}$/.test(params.get('sha256') ?? '')) ||
+    (params.has('artifactDigest') && !/^[a-f0-9]{64}$/.test(params.get('artifactDigest') ?? '')) ||
     !/^\d{1,6}$/.test(params.get('offset') || '0') ||
     (id && (!project || id.length > 256))
   )
@@ -235,7 +247,15 @@ export const GET = async ({ url, request, getClientAddress }: DocsEvent) => {
   if (project && !projects.length) error(404, 'Unknown project');
   if (id) {
     const p = projects[0];
-    const record = await scoped(p, () => openRecord(p, source, id, params.get('citation') ?? ''));
+    const record = await scoped(p, () =>
+      openRecord(
+        p,
+        source,
+        id,
+        params.get('citation') ?? '',
+        params.get('artifactDigest') ?? undefined,
+      ),
+    );
     if (!record) error(404, 'Record not available');
     const etag = entityTag(record);
     if (request.headers.get('if-none-match') === etag)
