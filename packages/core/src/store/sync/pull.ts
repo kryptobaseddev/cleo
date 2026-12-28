@@ -51,7 +51,64 @@ import { stageTxns } from './inbox.js';
 import { type RebindAtHeadReport, rebindAtHead } from './rebind.js';
 import type { SyncOpenOptions } from './replica.js';
 import { confirmRetirements, recordRetirement, type ServerRetirement } from './retire.js';
-import { ensureSyncSchema, hasTable, healSyncSchema } from './schema.js';
+import { ensureSyncSchema, hasTable, healSyncSchema, putSyncMeta } from './schema.js';
+
+/** Key prefix under which `_sync_meta` keeps a stream's failed apply until one succeeds (T16195). */
+const APPLY_ERROR_KEY_PREFIX = 'apply_error:';
+
+/** Why the last apply of a stream failed. */
+export interface ApplyFailure {
+  /** When it failed (ISO-8601). */
+  readonly at: string;
+  /** The error's message. */
+  readonly message: string;
+}
+
+/**
+ * The failure of a stream's last apply (T16195). The cursor moves when
+ * segments are staged, so a pull whose apply failed stands at the head
+ * without having applied anything: only this tells.
+ *
+ * @param db - The store.
+ * @param stream - The stream.
+ * @returns The failure, or null when the last apply succeeded or none ran.
+ */
+export function lastApplyFailure(db: DatabaseSync, stream: string): ApplyFailure | null {
+  if (!hasTable(db, '_sync_meta')) return null;
+  const row = db
+    .prepare('SELECT value, updated_at AS at FROM _sync_meta WHERE key = ?')
+    .get(APPLY_ERROR_KEY_PREFIX + stream) as { value: string; at: string } | undefined;
+  return row?.value ? { at: row.at, message: row.value } : null;
+}
+
+/**
+ * Run a stream's apply, keeping its failure for {@link lastApplyFailure} and
+ * clearing an earlier one. An apply the store's state blocks reports the
+ * reason instead of throwing: it applied nothing, so that is a failure too.
+ */
+async function recordingFailure(
+  db: DatabaseSync,
+  stream: string,
+  now: () => number,
+  apply: () => Promise<ApplyReport>,
+): Promise<ApplyReport> {
+  const key = APPLY_ERROR_KEY_PREFIX + stream;
+  const at = (): string => new Date(now()).toISOString();
+  try {
+    const out = await apply();
+    if (out.blocked || lastApplyFailure(db, stream) !== null) {
+      putSyncMeta(db, key, out.blocked ?? '', at());
+    }
+    return out;
+  } catch (err) {
+    try {
+      putSyncMeta(db, key, (err instanceof Error && err.message) || String(err), at());
+    } catch {
+      // The store takes no write: the apply's own error is the one to report.
+    }
+    throw err;
+  }
+}
 
 /** Where a pull stands (the journal client's `PullCursor`). */
 export interface StreamCursor {
@@ -619,15 +676,19 @@ export async function pullStream(
   }
   if (o.pruneSeen === true) pruneSeenTxns(db, o.stream);
   if (o.serverRetirements !== undefined) confirmRetirements(db, o.stream, o.serverRetirements);
-  const secrets = o.openSecrets ? await o.openSecrets() : undefined;
-  const apply = applyStagedTxns(db, {
-    scope: o.scope,
-    stream: o.stream,
-    replica: o.replica,
-    now,
-    seal: o.seal,
-    ...(o.apply ?? {}),
-    ...(secrets ? { secrets } : {}),
+  const apply = await recordingFailure(db, o.stream, now, async () => {
+    const secrets = o.openSecrets ? await o.openSecrets() : undefined;
+    const { numberReport } = await import('./number-collisions.js');
+    return applyStagedTxns(db, {
+      scope: o.scope,
+      stream: o.stream,
+      replica: o.replica,
+      now,
+      seal: o.seal,
+      numberReport,
+      ...(o.apply ?? {}),
+      ...(secrets ? { secrets } : {}),
+    });
   });
   // D5: the rebind the undo budget scheduled runs only once the stream's
   // head is reached and nothing was refused (T13278), and every staged
@@ -635,7 +696,15 @@ export async function pullStream(
   const atHead = refused === null && cursor.after >= head && apply.deferred === 0;
   const rebind =
     o.rebind !== undefined && atHead
-      ? rebindAtHead(db, { ...o.rebind, scope: o.scope, stream: o.stream, cursor })
+      ? rebindAtHead(db, {
+          ...o.rebind,
+          scope: o.scope,
+          stream: o.stream,
+          cursor,
+          ...(o.apply?.undoBudgetBytes !== undefined
+            ? { undoBudgetBytes: o.apply.undoBudgetBytes }
+            : {}),
+        })
       : null;
   return {
     stream: o.stream,

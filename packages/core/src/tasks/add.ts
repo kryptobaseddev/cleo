@@ -1234,6 +1234,7 @@ export async function addTask(
   cwd?: string,
   accessor?: DataAccessor,
 ): Promise<AddTaskResult> {
+  if (options.notes) (await import('./handoff-guard.js')).refuseHandoffText(options.notes);
   const normalizedAcceptance = normalizeAcceptance(options.acceptance);
   // Validate title (early-exit — can't proceed without a title)
   try {

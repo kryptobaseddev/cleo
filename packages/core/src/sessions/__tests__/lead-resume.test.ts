@@ -21,6 +21,7 @@ import {
 import { getNativeTasksDb } from '../../store/sqlite.js';
 import * as train from '../../tasks/merge-train.js';
 import { linkTaskPr } from '../../tasks/pr-link.js';
+import { checkPrReviews } from '../../tasks/review-verdict.js';
 import { taskShowOperation } from '../../tasks/show.js';
 import { updateTask } from '../../tasks/update.js';
 import { parseLeadCheckpointNote } from '../handoff-note.js';
@@ -73,6 +74,18 @@ function append(id: string, at: string, body: string) {
   note(id, ...JSON.parse(String(row?.['notes_json'] ?? '[]')), `${at} UTC: ${body}`);
 }
 
+/** The fixture's handoff is the verified lead's: drop the mark of a save without AgentMBX. */
+function verified() {
+  const row = getNativeTasksDb(root)!
+    .prepare('SELECT notes_json FROM tasks_tasks WHERE id = ?')
+    .get('T4009');
+  const notes: string[] = JSON.parse(String(row?.['notes_json']));
+  note(
+    'T4009',
+    ...notes.map((text) => text.replace(/,"seat":"[a-z]+","unverified":true(?=\}$)/, '')),
+  );
+}
+
 /** Replace the declared roots; T4009 stays the continuation. */
 const anchorRoots = (...rootTaskIds: string[]) =>
   writeFile(
@@ -115,10 +128,10 @@ async function seat(holder: string, crashed = false) {
 }
 
 /** One answer from GitHub: the checkpoint PR's state and the open heads. */
-function github(state: 'OPEN' | 'MERGED' = 'OPEN', others = 0) {
+function github(state: 'OPEN' | 'MERGED' = 'OPEN', others = 0, head = HEAD) {
   const nodes = [
     ...(state === 'OPEN' ? [{ number: 334, headRefOid: HEAD }] : []),
-    ...Array.from({ length: others }, (_, i) => ({ number: 400 + i, headRefOid: HEAD })),
+    ...Array.from({ length: others }, (_, i) => ({ number: 400 + i, headRefOid: head })),
   ];
   return vi.spyOn(train, 'runMergeTrainGh').mockResolvedValue(
     JSON.stringify({
@@ -208,6 +221,7 @@ beforeEach(async () => {
     { taskId: 'T4009', notes: ACTION, checkpointPr: 334, checkpointBlockers: BLOCKERS },
     root,
   );
+  verified();
   // Implicit sessions that ended after the handoff and said nothing.
   for (let i = 0; i < 40; i++)
     await accessor.upsertSingleSession({
@@ -489,8 +503,10 @@ describe('cleo resume leads with the typed handoff (T15646)', () => {
     true,
   ])('T16089 decisions made after the save (lead crashed: %s)', (crashed) => {
     const env = { CLEO_SESSION_ID: 'ses_worker', CLAUDE_CODE_SESSION_ID: 'lead' };
-    const save = (notes: string, checkpointBlockers = BLOCKERS) =>
-      updateTask({ taskId: 'T4009', notes, checkpointPr: 334, checkpointBlockers }, root);
+    const save = async (notes: string, checkpointBlockers = BLOCKERS) => {
+      await updateTask({ taskId: 'T4009', notes, checkpointPr: 334, checkpointBlockers }, root);
+      verified();
+    };
     const reads = async () => {
       await seat('lead-session', crashed);
       return [await readResumeLead(root, true), await computeLeadContinuity(root, { prs: false })];
@@ -611,6 +627,60 @@ describe('cleo resume leads with the typed handoff (T15646)', () => {
       // A save that names the successor too knows about it.
       await save(`Publish as ${next.id} says, not ${first.id}.`);
       expect((await reads())[1]).toMatchObject({ status: 'checked' });
+    });
+
+    it('T16207: names the decisions in force on the roots, newest first, and counts the rest', async () => {
+      await save(ACTION);
+      const view = async () => (await reads())[1];
+      expect(await view()).not.toHaveProperty('decisions');
+      const first = await decide('Publish the trial shop from the main branch');
+      const only = { id: first.id, text: 'Publish the trial shop from the main branch' };
+      expect((await view())?.decisions).toEqual({ count: 1, items: [only] });
+      const next = await decide('Publish only from the release branch', first.id);
+      const current = { id: next.id, text: 'Publish only from the release branch' };
+      expect((await view())?.decisions).toEqual({ count: 1, items: [current] });
+
+      // Neither a proposed nor a withdrawn one is in force, and T5001 is no root.
+      const db = getNativeTasksDb(root)!;
+      const proposed = await decide('Perhaps publish twice');
+      const withdrawn = await decide('Publish every hour');
+      const elsewhere = await decide('Rename the worker');
+      const set = (column: string, value: string, id: string) =>
+        db.prepare(`UPDATE brain_decisions SET ${column} = ? WHERE id = ?`).run(value, id);
+      set('confirmation_state', 'proposed', proposed.id);
+      set('invalid_at', AT, withdrawn.id);
+      set('context_task_id', 'T5001', elsewhere.id);
+      expect((await view())?.decisions).toEqual({ count: 1, items: [current] });
+
+      const long = await decide(`Keep the audit log. ${'Δ'.repeat(400)}`);
+      set('context_task_id', 'T4010', long.id);
+      const newest = [];
+      for (const name of ['Colour', 'Size']) newest.unshift(await decide(`${name} rule in force`));
+      const { decisions } = (await view())!;
+      expect(decisions).toEqual({
+        count: 4,
+        items: [
+          ...newest.map(({ id, decision }) => ({ id, text: decision })),
+          {
+            id: long.id,
+            text: expect.stringMatching(/^Keep the audit log\. Δ+…$/),
+            read: `cleo memory decision-get ${long.id}`,
+          },
+        ],
+        // The proposed one and the one on T5001 stand between them.
+        read: 'cleo memory decision-find --limit 6',
+      });
+      const { memoryDecisionFind } = await import('../../memory/engine-compat.js');
+      const listed = await memoryDecisionFind({ limit: 6 }, root);
+      expect(JSON.stringify(listed)).toContain(next.id);
+
+      // An expired one is out, and the later time wins although a space sorts before a T.
+      set('expired_at', AT, long.id);
+      set('created_at', '2099-01-01 09:00:00', newest[0]!.id);
+      set('created_at', '2099-01-01T01:00:00.000Z', newest[1]!.id);
+      const dated = (await view())?.decisions;
+      expect(dated?.count).toBe(3);
+      expect(dated?.items.map(({ id }) => id)).toEqual([newest[0]!.id, newest[1]!.id, next.id]);
     });
 
     it('c10: gives the answer beside an action that still asks, until the next save', async () => {
@@ -938,6 +1008,38 @@ describe('cleo resume leads with the typed handoff (T15646)', () => {
     expect(view).toMatchObject({ savedNextAction: ACTION, blockers: BLOCKERS, status: 'partial' });
   });
 
+  it('never passes 8192 bytes with the count of unknown holders, whatever is cut (T16165)', async () => {
+    const long = (start: string) =>
+      `${start} ${'ask the reviewer about the finding '.repeat(20)}`.slice(0, 480);
+    await addLeadDirective(root, {
+      text: long('STOP: do not merge PR #9101 before the owner says so,'),
+    });
+    await addLeadDirective(root, { text: long('Never merge with --admin,') });
+    for (let i = 1; i <= 15; i++)
+      await captureSessionHolds(root, `ses_${i}`, {
+        note: long(`STOP: worker hold ${i}, leave the labels alone,`),
+      });
+    const row = getNativeTasksDb(root)!
+      .prepare('SELECT notes_json FROM tasks_tasks WHERE id = ?')
+      .get('T4009');
+    const [saved = ''] = JSON.parse(String(row?.['notes_json'])) as string[];
+    // One byte more each time, so that an answer ends on every byte beside the ceiling.
+    for (let i = 0; i < 70; i++) {
+      const action = `${ACTION} ${'ü'.repeat(i >> 1)}${'x'.repeat(i % 2)}`;
+      note('T4009', saved.replace(ACTION, action));
+      const { budget, ...view } = (await read())!;
+      expect(bytes({ ...view, budget }), `action ${i}`).toBeLessThanOrEqual(8192);
+      expect(budget.bytes).toBe(bytes(view));
+      expect(budget.limitBytes).toBeLessThanOrEqual(8192);
+      expect(view).toMatchObject({
+        savedNextAction: action,
+        blockers: BLOCKERS,
+        unknownHolders: { count: 1, read: expect.stringMatching(/^cleo briefing/) },
+      });
+      expect(view.holds).toHaveLength(17);
+    }
+  }, 120_000);
+
   it('shows every standing directive whole until it is retired (T15642)', async () => {
     const rule = 'Ship stable releases, not only canaries.';
     const { directive } = await addLeadDirective(root, { text: rule });
@@ -1229,6 +1331,147 @@ describe('cleo resume leads with the typed handoff (T15646)', () => {
     note('T4009', 'Plain prose only');
     expect(await read()).toBeNull();
     expect((await readLeadStartup(root))?.resume).toBeNull();
+  });
+
+  it('T16207: names a moved head with both revisions and an unanswered unmet verdict', async () => {
+    const OLD = 'cd34'.repeat(10);
+    const link = (prNumber: number, headSha: string) =>
+      linkTaskPr(
+        root,
+        { taskId: 'T5002', prNumber },
+        { readPr: async () => ({ headSha, state: 'OPEN', ciState: 'success' }) },
+      );
+    const blocked = (checkpointBlockers: string[]) =>
+      updateTask({ taskId: 'T4009', notes: ACTION, checkpointPr: 334, checkpointBlockers }, root);
+    const judge = (id: string, prNumber: number, ac: string, verdict: string, more: object = {}) =>
+      getNativeTasksDb(root)!
+        .prepare(
+          "INSERT INTO tasks_audit_log (id, timestamp, action, task_id, actor, details_json) VALUES (?, ?, 'review.verdict', 'T5002', 'reviewer', ?)",
+        )
+        .run(
+          id,
+          AT,
+          JSON.stringify({
+            ...{ id, taskId: 'T5002', prNumber, ac, verdict, headSha: HEAD, reason: 'Fixture' },
+            reviewer: { sessionId: `ses_${id}`, agentId: id },
+            authors: { sessionIds: ['ses_worker'], agentIds: ['agent-one'] },
+            createdAt: AT,
+            ...more,
+          }),
+        );
+    await updateTask({ taskId: 'T5002', acceptance: ['One', 'Two', 'Three'] }, root);
+    await link(400, OLD);
+    await link(401, HEAD);
+    const named = ['Review of #400 is missing', 'CI of #401 is red'];
+    // The recorded head comes from the listing at the save, else from the last receipt before it.
+    for (const listed of [1, 0]) {
+      github('OPEN', listed, OLD);
+      await blocked(named);
+      github('OPEN', 3);
+      const view = await read();
+      expect(view?.checkpoint.prChanges).toEqual({ headMoved: [400] });
+      expect(view?.movedHeads).toEqual({
+        count: 1,
+        items: [{ number: 400, recorded: OLD, live: HEAD }],
+      });
+    }
+    // A receipt taken after the save cannot hide the move.
+    await new Promise((resolve) => setTimeout(resolve, 1100));
+    await link(400, HEAD);
+    expect((await read())?.movedHeads?.count).toBe(1);
+
+    await blocked(named);
+    const before = await read();
+    expect(before).not.toHaveProperty('movedHeads');
+    expect(before).not.toHaveProperty('unmetVerdicts');
+    expect(before?.cursor).toMatch(/^lead\./);
+    judge('met', 401, 'AC1', 'met');
+    judge('unmet', 401, 'AC3', 'unmet');
+    judge('older', 401, 'AC2', 'unmet', { headSha: OLD });
+    judge('closed', 999, 'AC2', 'unmet');
+    judge('own', 402, 'AC1', 'unmet', { reviewer: { sessionId: 'ses_worker', agentId: null } });
+    const unmet = await read();
+    expect(unmet?.unmetVerdicts).toEqual({
+      count: 1,
+      items: [
+        {
+          pr: 401,
+          task: 'T5002',
+          acs: ['AC3'],
+          read: 'cleo review check 401 --task T5002 --ac AC3',
+        },
+      ],
+    });
+    expect(unmet?.cursor).not.toBe(before?.cursor);
+    judge('answer', 401, 'AC3', 'met', { answers: 'unmet', createdAt: FUTURE });
+    expect(await read()).not.toHaveProperty('unmetVerdicts');
+
+    // Many of both: the counts are exact and no blocker pays for a row.
+    github('OPEN', 0);
+    const many = Array.from({ length: 60 }, (_, i) => 400 + i);
+    for (const pr of many) {
+      await link(pr, OLD);
+      judge(`many${pr}`, pr, 'AC2', 'unmet');
+    }
+    const blockers = many.map((pr) => `CI of #${pr} is red`);
+    await blocked(blockers);
+    github('OPEN', 60);
+    const full = (await read())!;
+    expect(bytes(full)).toBeLessThanOrEqual(8192);
+    expect(full).toMatchObject({ savedNextAction: ACTION, blockers });
+    // What has no row is still named, and the named read shows it as it is on GitHub now.
+    const { unmetVerdicts, movedHeads, checkpoint } = full;
+    expect(unmetVerdicts).toMatchObject({
+      count: 60,
+      read: 'cleo review check <pr> --task <task> --ac <ac>',
+    });
+    expect([
+      ...unmetVerdicts!.items.map(({ pr }) => pr),
+      ...(unmetVerdicts?.rest?.['T5002 AC2'] ?? []),
+    ]).toEqual(many);
+    const deps = {
+      prHead: async () => HEAD,
+      prDiff: async () => null,
+      prCommitMessages: async () => null,
+      prBody: async () => 'Closes: T5002 AC1',
+    };
+    // As the command calls it: without --ac it hides a criterion that the PR does not claim.
+    const left = unmetVerdicts?.rest?.['T5002 AC2']?.at(-1);
+    expect(left).toBe(459);
+    const unmetGap = expect.objectContaining({ ac: 'AC2', kind: 'unmet' });
+    const [claimed] = await checkPrReviews(root, 459, ['T5002'], { deps, claimedFromBody: true });
+    expect(claimed?.gaps).not.toContainEqual(unmetGap);
+    const [check] = await checkPrReviews(root, 459, ['T5002'], { deps, acs: ['AC2'] });
+    expect(check?.gaps).toEqual([unmetGap]);
+    // The visible and the named ones are all 60, each with the head recorded at the save.
+    expect(movedHeads).toMatchObject({ count: 60, shows: 'live heads; saved ones are in rest' });
+    expect(movedHeads?.items.length).toBeLessThan(60);
+    const saved = {
+      ...Object.fromEntries(movedHeads!.items.map((row) => [row.number, row.recorded.slice(0, 7)])),
+      ...movedHeads?.rest,
+    };
+    expect(saved).toEqual(Object.fromEntries(many.map((pr) => [pr, OLD.slice(0, 7)])));
+    expect(checkpoint.prChanges?.headMoved).toEqual(many);
+    const page = await readLeadHeadPage(root, movedHeads!.read!.split(' ').at(-1)!);
+    const live = new Map(page?.openPrHeads.map((pr) => [pr.number, pr.headRefOid]));
+    expect(many.filter((pr) => live.get(pr) !== HEAD)).toEqual([]);
+  }, 60_000);
+
+  it('T16207: counts the jobs that no row names', async () => {
+    const { registerBackgroundJob } = await import('../background-jobs.js');
+    const job = { sessionId: 'previous', purpose: 'Check the store', command: './check' };
+    const gone = { bootAtMs: () => 0, isAlive: () => false };
+    const targeted = { ...job, kind: 'watcher', target: '#334', restartHint: './watch' };
+    await registerBackgroundJob(root, targeted, gone);
+    const listed = await read(false);
+    expect(listed?.harnessJobs?.items).toHaveLength(1);
+    expect(listed).not.toHaveProperty('registeredJobs');
+    for (let i = 0; i < 3; i++)
+      await registerBackgroundJob(root, { ...job, restartHint: './check' }, gone);
+    expect((await read(false))?.registeredJobs).toEqual({
+      counts: { held: 0, running: 0, gone: 4, unknown: 0 },
+      cli: 'cleo session job list',
+    });
   });
 
   it('T15643: plain resume lists a gone job with its re-arm command, then unknown and live ones', async () => {

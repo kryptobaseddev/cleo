@@ -700,6 +700,23 @@ describe('T16096 root records of a capped briefing', () => {
     );
   });
 
+  it('names the other saves of the handoff when its detail is given up (T16164)', () => {
+    const labels = {
+      unverified: true,
+      lastVerified: {
+        author: 'lead (ses_1)',
+        text: 'Publish.',
+        blockers: 15,
+        read: 'cleo show T0',
+      },
+      unverifiedSave: { author: 'w (ses_2)', text: 'Merge.', read: 'cleo show T0' },
+    };
+    const path = 'resume.projectAnchors.continuation.latestNote';
+    const data = cut(8, 5400, labels);
+    expect(data).toHaveProperty(path, expect.objectContaining(labels));
+    expect(data).not.toHaveProperty(`${path}.driftCause`);
+  });
+
   it('names every current unmet criterion of a long review history, never a stale one', () => {
     const verdicts = [
       verdict('AC1', 'unmet', true),

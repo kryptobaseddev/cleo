@@ -55,7 +55,13 @@ import { createHash } from 'node:crypto';
 import type { DatabaseSync, StatementSync } from 'node:sqlite';
 import type { TableScope } from '@cleocode/contracts';
 import { naturalRowUid } from '../row-identity.js';
-import { BIRTH_FP_COLUMN, rowIdentitySpec, UID_COLUMN } from '../row-identity-registry.js';
+import {
+  BIRTH_FP_COLUMN,
+  CRITERIA,
+  placeOf,
+  rowIdentitySpec,
+  UID_COLUMN,
+} from '../row-identity-registry.js';
 import { loadFrameIntents, subtractApplyIntents } from './apply-intent.js';
 import {
   type CaptureTableDef,
@@ -439,7 +445,25 @@ class TableContext {
       `SELECT ${q(UID_COLUMN)} AS u FROM ${q(table)} WHERE ${q(keyColumn)} = ?`,
     ).get(key) as { u: string | null } | undefined;
     if (row !== undefined) return row.u ?? null;
-    return this.deletedUid(table, keyColumn, key);
+    return this.deletedUid(table, keyColumn, key) ?? this.renamedUid(table, keyColumn, key);
+  }
+
+  /**
+   * The uid of a row whose local key moved off `key`, from its live U capture
+   * (T16060). A re-mint renames the row before its references, so each
+   * reference's before-image names a key no row holds any more; read as NULL,
+   * the unchanged reference would travel as a change from nothing.
+   */
+  private renamedUid(table: string, keyColumn: string, key: string | number): string | null {
+    const u = this.stmt(
+      `SELECT uid FROM _sync_capture WHERE state = 'live' AND tbl = ? AND op = 'U'
+         AND json_extract(img, ?) = ? ORDER BY seq DESC LIMIT 1`,
+    ).get(
+      table,
+      `$.${JSON.stringify(keyColumn)}[0]`,
+      typeof key === 'string' ? encText(key) : String(key),
+    ) as { uid: string | null } | undefined;
+    return u?.uid ?? null;
   }
 
   /**
@@ -548,6 +572,8 @@ function columnValue(
     // @sync-invariant none:input-shape an undecodable capture value is quarantined, never sealed
     throw new SealInputError(`${def.table}.${col}: ${(err as Error).message}`);
   }
+  // A parked ordinal is local: other devices know the place it stands for (T16060).
+  if (def.table === CRITERIA && col === 'ordinal' && typeof v === 'number') return placeOf(v);
   return wireTimestamp(ctx.timestamps(def.table), col, v);
 }
 

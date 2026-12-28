@@ -93,6 +93,13 @@ export interface ParsedLeadCheckpointNote {
   leadHandoff: ParsedPrLeadHandoff | ParsedTaskLeadHandoff;
 }
 
+/**
+ * What was known about the author of a save that no verified lead made, decided once when it is
+ * written (T16164). `beside`: known not to be the lead, so it never replaces a handoff.
+ * `provisional`: nobody could say who leads. `none`: the project never had an AgentMBX lead.
+ */
+export type HandoffSeat = 'beside' | 'provisional' | 'none';
+
 /** Newest valid typed handoff found in a task's note history. */
 export interface NewestLeadHandoffMatch {
   /** Validated typed handoff payload. */
@@ -103,6 +110,16 @@ export interface NewestLeadHandoffMatch {
   noteNumber: number;
   /** Optional root note counts recorded alongside the handoff. */
   rootNotes?: Record<string, number>;
+  /** Its author was not verified as the lead. */
+  unverified?: true;
+  /** Absent on a verified save, and on an unverified one from before the class was stored. */
+  seat?: HandoffSeat;
+  /** The newest later save that stays beside this one (T16164). */
+  newer?: NewestLeadHandoffMatch;
+  /** Positions of every later save that stays beside this one, oldest first. */
+  besides?: number[];
+  /** The verified lead's last handoff, when unverified saves took its place. */
+  lastVerified?: NewestLeadHandoffMatch;
 }
 
 function isPlainObject(value: unknown): value is Record<string, unknown> {
@@ -309,6 +326,23 @@ export function isHandoffNote(note: string): boolean {
 }
 
 /**
+ * Whether a parsed note is marked as saved by a session that was not the verified lead
+ * (T15649). Notes from before that mark count as verified.
+ *
+ * @param value - Parsed JSON value returned by {@link noteValue}.
+ * @returns `true` only for the explicit mark.
+ */
+export function isUnverifiedValue(value: unknown): boolean {
+  return isPlainObject(value) && value.unverified === true;
+}
+
+/** The stored class of an unverified save. Undefined for any other note, or one without a class. */
+function seatOf(value: unknown): HandoffSeat | undefined {
+  const seat = isPlainObject(value) && isUnverifiedValue(value) ? value.seat : undefined;
+  return seat === 'beside' || seat === 'provisional' || seat === 'none' ? seat : undefined;
+}
+
+/**
  * Validate a parsed JSON value as a complete typed lead checkpoint note without
  * loading `zod`, session, or checkpoint modules (T15739).
  *
@@ -352,8 +386,11 @@ export function parseLeadCheckpointNote(note: string): ParsedLeadCheckpointNote 
 }
 
 /**
- * Return the newest valid typed handoff among one task's notes, with its
- * 1-based position. It must parse whole and name `taskId` as its own root, so a
+ * Return the typed handoff in force among one task's notes, with its 1-based position.
+ * The newest one wins, except a save that is known not to be the lead's: that one stays beside
+ * the handoff before it as `newer` (T16164). So does an unverified save without a stored class
+ * after a verified one. An unverified save in force carries the last verified one along.
+ * A handoff must parse whole and name `taskId` as its own root, so a
  * malformed or misplaced one is treated as an ordinary note. An explicit
  * retirement (`leadHandoff: null`) ends the search: nothing older is in force
  * (T15639, T15739).
@@ -366,16 +403,38 @@ export function newestLeadHandoff(
   taskId: string,
   notes: readonly unknown[],
 ): NewestLeadHandoffMatch | null {
+  const unverified: NewestLeadHandoffMatch[] = [];
+  let verified: NewestLeadHandoffMatch | undefined;
   for (let index = notes.length - 1; index >= 0; index--) {
     const note = notes[index];
     if (typeof note !== 'string' || !note.includes('"leadHandoff"')) continue;
     const value = noteValue(note);
-    if (isHandoffValue(value) && value.leadHandoff === null) return null;
+    if (isHandoffValue(value) && value.leadHandoff === null) break;
     const parsed = parseLeadCheckpointValue(value);
     if (parsed && parsed.leadHandoff.sourceTaskIds[0] === taskId) {
       const { leadHandoff: saved, rootNotes } = parsed;
-      return { saved, note, noteNumber: index + 1, rootNotes };
+      const found = { saved, note, noteNumber: index + 1, rootNotes };
+      if (!isUnverifiedValue(value)) {
+        verified = found;
+        break;
+      }
+      unverified.unshift({ ...found, unverified: true, seat: seatOf(value) });
     }
   }
-  return null;
+  let inForce = verified;
+  let besides: NewestLeadHandoffMatch[] = [];
+  for (const save of unverified) {
+    const stays = save.seat ? save.seat === 'beside' : !!verified;
+    if (stays && inForce && inForce.seat !== 'beside') besides.push(save);
+    else [inForce, besides] = [save, []];
+  }
+  if (!inForce) return null;
+  return {
+    ...inForce,
+    ...(besides.length && {
+      newer: besides.at(-1),
+      besides: besides.map(({ noteNumber }) => noteNumber),
+    }),
+    ...(inForce.unverified && verified && { lastVerified: verified }),
+  };
 }

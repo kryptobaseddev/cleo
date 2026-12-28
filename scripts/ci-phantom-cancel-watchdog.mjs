@@ -39,6 +39,20 @@
  * guard exists to prevent: it re-enters the ref's concurrency group and can
  * cancel the ref's current-head run.
  *
+ * Last check before a re-run (T16083): the scan lists completed runs only, so
+ * it cannot see a queued or running sibling. A PR marked ready gets a full run
+ * on the SAME commit as its draft run; re-running the draft run cancelled that
+ * full run (observed 2026-12-28 on #3681). All runs of the commit are read
+ * again, and the run is left alone when a sibling on its ref is still active or
+ * newer.
+ *
+ * Cause of the cancel (T16083): GitHub writes it as an annotation on every
+ * cancelled job, for example "The run was canceled by @someone." or "Canceling
+ * since a higher priority waiting request for … exists". Only a run whose every
+ * cancelled job names the job time limit is re-run (the T12103 cases read so).
+ * A cancel by a person, an agent or a newer run stays cancelled, and so does
+ * one whose cause cannot be read.
+ *
  * Why the extra checks: all runs of a workflow share the concurrency group
  * `<workflow>-<ref>`. Re-running a stale head re-enters that group and GitHub
  * CANCELS the ref's current-head run to make room (observed 2026-11-11 on
@@ -55,6 +69,7 @@
  *
  * @task T12103
  * @task T14488
+ * @task T16083
  */
 
 import { execFileSync } from 'node:child_process';
@@ -71,6 +86,7 @@ import { fileURLToPath } from 'node:url';
  * @property {number} workflowDatabaseId
  * @property {string} headBranch
  * @property {string} headSha
+ * @property {string} status `completed`, or how the run is still active
  * @property {string} conclusion
  * @property {string} createdAt
  * @property {number} number
@@ -118,6 +134,12 @@ import { fileURLToPath } from 'node:url';
 
 /** Maximum age of a run eligible for re-run, in days. */
 export const MAX_AGE_DAYS = 7;
+
+/** What GitHub writes on a job it cancelled itself because of the time limit. */
+const TIME_LIMIT = /^The job has exceeded the maximum execution time\b/;
+
+/** What GitHub writes on a job somebody or a newer run cancelled. */
+const CANCELLED_FOR_A_REASON = /^(The run was cancell?ed by\b|Cancell?ing since\b)/;
 
 /** Step conclusions that never block the phantom signature. */
 const BENIGN_STEP_CONCLUSIONS = new Set(['success', 'skipped', 'neutral']);
@@ -268,6 +290,28 @@ export function isSupersededByNewerHead(run, allRuns) {
 }
 
 /**
+ * Whether another run of the same workflow on `run`'s commit and ref is not
+ * finished. Re-running `run` would cancel it. A sibling whose PR the API does
+ * not name counts when it is on the same branch.
+ *
+ * @param {GhRun} run
+ * @param {GhRun[]} allRuns every run of the commit, whatever its status
+ * @returns {boolean}
+ */
+export function hasActiveSibling(run, allRuns) {
+  const identity = headIdentityOf(run);
+  return allRuns.some(
+    (other) =>
+      other.databaseId !== run.databaseId &&
+      other.workflowDatabaseId === run.workflowDatabaseId &&
+      other.headSha === run.headSha &&
+      other.status !== 'completed' &&
+      (headIdentityOf(other) === identity ||
+        (headIdentityOf(other) === null && other.headBranch === run.headBranch)),
+  );
+}
+
+/**
  * Classify `run.headSha` against the resolved current head of its ref.
  *
  * `unknown` (no resolved head) is a SKIP, never a re-run: an unverifiable head
@@ -309,6 +353,7 @@ export function isWithinAgeWindow(run, now) {
  * @property {number} workflow_id
  * @property {string} head_branch
  * @property {string} head_sha
+ * @property {string} status
  * @property {string | null} conclusion
  * @property {string} created_at
  * @property {number} run_number
@@ -331,6 +376,7 @@ function mapApiRun(apiRun) {
     workflowDatabaseId: apiRun.workflow_id,
     headBranch: apiRun.head_branch,
     headSha: apiRun.head_sha,
+    status: apiRun.status,
     conclusion: apiRun.conclusion,
     createdAt: apiRun.created_at,
     number: apiRun.run_number,
@@ -361,6 +407,50 @@ function listRecentRuns(exec, limit, slug) {
   const out = exec(['api', `repos/${slug}/actions/runs?status=completed&per_page=${perPage}`]);
   const parsed = JSON.parse(out);
   return (parsed.workflow_runs ?? []).map(mapApiRun);
+}
+
+/**
+ * List the runs of `run`'s workflow on its commit, active ones included.
+ *
+ * @param {ExecFn} exec
+ * @param {GhRun} run
+ * @param {string} slug `owner/repo`
+ * @returns {GhRun[] | null} `null` when they cannot be read
+ */
+function listRunsOfCommit(exec, run, slug) {
+  const path = `repos/${slug}/actions/workflows/${run.workflowDatabaseId}/runs`;
+  try {
+    const out = exec(['api', `${path}?head_sha=${run.headSha}&per_page=100`]);
+    return JSON.parse(out).workflow_runs.map(mapApiRun);
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Whether GitHub itself cancelled every cancelled job, for the job time limit.
+ * False when one was cancelled on purpose, names no cause or cannot be read.
+ *
+ * @param {ExecFn} exec
+ * @param {GhJob[]} jobs
+ * @param {string} slug `owner/repo`
+ * @returns {boolean}
+ */
+function wasCancelledByTimeLimit(exec, jobs, slug) {
+  return jobs
+    .filter((job) => job.conclusion === 'cancelled')
+    .every((job) => {
+      try {
+        const path = `repos/${slug}/check-runs/${job.databaseId}/annotations?per_page=100`;
+        const messages = JSON.parse(exec(['api', path])).map((a) => String(a.message));
+        return (
+          messages.some((m) => TIME_LIMIT.test(m)) &&
+          !messages.some((m) => CANCELLED_FOR_A_REASON.test(m))
+        );
+      } catch {
+        return false;
+      }
+    });
 }
 
 /**
@@ -499,7 +589,9 @@ export function createHeadResolver({ exec, repo }) {
  * A run is eligible only when it is a phantom cancel, is not superseded (by a
  * newer attempt of its sha or a newer run of its ref at another sha), its
  * headSha is CONFIRMED to still be the ref's head (an unresolvable head is
- * skipped), and it is inside the age window.
+ * skipped), it is inside the age window, no active or newer run of its
+ * commit exists on its ref (runs that cannot be read count as unknown), and
+ * GitHub names the time limit as the cause of every cancelled job.
  *
  * @param {object} opts
  * @param {ExecFn} opts.exec
@@ -513,6 +605,8 @@ export function createHeadResolver({ exec, repo }) {
  *   phantomRuns: Array<{ id: number, workflow: string, branch: string, url: string, phantomJobs: string[] }>,
  *   rerun: number[],
  *   skippedSuperseded: number[],
+ *   skippedActive: number[],
+ *   skippedOnPurposeOrUnknown: number[],
  *   skippedHeadUnknown: number[],
  *   skippedTooOld: number[],
  *   skippedNotPhantom: number[],
@@ -529,6 +623,8 @@ export async function runWatchdog({ exec, dryRun, limit, now = new Date(), repo 
     phantomRuns: [],
     rerun: [],
     skippedSuperseded: [],
+    skippedActive: [],
+    skippedOnPurposeOrUnknown: [],
     skippedHeadUnknown: [],
     skippedTooOld: [],
     skippedNotPhantom: [],
@@ -564,6 +660,23 @@ export async function runWatchdog({ exec, dryRun, limit, now = new Date(), repo 
     }
     if (!isWithinAgeWindow(run, now)) {
       summary.skippedTooOld.push(run.databaseId);
+      continue;
+    }
+    const siblings = listRunsOfCommit(exec, run, slug);
+    if (siblings === null) {
+      summary.skippedHeadUnknown.push(run.databaseId);
+      continue;
+    }
+    if (hasActiveSibling(run, siblings)) {
+      summary.skippedActive.push(run.databaseId);
+      continue;
+    }
+    if (!isLatestForTuple(run, siblings)) {
+      summary.skippedSuperseded.push(run.databaseId);
+      continue;
+    }
+    if (!wasCancelledByTimeLimit(exec, jobs, slug)) {
+      summary.skippedOnPurposeOrUnknown.push(run.databaseId);
       continue;
     }
     summary.phantomRuns.push({
@@ -659,6 +772,14 @@ async function main() {
     }
     if (summary.skippedSuperseded.length > 0) {
       console.log(`  skipped (superseded): ${summary.skippedSuperseded.join(', ')}`);
+    }
+    if (summary.skippedActive.length > 0) {
+      console.log(`  skipped (another run is active): ${summary.skippedActive.join(', ')}`);
+    }
+    if (summary.skippedOnPurposeOrUnknown.length > 0) {
+      console.log(
+        `  skipped (cancelled on purpose or cause unknown): ${summary.skippedOnPurposeOrUnknown.join(', ')}`,
+      );
     }
     if (summary.skippedHeadUnknown.length > 0) {
       console.log(`  skipped (head unknown): ${summary.skippedHeadUnknown.join(', ')}`);
