@@ -35,6 +35,7 @@ import { deriveKey, generateEd25519, hmacSha256, randomKey } from '../../../clou
 import { pullDocBytes, pushDocBytes } from '../../../cloud/doc-bytes.js';
 import { Http } from '../../../cloud/http.js';
 import { Journal } from '../../../cloud/journal.js';
+import { readStoreSyncStream, withServerFacts } from '../../../cloud/nexus-cloud-status.js';
 import {
   prepareSecretOpens,
   prepareSecretSeals,
@@ -43,6 +44,7 @@ import {
 import { DocsReadModel } from '../../../docs/docs-read-model.js';
 import { updateDocBySlug } from '../../../docs/docs-update.js';
 import { supersedeDoc } from '../../../docs/supersede.js';
+import { createMigratedStore } from '../../__tests__/migrated-store.js';
 import {
   _resetDualScopeDbCache,
   getDualScopeNativeDb,
@@ -87,10 +89,24 @@ const SYNC_SCHEMA = resolve(import.meta.dirname, '../../../../migrations/sync-jo
 const STREAM = 'project:0192ffff-7f00-7000-8000-0000000013a1';
 const KEYS = { 'dev-a': generateEd25519(), 'dev-b': generateEd25519() } as const;
 type Device = keyof typeof KEYS;
+let clockOffsetMs = 0;
 let clock = Date.now();
 let dir: string;
 
+/**
+ * Single monotonic fixture clock anchored to live wall time (`Date.now() + clockOffsetMs`).
+ * Every `now` callback and every `_sync_capture.at_ms` row written via {@link write}
+ * draws from this clock so long suite durations (> 300 s) can never drift past
+ * `MAX_DRIFT_MS` against SQLite's capture timestamps (T15857).
+ */
+function nextClock(): number {
+  clock = Math.max(clock + 1, Date.now() + clockOffsetMs);
+  return clock;
+}
+
 beforeEach(() => {
+  clockOffsetMs = 0;
+  clock = Date.now();
   dir = mkdtempSync(join(tmpdir(), 'cleo-two-device-'));
   mkdirSync(join(dir, 'cleo'), { recursive: true });
   vi.stubEnv('CLEO_HOME', join(dir, 'cleo'));
@@ -113,8 +129,8 @@ const START: StreamCursor = { after: 0, knowsAllReplicas: true, replicas: {} };
 
 /** A store with capture, seal, push and pull on, bound to its own replica. */
 async function open(name: string, device: Device): Promise<Replica> {
-  mkdirSync(join(dir, name, '.cleo'), { recursive: true });
   const path = join(dir, name, '.cleo', 'cleo.db');
+  if (!existsSync(path)) await createMigratedStore(path);
   const db = getDualScopeNativeDb(await openDualScopeDbAtPath('project', path));
   db.prepare(
     `INSERT INTO ${ROW_IDENTITY_META_TABLE} (key, value) VALUES (?, ?) ON CONFLICT (key) DO UPDATE SET value = excluded.value`,
@@ -137,7 +153,7 @@ async function twoDevices(): Promise<{ a: Replica; b: Replica }> {
     cutGenesis(a.db, {
       scope: 'project',
       stream: STREAM,
-      now: () => ++clock,
+      now: nextClock,
       env: {},
       allowUnreleased: true,
     }).refused,
@@ -146,7 +162,7 @@ async function twoDevices(): Promise<{ a: Replica; b: Replica }> {
     stream: STREAM,
     replica: replicaOf(a),
     replicaSeqFloor: null,
-    nowIso: new Date(++clock).toISOString(),
+    nowIso: new Date(nextClock()).toISOString(),
   });
   const b = await open('b', 'dev-b');
   expect(
@@ -154,7 +170,7 @@ async function twoDevices(): Promise<{ a: Replica; b: Replica }> {
       scope: 'project',
       stream: STREAM,
       cursor: START,
-      now: () => ++clock,
+      now: nextClock,
       allowUnreleased: true,
     }).refused,
   ).toBeNull();
@@ -164,9 +180,13 @@ async function twoDevices(): Promise<{ a: Replica; b: Replica }> {
 /** One local write, in its own capture frame, as a command would make it. */
 function write(db: DatabaseSync, sql: string): void {
   db.exec('BEGIN IMMEDIATE');
+  const beforeSeq = (
+    db.prepare('SELECT COALESCE(MAX(seq), 0) AS m FROM _sync_capture').get() as { m: number }
+  ).m;
   const frame = openCaptureFrame(db, 'write', null);
   db.exec(sql);
   finishCaptureFrame(db, frame);
+  db.prepare('UPDATE _sync_capture SET at_ms = ? WHERE seq > ?').run(nextClock(), beforeSeq);
   db.exec('COMMIT');
 }
 
@@ -217,7 +237,7 @@ async function push(r: Replica, stream: Stream, secrets?: SecretSeals) {
     }),
     serverOffsetMs: 0,
     serverLastReplicaSeq: null,
-    now: () => ++clock,
+    now: nextClock,
     env: {},
     allowUnreleased: true,
     ...(secrets ? { secrets } : {}),
@@ -226,7 +246,12 @@ async function push(r: Replica, stream: Stream, secrets?: SecretSeals) {
   return out;
 }
 
-async function pull(r: Replica, stream: Stream, openSecrets?: PullStreamOptions['openSecrets']) {
+async function pull(
+  r: Replica,
+  stream: Stream,
+  openSecrets?: PullStreamOptions['openSecrets'],
+  apply?: PullStreamOptions['apply'],
+) {
   const replica = replicaOf(r);
   const opts: PullStreamOptions = {
     scope: 'project',
@@ -236,18 +261,19 @@ async function pull(r: Replica, stream: Stream, openSecrets?: PullStreamOptions[
     verify: (deviceId: string, txns: readonly LedgerTxn[]) =>
       deviceId in KEYS ? firstBadTxnSignature(KEYS[deviceId as Device].publicKey, STREAM, txns) : 0,
     initialCursor: START,
-    now: () => ++clock,
+    now: nextClock,
     env: {},
     seal: () => {
       sealPending(r.db, {
         scope: 'project',
         replica,
-        now: () => ++clock,
+        now: nextClock,
         env: {},
         allowUnreleased: true,
       });
     },
     ...(openSecrets ? { openSecrets } : {}),
+    ...(apply ? { apply } : {}),
   };
   const out = await pullStream(r.db, opts);
   expect(out.refused).toBeNull();
@@ -291,7 +317,7 @@ function settle(r: Replica): void {
   const out = sealPending(r.db, {
     scope: 'project',
     replica: replicaOf(r),
-    now: () => ++clock,
+    now: nextClock,
     env: {},
     allowUnreleased: true,
   });
@@ -326,14 +352,14 @@ async function concurrentEdits() {
   const base = task(a.db, 'T1');
 
   // Offline, concurrently: neither replica has seen the other's edit.
-  const doneAt = new Date(++clock).toISOString();
+  const doneAt = new Date(nextClock()).toISOString();
   write(
     a.db,
     `UPDATE tasks_tasks SET status = 'done', completed_at = '${doneAt}', pipeline_stage = 'contribution',
        title = 'title from A', acceptance_json = '["ship it","A: tests green"]' WHERE id = 'T1'`,
   );
   await push(a, stream);
-  const cancelAt = new Date(++clock).toISOString();
+  const cancelAt = new Date(nextClock()).toISOString();
   write(
     b.db,
     `UPDATE tasks_tasks SET status = 'cancelled', cancelled_at = '${cancelAt}',
@@ -383,6 +409,49 @@ describe('two devices editing one task converge (T13371)', () => {
     expect(columns.has('acceptance_json')).toBe(true);
     // Only B changed priority: no divergence, no conflict.
     expect(columns.has('priority')).toBe(false);
+  });
+
+  it('a pull that stages its segments and then fails on the apply does not report zero lag (T16195)', async () => {
+    const { a, b } = await twoDevices();
+    const stream = fakeStream();
+    write(
+      a.db,
+      `INSERT INTO tasks_tasks (id, title, type, status, priority, uid, birth_fp)
+       VALUES ('T1', 'never applied', 'task', 'pending', 'medium', 'uid-T1', 'fp-T1')`,
+    );
+    await push(a, stream);
+    const status = async () => {
+      const st = await readStoreSyncStream(b.db, 'project', STREAM, 'cleo.db');
+      const facts = { streamId: STREAM, headSeq: stream.segments.length };
+      return withServerFacts({ streams: [st], partial: true }, facts).streams[0];
+    };
+    // Staging inserts; the apply is what moves a transaction to another status.
+    b.db.exec(
+      `CREATE TEMP TRIGGER break_apply BEFORE UPDATE OF status ON main._sync_inbox
+       BEGIN SELECT RAISE(ABORT, 'the apply broke'); END`,
+    );
+    await expect(pull(b, stream)).rejects.toThrow('the apply broke');
+    b.db.exec('DROP TRIGGER temp.break_apply');
+    const failed = await status();
+    // The cursor stands at the head and nothing is unsent, yet nothing was applied.
+    expect(failed?.lastPulledSeq).toEqual(failed?.serverHeadSeq);
+    expect(failed?.unsentOps).toEqual({ known: true, value: 0 });
+    expect(task(b.db, 'T1')).toBeUndefined();
+    expect(failed?.incoming).toMatchObject({ waiting: 1, staged: 1 });
+    expect(failed?.applyError?.message).toContain('the apply broke');
+    expect(failed?.lag).toMatchObject({
+      known: false,
+      reason: expect.stringContaining('the apply broke'),
+    });
+    // The next pull applies it and clears the failure.
+    await pull(b, stream);
+    // Whatever B still had to send moves the head past its pull: pull that too.
+    await push(b, stream);
+    await pull(b, stream);
+    const healed = await status();
+    expect(healed?.incoming?.waiting).toBe(0);
+    expect(healed?.applyError).toBeNull();
+    expect(healed?.lag).toEqual({ known: true, value: { ops: 0, ms: 0 } });
   });
 
   it("both replicas' per-table content checksums match after convergence", async () => {
@@ -642,7 +711,7 @@ describe('a store moved through an unencrypted bundle keeps its unsent edits (T1
         pull: stream.pull,
         verify: () => null,
         initialCursor: START,
-        now: () => ++clock,
+        now: nextClock,
         env: {},
         seal: () => {},
         openSecrets: () => prepareSecretOpens(merged, 'project', STREAM, secretKey),
@@ -652,7 +721,7 @@ describe('a store moved through an unencrypted bundle keeps its unsent edits (T1
         scope: 'project',
         stream: STREAM,
         mergedCursor: readStreamCursor(merged, STREAM) ?? START,
-        now: () => ++clock,
+        now: nextClock,
       });
       await pushSealed(c);
       await pullOpened(b);
@@ -1559,6 +1628,40 @@ describe('the command logs reach a second device (T13777)', () => {
     );
   });
 
+  it('a device that applies a handoff sends no session change of its own (T16138)', async () => {
+    const { a, b } = await twoDevices();
+    const stream = fakeStream();
+    const handoffOf = (r: Replica) =>
+      r.db.prepare("SELECT handoff_json AS h FROM tasks_sessions WHERE id = 'ses_t16138'").get();
+    const ownTxns = (r: Replica) => r.db.prepare('SELECT count(*) AS n FROM _sync_txn').get();
+    write(
+      a.db,
+      `INSERT INTO tasks_sessions (id, name, started_at) VALUES ('ses_t16138', 'mirror', '2026-12-28 09:00:00')`,
+    );
+    await push(a, stream);
+    await pull(b, stream);
+    await push(b, stream);
+    const before = ownTxns(b);
+    // Written outside a capture frame, the entry and a's mirrored session change
+    // ship as two transactions. A page of one: b applies the entry alone first, and its
+    // mirror trigger fills the session.
+    a.db.exec(
+      `INSERT INTO tasks_session_handoff_entries (session_id, handoff_json, created_at) VALUES
+         ('ses_t16138', '{"note":"done"}', '2026-12-28 09:00:01')`,
+    );
+    // a empties the column before b syncs: b's own copy would carry a newer clock and
+    // put the text back on a.
+    write(a.db, "UPDATE tasks_sessions SET handoff_json = NULL WHERE id = 'ses_t16138'");
+    await push(a, stream);
+    await pull(b, stream, undefined, { pageMs: -1 });
+    await push(b, stream);
+    await pull(a, stream);
+    await pull(b, stream);
+    expect([handoffOf(a), handoffOf(b)]).toEqual([{ h: null }, { h: null }]);
+    expect(ownTxns(b)).toEqual(before);
+    expect(contentChecksums(b.db)).toEqual(contentChecksums(a.db));
+  });
+
   it('a later handoff row for the same session has no uid, is never captured and stays on its device', async () => {
     const { a, b } = await twoDevices();
     const stream = fakeStream();
@@ -1603,6 +1706,45 @@ describe('standing lead directives reach a second device (T15642)', () => {
     await push(b, stream);
     await pull(a, stream);
     for (const r of [a, b]) {
+      expect(
+        r.db.prepare('SELECT id, supersedes FROM tasks_lead_records ORDER BY id').all(),
+      ).toEqual([
+        { id: 'd1', supersedes: null },
+        { id: 'd2', supersedes: 'd1' },
+        { id: 'd3', supersedes: 'd1' },
+      ]);
+      expect(listConflicts(r.db)).toEqual([]);
+    }
+    expect(contentChecksums(b.db)).toEqual(contentChecksums(a.db));
+  });
+
+  it('T15857: d3 still supersedes d1 on both devices when real/injected time passes 300 s', async () => {
+    // Reproduce the slow-runner skew bomb: module clock > 300 s behind live wall time
+    // before the test runs, plus a > 300 s jump mid-test before d2/d3 are written.
+    clock = Date.now() - 350_000;
+    const { a, b } = await twoDevices();
+    const stream = fakeStream();
+    const add = (r: Replica, id: string, text: string, supersedes: string | null = null) =>
+      write(
+        r.db,
+        `INSERT INTO tasks_lead_records (id, kind, body_json, supersedes, created_at) VALUES
+           ('${id}', 'directive', '${JSON.stringify({ text })}', ${supersedes ? `'${supersedes}'` : 'NULL'}, '${new Date(nextClock()).toISOString()}')`,
+      );
+    add(a, 'd1', 'base');
+    await push(a, stream);
+    await pull(b, stream);
+
+    // Advance injected time past MAX_DRIFT_MS (300_000 ms) mid-test.
+    clockOffsetMs += 350_000;
+    add(a, 'd2', 'from a', 'd1');
+    add(b, 'd3', 'from b', 'd1');
+    await push(a, stream);
+    await pull(b, stream);
+    await push(b, stream);
+    await pull(a, stream);
+
+    for (const r of [a, b]) {
+      expect(inboxCounts(r.db, STREAM)).not.toHaveProperty('held-skew');
       expect(
         r.db.prepare('SELECT id, supersedes FROM tasks_lead_records ORDER BY id').all(),
       ).toEqual([
@@ -1671,7 +1813,7 @@ describe('brain ops reach a joiner that never opened brain (T13719)', () => {
         scope: 'project',
         stream: STREAM,
         dbPath: join(dir, 'a', '.cleo', 'cleo.db'),
-        now: () => ++clock,
+        now: nextClock,
         env: {},
         allowUnreleased: true,
       },
@@ -1683,7 +1825,7 @@ describe('brain ops reach a joiner that never opened brain (T13719)', () => {
       stream: STREAM,
       replica: replicaOf(a),
       replicaSeqFloor: null,
-      nowIso: new Date(++clock).toISOString(),
+      nowIso: new Date(nextClock()).toISOString(),
     });
 
     // B joins; it never binds brain either.
@@ -1693,7 +1835,7 @@ describe('brain ops reach a joiner that never opened brain (T13719)', () => {
         scope: 'project',
         stream: STREAM,
         cursor: START,
-        now: () => ++clock,
+        now: nextClock,
         allowUnreleased: true,
       }).refused,
     ).toBeNull();
@@ -1986,14 +2128,14 @@ describe('lifecycle, release, PR and commit rows reach a second device (T12914)'
     await push(a, stream);
     await pull(b, stream);
     await pull(a, stream);
-    const pushedAt = new Date(++clock).toISOString();
+    const pushedAt = new Date(nextClock()).toISOString();
     write(
       a.db,
       `UPDATE tasks_releases SET status = 'pushed', pushed_at = '${pushedAt}' WHERE version = 'v2026.10.3'`,
     );
     await push(a, stream);
     // B, offline, cancels the release; its op carries the later HLC.
-    const cancelledAt = new Date(++clock).toISOString();
+    const cancelledAt = new Date(nextClock()).toISOString();
     write(
       b.db,
       `UPDATE tasks_releases SET status = 'cancelled', cancelled_at = '${cancelledAt}' WHERE version = 'v2026.10.3'`,

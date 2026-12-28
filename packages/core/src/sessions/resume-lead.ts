@@ -1732,9 +1732,9 @@ export async function observeLeadSeat(root: string, expected: string | null, run
     native: nativeWaitIdentity(expected, holder.data.liveness.session.session_id),
   };
   if (role === 'worker' || role === 'subagent' || (agent && agent !== incumbent.head?.agent))
-    return { incumbent, held: false, waitSeat };
+    return { incumbent, held: false, waitSeat, claimable: undefined };
   const held = (await callerWaitIdentity(expected)) === waitSeat.native;
-  return { incumbent, held, waitSeat };
+  return { incumbent, held, waitSeat, claimable: undefined };
 }
 
 /** What {@link observeLead} hands on when there is no AgentMBX to ask. */

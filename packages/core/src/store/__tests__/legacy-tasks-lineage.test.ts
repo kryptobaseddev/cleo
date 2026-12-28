@@ -160,6 +160,12 @@ describe.each(
       ).map((r) => r.name),
     );
     expect(all.every((m) => journaled.has(m.name ?? ''))).toBe(true);
+    // T16107: the rebuild records what it ran, like every other runner.
+    const runs = readFileSync(join(cleoDir, 'audit', 'migrations.jsonl'), 'utf8')
+      .trim()
+      .split('\n')
+      .map((line) => (JSON.parse(line) as { migrations: string[] }).migrations);
+    expect(runs).toContainEqual(all.map((m) => m.name));
 
     // A second open is an ordinary open — no second rebuild.
     await getDb(join(root, 'project'));

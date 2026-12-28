@@ -959,6 +959,60 @@ export function openOwnerQuestionIds(db: DatabaseSync) {
   }
 }
 
+/** Decisions in force on the lead's roots (T16207). */
+export interface RootDecisions {
+  /** All of them, or null when the store cannot be read. */
+  count: number | null;
+  /** The newest three, uncut. */
+  newest: { id: string; text: string }[];
+  /** Lists every one of them. */
+  read: string;
+}
+
+/**
+ * The accepted decisions of these tasks that nothing replaced or withdrew, newest first (T16207).
+ * @param db - The existing project connection.
+ * @param taskIds - The lead's root tasks.
+ * @returns The newest and the count, null-counted when unreadable, undefined for none.
+ * @example
+ * ```ts
+ * const decisions = decisionsInForce(db, ['T003']);
+ * ```
+ */
+export function decisionsInForce(
+  db: DatabaseSync,
+  taskIds: readonly string[],
+): RootDecisions | undefined {
+  try {
+    // The memory store adds this column when it first opens. Before that nothing has expired.
+    const expires = db
+      .prepare(
+        "SELECT 1 FROM pragma_table_info('brain_decisions', 'main') WHERE name = 'expired_at'",
+      )
+      .get();
+    // `place` is the position in `decision-find`, so that one command reaches the oldest too.
+    const rows = db
+      .prepare(`SELECT id, decision, place FROM (
+        SELECT id, decision, context_task_id, confirmation_state, created_at,
+          ${expires ? 'expired_at' : 'NULL'} AS expired_at,
+          ROW_NUMBER() OVER (ORDER BY created_at DESC, rowid DESC) AS place
+        FROM main.brain_decisions WHERE decision_category != 'agent_dispatch'
+          ${memoryEligibilityClause('decisions')})
+        WHERE confirmation_state = 'accepted' AND expired_at IS NULL
+          AND context_task_id IN (SELECT value FROM json_each(?))
+        ORDER BY julianday(created_at) DESC, place`)
+      .all(JSON.stringify(taskIds));
+    if (!rows.length) return undefined;
+    return {
+      count: rows.length,
+      newest: rows.slice(0, 3).map((row) => ({ id: String(row.id), text: String(row.decision) })),
+      read: `cleo memory decision-find --limit ${Math.max(...rows.map((row) => Number(row.place)))}`,
+    };
+  } catch {
+    return { count: null, newest: [], read: 'cleo memory decision-find --limit 20' };
+  }
+}
+
 /** Changes a lead read lists before it only counts them, and the characters it quotes of each. */
 const CHANGES_SHOWN = 3;
 const CHANGE_TEXT = 160;

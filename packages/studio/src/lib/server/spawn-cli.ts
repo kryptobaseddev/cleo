@@ -20,6 +20,8 @@ const CLI_TIMEOUT_MS = 60_000;
 export interface RunCleoCliOptions {
   /** Working directory (and project root) for the spawned `cleo` process. */
   cwd?: string;
+  /** Private document input for commands accepting --content -. */
+  stdin?: string;
 }
 
 /** LAFS-style envelope returned by all `cleo … --json` commands. */
@@ -81,7 +83,7 @@ export function runCleoCli(args: string[], options?: RunCleoCliOptions): Promise
     let child: ReturnType<typeof spawn>;
     try {
       child = spawn(cleoBin, args, {
-        stdio: ['ignore', 'pipe', 'pipe'],
+        stdio: [options?.stdin === undefined ? 'ignore' : 'pipe', 'pipe', 'pipe'],
         ...(cwd
           ? {
               cwd,
@@ -103,6 +105,12 @@ export function runCleoCli(args: string[], options?: RunCleoCliOptions): Promise
         exitCode: -1,
       });
       return;
+    }
+
+    if (options?.stdin !== undefined && child.stdin) {
+      // The CLI may refuse an argument and exit before consuming the body.
+      child.stdin.on('error', () => child.kill('SIGTERM'));
+      child.stdin.end(options.stdin);
     }
 
     let stdout = '';

@@ -14,7 +14,14 @@ import type { SearchBrainCompactResult } from '@cleocode/contracts/memory/search
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { createAttachmentStore } from '../../store/attachment-store.js';
 import { bindTasksDomain, closeDb, getDbPath } from '../../store/sqlite.js';
-import { DOCS_FTS_TABLE, docsFtsMatch, searchDocsFts, syncDocsFts } from '../docs-fts.js';
+import {
+  browseDocs,
+  DOCS_FTS_ROWS_TABLE,
+  DOCS_FTS_TABLE,
+  docsFtsMatch,
+  searchDocsFts,
+  syncDocsFts,
+} from '../docs-fts.js';
 import { updateDocBySlug } from '../docs-update.js';
 import { findCurrentDocs } from '../lineage.js';
 import { supersedeDoc } from '../supersede.js';
@@ -85,6 +92,72 @@ describe('T14197 — docs full-text index', () => {
     expect(await searchDocsFts(projectRoot, 'swimlanes', 10)).toEqual(['kanban']);
     const docs = await findCurrentDocs(projectRoot, 'swimlanes');
     expect(docs.map((h) => [h.id, h.replaces])).toEqual([['boards', 'kanban']]);
+  });
+
+  it('refreshes the catalog after peer DDL, local edits and rollback', async () => {
+    await seed('hello-page', '# Hello\n\nradishes');
+    expect(await browseDocs(projectRoot)).toHaveLength(1);
+    expect(await browseDocs(projectRoot, 'radishes')).toMatchObject([
+      { slug: 'hello-page', page: true },
+    ]);
+    const first = await browseDocs(projectRoot);
+    first.splice(0);
+    expect(await browseDocs(projectRoot)).toHaveLength(1);
+    const peer = new DatabaseSync(getDbPath(projectRoot));
+    try {
+      peer.exec(`DROP TABLE ${DOCS_FTS_TABLE}`);
+    } finally {
+      peer.close();
+    }
+    expect(await browseDocs(projectRoot)).toHaveLength(1);
+    expect((await syncDocsFts(projectRoot)).indexed).toBe(1);
+    expect(await searchDocsFts(projectRoot, 'radishes', 5)).toEqual(['hello-page']);
+    await seed('garden', '# Garden\n\nparsnips');
+    expect(await browseDocs(projectRoot, 'parsnips')).toMatchObject([
+      { slug: 'garden', page: false },
+    ]);
+    const { native } = await bindTasksDomain(projectRoot);
+    native.exec('SAVEPOINT temporary');
+    try {
+      native.exec(`DROP TABLE ${DOCS_FTS_TABLE}`);
+      expect((await syncDocsFts(projectRoot)).indexed).toBe(2);
+    } finally {
+      native.exec('ROLLBACK TO temporary; RELEASE temporary');
+    }
+    expect(await browseDocs(projectRoot)).toHaveLength(2);
+  });
+
+  it('indexes consecutive edits even when SQLite last inserted a wide rowid', async () => {
+    await seed('garden', 'parsnips');
+    await seed('harvest-page', 'peaches');
+    await syncDocsFts(projectRoot);
+    const { native } = await bindTasksDomain(projectRoot);
+    native.exec('CREATE TEMP TABLE prior_write (id INTEGER PRIMARY KEY)');
+    for (const [slug, prior, content] of [
+      ['harvest-page', 'peaches', 'nectarines'],
+      ['garden', 'parsnips', 'radishes'],
+    ] as const) {
+      expect((await updateDocBySlug(projectRoot, { slug, content })).ok).toBe(true);
+      // DELETE.run() also returns the connection's previous lastInsertRowid.
+      native.exec('DELETE FROM prior_write; INSERT INTO prior_write VALUES (9007336693694464)');
+      expect(await searchDocsFts(projectRoot, content, 10)).toEqual([slug]);
+      expect(await searchDocsFts(projectRoot, prior, 10)).toEqual([]);
+    }
+  });
+
+  it('removes a stale index row above the safe integer limit without rounding it', async () => {
+    await seed('garden', 'radishes');
+    await syncDocsFts(projectRoot);
+    const { native } = await bindTasksDomain(projectRoot);
+    native.exec(`
+      INSERT INTO ${DOCS_FTS_ROWS_TABLE}(rowid, slug, sha256)
+        VALUES (9007199254740993, 'retired', 'obsolete');
+      INSERT INTO ${DOCS_FTS_TABLE}(rowid, title, body)
+        VALUES (9007199254740993, 'retired', 'parsnips');
+    `);
+    expect(await syncDocsFts(projectRoot)).toMatchObject({ removed: 1, total: 1 });
+    expect(await searchDocsFts(projectRoot, 'parsnips', 10)).toEqual([]);
+    expect(await searchDocsFts(projectRoot, 'radishes', 10)).toEqual(['garden']);
   });
 
   it('AC1: rebuilds from the store when the index is missing', async () => {
@@ -202,6 +275,17 @@ describe('T14197 — docs full-text index', () => {
     expect(await syncDocsFts(projectRoot)).toMatchObject({ total: 3300 });
     const buildMs = performance.now() - built;
 
+    const repeats: number[] = [];
+    for (let n = 0; n < 15; n++) {
+      const slug = 3000 + n;
+      const start = performance.now();
+      const hits = await searchDocsFts(projectRoot, `marker${slug}`, 10);
+      repeats.push(performance.now() - start);
+      expect(hits).toEqual([`doc-${slug}`]);
+    }
+    process.stdout.write(
+      `docs-fts: 15 distinct indexed lookups, median ms ${repeats.sort((a, b) => a - b)[7]}\n`,
+    );
     const timings: number[] = [];
     for (const query of ['backup retention snapshot', 'canary publish lifecycle', 'marker3141']) {
       const start = performance.now();

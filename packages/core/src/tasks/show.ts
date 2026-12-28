@@ -23,11 +23,12 @@ import { cleoErrorToEngineResult } from '../errors-to-engine.js';
 import { getLifecycleStatus } from '../lifecycle/status.js';
 import type { NextDirectives } from '../mvi-helpers.js';
 import { taskShowNext } from '../mvi-helpers.js';
+import { pushWarning } from '../output.js';
 import { resolveCleoDir, resolveOrCwd } from '../paths.js';
 import { createAttachmentStore } from '../store/attachment-store.js';
 import type { DataAccessor } from '../store/data-accessor.js';
 import { getTaskAccessor } from '../store/data-accessor.js';
-import { findHeldTask, SyncHeldError } from '../store/sync/held.js';
+import { findHeldTask, renumberedTask, SyncHeldError } from '../store/sync/held.js';
 import { computeTaskView } from './compute-task-view.js';
 import { type LifecycleStageEntry, taskToRecord } from './engine-converters.js';
 
@@ -144,6 +145,27 @@ export async function showTask(
         { action: 'Search for task', command: `cleo find "${taskId}"` },
         { action: 'List all tasks', command: 'cleo list' },
       ],
+    });
+  }
+
+  const renumbered = await renumberedTask(taskId, cwd);
+  if (renumbered !== null) {
+    pushWarning({
+      // @sync-invariant none:local-only advisory read-path warning; show writes nothing
+      code: 'W_TASK_RENUMBERED',
+      severity: 'warn',
+      message: `Two devices had both used ${taskId}: the other task is now ${renumbered}.`,
+    });
+  }
+
+  // This device's own task of that number, taken out by a sync until it gets a new one.
+  const held = await findHeldTask(taskId, cwd);
+  if (held) {
+    pushWarning({
+      // @sync-invariant none:local-only advisory read-path warning; show writes nothing
+      code: 'W_TASK_HELD',
+      severity: 'warn',
+      message: `This device also made a task ${taskId}, "${String(held.values.title ?? '')}". Sync holds it until it gets a new number; nothing is lost. Run cleo cloud sync.`,
     });
   }
 

@@ -30,34 +30,34 @@
 
   const portals = $derived([
     {
-      href: '/brain',
+      href: '/brain/overview',
       title: 'Brain',
-      subtitle: 'Living canvas',
-      description: '5-substrate graph — observations, decisions, quality.',
+      subtitle: 'Project memory',
+      description: 'Explore observations, decisions, patterns and learnings.',
       stats: data.brainStats,
       tone: 'info' as const,
     },
     {
       href: '/code',
-      title: 'Code',
-      subtitle: 'Symbol intelligence',
+      title: 'Brain · Code',
+      subtitle: 'Code index',
       description: 'Function calls, module graph, community clusters.',
       stats: data.nexusStats,
       tone: 'accent' as const,
     },
     {
-      href: '/brain/overview',
-      title: 'Memory',
-      subtitle: 'BRAIN overview',
-      description: 'Decisions timeline · tier stats · quality distribution.',
-      stats: data.brainStats,
+      href: '/docs',
+      title: 'Docs',
+      subtitle: 'Knowledge base',
+      description: 'Find documents, interactive pages and linked memory across projects.',
+      stats: null,
       tone: 'warning' as const,
     },
     {
-      href: '/tasks',
+      href: '/tasks?view=kanban',
       title: 'Tasks',
-      subtitle: 'RCASD-IVTR pipeline',
-      description: 'Explorer · hierarchy · kanban · sessions — read-only.',
+      subtitle: 'Task board',
+      description: 'Review work by status, dependency or session.',
       stats: data.tasksStats,
       tone: 'success' as const,
     },
@@ -186,7 +186,7 @@
   <HeroHeader
     eyebrow="MISSION CONTROL"
     title="CLEO Studio"
-    subtitle="Unified observability portal for the CLEO agent platform — read-only views over live project data."
+    subtitle="Explore project activity, knowledge and work."
     meta={data.projectPath}
     liveIndicator={data.activeSessions > 0}
   >
@@ -194,7 +194,7 @@
       <Badge tone={data.activeSessions > 0 ? 'success' : 'neutral'} size="md">
         {data.activeSessions} active session{data.activeSessions === 1 ? '' : 's'}
       </Badge>
-      <Button variant="ghost" size="sm" href="/projects">Admin →</Button>
+      <Button variant="ghost" size="sm" href="/projects">Projects →</Button>
     {/snippet}
   </HeroHeader>
 
@@ -254,12 +254,12 @@
       </Card>
     </section>
 
-    <!-- Substrate portals (col 2) ---------------------------------- -->
+    <!-- Project tools (col 2) ---------------------------------- -->
     <section class="col col-portals" aria-label="Substrate portals">
       <Card padding="cozy" elevation={1}>
         {#snippet header()}
           <div class="card-label-row">
-            <span class="card-label">Substrates</span>
+            <span class="card-label">Explore</span>
             <span class="card-sub">click to explore</span>
           </div>
         {/snippet}
@@ -368,7 +368,7 @@
     <header class="recent-head">
       <h2 class="recent-title">
         <span class="recent-label">Cross-feed</span>
-        <span class="recent-sub">Brain · Nexus · Tasks · Conduit · SignalDock</span>
+        <span class="recent-sub">Memory · Code · Tasks · Messages · Agents</span>
       </h2>
       <span class="recent-count">{data.recentActivity.length} events</span>
     </header>
