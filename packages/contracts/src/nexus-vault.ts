@@ -292,6 +292,9 @@ export interface CloudSyncStreamResult {
   redelivered: number;
   /** Transactions applied; still held (pending, clock skew, or a newer schema); in conflict. */
   applied: number;
+  /** Own transactions skipped on proof that the store holds them; transactions applied in a rebase. */
+  proven: number;
+  rebased: number;
   held: number;
   conflicts: number;
   /** The stream position this store has staged up to, and the server's head (null when not pulled). */

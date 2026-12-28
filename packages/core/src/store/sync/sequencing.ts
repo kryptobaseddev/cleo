@@ -262,6 +262,73 @@ export function ownEchoFastPath(
   return !rows.some((r) => hit.get(r.table, r.uid, local.position) !== undefined);
 }
 
+/** The next own transaction waiting for its echo. */
+export interface NextUnsequenced {
+  readonly txn: string;
+  readonly frame: string | null;
+  readonly localSeq: number;
+}
+
+/**
+ * The first unsequenced local transaction after `localSeq`, in commit order.
+ *
+ * @param db - The store.
+ * @param localSeq - Every transaction up to here is known to be sequenced.
+ * @returns The transaction, or null when none waits.
+ */
+export function nextUnsequenced(db: DatabaseSync, localSeq: number): NextUnsequenced | null {
+  // The unary plus keeps the planner on the local_seq index.
+  const row = db
+    .prepare(
+      `SELECT t.txn, t.frame, t.local_seq AS localSeq FROM _sync_txn t
+        WHERE t.local_seq > ? AND +t.state IN ('sealed', 'segmented')
+          AND NOT EXISTS (SELECT 1 FROM _sync_sequenced s WHERE s.txn = t.txn)
+        ORDER BY t.local_seq LIMIT 1`,
+    )
+    .get(localSeq) as { txn: string; frame: string | null; localSeq: number } | undefined;
+  return row ? { txn: row.txn, frame: row.frame, localSeq: Number(row.localSeq) } : null;
+}
+
+/**
+ * Whether the store provably still holds exactly what `next` wrote (T15958):
+ * the echo's ops equal the sealed ones, nothing holds or replayed it over a
+ * foreign write, and no foreign write touched any row at or after its commit.
+ * The caller has checked that the echo carries `next`'s transaction id.
+ *
+ * @param db - The store.
+ * @param next - The first unsequenced local transaction.
+ * @param ops - The ops the echo carries.
+ * @returns True when applying the echo could change nothing.
+ */
+export function echoUnchanged(
+  db: DatabaseSync,
+  next: NextUnsequenced,
+  ops: readonly LedgerOp[],
+): boolean {
+  if (counterRestarted(db)) return false;
+  if (
+    db.prepare('SELECT 1 FROM _sync_meta WHERE key = ?').get(FOREIGN_TOUCH_INCOMPLETE_KEY) !==
+    undefined
+  ) {
+    return false;
+  }
+  if (replayedOverForeign(db, next.txn)) return false;
+  const touch = db.prepare('SELECT max(pos) AS p FROM _sync_foreign_touch').get() as {
+    p: number | null;
+  };
+  if (touch.p !== null) {
+    const position = unsequencedLocalTxn(db, next.txn)?.position ?? null;
+    if (position === null || Number(touch.p) >= position) return false;
+  }
+  const sealed = db
+    .prepare('SELECT body FROM _sync_op WHERE txn = ? ORDER BY idx')
+    .all(next.txn) as Array<{ body: string }>;
+  return (
+    sealed.length === ops.length &&
+    sealed.every((s, i) => canonicalJson(JSON.parse(s.body)) === canonicalJson(ops[i]))
+  );
+}
+
 /** Whether a rebase replayed any op of `txn` (its row undo then holds the values it sat on). */
 function replayedOverForeign(db: DatabaseSync, txn: string): boolean {
   return (
@@ -282,26 +349,46 @@ function replayedOverForeign(db: DatabaseSync, txn: string): boolean {
  * @param local - The echoed local transaction.
  * @param at - The echo's stream position and the time.
  */
-export function markSequenced(
+export function markSequenced(db: DatabaseSync, local: LocalTxn, at: SequencedAt): void {
+  markAllSequenced(db, [{ local, at }]);
+}
+
+/** Where, when and how a stream decided an own transaction. */
+export interface SequencedAt {
+  readonly stream: string;
+  readonly seq: number;
+  readonly nowIso: string;
+  /** `void` when the stream refused it: it stays rewound and keeps its undo (Rule 6). */
+  readonly outcome?: 'applied' | 'void';
+}
+
+/**
+ * {@link markSequenced} for several transactions. `_sync_undo` has no
+ * `txn_local` index, so their undo goes in one scan, not one each (T15958).
+ *
+ * @param db - The store, inside the apply frame.
+ * @param done - The echoed local transactions, each with its stream position.
+ */
+export function markAllSequenced(
   db: DatabaseSync,
-  local: LocalTxn,
-  at: {
-    readonly stream: string;
-    readonly seq: number;
-    readonly nowIso: string;
-    /** `void` when the stream refused it: it stays rewound and keeps its undo (Rule 6). */
-    readonly outcome?: 'applied' | 'void';
-  },
+  done: readonly { readonly local: Pick<LocalTxn, 'txn' | 'frame'>; readonly at: SequencedAt }[],
 ): void {
-  const outcome = at.outcome ?? 'applied';
-  db.prepare(
+  const sequenced = db.prepare(
     'INSERT INTO _sync_sequenced (txn, stream, seq, at, outcome) VALUES (?, ?, ?, ?, ?) ON CONFLICT DO NOTHING',
-  ).run(local.txn, at.stream, at.seq, at.nowIso, outcome);
-  if (outcome === 'applied') {
-    if (local.frame !== null) {
-      db.prepare('DELETE FROM _sync_undo WHERE txn_local = ?').run(local.frame);
-    }
-    db.prepare('DELETE FROM _sync_row_undo WHERE txn = ?').run(local.txn);
+  );
+  const dropRowUndo = db.prepare('DELETE FROM _sync_row_undo WHERE txn = ?');
+  const frames: string[] = [];
+  for (const { local, at } of done) {
+    const outcome = at.outcome ?? 'applied';
+    sequenced.run(local.txn, at.stream, at.seq, at.nowIso, outcome);
+    if (outcome !== 'applied') continue;
+    if (local.frame !== null) frames.push(local.frame);
+    dropRowUndo.run(local.txn);
+  }
+  if (frames.length > 0) {
+    db.prepare('DELETE FROM _sync_undo WHERE txn_local IN (SELECT value FROM json_each(?))').run(
+      JSON.stringify(frames),
+    );
   }
   // A frame whose ops all netted away was sealed into no transaction: its
   // undo can never be sequenced or rewound, so it goes too (its captures are

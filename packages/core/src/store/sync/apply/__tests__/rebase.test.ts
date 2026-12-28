@@ -46,10 +46,12 @@ import { planRepair, repairSuspectTables } from '../../repair.js';
 import { sealPending } from '../../sealer.js';
 import { buildSegment } from '../../segments.js';
 import {
+  capturePosition,
   FK_ORPHANS_ACTOR,
   FOREIGN_TOUCH_COUNT_KEY,
   FOREIGN_TOUCH_INCOMPLETE_KEY,
   FOREIGN_TOUCH_MAX,
+  recordForeignTouches,
   undoBudget,
   unsequencedLocalTxns,
 } from '../../sequencing.js';
@@ -983,9 +985,10 @@ describe('pages (§3.5 Rule 3)', () => {
 
   it('shares an own-echo rewind across actors and keeps distinct capture frames', async () => {
     const [a, b, c] = await threeReplicas();
+    // A status has a merge rule, so its echo is decided, not skipped on proof (T15958).
     const first = write(
       a,
-      "UPDATE tasks_tasks SET title = 'one' WHERE uid = 'x'",
+      "UPDATE tasks_tasks SET title = 'one', status = 'active' WHERE uid = 'x'",
       JSON.stringify({ op: 'tasks.update' }),
     );
     const second = write(a, "UPDATE tasks_tasks SET title = 'two' WHERE uid = 'x'");
@@ -1556,6 +1559,85 @@ describe('a rewind claims back the UNIQUE key it freed (T15148)', () => {
   });
 });
 
+describe('own echoes skipped on proof (T15958)', () => {
+  const title = (r: Replica, t: string, uid = 'x') =>
+    write(r, `UPDATE tasks_tasks SET title = '${t}' WHERE uid = '${uid}'`);
+
+  it('a backlog on one row is sequenced without a rewind, and receivers agree', async () => {
+    const [a, b, c] = await threeReplicas();
+    const ids = [title(a, 'one'), title(a, 'two'), title(a, 'three')];
+    publish(a, ...ids);
+    expect(sync(a)).toMatchObject({ applied: 3, proven: 3, rebased: 0, conflicts: 0 });
+    for (const id of ids) expect(outcome(a, id)).toBe('applied');
+    expect(row(a, 'x')).toMatchObject({ title: 'three' });
+    expect(n(a.db, 'SELECT count(*) AS n FROM _sync_undo'), 'their undo is gone').toBe(0);
+    expect(n(a.db, 'SELECT count(*) AS n FROM _sync_row_undo')).toBe(0);
+    sync(b);
+    sync(c);
+    converged([a, b, c]);
+  });
+
+  it('an echo with one op that differs takes the normal path', async () => {
+    const [a] = await threeReplicas();
+    publish(a, title(a, 'one'));
+    const last = published.pop() as (typeof published)[number];
+    published.push({
+      ...last,
+      txns: last.txns.map((t) => ({
+        ...t,
+        ops: t.ops.map((o) => ({ ...o, a: { ...o.a, title: 'changed on the way' } })),
+      })),
+    });
+    expect(sync(a)).toMatchObject({ applied: 1, proven: 0 });
+  });
+
+  it('a foreign write since the commit sends it through the normal path', async () => {
+    const [a, b, c] = await threeReplicas();
+    const la = title(a, 'one');
+    publish(b, title(b, 'from B', 'y'));
+    sync(a);
+    publish(a, la);
+    expect(sync(a)).toMatchObject({ applied: 1, proven: 0 });
+    sync(b);
+    sync(c);
+    converged([a, b, c]);
+  });
+
+  it('a foreign write earlier in the same pull stops the proof', async () => {
+    const [a, b, c] = await threeReplicas();
+    const la = title(a, 'one');
+    publish(b, title(b, 'from B'));
+    publish(a, la);
+    expect(sync(a)).toMatchObject({ applied: 2, proven: 0, rebased: 2 });
+    sync(b);
+    sync(c);
+    converged([a, b, c]);
+  });
+
+  it('an echo that is not the next own transaction takes the normal path', async () => {
+    const [a] = await threeReplicas();
+    title(a, 'one');
+    publish(a, title(a, 'two'));
+    expect(sync(a)).toMatchObject({ proven: 0 });
+  });
+
+  it('a write a merge rule drops on receivers is dropped on its origin too', async () => {
+    const [a, b, c] = await threeReplicas();
+    const done = write(
+      a,
+      "UPDATE tasks_tasks SET status = 'done', pipeline_stage = 'contribution' WHERE uid = 'x'",
+    );
+    // No op names a reopen, so every receiver refuses to leave the terminal status.
+    const reopened = write(a, "UPDATE tasks_tasks SET status = 'active' WHERE uid = 'x'");
+    publish(a, done, reopened);
+    expect(sync(a)).toMatchObject({ proven: 0 });
+    sync(b);
+    sync(c);
+    expect(row(b, 'x')).toMatchObject({ status: 'done' });
+    converged([a, b, c]);
+  });
+});
+
 describe('rows of one transaction trading a UNIQUE key (T15958)', () => {
   const crit = (i: number) =>
     `INSERT INTO tasks_task_acceptance_criteria (id, task_id, ordinal, text, uid) VALUES ('c${i}', 'X', ${i}, 'criterion ${i}', 'c${i}')`;
@@ -1726,14 +1808,15 @@ describe('rows of one transaction trading a UNIQUE key (T15958)', () => {
       ]);
       expect(conflicts(r), r.id).toBe(0);
     }
-    // The echo of `first` meets the later trade on the same rows, so both rewind.
+    // A foreign touch of the row sends the echo of `first` through a rebase, with the later trade.
     const first = write(a, `UPDATE ${table} SET ${key} = 'three' WHERE uid = '${one}'`);
     const back = write(
       a,
       `UPDATE ${table} SET ${key} = 'spare' WHERE uid = '${one}'; UPDATE ${table} SET ${key} = 'three' WHERE uid = '${two}'; UPDATE ${table} SET ${key} = 'one' WHERE uid = '${one}'`,
     );
+    recordForeignTouches(a.db, [{ table, uid: one }], capturePosition(a.db));
     publish(a, first);
-    expect(sync(a)).toMatchObject({ rebased: 1 });
+    expect(sync(a)).toMatchObject({ rebased: 1, proven: 0 });
     publish(a, back);
     for (const r of [a, b, c]) sync(r);
     for (const r of rs) {

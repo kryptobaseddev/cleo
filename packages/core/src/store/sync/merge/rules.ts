@@ -282,6 +282,26 @@ export const SYNC_MERGE_RULES: Readonly<Record<string, MergeRuleSet>> = {
   },
 };
 
+/**
+ * Whether a receiver's merge may decide `op` differently from the store that
+ * wrote it, without any concurrent write: a delete or re-key, a change to an
+ * immutable row, a write to a column with a typed rule, or an insert whose
+ * status imposes another column. The origin must then decide its own echo as
+ * every receiver does, never by comparison alone (T15958).
+ *
+ * @param op - A sealed op.
+ * @returns True when the merge has a say in it.
+ */
+export function mergeMayRefuse(op: LedgerOp): boolean {
+  if (op.o === 'D' || op.o === 'K') return true;
+  const set = SYNC_MERGE_RULES[op.t];
+  if (!set) return false;
+  const after = op.a ?? {};
+  if ((set.coupled ?? []).some((c) => String(after[c.status]) in c.map)) return true;
+  if (op.o === 'I') return false;
+  return set.immutable !== undefined || Object.keys(set.rules ?? {}).some((c) => c in after);
+}
+
 /** The rule ids this registry implements, for the write-invariant gate. */
 export function implementedMergeRuleIds(): string[] {
   const ids: string[] = [];

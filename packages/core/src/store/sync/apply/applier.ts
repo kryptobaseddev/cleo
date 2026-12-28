@@ -101,7 +101,7 @@ import {
 } from '../inbox.js';
 import { inheritRetiredTxns } from '../inherit.js';
 import { applyOp, checkSchemaVersion } from '../merge/engine.js';
-import { mergeGroupsOf, mergeSpecFor } from '../merge/rules.js';
+import { mergeGroupsOf, mergeMayRefuse, mergeSpecFor } from '../merge/rules.js';
 import {
   type FieldState,
   type MergeConflict,
@@ -117,8 +117,11 @@ import { hasTable } from '../schema.js';
 import { canonicalJson } from '../sealer-values.js';
 import {
   capturePosition,
+  echoUnchanged,
   isJournalVia,
+  markAllSequenced,
   markSequenced,
+  nextUnsequenced,
   ownEchoFastPath,
   readRowUndo,
   recordForeignTouches,
@@ -248,6 +251,8 @@ export interface ApplyReport {
   readonly passes: number;
   /** Transactions applied inside a scoped rebase frame (§3.5 Rule 2). */
   readonly rebased: number;
+  /** Own echoes sequenced on proof that the store already holds them, without applying (T15958). */
+  readonly proven: number;
   /** Local transactions this call left held: a replay the stream refused (§3.5 Rule 5). */
   readonly held: readonly string[];
   /** Undo against its budget; `exceeded` is the persistent warning every pull carries (D5). */
@@ -1967,6 +1972,55 @@ function takePage(
   return out;
 }
 
+/**
+ * Sequence the own echoes at the head of `staged` that provably change nothing
+ * (T15958), without rewinding or applying them. Each must be the next own
+ * transaction in commit order, equal the sealed one op for op, meet no foreign
+ * write since, carry no hold or conflict, and write nothing the merge or a
+ * post-apply check could decide otherwise on a receiver. The first that fails
+ * one of these ends the run and takes the normal path.
+ *
+ * @param after - The last own transaction (`local_seq`) already proven.
+ * @returns The transactions sequenced, and the last one's `local_seq`.
+ */
+function sequenceProven(
+  db: DatabaseSync,
+  staged: Iterable<StagedTxn>,
+  opts: ApplyStagedOptions,
+  at: { readonly frame: string | null; readonly after: number; readonly now: () => number },
+): { readonly done: readonly StagedTxn[]; readonly after: number } {
+  const start = at.now();
+  const nowIso = new Date(start).toISOString();
+  const conflicted = db.prepare(
+    'SELECT 1 FROM _sync_conflict WHERE stream = ? AND seq = ? AND txn_idx = ? LIMIT 1',
+  );
+  const done: StagedTxn[] = [];
+  const marks: Parameters<typeof markAllSequenced>[1][number][] = [];
+  let after = at.after;
+  for (const st of staged) {
+    if (done.length > 0 && at.now() - start > (opts.pageMs ?? REBASE_PAGE_MS)) break;
+    if (st.replicaId !== opts.replica || isJournalVia(st.txn.via)) break;
+    if (st.txn.ops.some(mergeMayRefuse)) break;
+    if (checkSchemaVersion(st.schemaVersion, st.txn.v)) break;
+    if (!isWithinSkew(parseHlc(st.txn.hlc), start)) break;
+    const next = nextUnsequenced(db, after);
+    if (next?.txn !== st.txn.txn || txnHasHold(db, next.txn)) break;
+    if (conflicted.get(st.key.stream, st.key.seq, st.key.txnIdx) !== undefined) break;
+    if (!echoUnchanged(db, next, st.txn.ops)) break;
+    if (checkTaskTreeShape(db, treeShapePage(st.txn.ops)).length > 0) break;
+    after = next.localSeq;
+    marks.push({ local: next, at: { stream: st.key.stream, seq: st.key.seq, nowIso } });
+    done.push(st);
+  }
+  if (done.length > 0) {
+    markAllSequenced(db, marks);
+    for (const st of done) {
+      markTxns(db, st.parts, 'applied', { frame: at.frame, reason: null, nowIso });
+    }
+  }
+  return { done, after };
+}
+
 /** What {@link applyInPage} needs from its page. */
 interface PageContext {
   readonly db: DatabaseSync;
@@ -2238,6 +2292,7 @@ export function applyStagedTxns(db: DatabaseSync, opts: ApplyStagedOptions): App
       conflicts: 0,
       passes: 0,
       rebased: 0,
+      proven: 0,
       held: [],
       undoBudget: null,
       blocked,
@@ -2258,6 +2313,8 @@ export function applyStagedTxns(db: DatabaseSync, opts: ApplyStagedOptions): App
   let conflicts = 0;
   let passes = 0;
   let rebased = 0;
+  let proven = 0;
+  let provenUpTo = 0;
   const heldTxns = new Set<string>();
   const deadline = opts.budgetMs === undefined ? Number.POSITIVE_INFINITY : now() + opts.budgetMs;
   let deferred = 0;
@@ -2301,6 +2358,20 @@ export function applyStagedTxns(db: DatabaseSync, opts: ApplyStagedOptions): App
         const pageStart = now();
         const done = withApplyFrame(db, opts.scope, page[0]?.actor ?? null, (api, selectActor) => {
           const pageIso = new Date(pageStart).toISOString();
+          if (sequencingOn && held.size === 0 && heldReplicas.size === 0) {
+            const run = sequenceProven(db, staged.slice(at), opts, {
+              frame: api.frame,
+              after: provenUpTo,
+              now,
+            });
+            if (run.done.length > 0) {
+              provenUpTo = run.after;
+              proven += run.done.length;
+              for (const st of run.done) last.set(keyText(st.key), 'applied');
+              progress = true;
+              return run.done.length;
+            }
+          }
           for (const p of page) adoptNaturalRows(db, api, defs, p.st.txn.ops);
           const planned = sequencingOn
             ? planPageRebase(
@@ -2426,6 +2497,7 @@ export function applyStagedTxns(db: DatabaseSync, opts: ApplyStagedOptions): App
     conflicts,
     passes,
     rebased,
+    proven,
     // Still held when the call ends (a later page of it may have applied one).
     held: [...heldTxns].filter((t) => txnHasHold(db, t)),
     undoBudget: sequencingOn
