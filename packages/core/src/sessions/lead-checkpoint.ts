@@ -1128,12 +1128,15 @@ async function classifyUnproven(
   if (refusal?.reason !== 'seat-held') {
     const { observeLeadSeat } = await import('./resume-lead.js');
     const projectId = readDeclaredProjectIdentity(projectRoot)?.projectId ?? null;
-    const { incumbent, missing } =
-      refusal?.observed ?? (await observeLeadSeat(projectRoot, projectId));
+    const observed = refusal?.observed ?? (await observeLeadSeat(projectRoot, projectId));
+    const { incumbent } = observed;
     if (incumbent.state === 'live') return 'beside';
     // A stored checkpoint proves that this project once had a verified lead.
     if (!stored && !isHelper(session))
-      if (missing || (incumbent.state === 'unknown' && incumbent.reason === 'no-local-record'))
+      if (
+        ('missing' in observed && observed.missing) ||
+        (incumbent.state === 'unknown' && incumbent.reason === 'no-local-record')
+      )
         return 'none';
   }
   const holder = stored && stored.phase !== 'ended' ? stored.sessionId : null;
