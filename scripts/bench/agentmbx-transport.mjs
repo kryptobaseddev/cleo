@@ -818,6 +818,7 @@ async function startMcpIdentity(home, bin, name, providerHome = join(home, '..',
   const env = isolatedEnv(providerHome, home, {
     MBX_AGENT: name,
     MBX_CLI: 'claude',
+    MBX_RPC_STAGES: '1',
   });
   const child = spawn(process.execPath, [bin, 'mcp'], {
     env,
@@ -967,6 +968,8 @@ async function providerFixture(home, bin, name) {
               ? ''
               : `${JSON.stringify(result)}; capabilities=${JSON.stringify(capabilities)}`,
             ms: performance.now() - started,
+            stages: result.stages,
+            mono: result.mono,
           });
         } catch (error) {
           emit({
@@ -1261,6 +1264,7 @@ async function runBaselineInSandbox(options, sandbox, rawArgv = []) {
       warmupSamplesMs: warmupSamples.map(ROUND),
       counters: values.counters ?? {},
       resources: values.resources ?? {},
+      stageSamples: values.stageSamples ?? [],
     };
   };
   const deliveryRows = async (id, recipient) => {
@@ -1324,7 +1328,7 @@ async function runBaselineInSandbox(options, sandbox, rawArgv = []) {
           sessionOf('sender'),
           '--json',
         ]);
-    return { ...parseSend(result), ms: result.ms };
+    return { ...parseSend(result), ms: result.ms, stages: result.stages, mono: result.mono };
   };
   try {
     const prefix = `baseline-${randomUUID()}:`;
@@ -1384,12 +1388,14 @@ async function runBaselineInSandbox(options, sandbox, rawArgv = []) {
       }
       const cpu = process.cpuUsage();
       const samples = [];
+      const stageSamples = [];
       const notifySamples = [];
       let notifyUnavailable = 0;
       let delivered = 0;
       for (let i = 0; i < options.runs; i += 1) {
         const sent = await send(to, `${name}:${randomUUID()}`, payload);
         samples.push(sent.ms);
+        stageSamples.push({ stages: sent.stages ?? null, mono: sent.mono ?? null });
         if (name === 'local-direct-cli') expectDirect(sent.id, payload);
         if (name === 'local-direct-cli') {
           const notified = await promptNotification(directProvider, directSession);
@@ -1421,6 +1427,7 @@ async function runBaselineInSandbox(options, sandbox, rawArgv = []) {
         transport: useRpc ? options.transport : 'cli',
         samples,
         warmupSamples,
+        stageSamples,
         counters: {
           expectedDeliveries: options.runs * recipients.length,
           delivered,

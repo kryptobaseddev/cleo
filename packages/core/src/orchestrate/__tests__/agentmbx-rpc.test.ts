@@ -161,6 +161,10 @@ describe('AgentMBX MBXRPC1 client', () => {
         request['verb'] === 'version'
           ? { agentmbx: '0.5.93', rpc: [1], verbs: ['version', 'inbox', 'future.verb'] }
           : [{ id: 'm1', subject: 'hello' }],
+      ...(request['verb'] === 'inbox' && {
+        stages: { 'send: insert message': 0.38225 },
+        mono: { in: 100.5, out: 101.5 },
+      }),
     }));
     try {
       expect(await server.client.capabilities()).toMatchObject({
@@ -174,7 +178,12 @@ describe('AgentMBX MBXRPC1 client', () => {
           verb: 'inbox',
           args: { as: 'worker', all: true, limit: 50 },
         }),
-      ).toEqual({ ok: true, data: [{ id: 'm1', subject: 'hello' }] });
+      ).toEqual({
+        ok: true,
+        data: [{ id: 'm1', subject: 'hello' }],
+        stages: { 'send: insert message': 0.38225 },
+        mono: { in: 100.5, out: 101.5 },
+      });
       expect(server.connections()).toBe(2);
       expect(server.requests).toHaveLength(2);
       expect(server.requests[1]).toMatchObject({
@@ -184,6 +193,23 @@ describe('AgentMBX MBXRPC1 client', () => {
         deadline_ms: 100,
       });
       expect(typeof server.requests[1]?.['id']).toBe('string');
+    } finally {
+      await server.close();
+    }
+  });
+
+  it('rejects malformed stage metadata', async () => {
+    const server = await fixture((request) => ({
+      v: 1,
+      id: request['id'],
+      ok: true,
+      data: [],
+      stages: { 'send: insert message': 'not-a-number' },
+    }));
+    try {
+      await expect(server.client.call({ verb: 'inbox', args: {} })).rejects.toThrow(
+        'AgentMBX RPC returned malformed stage metadata',
+      );
     } finally {
       await server.close();
     }
