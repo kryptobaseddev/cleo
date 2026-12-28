@@ -806,9 +806,16 @@ const jobRemoveCommand = defineCommand({
   },
   async run({ args }) {
     const { getProjectRoot } = await import('@cleocode/core');
-    const { removeBackgroundJob } = await import('@cleocode/core/sessions/background-jobs.js');
+    const { inspectBackgroundJob, probeBackgroundJob, removeBackgroundJob } = await import(
+      '@cleocode/core/sessions/background-jobs.js'
+    );
     const job = await removeBackgroundJob(await getProjectRoot(), String(args.id));
-    cliOutput({ removed: job }, { command: 'session job remove', operation: 'session.job.remove' });
+    // Removing a held job does not lift its hold, and leaves nothing to release (T16039).
+    const removed =
+      job.restartHold === undefined
+        ? job
+        : { ...inspectBackgroundJob(probeBackgroundJob(job)), releaseCommand: undefined };
+    cliOutput({ removed }, { command: 'session job remove', operation: 'session.job.remove' });
   },
 });
 

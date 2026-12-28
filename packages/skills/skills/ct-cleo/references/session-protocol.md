@@ -56,7 +56,8 @@ jobs with their owner. Resume never executes the command. It withholds
 commands for held jobs. The typed handoff view lists gone, unknown,
 then live jobs in the room its notes and tasks leave. `rearmBytes` marks a cut
 command. For it, or for omitted jobs, run `cleo session job list`. A held
-job there shows its hold and `releaseCommand` instead of its command.
+job there shows its hold and `releaseCommand` instead of its command, and
+`cleo session job remove` leaves the command out too.
 
 ### Standing directives
 

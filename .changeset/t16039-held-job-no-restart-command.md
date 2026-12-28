@@ -8,4 +8,5 @@ summary: "cleo session job list no longer shows the command or restart hint of a
 A job with a restart hold still printed `command` and `restartHint` beside the
 hold, so an agent could restart what was deliberately stopped. Every CLI and MCP
 job read now leaves both out for a held job and adds `releaseCommand`. Jobs
-without a hold are shown as before, and the registry keeps the stored values.
+without a hold are shown as before, `cleo session job remove` prints a held job
+the same way (without `releaseCommand`), and the registry keeps the stored values.

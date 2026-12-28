@@ -1,5 +1,5 @@
 /**
- * T16039: every read of a job on hold leaves out the command and restart hint and
+ * T16039: every read of a job on hold leaves out the command, restart hint and server argv and
  * shows the hold with its reason and how to lift it. A job without a hold keeps both.
  *
  * @task T16039
@@ -9,7 +9,7 @@ import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'nod
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { runCommand } from 'citty';
-import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from 'vitest';
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 
 const root = mkdtempSync(join(tmpdir(), 'cleo-job-hold-'));
 
@@ -46,10 +46,14 @@ const job = (id: string, label: string) => ({
   sessionId: 'ses_x',
   registeredAt: '2000-01-01T00:00:00.000Z',
   bootAt: '2000-01-01T00:00:00.000Z',
+  server: { argv: [`./${label}-server`], logPath: 'server.log', stoppedAt: null },
 });
+const HELD_COMMAND = /held-(?:command|restart|server)/;
 
-/** Run `cleo session job list` and return its stdout. */
-async function list(...rawArgs: string[]): Promise<string> {
+const list = (...rawArgs: string[]): Promise<string> => run('list', ...rawArgs);
+
+/** Run `cleo session job <verb>` and return its stdout. */
+async function run(...rawArgs: string[]): Promise<string> {
   const chunks: string[] = [];
   const write = vi.spyOn(process.stdout, 'write').mockImplementation((chunk) => {
     chunks.push(String(chunk));
@@ -59,7 +63,7 @@ async function list(...rawArgs: string[]): Promise<string> {
     chunks.push(args.join(' '));
   });
   try {
-    await runCommand(sessionCommand, { rawArgs: ['job', 'list', ...rawArgs] });
+    await runCommand(sessionCommand, { rawArgs: ['job', ...rawArgs] });
   } finally {
     write.mockRestore();
     print.mockRestore();
@@ -68,8 +72,9 @@ async function list(...rawArgs: string[]): Promise<string> {
 }
 
 describe('cleo session job list and a restart hold (T16039)', () => {
-  beforeAll(() => {
-    mkdirSync(join(root, '.cleo'));
+  beforeAll(() => mkdirSync(join(root, '.cleo')));
+
+  beforeEach(() => {
     writeFileSync(
       registry,
       JSON.stringify({
@@ -90,17 +95,18 @@ describe('cleo session job list and a restart hold (T16039)', () => {
     { read: '--gone', args: ['--gone'] },
   ])('$read hides the held job command and keeps the other', async ({ args }) => {
     const out = await list(...args);
-    expect(out).not.toMatch(/held-(?:command|restart)/);
+    expect(out).not.toMatch(HELD_COMMAND);
     expect(out).toContain(HOLD.reason);
     expect(out).toContain(RELEASE);
     expect(out).toContain('./free-command');
     expect(out).toContain('./free-restart');
+    expect(out).toContain('./free-server');
   });
 
   it('--human shows the hold and how to lift it, for the held job only', async () => {
     setFormatContext({ format: 'human', source: 'flag', quiet: false });
     const out = await list();
-    expect(out).not.toMatch(/held-(?:command|restart)/);
+    expect(out).not.toMatch(HELD_COMMAND);
     expect(out).toContain('job_0000free');
     expect(out).toContain(HOLD.reason);
     expect(out).toContain(RELEASE);
@@ -133,7 +139,7 @@ describe('cleo session job list and a restart hold (T16039)', () => {
       return (await list('--id', id)).trim();
     };
     expect(await field('job_0000held', '/data/jobs/0/releaseCommand')).toBe(RELEASE);
-    expect(await field('job_0000held', '/data/jobs')).not.toMatch(/held-(?:command|restart)/);
+    expect(await field('job_0000held', '/data/jobs')).not.toMatch(HELD_COMMAND);
     expect(await field('job_0000free', '/data/jobs/0/restartHint')).toBe('./free-restart');
   });
 
@@ -145,10 +151,37 @@ describe('cleo session job list and a restart hold (T16039)', () => {
           expect.objectContaining({ restartHold: HOLD, releaseCommand: RELEASE }),
         ]),
       });
-      expect(JSON.stringify(data)).not.toMatch(/-(?:command|restart)"/);
+      expect(JSON.stringify(data)).not.toMatch(/-(?:command|restart|server)"/);
     }
     const { data } = await new SessionHandler().query('job.list', { id: 'job_0000free' });
     expect(JSON.stringify(data)).not.toContain('releaseCommand');
+  });
+
+  it('lifting exactly that hold brings the command, restart hint and server argv back', async () => {
+    const release = (holdId: string) =>
+      new SessionHandler().mutate('job.release', { id: 'job_0000held', holdId });
+    expect((await release('other-hold')).success).toBe(false);
+    expect(await list('--id', 'job_0000held')).not.toMatch(HELD_COMMAND);
+    expect((await release(HOLD.id)).success).toBe(true);
+    const [lifted] = JSON.parse(await list('--id', 'job_0000held')).data.jobs;
+    expect(lifted).toMatchObject(job('job_0000held', 'held'));
+    expect(lifted).not.toHaveProperty('restartHold');
+  });
+
+  it('remove shows no command for a held job and the whole job without a hold', async () => {
+    const out = await run('remove', 'job_0000held');
+    expect(out).not.toMatch(HELD_COMMAND);
+    const { removed } = JSON.parse(out).data;
+    expect(removed).toMatchObject({ id: 'job_0000held', restartHold: HOLD });
+    expect(removed).not.toHaveProperty('releaseCommand');
+    expect(JSON.parse(await run('remove', 'job_0000free')).data.removed).toEqual(
+      job('job_0000free', 'free'),
+    );
+  });
+
+  it('remove --human shows no command for a held job', async () => {
+    setFormatContext({ format: 'human', source: 'flag', quiet: false });
+    expect(await run('remove', 'job_0000held')).not.toMatch(HELD_COMMAND);
   });
 
   it('the registry read keeps the stored values', async () => {
