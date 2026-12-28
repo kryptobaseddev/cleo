@@ -28,15 +28,15 @@ async function makeStore(path, count) {
   (await openDualScopeDbAtPath('global', path)).close();
   const db = new DatabaseSync(path);
   const memory = db.prepare(
-    `INSERT INTO brain_observations (id, type, title, narrative, created_at, superseded_by)
+    `INSERT INTO main.brain_observations (id, type, title, narrative, created_at, superseded_by)
      VALUES (?, 'discovery', ?, ?, ?, ?)`,
   );
   const node = db.prepare(
-    `INSERT INTO brain_page_nodes (id, node_type, label, created_at, last_activity_at)
+    `INSERT INTO main.brain_page_nodes (id, node_type, label, created_at, last_activity_at)
      VALUES (?, 'observation', ?, ?, ?)`,
   );
   const edge = db.prepare(
-    `INSERT INTO brain_page_edges (from_id, to_id, edge_type, created_at)
+    `INSERT INTO main.brain_page_edges (from_id, to_id, edge_type, created_at)
      VALUES (?, ?, 'supports', ?)`,
   );
   db.exec('BEGIN; PRAGMA defer_foreign_keys = ON');
