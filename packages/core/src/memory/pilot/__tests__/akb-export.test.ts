@@ -7,6 +7,7 @@
  */
 
 import { spawnSync } from 'node:child_process';
+import { hash } from 'node:crypto';
 import {
   chmodSync,
   copyFileSync,
@@ -469,7 +470,8 @@ describe('the proof', () => {
 
   it('names an older revision with another text, and a period that was taken back', async () => {
     const source = sourceOf(copyOf('project'));
-    const [older, moved] = source.plan.entries.filter(({ successor }) => successor === undefined);
+    const older = source.plan.entries.find(({ successor }) => successor === undefined);
+    const moved = source.plan.entries.find(({ successor }) => successor !== undefined);
     if (!older || !moved) throw new Error('the synthetic store has no two such rows');
     const proof = await proveAltered(source, (tables) => {
       const idFor = ({ key }: MemoryAkbEntry) =>
@@ -481,10 +483,13 @@ describe('the proof', () => {
       tables['akb_publication']?.push({ ...of('akb_publication', moved), id: 'x', retired_seq: 9 });
     });
     expect(proof).toMatchObject({ ok: false, missing: [], extra: [] });
-    expect(proof.changed).toEqual([
-      { table: older.row.table, key: older.id, reason: 'has 2 revisions, not one' },
-      { table: moved.row.table, key: moved.id, reason: 'applied at another time before' },
-    ]);
+    expect(proof.changed).toHaveLength(2);
+    expect(proof.changed).toEqual(
+      expect.arrayContaining([
+        { table: older.row.table, key: older.id, reason: 'has 2 revisions, not one' },
+        { table: moved.row.table, key: moved.id, reason: 'applied at another time before' },
+      ]),
+    );
   }, 120_000);
 });
 
@@ -551,7 +556,10 @@ describe('the earlier file', () => {
       if (earlier === 'stays') await exportTo(file, 'project', store);
       const state = () => {
         const names = existsSync(pilot) ? readdirSync(pilot).sort() : [];
-        return names.map((name) => ({ name, bytes: readFileSync(join(pilot, name)) }));
+        return names.map((name) => ({
+          name,
+          digest: hash('sha256', readFileSync(join(pilot, name))),
+        }));
       };
       const before = state();
       expect(before.map(({ name }) => name)).toEqual(earlier === 'stays' ? DONE : []);

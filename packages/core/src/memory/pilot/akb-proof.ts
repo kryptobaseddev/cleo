@@ -9,6 +9,11 @@
  * where the file departs from the plan, not where the plan is wrong. For that,
  * `__tests__/akb-plan.test.ts` states them by hand.
  *
+ * Not compared: the reason, evidence, run and options of a change, fields of its
+ * operation beside space, key, title, audience and data, the details of events,
+ * the topic and `managed_by` of an entry, successors that were taken back, more
+ * than one schema row, and `akb_meta` and `akb_identity`, which AKB's dump leaves out.
+ *
  * @task T16181
  * @epic T14723
  * @see docs store `akb-memory-pilot-design`
@@ -37,7 +42,7 @@ import { cellsDigest, readRowLine, rowLine } from './export.js';
 /** The last moment AKB knows: an entry that ends then has no end. */
 const NO_END = '9999-12-31T23:59:59.999Z';
 
-/** The tables an export fills. AKB's own hashes cover the log, the references and the schema. */
+/** The tables an export fills. A row in any other is extra. */
 const FILLED = new Set([
   'akb_schema',
   'akb_entry',
@@ -61,7 +66,10 @@ interface StoredEntry {
   readonly successor?: string;
   /** Every revision, the older ones included. */
   readonly revisions: number;
-  /** Periods that were taken back. Being replaced takes back one. */
+  /**
+   * Periods that were taken back. An export takes back none: the plan ends what was
+   * replaced no later than its successor begins, so AKB has nothing to cut.
+   */
   readonly retired: number;
 }
 
@@ -227,7 +235,7 @@ function differences(entry: MemoryAkbEntry, stored: StoredEntry, space: string):
       : ['applies at another time']),
     ...(stored.successor === heir ? [] : ['leads to another successor']),
     ...(stored.revisions === 1 ? [] : [`has ${stored.revisions} revisions, not one`]),
-    ...(stored.retired <= (heir ? 1 : 0) ? [] : ['applied at another time before']),
+    ...(stored.retired === 0 ? [] : ['applied at another time before']),
     ...(stored.audience === entry.audience
       ? []
       : [`is for ${stored.audience} readers, not ${entry.audience} ones`]),
