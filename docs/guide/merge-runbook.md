@@ -372,6 +372,8 @@ installed CLIs show the stronger HOTFIX notice once it is `latest` (see
 - **Pace.** At most one an hour, and none while another `release.yml` run is active. A running
   canary does not block a stable cut: the tag is pushed at once, and its run waits for the canary's.
   Releases run one at a time, and a waiting run is never dropped (`queue: max` in `release.yml`).
+  When a stable release has waited more than 30 minutes for a canary, cancel the canary run
+  (`gh run cancel <id>`), never the release.
   Stable notes start from the last stable tag.
 - **Failed start.** A canary that was tagged but has no `release.yml` run is started again by the
   next look, with the same tag.
