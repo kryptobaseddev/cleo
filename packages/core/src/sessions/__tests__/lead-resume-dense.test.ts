@@ -185,6 +185,60 @@ describe('long notes (T15916)', () => {
     expect(shortened).toBeGreaterThan(0);
   });
 
+  it.each([
+    'x',
+    'Δ',
+    '🐾',
+  ])('T16207: decisions give way before anything else (%s)', async (char) => {
+    const { storeDecision } = await import('../../memory/decisions.js');
+    for (let i = 0; i < 24; i++)
+      await storeDecision(root, {
+        type: 'technical',
+        decision: `Decision ${i} ${char.repeat(1500)}`,
+        rationale: 'Fixture',
+        confidence: 'high',
+        contextTaskId: ROOTS[i % 8],
+        confirmationState: 'accepted',
+        _skipGate: true,
+      });
+    const inForce = (yes: boolean) =>
+      getNativeTasksDb(root)!
+        .prepare('UPDATE brain_decisions SET invalid_at = ?')
+        .run(yes ? null : AT);
+    const shown = new Set<number | undefined>();
+    for (const size of [40, 200, 300, 380, 420, 500, 800, 2000, 12_000]) {
+      fill(size, char);
+      await save();
+      inForce(false);
+      const { status, savedNextAction, holds, blockers } = (await resume())!;
+      inForce(true);
+      const view = (await resume())!;
+      expect(view, String(size)).toMatchObject({ status, savedNextAction, holds, blockers });
+      expect(bytes(view)).toBeLessThanOrEqual(8192);
+      expect(JSON.stringify(view)).not.toMatch(/\\ud[89ab]/i);
+      expect(view.decisions).toMatchObject({
+        count: 24,
+        read: 'cleo memory decision-find --limit 24',
+      });
+      shown.add(view.decisions?.items.length);
+    }
+    expect(shown).toContain(3);
+    expect(shown).toContain(0);
+    // A STOP that needs the room keeps it, whatever happens to the count.
+    for (const length of [5000, 5400, 5600, 5800, 6000, 6200]) {
+      const stop = `STOP: ${'x'.repeat(length)}`;
+      note('T5', stop);
+      for (const id of ROOTS.slice(5)) note(id, 'Short');
+      await save();
+      inForce(false);
+      const { status, savedNextAction, holds, blockers } = (await resume())!;
+      inForce(true);
+      const view = (await resume())!;
+      expect(view, String(length)).toMatchObject({ status, savedNextAction, holds, blockers });
+      expect(bytes(view)).toBeLessThanOrEqual(8192);
+    }
+  });
+
   it('gives each of many long holds a line, and counts the cut ones with their read', async () => {
     const line = (i: number) => `HOLD ${i}: ` + '界'.repeat(500);
     note('T3', ...Array.from({ length: 20 }, (_, i) => line(i)));

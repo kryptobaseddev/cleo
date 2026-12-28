@@ -1212,7 +1212,8 @@ async function claimedTasks(projectRoot: string) {
  * adopted while the grace window runs, or with how to continue when the caller
  * itself resolves to one. Holders of unknown liveness are listed apart, with the
  * take-over the store allows once a lease lapsed. A live session is in neither
- * group. Read-only: nothing is closed, claimed or adopted.
+ * group, unless a lease of its lapsed: then that task is listed with a read, never a
+ * take-over (T16207). Read-only: nothing is closed, claimed or adopted.
  *
  * @param projectRoot - Project root.
  * @param probes - Clock and liveness probes (tests).
@@ -1271,18 +1272,31 @@ export async function readHeldWork(
     }
     const at = new Date(now).toISOString();
     const holders = [...byHolder]
-      .filter(([id, [row]]) => id !== own && (row?.status !== 'active' || unproven.has(id)))
-      .map(([sessionId, rows]) => {
+      .filter(([id]) => id !== own)
+      .flatMap(([sessionId, rows]): ResumeUnknownHolders['holders'] => {
         const seen = rows[0]?.status ? sessionLastSeenMs(rows[0]) : 0;
-        return {
-          sessionId,
-          lastActivity: seen ? new Date(seen).toISOString() : null,
-          tasks: rows.map(({ id, lease, status }) =>
-            !lease || lease <= at || isClosedClaimHolder(status ?? undefined)
-              ? { id, takeOver: `cleo claim ${id} --take-over` }
-              : { id, leaseUntil: lease },
-          ),
-        };
+        if (rows[0]?.status === 'active' && !unproven.has(sessionId)) {
+          const lapsed = rows.flatMap(({ id, lease }) =>
+            lease && lease <= at
+              ? [{ id, leaseExpired: lease, check: `cleo claim show ${id}` }]
+              : [],
+          );
+          const lastActivity = new Date(seen).toISOString();
+          return lapsed.length
+            ? [{ sessionId, lastActivity, running: true as const, tasks: lapsed }]
+            : [];
+        }
+        return [
+          {
+            sessionId,
+            lastActivity: seen ? new Date(seen).toISOString() : null,
+            tasks: rows.map(({ id, lease, status }) =>
+              !lease || lease <= at || isClosedClaimHolder(status ?? undefined)
+                ? { id, takeOver: `cleo claim ${id} --take-over` }
+                : { id, leaseUntil: lease },
+            ),
+          },
+        ];
       })
       .sort(
         (a, b) =>

@@ -92,6 +92,7 @@ import type { TrainPr } from '../tasks/merge-train.js';
 import {
   cutChanges,
   decisionsChangedSince,
+  decisionsInForce,
   OWNER_DECISION_LABEL,
   openOwnerQuestionIds,
 } from '../tasks/owner-ask.js';
@@ -1503,16 +1504,17 @@ async function readLeadBoard(
     import('./resume-governed.js'),
   ]);
   const registry = listBackgroundJobs(projectRoot);
-  const [input, all, lead, holds, { harnessJobs: jobs }, governed] = await Promise.all([
-    leadInputs(projectRoot, mbx, prs, previousObservation),
-    listLeadDirectives(projectRoot),
-    readLeadAgent(projectRoot),
-    readRecordedHolds(projectRoot)
-      .then((recorded) => readSessionHoldPage(projectRoot, undefined, recorded))
-      .catch(() => null),
-    registeredJobRecovery(projectRoot, [], Number.MAX_SAFE_INTEGER, registry),
-    readGovernedRuns(projectRoot, registry),
-  ]);
+  const [input, all, lead, holds, { harnessJobs: jobs, registeredJobs }, governed] =
+    await Promise.all([
+      leadInputs(projectRoot, mbx, prs, previousObservation),
+      listLeadDirectives(projectRoot),
+      readLeadAgent(projectRoot),
+      readRecordedHolds(projectRoot)
+        .then((recorded) => readSessionHoldPage(projectRoot, undefined, recorded))
+        .catch(() => null),
+      registeredJobRecovery(projectRoot, [], Number.MAX_SAFE_INTEGER, registry),
+      readGovernedRuns(projectRoot, registry),
+    ]);
   const attachHolds = (source: LeadSnapshot): ResumeLeadBoard => {
     const board = withSessionHolds(source, holds);
     if (!input.live || board.prCheck.state !== 'live' || !board.prCheck.headsOmitted) return board;
@@ -1807,6 +1809,9 @@ async function readLeadBoard(
     board: withChildReports(),
     reviewChildTasks: reports?.reviewChildTasks,
     changes: input.changes,
+    decisions: input.decisions,
+    unmet: input.unmet,
+    moved: input.moved,
     anchors: input.a,
     cloud: input.cloud,
     governed: governed?.summary,
@@ -1821,6 +1826,7 @@ async function readLeadBoard(
     check: input.check,
     holds,
     jobs,
+    registeredJobs,
     waitSeat: input.waitSeat,
   };
 }
@@ -2449,6 +2455,11 @@ async function leadInputs(
       .then(({ projectSyncHint }) => projectSyncHint(projectRoot, db))
       .catch((): ProjectSyncHint => ({ text: 'Project sync unknown. Check cleo cloud status.' })),
   ]);
+  const unmet = live?.nodes.length
+    ? await import('../tasks/review-verdict.js')
+        .then(({ unmetVerdictsOn }) => unmetVerdictsOn(projectRoot, db, live.nodes))
+        .catch(() => null)
+    : [];
   const notice = unboundLeadNotice(seat.incumbent);
   const rootIds = [a.source, ...a.roots].flatMap((r) => (r?.task ? [r.task.id] : []));
   const ambiguous =
@@ -2471,6 +2482,11 @@ async function leadInputs(
       newCheckpoint(projectRoot, saved || undefined, rootIds, live ?? undefined, true),
     pages,
     questions,
+    unmet,
+    decisions: decisionsInForce(
+      db,
+      a.roots.flatMap(({ task }) => (task ? [task.id] : [])),
+    ),
     changes:
       found.handoff &&
       decisionsChangedSince(
@@ -3008,6 +3024,8 @@ async function projectLeadSnapshot(
     const snapshot = JSON.stringify([
       a.sha256,
       input.questions,
+      ...(input.decisions ? [input.decisions] : []),
+      ...(input.unmet?.length === 0 ? [] : [input.unmet]),
       live,
       visible.map((r) => r.task?.status),
       ...(queueReference ? [notes.get(continuation)] : []),
@@ -4027,6 +4045,19 @@ async function leadResumeView(
     ...read.labels,
     ...(board.newCheckpoint && { newCheckpoint: board.newCheckpoint }),
     ...(board.pendingQuestions && { pendingQuestions: board.pendingQuestions }),
+    ...(read.unmet?.length !== 0 && {
+      unmetVerdicts: {
+        count: read.unmet?.length ?? null,
+        items: [],
+        read: 'cleo review links',
+      },
+    }),
+    ...(read.moved.length && {
+      movedHeads: { count: read.moved.length, items: [], read: 'cleo review links' },
+    }),
+    ...(read.decisions && {
+      decisions: { count: read.decisions.count, items: [], read: read.decisions.read },
+    }),
     ...(read.changes && { changedSinceSave: read.changes.changed }),
     ...(context && !ambiguous?.read && { historicalContext: { text: context, read: handoffRead } }),
     ...('nextQueue' in saved && { nextQueue: saved.nextQueue }),
@@ -4345,10 +4376,18 @@ function withRetiredHolds(view: ResumeLeadView, since?: ResumeRetiredHolds): Res
   return { ...fitted, budget: { bytes, limitBytes } };
 }
 
-function finishLeadView(
+async function finishLeadView(
   view: ResumeLeadView,
-  { cloud, pages }: Awaited<ReturnType<typeof readLeadWithWait>>,
-): ResumeLeadView {
+  {
+    cloud,
+    pages,
+    unmet,
+    moved,
+    decisions,
+    jobs,
+    registeredJobs,
+  }: Awaited<ReturnType<typeof readLeadWithWait>>,
+): Promise<ResumeLeadView> {
   const { budget, ...body } = view;
   const limit = budget.limitBytes - 48 - (cloud.ageReserve ?? 0);
   let fitted = fitLeadAddition(body, limit, { ...body, cloud: cloud.text });
@@ -4373,8 +4412,60 @@ function finishLeadView(
       break;
     }
   }
+  // Verdicts, heads and decisions each have their count. Their rows take spare bytes in this
+  // order, so decisions are the first to give way (T16207).
+  const spare = 8192 - 48 - (cloud.ageReserve ?? 0);
+  const { unmetVerdicts, movedHeads } = fitted;
+  if (unmetVerdicts && unmet) {
+    const items = unmet.map((row) => ({
+      ...row,
+      read: `cleo review check ${row.pr} --task ${row.task}`,
+    }));
+    fitted = fitLeadAddition(
+      fitted,
+      spare,
+      { ...fitted, unmetVerdicts: { count: items.length, items } },
+      ...items.slice(1).map((_, i) => ({
+        ...fitted,
+        unmetVerdicts: { ...unmetVerdicts, items: items.slice(0, -1 - i) },
+      })),
+    );
+  }
+  if (movedHeads)
+    fitted = fitLeadAddition(
+      fitted,
+      spare,
+      { ...fitted, movedHeads: { count: moved.length, items: moved } },
+      ...moved.slice(1).map((_, i) => ({
+        ...fitted,
+        movedHeads: { ...movedHeads, items: moved.slice(0, -1 - i) },
+      })),
+    );
+  const { counts, cli } = registeredJobs ?? {};
+  // Jobs without a target have no row, so their states are at least counted (T16207).
+  if (counts && cli && Object.values(counts).reduce((a, b) => a + b) > (jobs?.items.length ?? 0))
+    fitted = fitLeadAddition(fitted, spare, { ...fitted, registeredJobs: { counts, cli } });
+  if (decisions?.newest.length) {
+    const { firstLine } = await import('./resume-lead-view.js');
+    const items = decisions.newest.map(({ id, text }) => {
+      const kept = firstLine(text, 240);
+      return { id, text: kept, ...(kept !== text && { read: `cleo memory decision-get ${id}` }) };
+    });
+    const { count, read } = decisions;
+    fitted = fitLeadAddition(
+      fitted,
+      spare,
+      ...items.map((_, i) => {
+        const shown = items.slice(0, items.length - i);
+        const rest = shown.length !== count;
+        return { ...fitted, decisions: { count, items: shown, ...(rest && { read }) } };
+      }),
+      { ...fitted, decisions: { count, items: [], read } },
+    );
+  }
   const bytes = Buffer.byteLength(JSON.stringify(fitted));
-  return { ...fitted, budget: { ...budget, bytes } };
+  const limitBytes = bytes + 48 > budget.limitBytes ? 8192 : budget.limitBytes;
+  return { ...fitted, budget: { bytes, limitBytes } };
 }
 
 /**
@@ -4695,6 +4786,19 @@ async function readCheckpointBindings(
       }
     }
   }
+  // A PR that only a blocker names has no saved head. Its last receipt before the save has one.
+  const unsaved = [...heads].flatMap(([number, head]) => (head ? [] : [number]));
+  const until = Date.parse(found.savedAt ?? checkpoint?.at ?? '');
+  if (unsaved.length && Number.isFinite(until)) {
+    const { prLinkHistory, tasksLinkedToPrs } = await import('../tasks/pr-link.js');
+    const tasks = tasksLinkedToPrs(nativeDb(projectRoot), unsaved);
+    const receipts = tasks.length ? [...(await prLinkHistory(projectRoot, tasks))] : [];
+    receipts.sort((x, y) => x.recordedAt.localeCompare(y.recordedAt));
+    // The save has whole seconds.
+    for (const { prNumber, headSha, recordedAt } of receipts)
+      if (headSha && unsaved.includes(prNumber) && Date.parse(recordedAt) < until + 1000)
+        heads.set(prNumber, headSha);
+  }
   // A derived age still has to carry an outstanding owner question on the lead board.
   const ownerWait =
     !checkpoint && !found.handoff && waitSeat !== undefined
@@ -4736,6 +4840,7 @@ function checkpointEvidence(
 ) {
   const current = new Map(live?.nodes.map(({ number, headRefOid }) => [number, headRefOid]));
   const changes: NonNullable<ResumeCheckpointFreshness['prChanges']> = {};
+  const moved: NonNullable<ResumeLeadView['movedHeads']>['items'] = [];
   for (const [number, head] of heads) {
     const state = live?.states[number];
     const reason =
@@ -4749,6 +4854,9 @@ function checkpointEvidence(
     if (!reason) continue;
     changes[reason] ??= [];
     changes[reason].push(number);
+    const liveHead = current.get(number);
+    if (reason === 'headMoved' && head && liveHead)
+      moved.push({ number, recorded: head, live: liveHead });
   }
   const incomplete = live?.checksTimedOut || (!found.handoff && checkpoint?.intent?.noteOmitted);
   const check: ResumeCheckpointFreshness = {
@@ -4771,7 +4879,7 @@ function checkpointEvidence(
     if (check.freshness === 'stale' && preview.handoffState === 'current')
       preview.handoffState = 'drifted';
   }
-  const result = { check: heads.size ? check : undefined };
+  const result = { check: heads.size ? check : undefined, moved };
   // Do not scan all workers, jobs and links on every briefing. The named read gathers
   // them once, from their own records, without trusting the caller as a lead.
   const missing = !found.handoff && !checkpoint?.intent;
