@@ -129,7 +129,7 @@ export interface ResumeGitState {
   anomalies: (
     | { kind: 'unbound-branch' | 'merged-undeleted'; ref: string }
     | { kind: 'multi-branch-task'; taskId: string; branches: string[] }
-    | { kind: 'ownerless-dirty-worktree'; path: string }
+    | { kind: 'ownerless-dirty-worktree' | 'unexplained-worktree'; path: string }
     | { kind: 'closes-mismatch'; pr: number; taskId: string; closes: string[] }
   )[];
 }

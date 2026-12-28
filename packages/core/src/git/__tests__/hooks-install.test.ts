@@ -17,6 +17,7 @@ import * as fs from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { TERMINAL_KEY_SOURCES } from '../../sessions/terminal-identity.js';
 import {
   CLEO_HOOK_NAMES,
   CLEO_HOOK_SENTINEL,
@@ -812,6 +813,82 @@ describe('task binding hooks (T14995)', () => {
     git('config', 'branch.task/T42-thing.cleoTask', 'T7');
     hook('post-checkout', '0'.repeat(40), git('rev-parse', 'HEAD'), '1');
     expect(git('config', '--get', 'branch.task/T42-thing.cleoTask')).toBe('T7');
+  });
+
+  /** Run git with exactly these caller identities and none of the test runner's own. */
+  const gitAs = (identity: Record<string, string>, ...args: string[]): void => {
+    const callerEnv: NodeJS.ProcessEnv = { ...env, CLEO_SESSION_ID: '', CLEO_AGENT_ID: '' };
+    for (const { envVar, kind } of TERMINAL_KEY_SOURCES)
+      if (kind === 'provider') delete callerEnv[envVar];
+    execFileSync('git', args, {
+      cwd: repo,
+      env: { ...callerEnv, ...identity },
+      stdio: ['ignore', 'ignore', 'pipe'],
+    });
+  };
+  const configOf = (key: string): string | null => {
+    const out = spawnSync('git', ['config', '--get', key], { cwd: repo, encoding: 'utf8' });
+    return out.status === 0 ? out.stdout.trim() : null;
+  };
+
+  it('git worktree add leaves a row naming path, branch, task, time and caller (T16296)', () => {
+    fs.mkdirSync(path.join(repo, '.cleo'), { recursive: true });
+    const wt = path.join(fs.realpathSync(tmpRoot), 'wt "one"');
+    const bare = path.join(fs.realpathSync(tmpRoot), 'wt-two');
+    gitAs(
+      { CLEO_AGENT_ID: 'ann', CLEO_SESSION_ID: 'ses_a', CODEX_THREAD_ID: 'th-1' },
+      ...['worktree', 'add', '-q', '-b', 'task/T44-x', wt],
+    );
+    gitAs({}, 'worktree', 'add', '-q', '--detach', bare);
+    const log = path.join(repo, '.cleo', 'audit', 'worktree-lifecycle.jsonl');
+    const rows = fs
+      .readFileSync(log, 'utf8')
+      .trim()
+      .split('\n')
+      .map((line) => JSON.parse(line) as Record<string, unknown>);
+    expect(rows).toEqual([
+      {
+        timestamp: expect.stringMatching(/^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ$/),
+        actor: 'ann',
+        action: 'discover',
+        target: wt,
+        branch: 'task/T44-x',
+        taskId: 'T44',
+        sessionId: 'ses_a',
+        conversation: 'codex:th-1',
+        reason: 'git worktree add',
+        success: true,
+      },
+      expect.objectContaining({ actor: 'unknown', target: bare, branch: 'HEAD' }),
+    ]);
+  });
+
+  it('a new branch records an agent known only by name or by conversation (T16296)', () => {
+    gitAs({ CLEO_AGENT_ID: 'ann' }, 'checkout', '-q', '-b', 'by-name');
+    expect(configOf('branch.by-name.cleoAgent')).toBe('ann');
+    gitAs({ CLAUDE_CODE_SESSION_ID: 'c-1' }, 'checkout', '-q', '-b', 'by-conversation');
+    expect(configOf('branch.by-conversation.cleoConversation')).toBe('claude-code:c-1');
+    // Checking out a branch that already has history does not make you its maker.
+    gitAs({}, 'checkout', '-q', '-b', 'older');
+    git('commit', '-q', '--allow-empty', '--no-verify', '-m', 'T1: more');
+    gitAs({}, 'checkout', '-q', 'main');
+    gitAs({ CLEO_AGENT_ID: 'bob' }, 'checkout', '-q', 'older');
+    expect(configOf('branch.older.cleoAgent')).toBeNull();
+  });
+
+  it('knows every harness conversation variable CORE knows (T16296)', () => {
+    const template = fs.readFileSync(path.join(REPO_TEMPLATES_DIR, 'post-checkout'), 'utf8');
+    for (const { envVar, kind, origin } of TERMINAL_KEY_SOURCES)
+      if (kind === 'provider') expect(template).toContain(`${origin}=${envVar}`);
+  });
+
+  it('git worktree add succeeds when the log cannot be written and cleo is missing (T16296)', () => {
+    fs.mkdirSync(path.join(repo, '.cleo'), { recursive: true });
+    fs.writeFileSync(path.join(repo, '.cleo', 'audit'), 'a file where the directory should be');
+    const wt = path.join(tmpRoot, 'wt-blocked');
+    gitAs({ CLEO_AGENT_ID: 'ann' }, 'worktree', 'add', '-q', '-b', 'task/T45', wt);
+    expect(fs.existsSync(path.join(wt, '.git'))).toBe(true);
+    expect(configOf('branch.task/T45.cleoTask')).toBe('T45');
   });
 
   it('commit-msg writes the bound task as a Cleo-Task trailer, through a rename', () => {

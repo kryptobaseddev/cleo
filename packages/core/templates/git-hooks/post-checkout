@@ -38,9 +38,91 @@ cleo_bind_branch() {
   esac
 }
 
+# T16296: record who made a branch or worktree with plain git, so none is left
+# unexplained. Plain shell and git, in a subshell with its output dropped: a
+# missing cleo, a busy store or an unwritable log changes nothing for git.
+
+# $1 when it is safe to store in git config and JSON, else nothing.
+cleo_safe() {
+  case "$1" in *[!A-Za-z0-9._:@/-]*) ;; *) printf '%s' "$1" ;; esac
+}
+
+# $1 as the inside of a JSON string.
+cleo_json() {
+  printf '%s' "$1" | sed 's/\\/\\\\/g; s/"/\\"/g'
+}
+
+# The calling session, agent name and harness conversation, each empty when
+# unknown. The list is the provider rows of CORE's TERMINAL_KEY_SOURCES.
+cleo_caller() {
+  session=$(cleo_safe "${CLEO_SESSION_ID:-}")
+  agent=$(cleo_safe "${CLEO_AGENT_ID:-}")
+  conversation=
+  for pair in claude-code=CLAUDE_CODE_SESSION_ID codex=CODEX_THREAD_ID \
+    gemini-cli=GEMINI_SESSION_ID cursor-agent=CURSOR_CONVERSATION_ID \
+    kimi=KIMI_CODE_SESSION_ID opencode=OPENCODE_SESSION_ID \
+    antigravity=ANTIGRAVITY_CONVERSATION_ID; do
+    eval "value=\${${pair#*=}:-}"
+    value=$(cleo_safe "$value")
+    if [ -n "$value" ]; then
+      conversation="${pair%%=*}:$value"
+      return 0
+    fi
+  done
+}
+
+# Record the maker of a branch created just now: one reflog entry, at most two
+# minutes old (a large worktree takes a while to check out). An older branch
+# someone merely checks out is never attributed to them.
+cleo_record_branch() {
+  [ "$branch" != HEAD ] || return 0
+  [ -z "$(git config --get "branch.$branch.cleoAgent")$(git config --get "branch.$branch.cleoConversation")" ] || return 0
+  entry=$(git reflog show -n 2 --date=unix --format=%gd "refs/heads/$branch" --)
+  made=${entry##*@\{}
+  made=${made%\}}
+  # Two entries leave a newline in $entry; no reflog leaves $made empty.
+  case "$entry" in *'
+'*) return 0 ;; esac
+  case "$made" in ''|*[!0-9]*) return 0 ;; esac
+  [ $(($(date +%s) - made)) -le 120 ] || return 0
+  [ -z "$session" ] || [ -n "$(git config --get "branch.$branch.cleoSession")" ] ||
+    git config "branch.$branch.cleoSession" "$session"
+  [ -z "$agent" ] || git config "branch.$branch.cleoAgent" "$agent"
+  [ -z "$conversation" ] || git config "branch.$branch.cleoConversation" "$conversation"
+}
+
+# Add a `discover` row to the project's worktree log for a new linked worktree
+# (`git worktree add` passes a null old HEAD, $1). Never `create`: that row
+# means CLEO provisioned it, which lets completion merge its branch (T14053).
+cleo_record_worktree() {
+  case "$1" in ''|*[!0]*) return 0 ;; esac
+  common=$(git rev-parse --path-format=absolute --git-common-dir) || return 0
+  [ "$(git rev-parse --path-format=absolute --git-dir)" != "$common" ] || return 0
+  root=${common%/.git}
+  [ "$root" != "$common" ] && [ -d "$root/.cleo" ] || return 0
+  path=$(pwd -P)
+  case "$path" in *[[:cntrl:]]*) return 0 ;; esac
+  task=$(printf '%s' "$branch" | grep -Eo '(^|[^A-Za-z0-9])T[0-9]+([^A-Za-z0-9]|$)' | head -n 1 | grep -Eo 'T[0-9]+')
+  row="{\"timestamp\":\"$(date -u +%Y-%m-%dT%H:%M:%SZ)\",\"actor\":\"${agent:-unknown}\",\"action\":\"discover\""
+  row="$row,\"target\":\"$(cleo_json "$path")\",\"branch\":\"$(cleo_json "$branch")\""
+  [ -z "$task" ] || row="$row,\"taskId\":\"$task\""
+  [ -z "$session" ] || row="$row,\"sessionId\":\"$session\""
+  [ -z "$conversation" ] || row="$row,\"conversation\":\"$conversation\""
+  mkdir -p "$root/.cleo/audit" &&
+    printf '%s\n' "$row,\"reason\":\"git worktree add\",\"success\":true}" >>"$root/.cleo/audit/worktree-lifecycle.jsonl"
+}
+
+cleo_record_maker() {
+  branch=$(git symbolic-ref --quiet --short HEAD) || branch=HEAD
+  cleo_caller
+  cleo_record_branch
+  cleo_record_worktree "$1"
+}
+
 # $3 is 1 for a branch checkout, 0 for a file checkout (HEAD unchanged).
 if [ "${3:-1}" != "0" ]; then
   cleo_bind_branch
+  (cleo_record_maker "${1:-}") </dev/null >/dev/null 2>&1
   cleo_nexus_refresh
 fi
 

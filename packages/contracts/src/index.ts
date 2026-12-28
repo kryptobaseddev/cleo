@@ -2294,6 +2294,8 @@ export type {
   PruneOrphanedWorktreesResult,
   PruneWorktreesOptions,
   PruneWorktreesResult,
+  UnexplainedBranch,
+  UnexplainedWorktreesResult,
   WorktreeArchiveReceipt,
   WorktreeBinding,
   WorktreeDependentsScan,
@@ -2314,9 +2316,11 @@ export type {
   WorktreeLockSessionProbe,
   WorktreeLockSessionState,
   WorktreeProofReads,
+  WorktreeRecord,
   WorktreeScannedCheckout,
   WorktreeSource,
   WorktreeStatusCategory,
+  WorktreeUnexplainedReason,
 } from './operations/worktree.js';
 // === Orchestration Roll-up Types (T9082, ADR-070) ===
 export type {

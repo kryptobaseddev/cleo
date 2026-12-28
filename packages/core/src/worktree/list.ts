@@ -25,7 +25,9 @@
  *    answer. Everything else is `active` ({@link classifyStatus}).
  *  - `source` — origin of the worktree: `cleo-spawn`, `claude-agent`, `manual`,
  *                or `adopted`. Set by consulting the sentinel index at
- *                `<projectRoot>/.cleo/worktrees.json` (T9804).
+ *                `<projectRoot>/.cleo/worktrees.json` (T9804), then the
+ *                lifecycle log (T16296).
+ *  - `record` / `unexplained` — who made it, and what nobody knows (T16296).
  *
  * Multi-source listing (T9804): After enumerating git-native worktrees the
  * function reads the sentinel index and appends any entries whose `path` is
@@ -77,6 +79,7 @@ import {
   enumerateWorktrees,
   type PorcelainEntry,
   readSentinelIndex,
+  worktreeRecordReader,
   worktreeTaskId,
 } from './sentinel-index.js';
 
@@ -96,9 +99,12 @@ interface ListedDraft {
   /** Whether the disposal proof decides its category ({@link isDisposalCandidate}). */
   candidate: boolean;
   /** Every field before `statusCategory`, in output order. */
-  head: Omit<WorktreeInfo, 'statusCategory' | 'keepReason' | 'source' | 'kept'>;
+  head: Omit<
+    WorktreeInfo,
+    'statusCategory' | 'keepReason' | 'source' | 'record' | 'unexplained' | 'kept'
+  >;
   /** Every field after it. */
-  tail: Pick<WorktreeInfo, 'source' | 'kept'>;
+  tail: Pick<WorktreeInfo, 'source' | 'record' | 'unexplained' | 'kept'>;
 }
 
 /**
@@ -248,6 +254,15 @@ export async function listWorktrees(
   // this guard, `cleo worktree prune --orphaned` would offer to delete the
   // project root.
   const primaryWorktreePath = resolvePrimaryWorktreePath(projectRoot);
+  // T16296: a worktree nobody recorded is recorded the first time it is listed.
+  if (opts.taskId === undefined) {
+    const { recordUnseenWorktrees } = await import('./unexplained.js');
+    await recordUnseenWorktrees(
+      projectRoot,
+      porcelainEntries.filter((entry) => !isPrimaryWorktree(entry.path, primaryWorktreePath)),
+    );
+  }
+  const explain = worktreeRecordReader(projectRoot, sentinelEntries);
   if (loadTaskStatuses) {
     reports = await ingestedWorkerReports(
       projectRoot,
@@ -306,9 +321,11 @@ export async function listWorktrees(
     });
     // T9804: look up source from sentinel index. A git-native entry whose path
     // is present in the sentinel index was adopted (or registered externally);
-    // entries absent from the index are canonical CLEO-spawned worktrees.
-    const sentinelSource = sentinelByPath.get(entry.path)?.source;
-    const source: WorktreeSource = sentinelSource ?? 'cleo-spawn';
+    // T16296: one absent from it is CLEO's only when the log says CLEO made it.
+    const made = isPrimary ? {} : explain(entry.path, taskId);
+    const source: WorktreeSource =
+      sentinelByPath.get(entry.path)?.source ??
+      (made.record?.via === 'create' ? 'cleo-spawn' : 'manual');
 
     // T9546 AC4: createdAt — resolved from the per-worktree git admin file
     // when available, then sentinel adoptedAt, then dir mtime. The git admin
@@ -336,7 +353,7 @@ export async function listWorktrees(
         isMerged,
         owningTaskStatus,
       },
-      tail: { source, ...keptField(entry.path, readKeepMarker) },
+      tail: { source, ...made, ...keptField(entry.path, readKeepMarker) },
     };
   });
 

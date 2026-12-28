@@ -24,9 +24,15 @@
  * @saga T9800
  */
 
-import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
-import { dirname, join } from 'node:path';
-import type { WorktreeBinding, WorktreeSource } from '@cleocode/contracts';
+import { mkdirSync, readFileSync, statSync, writeFileSync } from 'node:fs';
+import { dirname, join, resolve } from 'node:path';
+import type {
+  WorktreeBinding,
+  WorktreeInfo,
+  WorktreeRecord,
+  WorktreeSource,
+  WorktreeUnexplainedReason,
+} from '@cleocode/contracts';
 import { readWorktreePorcelain } from '@cleocode/worktree/worktree-locate.js';
 import { getLogger } from '../logger.js';
 
@@ -34,6 +40,9 @@ const log = getLogger('worktree:sentinel-index');
 
 /** Relative path within the project root for the sentinel index. */
 export const WORKTREE_SENTINEL_INDEX_PATH = '.cleo/worktrees.json';
+
+/** Relative path within project root for worktree lifecycle audit log. */
+export const WORKTREE_LIFECYCLE_AUDIT_FILE = '.cleo/audit/worktree-lifecycle.jsonl';
 
 /**
  * Source classifier for a sentinel index entry.
@@ -322,4 +331,119 @@ export function listWorktreeBindings(projectRoot: string): WorktreeBinding[] {
     });
   }
   return rows;
+}
+
+// ---------------------------------------------------------------------------
+// Who made each worktree (T16296), from the lifecycle log and this index.
+// Beside the binding read for the same reason: the lead board and the fast
+// listing load no further module for it.
+// ---------------------------------------------------------------------------
+
+/** Rows that say where a worktree came from, or that it is gone. */
+const RECORD_ROW = /"action":"(?:create|adopt|discover|destroy|prune)"/;
+
+/** Slack for a row's time against the checkout's own (the hook writes whole seconds). */
+const BIRTH_SLACK_MS = 60_000;
+
+/** The newest lifecycle row per path, dropped once the path was removed. */
+function readWorktreeRecords(projectRoot: string): Map<string, WorktreeRecord> {
+  const records = new Map<string, WorktreeRecord>();
+  let text: string;
+  try {
+    text = readFileSync(join(projectRoot, WORKTREE_LIFECYCLE_AUDIT_FILE), 'utf-8');
+  } catch {
+    return records;
+  }
+  const str = (value: unknown): string | undefined =>
+    typeof value === 'string' && value !== '' ? value : undefined;
+  for (const line of text.split('\n')) {
+    if (!RECORD_ROW.test(line)) continue;
+    let row: Record<string, unknown>;
+    try {
+      row = JSON.parse(line) as Record<string, unknown>;
+    } catch {
+      continue; // a torn line
+    }
+    const path = str(row['xdgPath']) ?? str(row['target']);
+    const at = str(row['timestamp']) ?? str(row['ts']);
+    if (row['success'] === false || path === undefined || at === undefined) continue;
+    const via = row['action'];
+    if (via !== 'create' && via !== 'adopt' && via !== 'discover') {
+      records.delete(path);
+      continue;
+    }
+    const actor = str(row['actor']) ?? str(row['agentId']);
+    const sessionId = str(row['sessionId']);
+    const conversation = str(row['conversation']);
+    records.set(path, {
+      via,
+      at,
+      actor: actor === undefined || actor === 'unknown' ? null : actor,
+      ...(sessionId !== undefined ? { sessionId } : {}),
+      ...(conversation !== undefined ? { conversation } : {}),
+    });
+  }
+  return records;
+}
+
+/** When git made the linked worktree at `path` (its admin directory's birth), or null. */
+function worktreeBornMs(path: string): number | null {
+  try {
+    const gitdir = readFileSync(join(path, '.git'), 'utf-8').match(/^gitdir: (.+)$/m)?.[1];
+    const born = gitdir ? statSync(resolve(path, gitdir)).birthtimeMs : 0;
+    return born > 0 ? born : null;
+  } catch {
+    return null; // gone, or a filesystem without birth times
+  }
+}
+
+/**
+ * A reader of who made each linked worktree and what is still unknown about it
+ * (T16296). The lifecycle log is read once; a row older than the checkout
+ * itself is about an earlier worktree at that path and is ignored. An adoption
+ * only the sentinel index holds counts as a record.
+ *
+ * @param projectRoot - Absolute path to the project root.
+ * @param sentinel - The sentinel index, when the caller already read it.
+ * @returns `(path, taskId)` → `record` when there is one, `unexplained` when something is unknown.
+ * @example
+ * ```ts
+ * const explain = worktreeRecordReader('/repo');
+ * explain('/wt/T1', 'T1'); // { unexplained: ['maker-unknown'] } after an unrecorded git worktree add
+ * ```
+ * @task T16296
+ */
+export function worktreeRecordReader(
+  projectRoot: string,
+  sentinel: readonly SentinelWorktreeEntry[] = readSentinelIndex(projectRoot),
+): (path: string, taskId: string | null) => Pick<WorktreeInfo, 'record' | 'unexplained'> {
+  const records = readWorktreeRecords(projectRoot);
+  const adopted = new Map(sentinel.map((entry) => [entry.path, entry]));
+  return (path, taskId) => {
+    const born = worktreeBornMs(path);
+    const current = (at: string): boolean =>
+      born === null || !(Date.parse(at) < born - BIRTH_SLACK_MS);
+    const logged = records.get(path);
+    const entry = adopted.get(path);
+    const record: WorktreeRecord | undefined =
+      logged && current(logged.at)
+        ? logged
+        : entry && current(entry.adoptedAt)
+          ? { via: 'adopt', at: entry.adoptedAt, actor: entry.adoptedBy }
+          : undefined;
+    const makerKnown =
+      record !== undefined &&
+      (record.via !== 'discover' ||
+        record.actor !== null ||
+        record.sessionId !== undefined ||
+        record.conversation !== undefined);
+    const unexplained: WorktreeUnexplainedReason[] = [
+      ...(makerKnown ? [] : (['maker-unknown'] as const)),
+      ...(taskId === null ? (['no-task'] as const) : []),
+    ];
+    return {
+      ...(record ? { record } : {}),
+      ...(unexplained.length > 0 ? { unexplained } : {}),
+    };
+  };
 }

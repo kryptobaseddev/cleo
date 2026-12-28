@@ -16,6 +16,7 @@ import {
   readSentinelIndex,
   taskIdFromBranch,
   taskIdFromWorktreeDir,
+  worktreeRecordReader,
 } from '../worktree/sentinel-index.js';
 
 const LOCAL = 'refs/heads/';
@@ -260,6 +261,7 @@ export async function readResumeGit(
         ])
       : Promise.resolve([null, null]);
     const anomalies: ResumeGitState['anomalies'] = [];
+    const explain = worktreeRecordReader(root);
     const comparisons = new Map<string, Promise<string | null>>();
     await runWithConcurrency(branches, 12, async (row) => {
       const { taskId, head, worktreePath, comparisonRef } = row;
@@ -316,6 +318,13 @@ export async function readResumeGit(
         unassessed.push('merge base or history unavailable');
       if (worktreePath && dirtyFiles && !ownerLive)
         anomalies.push({ kind: 'ownerless-dirty-worktree', path: worktreePath });
+      // T16296: git lists the primary checkout first; it needs no maker.
+      if (
+        worktreePath &&
+        worktreePath !== checkouts[0]?.path &&
+        explain(worktreePath, taskId).unexplained
+      )
+        anomalies.push({ kind: 'unexplained-worktree', path: worktreePath });
       if (!ref || !branch || branch === defaultName) continue;
       if (!taskId && !PROTECTED_BRANCHES.has(branch) && !branch.startsWith('release/'))
         anomalies.push({ kind: 'unbound-branch', ref });
