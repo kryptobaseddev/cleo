@@ -28,6 +28,7 @@ import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { MACOS_SHARDS } from './ci-platform-matrix.mjs';
+import { packModules, unpackModules } from './ci-test-impact.mjs';
 
 /** Artifact name prefix the unit shards upload their timings under. */
 export const TIMINGS_ARTIFACT_PREFIX = 'test-timings-';
@@ -141,6 +142,21 @@ export function readTimingsFile(file) {
 }
 
 /**
+ * The module lists of a timings file (`ci-test-impact.mjs`); empty when it has none.
+ *
+ * @param {string | undefined} file
+ * @returns {Record<string, string[]>}
+ */
+export function readModulesFile(file) {
+  if (!file) return {};
+  try {
+    return unpackModules(JSON.parse(readFileSync(file, 'utf8'))?.modules);
+  } catch {
+    return {};
+  }
+}
+
+/**
  * Split items into `count` shards of near-equal total duration (longest
  * processing time first: each item, slowest first, goes to the lightest
  * shard). A file with no timing is estimated at the mean of the known ones.
@@ -208,7 +224,7 @@ function jsonFiles(/** @type {string} */ dir) {
  * Skip partial snapshots so a missing shard cannot hide the slowest files.
  *
  * @param {boolean} macos - Prefer macos-main.yml over Linux CI (T12768).
- * @returns {{ files: Record<string, number>, runId: number | null }}
+ * @returns {{ files: Record<string, number>, runId: number | null, modules?: Record<string, string[]> }}
  */
 export function fetchTimings(macos = false) {
   const listed = gh([
@@ -256,7 +272,10 @@ export function fetchTimings(macos = false) {
       const maps = paths.map(readTimingsFile);
       if (macos && maps.includes(null)) continue;
       const files = mergeTimings(maps.filter((m) => m !== null));
-      if (Object.keys(files).length > 0) return { files, runId: run.databaseId };
+      if (Object.keys(files).length > 0) {
+        const modules = Object.assign({}, ...paths.map(readModulesFile));
+        return { files, runId: run.databaseId, modules };
+      }
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }
@@ -276,8 +295,9 @@ function main() {
     console.error('usage: ci-duration-shards.mjs fetch [--macos] --out <file>');
     return 2;
   }
-  const { files, runId } = fetchTimings(rest.includes('--macos'));
-  writeFileSync(out, `${JSON.stringify({ runId, files })}\n`);
+  const { files, runId, modules = {} } = fetchTimings(rest.includes('--macos'));
+  const lists = Object.keys(modules).length > 0 ? { modules: packModules(modules) } : {};
+  writeFileSync(out, `${JSON.stringify({ runId, files, ...lists })}\n`);
   const n = Object.keys(files).length;
   console.log(
     n > 0

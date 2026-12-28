@@ -52,6 +52,7 @@ import { spawn, spawnSync } from 'node:child_process';
 import {
   createWriteStream,
   existsSync,
+  mkdirSync,
   mkdtempSync,
   readdirSync,
   readFileSync,
@@ -61,7 +62,18 @@ import {
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
-import { resultsFromVitestReport, timingsFromVitestReport } from './ci-duration-shards.mjs';
+import {
+  readModulesFile,
+  resultsFromVitestReport,
+  timingsFromVitestReport,
+} from './ci-duration-shards.mjs';
+import {
+  impactReport,
+  MODULE_MAP_DIR_ENV,
+  packModules,
+  readModuleLists,
+  readsHiddenFiles,
+} from './ci-test-impact.mjs';
 
 /** Label of the issues that make up the quarantine. */
 export const LABEL = 'flaky-quarantine';
@@ -903,6 +915,45 @@ function annotate(/** @type {TestRef[]} */ refs, /** @type {Map<string, string>}
   });
 }
 
+/**
+ * Print what the test impact map would have run in this shard. Report only: a
+ * problem here is a warning and never changes the result.
+ */
+function reportImpact(
+  /** @type {string} */ raw,
+  /** @type {Record<string, number>} */ ran,
+  /** @type {string} */ repoRoot,
+) {
+  if (process.env.GITHUB_EVENT_NAME !== 'pull_request') return;
+  try {
+    const modules = readModulesFile(process.env.VITEST_SHARD_TIMINGS);
+    if (Object.keys(modules).length === 0) {
+      console.log('Test impact map: main has no module lists yet.');
+      return;
+    }
+    // A pull_request checks out its merge commit: its first parent is the base.
+    const diff = spawnSync('git', ['diff', '--name-only', '--no-renames', 'HEAD^1', 'HEAD'], {
+      cwd: repoRoot,
+      encoding: 'utf8',
+    });
+    if (diff.status !== 0) throw new Error(`git diff failed: ${diff.stderr}`);
+    const { text, missed } = impactReport({
+      changed: diff.stdout.split('\n').filter(Boolean),
+      ran,
+      failed: [...new Set((parseVitestReport(raw, repoRoot)?.failures ?? []).map((f) => f.file))],
+      modules,
+      hidden: (t) => readsHiddenFiles(readFileSync(path.join(repoRoot, t), 'utf8')),
+    });
+    summary(text);
+    if (missed.length > 0)
+      console.warn(`::warning::The test impact map would have skipped: ${missed.join(', ')}`);
+  } catch (err) {
+    console.warn(
+      `::warning::No test impact report: ${err instanceof Error ? err.message : String(err)}`,
+    );
+  }
+}
+
 /** The `run` subcommand. */
 async function runCommand(/** @type {string[]} */ argv) {
   const sep = argv.indexOf('--');
@@ -916,7 +967,13 @@ async function runCommand(/** @type {string[]} */ argv) {
   const command = vitestCommand();
 
   const firstReport = path.join(work, 'first.json');
+  const moduleDir = path.join(work, 'modules');
+  if (timingsOut) {
+    mkdirSync(moduleDir);
+    process.env[MODULE_MAP_DIR_ENV] = moduleDir;
+  }
   const firstRun = await runVitest(command, vitestArgs, firstReport, log);
+  delete process.env[MODULE_MAP_DIR_ENV];
   // T14369: per-file durations for the duration-balanced shards (ci-duration-shards.mjs).
   // T14484: beside them, each file's outcome from the same report, which the
   // merge sweep reads to prove a typed test gate's file ran green.
@@ -924,7 +981,9 @@ async function runCommand(/** @type {string[]} */ argv) {
     const raw = readFileSync(firstReport, 'utf8');
     const files = timingsFromVitestReport(raw, repoRoot);
     const results = resultsFromVitestReport(raw, repoRoot);
-    writeFileSync(timingsOut, `${JSON.stringify({ files, results })}\n`);
+    const modules = packModules(readModuleLists(moduleDir, repoRoot));
+    writeFileSync(timingsOut, `${JSON.stringify({ files, results, modules })}\n`);
+    reportImpact(raw, files, repoRoot);
     const slowest = Object.entries(files)
       .sort((a, b) => b[1] - a[1])
       .slice(0, 5)
