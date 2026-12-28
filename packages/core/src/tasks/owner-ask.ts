@@ -26,6 +26,7 @@ import { hash } from 'node:crypto';
 import type { DatabaseSync } from 'node:sqlite';
 import { isDeepStrictEqual } from 'node:util';
 import { ExitCode } from '@cleocode/contracts/exit-codes.js';
+import type { ResumeLeadView } from '@cleocode/contracts/resume.js';
 import { z } from 'zod';
 import { CleoError } from '../errors.js';
 import { toIsoUtc } from '../memory/brain-dates.js';
@@ -840,6 +841,11 @@ function questionText(row: BrainDecisionRow): string {
   return row.decision.replace(/^Owner question on \S+ \([^)]*\): /, '');
 }
 
+/** The option label in an answer's decision text. */
+function answerLabel(decision: string): string {
+  return decision.replace(/^Owner answer to \S+ on (?:no task|\S+): /, '');
+}
+
 /**
  * Read the note and relay line {@link answerOwner} put after the option text.
  *
@@ -906,9 +912,7 @@ export async function showOwnerQuestion(
     row.confirmationState === 'accepted' &&
     !row.supersededBy &&
     !row.invalidAt;
-  const label = current
-    ? row.decision.replace(/^Owner answer to \S+ on (?:no task|\S+): /, '')
-    : null;
+  const label = current ? answerLabel(row.decision) : null;
   const chosen = options.find((o) => o.label === label);
   const open = { answer: null, answeredBy: null, via: null, source: null };
   const provenance =
@@ -952,6 +956,76 @@ export function openOwnerQuestionIds(db: DatabaseSync) {
       .map((row) => String(row.id));
   } catch {
     return null;
+  }
+}
+
+/** Changes a lead read lists before it only counts them, and the characters it quotes of each. */
+const CHANGES_SHOWN = 3;
+const CHANGE_TEXT = 160;
+const quoteChange = (text: string) =>
+  text.length > CHANGE_TEXT ? `${text.slice(0, CHANGE_TEXT)}…` : text;
+
+/**
+ * Owner questions answered and decisions replaced since a lead saved its action (T16089).
+ * A replaced one that the saved text cites is listed first, whenever it was replaced. `cited`
+ * marks a row the text names without its successor: the saved action rests on it.
+ * @param db - The existing project connection.
+ * @param savedAt - When the action was saved, or null when unknown.
+ * @param saved - The saved action and blockers.
+ * @returns The newest changes with their total, null-counted when unreadable, undefined for none.
+ * @example
+ * ```ts
+ * const changed = decisionsChangedSince(db, savedAt, 'Publish as D002 says.');
+ * ```
+ */
+export function decisionsChangedSince(
+  db: DatabaseSync,
+  savedAt: string | null,
+  saved: string,
+): ResumeLeadView['changedSinceSave'] {
+  const named = new Set<string>(saved.toUpperCase().match(/\bD\d+\b/g) ?? []);
+  const cited = JSON.stringify([...named]);
+  try {
+    const rows = db
+      .prepare(`SELECT d.id, d.context_phase AS phase, d.superseded_by AS next
+        FROM main.brain_decisions d LEFT JOIN main.brain_decisions s ON s.id = d.superseded_by
+        WHERE d.superseded_by IS NOT NULL AND d.superseded_by != d.id
+          AND d.decision_category != 'agent_dispatch'
+          AND ((d.context_phase IS NOT ? AND d.id IN (SELECT value FROM json_each(?)))
+            OR datetime(COALESCE(d.invalid_at, s.created_at)) >= datetime(?))
+        ORDER BY d.id IN (SELECT value FROM json_each(?)) DESC,
+          datetime(COALESCE(d.invalid_at, s.created_at)) DESC, d.id DESC`)
+      .all(OWNER_QUESTION_PHASE, cited, savedAt, cited);
+    if (!rows.length) return undefined;
+    const successor = db.prepare(
+      'SELECT decision, context_phase AS phase, superseded_by AS next FROM main.brain_decisions WHERE id = ?',
+    );
+    const items = rows.slice(0, CHANGES_SHOWN).map((row) => {
+      const id = String(row.id);
+      const seen = new Set([id]);
+      let last = String(row.next);
+      let current = successor.get(last);
+      // A replacement may itself be replaced. Name the one in force.
+      while (current?.next && !seen.has(last)) {
+        seen.add(last);
+        last = String(current.next);
+        current = successor.get(last);
+      }
+      const text = String(current?.decision ?? '');
+      const mark = named.has(id) && !named.has(last) && { cited: true as const };
+      return row.phase === OWNER_QUESTION_PHASE && current?.phase === OWNER_ANSWER_PHASE
+        ? { id, ...mark, answer: quoteChange(answerLabel(text)), read: `cleo ask show ${id}` }
+        : {
+            id,
+            ...mark,
+            supersededBy: last,
+            decision: quoteChange(text),
+            read: `cleo memory decision-get ${last}`,
+          };
+    });
+    return { count: rows.length, items };
+  } catch {
+    return { count: null, items: [] };
   }
 }
 

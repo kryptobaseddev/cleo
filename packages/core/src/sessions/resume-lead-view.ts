@@ -368,6 +368,7 @@ function build(
     }),
     ...(source.crashedSessions && { crashedSessions: source.crashedSessions }),
     ...(kept.action && { savedNextAction: kept.action }),
+    ...(source.changedSinceSave && { changedSinceSave: source.changedSinceSave }),
     ...(source.newCheckpoint && { newCheckpoint: source.newCheckpoint }),
     ...(source.pendingQuestions && { pendingQuestions: source.pendingQuestions }),
     ...(source.historicalContext && {
@@ -439,6 +440,25 @@ function build(
  * @returns The view, never above the ceiling in its `budget`.
  */
 export function fitLeadView(source: LeadViewSource): ResumeLeadView {
+  const { changedSinceSave: changed } = source;
+  if (!changed?.items.length) return fitTotal(source);
+  const listed = (rows: number) =>
+    fitTotal({
+      ...source,
+      changedSinceSave: { ...changed, items: changed.items.slice(0, rows) },
+    });
+  // The count always stays. A row never costs a hold, a blocker or the status.
+  const bare = listed(0);
+  const firm = ({ status, savedNextAction, holds, blockers }: ResumeLeadView) =>
+    JSON.stringify([status, savedNextAction, holds, blockers]);
+  for (const rows of [changed.items.length, 1]) {
+    const view = listed(rows);
+    if (firm(view) === firm(bare)) return view;
+  }
+  return bare;
+}
+
+function fitTotal(source: LeadViewSource): ResumeLeadView {
   const view = fitSource(source);
   if (!source.holdsTotal || view.budget.limitBytes === RESUME_LEAD_BYTES) return view;
   // The board gives the total too. It never costs a text, a note or a PR head here.
@@ -705,6 +725,7 @@ export function leadViewIncomplete(view: ResumeLeadView): string[] {
   if (view.incumbent.state !== 'live') gaps.add('incumbent');
   if (!view.cursor) gaps.add('cursor');
   if (view.pendingQuestions?.count === null) gaps.add('owner questions');
+  if (view.changedSinceSave?.count === null) gaps.add('decision changes');
   if (view.reviewChildTasks === 'incomplete' || view.reviewChildTasks?.more)
     gaps.add('child task updates');
   const governed = view.workers?.governed;

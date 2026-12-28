@@ -67,6 +67,7 @@ const harnessJobs = z.object({
 // Accept counts only. A malformed local observation is a coverage gap, never
 // a reason to discard STOPs or to project arbitrary diagnostics into a prompt.
 const count = z.number().int().nonnegative();
+const DECISION_ID = /^D[\w-]+$/;
 const runs = z
   .object({
     active: count,
@@ -113,6 +114,24 @@ const board = observation.extend({
     })
     .optional()
     .catch({ count: null, read: 'cleo briefing --field /data/openQuestions' }),
+  changedSinceSave: z
+    .object({
+      count: count.nullable(),
+      items: z
+        .array(
+          z.object({
+            id: z.string().regex(DECISION_ID),
+            cited: z.literal(true).optional(),
+            answer: z.string().optional(),
+            supersededBy: z.string().regex(DECISION_ID).optional(),
+            decision: z.string().optional(),
+            read: z.string().regex(/^cleo (?:ask show|memory decision-get) D[\w-]+$/),
+          }),
+        )
+        .max(3),
+    })
+    .optional()
+    .catch({ count: null, items: [] }),
   anchors: z.string(),
   source: z.string().nullish(),
   index: z.string().nullish(),
@@ -242,6 +261,7 @@ function projectEvidence(value: Board) {
   if (!data.continuation) incomplete.push('continuation');
   if (!data.roots.length) incomplete.push('roots');
   if (data.pendingQuestions?.count === null) incomplete.push('owner questions');
+  if (data.changedSinceSave?.count === null) incomplete.push('decision changes');
   if (!recheckCursor) incomplete.push('cursor');
   const { head, liveness, state } = data.incumbent;
   if (

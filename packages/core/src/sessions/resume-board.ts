@@ -86,7 +86,11 @@ import { claimClockNow, derivedStatusSqlAt, liveClaimSqlParts } from '../store/t
 import { failOnLeaseRefusal } from '../store/writer-lease.js';
 import { nearestEpicWithClause } from '../tasks/hierarchy.js';
 import type { TrainPr } from '../tasks/merge-train.js';
-import { OWNER_DECISION_LABEL, openOwnerQuestionIds } from '../tasks/owner-ask.js';
+import {
+  decisionsChangedSince,
+  OWNER_DECISION_LABEL,
+  openOwnerQuestionIds,
+} from '../tasks/owner-ask.js';
 import {
   aggregateProjectHandoff,
   handoffCuts,
@@ -967,6 +971,7 @@ export interface ResumeLeadBoard
   localOrca?: typeof workerLookup;
   governed?: NonNullable<ResumeLeadView['workers']>['governed'];
   reviewChildTasks?: ResumeLeadView['reviewChildTasks'];
+  changedSinceSave?: ResumeLeadView['changedSinceSave'];
   checkpointAge?: ResumeLeadCheckpointAge;
   ownerWait?: ResumeLeadCheckpointAge['ownerWait'];
   omittedFields?: string[];
@@ -1647,9 +1652,37 @@ async function readLeadBoard(
     }
     return board;
   };
-  const board = all.length
-    ? await fitLeadDirectives((fit) => render(fitDirectives(all, fit), fit.otherBytes === 0))
-    : await render();
+  /** Say what the saved action may no longer know. Only hints make way, never a hold or note. */
+  const withChanges = (page: ResumeLeadBoard): ResumeLeadBoard => {
+    const { changedSinceSave: changed } = input;
+    if (!changed) return page;
+    const recheckCursor =
+      page.recheckCursor &&
+      `lead.${hash('sha256', JSON.stringify([page.recheckCursor, changed]), 'base64url')}`;
+    const limit = leadByteLimit(
+      page.incumbent.state === 'live' ? page.incumbent.liveness?.heartbeat_age_s : undefined,
+    );
+    const terse = { ...page, guidance: undefined, localOrca: undefined };
+    for (const rows of [changed.items.length, 1, 0])
+      for (const base of [page, terse]) {
+        const changedSinceSave = { ...changed, items: changed.items.slice(0, rows) };
+        const next = { ...base, recheckCursor, changedSinceSave };
+        if (Buffer.byteLength(JSON.stringify(next)) <= limit) return next;
+      }
+    // The shorter reason pays for the count.
+    return {
+      ...terse,
+      mcp: undefined,
+      recheckCursor,
+      changedSinceSave: { ...changed, items: [] },
+      leadTransfer: { ...page.leadTransfer, reason: 'No takeover.' },
+    };
+  };
+  const board = withChanges(
+    all.length
+      ? await fitLeadDirectives((fit) => render(fitDirectives(all, fit), fit.otherBytes === 0))
+      : await render(),
+  );
   // Bare resume fits standing directives independently, against the same sources.
   const plain = async () => (all.length ? render() : board);
   /** Add registered jobs in the bytes the finished board left, and bind its cursor to them. */
@@ -1744,6 +1777,7 @@ async function readLeadBoard(
   return {
     board: withChildReports(),
     reviewChildTasks: reports?.reviewChildTasks,
+    changedSinceSave: input.changedSinceSave,
     anchors: input.a,
     cloud: input.cloud,
     governed: governed?.summary,
@@ -2252,6 +2286,21 @@ async function withSavedHandoff(
   return marked && (keeps || !shownAt) ? marked : board;
 }
 
+/** Why an action that rests on a replaced decision or an answered question is not current (T16089). */
+function replacedCitation(changed: ResumeLeadView['changedSinceSave']) {
+  const cited = changed?.items.filter((row) => row.cited) ?? [];
+  if (!cited.length) return undefined;
+  return {
+    message: cited
+      .map(({ id, answer, supersededBy }) =>
+        supersededBy ? `${id} was replaced by ${supersededBy}.` : `${id} was answered: ${answer}.`,
+      )
+      .join(' '),
+    fix: `Run ${cited.map((row) => row.read).join(' and ')}. The lead then saves a new checkpoint.`,
+    details: 'decision-replaced',
+  };
+}
+
 /** The refusal when nothing is missing or stale and only the size is in the way (T15916). */
 const handoffTooLarge = 'The saved handoff does not fit this read.';
 
@@ -2406,6 +2455,13 @@ async function leadInputs(
       newCheckpoint(projectRoot, saved || undefined, rootIds, live ?? undefined, true),
     pages,
     questions,
+    changedSinceSave:
+      found.handoff &&
+      decisionsChangedSince(
+        db,
+        found.savedAt ?? null,
+        [found.handoff.savedNextAction, ...found.handoff.blockers].join(' '),
+      ),
     target,
     observation: seat.incumbent,
     notice,
@@ -2855,6 +2911,16 @@ async function projectLeadSnapshot(
   if (live && prCheck.state === 'live') {
     const verified = typed.success && !('kind' in typed.data);
     prCheck.savedQueue = compareLeadQueue(notes, live, verified ? continuation : undefined);
+  }
+  const replaced = replacedCitation(input.changedSinceSave);
+  if (replaced && typed.success && !holds) {
+    result.handoffState = 'drifted';
+    refuse({
+      // @sync-invariant none:local-only A passive read refuses an action that rests on a replaced decision.
+      code: 'E_VALIDATION',
+      ...replaced,
+    });
+    return listIfFits(incomplete());
   }
   // Bind the actual projection, including a refusal at the byte boundary.
   // Never displace source notes to fit a duplicate payload or a cursor.
@@ -3803,9 +3869,11 @@ async function leadResumeView(
   const withheld = board.roots.flatMap((row) => (row.withheld ? [row.id] : []));
   const tooLong =
     withheld.length > 0 && !handoff.success && handoff.error.message === handoffTooLarge;
+  const replaced = replacedCitation(read.changedSinceSave)?.message;
   const reason = handoff.success
     ? undefined
     : [
+        replaced && !handoff.error.message.includes(replaced) && replaced,
         prCheck.state === 'unavailable' &&
           'GitHub could not be read, so open PR heads are unchecked.',
         tooLong && `Notes too long to check: ${withheld.join(', ')}.`,
@@ -3859,6 +3927,7 @@ async function leadResumeView(
         }),
     ...(board.newCheckpoint && { newCheckpoint: board.newCheckpoint }),
     ...(board.pendingQuestions && { pendingQuestions: board.pendingQuestions }),
+    ...(read.changedSinceSave && { changedSinceSave: read.changedSinceSave }),
     ...(context && !ambiguous?.read && { historicalContext: { text: context, read: handoffRead } }),
     ...('nextQueue' in saved && { nextQueue: saved.nextQueue }),
     status: ambiguous
@@ -3867,7 +3936,7 @@ async function leadResumeView(
         ? missingSessions || unresolvedHolds || unreadable
           ? 'partial'
           : 'checked'
-        : superseded
+        : superseded && handoff.error.details !== 'decision-replaced'
           ? 'superseded'
           : 'unconfirmed',
     ...(reason && { statusReason: reason }),
