@@ -167,6 +167,7 @@ export type SessionShowResult = Session | SessionDebriefData;
 export interface SessionFindParams {
   status?: string;
   scope?: string;
+  /** Substring of name or session ID, or exact agent handle or identifier. */
   query?: string;
   limit?: number;
 }
@@ -175,6 +176,10 @@ export interface SessionFindResult {
   sessions: Array<{
     id: string;
     name: string;
+    parentSessionId?: string;
+    agentHandle?: string;
+    /** Omitted when identical to agentHandle. */
+    agentIdentifier?: string;
     status: string;
     startedAt: string;
     /** When the session ended; present once it has (T15479). */
