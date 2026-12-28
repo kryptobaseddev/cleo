@@ -25,7 +25,7 @@ import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { DatabaseSync, StatementSync } from 'node:sqlite';
 import { fileURLToPath, pathToFileURL } from 'node:url';
-import type { AkbActor, AkbOp } from '@cleocode/contracts/memory/akb-engine.js';
+import type { AkbActor, AkbOp, AkbStore } from '@cleocode/contracts/memory/akb-engine.js';
 import { getDefaultCleoHome } from '@cleocode/paths';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { loadAkbEngine } from '../akb-engine.js';
@@ -139,7 +139,12 @@ describe('vendored AKB engine (T16148)', () => {
   it('gives two callers one engine and hands out no way to open any file', () => {
     const [one, two] = [loadAkbEngine('akb'), loadAkbEngine('akb')];
     expect(two.AkbError).toBe(one.AkbError);
-    expect(Object.keys(one).sort()).toEqual(['AkbError', 'importRecords', 'openStore']);
+    expect(Object.keys(one).sort()).toEqual([
+      'AkbError',
+      'importRecords',
+      'openForExport',
+      'openStore',
+    ]);
   });
 
   it.each([
@@ -195,7 +200,7 @@ describe('AKB pilot stores (T16148)', () => {
     data: { body },
   });
   const heron = note('heron', 'The heron waits by the river.');
-  const { openStore, AkbError } = loadAkbEngine('akb');
+  const { openStore, openForExport, AkbError } = loadAkbEngine('akb');
   let home: string;
   let folder: string;
 
@@ -224,12 +229,12 @@ describe('AKB pilot stores (T16148)', () => {
 
   it('writes a store, then reads it again read-only', async () => {
     const path = join(folder, 'round-trip.db');
-    const store = await openStore(path);
+    const store = await openForExport(path);
     const receipt = await store.submit(actor, { ops: [heron], reason: 'Synthetic test' });
     await store.close();
     expect(receipt.status).toBe('published');
 
-    const reader = await openStore(path, { readOnly: true });
+    const reader = await openStore(path);
     try {
       const entry = await reader.get(actor, 'notes.heron');
       expect(entry?.data).toEqual({ body: 'The heron waits by the river.' });
@@ -249,14 +254,14 @@ describe('AKB pilot stores (T16148)', () => {
   it('answers a search from the saved index without loading the store', async () => {
     const path = join(folder, 'indexed.db');
     const names = [...'abcdefgh'].flatMap((a) => [...'klmno'].map((b) => `${a}${b}`));
-    const store = await openStore(path);
+    const store = await openForExport(path);
     const ops = [heron, ...names.map((name) => note(name, `Plain text about ${name}.`))];
     await store.submit(actor, { ops, reason: 'Synthetic test' });
     const index = await store.searchIndex(actor);
     await store.close();
     expect(index).not.toBeNull();
 
-    const reader = await openStore(path, { readOnly: true });
+    const reader = await openStore(path);
     const all = vi.spyOn(StatementSync.prototype, 'all');
     /** The keys found, and the most rows that one statement read for them. */
     const search = async (opts: { index?: typeof index }) => {
@@ -294,8 +299,8 @@ describe('AKB pilot stores (T16148)', () => {
     foreignDb(path, tables, journal);
     const before = state();
     expect(before.map(({ name }) => name)).toEqual(['cleo.db']);
+    await expect(openForExport(path)).rejects.toThrow('is not an AKB store');
     await expect(openStore(path)).rejects.toThrow('is not an AKB store');
-    await expect(openStore(path, { readOnly: true })).rejects.toThrow('is not an AKB store');
     expect(state()).toEqual(before);
     // The journal mode is part of the file, so this says that WAL was not turned on.
     const db = new DatabaseSync(path, { readOnly: true });
@@ -313,29 +318,57 @@ describe('AKB pilot stores (T16148)', () => {
     for (const end of ['', '-wal']) cpSync(source + end, path + end);
     db.close();
     const before = state();
+    await expect(openForExport(path)).rejects.toThrow('was not opened');
     await expect(openStore(path)).rejects.toThrow('was not opened');
-    await expect(openStore(path, { readOnly: true })).rejects.toThrow('was not opened');
     expect(state()).toEqual(before);
   });
 
-  it('opens a store again beside the empty -wal that a reader may leave', async () => {
+  it('opens a store again beside an empty -wal', async () => {
     const path = join(folder, 'again.db');
-    const store = await openStore(path);
+    const store = await openForExport(path);
     await store.submit(actor, { ops: [heron], reason: 'Synthetic test' });
     await store.close();
     writeFileSync(`${path}-wal`, '');
     for (const _ of ['first', 'second']) {
-      const reader = await openStore(path, { readOnly: true });
+      const reader = await openStore(path);
       expect((await reader.get(actor, 'notes.heron'))?.rev).toBe(1);
       await reader.close();
     }
+  });
+
+  it('opens for reading unless an export asks to write', async () => {
+    const path = join(folder, 'plain.db');
+    await expect(openStore(path)).rejects.toThrow('There is no AKB store');
+    expect(readdirSync(home)).toEqual([]);
+
+    const store = await openForExport(path);
+    await store.submit(actor, { ops: [heron], reason: 'Synthetic test' });
+    await store.close();
+    const before = state();
+    expect(before.map(({ name }) => name)).toEqual(['plain.db']);
+
+    await expect(openStore(join(folder, 'missing.db'))).rejects.toThrow('There is no AKB store');
+    // The type has no submit, so this goes round it to reach the database.
+    const reader = (await openStore(path)) as AkbStore;
+    try {
+      expect((await reader.get(actor, 'notes.heron'))?.rev).toBe(1);
+      const ops = [note('egret', 'The egret stands in the reeds.')];
+      await expect(reader.submit(actor, { ops, reason: 'Synthetic test' })).rejects.toThrow(
+        /read-?only/i,
+      );
+      expect(await reader.get(actor, 'notes.egret')).toBeNull();
+      expect(state()).toEqual(before);
+    } finally {
+      await reader.close();
+    }
+    expect(state()).toEqual(before);
   });
 
   it('refuses a pilot folder that is a link and makes nothing behind it', async () => {
     const outside = tempDir();
     symlinkSync(outside, folder, 'junction');
     for (const path of [join(folder, 'cleo.db'), join(outside, 'cleo.db')]) {
-      await expect(openStore(path), path).rejects.toThrow('is a link');
+      await expect(openForExport(path), path).rejects.toThrow('is a link');
     }
     expect(readdirSync(outside)).toEqual([]);
   });
@@ -349,7 +382,7 @@ describe('AKB pilot stores (T16148)', () => {
     for (const value of [undefined, '', usual, link]) {
       vi.stubEnv('CLEO_HOME', value);
       const path = join(value || usual, 'akb-pilot', 'new.db');
-      await expect(openStore(path), String(value)).rejects.toThrow('default CLEO home');
+      await expect(openForExport(path), String(value)).rejects.toThrow('default CLEO home');
     }
     expect(existsSync(join(usual, 'akb-pilot'))).toBe(false);
   });
@@ -359,7 +392,7 @@ describe('AKB pilot stores (T16148)', () => {
     ['override', true],
     ['correct', true],
   ])('refuses an update that sets %s and takes one that does not', async (field, value) => {
-    const store = await openStore(join(folder, 'updates.db'));
+    const store = await openForExport(join(folder, 'updates.db'));
     try {
       const reason = 'Synthetic test';
       await store.submit(actor, { ops: [heron], reason });
@@ -388,8 +421,8 @@ describe('AKB pilot stores (T16148)', () => {
     mkdirSync(folder);
     symlinkSync(target, join(folder, 'soft.db'));
     linkSync(target, join(folder, 'hard.db'));
-    await expect(openStore(join(folder, 'soft.db'))).rejects.toThrow('is a link or a folder');
-    await expect(openStore(join(folder, 'hard.db'))).rejects.toThrow('is not an AKB store');
+    await expect(openForExport(join(folder, 'soft.db'))).rejects.toThrow('is a link or a folder');
+    await expect(openForExport(join(folder, 'hard.db'))).rejects.toThrow('is not an AKB store');
     expect(readFileSync(target).equals(before)).toBe(true);
   });
 
@@ -403,17 +436,15 @@ describe('AKB pilot stores (T16148)', () => {
       join(folder, '..', 'new.db'),
       join(folder, 'away', 'new.db'),
     ]) {
-      await expect(openStore(path), path).rejects.toThrow('is outside');
+      await expect(openForExport(path), path).rejects.toThrow('is outside');
     }
     for (const path of ['', ':memory:', `file:${join(folder, 'new.db')}`]) {
-      await expect(openStore(path), path).rejects.toThrow('needs the path of a file');
+      await expect(openForExport(path), path).rejects.toThrow('needs the path of a file');
     }
     for (const name of ['a?b.db', 'a#b.db', 'a%62.db']) {
-      await expect(openStore(join(folder, name)), name).rejects.toThrow('cannot hold');
+      await expect(openForExport(join(folder, name)), name).rejects.toThrow('cannot hold');
     }
-    await expect(openStore(join(folder, 'new.db'), { readOnly: true })).rejects.toThrow(
-      'There is no AKB store',
-    );
+    await expect(openStore(join(folder, 'new.db'))).rejects.toThrow('There is no AKB store');
     expect(readdirSync(outside)).toEqual([]);
     expect(readdirSync(home)).toEqual(['akb-pilot']);
     expect(readdirSync(folder)).toEqual(['away']);

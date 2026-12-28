@@ -233,19 +233,21 @@ export interface AkbEngineError extends Error {
   readonly detail?: unknown;
 }
 
-/** How to open a store. */
-export interface AkbOpenOptions {
-  readonly readOnly?: boolean;
+/** How the export opens a store. */
+export interface AkbExportOptions {
   /** Kinds of its own, as plain data with JSON Schema fields. */
   readonly schema?: Readonly<Record<string, unknown>>;
 }
 
 /** What the loader hands out. The engine's own way to open any file is not part of it. */
 export interface AkbPilotEngine {
-  /** Opens a store in the pilot's own folder, and nowhere else. */
-  openStore(path: string, opts: AkbOpenOptions & { readonly readOnly: true }): Promise<AkbReader>;
-  /** Without `readOnly`, a store that does not exist yet is made. */
-  openStore(path: string, opts?: AkbOpenOptions): Promise<AkbStore>;
+  /**
+   * Opens a finished store in the pilot's own folder, read-only and leaving no
+   * file behind. Open it again to see what a later export wrote.
+   */
+  openStore(path: string): Promise<AkbReader>;
+  /** For the synthetic export alone: opens a store there to write it, and makes a missing one. */
+  openForExport(path: string, opts?: AkbExportOptions): Promise<AkbStore>;
   /** Previews a batch. Pass the digest of the preview as `apply` to file it. */
   importRecords(
     store: AkbStore,

@@ -9,9 +9,9 @@
  *
  * The engine opens SQLite itself, outside `openCleoDb`, and the database-open
  * lints cannot see that in minified code. A writable open adds tables, and its
- * first use turns on WAL for good. So `openStore` is all that is handed out: it
- * opens only files in the pilot's folder that hold nothing but AKB tables, and
- * never in the default CLEO home.
+ * first use turns on WAL for good. So only `openStore`, which reads, and
+ * `openForExport`, which writes, are handed out. Both open only files in the
+ * pilot's folder that hold nothing but AKB tables, and never in the default CLEO home.
  *
  * What still gets round it: a file or folder swapped between the check and the
  * open, foreign tables added to a store that is already open, and code that
@@ -29,8 +29,9 @@ import { createRequire, isBuiltin, registerHooks } from 'node:module';
 import { basename, dirname, join, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import type {
-  AkbOpenOptions,
+  AkbExportOptions,
   AkbPilotEngine,
+  AkbReader,
   AkbStore,
 } from '@cleocode/contracts/memory/akb-engine.js';
 
@@ -50,7 +51,7 @@ interface Driver {
 
 /** What the vendored file exports. Never handed out: `sqlite` opens any file. */
 interface VendoredEngine extends Pick<AkbPilotEngine, 'importRecords' | 'AkbError'> {
-  readonly Akb: { open(driver: Driver, opts: Pick<AkbOpenOptions, 'schema'>): Promise<AkbStore> };
+  readonly Akb: { open(driver: Driver, opts: AkbExportOptions): Promise<AkbStore> };
   sqlite(path: string, opts: { readOnly: boolean }): Driver;
 }
 
@@ -113,7 +114,7 @@ function runCheckedBytes(): VendoredEngine {
 }
 
 /** The real path of a store in the pilot's folder, and whether the file is there. */
-function locateStore(home: string, path: string, readOnly: boolean) {
+function locateStore(home: string, path: string, forExport: boolean) {
   if (path === '' || path === ':memory:' || path.toLowerCase().startsWith('file:')) {
     throw new Error(`An AKB store needs the path of a file, not "${path}".`);
   }
@@ -122,7 +123,7 @@ function locateStore(home: string, path: string, readOnly: boolean) {
   if (lstatSync(folder, { throwIfNoEntry: false })?.isSymbolicLink()) {
     throw new Error(`${folder} is a link. AKB stores need a real folder.`);
   }
-  if (!readOnly) mkdirSync(folder, { recursive: true, mode: 0o700 });
+  if (forExport) mkdirSync(folder, { recursive: true, mode: 0o700 });
   let root: string;
   let parent: string;
   try {
@@ -135,8 +136,8 @@ function locateStore(home: string, path: string, readOnly: boolean) {
   const file = join(root, basename(asked));
   const stat = lstatSync(file, { throwIfNoEntry: false });
   if (stat && !stat.isFile()) throw new Error(`${asked} is a link or a folder, not an AKB store.`);
-  if (!stat && readOnly) throw new Error(`There is no AKB store at ${asked}.`);
-  // The check opens the path as a URI, where these would lead to another file.
+  if (!stat && !forExport) throw new Error(`There is no AKB store at ${asked}.`);
+  // The check and the reader open the path as a URI, where these would lead to another file.
   if (/[?#%]/.test(file))
     throw new Error(`The path of an AKB store cannot hold ?, # or %: ${file}`);
   return { file, exists: stat !== undefined };
@@ -162,11 +163,8 @@ function guardUpdates(store: AkbStore, AkbError: VendoredEngine['AkbError']): Ak
   return store;
 }
 
-async function openStore(
-  engine: VendoredEngine,
-  path: string,
-  { readOnly = false, schema }: AkbOpenOptions = {},
-): Promise<AkbStore> {
+/** The real path of a store that is safe to open. Changes nothing, but makes the folder for an export. */
+async function checkStore(path: string, forExport: boolean): Promise<string> {
   const [{ canonicalizePath, getCleoHome, getDefaultCleoHome }, { openCleoDbImmutable }] =
     await Promise.all([import('@cleocode/paths'), import('../../store/open-cleo-db.js')]);
   const home = getCleoHome();
@@ -176,10 +174,10 @@ async function openStore(
       `The AKB pilot does not run in the default CLEO home, ${home}. Set CLEO_HOME to another folder.`,
     );
   }
-  const { file, exists } = locateStore(home, path, readOnly);
+  const { file, exists } = locateStore(home, path, forExport);
   if (exists) {
     // An immutable open leaves no files behind, but does not see what is in a -wal.
-    // A reader may leave an empty one, which holds nothing to miss.
+    // An empty one holds nothing to miss.
     if (lstatSync(`${file}-wal`, { throwIfNoEntry: false })?.size) {
       throw new Error(
         `${file} was not opened: it is in use or was not closed, as ${file}-wal is not empty.`,
@@ -201,13 +199,37 @@ async function openStore(
       snapshot.close();
     }
   }
-  const driver = engine.sqlite(file, { readOnly });
+  return file;
+}
+
+async function attach(
+  engine: VendoredEngine,
+  driver: Driver,
+  opts: AkbExportOptions,
+): Promise<AkbStore> {
   try {
-    return guardUpdates(await engine.Akb.open(driver, { schema }), engine.AkbError);
+    return await engine.Akb.open(driver, opts);
   } catch (error) {
     await driver.close();
     throw error;
   }
+}
+
+async function openStore(engine: VendoredEngine, path: string): Promise<AkbReader> {
+  const file = await checkStore(path, false);
+  // Immutable, because a plain read-only open of a WAL database makes -wal and -shm files.
+  const uri = `${pathToFileURL(file).href}?immutable=1`;
+  return attach(engine, engine.sqlite(uri, { readOnly: true }), {});
+}
+
+async function openForExport(
+  engine: VendoredEngine,
+  path: string,
+  { schema }: AkbExportOptions = {},
+): Promise<AkbStore> {
+  const file = await checkStore(path, true);
+  const store = await attach(engine, engine.sqlite(file, { readOnly: false }), { schema });
+  return guardUpdates(store, engine.AkbError);
 }
 
 let engine: VendoredEngine | undefined;
@@ -224,7 +246,7 @@ let engine: VendoredEngine | undefined;
  * @example
  * ```ts
  * const { openStore } = loadAkbEngine('akb');
- * const reader = await openStore(path, { readOnly: true });
+ * const reader = await openStore(path);
  * ```
  */
 export function loadAkbEngine(backend: string | undefined): AkbPilotEngine {
@@ -234,7 +256,8 @@ export function loadAkbEngine(backend: string | undefined): AkbPilotEngine {
   engine ??= runCheckedBytes();
   const vendored = engine;
   return {
-    openStore: (path: string, opts?: AkbOpenOptions) => openStore(vendored, path, opts),
+    openStore: (path) => openStore(vendored, path),
+    openForExport: (path, opts) => openForExport(vendored, path, opts),
     importRecords: vendored.importRecords,
     AkbError: vendored.AkbError,
   };
