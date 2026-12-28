@@ -195,6 +195,8 @@ export interface MemoryTableProof {
   readonly rows: number;
   /** Rows of those that were held, of which nothing is proven. */
   readonly held: number;
+  /** Rows read back from the backend. */
+  readonly copied: number;
   /** Digest of the SQLite rows that should have been carried. */
   readonly sourceDigest: string;
   /** Digest of the rows the backend holds. Equal to `sourceDigest` when proven. */

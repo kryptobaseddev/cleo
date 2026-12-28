@@ -4,6 +4,11 @@
  * rows come from the file alone, their digests from the snapshot (T16117), and
  * who may read them is tried out as callers who may and may not.
  *
+ * What an entry should say beyond its row does come from the plan that wrote the
+ * file: its audience, dates, successor and the ends of a tie. So this finds
+ * where the file departs from the plan, not where the plan is wrong. For that,
+ * `__tests__/akb-plan.test.ts` states them by hand.
+ *
  * @task T16181
  * @epic T14723
  * @see docs store `akb-memory-pilot-design`
@@ -37,6 +42,8 @@ interface StoredEntry {
   readonly title: string;
   readonly audience: string;
   readonly data: Readonly<Record<string, unknown>>;
+  /** No tags, no pin and no override, as the export sets none. */
+  readonly plain: boolean;
   readonly periods: ReadonlyArray<readonly [from: string, to: string]>;
   readonly successor?: string;
 }
@@ -88,6 +95,7 @@ async function storedEntries(reader: AkbReader): Promise<Map<string, StoredEntry
       title: String(revision.title),
       audience: String(revision.audience),
       data: JSON.parse(String(revision.data)),
+      plain: revision.tags === '[]' && revision.pinned === 0 && revision.layer === 0,
       periods: applies,
       ...(successor === undefined ? {} : { successor }),
     });
@@ -143,6 +151,7 @@ function differences(entry: MemoryAkbEntry, stored: StoredEntry, space: string):
     ...changedColumns(entry.row, heldRow(stored)).map((column) => `${column} was changed`),
     ...fields.map((field) => `the entry's ${field} was changed`),
     ...(stored.kind === entry.kind && stored.title === entry.title ? [] : ['is another kind']),
+    ...(stored.plain ? [] : ['has a tag, a pin or an override']),
     ...(period?.[0] === entry.from && period[1] === (entry.to ?? NO_END) && more.length === 0
       ? []
       : ['applies at another time']),
@@ -254,6 +263,7 @@ export async function proveMemoryAkb(
     tables[table] = {
       rows: carried.rows,
       held: held.length,
+      copied: copies.get(table)?.length ?? 0,
       sourceDigest: carried.digest,
       copyDigest,
     };
