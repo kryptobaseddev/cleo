@@ -1432,8 +1432,7 @@ async function checkConversation(
     const self = { session, tasks: await leasedTasks(db, session.id) };
     const reason = `This conversation is bound to session ${describeHolder(self)}, but ${rivals.map(describeHolder).join(' and ')} had it first and is still active, so CLEO cannot tell which one you are.`;
     const fix = `${rivals.map((h) => `To act as ${h.session.id}, run 'cleo session resume ${h.session.id}'.`).join(' ')} To act as ${session.id}, put 'export ${name ? `CLEO_AGENT_ID=${shellQuote(name)} ` : ''}CLEO_SESSION_ID=${session.id}' before every cleo command.`;
-    if (options.writeOperation)
-      refuseUnbound(options.writeOperation, `Cannot ${options.writeOperation}: ${reason}`, fix);
+    if (options.writeOperation) refuseUnbound(`Cannot ${options.writeOperation}: ${reason}`, fix);
     // @sync-invariant none:local-only a read only reports the machine-local binding in dispute
     pushWarning({ code: 'W_SESSION_DISPUTED', message: `${reason} ${fix}` });
   } else if (options.writeOperation && (name || mark === CONVERSATION_AFTER_CRASH)) {
@@ -2426,7 +2425,7 @@ async function closeCopy(sessionId: string, root: string): Promise<string> {
   return `${sessionId} runs in pid ${bindingProcess(holder)?.pid}. If that one is only a copy of this conversation, close it, then repeat this command. `;
 }
 
-function refuseUnbound(operation: string, reason: string, fix: string): never {
+function refuseUnbound(reason: string, fix: string): never {
   // @sync-invariant none:local-only the caller cannot prove ownership of the local session
   throw new CleoError(ExitCode.SESSION_UNBOUND, reason, {
     fix,
@@ -2538,7 +2537,6 @@ async function refuseUnboundWrite(
         : `To continue as ${id}, run '${forgetInheritedSession()}cleo session resume ${id}'.`;
     const ways = (await Promise.all(shown.map(way))).join(' ');
     refuseUnbound(
-      operation,
       `${reason} An earlier session can be continued here: ${named}.`,
       `${ways} ${separate}`,
     );
@@ -2547,7 +2545,6 @@ async function refuseUnboundWrite(
   if (beside.length > 0) {
     const named = (await Promise.all(beside.slice(-3).map(describe))).join('; ');
     refuseUnbound(
-      operation,
       `${reason} This program has a session of another conversation, which may still be running, so it is not taken over: ${named}.`,
       `${wayBackInProcess(beside.slice(-3))}${separate}`,
     );
@@ -2555,12 +2552,11 @@ async function refuseUnboundWrite(
   if (live.length > 0) {
     const named = (await Promise.all(live.slice(-3).map(describe))).join('; ');
     refuseUnbound(
-      operation,
       `${reason} The same agent has a session in another conversation, which may still be running: ${named}.`,
       `${(await Promise.all(live.slice(-3).map((s) => closeCopy(s.id, root)))).join('')}${await wayBack(root)}${separate}`,
     );
   }
-  refuseUnbound(operation, reason, await sessionUnboundFix(root));
+  refuseUnbound(reason, await sessionUnboundFix(root));
 }
 
 /**
@@ -2589,7 +2585,6 @@ async function checkSessionJoin(
     if (reported && other?.status !== 'active') return;
     if (other && (await boundConversations(other.id, root)).includes(provider.key)) return;
     refuseUnbound(
-      'use the session',
       `Cannot act in session ${sessionId}: AgentMBX has this conversation joined to ${other ? `session ${other.id}, which is still active` : 'another conversation'}.`,
       `${other && (await callerMayTake(other, root)) ? `To act as ${other.id}, run '${forgetInheritedSession()}cleo session resume ${other.id}'. ` : ''}To act as ${sessionId} without asking AgentMBX, put 'export CLEO_AGENTMBX_DISABLE=1' before every cleo command in this conversation.`,
     );
@@ -2786,13 +2781,11 @@ export async function bindResumedSession(
     !(await isOneOfItsConversations(sessionId, root, keys))
   )
     refuseUnbound(
-      'resume',
       `Cannot resume session ${sessionId}: another conversation just resumed it.`,
       `Continue in that conversation. ${await closeCopy(sessionId, root)}To work separately, ${await startOwnSession()}`,
     );
   if (await isResumeLost(sessionId, root, keys))
     refuseUnbound(
-      'resume',
       `Cannot resume session ${sessionId}: ps does not show your own process, so it cannot be recorded and the next command would not find the session. Nothing was written.`,
       `${continueById(sessionId)}, beginning with 'cleo session resume ${sessionId}'.`,
     );
@@ -2854,7 +2847,6 @@ export async function checkSessionSelection(
   if (connection) {
     if (connection !== session.id)
       refuseUnbound(
-        `${operation} the session`,
         sessionUnboundMessage(`${operation} the session`),
         await sessionUnboundFix(root),
       );
@@ -2868,7 +2860,6 @@ export async function checkSessionSelection(
     // Preserve the duplicate-holder diagnostic for an explicitly requested resume.
     if (operation === 'end')
       refuseUnbound(
-        `end session ${session.id}`,
         `Cannot end session ${session.id}: it belongs to another agent or conversation.`,
         (await callerMayTake(session, root)) === 'resume'
           ? `Its conversation is gone. If it is yours, run 'cleo session resume ${session.id} && cleo session end'.`
@@ -2889,7 +2880,6 @@ export async function checkSessionSelection(
         : '';
     // Never advise the resume that was just refused.
     refuseUnbound(
-      operation,
       reason,
       `${later}Continue in the conversation that runs ${session.id}${splitTerminalKeys(keys).provider ? '' : `, or set CLEO_SESSION_ID=${session.id} in a script of that session`}. ${await closeCopy(session.id, root)}To work separately, ${await startOwnSession()}`,
     );
@@ -4202,7 +4192,6 @@ export async function resolveBoundSession(
               ? `If ${envId} is your second session, put 'env -u CLEO_AGENT_ID' before this command. `
               : '';
           refuseUnbound(
-            `${options.writeOperation} as ${envId}`,
             unchecked
               ? `Cannot ${options.writeOperation} as ${envId}: another conversation had this session, and CLEO cannot check whether it still runs.`
               : sessionUnboundMessage(`${options.writeOperation} as ${envId}`),
