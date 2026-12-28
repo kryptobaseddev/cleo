@@ -1,22 +1,22 @@
 /**
- * Nothing that ships imports the AKB engine loader, so nothing loads it at
- * startup (T16148). The pilot's export adds itself here when it lands, and must
- * then be reached only by a lazy import.
+ * Nothing that ships imports the AKB engine loader or the export that uses it,
+ * so nothing loads them at startup (T16148, T16181).
  *
  * @task T16148
+ * @task T16181
  */
 
 import { execFileSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { expect, it } from 'vitest';
 
-it('the loader and its types are named by no other source file', () => {
+function shippedFilesNaming(pattern: string): string[] {
   const files = execFileSync(
     'git',
     [
       'grep',
       '-lE',
-      'akb-engine|engine-file',
+      pattern,
       '--',
       ':(glob)packages/*/src/**',
       ':(glob)packages/*/bin/**',
@@ -24,8 +24,23 @@ it('the loader and its types are named by no other source file', () => {
     ],
     { cwd: fileURLToPath(new URL('../../../../../../', import.meta.url)), encoding: 'utf8' },
   );
-  expect(files.trim().split('\n')).toEqual([
+  return files.trim().split('\n');
+}
+
+it('the loader and its types are named by the export alone', () => {
+  expect(shippedFilesNaming('akb-engine|engine-file')).toEqual([
     'packages/contracts/src/memory/akb-engine.ts',
     'packages/core/src/memory/pilot/akb-engine.ts',
+    'packages/core/src/memory/pilot/akb-export.ts',
+    'packages/core/src/memory/pilot/akb-proof.ts',
+  ]);
+});
+
+it('the export is named by no file outside the pilot', () => {
+  const files = shippedFilesNaming('memory/pilot|/pilot/');
+  // Types, which name core's modules in a comment only.
+  expect(files.filter((file) => !file.startsWith('packages/core/src/memory/pilot/'))).toEqual([
+    'packages/contracts/src/memory/akb-engine.ts',
+    'packages/contracts/src/memory/table-plan.ts',
   ]);
 });
