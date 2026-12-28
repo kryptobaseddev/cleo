@@ -258,7 +258,7 @@ export async function convertStickyToSessionNote(
           success: false,
           error: {
             code: 'E_SESSION_UNBOUND',
-            message: `${sessionUnboundMessage('convert the sticky note into a session note')} ${sessionUnboundFix()}`,
+            message: `${sessionUnboundMessage('convert the sticky note into a session note')} ${await sessionUnboundFix(projectRoot)}`,
           },
         };
       }

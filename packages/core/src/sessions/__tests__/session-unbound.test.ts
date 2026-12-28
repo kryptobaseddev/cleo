@@ -161,6 +161,135 @@ describe('unbound callers (T12500)', () => {
     expect(await statusOf(sessionB)).toBe('active');
   });
 
+  it('T16178: the fix names the way back first, and never a session whose program runs', async () => {
+    const { readProcessEntry } = await import('../terminal-identity.js');
+    const runIn = (id: string, conversation: string, pid: number, startedAt = 'gone') =>
+      bindTerminalToSession(id, tempDir, [
+        {
+          key: `harness:claude:${pid}@${startedAt}|env:CLAUDE_CODE_SESSION_ID=${conversation}`,
+          source: 'process',
+          kind: 'harness',
+        },
+      ]);
+    const fixes = () =>
+      inTerminal(TERMINAL_C, async () => {
+        const write = await requireBoundSession('test', tempDir).catch((e: CleoError) => e);
+        const status = await sessionStatus(tempDir);
+        return [(write as CleoError).fix, (status.data as { fix?: string }).fix];
+      });
+    const own = 'To work in a session of your own';
+
+    const live = await inTerminal(TERMINAL_A, () =>
+      startSession(tempDir, { scope: 'global', name: 'live' }),
+    );
+    await runIn(live.id, 'claude-aaaa', process.pid, readProcessEntry(process.pid)?.startedAt);
+    for (const fix of await fixes()) {
+      expect(fix?.startsWith(own)).toBe(true);
+      expect(fix).not.toContain(live.id);
+    }
+    const gone = await inTerminal({ CLAUDE_CODE_SESSION_ID: 'claude-gone' }, () =>
+      startSession(tempDir, { scope: 'global', name: 'gone' }),
+    );
+    await runIn(gone.id, 'claude-gone', 999_999_999);
+    for (const fix of await fixes()) {
+      // One plain command, before any advice to start another session.
+      expect(/'([^']+)'/.exec(fix ?? '')?.[1]).toBe(`cleo session resume ${gone.id}`);
+      expect(fix).toContain('cleo session start');
+      expect(fix).not.toContain(live.id);
+    }
+    await startIn({ TERM_SESSION_ID: 'w0t1p0:QUIET' }, 'quiet');
+    // The write already names the one session proven gone; the status names the list of both.
+    expect((await fixes()).map((fix) => /'([^']+)'/.exec(fix ?? '')?.[1])).toEqual([
+      `cleo session resume ${gone.id}`,
+      'cleo session list --status active',
+    ]);
+  });
+
+  const first = (fix?: string) => /'([^']+)'/.exec(fix ?? '')?.[1];
+
+  it('T16178: a session without any record is unknown, named after the own start and only without a living lead', async () => {
+    const { readProcessEntry } = await import('../terminal-identity.js');
+    const { getTaskAccessor } = await import('../../store/data-accessor.js');
+    const accessor = await getTaskAccessor(tempDir);
+    const at = new Date().toISOString();
+    for (const id of ['ses_20260101000000_aaaaaa', 'ses_20260101000100_bbbbbb'])
+      await accessor.upsertSingleSession({
+        id,
+        name: id,
+        status: 'active',
+        scope: { type: 'global' },
+        taskWork: { taskId: null, setAt: null },
+        startedAt: at,
+        lastActivity: at,
+      });
+    const lead = 'ses_20260101000100_bbbbbb';
+    const fix = () =>
+      inTerminal(
+        TERMINAL_C,
+        async () => ((await sessionStatus(tempDir)).data as { fix?: string }).fix,
+      );
+    expect(first(await fix())).toContain('cleo session start');
+    expect(await fix()).toContain('cleo session list --status active');
+
+    const none = { tasks: [], prs: [], workers: [], jobs: [], mail: [], openPrHeads: [] };
+    const omitted = { tasks: 0, prs: 0, workers: 0, jobs: 0, mail: 0, openPrHeads: 0 };
+    await accessor.setMetaValue('lead_checkpoint', {
+      ...{ version: 1, phase: 'active', at, externalAt: null },
+      ...{ sessionId: lead, agent: 'lead', officeEpoch: null, taskId: null, intent: null },
+      ...{ ...none, omitted, warnings: [] },
+    });
+    expect(await fix()).toContain('cleo session list --status active');
+    await bindTerminalToSession(lead, tempDir, [
+      {
+        key: `harness:claude:${process.pid}@${readProcessEntry(process.pid)?.startedAt}|env:CLAUDE_CODE_SESSION_ID=claude-lead`,
+        source: 'process',
+        kind: 'harness',
+      },
+    ]);
+    expect(first(await fix())).toContain('cleo session start');
+    expect(await fix()).not.toContain('cleo session list');
+  });
+
+  it.each([
+    ['of another agent', 'someone-else'],
+    ['without an agent name', undefined],
+  ])('T16178: an inherited id of an ended session leaves the plain resume first, for a caller %s', async (_, agent) => {
+    const gone = await inTerminal({ CLAUDE_CODE_SESSION_ID: 'claude-gone' }, () =>
+      startSession(tempDir, { scope: 'global', name: 'gone' }),
+    );
+    await bindTerminalToSession(gone.id, tempDir, [
+      {
+        key: 'harness:claude:999999999@gone|env:CLAUDE_CODE_SESSION_ID=claude-gone',
+        source: 'process',
+        kind: 'harness',
+      },
+    ]);
+    const old = await startIn(TERMINAL_B, 'agent-b');
+    await inTerminal(TERMINAL_B, () => sessionEnd(tempDir));
+    expect(await statusOf(old)).toBe('ended');
+    const caller = {
+      CLAUDE_CODE_SESSION_ID: 'claude-new',
+      ...(agent && { CLEO_AGENT_ID: agent }),
+    };
+    const inherited = { ...caller, CLEO_SESSION_ID: old };
+    const write = await inTerminal(inherited, () =>
+      requireBoundSession('test', tempDir).catch((e: CleoError) => e),
+    );
+    const fix = (write as CleoError).fix;
+    expect(first(fix)).toBe(`cleo session resume ${gone.id}`);
+    expect(fix).toContain("put 'unset CLEO_SESSION_ID' before every later cleo command");
+    if (agent) {
+      const end = await inTerminal(inherited, () => sessionEnd(tempDir));
+      expect(end.error?.code).toBe('E_SESSION_UNBOUND');
+      expect(first(end.error?.fix)).toBe(`cleo session resume ${gone.id}`);
+    }
+    // The advice works as printed: the resume with the id still set, the next write without it.
+    expect((await inTerminal(inherited, () => sessionResume(tempDir, gone.id))).success).toBe(true);
+    expect((await inTerminal(caller, () => requireBoundSession('test', tempDir)))?.id).toBe(
+      gone.id,
+    );
+  });
+
   it('decisions from an unbound terminal are refused, not filed under the newest session', async () => {
     await startIn(TERMINAL_A, 'agent-a');
     await startIn(TERMINAL_B, 'agent-b');

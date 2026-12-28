@@ -2408,6 +2408,15 @@ function forgetInheritedSession(): string {
 }
 
 /**
+ * The resume of a session as one plain command (T16178). An inherited id of an ended session still
+ * hides an older one from later commands, so forgetting it is said apart from the command.
+ */
+function resumeCommand(id: string): string {
+  const inherited = forgetInheritedSession().replace(/ && $/, '');
+  return `run 'cleo session resume ${id}'${inherited && `, and put '${inherited}' before every later cleo command`}`;
+}
+
+/**
  * Which process keeps the caller out of an active session, and how to go on when that one is only
  * a copy (T15997). Empty when no recorded process runs, or it is the caller's own.
  */
@@ -2426,13 +2435,9 @@ async function closeCopy(sessionId: string, root: string): Promise<string> {
   return `${sessionId} runs in pid ${bindingProcess(holder)?.pid}. If that one is only a copy of this conversation, close it, then repeat this command. `;
 }
 
-function refuseUnbound(
-  operation: string,
-  reason = sessionUnboundMessage(operation),
-  fix = sessionUnboundFix(),
-): never {
+function refuseUnbound(operation: string, reason: string | undefined, fix: string): never {
   // @sync-invariant none:local-only the caller cannot prove ownership of the local session
-  throw new CleoError(ExitCode.SESSION_UNBOUND, reason, {
+  throw new CleoError(ExitCode.SESSION_UNBOUND, reason ?? sessionUnboundMessage(operation), {
     fix,
     alternatives: [...SESSION_UNBOUND_ALTERNATIVES],
   });
@@ -2539,7 +2544,7 @@ async function refuseUnboundWrite(
     const way = async ({ id }: Session) =>
       (await isResumeLost(id, root, keys))
         ? `${continueById(id)}.`
-        : `To continue as ${id}, run '${forgetInheritedSession()}cleo session resume ${id}'.`;
+        : `To continue as ${id}, ${resumeCommand(id)}.`;
     const ways = (await Promise.all(shown.map(way))).join(' ');
     refuseUnbound(
       operation,
@@ -2561,10 +2566,10 @@ async function refuseUnboundWrite(
     refuseUnbound(
       operation,
       `${reason} The same agent has a session in another conversation, which may still be running: ${named}.`,
-      `${(await Promise.all(live.slice(-3).map((s) => closeCopy(s.id, root)))).join('')}${separate}`,
+      `${(await Promise.all(live.slice(-3).map((s) => closeCopy(s.id, root)))).join('')}${await wayBack(root)}${separate}`,
     );
   }
-  refuseUnbound(operation);
+  refuseUnbound(operation, undefined, await sessionUnboundFix(root));
 }
 
 /**
@@ -2856,7 +2861,8 @@ export async function checkSessionSelection(
 ): Promise<void> {
   const connection = getCurrentConnectionSessionId();
   if (connection) {
-    if (connection !== session.id) refuseUnbound(`${operation} the session`);
+    if (connection !== session.id)
+      refuseUnbound(`${operation} the session`, undefined, await sessionUnboundFix(root));
     return;
   }
   const keys = resolveTerminalKeys();
@@ -4207,7 +4213,7 @@ export async function resolveBoundSession(
               : undefined,
             own?.session.status === 'active' && own.session.id !== envId
               ? `${second}${envId} is another caller's session. To act as your own session ${own.session.id}, run '${forgetInheritedSession()}cleo session status', and unset the same variables before every later cleo command.`
-              : `${envId} is another caller's session. ${await closeCopy(envId, scope.worktreeRoot)}To act as your own, ${await startOwnSession()}`,
+              : `${byEnv.status === 'active' ? '' : await wayBack(scope.worktreeRoot)}${envId} is another caller's session. ${await closeCopy(envId, scope.worktreeRoot)}To act as your own, ${await startOwnSession()}`,
           );
         }
         return null;
@@ -4507,9 +4513,54 @@ export async function sessionHoldsStaleClaim(
   });
 }
 
-/** How to bind a caller to a session — shared by every E_SESSION_UNBOUND (T12500). */
-export function sessionUnboundFix(): string {
-  return `To work in a session of your own, ${ownSessionCommands(freshAgentName())} A script sets CLEO_SESSION_ID to the id of its own session. To return to a session you had, find its id with 'cleo session list --status active' and resume it.`;
+/**
+ * How to bind a caller to a session — shared by every E_SESSION_UNBOUND (T12500). The way back to
+ * a session on record that no living process holds comes first, as one plain command (T16178).
+ *
+ * @param cwd - Working directory for DB resolution.
+ * @returns The advice, with commands runnable as printed.
+ * @task T12500
+ */
+export async function sessionUnboundFix(cwd?: string): Promise<string> {
+  const root = cwd ?? getProjectRoot();
+  const back = await wayBack(root);
+  const own = `To work in a session of your own, ${ownSessionCommands(freshAgentName())} A script sets CLEO_SESSION_ID to the id of its own session.`;
+  if (back) return `${back}${own}`;
+  // What is left has a living holder, or no record at all: nobody can say whose it was.
+  return (await hasLivingLead(root))
+    ? own
+    : `${own} To return to a session you had, find its id with 'cleo session list --status active' and resume it.`;
+}
+
+/**
+ * The command back to an active session whose conversation or process is on record and not known
+ * to run. Empty when there is none; a session without any record is unknown, not left (T16178).
+ */
+async function wayBack(root: string): Promise<string> {
+  const t = schema.sessions;
+  const active = (await getDb(root))
+    .select({ id: t.id })
+    .from(t)
+    .where(eq(t.status, 'active'))
+    .all()
+    .map((row) => row.id);
+  const held = await sessionsHeldByBindings(active, root);
+  const recorded = await listSessionBindingKeys(active, root);
+  const free = active.filter((id) => recorded.has(id) && held.get(id) !== 'live-harness');
+  if (free.length === 0) return '';
+  const only = free.length === 1 && free[0] ? await getSession(free[0], root) : null;
+  // By id only with proof that its program is gone, and when the resume would accept this caller.
+  return only && (await isSessionProvenGone(only.id, root)) && (await callerMayTake(only, root))
+    ? `To return to session ${only.id}, which no running program holds, ${resumeCommand(only.id)}. `
+    : "To return to a session you had, run 'cleo session list --status active' and resume it by its id. ";
+}
+
+/** Whether a running program holds the session in the project's lead seat. */
+async function hasLivingLead(root: string): Promise<boolean> {
+  if (!(await hasActiveSession(root))) return false;
+  const { leadSeatSession } = await import('../sessions/role-guard.js');
+  const lead = await leadSeatSession(root);
+  return !!lead && (await sessionsHeldByBindings([lead], root)).get(lead) === 'live-harness';
 }
 
 /** Copy-paste remedies attached to every E_SESSION_UNBOUND (T12500). */
