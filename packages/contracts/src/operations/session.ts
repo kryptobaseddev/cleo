@@ -800,7 +800,10 @@ export interface SessionEndResult {
   seatReleased?: number;
   /** Registered jobs to re-arm in the next session, except those on hold (T15648). */
   rearm?: SessionEndRearmJob[];
-  /** Follow-up work that failed after the end committed (T15648). */
+  /**
+   * Follow-up work that failed after the end committed (T15648), and each mailbox left
+   * alone because nothing shows that it is this session's (T16293).
+   */
   warnings?: string[];
   /**
    * What became of the session's memory items (T15626); the session journal keeps

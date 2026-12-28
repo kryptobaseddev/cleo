@@ -1053,6 +1053,17 @@ describe('session end mailbox (T15648)', () => {
     success: true,
     data: { ended: true, mailbox: { state: 'released', name: MAILBOX } },
   };
+  /** Ended, and the reply names the mailbox nobody could place (T16293). */
+  const leftAlone = {
+    success: true,
+    data: {
+      ended: true,
+      mailbox: { state: 'unchecked', reason: expect.stringContaining(MAILBOX) },
+      warnings: expect.arrayContaining([
+        expect.stringMatching(new RegExp(`mailbox ${MAILBOX}, .* was left alone`)),
+      ]),
+    },
+  };
 
   it('refuses a different harness before ending the session or releasing its mailbox', async ({
     onTestFinished,
@@ -1108,16 +1119,36 @@ describe('session end mailbox (T15648)', () => {
     expect(box.released).toEqual([`${cli}:conv-1`]);
   });
 
-  it('refuses a mailbox named unlike the agent in a harness session it shares', async () => {
+  it('ends and leaves alone a mailbox named unlike the agent in a harness session it shares', async () => {
     exec('DELETE FROM session_terminal_bindings');
     vi.stubEnv('CLAUDE_CODE_SESSION_ID', undefined);
     bind('env:KIMI_CODE_SESSION_ID=conv-1|agent:lead', SID, 'agent');
     const box = agentmbx({ cli: 'kimi', session: 'conv-1' });
-    const failed = await sessionEnd(root, NOTE);
-    expect(failed).toMatchObject(refused);
-    expect(failed.error?.fix).toContain(BY_HAND);
+    expect(await sessionEnd(root, NOTE)).toMatchObject(leftAlone);
     expect(box.released).toEqual([]);
-    expect(await status()).toBe('active');
+    expect(await status()).toBe('ended');
+  });
+
+  // One harness process: the parent and its subagent share the provider session.
+  it.each([
+    ['named', `${KEY}|agent:lead`, 'agent', 'lead'],
+    ['unnamed', KEY, 'provider', null],
+  ])('T16293: ends a %s subagent and never releases the mailbox of its parent', async (_who, key, kind, agent) => {
+    const PARENT = 'ses_20261224000001_abcdef';
+    exec('DELETE FROM session_terminal_bindings');
+    await setAgent(PARENT, MAILBOX);
+    bind(`${KEY}|agent:${MAILBOX}`, PARENT, 'agent');
+    bind(key, SID, kind);
+    if (!agent) exec(`UPDATE tasks_sessions SET agent_identifier = NULL WHERE id = '${SID}'`);
+    const box = agentmbx();
+
+    expect(await sessionEnd(root, NOTE)).toMatchObject(leftAlone);
+
+    expect(box.released).toEqual([]);
+    expect(box.held).toBe(true);
+    expect(freshProcess()).toMatchObject({ status: 'ended', handoff: { note: NOTE }, saved: 0 });
+    const [parent] = await (await getTaskAccessor(root)).loadSessions({ id: PARENT });
+    expect(parent?.status).toBe('active');
   });
 
   it.each([
@@ -1235,13 +1266,10 @@ describe('session end mailbox (T15648)', () => {
     expect(await sessionEnd(root, NOTE)).toMatchObject(released);
   });
 
-  it('fails with a fix when nothing recorded says whose mailbox the harness holds', async () => {
+  it('ends with a warning when nothing recorded says whose mailbox the harness holds', async () => {
     exec('DELETE FROM session_terminal_bindings');
     const box = agentmbx();
-    const failed = await sessionEnd(root, NOTE);
-    expect(failed).toMatchObject(refused);
-    expect(failed.error?.fix).toContain(BY_HAND);
-    expect(failed.error?.fix).not.toMatch(BYPASS);
+    expect(await sessionEnd(root, NOTE)).toMatchObject(leftAlone);
     expect(box.released).toEqual([]);
   });
 

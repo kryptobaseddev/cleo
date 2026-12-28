@@ -1277,6 +1277,7 @@ async function endResolvedSession(
     mailbox = await releaseSessionMailbox(projectRoot, session, {
       pending: mailboxes,
       save: (claims) => save({ ...content, ...releases(), mailboxes: claims }),
+      warn: (message) => warnings.push(message),
     });
     if (mailbox.state === 'unresolved') {
       const lookup = mailbox.receiptId

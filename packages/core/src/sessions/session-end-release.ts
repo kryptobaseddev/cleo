@@ -68,6 +68,8 @@ export interface SessionMailboxOptions {
   pending?: readonly SessionMailboxClaim[];
   /** Persist the claims before a release, and the proof after it. */
   save: (claims: readonly SessionMailboxClaim[]) => Promise<void>;
+  /** Told of each mailbox left alone because nothing shows whose it is. */
+  warn?: (message: string) => void;
   /** AgentMBX adapter. Default: the real client. */
   port?: MailboxReleasePort;
   /** The caller's environment. Default `process.env`. */
@@ -109,8 +111,11 @@ function providerKeyOf(holder: { cli: string; session: string }): string | null 
  * caller's own harness counts only when `CLEO_SESSION_ID` names this session.
  * Teammates share one harness session, so a mailbox reached through a shared
  * one is released only when it carries this session's agent name. One that
- * another active session owns is left alone; one nobody can place is refused,
- * and so is a harness AgentMBX has no name for: whether it holds one is unknown.
+ * another active session owns or is named after is left alone. So is one nobody
+ * can place: a subagent reaches its parent's this way, and an end that waited
+ * for it would never finish, so it is never reported as released or not held but
+ * named in a warning (T16293). A harness AgentMBX has no name for is refused:
+ * whether it holds one is unknown.
  *
  * A mailbox counts as released only on a verified AgentMBX receipt for that
  * claim. One an interrupted end left behind that is now free, or held by a
@@ -129,7 +134,7 @@ function providerKeyOf(holder: { cli: string; session: string }): string | null 
 export async function releaseSessionMailbox(
   projectRoot: string,
   session: Pick<Session, 'id' | 'agentHandle' | 'agentIdentifier'>,
-  { pending = [], save, port, env = process.env }: SessionMailboxOptions,
+  { pending = [], save, warn, port, env = process.env }: SessionMailboxOptions,
 ): Promise<SessionEndMailbox> {
   const client = port ?? createAgentMbxClient();
   const rerun = `cleo session end --session ${session.id}`;
@@ -144,10 +149,6 @@ export async function releaseSessionMailbox(
   const refuse = (why: string, fix = defaultFix()): CleoError =>
     // @sync-invariant none:local-only the mailbox lives in AgentMBX; nothing in cleo.db was written
     new CleoError(ExitCode.GENERAL_ERROR, why, { fix });
-  const unresolved = (name: string, holder: { cli: string; session: string }): CleoError =>
-    refuse(
-      `cannot tell whether ${name}, held by ${holder.cli} session ${holder.session}, is this session's mailbox`,
-    );
   // Absent (or disabled), or never set up in this HOME: the failures that prove
   // there is no lease to release. A timeout does not, so it refuses. A lead record
   // naming a mailbox contradicts "never set up", so that refuses too.
@@ -191,10 +192,17 @@ export async function releaseSessionMailbox(
   }
   harnesses.sort((a, b) => Number(b.own) - Number(a.own));
 
+  /** Why each mailbox that is not this session's to release was left alone. */
   const foreign: string[] = [];
   const claimed = (name: string): boolean =>
     claims.some((claim) => claim.name === name && !claim.released);
-  /** Place a mailbox no record ties to this session: claim it, leave it, or refuse. */
+  /** Whether another active session goes by a mailbox's name. */
+  const namesake = async (name: string): Promise<boolean> =>
+    (await listSessions({ active: true }, projectRoot)).some(
+      (other) =>
+        other.id !== session.id && (other.agentHandle === name || other.agentIdentifier === name),
+    );
+  /** Place a mailbox no record ties to this session: claim it, or leave it alone. */
   const place = async (name: string, holder: { cli: string; session: string }): Promise<void> => {
     const key = providerKeyOf(holder);
     const owner = key && (await readProviderBinding(key, projectRoot));
@@ -204,12 +212,12 @@ export async function releaseSessionMailbox(
         return;
       }
     }
-    const namesake = (await listSessions({ active: true }, projectRoot)).some(
-      (other) =>
-        other.id !== session.id && (other.agentHandle === name || other.agentIdentifier === name),
-    );
-    // @sync-invariant none:local-only the mailbox lives in AgentMBX, outside cleo.db
-    if (!names.has(name) || namesake) throw unresolved(name, holder);
+    if (!names.has(name) || (await namesake(name))) {
+      const why = `mailbox ${name}, held by ${holder.cli} session ${holder.session}, was left alone: nothing shows that it is this session's`;
+      foreign.push(why);
+      warn?.(`The ${why}. It is still held.`);
+      return;
+    }
     claims.push({ name, cli: holder.cli, session: holder.session });
   };
 
@@ -236,8 +244,13 @@ export async function releaseSessionMailbox(
       throw refuse(`AgentMBX reports ${cli} session ${id} as ${state}, not as unbound`);
     }
     if (name === null || claimed(name)) continue;
-    if (own) claims.push({ name, ...holder });
-    else await place(name, holder);
+    // An unnamed subagent is bound to the harness itself, which holds its parent's mailbox (T16293).
+    const recorded = leads.some(
+      (lead) => lead.providerCli === cli && lead.providerSessionId === id,
+    );
+    if (own && (recorded || names.has(name) || !(await namesake(name)))) {
+      claims.push({ name, ...holder });
+    } else await place(name, holder);
   }
   // The agent's own mailbox, held through a harness the store never saw.
   for (const name of names) {
