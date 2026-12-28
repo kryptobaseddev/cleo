@@ -797,6 +797,21 @@ describe('who may start a goal (D001)', () => {
     });
   });
 
+  it.each([
+    ['CLAUDE_CODE_SESSION_ID', 'the project lead (cleo session board --lead'],
+    ['CODEX_THREAD_ID', 'session ses_auto can start'],
+  ])('names an implicit parent as the starter only when its harness (%s) proves its main agent', async (source, named) => {
+    await seed('ses_auto', undefined, undefined, { notes: [IMPLICIT_SESSION_NOTE] });
+    await bindTerminalToSession('ses_auto', root, [
+      { key: `env:${source}=other-1`, kind: 'provider', source },
+    ]);
+    await seed('ses_under', undefined, undefined, { parentSessionId: 'ses_auto' });
+    expect(await startAs('ses_under')).toMatchObject({
+      success: false,
+      error: { message: expect.stringContaining(named) },
+    });
+  });
+
   describe("a conversation's own agent (T16228)", () => {
     const declare = `CLEO_AGENT_ROLE=lead cleo goal start ${slug}`;
     const codexKey = (id: string, suffix = '') => ({

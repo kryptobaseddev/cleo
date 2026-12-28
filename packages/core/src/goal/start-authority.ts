@@ -23,6 +23,7 @@ import {
   isChildSession,
   isImplicitSession,
   listProviderSessions,
+  listSessionBindingKeys,
   resolveBoundSession,
 } from '../store/session-store.js';
 
@@ -178,6 +179,13 @@ async function ownsConversation(root: string, session: Session): Promise<boolean
   return !isSpawnedWorkerSession(session) && !(await hasSpawnedAncestor(root, session));
 }
 
+/** Whether nothing lets this implicit session start a goal: its harness names no main agent. */
+async function isUnprovenImplicit(root: string, session: Session): Promise<boolean> {
+  if (!isImplicitSession(session)) return false;
+  const keys = (await listSessionBindingKeys([session.id], root)).get(session.id) ?? [];
+  return !TERMINAL_KEY_SOURCES.some((s) => s.rootEnvVar && keys.some((k) => k.source === s.envVar));
+}
+
 /** Where a refused worker sends its request (T16228). */
 export interface GoalRequestRoute {
   /** A task that exists: the worker's own, else the goal's, else that of a session above it. */
@@ -208,7 +216,11 @@ export async function goalRequestRoute(
     tasks.push(at.taskWork?.taskId, spawnHandleTaskId(at));
     if (at === own) tasks.push(...goalTasks);
     const above = at.spawnedBySessionId || at.parentSessionId;
-    if (at.status === 'active' && ((await recordedAuthority(root, at)) || (at !== own && !above)))
+    if (
+      at.status === 'active' &&
+      ((await recordedAuthority(root, at)) ||
+        (at !== own && !above && !(await isUnprovenImplicit(root, at))))
+    )
       lead = at;
     at = above ? await getSession(above, root) : null;
   }
