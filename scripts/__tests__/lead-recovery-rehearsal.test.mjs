@@ -29,6 +29,7 @@ import {
   namesSource,
   namesWork,
   recoveredTaskStatus,
+  recoveryPass,
   recoveryVerdict,
   rehearseLeadRecovery,
   scoreActor,
@@ -47,6 +48,7 @@ import {
   scoreOpenWork,
   scoreOwnership,
   scorePartialBoard,
+  scoreRecovery,
   scoreRefusedStart,
   scoreUnsaved,
   scoreUpgraded,
@@ -362,6 +364,7 @@ function completeGate() {
     'split-adoption': 'OneWinner',
     'silent-partial-board': 'partialNoteStop',
     'dead-worker-owns': 'firstClosed',
+    'unexplained-open-worker': 'firstClosed',
     'quiet-worker-closed': 'secondProtected',
     'worker-without-task': 'workerReady',
     'resume-names-worker': 'wrongActorTold',
@@ -863,6 +866,47 @@ it('needs each killed worker closed and each quiet one untouched', () => {
     expect(scoreOwnership([state, 'live'], 1)).toBe(false);
     expect(scoreOwnership(['closed', state], 1)).toBe(false);
   }
+});
+
+it('lets a board leave a dead worker open only while it says that its time ran out', () => {
+  const pass = (data, status = 0) =>
+    recoveryPass({ status, ms: 5, reply: { success: status === 0, data } });
+  const warnings = ['mbx threads: not read', 'session recovery: deadline exceeded'];
+  const recovery = { closed: [{}], released: [], kept: [], failed: [{}] };
+  expect(pass({ warnings, recovery })).toEqual({
+    ...{ answered: true, late: true, ms: 5, warnings },
+    ...{ closed: 1, released: 0, kept: 0, failed: 1 },
+  });
+  expect(pass({ warnings: [] })).toMatchObject({ late: false, closed: 0, failed: 0 });
+  expect(pass(undefined, 1)).toMatchObject({ answered: false, late: false });
+
+  const closed = ['closed', 'live'];
+  const open = ['live', 'live'];
+  const read = (states, late = false, more = {}) => ({
+    ...{ answered: true, failed: 0, states, late },
+    ...more,
+  });
+  const late = read(open, true);
+  const score = (...reads) => scoreRecovery(reads, closed, 1);
+  // The first board closes it, or says that it had no time and the second or third does.
+  for (const reads of [[read(closed)], [read(closed, true)]]) expect(score(...reads)).toBe(true);
+  expect(score(late, read(closed))).toBe(true);
+  expect(score(late, late, read(closed))).toBe(true);
+  // Without that warning, after three boards, or when the spawn was what closed it.
+  expect(score(read(open))).toBe(false);
+  expect(score(read(open), read(closed))).toBe(false);
+  expect(score(late, read(open))).toBe(false);
+  expect(score(late, late, late)).toBe(false);
+  expect(score(late, late, late, read(closed))).toBe(false);
+  expect(score()).toBe(false);
+  expect(scoreRecovery([read(closed)], open, 1)).toBe(false);
+  // A failed close, a refused board, and a quiet worker that any board closed.
+  expect(score(read(closed, false, { failed: 1 }))).toBe(false);
+  expect(score(read(open, true, { failed: 1 }), read(closed))).toBe(false);
+  expect(score(read(closed, false, { answered: false }))).toBe(false);
+  expect(score(read(['live', 'closed'], true), read(closed))).toBe(false);
+  expect(scoreRecovery([read(open, true), read(open)], open, 0)).toBe(true);
+  expect(scoreRecovery([read(closed)], open, 0)).toBe(false);
 });
 
 it('scores a crowded view by its size and by what the reads it names return', () => {

@@ -1659,13 +1659,8 @@ async function slotsLane(root) {
     const checks = {};
     const misses = [];
     const seen = [];
-    // The board is where a returning lead closes what is proven dead.
-    const spawnAfterBoard = async (name, task, free, ownership, killed) => {
-      await invoke(lead, ['resume', '--board', '--no-prs'], key.writer);
-      const { status, reply } = await spawnTask(lead, key, task);
-      checks[name] = free ? reply?.success === true : status === 75;
+    const ownership = async () => {
       const states = [];
-      seen.push(states);
       for (const { task: assigned, session } of workers) {
         const { data } = await invoke(lead, ['session', 'status', '--session', session]);
         const saved = data.session?.session ?? data.session;
@@ -1674,8 +1669,26 @@ async function slotsLane(root) {
         const closed = saved?.status === 'ended' && actual === null;
         states.push(saved?.id !== session ? 'wrong' : live ? 'live' : closed ? 'closed' : 'other');
       }
-      checks[ownership] = scoreOwnership(states, killed);
-      if (!checks[ownership]) misses.push(ownership + ': ' + states.join(','));
+      return states;
+    };
+    // The board is where a returning lead closes what is proven dead.
+    const spawnAfterBoard = async (name, task, free, owned, killed) => {
+      const reads = [];
+      do {
+        const board = await attempt(lead, ['resume', '--board', '--no-prs'], key.writer);
+        reads.push({ ...recoveryPass(board), states: await ownership() });
+      } while (
+        reads.at(-1).late &&
+        reads.length < recoveryReads &&
+        // A worker that is only quiet must also survive a pass that had the time to judge it.
+        !(free && scoreOwnership(reads.at(-1).states, killed))
+      );
+      const { status, reply } = await spawnTask(lead, key, task);
+      checks[name] = free ? reply?.success === true : status === 75;
+      const after = await ownership();
+      seen.push({ step: owned, reads, after });
+      checks[owned] = scoreRecovery(reads, after, killed);
+      if (!checks[owned]) misses.push(`${owned}: ${JSON.stringify({ reads, after })}`);
       if (!checks[name]) misses.push(`${name}: exit ${status}, ${reply?.error?.message}`);
     };
     await spawnAfterBoard('quietKeepSlots', next, false, 'bothActive', 0);
@@ -1686,16 +1699,60 @@ async function slotsLane(root) {
     await crash(crew[1][HOST].host);
     await spawnAfterBoard('lastDeadFreesSlot', last, true, 'bothClosed', 2);
     // What was read before the kill, and after both kills, taken for the state after the first.
-    const [alive, , , gone] = seen;
-    return [
-      { mode: 'slots', checks, misses, deferred },
-      controlRow('dead-worker-owns', checks, { ...checks, firstClosed: scoreOwnership(alive, 1) }),
-      controlRow('quiet-worker-closed', checks, {
+    // The board reads are the control's own, so a slow first read cannot decide it.
+    const [alive, first, second, gone] = seen;
+    const board = (states) => [{ answered: true, late: false, failed: 0, states }];
+    const turned = (name, reads, after) =>
+      controlRow(name, checks, {
         ...checks,
-        secondProtected: scoreOwnership(gone, 1),
-      }),
+        [controls[name].check]: scoreRecovery(reads, after, 1),
+      });
+    return [
+      {
+        ...{ mode: 'slots', checks, misses, deferred, boards: seen },
+        recoveryTimeouts: seen.flatMap(({ reads }) => reads).filter(({ late }) => late).length,
+      },
+      turned('dead-worker-owns', board(first.reads.at(-1).states), alive.after),
+      // The board leaves the dead worker and does not say that it ran out of time.
+      turned('unexplained-open-worker', board(alive.after), first.after),
+      turned('quiet-worker-closed', board(second.reads.at(-1).states), gone.after),
     ];
   });
+}
+
+const recoveryReads = 3;
+
+/** What one full board says about its two seconds of recovery. Kept for the log. */
+export function recoveryPass({ status, reply, ms }) {
+  const { warnings = [], recovery } = reply?.data ?? {};
+  const count = (name) => recovery?.[name]?.length ?? 0;
+  return {
+    answered: status === 0 && reply?.success === true,
+    late: warnings.includes('session recovery: deadline exceeded'),
+    ms,
+    ...{ closed: count('closed'), released: count('released') },
+    ...{ kept: count('kept'), failed: count('failed') },
+    warnings,
+  };
+}
+
+/**
+ * The boards before a spawn left exactly the dead workers closed, and so did the spawn. A board
+ * may leave a dead one open only if it says that its time ran out. Then the next has to close it,
+ * and the third is the last.
+ */
+export function scoreRecovery(reads, after, killed) {
+  return (
+    reads.length > 0 &&
+    reads.length <= recoveryReads &&
+    reads.every(
+      ({ answered, failed, states }) =>
+        answered && failed === 0 && states.slice(killed).every((state) => state === 'live'),
+    ) &&
+    reads.slice(0, -1).every(({ late }) => late) &&
+    scoreOwnership(reads.at(-1).states, killed) &&
+    scoreOwnership(after, killed)
+  );
 }
 
 /** The first `killed` of two workers are ended and hold nothing. The others still work. */
@@ -2411,6 +2468,7 @@ async function leftLane(root, mode) {
     };
     let first;
     let second;
+    let recoveryTimeouts = 0;
     for (const step of ['first read', 'second read']) {
       await look(step, async (data, ms, view) => {
         const { counted, authorUnknown, named } = scoreLeftFiles(data, people);
@@ -2434,6 +2492,7 @@ async function leftLane(root, mode) {
         const closer = { ...reader, CLEO_AGENT_ID: 'fixture-closer' };
         const { data } = await invoke(closer, ['resume', '--board', '--no-prs']);
         late = data.warnings.includes('session recovery: deadline exceeded');
+        if (late) recoveryTimeouts++;
       }
     }
     if (saved) {
@@ -2449,7 +2508,7 @@ async function leftLane(root, mode) {
     git(tree, 'push', '--quiet');
     await look('after the push', (data) => ({ filesGone: !scoreLeftFiles(data, people).some }));
     const { data, inventory, ...answered } = first;
-    const row = { mode, checks, misses, resumes: { first: answered, second } };
+    const row = { mode, checks, misses, recoveryTimeouts, resumes: { first: answered, second } };
     if (saved) return [row];
     const turned = (name, before, after) => {
       const found = ([view, listing]) => ({
@@ -3341,6 +3400,7 @@ const controls = {
   'split-adoption': { check: 'OneWinner', lane: raceLane },
   'silent-partial-board': { check: 'partialNoteStop', lane: raceLane },
   'dead-worker-owns': { check: 'firstClosed', lane: slotsLane },
+  'unexplained-open-worker': { check: 'firstClosed', lane: slotsLane },
   'quiet-worker-closed': { check: 'secondProtected', lane: slotsLane },
   'worker-without-task': { check: 'workerReady', lane: (root) => takenLane(root, 'new') },
   'resume-names-worker': { check: 'wrongActorTold', lane: (root) => takenLane(root, 'new') },
@@ -3781,6 +3841,9 @@ export function describeResults(results) {
     const gaps = Object.entries(row.gaps ?? {}).map(([name, task]) => `${name} (${task})`);
     const boards =
       row.closing > 1 ? `. Closing the crashed sessions took ${row.closing} boards` : '';
+    const late = row.recoveryTimeouts
+      ? `. Recovery ran out of time on ${row.recoveryTimeouts} boards`
+      : '';
     const churn = row.churn ? `. ${row.churn.reads} later board reads` : '';
     const waited = row.deferred ? `. Spawn deferred ${row.deferred} times, then retried` : '';
     const { first, second } = row.resumes ?? {};
@@ -3789,8 +3852,8 @@ export function describeResults(results) {
       : '';
     const known = gaps.length ? `. Known gap, does not fail the gate: ${gaps.join(', ')}` : '';
     return missing.length
-      ? `RED   ${row.mode}: ${missing.join(', ')}${resumes}${known}${churn}${waited}${boards}${cost}`
-      : `GREEN ${row.mode}: ${Object.keys(row.checks).length} checks${resumes}${known}${churn}${waited}${boards}${cost}`;
+      ? `RED   ${row.mode}: ${missing.join(', ')}${resumes}${known}${churn}${waited}${boards}${late}${cost}`
+      : `GREEN ${row.mode}: ${Object.keys(row.checks).length} checks${resumes}${known}${churn}${waited}${boards}${late}${cost}`;
   });
 }
 
