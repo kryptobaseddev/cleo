@@ -36,6 +36,7 @@ import {
   DOCS_CHANGE_SEQ_KEY,
   DOCS_FROZEN_BY_KEY,
   docsFrozenMessage,
+  frozenDocsTables,
   setFreezeBuildForTests,
 } from '../twin-collapse.js';
 import {
@@ -405,6 +406,8 @@ describe('carryMachineState', () => {
     ] as const) {
       const db = new DatabaseSync(file);
       try {
+        // The restore checks again before relocating, so the recorded release stays (T16056).
+        expect(frozenDocsTables(db)).toEqual(['attachments', 'attachment_refs']);
         for (const table of ['attachments', 'attachment_refs']) {
           expect(db.prepare(`SELECT * FROM ${table}`).all()).toEqual([{ id }]);
           expect(() => db.exec(`DELETE FROM ${table}`)).toThrow('docs moved to docs_attachments');
