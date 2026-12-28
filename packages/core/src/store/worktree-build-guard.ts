@@ -53,7 +53,9 @@
  *
  * `CLEO_ALLOW_WORKTREE_BUILD_MIGRATIONS=1` covers stores below a temp root.
  * Any other store must be named by its path, so that a variable set for a test
- * cannot open whatever store the working directory happens to lead to.
+ * cannot open whatever store the working directory happens to lead to. Naming a
+ * store also covers the working copies CLEO makes of it: files in the CLEO
+ * scratch root, and a copy marked with {@link markStoreCopy}.
  *
  * @task T12687
  * @task T16107
@@ -138,6 +140,8 @@ export interface WorktreeBuildGuardOptions {
 
 let overrides: Partial<WorktreeBuildGuardOptions> | null = null;
 const decisions = new Map<string, string | null>();
+/** Working copies made beside a store, each with the store it belongs to. */
+const storeCopies = new Map<string, string>();
 
 /**
  * Replace the guard's view of the running build (tests only: a test process
@@ -369,15 +373,16 @@ function candidateBuild(options: Partial<WorktreeBuildGuardOptions> = {}): strin
   return `commit ${provenance?.gitHead ?? 'unknown'}, at ${codePath}`;
 }
 
-/** Whether the opt-in value covers `store`: `1` below a temp root, else by path. */
+/** Whether the opt-in value covers `store`: `1` below a temp root, else by path (or CLEO scratch). */
 function optInCovers(value: string | undefined, store: string, tempRoots: string[]): boolean {
   if (!value) return false;
   if (value === '1') return tempRoots.some((root) => isWithin(root, store));
-  return value
+  const named = value
     .split(delimiter)
     .filter((entry) => isAbsolute(entry))
-    .map(realStorePath)
-    .some((entry) => entry === store || entry === dirname(store));
+    .map(realStorePath);
+  if (named.length > 0 && isWithin(realOrResolved(getCleoScratchRoot()), store)) return true;
+  return named.some((entry) => entry === store || entry === dirname(store));
 }
 
 /**
@@ -435,7 +440,23 @@ export const worktreeBuildMigrationRefusal = schemaWriteRefusal;
 function decisionFor(dbPath: string): string | null {
   const key = realStorePath(dbPath);
   if (!decisions.has(key)) decisions.set(key, schemaWriteRefusal(key));
-  return decisions.get(key) ?? null;
+  const refusal = decisions.get(key) ?? null;
+  const original = storeCopies.get(key);
+  return refusal !== null && original !== undefined ? decisionFor(original) : refusal;
+}
+
+/**
+ * Mark a file CLEO is about to write beside a store as a working copy of it
+ * (a repair's staged image): where the store may be migrated, so may the copy.
+ *
+ * @param copyPath - The working copy; its folder must exist.
+ * @param storePath - The store it is a copy of.
+ * @task T16107
+ */
+export function markStoreCopy(copyPath: string, storePath: string): void {
+  const key = realStorePath(copyPath);
+  const store = realStorePath(storePath);
+  if (key !== store) storeCopies.set(key, store);
 }
 
 /**
@@ -673,8 +694,9 @@ export function installSchemaWriteGuard(nativeDb: DatabaseSync): boolean {
     }
     // After a DETACH every schema is unmapped until refresh. Its old refusal
     // still applies, because the DETACH may have failed after authorization.
+    // `main` cannot be detached, so its own decision always holds.
     const mapped = state.schemas.get(schema);
-    const policy = state.stale ? undefined : mapped;
+    const policy = state.stale && schema !== 'main' ? undefined : mapped;
     const refusal = policy
       ? policy.refusal
       : (mapped?.refusal ?? null) ||

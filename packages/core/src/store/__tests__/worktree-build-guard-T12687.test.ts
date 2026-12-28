@@ -29,6 +29,7 @@ import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { fileURLToPath } from 'node:url';
+import { getCleoScratchRoot } from '@cleocode/paths';
 import type { MigrationMeta } from 'drizzle-orm/migrator';
 import { drizzle } from 'drizzle-orm/node-sqlite';
 import { afterEach, describe, expect, it, vi } from 'vitest';
@@ -356,6 +357,37 @@ describe('T16107 — a candidate build is not a release', () => {
       native.close();
     }
     expect(columns(copy)).toEqual(['id']);
+  });
+
+  it('naming a store covers its CLEO scratch copies, and only while a store is named', () => {
+    const r = scratchRepos();
+    const copy = join(getCleoScratchRoot(), 'run', 'cleo.db');
+    const build = { ...installedCandidate(r), codePath: r.build, provenance: null };
+    const allow = (value: string) => ({ env: { [ALLOW_WORKTREE_BUILD_MIGRATIONS_ENV]: value } });
+    expect(schemaWriteRefusal(copy, { ...build, ...allow(r.store) })).toBeNull();
+    expect(schemaWriteRefusal(copy, build)).not.toBeNull();
+    expect(schemaWriteRefusal(copy, { ...build, ...allow('.') })).not.toBeNull();
+  });
+
+  it('a named store stays allowed after a backup of it was attached and detached', () => {
+    const r = scratchRepos();
+    openAndMigrate(r.store, lineage(join(r.main, '..', 'released'), [BASE]));
+    setWorktreeBuildGuardForTests({
+      ...installedCandidate(r),
+      env: { [ALLOW_WORKTREE_BUILD_MIGRATIONS_ENV]: r.store },
+    });
+    const copy = join(dirname(r.store), 'copy.db');
+    const native = new DatabaseSync(r.store);
+    try {
+      installSchemaWriteGuard(native);
+      native.exec(`VACUUM INTO '${copy}'`);
+      native.exec(`ATTACH DATABASE '${copy}' AS backup`);
+      native.exec('DETACH DATABASE backup');
+      native.exec('ALTER TABLE t ADD COLUMN shape TEXT');
+    } finally {
+      native.close();
+    }
+    expect(columns(r.store)).toEqual(['id', 'shape']);
   });
 
   it('a packed candidate leaves a real store unchanged; the release stamp migrates it', () => {

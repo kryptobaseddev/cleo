@@ -65,6 +65,11 @@ import {
   writeStoreDamageNotice,
   writeStoreRestoreIntentMarker,
 } from './restore-marker.js';
+import {
+  markStoreCopy,
+  schemaWriteRefusal,
+  WorktreeBuildSchemaError,
+} from './worktree-build-guard.js';
 
 /** The project's store, or undefined outside a project, where only the global store applies. */
 async function projectStorePath(projectRoot: string): Promise<string | undefined> {
@@ -436,6 +441,13 @@ export async function repairStore(opts: StoreRepairOptions): Promise<StoreRepair
     receipt.integrityOK = true;
     return receipt;
   }
+  // T16107: the repaired image carries this build's schema.
+  const refusal =
+    opts.dryRun || (inspection.healthy && opts.restoreSnapshot !== true)
+      ? null
+      : schemaWriteRefusal(target);
+  // @sync-invariant none:local-only an unreleased build does not replace a store it may not migrate
+  if (refusal !== null) throw new WorktreeBuildSchemaError(refusal);
   const scratch = allocateScratch({ owner: 'store/repair-store', purpose: 'repair' });
   const holderWaitMs = opts.openTime ? 2_000 : undefined;
   let assertCommitGuard = (): void => {};
@@ -533,6 +545,7 @@ export async function repairStore(opts: StoreRepairOptions): Promise<StoreRepair
       phase('diagnose');
       if (receipt.freshness?.length) receipt.diagnostics.push(current.detail);
       const staged = join(work, 'merged.db');
+      markStoreCopy(staged, target); // T16107
       const divergentSources = new Set(
         receipt.freshness
           ?.filter((f) => f.kind === 'snapshot' && f.authoritative !== false)

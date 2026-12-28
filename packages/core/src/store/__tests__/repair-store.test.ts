@@ -51,6 +51,11 @@ import { assertRepairQuiescent, repairFileHash } from '../repair-store-files.js'
 import { assertStoreKeepsWal, readStoreDamageNotice } from '../restore-marker.js';
 import { getNativeTasksDb, resetDbState } from '../sqlite.js';
 import { loadSqliteVecExtension, openNativeDatabase } from '../sqlite-native.js';
+import {
+  ALLOW_WORKTREE_BUILD_MIGRATIONS_ENV,
+  E_WORKTREE_BUILD_SCHEMA,
+  setWorktreeBuildGuardForTests,
+} from '../worktree-build-guard.js';
 import { OWNER_STORE_REWRITE_AUDIT_FILE } from '../worktree-isolation-guard.js';
 import { createTestDb, type TestDbEnv } from './test-db-helper.js';
 
@@ -184,6 +189,7 @@ beforeEach(async () => {
 });
 afterEach(async () => {
   vi.restoreAllMocks();
+  setWorktreeBuildGuardForTests(null);
   proc.enabled = false;
   Object.defineProperty(process, 'platform', { value: nativePlatform });
   resetDbState();
@@ -580,6 +586,26 @@ describe('copy-only whole-store repair', () => {
     expect(result.status).toBe('healthy');
     expect(hashes()).toEqual(before);
     expect(existsSync(join(env.cleoDir, 'quarantine'))).toBe(false);
+  });
+
+  it('a candidate build repairs a store only when that store is named (T16107)', async () => {
+    damageIndex();
+    const before = hashes();
+    const asCandidate = (env: NodeJS.ProcessEnv): void =>
+      setWorktreeBuildGuardForTests({
+        provenance: { linkedWorktree: null, release: false },
+        env,
+        honourTestSandbox: false,
+        tempRoots: [],
+      });
+    const run = () => repairStore({ projectRoot: env.tempDir, cwd: env.tempDir });
+    asCandidate({});
+    await expect(run()).rejects.toThrow(E_WORKTREE_BUILD_SCHEMA);
+    expect(hashes()).toEqual(before);
+    expect(existsSync(join(env.cleoDir, 'quarantine'))).toBe(false);
+    asCandidate({ [ALLOW_WORKTREE_BUILD_MIGRATIONS_ENV]: live });
+    expect((await run()).status).toBe('repaired');
+    expect(values()).toEqual(['base', 'delta']);
   });
 
   it('merges readable delta rows, validates, keeps immutable originals and reruns as a no-op', async () => {
