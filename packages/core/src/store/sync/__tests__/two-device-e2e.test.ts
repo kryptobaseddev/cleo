@@ -129,7 +129,7 @@ const START: StreamCursor = { after: 0, knowsAllReplicas: true, replicas: {} };
 /** A store with capture, seal, push and pull on, bound to its own replica. */
 async function open(name: string, device: Device): Promise<Replica> {
   const path = join(dir, name, '.cleo', 'cleo.db');
-  if (!existsSync(path)) await createMigratedStore(path, dir);
+  if (!existsSync(path)) await createMigratedStore(path);
   const db = getDualScopeNativeDb(await openDualScopeDbAtPath('project', path));
   db.prepare(
     `INSERT INTO ${ROW_IDENTITY_META_TABLE} (key, value) VALUES (?, ?) ON CONFLICT (key) DO UPDATE SET value = excluded.value`,

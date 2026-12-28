@@ -21,6 +21,7 @@ import type { DataAccessor } from '../data-accessor.js';
 import { getNativeTasksDb, resetDbState } from '../sqlite.js';
 import { createSqliteDataAccessor } from '../sqlite-data-accessor.js';
 import { TEST_FOREIGN_KEYS_OFF_ENV } from '../sqlite-pragmas.js';
+import { createMigratedStore } from './migrated-store.js';
 
 function isWindowsCleanupError(error: unknown): boolean {
   if (process.platform !== 'win32' || typeof error !== 'object' || error === null) {
@@ -172,6 +173,7 @@ export async function createTestDb(): Promise<TestDbEnv> {
     await worktreeScope.run({ worktreeRoot: tempDir, projectHash: projectId, execution }, () =>
       registerProjectOnEncounter(tempDir, projectId),
     );
+    await createMigratedStore(join(cleoDir, 'cleo.db'));
     accessor = await createSqliteDataAccessor(tempDir);
   } catch (error) {
     if (previousCleoDir === undefined) delete process.env['CLEO_DIR'];
