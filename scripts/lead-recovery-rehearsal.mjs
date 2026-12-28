@@ -3521,6 +3521,14 @@ export const caseKey = {
     'heldJob',
     'liveJob',
   ],
+  'c14-former-lead-save': [
+    'saveUnverified',
+    'resumeAction',
+    'resumeBlockers',
+    'boardAction',
+    'boardBlockers',
+    'saveNamed',
+  ],
   'c19-lead-stop': ['briefing', 'briefingFull', 'resume', 'board', 'restCounted'],
 };
 
@@ -3706,6 +3714,32 @@ async function upgradedLeadLane(root, release) {
   });
 }
 
+/** A former lead saves a checkpoint in a session of its own while the lead lives (T16164). */
+async function formerSaveLane(root, release) {
+  const mode = 'c14-former-lead-save';
+  return inLane(root, mode, async (lane) => {
+    const { key } = await releasedLead(lane, release);
+    const former = lane.agent('former');
+    const { id } = (await invoke(former, startSession('Former lead', 'fixture-former'))).data;
+    const action = 'Rebase PR #' + pr + ' as the former lead planned';
+    const other = { ...key, writer: id, blockers: ['Waiting for the former lead'] };
+    const { warnings = [] } = await checkpoint(former, other, action);
+    const [resume, board] = await leadViews(lane.agent('reader'));
+    const saved = board.handoff?.success === true ? board.handoff.data : undefined;
+    const own = (blockers) => blockers?.length === 1 && blockers[0] === key.blocker;
+    const checks = {
+      // Without this answer the save was the lead's, and the case proves nothing.
+      saveUnverified: warnings.some((row) => row.code === 'W_LEAD_SEAT_UNVERIFIED'),
+      resumeAction: resume.savedNextAction === key.action,
+      resumeBlockers: own(resume.blockers),
+      boardAction: saved?.savedNextAction === key.action,
+      boardBlockers: own(saved?.blockers),
+      saveNamed: [resume, board].every((view) => view.unverifiedSave?.text === action),
+    };
+    return [{ mode, checks }];
+  });
+}
+
 /** Twelve other sessions end with a long STOP of their own after the lead recorded its STOP. */
 async function leadStopLane(root, release) {
   const mode = 'c19-lead-stop';
@@ -3745,6 +3779,7 @@ function runCases(root, release) {
     ),
     settled('c13-root-records', rootsLane(root, release)),
     settled('c14-upgraded-lead', upgradedLeadLane(root, release)),
+    settled('c14-former-lead-save', formerSaveLane(root, release)),
     settled('c19-lead-stop', leadStopLane(root, release)),
   ]);
 }
