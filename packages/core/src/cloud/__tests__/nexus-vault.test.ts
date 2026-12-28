@@ -6636,6 +6636,58 @@ describe('sync enable push: the genesis checkpoint (T12343 S4-1b)', () => {
     });
   });
 
+  it.each([
+    'plan-required',
+    'plan-lapsed',
+  ])('C-1: a push refused with %s still pulls, and the change goes out later (T16225)', async (reason) => {
+    const { m, dbPath } = await journalMachine();
+    await on(m, () => enableSyncPush(vopts(m, { allowUnreleased: true })));
+    const add = (id: string) =>
+      on(m, async () => {
+        (await storeOf(dbPath)).exec(
+          `INSERT INTO tasks_tasks (id, title, type, status, priority, uid, birth_fp) VALUES ('${id}', 'title ${id}', 'task', 'pending', 'medium', 'uid-${id}', 'fp-${id}')`,
+        );
+      });
+    // One segment waits on the stream: it was pushed while pull was off.
+    await add('P1');
+    await on(m, () => pushSyncStream(vopts(m, { allowUnreleased: true })));
+    await on(m, async () =>
+      setSyncFlag(await storeOf(dbPath), 'sync.pull', true, { allowUnreleased: true }),
+    );
+    await add('P2');
+    const before = fake.stream(STREAM).segments.length;
+    fake.beforeSegment = {
+      deviceId: DEVICE_A,
+      run: async () => {
+        throw new ApiFail(
+          403,
+          'E_FORBIDDEN',
+          { reason, fix: { text: 'Open Settings, Billing.', command: 'cleo cloud sync' } },
+          'No running plan.',
+        );
+      },
+    };
+    const sync = () =>
+      on(m, () => cloudSync(vopts(m, { scope: 'project', allowUnreleased: true })));
+    const refused = await sync();
+    expect(refused.streams[0]).toMatchObject({
+      status: 'refused',
+      refused: 'No running plan. Open Settings, Billing.',
+      sent: 0,
+      received: 1,
+      staged: 1,
+      applied: 1,
+    });
+    expect(fake.stream(STREAM).segments).toHaveLength(before);
+    expect((await sync()).streams[0]).toMatchObject({
+      status: 'synced',
+      built: 0,
+      sent: 1,
+      received: 1,
+    });
+    expect(fake.stream(STREAM).segments).toHaveLength(before + 1);
+  });
+
   it('C-1: with the journal flags off, cloud sync refuses with E_SYNC_DISABLED naming the remedy', async () => {
     const { m } = await journalMachine();
     const refused = await failure(on(m, () => cloudSync(vopts(m, { scope: 'project' }))));
