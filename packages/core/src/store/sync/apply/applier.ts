@@ -514,7 +514,9 @@ function keyCollision(
       opHlc: op.h,
     };
   }
-  if (op.o !== 'I' || !op.a || !def.identity.includes(BIRTH_FP_COLUMN)) return null;
+  // A criterion's one key is its id, judged above: a holder there gives it up (T16294).
+  if (op.o !== 'I' || !op.a || op.t === CRITERIA) return null;
+  if (!def.identity.includes(BIRTH_FP_COLUMN)) return null;
   const cols = def.key.filter((k) => k !== UID_COLUMN && k !== def.localRowid);
   if (cols.length === 0 || cols.some((k) => op.a?.[k] === undefined || op.a?.[k] === null)) {
     return null;
@@ -673,9 +675,13 @@ function planTxn(
         holds: holds(),
       };
     }
+    // An own criterion's echo passes the claim of a later own one: this device gave
+    // the later one the id only after the edit that freed it (T16294).
+    const passesClaim = op.t === CRITERIA && st.replicaId === localReplica;
+    const gone = (uid: string): boolean => states.get(rowKey(op.t, uid))?.live === false;
     const keyClash = states.has(k)
       ? null
-      : keyCollision(db, def, op, (uid) => states.get(rowKey(op.t, uid))?.live === false, claims);
+      : keyCollision(db, def, op, gone, passesClaim ? undefined : claims);
     if (keyClash !== null) {
       return {
         kind: 'pending',

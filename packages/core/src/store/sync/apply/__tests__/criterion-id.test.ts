@@ -70,6 +70,51 @@ for (const known of [true, false]) {
   });
 }
 
+for (const pageMs of [undefined, -1]) {
+  it(`a change of another device that comes before all three own ones keeps both, ${pageMs ? 'one transaction a page' : 'in one page'}`, async () => {
+    const [a, b] = await sharing(add('base', 9, 'base'));
+    write(a, add('one', 1, 'old'));
+    // Evidence for the text as it was, and the history row of the edit.
+    write(
+      a,
+      `INSERT INTO tasks_evidence_ac_bindings (id, evidence_atom_id, ac_id, binding_type, created_at, uid, ac_uid, birth_fp, ac_text_hash)
+         VALUES ('link', 'atom', '${idOf('old')}', 'direct', '2026-12-28 00:00:00', 'link', 'one', 'fp-link', 'hash');`,
+    );
+    write(
+      a,
+      `${edit('one', 1, 'new')}
+       INSERT INTO tasks_task_acceptance_criteria_history (ac_id, recorded_at, previous_text, reason, uid, ac_uid, birth_fp)
+         VALUES ('${idOf('old')}', '2026-12-28 00:00:00', 'old', 'edit', 'past', 'one', 'fp-past');`,
+    );
+    write(a, add('two', 2, 'old'));
+    const followers = (d: Device) => [
+      all(d, 'SELECT uid, ac_uid, ac_id FROM tasks_evidence_ac_bindings'),
+      all(d, 'SELECT uid, ac_uid, ac_id FROM tasks_task_acceptance_criteria_history'),
+    ];
+    const before = followers(a);
+    write(
+      b,
+      `UPDATE tasks_tasks SET title = 'b' WHERE id = 'T1000';
+       UPDATE tasks_task_acceptance_criteria SET projection = 'b' WHERE uid = 'base';`,
+    );
+    push(b);
+    push(a);
+    const want = { base: 'base', one: 'new', two: 'old' };
+    pull(a, undefined, pageMs);
+    settled(a, want);
+    expect(followers(a), 'a link or history row of this device changed').toEqual(before);
+    quiet([a, b]);
+    for (const d of [a, b]) {
+      settled(d, want);
+      expect(followers(d).map((r) => r.map((x) => [x.uid, x.ac_uid]))).toEqual([
+        [['link', 'one']],
+        [['past', 'one']],
+      ]);
+    }
+    expect(followers(a)).toEqual(before);
+  });
+}
+
 it('criteria that pass their texts along in one edit get the ids of their new texts', async () => {
   const [a, b] = await sharing(add('one', 1, 'x') + add('two', 2, 'y'));
   write(a, drop('one', 'two') + add('one', 1, 'y') + add('two', 2, 'z'));
