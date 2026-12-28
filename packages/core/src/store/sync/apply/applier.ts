@@ -161,6 +161,7 @@ import { canonicalStoreTimestamp } from '../timestamp-canon.js';
 import { withTriggersSuspended } from '../trigger-classes.js';
 import {
   dropUidAliasesOf,
+  followOwnRekeys,
   followUidAliases,
   hasUidAlias,
   markAliasPlaced,
@@ -1731,7 +1732,7 @@ function planOwnRebase(
   defs: (table: string) => CaptureTableDef | null,
   exclude: ReadonlySet<string>,
 ): RebasePlan | null {
-  const all = unsequencedLocalTxns(db);
+  const all = followOwnRekeys(db, unsequencedLocalTxns(db));
   const locals = all.filter((l) => !exclude.has(l.txn));
   const own = locals.find((l) => l.txn === st.txn.txn) ?? null;
   if (!own) return null;
@@ -1766,7 +1767,7 @@ function planPageRebase(
     );
     if (!page.some((st) => pending.get(st.txn.txn))) return { plan: null, inPlace };
   }
-  const locals = unsequencedLocalTxns(db, parsed);
+  const locals = followOwnRekeys(db, unsequencedLocalTxns(db, parsed));
   if (locals.length === 0) return { plan: null, inPlace };
   // Footprints consult live rows. Index them once per page, never across commits.
   const latest = new Map<string, number>();
