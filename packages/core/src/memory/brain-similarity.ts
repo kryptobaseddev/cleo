@@ -106,9 +106,9 @@ export async function searchSimilarWithStatus(
   if (sqliteExtensionLoadingUnsupported()) {
     return { results: [], unavailable: SQLITE_WITHOUT_EXTENSIONS_REASON };
   }
-  // In a warm request an earlier store open may still register a provider. `memory find` in a
-  // new process never has one here, so answer alike. Goes when T16150 is fixed.
-  if (worktreeScope.getStore()?.deferUntilResponse || !isEmbeddingAvailable())
+  // Opening a store registers a provider late, so a warm request may meet one that a new
+  // process does not have here yet. Goes when T16150 is fixed.
+  if (worktreeScope.getStore()?.withoutVectorSearch || !isEmbeddingAvailable())
     return { results: [], unavailable: 'no embedding provider' };
 
   const maxResults = limit ?? 10;

@@ -268,6 +268,8 @@ describe.skipIf(process.platform === 'win32' || (!BUILT && !process.env['CI']))(
           ['session', 'status'],
           ['docs', 'fetch', 'shared'],
           ['briefing'],
+          // By now the first ones have registered an embedding provider in the daemon.
+          ['briefing'],
           ['session', 'status'],
         ])
           for (const caller of [one, two]) answers.push(await same(caller, args));

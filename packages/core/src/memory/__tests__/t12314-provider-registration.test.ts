@@ -32,21 +32,27 @@ import { searchSimilarWithStatus } from '../brain-similarity.js';
 beforeEach(() => clearEmbeddingProvider());
 afterEach(() => clearEmbeddingProvider());
 
-it('ignores a provider that lands inside a warm request, as a new process has none (T16149)', async () => {
-  const embed = vi.fn(async () => new Float32Array(EMBEDDING_DIMENSIONS));
-  const scope = { worktreeRoot: '/none', projectHash: 'none', deferUntilResponse: () => {} };
-  const found = await worktreeScope.run(scope, () => {
-    setEmbeddingProvider({
-      dimensions: EMBEDDING_DIMENSIONS,
-      model: 'test-model',
-      isAvailable: () => true,
-      embed,
-    });
-    return searchSimilarWithStatus('worktree', '/none');
+it.each([
+  true,
+  false,
+])('a late provider is asked unless the scope says no vectors: %s (T15847)', async (withoutVectorSearch) => {
+  const isAvailable = vi.fn(() => false);
+  const scope = {
+    worktreeRoot: '/none',
+    projectHash: 'none',
+    deferUntilResponse: () => {},
+    withoutVectorSearch,
+  };
+  const search = worktreeScope.run(scope, () => searchSimilarWithStatus('worktree', '/none'));
+  // The search has started; the registration of an earlier store open lands now.
+  setEmbeddingProvider({
+    dimensions: EMBEDDING_DIMENSIONS,
+    model: 'test-model',
+    isAvailable,
+    embed: async () => new Float32Array(EMBEDDING_DIMENSIONS),
   });
-  expect(isEmbeddingAvailable()).toBe(true);
-  expect(found).toEqual({ results: [], unavailable: 'no embedding provider' });
-  expect(embed).not.toHaveBeenCalled();
+  expect(await search).toEqual({ results: [], unavailable: 'no embedding provider' });
+  expect(isAvailable).toHaveBeenCalledTimes(withoutVectorSearch ? 0 : 1);
 });
 
 describe('T12314 AC1 — a consumer ensures registration rather than assuming it', () => {
