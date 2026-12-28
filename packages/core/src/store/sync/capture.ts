@@ -935,7 +935,11 @@ function statementsFor(db: DatabaseSync): FrameStatements {
   let s = frameStatements.get(db);
   if (!s) {
     s = {
-      next: db.prepare('SELECT coalesce(max(seq), 0) + 1 AS n FROM main._sync_capture'),
+      // The counter, not max(seq): sealing empties the queue, and a start of 1
+      // would claim every unlabelled undo row in the store (T16102).
+      next: db.prepare(
+        "SELECT coalesce((SELECT seq FROM main.sqlite_sequence WHERE name = '_sync_capture'), 0) + 1 AS n",
+      ),
       open: db.prepare(
         'INSERT INTO _sync_frame (frame, kind, actor, first_seq) VALUES (?, ?, ?, ?)',
       ),
