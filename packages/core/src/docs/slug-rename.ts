@@ -32,6 +32,7 @@ import {
   conduitDocAliasRow,
   conduitDocMetaOf,
   conduitDocMetaOfRow,
+  dbForDocRead,
   ensureConduitDoc,
   getConduitAttachmentVersion,
   getConduitDocHead,
@@ -252,18 +253,18 @@ export interface DocRef {
  * `identity: 'legacy'`, with a `W_DOC_NOT_MIGRATED` warning naming
  * `cleo docs migrate`.
  *
- * @param projectRoot - Absolute project root.
+ * @param projectRoot - Project root or an already open read snapshot.
  * @param slug - A live slug or an alias.
  * @param opts - `quiet` skips the legacy warning (lookups that probe many slugs).
  * @returns The resolved doc, or null when nothing resolves.
  * @task T14288
  */
 export async function resolveDocRef(
-  projectRoot: string,
+  projectRoot: string | NodeSQLiteDatabase,
   slug: string,
   opts: { readonly quiet?: boolean } = {},
 ): Promise<DocRef | null> {
-  const db = await getDb(projectRoot);
+  const db = await dbForDocRead(projectRoot);
   const bySlug = async (s: string) =>
     (await db.select().from(attachments).where(eq(attachments.slug, s)).get()) ?? undefined;
   const legacy = async (
@@ -475,16 +476,16 @@ export async function listDocRefsFromDb(db: NodeSQLiteDatabase): Promise<DocRef[
  * side of which has no identity yet) through the registry row's pointer,
  * resolved to the doc that row is a version of (T14565).
  *
- * @param projectRoot - Absolute project root.
+ * @param projectRoot - Project root or an already open read snapshot.
  * @param ref - A resolved doc.
  * @returns The two slugs, null where there is none.
  * @task T14288
  */
 export async function supersessionSlugs(
-  projectRoot: string,
+  projectRoot: string | NodeSQLiteDatabase,
   ref: DocRef,
 ): Promise<{ supersedes: string | null; supersededBy: string | null }> {
-  const db = await getDb(projectRoot);
+  const db = await dbForDocRead(projectRoot);
   const slugOfUid = async (uid: string | null): Promise<string | null> => {
     if (uid === null) return null;
     const row = await db

@@ -1641,7 +1641,7 @@ export const OPERATIONS: OperationDef[] = [
         required: false,
         description:
           'Filter results to observations produced by the named agent (T418 mental models)',
-        cli: { flag: '--agent <name>' },
+        cli: { flag: 'agent' },
       },
       { name: 'lessons', type: 'boolean', required: false, description: 'Lessons only' },
       {
@@ -1650,7 +1650,7 @@ export const OPERATIONS: OperationDef[] = [
         required: false,
         description:
           'Include partial full-text matches and current project or owner lesson suggestions after stronger hits. Each fallback is marked partial.',
-        cli: { flag: '--include-partial' },
+        cli: { flag: 'include-partial' },
       },
       {
         name: 'allowIncomplete',
