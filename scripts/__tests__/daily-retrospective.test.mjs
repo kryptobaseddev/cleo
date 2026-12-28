@@ -4,7 +4,15 @@
  */
 
 import { describe, expect, it } from 'vitest';
-import { countFailedSteps, findings, parseDate, render, slug } from '../daily-retrospective.mjs';
+import {
+  countFailedSteps,
+  countTasks,
+  findings,
+  parseDate,
+  render,
+  slug,
+  stableReleases,
+} from '../daily-retrospective.mjs';
 
 const unit = (shard) => ({
   name: `Unit Tests (ubuntu-latest, shard ${shard})`,
@@ -34,7 +42,7 @@ const facts = (runs) => ({
     readRuns: 3,
     steps: countFailedSteps(runs),
   },
-  tasks: { created: 5, completed: 2, pending: 90 },
+  tasks: { created: 5, completed: 2, pending: 90, waiting: { count: 3, of: 8 } },
   reports: [
     { id: 'T1', open: 2, total: 3 },
     { id: 'T2', open: 0, total: 4 },
@@ -83,8 +91,42 @@ describe('daily retrospective (T16066)', () => {
       reports: null,
       doctor: null,
     });
-    expect(text.match(/: not read$/gm)).toHaveLength(7);
-    expect(text).not.toMatch(/: 0\b/);
+    expect(text.match(/^- .*: not read$/gm)).toHaveLength(7);
+    expect(text).toContain('Tasks created and completed: not read. Finished work waiting');
+    expect(text).not.toMatch(/: 0\b|no finding/);
+    expect(text).toContain('- not read: CI, cleo doctor');
+  });
+
+  it('leads with created against completed tasks and the share that waits for a release', () => {
+    expect(render('2026-12-27', facts(RUNS)).split('\n')[2]).toBe(
+      '**5 tasks created, 2 completed. 3 of the 8 tasks finished in 14 days are newer than the last stable release.**',
+    );
+  });
+
+  it('counts the tasks of the UTC day from the records', () => {
+    const task = (createdAt, status, completedAt) => ({ createdAt, status, completedAt });
+    const tasks = [
+      task('2026-12-27T23:59:00Z', 'pending'),
+      task('2026-12-28T00:00:00Z', 'pending'),
+      task('2026-12-27T01:00:00Z', 'done', '2026-12-27T02:00:00Z'),
+      task('2026-12-01T01:00:00Z', 'done', '2026-12-20T02:00:00Z'),
+      task('2026-12-01T01:00:00Z', 'done', '2026-12-02T02:00:00Z'),
+      task('2026-12-27T01:00:00Z', 'cancelled', '2026-12-27T02:00:00Z'),
+    ];
+    const counts = { created: 3, completed: 1, pending: 2 };
+    expect(countTasks(tasks, '2026-12-27', '2026-12-23T00:00:00Z')).toEqual({
+      ...counts,
+      waiting: { count: 1, of: 2 },
+    });
+    expect(countTasks(tasks, '2026-12-27', undefined)).toEqual({ ...counts, waiting: null });
+  });
+
+  it('reads further pages until a stable release before the day, and never calls none "none"', () => {
+    const canary = { prerelease: true, published_at: '2026-12-27T01:00:00Z' };
+    const stable = { prerelease: false, published_at: '2026-12-23T01:00:00Z' };
+    const pages = [[canary], [canary, stable], [stable]];
+    expect(stableReleases('2026-12-27', (page) => pages[page - 1])).toEqual([stable]);
+    expect(() => stableReleases('2026-12-27', () => [canary])).toThrow('no stable release');
   });
 
   it('defaults to the last complete UTC day and refuses anything else it does not know', () => {

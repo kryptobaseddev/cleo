@@ -11,13 +11,14 @@
  * Usage:
  *   node scripts/daily-retrospective.mjs [--date YYYY-MM-DD]
  *
- * The day is a UTC day; the default is the last complete one. Task totals,
+ * The day is a UTC day; the default is the last complete one. Pending tasks,
  * field reports and doctor warnings describe the time of the run, because CLEO
  * has no per-day read for them. The report holds ids, counts and job names only:
  * no task titles, paths or project names.
  *
  * GitHub cost: one GraphQL call and five REST calls, plus one REST call per
- * failed CI run, at most {@link MAX_FAILED_RUNS}. Below {@link MIN_QUOTA}
+ * failed CI run, at most {@link MAX_FAILED_RUNS}, and per further page of
+ * releases; one call per second. Below {@link MIN_QUOTA}
  * remaining calls GitHub is not read at all: agents share the login.
  *
  * @task T16066
@@ -32,11 +33,21 @@ const MAX_FAILED_RUNS = 60;
 const MIN_QUOTA = 1000;
 /** A CI step becomes a finding when it failed in this many runs of the day. */
 const MIN_FAILED_RUNS = 3;
+const DAY_MS = 86_400_000;
+/** Finished tasks of this many days are the base of the "waits for a release" share. */
+const FINISHED_DAYS = 14;
+const MAX_RELEASE_PAGES = 10;
 
 const QUESTIONS = {
   faster: 'What can be faster',
   durable: 'What can be more durable',
   impediment: 'Where agents hit impediments',
+};
+/** The facts each question is answered from. */
+const SOURCES = {
+  faster: { github: 'GitHub', ci: 'CI' },
+  durable: { ci: 'CI', doctor: 'cleo doctor' },
+  impediment: { github: 'GitHub', tasks: 'tasks', reports: 'field reports' },
 };
 
 /** Lowercase kebab key part without shard numbers, task ids or parentheses. */
@@ -120,7 +131,14 @@ export function findings({ github, ci, tasks, reports, doctor }) {
  */
 export function render(date, facts) {
   const { github, ci, tasks, reports, doctor } = facts;
-  const lines = [`## ${date} (UTC)`, '', '### Facts', ''];
+  const flow = tasks
+    ? `${tasks.created} tasks created, ${tasks.completed} completed`
+    : 'Tasks created and completed: not read';
+  const waiting = tasks?.waiting
+    ? `${tasks.waiting.count} of the ${tasks.waiting.of} tasks finished in ${FINISHED_DAYS} days ` +
+      'are newer than the last stable release'
+    : 'Finished work waiting for a release: not read';
+  const lines = [`## ${date} (UTC)`, '', `**${flow}. ${waiting}.**`, '', '### Facts', ''];
   const fact = (name, value, text) => lines.push(`- ${name}: ${value ? text(value) : 'not read'}`);
   fact('Merged PRs', github, (g) => {
     const median = g.medianHours === null ? '' : `, median ${g.medianHours} h from open to merge`;
@@ -136,11 +154,7 @@ export function render(date, facts) {
   if (ci && ci.readRuns < ci.failure) {
     lines.push(`- Failed CI runs: jobs read for ${ci.readRuns} of ${ci.failure}`);
   }
-  fact(
-    'Tasks, 24 h before the run',
-    tasks,
-    (t) => `${t.created} created, ${t.completed} completed, ${t.pending} pending now`,
-  );
+  fact('Pending tasks', tasks, (t) => `${t.pending} now`);
   fact('Field reports', reports, (r) => `${r.length} open now`);
   fact('cleo doctor', doctor, (d) => `${d.warnings.length} warnings now`);
 
@@ -148,7 +162,10 @@ export function render(date, facts) {
   for (const [question, title] of Object.entries(QUESTIONS)) {
     lines.push('', `### ${title}`, '');
     const own = all.filter((f) => f.question === question);
-    lines.push(...(own.length ? own.map((f) => `- \`${f.key}\`: ${f.text}`) : ['- no finding']));
+    lines.push(...own.map((f) => `- \`${f.key}\`: ${f.text}`));
+    const unread = Object.entries(SOURCES[question]).filter(([source]) => !facts[source]);
+    if (unread.length > 0) lines.push(`- not read: ${unread.map(([, name]) => name).join(', ')}`);
+    else if (own.length === 0) lines.push('- no finding');
   }
   const rare = (ci?.steps ?? []).filter((s) => s.runs < MIN_FAILED_RUNS).length;
   if (rare > 0) {
@@ -157,19 +174,23 @@ export function render(date, facts) {
   return `${lines.join('\n')}\n`;
 }
 
-/** Run a command and parse its JSON output; a non-zero exit still counts when it printed JSON. */
+/**
+ * Run a command and parse its JSON output. A failed `cleo doctor` still prints
+ * its checks; a failed `gh` prints GitHub's error as JSON, which is no answer.
+ */
 function json(command, args, timeout = 60_000) {
+  if (command === 'gh') Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 1000);
   let stdout;
   try {
     stdout = execFileSync(command, args, {
       encoding: 'utf8',
       timeout,
-      maxBuffer: 64 * 1024 * 1024,
+      maxBuffer: 512 * 1024 * 1024,
       stdio: ['ignore', 'pipe', 'ignore'],
     });
   } catch (err) {
     stdout = err.stdout;
-    if (!stdout) throw err;
+    if (command === 'gh' || !stdout) throw err;
   }
   return JSON.parse(stdout);
 }
@@ -198,9 +219,29 @@ function search(queries) {
   return data;
 }
 
+/**
+ * Stable releases, newest first, back to the last one before the day. Canaries
+ * can fill whole pages.
+ *
+ * @param {string} date - The UTC day, YYYY-MM-DD.
+ * @param {(page: number) => object[]} readPage - Reads one page of releases.
+ * @returns {object[]} The stable releases.
+ */
+export function stableReleases(date, readPage) {
+  const stable = [];
+  for (let page = 1; page <= MAX_RELEASE_PAGES; page++) {
+    const releases = readPage(page);
+    stable.push(...releases.filter((r) => !r.prerelease && !r.draft));
+    if (releases.length === 0 || stable.some((r) => r.published_at.slice(0, 10) < date)) {
+      return stable;
+    }
+  }
+  throw new Error(`no stable release before ${date} in ${MAX_RELEASE_PAGES} pages`);
+}
+
 function readGithub(date) {
-  const stable = json('gh', ['api', `repos/${REPO}/releases?per_page=50`]).filter(
-    (r) => !r.prerelease && !r.draft,
+  const stable = stableReleases(date, (page) =>
+    json('gh', ['api', `repos/${REPO}/releases?per_page=50&page=${page}`]),
   );
   // The newest release as of the end of the day, so a past day reads the same later.
   const latest = stable.find((r) => r.published_at.slice(0, 10) <= date);
@@ -255,14 +296,34 @@ function readCi(date) {
   };
 }
 
-function readTasks() {
-  // "--period=1": with a space, cleo reads the value as a subcommand.
-  const { currentState, activityMetrics } = cleo(['stats', '--period=1']);
+/**
+ * Count one day's tasks from the task records. `cleo stats` counts log rows and
+ * reported 311 created tasks where the store held 134.
+ *
+ * @param {{status: string, createdAt: string, completedAt?: string | null}[]} tasks - Every task.
+ * @param {string} date - The UTC day, YYYY-MM-DD.
+ * @param {string | undefined} releasedAt - When the last stable release was published.
+ * @returns {object} The day's counts; `waiting` is null when the release is unknown.
+ */
+export function countTasks(tasks, date, releasedAt) {
+  const end = Date.parse(`${date}T00:00:00Z`) + DAY_MS;
+  const finished = tasks
+    .filter((t) => t.status === 'done' && t.completedAt)
+    .map((t) => Date.parse(t.completedAt))
+    .filter((at) => at < end && at >= end - FINISHED_DAYS * DAY_MS);
   return {
-    created: activityMetrics.createdInPeriod,
-    completed: activityMetrics.completedInPeriod,
-    pending: currentState.pending,
+    created: tasks.filter((t) => t.createdAt.startsWith(date)).length,
+    completed: finished.filter((at) => at >= end - DAY_MS).length,
+    pending: tasks.filter((t) => t.status === 'pending').length,
+    waiting: releasedAt
+      ? { count: finished.filter((at) => at > Date.parse(releasedAt)).length, of: finished.length }
+      : null,
   };
+}
+
+function readTasks(date, releasedAt) {
+  const { tasks } = cleo(['list', '--all', '--full', '--include-archive']);
+  return countTasks(tasks, date, releasedAt);
 }
 
 function readReports() {
@@ -300,10 +361,11 @@ function readFacts(date) {
     if (left < MIN_QUOTA) throw new Error(`${left} calls left, ${MIN_QUOTA} required`);
     return true;
   });
+  const github = enough && read('GitHub', () => readGithub(date));
   return {
-    github: enough && read('GitHub', () => readGithub(date)),
+    github,
     ci: enough && read('CI', () => readCi(date)),
-    tasks: read('tasks', readTasks),
+    tasks: read('tasks', () => readTasks(date, github?.latestRelease?.publishedAt)),
     reports: read('field reports', readReports),
     doctor: read('doctor', readDoctor),
   };
@@ -317,7 +379,7 @@ function readFacts(date) {
  * @returns {string} YYYY-MM-DD.
  */
 export function parseDate(argv, now) {
-  if (argv.length === 0) return new Date(now - 86_400_000).toISOString().slice(0, 10);
+  if (argv.length === 0) return new Date(now - DAY_MS).toISOString().slice(0, 10);
   const [flag, date] = argv;
   const valid =
     /^\d{4}-\d{2}-\d{2}$/.test(date ?? '') &&
