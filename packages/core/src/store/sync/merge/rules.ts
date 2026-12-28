@@ -99,6 +99,9 @@ export const SESSION_STATUS_LEAVE_OPS: readonly string[] = [
   'session.restore',
 ];
 
+/** The `actor.op` that may leave a closed account task (T16053), emitted by `reopenAccountTask`. */
+export const ACCOUNT_TASK_STATUS_LEAVE_OPS: readonly string[] = ['account-task.reopen'];
+
 /** The `actor.op` values that may move `pipeline_stage` backwards. */
 export const TASK_STAGE_RESTORE_OPS: readonly string[] = ['tasks.restore', 'tasks.reopen'];
 
@@ -143,7 +146,17 @@ export const SYNC_MERGE_RULES: Readonly<Record<string, MergeRuleSet>> = {
   brain_patterns: { bookkeeping: MEMORY_READ_BOOKKEEPING },
   brain_learnings: { bookkeeping: MEMORY_READ_BOOKKEEPING },
   // A status and what it stands for move together (T16053).
-  account_tasks: { groups: [['status', 'closed_at', 'outcome']] },
+  account_tasks: {
+    groups: [['status', 'closed_at', 'outcome']],
+    rules: {
+      status: {
+        kind: 'absorbing',
+        id: 'account-task.status.absorbing',
+        states: ['done', 'cancelled'],
+        leaveOps: ACCOUNT_TASK_STATUS_LEAVE_OPS,
+      },
+    },
+  },
   tasks_tasks: {
     // Status and its stamps move together, taken from the winning op.
     groups: [['status', 'completed_at', 'cancelled_at', 'cancellation_reason']],

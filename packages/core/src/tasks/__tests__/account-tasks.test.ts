@@ -13,11 +13,13 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { globalNativeDb } from '../../memory/global-brain.js';
 import { _resetDualScopeDbCache } from '../../store/dual-scope-db.js';
 import { setCaptureEnabled } from '../../store/sync/capture.js';
+import { ACCOUNT_TASK_STATUS_LEAVE_OPS } from '../../store/sync/merge/rules.js';
 import {
   addAccountTask,
   cancelAccountTask,
   completeAccountTask,
   listAccountTasks,
+  reopenAccountTask,
   showAccountTask,
   updateAccountTask,
 } from '../account-tasks.js';
@@ -66,7 +68,12 @@ describe('account tasks (T16053)', () => {
     expect(done.closedAt).toBe(done.updatedAt);
     await expect(cancelAccountTask(made.ref, { outcome: 'no' })).rejects.toThrow('already done');
 
-    const opened = await updateAccountTask(made.ref, { status: 'pending' });
+    await expect(updateAccountTask(made.ref, { status: 'active' })).rejects.toMatchObject({
+      fix: expect.stringContaining('account-task reopen'),
+    });
+
+    const opened = await reopenAccountTask(made.ref);
+    await expect(reopenAccountTask(made.ref)).rejects.toThrow('already open');
     expect(opened).toMatchObject({ status: 'pending', outcome: null, closedAt: null });
     expect(await cancelAccountTask(made.ref, { outcome: 'not needed' })).toMatchObject({
       status: 'cancelled',
@@ -109,16 +116,22 @@ describe('account tasks (T16053)', () => {
     const made = await addAccountTask({ title: 'one' });
     const newer = await updateAccountTask(made.ref, { title: 'two' });
     for (const stale of [
-      updateAccountTask(made.ref, { title: 'three', expectedUpdatedAt: made.updatedAt }),
-      completeAccountTask(made.ref, { outcome: 'x', expectedUpdatedAt: made.updatedAt }),
-      cancelAccountTask(made.ref, { outcome: 'x', expectedUpdatedAt: made.updatedAt }),
+      updateAccountTask(made.ref, { title: 'three', expectedVersion: made.version }),
+      completeAccountTask(made.ref, { outcome: 'x', expectedVersion: made.version }),
+      cancelAccountTask(made.ref, { outcome: 'x', expectedVersion: made.version }),
     ])
       await expect(stale).rejects.toMatchObject({
         code: ExitCode.VERSION_CONFLICT,
-        message: expect.stringContaining(newer.updatedAt),
+        message: expect.stringContaining(newer.version),
       });
     expect(await showAccountTask(made.ref)).toEqual(newer);
-    await updateAccountTask(made.ref, { title: 'four', expectedUpdatedAt: newer.updatedAt });
+    // A pull can bring another device's title and leave updated_at alone.
+    (await globalNativeDb()).exec("UPDATE main.account_tasks SET title = 'merged'");
+    await expect(
+      updateAccountTask(made.ref, { title: 'four', expectedVersion: newer.version }),
+    ).rejects.toMatchObject({ code: ExitCode.VERSION_CONFLICT });
+    const { version } = await showAccountTask(made.ref);
+    await updateAccountTask(made.ref, { title: 'four', expectedVersion: version });
   });
 
   it('refuses closing without an outcome, bad values and unknown tasks', async () => {
@@ -142,9 +155,15 @@ describe('account tasks (T16053)', () => {
     const { id } = await addAccountTask({ title: 'syncs' });
     const row = db.prepare('SELECT uid FROM main.account_tasks WHERE id = ?').get(id);
     expect(row?.uid).toEqual(expect.any(String));
-    const captures = db
-      .prepare("SELECT frame, kind FROM _sync_capture WHERE tbl = 'account_tasks'")
-      .all();
-    expect(captures).toEqual([{ frame: expect.any(String), kind: 'write' }]);
+    const captures = () =>
+      db.prepare("SELECT frame, kind FROM _sync_capture WHERE tbl = 'account_tasks'").all();
+    expect(captures()).toEqual([{ frame: expect.any(String), kind: 'write' }]);
+    // The reopen names its operation, or other devices would keep the task closed.
+    await completeAccountTask(id, { outcome: 'x' });
+    await reopenAccountTask(id);
+    const actors = db.prepare('SELECT DISTINCT actor FROM _sync_frame WHERE actor IS NOT NULL');
+    expect(actors.all().map((r) => JSON.parse(String(r.actor)).op)).toEqual(
+      ACCOUNT_TASK_STATUS_LEAVE_OPS,
+    );
   });
 });

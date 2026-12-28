@@ -733,6 +733,15 @@ describe('schema and skew refusals (§2.9, §1.3)', () => {
     });
   });
 
+  it('an op on a table this version does not know is held, and the stream flows (T16053)', async () => {
+    const db = await store();
+    const op = { ...insert('u1', h(1)), t: 'table_of_a_newer_cleo' };
+    stage(db, segment(R1, [txn('R1:1', [op])]));
+    stage(db, segment(R2, [txn('R2:1', [insert('n1', h(2, R2))])]));
+    expect(apply(db)).toMatchObject({ applied: 1, refusedSchema: 1 });
+    expect(statuses(db)).toEqual(['1.0:refused-schema', '2.0:applied']);
+  });
+
   it('a split transaction with one unreadable part is refused whole; the stream flows (T13242)', async () => {
     const db = await store();
     const p1 = txn('R1:9', [insert('s1', h(1))], { part: [1, 2] });

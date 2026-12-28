@@ -131,9 +131,9 @@ async function twoDevices(): Promise<{ a: Replica; b: Replica }> {
 }
 
 /** One local write, in its own capture frame, as a command would make it. */
-function write(db: DatabaseSync, sql: string): void {
+function write(db: DatabaseSync, sql: string, op?: string): void {
   db.exec('BEGIN IMMEDIATE');
-  const frame = openCaptureFrame(db, 'write', null);
+  const frame = openCaptureFrame(db, 'write', op ? JSON.stringify({ op }) : null);
   db.exec(sql);
   finishCaptureFrame(db, frame);
   db.exec('COMMIT');
@@ -341,6 +341,58 @@ describe('the main brain stream (home:<user>) end to end (T13370)', () => {
     expect(task(a.db)).toEqual(merged);
     expect(task(b.db)).toEqual(merged);
     expect(contentChecksums(b.db)).toEqual(contentChecksums(a.db));
+  });
+
+  it('a closed account task stays closed until a reopen, and a close and a cancel agree (T16053)', async () => {
+    const { a, b } = await twoDevices();
+    const stream = fakeStream();
+    const sync = async () => {
+      await push(a, stream);
+      await pull(b, stream);
+      await push(b, stream);
+      await pull(a, stream);
+    };
+    const both = (id: string) =>
+      [a, b].map((r) => ({
+        ...r.db
+          .prepare('SELECT status, outcome, closed_at FROM account_tasks WHERE id = ?')
+          .get(id),
+      }));
+    const set = (r: Replica, id: string, sql: string, op?: string) =>
+      write(r.db, `UPDATE account_tasks SET ${sql} WHERE id = '${id}'`, op);
+    const closed = (status: string, at: string) =>
+      `status = '${status}', outcome = '${status}', closed_at = '${at}'`;
+    const at = '2026-12-28T07:00:00.000Z';
+    write(
+      a.db,
+      `INSERT INTO account_tasks (id, title, created_at, updated_at) VALUES
+         ('t1', 'one', '${at}', '${at}'), ('t2', 'two', '${at}', '${at}')`,
+    );
+    await sync();
+
+    // B finishes; A, which has not seen it, starts the same task later.
+    set(b, 't1', closed('done', at));
+    set(a, 't1', "status = 'active'");
+    // Both close the other task, each its own way.
+    set(b, 't2', closed('done', at));
+    set(a, 't2', closed('cancelled', at));
+    await sync();
+    const done = { status: 'done', outcome: 'done', closed_at: at };
+    expect(both('t1')).toEqual([done, done]);
+    const [onA, onB] = both('t2');
+    expect(onA).toEqual(onB);
+    expect(onA.outcome).toBe(onA.status);
+
+    set(a, 't1', "status = 'pending', outcome = NULL, closed_at = NULL", 'account-task.reopen');
+    await sync();
+    const open = { status: 'pending', outcome: null, closed_at: null };
+    expect(both('t1')).toEqual([open, open]);
+    expect(contentChecksums(b.db)).toEqual(contentChecksums(a.db));
+  });
+
+  it('account tasks are in the home stream only: no project store has the table (T16053)', () => {
+    expect(syncSetTables('global')).toContain('account_tasks');
+    expect(syncSetTables('project')).not.toContain('account_tasks');
   });
 
   it('natural-key rows replay on B by derived uid: same counts and hashes through insert, update and delete (T12895)', async () => {

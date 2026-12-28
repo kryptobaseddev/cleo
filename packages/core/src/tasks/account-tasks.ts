@@ -3,12 +3,14 @@
  *
  * They live in `account_tasks` of the global store, so they work from any
  * directory. Every write runs in a capture frame, so the home stream carries it
- * to the account's other devices. A project task never lands here and an account
- * task never lands in a project: the two share no code path.
+ * to the account's other devices, and no project stream ever does. A project task
+ * never lands here and an account task never lands in a project: the two share no
+ * code path.
  *
  * @task T16053
  */
 
+import { createHash } from 'node:crypto';
 import type { DatabaseSync } from 'node:sqlite';
 import {
   ACCOUNT_TASK_OPEN_STATUSES,
@@ -28,6 +30,7 @@ import { CleoError } from '../errors.js';
 import { globalNativeDb } from '../memory/global-brain.js';
 import { inGlobalCaptureFrame } from '../store/memory-accessor.js';
 import { accountTasks } from '../store/schema/cleo-global/account-tasks.js';
+import { runWithWriteActorOp } from '../store/sync/write-actor.js';
 import { nextTaskVersion } from '../store/task-version.js';
 
 /** Longest title, the same as a project task's. */
@@ -41,6 +44,26 @@ const REF_LENGTH = 8;
 
 type Row = typeof accountTasks.$inferSelect;
 
+/**
+ * A row's version. A hash and not `updatedAt`: columns merge one by one, so a
+ * pull can bring a new title under an `updatedAt` the reader already holds.
+ */
+const versionOf = (row: Row): string =>
+  createHash('sha256')
+    .update(
+      JSON.stringify([
+        row.title,
+        row.note,
+        row.status,
+        row.priority,
+        row.outcome,
+        row.updatedAt,
+        row.closedAt,
+      ]),
+    )
+    .digest('hex')
+    .slice(0, 16);
+
 const toTask = (row: Row): AccountTask => ({
   id: row.id,
   ref: row.id.slice(-REF_LENGTH),
@@ -52,9 +75,11 @@ const toTask = (row: Row): AccountTask => ({
   createdAt: row.createdAt,
   updatedAt: row.updatedAt,
   closedAt: row.closedAt,
+  version: versionOf(row),
 });
 
 function invalid(message: string, fix: string): CleoError {
+  // @sync-invariant none:input-shape builds the error; each place that throws it carries its own tag
   return new CleoError(ExitCode.VALIDATION_ERROR, message, { fix });
 }
 
@@ -95,10 +120,10 @@ function resolve(native: DatabaseSync, ref: string): Row {
     : [];
   const [row] = rows;
   if (rows.length > 1)
-    // @sync-invariant none:input-shape an ambiguous reference names no row to write
+    // @sync-invariant none:local-only an ambiguous reference names no row to write
     throw invalid(`"${ref}" matches more than one account task.`, 'Use the full id.');
   if (row === undefined)
-    // @sync-invariant none:input-shape a reference that names no row has nothing to write
+    // @sync-invariant none:local-only a reference that names no row has nothing to write
     throw new CleoError(ExitCode.NOT_FOUND, `There is no account task "${ref}".`, {
       fix: 'cleo account-task list --all',
     });
@@ -209,14 +234,15 @@ function write(
 ): Promise<AccountTask> {
   return inGlobalCaptureFrame((native) => {
     const current = resolve(native, ref);
-    if (expected !== undefined && expected !== current.updatedAt)
-      // @sync-invariant none:input-shape a compare-and-set on the caller's own read; a synced row is never refused by it
+    const version = versionOf(current);
+    if (expected !== undefined && expected !== version)
+      // @sync-invariant none:local-only a compare-and-set on the caller's own read; a synced row is never refused by it
       throw new CleoError(
         ExitCode.VERSION_CONFLICT,
-        `Account task ${toTask(current).ref} changed since it was read (expected version ${expected}, current ${current.updatedAt}).`,
+        `Account task ${toTask(current).ref} changed since it was read (expected version ${expected}, current ${version}).`,
         {
-          fix: `Read it again (cleo account-task show ${toTask(current).ref}), then retry with --if-match ${current.updatedAt}`,
-          details: { field: 'updatedAt', expected, actual: current.updatedAt },
+          fix: `Read it again (cleo account-task show ${toTask(current).ref}), then retry with --if-match ${version}`,
+          details: { field: 'version', expected, actual: version },
         },
       );
     const updatedAt = nextTaskVersion(current);
@@ -239,14 +265,14 @@ export interface UpdateAccountTaskInput {
   note?: string;
   /** New priority. */
   priority?: string;
-  /** `pending`, `active` or `blocked`. On a closed task this opens it again. */
+  /** `pending`, `active` or `blocked`. Refused on a closed task. */
   status?: string;
-  /** The `updatedAt` the caller read. A newer row is refused. */
-  expectedUpdatedAt?: string;
+  /** The `version` the caller read. A row that changed since is refused. */
+  expectedVersion?: string;
 }
 
 /**
- * Change an account task that stays open, or open a closed one again.
+ * Change an account task without closing or reopening it.
  *
  * @param ref - Its id, or at least the last six characters of it.
  * @param input - The fields to change.
@@ -277,21 +303,54 @@ export async function updateAccountTask(
       input.status,
       ACCOUNT_TASK_OPEN_STATUSES,
     );
-    change.outcome = null;
-    change.closedAt = null;
   }
   if (Object.keys(change).length === 0)
     // @sync-invariant none:input-shape an update without a field writes nothing
     throw invalid('There is nothing to change.', 'Pass --title, --note, --priority or --status.');
-  return write(ref, input.expectedUpdatedAt, () => change);
+  return write(ref, input.expectedVersion, (current) => {
+    // @sync-invariant account-task.status.absorbing the merge applies the same rule to synced writes
+    if (change.status !== undefined && isClosed(current)) throw alreadyClosed(current);
+    return change;
+  });
+}
+
+const isClosed = (row: Row): boolean => row.status === 'done' || row.status === 'cancelled';
+
+const alreadyClosed = (row: Row): CleoError =>
+  invalid(
+    `This task is already ${row.status}.`,
+    `To open it again: cleo account-task reopen ${toTask(row).ref}`,
+  );
+
+/**
+ * Open a finished or cancelled task again. The write names its operation: the
+ * merge keeps a closed task closed against every other status change, so an edit
+ * made elsewhere before the close arrived cannot undo it.
+ *
+ * @param ref - Its id, or at least the last six characters of it.
+ * @param input - The version the caller read, if it matters.
+ * @returns The task, pending and without an outcome.
+ */
+export async function reopenAccountTask(
+  ref: string,
+  input: { expectedVersion?: string } = {},
+): Promise<AccountTask> {
+  return runWithWriteActorOp('account-task.reopen', () =>
+    write(ref, input.expectedVersion, (current) => {
+      if (!isClosed(current))
+        // @sync-invariant none:local-only an open task has nothing to reopen
+        throw invalid('This task is already open.', 'Nothing to do.');
+      return { status: 'pending', outcome: null, closedAt: null };
+    }),
+  );
 }
 
 /** Fields of {@link completeAccountTask} and {@link cancelAccountTask}. */
 export interface CloseAccountTaskInput {
   /** The result as a note or link, or why it was cancelled. */
   outcome: string;
-  /** The `updatedAt` the caller read. A newer row is refused. */
-  expectedUpdatedAt?: string;
+  /** The `version` the caller read. A row that changed since is refused. */
+  expectedVersion?: string;
 }
 
 /** Close an open task with its outcome. */
@@ -301,13 +360,9 @@ async function close(
   input: CloseAccountTaskInput,
 ): Promise<AccountTask> {
   const outcome = text(status === 'done' ? 'result' : 'reason', input.outcome, TEXT_MAX, true);
-  return write(ref, input.expectedUpdatedAt, (current, now) => {
-    if (current.status === 'done' || current.status === 'cancelled')
-      // @sync-invariant none:input-shape a local command refusal; a synced close is merged, not refused
-      throw invalid(
-        `This task is already ${current.status}.`,
-        `To open it again: cleo account-task update ${toTask(current).ref} --status pending`,
-      );
+  return write(ref, input.expectedVersion, (current, now) => {
+    // @sync-invariant account-task.status.absorbing the merge applies the same rule to synced writes
+    if (isClosed(current)) throw alreadyClosed(current);
     return { status, outcome, closedAt: now };
   });
 }

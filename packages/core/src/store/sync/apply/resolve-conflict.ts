@@ -68,6 +68,7 @@ export class ConflictResolveError extends Error {
 /** The command that may leave each typed rule's protected state, for the refusal. */
 const RULE_LEAVE_HINTS: Readonly<Record<string, string>> = {
   'task.status.absorbing': 'restore the task first with `cleo restore task <id>`',
+  'account-task.status.absorbing': 'open it again with `cleo account-task reopen <id>`',
   'task.pipeline-stage.max': 'a stage only moves back through `cleo restore task <id>`',
   'task.verification.frozen-on-done': 'restore the task first with `cleo restore task <id>`',
   'session.status.terminal': 'resume the session with `cleo session resume <id>`',

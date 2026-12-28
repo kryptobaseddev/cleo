@@ -30,7 +30,7 @@ const idArg = {
 const ifMatchArg = {
   'if-match': {
     type: 'string',
-    description: 'The updatedAt you read; the command is refused if the task changed since',
+    description: 'The version you read; the command is refused if the task changed since',
   },
 } as const;
 
@@ -118,7 +118,7 @@ const addSubcommand = defineCommand({
 });
 
 const updateSubcommand = defineCommand({
-  meta: { name: 'update', description: 'Change an account task, or open a closed one again.' },
+  meta: { name: 'update', description: 'Change an account task.' },
   args: {
     ...idArg,
     title: { type: 'string', description: 'New title' },
@@ -132,8 +132,8 @@ const updateSubcommand = defineCommand({
     await orRefuse(async () => {
       const { updateAccountTask } = await core();
       const { title, note, priority, status } = args;
-      const expectedUpdatedAt = args['if-match'];
-      const change = { title, note, priority, status, expectedUpdatedAt };
+      const expectedVersion = args['if-match'];
+      const change = { title, note, priority, status, expectedVersion };
       printTask('update', await updateAccountTask(String(args.id), change));
     });
   },
@@ -150,7 +150,7 @@ const completeSubcommand = defineCommand({
   async run({ args }) {
     await orRefuse(async () => {
       const { completeAccountTask } = await core();
-      const input = { outcome: args.result, expectedUpdatedAt: args['if-match'] };
+      const input = { outcome: args.result, expectedVersion: args['if-match'] };
       printTask('complete', await completeAccountTask(String(args.id), input));
     });
   },
@@ -167,8 +167,20 @@ const cancelSubcommand = defineCommand({
   async run({ args }) {
     await orRefuse(async () => {
       const { cancelAccountTask } = await core();
-      const input = { outcome: args.reason, expectedUpdatedAt: args['if-match'] };
+      const input = { outcome: args.reason, expectedVersion: args['if-match'] };
       printTask('cancel', await cancelAccountTask(String(args.id), input));
+    });
+  },
+});
+
+const reopenSubcommand = defineCommand({
+  meta: { name: 'reopen', description: 'Open a finished or cancelled account task again.' },
+  args: { ...idArg, ...ifMatchArg, ...outputArgs },
+  async run({ args }) {
+    await orRefuse(async () => {
+      const { reopenAccountTask } = await core();
+      const input = { expectedVersion: args['if-match'] };
+      printTask('reopen', await reopenAccountTask(String(args.id), input));
     });
   },
 });
@@ -191,5 +203,6 @@ export const accountTaskCommand = defineCommand({
     update: updateSubcommand,
     complete: completeSubcommand,
     cancel: cancelSubcommand,
+    reopen: reopenSubcommand,
   },
 });

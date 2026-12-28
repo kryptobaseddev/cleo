@@ -938,6 +938,7 @@ describe('the merge-rule registry matches the write-invariant registry', () => {
       expect(entry?.mergeRule?.columns).toEqual(['*']);
     }
     expect(implementedMergeRuleIds()).toEqual([
+      'account-task.status.absorbing',
       'audit.immutable',
       'docs.decision-adr-links.revoke-monotonic',
       'docs.lifecycle.transitions',

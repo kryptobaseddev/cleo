@@ -42,8 +42,10 @@ export interface AccountTask {
   outcome: string | null;
   /** ISO creation time. */
   createdAt: string;
-  /** ISO time of the last change; also the version an edit can expect. */
+  /** ISO time of the last change. */
   updatedAt: string;
+  /** Names this exact content. An edit can expect it; every change, a synced one included, gives another. */
+  version: string;
   /** ISO time it was finished or cancelled, or null. */
   closedAt: string | null;
 }

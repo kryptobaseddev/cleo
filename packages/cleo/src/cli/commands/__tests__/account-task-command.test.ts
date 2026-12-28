@@ -18,6 +18,7 @@ const { core, output, failure } = vi.hoisted(() => ({
     updateAccountTask: vi.fn(),
     completeAccountTask: vi.fn(),
     cancelAccountTask: vi.fn(),
+    reopenAccountTask: vi.fn(),
   },
   output: vi.fn(),
   failure: vi.fn(),
@@ -59,19 +60,25 @@ describe('cleo account-task', () => {
       'update',
       { id: 'x', status: 'active', 'if-match': 'v1' },
       'updateAccountTask',
-      ['x', { status: 'active', expectedUpdatedAt: 'v1' }],
+      ['x', { status: 'active', expectedVersion: 'v1' }],
     ],
     [
       'complete',
       { id: 'x', result: 'link' },
       'completeAccountTask',
-      ['x', { outcome: 'link', expectedUpdatedAt: undefined }],
+      ['x', { outcome: 'link', expectedVersion: undefined }],
     ],
     [
       'cancel',
       { id: 'x', reason: 'old', 'if-match': 'v1' },
       'cancelAccountTask',
-      ['x', { outcome: 'old', expectedUpdatedAt: 'v1' }],
+      ['x', { outcome: 'old', expectedVersion: 'v1' }],
+    ],
+    [
+      'reopen',
+      { id: 'x', 'if-match': 'v1' },
+      'reopenAccountTask',
+      ['x', { expectedVersion: 'v1' }],
     ],
   ] as const)('%s passes its arguments on and prints the task', async (verb, args, fn, passed) => {
     await run(verb, args);
