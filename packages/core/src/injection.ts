@@ -22,17 +22,18 @@ import { homedir } from 'node:os';
 import { basename, delimiter, join } from 'node:path';
 import type { Provider } from '@cleocode/caamp';
 import { boundedExecOptions, findOnPath } from '@cleocode/paths';
+import { loadEsmSync } from './lib/load-esm-sync.js';
 import { getAgentsHome, getCleoHome } from './paths.js';
-import type { UpgradeFileJournal } from './scaffold/upgrade-file-journal.js';
-import { getPackageRoot, stripCLEOBlocks } from './scaffold.js';
-import { resolveBridgeMode } from './system/bridge-mode.js';
-import { resolveGlobalHubContent } from './system/cleo-link.js';
 import {
   CLEO_REFERENCE_TEMPLATE,
   extractInjectionSection,
   listInjectionSections,
-  lookupReferenceSection,
-} from './templates/injection-sections.js';
+} from './scaffold/init.js';
+import type { UpgradeFileJournal } from './scaffold/upgrade-file-journal.js';
+import { getPackageRoot, stripCLEOBlocks } from './scaffold.js';
+import { resolveBridgeMode } from './system/bridge-mode.js';
+import { resolveGlobalHubContent } from './system/cleo-link.js';
+import type * as InjectionSections from './templates/injection-sections.js';
 
 // ── Types ────────────────────────────────────────────────────────────
 //
@@ -105,7 +106,18 @@ export interface InjectionSectionLookup {
   /** Every section name the searched sources declare (core first, project last). */
   available: string[];
   /** Provenance only for opted-in reads of the bundled protocol reference. */
-  reference?: ReturnType<typeof lookupReferenceSection>['reference'];
+  reference?: ReturnType<typeof InjectionSections.lookupReferenceSection>['reference'];
+}
+
+/** Load the opt-in lookup on demand. An install without it keeps the canonical text. */
+function pilotReference(bytes: Buffer, id: string, text: string) {
+  let leaf: typeof InjectionSections;
+  try {
+    leaf = loadEsmSync<typeof InjectionSections>('@cleocode/core/templates/injection-sections');
+  } catch {
+    return { content: text, reference: { via: 'canonical' as const, reason: 'READER_ERROR' } };
+  }
+  return leaf.lookupReferenceSection(bytes, id, text);
 }
 
 /**
@@ -167,7 +179,7 @@ export function readInjectionSection(
     }
     result.source = path;
     result.content = section;
-    if (pilot) Object.assign(result, lookupReferenceSection(bytes, sectionName, section));
+    if (pilot) Object.assign(result, pilotReference(bytes, sectionName, section));
   }
   if (blankReference) result.available = available.filter((name) => name !== sectionName);
   return result;
