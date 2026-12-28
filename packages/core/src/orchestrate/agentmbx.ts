@@ -68,10 +68,17 @@ export type MbxRunner = (args: readonly string[], opts?: MbxRunOptions) => Promi
 /**
  * Outcome of an adapter call: a value, or a warning when it failed closed.
  * `receiptId` names the AgentMBX request behind an unproven release (T15648).
+ * `unverifiedHolder` is who a release read named while AgentMBX could not verify
+ * that process: never proof of a holder, and never a lease to release (T16186).
  */
 export type MbxOutcome<T> =
   | { ok: true; value: T }
-  | { ok: false; warning: string; receiptId?: string };
+  | {
+      ok: false;
+      warning: string;
+      receiptId?: string;
+      unverifiedHolder?: Required<MbxSession>;
+    };
 
 /** Message kinds `agentmbx send --kind` accepts. */
 export type MbxKind = 'message' | 'request' | 'reply' | 'status' | 'decision' | 'alert' | 'task';
@@ -1058,14 +1065,29 @@ export function createAgentMbxClient(
       const holder = asRecord(row['holder']);
       const cli = str(holder, 'cli');
       const session = str(holder, 'session_id');
-      if (
-        row['state'] !== 'held' ||
-        !cli ||
-        !session ||
-        cli !== cli.trim() ||
-        session !== session.trim()
-      )
-        return invalid;
+      if (!cli || !session || cli !== cli.trim() || session !== session.trim()) return invalid;
+      const inProject = (): boolean => {
+        try {
+          return (
+            inventory?.['project'] === project || inventory?.['project'] === realpathSync(project)
+          );
+        } catch {
+          return false;
+        }
+      };
+      if (row['state'] !== 'held') {
+        // A sandbox hides the holder's process (`unknown`), or its shared process was quiet (`idle`).
+        const unverified =
+          (row['state'] === 'unknown' && row['claimable'] === false) ||
+          (row['state'] === 'idle' && row['claimable'] === true);
+        return release &&
+          unverified &&
+          rows.length === 1 &&
+          inventory?.['release_proof'] === null &&
+          inProject()
+          ? { ...invalid, unverifiedHolder: { cli, session } }
+          : invalid;
+      }
       if (release) {
         const issued = asRecord(inventory?.['release_proof']);
         const proof = {
@@ -1079,15 +1101,7 @@ export function createAgentMbxClient(
             warning:
               'AgentMBX could not prove the original mailbox generation and seat epoch. Keep the holder.',
           };
-        try {
-          if (
-            inventory?.['project'] !== project &&
-            inventory?.['project'] !== realpathSync(project)
-          )
-            return invalid;
-        } catch {
-          return invalid;
-        }
+        if (!inProject()) return invalid;
         return { ok: true, value: { cli, session, releaseProof: proof } };
       }
       return { ok: true, value: { cli, session } };
