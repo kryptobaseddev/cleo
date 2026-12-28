@@ -153,10 +153,14 @@ async function phases(storePath, file) {
   );
   const plan = await timed('plan', () => planAkbEntries(rows, scope));
   const origin = memoryOrigin(scope, device, report);
-  const store = await engine.openForExport(file, { schema: MEMORY_AKB_SCHEMA });
+  let store = await engine.openForExport(file, { schema: MEMORY_AKB_SCHEMA });
   await timed('write', () => writeMemoryEntries(engine, store, origin, plan.entries));
   const index = await timed('index', () => store.searchIndex(memoryReader(scope, 'personal')));
-  await store.close();
+  // As in the export, where nothing holds the store any more when the proof begins.
+  await timed('close', async () => {
+    await store.close();
+    store = undefined;
+  });
   const reader = await engine.openStore(file);
   let gets = 0;
   const get = reader.get.bind(reader);
