@@ -263,6 +263,14 @@ export interface CloudSyncPushEnableResult {
   warnings: CloudWarning[];
 }
 
+/** Rows whose number two devices both gave out (T16060). */
+export interface CloudNumberReport {
+  /** Rows that took a new number: what they were called, and are called now. */
+  renumbered: Array<{ from: string; to: string; title: string | null }>;
+  /** Rows not listed until they get one: `own` ones are held here, others wait to arrive. */
+  waiting: Array<{ id: string; title: string | null; own: boolean; reason: string }>;
+}
+
 /** One stream of `cleo cloud sync` (T12996). */
 export interface CloudSyncStreamResult {
   scope: CloudVaultScope;
@@ -300,6 +308,8 @@ export interface CloudSyncStreamResult {
   /** The stream position this store has staged up to, and the server's head (null when not pulled). */
   after: number | null;
   head: number | null;
+  /** New numbers this sync gave or received, and rows that wait for one; absent when none (T16060). */
+  numbers?: CloudNumberReport;
 }
 
 /** `cleo cloud sync` (T12996): seal, push, pull and apply each attached stream. */
