@@ -58,6 +58,7 @@ import {
   finishCaptureFrame,
   openCaptureFrame,
 } from './capture.js';
+import { staleIdHolder } from './criterion-id.js';
 import { type StagedTxn, stagedTxns } from './inbox.js';
 import { fieldHlcsOf, readRowMetaFull } from './row-meta.js';
 import { hasTable } from './schema.js';

@@ -585,18 +585,18 @@ export function createApplyWriteApi(
     prepare(`${CRITERION_SQL} WHERE ${column} = ?`).get(value) as StoredCriterion | undefined;
 
   /** Give a criterion the id its content gives, or its uid while another one holds that. */
-  const giveOwnId = (c: StoredCriterion & { readonly uid: string }): void => {
+  const giveOwnId = (uid: string, c: StoredCriterion): void => {
     const id = criterionId(c);
-    setFields(CRITERIA, c.uid, { id: criterionBy('id', id) === undefined ? id : c.uid });
+    setFields(CRITERIA, uid, { id: criterionBy('id', id) === undefined ? id : uid });
   };
 
   /** Give the freed `id` to the criterion on `task` that waits for it under its uid. */
   const passOnId = (task: LedgerWireValue | undefined, id: string): void => {
     const waiting = prepare(`${CRITERION_SQL} WHERE task_id = ? AND id = uid ORDER BY uid`).all(
       String(task),
-    ) as Array<StoredCriterion & { readonly uid: string }>;
+    ) as StoredCriterion[];
     const next = waiting.find((c) => criterionId(c) === id);
-    if (next) giveOwnId(next);
+    if (next) giveOwnId(next.id, next); // its id is its uid
   };
 
   /**
@@ -621,7 +621,7 @@ export function createApplyWriteApi(
       };
       const own = criterionId(next);
       const stale = staleIdHolder(db, uid, own, next);
-      if (stale) giveOwnId(stale);
+      if (stale) giveOwnId(stale.uid, stale);
       const holder = criterionBy('id', own);
       id = holder === undefined || holder.uid === uid ? own : uid;
     }
@@ -644,7 +644,7 @@ export function createApplyWriteApi(
       if (table === CRITERIA && typeof values.id === 'string') {
         const { task_id: task, kind, text, source_key: source } = values;
         const stale = staleIdHolder(db, uid, values.id, { task, kind, text, source });
-        if (stale) giveOwnId(stale);
+        if (stale) giveOwnId(stale.uid, stale);
       }
       const cols = Object.keys(values).sort();
       checkColumns(def, cols);

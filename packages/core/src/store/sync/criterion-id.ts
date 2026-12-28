@@ -24,10 +24,14 @@ export interface CriterionContent {
 }
 
 /** A stored criterion. */
-export interface StoredCriterion extends CriterionContent {
+export type StoredCriterion = {
   readonly uid: string | null;
   readonly id: string;
-}
+  readonly task: string;
+  readonly kind: string;
+  readonly text: string;
+  readonly source: string | null;
+};
 
 /** Reads a {@link StoredCriterion}; a WHERE clause follows. */
 export const CRITERION_SQL = `SELECT uid, id, task_id AS task, kind, text, source_key AS source FROM main.${CRITERIA}`;
