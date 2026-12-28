@@ -360,6 +360,23 @@ the committed plan (T13184), so the `latest` publish carries the flag, and
 installed CLIs show the stronger HOTFIX notice once it is `latest` (see
 [`verb-matrix.md`](../reference/verb-matrix.md)). Nothing else is needed.
 
+## Automatic canaries
+
+`auto-canary.yml` looks at main every 15 minutes and publishes the newest unreleased commit as
+`<next version>-canary.<n>` on the `canary` dist-tag. `latest` is never touched.
+
+- **What qualifies.** The commit's own CI push run has `CI`, `Contracts Dep Lint`, the
+  `Continuity Gate` and every unit-test shard at `success`; a skipped job does not count.
+  `release.yml` then verifies the tag again before it publishes.
+- **Pace.** At most one an hour, and none while another `release.yml` run is active. A running
+  canary does not block a stable cut, and stable notes start from the last stable tag.
+- **Stop switch.** `gh variable set AUTO_CANARY --body off` stops new canaries;
+  `gh variable delete AUTO_CANARY` starts them again. Cancel a running one with `gh run cancel <id>`.
+- **Rolling back.** A published canary cannot be withdrawn and the dist-tag is not moved. Set the
+  stop switch, revert the change on main, then remove the switch: the next canary carries the
+  revert. Until then, install a known good version by number: `npm i -g @cleocode/cleo@<version>`.
+- **Preview.** `gh workflow run auto-canary.yml -f dry_run=true` prints the choice only.
+
 ## Troubleshooting
 
 ### `cleo/merge-close` is red on a green PR
