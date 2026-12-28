@@ -821,9 +821,11 @@ export function rankAndCapFindHits(
   const phrase = query.trim().toLowerCase().replace(/\s+/g, ' ');
   const terms = lessonScores?.size ? lessonTerms(query) : undefined;
   const docName = docQuerySlug(query);
+  const namedDoc = (hit: BrainCompactHit) =>
+    hit.type === 'doc' && !!docName && (hit.id === docName || hit.replaces === docName);
+  const inferredName = docName && docName !== query.trim() && hits.some(namedDoc);
   const score = (hit: BrainCompactHit): number => {
-    if (hit.type === 'doc' && docName && (hit.id === docName || hit.replaces === docName))
-      return words.length + 2;
+    if (namedDoc(hit)) return words.length + 2;
     const title = hit.title.toLowerCase();
     if (hit.partial && terms) {
       const support = lessonScores?.get(hit);
@@ -831,6 +833,9 @@ export function rankAndCapFindHits(
       const tokens = wordSet(title);
       return terms.filter((term) => tokens.has(term)).length;
     }
+    // An inferred document name must not displace a matching decision or STOP at limit one.
+    if (inferredName && hit.type !== 'doc' && title.includes(phrase))
+      return words.length + (hit.type === 'decision' ? 4 : 3);
     if (words.length > 1 && title.includes(phrase)) return words.length + 1;
     return words.filter((w) => title.includes(w)).length;
   };

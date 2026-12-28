@@ -396,6 +396,42 @@ it.each([
   expect((docs.data as SearchBrainCompactResult).results.every((h) => h.type === 'doc')).toBe(true);
 });
 
+it('keeps a HOLD decision and a STOP observation ahead of a document inferred from plain words (T16075)', async () => {
+  const { createAttachmentStore } = await import('../../store/attachment-store.js');
+  const bytes = Buffer.from('Instructions for the next version.');
+  await createAttachmentStore().put(
+    bytes,
+    { kind: 'blob', storageKey: '', mime: 'text/markdown', size: bytes.length },
+    'task',
+    'T101',
+    'test',
+    env.tempDir,
+    { slug: 'release-plan', type: 'plan' },
+  );
+  const query = 'release plan';
+  const decision = await memoryDecisionStore(
+    { decision: 'HOLD the release plan', rationale: 'Await independent review' },
+    env.tempDir,
+  );
+  expect(decision.success).toBe(true);
+  const observation = await memoryObserve(
+    { title: 'STOP the release plan', text: 'The release plan is on hold.', scope: 'project' },
+    env.tempDir,
+  );
+  expect(observation.success).toBe(true);
+  const find = async (tables: string[], limit = 1) => {
+    const result = await memoryFind({ query, tables, limit, compact: true }, env.tempDir);
+    expect(result.success).toBe(true);
+    return (result.data as SearchBrainCompactResult).results.map((hit) => hit.type);
+  };
+  expect(await find(['docs'])).toEqual(['doc']);
+  expect(await find(['decisions', 'docs'])).toEqual(['decision']);
+  expect(await find(['observations', 'docs'])).toEqual(['observation']);
+  const all = ['decisions', 'observations', 'docs'];
+  expect(await find(all)).toEqual(['decision']);
+  expect(await find(all, 3)).toEqual(['decision', 'observation', 'doc']);
+});
+
 it('keeps project evidence, direct titles and the best document ahead of an owner body tie (T15296)', () => {
   const doc = (id: string): BrainCompactHit => ({
     id,
@@ -418,6 +454,9 @@ it('keeps project evidence, direct titles and the best document ahead of an owne
     rankAndCapFindHits(items, query, 10).results.map((h) => h.id);
   const mention = { ...doc('mention'), title: 'worker mailbox' };
   const current = { ...doc('current'), replaces: 'worker-mailbox' };
+  const stop = { ...owner, title: 'STOP the worker mailbox' };
+  expect(ids([current, stop])).toEqual(['owner', 'current']);
+  expect(ids([stop, current], 'worker-mailbox')).toEqual(['current', 'owner']);
   expect(ids([mention, current])).toEqual(['current', 'mention']);
   expect(ids([mention, current], 'worker mailbox?')).toEqual(['mention', 'current']);
   expect(ids(entries)).toEqual(['exact', 'a', 'b', 'local', 'c', 'owner', 'd', 'partial']);
