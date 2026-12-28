@@ -593,11 +593,43 @@ describe('the proof', () => {
     expect(kind.changed.length).toBeGreaterThan(0);
   }, 120_000);
 
-  it('asks AKB for few entries, each as of the last change, and never loads the store', async () => {
+  it('names an open entry in the middle of its kind that only AKB tells otherwise', async () => {
+    const source = sourceOf(copyOf('project'));
+    const { entries } = source.plan;
+    const open = entries.filter(({ kind, audience, to }) => {
+      return kind === 'memory_node' && audience !== 'restricted' && to === null;
+    });
+    const [text, state, end, gone] = open.slice(Math.floor(open.length / 2));
+    if (open.length < 9 || !text || !state || !end || !gone) throw new Error('too few open nodes');
+    const proof = await prove(source, entries, (reader) => {
+      const get = reader.get.bind(reader);
+      reader.get = async (actor, key, opts) => {
+        const entry = await get(actor, key, opts);
+        if (!entry || key === gone.key) return null;
+        if (key === text.key) return { ...entry, data: { ...entry.data, text: 'other words' } };
+        if (key === state.key) return { ...entry, data: { ...entry.data, standing: 'other' } };
+        if (key !== end.key) return entry;
+        return { ...entry, valid: { ...entry.valid, to: '2031-01-01T00:00:00.000Z' } };
+      };
+    });
+    expect(proof).toMatchObject({ ok: false, missing: [], extra: [] });
+    const reasons = proof.changed.map(({ key, reason }) => [key.join(), reason]);
+    expect(Object.fromEntries(reasons)).toEqual({
+      ...Object.fromEntries(
+        [text, state, end].map(({ id, audience }) => [
+          id.join(),
+          `is told otherwise to ${audience} readers`,
+        ]),
+      ),
+      [gone.id.join()]: `cannot be read by ${gone.audience} readers`,
+    });
+  }, 120_000);
+
+  it('asks AKB for every entry as of the last change, and never loads the store', async () => {
     const source = sourceOf(copyOf('project'));
     const { entries } = source.plan;
     expect(entries.length).toBeGreaterThan(200);
-    const asked: Array<Parameters<AkbReader['get']>[2]> = [];
+    const asked: Array<Parameters<AkbReader['get']>> = [];
     let last: number | undefined;
     const all = vi.spyOn(StatementSync.prototype, 'all');
     try {
@@ -607,7 +639,7 @@ describe('the proof', () => {
         vi.spyOn(reader, 'verifyIntegrity').mockResolvedValue([]);
         const get = reader.get.bind(reader);
         reader.get = (actor, key, opts) => {
-          asked.push(opts);
+          asked.push([actor, key, opts]);
           return get(actor, key, opts);
         };
         all.mockClear();
@@ -619,10 +651,10 @@ describe('the proof', () => {
       all.mockRestore();
     }
     expect(last).toBeGreaterThan(0);
-    expect(asked.every((opts) => opts?.known === last && opts?.at !== undefined)).toBe(true);
-    const closed = entries.filter(({ audience }) => audience === 'restricted').length;
-    expect(asked.length).toBeGreaterThan(closed);
-    expect(asked.length).toBeLessThan(entries.length);
+    expect(asked.every(([, , opts]) => opts?.known === last && opts?.at !== undefined)).toBe(true);
+    expect(new Set(asked.map(([, key]) => key))).toEqual(new Set(entries.map(({ key }) => key)));
+    // Who is kept out of an open entry is tried with a few only.
+    expect(asked.length).toBeLessThan(2 * entries.length);
   }, 120_000);
 
   it('fails for a history that does not fit its hashes, and for a file written to meanwhile', async () => {

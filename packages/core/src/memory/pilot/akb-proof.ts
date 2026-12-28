@@ -19,13 +19,16 @@
  * The tables are read a few rows at a time in one transaction (T16218). Of each
  * entry only digests and findings are kept.
  *
- * What the tables cannot show is what AKB makes of them for a caller. That is asked
- * of the first entry of each kind, audience and time, and of every entry that differs:
- * its own readers find it, without the source row, and neither the readers of the level
- * below nor another project do. Every closed entry is asked for once more, by an
- * ordinary reader. So one entry that AKB would treat unlike others of its class is
- * found only when it is closed. The gets name the last change, so they prove AKB's
- * reading from the file and not from its copy in memory.
+ * What the tables cannot show is what AKB makes of them for a caller. So AKB is asked
+ * for every entry. One that is open must be told to its own readers as the plan has it,
+ * without its source row, and one that is closed must be kept from ordinary readers.
+ * That the readers of the level below an open entry and another project find nothing is
+ * tried with the first entry of each kind, audience, time and succession, and with every
+ * entry that differs, and not with the others.
+ *
+ * Every get names the last change, so this proves how AKB reads the file and says nothing
+ * of the copy in memory that answers its ordinary reads. Those are compared by
+ * `akb-compare.ts` (T16245), for the questions that it is given.
  *
  * @task T16181
  * @task T16246
@@ -36,7 +39,12 @@
 
 import { hash } from 'node:crypto';
 import { isDeepStrictEqual } from 'node:util';
-import type { AkbActor, AkbReader, AkbTables } from '@cleocode/contracts/memory/akb-engine.js';
+import type {
+  AkbActor,
+  AkbEntry,
+  AkbReader,
+  AkbTables,
+} from '@cleocode/contracts/memory/akb-engine.js';
 import type {
   MemoryAkbEntry,
   MemoryAkbPlan,
@@ -450,7 +458,7 @@ const askedAt = ({ from, to }: MemoryAkbEntry, now: string): string =>
 
 /**
  * What decides who reads an entry, beside its key and its space. AKB looks at nothing else in
- * it, and the tables say the same of every row, so one row speaks for all that share this.
+ * it, so one speaks for all that share this when it is tried who is kept out.
  */
 const readingClass = ({ kind, audience, from, to, successor }: MemoryAkbEntry, now: string) =>
   [
@@ -461,13 +469,34 @@ const readingClass = ({ kind, audience, from, to, successor }: MemoryAkbEntry, n
     successor !== undefined,
   ].join();
 
-/** Who can read an entry and should not, or the other way round. */
+/** Whether AKB tells an open entry as the plan has it. What it adds of its own is not judged. */
+function toldAsPlanned(entry: MemoryAkbEntry, seen: AkbEntry, space: string): boolean {
+  const { origin: _source, ...asked } = entry.data;
+  const { origin: _shown, ...told } = seen.data;
+  return (
+    seen.space === space &&
+    seen.kind === entry.kind &&
+    seen.title === entry.title &&
+    seen.audience === entry.audience &&
+    seen.valid.from === entry.from &&
+    seen.valid.to === entry.to &&
+    isDeepStrictEqual(told, asked)
+  );
+}
+
+/**
+ * What AKB tells of an entry and should not, or the other way round. `differs` says that the
+ * tables hold it otherwise already, and `sample` that everyone who is kept out is tried.
+ */
 async function wrongReaders(
   reader: AkbReader,
   scope: MemoryStoreScope,
-  { key, audience }: MemoryAkbEntry,
+  entry: MemoryAkbEntry,
   at: { readonly at: string; readonly known: number },
+  { differs, sample }: { readonly differs: boolean; readonly sample: boolean },
 ): Promise<string[]> {
+  const { key, audience } = entry;
+  const closed = audience === 'restricted';
   const levels = ['public', 'internal', 'personal', 'restricted'] as const;
   const below = levels[levels.indexOf(audience) - 1] ?? 'public';
   const outsider = {
@@ -475,15 +504,22 @@ async function wrongReaders(
     spaces: [memorySpace({ scope: 'project', projectId: 'some-other-project' }), 'main'],
   };
   const wrong: string[] = [];
-  const seen = await reader.get(memoryReader(scope, audience), key, at);
-  if (seen?.key !== key) wrong.push(`cannot be read by ${audience} readers`);
-  if (audience !== 'restricted' && seen?.data.origin !== undefined) {
-    wrong.push(`shows its source row to ${audience} readers`);
+  if (!closed || sample) {
+    const seen = await reader.get(memoryReader(scope, audience), key, at);
+    if (seen?.key !== key) wrong.push(`cannot be read by ${audience} readers`);
+    else if (!closed && !differs && !toldAsPlanned(entry, seen, memorySpace(scope))) {
+      wrong.push(`is told otherwise to ${audience} readers`);
+    }
+    if (!closed && seen?.data.origin !== undefined) {
+      wrong.push(`shows its source row to ${audience} readers`);
+    }
   }
-  if (await reader.get(memoryReader(scope, below), key, at)) {
+  if ((closed || sample) && (await reader.get(memoryReader(scope, below), key, at))) {
     wrong.push(`can be read by ${below} readers`);
   }
-  if (await reader.get(outsider, key, at)) wrong.push('can be read from another project');
+  if (sample && (await reader.get(outsider, key, at))) {
+    wrong.push('can be read from another project');
+  }
   return wrong;
 }
 
@@ -556,8 +592,7 @@ export async function proveMemoryAkb(
 
   // Of one named change, AKB reads each entry from the file and never loads its copy of the store.
   const known = (await reader.checkpoint())?.seq ?? 0;
-  const ordinary = memoryReader(scope, 'personal');
-  const asked = new Set<string>();
+  const sampled = new Set<string>();
   for (const entry of plan.entries) {
     const name = `${space}/${entry.key}`;
     const found = stored.get(name);
@@ -570,16 +605,11 @@ export async function proveMemoryAkb(
     const wrong = differences(entry, found, space);
     const when = { at: askedAt(entry, now), known };
     const alike = readingClass(entry, now);
-    if (wrong.length > 0 || !asked.has(alike)) {
-      // One that differs speaks for no other.
-      if (wrong.length === 0) asked.add(alike);
-      wrong.push(...(await wrongReaders(reader, scope, entry, when)));
-    } else if (
-      entry.audience === 'restricted' &&
-      (await reader.get(ordinary, entry.key, when)) !== null
-    ) {
-      wrong.push('can be read by personal readers');
-    }
+    const differs = wrong.length > 0;
+    const sample = differs || !sampled.has(alike);
+    // One that differs speaks for no other.
+    if (!differs) sampled.add(alike);
+    wrong.push(...(await wrongReaders(reader, scope, entry, when, { differs, sample })));
     if (wrong.length > 0) changed.push({ ...at, reason: wrong.join('; ') });
   }
   for (const [name, entry] of stored) {
