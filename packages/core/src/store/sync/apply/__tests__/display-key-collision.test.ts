@@ -23,6 +23,7 @@ import { computeBriefing } from '../../../../sessions/briefing.js';
 import { buildAcRowId } from '../../../../tasks/ac-identity.js';
 import { addTask } from '../../../../tasks/add.js';
 import { showTask } from '../../../../tasks/show.js';
+import { createMigratedStore } from '../../../__tests__/migrated-store.js';
 import {
   _resetDualScopeDbCache,
   getDualScopeNativeDb,
@@ -77,7 +78,7 @@ afterEach(() => {
 
 async function device(name: keyof typeof IDS, folder: string = name): Promise<Device> {
   const root = join(dir, folder);
-  mkdirSync(join(root, '.cleo'), { recursive: true });
+  await createMigratedStore(join(root, '.cleo', 'cleo.db'), dir);
   mkdirSync(join(root, '.git'));
   writeFileSync(
     join(root, '.cleo', 'config.json'),
