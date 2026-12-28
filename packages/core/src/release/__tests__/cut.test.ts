@@ -905,6 +905,15 @@ describe('release.yml runs in flight (T14184)', () => {
     expect(calls.some((c) => c.includes('POST'))).toBe(false);
   });
 
+  it('a running canary does not block a stable cut, only another prerelease (T16071)', async () => {
+    const releaseRuns = [{ id: 5, head_branch: `v${NEXT}-canary.1`, status: 'in_progress' }];
+    const { runner } = fakeRunner({ [shas.head]: 'success' }, { releaseRuns });
+    const stable = await releaseCut({ version: NEXT, projectRoot: work, runner });
+    expect(stable.success && stable.data.inFlight).toEqual([]);
+    const canary = await releaseCut({ version: `${NEXT}-canary.2`, projectRoot: work, runner });
+    expect(canary.success && canary.data.inFlight.map((r) => r.runId)).toEqual([5]);
+  });
+
   it('a completed run, a higher tag or --allow-in-flight lets the cut tag', async () => {
     ttyAnswer = `v${NEXT}`;
     const { runner: done } = fakeRunner(

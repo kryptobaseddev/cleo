@@ -295,7 +295,8 @@ export const PROBES = Object.freeze([
     needsProject: true,
     forbid: [CORE_BARREL, MODEL_SDKS, DRIZZLE_CJS],
     require: [DRIZZLE_ESM_DRIVER],
-    maxModules: 400,
+    // T15187: +1 for store/schema/column-transforms.js, split out so that Nexus can use the merge rules without Drizzle.
+    maxModules: 401,
     maxRssMb: 200,
   },
   {
@@ -350,7 +351,8 @@ export const PROBES = Object.freeze([
     args: ['briefing'],
     needsProject: true,
     forbid: [CORE_BARREL, MODEL_SDKS, DRIZZLE_CJS],
-    maxModules: 780,
+    // T15187: +1 for store/schema/column-transforms.js, split out so that Nexus can use the merge rules without Drizzle.
+    maxModules: 781,
     maxRssMb: 260,
   },
   {
@@ -602,7 +604,8 @@ export const PROBES = Object.freeze([
     // T14909: +1, resources/safe-signal.js (spawn-wrapper's two group kills go through the one guard
     // that refuses 0, 1, this process and its own group; the module is 120 lines, node:fs and
     // node:child_process only).
-    maxModules: 706,
+    // T15187: +1 for store/schema/column-transforms.js, split out so that Nexus can use the merge rules without Drizzle.
+    maxModules: 707,
     maxRssMb: 250,
   },
   {
@@ -648,7 +651,8 @@ export const PROBES = Object.freeze([
     // T14909: +1, resources/safe-signal.js (the shared group-kill guard; see nexus-status).
     // T14876: +2 for the stuck_processes check: doctor/stuck-processes.js and the
     // ps reader it shares with `cleo doctor system`, doctor/system-health.js.
-    maxModules: 1023,
+    // T15187: +1 for store/schema/column-transforms.js, split out so that Nexus can use the merge rules without Drizzle.
+    maxModules: 1024,
     maxRssMb: 310,
   },
   {
@@ -662,7 +666,8 @@ export const PROBES = Object.freeze([
     ownSession: true,
     forbid: [CORE_BARREL, CONTRACTS_BARREL, MODEL_SDKS, DRIZZLE_CJS],
     expectExit: 0,
-    maxModules: 800,
+    // T15187: +1 for store/schema/column-transforms.js, split out so that Nexus can use the merge rules without Drizzle.
+    maxModules: 801,
     maxRssMb: 240,
   },
   {
@@ -724,7 +729,8 @@ export const PROBES = Object.freeze([
     },
     forbid: [CORE_BARREL, CONTRACTS_BARREL, MODEL_SDKS, DRIZZLE_CJS],
     expectExit: 0,
-    maxModules: 800,
+    // T15187: +1 for store/schema/column-transforms.js, split out so that Nexus can use the merge rules without Drizzle.
+    maxModules: 801,
     maxRssMb: 300,
   },
 ]);

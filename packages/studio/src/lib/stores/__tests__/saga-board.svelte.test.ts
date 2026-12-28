@@ -87,6 +87,34 @@ const ROW = (id: string, status: BoardSnapshotRow['status']): BoardSnapshotRow =
 });
 
 describe('SagaBoardStore', () => {
+  it('shows the linked project before hydration even when a selected project has the same id', () => {
+    const hydrator = staticHydrator([ROW('T101', 'pending')]);
+    const hydrate = vi.spyOn(hydrator, 'hydrate');
+    const subscriptionFactory = vi.fn(captureSubscription().factory);
+    const board = createSagaBoard({
+      initialTasks: [
+        {
+          id: 'T101',
+          title: 'Linked project',
+          description: 'Loaded by project ID from the route',
+          status: 'done',
+          priority: 'high',
+          createdAt: '2026-01-01',
+        },
+      ],
+      hydrator,
+      subscriptionFactory,
+    });
+    const cleanup = $effect.root(() => {
+      flushSync();
+      expect(board.cards).toMatchObject([{ id: 'T101', title: 'Linked project', status: 'done' }]);
+      expect(board.hydrated).toBe(false);
+      expect(hydrate).not.toHaveBeenCalled();
+      expect(subscriptionFactory).not.toHaveBeenCalled();
+    });
+    cleanup();
+  });
+
   it('hydrates once and buckets rows into agent-lifecycle lanes', async () => {
     const board = createSagaBoard({
       hydrator: staticHydrator([ROW('T1', 'pending'), ROW('T2', 'active')], ['T2']),
@@ -174,6 +202,18 @@ describe('SagaBoardStore', () => {
     cleanup();
   });
 
+  it('uses the server snapshot until a successful retry, including an empty result', async () => {
+    const hydrate = vi.fn(staticHydrator([]).hydrate).mockRejectedValueOnce(new Error('offline'));
+    const board = createSagaBoard({ hydrator: { hydrate } });
+    await board.hydrate();
+    expect(board.hydrated).toBe(false);
+    expect(board.error).toBe('offline');
+    await board.hydrate();
+    expect(board.hydrated).toBe(true);
+    expect(board.error).toBeNull();
+    expect(board.total).toBe(0);
+  });
+
   it('a live event re-hydrates the board (the poll replacement)', async () => {
     const hydrate = vi.fn(async () => ({ rows: [ROW('T1', 'pending')], activeWorkerIds: [] }));
     const sub = captureSubscription();
@@ -187,6 +227,9 @@ describe('SagaBoardStore', () => {
     expect(hydrate).toHaveBeenCalledTimes(1);
 
     board.connect();
+    sub.emit({ event: 'connected' });
+    sub.emit({ event: 'heartbeat' });
+    expect(hydrate).toHaveBeenCalledTimes(1);
     sub.emit({ event: 'updated' });
     // The live event triggers a second hydration.
     await vi.waitFor(() => expect(hydrate).toHaveBeenCalledTimes(2));

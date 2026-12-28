@@ -155,8 +155,9 @@ attach to the branch-tip SHA — which *is* the PR head commit — so branch
 protection is satisfied without human intervention.
 
 One subtlety worth keeping in mind if you edit `ci.yml`: `dorny/paths-filter`
-infers its comparison point from the event (base branch for `pull_request`,
-previous commit for `push`). For `workflow_dispatch` and `merge_group`, the
+infers its comparison point from the event (base branch for `pull_request`).
+A push to main names the newest earlier main commit whose own run was green, so
+a job that failed on one commit runs again on the next (T16071). For `workflow_dispatch` and `merge_group`, the
 filter uses the default branch as its explicit `base`. Without it
 every path filter reports `false`, every job skips, and the aggregate `CI` job
 passes **vacuously** — a green check that tested nothing.
@@ -313,7 +314,7 @@ Release preflight runs vitest directly.
   does not block every PR.
 - If the quarantine cannot be read (a `gh` error), it is treated as empty, so failures block.
 
-## Release candidate gate: canary first, then latest (T13144, T13181)
+## Release candidate gate: candidate first, then latest (T13144, T13181)
 
 A stable release reaches users only after its release candidate has been
 installed from npm and checked. Everything runs inside `release.yml`, through
@@ -322,18 +323,26 @@ and no dist-tag move anywhere.
 
 For a tag `v2026.X.Y`, the Publish job:
 
-1. publishes every package as `2026.X.Y-rc.ci.<run number>` under the `canary`
-   dist-tag, from the tagged commit's build. pnpm pins each @cleocode
+1. publishes every package as `2026.X.Y-rc.ci.<run number>` under the `candidate`
+   dist-tag (not `canary`, which an automatic canary can move between a failed run and its re-run), from the tagged commit's build. pnpm pins each @cleocode
    dependency at the candidate's exact version, so the candidate is a coherent
    set;
 2. proves the candidate installable from npm: `scripts/execute-payload.mjs`
-   checks metadata, tarball and `dist-tags.canary` for every package (15 minute
+   checks metadata, tarball and `dist-tags.candidate` for every package (15 minute
    budget);
 3. installs `@cleocode/cleo@2026.X.Y-rc.ci.<n>` from npm into a sandbox and runs
    the health checks (`scripts/release-canary-soak.mjs`: coherent @cleocode
    versions, `--version`, `init`, `session start`, a saga and epic write,
    `show`, `find`, `doctor`);
 4. only if both pass, publishes `2026.X.Y` under `latest` from the same commit.
+
+Steps 1 to 3 are skipped when a canary already proved this exact commit
+(T16253): its `release.yml` run succeeded and left a `canary-soak-<version>`
+receipt in which every check passed. The log then says `Release candidate
+skipped: <canary>`. `scripts/canary-proof.mjs <sha>` prints that canary, or says
+why there is none; anything it cannot read counts as no proof and the full round
+runs. The check that the first 17 packages install before `@cleocode/cleo` is
+published to `latest` always runs.
 
 Steps 2 and 3 are blocking: a failure stops the job before `latest` is touched,
 and users keep the previous release. The Post-Deploy and Release Verdict jobs
@@ -347,14 +356,14 @@ the 15 minute budget (it has happened for `@cleocode/cleo`) fails step 2; re-run
 the failed job later and it continues from there. A re-run after `2026.X.Y`
 itself published skips the candidate.
 
-**Try a candidate yourself.** `npm i -g @cleocode/cleo@canary` installs the
-newest candidate; `node scripts/release-canary-soak.mjs` (or `--version
-2026.X.Y-rc.ci.<n>`) runs the same health checks in a sandbox.
+**Try a candidate yourself.** `npm i -g @cleocode/cleo@candidate` installs the
+newest candidate; `node scripts/release-canary-soak.mjs --version
+2026.X.Y-rc.ci.<n>` runs the same health checks in a sandbox.
 
 **Rolling back.** Without a token, `latest` cannot be moved by hand. A bad
 release is fixed forward: revert or fix on main and ship the next patch version,
 which goes through the same candidate gate. A package's first-ever publish gets
-`latest` from the registry regardless of `--tag canary` (npm tags a package's
+`latest` from the registry regardless of `--tag candidate` (npm tags a package's
 first version `latest`): when a package is added to `publish_pkg`, its first
 candidate is that package's `latest` until the final phase publishes the release,
 so never add a new package in a hotfix. The automatic candidate is
@@ -366,6 +375,29 @@ writes `"cleo": { "hotfix": true }` into `@cleocode/cleo`'s package.json from
 the committed plan (T13184), so the `latest` publish carries the flag, and
 installed CLIs show the stronger HOTFIX notice once it is `latest` (see
 [`verb-matrix.md`](../reference/verb-matrix.md)). Nothing else is needed.
+
+## Automatic canaries
+
+`auto-canary.yml` looks at main every 15 minutes and publishes the newest unreleased commit as
+`<next version>-canary.<n>` on the `canary` dist-tag. `latest` is never touched.
+
+- **What qualifies.** The commit's own CI push run has `CI`, `Contracts Dep Lint`, the
+  `Continuity Gate` and every unit-test shard at `success`; a skipped job does not count.
+  `release.yml` then verifies the tag again before it publishes.
+- **Pace.** At most one an hour, and none while another `release.yml` run is active. A running
+  canary does not block a stable cut: the tag is pushed at once, and its run waits for the canary's.
+  Releases run one at a time, and a waiting run is never dropped (`queue: max` in `release.yml`).
+  When a stable release has waited more than 30 minutes for a canary, cancel the canary run
+  (`gh run cancel <id>`), never the release.
+  Stable notes start from the last stable tag.
+- **Failed start.** A canary that was tagged but has no `release.yml` run is started again by the
+  next look, with the same tag.
+- **Stop switch.** `gh variable set AUTO_CANARY --body off` stops new canaries;
+  `gh variable delete AUTO_CANARY` starts them again. Cancel a running one with `gh run cancel <id>`.
+- **Rolling back.** A published canary cannot be withdrawn and the dist-tag is not moved. Set the
+  stop switch, revert the change on main, then remove the switch: the next canary carries the
+  revert. Until then, install a known good version by number: `npm i -g @cleocode/cleo@<version>`.
+- **Preview.** `gh workflow run auto-canary.yml -f dry_run=true` prints the choice only.
 
 ## Troubleshooting
 

@@ -64,7 +64,7 @@
   const linkedCommits = $derived(data.linkedCommits);
 
   const breadcrumbs = $derived<BreadcrumbItem[]>([
-    { label: 'Tasks', href: '/tasks' },
+    { label: 'Tasks', href: '/tasks?view=kanban' },
     ...(parent ? [{ label: parent.id, href: `/tasks/${parent.id}` }] : []),
     { label: task.id },
   ]);
@@ -138,7 +138,7 @@
       task.pipeline_stage ? `stage: ${task.pipeline_stage}` : null,
       task.size ? `size: ${task.size}` : null,
       task.assignee ? `assigned: ${task.assignee}` : null,
-      `updated ${formatTime(task.updated_at)}`,
+      task.updated_at ? `updated ${formatTime(task.updated_at)}` : null,
     ]
       .filter((x): x is string => x !== null)
       .join(' · '),
@@ -498,9 +498,9 @@
       </Card>
 
       <div class="sidebar-nav">
-        <Button variant="ghost" size="sm" href="/tasks" block>← All Tasks</Button>
+        <Button variant="ghost" size="sm" href="/tasks?view=kanban" block>← All Tasks</Button>
         {#if task.type === 'epic'}
-          <Button variant="ghost" size="sm" href={`/tasks?hierarchy=${task.id}`} block>
+          <Button variant="ghost" size="sm" href={`/tasks?view=hierarchy&epic=${task.id}`} block>
             View as tree
           </Button>
         {/if}

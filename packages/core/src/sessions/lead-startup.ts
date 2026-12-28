@@ -45,6 +45,17 @@ const checkpoint = z.looseObject({
 });
 const JOB_LOOKUP = 'cleo session job list';
 const JOB_COUNT = /^(?:\d+ jobs|Jobs unreadable): cleo session job list$/;
+/** Another save of the handoff. A reply with any other command loses only this field. */
+const namedSave = z
+  .looseObject({
+    author: z.string(),
+    text: z.string(),
+    read: z
+      .string()
+      .regex(/^cleo show \S+ --recent-notes 1 --before-note \d+ --field \/data\/task\/notePage$/),
+  })
+  .optional()
+  .catch(undefined);
 const harnessJobs = z.object({
   available: z.boolean(),
   items: z.array(
@@ -170,6 +181,10 @@ const board = observation.extend({
     }),
   ]),
   handoffState: z.enum(['current', 'drifted', 'held', 'partial']).optional(),
+  // Who stands behind the handoff, and the saves beside it (T16164).
+  unverified: z.literal(true).optional(),
+  lastVerified: namedSave,
+  unverifiedSave: namedSave,
   roots: z.array(z.looseObject({ id: z.string(), status: z.string() })),
   historicalBlockers: z.array(z.string()).optional(),
   // A full board replaces its pointer with the job count.
@@ -238,19 +253,22 @@ export async function readLeadStartup(cwd: string) {
   const projectRoot = getProjectRoot(cwd);
   const projectId = readDeclaredProjectIdentity(projectRoot)?.projectId;
   if (!projectId) return null;
-  const { computeLeadContinuity, readResumeLead } = await import('./resume-board.js');
+  const { computeLeadContinuity, freeSeatOf, readResumeLead } = await import('./resume-board.js');
   // A failed view throws, so the host shows its refusal instead of a longer board.
   const resume = await computeLeadContinuity(projectRoot);
   if (resume) {
     const { leadViewIncomplete } = await import('./resume-lead-view.js');
     const incomplete = leadViewIncomplete(resume);
-    return { transferAuthorized: false as const, incomplete, board: null, resume };
+    const seatFree = freeSeatOf(resume.notice);
+    return { transferAuthorized: false as const, incomplete, board: null, resume, seatFree };
   }
   const read = createLeadStartup(async (root, params) => ({
     success: true,
     data: await readResumeLead(root, true, params.prs),
   }));
-  return { ...(await read({ projectRoot, projectId })), resume: null };
+  const evidence = await read({ projectRoot, projectId });
+  const seatFree = freeSeatOf(evidence.board?.leadTransfer?.['notice']);
+  return { ...evidence, resume: null, seatFree };
 }
 
 function projectEvidence(value: Board) {

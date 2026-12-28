@@ -16,7 +16,7 @@
 
 import { spawnSync } from 'node:child_process';
 import { mkdirSync } from 'node:fs';
-import { join } from 'node:path';
+import { delimiter, join } from 'node:path';
 
 /**
  * Environment variables that point at a directory, mapped to that directory's
@@ -53,6 +53,20 @@ export const SANDBOX_ROOTS = Object.freeze({
 });
 
 /**
+ * Let an unreleased build migrate the stores of a sandbox, and no others: its value names the
+ * folders of `env` that hold stores (T16107). A sandbox moves `TMPDIR` beside its stores, so the
+ * general opt-in `1`, which covers temp folders only, does not reach them.
+ *
+ * @param {NodeJS.ProcessEnv} env - A sandbox environment. Call this again after changing
+ *   `CLEO_DIR`, `CLEO_HOME` or `NEXUS_HOME` in a copy of it.
+ * @returns {{CLEO_ALLOW_WORKTREE_BUILD_MIGRATIONS: string}} The opt-in to merge into `env`.
+ */
+export function allowSandboxStores(env) {
+  const folders = [env.CLEO_DIR, env.CLEO_HOME, env.NEXUS_HOME].filter(Boolean);
+  return { CLEO_ALLOW_WORKTREE_BUILD_MIGRATIONS: folders.join(delimiter) };
+}
+
+/**
  * Create the isolated runtime roots and return the child environment.
  *
  * @param {string} root - Owned temporary directory; every root is created under it.
@@ -79,7 +93,7 @@ export function sandboxEnvironment(root, extraRoots = {}) {
     env[key] = join(root, path);
     mkdirSync(env[key], { recursive: true });
   }
-  return env;
+  return Object.assign(env, allowSandboxStores(env));
 }
 
 /**

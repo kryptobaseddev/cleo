@@ -16,9 +16,11 @@ import type {
   CloudConflictField,
   CloudConflictResolveResult,
   CloudConflictsResult,
+  CloudConflictsRetryResult,
   CloudDeviceOverviewResult,
   CloudJournalActivityResult,
   CloudLeaseReleaseResult,
+  CloudNumberReport,
   CloudPushResult,
   CloudRestoreNext,
   CloudRestoreResult,
@@ -155,6 +157,7 @@ export async function runSyncDisable(args: Args): Promise<void> {
  */
 export async function runCloudSync(args: Args): Promise<void> {
   const scope = stringArg(args, 'scope') === undefined ? undefined : scopeArg(args, 'cloud.sync');
+  let numberLines: (report: CloudNumberReport) => string[] = () => [];
   await runCloudRead<CloudSyncResult>(
     'cloud.sync',
     async () => {
@@ -176,15 +179,21 @@ export async function runCloudSync(args: Args): Promise<void> {
           },
         );
       }
+      if (result.streams.some((st) => st.numbers)) {
+        ({ numberReportLines: numberLines } = await import(
+          /* webpackIgnore: true */ '@cleocode/core/store/sync/number-collisions.js'
+        ));
+      }
       return result;
     },
     (r) =>
       r.streams
-        .map((st) =>
+        .flatMap((st) => [
           st.status === 'synced'
             ? `${st.streamId}: sent ${st.sent} segment(s), received ${st.received}, applied ${st.applied}${st.held > 0 ? `, ${st.held} held` : ''}${st.conflicts > 0 ? `, ${st.conflicts} in conflict` : ''} (at ${st.after} of ${st.head}).`
             : `${st.streamId ?? st.scope}: ${st.status}${st.refused ? ` (${st.refused})` : ''}.`,
-        )
+          ...(st.numbers ? numberLines(st.numbers).map(terminalSafe) : []),
+        ])
         .join('\n'),
   );
 }
@@ -558,7 +567,7 @@ async function runCloudDeviceOverview(args: Args): Promise<void> {
 }
 
 /**
- * `cleo cloud conflicts [list|resolve <id>] [--all] [--stream] [--scope]`:
+ * `cleo cloud conflicts [list|resolve <id>|retry [--apply]] [--all] [--stream] [--scope]`:
  * the sync conflicts this store's apply recorded (T12344 PR-6). Local only.
  *
  * @param args - Parsed args.
@@ -607,11 +616,39 @@ export async function runCloudConflicts(args: Args): Promise<void> {
     );
     return;
   }
+  if (action === 'retry') {
+    await runCloudRead<CloudConflictsRetryResult>(
+      'cloud.conflicts.retry',
+      async () => {
+        if (scopeArg(args, 'cloud.conflicts.retry') === 'global') {
+          throw Object.assign(new Error('retry works on the project store only'), {
+            code: 'E_VALIDATION',
+            fix: 'run `cleo cloud conflicts retry` in the project, without --scope global',
+          });
+        }
+        return (await conflicts()).retryNexusCloudConflicts({ apply: args.apply === true });
+      },
+      (r) =>
+        [
+          `${r.dryRun ? 'Dry run, nothing changed: would restore' : 'Restored'} ${r.restored} refused insert(s); ${r.present} already here, ${r.refused} still refused.`,
+          `  open conflicts: ${r.open.before} -> ${r.open.after}`,
+          ...Object.entries(r.rows).map(([t, n]) => `  ${t}: ${n.before} -> ${n.after} row(s)`),
+          ...r.items
+            .filter((i) => i.outcome === 'refused')
+            .map(
+              (i) =>
+                `  #${i.id} ${i.table}/${terminalSafe(i.uid)}: ${terminalSafe(i.reason ?? '')}`,
+            ),
+          ...(r.dryRun && r.restored + r.present > 0 ? ['Run it with --apply.'] : []),
+        ].join('\n'),
+    );
+    return;
+  }
   if (action !== 'list') {
     failNexus(
       Object.assign(new Error(`unknown action '${action}'`), {
         code: 'E_VALIDATION',
-        fix: 'use `cleo cloud conflicts` (list) or `cleo cloud conflicts resolve <id>`',
+        fix: 'use `cleo cloud conflicts` (list), `cleo cloud conflicts resolve <id>` or `cleo cloud conflicts retry`',
       }),
       'cloud.conflicts',
     );

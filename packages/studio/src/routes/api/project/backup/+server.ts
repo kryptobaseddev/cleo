@@ -97,6 +97,7 @@ export const POST: RequestHandler = async ({ request, locals }) => {
   });
 
   const response = await executeCliAction(args, {
+    cwd: locals.projectCtx.projectPath,
     errorCode: 'E_BACKUP_FAILED',
     meta: { note: body.note },
   });
