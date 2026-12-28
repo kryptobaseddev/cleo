@@ -369,26 +369,30 @@ export async function searchDocsFts(
     );
     // A failed write may still leave a readable index.
     if (!(sync?.available ?? indexExists(native))) return null;
-    const match = docsFtsMatch(query);
-    if (match === null || limit <= 0) return [];
-    const stmt = native.prepare(
-      `SELECT r.slug FROM ${DOCS_FTS_TABLE} JOIN ${DOCS_FTS_ROWS_TABLE} r ` +
-        `ON r.rowid = ${DOCS_FTS_TABLE}.rowid WHERE ${DOCS_FTS_TABLE} MATCH ? ` +
-        `ORDER BY bm25(${DOCS_FTS_TABLE}, ${BM25_WEIGHTS}) LIMIT ?`,
-    );
-    const search = (expression: string) =>
-      (stmt.all(expression, limit) as Array<{ slug: string }>).map((row) => row.slug);
-    // Only the generated separators are unquoted. User terms are single
-    // alphanumeric words, so they cannot supply an operator here.
-    if (!onPartial || !match.includes(' OR ')) return search(match);
-    const all = search(match.replaceAll(' OR ', ' AND '));
-    if (all.length) return all;
-    const some = search(match);
-    if (some.length) onPartial();
-    return some;
+    return queryIndex(native, query, limit, onPartial);
   } catch {
     return null;
   }
+}
+
+function queryIndex(native: DatabaseSync, query: string, limit: number, onPartial?: () => void) {
+  const match = docsFtsMatch(query);
+  if (match === null || limit <= 0) return [];
+  const stmt = native.prepare(
+    `SELECT r.slug FROM ${DOCS_FTS_TABLE} JOIN ${DOCS_FTS_ROWS_TABLE} r ` +
+      `ON r.rowid = ${DOCS_FTS_TABLE}.rowid WHERE ${DOCS_FTS_TABLE} MATCH ? ` +
+      `ORDER BY bm25(${DOCS_FTS_TABLE}, ${BM25_WEIGHTS}) LIMIT ?`,
+  );
+  const search = (expression: string) =>
+    (stmt.all(expression, limit) as Array<{ slug: string }>).map((row) => row.slug);
+  // Only the generated separators are unquoted. User terms are single
+  // alphanumeric words, so they cannot supply an operator here.
+  if (!onPartial || !match.includes(' OR ')) return search(match);
+  const all = search(match.replaceAll(' OR ', ' AND '));
+  if (all.length) return all;
+  const some = search(match);
+  if (some.length) onPartial();
+  return some;
 }
 
 /** Browse live text heads or resolve a ranked full-text query, with no body copies. */
@@ -396,24 +400,28 @@ export async function browseDocs(
   projectRoot: string,
   query = '',
   filter: CatalogFilter = {},
+  snapshot?: DatabaseSync,
 ): Promise<CatalogDoc[]> {
+  // @sync-invariant none:local-only an inactive project must build its own index
+  if (snapshot && !indexExists(snapshot)) throw new Error('Document index unavailable');
   const term = query.trim();
   const { limit = 100, offset = 0 } = filter;
   let take = Math.max(32, limit + offset);
   async function ranked() {
+    if (snapshot) return queryIndex(snapshot, term, take);
     const hits = await searchDocsFts(projectRoot, term, take);
     // @sync-invariant none:local-only unavailable derived FTS reads must not look like empty results
     if (hits === null) throw new Error('Document index unavailable');
     return hits;
   }
   let slugs = term ? await ranked() : null;
-  const { native } = await bindTasksDomain(projectRoot);
+  const native = snapshot ?? (await bindTasksDomain(projectRoot)).native;
   let docs = currentCatalog(projectRoot, native)?.docs;
   if (!docs) {
     // Listing projects and checking hashes need no body reads or FTS writes.
     const before = native.isTransaction ? null : stamp(native);
-    const { listDocRefs } = await import('./slug-rename.js');
-    docs = catalogOf(await listDocRefs(projectRoot));
+    const { listDocRefsFromDb } = await import('./slug-rename.js');
+    docs = catalogOf(await listDocRefsFromDb(loadNodeSqliteDrizzle()({ client: native })));
     if (before !== null && !native.isTransaction && before === stamp(native)) {
       catalogs.set(native, { root: projectRoot, stamp: before, docs, indexed: false });
     }
