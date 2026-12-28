@@ -73,6 +73,18 @@ function append(id: string, at: string, body: string) {
   note(id, ...JSON.parse(String(row?.['notes_json'] ?? '[]')), `${at} UTC: ${body}`);
 }
 
+/** The fixture's handoff is the verified lead's: drop the mark of a save without AgentMBX. */
+function verified() {
+  const row = getNativeTasksDb(root)!
+    .prepare('SELECT notes_json FROM tasks_tasks WHERE id = ?')
+    .get('T4009');
+  const notes: string[] = JSON.parse(String(row?.['notes_json']));
+  note(
+    'T4009',
+    ...notes.map((text) => text.replace(/,"seat":"[a-z]+","unverified":true(?=\}$)/, '')),
+  );
+}
+
 /** Replace the declared roots; T4009 stays the continuation. */
 const anchorRoots = (...rootTaskIds: string[]) =>
   writeFile(
@@ -208,6 +220,7 @@ beforeEach(async () => {
     { taskId: 'T4009', notes: ACTION, checkpointPr: 334, checkpointBlockers: BLOCKERS },
     root,
   );
+  verified();
   // Implicit sessions that ended after the handoff and said nothing.
   for (let i = 0; i < 40; i++)
     await accessor.upsertSingleSession({
@@ -489,8 +502,10 @@ describe('cleo resume leads with the typed handoff (T15646)', () => {
     true,
   ])('T16089 decisions made after the save (lead crashed: %s)', (crashed) => {
     const env = { CLEO_SESSION_ID: 'ses_worker', CLAUDE_CODE_SESSION_ID: 'lead' };
-    const save = (notes: string, checkpointBlockers = BLOCKERS) =>
-      updateTask({ taskId: 'T4009', notes, checkpointPr: 334, checkpointBlockers }, root);
+    const save = async (notes: string, checkpointBlockers = BLOCKERS) => {
+      await updateTask({ taskId: 'T4009', notes, checkpointPr: 334, checkpointBlockers }, root);
+      verified();
+    };
     const reads = async () => {
       await seat('lead-session', crashed);
       return [await readResumeLead(root, true), await computeLeadContinuity(root, { prs: false })];
@@ -937,6 +952,38 @@ describe('cleo resume leads with the typed handoff (T15646)', () => {
     );
     expect(view).toMatchObject({ savedNextAction: ACTION, blockers: BLOCKERS, status: 'partial' });
   });
+
+  it('never passes 8192 bytes with the count of unknown holders, whatever is cut (T16165)', async () => {
+    const long = (start: string) =>
+      `${start} ${'ask the reviewer about the finding '.repeat(20)}`.slice(0, 480);
+    await addLeadDirective(root, {
+      text: long('STOP: do not merge PR #9101 before the owner says so,'),
+    });
+    await addLeadDirective(root, { text: long('Never merge with --admin,') });
+    for (let i = 1; i <= 15; i++)
+      await captureSessionHolds(root, `ses_${i}`, {
+        note: long(`STOP: worker hold ${i}, leave the labels alone,`),
+      });
+    const row = getNativeTasksDb(root)!
+      .prepare('SELECT notes_json FROM tasks_tasks WHERE id = ?')
+      .get('T4009');
+    const [saved = ''] = JSON.parse(String(row?.['notes_json'])) as string[];
+    // One byte more each time, so that an answer ends on every byte beside the ceiling.
+    for (let i = 0; i < 70; i++) {
+      const action = `${ACTION} ${'ü'.repeat(i >> 1)}${'x'.repeat(i % 2)}`;
+      note('T4009', saved.replace(ACTION, action));
+      const { budget, ...view } = (await read())!;
+      expect(bytes({ ...view, budget }), `action ${i}`).toBeLessThanOrEqual(8192);
+      expect(budget.bytes).toBe(bytes(view));
+      expect(budget.limitBytes).toBeLessThanOrEqual(8192);
+      expect(view).toMatchObject({
+        savedNextAction: action,
+        blockers: BLOCKERS,
+        unknownHolders: { count: 1, read: expect.stringMatching(/^cleo briefing/) },
+      });
+      expect(view.holds).toHaveLength(17);
+    }
+  }, 120_000);
 
   it('shows every standing directive whole until it is retired (T15642)', async () => {
     const rule = 'Ship stable releases, not only canaries.';
