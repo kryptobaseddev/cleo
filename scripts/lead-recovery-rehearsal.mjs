@@ -3626,7 +3626,8 @@ async function rootsLane(root, release) {
     const more = ['Crash recovery', 'Worker slots', 'Independent review'];
     const { old, key } = await releasedLead(lane, release, more);
     // Linked PRs filled the briefing in the trial. These ten leave the release just under its
-    // cap, and push a build that drops the records above it.
+    // cap, and push a build that drops the records above it. `crowded` only shows that the cap
+    // was exceeded: at f349200340 a little less over it still kept every record.
     const links = [
       ...key.roots.map((task) => [sibling, task]),
       ...key.roots.slice(2, 4).map((task) => [pr, task]),
@@ -3679,6 +3680,8 @@ async function upgradedLeadLane(root, release) {
     const resumed = (await resume()).reply?.success === true;
     const heirWrites = (await writeAs(heir, key, 'The heir', key.writer)) === key.writer;
     const former = openHarness(lane.owned, now, fixtureLeadSession);
+    const late = ['update', key.spare, '--note', 'The former lead'];
+    const { reply } = await attempt(former, late, key.writer);
     const { jobs } = (await invoke(reader, ['session', 'job', 'list'])).data;
     const held = jobs.find((row) => row.id === id);
     const live = jobs.find((row) => row.id === key.registered.id);
@@ -3687,7 +3690,8 @@ async function upgradedLeadLane(root, release) {
       refusalNamesPid: JSON.stringify(beside.reply?.error ?? '').includes(String(pid)),
       resumed,
       heirWrites,
-      formerRefused: (await writeAs(former, key, 'The former lead', key.writer, heir)) === null,
+      // Refused for its session, not for any other error.
+      formerRefused: reply?.success === false && /^E_SESSION_/.test(reply.error?.codeName),
       heldJob:
         // A held job keeps its restart text back until the hold is released.
         held?.state === 'gone' &&
@@ -4184,6 +4188,13 @@ if (isMain(import.meta.url)) {
     getNativeTasksDb(project)
       .prepare('DELETE FROM session_terminal_bindings WHERE session_id = ? AND binding_key LIKE ?')
       .run(path, `%:${rest[0]}@%`);
+    // CLEO's own parser: a changed key format must not leave the process behind unnoticed.
+    const { bindingProcess } = await import('../packages/core/dist/sessions/terminal-identity.js');
+    const left = getNativeTasksDb(project)
+      .prepare('SELECT binding_key FROM session_terminal_bindings WHERE session_id = ?')
+      .all(path);
+    if (left.some((row) => bindingProcess(row.binding_key)?.pid === Number(rest[0])))
+      throw Error('The process is still recorded');
   } else if (arg === '--fixture-done') {
     const project = realpathSync(process.env.CLEO_ROOT);
     if (!/^cleo-lead-drill-[a-zA-Z0-9]{6}$/.test(basename(dirname(dirname(project)))))
