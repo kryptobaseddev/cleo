@@ -244,8 +244,7 @@ function uniqueKeyFootprint(db: DatabaseSync, def: CaptureTableDef, op: LedgerOp
       const named = cols.map((c) =>
         image !== undefined && c in image ? c : (def.refSources?.get(c)?.uidColumn ?? c),
       );
-      const missing =
-        op.o === 'U' ? named.filter((c) => !(image !== undefined && c in image)) : [];
+      const missing = op.o === 'U' ? named.filter((c) => !(image !== undefined && c in image)) : [];
       if (missing.length === cols.length) continue; // the key does not move
       const current = missing.length > 0 ? currentWire(db, def, op.u, missing) : {};
       const values = named.map((c) => (image !== undefined && c in image ? image[c] : current[c]));

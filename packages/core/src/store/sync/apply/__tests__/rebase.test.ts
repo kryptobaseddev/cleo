@@ -1597,7 +1597,10 @@ describe('rows of one transaction trading a UNIQUE key (T15958)', () => {
     it(`${name} applies on a peer, and rewinds and replays on its origin`, async () => {
       const [a, b, c] = await withCriteria();
       const move = write(a, renumber(to));
-      publish(b, write(b, "UPDATE tasks_task_acceptance_criteria SET text = 'from B' WHERE uid = 'c2'"));
+      publish(
+        b,
+        write(b, "UPDATE tasks_task_acceptance_criteria SET text = 'from B' WHERE uid = 'c2'"),
+      );
       expect(sync(a), 'the renumbering was rewound and replayed').toMatchObject({ rebased: 1 });
       expect(ordinals(a)).toEqual(to);
       publish(a, move);
@@ -1616,7 +1619,10 @@ describe('rows of one transaction trading a UNIQUE key (T15958)', () => {
       a,
       "DELETE FROM tasks_task_acceptance_criteria WHERE id = 'c1'; UPDATE tasks_task_acceptance_criteria SET ordinal = 1 WHERE id = 'c2'",
     );
-    publish(b, write(b, "UPDATE tasks_task_acceptance_criteria SET text = 'from B' WHERE uid = 'c2'"));
+    publish(
+      b,
+      write(b, "UPDATE tasks_task_acceptance_criteria SET text = 'from B' WHERE uid = 'c2'"),
+    );
     expect(sync(a)).toMatchObject({ rebased: 1 });
     publish(a, move);
     for (const r of [a, b, c]) sync(r);
@@ -1697,7 +1703,9 @@ describe('rows of one transaction trading a UNIQUE key (T15958)', () => {
     for (const r of rs) sync(r);
     const keys = (r: Replica) =>
       (
-        r.db.prepare(`SELECT uid, ${key} AS k FROM ${table} WHERE ${key} IS NOT NULL`).all() as Array<{
+        r.db
+          .prepare(`SELECT uid, ${key} AS k FROM ${table} WHERE ${key} IS NOT NULL`)
+          .all() as Array<{
           uid: string;
           k: string;
         }>
@@ -1745,7 +1753,10 @@ describe('rows of one transaction trading a UNIQUE key (T15958)', () => {
     publish(a, swap);
     for (const r of [a, b, c]) sync(r);
     for (const r of [a, b, c]) {
-      expect(Object.values(ordinals(r)).every((o) => o >= 0), r.id).toBe(true);
+      expect(
+        Object.values(ordinals(r)).every((o) => o >= 0),
+        r.id,
+      ).toBe(true);
       expect(ordinals(r), r.id).toEqual(ordinals(c));
     }
   });
@@ -1754,7 +1765,9 @@ describe('rows of one transaction trading a UNIQUE key (T15958)', () => {
 describe('an evidence binding names its criterion by uid (T15944)', () => {
   const bindings = (r: Replica) =>
     r.db
-      .prepare('SELECT uid, ac_id, ac_uid, binding_type FROM tasks_evidence_ac_bindings ORDER BY uid')
+      .prepare(
+        'SELECT uid, ac_id, ac_uid, binding_type FROM tasks_evidence_ac_bindings ORDER BY uid',
+      )
       .all();
   const bind = (uid: string, acId: string, acUid: string) =>
     `INSERT INTO tasks_evidence_ac_bindings (id, evidence_atom_id, ac_id, binding_type, uid, ac_uid) VALUES ('${uid}', 'atom-${uid}', '${acId}', 'satisfies', '${uid}', '${acUid}')`;
@@ -1771,8 +1784,14 @@ describe('an evidence binding names its criterion by uid (T15944)', () => {
     };
     expect(JSON.parse(sealed.body).a, 'the local id never travels').not.toHaveProperty('ac_id');
     // The foreign write meets a row of the binding's transaction footprint.
-    const again = write(a, "UPDATE tasks_task_acceptance_criteria SET text = 'mine' WHERE uid = 'crit'; UPDATE tasks_evidence_ac_bindings SET binding_type = 'direct' WHERE uid = 'bind'");
-    publish(b, write(b, "UPDATE tasks_task_acceptance_criteria SET ordinal = 5 WHERE uid = 'crit'"));
+    const again = write(
+      a,
+      "UPDATE tasks_task_acceptance_criteria SET text = 'mine' WHERE uid = 'crit'; UPDATE tasks_evidence_ac_bindings SET binding_type = 'direct' WHERE uid = 'bind'",
+    );
+    publish(
+      b,
+      write(b, "UPDATE tasks_task_acceptance_criteria SET ordinal = 5 WHERE uid = 'crit'"),
+    );
     expect(sync(a)).toMatchObject({ rebased: 1 });
     publish(a, made, again);
     for (const r of [a, b, c]) sync(r);
@@ -1815,6 +1834,8 @@ describe('an evidence binding names its criterion by uid (T15944)', () => {
     publish(a, write(a, bind('lost', 'gone-local', 'gone')));
     for (const r of [a, b]) sync(r);
     expect(bindings(b)).toEqual([]);
-    expect(n(b.db, "SELECT count(*) AS n FROM _sync_conflict WHERE tbl = 'tasks_evidence_ac_bindings'")).toBe(1);
+    expect(
+      n(b.db, "SELECT count(*) AS n FROM _sync_conflict WHERE tbl = 'tasks_evidence_ac_bindings'"),
+    ).toBe(1);
   });
 });
