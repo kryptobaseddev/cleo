@@ -29,7 +29,13 @@ import {
   taskReferenceColumns,
 } from '../display-id-alias.js';
 import { mintRowUid } from '../row-identity.js';
-import { BIRTH_FP_COLUMN, rowIdentitySpec, UID_COLUMN } from '../row-identity-registry.js';
+import {
+  BIRTH_FP_COLUMN,
+  DISPLAY_KEYS,
+  type DisplayKeyTable,
+  rowIdentitySpec,
+  UID_COLUMN,
+} from '../row-identity-registry.js';
 import {
   advanceTaskIdSequence,
   renameBrainDisplayKeyNative,
@@ -398,23 +404,6 @@ export function announcePlacedRekeys(
 
 /** A value an op carries in `a`. */
 type OpValue = NonNullable<LedgerOp['a']>[string];
-
-/** A table whose local key is a counter display id. */
-interface DisplayKeyTable {
-  /** The key column. */
-  readonly column: string;
-  /** Prefix of the counter (`T`, `D`, `SN-`). */
-  readonly prefix: string;
-  /** Minimum digits (zero-padded). */
-  readonly width: number;
-}
-
-/** Tables whose key the origin re-mints (T13405). */
-const DISPLAY_KEYS: Readonly<Record<string, DisplayKeyTable>> = {
-  tasks_tasks: { column: 'id', prefix: 'T', width: 3 },
-  brain_decisions: { column: 'id', prefix: 'D', width: 3 },
-  brain_sticky_notes: { column: 'id', prefix: 'SN-', width: 3 },
-};
 
 /**
  * The counter display-key column of `table`, or null when its key is not a

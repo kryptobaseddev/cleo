@@ -10,8 +10,12 @@
  * with {@link mergeSpecFor}, then call {@link applyOp} per I, U and D op in
  * stream order. A K op re-keys the row and never reaches {@link applyOp}.
  *
+ * To check an op against its table's schema, look the table up with
+ * {@link syncCatalogTable} (T16180).
+ *
  * @module store/sync/merge/shared
  * @task T15187
+ * @task T16180
  */
 
 export { LedgerOp, LedgerTxn, LedgerValue, LedgerWireValue } from '@cleocode/contracts/ledger';
@@ -26,3 +30,21 @@ export {
 } from '../row-digest.js';
 export { canonicalJson, decodeEnc, type WireValue } from '../sealer-values.js';
 export * from './index.js';
+export {
+  SYNC_CATALOG,
+  type SyncCatalog,
+  type SyncCatalogTable,
+  type SyncColumn,
+  type SyncDisplayId,
+  type SyncDisplayIdMention,
+  type SyncForeignKey,
+  type SyncIdentity,
+  type SyncKeyClash,
+  type SyncReference,
+  type SyncReferenceKind,
+  type SyncRowsTable,
+  type SyncSecretTable,
+  type SyncUniqueKey,
+  type SyncUnsentTable,
+  syncCatalogTable,
+} from './sync-catalog.js';
