@@ -392,6 +392,7 @@ function waitingOnGroups(rows: SqlRow[]): ResumeWaitingOnGroups {
 }
 
 interface AnchorEvidence {
+  newerRootRead?: string;
   holds?: LeadTaskHolds;
   handoff?: ResumeLeadCheckpoint;
   savedAt?: string | null;
@@ -526,11 +527,7 @@ async function readProjectAnchors(
               const at = checkpoint
                 ? isoOf(/^(\S+ \S+) UTC: /.exec(checkpoint)?.[1])
                 : note.entry.at;
-              if (
-                !leadPages &&
-                at &&
-                source.startsWith(at.slice(0, 19).replace('T', ' ') + ' UTC: ')
-              )
+              if (at && source.startsWith(at.slice(0, 19).replace('T', ' ') + ' UTC: '))
                 noteTimes.set(taskId, at);
               // Reuse the row that produced the selector. A preview must never
               // join a clipped note to another root or requery a newer note.
@@ -695,6 +692,12 @@ async function readProjectAnchors(
         const newerRootTaskIds = at
           ? items.map(({ params }) => params.taskId).filter((id) => (noteTimes.get(id) ?? '') > at)
           : [];
+        if (leadPages && found && newerRootTaskIds.length) {
+          const latest = newerRootTaskIds.reduce((a, b) =>
+            (noteTimes.get(a) ?? '') >= (noteTimes.get(b) ?? '') ? a : b,
+          );
+          found.newerRootRead = reads.get(latest)?.cli;
+        }
         let structured = false;
         const page = pages.get(taskId);
         if (!leadPages && (page?.checkpoint || preview.text.startsWith('{'))) {
@@ -2468,7 +2471,7 @@ async function leadInputs(
           saved,
           note,
           handoffRead,
-          !!notice || (seat.incumbent.state === 'live' && !seat.held),
+          !!found.newerRootRead || !!notice || (seat.incumbent.state === 'live' && !seat.held),
           (seat.incumbent.state === 'live' && seat.incumbent.head) || undefined,
         )
       : undefined;
@@ -2509,6 +2512,7 @@ async function leadInputs(
         .all(),
     ),
     taskHolds: found.holds,
+    newerRootRead: found.newerRootRead,
     labels: found.labels,
     provisional: found.provisional,
     ...(ambiguous &&
@@ -2825,6 +2829,12 @@ async function projectLeadSnapshot(
   /** Say why the read is refused. Without room for that, the size stays the reason. */
   const refuse = (error: EngineErrorPayload) => {
     const before = result.handoff;
+    if (error.details === 'context-only' && input.newerRootRead) {
+      error = {
+        ...error,
+        fix: `Verify the current target against the root notes. Start with ${input.newerRootRead}`,
+      };
+    }
     // @sync-invariant none:local-only A passive read says why it refuses.
     result.handoff = { success: false, error };
     if (!fitNotes()) result.handoff = before;
@@ -2940,7 +2950,8 @@ async function projectLeadSnapshot(
     );
     return incomplete();
   }
-  if (!holds && !typed.success) refuse(typed.error);
+  if (!typed.success && (!holds || (input.newerRootRead && typed.error.details === 'context-only')))
+    refuse(typed.error);
   if (!holds && (typed.success || drifted))
     result.handoffState = typed.success ? 'current' : 'drifted';
   if (live && prCheck.state === 'live') {
@@ -4032,7 +4043,7 @@ async function leadResumeView(
     saved,
     handoffNote,
     handoffRead,
-    !!notice,
+    !!notice || !!read.anchors.continuation?.latestNote?.newerRootTaskIds?.length,
     (incumbent.state === 'live' && head) || undefined,
   );
   // Drift or a newer hold can refuse the checkpoint before the target check.
