@@ -89,7 +89,8 @@ export interface MemoryFindComparison {
   readonly disclosed: readonly string[];
   /**
    * What AKB found, with the saved index or without, that did not apply when the snapshot was
-   * taken, or came with other words than it has now: by graph id or key. Any fails the comparison.
+   * taken, or came with another kind, title or snippet than it has now: by graph id or key. Any
+   * fails the comparison.
    */
   readonly outdated: readonly string[];
   /** Found by SQLite, and held back. */
