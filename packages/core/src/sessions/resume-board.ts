@@ -1169,7 +1169,11 @@ export async function readResumeLead(
     );
   };
   const finishQuotes = async (page: ResumeLeadBoard): Promise<ResumeLeadBoard> => {
-    const checked = await withChecks(page);
+    const checked = await withChecks(
+      read.goal.status === 'none'
+        ? fitLeadAddition(page, pageLimit, { ...page, goal: read.goal })
+        : page,
+    );
     const result = fitLeadAddition(checked, limit, { ...checked, goal: read.goal });
     const expanded = { ...result, cloud: cloud.text };
     const projected =
@@ -1548,9 +1552,9 @@ async function readLeadBoard(
       leadTransfer: { ...board.leadTransfer, reason: 'No takeover.' },
     };
     if (Buffer.byteLength(JSON.stringify(pinned)) <= limit) return pinned;
-    // The job count replaces these pointers on a full board.
+    // Fit directives against the same job lookup allowance with or without jobs.
     const bare = { ...pinned, next: undefined, mcp: undefined };
-    if (!jobs && Buffer.byteLength(JSON.stringify(bare)) <= limit) return bare;
+    if (!board.directives && !jobs && Buffer.byteLength(JSON.stringify(bare)) <= limit) return bare;
     return withSessionHolds(
       {
         ...source,
@@ -2691,7 +2695,7 @@ async function projectLeadSnapshot(
       next: holds
         ? 'Held. Quote and obey holds.notes first. The saved action is drifted: never follow it.'
         : unseen
-          ? 'Partial. Run directives.omitted.read and obey every STOP or HOLD first.'
+          ? 'Run directives.omitted.read.'
           : unresolved
             ? `${unresolvedFirst(taskHolds)} The rest is unverified. See roots[].note.`
             : 'Unverified. See roots[].note.',
@@ -2722,9 +2726,11 @@ async function projectLeadSnapshot(
     ),
     projectId,
     anchors: a.status,
-    // Reserve the read before fitting optional details, then expand it in finishQuotes.
-    goal:
-      'runId' in input.goal ? { status: 'withheld' as const, read: input.goal.read } : input.goal,
+    // Reserve only actionable goal reads. An empty goal must never displace a STOP or a PR head.
+    ...(input.goal.status !== 'none' && {
+      goal:
+        'runId' in input.goal ? { status: 'withheld' as const, read: input.goal.read } : input.goal,
+    }),
     ...(input.questions?.length !== 0 && {
       pendingQuestions: pendingOwnerQuestions(input.questions),
     }),

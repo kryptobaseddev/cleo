@@ -965,12 +965,12 @@ describe('cleo resume leads with the typed handoff (T15646)', () => {
 
   const stopText = (i: number) =>
     `STOP merging lane ${i} until its independent review is recorded and CI is green.`;
-  const addStops = async (from: number, to: number) => {
+  const addStops = async (from: number, to: number, padding = '') => {
     // Same-millisecond captures sort by random UUID bits. Give each fixture a distinct instant.
     const clock = vi.spyOn(Date, 'now');
     for (let i = from; i < to; i++) {
       clock.mockReturnValue(Date.parse(AT) + i);
-      await captureSessionHolds(root, `ses_${i}`, { note: stopText(i) });
+      await captureSessionHolds(root, `ses_${i}`, { note: stopText(i) + padding });
     }
     clock.mockRestore();
   };
@@ -1655,16 +1655,17 @@ describe('cleo resume leads with the typed handoff (T15646)', () => {
         jobs: Boolean(board.harnessJobs) || board.next === '3 jobs: cleo session job list',
         view: [view?.savedNextAction, view?.status, view?.holds, view?.blockers, view?.directives],
         board: [board.directives, board.handoffState, board.handoff, board.recheckCursor === null],
-      };
+      } as const;
     };
     for (const [from, to, padding, partial] of [
       [0, 45, '', false],
-      [45, 70, 'x'.repeat(200), true],
+      [45, 70, ' ' + 'x'.repeat(200), true],
     ] as const) {
       await rm(registry, { force: true });
-      for (let i = from; i < to; i++)
-        await captureSessionHolds(root, `ses_${i}`, { note: `${stopText(i)} ${padding}` });
+      await addStops(from, to, padding);
       const without = await evidence();
+      // Matching two smaller pages would still lose STOPs.
+      expect(without.board[0]?.current.length).toBeGreaterThanOrEqual(partial ? 25 : 45);
       expect(without.jobs).toBe(false);
       expect(without.board[3]).toBe(partial);
       // The holds leave no room for the root notes, and a cut note is never `checked` (T15916).
