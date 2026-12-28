@@ -19,6 +19,7 @@ import {
   readTimingsFile,
   resultsFromVitestReport,
   timingsFromVitestReport,
+  timingsFromWorkerDurations,
 } from '../ci-duration-shards.mjs';
 import { MACOS_SHARDS } from '../ci-platform-matrix.mjs';
 
@@ -46,6 +47,14 @@ beforeEach(() => {
 afterEach(() => {
   rmSync(dir, { recursive: true, force: true });
   delete process.env.VITEST_SHARD_TIMINGS;
+});
+
+describe('timingsFromWorkerDurations', () => {
+  it('keys worker times by repo-relative path and ignores an unreadable file', () => {
+    const raw = JSON.stringify({ '/repo/packages/core/a.test.ts': 61_000, '/repo/b.test.ts': 'x' });
+    expect(timingsFromWorkerDurations(raw, ROOT)).toEqual({ 'packages/core/a.test.ts': 61_000 });
+    expect(timingsFromWorkerDurations('{', ROOT)).toEqual({});
+  });
 });
 
 describe('partitionByDuration', () => {

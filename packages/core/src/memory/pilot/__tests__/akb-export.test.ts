@@ -25,7 +25,6 @@ import {
 import { hostname, tmpdir } from 'node:os';
 import { basename, dirname, join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
-import { fileURLToPath, pathToFileURL } from 'node:url';
 import type { TableScope } from '@cleocode/contracts';
 import type {
   AkbImportRecord,
@@ -42,17 +41,16 @@ import type {
 import type { MemoryProofReport, MemoryStoreScope } from '@cleocode/contracts/memory/backend.js';
 import type { MemoryExportReport } from '@cleocode/contracts/memory/table-plan.js';
 import { getDefaultCleoHome } from '@cleocode/paths';
-import { build } from 'esbuild';
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
-import { resolveWorkspaceSource } from '../../../../../../vitest-workspace-resolver.js';
 import { _resetDualScopeDbCache } from '../../../store/dual-scope-db.js';
 import { mintedRowUid } from '../../../store/row-identity.js';
 import { loadAkbEngine } from '../akb-engine.js';
 import { exportMemoryToAkb, writeMemoryEntries } from '../akb-export.js';
 import { AKB_RULES, MEMORY_AKB_SCHEMA, memorySpace, planAkbEntries } from '../akb-plan.js';
-import { memoryReader, proveMemoryAkb, takeBackMemoryRows } from '../akb-proof.js';
+import { memoryOrigin, memoryReader, proveMemoryAkb, takeBackMemoryRows } from '../akb-proof.js';
 import { exportMemoryTables } from '../export.js';
 import { memoryTablePlan } from '../table-plan.js';
+import { bundleChild } from './bundle-child.js';
 import {
   buildSyntheticStores,
   SYNTHETIC_EPOCH_MS,
@@ -99,6 +97,8 @@ vi.mock('../akb-proof.js', async (importOriginal) => {
 });
 
 const SCOPES = ['project', 'global'] as const;
+const DEVICE = '3f1c2b4a-5d6e-4f70-8a91-b2c3d4e5f607';
+const OTHER_DEVICE = '9b8a7c6d-1e2f-4a3b-9c4d-5e6f708192a3';
 const scopeOf = (scope: TableScope): MemoryStoreScope =>
   scope === 'global' ? { scope } : { scope, projectId: 'synthetic-one' };
 
@@ -126,10 +126,16 @@ function copyOf(scope: TableScope, sql = '', original = stores.paths[scope]): st
 const idOf = (scope: TableScope, name: string): string =>
   String(stores.named[scope].get(name)?.key['id']);
 
-const exportTo = (file: string, scope: TableScope, storePath: string): Promise<MemoryAkbReport> =>
-  exportMemoryToAkb({ backend: 'akb', storePath, scope: scopeOf(scope), file });
+const exportTo = (
+  file: string,
+  scope: TableScope,
+  storePath: string,
+  device = DEVICE,
+): Promise<MemoryAkbReport> =>
+  exportMemoryToAkb({ backend: 'akb', storePath, scope: scopeOf(scope), file, device });
 
 interface Source {
+  readonly origin?: MemoryAkbReport['origin'];
   readonly report: MemoryExportReport;
   readonly rows: readonly MemoryCarriedRow[];
   readonly plan: MemoryAkbPlan;
@@ -271,14 +277,16 @@ describe.each(SCOPES)('an export of the %s store', (scope) => {
       );
       const file = join(pilot, `${name}.akb`);
       const before = digest(path);
-      const source = sourceOf(path, scope);
-      const report = await exportTo(file, scope, path);
-      expect(report).toMatchObject({ scope, proof: { ok: true } });
+      const snapshot = sourceOf(path, scope);
+      const origin = memoryOrigin(scopeOf(scope), name, snapshot.report);
+      const source = { ...snapshot, origin };
+      const report = await exportTo(file, scope, path, name);
+      expect(report).toMatchObject({ scope, origin, indexed: true, proof: { ok: true } });
       return { path, source, before, file, exported: digest(file) };
     };
-    const a = await device('a', 'low', '2026-01-02T00:00:00Z');
+    const a = await device(DEVICE, 'low', '2026-01-02T00:00:00Z');
     const b = await device(
-      'b',
+      OTHER_DEVICE,
       'medium',
       '2026-01-03T00:00:00Z',
       `
@@ -298,7 +306,14 @@ describe.each(SCOPES)('an export of the %s store', (scope) => {
     );
     expect(await proveFile(a.file, sourceOf(newer, scope))).toMatchObject({
       ok: false,
-      changed: [{ table, key: [shared], reason: 'updated_at was changed' }],
+      changed: [
+        {
+          table: 'akb_changeset',
+          key: [],
+          reason: expect.stringContaining('do not name the origin'),
+        },
+        { table, key: [shared], reason: 'updated_at was changed' },
+      ],
     });
 
     const swapped = await proveFile(b.file, a.source);
@@ -328,9 +343,34 @@ describe.each(SCOPES)('an export of the %s store', (scope) => {
     for (const { path, before, file, exported, source } of [a, b]) {
       const reopened = sourceOf(path, scope);
       expect(reopened.report).toEqual(source.report);
-      expect((await proveFile(file, reopened)).ok).toBe(true);
+      expect((await proveFile(file, { ...reopened, origin: source.origin })).ok).toBe(true);
       expect([digest(path), digest(file)]).toEqual([before, exported]);
     }
+
+    // The same B revision may replace B's pair, never A's, even with the same scope.
+    const next = copyOf(
+      scope,
+      `UPDATE brain_decisions SET confidence = 'high' WHERE uid = '${uid}'`,
+      b.path,
+    );
+    const index = `${a.file}.index.json`;
+    const saved = digest(index);
+    const updated = await exportTo(b.file, scope, next, OTHER_DEVICE);
+    expect(updated.origin).toEqual(
+      memoryOrigin(
+        scopeOf(scope),
+        OTHER_DEVICE,
+        exportMemoryTables(next, scope),
+        b.source.origin.source,
+      ),
+    );
+    expect(updated.origin.source).not.toBe(b.source.origin.source);
+    expect(updated.proof.ok).toBe(true);
+    await expect(exportTo(a.file, scope, next, OTHER_DEVICE)).rejects.toMatchObject({
+      code: 6,
+      message: `${a.file} is not replaced: it is from another device`,
+    });
+    expect([digest(a.file), digest(index)]).toEqual([a.exported, saved]);
   }, 120_000);
 
   it('gives back every carried cell, so the tables can be rebuilt', async () => {
@@ -437,7 +477,8 @@ describe('the proof', () => {
     const file = join(pilot, 'tampered.akb');
     const store = await engine.openForExport(file, { schema: MEMORY_AKB_SCHEMA });
     try {
-      await writeMemoryEntries(engine, store, scopeOf('project'), entries);
+      const origin = memoryOrigin(scopeOf('project'), DEVICE, source.report);
+      await writeMemoryEntries(engine, store, origin, entries);
     } finally {
       await store.close();
     }
@@ -609,6 +650,88 @@ it('carries one row that replaced two hundred', async () => {
   }
 }, 120_000);
 
+it('finds the new text and not the replaced one, which its own time still has', async () => {
+  const file = join(pilot, 'project.akb');
+  const [former, latter] = ['wallabyformer', 'quokkamarker'];
+  const says = [
+    ['decision', 'decision'],
+    ['learning', 'insight'],
+    ['observation', 'narrative'],
+  ] as const;
+  const store = copyOf(
+    'project',
+    says
+      .flatMap(([type, column]) =>
+        [
+          ['superseded-second', former],
+          ['superseded-last', latter],
+        ].map(([name, word]) => {
+          const id = idOf('project', `brain_${type}s:${name}`);
+          return `UPDATE brain_${type}s SET ${column} = '${word} ${type}' WHERE id = '${id}';
+            UPDATE brain_page_nodes SET label = '${word} ${type}' WHERE id = '${type}:${id}';`;
+        }),
+      )
+      .join('\n'),
+  );
+  const { proof, tables } = await exportTo(file, 'project', store);
+  expect(proof).toMatchObject({ ok: true, missing: [], changed: [], extra: [] });
+  for (const { table, rows, carried, stays } of tables) {
+    const kept = Object.values(stays).reduce((sum, count) => sum + count, 0);
+    expect([table, carried + kept]).toEqual([table, rows]);
+  }
+
+  const index: AkbSearchIndex = JSON.parse(readFileSync(`${file}.index.json`, 'utf8'));
+  const [personal, everything] = (['personal', 'restricted'] as const).map((audience) =>
+    memoryReader(scopeOf('project'), audience),
+  );
+  if (!personal || !everything) throw new Error('two readers were asked for');
+  const old = sourceOf(store).plan.entries.filter(({ data }) =>
+    String(data['text']).includes(former),
+  );
+  const [memory, node] = ['memory', 'node'].map((what) =>
+    old.filter(({ kind }) => (kind === 'memory_node') === (what === 'node')),
+  );
+  expect([memory?.length, node?.length]).toEqual([3, 3]);
+  const reader = await loadAkbEngine('akb').openStore(file);
+  try {
+    for (const saved of [null, index]) {
+      const found = (word: string) => reader.search(personal, word, { index: saved, limit: 20 });
+      // AKB finds a successor by the words of what it replaced too, and shows the successor. A
+      // learning names none, so its old words find nothing.
+      const led = await found(former);
+      expect(led.map(({ key }) => key).sort()).toEqual(
+        (memory ?? []).flatMap(({ successor }) => successor ?? []).sort(),
+      );
+      expect(led).toHaveLength(2);
+      for (const { key, snippet } of led) {
+        expect(snippet).not.toContain(former);
+        expect((await reader.get(personal, key))?.data['text']).toContain(latter);
+      }
+      const kinds = (await found(latter)).map(({ kind }) => kind);
+      expect(kinds.sort()).toEqual([
+        'memory_decision',
+        'memory_learning',
+        'memory_node',
+        'memory_node',
+        'memory_node',
+        'memory_observation',
+      ]);
+    }
+    for (const { key, from, data } of memory ?? []) {
+      expect((await reader.get(personal, key, { at: from }))?.data['text']).toBe(data['text']);
+    }
+    for (const { key, data } of node ?? []) {
+      expect(await reader.get(personal, key)).toBeNull();
+      expect((await reader.get(everything, key))?.data['text']).toBe(data['text']);
+    }
+    // Closed is not held back: every carried row still comes back.
+    const back = await takeBackMemoryRows(reader);
+    expect(back).toHaveLength(tables.reduce((sum, { carried }) => sum + carried, 0));
+  } finally {
+    await reader.close();
+  }
+}, 120_000);
+
 describe('the earlier file', () => {
   const DONE = ['project.akb', 'project.akb.index.json'];
 
@@ -679,11 +802,17 @@ describe('the earlier file', () => {
     120_000,
   );
 
-  it('is replaced by the last of two exports at once', async () => {
+  // The other has looked at a name that was free and is not, so its predecessor would be wrong.
+  it('is that of the first of two exports at once, and the other is refused', async () => {
     const file = join(pilot, 'project.akb');
     const store = copyOf('project');
-    const reports = await Promise.all([1, 2].map(() => exportTo(file, 'project', store)));
-    expect(reports.map(({ proof }) => proof.ok)).toEqual([true, true]);
+    const both = await Promise.allSettled([1, 2].map(() => exportTo(file, 'project', store)));
+    const refused = both.flatMap((one) => (one.status === 'rejected' ? [one.reason] : []));
+    expect(refused).toEqual([
+      expect.objectContaining({
+        message: `${file} is not replaced: it has changed since this export began`,
+      }),
+    ]);
     expect((await proveFile(file, sourceOf(store))).ok).toBe(true);
     expect(readdirSync(pilot).sort()).toEqual(DONE);
   }, 120_000);
@@ -722,7 +851,6 @@ describe('the earlier file', () => {
 
   const NOT_ON_WINDOWS = 'not on Windows, which has no SIGKILL and no file modes';
   describe.skipIf(process.platform === 'win32')(`after a kill (${NOT_ON_WINDOWS})`, () => {
-    const HERE = dirname(fileURLToPath(import.meta.url));
     /**
      * An export that kills its own process just before the nth call of one function. Of the
      * commits only those that write to the new file count: AKB ends its reads with one too.
@@ -750,7 +878,7 @@ describe('the earlier file', () => {
       DatabaseSync.prototype.exec = deadly('exec', DatabaseSync.prototype.exec);
       syncBuiltinESMExports();
       const scope = { scope: 'project', projectId: 'synthetic-one' };
-      await exportMemoryToAkb({ backend: 'akb', storePath, scope, file });
+      await exportMemoryToAkb({ backend: 'akb', storePath, scope, file, device: '${DEVICE}' });
     `;
     let child: string;
 
@@ -774,39 +902,7 @@ describe('the earlier file', () => {
 
     beforeAll(async () => {
       child = join(root, 'child.mjs');
-      await build({
-        stdin: { contents: CHILD, resolveDir: HERE, loader: 'js' },
-        bundle: true,
-        platform: 'node',
-        format: 'esm',
-        outfile: child,
-        logLevel: 'error',
-        banner: {
-          js: "import { createRequire as __cr } from 'node:module'; const require = __cr(import.meta.url);",
-        },
-        plugins: [
-          {
-            name: 'workspace-source',
-            setup(b) {
-              b.onResolve({ filter: /^@cleocode\// }, ({ path }) => {
-                const source = resolveWorkspaceSource(path, new Set([path.split('/')[1] ?? '']));
-                return source ? { path: source } : { path, external: true };
-              });
-              b.onResolve({ filter: /^[^./]/ }, ({ path, kind }) =>
-                kind === 'dynamic-import' ? { path, external: true } : undefined,
-              );
-              // The loader finds the engine from the place of its own source.
-              b.onLoad({ filter: /\.ts$/ }, ({ path }) => ({
-                contents: readFileSync(path, 'utf8').replaceAll(
-                  'import.meta.url',
-                  JSON.stringify(pathToFileURL(path).href),
-                ),
-                loader: 'ts',
-              }));
-            },
-          },
-        ],
-      });
+      await bundleChild(CHILD, child);
     }, 60_000);
 
     it.each([
@@ -878,7 +974,8 @@ describe('the earlier file', () => {
 describe('the pilot is refused', () => {
   it.each([undefined, 'sqlite'] as const)('when brain.backend is %s', async (backend) => {
     const [storePath, file] = [copyOf('global'), join(pilot, 'global.akb')];
-    const asked = exportMemoryToAkb({ backend, storePath, scope: { scope: 'global' }, file });
+    const scope = scopeOf('global');
+    const asked = exportMemoryToAkb({ backend, storePath, scope, file, device: DEVICE });
     await expect(asked).rejects.toThrow(/pilot is off/);
     expect(existsSync(pilot)).toBe(false);
   });

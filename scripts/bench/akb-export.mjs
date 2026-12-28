@@ -13,10 +13,10 @@
  */
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { createHash } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { delimiter, join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { fileURLToPath } from 'node:url';
 import { sandboxEnvironment } from '../lib/sandbox-env.mjs';
@@ -28,6 +28,7 @@ const SAMPLES = 5;
 const MOST_MS = 290_000;
 const WORDS = 'queue cache index retry batch token parser writer reader ledger branch'.split(' ');
 const scope = { scope: 'global' };
+const device = randomUUID();
 const load = (path) => import(new URL(`../../packages/core/dist/${path}.js`, import.meta.url).href);
 
 /** A store as the product makes it, with `count` memories. */
@@ -66,7 +67,7 @@ async function phases(storePath, file) {
   const { loadAkbEngine } = await load('memory/pilot/akb-engine');
   const { exportMemoryTables } = await load('memory/pilot/export');
   const { MEMORY_AKB_SCHEMA, planAkbEntries } = await load('memory/pilot/akb-plan');
-  const { memoryReader, proveMemoryAkb } = await load('memory/pilot/akb-proof');
+  const { memoryOrigin, memoryReader, proveMemoryAkb } = await load('memory/pilot/akb-proof');
   const { writeMemoryEntries } = await load('memory/pilot/akb-export');
   const times = {};
   const timed = async (name, step) => {
@@ -81,12 +82,13 @@ async function phases(storePath, file) {
     exportMemoryTables(storePath, 'global', (row) => rows.push(row)),
   );
   const plan = await timed('plan', () => planAkbEntries(rows, scope));
+  const origin = memoryOrigin(scope, device, report);
   const store = await engine.openForExport(file, { schema: MEMORY_AKB_SCHEMA });
-  await timed('write', () => writeMemoryEntries(engine, store, scope, plan.entries));
+  await timed('write', () => writeMemoryEntries(engine, store, origin, plan.entries));
   await timed('index', () => store.searchIndex(memoryReader(scope, 'personal')));
   await store.close();
   const reader = await engine.openStore(file);
-  const proof = await timed('prove', () => proveMemoryAkb(reader, scope, { report, plan }));
+  const proof = await timed('prove', () => proveMemoryAkb(reader, scope, { report, plan, origin }));
   await reader.close();
   assert.equal(proof.ok, true);
   return times;
@@ -130,7 +132,7 @@ async function whole(storePath, file) {
   const { loadAkbEngine } = await load('memory/pilot/akb-engine');
   const watched = watchPartial();
   const start = performance.now();
-  const report = await exportMemoryToAkb({ backend: 'akb', storePath, scope, file });
+  const report = await exportMemoryToAkb({ backend: 'akb', storePath, scope, file, device });
   const total = performance.now() - start;
   const rss = process.resourceUsage().maxRSS * 1024;
   assert.equal(report.indexed, true);
@@ -203,7 +205,10 @@ function main(sizes) {
   let doing = '';
   try {
     const env = sandboxEnvironment(root);
-    mkdirSync(join(root, 'stores'));
+    const stores = join(root, 'stores');
+    mkdirSync(stores);
+    // An unreleased build may migrate these stores too (T16107).
+    env.CLEO_ALLOW_WORKTREE_BUILD_MIGRATIONS += `${delimiter}${stores}`;
 
     /** Every step in a fresh process, whose homes all lie in the temporary folder. */
     const run = (step, ...args) => {

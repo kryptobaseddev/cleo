@@ -620,12 +620,14 @@ export async function pullStream(
   if (o.pruneSeen === true) pruneSeenTxns(db, o.stream);
   if (o.serverRetirements !== undefined) confirmRetirements(db, o.stream, o.serverRetirements);
   const secrets = o.openSecrets ? await o.openSecrets() : undefined;
+  const { numberReport } = await import('./number-collisions.js');
   const apply = applyStagedTxns(db, {
     scope: o.scope,
     stream: o.stream,
     replica: o.replica,
     now,
     seal: o.seal,
+    numberReport,
     ...(o.apply ?? {}),
     ...(secrets ? { secrets } : {}),
   });

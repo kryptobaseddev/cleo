@@ -1,7 +1,7 @@
 /**
  * The release candidate gate in release.yml (T13181).
  *
- * A stable tag publishes `<version>-rc.ci.<run number>` to `canary` through OIDC,
+ * A stable tag publishes `<version>-rc.ci.<run number>` to `candidate` through OIDC,
  * proves it installable from npm, soaks it in a sandbox, and only then
  * publishes `<version>` to `latest`. The Publish step's shell is run here for
  * real (`bash -eo pipefail`, as GitHub Actions runs it) with fake `pnpm`,
@@ -32,6 +32,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { parse as parseYaml } from 'yaml';
+import { checkDistTag } from '../execute-payload.mjs';
 import { soakWorstCaseMs } from '../release-canary-soak.mjs';
 
 const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../..');
@@ -120,7 +121,7 @@ function runPublish({
   for (const pkg of PACKAGES)
     mkdirSync(path.join(dir, 'packages', pkg, 'dist'), { recursive: true });
   const bin = path.join(dir, 'bin');
-  mkdirSync(bin);
+  mkdirSync(bin, { recursive: true });
   const fake = (name, body) => {
     const p = path.join(bin, name);
     writeFileSync(p, body);
@@ -165,17 +166,21 @@ const publishes = (log, tag) =>
   log.filter((l) => l.startsWith('publish ') && l.includes(`--tag ${tag} `));
 
 describe('the Publish step runs the release candidate gate (T13181)', () => {
-  it('publishes the candidate to canary, checks and soaks it, then publishes the release to latest', () => {
+  it('publishes the candidate to its own tag, checks and soaks it, then publishes the release to latest', () => {
     const { status, log } = runPublish({ rc: RC });
     expect(status, log.join('\n')).toBe(0);
     expect(PACKAGES.length).toBe(18);
-    expect(publishes(log, 'canary')).toHaveLength(18);
+    expect(publishes(log, 'candidate')).toHaveLength(18);
+    // A canary run may be publishing now; sharing its tag would fail the gate (T16071).
+    expect(log.join('\n')).not.toMatch(/tag canary\b/);
     expect(publishes(log, 'latest')).toHaveLength(18);
     const at = (pred) => log.findIndex(pred);
     const order = [
       at((l) => l === `sync ${RC}`),
-      at((l) => l.includes('--tag canary ')),
-      at((l) => l === `payload --version ${RC} --dist-tag canary --output-dir /tmp/rc-postdeploy`),
+      at((l) => l.includes('--tag candidate ')),
+      at(
+        (l) => l === `payload --version ${RC} --dist-tag candidate --output-dir /tmp/rc-postdeploy`,
+      ),
       at((l) => l.startsWith(`soak --version ${RC}`)),
       at((l) => l === `sync ${VERSION}`),
       at((l) => l.includes('--tag latest ')),
@@ -194,7 +199,7 @@ describe('the Publish step runs the release candidate gate (T13181)', () => {
   it('a candidate that does not install from npm never reaches latest', () => {
     const { status, log } = runPublish({ rc: RC, payloadExit: 1 });
     expect(status).not.toBe(0);
-    expect(publishes(log, 'canary')).toHaveLength(18);
+    expect(publishes(log, 'candidate')).toHaveLength(18);
     expect(publishes(log, 'latest')).toHaveLength(0);
     expect(log.some((l) => l.startsWith('soak '))).toBe(false);
   });
@@ -221,16 +226,49 @@ describe('the Publish step runs the release candidate gate (T13181)', () => {
   it('a re-run with the candidate already on npm skips its publishes but still gates', () => {
     const { status, log } = runPublish({ rc: RC, published: PACKAGES.map((p) => `${p}@${RC}`) });
     expect(status, log.join('\n')).toBe(0);
-    expect(publishes(log, 'canary')).toHaveLength(0);
+    expect(publishes(log, 'candidate')).toHaveLength(0);
     expect(log.some((l) => l.startsWith('payload '))).toBe(true);
     expect(publishes(log, 'latest')).toHaveLength(18);
   });
 
+  it('a canary that finishes last leaves the stable run able to finish and to be re-run (T16071)', async () => {
+    /** npm's dist-tags per package, moved by every publish in a run's log. */
+    const tags = {};
+    const apply = (log, version) => {
+      for (const line of log) {
+        if (line.startsWith('sync ')) version = line.slice(5);
+        const [, pkg, tag] = /^publish (\S+) .*--tag (\S+) /.exec(line) ?? [];
+        if (pkg) tags[pkg] = { ...tags[pkg], [tag]: version };
+      }
+    };
+    /** The real check, for the version and tag the stable run's gate was given. */
+    const gate = async (log) => {
+      const call = log.find((l) => l.startsWith(`payload --version ${RC} `));
+      const tag = / --dist-tag (\S+) /.exec(call)[1];
+      const states = await Promise.all(
+        PACKAGES.map((p) => checkDistTag(p, RC, tag, async () => Response.json(tags[p]))),
+      );
+      return states.filter(({ state }) => state !== 'ok');
+    };
+
+    const stable = runPublish({ rc: RC });
+    apply(stable.log);
+    const canary = runPublish({ rc: '', tag: 'canary' });
+    expect(publishes(canary.log, 'canary')).toHaveLength(18);
+    apply(canary.log, '2026.10.6-canary.1');
+    expect(await gate(stable.log)).toEqual([]);
+
+    // Re-run after a failure behind the gate: the candidate is not published again.
+    const rerun = runPublish({ rc: RC, published: PACKAGES.map((p) => `${p}@${RC}`) });
+    expect(rerun.status, rerun.log.join('\n')).toBe(0);
+    expect(publishes(rerun.log, 'candidate')).toHaveLength(0);
+    expect(await gate(rerun.log)).toEqual([]);
+  });
   it('a prerelease (no candidate) publishes straight to its own tag', () => {
     const { status, log } = runPublish({ rc: '', tag: 'beta' });
     expect(status, log.join('\n')).toBe(0);
     expect(publishes(log, 'beta')).toHaveLength(18);
-    expect(publishes(log, 'canary')).toHaveLength(0);
+    expect(publishes(log, 'candidate')).toHaveLength(0);
     expect(log.some((l) => l.startsWith('payload ') || l.startsWith('soak '))).toBe(false);
   });
   it('an independent canary publishes only canary and runs both blocking gates', () => {
@@ -331,7 +369,7 @@ describe('T14516 — stable dependencies are installable before the CLI reaches 
     expect(status, log.join('\n')).toBe(0);
     const budgetOf = (call) => log[log.indexOf(call) + 1];
     const rcBudget = budgetOf(
-      `payload --version ${RC} --dist-tag canary --output-dir /tmp/rc-postdeploy`,
+      `payload --version ${RC} --dist-tag candidate --output-dir /tmp/rc-postdeploy`,
     );
     const stableBudget = budgetOf(
       `payload --version ${VERSION} --dist-tag latest --before-package cleo --output-dir /tmp/stable-dependencies`,
