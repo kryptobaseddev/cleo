@@ -6,7 +6,7 @@
  * branch name and a head sha), the head resolution through the REAL resolver
  * with an injected `gh` fetch, the "unknown head means skip" rule, the 7-day
  * age guard, dry-run mutation safety, and a replay of the 2026-11-11 #2788
- * phantom re-run, and the active or newer sibling check (T16083). All `gh`
+ * phantom re-run, the active or newer sibling check and the cause of the cancel (T16083). All `gh`
  * interaction is dependency-injected via a fake exec function — no network, no CLI, and never a real rerun.
  *
  * @task T12103
@@ -71,6 +71,8 @@ const ALL_SUCCESS_STEPS = [
   makeStep('Complete job', 'success'),
 ];
 
+const TIME_LIMIT = 'The job has exceeded the maximum execution time of 2m0s';
+
 /** Serialise an internal run fixture into the Actions-API run shape. */
 function toApiRun(run) {
   return {
@@ -106,6 +108,7 @@ function apiPaths(calls) {
  * - the Actions-API run list serves `runs` (completed runs)
  * - a workflow's run list for one commit serves `commitRuns` (any status)
  * - `gh run view` serves `jobsByRunId`, `gh run rerun` records the call
+ * - the annotations of every job serve `annotations`, by default the time limit
  * - ref-head lookups read `heads`, keyed `pulls/<number>` or
  *   `commits/<branch>`; a missing key THROWS, modelling an API error, a
  *   deleted branch or a permission problem
@@ -115,6 +118,7 @@ function makeFakeExec({
   runs = [],
   commitRuns = runs,
   jobsByRunId = {},
+  annotations = [TIME_LIMIT],
   heads = {},
   failures = [],
   repo = REPO,
@@ -136,6 +140,11 @@ function makeFakeExec({
           (r) => r.workflowDatabaseId === Number(ofCommit[1]) && r.headSha === ofCommit[2],
         );
         return JSON.stringify({ workflow_runs: found.map(toApiRun) });
+      }
+      const job = /\/check-runs\/(\d+)\/annotations\?per_page=100$/.exec(path);
+      if (job) {
+        const messages = Array.isArray(annotations) ? annotations : annotations[job[1]];
+        return JSON.stringify(messages.map((message) => ({ message })));
       }
       const pull = /^repos\/([^/]+\/[^/]+)\/pulls\/(\d+)$/.exec(path);
       if (pull) {
@@ -617,6 +626,7 @@ describe('runWatchdog — moved ref head (T14488)', () => {
       `repos/${REPO}/actions/runs?status=completed&per_page=30`,
       `repos/${REPO}/commits/${branch}`,
       `repos/${REPO}/actions/workflows/10/runs?head_sha=${currentSha}&per_page=100`,
+      `repos/${REPO}/check-runs/1/annotations?per_page=100`,
     ]);
   });
 
@@ -909,7 +919,7 @@ describe('runWatchdog — active or newer run of the same commit (T16083)', () =
   const full = (status, conclusion = null) =>
     makeRun({ ...pr3681, databaseId: 52215664736, number: 11723, status, conclusion });
 
-  const watch = async (commitRuns, failures = []) => {
+  const watch = async (commitRuns, failures = [], more = {}) => {
     // The completed list shows only the draft run, as it did that night.
     const { exec, calls } = makeFakeExec({
       runs: [draft],
@@ -917,6 +927,7 @@ describe('runWatchdog — active or newer run of the same commit (T16083)', () =
       jobsByRunId: phantomJobsFor(draft.databaseId),
       heads: { 'pulls/3681': sha },
       failures,
+      ...more,
     });
     const summary = await runWatchdog({ exec, dryRun: false, limit: 30, now: NOW, repo: REPO });
     expect(rerunIds(calls)).toEqual(summary.rerun);
@@ -955,6 +966,36 @@ describe('runWatchdog — active or newer run of the same commit (T16083)', () =
 
   it('still re-runs the only run of the commit', async () => {
     expect((await watch([draft])).rerun).toEqual([draft.databaseId]);
+  });
+
+  // Messages as GitHub wrote them on runs 52223321063 and 52215664736.
+  it.each([
+    ['a person or an agent', ['The run was canceled by @someone.', 'The operation was canceled.']],
+    [
+      'a newer run',
+      ['Canceling since a higher priority waiting request for CI-refs/pull/3681/merge- exists'],
+    ],
+    ['a person after the time limit', [TIME_LIMIT, 'The run was canceled by @someone.']],
+    ['an unknown cause', ['The operation was canceled.']],
+    ['no message at all', []],
+  ])('never re-runs a run cancelled by %s', async (_cause, annotations) => {
+    const summary = await watch([draft], [], { annotations });
+    expect(summary.skippedOnPurposeOrUnknown).toEqual([draft.databaseId]);
+    expect(summary.rerun).toEqual([]);
+  });
+
+  it('leaves the run alone when the cause cannot be read or one job was cancelled', async () => {
+    const unread = await watch([draft], ['/check-runs/']);
+    expect(unread.skippedOnPurposeOrUnknown).toEqual([draft.databaseId]);
+    const jobs = [
+      makeJob('Lint', 'cancelled', ALL_SUCCESS_STEPS),
+      { ...makeJob('Unit Tests', 'cancelled', []), databaseId: 2 },
+    ];
+    const mixed = await watch([draft], [], {
+      jobsByRunId: { [draft.databaseId]: jobs },
+      annotations: { 1: [TIME_LIMIT], 2: ['The run was canceled by @someone.'] },
+    });
+    expect(mixed.skippedOnPurposeOrUnknown).toEqual([draft.databaseId]);
   });
 
   it('ignores active runs of another PR or workflow, not one without a PR number', () => {
