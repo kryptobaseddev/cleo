@@ -1,51 +1,28 @@
-/**
- * Memory learnings API endpoint.
- *
- * GET /api/memory/learnings
- *   Query params (all optional):
- *     - limit
- *
- * Delegates to `@cleocode/core` public memory API (T9615/T9616).
- * Zero raw SQL in this handler.
- *
- * @remarks
- * The CORE `getLearnings` API supports `limit` filtering.
- * The `min_confidence`, `actionable`, `min_quality`, `sort`, and `offset`
- * parameters are not yet exposed in the CORE public API — they are
- * documented as a follow-up (see T9616 notes). Client-side filtering can
- * be applied until CORE exposes these options.
- */
-
-// T9766 — `LearningRecord` is now centralized in `@cleocode/contracts`.
-import type { LearningRecord } from '@cleocode/contracts';
-import { getLearnings } from '@cleocode/core';
+import type { LearningDetail } from '@cleocode/contracts/memory';
+import { browseMemoryRecords } from '@cleocode/core/memory/brain-search';
 import { json } from '@sveltejs/kit';
+import { withStudioReadSnapshot } from '$lib/server/db/connections.js';
 import type { RequestHandler } from './$types';
 
-export type { LearningRecord };
+export type { LearningRecord } from '@cleocode/contracts';
 
-/** Response shape for GET /api/memory/learnings. */
+/** One filtered, ordered page of learnings from the selected project. */
 export interface BrainLearningsResponse {
-  learnings: LearningRecord[];
+  learnings: LearningDetail[];
   total: number;
   filtered: number;
 }
 
-export const GET: RequestHandler = async ({ locals, url }) => {
-  const limitRaw = url.searchParams.get('limit');
-  const limit = Math.max(1, Math.min(200, Number.parseInt(limitRaw ?? '50', 10) || 50));
-
+/** Only read the selected project's existing memory store. */
+export const GET: RequestHandler = ({ locals, url }) => {
+  const empty: BrainLearningsResponse = { learnings: [], total: 0, filtered: 0 };
   try {
-    const result = await getLearnings({
-      limit,
-      projectPath: locals.projectCtx.projectPath,
+    const result = withStudioReadSnapshot(locals.projectCtx.brainDbPath, (db) => {
+      db.exec('BEGIN');
+      return browseMemoryRecords(db, 'learnings', new Map(url.searchParams));
     });
-    return json({
-      learnings: result.learnings,
-      total: result.learnings.length,
-      filtered: result.learnings.length,
-    } satisfies BrainLearningsResponse);
+    return json(result ?? empty);
   } catch {
-    return json({ learnings: [], total: 0, filtered: 0 } satisfies BrainLearningsResponse);
+    return json(empty, { status: 503 });
   }
 };

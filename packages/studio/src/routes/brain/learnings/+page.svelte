@@ -9,4 +9,4 @@
   let { data }: Props = $props();
 </script>
 
-<MemoryRecords kind="learning" records={data.initial?.learnings ?? null} />
+<MemoryRecords kind="learning" records={data.initial?.learnings ?? null} total={data.initial?.total ?? 0} filtered={data.initial?.filtered ?? 0} />
