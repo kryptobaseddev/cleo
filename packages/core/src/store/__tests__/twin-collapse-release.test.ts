@@ -12,6 +12,7 @@
  * @task T12767
  */
 
+import './fixtures/backup-processes.js';
 import { execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import {
@@ -126,9 +127,9 @@ function newerBackups(n: number): void {
   const t0 = new Date(Date.UTC(2020, 0, 1));
   utimesSync(snapshotPath(), t0, t0); // the released snapshot is the oldest
   for (let i = 1; i <= n; i++) {
-    const file = join(backupDir(), `cleo.db.migration-20270101-0000${String(i).padStart(2, '0')}`);
+    const file = join(backupDir(), `cleo.db.migration-20260201-0000${String(i).padStart(2, '0')}`);
     writeFileSync(file, `backup ${i}`);
-    const at = new Date(Date.UTC(2027, 0, 1, 0, 0, i));
+    const at = new Date(Date.UTC(2026, 1, 1, 0, 0, i));
     utimesSync(file, at, at);
   }
 }

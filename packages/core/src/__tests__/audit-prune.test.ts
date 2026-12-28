@@ -20,7 +20,10 @@ import { AC_BINDINGS_PRUNED_ACTION } from '../store/ac-binding-prune.js';
 import { RANKING_CHANGED_ACTION } from '../tasks/ranking-audit.js';
 
 // The session-end path minus its snapshots: only the automatic prune runs for real (T13828).
-vi.mock('../store/sqlite-backup.js', () => ({ vacuumIntoBackupAll: async () => null }));
+vi.mock(import('../store/sqlite-backup.js'), async (original) => ({
+  ...(await original()),
+  vacuumIntoBackupAll: async () => null,
+}));
 vi.mock('../system/backup.js', () => ({ autoGlobalBackup: async () => null }));
 
 /** Insert audit_log rows with given timestamps into a test DB. */

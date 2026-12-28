@@ -137,6 +137,19 @@ export type {
   BackupMetadata,
   BackupScope,
 } from './backup-manifest.js';
+// === Backup Prune Types (T15784 — bounded retention & operator prune) ===
+export type {
+  BackupPruneError,
+  BackupPruneFileEntry,
+  BackupPruneKept,
+  BackupPrunePolicy,
+  BackupPruneReason,
+  BackupPruneReceipt,
+  BackupPruneRemoval,
+  BackupPruneResult,
+  BackupPruneSetKind,
+  BackupPruneSummary,
+} from './backup-prune.js';
 // === Backup Verify Types (T10319 — per-DB freshness + integrity walker) ===
 export type {
   BackupVerifyDbReport,

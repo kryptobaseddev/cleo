@@ -18,7 +18,6 @@
  */
 
 import type { LegacyBackupScanResult } from '@cleocode/contracts';
-import { pruneLegacyBackups, scanLegacyBackups } from '@cleocode/core/doctor/legacy-backups.js';
 import { getProjectRoot } from '@cleocode/core/project-scope';
 import { defineCommand } from '../lib/define-cli-command.js';
 import { cliOutput } from '../renderers/index.js';
@@ -83,8 +82,20 @@ export const doctorLegacyBackupsCommand = defineCommand({
     quiet: { type: 'boolean', description: 'Suppress non-essential output' },
   },
   async run({ args }) {
-    const softRetentionDays = parsePositiveInt(args['soft-retention-days'], 30);
-    const hardRetentionDays = parsePositiveInt(args['hard-retention-days'], 90);
+    const {
+      DEFAULT_SOFT_RETENTION_DAYS,
+      DEFAULT_HARD_RETENTION_DAYS,
+      pruneLegacyBackups,
+      scanLegacyBackups,
+    } = await import('@cleocode/core/doctor/legacy-backups.js');
+    const softRetentionDays = parsePositiveInt(
+      args['soft-retention-days'],
+      DEFAULT_SOFT_RETENTION_DAYS,
+    );
+    const hardRetentionDays = parsePositiveInt(
+      args['hard-retention-days'],
+      DEFAULT_HARD_RETENTION_DAYS,
+    );
     const projectRoot = getProjectRoot();
 
     let result: LegacyBackupScanResult;
