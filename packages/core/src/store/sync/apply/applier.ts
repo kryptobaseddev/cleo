@@ -514,9 +514,7 @@ function keyCollision(
       opHlc: op.h,
     };
   }
-  // A criterion's one key is its id, judged above: a holder there gives it up (T16294).
-  if (op.o !== 'I' || !op.a || op.t === CRITERIA) return null;
-  if (!def.identity.includes(BIRTH_FP_COLUMN)) return null;
+  if (op.o !== 'I' || !op.a || !def.identity.includes(BIRTH_FP_COLUMN)) return null;
   const cols = def.key.filter((k) => k !== UID_COLUMN && k !== def.localRowid);
   if (cols.length === 0 || cols.some((k) => op.a?.[k] === undefined || op.a?.[k] === null)) {
     return null;
@@ -532,6 +530,8 @@ function keyCollision(
     | undefined;
   // The holder is this row, or a row the transaction deletes first (a key re-used).
   if (!row || row.uid === op.u || (row.uid !== null && goneInTxn(row.uid))) return null;
+  // A criterion's one key is its id, judged above by its holder's uid: this one gives it up (T16294).
+  if (op.t === CRITERIA && row.uid !== null) return null;
   return {
     kind: 'key-collision',
     table: op.t,

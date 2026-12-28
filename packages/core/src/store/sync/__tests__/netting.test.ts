@@ -312,6 +312,22 @@ describe('netTransaction: per uid across local keys (T13035)', () => {
     ]);
   });
 
+  it('a row that takes the local key an update freed in the same transaction stays its own (T16294)', () => {
+    const r = netTransaction(
+      [
+        ac('I', '["x"]', { u: 'one', a: { id: 'x', text: 'x' } }),
+        ac('U', '["y"]', { u: 'one', a: { id: 'y' }, b: { id: 'x' } }),
+        ac('I', '["x"]', { u: null, a: { id: 'x', text: 'new' } }),
+        ac('K', '["x"]', { u: null, nu: 'two' }),
+      ],
+      none,
+    );
+    expect(strip(r.ops)).toEqual([
+      { t: A, u: 'one', o: 'I', a: { id: 'y', text: 'x' } },
+      { t: A, u: 'two', o: 'I', a: { id: 'x', text: 'new' } },
+    ]);
+  });
+
   it('a relink whose insert takes the uid from the fill (K NULL → X) also nets to one U', () => {
     const r = netTransaction(
       [

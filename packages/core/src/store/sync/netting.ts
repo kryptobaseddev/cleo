@@ -317,17 +317,22 @@ export function subtractIntents(ops: readonly DraftOp[]): DraftOp[] {
 }
 
 /**
- * One local key's drafts, cut after each delete when the key passed to a row of
- * another uid (T16294): each part is a row of its own. A chain with a real
+ * One local key's drafts, cut after each delete and where the uid changes when
+ * the key passed to a row of another uid (T16294): each part is a row of its own. A chain with a real
  * re-key stays whole, since its uid changes along it.
  */
 function rowsOf(chain: DraftOp[]): DraftOp[][] {
   const uids = new Set(chain.map((d) => (d.o === 'K' ? d.nu : d.u)).filter((u) => u != null));
   if (uids.size < 2 || chain.some((d) => d.o === 'K' && d.u !== null)) return [chain];
   const parts: DraftOp[][] = [[]];
-  for (const d of chain) {
-    if (parts.at(-1)?.at(-1)?.o === 'D') parts.push([]);
+  let holder: string | null = null;
+  for (const [i, d] of chain.entries()) {
+    // A row without a uid yet gets it from its fill, the next K.
+    const uid = d.u ?? chain.slice(i).find((k) => k.o === 'K')?.nu ?? null;
+    const passed = holder !== null && uid !== null && uid !== holder;
+    if (passed || chain[i - 1]?.o === 'D') parts.push([]);
     parts.at(-1)?.push(d);
+    holder = uid ?? holder;
   }
   return parts;
 }
