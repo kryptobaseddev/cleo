@@ -23,6 +23,7 @@ import {
 import { hostname, tmpdir } from 'node:os';
 import { join } from 'node:path';
 import type { DisposeWorktreeOptions, DisposeWorktreeResult } from '@cleocode/contracts';
+import { getCleoHome } from '@cleocode/paths';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { CensusRecord } from '../../hygiene/census.js';
 import { OWNER_SESSION_MARK } from '../../security/owner-override-auth.js';
@@ -32,9 +33,17 @@ import {
   type TestDbEnv,
 } from '../../store/__tests__/test-db-helper.js';
 import { setSessionOwnerAuthToken } from '../../store/session-store.js';
-import { answerOwner, listOpenOwnerQuestions } from '../../tasks/owner-ask.js';
+import { getNativeTasksDb } from '../../store/sqlite.js';
+import {
+  answerOwner,
+  askOwnerUnparked,
+  listOpenOwnerQuestions,
+  openOwnerQuestionIds,
+  showOwnerQuestion,
+} from '../../tasks/owner-ask.js';
 import { VITEST_FORK_SANDBOX_PREFIX } from '../cleanup.js';
 import {
+  currentGcApprovals,
   GC_APPROVE_OPTION,
   GC_CLASS_POLICY,
   GC_KEEP_OPTION,
@@ -260,6 +269,8 @@ describe('scheduled GC: needs-approval findings', () => {
   beforeEach(async () => {
     env = await createTestDb();
     vi.stubEnv('CLEO_DIR', env.cleoDir);
+    // The readers of an open question look in the CLEO home for the worktrees it names.
+    home = getCleoHome();
     await bindTestSession(env, OWNER);
     const tty = process.stdin.isTTY;
     Object.defineProperty(process.stdin, 'isTTY', { value: true, configurable: true });
@@ -325,7 +336,128 @@ describe('scheduled GC: needs-approval findings', () => {
       ...extra,
     });
 
+  const worktree = (id: string) => join(base, 'worktrees', 'abc', id);
+  const make = (...ids: string[]) => {
+    for (const id of ids) mkdirSync(worktree(id), { recursive: true });
+  };
+  /** Remove a worktree and make another at its path, clearly later. */
+  const replace = async (id: string) => {
+    rmSync(worktree(id), { recursive: true });
+    await new Promise((r) => setTimeout(r, 50));
+    make(id);
+  };
+  const questions = () => listOpenOwnerQuestions(env.tempDir);
+  const boardIds = () => {
+    const db = getNativeTasksDb(env.tempDir);
+    if (db === null) throw new Error('no store connection');
+    return openOwnerQuestionIds(db, env.tempDir);
+  };
+
+  it('T16299: an open question drops the worktrees that are gone, and is withdrawn when none is left', async () => {
+    make('T001', 'T002');
+    const decisionId = (await run({}, ['T001', 'T002']))?.approval.decisionId as string;
+    const [asked] = await questions();
+    expect(asked?.question).toMatch(/Measured \d{4}-\d\d-\d\dT\S+ on .+\. Remove them\?/);
+    expect(asked?.question).toContain('all of them are still there');
+
+    rmSync(worktree('T001'), { recursive: true });
+    expect((await questions())[0]?.question).toContain('T002 still there; T001 gone');
+    expect((await run({}, ['T001', 'T002']))?.approval).toMatchObject({
+      state: 'pending',
+      decisionId,
+      items: 1,
+    });
+
+    rmSync(worktree('T002'), { recursive: true });
+    // Not shown any more, before any run has withdrawn it.
+    expect(await questions()).toEqual([]);
+    expect(await boardIds()).toEqual([]);
+    expect(currentGcApprovals(readScheduledGcState(home).approvals)).toEqual({});
+    expect((await run({}, ['T001', 'T002']))?.approval.state).toBe('none');
+    expect(readScheduledGcState(home).approvals).toEqual({});
+    expect((await showOwnerQuestion(env.tempDir, decisionId)).withdrawn).toContain(
+      'every worktree it named is gone',
+    );
+  });
+
+  it('T16299: a run without the saved state takes over the open question instead of asking again', async () => {
+    make('T001');
+    const decisionId = (await run({}, ['T001']))?.approval.decisionId as string;
+    rmSync(join(home, 'gc', 'scheduled.json'));
+    expect((await run({}, ['T001']))?.approval).toMatchObject({ state: 'pending', decisionId });
+    expect(await boardIds()).toEqual([decisionId]);
+  });
+
+  it('T16299: repeats of the open question are withdrawn, one from another device is not', async () => {
+    make('T001');
+    const decisionId = (await run({}, ['T001']))?.approval.decisionId as string;
+    const text = (await questions())[0]?.question.replace(/ Checked now.*/, '') as string;
+    const ask = (question: string) =>
+      askOwnerUnparked(env.tempDir, 'gc', {
+        question,
+        options: [
+          { label: GC_APPROVE_OPTION, description: 'a' },
+          { label: GC_KEEP_OPTION, description: 'b' },
+        ],
+        recommended: GC_APPROVE_OPTION,
+      });
+    const repeat = await ask(text);
+    const other = await ask(text.replace(` on ${hostname()}. `, ' on another-device. '));
+    await run({}, ['T001']);
+    expect((await boardIds())?.sort()).toEqual([decisionId, other.decisionId].sort());
+    expect((await showOwnerQuestion(env.tempDir, repeat.decisionId)).withdrawn).toContain(
+      `${decisionId} asks the same`,
+    );
+  });
+
+  it('T16299: an answer covers only the worktree that was there when asked, not a later one at its path', async () => {
+    make('T001');
+    const answer = async (option: string) => {
+      const decisionId = (await run({}, ['T001']))?.approval.decisionId as string;
+      await answerOwner(env.tempDir, { decisionId, option }, { CLEO_SESSION_ID: OWNER });
+      return decisionId;
+    };
+    const first = await answer(GC_KEEP_OPTION);
+    expect((await run({}, ['T001']))?.approval.state).toBe('kept');
+    expect((await run({}, ['T001']))?.approval.state).toBe('none');
+    await replace('T001');
+    const second = await answer(GC_APPROVE_OPTION);
+    expect(second).not.toBe(first);
+
+    await replace('T001');
+    const dispose = vi.fn();
+    const third = await run({ dispose }, ['T001']);
+    expect(dispose).not.toHaveBeenCalled();
+    expect(existsSync(worktree('T001'))).toBe(true);
+    expect(third?.errors).toEqual([
+      { path: worktree('T001'), reason: expect.stringContaining(second) },
+    ]);
+    expect(third?.approval.state).toBe('asked');
+  });
+
+  it("T16299: a run keeps the open question another project's run saved meanwhile", async () => {
+    make('T001');
+    await run({}, ['T001']);
+    const file = join(home, 'gc', 'scheduled.json');
+    scratchDir('late', 4242, 'x');
+    const other = { decisionId: 'D9', askedAt: new Date().toISOString(), items: [] };
+    await runScheduledGc({
+      ...base_(),
+      ignoreClaim: true,
+      probe: () => {
+        const state = JSON.parse(readFileSync(file, 'utf-8'));
+        writeFileSync(
+          file,
+          JSON.stringify({ ...state, approvals: { ...state.approvals, '/other': other } }),
+        );
+        return dead();
+      },
+    });
+    expect(Object.keys(readScheduledGcState(home).approvals)).toHaveLength(2);
+  });
+
   it('asks the owner once, never applies before an answer, and honours "keep"', async () => {
+    make('T001');
     const first = await run({}, ['T001']);
     expect(first?.approval).toMatchObject({ state: 'asked', items: 1 });
     expect(first?.applied).toHaveLength(0);
@@ -348,9 +480,7 @@ describe('scheduled GC: needs-approval findings', () => {
 
   it('applies approved items one by one within the cap, keeping the rest approved, with intent-first receipts', async () => {
     const ids = ['T001', 'T002', 'T003'];
-    for (const id of ids.slice(0, 2))
-      mkdirSync(join(base, 'worktrees', 'abc', id), { recursive: true });
-    // T003 is already gone: a run killed after its disposal and before its receipt.
+    make(...ids);
     const disposed: string[] = [];
     const dispose = (opts: DisposeWorktreeOptions): DisposeWorktreeResult => {
       expect(opts.force).toBe(true);
@@ -381,6 +511,8 @@ describe('scheduled GC: needs-approval findings', () => {
       { decisionId, option: GC_APPROVE_OPTION },
       { CLEO_SESSION_ID: OWNER },
     );
+    // T003 is already gone: a run killed after its disposal and before its receipt.
+    rmSync(worktree('T003'), { recursive: true });
 
     const first = await run({ dispose, maxItems: 2 }, ids);
     expect(first?.approval).toMatchObject({ state: 'applying', decisionId, items: 2 });
