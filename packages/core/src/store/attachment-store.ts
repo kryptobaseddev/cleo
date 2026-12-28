@@ -27,6 +27,7 @@ import {
   extFromMime,
   fileBytesMatchSha256,
   pinBlob,
+  removedContents,
   restoreBlob,
   tombstoneBlob,
 } from './blob-keep.js';
@@ -67,7 +68,7 @@ export class AttachmentIntegrityError extends Error {
  * Discriminated union for the result of a `deref` operation.
  */
 export type DerefResult =
-  | { status: 'not-found' }
+  | { status: 'not-found'; linksCleared?: true }
   | { status: 'derefd'; refCountAfter: number }
   | { status: 'removed' };
 
@@ -399,8 +400,8 @@ export interface AttachmentStore {
    * @param ownerId      - Entity ID of the ref to remove
    * @param cwd          - Optional working directory for path resolution
    * @returns Discriminated union:
-   *   - `{ status: 'not-found' }` if the attachment does not exist and left the owner
-   *     no graph link; with one left by an earlier run, it is removed now (T16080)
+   *   - `{ status: 'not-found' }` if the attachment does not exist; `linksCleared: true`
+   *     when graph links its earlier removal left to this owner were removed now (T16080)
    *   - `{ status: 'derefd', refCountAfter: N }` when refCount decreased but blob remains
    *   - `{ status: 'removed' }` when the blob was purged (refCount → 0)
    */
@@ -1167,7 +1168,7 @@ export function createAttachmentStore(): AttachmentStore {
     },
 
     async deref(attachmentId, ownerType, ownerId, cwd): Promise<DerefResult> {
-      let contents: string[] | null = null;
+      let contents: string[] = [];
       const result = await withWriteLock(async (): Promise<DerefResult> => {
         const db = await getDb(cwd);
         const nativeDb = getNativeTasksDb(cwd);
@@ -1181,7 +1182,10 @@ export function createAttachmentStore(): AttachmentStore {
           .from(attachments)
           .where(eq(attachments.id, attachmentId))
           .get();
-        if (!existing) return { status: 'not-found' };
+        if (!existing) {
+          contents = removedContents(resolveCleoDir(cwd), attachmentId);
+          return { status: 'not-found' };
+        }
 
         // T16080: the bytes this owner's graph links may name, read while the row still
         // tells: its own, and its doc's current ones when another row holds those.
@@ -1246,7 +1250,10 @@ export function createAttachmentStore(): AttachmentStore {
             const parsedAttachment = JSON.parse(existing.attachmentJson) as Attachment;
             const fileMime = mimeFromAttachment(parsedAttachment);
             const filePath = blobPath(existing.sha256, fileMime, cwd);
-            tombstoneBlob(resolveCleoDir(cwd), existing.sha256, filePath, Date.now());
+            tombstoneBlob(resolveCleoDir(cwd), existing.sha256, filePath, Date.now(), {
+              attachmentId,
+              contents,
+            });
 
             return { status: 'removed' };
           }
@@ -1272,8 +1279,9 @@ export function createAttachmentStore(): AttachmentStore {
       // T16080: the owner's graph links go once the removal is committed; it never throws.
       const { removeDocumentLinks } = await import('../docs/projection.js');
       const unlinked = await removeDocumentLinks(cwd, { ownerType, ownerId }, contents);
-      // The attachment went in an earlier run whose graph step failed; this one finished it.
-      return result.status === 'not-found' && unlinked ? { status: 'removed' } : result;
+      return result.status === 'not-found' && unlinked
+        ? { status: 'not-found', linksCleared: true }
+        : result;
     },
   };
 }

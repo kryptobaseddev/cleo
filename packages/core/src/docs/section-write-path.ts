@@ -51,12 +51,11 @@ import { createHash, randomUUID } from 'node:crypto';
 import { existsSync, mkdirSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { getCleoDirAbsolute, resolveCleoDir } from '../paths.js';
-import { readVerifiedBlobBytes, writeBlobStoreBytesSync } from '../store/blob-keep.js';
+import { readVerifiedBlobBytes, utf8TextOf, writeBlobStoreBytesSync } from '../store/blob-keep.js';
 import {
   appendConduitAttachmentVersion,
   type ConduitAttachmentVersionRow,
   type ConduitDocHeadRow,
-  clearSectionCrdtStates,
   ensureConduitDoc,
   getConduitAttachmentVersion,
   getConduitDocHead,
@@ -269,8 +268,8 @@ function versionBlobPath(projectRoot: string, storageKey: string): string {
  * @param projectRoot - Absolute path to the CLEO project root.
  * @param head - The current head row.
  * @returns The head's sections in document order, or `null` when the head's
- *   version or its blob is not resolvable locally (callers then take the
- *   single-writer path — see {@link applySectionTextEdit}).
+ *   version or its blob is not resolvable locally, or is not text and so has
+ *   no sections (T16080) (callers then take the single-writer path — see {@link applySectionTextEdit}).
  */
 async function readHeadSectionTexts(
   projectRoot: string,
@@ -280,7 +279,8 @@ async function readHeadSectionTexts(
   if (!version) return null;
   // T14329: by content hash (blob store, then the legacy tree), whatever the key layout.
   const bytes = readVerifiedBlobBytes(resolveCleoDir(projectRoot), version.contentHash);
-  return bytes === null ? null : splitDocIntoSections(bytes.toString('utf-8'));
+  const text = bytes === null ? null : utf8TextOf(bytes);
+  return text === null ? null : splitDocIntoSections(text);
 }
 
 /**
@@ -495,7 +495,6 @@ export async function recordBinaryDocUpdate(
     headVersionUid: version.uid ?? '',
     headHlc: mintHeadHlc(head?.headHlc ?? null),
   });
-  await clearSectionCrdtStates(projectRoot, attachmentUid);
   await rebuildConduitAttachmentContributors(projectRoot, attachmentUid);
 }
 

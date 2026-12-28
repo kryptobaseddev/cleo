@@ -749,9 +749,8 @@ export async function projectDocumentVersion(
  *
  * @param cwd - Project root, or undefined for the current project.
  * @param owner - The owner whose ref was removed.
- * @param contents - The content hashes the removed ref stood for, or null when the attachment
- *   is already gone (a repeated removal): every link the store no longer explains goes then.
- * @returns Whether the graph held such a link. A failure never throws, since the removal is
+ * @param contents - The content hashes the removed ref stood for; links of no other content go.
+ * @returns Whether links were removed. A failure never throws, since the removal is
  *   already saved: it is a `W_DOC_GRAPH_PROJECTION_FAILED` warning on the reply.
  * @remarks A link stays while the owner still holds the content, by its own ref or as the
  * current bytes of a doc it owns. The content's node goes with its last edge once no
@@ -766,16 +765,15 @@ export async function projectDocumentVersion(
 export async function removeDocumentLinks(
   cwd: string | undefined,
   owner: { readonly ownerType: string; readonly ownerId: string },
-  contents: readonly string[] | null,
+  contents: readonly string[],
 ): Promise<boolean> {
   const ownerNode = `${owner.ownerType}:${owner.ownerId}`;
   const prefix = 'llmtxt:';
-  let found = false;
   try {
     const accessor = await getBrainAccessor(cwd);
     const edges: Awaited<ReturnType<typeof accessor.getPageEdges>> = [];
-    for (const nodeId of contents?.map((sha256) => `${prefix}${sha256}`) ?? [ownerNode])
-      edges.push(...(await accessor.getPageEdges(nodeId)));
+    for (const sha256 of contents)
+      edges.push(...(await accessor.getPageEdges(`${prefix}${sha256}`)));
     const links = new Map<string, typeof edges>();
     for (const edge of edges) {
       const isDocuments =
@@ -808,7 +806,6 @@ export async function removeDocumentLinks(
         .where(eq(docsAttachments.sha256, sha256))
         .get();
       let held = row !== undefined && (await owns(row.id));
-      let earlier = false;
       const docs = held
         ? []
         : await db
@@ -822,26 +819,23 @@ export async function removeDocumentLinks(
             .all();
       for (const { slug } of docs) {
         const doc = await resolveDocRef(db, slug, { quiet: true });
-        if (!doc || !(await owns(doc.ownRow.id))) continue;
-        if (doc.sha256 === sha256) held = true;
-        else earlier = true;
+        if (doc?.sha256 === sha256 && (await owns(doc.ownRow.id))) held = true;
       }
-      // Without the removed row, an earlier version whose bytes are still stored is no leftover.
-      if (held || (contents === null && row !== undefined && earlier)) continue;
+      if (held) continue;
       stale.push(...linked);
       if (row === undefined) unheld.push(`${prefix}${sha256}`);
     }
     if (stale.length === 0) return false;
-    found = true;
     await accessor.removePageLinks(stale, unheld);
+    return true;
   } catch (error) {
     pushWarning({
       // @sync-invariant none:input-shape the warning only reports graph links that were not removed; the removal is committed and nothing is rejected
       code: 'W_DOC_GRAPH_PROJECTION_FAILED',
       message:
         `the attachment is removed from '${owner.ownerId}', but its graph links to that owner remain: ${boundedErrorMessage(error)}. ` +
-        'Run the same command again to finish them.',
+        'Run the same command again to remove them; it then answers E_NOT_FOUND and says they are gone.',
     });
+    return false;
   }
-  return found;
 }

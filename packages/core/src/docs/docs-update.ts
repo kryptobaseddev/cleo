@@ -37,7 +37,7 @@ import { and, eq } from 'drizzle-orm';
 import { shellQuote } from '../lib/shell-quote.js';
 import { pushWarning } from '../output.js';
 import { getCleoDirAbsolute, resolveCleoDir } from '../paths.js';
-import { fileBytesMatchSha256, readVerifiedBlobBytes } from '../store/blob-keep.js';
+import { fileBytesMatchSha256, readVerifiedBlobBytes, utf8TextOf } from '../store/blob-keep.js';
 import {
   conduitAttachments,
   conduitAttachmentVersions,
@@ -119,6 +119,7 @@ export type DocsUpdateError = (
        * A declared `baseVersionUid` with a `file` that is not UTF-8 text:
        * the stale-base merge runs on text sections, so the base cannot be
        * honoured and is refused before any write rather than ignored (T13688).
+       * Also a base behind the head when either of the two is not text (T16080).
        */
       code: 'E_DOC_BASE_UNSUPPORTED';
       message: string;
@@ -682,7 +683,29 @@ export async function updateDocBySlug(
         },
       };
     }
-    baseSections = splitDocIntoSections(baseBytes.toString('utf-8'));
+    // T16080: a merge needs text on both sides. A base that is the current head has nothing
+    // to merge, so the text replaces it whole; an older one cannot be honoured.
+    const head =
+      ref.headVersionUid !== null
+        ? await getConduitAttachmentVersion(projectRoot, ref.headVersionUid)
+        : null;
+    const headBytes = head && readVerifiedBlobBytes(resolveCleoDir(projectRoot), head.contentHash);
+    const baseText = utf8TextOf(baseBytes);
+    if (baseText !== null && (!headBytes || utf8TextOf(headBytes) !== null)) {
+      baseSections = splitDocIntoSections(baseText);
+    } else if (params.baseVersionUid !== ref.headVersionUid) {
+      return {
+        ok: false,
+        error: {
+          // @sync-invariant none:input-shape a stale base cannot be merged when it or the head is not text; refused before any write
+          code: 'E_DOC_BASE_UNSUPPORTED',
+          message:
+            `base version '${params.baseVersionUid}' is behind the current version of '${slug}', and the ${baseText === null ? 'base' : 'current version'} is not text, so the edit cannot be merged; nothing was written. ` +
+            'Re-fetch the doc, then retry with its metadata.headVersionUid as the base to replace the current version whole',
+          fix: `cleo docs fetch ${shellQuote(slug)}`,
+        },
+      };
+    }
   }
 
   // T12945: superseded is absorbing (docs.lifecycle.transitions). Leaving it —
@@ -1483,13 +1506,6 @@ async function readCurrentHeadText(projectRoot: string, slug: string): Promise<s
   const docUid = await resolveConduitDocUid(projectRoot, slug);
   const head = docUid !== null ? await getConduitDocHead(projectRoot, docUid) : null;
   return head !== null ? readVersionText(projectRoot, head.headVersionUid) : null;
-}
-
-/** The bytes as text when they are valid UTF-8 without NUL bytes; else null. */
-function utf8TextOf(buf: Buffer): string | null {
-  if (buf.includes(0)) return null;
-  const text = buf.toString('utf-8');
-  return Buffer.from(text, 'utf-8').equals(buf) ? text : null;
 }
 
 /**

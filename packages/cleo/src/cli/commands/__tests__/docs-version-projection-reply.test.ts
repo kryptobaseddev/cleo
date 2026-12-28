@@ -5,6 +5,7 @@
  * @task T16080
  */
 import { createHash } from 'node:crypto';
+import { readAuditLog } from '@cleocode/core/docs/docs-audit';
 import { getNativeDb } from '@cleocode/core/store/sqlite';
 import { runCommand } from 'citty';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
@@ -100,7 +101,40 @@ it('docs remove by content hash finishes a failed graph step when repeated', asy
   expect(links()).toBe(1);
 
   native.exec('DROP TRIGGER keep_edges');
-  expect((await docs.mutate('remove', params)).success).toBe(true);
+  const repeated = await docs.mutate('remove', params);
+  expect(repeated.error?.code).toBe('E_NOT_FOUND');
+  expect(repeated.error?.message).toContain('are now cleared');
   expect(links()).toBe(0);
-  expect((await docs.mutate('remove', params)).error?.code).toBe('E_NOT_FOUND');
+  expect((await docs.mutate('remove', params)).error?.message).not.toContain('cleared');
+});
+
+it('docs remove with an unknown name removes nothing, says so and audits nothing', async () => {
+  const docs = new DocsHandler();
+  for (const [slug, content] of [
+    ['old', '# Courier cutoff\n\nParcels leave at noon.\n'],
+    ['kept', '# Printer setup\n\nInstall the driver first.\n'],
+  ]) {
+    const added = await docs.mutate('add', { ownerId: 'T100', content, slug, type: 'note' });
+    expect(added.success, JSON.stringify(added)).toBe(true);
+  }
+  const native = getNativeDb(env.tempDir)!;
+  // What a removal by an earlier release left: the row is gone, its graph links are not.
+  native.exec(`DELETE FROM docs_attachment_refs WHERE attachment_id IN
+      (SELECT id FROM docs_attachments WHERE slug = 'old');
+    DELETE FROM docs_attachments WHERE slug = 'old'`);
+  const links = () =>
+    native.prepare("SELECT from_id FROM brain_page_edges WHERE edge_type = 'documents'").all()
+      .length;
+  const audited = () => readAuditLog(env.tempDir).entries.length;
+  const before = audited();
+  expect(links()).toBe(2);
+
+  for (const attachmentRef of ['att_wrong', 'f'.repeat(64)]) {
+    const reply = await docs.mutate('remove', { attachmentRef, from: 'T100' });
+    expect(reply.success).toBe(false);
+    expect(reply.error?.code).toBe('E_NOT_FOUND');
+    expect(reply.error?.message).not.toContain('cleared');
+  }
+  expect(links()).toBe(2);
+  expect(audited()).toBe(before);
 });

@@ -351,6 +351,38 @@ describe('a new document version in the graph (T16080)', () => {
     );
   });
 
+  it('a text update based on a version before the binary head is refused, not merged', async () => {
+    await seed('spec', '# Spec\n\none\n');
+    const v1 = await updateDocBySlug(root, { slug: 'spec', content: '# Spec\n\ntwo\n' });
+    if (!v1.ok) throw new Error(v1.error.message);
+    const file = join(root, 'data.bin');
+    await writeFile(file, Buffer.from([0, 255, 1]));
+    const binary = await updateDocBySlug(root, { slug: 'spec', file });
+    if (!binary.ok) throw new Error(binary.error.message);
+
+    const content = '# Spec\n\nthree\n';
+    const stale = await updateDocBySlug(root, {
+      slug: 'spec',
+      content,
+      baseVersionUid: v1.result.headVersionUid,
+    });
+    expect(stale.ok ? null : stale.error.code).toBe('E_DOC_BASE_UNSUPPORTED');
+    expect((await createAttachmentStore().findBySlug('spec', root))?.metadata.sha256).toBe(
+      binary.result.sha256,
+    );
+
+    // The fix it names: the current version as the base replaces it whole.
+    const res = await updateDocBySlug(root, {
+      slug: 'spec',
+      content,
+      baseVersionUid: binary.result.headVersionUid,
+    });
+    if (!res.ok) throw new Error(res.error.message);
+    expect((await createAttachmentStore().get(res.result.sha256, root))?.bytes.toString()).toBe(
+      content,
+    );
+  });
+
   it('keeps every owner and the earlier version linked when updated through an alias', async () => {
     const v1 = await seed('spec', '# Spec\n\none\n');
     const store = createAttachmentStore();
@@ -488,7 +520,10 @@ describe('a removed document in the graph (T16080)', () => {
     expect(edgesAt(sha)).toBe(2);
 
     native.exec('DROP TRIGGER keep_edges');
-    expect(await store.deref(id, 'task', 'T123', root)).toEqual({ status: 'removed' });
+    expect(await store.deref(id, 'task', 'T123', root)).toEqual({
+      status: 'not-found',
+      linksCleared: true,
+    });
     expect(failures()).toEqual([]);
     expect(edgesAt(sha)).toBe(0);
     expect(await store.deref(id, 'task', 'T123', root)).toEqual({ status: 'not-found' });

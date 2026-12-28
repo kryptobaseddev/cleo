@@ -1240,27 +1240,6 @@ export async function rebaseSectionCrdtStates(
     .run();
 }
 
-/**
- * Drop every local CRDT state of a document whose landed version is not text (T16080).
- *
- * Such a version has no sections. States left from an earlier text version would make the
- * next text update look like a concurrent edit; without them it is taken as it is.
- *
- * @param projectRoot - Absolute path to the CLEO project root.
- * @param attachmentUid - The doc's immutable uid.
- */
-export async function clearSectionCrdtStates(
-  projectRoot: string,
-  attachmentUid: string,
-): Promise<void> {
-  requireNonEmpty('attachmentUid', attachmentUid);
-  const db = await getDb(projectRoot);
-  await db
-    .delete(sectionCrdtStates)
-    .where(eq(sectionCrdtStates.attachmentUid, attachmentUid))
-    .run();
-}
-
 // ============================================================================
 // T13360 — legacy docs migration accessors (spec §5, D11165)
 //
