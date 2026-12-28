@@ -33,6 +33,12 @@ import type { DatabaseSync, SQLInputValue, StatementSync } from 'node:sqlite';
 import type { TableScope } from '@cleocode/contracts';
 import type { LedgerWireValue } from '@cleocode/contracts/ledger';
 import {
+  CRITERION_SQL,
+  criterionId,
+  type StoredCriterion,
+  staleIdHolder,
+} from '../../../tasks/ac-identity.js';
+import {
   BIRTH_FP_COLUMN,
   CRITERIA,
   PARK_STEP,
@@ -49,12 +55,6 @@ import {
   SECRET_INTENT,
 } from '../apply-intent.js';
 import { type CaptureTableDef, captureTableDef, enc } from '../capture.js';
-import {
-  CRITERION_SQL,
-  criterionId,
-  type StoredCriterion,
-  staleIdHolder,
-} from '../criterion-id.js';
 import { moveFieldState } from '../field-leave.js';
 import { syncSetTables } from '../flags.js';
 import { realOfWire } from '../row-digest.js';

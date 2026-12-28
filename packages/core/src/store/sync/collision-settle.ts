@@ -22,7 +22,7 @@
 import type { DatabaseSync } from 'node:sqlite';
 import type { TableScope } from '@cleocode/contracts';
 import type { LedgerOp } from '@cleocode/contracts/ledger';
-import { buildAcRowId } from '../../tasks/ac-identity.js';
+import { buildAcRowId, staleIdHolder } from '../../tasks/ac-identity.js';
 import {
   type DisplayIdAliasReason,
   recordDisplayIdAlias,
@@ -58,7 +58,6 @@ import {
   finishCaptureFrame,
   openCaptureFrame,
 } from './capture.js';
-import { staleIdHolder } from './criterion-id.js';
 import { type StagedTxn, stagedTxns } from './inbox.js';
 import { fieldHlcsOf, readRowMetaFull } from './row-meta.js';
 import { hasTable } from './schema.js';
