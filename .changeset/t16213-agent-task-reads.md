@@ -1,6 +1,6 @@
 ---
 id: t16213-agent-task-reads
-tasks: [T16213]
+tasks: [T16213, T15603]
 kind: fix
 summary: Agents can query task rollups, ready and blocked work, and completion criteria through MCP and cleo workgraph.
 ---
