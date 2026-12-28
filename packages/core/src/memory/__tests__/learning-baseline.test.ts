@@ -31,6 +31,7 @@ import {
 } from '../../store/memory-accessor.js';
 import { getBrainDb, getBrainNativeDb } from '../../store/memory-sqlite.js';
 import { createBackup, restoreBackupById } from '../../system/backup.js';
+import { searchBrain } from '../brain-search.js';
 import {
   applyStdpPlasticity,
   getPlasticityStats,
@@ -297,6 +298,40 @@ describe.each(['FTS', 'LIKE'] as const)('stored quality in retrieveWithBudget, %
       expect((entries[0]?.score ?? 0) - (entries[1]?.score ?? 0)).toBeCloseTo(0.0125, 9);
       expect(likeReads() > 0).toBe(strategy === 'LIKE');
     });
+  });
+});
+
+describe.each(['FTS', 'LIKE'] as const)('stored quality of searched rows, %s', (strategy) => {
+  it.each([
+    ['X-1', 'X-2'],
+    ['X-2', 'X-1'],
+  ])('a budget for one entry keeps the better one: %s', async (high, low) => {
+    const root = await openStore();
+    await addTwin(root, 'learnings', 'X-1', high === 'X-1' ? 0.9 : 0.4);
+    await addTwin(root, 'learnings', 'X-2', high === 'X-2' ? 0.9 : 0.4);
+    searchBy(strategy, await brain(root));
+
+    const all = await retrieveWithBudget(root, QUERY, 5000);
+    expect(all.entries.map((entry) => entry.id)).toEqual([high, low]);
+    const tight = await retrieveWithBudget(root, QUERY, all.entries[0]?.tokensEstimated);
+    expect(tight.entries.map((entry) => entry.id)).toEqual([high]);
+    expect(tight).toMatchObject({ tokensRemaining: 0, excluded: 1 });
+  });
+
+  it('searchBrain returns camelCase names and booleans', async () => {
+    const root = await openStore();
+    await addTwin(root, 'learnings', 'X-1', 0.9);
+    searchBy(strategy, await brain(root));
+
+    const [row] = (await searchBrain(root, QUERY, { tables: ['learnings'] })).learnings;
+    expect(row).toMatchObject({
+      qualityScore: 0.9,
+      citationCount: 3,
+      createdAt: SEEDED_AT,
+      verified: false,
+      actionable: false,
+    });
+    expect(row).not.toHaveProperty('quality_score');
   });
 });
 
