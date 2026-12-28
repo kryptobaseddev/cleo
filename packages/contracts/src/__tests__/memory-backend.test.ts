@@ -25,12 +25,12 @@ function ask(_query: MemoryQuery): void {}
 describe('MemoryBackend (T16115)', () => {
   it('has these methods and no write method', () => {
     expectTypeOf<keyof MemoryBackend>().toEqualTypeOf<
-      'fetch' | 'find' | 'neighbors' | 'trace' | 'carry' | 'prove' | 'restore' | 'close'
+      'read' | 'find' | 'neighbors' | 'trace' | 'carry' | 'prove' | 'restore' | 'close'
     >();
   });
 
   it('takes the caller as the last parameter of every read', () => {
-    expectTypeOf<Parameters<MemoryBackend['fetch']>[2]>().toEqualTypeOf<MemoryCaller>();
+    expectTypeOf<Parameters<MemoryBackend['read']>[2]>().toEqualTypeOf<MemoryCaller>();
     expectTypeOf<Parameters<MemoryBackend['find']>[2]>().toEqualTypeOf<MemoryCaller>();
     expectTypeOf<Parameters<MemoryBackend['neighbors']>[3]>().toEqualTypeOf<MemoryCaller>();
     expectTypeOf<Parameters<MemoryBackend['trace']>[3]>().toEqualTypeOf<MemoryCaller>();
@@ -59,7 +59,7 @@ describe('MemoryBackend (T16115)', () => {
   });
 
   it('says which ids have no row, and how many entries matched', () => {
-    expectTypeOf<ReturnType<MemoryBackend['fetch']>>().resolves.toEqualTypeOf<
+    expectTypeOf<ReturnType<MemoryBackend['read']>>().resolves.toEqualTypeOf<
       MemoryAnswer<MemoryFetched>
     >();
     expectTypeOf<ReturnType<MemoryBackend['find']>>().resolves.toEqualTypeOf<
