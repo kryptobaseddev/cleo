@@ -37,7 +37,11 @@ import {
   hasSessionStop,
   savedReceipt,
 } from './lib/lead-fixture.mjs';
-import { sandboxEnvironment, waitForSandboxProcesses } from './lib/sandbox-env.mjs';
+import {
+  allowSandboxStores,
+  sandboxEnvironment,
+  waitForSandboxProcesses,
+} from './lib/sandbox-env.mjs';
 import { snapshotStore } from './release-mac-smoke.mjs';
 
 const script = fileURLToPath(import.meta.url);
@@ -89,7 +93,7 @@ function environment(base, project) {
     CLEO_STEWARD_UNIT_DISABLE: '1',
     CLEO_DAEMON_DISABLE: '1',
     CLEO_WARM: '0',
-    CLEO_ALLOW_WORKTREE_BUILD_MIGRATIONS: '1',
+    ...allowSandboxStores({ ...env, CLEO_DIR: join(project, '.cleo') }),
     GIT_CONFIG_NOSYSTEM: '1',
   };
 }
