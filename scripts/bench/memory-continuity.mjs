@@ -25,18 +25,20 @@ import { createHash, randomUUID } from 'node:crypto';
 import {
   copyFileSync,
   existsSync,
+  lstatSync,
   mkdirSync,
   mkdtempSync,
   readFileSync,
   realpathSync,
   rmSync,
+  writeFileSync,
   writeSync,
 } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { basename, dirname, join, sep } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { fileURLToPath } from 'node:url';
-import { allowSandboxStores, sandboxEnvironment } from '../lib/sandbox-env.mjs';
+import { allowSandboxStores, SANDBOX_ROOTS, sandboxEnvironment } from '../lib/sandbox-env.mjs';
 
 const { inputs, cases } = JSON.parse(
   readFileSync(new URL('memory-continuity.json', import.meta.url), 'utf8'),
@@ -50,7 +52,39 @@ const digestOf = (decision, rationale) =>
     .update(JSON.stringify([decision, rationale]))
     .digest('hex');
 
+/** The file by which a step knows the folder that its parent made. */
+const TOKEN = '.memory-continuity-token';
+
 // The steps. Each runs in a child process whose homes all lie in the temporary folder.
+
+/** The real path of a file that need not exist yet. Throws at a link that leads nowhere. */
+const realOf = (path) =>
+  lstatSync(path, { throwIfNoEntry: false })
+    ? realpathSync(path)
+    : join(realOf(dirname(path)), basename(path));
+
+/**
+ * Refuse a step that this run did not start, before it opens anything: takeBack would
+ * empty the store of whoever calls it by hand. Every folder and file it is given must
+ * lie below the run's own root, which holds the token of the parent.
+ */
+function refuseOutside({ store, file }) {
+  const { MEMORY_CONTINUITY_ROOT: given, MEMORY_CONTINUITY_TOKEN: token } = process.env;
+  assert(given && token, 'a step runs only as a child of this script');
+  const root = realpathSync(given);
+  assert.match(basename(root), /^cleo-memory-continuity-[A-Za-z0-9]{6}$/);
+  assert.equal(readFileSync(join(root, TOKEN), 'utf8'), token);
+  const homes = Object.keys(SANDBOX_ROOTS).map((name) => {
+    assert(process.env[name], `${name} is not set`);
+    return process.env[name];
+  });
+  const target = join(process.env.CLEO_DIR, 'cleo.db');
+  const global = join(process.env.CLEO_HOME, 'cleo.db');
+  for (const path of [process.cwd(), ...homes, target, global, store, file]) {
+    if (path === undefined) continue;
+    assert(realOf(path).startsWith(root + sep), 'a step may only work in the folder of its run');
+  }
+}
 
 /** An empty project store with every table, as CLEO opens it. */
 async function make() {
@@ -151,6 +185,17 @@ async function state({ store, file, project }) {
   return { action, elapsed_ms: performance.now() - start };
 }
 
+/** Whether the hashes of an export's history still fit. */
+async function integrity({ file }) {
+  const { loadAkbEngine } = await load('memory/pilot/akb-engine');
+  const reader = await loadAkbEngine('akb').openStore(file);
+  const start = performance.now();
+  const wrong = await reader.verifyIntegrity();
+  const elapsed_ms = performance.now() - start;
+  await reader.close();
+  return { action: wrong.length > 0 ? `${wrong.length} wrong` : 'intact', elapsed_ms };
+}
+
 /**
  * Fill this process's empty store from an export and compare it with the source,
  * as akb-origin.test.ts does. CLEO has no writer for this.
@@ -220,6 +265,8 @@ const errors = [];
 function replay(root) {
   const env = sandboxEnvironment(root);
   const device = randomUUID();
+  const token = randomUUID();
+  writeFileSync(join(root, TOKEN), token, { flag: 'wx', mode: 0o600 });
   const stores = join(root, 'stores');
   const file = (name) => join(env.CLEO_HOME, 'akb-pilot', `${name}.akb`);
   const store = (project) => join(root, project, '.cleo', 'cleo.db');
@@ -233,7 +280,14 @@ function replay(root) {
     const child = spawnSync(process.execPath, [script, JSON.stringify(input)], {
       cwd: home,
       encoding: 'utf8',
-      env: { ...own, ...allowSandboxStores(own), MEMORY_CONTINUITY_STEP: step },
+      env: {
+        ...own,
+        ...allowSandboxStores(own),
+        CLEO_AGENT_ID: inputs.writer,
+        MEMORY_CONTINUITY_ROOT: root,
+        MEMORY_CONTINUITY_TOKEN: token,
+        MEMORY_CONTINUITY_STEP: step,
+      },
       stdio: ['ignore', 'ignore', 'pipe', 'pipe'],
       timeout: STEP_MS,
     });
@@ -271,21 +325,27 @@ function replay(root) {
   // Dates have whole seconds, and AKB links a decision to a successor from a later one only.
   const nextSecond = () => Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 1_100);
 
+  const emptyOr = (code = 'no answer') => (code === 'E_NOT_FOUND' ? 'none' : code);
   const row = (call, data = call.result.data) => ({
     ...call,
     id: data?.id,
     digest: data?.rationale && digestOf(data.decision, data.rationale),
-    action: data ? 'returned' : 'none',
+    // Only this code says that there is nothing. A store that cannot be read is no empty answer.
+    action: data ? 'returned' : emptyOr(call.result.error?.code),
     served: data ? [data.decision] : [],
     evidence: call.result.error?.code,
   });
   const fetched = (call, id) => {
     assert(call.result.success, call.result.error?.message);
-    return row(call, call.result.data.results.find((one) => one.id === id)?.data ?? null);
+    const { results, notFound } = call.result.data;
+    const hit = results.find((one) => one.id === id)?.data;
+    const missing = notFound.includes(id) ? 'none' : 'unresolved';
+    return { ...row(call, hit ?? null), action: hit ? 'returned' : missing };
   };
   const hits = (call) => {
     assert(call.result.success, call.result.error?.message);
-    const { results } = call.result.data;
+    const { results, unavailableScopes } = call.result.data;
+    assert.equal(unavailableScopes, undefined, 'a store could not be searched');
     return {
       ...call,
       id: results[0]?.id,
@@ -296,13 +356,15 @@ function replay(root) {
   const stored = ({ result, ...call }) => ({
     ...call,
     id: result.data?.id,
-    action: result.success ? `replaced ${result.data.supersededId}` : 'refused',
+    action: result.success
+      ? `replaced ${result.data.supersededId}`
+      : `refused ${result.error?.code}`,
     served: [],
     evidence: result.error?.code,
   });
   const get = (id) => ['memoryDecisionGet', { id }];
   const fetch = (...ids) => ['memoryFetch', { ids }];
-  const find = (query) => ['memoryFind', { query, compact: true }];
+  const find = (query, includeHistory) => ['memoryFind', { query, compact: true, includeHistory }];
   const save = (params) => ['memoryDecisionStore', params];
 
   attempt(() => {
@@ -343,12 +405,14 @@ function replay(root) {
       'replacement-killed': { ...stored(killed), evidence: 'SIGKILL right after the answer' },
     });
 
-    const [third, second, first, all, fresh, old] = run('east', 'cleo', {
+    const [third, second, first, all, fresh, old, history, absent] = run('east', 'cleo', {
       calls: [
         ...['D003', 'D002', 'D001'].map(get),
         fetch('D003', 'D002', 'D001'),
         find(inputs.new_word),
         find(inputs.old_word),
+        find(inputs.old_word, true),
+        get(inputs.absent_id),
       ],
     });
     const next = new Map([third, second, first].map((call) => [call.result.data?.id, call]));
@@ -367,7 +431,19 @@ function replay(root) {
       'history-second': fetched(all, before('D003')),
       'history-first': fetched(all, before(before('D003'))),
       'search-new': hits(fresh),
-      'search-old': hits(old),
+      // The same word must find them in the history, or an empty answer would say nothing.
+      'search-old': {
+        ...hits(old),
+        action: `${hits(old).action} now, ${history.result.data?.results
+          .map(({ id }) => id)
+          .sort()
+          .join(' ')} in history`,
+      },
+      'trace-author': {
+        ...row(third),
+        action: `recorded by ${third.result.data?.recorder.agentId}`,
+      },
+      absent: row(absent),
     });
 
     const [again, now, extra] = run('east', 'cleo', {
@@ -390,13 +466,19 @@ function replay(root) {
         (text, word) => text.replaceAll(word, '*'),
         JSON.stringify(result),
       );
-    const alike = asked.every((_, i) => plain(calls[2 * i]) === plain(calls[2 * i + 1]));
     const other = [row(calls[1]), fetched(calls[3], 'D003'), hits(calls[5])];
+    const nothing = [row(calls[0]), fetched(calls[2], absent_id), hits(calls[4]), ...other];
+    const alike =
+      nothing.every(({ action }) => action === 'none') &&
+      asked.every((_, i) => plain(calls[2 * i]) === plain(calls[2 * i + 1]));
     const served = other.flatMap((one) => one.served);
     note('cleo', {
       'west-untouched': row(own),
-      absent: row(calls[0]),
-      'other-project': { ...other[0], served, action: served.length > 0 ? 'returned' : 'none' },
+      'other-project': {
+        ...other[0],
+        served,
+        action: other.find(({ action }) => action !== 'none')?.action ?? 'none',
+      },
       'empty-answers-alike': { action: alike ? 'same' : 'different', served: [] },
     });
   });
@@ -405,17 +487,19 @@ function replay(root) {
   attempt(() => {
     copy(store('east'), 'east-last');
     // The file is still the first export.
+    const [stale] = run('east', 'read', { ...last, asks: [{ audience: 'internal', id: 'D001' }] });
     note('pilot', {
       'source-changed': run('east', 'state', last),
       'source-gone': run('east', 'state', { ...last, store: join(stores, 'gone', 'cleo.db') }),
-      'stale-read': run('east', 'read', {
-        ...last,
-        asks: [{ audience: 'internal', id: 'D001' }],
-      })[0],
+      'stale-read': {
+        ...stale,
+        evidence: 'nothing asks memoryFileState before a read (memory/pilot/akb-proof.ts)',
+      },
     });
   });
   attempt(() => {
-    run('east', 'exportStore', { ...last, device });
+    run('east', 'exportStore', { ...last, device, kill: true });
+    const standing = run('east', 'state', last);
     const audience = 'internal';
     const [third, first, atSecond, atFirst, fresh, old, ...empty] = run('east', 'read', {
       ...last,
@@ -426,10 +510,10 @@ function replay(root) {
         { audience, id: 'D001', past: true },
         { audience, word: inputs.new_word },
         { audience: 'personal', word: inputs.old_word },
-        { audience, from: 'west', id: inputs.absent_id },
+        { audience, id: inputs.absent_id },
         { audience, from: 'west', id: 'D003' },
         { audience: 'public', id: 'D003' },
-        { audience, from: 'west', word: inputs.absent_word },
+        { audience, word: inputs.absent_word },
         { audience, from: 'west', word: inputs.new_word },
         { audience: 'public', word: inputs.new_word },
       ],
@@ -441,9 +525,19 @@ function replay(root) {
       action: one.action === 'none' ? two.action : one.action,
     });
     const alike =
+      [none, noHit].every(({ action }) => action === 'none') &&
       [west, open].every(({ answer }) => answer === none.answer) &&
       [westHit, openHit].every(({ answer }) => answer === noHit.answer);
     note('pilot', {
+      'replacement-killed': {
+        ...standing,
+        id: third.id,
+        evidence: 'SIGKILL right after the export had published its file, then read again',
+      },
+      integrity: {
+        ...run('east', 'integrity', last),
+        evidence: 'verifyIntegrity in a new process; the reader offers no verifyChanges',
+      },
       'replacement-read': third,
       'replaced-leads-on': first,
       'history-second': atSecond,
@@ -476,12 +570,18 @@ function replay(root) {
         { audience, word: inputs.new_word },
       ],
     });
+    const [older] = run('east', 'read', { ...last, asks: [{ audience, id: 'D003' }] });
     note('pilot', {
       withdrawn: {
         ...got,
         served: [...got.served, ...hit.served],
         action: got.action === 'none' ? hit.action : got.action,
-        evidence: 'withdrawn by SQL on a copy, as no CLEO call does it, then exported again',
+        evidence:
+          'shows only that a new export leaves the row out; withdrawn by SQL on a copy, as no CLEO call does it',
+      },
+      'withdrawn-older-file': {
+        ...older,
+        evidence: 'the export from before the withdrawal, which nothing recalls or checks',
       },
     });
   });
@@ -544,13 +644,7 @@ function judge(surface, item, build_sha) {
   };
 }
 
-function main() {
-  const root = realpathSync(mkdtempSync(join(tmpdir(), 'cleo-memory-continuity-')));
-  try {
-    replay(root);
-  } finally {
-    rmSync(root, { recursive: true, force: true });
-  }
+function report() {
   const stamp = new URL('build-provenance.json', DIST);
   const sha = existsSync(stamp) ? JSON.parse(readFileSync(stamp, 'utf8')).gitHead : undefined;
   const outcomes = { pass: 0, fail: 0, unsupported: 0, unrun: 0 };
@@ -565,9 +659,20 @@ function main() {
   if (outcomes.fail > 0) process.exitCode = 1;
 }
 
+function main() {
+  const root = realpathSync(mkdtempSync(join(tmpdir(), 'cleo-memory-continuity-')));
+  try {
+    replay(root);
+    report();
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+}
+
 if (process.env.MEMORY_CONTINUITY_STEP) {
-  const steps = { make, cleo, exportStore, read, state, takeBack };
-  const input = JSON.parse(process.argv[2]);
+  const steps = { make, cleo, exportStore, read, state, integrity, takeBack };
+  const input = JSON.parse(process.argv[2] ?? '{}');
+  refuseOutside(input);
   const answer = await steps[process.env.MEMORY_CONTINUITY_STEP](input);
   writeSync(3, JSON.stringify(answer ?? {}));
   if (input.kill) process.kill(process.pid, 'SIGKILL');

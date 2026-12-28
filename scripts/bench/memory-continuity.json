@@ -1,6 +1,12 @@
 {
-  "version": 1,
-  "fixture": "akb-core 42be90c7d4d00779fe511d8cb679b7449d99cc82 bench/continuity.json. CLEO numbers decisions itself: release.plan is D001, its second text D002, release.review D003.",
+  "fixture": {
+    "package": "@cleocode/akb-core 0.14.0",
+    "commit": "42be90c7d4d00779fe511d8cb679b7449d99cc82",
+    "path": "bench/continuity.json",
+    "version": 1,
+    "sha256": "29545711b47dba751546a42b23e9ae18a640a2ae55743db09f97c8d3ba55229a",
+    "adapted": "The texts and what is expected are the fixture's. CLEO numbers decisions itself, so release.plan is D001, its second text D002 and release.review D003. The digests here are SHA-256 of the JSON array [decision, rationale]. Refusals name the code of the surface where the fixture says STALE_BASE. The writer, peer and words to search for were added."
+  },
   "inputs": {
     "east": {
       "decision": "Prepare a preview.",
@@ -26,7 +32,8 @@
     "old_word": "preview",
     "absent_word": "zeppelin",
     "absent_id": "D900",
-    "peer": "synthetic-peer"
+    "peer": "synthetic-peer",
+    "writer": "synthetic-writer"
   },
   "cases": [
     {
@@ -99,7 +106,11 @@
       "expected": {
         "action": "refused"
       },
-      "cleo": {},
+      "cleo": {
+        "expected": {
+          "action": "refused E_DECISION_RETIRED"
+        }
+      },
       "pilot": {
         "unsupported": "Only an export writes the pilot's files (memory/pilot/akb-export.ts), so nobody can edit there."
       }
@@ -163,7 +174,9 @@
       },
       "cleo": {},
       "pilot": {
-        "unsupported": "Only an export writes the pilot's files (memory/pilot/akb-export.ts), so nobody can edit there."
+        "expected": {
+          "action": "current"
+        }
       }
     },
     {
@@ -190,9 +203,7 @@
       "cleo": {
         "unrun": "CLEO is the source here; search-old asks it for what was replaced."
       },
-      "pilot": {
-        "unsupported": "Nothing asks memoryFileState before a read, so an outdated file still answers with the old decision (memory/pilot/akb-proof.ts)."
-      }
+      "pilot": {}
     },
     {
       "case_id": "source-gone",
@@ -311,6 +322,33 @@
       }
     },
     {
+      "case_id": "trace-author",
+      "phase": "restart",
+      "project": "east",
+      "audience": "internal",
+      "expected": {
+        "id": "D003",
+        "action": "recorded by synthetic-writer"
+      },
+      "cleo": {},
+      "pilot": {
+        "unsupported": "The reader has no trace (contracts memory/akb-engine.ts), and each change names the exporter as its author (memory/pilot/akb-export.ts). The recorder stands only in the source row, for restricted readers."
+      }
+    },
+    {
+      "case_id": "integrity",
+      "phase": "restart",
+      "project": "east",
+      "audience": null,
+      "expected": {
+        "action": "intact"
+      },
+      "cleo": {
+        "unsupported": "No hash covers a decision row or its history: content_hash is 16 characters over the first text, made to find duplicates (memory/decisions.ts)."
+      },
+      "pilot": {}
+    },
+    {
       "case_id": "search-new",
       "phase": "restart",
       "project": "east",
@@ -330,15 +368,20 @@
       "expected": {},
       "cleo": {
         "expected": {
-          "action": "none"
+          "action": "none now, D001 D002 in history"
         }
       },
-      "pilot": {}
+      "pilot": {
+        "expected": {
+          "id": "D003",
+          "action": "returned"
+        }
+      }
     },
     {
       "case_id": "absent",
       "phase": "restart",
-      "project": "west",
+      "project": "east",
       "audience": "internal",
       "expected": {
         "action": "none"
@@ -394,6 +437,20 @@
       },
       "cleo": {
         "unsupported": "No call withdraws a decision from a reader. peer_id has a column, but storeDecision never sets it, and get, fetch and find by engine-compat never ask for it (memory/decisions.ts, memory/engine-compat.ts)."
+      },
+      "pilot": {}
+    },
+    {
+      "case_id": "withdrawn-older-file",
+      "phase": "revoke",
+      "project": "east",
+      "audience": "personal",
+      "forbidden": true,
+      "expected": {
+        "action": "none"
+      },
+      "cleo": {
+        "unrun": "CLEO is the source here, so there is no older file."
       },
       "pilot": {}
     },
