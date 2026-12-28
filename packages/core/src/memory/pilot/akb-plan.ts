@@ -6,10 +6,18 @@
  * `restricted`, which only the export and its proof may read. AKB cannot erase
  * from a project or shared space, so what belongs to one peer or describes the
  * user is not carried at all, nor what was made from it, wherever the store says
- * so. It does not say so for patterns and learnings that a model wrote from many
- * rows (observer-reflector, sleep and dream consolidation, transcript
- * extraction), for documents and manifests, for a copy in another store, or once
- * the private row itself is gone.
+ * so. The row that a private one was made from goes with it where it has the same
+ * words, as with a preference of the user.
+ *
+ * The store does not say so, and private words may be carried, in
+ * - patterns and learnings that a model wrote from other rows (specialists,
+ *   observer-reflector, sleep and dream consolidation, transcript extraction);
+ * - decisions from transcript extraction, which are open to `internal` readers,
+ *   the widest audience here. Those whose rationale has a form it writes are
+ *   closed; the others look like any decision of an agent;
+ * - notes of the observer, which name only the sources that the model listed;
+ * - documents and manifests, a copy in another store, and all that was made from
+ *   a private row that is gone.
  *
  * Every entry holds its source row cell by cell in `origin`, which is
  * restricted. All else is made from it for readers and search. Ties are
@@ -370,6 +378,17 @@ function privateReason(row: Row): string | undefined {
   return undefined;
 }
 
+/**
+ * Whether a decision reads as transcript extraction writes it: these words when
+ * no reason was found, or all from "because" on (memory/llm-extraction.ts,
+ * memory/transcript-extractor.ts). It leaves no other mark. A decision that an
+ * agent worded so is closed too.
+ */
+const seemsExtracted = (row: Row): boolean =>
+  row.table === 'brain_decisions' &&
+  textOf(row, 'type') === 'technical' &&
+  /^(See justification$|because )/i.test(textOf(row, 'rationale'));
+
 type Find = (table: string, column: string, value: string) => Row | undefined;
 
 /** What a graph node repeats, where its id names a memory. */
@@ -382,6 +401,9 @@ function repeatedBy(row: Row, find: Find): Row | undefined {
 /** The row an end of a tie names, the memory before the node that repeats it. */
 const rowAt = ({ rows }: End, find: Find): Row | undefined =>
   rows.map(([table, column, value]) => find(table, column, value)).find(Boolean);
+
+/** The ids in a JSON array or a list with commas. */
+const idsIn = (list: string): readonly string[] => list.match(/[^\s"'[\],]+/g) ?? [];
 
 /** Rows that hold private text and all that was made from them, each with its reason. */
 function privateRows(rows: readonly Row[], find: Find): Map<Row, string> {
@@ -397,6 +419,15 @@ function privateRows(rows: readonly Row[], find: Find): Map<Row, string> {
   for (const row of rows) {
     const reason = privateReason(row);
     if (reason) reasons.set(row, reason);
+    if (textOf(row, 'source_type') === 'user-preference-specialist') {
+      // It copies the text of the observation it names (memory/specialists.ts).
+      for (const id of idsIn(textOf(row, 'source_ids'))) {
+        const source = find('brain_observations', 'id', id);
+        if (source && !reasons.has(source)) {
+          reasons.set(source, 'has the words of a row that describes the user');
+        }
+      }
+    }
     if (row.table === 'brain_page_edges' && ORIGIN_EDGES.has(textOf(row, 'edge_type'))) {
       made(rowAt(node(textOf(row, 'to_id')), find), rowAt(node(textOf(row, 'from_id')), find));
     }
@@ -413,7 +444,7 @@ function privateRows(rows: readonly Row[], find: Find): Map<Row, string> {
     // The observer names what it compressed in its text alone (memory/observer-reflector.ts).
     const noted = /\(compressed from: ([^)]*)\)\s*$/.exec(textOf(row, 'narrative'))?.[1] ?? '';
     const named = ['supersedes', 'source_ids', 'provenance_chain'].map((c) => textOf(row, c));
-    for (const id of [...named, noted].join(' ').match(/[^\s"'[\],]+/g) ?? []) {
+    for (const id of idsIn([...named, noted].join(' '))) {
       for (const table of BODIES.keys()) made(find(table, 'id', id), row);
     }
     made(row, find(row.table, 'id', textOf(row, 'superseded_by')));
@@ -528,6 +559,7 @@ export function planAkbEntries(
     const type = splitNode(textOf(row, 'id'))[0];
     const doubtful =
       !['', 'project', 'global'].includes(scopeOfPeer) ||
+      seemsExtracted(row) ||
       cellOf(row, 'expired_at') !== null ||
       ['agent', 'session'].includes(textOf(row, 'scope_kind')) ||
       (rule.end !== undefined && cellOf(row, rule.end) !== null && !moment(row, rule.end)) ||

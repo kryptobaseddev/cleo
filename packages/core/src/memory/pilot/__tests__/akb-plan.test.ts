@@ -69,6 +69,15 @@ function entry(made: MemoryAkbPlan, ...id: string[]): MemoryAkbEntry {
 describe('who may read a row', () => {
   it.each([
     ['a decision', decision('a'), 'internal'],
+    ...['See justification', 'because it is faster'].map(
+      (rationale) =>
+        [
+          `a decision from a transcript: ${rationale}`,
+          decision('a', { type: 'technical', rationale }),
+          'restricted',
+        ] as const,
+    ),
+    ['another technical decision', decision('a', { type: 'technical' }), 'internal'],
     ['an observation', observation('a'), 'personal'],
     ['a peer scope nobody knows', decision('a', { peer_scope: 'team' }), 'restricted'],
     ['an end date that is no date', decision('a', { invalid_at: 'soon' }), 'restricted'],
@@ -144,6 +153,21 @@ describe('who may read a row', () => {
   ])('holds back what is tied to it by %s', (type) => {
     const made = plan(PRIVATE, observation('d'), edge('observation:d', 'decision:peer', type));
     expect(made.held.map(({ key }) => key[0])).toEqual(['peer', 'd', 'observation:d']);
+  });
+
+  it('holds back the observation that a preference of the user repeats, and what is made of it', () => {
+    const made = plan(
+      observation('said', { superseded_by: 'sum' }),
+      observation('sum', { created_at: DAY_2 }),
+      observation('pref', { source_type: 'user-preference-specialist', source_ids: '["said"]' }),
+      observation('other'),
+    );
+    expect(made.entries.map(({ id }) => id[0])).toEqual(['other']);
+    expect(made.held.map(({ key, reason }) => [key[0], reason])).toEqual([
+      ['pref', 'describes the user'],
+      ['said', 'has the words of a row that describes the user'],
+      ['sum', FROM],
+    ]);
   });
 
   it('holds back a merged summary and all that replaced it, with their nodes', () => {
