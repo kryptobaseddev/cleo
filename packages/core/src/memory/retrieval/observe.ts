@@ -140,6 +140,7 @@ export async function observeBrain(
   }
   // T16123: an empty peer must not fall back to the shared `global` pool.
   if (peerId !== undefined && !peerId.trim()) {
+    // @sync-invariant none:input-shape an empty peer is refused before any write
     throw new Error('Observation peerId must not be empty');
   }
 
