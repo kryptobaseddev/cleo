@@ -148,8 +148,9 @@ attach to the branch-tip SHA — which *is* the PR head commit — so branch
 protection is satisfied without human intervention.
 
 One subtlety worth keeping in mind if you edit `ci.yml`: `dorny/paths-filter`
-infers its comparison point from the event (base branch for `pull_request`,
-previous commit for `push`). For `workflow_dispatch` and `merge_group`, the
+infers its comparison point from the event (base branch for `pull_request`).
+A push to main names the newest earlier main commit whose own run was green, so
+a job that failed on one commit runs again on the next (T16071). For `workflow_dispatch` and `merge_group`, the
 filter uses the default branch as its explicit `base`. Without it
 every path filter reports `false`, every job skips, and the aggregate `CI` job
 passes **vacuously** — a green check that tested nothing.

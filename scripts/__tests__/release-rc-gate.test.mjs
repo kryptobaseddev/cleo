@@ -32,6 +32,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { parse as parseYaml } from 'yaml';
+import { checkDistTag } from '../execute-payload.mjs';
 import { soakWorstCaseMs } from '../release-canary-soak.mjs';
 
 const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../..');
@@ -120,7 +121,7 @@ function runPublish({
   for (const pkg of PACKAGES)
     mkdirSync(path.join(dir, 'packages', pkg, 'dist'), { recursive: true });
   const bin = path.join(dir, 'bin');
-  mkdirSync(bin);
+  mkdirSync(bin, { recursive: true });
   const fake = (name, body) => {
     const p = path.join(bin, name);
     writeFileSync(p, body);
@@ -230,6 +231,39 @@ describe('the Publish step runs the release candidate gate (T13181)', () => {
     expect(publishes(log, 'latest')).toHaveLength(18);
   });
 
+  it('a canary that finishes last leaves the stable run able to finish and to be re-run (T16071)', async () => {
+    /** npm's dist-tags per package, moved by every publish in a run's log. */
+    const tags = {};
+    const apply = (log, version) => {
+      for (const line of log) {
+        if (line.startsWith('sync ')) version = line.slice(5);
+        const [, pkg, tag] = /^publish (\S+) .*--tag (\S+) /.exec(line) ?? [];
+        if (pkg) tags[pkg] = { ...tags[pkg], [tag]: version };
+      }
+    };
+    /** The real check, for the version and tag the stable run's gate was given. */
+    const gate = async (log) => {
+      const call = log.find((l) => l.startsWith(`payload --version ${RC} `));
+      const tag = / --dist-tag (\S+) /.exec(call)[1];
+      const states = await Promise.all(
+        PACKAGES.map((p) => checkDistTag(p, RC, tag, async () => Response.json(tags[p]))),
+      );
+      return states.filter(({ state }) => state !== 'ok');
+    };
+
+    const stable = runPublish({ rc: RC });
+    apply(stable.log);
+    const canary = runPublish({ rc: '', tag: 'canary' });
+    expect(publishes(canary.log, 'canary')).toHaveLength(18);
+    apply(canary.log, '2026.10.6-canary.1');
+    expect(await gate(stable.log)).toEqual([]);
+
+    // Re-run after a failure behind the gate: the candidate is not published again.
+    const rerun = runPublish({ rc: RC, published: PACKAGES.map((p) => `${p}@${RC}`) });
+    expect(rerun.status, rerun.log.join('\n')).toBe(0);
+    expect(publishes(rerun.log, 'candidate')).toHaveLength(0);
+    expect(await gate(rerun.log)).toEqual([]);
+  });
   it('a prerelease (no candidate) publishes straight to its own tag', () => {
     const { status, log } = runPublish({ rc: '', tag: 'beta' });
     expect(status, log.join('\n')).toBe(0);
