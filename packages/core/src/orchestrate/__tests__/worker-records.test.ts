@@ -243,6 +243,35 @@ describe('durable worker records (T14359)', () => {
     await expect(listWorkerRecords(env.tempDir)).rejects.toThrow(/corrupt Orca/);
   });
 
+  it('a silent agent-registry row does not block cleanup reads; a recent or damaged one does (T15351)', async () => {
+    const { listWorkerRecords } = await import('../worker-records.js');
+    const { registerAgent } = await import('../../agents/registry.js');
+    const { getDb } = await import('../../store/sqlite.js');
+    const { tasksAgentInstances } = await import('../../store/schema/cleo-project/runtime.js');
+    const { eq } = await import('drizzle-orm');
+    const row = await registerAgent({ agentType: 'executor' }, env.tempDir);
+    const set = async (values: Partial<typeof tasksAgentInstances.$inferInsert>) =>
+      (await getDb(env.tempDir))
+        .update(tasksAgentInstances)
+        .set(values)
+        .where(eq(tasksAgentInstances.id, row.id))
+        .run();
+    // Heard from a moment ago: it may be a live agent, so cleanup still refuses.
+    await expect(listWorkerRecords(env.tempDir, true)).rejects.toThrow(row.id);
+    await set({ lastHeartbeat: new Date(Date.now() - 25 * 60 * 60 * 1000).toISOString() });
+    expect(await listWorkerRecords(env.tempDir, true)).toEqual([]);
+    for (const metadataJson of [
+      '{"kind":',
+      '[]',
+      'null',
+      '{"worktree":"x"}',
+      '{"kind":"worker"}',
+    ]) {
+      await set({ metadataJson });
+      await expect(listWorkerRecords(env.tempDir, true)).rejects.toThrow(row.id);
+    }
+  });
+
   it('refuses incomplete open worker ownership in cleanup reads while preserving legacy listing', async () => {
     const { listWorkerRecords, recordWorker } = await import('../worker-records.js');
     await recordWorker(

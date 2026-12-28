@@ -540,7 +540,7 @@ export async function collectWorktreeCensus(opts: WorktreeCensusOptions): Promis
     if (expired) partial = true;
     return expired;
   };
-  const projects = [
+  const registered = [
     ...new Set(
       (
         opts.projects ??
@@ -551,7 +551,12 @@ export async function collectWorktreeCensus(opts: WorktreeCensusOptions): Promis
       ).map(canonical),
     ),
   ];
-  if (opts.allProjects === true) for (const project of projects) applyProjects.add(project);
+  if (opts.allProjects === true) for (const project of registered) applyProjects.add(project);
+  // T15351: projects this run may clean come first, so a spent budget costs reports, not removals.
+  const projects = [
+    ...registered.filter((project) => applyProjects.has(project)),
+    ...registered.filter((project) => !applyProjects.has(project)),
+  ];
   const projectByHash = new Map<string, string>();
   for (const p of projects)
     if (existsSync(p)) projectByHash.set(computeProjectHash(p), canonical(p));
@@ -560,6 +565,71 @@ export async function collectWorktreeCensus(opts: WorktreeCensusOptions): Promis
   const meta = new Map<CensusRow, WorktreeInfo>();
   const statusReadByProject = new Map<string, string>();
   const seen = new Set<string>();
+  const dfFreeBefore = apply ? freeBytes(machineRoot) : null;
+  let reclaimed = 0;
+  let retainedBytes = 0;
+  // T15351: sizing hundreds of checkouts outlasts the lazy budget. Without a
+  // size target removal needs no total, so it runs before anything is sized.
+  const removeFirst = apply && maxBytes === 0;
+  const measure = (row: CensusRow): void => {
+    row.apparentBytes = apparentBytes(row.path, deadline);
+    row.dirtyFiles = dirtyFileCount(row.path, deadline);
+    if (row.nodeModules === 'real')
+      row.nodeModulesBytes = apparentBytes(join(row.path, 'node_modules'), deadline);
+  };
+  /** Remove one row when it is eligible and re-proved; otherwise record why it stays. */
+  const removeIfEligible = async (row: CensusRow): Promise<void> => {
+    if (row.category !== 'redundant' || row.project === null) return;
+    if (row.taskId === null || (row.taskStatus !== 'done' && row.taskStatus !== 'cancelled'))
+      return;
+    if (!applyProjects.has(row.project)) return;
+    const age = Date.now() - Date.parse(row.lastActivity ?? '');
+    if (!Number.isFinite(age) || age < ttlDays * 86_400_000) return;
+    if (maxBytes > 0 && retainedBytes <= maxBytes) return;
+    row.selected = true;
+    if (!apply) {
+      retainedBytes -= row.apparentBytes;
+      return;
+    }
+    // An active/reopened task or a store failure after listing cancels removal.
+    const lookup = await loadOwningTaskStatuses([row.taskId], row.project);
+    const status = lookup.success ? lookup.data.get(row.taskId) : undefined;
+    if (status === undefined || status !== row.taskStatus) {
+      row.category = 'unknown';
+      row.keepReason = 'owning task changed or could not be re-read; nothing removed';
+      return;
+    }
+    if (removeFirst) measure(row);
+    // Re-proved here, with the task's evidence: the listing was a dry run.
+    const disposal = disposeWorktree({
+      worktreePath: row.path,
+      projectRoot: row.project,
+      taskId: row.taskId,
+      reason: 'census',
+      evidence: await loadTaskEvidence(row.project, row.taskId),
+      exemptRegenerable: opts.exemptRegenerable === true && meta.get(row)?.isMerged === true,
+      ingestedReportDigests: await ingestedReports(row.project, row.path),
+      inUse: await worktreeReaperInUseProbe(row.project, row.taskId, row.path),
+    });
+    if (disposal.removed) {
+      row.removed = true;
+      reclaimed += row.apparentBytes;
+      retainedBytes -= row.apparentBytes;
+    } else {
+      row.category = disposal.indeterminate === true ? 'unknown' : 'keep';
+      row.keepReason = disposal.keptReason ?? 'kept';
+    }
+    appendWorktreeAuditEntry(row.project, {
+      actor: resolveWorktreeAuditActor(),
+      action: 'prune',
+      target: row.path,
+      taskId: row.taskId,
+      ...(row.branch !== undefined ? { branch: row.branch } : {}),
+      reason: 'census',
+      success: disposal.removed,
+      ...(row.keepReason !== undefined ? { error: row.keepReason } : {}),
+    });
+  };
   // Git's registry covers adopted AND unadopted external worktrees, including
   // projects that have never had a canonical hash directory on this machine.
   for (const project of projects) {
@@ -595,7 +665,15 @@ export async function collectWorktreeCensus(opts: WorktreeCensusOptions): Promis
         : `status unknown: ${statuses.error.message}`,
     );
     const primary = resolvePrimaryWorktreePath(project);
-    for (const worktree of result.data.worktrees) {
+    // Oldest proven checkouts first: a short run still removes something.
+    const ordered = removeFirst
+      ? [...result.data.worktrees].sort(
+          (a, b) =>
+            Number(b.statusCategory === 'redundant') - Number(a.statusCategory === 'redundant') ||
+            a.lastActivity.localeCompare(b.lastActivity),
+        )
+      : result.data.worktrees;
+    for (const worktree of ordered) {
       if (outOfTime()) break;
       const path = canonical(worktree.path);
       if (isPrimaryWorktree(path, primary) || path === project || seen.has(path)) continue;
@@ -637,7 +715,7 @@ export async function collectWorktreeCensus(opts: WorktreeCensusOptions): Promis
         taskId: worktree.taskId,
         category: classified.statusCategory,
         ...(classified.keepReason !== undefined ? { keepReason: classified.keepReason } : {}),
-        apparentBytes: apparentBytes(path, deadline),
+        apparentBytes: 0, // measured after every project is listed
         branch: worktree.branch,
         lastActivity: worktree.lastActivity,
         taskStatus: worktree.owningTaskStatus,
@@ -645,9 +723,9 @@ export async function collectWorktreeCensus(opts: WorktreeCensusOptions): Promis
         createdAt: worktree.createdAt ?? null,
         gitLocked: worktree.lockState === 'locked',
         taskLocked: readTaskLockSafe(readWorktreeTaskLock, rowProjectHash, worktree.taskId),
-        dirtyFiles: dirtyFileCount(path, deadline),
+        dirtyFiles: null,
         nodeModules: nm,
-        nodeModulesBytes: nm === 'real' ? apparentBytes(join(path, 'node_modules'), deadline) : 0,
+        nodeModulesBytes: 0,
       };
       // A known task id without readable task state is not a taskless orphan.
       if (row.taskStatus === null && (row.taskId !== null || row.category === 'redundant')) {
@@ -666,7 +744,12 @@ export async function collectWorktreeCensus(opts: WorktreeCensusOptions): Promis
       }
       rows.push(row);
       meta.set(row, worktree);
+      if (removeFirst) await removeIfEligible(row);
     }
+  }
+  for (const row of rows) {
+    if (outOfTime()) break;
+    if (!row.removed) measure(row);
   }
   let hashes: string[] = [];
   try {
@@ -711,65 +794,16 @@ export async function collectWorktreeCensus(opts: WorktreeCensusOptions): Promis
     }
   }
 
-  const dfFreeBefore = apply ? freeBytes(machineRoot) : null;
-  let reclaimed = 0;
-  let retainedBytes = rows.reduce((total, row) => total + row.apparentBytes, 0);
-  const oldestFirst = [...rows].sort(
-    (a, b) =>
-      (a.lastActivity ?? '').localeCompare(b.lastActivity ?? '') || a.path.localeCompare(b.path),
-  );
-  for (const row of oldestFirst) {
-    if (outOfTime()) break;
-    if (row.category !== 'redundant' || row.project === null) continue;
-    if (row.taskId === null || (row.taskStatus !== 'done' && row.taskStatus !== 'cancelled'))
-      continue;
-    if (!applyProjects.has(row.project)) continue;
-    const age = Date.now() - Date.parse(row.lastActivity ?? '');
-    if (!Number.isFinite(age) || age < ttlDays * 86_400_000 || retainedBytes <= maxBytes) continue;
-    row.selected = true;
-    if (!apply) {
-      retainedBytes -= row.apparentBytes;
-      continue;
+  if (!removeFirst) {
+    retainedBytes = rows.reduce((total, row) => total + row.apparentBytes, 0);
+    const oldestFirst = [...rows].sort(
+      (a, b) =>
+        (a.lastActivity ?? '').localeCompare(b.lastActivity ?? '') || a.path.localeCompare(b.path),
+    );
+    for (const row of oldestFirst) {
+      if (outOfTime()) break;
+      await removeIfEligible(row);
     }
-    // An active/reopened task or a store failure after listing cancels removal.
-    if (row.taskId !== null) {
-      const lookup = await loadOwningTaskStatuses([row.taskId], row.project);
-      const status = lookup.success ? lookup.data.get(row.taskId) : undefined;
-      if (status === undefined || status !== row.taskStatus) {
-        row.category = 'unknown';
-        row.keepReason = 'owning task changed or could not be re-read; nothing removed';
-        continue;
-      }
-    }
-    // Re-proved here, with the task's evidence: the listing was a dry run.
-    const disposal = disposeWorktree({
-      worktreePath: row.path,
-      projectRoot: row.project,
-      taskId: row.taskId,
-      reason: 'census',
-      evidence: await loadTaskEvidence(row.project, row.taskId),
-      exemptRegenerable: opts.exemptRegenerable === true && meta.get(row)?.isMerged === true,
-      ingestedReportDigests: await ingestedReports(row.project, row.path),
-      inUse: await worktreeReaperInUseProbe(row.project, row.taskId, row.path),
-    });
-    if (disposal.removed) {
-      row.removed = true;
-      reclaimed += row.apparentBytes;
-      retainedBytes -= row.apparentBytes;
-    } else {
-      row.category = disposal.indeterminate === true ? 'unknown' : 'keep';
-      row.keepReason = disposal.keptReason ?? 'kept';
-    }
-    appendWorktreeAuditEntry(row.project, {
-      actor: resolveWorktreeAuditActor(),
-      action: 'prune',
-      target: row.path,
-      ...(row.taskId !== null ? { taskId: row.taskId } : {}),
-      ...(row.branch !== undefined ? { branch: row.branch } : {}),
-      reason: 'census',
-      success: disposal.removed,
-      ...(row.keepReason !== undefined ? { error: row.keepReason } : {}),
-    });
   }
   const dfFreeAfter = apply ? freeBytes(machineRoot) : null;
 

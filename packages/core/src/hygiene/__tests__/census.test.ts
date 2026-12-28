@@ -59,6 +59,7 @@ vi.mock('../../store/sqlite.js', async (importOriginal) => ({
 
 import { acquireHeartbeatLock } from '../../tasks/merge-close.js';
 import { listWorktrees } from '../../worktree/list.js';
+import { isOwnProjectStore } from '../../worktree/own-project.js';
 import { pruneOrphanedWorktreesByStatus } from '../../worktree/prune.js';
 import {
   apparentBytes,
@@ -471,6 +472,35 @@ describe('worktree census (T14275)', () => {
     expect(typeof record.dfFreeBefore).toBe('number');
     expect(typeof record.dfDelta).toBe('number');
     expect(record.counts.redundant).toBe(1); // B's T4: report only
+  });
+
+  it('cleans the current project before other projects can spend the budget (T15351)', async () => {
+    const start = Date.now();
+    let spent = false;
+    vi.spyOn(Date, 'now').mockImplementation(() => start + (spent ? 60_000 : 0));
+    // Project b is registered first, and reading it uses up the whole budget.
+    vi.mocked(isOwnProjectStore).mockImplementation((root) => {
+      if (root === b) spent = true;
+      return true;
+    });
+    try {
+      const out = await runWorktreeCensus({
+        projects: [b, a],
+        recordDir,
+        apply: true,
+        applyProjects: [a],
+        deadline: start + 30_000,
+        pnpmStore: null,
+      });
+      if ('skipped' in out) throw new Error(out.skipped);
+      expect(out.record.partial).toBe(true);
+      expect(out.record.rows.filter((r) => r.removed).map((r) => r.path)).toEqual([paths.T1]);
+      expect(out.record.reclaimedApparentBytes).toBeGreaterThan(0);
+      expect(existsSync(paths.T1!)).toBe(false);
+      for (const id of ['T2', 'T3', 'T4']) expect(existsSync(paths[id]!)).toBe(true);
+    } finally {
+      vi.mocked(isOwnProjectStore).mockImplementation(() => true);
+    }
   });
 
   it('never runs while another census holds the lock', async () => {
