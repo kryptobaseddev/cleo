@@ -60,7 +60,6 @@ import type {
   ActionPrStatus,
   ResumeCheckpointFreshness,
   ResumeDirectives,
-  ResumeGoal,
   ResumeLeadCheckpoint,
   ResumeLeadCheckpointAge,
   ResumeLeadChecks,
@@ -2390,7 +2389,7 @@ function leadSourceGap(
 }
 
 /** Keep the runtime off the cold path without a store or custom location (Goal ADR-001). */
-async function projectGoal(root: string): Promise<ResumeGoal> {
+async function projectGoal(root: string): Promise<NonNullable<ResumeSummary['goal']>> {
   try {
     const locations = ['.cleo/goals', '.opencode/goals', '.cleo/goal-store.json'];
     if (!locations.some((path) => lstatSync(join(root, path), { throwIfNoEntry: false })))

@@ -1029,12 +1029,12 @@ export interface DuplicateSessionReport {
  * the lead role.
  */
 export interface ResumeLeadView extends DuplicateSessionReport {
-  /** Project evidence only. A running goal does not authorize action. */
-  goal?: ResumeGoal;
   /** Descendants updated since the checkpoint second, newest first. Read the named tasks for evidence only. */
   reviewChildTasks?: { ids: string[]; more?: true } | 'incomplete';
   /** Last local project transfer when space permits. A restore is always unverified here. */
   cloud?: string;
+  /** Project evidence only. A running goal does not authorize action. */
+  goal?: ResumeGoal;
   /**
    * First when another session holds the seat or the lead mailbox is unbound.
    * The view is read-only: every command in it is a read, except those under
