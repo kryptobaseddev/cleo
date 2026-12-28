@@ -11,9 +11,10 @@ import type {
   ResumeLeadOmission,
   ResumeLeadView,
 } from '@cleocode/contracts/resume.js';
+import { holdsWarning } from '../dispatch/mvi-projection.js';
 import { cutChanges } from '../tasks/owner-ask.js';
-import { holdExcerpts } from './handoff.js';
-import { holdsWarning, unshownHolds } from './task-holds.js';
+import { DIRECTIVE_BUDGET_BYTES, holdExcerpts } from './handoff.js';
+import { unshownHolds } from './task-holds.js';
 
 /** Ceiling for the lead view, in UTF-8 bytes of JSON. */
 export const RESUME_LEAD_BYTES = 4096;
@@ -33,6 +34,8 @@ export type LeadHoldSource = ResumeLeadHold & {
   noteNumber?: number;
   /** A standing directive that is not a STOP or HOLD: left out before any hold or blocker is. */
   rule?: true;
+  /** Left at the end of a session that is not the lead's: gives way to any other (T16129). */
+  foreign?: true;
   /** On a task below the roots. There may be hundreds, so one read lists all that do not fit. */
   below?: true;
 };
@@ -263,14 +266,18 @@ function build(
   const left = source.holds.filter((hold) => !holds.includes(hold));
   const omitted = [...source.omitted, ...heldBack(left)];
   // One note can carry several holds. Its row counts once, so add the others.
-  let several = left.reduce(
-    (n, { rule, text }) =>
-      n +
-      (rule || holdExcerpts(text).length < 2
-        ? 0
-        : Math.max(0, unshownHolds([{ text }], holds) - 1)),
-    0,
-  );
+  const extra = (from: readonly LeadHoldSource[]) =>
+    from.reduce(
+      (n, { rule, text }) =>
+        n +
+        (rule || holdExcerpts(text).length < 2
+          ? 0
+          : Math.max(0, unshownHolds([{ text }], holds) - 1)),
+      0,
+    );
+  let several = extra(left);
+  const others = left.filter((hold) => hold.foreign);
+  const foreign = others.length + extra(others);
   if (kept.pageHistory && source.checkpoint.savedAt) {
     const saved = Date.parse(source.checkpoint.savedAt);
     holds = holds.filter(({ taskId, noteNumber, at, text, below }) => {
@@ -300,7 +307,7 @@ function build(
     ? source.directives.filter((note) => noteOf(note, noteBytes).read).length
     : source.directives.length;
   const reason = [
-    unseen > 0 && holdsWarning(unseen, 'omitted[].read'),
+    unseen > 0 && holdsWarning(unseen, 'omitted[].read', foreign),
     // Notes left out whole are already counted in `omitted`.
     cutNotes > 0 &&
       kept.directives &&
@@ -341,16 +348,23 @@ function build(
       ({ section }) =>
         section === 'holds' || section === 'blockers' || section === 'sessionBlockers',
     );
-  const shown = holds.map(({ noteNumber: _, rule: _rule, below: _below, ...hold }) => {
-    const { directiveId, text } = hold;
-    if (!kept.brief) return hold;
-    if (!directiveId) {
-      if (!kept.compactReads) return hold;
-      const { at: _at, ...identified } = hold;
-      return kept.brief === 'id' ? identified : { text };
-    }
-    return kept.brief === 'id' ? { directiveId, text } : { text };
-  });
+  // Those of other sessions stand last, after the rules of the lead too (T16129).
+  const ordered = [
+    ...holds.filter((hold) => !hold.foreign),
+    ...holds.filter((hold) => hold.foreign),
+  ];
+  const shown = ordered.map(
+    ({ noteNumber: _, rule: _rule, foreign: _foreign, below: _below, ...hold }) => {
+      const { directiveId, text } = hold;
+      if (!kept.brief) return hold;
+      if (!directiveId) {
+        if (!kept.compactReads) return hold;
+        const { at: _at, ...identified } = hold;
+        return kept.brief === 'id' ? identified : { text };
+      }
+      return kept.brief === 'id' ? { directiveId, text } : { text };
+    },
+  );
   return {
     ...(source.notice && { notice: source.notice }),
     // An unretired hold may cover the action, so it is read before it (T15717).
@@ -621,7 +635,7 @@ function fitSource(source: LeadViewSource): ResumeLeadView {
   }
   const addHolds = (rule: boolean) => {
     for (const hold of source.holds) {
-      if (Boolean(hold.rule) !== rule || size(hold) > limit) continue;
+      if (Boolean(hold.rule) !== rule || kept.holds.includes(hold) || size(hold) > limit) continue;
       const next = { ...kept, holds: [...kept.holds, hold] };
       if (fits(next, limit)) kept = next;
       else if (!rule && compactReads) {
@@ -662,9 +676,22 @@ function fitSource(source: LeadViewSource): ResumeLeadView {
   // One long hold must not push another out of sight (T15916): give each a line, keeping the
   // texts and blockers above when they fit beside it, then restore whole texts. A cut hold is
   // not in `source.holds`, so `omitted` counts it.
+  // A line does for other sessions' holds too when rules of the lead need the room (T16129), as
+  // on the board within DIRECTIVE_BUDGET_BYTES.
   const holds = source.holds.filter((hold) => !hold.rule);
-  if (kept.holds.length < holds.length) {
-    const before = kept;
+  let room = DIRECTIVE_BUDGET_BYTES;
+  const rules = source.holds.filter((hold) => {
+    if (!hold.rule || size(hold.text) > room) return false;
+    room -= size(hold.text);
+    return true;
+  });
+  const crowded =
+    rules.length > 0 &&
+    holds.some((hold) => hold.foreign) &&
+    !fits({ ...kept, holds: [...kept.holds, ...rules] }, limit);
+  const short = kept.holds.length < holds.length;
+  if (crowded || short) {
+    const before = crowded ? { ...kept, holds: kept.holds.filter((hold) => !hold.foreign) } : kept;
     const quote = (hold: LeadHoldSource, bytes: number, each: boolean): LeadHoldSource => {
       const text = each
         ? holdLines(hold.text, bytes).join('\n') || cut(hold.text, bytes)
@@ -697,10 +724,17 @@ function fitSource(source: LeadViewSource): ResumeLeadView {
       })),
     );
     // A shorter line before a dropped PR head, and a dropped head before a cut text.
-    const lines = pages
-      .flatMap((set) => [...set.map((page) => ({ ...page, heads })), ...set])
-      .find((page) => fits(page, limit));
-    if (lines) {
+    const sets = pages.flatMap((set) => [...set.map((page) => ({ ...page, heads })), ...set]);
+    const linesWith = (extra: readonly LeadHoldSource[]) =>
+      sets
+        .filter((page) => !extra.length || page.blockers.length >= kept.blockers.length)
+        .map((page) => ({ ...page, holds: [...page.holds, ...extra] }))
+        .find((page) => fits(page, limit));
+    // As many rules as fit beside those lines, newest first. Never at the cost of a blocker.
+    let count = crowded ? rules.length : 0;
+    let lines = linesWith(rules.slice(0, count));
+    while (!lines && count > 0) lines = linesWith(rules.slice(0, --count));
+    if (lines && (short || count > 0)) {
       kept = { ...lines, heads: settled.heads };
       for (const [i, hold] of holds.entries()) {
         const next = { ...kept, holds: kept.holds.with(i, hold) };

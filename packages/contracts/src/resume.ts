@@ -1399,13 +1399,26 @@ export interface LeadOutsideHolds {
 /** The standing directives a lead reads first, each whole; what did not fit is counted (T15642). */
 export interface ResumeDirectives {
   /**
-   * Current directives, oldest first, each whole. STOPs and HOLDs are kept before the others.
+   * Current directives, each whole: those recorded with the directive command, then STOPs the
+   * lead's own sessions left at their end, then those of other sessions (T16129). Oldest first
+   * within each; among those of one author group STOPs and HOLDs are kept before the others.
    * When room is short every row loses its source, then its id, before any text is left out.
    */
   current: (Pick<LeadDirective, 'text'> &
-    Partial<Pick<LeadDirective, 'id' | 'taskId' | 'supersedes' | 'source' | 'sessionId'>>)[];
+    Partial<Pick<LeadDirective, 'id' | 'taskId' | 'supersedes' | 'source' | 'sessionId'>> & {
+      /** The lead's own session left it at its end, so it is never cut like those of others. */
+      byLead?: true;
+    })[];
   /** Present when some current directives did not fit this read: how many, and what lists them. */
-  omitted?: { holds: number; others: number; read: 'cleo session directive list' };
+  omitted?: {
+    holds: number;
+    others: number;
+    /** How many of `holds` other sessions left at their end. Absent when none. */
+    foreign?: number;
+    read: 'cleo session directive list';
+    /** With holds left out: how many, how many of them other sessions left, and the command. */
+    warning?: string;
+  };
   /** Directives another one replaced. */
   superseded: number;
   /** Directives withdrawn. */

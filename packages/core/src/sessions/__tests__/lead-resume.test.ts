@@ -832,7 +832,7 @@ describe('cleo resume leads with the typed handoff (T15646)', () => {
     expect(bytes(view)).toBeLessThanOrEqual(8192);
     expect(view).toMatchObject({ savedNextAction: ACTION, blockers: BLOCKERS });
     const texts = view?.holds.map((hold) => hold.text) ?? [];
-    expect(texts.slice(0, 41)).toEqual(stops.toReversed());
+    expect(texts.filter((line) => line.startsWith('STOP'))).toEqual(stops.toReversed());
     expect(texts.length).toBeLessThan(47);
     expect(view?.omitted).toContainEqual({
       section: 'directives',
@@ -914,6 +914,30 @@ describe('cleo resume leads with the typed handoff (T15646)', () => {
     expect(leadViewIncomplete(view!)).toEqual(expect.arrayContaining(['handoff', 'holds']));
   });
 
+  it('T16129 keeps the STOP and the rule of the lead whole behind fifteen long holds of other sessions', async () => {
+    const long = (start: string) =>
+      `${start} ${'ask the reviewer about the finding '.repeat(20)}`.slice(0, 480);
+    const lead = long('STOP: do not merge PR #9101 before the owner says so,');
+    const rule = long('Never merge with --admin,');
+    await addLeadDirective(root, { text: lead });
+    await addLeadDirective(root, { text: rule });
+    for (let i = 1; i <= 15; i++)
+      await captureSessionHolds(root, `ses_${i}`, {
+        note: long(`STOP: worker hold ${i}, leave the labels alone,`),
+      });
+    const view = (await read())!;
+    expect(bytes(view)).toBeLessThanOrEqual(8192);
+    expect(view.holds.slice(0, 2).map((hold) => hold.text)).toEqual([lead, rule]);
+    // Every other hold keeps at least a line (T15916), and the count says whose the cut ones are.
+    expect(view.holds).toHaveLength(17);
+    const left = view.holds.filter((hold) => hold.text.endsWith('…')).length;
+    expect(left).toBeGreaterThan(0);
+    expect(view.statusReason).toContain(
+      `${left} STOP or HOLD did not fit (${left} from other sessions). Run omitted[].read before acting.`,
+    );
+    expect(view).toMatchObject({ savedNextAction: ACTION, blockers: BLOCKERS, status: 'partial' });
+  });
+
   it('shows every standing directive whole until it is retired (T15642)', async () => {
     const rule = 'Ship stable releases, not only canaries.';
     const { directive } = await addLeadDirective(root, { text: rule });
@@ -922,12 +946,12 @@ describe('cleo resume leads with the typed handoff (T15646)', () => {
     await captureSessionHolds(root, 'ses_worker', { note: stop });
     append('T4010', '2026-12-24 08:00:00', 'HOLD the release.');
     const held = await read();
-    expect(held?.holds.map((hold) => hold.text)).toEqual([stop, 'HOLD the release.', rule]);
-    expect(held?.holds[2]).toMatchObject({ directiveId: directive.id, taskId: 'T4009' });
+    expect(held?.holds.map((hold) => hold.text)).toEqual(['HOLD the release.', rule, stop]);
+    expect(held?.holds[1]).toMatchObject({ directiveId: directive.id, taskId: 'T4009' });
     expect(held?.inFlight.map((row) => row.id)).toContain('T5002');
     expect((await readLeadStartup(root))?.resume?.holds).toEqual(held?.holds);
     await retireLeadDirective(root, { id: directive.id, reason: 'Done' });
-    expect((await read())?.holds.map((hold) => hold.text)).toEqual([stop, 'HOLD the release.']);
+    expect((await read())?.holds.map((hold) => hold.text)).toEqual(['HOLD the release.', stop]);
   });
 
   it('review 7: counts every root note it does not show and names the read that lists them', async () => {
@@ -1424,6 +1448,22 @@ describe('fitLeadView', () => {
     ).toEqual(Array(4).fill(stop));
     expect(view.status).toBe('partial');
     expect(bytes(view)).toBeLessThanOrEqual(8192);
+  });
+
+  it('T16129 cuts holds of other sessions to a line before it leaves out a rule or a blocker', () => {
+    const rule = { directiveId: 'D1', rule: true as const, text: `Rule. ${'r'.repeat(470)}` };
+    const foreign = Array.from({ length: 12 }, (_, i) => ({
+      directiveId: `S${i}`,
+      foreign: true as const,
+      text: `STOP lane ${i}. ${'x'.repeat(470)}`,
+    }));
+    for (const count of [10, 11, 12]) {
+      const view = fitLeadView(source({ holds: [...foreign.slice(0, count), rule] }));
+      expect(bytes(view)).toBeLessThanOrEqual(8192);
+      expect(view.holds[0]?.text).toBe(rule.text);
+      expect(view.holds).toHaveLength(count + 1);
+      expect(view.blockers).toEqual(BLOCKERS);
+    }
   });
 
   it.each([

@@ -401,6 +401,69 @@ it('keeps ranked memory and whole fetch commands through both startup paths (T15
   expect(input.lessons).toHaveLength(2);
 });
 
+it('shrinks resume to the holds of the lead, the count and the next action, never drops it (T16129)', () => {
+  const read = 'cleo session directive list';
+  const text = (who: string) => `STOP: ${who} ${'x'.repeat(460)}`;
+  const own = [
+    { id: 'a', text: text('lead') },
+    { id: 'b', text: 'Never merge with --admin' },
+  ];
+  const mine = { id: 'c', text: text('earlier lead'), source: 'session-end', byLead: true };
+  const other = (i: number) => ({ id: `o${i}`, text: text(`other ${i}`), source: 'session-end' });
+  const latestNote = { text: 'Held by T1: STOP', handoffState: 'held' };
+  const briefing = {
+    lastSession: {
+      endedAt: '2026-12-27',
+      handoff: { note: '確'.repeat(400), nextAction: '認'.repeat(400) },
+    },
+    knowledgeCoverage: { status: 'missing', detailsCommand: 'cleo doctor knowledge' },
+    resume: {
+      projectAnchors: {
+        status: 'valid',
+        projectRoot: `/${'p'.repeat(300)}`,
+        roots: Array.from({ length: 8 }, (_, i) => ({ reference: { kind: 'task', id: `T${i}` } })),
+        continuation: { reference: { kind: 'task', id: 'T1' }, status: 'resolved', latestNote },
+        directives: {
+          current: [...own, mine, other(8), other(9)],
+          omitted: { holds: 8, others: 1, foreign: 7, read },
+          cli: read,
+        },
+      },
+      totals: { all: 10 },
+      open: { ready: 8 },
+      next: 'cleo resume',
+    },
+    history: 'x'.repeat(30_000),
+  };
+  const kept = new Set<number>();
+  for (let capBytes = 8192; capBytes >= 2400; capBytes -= 50) {
+    const cut = capEnvelopeData(briefing, { fullView: 'cleo briefing --full', capBytes });
+    expect(cut.bytes).toBeLessThanOrEqual(capBytes);
+    const { resume } = cut.data as typeof briefing;
+    const { directives, continuation } = resume.projectAnchors;
+    const others = directives.current.length - 3;
+    kept.add(others);
+    // The oldest goes first, and every one that goes is counted.
+    expect(directives.current).toEqual(
+      [...own, mine, other(8), other(9)].filter((_, i) => i < 3 || i >= 5 - others),
+    );
+    const gone = 2 - others;
+    expect(directives.omitted).toMatchObject({
+      holds: 8 + gone,
+      others: 1,
+      foreign: 7 + gone,
+      read,
+    });
+    if (gone)
+      expect(directives.omitted).toMatchObject({
+        warning: `${8 + gone} STOP or HOLD did not fit (${7 + gone} from other sessions). Run ${read} before acting.`,
+      });
+    expect(continuation.latestNote).toMatchObject(latestNote);
+    expect(resume.next).toBe('cleo resume');
+  }
+  expect([...kept]).toEqual([2, 1, 0]);
+});
+
 it('keeps the lead handoff ahead of historical coverage in both cold starts (T15369, Axiom bed61a08)', () => {
   const continuation = { nextActions: ['Check queue'], blockers: ['Wait for independent review'] };
   const handoff = {

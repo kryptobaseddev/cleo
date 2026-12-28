@@ -972,6 +972,74 @@ function unmetCriteria(pr: Record<string, unknown>): unknown[] {
   return all.length > 8 ? [...all.slice(0, 8), `(+${all.length - 8} more)`] : all;
 }
 
+/**
+ * The one warning resume, briefing and board put beside a saved action (T15916).
+ *
+ * @param count - How many a read left out.
+ * @param read - The command, or the field that names it, which lists them.
+ * @param foreign - How many of them other sessions left at their end (T16129).
+ * @returns The warning.
+ */
+export function holdsWarning(count: number, read: string, foreign = 0): string {
+  const whose = foreign ? ` (${foreign} from other sessions)` : '';
+  return `${count} STOP or HOLD did not fit${whose}. Run ${read} before acting.`;
+}
+
+/**
+ * Shrink a briefing's resume section to the part that always fits (T16129): the holds and
+ * rules of the owner and the lead, how many others were left out with the command that lists
+ * them, and the next action. Holds other sessions left go first, oldest first, and are counted.
+ */
+function fitResumeCore(
+  data: Record<string, unknown>,
+  anchors: Record<string, unknown>,
+  read: string,
+  over: () => boolean,
+) {
+  const directives = anchors['directives'];
+  if (over() && isRecord(directives) && Array.isArray(directives['current'])) {
+    const rows = [...directives['current']];
+    const {
+      holds = 0,
+      others = 0,
+      foreign = 0,
+    } = isRecord(directives['omitted']) ? directives['omitted'] : {};
+    let dropped = 0;
+    while (over()) {
+      const oldest = rows.findIndex(
+        (d) => isRecord(d) && d['source'] === 'session-end' && !d['byLead'],
+      );
+      if (oldest < 0) break;
+      rows.splice(oldest, 1);
+      dropped++;
+      const left = Number(holds) + dropped;
+      const list = 'cleo session directive list';
+      anchors['directives'] = {
+        ...directives,
+        current: rows,
+        omitted: {
+          holds: left,
+          others,
+          foreign: Number(foreign) + dropped,
+          read: list,
+          warning: holdsWarning(left, list, Number(foreign) + dropped),
+        },
+      };
+    }
+  }
+  if (over() && Array.isArray(anchors['roots'])) {
+    anchors['rootsWithheld'] = { count: anchors['roots'].length, read };
+    for (const key of ['roots', 'index', 'source', 'projectRoot', 'file', 'sha256'])
+      Reflect.deleteProperty(anchors, key);
+  }
+  for (const key of ['knowledgeCoverage', 'worktreeRecovery', 'unownedClaims'])
+    if (over()) Reflect.deleteProperty(data, key);
+  // The lastSession section command in _withheldFetch reads the rest.
+  const last = data['lastSession'];
+  if (over() && isRecord(last))
+    data['lastSession'] = { endedAt: last['endedAt'], authority: last['authority'] };
+}
+
 /** A note preview in short. A hold is never cut, and any other cut is marked. */
 function shortNoteText(note: Record<string, unknown>): unknown {
   const { text, handoffState, lead } = note;
@@ -1435,6 +1503,8 @@ export function capEnvelopeData(data: unknown, options: EnvelopeCapOptions): Env
       const group = summary[key];
       if (isRecord(group) && jsonBytes(minimal) > capBytes) group[rows] = [];
     }
+    if ('lastSession' in essential && isRecord(anchors))
+      fitResumeCore(minimal, anchors, options.fullView, () => jsonBytes(minimal) > capBytes);
     result = jsonBytes(minimal) <= capBytes ? minimal : disclosure;
   }
   return { data: result, capped: true, originalBytes, bytes: jsonBytes(result) };
