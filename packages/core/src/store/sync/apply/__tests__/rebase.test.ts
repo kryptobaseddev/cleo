@@ -55,7 +55,12 @@ import {
   undoBudget,
   unsequencedLocalTxns,
 } from '../../sequencing.js';
-import { type ApplyReport, type ApplyStagedOptions, applyStagedTxns } from '../applier.js';
+import {
+  type ApplyReport,
+  type ApplyStagedOptions,
+  applyStagedTxns,
+  retryRefusedInserts,
+} from '../applier.js';
 
 const SYNC_SCHEMA = resolve(import.meta.dirname, '../../../../../migrations/sync-journal');
 const STREAM = 'project:t13193-rebase';
@@ -1920,5 +1925,40 @@ describe('an evidence binding names its criterion by uid (T15944)', () => {
     expect(
       n(b.db, "SELECT count(*) AS n FROM _sync_conflict WHERE tbl = 'tasks_evidence_ac_bindings'"),
     ).toBe(1);
+  });
+
+  it('a refused binding is restored by a retry once its criterion is here, and only then', async () => {
+    const [a, b] = await threeReplicas();
+    publish(a, write(a, bind('lost', 'late-local', 'crit')));
+    for (const r of [a, b]) sync(r);
+    const retry = (dryRun: boolean) =>
+      retryRefusedInserts(b.db, {
+        scope: 'project',
+        replica: b.id,
+        nowIso: new Date().toISOString(),
+        dryRun,
+      });
+    const openCount = () => listConflicts(b.db, { open: true }).length;
+    expect(retry(false).items, 'the criterion is not here yet').toMatchObject([
+      { uid: 'lost', outcome: 'refused' },
+    ]);
+    expect(openCount(), 'still one open conflict, none added').toBe(1);
+
+    publish(a, write(a, criterion('late-local')));
+    for (const r of [a, b]) sync(r);
+    const table = 'tasks_evidence_ac_bindings';
+    const planned = retry(true);
+    expect(planned.items).toMatchObject([{ uid: 'lost', outcome: 'restored' }]);
+    expect(planned.rows).toEqual({ [table]: { before: 0, after: 1 } });
+    expect(bindings(b), 'a dry run changes nothing').toEqual([]);
+    expect(openCount()).toBe(1);
+
+    expect(retry(false)).toEqual(planned);
+    expect(bindings(b)).toEqual(bindings(a));
+    expect(openCount()).toBe(0);
+    expect(retry(false).items, 'a second run finds nothing').toEqual([]);
+    sync(b); // seals: the restored row is not a new local write
+    expect(n(b.db, `SELECT count(*) AS n FROM _sync_op WHERE tbl = '${table}'`)).toBe(0);
+    converged([a, b]);
   });
 });

@@ -641,6 +641,32 @@ export interface CloudConflictsResult {
   warnings: CloudWarning[];
 }
 
+/** `cleo cloud conflicts retry [--apply]` (T15944). */
+export interface CloudConflictsRetryResult {
+  scope: CloudVaultScope;
+  /** True unless `--apply` was given: everything was rolled back. */
+  dryRun: boolean;
+  restored: number;
+  /** Rows that were already here; their conflicts close. */
+  present: number;
+  /** Still refused: their conflicts stay open. */
+  refused: number;
+  /** Open conflicts of any kind, before and after. */
+  open: { before: number; after: number };
+  /** Rows per table looked at, before and after. */
+  rows: Record<string, { before: number; after: number }>;
+  items: {
+    id: number;
+    table: string;
+    uid: string;
+    outcome: 'restored' | 'present' | 'refused';
+    reason: string | null;
+  }[];
+  /** Whether a store backup was written first (`cleo backup list`). */
+  backup: boolean;
+  warnings: CloudWarning[];
+}
+
 /** `cleo cloud conflicts resolve <id>`. */
 export interface CloudConflictResolveResult {
   scope: CloudVaultScope;
