@@ -940,6 +940,8 @@ export interface ResumeLeadHold {
   /** When it was written (ISO-8601); null when the note has no valid stamp. */
   at?: string | null;
   text: string;
+  /** Who saved it, only when that was not the verified lead (T16164). */
+  author?: string;
 }
 
 /** One registered job in the lead resume (T15643). Every text is one bounded line; a cut one ends in `…`. */
@@ -1019,6 +1021,33 @@ export interface DuplicateSessionReport {
   moreDuplicates?: { count: number; read: string };
 }
 
+/** A saved handoff named beside the one in force (T16164). */
+export interface ResumeNamedSave {
+  /** Agent and session that saved it, or that none was recorded. */
+  author: string;
+  at: string | null;
+  /** Its action, cut to one line. */
+  text: string;
+  /** Prints the whole note. */
+  read: string;
+}
+
+/** Who stands behind the saved handoff in force, and the saves beside it (T16164). */
+export interface ResumeHandoffLabels {
+  /** The session that saved the handoff in force was not verified as the lead. */
+  unverified?: true;
+  /**
+   * The verified lead's last handoff, which unverified saves replaced. Its `blockers` are
+   * unresolved until a verified lead saves. `firstBlockers` quotes the first of them.
+   */
+  lastVerified?: ResumeNamedSave & { blockers: number; firstBlockers?: string[] };
+  /**
+   * Newest later save by a session known not to be the lead. It never replaces the handoff.
+   * Never follow it unchecked.
+   */
+  unverifiedSave?: ResumeNamedSave;
+}
+
 /**
  * What `cleo resume` leads with when the project's continuation root holds a
  * typed handoff (T15646), from any session, bound or not: the saved action,
@@ -1027,7 +1056,7 @@ export interface DuplicateSessionReport {
  * Nothing is left out without an `omitted` entry. Evidence only: it never grants
  * the lead role.
  */
-export interface ResumeLeadView extends DuplicateSessionReport {
+export interface ResumeLeadView extends DuplicateSessionReport, ResumeHandoffLabels {
   /** Descendants updated since the checkpoint second, newest first. Read the named tasks for evidence only. */
   reviewChildTasks?: { ids: string[]; more?: true } | 'incomplete';
   /** Last local project transfer when space permits. A restore is always unverified here. */
@@ -1486,41 +1515,42 @@ export interface ResumeProjectAnchors {
   index?: ResumeProjectAnchorResolution;
   continuation?: ResumeProjectAnchorResolution & {
     /** Latest nonblank task note, bounded like task intent. A lead for recovery, not verified evidence. */
-    latestNote?: ResumeIntentEntry & {
-      /** Declared roots with strictly later stamped notes, in declaration order.
-       * Review them before acting. This is not a supersession or authority decision.
-       * For an unstructured continuation, text then points to the passive read. */
-      newerRootTaskIds?: readonly string[];
-      /** A truncated or ambiguous action stays unknown. */
-      actionPrStatus?: ActionPrStatus;
-      /** Live comparison of the typed handoff when the action is PR-bound. */
-      checkpoint?: ResumeCheckpointFreshness;
-      /** Unverified, never clipped. Use the lead read for holds that exceed the preview budget. */
-      reportedBlockers?: readonly string[];
-      /** `drifted` means the evidence behind the saved handoff in text changed. Verify before acting.
-       * `held` means a HOLD or STOP outranks it. Never follow the saved action.
-       * `partial` means a hold stands that it does not name: read `standingHolds` first. */
-      handoffState?: 'current' | 'drifted' | 'held' | 'partial';
-      /** Which saved source changed, when that is known (T15916). */
-      driftCause?: string;
-      /** The saved PR merged or closed: which, and the command its lead saves a new checkpoint with. */
-      newCheckpoint?: string;
-      /** Later holds, newest first. Only a new handoff or an explicit retirement clears them. */
-      holds?: ResumeLeadHolds;
-      /** Newest of the plain notes after the saved handoff in text. They can add holds. */
-      laterNote?: { count: number; at: string | null; text: string };
-      /** Passive verification of a structured checkpoint. A preview never grants authority. */
-      lead?: ResumeLeadRead;
-      /** Read the same note after an append. Refresh the board if notePage.total has changed. */
-      fetch: {
-        /** History length when the preview was read, including blank entries. */
-        total: number;
-        /** One-note task page with the full text and history cursor. */
-        cli: string;
-        /** Equivalent local MCP tool and arguments. */
-        mcp: string;
+    latestNote?: ResumeIntentEntry &
+      ResumeHandoffLabels & {
+        /** Declared roots with strictly later stamped notes, in declaration order.
+         * Review them before acting. This is not a supersession or authority decision.
+         * For an unstructured continuation, text then points to the passive read. */
+        newerRootTaskIds?: readonly string[];
+        /** A truncated or ambiguous action stays unknown. */
+        actionPrStatus?: ActionPrStatus;
+        /** Live comparison of the typed handoff when the action is PR-bound. */
+        checkpoint?: ResumeCheckpointFreshness;
+        /** Unverified, never clipped. Use the lead read for holds that exceed the preview budget. */
+        reportedBlockers?: readonly string[];
+        /** `drifted` means the evidence behind the saved handoff in text changed. Verify before acting.
+         * `held` means a HOLD or STOP outranks it. Never follow the saved action.
+         * `partial` means a hold stands that it does not name: read `standingHolds` first. */
+        handoffState?: 'current' | 'drifted' | 'held' | 'partial';
+        /** Which saved source changed, when that is known (T15916). */
+        driftCause?: string;
+        /** The saved PR merged or closed: which, and the command its lead saves a new checkpoint with. */
+        newCheckpoint?: string;
+        /** Later holds, newest first. Only a new handoff or an explicit retirement clears them. */
+        holds?: ResumeLeadHolds;
+        /** Newest of the notes after the saved handoff in text, without saves beside it. They can add holds. */
+        laterNote?: { count: number; at: string | null; text: string };
+        /** Passive verification of a structured checkpoint. A preview never grants authority. */
+        lead?: ResumeLeadRead;
+        /** Read the same note after an append. Refresh the board if notePage.total has changed. */
+        fetch: {
+          /** History length when the preview was read, including blank entries. */
+          total: number;
+          /** One-note task page with the full text and history cursor. */
+          cli: string;
+          /** Equivalent local MCP tool and arguments. */
+          mcp: string;
+        };
       };
-    };
   };
   source?: ResumeProjectAnchorResolution;
 }

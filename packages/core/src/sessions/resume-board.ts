@@ -59,6 +59,7 @@ import type {
   ActionPrStatus,
   ResumeCheckpointFreshness,
   ResumeDirectives,
+  ResumeHandoffLabels,
   ResumeLeadCheckpoint,
   ResumeLeadCheckpointAge,
   ResumeLeadChecks,
@@ -67,6 +68,7 @@ import type {
   ResumeLeadOmission,
   ResumeLeadQueueRead,
   ResumeLeadView,
+  ResumeNamedSave,
   ResumeProjectAnchorReference,
   ResumeProjectAnchorResolution,
   ResumeProjectAnchors,
@@ -104,6 +106,7 @@ import {
   selectHandoffWorkstreams,
   splitNote,
 } from './handoff.js';
+import type { NewestLeadHandoffMatch } from './handoff-note.js';
 import type { HeldWork, OrphanProbeOptions } from './orphan-recovery.js';
 import type { HeadCommit, MbxIntentReader } from './resume-intent.js';
 import type { WaitSeat } from './resume-lead.js';
@@ -391,6 +394,9 @@ interface AnchorEvidence {
   holds?: LeadTaskHolds;
   handoff?: ResumeLeadCheckpoint;
   savedAt?: string | null;
+  labels?: ResumeHandoffLabels;
+  /** No verified lead saved the handoff in force, though the project may have one (T16164). */
+  provisional?: boolean;
 }
 
 /** Resolve only the bounded references in the explicit project's portable declaration. */
@@ -458,6 +464,7 @@ async function readProjectAnchors(
     if (anchors.source.kind === 'task') linkIds.add(anchors.source.id);
     let links: Promise<LinkedPr[]> | undefined;
     let preview: ResumeIntentEntry | undefined;
+    const inForce: { handoff?: NewestLeadHandoffMatch } = {};
     const { latestTaskNote, isoOf, INTENT_TEXT_MAX } = await import('./resume-intent.js');
     const resolved = new Map<string, Promise<ResumeProjectAnchorResolution>>();
     const resolveReference = (
@@ -492,11 +499,12 @@ async function readProjectAnchors(
               return { reference, status: 'missing', reason: 'Task not found in this project.' };
             const history = textOrNull(row, 'anchor_notes');
             const saved = taskId === continuationId ? await savedHandoff(taskId, history) : null;
+            if (saved) inForce.handoff = saved;
             if (found && saved) {
               found.handoff = saved.saved;
               found.savedAt = splitNote(saved.note, isoOf).at;
             }
-            const note = latestTaskNote(history, saved?.noteNumber);
+            const note = latestTaskNote(history, saved?.noteNumber, saved?.besides);
             // Later notes never displace a saved handoff, even blank or oversized ones.
             const checkpoint = note?.checkpoint;
             // A root with no history is normal. A nonempty history that cannot
@@ -536,6 +544,7 @@ async function readProjectAnchors(
                       checkpoint,
                       checkpointBeforeNote: note.checkpointBeforeNote,
                       prior: note.prior,
+                      blankTail: note.blankTail,
                     },
               );
               reads.set(taskId, {
@@ -654,7 +663,13 @@ async function readProjectAnchors(
             anchors.source.kind === 'task' ? [anchors.source.id] : [],
           )
         : undefined;
-    if (found) found.holds = holds;
+    const { handoff } = inForce;
+    const provisional = handoff?.seat === 'provisional' || handoff?.seat === 'beside';
+    const labels =
+      handoff && continuationId
+        ? await handoffLabels(projectRoot, continuationId, handoff)
+        : undefined;
+    if (found) Object.assign(found, { holds, labels, provisional });
     const items = result.roots.flatMap(({ task }) => {
       const read = task && task.id !== continuationId && reads.get(task.id);
       return read ? [read] : [];
@@ -695,15 +710,20 @@ async function readProjectAnchors(
             // A withheld page can only produce the large-note warning.
             // Its opening brace provides no evidence of a typed checkpoint.
             structured = page != null;
+            const last = page?.beforeNote ?? 0;
             const later = page?.checkpointBeforeNote && {
               at: at ?? null,
               laterNote: {
-                count: page.beforeNote - page.checkpointBeforeNote,
+                // A save beside the handoff is named in its own field, never as a later note.
+                count:
+                  last -
+                  page.checkpointBeforeNote -
+                  (handoff?.besides?.filter((number) => number < last).length ?? 0),
                 at: preview.at,
                 text: preview.text,
               },
             };
-            preview = { ...preview, ...checkpoint, ...later };
+            preview = { ...preview, ...checkpoint, ...labels, ...later };
           }
         }
         let latestNote = {
@@ -744,7 +764,7 @@ async function readProjectAnchors(
     if (
       latest?.handoffState === 'current' &&
       result.continuation &&
-      (count || holds.unresolvedHolds || holds.unreadable)
+      (provisional || count || holds.unresolvedHolds || holds.unreadable)
     ) {
       const { handoffState: _, ...note } = latest;
       result.continuation = {
@@ -775,6 +795,8 @@ type LeadPage = {
   checkpoint?: string;
   checkpointBeforeNote?: number;
   prior?: unknown[];
+  /** The newest note is blank. A save kept beside the handoff is not. */
+  blankTail?: true;
 };
 
 /** Resolve only complete local sources from this read, including a separate continuation. */
@@ -796,7 +818,7 @@ function openLeadSources(a: ResumeProjectAnchors, pages: ReadonlyMap<string, Lea
     const task = root.task;
     if (root.status !== 'resolved' || !task) return;
     const page = pages.get(task.id);
-    if (page === null || page?.beforeNote !== page?.total) return;
+    if (page === null || page?.blankTail) return;
     if (!task.stateClass) continue;
     notes.set(task.id, page?.checkpoint ?? page?.note ?? '');
     if (task.id !== a.continuation.task.id) totals[task.id] = page?.total ?? 0;
@@ -1167,9 +1189,9 @@ export async function readResumeLead(
     });
     let fitted: ResumeLeadBoard = projected;
     for (const row of projected.roots) {
-      if (!row.withheld || !row.beforeNote || row.beforeNote !== row.total) continue;
+      if (!row.withheld || !row.beforeNote) continue;
       const source = pages.get(row.id);
-      if (!source || source.beforeNote !== row.beforeNote) continue;
+      if (!source || source.blankTail || source.beforeNote !== row.beforeNote) continue;
       const match = fitted.holds?.notes.find(
         (n) => n.taskId === row.id && n.beforeNote === row.beforeNote,
       );
@@ -1806,6 +1828,8 @@ async function readLeadBoard(
     pages: input.pages,
     taskHolds: input.taskHolds,
     seatBarred,
+    labels: input.labels,
+    provisional: input.provisional,
     unlessOpen: input.unlessOpen,
     live: input.live,
     age: input.age,
@@ -2024,7 +2048,7 @@ async function checkpointParts(note: string, data: ResumeLeadCheckpoint, compact
       (stamp && isoOf(stamp) === `${stamp.replace(' ', 'T')}.000Z`)) &&
     suffix &&
     ((compact && suffix === '}') ||
-      /^,"queueDigest":"[a-f0-9]{64}"(?:,"headsDigest":"[a-f0-9]{64}"|,"headsUnverified":true)?(?:,"rootNotes":\{[^{}]*\})?(?:,"unverified":true)?\}$/.test(
+      /^,"queueDigest":"[a-f0-9]{64}"(?:,"headsDigest":"[a-f0-9]{64}"|,"headsUnverified":true)?(?:,"rootNotes":\{[^{}]*\})?(?:(?:,"seat":"(?:beside|provisional|none)")?,"unverified":true)?\}$/.test(
         suffix,
       )) &&
     !more.length
@@ -2419,7 +2443,7 @@ function leadSourceGap(
     const page = pages.get(id);
     const read = `Run cleo show ${id} --recent-notes 1.`;
     if (page === null) return `the notes of ${id} are unreadable. ${read}`;
-    if (page && page.beforeNote !== page.total) return `the newest note of ${id} is blank. ${read}`;
+    if (page?.blankTail) return `the newest note of ${id} is blank. ${read}`;
     if (!page && id === a.continuation.reference.id)
       return `${id} has no saved handoff. Its lead saves one with cleo update ${id} --checkpoint-pr or --checkpoint-task.`;
   }
@@ -2523,6 +2547,8 @@ async function leadInputs(
         .all(),
     ),
     taskHolds: found.holds,
+    labels: found.labels,
+    provisional: found.provisional,
     ...(ambiguous &&
       saved && { ambiguousDirection: ambiguous, historicalBlockers: saved.blockers, handoffRead }),
   };
@@ -2663,6 +2689,7 @@ async function projectLeadSnapshot(
       historicalBlockers: input.historicalBlockers,
     }),
     ...input.copies,
+    ...input.labels,
     ...(input.newCheckpoint && { newCheckpoint: input.newCheckpoint }),
     // Put the authority boundary and checked handoff before historical
     // notes. The final mailbox observation describes a holder, not the reader.
@@ -2993,7 +3020,10 @@ async function projectLeadSnapshot(
     const partial = visibleRoots.some(
       (row) => row.withheld || (row.history && !row.history.interveningNotes),
     );
-    if ((warning || partial || unresolved) && projected.handoffState === 'current')
+    if (
+      (input.provisional || warning || partial || unresolved) &&
+      projected.handoffState === 'current'
+    )
       projected.handoffState = 'partial';
     projected.leadTransfer = {
       ...result.leadTransfer,
@@ -3098,7 +3128,8 @@ async function projectLeadSnapshot(
     );
     result.guidance = undefined;
     const board = await fitRootNotes(rows, pages, continuation, limit, reserve, (visible) => {
-      result.handoffState = visible.some((row) => row.withheld) ? 'partial' : 'current';
+      result.handoffState =
+        input.provisional || visible.some((row) => row.withheld) ? 'partial' : 'current';
       return fit(handoff, visible);
     });
     if (!board) result.handoffState = undefined;
@@ -3330,6 +3361,67 @@ function parseNotes(json: string | null | undefined): unknown[] | null {
   }
 }
 
+/** Bytes of the action of a save named beside the handoff in force. `read` prints the rest. */
+const NAMED_SAVE_BYTES = 160;
+/** Blockers of a replaced verified handoff quoted in the same read, and the bytes of each. */
+const FIRST_BLOCKERS = 3;
+const FIRST_BLOCKER_BYTES = 120;
+
+/** Say who stands behind the handoff in force, and name the saves beside it (T16164). */
+async function handoffLabels(
+  projectRoot: string,
+  taskId: string,
+  { unverified, newer, lastVerified }: NewestLeadHandoffMatch,
+): Promise<ResumeHandoffLabels> {
+  const { isoOf } = await import('./resume-intent.js');
+  const { firstLine } = await import('./resume-lead-view.js');
+  const { noteDigest, authorName } = await import('./task-holds.js');
+  const { readNoteAuthors } = await import('../store/lead-directives.js');
+  const digests = [newer, lastVerified].flatMap((save) =>
+    save ? [{ taskId, digest: noteDigest(taskId, save.note) }] : [],
+  );
+  const authors = await readNoteAuthors(projectRoot, digests);
+  const name = ({ note, noteNumber, saved }: NewestLeadHandoffMatch): ResumeNamedSave => ({
+    author: authorName(authors.get(noteDigest(taskId, note))),
+    at: splitNote(note, isoOf).at,
+    text: firstLine(saved.savedNextAction, NAMED_SAVE_BYTES),
+    read: readNote(taskId, noteNumber),
+  });
+  const blockers = lastVerified?.saved.blockers ?? [];
+  return {
+    ...(unverified && { unverified }),
+    ...(lastVerified && {
+      lastVerified: {
+        ...name(lastVerified),
+        blockers: blockers.length,
+        ...(blockers.length && {
+          firstBlockers: blockers
+            .slice(0, FIRST_BLOCKERS)
+            .map((text) => firstLine(text, FIRST_BLOCKER_BYTES)),
+        }),
+      },
+    }),
+    ...(newer && { unverifiedSave: name(newer) }),
+  };
+}
+
+/** The newest unverified save on the task of a stored crash checkpoint, which never holds one (T16164). */
+async function laterSave(
+  projectRoot: string,
+  { taskId }: { taskId: string | null },
+): Promise<ResumeHandoffLabels> {
+  if (!taskId) return {};
+  const { newestLeadHandoff } = await import('./handoff-note.js');
+  const found = newestLeadHandoff(
+    taskId,
+    storedNotes(nativeDb(projectRoot), [taskId]).get(taskId) ?? [],
+  );
+  const newer = found?.newer ?? (found?.unverified && found);
+  if (!newer) return {};
+  const { unverifiedSave } = await handoffLabels(projectRoot, taskId, { ...newer, newer });
+  return { unverifiedSave };
+}
+
 /** The typed handoff in force on a task. Loads the lead reader only when one may exist. */
 async function savedHandoff(taskId: string, history: string | null | undefined) {
   if (!history?.includes('leadHandoff')) return null;
@@ -3468,13 +3560,19 @@ async function leadTaskHolds(
   };
   const quote = (holds: readonly TaskHold[]): ResumeLeadHolds => ({
     total: holds.length,
-    notes: holds.slice(0, HOLDS_MAX).map(({ taskId, at, noteNumber, text: hold }) => ({
+    notes: holds.slice(0, HOLDS_MAX).map(({ taskId, at, noteNumber, text: hold, author }) => ({
       taskId,
       at,
       beforeNote: noteNumber,
       text: holdQuote(hold),
+      ...(author && { author }),
     })),
   });
+  const lent = [...rootHolds, ...targets.flatMap((row) => row.standing)].filter(
+    (hold) => hold.unverified,
+  );
+  const lenders = await readNoteAuthors(projectRoot, lent);
+  for (const hold of lent) hold.author = authorName(lenders.get(hold.digest));
   const standing: LeadTaskHold[] = [
     ...kept,
     ...own,
@@ -3632,7 +3730,8 @@ async function recordedWorkers(projectRoot: string): Promise<number | null> {
  * a hold or a blocker. Their count and the command that lists them always stay.
  * Holders of unknown liveness may still be working, so they go in only while the
  * action, holds, blockers, directives and status stay exactly as they are and the
- * owner wait, added later, keeps its room. {@link countUnknownHolders} covers the rest.
+ * owner wait, added later, keeps its room. {@link countUnknownHolders} covers the rest, unless
+ * `settleCount` puts their count into the fit, where optional text gives way to it.
  */
 async function fitHeldWork(
   projectRoot: string,
@@ -3640,6 +3739,7 @@ async function fitHeldWork(
   liveLead: string | undefined,
   ownerWait: ResumeLeadCheckpointAge['ownerWait'],
   fitLeadView: (source: LeadViewSource) => ResumeLeadView,
+  settleCount = !!uncut.brief,
 ) {
   const { readHeldWork, previewHeldWork, leadDecidesLine } = await import('./orphan-recovery.js');
   const all = await readHeldWork(projectRoot);
@@ -3695,10 +3795,15 @@ async function fitHeldWork(
   }
   // A brief view already gave up what the count takes. Settle it first, so that nothing added
   // later spends its bytes and the view stays under the ceiling.
-  if (uncut.brief) {
-    const { count } = unknownHolders;
+  if (settleCount) {
+    const { count, leadDecides } = unknownHolders;
     const counted = { count, holders: [], read: 'cleo briefing' };
-    return { ...fit({ ...best.source, unknownHolders: counted }), unknownHolders };
+    const short = fit({ ...best.source, unknownHolders: counted });
+    // Who decides stays too, while it costs no action, hold or blocker.
+    const named =
+      leadDecides && fit({ ...best.source, unknownHolders: { ...counted, leadDecides } });
+    const page = named && firm(named.floor) === firm(short.floor) ? named : short;
+    return { ...page, unknownHolders };
   }
   return { ...best, unknownHolders };
 }
@@ -3706,8 +3811,8 @@ async function fitHeldWork(
 /**
  * Add the holders of unknown liveness to a fitted view that had no place for them
  * (T15912): rows if they fit, else the count and the command that lists them. Nothing
- * already shown gives way except a worker count of zero. The count is never dropped,
- * so like the count of jobs it may pass the ceiling, by its own few bytes.
+ * already shown gives way except a worker count of zero. The count is never dropped:
+ * when it passes the ceiling, the view is fitted again with it (T16165).
  */
 async function countUnknownHolders(
   view: ResumeLeadView,
@@ -3796,7 +3901,7 @@ async function leadResumeView(
   const notes = storedNotes(db, sources);
   const found = newestLeadHandoff(continuation, notes.get(continuation) ?? []);
   if (!found) return null;
-  const { saved, note: handoffNote, noteNumber: savedAt } = found;
+  const { saved, note: handoffNote, noteNumber: savedAt, newer } = found;
   const newest = pages.get(continuation);
   const superseded = newest?.beforeNote !== savedAt;
   const { directivesByAuthor, listLeadDirectives, readLeadAgent } = await import(
@@ -3855,7 +3960,7 @@ async function leadResumeView(
     const shown = new Set([
       ...replaced,
       ...taskHolds.filter((hold) => hold.taskId === id).map((hold) => hold.noteNumber),
-      ...(id === continuation ? [savedAt] : []),
+      ...(id === continuation ? [savedAt, newer?.noteNumber] : []),
       ...(directives.some((d) => d.taskId === id) ? [pages.get(id)?.beforeNote] : []),
     ]);
     const others = all.flatMap((note, index) =>
@@ -3980,24 +4085,27 @@ async function leadResumeView(
               ? undefined
               : saved.savedNextAction,
         }),
+    ...read.labels,
     ...(board.newCheckpoint && { newCheckpoint: board.newCheckpoint }),
     ...(board.pendingQuestions && { pendingQuestions: board.pendingQuestions }),
     ...(read.changes && { changedSinceSave: read.changes.changed }),
     ...(context && !ambiguous?.read && { historicalContext: { text: context, read: handoffRead } }),
     ...('nextQueue' in saved && { nextQueue: saved.nextQueue }),
-    status: ambiguous
-      ? 'unconfirmed'
-      : handoff.success
-        ? missingSessions || unresolvedHolds || unreadable
-          ? 'partial'
-          : 'checked'
-        : superseded && handoff.error.details !== 'decision-replaced'
-          ? 'superseded'
-          : 'unconfirmed',
+    status:
+      ambiguous || read.provisional
+        ? 'unconfirmed'
+        : handoff.success
+          ? missingSessions || unresolvedHolds || unreadable
+            ? 'partial'
+            : 'checked'
+          : superseded && handoff.error.details !== 'decision-replaced'
+            ? 'superseded'
+            : 'unconfirmed',
     ...(reason && { statusReason: reason }),
     ...(handoff.success &&
-      (missingSessions || unreadable) && {
+      (missingSessions || unreadable || read.provisional) && {
         statusReason: [
+          read.provisional && 'No verified lead saved this handoff.',
           missingSessions && 'Session holds are incomplete. Run omitted[].read before acting.',
           unreadable?.text,
         ]
@@ -4023,11 +4131,12 @@ async function leadResumeView(
       ...standing.filter((hold) => !hold.rule && !hold.foreign),
       ...taskHolds
         .slice(0, taskHolds.length - unlisted)
-        .map(({ taskId, noteNumber, at, text, below }) => ({
+        .map(({ taskId, noteNumber, at, text, below, author }) => ({
           taskId,
           noteNumber,
           at,
           text,
+          ...(author && { author }),
           ...(below && { below }),
         })),
       ...standing.filter((hold) => hold.foreign),
@@ -4209,68 +4318,75 @@ async function leadResumeView(
     }
     return fallback ?? view;
   };
-  const { source, floor, unknownHolders } = await fitHeldWork(
-    projectRoot,
-    uncut,
-    liveLeadName(incumbent, !!notice),
-    read.wait,
-    fitLeadView,
-  );
-  // The no-wait view decides which holds, directives, and tasks are shown.
-  // Recount the exact UTF-8 bytes including any cursor change. Do not spend
-  // the job count exception (above 8 KiB) on optional metadata.
-  const { budget, ...view } = floor;
-  const plain = read.wait.state === 'unknown' && !('reason' in read.wait);
-  const fallback = plain ? view : { ...view, cursor: null };
-  const withWait = {
-    ...view,
-    checkpoint: {
-      ...view.checkpoint,
-      ownerWait: plain ? { state: 'unknown' as const } : read.wait,
-    },
+  const finish = async (settleCount?: true): Promise<ResumeLeadView> => {
+    const { source, floor, unknownHolders } = await fitHeldWork(
+      projectRoot,
+      uncut,
+      liveLeadName(incumbent, !!notice),
+      read.wait,
+      fitLeadView,
+      settleCount,
+    );
+    // The no-wait view decides which holds, directives, and tasks are shown.
+    // Recount the exact UTF-8 bytes including any cursor change. Do not spend
+    // the job count exception (above 8 KiB) on optional metadata.
+    const { budget, ...view } = floor;
+    const plain = read.wait.state === 'unknown' && !('reason' in read.wait);
+    const fallback = plain ? view : { ...view, cursor: null };
+    const withWait = {
+      ...view,
+      checkpoint: {
+        ...view.checkpoint,
+        ownerWait: plain ? { state: 'unknown' as const } : read.wait,
+      },
+    };
+    const lookup = plain
+      ? withWait
+      : {
+          ...fallback,
+          checkpoint: { ...view.checkpoint, ownerWait: unknownWait },
+        };
+    const fitted = fitLeadAddition(
+      fallback,
+      Math.max(Math.min(8192, budget.limitBytes) - 48, budget.bytes),
+      withWait,
+      { ...fallback, checkpoint: withWait.checkpoint },
+      lookup,
+      // Withhold the lookup hint before touching any source timestamp or note range.
+      { ...fallback, checkpoint: { ...view.checkpoint, ownerWait: { state: 'unknown' as const } } },
+    );
+    // A compact queue can already have spent the last few bytes on PR
+    // heads. Let the normal fitter page heads, with the exact count and
+    // lookup, only if the action and the original instructions stay intact.
+    if (plain && fitted === fallback) {
+      const alternate = fitLeadView({ ...source, checkpoint: withWait.checkpoint });
+      if (
+        alternate.budget.limitBytes <= budget.limitBytes &&
+        alternate.status === view.status &&
+        alternate.cursor === view.cursor &&
+        alternate.savedNextAction === view.savedNextAction &&
+        view.holds.every(
+          (row, i) => alternate.holds[i]?.text === row.text && alternate.holds[i]?.at === row.at,
+        ) &&
+        view.blockers.every((row, i) => alternate.blockers[i] === row) &&
+        view.directives.every((row, i) => alternate.directives[i]?.text === row.text)
+      )
+        return countUnknownHolders(explain(alternate), unknownHolders, !read.governed);
+    }
+    const bytes = Buffer.byteLength(JSON.stringify(fitted));
+    return countUnknownHolders(
+      explain({
+        ...fitted,
+        budget: { bytes, limitBytes: budget.limitBytes },
+      }),
+      unknownHolders,
+      !read.governed,
+    );
   };
-  const lookup = plain
-    ? withWait
-    : {
-        ...fallback,
-        checkpoint: { ...view.checkpoint, ownerWait: unknownWait },
-      };
-  const fitted = fitLeadAddition(
-    fallback,
-    Math.max(Math.min(8192, budget.limitBytes) - 48, budget.bytes),
-    withWait,
-    { ...fallback, checkpoint: withWait.checkpoint },
-    lookup,
-    // Withhold the lookup hint before touching any source timestamp or note range.
-    { ...fallback, checkpoint: { ...view.checkpoint, ownerWait: { state: 'unknown' as const } } },
-  );
-  // A compact queue can already have spent the last few bytes on PR
-  // heads. Let the normal fitter page heads, with the exact count and
-  // lookup, only if the action and the original instructions stay intact.
-  if (plain && fitted === fallback) {
-    const alternate = fitLeadView({ ...source, checkpoint: withWait.checkpoint });
-    if (
-      alternate.budget.limitBytes <= budget.limitBytes &&
-      alternate.status === view.status &&
-      alternate.cursor === view.cursor &&
-      alternate.savedNextAction === view.savedNextAction &&
-      view.holds.every(
-        (row, i) => alternate.holds[i]?.text === row.text && alternate.holds[i]?.at === row.at,
-      ) &&
-      view.blockers.every((row, i) => alternate.blockers[i] === row) &&
-      view.directives.every((row, i) => alternate.directives[i]?.text === row.text)
-    )
-      return countUnknownHolders(explain(alternate), unknownHolders, !read.governed);
-  }
-  const bytes = Buffer.byteLength(JSON.stringify(fitted));
-  return countUnknownHolders(
-    explain({
-      ...fitted,
-      budget: { bytes, limitBytes: budget.limitBytes },
-    }),
-    unknownHolders,
-    !read.governed,
-  );
+  // The count of unknown holders is never dropped. When it finds no room at the end, fit the
+  // view again with it, before the optional text spends those bytes (T16165).
+  const view = await finish();
+  return view.unknownHolders && view.budget.bytes + 48 > 8192 ? finish(true) : view;
 }
 
 /** Name what was retired in spare bytes: each hold, else its count. `omitted` counts them anyway. */
@@ -4302,7 +4418,7 @@ function finishLeadView(
   for (const item of body.omitted ?? []) {
     if (item.section !== 'holds' || item.count !== 1 || !item.warning?.endsWith('…')) continue;
     for (const [id, page] of pages) {
-      if (!page || page.beforeNote !== page.total) continue;
+      if (!page || page.blankTail) continue;
       const selector = readNote(id, page.beforeNote);
       if (
         item.read !== selector &&
@@ -4504,7 +4620,8 @@ export async function readLeadCheckpointRecovery(projectRoot: string, previous =
     };
   };
   // An automatic seed cannot displace a .19 continuation saved on the task.
-  if (snapshot?.intent) return current();
+  if (snapshot?.intent)
+    return { ...(await current()), ...(await laterSave(projectRoot, snapshot)) };
 
   // The accessor also returns null for malformed JSON. Distinguish it from a missing row.
   const key = previous ? checkpoints.LEAD_CHECKPOINT_PREVIOUS_KEY : checkpoints.LEAD_CHECKPOINT_KEY;
@@ -4582,9 +4699,7 @@ export async function readLeadCheckpointRecovery(projectRoot: string, previous =
     transferAuthorized: false as const,
     status: view.status,
     statusReason: view.statusReason,
-    ...(value && typeof value === 'object' && 'unverified' in value && value.unverified === true
-      ? { unverified: true as const }
-      : {}),
+    ...read.labels,
     intent: {
       ...(view.savedNextAction && { savedNextAction: view.savedNextAction }),
       blockers: view.blockers,

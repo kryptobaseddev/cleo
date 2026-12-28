@@ -2882,10 +2882,16 @@ describe('project anchors beyond recent sessions', () => {
         );
       const save = async (checkpointPr = 430, notes = saved.savedNextAction) => {
         const { updateTask } = await import('../../tasks/update.js');
-        return updateTask(
+        const result = await updateTask(
           { taskId: 'T9001', notes, checkpointPr, checkpointBlockers: saved.blockers },
           root,
         );
+        // These saves are the verified lead's: drop the mark of a save without AgentMBX (T16164).
+        result.task.notes = result.task.notes?.map((text) =>
+          text.replace(/,"seat":"[a-z]+","unverified":true(?=\}$)/, ''),
+        );
+        note('T9001', ...(result.task.notes ?? []));
+        return result;
       };
       const openHead = async (number: number) => {
         const train = await import('../../tasks/merge-train.js');
