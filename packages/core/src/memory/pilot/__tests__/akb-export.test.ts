@@ -25,7 +25,12 @@ import { basename, dirname, join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import type { TableScope } from '@cleocode/contracts';
-import type { AkbReader, AkbSearchIndex } from '@cleocode/contracts/memory/akb-engine.js';
+import type {
+  AkbImportRecord,
+  AkbPilotEngine,
+  AkbReader,
+  AkbSearchIndex,
+} from '@cleocode/contracts/memory/akb-engine.js';
 import type {
   MemoryAkbEntry,
   MemoryAkbPlan,
@@ -47,8 +52,33 @@ import { exportMemoryTables } from '../export.js';
 import { memoryTablePlan } from '../table-plan.js';
 import { buildSyntheticStores, type SyntheticStores } from './synthetic-store.js';
 
-/** Runs when the new file is written and read back, just before it is put in place. */
-const during = vi.hoisted(() => ({ proof: (): void => {} }));
+/** What a test does while a file is written, and when it is read back, just before it is put in place. */
+const during = vi.hoisted(() => ({
+  proof: (): void => {},
+  /** The records that the engine really writes for one that it is given. */
+  write: (record: AkbImportRecord): AkbImportRecord[] => [record],
+}));
+
+/** An engine that may lose or change a record, and says that it wrote them all. */
+vi.mock('../akb-engine.js', async (importOriginal) => {
+  const original = await importOriginal<typeof import('../akb-engine.js')>();
+  return {
+    ...original,
+    loadAkbEngine: (backend: string | undefined): AkbPilotEngine => {
+      const engine = original.loadAkbEngine(backend);
+      return {
+        ...engine,
+        importRecords: async (store, actor, batch, records, opts) => {
+          const written = records.flatMap((record) => during.write(record));
+          const done = await engine.importRecords(store, actor, batch, written, opts);
+          const { results } = done;
+          const lost = records.slice(written.length).flatMap(() => results?.slice(0, 1) ?? []);
+          return { ...done, results: results && [...results, ...lost] };
+        },
+      };
+    },
+  };
+});
 
 vi.mock('../akb-proof.js', async (importOriginal) => {
   const original = await importOriginal<typeof import('../akb-proof.js')>();
@@ -134,6 +164,7 @@ beforeEach(() => {
 
 afterEach(() => {
   during.proof = () => {};
+  during.write = (record) => [record];
   vi.unstubAllEnvs();
 });
 
@@ -457,6 +488,49 @@ describe('the earlier file', () => {
     expect(readFileSync(file).equals(before)).toBe(false);
     expect(readdirSync(pilot).sort()).toEqual(DONE);
   }, 120_000);
+
+  it.each([
+    ['stays', 'loses a row'],
+    ['stays', 'changes a row'],
+    ['was never there', 'loses a row'],
+    ['was never there', 'changes a row'],
+  ] as const)(
+    '%s when the engine %s and the proof fails',
+    async (earlier, fault) => {
+      const file = join(pilot, 'project.akb');
+      const store = copyOf('project');
+      if (earlier === 'stays') await exportTo(file, 'project', store);
+      const state = () => {
+        const names = existsSync(pilot) ? readdirSync(pilot).sort() : [];
+        return names.map((name) => ({ name, bytes: readFileSync(join(pilot, name)) }));
+      };
+      const before = state();
+      expect(before.map(({ name }) => name)).toEqual(earlier === 'stays' ? DONE : []);
+
+      const table = 'brain_patterns';
+      const id = idOf('project', `${table}:crlf`);
+      const entry = sourceOf(store).plan.entries.find(({ row, id: key, kind }) => {
+        return row.table === table && key.join() === id && kind !== 'memory_tie';
+      });
+      let met = 0;
+      during.write = (record) => {
+        if (record.id !== entry?.key) return [record];
+        met++;
+        if (fault === 'loses a row') return [];
+        const data = { ...record.entry.data, text: 'another text' };
+        return [{ ...record, entry: { ...record.entry, data } }];
+      };
+      const reason =
+        fault === 'loses a row' ? 'is not in the file' : "the entry's text was changed";
+      await expect(exportTo(file, 'project', store)).rejects.toThrow(
+        `The new AKB file does not match its source: ${table} ${id} ${reason}`,
+      );
+      // Once for the preview of its batch and once for the batch.
+      expect(met).toBe(2);
+      expect(state()).toEqual(before);
+    },
+    120_000,
+  );
 
   it('is replaced by the last of two exports at once', async () => {
     const file = join(pilot, 'project.akb');
