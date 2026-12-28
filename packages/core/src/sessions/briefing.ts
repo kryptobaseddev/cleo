@@ -967,11 +967,9 @@ async function composeBriefing(
   }
   // T14275: one line when the machine's last worktree census kept worktrees.
   try {
-    const { announcedRemovalsLine, censusBriefingLine } = await import('../hygiene/census.js');
+    const { censusBriefingLine } = await import('../hygiene/census.js');
     const census = censusBriefingLine();
     if (census !== null) warnings.push(census);
-    const removals = announcedRemovalsLine(projectRoot);
-    if (removals !== null) warnings.push(removals);
   } catch {
     // Advisory only; the census record may not exist yet.
   }

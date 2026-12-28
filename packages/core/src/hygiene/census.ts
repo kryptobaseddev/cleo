@@ -1300,9 +1300,9 @@ function announcedFile(dir: string, projectRoot: string): string {
 }
 
 /** The removals the last daily census announced; none when it never ran or cannot be read. */
-function readAnnounced(dir: string, projectRoot: string): AnnouncedRemoval[] {
+function readAnnounced(file: string): AnnouncedRemoval[] {
   try {
-    const list = JSON.parse(readFileSync(announcedFile(dir, projectRoot), 'utf-8'));
+    const list = JSON.parse(readFileSync(file, 'utf-8'));
     return Array.isArray(list) ? list : [];
   } catch {
     return [];
@@ -1326,7 +1326,7 @@ export async function runDailyCensus(
   deadline: number,
   overrides: Pick<WorktreeCensusOptions, 'projects' | 'pnpmStore'> = {},
 ): ReturnType<typeof runWorktreeCensus> {
-  const before = projectRoot === undefined ? [] : readAnnounced(dir, projectRoot);
+  const before = projectRoot === undefined ? [] : readAnnounced(announcedFile(dir, projectRoot));
   const result = await runWorktreeCensus({
     apply: projectRoot !== undefined,
     applyProjects: projectRoot !== undefined ? [projectRoot] : [],
@@ -1356,21 +1356,22 @@ export async function runDailyCensus(
   return result;
 }
 
-/**
- * The briefing's line about worktrees the next daily census will remove.
- *
- * @param projectRoot - The project.
- * @param dir - The census directory (tests).
- * @returns The line, or `null` when none are announced.
- * @task T16236
- */
-export function announcedRemovalsLine(projectRoot: string, dir = censusDir()): string | null {
-  const list = readAnnounced(dir, projectRoot).filter((w) => existsSync(w.path));
+/** What the next daily censuses on this machine will remove, for the briefing; `null` when nothing. */
+function announcedRemovalsLine(dir: string): string | null {
+  let list: AnnouncedRemoval[] = [];
+  try {
+    list = readdirSync(dir)
+      .filter((name) => /^announced-.*\.json$/.test(name))
+      .flatMap((name) => readAnnounced(join(dir, name)))
+      .filter((w) => existsSync(w.path));
+  } catch {
+    return null;
+  }
   if (list.length === 0) return null;
   const gb = (list.reduce((n, w) => n + w.apparentBytes, 0) / 1024 ** 3).toFixed(1);
   const tasks = list.slice(0, 5).map((w) => w.taskId);
-  const more = list.length > tasks.length ? ', ...' : '';
-  return `the next daily census removes ${list.length} finished worktree(s) (${gb} GB; ${tasks.join(', ')}${more}); branches stay. List them with reasons: ${announcedFile(dir, projectRoot)}`;
+  const names = `${tasks.join(', ')}${list.length > tasks.length ? ', ...' : ''}`;
+  return `the next daily census removes ${list.length} finished worktrees (${gb} GB; ${names}), branches stay; reasons in ${join(dir, 'announced-*.json')}`;
 }
 
 /**
@@ -1472,19 +1473,22 @@ export function readLatestCensus(dir = censusDir()): CensusRecord | null {
 
 /**
  * The briefing's one census line (T14275): how many worktrees the last complete census
- * kept and their apparent size, or `null` when it kept none (or never ran).
+ * kept and their apparent size, and which ones the next daily census removes
+ * (T16236), or `null` when there is neither.
  *
  * @param dir - The census directory (tests).
  * @returns e.g. "12 worktrees (3.4 GB) kept: run `cleo hygiene census --report`".
  * @task T14275
  */
 export function censusBriefingLine(dir = censusDir()): string | null {
+  const removals = announcedRemovalsLine(dir);
   const record = readLatestCensus(dir);
-  if (record === null || record.kept.length === 0) return null;
+  if (record === null || record.kept.length === 0) return removals;
   const keptPaths = new Set(record.kept.map((k) => k.path));
   const bytes = record.rows
     .filter((r) => keptPaths.has(r.path))
     .reduce((n, r) => n + r.apparentBytes, 0);
   const gb = (bytes / 1024 ** 3).toFixed(1);
-  return `${record.kept.length} worktrees (${gb} GB) kept: run \`cleo hygiene census --report\``;
+  const kept = `${record.kept.length} worktrees (${gb} GB) kept: run \`cleo hygiene census --report\``;
+  return removals === null ? kept : `${kept}; ${removals}`;
 }

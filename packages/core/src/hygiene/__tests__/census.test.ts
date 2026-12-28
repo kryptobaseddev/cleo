@@ -62,7 +62,6 @@ import { listWorktrees } from '../../worktree/list.js';
 import { isOwnProjectStore } from '../../worktree/own-project.js';
 import { pruneOrphanedWorktreesByStatus } from '../../worktree/prune.js';
 import {
-  announcedRemovalsLine,
   apparentBytes,
   CENSUS_INTERVAL_MS,
   censusBriefingLine,
@@ -485,13 +484,13 @@ describe('worktree census (T14275)', () => {
       if ('skipped' in out) throw new Error(out.skipped);
       return out.record;
     };
-    expect(announcedRemovalsLine(a, recordDir)).toBeNull();
+    expect(censusBriefingLine(recordDir)).toBeNull();
     const first = await daily();
     expect(first.rows.filter((r) => r.removed)).toEqual([]);
     expect(existsSync(paths.T1!)).toBe(true);
-    const line = announcedRemovalsLine(a, recordDir);
-    expect(line).toContain('removes 1 finished worktree(s)');
-    expect(line).toContain('T1');
+    const line = censusBriefingLine(recordDir);
+    expect(line).toContain('removes 1 finished worktrees');
+    expect(line).toContain('; T1)');
     const listed = join(recordDir, `announced-${computeProjectHash(a)}.json`);
     expect(JSON.parse(readFileSync(listed, 'utf-8'))).toEqual([
       {
@@ -507,14 +506,14 @@ describe('worktree census (T14275)', () => {
     const second = await daily();
     expect(second.rows.filter((r) => r.removed).map((r) => r.path)).toEqual([paths.T1]);
     expect(existsSync(paths.T3!)).toBe(true);
-    expect(announcedRemovalsLine(a, recordDir)).toContain('T3');
+    expect(censusBriefingLine(recordDir)).toContain('; T3)');
 
     // Announced, then used again: the fresh proof keeps it and the line goes away.
     writeFileSync(join(paths.T3!, 'wip.txt'), 'wip\n');
     const third = await daily();
     expect(third.rows.filter((r) => r.removed)).toEqual([]);
     expect(existsSync(paths.T3!)).toBe(true);
-    expect(announcedRemovalsLine(a, recordDir)).toBeNull();
+    expect(censusBriefingLine(recordDir)).not.toContain('next daily census');
   });
 
   it('cleans the current project before other projects can spend the budget (T16236)', async () => {
