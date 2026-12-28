@@ -8,7 +8,7 @@
  * @task T067
  */
 
-import { existsSync } from 'node:fs';
+import { existsSync, lstatSync } from 'node:fs';
 import type { CleoConfig, ConfigSource, ResolvedValue } from '@cleocode/contracts';
 import { ExitCode } from '@cleocode/contracts/exit-codes.js';
 import type { MemoryBackendSetting } from '@cleocode/contracts/memory/backend.js';
@@ -23,6 +23,7 @@ import { IMPLICIT_FALLBACK_MODEL } from './llm/fallback-model.js';
 import {
   ensureGlobalConfigMigrated,
   GLOBAL_CONFIG_FILE_MODE,
+  legacyGlobalConfigPaths,
   readGlobalConfigSync,
 } from './llm/global-config-migration.js';
 import { getConfigPath, getGlobalConfigPath } from './paths.js';
@@ -413,14 +414,20 @@ export async function getRawConfig(cwd?: string): Promise<Record<string, unknown
   return readJson<Record<string, unknown>>(getConfigPath(cwd));
 }
 
+/** Whether a path names anything at all, a link to nowhere included. */
+function isPathTaken(path: string): boolean {
+  return lstatSync(path, { throwIfNoEntry: false }) !== undefined;
+}
+
 /**
  * Read `brain.backend`, the switch for the AKB memory pilot (T16115): the
  * project config first, then the global one, else `sqlite`.
  *
  * Unlike {@link loadConfig}, which skips an unreadable global config without a
  * word, any file that cannot be read and any other value count as `sqlite` and
- * come back with a `problem`. The problem names no file content, since the
- * global config can hold provider keys.
+ * come back with a `problem`. A link to nowhere and a project file that holds
+ * only `null` are unreadable; only a missing file is silently skipped. The
+ * problem names no file content, since the global config can hold provider keys.
  *
  * It is not in {@link DEFAULTS}, so no config output changes while it is unset.
  *
@@ -429,17 +436,25 @@ export async function getRawConfig(cwd?: string): Promise<Record<string, unknown
  * @task T16115
  */
 export async function readMemoryBackendSetting(projectRoot: string): Promise<MemoryBackendSetting> {
+  const unreadable: MemoryBackendSetting = {
+    backend: 'sqlite',
+    problem: 'A CLEO config file cannot be read, so brain.backend counts as "sqlite".',
+  };
   let layers: [scope: string, config: unknown][];
   try {
+    const projectPath = getConfigPath(projectRoot);
+    const project = await readJson(projectPath);
+    // Both readers treat a link to nowhere as a missing file, and readJson
+    // returns null for a file that holds null.
+    if (project === null && isPathTaken(projectPath)) return unreadable;
+    const globalPaths = [getGlobalConfigPath(), ...legacyGlobalConfigPaths()];
+    if (globalPaths.some((path) => !existsSync(path) && isPathTaken(path))) return unreadable;
     layers = [
-      ['project', await readJson(getConfigPath(projectRoot))],
+      ['project', project],
       ['global', readGlobalConfigSync({ throwOnMalformed: true })],
     ];
   } catch {
-    return {
-      backend: 'sqlite',
-      problem: 'A CLEO config file cannot be read, so brain.backend counts as "sqlite".',
-    };
+    return unreadable;
   }
   for (const [scope, config] of layers) {
     if (config === null) continue;

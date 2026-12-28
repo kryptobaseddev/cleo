@@ -6,7 +6,7 @@
 
 import { createHash } from 'node:crypto';
 import * as fs from 'node:fs';
-import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, rm, symlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import type { ProjectResumeAnchors } from '@cleocode/paths';
@@ -255,7 +255,7 @@ describe('readMemoryBackendSetting (T16115)', () => {
   const writeProject = (text: string) => writeFile(join(projectDir, '.cleo', 'config.json'), text);
   const writeGlobal = (text: string) => writeFile(join(tempDir, 'global', 'config.json'), text);
 
-  it('is sqlite without a problem when nothing is set', async () => {
+  it('is sqlite without a problem when no file or no value is there', async () => {
     expect(await readMemoryBackendSetting(projectDir)).toEqual({ backend: 'sqlite' });
     await writeProject('{"brain":{"autoCapture":true}}');
     expect(await readMemoryBackendSetting(projectDir)).toEqual({ backend: 'sqlite' });
@@ -286,6 +286,35 @@ describe('readMemoryBackendSetting (T16115)', () => {
   it('counts an unreadable project config as sqlite and reports it', async () => {
     await writeGlobal('{"brain":{"backend":"akb"}}');
     await writeProject('{"brain":{"backend":"akb"');
+    const setting = await readMemoryBackendSetting(projectDir);
+    expect(setting.backend).toBe('sqlite');
+    expect(setting.problem).toContain('cannot be read');
+  });
+
+  it('skips a missing project config without a problem', async () => {
+    await writeGlobal('{"brain":{"backend":"akb"}}');
+    expect(await readMemoryBackendSetting(projectDir)).toEqual({ backend: 'akb' });
+  });
+
+  it.each(['project', 'global'])('reports a %s config that holds only null', async (scope) => {
+    const akb = '{"brain":{"backend":"akb"}}';
+    await writeProject(scope === 'project' ? 'null' : akb);
+    await writeGlobal(scope === 'global' ? 'null' : akb);
+    const setting = await readMemoryBackendSetting(projectDir);
+    expect(setting.backend).toBe('sqlite');
+    expect(setting.problem).toContain('cannot be read');
+  });
+
+  it.each([
+    ['project', 'project/.cleo'],
+    ['global', 'global'],
+    ['legacy global', 'data'],
+  ])('reports a %s config that is a link to nowhere', async (_scope, dir) => {
+    const akb = '{"brain":{"backend":"akb"}}';
+    if (dir !== 'project/.cleo') await writeProject(akb);
+    if (dir !== 'global') await writeGlobal(akb);
+    await mkdir(join(tempDir, dir), { recursive: true });
+    await symlink(join(tempDir, 'nowhere.json'), join(tempDir, dir, 'config.json'));
     const setting = await readMemoryBackendSetting(projectDir);
     expect(setting.backend).toBe('sqlite');
     expect(setting.problem).toContain('cannot be read');

@@ -58,15 +58,19 @@ export interface MemoryCaller {
   readonly agentId: string | null;
 }
 
+/** The search parameters a second backend understands. */
+type MemoryQueryField = 'query' | 'limit' | 'tables' | 'includeHistory';
+
 /**
- * What to search for. It has no peer filter: peer queries stay with SQLite, so
- * the host must not pass one on without its filter.
+ * What to search for. Every other search parameter, such as the peer filter, is
+ * forbidden rather than left out, so none can be dropped unnoticed, and neither
+ * can one that is added later. A search that needs one stays with SQLite.
  *
  * @task T16115
  */
-export type MemoryQuery = Readonly<
-  Pick<SearchBrainCompactParams, 'query' | 'limit' | 'tables' | 'includeHistory'>
->;
+export type MemoryQuery = Readonly<Pick<SearchBrainCompactParams, MemoryQueryField>> & {
+  readonly [Field in Exclude<keyof SearchBrainCompactParams, MemoryQueryField>]?: never;
+};
 
 /**
  * The state of both stores that an answer was read from.
@@ -81,14 +85,18 @@ export interface MemorySnapshot {
 }
 
 /**
- * Why a backend did not answer.
+ * Why a backend did not answer. The host records it and does not show it to the
+ * caller. It is never about one row the caller may not read: that row counts as
+ * missing.
  *
  * - `no-snapshot` — nothing complete has been carried for this scope yet.
  * - `stale` — SQLite has changed since the carry, or that cannot be ruled out.
  * - `not-carried` — the answer could depend on rows that stay in SQLite, such
  *   as held rows or learned edges.
- * - `caller` — what this caller may read cannot be established.
- * - `truncated` — the backend cut the result short of what was asked for.
+ * - `caller` — what this caller may read at all cannot be established.
+ * - `truncated` — the backend itself could not see every match, so neither the
+ *   order nor the total is certain. Reaching the caller's own `limit` is not
+ *   this: it is a full answer, whose `total` says how many matched.
  * - `failed` — the backend could not be opened or read.
  *
  * @task T16115
@@ -103,13 +111,40 @@ export type MemoryRefusalReason =
 
 /**
  * A full answer with the snapshot it came from, or a refusal with its reason.
- * An empty `rows` says that nothing matches, not that something is uncertain.
+ * An empty result says that nothing matches, not that something is uncertain.
  *
  * @task T16115
  */
-export type MemoryAnswer<Row> =
-  | { readonly answered: true; readonly snapshot: MemorySnapshot; readonly rows: readonly Row[] }
+export type MemoryAnswer<Result> =
+  | { readonly answered: true; readonly snapshot: MemorySnapshot; readonly result: Result }
   | { readonly answered: false; readonly reason: MemoryRefusalReason };
+
+/**
+ * The result of a fetch. Every id asked for has a row or is in `notFound`.
+ *
+ * @task T16115
+ */
+export interface MemoryFetched {
+  /** The entries found. Two tables may each hold an entry with the same id. */
+  readonly rows: readonly FetchedBrainEntry[];
+  /**
+   * Ids without a row for this caller. An id that does not exist and one the
+   * caller may not read are both listed here, with nothing to tell them apart.
+   */
+  readonly notFound: readonly string[];
+}
+
+/**
+ * The result of a search.
+ *
+ * @task T16115
+ */
+export interface MemoryFound {
+  /** The best matches first, at most the query's `limit`. */
+  readonly hits: readonly BrainCompactHit[];
+  /** All matches this caller may read, before `limit` was applied. */
+  readonly total: number;
+}
 
 /**
  * One source row and what is to be said about it.
@@ -196,32 +231,32 @@ export interface MemoryRestoreReport {
  * @task T16115
  */
 export interface MemoryBackend {
-  /** Entries by id. An id without a row is not there for this caller. */
+  /** Entries by id, and the ids that have none. */
   fetch(
     scope: MemoryStoreScope,
     ids: readonly string[],
     caller: MemoryCaller,
-  ): Promise<MemoryAnswer<FetchedBrainEntry>>;
-  /** Entries that match a query, best first. */
+  ): Promise<MemoryAnswer<MemoryFetched>>;
+  /** Entries that match a query, and how many there are. */
   find(
     scope: MemoryStoreScope,
     query: MemoryQuery,
     caller: MemoryCaller,
-  ): Promise<MemoryAnswer<BrainCompactHit>>;
+  ): Promise<MemoryAnswer<MemoryFound>>;
   /** Nodes that a node points to, over one edge type or, with `null`, over all. */
   neighbors(
     scope: MemoryStoreScope,
     nodeId: string,
     edgeType: string | null,
     caller: MemoryCaller,
-  ): Promise<MemoryAnswer<MemoryGraphNode>>;
+  ): Promise<MemoryAnswer<readonly MemoryGraphNode[]>>;
   /** Nodes reachable from a node, itself included, up to a depth. */
   trace(
     scope: MemoryStoreScope,
     nodeId: string,
     maxDepth: number,
     caller: MemoryCaller,
-  ): Promise<MemoryAnswer<MemoryGraphTraceNode>>;
+  ): Promise<MemoryAnswer<readonly MemoryGraphTraceNode[]>>;
   /** Copy what changed in SQLite since the last carry. */
   carry(scope: MemoryStoreScope): Promise<MemoryCarryReport>;
   /** Compare every carried row with SQLite. */
