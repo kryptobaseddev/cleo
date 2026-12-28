@@ -95,6 +95,7 @@ export async function activeCallerSession(projectRoot: string): Promise<Session 
 }
 
 function unknownOrigin(kind: 'task' | 'document', id: string): CleoError {
+  // @sync-invariant none:input-shape an unknown named origin is refused before any write
   return new CleoError(ExitCode.NOT_FOUND, `Unknown ${kind} ${id}. Nothing was stored.`, {
     codeName: 'E_NOT_FOUND',
     fix: `Check it with ${kind === 'task' ? `cleo show ${id}` : `cleo docs fetch ${id}`}, or store the entry without it.`,
