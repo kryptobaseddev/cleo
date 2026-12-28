@@ -62,7 +62,10 @@ import {
 } from './migration-manager.js';
 import { schemaObjectExists, tableColumns } from './sqlite-native.js';
 import { isSqliteBusy } from './with-retry.js';
-import { assertNoPendingMigrationsForWorktreeBuild } from './worktree-build-guard.js';
+import {
+  assertNoPendingMigrationsForWorktreeBuild,
+  recordMigrationRun,
+} from './worktree-build-guard.js';
 
 /** The drizzle-orm version the runner's journal parity was proven against. */
 export const PINNED_DRIZZLE_VERSION = '1.0.0-rc.4';
@@ -801,10 +804,12 @@ export function runBracketedMigrations(
           leadingBracket(nativeDb, db, lineage, migrations);
           continue;
         }
+        recordMigrationRun(nativeDb, applied); // the ones before this failure are committed
         throw err;
       }
     }
   }
+  recordMigrationRun(nativeDb, applied);
   return { applied, rebuilds };
 }
 

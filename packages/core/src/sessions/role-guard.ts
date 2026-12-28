@@ -68,6 +68,18 @@ export async function leadSeatSession(root: string): Promise<string | undefined>
 }
 
 /**
+ * The agent name in the active lead checkpoint of a session.
+ * @param root - Project directory.
+ * @param sessionId - The session that must hold the seat.
+ * @returns The name, or null when the checkpoint is another session's or has none.
+ * @task T16259
+ */
+export async function leadSeatAgent(root: string, sessionId: string): Promise<string | null> {
+  const seat = await leadSeat(root);
+  return seat?.sessionId === sessionId ? seat.agent : null;
+}
+
+/**
  * Inspect narrow identity columns only. An inactive target (explicit resume or a
  * stale env id) always comes after incumbents. Heartbeats affect eligibility,
  * never the order of eligible holders.
@@ -249,6 +261,11 @@ async function conflicts(root: string, target?: string, quiet = false) {
       harnessAbove() === 'unread';
     let holderBinding: string | undefined;
     const recorded = copies.some((row) => row.key !== caller?.key && bindingProcess(row.key));
+    const crashed =
+      recorded &&
+      !copies.some(
+        ({ key }) => key !== caller?.key && bindingProcess(key) && isBindingProcessLive(key),
+      );
     // Only the process recorded first, or the caller, holds: once it is dead, a copy that an older
     // release refused but still recorded gives no right to the session (T15997).
     for (const { key, kind } of copies) {
@@ -259,13 +276,18 @@ async function conflicts(root: string, target?: string, quiet = false) {
       )
         continue;
       const pid = bindingProcess(key)?.pid;
-      // A conversation without a process holds nothing against a caller that names the session, and
-      // a caller's own key nothing against its process: a plain shell has one beside the other.
+      // A conversation without a process holds nothing against a caller that names the session or
+      // whose process holds it, nor once every process on record is dead (T16259), and a caller's own key nothing against its process: a plain
+      // shell has one beside the other.
       if (
         target &&
         !pid &&
         key !== caller?.key &&
-        (quiet || mine.has(key) || (!recorded && resolveSessionIdFromEnv() === id))
+        (quiet ||
+          crashed ||
+          mine.has(key) ||
+          (holding && processOf(caller?.key) === holding) ||
+          (!recorded && resolveSessionIdFromEnv() === id))
       )
         continue;
       if (target && pid && key !== caller?.key && processOf(key) !== holding) continue;

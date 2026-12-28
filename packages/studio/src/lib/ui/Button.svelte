@@ -199,7 +199,7 @@
   /* ------------- variants ------------- */
   .v-primary {
     background: var(--accent);
-    color: var(--bg);
+    color: var(--on-accent);
     border-color: var(--accent);
   }
 

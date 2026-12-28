@@ -79,6 +79,13 @@ import {
 } from './trigger-classes.js';
 import { raiseMinWriterVersion } from './writer-version.js';
 
+/** The uid column a local key column is derived from, and the row it names. */
+export interface RefSource {
+  readonly uidColumn: string;
+  readonly table: string;
+  readonly key: string;
+}
+
 /** How one table is captured. Built from the registries, or by tests. */
 export interface CaptureTableDef {
   readonly table: string;
@@ -97,6 +104,12 @@ export interface CaptureTableDef {
    * column → target table. Captured like any column; followed through re-keys.
    */
   readonly uidRefs?: ReadonlyMap<string, string>;
+  /**
+   * Local key columns a stored reference uid stands for (`storedRefUids`,
+   * T15944): `ac_id`, named by `ac_uid`. The sealer never sends them, so an
+   * apply derives each from the uid column it names.
+   */
+  readonly refSources?: ReadonlyMap<string, RefSource>;
   /** Captured timestamp columns (§1.8): the merge reads them in their canonical wire form. */
   readonly timestamps: ReadonlySet<string>;
   /** Rows never change: undo keeps only `rk` and `uid`. */
@@ -205,6 +218,13 @@ export function captureTableDef(
     const target = rowIdentitySpec(scope, r.table);
     refs.set(r.column, { table: r.table, key: target?.localKey ?? target?.key[0] ?? 'id' });
   }
+  const refSources = new Map<string, RefSource>();
+  for (const r of spec.storedRefUids ?? []) {
+    if (r.source !== undefined) continue;
+    const target = rowIdentitySpec(scope, r.table);
+    const key = target?.localKey ?? target?.key[0] ?? 'id';
+    refSources.set(r.from, { uidColumn: r.column, table: r.table, key });
+  }
   return {
     table,
     key: spec.key,
@@ -212,6 +232,7 @@ export function captureTableDef(
     identity,
     secret,
     refs,
+    ...(refSources.size > 0 ? { refSources } : {}),
     uidRefs: new Map((spec.uidRefs ?? []).map((r) => [r.column, r.table])),
     timestamps: timestampColumns(scope, table),
     appendOnly: (spec.content?.length ?? 0) > 0,
@@ -914,7 +935,11 @@ function statementsFor(db: DatabaseSync): FrameStatements {
   let s = frameStatements.get(db);
   if (!s) {
     s = {
-      next: db.prepare('SELECT coalesce(max(seq), 0) + 1 AS n FROM main._sync_capture'),
+      // The counter, not max(seq): sealing empties the queue, and a start of 1
+      // would claim every unlabelled undo row in the store (T16102).
+      next: db.prepare(
+        "SELECT coalesce((SELECT seq FROM main.sqlite_sequence WHERE name = '_sync_capture'), 0) + 1 AS n",
+      ),
       open: db.prepare(
         'INSERT INTO _sync_frame (frame, kind, actor, first_seq) VALUES (?, ?, ?, ?)',
       ),

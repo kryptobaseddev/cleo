@@ -2967,6 +2967,23 @@ async function pushSyncStreamImpl(
   return pushWithSession(await openStreamSession(opts), opts);
 }
 
+/**
+ * What to tell the person when Nexus takes no new changes without a running
+ * plan (cleo-nexus T278), or null for any other failure. Only the push is
+ * refused: the pull still runs.
+ */
+function planRefusal(err: unknown): string | null {
+  if (!(err instanceof NexusError) || err.status !== 403) return null;
+  const { reason, fix } = err.details ?? {};
+  if (reason !== 'plan-required' && reason !== 'plan-lapsed') return null;
+  const text = (fix as { text?: unknown } | null | undefined)?.text;
+  const what =
+    typeof text === 'string'
+      ? text
+      : 'Your changes stay on this device. Choose a plan in Cleo Nexus under Settings, Billing, then run `cleo cloud sync`.';
+  return `${err.serverMessage} ${what}`;
+}
+
 async function pushWithSession(
   opened: StreamSession,
   opts: { readonly allowUnreleased?: boolean },
@@ -3027,7 +3044,15 @@ async function pushWithSession(
       project: t.projectId,
       sealer: (replicaSeq, plaintext, meta) => journal.sealSegment(replicaSeq, plaintext, meta),
       signTxn: (stream, txn) => signTxn(conn.keys.signing, stream, txn),
-      upload: async (seg) => journal.push(seg.replicaSeq, new Uint8Array(0), seg.meta, seg.sealed),
+      upload: async (seg) => {
+        try {
+          return await journal.push(seg.replicaSeq, new Uint8Array(0), seg.meta, seg.sealed);
+        } catch (err) {
+          const planRefused = planRefusal(err);
+          if (planRefused === null) throw err;
+          return { planRefused };
+        }
+      },
       serverOffsetMs: conn.http.lastServerOffsetMs,
       serverLastReplicaSeq: status?.replica?.lastReplicaSeq ?? null,
       registry: ReplicaRegistry.forDevice(conn.deviceId),
@@ -3295,6 +3320,8 @@ const syncStreamResult = (
   staged: 0,
   redelivered: 0,
   applied: 0,
+  proven: 0,
+  rebased: 0,
   held: 0,
   conflicts: 0,
   after: null,
@@ -3454,6 +3481,8 @@ async function syncOneStream(
     staged: pull.staged,
     redelivered: pull.redelivered,
     applied: apply?.applied ?? 0,
+    proven: apply?.proven ?? 0,
+    rebased: apply?.rebased ?? 0,
     held:
       (apply?.pending ?? 0) +
       (apply?.heldSkew ?? 0) +
@@ -3462,6 +3491,7 @@ async function syncOneStream(
     conflicts: apply?.conflict ?? 0,
     after: legs.pullSkipped ? null : pull.after,
     head: legs.pullSkipped ? null : pull.head,
+    ...(apply?.numbers ? { numbers: apply.numbers } : {}),
   });
   if (scope === 'project' && mode === 'sync') {
     const replica = pull.rebind?.replicaId ?? session.t.replicaId;

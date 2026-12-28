@@ -36,8 +36,12 @@ import type { CaptureTableDef } from './capture.js';
 import { compareHlc, parseHlc } from './hlc.js';
 import type { StagedTxn } from './inbox.js';
 import { hasTable, UID_ALIAS_JOURNAL_TABLE, UID_REF_ALIAS_JOURNAL_TABLE } from './schema.js';
+import type { UnsequencedTxn } from './sequencing.js';
 
 export { UID_ALIAS_JOURNAL_TABLE, UID_REF_ALIAS_JOURNAL_TABLE };
+
+/** The graph's nodes: each device derives them for the rows it holds. */
+export const PAGE_NODES = 'brain_page_nodes';
 
 const MAX_ALIAS_HOPS = 32;
 
@@ -306,7 +310,11 @@ export function followUidAliases(
   const ops = st.txn.ops.map((op): LedgerOp => {
     let out = op;
     const fp = op.o === 'K' ? op.obfp : op.bfp;
-    const moved = fp ? rowAlias(db, op.t, op.u, fp) : null;
+    const to = fp ? rowAlias(db, op.t, op.u, fp) : null;
+    // Its author deleted its own page node before it met the one it became
+    // here: the other node still stands there, so it stays here too (T16251).
+    const own = op.o === 'D' && op.t === PAGE_NODES && to?.uid !== op.u && to?.bfp !== op.bfp;
+    const moved = own ? null : to;
     // T14335: the op takes the row's identity now, its fingerprint included,
     // so a held loser arrives as the row it was re-keyed onto and is placed
     // as that row, never as a collision with it.
@@ -317,6 +325,10 @@ export function followUidAliases(
           ? { ...out, u: moved.uid, obfp: moved.bfp }
           : { ...out, u: moved.uid, ...(op.bfp !== undefined ? { bfp: moved.bfp } : {}) };
     }
+    // The row a K names as its target may have moved on too: moving it back
+    // there would undo the later re-key (T16251).
+    const target = op.o === 'K' && op.nu && op.bfp ? rowAlias(db, op.t, op.nu, op.bfp) : null;
+    if (target !== null) out = { ...out, nu: target.uid, bfp: target.bfp };
     const def = defs(op.t);
     if (def && op.a) {
       const a: NonNullable<LedgerOp['a']> = { ...op.a };
@@ -325,9 +337,9 @@ export function followUidAliases(
         // A reference column, or (T14335) a column holding the target's uid.
         const targetTable = def.refs.get(col)?.table ?? def.uidRefs?.get(col);
         if (!targetTable || typeof v !== 'string') continue;
-        const to = refAlias(db, targetTable, v, st.replicaId, st.txn.hlc);
-        if (to === null) continue;
-        a[col] = to;
+        const ref = refAlias(db, targetTable, v, st.replicaId, st.txn.hlc);
+        if (ref === null) continue;
+        a[col] = ref;
         refsMoved = true;
       }
       if (refsMoved) out = { ...out, a };
@@ -336,4 +348,81 @@ export function followUidAliases(
     return out;
   });
   return changed ? { ...st, txn: { ...st.txn, ops } } : st;
+}
+
+/**
+ * When this replica gave its own row that had `uid` another one, or null. What
+ * it wrote about `uid` before that means its own row, not the one there now.
+ *
+ * @param db - The store.
+ * @param table - The row's table.
+ * @param uid - The uid the row left.
+ * @param replica - This replica.
+ * @returns The HLC of its last re-key of that uid.
+ */
+export function ownRekeyHlc(
+  db: DatabaseSync,
+  table: string,
+  uid: string,
+  replica: string,
+): string | null {
+  if (!hasTable(db, UID_ALIAS_JOURNAL_TABLE)) return null;
+  const row = db
+    .prepare(
+      `SELECT max(hlc) AS hlc FROM ${UID_ALIAS_JOURNAL_TABLE} WHERE tbl = ? AND old_uid = ? AND origin = ?`,
+    )
+    .get(table, uid, replica) as { hlc: string | null };
+  return row.hlc;
+}
+
+/**
+ * Name in every op the uid its row has now: by a later unsent re-key, or by the
+ * alias a sequenced one left. A rebase never undoes a re-key, since another row
+ * may hold the old uid (T16251).
+ *
+ * @param db - The store.
+ * @param txns - This replica's unsequenced transactions, in commit order.
+ * @returns The same transactions; one with a re-keyed row is replaced.
+ */
+export function followOwnRekeys(
+  db: DatabaseSync,
+  txns: readonly UnsequencedTxn[],
+): readonly UnsequencedTxn[] {
+  const later = new Map<string, LedgerOp>();
+  const rowOf = (o: LedgerOp, bfp: string | undefined): string => `${o.t}\u0000${o.u}\u0000${bfp}`;
+  // Read once: a first sync has far more ops here than re-keyed rows.
+  const aliased = new Set(
+    hasTable(db, UID_ALIAS_JOURNAL_TABLE)
+      ? (
+          db.prepare(`SELECT tbl, old_uid AS uid FROM ${UID_ALIAS_JOURNAL_TABLE}`).all() as Array<{
+            tbl: string;
+            uid: string;
+          }>
+        ).map((r) => `${r.tbl}\u0000${r.uid}`)
+      : [],
+  );
+  if (aliased.size === 0 && !txns.some((l) => l.rekey)) return txns;
+  const out = [...txns];
+  const step = (o: LedgerOp): LedgerOp => {
+    const k = later.get(rowOf(o, o.bfp));
+    if (k?.nu) return { ...o, u: k.nu, ...(k.bfp ? { bfp: k.bfp } : {}) };
+    const at = o.bfp && aliased.has(`${o.t}\u0000${o.u}`) ? rowAlias(db, o.t, o.u, o.bfp) : null;
+    return at ? { ...o, u: at.uid, bfp: at.bfp } : o;
+  };
+  const follow = (o: LedgerOp): LedgerOp => {
+    let cur = o;
+    for (let hop = 0; hop < MAX_ALIAS_HOPS; hop++) {
+      const next = step(cur);
+      if (next.u === cur.u && next.bfp === cur.bfp) break;
+      cur = next;
+    }
+    return cur;
+  };
+  for (let i = out.length - 1; i >= 0; i--) {
+    const l = out[i] as UnsequencedTxn;
+    if (l.rekey) {
+      for (const o of l.ops) if (o.o === 'K') later.set(rowOf(o, o.obfp ?? o.bfp), o);
+    } else out[i] = { ...l, ops: l.ops.map(follow) };
+  }
+  return out;
 }

@@ -226,6 +226,35 @@ describe('loadExplorerBundle (T952)', () => {
     cleanup = [];
   });
 
+  it('opens a linked saga from its own store without enabling selected-project commands', async () => {
+    const selected = seedFixture((db) => insertTask(db, { id: 'T100', title: 'Selected' }));
+    const linked = seedFixture((db) => insertTask(db, { id: 'T100', title: 'Linked' }));
+    for (const fixture of [selected, linked]) {
+      cleanup.push(() => rmSync(fixture.tmpDir, { recursive: true, force: true }));
+    }
+    linked.ctx.projectId = 'linked';
+    const projects = await import('../../project-context.js');
+    const resolve = vi.spyOn(projects, 'resolveProjectContext').mockReturnValue(linked.ctx);
+    const { load } = await import('../../../../routes/studio/[projectId]/[sagaId]/+page.server.js');
+    const open = (projectCtx: ProjectContext) =>
+      load({
+        params: { projectId: 'linked', sagaId: 'T100' },
+        locals: { projectCtx },
+      } as Parameters<typeof load>[0]);
+
+    expect(await open(selected.ctx)).toMatchObject({
+      snapshotOnly: true,
+      saga: { title: 'Linked' },
+      explorer: { tasks: [{ id: 'T100', title: 'Linked' }] },
+    });
+    expect(resolve).toHaveBeenCalledWith('linked');
+    expect(await open(linked.ctx)).toMatchObject({
+      snapshotOnly: false,
+      saga: { title: 'Linked' },
+    });
+    expect(resolve).toHaveBeenCalledTimes(1);
+  });
+
   it('loads tasks and deps correctly against an on-disk fixture', async () => {
     const { ctx, tmpDir } = seedFixture(standardSeed);
     cleanup.push(() => rmSync(tmpDir, { recursive: true, force: true }));
