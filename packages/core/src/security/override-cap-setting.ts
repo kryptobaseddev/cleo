@@ -61,6 +61,7 @@ import { BRANCH_LOCK_ERROR_CODES } from '@cleocode/contracts/branch-lock.js';
 import { boundedExecOptions, readPortableProjectId } from '@cleocode/paths';
 import { resolveDefaultBranch } from '../git/base-ref.js';
 import { getCleoHome } from '../paths.js';
+import { proveOwnerSettingsHistorySync } from '../sessions/owner-history.js';
 import { atomicWriteJson } from '../store/atomic.js';
 import {
   DEFAULT_OVERRIDE_CAP_PER_SESSION,
@@ -407,30 +408,13 @@ function trackingWarnings(projectRoot: string): string[] {
 }
 
 /**
- * What git history says about an earlier enrollment (T13829, review-2253):
- * `present` when `.cleo/owner-settings.json` appears on any ref or in the
- * reflog (a commit that deleted it, or a deleted ref, cannot hide it);
- * `unavailable` when history cannot prove absence (a shallow clone, or git
- * erroring inside a work tree); `none` only when it is provably absent or the
- * project is not a git work tree at all.
+ * What git history says about an earlier enrollment (T13829, review-2253, T15529):
+ * delegates to the bounded object-inventory proof in `owner-history.ts` so
+ * large multi-worktree repos never pay for an unbounded `git log --all --reflog`
+ * walk, and a timeout is always reported as `unavailable` (never `none`).
  */
 function settingsHistory(projectRoot: string): 'none' | 'present' | 'unavailable' {
-  if (gitRead(projectRoot, ['rev-parse', '--is-inside-work-tree'])?.trim() !== 'true')
-    return 'none';
-  const shallow = gitRead(projectRoot, ['rev-parse', '--is-shallow-repository'])?.trim();
-  if (shallow !== 'false') return 'unavailable';
-  const log = gitRead(projectRoot, [
-    'log',
-    '--all',
-    '--reflog',
-    '--format=%H',
-    '-n',
-    '1',
-    '--',
-    '.cleo/owner-settings.json',
-  ]);
-  if (log === null) return 'unavailable';
-  return log.trim() === '' ? 'none' : 'present';
+  return proveOwnerSettingsHistorySync(projectRoot);
 }
 
 function parseRotation(raw: unknown): OwnerKeyRotation | undefined {

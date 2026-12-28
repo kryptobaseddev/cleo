@@ -182,6 +182,12 @@ export async function ingestedWorkerReports(
 ): Promise<(worktreePath: string) => string[]> {
   const none = (): string[] => [];
   if (candidates.length === 0) return none;
+  // T15113: only open the store when at least one candidate checkout actually
+  // has a scratch worker report on disk; avoids unnecessary getDb() / healClock
+  // opens on `cleo worktree list`.
+  const { readWorkerReport } = await import('@cleocode/worktree');
+  const withReport = candidates.filter((path) => readWorkerReport(path) !== null);
+  if (withReport.length === 0) return none;
   try {
     const { isOwnProjectStore } = await import('./own-project.js');
     if (!isOwnProjectStore(projectRoot)) return none;
@@ -190,11 +196,54 @@ export async function ingestedWorkerReports(
   }
   const byPath = new Map<string, string[]>();
   try {
-    const { listWorkerRecords } = await import('../orchestrate/worker-records.js');
-    for (const worker of await listWorkerRecords(projectRoot)) {
-      if (!worker.report) continue;
-      const key = canonical(worker.worktree);
-      byPath.set(key, [...(byPath.get(key) ?? []), worker.report.reportDigest]);
+    // T15113: read persisted worker report digests through the read-only
+    // snapshot chokepoint when cleo.db exists on disk, avoiding sqlite.js /
+    // getDb() / healClock on `cleo worktree list`.
+    let readFromSnapshot = false;
+    try {
+      const { existsSync } = await import('node:fs');
+      const { resolveDualScopeDbPath } = await import('../store/dual-scope-db.js');
+      const dbPath = resolveDualScopeDbPath('project', projectRoot);
+      if (existsSync(dbPath)) {
+        const { openCleoDbSnapshot } = await import('../store/open-cleo-db.js');
+        const snap = openCleoDbSnapshot(dbPath, { readOnly: true });
+        try {
+          const rows = snap.db
+            .prepare(
+              "SELECT metadata_json AS metadataJson FROM main.tasks_agent_instances WHERE agent_type = 'executor' AND metadata_json LIKE '%\"report\"%'",
+            )
+            .all() as Array<{ metadataJson: string | null }>;
+          for (const row of rows) {
+            if (!row.metadataJson) continue;
+            const parsed = JSON.parse(row.metadataJson) as {
+              kind?: unknown;
+              worktree?: unknown;
+              report?: { reportDigest?: unknown };
+            };
+            if (
+              parsed.kind === 'worker' &&
+              typeof parsed.worktree === 'string' &&
+              typeof parsed.report?.reportDigest === 'string'
+            ) {
+              const key = canonical(parsed.worktree);
+              byPath.set(key, [...(byPath.get(key) ?? []), parsed.report.reportDigest]);
+            }
+          }
+          readFromSnapshot = true;
+        } finally {
+          snap.close();
+        }
+      }
+    } catch {
+      byPath.clear();
+    }
+    if (!readFromSnapshot) {
+      const { listWorkerRecords } = await import('../orchestrate/worker-records.js');
+      for (const worker of await listWorkerRecords(projectRoot)) {
+        if (!worker.report) continue;
+        const key = canonical(worker.worktree);
+        byPath.set(key, [...(byPath.get(key) ?? []), worker.report.reportDigest]);
+      }
     }
   } catch {
     byPath.clear();
@@ -203,7 +252,7 @@ export async function ingestedWorkerReports(
   let preserved: (worktreePath: string) => string[] = none;
   try {
     const { preservedWorkerReports } = await import('./preserve-reports.js');
-    preserved = await preservedWorkerReports(projectRoot, candidates);
+    preserved = await preservedWorkerReports(projectRoot, withReport);
   } catch {
     preserved = none;
   }

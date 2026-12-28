@@ -297,10 +297,55 @@ function isProvisionedNpmrc(worktreePath: string): boolean {
   }
 }
 
-/** A content-addressed file: sha512 as `<2 hex>/<126 hex>`, `-exec` when executable (`-index.json`: pre-v10 index). */
-const STORE_FILE_NAME = /^[0-9a-f]{126}(-exec|-index\.json)?$/;
-/** A package index: `<2 hex>/<62 hex>-<package>@<version>.json`. */
-const STORE_INDEX_NAME = /^[0-9a-f]{62}-[^/]+\.json$/;
+/** Whether `s[start..end)` consists exclusively of lowercase ASCII hex digits (`0-9`, `a-f`). */
+function isLowerHexRange(s: string, start: number, end: number): boolean {
+  for (let i = start; i < end; i++) {
+    const c = s.charCodeAt(i);
+    if (!((c >= 48 && c <= 57) || (c >= 97 && c <= 102))) return false;
+  }
+  return true;
+}
+
+/** Whether `s` matches `^v\d+$` without regex allocation (T15113). */
+function isVersionDir(s: string): boolean {
+  if (s.length < 2 || s.charCodeAt(0) !== 118) return false;
+  for (let i = 1; i < s.length; i++) {
+    const c = s.charCodeAt(i);
+    if (c < 48 || c > 57) return false;
+  }
+  return true;
+}
+
+/**
+ * A content-addressed file: sha512 as `<2 hex>/<126 hex>`, `-exec` when
+ * executable (`-index.json`: pre-v10 index). Equivalent to
+ * `/^[0-9a-f]{126}(-exec|-index\.json)?$/` without regex overhead (T15113).
+ */
+function isStoreFileName(s: string): boolean {
+  const len = s.length;
+  if (len === 126) return isLowerHexRange(s, 0, 126);
+  if (len === 131) return s.endsWith('-exec') && isLowerHexRange(s, 0, 126);
+  if (len === 137) return s.endsWith('-index.json') && isLowerHexRange(s, 0, 126);
+  return false;
+}
+
+/**
+ * A package index: `<2 hex>/<62 hex>-<package>@<version>.json`. Equivalent to
+ * `/^[0-9a-f]{62}-[^/]+\.json$/` without regex overhead (T15113).
+ */
+function isStoreIndexName(s: string): boolean {
+  const len = s.length;
+  if (len < 69 || s.charCodeAt(62) !== 45 || !s.endsWith('.json')) return false;
+  return isLowerHexRange(s, 0, 62) && !s.includes('/', 63);
+}
+
+/** Whether `s` is a non-empty lowercase hex string (`^[0-9a-f]+$`). */
+function isLowerHexNonEmpty(s: string): boolean {
+  return s.length > 0 && isLowerHexRange(s, 0, s.length);
+}
+
+/** Bounded shard-read concurrency inside {@link readPnpmStoreProvisioning}. */
+const PNPM_SHARD_CONCURRENCY = 8;
 
 /**
  * Whether `<worktree>/.pnpm-store` is a real directory laid out as a pnpm
@@ -321,7 +366,7 @@ const STORE_INDEX_NAME = /^[0-9a-f]{62}-[^/]+\.json$/;
  * The walk is written once over its directory reads (T15084): it yields each
  * directory and receives its entries, or `null` when the read failed.
  * {@link isPnpmStoreDir} answers it with blocking reads, {@link readPnpmStoreProvisioning}
- * with non-blocking ones so a listing can walk several stores side by side.
+ * with non-blocking bounded-concurrency shard reads (T15113).
  * Every type comes from a directory read (`withFileTypes`, never following a
  * symlink), including the store's own, read from the worktree root (T15016:
  * a 2 GB store holds ~56k files, and an lstat each cost ~2 s per worktree).
@@ -337,7 +382,7 @@ function* pnpmStoreWalk(worktreePath: string): Generator<string, boolean, Dirent
   const versions = yield root;
   if (versions === null) return false;
   for (const v of versions) {
-    if (!/^v\d+$/.test(v.name) || !v.isDirectory()) return false;
+    if (!isVersionDir(v.name) || !v.isDirectory()) return false;
     const sections = yield join(root, v.name);
     if (sections === null) return false;
     for (const s of sections) {
@@ -346,14 +391,15 @@ function* pnpmStoreWalk(worktreePath: string): Generator<string, boolean, Dirent
       const inner = yield dir;
       if (inner === null) return false;
       if (s.name === 'files' || s.name === 'index') {
-        const name = s.name === 'files' ? STORE_FILE_NAME : STORE_INDEX_NAME;
+        const checkName = s.name === 'files' ? isStoreFileName : isStoreIndexName;
         for (const shard of inner) {
-          if (!/^[0-9a-f]{2}$/.test(shard.name) || !shard.isDirectory()) return false;
+          if (shard.name.length !== 2 || !isLowerHexRange(shard.name, 0, 2) || !shard.isDirectory())
+            return false;
           const files = yield join(dir, shard.name);
-          if (files === null || !files.every((f) => name.test(f.name) && f.isFile())) return false;
+          if (files === null || !files.every((f) => checkName(f.name) && f.isFile())) return false;
         }
       } else if (s.name === 'projects') {
-        if (!inner.every((e) => /^[0-9a-f]+$/.test(e.name) && e.isSymbolicLink())) return false;
+        if (!inner.every((e) => isLowerHexNonEmpty(e.name) && e.isSymbolicLink())) return false;
       } else if (s.name !== 'tmp' || inner.length !== 0) {
         return false;
       }
@@ -381,20 +427,62 @@ function isPnpmStoreDir(worktreePath: string): boolean {
 /**
  * Whether `<worktree>/.pnpm-store` is a real pnpm store directory and nothing
  * else: {@link pnpmProvisioningProbe}'s store answer, walked with non-blocking
- * directory reads so a listing can walk several worktrees' stores
- * concurrently (T15084). Pass it back as the probe's `store` argument.
+ * bounded-concurrency directory reads so a listing can validate shard
+ * directories without serial stalls or regex overhead (T15084, T15113). Pass it
+ * back as the probe's `store` argument.
  *
  * @param worktreePath - The worktree root.
  * @returns The same answer the probe computes for itself.
  * @task T15084
+ * @task T15113
  */
 export async function readPnpmStoreProvisioning(worktreePath: string): Promise<boolean> {
-  const walk = pnpmStoreWalk(worktreePath);
-  let step = walk.next();
-  while (!step.done) {
-    step = walk.next(await readdir(step.value, { withFileTypes: true }).catch(() => null));
+  const top = await readdir(worktreePath, { withFileTypes: true }).catch(() => null);
+  const store = top?.find((e) => e.name === '.pnpm-store');
+  if (store === undefined || !store.isDirectory()) return false;
+  const root = join(worktreePath, '.pnpm-store');
+  const versions = await readdir(root, { withFileTypes: true }).catch(() => null);
+  if (versions === null) return false;
+  const shards: Array<{ readonly dir: string; readonly checkName: (name: string) => boolean }> = [];
+  for (const v of versions) {
+    if (!isVersionDir(v.name) || !v.isDirectory()) return false;
+    const sections = await readdir(join(root, v.name), { withFileTypes: true }).catch(() => null);
+    if (sections === null) return false;
+    for (const s of sections) {
+      if (!s.isDirectory()) return false;
+      const dir = join(root, v.name, s.name);
+      const inner = await readdir(dir, { withFileTypes: true }).catch(() => null);
+      if (inner === null) return false;
+      if (s.name === 'files' || s.name === 'index') {
+        const checkName = s.name === 'files' ? isStoreFileName : isStoreIndexName;
+        for (const shard of inner) {
+          if (shard.name.length !== 2 || !isLowerHexRange(shard.name, 0, 2) || !shard.isDirectory())
+            return false;
+          shards.push({ dir: join(dir, shard.name), checkName });
+        }
+      } else if (s.name === 'projects') {
+        if (!inner.every((e) => isLowerHexNonEmpty(e.name) && e.isSymbolicLink())) return false;
+      } else if (s.name !== 'tmp' || inner.length !== 0) {
+        return false;
+      }
+    }
   }
-  return step.value;
+  let valid = true;
+  let index = 0;
+  const worker = async (): Promise<void> => {
+    while (valid && index < shards.length) {
+      const next = shards[index++];
+      if (next === undefined) return;
+      const files = await readdir(next.dir, { withFileTypes: true }).catch(() => null);
+      if (files === null || !files.every((f) => next.checkName(f.name) && f.isFile())) {
+        valid = false;
+        return;
+      }
+    }
+  };
+  const limit = Math.min(PNPM_SHARD_CONCURRENCY, shards.length);
+  await Promise.all(Array.from({ length: limit }, worker));
+  return valid;
 }
 
 /**

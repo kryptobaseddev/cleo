@@ -50,6 +50,7 @@ import { execFileSync } from 'node:child_process';
 import { existsSync, realpathSync, statSync } from 'node:fs';
 import {
   basename,
+  dirname,
   isAbsolute as isAbsolutePath,
   join,
   relative as relativePath,
@@ -131,6 +132,7 @@ export async function listWorktrees(
   const {
     createWorktreeDependentsScan,
     disposeWorktree,
+    findWorktreeDependents,
     readKeepMarker,
     readWorktreeProofReads,
     readWorktreeTaskLock,
@@ -143,6 +145,8 @@ export async function listWorktrees(
   let reports: (worktreePath: string) => string[] = () => [];
   // T15084: every candidate's git reads, made concurrently before the proofs run.
   let proofReads = new Map<string, WorktreeProofReads>();
+  // Pre-resolved below once gitCommonDir is known so disposeWorktree skips per-worktree `repositoryOf` git spawns (T15113).
+  let resolvedGitRoot: string | null = null;
   /**
    * T14274: what the one disposal proof says, for a disposal candidate. A dry
    * run: nothing is written, archived or removed (prune re-proves with the
@@ -152,6 +156,7 @@ export async function listWorktrees(
     disposeWorktree({
       worktreePath: path,
       projectRoot,
+      ...(resolvedGitRoot !== null ? { gitRoot: resolvedGitRoot } : {}),
       taskId,
       reason: 'list',
       // T14627: ignored build output never blocks by itself. The commit proof
@@ -241,31 +246,20 @@ export async function listWorktrees(
     projectRoot,
   );
 
-  // Pre-resolve the primary worktree path. The primary worktree is the
-  // canonical project checkout (NOT a `git worktree add` derivative) — it
-  // must never be classified as `merged`/`orphan`/`stale`, even though its
-  // branch (typically `main`) is trivially an ancestor of itself. Without
-  // this guard, `cleo worktree prune --orphaned` would offer to delete the
-  // project root.
-  const primaryWorktreePath = resolvePrimaryWorktreePath(projectRoot);
-  if (loadTaskStatuses) {
-    reports = await ingestedWorkerReports(
-      projectRoot,
-      [
-        ...porcelainEntries.map((entry) => entry.path),
-        ...sentinelEntries.map((entry) => entry.path).filter((path) => !porcelainPaths.has(path)),
-      ].filter((path) => !isPrimaryWorktree(path, primaryWorktreePath)),
-    );
-  }
+  // Pre-resolve the git common dir ONCE and derive the primary worktree path
+  // from it (T15113: avoids running `git rev-parse --git-common-dir` twice).
+  // The primary worktree is the canonical project checkout (NOT a
+  // `git worktree add` derivative) — it must never be classified as
+  // `merged`/`orphan`/`stale`, even though its branch (typically `main`) is
+  // trivially an ancestor of itself.
+  const gitCommonDir = resolveGitCommonDir(projectRoot);
+  const primaryWorktreePath =
+    gitCommonDir !== null ? gitCommonDir.replace(/\/?\.git\/?$/, '') || null : null;
+  resolvedGitRoot = primaryWorktreePath;
   // T14627: a taskless detached checkout is a candidate only under this root.
   // T14803: both the ~/Worktrees.noindex root and the legacy root.
   const canonicalRoots = resolveWorktreeRootsForHash(computeProjectHash(projectRoot));
 
-  // Pre-resolve the git common dir so `createdAt` can stat the per-worktree
-  // admin file `<gitCommonDir>/worktrees/<basename(path)>/HEAD`, which is
-  // written exactly once by `git worktree add` and therefore acts as a stable
-  // creation-timestamp proxy. Null on failure → callers fall back to dir mtime.
-  const gitCommonDir = resolveGitCommonDir(projectRoot);
   // Build a sentinel-path → adoptedAt lookup so adopted entries that ARE in
   // git porcelain (i.e. registered both ways) report the sentinel timestamp
   // as their createdAt — the adopt time is the canonical "tracked by CLEO" moment.
@@ -386,14 +380,32 @@ export async function listWorktrees(
     });
   }
 
-  // T15084: the candidates' git reads run concurrently (bounded), then each
-  // disposal proof runs, one by one and unchanged, on its own fresh reads.
+  // T15084 / T15113: only disposal candidates need worker-report lookups and
+  // concurrent git proof reads. Start the async git proof reads first so
+  // worker-report lookups and the one-time dependents scan overlap with the
+  // child git processes instead of running serially.
   const stateUnavailable = (draft: ListedDraft) =>
     draft.head.taskId !== null && !taskStatusResult.success;
   const proving = new Set(
     drafts.filter((d) => d.candidate && loadTaskStatuses && !stateUnavailable(d)),
   );
-  proofReads = await readWorktreeProofReads([...proving].map((d) => d.head.path));
+  const provingPaths = [...proving].map((d) => d.head.path);
+  const proofReadsPromise = readWorktreeProofReads(provingPaths, { projectRoot });
+  const reportsPromise =
+    loadTaskStatuses && provingPaths.length > 0
+      ? ingestedWorkerReports(projectRoot, provingPaths)
+      : Promise.resolve(reports);
+  if (
+    provingPaths.length > 0 &&
+    resolvedGitRoot !== null &&
+    typeof findWorktreeDependents === 'function'
+  ) {
+    // Yield one macrotask so readWorktreeProofReads spawns its git workers
+    // before the synchronous dependents scan warms the shared cache.
+    await new Promise<void>((r) => setImmediate(r));
+    findWorktreeDependents(provingPaths[0] as string, resolvedGitRoot, dependentsScan);
+  }
+  [proofReads, reports] = await Promise.all([proofReadsPromise, reportsPromise]);
   const worktrees: WorktreeInfo[] = drafts.map((draft) => ({
     ...draft.head,
     ...(stateUnavailable(draft)
@@ -685,12 +697,40 @@ export async function loadOwningTaskStatuses(
 
   // The listing still succeeds when the store fails, but the affected rows
   // are unknown and can never become automatic deletion candidates.
-  //
-  // E6-L6 (T11526): query the legacy `tasks` table via getDb(), which runs the
-  // drizzle-tasks migrations against the consolidated project `cleo.db` and
-  // therefore guarantees the `tasks` family exists. The dual-scope consolidated
-  // schema alone (openDualScopeDb) creates only `tasks_tasks`, not bare `tasks`.
+  const placeholders = taskIds.map(() => '?').join(', ');
+  const sql = `SELECT id, ${DERIVED_STATUS_SQL} AS status FROM main.tasks_tasks WHERE id IN (${placeholders})`;
+
   try {
+    // Step 1 (T15113): read directly through the ADR-068 read-only snapshot
+    // chokepoint when cleo.db exists on disk (reads live WAL cleanly; skips
+    // loading sqlite.js/Drizzle and skips openDualScopeDb, syncOpenPass,
+    // clockHealDue, healClock, migrations, and write locks).
+    try {
+      const { resolveDualScopeDbPath } = await import('../store/dual-scope-db.js');
+      const dbPath = resolveDualScopeDbPath('project', projectRoot);
+      if (existsSync(dbPath)) {
+        const { openCleoDbSnapshot } = await import('../store/open-cleo-db.js');
+        const snap = openCleoDbSnapshot(dbPath, { readOnly: true });
+        try {
+          const rows = snap.db.prepare(sql).all(claimClockNow(), ...taskIds) as Array<{
+            id: string;
+            status: string;
+          }>;
+          // If the consolidated store is empty while a legacy tasks.db still sits
+          // beside it, fall through to getDb() so exodus-on-open can assess it.
+          if (rows.length > 0 || !existsSync(join(dirname(dbPath), 'tasks.db'))) {
+            for (const row of rows) out.set(row.id, row.status);
+            return engineSuccess(out);
+          }
+        } finally {
+          snap.close();
+        }
+      }
+    } catch {
+      // Unmigrated store, missing column, or mocked snapshot helper: fall through to getDb().
+    }
+
+    // Step 2: full ADR-068 open fallback (also serves mocked sqlite.js tests without a disk cleo.db).
     const { getDb, getNativeTasksDb } = await import('../store/sqlite.js');
     await getDb(projectRoot);
     const db = getNativeTasksDb(projectRoot);
@@ -700,8 +740,6 @@ export async function loadOwningTaskStatuses(
         fix: 'Run cleo doctor to diagnose the task store.',
       });
     }
-    const placeholders = taskIds.map(() => '?').join(', ');
-    const sql = `SELECT id, ${DERIVED_STATUS_SQL} AS status FROM tasks_tasks WHERE id IN (${placeholders})`;
     const rows = db.prepare(sql).all(claimClockNow(), ...taskIds) as Array<{
       id: string;
       status: string;

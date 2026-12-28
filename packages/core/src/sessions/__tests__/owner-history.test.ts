@@ -12,7 +12,11 @@ import {
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { hasOwnerHistory, rememberOwnerHistory } from '../owner-history.js';
+import {
+  hasOwnerHistory,
+  proveOwnerSettingsHistorySync,
+  rememberOwnerHistory,
+} from '../owner-history.js';
 
 vi.mock('node:child_process', { spy: true });
 
@@ -326,5 +330,74 @@ describe('owner history probe', () => {
     await hasOwnerHistory(root, home);
     expect(added).toBe(true);
     expect(await hasOwnerHistory(root, home)).toBe(true);
+  });
+
+  it('proveOwnerSettingsHistorySync proves absence and reflog-only presence via object inventory without --reflog (T15529)', () => {
+    vi.clearAllMocks();
+    expect(proveOwnerSettingsHistorySync(root)).toBe('none');
+    const calls = vi
+      .mocked(spawnSync)
+      .mock.calls.map(([, args]) => (Array.isArray(args) ? args : []));
+    expect(calls.some((args) => args.includes('--batch-all-objects'))).toBe(true);
+    expect(calls.some((args) => args.includes('--reflog'))).toBe(false);
+
+    // Enrollment only in a linked worktree reflog (branch detached) is still detected as present.
+    const base = git(root, 'rev-parse', 'HEAD');
+    const linked = join(dir, 'w2');
+    writeEnrollment(linked);
+    git(linked, 'switch', '--detach', base);
+    vi.clearAllMocks();
+    expect(proveOwnerSettingsHistorySync(root)).toBe('present');
+    const presentCalls = vi
+      .mocked(spawnSync)
+      .mock.calls.map(([, args]) => (Array.isArray(args) ? args : []));
+    expect(presentCalls.some((args) => args.includes('--batch-all-objects'))).toBe(true);
+    expect(presentCalls.some((args) => args.includes('--reflog'))).toBe(false);
+  });
+
+  it('proveOwnerSettingsHistorySync reports unavailable on git timeout and never reads timeout as none (T15529)', async () => {
+    const native = await vi.importActual<typeof import('node:child_process')>('node:child_process');
+    const timeoutErr = Object.assign(new Error('spawnSync git ETIMEDOUT'), { code: 'ETIMEDOUT' });
+    const mockTimeout = (match: (args: readonly string[]) => boolean) => {
+      vi.mocked(spawnSync).mockImplementation(((
+        file: string,
+        args?: readonly string[],
+        opts?: Parameters<typeof spawnSync>[2],
+      ) => {
+        if (file === 'git' && Array.isArray(args) && match(args)) {
+          return {
+            pid: 0,
+            output: [null, '', ''],
+            stdout: '',
+            stderr: '',
+            status: null,
+            signal: 'SIGTERM',
+            error: timeoutErr,
+          };
+        }
+        return native.spawnSync(file, args as string[], opts);
+      }) as typeof spawnSync);
+    };
+
+    // Timeout on initial work-tree check must never be misread as "not a git repo" ('none').
+    mockTimeout((args) => args.includes('--is-inside-work-tree'));
+    expect(proveOwnerSettingsHistorySync(root)).toBe('unavailable');
+
+    // Timeout on object-inventory scan must return 'unavailable', never 'none'.
+    mockTimeout((args) => args.includes('--batch-all-objects'));
+    expect(proveOwnerSettingsHistorySync(root)).toBe('unavailable');
+
+    // Timeout on bounded log --stdin walk must return 'unavailable', never 'none'.
+    mockTimeout((args) => args.includes('--stdin'));
+    expect(proveOwnerSettingsHistorySync(root)).toBe('unavailable');
+
+    // Outside any git repository still returns 'none'.
+    vi.mocked(spawnSync).mockRestore();
+    const nonGit = mkdtempSync(join(tmpdir(), 'cleo-owner-history-nongit-'));
+    try {
+      expect(proveOwnerSettingsHistorySync(nonGit)).toBe('none');
+    } finally {
+      rmSync(nonGit, { recursive: true, force: true });
+    }
   });
 });
