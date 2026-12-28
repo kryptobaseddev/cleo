@@ -278,12 +278,12 @@ export interface ConflictDetail {
 
 const qi = (id: string): string => `"${id.replaceAll('"', '""')}"`;
 
-/** The op a conflict was recorded for, its split parts joined, or undefined. */
+/** The op a conflict was recorded for and its transaction, its split parts joined, or undefined. */
 function incomingOp(
   db: DatabaseSync,
   c: ConflictRecord,
   row: { replica_id: string; txn_json: string },
-): LedgerOp | undefined {
+): { readonly op: LedgerOp; readonly txn: LedgerTxn } | undefined {
   const parse = (text: string): LedgerTxn | undefined => {
     try {
       const ok = LedgerTxn.safeParse(JSON.parse(text));
@@ -310,23 +310,26 @@ function incomingOp(
     ops = parts.flatMap((t) => t.ops);
   }
   const at = ops[c.opIdx];
-  if (at && at.t === c.table && at.u === c.uid) return at;
-  return ops.findLast((o) => o.t === c.table && o.u === c.uid);
+  const op =
+    at && at.t === c.table && at.u === c.uid
+      ? at
+      : ops.findLast((o) => o.t === c.table && o.u === c.uid);
+  return op && { op, txn: { ...head, ops } };
 }
 
 /**
- * The op a conflict was recorded for (its split parts joined) and the Nexus
- * device that wrote it, from the inbox; both absent once the inbox row is
- * pruned after a checkpoint.
+ * The op a conflict was recorded for, its transaction (split parts joined) and
+ * the Nexus device that wrote it, from the inbox; all absent once the inbox row
+ * is pruned after a checkpoint.
  *
  * @param db - The store.
  * @param c - The conflict.
- * @returns The op and the device id.
+ * @returns The op, its transaction and the device id.
  */
 export function conflictIncomingOp(
   db: DatabaseSync,
   c: ConflictRecord,
-): { op: LedgerOp | undefined; deviceId: string | null } {
+): { op: LedgerOp | undefined; txn: LedgerTxn | undefined; deviceId: string | null } {
   const inbox = hasTable(db, '_sync_inbox')
     ? (db
         .prepare(
@@ -336,8 +339,10 @@ export function conflictIncomingOp(
         | { replica_id: string; device_id: string; txn_json: string }
         | undefined)
     : undefined;
+  const found = inbox ? incomingOp(db, c, inbox) : undefined;
   return {
-    op: inbox ? incomingOp(db, c, inbox) : undefined,
+    op: found?.op,
+    txn: found?.txn,
     deviceId: inbox?.device_id ?? null,
   };
 }

@@ -210,6 +210,21 @@ describe('resolveStudioDir package layouts (T12255)', () => {
     expect(resolveStudioDir(moduleUrl())).toBe(expected);
   });
 
+  it('passes the HTTP loopback origin to the adapter so same-origin edits work', async () => {
+    const bundle = buildAt(join(packageRoot, 'studio-dist'));
+    vi.stubEnv('ORIGIN', undefined);
+    await expect(createWebSubsystem({ port: 4501 }, moduleUrl()).start()).rejects.toThrow(
+      'Stopped before fixture server spawn',
+    );
+    expect(processMocks.spawn).toHaveBeenCalledWith(
+      'node',
+      [join(bundle, 'index.js')],
+      expect.objectContaining({
+        env: expect.objectContaining({ ORIGIN: 'http://127.0.0.1:4501' }),
+      }),
+    );
+  });
+
   it('reports a missing installed bundle before any build or server process', async () => {
     await expect(createWebSubsystem({}, moduleUrl()).start()).rejects.toThrow(
       'Packaged Studio bundle is missing',
