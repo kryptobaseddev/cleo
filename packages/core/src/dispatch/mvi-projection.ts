@@ -1097,6 +1097,7 @@ function fitRootRecords(anchors: Record<string, unknown>, read: string, over: ()
   if (over() && isRecord(continuation) && isRecord(continuation['latestNote'])) {
     const note = continuation['latestNote'];
     const { source, at, ref, handoffState, actionPrStatus, lead, fetch } = note;
+    const { unverified, lastVerified, unverifiedSave } = note;
     anchors['continuation'] = {
       ...continuation,
       latestNote: {
@@ -1105,6 +1106,9 @@ function fitRootRecords(anchors: Record<string, unknown>, read: string, over: ()
         ref,
         text: shortNoteText(note),
         handoffState,
+        unverified,
+        lastVerified,
+        unverifiedSave,
         actionPrStatus,
         lead,
         fetch,

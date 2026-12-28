@@ -46,6 +46,17 @@ const checkpoint = z.looseObject({
 });
 const JOB_LOOKUP = 'cleo session job list';
 const JOB_COUNT = /^(?:\d+ jobs|Jobs unreadable): cleo session job list$/;
+/** Another save of the handoff. A reply with any other command loses only this field. */
+const namedSave = z
+  .looseObject({
+    author: z.string(),
+    text: z.string(),
+    read: z
+      .string()
+      .regex(/^cleo show \S+ --recent-notes 1 --before-note \d+ --field \/data\/task\/notePage$/),
+  })
+  .optional()
+  .catch(undefined);
 const harnessJobs = z.object({
   available: z.boolean(),
   items: z.array(
@@ -203,6 +214,10 @@ const board = observation.extend({
     }),
   ]),
   handoffState: z.enum(['current', 'drifted', 'held', 'partial']).optional(),
+  // Who stands behind the handoff, and the saves beside it (T16164).
+  unverified: z.literal(true).optional(),
+  lastVerified: namedSave,
+  unverifiedSave: namedSave,
   roots: z.array(z.looseObject({ id: z.string(), status: z.string() })),
   historicalBlockers: z.array(z.string()).optional(),
   // A full board replaces its pointer with the job count.

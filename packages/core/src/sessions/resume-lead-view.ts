@@ -122,7 +122,7 @@ const JOB_TEXT_BYTES = 240;
 const JOB_FIELD_BYTES = 80;
 
 /** The first line of a text, cut to `bytes` and marked with an ellipsis when anything is missing. */
-function firstLine(text: string, bytes: number): string {
+export function firstLine(text: string, bytes: number): string {
   const whole = text.trim();
   const line = whole.split(/[\r\n\u2028\u2029]/, 1)[0] ?? '';
   const kept = cut(line, bytes);
@@ -382,8 +382,11 @@ function build(
       moreDuplicates: source.moreDuplicates,
     }),
     ...(source.crashedSessions && { crashedSessions: source.crashedSessions }),
+    ...(source.unverified && { unverified: source.unverified }),
     ...(kept.action && { savedNextAction: kept.action }),
     ...(source.changedSinceSave && { changedSinceSave: source.changedSinceSave }),
+    ...(source.lastVerified && { lastVerified: source.lastVerified }),
+    ...(source.unverifiedSave && { unverifiedSave: source.unverifiedSave }),
     ...(source.newCheckpoint && { newCheckpoint: source.newCheckpoint }),
     ...(source.pendingQuestions && { pendingQuestions: source.pendingQuestions }),
     ...(source.historicalContext && {
@@ -774,6 +777,8 @@ export function leadViewIncomplete(view: ResumeLeadView): string[] {
   if (!view.cursor) gaps.add('cursor');
   if (view.pendingQuestions?.count === null) gaps.add('owner questions');
   if (view.goal?.status === 'unknown' || view.goal?.status === 'withheld') gaps.add('goal');
+  if (view.decisions?.count === null) gaps.add('decisions');
+  if (view.unmetVerdicts?.count === null) gaps.add('review verdicts');
   if (view.changedSinceSave?.count === null) gaps.add('decision changes');
   if (view.reviewChildTasks === 'incomplete' || view.reviewChildTasks?.more)
     gaps.add('child task updates');

@@ -191,6 +191,24 @@ describe('buildToolTree', () => {
     expect(withDesc).toBe(ops.length);
   });
 
+  it('advertises usable CLI flags for operation parameters', async () => {
+    const tree = await buildToolTree({ detail: 'full' });
+    for (const op of tree.operations) {
+      for (const param of op.params ?? []) {
+        if (param.cliFlag !== undefined) {
+          expect(param.cliFlag, `${op.key}.${param.name}`).toMatch(/^--[a-z][a-z0-9-]*$/);
+        }
+      }
+    }
+    const args = tree.cli.find((c) => c.path === 'memory find')?.args;
+    const params = tree.operations.find((op) => op.key === 'memory.find')?.params;
+    const flags = { agent: 'agent', includePartial: 'include-partial' };
+    for (const [name, flag] of Object.entries(flags)) {
+      expect(args?.some((arg) => arg.name === flag)).toBe(true);
+      expect(params?.find((p) => p.name === name)?.cliFlag).toBe(`--${flag}`);
+    }
+  });
+
   it('credits docs.* dispatches to the docs command, not the first command in docs.ts (AC2)', async () => {
     const docs = COMMAND_MANIFEST.find((e) => e.name === 'docs');
     expect(docs?.dispatches).toEqual(

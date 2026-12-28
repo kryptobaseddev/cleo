@@ -377,6 +377,10 @@ export function createWebSubsystem(
           ...process.env,
           HOST: host,
           PORT: String(port),
+          // adapter-node otherwise assumes HTTPS and rejects local HTTP saves as cross-origin.
+          ...(!process.env['ORIGIN'] && ['127.0.0.1', 'localhost', '::1'].includes(host)
+            ? { ORIGIN: `http://${host === '::1' ? '[::1]' : host}:${port}` }
+            : {}),
           CLEO_ROOT: process.env['CLEO_ROOT'] ?? process.cwd(),
         },
         detached: true,
