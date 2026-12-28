@@ -432,8 +432,52 @@ describe('cleo resume leads with the typed handoff (T15646)', () => {
     }
   });
 
+  it('preserves a goal through projections and invalidates the lead cursor on goal progress alone', async () => {
+    const runtime = await import('../../goal/runtime.js');
+    const { computeBriefing } = await import('../briefing.js');
+    const { capEnvelopeData } = await import('../../dispatch/mvi-projection.js');
+    const goal = {
+      goal: 'release',
+      runId: 'same-project',
+      status: 'running',
+      proven: 4,
+      total: 5,
+      counts: { pass: 4, fail: 1 },
+      updatedAt: 123,
+      next: { id: 'C5', status: 'fail', statement: 'Check the review' },
+      read: 'cleo goal status',
+    } as const;
+    const get = vi.spyOn(runtime, 'readResumeGoal').mockResolvedValue(goal);
+    const view = await read();
+    expect(view).toMatchObject({
+      goal,
+      savedNextAction: ACTION,
+      blockers: BLOCKERS,
+      transferAuthorized: false,
+    });
+    expect(bytes(view)).toBeLessThanOrEqual(8192);
+    const board = await readResumeLead(root, false, true);
+    expect(board.goal).toEqual(goal);
+    expect(board.recheckCursor).toBeTruthy();
+    expect(view?.cursor).toBe(board.recheckCursor);
+    const brief = await computeBriefing(root, { prs: false });
+    const page = capEnvelopeData(
+      { ...brief, padding: 'x'.repeat(9000) },
+      { fullView: 'cleo briefing --full' },
+    );
+    expect(page.capped).toBe(true);
+    expect(page.data).toMatchObject({ resume: { goal } });
+    get.mockResolvedValue({ ...goal, status: 'paused', updatedAt: 124 });
+    const after = await readResumeLead(root, false, true);
+    expect(after.recheckCursor).toBeTruthy();
+    expect(after.recheckCursor).not.toBe(board.recheckCursor);
+    get.mockResolvedValue({ status: 'unknown', read: 'cleo goal status' });
+    expect((await read())?.cursor).toBeNull();
+  });
+
   it('prints action, blockers, PR, directives and named tasks under 4 KB on a 3477-task store', async () => {
     const view = await read();
+    expect(view?.goal).toEqual({ status: 'none' });
     expect(view).toMatchObject({
       savedNextAction: ACTION,
       status: 'checked',

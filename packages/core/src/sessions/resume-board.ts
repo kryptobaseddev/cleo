@@ -956,6 +956,7 @@ export async function readLeadHeadPage(root: string, cursor: string) {
  */
 export interface ResumeLeadBoard
   extends Omit<LeadSnapshot, 'mcp' | 'next' | 'withheldRead' | 'prCheck'> {
+  goal?: ResumeSummary['goal'];
   roots: Array<LeadSnapshot['roots'][number] & { historicalWarning?: string }>;
   cloud?: string;
   /** The saved action and holds when the evidence behind them no longer matches. Never verified. */
@@ -1144,7 +1145,8 @@ export async function readResumeLead(
     );
   };
   const finishQuotes = async (page: ResumeLeadBoard): Promise<ResumeLeadBoard> => {
-    const result = await withChecks(page);
+    const checked = await withChecks(page);
+    const result = fitLeadAddition(checked, limit, { ...checked, goal: read.goal });
     const expanded = { ...result, cloud: cloud.text };
     const projected =
       Buffer.byteLength(JSON.stringify(expanded)) + (cloud.ageReserve ?? 0) <= limit
@@ -1393,6 +1395,13 @@ async function readLeadWithWait(
     recheckCursor =
       'lead.' +
       hash('sha256', JSON.stringify([recheckCursor, cloud.key ?? cloud.text]), 'base64url');
+  }
+  // A goal can change without a single task, note or PR changing.
+  if (recheckCursor && read.goal.status !== 'none') {
+    recheckCursor =
+      read.goal.status === 'unknown'
+        ? null
+        : 'lead.' + hash('sha256', JSON.stringify([recheckCursor, read.goal]), 'base64url');
   }
   const changes = read.check?.prChanges;
   const headChanges =
@@ -1787,6 +1796,7 @@ async function readLeadBoard(
     changes: input.changes,
     anchors: input.a,
     cloud: input.cloud,
+    goal: input.goal,
     governed: governed?.summary,
     plain,
     pages: input.pages,
@@ -2411,7 +2421,7 @@ async function leadInputs(
   // A dead seat can no longer attest a native wait. Pending decisions survive it.
   const questions = openOwnerQuestionIds(db);
   const bindings = await readCheckpointBindings(projectRoot, Date.parse(now), found, waitSeat);
-  const [live, cloud] = await Promise.all([
+  const [live, cloud, goal] = await Promise.all([
     prs
       ? readLeadPrHeads(
           projectRoot,
@@ -2424,6 +2434,7 @@ async function leadInputs(
     import('../cloud/project-sync-receipt.js')
       .then(({ projectSyncHint }) => projectSyncHint(projectRoot, db))
       .catch((): ProjectSyncHint => ({ text: 'Project sync unknown. Check cleo cloud status.' })),
+    import('../goal/runtime.js').then(({ readResumeGoal }) => readResumeGoal(projectRoot)),
   ]);
   const notice = unboundLeadNotice(seat.incumbent);
   const rootIds = [a.source, ...a.roots].flatMap((r) => (r?.task ? [r.task.id] : []));
@@ -2461,6 +2472,7 @@ async function leadInputs(
     waitSeat,
     live,
     cloud,
+    goal,
     ...checkpointEvidence(bindings, live),
     saved,
     open: stateCounts(
@@ -3905,6 +3917,8 @@ async function leadResumeView(
     ? saved.savedNextAction
     : handoff.success && 'historicalContext' in handoff.data && handoff.data.historicalContext;
   const uncut: LeadViewSource = {
+    // An empty store must never displace a PR head, hold or directive.
+    ...(read.goal.status !== 'none' && { goal: read.goal }),
     ...(notice && { notice }),
     ...(board.duplicateSessions && {
       duplicateSessions: board.duplicateSessions,
@@ -4231,11 +4245,12 @@ function withRetiredHolds(view: ResumeLeadView, since?: ResumeRetiredHolds): Res
 
 function finishLeadView(
   view: ResumeLeadView,
-  { cloud, pages }: Awaited<ReturnType<typeof readLeadWithWait>>,
+  { cloud, pages, goal }: Awaited<ReturnType<typeof readLeadWithWait>>,
 ): ResumeLeadView {
   const { budget, ...body } = view;
   const limit = budget.limitBytes - 48 - (cloud.ageReserve ?? 0);
   let fitted = fitLeadAddition(body, limit, { ...body, cloud: cloud.text });
+  if (goal.status === 'none') fitted = fitLeadAddition(fitted, limit, { ...fitted, goal });
 
   // Finish only the latest pinned warning, after workers, PR heads and sync have taken their space.
   for (const item of body.omitted ?? []) {
@@ -4777,6 +4792,7 @@ async function summarize(
     ? await (await import('./orphan-recovery.js')).readHeldWork(projectRoot)
     : {};
   const summary: ResumeSummary = {
+    goal: await (await import('../goal/runtime.js')).readResumeGoal(projectRoot),
     ...held,
     projectAnchors: {
       ...anchors,

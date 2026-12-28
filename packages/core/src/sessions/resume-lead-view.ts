@@ -414,6 +414,7 @@ function build(
         ? { ...prs, heads: heads.slice(0, kept.heads) }
         : prs,
     incumbent: source.incumbent,
+    goal: source.goal,
     transferAuthorized: false,
     ...(recovery && {
       recovery: {
@@ -772,6 +773,7 @@ export function leadViewIncomplete(view: ResumeLeadView): string[] {
   if (view.incumbent.state !== 'live') gaps.add('incumbent');
   if (!view.cursor) gaps.add('cursor');
   if (view.pendingQuestions?.count === null) gaps.add('owner questions');
+  if (view.goal?.status === 'unknown') gaps.add('goal');
   if (view.changedSinceSave?.count === null) gaps.add('decision changes');
   if (view.reviewChildTasks === 'incomplete' || view.reviewChildTasks?.more)
     gaps.add('child task updates');

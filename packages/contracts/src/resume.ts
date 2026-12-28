@@ -10,6 +10,7 @@
  */
 
 import type { BrainSourceConfidence } from './brain.js';
+import type { GoalRuntimeCriterion, GoalRuntimeRunStatus } from './goal-runtime.js';
 import type {
   SessionBackgroundJobStatus,
   SessionEndResult,
@@ -1028,6 +1029,8 @@ export interface DuplicateSessionReport {
  * the lead role.
  */
 export interface ResumeLeadView extends DuplicateSessionReport {
+  /** Project evidence only. A running goal does not authorize action. */
+  goal?: ResumeGoal;
   /** Descendants updated since the checkpoint second, newest first. Read the named tasks for evidence only. */
   reviewChildTasks?: { ids: string[]; more?: true } | 'incomplete';
   /** Last local project transfer when space permits. A restore is always unverified here. */
@@ -1615,11 +1618,30 @@ export interface ResumeLeadCheckpointAge extends ResumeCheckpointFreshness {
   recovery: ResumeLeadCheckpointRecovery | Pick<ResumeLeadCheckpointRecovery, 'read'>;
 }
 
+/** Latest project goal across harnesses. Proof counts cover goal criteria, not linked tasks. */
+export type ResumeGoal =
+  | { status: 'none' }
+  | { status: 'unknown'; read: 'cleo goal status' }
+  | {
+      status: Exclude<GoalRuntimeRunStatus, 'none'>;
+      goal: string;
+      runId: string;
+      proven: number;
+      total: number;
+      counts: Record<string, number>;
+      updatedAt: number;
+      /** First unproven criterion to inspect. Read the full status for long statements and holds. */
+      next?: Pick<GoalRuntimeCriterion, 'id' | 'status'> & { statement?: string };
+      read: 'cleo goal status';
+    };
+
 /**
  * The compact board summary `cleo briefing` and `cleo session start` carry by
  * default: whole-store counts, the work to pick up and checkpoint drift when available.
  */
 export interface ResumeSummary {
+  /** Project evidence only, even when another harness started the run. */
+  goal?: ResumeGoal;
   /** Last durable lead checkpoint age and bounded recovery preview, when one exists. */
   leadCheckpoint?: ResumeLeadCheckpointAge;
   /** Registered process state and intentional restart holds, when present. */

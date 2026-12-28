@@ -133,6 +133,56 @@ function liveGoal(cleo = '', statements = ['s']): void {
 }
 
 describe('goal status in-process (T15534)', () => {
+  it('recovers project proof and the next criterion in briefing and resume without a rollup subprocess', async () => {
+    const { computeBriefing } = await import('../../sessions/briefing.js');
+    const { computeFittedResumeBoard } = await import('../../sessions/resume-board.js');
+    liveGoal('cleo: {epics: [T1]}', ['Recover the release evidence', 'Second']);
+    const installed = runtime('exports');
+    vi.stubEnv('PATH', installed.PATH);
+    const sentinel = join(aux, 'invoked');
+    const external = join(aux, 'external');
+    script(external, `#!/bin/sh\ntouch "${sentinel}"\nexit 1\n`);
+    vi.stubEnv('OCGOAL_CLEO_BIN', external);
+    const brief = await computeBriefing(root, { prs: false });
+    const { board } = await computeFittedResumeBoard(root, {
+      prs: false,
+      mbx: false,
+      reconcile: false,
+    });
+    expect(existsSync(sentinel)).toBe(false);
+    expect(brief.resume?.goal).toMatchObject({
+      goal: 'ship-a',
+      runId: expect.any(String),
+      status: 'running',
+      proven: 0,
+      total: 2,
+      counts: { unknown: 2 },
+      next: { id: 'C1', status: 'unknown', statement: 'Recover the release evidence' },
+      read: 'cleo goal status',
+    });
+    expect(board.summary?.goal).toEqual(brief.resume?.goal);
+  });
+
+  it('keeps a long multibyte criterion recoverable without quoting a partial instruction', async () => {
+    const { readResumeGoal } = await import('../runtime.js');
+    liveGoal('', ['Δ'.repeat(260)]);
+    const goal = await readResumeGoal(root, runtime('exports'));
+    expect(goal).toMatchObject({ next: { id: 'C1', status: 'unknown' }, read: 'cleo goal status' });
+    expect(goal).not.toHaveProperty('next.statement');
+    expect(Buffer.byteLength(JSON.stringify(goal))).toBeLessThanOrEqual(384);
+  });
+
+  it('distinguishes no project goal from a runtime with no in-process read', async () => {
+    const { computeResumeSummary } = await import('../../sessions/resume-board.js');
+    expect((await computeResumeSummary(root, false)).goal).toEqual({ status: 'none' });
+    liveGoal();
+    vi.stubEnv('PATH', runtime('older').PATH);
+    expect((await computeResumeSummary(root, false)).goal).toEqual({
+      status: 'unknown',
+      read: 'cleo goal status',
+    });
+  });
+
   it('reports the same JSON as the spawned bin, including the CLEO rollup read from core', async () => {
     await seedTasks(env.accessor, [
       { id: 'T1', title: 'Epic', type: 'epic', status: 'active' },

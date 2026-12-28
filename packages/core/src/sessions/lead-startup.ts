@@ -2,7 +2,8 @@
  * Passive startup evidence retained by a host, independently of model tool selection.
  * @task T15596
  */
-import type { ResumeLeadRead } from '@cleocode/contracts/resume.js';
+import { GOAL_RUN_STATES, RESUME_GOAL_BYTES } from '@cleocode/contracts/goal-runtime.js';
+import type { ResumeGoal, ResumeLeadRead } from '@cleocode/contracts/resume.js';
 import type { ResolvedProject } from '@cleocode/paths';
 import { readDeclaredProjectIdentity } from '@cleocode/paths';
 import { z } from 'zod';
@@ -67,6 +68,36 @@ const harnessJobs = z.object({
 // Accept counts only. A malformed local observation is a coverage gap, never
 // a reason to discard STOPs or to project arbitrary diagnostics into a prompt.
 const count = z.number().int().nonnegative();
+const goalRead = z.literal('cleo goal status');
+const goal: z.ZodType<ResumeGoal> = z
+  .discriminatedUnion('status', [
+    z.object({ status: z.literal('none') }),
+    z.object({ status: z.literal('unknown'), read: goalRead }),
+    z.object({
+      status: z.enum(GOAL_RUN_STATES),
+      goal: z.string().min(1),
+      runId: z.string().min(1),
+      proven: count,
+      total: count,
+      counts: z.record(z.string(), count),
+      updatedAt: count,
+      next: z
+        .object({
+          id: z.string().min(1),
+          status: z.string().min(1),
+          statement: z.string().optional(),
+        })
+        .optional(),
+      read: goalRead,
+    }),
+  ])
+  .refine(
+    (row) =>
+      Buffer.byteLength(JSON.stringify(row)) <= RESUME_GOAL_BYTES &&
+      (!('counts' in row) ||
+        ((row.counts['pass'] ?? 0) === row.proven &&
+          Object.values(row.counts).reduce((a, b) => a + b, 0) === row.total)),
+  );
 const DECISION_ID = /^D[\w-]+$/;
 const runs = z
   .object({
@@ -92,6 +123,7 @@ const runs = z
   })
   .refine((row) => row.unregistered <= row.active + row.waiting + row.unknown);
 const board = observation.extend({
+  goal: goal.optional().catch({ status: 'unknown', read: 'cleo goal status' }),
   governed: runs.nullish().catch(null),
   reviewChildTasks: z
     .object({
@@ -262,6 +294,7 @@ function projectEvidence(value: Board) {
   if (!data.continuation) incomplete.push('continuation');
   if (!data.roots.length) incomplete.push('roots');
   if (data.pendingQuestions?.count === null) incomplete.push('owner questions');
+  if (data.goal?.status === 'unknown') incomplete.push('goal');
   if (data.changedSinceSave?.count === null) incomplete.push('decision changes');
   if (!recheckCursor) incomplete.push('cursor');
   const { head, liveness, state } = data.incumbent;
