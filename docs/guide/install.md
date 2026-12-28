@@ -11,7 +11,7 @@ CLEO is the AI-native development orchestration platform by Cleocode.
 ## One-liner (macOS / Linux)
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/kryptobaseddev/cleocode/main/scripts/install.sh | sh
+curl -fsSL https://raw.githubusercontent.com/kryptobaseddev/cleo/main/scripts/install.sh | sh
 ```
 
 The installer:
@@ -47,7 +47,7 @@ sh scripts/install.sh --skip-wizard
 Open PowerShell 5.1+ or PowerShell 7+ (as your user — no administrator required in most cases):
 
 ```powershell
-iwr -useb https://raw.githubusercontent.com/kryptobaseddev/cleocode/main/scripts/install.ps1 | iex
+iwr -useb https://raw.githubusercontent.com/kryptobaseddev/cleo/main/scripts/install.ps1 | iex
 ```
 
 Or run locally:
@@ -88,7 +88,7 @@ Re-run any of the above commands. The installer is idempotent — re-running upg
 ```sh
 cleo          # open the TUI (first run launches the setup wizard)
 cleo --help   # command reference
-cleo login    # connect your Anthropic account
+cleo login    # sign in to Cleo Nexus or connect an LLM provider
 ```
 
 ## Background maintenance (the steward)
@@ -146,13 +146,13 @@ schtasks /Delete /TN "CLEO\maintain" /F   # uninstall
 Your npm global bin directory is not in `PATH`. Find it:
 
 ```sh
-npm bin -g
+echo "$(npm prefix -g)/bin"   # on Windows: npm prefix -g
 ```
 
 Add the output to your shell's `PATH` in `~/.bashrc` / `~/.zshrc`:
 
 ```sh
-export PATH="$(npm bin -g):$PATH"
+export PATH="$(npm prefix -g)/bin:$PATH"
 ```
 
 Open a new terminal and retry.

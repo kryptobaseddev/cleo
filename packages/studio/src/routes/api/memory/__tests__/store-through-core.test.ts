@@ -31,6 +31,7 @@ import { withStudioProjectScope } from '$lib/server/cleo-home.js';
 import type { ProjectContext } from '$lib/server/project-context.js';
 import { POST as decisionPOST } from '../decision-store/+server.js';
 import { POST as learningPOST } from '../learning-store/+server.js';
+import { GET as learningsGET } from '../learnings/+server.js';
 import { POST as patternPOST } from '../pattern-store/+server.js';
 import { POST as verifyPOST } from '../verify/+server.js';
 
@@ -333,6 +334,19 @@ describe('refusals (T16184)', () => {
         notLinked: [{ kind: 'task', id: 'T999' }, NO_SESSION],
       });
     }
+  });
+
+  it('finds a stored learning by its tag', async () => {
+    await post(learningPOST, { ...learning, applicableTypes: ['storage'] });
+    const event = {
+      locals: { projectCtx: context(shown) },
+      url: new URL('http://localhost/api/memory/learnings?q=storage'),
+    };
+    const list = await learningsGET(event as never);
+    expect(await list.json()).toMatchObject({
+      filtered: 1,
+      learnings: [{ insight: TEXT, applicableTypes: ['storage'] }],
+    });
   });
 
   it('answers 422 when core turns a learning down', async () => {

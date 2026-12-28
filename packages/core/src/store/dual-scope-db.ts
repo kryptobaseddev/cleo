@@ -76,6 +76,7 @@ import {
 } from './exodus/abort-events.js';
 import type { ExodusOnOpenPreparation } from './exodus/on-open.js';
 import { installExodusWriteGuard, peekExodusWriteGuard } from './exodus/write-guard.js';
+import { readMigrationFilesCached } from './migration-files.js';
 import {
   ForeignKeysNotRestoredError,
   lineageAtHead,
@@ -125,6 +126,8 @@ import {
 } from './sync/trigger-classes.js';
 import { assertWriterVersion } from './sync/writer-version.js';
 import {
+  assertNoPendingMigrationsForWorktreeBuild,
+  assertSchemaChangesAllowed,
   explainSchemaWriteDenial,
   installSchemaWriteGuard,
   storeOutsideTestIsolation,
@@ -1044,6 +1047,26 @@ export function assertHandleForeignKeys(nativeDb: DatabaseSync): void {
 }
 
 /**
+ * Refuse a build that may not change this store's schema when the open would
+ * migrate it or rewrite an owned trigger. Runs before the cold-open lease,
+ * whose bootstrap creates tables in an old store, so a refused store is left
+ * as it is.
+ *
+ * @task T16107
+ */
+function assertOpenMayChangeSchema(
+  scope: DualScope,
+  nativeDb: DatabaseSync,
+  migrationsFolder: string,
+): void {
+  assertNoPendingMigrationsForWorktreeBuild(nativeDb, readMigrationFilesCached(migrationsFolder));
+  if (scope !== 'project') return;
+  assertSchemaChangesAllowed(nativeDb, 'Owned triggers to rewrite', () =>
+    verifyOwnedTriggers(nativeDb).map((finding) => finding.name),
+  );
+}
+
+/**
  * The cold-open schema pass of a consolidated store, under the cold-open
  * lease (journal spec §2.3a, §3.5 Rule 4; T12796, T12809, T12819):
  *
@@ -1391,6 +1414,7 @@ async function openDedicatedDualScopeDb(
     const db = drizzle({ client: nativeDb }) as NodeSQLiteDatabase<any>;
 
     const migrationsFolder = resolveCorePackageMigrationsFolder(migrationsSetName(scope));
+    assertOpenMayChangeSchema(scope, nativeDb, migrationsFolder);
 
     // ── Cold-open lease (F4 · T12036) ──────────────────────────────────────
     // Dedicated opens also serialize their cold-open migrations through the same
@@ -1700,6 +1724,7 @@ export async function openDualScopeDbAtPath(
 
       // Resolve the migrations folder for this scope.
       const migrationsFolder = resolveCorePackageMigrationsFolder(migrationsSetName(scope));
+      assertOpenMayChangeSchema(scope, nativeDb, migrationsFolder);
 
       // ── Seam 0 — cold-open critical section (THE T5158 HEAL · T11627 ST-3) ────
       // Lease the migrate/reconcile cold-open write-txn against the just-opened
