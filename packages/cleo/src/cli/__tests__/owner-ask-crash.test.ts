@@ -222,12 +222,107 @@ it.each([
   expect(await listOpenOwnerQuestions(fixture.tempDir)).toEqual([]);
 });
 
-it('warns and allows a main session with no CLEO binding without writing a decision', async () => {
+it('T16104 keeps the unassigned dialog through a cold read and accepts only its own callback', async () => {
+  const root = fixture.tempDir;
   vi.stubEnv('CLEO_SESSION_ID', undefined);
+  const exact = { [question.question]: 'Ship' };
+  expect(await preToolUse()).toBe(0);
+  await closeAllDatabases();
+  const [open] = await listOpenOwnerQuestions(root);
+  expect(open).toMatchObject({
+    question: question.question,
+    conversationId: native,
+    binding: 'unassigned',
+    taskId: null,
+    taskSource: 'none',
+    askedAt: expect.any(String),
+  });
+  const decisionId = open!.decisionId;
+  expect(await readResumeLead(root, false)).toMatchObject({
+    pendingQuestions: { count: 1, read: `cleo ask show ${decisionId}` },
+  });
+  await expect(
+    answerOwner(root, { decisionId, via: 'ask-tool', option: 'Ship' }),
+  ).rejects.toThrow();
+  expect(await postToolUse(exact, [question], 'wrong-call')).toMatch(/pending/);
+  expect(
+    await parkAskToolQuestions(
+      root,
+      { ...process.env, CLAUDE_CODE_SESSION_ID: 'other' },
+      'toolu_ask',
+      { questions: [question] },
+    ),
+  ).toBe(true);
+  expect(await listOpenOwnerQuestions(root)).toHaveLength(2);
+  expect(await postToolUse(exact)).toBe('');
+  await closeAllDatabases();
+  expect(await showOwnerQuestion(root, decisionId)).toMatchObject({
+    id: decisionId,
+    conversationId: native,
+    binding: 'unassigned',
+    askedAt: open!.askedAt,
+    sessionId: null,
+    answer: { option: 'Ship' },
+    via: 'ask-tool',
+  });
+  expect(await listOpenOwnerQuestions(root)).toMatchObject([{ conversationId: 'other' }]);
+  expect(await postToolUse(exact)).toMatch(/pending/);
+});
+
+it('T16104 leaves an interrupted unassigned question open and never accepts a child', async () => {
+  vi.stubEnv('CLEO_SESSION_ID', undefined);
+  expect(await preToolUse()).toBe(0);
+  await runDialog('Interrupt');
+  expect(await postToolUse({ [question.question]: 'Wait' })).toMatch(/pending/);
+  vi.stubEnv('CLEO_AGENT_ROLE', 'subagent');
+  expect(await preToolUse([{ ...question, question: 'Child prompt' }])).toBe(2);
+  expect(await listOpenOwnerQuestions(fixture.tempDir)).toMatchObject([{ conversationId: native }]);
+});
+
+it('T16104 a project identity mismatch blocks display and gives the model a recovery command', async () => {
+  vi.stubEnv('CLAUDE_CODE_SESSION_ID', 'wrong-conversation');
   const result = await runDialog('PreToolUse');
-  expect(result.code).toBe(0);
-  expect(result.message).toMatch(/warning/);
+  expect(result.code).toBe(2);
+  expect(result.message).toContain('cleo ask <taskId> --request');
   expect(await listOpenOwnerQuestions(fixture.tempDir)).toEqual([]);
+});
+
+it.each([
+  true,
+  false,
+])('T16182 reads header or text without parking the named task (bound %s)', async (bound) => {
+  if (!bound) vi.stubEnv('CLEO_SESSION_ID', undefined);
+  const root = fixture.tempDir;
+  await seedTasks(fixture.accessor, [{ id: 'T011' }, { id: 'T012' }]);
+  const before = await fixture.accessor.loadSingleTask('T011');
+  const first = { ...question, header: 'T011', question: 'Which box size do we order?' };
+  const second = { ...question, question: 'For T011, which tape for T011?' };
+  const both = { ...question, header: 'T012', question: 'What about T011?' };
+  const missing = { ...question, question: 'Check T404 or AT011?' };
+  const questions = [first, second, both, missing];
+  expect(await preToolUse(questions)).toBe(0);
+  const { board } = await computeFittedResumeBoard(root, {
+    prs: false,
+    mbx: false,
+    gitPage: false,
+  });
+  for (const q of questions) {
+    const named = q === first || q === second;
+    const item = board.ownerInput!.find((r) => r.question === q.question)!;
+    expect(item).toMatchObject({
+      taskId: named ? 'T011' : null,
+      taskSource: named ? 'text' : 'none',
+    });
+    expect(await showOwnerQuestion(root, item.decisionId)).toMatchObject({
+      task: item.taskId,
+      taskSource: named ? 'text' : 'none',
+    });
+  }
+  expect(
+    await postToolUse(Object.fromEntries(questions.map((q) => [q.question, 'Wait'])), questions),
+  ).toBe('');
+  expect(await listOpenOwnerQuestions(root)).toHaveLength(0);
+  expect(await fixture.accessor.loadSingleTask('T011')).toEqual(before);
 });
 
 it('keeps a cancelled question open even if a late answer arrives for that call', async () => {

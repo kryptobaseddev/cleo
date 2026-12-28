@@ -1339,7 +1339,7 @@ async function observeQuestion(stdin: string, io: HookIo, atStop = false) {
         io.writeStderr('CLEO warning: no owner questions supplied. Opening without saving.\n');
     } catch {
       io.writeStderr(
-        'CLEO could not save the owner question. Check the request with cleo ask before retrying.\n',
+        "CLEO could not save the owner question. Check cleo briefing for an existing receipt. If absent, use cleo ask <taskId> --request '<question JSON>' on the intended task.\n",
       );
       return 'blocked';
     }
@@ -1390,10 +1390,19 @@ async function runAskEnforce(rest: readonly string[], io: HookIo): Promise<numbe
       const observed = await observeQuestion(stdin, io);
       if (rest.includes('--park')) {
         if (observed === 'unbound') {
+          const { getProjectRoot } = await import('@cleocode/core/paths.js');
+          try {
+            getProjectRoot(io.env.CLAUDE_PROJECT_DIR || io.cwd);
+          } catch {
+            io.writeStderr(
+              'CLEO warning: main session or ask tool unavailable. Opening without saving the question.\n',
+            );
+            return 0;
+          }
           io.writeStderr(
-            'CLEO warning: main session or ask tool unavailable. Opening without saving the question.\n',
+            "CLEO could not identify the main conversation or its question tool. The question was not saved. Use cleo ask <taskId> --request '<question JSON>' on the intended task.\n",
           );
-          return 0;
+          return 2;
         }
         if (observed === 'child')
           io.writeStderr('Subagents must relay owner questions to the main session.\n');
@@ -1407,7 +1416,12 @@ async function runAskEnforce(rest: readonly string[], io: HookIo): Promise<numbe
     if (answer.stderr !== '') io.writeStderr(answer.stderr);
     return answer.exitCode;
   } catch (err) {
-    if (rest.includes('--park')) return 2;
+    if (rest.includes('--park')) {
+      io.writeStderr(
+        "CLEO could not confirm the question write. Check cleo briefing, then use cleo ask <taskId> --request '<question JSON>' only if absent.\n",
+      );
+      return 2;
+    }
     io.writeStderr(
       `[cleo hook] ask-enforce skipped: ${err instanceof Error ? err.message : String(err)}\n`,
     );

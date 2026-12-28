@@ -252,6 +252,11 @@ export interface ResumeMergeOrder {
 
 /** An open owner question parking a task. */
 export interface ResumeOwnerItem {
+  /** A task in the prompt is context only and was not parked by the hook. */
+  taskSource?: 'text' | 'none';
+  /** A conversation with no CLEO session, never a delegated seat. */
+  binding?: 'unassigned';
+  conversationId?: string;
   /** The question's decision id (answer with `cleo ask answer`). */
   decisionId: string;
   /** The parked task. */

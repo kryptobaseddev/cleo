@@ -636,7 +636,12 @@ describe('runHookCli', () => {
     expect(park).not.toHaveBeenCalled();
   });
 
-  it('T15872 warns and allows an unbound main session, mismatched identity or unavailable tool', async () => {
+  it('T15872 warns and allows an unmatched dialog outside a CLEO project', async ({
+    onTestFinished,
+  }) => {
+    vi.stubEnv('CLEO_ROOT', undefined);
+    vi.stubEnv('CLEO_DIR', undefined);
+    onTestFinished(() => vi.unstubAllEnvs());
     const event = {
       session_id: 'fixture',
       hook_event_name: 'PreToolUse',

@@ -87,8 +87,15 @@ export interface OwnerAnswerInput {
   readonly source?: string;
 }
 
+/** A native question may identify a task without parking it or claiming its session. */
+interface NativeQuestionSource {
+  readonly taskSource?: 'text' | 'none';
+  readonly binding?: 'unassigned';
+  readonly conversationId?: string;
+}
+
 /** An open owner question, as `cleo briefing` lists it. */
-export interface OpenOwnerQuestion {
+export interface OpenOwnerQuestion extends NativeQuestionSource {
   /** The question's D-record id. */
   readonly decisionId: string;
   /** The parked task. */
@@ -143,7 +150,9 @@ export interface AnswerOwnerResult {
 }
 
 /** Result of {@link showOwnerQuestion} (`cleo ask show`, T15597). */
-export interface ShowOwnerQuestionResult {
+export interface ShowOwnerQuestionResult extends NativeQuestionSource {
+  /** Time on the native question receipt. */
+  readonly askedAt?: string;
   /** The question's D-record id. */
   readonly id: string;
   /** The task it parked, or null when it parked none. */
@@ -265,7 +274,7 @@ async function storeOwnerQuestion(
     rationale: [
       `Recommended: ${request.recommended.trim()}.`,
       `${ASKED_BY}${session ?? 'none'}${agent ? ` (agent ${agent})` : ''}.`,
-      ...(taskId === null ? [UNPARKED_MARK] : []),
+      ...(taskId === null || subject.startsWith('ask-tool') ? [UNPARKED_MARK] : []),
     ].join(' '),
     confidence: 'medium',
     outcome: 'pending',
@@ -311,6 +320,7 @@ const nativeQuestions = z.object({
     .array(
       z.object({
         question: z.string(),
+        header: z.string().optional(),
         options: z.array(z.object({ label: z.string(), description: z.string() })),
       }),
     )
@@ -341,26 +351,49 @@ async function askToolContext(cwd: string, env: Env, callId?: string) {
     // @sync-invariant none:local-only only a main session may put a question to the owner
     throw new CleoError(ExitCode.AUTONOMOUS_BOUNDARY, 'Subagents must relay owner questions');
   }
+  const conversation = env.CLAUDE_CODE_SESSION_ID;
   if (
-    !session ||
-    session.status !== 'active' ||
-    !env.CLAUDE_CODE_SESSION_ID ||
-    (env.CLEO_SESSION_ID && env.CLEO_SESSION_ID !== session.id)
+    !conversation ||
+    !/^[A-Za-z0-9_.:-]{1,160}$/.test(conversation) ||
+    (session && session.status !== 'active') ||
+    (env.CLEO_SESSION_ID && env.CLEO_SESSION_ID !== session?.id)
   )
     return null;
   const { getTaskAccessor } = await import('../store/data-accessor.js');
   // A cold brain bind can require its own schema lease before BEGIN IMMEDIATE.
   if (callId) await getBrainAccessor(root);
   // Claude asks serially. A new call or resumed session invalidates the old callback.
-  const key =
-    'owner_ask:' + hash('sha256', JSON.stringify([session.id, env.CLAUDE_CODE_SESSION_ID]));
-  const call = hash('sha256', JSON.stringify([session.resumeCount ?? 0, callId]));
-  return { root, key, call, sessionId: session.id, accessor: await getTaskAccessor(root) };
+  const sessionId = session?.id ?? null;
+  const key = 'owner_ask:' + hash('sha256', JSON.stringify([sessionId, conversation]));
+  const call = hash('sha256', JSON.stringify([session?.resumeCount ?? 0, callId]));
+  return {
+    root,
+    key,
+    call,
+    sessionId,
+    unassigned: sessionId === null ? conversation : undefined,
+    accessor: await getTaskAccessor(root),
+  };
 }
 
-function matchesQuestion(row: BrainDecisionRow, sessionId: string, request: OwnerQuestionRequest) {
+function nativeSource(row: BrainDecisionRow): NativeQuestionSource | undefined {
+  const match = /^Owner question on ask-tool(?:@([A-Za-z0-9_.:-]{1,160}))? \(/.exec(row.decision);
+  if (!match) return undefined;
+  return {
+    taskSource: row.contextTaskId ? 'text' : 'none',
+    ...(match[1] && { binding: 'unassigned' as const, conversationId: match[1] }),
+  };
+}
+
+function matchesQuestion(
+  row: BrainDecisionRow,
+  sessionId: string | null,
+  request: OwnerQuestionRequest,
+  unassigned?: string,
+) {
   return (
     row.recorderSessionId === sessionId &&
+    nativeSource(row)?.conversationId === unassigned &&
     row.contextPhase === OWNER_QUESTION_PHASE &&
     row.confirmationState === 'proposed' &&
     questionText(row) === request.question &&
@@ -385,8 +418,8 @@ function askToolRequests({ questions }: z.infer<typeof nativeQuestions>) {
  * @param env - Native and CLEO session bindings.
  * @param callId - Provider tool invocation ID.
  * @param input - The question tool input.
- * @returns True for a park, 'empty' for a lifecycle event without questions, false if unbound.
- * @remarks The transaction reuses only exact pending questions from the same session.
+ * @returns True for a saved question, 'empty' for a lifecycle event, false without a project or valid conversation.
+ * @remarks Unassigned dialogs belong only to their native conversation. Text references never park tasks.
  * @example
  * ```ts
  * await parkAskToolQuestions(cwd, process.env, event.tool_use_id, event.tool_input);
@@ -400,7 +433,7 @@ export async function parkAskToolQuestions(cwd: string, env: Env, callId: string
   }
   const context = await askToolContext(cwd, env, callId);
   if (!context) return false;
-  const { root, sessionId, accessor, key, call } = context;
+  const { root, sessionId, unassigned, accessor, key, call } = context;
   const dialog = nativeQuestions.parse(input);
   const requests = askToolRequests(dialog);
   for (const request of requests) validateRequest(request);
@@ -408,13 +441,29 @@ export async function parkAskToolQuestions(cwd: string, env: Env, callId: string
   await accessor.transaction(async (tx) => {
     const pending = await openQuestions(root);
     const ids: string[] = [];
-    for (const request of requests) {
-      const matches = pending.filter((row) => matchesQuestion(row, sessionId, request));
+    for (const [index, request] of requests.entries()) {
+      const header = dialog.questions[index]!.header ?? '';
+      const names = new Set((header + ' ' + request.question).match(/\bT\d+\b/g));
+      const [name] = names;
+      const taskId =
+        names.size === 1 && name && (await accessor.loadSingleTask(name)) ? name : null;
+      const matches = pending.filter(
+        (row) =>
+          matchesQuestion(row, sessionId, request, unassigned) &&
+          (nativeSource(row)
+            ? (row.contextTaskId ?? null) === taskId
+            : !taskId || row.contextTaskId === taskId),
+      );
       if (matches.length > 1) {
         // @sync-invariant none:input-shape identical task parks cannot be disambiguated by a native call
         throw new CleoError(ExitCode.VALIDATION_ERROR, 'Ambiguous owner question');
       }
-      const row = matches[0] ?? (await storeOwnerQuestion(root, 'ask-tool', null, request, env));
+      const subject = unassigned ? 'ask-tool@' + unassigned : 'ask-tool';
+      const row = matches[0] ?? (await storeOwnerQuestion(root, subject, taskId, request, env));
+      if (row.recorderSessionId !== sessionId) {
+        // @sync-invariant none:local-only roll back if a session appeared during capture
+        throw new CleoError(ExitCode.SESSION_UNBOUND, 'Question binding changed');
+      }
       if (!matches.length) pending.push(row);
       ids.push(row.id);
     }
@@ -447,7 +496,7 @@ export async function finishAskToolQuestions(
 ) {
   const context = await askToolContext(cwd, env, callId);
   if (!context) return false;
-  const { root, sessionId, accessor, key, call } = context;
+  const { root, sessionId, unassigned, accessor, key, call } = context;
   // Ordinary Stop events should never acquire a write lock.
   if (!callId && !(await accessor.getMetaValue(key))) return false;
   return accessor.transaction(async (tx) => {
@@ -484,14 +533,14 @@ export async function finishAskToolQuestions(
       const option = result.data.answers[posted.data.questions[index]!.question];
       if (
         !asked ||
-        !matchesQuestion(asked, sessionId, request) ||
+        !matchesQuestion(asked, sessionId, request, unassigned) ||
         !option ||
         !request.options.some((o) => o.label === option)
       ) {
         complete = false;
         continue;
       }
-      await answerOwner(root, { decisionId, option, via: 'ask-tool' }, env);
+      await recordAnswer(root, { decisionId, option, via: 'ask-tool' }, env, undefined, unassigned);
     }
     return complete;
   });
@@ -580,6 +629,17 @@ export async function answerOwner(
   /** Runs `agentmbx`; tests inject it. */
   mbxRunner?: MbxRunner,
 ): Promise<AnswerOwnerResult> {
+  return recordAnswer(projectRoot, input, env, mbxRunner);
+}
+
+// Only finishAskToolQuestions can consume an unassigned receipt after matching the call and dialog.
+async function recordAnswer(
+  projectRoot: string,
+  input: OwnerAnswerInput,
+  env: Env,
+  mbxRunner?: MbxRunner,
+  unassigned?: string,
+): Promise<AnswerOwnerResult> {
   const brain = await getBrainAccessor(projectRoot);
   const asked = await brain.getDecision(input.decisionId);
   if (asked === null || asked.contextPhase !== OWNER_QUESTION_PHASE) {
@@ -607,8 +667,7 @@ export async function answerOwner(
       },
     );
   }
-  // Only a question asked with askOwnerUnparked (machine maintenance, T15069)
-  // parks no task; a task question that lost its task id is still refused.
+  // A maintenance or native question may park no task. Never resume a task just mentioned in text.
   const taskId = asked.contextTaskId ?? null;
   if (taskId === null && !asked.rationale.includes(UNPARKED_MARK)) {
     // @sync-invariant none:input-shape a question whose task is gone is refused before anything is written
@@ -618,20 +677,32 @@ export async function answerOwner(
   const { resolveBoundSessionId, getSessionOwnerAuth } = await import('../store/session-store.js');
   const session = await resolveBoundSessionId(projectRoot, env);
   const agent = env['CLEO_AGENT_ID'] ?? null;
-  await assertMayAnswer(
-    projectRoot,
-    input,
-    asked,
-    session,
-    env,
-    getSessionOwnerAuth,
-    mbxRunner ?? (await import('../orchestrate/agentmbx.js')).runAgentMbx,
-  );
+  if (unassigned) {
+    if (
+      session !== null ||
+      asked.recorderSessionId !== null ||
+      input.via !== 'ask-tool' ||
+      nativeSource(asked)?.conversationId !== unassigned ||
+      env.CLAUDE_CODE_SESSION_ID !== unassigned
+    ) {
+      // @sync-invariant none:local-only a native callback belongs to its original unassigned dialog
+      throw new CleoError(ExitCode.SESSION_UNBOUND, 'Question binding changed');
+    }
+  } else
+    await assertMayAnswer(
+      projectRoot,
+      input,
+      asked,
+      session,
+      env,
+      getSessionOwnerAuth,
+      mbxRunner ?? (await import('../orchestrate/agentmbx.js')).runAgentMbx,
+    );
 
   const { getTaskAccessor } = await import('../store/data-accessor.js');
-  const task =
-    taskId === null ? null : await (await getTaskAccessor(projectRoot)).loadSingleTask(taskId);
-  if (taskId !== null && task === null) {
+  const parked = taskId !== null && !nativeSource(asked);
+  const task = parked ? await (await getTaskAccessor(projectRoot)).loadSingleTask(taskId) : null;
+  if (parked && task === null) {
     // @sync-invariant none:input-shape a question whose task is gone is refused before anything is written
     throw new CleoError(ExitCode.NOT_FOUND, `Task ${taskId} of ${input.decisionId} not found`);
   }
@@ -669,6 +740,10 @@ export async function answerOwner(
     decidedBy: 'owner',
     env,
   });
+  if (unassigned && stored.recorderSessionId !== null) {
+    // @sync-invariant none:local-only roll back if the answer was recorded by a new session
+    throw new CleoError(ExitCode.SESSION_UNBOUND, 'Question binding changed');
+  }
   // storeDecision records the supersedes link but leaves the question as it was;
   // close it here so it stops listing as open and cannot be answered twice.
   await brain.updateDecision(asked.id, {
@@ -677,7 +752,7 @@ export async function answerOwner(
   });
   let resumed: string | null = null;
   let stillBlocked: AnswerOwnerResult['stillBlocked'];
-  if (taskId !== null) {
+  if (parked) {
     // A late answer still belongs in history. Only its own block can be released.
     const { getTaskAccessor } = await import('../store/data-accessor.js');
     const task = await (await getTaskAccessor(projectRoot)).loadSingleTask(taskId);
@@ -918,9 +993,11 @@ export async function showOwnerQuestion(
   const provenance =
     row !== null && chosen !== undefined ? parseAnswerProvenance(row.rationale, chosen) : null;
   const decidedBy = row?.decidedBy === 'council' ? null : (row?.decidedBy ?? null);
+  const source = nativeSource(asked);
   return {
     id: asked.id,
     task: asked.contextTaskId ?? null,
+    ...(source && { ...source, askedAt: asked.createdAt }),
     question: questionText(asked),
     options,
     ...(chosen === undefined
@@ -1108,6 +1185,7 @@ async function openQuestions(projectRoot: string) {
 export async function listOpenOwnerQuestions(projectRoot: string): Promise<OpenOwnerQuestion[]> {
   return (await openQuestions(projectRoot)).map((r) => ({
     decisionId: r.id,
+    ...nativeSource(r),
     taskId: r.contextTaskId ?? null,
     question: questionText(r),
     options: parseOptions(r).map((o) => o.label),
