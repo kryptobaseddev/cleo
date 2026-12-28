@@ -14,4 +14,5 @@ as replaced.
 
 The document is saved first. When the graph write fails, the reply carries a
 `W_DOC_GRAPH_PROJECTION_FAILED` warning, and running the same command again
-finishes it.
+finishes it. A binary update records no version, so the version it replaced is
+not marked, and a `W_DOC_REPLACED_VERSION_UNKNOWN` warning says so.

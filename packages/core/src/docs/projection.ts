@@ -11,7 +11,6 @@ import {
   type DocsProjectionReceipt,
   type DocsProjectionSource,
 } from '@cleocode/contracts/operations/docs';
-import { eq } from 'drizzle-orm';
 import { loadProjectInfo } from '../config/registry.js';
 import { boundedErrorMessage } from '../lib/error-message.js';
 import {
@@ -31,17 +30,11 @@ import {
   observeOperation,
   trackBackgroundOp,
 } from '../store/background-ops.js';
-import { getConduitAttachmentVersion } from '../store/conduit-doc-history.js';
 import { resolveDualScopeDbPath } from '../store/dual-scope-db.js';
 import { getBrainAccessor } from '../store/memory-accessor.js';
-import {
-  conduitAttachments,
-  conduitAttachmentVersions,
-  conduitDocHeads,
-} from '../store/schema/cleo-project/conduit.js';
+import { conduitAttachmentVersions } from '../store/schema/cleo-project/conduit.js';
 import { getDb } from '../store/sqlite.js';
-import { docsAttachments } from '../store/tasks-schema.js';
-import { type DocRef, resolveDocRef } from './slug-rename.js';
+import { type DocRef, listDocRefs, resolveDocRef } from './slug-rename.js';
 
 /**
  * Capture a canonical project identity and one optional-maintenance deadline before storage.
@@ -464,141 +457,163 @@ export async function projectDocumentAttachment(
   };
 }
 
-/** Provenance of the `llmtxt --supersedes--> llmtxt` edge from a document version to the one it replaced. */
+/** Provenance of the `supersedes` edges between document versions, newer to older. */
 const DOCUMENT_VERSION_PROVENANCE = 'docs-version';
 
-/** The content the doc held before its current bytes, from its version history. */
-async function priorContentHash(projectRoot: string, ref: DocRef): Promise<string | undefined> {
-  if (ref.headVersionUid === null) return undefined;
-  const head = await getConduitAttachmentVersion(projectRoot, ref.headVersionUid);
-  // Bytes no version records (a binary update) are newer than the head.
-  if (!head || head.contentHash !== ref.sha256) return head?.contentHash;
-  if (!head.parentVersionUid) return undefined;
-  return (await getConduitAttachmentVersion(projectRoot, head.parentVersionUid))?.contentHash;
-}
-
-/** Whether another doc that is not superseded still has these bytes as its current version. */
-async function isCurrentElsewhere(
-  projectRoot: string,
-  sha256: string,
-  slug: string,
-): Promise<boolean> {
+/**
+ * Make the `supersedes` edges onto a doc's versions, and onto the docs it replaced, match
+ * the store: content is replaced by what followed it on the way to a doc's head and by the
+ * successor of a superseded doc, and content a live doc still holds is not replaced.
+ *
+ * @returns Whether the store records which version the doc's current bytes replaced.
+ */
+async function matchReplacedVersions(projectRoot: string, ref: DocRef): Promise<boolean> {
+  const docs = await listDocRefs(projectRoot);
   const db = await getDb(projectRoot);
-  const heads = await db
-    .select({ slug: conduitAttachments.slug, status: conduitAttachments.lifecycleStatus })
-    .from(conduitDocHeads)
-    .innerJoin(conduitAttachments, eq(conduitAttachments.uid, conduitDocHeads.attachmentUid))
-    .innerJoin(
-      conduitAttachmentVersions,
-      eq(conduitAttachmentVersions.uid, conduitDocHeads.headVersionUid),
-    )
-    .where(eq(conduitAttachmentVersions.contentHash, sha256))
+  const versions = await db
+    .select({
+      uid: conduitAttachmentVersions.uid,
+      docUid: conduitAttachmentVersions.attachmentUid,
+      parentUid: conduitAttachmentVersions.parentVersionUid,
+      sha256: conduitAttachmentVersions.contentHash,
+    })
+    .from(conduitAttachmentVersions)
     .all();
-  const rows = await db
-    .select({ slug: docsAttachments.slug, status: docsAttachments.lifecycleStatus })
-    .from(docsAttachments)
-    .where(eq(docsAttachments.sha256, sha256))
-    .all();
-  return [...heads, ...rows].some(
-    (doc) => doc.slug !== null && doc.slug !== slug && doc.status !== 'superseded',
+  const versionOf = new Map(versions.map((version) => [version.uid, version]));
+  const current = new Map(
+    docs.flatMap((doc) => [
+      [doc.docUid, doc.sha256] as const,
+      ...(doc.ownRow.slug === doc.slug ? [[doc.ownRow.id, doc.sha256] as const] : []),
+    ]),
   );
-}
+  const live = new Set<string>();
+  const replacedBy = new Map<string, Set<string>>();
+  const replace = (older: string, newer: string): void => {
+    if (older === newer) return;
+    replacedBy.set(older, (replacedBy.get(older) ?? new Set<string>()).add(newer));
+  };
+  const own = versions.filter((version) => ref.docUid && version.docUid === ref.docUid);
+  const involved = new Set([ref.sha256, ...own.map((version) => version.sha256)]);
+  for (const doc of docs) {
+    const seen = new Set<string>();
+    let version = doc.headVersionUid ? versionOf.get(doc.headVersionUid) : undefined;
+    while (version?.parentUid && !seen.has(version.parentUid)) {
+      seen.add(version.parentUid);
+      const parent: (typeof versions)[number] | undefined = versionOf.get(version.parentUid);
+      if (parent) replace(parent.sha256, version.sha256);
+      version = parent;
+    }
+    if (doc.meta.lifecycleStatus !== 'superseded') {
+      live.add(doc.sha256);
+      continue;
+    }
+    const { supersededByUid } = doc.meta;
+    const successor =
+      (supersededByUid ? current.get(supersededByUid) : undefined) ??
+      (doc.ownRow.supersededBy ? current.get(doc.ownRow.supersededBy) : undefined);
+    if (successor) replace(doc.sha256, successor);
+    if (successor === ref.sha256) involved.add(doc.sha256);
+  }
 
-/** Write the current version's `supersedes` edge, and drop such an edge onto it when it is live. */
-async function linkReplacedVersion(
-  projectRoot: string,
-  ref: DocRef,
-  replacedSha256: string | undefined,
-): Promise<void> {
-  const nodeId = `llmtxt:${ref.sha256}`;
-  const ensureNode = (sha256: string): Promise<void> =>
-    upsertGraphNode(
+  const accessor = await getBrainAccessor(projectRoot);
+  const ensureNode = async (sha256: string): Promise<string> => {
+    const nodeId = `llmtxt:${sha256}`;
+    const write = { explicit: true, ifAbsent: true };
+    await upsertGraphNode(
       projectRoot,
-      `llmtxt:${sha256}`,
+      nodeId,
       'llmtxt',
       ref.slug,
       0.8,
       sha256,
       { sha256 },
       undefined,
-      { explicit: true, ifAbsent: true },
+      write,
     );
+    return nodeId;
+  };
   await ensureNode(ref.sha256);
-  if (ref.ownRow.lifecycleStatus !== 'superseded') {
-    // A doc that returned to earlier bytes: they are current again, not replaced.
-    const accessor = await getBrainAccessor(projectRoot);
-    for (const edge of await accessor.getPageEdges(nodeId, 'in')) {
-      if (edge.edgeType === 'supersedes' && edge.provenance === DOCUMENT_VERSION_PROVENANCE)
-        await accessor.removePageEdge(edge.fromId, nodeId, 'supersedes');
+  for (const older of involved) {
+    const wanted = new Set<string>();
+    for (const newer of live.has(older) ? [] : (replacedBy.get(older) ?? [])) {
+      const from = await ensureNode(newer);
+      const to = await ensureNode(older);
+      const provenance = DOCUMENT_VERSION_PROVENANCE;
+      await addGraphEdge(projectRoot, from, to, 'supersedes', 1, provenance, undefined, {
+        explicit: true,
+      });
+      wanted.add(from);
+    }
+    for (const edge of await accessor.getPageEdges(`llmtxt:${older}`, 'in')) {
+      if (
+        edge.edgeType === 'supersedes' &&
+        edge.provenance === DOCUMENT_VERSION_PROVENANCE &&
+        !wanted.has(edge.fromId)
+      )
+        await accessor.removePageEdge(edge.fromId, edge.toId, 'supersedes');
     }
   }
-  const replaced =
-    replacedSha256 !== undefined && replacedSha256 !== ref.sha256
-      ? replacedSha256
-      : await priorContentHash(projectRoot, ref);
-  if (replaced === undefined || replaced === ref.sha256) return;
-  if (await isCurrentElsewhere(projectRoot, replaced, ref.slug)) return;
-  await ensureNode(replaced);
-  await addGraphEdge(
-    projectRoot,
-    nodeId,
-    `llmtxt:${replaced}`,
-    'supersedes',
-    1,
-    DOCUMENT_VERSION_PROVENANCE,
-    undefined,
-    { explicit: true },
-  );
+  return ref.docUid
+    ? own.some((version) => version.sha256 === ref.sha256)
+    : ref.ownRow.docVersion === 1;
 }
 
 /**
  * Project a doc's current version into the graph after a committed `docs update` or
- * `docs supersede` (T16080): its node, a `documents` edge per owner, and a `supersedes`
- * edge to the version it replaced, whose own node and edges stay.
+ * `docs supersede` (T16080): its node, the owner edges `docs add` writes, and the
+ * `supersedes` edges the store's version history and successors call for.
  *
  * @param projectRoot - Absolute project root.
- * @param version - The doc's slug, the writer, and the content hash it replaced. Without
- *   the hash the replaced version is read from the doc's version history.
- * @returns Nothing. A failure never throws: the document is already saved, so it is
- *   reported as a `W_DOC_GRAPH_PROJECTION_FAILED` warning on the reply.
- * @remarks Idempotent: only missing owner links are projected, so the same command run
- * again finishes a failed projection.
+ * @param slug - The doc whose current version is projected (live slug or alias).
+ * @param actor - The writer, recorded on the projection job.
+ * @returns Nothing. A failure never throws, since the document is already saved: it is a
+ *   `W_DOC_GRAPH_PROJECTION_FAILED` warning on the reply.
+ * @remarks Everything is worked out from the store, so running it again always reaches
+ * the same graph. A binary update records no version: its replaced version is unknown, and
+ * a `W_DOC_REPLACED_VERSION_UNKNOWN` warning says so instead of an edge that guesses.
  * @example
  * ```ts
- * await projectDocumentVersion(root, { slug: 'my-spec', actor: 'human', replacedSha256 });
+ * await projectDocumentVersion(root, 'my-spec', 'human');
  * ```
  * @task T16080
  */
 export async function projectDocumentVersion(
   projectRoot: string,
-  version: { readonly slug: string; readonly actor: string; readonly replacedSha256?: string },
+  slug: string,
+  actor: string,
 ): Promise<void> {
   const failures: string[] = [];
   try {
-    const ref = await resolveDocRef(projectRoot, version.slug, { quiet: true });
+    const ref = await resolveDocRef(projectRoot, slug, { quiet: true });
     if (!ref) return;
     try {
-      await linkReplacedVersion(projectRoot, ref, version.replacedSha256);
+      if (!(await matchReplacedVersions(projectRoot, ref)))
+        pushWarning({
+          // @sync-invariant none:input-shape the warning only says a replaced version is not recorded; nothing is rejected
+          code: 'W_DOC_REPLACED_VERSION_UNKNOWN',
+          message: `doc '${ref.slug}' has no version record for its current bytes (a binary update records none), so the version they replaced is not marked in the graph.`,
+        });
     } catch (error) {
       failures.push(boundedErrorMessage(error));
     }
-    const accessor = await getBrainAccessor(projectRoot);
-    const linked = new Set(
-      (await accessor.getPageEdges(`llmtxt:${ref.sha256}`, 'out'))
-        .filter((edge) => edge.edgeType === 'documents')
-        .map((edge) => edge.toId),
-    );
+    const nodeId = `llmtxt:${ref.sha256}`;
+    const edges = await (await getBrainAccessor(projectRoot)).getPageEdges(nodeId);
     for (const owner of await createAttachmentStore().listRefs(ref.ownRow.id, projectRoot)) {
       const ownerNode = `${owner.ownerType}:${owner.ownerId}`;
-      if (linked.has(ownerNode)) continue;
-      const capture = await captureDocumentProjection(projectRoot, version.actor, randomUUID());
+      // Both edges, or a run that failed between them would never be finished.
+      if (
+        edges.some((edge) => edge.edgeType === 'documents' && edge.toId === ownerNode) &&
+        edges.some((edge) => edge.edgeType === 'embeds' && edge.fromId === ownerNode)
+      )
+        continue;
+      const capture = await captureDocumentProjection(projectRoot, actor, randomUUID());
       if (capture.status === 'unavailable') {
         failures.push(...capture.outcome.diagnostics);
         break;
       }
       try {
         if (ref.ownRow.sha256 !== ref.sha256) {
-          // The head's bytes are another doc's row, so no attachment binds them to this owner.
+          // The head's bytes are another row, so no attachment binds them to this owner.
           await ensureLlmtxtNodeScoped(capture.context, ref.sha256, ownerNode, ref.slug);
           continue;
         }
@@ -610,9 +625,7 @@ export async function projectDocumentVersion(
           label: ref.slug,
         });
         if (outcome.status !== 'completed')
-          failures.push(
-            `${ownerNode} ${outcome.status}${outcome.jobId ? ` (job ${outcome.jobId})` : ''}: ${outcome.diagnostics.join('; ')}`,
-          );
+          failures.push(`${ownerNode} ${outcome.status}: ${outcome.diagnostics.join('; ')}`);
       } finally {
         capture.context.close();
       }
@@ -625,7 +638,7 @@ export async function projectDocumentVersion(
     // @sync-invariant none:input-shape the warning only reports a graph projection that did not finish; the document write is committed and nothing is rejected
     code: 'W_DOC_GRAPH_PROJECTION_FAILED',
     message:
-      `doc '${version.slug}' is saved, but its graph node and links are incomplete: ${failures.join(' | ')}. ` +
+      `doc '${slug}' is saved, but its graph node and links are incomplete: ${failures.join(' | ')}. ` +
       'Run the same command again to finish them.',
   });
 }

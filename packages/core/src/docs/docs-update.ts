@@ -921,12 +921,7 @@ export async function updateDocBySlug(
     // failed. `supersedeDoc` above projects its own link.
     if (!supersedes) {
       const { projectDocumentVersion } = await import('./projection.js');
-      await projectDocumentVersion(
-        projectRoot,
-        successor !== null
-          ? { slug: successor.slug, actor: attachedBy, replacedSha256: ref.sha256 }
-          : { slug, actor: attachedBy },
-      );
+      await projectDocumentVersion(projectRoot, successor?.slug ?? slug, attachedBy);
     }
     const { readDocHeadVersionUid } = await import('./fetch-result.js');
     const noopHead = await readDocHeadVersionUid(projectRoot, slug);
@@ -1408,11 +1403,7 @@ export async function updateDocBySlug(
   // T16080: the new version's node, owner links and `supersedes` edge, once the
   // head is committed; it never throws.
   const { projectDocumentVersion } = await import('./projection.js');
-  await projectDocumentVersion(projectRoot, {
-    slug,
-    actor: attachedBy,
-    replacedSha256: ref.sha256,
-  });
+  await projectDocumentVersion(projectRoot, slug, attachedBy);
 
   const { readDocHeadVersionUid } = await import('./fetch-result.js');
   const headVersionUid = await readDocHeadVersionUid(projectRoot, slug);

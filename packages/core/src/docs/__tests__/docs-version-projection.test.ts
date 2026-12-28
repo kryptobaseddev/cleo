@@ -14,7 +14,8 @@ import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { drainWarnings } from '../../output.js';
 import { createAttachmentStore } from '../../store/attachment-store.js';
 import { closeAllDatabases, getNativeDb } from '../../store/sqlite.js';
-import { updateDocBySlug } from '../docs-update.js';
+import { recordNewDocIdentity, updateDocBySlug } from '../docs-update.js';
+import { renameDocSlug } from '../slug-rename.js';
 import { supersedeDoc } from '../supersede.js';
 
 const FAILED = 'W_DOC_GRAPH_PROJECTION_FAILED';
@@ -70,8 +71,17 @@ async function update(slug: string, content: string): Promise<string> {
   return res.result.sha256;
 }
 
+/** Refuse new graph edges of the given types until the returned function is called. */
+function refuseEdges(...types: string[]): () => void {
+  const native = getNativeDb(root)!;
+  native.exec(`CREATE TRIGGER refuse_edges BEFORE INSERT ON brain_page_edges
+    WHEN NEW.edge_type IN (${types.map((type) => `'${type}'`).join(',')})
+    BEGIN SELECT RAISE(ABORT, 'edge fault'); END`);
+  return () => native.exec('DROP TRIGGER refuse_edges');
+}
+
 /** The `from -> to` pairs of one edge type between stored graph nodes. */
-function edges(edgeType: 'documents' | 'supersedes'): string[] {
+function edges(edgeType: 'documents' | 'embeds' | 'supersedes'): string[] {
   return getNativeDb(root)!
     .prepare(
       `SELECT e.from_id || ' -> ' || e.to_id AS pair FROM brain_page_edges e
@@ -107,9 +117,7 @@ describe('a new document version in the graph (T16080)', () => {
 
   it('a failed projection keeps the update, is reported, and the same command finishes it', async () => {
     const v1 = await seed('spec', '# Spec\n\none\n');
-    const native = getNativeDb(root)!;
-    native.exec(`CREATE TRIGGER refuse_edges BEFORE INSERT ON brain_page_edges
-      BEGIN SELECT RAISE(ABORT, 'edge fault'); END`);
+    const allowEdges = refuseEdges('documents', 'embeds', 'supersedes');
     const v2 = await update('spec', '# Spec\n\ntwo\n');
 
     const [warning] = failures();
@@ -118,7 +126,7 @@ describe('a new document version in the graph (T16080)', () => {
     expect((await createAttachmentStore().findBySlug('spec', root))?.sha256).toBe(v2);
     expect(edges('documents')).toEqual([]);
 
-    native.exec('DROP TRIGGER refuse_edges');
+    allowEdges();
     expect(await update('spec', '# Spec\n\ntwo\n')).toBe(v2);
     expect(failures()).toEqual([]);
     expect(edges('documents')).toEqual([`llmtxt:${v2} -> task:T123`]);
@@ -134,7 +142,109 @@ describe('a new document version in the graph (T16080)', () => {
     expect(edges('supersedes')).toEqual([`llmtxt:${v1} -> llmtxt:${v2}`]);
   });
 
-  it('bytes that are still the current version of another doc are not marked replaced', async () => {
+  it('a failed return to earlier bytes is finished by the same command', async () => {
+    const v1 = await seed('spec', '# Spec\n\none\n');
+    const v2 = await update('spec', '# Spec\n\ntwo\n');
+    const allowEdges = refuseEdges('documents', 'embeds', 'supersedes');
+    await update('spec', '# Spec\n\none\n');
+    expect(failures()).toHaveLength(1);
+
+    allowEdges();
+    await update('spec', '# Spec\n\none\n');
+    expect(failures()).toEqual([]);
+    expect(edges('documents')).toContain(`llmtxt:${v1} -> task:T123`);
+    expect(edges('supersedes')).toEqual([`llmtxt:${v1} -> llmtxt:${v2}`]);
+  });
+
+  it('an embeds edge that failed after its documents edge is finished by a rerun', async () => {
+    await seed('spec', '# Spec\n\none\n');
+    const allowEdges = refuseEdges('embeds');
+    const v2 = await update('spec', '# Spec\n\ntwo\n');
+    expect(edges('documents')).toEqual([`llmtxt:${v2} -> task:T123`]);
+    expect(failures()).toHaveLength(1);
+
+    allowEdges();
+    await update('spec', '# Spec\n\ntwo\n');
+    expect(failures()).toEqual([]);
+    expect(edges('embeds')).toEqual([`task:T123 -> llmtxt:${v2}`]);
+  });
+
+  it('a failed supersede is finished by naming the same successor again', async () => {
+    const older = await seed('old-spec', '# Old\n');
+    const newer = await seed('new-spec', '# New\n', 'T456');
+    const allowEdges = refuseEdges('documents', 'embeds', 'supersedes');
+    const params = { slug: 'old-spec', status: 'superseded', supersededBy: 'new-spec' } as const;
+    expect((await updateDocBySlug(root, params)).ok).toBe(true);
+    expect(failures()).toHaveLength(1);
+
+    allowEdges();
+    expect((await updateDocBySlug(root, params)).ok).toBe(true);
+    expect(failures()).toEqual([]);
+    expect(edges('documents')).toEqual([`llmtxt:${newer} -> task:T456`]);
+    expect(edges('supersedes')).toEqual([`llmtxt:${newer} -> llmtxt:${older}`]);
+  });
+
+  it('a changed successor replaces the edge of the first one', async () => {
+    const older = await seed('old-spec', '# Old\n');
+    await seed('new-spec', '# New\n');
+    const final = await seed('final-spec', '# Final\n');
+    await supersedeDoc(root, { oldSlug: 'old-spec', newSlug: 'new-spec' });
+    await supersedeDoc(root, { oldSlug: 'old-spec', newSlug: 'final-spec' });
+
+    expect(edges('supersedes')).toEqual([`llmtxt:${final} -> llmtxt:${older}`]);
+  });
+
+  it('a binary update links its owner and says the replaced version is unknown', async () => {
+    const bytes = (n: number): Buffer => Buffer.from([0, 255, n]);
+    const file = join(root, 'data.bin');
+    await createAttachmentStore().put(
+      bytes(0),
+      { kind: 'blob', storageKey: '', mime: 'application/octet-stream', size: 3 },
+      'task',
+      'T123',
+      'fixture',
+      root,
+      { slug: 'data', type: 'note' },
+    );
+    await recordNewDocIdentity(root, { slug: 'data', authorAgentId: 'a', bytes: bytes(0) });
+    for (const n of [1, 2]) {
+      await writeFile(file, bytes(n));
+      drainWarnings();
+      const res = await updateDocBySlug(root, { slug: 'data', file });
+      if (!res.ok) throw new Error(res.error.message);
+      const codes = (drainWarnings() ?? []).map((warning) => warning.code);
+      expect(codes).toContain('W_DOC_REPLACED_VERSION_UNKNOWN');
+      expect(codes).not.toContain(FAILED);
+      expect(edges('documents')).toContain(`llmtxt:${res.result.sha256} -> task:T123`);
+    }
+    expect((await updateDocBySlug(root, { slug: 'data', status: 'accepted' })).ok).toBe(true);
+    expect(edges('supersedes')).toEqual([]);
+  });
+
+  it('keeps every owner and the earlier version linked when updated through an alias', async () => {
+    const v1 = await seed('spec', '# Spec\n\none\n');
+    const store = createAttachmentStore();
+    const row = await store.getMetadata(v1, root);
+    await store.ref(row!.id, 'task', 'T456', 'fixture', root);
+    const v2 = await update('spec', '# Spec\n\ntwo\n');
+    await renameDocSlug(root, {
+      oldSlug: 'spec',
+      newSlug: 'renamed-spec',
+      reason: 'fixture',
+      authorAgentId: 'fixture',
+    });
+    const v3 = await update('spec', '# Spec\n\nthree\n');
+
+    expect(failures()).toEqual([]);
+    expect(edges('documents')).toEqual(
+      [v2, v3].flatMap((v) => [`llmtxt:${v} -> task:T123`, `llmtxt:${v} -> task:T456`]).sort(),
+    );
+    expect(edges('supersedes')).toEqual(
+      [`llmtxt:${v2} -> llmtxt:${v1}`, `llmtxt:${v3} -> llmtxt:${v2}`].sort(),
+    );
+  });
+
+  it('docs that share bytes mark them replaced only once neither holds them', async () => {
     const shared = await seed('first', '# Shared\n');
     const own = await seed('second', '# Second\n', 'T456');
     // The shared row stays the first doc's, so the second links to it by content.
@@ -145,5 +255,14 @@ describe('a new document version in the graph (T16080)', () => {
     expect(failures()).toEqual([]);
     expect(edges('documents')).toContain(`llmtxt:${next} -> task:T123`);
     expect(edges('supersedes')).toEqual([`llmtxt:${shared} -> llmtxt:${own}`]);
+
+    const moved = await update('second', '# Moved on\n');
+    expect(edges('supersedes')).toEqual(
+      [
+        `llmtxt:${shared} -> llmtxt:${own}`,
+        `llmtxt:${next} -> llmtxt:${shared}`,
+        `llmtxt:${moved} -> llmtxt:${shared}`,
+      ].sort(),
+    );
   });
 });
