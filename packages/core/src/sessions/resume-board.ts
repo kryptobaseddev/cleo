@@ -948,6 +948,47 @@ function headCursor(root: string, live: LeadHeads, offset: number) {
 const headRead = (root: string, live: LeadHeads, offset: number) =>
   `cleo session board --lead --cursor ${headCursor(root, live, offset)}`;
 
+// Bind both offsets to the same ordered evidence and the save that supplied it.
+function reviewCursor(stamp: string, heads: number, verdicts: number) {
+  const prefix = `heads.pr.${heads}.${verdicts}.`;
+  return prefix + hash('sha256', prefix + stamp, 'base64url');
+}
+
+function reviewRead(stamp: string, heads: number, verdicts: number) {
+  return `cleo session board --lead --cursor ${reviewCursor(stamp, heads, verdicts)}`;
+}
+
+/** Continue the omitted PR evidence without claiming work or inspecting the lead mailbox. */
+export async function readLeadReviewPage(root: string, cursor: string) {
+  const match = /^heads\.pr\.(\d{1,9})\.(\d{1,9})\.[A-Za-z0-9_-]{43}$/.exec(cursor);
+  if (!match) return null;
+  const h = Number(match[1]);
+  const v = Number(match[2]);
+  await getTaskAccessor(root);
+  const { reviewStamp, moved, unmet } = await leadInputs(root, false, true);
+  if (!reviewStamp || cursor !== reviewCursor(reviewStamp, h, v)) return null;
+
+  // Reserve space for the property names and the next read, even on the last page.
+  let remaining = 7800;
+  const fits = (row: object) => {
+    remaining -= Buffer.byteLength(JSON.stringify(row)) + 1;
+    return remaining >= 0;
+  };
+  let i = h;
+  let j = v;
+  while (i < moved.length && fits(moved[i]!)) i++;
+  while (unmet && j < unmet.length && fits(unmet[j]!)) j++;
+  if (i === h && j === v) return null;
+  return {
+    authority: 'evidence-only' as const,
+    movedHeads: moved.slice(h, i),
+    unmetVerdicts: unmet?.slice(v, j) ?? null,
+    ...(i < moved.length || j < (unmet?.length ?? 0)
+      ? { next: reviewRead(reviewStamp, i, j) }
+      : {}),
+  };
+}
+
 /** Recheck only the omitted revisions. Never replay a saved action or inspect the lead's seat. */
 export async function readLeadHeadPage(root: string, cursor: string) {
   const match = /^heads\.(0|[1-9]\d{0,8})\.[A-Za-z0-9_-]{43}$/.exec(cursor);
@@ -1812,6 +1853,7 @@ async function readLeadBoard(
     decisions: input.decisions,
     unmet: input.unmet,
     moved: input.moved,
+    reviewStamp: input.reviewStamp,
     anchors: input.a,
     cloud: input.cloud,
     governed: governed?.summary,
@@ -2460,6 +2502,24 @@ async function leadInputs(
         .then(({ unmetVerdictsOn }) => unmetVerdictsOn(projectRoot, db, live.nodes))
         .catch(() => null)
     : [];
+  const evidence = checkpointEvidence(bindings, live);
+  const reviewStamp =
+    live && (evidence.moved.length || unmet?.length)
+      ? hash(
+          'sha256',
+          JSON.stringify([
+            projectRoot,
+            a.sha256,
+            found.savedAt ?? bindings.checkpoint?.at,
+            found.handoff ?? bindings.checkpoint?.intent,
+            live.id,
+            live.nodes,
+            evidence.moved,
+            unmet,
+          ]),
+          'base64url',
+        )
+      : null;
   const notice = unboundLeadNotice(seat.incumbent);
   const rootIds = [a.source, ...a.roots].flatMap((r) => (r?.task ? [r.task.id] : []));
   const ambiguous =
@@ -2501,7 +2561,8 @@ async function leadInputs(
     waitSeat,
     live,
     cloud,
-    ...checkpointEvidence(bindings, live),
+    ...evidence,
+    reviewStamp,
     saved,
     open: stateCounts(
       db
@@ -4382,28 +4443,21 @@ function withRetiredHolds(view: ResumeLeadView, since?: ResumeRetiredHolds): Res
 
 /** The facts that are at least counted, each with the command that lists it (T16207). */
 function countedFacts({
-  root,
-  live,
+  reviewStamp,
   unmet,
   moved,
   decisions,
-}: Pick<Awaited<ReturnType<typeof readLeadBoard>>, 'live' | 'unmet' | 'moved' | 'decisions'> & {
-  root: string;
-}): Pick<ResumeLeadView, 'unmetVerdicts' | 'movedHeads' | 'decisions'> {
-  const verdicts = 'cleo review check <pr> --task <task> --ac <ac>';
+}: Pick<
+  Awaited<ReturnType<typeof readLeadBoard>>,
+  'reviewStamp' | 'unmet' | 'moved' | 'decisions'
+>): Pick<ResumeLeadView, 'unmetVerdicts' | 'movedHeads' | 'decisions'> {
+  // Reserve the longest possible offsets before choosing which rows fit.
+  const read = reviewStamp ? reviewRead(reviewStamp, moved.length, unmet?.length ?? 0) : undefined;
   return {
     ...(unmet?.length !== 0 && {
-      unmetVerdicts: { count: unmet?.length ?? null, items: [], read: verdicts },
+      unmetVerdicts: { count: unmet?.length ?? null, items: [], read },
     }),
-    ...(moved.length &&
-      live && {
-        movedHeads: {
-          count: moved.length,
-          items: [],
-          read: headRead(root, live, 0),
-          shows: 'live heads only',
-        },
-      }),
+    ...(moved.length && { movedHeads: { count: moved.length, items: [], read } }),
     ...(decisions && { decisions: { count: decisions.count, items: [], read: decisions.read } }),
   };
 }
@@ -4485,6 +4539,7 @@ async function addLeadFacts(
     cloud,
     unmet,
     moved,
+    reviewStamp,
     decisions,
     jobs,
     registeredJobs,
@@ -4518,7 +4573,7 @@ async function addLeadFacts(
       ...leanerViews(fitted, headsPage).map((page) => ({ ...page, unknownHolders: counted })),
     );
   }
-  const facts = countedFacts({ root, live, unmet, moved, decisions });
+  const facts = countedFacts({ reviewStamp, unmet, moved, decisions });
   for (const key of ['unmetVerdicts', 'movedHeads', 'decisions'] as const) {
     if (!facts[key]) continue;
     const pages = leanerViews(fitted, headsPage);
@@ -4540,12 +4595,12 @@ async function addLeadFacts(
       checkpoint: { ...fitted.checkpoint, ownerWait: { state: 'unknown' as const } },
     });
   const { unmetVerdicts, movedHeads } = fitted;
-  // No command lists the saved heads of every source, so a PR without a row keeps its own here.
+  // Keep short labels for scanning. Only the paged read supplies exact omitted revisions.
   const someMoved = (shown: number) => ({
     ...movedHeads,
     count: moved.length,
     items: moved.slice(0, shown),
-    shows: 'live heads; saved ones are in rest',
+    shows: 'remaining saved and live heads and unmet verdicts',
     rest: Object.fromEntries(
       moved.slice(shown).map(({ number, recorded }) => [number, recorded.slice(0, 7)]),
     ),
@@ -4612,6 +4667,15 @@ async function addLeadFacts(
       }),
       { ...fitted, decisions: { count, items: [], read } },
     );
+  }
+  if (reviewStamp && (fitted.movedHeads?.read || fitted.unmetVerdicts?.read)) {
+    const read = reviewRead(
+      reviewStamp,
+      fitted.movedHeads?.items.length ?? 0,
+      fitted.unmetVerdicts?.items.length ?? 0,
+    );
+    if (fitted.movedHeads?.read) fitted.movedHeads.read = read;
+    if (fitted.unmetVerdicts?.read) fitted.unmetVerdicts.read = read;
   }
   const bytes = Buffer.byteLength(JSON.stringify(fitted));
   const grown = bytes > budget.bytes && bytes + 48 > budget.limitBytes;
