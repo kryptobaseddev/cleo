@@ -36,14 +36,14 @@ import type { CaptureTableDef } from './capture.js';
 import { compareHlc, parseHlc } from './hlc.js';
 import type { StagedTxn } from './inbox.js';
 import { hasTable, UID_ALIAS_JOURNAL_TABLE, UID_REF_ALIAS_JOURNAL_TABLE } from './schema.js';
+import type { UnsequencedTxn } from './sequencing.js';
 
 export { UID_ALIAS_JOURNAL_TABLE, UID_REF_ALIAS_JOURNAL_TABLE };
 
 /** The graph's nodes: each device derives them for the rows it holds. */
 export const PAGE_NODES = 'brain_page_nodes';
 
-/** The longest chain of re-keys followed for one row. */
-export const MAX_ALIAS_HOPS = 32;
+const MAX_ALIAS_HOPS = 32;
 
 /** One re-keyed row, as a K op names it. */
 export interface UidAlias {
@@ -244,14 +244,8 @@ function hasNewBfpColumn(db: DatabaseSync): boolean {
  * null when it was never re-keyed here. Each hop is matched on the row's
  * fingerprint at that hop: a re-key that moved the fingerprint (T14335)
  * carries it into the next lookup and into the result.
- *
- * @param db - The store; must have the alias journal.
- * @param table - The row's table.
- * @param uid - The uid an op names.
- * @param bfp - The birth fingerprint the op names.
- * @returns The uid and fingerprint now, or null.
  */
-export function rowAlias(
+function rowAlias(
   db: DatabaseSync,
   table: string,
   uid: string,
@@ -354,4 +348,56 @@ export function followUidAliases(
     return out;
   });
   return changed ? { ...st, txn: { ...st.txn, ops } } : st;
+}
+
+/**
+ * Name in every op the uid its row has now: by a later unsent re-key, or by the
+ * alias a sequenced one left. A rebase never undoes a re-key, since another row
+ * may hold the old uid (T16251).
+ *
+ * @param db - The store.
+ * @param txns - This replica's unsequenced transactions, in commit order.
+ * @returns The same transactions; one with a re-keyed row is replaced.
+ */
+export function followOwnRekeys(
+  db: DatabaseSync,
+  txns: readonly UnsequencedTxn[],
+): readonly UnsequencedTxn[] {
+  const later = new Map<string, LedgerOp>();
+  const rowOf = (o: LedgerOp, bfp: string | undefined): string => `${o.t}\u0000${o.u}\u0000${bfp}`;
+  // Read once: a first sync has far more ops here than re-keyed rows.
+  const aliased = new Set(
+    hasTable(db, UID_ALIAS_JOURNAL_TABLE)
+      ? (
+          db.prepare(`SELECT tbl, old_uid AS uid FROM ${UID_ALIAS_JOURNAL_TABLE}`).all() as Array<{
+            tbl: string;
+            uid: string;
+          }>
+        ).map((r) => `${r.tbl}\u0000${r.uid}`)
+      : [],
+  );
+  if (aliased.size === 0 && !txns.some((l) => l.rekey)) return txns;
+  const out = [...txns];
+  const step = (o: LedgerOp): LedgerOp => {
+    const k = later.get(rowOf(o, o.bfp));
+    if (k?.nu) return { ...o, u: k.nu, ...(k.bfp ? { bfp: k.bfp } : {}) };
+    const at = o.bfp && aliased.has(`${o.t}\u0000${o.u}`) ? rowAlias(db, o.t, o.u, o.bfp) : null;
+    return at ? { ...o, u: at.uid, bfp: at.bfp } : o;
+  };
+  const follow = (o: LedgerOp): LedgerOp => {
+    let cur = o;
+    for (let hop = 0; hop < MAX_ALIAS_HOPS; hop++) {
+      const next = step(cur);
+      if (next.u === cur.u && next.bfp === cur.bfp) break;
+      cur = next;
+    }
+    return cur;
+  };
+  for (let i = out.length - 1; i >= 0; i--) {
+    const l = out[i] as UnsequencedTxn;
+    if (l.rekey) {
+      for (const o of l.ops) if (o.o === 'K') later.set(rowOf(o, o.obfp ?? o.bfp), o);
+    } else out[i] = { ...l, ops: l.ops.map(follow) };
+  }
+  return out;
 }

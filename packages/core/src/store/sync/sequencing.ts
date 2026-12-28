@@ -43,7 +43,6 @@ import {
 import { type RowMetaFull, readRowMetaFull } from './row-meta.js';
 import { hasTable } from './schema.js';
 import { canonicalJson } from './sealer-values.js';
-import { MAX_ALIAS_HOPS, rowAlias, UID_ALIAS_JOURNAL_TABLE } from './uid-alias.js';
 
 /** The ledger schemas, loaded (with zod) on first validation. */
 const ledger = lazyModule<typeof Ledger>('@cleocode/contracts/ledger');
@@ -457,9 +456,7 @@ export function isJournalVia(via: string): boolean {
 }
 
 /**
- * Every sealed local transaction not yet sequenced, in local commit order. An
- * op on a row this replica re-keyed later names the uid the row has now: the
- * re-key is never rewound, since another row holds the old uid (T16251).
+ * Every sealed local transaction not yet sequenced, in local commit order.
  *
  * @param db - The store.
  * @param parsed - Per-apply cache keyed by the complete body, so a rewritten op always misses.
@@ -494,7 +491,7 @@ export function unsequencedLocalTxns(
         .all() as Array<{ frame: string; p: number }>
     ).map((r) => [r.frame, Number(r.p)]),
   );
-  const out = txns.map((t): UnsequencedTxn => {
+  return txns.map((t) => {
     const local: LocalTxn = {
       txn: t.txn,
       frame: t.frame,
@@ -525,47 +522,6 @@ export function unsequencedLocalTxns(
       }),
     };
   });
-  followOwnRekeys(db, out);
-  return out;
-}
-
-/** Name in every op the uid its row has now: by a later unsent re-key, or by the alias a sequenced one left. */
-function followOwnRekeys(db: DatabaseSync, txns: UnsequencedTxn[]): void {
-  const later = new Map<string, LedgerOp>();
-  const rowOf = (o: LedgerOp, bfp: string | undefined): string => `${o.t}\u0000${o.u}\u0000${bfp}`;
-  // Read once: a first sync has far more ops here than re-keyed rows.
-  const aliased = new Set(
-    hasTable(db, UID_ALIAS_JOURNAL_TABLE)
-      ? (
-          db.prepare(`SELECT tbl, old_uid AS uid FROM ${UID_ALIAS_JOURNAL_TABLE}`).all() as Array<{
-            tbl: string;
-            uid: string;
-          }>
-        ).map((r) => `${r.tbl}\u0000${r.uid}`)
-      : [],
-  );
-  if (aliased.size === 0 && !txns.some((l) => l.rekey)) return;
-  const step = (o: LedgerOp): LedgerOp => {
-    const k = later.get(rowOf(o, o.bfp));
-    if (k?.nu) return { ...o, u: k.nu, ...(k.bfp ? { bfp: k.bfp } : {}) };
-    const at = o.bfp && aliased.has(`${o.t}\u0000${o.u}`) ? rowAlias(db, o.t, o.u, o.bfp) : null;
-    return at ? { ...o, u: at.uid, bfp: at.bfp } : o;
-  };
-  const follow = (o: LedgerOp): LedgerOp => {
-    let cur = o;
-    for (let hop = 0; hop < MAX_ALIAS_HOPS; hop++) {
-      const next = step(cur);
-      if (next.u === cur.u && next.bfp === cur.bfp) break;
-      cur = next;
-    }
-    return cur;
-  };
-  for (let i = txns.length - 1; i >= 0; i--) {
-    const l = txns[i] as UnsequencedTxn;
-    if (l.rekey) {
-      for (const o of l.ops) if (o.o === 'K') later.set(rowOf(o, o.obfp ?? o.bfp), o);
-    } else txns[i] = { ...l, ops: l.ops.map(follow) };
-  }
 }
 
 /** A local op's row undo: the merge state (and, once replayed, the values) before it. */
