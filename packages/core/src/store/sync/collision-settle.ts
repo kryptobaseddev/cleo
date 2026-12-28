@@ -57,7 +57,9 @@ import {
   finishCaptureFrame,
   openCaptureFrame,
 } from './capture.js';
+import { parseHlc } from './hlc.js';
 import { type StagedTxn, stagedTxns } from './inbox.js';
+import { readRowMetaFull } from './row-meta.js';
 import { hasTable } from './schema.js';
 import { markAliasAnnounced, owedAnnouncements } from './uid-alias.js';
 
@@ -294,11 +296,16 @@ export function remintLostKeyCollisions(db: DatabaseSync, opts: SettleOptions): 
       // A criterion under another's id is no question of its place.
       if (!st || !op || foreignKeyHolder(db, op) !== null) continue;
       const uid = placeClash(db, op, st.txn);
-      const loser = uid === null ? null : placeOf(db, uid);
-      const winnerFp = op.bfp ?? placeOf(db, op.u)?.fp;
-      if (!loser?.fp || !winnerFp || !(winnerFp < loser.fp)) continue;
-      if (!authoredFpHere(db, CRITERIA, loser.fp, opts.replica)) continue;
-      settle(() => moveCriterion(db, loser.uid, opts.stream));
+      const holder = uid === null ? null : placeOf(db, uid);
+      if (!holder) continue;
+      const own = placeOf(db, op.u);
+      const child = op.a?.kind === undefined ? own?.child : op.a.kind === 'child_task';
+      const fp = op.bfp ?? own?.fp;
+      // A child makes room for a written criterion, else the greater fingerprint moves.
+      const loses = holder.child === child ? !!fp && !!holder.fp && fp < holder.fp : holder.child;
+      // Whoever placed it moves it, not who created it: only there is it sure to be live.
+      if (!loses || !placedHere(db, opts.stream, holder.uid, opts.replica)) continue;
+      settle(() => moveCriterion(db, holder.uid, opts.stream));
       continue;
     }
     const key = op?.a?.[col];
@@ -564,7 +571,30 @@ export function placeClash(
   return leaves ? null : holder.uid;
 }
 
-/** ORIGIN ONLY: move a criterion that lost its place to the next free one. */
+/**
+ * Whether this replica, or one it succeeded, last wrote the place of the live
+ * criterion `uid`: the replica of the ordinal's field HLC, else the row HLC.
+ */
+function placedHere(db: DatabaseSync, stream: string, uid: string, replica: string): boolean {
+  const meta = readRowMetaFull(db, CRITERIA, uid);
+  if (!meta) return true; // never replicated: a local row
+  const fields: Record<string, string> = meta.fhlc ? JSON.parse(meta.fhlc) : {};
+  const writer = parseHlc(fields.ordinal ?? meta.hlc).replica;
+  return (
+    writer === replica ||
+    (hasTable(db, '_sync_retired') &&
+      db
+        .prepare(
+          `WITH RECURSIVE heir (id) AS (
+             SELECT ? UNION SELECT r.successor FROM _sync_retired r JOIN heir ON r.replica_id = heir.id
+              WHERE r.stream = ?)
+           SELECT 1 FROM heir WHERE id = ?`,
+        )
+        .get(writer, stream, replica) !== undefined)
+  );
+}
+
+/** PLACE WRITER ONLY: move a criterion that lost its place to the next free one. */
 function moveCriterion(db: DatabaseSync, uid: string, stream: string): DisplayRemint | null {
   const at = placeOf(db, uid);
   if (!at) return null;
@@ -630,6 +660,41 @@ export function underLaterKeys(
     if (set.length === 0) return op;
     changed = true;
     return { ...op, a: { ...own, ...Object.fromEntries(set) } };
+  });
+  return changed ? out : ops;
+}
+
+/**
+ * `ops` with each criterion at the place the newest later write gave it, on any
+ * device (T16060). While a row waits for its place, a later move of it waits
+ * behind it, and the device that placed it may see no clash any more, so
+ * nobody would settle it. A row deleted later goes to the negative place until
+ * its delete applies. The later writes still apply after it.
+ *
+ * @param ops - A transaction's ops.
+ * @param later - The ops of every later staged transaction.
+ * @returns `ops` itself when no later write moves its criteria.
+ */
+function underLaterPlaces(
+  ops: readonly LedgerOp[],
+  later: Iterable<readonly LedgerOp[]>,
+): readonly LedgerOp[] {
+  const newest = new Map<string, LedgerOp>();
+  for (const batch of later) {
+    for (const o of batch) {
+      if (o.t !== CRITERIA || (o.o !== 'D' && typeof o.a?.ordinal !== 'number')) continue;
+      const seen = newest.get(o.u);
+      if (!seen || seen.h < o.h) newest.set(o.u, o);
+    }
+  }
+  let changed = false;
+  const out = ops.map((op) => {
+    const ordinal = op.t === CRITERIA ? op.a?.ordinal : undefined;
+    const to = newest.get(op.u);
+    if (typeof ordinal !== 'number' || !to || to.h <= op.h) return op;
+    if (to.bfp && op.bfp && to.bfp !== op.bfp) return op;
+    changed = true;
+    return { ...op, a: { ...op.a, ordinal: to.o === 'D' ? -ordinal : (to.a?.ordinal ?? ordinal) } };
   });
   return changed ? out : ops;
 }
@@ -960,8 +1025,9 @@ export function remintDisplayKey(
  * RECEIVER: fold an origin's re-mint into the insert it held (module doc).
  * A transaction that writes a counter key (or a key named after one, or a
  * criterion's place) a live row of another uid holds here is read under the
- * keys the same origin's later staged re-mints gave its rows ({@link underLaterKeys}). The re-mints still
- * apply (and change nothing). Pure over `staged`; reads the store.
+ * keys the same origin's later staged re-mints gave its rows
+ * ({@link underLaterKeys}), and at the places any later write gave them
+ * ({@link underLaterPlaces}). Those writes still apply (and change nothing). Pure over `staged`; reads the store.
  *
  * @param db - The store.
  * @param staged - Staged transactions in stream order (aliases followed).
@@ -982,16 +1048,18 @@ export function foldDisplayRemints(
         defs(op.t) && (foreignKeyHolder(db, op) !== null || placeClash(db, op, st.txn) !== null),
     );
     if (!taken) continue;
-    function* renames() {
-      for (const later of staged.slice(i + 1)) {
-        if (later.replicaId === st.replicaId && isDisplayRename(later.txn)) yield later.txn.ops;
-      }
+    function* laterOps(want: (l: StagedTxn) => boolean) {
+      for (const l of staged.slice(i + 1)) if (want(l)) yield l.txn.ops;
       if (!following) return;
-      for (const later of following()) {
-        if (later.replicaId === st.replicaId && isDisplayRename(later.txn)) yield later.txn.ops;
-      }
+      for (const l of following()) if (want(l)) yield l.txn.ops;
     }
-    const ops = underLaterKeys(st.txn.ops, renames());
+    const ops = underLaterPlaces(
+      underLaterKeys(
+        st.txn.ops,
+        laterOps((l) => l.replicaId === st.replicaId && isDisplayRename(l.txn)),
+      ),
+      laterOps(() => true),
+    );
     if (ops !== st.txn.ops) out[i] = { ...st, txn: { ...st.txn, ops: [...ops] } };
   }
   return out;

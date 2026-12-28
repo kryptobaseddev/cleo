@@ -358,7 +358,7 @@ describe('devices that allocated the same T number offline (T16060)', () => {
       expect(top.task.id).toBe('T002');
       await addChild(a, 'gamma', 'T003');
       await addChild(b, 'beta');
-      for (let round = 0; round < 4; round++) for (const i of order) sync(devices[i] as Device);
+      for (let round = 0; round < 6; round++) for (const i of order) sync(devices[i] as Device);
       converged(devices);
       for (const d of devices) {
         const got = state(d);
@@ -371,6 +371,86 @@ describe('devices that allocated the same T number offline (T16060)', () => {
         expect(got.places.map((p) => p.title)).toEqual(['beta', 'gamma']);
         expect(got.places.map((p) => p.ordinal).sort()).toEqual([1, 2]);
       }
+    });
+  }
+
+  /** A task under T001 and its criterion there, with a chosen fingerprint. */
+  const childAt = (id: string, title: string, place: number, fp: string): string =>
+    `INSERT INTO tasks_tasks (id, title, type, status, priority, parent_id) VALUES ('${id}', '${title}', 'task', 'pending', 'medium', 'T001');
+     INSERT INTO tasks_task_acceptance_criteria (id, task_id, ordinal, text, kind, source_key, uid, birth_fp)
+       VALUES ('ac-${title}', 'T001', ${place}, '${title}', 'child_task', 'child:${id}', 'uid-${title}', '${fp}')`;
+  const textAt = (title: string, place: number, fp: string): string =>
+    `INSERT INTO tasks_task_acceptance_criteria (id, task_id, ordinal, text, kind, uid, birth_fp)
+       VALUES ('ac-${title}', 'T001', ${place}, '${title}', 'text', 'uid-${title}', '${fp}')`;
+  const moveTo = (title: string, place: number): string =>
+    `UPDATE tasks_task_acceptance_criteria SET ordinal = ${place} WHERE uid = 'uid-${title}'`;
+  const placesOf = (d: Device): Record<string, unknown> =>
+    Object.fromEntries(
+      all(
+        d,
+        "SELECT text, ordinal FROM tasks_task_acceptance_criteria WHERE task_id = 'T001' ORDER BY text",
+      ).map((r) => [r.text, r.ordinal]),
+    );
+
+  for (const moved of ['loses', 'wins'] as const) {
+    for (const order of [
+      [0, 1, 2],
+      [2, 1, 0],
+    ]) {
+      it(`a child another device created and this one moved ${moved} its place, order ${order.join('-')}`, async () => {
+        const devices = (await shared('a', 'b', 'c')) as [Device, Device, Device];
+        const [a, b] = devices;
+        write(b, childAt('T002', 'xray', 1, 'fp-m'));
+        for (const d of [b, ...devices]) sync(d);
+        write(a, moveTo('xray', 2));
+        write(b, childAt('T003', 'yankee', 2, moved === 'loses' ? 'fp-a' : 'fp-z'));
+        for (let round = 0; round < 4; round++) for (const i of order) sync(devices[i] as Device);
+        converged(devices);
+        for (const d of devices) {
+          expect(placesOf(d)).toEqual(
+            moved === 'loses' ? { xray: 3, yankee: 2 } : { xray: 2, yankee: 3 },
+          );
+        }
+      });
+    }
+  }
+
+  for (const [name, then, places] of [
+    ['a third device moved', moveTo('xray', 7), { xray: 7, yankee: 2 }],
+    [
+      'a third device deleted',
+      "DELETE FROM tasks_task_acceptance_criteria WHERE uid = 'uid-xray'",
+      { yankee: 2 },
+    ],
+  ] as const) {
+    it(`a waiting place that ${name} later settles`, async () => {
+      const [a, b, c] = (await shared('a', 'b', 'c')) as [Device, Device, Device];
+      write(b, childAt('T002', 'xray', 1, 'fp-m'));
+      for (const d of [b, a, b, c]) sync(d);
+      write(a, moveTo('xray', 2));
+      write(c, childAt('T003', 'yankee', 2, 'fp-a'));
+      // b sees only a's move and writes after it; c sees both behind its own child.
+      sync(a);
+      sync(b);
+      write(b, then);
+      push(b);
+      for (let round = 0; round < 4; round++) for (const d of [c, a, b]) sync(d);
+      converged([a, b, c]);
+      for (const d of [a, b, c]) expect(placesOf(d)).toEqual(places);
+    });
+  }
+
+  for (const order of [
+    [0, 1],
+    [1, 0],
+  ]) {
+    it(`a child makes room for a written criterion, order ${order.join('-')}`, async () => {
+      const devices = (await shared('a', 'b')) as [Device, Device];
+      write(devices[0], textAt('written', 1, 'fp-z'));
+      write(devices[1], childAt('T002', 'xray', 1, 'fp-a'));
+      for (let round = 0; round < 3; round++) for (const i of order) sync(devices[i] as Device);
+      converged(devices);
+      for (const d of devices) expect(placesOf(d)).toEqual({ written: 1, xray: 2 });
     });
   }
 
@@ -387,7 +467,8 @@ describe('devices that allocated the same T number offline (T16060)', () => {
     );
     write(lose, "UPDATE tasks_tasks SET status = 'blocked', priority = 'low' WHERE id = 'T001'");
     await addChild(win, 'gamma', 'T003');
-    for (let round = 0; round < 4; round++) for (const d of [lose, win]) sync(d);
+    // Two renumbered tasks can take the same new number once more: a fifth round settles it.
+    for (let round = 0; round < 6; round++) for (const d of [lose, win]) sync(d);
     for (const d of [a, b]) {
       expect(all(d, "SELECT status, priority FROM tasks_tasks WHERE id = 'T001'")).toEqual([
         { status: 'blocked', priority: 'low' },
