@@ -4,7 +4,7 @@
 slots.py run <job> <vm> <GiB> <short job: 0|1> <command...>      wait for a slot, then run the command in it
 slots.py check <vm>                                              exit 3 when this VM has to make room
 slots.py capacity                                                one line: would a job start now?
-slots.py free | resume                                           stop our VMs and start none | start again
+slots.py free <who> | resume                                     stop our VMs and start none | start again
 
 Limits come from the environment (host.env). A lock lives as long as the process that holds it, so a
 killed job frees its slot without any cleanup. After every VM the host is left to others for GAP_MINUTES.
@@ -130,7 +130,8 @@ class Slots:
 
     def why_not(self, mem):
         if self.hold.exists():
-            return "the host is kept free (slots.py free)"
+            hours = (time.time() - self.hold.stat().st_mtime) / 3600
+            return f"kept free by {self.hold.read_text().strip() or 'an operator'} for {hours:.0f} h, until: run resume"
         ours, _ = self.running()
         if len(ours) >= self.count:
             return f"all {self.count} slots are taken"
@@ -200,7 +201,7 @@ def main(argv):
         return slots.run(argv[1], argv[2], int(argv[3]), argv[4] == "1", argv[5:])
     with slots.guard():
         if argv[0] == "free":
-            slots.hold.touch()
+            slots.hold.write_text(argv[1] if len(argv) > 1 else "")
             return 0
         if argv[0] == "resume":
             slots.hold.unlink(missing_ok=True)
@@ -211,7 +212,7 @@ def main(argv):
             ours, starts = slots.running()
             return 3 if must_stop(argv[1], list_vms(), ours, starts, available_gib(), slots.conf) else 0
         ours, waiting = slots.running()[0], len(slots.waiting())
-        why = "earlier jobs wait" if waiting else slots.why_not(int(os.environ["SLOT_MEM_GIB"]))
+        why = slots.why_not(int(os.environ["SLOT_MEM_GIB"])) or ("earlier jobs wait" if waiting else "")
         print(f"ADMIT={int(not why)} RUNNING={len(ours)}/{slots.count} WAITING={waiting} WHY={why or 'ready'}")
     return 0
 

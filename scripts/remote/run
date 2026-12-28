@@ -50,7 +50,7 @@ capacity() {
   on 'set -a; . /srv/cleo/host.env; if [ -n "${OWN_SLOTS:-}" ]; then python3 -I - capacity; else $CAPACITY_COMMAND; fi' \
     < "$HERE/slots.py" 2>/dev/null || echo "ADMIT=0 unreachable"
 }
-slots() { on "set -a; . /srv/cleo/host.env; [ -n \"\${OWN_SLOTS:-}\" ] && python3 -I - $1" < "$HERE/slots.py" || die "$1 failed on $NAME"; }
+slots() { on "set -a; . /srv/cleo/host.env; [ -n \"\${OWN_SLOTS:-}\" ] && python3 -I - $1 ${2:-}" < "$HERE/slots.py" || die "$1 failed on $NAME"; }
 valid_id() { [[ "$1" =~ ^[a-z0-9][a-z0-9-]{2,60}$ ]] || die "bad job id"; }
 find_job() {
   local h; valid_id "$1"
@@ -95,7 +95,7 @@ PY
 
 case "${1:-}" in
   capacity) for h in $(names); do use "$h"; echo "$h $(capacity)"; done; exit ;;
-  free|resume) use "$(names | head -1)"; slots "$1"; echo "$NAME $1"; exit ;;
+  free|resume) use "$(names | head -1)"; slots "$1" "$(printf %s "${CLEO_AGENT_ID:-agent}" | tr -c 'A-Za-z0-9-' '-')"; echo "$NAME $1"; exit ;;
   cancel) find_job "${2:?job}"; on bash "/srv/cleo/jobs/$2/host.sh" cancel "$2" </dev/null; exit ;;
   status) find_job "${2:?job}"; echo "$NAME $(on bash "/srv/cleo/jobs/$2/host.sh" status "$2" </dev/null)"; exit ;;
   wait)
