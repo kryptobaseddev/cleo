@@ -2137,7 +2137,7 @@ jobs:
 
   unit-tests:
     # T14055: floor shards keep their names; Node 26 shards say so.
-    name: &unit-test-name Unit Tests (${{ matrix.os }}, ${{ matrix.node != '24.16.0' && format('node {0}, ', matrix.node) || '' }}shard ${{ matrix.shard }})
+    name: Unit Tests (${{ matrix.os }}, ${{ matrix.node != '24.16.0' && format('node {0}, ', matrix.node) || '' }}shard ${{ matrix.shard }})
     needs: [ biome, changes, build ]
     if: needs.changes.outputs.code == 'true' && needs.changes.outputs.version_only != 'true'
     runs-on: ${{ matrix.os }}
@@ -2287,9 +2287,11 @@ jobs:
 
   # T16231: the macOS shards are a job of their own, because max-parallel
   # counts a whole matrix and would slow the Linux shards too. Three at once
-  # leave two of the five macOS runners free for a release.
+  # leave two of the five macOS runners free for a release. Its name must not
+  # start with "Unit Tests": this job is skipped on most runs, and release
+  # preflight and task evidence read a skipped "Unit Tests" job as untested.
   unit-tests-macos:
-    name: *unit-test-name
+    name: macOS Unit Tests (shard ${{ matrix.shard }})
     needs: [ biome, changes, build ]
     if: needs.changes.outputs.code == 'true' && needs.changes.outputs.version_only != 'true' && contains(fromJson(needs.changes.outputs.build_os), 'macos-latest')
     runs-on: ${{ matrix.os }}

@@ -363,9 +363,16 @@ describe('ci.yml wiring (T13143)', () => {
     expect(macos.if).toBe(
       `${linux.if} && contains(fromJson(needs.changes.outputs.build_os), 'macos-latest')`,
     );
-    for (const key of ['name', 'needs', 'runs-on', 'timeout-minutes', 'steps'])
+    for (const key of ['needs', 'runs-on', 'timeout-minutes', 'steps'])
       expect(macos[key], key).toEqual(linux[key]);
     expect(ci.jobs.ci.needs).toContain('unit-tests-macos');
+  });
+
+  it('a skipped macOS job never reads as an untested "Unit Tests" job (T16231)', () => {
+    // Release preflight, release-prepare.yml and `evidence.ciChecks.jobs.tests` pick jobs by
+    // this prefix and refuse a skipped one. macOS is skipped on every push and most PRs.
+    const named = Object.entries(ci.jobs).filter(([, job]) => /^Unit Tests/.test(job.name ?? ''));
+    expect(named.map(([id]) => id)).toEqual(['unit-tests']);
   });
 
   it('Type Check and the unit shards run on the matrix Node; the floor keeps its job names (T14055)', () => {
