@@ -2882,10 +2882,16 @@ describe('project anchors beyond recent sessions', () => {
         );
       const save = async (checkpointPr = 430, notes = saved.savedNextAction) => {
         const { updateTask } = await import('../../tasks/update.js');
-        return updateTask(
+        const result = await updateTask(
           { taskId: 'T9001', notes, checkpointPr, checkpointBlockers: saved.blockers },
           root,
         );
+        // These saves are the verified lead's: drop the mark of a save without AgentMBX (T16164).
+        result.task.notes = result.task.notes?.map((text) =>
+          text.replace(/,"seat":"[a-z]+","unverified":true(?=\}$)/, ''),
+        );
+        note('T9001', ...(result.task.notes ?? []));
+        return result;
       };
       const openHead = async (number: number) => {
         const train = await import('../../tasks/merge-train.js');
@@ -4247,10 +4253,24 @@ describe('project anchors beyond recent sessions', () => {
           'none',
           'secondary',
           'merged',
+          'merged, one decision',
         ] as const)('fits root and standing STOPs before an ordinary rule and saved queue (%s)', async (movement) => {
           const { addLeadDirective } = await import('../../store/lead-directives.js');
           const { computeLeadContinuity } = await import('../resume-board.js');
           const train = await import('../../tasks/merge-train.js');
+          const merged = movement.startsWith('merged');
+          if (movement === 'merged, one decision') {
+            const { storeDecision } = await import('../../memory/decisions.js');
+            await storeDecision(root, {
+              type: 'technical',
+              decision: 'Publish from the main branch',
+              rationale: 'Fixture',
+              confidence: 'high',
+              contextTaskId: 'T9001',
+              confirmationState: 'accepted',
+              _skipGate: true,
+            });
+          }
           const payload = JSON.parse(listing());
           const repo = payload.data.repository;
           const items = Array.from({ length: 40 }, (_, i) => ({
@@ -4272,7 +4292,7 @@ describe('project anchors beyond recent sessions', () => {
             note('T9003', rootStop);
             await save();
             if (movement === 'secondary') nodes[1]!.headRefOid = other;
-            if (movement === 'merged') {
+            if (merged) {
               repo.p430.state = 'MERGED';
               nodes.shift();
               repo.pullRequests.totalCount = nodes.length;
@@ -4293,7 +4313,7 @@ describe('project anchors beyond recent sessions', () => {
             if (movement !== 'none') expect(view?.status).toBe('unconfirmed');
             // The holds leave no room for the whole command, so the view names its read (T15942).
             expect(view?.newCheckpoint).toBe(
-              movement === 'merged'
+              merged
                 ? 'PR #430 was merged. New checkpoint: cleo session board --lead --prs --no-mbx'
                 : undefined,
             );
