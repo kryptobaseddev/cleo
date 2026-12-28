@@ -76,6 +76,7 @@ import {
 } from './exodus/abort-events.js';
 import type { ExodusOnOpenPreparation } from './exodus/on-open.js';
 import { installExodusWriteGuard, peekExodusWriteGuard } from './exodus/write-guard.js';
+import { readMigrationFilesCached } from './migration-files.js';
 import {
   ForeignKeysNotRestoredError,
   lineageAtHead,
@@ -125,6 +126,7 @@ import {
 } from './sync/trigger-classes.js';
 import { assertWriterVersion } from './sync/writer-version.js';
 import {
+  assertNoPendingMigrationsForWorktreeBuild,
   explainSchemaWriteDenial,
   installSchemaWriteGuard,
   storeOutsideTestIsolation,
@@ -1074,6 +1076,8 @@ async function migrateScopeSchema(
   // S2 ruling (c): before any write, refuse a store that requires a newer
   // writer (sync capture on under a newer build).
   assertWriterVersion(nativeDb);
+  // T16107: refused before step 0, so a refused store is left as it is.
+  assertNoPendingMigrationsForWorktreeBuild(nativeDb, readMigrationFilesCached(migrationsFolder));
   // Both scopes (T13398): global capture triggers read the table too.
   const step0 = ensureTriggerSuspendTable(nativeDb);
   if (step0.created && scope === 'project')

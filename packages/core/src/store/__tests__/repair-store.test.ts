@@ -53,7 +53,6 @@ import { getNativeTasksDb, resetDbState } from '../sqlite.js';
 import { loadSqliteVecExtension, openNativeDatabase } from '../sqlite-native.js';
 import {
   ALLOW_WORKTREE_BUILD_MIGRATIONS_ENV,
-  E_WORKTREE_BUILD_SCHEMA,
   setWorktreeBuildGuardForTests,
 } from '../worktree-build-guard.js';
 import { OWNER_STORE_REWRITE_AUDIT_FILE } from '../worktree-isolation-guard.js';
@@ -588,22 +587,21 @@ describe('copy-only whole-store repair', () => {
     expect(existsSync(join(env.cleoDir, 'quarantine'))).toBe(false);
   });
 
-  it('a candidate build repairs a store only when that store is named (T16107)', async () => {
+  it('a worktree build repairs a store only when that store is named (T16107)', async () => {
     damageIndex();
     const before = hashes();
-    const asCandidate = (env: NodeJS.ProcessEnv): void =>
+    const asWorktreeBuild = (env: NodeJS.ProcessEnv): void =>
       setWorktreeBuildGuardForTests({
-        provenance: { linkedWorktree: null, release: false },
+        provenance: { linkedWorktree: '/elsewhere/wt', release: false },
         env,
         honourTestSandbox: false,
         tempRoots: [],
       });
     const run = () => repairStore({ projectRoot: env.tempDir, cwd: env.tempDir });
-    asCandidate({});
-    await expect(run()).rejects.toThrow(E_WORKTREE_BUILD_SCHEMA);
+    asWorktreeBuild({});
+    await expect(run()).rejects.toThrow(/not authorized/);
     expect(hashes()).toEqual(before);
-    expect(existsSync(join(env.cleoDir, 'quarantine'))).toBe(false);
-    asCandidate({ [ALLOW_WORKTREE_BUILD_MIGRATIONS_ENV]: live });
+    asWorktreeBuild({ [ALLOW_WORKTREE_BUILD_MIGRATIONS_ENV]: live });
     expect((await run()).status).toBe('repaired');
     expect(values()).toEqual(['base', 'delta']);
   });

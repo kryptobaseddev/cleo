@@ -47,7 +47,9 @@
  * A build made in a main checkout or a CI clone is not a release either. Only
  * the release workflow stamps `release: true`; every other build may change
  * the schema of stores below a temp root only. GitHub Actions runners are
- * disposable, so candidate builds are not limited there.
+ * disposable, so candidate builds are not limited there. A candidate is asked
+ * at the migration sites only: it gets no authorizer, so backups and repairs of
+ * a store at its own schema work as in a release.
  *
  * ## The opt-in
  *
@@ -61,14 +63,7 @@
  * @task T16107
  */
 
-import {
-  appendFileSync,
-  existsSync,
-  mkdirSync,
-  readFileSync,
-  realpathSync,
-  statSync,
-} from 'node:fs';
+import { appendFileSync, existsSync, mkdirSync, readFileSync, realpathSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import { tmpdir } from 'node:os';
 import { basename, delimiter, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
@@ -545,11 +540,6 @@ interface HandleGuard {
    */
   unmappedAttachRefusal: string | null;
   /**
-   * The last ATTACH when it named a file with no content, as `VACUUM INTO`
-   * does for its target; `isVacuum` once SQLite's own alias confirmed it.
-   */
-  newFileAttach: { refusal: string | null; isVacuum: boolean } | null;
-  /**
    * Whether any DETACH ran since the last refresh. The DETACH callback's alias
    * cannot be trusted (it may be `?` or another case), and the ATTACH callback
    * carries no alias at all, so after any DETACH every mapped policy may name
@@ -587,15 +577,6 @@ function attachRefusal(name: string | null | undefined): string | null {
   return decisionFor(name);
 }
 
-/** The alias SQLite itself gives the target of a `VACUUM [INTO]`. */
-const VACUUM_ALIAS = /^vacuum_(db|[0-9a-f]{16})$/;
-
-/** Whether an ATTACH names a plain path that has no content yet. */
-function isNewFile(name: string | null | undefined): boolean {
-  if (!name || /^file:/i.test(name) || name.includes('?')) return false;
-  return (statSync(name, { throwIfNoEntry: false })?.size ?? 0) === 0;
-}
-
 function readSchemas(nativeDb: DatabaseSync): Map<string, SchemaPolicy> {
   const schemas = new Map<string, SchemaPolicy>();
   const list = nativeDb.prepare('PRAGMA database_list').all() as Array<{
@@ -615,26 +596,25 @@ function readSchemas(nativeDb: DatabaseSync): Map<string, SchemaPolicy> {
   return schemas;
 }
 
-let processUnreleased: boolean | undefined;
+let processBuildWorktree: string | null | undefined;
 
 /**
- * Whether this process is an unreleased build (the guard's precondition). The test
+ * Whether this process is a dev build (the guard's precondition). The test
  * harness is not exempt here: {@link schemaWriteRefusal} exempts its fixture
  * stores per store, so a test run from a worktree that reaches a real store is
  * still guarded (T12737).
  */
 function guardActive(): boolean {
-  const unreleased = (): boolean => devBuildWorktree() !== null || candidateBuild() !== null;
-  if (overrides) return unreleased();
-  processUnreleased ??= unreleased();
-  return processUnreleased;
+  if (overrides) return devBuildWorktree() !== null;
+  if (processBuildWorktree === undefined) processBuildWorktree = devBuildWorktree();
+  return processBuildWorktree !== null;
 }
 
 /**
  * Install the schema-write guard on a freshly opened writable handle. Call it
  * right after opening, before any schema code runs.
  *
- * Only an unreleased build (outside the test harness) installs anything; released
+ * Only a dev build (outside the test harness) installs anything; released
  * builds pay nothing. The authorizer then applies, PER SCHEMA, the decision
  * for that schema's file: on a refused schema it denies `ALTER`, `DROP` and
  * any `CREATE` of an object that does not already exist. That covers the main
@@ -649,6 +629,9 @@ function guardActive(): boolean {
 export function installSchemaWriteGuard(nativeDb: DatabaseSync): boolean {
   if (!guardActive()) return false;
   const location = nativeDb.location();
+  // T16107: a store the caller named is theirs to change, and so are its backups.
+  const value = (overrides?.env ?? process.env)[ALLOW_WORKTREE_BUILD_MIGRATIONS_ENV];
+  if (location && value !== '1' && optInCovers(value, realStorePath(location), [])) return false;
   const mainRefusal = location ? decisionFor(location) : null; // in-memory is always allowed
   if (typeof nativeDb.setAuthorizer !== 'function') {
     // No authorizer in this Node: refuse a refused store outright rather than
@@ -659,7 +642,6 @@ export function installSchemaWriteGuard(nativeDb: DatabaseSync): boolean {
   const state: HandleGuard = {
     schemas: readSchemas(nativeDb),
     unmappedAttachRefusal: null,
-    newFileAttach: null,
     stale: false,
     lastDenied: null,
   };
@@ -668,12 +650,7 @@ export function installSchemaWriteGuard(nativeDb: DatabaseSync): boolean {
   nativeDb.setAuthorizer((action, arg1, arg2, dbName) => {
     if (action === sqlite.SQLITE_ATTACH) {
       const refusal = attachRefusal(arg1);
-      // An earlier new-file ATTACH that no VACUUM used is an ordinary one.
-      if (state.newFileAttach && !state.newFileAttach.isVacuum) {
-        state.unmappedAttachRefusal ??= state.newFileAttach.refusal;
-      }
-      state.newFileAttach = isNewFile(arg1) ? { refusal, isVacuum: false } : null;
-      if (!state.newFileAttach) state.unmappedAttachRefusal ??= refusal;
+      if (refusal && !state.unmappedAttachRefusal) state.unmappedAttachRefusal = refusal;
       return sqlite.SQLITE_OK;
     }
     if (action === sqlite.SQLITE_DETACH) {
@@ -687,21 +664,13 @@ export function installSchemaWriteGuard(nativeDb: DatabaseSync): boolean {
     // Schema names are case-insensitive in SQLite; the map is keyed lower-case.
     const schema = ((action === sqlite.SQLITE_ALTER_TABLE ? arg1 : dbName) ?? 'main').toLowerCase();
     if (schema === 'temp') return sqlite.SQLITE_OK;
-    // A backup copies the store as it is into a new file; no store's schema changes.
-    if (state.newFileAttach && VACUUM_ALIAS.test(schema)) {
-      state.newFileAttach.isVacuum = true;
-      return sqlite.SQLITE_OK;
-    }
     // After a DETACH every schema is unmapped until refresh. Its old refusal
     // still applies, because the DETACH may have failed after authorization.
-    // `main` cannot be detached, so its own decision always holds.
     const mapped = state.schemas.get(schema);
-    const policy = state.stale && schema !== 'main' ? undefined : mapped;
+    const policy = state.stale ? undefined : mapped;
     const refusal = policy
       ? policy.refusal
-      : (mapped?.refusal ?? null) ||
-        state.unmappedAttachRefusal ||
-        (state.newFileAttach?.isVacuum === false ? state.newFileAttach.refusal : null);
+      : (mapped?.refusal ?? null) || state.unmappedAttachRefusal;
     if (refusal === null) return sqlite.SQLITE_OK;
     // CREATE … IF NOT EXISTS of an existing object is a no-op.
     if (createType !== undefined && policy?.objects.has(`${createType}:${arg1}`)) {
@@ -730,7 +699,6 @@ export function refreshSchemaWriteGuard(nativeDb: DatabaseSync): void {
   if (!state) return;
   state.schemas = readSchemas(nativeDb);
   state.unmappedAttachRefusal = null;
-  state.newFileAttach = null;
   state.stale = false;
 }
 

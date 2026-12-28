@@ -33,10 +33,14 @@ import { getCleoScratchRoot } from '@cleocode/paths';
 import type { MigrationMeta } from 'drizzle-orm/migrator';
 import { drizzle } from 'drizzle-orm/node-sqlite';
 import { afterEach, describe, expect, it, vi } from 'vitest';
+import { createBackup } from '../../system/backup.js';
 import { _resetDualScopeDbCache, openDualScopeDbAtPath } from '../dual-scope-db.js';
 import { ensureColumns, migrateSanitized, reconcileJournal } from '../migration-manager.js';
 import { runBracketedMigrations } from '../migration-runner.js';
 import { snapshotBeforePendingMigrations } from '../pre-repair-snapshot.js';
+import { resolveCorePackageMigrationsFolder } from '../resolve-migrations-folder.js';
+import { resetDbState } from '../sqlite.js';
+import { vacuumIntoBackupAll } from '../sqlite-backup.js';
 import {
   ALLOW_WORKTREE_BUILD_MIGRATIONS_ENV,
   devBuildWorktree,
@@ -49,6 +53,7 @@ import {
   setWorktreeBuildGuardForTests,
   TEST_SANDBOX_MARKER,
 } from '../worktree-build-guard.js';
+import { createTestDb } from './test-db-helper.js';
 
 // T9170: this file calls ensureColumns on purpose (the guard must deny the
 // ALTER), and ensureColumns WARNs "Adding missing column ... via ALTER TABLE"
@@ -307,7 +312,15 @@ describe('T16107 — a candidate build is not a release', () => {
     }
   });
 
-  it('a named store is backed up before a pending data migration runs on it', () => {
+  /** A build made in another worktree. */
+  function foreignWorktreeBuild(r: ReturnType<typeof scratchRepos>) {
+    return { ...installedCandidate(r), codePath: r.build, provenance: null };
+  }
+
+  it.each([
+    ['candidate', installedCandidate],
+    ['worktree build', foreignWorktreeBuild],
+  ])('a named store is backed up before a %s runs a pending data migration on it', (_n, build) => {
     const r = scratchRepos();
     openAndMigrate(r.store, lineage(join(r.main, '..', 'released'), [BASE]));
     const folder = lineage(join(r.main, '..', 'next'), [
@@ -315,7 +328,7 @@ describe('T16107 — a candidate build is not a release', () => {
       [SLICE2[0], `${SLICE2[1]}\n--> statement-breakpoint\nINSERT INTO \`t\` (\`id\`) VALUES (1);`],
     ]);
     setWorktreeBuildGuardForTests({
-      ...installedCandidate(r),
+      ...build(r),
       env: { [ALLOW_WORKTREE_BUILD_MIGRATIONS_ENV]: r.store },
     });
     const native = new DatabaseSync(r.store);
@@ -336,33 +349,10 @@ describe('T16107 — a candidate build is not a release', () => {
     expect(columns(join(backups, copies[0] ?? ''))).toEqual(['id']); // taken before the change
   });
 
-  it('a refused store can still be backed up, and stays refused afterwards', () => {
-    const r = scratchRepos();
-    openAndMigrate(r.store, lineage(join(r.main, '..', 'released'), [BASE]));
-    setWorktreeBuildGuardForTests(installedCandidate(r));
-    const copy = join(dirname(r.store), 'copy.db');
-    const fresh = join(dirname(r.store), 'fresh.db');
-    const native = new DatabaseSync(r.store);
-    try {
-      expect(installSchemaWriteGuard(native)).toBe(true);
-      native.exec(`VACUUM INTO '${copy}'`);
-      expect(() => native.exec('ALTER TABLE t ADD COLUMN shape TEXT')).toThrow(/not authorized/);
-      // The alias alone opens nothing: an existing store under it stays refused,
-      // and so does a new file under any other alias.
-      native.exec(`ATTACH DATABASE '${copy}' AS vacuum_db`);
-      expect(() => native.exec('CREATE TABLE vacuum_db.added (x)')).toThrow(/not authorized/);
-      native.exec(`ATTACH DATABASE '${fresh}' AS other`);
-      expect(() => native.exec('CREATE TABLE other.added (x)')).toThrow(/not authorized/);
-    } finally {
-      native.close();
-    }
-    expect(columns(copy)).toEqual(['id']);
-  });
-
   it('naming a store covers its CLEO scratch copies, and only while a store is named', () => {
     const r = scratchRepos();
     const copy = join(getCleoScratchRoot(), 'run', 'cleo.db');
-    const build = { ...installedCandidate(r), codePath: r.build, provenance: null };
+    const build = foreignWorktreeBuild(r);
     const allow = (value: string) => ({ env: { [ALLOW_WORKTREE_BUILD_MIGRATIONS_ENV]: value } });
     expect(schemaWriteRefusal(copy, { ...build, ...allow(r.store) })).toBeNull();
     expect(schemaWriteRefusal(copy, build)).not.toBeNull();
@@ -373,7 +363,7 @@ describe('T16107 — a candidate build is not a release', () => {
     const r = scratchRepos();
     openAndMigrate(r.store, lineage(join(r.main, '..', 'released'), [BASE]));
     setWorktreeBuildGuardForTests({
-      ...installedCandidate(r),
+      ...foreignWorktreeBuild(r),
       env: { [ALLOW_WORKTREE_BUILD_MIGRATIONS_ENV]: r.store },
     });
     const copy = join(dirname(r.store), 'copy.db');
@@ -388,6 +378,76 @@ describe('T16107 — a candidate build is not a release', () => {
       native.close();
     }
     expect(columns(r.store)).toEqual(['id', 'shape']);
+  });
+
+  it.each([
+    ['a candidate, store not named', false, false],
+    ['a candidate, store named', false, true],
+    ['a worktree build, store named', true, true],
+  ])('the real backups of an existing store are written: %s', async (_n, inWorktree, named) => {
+    const env = await createTestDb();
+    try {
+      resetDbState();
+      const store = realpathSync(join(env.cleoDir, 'cleo.db'));
+      setWorktreeBuildGuardForTests({
+        provenance: { linkedWorktree: inWorktree ? '/elsewhere/wt' : null, release: false },
+        env: named ? { [ALLOW_WORKTREE_BUILD_MIGRATIONS_ENV]: store } : {},
+        honourTestSandbox: false,
+        tempRoots: [],
+      });
+      const dir = join(env.cleoDir, 'backups', 'sqlite');
+      const stored = () => readdirSync(dir).filter((f) => /^(tasks-.*\.db|cleo\.db\..*)$/.test(f));
+      await vacuumIntoBackupAll({ cwd: env.tempDir, mode: 'required' });
+      const sessionEnd = stored();
+      expect(sessionEnd).toHaveLength(1);
+      const backup = await createBackup(env.tempDir);
+      expect(backup.files).toContain('cleo.db');
+      expect(stored()).toHaveLength(2);
+      for (const f of stored()) expect(columns(join(dir, f), 'tasks_tasks')).toContain('title');
+    } finally {
+      resetDbState();
+      await env.cleanup();
+    }
+  });
+
+  it('a candidate refuses before the open pass writes anything to a store that needs a migration', async () => {
+    const env = await createTestDb();
+    try {
+      const store = join(realpathSync(env.cleoDir), 'older', 'cleo.db');
+      mkdirSync(dirname(store));
+      const current = new DatabaseSync(join(env.cleoDir, 'cleo.db'));
+      current.exec(`VACUUM INTO '${store}'`);
+      current.close();
+      const seed = new DatabaseSync(store);
+      seed.exec('DROP TABLE cleo_trigger_suspend'); // an older store: the open pass creates it first
+      const newest = readdirSync(resolveCorePackageMigrationsFolder('drizzle-cleo-project'))
+        .filter((f) => /^\d{14}_/.test(f))
+        .sort()
+        .at(-1);
+      expect(
+        seed.prepare('DELETE FROM "__drizzle_migrations" WHERE name = ?').run(newest ?? '').changes,
+      ).toBe(1);
+      const shape = () =>
+        JSON.stringify([
+          seed.prepare('SELECT type, name, sql FROM sqlite_master ORDER BY type, name').all(),
+          seed.prepare('SELECT hash FROM "__drizzle_migrations" ORDER BY hash').all(),
+        ]);
+      const before = shape();
+      setWorktreeBuildGuardForTests({
+        provenance: { linkedWorktree: null, release: false },
+        env: {},
+        honourTestSandbox: false,
+        tempRoots: [],
+      });
+      await expect(openDualScopeDbAtPath('project', store)).rejects.toThrow(
+        E_WORKTREE_BUILD_SCHEMA,
+      );
+      expect(shape()).toBe(before);
+      seed.close();
+    } finally {
+      setWorktreeBuildGuardForTests(null);
+      await env.cleanup();
+    }
   });
 
   it('a packed candidate leaves a real store unchanged; the release stamp migrates it', () => {
