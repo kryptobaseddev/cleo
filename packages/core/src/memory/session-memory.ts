@@ -11,6 +11,7 @@
  */
 
 import type { BrainObservationType } from '@cleocode/contracts';
+import { ExitCode } from '@cleocode/contracts/exit-codes.js';
 import { boundedErrorMessage } from '../lib/error-message.js';
 import type { DebriefData, DebriefDecision } from '../sessions/handoff.js';
 import type { BrainCompactHit, SearchBrainCompactResult } from './brain-retrieval.js';
@@ -38,7 +39,10 @@ export interface SessionMemoryResult {
   observationIds: string[];
   /** IDs of the existing entries that items were merged into. */
   mergedIds: string[];
-  /** Items and links that failed, one line each (best-effort -- they never fail the operation) */
+  /**
+   * Items and links that failed, and items not tried because the store was busy
+   * or could not be opened, one line each (best-effort -- they never fail the operation)
+   */
   errors: string[];
 }
 
@@ -79,11 +83,13 @@ export interface SessionMemoryContext {
  * - Decisions (from debrief.decisions[]) -> observations with type='decision'
  * - Tasks completed summary -> observation with type='change'
  *
- * The session note is deliberately not extracted (T14619). The debrief and the
- * handoff keep it whole, and the next session's briefing reads it there. As an
- * observation it would only repeat the handoff among the recent observations
- * of that same briefing; the gate refuses "Session note:" titles for that
- * reason, and `brain-purge` deletes them.
+ * The session note is deliberately not extracted (T14619). A `cleo session end`
+ * that completes keeps it in the debrief and the handoff, where the next
+ * session's briefing reads it; an end killed between save and commit and
+ * `cleo safestop --handoff` do not (T16277). As an observation it would only
+ * repeat the handoff among the recent observations of that same briefing; the
+ * gate refuses "Session note:" titles for that reason, and `brain-purge`
+ * deletes them.
  */
 export function extractMemoryItems(
   sessionId: string,
@@ -151,17 +157,56 @@ function emptyResult(): SessionMemoryResult {
 }
 
 /**
+ * Whether a failure means the store itself is out: busy (a SQLite lock, the
+ * writer lease, a restore in progress), impossible to open, or corrupt. The
+ * next item would fail the same way, after waiting up to 30 s for a lock.
+ *
+ * The gate and the writer thread hand over only the message of an error, so
+ * the texts count as well as the codes.
+ */
+async function isStoreOut(err: unknown): Promise<boolean> {
+  const { isSqliteBusy } = await import('../store/with-retry.js');
+  const { isStoreCorruption } = await import('../store/restore-marker.js');
+  if (isSqliteBusy(err) || (err instanceof Error && isStoreCorruption(err))) return true;
+  let current = err;
+  for (let depth = 0; depth < 5 && current instanceof Error; depth++) {
+    if ('code' in current && current.code === ExitCode.LOCK_TIMEOUT) return true;
+    // Primary result code 14 is SQLITE_CANTOPEN; extended codes keep it in the low byte.
+    if (
+      'errcode' in current &&
+      typeof current.errcode === 'number' &&
+      (current.errcode & 0xff) === 14
+    ) {
+      return true;
+    }
+    if (/E_LEASE_UNAVAILABLE|SQLITE_CANTOPEN|unable to open database/i.test(current.message)) {
+      return true;
+    }
+    current = current.cause;
+  }
+  return false;
+}
+
+/** Name each item left behind by a store that is out ({@link isStoreOut}). */
+function reportNotTried(items: MemoryItem[], result: SessionMemoryResult): void {
+  for (const item of items) {
+    result.errors.push(`Not tried, the store is busy or cannot be opened: ${item.title}`);
+  }
+}
+
+/**
  * Offer one item to the brain and count what became of it. Never throws.
  *
  * @returns The entry that now holds the item, or null when none does: the id
  *   `observeBrain` answers for a deferred or rejected item is a placeholder.
+ *   `'store-out'` when no further item should be tried.
  */
 async function recordItem(
   observeBrain: typeof import('./brain-retrieval.js').observeBrain,
   projectRoot: string,
   item: MemoryItem,
   result: SessionMemoryResult,
-): Promise<{ id: string; merged: boolean } | null> {
+): Promise<{ id: string; merged: boolean } | 'store-out' | null> {
   try {
     const observed = await observeBrain(projectRoot, {
       text: item.text,
@@ -187,11 +232,13 @@ async function recordItem(
       result.errors.push(
         `Failed to create observation: ${boundedErrorMessage(observed.gateReason)}`,
       );
+      if (await isStoreOut(new Error(observed.gateReason))) return 'store-out';
     } else {
       result.observationsRejected++;
     }
   } catch (err) {
     result.errors.push(`Failed to create observation: ${boundedErrorMessage(err)}`);
+    if (await isStoreOut(err)) return 'store-out';
   }
   return null;
 }
@@ -268,8 +315,12 @@ export async function persistSessionMemory(
     }
   }
 
-  for (const item of items) {
+  for (const [index, item] of items.entries()) {
     const entry = await recordItem(observeBrain, projectRoot, item, result);
+    if (entry === 'store-out') {
+      reportNotTried(items.slice(index + 1), result);
+      break;
+    }
     const taskId = item.linkTaskId;
     if (!entry || !taskId) continue;
 
@@ -306,6 +357,10 @@ export async function persistSessionMemory(
       result.errors.push(
         `Failed to link observation ${entry.id} to task ${taskId}: ${boundedErrorMessage(err)}`,
       );
+      if (await isStoreOut(err)) {
+        reportNotTried(items.slice(index + 1), result);
+        break;
+      }
     }
   }
 
@@ -381,7 +436,8 @@ export function buildSummarizationPrompt(
  * Ingest a structured session summary directly into brain.db.
  *
  * Stores each field as a typed brain observation. Best-effort — never throws,
- * and one item that fails does not stop the ones after it.
+ * and one item that fails does not stop the ones after it, unless the store is
+ * busy or cannot be opened: then the rest are reported as not tried.
  *
  * @param projectRoot - Absolute path to project root.
  * @param sessionId - The session ID the summary belongs to.
@@ -395,8 +451,8 @@ export async function ingestStructuredSummary(
   summary: import('@cleocode/contracts').SessionSummaryInput,
 ): Promise<SessionMemoryResult> {
   const result = emptyResult();
+  const items: MemoryItem[] = [];
   try {
-    const { observeBrain } = await import('./brain-retrieval.js');
     const groups: [texts: string[], type: BrainObservationType][] = [
       [summary.keyLearnings, 'discovery'],
       [summary.decisions, 'decision'],
@@ -405,18 +461,29 @@ export async function ingestStructuredSummary(
     for (const [texts, type] of groups) {
       for (const text of texts) {
         if (!text.trim()) continue;
-        const item: MemoryItem = {
+        items.push({
           text,
           title: text.slice(0, 120),
           type,
           sourceSessionId: sessionId,
           sourceType: 'agent',
-        };
-        await recordItem(observeBrain, projectRoot, item, result);
+        });
       }
     }
   } catch (err) {
+    // A malformed summary: what was read before the fault is still stored.
     result.errors.push(`Failed to read the session summary: ${boundedErrorMessage(err)}`);
+  }
+  try {
+    const { observeBrain } = await import('./brain-retrieval.js');
+    for (const [index, item] of items.entries()) {
+      if ((await recordItem(observeBrain, projectRoot, item, result)) === 'store-out') {
+        reportNotTried(items.slice(index + 1), result);
+        break;
+      }
+    }
+  } catch (err) {
+    result.errors.push(`Failed to load brain modules: ${boundedErrorMessage(err)}`);
   }
   return result;
 }

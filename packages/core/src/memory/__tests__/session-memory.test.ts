@@ -397,6 +397,32 @@ describe('Session Memory', () => {
       });
     });
 
+    it.each([
+      ['database is locked', 'Not tried'],
+      ['E_LEASE_UNAVAILABLE: could not acquire project/brain writer lease', 'Not tried'],
+      ['unable to open database file', 'Not tried'],
+      ['disk I/O error', 'Failed to create observation'],
+    ])('after "%s", the next item is reported as: %s', async (reason, next) => {
+      const { ingestStructuredSummary, persistSessionMemory } = await import(
+        '../session-memory.js'
+      );
+
+      gate.verdict = { action: 'rejected', id: null, reason: `gate-error: ${reason}` };
+      const outcome = {
+        observationsCreated: 0,
+        errors: [expect.stringContaining(reason), expect.stringContaining(next)],
+      };
+      expect(await persistSessionMemory(tempDir, 'S-001', makeDebrief())).toMatchObject(outcome);
+      expect(
+        await ingestStructuredSummary(tempDir, 'S-001', {
+          keyLearnings: ['First learning'],
+          decisions: ['Second, a decision'],
+          patterns: [],
+          nextActions: [],
+        }),
+      ).toMatchObject(outcome);
+    });
+
     it('accumulates errors without throwing (best-effort)', async () => {
       const { persistSessionMemory } = await import('../session-memory.js');
 

@@ -96,7 +96,7 @@ export const sessionJournalMemorySummarySchema = z.object({
   rejected: z.number().int().nonnegative(),
   /** New links from an observation to a task. */
   linksCreated: z.number().int().nonnegative(),
-  /** Items and links that failed; `session.end` names each in `warnings`. */
+  /** Items and links that failed or were not tried; `session.end` names each in `warnings`. */
   errors: z.number().int().nonnegative(),
 });
 
