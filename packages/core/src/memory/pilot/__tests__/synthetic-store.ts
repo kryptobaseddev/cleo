@@ -1069,7 +1069,10 @@ function buildTree(db: DatabaseSync, src: Source): void {
     vector: src.vector(n),
   }));
   if (hasTable(db, 'brain_embeddings')) upsertEmbeddingRowsNative(db, 'synthetic-model', rows);
-  buildSurprisalTree(rows.map(({ id, vector }) => ({ id, embedding: Array.from(vector) })), { db });
+  buildSurprisalTree(
+    rows.map(({ id, vector }) => ({ id, embedding: Array.from(vector) })),
+    { db },
+  );
   // The builder stamps the time of the run.
   const at = iso(SYNTHETIC_EPOCH_MS);
   db.prepare('UPDATE brain_memory_trees SET created_at = ?, updated_at = ?').run(at, at);

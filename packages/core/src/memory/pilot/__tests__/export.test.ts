@@ -99,8 +99,7 @@ function reversed(path: string, table: string): void {
     const names = (
       db.prepare(`SELECT name FROM pragma_table_info('${table}')`).all() as Array<{ name: string }>
     ).map(({ name }) => `"${name}"`);
-    const order = (): unknown[] =>
-      db.prepare(`SELECT ${names.join(', ')} FROM "${table}"`).all();
+    const order = (): unknown[] => db.prepare(`SELECT ${names.join(', ')} FROM "${table}"`).all();
     const before = order();
     const columns = [...names].reverse().join(', ');
     db.exec(`
