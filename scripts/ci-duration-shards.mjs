@@ -65,6 +65,32 @@ export function timingsFromVitestReport(raw, repoRoot) {
 }
 
 /**
+ * Per-file worker time (ms) from the durations `vitest-hang-reporter.mjs`
+ * writes, keyed by repo-relative POSIX path. Unlike
+ * {@link timingsFromVitestReport} it includes imports and `beforeAll` /
+ * `afterAll` hooks, so merge the two and keep the longer time.
+ *
+ * @param {string} raw - The durations text (`{absolutePath: ms}`).
+ * @param {string} repoRoot - Absolute repo root the paths are under.
+ * @returns {Record<string, number>} Empty when the text cannot be read.
+ */
+export function timingsFromWorkerDurations(raw, repoRoot) {
+  /** @type {Record<string, number>} */
+  const files = {};
+  let durations;
+  try {
+    durations = JSON.parse(raw);
+  } catch {
+    return files;
+  }
+  for (const [file, ms] of Object.entries(durations ?? {})) {
+    if (typeof ms !== 'number') continue;
+    files[path.relative(repoRoot, file).split(path.sep).join('/')] = ms;
+  }
+  return files;
+}
+
+/**
  * Per-file test outcomes from a vitest JSON report (T14484), keyed by
  * repo-relative POSIX path: the file's own status and how many of its tests
  * passed, failed or did not run. Written by vitest's JSON reporter, never
