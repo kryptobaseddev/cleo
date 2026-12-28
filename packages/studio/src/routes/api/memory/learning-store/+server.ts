@@ -98,7 +98,7 @@ export const POST: RequestHandler = async ({ locals, request }) => {
 
     db.prepare(
       `INSERT INTO brain_learnings
-         (id, insight, source, confidence, actionable, application, applicable_types,
+         (id, insight, source, confidence, actionable, application, applicable_types_json,
           memory_tier, verified, prune_candidate, created_at)
        VALUES (?, ?, ?, ?, ?, ?, ?,
                'short', 0, 0, ?)`,

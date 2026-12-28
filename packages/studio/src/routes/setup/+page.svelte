@@ -418,7 +418,7 @@
   }
 
   .muted {
-    color: var(--text-dim, #888);
+    color: var(--text-dim);
     font-size: 0.9rem;
     margin: 0;
   }
@@ -442,24 +442,24 @@
     gap: 0.5rem;
     padding: 0.4rem 0.75rem;
     border-radius: 999px;
-    border: 1px solid var(--border, #ddd);
-    background: var(--bg-elev-1, #fff);
+    border: 1px solid var(--border);
+    background: var(--bg-elev-1);
     color: inherit;
     cursor: pointer;
     font-size: 0.875rem;
   }
 
   .step-pill:hover {
-    background: var(--bg-elev-2, #f4f4f4);
+    background: var(--bg-elev-2);
   }
 
   .step-pill.active {
-    border-color: var(--accent, #36c);
+    border-color: var(--accent);
     box-shadow: 0 0 0 2px var(--accent-soft, rgba(51, 102, 204, 0.15));
   }
 
   .step-pill.done {
-    border-color: var(--success, #2a8);
+    border-color: var(--success);
   }
 
   .step-num {
@@ -469,7 +469,7 @@
     width: 1.25rem;
     height: 1.25rem;
     border-radius: 50%;
-    background: var(--bg-elev-2, #f4f4f4);
+    background: var(--bg-elev-2);
     font-size: 0.75rem;
     font-weight: 600;
   }
@@ -497,8 +497,8 @@
   }
 
   .form-error {
-    color: var(--danger, #c33);
-    background: var(--danger-bg, #fee);
+    color: var(--danger);
+    background: var(--danger-soft);
     padding: 0.5rem 0.75rem;
     border-radius: 4px;
     font-size: 0.875rem;
@@ -511,7 +511,7 @@
     gap: 0.5rem;
     margin: 0.75rem 0;
     padding: 0.5rem 0.75rem;
-    background: var(--bg-elev-2, #f4f8f4);
+    background: var(--bg-elev-2);
     border-radius: 4px;
     font-size: 0.9rem;
   }
