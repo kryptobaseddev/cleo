@@ -384,23 +384,17 @@ describe('T16123: applyInsights keeps an insight with its peer', () => {
     expect(await titlesFor('peer-b')).toEqual(['beta-note', 'shared-note']);
   });
 
-  it('counts the insights stored without a peer and changes none of them', async () => {
+  it('never shares an insight or observation whose peer is empty', async () => {
     const { getBrainDb, getBrainNativeDb } = await import('../memory-sqlite.js');
-    const { countInsightsWithoutPeer } = await import('../../memory/dialectic-evaluator.js');
+    const { observeBrain } = await import('../../memory/brain-retrieval.js');
     await getBrainDb(tempDir);
-    const native = getBrainNativeDb(tempDir)!;
-    const insert = native.prepare(
-      `INSERT INTO brain_observations (id, type, title, narrative, source_type, agent, peer_id)
-       VALUES (?, 'discovery', ?, ?, 'agent', ?, ?)`,
-    );
-    insert.run('obs-old-a', 'old-a', '[old-a] saved before the fix', 'peer-a', 'global');
-    insert.run('obs-old-none', 'old-none', '[old-none] no peer was active', 'global', 'global');
-    insert.run('obs-new-a', 'new-a', '[new-a] saved with its peer', 'peer-a', 'peer-a');
-    insert.run('obs-plain', 'plain', 'an ordinary observation', 'peer-a', 'global');
-    const rows = () => native.prepare('SELECT * FROM brain_observations ORDER BY id').all();
-    const before = rows();
 
-    expect(countInsightsWithoutPeer(native)).toEqual({ total: 2, peerRecorded: 1 });
-    expect(rows()).toEqual(before);
+    await applyOne('orphan-note', ' ', 'peer-b');
+    await expect(
+      observeBrain(tempDir, { text: 'zebrafinch finding with no peer', peerId: '' }),
+    ).rejects.toThrow('peerId must not be empty');
+
+    const rows = getBrainNativeDb(tempDir)!.prepare('SELECT id FROM brain_observations').all();
+    expect(rows).toEqual([]);
   });
 });

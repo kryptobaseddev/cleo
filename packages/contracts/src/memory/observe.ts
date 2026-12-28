@@ -81,7 +81,7 @@ export interface ObserveBrainParams {
   /**
    * T16123: peer the observation belongs to, stored as `peer_id`. A peer-filtered
    * search by any other peer does not return it. The host sets it, never a model.
-   * Omitted: `global`, shared with every peer.
+   * Omitted: `global`, shared with every peer. An empty value is refused.
    */
   peerId?: string;
   /**

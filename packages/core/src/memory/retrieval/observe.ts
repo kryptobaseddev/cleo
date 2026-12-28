@@ -138,6 +138,10 @@ export async function observeBrain(
   if (!text?.trim()) {
     throw new Error('Observation text is required');
   }
+  // T16123: an empty peer must not fall back to the shared `global` pool.
+  if (peerId !== undefined && !peerId.trim()) {
+    throw new Error('Observation peerId must not be empty');
+  }
 
   // T10351: route hot-path writes through the single-writer chokepoint.
   // `_skipQueue` is set ONLY when this function is re-entered from inside
@@ -289,7 +293,7 @@ export async function observeBrain(
     sourceSessionId: validSessionId,
     sourceType: sourceType ?? 'agent',
     agent: agent ?? null,
-    ...(peerId ? { peerId } : {}),
+    ...(peerId !== undefined ? { peerId } : {}),
     qualityScore,
     createdAt: now,
     // T549 Wave 1-A: tier/type/confidence assigned at write time

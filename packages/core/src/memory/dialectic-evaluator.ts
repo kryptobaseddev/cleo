@@ -43,14 +43,12 @@
 
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
-import type { DatabaseSync } from 'node:sqlite';
 import type { DialecticInsights, DialecticTurn } from '@cleocode/contracts';
 import { getCleoStateDir } from '@cleocode/paths';
 import type { NodeSQLiteDatabase } from 'drizzle-orm/node-sqlite';
 import { z } from 'zod';
 import { getLogger } from '../logger.js';
 import { resolveTraitProjectId, upsertUserProfileTrait } from '../nexus/user-profile.js';
-import { typedGet } from '../store/typed-query.js';
 import { observeBrain } from './brain-retrieval.js';
 import { resolveLlmBackend } from './llm-backend-resolver.js';
 import { appendNarrativeDelta } from './session-narrative.js';
@@ -580,8 +578,13 @@ type BrainDb = NodeSQLiteDatabase;
  *  - `peerInsights`          → `observeBrain` with peerId + source tag
  *  - `sessionNarrativeDelta` → `appendNarrativeDelta` (brain.db session_narrative)
  *
- * This function is always called inside a `setImmediate` callback from the
- * CQRS dispatcher — errors are caught and logged without failing the caller.
+ * Nothing calls this today: the dispatcher hook that did was removed (T12577).
+ * T16136 must land before anything calls it again. Until then the duplicate check
+ * ignores peers, so an insight with the same text as another peer's is merged
+ * into that peer's row and its own peer never finds it.
+ *
+ * Best-effort: a failed write does not reach the caller. Without an active peer
+ * the peer insights are skipped with a warning, never stored as shared.
  *
  * @param insights - Insights returned by `evaluateDialectic`.
  * @param nexusDb  - Open Drizzle nexus.db instance.
@@ -631,7 +634,14 @@ export async function applyInsights(
   // -------------------------------------------------------------------------
   // 2. Peer insights → brain.db observations (Wave 2 peer_id support)
   // -------------------------------------------------------------------------
-  for (const insight of insights.peerInsights) {
+  const hasPeer = activePeerId.trim() !== '';
+  if (!hasPeer && insights.peerInsights.length > 0) {
+    log.warn(
+      { event: 'dialectic.no_active_peer', sessionId, skipped: insights.peerInsights.length },
+      'applyInsights: active peer is empty — peer insights skipped',
+    );
+  }
+  for (const insight of hasPeer ? insights.peerInsights : []) {
     try {
       await observeBrain(projectRoot, {
         text: `[${insight.key}] ${insight.value}`,
@@ -663,35 +673,4 @@ export async function applyInsights(
 
   // Suppress unused parameter warning — brainDb may be used by future callers
   void brainDb;
-}
-
-/**
- * Count the peer insights stored in the shared `global` pool (T16123).
- *
- * Before T16123 {@link applyInsights} stored every insight there. Such a row is
- * recognised by its shape, a narrative that starts with `[<title>] `, because no
- * column names the writer. Retired rows are included, and so are insights saved
- * while no peer was active, which belong in the shared pool. Reads only, and
- * returns counts, never content.
- *
- * @param db - Open native handle of the store to count in; read-only is enough.
- * @returns `total` matching rows, and `peerRecorded`, those whose `agent` column
- *   still names the peer.
- *
- * @task T16123
- */
-export function countInsightsWithoutPeer(db: DatabaseSync): {
-  total: number;
-  peerRecorded: number;
-} {
-  const row = typedGet<{ total: number; peerRecorded: number }>(
-    db.prepare(
-      `SELECT COUNT(*) AS total,
-              COALESCE(SUM(agent IS NOT NULL AND agent != 'global'), 0) AS peerRecorded
-       FROM brain_observations
-       WHERE peer_id = 'global' AND source_type = 'agent'
-         AND substr(narrative, 1, length(title) + 3) = '[' || title || '] '`,
-    ),
-  );
-  return { total: row?.total ?? 0, peerRecorded: row?.peerRecorded ?? 0 };
 }
