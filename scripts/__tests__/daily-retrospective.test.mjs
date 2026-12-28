@@ -9,6 +9,7 @@ import {
   countTasks,
   findings,
   parseDate,
+  remainingCalls,
   render,
   slug,
   stableReleases,
@@ -127,6 +128,12 @@ describe('daily retrospective (T16066)', () => {
     const pages = [[canary], [canary, stable], [stable]];
     expect(stableReleases('2026-12-27', (page) => pages[page - 1])).toEqual([stable]);
     expect(() => stableReleases('2026-12-27', () => [canary])).toThrow('no stable release');
+  });
+
+  it('reads the quota from the headers of a real call, and never guesses it', () => {
+    const headers = 'HTTP/2.0 200 OK\r\nX-Ratelimit-Limit: 5000\r\nX-Ratelimit-Remaining: 1775\r\n';
+    expect(remainingCalls(`${headers}\r\n{"id":1}`)).toBe(1775);
+    expect(() => remainingCalls('{"resources":{}}')).toThrow('no quota');
   });
 
   it('defaults to the last complete UTC day and refuses anything else it does not know', () => {

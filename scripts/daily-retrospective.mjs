@@ -16,7 +16,7 @@
  * has no per-day read for them. The report holds ids, counts and job names only:
  * no task titles, paths or project names.
  *
- * GitHub cost: one GraphQL call and five REST calls, plus one REST call per
+ * GitHub cost: two GraphQL calls and six REST calls, plus one REST call per
  * failed CI run, at most {@link MAX_FAILED_RUNS}, and per further page of
  * releases; one call per second. Below {@link MIN_QUOTA}
  * remaining calls GitHub is not read at all: agents share the login.
@@ -175,10 +175,24 @@ export function render(date, facts) {
 }
 
 /**
- * Run a command and parse its JSON output. A failed `cleo doctor` still prints
- * its checks; a failed `gh` prints GitHub's error as JSON, which is no answer.
+ * Calls left for the shared login, from the headers of a real call.
+ * `gh api rate_limit` is not used: on 2026-12-28 it reported 98 used calls
+ * while the headers said 3225.
+ *
+ * @param {string} response - Output of `gh api -i`.
+ * @returns {number} The remaining calls.
  */
-function json(command, args, timeout = 60_000) {
+export function remainingCalls(response) {
+  const left = /^x-ratelimit-remaining: *(\d+)/im.exec(response)?.[1];
+  if (left === undefined) throw new Error('the response names no quota');
+  return Number(left);
+}
+
+/**
+ * Run a command and return its output. A failed `cleo doctor` still prints
+ * its checks; a failed `gh` prints GitHub's error, which is no answer.
+ */
+function run(command, args, timeout = 60_000) {
   if (command === 'gh') Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 1000);
   let stdout;
   try {
@@ -192,7 +206,12 @@ function json(command, args, timeout = 60_000) {
     stdout = err.stdout;
     if (command === 'gh' || !stdout) throw err;
   }
-  return JSON.parse(stdout);
+  return stdout;
+}
+
+/** Run a command and parse its JSON output. */
+function json(command, args, timeout) {
+  return JSON.parse(run(command, args, timeout));
 }
 
 /** A cleo read; throws on a failure envelope. */
@@ -356,8 +375,10 @@ function readFacts(date) {
     }
   };
   const enough = read('GitHub quota', () => {
-    const { core, graphql: gql } = json('gh', ['api', 'rate_limit']).resources;
-    const left = Math.min(core.remaining, gql.remaining);
+    const left = Math.min(
+      remainingCalls(run('gh', ['api', '-i', `repos/${REPO}`])),
+      remainingCalls(run('gh', ['api', '-i', 'graphql', '-f', 'query={viewer{login}}'])),
+    );
     if (left < MIN_QUOTA) throw new Error(`${left} calls left, ${MIN_QUOTA} required`);
     return true;
   });
