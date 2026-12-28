@@ -3,14 +3,16 @@
  *
  * A thin client (`bin/warm-client.js`, plain JS with no dependencies so it
  * adds nothing to the Node floor) connects to the daemon's Unix socket and
- * writes ONE request line: a JSON {@link WarmRequest} terminated by `\n`. The
+ * writes a request line: a JSON {@link WarmRequest} terminated by `\n`. The
  * daemon answers with frames of `[kind: u8][length: u32 BE][payload]`:
  *
  * - {@link WARM_FRAME_STDOUT} / {@link WARM_FRAME_STDERR}: bytes the command wrote,
  *   in order, unmodified.
  * - {@link WARM_FRAME_EXIT}: the exit code as ASCII digits; the last frame.
- * - {@link WARM_FRAME_REFUSE}: a refusal code (`E_WARM_*`) sent before any
- *   output, so the client can run the command on the direct path instead.
+ * - {@link WARM_FRAME_REFUSE}: a refusal before dispatch.
+ * - {@link WARM_FRAME_DISPATCH}: the daemon is ready for a context read.
+ *   The client commits by sending one '+' byte. Until then the daemon
+ *   cannot execute, even if the client's queue deadline races this frame.
  *
  * The client keeps its own copy of these constants (it cannot import a
  * TypeScript module); `warm.test.ts` asserts the two copies agree.
@@ -18,7 +20,11 @@
  * @task T15090
  */
 
-/** Protocol version carried in every request; a mismatch is refused (2: adds `ppidStart`). */
+/**
+ * Protocol version carried in every request; 2 adds `ppidStart`. Raise it only when the request
+ * line changes. Peers of different package versions never serve each other, and an older daemon
+ * refuses a higher number without closing, which would keep every new client off it (T15847).
+ */
 export const WARM_PROTOCOL_VERSION = 2;
 
 /** Frame kind: bytes for the caller's stdout. */
@@ -27,14 +33,14 @@ export const WARM_FRAME_STDOUT = 1;
 export const WARM_FRAME_STDERR = 2;
 /** Frame kind: the exit code (ASCII digits); always the final frame. */
 export const WARM_FRAME_EXIT = 3;
-/** Frame kind: refusal before any output; the client falls back to the direct path. */
+/** Frame kind: refusal before output. Only a pre-dispatch refusal permits retrying a context read. */
 export const WARM_FRAME_REFUSE = 4;
+/** Empty dispatch offer. A context read requires a one-byte acknowledgment. */
+export const WARM_FRAME_DISPATCH = 5;
 
 /**
- * Verbs the prototype serves warm. Read-only commands only: a request the
- * client abandons (timeout) may still run once in the daemon, which must be
- * harmless. `find` and `next` read task rows the daemon keeps between
- * requests until the store changes (T15095).
+ * Whole verbs safe to retry before output. The shared isWarmCommand predicate
+ * also handles grouped commands and context reads requiring preflight.
  */
 export const WARM_COMMANDS: readonly string[] = [
   'show',

@@ -13,13 +13,14 @@ import {
   existsSync,
   mkdirSync,
   mkdtempSync,
+  readFileSync,
   realpathSync,
   rmSync,
   statSync,
   symlinkSync,
   writeFileSync,
 } from 'node:fs';
-import { createServer } from 'node:net';
+import { connect, createServer } from 'node:net';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { CALLER_START_KEY } from '@cleocode/core/sessions/terminal-identity.js';
@@ -38,11 +39,13 @@ import { WARM_RUN_DIR } from '../lifecycle.js';
 import {
   WARM_COMMANDS,
   WARM_DAEMON_FLAG,
+  WARM_FRAME_DISPATCH,
   WARM_FRAME_EXIT,
   WARM_FRAME_REFUSE,
   WARM_FRAME_STDERR,
   WARM_FRAME_STDOUT,
   WARM_PROTOCOL_VERSION,
+  type WarmRequest,
 } from '../protocol.js';
 import { startWarmServer, type WarmServerHandle } from '../server.js';
 
@@ -97,6 +100,9 @@ describe('warm CLI daemon (T15090)', () => {
   let handle: WarmServerHandle | null;
   let seen: Seen[];
   let closedFor: string[];
+  /** The caller each late job saw when it finished. */
+  let late: (string | undefined)[];
+  const own = { env: { ...process.env }, cwd: process.cwd(), argv: process.argv };
 
   beforeEach(async () => {
     // As bin/warm-daemon.js does: the CLI's error exit then ends the request only.
@@ -106,12 +112,19 @@ describe('warm CLI daemon (T15090)', () => {
     project = join(home, 'project');
     mkdirSync(project);
     seen = [];
+    late = [];
     handle = await start();
   });
 
   afterEach(async () => {
     await handle?.close();
     handle = null;
+    // A daemon that closes over unfinished work leaves that caller's view in place.
+    for (const key of Object.keys(process.env)) if (!(key in own.env)) delete process.env[key];
+    Object.assign(process.env, own.env);
+    process.chdir(own.cwd);
+    process.argv = own.argv;
+    vi.restoreAllMocks();
     Reflect.deleteProperty(globalThis, WARM_DAEMON_FLAG);
     const sock = warmPaths(home).socket;
     rmSync(home, { recursive: true, force: true });
@@ -131,7 +144,11 @@ describe('warm CLI daemon (T15090)', () => {
       staleWatchPaths,
       requestTimeoutMs: 300,
       onClose: (reason) => closedFor.push(reason),
-      run: async () => {
+      preflight: async () => {
+        if (process.argv[3] === 'noisy') process.stderr.write('preflight warning\n');
+        return true;
+      },
+      run: async (deferUntilResponse) => {
         const mode = process.argv[3];
         seen.push({
           argv: process.argv.slice(2),
@@ -141,7 +158,15 @@ describe('warm CLI daemon (T15090)', () => {
           callerStart: Reflect.get(globalThis, CALLER_START_KEY),
           stdoutIsTTY: process.stdout.isTTY,
         });
-        if (mode === 'hang') return new Promise<void>(() => {});
+        if (mode === 'late-hang') deferUntilResponse?.('hung job', () => new Promise(() => {}));
+        if (mode === 'late-slow' || mode === 'large')
+          deferUntilResponse?.('usage job', async () => {
+            await new Promise((r) => setTimeout(r, mode === 'large' ? 0 : 450));
+            late.push(process.env['WARM_TEST_MARKER']);
+          });
+        if (mode === 'large') process.stdout.write('x'.repeat(8 * 1024 * 1024));
+        if (mode === 'slow') await new Promise((r) => setTimeout(r, 175));
+        if (mode === 'hang' || process.argv[4] === 'hang') return new Promise<void>(() => {});
         process.stdout.write('{"success":true}\n');
         process.stderr.write('note\n');
         if (mode === 'hang-after-output') return new Promise<void>(() => {});
@@ -194,6 +219,7 @@ describe('warm CLI daemon (T15090)', () => {
       stderr: WARM_FRAME_STDERR,
       exit: WARM_FRAME_EXIT,
       refuse: WARM_FRAME_REFUSE,
+      dispatch: WARM_FRAME_DISPATCH,
     });
     expect([...CLIENT_COMMANDS]).toEqual([...WARM_COMMANDS]);
     const expectedSocket = getWarmSocketPath(home);
@@ -332,6 +358,160 @@ describe('warm CLI daemon (T15090)', () => {
     expect(await client(['update', 'T1']).code).toBeNull();
     expect(await client(['show', 'T1', '--help']).code).toBeNull();
     expect(seen).toHaveLength(0);
+  });
+
+  it('serves briefing, status and fetch without admitting their siblings or help', async () => {
+    const reads = [
+      ['briefing'],
+      ['briefing', '--full'],
+      ['session', 'status'],
+      ['session', 'status', '--session', 'ses_example'],
+      ['docs', 'fetch', 'example'],
+      ['docs', 'fetch', 'example', '--content'],
+    ];
+    for (const argv of reads) {
+      expect(await client(argv).code, argv.join(' ')).toBe(0);
+      expect(await client([...argv, '--help']).code).toBeNull();
+    }
+    for (const argv of [
+      ['briefing', 'inject'],
+      ['docs', 'update'],
+      ['session', 'switch'],
+    ]) {
+      expect(await client(argv).code).toBeNull();
+    }
+    expect(seen.map((s) => s.argv)).toEqual(reads);
+  });
+
+  it('waits for an admitted briefing but falls back for a burst that is still queued', async () => {
+    const first = client(['briefing', 'slow'], { firstFrameMs: 90 });
+    await vi.waitFor(() => expect(seen).toHaveLength(1), { interval: 5 });
+    const queued = Array.from({ length: 12 }, () =>
+      client(['session', 'status'], { firstFrameMs: 40 }),
+    );
+    const results = await Promise.all(queued.map((call) => call.code));
+    expect(await first.code).toBe(0);
+    expect(results).toEqual(queued.map(() => null));
+    expect(queued.every((call) => !call.stderr.text() && !call.stdout.text())).toBe(true);
+    expect(await client(['docs', 'fetch', 'end']).code).toBe(0);
+    expect(seen.map((s) => s.argv[0])).toEqual(['briefing', 'docs']);
+  });
+
+  /** Send a context read by hand and wait for the dispatch offer. */
+  async function offered(argv: string[]) {
+    const paths = warmPaths(home);
+    const request: WarmRequest = {
+      v: WARM_PROTOCOL_VERSION,
+      token: readFileSync(paths.token, 'utf8'),
+      version: VERSION,
+      argv,
+      cwd: project,
+      env: { WARM_TEST_MARKER: 'caller' },
+      ppid: process.pid,
+      ppidStart: 'now',
+      stdoutIsTTY: false,
+      stderrIsTTY: false,
+    };
+    const socket = connect(paths.socket);
+    socket.write(JSON.stringify(request) + '\n');
+    const offer = await new Promise<Buffer>((resolve, reject) => {
+      socket.once('data', resolve);
+      socket.once('error', reject);
+    });
+    expect(offer[0]).toBe(WARM_FRAME_DISPATCH);
+    return socket;
+  }
+
+  it('does not execute if the caller disconnects as the dispatch offer arrives', async () => {
+    (await offered(['briefing'])).destroy();
+    expect(await client(['show', 'T1']).code).toBe(0);
+    expect(seen.map((s) => s.argv)).toEqual([['show', 'T1']]);
+    expect(handle?.served()).toBe(1);
+  });
+
+  it('answers, then closes and names the job, when work after the reply never settles', async () => {
+    const log = vi.spyOn(process.stderr, 'write');
+    expect(await client(['briefing', 'late-hang']).code).toBe(0);
+    expect(await closeReasons()).toEqual(['request-timeout']);
+    expect(log).toHaveBeenCalledWith('[cleo warm] dropped after 300 ms: hung job (unfinished)\n');
+  });
+
+  it('keeps the caller’s environment for a job that outlives the deadline', async () => {
+    expect(await client(['briefing', 'late-slow']).code).toBe(0);
+    expect(await closeReasons()).toEqual(['request-timeout']);
+    await vi.waitFor(() => expect(late).toEqual(['caller']));
+  });
+
+  it('drops the jobs of a reader that stops, also when it goes on after the deadline', async () => {
+    const log = vi.spyOn(process.stderr, 'write');
+    const socket = await offered(['briefing', 'large']);
+    // Before the answer: no listener takes data, so the daemon's writes back up.
+    socket.pause();
+    socket.on('error', () => {});
+    const ended = new Promise((resolve) => socket.once('close', resolve));
+    socket.write('+');
+    // Closing needs this socket gone, although nobody has read it.
+    expect(await closeReasons()).toEqual(['request-timeout']);
+    socket.resume();
+    await ended;
+    await new Promise((r) => setTimeout(r, 100));
+    expect(late).toEqual([]);
+    expect(log).toHaveBeenCalledWith('[cleo warm] dropped after 300 ms: usage job (not started)\n');
+  });
+
+  it('makes a daemon of an earlier release close instead of refusing for good', async () => {
+    await handle?.close();
+    handle = null;
+    const paths = warmPaths(home);
+    mkdirSync(dirname(paths.socket), { recursive: true, mode: 0o700 });
+    writeFileSync(paths.token, 'token');
+    // The order every release since v2026.12.14 checks in: only the version check closes it.
+    let refusals: string[] = [];
+    const old = createServer((socket) => {
+      socket.once('data', (line) => {
+        const code = JSON.parse(line.toString()).v === 2 ? 'E_WARM_VERSION' : 'E_WARM_PROTOCOL';
+        refusals = [...refusals, code];
+        const frame = Buffer.alloc(5 + code.length);
+        frame[0] = WARM_FRAME_REFUSE;
+        frame.writeUInt32BE(code.length, 1);
+        frame.write(code, 5);
+        socket.end(frame);
+        if (code === 'E_WARM_VERSION') old.close();
+      });
+    });
+    await new Promise<void>((r) => old.listen(paths.socket, r));
+    try {
+      expect(await client(['briefing']).code).toBeNull();
+      expect(refusals).toEqual(['E_WARM_VERSION']);
+      expect(old.listening).toBe(false);
+    } finally {
+      old.close();
+    }
+  });
+
+  it('refuses a noisy preflight without sending any of its stderr to the caller', async () => {
+    const call = client(['briefing', 'noisy']);
+    expect(await call.code).toBeNull();
+    expect(call.stderr.text()).toBe('');
+    expect(seen).toHaveLength(0);
+    expect(handle?.served()).toBe(0);
+  });
+
+  it('allows direct fallback on an explicit pre-dispatch refusal', async () => {
+    writeFileSync(warmPaths(home).token, 'wrong-token');
+    expect(await client(['briefing']).code).toBeNull();
+    expect(seen).toHaveLength(0);
+  });
+
+  it.each([
+    100, 2000,
+  ])('never replays an accepted read with a %i ms client deadline', async (firstFrameMs) => {
+    const request = client(['docs', 'fetch', 'hang'], { firstFrameMs });
+    expect(await request.code).toBe(1);
+    expect(request.stdout.text()).toBe('');
+    expect(request.stderr.text()).not.toBe('');
+    expect(seen.map((s) => s.argv)).toEqual([['docs', 'fetch', 'hang']]);
+    expect(await closeReasons()).toEqual(['request-timeout']);
   });
 
   it('refuses and shuts down when core changed under it (stale)', async () => {

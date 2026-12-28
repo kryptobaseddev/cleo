@@ -20,7 +20,7 @@ import { CleoError } from '@cleocode/core/errors';
 import { hooks, RESPONSE_HOOK_BUDGET_MS } from '@cleocode/core/hooks/registry';
 import type { HookDispatchOutcome } from '@cleocode/core/hooks/types';
 import { pushWarning } from '@cleocode/core/output';
-import { getProjectRoot } from '@cleocode/core/project-scope';
+import { getProjectRoot, worktreeScope } from '@cleocode/core/project-scope';
 import { trackBackgroundOp } from '@cleocode/core/store/background-ops';
 import type { GatewayHandler } from '@cleocode/runtime/gateway/dispatch';
 import { createDispatchSpinner } from '../../cli/animation-bridge.js';
@@ -46,7 +46,7 @@ import { createStoreWriteGuard } from '../middleware/store-write-guard.js';
 import { createTaskV1Projection } from '../middleware/task-v1-projection.js';
 import { createTelemetry } from '../middleware/telemetry.js';
 import { createWriteActor } from '../middleware/write-actor.js';
-import type { DispatchRequest, DispatchResponse, Gateway } from '../types.js';
+import type { DispatchRequest, DispatchResponse, Gateway, Middleware } from '../types.js';
 
 /** Track optional hook work without delaying the command's response. */
 function trackDeferredHook(work: Promise<void>): void {
@@ -556,6 +556,15 @@ export function createCliDispatcher(): Dispatcher {
   // T13126: one lazy proxy per domain. A command loads its own domain module
   // on first dispatch instead of all 29 (and every CORE subsystem they use).
   const handlers = createLazyDomainHandlers();
+  // Preflight already ruled out a grade audit and diagnostics. Do not start one
+  // mid-read if a setting changes after admission. The heartbeat stays: a lead's
+  // read saves its checkpoint and can carry the reminder to save actions (T15942).
+  const unlessPassive =
+    (write: Middleware): Middleware =>
+    (req, next) =>
+      req.gateway === 'query' && worktreeScope.getStore()?.deferUntilResponse
+        ? next()
+        : write(req, next);
   return new Dispatcher({
     handlers,
     middlewares: [
@@ -582,9 +591,9 @@ export function createCliDispatcher(): Dispatcher {
       // bytes). Enforces per-op ceilings from BUDGET_POLICIES (e.g. focus ≤1500).
       createBudgetEnforcement(),
       createTaskV1Projection(), // T14981: local ledger results become durable signed task/v1 facts
-      createAudit(), // T4959: CLI now gets audit trail
+      unlessPassive(createAudit()), // T4959: CLI now gets audit trail
       createIdempotency(), // T10600: duplicate retry protection after audit wraps the response
-      createTelemetry(), // T624: opt-in self-improvement telemetry
+      unlessPassive(createTelemetry()), // T624: opt-in self-improvement telemetry
       createLeaseRefusal(), // T15932: a read that a lease holder kept data from fails instead of omitting it
     ],
   });
