@@ -443,7 +443,7 @@ describe('a removed document in the graph (T16080)', () => {
       .prepare('SELECT 1 FROM brain_page_edges WHERE from_id = ?1 OR to_id = ?1')
       .all(`llmtxt:${sha256}`).length;
 
-  it('the last owner takes its links and the unlinked node with it', async () => {
+  it('the last owner takes its links and leaves the node, which another device may still link', async () => {
     const sha = await seed('spec', '# Spec\n');
     await project('spec');
     expect(edgesAt(sha)).toBe(2);
@@ -451,7 +451,7 @@ describe('a removed document in the graph (T16080)', () => {
     expect(await store.deref(await idOf(sha), 'task', 'T123', root)).toEqual({ status: 'removed' });
     expect(failures()).toEqual([]);
     expect(edgesAt(sha)).toBe(0);
-    expect(label(sha)).toBeUndefined();
+    expect(label(sha)).toBe('spec');
   });
 
   it('one of several owners takes only its own links', async () => {

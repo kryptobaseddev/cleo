@@ -753,9 +753,9 @@ export async function projectDocumentVersion(
  * @returns Whether links were removed. A failure never throws, since the removal is
  *   already saved: it is a `W_DOC_GRAPH_PROJECTION_FAILED` warning on the reply.
  * @remarks A link stays while the owner still holds the content, by its own ref or as the
- * current bytes of a doc it owns. The content's node goes with its last edge once no
- * attachment holds the content, as a deleted task's node does; a node that a `supersedes`
- * edge or any other link still names is kept.
+ * current bytes of a doc it owns. The content's node always stays: nodes sync, and another
+ * device may have linked it to another owner before it receives a delete, which would take
+ * the node from under that link.
  * @example
  * ```ts
  * await removeDocumentLinks(root, { ownerType: 'task', ownerId: 'T123' }, [sha256]);
@@ -798,7 +798,6 @@ export async function removeDocumentLinks(
         (ref) => ref.ownerType === owner.ownerType && ref.ownerId === owner.ownerId,
       );
     const stale: typeof edges = [];
-    const unheld: string[] = [];
     for (const [sha256, linked] of links) {
       const row = await db
         .select({ id: docsAttachments.id })
@@ -821,13 +820,10 @@ export async function removeDocumentLinks(
         const doc = await resolveDocRef(db, slug, { quiet: true });
         if (doc?.sha256 === sha256 && (await owns(doc.ownRow.id))) held = true;
       }
-      if (held) continue;
-      stale.push(...linked);
-      if (row === undefined) unheld.push(`${prefix}${sha256}`);
+      if (!held) stale.push(...linked);
     }
-    if (stale.length === 0) return false;
-    await accessor.removePageLinks(stale, unheld);
-    return true;
+    for (const edge of stale) await accessor.removePageEdge(edge.fromId, edge.toId, edge.edgeType);
+    return stale.length > 0;
   } catch (error) {
     pushWarning({
       // @sync-invariant none:input-shape the warning only reports graph links that were not removed; the removal is committed and nothing is rejected
