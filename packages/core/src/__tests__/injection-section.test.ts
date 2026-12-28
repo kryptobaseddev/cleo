@@ -17,8 +17,8 @@ import {
   existsSync,
   mkdirSync,
   mkdtempSync,
-  readFileSync,
   readdirSync,
+  readFileSync,
   rmSync,
   writeFileSync,
 } from 'node:fs';
@@ -253,6 +253,9 @@ describe('bundled public reference (T15831)', () => {
     copyFileSync(new URL('../../package.json', import.meta.url), join(root, 'package.json'));
     const entry = join(dist, 'injection.mts');
     copyFileSync(new URL('../templates/injection-sections.ts', import.meta.url), entry);
+    mkdirSync(join(root, 'scaffold'));
+    const parsers = readFileSync(new URL('../scaffold/init.ts', import.meta.url), 'utf8');
+    writeFileSync(join(root, 'scaffold/init.js'), stripTypeScriptTypes(parsers));
     const load = createRequire(import.meta.url);
     const leaf: typeof import('../templates/injection-sections.js') = load(entry);
     const template = join(root, 'templates', CLEO_REFERENCE_TEMPLATE);
@@ -295,16 +298,26 @@ describe('bundled public reference (T15831)', () => {
     fallback('BAD_DIGEST');
   });
 
-  it.each(['0', '1'])('retains the ordinary build stamp on an incomplete install (opt-in %s)', (flag) => {
+  it.each([
+    '0',
+    '1',
+  ])('retains the ordinary build stamp on an incomplete install (opt-in %s)', (flag) => {
     const root = mkdtempSync(join(tmpdir(), 'cleo-stamp-'));
     dirs.push(root);
     const dist = join(root, 'dist');
     mkdirSync(dist);
     mkdirSync(join(root, 'scripts'));
     for (const script of ['write-build-provenance.mjs', 'package-reference.mjs']) {
-      copyFileSync(new URL(`../../scripts/${script}`, import.meta.url), join(root, 'scripts', script));
+      copyFileSync(
+        new URL(`../../scripts/${script}`, import.meta.url),
+        join(root, 'scripts', script),
+      );
     }
-    for (const file of ['cleo-reference.akb', 'akb-reference-reader.mjs', 'akb-reference-LICENSE']) {
+    for (const file of [
+      'cleo-reference.akb',
+      'akb-reference-reader.mjs',
+      'akb-reference-LICENSE',
+    ]) {
       writeFileSync(join(dist, file), 'stale');
     }
     // Missing compiled leaves must abort an opted-in build after installing
@@ -357,7 +370,7 @@ describe('vendored AKB builder and reader (T16048)', () => {
   const core = fileURLToPath(new URL('../../', import.meta.url));
   const staged = ['cleo-reference.akb', 'akb-reference-reader.mjs', 'akb-reference-LICENSE'];
 
-  /** A private core package with the two compiled leaves the packager needs and no node_modules. */
+  /** A private core package with the compiled modules the packager needs and no node_modules. */
   function fixture(): string {
     const root = mkdtempSync(join(tmpdir(), 'cleo-vendor-'));
     dirs.push(root);
@@ -367,8 +380,11 @@ describe('vendored AKB builder and reader (T16048)', () => {
     mkdirSync(join(root, 'dist', 'templates'), { recursive: true });
     mkdirSync(join(root, 'dist', 'sessions'));
     writeFileSync(join(root, 'dist/index.js'), '');
-    const leaf = readFileSync(join(core, 'src/templates/injection-sections.ts'), 'utf8');
-    writeFileSync(join(root, 'dist/templates/injection-sections.js'), stripTypeScriptTypes(leaf));
+    mkdirSync(join(root, 'dist', 'scaffold'));
+    for (const name of ['templates/injection-sections', 'scaffold/init']) {
+      const code = stripTypeScriptTypes(readFileSync(join(core, `src/${name}.ts`), 'utf8'));
+      writeFileSync(join(root, `dist/${name}.js`), code);
+    }
     writeFileSync(
       join(root, 'dist/sessions/briefing-recovery.js'),
       'export const isBriefingRecoverySection = () => false;\n',
