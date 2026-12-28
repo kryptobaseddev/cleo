@@ -474,7 +474,7 @@ describe('worktree census (T14275)', () => {
     expect(record.counts.redundant).toBe(1); // B's T4: report only
   });
 
-  it('cleans the current project before other projects can spend the budget (T15351)', async () => {
+  it('cleans the current project before other projects can spend the budget (T16236)', async () => {
     const start = Date.now();
     let spent = false;
     vi.spyOn(Date, 'now').mockImplementation(() => start + (spent ? 60_000 : 0));

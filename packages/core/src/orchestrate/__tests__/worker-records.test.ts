@@ -243,7 +243,7 @@ describe('durable worker records (T14359)', () => {
     await expect(listWorkerRecords(env.tempDir)).rejects.toThrow(/corrupt Orca/);
   });
 
-  it('a silent agent-registry row does not block cleanup reads; a recent or damaged one does (T15351)', async () => {
+  it('a silent agent-registry row does not block cleanup reads; a recent or damaged one does (T16237)', async () => {
     const { listWorkerRecords } = await import('../worker-records.js');
     const { registerAgent } = await import('../../agents/registry.js');
     const { getDb } = await import('../../store/sqlite.js');
@@ -269,6 +269,16 @@ describe('durable worker records (T14359)', () => {
     ]) {
       await set({ metadataJson });
       await expect(listWorkerRecords(env.tempDir, true)).rejects.toThrow(row.id);
+      // Without a task it could belong to any checkout, whatever the caller cleans up.
+      await expect(listWorkerRecords(env.tempDir, true, () => false)).rejects.toThrow(row.id);
+    }
+    // Naming a task, it blocks that task's cleanup only, however damaged it is.
+    const corruptReport = '{"kind":"worker","instanceId":"i","report":{}}';
+    for (const metadataJson of ['{}', '{"kind":', corruptReport]) {
+      await set({ taskId: 'T001', metadataJson });
+      await expect(listWorkerRecords(env.tempDir, true)).rejects.toThrow(row.id);
+      await expect(listWorkerRecords(env.tempDir, true, () => true)).rejects.toThrow(row.id);
+      expect(await listWorkerRecords(env.tempDir, true, () => false)).toEqual([]);
     }
   });
 

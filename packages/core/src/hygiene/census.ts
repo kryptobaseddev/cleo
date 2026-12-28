@@ -552,7 +552,7 @@ export async function collectWorktreeCensus(opts: WorktreeCensusOptions): Promis
     ),
   ];
   if (opts.allProjects === true) for (const project of registered) applyProjects.add(project);
-  // T15351: projects this run may clean come first, so a spent budget costs reports, not removals.
+  // T16236: projects this run may clean come first, so a spent budget costs reports, not removals.
   const projects = [
     ...registered.filter((project) => applyProjects.has(project)),
     ...registered.filter((project) => !applyProjects.has(project)),
@@ -568,7 +568,7 @@ export async function collectWorktreeCensus(opts: WorktreeCensusOptions): Promis
   const dfFreeBefore = apply ? freeBytes(machineRoot) : null;
   let reclaimed = 0;
   let retainedBytes = 0;
-  // T15351: sizing hundreds of checkouts outlasts the lazy budget. Without a
+  // T16236: sizing hundreds of checkouts outlasts the lazy budget. Without a
   // size target removal needs no total, so it runs before anything is sized.
   const removeFirst = apply && maxBytes === 0;
   const measure = (row: CensusRow): void => {
