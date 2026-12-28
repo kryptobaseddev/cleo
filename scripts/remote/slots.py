@@ -172,7 +172,7 @@ class Slots:
     def run(self, job, vm, mem, short, minutes, command):
         path = self.root / f"{job}.ticket"
         with self.guard():
-            ticket = path.open("x+")
+            ticket = path.open("w+")  # one that a killed process left is replaced
             json.dump({"at": time.time(), "short": short}, ticket)
             ticket.flush()
             fcntl.flock(ticket, fcntl.LOCK_EX)
