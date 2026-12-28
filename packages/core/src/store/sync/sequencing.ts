@@ -533,11 +533,22 @@ export function unsequencedLocalTxns(
 function followOwnRekeys(db: DatabaseSync, txns: UnsequencedTxn[]): void {
   const later = new Map<string, LedgerOp>();
   const rowOf = (o: LedgerOp, bfp: string | undefined): string => `${o.t}\u0000${o.u}\u0000${bfp}`;
-  const aliases = hasTable(db, UID_ALIAS_JOURNAL_TABLE);
+  // Read once: a first sync has far more ops here than re-keyed rows.
+  const aliased = new Set(
+    hasTable(db, UID_ALIAS_JOURNAL_TABLE)
+      ? (
+          db.prepare(`SELECT tbl, old_uid AS uid FROM ${UID_ALIAS_JOURNAL_TABLE}`).all() as Array<{
+            tbl: string;
+            uid: string;
+          }>
+        ).map((r) => `${r.tbl}\u0000${r.uid}`)
+      : [],
+  );
+  if (aliased.size === 0 && !txns.some((l) => l.rekey)) return;
   const step = (o: LedgerOp): LedgerOp => {
     const k = later.get(rowOf(o, o.bfp));
     if (k?.nu) return { ...o, u: k.nu, ...(k.bfp ? { bfp: k.bfp } : {}) };
-    const at = aliases && o.bfp ? rowAlias(db, o.t, o.u, o.bfp) : null;
+    const at = o.bfp && aliased.has(`${o.t}\u0000${o.u}`) ? rowAlias(db, o.t, o.u, o.bfp) : null;
     return at ? { ...o, u: at.uid, bfp: at.bfp } : o;
   };
   const follow = (o: LedgerOp): LedgerOp => {
