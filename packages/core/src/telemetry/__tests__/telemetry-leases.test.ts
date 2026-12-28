@@ -41,7 +41,7 @@ vi.mock('../sqlite.js', () => ({
   resetTelemetryDbState: vi.fn(),
 }));
 
-// Mock telemetry config: enabled with a valid anonymousId so recordTelemetryEvent
+// Mock telemetry config: enabled so recordTelemetryEvent
 // proceeds past the config gate and enqueues a row into the buffer.
 vi.mock('node:fs', async () => {
   const actual = await vi.importActual<typeof import('node:fs')>('node:fs');
@@ -49,9 +49,7 @@ vi.mock('node:fs', async () => {
     ...actual,
     existsSync: vi.fn(() => true),
     mkdirSync: vi.fn(),
-    readFileSync: vi.fn(() =>
-      JSON.stringify({ enabled: true, anonymousId: 'aaaaaaaa-bbbb-4ccc-dddd-eeeeeeeeeeee' }),
-    ),
+    readFileSync: vi.fn(() => JSON.stringify({ enabled: true })),
     writeFileSync: vi.fn(),
   };
 });

@@ -73,6 +73,8 @@ function runTelemetryMigrations(nativeDb: DatabaseSync, db: NodeSQLiteDatabase):
       { name: 'exit_code', ddl: 'integer NOT NULL DEFAULT 0' },
       { name: 'duration_ms', ddl: 'integer NOT NULL DEFAULT 0' },
       { name: 'error_code', ddl: 'text' },
+      { name: 'version', ddl: 'text' },
+      { name: 'os', ddl: 'text' },
     ],
     'telemetry',
   );

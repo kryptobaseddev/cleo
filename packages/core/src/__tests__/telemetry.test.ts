@@ -3,7 +3,7 @@
  *
  * Covers:
  *   - Opt-in / opt-out config management
- *   - Anonymous ID generation (stable across calls, new on first enable)
+ *   - What a stored event may contain, retention, deletion, no network (T16067)
  *   - recordTelemetryEvent is a no-op when disabled
  *   - buildDiagnosticsReport returns null when disabled
  *   - buildDiagnosticsReport returns correct aggregates when enabled
@@ -12,18 +12,24 @@
  */
 
 import { mkdtemp, rm } from 'node:fs/promises';
+import { Socket } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
   buildDiagnosticsReport,
+  deleteTelemetryEvents,
   disableTelemetry,
+  durationClass,
   enableTelemetry,
+  exportTelemetryEvents,
   flushTelemetryBuffer,
+  getTelemetryDb,
   isTelemetryEnabled,
   loadTelemetryConfig,
   recordTelemetryEvent,
   resetTelemetryBufferState,
+  telemetryEvents,
 } from '../telemetry/index.js';
 import { resetTelemetryDbState } from '../telemetry/sqlite.js';
 
@@ -61,24 +67,14 @@ afterEach(async () => {
 describe('loadTelemetryConfig', () => {
   it('returns disabled config when file does not exist', () => {
     const config = loadTelemetryConfig();
-    expect(config.enabled).toBe(false);
-    expect(config.anonymousId).toBe('');
+    expect(config).toEqual({ enabled: false });
   });
 });
 
 describe('enableTelemetry', () => {
-  it('sets enabled=true and generates a non-empty anonymousId', () => {
-    const config = enableTelemetry();
-    expect(config.enabled).toBe(true);
-    expect(config.anonymousId).toMatch(
-      /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i,
-    );
-  });
-
-  it('preserves existing anonymousId on subsequent calls', () => {
-    const first = enableTelemetry();
-    const second = enableTelemetry();
-    expect(second.anonymousId).toBe(first.anonymousId);
+  it('stores the opt-in only, no install id', () => {
+    enableTelemetry();
+    expect(loadTelemetryConfig()).toEqual({ enabled: true });
   });
 });
 
@@ -87,12 +83,6 @@ describe('disableTelemetry', () => {
     enableTelemetry();
     const config = disableTelemetry();
     expect(config.enabled).toBe(false);
-  });
-
-  it('preserves anonymousId after disable', () => {
-    const { anonymousId } = enableTelemetry();
-    const after = disableTelemetry();
-    expect(after.anonymousId).toBe(anonymousId);
   });
 });
 
@@ -146,6 +136,90 @@ describe('recordTelemetryEvent', () => {
     const report = await buildDiagnosticsReport(1);
     expect(report).not.toBeNull();
     expect(report!.totalEvents).toBeGreaterThanOrEqual(1);
+  });
+});
+
+describe('local usage metrics (T16067)', () => {
+  const event = {
+    domain: 'tasks',
+    gateway: 'query',
+    operation: 'show',
+    durationMs: 1234,
+    exitCode: 1,
+  } as const;
+
+  it('stores only the listed fields, a duration class and our own error codes', async () => {
+    enableTelemetry();
+    await recordTelemetryEvent({ ...event, errorCode: 'E_NOT_FOUND' });
+    await recordTelemetryEvent({ ...event, errorCode: 'ENOENT: /home/someone/secret' });
+    await flushTelemetryBuffer();
+
+    const rows = await (await getTelemetryDb()).select().from(telemetryEvents).all();
+    expect(rows.map((r) => r.errorCode).sort()).toEqual(['E_NOT_FOUND', 'E_OTHER']);
+    expect(rows[0]).toEqual({
+      id: expect.any(String),
+      anonymousId: '',
+      domain: 'tasks',
+      gateway: 'query',
+      operation: 'show',
+      command: 'tasks.show',
+      exitCode: 1,
+      durationMs: 3000,
+      errorCode: expect.any(String),
+      version: expect.stringMatching(/^\d+\.\d+\.\d+/),
+      os: expect.stringMatching(/^(macos|linux|windows|other)$/),
+      timestamp: expect.any(String),
+    });
+  });
+
+  it('puts a duration on or above a bound into the right class', () => {
+    expect([0, 100, 101, 300_000, 9_999_999].map(durationClass)).toEqual([
+      100, 100, 300, 300_000, 300_000,
+    ]);
+  });
+
+  it('drops events older than 90 days when it records a new one', async () => {
+    enableTelemetry();
+    await recordTelemetryEvent(event);
+    await flushTelemetryBuffer();
+    const db = await getTelemetryDb();
+    const old = new Date(Date.now() - 91 * 86_400_000).toISOString();
+    await db.update(telemetryEvents).set({ timestamp: old }).run();
+
+    await recordTelemetryEvent({ ...event, operation: 'list' });
+    await flushTelemetryBuffer();
+    expect((await exportTelemetryEvents()).map((e) => e.operation)).toEqual(['list']);
+  });
+
+  it('deletes every event, also while disabled, and keeps the opt-in state', async () => {
+    expect(await deleteTelemetryEvents()).toBe(0);
+    enableTelemetry();
+    await recordTelemetryEvent(event);
+    await flushTelemetryBuffer();
+    disableTelemetry();
+
+    expect(await deleteTelemetryEvents()).toBe(1);
+    expect(isTelemetryEnabled()).toBe(false);
+    enableTelemetry();
+    expect(await exportTelemetryEvents()).toEqual([]);
+  });
+
+  it('makes no network call', async () => {
+    const fetchSpy = vi.spyOn(globalThis, 'fetch');
+    const connectSpy = vi.spyOn(Socket.prototype, 'connect');
+    try {
+      enableTelemetry();
+      await recordTelemetryEvent(event);
+      await flushTelemetryBuffer();
+      await buildDiagnosticsReport(1);
+      await exportTelemetryEvents();
+      await deleteTelemetryEvents();
+      expect(fetchSpy).not.toHaveBeenCalled();
+      expect(connectSpy).not.toHaveBeenCalled();
+    } finally {
+      fetchSpy.mockRestore();
+      connectSpy.mockRestore();
+    }
   });
 });
 

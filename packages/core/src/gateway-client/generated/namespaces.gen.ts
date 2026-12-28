@@ -38,6 +38,7 @@ import {
   mutateCheckGateSet,
   mutateCheckReviewVerdict,
   mutateCheckTestRun,
+  mutateDiagnosticsDelete,
   mutateDiagnosticsDisable,
   mutateDiagnosticsEnable,
   mutateDocsAdd,
@@ -593,6 +594,7 @@ export const GENERATED_NAMESPACES = {
   },
   diagnostics: {
     analyze: queryDiagnosticsAnalyze,
+    delete: mutateDiagnosticsDelete,
     disable: mutateDiagnosticsDisable,
     enable: mutateDiagnosticsEnable,
     export: queryDiagnosticsExport,

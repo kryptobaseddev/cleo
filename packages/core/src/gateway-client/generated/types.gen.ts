@@ -14474,6 +14474,34 @@ export type MutateDiagnosticsDisableResponses = {
 
 export type MutateDiagnosticsDisableResponse = MutateDiagnosticsDisableResponses[keyof MutateDiagnosticsDisableResponses];
 
+export type MutateDiagnosticsDeleteData = {
+    body?: never;
+    path?: never;
+    query?: never;
+    url: '/v1/diagnostics/delete';
+};
+
+export type MutateDiagnosticsDeleteResponses = {
+    /**
+     * Generic query result — the precise /data shape is not individually contracted. Run with --full to see the verbose record, or --describe for the operation contract.
+     */
+    200: {
+        success: true;
+        data: {
+            [key: string]: unknown;
+        };
+        /**
+         * LAFS response metadata.
+         */
+        meta: {
+            [key: string]: unknown;
+        };
+        [key: string]: unknown;
+    };
+};
+
+export type MutateDiagnosticsDeleteResponse = MutateDiagnosticsDeleteResponses[keyof MutateDiagnosticsDeleteResponses];
+
 export type MutateDocsAddData = {
     body: {
         /**

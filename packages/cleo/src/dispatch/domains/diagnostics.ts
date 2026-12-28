@@ -3,7 +3,7 @@
  *
  * Handles operations for `cleo diagnostics`:
  *   query:  status, analyze, export
- *   mutate: enable, disable
+ *   mutate: enable, disable, delete
  *
  * All business logic lives in `@cleocode/core/diagnostics/engine-ops`
  * (ENG-MIG-13 / T1580). Each handler body is ≤5 LOC per acceptance criteria.
@@ -15,6 +15,7 @@
 
 import {
   diagnosticsAnalyze,
+  diagnosticsDelete,
   diagnosticsDisable,
   diagnosticsEnable,
   diagnosticsExport,
@@ -82,6 +83,11 @@ export class DiagnosticsHandler implements DomainHandler {
           return wrapResult(result, 'mutate', 'diagnostics', operation, startTime);
         }
 
+        case 'delete': {
+          const result = await diagnosticsDelete();
+          return wrapResult(result, 'mutate', 'diagnostics', operation, startTime);
+        }
+
         default:
           return unsupportedOp('mutate', 'diagnostics', operation, startTime);
       }
@@ -94,7 +100,7 @@ export class DiagnosticsHandler implements DomainHandler {
   getSupportedOperations(): { query: string[]; mutate: string[] } {
     return {
       query: ['status', 'analyze', 'export'],
-      mutate: ['enable', 'disable'],
+      mutate: ['enable', 'disable', 'delete'],
     };
   }
 }
