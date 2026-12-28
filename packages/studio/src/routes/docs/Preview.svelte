@@ -37,12 +37,10 @@
     unavailable = false;
     if (!q || !scope) return;
     const controller = new AbortController();
+    const params = new URLSearchParams({ project: scope, q });
     async function refresh() {
       try {
-        const response = await fetch(
-          '/api/docs?' + new URLSearchParams({ project: scope, q: q || '' }),
-          { signal: controller.signal },
-        );
+        const response = await fetch('/api/docs?' + params, { signal: controller.signal });
         if (!response.ok) throw new Error();
         const data: KnowledgeSearch = await response.json();
         if (!controller.signal.aborted) {
