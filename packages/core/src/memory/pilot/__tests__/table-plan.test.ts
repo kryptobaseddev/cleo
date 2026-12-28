@@ -38,8 +38,7 @@ import { memoryRowStays, memoryTablePlan } from '../table-plan.js';
 
 // The registry already knows every `*_registered` table; the plan does not.
 vi.mock('../../../store/table-classification.js', async (importOriginal) => {
-  const original =
-    await importOriginal<typeof import('../../../store/table-classification.js')>();
+  const original = await importOriginal<typeof import('../../../store/table-classification.js')>();
   return {
     ...original,
     classifyTable: (scope: TableScope, table: string) =>
