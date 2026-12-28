@@ -1252,6 +1252,7 @@ export async function updateTask(
     await releaseTaskWorktrees(resolveOrCwd(cwd), written);
   }
 
+  // @sync-invariant none:local-only Report omitted PR evidence after the checkpoint was saved.
   if (checkpointWarning) pushWarning({ code: 'W_CHECKPOINT_QUEUE', message: checkpointWarning });
 
   // T12693: agents are asked for the why of a ranking change.
