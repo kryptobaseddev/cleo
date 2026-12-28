@@ -1405,11 +1405,16 @@ export interface ResumeDirectives {
    * When room is short every row loses its source, then its id, before any text is left out.
    */
   current: (Pick<LeadDirective, 'text'> &
-    Partial<Pick<LeadDirective, 'id' | 'taskId' | 'supersedes' | 'source' | 'sessionId'>>)[];
+    Partial<Pick<LeadDirective, 'id' | 'taskId' | 'supersedes' | 'source' | 'sessionId'>> & {
+      /** The lead's own session left it at its end, so it is never cut like those of others. */
+      byLead?: true;
+    })[];
   /** Present when some current directives did not fit this read: how many, and what lists them. */
   omitted?: {
     holds: number;
     others: number;
+    /** How many of `holds` other sessions left at their end. Absent when none. */
+    foreign?: number;
     read: 'cleo session directive list';
     /** With holds left out: how many, how many of them other sessions left, and the command. */
     warning?: string;

@@ -11,8 +11,9 @@ import type {
   ResumeLeadOmission,
   ResumeLeadView,
 } from '@cleocode/contracts/resume.js';
+import { holdsWarning } from '../dispatch/mvi-projection.js';
 import { cutChanges } from '../tasks/owner-ask.js';
-import { DIRECTIVE_BUDGET_BYTES, holdExcerpts, holdsWarning } from './handoff.js';
+import { DIRECTIVE_BUDGET_BYTES, holdExcerpts } from './handoff.js';
 import { unshownHolds } from './task-holds.js';
 
 /** Ceiling for the lead view, in UTF-8 bytes of JSON. */

@@ -13,8 +13,9 @@ import type { LeadDirective, LeadOutsideHolds, ResumeDirectives } from '@cleocod
 import { ExitCode } from '@cleocode/contracts/exit-codes.js';
 import { and, asc, eq, inArray, like } from 'drizzle-orm';
 import { uuidv7 } from '../cloud/uuidv7.js';
+import { holdsWarning } from '../dispatch/mvi-projection.js';
 import { CleoError } from '../errors.js';
-import { DIRECTIVE_BUDGET_BYTES, holdsWarning, isSessionHold } from '../sessions/handoff.js';
+import { DIRECTIVE_BUDGET_BYTES, isSessionHold } from '../sessions/handoff.js';
 import type { HoldRetirement, TaskHoldHistory } from '../sessions/task-holds.js';
 import { getTaskAccessor } from './data-accessor.js';
 import { getDb, getNativeTasksDb } from './sqlite.js';
@@ -180,11 +181,15 @@ export function fitDirectives(
   if (!all.length) return undefined;
   const { holdBytes, otherBytes = DIRECTIVE_BUDGET_BYTES, detail = 'full' } = fit;
   const { own, ended, foreign } = directivesByAuthor(all, lead);
+  const row = (d: LeadDirective) => ({
+    ...boardRow(d, detail),
+    ...(detail === 'full' && ended.includes(d) && { byLead: true as const }),
+  });
   let used = 2;
   const shown = new Set<LeadDirective>();
   const add = (from: readonly LeadDirective[], limit: number) => {
     for (const directive of from.toReversed()) {
-      const cost = Buffer.byteLength(JSON.stringify(boardRow(directive, detail))) + 1;
+      const cost = Buffer.byteLength(JSON.stringify(row(directive))) + 1;
       if (used + cost > limit) continue;
       used += cost;
       shown.add(directive);
@@ -203,20 +208,18 @@ export function fitDirectives(
   const rows = [...own, ...ended, ...foreign];
   const missing = rows.filter((d) => !shown.has(d));
   const holds = missing.filter((d) => isSessionHold(d.text));
+  const others = holds.filter((d) => foreign.includes(d)).length;
   const read = 'cleo session directive list' as const;
   return {
-    current: rows.filter((d) => shown.has(d)).map((d) => boardRow(d, detail)),
+    current: rows.filter((d) => shown.has(d)).map(row),
     ...(missing.length && {
       omitted: {
         holds: holds.length,
         others: missing.length - holds.length,
+        ...(others && { foreign: others }),
         read,
         ...(holds.length && {
-          warning: holdsWarning(
-            holds.length,
-            read,
-            holds.filter((d) => foreign.includes(d)).length,
-          ),
+          warning: holdsWarning(holds.length, read, others),
         }),
       },
     }),

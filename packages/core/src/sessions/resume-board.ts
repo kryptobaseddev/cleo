@@ -78,6 +78,7 @@ import type {
 } from '@cleocode/contracts/resume.js';
 import { BACKGROUND_JOBS_FILE, readDeclaredProjectIdentity } from '@cleocode/paths';
 import type { ProjectSyncHint } from '../cloud/project-sync-receipt.js';
+import { holdsWarning } from '../dispatch/mvi-projection.js';
 import { readProjectLessonPreview, readTaskMemoryPreview } from '../memory/lessons.js';
 import type { DataAccessor } from '../store/data-accessor.js';
 import { getTaskAccessor } from '../store/data-accessor.js';
@@ -96,7 +97,6 @@ import {
   aggregateProjectHandoff,
   handoffCuts,
   holdExcerpts,
-  holdsWarning,
   isSessionHold,
   prioritizeHandoffs,
   readHandoffWindow,

@@ -241,6 +241,7 @@ describe('the lead and the owner before other sessions (T16129)', () => {
     expect(summary?.omitted).toEqual({
       holds: 11,
       others: 0,
+      foreign: 11,
       read: 'cleo session directive list',
       warning:
         '11 STOP or HOLD did not fit (11 from other sessions). Run cleo session directive list before acting.',
