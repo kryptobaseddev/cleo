@@ -113,6 +113,8 @@ export interface MemoryExportOrigin {
   readonly device: string;
   /** One digest over every memory and document table of the source, carried or not. */
   readonly source: string;
+  /** The mark of the rules that made entries of the rows, or `null` in a file from before there was one. */
+  readonly rules: string | null;
   /** The `source` of the export that was in place when this one began, or `null`. */
   readonly replaces: string | null;
 }

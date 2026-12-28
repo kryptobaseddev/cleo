@@ -7,8 +7,9 @@
  *
  * Every change names where the export comes from, and a file is only replaced by
  * an export of the same project or global store and the same device (T16246).
- * Exports of one origin may run at the same time: each writes under a name of its
- * own, and the last rename wins, also when its snapshot is the older one.
+ * Exports to one name may run at the same time, each under a name of its own. The
+ * first to finish wins. The others are refused, as what they would replace is not
+ * what they looked at before their snapshot, and start again from a fresh one.
  *
  * What another writer puts at a name that was free is never overwritten: the file
  * is placed by a hard link, which fails if the name is taken. On a file system
@@ -362,7 +363,8 @@ async function writeStore(
  * @throws When the pilot is off, the store or the file lies in the default CLEO
  *   home, the store lies in a folder named `.cleo`, the device label is not opaque, no
  *   row can be carried, the file there is not an earlier export of this store from
- *   this device, or the proof fails. That file and its index are then as they were.
+ *   this device or has changed since the export began, or the proof fails. That file
+ *   and its index are then as they were.
  * @example
  * ```ts
  * await exportMemoryToAkb({ backend: 'akb', storePath, scope: { scope: 'global' }, file, device });
@@ -386,7 +388,8 @@ export async function exportMemoryToAkb({
     );
   }
   const target = resolve(file);
-  let earlier = await judgeEarlier(engine, target, scope, device);
+  // Before the snapshot, so that no newer export can pass for the one looked at here.
+  const earlier = await judgeEarlier(engine, target, scope, device);
 
   const unique = `${process.pid}-${randomBytes(4).toString('hex')}`;
   const partial = `${partialPrefix(target)}${unique}.partial`;
@@ -434,15 +437,15 @@ export async function exportMemoryToAkb({
     };
     flush(partial);
     if (index) flush(`${partial}.index`, JSON.stringify(index));
-    for (;;) {
-      if (identityOf(target) !== earlier.seen) {
-        earlier = await judgeEarlier(engine, target, scope, device);
-        continue;
-      }
-      // Nothing may be awaited between that look and this.
-      if (earlier.origin) renameSync(partial, target);
-      else if (!linkIfFree(partial, target)) continue;
-      break;
+    // Nothing may be awaited between this look and the rename.
+    const unchanged = identityOf(target) === earlier.seen;
+    if (unchanged && earlier.origin) renameSync(partial, target);
+    else if (!unchanged || !linkIfFree(partial, target)) {
+      // @sync-invariant none:local-only the other writer's AKB file stays, and no synced row is written
+      throw refuse(
+        `${target} is not replaced: it has changed since this export began`,
+        'It was left as it is, with its index. Export again, from a fresh snapshot.',
+      );
     }
 
     // The new file is in place, so from here on nothing may throw.

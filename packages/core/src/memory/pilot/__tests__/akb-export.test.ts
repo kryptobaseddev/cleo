@@ -26,7 +26,6 @@ import {
 import { hostname, tmpdir } from 'node:os';
 import { basename, dirname, join } from 'node:path';
 import { DatabaseSync, StatementSync } from 'node:sqlite';
-import { fileURLToPath, pathToFileURL } from 'node:url';
 import type { TableScope } from '@cleocode/contracts';
 import type {
   AkbImportRecord,
@@ -43,9 +42,7 @@ import type {
 import type { MemoryProofReport, MemoryStoreScope } from '@cleocode/contracts/memory/backend.js';
 import type { MemoryExportReport } from '@cleocode/contracts/memory/table-plan.js';
 import { getDefaultCleoHome } from '@cleocode/paths';
-import { build } from 'esbuild';
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
-import { resolveWorkspaceSource } from '../../../../../../vitest-workspace-resolver.js';
 import { _resetDualScopeDbCache } from '../../../store/dual-scope-db.js';
 import { loadAkbEngine } from '../akb-engine.js';
 import { exportMemoryToAkb, writeMemoryEntries } from '../akb-export.js';
@@ -54,6 +51,7 @@ import { memoryOrigin, memoryReader, proveMemoryAkb, takeBackMemoryRows } from '
 import { exportMemoryTables } from '../export.js';
 import { memoryTablePlan } from '../table-plan.js';
 import { alterRows, readAll, type Tables } from './altered-reader.js';
+import { bundleChild } from './bundle-child.js';
 import { buildSyntheticStores, type SyntheticStores } from './synthetic-store.js';
 
 /** What a test does while a file is written, and when it is read back, just before it is put in place. */
@@ -858,11 +856,17 @@ describe('the earlier file', () => {
     120_000,
   );
 
-  it('is replaced by the last of two exports at once', async () => {
+  // The other has looked at a name that was free and is not, so its predecessor would be wrong.
+  it('is that of the first of two exports at once, and the other is refused', async () => {
     const file = join(pilot, 'project.akb');
     const store = copyOf('project');
-    const reports = await Promise.all([1, 2].map(() => exportTo(file, 'project', store)));
-    expect(reports.map(({ proof }) => proof.ok)).toEqual([true, true]);
+    const both = await Promise.allSettled([1, 2].map(() => exportTo(file, 'project', store)));
+    const refused = both.flatMap((one) => (one.status === 'rejected' ? [one.reason] : []));
+    expect(refused).toEqual([
+      expect.objectContaining({
+        message: `${file} is not replaced: it has changed since this export began`,
+      }),
+    ]);
     expect((await proveFile(file, sourceOf(store))).ok).toBe(true);
     expect(readdirSync(pilot).sort()).toEqual(DONE);
   }, 120_000);
@@ -901,7 +905,6 @@ describe('the earlier file', () => {
 
   const NOT_ON_WINDOWS = 'not on Windows, which has no SIGKILL and no file modes';
   describe.skipIf(process.platform === 'win32')(`after a kill (${NOT_ON_WINDOWS})`, () => {
-    const HERE = dirname(fileURLToPath(import.meta.url));
     /**
      * An export that kills its own process just before the nth call of one function. Of the
      * commits only those that write to the new file count: AKB ends its reads with one too.
@@ -953,39 +956,7 @@ describe('the earlier file', () => {
 
     beforeAll(async () => {
       child = join(root, 'child.mjs');
-      await build({
-        stdin: { contents: CHILD, resolveDir: HERE, loader: 'js' },
-        bundle: true,
-        platform: 'node',
-        format: 'esm',
-        outfile: child,
-        logLevel: 'error',
-        banner: {
-          js: "import { createRequire as __cr } from 'node:module'; const require = __cr(import.meta.url);",
-        },
-        plugins: [
-          {
-            name: 'workspace-source',
-            setup(b) {
-              b.onResolve({ filter: /^@cleocode\// }, ({ path }) => {
-                const source = resolveWorkspaceSource(path, new Set([path.split('/')[1] ?? '']));
-                return source ? { path: source } : { path, external: true };
-              });
-              b.onResolve({ filter: /^[^./]/ }, ({ path, kind }) =>
-                kind === 'dynamic-import' ? { path, external: true } : undefined,
-              );
-              // The loader finds the engine from the place of its own source.
-              b.onLoad({ filter: /\.ts$/ }, ({ path }) => ({
-                contents: readFileSync(path, 'utf8').replaceAll(
-                  'import.meta.url',
-                  JSON.stringify(pathToFileURL(path).href),
-                ),
-                loader: 'ts',
-              }));
-            },
-          },
-        ],
-      });
+      await bundleChild(CHILD, child);
     }, 60_000);
 
     it.each([
