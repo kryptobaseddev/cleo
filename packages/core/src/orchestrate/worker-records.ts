@@ -988,46 +988,62 @@ export async function settleOrcaWorkerResource(
   }
   const db = await getDb(cwd);
   const releasedAt = new Date().toISOString();
-  const closed = db.transaction((tx) => {
-    const row = tx
-      .select()
-      .from(tasksAgentInstances)
-      .where(eq(tasksAgentInstances.id, record.recordId))
-      .get();
-    const meta = row ? parseWorkerMetadata(row) : null;
-    if (
-      !row ||
-      !meta ||
-      JSON.stringify(meta.execution) !== JSON.stringify(execution) ||
-      !isCurrentOrcaWorker(toWorkerRecord(row, meta))
-    ) {
-      // @sync-invariant none:local-only stale release observations cannot close replacement custody
-      throw new Error('Orca resource observation changed; reload the exact worker.');
-    }
-    if (meta.resourceRelease) return null;
-    const metadata = {
-      ...meta,
-      resourceRelease: {
-        dispatchId,
-        releasedAt,
-        receiptDigest: createHash('sha256').update(receipt).digest('hex'),
-        receipt,
+  // Take the writer before reading. A deferred upgrade can fail immediately if a
+  // competing observation is still writing, even with a busy timeout (T16055).
+  let closed: WorkerRecord | null;
+  try {
+    closed = db.transaction(
+      (tx) => {
+        const row = tx
+          .select()
+          .from(tasksAgentInstances)
+          .where(eq(tasksAgentInstances.id, record.recordId))
+          .get();
+        const meta = row ? parseWorkerMetadata(row) : null;
+        if (
+          !row ||
+          !meta ||
+          JSON.stringify(meta.execution) !== JSON.stringify(execution) ||
+          !isCurrentOrcaWorker(toWorkerRecord(row, meta))
+        ) {
+          // @sync-invariant none:local-only stale release observations cannot close replacement custody
+          throw new Error('Orca resource observation changed; reload the exact worker.');
+        }
+        if (meta.resourceRelease) return null;
+        const metadata = {
+          ...meta,
+          resourceRelease: {
+            dispatchId,
+            releasedAt,
+            receiptDigest: createHash('sha256').update(receipt).digest('hex'),
+            receipt,
+          },
+        };
+        const updated = tx
+          .update(tasksAgentInstances)
+          .set({ status: 'stopped', stoppedAt: releasedAt, metadataJson: JSON.stringify(metadata) })
+          .where(
+            and(
+              eq(tasksAgentInstances.id, row.id),
+              eq(tasksAgentInstances.metadataJson, row.metadataJson ?? '{}'),
+              isNull(tasksAgentInstances.stoppedAt),
+            ),
+          )
+          .run();
+        if (Number(updated.changes) !== 1) return null;
+        return toWorkerRecord({ ...row, stoppedAt: releasedAt }, metadata);
       },
-    };
-    const updated = tx
-      .update(tasksAgentInstances)
-      .set({ status: 'stopped', stoppedAt: releasedAt, metadataJson: JSON.stringify(metadata) })
-      .where(
-        and(
-          eq(tasksAgentInstances.id, row.id),
-          eq(tasksAgentInstances.metadataJson, row.metadataJson ?? '{}'),
-          isNull(tasksAgentInstances.stoppedAt),
-        ),
-      )
-      .run();
-    if (Number(updated.changes) !== 1) return null;
-    return toWorkerRecord({ ...row, stoppedAt: releasedAt }, metadata);
-  });
+      { behavior: 'immediate' },
+    );
+  } catch (err) {
+    if (!isSqliteWriteConflict(err)) throw err;
+    // @sync-invariant none:local-only a blocked settlement leaves the predecessor open and reserves nothing
+    throw new Error(
+      'Orca resource settlement blocked by SQLITE_BUSY. This attempt reserved no successor. Reload the exact worker before retrying.',
+      { cause: err },
+    );
+  }
+
   if (!closed)
     return (
       (await listWorkerRecords(cwd, true)).find((worker) => worker.recordId === record.recordId) ??

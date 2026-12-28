@@ -171,6 +171,57 @@ const CHILD = `
     );
     await listWorkerRecords(env.PROJECT_ROOT);
     await waitForGo();
+    if (env.SETTLE_ROLE === 'writer') {
+      const { getDb } = await import(
+        pathToFileURL(path.join(path.dirname(env.ORCA_EXECUTION_DIST), '../store/sqlite.js')).href
+      );
+      const db = await getDb(env.PROJECT_ROOT);
+      waitForSync([marker('observed')]);
+      db.transaction(() => {
+        fs.writeFileSync(marker('holding'), '');
+        waitForSync([marker('settling')]);
+        sleep(350);
+      }, { behavior: 'immediate' });
+      return;
+    }
+    if (env.SETTLE_ROLE === 'retry') {
+      // Pause after the observation commits, before the settlement transaction.
+      const { StatementSync } = require('node:sqlite');
+      const run = StatementSync.prototype.run;
+      StatementSync.prototype.run = function (...args) {
+        const result = run.apply(this, args);
+        if (Number(result.changes) === 1 && args.some(v => String(v).includes('"resourceState":"stopped"'))) {
+          StatementSync.prototype.run = run;
+          fs.writeFileSync(marker('observed'), '');
+          waitForSync([marker('holding')]);
+          fs.writeFileSync(marker('settling'), '');
+        }
+        return result;
+      };
+    }
+    if (env.SETTLE_RACE) {
+      // Compete for the writer after the read and immediately before settlement.
+      const { DatabaseSync, StatementSync } = require('node:sqlite');
+      const run = StatementSync.prototype.run;
+      StatementSync.prototype.run = function (...args) {
+        if (args[0] !== 'stopped' || !String(args[2]).includes('"resourceRelease"'))
+          return run.apply(this, args);
+        StatementSync.prototype.run = run;
+        const rival = new DatabaseSync(env.SETTLE_RACE, { timeout: 0 });
+        try {
+          try {
+            rival.exec('BEGIN IMMEDIATE');
+          } catch (e) {
+            // Exercise the failure path with the same driver error on demand.
+            if (e.errcode !== 5 || env.SURFACE_BUSY) throw e;
+          }
+          fs.writeFileSync(path.join(env.STAGE_DIR, 'settlement'), rival.isTransaction ? 'rival' : 'worker');
+          return run.apply(this, args);
+        } finally {
+          rival.close();
+        }
+      };
+    }
     const role = env.ROLE || 'free';
     if (env.ROLE) {
       // Park inside the reservation transaction, just before the CAS, until
@@ -332,6 +383,9 @@ describe.skipIf(DIST_MISSING)('Orca retry reservation — real processes (T14494
         PROJECT_ROOT: env.tempDir,
         ROLE: undefined,
         UNRELATED_WRITE: undefined,
+        SETTLE_RACE: undefined,
+        SETTLE_ROLE: undefined,
+        SURFACE_BUSY: undefined,
         RECORD_ID: predecessor.recordId,
         ORCA_RESPONSES: responsesFile,
         LAUNCH_LOG: launchLog,
@@ -380,6 +434,48 @@ describe.skipIf(DIST_MISSING)('Orca retry reservation — real processes (T14494
     expect(previous?.execution).toMatchObject({ dispatchId: 'ctx_fixture', state: 'failed' });
     return { winner, loser };
   }
+
+  it('waits for another writer during settlement and launches exactly once (T16055)', async () => {
+    const { childEnv, workDir, launchLog } = await prepareRace('wait');
+    const [, output] = await runRacingChildren(
+      ['writer', 'retry'].map((role) => ({
+        script: CHILD,
+        env: { ...childEnv, SETTLE_ROLE: role },
+      })),
+      workDir,
+    );
+    const retry = lastJson(output ?? '');
+    expect(retry.ok, JSON.stringify(retry.errcodes)).toBe(true);
+    expect(readFileSync(launchLog, 'utf8').trim().split('\n')).toHaveLength(1);
+  }, 90_000);
+
+  it('reserves the writer before settlement and keeps a busy predecessor retryable (T16055)', async () => {
+    const { childEnv, workDir, launchLog, predecessor } = await prepareRace('settle');
+    const settle = { ...childEnv, SETTLE_RACE: getDbPath(env.tempDir) };
+    const [blocked] = (
+      await runRacingChildren([{ script: CHILD, env: { ...settle, SURFACE_BUSY: '1' } }], workDir)
+    ).map(lastJson);
+    expect(blocked?.ok).toBe(false);
+    expect(blocked?.errcodes).toContain(5);
+    expect(blocked?.message).toContain('SQLITE_BUSY');
+    expect(blocked?.message).toContain('reserved no successor');
+    expect(readFileSync(launchLog, 'utf8')).toBe('');
+    resetDbState();
+    const rows = await listWorkerRecords(env.tempDir, true);
+    expect(rows).toHaveLength(1);
+    expect(rows[0]).toMatchObject({ recordId: predecessor.recordId, stoppedAt: null });
+    expect(rows[0]?.retiredAt).toBeFalsy();
+    expect(rows[0]?.resourceRelease).toBeFalsy();
+
+    const later = join(workDir, 'later');
+    mkdirSync(later);
+    const [retry] = (await runRacingChildren([{ script: CHILD, env: settle }], later)).map(
+      lastJson,
+    );
+    expect(retry?.ok, JSON.stringify(retry?.errcodes)).toBe(true);
+    expect(readFileSync(join(workDir, 'stage', 'settlement'), 'utf8')).toBe('worker');
+    expect(readFileSync(launchLog, 'utf8').trim().split('\n')).toHaveLength(1);
+  }, 90_000);
 
   it.each([
     1, 2, 3,
