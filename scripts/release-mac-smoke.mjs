@@ -278,8 +278,8 @@ function dropForeignLeases(copy) {
   const db = new DatabaseSync(copy); // db-open-allowed: the smoke's own staged copy, never a live store
   const has = db.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?");
   try {
-    if (has.get('_writer_leases')) db.exec('DELETE FROM _writer_leases WHERE active = 1');
-    if (has.get('_writer_queue')) db.exec('DELETE FROM _writer_queue');
+    if (has.get('_writer_leases')) db.exec('DELETE FROM main._writer_leases WHERE active = 1');
+    if (has.get('_writer_queue')) db.exec('DELETE FROM main._writer_queue');
   } finally {
     db.close();
   }
