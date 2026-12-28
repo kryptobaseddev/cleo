@@ -133,9 +133,18 @@ function addGhIssue(title: string, body: string, labels: string): string {
 /** Replace home folders, which contain the user name, with `~` in public text (T16064). */
 function hideHomePaths(text: string): string {
   const home = homedir();
+  let hidden = text;
   // Some containers set HOME=/, which must not replace every slash.
-  const hidden = home.length > 1 ? text.replaceAll(home, '~') : text;
-  return hidden.replace(/(?<![\w.])(?:[A-Za-z]:)?[\\/](?:Users|home)[\\/][^\\/\s"'`|)]+/g, '~');
+  if (home.length > 1) {
+    const exact = home.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    // Agents name folders after the path: `-Users-jane-app`.
+    const dashed = home.replace(/[^A-Za-z0-9]/g, '-');
+    hidden = text.replace(new RegExp(`(?:${exact}|(?<!\\w)${dashed})(?!\\w)`, 'g'), '~');
+  }
+  // Backslashes are doubled in pasted JSON.
+  return hidden
+    .replace(/(?<![\w.])(?:[A-Za-z]:)?(?:\/|\\+)(?:Users|home)(?:\/|\\+)[^\\/\s"'`|)]+/g, '~')
+    .replace(/(?<!\w)-Users-[^-\\/\s"'`|)]+/g, '~');
 }
 
 export interface AddIssueParams {

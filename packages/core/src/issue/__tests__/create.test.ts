@@ -61,10 +61,10 @@ describe('addIssue — public text (T16064)', () => {
       const { title, body } = addIssue({
         ...base,
         title: 'fails in /home/jane/app',
-        body: `${homedir()}/a, "/Users/jane/b", C:\\Users\\jane\\c, https://example.com/home/page`,
+        body: `${homedir()}/a, "/Users/jane/b", C:\\Users\\jane\\c, https://example.com/home/page, D:\\\\Users\\\\jane\\\\d, -Users-jane-app`,
       });
       expect(title).toBe('[Bug]: fails in ~/app');
-      expect(body).toContain('~/a, "~/b", ~\\c, https://example.com/home/page');
+      expect(body).toContain('~/a, "~/b", ~\\c, https://example.com/home/page, ~\\\\d, ~-app');
       expect(body).toMatch(/^\| Install \| (npm|Homebrew|mise|other) \|$/m);
       expect(body).toContain('| Shell | zsh |');
       expect(body).not.toContain(homedir());
