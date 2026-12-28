@@ -2,7 +2,15 @@
  * T15847: a long-lived process asks whether a new one would open a store cleanly, because its
  * own open handle never notices damage or a report another process left.
  */
-import { mkdtempSync, rmSync, statSync, utimesSync, writeFileSync } from 'node:fs';
+import {
+  copyFileSync,
+  mkdtempSync,
+  renameSync,
+  rmSync,
+  statSync,
+  utimesSync,
+  writeFileSync,
+} from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
@@ -31,7 +39,8 @@ beforeEach(async () => {
 });
 
 afterEach(() => {
-  held.close();
+  if (held.isOpen) held.close();
+  _resetDualScopeDbCache('global');
   vi.unstubAllEnvs();
   rmSync(home, { recursive: true, force: true });
 });
@@ -41,6 +50,21 @@ it('finds damage under an open handle, also right after a clean answer', async (
   expect(await storeOpensClean('global', path)).toBe(true);
   writeFileSync(path, Buffer.alloc(statSync(path).size, 0xa5));
   utimesSync(path, new Date(), new Date(Date.now() + 1000));
+  expect(await storeOpensClean('global', path)).toBe(false);
+});
+
+it('refuses a sound file moved onto the path while the earlier one is still open', async () => {
+  held.close();
+  const swap = () => {
+    copyFileSync(path, `${path}.copy`);
+    renameSync(`${path}.copy`, path);
+  };
+  swap();
+  // Nothing here has the earlier file open, so the new one only has to be sound.
+  expect(await storeOpensClean('global', path)).toBe(true);
+  await openDualScopeDb('global');
+  expect(await storeOpensClean('global', path)).toBe(true);
+  swap();
   expect(await storeOpensClean('global', path)).toBe(false);
 });
 

@@ -26,6 +26,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { warmRunPaths } from '../warm/lifecycle.js';
 
 const PKG = join(import.meta.dirname, '../../..');
+const BUILT = existsSync(join(PKG, 'dist/cli/index.js'));
 /** Below init, so the harness running this suite is no ancestor of the CLI. */
 const NEUTRAL = `/bin/sh -c 'while kill -0 "$0" 2>/dev/null; do sleep 0.01; done; "$@" 3>&-; echo $? >&3' $$ "$@" &`;
 const NODE = [process.execPath, '--disable-warning=ExperimentalWarning'];
@@ -117,10 +118,12 @@ async function run({ root, env }: Caller, warm: '0' | '1', args: string[]) {
 const forgetNotices = async ({ root }: Caller) =>
   (await getTaskAccessor(root)).setMetaValue('lead_binding_warning', {});
 
-describe.skipIf(process.platform === 'win32' || !existsSync(join(PKG, 'dist/cli/index.js')))(
+// CI always builds the CLI first: without it these tests fail there instead of skipping.
+describe.skipIf(process.platform === 'win32' || (!BUILT && !process.env['CI']))(
   'callers that take turns through one warm daemon (T15847)',
   () => {
     beforeEach(() => {
+      expect(BUILT, 'build the CLI first').toBe(true);
       sandbox = realpathSync(mkdtempSync(join(tmpdir(), 'cleo-warm-callers-')));
       mkdirSync(join(sandbox, 'home'));
       vi.stubEnv('CLEO_HOME', join(sandbox, 'home'));
@@ -156,6 +159,7 @@ describe.skipIf(process.platform === 'win32' || !existsSync(join(PKG, 'dist/cli/
     });
 
     afterEach(async () => {
+      if (!BUILT) return;
       await closeAllDatabases();
       vi.unstubAllEnvs();
       rmSync(sandbox, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 });
