@@ -7,10 +7,13 @@
 
 import { existsSync, readFileSync } from 'node:fs';
 import { dirname, join, relative, resolve } from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
 import { fileURLToPath } from 'node:url';
 import { describe, expect, it } from 'vitest';
+import { enc } from '../../capture.js';
 import {
   applyOp,
+  decodeEnc,
   digestCell,
   digestCellOfWire,
   implementedMergeRuleIds,
@@ -46,7 +49,16 @@ const golden = JSON.parse(readFileSync(join(HERE, 'golden/merge-vectors.json'), 
   readonly digest: { readonly wire: readonly unknown[]; readonly text: string };
 };
 
-/** Every module `file` loads at run time: core sources it reaches, and package names. */
+/** The source file of a workspace module the build inlines, or null for another package. */
+function workspaceSource(spec: string): string | null {
+  const [, pkg, sub = 'index'] =
+    /^@cleocode\/(utils|contracts)(?:\/(.+?)(?:\.js)?)?$/.exec(spec) ?? [];
+  if (pkg === undefined) return null;
+  const base = resolve(SRC, '../..', pkg, 'src', sub);
+  return existsSync(`${base}.ts`) ? `${base}.ts` : join(base, 'index.ts');
+}
+
+/** Every module `file` loads at run time: workspace sources it reaches, and package names. */
 function importsOf(file: string, files = new Set<string>(), packages = new Set<string>()) {
   if (files.has(file)) return { files, packages };
   files.add(file);
@@ -54,8 +66,11 @@ function importsOf(file: string, files = new Set<string>(), packages = new Set<s
   const from = /^\s*(?:import|export)\s+(?!type\s)(?:[^;'"]*?\sfrom\s+)?['"]([^'"]+)['"]/gm;
   const lazy = /\b(?:import|require)\(\s*['"]([^'"]+)['"]/g;
   for (const [, spec = ''] of [...text.matchAll(from), ...text.matchAll(lazy)]) {
+    const source = spec.startsWith('.')
+      ? resolve(dirname(file), spec.replace(/\.js$/, '.ts'))
+      : workspaceSource(spec);
     if (!spec.startsWith('.')) packages.add(spec);
-    else importsOf(resolve(dirname(file), spec.replace(/\.js$/, '.ts')), files, packages);
+    if (source !== null) importsOf(source, files, packages);
   }
   return { files, packages };
 }
@@ -64,6 +79,14 @@ describe('@cleocode/core/sync/merge', () => {
   it('loads no store, Drizzle, node: module or package barrel', () => {
     const { files, packages } = importsOf(join(SRC, 'store/sync/merge/shared.ts'));
     expect([...files].map((f) => relative(SRC, f)).sort()).toEqual([
+      '../../contracts/src/cloud/ids.ts',
+      '../../contracts/src/ledger/index.ts',
+      '../../contracts/src/ledger/version.ts',
+      '../../contracts/src/status-registry.ts',
+      '../../contracts/src/sync-schema.ts',
+      '../../utils/src/format-bytes.ts',
+      '../../utils/src/index.ts',
+      '../../utils/src/redact.ts',
       'lifecycle/stages.ts',
       'store/schema/column-transforms.ts',
       'store/sync/hlc.ts',
@@ -82,7 +105,15 @@ describe('@cleocode/core/sync/merge', () => {
       '@cleocode/contracts/status-registry.js',
       '@cleocode/contracts/sync-schema.js',
       '@cleocode/utils',
+      'zod',
     ]);
+    // Ways to load a module that the patterns above cannot follow.
+    for (const f of files) {
+      const text = readFileSync(f, 'utf8');
+      expect(text, relative(SRC, f)).not.toMatch(
+        /createRequire|getBuiltinModule|import\(\s*[^'"\s)]/,
+      );
+    }
   });
 
   it('is exported by package.json from a file the build emits', () => {
@@ -131,20 +162,34 @@ describe('@cleocode/core/sync/merge', () => {
     expect(() => applyOp(UNSEEN_ROW, op, { table })).toThrow(/re-key/);
   });
 
-  it('spells a row the same from its wire values as from SQLite', () => {
+  it('spells a stored value the same through capture and wire as from SQLite', () => {
+    const db = new DatabaseSync(':memory:');
+    try {
+      db.exec('CREATE TABLE v (x)');
+      const add = db.prepare('INSERT INTO v VALUES (?)');
+      const values = [null, 'it’s "x"', 42n, -7n, 9007199254740993n, -9223372036854775808n];
+      const reals = [0.1, 5, 1e300, -0, 5e-324, Number.POSITIVE_INFINITY, Number.NEGATIVE_INFINITY];
+      for (const v of [...values, ...reals, Number.NaN, new Uint8Array([0, 255])]) add.run(v);
+      const read = db.prepare(`SELECT x, ${enc('x')} AS wire FROM v ORDER BY rowid`);
+      read.setReadBigInts(true);
+      const rows = read.all() as Array<{ x: unknown; wire: string }>;
+      expect(rows).toHaveLength(15);
+      expect(rowDigestText(rows.map((r) => digestCellOfWire(decodeEnc(r.wire))))).toBe(
+        rowDigestText(rows.map((r) => digestCell(r.x))),
+      );
+    } finally {
+      db.close();
+    }
+  });
+
+  it('keeps the digest text of the golden wire values', () => {
     const wire = golden.digest.wire.map((v) => LedgerWireValue.parse(v));
     expect(rowDigestText(wire.map(digestCellOfWire))).toBe(golden.digest.text);
-    const stored = [
+    // Spellings the sealer does not write still give what SQLite would store.
+    expect([2 ** 60, { $i: '007' }, { $r: 'NaN' }].map(digestCellOfWire)).toEqual([
+      { i: '1152921504606846976' },
+      { i: '7' },
       null,
-      'it’s "x"',
-      42n,
-      -7n,
-      9007199254740993n,
-      0.1,
-      5.0,
-      1e300,
-      new Uint8Array([0, 255]),
-    ];
-    expect(rowDigestText(stored.map((v) => digestCell(v)))).toBe(golden.digest.text);
+    ]);
   });
 });

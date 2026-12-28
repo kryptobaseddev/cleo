@@ -45,6 +45,7 @@ import {
 import { type CaptureTableDef, captureTableDef, enc } from '../capture.js';
 import { moveFieldState } from '../field-leave.js';
 import { syncSetTables } from '../flags.js';
+import { realOfWire } from '../row-digest.js';
 import {
   compressFieldHlcs,
   fieldHlcsOf,
@@ -116,12 +117,7 @@ export function wireToSql(v: LedgerWireValue): SQLInputValue {
   if (typeof v === 'number') return Number.isInteger(v) ? BigInt(v) : v;
   if (v === null || typeof v === 'string') return v;
   if ('$i' in v) return BigInt(v.$i);
-  if ('$r' in v) {
-    const t = v.$r.trim();
-    if (/^\+?Inf$/.test(t)) return Number.POSITIVE_INFINITY;
-    if (t === '-Inf') return Number.NEGATIVE_INFINITY;
-    return Number(t);
-  }
+  if ('$r' in v) return realOfWire(v.$r);
   return Buffer.from(v.$b, 'base64');
 }
 
