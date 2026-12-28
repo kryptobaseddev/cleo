@@ -1115,6 +1115,7 @@ export interface VerifyMemoryEntryResult {
  * @param id - Entry id.
  * @returns What was verified, `E_NOT_FOUND` for an unknown or invalidated entry,
  *   or `E_DB_UNAVAILABLE`.
+ * @throws Error when the store refuses the read or the update, for example when it is locked.
  * @example
  * ```ts
  * const result = await verifyMemoryEntry(root, 'D001');
@@ -1151,8 +1152,10 @@ export async function verifyMemoryEntry(
             db.prepare(
               `UPDATE ${table} SET verified = 1, updated_at = ?, validated_at = ? WHERE id = ?`,
             ).run(now, now, id);
-          } catch {
+          } catch (err) {
             // validated_at may not exist on older stores.
+            // @sync-invariant none:local-only a failed local write is passed on as it is
+            if (!(err instanceof Error && err.message.includes('no such column'))) throw err;
             markVerified();
           }
         } else {
@@ -1166,8 +1169,10 @@ export async function verifyMemoryEntry(
         verifiedAt: alreadyVerified ? null : now,
         narrative: row.narrative ?? null,
       });
-    } catch {
-      // Try the next table.
+    } catch (err) {
+      // Only a missing table is skipped: a failed write is not an unknown entry.
+      // @sync-invariant none:local-only a failed local write is passed on as it is
+      if (!(err instanceof Error && err.message.includes('no such table'))) throw err;
     }
   }
   // @sync-invariant none:input-shape an unknown entry is refused; nothing is written

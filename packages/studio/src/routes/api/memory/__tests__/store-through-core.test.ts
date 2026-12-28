@@ -23,6 +23,7 @@ import { runWithConnectionHandle } from '@cleocode/core/sessions/connection-sess
 import { getTaskAccessor } from '@cleocode/core/store/data-accessor';
 import { _resetDualScopeDbCache } from '@cleocode/core/store/dual-scope-db';
 import { getBrainAccessor } from '@cleocode/core/store/memory-accessor';
+import { getBrainNativeDb } from '@cleocode/core/store/memory-sqlite';
 import { createSession } from '@cleocode/core/store/session-store';
 import { closeAllDatabases } from '@cleocode/core/store/sqlite';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -393,6 +394,21 @@ describe('POST /api/memory/verify (T16184)', () => {
       expect((await post(verifyPOST, { id })).status).toBe(200);
       expect(await isVerified(kind, id)).toBe(true);
     }
+  });
+
+  it('answers 500, not 404, when the store refuses the update', async () => {
+    const id = (await post(decisionPOST, decision)).reply.data?.id ?? '';
+    await withStudioProjectScope(shown, async () => {
+      await getBrainAccessor(shown);
+      getBrainNativeDb(shown)?.exec(
+        `CREATE TRIGGER refuse_verify BEFORE UPDATE OF verified ON brain_decisions
+         BEGIN SELECT RAISE(ABORT, 'database is locked'); END`,
+      );
+    });
+    const { status, reply } = await post(verifyPOST, { id });
+    expect(status).toBe(500);
+    expect(reply.error).toMatchObject({ code: 'E_BRAIN_WRITE', message: 'database is locked' });
+    expect(await isVerified('decision', id)).toBe(false);
   });
 
   it('answers 404 for an unknown id and 503 without a store', async () => {

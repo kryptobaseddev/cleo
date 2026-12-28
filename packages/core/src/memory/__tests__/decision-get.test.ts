@@ -4,6 +4,7 @@
  * @task T15597
  */
 
+import { writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -331,15 +332,35 @@ describe('a repeated decision and the task it names (T16184)', () => {
     expect(await read(id)).toMatchObject({ linkedTask: null });
   });
 
-  it('an approval that names another task is not recorded for the task the row keeps', async () => {
+  it.each([
+    ['T002', 'T002', { linked: [{ kind: 'task', id: 'T002' }], notLinked: [] }],
+    [
+      'T999',
+      null,
+      { linked: [], notLinked: [{ kind: 'task', id: 'T999', reason: 'no such task' }] },
+    ],
+  ])('accepting for %s records the approver and that task', async (contextTaskId, linkedTask, originLinks) => {
     callAs(OTHER, 'worker');
     const id = await store({ taskId: 'T001' });
     callAs(SESSION, 'open-goal-decider');
-    await repeat({ contextTaskId: 'T002', confirmationState: 'accepted' });
+    const again = await repeat({ contextTaskId, confirmationState: 'accepted' });
+    expect(again).toMatchObject({ id, originLinks });
     expect(await read(id)).toMatchObject({
-      linkedTask: 'T001',
+      linkedTask,
       confirmationState: 'accepted',
-      recorder: { sessionId: null, agentId: null },
+      recorder: { sessionId: SESSION, agentId: 'open-goal-decider' },
     });
+  });
+
+  it('writes the links of a named task with autoCapture off, also on the first store', async () => {
+    writeFileSync(
+      join(env.cleoDir, 'config.json'),
+      JSON.stringify({ brain: { autoCapture: false } }),
+    );
+    callAs(SESSION, 'worker');
+    const id = await store({ taskId: 'T001' });
+    expect(await linkedTo(id)).toEqual(['task:T001']);
+    await repeat({ contextTaskId: 'T002' });
+    expect(await linkedTo(id)).toEqual(['task:T001', 'task:T002']);
   });
 });

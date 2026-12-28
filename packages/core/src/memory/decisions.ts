@@ -669,8 +669,9 @@ async function linkDecisionContext(
  * Duplicate detection: same decision text (case-insensitive).
  *
  * A duplicate is linked to the task and epic named now. Its context columns are
- * filled when empty and never replaced (T16184). An unknown task or epic is not
- * linked, and `originLinks.notLinked` names it.
+ * filled when empty and kept otherwise, except that a call stating a confirmation
+ * state records the decision for its own task (T16184). An unknown task or epic is
+ * not linked, and `originLinks.notLinked` names it.
  *
  * @task T5155
  */
@@ -840,16 +841,13 @@ export async function storeDecision(
     // re-records the decision: all of them are its own. A call that states none
     // leaves them; if it is another caller and rewrites the rationale or adds the
     // task, no single call wrote the row, so the recorder becomes unknown (null).
-    // So it does when a restating call names another task than the row keeps (T16184).
     const restates = params.confirmationState !== undefined;
     const decidedBy = params.decidedBy ?? (restates ? 'agent' : undefined);
-    const taskId =
-      restates && !params.contextTaskId ? null : (duplicate.contextTaskId ?? validTaskId ?? null);
+    const taskId = (restates ? validTaskId : (duplicate.contextTaskId ?? validTaskId)) ?? null;
     const sameRecord =
       (params.rationale.trim() === duplicate.rationale && taskId === duplicate.contextTaskId) ||
       (recorder.sessionId === duplicate.recorderSessionId &&
         recorder.agentId === duplicate.recorderAgentId);
-    const vouchesForTask = taskId === (params.contextTaskId ?? null);
     const updatedQuality = computeDecisionQuality({
       confidence: params.confidence,
       rationale: params.rationale.trim(),
@@ -878,8 +876,8 @@ export async function storeDecision(
         ...(restates
           ? {
               confirmationState: params.confirmationState,
-              recorderSessionId: vouchesForTask ? recorder.sessionId : null,
-              recorderAgentId: vouchesForTask ? recorder.agentId : null,
+              recorderSessionId: recorder.sessionId,
+              recorderAgentId: recorder.agentId,
             }
           : sameRecord && params.decidedBy === undefined
             ? {}
