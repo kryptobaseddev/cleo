@@ -164,7 +164,14 @@ export function parseIssueTemplates(projectDir?: string): IssueTemplate[] {
   }
 
   // Strategy 2: Check project's .github/ISSUE_TEMPLATE/ (for contributors)
-  const dir = projectDir ?? getProjectRoot();
+  let dir = projectDir;
+  if (dir === undefined) {
+    try {
+      dir = getProjectRoot();
+    } catch {
+      return []; // Outside a project: a broken init or install must still be reportable (T16064).
+    }
+  }
   const templateDir = join(dir, TEMPLATE_DIR);
 
   if (!existsSync(templateDir)) return [];
@@ -186,8 +193,7 @@ export function parseIssueTemplates(projectDir?: string): IssueTemplate[] {
  */
 export function getTemplateConfig(cwd?: string): IssueTemplate[] {
   // Strategy 1: Live parse
-  const projectDir = cwd ?? getProjectRoot();
-  const liveTemplates = parseIssueTemplates(projectDir);
+  const liveTemplates = parseIssueTemplates(cwd);
   if (liveTemplates.length > 0) return liveTemplates;
 
   // Strategy 2: Cached config

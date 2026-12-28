@@ -9,6 +9,7 @@
  */
 
 import { execFileSync } from 'node:child_process';
+import { homedir } from 'node:os';
 import { ExitCode } from '@cleocode/contracts/exit-codes.js';
 import { boundedExecOptions } from '@cleocode/paths';
 import { BUILD_CONFIG } from '../config/build-config.js';
@@ -129,6 +130,14 @@ function addGhIssue(title: string, body: string, labels: string): string {
   }
 }
 
+/** Replace home folders, which contain the user name, with `~` in public text (T16064). */
+function hideHomePaths(text: string): string {
+  const home = homedir();
+  // Some containers set HOME=/, which must not replace every slash.
+  const hidden = home.length > 1 ? text.replaceAll(home, '~') : text;
+  return hidden.replace(/(?<![\w.])(?:[A-Za-z]:)?[\\/](?:Users|home)[\\/][^\\/\s"'`|)]+/g, '~');
+}
+
 export interface AddIssueParams {
   issueType: string;
   title: string;
@@ -136,6 +145,8 @@ export interface AddIssueParams {
   severity?: string;
   area?: string;
   dryRun?: boolean;
+  /** Called with the exact public text right before it is sent; not called on a dry run. */
+  beforeSend?: (issue: { repo: string; title: string; labels: string; body: string }) => void;
 }
 
 export interface AddIssueResult {
@@ -170,10 +181,10 @@ export function addIssue(params: AddIssueParams): AddIssueResult {
   const template = getTemplateForSubcommand(issueType);
   const labels = template?.labels?.join(',') ?? issueType;
   const titlePrefix = template?.title ?? '';
-  const fullTitle = titlePrefix ? `${titlePrefix}${title}` : title;
+  const fullTitle = hideHomePaths(titlePrefix ? `${titlePrefix}${title}` : title);
 
   // Build structured body
-  const fullBody = buildIssueBody(issueType, body, severity, area);
+  const fullBody = hideHomePaths(buildIssueBody(issueType, body, severity, area));
 
   if (dryRun) {
     return {
@@ -187,6 +198,7 @@ export function addIssue(params: AddIssueParams): AddIssueResult {
   }
 
   checkGhCli();
+  params.beforeSend?.({ repo: CLEO_REPO, title: fullTitle, labels, body: fullBody });
   const issueUrl = addGhIssue(fullTitle, fullBody, labels);
   const issueNumber = issueUrl.match(/(\d+)$/)?.[1] ?? 'unknown';
 
