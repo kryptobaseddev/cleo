@@ -6,7 +6,7 @@ import { hash } from 'node:crypto';
 import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import type { Session, Task } from '@cleocode/contracts';
+import type { ResumeLeadView, Session, Task } from '@cleocode/contracts';
 import { formatProjectManifest } from '@cleocode/paths';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { readProjectResumeAnchors } from '../../project-info.js';
@@ -184,6 +184,101 @@ describe('long notes (T15916)', () => {
     expect(whole).toBeGreaterThan(0);
     expect(shortened).toBeGreaterThan(0);
   });
+
+  /** What no added row may change (T16207). */
+  const kept = (view: ResumeLeadView) => {
+    const { status, statusReason, savedNextAction, newCheckpoint, pendingQuestions } = view;
+    const { holds, holdsTotal, blockers, directives, checkpoint } = view;
+    const action = { status, statusReason, savedNextAction, newCheckpoint, pendingQuestions };
+    return { ...action, holds, holdsTotal, blockers, directives, savedAt: checkpoint.savedAt };
+  };
+
+  it.each([
+    'x',
+    'Δ',
+    '🐾',
+  ])('T16207: decisions give way before anything else (%s)', async (char) => {
+    const { storeDecision } = await import('../../memory/decisions.js');
+    for (let i = 0; i < 24; i++)
+      await storeDecision(root, {
+        type: 'technical',
+        decision: `Decision ${i} ${char.repeat(1500)}`,
+        rationale: 'Fixture',
+        confidence: 'high',
+        contextTaskId: ROOTS[i % 8],
+        confirmationState: 'accepted',
+        _skipGate: true,
+      });
+    const inForce = (yes: boolean) =>
+      getNativeTasksDb(root)!
+        .prepare('UPDATE brain_decisions SET invalid_at = ?')
+        .run(yes ? null : AT);
+    const shown = new Set<number | undefined>();
+    for (const size of [40, 200, 300, 380, 420, 500, 800, 2000, 12_000]) {
+      fill(size, char);
+      await save();
+      inForce(false);
+      const base = kept((await resume())!);
+      inForce(true);
+      const view = (await resume())!;
+      expect(kept(view), String(size)).toEqual(base);
+      expect(bytes(view)).toBeLessThanOrEqual(8192);
+      expect(JSON.stringify(view)).not.toMatch(/\\ud[89ab]/i);
+      expect(view.decisions).toMatchObject({
+        count: 24,
+        read: 'cleo memory decision-find --limit 24',
+      });
+      shown.add(view.decisions?.items.length);
+    }
+    expect(shown).toContain(3);
+    expect(shown).toContain(0);
+    // A STOP that needs the room keeps it, whatever happens to the count.
+    for (const length of [5000, 5400, 5600, 5800, 6000, 6200]) {
+      const stop = `STOP: ${'x'.repeat(length)}`;
+      note('T5', stop);
+      for (const id of ROOTS.slice(5)) note(id, 'Short');
+      await save();
+      inForce(false);
+      const base = kept((await resume())!);
+      inForce(true);
+      const view = (await resume())!;
+      expect(kept(view), String(length)).toEqual(base);
+      expect(bytes(view)).toBeLessThanOrEqual(8192);
+    }
+  });
+
+  it('T16207: counts the decisions beside many long holds', async () => {
+    const { storeDecision } = await import('../../memory/decisions.js');
+    for (let i = 0; i < 30; i++)
+      await storeDecision(root, {
+        type: 'technical',
+        decision: `Decision ${i} ${'x'.repeat(600)}`,
+        rationale: 'Fixture',
+        confidence: 'high',
+        contextTaskId: ROOTS[i % 8],
+        confirmationState: 'accepted',
+        _skipGate: true,
+      });
+    const inForce = (yes: boolean) =>
+      getNativeTasksDb(root)!
+        .prepare('UPDATE brain_decisions SET invalid_at = ?')
+        .run(yes ? null : AT);
+    let counted = 0;
+    for (let size = 200; size < 1400; size += 50) {
+      note('T3', ...Array.from({ length: 11 }, (_, i) => `HOLD ${i}: ${'y'.repeat(size)}`));
+      await save();
+      inForce(false);
+      const base = kept((await resume())!);
+      inForce(true);
+      const view = (await resume())!;
+      expect(kept(view), String(size)).toEqual(base);
+      expect(bytes(view)).toBeLessThanOrEqual(8192);
+      // Only a full answer may lack the count (T16215).
+      if (view.decisions?.count === 30) counted++;
+      else expect(bytes(view), String(size)).toBeGreaterThan(8192 - 48 - 120);
+    }
+    expect(counted).toBeGreaterThan(0);
+  }, 120_000);
 
   it('gives each of many long holds a line, and counts the cut ones with their read', async () => {
     const line = (i: number) => `HOLD ${i}: ` + '界'.repeat(500);
