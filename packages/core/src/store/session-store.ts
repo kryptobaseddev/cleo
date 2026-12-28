@@ -2993,6 +2993,50 @@ export async function callerMayTake(
   return (await mayResume(session, root, keys)) ? 'resume' : null;
 }
 
+/**
+ * The mailbox that shows another conversation still runs this session (T16276): the one of its
+ * agent name, or any that the conversation which started it holds. v2026.12.19 recorded no process
+ * for a named agent, so its quiet session can still be in use.
+ *
+ * Undefined for the conversation or program on record, when the mailbox was given up or its holder's
+ * process is gone, and without AgentMBX, which leaves the rules of the session's own record.
+ */
+async function mailboxOfLiveHolder(
+  session: Session,
+  root: string,
+  keys: readonly TerminalKey[],
+): Promise<string | undefined> {
+  if (session.status !== 'active' || process.env['CLEO_AGENTMBX_DISABLE'] === '1') return undefined;
+  const provider = keys.find((k) => k.kind === 'provider')?.key;
+  const own = keys.find((k) => k.key.startsWith('harness:'))?.key;
+  const stored = (await listSessionBindingKeys([session.id], root)).get(session.id) ?? [];
+  const conversations = await boundConversations(session.id, root);
+  if (provider && conversations.includes(provider)) return undefined;
+  if (own && stored.some((k) => sameProcess(k.key, own))) return undefined;
+  const { leadSeatAgent } = await import('../sessions/role-guard.js');
+  const names = [
+    session.agentIdentifier,
+    session.agentHandle,
+    await leadSeatAgent(root, session.id),
+  ];
+  const only = new Set(conversations).size === 1 ? conversations[0] : undefined;
+  const started = (await startingConversation(session, root)) ?? only;
+  const { listMailboxHolders } = await import('../orchestrate/agentmbx.js');
+  for (const holder of await listMailboxHolders(root)) {
+    const source = TERMINAL_KEY_SOURCES.find((s) => s.mailboxCli === holder.cli)?.envVar;
+    const conversation = `env:${source}=${holder.session}`;
+    if (!names.includes(holder.name) && conversation !== started) continue;
+    if (conversation === provider) continue;
+    if (holder.pid !== undefined) {
+      if (own && bindingProcess(own)?.pid === holder.pid) continue;
+      if (probePidLiveness(holder.pid) === 'gone') continue;
+    } else if (conversations.includes(conversation) && (await isLeftBehind(session.id, root, keys)))
+      continue;
+    return holder.name;
+  }
+  return undefined;
+}
+
 /** Verify an explicitly selected session before a resume or end can change it. */
 export async function checkSessionSelection(
   session: Session,
@@ -3043,6 +3087,13 @@ export async function checkSessionSelection(
       `${later}Continue in the conversation that runs ${session.id}${splitTerminalKeys(keys).provider ? '' : `, or set CLEO_SESSION_ID=${session.id} in a script of that session`}. ${await closeCopy(session.id, root)}${separate}`,
     );
   }
+  const mailbox = operation === 'resume' && (await mailboxOfLiveHolder(session, root, keys));
+  if (mailbox)
+    refuseUnbound(
+      operation,
+      `Cannot resume session ${session.id}: another conversation still holds its mailbox '${mailbox}', so its agent may still be working.`,
+      `Continue in that conversation. To move its work here, close that program or release the mailbox there, then repeat this command. To work separately, ${await startOwnSession()}`,
+    );
   await checkSessionJoin(session.id, splitTerminalKeys(keys).provider, root);
 }
 

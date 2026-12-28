@@ -1157,6 +1157,38 @@ export async function listLiveMailboxes(runner?: MbxRunner): Promise<MbxOutcome<
 }
 
 /**
+ * The mailboxes of a project that a provider session holds now (T16276). The session ids are for a
+ * comparison only: never print or store them.
+ *
+ * @param projectRoot - The project directory.
+ * @param runner - Process runner (default {@link runAgentMbx}).
+ * @returns Name, harness CLI, provider session and process of each holder. Empty when AgentMBX is
+ *   absent, disabled or unreadable: that is no evidence of a holder.
+ */
+export async function listMailboxHolders(
+  projectRoot: string,
+  runner?: MbxRunner,
+): Promise<Array<Required<MbxSession> & { name: string; pid?: number }>> {
+  const args = ['identity', 'list', '--project', resolve(projectRoot), '--json'];
+  const r = await runnerOf(runner)(args);
+  if (r.missing || r.exitCode !== 0) return [];
+  const rows = asRecord(parseJson(r.stdout))?.['identities'];
+  if (!Array.isArray(rows)) return [];
+  return rows.map(asRecord).flatMap((row) => {
+    const holder = asRecord(row?.['holder']);
+    const [name, cli, session, pid] = [
+      str(row, 'name'),
+      str(holder, 'cli'),
+      str(holder, 'session_id'),
+      holder?.['pid'],
+    ];
+    if (row?.['registered'] !== true || row['retired'] === true) return [];
+    if (!['held', 'idle'].includes(str(row, 'state')) || !name || !cli || !session) return [];
+    return [{ name, cli, session, ...(typeof pid === 'number' && pid > 0 && { pid }) }];
+  });
+}
+
+/**
  * Minutes without activity after which a live agent that still has unacked
  * mail counts as stuck (T14924).
  */

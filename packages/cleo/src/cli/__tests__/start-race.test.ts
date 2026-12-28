@@ -1243,6 +1243,58 @@ describe('a worker that starts by name only in the lead’s conversation', () =>
       180_000,
     );
 
+    it.each([
+      ['its conversation holds its mailbox', 'lead', 'race-conversation', process.pid, true],
+      ['its conversation holds another mailbox', 'office', 'race-conversation', process.pid, true],
+      ['another conversation holds its mailbox', 'lead', 'race-other', process.pid, true],
+      ['the holder of its mailbox is dead', 'lead', 'race-conversation', 99_999_999, false],
+      ['its mailbox was given up', 'lead', null, process.pid, false],
+    ])(
+      'T16276: a resume of a quiet session by another harness when %s',
+      async (_, name, holds, pid, refuses) => {
+        const lead = await startUnder19();
+        const quiet = new Date(Date.now() - 6 * 60_000).toISOString();
+        query(
+          `UPDATE tasks_sessions SET started_at = '${quiet}', last_activity = '${quiet}' WHERE id = '${lead}' RETURNING id`,
+        );
+        const mailbox = {
+          ...{ name, registered: true, retired: false },
+          ...(holds
+            ? { state: 'held', holder: { cli: 'claude', session_id: holds, pid } }
+            : { state: 'available', claimable: true }),
+        };
+        writeFileSync(
+          join(root, 'bin/agentmbx'),
+          `#!/bin/sh\ntest "$1 $2" = 'identity list' || exit 1\necho '${JSON.stringify({ identities: [mailbox] })}'\n`,
+          { mode: 0o755 },
+        );
+        const codex = {
+          ...named,
+          CLAUDE_CODE_SESSION_ID: undefined,
+          CODEX_THREAD_ID: 'race-codex',
+          CLEO_AGENTMBX_DISABLE: undefined,
+          CLEO_AGENTMBX_BIN: join(root, 'bin/agentmbx'),
+          MBX_HOME: join(root, 'mbx'),
+        };
+        const before = kept();
+        const resumed = await shell(
+          `cleo session resume ${lead} && cleo update T7000 --note taken >&2`,
+          codex,
+          'codex',
+        );
+        if (!refuses) {
+          expect(resumed.code, resumed.label).toBe(0);
+          expect(notes()).toContain('taken');
+          return;
+        }
+        expect(resumed.body.error?.codeName, resumed.label).toBe('E_SESSION_UNBOUND');
+        expect(resumed.body.error.message, resumed.label).toContain(`mailbox '${name}'`);
+        expect(resumed.label).not.toContain(String(holds));
+        expect(kept()).toEqual(before);
+      },
+      180_000,
+    );
+
     it('T16276: a harness without a conversation id does not get a named session by its id, a plain script does', async () => {
       const lead = await startUnder19();
       const nobody = { CLAUDE_CODE_SESSION_ID: undefined, CLEO_SESSION_ID: lead };
