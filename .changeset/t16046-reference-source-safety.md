@@ -2,7 +2,7 @@
 id: t16046-reference-source-safety
 tasks: [T16046]
 kind: fix
-summary: "Briefing reports missing or damaged public instructions during optional AKB reference lookup"
+summary: Briefing reports missing or damaged public instructions during optional AKB reference lookup
 ---
 
 With optional AKB reference lookup enabled, `cleo briefing inject` checks the
