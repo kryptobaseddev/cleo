@@ -4,6 +4,13 @@
  * global stores of three sizes: time of each phase, peak memory, file sizes, disk
  * space while it builds, and how fast the file is read. Each memory adds a graph
  * node and an edge, and one in ten was replaced.
+ *
+ * The file is read in two ways (T16218): through the pilot's loader, as now, and
+ * with AKB's `shipped` open and one checkpoint that every read names. The second
+ * is safe only for a finished, proven file, and for as long as it stays open. It
+ * imports the vendored engine itself, as the loader hands out neither. It also
+ * says what the bytes of the file are.
+ *
  * It only runs when called: CI does not.
  *
  * Every row is printed as soon as it is known. After five minutes the script
@@ -18,7 +25,7 @@ import { mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeSync } fro
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
-import { fileURLToPath } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 import { sandboxEnvironment } from '../lib/sandbox-env.mjs';
 
 const SIZES = [100, 1_000, 10_000];
@@ -26,6 +33,9 @@ const SIZES = [100, 1_000, 10_000];
 const SAMPLES = 5;
 /** All of it, with some seconds left to clean up. */
 const MOST_MS = 290_000;
+/** How many entries each reading process gets, and the reads that are shown. */
+const READS = 10;
+const SHOWN = [1, 2, 3, READS];
 const WORDS = 'queue cache index retry batch token parser writer reader ledger branch'.split(' ');
 const scope = { scope: 'global' };
 const load = (path) => import(new URL(`../../packages/core/dist/${path}.js`, import.meta.url).href);
@@ -140,15 +150,16 @@ async function whole(storePath, file) {
   // What the reading processes ask for.
   const actor = memoryReader(scope, 'personal');
   const reader = await loadAkbEngine('akb').openStore(file);
-  const hits = await reader.search(actor, WORDS[0], { limit: 2 });
+  const hits = await reader.search(actor, WORDS[0], { limit: READS });
   await reader.close();
-  assert.equal(hits.length, 2);
+  assert.equal(hits.length, READS, 'too few memories to read from');
   return {
     total,
     rss,
     akb,
     index,
     rows: report.tables.reduce((sum, { carried }) => sum + carried, 0),
+    sourceRows: report.tables.reduce((sum, { rows }) => sum + rows, 0),
     // The file and its index lie side by side just before the rename.
     peak: Math.max(watched.peak, akb + index),
     asks: { actor, keys: hits.map(({ key }) => key) },
@@ -172,11 +183,83 @@ async function askTwice(file, ask) {
   return { first, later };
 }
 
-function get(file, asks) {
+/** The two ways to read, each from a loaded engine to a reader and the options of its reads. */
+const ARMS = {
+  default: async () => {
+    const { loadAkbEngine } = await load('memory/pilot/akb-engine');
+    const engine = loadAkbEngine('akb');
+    return { open: (file) => engine.openStore(file) };
+  },
+  pinned: async () => {
+    const url = new URL('../../packages/core/vendor/akb/engine-file.mjs', import.meta.url);
+    const { Akb, sqlite } = await import(url.href);
+    return {
+      open: (file) => Akb.open(sqlite(file, { shipped: true })),
+      pin: async (reader) => ({ known: (await reader.checkpoint())?.seq ?? 0 }),
+    };
+  },
+};
+
+/** Get ten entries, one after the other. All times in milliseconds. */
+async function gets(file, asks, arm) {
   const { actor, keys } = JSON.parse(asks);
-  return askTwice(file, async (reader, nth) => {
-    assert.equal((await reader.get(actor, keys[nth]))?.key, keys[nth]);
+  const times = {};
+  const timed = async (name, step) => {
+    const start = performance.now();
+    const result = await step();
+    times[name] = performance.now() - start;
+    return result;
+  };
+  const { open, pin } = await ARMS[arm]();
+  times['start to engine loaded'] = sinceStart();
+  const reader = await timed('open', () => open(file));
+  const opts = pin ? await timed('checkpoint', () => pin(reader)) : undefined;
+  const entries = [];
+  const start = performance.now();
+  for (const [i, key] of keys.entries()) {
+    entries.push(await timed(`get ${i + 1}`, () => reader.get(actor, key, opts)));
+    if (i === 0) times['start through get 1'] = sinceStart();
+  }
+  times[`${keys.length} gets together`] = performance.now() - start;
+  times[`start through get ${keys.length}`] = sinceStart();
+  const rss = process.resourceUsage().maxRSS * 1024;
+
+  // Not timed: each answer is the entry that was asked for, and is not for everyone.
+  const outsider = { ...actor, audience: 'public' };
+  for (const [i, key] of keys.entries()) {
+    assert.equal(entries[i]?.key, key);
+    assert.equal(await reader.get(outsider, key, opts), null);
+  }
+  await reader.close();
+  const said = entries.map(({ key, title, data, citation, citations }) => {
+    return { key, title, data, citation, citations };
   });
+  return { times, rss, said: createHash('sha256').update(JSON.stringify(said)).digest('hex') };
+}
+
+/** The bytes of every table and index of a finished file. `parts` is null without dbstat. */
+function bytes(file) {
+  // Immutable: any other open of a WAL database leaves files beside it.
+  const db = new DatabaseSync(new URL(`${pathToFileURL(file).href}?immutable=1`), {
+    readOnly: true,
+  });
+  try {
+    const page = db.prepare('PRAGMA page_size').get().page_size;
+    const free = db.prepare('PRAGMA freelist_count').get().freelist_count * page;
+    const parts = db
+      .prepare(
+        `SELECT d.name, d.pgsize AS bytes, s.type, s.tbl_name AS owner
+         FROM dbstat AS d LEFT JOIN sqlite_schema AS s ON s.name = d.name
+         WHERE d.aggregate = TRUE ORDER BY d.pgsize DESC, d.name`,
+      )
+      .all();
+    return { free, parts };
+  } catch (error) {
+    if (/no such (table|module): dbstat/.test(error.message)) return { parts: null };
+    throw error;
+  } finally {
+    db.close();
+  }
 }
 
 async function search(file, asks) {
@@ -226,7 +309,9 @@ function main(sizes) {
 
 Node ${process.version} on ${process.platform}-${process.arch} · files cached · each step in a process of its own
 
-The export and its phases are **single runs**: read them as a size, not as a precise figure. The phases come from a second export, step by step. Only the reading times are medians, of ${SAMPLES} fresh processes each; "first" counts from the start of the process.
+The export and its phases are **single runs**: read them as a size, not as a precise figure. The phases come from a second export, step by step. Only the reading times are medians, of ${SAMPLES} fresh processes each; "first" and "start" count from the start of the process.
+
+"default" reads through the pilot's loader, which checks the engine's bytes and the file before it opens it. "pinned" opens the file with \`shipped\` and names one checkpoint in every read; it skips the loader and its checks, so compare the gets apart from the start and the open.
 
 | Memories | Measure | Value | From |
 | ---: | --- | ---: | --- |`);
@@ -246,34 +331,98 @@ The export and its phases are **single runs**: read them as a size, not as a pre
       doing = `${size}: the export`;
       const done = run('whole', store, file('whole'));
       if (!done) return false;
+      const perRow = (count) =>
+        `${(count / done.sourceRows).toFixed(0)} bytes per source row, ${(count / done.rows).toFixed(0)} per carried row`;
       print('single run', [
+        ['source rows, of every memory and document table', done.sourceRows],
         ['rows carried', done.rows],
         ['whole export', ms(done.total)],
         ['peak memory', mib(done.rss)],
         ['AKB file', mib(done.akb)],
-        ['AKB file per row carried', `${(done.akb / done.rows).toFixed(0)} bytes`],
+        ['AKB file per row', perRow(done.akb)],
         ['saved index', mib(done.index)],
         ['most disk space while building', mib(done.peak)],
       ]);
 
-      for (const [step, name] of [
-        ['get', 'get'],
-        ['search', 'search with the saved index'],
-      ]) {
-        doing = `${size}: ${name}`;
-        const taken = [];
-        for (let i = 0; i < SAMPLES; i++) {
-          const times = run(step, file('whole'), JSON.stringify(done.asks));
-          if (!times) return false;
-          taken.push(times);
+      doing = `${size}: the bytes of the file`;
+      const held = run('bytes', file('whole'));
+      if (!held) return false;
+      if (held.parts) {
+        const counted = held.parts.reduce((sum, part) => sum + part.bytes, held.free);
+        const share = (count) =>
+          `${mib(count)}, ${((count / done.akb) * 100).toFixed(1)} % of the file, ${perRow(count)}`;
+        print('dbstat', [
+          ...held.parts.map(({ name, type, owner, bytes: count }) => [
+            type === 'index' ? `index ${name} of ${owner}` : `table ${name}`,
+            share(count),
+          ]),
+          ['free pages', share(held.free)],
+          ['pages of neither', share(done.akb - counted)],
+        ]);
+      } else {
+        print('dbstat', [['bytes per table and index', 'unknown: node:sqlite has no dbstat here']]);
+      }
+
+      const asks = JSON.stringify(done.asks);
+      const median = (values) => values.sort((a, b) => a - b)[(SAMPLES - 1) / 2];
+
+      doing = `${size}: the gets`;
+      const taken = { default: [], pinned: [] };
+      for (let i = 0; i < SAMPLES; i++) {
+        // Alternate, so that a busy moment on the machine touches both.
+        for (const arm of Object.keys(taken)) {
+          const one = run('gets', file('whole'), asks, arm);
+          if (!one) return false;
+          taken[arm].push(one);
         }
-        const median = (key) =>
-          taken.map((times) => times[key]).sort((a, b) => a - b)[(SAMPLES - 1) / 2];
+      }
+      const answers = new Set(Object.values(taken).flatMap((all) => all.map(({ said }) => said)));
+      assert.equal(answers.size, 1, 'the two ways to read gave different text or citations');
+      const time = (arm, name) => median(taken[arm].map(({ times }) => times[name]));
+      const faster = [];
+      for (const name of [
+        'start to engine loaded',
+        'open',
+        'checkpoint',
+        ...SHOWN.map((nth) => `get ${nth}`),
+        `${READS} gets together`,
+        'start through get 1',
+        `start through get ${READS}`,
+      ]) {
+        const pinned = time('pinned', name);
+        // The default takes no checkpoint.
+        const usual = name === 'checkpoint' ? null : time('default', name);
+        if (usual !== null && usual < pinned) faster.push(name);
         print(`median of ${SAMPLES}`, [
-          [`first ${name}, start included`, ms(median('first'))],
-          [`later ${name}, same process`, ms(median('later'))],
+          [`${name}, default`, usual === null ? 'none' : ms(usual)],
+          [`${name}, pinned`, ms(pinned)],
         ]);
       }
+      print(`median of ${SAMPLES}`, [
+        ...Object.keys(taken).map((arm) => [
+          `peak memory of ${READS} gets, ${arm}`,
+          mib(median(taken[arm].map(({ rss }) => rss))),
+        ]),
+        ['where the default is faster', faster.join(', ') || 'nowhere'],
+      ]);
+
+      doing = `${size}: search`;
+      const searches = [];
+      for (let i = 0; i < SAMPLES; i++) {
+        const times = run('search', file('whole'), asks);
+        if (!times) return false;
+        searches.push(times);
+      }
+      print(`median of ${SAMPLES}`, [
+        [
+          'first search with the saved index, start included',
+          ms(median(searches.map((t) => t.first))),
+        ],
+        [
+          'later search with the saved index, same process',
+          ms(median(searches.map((t) => t.later))),
+        ],
+      ]);
 
       doing = `${size}: the phases`;
       const times = run('phases', store, file('phases'));
@@ -297,7 +446,7 @@ The export and its phases are **single runs**: read them as a size, not as a pre
 
 if (process.env.AKB_EXPORT_STEP) {
   const [step, ...args] = process.argv.slice(2);
-  const steps = { make: makeStore, whole, get, search, phases };
+  const steps = { make: makeStore, whole, gets, bytes, search, phases };
   writeSync(3, JSON.stringify((await steps[step](...args)) ?? {}));
 } else {
   const asked = process.argv.slice(2).map(Number);
