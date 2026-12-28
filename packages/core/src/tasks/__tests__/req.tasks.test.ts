@@ -729,12 +729,14 @@ describe('typed requirement persistence', () => {
     });
 
     it('migrate proposes the executable in cmd and its arguments in args', async () => {
+      const command = 'pnpm run check returns exit 0';
       const task = (await accessor.loadSingleTask('T121'))!;
       await accessor.transaction(async (tx) => {
-        await tx.upsertSingleTask({ ...task, acceptance: ['pnpm run check returns exit 0'] });
+        await tx.upsertSingleTask({ ...task, acceptance: [command] });
       });
       const preview = await reqMigrate(root, 'T121', false, accessor);
-      expect(preview.proposals[0]!.proposed).toMatchObject({
+      // The criteria the text no longer names are listed too (T16188).
+      expect(preview.proposals.find((p) => p.original === command)?.proposed).toMatchObject({
         kind: 'command',
         cmd: 'pnpm',
         args: ['run', 'check'],
