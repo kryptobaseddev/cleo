@@ -579,7 +579,8 @@ function renderNotes(
 /**
  * `release.yml` runs not yet completed for a release tag below `version`
  * (T14184). Until such a run creates its GitHub Release, T14173's previous-tag
- * pick skips that tag, so a cut now would repeat its entries.
+ * pick skips that tag, so a cut now would repeat its entries. A stable cut
+ * never picks a prerelease tag, so a running prerelease does not count (T16071).
  */
 function inFlightReleases(
   runner: ReleaseCutRunner,
@@ -600,7 +601,8 @@ function inFlightReleases(
     r.status !== 'completed' &&
     r.head_branch !== null &&
     CALVER.test(r.head_branch) &&
-    compareCalVer(r.head_branch, version) < 0
+    compareCalVer(r.head_branch, version) < 0 &&
+    (channelOf(version) !== 'latest' || channelOf(r.head_branch) === 'latest')
       ? [{ tag: r.head_branch, runId: r.id, status: r.status }]
       : [],
   );

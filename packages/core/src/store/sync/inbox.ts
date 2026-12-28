@@ -87,6 +87,8 @@ export interface StagedTxn {
   readonly status: InboxStatus;
   /** The transaction, ops of every part in order, `hlc` the largest. */
   readonly txn: LedgerTxn;
+  /** When only some of its ops apply (T16168): the index each had in the whole transaction. */
+  readonly opIdx?: readonly number[];
 }
 
 type InboxRow = {
