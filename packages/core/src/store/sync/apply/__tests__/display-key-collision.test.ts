@@ -23,12 +23,15 @@ import {
   getDualScopeNativeDb,
   openDualScopeDbAtPath,
 } from '../../../dual-scope-db.js';
-import { setCaptureEnabled } from '../../capture.js';
+import { finishCaptureFrame, openCaptureFrame, setCaptureEnabled } from '../../capture.js';
 import { listConflicts } from '../../conflicts.js';
 import { setSyncFlag } from '../../flags.js';
-import { listHeldOps } from '../../held.js';
+import { accountRebaseRows, holdOp, listHeldOps, renumberedTask } from '../../held.js';
 import { stageTxns } from '../../inbox.js';
+import { numberReportLines } from '../../number-collisions.js';
+import { readRowMetaFull } from '../../row-meta.js';
 import { sealPending } from '../../sealer.js';
+import { withTriggersSuspended } from '../../trigger-classes.js';
 import { type ApplyReport, applyStagedTxns } from '../applier.js';
 
 const SYNC_SCHEMA = resolve(import.meta.dirname, '../../../../../migrations/sync-journal');
@@ -66,8 +69,8 @@ afterEach(() => {
   rmSync(dir, { recursive: true, force: true });
 });
 
-async function device(name: keyof typeof IDS): Promise<Device> {
-  const root = join(dir, name);
+async function device(name: keyof typeof IDS, folder: string = name): Promise<Device> {
+  const root = join(dir, folder);
   mkdirSync(join(root, '.cleo'), { recursive: true });
   mkdirSync(join(root, '.git'));
   writeFileSync(
@@ -107,7 +110,9 @@ function push(d: Device): number {
   seal(d);
   const txns = (
     d.db
-      .prepare('SELECT txn, hlc, via, kind, actor FROM _sync_txn WHERE replica = ? ORDER BY local_seq')
+      .prepare(
+        'SELECT txn, hlc, via, kind, actor FROM _sync_txn WHERE replica = ? ORDER BY local_seq',
+      )
       .all(d.id) as Array<{
       txn: string;
       hlc: string;
@@ -140,7 +145,7 @@ function push(d: Device): number {
   return txns.length;
 }
 
-function pull(d: Device): ApplyReport {
+function pull(d: Device, afterSeal: (d: Device) => void = () => {}): ApplyReport {
   for (; d.cursor < published.length; d.cursor++) {
     const s = published[d.cursor] as { replicaId: string; txns: LedgerTxn[] };
     stageTxns(
@@ -162,8 +167,20 @@ function pull(d: Device): ApplyReport {
     stream: STREAM,
     replica: d.id,
     now: () => Date.now(),
-    seal: () => seal(d),
+    seal: () => {
+      seal(d);
+      afterSeal(d);
+    },
   });
+}
+
+/** One local write through a capture frame. */
+function write(d: Device, sql: string): void {
+  d.db.exec('BEGIN IMMEDIATE');
+  const frame = openCaptureFrame(d.db, 'write', null);
+  d.db.exec(sql);
+  finishCaptureFrame(d.db, frame);
+  d.db.exec('COMMIT');
 }
 
 /** One cloud sync, in its real order: push, then pull. */
@@ -208,14 +225,23 @@ async function addChild(d: Device, title: string): Promise<string> {
     d.root,
   );
   expect(made.task.id, 'the counters gave different numbers').toBe('T002');
-  return (d.db.prepare('SELECT birth_fp AS fp FROM tasks_tasks WHERE id = ?').get('T002') as {
-    fp: string;
-  }).fp;
+  return (
+    d.db.prepare('SELECT birth_fp AS fp FROM tasks_tasks WHERE id = ?').get('T002') as {
+      fp: string;
+    }
+  ).fp;
 }
 
-/** Tasks with their criteria, parent and the parent's projection of them, by title. */
+/**
+ * Tasks with their own criteria, by title. The parent's criterion per child is
+ * left out: two offline children of one parent also take one ordinal there,
+ * whatever their numbers, which T16060 does not settle.
+ */
 const state = (d: Device) => ({
-  tasks: all(d, "SELECT uid, id, title, parent_id FROM tasks_tasks WHERE id <> 'T001' ORDER BY title"),
+  tasks: all(
+    d,
+    "SELECT uid, id, title, parent_id FROM tasks_tasks WHERE id <> 'T001' ORDER BY title",
+  ),
   criteria: all(
     d,
     `SELECT c.uid, c.id, t.title, c.text FROM tasks_task_acceptance_criteria c
@@ -266,4 +292,195 @@ describe('devices that allocated the same T number offline (T16060)', () => {
       settled([a, b], ['alpha', 'beta'], win === a ? 'alpha' : 'beta');
     });
   }
+
+  for (const order of [
+    [0, 1, 2],
+    [2, 1, 0],
+    [1, 2, 0],
+  ]) {
+    it(`three devices, syncing in order ${order.join('-')}: all keep all three tasks`, async () => {
+      const devices = await shared('a', 'b', 'c');
+      const titles = ['alpha', 'beta', 'gamma'];
+      const fps: string[] = [];
+      for (const [i, d] of devices.entries()) fps.push(await addChild(d, titles[i] as string));
+      const winner = titles[fps.indexOf([...fps].sort()[0] as string)] as string;
+      for (let round = 0; round < 5; round++) for (const i of order) sync(devices[i] as Device);
+      settled(devices, titles, winner);
+      const segments = published.length;
+      for (const d of devices) sync(d);
+      expect(published.length).toBe(segments);
+      settled(devices, titles, winner);
+    });
+  }
+
+  it('what is written to the task before the first sync follows it to its new number', async () => {
+    const [a, b] = (await shared('a', 'b')) as [Device, Device];
+    const fa = await addChild(a, 'alpha');
+    const fb = await addChild(b, 'beta');
+    const [win, lose, title] = fa < fb ? [a, b, 'beta'] : [b, a, 'alpha'];
+    write(
+      lose,
+      `INSERT INTO tasks_task_relations (task_id, related_to, relation_type) VALUES ('T001', 'T002', 'related');
+       UPDATE tasks_tasks SET notes_json = '["a note"]' WHERE id = 'T002'`,
+    );
+    for (let round = 0; round < 3; round++) for (const d of [win, lose]) sync(d);
+    settled([a, b], ['alpha', 'beta'], title === 'beta' ? 'alpha' : 'beta');
+    for (const d of [a, b]) {
+      expect(
+        all(
+          d,
+          `SELECT t.title, t.notes_json AS notes FROM tasks_task_relations r
+             JOIN tasks_tasks t ON t.id = r.related_to WHERE r.task_id = 'T001'`,
+        ),
+      ).toEqual([{ title, notes: '["a note"]' }]);
+    }
+  });
+
+  it('names the new number: in the sync report on both devices, and for the old number', async () => {
+    const [a, b] = (await shared('a', 'b')) as [Device, Device];
+    const fa = await addChild(a, 'alpha');
+    const fb = await addChild(b, 'beta');
+    const [win, lose, title] = fa < fb ? [a, b, 'beta'] : [b, a, 'alpha'];
+    push(lose);
+    // The winner's device has the other task waiting, and says which.
+    expect(sync(win).numbers?.waiting).toEqual([
+      expect.objectContaining({ id: 'T002', title, own: false }),
+    ]);
+    const given = sync(lose).numbers;
+    const moved = all(lose, `SELECT id FROM tasks_tasks WHERE title = '${title}'`)[0]?.id as string;
+    expect(given).toEqual({ renumbered: [{ from: 'T002', to: moved, title }], waiting: [] });
+    expect(numberReportLines(given as NonNullable<typeof given>)).toEqual([
+      `T002 "${title}" is now ${moved}: two devices had both used T002.`,
+    ]);
+    push(lose);
+    expect(sync(win).numbers).toEqual(given);
+    expect(sync(win).numbers, 'a later sync repeats it').toBeUndefined();
+    for (const d of [win, lose]) expect(await renumberedTask('T002', d.root)).toBe(moved);
+  });
+
+  for (const [table, column, insert] of [
+    [
+      'brain_decisions',
+      'decision',
+      (text: string, i: number) =>
+        `INSERT INTO brain_decisions (id, type, decision, rationale, confidence, created_at)
+           VALUES ('D001', 'technical', '${text}', 'why', 'high', '2026-09-01 09:00:0${i}')`,
+    ],
+    [
+      'brain_sticky_notes',
+      'content',
+      (text: string, i: number) =>
+        `INSERT INTO brain_sticky_notes (id, content, created_at)
+           VALUES ('SN-001', '${text}', '2026-09-01 09:00:0${i}')`,
+    ],
+  ] as const) {
+    it(`${table}: three devices keep all three rows, in every publish order`, async () => {
+      for (const order of [
+        [0, 1, 2],
+        [2, 1, 0],
+      ]) {
+        published = [];
+        const devices: Device[] = [];
+        for (const name of ['a', 'b', 'c'] as const) {
+          devices.push(await device(name, `${name}${order[0]}`));
+        }
+        for (const [i, d] of devices.entries()) write(d, insert(`row ${i}`, i));
+        for (let round = 0; round < 5; round++) for (const i of order) sync(devices[i] as Device);
+        const rowsOf = (d: Device) =>
+          all(d, `SELECT uid, id, ${column} AS text FROM ${table} ORDER BY ${column}`);
+        for (const d of devices) {
+          expect(rowsOf(d)).toEqual(rowsOf(devices[0] as Device));
+          expect(rowsOf(d).map((r) => r.text)).toEqual(['row 0', 'row 1', 'row 2']);
+          expect(new Set(rowsOf(d).map((r) => r.id)).size).toBe(3);
+          expect(listHeldOps(d.db)).toEqual([]);
+          expect(listConflicts(d.db, { open: true })).toEqual([]);
+        }
+      }
+    });
+  }
+});
+
+/**
+ * Leave the device as a release before T16060 left it: its own unsequenced
+ * task taken out by the rewind and held, since the other task has its number.
+ */
+function strand(d: Device): void {
+  d.db.exec('BEGIN IMMEDIATE; PRAGMA defer_foreign_keys = ON');
+  withTriggersSuspended(d.db, ['capture', 'guard', 'side-effect'], 'rewind', () => {
+    const ops = all(
+      d,
+      `SELECT o.txn, o.idx, o.body FROM _sync_op o JOIN _sync_txn t ON t.txn = o.txn
+        WHERE t.replica = '${d.id}' AND o.o = 'I'
+          AND NOT EXISTS (SELECT 1 FROM _sync_sequenced s WHERE s.txn = o.txn)
+        ORDER BY t.local_seq DESC, o.idx DESC`,
+    ) as Array<{ txn: string; idx: number; body: string }>;
+    expect(ops.some((o) => LedgerOp.parse(JSON.parse(o.body)).t === 'tasks_tasks')).toBe(true);
+    for (const o of ops) {
+      const op = LedgerOp.parse(JSON.parse(o.body));
+      const afterMeta = readRowMetaFull(d.db, op.t, op.u) ?? null;
+      const { changes } = d.db.prepare(`DELETE FROM "${op.t}" WHERE uid = ?`).run(op.u);
+      accountRebaseRows(d.db, op.t, -Number(changes));
+      holdOp(d.db, {
+        txn: o.txn,
+        idx: o.idx,
+        op,
+        exists: false,
+        reason: 'UNIQUE constraint failed: tasks_tasks.id',
+        afterMeta,
+        kept: null,
+        nowIso: new Date().toISOString(),
+      });
+    }
+  });
+  d.db.exec('COMMIT');
+}
+
+describe('a store an earlier release left stuck recovers on its next syncs (T16060)', () => {
+  it('own tasks held on both devices come back, one under a new number', async () => {
+    const [a, b] = (await shared('a', 'b')) as [Device, Device];
+    const fa = await addChild(a, 'alpha');
+    const fb = await addChild(b, 'beta');
+    for (const d of [a, b]) push(d);
+    for (const d of [a, b]) strand(d);
+    for (const d of [a, b]) expect(state(d).tasks).toEqual([]);
+    for (let round = 0; round < 3; round++) for (const d of [a, b]) sync(d);
+    settled([a, b], ['alpha', 'beta'], fa < fb ? 'alpha' : 'beta');
+  });
+
+  it('a re-mint sealed with a criterion moving from no task never empties it', async () => {
+    const [a, b] = (await shared('a', 'b')) as [Device, Device];
+    const fa = await addChild(a, 'alpha');
+    const fb = await addChild(b, 'beta');
+    const [win, lose] = fa < fb ? [a, b] : [b, a];
+    push(win);
+    push(lose);
+    // Cut the sync off right after the re-mint is sealed, as it was sealed then.
+    expect(() =>
+      pull(lose, (d) => {
+        const remint = all(
+          d,
+          `SELECT o.rowid AS rid, o.body FROM _sync_op o JOIN _sync_txn t ON t.txn = o.txn
+            WHERE t.kind = 'remint' AND o.tbl = 'tasks_task_acceptance_criteria' AND o.o = 'U'`,
+        ) as Array<{ rid: number; body: string }>;
+        if (remint.length === 0) return;
+        for (const r of remint) {
+          const op = JSON.parse(r.body);
+          const row = d.db
+            .prepare(
+              `SELECT t.uid FROM tasks_task_acceptance_criteria c JOIN tasks_tasks t ON t.id = c.task_id
+                WHERE c.uid = ?`,
+            )
+            .get(op.u) as { uid: string };
+          op.a.task_id = row.uid;
+          op.b = { ...op.b, task_id: null };
+          d.db
+            .prepare('UPDATE _sync_op SET body = ? WHERE rowid = ?')
+            .run(JSON.stringify(op), r.rid);
+        }
+        throw new Error('cut off');
+      }),
+    ).toThrow('cut off');
+    for (let round = 0; round < 3; round++) for (const d of [lose, win]) sync(d);
+    settled([a, b], ['alpha', 'beta'], win === a ? 'alpha' : 'beta');
+  });
 });

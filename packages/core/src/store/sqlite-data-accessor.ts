@@ -1277,24 +1277,79 @@ export function repointDecisionReferencesNative(
   onlyOrigin?: string,
   renameNode: boolean = onlyOrigin === undefined,
 ): Record<string, number> {
+  const oldNode = `decision:${fromId}`;
+  const newNode = `decision:${toId}`;
+  const out = repointPageNodeNative(nativeDb, oldNode, newNode, onlyOrigin, renameNode);
+  if (hasMainColumn(nativeDb, 'tasks_tasks', 'verification_json')) {
+    const atom = new RegExp(
+      `decision:${fromId.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}(?![\\w-])`,
+      'g',
+    );
+    const mine = writtenBy(onlyOrigin, 'tasks_tasks', 'verification_json');
+    const rows = nativeDb
+      .prepare(
+        `SELECT rowid AS rid, verification_json AS v FROM main.tasks_tasks WHERE instr(verification_json, ?) > 0${mine.sql}`,
+      )
+      .all(oldNode, ...mine.args) as Array<{ rid: number; v: string }>;
+    const write = nativeDb.prepare(
+      'UPDATE main.tasks_tasks SET verification_json = ? WHERE rowid = ?',
+    );
+    let changed = 0;
+    for (const r of rows) {
+      const next = r.v.replace(atom, newNode);
+      if (next !== r.v) changed += Number(write.run(next, r.rid).changes);
+    }
+    if (changed > 0) out['tasks_tasks.verification_json'] = changed;
+  }
+  return out;
+}
+
+/**
+ * SQL limiting an UPDATE to rows whose `col` the replica `origin` wrote, or
+ * nothing when unlimited (T13456): the replica of the column's field HLC
+ * (`fhlc` entry, else the row HLC), never the row's newest origin, which a
+ * later edit of another column moves. A row with no sync meta was never
+ * replicated, so it is local text. The HLC wire form is
+ * `PPPPPPPPPPPPP-CCCCCC-<replica>`: the replica starts at 22.
+ */
+function writtenBy(
+  origin: string | undefined,
+  tbl: string,
+  col: string,
+): { sql: string; args: string[] } {
+  return origin === undefined
+    ? { sql: '', args: [] }
+    : {
+        sql: ` AND coalesce((SELECT substr(coalesce(json_extract(m.fhlc, '$.${col}'), m.hlc), 22) FROM main._sync_row_meta m WHERE m.tbl = '${tbl}' AND m.uid = main.${tbl}.uid), ?) = ?`,
+        args: [origin, origin],
+      };
+}
+
+/**
+ * Rename a page node (minted, so its uid stays) and re-insert the page edges
+ * that name it under their new natural key: the graph half of a counter-key
+ * re-mint, for `decision:<id>` (T13405) and `task:<id>` (T16060) nodes.
+ *
+ * @param nativeDb - The store handle (project or global).
+ * @param oldNode - The node's id.
+ * @param newNode - Its new id.
+ * @param onlyOrigin - Limit edges to those this replica wrote.
+ * @param renameNode - Rename the node itself (default: when unlimited).
+ * @returns Rows changed per `table.column`.
+ * @sync-side-effect identity.local-minting the re-mint of a colliding counter key renames its graph node (T16060)
+ * @task T16060
+ */
+export function repointPageNodeNative(
+  nativeDb: DatabaseSync,
+  oldNode: string,
+  newNode: string,
+  onlyOrigin?: string,
+  renameNode: boolean = onlyOrigin === undefined,
+): Record<string, number> {
   const out: Record<string, number> = {};
   const add = (key: string, n: number): void => {
     if (n > 0) out[key] = (out[key] ?? 0) + n;
   };
-  const oldNode = `decision:${fromId}`;
-  const newNode = `decision:${toId}`;
-  // Rows of `tbl` whose `col` this replica wrote, when limited (T13456): the
-  // replica of the column's field HLC (`fhlc` entry, else the row HLC), never
-  // the row's newest origin, which a later edit of another column moves. A row
-  // with no sync meta was never replicated, so it is local text. The HLC wire
-  // form is `PPPPPPPPPPPPP-CCCCCC-<replica>`: the replica starts at 22.
-  const own = (tbl: string, col: string): { sql: string; args: string[] } =>
-    onlyOrigin === undefined
-      ? { sql: '', args: [] }
-      : {
-          sql: ` AND coalesce((SELECT substr(coalesce(json_extract(m.fhlc, '$.${col}'), m.hlc), 22) FROM main._sync_row_meta m WHERE m.tbl = '${tbl}' AND m.uid = main.${tbl}.uid), ?) = ?`,
-          args: [onlyOrigin, onlyOrigin],
-        };
   if (renameNode && hasMainColumn(nativeDb, 'brain_page_nodes', 'id')) {
     add(
       'brain_page_nodes.id',
@@ -1316,7 +1371,7 @@ export function repointDecisionReferencesNative(
     const list = cols.map(quoteIdent).join(', ');
     // The key columns are identity (no field HLC); created_at is written once,
     // at the edge's birth, so its field HLC names the edge's writer.
-    const mine = own('brain_page_edges', 'created_at');
+    const mine = writtenBy(onlyOrigin, 'brain_page_edges', 'created_at');
     for (const col of ['from_id', 'to_id']) {
       const values = cols.map((c) => (c === col ? '?' : quoteIdent(c))).join(', ');
       // The natural uid is a function of the raw key: a new key is a new row.
@@ -1331,26 +1386,6 @@ export function repointDecisionReferencesNative(
         .prepare(`DELETE FROM main.brain_page_edges WHERE ${quoteIdent(col)} = ?${mine.sql}`)
         .run(oldNode, ...mine.args);
       add(`brain_page_edges.${col}`, moved);
-    }
-  }
-  if (hasMainColumn(nativeDb, 'tasks_tasks', 'verification_json')) {
-    const atom = new RegExp(
-      `decision:${fromId.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}(?![\\w-])`,
-      'g',
-    );
-    const mine = own('tasks_tasks', 'verification_json');
-    const rows = nativeDb
-      .prepare(
-        `SELECT rowid AS rid, verification_json AS v FROM main.tasks_tasks WHERE instr(verification_json, ?) > 0${mine.sql}`,
-      )
-      .all(oldNode, ...mine.args) as Array<{ rid: number; v: string }>;
-    const write = nativeDb.prepare(
-      'UPDATE main.tasks_tasks SET verification_json = ? WHERE rowid = ?',
-    );
-    for (const r of rows) {
-      const next = r.v.replace(atom, newNode);
-      if (next !== r.v)
-        add('tasks_tasks.verification_json', Number(write.run(next, r.rid).changes));
     }
   }
   return out;

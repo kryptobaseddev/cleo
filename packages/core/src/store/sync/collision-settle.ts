@@ -22,6 +22,7 @@
 import type { DatabaseSync } from 'node:sqlite';
 import type { TableScope } from '@cleocode/contracts';
 import type { LedgerOp } from '@cleocode/contracts/ledger';
+import { buildAcRowId } from '../../tasks/ac-identity.js';
 import {
   type DisplayIdAliasReason,
   recordDisplayIdAlias,
@@ -35,6 +36,7 @@ import {
   renameBrainDisplayKeyNative,
   renameTaskDisplayIdNative,
   repointDecisionReferencesNative,
+  repointPageNodeNative,
   rewriteTaskIdReferencesNative,
   setRowUidNative,
 } from '../sqlite-data-accessor.js';
@@ -228,7 +230,35 @@ export function remintLostKeyCollisions(db: DatabaseSync, opts: SettleOptions): 
     )
     .all(opts.stream) as Array<{ seq: number; txnIdx: number; opIdx: number; tbl: string }>;
   const out: DisplayRemint[] = [];
-  const staged = open.length > 0 ? stagedTxns(db, opts.stream) : [];
+  const remint = (table: string, uid: string, fp: string): void => {
+    db.exec('BEGIN IMMEDIATE');
+    try {
+      const frame = openCaptureFrame(db, 'remint', null);
+      const done = remintDisplayKey(db, opts.scope, table, uid, fp, {
+        stream: opts.stream,
+        origin: opts.replica,
+      });
+      finishCaptureFrame(db, frame);
+      db.exec('COMMIT');
+      if (done) out.push(done);
+    } catch (err) {
+      if (db.isTransaction) db.exec('ROLLBACK');
+      throw err;
+    }
+  };
+  // An own loser placed under a held key takes its number now (T16060).
+  for (const [table, spec] of Object.entries(DISPLAY_KEYS)) {
+    if (!hasTable(db, table)) continue;
+    const held = db
+      .prepare(
+        `SELECT ${q(UID_COLUMN)} AS uid, ${q(BIRTH_FP_COLUMN)} AS fp FROM main.${q(table)} WHERE substr(${q(spec.column)}, -${HELD_KEY_SUFFIX.length}) = ?`,
+      )
+      .all(HELD_KEY_SUFFIX) as Array<{ uid: string; fp: string }>;
+    for (const r of held) remint(table, r.uid, r.fp);
+  }
+  // Read under the keys the ops would take here: a rename can collide too.
+  const defs = (table: string) => captureTableDef(db, opts.scope, table) ?? null;
+  const staged = open.length > 0 ? foldDisplayRemints(db, stagedTxns(db, opts.stream), defs) : [];
   for (const c of open) {
     const col = displayKeyColumn(c.tbl);
     if (!col) continue;
@@ -245,20 +275,7 @@ export function remintLostKeyCollisions(db: DatabaseSync, opts: SettleOptions): 
     // Only the loser (the greater fingerprint) moves, and only by its origin.
     if (!holder?.uid || !holder.fp || holder.uid === op.u || !(op.bfp < holder.fp)) continue;
     if (!authoredFpHere(db, c.tbl, holder.fp, opts.replica)) continue;
-    db.exec('BEGIN IMMEDIATE');
-    try {
-      const frame = openCaptureFrame(db, 'remint', null);
-      const remint = remintDisplayKey(db, opts.scope, c.tbl, holder.uid, holder.fp, {
-        stream: opts.stream,
-        origin: opts.replica,
-      });
-      finishCaptureFrame(db, frame);
-      db.exec('COMMIT');
-      if (remint) out.push(remint);
-    } catch (err) {
-      if (db.isTransaction) db.exec('ROLLBACK');
-      throw err;
-    }
+    remint(c.tbl, holder.uid, holder.fp);
   }
   return out;
 }
@@ -417,6 +434,19 @@ const DISPLAY_KEYS: Readonly<Record<string, DisplayKeyTable>> = {
 };
 
 /**
+ * What an own row carries behind its number while a row that won the number
+ * holds it (T16060): `T005~held`. It lasts from the apply that places the row
+ * to the re-mint right after it, or to the next sync when that one is cut off.
+ */
+const HELD_KEY_SUFFIX = '~held';
+
+/** Page-node kinds named after a counter key, and the table of that key. */
+const NODE_KINDS: Readonly<Record<string, string>> = {
+  task: 'tasks_tasks',
+  decision: 'brain_decisions',
+};
+
+/**
  * The counter display-key column of `table`, or null when its key is not a
  * counter (T13405).
  *
@@ -429,11 +459,178 @@ export function displayKeyColumn(table: string): string | null {
 
 /**
  * The local key column a held insert of `table` may take from its origin's
- * later rename (T13432): the counter keys, plus a decision's `decision:<id>`
- * page node, which the decision re-mint renames with it.
+ * later rename (T13432): the counter keys, plus what is named after one and
+ * renamed with it: the `decision:<id>` and `task:<id>` page nodes, and an
+ * acceptance criterion, whose id derives from its task's (T16060).
+ *
+ * @param table - A sync-set table.
+ * @returns The key column, or null.
  */
-function foldKeyColumn(table: string): string | null {
-  return table === 'brain_page_nodes' ? 'id' : displayKeyColumn(table);
+export function foldKeyColumn(table: string): string | null {
+  return table === 'brain_page_nodes' || table === 'tasks_task_acceptance_criteria'
+    ? 'id'
+    : displayKeyColumn(table);
+}
+
+/**
+ * Whether a transaction moves a row to another counter key: an origin's
+ * re-mint. Its number was allocated above every key the store had seen, so it
+ * is never taken back by a rewind (T16060).
+ *
+ * @param ops - The transaction's ops.
+ * @returns True for a re-mint.
+ */
+export function isDisplayRename(ops: readonly LedgerOp[]): boolean {
+  return ops.some((o) => {
+    const col = o.o === 'U' ? displayKeyColumn(o.t) : null;
+    return col !== null && typeof o.a?.[col] === 'string';
+  });
+}
+
+/**
+ * `ops` under the keys later re-mints of the same origin gave their rows
+ * (T16060): an insert takes every column a re-mint wrote, an update only the
+ * columns it writes itself; the latest re-mint wins. The re-mints still apply
+ * after it, and then change nothing.
+ *
+ * @param ops - A transaction's ops.
+ * @param renames - The ops of the origin's later re-mints, in order.
+ * @returns `ops` itself when no re-mint touches its rows.
+ */
+export function underLaterKeys(
+  ops: readonly LedgerOp[],
+  renames: Iterable<readonly LedgerOp[]>,
+): readonly LedgerOp[] {
+  const later = new Map<string, { readonly bfp: string | undefined; readonly a: LedgerOp['a'] }>();
+  for (const rename of renames) {
+    for (const u of rename) {
+      if (u.o !== 'U' || !u.a) continue;
+      const k = `${u.t}\u0000${u.u}`;
+      later.set(k, { bfp: u.bfp, a: { ...later.get(k)?.a, ...u.a } });
+    }
+  }
+  if (later.size === 0) return ops;
+  let changed = false;
+  const out = ops.map((op) => {
+    const to = later.get(`${op.t}\u0000${op.u}`);
+    if (!to?.a || !op.a || (to.bfp && op.bfp && to.bfp !== op.bfp)) return op;
+    const own = op.a;
+    const set = Object.entries(to.a).filter(([col]) => op.o === 'I' || col in own);
+    if (set.length === 0) return op;
+    changed = true;
+    return { ...op, a: { ...own, ...Object.fromEntries(set) } };
+  });
+  return changed ? out : ops;
+}
+
+/**
+ * OWN OPS: place an insert that lost its counter key to a live row under a
+ * held key instead of refusing it (T16060), with what is named after the key:
+ * its page node, its criteria's derived ids and its parent's child criterion.
+ * {@link remintLostKeyCollisions} then gives the row its new number. Stores
+ * that refused such an insert before this existed recover the same way.
+ *
+ * @param db - The store.
+ * @param ops - The ops of a transaction this replica authored.
+ * @returns `ops` itself when none lost its key.
+ */
+export function underHeldKeys(db: DatabaseSync, ops: readonly LedgerOp[]): readonly LedgerOp[] {
+  const lost = new Map<string, string>(); // row -> the key it lost
+  for (const op of ops) {
+    const col = op.o === 'I' ? displayKeyColumn(op.t) : null;
+    const key = col ? op.a?.[col] : undefined;
+    if (!col || typeof key !== 'string' || !op.bfp) continue;
+    const holder = db
+      .prepare(
+        `SELECT ${q(UID_COLUMN)} AS uid, ${q(BIRTH_FP_COLUMN)} AS fp FROM main.${q(op.t)} WHERE ${q(col)} = ?`,
+      )
+      .get(key) as { uid: string | null; fp: string | null } | undefined;
+    if (holder?.fp && holder.uid !== op.u && holder.fp < op.bfp) {
+      lost.set(`${op.t}\u0000${op.u}`, key);
+    }
+  }
+  const keyOf = (table: string, uid: string): string | null =>
+    (
+      db.prepare(`SELECT id FROM main.${q(table)} WHERE ${q(UID_COLUMN)} = ?`).get(uid) as
+        | { id: string }
+        | undefined
+    )?.id ?? null;
+  /** The key the row (table, uid) lost: in these ops, or in an earlier transaction. */
+  const lostBy = (table: string, uid: string): string | null => {
+    const here = lost.get(`${table}\u0000${uid}`);
+    if (here !== undefined) return here;
+    const id = keyOf(table, uid);
+    return id?.endsWith(HELD_KEY_SUFFIX) ? id.slice(0, -HELD_KEY_SUFFIX.length) : null;
+  };
+  const isLost = (table: string, key: string): boolean =>
+    [...lost].some(([row, k]) => k === key && row.startsWith(`${table}\u0000`)) ||
+    db.prepare(`SELECT 1 FROM main.${q(table)} WHERE id = ?`).get(key + HELD_KEY_SUFFIX) !==
+      undefined;
+  let changed = false;
+  const out = ops.map((op) => {
+    if (op.o !== 'I' || !op.a) return op;
+    const set: Record<string, OpValue> = {};
+    const col = displayKeyColumn(op.t);
+    const key = lost.get(`${op.t}\u0000${op.u}`);
+    if (col && key !== undefined) {
+      set[col] = key + HELD_KEY_SUFFIX;
+    } else if (op.t === 'brain_page_nodes' && typeof op.a.id === 'string') {
+      const [kind = '', name = ''] = op.a.id.split(':', 2);
+      const table = NODE_KINDS[kind];
+      if (table && hasTable(db, table) && isLost(table, name)) set.id = op.a.id + HELD_KEY_SUFFIX;
+    } else if (op.t === 'tasks_task_acceptance_criteria' && typeof op.a.task_id === 'string') {
+      const { id, task_id: owner, kind, text, source_key: source } = op.a;
+      const lostOwner = lostBy('tasks_tasks', owner);
+      const ownerKey = lostOwner ?? keyOf('tasks_tasks', owner);
+      const child = typeof source === 'string' && source.startsWith('child:') ? source : null;
+      const childLost = child !== null && isLost('tasks_tasks', child.slice('child:'.length));
+      if (lostOwner !== null || childLost) {
+        const newSource = childLost ? child + HELD_KEY_SUFFIX : source;
+        const identity = (s: OpValue | undefined): string =>
+          String((kind === 'text' ? text : s) ?? '');
+        if (childLost) set.source_key = child + HELD_KEY_SUFFIX;
+        // The re-mint re-derives an id only when it derives from the key it moves off.
+        if (ownerKey !== null && id === buildAcRowId(ownerKey, identity(source))) {
+          set.id = buildAcRowId(
+            lostOwner !== null ? lostOwner + HELD_KEY_SUFFIX : ownerKey,
+            identity(newSource),
+          );
+        }
+      }
+    }
+    if (Object.keys(set).length === 0) return op;
+    changed = true;
+    return { ...op, a: { ...op.a, ...set } };
+  });
+  return changed ? out : ops;
+}
+
+/**
+ * The uid of another row that holds the counter key (or a key named after
+ * one, {@link foldKeyColumn}) `op` writes, or null.
+ *
+ * @param db - The store.
+ * @param op - An insert or update.
+ * @param claims - Keys of own rows a rewind took out for now, by {@link keyClaim}.
+ */
+export function foreignKeyHolder(
+  db: DatabaseSync,
+  op: LedgerOp,
+  claims?: ReadonlyMap<string, string>,
+): string | null {
+  const col = op.o === 'I' || op.o === 'U' ? foldKeyColumn(op.t) : null;
+  const key = col ? op.a?.[col] : undefined;
+  if (!col || typeof key !== 'string') return null;
+  const live = db
+    .prepare(`SELECT ${q(UID_COLUMN)} AS uid FROM main.${q(op.t)} WHERE ${q(col)} = ?`)
+    .get(key) as { uid: string | null } | undefined;
+  const uid = live?.uid ?? claims?.get(keyClaim(op.t, key)) ?? null;
+  return uid === op.u ? null : uid;
+}
+
+/** Map key of a claim on `key` in `table`. */
+export function keyClaim(table: string, key: string): string {
+  return `${table}\u0000${key}`;
 }
 
 /** The counter value of `key` under `spec`, or 0 when it is not one. */
@@ -540,6 +737,10 @@ export function remintDisplayKey(
     .get(uid) as { k: string | null } | undefined;
   if (!row?.k) return null;
   const fromKey = row.k;
+  // The number the row was created with: a held key is never shown or aliased.
+  const shownKey = fromKey.endsWith(HELD_KEY_SUFFIX)
+    ? fromKey.slice(0, -HELD_KEY_SUFFIX.length)
+    : fromKey;
   const toKey = allocateDisplayKey(db, table, opts.stream);
   db.exec('PRAGMA defer_foreign_keys = ON');
   let rewritten: Record<string, number>;
@@ -547,6 +748,13 @@ export function remintDisplayKey(
     rewritten = {
       'tasks_tasks.id': 1,
       ...renameTaskDisplayIdNative(db, uid, toKey, taskKeyColumns(db)).rewritten,
+      ...repointPageNodeNative(
+        db,
+        `task:${fromKey}`,
+        `task:${toKey}`,
+        opts.origin ?? undefined,
+        true,
+      ),
     };
   } else {
     rewritten = renameBrainDisplayKeyNative(
@@ -569,22 +777,22 @@ export function remintDisplayKey(
   if (scope === 'project' && hasTable(db, 'tasks_display_id_aliases')) {
     recordDisplayIdAlias(db, {
       table,
-      displayId: fromKey,
+      displayId: shownKey,
       entityUid: uid,
       entityBirthFp: birthFp,
       reason: opts.reason ?? 'collision-remint',
       origin: opts.origin,
     });
   }
-  return { table, uid, fromKey, toKey, rewritten };
+  return { table, uid, fromKey: shownKey, toKey, rewritten };
 }
 
 /**
  * RECEIVER: fold an origin's re-mint into the insert it held (module doc).
- * An insert of a counter-keyed row whose key a live row of another uid holds
- * here takes the key of the LATEST later staged U by the same origin on the
- * same row (uid and birth fingerprint) that sets it. Nothing else changes; the
- * U still applies (and changes nothing). Pure over `staged`; reads the store.
+ * A transaction that writes a counter key (or a key named after one) a live
+ * row of another uid holds here is read under the keys the same origin's later
+ * staged re-mints gave its rows ({@link underLaterKeys}). The re-mints still
+ * apply (and change nothing). Pure over `staged`; reads the store.
  *
  * @param db - The store.
  * @param staged - Staged transactions in stream order (aliases followed).
@@ -600,32 +808,18 @@ export function foldDisplayRemints(
 ): StagedTxn[] {
   const out = [...staged];
   for (const [i, st] of staged.entries()) {
-    let ops: LedgerOp[] | null = null;
-    for (const [j, op] of st.txn.ops.entries()) {
-      const col = op.o === 'I' ? foldKeyColumn(op.t) : null;
-      const key = col ? op.a?.[col] : undefined;
-      if (!col || typeof key !== 'string' || !defs(op.t)) continue;
-      const holder = db
-        .prepare(`SELECT "${UID_COLUMN}" AS uid FROM main."${op.t}" WHERE "${col}" = ?`)
-        .get(key) as { uid: string | null } | undefined;
-      if (!holder || holder.uid === op.u) continue;
-      let renamed: string | null = null;
-      function* candidates() {
-        yield* staged.slice(i + 1);
-        if (following) yield* following();
+    if (!st.txn.ops.some((op) => defs(op.t) && foreignKeyHolder(db, op) !== null)) continue;
+    function* renames() {
+      for (const later of staged.slice(i + 1)) {
+        if (later.replicaId === st.replicaId && isDisplayRename(later.txn.ops)) yield later.txn.ops;
       }
-      for (const later of candidates()) {
-        if (later.replicaId !== st.replicaId) continue;
-        for (const u of later.txn.ops) {
-          const v = u.o === 'U' && u.t === op.t && u.u === op.u ? u.a?.[col] : undefined;
-          if (typeof v === 'string' && (!u.bfp || !op.bfp || u.bfp === op.bfp)) renamed = v;
-        }
+      if (!following) return;
+      for (const later of following()) {
+        if (later.replicaId === st.replicaId && isDisplayRename(later.txn.ops)) yield later.txn.ops;
       }
-      if (renamed === null || renamed === key) continue;
-      ops ??= [...st.txn.ops];
-      ops[j] = { ...op, a: { ...op.a, [col]: renamed } };
     }
-    if (ops) out[i] = { ...st, txn: { ...st.txn, ops } };
+    const ops = underLaterKeys(st.txn.ops, renames());
+    if (ops !== st.txn.ops) out[i] = { ...st, txn: { ...st.txn, ops: [...ops] } };
   }
   return out;
 }

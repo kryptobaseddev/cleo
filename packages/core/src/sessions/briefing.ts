@@ -996,6 +996,25 @@ async function composeBriefing(
       `Maintenance health unavailable: ${error instanceof Error ? error.message : String(error)}`,
     );
   }
+  // T16060: numbers two devices both gave out, and rows a sync holds.
+  try {
+    const { nexusLinkPath } = await import('../cloud/nexus-link-file.js');
+    if (existsSync(nexusLinkPath(projectRoot))) {
+      const [{ numberReport, numberReportLines, RENUMBERED_DAYS }, store] = await Promise.all([
+        import('../store/sync/number-collisions.js'),
+        import('../store/dual-scope-db.js'),
+      ]);
+      const db = store.getDualScopeNativeDb(await store.openDualScopeDb('project', projectRoot));
+      const since = new Date(Date.now() - RENUMBERED_DAYS * 86_400_000).toISOString();
+      for (const line of numberReportLines(numberReport(db, since)).slice(0, 5)) {
+        warnings.push(`W_SYNC_NUMBERS: ${line}`);
+      }
+    }
+  } catch (error) {
+    warnings.push(
+      `Sync number check unavailable: ${error instanceof Error ? error.message : String(error)}`,
+    );
+  }
   // T14924: agents that show live but have stopped acting, and failed wakes.
   let stuckAgents: MbxStuckAgent[] = [];
   try {
