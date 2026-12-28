@@ -34,6 +34,7 @@ import {
   WARM_FRAMES,
   warmPaths,
 } from '../../../../bin/warm-client.js';
+import { MEMORY_READ_FLAGS } from '../../../../bin/warm-commands.js';
 import { settleThenExit } from '../../lib/settle-then-exit.js';
 import { WARM_RUN_DIR } from '../lifecycle.js';
 import {
@@ -360,6 +361,15 @@ describe('warm CLI daemon (T15090)', () => {
     expect(seen).toHaveLength(0);
   });
 
+  it('keeps the memory flags of the native client in step', () => {
+    const source = readFileSync(
+      join(import.meta.dirname, '../../../../../../crates/cleo-warm-client/src/main.rs'),
+      'utf8',
+    );
+    const list = /const MEMORY_READ_FLAGS: [^=]+= \[([^\]]+)\]/.exec(source)?.[1] ?? '';
+    expect(list.match(/--[a-z-]+/g)).toEqual([...MEMORY_READ_FLAGS]);
+  });
+
   it('serves briefing, status and fetch without admitting their siblings or help', async () => {
     const reads = [
       ['briefing'],
@@ -368,6 +378,9 @@ describe('warm CLI daemon (T15090)', () => {
       ['session', 'status', '--session', 'ses_example'],
       ['docs', 'fetch', 'example'],
       ['docs', 'fetch', 'example', '--content'],
+      ['memory', 'find', 'two words'],
+      ['memory', 'find', '--type', 'lesson', 'words', '--limit=0', '--no-docs', '--agent', 'one'],
+      ['memory', 'fetch', 'O-1,D001', 'P-2', '--field', '/data/results'],
     ];
     for (const argv of reads) {
       expect(await client(argv).code, argv.join(' ')).toBe(0);
@@ -377,8 +390,15 @@ describe('warm CLI daemon (T15090)', () => {
       ['briefing', 'inject'],
       ['docs', 'update'],
       ['session', 'switch'],
+      ['memory', 'find'],
+      ['memory', 'observe', 'words'],
+      ['memory', 'find', 'words', '--describe'],
+      ['memory', 'find', 'words', '--unknown=1'],
+      ['memory', 'find', '--', 'words'],
+      ['memory', 'fetch', 'O-1', '--session', 'ses_example'],
+      ['memory', 'fetch', 'O-1', '--idempotency-key', 'key'],
     ]) {
-      expect(await client(argv).code).toBeNull();
+      expect(await client(argv).code, argv.join(' ')).toBeNull();
     }
     expect(seen.map((s) => s.argv)).toEqual(reads);
   });

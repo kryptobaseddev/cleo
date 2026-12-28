@@ -10,6 +10,35 @@ export const WARM_COMMANDS = Object.freeze([
 ]);
 
 /**
+ * Flags with which `memory find` and `memory fetch` only read (T16149). Any other token that
+ * starts with a dash goes direct. Must equal MEMORY_READ_FLAGS in crates/cleo-warm-client.
+ */
+export const MEMORY_READ_FLAGS = Object.freeze([
+  '--type',
+  '--docs',
+  '--no-docs',
+  '--history',
+  '--pattern-type',
+  '--min-confidence',
+  '--actionable',
+  '--limit',
+  '--include-partial',
+  '--no-include-partial',
+  '--exact-only',
+  '--compact',
+  '--agent',
+  '--json',
+  '--human',
+  '--quiet',
+  '--field',
+  '--fields',
+  '--mvi',
+  '--full',
+  '--output',
+  '--summary',
+]);
+
+/**
  * These reads may require a one-time recovery or audit on the direct path.
  * The daemon must wait for dispatch acknowledgment before running them.
  * @param {readonly string[]} args
@@ -18,7 +47,13 @@ export function isContextRead(args) {
   return (
     (args[0] === 'briefing' && !args.includes('inject')) ||
     (args[0] === 'session' && args[1] === 'status') ||
-    (args[0] === 'docs' && args[1] === 'fetch' && args.length >= 3)
+    (args[0] === 'docs' && args[1] === 'fetch' && args.length >= 3) ||
+    (args[0] === 'memory' &&
+      (args[1] === 'find' || args[1] === 'fetch') &&
+      args.length >= 3 &&
+      args
+        .slice(2)
+        .every((arg) => !arg.startsWith('-') || MEMORY_READ_FLAGS.includes(arg.split('=')[0] ?? '')))
   );
 }
 

@@ -1178,6 +1178,16 @@ export async function runWarmCliRequest(
         const { clearEmbeddingProvider } = await import('@cleocode/core/memory/brain-embedding');
         clearEmbeddingProvider();
       }
+      // A new process has no provider yet when `memory find` looks for one, and compares the
+      // full-text index with its tables. One left by an earlier caller would change the hits.
+      if (process.argv[2] === 'memory') {
+        const [{ clearEmbeddingProvider }, { resetFts5Cache }] = await Promise.all([
+          import('@cleocode/core/memory/brain-embedding'),
+          import('@cleocode/core/memory/brain-search'),
+        ]);
+        clearEmbeddingProvider();
+        resetFts5Cache();
+      }
       await worktreeScope.run({ ...scope, deferUntilResponse }, startCli);
     });
   } finally {

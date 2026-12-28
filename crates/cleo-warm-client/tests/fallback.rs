@@ -241,6 +241,8 @@ fn accepted_context_reads_wait_past_the_queue_deadline_and_never_replay() {
         &["briefing"][..],
         &["session", "status"],
         &["docs", "fetch", "example"],
+        &["memory", "find", "two words", "--limit=0"],
+        &["memory", "fetch", "O-1", "--field", "/data/results"],
     ] {
         let f = Fixture::new();
         let listener = UnixListener::bind(f.socket()).unwrap();
@@ -281,8 +283,15 @@ fn only_a_pre_dispatch_refusal_allows_replay_of_context_reads() {
 #[test]
 fn never_sends_a_verb_the_daemon_does_not_serve() {
     let f = Fixture::new();
-    let out = f.run(&["add", "x"]);
-    assert_eq!(out.status.code(), Some(7));
+    for args in [
+        &["add", "x"][..],
+        &["memory", "find"],
+        &["memory", "observe", "x"],
+        &["memory", "find", "x", "--unknown=1"],
+        &["memory", "fetch", "O-1", "--session", "ses_example"],
+    ] {
+        assert_eq!(f.run(args).status.code(), Some(7), "{args:?}");
+    }
     assert!(!f.socket().exists());
 }
 

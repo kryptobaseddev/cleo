@@ -66,17 +66,14 @@ it.skipIf(!required && !native)(
         expect(result.status, result.stderr + result.stdout).toBe(0);
         return result.stdout;
       }, env).filter(([args]) => isContextRead(args));
-      expect(reads.map(([args]) => args.join(' '))).toEqual([
+      // The stored pattern gives the briefing a retrieval hit too, so its deferred log is observable.
+      expect(reads.map(([args]) => args.slice(0, 2).join(' '))).toEqual([
         'briefing',
         'session status',
-        'docs fetch warm-fixture',
+        'docs fetch',
+        'memory find',
+        'memory fetch',
       ]);
-      // Give both briefings a real retrieval hit so the deferred log is observable.
-      const pattern = run(
-        ['memory', 'store', '--type', 'pattern', '--content', 'Warm context pattern'],
-        '0',
-      );
-      expect(pattern.status, pattern.stderr + pattern.stdout).toBe(0);
       // No daemon exists yet. The native front door must still produce the direct result.
       for (const [args, verify] of reads) {
         const direct = run(args, '0');
@@ -113,7 +110,7 @@ it.skipIf(!required && !native)(
         }
       });
       const rows = readFileSync(join(env.CLEO_HOME, 'profile.jsonl'), 'utf8').trim().split('\n');
-      expect(rows.length).toBeGreaterThanOrEqual(9);
+      expect(rows.length).toBeGreaterThanOrEqual(13);
       const [first, ...repeated] = rows.map((line) => JSON.parse(line).changes);
       // The first handle can acquire one schema lease, prune the released row and
       // release its own epoch. No application writes or later leases are allowed.
@@ -129,7 +126,8 @@ it.skipIf(!required && !native)(
       const retrievals = readFileSync(join(env.CLEO_HOME, 'retrievals.jsonl'), 'utf8')
         .trim()
         .split('\n');
-      expect(retrievals).toEqual([env.CLEO_SESSION_ID, env.CLEO_SESSION_ID]);
+      // One row for each briefing, find and fetch, through either client.
+      expect(retrievals).toEqual(Array(6).fill(env.CLEO_SESSION_ID));
     } finally {
       rmSync(root, { recursive: true, force: true });
     }

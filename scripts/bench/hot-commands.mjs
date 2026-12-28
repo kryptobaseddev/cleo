@@ -50,7 +50,7 @@
  *   node scripts/bench/hot-commands.mjs --snapshot /tmp/bench-store \
  *     --blobs <project>/.cleo/blobs/blobs \
  *     [--cli /opt/homebrew/lib/node_modules/@cleocode/cleo] [--runs 10] \
- *     [--task T15058] [--doc arch-gates-rationale] [--only show,find] \
+ *     [--task T15058] [--doc arch-gates-rationale] [--memory D001] [--only show,find] \
  *     [--out report.json] [--keep] [--warm [--warm-client <native client>]]
  *
  * --warm (T15090) measures the warm daemon prototype instead of the traced
@@ -95,7 +95,7 @@ import { isWarmCommand } from '../../packages/cleo/bin/warm-commands.js';
 const REPO_ROOT = resolve(import.meta.dirname, '../..');
 
 /**
- * The hot commands. {task} and {doc} are replaced from --task / --doc.
+ * The hot commands. {task}, {doc} and {memory} are replaced from --task / --doc / --memory.
  * @type {{ name: string, args: string[] }[]}
  */
 export const HOT_COMMANDS = [
@@ -112,6 +112,10 @@ export const HOT_COMMANDS = [
   { name: 'worktree-list', args: ['worktree', 'list'] },
   { name: 'done-plan', args: ['done', '{task}', '--plan'] },
   { name: 'docs-fetch', args: ['docs', 'fetch', '{doc}'] },
+  { name: 'memory-find', args: ['memory', 'find', 'benchmark'] },
+  // The slow case: every match, and a question reads all lessons of both stores.
+  { name: 'memory-find-all', args: ['memory', 'find', 'how do we run tests', '--limit', '0'] },
+  { name: 'memory-fetch', args: ['memory', 'fetch', '{memory}'] },
 ];
 
 /** SQL the store runs on every open: pragmas, DDL, schema and migration checks. */
@@ -900,10 +904,13 @@ function runWarm(o) {
       const direct = [];
       const viaNode = [];
       const viaNative = [];
+      let daemonRssMb = 0;
       for (let i = 0; i < o.runs; i++) {
         direct.push(capture([node, bin, ...cmd.args], opts));
         viaNode.push(capture([node, bin, ...cmd.args], warmEnv));
         if (o.client) viaNative.push(capture([o.client, ...cmd.args], nativeEnv));
+        const ps = spawnSync('ps', ['-o', 'rss=', '-p', String(daemon.pid)], { encoding: 'utf8' });
+        daemonRssMb = Math.max(daemonRssMb, Math.round(Number(ps.stdout) / 1024));
       }
       const same = (r) =>
         r.exit === d1.exit && r.stderr === d1.stderr && sameEnvelope(d1.stdout, r.stdout, volatile);
@@ -915,6 +922,8 @@ function runWarm(o) {
         direct: summarize(direct.map((r) => r.wallMs)),
         node: summarize(viaNode.map((r) => r.wallMs)),
         native: o.client ? summarize(viaNative.map((r) => r.wallMs)) : null,
+        // The highest seen after a request, not within one.
+        daemonRssMb,
         identical: [...viaNode, ...viaNative].every(same),
         mismatch: [...viaNode, ...viaNative].find((r) => !same(r))?.stdout.slice(0, 400),
       });
@@ -1042,7 +1051,7 @@ function runWarm(o) {
 
 /**
  * Benchmark every selected hot command.
- * @param {{ snapshot: string, blobs?: string, cli?: string, runs: number, task: string, doc: string, only?: string[], keep: boolean, warm?: boolean, warmClient?: string }} opts
+ * @param {{ snapshot: string, blobs?: string, cli?: string, runs: number, task: string, doc: string, memory: string, only?: string[], keep: boolean, warm?: boolean, warmClient?: string }} opts
  */
 export function runBenchmark(opts) {
   const cli = resolveCli(opts.cli);
@@ -1096,7 +1105,9 @@ export function runBenchmark(opts) {
     }
     const resolved = commands.map((c) => ({
       ...c,
-      args: c.args.map((a) => a.replace('{task}', opts.task).replace('{doc}', opts.doc)),
+      args: c.args.map((a) =>
+        a.replace('{task}', opts.task).replace('{doc}', opts.doc).replace('{memory}', opts.memory),
+      ),
     }));
     if (opts.warm)
       warm = runWarm({
@@ -1109,7 +1120,9 @@ export function runBenchmark(opts) {
         commands: resolved,
       });
     for (const cmd of opts.warm ? [] : commands) {
-      const args = cmd.args.map((a) => a.replace('{task}', opts.task).replace('{doc}', opts.doc));
+      const args = cmd.args.map((a) =>
+        a.replace('{task}', opts.task).replace('{doc}', opts.doc).replace('{memory}', opts.memory),
+      );
       process.stderr.write('  ' + cmd.name + ': cleo ' + args.join(' ') + '\n');
       runOnce('user', args, ctx()); // warm-up: page cache, first-run migrations
       const user = [];
@@ -1206,7 +1219,9 @@ function printTable(report) {
 function printWarmTable(warm) {
   const f = (s) =>
     s ? s.p50.toFixed(0).padStart(6) + '/' + s.p95.toFixed(0).padEnd(6) : '     -/-     ';
-  process.stderr.write('\ncommand         direct        node client   native client identical\n');
+  process.stderr.write(
+    '\ncommand         direct        node client   native client identical daemon MB\n',
+  );
   for (const c of warm.commands)
     process.stderr.write(
       c.name.padEnd(15) +
@@ -1217,6 +1232,8 @@ function printWarmTable(warm) {
         f(c.native) +
         ' ' +
         c.identical +
+        ' ' +
+        c.daemonRssMb +
         '\n',
     );
   for (const e of warm.errors)
@@ -1268,6 +1285,7 @@ if (import.meta.url === pathToFileURL(process.argv[1] ?? '').href) {
       runs: { type: 'string', default: '10' },
       task: { type: 'string', default: 'T15058' },
       doc: { type: 'string', default: 'arch-gates-rationale' },
+      memory: { type: 'string', default: 'D001' },
       only: { type: 'string' },
       out: { type: 'string' },
       keep: { type: 'boolean', default: false },
@@ -1288,6 +1306,7 @@ if (import.meta.url === pathToFileURL(process.argv[1] ?? '').href) {
     runs: Number.parseInt(values.runs, 10),
     task: values.task,
     doc: values.doc,
+    memory: values.memory,
     only: values.only?.split(','),
     keep: values.keep,
     warm: values.warm,

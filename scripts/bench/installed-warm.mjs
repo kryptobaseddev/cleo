@@ -102,6 +102,9 @@ export function seed(run, env) {
       'note',
     ]),
   );
+  data(run(['memory', 'store', '--type', 'pattern', '--content', 'Warm context pattern']));
+  const [memory] = data(run(['memory', 'find', 'context pattern'])).results;
+  assert.equal(memory.title, 'Warm context pattern');
   return [
     [['show', active], (out) => assert.equal(data(out).task.id, active)],
     [['find', 'Warm'], (out) => assert.ok(data(out).results.some((t) => t.id === active))],
@@ -113,6 +116,14 @@ export function seed(run, env) {
     [
       ['docs', 'fetch', 'warm-fixture'],
       (out) => assert.equal(data(out).content, 'Warm naïve fixture'),
+    ],
+    [
+      ['memory', 'find', 'context pattern'],
+      (out) => assert.equal(data(out).results[0].id, memory.id),
+    ],
+    [
+      ['memory', 'fetch', memory.id],
+      (out) => assert.equal(data(out).results[0].data.pattern, 'Warm context pattern'),
     ],
   ];
 }

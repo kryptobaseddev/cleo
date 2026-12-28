@@ -1,7 +1,7 @@
 /**
  * T15847: callers of different projects, sessions and agents take turns through one real warm
  * daemon, and each gets what the direct CLI answers. What only a new process may do (a disputed
- * conversation, a damaged store) is left to it.
+ * conversation, a damaged store) is left to it. T16149 adds the memory reads.
  */
 import { execFileSync, spawn } from 'node:child_process';
 import { once } from 'node:events';
@@ -15,15 +15,18 @@ import {
   statSync,
   writeFileSync,
 } from 'node:fs';
+import { connect } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import type { Session, Task } from '@cleocode/contracts';
+import { globalNativeDb } from '@cleocode/core/memory/global-brain';
 import { getTaskAccessor } from '@cleocode/core/store/data-accessor';
 import { bindTerminalToSession } from '@cleocode/core/store/session-store';
 import { closeAllDatabases } from '@cleocode/core/store/sqlite';
 import { formatProjectManifest } from '@cleocode/paths';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { warmRunPaths } from '../warm/lifecycle.js';
+import { WARM_FRAME_DISPATCH, WARM_PROTOCOL_VERSION, type WarmRequest } from '../warm/protocol.js';
 
 const PKG = join(import.meta.dirname, '../../..');
 const BUILT = existsSync(join(PKG, 'dist/cli/index.js'));
@@ -112,6 +115,38 @@ async function run({ root, env }: Caller, warm: '0' | '1', args: string[]) {
     .replace(/"(timestamp|assessedAt)":"[^"]+"/g, '"$1":"<time>"')
     .replace(/"duration_ms":[0-9.]+/, '"duration_ms":0');
   return { code: Number(code), stdout, stderr };
+}
+
+/** Send a request by hand, as a client that may give up, and wait for the dispatch offer. */
+async function offered({ root, env }: Caller, argv: string[]) {
+  const paths = warmRunPaths(join(sandbox, 'home'), {});
+  const request: WarmRequest = {
+    v: WARM_PROTOCOL_VERSION,
+    token: readFileSync(paths.token, 'utf8'),
+    version: JSON.parse(readFileSync(join(PKG, 'package.json'), 'utf8')).version,
+    argv,
+    cwd: root,
+    env: { ...environment(), ...env },
+    // Below init, like the callers of `run`.
+    ppid: 1,
+    ppidStart: 'now',
+    stdoutIsTTY: false,
+    stderrIsTTY: false,
+  };
+  const socket = connect(paths.socket);
+  socket.on('error', () => {});
+  socket.write(JSON.stringify(request) + '\n');
+  const [offer]: Buffer[] = await once(socket, 'data');
+  expect(offer?.[0]).toBe(WARM_FRAME_DISPATCH);
+  return socket;
+}
+
+/** Rows the global store holds about memories it returned. */
+async function globalRetrievals(): Promise<number> {
+  const row = (await globalNativeDb())
+    .prepare('SELECT count(*) AS n FROM main.brain_retrieval_log')
+    .get();
+  return Number(row?.['n']);
 }
 
 /** Let the next command tell the lead again. A caller hears the same notice only once. */
@@ -218,28 +253,68 @@ describe.skipIf(process.platform === 'win32' || (!BUILT && !process.env['CI']))(
       try {
         await servedIs(0);
         const answers: string[] = [];
+        /** What the direct CLI answers, once the daemon has given the same answer. */
+        const same = async (caller: Caller, args: string[]) => {
+          const label = `${args.join(' ')} in ${caller.root}`;
+          await forgetNotices(caller);
+          const direct = await run(caller, '0', args);
+          await forgetNotices(caller);
+          expect(await run(caller, '1', args), label).toEqual(direct);
+          expect(direct.code, label).toBe(0);
+          await servedIs(++served);
+          return direct.stdout;
+        };
         for (const args of [
           ['session', 'status'],
           ['docs', 'fetch', 'shared'],
           ['briefing'],
           ['session', 'status'],
         ])
-          for (const caller of [one, two]) {
-            const label = `${args.join(' ')} in ${caller.root}`;
-            await forgetNotices(caller);
-            const direct = await run(caller, '0', args);
-            await forgetNotices(caller);
-            expect(await run(caller, '1', args), label).toEqual(direct);
-            expect(direct.code, label).toBe(0);
-            await servedIs(++served);
-            answers.push(direct.stdout);
-          }
+          for (const caller of [one, two]) answers.push(await same(caller, args));
         // The reminder is the lead's alone, and the same name holds each project's own text.
         expect(answers.map((text) => text.includes('W_LEAD_NOT_RECORDED'))).toEqual(
           answers.map((_, i) => i % 2 === 0),
         );
         expect(answers[2]).toContain(`Written in ${one.root}`);
         expect(answers[3]).toContain(`Written in ${two.root}`);
+
+        // Memory: each project has its own, and a global lesson reaches both.
+        const remember = async (caller: Caller, title: string, ...flags: string[]) => {
+          const args = ['memory', 'observe', `${title}, as seen`, '--title', title, ...flags];
+          const saved = await run(caller, '0', args);
+          expect(saved.code, saved.stdout + saved.stderr).toBe(0);
+        };
+        const search = ['memory', 'find', 'quokka'];
+        const find = async (caller: Caller) => {
+          const { data } = JSON.parse(await same(caller, search));
+          const hits: { id: string; title: string }[] = data.results;
+          expect(data.globalRetrieval).toBe('recorded');
+          return { ids: hits.map((hit) => hit.id), titles: hits.map((hit) => hit.title).sort() };
+        };
+        await remember(one, 'Quokka habits in one');
+        await remember(two, 'Quokka habits in two');
+        await remember(one, 'Quokka rule for all', '--type', 'lesson');
+        const { ids, titles } = await find(one);
+        expect(titles).toEqual(['Quokka habits in one', 'Quokka rule for all']);
+        expect((await find(two)).titles).toEqual(['Quokka habits in two', 'Quokka rule for all']);
+        const fetched = JSON.parse(await same(one, ['memory', 'fetch', ...ids]));
+        expect(fetched.data).toMatchObject({ notFound: [], globalRetrieval: 'recorded' });
+        expect(fetched.data.results).toHaveLength(2);
+        // Another process writes between two answers of the daemon.
+        await remember(two, 'Quokka sleep in two');
+        expect((await find(two)).titles).toContain('Quokka sleep in two');
+
+        // Whoever gives up before accepting ran nothing. After that it ran, and counted, once.
+        const counted = await globalRetrievals();
+        (await offered(one, search)).destroy();
+        await same(one, ['docs', 'fetch', 'shared']);
+        expect(await globalRetrievals()).toBe(counted);
+        const gone = await offered(one, search);
+        gone.write('+', () => gone.destroy());
+        await servedIs(++served);
+        expect(await globalRetrievals()).toBe(counted + 1);
+        await find(one); // once directly and once through the daemon
+        expect(await globalRetrievals()).toBe(counted + 3);
 
         const status = await run(disputed, '0', ['session', 'status']);
         expect(status.stdout).toContain('W_SESSION_DISPUTED');

@@ -44,6 +44,32 @@ const WARM_COMMANDS: [&str; 7] = [
     "--version",
     "--help",
 ];
+/// Must equal MEMORY_READ_FLAGS in warm-commands.js (T16149).
+#[cfg(unix)]
+const MEMORY_READ_FLAGS: [&str; 22] = [
+    "--type",
+    "--docs",
+    "--no-docs",
+    "--history",
+    "--pattern-type",
+    "--min-confidence",
+    "--actionable",
+    "--limit",
+    "--include-partial",
+    "--no-include-partial",
+    "--exact-only",
+    "--compact",
+    "--agent",
+    "--json",
+    "--human",
+    "--quiet",
+    "--field",
+    "--fields",
+    "--mvi",
+    "--full",
+    "--output",
+    "--summary",
+];
 /// Longest Unix socket path every supported platform binds.
 const MAX_SOCKET_PATH: usize = 103;
 /// Strict upper bound (bytes) on every hash-shortened warm socket path (T15741).
@@ -361,6 +387,20 @@ fn offline(arg: &str) -> Option<String> {
     }
 }
 
+/// `memory find` and `memory fetch` with nothing but flags known to read.
+#[cfg(unix)]
+fn is_memory_read(args: &[String]) -> bool {
+    let [_, read, rest @ ..] = args else {
+        return false;
+    };
+    (read == "find" || read == "fetch")
+        && !rest.is_empty()
+        && rest.iter().all(|arg| {
+            let flag = arg.split('=').next().unwrap_or_default();
+            !arg.starts_with('-') || MEMORY_READ_FLAGS.contains(&flag)
+        })
+}
+
 /// Exact passive lead view (T15594).
 /// Match bin/warm-commands.js, including the fixed-size base64url digest.
 #[cfg(unix)]
@@ -587,6 +627,7 @@ fn warm(args: &[String], started_ms: u128, prime: &mut bool) -> Option<u8> {
         "briefing" => !args.iter().skip(1).any(|arg| arg == "inject"),
         "session" => args.get(1).is_some_and(|arg| arg == "status"),
         "docs" => args.get(1).is_some_and(|arg| arg == "fetch") && args.len() >= 3,
+        "memory" => is_memory_read(args),
         _ => false,
     };
     if (!context && !WARM_COMMANDS.contains(&verb.as_str()) && !is_warm_lead_read(args))
