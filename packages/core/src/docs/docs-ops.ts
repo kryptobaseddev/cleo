@@ -380,8 +380,8 @@ function buildSnippet(content: string, query: string, maxChars = SEARCH_SNIPPET_
 }
 
 /**
- * Rank the exact current text document first, then other published docs using
- * `llmtxt/similarity.rankBySimilarity` over their text content.
+ * Rank the exact current slug first, then literal whole-word matches in published
+ * text, then similar documents using `llmtxt/similarity.rankBySimilarity`.
  *
  * Unlike {@link searchDocs}, which is scoped to a single owner and ranks by
  * blob name only, this function builds the full set of project docs (via
@@ -472,6 +472,14 @@ export async function searchAllProjectDocs(
     content: string;
   };
   const candidates: Candidate[] = [];
+  // A single word in a long body can fall below the n-gram cutoff. Only letters
+  // and numbers enter the pattern, using the same word boundaries as docs FTS.
+  const term = query.trim();
+  const word =
+    term.length <= 256 && /^[\p{L}\p{N}]+$/u.test(term)
+      ? new RegExp(`(?<![\\p{L}\\p{N}])${term}(?![\\p{L}\\p{N}])`, 'iu')
+      : null;
+  const literal = new Set<number>();
   for (const row of deduped) {
     if (row.metadata.id === named?.ref.ownRow.id || (named && row.slug === query.trim())) continue;
     const mime =
@@ -485,7 +493,11 @@ export async function searchAllProjectDocs(
       const fetched = await store.get(row.metadata.sha256, root);
       if (!fetched) continue;
       const text = fetched.bytes.toString('utf8').slice(0, SEARCH_MAX_BYTES_PER_DOC);
+      if (word && row.slug && row.lifecycleStatus !== 'superseded' && word.test(text)) {
+        literal.add(candidates.length);
+      }
       candidates.push({ row, content: text });
+      if (literal.size + exact.length >= limit) break;
     } catch {
       // Skip unreadable blobs — they should not crash the whole search.
     }
@@ -495,10 +507,17 @@ export async function searchAllProjectDocs(
     return { query, totalDocs: deduped.length, hits: exact.slice(0, limit) };
   }
 
-  const ranked = rankBySimilarity(
-    query,
-    candidates.map((c) => c.content),
-  );
+  const ranked = Array.from(literal, (index) => ({ index, score: 1 }));
+  if (ranked.length + exact.length < limit) {
+    const similar = rankBySimilarity(
+      query,
+      candidates.map((c) => c.content),
+    );
+    for (const hit of similar) {
+      if (!literal.has(hit.index)) ranked.push(hit);
+      if (ranked.length + exact.length >= limit) break;
+    }
+  }
 
   const hits: DocsProjectSearchHit[] = ranked.slice(0, limit).map((r) => {
     const c = candidates[r.index];

@@ -97,6 +97,22 @@ describe('T9647 — searchAllProjectDocs', () => {
     expect((await searchAllProjectDocs('other-file', note)).hits).toEqual([]);
   });
 
+  it('finds whole words in Docs and Pages below the similarity cutoff (T16275)', async () => {
+    const store = createAttachmentStore();
+    await publishDoc(store, '# Spices\n\nCinnamon orchard', 'tree-guide', 'guide');
+    await publishDoc(store, '<p>cinnamon orchard</p>', 'dashboard-page', 'note', 'text/html');
+    await publishDoc(store, 'cinnamonroll', 'bakery', 'note');
+    vi.mocked(simMod.rankBySimilarity).mockReturnValue([]);
+
+    const opts = { projectRoot: tmpRoot };
+    const { hits } = await searchAllProjectDocs('CINNAMON', opts);
+    expect(hits.map((hit) => hit.slug).sort()).toEqual(['dashboard-page', 'tree-guide']);
+    expect(hits.every((hit) => /cinnamon/i.test(hit.snippet))).toBe(true);
+    const filtered = await searchAllProjectDocs('cinnamon', { ...opts, type: 'guide', limit: 1 });
+    expect(filtered.hits.map((hit) => hit.slug)).toEqual(['tree-guide']);
+    expect((await searchAllProjectDocs('saffron', opts)).hits).toEqual([]);
+  });
+
   it('returns an empty hit list with totalDocs=0 on a fresh project', async () => {
     const result = await searchAllProjectDocs('anything', { projectRoot: tmpRoot });
     expect(result.query).toBe('anything');
