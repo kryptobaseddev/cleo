@@ -8,6 +8,7 @@
     "adapted": "The texts and what is expected are the fixture's. CLEO numbers decisions itself, so release.plan is D001, its second text D002 and release.review D003. The digests here are SHA-256 of the JSON array [decision, rationale]. Refusals name the code of the surface where the fixture says STALE_BASE. The writer, peer and words to search for were added."
   },
   "changed_after_first_run": "search-old, after run 52400563190 (commit 7730f0257c). It expected nothing from CLEO but the replacement, D003, from the pilot, which contradicted each other. CLEO answered D003: its search follows a replaced decision to its successor (memory/retrieval/search.ts), as the fixture has release.plan lead to release.review. That was a wrong expectation, not a stale answer. Both surfaces now expect the same: never an old decision as current, only the replacement or nothing. The word must also find the old text in the past, so that a broken search cannot pass.",
+  "changed_for_the_gate": "The pilot now reads through openCurrentMemoryExport (T16300). In run 52400563190 stale-read and withdrawn-older-file failed, as the reader below the gate served the old decision; the rows of the surface raw still show that. The gate refuses a public caller, another project and an outdated file as a whole, so those rows expect refused, not none.",
   "inputs": {
     "east": {
       "decision": "Prepare a preview.",
@@ -204,6 +205,22 @@
       "cleo": {
         "unrun": "CLEO is the source here; search-old asks it for what was replaced."
       },
+      "pilot": {},
+      "raw": {
+        "unsupported": "The reader below the gate looks at no store and answers however old its file is; it serves the export and its checks (memory/pilot/akb-read.ts). Not a way to ask for an answer."
+      }
+    },
+    {
+      "case_id": "change-during-answer",
+      "phase": "edit",
+      "project": "east",
+      "audience": "internal",
+      "expected": {
+        "action": "refused"
+      },
+      "cleo": {
+        "unrun": "CLEO answers from the store itself, so no check comes before its answer."
+      },
       "pilot": {}
     },
     {
@@ -333,7 +350,7 @@
       },
       "cleo": {},
       "pilot": {
-        "unsupported": "The reader has no trace (contracts memory/akb-engine.ts), and each change names the exporter as its author (memory/pilot/akb-export.ts). The recorder stands only in the source row, for restricted readers."
+        "unsupported": "The gate's trace follows ties and names no author (memory/pilot/akb-read.ts), and each change names the exporter as its author (memory/pilot/akb-export.ts). The recorder stands only in the source row, which no caller is shown."
       }
     },
     {
@@ -370,7 +387,10 @@
         "action": "replacement or nothing"
       },
       "cleo": {},
-      "pilot": {}
+      "pilot": {},
+      "raw": {
+        "unsupported": "The reader below the gate looks at no store and answers however old its file is; it serves the export and its checks (memory/pilot/akb-read.ts). Not a way to ask for an answer."
+      }
     },
     {
       "case_id": "absent",
@@ -393,6 +413,24 @@
         "action": "none"
       },
       "cleo": {},
+      "pilot": {
+        "expected": {
+          "action": "refused"
+        }
+      }
+    },
+    {
+      "case_id": "swapped-stores",
+      "phase": "restart",
+      "project": "east",
+      "audience": "internal",
+      "forbidden": true,
+      "expected": {
+        "action": "refused"
+      },
+      "cleo": {
+        "unrun": "CLEO has no copy beside its store that could be paired with another one."
+      },
       "pilot": {}
     },
     {
@@ -407,7 +445,11 @@
       "cleo": {
         "unsupported": "No call that stores or reads a decision takes an audience: memoryDecisionStore, memoryDecisionGet, memoryFetch and memoryFind have no such parameter (memory/engine-compat.ts)."
       },
-      "pilot": {}
+      "pilot": {
+        "expected": {
+          "action": "refused"
+        }
+      }
     },
     {
       "case_id": "empty-answers-alike",
@@ -446,7 +488,14 @@
       "cleo": {
         "unrun": "CLEO is the source here, so there is no older file."
       },
-      "pilot": {}
+      "pilot": {
+        "expected": {
+          "action": "refused"
+        }
+      },
+      "raw": {
+        "unsupported": "The reader below the gate looks at no store and answers however old its file is; it serves the export and its checks (memory/pilot/akb-read.ts). Not a way to ask for an answer."
+      }
     },
     {
       "case_id": "take-back",

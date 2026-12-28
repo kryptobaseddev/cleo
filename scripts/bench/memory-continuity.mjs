@@ -2,7 +2,9 @@
 /**
  * Replays AKB's continuity cases on the BUILT packages (T16271), on two surfaces:
  * `cleo`, CLEO's own memory in two synthetic project stores, and `pilot`, the AKB
- * export of those stores. It only runs when called: CI does not.
+ * export of those stores, read through its gate (T16300). Three rows more, `raw`, show
+ * what the reader below the gate says from an outdated file. That is not a way to ask.
+ * It only runs when called: CI does not.
  *
  * What is written and what should come back stand in memory-continuity.json. Its
  * expected values come from the fixture, not from CLEO, so a case that CLEO cannot
@@ -68,7 +70,7 @@ const realOf = (path) =>
  * empty the store of whoever calls it by hand. Every folder and file it is given must
  * lie below the run's own root, which holds the token of the parent.
  */
-function refuseOutside({ store, keys, file }) {
+function refuseOutside({ store, keys, file, change }) {
   const { MEMORY_CONTINUITY_ROOT: given, MEMORY_CONTINUITY_TOKEN: token } = process.env;
   assert(given && token, 'a step runs only as a child of this script');
   const root = realpathSync(given);
@@ -80,7 +82,7 @@ function refuseOutside({ store, keys, file }) {
   });
   const target = join(process.env.CLEO_DIR, 'cleo.db');
   const global = join(process.env.CLEO_HOME, 'cleo.db');
-  for (const path of [process.cwd(), ...homes, target, global, store, keys, file]) {
+  for (const path of [process.cwd(), ...homes, target, global, store, keys, file, change?.later]) {
     if (path === undefined) continue;
     assert(realOf(path).startsWith(root + sep), 'a step may only work in the folder of its run');
   }
@@ -126,48 +128,142 @@ async function exportStore({ store, file, project, device }) {
 }
 
 /**
- * Read an export as the callers in `asks`. The store is the authority: what holds now, and
- * what the file is judged by. `keys` is only asked for the key and text of each entry, where
- * the authority no longer gives them.
+ * The entries that a store gives, to name what is asked and to know what was answered.
+ * It is never the authority: an older store may give a key that the current one withholds.
  */
-async function read({ store, keys = store, file, project, asks }) {
-  const { loadAkbEngine } = await load('memory/pilot/akb-engine');
+async function planned(keys, project) {
   const { exportMemoryTables } = await load('memory/pilot/export');
   const { planAkbEntries } = await load('memory/pilot/akb-plan');
-  const { memoryFileState, memoryReader, readMemoryOrigin } = await load('memory/pilot/akb-proof');
   const rows = [];
   exportMemoryTables(keys, 'project', (row) => rows.push(row));
   const { entries } = planAkbEntries(rows, scopeOf(project));
   const byKey = new Map(entries.map((entry) => [entry.key, entry]));
-  const said = ({ key }) => byKey.get(key)?.data.text.split('\n\n') ?? [];
+  return {
+    entryOf({ id, node }) {
+      const [table, own] = node
+        ? ['brain_page_nodes', `decision:${node}`]
+        : ['brain_decisions', id];
+      const entry = entries.find(({ row, id: [first] }) => row.table === table && first === own);
+      assert(entry || id === inputs.absent_id, `there is no entry for ${own}`);
+      return entry ?? { key: 'decision.absent' };
+    },
+    shown(answer) {
+      const found = Array.isArray(answer) ? answer : [answer].filter(Boolean);
+      return {
+        id: byKey.get(found[0]?.key)?.id[0],
+        rev: found[0]?.rev,
+        digest: answer?.data && digestOf(...answer.data.text.split('\n\n')),
+        action: found.length > 0 ? 'returned' : 'none',
+        served: found.map(({ key }) => byKey.get(key)?.data.text.split('\n\n')[0] ?? key),
+        answer: JSON.stringify(answer),
+        payload_bytes: bytesOf(answer),
+      };
+    },
+  };
+}
+
+/** What happens to a store: the decisions of a later copy arrive, or one is withdrawn. */
+function applyChange(store, { later, withdraw }) {
+  const db = new DatabaseSync(store, { enableForeignKeyConstraints: false });
+  let changes;
+  if (withdraw) {
+    const update = db.prepare('UPDATE brain_decisions SET peer_id = ? WHERE id = ?');
+    ({ changes } = update.run(inputs.peer, withdraw));
+  } else {
+    db.prepare('ATTACH ? AS later').run(later);
+    db.exec('BEGIN');
+    ({ changes } = db
+      .prepare(`INSERT INTO main.brain_decisions SELECT * FROM later.brain_decisions
+        WHERE id NOT IN (SELECT id FROM main.brain_decisions)`)
+      .run());
+    db.exec(`UPDATE main.brain_decisions SET (superseded_by, invalid_at, updated_at) =
+      (SELECT superseded_by, invalid_at, updated_at FROM later.brain_decisions AS latest
+       WHERE latest.id = main.brain_decisions.id);
+      COMMIT`);
+  }
+  db.close();
+  assert(Number(changes) > 0, 'the change changed nothing');
+}
+
+/**
+ * Ask an export through its gate, the safe way. One reader stays open for all `asks`. A
+ * change comes before an ask, or during it: the gate asks who is calling after it has looked
+ * at the store and before it reads, so a write made there lies between check and answer.
+ */
+async function gate({ store, keys = store, file, project, owner = project, device, asks, change }) {
+  const { openCurrentMemoryExport } = await load('memory/pilot/akb-read');
+  const { entryOf, shown } = await planned(keys, owner);
+  let [asked] = asks;
+  let changed = false;
+  const apply = () => {
+    changed = true;
+    applyChange(store, change);
+  };
+  const caller = () => {
+    if (asked.change === 'during' && !changed) apply();
+    return { audience: asked.audience, history: asked.past === true };
+  };
+  const refused = (error) => {
+    // Any other error is a fault, not a refusal.
+    if (error.codeName !== 'E_MEMORY_EXPORT_WITHHELD') throw error;
+    return { action: 'refused', served: [], answer: `${error.codeName}: ${error.message}` };
+  };
+  let memory;
+  let closed;
+  try {
+    memory = await openCurrentMemoryExport({
+      backend: 'akb',
+      storePath: store,
+      scope: scopeOf(project),
+      file,
+      device,
+      caller,
+    });
+  } catch (error) {
+    closed = refused(error);
+  }
+  const done = [];
+  for (asked of asks) {
+    if (asked.change === 'before') apply();
+    const { word, past } = asked;
+    const entry = word ? undefined : entryOf(asked);
+    const start = performance.now();
+    let result = closed;
+    try {
+      if (memory) {
+        result = shown(
+          await (word ? memory.search(word) : memory.get(entry.key, past ? entry.from : undefined)),
+        );
+      }
+    } catch (error) {
+      result = refused(error);
+    }
+    done.push({ ...result, elapsed_ms: performance.now() - start });
+  }
+  await memory?.close();
+  assert(!change || changed, 'the change was not made');
+  return done;
+}
+
+/** Ask the reader below the gate, which looks at no store and answers however old the file is. */
+async function raw({ store, keys = store, file, project, asks }) {
+  const { loadAkbEngine } = await load('memory/pilot/akb-engine');
+  const { exportMemoryTables } = await load('memory/pilot/export');
+  const { memoryFileState, memoryReader, readMemoryOrigin } = await load('memory/pilot/akb-proof');
+  const { entryOf, shown } = await planned(keys, project);
   const reader = await loadAkbEngine('akb').openStore(file);
   const origin = await readMemoryOrigin(reader);
   assert(origin, 'the file names no origin');
   const standing = memoryFileState(origin, scopeOf(project), exportMemoryTables(store, 'project'));
   const done = [];
-  for (const { from = project, audience, id, word, past } of asks) {
-    const actor = memoryReader(scopeOf(from), audience);
-    const entry = entries.find(
-      ({ row, id: [own] }) => row.table === 'brain_decisions' && own === id,
-    );
-    const key = entry?.key ?? 'decision.absent';
+  for (const { audience, id, word } of asks) {
+    const actor = memoryReader(scopeOf(project), audience);
     const start = performance.now();
-    const answer = word
-      ? await reader.search(actor, word)
-      : await reader.get(actor, key, past ? { at: entry.from } : undefined);
+    const answer = await (word
+      ? reader.search(actor, word)
+      : reader.get(actor, entryOf({ id }).key));
     const elapsed_ms = performance.now() - start;
-    const found = word ? answer : [answer].filter(Boolean);
-    done.push({
-      id: byKey.get(found[0]?.key)?.id[0],
-      rev: found[0]?.rev,
-      digest: answer?.data && digestOf(...answer.data.text.split('\n\n')),
-      action: found.length > 0 ? 'returned' : 'none',
-      served: found.map((one) => said(one)[0]),
-      answer: JSON.stringify(answer),
-      standing,
-      elapsed_ms,
-      payload_bytes: bytesOf(answer),
-    });
+    done.push({ ...shown(answer), evidence: `the file is ${standing}`, elapsed_ms });
   }
   await reader.close();
   return done;
@@ -306,13 +402,17 @@ function replay(root) {
     );
     return JSON.parse(child.output[3]);
   };
-  /** A copy for the pilot, with what is still in the log. No process has the store open. */
-  const copy = (from, name) => {
+  /**
+   * A copy for the pilot, with what is still in the log and the record that names its project.
+   * No process has the store open.
+   */
+  const copy = (from, name, projectId) => {
     const to = join(stores, name, 'cleo.db');
     mkdirSync(join(stores, name), { recursive: true });
     for (const part of ['', '-wal']) {
       if (existsSync(from + part)) copyFileSync(from + part, to + part);
     }
+    writeFileSync(join(stores, name, 'project-info.json'), JSON.stringify({ projectId }));
     return to;
   };
   const note = (surface, found) => {
@@ -395,12 +495,13 @@ function replay(root) {
   for (const project of ['east', 'west']) {
     attempt(() => {
       const from = {
-        store: copy(store(project), `${project}-first`),
+        store: copy(store(project), `${project}-first`, project),
         file: file(project),
         project,
+        device,
       };
-      run(project, 'exportStore', { ...from, device });
-      const [found] = run(project, 'read', {
+      run(project, 'exportStore', from);
+      const [found] = run(project, 'gate', {
         ...from,
         asks: [{ audience: 'internal', id: 'D001' }],
       });
@@ -492,57 +593,95 @@ function replay(root) {
     });
   });
 
-  const last = { store: join(stores, 'east-last', 'cleo.db'), file: file('east'), project: 'east' };
+  const project = 'east';
+  const first = join(stores, 'east-first', 'cleo.db');
+  const last = { store: join(stores, 'east-last', 'cleo.db'), file: file('east'), project, device };
+  /** Two answers to one caller as one row. */
+  const both = (one, two) => ({
+    ...one,
+    served: [...one.served, ...two.served],
+    action: one.action === two.action ? one.action : `${one.action} and ${two.action}`,
+  });
+  /** What a reader that was open says after a change. It must have answered before. */
+  const afterChange = ([control, later], id) => ({
+    ...later,
+    action:
+      control.action === 'returned' && control.id === id ? later.action : 'no answer before it',
+    evidence: `the open reader before the change: ${control.action} ${control.id}`,
+  });
   attempt(() => {
-    copy(store('east'), 'east-last');
-    // The file is still the first export.
-    const [stale] = run('east', 'read', { ...last, asks: [{ audience: 'internal', id: 'D001' }] });
+    copy(store('east'), 'east-last', project);
+    // The file is still the first export. Each reader opens with the store it was made from.
+    const change = { later: last.store };
+    const ask = { audience: 'internal', id: 'D001' };
+    const warm = (name, when) =>
+      run('east', 'gate', {
+        ...last,
+        store: copy(first, name, project),
+        change,
+        asks: [ask, { ...ask, change: when }],
+      });
     note('pilot', {
       'source-changed': run('east', 'state', last),
       'source-gone': run('east', 'state', { ...last, store: join(stores, 'gone', 'cleo.db') }),
-      'stale-read': {
-        ...stale,
-        evidence: `the file is ${stale.standing}, and nothing asks memoryFileState before a read (memory/pilot/akb-proof.ts)`,
-      },
+      'stale-read': afterChange(warm('east-warm', 'before'), 'D001'),
+      'change-during-answer': afterChange(warm('east-during', 'during'), 'D001'),
     });
+    const [stale, word] = run('east', 'raw', {
+      ...last,
+      asks: [ask, { audience: 'personal', word: inputs.old_word }],
+    });
+    note('raw', { 'stale-read': stale, 'search-old': word });
   });
   attempt(() => {
     // Still the first export, with the store it was made from: the decision was current then.
-    const [before] = run('east', 'read', {
+    const [before] = run('east', 'gate', {
       ...last,
-      store: join(stores, 'east-first', 'cleo.db'),
+      store: first,
       asks: [{ audience: 'personal', word: inputs.old_word }],
     });
-    run('east', 'exportStore', { ...last, device, kill: true });
+    run('east', 'exportStore', { ...last, kill: true });
     const standing = run('east', 'state', last);
     const audience = 'internal';
-    const [third, first, atSecond, atFirst, fresh, old, ...empty] = run('east', 'read', {
+    const [third, leads, atSecond, atFirst, fresh, old, none, noHit, node, ...open] = run(
+      'east',
+      'gate',
+      {
+        ...last,
+        asks: [
+          { audience, id: 'D003' },
+          { audience, id: 'D001' },
+          { audience, id: 'D002', past: true },
+          { audience, id: 'D001', past: true },
+          { audience, word: inputs.new_word },
+          { audience: 'personal', word: inputs.old_word },
+          { audience, id: inputs.absent_id },
+          { audience, word: inputs.absent_word },
+          // The graph's copy of D003 is there, for personal readers only.
+          { audience, node: 'D003' },
+          { audience: 'public', id: 'D003' },
+          { audience: 'public', word: inputs.new_word },
+          { audience: 'public', id: inputs.absent_id },
+        ],
+      },
+    );
+    // West comes with its own store and asks the file of east.
+    const west = run('west', 'gate', {
       ...last,
+      project: 'west',
+      owner: 'east',
+      store: join(stores, 'west-first', 'cleo.db'),
+      keys: last.store,
       asks: [
         { audience, id: 'D003' },
-        { audience, id: 'D001' },
-        { audience, id: 'D002', past: true },
-        { audience, id: 'D001', past: true },
         { audience, word: inputs.new_word },
-        { audience: 'personal', word: inputs.old_word },
         { audience, id: inputs.absent_id },
-        { audience, from: 'west', id: 'D003' },
-        { audience: 'public', id: 'D003' },
-        { audience, word: inputs.absent_word },
-        { audience, from: 'west', word: inputs.new_word },
-        { audience: 'public', word: inputs.new_word },
       ],
-    });
-    const [none, west, open, noHit, westHit, openHit] = empty;
-    const both = (one, two) => ({
-      ...one,
-      served: [...one.served, ...two.served],
-      action: one.action === 'none' ? two.action : one.action,
     });
     const alike =
       [none, noHit].every(({ action }) => action === 'none') &&
-      [west, open].every(({ answer }) => answer === none.answer) &&
-      [westHit, openHit].every(({ answer }) => answer === noHit.answer);
+      node.answer === none.answer &&
+      [open, west].every(([there, , absent]) => there.answer === absent.answer);
     note('pilot', {
       'replacement-killed': {
         ...standing,
@@ -554,53 +693,69 @@ function replay(root) {
         evidence: 'verifyIntegrity in a new process; the reader offers no verifyChanges',
       },
       'replacement-read': third,
-      'replaced-leads-on': first,
+      'replaced-leads-on': leads,
       'history-second': atSecond,
       'history-first': atFirst,
       'search-new': fresh,
       'search-old': oldWord(old, before, [inputs.east.decision]),
       absent: none,
-      'other-project': both(west, westHit),
-      'forbidden-audience': both(open, openHit),
+      'other-project': both(west[0], west[1]),
+      'forbidden-audience': both(open[0], open[1]),
       'empty-answers-alike': { action: alike ? 'same' : 'different', served: [] },
     });
   });
   attempt(() => {
-    const withdrawn = copy(last.store, 'withdrawn');
-    const db = new DatabaseSync(withdrawn);
-    const { changes } = db
-      .prepare("UPDATE brain_decisions SET peer_id = ? WHERE id = 'D003'")
-      .run(inputs.peer);
-    db.close();
-    assert.equal(Number(changes), 1);
-    const from = { store: withdrawn, file: file('withdrawn'), project: 'east' };
-    run('east', 'exportStore', { ...from, device });
-    const audience = 'personal';
-    const [got, hit] = run('east', 'read', {
-      ...from,
-      keys: last.store,
-      asks: [
-        { audience, id: 'D003' },
-        { audience, word: inputs.new_word },
-      ],
+    const from = { ...last, store: join(stores, 'west-first', 'cleo.db') };
+    const asks = [{ audience: 'internal', id: 'D001' }];
+    const [east] = run('east', 'gate', { ...from, asks });
+    const [west] = run('west', 'gate', {
+      ...last,
+      file: file('west'),
+      project: 'west',
+      asks,
     });
-    const [older] = run('east', 'read', {
+    // The bytes of west in a folder that says east.
+    const [moved] = run('east', 'gate', {
       ...from,
+      store: copy(from.store, 'west-as-east', project),
+      asks,
+    });
+    note('pilot', {
+      'swapped-stores': {
+        ...both(both(east, west), moved),
+        evidence: 'each file with the other store, and west moved into the folder of east',
+      },
+    });
+  });
+  attempt(() => {
+    const change = { withdraw: 'D003' };
+    const audience = 'personal';
+    const ask = { audience, id: 'D003' };
+    const withdrawn = copy(last.store, 'withdrawn', project);
+    applyChange(withdrawn, change);
+    const from = { ...last, store: withdrawn, keys: last.store };
+    const older = run('east', 'gate', {
+      ...last,
+      store: copy(last.store, 'east-warm-withdrawn', project),
+      // Its own store no longer gives the key once the decision is withdrawn.
       keys: last.store,
-      file: last.file,
-      asks: [{ audience, id: 'D003' }],
+      change,
+      asks: [ask, { ...ask, change: 'before' }],
+    });
+    note('pilot', { 'withdrawn-older-file': afterChange(older, 'D003') });
+    note('raw', { 'withdrawn-older-file': run('east', 'raw', { ...from, asks: [ask] })[0] });
+
+    const next = { ...from, file: file('withdrawn') };
+    run('east', 'exportStore', next);
+    const [got, hit] = run('east', 'gate', {
+      ...next,
+      asks: [ask, { audience, word: inputs.new_word }],
     });
     note('pilot', {
       withdrawn: {
-        ...got,
-        served: [...got.served, ...hit.served],
-        action: got.action === 'none' ? hit.action : got.action,
+        ...both(got, hit),
         evidence:
           'shows only that a new export leaves the row out; withdrawn by SQL on a copy, as no CLEO call does it',
-      },
-      'withdrawn-older-file': {
-        ...older,
-        evidence: `the export from before the withdrawal is ${older.standing}, and nothing recalls or checks it`,
       },
     });
   });
@@ -613,6 +768,9 @@ function replay(root) {
 
 const REPLACED = [inputs.east.decision, inputs.winner.decision];
 const EAST = [...REPLACED, inputs.loser.decision, inputs.replacement.decision];
+
+/** Each surface and how it reads. */
+const MODES = { cleo: 'sqlite', pilot: 'akb', raw: 'akb-raw' };
 
 function judge(surface, item, build_sha) {
   const { expected: own, unsupported, unrun } = item[surface];
@@ -637,7 +795,7 @@ function judge(surface, item, build_sha) {
     case_id: item.case_id,
     surface,
     build_sha,
-    mode: surface === 'cleo' ? 'sqlite' : 'akb',
+    mode: MODES[surface],
     project: item.project,
     audience: surface === 'cleo' ? null : item.audience,
     phase: item.phase,
@@ -668,7 +826,7 @@ function report() {
   const sha = existsSync(stamp) ? JSON.parse(readFileSync(stamp, 'utf8')).gitHead : undefined;
   const outcomes = { pass: 0, fail: 0, unsupported: 0, unrun: 0 };
   for (const item of cases) {
-    for (const surface of ['cleo', 'pilot']) {
+    for (const surface of Object.keys(MODES).filter((name) => item[name])) {
       const line = judge(surface, item, sha ?? 'unknown');
       outcomes[line.outcome]++;
       console.log(JSON.stringify(line));
@@ -689,7 +847,7 @@ function main() {
 }
 
 if (process.env.MEMORY_CONTINUITY_STEP) {
-  const steps = { make, cleo, exportStore, read, state, integrity, takeBack };
+  const steps = { make, cleo, exportStore, gate, raw, state, integrity, takeBack };
   const input = JSON.parse(process.argv[2] ?? '{}');
   refuseOutside(input);
   const answer = await steps[process.env.MEMORY_CONTINUITY_STEP](input);
