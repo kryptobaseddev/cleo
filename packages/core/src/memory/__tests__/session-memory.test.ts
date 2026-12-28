@@ -9,9 +9,22 @@
 import { mkdir, mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { afterEach, aroundEach, beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, aroundEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { worktreeScope } from '../../paths.js';
 import type { DebriefData } from '../../sessions/handoff.js';
+import type { GateResult } from '../extraction-gate.js';
+
+/** The verdict the gate returns instead of its own; null runs the real gate. */
+const gate = vi.hoisted(() => ({ verdict: null as GateResult | null }));
+
+vi.mock('../extraction-gate.js', async (original) => {
+  const real = await original<typeof import('../extraction-gate.js')>();
+  return {
+    ...real,
+    verifyCandidate: async (...args: Parameters<typeof real.verifyCandidate>) =>
+      gate.verdict ?? real.verifyCandidate(...args),
+  };
+});
 
 let tempDir: string;
 let cleoDir: string;
@@ -51,6 +64,29 @@ function makeDebrief(overrides?: Partial<DebriefData>): DebriefData {
   };
 }
 
+/** Fails unless every id is a stored entry. */
+async function expectStored(ids: string[]): Promise<void> {
+  const { fetchBrainEntries } = await import('../brain-retrieval.js');
+  const { results, notFound } = await fetchBrainEntries(tempDir, { ids });
+  expect(notFound).toEqual([]);
+  expect(results.map((entry) => entry.id).sort()).toEqual([...ids].sort());
+}
+
+/** Ids of the memory entries linked to a task. */
+async function linkedTo(taskId: string): Promise<string[]> {
+  const { getTaskLinks } = await import('../brain-links.js');
+  return (await getTaskLinks(tempDir, taskId)).map((link) => link.memoryId);
+}
+
+/** A debrief whose only memory item is one decision. */
+function oneDecision(decision: string, taskId = 'T100'): DebriefData {
+  const debrief = makeDebrief({
+    decisions: [{ id: 'DEC-001', decision, rationale: 'Reason', taskId }],
+  });
+  debrief.handoff.tasksCompleted = [];
+  return debrief;
+}
+
 describe('Session Memory', () => {
   aroundEach(async (runTest) => {
     tempDir = await mkdtemp(join(tmpdir(), 'cleo-session-memory-'));
@@ -80,6 +116,7 @@ describe('Session Memory', () => {
   });
 
   afterEach(async () => {
+    gate.verdict = null;
     try {
       const { shutdownBrainWriter, _resetBrainWriterForTests } = await import(
         '../brain-writer-thread.js'
@@ -150,16 +187,14 @@ describe('Session Memory', () => {
       expect(changeItems[0].text).toContain('T103'); // next suggested
     });
 
-    it('extracts session note as discovery observation', async () => {
+    it('leaves the session note to the debrief and handoff (T14619)', async () => {
       const { extractMemoryItems } = await import('../session-memory.js');
 
       const debrief = makeDebrief();
       const items = extractMemoryItems('S-001', debrief);
 
-      const discoveryItems = items.filter((i) => i.type === 'discovery');
-      expect(discoveryItems).toHaveLength(1);
-      expect(discoveryItems[0].text).toBe('Finished the main implementation');
-      expect(discoveryItems[0].title).toContain('Session note:');
+      expect(items.map((i) => i.type)).toEqual(['decision', 'change']);
+      expect(items.some((i) => i.text.includes('Finished the main implementation'))).toBe(false);
     });
 
     it('returns empty array when debrief has no decisions and no completions', async () => {
@@ -220,10 +255,11 @@ describe('Session Memory', () => {
       const debrief = makeDebrief();
       const result = await persistSessionMemory(tempDir, 'S-001', debrief);
 
-      // 1 decision + 1 session summary + 1 session note = 3 observations
-      expect(result.observationsCreated).toBe(3);
-      expect(result.observationIds).toHaveLength(3);
-      expect(result.errors).toHaveLength(0);
+      // 1 decision + 1 session summary; the note is not an item
+      expect(result.errors).toEqual([]);
+      expect(result.observationsCreated).toBe(2);
+      expect(result.observationIds).toHaveLength(2);
+      await expectStored(result.observationIds);
     });
 
     it('creates brain_memory_links for decisions with taskIds', async () => {
@@ -247,11 +283,118 @@ describe('Session Memory', () => {
       });
       const result = await persistSessionMemory(tempDir, 'S-001', debrief);
 
-      // 2 decisions + 1 session summary + 1 session note = 4 observations
-      expect(result.observationsCreated, result.errors.join('\n')).toBe(4);
+      // 2 decisions + 1 session summary
+      expect(result.observationsCreated, result.errors.join('\n')).toBe(3);
       // 2 decisions with taskIds => 2 links
       expect(result.linksCreated, result.errors.join('\n')).toBe(2);
-      expect(result.observationIds).toHaveLength(4);
+      expect(result.observationIds).toHaveLength(3);
+      await expectStored(result.observationIds);
+    });
+
+    it('counts a merged item apart and links only to the entry it was merged into', async () => {
+      const { persistSessionMemory } = await import('../session-memory.js');
+
+      const first = await persistSessionMemory(tempDir, 'S-001', oneDecision('Keep one store'));
+      expect(first).toMatchObject({ observationsCreated: 1, linksCreated: 1, mergedIds: [] });
+      const merged = {
+        observationsCreated: 0,
+        observationsMerged: 1,
+        observationIds: [],
+        mergedIds: first.observationIds,
+        errors: [],
+      };
+
+      // Same task: the link is there already, so none is created.
+      expect(
+        await persistSessionMemory(tempDir, 'S-001', oneDecision('Keep one store')),
+      ).toMatchObject({ ...merged, linksCreated: 0 });
+      // Another task: a new link to the existing entry.
+      expect(
+        await persistSessionMemory(tempDir, 'S-001', oneDecision('Keep one store', 'T101')),
+      ).toMatchObject({ ...merged, linksCreated: 1 });
+      await expectStored(merged.mergedIds);
+      expect(await linkedTo('T101')).toEqual(first.observationIds);
+    });
+
+    it('counts a rejected item apart, with no id and no link', async () => {
+      const { persistSessionMemory } = await import('../session-memory.js');
+
+      // "Verified:" is on the gate's noise list.
+      const result = await persistSessionMemory(
+        tempDir,
+        'S-001',
+        oneDecision('Verified: it works'),
+      );
+      expect(result).toEqual({
+        observationsCreated: 0,
+        observationsMerged: 0,
+        observationsPending: 0,
+        observationsRejected: 1,
+        linksCreated: 0,
+        observationIds: [],
+        mergedIds: [],
+        errors: [],
+      });
+      expect(await linkedTo('T100')).toEqual([]);
+    });
+
+    it('counts a deferred item apart, with no id and no link', async () => {
+      const { persistSessionMemory } = await import('../session-memory.js');
+
+      gate.verdict = { action: 'pending', id: null, reason: 'confidence below minimum' };
+      const result = await persistSessionMemory(tempDir, 'S-001', oneDecision('Maybe later'));
+      expect(result).toEqual({
+        observationsCreated: 0,
+        observationsMerged: 0,
+        observationsPending: 1,
+        observationsRejected: 0,
+        linksCreated: 0,
+        observationIds: [],
+        mergedIds: [],
+        errors: [],
+      });
+      expect(await linkedTo('T100')).toEqual([]);
+    });
+
+    it('never leaves a link to an id without a row, which readers cannot resolve (T16269)', async () => {
+      const { linkMemoryToTask } = await import('../brain-links.js');
+      const { fetchBrainEntries } = await import('../brain-retrieval.js');
+      const { persistSessionMemory } = await import('../session-memory.js');
+
+      // The link layer checks the task, not the memory entry: it stores a
+      // placeholder id, and a reader that follows the link finds nothing.
+      await linkMemoryToTask(tempDir, 'observation', 'O-gate-x', 'T101', 'produced_by');
+      expect(await linkedTo('T101')).toEqual(['O-gate-x']);
+      expect(await fetchBrainEntries(tempDir, { ids: ['O-gate-x'] })).toMatchObject({
+        results: [],
+        notFound: ['O-gate-x'],
+      });
+
+      // So the caller must not offer one: only the stored decision is linked.
+      const debrief = makeDebrief({
+        decisions: [
+          { id: 'DEC-001', decision: 'Verified: it works', rationale: 'Ran it', taskId: 'T100' },
+          { id: 'DEC-002', decision: 'Keep one store', rationale: 'Simpler', taskId: 'T100' },
+        ],
+      });
+      await persistSessionMemory(tempDir, 'S-001', debrief);
+      const linked = await linkedTo('T100');
+      expect(linked).toHaveLength(1);
+      await expectStored(linked);
+    });
+
+    it('reports a gate that could not check the store as an error, not a rejection', async () => {
+      const { persistSessionMemory } = await import('../session-memory.js');
+
+      gate.verdict = { action: 'rejected', id: null, reason: 'gate-error: disk I/O error' };
+      expect(
+        await persistSessionMemory(tempDir, 'S-001', oneDecision('Keep one store')),
+      ).toMatchObject({
+        observationsRejected: 0,
+        observationIds: [],
+        linksCreated: 0,
+        errors: [expect.stringContaining('disk I/O error')],
+      });
     });
 
     it('accumulates errors without throwing (best-effort)', async () => {
@@ -303,13 +446,13 @@ describe('Session Memory', () => {
       const result1 = await persistSessionMemory(tempDir, 'S-001', debrief);
       const result2 = await persistSessionMemory(tempDir, 'S-001', debrief);
 
-      // First call creates observations
-      expect(result1.observationsCreated).toBeGreaterThan(0);
-      // Second call succeeds (observeBrain returns existing or new IDs).
-      // With content-hash dedup (native DB), duplicates return existing IDs;
-      // without native DB, new observations are created. Either way, no errors.
-      expect(result2.observationsCreated).toBeGreaterThan(0);
-      expect(result2.errors).toHaveLength(0);
+      expect(result1.observationsCreated).toBe(1);
+      expect(result2).toMatchObject({
+        observationsCreated: 0,
+        observationsMerged: 1,
+        mergedIds: result1.observationIds,
+        errors: [],
+      });
     });
   });
 
