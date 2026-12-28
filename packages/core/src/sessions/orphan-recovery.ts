@@ -1563,7 +1563,7 @@ export async function adoptSessionClaims(
       ExitCode.SESSION_UNBOUND,
       'Cannot adopt claims: no session is bound to this caller',
       {
-        fix: await sessionUnboundFix(projectRoot),
+        fix: sessionUnboundFix(),
       },
     );
   }
