@@ -4,7 +4,7 @@
 
 <p align="center">
   <a href="https://cleocode.dev"><b>cleocode.dev</b></a> &nbsp;|&nbsp;
-  <a href="#install">Install</a> &nbsp;|&nbsp;
+  <a href="https://cleocode.dev/#install">Install and set up Cleo</a> &nbsp;|&nbsp;
   <a href="#your-first-task">Your first task</a> &nbsp;|&nbsp;
   <a href="docs">Docs</a>
 </p>
@@ -18,19 +18,23 @@
 
 # Cleo Code
 
-You pay for Claude, Codex, Gemini and Kimi. You open them in Cursor, VS Code and
-three terminals. None of them knows what the others did, so you carry the
-context between them.
+**The one plan and one memory for your coding agents.**
 
-**Cleo gives them one plan, one memory and one lead.** Tell your lead agent what
-you want. It splits the work, hands each part to an agent, and has another agent
-check the result. You keep the tools and subscriptions you already have.
+Cleo is the system of record for your software project. Plan in one place,
+then work in Claude Code, Codex, Gemini or another coding agent. Switch
+providers and keep the same tasks, decisions and evidence.
+
+Tell your lead agent what you want. It splits the work, hands each part to an
+agent, and has another agent check the result. You keep the tools and
+subscriptions you already have.
 
 > It's made me a 100x developer.
 >
 > *The developer who built Cleo, and builds with it every day*
 
 ## Install
+
+[Setup on cleocode.dev](https://cleocode.dev/#install) · [@cleocode/cleo on npm](https://www.npmjs.com/package/@cleocode/cleo)
 
 You need Git and [Node.js](https://nodejs.org/) 24.16.0 or newer.
 
@@ -60,9 +64,12 @@ Windows, pnpm and upgrades are covered in the [install guide](docs/guide/install
 
 ## Free on your machines, connected with Nexus
 
+[Cleo Nexus](https://cleocode.dev) is the hosted workspace for your projects. Use it
+to manage devices and see which coding agents are working.
+
 | | Cleo | Cleo Nexus |
 |---|---|---|
-| **What it is** | The open source tool in this repo | The hosted app at [cleocode.dev](https://cleocode.dev) |
+| **What it is** | The open source tool in this repo | The hosted workspace for your projects and agents |
 | **Where it runs** | On each of your machines, as many as you like | In your browser, or on your phone's Home Screen |
 | **What you get** | Tasks, memory, docs, code intelligence and multi-agent work | Your projects, devices and live agents in one place |
 | **Account** | None | `cleo login nexus`, or sign in at cleocode.dev |
