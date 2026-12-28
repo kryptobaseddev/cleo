@@ -1,7 +1,7 @@
 {
   "name": "@cleocode/cleo",
   "version": "2026.12.19",
-  "description": "CLEO CLI — the assembled product consuming @cleocode/core",
+  "description": "Cleo Code — The one plan and one memory for your coding agents.",
   "type": "module",
   "main": "./dist/cli/index.js",
   "exports": {
@@ -67,6 +67,7 @@
     "@types/node-cron": "^3.0.11",
     "vitest": "^4.1.4"
   },
+  "homepage": "https://cleocode.dev",
   "repository": {
     "type": "git",
     "url": "https://github.com/kryptobaseddev/cleo",
