@@ -5,7 +5,7 @@
  * ## Where it sits
  *
  * A stable release publishes a release candidate `<version>-rc.<n>` to the
- * `canary` dist-tag first, and `<version>` reaches `latest` only once that
+ * `candidate` dist-tag first, and `<version>` reaches `latest` only once that
  * candidate passes this gate (release.yml Publish, T13181). The registry checks
  * (execute-payload.mjs, release-installability-watch.mjs) prove that each
  * package RESOLVES (metadata, tarball, dist-tag) and say plainly that the

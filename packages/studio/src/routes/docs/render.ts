@@ -39,10 +39,12 @@ export function renderPage(source: string, htmlPage: boolean, run: boolean) {
     <meta http-equiv="Content-Security-Policy" content="default-src 'none'; img-src data:; style-src 'unsafe-inline'; script-src ${scripts}; base-uri 'none'; form-action 'none'; object-src 'none'">
     <meta name="referrer" content="no-referrer">
     <style>
-      :root{color-scheme:dark}body{max-width:74ch;margin:0 auto;padding:28px;color:#dbe0ee;font:16px/1.7 system-ui;overflow-wrap:anywhere}
-      h1,h2,h3{color:#f4f6ff;letter-spacing:-.035em;line-height:1.25}h1{margin-top:0}
-      a{color:#bcabff}pre,code{font:14px/1.6 ui-monospace,monospace;background:#0c0f17;border-radius:6px}
-      pre{padding:16px;overflow:auto}blockquote{margin-left:0;padding-left:18px;border-left:3px solid #a78bfa}
+      :root{color-scheme:dark;--ink:#f3f6f3;--link:#9fc2ff;--panel:#0a1018;--border:#538dff}
+      @media(prefers-color-scheme:light){:root{color-scheme:light;--ink:#11151c;--link:#1747ff;--panel:#eef1f6;--border:#1747ff}}
+      body{max-width:74ch;margin:0 auto;padding:28px;color:var(--ink);font:16px/1.7 system-ui;overflow-wrap:anywhere}
+      h1,h2,h3{color:var(--ink);letter-spacing:-.035em;line-height:1.25}h1{margin-top:0}
+      a{color:var(--link)}pre,code{font:14px/1.6 ui-monospace,monospace;background:var(--panel);border-radius:6px}
+      pre{padding:16px;overflow:auto}blockquote{margin-left:0;padding-left:18px;border-left:3px solid var(--border)}
       td,th{border:1px solid #35394b;padding:6px 10px}table{border-collapse:collapse}img{max-width:100%}
     </style>` + body;
   return { srcdoc, query, interactive };

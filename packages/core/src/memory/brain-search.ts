@@ -8,7 +8,8 @@
  * @epic T5149
  */
 
-import type { DatabaseSync, StatementSync } from 'node:sqlite';
+import type { DatabaseSync, SQLInputValue, SQLOutputValue, StatementSync } from 'node:sqlite';
+import type { LearningDetail, PatternDetail } from '@cleocode/contracts/memory';
 import { pushWarning } from '@cleocode/lafs';
 import { getBrainAccessor } from '../store/memory-accessor.js';
 import { brainFtsUpdateTriggerSql, upgradeBrainFtsUpdateTriggers } from '../store/row-identity.js';
@@ -18,7 +19,7 @@ import type {
   BrainObservationRow,
   BrainPatternRow,
 } from '../store/schema/memory-schema.js';
-import { typedAll } from '../store/typed-query.js';
+import { camelRow, typedAll } from '../store/typed-query.js';
 import type { SimilaritySearch } from './brain-similarity.js';
 import { searchSimilarWithStatus } from './brain-similarity.js';
 import { autoRowExclusionClause, memoryEligibilityClause } from './eligibility.js';
@@ -485,6 +486,99 @@ function buildPeerClause(
   };
 }
 
+/** Filter a project's patterns or learnings before sorting and taking a bounded page.
+ * The caller owns the read snapshot. Only fixed identifiers enter the SQL.
+ */
+export function browseMemoryRecords(
+  db: DatabaseSync,
+  kind: 'patterns' | 'learnings',
+  filters: ReadonlyMap<string, string>,
+) {
+  const patterns = kind === 'patterns';
+  const table = patterns ? 'brain_patterns' : 'brain_learnings';
+  const timestamp = patterns ? 'extracted_at' : 'created_at';
+  const type = patterns ? 'type' : 'memory_type';
+  const limit = Math.min(200, Math.max(1, Number.parseInt(filters.get('limit') ?? '', 10) || 50));
+  const requested = Number(filters.get('offset'));
+  const offset = Number.isSafeInteger(requested) && requested > 0 ? requested : 0;
+  const status = filters.get('status');
+  const clauses = ['1' + memoryEligibilityClause(kind, table, status === 'invalidated')];
+  const args: (string | number)[] = [];
+  function bind(clause: string, value: string | number | undefined) {
+    if (value === undefined || value === '') return;
+    clauses.push(clause);
+    args.push(value);
+  }
+  if (status === 'invalidated') clauses.push('invalid_at IS NOT NULL');
+  if (status === 'verified') clauses.push('verified = 1');
+  if (status === 'prune') clauses.push('prune_candidate = 1');
+  bind('memory_tier = ?', filters.get('tier'));
+  bind(type + ' = ?', filters.get('type'));
+  const quality = Number(filters.get('min_quality') || NaN);
+  if (Number.isFinite(quality)) bind('quality_score >= ?', quality);
+  if (patterns) bind('impact = ?', filters.get('impact'));
+  else {
+    if (filters.get('actionable') === '1') clauses.push('actionable = 1');
+    const confidence = filters.get('confidence');
+    if (confidence === 'low') clauses.push('confidence < 0.4');
+    if (confidence === 'medium') clauses.push('confidence >= 0.4 AND confidence < 0.7');
+    if (confidence === 'high') clauses.push('confidence >= 0.7');
+    if (confidence === 'unknown') clauses.push('confidence IS NULL');
+    const floor = Number(filters.get('min_confidence') || NaN);
+    if (Number.isFinite(floor)) bind('confidence >= ?', floor);
+  }
+  const text = patterns
+    ? 'pattern, context, anti_pattern, mitigation'
+    : 'insight, source, application, applicable_types_json';
+  bind(
+    `instr(lower(concat_ws(char(10), id, ${text})),lower(?)) > 0`,
+    filters.get('q')?.trim().slice(0, 256),
+  );
+  const sort = filters.get('sort');
+  const order =
+    sort === 'quality_desc'
+      ? 'quality_score DESC'
+      : sort === 'citation_desc'
+        ? 'citation_count DESC'
+        : sort === 'created_asc'
+          ? timestamp + ' ASC'
+          : timestamp + ' DESC';
+  const from = ' FROM main.' + table;
+  const where = from + ' WHERE ' + clauses.join(' AND ');
+  const total = Number(db.prepare('SELECT count(*) AS n' + from).get()?.n);
+  const filtered = Number(db.prepare('SELECT count(*) AS n' + where).get(...args)?.n);
+  const columns = patterns
+    ? 'pattern, context, type AS patternType, impact, extracted_at AS extractedAt, frequency, anti_pattern AS antiPattern, mitigation, success_rate AS successRate'
+    : 'insight, source, memory_type AS learningType, created_at AS createdAt, confidence, actionable, application, applicable_types_json AS tags';
+  const stmt = db.prepare(`SELECT id, memory_tier AS memoryTier, citation_count AS citationCount,
+    quality_score AS qualityScore, verified, valid_at AS validAt, invalid_at AS invalidAt,
+    coalesce(prune_candidate, 0) AS pruneCandidate, ${columns}${where}
+    ORDER BY ${order}, id LIMIT ? OFFSET ?`);
+  if (patterns)
+    return { total, filtered, patterns: typedAll<PatternDetail>(stmt, ...args, limit, offset) };
+  const learnings = typedAll<LearningDetailRow>(stmt, ...args, limit, offset).map(
+    ({ tags, ...record }) => ({
+      ...record,
+      applicableTypes: learningTags(tags),
+    }),
+  );
+  return { total, filtered, learnings };
+}
+
+type LearningDetailRow = Omit<LearningDetail, 'applicableTypes'> & { tags: string | null };
+
+function learningTags(tags: string | null): string[] {
+  if (!tags) return [];
+  try {
+    const parsed: unknown = JSON.parse(tags);
+    if (Array.isArray(parsed))
+      return parsed.filter((value): value is string => typeof value === 'string');
+  } catch {
+    // A legacy non-JSON label must not hide the rest of the page.
+  }
+  return [];
+}
+
 /** Rank current project memories on an existing snapshot without repair or telemetry. */
 export function searchBrainSnapshot(db: DatabaseSync, query: string, limit: number) {
   // @sync-invariant none:local-only report a missing or incomplete derived memory index to the reader
@@ -498,6 +592,18 @@ export function searchBrainSnapshot(db: DatabaseSync, query: string, limit: numb
   return rankFtsAcrossTables(found)
     .filter((hit) => !found.partialTypes?.some((type) => type === hit.type))
     .slice(0, limit);
+}
+
+/**
+ * Run a `SELECT *` over a memory table. The one place a searched row becomes
+ * typed: raw rows carry column names (`quality_score`), which the row types
+ * do not have, so readers saw them as missing (T16113).
+ */
+function memoryRows<T extends Record<string, SQLOutputValue | boolean>>(
+  stmt: StatementSync,
+  ...params: SQLInputValue[]
+): T[] {
+  return stmt.all(...params).map((row) => camelRow(row) as T);
 }
 
 /**
@@ -542,7 +648,7 @@ function searchWithFts5(
       `);
       const rows = matchConjunctiveFirst<BrainDecisionRow>(
         (matchExpr) =>
-          typedAll<BrainDecisionRow>(stmt, matchExpr, QUALITY_SCORE_THRESHOLD, ...params, limit),
+          memoryRows<BrainDecisionRow>(stmt, matchExpr, QUALITY_SCORE_THRESHOLD, ...params, limit),
         fts5Queries,
         () => partialTypes.push('decision'),
       );
@@ -577,7 +683,7 @@ function searchWithFts5(
       `);
       const rows = matchConjunctiveFirst<BrainPatternRow>(
         (matchExpr) =>
-          typedAll<BrainPatternRow>(stmt, matchExpr, QUALITY_SCORE_THRESHOLD, ...params, limit),
+          memoryRows<BrainPatternRow>(stmt, matchExpr, QUALITY_SCORE_THRESHOLD, ...params, limit),
         fts5Queries,
         () => partialTypes.push('pattern'),
       );
@@ -610,7 +716,7 @@ function searchWithFts5(
       `);
       const rows = matchConjunctiveFirst<BrainLearningRow>(
         (matchExpr) =>
-          typedAll<BrainLearningRow>(stmt, matchExpr, QUALITY_SCORE_THRESHOLD, ...params, limit),
+          memoryRows<BrainLearningRow>(stmt, matchExpr, QUALITY_SCORE_THRESHOLD, ...params, limit),
         fts5Queries,
         () => partialTypes.push('learning'),
       );
@@ -648,7 +754,7 @@ function searchWithFts5(
       const phrase = query.trim().toLowerCase().replace(/\s+/g, ' ');
       const rows = matchConjunctiveFirst<BrainObservationRow>(
         (matchExpr) =>
-          typedAll<BrainObservationRow>(
+          memoryRows<BrainObservationRow>(
             stmt,
             matchExpr,
             QUALITY_SCORE_THRESHOLD,
@@ -753,7 +859,7 @@ function likeSearchDecisions(
   const likePattern = `%${query}%`;
   const { clause, params } = buildPeerClause('brain_decisions', peerId, includeGlobal);
   const eligibility = memoryEligibilityClause('decisions', 'brain_decisions', includeHistory);
-  return typedAll<BrainDecisionRow>(
+  return memoryRows<BrainDecisionRow>(
     nativeDb.prepare(`
     SELECT * FROM brain_decisions
     WHERE (decision LIKE ? OR rationale LIKE ?)
@@ -782,7 +888,7 @@ function likeSearchPatterns(
   const likePattern = `%${query}%`;
   const { clause, params } = buildPeerClause('brain_patterns', peerId, includeGlobal);
   const eligibility = `${memoryEligibilityClause('patterns', 'brain_patterns', includeHistory)}${autoRowExclusionClause('patterns')}`;
-  return typedAll<BrainPatternRow>(
+  return memoryRows<BrainPatternRow>(
     nativeDb.prepare(`
     SELECT * FROM brain_patterns
     WHERE (pattern LIKE ? OR context LIKE ?)
@@ -811,7 +917,7 @@ function likeSearchLearnings(
   const likePattern = `%${query}%`;
   const { clause, params } = buildPeerClause('brain_learnings', peerId, includeGlobal);
   const eligibility = memoryEligibilityClause('learnings', 'brain_learnings', includeHistory);
-  return typedAll<BrainLearningRow>(
+  return memoryRows<BrainLearningRow>(
     nativeDb.prepare(`
     SELECT * FROM brain_learnings
     WHERE (insight LIKE ? OR source LIKE ?)
@@ -840,7 +946,7 @@ function likeSearchObservations(
   const likePattern = `%${query}%`;
   const { clause, params } = buildPeerClause('brain_observations', peerId, includeGlobal);
   const eligibility = `${memoryEligibilityClause('observations', 'brain_observations', includeHistory)}${autoRowExclusionClause('observations')}`;
-  return typedAll<BrainObservationRow>(
+  return memoryRows<BrainObservationRow>(
     nativeDb.prepare(`
     SELECT * FROM brain_observations
     WHERE (title LIKE ? OR narrative LIKE ?)

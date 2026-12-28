@@ -403,11 +403,6 @@
   <div class="page-header">
     <div class="header-left">
       <h1 class="page-title">Tasks</h1>
-      <nav class="tasks-nav">
-        <a href="/tasks" class="nav-tab active">Dashboard</a>
-        <a href="/tasks/pipeline" class="nav-tab">Pipeline</a>
-        <a href="/tasks/sessions" class="nav-tab">Sessions</a>
-      </nav>
     </div>
     <div class="live-indicator" class:connected={liveConnected}>
       <span class="live-dot"></span>
@@ -515,7 +510,7 @@
               onclick={() => switchView('kanban')}
             >
               <span class="tab-key" aria-hidden="true">3</span>
-              Kanban
+              Board
             </button>
           </div>
 
@@ -743,31 +738,6 @@
     color: var(--text);
     letter-spacing: -0.01em;
     margin: 0;
-  }
-
-  .tasks-nav {
-    display: flex;
-    gap: var(--space-1);
-  }
-
-  .nav-tab {
-    padding: 4px var(--space-3);
-    border-radius: var(--radius-sm);
-    text-decoration: none;
-    font-size: var(--text-sm);
-    font-weight: 500;
-    color: var(--text-dim);
-    transition: color var(--ease), background var(--ease);
-  }
-
-  .nav-tab:hover {
-    color: var(--text);
-    background: var(--bg-elev-2);
-  }
-
-  .nav-tab.active {
-    color: var(--accent);
-    background: var(--accent-soft);
   }
 
   .live-indicator {
