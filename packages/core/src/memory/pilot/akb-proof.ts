@@ -193,7 +193,8 @@ export interface Holdings {
 }
 
 /**
- * A caller of one store's memory.
+ * A caller of one store's memory, for the export, its checks and the checked reader
+ * (akb-read.ts). Naming a caller proves nothing about them, nor that a file is current.
  *
  * @param scope - The store.
  * @param audience - The most this caller may read.
@@ -319,7 +320,7 @@ export function heldRow({ data }: Pick<StoredEntry, 'data'>): MemoryCarriedRow |
  * @returns Every carried row with the cells and types it had in SQLite, in no order. Private.
  * @example
  * ```ts
- * const rows = await takeBackMemoryRows(await engine.openStore(path));
+ * const rows = await takeBackMemoryRows(reader);
  * ```
  * @task T16181
  */
