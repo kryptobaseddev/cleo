@@ -5,10 +5,10 @@
  * No product code calls it: SQLite answers every live read.
  *
  * Current means that the memory and document tables of CLEO's store have the digest
- * that the file names. That digest reads every such row, so it is taken again only
- * when a sign has moved. The sign is SQLite's `data_version` on a connection that
- * stays open and never writes, with the identity, size and times of the store file
- * and its log.
+ * that the file names, and that the rules of this version made its entries. The
+ * digest reads every such row, so it is taken again only when a sign has moved. The
+ * sign is SQLite's `data_version` on a connection that stays open and never writes,
+ * with the identity, size and times of the store file and its log.
  *
  * - `data_version` moves with every commit of another connection, in this process or
  *   another: raw SQL and migrations too, and a restore that writes through SQLite.
@@ -28,8 +28,7 @@
  * - Two stores with the same memory rows have one digest. Their answers are alike.
  * - The device label is an assertion of the caller.
  * - The file must come from `exportMemoryToAkb`, which proves it. Nothing here shows
- *   that a file with the right origin holds the right entries, or was made by the
- *   rules of this version.
+ *   that a file with the right origin holds the right entries.
  * - A write that lands after the last check, while the answer is on its way.
  *
  * @task T16300

@@ -22,7 +22,11 @@ import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import type { AkbPilotEngine } from '@cleocode/contracts/memory/akb-engine.js';
-import type { MemoryAkbEntry, MemoryCarriedRow } from '@cleocode/contracts/memory/akb-export.js';
+import type {
+  MemoryAkbEntry,
+  MemoryCarriedRow,
+  MemoryExportOrigin,
+} from '@cleocode/contracts/memory/akb-export.js';
 import type { CurrentMemoryExport, MemoryCaller } from '@cleocode/contracts/memory/akb-read.js';
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from 'vitest';
 import { _resetDualScopeDbCache } from '../../../store/dual-scope-db.js';
@@ -37,7 +41,18 @@ const during = vi.hoisted(() => ({
   read: (): void => {},
   /** What happens before each digest of a store. */
   digest: (): void => {},
+  /** The origin that an export writes. */
+  origin: (origin: MemoryExportOrigin): MemoryExportOrigin => origin,
 }));
+
+vi.mock('../akb-proof.js', async (importOriginal) => {
+  const original = await importOriginal<typeof import('../akb-proof.js')>();
+  return {
+    ...original,
+    memoryOrigin: (...args: Parameters<typeof original.memoryOrigin>) =>
+      during.origin(original.memoryOrigin(...args)),
+  };
+});
 
 vi.mock('../akb-engine.js', async (importOriginal) => {
   const original = await importOriginal<typeof import('../akb-engine.js')>();
@@ -236,6 +251,7 @@ beforeAll(async () => {
 afterEach(async () => {
   during.read = () => {};
   during.digest = () => {};
+  during.origin = (origin) => origin;
   for (const memory of opened.splice(0)) await memory.close();
 });
 
@@ -426,6 +442,34 @@ describe('a change in CLEO', () => {
     expect(links.flatMap(({ from, to }) => [from, to])).not.toContain(tie.to.key);
   }, 120_000);
 });
+
+it.each([
+  ['before there was a mark of the rules', null],
+  ['by other rules', 'c'.repeat(64)],
+])(
+  'a file made %s gives no answer, and a new export replaces it',
+  async (_when, rules) => {
+    const file = join(pilot, `rules-${rules === null ? 'none' : 'other'}.akb`);
+    const { store } = sides.east;
+    const exported = () =>
+      exportMemoryToAkb({
+        backend: 'akb',
+        storePath: store,
+        scope: scopeOf('east'),
+        file,
+        device: DEVICE,
+      });
+    during.origin = (origin) => ({ ...origin, rules });
+    const old = await exported();
+    expect(old.origin.rules).toBe(rules);
+    await isWithheld(open(store, { file }));
+    during.origin = (origin) => origin;
+    // The rows are the same: only the rules made the older file outdated.
+    expect((await exported()).origin.source).toBe(old.origin.source);
+    expect(await (await open(store, { file })).get(decision().key)).not.toBeNull();
+  },
+  120_000,
+);
 
 describe('who and what is asked', () => {
   it('keeps two projects with the same ids apart, also when stores or files are swapped', async () => {
