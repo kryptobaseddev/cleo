@@ -5520,9 +5520,12 @@ describe('project anchors beyond recent sessions', () => {
 
       seat.evidence = 'lease-lost';
       const notice = async () => (await readResumeLead(root)).leadTransfer.notice;
-      expect(await notice()).toBe(board.leadTransfer.notice);
+      // T16193: the lease is proven lost, so the seat is free and the one command takes it.
+      const free =
+        'The lead seat is free: no running program holds it. To take it, call mbx_identity {"action":"claim","name":"fixture-lead","expected_epoch":3}';
+      expect(await notice()).toBe(free);
       seat.liveness.state = 'dead';
-      expect(await notice()).toBe(board.leadTransfer.notice);
+      expect(await notice()).toBe(free);
       seat.liveness.state = 'stale';
       expect(await notice()).toBeUndefined();
       seat.liveness.state = 'released';
@@ -5531,6 +5534,81 @@ describe('project anchors beyond recent sessions', () => {
       seat.liveness.scope = 'native';
       seat.evidence = 'unverified';
       expect(await notice()).toBeUndefined();
+    });
+
+    it('T16193 says how to take a free lead seat, and never when it is held, unknown or on hold', async () => {
+      const mbx = await import('../../orchestrate/agentmbx.js');
+      const { computeLeadContinuity } = await import('../resume-board.js');
+      const { addLeadDirective, retireLeadDirective } = await import(
+        '../../store/lead-directives.js'
+      );
+      vi.stubEnv('CLEO_SESSION_ID', 'ses_live');
+      const reply = liveMailbox(12);
+      const base = JSON.parse(reply.stdout);
+      const free = {
+        ...base,
+        state: 'stale',
+        evidence: 'lease-lost',
+        liveness: { ...base.liveness, state: 'released' },
+      };
+      let seat: object = free;
+      vi.spyOn(mbx, 'runnerOf').mockReturnValue(async () => ({
+        ...reply,
+        stdout: JSON.stringify(seat),
+      }));
+      const texts = async () => {
+        const board = await readResumeLead(root);
+        const view = await computeLeadContinuity(root, { prs: false });
+        expect(board.leadTransfer.authorized).toBe(false);
+        expect(view?.transferAuthorized).toBe(false);
+        for (const page of [board, view])
+          expect(Buffer.byteLength(JSON.stringify(page))).toBeLessThanOrEqual(8192);
+        return [board.leadTransfer.notice, view?.notice];
+      };
+      const said =
+        'The lead seat is free: no running program holds it. To take it, call mbx_identity {"action":"claim","name":"lead","expected_epoch":3}';
+      const silent = async (label: string) => {
+        for (const text of await texts()) expect(text ?? '', label).not.toMatch(/seat is free/);
+      };
+
+      expect(await texts()).toEqual([said, said]);
+      const { leadTransfer } = await readResumeLead(root);
+      expect(leadTransfer.reason).not.toMatch(/cannot assume/);
+
+      const states: [string, object][] = [
+        ['held', base],
+        ['given back while its program runs', { ...free, evidence: 'unknown' }],
+        [
+          'unknown program',
+          { ...free, evidence: 'unknown', liveness: { ...free.liveness, state: 'unknown' } },
+        ],
+        ['seen by another machine', { ...free, liveness: { ...free.liveness, scope: 'peer' } }],
+        ['revoked', { ...free, state: 'revoked' }],
+        ['no answer', {}],
+      ];
+      for (const [label, state] of states) {
+        seat = state;
+        await silent(label);
+      }
+
+      seat = free;
+      vi.stubEnv('CLEO_AGENT_ROLE', 'worker');
+      await silent('a worker');
+      vi.stubEnv('CLEO_AGENT_ROLE', '');
+      // A hold about something else does not close the seat.
+      const { directive: other } = await addLeadDirective(root, {
+        text: 'STOP: do not publish before CI is green.',
+      });
+      expect(await texts()).toEqual([said, said]);
+      await retireLeadDirective(root, { id: other.id, reason: 'done' });
+      for (const text of ['HOLD: no takeover of this project.', 'Nobody may take over the seat.']) {
+        const { id } = (await addLeadDirective(root, { text })).directive;
+        await silent(text);
+        await retireLeadDirective(root, { id, reason: 'over' });
+        expect(await texts()).toEqual([said, said]);
+      }
+      note('T9003', 'STOP: no new lead until the owner is back.');
+      await silent('a hold on a task');
     });
 
     it.each([
