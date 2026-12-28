@@ -36,6 +36,7 @@ import {
   type MemoryLessonRetireResult,
   memoryFetchIdsSchema,
 } from '@cleocode/contracts/operations/memory.js';
+import { docQuerySlug } from '../docs/slug-normalize.js';
 import { type EngineResult, engineError } from '../engine-result.js';
 import { CleoError } from '../errors.js';
 import { cleoErrorToEngineResult } from '../errors-to-engine.js';
@@ -819,8 +820,9 @@ export function rankAndCapFindHits(
   );
   const phrase = query.trim().toLowerCase().replace(/\s+/g, ' ');
   const terms = lessonScores?.size ? lessonTerms(query) : undefined;
+  const docName = docQuerySlug(query);
   const score = (hit: BrainCompactHit): number => {
-    if (hit.type === 'doc' && (hit.id === query.trim() || hit.replaces === query.trim()))
+    if (hit.type === 'doc' && docName && (hit.id === docName || hit.replaces === docName))
       return words.length + 2;
     const title = hit.title.toLowerCase();
     if (hit.partial && terms) {

@@ -416,6 +416,10 @@ it('keeps project evidence, direct titles and the best document ahead of an owne
   ];
   const ids = (items: BrainCompactHit[], query = 'worker mailbox') =>
     rankAndCapFindHits(items, query, 10).results.map((h) => h.id);
+  const mention = { ...doc('mention'), title: 'worker mailbox' };
+  const current = { ...doc('current'), replaces: 'worker-mailbox' };
+  expect(ids([mention, current])).toEqual(['current', 'mention']);
+  expect(ids([mention, current], 'worker mailbox?')).toEqual(['mention', 'current']);
   expect(ids(entries)).toEqual(['exact', 'a', 'b', 'local', 'c', 'owner', 'd', 'partial']);
   expect(ids(entries, 'worker')).toEqual([
     'exact',

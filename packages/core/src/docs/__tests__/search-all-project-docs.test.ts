@@ -85,6 +85,11 @@ describe('T9647 — searchAllProjectDocs', () => {
     });
     expect(unfiltered.totalDocs).toBe(3);
     expect(unfiltered.hits).toEqual(one.hits);
+    const title = 'Project Work Index';
+    expect(await searchAllProjectDocs(title, { ...args, limit: 1 })).toEqual({
+      ...one,
+      query: title,
+    });
     expect(simMod.rankBySimilarity).not.toHaveBeenCalled();
 
     vi.mocked(simMod.rankBySimilarity).mockImplementation((_q, bodies) =>
@@ -154,7 +159,7 @@ describe('T9647 — searchAllProjectDocs', () => {
       ];
     });
 
-    const result = await searchAllProjectDocs('release pipeline', {
+    const result = await searchAllProjectDocs('release pipeline context', {
       projectRoot: tmpRoot,
       limit: 10,
     });

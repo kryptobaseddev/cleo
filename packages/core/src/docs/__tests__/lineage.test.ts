@@ -81,6 +81,27 @@ describe('T14110 — doc lineage', () => {
     expect(result.hits).toMatchObject([{ slug: 'current-checkpoint', snippet: '# Current' }]);
   });
 
+  it('resolves plain words through the real predecessor and excludes the old body (T16075)', async () => {
+    const query = 'Atlas Project Work Index';
+    await seed('atlas-project-work-index', '# Checkpoint', 'T101');
+    await seed('old-mention', query, 'T102');
+    const [first] = await findCurrentDocs(projectRoot, query, 1);
+    expect(first?.id).toBe('atlas-project-work-index');
+    expect(first).not.toHaveProperty('replaces');
+    await seed('current-plan', '# Current', 'T101');
+    await supersedeDoc(projectRoot, {
+      oldSlug: 'atlas-project-work-index',
+      newSlug: 'current-plan',
+    });
+    expect(await findCurrentDocs(projectRoot, query, 1)).toMatchObject([
+      { id: 'current-plan', replaces: 'atlas-project-work-index' },
+    ]);
+    const { searchAllProjectDocs } = await import('../docs-ops.js');
+    const { hits } = await searchAllProjectDocs(query, { projectRoot });
+    expect(hits[0]?.slug).toBe('current-plan');
+    expect(hits.map((hit) => hit.slug)).not.toContain('atlas-project-work-index');
+  });
+
   it('finds restored text without the legacy attachment tree', async () => {
     await seed('x-y', '# Restored content', 'T102');
     const dir = join(projectRoot, '.cleo');

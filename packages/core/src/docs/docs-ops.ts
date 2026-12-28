@@ -473,7 +473,7 @@ export async function searchAllProjectDocs(
   };
   const candidates: Candidate[] = [];
   for (const row of deduped) {
-    if (row.metadata.id === named?.ref.ownRow.id || (named && row.slug === query.trim())) continue;
+    if (row.metadata.id === named?.ref.ownRow.id || (named && row.slug === named.name)) continue;
     const mime =
       row.metadata.attachment.kind === 'blob'
         ? row.metadata.attachment.mime
