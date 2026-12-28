@@ -2,10 +2,13 @@
  * The one writer of the AKB memory pilot's files (T16181). It never updates a
  * file: each export builds a complete new one beside the old, from one
  * read-only snapshot, proves it by reading it back, and only then renames it
- * into place. Until that rename the earlier file is not touched.
+ * into place. Until that rename the earlier file is not touched, and what fails
+ * after it is reported, not thrown. Exports may run at the same time: each
+ * writes under a name of its own, and the last rename wins.
  *
- * SQLite stays the store of record. Nothing calls this but its tests,
- * and it refuses to run in the default CLEO home or on a store that lies there.
+ * SQLite stays the store of record. Nothing calls this but its tests and its
+ * benchmark. It refuses to run in the default CLEO home, and to read a store
+ * that lies there or in a folder named `.cleo`: no real store without the owner.
  *
  * @task T16181
  * @epic T14723
@@ -13,17 +16,19 @@
  * @module memory/pilot/akb-export
  */
 
+import { randomBytes } from 'node:crypto';
 import {
   chmodSync,
   closeSync,
   fsyncSync,
   lstatSync,
   openSync,
-  readFileSync,
+  readdirSync,
   renameSync,
   rmSync,
+  writeFileSync,
 } from 'node:fs';
-import { dirname, resolve, sep } from 'node:path';
+import { basename, dirname, join, resolve, sep } from 'node:path';
 import { ExitCode } from '@cleocode/contracts/exit-codes.js';
 import type {
   AkbActor,
@@ -31,6 +36,7 @@ import type {
   AkbImportRecord,
   AkbNewEntry,
   AkbPilotEngine,
+  AkbSearchIndex,
   AkbStore,
   AkbSubmitResult,
 } from '@cleocode/contracts/memory/akb-engine.js';
@@ -45,11 +51,11 @@ import type { MemoryBackendName, MemoryStoreScope } from '@cleocode/contracts/me
 import type { MemoryExportReport } from '@cleocode/contracts/memory/table-plan.js';
 import { canonicalizePath, getDefaultCleoHome } from '@cleocode/paths';
 import { CleoError } from '../../errors.js';
-import { atomicWrite } from '../../store/atomic.js';
+import { probePidLiveness } from '../../store/pid-alive.js';
 import { loadAkbEngine } from './akb-engine.js';
 import { MEMORY_AKB_SCHEMA, memorySpace, planAkbEntries } from './akb-plan.js';
 import { memoryReader, proveMemoryAkb } from './akb-proof.js';
-import { exportMemoryTables, readRowLine } from './export.js';
+import { exportMemoryTables } from './export.js';
 import { memoryTablePlan } from './table-plan.js';
 
 /** Entries published together. A rough balance of memory against commits, not measured. */
@@ -71,18 +77,6 @@ export interface MemoryAkbExportOptions {
   readonly scope: MemoryStoreScope;
   /** The AKB file, in the `akb-pilot` folder of a CLEO home that is not the default one. */
   readonly file: string;
-}
-
-/** The rows of a rows file. Not by `readline`: that also splits at U+2028, which JSON leaves as it is. */
-function readRows(path: string): MemoryCarriedRow[] {
-  const bytes = readFileSync(path);
-  const rows: MemoryCarriedRow[] = [];
-  for (let at = 0; at < bytes.length; ) {
-    const end = bytes.indexOf('\n', at);
-    rows.push(readRowLine(bytes.toString('utf8', at, end)));
-    at = end + 1;
-  }
-  return rows;
 }
 
 /**
@@ -164,6 +158,7 @@ export async function writeMemoryEntries(
 function accounts(
   { scope, tables }: MemoryExportReport,
   plan: MemoryAkbPlan,
+  proof: MemoryAkbReport['proof'],
 ): MemoryTableAccount[] {
   return tables.map(({ table, rows, carried }) => {
     const home = memoryTablePlan(scope, table);
@@ -172,18 +167,45 @@ function accounts(
     if (home?.home === 'carried' && home.rowsThatStay) {
       stays[home.rowsThatStay.reason] = rows - (carried?.rows ?? 0);
     }
-    const held = plan.held.filter((finding) => finding.table === table);
-    for (const { reason } of held) stays[reason] = (stays[reason] ?? 0) + 1;
-    return { table, rows, carried: (carried?.rows ?? 0) - held.length, stays };
+    for (const held of plan.held) {
+      if (held.table === table) stays[held.reason] = (stays[held.reason] ?? 0) + 1;
+    }
+    return { table, rows, carried: proof.tables[table]?.copied ?? 0, stays };
   });
 }
 
-function flush(path: string): void {
-  const fd = openSync(path, 'r');
+/** Flush a file or folder. With `text`, first make the file, for its owner only. */
+function flush(path: string, text?: string): void {
+  const fd = text === undefined ? openSync(path, 'r') : openSync(path, 'wx', 0o600);
   try {
+    if (text !== undefined) writeFileSync(fd, text);
     fsyncSync(fd);
   } finally {
     closeSync(fd);
+  }
+}
+
+/** Do what may fail without undoing the export. Says whether it was done. */
+function attempt(step: () => void): boolean {
+  try {
+    step();
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/** What an export writes before the rename: the file, SQLite's files beside it, and the index. */
+const PARTS = ['', '-wal', '-shm', '-journal', '.index'];
+
+/** Remove what killed exports to `target` left. Theirs is known by the process id in the name. */
+function removeAbandoned(target: string): void {
+  const prefix = `${basename(target)}.`;
+  for (const name of readdirSync(dirname(target))) {
+    const [, pid, part] = /^(\d+)-[0-9a-f]{8}\.partial(.*)$/.exec(name.slice(prefix.length)) ?? [];
+    if (!name.startsWith(prefix) || part === undefined || !PARTS.includes(part)) continue;
+    if (probePidLiveness(Number(pid)) !== 'gone') continue;
+    rmSync(join(dirname(target), name), { force: true });
   }
 }
 
@@ -198,7 +220,7 @@ function flush(path: string): void {
  * @param options - What to export, and where to.
  * @returns Where every row went, and the proof.
  * @throws When the pilot is off, the store or the file lies in the default CLEO
- *   home, a file of an earlier export is in the way, or the proof fails. The
+ *   home, the store lies in a folder named `.cleo`, or the proof fails. The
  *   earlier AKB file is then as it was.
  * @example
  * ```ts
@@ -214,34 +236,34 @@ export async function exportMemoryToAkb({
 }: MemoryAkbExportOptions): Promise<MemoryAkbReport> {
   const engine = loadAkbEngine(backend);
   const live = canonicalizePath(getDefaultCleoHome());
-  if (`${canonicalizePath(storePath)}${sep}`.startsWith(`${live}${sep}`)) {
+  const real = canonicalizePath(storePath);
+  if (`${real}${sep}`.startsWith(`${live}${sep}`)) {
     // @sync-invariant none:input-shape refused before anything is opened
     throw refuse(`${storePath} is in the default CLEO home`, 'The pilot reads other stores only.');
   }
-  const target = resolve(file);
-  const [partial, rowsPath] = [`${target}.partial`, `${target}.rows`];
-  const made = [partial, `${partial}-wal`, `${partial}-shm`, rowsPath, `${rowsPath}.partial`];
-  const taken = made.find((path) => lstatSync(path, { throwIfNoEntry: false }));
-  if (taken !== undefined) {
+  const folders = [...resolve(storePath).split(sep), ...real.split(sep)];
+  if (folders.some((name) => name.toLowerCase() === '.cleo')) {
     // @sync-invariant none:input-shape refused before anything is opened
     throw refuse(
-      `${taken} already exists`,
-      'It is left from an export that was killed. Remove it if none is running.',
+      `${storePath} is in a folder named .cleo, so it may be a real store`,
+      'The pilot reads no real store without the owner. Use a synthetic one in another folder.',
     );
   }
+  const target = resolve(file);
   // Refuses to replace what is not an AKB store.
   if (lstatSync(target, { throwIfNoEntry: false })) await (await engine.openStore(target)).close();
 
+  const partial = `${target}.${process.pid}-${randomBytes(4).toString('hex')}.partial`;
   try {
     const store = await engine.openForExport(partial, { schema: MEMORY_AKB_SCHEMA });
     let report: MemoryExportReport;
     let plan: MemoryAkbPlan;
-    let index: Awaited<ReturnType<AkbStore['searchIndex']>>;
+    let index: AkbSearchIndex | null;
     try {
-      // The loader has checked the home and the folder by now, so private rows may go there.
-      report = exportMemoryTables(storePath, scope.scope, { rowsPath });
-      const rows = readRows(rowsPath);
-      rmSync(rowsPath);
+      // The loader has checked the home and the folder by now.
+      removeAbandoned(target);
+      const rows: MemoryCarriedRow[] = [];
+      report = exportMemoryTables(storePath, scope.scope, { onRow: (row) => rows.push(row) });
       plan = planAkbEntries(rows, scope);
       await writeMemoryEntries(engine, store, scope, plan.entries);
       index = await store.searchIndex(memoryReader(scope, 'personal'));
@@ -266,24 +288,25 @@ export async function exportMemoryToAkb({
       );
     }
 
+    const done = {
+      scope: scope.scope,
+      tables: accounts(report, plan, proof),
+      leftOut: report.leftOut,
+      held: plan.held.map(({ table, key, reason }) => ({ table, key, reason })),
+      proof,
+    };
     chmodSync(partial, 0o600);
     flush(partial);
+    if (index) flush(`${partial}.index`, JSON.stringify(index));
     renameSync(partial, target);
-    flush(dirname(target));
+
+    // The new file is in place, so from here on nothing may throw.
     const indexFile = `${target}.index.json`;
-    if (index) await atomicWrite(indexFile, JSON.stringify(index), { mode: 0o600 });
-    else rmSync(indexFile, { force: true });
-    const held = plan.held.map(({ table, key, reason }) => ({ table, key, reason }));
-    return {
-      scope: scope.scope,
-      tables: accounts(report, plan),
-      leftOut: report.leftOut,
-      held,
-      proof,
-      indexed: index !== null,
-    };
+    const indexed = index !== null && attempt(() => renameSync(`${partial}.index`, indexFile));
+    if (!indexed) attempt(() => rmSync(indexFile, { force: true }));
+    return { ...done, indexed, durable: attempt(() => flush(dirname(target))) };
   } finally {
-    // Nothing is left here after the rename. Before it, everything here is this export's own.
-    for (const path of made) rmSync(path, { force: true });
+    // Only names that this export made. After the rename none is left.
+    for (const part of PARTS) attempt(() => rmSync(partial + part, { force: true }));
   }
 }

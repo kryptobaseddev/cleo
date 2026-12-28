@@ -115,6 +115,11 @@ export interface MemoryAkbReport {
   /** Rows of carried tables that were held back. */
   readonly held: readonly MemoryRowFinding[];
   readonly proof: MemoryProofReport;
-  /** Whether a saved search index lies beside the file. */
+  /**
+   * Whether a search index was saved beside the file. AKB ignores one that does
+   * not fit without a word, so this does not say that a search uses it.
+   */
   readonly indexed: boolean;
+  /** Whether the folder was flushed too. If not, a power cut may bring the earlier file back. */
+  readonly durable: boolean;
 }

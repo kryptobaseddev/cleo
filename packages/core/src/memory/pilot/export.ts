@@ -278,8 +278,12 @@ const rowSet = (digests: readonly string[]): MemoryRowSet => ({
   digest: combineDigests(digests),
 });
 
-/** Read one store, and write the carried rows to `rowsFd` when there is one. */
-function readStore(storePath: string, scope: TableScope, rowsFd?: number): MemoryExportReport {
+/** Read one store, and hand over each carried row. */
+function readStore(
+  storePath: string,
+  scope: TableScope,
+  onRow?: (row: MemoryCarriedRow) => void,
+): MemoryExportReport {
   const snapshot = openCleoDbSnapshot(storePath);
   try {
     const { db } = snapshot;
@@ -300,7 +304,7 @@ function readStore(storePath: string, scope: TableScope, rowsFd?: number): Memor
         const row = Object.fromEntries(decides.map(({ column, value }) => [column, textOf(value)]));
         if (memoryRowStays(plan, row)) continue;
         carried.push(digest);
-        if (rowsFd !== undefined) writeFileSync(rowsFd, rowLine(table, cells));
+        onRow?.({ table, cells });
       }
       return { table, ...rowSet(all), carried: plan.home === 'carried' ? rowSet(carried) : null };
     });
@@ -319,8 +323,8 @@ function readStore(storePath: string, scope: TableScope, rowsFd?: number): Memor
  * @param storePath - The `cleo.db` to read.
  * @param scope - Which of the two stores it is.
  * @param options - `rowsPath` also writes the carried rows there as JSON lines,
- *   readable by the owner only. They hold private text. Rows that stay in
- *   SQLite are never written.
+ *   readable by the owner only. `onRow` is given each of them instead, and no
+ *   file is made. They hold private text. Rows that stay in SQLite are left out.
  * @returns The digests, and everything they do not cover. Private: see the module.
  * @throws {CleoError} When a table without a plan holds rows or cannot be read, when a planned
  *   table is missing, or when `rowsPath` lies in a git repository or is taken.
@@ -334,13 +338,17 @@ function readStore(storePath: string, scope: TableScope, rowsFd?: number): Memor
 export function exportMemoryTables(
   storePath: string,
   scope: TableScope,
-  options: { readonly rowsPath?: string } = {},
+  options:
+    | { readonly rowsPath: string }
+    | { readonly onRow?: (row: MemoryCarriedRow) => void } = {},
 ): MemoryExportReport {
-  if (options.rowsPath === undefined) return readStore(storePath, scope);
+  if (!('rowsPath' in options)) return readStore(storePath, scope, options.onRow);
   const file = createRowsFile(options.rowsPath);
   let open = true;
   try {
-    const report = readStore(storePath, scope, file.fd);
+    const report = readStore(storePath, scope, ({ table, cells }) =>
+      writeFileSync(file.fd, rowLine(table, cells)),
+    );
     // A late write error shows here, before the file gets its final name.
     fsyncSync(file.fd);
     open = false;

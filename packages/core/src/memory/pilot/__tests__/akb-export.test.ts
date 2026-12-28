@@ -6,6 +6,7 @@
  * @epic T14723
  */
 
+import { spawnSync } from 'node:child_process';
 import {
   copyFileSync,
   existsSync,
@@ -16,13 +17,15 @@ import {
   realpathSync,
   rmSync,
   statSync,
+  symlinkSync,
   writeFileSync,
 } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 import type { TableScope } from '@cleocode/contracts';
-import type { AkbSearchIndex } from '@cleocode/contracts/memory/akb-engine.js';
+import type { AkbReader, AkbSearchIndex } from '@cleocode/contracts/memory/akb-engine.js';
 import type {
   MemoryAkbEntry,
   MemoryAkbPlan,
@@ -32,13 +35,15 @@ import type {
 import type { MemoryProofReport, MemoryStoreScope } from '@cleocode/contracts/memory/backend.js';
 import type { MemoryExportReport } from '@cleocode/contracts/memory/table-plan.js';
 import { getDefaultCleoHome } from '@cleocode/paths';
+import { build } from 'esbuild';
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
+import { resolveWorkspaceSource } from '../../../../../../vitest-workspace-resolver.js';
 import { _resetDualScopeDbCache } from '../../../store/dual-scope-db.js';
 import { loadAkbEngine } from '../akb-engine.js';
 import { exportMemoryToAkb, writeMemoryEntries } from '../akb-export.js';
 import { AKB_RULES, MEMORY_AKB_SCHEMA, planAkbEntries } from '../akb-plan.js';
 import { memoryReader, proveMemoryAkb, takeBackMemoryRows } from '../akb-proof.js';
-import { exportMemoryTables, readRowLine } from '../export.js';
+import { exportMemoryTables } from '../export.js';
 import { memoryTablePlan } from '../table-plan.js';
 import { buildSyntheticStores, type SyntheticStores } from './synthetic-store.js';
 
@@ -86,6 +91,33 @@ const idOf = (scope: TableScope, name: string): string =>
 
 const exportTo = (file: string, scope: TableScope, storePath: string): Promise<MemoryAkbReport> =>
   exportMemoryToAkb({ backend: 'akb', storePath, scope: scopeOf(scope), file });
+
+interface Source {
+  readonly report: MemoryExportReport;
+  readonly rows: readonly MemoryCarriedRow[];
+  readonly plan: MemoryAkbPlan;
+}
+
+function sourceOf(store: string): Source {
+  const rows: MemoryCarriedRow[] = [];
+  const report = exportMemoryTables(store, 'project', { onRow: (row) => rows.push(row) });
+  return { report, rows, plan: planAkbEntries(rows, scopeOf('project')) };
+}
+
+/** Compare a project file with its true source. */
+async function proveFile(
+  file: string,
+  source: Source,
+  meddle: (reader: AkbReader) => void = () => {},
+): Promise<MemoryProofReport> {
+  const reader = await loadAkbEngine('akb').openStore(file);
+  try {
+    meddle(reader);
+    return await proveMemoryAkb(reader, scopeOf('project'), source);
+  } finally {
+    await reader.close();
+  }
+}
 
 beforeAll(async () => {
   root = realpathSync(mkdtempSync(join(tmpdir(), 'akb-memory-')));
@@ -253,7 +285,18 @@ describe.each(SCOPES)('an export of the %s store', (scope) => {
       };
       expect(await kinds('internal')).toEqual(['memory_decision']);
       expect(await kinds('personal')).toEqual(['memory_decision', 'memory_learning']);
-      expect(await kinds('personal', index)).toEqual(['memory_decision', 'memory_learning']);
+      // AKB ignores an index that does not fit without a word. It reads the content of one it uses.
+      const parse = vi.spyOn(JSON, 'parse');
+      const used = () => parse.mock.calls.some(([text]) => text === index.content);
+      try {
+        const both = ['memory_decision', 'memory_learning'];
+        expect(await kinds('personal', { ...index, digest: 'wrong' })).toEqual(both);
+        expect(used()).toBe(false);
+        expect(await kinds('personal', index)).toEqual(both);
+        expect(used()).toBe(true);
+      } finally {
+        parse.mockRestore();
+      }
     } finally {
       await reader.close();
     }
@@ -261,24 +304,11 @@ describe.each(SCOPES)('an export of the %s store', (scope) => {
 });
 
 describe('the proof', () => {
-  interface Source {
-    readonly report: MemoryExportReport;
-    readonly rows: readonly MemoryCarriedRow[];
-    readonly plan: MemoryAkbPlan;
-  }
-
-  function sourceOf(): Source {
-    const rowsPath = join(mkdtempSync(join(root, 'rows-')), 'rows');
-    const report = exportMemoryTables(copyOf('project'), 'project', { rowsPath });
-    const lines = readFileSync(rowsPath, 'utf8').trimEnd().split('\n');
-    const rows = lines.map(readRowLine);
-    return { report, rows, plan: planAkbEntries(rows, scopeOf('project')) };
-  }
-
   /** Write these entries, then prove the file against the true source. */
   async function prove(
     source: Source,
     entries: readonly MemoryAkbEntry[],
+    meddle?: (reader: AkbReader) => void,
   ): Promise<MemoryProofReport> {
     const engine = loadAkbEngine('akb');
     const file = join(pilot, 'tampered.akb');
@@ -288,16 +318,11 @@ describe('the proof', () => {
     } finally {
       await store.close();
     }
-    const reader = await engine.openStore(file);
-    try {
-      return await proveMemoryAkb(reader, scopeOf('project'), source);
-    } finally {
-      await reader.close();
-    }
+    return proveFile(file, source, meddle);
   }
 
   it('names a changed cell, a dropped tie, a missing row and a row opened to more', async () => {
-    const source = sourceOf();
+    const source = sourceOf(copyOf('project'));
     const cell = { table: 'brain_decisions', key: [idOf('project', 'brain_decisions:current')] };
     const gone = { table: 'brain_patterns', key: [idOf('project', 'brain_patterns:crlf')] };
     const opened = { table: 'brain_learnings', key: [idOf('project', 'brain_learnings:crlf')] };
@@ -351,8 +376,8 @@ describe('the proof', () => {
   }, 120_000);
 
   it('names a row that should have been held back', async () => {
-    const source = sourceOf();
-    const [held] = source.plan.held;
+    const source = sourceOf(copyOf('project'));
+    const held = source.plan.held.find(({ reason }) => reason === 'belongs to one peer');
     if (!held) throw new Error('the synthetic store holds no private row');
     const cells = held.row.cells.map((cell) =>
       cell.column === 'peer_id' ? { ...cell, value: Buffer.from('global') } : cell,
@@ -361,6 +386,25 @@ describe('the proof', () => {
     const proof = await prove(source, [...source.plan.entries, ...leaked]);
     expect(proof).toMatchObject({ ok: false, missing: [], changed: [] });
     expect(proof.extra).toMatchObject([{ table: held.table }]);
+  }, 120_000);
+
+  it('names a tag, a pin and an override that no export sets', async () => {
+    const source = sourceOf(copyOf('project'));
+    const proof = await prove(source, source.plan.entries, (reader) => {
+      const dump = reader.dump.bind(reader);
+      vi.spyOn(reader, 'dump').mockImplementation(async () => {
+        const copy = await dump();
+        const [tagged, pinned, override] = copy.tables['akb_revision'] ?? [];
+        Object.assign(tagged ?? {}, { tags: '["x"]' });
+        Object.assign(pinned ?? {}, { pinned: 1 });
+        Object.assign(override ?? {}, { layer: 1 });
+        return copy;
+      });
+    });
+    expect(proof).toMatchObject({ ok: false, missing: [], extra: [] });
+    expect(proof.changed.map(({ reason }) => reason)).toEqual(
+      Array(3).fill('has a tag, a pin or an override'),
+    );
   }, 120_000);
 });
 
@@ -391,34 +435,167 @@ it('carries one row that replaced two hundred', async () => {
 }, 120_000);
 
 describe('the earlier file', () => {
-  it('stays until the new one is proven, and when the export fails or was killed', async () => {
+  const DONE = ['project.akb', 'project.akb.index.json'];
+
+  it('stays until the new one is proven, and when the export fails', async () => {
     const file = join(pilot, 'project.akb');
     const store = copyOf('project');
     await exportTo(file, 'project', store);
     const before = readFileSync(file);
-    const listed = readdirSync(pilot);
 
     during.proof = () => {
-      // A kill at any moment up to here leaves this.
-      expect(existsSync(`${file}.partial`)).toBe(true);
+      expect(readdirSync(pilot).some((name) => name.endsWith('.partial'))).toBe(true);
       expect(readFileSync(file).equals(before)).toBe(true);
       throw new Error('stopped before the rename');
     };
     await expect(exportTo(file, 'project', store)).rejects.toThrow('stopped before the rename');
     expect(readFileSync(file).equals(before)).toBe(true);
-    expect(readdirSync(pilot)).toEqual(listed);
+    expect(readdirSync(pilot).sort()).toEqual(DONE);
 
     during.proof = () => {};
-    writeFileSync(`${file}.partial`, 'left by a killed export');
-    await expect(exportTo(file, 'project', store)).rejects.toThrow(/partial already exists/);
-    expect(readFileSync(file).equals(before)).toBe(true);
-    expect(readFileSync(`${file}.partial`, 'utf8')).toBe('left by a killed export');
-
-    rmSync(`${file}.partial`);
     await exportTo(file, 'project', store);
     expect(readFileSync(file).equals(before)).toBe(false);
-    expect(readdirSync(pilot)).toEqual(listed);
+    expect(readdirSync(pilot).sort()).toEqual(DONE);
   }, 120_000);
+
+  it('is replaced by the last of two exports at once', async () => {
+    const file = join(pilot, 'project.akb');
+    const store = copyOf('project');
+    const reports = await Promise.all([1, 2].map(() => exportTo(file, 'project', store)));
+    expect(reports.map(({ proof }) => proof.ok)).toEqual([true, true]);
+    expect((await proveFile(file, sourceOf(store))).ok).toBe(true);
+    expect(readdirSync(pilot).sort()).toEqual(DONE);
+  }, 120_000);
+
+  it('is replaced when only the index cannot be put beside it, which is reported', async () => {
+    const file = join(pilot, 'project.akb');
+    const store = copyOf('project');
+    mkdirSync(`${file}.index.json`, { recursive: true });
+    const report = await exportTo(file, 'project', store);
+    expect(report).toMatchObject({ indexed: false, proof: { ok: true } });
+    expect((await proveFile(file, sourceOf(store))).ok).toBe(true);
+    expect(readdirSync(pilot).sort()).toEqual(DONE);
+  }, 120_000);
+
+  it('has what dead exports left removed, and nothing else', async () => {
+    const file = join(pilot, 'project.akb');
+    const dead = spawnSync(process.execPath, ['-e', '0']).pid;
+    const left = `project.akb.${dead}-0123abcd.partial`;
+    const others = [
+      `project.akb.${process.pid}-0123abcd.partial`,
+      `other.akb.${dead}-0123abcd.partial`,
+      `${left}.txt`,
+      'project.akb.partial',
+    ];
+    mkdirSync(pilot);
+    for (const name of [left, `${left}-wal`, `${left}-shm`, `${left}.index`, ...others]) {
+      writeFileSync(join(pilot, name), 'left');
+    }
+    await exportTo(file, 'project', copyOf('project'));
+    expect(readdirSync(pilot).sort()).toEqual([...DONE, ...others].sort());
+  }, 120_000);
+
+  describe.skipIf(process.platform === 'win32')('after a kill', () => {
+    const HERE = dirname(fileURLToPath(import.meta.url));
+    /** An export that kills its own process just before the nth call of one function. */
+    const CHILD = `
+      import fs from 'node:fs';
+      import { syncBuiltinESMExports } from 'node:module';
+      import { DatabaseSync } from 'node:sqlite';
+      import { exportMemoryToAkb } from '../akb-export.ts';
+      const [, , storePath, file, call, nth] = process.argv;
+      let left = Number(nth);
+      const deadly = (name, real) => function (...args) {
+        const counts = name === call && (name !== 'exec' || args[0] === 'COMMIT');
+        if (counts && --left === 0) process.kill(process.pid, 'SIGKILL');
+        return Reflect.apply(real, this, args);
+      };
+      fs.fsyncSync = deadly('fsyncSync', fs.fsyncSync);
+      fs.renameSync = deadly('renameSync', fs.renameSync);
+      DatabaseSync.prototype.exec = deadly('exec', DatabaseSync.prototype.exec);
+      syncBuiltinESMExports();
+      const scope = { scope: 'project', projectId: 'synthetic-one' };
+      await exportMemoryToAkb({ backend: 'akb', storePath, scope, file });
+    `;
+    let child: string;
+
+    beforeAll(async () => {
+      child = join(root, 'child.mjs');
+      await build({
+        stdin: { contents: CHILD, resolveDir: HERE, loader: 'js' },
+        bundle: true,
+        platform: 'node',
+        format: 'esm',
+        outfile: child,
+        logLevel: 'error',
+        banner: {
+          js: "import { createRequire as __cr } from 'node:module'; const require = __cr(import.meta.url);",
+        },
+        plugins: [
+          {
+            name: 'workspace-source',
+            setup(b) {
+              b.onResolve({ filter: /^@cleocode\// }, ({ path }) => {
+                const source = resolveWorkspaceSource(path, new Set([path.split('/')[1] ?? '']));
+                return source ? { path: source } : { path, external: true };
+              });
+              b.onResolve({ filter: /^[^./]/ }, ({ path, kind }) =>
+                kind === 'dynamic-import' ? { path, external: true } : undefined,
+              );
+              // The loader finds the engine from the place of its own source.
+              b.onLoad({ filter: /\.ts$/ }, ({ path }) => ({
+                contents: readFileSync(path, 'utf8').replaceAll(
+                  'import.meta.url',
+                  JSON.stringify(pathToFileURL(path).href),
+                ),
+                loader: 'ts',
+              }));
+            },
+          },
+        ],
+      });
+    }, 60_000);
+
+    it.each([
+      ['before its first commit', 'exec', 1, false],
+      ['while it writes', 'exec', 5, false],
+      ['when the file is proven', 'fsyncSync', 1, false],
+      ['when the index is written', 'fsyncSync', 2, false],
+      ['before the rename', 'renameSync', 1, false],
+      ['between the file and its index', 'renameSync', 2, true],
+    ] as const)(
+      '%s, a whole file is in place and the next export works',
+      async (_when, call, nth, replaced) => {
+        const file = join(pilot, 'project.akb');
+        const secret = 'quokkasecret';
+        const store = copyOf(
+          'project',
+          `UPDATE brain_decisions SET decision = '${secret}'
+           WHERE id = '${idOf('project', 'brain_decisions:private')}';`,
+        );
+        const source = sourceOf(store);
+        await exportTo(file, 'project', store);
+        const before = readFileSync(file);
+
+        const killed = spawnSync(process.execPath, [child, store, file, call, String(nth)], {
+          encoding: 'utf8',
+          env: process.env,
+          timeout: 60_000,
+        });
+        expect(killed.signal, killed.stderr).toBe('SIGKILL');
+        expect(readdirSync(pilot).some((name) => name.includes('.partial'))).toBe(true);
+        expect(readFileSync(file).equals(before)).toBe(!replaced);
+        expect((await proveFile(file, source)).ok).toBe(true);
+        for (const name of readdirSync(pilot)) {
+          expect([name, readFileSync(join(pilot, name)).includes(secret)]).toEqual([name, false]);
+        }
+
+        expect((await exportTo(file, 'project', store)).proof.ok).toBe(true);
+        expect(readdirSync(pilot).sort()).toEqual(DONE);
+      },
+      120_000,
+    );
+  });
 
   it('is not replaced when it is something else', async () => {
     const file = join(pilot, 'project.akb');
@@ -432,7 +609,7 @@ describe('the earlier file', () => {
 
 describe('the pilot is refused', () => {
   it.each([undefined, 'sqlite'] as const)('when brain.backend is %s', async (backend) => {
-    const [storePath, file] = [stores.paths.global, join(pilot, 'global.akb')];
+    const [storePath, file] = [copyOf('global'), join(pilot, 'global.akb')];
     const asked = exportMemoryToAkb({ backend, storePath, scope: { scope: 'global' }, file });
     await expect(asked).rejects.toThrow(/pilot is off/);
     expect(existsSync(pilot)).toBe(false);
@@ -444,9 +621,22 @@ describe('the pilot is refused', () => {
     const live = join(getDefaultCleoHome(), 'cleo.db');
     await expect(exportTo(file, 'global', live)).rejects.toThrow(/default CLEO home/);
     vi.stubEnv('CLEO_HOME', undefined);
-    await expect(exportTo(file, 'global', stores.paths.global)).rejects.toThrow(
-      /default CLEO home/,
-    );
+    await expect(exportTo(file, 'global', copyOf('global'))).rejects.toThrow(/default CLEO home/);
     expect(existsSync(pilot)).toBe(false);
+  });
+
+  it.each(['.cleo', '.CLEO'])('for a store in a folder named %s', async (folder) => {
+    // No such file: it is refused by its name.
+    const path = join(root, 'some-project', folder, 'deeper', 'cleo.db');
+    const asked = exportTo(join(pilot, 'project.akb'), 'project', path);
+    await expect(asked).rejects.toThrow(/folder named \.cleo, so it may be a real store/);
+    expect(existsSync(pilot)).toBe(false);
+  });
+
+  it('for a link to such a store', async () => {
+    const link = join(mkdtempSync(join(root, 'link-')), 'cleo.db');
+    symlinkSync(stores.paths.project, link);
+    const asked = exportTo(join(pilot, 'project.akb'), 'project', link);
+    await expect(asked).rejects.toThrow(/folder named \.cleo/);
   });
 });
