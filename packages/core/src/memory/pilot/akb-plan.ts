@@ -5,7 +5,11 @@
  * The row itself decides who may read it, and doubt closes it: such an entry is
  * `restricted`, which only the export and its proof may read. AKB cannot erase
  * from a project or shared space, so what belongs to one peer or describes the
- * user is not carried at all.
+ * user is not carried at all, nor what was made from it, wherever the store says
+ * so. It does not say so for patterns and learnings that a model wrote from many
+ * rows (observer-reflector, sleep and dream consolidation, transcript
+ * extraction), for documents and manifests, for a copy in another store, or once
+ * the private row itself is gone.
  *
  * Every entry holds its source row cell by cell in `origin`, which is
  * restricted. All else is made from it for readers and search. Ties are
@@ -124,6 +128,17 @@ const NODE_TABLES = new Map([
   ['observation', 'brain_observations'],
   ['sticky', 'brain_sticky_notes'],
 ]);
+/** The tables of memories, and the column whose text a copy repeats. */
+const BODIES = new Map([
+  ['brain_decisions', 'decision'],
+  ['brain_patterns', 'pattern'],
+  ['brain_learnings', 'insight'],
+  ['brain_observations', 'narrative'],
+  ['brain_sticky_notes', 'content'],
+  ['brain_attention', 'content'],
+]);
+/** Edges from what was made to what it was made from. */
+const ORIGIN_EDGES: ReadonlySet<string> = new Set(['derived_from', 'summarizes', 'supersedes']);
 /** Nodes that name work or code and repeat no memory. */
 const PLAIN_NODES: ReadonlySet<string> = new Set(['task', 'epic', 'file', 'symbol', 'commit']);
 
@@ -355,6 +370,71 @@ function privateReason(row: Row): string | undefined {
   return undefined;
 }
 
+type Find = (table: string, column: string, value: string) => Row | undefined;
+
+/** What a graph node repeats, where its id names a memory. */
+function repeatedBy(row: Row, find: Find): Row | undefined {
+  if (row.table !== 'brain_page_nodes') return undefined;
+  const [type, id] = splitNode(textOf(row, 'id'));
+  return find(NODE_TABLES.get(type) ?? '', 'id', id);
+}
+
+/** The row an end of a tie names, the memory before the node that repeats it. */
+const rowAt = ({ rows }: End, find: Find): Row | undefined =>
+  rows.map(([table, column, value]) => find(table, column, value)).find(Boolean);
+
+/** Rows that hold private text and all that was made from them, each with its reason. */
+function privateRows(rows: readonly Row[], find: Find): Map<Row, string> {
+  const reasons = new Map<Row, string>();
+  const copies = new Map<Row, Row[]>();
+  const made = (source: Row | undefined, copy: Row | undefined): void => {
+    if (!source || !copy) return;
+    const others = copies.get(source);
+    if (others) others.push(copy);
+    else copies.set(source, [copy]);
+  };
+  const byText = new Map<string, Row>();
+  for (const row of rows) {
+    const reason = privateReason(row);
+    if (reason) reasons.set(row, reason);
+    if (row.table === 'brain_page_edges' && ORIGIN_EDGES.has(textOf(row, 'edge_type'))) {
+      made(rowAt(node(textOf(row, 'to_id')), find), rowAt(node(textOf(row, 'from_id')), find));
+    }
+    if (row.table === 'brain_page_nodes') {
+      const source = repeatedBy(row, find);
+      made(source, row);
+      const type = splitNode(textOf(row, 'id'))[0];
+      if (!source && !PLAIN_NODES.has(type) && type !== 'llmtxt') {
+        reasons.set(row, 'repeats something that is not carried');
+      }
+    }
+    const body = BODIES.get(row.table);
+    if (body === undefined) continue;
+    // The observer names what it compressed in its text alone (memory/observer-reflector.ts).
+    const noted = /\(compressed from: ([^)]*)\)\s*$/.exec(textOf(row, 'narrative'))?.[1] ?? '';
+    const named = ['supersedes', 'source_ids', 'provenance_chain'].map((c) => textOf(row, c));
+    for (const id of [...named, noted].join(' ').match(/[^\s"'[\],]+/g) ?? []) {
+      for (const table of BODIES.keys()) made(find(table, 'id', id), row);
+    }
+    made(row, find(row.table, 'id', textOf(row, 'superseded_by')));
+    // Promotion copies the text and leaves no other trace (memory/brain-lifecycle.ts).
+    const text = (textOf(row, body) || textOf(row, 'title')).trim();
+    const twin = byText.get(text);
+    made(twin, row);
+    made(row, twin);
+    if (text !== '' && !twin) byText.set(text, row);
+  }
+  // A map also visits what is added to it on the way.
+  for (const source of reasons.keys()) {
+    for (const copy of copies.get(source) ?? []) {
+      if (reasons.has(copy)) continue;
+      const how = copy.table === 'brain_page_nodes' ? 'repeats' : 'was made from';
+      reasons.set(copy, `${how} a row that is held back`);
+    }
+  }
+  return reasons;
+}
+
 /**
  * Work out what the rows of one store become.
  *
@@ -421,28 +501,23 @@ export function planAkbEntries(
     return at !== null && at >= EPOCH && at < '9000' ? at : undefined;
   };
 
-  const held = new Map<Row, string>();
+  const hidden = privateRows(rows, find);
+  const held = new Map(hidden);
   const origins = new Map(rows.map((row) => [row, originOf(row)]));
   const originFor = (row: Row): string => origins.get(row) ?? '';
-  /** What a graph node repeats, where its id names a memory. */
-  const repeated = (row: Row): Row | undefined => {
-    const [type, id] = splitNode(textOf(row, 'id'));
-    return find(NODE_TABLES.get(type) ?? '', 'id', id);
-  };
   for (const [row, rule] of speaking) {
-    const source = row.table === 'brain_page_nodes' ? repeated(row) : undefined;
-    const reason = privateReason(row);
-    const repeats = source && privateReason(source);
+    if (held.has(row)) continue;
     const said = rule.says.map((column) => readable(textOf(row, column)));
-    if (reason) held.set(row, reason);
-    else if (repeats) held.set(row, `repeats a memory that ${repeats}`);
-    else if (JSON.stringify([said, originFor(row)]).length > MOST_DATA) {
+    if (JSON.stringify([said, originFor(row)]).length > MOST_DATA) {
       held.set(row, 'is too large for one AKB entry');
     }
   }
-  for (const [row] of ties) {
-    // A tie names both ends a second time beside its row.
-    if (JSON.stringify(originFor(row)).length * 2 > MOST_DATA) {
+  for (const [row, rule] of ties) {
+    const ends = [rule.from(row), rule.to(row)].map((end) => rowAt(end, find));
+    if (ends.some((end) => end && hidden.has(end))) {
+      held.set(row, 'leads to a row that is held back');
+      // A tie names both ends a second time beside its row.
+    } else if (JSON.stringify(originFor(row)).length * 2 > MOST_DATA) {
       held.set(row, 'is too large for one AKB entry');
     }
   }
@@ -456,13 +531,13 @@ export function planAkbEntries(
       cellOf(row, 'expired_at') !== null ||
       ['agent', 'session'].includes(textOf(row, 'scope_kind')) ||
       (rule.end !== undefined && cellOf(row, rule.end) !== null && !moment(row, rule.end)) ||
-      (row.table === 'brain_page_nodes' && !PLAIN_NODES.has(type) && !repeated(row));
+      (row.table === 'brain_page_nodes' && !PLAIN_NODES.has(type) && !repeatedBy(row, find));
     if (doubtful) closed.add(row);
   }
   const audienceOf = (row: Row, rule: EntryRule): MemoryAudience => {
     if (closed.has(row)) return 'restricted';
     // A node repeats the words of its memory, so it is never more open.
-    const source = row.table === 'brain_page_nodes' ? repeated(row) : undefined;
+    const source = repeatedBy(row, find);
     return source && closed.has(source) ? 'restricted' : rule.audience;
   };
 

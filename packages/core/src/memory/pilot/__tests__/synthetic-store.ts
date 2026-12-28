@@ -932,7 +932,8 @@ function* bulkRows(src: Source, count: number): Generator<[table: string, row: R
     ];
     yield [
       'brain_page_edges',
-      { from_id: node, to_id: previous, edge_type: 'derived_from', created_at: at },
+      // Not `derived_from`: each would then hold the text of all before it, private ones included.
+      { from_id: node, to_id: previous, edge_type: 'supports', created_at: at },
     ];
     previous = node;
   }

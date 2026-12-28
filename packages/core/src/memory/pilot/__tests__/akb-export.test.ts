@@ -165,10 +165,15 @@ describe.each(SCOPES)('an export of the %s store', (scope) => {
     for (const { table, carried } of source.tables) {
       if (carried) expect(report.proof.tables[table]?.copyDigest).toBe(carried.digest);
     }
-    // One named private row of each kind, one in ten of the sixty more, and their nodes.
-    const peers = report.held.filter(({ reason }) => reason === 'belongs to one peer');
-    expect(peers).toHaveLength(4 + 6);
-    expect(report.held).toHaveLength(2 * peers.length);
+    const held: Record<string, number> = {};
+    for (const { reason } of report.held) held[reason] = (held[reason] ?? 0) + 1;
+    expect(held).toEqual({
+      // One named private row of each kind, and one in ten of the sixty more.
+      'belongs to one peer': 4 + 6,
+      'repeats a row that is held back': 4 + 6,
+      // Each of the sixty is tied to the one before it.
+      'leads to a row that is held back': 2 * 6,
+    });
     expect(readdirSync(pilot).sort()).toEqual([`${scope}.akb`, `${scope}.akb.index.json`]);
     expect(statSync(file).mode & 0o777).toBe(0o600);
   }, 120_000);

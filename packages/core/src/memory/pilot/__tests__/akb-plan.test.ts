@@ -12,7 +12,7 @@ import type {
   MemoryCarriedRow,
 } from '@cleocode/contracts/memory/akb-export.js';
 import { describe, expect, it } from 'vitest';
-import { memorySpace, planAkbEntries } from '../akb-plan.js';
+import { AKB_RULES, memorySpace, planAkbEntries } from '../akb-plan.js';
 
 const PROJECT = { scope: 'project', projectId: 'synthetic-one' } as const;
 const NOW = new Date('2026-06-01T00:00:00.000Z');
@@ -20,10 +20,9 @@ const DAY_1 = '2026-01-01 00:00:00';
 const DAY_2 = '2026-01-02 00:00:00';
 const DAY_3 = '2026-01-03 00:00:00';
 
-function row(
-  table: string,
-  cells: Readonly<Record<string, string | number | null>>,
-): MemoryCarriedRow {
+type Cells = Readonly<Record<string, string | number | null>>;
+
+function row(table: string, cells: Cells): MemoryCarriedRow {
   return {
     table,
     cells: Object.entries(cells).map(([column, value]) => {
@@ -34,7 +33,7 @@ function row(
   };
 }
 
-const decision = (id: string, more: Record<string, string | number | null> = {}) =>
+const decision = (id: string, more: Cells = {}) =>
   row('brain_decisions', {
     id,
     decision: `choice ${id}`,
@@ -45,7 +44,7 @@ const decision = (id: string, more: Record<string, string | number | null> = {})
     invalid_at: null,
     ...more,
   });
-const observation = (id: string, more: Record<string, string | number | null> = {}) =>
+const observation = (id: string, more: Cells = {}) =>
   row('brain_observations', {
     id,
     title: 'Synthetic',
@@ -57,8 +56,8 @@ const observation = (id: string, more: Record<string, string | number | null> = 
     ...more,
   });
 const node = (id: string) => row('brain_page_nodes', { id, label: 'a node', created_at: DAY_1 });
-const edge = (from_id: string, to_id: string) =>
-  row('brain_page_edges', { from_id, to_id, edge_type: 'supports', created_at: DAY_1 });
+const edge = (from_id: string, to_id: string, edge_type = 'supports') =>
+  row('brain_page_edges', { from_id, to_id, edge_type, created_at: DAY_1 });
 
 const plan = (...rows: MemoryCarriedRow[]): MemoryAkbPlan => planAkbEntries(rows, PROJECT, NOW);
 function entry(made: MemoryAkbPlan, ...id: string[]): MemoryAkbEntry {
@@ -75,8 +74,7 @@ describe('who may read a row', () => {
     ['an end date that is no date', decision('a', { invalid_at: 'soon' }), 'restricted'],
     ['an expiry nobody reads', observation('a', { expired_at: DAY_1 }), 'restricted'],
     ['a node for a task', node('task:T1'), 'personal'],
-    ['a node for a memory that is not here', node('decision:gone'), 'restricted'],
-    ['a node of a kind nobody knows', node('summary:a'), 'restricted'],
+    ['a node for a document', node('llmtxt:a'), 'restricted'],
     ['an edge', edge('task:T1', 'task:T2'), 'restricted'],
     [
       'an attention item for one session',
@@ -92,29 +90,158 @@ describe('who may read a row', () => {
     expect(plan(source).entries).toMatchObject([{ audience }]);
   });
 
-  it('holds back what belongs to a peer or describes the user, with the nodes that repeat it', () => {
+  const PRIVATE = decision('peer', { peer_id: 'someone', decision: 'private words' });
+  const FROM = 'was made from a row that is held back';
+  const REPEATS = 'repeats a row that is held back';
+
+  it.each<[string, MemoryCarriedRow[], string[]]>([
+    ['what belongs to a peer', [], []],
+    [
+      'what describes the user',
+      [observation('user', { source_type: 'user-preference-specialist' })],
+      ['describes the user'],
+    ],
+    [
+      'an insight about a peer',
+      [observation('insight', { source_type: 'agent', title: 'T', narrative: '[T] likes tea' })],
+      ['has the shape of an insight about one peer'],
+    ],
+    ['the node of a private row', [node('decision:peer')], [REPEATS]],
+    [
+      'a tie to a private row',
+      [edge('decision:peer', 'task:T1')],
+      ['leads to a row that is held back'],
+    ],
+    ['a node for a message', [node('msg:a')], ['repeats something that is not carried']],
+    [
+      'a node for a memory that is gone',
+      [node('decision:gone')],
+      ['repeats something that is not carried'],
+    ],
+    ['a decision that names it as replaced', [decision('new', { supersedes: 'peer' })], [FROM]],
+    ['what a deriver made from it', [observation('d', { source_ids: '["x","peer"]' })], [FROM]],
+    ['what replaced it by hand', [observation('d', { provenance_chain: '["peer"]' })], [FROM]],
+    [
+      'what the observer compressed',
+      [observation('d', { narrative: 'n (compressed from: x, peer)' })],
+      [FROM],
+    ],
+    [
+      'a pattern with its text',
+      [row('brain_patterns', { id: 'p', pattern: 'private words', extracted_at: DAY_1 })],
+      [FROM],
+    ],
+  ])('holds back %s', (_what, others, reasons) => {
+    const made = plan(PRIVATE, ...others);
+    expect(made.entries).toEqual([]);
+    expect(made.held.map(({ reason }) => reason)).toEqual(['belongs to one peer', ...reasons]);
+  });
+
+  it.each([
+    'derived_from',
+    'summarizes',
+    'supersedes',
+  ])('holds back what is tied to it by %s', (type) => {
+    const made = plan(PRIVATE, observation('d'), edge('observation:d', 'decision:peer', type));
+    expect(made.held.map(({ key }) => key[0])).toEqual(['peer', 'd', 'observation:d']);
+  });
+
+  it('holds back a merged summary and all that replaced it, with their nodes', () => {
     const made = plan(
-      decision('peer', { peer_id: 'someone' }),
-      node('decision:peer'),
-      observation('user', { source_type: 'user-preference-specialist' }),
-      observation('insight', { source_type: 'agent', title: 'T', narrative: '[T] likes tea' }),
-      edge('decision:peer', 'task:T1'),
+      // As consolidateMemories writes them: the summary names no peer and repeats the titles.
+      observation('one', { peer_id: 'someone', title: 'secret', superseded_by: 'sum' }),
+      observation('open', { superseded_by: 'sum' }),
+      observation('sum', { source_type: 'agent', created_at: DAY_2, superseded_by: 'last' }),
+      observation('last', { source_type: 'agent', created_at: DAY_3 }),
+      node('observation:last'),
+      node('observation:open'),
     );
-    expect(made.held.map(({ key, reason }) => [key[0], reason])).toEqual([
-      ['peer', 'belongs to one peer'],
-      ['decision:peer', 'repeats a memory that belongs to one peer'],
-      ['user', 'describes the user'],
-      ['insight', 'has the shape of an insight about one peer'],
+    expect(made.held.map(({ key }) => key[0]).sort()).toEqual([
+      'last',
+      'observation:last',
+      'one',
+      'sum',
     ]);
-    // The tie stays: it names the row, says nothing of it, and nobody may read it.
-    expect(made.entries).toMatchObject([
-      { audience: 'restricted', data: { from_outside: 'decision:peer' } },
-    ]);
+    // An open row that was merged with them stays, closed: what replaced it is not here.
+    expect(entry(made, 'open')).toMatchObject({ audience: 'restricted' });
+  });
+
+  it('carries the public rows that a private one replaced', () => {
+    const made = plan(
+      decision('old', { superseded_by: 'peer' }),
+      decision('peer', { peer_id: 'someone', supersedes: 'old', created_at: DAY_2 }),
+    );
+    expect(made.entries.map(({ id }) => id[0])).toEqual(['old']);
   });
 
   it('closes a node together with its memory', () => {
     const made = plan(observation('a', { peer_scope: 'team' }), node('observation:a'));
     expect(entry(made, 'observation:a').audience).toBe('restricted');
+  });
+});
+
+/** Stated by hand: the proof takes these from the plan, so a fault in the plan shows only here. */
+describe('each table and each kind of row', () => {
+  const tables = new Set<string>();
+  it.each<[string, Cells, string]>([
+    ['brain_decisions', { id: 'a' }, 'internal'],
+    ['brain_patterns', { id: 'a' }, 'personal'],
+    ['brain_learnings', { id: 'a' }, 'personal'],
+    ['brain_observations', { id: 'a' }, 'personal'],
+    ['brain_sticky_notes', { id: 'a' }, 'personal'],
+    ['brain_attention', { id: 'a' }, 'personal'],
+    ['brain_page_nodes', { id: 'task:T1' }, 'personal'],
+    ['docs_attachments', { id: 'a' }, 'internal'],
+    ['conduit_attachments', { slug: 'a' }, 'internal'],
+    ['conduit_attachment_versions', { id: 'a' }, 'internal'],
+    ['docs_manifest_entries', { id: 'a' }, 'personal'],
+    ['docs_pipeline_manifest', { id: 'a' }, 'personal'],
+    ['pipeline_manifest', { id: 'a' }, 'personal'],
+    ['brain_page_edges', { from_id: 'task:a', to_id: 'task:b' }, 'restricted'],
+    ['brain_memory_links', { memory_type: 'decision', memory_id: 'a' }, 'restricted'],
+    ['brain_task_observations', { id: 1, observation_id: 'a' }, 'restricted'],
+    ['brain_sticky_tags', { sticky_id: 'a', tag: 'b' }, 'restricted'],
+    ['docs_attachment_refs', { attachment_id: 'a' }, 'restricted'],
+    ['decision_adr_links', { decision_id: 'a' }, 'restricted'],
+    ['conduit_doc_heads', { attachment_uid: 'a' }, 'restricted'],
+    ['docs_wikilinks', { from_slug: 'a', to_slug: 'b' }, 'restricted'],
+  ])('%s', (table, cells, audience) => {
+    expect(plan(row(table, cells)).entries).toMatchObject([{ audience }]);
+    tables.add(table);
+  });
+  it('names every table', () => {
+    expect([...tables].sort()).toEqual(Object.keys(AKB_RULES).sort());
+  });
+
+  const [ONE, TWO] = ['2026-01-01T00:00:00.000Z', '2026-01-02T00:00:00.000Z'];
+  const next = decision('next', { created_at: DAY_2 });
+  it.each<[string, Cells, string, string, string | null, boolean]>([
+    ['current', {}, 'unverified', ONE, null, false],
+    ['accepted', { confirmation_state: 'accepted' }, 'accepted', ONE, null, false],
+    ['proposed', { confirmation_state: 'proposed' }, 'proposed', ONE, null, false],
+    ['ended', { invalid_at: DAY_2 }, 'invalidated', ONE, TWO, false],
+    ['replaced', { superseded_by: 'next' }, 'superseded', ONE, TWO, true],
+    [
+      'replaced and ended later',
+      { superseded_by: 'next', invalid_at: DAY_3 },
+      'superseded',
+      ONE,
+      TWO,
+      true,
+    ],
+    [
+      'without a start',
+      { created_at: null },
+      'unverified',
+      '1970-01-01T00:00:00.000Z',
+      null,
+      false,
+    ],
+  ])('a decision that is %s', (_what, more, standing, from, to, replaced) => {
+    const made = plan(decision('a', more), next);
+    const { successor, ...found } = entry(made, 'a');
+    expect(found).toMatchObject({ audience: 'internal', from, to, data: { standing } });
+    expect(successor).toBe(replaced ? entry(made, 'next').key : undefined);
   });
 });
 
@@ -136,7 +263,7 @@ describe('what replaced a row', () => {
     expect(entry(made, 'two')).toMatchObject({ to: null, data: { standing: 'unverified' } });
   });
 
-  it.each([
+  it.each<[string, MemoryCarriedRow[]]>([
     ['is missing', []],
     ['is held back', [decision('two', { created_at: DAY_2, peer_id: 'someone' })]],
     ['began no later', [decision('two')]],
