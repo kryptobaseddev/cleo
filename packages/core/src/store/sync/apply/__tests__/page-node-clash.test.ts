@@ -13,6 +13,7 @@ import {
   type Device,
   device,
   newStream,
+  published,
   push,
   quiet,
   settled,
@@ -26,6 +27,9 @@ const ORDERS = [
   [0, 1, 2],
   [2, 1, 0],
   [1, 2, 0],
+  [0, 2, 1],
+  [1, 0, 2],
+  [2, 0, 1],
 ] as const;
 
 /** The node as a device derives it: raw SQL, so its uid is made from id and second. */
@@ -219,5 +223,60 @@ describe('one number given out twice in the same second (T16251)', () => {
         expect(nodes(d)).toEqual(nodes(devices[0] as Device));
       }
     });
+  }
+});
+
+it('a re-key that moves nothing, as an older release could send, does not wait (T16251)', async () => {
+  const [a, b] = [await device('a'), await device('b')];
+  write(a, node('session:x', 'x', 0));
+  push(a);
+  const txn = published.at(-1)?.txns.at(-1);
+  const op = txn?.ops[0];
+  if (!txn || !op) throw new Error('nothing was published');
+  const uid = 'a-row-b-never-saw';
+  txn.ops = [{ o: 'K', t: op.t, u: uid, nu: uid, h: op.h, bfp: 'fp-x', obfp: 'fp-x' }];
+  sync(b);
+  converged([b]);
+});
+
+describe('decisions of one second whose nodes are born in different ones (T16251)', () => {
+  const pair = [
+    [0, 1],
+    [1, 0],
+  ] as const;
+  for (const orders of [pair, ORDERS]) {
+    for (const split of [false, true]) {
+      for (const order of orders) {
+        for (const born of [
+          [0, 1, 2],
+          [2, 1, 0],
+        ] as const) {
+          const how = split ? 'node written after' : 'in one write';
+          it(`${how}, order ${order.join('-')}, born ${born.join('-')}`, async () => {
+            const devices: Device[] = [];
+            for (const name of (['a', 'b', 'c'] as const).slice(0, order.length)) {
+              devices.push(await device(name));
+            }
+            for (const [i, d] of devices.entries()) {
+              const both = [
+                `INSERT INTO brain_decisions (id, decision, type, rationale, confidence, created_at)
+                   VALUES ('D001', 'text ${i}', 'technical', 'why', 'high', '2026-12-28 10:00:00')`,
+                node('decision:D001', `text ${i}`, born[i] as number),
+              ];
+              for (const sql of split ? both : [both.join(';')]) write(d, sql);
+            }
+            quiet(order.map((i) => devices[i] as Device));
+            converged(devices);
+            for (const d of devices) {
+              const rows = all(d, 'SELECT id, decision AS text FROM brain_decisions ORDER BY id');
+              expect(rows.map((r) => r.text).sort()).toEqual(devices.map((_, i) => `text ${i}`));
+              expect(nodes(d).map((n) => [n.id, n.label])).toEqual(
+                rows.map((r) => [`decision:${r.id}`, r.text]),
+              );
+            }
+          });
+        }
+      }
+    }
   }
 });
