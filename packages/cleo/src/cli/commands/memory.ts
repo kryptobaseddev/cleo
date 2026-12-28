@@ -48,6 +48,7 @@
 
 import { existsSync, readFileSync } from 'node:fs';
 import { ExitCode } from '@cleocode/contracts/exit-codes.js';
+import { isTaskId } from '@cleocode/contracts/task-id.js';
 import { CleoError } from '@cleocode/core/errors';
 import { getDreamStatus, triggerManualDream } from '@cleocode/core/memory/dream-cycle';
 import { runLockedConsolidation } from '@cleocode/core/memory/dream-lock';
@@ -119,6 +120,14 @@ const storeCommand = defineCommand({
   },
   async run({ args }) {
     const memType = args.type;
+    const linkedTask = args['linked-task'];
+    // Core links task ids only, so any other value would be dropped without a word (T16078).
+    if (linkedTask && !isTaskId(linkedTask)) {
+      cliError(`--linked-task must be a task id, got "${linkedTask}"`, 'E_VALIDATION', {
+        name: 'E_VALIDATION',
+      });
+      process.exit(1);
+    }
 
     if (memType === 'pattern') {
       await dispatchFromCli(
@@ -130,7 +139,7 @@ const storeCommand = defineCommand({
           pattern: args.content,
           context: args.context || 'Unspecified context',
           impact: args.impact as string | undefined,
-          examples: args['linked-task'] ? [args['linked-task']] : [],
+          examples: linkedTask ? [linkedTask] : [],
         },
         { command: 'memory', operation: 'memory.pattern.store' },
       );
@@ -144,7 +153,7 @@ const storeCommand = defineCommand({
           source: args.source || 'manual',
           confidence: args.confidence !== undefined ? parseFloat(args.confidence) : 0.5,
           actionable: !!args.actionable,
-          applicableTypes: args['linked-task'] ? [args['linked-task']] : [],
+          applicableTypes: linkedTask ? [linkedTask] : [],
         },
         { command: 'memory', operation: 'memory.learning.store' },
       );

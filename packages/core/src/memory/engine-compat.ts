@@ -17,6 +17,7 @@ import type {
   BrainEntrySummary,
   ContradictionDetail,
   ObserveBrainResult,
+  Session,
   SupersededEntry,
 } from '@cleocode/contracts';
 import { ExitCode } from '@cleocode/contracts/exit-codes.js';
@@ -42,11 +43,9 @@ import { cleoErrorToEngineResult } from '../errors-to-engine.js';
 import { memoryFindHitNext } from '../mvi-helpers.js';
 import { pushWarning } from '../output.js';
 import { getProjectRoot } from '../paths.js';
-import { getCurrentConnectionSessionId } from '../sessions/connection-session-handle.js';
 import { getTaskAccessor } from '../store/data-accessor.js';
 // BRAIN accessor for direct table queries (T5241)
 import { getBrainAccessor } from '../store/memory-accessor.js';
-import type { BoundSessionResolution } from '../store/session-store.js';
 import { toIsoUtc } from './brain-dates.js';
 import { linkMemoryToTask, unlinkMemoryFromTask } from './brain-links.js';
 // BRAIN retrieval imports (T5131-T5135)
@@ -80,6 +79,7 @@ import {
 import { lessonRuleError, listLessons, requireCurrentLesson, retireLesson } from './lessons.js';
 // T419: async reinforcement queue for mental-model writes (ULTRAPLAN L5)
 import { isMentalModelObservation, mentalModelQueue } from './mental-model-queue.js';
+import { activeCallerSession, linkMemoryOrigins, resolveNamedOrigins } from './origin-links.js';
 // BRAIN memory imports (T4770)
 import {
   patternStats,
@@ -1440,15 +1440,10 @@ export async function memoryObserve(
         const { readDeclaredProjectIdentity } = await import('@cleocode/paths');
         const identity = readDeclaredProjectIdentity(contextRoot);
         if (identity) {
-          const daemon = process.env['CLEO_SENTIENT_DAEMON'] === '1';
-          let bound: BoundSessionResolution | null = null;
-          if (
-            (params.sourceSessionId === undefined || params.agent === undefined) &&
-            (!daemon || getCurrentConnectionSessionId() !== null)
-          ) {
+          let caller: Session | undefined;
+          if (params.sourceSessionId === undefined || params.agent === undefined) {
             try {
-              const { resolveBoundSession } = await import('../store/session-store.js');
-              bound = await resolveBoundSession(contextRoot);
+              caller = await activeCallerSession(contextRoot);
             } catch (error) {
               pushWarning({
                 // @sync-invariant none:local-only lookup warning; capture continues without inferred attribution
@@ -1458,10 +1453,6 @@ export async function memoryObserve(
               });
             }
           }
-          const caller =
-            bound?.session.status === 'active' && (!daemon || bound.via === 'connection')
-              ? bound.session
-              : undefined;
           captureParams = {
             ...params,
             project: params.project ?? identity.projectId,
@@ -1605,12 +1596,15 @@ export async function memoryLessonRetire(
 /**
  * Store a pattern to BRAIN memory.
  *
- * @param params - Pattern data including pattern string, type, and confidence
+ * @param params - Pattern data including pattern string, type, and confidence; `linkedDoc`
+ *   names a source document by slug, id or SHA-256
  * @param projectRoot - Optional project root path; defaults to resolved root
- * @returns EngineResult with the stored pattern ID
+ * @returns EngineResult with the stored pattern ID and `originLinks`
  *
  * @remarks
  * Persists a detected pattern (success or failure) to brain.db for future scoring.
+ * Links it to the calling session, its current task, the task ids in `examples`
+ * and `linkedDoc` (T16078). An unknown named task or document is refused first.
  *
  * @example
  * ```typescript
@@ -1618,13 +1612,20 @@ export async function memoryLessonRetire(
  * ```
  */
 export async function memoryPatternStore(
-  params: StorePatternParams,
+  params: StorePatternParams & { linkedDoc?: string },
   projectRoot?: string,
 ): Promise<EngineResult> {
   try {
     const root = resolveRoot(projectRoot);
+    const named = await resolveNamedOrigins(root, params.examples, params.linkedDoc);
     const result = await storePattern(root, params);
-    return { success: true, data: result };
+    const { id, pattern, context } = result;
+    const originLinks = await linkMemoryOrigins(
+      root,
+      { kind: 'pattern', id, label: pattern, content: pattern + context },
+      named,
+    );
+    return { success: true, data: { ...result, originLinks } };
   } catch (error) {
     return cleoErrorToEngineResult(error, 'E_PATTERN_STORE', String(error));
   }
@@ -1701,12 +1702,16 @@ export async function memoryPatternStats(projectRoot?: string): Promise<EngineRe
 /**
  * Store a learning to BRAIN memory.
  *
- * @param params - Learning data including text and confidence level
+ * @param params - Learning data including text and confidence level; `linkedDoc`
+ *   names a source document by slug, id or SHA-256
  * @param projectRoot - Optional project root path; defaults to resolved root
- * @returns EngineResult with the stored learning ID
+ * @returns EngineResult with the stored learning ID and `originLinks`
  *
  * @remarks
  * Creates a new learning entry in brain.db with an L-prefixed ID.
+ * Links it to the calling session, its current task, the task ids in
+ * `applicableTypes` (where `--linked-task` puts them) and `linkedDoc` (T16078).
+ * An unknown named task or document is refused first.
  *
  * @example
  * ```typescript
@@ -1714,13 +1719,20 @@ export async function memoryPatternStats(projectRoot?: string): Promise<EngineRe
  * ```
  */
 export async function memoryLearningStore(
-  params: StoreLearningParams,
+  params: StoreLearningParams & { linkedDoc?: string },
   projectRoot?: string,
 ): Promise<EngineResult> {
   try {
     const root = resolveRoot(projectRoot);
+    const named = await resolveNamedOrigins(root, params.applicableTypes, params.linkedDoc);
     const result = await storeLearning(root, params);
-    return { success: true, data: result };
+    const { id, insight, application } = result;
+    const originLinks = await linkMemoryOrigins(
+      root,
+      { kind: 'learning', id, label: insight, content: insight + (application ?? '') },
+      named,
+    );
+    return { success: true, data: { ...result, originLinks } };
   } catch (error) {
     return cleoErrorToEngineResult(error, 'E_LEARNING_STORE', String(error));
   }

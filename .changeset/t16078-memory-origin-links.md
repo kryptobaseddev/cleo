@@ -1,0 +1,10 @@
+---
+id: t16078-memory-origin-links
+tasks: [T16078]
+kind: fix
+summary: a stored learning or pattern is linked to the calling session, its focused task and any task you name, and the reply says what was not linked
+---
+
+`cleo memory store` wrote the entry and nothing about where it came from. It now adds graph links to the calling session, that session's focused task and the `--linked-task` you name, so `cleo memory graph-neighbors` shows them. A merged duplicate gets its new origin too.
+
+The reply carries `originLinks` with `linked` and `notLinked` (each with its reason). An unknown or malformed `--linked-task` is refused before anything is stored; it used to be accepted without a word. A failed link never loses the entry. With `brain.autoCapture` off only named tasks are linked. Entries written by background consolidation and extraction are not linked to a session.
