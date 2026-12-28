@@ -99,11 +99,10 @@ export function numberReport(db: DatabaseSync, since: string): CloudNumberReport
     const staged = stagedTxns(db, stream);
     for (const c of open.filter((o) => o.stream === stream)) {
       const st = staged.find((s) => s.key.seq === c.seq && s.key.txnIdx === c.txnIdx);
-      const number = numbered(st?.txn.ops[c.opIdx]);
-      const item = number ?? st?.txn.ops.map(numbered).find((n) => n !== null);
+      const item =
+        numbered(st?.txn.ops[c.opIdx]) ?? st?.txn.ops.map(numbered).find((n) => n !== null);
       if (item) {
-        const reason = `its ${number ? 'number' : 'place on its parent'} is taken on this device`;
-        out.waiting.push({ ...item, own: false, reason });
+        out.waiting.push({ ...item, own: false, reason: 'its number is taken on this device' });
       }
     }
   }

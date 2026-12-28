@@ -269,6 +269,17 @@ function converged(devices: readonly Device[]): void {
   }
 }
 
+/** Sync the devices in turn until two rounds publish nothing: what a pull settles goes out next time. */
+function quiet(devices: readonly Device[]): void {
+  let still = 0;
+  for (let round = 0; round < 20 && still < 2; round++) {
+    const before = published.length;
+    for (const d of devices) sync(d);
+    still = published.length === before ? still + 1 : 0;
+  }
+  expect(still, 'the devices still publish after 20 rounds').toBe(2);
+}
+
 function settled(devices: readonly Device[], titles: readonly string[], winner: string): void {
   converged(devices);
   for (const d of devices) {
@@ -295,7 +306,7 @@ describe('devices that allocated the same T number offline (T16060)', () => {
       const fb = await addChild(b, 'beta');
       const [win, lose] = fa < fb ? [a, b] : [b, a];
       const order = first === 'winner' ? [win, lose] : [lose, win];
-      for (let round = 0; round < 3; round++) for (const d of order) sync(d);
+      for (let round = 0; round < 4; round++) for (const d of order) sync(d);
       settled([a, b], ['alpha', 'beta'], win === a ? 'alpha' : 'beta');
       // A repeated sync changes nothing and publishes nothing.
       const before = state(a);
@@ -318,7 +329,7 @@ describe('devices that allocated the same T number offline (T16060)', () => {
       const fps: string[] = [];
       for (const [i, d] of devices.entries()) fps.push(await addChild(d, titles[i] as string));
       const winner = titles[fps.indexOf([...fps].sort()[0] as string)] as string;
-      for (let round = 0; round < 5; round++) for (const i of order) sync(devices[i] as Device);
+      quiet(order.map((i) => devices[i] as Device));
       settled(devices, titles, winner);
       const segments = published.length;
       for (const d of devices) sync(d);
@@ -336,7 +347,7 @@ describe('devices that allocated the same T number offline (T16060)', () => {
       await addChild(devices[0], 'alpha');
       expect(await allocateNextTaskId(devices[1].root)).toBe('T002');
       await addChild(devices[1], 'beta', 'T003');
-      for (let round = 0; round < 3; round++) for (const i of order) sync(devices[i] as Device);
+      for (let round = 0; round < 4; round++) for (const i of order) sync(devices[i] as Device);
       settled(devices, ['alpha', 'beta'], 'alpha');
       const segments = published.length;
       for (const d of devices) sync(d);
@@ -440,6 +451,121 @@ describe('devices that allocated the same T number offline (T16060)', () => {
     });
   }
 
+  for (const [name, then] of [
+    ['reordered', [moveTo('xray', -1), moveTo('zulu', 2), moveTo('xray', 1)]],
+    [
+      'shortened',
+      ["DELETE FROM tasks_task_acceptance_criteria WHERE uid = 'uid-zulu'", moveTo('xray', 1)],
+    ],
+  ] as const) {
+    for (const kind of ['text', 'child'] as const) {
+      for (const order of [
+        [0, 1],
+        [1, 0],
+      ]) {
+        it(`a ${kind} list grown and then ${name} meets a child added meanwhile, order ${order.join('-')}`, async () => {
+          const devices = (await shared('a', 'b')) as [Device, Device];
+          const [a, b] = devices;
+          const row = (id: string, title: string, place: number, fp: string): string =>
+            kind === 'text' ? textAt(title, place, fp) : childAt(id, title, place, fp);
+          write(a, row('T010', 'zulu', 1, 'fp-b'));
+          for (const d of [a, b, a, b]) sync(d);
+          write(a, row('T011', 'xray', 2, 'fp-a'));
+          write(a, then.join('; '));
+          write(b, childAt('T012', 'hotel', 2, 'fp-z'));
+          for (let round = 0; round < 5; round++) for (const i of order) sync(devices[i] as Device);
+          converged(devices);
+          for (const d of devices) {
+            const { hotel, ...rest } = placesOf(d);
+            expect(rest).toEqual(name === 'reordered' ? { xray: 1, zulu: 2 } : { xray: 1 });
+            expect(hotel).toBeGreaterThan(1);
+            expect(
+              listConflicts(d.db, { open: true }).filter((c) => c.resolution === 'op-voided'),
+              'a criterion was refused',
+            ).toEqual([]);
+          }
+        });
+      }
+    }
+  }
+
+  it('any mix of list edits on three devices ends in one list, with nothing refused', async () => {
+    const devices = await shared('a', 'b', 'c');
+    let seed = 7;
+    const pick = (n: number): number => {
+      seed = (Math.imul(seed, 1103515245) + 12345) >>> 0;
+      return (seed >>> 8) % n;
+    };
+    const list = (d: Device): Array<{ uid: string; kind: string; ordinal: number }> =>
+      d.db
+        .prepare(
+          "SELECT uid, kind, ordinal FROM tasks_task_acceptance_criteria WHERE task_id = 'T001' ORDER BY ordinal",
+        )
+        .all() as Array<{ uid: string; kind: string; ordinal: number }>;
+    /** Number the list as `uids`, as an edit of the whole list does. */
+    const renumber = (uids: readonly string[]): string =>
+      [-1, 1]
+        .flatMap((sign) =>
+          uids.map(
+            (uid, i) =>
+              `UPDATE tasks_task_acceptance_criteria SET ordinal = ${sign * (i + 1)} WHERE uid = '${uid}'`,
+          ),
+        )
+        .join('; ');
+    for (let n = 1; n <= 60; n++) {
+      const d = devices[pick(3)] as Device;
+      const rows = list(d);
+      const uids = rows.map((r) => r.uid);
+      const top = Math.max(0, ...rows.map((r) => r.ordinal));
+      const step = pick(6);
+      const fp = `fp-${pick(1000)}-${n}`;
+      if (step < 2) write(d, childAt(`T${100 + n}`, `child${n}`, top + 1, fp));
+      else if (step === 2)
+        write(d, `${textAt(`text${n}`, top + 1, fp)}; ${renumber([`uid-text${n}`, ...uids])}`);
+      else if (step === 3 && uids.length > 1) write(d, renumber([...uids].reverse()));
+      else if (step === 4 && uids.length > 2) {
+        const [gone, ...rest] = uids;
+        write(
+          d,
+          `DELETE FROM tasks_task_acceptance_criteria WHERE uid = '${gone}'; ${renumber(rest)}`,
+        );
+      } else sync(d);
+    }
+    quiet(devices);
+    const [first] = devices as [Device];
+    expect(list(first).length).toBeGreaterThan(5);
+    for (const d of devices) {
+      expect(list(d)).toEqual(list(first));
+      expect(list(d).every((r) => r.ordinal > 0)).toBe(true);
+      expect(listHeldOps(d.db)).toEqual([]);
+      expect(all(d, "SELECT reason FROM _sync_inbox WHERE status = 'pending'")).toEqual([]);
+      const refused = listConflicts(d.db, { open: true }).filter((c) =>
+        ['guard', 'key-collision'].includes(c.kind),
+      );
+      expect(refused).toEqual([]);
+    }
+  });
+
+  it('a store that got a new replica id still renumbers the task it published before', async () => {
+    const [a, b] = (await shared('a', 'b')) as [Device, Device];
+    const fa = await addChild(a, 'alpha');
+    const fb = await addChild(b, 'beta');
+    const [win, lose] = fa < fb ? [a, b] : [b, a];
+    push(lose);
+    push(win);
+    const heir: Device = { ...lose, id: IDS.c };
+    for (const d of [win, lose]) {
+      d.db
+        .prepare(
+          `INSERT INTO _sync_retired (stream, replica_id, successor, last_replica_seq, txn, hlc)
+             VALUES (?, ?, ?, 1, ?, ?)`,
+        )
+        .run(STREAM, lose.id, heir.id, `${heir.id}:retire`, `0000000000001-000000-${heir.id}`);
+    }
+    for (let round = 0; round < 4; round++) for (const d of [win, heir]) sync(d);
+    settled([win, heir], ['alpha', 'beta'], win === a ? 'alpha' : 'beta');
+  });
+
   for (const order of [
     [0, 1],
     [1, 0],
@@ -448,7 +574,7 @@ describe('devices that allocated the same T number offline (T16060)', () => {
       const devices = (await shared('a', 'b')) as [Device, Device];
       write(devices[0], textAt('written', 1, 'fp-z'));
       write(devices[1], childAt('T002', 'xray', 1, 'fp-a'));
-      for (let round = 0; round < 3; round++) for (const i of order) sync(devices[i] as Device);
+      for (let round = 0; round < 4; round++) for (const i of order) sync(devices[i] as Device);
       converged(devices);
       for (const d of devices) expect(placesOf(d)).toEqual({ written: 1, xray: 2 });
     });
@@ -490,7 +616,7 @@ describe('devices that allocated the same T number offline (T16060)', () => {
        INSERT INTO brain_page_edges (from_id, to_id, edge_type) VALUES ('task:T003', 'task:T002', 'relates');
        UPDATE tasks_tasks SET notes_json = '["a note"]' WHERE id = 'T002'`,
     );
-    for (let round = 0; round < 3; round++) for (const d of [win, lose]) sync(d);
+    for (let round = 0; round < 4; round++) for (const d of [win, lose]) sync(d);
     settled([a, b], ['alpha', 'beta', 'gamma'], title === 'beta' ? 'alpha' : 'beta');
     for (const d of [a, b]) {
       expect(
@@ -628,7 +754,7 @@ describe('a store an earlier release left stuck recovers on its next syncs (T160
     for (const d of [a, b]) push(d);
     for (const d of [a, b]) strand(d);
     for (const d of [a, b]) expect(state(d).tasks).toEqual([]);
-    for (let round = 0; round < 3; round++) for (const d of [a, b]) sync(d);
+    for (let round = 0; round < 4; round++) for (const d of [a, b]) sync(d);
     settled([a, b], ['alpha', 'beta'], fa < fb ? 'alpha' : 'beta');
   });
 
@@ -653,7 +779,7 @@ describe('a store an earlier release left stuck recovers on its next syncs (T160
       held: { values: { title } },
     });
 
-    for (let round = 0; round < 3; round++) for (const d of [win, lose]) sync(d);
+    for (let round = 0; round < 4; round++) for (const d of [win, lose]) sync(d);
     const moved = all(lose, `SELECT id FROM tasks_tasks WHERE title = '${title}'`)[0]?.id as string;
     expect(moved).not.toBe('T002');
     expect(await briefed()).toEqual([
@@ -720,7 +846,7 @@ describe('a store an earlier release left stuck recovers on its next syncs (T160
       `W_SYNC_NUMBERS: T002 "${title}" from this device is held by sync (another device has its number, it gets a new one); nothing is lost. Run cleo cloud sync, then cleo cloud conflicts if it stays.`,
     ]);
     stop('');
-    for (let round = 0; round < 3; round++) for (const d of [win, lose]) sync(d);
+    for (let round = 0; round < 4; round++) for (const d of [win, lose]) sync(d);
     settled([a, b], ['alpha', 'beta'], win === a ? 'alpha' : 'beta');
     for (const d of [a, b]) {
       expect(
@@ -771,7 +897,7 @@ describe('a store an earlier release left stuck recovers on its next syncs (T160
         throw new Error('cut off');
       }),
     ).toThrow('cut off');
-    for (let round = 0; round < 3; round++) for (const d of [lose, win]) sync(d);
+    for (let round = 0; round < 4; round++) for (const d of [lose, win]) sync(d);
     settled([a, b], ['alpha', 'beta'], win === a ? 'alpha' : 'beta');
   });
 });

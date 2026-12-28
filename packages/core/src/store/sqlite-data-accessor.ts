@@ -686,72 +686,31 @@ export function rederiveAcIdsNative(
 }
 
 /**
- * Move a criterion to the next free place on its task (T16060): above every
- * place taken there and in `taken`.
+ * Move a criterion to the next free place on its task (T16060), above every
+ * place taken there.
  *
  * @param nativeDb - The project `cleo.db` handle, inside the caller's transaction.
- * @param uid - The criterion.
- * @param taken - Places other devices' waiting criteria take on the task.
- * @returns The new place.
+ * @param uid - The criterion; must exist.
+ * @returns The ordinal it had and its new one.
  * @task T16060
  * @sync-side-effect identity.local-minting a criterion that lost its place to another device's takes the next one (T16060)
  */
 export function moveAcOrdinalNative(
   nativeDb: DatabaseSync,
   uid: string,
-  taken: readonly number[],
-): number {
-  const { top } = nativeDb
+): { readonly from: number; readonly to: number } {
+  const { own, top } = nativeDb
     .prepare(
-      `SELECT max(o.ordinal) AS top FROM main.tasks_task_acceptance_criteria o
-        WHERE o.task_id = (SELECT task_id FROM main.tasks_task_acceptance_criteria WHERE uid = ?)`,
+      `SELECT c.ordinal AS own, (SELECT max(o.ordinal) FROM main.tasks_task_acceptance_criteria o
+          WHERE o.task_id = c.task_id) AS top
+         FROM main.tasks_task_acceptance_criteria c WHERE c.uid = ?`,
     )
-    .get(uid) as { top: number | null };
-  const next = taken.reduce((a, b) => Math.max(a, b), Math.max(0, top ?? 0)) + 1;
+    .get(uid) as { own: number; top: number };
+  const to = Math.max(0, top) + 1;
   nativeDb
     .prepare('UPDATE main.tasks_task_acceptance_criteria SET ordinal = ? WHERE uid = ?')
-    .run(next, uid);
-  return next;
-}
-
-/**
- * Give a renumbered child's criterion on its parent the next free place when
- * another child's criterion takes its place (T16060). Two devices that each add
- * a child to one parent offline give both criteria the same ordinal, which is
- * unique per task, so one device would refuse the other's.
- *
- * @param nativeDb - The project `cleo.db` handle, inside the rename's transaction.
- * @param childId - The child's new display id.
- * @param taken - Ordinals other devices' waiting criteria take on a parent, by its uid.
- * @returns Rows moved.
- * @task T16060
- */
-export function moveChildAcOrdinalNative(
-  nativeDb: DatabaseSync,
-  childId: string,
-  taken: (parentUid: string) => readonly number[],
-): number {
-  if (!hasMainColumn(nativeDb, 'tasks_task_acceptance_criteria', 'source_key')) return 0;
-  const rows = nativeDb
-    .prepare(
-      `SELECT c.uid, c.ordinal, t.uid AS parentUid
-         FROM main.tasks_task_acceptance_criteria c JOIN main.tasks_tasks t ON t.id = c.task_id
-        WHERE c.source_key = ?`,
-    )
-    .all(`child:${childId}`) as Array<{
-    uid: string;
-    ordinal: number;
-    parentUid: string;
-  }>;
-  let moved = 0;
-  for (const row of rows) {
-    const others = taken(row.parentUid);
-    // A negative ordinal is a place already lost, parked by the sync replay.
-    if (row.ordinal > 0 && !others.includes(row.ordinal)) continue;
-    moveAcOrdinalNative(nativeDb, row.uid, others);
-    moved++;
-  }
-  return moved;
+    .run(to, uid);
+  return { from: own, to };
 }
 
 /** One row of `tasks_display_id_aliases`. */

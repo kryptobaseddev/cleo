@@ -43,6 +43,7 @@ import {
   SECRET_INTENT,
 } from '../apply-intent.js';
 import { type CaptureTableDef, captureTableDef, enc } from '../capture.js';
+import { CRITERIA, parkedOrdinal, placeOf } from '../criterion-place.js';
 import { moveFieldState } from '../field-leave.js';
 import { syncSetTables } from '../flags.js';
 import {
@@ -517,34 +518,64 @@ export function createApplyWriteApi(
   };
   const AGENT_JUNCTION_COLUMNS = new Set(['capabilities', 'skills']);
 
+  const setFields: ApplyWriteApi['writeFields'] = (table, uid, values) => {
+    const def = defOf(table);
+    const cols = Object.keys(values).sort();
+    if (cols.length === 0) return {};
+    checkColumns(def, cols);
+    const row = prepare(
+      `UPDATE main.${ident(table)} SET ${cols.map((c) => `${ident(c)} = ?`).join(', ')} ` +
+        `WHERE ${ident(UID_COLUMN)} = ? RETURNING ${returning(cols)}`,
+    ).get(...cols.map((c) => wireToSql(asStored(table, c, values[c]))), uid) as
+      | Record<string, unknown>
+      | undefined;
+    if (!row) {
+      // @sync-invariant none:input-shape the merge engine sends updates only for live rows; a missing one is a caller bug
+      throw new ApplyWriteError(`${table}: no row with uid ${uid}`);
+    }
+    const stored = unpack(row, cols);
+    record(cols.map((c) => intentFor(def, uid, c, stored[c] as string)));
+    if (table === 'agent_registry_agents' && cols.some((c) => AGENT_JUNCTION_COLUMNS.has(c))) {
+      refreshAgentJunctions(uid);
+    }
+    return stored;
+  };
+
+  /**
+   * `values` with the place they give the criterion `uid`, which is free now:
+   * another criterion that has it is parked ({@link placeOf}, T16060).
+   */
+  const makeRoom = (
+    uid: string,
+    values: Readonly<Record<string, LedgerWireValue>>,
+  ): Readonly<Record<string, LedgerWireValue>> => {
+    if (values.ordinal === undefined && values.task_id === undefined) return values;
+    const own = prepare(`SELECT task_id AS task, ordinal FROM main.${CRITERIA} WHERE uid = ?`).get(
+      uid,
+    ) as { task: string; ordinal: number } | undefined;
+    const task = values.task_id ?? own?.task;
+    const ordinal = values.ordinal ?? own?.ordinal;
+    if (typeof task !== 'string' || typeof ordinal !== 'number') return values;
+    const place = placeOf(ordinal);
+    const holder = prepare(
+      `SELECT uid FROM main.${CRITERIA} WHERE task_id = ? AND ordinal = ? AND uid <> ?`,
+    ).get(task, place, uid) as { uid: string } | undefined;
+    if (holder) setFields(CRITERIA, holder.uid, { ordinal: parkedOrdinal(db, task, place) });
+    return place === own?.ordinal && values.ordinal === undefined
+      ? values
+      : { ...values, ordinal: place };
+  };
+
   return {
-    writeFields(table, uid, values) {
+    writeFields(table, uid, fields) {
       assertActive();
-      const def = defOf(table);
-      const cols = Object.keys(values).sort();
-      if (cols.length === 0) return {};
-      checkColumns(def, cols);
-      const row = prepare(
-        `UPDATE main.${ident(table)} SET ${cols.map((c) => `${ident(c)} = ?`).join(', ')} ` +
-          `WHERE ${ident(UID_COLUMN)} = ? RETURNING ${returning(cols)}`,
-      ).get(...cols.map((c) => wireToSql(asStored(table, c, values[c]))), uid) as
-        | Record<string, unknown>
-        | undefined;
-      if (!row) {
-        // @sync-invariant none:input-shape the merge engine sends updates only for live rows; a missing one is a caller bug
-        throw new ApplyWriteError(`${table}: no row with uid ${uid}`);
-      }
-      const stored = unpack(row, cols);
-      record(cols.map((c) => intentFor(def, uid, c, stored[c] as string)));
-      if (table === 'agent_registry_agents' && cols.some((c) => AGENT_JUNCTION_COLUMNS.has(c))) {
-        refreshAgentJunctions(uid);
-      }
-      return stored;
+      return setFields(table, uid, table === CRITERIA ? makeRoom(uid, fields) : fields);
     },
 
-    insertRow(table, uid, values) {
+    insertRow(table, uid, fields) {
       assertActive();
       const def = defOf(table);
+      const values = table === CRITERIA ? makeRoom(uid, fields) : fields;
       const cols = Object.keys(values).sort();
       checkColumns(def, cols);
       // The insert capture reads identity from the live row; a trigger-filled

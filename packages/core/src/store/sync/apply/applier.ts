@@ -70,7 +70,6 @@ import { BIRTH_FP_COLUMN, displayKeyColumn, UID_COLUMN } from '../../row-identit
 import { type CaptureTableDef, captureTableDef } from '../capture.js';
 import {
   announcePlacedRekeys,
-  type CriterionPlace,
   type DecisionKeyMove,
   displayKeyReferrers,
   foldDisplayRemints,
@@ -79,8 +78,6 @@ import {
   foreignKeyHolder,
   isDisplayRename,
   keyClaim,
-  placeClaims,
-  placeClash,
   remintLostKeyCollisions,
   repointOwnDecisionText,
   settleLostUidCollisions,
@@ -88,6 +85,7 @@ import {
   underLaterKeys,
 } from '../collision-settle.js';
 import { recordConflictOnce, recordConflicts, resolveHeldConflicts } from '../conflicts.js';
+import { CRITERIA, parkedCriteria, placeOf, seatCriteria } from '../criterion-place.js';
 import {
   clearFieldLeaves,
   type FieldFrontier,
@@ -340,12 +338,15 @@ export function loadRowState(
     const target = def.refs.get(col);
     // A timestamp reads in the form the sealer sends (T13714): a legacy
     // `YYYY-MM-DD HH:MM:SS` row must not diverge from its own canonical echo.
+    // A parked criterion reads at the place its newest write gave it (T16060).
     const value =
       target && stored !== null
         ? (uidOfKey(db, target, stored) ?? stored)
-        : typeof stored === 'string' && def.timestamps.has(col)
-          ? (canonicalStoreTimestamp(stored) ?? stored)
-          : stored;
+        : def.table === CRITERIA && col === 'ordinal' && typeof stored === 'number'
+          ? placeOf(stored)
+          : typeof stored === 'string' && def.timestamps.has(col)
+            ? (canonicalStoreTimestamp(stored) ?? stored)
+            : stored;
     const hlc = fh[col] ?? (meta && !meta.deleted ? meta.hlc : floor);
     const leave = leaves[col];
     const frontier = frontiers[col];
@@ -567,7 +568,7 @@ function planTxn(
   st: StagedTxn,
   defs: (table: string) => CaptureTableDef | null,
   localReplica: string,
-  rw?: Pick<Rewound, 'claims' | 'places'>,
+  claims?: ReadonlyMap<string, string>,
 ): TxnPlan {
   const states = new Map<string, RowState>();
   const specs = new Map<string, TableMergeSpec>();
@@ -635,13 +636,7 @@ function planTxn(
     }
     const keyClash = states.has(k)
       ? null
-      : keyCollision(
-          db,
-          def,
-          op,
-          (uid) => states.get(rowKey(op.t, uid))?.live === false,
-          rw?.claims,
-        );
+      : keyCollision(db, def, op, (uid) => states.get(rowKey(op.t, uid))?.live === false, claims);
     if (keyClash !== null) {
       return {
         kind: 'pending',
@@ -674,29 +669,6 @@ function planTxn(
     }
     if (out.status === 'pending') {
       return { kind: 'pending', reason: `${op.t}/${op.u}: row not seen yet`, holds: holds(k) };
-    }
-    // Asked once the merge took the place: a move that lost to a newer one is no clash.
-    if (
-      st.replicaId !== localReplica &&
-      out.written.includes('ordinal') &&
-      placeClash(db, op, st.txn, rw?.places) !== null
-    ) {
-      return {
-        kind: 'pending',
-        reason: `${op.t}/${op.u}: its place on the task is held by another row`,
-        holds: [...new Set([...txnRows, k])],
-        collision: {
-          opIdx,
-          conflict: {
-            kind: 'key-collision',
-            table: op.t,
-            uid: op.u,
-            columns: ['task_id', 'ordinal'],
-            resolution: 'op-held',
-            opHlc: op.h,
-          },
-        },
-      };
     }
     states.set(k, out.next);
   }
@@ -1001,7 +973,11 @@ function parkKeyHolders(
     const key = rowKey(def.table, holder.uid);
     const owed = trade.owed.get(key);
     const column = holder.columns.find(
-      (col) => !def.refs.has(col) && (owed?.removes || owed?.columns.has(col)),
+      (col) =>
+        !def.refs.has(col) &&
+        // The write API makes room for a criterion's place itself (T16060).
+        !(def.table === CRITERIA && col === 'ordinal') &&
+        (owed?.removes || owed?.columns.has(col)),
     );
     if (!owed || column === undefined) continue;
     const held = c.api.readRow(def.table, holder.uid)?.[column] ?? null;
@@ -1806,8 +1782,6 @@ interface Rewound {
   readonly after: Map<string, RowMetaFull | null>;
   /** The counter keys rewound inserts keep a claim on, by {@link keyClaim} (T16060). */
   readonly claims: ReadonlyMap<string, string>;
-  /** The places on a task rewound criteria keep a claim on (T16060). */
-  readonly places: ReadonlyMap<string, CriterionPlace>;
   /** An own transaction's ops under the keys its rows have by now (T16060). */
   readonly ownOps: (txn: string, ops: readonly LedgerOp[]) => readonly LedgerOp[];
 }
@@ -1828,9 +1802,7 @@ function rewindTxns(c: OpContext, plan: RebasePlan): Rewound {
   const kept = new Map<string, KeptRow>();
   const after = new Map<string, RowMetaFull | null>();
   const claims = new Map<string, string>();
-  const rewindOps = plan.rewind.flatMap((l) => l.ops);
-  const places = placeClaims(c.db, rewindOps);
-  for (const op of rewindOps) {
+  for (const op of plan.rewind.flatMap((l) => l.ops)) {
     const col = op.o === 'I' ? foldKeyColumn(op.t) : null;
     const key = col ? c.api.readRow(op.t, op.u)?.[col] : undefined;
     if (typeof key === 'string') claims.set(keyClaim(op.t, key), op.u);
@@ -1851,7 +1823,7 @@ function rewindTxns(c: OpContext, plan: RebasePlan): Rewound {
       const journalOnly = l.journalOnly;
       // A re-mint stays: undone, its row would go back to a number that is no
       // longer its own (T16060). Inserts return under it through `ownOps`.
-      const stays = isDisplayRename(l);
+      const stays = isDisplayRename(l.ops);
       adoptNaturalRows(c.db, c.api, c.defs, l.ops);
       const trade = tradeOf(l.ops, 'I');
       const park = (def: CaptureTableDef, uid: string, vals: Record<string, LedgerWireValue>) =>
@@ -1931,7 +1903,7 @@ function rewindTxns(c: OpContext, plan: RebasePlan): Rewound {
   const ownOps: Rewound['ownOps'] = (txn, ops) => {
     const at = plan.rewind.findIndex((l) => l.txn === txn);
     if (at < 0) return ops;
-    const renames = plan.rewind.slice(at + 1).filter(isDisplayRename);
+    const renames = plan.rewind.slice(at + 1).filter((l) => isDisplayRename(l.ops));
     return underHeldKeys(
       c.db,
       underLaterKeys(
@@ -1940,7 +1912,7 @@ function rewindTxns(c: OpContext, plan: RebasePlan): Rewound {
       ),
     );
   };
-  return { kept, after, claims, places, ownOps };
+  return { kept, after, claims, ownOps };
 }
 
 /**
@@ -2403,7 +2375,7 @@ function applyInPage(x: PageContext, staged: StagedTxn): InPageResult {
       aliased,
     };
   }
-  const plan = planTxn(db, api, st, defs, opts.replica, x.rw);
+  const plan = planTxn(db, api, st, defs, opts.replica, x.rw.claims);
   if (plan.kind !== 'apply') {
     if (plan.kind === 'pending' && plan.collision) {
       recordConflictOnce(
@@ -2661,13 +2633,7 @@ export function applyStagedTxns(db: DatabaseSync, opts: ApplyStagedOptions): App
           };
           const rw: Rewound = rebase
             ? rewindTxns(c0, rebase)
-            : {
-                kept: new Map(),
-                after: new Map(),
-                claims: new Map(),
-                places: new Map(),
-                ownOps: (_, ops) => ops,
-              };
+            : { kept: new Map(), after: new Map(), claims: new Map(), ownOps: (_, ops) => ops };
           const rewound = new Set(rebase?.rewind.map((l) => l.txn) ?? []);
           const decided = new Set<string>(); // rewound locals whose echo this page applied
           // The time bound covers applying, not the rewind: a large scope must
@@ -2738,21 +2704,29 @@ export function applyStagedTxns(db: DatabaseSync, opts: ApplyStagedOptions): App
       }
     }
   };
-  runPasses();
+  /** Run the passes, then show each place's best claimant (T16060). */
+  const settlePasses = (): void => {
+    runPasses();
+    if (parkedCriteria(db).length === 0) return;
+    withApplyFrame(db, opts.scope, null, (api) =>
+      seatCriteria(db, (uid, ordinal) => api.writeFields(CRITERIA, uid, { ordinal })),
+    );
+  };
+  settlePasses();
   // The origin of a lost uid collision re-keys its row, then the held winner
   // places under the freed uid (T12341 §6.4, T13397).
   if (deferred === 0 && settleLostUidCollisions(db, opts).length > 0) {
     opts.seal?.();
-    runPasses();
+    settlePasses();
   }
   // The origin of a row that lost a key collision re-mints its key, then the
   // held insert places (T13405). Driven by the open conflicts, so a failed
-  // re-mint is retried by the next apply (T13431). A row that placed may have
-  // its criterion's place taken too, so again until nothing is lost: each move
-  // goes above every key and place known here.
+  // re-mint is retried by the next apply (T13431). What places then can take a
+  // criterion's place, so again until nothing is lost: each move goes above
+  // every key and place known here (T16060).
   while (deferred === 0 && remintLostKeyCollisions(db, opts).length > 0) {
     opts.seal?.();
-    runPasses();
+    settlePasses();
   }
   // Forget the moves only once their frames committed: a busy or failed frame
   // keeps them for the next apply on this handle (re-pointing is idempotent).
