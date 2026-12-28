@@ -5,6 +5,7 @@
  *
  * @task T15333
  * @task T15334
+ * @task T16155
  */
 
 import { spawn } from 'node:child_process';
@@ -804,6 +805,7 @@ export async function prepareAgentMbx(sandbox, fixtureVersion = FIXTURE_AGENTMBX
 }
 
 async function loadFixtureModules(root, moduleDir, includeRelay = false) {
+  if (includeRelay) process.env.MBX_RPC_STAGES = '1';
   const extension = moduleDir === 'dist' ? '.js' : '.ts';
   const load = (file) => import(pathToFileURL(join(root, moduleDir, file + extension)).href);
   const [{ MbxNode }, { buildEnvelope }, relay] = await Promise.all([

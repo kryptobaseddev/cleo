@@ -198,18 +198,36 @@ describe('AgentMBX MBXRPC1 client', () => {
     }
   });
 
-  it('rejects malformed stage metadata', async () => {
-    const server = await fixture((request) => ({
-      v: 1,
-      id: request['id'],
-      ok: true,
-      data: [],
-      stages: { 'send: insert message': 'not-a-number' },
-    }));
+  it('ignores malformed optional timing metadata without invalidating pooled calls', async () => {
+    const server = await fixture(
+      (request) => ({
+        v: 1,
+        id: request['id'],
+        ok: true,
+        data:
+          request['verb'] === 'version'
+            ? { agentmbx: '0.5.124', rpc: [1], rpc_revision: 1, verbs: [...allVerbs] }
+            : request['verb'] === 'status'
+              ? { state: 'bound' }
+              : [],
+        ...(request['verb'] === 'inbox' && {
+          stages: { 'send: insert message': 'not-a-number' },
+          mono: { in: 'not-a-number', out: 101.5 },
+        }),
+      }),
+      true,
+    );
     try {
-      await expect(server.client.call({ verb: 'inbox', args: {} })).rejects.toThrow(
-        'AgentMBX RPC returned malformed stage metadata',
-      );
+      expect(await server.client.capabilities()).toMatchObject({ rpcRevision: 1 });
+      expect(await server.client.call({ verb: 'inbox', args: {} })).toEqual({
+        ok: true,
+        data: [],
+      });
+      expect(await server.client.call({ verb: 'status', args: {} })).toEqual({
+        ok: true,
+        data: { state: 'bound' },
+      });
+      expect(server.connections()).toBe(2);
     } finally {
       await server.close();
     }

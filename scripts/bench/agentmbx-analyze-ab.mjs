@@ -36,15 +36,14 @@ const rows = readFileSync(`${root}/results.jsonl`, 'utf8')
     }
     for (const scenarioName of ['local-direct-cli', 'local-group-cli']) {
       const stageSamples = report.scenarios[scenarioName].stageSamples;
-      if (
-        report.transport === 'mbxrpc1-pooled' &&
-        (!Array.isArray(stageSamples) || stageSamples.length !== report.configuration.runs)
-      ) {
-        throw new Error(`missing ${scenarioName} stage samples in ${row.label}`);
-      }
-      for (const sample of stageSamples ?? []) {
-        if (!sample.stages || typeof sample.stages !== 'object' || Array.isArray(sample.stages)) {
-          throw new Error(`missing daemon stages in ${row.label}`);
+      if (report.transport === 'mbxrpc1-pooled') {
+        if (!Array.isArray(stageSamples) || stageSamples.length !== report.configuration.runs) {
+          throw new Error(`missing ${scenarioName} stage samples in ${row.label}`);
+        }
+        for (const sample of stageSamples) {
+          if (!sample.stages || typeof sample.stages !== 'object' || Array.isArray(sample.stages)) {
+            throw new Error(`missing daemon stages in ${row.label}`);
+          }
         }
       }
     }
