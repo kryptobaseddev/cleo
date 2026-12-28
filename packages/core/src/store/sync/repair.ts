@@ -336,7 +336,8 @@ export function keyWhere(def: CaptureTableDef): string {
 export function bindable(v: WireValue): string | number | bigint | Uint8Array | null {
   if (v === null || typeof v === 'string' || typeof v === 'number') return v;
   if ('$i' in v) return BigInt(v.$i);
-  if ('$r' in v) return Number(v.$r);
+  // `enc()` prints an infinite REAL as Inf, which Number() reads as NaN and SQLite stores as NULL.
+  if ('$r' in v) return Number(v.$r.replace('Inf', 'Infinity'));
   return Buffer.from(v.$b, 'base64');
 }
 

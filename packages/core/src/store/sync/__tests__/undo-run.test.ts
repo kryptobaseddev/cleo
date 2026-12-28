@@ -75,7 +75,7 @@ function run(): { fromSeq: number; toSeq: number } {
     UPDATE brain_observations SET citation_count = 2 WHERE id = 'O-sum';
     INSERT INTO brain_page_edges (from_id, to_id, edge_type, weight) VALUES ('a', 'c', 'co_retrieved', 0.30000000000000004);
     UPDATE brain_page_edges SET weight = 0.7 WHERE from_id = 'a';
-    INSERT INTO brain_plasticity_events (source_node, target_node, delta_w, kind) VALUES ('a', 'c', 0.1, 'ltp');
+    INSERT INTO brain_plasticity_events (source_node, target_node, delta_w, kind) VALUES ('a', 'c', 9e999, 'ltp');
     INSERT INTO brain_weight_history (edge_from_id, edge_to_id, edge_type, weight_after, delta_weight, event_kind, source_plasticity_event_id)
       VALUES ('a', 'c', 'co_retrieved', 0.1, 0.1, 'ltp', last_insert_rowid());`);
   return { fromSeq, toSeq: lastSeq() };
