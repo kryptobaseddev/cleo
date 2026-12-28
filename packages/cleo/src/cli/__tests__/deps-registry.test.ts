@@ -14,11 +14,13 @@
 
 import { ExitCode } from '@cleocode/contracts/exit-codes.js';
 import { renderTree } from '@cleocode/core/render/index';
+import { buildToolsList } from '@cleocode/runtime/gateway/mcp';
 import { runCommand } from 'citty';
 import { describe, expect, it, vi } from 'vitest';
 import { resolve, validateRequiredParams } from '../../dispatch/registry.js';
 import { treeCommand } from '../commands/deps.js';
 import { COMMAND_TOOL_INDEX } from '../generated/command-dispatches.js';
+import { buildToolTree } from '../lib/tool-tree.js';
 import * as renderers from '../renderers/index.js';
 
 it.each([
@@ -59,14 +61,24 @@ it('renders a containment page even if its parent is on a previous page', () => 
   );
 });
 
-it('T16213 discovers each workgraph read and resolves the required task scope', () => {
-  const entry = COMMAND_TOOL_INDEX.find((command) => command.name === 'workgraph');
-  expect(entry?.dispatches).toEqual(
-    expect.arrayContaining(['tasks.rollup', 'tasks.frontier', 'tasks.completion.evaluate']),
-  );
+it('T15603 T16213 matches workgraph command discovery to the MCP tools/list payload', async () => {
+  const tree = await buildToolTree({ command: 'workgraph' });
+  const tools = buildToolsList();
   for (const op of ['rollup', 'frontier', 'completion.evaluate']) {
     const scope = op === 'completion.evaluate' ? 'taskId' : 'rootId';
+    const name = 'cleo_tasks_' + op.replaceAll('.', '_');
     expect(resolve('query', 'tasks', op)?.def.requiredParams).toEqual([scope]);
+    expect(tree.operations).toContainEqual(
+      expect.objectContaining({ gateway: 'query', key: 'tasks.' + op, mcpTool: name }),
+    );
+    const tool = tools.find((item) => item.name === name);
+    expect(tool?.inputSchema.required).toEqual([scope]);
+    const path = 'workgraph ' + op.split('.')[0];
+    const command = tree.cli.find((entry) => entry.path === path);
+    const params = command?.args?.map((arg) =>
+      arg.name.replace(/-([a-z])/g, (_, letter: string) => letter.toUpperCase()),
+    );
+    expect(params?.sort()).toEqual(Object.keys(tool?.inputSchema.properties ?? {}).sort());
   }
 });
 
