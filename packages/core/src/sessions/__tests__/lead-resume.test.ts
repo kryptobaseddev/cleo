@@ -1003,8 +1003,7 @@ describe('cleo resume leads with the typed handoff (T15646)', () => {
     );
   });
 
-  it('T15374 keeps a goal read on a full board without displacing STOPs', async () => {
-    await addStops(0, 75);
+  const activeGoal = async () => {
     await mkdir(join(root, '.cleo', 'goals'));
     const runtime = await import('../../goal/runtime.js');
     const goal = {
@@ -1020,6 +1019,23 @@ describe('cleo resume leads with the typed handoff (T15646)', () => {
     } as const;
     expect(bytes(goal)).toBeLessThanOrEqual(384);
     vi.spyOn(runtime, 'readResumeGoal').mockResolvedValue(goal);
+  };
+
+  it('T15374 keeps a goal read on resume before cutting a STOP', async () => {
+    await activeGoal();
+    const padding = ' Record approval in the log.';
+    await addStops(0, 60, padding);
+    const resumed = await read();
+    expect(resumed?.holds.map((hold) => hold.text)).toEqual(
+      Array.from({ length: 60 }, (_, i) => stopText(i) + padding).toReversed(),
+    );
+    expect(resumed?.goal).toEqual({ status: 'withheld', read: 'cleo goal status' });
+    expect(bytes(resumed)).toBeLessThanOrEqual(8192);
+  });
+
+  it('T15374 keeps a goal read on a full board without displacing STOPs', async () => {
+    await activeGoal();
+    await addStops(0, 75);
     const full = await readResumeLead(root, false, true);
     expect(bytes(full)).toBeLessThanOrEqual(8192);
     expect(full.directives?.current.map((d) => d.text)).toEqual(
@@ -1039,7 +1055,9 @@ describe('cleo resume leads with the typed handoff (T15646)', () => {
     expect(board).toMatchObject({
       handoffState: 'partial',
       handoff: { success: false, error: { fix: 'cleo session directive list' } },
-      leadTransfer: { next: expect.stringContaining('directives.omitted.read') },
+      leadTransfer: {
+        next: expect.stringContaining('directives.omitted.read and obey every STOP or HOLD first'),
+      },
       directives: { omitted: { holds: 70 - shown, read: 'cleo session directive list' } },
       recheckCursor: null,
     });

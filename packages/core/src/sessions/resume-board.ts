@@ -2431,6 +2431,12 @@ async function projectGoal(root: string): Promise<NonNullable<ResumeSummary['goa
   }
 }
 
+/** Both views reserve only a lookup until STOPs and PR heads have taken their space. */
+function goalRead(goal: NonNullable<ResumeSummary['goal']>) {
+  if (goal.status === 'none') return {};
+  return { goal: 'runId' in goal ? { status: 'withheld' as const, read: goal.read } : goal };
+}
+
 /** Read the declared roots, the incumbent and the PR queue once for both projections. */
 async function leadInputs(
   projectRoot: string,
@@ -2695,7 +2701,7 @@ async function projectLeadSnapshot(
       next: holds
         ? 'Held. Quote and obey holds.notes first. The saved action is drifted: never follow it.'
         : unseen
-          ? 'Run directives.omitted.read.'
+          ? 'Partial. Run directives.omitted.read and obey every STOP or HOLD first.'
           : unresolved
             ? `${unresolvedFirst(taskHolds)} The rest is unverified. See roots[].note.`
             : 'Unverified. See roots[].note.',
@@ -2726,11 +2732,7 @@ async function projectLeadSnapshot(
     ),
     projectId,
     anchors: a.status,
-    // Reserve only actionable goal reads. An empty goal must never displace a STOP or a PR head.
-    ...(input.goal.status !== 'none' && {
-      goal:
-        'runId' in input.goal ? { status: 'withheld' as const, read: input.goal.read } : input.goal,
-    }),
+    ...goalRead(input.goal),
     ...(input.questions?.length !== 0 && {
       pendingQuestions: pendingOwnerQuestions(input.questions),
     }),
@@ -4079,8 +4081,7 @@ async function leadResumeView(
     ? saved.savedNextAction
     : handoff.success && 'historicalContext' in handoff.data && handoff.data.historicalContext;
   const uncut: LeadViewSource = {
-    // An empty store must never displace a PR head, hold or directive.
-    ...(read.goal.status !== 'none' && { goal: read.goal }),
+    ...goalRead(read.goal),
     ...(notice && { notice }),
     ...(board.duplicateSessions && {
       duplicateSessions: board.duplicateSessions,
@@ -4485,7 +4486,6 @@ function finishLeadView(
   const { budget, ...body } = view;
   const limit = budget.limitBytes - 48 - (cloud.ageReserve ?? 0);
   let fitted: typeof body = fitLeadAddition(body, limit, { ...body, cloud: cloud.text });
-  if (goal.status === 'none') fitted = fitLeadAddition(fitted, limit, { ...fitted, goal });
 
   // Finish only the latest pinned warning, after workers, PR heads and sync have taken their space.
   for (const item of body.omitted ?? []) {
@@ -4507,6 +4507,7 @@ function finishLeadView(
       break;
     }
   }
+  fitted = fitLeadAddition(fitted, limit, { ...fitted, goal });
   return { ...fitted, budget: { ...budget, bytes: Buffer.byteLength(JSON.stringify(fitted)) } };
 }
 
