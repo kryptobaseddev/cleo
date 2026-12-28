@@ -497,7 +497,10 @@ describe('the earlier file', () => {
 
   describe.skipIf(process.platform === 'win32')('after a kill', () => {
     const HERE = dirname(fileURLToPath(import.meta.url));
-    /** An export that kills its own process just before the nth call of one function. */
+    /**
+     * An export that kills its own process just before the nth call of one function. Of the
+     * commits only those that write to the new file count: AKB ends its reads with one too.
+     */
     const CHILD = `
       import fs from 'node:fs';
       import { syncBuiltinESMExports } from 'node:module';
@@ -505,8 +508,12 @@ describe('the earlier file', () => {
       import { exportMemoryToAkb } from '../akb-export.ts';
       const [, , storePath, file, call, nth] = process.argv;
       let left = Number(nth);
+      let writing = false;
       const deadly = (name, real) => function (...args) {
-        const counts = name === call && (name !== 'exec' || args[0] === 'COMMIT');
+        if (name === 'exec' && String(args[0]).startsWith('BEGIN')) {
+          writing = args[0] === 'BEGIN IMMEDIATE' && this.location().endsWith('.partial');
+        }
+        const counts = name === call && (name !== 'exec' || (writing && args[0] === 'COMMIT'));
         if (counts && --left === 0) process.kill(process.pid, 'SIGKILL');
         return Reflect.apply(real, this, args);
       };
@@ -518,6 +525,24 @@ describe('the earlier file', () => {
       await exportMemoryToAkb({ backend: 'akb', storePath, scope, file });
     `;
     let child: string;
+
+    /** How many entries a killed export had committed. Reads a copy, as opening the file changes it. */
+    function committed(): number | undefined {
+      const partial = readdirSync(pilot).find((name) => name.endsWith('.partial'));
+      if (partial === undefined) return undefined;
+      const copy = join(mkdtempSync(join(root, 'killed-')), 'copy.akb');
+      for (const suffix of ['', '-wal']) {
+        const from = join(pilot, `${partial}${suffix}`);
+        if (existsSync(from)) copyFileSync(from, `${copy}${suffix}`);
+      }
+      const db = new DatabaseSync(copy);
+      try {
+        const made = db.prepare("SELECT 1 FROM sqlite_schema WHERE name = 'akb_entry'").get();
+        return made ? Number(db.prepare('SELECT count(*) AS n FROM akb_entry').get()?.['n']) : 0;
+      } finally {
+        db.close();
+      }
+    }
 
     beforeAll(async () => {
       child = join(root, 'child.mjs');
@@ -557,15 +582,16 @@ describe('the earlier file', () => {
     }, 60_000);
 
     it.each([
-      ['before its first commit', 'exec', 1, false],
-      ['while it writes', 'exec', 5, false],
-      ['when the file is proven', 'fsyncSync', 1, false],
-      ['when the index is written', 'fsyncSync', 2, false],
-      ['before the rename', 'renameSync', 1, false],
-      ['between the file and its index', 'renameSync', 2, true],
+      ['before its first commit', 'exec', 1, 'none'],
+      // The first commit makes the tables, the second holds the first rows.
+      ['between two commits of rows', 'exec', 3, 'some'],
+      ['when the file is proven', 'fsyncSync', 1, 'all'],
+      ['when the index is written', 'fsyncSync', 2, 'all'],
+      ['before the rename', 'renameSync', 1, 'all'],
+      ['between the file and its index', 'renameSync', 2, 'in place'],
     ] as const)(
       '%s, a whole file is in place and the next export works',
-      async (_when, call, nth, replaced) => {
+      async (_when, call, nth, stage) => {
         const file = join(pilot, 'project.akb');
         const secret = 'quokkasecret';
         const store = copyOf(
@@ -584,7 +610,14 @@ describe('the earlier file', () => {
         });
         expect(killed.signal, killed.stderr).toBe('SIGKILL');
         expect(readdirSync(pilot).some((name) => name.includes('.partial'))).toBe(true);
-        expect(readFileSync(file).equals(before)).toBe(!replaced);
+        const [rows, all] = [committed(), source.plan.entries.length];
+        if (stage === 'some') {
+          expect(rows).toBeGreaterThan(0);
+          expect(rows).toBeLessThan(all);
+        } else {
+          expect(rows).toBe({ none: 0, all, 'in place': undefined }[stage]);
+        }
+        expect(readFileSync(file).equals(before)).toBe(stage !== 'in place');
         expect((await proveFile(file, source)).ok).toBe(true);
         for (const name of readdirSync(pilot)) {
           expect([name, readFileSync(join(pilot, name)).includes(secret)]).toEqual([name, false]);
