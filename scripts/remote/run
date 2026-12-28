@@ -3,7 +3,7 @@
 # in a VM of its own. Nothing heavy runs on this machine. Only committed work is tested.
 #
 #   scripts/remote/run [--sha <commit>] [--test <file>]... [--typecheck] [--build] [--cmd '<shell>']
-#                      [--as <name>] [--mem 8..16] [--cpus 1..8] [--host auto|<name>] [--out <dir>] [--no-wait]
+#                      [--as <name>] [--mem 8..16] [--cpus 1..8] [--host <name>] [--out <dir>] [--no-wait]
 #   scripts/remote/run status <job> | wait <job> [--out <dir>] | capacity
 #
 # --sha   default HEAD. A commit GitHub does not have goes only to the host, into a repository of
@@ -15,8 +15,8 @@
 # Exit: 0 every step passed, 1 a step failed, 2 usage, 3 the commit did not reach the host,
 #       75 stopped because the host's CI needed the room (run it again), 124 over 45 minutes.
 #
-# Hosts come from GCI_HOSTS="name=user@address=..." in $CLEO_REMOTE_CONFIG; the first host in
-# CLEO_REMOTE_PREFER (default: the last one listed) is used unless it is full and another is free.
+# Hosts come from GCI_HOSTS="name=user@address=..." in $CLEO_REMOTE_CONFIG. The first one listed is
+# used, and a job waits for its turn there; another host only with --host.
 set -euo pipefail
 CONFIG=${CLEO_REMOTE_CONFIG:-$HOME/.config/git-ci-keaton/config.env}
 HERE=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
@@ -85,7 +85,7 @@ case "${1:-}" in
     rc=0; wait_job "$2" "$out" || rc=$?; exit "$rc" ;;
 esac
 
-SHA=HEAD AS=${CLEO_AGENT_ID:-agent} MEM=8 CPUS=4 TYPECHECK=0 BUILD=0 CMD="" TARGET=auto OUT="" WAIT=1 TESTS=()
+SHA=HEAD AS=${CLEO_AGENT_ID:-agent} MEM=8 CPUS=4 TYPECHECK=0 BUILD=0 CMD="" TARGET="" OUT="" WAIT=1 TESTS=()
 while [ $# -gt 0 ]; do
   case "$1" in
     --typecheck) TYPECHECK=1; shift; continue ;;
@@ -120,25 +120,18 @@ ID="cleo-$AS-${SHA:0:8}-$(date +%s)$((RANDOM % 90 + 10))"
 valid_id "$ID"
 OUT=${OUT:-$REPO/.cleo-remote/$ID}
 
-if [ "$TARGET" != auto ]; then
-  use "$TARGET"
-else
-  use "${CLEO_REMOTE_PREFER:-$(names | tail -1)}"; first=$NAME
-  if [ "$MEM" -le 8 ] && [[ "$(capacity)" != ADMIT=1* ]]; then
-    for h in $(names); do
-      [ "$h" != "$first" ] || continue
-      use "$h"; [[ "$(capacity)" != ADMIT=1* ]] || break
-      use "$first"
-    done
-  fi
-fi
+use "${TARGET:-$(names | head -1)}"
 
-SPEC=$(mktemp -d); trap 'rm -rf "$SPEC"' EXIT
+SPEC=$(mktemp -d) SENT=""
+# A job that was sent but never started (failed push, interrupt) leaves nothing on the host.
+trap 'rm -rf "$SPEC"; [ -z "$SENT" ] || on rm -rf "$SENT" </dev/null' EXIT
+trap 'exit 130' INT TERM HUP
 cp "$HERE/host.sh" "$HERE/vm.sh" "$HERE/manifest.py" "$SPEC/"
 printf 'SHA=%s\nMEM_GIB=%s\nCPUS=%s\nTYPECHECK=%s\nBUILD=%s\nREQUESTED_BY=%s\n' "$SHA" "$MEM" "$CPUS" "$TYPECHECK" "$BUILD" "$AS" > "$SPEC/spec.env"
 [ ${#TESTS[@]} -eq 0 ] || printf '%s\n' "${TESTS[@]}" > "$SPEC/test.txt"
 [ -z "$CMD" ] || printf '%s\n' "$CMD" > "$SPEC/cmd.sh"
 D=/srv/cleo/jobs/$ID
+SENT=$D
 # COPYFILE_DISABLE: no macOS metadata files in the archive.
 where=$(COPYFILE_DISABLE=1 tar czf - -C "$SPEC" . | on "umask 077; mkdir '$D' && tar xzf - --no-same-owner -C '$D' && bash '$D/host.sh' prepare '$ID'")
 if [ "$where" = PRIVATE ]; then
@@ -148,6 +141,7 @@ if [ "$where" = PRIVATE ]; then
 elif [ "$where" != PUBLIC ]; then
   echo "remote run: host $NAME could not prepare the job: $where" >&2; exit 3
 fi
+SENT=""
 on bash "$D/host.sh" start "$ID" </dev/null
 echo "job $ID on $NAME  commit $SHA"
 [ "$WAIT" = 1 ] || { echo "later: scripts/remote/run wait $ID"; exit 0; }
