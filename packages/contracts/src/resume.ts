@@ -1211,7 +1211,14 @@ export interface ResumeLeadView extends DuplicateSessionReport, ResumeHandoffLab
     heads?: { number: number; headRefOid: string }[];
   };
   /** The recorded lead. An observation, never the reader's authority. */
-  incumbent: { state: string; agent?: string; host?: string };
+  incumbent: {
+    state: string;
+    agent?: string;
+    host?: string;
+    /** Only when `unverified`: AgentMBX lost sight of the holder, who may still run (T16196). */
+    reason?: string;
+    lastConfirmed?: string | null;
+  };
   /** This read never transfers the role. */
   transferAuthorized: false;
   /** Session recovery this call performed, when it changed, kept or failed anything (CLI `cleo resume` only). */
