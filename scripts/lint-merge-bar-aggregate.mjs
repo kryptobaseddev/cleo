@@ -108,8 +108,6 @@ const REQUIRED_CONTEXT_WORKFLOWS = ['.github/workflows/ci.yml'];
 const ADVISORY_WORKFLOWS = {
   '.github/workflows/cleo-supervisor-prebuild.yml':
     'its 5-target build is covered on PRs by cleo-supervisor smoke (called from ci.yml); release.yml calls it on a release tag and attaches the binaries itself (T14179)',
-  '.github/workflows/docs-reingest.yml': 'runs after a PR merges (docs re-ingest), not a gate',
-  '.github/workflows/worktree-cleanup.yml': 'runs after a PR merges (worktree cleanup), not a gate',
   '.github/workflows/merge-close.yml':
     'runs after a PR merges and only posts the merge-close receipt (T14101), not a gate',
   '.github/workflows/pr-task-lines.yml':

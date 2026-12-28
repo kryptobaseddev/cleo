@@ -99,6 +99,8 @@ describe('lint-pr-ledger (T14247)', () => {
       readFileSync(resolve(dirname(SCRIPT), '../.github/workflows/pr-task-lines.yml'), 'utf8'),
     );
     expect(wf.on.pull_request.types).toContain('edited');
+    // T16244: a push cannot change the body these checks read.
+    expect(wf.on.pull_request.types).not.toContain('synchronize');
     const steps = Object.values(wf.jobs).flatMap((job) => job.steps ?? []);
     const step = steps.find(
       (s) => typeof s.run === 'string' && s.run.includes('lint-pr-ledger.mjs'),

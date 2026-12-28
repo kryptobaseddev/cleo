@@ -396,8 +396,7 @@ before the sweep existed is closed with `cleo done <id> --plan`, then
 
 ### Worktree not removed after merge
 
-`worktree-cleanup.yml` runs on `pull_request: closed` with `merged == true` and
-on pushes to `main`, and runs `cleo worktree destroy <taskId>` for each task id it finds. Check its run log. Every removal goes through `disposeWorktree`, which keeps a worktree that holds anything not proven safe to delete.
+No workflow removes worktrees: a runner has none. Run `cleo worktree destroy <taskId>` on the machine that holds it. Every removal goes through `disposeWorktree`, which keeps a worktree that holds anything not proven safe to delete.
 
 ---
 

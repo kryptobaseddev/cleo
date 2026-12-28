@@ -9,8 +9,8 @@
  * Advanced: supersede, merge, graph, versions.
  * Drift: check + doctor + status (agent-facing, kept per cleodocs-rearch-design §6);
  *   gap-check retired by T13361.
- * Reingest: sync RETAINED for now — the T9645 docs-reingest workflow invokes
- *   `docs sync --from/--for/--name` in CI; its retirement moves with that workflow.
+ * Reingest: sync — re-ingests a published file that was edited on disk; the CI
+ *   docs drift gate names it as the fix.
  * Migration: import retired by T13361 (T9639 legacy .md migration utility).
  * Utilities: schema (doc-kind taxonomy discovery), serve, open, stop, viewer-status.
  * Migration alias: list-types to schema (T11142).
@@ -2375,9 +2375,8 @@ const listTypesCommand = defineCommand({
  *   T13361 — `llm-output` is the only LLM-output verb).
  * Drift: check + doctor + status (agent-facing, kept per cleodocs-rearch-design
  *   §6). gap-check retired by T13361.
- * Reingest: sync RETAINED for now — the T9645 docs-reingest workflow invokes
- *   `docs sync --from/--for/--name` in CI and no replacement exists; its
- *   retirement moves with that workflow (AC3 caller check, T13361 report).
+ * Reingest: sync — re-ingests a published file that was edited on disk; the CI
+ *   docs drift gate names it as the fix.
  * Migration: import retired by T13361 (T9639 legacy .md migration utility).
  * Viewer: viewer (start/stop/open/status) — legacy serve, open, stop, viewer-status.
  * Utilities: schema (list-types → schema).
@@ -2386,7 +2385,7 @@ const listTypesCommand = defineCommand({
  * @task T11177 — publish verb consolidation across doc CLI
  * @task T11135 — flatten viewer surface into single managed lifecycle
  * @task T13361 — retire legacy docs verbs (search/find/rank/generate/export/gap-check/import;
- *   sync blocked on the T9645 reingest workflow; status kept per spec §6)
+ *   sync and status kept)
  * @saga T10516
  */
 export const docsCommand = defineCommand({
@@ -2400,7 +2399,7 @@ export const docsCommand = defineCommand({
       'Audit: audit (query the immutable docs audit trail). ' +
       'Triage: triage (batch docs.triage verdicts — proposals only, --record persists D####) (T13446). ' +
       'Drift: check (T13361 retired gap-check; status stays agent-facing per cleodocs-rearch-design §6). ' +
-      'Reingest: sync (retained — the T9645 docs-reingest workflow still calls it; see T13361). ' +
+      'Reingest: sync (re-ingests a published file that was edited on disk). ' +
       'Migration: import retired with the legacy verb sweep (T13361). ' +
       'Viewer: viewer (start/stop/open/status). Utilities: schema (list-types → schema).',
   },
@@ -2446,7 +2445,7 @@ export const docsCommand = defineCommand({
     modernize: async () => (await import('./docs/modernize.js')).modernizeCommand,
     // Drift status — agent-facing, kept per cleodocs-rearch-design §6 (T13361 retired gap-check only)
     status: statusCommand,
-    // T9645 reingest — retained: the docs-reingest workflow invokes `docs sync --from/--for/--name`
+    // T9645 reingest — the CI docs drift gate names `docs sync --from/--for/--name` as the fix
     sync: syncCommand,
     // Utilities
     // T9788 — canonical doc-kind taxonomy discovery surface.

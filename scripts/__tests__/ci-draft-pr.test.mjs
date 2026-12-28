@@ -25,6 +25,8 @@ const HEAVY = [
   // the Docs SSoT Drift Gate.
   'post-build-checks',
   'continuity-gate',
+  // T16244: without the shared build it builds the repository itself.
+  'changeset-lint',
   'worktree-napi-gate',
   'cant-napi-gate',
   'cleo-supervisor-smoke-gate',
