@@ -593,11 +593,15 @@ export function underLaterKeys(
   const later = new Map<string, { readonly bfp: string | undefined; readonly a: LedgerOp['a'] }>();
   const numbers = new Map<string, Set<string>>(); // renumbered task -> the numbers it lost
   const children = new Map<OpValue, OpValue>(); // child criterion key -> its new one
+  const givenBy = new Map<string, string>(); // row -> the number whose re-mint wrote it last
   for (const rename of renames) {
+    const tasks = rename.filter((u) => u.t === 'tasks_tasks' && typeof u.a?.id === 'string');
+    const given = String(tasks[0]?.a?.id).replace(HELD_KEY_SUFFIX, '');
     for (const u of rename) {
       if (u.o !== 'U' || !u.a) continue;
       const k = `${u.t}\u0000${u.u}`;
       later.set(k, { bfp: u.bfp, a: { ...later.get(k)?.a, ...u.a } });
+      if (u.t === CRITERIA && tasks.length === 1) givenBy.set(k, given);
       if (u.t !== 'tasks_tasks' || typeof u.a.id !== 'string') continue;
       const lost = String(u.b?.id).replace(HELD_KEY_SUFFIX, '');
       numbers.set(u.u, (numbers.get(u.u) ?? new Set<string>()).add(lost));
@@ -607,10 +611,13 @@ export function underLaterKeys(
       if (!children.has(from)) children.set(from, to);
       // A criterion an earlier re-mint moved and a delete then took: it follows too.
       for (const [row, l] of later) {
-        if (l.a?.source_key !== from) continue;
+        const child = l.a?.source_key === from;
+        if (!child && givenBy.get(row) !== lost) continue;
+        const a: Record<string, OpValue> = { ...l.a };
+        if (child) a.source_key = to;
         // A live one gets its next derived id from this re-mint's own op, below.
-        const id = l.a.id === undefined ? {} : { id: row.slice(row.indexOf('\u0000') + 1) };
-        later.set(row, { ...l, a: { ...l.a, source_key: to, ...id } });
+        if (a.id !== undefined) a.id = row.slice(row.indexOf('\u0000') + 1);
+        later.set(row, { ...l, a });
       }
     }
   }
