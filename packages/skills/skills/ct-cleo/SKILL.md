@@ -2,14 +2,14 @@
 name: ct-cleo
 description: CLEO task management protocol - session, task, and workflow guidance. Use when managing tasks, sessions, or multi-agent workflows with the CLEO CLI protocol.
 metadata:
-  version: 2.69.0
+  version: 2.70.0
   tier: core
   install: harness
   covers:
     - packages/cleo/src/cli/commands/session.ts
     - packages/cleo/src/cli/commands/focus.ts
     - packages/cleo/src/cli/commands/sticky.ts
-  lastReviewed: 2026-12-26
+  lastReviewed: 2026-12-27
   stability: stable
 ---
 
@@ -123,7 +123,7 @@ Code-graph answers (`cleo nexus impact`, `context`, `full-context`, `why`, `sear
 
 ## Sessions are terminal-bound (T12500)
 
-Before stopping a watcher, run `cleo session job hold <id> --reason "<condition>"`. Check ownership, liveness and the hold with `cleo session job list --id <id>`. Once the condition is met, `cleo session job release <id> --hold-id <restartHold.id>` restores restart suggestions. Neither command controls a process.
+Before stopping a watcher, run `cleo session job hold <id> --reason "<condition>"`. Check ownership, liveness and the hold with `cleo session job list --id <id>`: a held job shows its reason and `releaseCommand`, never its command or restart hint. Once the condition is met, `cleo session job release <id> --hold-id <restartHold.id>` restores restart suggestions. Neither command controls a process.
 
 Use `cleo session end --next-action "Check the queue" --next-action "Report the result"` to save ordered steps. Check `nextActionTruncation` for cuts over 500 characters. Read `continuation.nextActions` and `continuation.blockers` in `cleo session handoff` for the latest end or `cleo session show <id> --include debrief --full` for a specific writer. The `nextAction` hint may show only one step. Use up to 50 distinct items per list. Other fields over 500 characters fail before end. Keep `--stale` separate. For task notes, repeat `--note` on `cleo update` or pass a JSON `notes` array to append a batch in order. A linked checkpoint takes one action. On `E_EXPORT_FAILED`, the end already succeeded. Read the recorded session instead of repeating the end. The end saves the handoff and debrief, releases the harness's mailbox and your claims, commits, and reads the result back. Only `ended: true` means it ended: on an error, follow `fix` for the `failedStep` it names (usually rerun the same command; the saved note is kept). The mailbox comes from the session's own record (lead record, bound harness, agent name) and counts as released only on a verified AgentMBX receipt; one that cannot be placed, fails with a fix. One gone without a receipt is `unresolved`: rerun the end later, which looks the receipt up itself; never claim or release it by hand. On `mailbox.state: unchecked` nothing was released: read `reason`. Restart the jobs in `rearm` in the next session.
 

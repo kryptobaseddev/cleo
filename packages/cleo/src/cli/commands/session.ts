@@ -736,12 +736,17 @@ const jobListCommand = defineCommand({
   },
   async run({ args }) {
     const { getProjectRoot } = await import('@cleocode/core');
-    const { listBackgroundJobs } = await import('@cleocode/core/sessions/background-jobs.js');
-    const all = await listBackgroundJobs(await getProjectRoot());
-    const jobs = all.filter(
-      (job) =>
-        (!args.gone || job.state === 'gone') && (args.id === undefined || job.id === args.id),
+    const { inspectBackgroundJob, listBackgroundJobs } = await import(
+      '@cleocode/core/sessions/background-jobs.js'
     );
+    const all = await listBackgroundJobs(await getProjectRoot());
+    // A held job shows its hold, never a command an agent could follow against it (T16039).
+    const jobs = all
+      .filter(
+        (job) =>
+          (!args.gone || job.state === 'gone') && (args.id === undefined || job.id === args.id),
+      )
+      .map((job) => (job.restartHold === undefined ? job : inspectBackgroundJob(job)));
     cliOutput({ jobs }, { command: 'session job list', operation: 'session.job.list' });
   },
 });

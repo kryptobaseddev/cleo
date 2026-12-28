@@ -7,8 +7,26 @@
  * @task T10131
  */
 
+import type { SessionJobInspection } from '@cleocode/contracts/operations/session.js';
 import { BOLD, DIM, GREEN, NC } from '../colors.js';
 import { formatLabel } from '../format-label.js';
+import { renderGeneric } from './generic.js';
+
+/**
+ * Render `cleo session job list`: the job ids, then why each held job waits and how to lift its hold.
+ *
+ * @task T16039
+ */
+export function renderJobList(data: Record<string, unknown>, quiet: boolean): string {
+  const lines = [renderGeneric(data, quiet)];
+  if (quiet) return lines.join('');
+  for (const job of (data['jobs'] as SessionJobInspection[] | undefined) ?? []) {
+    if (!job.restartHold) continue;
+    lines.push(`${BOLD}${job.id} on hold:${NC} ${job.restartHold.reason}`);
+    lines.push(`  ${DIM}Lift the hold:${NC} ${job.releaseCommand}`);
+  }
+  return lines.join('\n');
+}
 
 /** Render the CLI session wrapper, a session list or a flat session record. */
 export function renderSession(data: Record<string, unknown>, quiet: boolean): string {
