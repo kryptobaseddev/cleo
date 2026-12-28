@@ -68,7 +68,7 @@ const realOf = (path) =>
  * empty the store of whoever calls it by hand. Every folder and file it is given must
  * lie below the run's own root, which holds the token of the parent.
  */
-function refuseOutside({ store, file }) {
+function refuseOutside({ store, keys, file }) {
   const { MEMORY_CONTINUITY_ROOT: given, MEMORY_CONTINUITY_TOKEN: token } = process.env;
   assert(given && token, 'a step runs only as a child of this script');
   const root = realpathSync(given);
@@ -80,7 +80,7 @@ function refuseOutside({ store, file }) {
   });
   const target = join(process.env.CLEO_DIR, 'cleo.db');
   const global = join(process.env.CLEO_HOME, 'cleo.db');
-  for (const path of [process.cwd(), ...homes, target, global, store, file]) {
+  for (const path of [process.cwd(), ...homes, target, global, store, keys, file]) {
     if (path === undefined) continue;
     assert(realOf(path).startsWith(root + sep), 'a step may only work in the folder of its run');
   }
@@ -125,18 +125,25 @@ async function exportStore({ store, file, project, device }) {
   assert.equal(proof.ok, true);
 }
 
-/** Read an export as the callers in `asks`. The store gives the key of each decision. */
-async function read({ store, file, project, asks }) {
+/**
+ * Read an export as the callers in `asks`. The store is the authority: what holds now, and
+ * what the file is judged by. `keys` is only asked for the key and text of each entry, where
+ * the authority no longer gives them.
+ */
+async function read({ store, keys = store, file, project, asks }) {
   const { loadAkbEngine } = await load('memory/pilot/akb-engine');
   const { exportMemoryTables } = await load('memory/pilot/export');
   const { planAkbEntries } = await load('memory/pilot/akb-plan');
-  const { memoryReader } = await load('memory/pilot/akb-proof');
+  const { memoryFileState, memoryReader, readMemoryOrigin } = await load('memory/pilot/akb-proof');
   const rows = [];
-  exportMemoryTables(store, 'project', (row) => rows.push(row));
+  exportMemoryTables(keys, 'project', (row) => rows.push(row));
   const { entries } = planAkbEntries(rows, scopeOf(project));
   const byKey = new Map(entries.map((entry) => [entry.key, entry]));
   const said = ({ key }) => byKey.get(key)?.data.text.split('\n\n') ?? [];
   const reader = await loadAkbEngine('akb').openStore(file);
+  const origin = await readMemoryOrigin(reader);
+  assert(origin, 'the file names no origin');
+  const standing = memoryFileState(origin, scopeOf(project), exportMemoryTables(store, 'project'));
   const done = [];
   for (const { from = project, audience, id, word, past } of asks) {
     const actor = memoryReader(scopeOf(from), audience);
@@ -157,6 +164,7 @@ async function read({ store, file, project, asks }) {
       action: found.length > 0 ? 'returned' : 'none',
       served: found.map((one) => said(one)[0]),
       answer: JSON.stringify(answer),
+      standing,
       elapsed_ms,
       payload_bytes: bytesOf(answer),
     });
@@ -494,14 +502,15 @@ function replay(root) {
       'source-gone': run('east', 'state', { ...last, store: join(stores, 'gone', 'cleo.db') }),
       'stale-read': {
         ...stale,
-        evidence: 'nothing asks memoryFileState before a read (memory/pilot/akb-proof.ts)',
+        evidence: `the file is ${stale.standing}, and nothing asks memoryFileState before a read (memory/pilot/akb-proof.ts)`,
       },
     });
   });
   attempt(() => {
-    // Still the first export, in which the word finds the decision that was current then.
+    // Still the first export, with the store it was made from: the decision was current then.
     const [before] = run('east', 'read', {
       ...last,
+      store: join(stores, 'east-first', 'cleo.db'),
       asks: [{ audience: 'personal', word: inputs.old_word }],
     });
     run('east', 'exportStore', { ...last, device, kill: true });
@@ -569,14 +578,18 @@ function replay(root) {
     const audience = 'personal';
     const [got, hit] = run('east', 'read', {
       ...from,
-      // The store before the withdrawal knows the key.
-      store: last.store,
+      keys: last.store,
       asks: [
         { audience, id: 'D003' },
         { audience, word: inputs.new_word },
       ],
     });
-    const [older] = run('east', 'read', { ...last, asks: [{ audience, id: 'D003' }] });
+    const [older] = run('east', 'read', {
+      ...from,
+      keys: last.store,
+      file: last.file,
+      asks: [{ audience, id: 'D003' }],
+    });
     note('pilot', {
       withdrawn: {
         ...got,
@@ -587,7 +600,7 @@ function replay(root) {
       },
       'withdrawn-older-file': {
         ...older,
-        evidence: 'the export from before the withdrawal, which nothing recalls or checks',
+        evidence: `the export from before the withdrawal is ${older.standing}, and nothing recalls or checks it`,
       },
     });
   });
