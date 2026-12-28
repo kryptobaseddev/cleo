@@ -107,6 +107,27 @@ describe('the governed heavy-work recipe reaches every agent surface (T13134)', 
     expect(CT_ORCHESTRATOR).toContain('only with `cleo run --class server -- <cmd>`');
   });
 
+  it('names the remote runner only when the project declares one (T16289)', () => {
+    const root = mkdtempSync(join(tmpdir(), 'governed-heavy-'));
+    try {
+      mkdirSync(join(root, '.cleo'), { recursive: true });
+      writeFileSync(
+        join(root, '.cleo', 'project-context.json'),
+        JSON.stringify({ schemaVersion: '1.0.0', testing: { remoteCommand: 'tools/remote' } }),
+      );
+      const p = buildSpawnPrompt({
+        task: TASK,
+        protocol: 'implementation',
+        tier: 1,
+        projectRoot: root,
+      }).prompt;
+      expect(p).toContain('remote runner first: `tools/remote`');
+      expect(prompt('implementation', 1)).not.toContain('remote runner first');
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
   it("the spawn prompt runs the project's own build through cleo run (T14303)", () => {
     const root = mkdtempSync(join(tmpdir(), 'governed-heavy-'));
     try {

@@ -2,7 +2,7 @@
 name: ct-orchestrator
 description: "Pipeline-aware orchestration skill for managing complex workflows through subagent delegation. Use when the user asks to \"orchestrate\", \"orchestrator mode\", \"run as orchestrator\", \"delegate to subagents\", \"coordinate agents\", \"spawn subagents\", \"multi-agent workflow\", \"context-protected workflow\", \"agent farm\", \"HITL orchestration\", \"pipeline management\", or needs to manage complex workflows by delegating work to subagents while protecting the main context window. Enforces ORC-001 through ORC-009 constraints. Provider-neutral — works with any AI agent runtime."
 metadata:
-  version: 4.48.0
+  version: 4.49.0
   tier: core
   install: harness
   covers:
@@ -750,7 +750,8 @@ worker's task or session ends.
 
 A spawn prompt names the spawned project's own commands, read from its
 `.cleo/project-context.json` (`build.command`, `testing.command`), never
-another project's. `orchestrate.workerPolicy` in the project's `.cleo/config.json`
+another project's. When it declares `testing.remoteCommand`, workers run heavy
+work there first and use `cleo run` only when it cannot do the job (T16289). `orchestrate.workerPolicy` in the project's `.cleo/config.json`
 places full verification locally or in required CI and scopes local iteration
 checks; the composer includes the same resolved policy and project instructions
 at every tier and for every harness/backend. For example,
