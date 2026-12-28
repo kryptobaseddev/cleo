@@ -66,7 +66,7 @@ describe.skipIf(!existsSync(CLI))('project task verbs without a project (T16053)
       expect(before.total).toBe(1);
       const call = [verb, ...args.map((a) => (a === 'REF' ? ref : a))];
       const r = cleo(call);
-      expect(r.json, JSON.stringify(r.json)).toMatchObject({ success: false });
+      expect(r.json.error?.message, JSON.stringify(r.json)).toContain('Not inside a CLEO project');
       expect(r.status).not.toBe(0);
       expect(readdirSync(join(dir, 'empty'))).toEqual([]);
 
