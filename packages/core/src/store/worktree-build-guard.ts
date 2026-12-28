@@ -760,13 +760,32 @@ export function assertNoPendingMigrationsForWorktreeBuild(
   nativeDb: DatabaseSync,
   migrations: readonly MigrationMeta[],
 ): void {
+  assertSchemaChangesAllowed(nativeDb, 'Pending migrations', () =>
+    pendingMigrations(nativeDb, migrations),
+  );
+}
+
+/**
+ * Refuse when this build may not change the store's schema and there is a
+ * change to make. Call it before the first write.
+ *
+ * @param nativeDb - Store handle.
+ * @param what - What the changes are, for the refusal.
+ * @param changes - Names the changes due; read only for a refused store.
+ * @throws {WorktreeBuildSchemaError} naming the build, the store, the changes and the opt-in.
+ * @task T16107
+ */
+export function assertSchemaChangesAllowed(
+  nativeDb: DatabaseSync,
+  what: string,
+  changes: () => readonly string[],
+): void {
   const dbPath = nativeDb.location();
-  if (!dbPath) return;
-  const refusal = decisionFor(dbPath);
+  const refusal = dbPath ? decisionFor(dbPath) : null; // in-memory is always allowed
   if (refusal === null) return;
-  const pending = pendingMigrations(nativeDb, migrations);
-  if (pending.length === 0) return;
-  throw new WorktreeBuildSchemaError(`${refusal} Pending migrations: ${pending.join(', ')}.`);
+  const due = changes();
+  if (due.length === 0) return;
+  throw new WorktreeBuildSchemaError(`${refusal} ${what}: ${due.join(', ')}.`);
 }
 
 /** One applied set of migrations, as the audit file records it (T16107). */

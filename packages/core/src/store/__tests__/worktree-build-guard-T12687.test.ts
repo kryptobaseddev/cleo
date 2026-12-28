@@ -35,12 +35,14 @@ import { drizzle } from 'drizzle-orm/node-sqlite';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { createBackup } from '../../system/backup.js';
 import { _resetDualScopeDbCache, openDualScopeDbAtPath } from '../dual-scope-db.js';
+import { establishBrainSchema, getBrainDb } from '../memory-sqlite.js';
 import { ensureColumns, migrateSanitized, reconcileJournal } from '../migration-manager.js';
 import { runBracketedMigrations } from '../migration-runner.js';
 import { snapshotBeforePendingMigrations } from '../pre-repair-snapshot.js';
 import { resolveCorePackageMigrationsFolder } from '../resolve-migrations-folder.js';
 import { resetDbState } from '../sqlite.js';
 import { vacuumIntoBackupAll } from '../sqlite-backup.js';
+import { ensureSyncSchema } from '../sync/schema.js';
 import {
   ALLOW_WORKTREE_BUILD_MIGRATIONS_ENV,
   devBuildWorktree,
@@ -387,6 +389,7 @@ describe('T16107 — a candidate build is not a release', () => {
   ])('the real backups of an existing store are written: %s', async (_n, inWorktree, named) => {
     const env = await createTestDb();
     try {
+      await getBrainDb(env.tempDir); // every lineage of the store is current
       resetDbState();
       const store = realpathSync(join(env.cleoDir, 'cleo.db'));
       setWorktreeBuildGuardForTests({
@@ -410,40 +413,78 @@ describe('T16107 — a candidate build is not a release', () => {
     }
   });
 
-  it('a candidate refuses before the open pass writes anything to a store that needs a migration', async () => {
+  /** Forget the newest migration of a lineage, as in a store written by an older build. */
+  function forgetNewest(seed: DatabaseSync, lineageName: string): void {
+    const newest = readdirSync(resolveCorePackageMigrationsFolder(lineageName))
+      .filter((f) => /^\d{14}_/.test(f))
+      .sort()
+      .at(-1);
+    expect(
+      seed.prepare('DELETE FROM "__drizzle_migrations" WHERE name = ?').run(newest ?? '').changes,
+    ).toBe(1);
+  }
+  /** Run `act` on an open handle of the store, then close it. */
+  const onHandle = (act: (native: DatabaseSync) => void) => async (store: string) => {
+    const native = new DatabaseSync(store);
+    try {
+      act(native);
+    } finally {
+      native.close();
+    }
+  };
+  const openProject = (store: string) => openDualScopeDbAtPath('project', store);
+
+  it.each<[string, (seed: DatabaseSync) => void, (store: string) => Promise<unknown>]>([
+    [
+      'an old store, before the open pass creates its first tables',
+      (seed) => {
+        seed.exec('DROP TABLE cleo_trigger_suspend');
+        seed.exec('DROP TABLE _writer_leases');
+        seed.exec('DROP TABLE _writer_queue');
+        forgetNewest(seed, 'drizzle-cleo-project');
+      },
+      openProject,
+    ],
+    [
+      'a current store whose owned trigger differs',
+      (seed) => seed.exec('DROP TRIGGER tasks_tasks_lease_iso_insert'),
+      openProject,
+    ],
+    [
+      'a pending brain migration',
+      (seed) => forgetNewest(seed, 'drizzle-brain'),
+      (store) => onHandle((native) => establishBrainSchema(native, store))(store),
+    ],
+    ['pending sync migrations', () => {}, onHandle((native) => ensureSyncSchema(native))],
+  ])('a candidate changes nothing in a store that is not named: %s', async (_n, prepare, act) => {
     const env = await createTestDb();
     try {
+      await getBrainDb(env.tempDir); // every lineage of the store is current
       const store = join(realpathSync(env.cleoDir), 'older', 'cleo.db');
       mkdirSync(dirname(store));
       const current = new DatabaseSync(join(env.cleoDir, 'cleo.db'));
       current.exec(`VACUUM INTO '${store}'`);
       current.close();
       const seed = new DatabaseSync(store);
-      seed.exec('DROP TABLE cleo_trigger_suspend'); // an older store: the open pass creates it first
-      const newest = readdirSync(resolveCorePackageMigrationsFolder('drizzle-cleo-project'))
-        .filter((f) => /^\d{14}_/.test(f))
-        .sort()
-        .at(-1);
-      expect(
-        seed.prepare('DELETE FROM "__drizzle_migrations" WHERE name = ?').run(newest ?? '').changes,
-      ).toBe(1);
-      const shape = () =>
-        JSON.stringify([
-          seed.prepare('SELECT type, name, sql FROM sqlite_master ORDER BY type, name').all(),
-          seed.prepare('SELECT hash FROM "__drizzle_migrations" ORDER BY hash').all(),
-        ]);
-      const before = shape();
-      setWorktreeBuildGuardForTests({
-        provenance: { linkedWorktree: null, release: false },
-        env: {},
-        honourTestSandbox: false,
-        tempRoots: [],
-      });
-      await expect(openDualScopeDbAtPath('project', store)).rejects.toThrow(
-        E_WORKTREE_BUILD_SCHEMA,
-      );
-      expect(shape()).toBe(before);
-      seed.close();
+      try {
+        prepare(seed);
+        const shape = () =>
+          JSON.stringify([
+            seed.prepare('SELECT type, name, sql FROM sqlite_master ORDER BY type, name').all(),
+            seed.prepare('SELECT hash FROM "__drizzle_migrations" ORDER BY hash').all(),
+          ]);
+        const before = shape();
+        setWorktreeBuildGuardForTests({
+          provenance: { linkedWorktree: null, release: false },
+          env: {},
+          honourTestSandbox: false,
+          tempRoots: [],
+        });
+        await expect(act(store)).rejects.toThrow(E_WORKTREE_BUILD_SCHEMA);
+        expect(shape() === before).toBe(true);
+      } finally {
+        seed.close();
+      }
     } finally {
       setWorktreeBuildGuardForTests(null);
       await env.cleanup();
