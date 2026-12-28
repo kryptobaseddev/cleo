@@ -15,6 +15,7 @@
  * @module memory/pilot/akb-proof
  */
 
+import { isDeepStrictEqual } from 'node:util';
 import type { AkbActor, AkbReader } from '@cleocode/contracts/memory/akb-engine.js';
 import type {
   MemoryAkbEntry,
@@ -36,6 +37,18 @@ import { cellsDigest, readRowLine, rowLine } from './export.js';
 /** The last moment AKB knows: an entry that ends then has no end. */
 const NO_END = '9999-12-31T23:59:59.999Z';
 
+/** The tables an export fills. AKB's own hashes cover the log, the references and the schema. */
+const FILLED = new Set([
+  'akb_schema',
+  'akb_entry',
+  'akb_successor',
+  'akb_changeset',
+  'akb_revision',
+  'akb_publication',
+  'akb_reference',
+  'akb_event',
+]);
+
 /** One entry as the file holds it now. */
 interface StoredEntry {
   readonly kind: string;
@@ -46,6 +59,20 @@ interface StoredEntry {
   readonly plain: boolean;
   readonly periods: ReadonlyArray<readonly [from: string, to: string]>;
   readonly successor?: string;
+  /** Every revision, the older ones included. */
+  readonly revisions: number;
+  /** Periods that were taken back. Being replaced takes back one. */
+  readonly retired: number;
+}
+
+/** Everything an AKB file holds. */
+interface Holdings {
+  /** Every published entry, by space and key. */
+  readonly entries: ReadonlyMap<string, StoredEntry>;
+  /** The names of the entries that are not published, which no reader is shown. */
+  readonly unpublished: readonly string[];
+  /** Rows that belong to no entry, or that no export writes. */
+  readonly stray: readonly MemoryRowFinding[];
 }
 
 /**
@@ -65,8 +92,33 @@ export const memoryReader = (
   spaces: [memorySpace(scope), 'main'],
 });
 
-/** Every entry that says something, by space and key. */
-async function storedEntries(reader: AkbReader): Promise<Map<string, StoredEntry>> {
+/** The changes that say something else than the entry they made, or made none. */
+function strayChanges(
+  changes: ReadonlyArray<Record<string, string | number | null>>,
+  entries: Holdings['entries'],
+): MemoryRowFinding[] {
+  const made = new Set<string>();
+  return changes.flatMap(({ id, status, undone_seq, ops }) => {
+    const [op, ...more]: Record<string, unknown>[] = JSON.parse(String(ops));
+    const name = `${op?.space}/${op?.key}`;
+    const entry = entries.get(name);
+    const fits =
+      entry !== undefined &&
+      status === 'published' &&
+      undone_seq === null &&
+      more.length === 0 &&
+      !made.has(name) &&
+      op?.title === entry.title &&
+      op?.audience === entry.audience &&
+      isDeepStrictEqual(op?.data, entry.data);
+    made.add(name);
+    const reason = 'is a change that made no entry, or not as it stands';
+    return fits ? [] : [{ table: 'akb_changeset', key: [String(id)], reason }];
+  });
+}
+
+/** Read everything the file holds, also what no reader is shown. */
+async function readHoldings(reader: AkbReader): Promise<Holdings> {
   const { tables } = await reader.dump();
   const names = new Map<unknown, string>();
   for (const { id, space, key } of tables.akb_entry ?? []) names.set(id, `${space}/${key}`);
@@ -75,22 +127,32 @@ async function storedEntries(reader: AkbReader): Promise<Map<string, StoredEntry
     if (retired_seq === null) successors.set(entry_id, names.get(successor_id));
   }
   const periods = new Map<unknown, Array<readonly [string, string]>>();
+  const retired = new Map<unknown, number>();
   for (const { entry_id, valid_from, valid_to, retired_seq } of tables.akb_publication ?? []) {
-    if (retired_seq !== null) continue;
+    if (retired_seq !== null) {
+      retired.set(entry_id, (retired.get(entry_id) ?? 0) + 1);
+      continue;
+    }
     const others = periods.get(entry_id) ?? [];
     periods.set(entry_id, [...others, [String(valid_from), String(valid_to)]]);
   }
   const newest = new Map<unknown, Record<string, string | number | null>>();
+  const revisions = new Map<unknown, number>();
   for (const revision of tables.akb_revision ?? []) {
+    revisions.set(revision.entry_id, (revisions.get(revision.entry_id) ?? 0) + 1);
     const other = newest.get(revision.entry_id);
     if (!other || Number(other.rev) < Number(revision.rev)) newest.set(revision.entry_id, revision);
   }
-  const stored = new Map<string, StoredEntry>();
-  for (const { id, kind } of tables.akb_entry ?? []) {
-    const [name, revision, applies] = [names.get(id), newest.get(id), periods.get(id)];
-    if (name === undefined || !revision || !applies) continue;
+  const entries = new Map<string, StoredEntry>();
+  const unpublished: string[] = [];
+  for (const { id, kind, space, key } of tables.akb_entry ?? []) {
+    const [name, revision, applies] = [`${space}/${key}`, newest.get(id), periods.get(id)];
+    if (!revision || !applies) {
+      unpublished.push(name);
+      continue;
+    }
     const successor = successors.get(id);
-    stored.set(name, {
+    entries.set(name, {
       kind: String(kind),
       title: String(revision.title),
       audience: String(revision.audience),
@@ -98,9 +160,16 @@ async function storedEntries(reader: AkbReader): Promise<Map<string, StoredEntry
       plain: revision.tags === '[]' && revision.pinned === 0 && revision.layer === 0,
       periods: applies,
       ...(successor === undefined ? {} : { successor }),
+      revisions: revisions.get(id) ?? 0,
+      retired: retired.get(id) ?? 0,
     });
   }
-  return stored;
+  const stray = strayChanges(tables.akb_changeset ?? [], entries);
+  for (const [table, { length }] of Object.entries(tables)) {
+    if (FILLED.has(table) || length === 0) continue;
+    stray.push({ table, key: [], reason: `holds ${length} rows that no export writes` });
+  }
+  return { entries, unpublished, stray };
 }
 
 /** The source row an entry holds; none when what it holds is no row. */
@@ -125,7 +194,8 @@ function heldRow({ data }: StoredEntry): MemoryCarriedRow | undefined {
  * @task T16181
  */
 export async function takeBackMemoryRows(reader: AkbReader): Promise<MemoryCarriedRow[]> {
-  return [...(await storedEntries(reader)).values()].flatMap((entry) => heldRow(entry) ?? []);
+  const { entries } = await readHoldings(reader);
+  return [...entries.values()].flatMap((entry) => heldRow(entry) ?? []);
 }
 
 /** The columns in which two rows differ, in the type or the value. */
@@ -156,6 +226,8 @@ function differences(entry: MemoryAkbEntry, stored: StoredEntry, space: string):
       ? []
       : ['applies at another time']),
     ...(stored.successor === heir ? [] : ['leads to another successor']),
+    ...(stored.revisions === 1 ? [] : [`has ${stored.revisions} revisions, not one`]),
+    ...(stored.retired <= (heir ? 1 : 0) ? [] : ['applied at another time before']),
     ...(stored.audience === entry.audience
       ? []
       : [`is for ${stored.audience} readers, not ${entry.audience} ones`]),
@@ -197,6 +269,7 @@ async function wrongReaders(
  * @param scope - The store the snapshot was taken from.
  * @param source - The snapshot's report, and the plan made from its rows.
  * @returns Every row that is missing, changed or extra, each once, by its key and never by content.
+ *   Older revisions, unpublished entries and changes that wait are found too, though no reader is shown them.
  * @example
  * ```ts
  * const { ok, changed } = await proveMemoryAkb(reader, scope, { report, plan });
@@ -219,7 +292,7 @@ export async function proveMemoryAkb(
 
   const space = memorySpace(scope);
   const now = new Date().toISOString();
-  const stored = await storedEntries(reader);
+  const { entries: stored, unpublished, stray } = await readHoldings(reader);
   const copies = new Map<string, string[]>();
   for (const entry of stored.values()) {
     const row = heldRow(entry);
@@ -236,7 +309,8 @@ export async function proveMemoryAkb(
     const found = stored.get(name);
     const at = { table: entry.row.table, key: entry.id };
     if (!found) {
-      missing.push({ ...at, reason: 'is not in the file' });
+      const there = unpublished.includes(name);
+      missing.push({ ...at, reason: there ? 'is not published' : 'is not in the file' });
       continue;
     }
     const wrong = [
@@ -250,6 +324,12 @@ export async function proveMemoryAkb(
     const table = heldRow(entry)?.table ?? 'akb_entry';
     extra.push({ table, key: [name], reason: 'has no source row that the plan carries' });
   }
+  for (const name of unpublished) {
+    if (planned.has(name)) continue;
+    const reason = 'has no source row that the plan carries, and is not published';
+    extra.push({ table: 'akb_entry', key: [name], reason });
+  }
+  extra.push(...stray);
 
   const tables: Record<string, MemoryTableProof> = {};
   for (const { table, carried } of report.tables) {

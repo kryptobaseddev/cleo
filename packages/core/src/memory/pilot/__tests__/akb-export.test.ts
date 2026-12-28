@@ -420,23 +420,71 @@ describe('the proof', () => {
     expect(proof.extra).toMatchObject([{ table: held.table }]);
   }, 120_000);
 
-  it('names a tag, a pin and an override that no export sets', async () => {
-    const source = sourceOf(copyOf('project'));
-    const proof = await prove(source, source.plan.entries, (reader) => {
+  type Tables = Awaited<ReturnType<AkbReader['dump']>>['tables'];
+  /** Prove a true file, of which the proof is shown something else. */
+  function proveAltered(source: Source, alter: (tables: Tables) => void) {
+    return prove(source, source.plan.entries, (reader) => {
       const dump = reader.dump.bind(reader);
       vi.spyOn(reader, 'dump').mockImplementation(async () => {
         const copy = await dump();
-        const [tagged, pinned, override] = copy.tables['akb_revision'] ?? [];
-        Object.assign(tagged ?? {}, { tags: '["x"]' });
-        Object.assign(pinned ?? {}, { pinned: 1 });
-        Object.assign(override ?? {}, { layer: 1 });
+        alter(copy.tables);
         return copy;
       });
+    });
+  }
+
+  it('names a tag, a pin and an override that no export sets', async () => {
+    const proof = await proveAltered(sourceOf(copyOf('project')), (tables) => {
+      const [tagged, pinned, override] = tables['akb_revision'] ?? [];
+      Object.assign(tagged ?? {}, { tags: '["x"]' });
+      Object.assign(pinned ?? {}, { pinned: 1 });
+      Object.assign(override ?? {}, { layer: 1 });
     });
     expect(proof).toMatchObject({ ok: false, missing: [], extra: [] });
     expect(proof.changed.map(({ reason }) => reason)).toEqual(
       Array(3).fill('has a tag, a pin or an override'),
     );
+  }, 120_000);
+
+  it('names an entry that was never published, a change that waits and a report', async () => {
+    const proof = await proveAltered(sourceOf(copyOf('project')), (tables) => {
+      const [entry, revision, change] = ['akb_entry', 'akb_revision', 'akb_changeset'].map(
+        (table) => tables[table]?.[0],
+      );
+      tables['akb_entry']?.push({ ...entry, id: 'extra', space: 'main', key: 'extra.entry' });
+      tables['akb_revision']?.push({ ...revision, id: 'extra', entry_id: 'extra' });
+      tables['akb_changeset']?.push({ ...change, id: 'waits', status: 'pending' });
+      const ops = JSON.stringify([{ op: 'retire', space: 'main', key: 'gone', base: 1 }]);
+      tables['akb_changeset']?.push({ ...change, id: 'retires', ops });
+      tables['akb_signal']?.push({ id: 'report' });
+    });
+    expect(proof).toMatchObject({ ok: false, missing: [], changed: [] });
+    expect(proof.extra.map(({ table, key }) => [table, ...key])).toEqual([
+      ['akb_entry', 'main/extra.entry'],
+      ['akb_changeset', 'waits'],
+      ['akb_changeset', 'retires'],
+      ['akb_signal'],
+    ]);
+  }, 120_000);
+
+  it('names an older revision with another text, and a period that was taken back', async () => {
+    const source = sourceOf(copyOf('project'));
+    const [older, moved] = source.plan.entries.filter(({ successor }) => successor === undefined);
+    if (!older || !moved) throw new Error('the synthetic store has no two such rows');
+    const proof = await proveAltered(source, (tables) => {
+      const idFor = ({ key }: MemoryAkbEntry) =>
+        tables['akb_entry']?.find((entry) => entry['key'] === key)?.['id'];
+      const of = (table: string, entry: MemoryAkbEntry) =>
+        tables[table]?.find((row) => row['entry_id'] === idFor(entry));
+      const data = JSON.stringify({ text: 'another text' });
+      tables['akb_revision']?.push({ ...of('akb_revision', older), id: 'older', rev: 0, data });
+      tables['akb_publication']?.push({ ...of('akb_publication', moved), id: 'x', retired_seq: 9 });
+    });
+    expect(proof).toMatchObject({ ok: false, missing: [], extra: [] });
+    expect(proof.changed).toEqual([
+      { table: older.row.table, key: older.id, reason: 'has 2 revisions, not one' },
+      { table: moved.row.table, key: moved.id, reason: 'applied at another time before' },
+    ]);
   }, 120_000);
 });
 
