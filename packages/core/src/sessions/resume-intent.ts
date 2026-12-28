@@ -169,9 +169,14 @@ export function holdQuote(text: string): string {
  * Keep the original position for tasks.show, even with blank trailing entries.
  * @param notesJson - Stored task note history, oldest first.
  * @param handoffNote - 1-based position of the saved handoff, included when later notes follow it.
+ * @param besides - 1-based positions of saves shown beside that handoff. They are never its later notes (T16164).
  * @returns The preview and its exclusive page boundary, or null without a usable note.
  */
-export function latestTaskNote(notesJson: string | null, handoffNote = 0) {
+export function latestTaskNote(
+  notesJson: string | null,
+  handoffNote = 0,
+  besides: readonly number[] = [],
+) {
   let notes: unknown = [];
   try {
     notes = JSON.parse(notesJson ?? '[]');
@@ -179,7 +184,10 @@ export function latestTaskNote(notesJson: string | null, handoffNote = 0) {
     return null;
   }
   if (!Array.isArray(notes)) return null;
-  const index = notes.findLastIndex((n) => typeof n === 'string' && n.trim() !== '');
+  const own = (_: unknown, i: number) => !besides.includes(i + 1);
+  const index = notes.findLastIndex(
+    (n, i) => typeof n === 'string' && n.trim() !== '' && own(n, i),
+  );
   if (index < 0) return null;
   const last: string = notes[index];
   const stamped = /^(\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}) UTC: ([\s\S]*)$/.exec(last);
@@ -195,13 +203,17 @@ export function latestTaskNote(notesJson: string | null, handoffNote = 0) {
     entry,
     beforeNote: index + 1,
     total: notes.length,
+    ...(notes.some((n, i) => i > index && own(n, i)) && { blankTail: true as const }),
     last,
     ...(checkpoint >= 0 &&
       checkpoint < index && {
         checkpoint: String(notes[checkpoint]),
         checkpointBeforeNote: checkpoint + 1,
         // Bound extra allocation independently of the size of the entire note history.
-        prior: index - checkpoint < 20 ? (notes.slice(checkpoint, index) as unknown[]) : undefined,
+        prior:
+          index - checkpoint < 20
+            ? (notes.slice(0, index).filter((n, i) => i >= checkpoint && own(n, i)) as unknown[])
+            : undefined,
       }),
   };
 }
