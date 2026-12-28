@@ -95,7 +95,13 @@ import {
   underHeldKeys,
   underLaterKeys,
 } from '../collision-settle.js';
-import { recordConflictOnce, recordConflicts, resolveHeldConflicts } from '../conflicts.js';
+import {
+  heldRefusals,
+  recordConflictOnce,
+  recordConflicts,
+  reopenIndexRefusals,
+  resolveHeldConflicts,
+} from '../conflicts.js';
 import {
   clearFieldLeaves,
   type FieldFrontier,
@@ -2608,6 +2614,15 @@ export function applyStagedTxns(db: DatabaseSync, opts: ApplyStagedOptions): App
     opts.numberReport?.(db, NUMBERS_SINCE) ?? { renumbered: [], waiting: [] };
   const known = new Set(report().renumbered.map((r) => `${r.from}>${r.to}`));
   reopenRefusedSchema(db, opts.stream);
+  reopenIndexRefusals(db, opts.stream, (parts) =>
+    markTxns(db, parts, 'staged', { nowIso: new Date(now()).toISOString() }),
+  );
+  const refused = heldRefusals(db, opts.stream);
+  /** The rest of a transaction with a refused op was applied then: only that op has a turn. */
+  const onlyRefused = (st: StagedTxn): StagedTxn => {
+    const ops = refused.get(`${st.key.seq}:${st.key.txnIdx}`);
+    return ops ? { ...st, txn: { ...st.txn, ops: st.txn.ops.filter((_, i) => ops.has(i)) } } : st;
+  };
   inheritRetiredTxns(db, opts.scope, opts.replica);
   opts.seal?.();
   const sequencingOn = hasTable(db, '_sync_sequenced');
@@ -2639,7 +2654,7 @@ export function applyStagedTxns(db: DatabaseSync, opts: ApplyStagedOptions): App
       const prepare = (st: StagedTxn) =>
         followUidAliases(
           db,
-          withOpenedSecrets(withoutLocalColumns(st, defs), defs, opts.secrets),
+          withOpenedSecrets(withoutLocalColumns(onlyRefused(st), defs), defs, opts.secrets),
           defs,
         );
       let staged: StagedTxn[] = [];

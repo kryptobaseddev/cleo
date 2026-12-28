@@ -14,7 +14,7 @@ import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import type { DatabaseSync } from 'node:sqlite';
-import { LedgerActor, LedgerOp, type LedgerTxn } from '@cleocode/contracts/ledger';
+import { LedgerActor, LedgerOp, LedgerTxn } from '@cleocode/contracts/ledger';
 import { SYNC_SCHEMA_VERSION } from '@cleocode/contracts/sync-schema.js';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { drainWarnings } from '../../../../output.js';
@@ -594,10 +594,26 @@ describe('devices that allocated the same T number offline (T16060)', () => {
     const fb = await addChild(b, 'beta');
     const [win, lose, title] = fa < fb ? [a, b, 'beta'] : [b, a, 'alpha'];
     push(lose);
+    // A third device that has the losing task first names the same device.
+    const third = await device('c');
+    sync(third);
+    push(win);
+    expect(sync(third).numbers?.waiting).toEqual([
+      expect.objectContaining({ id: 'T002', own: false, device: `dev-${lose.id.slice(4, 8)}` }),
+    ]);
     // The winner's device has the other task waiting, and says which.
     expect(sync(win).numbers?.waiting).toEqual([
-      expect.objectContaining({ id: 'T002', title, own: false }),
+      expect.objectContaining({
+        id: 'T002',
+        title,
+        own: false,
+        device: `dev-${lose.id.slice(4, 8)}`,
+      }),
     ]);
+    const waits = numberReportLines(numberReport(win.db, '1970-01-01')).join();
+    expect(waits).toContain(
+      `Device dev-${lose.id.slice(4, 8)} must give its T002 a new number: update CLEO`,
+    );
     const given = sync(lose).numbers;
     const moved = all(lose, `SELECT id FROM tasks_tasks WHERE title = '${title}'`)[0]?.id as string;
     expect(given).toEqual({ renumbered: [{ from: 'T002', to: moved, title }], waiting: [] });
@@ -945,6 +961,123 @@ function strand(d: Device, table = 'tasks_tasks'): void {
   });
   d.db.exec('COMMIT');
 }
+
+/**
+ * Leave the device as a release before T16060 left it: its UNIQUE index refused
+ * the op on `uid`, the rest of that transaction applied, and it was done with it.
+ */
+function refuse(d: Device, uid: string, columns: string): void {
+  stage(d);
+  const at = "seq = (SELECT max(i.seq) FROM _sync_inbox i WHERE i.status = 'staged')";
+  const row = all(d, `SELECT txn_json AS txn FROM _sync_inbox WHERE ${at}`)[0] as { txn: string };
+  const txn = LedgerTxn.parse(JSON.parse(row.txn));
+  const op = txn.ops.findIndex((o) => o.u === uid);
+  expect(op, 'the last transaction does not write the row').toBeGreaterThanOrEqual(0);
+  const set = (text: string): unknown =>
+    d.db
+      .prepare('UPDATE _sync_inbox SET txn_json = ? WHERE seq = ? AND txn_idx = 0')
+      .run(text, d.cursor);
+  set(JSON.stringify({ ...txn, ops: txn.ops.filter((_, i) => i !== op) }));
+  pull(d);
+  set(row.txn);
+  d.db.exec(
+    `UPDATE _sync_inbox SET status = 'conflict' WHERE seq = ${d.cursor};
+     INSERT INTO _sync_conflict (stream, seq, txn_idx, op_idx, kind, tbl, uid, columns_json, rule,
+         resolution, op_hlc, origin, created_at)
+       VALUES ('${STREAM}', ${d.cursor}, 0, ${op}, 'guard', '${txn.ops[op]?.t}', '${uid}', '[]',
+         'UNIQUE constraint failed: ${columns}', 'op-voided', '${txn.ops[op]?.h}', '${txn.txn.split(':')[0]}',
+         '2026-12-28T00:00:00.000Z')`,
+  );
+}
+
+/**
+ * The refusal is written by hand here. The real thing was checked outside the
+ * repo: random edits were run with the code of v2026.12.19 until its pull
+ * stopped, and the stores were continued with this code. Of 24 such groups, 5
+ * held a refused write; they stayed different before T16168 and end equal now,
+ * as do 20 more groups picked because they held one.
+ */
+describe('a write an earlier release refused comes back after the upgrade (T16168)', () => {
+  const PLACE = 'tasks_task_acceptance_criteria.task_id, tasks_task_acceptance_criteria.ordinal';
+  const add = (uid: string, ordinal: number, fp: string): string =>
+    `INSERT INTO tasks_task_acceptance_criteria (id, task_id, ordinal, text, kind, uid, birth_fp)
+       VALUES ('ac-${uid}', 'T1000', ${ordinal}, '${uid}', 'text', '${uid}', '${fp}');`;
+  const places = (d: Device): string[] => listOf(d, 'T1000').map((r) => `${r.uid} ${r.ordinal}`);
+  /** a and b both gave place 2; b refused a's criterion 'theirs' and kept its own, 'mine'. */
+  async function refused(theirs: string, mine: string): Promise<[Device, Device]> {
+    const [a, b] = [await device('a'), await device('b')];
+    write(
+      a,
+      `INSERT INTO tasks_tasks (id, title, type, status, priority) VALUES ('T1000', 'list', 'epic', 'pending', 'medium');
+       ${add('one', 1, 'fp-one')}`,
+    );
+    for (const d of [a, b, a]) sync(d);
+    write(b, add('mine', 2, mine));
+    write(
+      a,
+      `${add('theirs', 2, theirs)} UPDATE tasks_tasks SET title = 'by a' WHERE id = 'T1000'`,
+    );
+    push(a);
+    refuse(b, 'theirs', PLACE);
+    expect(places(b)).toEqual(['one 1', 'mine 2']);
+    return [a, b];
+  }
+
+  for (const [theirs, mine, order] of [
+    ['fp-1', 'fp-2', ['one 1', 'theirs 2', 'mine 3']],
+    ['fp-2', 'fp-1', ['one 1', 'mine 2', 'theirs 3']],
+  ] as const) {
+    it(`${order[1]} keeps the place, on both devices`, async () => {
+      const [a, b] = await refused(theirs, mine);
+      write(b, "UPDATE tasks_tasks SET title = 'later, by b' WHERE id = 'T1000'");
+      quiet([b, a]);
+      for (const d of [a, b]) {
+        expect(places(d)).toEqual(order);
+        expect(all(d, 'SELECT title FROM tasks_tasks')).toEqual([{ title: 'later, by b' }]);
+        expect(listConflicts(d.db, { open: true }).filter((c) => c.kind === 'guard')).toEqual([]);
+      }
+    });
+  }
+
+  it('also when its own device has moved or deleted it since', async () => {
+    for (const [since, order] of [
+      [
+        "UPDATE tasks_task_acceptance_criteria SET ordinal = 5 WHERE uid = 'theirs'",
+        ['one 1', 'mine 2', 'theirs 5'],
+      ],
+      ["DELETE FROM tasks_task_acceptance_criteria WHERE uid = 'theirs'", ['one 1', 'mine 2']],
+    ] as const) {
+      published = [];
+      rmSync(join(dir, 'a'), { recursive: true, force: true });
+      rmSync(join(dir, 'b'), { recursive: true, force: true });
+      _resetDualScopeDbCache();
+      const [a, b] = await refused('fp-1', 'fp-2');
+      write(a, since);
+      quiet([a, b]);
+      for (const d of [a, b]) {
+        expect(places(d)).toEqual(order);
+        expect(all(d, "SELECT 1 FROM _sync_inbox WHERE status IN ('staged', 'pending')")).toEqual(
+          [],
+        );
+        expect(listConflicts(d.db, { open: true }).filter((c) => c.kind === 'guard')).toEqual([]);
+      }
+    }
+  });
+
+  it('a write that is refused again stays refused, and is not tried a third time', async () => {
+    const [a, b] = await refused('fp-1', 'fp-2');
+    b.db.exec(
+      `CREATE TRIGGER no_more BEFORE INSERT ON tasks_task_acceptance_criteria WHEN NEW.uid = 'theirs'
+         BEGIN SELECT RAISE(ABORT, 'UNIQUE constraint failed: again'); END`,
+    );
+    for (let round = 0; round < 3; round++) for (const d of [b, a]) sync(d);
+    const guards = listConflicts(b.db).filter((c) => c.kind === 'guard');
+    expect(guards.map((c) => [c.rule, c.resolvedAt === null])).toEqual([
+      [`UNIQUE constraint failed: ${PLACE}`, false],
+      ['UNIQUE constraint failed: again', true],
+    ]);
+  });
+});
 
 describe('a store an earlier release left stuck recovers on its next syncs (T16060)', () => {
   it('a pull that failed on a taken place applies everything on the next sync', async () => {
