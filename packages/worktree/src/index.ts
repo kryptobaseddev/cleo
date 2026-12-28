@@ -120,6 +120,8 @@ export {
   unprovenContent,
   /** A worker report's path relative to its checkout root (T14694). */
   WORKER_REPORT_PATH,
+  /** Why `worktree.holdRemoval` keeps a project's worktrees and branches (T16296). */
+  worktreeRemovalHeld,
 } from './worktree-dispose.js';
 export { runProjectWorktreeHooks, runWorktreeHooks } from './worktree-hooks.js';
 export { applyIncludePatterns, loadWorktreeIncludePatterns } from './worktree-include.js';

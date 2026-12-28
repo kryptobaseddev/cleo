@@ -32,6 +32,7 @@ import {
   isCleoProvisionedWorktree,
   locateTaskWorktree,
   WORKTREE_LIFECYCLE_AUDIT_FILE,
+  worktreeRemovalHeld,
 } from '@cleocode/worktree';
 import { shellQuoteAlways } from '../lib/shell-quote.js';
 import { resolveAuditActor } from '../store/sync/write-actor.js';
@@ -709,7 +710,8 @@ export function completeAgentWorktreeViaMerge(
       upstream.kind === 'landed' &&
       pruneResult !== null &&
       !branchDeleted &&
-      !existsSync(worktreePath)
+      !existsSync(worktreePath) &&
+      worktreeRemovalHeld(projectRoot) === null
     ) {
       branchDeleted = gitSilent(['branch', '-D', branch], gitRoot);
     }

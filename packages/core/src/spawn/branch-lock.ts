@@ -58,6 +58,7 @@ import {
   locateTaskWorktree,
   pruneWorktrees,
   readWorktreeProvisioning,
+  worktreeRemovalHeld,
 } from '@cleocode/worktree';
 import { resolveAuditActor } from '../store/sync/write-actor.js';
 import { resolveSpawnLockHolder } from './worktree-lock-holder.js';
@@ -374,7 +375,8 @@ export function pruneWorktree(
       taskId,
       status: 'skipped',
       worktreeRemoved: false,
-      branchDeleted: deleteBranchWithoutNewCommits(gitRoot, branch),
+      branchDeleted:
+        worktreeRemovalHeld(projectRoot) === null && deleteBranchWithoutNewCommits(gitRoot, branch),
       wasDirty: false,
     };
   }

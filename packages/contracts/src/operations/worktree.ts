@@ -716,6 +716,11 @@ export interface DisposeWorktreeOptions {
    * dependents and evidence guard still keeps the worktree.
    */
   force?: boolean;
+  /**
+   * Someone asked for this one worktree (`cleo worktree destroy`, or a spawn undoing its own):
+   * the `worktree.holdRemoval` setting does not keep it (T16296).
+   */
+  requested?: boolean;
   /** Report what would happen; never write, archive or remove. */
   dryRun?: boolean;
   /**

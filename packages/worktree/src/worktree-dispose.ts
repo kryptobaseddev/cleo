@@ -56,6 +56,7 @@ import type {
 } from '@cleocode/contracts';
 import {
   boundedExecOptions,
+  getGlobalConfigPath,
   isWorkerMcpClaudeSettings,
   WORKER_MCP_CLAUDE_IGNORE,
   WORKER_MCP_CODEX_IGNORE,
@@ -855,6 +856,29 @@ function removeCheckout(gitRoot: string, worktreePath: string): boolean {
 }
 
 /**
+ * Why `worktree.holdRemoval` keeps this project's worktrees and branches, or `null` when it
+ * does not (T16296). The project's config and the global one are read; either one holds, and
+ * one that exists but cannot be read holds too, since it may say so.
+ *
+ * @param projectRoot - The main checkout.
+ * @returns The reason, naming the file, or `null`.
+ */
+export function worktreeRemovalHeld(projectRoot: string): string | null {
+  for (const file of [join(projectRoot, '.cleo', 'config.json'), getGlobalConfigPath()]) {
+    try {
+      const config: { worktree?: { holdRemoval?: unknown } } | null = JSON.parse(
+        readFileSync(file, 'utf8'),
+      );
+      if (config?.worktree?.holdRemoval === true) return `worktree.holdRemoval is on in ${file}`;
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException).code === 'ENOENT') continue;
+      return `${file} could not be read, so worktree.holdRemoval may be on`;
+    }
+  }
+  return null;
+}
+
+/**
  * Dispose of a worktree with per-item proof that nothing is lost (T13924).
  * See the module comment for the proof; this is the only function that
  * deletes a worktree.
@@ -940,6 +964,13 @@ function disposeChecked(opts: DisposeWorktreeOptions, releaseLock: boolean): Dis
   }
   if (opts.dryRun === true || opts.probe === true) {
     return { worktreePath, removed: false, ...(unpreserved !== null ? { unpreserved } : {}) };
+  }
+  if (opts.requested !== true) {
+    // The caller's root can be a linked worktree without the config, so both are asked.
+    const held =
+      worktreeRemovalHeld(projectRoot) ??
+      (repo === null ? null : worktreeRemovalHeld(repo.mainCheckout));
+    if (held !== null) return keep(`held: ${held}`);
   }
 
   let archive: WorktreeArchiveReceipt | undefined;
@@ -1075,6 +1106,7 @@ export function disposeOwnedWorktree(
             ...(opts.projectRoot !== undefined ? { projectRoot: opts.projectRoot } : {}),
             taskId: opts.taskId,
             reason: opts.reason,
+            requested: true,
             ...(opts.force !== undefined ? { force: opts.force } : {}),
             ...(opts.inUse ? { inUse: opts.inUse } : {}),
           },

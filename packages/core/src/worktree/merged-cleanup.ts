@@ -47,6 +47,7 @@ import {
   pruneWorktreeRegistry,
   readWorktreeTaskLock,
   unprovenContent,
+  worktreeRemovalHeld,
 } from '@cleocode/worktree';
 import { discoveryEnv } from '../git/work-tree.js';
 import { appendWorktreeAuditEntry, resolveWorktreeAuditActor } from './audit.js';
@@ -263,6 +264,9 @@ export async function cleanupMergedWork(
     nestedCopies: [],
     bytesReclaimed: 0,
   };
+  // T16296: a held project keeps its branches and copies too; a dry run still lists them.
+  const held = dryRun ? null : worktreeRemovalHeld(root);
+  if (held !== null) return { ...result, skippedReason: held };
   // Every proof below reads origin as fetched now; without that, nothing is deleted.
   if (git(root, ['fetch', '-q', '--prune', 'origin']) === null) {
     return { ...result, skippedReason: 'git fetch origin failed: nothing can be proven merged' };
