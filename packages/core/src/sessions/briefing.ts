@@ -998,8 +998,9 @@ async function composeBriefing(
   }
   // T16060: numbers two devices both gave out, and rows a sync holds.
   try {
-    const { nexusLinkPath } = await import('../cloud/nexus-link-file.js');
-    if (existsSync(nexusLinkPath(projectRoot))) {
+    // The file name inline: its module would load for every project, linked or not (gate 39).
+    const { resolveStoreCleoDir } = await import('../paths.js');
+    if (existsSync(join(resolveStoreCleoDir(projectRoot), 'nexus-link.json'))) {
       const [{ numberReport, numberReportLines, RENUMBERED_DAYS }, store] = await Promise.all([
         import('../store/sync/number-collisions.js'),
         import('../store/dual-scope-db.js'),

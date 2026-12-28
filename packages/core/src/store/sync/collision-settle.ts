@@ -959,8 +959,8 @@ export function remintDisplayKey(
 /**
  * RECEIVER: fold an origin's re-mint into the insert it held (module doc).
  * A transaction that writes a counter key (or a key named after one, or a
- * criterion's place) a live row of another uid holds here is read under the keys the same origin's later
- * staged re-mints gave its rows ({@link underLaterKeys}). The re-mints still
+ * criterion's place) a live row of another uid holds here is read under the
+ * keys the same origin's later staged re-mints gave its rows ({@link underLaterKeys}). The re-mints still
  * apply (and change nothing). Pure over `staged`; reads the store.
  *
  * @param db - The store.
