@@ -39,7 +39,11 @@ import { hasTable, UID_ALIAS_JOURNAL_TABLE, UID_REF_ALIAS_JOURNAL_TABLE } from '
 
 export { UID_ALIAS_JOURNAL_TABLE, UID_REF_ALIAS_JOURNAL_TABLE };
 
-const MAX_ALIAS_HOPS = 32;
+/** The graph's nodes: each device derives them for the rows it holds. */
+export const PAGE_NODES = 'brain_page_nodes';
+
+/** The longest chain of re-keys followed for one row. */
+export const MAX_ALIAS_HOPS = 32;
 
 /** One re-keyed row, as a K op names it. */
 export interface UidAlias {
@@ -240,8 +244,14 @@ function hasNewBfpColumn(db: DatabaseSync): boolean {
  * null when it was never re-keyed here. Each hop is matched on the row's
  * fingerprint at that hop: a re-key that moved the fingerprint (T14335)
  * carries it into the next lookup and into the result.
+ *
+ * @param db - The store; must have the alias journal.
+ * @param table - The row's table.
+ * @param uid - The uid an op names.
+ * @param bfp - The birth fingerprint the op names.
+ * @returns The uid and fingerprint now, or null.
  */
-function rowAlias(
+export function rowAlias(
   db: DatabaseSync,
   table: string,
   uid: string,
@@ -306,7 +316,11 @@ export function followUidAliases(
   const ops = st.txn.ops.map((op): LedgerOp => {
     let out = op;
     const fp = op.o === 'K' ? op.obfp : op.bfp;
-    const moved = fp ? rowAlias(db, op.t, op.u, fp) : null;
+    const to = fp ? rowAlias(db, op.t, op.u, fp) : null;
+    // Its author deleted its own page node before it met the one it became
+    // here: the other node still stands there, so it stays here too (T16251).
+    const own = op.o === 'D' && op.t === PAGE_NODES && to?.uid !== op.u && to?.bfp !== op.bfp;
+    const moved = own ? null : to;
     // T14335: the op takes the row's identity now, its fingerprint included,
     // so a held loser arrives as the row it was re-keyed onto and is placed
     // as that row, never as a collision with it.
@@ -317,6 +331,10 @@ export function followUidAliases(
           ? { ...out, u: moved.uid, obfp: moved.bfp }
           : { ...out, u: moved.uid, ...(op.bfp !== undefined ? { bfp: moved.bfp } : {}) };
     }
+    // The row a K names as its target may have moved on too: moving it back
+    // there would undo the later re-key (T16251).
+    const target = op.o === 'K' && op.nu && op.bfp ? rowAlias(db, op.t, op.nu, op.bfp) : null;
+    if (target !== null) out = { ...out, nu: target.uid, bfp: target.bfp };
     const def = defs(op.t);
     if (def && op.a) {
       const a: NonNullable<LedgerOp['a']> = { ...op.a };
@@ -325,9 +343,9 @@ export function followUidAliases(
         // A reference column, or (T14335) a column holding the target's uid.
         const targetTable = def.refs.get(col)?.table ?? def.uidRefs?.get(col);
         if (!targetTable || typeof v !== 'string') continue;
-        const to = refAlias(db, targetTable, v, st.replicaId, st.txn.hlc);
-        if (to === null) continue;
-        a[col] = to;
+        const ref = refAlias(db, targetTable, v, st.replicaId, st.txn.hlc);
+        if (ref === null) continue;
+        a[col] = ref;
         refsMoved = true;
       }
       if (refsMoved) out = { ...out, a };

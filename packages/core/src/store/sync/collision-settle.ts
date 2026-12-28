@@ -62,7 +62,13 @@ import {
 import { type StagedTxn, stagedTxns } from './inbox.js';
 import { fieldHlcsOf, readRowMetaFull } from './row-meta.js';
 import { hasTable } from './schema.js';
-import { markAliasAnnounced, owedAnnouncements } from './uid-alias.js';
+import {
+  followUidAliases,
+  markAliasAnnounced,
+  owedAnnouncements,
+  PAGE_NODES,
+  recordUidAlias,
+} from './uid-alias.js';
 
 /** What {@link settleLostUidCollisions} needs. */
 export interface SettleOptions {
@@ -259,7 +265,7 @@ export function remintLostKeyCollisions(db: DatabaseSync, opts: SettleOptions): 
   const open = db
     .prepare(
       `SELECT seq, txn_idx AS txnIdx, op_idx AS opIdx, tbl FROM _sync_conflict
-        WHERE stream = ? AND kind = 'key-collision' AND resolved_at IS NULL`,
+        WHERE stream = ? AND kind IN ('key-collision', 'uid-collision') AND resolved_at IS NULL`,
     )
     .all(opts.stream) as Array<{ seq: number; txnIdx: number; opIdx: number; tbl: string }>;
   const out: DisplayRemint[] = [];
@@ -316,9 +322,31 @@ export function remintLostKeyCollisions(db: DatabaseSync, opts: SettleOptions): 
     const def = defs(op.t);
     if (def && outdated(db, def, op, col)) continue;
     if (!authoredFpHere(db, op.t, holder.fp, opts)) continue;
+    if (edgeStillHeld(db, op.t, key)) continue;
     remint(op.t, holder.uid, holder.fp);
   }
   return out;
+}
+
+/**
+ * Whether a link this replica wrote to the row with `key` is still held out of
+ * its table, not yet sequenced (T16251). It names the key it was written with,
+ * and a re-mint only takes along the links it finds. Its own echo puts it back,
+ * so the row waits for that to move.
+ */
+function edgeStillHeld(db: DatabaseSync, table: string, key: string): boolean {
+  const kind = Object.keys(NODE_KINDS).find((k) => NODE_KINDS[k] === table);
+  if (!kind || !hasTable(db, '_sync_row_undo')) return false;
+  return (
+    db
+      .prepare(
+        `SELECT 1 FROM _sync_row_undo h JOIN _sync_op o ON o.txn = h.txn AND o.idx = h.idx
+          WHERE h.held_at IS NOT NULL AND o.tbl = 'brain_page_edges' AND o.o = 'I'
+            AND ? IN (json_extract(o.body, '$.a.from_id'), json_extract(o.body, '$.a.to_id'))
+            AND NOT EXISTS (SELECT 1 FROM _sync_sequenced s WHERE s.txn = o.txn) LIMIT 1`,
+      )
+      .get(`${kind}:${key}`) !== undefined
+  );
 }
 
 /** A decision re-mint this replica applied to a row it had placed (T13433). */
@@ -326,6 +354,112 @@ export interface DecisionKeyMove {
   readonly uid: string;
   readonly from: string;
   readonly to: string;
+}
+
+/**
+ * Make one row of two page nodes that stand for the same thing (T16251). Every
+ * device derives the nodes of what it holds, so two devices give one node id
+ * two uids, and the insert of the other one waits here for the id. The node
+ * with the smaller birth fingerprint keeps its uid and fingerprint; the other
+ * becomes that row: a waiting insert through a uid alias, a local row in a
+ * `rekey` frame the next push publishes. The insert then merges into the row
+ * column by column, like any two writes. Each device decides this alone and
+ * alike, so nothing waits for the device that made the node.
+ *
+ * A `task:` or `decision:` node whose number two rows still claim is left to
+ * the re-mint, which renames the node of the row that loses the number.
+ *
+ * @param db - The store; must not be inside a transaction.
+ * @param opts - Scope, stream and this replica.
+ * @param nowIso - The time.
+ * @returns How many nodes were united.
+ */
+export function uniteDerivedNodes(db: DatabaseSync, opts: SettleOptions, nowIso: string): number {
+  if (!hasTable(db, '_sync_conflict')) return 0;
+  const open = db
+    .prepare(
+      `SELECT 1 FROM _sync_conflict
+        WHERE stream = ? AND kind = 'key-collision' AND tbl = ? AND resolved_at IS NULL LIMIT 1`,
+    )
+    .get(opts.stream, PAGE_NODES);
+  if (open === undefined) return 0;
+  const defs = (table: string) => captureTableDef(db, opts.scope, table) ?? null;
+  const read = (): StagedTxn[] =>
+    foldDisplayRemints(
+      db,
+      stagedTxns(db, opts.stream).map((st) => followUidAliases(db, st, defs)),
+      defs,
+    );
+  const at = db.prepare(
+    `SELECT ${q(UID_COLUMN)} AS uid, ${q(BIRTH_FP_COLUMN)} AS fp FROM main.${PAGE_NODES} WHERE id = ?`,
+  );
+  const clash = (staged: readonly StagedTxn[]) => {
+    for (const st of staged) {
+      for (const op of st.txn.ops) {
+        const id = op.o === 'I' && op.t === PAGE_NODES && op.bfp ? op.a?.id : undefined;
+        if (typeof id !== 'string' || !op.bfp || numberClaimed(db, staged, id)) continue;
+        const here = at.get(id) as { uid: string | null; fp: string | null } | undefined;
+        if (!here?.uid || !here.fp || here.uid === op.u) continue;
+        return {
+          here: { uid: here.uid, fp: here.fp },
+          there: { uid: op.u, fp: op.bfp },
+          origin: st.replicaId,
+          hlc: op.h,
+        };
+      }
+    }
+    return null;
+  };
+  let n = 0;
+  for (let c = clash(read()); c !== null; c = clash(read())) {
+    const { here, there } = c;
+    const stays = here.fp < there.fp || (here.fp === there.fp && here.uid < there.uid);
+    const [keep, move] = stays ? [here, there] : [there, here];
+    db.exec('BEGIN IMMEDIATE');
+    try {
+      if (!stays) {
+        const frame = openCaptureFrame(db, 'rekey', null);
+        setRowUidNative(db, PAGE_NODES, move.uid, move.fp, keep.uid, keep.fp);
+        finishCaptureFrame(db, frame);
+      }
+      recordUidAlias(
+        db,
+        {
+          table: PAGE_NODES,
+          oldUid: move.uid,
+          oldBfp: move.fp,
+          newUid: keep.uid,
+          newBfp: keep.fp,
+          origin: stays ? c.origin : opts.replica,
+          hlc: c.hlc,
+        },
+        nowIso,
+      );
+      db.exec('COMMIT');
+    } catch (err) {
+      if (db.isTransaction) db.exec('ROLLBACK');
+      throw err;
+    }
+    n += 1;
+  }
+  return n;
+}
+
+/** Whether two rows claim the counter key the node `id` is named after: one here, one staged. */
+function numberClaimed(db: DatabaseSync, staged: readonly StagedTxn[], id: string): boolean {
+  const [kind = '', key = ''] = id.split(':', 2);
+  const table = NODE_KINDS[kind];
+  const col = table ? displayKeyColumn(table) : null;
+  if (!table || !col || !hasTable(db, table)) return false;
+  const here = db
+    .prepare(`SELECT ${q(UID_COLUMN)} AS uid FROM main.${q(table)} WHERE ${q(col)} = ?`)
+    .get(key) as { uid: string | null } | undefined;
+  return (
+    here !== undefined &&
+    staged.some((st) =>
+      st.txn.ops.some((o) => o.t === table && o.a?.[col] === key && o.u !== here.uid),
+    )
+  );
 }
 
 /**
@@ -473,7 +607,7 @@ const NODE_KINDS: Readonly<Record<string, string>> = {
  * @returns The key column, or null.
  */
 export function foldKeyColumn(table: string): string | null {
-  return table === 'brain_page_nodes' || table === 'tasks_task_acceptance_criteria'
+  return table === PAGE_NODES || table === 'tasks_task_acceptance_criteria'
     ? 'id'
     : displayKeyColumn(table);
 }
@@ -771,7 +905,7 @@ export function underHeldKeys(db: DatabaseSync, ops: readonly LedgerOp[]): reado
     const key = lost.get(`${op.t}\u0000${op.u}`);
     if (col && key !== undefined) {
       set[col] = key + HELD_KEY_SUFFIX;
-    } else if (op.t === 'brain_page_nodes' && typeof op.a.id === 'string') {
+    } else if (op.t === PAGE_NODES && typeof op.a.id === 'string') {
       const [kind = '', name = ''] = op.a.id.split(':', 2);
       const table = NODE_KINDS[kind];
       if (table && hasTable(db, table) && isLost(table, name)) set.id = op.a.id + HELD_KEY_SUFFIX;

@@ -96,6 +96,7 @@ import {
   tasksOfCriteria,
   underHeldKeys,
   underLaterKeys,
+  uniteDerivedNodes,
 } from '../collision-settle.js';
 import {
   type ConflictSite,
@@ -165,6 +166,7 @@ import {
   followUidAliases,
   hasUidAlias,
   markAliasPlaced,
+  PAGE_NODES,
   recordUidAlias,
 } from '../uid-alias.js';
 import { uniqueKeyHolders, widenFootprint } from './footprints.js';
@@ -441,33 +443,45 @@ function rowExists(api: ApplyApi, table: string, uid: string): boolean {
   return api.readRow(table, uid) !== null;
 }
 
+/** Map key of a rewound own row's claim on `uid`; its value is the birth fingerprint. */
+const uidClaim = (table: string, uid: string): string => `uid\u0000${rowKey(table, uid)}`;
+
+/** The birth fingerprint of the live row with `uid`; null without a row, a fingerprint or the column. */
+function liveBirthFp(db: DatabaseSync, def: CaptureTableDef, uid: string): string | null {
+  if (!def.identity.includes(BIRTH_FP_COLUMN)) return null;
+  const row = db
+    .prepare(
+      `SELECT "${BIRTH_FP_COLUMN}" AS bfp FROM main."${def.table.replaceAll('"', '""')}" WHERE "${UID_COLUMN}" = ?`,
+    )
+    .get(uid) as { bfp: string | null } | undefined;
+  return row?.bfp ?? null;
+}
+
 /**
  * The uid collision `op` would merge into, or null (T12341 §6.4 step 3,
  * T13394): a minted row op whose birth fingerprint differs from the live row
  * holding its uid here. Two different rows that minted one uid are never
  * merged. The conflict names the loser, the greater fingerprint (§6.4), in
  * its `rule`. A row without a stored fingerprint (not filled yet) or an op
- * without `bfp` (an older build) is not classified.
+ * without `bfp` (an older build) is not classified. An own row the page's
+ * rewind took out for now keeps its claim on the uid (T16251).
  */
 function uidCollision(
   db: DatabaseSync,
   def: CaptureTableDef,
   op: LedgerOp,
   resolution: MergeConflict['resolution'],
+  claims?: ReadonlyMap<string, string>,
 ): MergeConflict | null {
-  if (op.o === 'K' || !op.bfp || !def.identity.includes(BIRTH_FP_COLUMN)) return null;
-  const row = db
-    .prepare(
-      `SELECT "${BIRTH_FP_COLUMN}" AS bfp FROM main."${def.table.replaceAll('"', '""')}" WHERE "${UID_COLUMN}" = ?`,
-    )
-    .get(op.u) as { bfp: string | null } | undefined;
-  if (!row || row.bfp === null || row.bfp === op.bfp) return null;
+  if (op.o === 'K' || !op.bfp) return null;
+  const bfp = liveBirthFp(db, def, op.u) ?? claims?.get(uidClaim(op.t, op.u)) ?? null;
+  if (bfp === null || bfp === op.bfp) return null;
   return {
     kind: 'uid-collision',
     table: op.t,
     uid: op.u,
     columns: [UID_COLUMN, BIRTH_FP_COLUMN],
-    rule: `loser:${op.bfp > row.bfp ? 'incoming' : 'local'}`,
+    rule: `loser:${op.bfp > bfp ? 'incoming' : 'local'}`,
     resolution,
     opHlc: op.h,
   };
@@ -627,7 +641,7 @@ function planTxn(
       continue;
     }
     // A uid this transaction placed earlier is its own row, not a collision.
-    const collision = states.has(k) ? null : uidCollision(db, def, op, 'op-held');
+    const collision = states.has(k) ? null : uidCollision(db, def, op, 'op-held', claims);
     if (collision !== null) {
       return {
         kind: 'pending',
@@ -1142,7 +1156,8 @@ function applyRekey(
         newUid: nu,
         // T14335: the K's bfp is the fingerprint after the re-key.
         newBfp: op.bfp ?? null,
-        origin: c.st.replicaId,
+        // A replayed K is this replica's own, whatever transaction it follows (T16251).
+        origin: c.replay ? c.replica : c.st.replicaId,
         hlc: op.h,
       },
       c.nowIso,
@@ -1156,6 +1171,13 @@ function applyRekey(
   const def = c.defs(op.t);
   if (def && op.obfp && uidCollision(c.db, def, { ...op, o: 'U', bfp: op.obfp }, 'op-voided')) {
     return { result: 'skipped', conflicts: 0 };
+  }
+  // Two page nodes became one (T16251) and the one that keeps the uid is
+  // deleted here: where the re-key came first, that delete took the row too.
+  const there = op.t === PAGE_NODES && !newLive ? readRowMetaFull(c.db, op.t, nu) : undefined;
+  if (there?.deleted && op.bfp !== op.obfp && there.bfp === op.bfp) {
+    cascadeDelete(c, op.t, op.u, there.hlc, there.actor);
+    return { result: 'applied', conflicts: 0 };
   }
   if (newLive || (nu !== op.u && c.api.rowMeta(op.t, nu) !== undefined)) {
     return voidWith(c, opIdx, {
@@ -1853,7 +1875,7 @@ interface Rewound {
   readonly kept: Map<string, KeptRow>;
   /** Each rewound op's row meta as the op left it, by {@link opKey}. */
   readonly after: Map<string, RowMetaFull | null>;
-  /** The counter keys rewound inserts keep a claim on, by {@link keyClaim} (T16060). */
+  /** The uids ({@link uidClaim}) and counter keys ({@link keyClaim}) rewound inserts keep a claim on (T16060). */
   readonly claims: ReadonlyMap<string, string>;
   /** An own transaction's ops under the keys its rows have by now (T16060). */
   readonly ownOps: (txn: string, ops: readonly LedgerOp[]) => readonly LedgerOp[];
@@ -1875,7 +1897,13 @@ function rewindTxns(c: OpContext, plan: RebasePlan): Rewound {
   const kept = new Map<string, KeptRow>();
   const after = new Map<string, RowMetaFull | null>();
   const claims = new Map<string, string>();
-  for (const op of plan.rewind.flatMap((l) => l.ops)) {
+  for (const [txn, i, op] of plan.rewind.flatMap((l) =>
+    l.ops.map((o, i) => [l.txn, i, o] as const),
+  )) {
+    // One held out of its table since comes back under its uid too.
+    if (op.o === 'I' && op.bfp && (rowExists(c.api, op.t, op.u) || heldOp(c.db, txn, i))) {
+      claims.set(uidClaim(op.t, op.u), op.bfp);
+    }
     const col = op.o === 'I' ? foldKeyColumn(op.t) : null;
     const key = col ? c.api.readRow(op.t, op.u)?.[col] : undefined;
     if (typeof key === 'string') claims.set(keyClaim(op.t, key), op.u);
@@ -1902,7 +1930,8 @@ function rewindTxns(c: OpContext, plan: RebasePlan): Rewound {
       const journalOnly = l.journalOnly;
       // A re-mint stays: undone, its row would go back to a number that is no
       // longer its own (T16060). Inserts return under it through `ownOps`.
-      const stays = isDisplayRename(l.ops);
+      // Neither is a re-key: another row may hold the old uid now (T16251).
+      const stays = l.rekey || isDisplayRename(l.ops);
       adoptNaturalRows(c.db, c.api, c.defs, l.ops);
       const trade = tradeOf(l.ops, 'I');
       const park = (def: CaptureTableDef, uid: string, vals: Record<string, LedgerWireValue>) =>
@@ -2379,7 +2408,11 @@ function aliasWaitingRekeys(x: PageContext, st: StagedTxn): boolean {
   for (const op of st.txn.ops) {
     const oldBfp = op.obfp ?? op.bfp;
     if (op.o !== 'K' || !op.nu || op.nu === op.u || !oldBfp || !defs(op.t)) continue;
-    if (!rowExists(api, op.t, op.u)) ks.push({ op, nu: op.nu, oldBfp });
+    const def = defs(op.t);
+    const live = def ? liveBirthFp(db, def, op.u) : null;
+    // The row living there may be the other one of that uid (T16251).
+    const other = live !== null && live !== oldBfp;
+    if (other || !rowExists(api, op.t, op.u)) ks.push({ op, nu: op.nu, oldBfp });
   }
   if (ks.length === 0) return false;
   for (const op of st.txn.ops) {
@@ -2443,10 +2476,16 @@ function applyInPage(x: PageContext, staged: StagedTxn): InPageResult {
   // orders each field by its HLC, and the transaction ahead may wait for the
   // number it frees (T16060). An own echo keeps its turn: sequenced before an
   // older own transaction on the row, that one's next rewind would undo it.
-  const passes = st.txn.kind === 'remint' && st.replicaId !== opts.replica;
-  const waits = st.txn.ops.find(
-    (o) => x.held.has(rowKey(o.t, o.u)) && !(passes && o.o === 'U' && rowExists(api, o.t, o.u)),
-  );
+  // Nor does a re-key of the row that lives here: the one ahead may write the
+  // other row of that uid, and wait for this re-key to free it (T16251).
+  const foreign = st.replicaId !== opts.replica;
+  const passes = (o: LedgerOp): boolean => {
+    if (!foreign) return false;
+    const def = defs(o.t);
+    if (o.o === 'K') return !!def && !!o.obfp && liveBirthFp(db, def, o.u) === o.obfp;
+    return st.txn.kind === 'remint' && o.o === 'U' && rowExists(api, o.t, o.u);
+  };
+  const waits = st.txn.ops.find((o) => x.held.has(rowKey(o.t, o.u)) && !passes(o));
   if (waits) {
     const aliased = aliasWaitingRekeys(x, st);
     return {
@@ -2816,21 +2855,20 @@ export function applyStagedTxns(db: DatabaseSync, opts: ApplyStagedOptions): App
   };
   settlePasses();
   // The origin of a lost uid collision re-keys its row, then the held winner
-  // places under the freed uid (T12341 §6.4, T13397).
-  if (deferred === 0 && settleLostUidCollisions(db, opts).length > 0) {
-    opts.seal?.();
-    settlePasses();
-  }
-  // The origin of a row that lost a key collision re-mints its key, then the
-  // held insert places (T13405). Driven by the open conflicts, so a failed
-  // re-mint is retried by the next apply (T13431). What places then can take a
-  // criterion's place, so again until nothing is lost: each move goes above
-  // every key and place known here (T16060).
-  for (;;) {
-    const moved = deferred === 0 ? remintLostKeyCollisions(db, opts) : [];
-    if (moved.length === 0) break;
+  // places under the freed uid (T12341 §6.4, T13397). The origin of a row that
+  // lost a key collision re-mints its key, then the held insert places
+  // (T13405). Driven by the open conflicts, so a failed re-mint is retried by
+  // the next apply (T13431). What places then can take a criterion's place
+  // (T16060) or show the next collision of its transaction (T16251), so again
+  // until nothing is lost: each move goes above every key and place known here.
+  const settle = (): boolean => {
+    if (settleLostUidCollisions(db, opts).length > 0) return true;
+    const moved = remintLostKeyCollisions(db, opts);
     for (const m of moved)
       if (m.table === CRITERIA) wrote([{ o: 'U', t: CRITERIA, u: m.uid, h: '' }]);
+    return moved.length > 0 || uniteDerivedNodes(db, opts, new Date(now()).toISOString()) > 0;
+  };
+  while (deferred === 0 && settle()) {
     opts.seal?.();
     settlePasses();
   }
