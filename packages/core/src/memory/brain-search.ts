@@ -8,7 +8,7 @@
  * @epic T5149
  */
 
-import type { DatabaseSync, StatementSync } from 'node:sqlite';
+import type { DatabaseSync, SQLInputValue, SQLOutputValue, StatementSync } from 'node:sqlite';
 import { pushWarning } from '@cleocode/lafs';
 import { getBrainAccessor } from '../store/memory-accessor.js';
 import { brainFtsUpdateTriggerSql, upgradeBrainFtsUpdateTriggers } from '../store/row-identity.js';
@@ -18,7 +18,7 @@ import type {
   BrainObservationRow,
   BrainPatternRow,
 } from '../store/schema/memory-schema.js';
-import { typedAll } from '../store/typed-query.js';
+import { camelRow } from '../store/typed-query.js';
 import type { SimilaritySearch } from './brain-similarity.js';
 import { searchSimilarWithStatus } from './brain-similarity.js';
 import { autoRowExclusionClause, memoryEligibilityClause } from './eligibility.js';
@@ -501,6 +501,18 @@ export function searchBrainSnapshot(db: DatabaseSync, query: string, limit: numb
 }
 
 /**
+ * Run a `SELECT *` over a memory table. The one place a searched row becomes
+ * typed: raw rows carry column names (`quality_score`), which the row types
+ * do not have, so readers saw them as missing (T16113).
+ */
+function memoryRows<T extends Record<string, SQLOutputValue | boolean>>(
+  stmt: StatementSync,
+  ...params: SQLInputValue[]
+): T[] {
+  return stmt.all(...params).map((row) => camelRow(row) as T);
+}
+
+/**
  * Search using FTS5 MATCH with BM25 ranking.
  */
 function searchWithFts5(
@@ -542,7 +554,7 @@ function searchWithFts5(
       `);
       const rows = matchConjunctiveFirst<BrainDecisionRow>(
         (matchExpr) =>
-          typedAll<BrainDecisionRow>(stmt, matchExpr, QUALITY_SCORE_THRESHOLD, ...params, limit),
+          memoryRows<BrainDecisionRow>(stmt, matchExpr, QUALITY_SCORE_THRESHOLD, ...params, limit),
         fts5Queries,
         () => partialTypes.push('decision'),
       );
@@ -577,7 +589,7 @@ function searchWithFts5(
       `);
       const rows = matchConjunctiveFirst<BrainPatternRow>(
         (matchExpr) =>
-          typedAll<BrainPatternRow>(stmt, matchExpr, QUALITY_SCORE_THRESHOLD, ...params, limit),
+          memoryRows<BrainPatternRow>(stmt, matchExpr, QUALITY_SCORE_THRESHOLD, ...params, limit),
         fts5Queries,
         () => partialTypes.push('pattern'),
       );
@@ -610,7 +622,7 @@ function searchWithFts5(
       `);
       const rows = matchConjunctiveFirst<BrainLearningRow>(
         (matchExpr) =>
-          typedAll<BrainLearningRow>(stmt, matchExpr, QUALITY_SCORE_THRESHOLD, ...params, limit),
+          memoryRows<BrainLearningRow>(stmt, matchExpr, QUALITY_SCORE_THRESHOLD, ...params, limit),
         fts5Queries,
         () => partialTypes.push('learning'),
       );
@@ -648,7 +660,7 @@ function searchWithFts5(
       const phrase = query.trim().toLowerCase().replace(/\s+/g, ' ');
       const rows = matchConjunctiveFirst<BrainObservationRow>(
         (matchExpr) =>
-          typedAll<BrainObservationRow>(
+          memoryRows<BrainObservationRow>(
             stmt,
             matchExpr,
             QUALITY_SCORE_THRESHOLD,
@@ -753,7 +765,7 @@ function likeSearchDecisions(
   const likePattern = `%${query}%`;
   const { clause, params } = buildPeerClause('brain_decisions', peerId, includeGlobal);
   const eligibility = memoryEligibilityClause('decisions', 'brain_decisions', includeHistory);
-  return typedAll<BrainDecisionRow>(
+  return memoryRows<BrainDecisionRow>(
     nativeDb.prepare(`
     SELECT * FROM brain_decisions
     WHERE (decision LIKE ? OR rationale LIKE ?)
@@ -782,7 +794,7 @@ function likeSearchPatterns(
   const likePattern = `%${query}%`;
   const { clause, params } = buildPeerClause('brain_patterns', peerId, includeGlobal);
   const eligibility = `${memoryEligibilityClause('patterns', 'brain_patterns', includeHistory)}${autoRowExclusionClause('patterns')}`;
-  return typedAll<BrainPatternRow>(
+  return memoryRows<BrainPatternRow>(
     nativeDb.prepare(`
     SELECT * FROM brain_patterns
     WHERE (pattern LIKE ? OR context LIKE ?)
@@ -811,7 +823,7 @@ function likeSearchLearnings(
   const likePattern = `%${query}%`;
   const { clause, params } = buildPeerClause('brain_learnings', peerId, includeGlobal);
   const eligibility = memoryEligibilityClause('learnings', 'brain_learnings', includeHistory);
-  return typedAll<BrainLearningRow>(
+  return memoryRows<BrainLearningRow>(
     nativeDb.prepare(`
     SELECT * FROM brain_learnings
     WHERE (insight LIKE ? OR source LIKE ?)
@@ -840,7 +852,7 @@ function likeSearchObservations(
   const likePattern = `%${query}%`;
   const { clause, params } = buildPeerClause('brain_observations', peerId, includeGlobal);
   const eligibility = `${memoryEligibilityClause('observations', 'brain_observations', includeHistory)}${autoRowExclusionClause('observations')}`;
-  return typedAll<BrainObservationRow>(
+  return memoryRows<BrainObservationRow>(
     nativeDb.prepare(`
     SELECT * FROM brain_observations
     WHERE (title LIKE ? OR narrative LIKE ?)
