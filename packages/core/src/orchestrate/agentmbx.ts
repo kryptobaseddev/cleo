@@ -69,7 +69,8 @@ export type MbxRunner = (args: readonly string[], opts?: MbxRunOptions) => Promi
  * Outcome of an adapter call: a value, or a warning when it failed closed.
  * `receiptId` names the AgentMBX request behind an unproven release (T15648).
  * `unverifiedHolder` is who a release read named while AgentMBX could not verify
- * that process: never proof of a holder, and never a lease to release (T16186).
+ * that process (`unknown`) or saw it `idle`: never proof of a holder, and never a
+ * lease to release (T16186).
  */
 export type MbxOutcome<T> =
   | { ok: true; value: T }
@@ -77,7 +78,7 @@ export type MbxOutcome<T> =
       ok: false;
       warning: string;
       receiptId?: string;
-      unverifiedHolder?: Required<MbxSession>;
+      unverifiedHolder?: Required<MbxSession> & { state: 'unknown' | 'idle' };
     };
 
 /** Message kinds `agentmbx send --kind` accepts. */
@@ -1077,15 +1078,14 @@ export function createAgentMbxClient(
       };
       if (row['state'] !== 'held') {
         // A sandbox hides the holder's process (`unknown`), or its shared process was quiet (`idle`).
-        const unverified =
-          (row['state'] === 'unknown' && row['claimable'] === false) ||
-          (row['state'] === 'idle' && row['claimable'] === true);
+        const { state, claimable } = row;
         return release &&
-          unverified &&
+          ((state === 'unknown' && claimable === false) ||
+            (state === 'idle' && claimable === true)) &&
           rows.length === 1 &&
           inventory?.['release_proof'] === null &&
           inProject()
-          ? { ...invalid, unverifiedHolder: { cli, session } }
+          ? { ...invalid, unverifiedHolder: { cli, session, state } }
           : invalid;
       }
       if (release) {

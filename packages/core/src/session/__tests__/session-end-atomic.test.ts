@@ -1186,10 +1186,10 @@ describe('session end mailbox (T15648)', () => {
     (await getTaskAccessor(root)).getMetaValue('session_end_open_mailboxes');
   const OPEN = { sessionId: SID, name: MAILBOX, cli: 'claude', session: HARNESS };
 
-  it.each<[row: string, row: Record<string, unknown>]>([
-    ['unverifiable', {}],
-    ['quiet in a shared process', { state: 'idle', claimable: true }],
-  ])('T16186: ends, and leaves its own mailbox held, when AgentMBX calls it %s', async (_, row) => {
+  it.each<[row: string, row: Record<string, unknown>, why: string]>([
+    ['unverifiable', {}, 'cannot verify it from here'],
+    ['quiet in a shared process', { state: 'idle', claimable: true }, 'no mailbox activity'],
+  ])('T16186: ends, and leaves its own mailbox held, when AgentMBX calls it %s', async (_, row, why) => {
     const box = unverified(row);
     const ended = await sessionEnd(root, NOTE);
     expect(ended).toMatchObject({
@@ -1198,7 +1198,7 @@ describe('session end mailbox (T15648)', () => {
     });
     const warnings = ended.success ? (ended.data.warnings ?? []) : [];
     expect(warnings.filter((text) => text.includes(MAILBOX))).toEqual([
-      expect.stringContaining('mbx_identity {"action":"release"}'),
+      expect.stringMatching(new RegExp(`${why}.*mbx_identity \\{"action":"release"\\}`)),
     ]);
     expect(await status()).toBe('ended');
     expect(box.released).toEqual([]);
@@ -1220,6 +1220,18 @@ describe('session end mailbox (T15648)', () => {
     expect(await sessionEnd(root, NOTE)).toMatchObject(refused);
     expect(await status()).toBe('active');
     expect(box.released).toEqual([]);
+    expect(await openMailboxes()).toBeNull();
+  });
+
+  it('T16186: still refuses when a release was started before the row became unverifiable', async () => {
+    const box = agentmbx({ answer: PENDING_RELEASE, frees: false });
+    expect(await sessionEnd(root, NOTE)).toMatchObject(refused);
+    expect(box.released).toHaveLength(1);
+    box.proof = null;
+    box.row = { ...UNVERIFIED };
+    expect(await sessionEnd(root)).toMatchObject(refused);
+    expect(await status()).toBe('active');
+    expect(box.released).toHaveLength(1);
     expect(await openMailboxes()).toBeNull();
   });
 

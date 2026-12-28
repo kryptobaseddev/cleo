@@ -131,7 +131,7 @@ function providerKeyOf(holder: { cli: string; session: string }): string | null 
  * disabled included, is refused.
  * One exception ends the session with its mailbox still held, as `open`: no
  * release was started, and AgentMBX names this very conversation as the holder
- * but cannot verify its process, as from a sandbox (T16186).
+ * but cannot verify its process, as from a sandbox, or calls it idle (T16186).
  *
  * @param projectRoot - Project root.
  * @param session - The session being ended.
@@ -272,6 +272,7 @@ export async function releaseSessionMailbox(
   // Saved before the first release: a rerun must know which mailbox to prove
   // free, because the harness no longer names it once a release took effect.
   const open: OpenMailbox[] = [];
+  const why = new Set<string>();
   for (const claim of claims.slice(pending.length)) {
     const held = await client.holder(claim.name, projectRoot, 'release');
     const unverified = held.ok ? undefined : held.unverifiedHolder;
@@ -281,7 +282,13 @@ export async function releaseSessionMailbox(
         (one) => one?.cli === unverified.cli && one.session === unverified.session,
       )
     ) {
-      open.push({ sessionId: session.id, name: claim.name, ...unverified });
+      const { name, cli, session: harness } = claim;
+      open.push({ sessionId: session.id, name, cli, session: harness });
+      why.add(
+        unverified.state === 'idle'
+          ? 'has seen no mailbox activity from it for a while'
+          : 'cannot verify it from here',
+      );
       claims.splice(claims.indexOf(claim), 1);
       continue;
     }
@@ -426,7 +433,7 @@ export async function releaseSessionMailbox(
   return {
     state: 'open',
     name: open.map(({ name }) => name).join(', '),
-    reason: `AgentMBX names this conversation as the holder but cannot verify it from here${released && `; released ${released}`}`,
+    reason: `AgentMBX names this conversation as the holder but ${[...why].join(' and ')}${released && `; released ${released}`}`,
   };
 }
 
