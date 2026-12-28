@@ -33,7 +33,7 @@ import { loadAkbEngine } from '../akb-engine.js';
 const core = fileURLToPath(new URL('../../../../', import.meta.url));
 const LOADER = 'src/memory/pilot/akb-engine.ts';
 const ENGINE = 'vendor/akb/engine-file.mjs';
-const BYTES = 1_227_916;
+const BYTES = 1_235_360;
 
 const dirs: string[] = [];
 afterEach(() => {
@@ -73,7 +73,7 @@ describe('vendored AKB engine (T16148)', () => {
     const bytes = readFileSync(join(core, ENGINE));
     expect(bytes.length).toBe(BYTES);
     expect(hash('sha256', bytes)).toBe(
-      '0ec7e6a8110a675a898c7961d0b6bae6391d0debe60c8d477cf19ae415e87693',
+      '9b42c2688165548ae928cdfe0f6da5039715444a81ee9c8e14c74a259e9bae96',
     );
     const text = bytes.toString('utf8');
     for (const name of ['akb-core contributors', 'node_modules/ajv', 'node_modules/zod']) {
