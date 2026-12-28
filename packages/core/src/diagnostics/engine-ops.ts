@@ -19,6 +19,7 @@ import { type EngineResult, engineError, engineSuccess } from '../engine-result.
 import { memoryObserve } from '../memory/engine-compat.js';
 import {
   buildDiagnosticsReport,
+  deleteTelemetryEvents,
   disableTelemetry,
   enableTelemetry,
   exportTelemetryEvents,
@@ -35,30 +36,27 @@ import {
 /**
  * Enable telemetry collection.
  *
- * Generates a stable anonymous UUID on first call; preserves it on
- * subsequent calls (idempotent).
+ * Idempotent. Rows stay on this machine and carry no install id.
  *
- * @returns EngineResult with enabled status, anonymousId, and paths
+ * @returns EngineResult with enabled status and paths
  * @task T1580 — ENG-MIG-13
  */
 export async function diagnosticsEnable(): Promise<
   EngineResult<{
     enabled: true;
-    anonymousId: string;
     dbPath: string;
     configPath: string;
     message: string;
   }>
 > {
   try {
-    const config = enableTelemetry();
+    enableTelemetry();
     return engineSuccess({
       enabled: true,
-      anonymousId: config.anonymousId,
       dbPath: getTelemetryDbPath(),
       configPath: getTelemetryConfigPath(),
       message:
-        'Telemetry enabled. CLEO will now record anonymous command telemetry to improve itself.',
+        'Telemetry enabled. Commands are counted on this machine only; nothing is sent. Delete: cleo diagnostics delete',
     });
   } catch (err: unknown) {
     return engineError('E_WRITE_FAILED', (err as Error).message);
@@ -93,19 +91,44 @@ export async function diagnosticsDisable(): Promise<
 }
 
 // ---------------------------------------------------------------------------
+// delete
+// ---------------------------------------------------------------------------
+
+/**
+ * Delete every recorded command event. Works while collection is disabled and
+ * does not change the opt-in state.
+ *
+ * @returns EngineResult with the number of deleted events
+ * @task T16067
+ */
+export async function diagnosticsDelete(): Promise<
+  EngineResult<{ deleted: number; message: string }>
+> {
+  try {
+    const deleted = await deleteTelemetryEvents();
+    return engineSuccess({
+      deleted,
+      message: 'Recorded events deleted. Backups made earlier keep their copy until they rotate.',
+    });
+  } catch (err: unknown) {
+    // @sync-invariant none:local-only telemetry.db never leaves this machine
+    return engineError('E_WRITE_FAILED', (err as Error).message);
+  }
+}
+
+// ---------------------------------------------------------------------------
 // status
 // ---------------------------------------------------------------------------
 
 /**
  * Return current telemetry config and paths.
  *
- * @returns EngineResult with enabled flag, anonymousId, and file paths
+ * @returns EngineResult with enabled flag and file paths
  * @task T1580 — ENG-MIG-13
  */
 export async function diagnosticsStatus(): Promise<
   EngineResult<{
     enabled: boolean;
-    anonymousId: string;
     dbPath: string;
     configPath: string;
   }>
@@ -113,7 +136,6 @@ export async function diagnosticsStatus(): Promise<
   const config = loadTelemetryConfig();
   return engineSuccess({
     enabled: config.enabled,
-    anonymousId: config.anonymousId || '(not set)',
     dbPath: getTelemetryDbPath(),
     configPath: getTelemetryConfigPath(),
   });

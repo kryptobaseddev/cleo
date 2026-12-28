@@ -401,6 +401,7 @@ export const COMMAND_TOOL_INDEX: readonly CommandToolIndexEntry[] = [
       'Autonomous self-improvement telemetry — opt-in command analytics that feed BRAIN observations',
     dispatches: [
       'diagnostics.analyze',
+      'diagnostics.delete',
       'diagnostics.disable',
       'diagnostics.enable',
       'diagnostics.export',

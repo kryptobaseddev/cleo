@@ -2,8 +2,9 @@
  * CLI diagnostics command group — dispatches to the diagnostics domain.
  *
  * Provides CLI access to:
- *   cleo diagnostics enable   — opt-in to anonymous telemetry
+ *   cleo diagnostics enable   — opt in to local command telemetry
  *   cleo diagnostics disable  — opt-out
+ *   cleo diagnostics delete   — delete every recorded event
  *   cleo diagnostics status   — show current config
  *   cleo diagnostics analyze  — surface failing/slow commands, push to BRAIN
  *   cleo diagnostics export   — JSON dump for external analysis
@@ -15,11 +16,11 @@ import { defineCommand, showUsage } from 'citty';
 import { dispatchFromCli } from '../../dispatch/adapters/cli.js';
 import { negatedFlag } from '../lib/negated-flag.js';
 
-/** cleo diagnostics enable — opt in to anonymous command telemetry */
+/** cleo diagnostics enable — opt in to local command telemetry */
 const enableCommand = defineCommand({
   meta: {
     name: 'enable',
-    description: 'Opt in to anonymous command telemetry for self-improvement analysis',
+    description: 'Count commands on this machine for self-improvement analysis (nothing is sent)',
   },
   async run() {
     await dispatchFromCli('mutate', 'diagnostics', 'enable', {}, { command: 'diagnostics' });
@@ -34,6 +35,17 @@ const disableCommand = defineCommand({
   },
   async run() {
     await dispatchFromCli('mutate', 'diagnostics', 'disable', {}, { command: 'diagnostics' });
+  },
+});
+
+/** cleo diagnostics delete — delete every recorded event */
+const deleteCommand = defineCommand({
+  meta: {
+    name: 'delete',
+    description: 'Delete every recorded command event on this machine (the opt-in state is kept)',
+  },
+  async run() {
+    await dispatchFromCli('mutate', 'diagnostics', 'delete', {}, { command: 'diagnostics' });
   },
 });
 
@@ -117,6 +129,7 @@ export const diagnosticsCommand = defineCommand({
   subCommands: {
     enable: enableCommand,
     disable: disableCommand,
+    delete: deleteCommand,
     status: statusCommand,
     analyze: analyzeCommand,
     export: exportCommand,

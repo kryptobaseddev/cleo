@@ -162,6 +162,7 @@ export { getContextStatus, getContextWindow, listContextSessions } from './conte
 // Diagnostics engine-ops (ENG-MIG-13 / T1580)
 export {
   diagnosticsAnalyze,
+  diagnosticsDelete,
   diagnosticsDisable,
   diagnosticsEnable,
   diagnosticsExport,

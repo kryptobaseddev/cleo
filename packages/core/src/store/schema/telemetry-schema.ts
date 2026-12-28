@@ -26,7 +26,7 @@ export const telemetryEvents = sqliteTable(
   {
     /** UUID primary key. */
     id: text('id').primaryKey(),
-    /** Anonymous install identifier (UUIDv4, generated once on first enable). */
+    /** Unused since T16067: always empty, no install id is stored. */
     anonymousId: text('anonymous_id').notNull(),
     /** Canonical domain (e.g. "tasks", "session", "memory", "admin"). */
     domain: text('domain').notNull(),
@@ -38,10 +38,14 @@ export const telemetryEvents = sqliteTable(
     command: text('command').notNull(),
     /** LAFS exit code (0 = success, non-zero = failure). */
     exitCode: integer('exit_code').notNull().default(0),
-    /** Wall-clock duration in milliseconds. */
+    /** Duration class: its upper bound in milliseconds (T16067). */
     durationMs: integer('duration_ms').notNull(),
     /** Machine-readable error code when exit_code != 0. NULL on success. */
     errorCode: text('error_code'),
+    /** CLEO version that ran the command. */
+    version: text('version'),
+    /** Operating system family: macos, linux, windows or other. */
+    os: text('os'),
     /** ISO-8601 timestamp of the invocation. */
     timestamp: text('timestamp').notNull().default(sql`(datetime('now'))`),
   },

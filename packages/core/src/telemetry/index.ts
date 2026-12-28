@@ -4,13 +4,14 @@
  * Entry point for all telemetry operations:
  *   - Recording events (buffered in-process, flushed on exit — T9051)
  *   - Querying patterns for `cleo diagnostics analyze`
- *   - Managing the anonymous ID and opt-in state
+ *   - Managing the opt-in state
  *   - Emitting BRAIN observations from high-signal patterns
  *   - Retention / rotation (prune events older than N days — T9051)
  *
  * Telemetry is DISABLED by default. Enable with `cleo diagnostics enable`.
  * Opt-in is EXPLICIT — no data is written until the user runs that command.
  * New installs start with an absent config file, which resolves to disabled.
+ * Rows stay on this machine: nothing here opens a network connection (T16067).
  *
  * @task T624
  */
@@ -18,12 +19,12 @@
 import { randomUUID } from 'node:crypto';
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
-import { and, count, desc, gt, lt, sql } from 'drizzle-orm';
+import { and, count, desc, gt, lt, lte, sql } from 'drizzle-orm';
 import { getCleoHome } from '../paths.js';
 import { resolveDualScopeDbPath } from '../store/dual-scope-db.js';
 import { telemetryEvents } from '../store/schema/telemetry-schema.js';
 import { withWriterLease } from '../store/writer-lease.js';
-import { getTelemetryDb } from './sqlite.js';
+import { getTelemetryDb, getTelemetryDbPath, getTelemetryNativeDb } from './sqlite.js';
 
 // ---------------------------------------------------------------------------
 // In-process event buffer (T9051)
@@ -40,7 +41,7 @@ import { getTelemetryDb } from './sqlite.js';
 const TELEMETRY_BUFFER_MAX_EVENTS = 50;
 
 /** Buffered events waiting to be flushed. */
-const _telemetryBuffer: Array<Parameters<typeof _insertTelemetryRow>[0]> = [];
+const _telemetryBuffer: _TelemetryRow[] = [];
 
 /** True once the process exit handlers have been registered. */
 let _exitHandlersRegistered = false;
@@ -71,9 +72,16 @@ async function _flushTelemetryBuffer(): Promise<void> {
       'bulk',
       async () => {
         const db = await getTelemetryDb();
+        // Loaded here, not at the top: only an opted-in run pays for it.
+        const { getCleoVersion } = await import('../scaffold/ensure-config.js');
+        const version = getCleoVersion();
         for (const row of batch) {
-          await db.insert(telemetryEvents).values(row).run();
+          await db
+            .insert(telemetryEvents)
+            .values({ ...row, version, os: osFamily(process.platform) })
+            .run();
         }
+        await pruneOldTelemetryEvents();
       },
       { dbPath: resolveDualScopeDbPath('global') },
     );
@@ -120,6 +128,21 @@ export const TELEMETRY_RETENTION_DAYS = 90;
  */
 export const TELEMETRY_MAX_ROWS = 50_000;
 
+/** Upper bounds of the duration classes in milliseconds; a longer run counts as the last one. */
+const DURATION_CLASSES_MS = [100, 300, 1_000, 3_000, 10_000, 30_000, 100_000, 300_000];
+
+/** The duration class of a run, named by its upper bound: 1200 ms is class 3000. */
+export function durationClass(ms: number): number {
+  return DURATION_CLASSES_MS.find((bound) => ms <= bound) ?? 300_000;
+}
+
+/** The operating system family of a Node platform name. */
+export function osFamily(platform: NodeJS.Platform): 'macos' | 'linux' | 'windows' | 'other' {
+  if (platform === 'darwin') return 'macos';
+  if (platform === 'win32') return 'windows';
+  return platform === 'linux' ? 'linux' : 'other';
+}
+
 // ---------------------------------------------------------------------------
 // Types
 // ---------------------------------------------------------------------------
@@ -140,6 +163,16 @@ export interface TelemetryEvent {
   errorCode?: string | null;
 }
 
+/** A stored event as `cleo diagnostics export` shows it. */
+export interface StoredTelemetryEvent extends TelemetryEvent {
+  /** CLEO version that ran the command; null on rows from before T16067. */
+  version: string | null;
+  /** Operating system family; null on rows from before T16067. */
+  os: string | null;
+  /** When the command ran, ISO-8601. */
+  timestamp: string;
+}
+
 /** Aggregated stats for a single command. */
 export interface CommandStats {
   /** Composed "{domain}.{operation}" command name. */
@@ -150,9 +183,9 @@ export interface CommandStats {
   failureCount: number;
   /** Failure rate as a fraction (0..1). */
   failureRate: number;
-  /** Mean duration in milliseconds. */
+  /** Mean of the duration classes in milliseconds (an upper estimate). */
   avgDurationMs: number;
-  /** Max duration in milliseconds. */
+  /** Highest duration class in milliseconds. */
   maxDurationMs: number;
   /** Most frequent error code, or null if no failures. */
   topErrorCode: string | null;
@@ -178,8 +211,6 @@ export interface DiagnosticsReport {
 export interface TelemetryConfig {
   /** Whether telemetry collection is enabled. */
   enabled: boolean;
-  /** Anonymous UUID stable across invocations. Generated on first enable. */
-  anonymousId: string;
 }
 
 // ---------------------------------------------------------------------------
@@ -197,12 +228,13 @@ export function getTelemetryConfigPath(): string {
 export function loadTelemetryConfig(): TelemetryConfig {
   const path = getTelemetryConfigPath();
   if (!existsSync(path)) {
-    return { enabled: false, anonymousId: '' };
+    return { enabled: false };
   }
   try {
-    return JSON.parse(readFileSync(path, 'utf-8')) as TelemetryConfig;
+    const { enabled } = JSON.parse(readFileSync(path, 'utf-8')) as TelemetryConfig;
+    return { enabled: enabled === true };
   } catch {
-    return { enabled: false, anonymousId: '' };
+    return { enabled: false };
   }
 }
 
@@ -218,16 +250,9 @@ export function isTelemetryEnabled(): boolean {
   return loadTelemetryConfig().enabled;
 }
 
-/**
- * Enable telemetry and generate a stable anonymous ID.
- * Idempotent — calling again preserves the existing anonymousId.
- */
+/** Enable telemetry. Idempotent; an install id written by an older version is dropped. */
 export function enableTelemetry(): TelemetryConfig {
-  const existing = loadTelemetryConfig();
-  const config: TelemetryConfig = {
-    enabled: true,
-    anonymousId: existing.anonymousId || randomUUID(),
-  };
+  const config: TelemetryConfig = { enabled: true };
   saveTelemetryConfig(config);
   return config;
 }
@@ -237,8 +262,7 @@ export function enableTelemetry(): TelemetryConfig {
  * Existing data in telemetry.db is not deleted.
  */
 export function disableTelemetry(): TelemetryConfig {
-  const existing = loadTelemetryConfig();
-  const config: TelemetryConfig = { ...existing, enabled: false };
+  const config: TelemetryConfig = { enabled: false };
   saveTelemetryConfig(config);
   return config;
 }
@@ -266,14 +290,9 @@ interface _TelemetryRow {
   timestamp: string;
 }
 
-/**
- * Insert a single pre-built row.
- *
- * @internal Only called from _flushTelemetryBuffer.
- */
-async function _insertTelemetryRow(row: _TelemetryRow): Promise<void> {
-  const db = await getTelemetryDb();
-  await db.insert(telemetryEvents).values(row).run();
+/** An error code of our own form; anything else could carry free text. */
+function publicErrorCode(code: string): string {
+  return /^E_[A-Z0-9_]+$/.test(code) ? code : 'E_OTHER';
 }
 
 /**
@@ -287,20 +306,20 @@ async function _insertTelemetryRow(row: _TelemetryRow): Promise<void> {
  */
 export async function recordTelemetryEvent(event: TelemetryEvent): Promise<void> {
   const config = loadTelemetryConfig();
-  if (!config.enabled || !config.anonymousId) return;
+  if (!config.enabled) return;
 
   try {
     const command = `${event.domain}.${event.operation}`;
     const row: _TelemetryRow = {
       id: randomUUID(),
-      anonymousId: config.anonymousId,
+      anonymousId: '', // the column is NOT NULL; no install id is stored (T16067)
       domain: event.domain,
       gateway: event.gateway,
       operation: event.operation,
       command,
       exitCode: event.exitCode,
-      durationMs: event.durationMs,
-      errorCode: event.errorCode ?? null,
+      durationMs: durationClass(event.durationMs),
+      errorCode: event.errorCode ? publicErrorCode(event.errorCode) : null,
       timestamp: new Date().toISOString(),
     };
 
@@ -456,7 +475,7 @@ export async function buildDiagnosticsReport(days = 30): Promise<DiagnosticsRepo
  * Export all telemetry events as a JSON array.
  * Returns empty array when telemetry is disabled or DB is empty.
  */
-export async function exportTelemetryEvents(days?: number): Promise<TelemetryEvent[]> {
+export async function exportTelemetryEvents(days?: number): Promise<StoredTelemetryEvent[]> {
   const config = loadTelemetryConfig();
   if (!config.enabled) return [];
 
@@ -477,6 +496,9 @@ export async function exportTelemetryEvents(days?: number): Promise<TelemetryEve
     durationMs: r.durationMs,
     exitCode: r.exitCode,
     errorCode: r.errorCode,
+    version: r.version,
+    os: r.os,
+    timestamp: r.timestamp,
   }));
 }
 
@@ -485,64 +507,51 @@ export async function exportTelemetryEvents(days?: number): Promise<TelemetryEve
 // ---------------------------------------------------------------------------
 
 /**
- * Prune telemetry events older than `retentionDays` days.
- *
- * Also enforces the max-row cap: when the table exceeds
- * {@link TELEMETRY_MAX_ROWS}, the oldest rows beyond the cap are deleted.
- *
- * Call this from `cleo diagnostics analyze` (or a periodic maintenance job)
- * to prevent unbounded database growth.
- *
- * @param retentionDays - Events older than this many days are deleted.
- *   Defaults to {@link TELEMETRY_RETENTION_DAYS} (90 days).
- * @returns Number of rows deleted.
+ * Delete events older than {@link TELEMETRY_RETENTION_DAYS} and the oldest ones
+ * beyond {@link TELEMETRY_MAX_ROWS}. Runs after every flush, under its lease.
  */
-export async function pruneOldTelemetryEvents(
-  retentionDays: number = TELEMETRY_RETENTION_DAYS,
-): Promise<number> {
-  try {
-    const db = await getTelemetryDb();
-
-    // Step 1: delete by age cutoff.
-    const cutoff = new Date();
-    cutoff.setDate(cutoff.getDate() - retentionDays);
-    const cutoffIso = cutoff.toISOString();
-
-    // Count before age-cutoff delete.
-    const [beforeAge] = await db.select({ total: count() }).from(telemetryEvents).all();
-    await db.delete(telemetryEvents).where(lt(telemetryEvents.timestamp, cutoffIso)).run();
-    const [afterAge] = await db.select({ total: count() }).from(telemetryEvents).all();
-    const byAge = (beforeAge?.total ?? 0) - (afterAge?.total ?? 0);
-
-    // Step 2: enforce max-row cap.
-    // Count remaining rows; if still over cap, delete oldest excess.
-    const remaining = afterAge?.total ?? 0;
-    let byCap = 0;
-    if (remaining > TELEMETRY_MAX_ROWS) {
-      const excess = remaining - TELEMETRY_MAX_ROWS;
-      // Identify the timestamp of the (excess)-th oldest row.
-      const [oldest] = await db
-        .select({ timestamp: telemetryEvents.timestamp })
-        .from(telemetryEvents)
-        .orderBy(telemetryEvents.timestamp)
-        .limit(excess)
-        .all();
-      if (oldest) {
-        const [beforeCap] = await db.select({ total: count() }).from(telemetryEvents).all();
-        await db
-          .delete(telemetryEvents)
-          .where(lt(telemetryEvents.timestamp, oldest.timestamp))
-          .run();
-        const [afterCap] = await db.select({ total: count() }).from(telemetryEvents).all();
-        byCap = (beforeCap?.total ?? 0) - (afterCap?.total ?? 0);
-      }
-    }
-
-    return byAge + byCap;
-  } catch {
-    // Non-fatal — retention pruning must never crash callers.
-    return 0;
+async function pruneOldTelemetryEvents(): Promise<void> {
+  const db = await getTelemetryDb();
+  await db
+    .delete(telemetryEvents)
+    .where(lt(telemetryEvents.timestamp, daysAgo(TELEMETRY_RETENTION_DAYS)))
+    .run();
+  const [newestExcess] = await db
+    .select({ timestamp: telemetryEvents.timestamp })
+    .from(telemetryEvents)
+    .orderBy(desc(telemetryEvents.timestamp))
+    .limit(1)
+    .offset(TELEMETRY_MAX_ROWS)
+    .all();
+  if (newestExcess) {
+    await db
+      .delete(telemetryEvents)
+      .where(lte(telemetryEvents.timestamp, newestExcess.timestamp))
+      .run();
   }
+}
+
+/**
+ * Delete every recorded event on this machine, enabled or not.
+ *
+ * @returns Number of events deleted.
+ */
+export async function deleteTelemetryEvents(): Promise<number> {
+  _telemetryBuffer.length = 0;
+  if (!existsSync(getTelemetryDbPath())) return 0;
+  return withWriterLease(
+    'global',
+    'bulk',
+    async () => {
+      const db = await getTelemetryDb();
+      const [row] = await db.select({ total: count() }).from(telemetryEvents).all();
+      await db.delete(telemetryEvents).run();
+      // Deleted rows stay readable in free pages and in the WAL until these run.
+      getTelemetryNativeDb()?.exec('VACUUM; PRAGMA wal_checkpoint(TRUNCATE);');
+      return row?.total ?? 0;
+    },
+    { dbPath: resolveDualScopeDbPath('global') },
+  );
 }
 
 // ---------------------------------------------------------------------------

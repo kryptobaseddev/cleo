@@ -11,6 +11,7 @@
 
 export {
   diagnosticsAnalyze,
+  diagnosticsDelete,
   diagnosticsDisable,
   diagnosticsEnable,
   diagnosticsExport,

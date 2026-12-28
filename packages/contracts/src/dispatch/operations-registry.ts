@@ -9124,8 +9124,7 @@ export const OPERATIONS: OperationDef[] = [
     gateway: 'mutate',
     domain: 'diagnostics',
     operation: 'enable',
-    description:
-      'diagnostics.enable (mutate) — opt in to anonymous command telemetry; generates stable anonymousId',
+    description: 'diagnostics.enable (mutate) — opt in to local command telemetry; nothing is sent',
     tier: 2,
     idempotent: true,
     sessionRequired: false,
@@ -9137,6 +9136,18 @@ export const OPERATIONS: OperationDef[] = [
     domain: 'diagnostics',
     operation: 'disable',
     description: 'diagnostics.disable (mutate) — opt out of telemetry collection',
+    tier: 2,
+    idempotent: true,
+    sessionRequired: false,
+    requiredParams: [],
+    params: [],
+  },
+  {
+    gateway: 'mutate',
+    domain: 'diagnostics',
+    operation: 'delete',
+    description:
+      'diagnostics.delete (mutate) — delete every recorded command event; the opt-in state is kept',
     tier: 2,
     idempotent: true,
     sessionRequired: false,
