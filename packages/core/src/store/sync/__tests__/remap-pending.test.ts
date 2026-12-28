@@ -14,7 +14,14 @@ import { rekeyRowUid } from '../../display-id-alias.js';
 import { _resetDualScopeDbCache, openDualScopeDbAtPath } from '../../dual-scope-db.js';
 import { enc, finishCaptureFrame, openCaptureFrame, setCaptureEnabled } from '../capture.js';
 import { setSyncFlag } from '../flags.js';
-import { encText, refreshPendingBirthFps, remapCapture, remapPending } from '../remap.js';
+import { encodeHlc } from '../hlc.js';
+import {
+  encText,
+  refreshPendingBirthFps,
+  remapCapture,
+  remapOpBody,
+  remapPending,
+} from '../remap.js';
 import { sealPending } from '../sealer.js';
 
 const SYNC_SCHEMA = resolve(import.meta.dirname, '../../../../migrations/sync-journal');
@@ -162,6 +169,36 @@ describe('remapPending (T12779)', () => {
       img: JSON.stringify({ title: ["'a'", "'b'"] }),
     };
     expect(remapCapture(other, remap)).toBe(other);
+  });
+});
+
+describe('a re-key of the other row that had the uid (T16251)', () => {
+  const at = (n: number): string => encodeHlc({ phys: T0 + n, ctr: 0, replica: REPLICA });
+  const remap = {
+    table: 'tasks_tasks',
+    oldUid: 'uid-T1',
+    newUid: 'uid-other',
+    newBfp: 'fp-other',
+    oldBfp: 'fp-other',
+    refsSince: at(5),
+  };
+
+  it("leaves this replica's own re-key and insert alone", () => {
+    const own = { t: 'tasks_tasks', u: 'uid-T1', h: at(5) };
+    const rekey = { ...own, o: 'K', nu: 'uid-T1b', bfp: 'fp-T1', obfp: 'fp-T1' };
+    expect(remapOpBody(rekey, remap)).toEqual(rekey);
+    const insert = { ...own, o: 'I', bfp: 'fp-T1' };
+    expect(remapOpBody(insert, remap)).toEqual(insert);
+    expect(remapOpBody({ ...insert, bfp: 'fp-other' }, remap).u).toBe('uid-other');
+  });
+
+  it('follows a reference only when it was written after the own row left the uid', () => {
+    const child = (n: number) => ({
+      ...{ o: 'I', t: 'tasks_tasks', u: 'uid-T2', bfp: 'fp-T2', h: at(n) },
+      a: { parent_id: 'uid-T1' },
+    });
+    expect(remapOpBody(child(4), remap).a).toEqual({ parent_id: 'uid-T1' });
+    expect(remapOpBody(child(6), remap).a).toEqual({ parent_id: 'uid-other' });
   });
 });
 
