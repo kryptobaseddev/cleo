@@ -50,6 +50,7 @@ import type {
   SpawnWorkerSession,
 } from '@cleocode/contracts/spawn-types.js';
 import { resolveOrCwd } from '../paths.js';
+import { localOnlyFor } from '../spawn/publish-instruction.js';
 import { resolveAgent } from '../store/agent-resolver.js';
 import { type AtomicityResult, checkAtomicity } from './atomicity.js';
 import {
@@ -897,6 +898,9 @@ export async function composeSpawnPayload(
     projectRoot,
     sessionId,
   });
+  const localOnly = options.worktreePath
+    ? localOnlyFor(options.localOnly, options.worktreePath)
+    : options.localOnly;
   const promptResult = buildSpawnPrompt({
     task,
     protocol,
@@ -926,7 +930,7 @@ export async function composeSpawnPayload(
     docAttachments,
     ...(docBudgetChars !== undefined ? { docBudgetChars } : {}),
     spawnCloneExclude: options.spawnCloneExclude,
-    ...(options.localOnly ? { localOnly: options.localOnly } : {}),
+    ...(localOnly ? { localOnly } : {}),
   });
 
   // 8. Assemble the traceability envelope. `dedupSavedChars` only counts

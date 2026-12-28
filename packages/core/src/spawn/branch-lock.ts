@@ -44,7 +44,11 @@ import {
   resolveWorktreeRootForHash,
 } from '@cleocode/paths';
 import { shellQuoteAlways } from '../lib/shell-quote.js';
-import { type LocalOnlySpawn, publishInstructionLines } from './publish-instruction.js';
+import {
+  type LocalOnlySpawn,
+  localOnlyFor,
+  publishInstructionLines,
+} from './publish-instruction.js';
 
 // ---------------------------------------------------------------------------
 // Re-exports from @cleocode/worktree
@@ -251,7 +255,7 @@ export function buildWorktreeSpawnResult(
     'All your commits must land on YOUR branch only.',
     '',
     // T14775 AC3: the preamble, not the brief, tells the worker to publish.
-    ...publishInstructionLines(opts.localOnly),
+    ...publishInstructionLines(localOnlyFor(opts.localOnly, worktree.path)),
     '',
   ].join('\n');
 

@@ -255,4 +255,38 @@ describe('worktree integration on completion (T14053)', () => {
     expect(git(root, 'rev-parse', '--abbrev-ref', 'HEAD')).toBe('feature/x');
     expect(git(root, 'rev-parse', 'main')).toBe(mainBefore);
   });
+
+  it('T15353 AC5: names the local merge and review without a remote, and the PR with one', async () => {
+    const root = makeRepo();
+    git(root, 'branch', 'task/T15353A');
+    await provisioned(root, 'T15353B');
+    const reasons = (): string[] => {
+      const plan = (id: string) => planWorktreeIntegration(id, root, { targetBranch: 'main' });
+      const notProvisioned = plan('T15353A').reason;
+      writeFileSync(join(root, 'README.md'), '# uncommitted edit\n');
+      const dirty = plan('T15353B').reason;
+      git(root, 'checkout', '-q', '--', 'README.md');
+      git(root, 'switch', '-q', '-c', 'feature/x');
+      const wrongBranch = plan('T15353B').reason;
+      git(root, 'switch', '-q', 'main');
+      git(root, 'branch', '-q', '-D', 'feature/x');
+      expect(notProvisioned).toContain('not provisioned by CLEO');
+      expect(dirty).toContain('uncommitted changes');
+      expect(wrongBranch).toContain("on 'feature/x', not 'main'");
+      return [notProvisioned, dirty, wrongBranch];
+    };
+
+    for (const reason of reasons()) {
+      expect(reason).toContain('merge --no-ff');
+      expect(reason).toContain('cleo review packet local --task T15353');
+      expect(reason).toContain('cleo review verdict local --task T15353');
+      expect(reason).not.toMatch(/\bPR\b|push/);
+    }
+
+    git(root, 'remote', 'add', 'origin', 'https://example.invalid/repo.git');
+    for (const reason of reasons()) {
+      expect(reason).toMatch(/land 'task\/T15353[AB]' through a PR/);
+      expect(reason).not.toContain('cleo review');
+    }
+  });
 });
