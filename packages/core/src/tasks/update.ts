@@ -490,6 +490,7 @@ export async function updateTask(
   await requireActiveSession('tasks.update', cwd);
 
   let durableCheckpoint: PreparedLeadCheckpoint | null = null;
+  let checkpointWarning: string | undefined;
   /** Store the checkpoint note as an unverified save, and say whether it took force. */
   const markSave = async (seat: HandoffSeat) => {
     const { markUnverified } = await import('../sessions/resume-lead.js');
@@ -559,9 +560,14 @@ export async function updateTask(
         },
       );
     }
-    notes[0] = action;
+    notes[0] = action.note;
+    checkpointWarning = action.warning;
     const { prepareLeadCrashCheckpoint } = await import('../sessions/lead-checkpoint.js');
-    const prepared = await prepareLeadCrashCheckpoint(resolveOrCwd(cwd), options.taskId, action);
+    const prepared = await prepareLeadCrashCheckpoint(
+      resolveOrCwd(cwd),
+      options.taskId,
+      action.note,
+    );
     if (typeof prepared === 'string') await markSave(prepared);
     else durableCheckpoint = prepared;
     options = {
@@ -1245,6 +1251,8 @@ export async function updateTask(
     const { releaseTaskWorktrees } = await import('../worktree/prune.js');
     await releaseTaskWorktrees(resolveOrCwd(cwd), written);
   }
+
+  if (checkpointWarning) pushWarning({ code: 'W_CHECKPOINT_QUEUE', message: checkpointWarning });
 
   // T12693: agents are asked for the why of a ranking change.
   if (rankingRecorded && rankingActor.actor !== 'human' && !options.reason?.trim()) {

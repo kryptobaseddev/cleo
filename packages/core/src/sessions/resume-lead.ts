@@ -499,7 +499,9 @@ export async function linkedCheckpointNote(
     if (!source) return;
     const action = { ...source.identity, blockers, savedNextAction };
     const roots = [...notes.keys()].filter((id) => id !== continuation);
-    return boundedCheckpoint(encodeCheckpoint(action, source.digest(action), rootNotes), roots);
+    return {
+      note: boundedCheckpoint(encodeCheckpoint(action, source.digest(action), rootNotes), roots),
+    };
   }
   if (!checkpointPr) return;
   const source = await linkedSource(
@@ -559,25 +561,27 @@ export async function linkedCheckpointNote(
       });
       // Declared dispositions are part of the instruction. Never downgrade
       // them silently to a heads-only checksum.
-      return boundedCheckpoint(packed, [root], confirmationRead);
+      return { note: boundedCheckpoint(packed, [root], confirmationRead) };
     }
   } else if (live) {
-    if (live.nodes.length > 1) {
-      const packed = encode(
-        {
-          source: 'listing',
-          entries: live.nodes.map(({ number, headRefOid }) => [number, headRefOid, null]),
-        },
-        live,
-      );
-      if (checkpointBytes(packed) <= MAX_CHECKPOINT_NOTE_BYTES) return packed;
-    }
+    // A digest alone cannot tell a returning reader which revisions were in the listing.
+    const packed = encode(
+      {
+        source: 'listing',
+        entries: live.nodes.map(({ number, headRefOid }) => [number, headRefOid, null]),
+      },
+      live,
+    );
+    const bytes = checkpointBytes(packed);
+    if (bytes <= MAX_CHECKPOINT_NOTE_BYTES) return { note: packed };
     const complete = encode(undefined, live);
-    if (checkpointBytes(complete) <= MAX_CHECKPOINT_NOTE_BYTES) return complete;
+    const retained = checkpointBytes(complete) <= MAX_CHECKPOINT_NOTE_BYTES;
+    return {
+      note: retained ? complete : boundedCheckpoint(encode(undefined), [root], confirmationRead),
+      warning: `Listing of ${live.nodes.length} ${live.nodes.length === 1 ? 'PR' : 'PRs'} omitted (${bytes} bytes, limit ${MAX_CHECKPOINT_NOTE_BYTES}). Queue comparison ${retained ? 'retained' : 'omitted'}. Shorten --note, keep every --blocker and save again. Check cleo session board --lead --prs.`,
+    };
   }
-  // If the optional comparison would displace instructions or holds, keep
-  // the complete local checkpoint and let the comparison remain unknown.
-  return boundedCheckpoint(encode(undefined), [root], confirmationRead);
+  return { note: boundedCheckpoint(encode(undefined), [root], confirmationRead) };
 }
 
 // The lead board shares one copy of the action between the note and the handoff,
@@ -638,6 +642,8 @@ function encodeCheckpoint(
 
 /** `drifted` is a saved handoff whose evidence changed: shown and labelled, never verified. */
 type CheckedHandoff = EngineResult<ResumeLeadCheckpoint> & {
+  /** A comparison may survive even when the automatic listing did not fit. */
+  missingListing?: boolean;
   headsUnverified?: true;
   /** Saved by a version that checked no PR heads and did not say so. */
   older?: boolean;
@@ -869,6 +875,8 @@ async function readCheckpointSource(
       return {
         ...engineSuccess(saved),
         headsUnverified: parsed.data.headsUnverified,
+        missingListing:
+          !older && !parsed.data.headsUnverified && !source.declaredQueue && !saved.savedPrQueue,
         older,
         unboundQueue: source.declaredQueue ? undefined : queue,
       };
@@ -1155,12 +1163,15 @@ async function checkpointPreview(
   const saved = checked.success ? checked.data : checked.drifted;
   if (!saved) return historical;
   const older = checked.success && checked.older;
+  const checkQueue = older || checked.missingListing;
   const handoffState =
     checked.headsUnverified || older
       ? undefined
-      : checked.success
-        ? ('current' as const)
-        : ('drifted' as const);
+      : checked.missingListing
+        ? ('partial' as const)
+        : checked.success
+          ? ('current' as const)
+          : ('drifted' as const);
   const { blockers } = saved;
   const { action } = checkpointAction(saved);
   const target =
@@ -1174,9 +1185,9 @@ async function checkpointPreview(
     // Its own field: the cause must never take a blocker's room in the text.
     ...(checked.cause && { driftCause: checked.cause }),
     lead: {
-      cli: older ? 'cleo session board --lead --prs' : 'cleo session board --lead',
+      cli: checkQueue ? 'cleo session board --lead --prs' : 'cleo session board --lead',
       mcp: 'cleo_session_board',
-      params: { lead: true, ...(older && { prs: true }) },
+      params: { lead: true, ...(checkQueue && { prs: true }) },
     },
   } as const;
   // Charge the text and every hold together. The fixed CLI/MCP lookup
