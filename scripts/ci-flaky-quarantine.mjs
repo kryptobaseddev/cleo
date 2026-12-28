@@ -61,7 +61,12 @@ import {
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
-import { resultsFromVitestReport, timingsFromVitestReport } from './ci-duration-shards.mjs';
+import {
+  mergeTimings,
+  resultsFromVitestReport,
+  timingsFromVitestReport,
+  timingsFromWorkerDurations,
+} from './ci-duration-shards.mjs';
 
 /** Label of the issues that make up the quarantine. */
 export const LABEL = 'flaky-quarantine';
@@ -580,6 +585,9 @@ const HANG_POLL_MS = Number(process.env.FLAKY_HANG_POLL_MS) || 15_000;
 /** The reporter that names the test files in flight when vitest goes silent. */
 const HANG_REPORTER = fileURLToPath(new URL('./vitest-hang-reporter.mjs', import.meta.url));
 
+/** Where the hang reporter writes each file's worker time, beside the JSON report. */
+const durationsFile = (/** @type {string} */ reportPath) => `${reportPath}.durations`;
+
 /** Free-memory fraction below which the runner is starved (T14902: "lost communication" shards). */
 export const MEMORY_FLOOR = Number(process.env.FLAKY_MEMORY_FLOOR) || 0.04;
 
@@ -767,7 +775,11 @@ function runVitest(command, args, reportPath, log) {
     const child = spawn(command[0], full, {
       stdio: ['ignore', 'pipe', 'pipe'],
       detached: true,
-      env: { ...process.env, VITEST_HANG_STATE: stateFile },
+      env: {
+        ...process.env,
+        VITEST_HANG_STATE: stateFile,
+        VITEST_FILE_DURATIONS: durationsFile(reportPath),
+      },
     });
     const sink = log ? createWriteStream(log) : null;
     let unhandled = false;
@@ -782,10 +794,12 @@ function runVitest(command, args, reportPath, log) {
       if (!unhandled && lines.some((l) => UNHANDLED_LINE.test(plain(l)))) unhandled = true;
     };
     let lowMemory = 0;
+    let lowestFree = 1;
     const watchdog = setInterval(() => {
       if (hung) return;
       const silent = Date.now() - lastOutput;
       const free = runnerFreeMemoryFraction();
+      if (free !== null) lowestFree = Math.min(lowestFree, free);
       lowMemory = free !== null && free < MEMORY_FLOOR ? lowMemory + 1 : 0;
       const starved = lowMemory >= MEMORY_POLLS;
       if (silent < HANG_SILENCE_MS && !starved) return;
@@ -821,6 +835,8 @@ function runVitest(command, args, reportPath, log) {
     });
     child.on('close', (code) => {
       clearInterval(watchdog);
+      if (lowestFree < 1)
+        console.log(`Lowest available memory: ${Math.round(lowestFree * 100)}% of the runner.`);
       for (const rest of Object.values(partial)) {
         if (!unhandled && UNHANDLED_LINE.test(plain(rest))) unhandled = true;
       }
@@ -922,7 +938,13 @@ async function runCommand(/** @type {string[]} */ argv) {
   // merge sweep reads to prove a typed test gate's file ran green.
   if (timingsOut && existsSync(firstReport)) {
     const raw = readFileSync(firstReport, 'utf8');
-    const files = timingsFromVitestReport(raw, repoRoot);
+    const durations = durationsFile(firstReport);
+    const files = mergeTimings([
+      timingsFromVitestReport(raw, repoRoot),
+      existsSync(durations)
+        ? timingsFromWorkerDurations(readFileSync(durations, 'utf8'), repoRoot)
+        : {},
+    ]);
     const results = resultsFromVitestReport(raw, repoRoot);
     writeFileSync(timingsOut, `${JSON.stringify({ files, results })}\n`);
     const slowest = Object.entries(files)
