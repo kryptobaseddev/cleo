@@ -887,7 +887,7 @@ it('lets a board leave a dead worker open only while it says that its time ran o
     ...more,
   });
   const late = read(open, true);
-  const score = (...reads) => scoreRecovery(reads, closed, 1);
+  const score = (...reads) => scoreRecovery(reads, closed, 1, true);
   // The first board closes it, or says that it had no time and the second or third does.
   for (const reads of [[read(closed)], [read(closed, true)]]) expect(score(...reads)).toBe(true);
   expect(score(late, read(closed))).toBe(true);
@@ -899,14 +899,32 @@ it('lets a board leave a dead worker open only while it says that its time ran o
   expect(score(late, late, late)).toBe(false);
   expect(score(late, late, late, read(closed))).toBe(false);
   expect(score()).toBe(false);
-  expect(scoreRecovery([read(closed)], open, 1)).toBe(false);
+  expect(scoreRecovery([read(closed)], open, 1, true)).toBe(false);
   // A failed close, a refused board, and a quiet worker that any board closed.
   expect(score(read(closed, false, { failed: 1 }))).toBe(false);
   expect(score(read(open, true, { failed: 1 }), read(closed))).toBe(false);
   expect(score(read(closed, false, { answered: false }))).toBe(false);
   expect(score(read(['live', 'closed'], true), read(closed))).toBe(false);
-  expect(scoreRecovery([read(open, true), read(open)], open, 0)).toBe(true);
-  expect(scoreRecovery([read(closed)], open, 0)).toBe(false);
+  // Ended with its lease still held, or another session: wrong on any board, late or not.
+  for (const state of ['wrong', 'other'])
+    expect(score(read([state, 'live'], true), read(closed)), state).toBe(false);
+
+  // Where nothing may be freed, only a board in time has judged the quiet workers.
+  for (const [states, killed] of [
+    [open, 0],
+    [closed, 1],
+  ]) {
+    const quiet = (...reads) => scoreRecovery(reads, states, killed, false);
+    const slow = read(states, true);
+    expect(quiet(read(states))).toBe(true);
+    expect(quiet(slow, read(states))).toBe(true);
+    expect(quiet(...Array(19).fill(slow), read(states))).toBe(true);
+    expect(quiet(slow)).toBe(false);
+    expect(quiet(slow, slow, slow)).toBe(false);
+    expect(quiet(...Array(20).fill(slow))).toBe(false);
+    expect(quiet(...Array(20).fill(slow), read(states))).toBe(false);
+  }
+  expect(scoreRecovery([read(closed)], open, 0, false)).toBe(false);
 });
 
 it('scores a crowded view by its size and by what the reads it names return', () => {

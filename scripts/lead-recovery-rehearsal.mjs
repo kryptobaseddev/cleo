@@ -1679,15 +1679,14 @@ async function slotsLane(root) {
         reads.push({ ...recoveryPass(board), states: await ownership() });
       } while (
         reads.at(-1).late &&
-        reads.length < recoveryReads &&
-        // A worker that is only quiet must also survive a pass that had the time to judge it.
+        reads.length < recoveryReads(free) &&
         !(free && scoreOwnership(reads.at(-1).states, killed))
       );
       const { status, reply } = await spawnTask(lead, key, task);
       checks[name] = free ? reply?.success === true : status === 75;
       const after = await ownership();
       seen.push({ step: owned, reads, after });
-      checks[owned] = scoreRecovery(reads, after, killed);
+      checks[owned] = scoreRecovery(reads, after, killed, free);
       if (!checks[owned]) misses.push(`${owned}: ${JSON.stringify({ reads, after })}`);
       if (!checks[name]) misses.push(`${name}: exit ${status}, ${reply?.error?.message}`);
     };
@@ -1702,10 +1701,10 @@ async function slotsLane(root) {
     // The board reads are the control's own, so a slow first read cannot decide it.
     const [alive, first, second, gone] = seen;
     const board = (states) => [{ answered: true, late: false, failed: 0, states }];
-    const turned = (name, reads, after) =>
+    const turned = (name, reads, after, free = true) =>
       controlRow(name, checks, {
         ...checks,
-        [controls[name].check]: scoreRecovery(reads, after, 1),
+        [controls[name].check]: scoreRecovery(reads, after, 1, free),
       });
     return [
       {
@@ -1715,12 +1714,13 @@ async function slotsLane(root) {
       turned('dead-worker-owns', board(first.reads.at(-1).states), alive.after),
       // The board leaves the dead worker and does not say that it ran out of time.
       turned('unexplained-open-worker', board(alive.after), first.after),
-      turned('quiet-worker-closed', board(second.reads.at(-1).states), gone.after),
+      turned('quiet-worker-closed', board(second.reads.at(-1).states), gone.after, false),
     ];
   });
 }
 
-const recoveryReads = 3;
+/** The most boards one step reads: few to close a dead worker, more to judge a quiet one. */
+const recoveryReads = (free) => (free ? 3 : 20);
 
 /** What one full board says about its two seconds of recovery. Kept for the log. */
 export function recoveryPass({ status, reply, ms }) {
@@ -1739,15 +1739,19 @@ export function recoveryPass({ status, reply, ms }) {
 /**
  * The boards before a spawn left exactly the dead workers closed, and so did the spawn. A board
  * may leave a dead one open only if it says that its time ran out. Then the next has to close it,
- * and the third is the last.
+ * and the third is the last. When the step must `free` nothing, the last board has to be in time:
+ * a pass that ran out of time never judged the quiet workers.
  */
-export function scoreRecovery(reads, after, killed) {
+export function scoreRecovery(reads, after, killed, free) {
   return (
     reads.length > 0 &&
-    reads.length <= recoveryReads &&
+    reads.length <= recoveryReads(free) &&
+    (free || !reads.at(-1).late) &&
     reads.every(
       ({ answered, failed, states }) =>
-        answered && failed === 0 && states.slice(killed).every((state) => state === 'live'),
+        answered &&
+        failed === 0 &&
+        states.every((state, i) => state === 'live' || (i < killed && state === 'closed')),
     ) &&
     reads.slice(0, -1).every(({ late }) => late) &&
     scoreOwnership(reads.at(-1).states, killed) &&
