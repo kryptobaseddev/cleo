@@ -542,9 +542,14 @@ async function linkRelayProject(
   projectRoot: string,
   signal: AbortSignal,
 ): Promise<void> {
-  const { sendProjectRelayLink } = await import('@cleocode/core/cloud/nexus-relay-link.js');
   const relaySlug = (cfg.relayDirect as CloudListenRelayDirectConfig).relayProject;
-  const out = await sendProjectRelayLink({ projectRoot, apiUrl: cfg.apiUrl, relaySlug, signal });
+  const out = await import('@cleocode/core/cloud/nexus-relay-link.js')
+    .then((m) => m.sendProjectRelayLink({ projectRoot, apiUrl: cfg.apiUrl, relaySlug, signal }))
+    .catch((err: unknown) => ({
+      linked: false as const,
+      reason: describeListenerError(err),
+      fix: 'run cleo upgrade',
+    }));
   if (signal.aborted) return;
   writeLog(
     out.linked
@@ -789,7 +794,9 @@ export async function runCloudListen(args: Args): Promise<Record<string, unknown
       (cfg.signerKeys ? ' (pinned signer keys)' : '') +
       (cfg.allowInsecureLocalhost ? ' (insecure localhost allowed)' : ''),
   });
-  if (cfg.relayDirect) void linkRelayProject(cfg, projectRoot, ac.signal);
+  const linking = cfg.relayDirect ? linkRelayProject(cfg, projectRoot, ac.signal) : null;
+  // With --once the poll can end first, so the link is sent before it.
+  if (cfg.once) await linking;
   try {
     const listener = startCleoRpcHostListener({
       mailbox,
