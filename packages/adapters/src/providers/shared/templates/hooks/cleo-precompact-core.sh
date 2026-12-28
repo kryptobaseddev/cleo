@@ -5,7 +5,7 @@
 #   1. Locate the CLEO project directory (walks up from $PWD looking for .cleo/)
 #   2. Resolve the `cleo` CLI binary
 #   3. Invoke `cleo memory precompact-flush` to drain pending observations + checkpoint WAL
-#   4. Invoke `cleo safestop --reason precompact-emergency --commit --handoff <file>`
+#   4. Invoke `cleo safestop --reason precompact-emergency --commit`
 #   5. Emit a human-readable summary to stderr
 #
 # This script is intentionally INVOKED via the CLEO CLI only — it never
@@ -73,8 +73,8 @@ cleo_core_log() {
 # 4. Main entrypoint — runs the flush + safestop sequence
 #
 # Usage: cleo_core_run_precompact "<reason>"
-#        Emits a `$CLEO_PRECOMPACT_HANDOFF` env var in the caller's shell
-#        pointing at the handoff JSON file (empty string if not produced).
+#        Sets `$CLEO_PRECOMPACT_STOPPED` in the caller's shell to 1 once
+#        safestop ran (empty string if it did not).
 # ---------------------------------------------------------------------------
 cleo_core_run_precompact() {
     local reason="${1:-precompact-emergency}"
@@ -82,7 +82,7 @@ cleo_core_run_precompact() {
     local session_file="${cleo_dir:-.cleo}/.current-session"
     local log_file="${cleo_dir:-.cleo}/safestop.log"
 
-    CLEO_PRECOMPACT_HANDOFF=""
+    CLEO_PRECOMPACT_STOPPED=""
     CLEO_PRECOMPACT_SESSION_ID=""
 
     if [[ -z "$cleo_dir" ]] || [[ ! -f "$session_file" ]]; then
@@ -115,14 +115,12 @@ cleo_core_run_precompact() {
     "$cleo_cmd" memory precompact-flush 2>&1 | tee -a "$log_file" || true
 
     # Step 2 — run safestop with the emergency reason.
-    local handoff_file="${cleo_dir}/handoff-emergency-$(date +%s).json"
     "$cleo_cmd" safestop \
         --reason "$reason" \
         --commit \
-        --handoff "$handoff_file" \
         2>&1 | tee -a "$log_file" || true
 
-    cleo_core_log "Emergency safestop completed. Handoff: $handoff_file" "$log_file"
-    CLEO_PRECOMPACT_HANDOFF="$handoff_file"
+    cleo_core_log "Emergency safestop completed" "$log_file"
+    CLEO_PRECOMPACT_STOPPED=1
     return 0
 }

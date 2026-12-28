@@ -42,10 +42,10 @@ source "${SCRIPT_DIR}/cleo-precompact-core.sh"
 cleo_core_run_precompact "precompact-emergency"
 
 # Claude-Code-specific status banner (only when a session was actually saved).
-if [[ -n "${CLEO_PRECOMPACT_HANDOFF:-}" ]]; then
+if [[ -n "${CLEO_PRECOMPACT_STOPPED:-}" ]]; then
     echo ""
     echo "[CLEO] Emergency Safestop executed at PreCompact (Claude Code 95% context)."
-    echo "       Session ended. Handoff saved to: ${CLEO_PRECOMPACT_HANDOFF}"
+    echo "       Safestop ran. The next cleo briefing shows the handoff of the ended session."
     if [[ -n "${CLEO_PRECOMPACT_SESSION_ID:-}" ]]; then
         echo "       Resume with: cleo session resume ${CLEO_PRECOMPACT_SESSION_ID}"
     fi

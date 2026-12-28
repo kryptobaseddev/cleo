@@ -5,19 +5,13 @@
 
 import { existsSync } from 'node:fs';
 import { join } from 'node:path';
-import type { Task } from '@cleocode/contracts';
+import type { AdminSafestopResult, Task } from '@cleocode/contracts';
 import { ExitCode } from '@cleocode/contracts/exit-codes.js';
 import { CleoError } from '../errors.js';
 import { getTaskAccessor } from '../store/data-accessor.js';
-import { resolveBoundSession } from '../store/session-store.js';
 
-export interface SafestopResult {
-  stopped: boolean;
-  reason: string;
-  sessionEnded: boolean;
-  handoff?: string;
-  dryRun: boolean;
-}
+/** What {@link safestop} did. */
+export type SafestopResult = AdminSafestopResult;
 
 export interface UncancelResult {
   taskId: string;
@@ -29,7 +23,10 @@ export interface UncancelResult {
 }
 
 // SSoT-EXEMPT:engine-migration-T1571
-/** Safe stop: signal clean shutdown for agents. */
+/**
+ * Safe stop: signal clean shutdown for agents. It ends the caller's bound
+ * session (T12500) as `cleo session end --note` does, with `handoff` as the note (T16277).
+ */
 export async function safestop(
   projectRoot: string,
   opts?: {
@@ -43,25 +40,29 @@ export async function safestop(
   const dryRun = opts?.dryRun ?? false;
   const reason = opts?.reason ?? 'Manual safestop';
   let sessionEnded = false;
+  let warnings: string[] = [];
 
-  if (!dryRun && !opts?.noSessionEnd) {
-    try {
-      const accessor = await getTaskAccessor(projectRoot);
-      // T12500: end the CALLER's bound session only. Ending the newest active
-      // row stopped another agent's session whenever this caller was unbound.
-      const activeSession = (await resolveBoundSession(projectRoot))?.session ?? null;
-      if (activeSession && activeSession.status === 'active' && activeSession.id !== 'default') {
-        activeSession.status = 'ended';
-        activeSession.endedAt = new Date().toISOString();
-        await accessor.upsertSingleSession(activeSession);
-        sessionEnded = true;
-      }
-    } catch {
-      // non-fatal — session end is best-effort during safestop
-    }
+  if (!dryRun && opts?.noSessionEnd) {
+    if (opts.handoff) warnings.push('The session stays open, so the handoff note was not stored.');
+  } else if (!dryRun) {
+    // Loaded on use, so the barrels that export this module do not load the session engine.
+    const { sessionEnd } = await import('../session/engine-ops.js');
+    const ended = await sessionEnd(projectRoot, opts?.handoff);
+    sessionEnded = ended.success;
+    // Non-fatal: a stop goes on without the end, but says what became of the note.
+    warnings = ended.success
+      ? (ended.data.warnings ?? [])
+      : [[ended.error.message, ended.error.fix].filter(Boolean).join(' Fix: ')];
   }
 
-  return { stopped: !dryRun, reason, sessionEnded, handoff: opts?.handoff, dryRun };
+  return {
+    stopped: !dryRun,
+    reason,
+    sessionEnded,
+    handoff: opts?.handoff,
+    dryRun,
+    ...(warnings.length > 0 && { warnings }),
+  };
 }
 
 /** Uncancel a cancelled task (restore to pending). */
