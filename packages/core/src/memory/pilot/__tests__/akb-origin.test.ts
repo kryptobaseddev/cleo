@@ -7,6 +7,7 @@
  */
 
 import { spawnSync } from 'node:child_process';
+import { hash } from 'node:crypto';
 import {
   copyFileSync,
   existsSync,
@@ -36,6 +37,7 @@ import { loadAkbEngine } from '../akb-engine.js';
 import { exportMemoryToAkb } from '../akb-export.js';
 import { MEMORY_AKB_SCHEMA, memorySpace, planAkbEntries } from '../akb-plan.js';
 import {
+  MEMORY_PLAN_RULES,
   memoryFileState,
   memoryOrigin,
   originRef,
@@ -202,6 +204,28 @@ function placeFirst(): void {
 }
 
 describe('the origin', () => {
+  it('marks the rules of the plan, and the mark follows every change of them', () => {
+    const folder = new URL('../', import.meta.url);
+    const read = (path: string) =>
+      readFileSync(new URL(path.replace(/\.js$/, '.ts'), folder), 'utf8').replaceAll('\r\n', '\n');
+    // How rows are read, which of them stay, how dates are read, and what they become.
+    const rules = ['./akb-plan.js', './export.js', './table-plan.js'];
+    const dates = '../../store/sync/timestamp-canon.js';
+    // What else they import raises errors, opens stores, or decides what `source` covers.
+    const others = [
+      '../../errors.js',
+      '../../store/migration-safety.js',
+      '../../store/open-cleo-db.js',
+      '../../store/table-classification.js',
+    ];
+    const imported = rules.flatMap((path) =>
+      [...read(path).matchAll(/ from '(\.[^']+)'/g)].map(([, from]) => from),
+    );
+    expect([...rules, dates, ...others]).toEqual(expect.arrayContaining(imported));
+    // When this fails, set MEMORY_PLAN_RULES to the value found: older files are then outdated.
+    expect(MEMORY_PLAN_RULES).toBe(hash('sha256', [...rules, dates].map(read).join('\n')));
+  });
+
   it.each([
     ['nothing', ''],
     ['a name', 'office-laptop'],
@@ -282,8 +306,14 @@ describe('a file that is there', () => {
     expect(contents()).toEqual(before);
   });
 
-  const ref = (device: string): string =>
-    originRef({ scope: memorySpace(PROJECT), device, source: 'a'.repeat(64), replaces: null });
+  const ref = (device: string, rules: string | null = MEMORY_PLAN_RULES): string =>
+    originRef({
+      scope: memorySpace(PROJECT),
+      device,
+      source: 'a'.repeat(64),
+      rules,
+      replaces: null,
+    });
   it.each([
     ['no change', []],
     ['changes without an origin', ['cleo:memory-export']],
@@ -301,6 +331,25 @@ describe('a file that is there', () => {
     file = await fileWith([ref(DEVICE), ref(DEVICE)]);
     expect((await exportFrom(store)).origin.replaces).toBe('a'.repeat(64));
   }, 120_000);
+
+  it.each([
+    ['no mark', null],
+    ['another mark', 'c'.repeat(64)],
+  ])(
+    'is not current with %s of the rules, and is replaced',
+    async (_what, rules) => {
+      file = await fileWith([ref(DEVICE, rules)]);
+      const origin = await reading(file, readMemoryOrigin);
+      expect(origin?.rules).toBe(rules);
+      // The rows are the same: only the mark tells such a file from one made now.
+      const { report } = sourceOf(store);
+      const same = memoryOrigin(PROJECT, DEVICE, report);
+      expect(memoryFileState(same, PROJECT, report)).toBe('current');
+      expect(memoryFileState({ ...same, rules }, PROJECT, report)).toBe('not current');
+      expect((await exportFrom(store)).origin).toEqual({ ...same, replaces: 'a'.repeat(64) });
+    },
+    120_000,
+  );
 
   // One of this device may be newer, and is not the one that the proven file says it replaced.
   it.each([
