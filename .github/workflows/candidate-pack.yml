@@ -1,0 +1,166 @@
+name: Candidate pack v2026.12.20 (throwaway)
+
+# T15638: packs the release candidate for the restart trial. No publish, no secrets.
+# The source is always the fixed commit below, never the head of this branch.
+# The steps follow release.yml (Build & Verify, then the packing part of Publish).
+on:
+  push:
+    branches: [candidate/v2026.12.20-pack]
+
+permissions:
+  contents: read
+
+env:
+  CANDIDATE_SHA: f349200340a93caa24137232222fda30c3fe5b22
+  VERSION: 2026.12.20
+
+jobs:
+  prebuild:
+    uses: ./.github/workflows/worktree-napi-prebuild.yml
+
+  cant-napi:
+    uses: ./.github/workflows/cant-napi-build.yml
+
+  warm-prebuild:
+    uses: ./.github/workflows/cleo-warm-prebuild.yml
+
+  pack:
+    name: Build and pack
+    needs: [prebuild, cant-napi, warm-prebuild]
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - name: Checkout the fixed candidate commit
+        uses: actions/checkout@v4
+        with:
+          ref: f349200340a93caa24137232222fda30c3fe5b22
+          persist-credentials: false
+
+      - name: Prove the source
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$CANDIDATE_SHA"
+          test -z "$(git status --porcelain)"
+          echo "HEAD $(git rev-parse HEAD), tree $(git rev-parse 'HEAD^{tree}'), git status clean"
+          test "$(jq -r .version package.json)" = "$VERSION"
+          # The reusable native jobs check out the branch head. It may differ from the candidate only by this workflow.
+          git fetch --quiet --depth=1 origin "$GITHUB_SHA"
+          git diff --name-only "$CANDIDATE_SHA" "$GITHUB_SHA" | tee /tmp/branch-diff.txt
+          test "$(cat /tmp/branch-diff.txt)" = ".github/workflows/candidate-pack.yml"
+          mkdir -p "$RUNNER_TEMP/candidate"
+          echo "$CANDIDATE_SHA" > "$RUNNER_TEMP/candidate/commit.txt"
+          echo "CANT_SOURCE_HASH=$(node scripts/native-source-hash.mjs cant)" >> "$GITHUB_ENV"
+          echo "WORKTREE_SOURCE_HASH=$(node scripts/native-source-hash.mjs worktree)" >> "$GITHUB_ENV"
+
+      - uses: pnpm/action-setup@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+          cache: 'pnpm'
+
+      - name: Sync versions and hotfix flag as release.yml does
+        run: |
+          set -euo pipefail
+          scripts/release-sync-versions.sh "$VERSION"
+          node scripts/mark-hotfix-release.mjs "$VERSION"
+          git diff --stat
+          git diff > "$RUNNER_TEMP/candidate/manifest-sync.diff"
+
+      - run: pnpm install --frozen-lockfile
+      - uses: ./.github/actions/install-ripgrep
+
+      - name: Clean dist + tsbuildinfo
+        run: pnpm -r exec -- sh -c 'rm -rf dist tsconfig.tsbuildinfo' 2>/dev/null || true
+      - run: pnpm run build
+      - name: Build Studio bundle and stage into packages/cleo
+        run: |
+          set -euo pipefail
+          pnpm --filter @cleocode/brain run build
+          pnpm --filter @cleocode/studio run build
+          node packages/cleo/scripts/copy-studio-dist.mjs
+          test -d packages/cleo/studio-dist/client
+      - run: node scripts/assert-cleo-tarball.mjs
+      - run: node packages/cleo/scripts/check-cleo-tarball-size.mjs
+
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: warm-*
+          path: packages/cleo/bin/native
+      - name: Verify bundled clients and render offline root help
+        working-directory: packages/cleo
+        run: |
+          set -euo pipefail
+          for platform in darwin-arm64 darwin-x64 linux-arm64 linux-x64 win32-x64; do
+            exe=cleo-warm
+            if [[ "$platform" == win32-* ]]; then exe=cleo-warm.exe; fi
+            test -s "bin/native/warm-$platform/$exe"
+          done
+          bash ../../scripts/render-warm-help.sh
+
+      - uses: actions/download-artifact@v4
+        with:
+          path: crates/worktree-napi
+          pattern: worktree-napi-*
+          merge-multiple: true
+      - name: Verify and stage worktree-napi binaries
+        run: |
+          set -euo pipefail
+          mkdir -p packages/worktree/native
+          cp crates/worktree-napi/index.cjs packages/worktree/native/worktree-napi.cjs
+          for triple in linux-x64-gnu linux-arm64-gnu darwin-arm64 win32-x64-msvc; do
+            file="crates/worktree-napi/worktree-napi.${triple}.node"
+            test -s "$file"
+            LC_ALL=C grep -aq "worktree-napi-source-rev:${WORKTREE_SOURCE_HASH}" "$file"
+            cp "$file" packages/worktree/native/
+          done
+          ls -la packages/worktree/native
+
+      - uses: actions/download-artifact@v4
+        with:
+          path: packages/cant/napi
+          pattern: cant-napi-*
+          merge-multiple: true
+      - run: node scripts/lint-no-committed-native-binaries.mjs --packed packages/cant --expect-source-hash "$CANT_SOURCE_HASH"
+
+      # pnpm publish runs prepublishOnly and prepack; pnpm pack runs only prepack, so prepublishOnly is run by hand.
+      - name: Pack every package release.yml publishes, in its order
+        run: |
+          set -euo pipefail
+          out="$RUNNER_TEMP/candidate"
+          mapfile -t names < <(sed -nE 's/^ +publish_pkg ([a-z-]+)$/\1/p' .github/workflows/release.yml)
+          test "${#names[@]}" -eq 18
+          for name in "${names[@]}"; do
+            echo "::group::$name"
+            cd "packages/$name"
+            if jq -e '.scripts.prepublishOnly' package.json > /dev/null; then pnpm run prepublishOnly; fi
+            pnpm pack --pack-destination "$out"
+            cd ../..
+            echo "::endgroup::"
+          done
+          node --input-type=module - "$out" "${names[@]}" <<'EOF'
+          import { createHash } from 'node:crypto';
+          import { readFileSync, writeFileSync } from 'node:fs';
+          import { join } from 'node:path';
+          const [out, ...names] = process.argv.slice(2);
+          const files = {}, rows = [];
+          for (const name of names) {
+            const pkg = JSON.parse(readFileSync(join('packages', name, 'package.json'), 'utf8'));
+            const file = pkg.name.replace('@', '').replace('/', '-') + '-' + pkg.version + '.tgz';
+            const bytes = readFileSync(join(out, file));
+            files[pkg.name] = file;
+            rows.push({ name: pkg.name, version: pkg.version, file, bytes: bytes.length, sha256: createHash('sha256').update(bytes).digest('hex'), integrity: 'sha512-' + createHash('sha512').update(bytes).digest('base64') });
+          }
+          writeFileSync(join(out, 'pack.json'), JSON.stringify({ files }) + '\n');
+          writeFileSync(join(out, 'integrity.json'), JSON.stringify(rows, null, 1) + '\n');
+          console.log(JSON.stringify(rows, null, 1));
+          EOF
+          { echo "commit $CANDIDATE_SHA"; echo "run $GITHUB_RUN_ID"; echo "node $(node --version)"; echo "pnpm $(pnpm --version)"; echo "npm $(npm --version)"; echo "cant $CANT_SOURCE_HASH"; echo "worktree $WORKTREE_SOURCE_HASH"; } | tee "$out/versions.txt"
+          (cd "$out" && sha256sum *.tgz > SHA256SUMS && cat SHA256SUMS)
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: candidate-f349200340a93caa24137232222fda30c3fe5b22
+          path: ${{ runner.temp }}/candidate
+          compression-level: 0
+          retention-days: 7
+          if-no-files-found: error
