@@ -6,6 +6,7 @@
   } from '@cleocode/contracts/docs-library.js';
   import { beforeNavigate, goto } from '$app/navigation';
   import { page } from '$app/state';
+  import { getProjectNavigation, switchDocsHref } from '$lib/navigation.js';
   import type { PageData } from './$types';
   import Editor from './Editor.svelte';
   import Preview from './Preview.svelte';
@@ -15,9 +16,10 @@
   const names = $derived(new Map(data.projects.map((p) => [p.projectId, p.name])));
   const selected = $derived(page.url.searchParams.get('id'));
   const standalone = $derived(page.url.searchParams.get('view') === 'page');
-  let scope = $state('');
+  const navigation = getProjectNavigation();
+  let scope = $state(page.url.searchParams.get('project') ?? '');
   let source = $state('');
-  let query = $state('');
+  let query = $state(page.url.searchParams.get('q')?.slice(0, 256) ?? '');
   let offset = $state(0);
   let result = $state<KnowledgeSearch>();
   let tag = '';
@@ -59,6 +61,25 @@
   beforeNavigate(({ cancel }) => {
     if (saving || (dirty && !window.confirm('Discard unsaved changes?'))) cancel();
   });
+
+  $effect(() => {
+    navigation.editing = editing || saving;
+    return () => {
+      navigation.editing = false;
+    };
+  });
+
+  function changeScope(next: string) {
+    scope = next;
+    offset = 0;
+    result = undefined;
+    if (!next) return;
+    const href = switchDocsHref(page.url, next, query);
+    if (href) {
+      record = undefined;
+      void goto(href, { replaceState: true, keepFocus: true });
+    }
+  }
 
   $effect(() => {
     const params = new URLSearchParams({
@@ -124,6 +145,7 @@
         error = '';
         tag = response.headers.get('etag') ?? '';
         record = next;
+        if (scope && scope !== next.project) scope = next.project;
       } catch (cause) {
         if (!controller.signal.aborted && prior?.source === 'akb' && record === prior) {
           record = undefined;
@@ -287,7 +309,12 @@
         oninput={() => (offset = 0)}
       />
       <div class="filters">
-        <select aria-label="Project" bind:value={scope} onchange={() => (offset = 0)}>
+        <select
+          aria-label="Project"
+          value={scope}
+          disabled={editing || navigation.switching}
+          onchange={(event) => changeScope(event.currentTarget.value)}
+        >
           <option value="">All projects</option>
           {#each data.projects as p}<option value={p.projectId}>{p.name}</option>{/each}
         </select>
@@ -299,8 +326,8 @@
         </select>
       </div>
       <div class="filters">
-        <button disabled={editing || !data.activeProjectId} onclick={() => begin()}>+ Doc</button>
-        <button disabled={editing || !data.activeProjectId} onclick={() => begin(true)}
+        <button disabled={editing || navigation.switching || !data.activeProjectId} onclick={() => begin()}>+ Doc</button>
+        <button disabled={editing || navigation.switching || !data.activeProjectId} onclick={() => begin(true)}
           >+ Page</button
         >
       </div>
@@ -362,7 +389,7 @@
             {#if editable}
               <button
                 class="primary"
-                disabled={data.activeProjectId !== project}
+                disabled={navigation.switching || data.activeProjectId !== project}
                 onclick={() => {
                   draft = record?.content ?? '';
                   editing = true;
@@ -608,7 +635,7 @@
   }
   button.primary {
     background: var(--accent);
-    color: var(--bg);
+    color: var(--on-accent);
     font-weight: 600;
   }
   .filters > * {
@@ -626,7 +653,7 @@
   }
   a,
   b {
-    color: var(--accent);
+    color: var(--link);
   }
   a.hit {
     border: 1px solid transparent;

@@ -16,6 +16,7 @@ const DRAFT_GATE = "needs.changes.outputs.draft != 'true'";
 /** A job that runs the build, the test suites or a native/smoke gate. */
 const HEAVY = [
   'build',
+  'build-macos',
   'typecheck',
   'build-verify',
   'packed-artifact',

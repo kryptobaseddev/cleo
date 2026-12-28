@@ -12,7 +12,7 @@
  *   AC5 — SSE handlers (/api/tasks/events and /api/brain/stream) deterministically close
  *         every real SQLite handle per tick and on client disconnect (zero leaks).
  *   AC6 — Studio _dispatch.ts, cleo web, and cleo tui share DEFAULT_GATEWAY_PORT (7777),
- *         and /keys is exposed in Studio primary navigation.
+ *         and the primary Vault tab exposes /keys.
  *
  * @task T15314
  */
@@ -46,6 +46,7 @@ import * as connections from '$lib/server/db/connections.js';
 import type { ProjectContext } from '$lib/server/project-context.js';
 import { runCleoCli } from '$lib/server/spawn-cli.js';
 import { handle } from '../../../hooks.server.js';
+import { studioNavigation } from '../../../lib/navigation.js';
 import { load as loadFlows } from '../../code/flows/+page.server.js';
 import { GET as getBrainStream } from '../brain/stream/+server.js';
 import { GET as getSubstrate } from '../brain/substrate/[name]/+server.js';
@@ -634,7 +635,7 @@ describe('T15314 — CLEO Studio live defects & gateway port unification', () =>
   });
 
   // -------------------------------------------------------------------------
-  // AC6: Unified default gateway port constant + /keys in primary nav
+  // AC6: Unified default gateway port constant + /keys under Vault
   // -------------------------------------------------------------------------
 
   describe('AC6: shared gateway port constant and /keys navigation', () => {
@@ -662,12 +663,18 @@ describe('T15314 — CLEO Studio live defects & gateway port unification', () =>
       }
     });
 
-    it('exposes /keys in Studio primary navigation (+layout.svelte)', () => {
-      const layoutSrc = readFileSync(
-        join(REPO_ROOT, 'packages/studio/src/routes/+layout.svelte'),
-        'utf8',
+    it('reaches provider keys from Vault and keeps Vault active on a direct /keys link', () => {
+      const main = studioNavigation('/tasks').main;
+      const vault = main.find((item) => item.label === 'Vault');
+      expect(vault?.href).toBe('/settings/vault');
+      expect(main.some((item) => item.href === '/keys')).toBe(false);
+      const keys = studioNavigation(vault?.href ?? '').section.find(
+        (item) => item.href === '/keys',
       );
-      expect(layoutSrc).toMatch(/href:\s*'\/keys'/);
+      expect(keys?.label).toBe('Provider keys');
+      const opened = studioNavigation('/keys');
+      expect(opened.main.filter((item) => item.active)).toMatchObject([{ label: 'Vault' }]);
+      expect(opened.section.filter((item) => item.active)).toMatchObject([{ href: '/keys' }]);
     });
   });
 });

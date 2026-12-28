@@ -1,5 +1,94 @@
 # Changelog
 
+## [2026.12.21] (2026-12-28)
+
+### What is new
+
+- A project with a large backlog of changes can sync again. Renumbered criteria no longer stop the sync, and the project keeps its identity in Cleo Nexus.
+- `cleo cloud restore` works on a computer that does not have the project yet, also with snapshots uploaded earlier.
+- New: `cleo cloud conflicts retry` shows rows that a sync refused and that can be added again. With `--apply` it makes a backup and restores them.
+- If Cleo Nexus takes no new changes because the workspace has no running plan, your computer still receives changes. Yours stay on the computer and go out with the next sync after a plan runs.
+- CLEO Studio has a Docs page (`cleo web`, then Docs). Browse and search the documents of all registered projects, follow their links, and edit those of the project Studio was started in. Scripts in a page run only after you click "Run page".
+- A document changed with `cleo docs update` or `cleo docs supersede` is linked to its owners and its earlier version at once.
+- When CLEO picks memories to fit a size limit, it now ranks text matches by their stored quality score. Before, every match counted the same. An entry whose score just changed also counts as recent for seven days, which can outweigh the score.
+- A step towards two computers on one project; not ready for use yet, see "What stays open". If two computers that are offline use the same task number, both tasks are kept and one gets the next free number. The same holds for decisions, sticky notes and two criteria at the same place in a list. `cleo cloud sync` and `cleo briefing` name what got a new number.
+- A criterion, task or note that 2026.12.19 refused because its place or number was taken is tried once more at the first sync after the upgrade. What is refused again stays listed in `cleo cloud conflicts`.
+
+### Before you install
+
+- Run `cleo backup add` in each project. The backup is your way back.
+- Stop running agents on every computer.
+- Coming from 2026.12.19? Read the notes of v2026.12.20 too; they still apply.
+
+### Everyone
+
+- Install with `npm install -g @cleocode/cleo`, then run `cleo upgrade` once in every project. Then start your agents again.
+- Do not link a second computer to the same Cleo Nexus project yet. The known faults are listed under "What stays open".
+- Two computers already linked? Upgrade both, then run `cleo cloud sync` on each in turn until nothing new arrives. After that, change the project on one computer only. An older version can still refuse a change, and tasks from the other computer then wait.
+- If a task waits for a computer that must be updated, `cleo cloud sync` and `cleo briefing` show its device id. `cleo cloud devices` lists the names.
+- Commits and pull requests keep the old task number. If a task got a new one, the old number in such a text now means the other task. `cleo show` warns about it.
+
+### Only if you run lead agents
+
+- After a restart, an agent that uses AgentMBX should use both `mbx_inbox` and `mbx_catchup`. The inbox shows only messages not yet marked as done; catchup replays the history since the last saved point, also messages already marked as done. Catchup marks nothing as done.
+- Agents see the search options `--agent` and `--include-partial` of `cleo memory find` in their tool list.
+
+### Only if you serve Cleo Nexus from your computer
+
+- `cleo cloud listen` in relay mode links the project folder to its relay project when it starts. It never changes an existing link. If Nexus refuses, the log says what to do, and `cleo cloud status` shows the link.
+
+### Only if you build CLEO yourself or use test versions
+
+- Tested changes now reach the test channel automatically, at most once an hour: `npm install -g @cleocode/cleo@canary`. The normal version is not affected.
+- A build that is not a published release no longer changes the database layout of a real project. To allow it, set `CLEO_ALLOW_WORKTREE_BUILD_MIGRATIONS` to the path of that store; the value `1` now covers temporary folders only. `cleo doctor migrations` shows which version made the last changes.
+- For programs: `@cleocode/core/sync/merge` offers the merge rules of the sync without a database.
+- Our own test runs are faster and no longer cancel each other.
+
+### What stays open
+
+With two computers on one project:
+
+- If both create a task with the same number within the same second while offline, sync may not finish. Changes can stay waiting, and a task can be missing on one computer (T16251).
+- If both store a decision about the same task before they have synced, each creates its own graph entry for that task, and the two do not become one. If both add a criterion with the same text to one task, that change can keep waiting (T16161).
+- If both add criteria or child tasks to the same task before they have synced, a later `cleo req add` on it can delete the criterion of the other computer, and the deletion syncs too (T16188).
+- A criterion can get a new place in its list after a sync. A text that names it by number, such as "AC2", may then mean another one. If you reordered a list offline earlier, one criterion can end up last; put it back by hand.
+- A session handoff can still read differently on two computers in rare cases.
+- Not tested: an upgraded computer syncing with a real older version, and a computer that crashes in the middle of renumbering.
+
+For everyone who syncs:
+
+- `cleo cloud status` can still say "ok" or "lag 0" while received changes wait or a sync failed (T16195). The background sync can also report success although one part was refused or failed. To be sure, run `cleo cloud sync` yourself, read its answer, and check `cleo cloud conflicts`.
+- A refused change can come back only while it is still stored on that computer. A changed order of criteria that an older version refused is not restored by `cleo cloud conflicts retry`.
+
+### Added
+
+- @cleocode/core/sync/merge exports the sync merge rules, op decoding and row digest text without the store, so Cleo Nexus can fold ops exactly like a device _(provenance: [T15187](https://github.com/kryptobaseddev/cleo/search?q=T15187&type=commits))_
+- cleo cloud conflicts retry restores rows a sync refused _(provenance: [T15944](https://github.com/kryptobaseddev/cleo/search?q=T15944&type=commits))_
+- Browse and edit project Docs and interactive Pages in Studio, search across registered projects, and follow links to memory and explicitly connected public AKB entries. _(provenance: [T15957](https://github.com/kryptobaseddev/cleo/search?q=T15957&type=commits))_
+- Every fully tested main commit can reach the canary channel within hours, with no manual step _(provenance: [T16071](https://github.com/kryptobaseddev/cleo/search?q=T16071&type=commits))_
+
+### Changed
+
+- Linux CI test shards use all four CPUs of a runner, and are balanced by the whole time a test file takes _(provenance: [T14369](https://github.com/kryptobaseddev/cleo/search?q=T14369&type=commits), [T12087](https://github.com/kryptobaseddev/cleo/search?q=T12087&type=commits))_
+- Sync no longer replays its own changes when the store provably still holds them _(provenance: [T15958](https://github.com/kryptobaseddev/cleo/search?q=T15958&type=commits))_
+
+### Fixed
+
+- Anchor `two-device-e2e.test.ts` clock and `_sync_capture.at_ms` timestamps to one monotonic wall-anchored clock so runs exceeding 300 s never trip `MAX_DRIFT_MS` skew holds. _(provenance: [T15857](https://github.com/kryptobaseddev/cleo/search?q=T15857&type=commits))_
+- Advertise usable memory search flags in the agent tool tree. _(provenance: [T16199](https://github.com/kryptobaseddev/cleo/search?q=T16199&type=commits))_
+- Budgeted memory retrieval ranks text matches by their stored quality score instead of counting every one as 0.5. _(provenance: [T16113](https://github.com/kryptobaseddev/cleo/search?q=T16113&type=commits))_
+- when Cleo Nexus takes no new changes without a plan, cleo cloud sync still receives, and says what to do _(provenance: [T16225](https://github.com/kryptobaseddev/cleo/search?q=T16225&type=commits))_
+- A sync that worked off its backlog keeps the store's replica id _(provenance: [T15958](https://github.com/kryptobaseddev/cleo/search?q=T15958&type=commits))_
+- Sync applies renumbered criteria and evidence bindings instead of stopping or dropping them _(provenance: [T15958](https://github.com/kryptobaseddev/cleo/search?q=T15958&type=commits), [T15944](https://github.com/kryptobaseddev/cleo/search?q=T15944&type=commits))_
+- Cloud restore works on a device that does not have the project yet _(provenance: [T16056](https://github.com/kryptobaseddev/cleo/search?q=T16056&type=commits))_
+- Two devices that give the same number to different tasks while offline keep both tasks _(provenance: [T16060](https://github.com/kryptobaseddev/cleo/search?q=T16060&type=commits))_
+- docs update and docs supersede now put the new version in the graph at once, linked to its owners and to the version it replaced _(provenance: [T16080](https://github.com/kryptobaseddev/cleo/search?q=T16080&type=commits))_
+- The CI watchdog no longer cancels a running full run or restarts a run that was cancelled on purpose _(provenance: [T16083](https://github.com/kryptobaseddev/cleo/search?q=T16083&type=commits))_
+- A sync frame no longer claims or deletes undo of other writes when the queue is empty _(provenance: [T16102](https://github.com/kryptobaseddev/cleo/search?q=T16102&type=commits))_
+- A build that is not a published release no longer changes the schema of a real store unless that store is named _(provenance: [T16107](https://github.com/kryptobaseddev/cleo/search?q=T16107&type=commits))_
+- A device that receives a synced session handoff no longer sends the session back as its own newer change _(provenance: [T16138](https://github.com/kryptobaseddev/cleo/search?q=T16138&type=commits))_
+- A write an earlier release refused because its place or number was taken comes back after the upgrade _(provenance: [T16168](https://github.com/kryptobaseddev/cleo/search?q=T16168&type=commits))_
+
 ## [2026.12.20] (2026-12-28)
 
 ### What is new
