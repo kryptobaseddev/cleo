@@ -85,14 +85,15 @@ export interface MemorySnapshot {
 }
 
 /**
- * Why a backend did not answer. The host records it and does not show it to the
- * caller. It is never about one row the caller may not read: that row counts as
- * missing.
+ * Why a backend did not answer. It is for the host alone, which records it and
+ * must not pass it on to the agent: it could tell a caller that a row hidden
+ * from it exists.
  *
  * - `no-snapshot` — nothing complete has been carried for this scope yet.
  * - `stale` — SQLite has changed since the carry, or that cannot be ruled out.
  * - `not-carried` — the answer could depend on rows that stay in SQLite, such
- *   as held rows or learned edges.
+ *   as held rows, rows of a peer or learned edges, or on a row that is closed
+ *   in AKB only.
  * - `caller` — what this caller may read at all cannot be established.
  * - `truncated` — the backend itself could not see every match, so neither the
  *   order nor the total is certain. Reaching the caller's own `limit` is not
@@ -128,8 +129,11 @@ export interface MemoryFetched {
   /** The entries found. Two tables may each hold an entry with the same id. */
   readonly rows: readonly FetchedBrainEntry[];
   /**
-   * Ids without a row for this caller. An id that does not exist and one the
-   * caller may not read are both listed here, with nothing to tell them apart.
+   * Ids that neither the source nor this caller has. One that does not exist
+   * and one the caller may not read are both listed here, with nothing to tell
+   * them apart. An id that the backend knows to stay in SQLite, or to be closed
+   * in AKB only, is never listed: it makes the whole answer a `not-carried`
+   * refusal, so that SQLite answers.
    */
   readonly notFound: readonly string[];
 }
@@ -140,7 +144,10 @@ export interface MemoryFetched {
  * @task T16115
  */
 export interface MemoryFound {
-  /** The best matches first, at most the query's `limit`. */
+  /**
+   * The best matches first, at most the query's `limit` over all tables together.
+   * An omitted `limit` means 10, as in `searchBrainCompact`.
+   */
   readonly hits: readonly BrainCompactHit[];
   /** All matches this caller may read, before `limit` was applied. */
   readonly total: number;
