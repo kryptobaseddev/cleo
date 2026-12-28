@@ -28,9 +28,9 @@
  * Delivery stays at least once: a crash before ackThrough redelivers.
  * Reply idempotency is per process, like the handler's mutation cache (see
  * startCleoRpcHostListener): replies carry the stable key `cleo-rpc-reply:<id>`,
- * so a reply re-sent after a restart is the same envelope id, and relay-cf
- * answers a re-push of an id it already holds as duplicate (or conflict for a
- * fresh seal), never as a second delivery. A mutation redelivered after a
+ * so within one process a reply goes out once, also when its receipt fails the
+ * check. After a restart it is sent again as a new envelope, and Nexus takes
+ * the first answer to a request. A mutation redelivered after a
  * restart can run again within its grant's lifetime; that is the documented
  * at-least-once contract, not something the reply map could prevent.
  *
@@ -433,6 +433,13 @@ export function createRelayDirectRpcMailbox(
   const pending = new Map<number, boolean>();
   /** Reply idempotency: key -> sent item id. */
   const replies = new Map<string, string>();
+  /** Replies the relay took with a receipt that failed the check. */
+  const unverified = new Set<string>();
+  const receiptError = () =>
+    keyError(
+      'E_RELAY_ACCEPT_UNVERIFIED',
+      'the relay accept is not signed by the key of this project. If the relay key was changed on purpose, restart the listener',
+    );
   let lastGrant: string | null = null;
   let relayPubkey = typeof o.relayPubkey === 'string' ? o.relayPubkey : null;
   let client: RelayDirectClient | null = null;
@@ -586,6 +593,8 @@ export function createRelayDirectRpcMailbox(
       const key = input.idempotencyKey;
       const done = replies.get(key);
       if (done) return { id: done };
+      // The relay took it once and may have delivered it: a second send would be a second message.
+      if (unverified.has(key)) throw receiptError();
       const at = input.to.lastIndexOf('@');
       const toHost = (at < 0 ? '' : input.to.slice(at + 1)).toLowerCase();
       // Only the request itself names the reply target: its relay-authenticated sender key, and only while it is
@@ -626,11 +635,9 @@ export function createRelayDirectRpcMailbox(
           { code: 'E_RELAY_REJECTED' },
         );
       }
-      if (ok.some((t) => t.status === 'accepted' && !t.accept_verified)) {
-        throw keyError(
-          'E_RELAY_ACCEPT_UNVERIFIED',
-          'the relay accept is not signed by the key of this project. If the relay key was changed on purpose, restart the listener',
-        );
+      if (ok.some((t) => !t.accept_verified)) {
+        unverified.add(key);
+        throw receiptError();
       }
       replies.set(key, sent.item_id);
       if (replies.size > 10_000) replies.delete(replies.keys().next().value as string);

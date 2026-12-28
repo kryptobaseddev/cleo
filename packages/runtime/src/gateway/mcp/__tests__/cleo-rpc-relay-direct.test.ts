@@ -565,8 +565,11 @@ describe('createRelayAcceptKeySource (T16134)', () => {
     );
   });
 
-  it('refuses an accept signed by another key', async () => {
-    const r = fakeRelay([{ seq: 1, id: 'A' }], { acceptKey: other.toString('base64') });
+  it.each([
+    'accepted',
+    'duplicate',
+  ])('refuses a receipt (%s) signed by another key, and sends the reply once', async (sendStatus) => {
+    const r = fakeRelay([{ seq: 1, id: 'A' }], { acceptKey: other.toString('base64'), sendStatus });
     const source = createRelayAcceptKeySource({
       relayUrl: 'https://relay.example.dev',
       project: 'fresh',
@@ -574,7 +577,9 @@ describe('createRelayAcceptKeySource (T16134)', () => {
     });
     const mb = mailbox(r.relay, undefined, { relayPubkey: source.get });
     await mb.list({ limit: 10 });
-    await expect(mb.reply(reply)).rejects.toMatchObject({ code: 'E_RELAY_ACCEPT_UNVERIFIED' });
+    for (let i = 0; i < 2; i += 1)
+      await expect(mb.reply(reply)).rejects.toMatchObject({ code: 'E_RELAY_ACCEPT_UNVERIFIED' });
+    expect(r.calls.sends).toHaveLength(1);
   });
 
   it('never takes the wake key, another project or a malformed key', async () => {
