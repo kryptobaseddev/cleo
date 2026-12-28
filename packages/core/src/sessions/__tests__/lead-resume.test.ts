@@ -457,6 +457,7 @@ describe('cleo resume leads with the typed handoff (T15646)', () => {
       proven: 4,
       total: 5,
       counts: { pass: 4, fail: 1 },
+      byCriterion: { C1: 'pass', C2: 'pass', C3: 'pass', C4: 'pass', C5: 'fail' },
       updatedAt: 123,
       next: { id: 'C5', status: 'fail', statement: 'Check the review' },
       read: 'cleo goal status',

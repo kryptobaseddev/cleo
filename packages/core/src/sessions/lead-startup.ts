@@ -92,6 +92,7 @@ const goal: z.ZodType<ResumeGoal> = z
       proven: count,
       total: count,
       counts: z.record(z.string(), count),
+      byCriterion: z.record(z.string().min(1), z.string().min(1)).optional(),
       updatedAt: count,
       next: z
         .object({
@@ -103,13 +104,21 @@ const goal: z.ZodType<ResumeGoal> = z
       read: goalRead,
     }),
   ])
-  .refine(
-    (row) =>
-      Buffer.byteLength(JSON.stringify(row)) <= RESUME_GOAL_BYTES &&
-      (!('counts' in row) ||
-        ((row.counts['pass'] ?? 0) === row.proven &&
-          Object.values(row.counts).reduce((a, b) => a + b, 0) === row.total)),
-  );
+  .refine((row) => {
+    if (Buffer.byteLength(JSON.stringify(row)) > RESUME_GOAL_BYTES) return false;
+    if (!('counts' in row)) return true;
+    if ((row.counts['pass'] ?? 0) !== row.proven) return false;
+    if (Object.values(row.counts).reduce((a, b) => a + b, 0) !== row.total) return false;
+    if (!row.byCriterion) return true;
+    if (row.next && row.byCriterion[row.next.id] !== row.next.status) return false;
+    const states = Object.values(row.byCriterion);
+    return (
+      states.length === row.total &&
+      Object.entries(row.counts).every(
+        ([status, n]) => states.filter((state) => state === status).length === n,
+      )
+    );
+  });
 const DECISION_ID = /^D[\w-]+$/;
 const runs = z
   .object({

@@ -755,12 +755,26 @@ export async function readResumeGoal(
       !Number.isSafeInteger(updatedAt) ||
       !Array.isArray(criteria) ||
       criteria.length !== total ||
-      criteria.some((row) => !row.id || !row.status || typeof row.statement !== 'string') ||
+      criteria.some(
+        (row) =>
+          typeof row.id !== 'string' ||
+          !row.id ||
+          typeof row.status !== 'string' ||
+          !row.status ||
+          typeof row.statement !== 'string',
+      ) ||
       criteria.filter((row) => row.status === 'pass').length !== proven
     )
       return unavailable;
     const counts = Object.create(null) as Record<string, number>;
-    for (const row of criteria) counts[row.status] = (counts[row.status] ?? 0) + 1;
+    const byCriterion = Object.create(null) as Record<string, string>;
+    let minBytes = 0;
+    for (const row of criteria) {
+      if (Object.hasOwn(byCriterion, row.id)) return unavailable;
+      byCriterion[row.id] = row.status;
+      minBytes += row.id.length + row.status.length;
+      counts[row.status] = (counts[row.status] ?? 0) + 1;
+    }
     const finished = ['complete', 'failed', 'aborted', 'superseded'].includes(status);
     const first = !finished && criteria.find((row) => row.status !== 'pass');
     const summary: ResumeGoal = {
@@ -782,6 +796,11 @@ export async function readResumeGoal(
     if (first && summary.next && first.statement.length <= RESUME_GOAL_BYTES) {
       summary.next.statement = first.statement;
       if (!fits()) delete summary.next.statement;
+    }
+    // Keep the instruction first. A prefix of the criteria would hide unproven work.
+    if (total > 0 && minBytes < RESUME_GOAL_BYTES) {
+      summary.byCriterion = byCriterion;
+      if (!fits()) delete summary.byCriterion;
     }
     return summary;
   } catch {

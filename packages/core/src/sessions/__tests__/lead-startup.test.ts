@@ -65,6 +65,7 @@ describe('lead startup host', () => {
       proven: 1,
       total: 2,
       counts: { pass: 1, fail: 1 },
+      byCriterion: { C1: 'pass', C2: 'fail' },
       updatedAt: 12,
       next: { id: 'C2', status: 'fail' },
       read: 'cleo goal status',
@@ -80,6 +81,9 @@ describe('lead startup host', () => {
     expect((await read({ status: 'none' })).incomplete).not.toContain('goal');
     for (const bad of [
       { ...goal, total: 1 },
+      { ...goal, byCriterion: { C1: 'pass' } },
+      { ...goal, byCriterion: { C1: 'fail', C2: 'pass' } },
+      { ...goal, byCriterion: { C1: 'fail', C2: 'fail' } },
       { ...goal, read: 'run' },
       { ...goal, runId: 'x'.repeat(400) },
     ]) {

@@ -106,7 +106,7 @@ function liveGoal(cleo = '', statements = ['s']): void {
       'criteria:',
       ...statements.map(
         (statement, i) =>
-          `  - {id: C${i + 1}, statement: ${JSON.stringify(statement)}, essential: true, check: {kind: command, run: "test -f done.txt"}}`,
+          `  - {id: C${i + 1}, statement: ${JSON.stringify(statement)}, essential: true, check: {kind: command, run: "test -f done${i || ''}.txt"}}`,
       ),
       '',
     ].join('\n'),
@@ -158,10 +158,54 @@ describe('goal status in-process (T15534)', () => {
       proven: 0,
       total: 2,
       counts: { unknown: 2 },
+      byCriterion: { C1: 'unknown', C2: 'unknown' },
       next: { id: 'C1', status: 'unknown', statement: 'Recover the release evidence' },
       read: 'cleo goal status',
     });
     expect(board.summary?.goal).toEqual(brief.resume?.goal);
+  });
+
+  it('T16204 names each passing criterion and the remaining failure after a real tick', async () => {
+    const { readResumeGoal } = await import('../runtime.js');
+    liveGoal('', ['Build', 'Test', 'Review', 'Publish', 'Confirm']);
+    for (const file of ['done.txt', 'done1.txt', 'done2.txt', 'done3.txt']) {
+      writeFileSync(join(root, file), 'proof');
+    }
+    const env = runtime('exports');
+    execFileSync(
+      process.execPath,
+      [join(DIST, 'cli.js'), 'claim', '--session', 's1', '--summary', 'Check all five files'],
+      { cwd: root, env: { ...env, CLEO_HOOK_PROVIDER: PROVIDER } },
+    );
+    const result = await runGoalTick(STOP, {
+      projectRoot: root,
+      provider: PROVIDER,
+      timeoutMs: 20_000,
+      env,
+    });
+    expect(result?.status).toBe(0);
+    expect(await readResumeGoal(root, env)).toMatchObject({
+      proven: 4,
+      total: 5,
+      byCriterion: { C1: 'pass', C2: 'pass', C3: 'pass', C4: 'pass', C5: 'fail' },
+      next: { id: 'C5', status: 'fail', statement: 'Confirm' },
+    });
+  }, 30_000);
+
+  it('T16204 never presents a partial criterion list as the full run', async () => {
+    const { readResumeGoal } = await import('../runtime.js');
+    liveGoal(
+      '',
+      Array.from({ length: 20 }, (_, i) => `Check result ${i}`),
+    );
+    const goal = await readResumeGoal(root, runtime('exports'));
+    expect(goal).toMatchObject({
+      counts: { unknown: 20 },
+      next: { id: 'C1', statement: 'Check result 0' },
+      read: 'cleo goal status',
+    });
+    expect(goal).not.toHaveProperty('byCriterion');
+    expect(Buffer.byteLength(JSON.stringify(goal))).toBeLessThanOrEqual(384);
   });
 
   it('keeps a long multibyte criterion recoverable without quoting a partial instruction', async () => {

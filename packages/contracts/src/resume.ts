@@ -1709,6 +1709,8 @@ export type ResumeGoal =
       proven: number;
       total: number;
       counts: Record<string, number>;
+      /** All criterion IDs and their states, or omitted as a unit. Match runId on the full read. */
+      byCriterion?: Record<string, string>;
       updatedAt: number;
       /** First unproven criterion to inspect. Read the full status for long statements and holds. */
       next?: Pick<GoalRuntimeCriterion, 'id' | 'status'> & { statement?: string };
