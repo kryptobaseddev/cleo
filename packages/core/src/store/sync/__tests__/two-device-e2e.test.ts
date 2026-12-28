@@ -226,7 +226,12 @@ async function push(r: Replica, stream: Stream, secrets?: SecretSeals) {
   return out;
 }
 
-async function pull(r: Replica, stream: Stream, openSecrets?: PullStreamOptions['openSecrets']) {
+async function pull(
+  r: Replica,
+  stream: Stream,
+  openSecrets?: PullStreamOptions['openSecrets'],
+  apply?: PullStreamOptions['apply'],
+) {
   const replica = replicaOf(r);
   const opts: PullStreamOptions = {
     scope: 'project',
@@ -248,6 +253,7 @@ async function pull(r: Replica, stream: Stream, openSecrets?: PullStreamOptions[
       });
     },
     ...(openSecrets ? { openSecrets } : {}),
+    ...(apply ? { apply } : {}),
   };
   const out = await pullStream(r.db, opts);
   expect(out.refused).toBeNull();
@@ -1557,6 +1563,40 @@ describe('the command logs reach a second device (T13777)', () => {
     expect(() => b.db.exec("UPDATE tasks_session_handoff_entries SET handoff_json = '{}'")).toThrow(
       /T1609_HANDOFF_IMMUTABLE/,
     );
+  });
+
+  it('a device that applies a handoff sends no session change of its own (T16138)', async () => {
+    const { a, b } = await twoDevices();
+    const stream = fakeStream();
+    const handoffOf = (r: Replica) =>
+      r.db.prepare("SELECT handoff_json AS h FROM tasks_sessions WHERE id = 'ses_t16138'").get();
+    const ownTxns = (r: Replica) => r.db.prepare('SELECT count(*) AS n FROM _sync_txn').get();
+    write(
+      a.db,
+      `INSERT INTO tasks_sessions (id, name, started_at) VALUES ('ses_t16138', 'mirror', '2026-12-28 09:00:00')`,
+    );
+    await push(a, stream);
+    await pull(b, stream);
+    await push(b, stream);
+    const before = ownTxns(b);
+    // Written outside a capture frame, the entry and a's mirrored session change
+    // ship as two transactions. A page of one: b applies the entry alone first, and its
+    // mirror trigger fills the session.
+    a.db.exec(
+      `INSERT INTO tasks_session_handoff_entries (session_id, handoff_json, created_at) VALUES
+         ('ses_t16138', '{"note":"done"}', '2026-12-28 09:00:01')`,
+    );
+    // a empties the column before b syncs: b's own copy would carry a newer clock and
+    // put the text back on a.
+    write(a.db, "UPDATE tasks_sessions SET handoff_json = NULL WHERE id = 'ses_t16138'");
+    await push(a, stream);
+    await pull(b, stream, undefined, { pageMs: -1 });
+    await push(b, stream);
+    await pull(a, stream);
+    await pull(b, stream);
+    expect([handoffOf(a), handoffOf(b)]).toEqual([{ h: null }, { h: null }]);
+    expect(ownTxns(b)).toEqual(before);
+    expect(contentChecksums(b.db)).toEqual(contentChecksums(a.db));
   });
 
   it('a later handoff row for the same session has no uid, is never captured and stays on its device', async () => {

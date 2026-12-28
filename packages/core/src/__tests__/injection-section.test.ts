@@ -486,7 +486,7 @@ describe('vendored AKB builder and reader (T16048)', () => {
     return hits;
   }
 
-  it('pins the released files and adds no dependency', () => {
+  it('pins the released files and adds no dependency to core', () => {
     const vendor = join(core, 'vendor/akb');
     const manifest = JSON.parse(readFileSync(join(vendor, 'manifest.json'), 'utf8'));
     expect(manifest.version).toBe(REFERENCE_PACKAGE_VERSION);
@@ -513,7 +513,8 @@ describe('vendored AKB builder and reader (T16048)', () => {
     const using = files.filter((f) =>
       readFileSync(join(repo, f), 'utf8').includes('@cleocode/akb-core'),
     );
-    expect(using).toEqual([]);
+    // Studio reads project documents with the package (T15957); core vendors its files.
+    expect(using).toEqual(['packages/studio/package.json', 'pnpm-lock.yaml']);
   });
 
   it('packages the same bytes twice, reads them offline and falls back on damage', () => {

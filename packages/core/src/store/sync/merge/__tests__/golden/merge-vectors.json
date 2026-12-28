@@ -1,0 +1,3081 @@
+{
+  "ledgerVersion": 1,
+  "merge": [
+    {
+      "name": "insert, then two devices edit different fields",
+      "table": "tasks_tasks",
+      "columns": [
+        "title",
+        "status",
+        "completed_at",
+        "cancelled_at",
+        "cancellation_reason",
+        "pipeline_stage",
+        "verification_json"
+      ],
+      "steps": [
+        {
+          "actorOp": null,
+          "op": {
+            "t": "tasks_tasks",
+            "u": "uid-1",
+            "o": "I",
+            "h": "1700000000001-000000-11111111-1111-4111-8111-111111111111",
+            "a": {
+              "title": "a",
+              "status": "pending",
+              "pipeline_stage": "research"
+            }
+          }
+        },
+        {
+          "actorOp": null,
+          "op": {
+            "t": "tasks_tasks",
+            "u": "uid-1",
+            "o": "U",
+            "h": "1700000000002-000000-11111111-1111-4111-8111-111111111111",
+            "a": {
+              "title": "b"
+            },
+            "b": {
+              "title": "a"
+            }
+          }
+        },
+        {
+          "actorOp": null,
+          "op": {
+            "t": "tasks_tasks",
+            "u": "uid-1",
+            "o": "U",
+            "h": "1700000000003-000000-22222222-2222-4222-8222-222222222222",
+            "a": {
+              "pipeline_stage": "testing"
+            },
+            "b": {
+              "pipeline_stage": "research"
+            }
+          }
+        }
+      ],
+      "outcomes": [
+        {
+          "status": "applied",
+          "effect": "insert",
+          "conflicts": []
+        },
+        {
+          "status": "applied",
+          "effect": "update",
+          "conflicts": []
+        },
+        {
+          "status": "applied",
+          "effect": "update",
+          "conflicts": []
+        }
+      ],
+      "row": {
+        "live": true,
+        "tombstone": null,
+        "fields": {
+          "title": {
+            "value": "b",
+            "hlc": "1700000000002-000000-11111111-1111-4111-8111-111111111111"
+          },
+          "status": {
+            "value": "pending",
+            "hlc": "1700000000001-000000-11111111-1111-4111-8111-111111111111"
+          },
+          "pipeline_stage": {
+            "value": "testing",
+            "hlc": "1700000000003-000000-22222222-2222-4222-8222-222222222222"
+          },
+          "completed_at": {
+            "value": null,
+            "hlc": "1700000000001-000000-11111111-1111-4111-8111-111111111111"
+          },
+          "cancelled_at": {
+            "value": null,
+            "hlc": "1700000000001-000000-11111111-1111-4111-8111-111111111111"
+          },
+          "cancellation_reason": {
+            "value": null,
+            "hlc": "1700000000001-000000-11111111-1111-4111-8111-111111111111"
+          }
+        }
+      }
+    },
+    {
+      "name": "insert, then two devices edit different fields, other order",
+      "table": "tasks_tasks",
+      "columns": [
+        "title",
+        "status",
+        "completed_at",
+        "cancelled_at",
+        "cancellation_reason",
+        "pipeline_stage",
+        "verification_json"
+      ],
+      "steps": [
+        {
+          "actorOp": null,
+          "op": {
+            "t": "tasks_tasks",
+            "u": "uid-1",
+            "o": "I",
+            "h": "1700000000001-000000-11111111-1111-4111-8111-111111111111",
+            "a": {
+              "title": "a",
+              "status": "pending",
+              "pipeline_stage": "research"
+            }
+          }
+        },
+        {
+          "actorOp": null,
+          "op": {
+            "t": "tasks_tasks",
+            "u": "uid-1",
+            "o": "U",
+            "h": "1700000000003-000000-22222222-2222-4222-8222-222222222222",
+            "a": {
+              "pipeline_stage": "testing"
+            },
+            "b": {
+              "pipeline_stage": "research"
+            }
+          }
+        },
+        {
+          "actorOp": null,
+          "op": {
+            "t": "tasks_tasks",
+            "u": "uid-1",
+            "o": "U",
+            "h": "1700000000002-000000-11111111-1111-4111-8111-111111111111",
+            "a": {
+              "title": "b"
+            },
+            "b": {
+              "title": "a"
+            }
+          }
+        }
+      ],
+      "outcomes": [
+        {
+          "status": "applied",
+          "effect": "insert",
+          "conflicts": []
+        },
+        {
+          "status": "applied",
+          "effect": "update",
+          "conflicts": []
+        },
+        {
+          "status": "applied",
+          "effect": "update",
+          "conflicts": []
+        }
+      ],
+      "row": {
+        "live": true,
+        "tombstone": null,
+        "fields": {
+          "title": {
+            "value": "b",
+            "hlc": "1700000000002-000000-11111111-1111-4111-8111-111111111111"
+          },
+          "status": {
+            "value": "pending",
+            "hlc": "1700000000001-000000-11111111-1111-4111-8111-111111111111"
+          },
+          "pipeline_stage": {
+            "value": "testing",
+            "hlc": "1700000000003-000000-22222222-2222-4222-8222-222222222222"
+          },
+          "completed_at": {
+            "value": null,
+            "hlc": "1700000000001-000000-11111111-1111-4111-8111-111111111111"
+          },
+          "cancelled_at": {
+            "value": null,
+            "hlc": "1700000000001-000000-11111111-1111-4111-8111-111111111111"
+          },
+          "cancellation_reason": {
+            "value": null,
+            "hlc": "1700000000001-000000-11111111-1111-4111-8111-111111111111"
+          }
+        }
+      }
+    },
+    {
+      "name": "two devices edit the same field",
+      "table": "tasks_tasks",
+      "columns": [
+        "title",
+        "status",
+        "completed_at",
+        "cancelled_at",
+        "cancellation_reason",
+        "pipeline_stage",
+        "verification_json"
+      ],
+      "steps": [
+        {
+          "actorOp": null,
+          "op": {
+            "t": "tasks_tasks",
+            "u": "uid-1",
+            "o": "I",
+            "h": "1700000000001-000000-11111111-1111-4111-8111-111111111111",
+            "a": {
+              "title": "a",
+              "status": "pending",
+              "pipeline_stage": "research"
+            }
+          }
+        },
+        {
+          "actorOp": null,
+          "op": {
+            "t": "tasks_tasks",
+            "u": "uid-1",
+            "o": "U",
+            "h": "1700000000002-000000-11111111-1111-4111-8111-111111111111",
+            "a": {
+              "title": "b"
+            },
+            "b": {
+              "title": "a"
+            }
+          }
+        },
+        {
+          "actorOp": null,
+          "op": {
+            "t": "tasks_tasks",
+            "u": "uid-1",
+            "o": "U",
+            "h": "1700000000003-000000-22222222-2222-4222-8222-222222222222",
+            "a": {
+              "title": "c"
+            },
+            "b": {
+              "title": "a"
+            }
+          }
+        }
+      ],
+      "outcomes": [
+        {
+          "status": "applied",
+          "effect": "insert",
+          "conflicts": []
+        },
+        {
+          "status": "applied",
+          "effect": "update",
+          "conflicts": []
+        },
+        {
+          "status": "applied",
+          "effect": "update",
+          "conflicts": [
+            [
+              "field",
+              null,
+              "incoming-applied"
+            ]
+          ]
+        }
+      ],
+      "row": {
+        "live": true,
+        "tombstone": null,
+        "fields": {
+          "title": {
+            "value": "c",
+            "hlc": "1700000000003-000000-22222222-2222-4222-8222-222222222222"
+          },
+          "status": {
+            "value": "pending",
+            "hlc": "1700000000001-000000-11111111-1111-4111-8111-111111111111"
+          },
+          "pipeline_stage": {
+            "value": "research",
+            "hlc": "1700000000001-000000-11111111-1111-4111-8111-111111111111"
+          },
+          "completed_at": {
+            "value": null,
+            "hlc": "1700000000001-000000-11111111-1111-4111-8111-111111111111"
+          },
+          "cancelled_at": {
+            "value": null,
+            "hlc": "1700000000001-000000-11111111-1111-4111-8111-111111111111"
+          },
+          "cancellation_reason": {
+            "value": null,
+            "hlc": "1700000000001-000000-11111111-1111-4111-8111-111111111111"
+          }
+        }
+      }
+    },
+    {
+      "name": "two devices edit the same field, other order",
+      "table": "tasks_tasks",
+      "columns": [
+        "title",
+        "status",
+        "completed_at",
+        "cancelled_at",
+        "cancellation_reason",
+        "pipeline_stage",
+        "verification_json"
+      ],
+      "steps": [
+        {
+          "actorOp": null,
+          "op": {
+            "t": "tasks_tasks",
+            "u": "uid-1",
+            "o": "I",
+            "h": "1700000000001-000000-11111111-1111-4111-8111-111111111111",
+            "a": {
+              "title": "a",
+              "status": "pending",
+              "pipeline_stage": "research"
+            }
+          }
+        },
+        {
+          "actorOp": null,
+          "op": {
+            "t": "tasks_tasks",
+            "u": "uid-1",
+            "o": "U",
+            "h": "1700000000003-000000-22222222-2222-4222-8222-222222222222",
+            "a": {
+              "title": "c"
+            },
+            "b": {
+              "title": "a"
+            }
+          }
+        },
+        {
+          "actorOp": null,
+          "op": {
+            "t": "tasks_tasks",
+            "u": "uid-1",
+            "o": "U",
+            "h": "1700000000002-000000-11111111-1111-4111-8111-111111111111",
+            "a": {
+              "title": "b"
+            },
+            "b": {
+              "title": "a"
+            }
+          }
+        }
+      ],
+      "outcomes": [
+        {
+          "status": "applied",
+          "effect": "insert",
+          "conflicts": []
+        },
+        {
+          "status": "applied",
+          "effect": "update",
+          "conflicts": []
+        },
+        {
+          "status": "skipped",
+          "effect": "none",
+          "conflicts": [
+            [
+              "field",
+              null,
+              "incoming-dropped"
+            ]
+          ]
+        }
+      ],
+      "row": {
+        "live": true,
+        "tombstone": null,
+        "fields": {
+          "title": {
+            "value": "c",
+            "hlc": "1700000000003-000000-22222222-2222-4222-8222-222222222222"
+          },
+          "status": {
+            "value": "pending",
+            "hlc": "1700000000001-000000-11111111-1111-4111-8111-111111111111"
+          },
+          "pipeline_stage": {
+            "value": "research",
+            "hlc": "1700000000001-000000-11111111-1111-4111-8111-111111111111"
+          },
+          "completed_at": {
+            "value": null,
+            "hlc": "1700000000001-000000-11111111-1111-4111-8111-111111111111"
+          },
+          "cancelled_at": {
+            "value": null,
+            "hlc": "1700000000001-000000-11111111-1111-4111-8111-111111111111"
+          },
+          "cancellation_reason": {
+            "value": null,
+            "hlc": "1700000000001-000000-11111111-1111-4111-8111-111111111111"
+          }
+        }
+      }
+    },
+    {
+      "name": "done is not undone by a late status write",
+      "table": "tasks_tasks",
+      "columns": [
+        "title",
+        "status",
+        "completed_at",
+        "cancelled_at",
+        "cancellation_reason",
+        "pipeline_stage",
+        "verification_json"
+      ],
+      "steps": [
+        {
+          "actorOp": null,
+          "op": {
+            "t": "tasks_tasks",
+            "u": "uid-1",
+            "o": "I",
+            "h": "1700000000001-000000-11111111-1111-4111-8111-111111111111",
+            "a": {
+              "title": "a",
+              "status": "pending",
+              "pipeline_stage": "research"
+            }
+          }
+        },
+        {
+          "actorOp": "tasks.complete",
+          "op": {
+            "t": "tasks_tasks",
+            "u": "uid-1",
+            "o": "U",
+            "h": "1700000000002-000000-11111111-1111-4111-8111-111111111111",
+            "a": {
+              "status": "done",
+              "completed_at": "2026-01-01",
+              "cancelled_at": null,
+              "cancellation_reason": null
+            }
+          }
+        },
+        {
+          "actorOp": "tasks.update",
+          "op": {
+            "t": "tasks_tasks",
+            "u": "uid-1",
+            "o": "U",
+            "h": "1700000000003-000000-22222222-2222-4222-8222-222222222222",
+            "a": {
+              "status": "active",
+              "completed_at": null,
+              "cancelled_at": null,
+              "cancellation_reason": null
+            }
+          }
+        }
+      ],
+      "outcomes": [
+        {
+          "status": "applied",
+          "effect": "insert",
+          "conflicts": []
+        },
+        {
+          "status": "applied",
+          "effect": "update",
+          "conflicts": []
+        },
+        {
+          "status": "void",
+          "effect": "none",
+          "conflicts": [
+            [
+              "typed-rule",
+              "task.status.absorbing",
+              "incoming-dropped"
+            ]
+          ]
+        }
+      ],
+      "row": {
+        "live": true,
+        "tombstone": null,
+        "fields": {
+          "title": {
+            "value": "a",
+            "hlc": "1700000000001-000000-11111111-1111-4111-8111-111111111111"
+          },
+          "status": {
+            "value": "done",
+            "hlc": "1700000000002-000000-11111111-1111-4111-8111-111111111111"
+          },
+          "pipeline_stage": {
+            "value": "contribution",
+            "hlc": "1700000000002-000000-11111111-1111-4111-8111-111111111111",
+            "frontier": [
+              {
+                "value": "research",
+                "hlc": "1700000000001-000000-11111111-1111-4111-8111-111111111111"
+              }
+            ],
+            "derived": true
+          },
+          "completed_at": {
+            "value": "2026-01-01",
+            "hlc": "1700000000002-000000-11111111-1111-4111-8111-111111111111"
+          },
+          "cancelled_at": {
+            "value": null,
+            "hlc": "1700000000002-000000-11111111-1111-4111-8111-111111111111"
+          },
+          "cancellation_reason": {
+            "value": null,
+            "hlc": "1700000000002-000000-11111111-1111-4111-8111-111111111111"
+          }
+        }
+      }
+    },
+    {
+      "name": "done is not undone by a late status write, other order",
+      "table": "tasks_tasks",
+      "columns": [
+        "title",
+        "status",
+        "completed_at",
+        "cancelled_at",
+        "cancellation_reason",
+        "pipeline_stage",
+        "verification_json"
+      ],
+      "steps": [
+        {
+          "actorOp": null,
+          "op": {
+            "t": "tasks_tasks",
+            "u": "uid-1",
+            "o": "I",
+            "h": "1700000000001-000000-11111111-1111-4111-8111-111111111111",
+            "a": {
+              "title": "a",
+              "status": "pending",
+              "pipeline_stage": "research"
+            }
+          }
+        },
+        {
+          "actorOp": "tasks.update",
+          "op": {
+            "t": "tasks_tasks",
+            "u": "uid-1",
+            "o": "U",
+            "h": "1700000000003-000000-22222222-2222-4222-8222-222222222222",
+            "a": {
+              "status": "active",
+              "completed_at": null,
+              "cancelled_at": null,
+              "cancellation_reason": null
+            }
+          }
+        },
+        {
+          "actorOp": "tasks.complete",
+          "op": {
+            "t": "tasks_tasks",
+            "u": "uid-1",
+            "o": "U",
+            "h": "1700000000002-000000-11111111-1111-4111-8111-111111111111",
+            "a": {
+              "status": "done",
+              "completed_at": "2026-01-01",
+              "cancelled_at": null,
+              "cancellation_reason": null
+            }
+          }
+        }
+      ],
+      "outcomes": [
+        {
+          "status": "applied",
+          "effect": "insert",
+          "conflicts": []
+        },
+        {
+          "status": "applied",
+          "effect": "update",
+          "conflicts": []
+        },
+        {
+          "status": "applied",
+          "effect": "update",
+          "conflicts": [
+            [
+              "typed-rule",
+              "task.status.absorbing",
+              "incoming-applied"
+            ]
+          ]
+        }
+      ],
+      "row": {
+        "live": true,
+        "tombstone": null,
+        "fields": {
+          "title": {
+            "value": "a",
+            "hlc": "1700000000001-000000-11111111-1111-4111-8111-111111111111"
+          },
+          "status": {
+            "value": "done",
+            "hlc": "1700000000002-000000-11111111-1111-4111-8111-111111111111"
+          },
+          "pipeline_stage": {
+            "value": "contribution",
+            "hlc": "1700000000002-000000-11111111-1111-4111-8111-111111111111",
+            "frontier": [
+              {
+                "value": "research",
+                "hlc": "1700000000001-000000-11111111-1111-4111-8111-111111111111"
+              }
+            ],
+            "derived": true
+          },
+          "completed_at": {
+            "value": "2026-01-01",
+            "hlc": "1700000000002-000000-11111111-1111-4111-8111-111111111111"
+          },
+          "cancelled_at": {
+            "value": null,
+            "hlc": "1700000000002-000000-11111111-1111-4111-8111-111111111111"
+          },
+          "cancellation_reason": {
+            "value": null,
+            "hlc": "1700000000002-000000-11111111-1111-4111-8111-111111111111"
+          }
+        }
+      }
+    },
+    {
+      "name": "reopen leaves done",
+      "table": "tasks_tasks",
+      "columns": [
+        "title",
+        "status",
+        "completed_at",
+        "cancelled_at",
+        "cancellation_reason",
+        "pipeline_stage",
+        "verification_json"
+      ],
+      "steps": [
+        {
+          "actorOp": null,
+          "op": {
+            "t": "tasks_tasks",
+            "u": "uid-1",
+            "o": "I",
+            "h": "1700000000001-000000-11111111-1111-4111-8111-111111111111",
+            "a": {
+              "title": "a",
+              "status": "pending",
+              "pipeline_stage": "research"
+            }
+          }
+        },
+        {
+          "actorOp": "tasks.complete",
+          "op": {
+            "t": "tasks_tasks",
+            "u": "uid-1",
+            "o": "U",
+            "h": "1700000000002-000000-11111111-1111-4111-8111-111111111111",
+            "a": {
+              "status": "done",
+              "completed_at": "2026-01-01",
+              "cancelled_at": null,
+              "cancellation_reason": null
+            }
+          }
+        },
+        {
+          "actorOp": "tasks.reopen",
+          "op": {
+            "t": "tasks_tasks",
+            "u": "uid-1",
+            "o": "U",
+            "h": "1700000000003-000000-22222222-2222-4222-8222-222222222222",
+            "a": {
+              "status": "active",
+              "completed_at": null,
+              "cancelled_at": null,
+              "cancellation_reason": null
+            }
+          }
+        }
+      ],
+      "outcomes": [
+        {
+          "status": "applied",
+          "effect": "insert",
+          "conflicts": []
+        },
+        {
+          "status": "applied",
+          "effect": "update",
+          "conflicts": []
+        },
+        {
+          "status": "applied",
+          "effect": "update",
+          "conflicts": []
+        }
+      ],
+      "row": {
+        "live": true,
+        "tombstone": null,
+        "fields": {
+          "title": {
+            "value": "a",
+            "hlc": "1700000000001-000000-11111111-1111-4111-8111-111111111111"
+          },
+          "status": {
+            "value": "active",
+            "hlc": "1700000000003-000000-22222222-2222-4222-8222-222222222222",
+            "leave": "1700000000003-000000-22222222-2222-4222-8222-222222222222"
+          },
+          "pipeline_stage": {
+            "value": "research",
+            "hlc": "1700000000001-000000-11111111-1111-4111-8111-111111111111"
+          },
+          "completed_at": {
+            "value": null,
+            "hlc": "1700000000003-000000-22222222-2222-4222-8222-222222222222"
+          },
+          "cancelled_at": {
+            "value": null,
+            "hlc": "1700000000003-000000-22222222-2222-4222-8222-222222222222"
+          },
+          "cancellation_reason": {
+            "value": null,
+            "hlc": "1700000000003-000000-22222222-2222-4222-8222-222222222222"
+          }
+        }
+      }
+    },
+    {
+      "name": "reopen leaves done, other order",
+      "table": "tasks_tasks",
+      "columns": [
+        "title",
+        "status",
+        "completed_at",
+        "cancelled_at",
+        "cancellation_reason",
+        "pipeline_stage",
+        "verification_json"
+      ],
+      "steps": [
+        {
+          "actorOp": null,
+          "op": {
+            "t": "tasks_tasks",
+            "u": "uid-1",
+            "o": "I",
+            "h": "1700000000001-000000-11111111-1111-4111-8111-111111111111",
+            "a": {
+              "title": "a",
+              "status": "pending",
+              "pipeline_stage": "research"
+            }
+          }
+        },
+        {
+          "actorOp": "tasks.reopen",
+          "op": {
+            "t": "tasks_tasks",
+            "u": "uid-1",
+            "o": "U",
+            "h": "1700000000003-000000-22222222-2222-4222-8222-222222222222",
+            "a": {
+              "status": "active",
+              "completed_at": null,
+              "cancelled_at": null,
+              "cancellation_reason": null
+            }
+          }
+        },
+        {
+          "actorOp": "tasks.complete",
+          "op": {
+            "t": "tasks_tasks",
+            "u": "uid-1",
+            "o": "U",
+            "h": "1700000000002-000000-11111111-1111-4111-8111-111111111111",
+            "a": {
+              "status": "done",
+              "completed_at": "2026-01-01",
+              "cancelled_at": null,
+              "cancellation_reason": null
+            }
+          }
+        }
+      ],
+      "outcomes": [
+        {
+          "status": "applied",
+          "effect": "insert",
+          "conflicts": []
+        },
+        {
+          "status": "applied",
+          "effect": "update",
+          "conflicts": []
+        },
+        {
+          "status": "applied",
+          "effect": "update",
+          "conflicts": [
+            [
+              "typed-rule",
+              "task.status.absorbing",
+              "incoming-applied"
+            ]
+          ]
+        }
+      ],
+      "row": {
+        "live": true,
+        "tombstone": null,
+        "fields": {
+          "title": {
+            "value": "a",
+            "hlc": "1700000000001-000000-11111111-1111-4111-8111-111111111111"
+          },
+          "status": {
+            "value": "done",
+            "hlc": "1700000000002-000000-11111111-1111-4111-8111-111111111111"
+          },
+          "pipeline_stage": {
+            "value": "contribution",
+            "hlc": "1700000000002-000000-11111111-1111-4111-8111-111111111111",
+            "frontier": [
+              {
+                "value": "research",
+                "hlc": "1700000000001-000000-11111111-1111-4111-8111-111111111111"
+              }
+            ],
+            "derived": true
+          },
+          "completed_at": {
+            "value": "2026-01-01",
+            "hlc": "1700000000002-000000-11111111-1111-4111-8111-111111111111"
+          },
+          "cancelled_at": {
+            "value": null,
+            "hlc": "1700000000002-000000-11111111-1111-4111-8111-111111111111"
+          },
+          "cancellation_reason": {
+            "value": null,
+            "hlc": "1700000000002-000000-11111111-1111-4111-8111-111111111111"
+          }
+        }
+      }
+    },
+    {
+      "name": "the stage only moves forward",
+      "table": "tasks_tasks",
+      "columns": [
+        "title",
+        "status",
+        "completed_at",
+        "cancelled_at",
+        "cancellation_reason",
+        "pipeline_stage",
+        "verification_json"
+      ],
+      "steps": [
+        {
+          "actorOp": null,
+          "op": {
+            "t": "tasks_tasks",
+            "u": "uid-1",
+            "o": "I",
+            "h": "1700000000001-000000-11111111-1111-4111-8111-111111111111",
+            "a": {
+              "title": "a",
+              "status": "pending",
+              "pipeline_stage": "research"
+            }
+          }
+        },
+        {
+          "actorOp": null,
+          "op": {
+            "t": "tasks_tasks",
+            "u": "uid-1",
+            "o": "U",
+            "h": "1700000000002-000000-11111111-1111-4111-8111-111111111111",
+            "a": {
+              "pipeline_stage": "testing"
+            }
+          }
+        },
+        {
+          "actorOp": null,
+          "op": {
+            "t": "tasks_tasks",
+            "u": "uid-1",
+            "o": "U",
+            "h": "1700000000003-000000-22222222-2222-4222-8222-222222222222",
+            "a": {
+              "pipeline_stage": "specification"
+            }
+          }
+        }
+      ],
+      "outcomes": [
+        {
+          "status": "applied",
+          "effect": "insert",
+          "conflicts": []
+        },
+        {
+          "status": "applied",
+          "effect": "update",
+          "conflicts": []
+        },
+        {
+          "status": "skipped",
+          "effect": "none",
+          "conflicts": [
+            [
+              "typed-rule",
+              "task.pipeline-stage.max",
+              "incoming-dropped"
+            ]
+          ]
+        }
+      ],
+      "row": {
+        "live": true,
+        "tombstone": null,
+        "fields": {
+          "title": {
+            "value": "a",
+            "hlc": "1700000000001-000000-11111111-1111-4111-8111-111111111111"
+          },
+          "status": {
+            "value": "pending",
+            "hlc": "1700000000001-000000-11111111-1111-4111-8111-111111111111"
+          },
+          "pipeline_stage": {
+            "value": "testing",
+            "hlc": "1700000000002-000000-11111111-1111-4111-8111-111111111111",
+            "frontier": [
+              {
+                "value": "testing",
+                "hlc": "1700000000002-000000-11111111-1111-4111-8111-111111111111"
+              },
+              {
+                "value": "specification",
+                "hlc": "1700000000003-000000-22222222-2222-4222-8222-222222222222"
+              }
+            ]
+          },
+          "completed_at": {
+            "value": null,
+            "hlc": "1700000000001-000000-11111111-1111-4111-8111-111111111111"
+          },
+          "cancelled_at": {
+            "value": null,
+            "hlc": "1700000000001-000000-11111111-1111-4111-8111-111111111111"
+          },
+          "cancellation_reason": {
+            "value": null,
+            "hlc": "1700000000001-000000-11111111-1111-4111-8111-111111111111"
+          }
+        }
+      }
+    },
+    {
+      "name": "the stage only moves forward, other order",
+      "table": "tasks_tasks",
+      "columns": [
+        "title",
+        "status",
+        "completed_at",
+        "cancelled_at",
+        "cancellation_reason",
+        "pipeline_stage",
+        "verification_json"
+      ],
+      "steps": [
+        {
+          "actorOp": null,
+          "op": {
+            "t": "tasks_tasks",
+            "u": "uid-1",
+            "o": "I",
+            "h": "1700000000001-000000-11111111-1111-4111-8111-111111111111",
+            "a": {
+              "title": "a",
+              "status": "pending",
+              "pipeline_stage": "research"
+            }
+          }
+        },
+        {
+          "actorOp": null,
+          "op": {
+            "t": "tasks_tasks",
+            "u": "uid-1",
+            "o": "U",
+            "h": "1700000000003-000000-22222222-2222-4222-8222-222222222222",
+            "a": {
+              "pipeline_stage": "specification"
+            }
+          }
+        },
+        {
+          "actorOp": null,
+          "op": {
+            "t": "tasks_tasks",
+            "u": "uid-1",
+            "o": "U",
+            "h": "1700000000002-000000-11111111-1111-4111-8111-111111111111",
+            "a": {
+              "pipeline_stage": "testing"
+            }
+          }
+        }
+      ],
+      "outcomes": [
+        {
+          "status": "applied",
+          "effect": "insert",
+          "conflicts": []
+        },
+        {
+          "status": "applied",
+          "effect": "update",
+          "conflicts": []
+        },
+        {
+          "status": "applied",
+          "effect": "update",
+          "conflicts": [
+            [
+              "typed-rule",
+              "task.pipeline-stage.max",
+              "incoming-applied"
+            ]
+          ]
+        }
+      ],
+      "row": {
+        "live": true,
+        "tombstone": null,
+        "fields": {
+          "title": {
+            "value": "a",
+            "hlc": "1700000000001-000000-11111111-1111-4111-8111-111111111111"
+          },
+          "status": {
+            "value": "pending",
+            "hlc": "1700000000001-000000-11111111-1111-4111-8111-111111111111"
+          },
+          "pipeline_stage": {
+            "value": "testing",
+            "hlc": "1700000000002-000000-11111111-1111-4111-8111-111111111111",
+            "frontier": [
+              {
+                "value": "testing",
+                "hlc": "1700000000002-000000-11111111-1111-4111-8111-111111111111"
+              },
+              {
+                "value": "specification",
+                "hlc": "1700000000003-000000-22222222-2222-4222-8222-222222222222"
+              }
+            ]
+          },
+          "completed_at": {
+            "value": null,
+            "hlc": "1700000000001-000000-11111111-1111-4111-8111-111111111111"
+          },
+          "cancelled_at": {
+            "value": null,
+            "hlc": "1700000000001-000000-11111111-1111-4111-8111-111111111111"
+          },
+          "cancellation_reason": {
+            "value": null,
+            "hlc": "1700000000001-000000-11111111-1111-4111-8111-111111111111"
+          }
+        }
+      }
+    },
+    {
+      "name": "verification is frozen once done",
+      "table": "tasks_tasks",
+      "columns": [
+        "title",
+        "status",
+        "completed_at",
+        "cancelled_at",
+        "cancellation_reason",
+        "pipeline_stage",
+        "verification_json"
+      ],
+      "steps": [
+        {
+          "actorOp": null,
+          "op": {
+            "t": "tasks_tasks",
+            "u": "uid-1",
+            "o": "I",
+            "h": "1700000000001-000000-11111111-1111-4111-8111-111111111111",
+            "a": {
+              "title": "a",
+              "status": "pending",
+              "pipeline_stage": "research"
+            }
+          }
+        },
+        {
+          "actorOp": "tasks.complete",
+          "op": {
+            "t": "tasks_tasks",
+            "u": "uid-1",
+            "o": "U",
+            "h": "1700000000002-000000-11111111-1111-4111-8111-111111111111",
+            "a": {
+              "status": "done",
+              "completed_at": "2026-01-01",
+              "cancelled_at": null,
+              "cancellation_reason": null
+            }
+          }
+        },
+        {
+          "actorOp": null,
+          "op": {
+            "t": "tasks_tasks",
+            "u": "uid-1",
+            "o": "U",
+            "h": "1700000000003-000000-22222222-2222-4222-8222-222222222222",
+            "a": {
+              "verification_json": "{}"
+            }
+          }
+        }
+      ],
+      "outcomes": [
+        {
+          "status": "applied",
+          "effect": "insert",
+          "conflicts": []
+        },
+        {
+          "status": "applied",
+          "effect": "update",
+          "conflicts": []
+        },
+        {
+          "status": "void",
+          "effect": "none",
+          "conflicts": [
+            [
+              "typed-rule",
+              "task.verification.frozen-on-done",
+              "incoming-dropped"
+            ]
+          ]
+        }
+      ],
+      "row": {
+        "live": true,
+        "tombstone": null,
+        "fields": {
+          "title": {
+            "value": "a",
+            "hlc": "1700000000001-000000-11111111-1111-4111-8111-111111111111"
+          },
+          "status": {
+            "value": "done",
+            "hlc": "1700000000002-000000-11111111-1111-4111-8111-111111111111"
+          },
+          "pipeline_stage": {
+            "value": "contribution",
+            "hlc": "1700000000002-000000-11111111-1111-4111-8111-111111111111",
+            "frontier": [
+              {
+                "value": "research",
+                "hlc": "1700000000001-000000-11111111-1111-4111-8111-111111111111"
+              }
+            ],
+            "derived": true
+          },
+          "completed_at": {
+            "value": "2026-01-01",
+            "hlc": "1700000000002-000000-11111111-1111-4111-8111-111111111111"
+          },
+          "cancelled_at": {
+            "value": null,
+            "hlc": "1700000000002-000000-11111111-1111-4111-8111-111111111111"
+          },
+          "cancellation_reason": {
+            "value": null,
+            "hlc": "1700000000002-000000-11111111-1111-4111-8111-111111111111"
+          }
+        }
+      }
+    },
+    {
+      "name": "verification is frozen once done, other order",
+      "table": "tasks_tasks",
+      "columns": [
+        "title",
+        "status",
+        "completed_at",
+        "cancelled_at",
+        "cancellation_reason",
+        "pipeline_stage",
+        "verification_json"
+      ],
+      "steps": [
+        {
+          "actorOp": null,
+          "op": {
+            "t": "tasks_tasks",
+            "u": "uid-1",
+            "o": "I",
+            "h": "1700000000001-000000-11111111-1111-4111-8111-111111111111",
+            "a": {
+              "title": "a",
+              "status": "pending",
+              "pipeline_stage": "research"
+            }
+          }
+        },
+        {
+          "actorOp": null,
+          "op": {
+            "t": "tasks_tasks",
+            "u": "uid-1",
+            "o": "U",
+            "h": "1700000000003-000000-22222222-2222-4222-8222-222222222222",
+            "a": {
+              "verification_json": "{}"
+            }
+          }
+        },
+        {
+          "actorOp": "tasks.complete",
+          "op": {
+            "t": "tasks_tasks",
+            "u": "uid-1",
+            "o": "U",
+            "h": "1700000000002-000000-11111111-1111-4111-8111-111111111111",
+            "a": {
+              "status": "done",
+              "completed_at": "2026-01-01",
+              "cancelled_at": null,
+              "cancellation_reason": null
+            }
+          }
+        }
+      ],
+      "outcomes": [
+        {
+          "status": "applied",
+          "effect": "insert",
+          "conflicts": []
+        },
+        {
+          "status": "applied",
+          "effect": "update",
+          "conflicts": []
+        },
+        {
+          "status": "applied",
+          "effect": "update",
+          "conflicts": []
+        }
+      ],
+      "row": {
+        "live": true,
+        "tombstone": null,
+        "fields": {
+          "title": {
+            "value": "a",
+            "hlc": "1700000000001-000000-11111111-1111-4111-8111-111111111111"
+          },
+          "status": {
+            "value": "done",
+            "hlc": "1700000000002-000000-11111111-1111-4111-8111-111111111111"
+          },
+          "pipeline_stage": {
+            "value": "contribution",
+            "hlc": "1700000000002-000000-11111111-1111-4111-8111-111111111111",
+            "frontier": [
+              {
+                "value": "research",
+                "hlc": "1700000000001-000000-11111111-1111-4111-8111-111111111111"
+              }
+            ],
+            "derived": true
+          },
+          "completed_at": {
+            "value": "2026-01-01",
+            "hlc": "1700000000002-000000-11111111-1111-4111-8111-111111111111"
+          },
+          "cancelled_at": {
+            "value": null,
+            "hlc": "1700000000002-000000-11111111-1111-4111-8111-111111111111"
+          },
+          "cancellation_reason": {
+            "value": null,
+            "hlc": "1700000000002-000000-11111111-1111-4111-8111-111111111111"
+          },
+          "verification_json": {
+            "value": "{}",
+            "hlc": "1700000000003-000000-22222222-2222-4222-8222-222222222222"
+          }
+        }
+      }
+    },
+    {
+      "name": "delete against a newer edit",
+      "table": "tasks_tasks",
+      "columns": [
+        "title",
+        "status",
+        "completed_at",
+        "cancelled_at",
+        "cancellation_reason",
+        "pipeline_stage",
+        "verification_json"
+      ],
+      "steps": [
+        {
+          "actorOp": null,
+          "op": {
+            "t": "tasks_tasks",
+            "u": "uid-1",
+            "o": "I",
+            "h": "1700000000001-000000-11111111-1111-4111-8111-111111111111",
+            "a": {
+              "title": "a",
+              "status": "pending",
+              "pipeline_stage": "research"
+            }
+          }
+        },
+        {
+          "actorOp": null,
+          "op": {
+            "t": "tasks_tasks",
+            "u": "uid-1",
+            "o": "D",
+            "h": "1700000000002-000000-11111111-1111-4111-8111-111111111111"
+          }
+        },
+        {
+          "actorOp": null,
+          "op": {
+            "t": "tasks_tasks",
+            "u": "uid-1",
+            "o": "U",
+            "h": "1700000000003-000000-22222222-2222-4222-8222-222222222222",
+            "a": {
+              "title": "c"
+            }
+          }
+        }
+      ],
+      "outcomes": [
+        {
+          "status": "applied",
+          "effect": "insert",
+          "conflicts": []
+        },
+        {
+          "status": "applied",
+          "effect": "delete",
+          "conflicts": []
+        },
+        {
+          "status": "void",
+          "effect": "none",
+          "conflicts": [
+            [
+              "edit-vs-delete",
+              null,
+              "op-voided"
+            ]
+          ]
+        }
+      ],
+      "row": {
+        "live": false,
+        "tombstone": "1700000000002-000000-11111111-1111-4111-8111-111111111111",
+        "fields": {}
+      }
+    },
+    {
+      "name": "delete against a newer edit, other order",
+      "table": "tasks_tasks",
+      "columns": [
+        "title",
+        "status",
+        "completed_at",
+        "cancelled_at",
+        "cancellation_reason",
+        "pipeline_stage",
+        "verification_json"
+      ],
+      "steps": [
+        {
+          "actorOp": null,
+          "op": {
+            "t": "tasks_tasks",
+            "u": "uid-1",
+            "o": "I",
+            "h": "1700000000001-000000-11111111-1111-4111-8111-111111111111",
+            "a": {
+              "title": "a",
+              "status": "pending",
+              "pipeline_stage": "research"
+            }
+          }
+        },
+        {
+          "actorOp": null,
+          "op": {
+            "t": "tasks_tasks",
+            "u": "uid-1",
+            "o": "U",
+            "h": "1700000000003-000000-22222222-2222-4222-8222-222222222222",
+            "a": {
+              "title": "c"
+            }
+          }
+        },
+        {
+          "actorOp": null,
+          "op": {
+            "t": "tasks_tasks",
+            "u": "uid-1",
+            "o": "D",
+            "h": "1700000000002-000000-11111111-1111-4111-8111-111111111111"
+          }
+        }
+      ],
+      "outcomes": [
+        {
+          "status": "applied",
+          "effect": "insert",
+          "conflicts": []
+        },
+        {
+          "status": "applied",
+          "effect": "update",
+          "conflicts": []
+        },
+        {
+          "status": "applied",
+          "effect": "delete",
+          "conflicts": [
+            [
+              "delete-vs-edit",
+              null,
+              "row-deleted"
+            ]
+          ]
+        }
+      ],
+      "row": {
+        "live": false,
+        "tombstone": "1700000000002-000000-11111111-1111-4111-8111-111111111111",
+        "fields": {}
+      }
+    },
+    {
+      "name": "an update of a row never seen waits",
+      "table": "tasks_tasks",
+      "columns": [
+        "title",
+        "status",
+        "completed_at",
+        "cancelled_at",
+        "cancellation_reason",
+        "pipeline_stage",
+        "verification_json"
+      ],
+      "steps": [
+        {
+          "actorOp": null,
+          "op": {
+            "t": "tasks_tasks",
+            "u": "uid-1",
+            "o": "U",
+            "h": "1700000000002-000000-11111111-1111-4111-8111-111111111111",
+            "a": {
+              "title": "b"
+            }
+          }
+        }
+      ],
+      "outcomes": [
+        {
+          "status": "pending",
+          "effect": "none",
+          "conflicts": []
+        }
+      ],
+      "row": {
+        "live": false,
+        "tombstone": null,
+        "fields": {}
+      }
+    },
+    {
+      "name": "a column this schema lacks is refused",
+      "table": "tasks_tasks",
+      "columns": [
+        "title",
+        "status",
+        "completed_at",
+        "cancelled_at",
+        "cancellation_reason",
+        "pipeline_stage",
+        "verification_json"
+      ],
+      "steps": [
+        {
+          "actorOp": null,
+          "op": {
+            "t": "tasks_tasks",
+            "u": "uid-1",
+            "o": "I",
+            "h": "1700000000001-000000-11111111-1111-4111-8111-111111111111",
+            "a": {
+              "title": "a",
+              "status": "pending",
+              "pipeline_stage": "research"
+            }
+          }
+        },
+        {
+          "actorOp": null,
+          "op": {
+            "t": "tasks_tasks",
+            "u": "uid-1",
+            "o": "U",
+            "h": "1700000000002-000000-11111111-1111-4111-8111-111111111111",
+            "a": {
+              "nope": 1
+            }
+          }
+        }
+      ],
+      "outcomes": [
+        {
+          "status": "applied",
+          "effect": "insert",
+          "conflicts": []
+        },
+        {
+          "status": "refused-schema",
+          "effect": "none",
+          "conflicts": []
+        }
+      ],
+      "row": {
+        "live": true,
+        "tombstone": null,
+        "fields": {
+          "title": {
+            "value": "a",
+            "hlc": "1700000000001-000000-11111111-1111-4111-8111-111111111111"
+          },
+          "status": {
+            "value": "pending",
+            "hlc": "1700000000001-000000-11111111-1111-4111-8111-111111111111"
+          },
+          "pipeline_stage": {
+            "value": "research",
+            "hlc": "1700000000001-000000-11111111-1111-4111-8111-111111111111"
+          },
+          "completed_at": {
+            "value": null,
+            "hlc": "1700000000001-000000-11111111-1111-4111-8111-111111111111"
+          },
+          "cancelled_at": {
+            "value": null,
+            "hlc": "1700000000001-000000-11111111-1111-4111-8111-111111111111"
+          },
+          "cancellation_reason": {
+            "value": null,
+            "hlc": "1700000000001-000000-11111111-1111-4111-8111-111111111111"
+          }
+        }
+      }
+    },
+    {
+      "name": "a shipped release is not planned again",
+      "table": "tasks_releases",
+      "columns": [
+        "status",
+        "planned_at",
+        "pr_opened_at",
+        "pr_merged_at",
+        "published_at",
+        "reconciled_at",
+        "rolled_back_at",
+        "failed_at",
+        "cancelled_at",
+        "prepared_at",
+        "committed_at",
+        "tagged_at",
+        "pushed_at"
+      ],
+      "steps": [
+        {
+          "actorOp": null,
+          "op": {
+            "t": "tasks_releases",
+            "u": "uid-1",
+            "o": "I",
+            "h": "1700000000001-000000-11111111-1111-4111-8111-111111111111",
+            "a": {
+              "status": "planned"
+            }
+          }
+        },
+        {
+          "actorOp": null,
+          "op": {
+            "t": "tasks_releases",
+            "u": "uid-1",
+            "o": "U",
+            "h": "1700000000002-000000-11111111-1111-4111-8111-111111111111",
+            "a": {
+              "status": "published",
+              "planned_at": null,
+              "pr_opened_at": null,
+              "pr_merged_at": null,
+              "published_at": null,
+              "reconciled_at": null,
+              "rolled_back_at": null,
+              "failed_at": null,
+              "cancelled_at": null,
+              "prepared_at": null,
+              "committed_at": null,
+              "tagged_at": null,
+              "pushed_at": null
+            }
+          }
+        },
+        {
+          "actorOp": null,
+          "op": {
+            "t": "tasks_releases",
+            "u": "uid-1",
+            "o": "U",
+            "h": "1700000000003-000000-22222222-2222-4222-8222-222222222222",
+            "a": {
+              "status": "planned",
+              "planned_at": null,
+              "pr_opened_at": null,
+              "pr_merged_at": null,
+              "published_at": null,
+              "reconciled_at": null,
+              "rolled_back_at": null,
+              "failed_at": null,
+              "cancelled_at": null,
+              "prepared_at": null,
+              "committed_at": null,
+              "tagged_at": null,
+              "pushed_at": null
+            }
+          }
+        }
+      ],
+      "outcomes": [
+        {
+          "status": "applied",
+          "effect": "insert",
+          "conflicts": []
+        },
+        {
+          "status": "applied",
+          "effect": "update",
+          "conflicts": []
+        },
+        {
+          "status": "void",
+          "effect": "none",
+          "conflicts": [
+            [
+              "typed-rule",
+              "release.status.absorbing",
+              "incoming-dropped"
+            ]
+          ]
+        }
+      ],
+      "row": {
+        "live": true,
+        "tombstone": null,
+        "fields": {
+          "status": {
+            "value": "published",
+            "hlc": "1700000000002-000000-11111111-1111-4111-8111-111111111111"
+          },
+          "planned_at": {
+            "value": null,
+            "hlc": "1700000000002-000000-11111111-1111-4111-8111-111111111111"
+          },
+          "pr_opened_at": {
+            "value": null,
+            "hlc": "1700000000002-000000-11111111-1111-4111-8111-111111111111"
+          },
+          "pr_merged_at": {
+            "value": null,
+            "hlc": "1700000000002-000000-11111111-1111-4111-8111-111111111111"
+          },
+          "published_at": {
+            "value": null,
+            "hlc": "1700000000002-000000-11111111-1111-4111-8111-111111111111"
+          },
+          "reconciled_at": {
+            "value": null,
+            "hlc": "1700000000002-000000-11111111-1111-4111-8111-111111111111"
+          },
+          "rolled_back_at": {
+            "value": null,
+            "hlc": "1700000000002-000000-11111111-1111-4111-8111-111111111111"
+          },
+          "failed_at": {
+            "value": null,
+            "hlc": "1700000000002-000000-11111111-1111-4111-8111-111111111111"
+          },
+          "cancelled_at": {
+            "value": null,
+            "hlc": "1700000000002-000000-11111111-1111-4111-8111-111111111111"
+          },
+          "prepared_at": {
+            "value": null,
+            "hlc": "1700000000002-000000-11111111-1111-4111-8111-111111111111"
+          },
+          "committed_at": {
+            "value": null,
+            "hlc": "1700000000002-000000-11111111-1111-4111-8111-111111111111"
+          },
+          "tagged_at": {
+            "value": null,
+            "hlc": "1700000000002-000000-11111111-1111-4111-8111-111111111111"
+          },
+          "pushed_at": {
+            "value": null,
+            "hlc": "1700000000002-000000-11111111-1111-4111-8111-111111111111"
+          }
+        }
+      }
+    },
+    {
+      "name": "a shipped release is not planned again, other order",
+      "table": "tasks_releases",
+      "columns": [
+        "status",
+        "planned_at",
+        "pr_opened_at",
+        "pr_merged_at",
+        "published_at",
+        "reconciled_at",
+        "rolled_back_at",
+        "failed_at",
+        "cancelled_at",
+        "prepared_at",
+        "committed_at",
+        "tagged_at",
+        "pushed_at"
+      ],
+      "steps": [
+        {
+          "actorOp": null,
+          "op": {
+            "t": "tasks_releases",
+            "u": "uid-1",
+            "o": "I",
+            "h": "1700000000001-000000-11111111-1111-4111-8111-111111111111",
+            "a": {
+              "status": "planned"
+            }
+          }
+        },
+        {
+          "actorOp": null,
+          "op": {
+            "t": "tasks_releases",
+            "u": "uid-1",
+            "o": "U",
+            "h": "1700000000003-000000-22222222-2222-4222-8222-222222222222",
+            "a": {
+              "status": "planned",
+              "planned_at": null,
+              "pr_opened_at": null,
+              "pr_merged_at": null,
+              "published_at": null,
+              "reconciled_at": null,
+              "rolled_back_at": null,
+              "failed_at": null,
+              "cancelled_at": null,
+              "prepared_at": null,
+              "committed_at": null,
+              "tagged_at": null,
+              "pushed_at": null
+            }
+          }
+        },
+        {
+          "actorOp": null,
+          "op": {
+            "t": "tasks_releases",
+            "u": "uid-1",
+            "o": "U",
+            "h": "1700000000002-000000-11111111-1111-4111-8111-111111111111",
+            "a": {
+              "status": "published",
+              "planned_at": null,
+              "pr_opened_at": null,
+              "pr_merged_at": null,
+              "published_at": null,
+              "reconciled_at": null,
+              "rolled_back_at": null,
+              "failed_at": null,
+              "cancelled_at": null,
+              "prepared_at": null,
+              "committed_at": null,
+              "tagged_at": null,
+              "pushed_at": null
+            }
+          }
+        }
+      ],
+      "outcomes": [
+        {
+          "status": "applied",
+          "effect": "insert",
+          "conflicts": []
+        },
+        {
+          "status": "applied",
+          "effect": "update",
+          "conflicts": []
+        },
+        {
+          "status": "applied",
+          "effect": "update",
+          "conflicts": [
+            [
+              "typed-rule",
+              "release.status.absorbing",
+              "incoming-applied"
+            ]
+          ]
+        }
+      ],
+      "row": {
+        "live": true,
+        "tombstone": null,
+        "fields": {
+          "status": {
+            "value": "published",
+            "hlc": "1700000000002-000000-11111111-1111-4111-8111-111111111111"
+          },
+          "planned_at": {
+            "value": null,
+            "hlc": "1700000000002-000000-11111111-1111-4111-8111-111111111111"
+          },
+          "pr_opened_at": {
+            "value": null,
+            "hlc": "1700000000002-000000-11111111-1111-4111-8111-111111111111"
+          },
+          "pr_merged_at": {
+            "value": null,
+            "hlc": "1700000000002-000000-11111111-1111-4111-8111-111111111111"
+          },
+          "published_at": {
+            "value": null,
+            "hlc": "1700000000002-000000-11111111-1111-4111-8111-111111111111"
+          },
+          "reconciled_at": {
+            "value": null,
+            "hlc": "1700000000002-000000-11111111-1111-4111-8111-111111111111"
+          },
+          "rolled_back_at": {
+            "value": null,
+            "hlc": "1700000000002-000000-11111111-1111-4111-8111-111111111111"
+          },
+          "failed_at": {
+            "value": null,
+            "hlc": "1700000000002-000000-11111111-1111-4111-8111-111111111111"
+          },
+          "cancelled_at": {
+            "value": null,
+            "hlc": "1700000000002-000000-11111111-1111-4111-8111-111111111111"
+          },
+          "prepared_at": {
+            "value": null,
+            "hlc": "1700000000002-000000-11111111-1111-4111-8111-111111111111"
+          },
+          "committed_at": {
+            "value": null,
+            "hlc": "1700000000002-000000-11111111-1111-4111-8111-111111111111"
+          },
+          "tagged_at": {
+            "value": null,
+            "hlc": "1700000000002-000000-11111111-1111-4111-8111-111111111111"
+          },
+          "pushed_at": {
+            "value": null,
+            "hlc": "1700000000002-000000-11111111-1111-4111-8111-111111111111"
+          }
+        }
+      }
+    },
+    {
+      "name": "an ended session stays ended",
+      "table": "tasks_sessions",
+      "columns": [
+        "status",
+        "ended_at"
+      ],
+      "steps": [
+        {
+          "actorOp": null,
+          "op": {
+            "t": "tasks_sessions",
+            "u": "uid-1",
+            "o": "I",
+            "h": "1700000000001-000000-11111111-1111-4111-8111-111111111111",
+            "a": {
+              "status": "active"
+            }
+          }
+        },
+        {
+          "actorOp": null,
+          "op": {
+            "t": "tasks_sessions",
+            "u": "uid-1",
+            "o": "U",
+            "h": "1700000000002-000000-11111111-1111-4111-8111-111111111111",
+            "a": {
+              "status": "ended",
+              "ended_at": "x"
+            }
+          }
+        },
+        {
+          "actorOp": null,
+          "op": {
+            "t": "tasks_sessions",
+            "u": "uid-1",
+            "o": "U",
+            "h": "1700000000003-000000-22222222-2222-4222-8222-222222222222",
+            "a": {
+              "status": "active",
+              "ended_at": null
+            }
+          }
+        }
+      ],
+      "outcomes": [
+        {
+          "status": "applied",
+          "effect": "insert",
+          "conflicts": []
+        },
+        {
+          "status": "applied",
+          "effect": "update",
+          "conflicts": []
+        },
+        {
+          "status": "void",
+          "effect": "none",
+          "conflicts": [
+            [
+              "typed-rule",
+              "session.status.terminal",
+              "incoming-dropped"
+            ]
+          ]
+        }
+      ],
+      "row": {
+        "live": true,
+        "tombstone": null,
+        "fields": {
+          "status": {
+            "value": "ended",
+            "hlc": "1700000000002-000000-11111111-1111-4111-8111-111111111111"
+          },
+          "ended_at": {
+            "value": "x",
+            "hlc": "1700000000002-000000-11111111-1111-4111-8111-111111111111"
+          }
+        }
+      }
+    },
+    {
+      "name": "an ended session stays ended, other order",
+      "table": "tasks_sessions",
+      "columns": [
+        "status",
+        "ended_at"
+      ],
+      "steps": [
+        {
+          "actorOp": null,
+          "op": {
+            "t": "tasks_sessions",
+            "u": "uid-1",
+            "o": "I",
+            "h": "1700000000001-000000-11111111-1111-4111-8111-111111111111",
+            "a": {
+              "status": "active"
+            }
+          }
+        },
+        {
+          "actorOp": null,
+          "op": {
+            "t": "tasks_sessions",
+            "u": "uid-1",
+            "o": "U",
+            "h": "1700000000003-000000-22222222-2222-4222-8222-222222222222",
+            "a": {
+              "status": "active",
+              "ended_at": null
+            }
+          }
+        },
+        {
+          "actorOp": null,
+          "op": {
+            "t": "tasks_sessions",
+            "u": "uid-1",
+            "o": "U",
+            "h": "1700000000002-000000-11111111-1111-4111-8111-111111111111",
+            "a": {
+              "status": "ended",
+              "ended_at": "x"
+            }
+          }
+        }
+      ],
+      "outcomes": [
+        {
+          "status": "applied",
+          "effect": "insert",
+          "conflicts": []
+        },
+        {
+          "status": "applied",
+          "effect": "update",
+          "conflicts": []
+        },
+        {
+          "status": "applied",
+          "effect": "update",
+          "conflicts": [
+            [
+              "typed-rule",
+              "session.status.terminal",
+              "incoming-applied"
+            ]
+          ]
+        }
+      ],
+      "row": {
+        "live": true,
+        "tombstone": null,
+        "fields": {
+          "status": {
+            "value": "ended",
+            "hlc": "1700000000002-000000-11111111-1111-4111-8111-111111111111"
+          },
+          "ended_at": {
+            "value": "x",
+            "hlc": "1700000000002-000000-11111111-1111-4111-8111-111111111111"
+          }
+        }
+      }
+    },
+    {
+      "name": "an audit row never changes",
+      "table": "tasks_audit_log",
+      "columns": [
+        "action",
+        "details_json"
+      ],
+      "steps": [
+        {
+          "actorOp": null,
+          "op": {
+            "t": "tasks_audit_log",
+            "u": "uid-1",
+            "o": "I",
+            "h": "1700000000001-000000-11111111-1111-4111-8111-111111111111",
+            "a": {
+              "action": "a",
+              "details_json": "{}"
+            }
+          }
+        },
+        {
+          "actorOp": null,
+          "op": {
+            "t": "tasks_audit_log",
+            "u": "uid-1",
+            "o": "U",
+            "h": "1700000000002-000000-11111111-1111-4111-8111-111111111111",
+            "a": {
+              "action": "b"
+            }
+          }
+        },
+        {
+          "actorOp": null,
+          "op": {
+            "t": "tasks_audit_log",
+            "u": "uid-1",
+            "o": "U",
+            "h": "1700000000003-000000-22222222-2222-4222-8222-222222222222",
+            "a": {
+              "action": "c"
+            }
+          }
+        }
+      ],
+      "outcomes": [
+        {
+          "status": "applied",
+          "effect": "insert",
+          "conflicts": []
+        },
+        {
+          "status": "void",
+          "effect": "none",
+          "conflicts": [
+            [
+              "typed-rule",
+              "audit.immutable",
+              "incoming-dropped"
+            ]
+          ]
+        },
+        {
+          "status": "void",
+          "effect": "none",
+          "conflicts": [
+            [
+              "typed-rule",
+              "audit.immutable",
+              "incoming-dropped"
+            ]
+          ]
+        }
+      ],
+      "row": {
+        "live": true,
+        "tombstone": null,
+        "fields": {
+          "action": {
+            "value": "a",
+            "hlc": "1700000000001-000000-11111111-1111-4111-8111-111111111111"
+          },
+          "details_json": {
+            "value": "{}",
+            "hlc": "1700000000001-000000-11111111-1111-4111-8111-111111111111"
+          }
+        }
+      }
+    },
+    {
+      "name": "an audit row never changes, other order",
+      "table": "tasks_audit_log",
+      "columns": [
+        "action",
+        "details_json"
+      ],
+      "steps": [
+        {
+          "actorOp": null,
+          "op": {
+            "t": "tasks_audit_log",
+            "u": "uid-1",
+            "o": "I",
+            "h": "1700000000001-000000-11111111-1111-4111-8111-111111111111",
+            "a": {
+              "action": "a",
+              "details_json": "{}"
+            }
+          }
+        },
+        {
+          "actorOp": null,
+          "op": {
+            "t": "tasks_audit_log",
+            "u": "uid-1",
+            "o": "U",
+            "h": "1700000000003-000000-22222222-2222-4222-8222-222222222222",
+            "a": {
+              "action": "c"
+            }
+          }
+        },
+        {
+          "actorOp": null,
+          "op": {
+            "t": "tasks_audit_log",
+            "u": "uid-1",
+            "o": "U",
+            "h": "1700000000002-000000-11111111-1111-4111-8111-111111111111",
+            "a": {
+              "action": "b"
+            }
+          }
+        }
+      ],
+      "outcomes": [
+        {
+          "status": "applied",
+          "effect": "insert",
+          "conflicts": []
+        },
+        {
+          "status": "void",
+          "effect": "none",
+          "conflicts": [
+            [
+              "typed-rule",
+              "audit.immutable",
+              "incoming-dropped"
+            ]
+          ]
+        },
+        {
+          "status": "void",
+          "effect": "none",
+          "conflicts": [
+            [
+              "typed-rule",
+              "audit.immutable",
+              "incoming-dropped"
+            ]
+          ]
+        }
+      ],
+      "row": {
+        "live": true,
+        "tombstone": null,
+        "fields": {
+          "action": {
+            "value": "a",
+            "hlc": "1700000000001-000000-11111111-1111-4111-8111-111111111111"
+          },
+          "details_json": {
+            "value": "{}",
+            "hlc": "1700000000001-000000-11111111-1111-4111-8111-111111111111"
+          }
+        }
+      }
+    },
+    {
+      "name": "a decided approval is not pending again",
+      "table": "tasks_playbook_approvals",
+      "columns": [
+        "status",
+        "approved_at",
+        "approver",
+        "reason"
+      ],
+      "steps": [
+        {
+          "actorOp": null,
+          "op": {
+            "t": "tasks_playbook_approvals",
+            "u": "uid-1",
+            "o": "I",
+            "h": "1700000000001-000000-11111111-1111-4111-8111-111111111111",
+            "a": {
+              "status": "pending"
+            }
+          }
+        },
+        {
+          "actorOp": null,
+          "op": {
+            "t": "tasks_playbook_approvals",
+            "u": "uid-1",
+            "o": "U",
+            "h": "1700000000002-000000-11111111-1111-4111-8111-111111111111",
+            "a": {
+              "status": "approved",
+              "approved_at": "x",
+              "approver": "o",
+              "reason": null
+            }
+          }
+        },
+        {
+          "actorOp": null,
+          "op": {
+            "t": "tasks_playbook_approvals",
+            "u": "uid-1",
+            "o": "U",
+            "h": "1700000000003-000000-22222222-2222-4222-8222-222222222222",
+            "a": {
+              "status": "pending",
+              "approved_at": null,
+              "approver": null,
+              "reason": null
+            }
+          }
+        }
+      ],
+      "outcomes": [
+        {
+          "status": "applied",
+          "effect": "insert",
+          "conflicts": []
+        },
+        {
+          "status": "applied",
+          "effect": "update",
+          "conflicts": []
+        },
+        {
+          "status": "void",
+          "effect": "none",
+          "conflicts": [
+            [
+              "typed-rule",
+              "playbook.approval.once",
+              "incoming-dropped"
+            ]
+          ]
+        }
+      ],
+      "row": {
+        "live": true,
+        "tombstone": null,
+        "fields": {
+          "status": {
+            "value": "approved",
+            "hlc": "1700000000002-000000-11111111-1111-4111-8111-111111111111"
+          },
+          "approved_at": {
+            "value": "x",
+            "hlc": "1700000000002-000000-11111111-1111-4111-8111-111111111111"
+          },
+          "approver": {
+            "value": "o",
+            "hlc": "1700000000002-000000-11111111-1111-4111-8111-111111111111"
+          },
+          "reason": {
+            "value": null,
+            "hlc": "1700000000002-000000-11111111-1111-4111-8111-111111111111"
+          }
+        }
+      }
+    },
+    {
+      "name": "a decided approval is not pending again, other order",
+      "table": "tasks_playbook_approvals",
+      "columns": [
+        "status",
+        "approved_at",
+        "approver",
+        "reason"
+      ],
+      "steps": [
+        {
+          "actorOp": null,
+          "op": {
+            "t": "tasks_playbook_approvals",
+            "u": "uid-1",
+            "o": "I",
+            "h": "1700000000001-000000-11111111-1111-4111-8111-111111111111",
+            "a": {
+              "status": "pending"
+            }
+          }
+        },
+        {
+          "actorOp": null,
+          "op": {
+            "t": "tasks_playbook_approvals",
+            "u": "uid-1",
+            "o": "U",
+            "h": "1700000000003-000000-22222222-2222-4222-8222-222222222222",
+            "a": {
+              "status": "pending",
+              "approved_at": null,
+              "approver": null,
+              "reason": null
+            }
+          }
+        },
+        {
+          "actorOp": null,
+          "op": {
+            "t": "tasks_playbook_approvals",
+            "u": "uid-1",
+            "o": "U",
+            "h": "1700000000002-000000-11111111-1111-4111-8111-111111111111",
+            "a": {
+              "status": "approved",
+              "approved_at": "x",
+              "approver": "o",
+              "reason": null
+            }
+          }
+        }
+      ],
+      "outcomes": [
+        {
+          "status": "applied",
+          "effect": "insert",
+          "conflicts": []
+        },
+        {
+          "status": "applied",
+          "effect": "update",
+          "conflicts": []
+        },
+        {
+          "status": "applied",
+          "effect": "update",
+          "conflicts": [
+            [
+              "typed-rule",
+              "playbook.approval.once",
+              "incoming-applied"
+            ]
+          ]
+        }
+      ],
+      "row": {
+        "live": true,
+        "tombstone": null,
+        "fields": {
+          "status": {
+            "value": "approved",
+            "hlc": "1700000000002-000000-11111111-1111-4111-8111-111111111111"
+          },
+          "approved_at": {
+            "value": "x",
+            "hlc": "1700000000002-000000-11111111-1111-4111-8111-111111111111"
+          },
+          "approver": {
+            "value": "o",
+            "hlc": "1700000000002-000000-11111111-1111-4111-8111-111111111111"
+          },
+          "reason": {
+            "value": null,
+            "hlc": "1700000000002-000000-11111111-1111-4111-8111-111111111111"
+          }
+        }
+      }
+    },
+    {
+      "name": "a sticky note converts once",
+      "table": "brain_sticky_notes",
+      "columns": [
+        "status",
+        "converted_to_json"
+      ],
+      "steps": [
+        {
+          "actorOp": null,
+          "op": {
+            "t": "brain_sticky_notes",
+            "u": "uid-1",
+            "o": "I",
+            "h": "1700000000001-000000-11111111-1111-4111-8111-111111111111",
+            "a": {
+              "status": "active"
+            }
+          }
+        },
+        {
+          "actorOp": null,
+          "op": {
+            "t": "brain_sticky_notes",
+            "u": "uid-1",
+            "o": "U",
+            "h": "1700000000002-000000-11111111-1111-4111-8111-111111111111",
+            "a": {
+              "status": "converted",
+              "converted_to_json": "{\"id\":1}"
+            }
+          }
+        },
+        {
+          "actorOp": null,
+          "op": {
+            "t": "brain_sticky_notes",
+            "u": "uid-1",
+            "o": "U",
+            "h": "1700000000003-000000-22222222-2222-4222-8222-222222222222",
+            "a": {
+              "status": "archived",
+              "converted_to_json": "{\"id\":2}"
+            }
+          }
+        }
+      ],
+      "outcomes": [
+        {
+          "status": "applied",
+          "effect": "insert",
+          "conflicts": []
+        },
+        {
+          "status": "applied",
+          "effect": "update",
+          "conflicts": []
+        },
+        {
+          "status": "void",
+          "effect": "none",
+          "conflicts": [
+            [
+              "typed-rule",
+              "sticky.status.one-way",
+              "incoming-dropped"
+            ],
+            [
+              "typed-rule",
+              "sticky.status.one-way",
+              "incoming-dropped"
+            ]
+          ]
+        }
+      ],
+      "row": {
+        "live": true,
+        "tombstone": null,
+        "fields": {
+          "status": {
+            "value": "converted",
+            "hlc": "1700000000002-000000-11111111-1111-4111-8111-111111111111",
+            "frontier": [
+              {
+                "value": "converted",
+                "hlc": "1700000000002-000000-11111111-1111-4111-8111-111111111111"
+              },
+              {
+                "value": "archived",
+                "hlc": "1700000000003-000000-22222222-2222-4222-8222-222222222222"
+              }
+            ]
+          },
+          "converted_to_json": {
+            "value": "{\"id\":1}",
+            "hlc": "1700000000002-000000-11111111-1111-4111-8111-111111111111"
+          }
+        }
+      }
+    },
+    {
+      "name": "a sticky note converts once, other order",
+      "table": "brain_sticky_notes",
+      "columns": [
+        "status",
+        "converted_to_json"
+      ],
+      "steps": [
+        {
+          "actorOp": null,
+          "op": {
+            "t": "brain_sticky_notes",
+            "u": "uid-1",
+            "o": "I",
+            "h": "1700000000001-000000-11111111-1111-4111-8111-111111111111",
+            "a": {
+              "status": "active"
+            }
+          }
+        },
+        {
+          "actorOp": null,
+          "op": {
+            "t": "brain_sticky_notes",
+            "u": "uid-1",
+            "o": "U",
+            "h": "1700000000003-000000-22222222-2222-4222-8222-222222222222",
+            "a": {
+              "status": "archived",
+              "converted_to_json": "{\"id\":2}"
+            }
+          }
+        },
+        {
+          "actorOp": null,
+          "op": {
+            "t": "brain_sticky_notes",
+            "u": "uid-1",
+            "o": "U",
+            "h": "1700000000002-000000-11111111-1111-4111-8111-111111111111",
+            "a": {
+              "status": "converted",
+              "converted_to_json": "{\"id\":1}"
+            }
+          }
+        }
+      ],
+      "outcomes": [
+        {
+          "status": "applied",
+          "effect": "insert",
+          "conflicts": []
+        },
+        {
+          "status": "applied",
+          "effect": "update",
+          "conflicts": []
+        },
+        {
+          "status": "partial",
+          "effect": "update",
+          "conflicts": [
+            [
+              "typed-rule",
+              "sticky.status.one-way",
+              "incoming-dropped"
+            ],
+            [
+              "typed-rule",
+              "sticky.status.one-way",
+              "incoming-applied"
+            ]
+          ]
+        }
+      ],
+      "row": {
+        "live": true,
+        "tombstone": null,
+        "fields": {
+          "status": {
+            "value": "converted",
+            "hlc": "1700000000002-000000-11111111-1111-4111-8111-111111111111",
+            "frontier": [
+              {
+                "value": "converted",
+                "hlc": "1700000000002-000000-11111111-1111-4111-8111-111111111111"
+              },
+              {
+                "value": "archived",
+                "hlc": "1700000000003-000000-22222222-2222-4222-8222-222222222222"
+              }
+            ]
+          },
+          "converted_to_json": {
+            "value": "{\"id\":2}",
+            "hlc": "1700000000003-000000-22222222-2222-4222-8222-222222222222"
+          }
+        }
+      }
+    },
+    {
+      "name": "a superseded doc stays superseded",
+      "table": "docs_attachments",
+      "columns": [
+        "lifecycle_status",
+        "superseded_by"
+      ],
+      "steps": [
+        {
+          "actorOp": null,
+          "op": {
+            "t": "docs_attachments",
+            "u": "uid-1",
+            "o": "I",
+            "h": "1700000000001-000000-11111111-1111-4111-8111-111111111111",
+            "a": {
+              "lifecycle_status": "draft"
+            }
+          }
+        },
+        {
+          "actorOp": null,
+          "op": {
+            "t": "docs_attachments",
+            "u": "uid-1",
+            "o": "U",
+            "h": "1700000000002-000000-11111111-1111-4111-8111-111111111111",
+            "a": {
+              "lifecycle_status": "superseded",
+              "superseded_by": "d2"
+            }
+          }
+        },
+        {
+          "actorOp": null,
+          "op": {
+            "t": "docs_attachments",
+            "u": "uid-1",
+            "o": "U",
+            "h": "1700000000003-000000-22222222-2222-4222-8222-222222222222",
+            "a": {
+              "lifecycle_status": "accepted",
+              "superseded_by": null
+            }
+          }
+        }
+      ],
+      "outcomes": [
+        {
+          "status": "applied",
+          "effect": "insert",
+          "conflicts": []
+        },
+        {
+          "status": "applied",
+          "effect": "update",
+          "conflicts": []
+        },
+        {
+          "status": "void",
+          "effect": "none",
+          "conflicts": [
+            [
+              "typed-rule",
+              "docs.lifecycle.transitions",
+              "incoming-dropped"
+            ]
+          ]
+        }
+      ],
+      "row": {
+        "live": true,
+        "tombstone": null,
+        "fields": {
+          "lifecycle_status": {
+            "value": "superseded",
+            "hlc": "1700000000002-000000-11111111-1111-4111-8111-111111111111"
+          },
+          "superseded_by": {
+            "value": "d2",
+            "hlc": "1700000000002-000000-11111111-1111-4111-8111-111111111111"
+          }
+        }
+      }
+    },
+    {
+      "name": "a superseded doc stays superseded, other order",
+      "table": "docs_attachments",
+      "columns": [
+        "lifecycle_status",
+        "superseded_by"
+      ],
+      "steps": [
+        {
+          "actorOp": null,
+          "op": {
+            "t": "docs_attachments",
+            "u": "uid-1",
+            "o": "I",
+            "h": "1700000000001-000000-11111111-1111-4111-8111-111111111111",
+            "a": {
+              "lifecycle_status": "draft"
+            }
+          }
+        },
+        {
+          "actorOp": null,
+          "op": {
+            "t": "docs_attachments",
+            "u": "uid-1",
+            "o": "U",
+            "h": "1700000000003-000000-22222222-2222-4222-8222-222222222222",
+            "a": {
+              "lifecycle_status": "accepted",
+              "superseded_by": null
+            }
+          }
+        },
+        {
+          "actorOp": null,
+          "op": {
+            "t": "docs_attachments",
+            "u": "uid-1",
+            "o": "U",
+            "h": "1700000000002-000000-11111111-1111-4111-8111-111111111111",
+            "a": {
+              "lifecycle_status": "superseded",
+              "superseded_by": "d2"
+            }
+          }
+        }
+      ],
+      "outcomes": [
+        {
+          "status": "applied",
+          "effect": "insert",
+          "conflicts": []
+        },
+        {
+          "status": "applied",
+          "effect": "update",
+          "conflicts": []
+        },
+        {
+          "status": "applied",
+          "effect": "update",
+          "conflicts": [
+            [
+              "typed-rule",
+              "docs.lifecycle.transitions",
+              "incoming-applied"
+            ]
+          ]
+        }
+      ],
+      "row": {
+        "live": true,
+        "tombstone": null,
+        "fields": {
+          "lifecycle_status": {
+            "value": "superseded",
+            "hlc": "1700000000002-000000-11111111-1111-4111-8111-111111111111"
+          },
+          "superseded_by": {
+            "value": "d2",
+            "hlc": "1700000000002-000000-11111111-1111-4111-8111-111111111111"
+          }
+        }
+      }
+    },
+    {
+      "name": "a revoked link stays revoked",
+      "table": "decision_adr_links",
+      "columns": [
+        "status",
+        "revoked_by"
+      ],
+      "steps": [
+        {
+          "actorOp": null,
+          "op": {
+            "t": "decision_adr_links",
+            "u": "uid-1",
+            "o": "I",
+            "h": "1700000000001-000000-11111111-1111-4111-8111-111111111111",
+            "a": {
+              "status": "linked"
+            }
+          }
+        },
+        {
+          "actorOp": null,
+          "op": {
+            "t": "decision_adr_links",
+            "u": "uid-1",
+            "o": "U",
+            "h": "1700000000002-000000-11111111-1111-4111-8111-111111111111",
+            "a": {
+              "status": "revoked",
+              "revoked_by": "o"
+            }
+          }
+        },
+        {
+          "actorOp": null,
+          "op": {
+            "t": "decision_adr_links",
+            "u": "uid-1",
+            "o": "U",
+            "h": "1700000000003-000000-22222222-2222-4222-8222-222222222222",
+            "a": {
+              "status": "linked",
+              "revoked_by": null
+            }
+          }
+        }
+      ],
+      "outcomes": [
+        {
+          "status": "applied",
+          "effect": "insert",
+          "conflicts": []
+        },
+        {
+          "status": "applied",
+          "effect": "update",
+          "conflicts": []
+        },
+        {
+          "status": "void",
+          "effect": "none",
+          "conflicts": [
+            [
+              "typed-rule",
+              "docs.decision-adr-links.revoke-monotonic",
+              "incoming-dropped"
+            ]
+          ]
+        }
+      ],
+      "row": {
+        "live": true,
+        "tombstone": null,
+        "fields": {
+          "status": {
+            "value": "revoked",
+            "hlc": "1700000000002-000000-11111111-1111-4111-8111-111111111111"
+          },
+          "revoked_by": {
+            "value": "o",
+            "hlc": "1700000000002-000000-11111111-1111-4111-8111-111111111111"
+          }
+        }
+      }
+    },
+    {
+      "name": "a revoked link stays revoked, other order",
+      "table": "decision_adr_links",
+      "columns": [
+        "status",
+        "revoked_by"
+      ],
+      "steps": [
+        {
+          "actorOp": null,
+          "op": {
+            "t": "decision_adr_links",
+            "u": "uid-1",
+            "o": "I",
+            "h": "1700000000001-000000-11111111-1111-4111-8111-111111111111",
+            "a": {
+              "status": "linked"
+            }
+          }
+        },
+        {
+          "actorOp": null,
+          "op": {
+            "t": "decision_adr_links",
+            "u": "uid-1",
+            "o": "U",
+            "h": "1700000000003-000000-22222222-2222-4222-8222-222222222222",
+            "a": {
+              "status": "linked",
+              "revoked_by": null
+            }
+          }
+        },
+        {
+          "actorOp": null,
+          "op": {
+            "t": "decision_adr_links",
+            "u": "uid-1",
+            "o": "U",
+            "h": "1700000000002-000000-11111111-1111-4111-8111-111111111111",
+            "a": {
+              "status": "revoked",
+              "revoked_by": "o"
+            }
+          }
+        }
+      ],
+      "outcomes": [
+        {
+          "status": "applied",
+          "effect": "insert",
+          "conflicts": []
+        },
+        {
+          "status": "applied",
+          "effect": "update",
+          "conflicts": []
+        },
+        {
+          "status": "applied",
+          "effect": "update",
+          "conflicts": [
+            [
+              "typed-rule",
+              "docs.decision-adr-links.revoke-monotonic",
+              "incoming-applied"
+            ]
+          ]
+        }
+      ],
+      "row": {
+        "live": true,
+        "tombstone": null,
+        "fields": {
+          "status": {
+            "value": "revoked",
+            "hlc": "1700000000002-000000-11111111-1111-4111-8111-111111111111"
+          },
+          "revoked_by": {
+            "value": "o",
+            "hlc": "1700000000002-000000-11111111-1111-4111-8111-111111111111"
+          }
+        }
+      }
+    }
+  ],
+  "digest": {
+    "wire": [
+      null,
+      "it’s \"x\"",
+      42,
+      -7,
+      {
+        "$i": "9007199254740993"
+      },
+      {
+        "$r": "0.10000000000000001"
+      },
+      {
+        "$r": "5"
+      },
+      {
+        "$r": "1e+300"
+      },
+      {
+        "$b": "AP8="
+      }
+    ],
+    "text": "[null,\"it’s \\\"x\\\"\",{\"i\":\"42\"},{\"i\":\"-7\"},{\"i\":\"9007199254740993\"},{\"f\":0.1},{\"i\":\"5\"},{\"i\":\"1e+300\"},{\"b\":\"00ff\"}]"
+  }
+}
