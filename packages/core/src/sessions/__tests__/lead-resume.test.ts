@@ -37,7 +37,12 @@ import {
   readLeadHeadPage,
   readResumeLead,
 } from '../resume-board.js';
-import { fitLeadView, type LeadViewSource, leadViewIncomplete } from '../resume-lead-view.js';
+import {
+  fitLeadView,
+  holdLines,
+  type LeadViewSource,
+  leadViewIncomplete,
+} from '../resume-lead-view.js';
 
 const PROJECT = 'lead-resume-project';
 const HEAD = '12ab'.repeat(10);
@@ -837,6 +842,13 @@ describe('cleo resume leads with the typed handoff (T15646)', () => {
     expect(shown).toEqual(expect.arrayContaining([stop, hold]));
     // A short read quotes each hold from its own marker, and still says where it is from.
     expect(holdExcerpts(whole)).toEqual([`${mark} STOP merging #334.`, hold]);
+    // Cut to a line, the order comes before the details of the mark.
+    for (const bytes of [60, 30]) {
+      const [first, second] = holdLines(whole, bytes);
+      expect(first).toMatch(/^\[recovered\] STOP merging #334/);
+      expect(second).toMatch(/^\[recovered\] Hold all releases/);
+    }
+    expect(holdLines(whole, 240)).toEqual(holdExcerpts(whole));
   });
 
   it.each([

@@ -570,8 +570,8 @@ const holdNoun = /^[\t\p{Zs}-]+music\b/iu;
 const sentenceEnd = /[.!?](?=\s|$)|[\r\n\u2028\u2029]/u;
 const releaseCondition = /\b(?:until|pending|awaiting|unless)\b/iu;
 
-/** What {@link markRecoveredEnd} writes before a text. */
-const recoveredMark = /^\s*\[recovered from \S+, end interrupted \S+\]/u;
+/** What {@link markRecoveredEnd} writes before a text, or its short form in a cut line. @internal */
+export const recoveredMark = /^\s*\[recovered(?: from \S+, end interrupted \S+)?\]/u;
 
 function isHoldSentence(marked: string): boolean {
   const sentence = marked.replace(recoveredMark, '');
@@ -669,7 +669,8 @@ export function holdExcerpts(text: string): string[] {
 /**
  * Say in the instructions of an interrupted end which session gave them and when, so that
  * nobody takes them for a newer order (T16277). The note starts with it, and each STOP or
- * HOLD carries it, so a directive or an excerpt taken from the text keeps it.
+ * HOLD carries it, so a directive or an excerpt taken from the text keeps it. A text that
+ * already has a mark keeps that one: a resumed session may end again with a recovered note.
  *
  * @param inputs - The instructions as given.
  * @param sessionId - The session that gave them.
@@ -688,9 +689,10 @@ export function markRecoveredEnd(
     let out = '';
     let from = 0;
     for (const sentence of text.split(sentenceEnd)) {
-      out += isHoldSentence(sentence)
-        ? sentence.replace(/^\s*/u, (space) => `${space}${mark} `)
-        : sentence;
+      out +=
+        isHoldSentence(sentence) && !recoveredMark.test(sentence)
+          ? sentence.replace(/^\s*/u, (space) => `${space}${mark} `)
+          : sentence;
       // Every separator is one code unit.
       out += text.charAt(from + sentence.length);
       from += sentence.length + 1;
@@ -700,7 +702,7 @@ export function markRecoveredEnd(
   const note = markHolds((inputs.note ?? '').trim());
   const { nextAction, continuation } = inputs;
   return {
-    note: note.startsWith(mark) ? note : `${mark} ${note}`.trim(),
+    note: recoveredMark.test(note) ? note : `${mark} ${note}`.trim(),
     ...(nextAction && { nextAction: markHolds(nextAction) }),
     ...(continuation && {
       continuation: {

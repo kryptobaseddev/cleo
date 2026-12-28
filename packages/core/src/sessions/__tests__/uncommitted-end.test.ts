@@ -17,9 +17,10 @@ import {
   getSession,
   insertHandoffEntry,
   savedSessionEndKey,
+  updateSession,
 } from '../../store/session-store.js';
 import { computeBriefing } from '../briefing.js';
-import type { HandoffData } from '../handoff.js';
+import { type HandoffData, holdExcerpts } from '../handoff.js';
 import { closeOrphanedSessions } from '../orphan-recovery.js';
 import { TERMINAL_KEY_SOURCES } from '../terminal-identity.js';
 
@@ -192,6 +193,26 @@ describe('an end killed before it committed (T16277)', () => {
     expect(handoff.note).toMatch(/\] STILL TOLD$/);
     expect(handoff.nextAction).toContain('continue T001');
     expect(handoff.generatedContinuation).toBe(true);
+  });
+
+  it('keeps the first mark when a resumed session is killed again in an end without a note', async () => {
+    await savedOnly({ inputs: { note: 'Built it. STOP merging #334.\nHOLD releases.' } });
+    await closeOrphan();
+    const { note } = await handoffOf(KILLED);
+    await updateSession(KILLED, { status: 'active', endedAt: null }, env.tempDir);
+    // An end given no note saves the one the session already has.
+    await savedOnly({
+      inputs: { note: note ?? undefined },
+      savedAt: new Date(Date.now() + MINUTE).toISOString(),
+    });
+    expect((await closeOrphan()).closed.map((o) => o.sessionId)).toEqual([KILLED]);
+
+    const again = (await handoffOf(KILLED)).note ?? '';
+    expect(again).toBe(note);
+    expect(holdExcerpts(again)).toEqual([
+      expect.stringMatching(/^\[recovered from \S+, end interrupted \S+\] STOP merging #334\.$/),
+      expect.stringMatching(/^\[recovered from \S+, end interrupted \S+\] HOLD releases\.$/),
+    ]);
   });
 
   it('replaces the handoff a resumed session logged before, not one logged after', async () => {
