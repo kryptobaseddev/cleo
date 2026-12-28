@@ -491,6 +491,17 @@ export async function computeBriefing(
   return failOnLeaseRefusal(() => composeBriefing(projectRoot, params));
 }
 
+/** Read the memory context once the caller's embedding provider is certain (T15847). */
+async function readMemoryContext(
+  projectRoot: string,
+  scope: Awaited<ReturnType<typeof parseScope>>,
+): Promise<SessionMemoryContext> {
+  const { getSessionMemoryContext } = await import('../memory/session-memory.js');
+  const { settleEmbeddingProvider } = await import('../memory/brain-embedding.js');
+  await settleEmbeddingProvider(projectRoot);
+  return getSessionMemoryContext(projectRoot, scope);
+}
+
 /** Build every briefing section; each reports its own failure as a warning. */
 async function composeBriefing(
   projectRoot: string,
@@ -821,8 +832,7 @@ async function composeBriefing(
   // T9964: truncate title fields to MAX_MEMORY_TITLE_LEN_DIET in default mode.
   let memoryContext: SessionMemoryContext | undefined;
   try {
-    const { getSessionMemoryContext } = await import('../memory/session-memory.js');
-    const rawMemoryContext = await getSessionMemoryContext(projectRoot, scopeFilter);
+    const rawMemoryContext = await readMemoryContext(projectRoot, scopeFilter);
     if (!params.memoryDetail) {
       // Truncate title fields to 80 chars to reduce token count.
       // BrainCompactHit has a `title` string field — we map over arrays.
@@ -1889,8 +1899,7 @@ export async function computeBriefingRecoverySection(
   const accessor = await getTaskAccessor(projectRoot);
   const scopeFilter = await parseScope(scope, accessor);
   if (section === 'memoryContext') {
-    const { getSessionMemoryContext } = await import('../memory/session-memory.js');
-    return getSessionMemoryContext(projectRoot, scopeFilter);
+    return readMemoryContext(projectRoot, scopeFilter);
   }
   const lastSession = await computeLastSession(projectRoot, scopeFilter);
   if (!lastSession) return null;

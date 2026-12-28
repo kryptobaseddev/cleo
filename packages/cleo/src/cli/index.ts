@@ -1173,10 +1173,7 @@ export async function runWarmCliRequest(
         '@cleocode/core/project-scope'
       );
       const scope = captureProjectScope(getProjectRoot(), worktreeScope.getStore());
-      // A new process searches before its embedding provider is registered. Here one may be left
-      // by an earlier request, or land at any moment. Goes when T16150 is fixed.
-      const withoutVectorSearch = process.argv[2] === 'briefing';
-      await worktreeScope.run({ ...scope, deferUntilResponse, withoutVectorSearch }, startCli);
+      await worktreeScope.run({ ...scope, deferUntilResponse }, startCli);
     });
   } finally {
     warmRequest = false;

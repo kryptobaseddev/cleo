@@ -18,6 +18,7 @@ import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { worktreeScope } from '../../project-scope.js';
 
 const state = vi.hoisted(() => ({
   allowModelDownload: undefined as boolean | undefined,
@@ -149,6 +150,29 @@ describe('local embedding model download gate (T13716)', () => {
       clearEmbeddingProvider();
     }
     expect(state.pipelineOptions).toEqual([]);
+  });
+
+  it('settles the provider for each warm caller, whatever the one before left (T15847)', async () => {
+    const { clearEmbeddingProvider, embedText, getEmbeddingProvider, settleEmbeddingProvider } =
+      await import('../brain-embedding.js');
+    const scope = { worktreeRoot: '/p', projectHash: 'p', deferUntilResponse: () => {} };
+    const warm = () => worktreeScope.run(scope, () => settleEmbeddingProvider('/p'));
+    try {
+      await settleEmbeddingProvider('/p');
+      expect(getEmbeddingProvider()?.isAvailable()).toBe(true);
+      expect(state.pipelineOptions).toEqual([]);
+      // The load fails for one caller. The next one, with a cached model, may try again.
+      expect(await embedText('one')).toBeNull();
+      expect(getEmbeddingProvider()?.isAvailable()).toBe(false);
+      state.cached = true;
+      await warm();
+      expect(await embedText('two')).toHaveLength(384);
+      state.enabled = false;
+      await warm();
+      expect(getEmbeddingProvider()).toBeNull();
+    } finally {
+      clearEmbeddingProvider();
+    }
   });
 
   it('cached weights with another hash latch the provider unavailable (T13740)', async () => {

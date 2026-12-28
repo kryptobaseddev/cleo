@@ -60,11 +60,6 @@ import {
 export interface WorktreeScope {
   /** Passive reads queue optional writes until the response has been sent; `name` is for the log. */
   readonly deferUntilResponse?: (name: string, work: () => Promise<void>) => void;
-  /**
-   * Vector search answers "no embedding provider", as the direct path of this command does. Set
-   * by the warm daemon, by verb. Goes when T16150 decides whether each process registers one.
-   */
-  readonly withoutVectorSearch?: boolean;
   /** Optional captured operation lifetime for guarded asynchronous storage work. */
   readonly execution?: OperationExecutionContext;
   /** Merge sweep's immutable tree for typed-gate input revalidation; never executes tools. */
