@@ -12,7 +12,7 @@ if [[ ! -f "$lock_path" ]]; then
   echo "benchmark lock is required: $lock_path" >&2
   exit 2
 fi
-export OUT_DIR="$out_dir"
+export OUT_DIR="$out_dir" CANDIDATE_VERSION="$candidate_version"
 LOCK_PATH="$lock_path" RUN_AB_PATH="$fixture_root/agentmbx-run-ab.sh" ANALYZER_PATH="$fixture_root/agentmbx-analyze-ab.mjs" \
 BENCHMARK_PATH="$fixture_root/agentmbx-transport.mjs" BASELINE_PATH="$fixture_root/agentmbx-baseline.json" \
 node --input-type=module -e '
@@ -137,7 +137,7 @@ run_one() {
           throw new Error(`missing stage samples ${process.env.REPORT_PATH}`);
         }
         for (const sample of scenario.stageSamples) {
-          if (!sample.stages || typeof sample.stages !== "object" || Array.isArray(sample.stages)) {
+          if (!sample.stages || typeof sample.stages !== "object" || Array.isArray(sample.stages) || Object.keys(sample.stages).length === 0) {
             throw new Error(`missing daemon stages ${process.env.REPORT_PATH}`);
           }
         }

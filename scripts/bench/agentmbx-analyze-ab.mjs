@@ -41,7 +41,12 @@ const rows = readFileSync(`${root}/results.jsonl`, 'utf8')
           throw new Error(`missing ${scenarioName} stage samples in ${row.label}`);
         }
         for (const sample of stageSamples) {
-          if (!sample.stages || typeof sample.stages !== 'object' || Array.isArray(sample.stages)) {
+          if (
+            !sample.stages ||
+            typeof sample.stages !== 'object' ||
+            Array.isArray(sample.stages) ||
+            Object.keys(sample.stages).length === 0
+          ) {
             throw new Error(`missing daemon stages in ${row.label}`);
           }
         }

@@ -88,11 +88,11 @@
     }
   ],
   "sources": {
-    "runAbSha256": "37c061e1dcba998e8296862949c09ca991cdb1cef0c41194ae86e74c53a9c70b",
-    "previousRunAbSha256": "dff752193fb79c36eb83ba08abffb9a16b7f8cddc555abd88702c5a063e75bbc",
+    "runAbSha256": "fa0f367ccd8368db65a26da909acf37fedc61ca4e4ffdec49105c69b19ab119d",
+    "previousRunAbSha256": "37c061e1dcba998e8296862949c09ca991cdb1cef0c41194ae86e74c53a9c70b",
     "runAbSha256Reason": "Require a lock before any writes; validate distinct versions and nonempty pins; require current main-cut CI, smoke, restart and continuity receipts while rejecting superseded candidates; verify every report's digest, transport, hardware, workload and direct/group stage samples; require npm-package reports matching each side's integrity, shasum and candidate commit before appending results.",
-    "analyzerSha256": "b9acb25ed641254365210eaf4c30c0e8a43deb8f18465ccd32a8442b5a24ef95",
-    "previousAnalyzerSha256": "67e2bf1892baa26b555fe8d554d2d5c1779d8384a360ac6cfee11263c1c825d8",
+    "analyzerSha256": "d514b3f1ab4ffb000137c48c928cb404ab6b40a152d59a6cc2f73a0b651c6aac",
+    "previousAnalyzerSha256": "b9acb25ed641254365210eaf4c30c0e8a43deb8f18465ccd32a8442b5a24ef95",
     "benchmarkSha256": "678aad46d79b8eec186885d279bd4f5b434694345d8be87241917f6ee670312f",
     "previousBenchmarkSha256": "34f73a6d4bc5a2fa43e610562f30b77c1f04b92a80fd02eee36daf12b0dad6cf",
     "benchmarkSourceBranch": "task/T15057-stage-evidence",

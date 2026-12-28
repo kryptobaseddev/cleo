@@ -65,6 +65,8 @@ function run(root) {
     env: {
       ...process.env,
       OUT_DIR: 'temp/T15057/agentmbx-0.5.124-clean-ab',
+      CANDIDATE_VERSION: '0.5.124',
+      LOCK_PATH: 'scripts/bench/agentmbx-0.5.124-lock.json',
       AGENTMBX_AB_GUARD_ONLY: '1',
     },
     encoding: 'utf8',
@@ -176,32 +178,37 @@ describe('AgentMBX A/B preflight', () => {
       (lock) => {
         lock.agentmbx.baseline.integrity = '';
       },
+      'benchmark lock is missing 0.5.104 integrity',
     ],
     [
       'candidate shasum',
       (lock) => {
         lock.agentmbx.candidate.shasum = '';
       },
+      'benchmark lock is missing 0.5.124 shasum',
     ],
     [
       'duplicate versions',
       (lock) => {
         lock.agentmbx.candidate.version = lock.agentmbx.baseline.version;
       },
+      'benchmark lock versions must be distinct',
     ],
     [
       'candidate commit',
       (lock) => {
         lock.agentmbx.candidate.gitCommit = '';
       },
+      'benchmark lock is missing the candidate gitCommit',
     ],
     [
       'benchmark source hash',
       (lock) => {
         lock.sources.benchmarkSha256 = '0'.repeat(64);
       },
+      'benchmark lock hash mismatch: benchmarkSha256',
     ],
-  ])('refuses a changed %s before creating output', (_name, change) => {
+  ])('refuses a changed %s before creating output', (_name, change, message) => {
     const { root, lock } = stage();
     change(lock);
     writeFileSync(
@@ -210,6 +217,7 @@ describe('AgentMBX A/B preflight', () => {
     );
     const { result, outputExists } = run(root);
     expect(result.status).not.toBe(0);
+    expect(result.stderr).toContain(message);
     expect(outputExists).toBe(false);
   });
 
@@ -274,7 +282,7 @@ describe('AgentMBX A/B preflight', () => {
 
     const brokenPath = join(output, 'rpc-124-n10-b.json');
     const broken = JSON.parse(readFileSync(brokenPath, 'utf8'));
-    broken.scenarios['local-direct-cli'].stageSamples[0].stages = null;
+    broken.scenarios['local-direct-cli'].stageSamples[0].stages = {};
     broken.provenance.artifactSha256 = computeArtifactSha256(broken);
     writeFileSync(brokenPath, JSON.stringify(broken));
     const rejected = analyze();
