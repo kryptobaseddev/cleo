@@ -121,8 +121,15 @@ interface TieRule {
 const cellOf = (row: Row, column: string) =>
   row.cells.find((cell) => cell.column === column)?.value ?? null;
 
-/** What a cell says, for people and search; `''` for none. */
-function textOf(row: Row, column: string): string {
+/**
+ * What a cell says, for people and search.
+ *
+ * @param row - The row.
+ * @param column - Its column.
+ * @returns The text, `''` for none.
+ * @task T16181
+ */
+export function textOf(row: Row, column: string): string {
   const value = cellOf(row, column);
   if (value === null) return '';
   return value instanceof Uint8Array ? Buffer.from(value).toString('utf8') : String(value);
@@ -145,6 +152,19 @@ const BODIES = new Map([
   ['brain_sticky_notes', 'content'],
   ['brain_attention', 'content'],
 ]);
+/**
+ * The id a memory or a node has in the graph, which is the same for both.
+ *
+ * @param row - A row of any table.
+ * @returns An id such as `decision:D001`; none for a row of another table.
+ * @task T16245
+ */
+export function graphName(row: MemoryCarriedRow): string | undefined {
+  if (row.table === 'brain_page_nodes') return textOf(row, 'id');
+  const [type] = [...NODE_TABLES].find(([, table]) => table === row.table) ?? [];
+  return type && `${type}:${textOf(row, 'id')}`;
+}
+
 /** Edges from what was made to what it was made from. */
 const ORIGIN_EDGES: ReadonlySet<string> = new Set(['derived_from', 'summarizes', 'supersedes']);
 /** Nodes that name work or code and repeat no memory. */
@@ -353,6 +373,21 @@ const readable = (value: string): string =>
     .replaceAll('\0', ' ')
     .replace(/\{(?=\{)/g, '{ ')
     .replace(/\[(?=unavailable)/g, '(');
+
+/**
+ * The text of the entry that a row becomes.
+ *
+ * @param table - The row's table.
+ * @param textIn - What one of its columns says, `''` for nothing.
+ * @returns What its columns say, in reading order.
+ * @task T16245
+ */
+export function entryText(table: string, textIn: (column: string) => string): string {
+  const rule = AKB_RULES[table];
+  const says = rule && rule.kind !== 'memory_tie' ? rule.says : [];
+  const said = says.map((column) => readable(textIn(column))).filter(Boolean);
+  return said.join('\n\n') || '(empty)';
+}
 
 /** The row as plain ASCII, with nothing in it that AKB reads as a fact or a mark. */
 const originOf = (row: Row): string =>
@@ -618,7 +653,7 @@ export function planAkbEntries(
     let standing = (rule.status && readable(textOf(row, rule.status))) || 'unverified';
     if (ended) standing = 'invalidated';
     if (wasReplaced(row, rule)) standing = 'superseded';
-    const said = rule.says.map((column) => readable(textOf(row, column))).filter(Boolean);
+    const text = entryText(row.table, (column) => textOf(row, column));
     made.set(row, {
       row,
       id: idOf(row),
@@ -629,7 +664,7 @@ export function planAkbEntries(
       from,
       to: to ?? null,
       ...(heir ? { successor: keyOf(heir, rule.kind) } : {}),
-      data: { text: said.join('\n\n') || '(empty)', standing, origin: originFor(row) },
+      data: { text, standing, origin: originFor(row) },
     });
   }
 

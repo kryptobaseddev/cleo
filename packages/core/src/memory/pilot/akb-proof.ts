@@ -55,7 +55,7 @@ const FILLED = new Set([
 ]);
 
 /** One entry as the file holds it now. */
-interface StoredEntry {
+export interface StoredEntry {
   readonly kind: string;
   readonly title: string;
   readonly audience: string;
@@ -74,7 +74,7 @@ interface StoredEntry {
 }
 
 /** Everything an AKB file holds. */
-interface Holdings {
+export interface Holdings {
   /** Every published entry, by space and key. */
   readonly entries: ReadonlyMap<string, StoredEntry>;
   /** The names of the entries that are not published, which no reader is shown. */
@@ -125,8 +125,14 @@ function strayChanges(
   });
 }
 
-/** Read everything the file holds, also what no reader is shown. */
-async function readHoldings(reader: AkbReader): Promise<Holdings> {
+/**
+ * Read everything the file holds, also what no reader is shown.
+ *
+ * @param reader - The file, opened by the pilot's loader.
+ * @returns Its entries, and what belongs to none. Private.
+ * @task T16181
+ */
+export async function readHoldings(reader: AkbReader): Promise<Holdings> {
   const { tables } = await reader.dump();
   const names = new Map<unknown, string>();
   for (const { id, space, key } of tables.akb_entry ?? []) names.set(id, `${space}/${key}`);
@@ -180,8 +186,14 @@ async function readHoldings(reader: AkbReader): Promise<Holdings> {
   return { entries, unpublished, stray };
 }
 
-/** The source row an entry holds; none when what it holds is no row. */
-function heldRow({ data }: StoredEntry): MemoryCarriedRow | undefined {
+/**
+ * The source row an entry holds.
+ *
+ * @param entry - The entry, from the file or as a `restricted` reader is shown it.
+ * @returns The row; none when what it holds is no row.
+ * @task T16181
+ */
+export function heldRow({ data }: Pick<StoredEntry, 'data'>): MemoryCarriedRow | undefined {
   if (typeof data.origin !== 'string') return undefined;
   try {
     return readRowLine(data.origin);

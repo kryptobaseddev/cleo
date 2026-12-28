@@ -67,6 +67,30 @@ const refuse = (message: string, fix: string, details?: MemoryAkbReport['proof']
     ...(details ? { details: { field: 'file', ...details } } : {}),
   });
 
+/**
+ * Refuse a store that may be a real one.
+ *
+ * @param storePath - The `cleo.db` that is about to be read.
+ * @throws {CleoError} When it lies in the default CLEO home or in a folder named `.cleo`.
+ * @task T16181
+ */
+export function refuseRealStore(storePath: string): void {
+  if (liesIn(storePath, getDefaultCleoHome())) {
+    // @sync-invariant none:input-shape refused before anything is opened
+    throw refuse(`${storePath} is in the default CLEO home`, 'The pilot reads other stores only.');
+  }
+  const folders = [storePath, canonicalizePath(storePath)].flatMap((path) =>
+    resolve(path).split(sep),
+  );
+  if (folders.some((name) => name.toLowerCase() === '.cleo')) {
+    // @sync-invariant none:input-shape refused before anything is opened
+    throw refuse(
+      `${storePath} is in a folder named .cleo, so it may be a real store`,
+      'The pilot reads no real store without the owner. Use a synthetic one in another folder.',
+    );
+  }
+}
+
 /** What an export asks for. */
 export interface MemoryAkbExportOptions {
   /** The `brain.backend` setting. Anything but `akb` is refused. */
@@ -245,20 +269,7 @@ export async function exportMemoryToAkb({
   file,
 }: MemoryAkbExportOptions): Promise<MemoryAkbReport> {
   const engine = loadAkbEngine(backend);
-  if (liesIn(storePath, getDefaultCleoHome())) {
-    // @sync-invariant none:input-shape refused before anything is opened
-    throw refuse(`${storePath} is in the default CLEO home`, 'The pilot reads other stores only.');
-  }
-  const folders = [storePath, canonicalizePath(storePath)].flatMap((path) =>
-    resolve(path).split(sep),
-  );
-  if (folders.some((name) => name.toLowerCase() === '.cleo')) {
-    // @sync-invariant none:input-shape refused before anything is opened
-    throw refuse(
-      `${storePath} is in a folder named .cleo, so it may be a real store`,
-      'The pilot reads no real store without the owner. Use a synthetic one in another folder.',
-    );
-  }
+  refuseRealStore(storePath);
   const target = resolve(file);
   // Refuses to replace what is not an AKB store.
   if (lstatSync(target, { throwIfNoEntry: false })) await (await engine.openStore(target)).close();

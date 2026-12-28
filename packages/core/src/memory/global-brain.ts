@@ -227,12 +227,14 @@ export async function getGlobalDecision(id: string): Promise<DecisionGetRow | nu
  *
  * @param query - Whitespace-separated terms, including literal LIKE wildcards.
  * @param opts - Result limit, table filter and whether to include retired entries.
+ * @param snapshot - Read this open store instead of the main brain.
  * @returns Compact hits tagged `scope: 'global'`, newest first within each rank.
  * @task T15268
  */
 export async function findGlobalBrain(
   query: string,
   opts: { limit?: number; tables?: readonly string[]; includeHistory?: boolean } = {},
+  snapshot?: DatabaseSync,
 ): Promise<BrainCompactHit[]> {
   const want = (table: string) => !opts.tables || opts.tables.includes(table);
   const sources: string[] = [];
@@ -251,7 +253,8 @@ export async function findGlobalBrain(
       }`);
   }
   if (!sources.length) return [];
-  return matchEntries(await globalNativeDb(), sources, query, opts.limit).map((entry) => ({
+  const db = snapshot ?? (await globalNativeDb());
+  return matchEntries(db, sources, query, opts.limit).map((entry) => ({
     ...entry,
     scope: 'global',
   }));
@@ -393,11 +396,15 @@ export function globalEntryType(id: string): 'observation' | 'decision' | null {
  * Fetch full main-brain rows by id (observations and decisions).
  *
  * @param ids - Entry ids; ids that are neither `O-…` nor `D…` are skipped.
+ * @param snapshot - Read this open store instead of the main brain.
  * @returns The rows found, tagged `scope: 'global'`.
  */
-export async function fetchGlobalBrain(ids: readonly string[]): Promise<FetchedBrainEntry[]> {
+export async function fetchGlobalBrain(
+  ids: readonly string[],
+  snapshot?: DatabaseSync,
+): Promise<FetchedBrainEntry[]> {
   if (!ids.some(globalEntryType)) return [];
-  const db = await globalNativeDb();
+  const db = snapshot ?? (await globalNativeDb());
   const out: FetchedBrainEntry[] = [];
   for (const id of ids) {
     const type = globalEntryType(id);
