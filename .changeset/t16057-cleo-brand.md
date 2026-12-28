@@ -2,4 +2,4 @@
 "@cleocode/cleo": patch
 ---
 
-Point the Cleo Code package homepage and setup instructions to cleocode.dev. The package name and CLI commands stay the same.
+Point the Cleo Code package homepage to cleocode.dev and refresh its description. The package name and CLI commands stay the same.
