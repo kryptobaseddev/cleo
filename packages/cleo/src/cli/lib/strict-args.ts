@@ -794,6 +794,8 @@ export class UnexpectedArgumentError extends Error {
     command: string;
     instead: readonly string[];
     declared?: readonly string[];
+    /** The switch the token was meant as a value for (`--yes false`), if any. */
+    switchFlag?: string;
   }) {
     const help = `cleo ${input.command} --help`;
     const instead = input.instead.length > 0 ? input.instead : [help];
@@ -802,8 +804,11 @@ export class UnexpectedArgumentError extends Error {
       declared.length > 0
         ? `takes only <${declared.join('> <')}> (quote words that belong together), got extra '${input.argument}'`
         : `takes no positional argument, got '${input.argument}'`;
+    const hint = input.switchFlag
+      ? ` ('${input.switchFlag}' takes no value; leave it out to turn it off)`
+      : '';
     super(
-      `${E_UNEXPECTED_ARGUMENT}: '${input.command}' ${takes}; nothing was run. Instead: ${instead.join(', ')}.`,
+      `${E_UNEXPECTED_ARGUMENT}: '${input.command}' ${takes}${hint}; nothing was run. Instead: ${instead.join(', ')}.`,
     );
     this.name = 'UnexpectedArgumentError';
     this.argument = input.argument;
@@ -892,8 +897,17 @@ export function assertNoStrayWords(
   const free = declared.length - Object.keys(values).length;
   const argument = collectPositionalTokens(rest, resolved)[free];
   if (argument === undefined) return;
+  // `--yes false`: name the switch, so the word is not read as a missing quote.
+  const before = rest[rest.indexOf(argument) - 1];
+  const switchFlag =
+    /^(true|false|yes|no|on|off|0|1)$/i.test(argument) &&
+    before?.startsWith('--') &&
+    resolved[before.slice(2)]?.type === 'boolean'
+      ? before
+      : undefined;
   throw new UnexpectedArgumentError({
     argument,
+    switchFlag,
     command: commandName,
     instead: NO_POSITIONAL_COMMANDS.get(command)?.instead ?? [],
     declared,

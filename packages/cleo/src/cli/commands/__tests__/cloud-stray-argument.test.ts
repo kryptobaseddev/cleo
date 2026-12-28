@@ -213,6 +213,14 @@ describe('assertNoStrayWords (T15764, T16069)', () => {
     expect(() => check(['--id', 'T1', 'T2'], withId)).toThrow(/got extra 'T2'/);
   });
 
+  it('names the switch a value was given to, and only then', () => {
+    expect(() => check(['--json', 'false'])).toThrow(
+      /'--json' takes no value; leave it out to turn it off/,
+    );
+    expect(() => check(['--json', 'status'])).not.toThrow(/takes no value/);
+    expect(() => check(['--scope', 'x', 'false'])).not.toThrow(/takes no value/);
+  });
+
   it('leaves a command that declares extra words alone', () => {
     const command = {};
     acceptExtraWords(command);

@@ -38,6 +38,7 @@ import {
   maybeEmitDescribe,
 } from '../../dispatch/adapters/cli.js';
 import { collectMutateInput } from '../lib/collect-input.js';
+import { rejectPositionals } from '../lib/strict-args.js';
 import { cliError, cliOutput } from '../renderers/index.js';
 import {
   mergedAcceptance,
@@ -690,4 +691,8 @@ export const updateCommand = defineCommand({
 
     await dispatchFromCli('mutate', 'tasks', 'update', params, { command: 'update' });
   },
+});
+
+rejectPositionals(updateCommand, {
+  instead: ['cleo update <id> --acceptance "<criterion>|<criterion>"'],
 });

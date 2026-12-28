@@ -22,6 +22,7 @@ import { inferTaskAddParams } from '@cleocode/core/tasks/infer-add-params';
 import { defineCommand, showUsage } from 'citty';
 import { dispatchRaw, handleRawError, maybeEmitDescribe } from '../../dispatch/adapters/cli.js';
 import { collectMutateInput } from '../lib/collect-input.js';
+import { rejectPositionals } from '../lib/strict-args.js';
 import { cliError, cliOutput, humanInfo, humanWarn } from '../renderers/index.js';
 import { mergedAcceptance, strayArguments, strayArgumentsMessage } from '../repeated-flags.js';
 
@@ -552,4 +553,8 @@ export const addCommand = defineCommand({
       });
     }
   },
+});
+
+rejectPositionals(addCommand, {
+  instead: ['cleo add "<title>" --acceptance "<criterion>|<criterion>"'],
 });

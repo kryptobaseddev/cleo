@@ -74,13 +74,17 @@ it.skipIf(!BUILT || process.platform === 'win32')(
       ['--consolidate', '--yes=false'],
       ['--consolidate', '--yes=0'],
       ['--consolidate=false', '--yes'],
-      ['--consolidate', '--yes', 'false'],
       ['--uninstall-unit=false'],
     ]) {
       const refused = cleo('/', ['maintain', ...flags]);
       expect(refused.status, flags.join(' ')).toBe(2);
       expect(refused.stdout + refused.stderr).toContain('E_VALIDATION');
     }
+    // As a separate word it is refused for every command, before maintain runs (T16069).
+    const word = cleo('/', ['maintain', '--consolidate', '--yes', 'false']);
+    expect(word.status).toBe(6);
+    expect(word.stdout + word.stderr).toContain('E_UNEXPECTED_ARGUMENT');
+    expect(word.stdout + word.stderr).toContain("'--yes' takes no value");
 
     for (const scheduler of ['launchd', 'systemd'] as const) {
       rmSync(join(stewardDir, 'last-run.json'), { force: true });
