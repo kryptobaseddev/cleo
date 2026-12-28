@@ -1,8 +1,10 @@
 /**
- * T16080: a graph projection that failed after `cleo docs update` is on the printed reply.
+ * T16080: a graph projection that failed after `cleo docs update` is on the printed reply,
+ * and `docs remove` by content hash can be repeated to finish a failed graph step.
  *
  * @task T16080
  */
+import { createHash } from 'node:crypto';
 import { getNativeDb } from '@cleocode/core/store/sqlite';
 import { runCommand } from 'citty';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
@@ -72,4 +74,33 @@ it('a failed projection is a warning on a successful docs update reply', async (
   expect(reply.data?.changed).toBe(true);
   const warning = reply.meta?.warnings?.find((w) => w.code === 'W_DOC_GRAPH_PROJECTION_FAILED');
   expect(warning?.message).toContain('edge fault');
+});
+
+it('docs remove by content hash finishes a failed graph step when repeated', async () => {
+  const content = '# Spec\n\none\n';
+  const docs = new DocsHandler();
+  const added = await docs.mutate('add', { ownerId: 'T100', content, slug: 'spec', type: 'note' });
+  expect(added.success, JSON.stringify(added)).toBe(true);
+  const native = getNativeDb(env.tempDir)!;
+  const links = () =>
+    native
+      .prepare(
+        "SELECT 1 FROM brain_page_edges WHERE edge_type = 'documents' AND to_id = 'task:T100'",
+      )
+      .all().length;
+  expect(links()).toBe(1);
+  native.exec(`CREATE TRIGGER keep_edges BEFORE DELETE ON brain_page_edges
+    BEGIN SELECT RAISE(ABORT, 'edge fault'); END`);
+
+  const params = {
+    attachmentRef: createHash('sha256').update(content).digest('hex'),
+    from: 'T100',
+  };
+  expect((await docs.mutate('remove', params)).success).toBe(true);
+  expect(links()).toBe(1);
+
+  native.exec('DROP TRIGGER keep_edges');
+  expect((await docs.mutate('remove', params)).success).toBe(true);
+  expect(links()).toBe(0);
+  expect((await docs.mutate('remove', params)).error?.code).toBe('E_NOT_FOUND');
 });

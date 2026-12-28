@@ -56,9 +56,11 @@ import {
   appendConduitAttachmentVersion,
   type ConduitAttachmentVersionRow,
   type ConduitDocHeadRow,
+  clearSectionCrdtStates,
   ensureConduitDoc,
   getConduitAttachmentVersion,
   getConduitDocHead,
+  listConduitAttachmentVersions,
   readSectionCrdtState,
   rebaseSectionCrdtStates,
   rebuildConduitAttachmentContributors,
@@ -393,17 +395,11 @@ export async function projectDocCreate(
       authorAgentId: input.authorAgentId,
       content: input.bytes,
     });
-    const contentHash = createHash('sha256').update(input.bytes).digest('hex');
-    writeBlobStoreBytesSync(resolveCleoDir(projectRoot), contentHash, input.bytes);
-    const version = await appendConduitAttachmentVersion(projectRoot, {
+    const version = await appendWholeVersion(projectRoot, {
       attachmentUid: uid,
       parentVersionUid: null,
       authorAgentId: input.authorAgentId,
-      storageKey: `sha256:${contentHash}`,
-      contentHash,
-      originalSize: input.bytes.length,
-      compressedSize: input.bytes.length,
-      tokens: 0,
+      bytes: input.bytes,
       changeType: 'create',
       changeSummary,
     });
@@ -414,6 +410,93 @@ export async function projectDocCreate(
     });
     return { docUid: uid, headVersionUid: head.head.headVersionUid };
   });
+}
+
+/** Append a version addressing whole bytes, with no sections, after storing its blob. */
+async function appendWholeVersion(
+  projectRoot: string,
+  input: {
+    readonly attachmentUid: string;
+    readonly parentVersionUid: string | null;
+    readonly authorAgentId: string;
+    readonly bytes: Buffer;
+    readonly changeType: 'create' | 'patch';
+    readonly changeSummary?: string;
+  },
+): Promise<ConduitAttachmentVersionRow> {
+  const { bytes, ...version } = input;
+  const contentHash = createHash('sha256').update(bytes).digest('hex');
+  writeBlobStoreBytesSync(resolveCleoDir(projectRoot), contentHash, bytes);
+  return appendConduitAttachmentVersion(projectRoot, {
+    ...version,
+    storageKey: `sha256:${contentHash}`,
+    contentHash,
+    originalSize: bytes.length,
+    compressedSize: bytes.length,
+    tokens: 0,
+  });
+}
+
+/**
+ * Record the version and head of an update whose bytes are not text (T16080). It has no
+ * sections to merge, so the bytes land whole, on top of the bytes they replaced.
+ *
+ * Runs inside the caller's write transaction, so the row and its version land together.
+ *
+ * @param projectRoot - Absolute path to the CLEO project root.
+ * @param input - The doc's slug (it already has an identity), author, new bytes and the
+ *   content hash of the row they replaced.
+ * @task T16080
+ */
+export async function recordBinaryDocUpdate(
+  projectRoot: string,
+  input: {
+    readonly slug: string;
+    readonly authorAgentId: string;
+    readonly bytes: Buffer;
+    readonly replacedSha256: string;
+    readonly changeSummary?: string;
+  },
+): Promise<void> {
+  const attachmentUid = await resolveConduitDocUid(projectRoot, input.slug);
+  if (attachmentUid === null) return;
+  const { authorAgentId } = input;
+  const head = await getConduitDocHead(projectRoot, attachmentUid);
+  const replaced = (await listConduitAttachmentVersions(projectRoot, attachmentUid)).find(
+    (version) => version.contentHash === input.replacedSha256,
+  );
+  let parentVersionUid = head?.headVersionUid ?? replaced?.uid ?? null;
+  if (!replaced) {
+    // An update from before binary versions were recorded: its bytes become a version now,
+    // or, when they cannot be read, the new version names no parent instead of a wrong one.
+    const bytes = readVerifiedBlobBytes(resolveCleoDir(projectRoot), input.replacedSha256);
+    const prior =
+      bytes &&
+      (await appendWholeVersion(projectRoot, {
+        attachmentUid,
+        parentVersionUid,
+        authorAgentId,
+        bytes,
+        changeType: 'patch',
+        changeSummary: `earlier version of '${input.slug}' recorded on its next update (T16080)`,
+      }));
+    parentVersionUid = prior?.uid ?? null;
+  }
+  const version = await appendWholeVersion(projectRoot, {
+    attachmentUid,
+    parentVersionUid,
+    authorAgentId,
+    bytes: input.bytes,
+    changeType: 'patch',
+    ...(input.changeSummary !== undefined ? { changeSummary: input.changeSummary } : {}),
+  });
+  await upsertConduitDocHead(projectRoot, {
+    attachmentUid,
+    headVersionUid: version.uid ?? '',
+    headHlc: mintHeadHlc(head?.headHlc ?? null),
+  });
+  await clearSectionCrdtStates(projectRoot, attachmentUid);
+  await rebuildConduitAttachmentContributors(projectRoot, attachmentUid);
 }
 
 /** Outcome of {@link previewDocUpdateThroughSections}. */

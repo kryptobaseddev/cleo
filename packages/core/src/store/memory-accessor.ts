@@ -2004,6 +2004,43 @@ export class BrainDataAccessor {
         ),
       );
   }
+
+  /**
+   * Remove edges, then those of the given nodes that no edge names any more, in one
+   * transaction: a failure leaves every edge in place, so the caller can run it again.
+   *
+   * @param edges - The edges to remove; an absent one is skipped.
+   * @param nodeIds - Nodes whose record is gone; one that still has an edge is kept.
+   * @task T16080
+   */
+  // @sync-side-effect ref.soft-orphans a removed link takes the node it leaves without any edge; a node another edge names stays, so no edge is left without its target (T16080)
+  async removePageLinks(
+    edges: ReadonlyArray<Pick<BrainPageEdgeRow, 'fromId' | 'toId' | 'edgeType'>>,
+    nodeIds: readonly string[],
+  ): Promise<void> {
+    const { brainPageEdges, brainPageNodes } = brainSchema;
+    this.db.transaction((tx) => {
+      for (const { fromId, toId, edgeType } of edges) {
+        tx.delete(brainPageEdges)
+          .where(
+            and(
+              eq(brainPageEdges.fromId, fromId),
+              eq(brainPageEdges.toId, toId),
+              eq(brainPageEdges.edgeType, edgeType),
+            ),
+          )
+          .run();
+      }
+      for (const id of nodeIds) {
+        const linked = tx
+          .select({ fromId: brainPageEdges.fromId })
+          .from(brainPageEdges)
+          .where(or(eq(brainPageEdges.fromId, id), eq(brainPageEdges.toId, id)))
+          .get();
+        if (!linked) tx.delete(brainPageNodes).where(eq(brainPageNodes.id, id)).run();
+      }
+    });
+  }
 }
 
 /**

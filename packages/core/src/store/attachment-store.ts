@@ -399,7 +399,8 @@ export interface AttachmentStore {
    * @param ownerId      - Entity ID of the ref to remove
    * @param cwd          - Optional working directory for path resolution
    * @returns Discriminated union:
-   *   - `{ status: 'not-found' }` if the attachment does not exist
+   *   - `{ status: 'not-found' }` if the attachment does not exist and left the owner
+   *     no graph link; with one left by an earlier run, it is removed now (T16080)
    *   - `{ status: 'derefd', refCountAfter: N }` when refCount decreased but blob remains
    *   - `{ status: 'removed' }` when the blob was purged (refCount → 0)
    */
@@ -1166,7 +1167,8 @@ export function createAttachmentStore(): AttachmentStore {
     },
 
     async deref(attachmentId, ownerType, ownerId, cwd): Promise<DerefResult> {
-      return withWriteLock(async () => {
+      let contents: string[] | null = null;
+      const result = await withWriteLock(async (): Promise<DerefResult> => {
         const db = await getDb(cwd);
         const nativeDb = getNativeTasksDb(cwd);
         if (!nativeDb) throw new Error('Database not initialized');
@@ -1180,6 +1182,19 @@ export function createAttachmentStore(): AttachmentStore {
           .where(eq(attachments.id, attachmentId))
           .get();
         if (!existing) return { status: 'not-found' };
+
+        // T16080: the bytes this owner's graph links may name, read while the row still
+        // tells: its own, and its doc's current ones when another row holds those.
+        contents = [existing.sha256];
+        if (existing.slug) {
+          try {
+            const { resolveDocRef } = await import('../docs/slug-rename.js');
+            const doc = await resolveDocRef(db, existing.slug, { quiet: true });
+            if (doc && doc.sha256 !== existing.sha256) contents.push(doc.sha256);
+          } catch {
+            // The row's own bytes are still known; a graph lookup never blocks the removal.
+          }
+        }
 
         try {
           nativeDb.prepare('BEGIN IMMEDIATE').run();
@@ -1254,6 +1269,11 @@ export function createAttachmentStore(): AttachmentStore {
           throw err;
         }
       });
+      // T16080: the owner's graph links go once the removal is committed; it never throws.
+      const { removeDocumentLinks } = await import('../docs/projection.js');
+      const unlinked = await removeDocumentLinks(cwd, { ownerType, ownerId }, contents);
+      // The attachment went in an earlier run whose graph step failed; this one finished it.
+      return result.status === 'not-found' && unlinked ? { status: 'removed' } : result;
     },
   };
 }

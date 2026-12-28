@@ -2075,11 +2075,8 @@ const _docsTypedHandler = defineTypedHandler<DocsTypedOps>('docs', {
     // Resolve attachment ID if SHA-256 was given
     let attachmentId = ref;
     if (/^[0-9a-f]{64}$/i.test(ref)) {
-      const result = await store.get(ref);
-      if (!result) {
-        return lafsError('E_NOT_FOUND', `No attachment found with SHA-256: ${ref}`, 'remove');
-      }
-      attachmentId = result.metadata.id;
+      // T16080: with no row left, `deref` still finishes the graph links of an earlier removal.
+      attachmentId = (await store.getMetadata(ref))?.id ?? ref;
     }
 
     const derefResult: DerefResult = await store.deref(attachmentId, ownerType, fromOwner);

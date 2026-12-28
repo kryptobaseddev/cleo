@@ -1105,8 +1105,7 @@ export async function updateDocBySlug(
   // from the other doc. A text doc resolves through its identity and head
   // (the projection below lands the head on these bytes), so it keeps its own
   // registry row and slug, and the shared content row stays the other doc's.
-  // A binary doc (no projection) keeps the move: it has no identity to
-  // resolve through yet.
+  // A binary doc (no projection) keeps the move; its head moves with the row below.
   const sharedRow = await db
     .select()
     .from(docsAttachments)
@@ -1135,6 +1134,11 @@ export async function updateDocBySlug(
     projectionInput !== null &&
     sharedRow !== undefined &&
     (ownHistory !== undefined || (sharedRow.slug !== null && sharedRow.slug !== slug));
+
+  // T16080: bytes that are not text have no section projection, so their version and
+  // head are recorded with the row. Loaded first: the transaction must not wait on I/O.
+  const recordBinary =
+    text === null ? (await import('./section-write-path.js')).recordBinaryDocUpdate : null;
 
   let newAttachmentId: string;
   try {
@@ -1263,6 +1267,17 @@ export async function updateDocBySlug(
       const { mirrorConduitDocMeta } = await import('../store/conduit-doc-history.js');
       await mirrorConduitDocMeta(projectRoot, { rowId: newAttachmentId });
       for (const rowId of repointed) await mirrorConduitDocMeta(projectRoot, { rowId });
+
+      if (recordBinary !== null) {
+        await recordPriorVersionOnAdopt(projectRoot, slug, oldRow, attachedBy);
+        await recordBinary(projectRoot, {
+          slug,
+          authorAgentId: attachedBy,
+          bytes: buf,
+          replacedSha256: previousSha256,
+          ...(params.message !== undefined ? { changeSummary: params.message } : {}),
+        });
+      }
 
       nativeDb.prepare('COMMIT').run();
     }
