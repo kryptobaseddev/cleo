@@ -141,7 +141,8 @@ export async function preserveWorkerReports(
     const primary = resolvePrimaryWorktreePath(projectRoot);
     paths = enumerateWorktrees(projectRoot)
       .map((entry) => entry.path)
-      .filter((p) => !isPrimaryWorktree(p, primary) && !isPrimaryWorktree(p, projectRoot));
+      .filter((p) => !isPrimaryWorktree(p, primary) && !isPrimaryWorktree(p, projectRoot))
+      .filter((p) => opts.paths === undefined || opts.paths.includes(p));
   } catch (err) {
     // @sync-invariant none:local-only git enumeration failed before any write
     return engineError<PreserveWorkerReportsResult>(

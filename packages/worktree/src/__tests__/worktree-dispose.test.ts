@@ -1141,3 +1141,123 @@ describe("a listing's concurrent proof reads (T15084)", () => {
     expect(withOpts?.commitProof).toEqual({ requirePushed: true });
   });
 });
+
+describe('ignored content of a merged worktree (T15347, T15729)', () => {
+  const CARGO_TAG = 'Signature: 8a477f597d28d172789f06886806bc55\n# made by cargo\n';
+
+  /** Write a file and its directories. */
+  function put(root: string, rel: string, body: string): void {
+    mkdirSync(join(root, rel, '..'), { recursive: true });
+    writeFileSync(join(root, rel), body);
+  }
+
+  /** A clean worktree at main of a repository with a crate and a Svelte package. */
+  function merged(taskId: string) {
+    put(repo, 'Cargo.toml', '[workspace]\n');
+    put(repo, 'crates/x/Cargo.toml', '[package]\n');
+    put(repo, 'packages/ui/svelte.config.js', 'export default {};\n');
+    put(
+      repo,
+      '.gitignore',
+      'target/\n*.node\n.svelte-kit/\ntemp/\n.cleo/cache/\n.cleo/audit/*\n.cleo/archive/\n',
+    );
+    git(repo, 'add', '.');
+    git(repo, 'commit', '-q', '-m', 'crate and package');
+    git(repo, 'push', '-q', 'origin', 'main');
+    const wt = worktree(taskId);
+    return { wt, opts: { worktreePath: wt, taskId, reason: 'test', exemptRegenerable: true } };
+  }
+
+  it('drops output the checkout proves rebuildable and names it in the result', () => {
+    const { wt, opts } = merged('T70');
+    put(wt, 'target/CACHEDIR.TAG', CARGO_TAG);
+    put(wt, 'target/debug/x', 'binary');
+    put(wt, 'crates/x/x.darwin-arm64.node', 'binary');
+    put(wt, 'packages/ui/.svelte-kit/output.js', 'built');
+    put(wt, '.cleo/cache/entry.json', '{}');
+    const strict = disposeWorktree({ ...opts, exemptRegenerable: false, dryRun: true });
+    expect(strict.keptReason).toContain('ignored content not in the main checkout');
+    const r = disposeWorktree(opts);
+    expect(r.removed).toBe(true);
+    expect([...(r.regenerable ?? [])].sort()).toEqual([
+      '.cleo/cache',
+      'crates/x/x.darwin-arm64.node',
+      'packages/ui/.svelte-kit',
+      'target',
+    ]);
+    expect(existsSync(wt)).toBe(false);
+  });
+
+  it.each([
+    ['a target/ cargo did not make', 'target/notes.md', 'target'],
+    ['an addon beside no Cargo.toml', 'packages/ui/x.node', 'packages/ui/x.node'],
+    ['a .svelte-kit/ beside no config', 'crates/x/.svelte-kit/a', 'crates/x/.svelte-kit'],
+    ['a note in temp/', 'temp/notes.md', 'temp'],
+    ['another audit log', '.cleo/audit/docs-audit.jsonl', '.cleo/audit/docs-audit.jsonl'],
+  ])('keeps the worktree for %s and names it', (_case, rel, named) => {
+    const { wt, opts } = merged('T71');
+    put(wt, rel, 'only here\n');
+    expect(disposeWorktree(opts).keptReason).toBe(
+      `not proven preserved: ignored content not in the main checkout: ${named}`,
+    );
+    expect(existsSync(join(wt, rel))).toBe(true);
+  });
+
+  it('copies append-only audit lines into the main log once, before removal', () => {
+    const { wt, opts } = merged('T72');
+    const log = '.cleo/audit/worktree-lifecycle.jsonl';
+    put(repo, log, '{"n":1}\n{"n":2}'); // the last line has no newline
+    put(wt, log, '{"n":2}\n{"n":3}\n');
+    disposeWorktree({ ...opts, dryRun: true });
+    expect(readFileSync(join(repo, log), 'utf8')).toBe('{"n":1}\n{"n":2}');
+    expect(disposeWorktree(opts)).toMatchObject({ removed: true, mergedLogs: [log] });
+    expect(readFileSync(join(repo, log), 'utf8')).toBe('{"n":1}\n{"n":2}\n{"n":3}\n');
+  });
+
+  it('never lets a copied attribution line replace the verdict in the main log', () => {
+    const { wt, opts } = merged('T73');
+    const log = '.cleo/audit/merge-attribution.jsonl';
+    const main = '{"prNumber":1,"mergeSha":"a","verdict":"clean"}\n';
+    const other = '{"prNumber":1,"mergeSha":"a","verdict":"unknown"}\n';
+    const fresh = '{"prNumber":2,"mergeSha":"b","verdict":"clean"}\n';
+    put(repo, log, main);
+    put(wt, log, other + fresh);
+    expect(disposeWorktree(opts).removed).toBe(true);
+    expect(readFileSync(join(repo, log), 'utf8')).toBe(main + fresh);
+    expect(readFileSync(join(repo, `${log}.worktrees`), 'utf8')).toBe(other);
+  });
+
+  it('keeps the worktree when a log cannot be copied', () => {
+    const { wt, opts } = merged('T74');
+    const log = '.cleo/audit/worktree-lifecycle.jsonl';
+    put(wt, log, '{"n":1}\n');
+    mkdirSync(join(repo, log), { recursive: true }); // a directory where the log belongs
+    const r = disposeWorktree(opts);
+    expect(r.removed).toBe(false);
+    expect(r.failed).toContain(log);
+    expect(readFileSync(join(wt, log), 'utf8')).toBe('{"n":1}\n');
+  });
+
+  it('keeps a differing audit secret without printing it, accepts an equal one, never archives it', () => {
+    const secret = '.cleo/audit/.audit-secret';
+    const { wt, opts } = merged('T75');
+    put(repo, secret, 'main-value');
+    put(wt, secret, 'other-value');
+    const kept = disposeWorktree(opts);
+    expect(kept.keptReason).toContain(secret);
+    expect(JSON.stringify(kept)).not.toContain('other-value');
+    put(wt, 'temp/notes.md', 'only here\n');
+    const forced = disposeWorktree({ ...opts, force: true });
+    expect(forced.removed).toBe(true);
+    expect(forced.archive?.omitted).toEqual([secret]);
+    const sha = forced.archive?.archiveSha ?? '';
+    const names = git(repo, 'ls-tree', '-r', '--name-only', sha).split('\n');
+    expect(names).toContain('temp/notes.md');
+    expect(names).not.toContain(secret);
+    expect(readFileSync(forced.archive?.patchPath ?? '', 'utf8')).not.toContain('other-value');
+
+    const same = worktree('T76');
+    put(same, secret, 'main-value');
+    expect(disposeWorktree({ ...opts, worktreePath: same, taskId: 'T76' }).removed).toBe(true);
+  });
+});

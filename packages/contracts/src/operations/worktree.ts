@@ -664,6 +664,8 @@ export interface WorktreeArchiveReceipt {
   receiptPath: string;
   /** ISO-8601 time the archive was written. */
   createdAt: string;
+  /** Secret files the archive leaves out; their content is not kept anywhere (T15729). */
+  omitted?: string[];
   /** Command that restores the archive into a new worktree. */
   restore: string;
 }
@@ -790,6 +792,10 @@ export interface DisposeWorktreeResult {
   kept?: WorktreeDisposalBlockers;
   /** The preservation clause that failed, when one did (dirty, untracked, ignored content, unpreserved commits, a failed probe). */
   unpreserved?: string;
+  /** Ignored paths dropped as rebuildable output (T15729); set when removed. */
+  regenerable?: string[];
+  /** Append-only logs whose lines were copied into the main checkout first (T15729). */
+  mergedLogs?: string[];
   /** The archive written before a forced removal. */
   archive?: WorktreeArchiveReceipt;
   /** Set when the removal (or the archive before it) was attempted and failed: an error, not a proof result. */
@@ -1139,6 +1145,10 @@ export interface WorktreeLifecycleAuditEntry {
   success: boolean;
   /** Error message when {@link success} is false. */
   error?: string;
+  /** Ignored paths dropped as rebuildable output (T15729). */
+  regenerable?: string[];
+  /** Append-only logs copied into the main checkout before removal (T15729). */
+  mergedLogs?: string[];
 }
 
 /**
@@ -1281,6 +1291,8 @@ export interface ForceUnlockWorktreeResult {
 export interface PreserveWorkerReportsOpts {
   /** Absolute path to the project root whose worktrees are scanned. */
   projectRoot: string;
+  /** Only these worktrees (default: all of the project's). */
+  paths?: readonly string[];
   /** Report what would be preserved; write nothing. */
   dryRun?: boolean;
   /** Agent identity recorded on each attachment ref. */

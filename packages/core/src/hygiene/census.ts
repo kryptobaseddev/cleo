@@ -594,6 +594,20 @@ export async function collectWorktreeCensus(opts: WorktreeCensusOptions): Promis
           : 'snapshot: may lag uncommitted writes'
         : `status unknown: ${statuses.error.message}`,
     );
+    // T15729: store the unread reports of finished workers, so the proof can accept them.
+    if (apply && own && opts.exemptRegenerable === true && applyProjects.has(project)) {
+      const finished = result.data.worktrees.filter((w) =>
+        ['done', 'cancelled'].includes(
+          (statuses.success && statuses.data.get(w.taskId ?? '')) || '',
+        ),
+      );
+      const { preserveWorkerReports } = await import('../worktree/preserve-reports.js');
+      // A report that cannot be stored stays unproven and keeps its worktree.
+      await preserveWorkerReports({
+        projectRoot: project,
+        paths: finished.map((w) => w.path),
+      }).catch(() => undefined);
+    }
     const primary = resolvePrimaryWorktreePath(project);
     for (const worktree of result.data.worktrees) {
       if (outOfTime()) break;
@@ -769,6 +783,8 @@ export async function collectWorktreeCensus(opts: WorktreeCensusOptions): Promis
       reason: 'census',
       success: disposal.removed,
       ...(row.keepReason !== undefined ? { error: row.keepReason } : {}),
+      ...(disposal.regenerable ? { regenerable: disposal.regenerable } : {}),
+      ...(disposal.mergedLogs ? { mergedLogs: disposal.mergedLogs } : {}),
     });
   }
   const dfFreeAfter = apply ? freeBytes(machineRoot) : null;
@@ -1272,6 +1288,8 @@ export async function runLazyCensus(dir = censusDir(), projectRoot?: string): Pr
   const result = await runWorktreeCensus({
     apply: projectRoot !== undefined,
     applyProjects: projectRoot !== undefined ? [projectRoot] : [],
+    // T15347: a merged checkout's own source rebuilds its ignored output.
+    exemptRegenerable: true,
     recordDir: dir,
     deadline: Date.now() + LAZY_CENSUS_BUDGET_MS,
   });

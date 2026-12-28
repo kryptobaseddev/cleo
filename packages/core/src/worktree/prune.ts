@@ -281,6 +281,8 @@ export async function pruneOrphanedWorktreesByStatus(
         ...(wt.taskId ? { taskId: wt.taskId } : {}),
         reason,
         success: true,
+        ...(disposal.regenerable ? { regenerable: disposal.regenerable } : {}),
+        ...(disposal.mergedLogs ? { mergedLogs: disposal.mergedLogs } : {}),
       },
       opts.auditLogPath,
     );
