@@ -60,10 +60,16 @@ export interface ApplyIntent {
  * Columns a persistent trigger derives deterministically from a replicated
  * change, so every replica writes them identically when it applies the op
  * (§3.3). In an apply frame their residual changes are dropped rather than
- * sealed. Keyed by table. Empty until a trigger writing a sync-set column is
- * declared here.
+ * sealed. Keyed by table.
+ *
+ * `tasks_sessions.handoff_json` is filled by `trg_tasks_session_handoff_mirror`
+ * from the handoff entry. The device that wrote the entry ships the session
+ * change itself, possibly in a later transaction, so a receiver must not send
+ * its own copy with a newer clock (T16138).
  */
-export const SYNC_TRIGGER_DERIVED_COLUMNS: ReadonlyMap<string, ReadonlySet<string>> = new Map();
+export const SYNC_TRIGGER_DERIVED_COLUMNS: ReadonlyMap<string, ReadonlySet<string>> = new Map([
+  ['tasks_sessions', new Set(['handoff_json'])],
+]);
 
 /**
  * Record what an apply wrote, in the caller's (apply frame) transaction.

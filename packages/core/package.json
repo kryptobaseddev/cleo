@@ -41,6 +41,11 @@
       "import": "./dist/contracts.js",
       "require": "./dist/contracts.js"
     },
+    "./sync/merge": {
+      "types": "./dist/store/sync/merge/shared.d.ts",
+      "import": "./dist/store/sync/merge/shared.js",
+      "require": "./dist/store/sync/merge/shared.js"
+    },
     "./tasks": {
       "types": "./dist/tasks/index.d.ts",
       "import": "./dist/tasks/index.js",
