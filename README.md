@@ -1,5 +1,5 @@
 <p align="center">
-  <a href="https://cleocode.dev"><img src="docs/assets/banner.png" alt="Your AI tools have never met. Cleo gives them one plan, one memory and one lead." width="100%" /></a>
+  <a href="https://cleocode.dev"><img src="docs/assets/banner.png" alt="Cleo Code. The one plan and one memory for your coding agents." width="100%" /></a>
 </p>
 
 <p align="center">
