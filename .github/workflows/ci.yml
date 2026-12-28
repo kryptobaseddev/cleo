@@ -137,6 +137,9 @@ jobs:
       # built-CLI gates, native and smoke gates) skips on it; jobs that need
       # `build` skip with it. Lint and admission jobs still run.
       draft: ${{ github.event_name == 'pull_request' && github.event.pull_request.draft && 'true' || 'false' }}
+      # T16071: on a push to main, the newest earlier main commit with a green
+      # run; empty for any other event or when there is none.
+      green_base: ${{ steps.push-base.outputs.green }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -226,6 +229,30 @@ jobs:
         run: |
           gh api -X POST "repos/$GITHUB_REPOSITORY/issues/$PR_NUMBER/labels" -f 'labels[]=macos' --silent \
             || echo "::warning::Could not add the macos label to #$PR_NUMBER; the macOS legs still run in this run."
+      # T16071: compared with the previous push, a commit whose path-gated job
+      # failed or was cancelled is hidden by the next push that skips that job.
+      # A push to main is therefore compared with the newest earlier commit whose
+      # own run was green. When there is none or it cannot be read, the base is
+      # an empty commit: every file counts as changed and every job runs.
+      - name: Choose the comparison base of a push to main (T16071)
+        id: push-base
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+        run: |
+          set -u
+          green=$(gh api "repos/$REPO/actions/workflows/ci.yml/runs?event=push&branch=main&status=success&per_page=20" \
+            --jq "[.workflow_runs[] | select(.run_number < $GITHUB_RUN_NUMBER)] | max_by(.run_number) | .head_sha // empty" 2>/dev/null || true)
+          if [[ "$green" =~ ^[0-9a-f]{40}$ ]] && { git cat-file -e "$green^{commit}" 2>/dev/null || git fetch --no-tags --quiet --depth=1 origin "$green"; }; then
+            echo "Comparing with $green, the newest earlier green commit."
+            printf 'green=%s\nbase=%s\n' "$green" "$green" >> "$GITHUB_OUTPUT"
+          else
+            echo "No earlier green commit could be read; every job runs."
+            tree=$(git mktree < /dev/null)
+            base=$(git -c user.name=ci -c user.email=ci@localhost commit-tree "$tree" -m empty)
+            echo "base=$base" >> "$GITHUB_OUTPUT"
+          fi
       - uses: dorny/paths-filter@v3
         id: filter
         if: github.event_name != 'schedule'
@@ -234,8 +261,8 @@ jobs:
           # base branch for `pull_request`, previous commit for `push`. A
           # `workflow_dispatch` run has neither, so the base is named
           # explicitly. An empty string is what `core.getInput` returns for an
-          # unset input, so PR and push events keep their existing behaviour
-          # byte-for-byte.
+          # unset input, so PR events keep their existing behaviour. A push to
+          # main names the base chosen above.
           #
           # `merge_group` is named here for the same reason, and the stakes are
           # higher than for dispatch. A merge-queue ref is a synthetic branch
@@ -248,7 +275,7 @@ jobs:
           # reporting green. Pinning the base to the default branch makes the
           # queue diff main..batch, which is exactly the set of changes the
           # batch is proposing.
-          base: ${{ (github.event_name == 'workflow_dispatch' || github.event_name == 'merge_group') && github.event.repository.default_branch || '' }}
+          base: ${{ (github.event_name == 'workflow_dispatch' || github.event_name == 'merge_group') && github.event.repository.default_branch || steps.push-base.outputs.base || '' }}
           filters: |
             # T14260: every file under the package code roots is code, a
             # template `.md` included; ci-evidence.ts PACKAGE_CODE_ROOTS (pinned
@@ -2726,7 +2753,7 @@ jobs:
         id: select
         shell: bash
         env:
-          BASE_SHA: ${{ github.event_name == 'pull_request' && github.event.pull_request.base.sha || '' }}
+          BASE_SHA: ${{ github.event_name == 'pull_request' && github.event.pull_request.base.sha || needs.changes.outputs.green_base }}
         run: |
           set -euo pipefail
           if [[ -n "$BASE_SHA" ]]; then
