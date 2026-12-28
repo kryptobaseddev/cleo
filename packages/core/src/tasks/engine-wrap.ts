@@ -512,12 +512,22 @@ export async function taskGraphFrontier(
     // @sync-invariant none:input-shape reject ambiguous scope before reading
     return engineError(
       'E_INVALID_INPUT',
-      'tasks.frontier requires rootId and optional nonempty role',
+      'tasks.frontier requires rootId, optional nonempty role and cursor, and limit from 1 to 500',
     );
   }
-  return readContainment(projectRoot, params.data.rootId, (reader) =>
-    reader.readyFrontier(params.data),
-  );
+  try {
+    return await readContainment(projectRoot, params.data.rootId, (reader) =>
+      reader.readyFrontier(params.data),
+    );
+  } catch (error) {
+    const { FrontierCursorStaleError } = await import('../workgraph/containment.js');
+    if (!(error instanceof FrontierCursorStaleError)) throw error;
+    // @sync-invariant none:local-only reject a mixed-snapshot read
+    return engineError('E_CURSOR_STALE', error.message, {
+      exitCode: 6,
+      fix: 'Discard previous pages and restart workgraph frontier without a cursor.',
+    });
+  }
 }
 
 async function readContainment<T>(

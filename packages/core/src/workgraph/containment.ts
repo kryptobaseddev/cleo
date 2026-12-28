@@ -9,6 +9,7 @@
  * @saga T10538
  */
 
+import { createHash } from 'node:crypto';
 import type {
   VerificationGate,
   WorkGraphContainmentAncestorsResult,
@@ -33,6 +34,7 @@ import type {
   WorkGraphTreeOptions,
   WorkGraphTreeResult,
 } from '@cleocode/contracts';
+import type { WorkGraphDependencyBlocker } from '@cleocode/contracts/workgraph.js';
 import { isReadinessDependencySatisfied } from '../tasks/dependency-check.js';
 
 type TaskRow = {
@@ -95,6 +97,7 @@ const VERIFICATION_GATE_ORDER: readonly VerificationGate[] = [
 export interface SqliteWorkGraphContainmentReader {
   prepare(sql: string): {
     all(...params: readonly unknown[]): unknown[];
+    iterate?(...params: readonly unknown[]): Iterable<unknown>;
   };
 }
 
@@ -171,58 +174,82 @@ function rollupBlockedBy(
   ];
 }
 
+/** A different scope or changed evidence would splice two incompatible readings together. */
+export class FrontierCursorStaleError extends Error {}
+
 function groupReadyFrontierRows(
-  rootId: string,
-  role: string | undefined,
-  rows: readonly ReadyFrontierRow[],
+  { rootId, role, cursor, limit }: WorkGraphReadyFrontierOptions,
+  rows: Iterable<ReadyFrontierRow>,
 ): WorkGraphReadyFrontierResult {
-  const byTask = new Map<string, WorkGraphReadyFrontierTask>();
+  const size = normalizeLimit(limit ?? 20);
+  const offset = cursor === undefined ? 0 : Number(cursor.split('.', 1)[0]);
+  const digest = createHash('sha256').update(JSON.stringify([rootId, role]));
+  const ready: WorkGraphReadyFrontierTask[] = [];
+  const blocked: WorkGraphReadyFrontierTask[] = [];
+  const page: WorkGraphReadyFrontierTask[] = [];
+  let total = 0;
+  let readyCount = 0;
+  let current: ReadyFrontierRow | undefined;
+  let dependencies: WorkGraphDependencyBlocker[] = [];
 
-  for (const row of rows) {
-    const existing = byTask.get(row.id);
-    const task =
-      existing ??
-      ({
-        ...toNode(row),
-        role: row.role ?? undefined,
-        dependencyBlockers: [],
-        gateBlockers: parseGateBlockers(row.verification_json),
-      } satisfies WorkGraphReadyFrontierTask);
-
-    if (row.depends_on !== null && row.dep_status === null) {
-      // @sync-invariant none:local-only Read-only frontier refuses missing dependency evidence.
-      throw new Error(`Cannot assess ${row.id}: dependency ${row.depends_on} is missing`);
+  // SQL keeps all edges of a task together. Count the whole snapshot, retaining only this page.
+  function finishTask() {
+    if (!current) return;
+    const runnable =
+      (current.status === 'pending' || current.status === 'active') && dependencies.length === 0;
+    if (runnable) readyCount++;
+    if (total >= offset && total < offset + size) {
+      const task = {
+        ...toNode(current),
+        role: current.role ?? undefined,
+        dependencyBlockers: dependencies,
+        gateBlockers: parseGateBlockers(current.verification_json),
+      };
+      page.push(task);
+      (runnable ? ready : blocked).push(task);
     }
-
-    if (
-      row.depends_on !== null &&
-      row.dep_status !== null &&
-      !isReadinessDependencySatisfied(row.dep_status) &&
-      !task.dependencyBlockers.some((blocker) => blocker.taskId === row.depends_on)
-    ) {
-      byTask.set(row.id, {
-        ...task,
-        dependencyBlockers: [
-          ...task.dependencyBlockers,
-          { taskId: row.depends_on, status: row.dep_status },
-        ],
-      });
-      continue;
-    }
-
-    byTask.set(row.id, task);
+    total++;
   }
 
-  const tasks = [...byTask.values()];
-  const ready = tasks.filter(
-    (task) =>
-      (task.status === 'pending' || task.status === 'active') &&
-      task.dependencyBlockers.length === 0,
-  );
-  const readyIds = new Set(ready.map((task) => task.id));
-  const blocked = tasks.filter((task) => !readyIds.has(task.id));
+  for (const row of rows) {
+    digest.update(JSON.stringify(row));
+    if (row.id !== current?.id) {
+      finishTask();
+      current = row;
+      dependencies = [];
+    }
+    if (
+      row.depends_on !== null &&
+      !isReadinessDependencySatisfied(row.dep_status ?? undefined) &&
+      dependencies.at(-1)?.taskId !== row.depends_on
+    ) {
+      dependencies.push({ taskId: row.depends_on, status: row.dep_status ?? 'unknown' });
+    }
+  }
+  finishTask();
 
-  return { rootId, role, groups: { ready, blocked, blockedBy: rollupBlockedBy(tasks) } };
+  const at = (index: number) =>
+    index + '.' + digest.copy().update(String(index)).digest('base64url');
+  if (
+    cursor !== undefined &&
+    (!Number.isSafeInteger(offset) || offset <= 0 || offset >= total || cursor !== at(offset))
+  ) {
+    // @sync-invariant none:local-only no mutation or partial page on a changed read
+    throw new FrontierCursorStaleError('Frontier cursor is invalid or the scoped graph changed.');
+  }
+  const hasMore = offset + size < total;
+  return {
+    rootId,
+    role,
+    pageInfo: {
+      total,
+      ready: readyCount,
+      blocked: total - readyCount,
+      hasMore,
+      ...(hasMore && { nextCursor: at(offset + size) }),
+    },
+    groups: { ready, blocked, blockedBy: rollupBlockedBy(page) },
+  };
 }
 
 function normalizeLimit(limit: number | undefined): number {
@@ -476,9 +503,8 @@ ORDER BY sort_cursor ASC`;
 
   /**
    * Group runnable frontier descendants by dependency readiness while preserving
-   * gate metadata for verification diagnostics. Missing dependency records
-   * reject the assessment; cancelled prerequisites and non-actionable statuses
-   * remain blocked without changing containment.
+   * gate metadata for verification diagnostics. A missing prerequisite
+   * blocks the affected task and leaves independent work visible.
    */
   readyFrontier(options: WorkGraphReadyFrontierOptions): WorkGraphReadyFrontierResult {
     const roleFilter = options.role === undefined ? '' : 'AND t.role = ?';
@@ -516,8 +542,9 @@ ORDER BY t.priority ASC, t.created_at ASC, t.id ASC, td.depends_on ASC`;
       options.role === undefined
         ? [options.rootId, options.rootId]
         : [options.rootId, options.rootId, options.role];
-    const rows = this.#db.prepare(sql).all(...params) as ReadyFrontierRow[];
-    return groupReadyFrontierRows(options.rootId, options.role, rows);
+    const stmt = this.#db.prepare(sql);
+    const rows = stmt.iterate?.(...params) ?? stmt.all(...params);
+    return groupReadyFrontierRows(options, rows as Iterable<ReadyFrontierRow>);
   }
 
   /** Traverse descendant containment from a root with cursor/limit and max depth support. */

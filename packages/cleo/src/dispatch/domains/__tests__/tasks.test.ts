@@ -552,6 +552,80 @@ describe('TasksHandler', () => {
       });
     });
 
+    it('T16222 shares frontier pages across dispatch and MCP and rejects stale cursors', async () => {
+      await withContainmentFixture(async (root) => {
+        vi.mocked(getProjectRoot).mockReturnValue(root);
+        try {
+          const gateway = createGatewayHandler({ handlers: new Map([['tasks', handler]]) });
+          const params = { rootId: 'T100', limit: 1 };
+          const ids: string[] = [];
+          let cursor: string | undefined;
+          let firstCursor: string | undefined;
+          for (let i = 0; i < 3; i++) {
+            const input = cursor ? { ...params, cursor } : params;
+            const response = await handler.query('frontier', input);
+            const tool = await callTool(gateway, 'cleo_tasks_frontier', input);
+            expect(JSON.parse(tool.content[0].text).data).toEqual(response.data);
+            const { pageInfo, groups } = tasksFrontierResultSchema.parse(response.data);
+            expect(pageInfo).toMatchObject({ total: 3, ready: 3, blocked: 0, hasMore: i < 2 });
+            expect(groups.ready).toHaveLength(1);
+            ids.push(...groups.ready.map((task) => task.id));
+            cursor = pageInfo.nextCursor;
+            firstCursor ??= cursor;
+          }
+          expect(cursor).toBeUndefined();
+          expect(ids.sort()).toEqual(['T101', 'T102', 'T103']);
+          const store = await getTaskAccessor(root);
+          const child = await store.loadSingleTask('T103');
+          if (!child) throw new Error('Fixture missing T103');
+          await store.upsertSingleTask({ ...child, title: 'Changed out of page' });
+          const stale = { ...params, cursor: firstCursor };
+          const tool = await callTool(gateway, 'cleo_tasks_frontier', stale);
+          for (const result of [
+            await handler.query('frontier', stale),
+            JSON.parse(tool.content[0].text),
+          ]) {
+            expect(result).toMatchObject({ success: false, error: { code: 'E_CURSOR_STALE' } });
+          }
+          for (const limit of [0, 501, 1.1]) {
+            expect(await handler.query('frontier', { ...params, limit })).toMatchObject({
+              success: false,
+            });
+          }
+        } finally {
+          vi.mocked(getProjectRoot).mockReturnValue('/mock/project');
+        }
+      });
+    });
+
+    it('T16223 marks a missing prerequisite unknown in both dispatch and MCP', async () => {
+      // Simulate a partial replica in this disposable test database only.
+      vi.stubEnv('CLEO_TEST_FOREIGN_KEYS_OFF', '1');
+      await withContainmentFixture(async (root) => {
+        vi.mocked(getProjectRoot).mockReturnValue(root);
+        try {
+          const store = await getTaskAccessor(root);
+          const child = await store.loadSingleTask('T102');
+          if (!child) throw new Error('Fixture missing T102');
+          await store.upsertSingleTask({ ...child, depends: ['T999'] });
+          const gateway = createGatewayHandler({ handlers: new Map([['tasks', handler]]) });
+          const scope = { rootId: 'T100' };
+          const mcp = await callTool(gateway, 'cleo_tasks_frontier', scope);
+          const direct = await handler.query('frontier', scope);
+          for (const result of [direct, JSON.parse(mcp.content[0].text)]) {
+            expect(result.success).toBe(true);
+            const { groups } = tasksFrontierResultSchema.parse(result.data);
+            expect(groups.ready.map((t) => t.id).sort()).toEqual(['T101', 'T103']);
+            expect(groups.blocked).toMatchObject([
+              { id: 'T102', dependencyBlockers: [{ taskId: 'T999', status: 'unknown' }] },
+            ]);
+          }
+        } finally {
+          vi.mocked(getProjectRoot).mockReturnValue('/mock/project');
+        }
+      });
+    });
+
     it('tasks.tree WorkGraph contract scopes real dispatch and MCP pages to one root', async () => {
       await withContainmentFixture(async (root) => {
         vi.mocked(getProjectRoot).mockReturnValue(root);

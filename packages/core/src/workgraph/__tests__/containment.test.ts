@@ -554,26 +554,87 @@ describe('WorkGraph execution frontier policy', () => {
     expect(result.groups.blocked.map((task) => task.id)).toEqual(['T1']);
   });
 
-  it('rejects a missing dependency assessment instead of returning a ready frontier', () => {
+  it('T16222 pages whole tasks, preserves totals and rejects changed evidence', () => {
+    const rows: Row[] = Array.from({ length: 101 }, (_, i) => ({
+      root_id: 'E1',
+      id: 'T' + i,
+      title: 'Task',
+      type: 'task',
+      status: 'pending',
+      priority: 'medium',
+      parent_id: 'E1',
+      role: 'work',
+      verification_json: null,
+      depends_on: null,
+      dep_status: null,
+    }));
+    const edge = { ...rows[19]!, depends_on: 'A', dep_status: 'pending' as const };
+    rows.splice(19, 1, edge, { ...edge, depends_on: 'B', dep_status: null });
+    const service = createSqliteWorkGraphContainmentQueryService(new FakeDb({ frontier: rows }));
+    const read = (cursor?: string) => service.readyFrontier({ rootId: 'E1', cursor });
+    const first = read();
+    expect(first.pageInfo).toMatchObject({ total: 101, ready: 100, blocked: 1, hasMore: true });
+    expect(first.groups.ready).toHaveLength(19);
+    expect(first.groups.blocked[0]?.dependencyBlockers).toEqual([
+      { taskId: 'A', status: 'pending' },
+      { taskId: 'B', status: 'unknown' },
+    ]);
+    expect(first.groups.blockedBy).toHaveLength(2);
+    expect(read()).toEqual(first);
+    const ids: string[] = [];
+    let page = first;
+    for (;;) {
+      ids.push(...[...page.groups.ready, ...page.groups.blocked].map((task) => task.id));
+      expect(ids.length).toBeLessThanOrEqual(101);
+      if (!page.pageInfo.hasMore) break;
+      expect(page.pageInfo.nextCursor).toBeTruthy();
+      page = read(page.pageInfo.nextCursor);
+      expect(page.pageInfo.total).toBe(101);
+      expect(page.groups.blockedBy).toEqual([]);
+    }
+    expect(ids).toEqual(Array.from({ length: 101 }, (_, i) => 'T' + i));
+    expect(page.pageInfo.nextCursor).toBeUndefined();
+    const cursor = first.pageInfo.nextCursor;
+    expect(() => service.readyFrontier({ rootId: 'E1', role: 'work', cursor })).toThrow(/cursor/i);
+    expect(() => read('bad')).toThrow(/cursor/i);
+    rows[19] = { ...edge, dep_status: 'done' };
+    expect(() => read(cursor)).toThrow(/cursor/i);
+  });
+
+  it('T16223 keeps missing dependencies unknown and independent work visible', () => {
+    const row: Row = {
+      root_id: 'E1',
+      id: 'T1',
+      title: 'Work',
+      type: 'task',
+      status: 'pending',
+      priority: 'medium',
+      parent_id: 'E1',
+      role: null,
+      verification_json: null,
+      depends_on: 'T999',
+      dep_status: null,
+    };
     const db = new FakeDb({
       frontier: [
-        {
-          root_id: 'E1',
-          id: 'T1',
-          title: 'Work',
-          type: 'task',
-          status: 'pending',
-          priority: 'medium',
-          parent_id: 'E1',
-          role: null,
-          verification_json: null,
-          depends_on: 'T999',
-          dep_status: null,
-        },
+        row,
+        { ...row, depends_on: 'T2', dep_status: 'active' },
+        { ...row, id: 'T2', status: 'active', depends_on: null },
+        { ...row, id: 'T3', depends_on: 'T2', dep_status: 'active' },
       ],
     });
-    expect(() =>
-      createSqliteWorkGraphContainmentQueryService(db).readyFrontier({ rootId: 'E1' }),
-    ).toThrow('dependency T999 is missing');
+    const { groups } = createSqliteWorkGraphContainmentQueryService(db).readyFrontier({
+      rootId: 'E1',
+    });
+    expect(groups.ready.map((task) => task.id)).toEqual(['T2']);
+    expect(groups.blocked.map((task) => task.id)).toEqual(['T1', 'T3']);
+    expect(groups.blocked[0]?.dependencyBlockers).toEqual([
+      { taskId: 'T999', status: 'unknown' },
+      { taskId: 'T2', status: 'active' },
+    ]);
+    expect(groups.blockedBy).toEqual([
+      { kind: 'dependency', blockerId: 'T2', blocks: ['T1', 'T3'] },
+      { kind: 'dependency', blockerId: 'T999', blocks: ['T1'] },
+    ]);
   });
 });

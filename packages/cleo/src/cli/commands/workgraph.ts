@@ -266,13 +266,23 @@ const rollupCommand = defineCommand({
 
 const frontierCommand = defineCommand({
   meta: { name: 'frontier', description: 'List ready and blocked descendants' },
-  args: { rootId, role: { type: 'string', description: 'Filter by task kind, e.g. work or bug' } },
+  args: {
+    rootId,
+    role: { type: 'string', description: 'Filter by task kind, e.g. work or bug' },
+    limit: { type: 'string', description: 'Tasks per page (default 20, maximum 500)' },
+    cursor: { type: 'string', description: 'Use pageInfo.nextCursor with the same root and role' },
+  },
   async run({ args }) {
     await dispatchFromCli(
       'query',
       'tasks',
       'frontier',
-      { rootId: args.rootId, role: args.role },
+      {
+        rootId: args.rootId,
+        role: args.role,
+        limit: args.limit === undefined ? undefined : Number(args.limit),
+        cursor: args.cursor,
+      },
       { command: 'workgraph frontier', operation: 'tasks.frontier' },
     );
   },

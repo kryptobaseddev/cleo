@@ -449,6 +449,18 @@ export const OPERATIONS: OperationDef[] = [
         required: false,
         description: 'Optional task kind filter (stored role, e.g. work or bug)',
       },
+      {
+        name: 'limit',
+        type: 'number',
+        required: false,
+        description: 'Tasks per page (default 20, maximum 500)',
+      },
+      {
+        name: 'cursor',
+        type: 'string',
+        required: false,
+        description: 'Use pageInfo.nextCursor with the same root and role',
+      },
     ] satisfies ParamDef[],
     mcpExposed: true,
   },
