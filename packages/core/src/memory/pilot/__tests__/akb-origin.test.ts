@@ -220,7 +220,9 @@ describe('the origin', () => {
     const source = sourceOf(store);
     const origin = memoryOrigin(PROJECT, DEVICE, source.report);
     expect(first.report.origin).toEqual(origin);
-    await reading(first.file, async (reader) => {
+    // The loader opens only files of the CLEO home that is set now.
+    placeFirst();
+    await reading(file, async (reader) => {
       expect(await readMemoryOrigin(reader)).toEqual(origin);
       const reasons = async (asked?: MemoryExportOrigin) => {
         const proof = await proveMemoryAkb(reader, PROJECT, {

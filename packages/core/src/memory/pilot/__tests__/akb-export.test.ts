@@ -566,12 +566,20 @@ it('finds the new text and not the replaced one, which its own time still has', 
   const reader = await loadAkbEngine('akb').openStore(file);
   try {
     for (const saved of [null, index]) {
-      const found = async (word: string) => {
-        const hits = await reader.search(personal, word, { index: saved, limit: 20 });
-        return hits.map(({ kind }) => kind).sort();
-      };
-      expect(await found(former)).toEqual([]);
-      expect(await found(latter)).toEqual([
+      const found = (word: string) => reader.search(personal, word, { index: saved, limit: 20 });
+      // AKB finds a successor by the words of what it replaced too, and shows the successor. A
+      // learning names none, so its old words find nothing.
+      const led = await found(former);
+      expect(led.map(({ key }) => key).sort()).toEqual(
+        (memory ?? []).flatMap(({ successor }) => successor ?? []).sort(),
+      );
+      expect(led).toHaveLength(2);
+      for (const { key, snippet } of led) {
+        expect(snippet).not.toContain(former);
+        expect((await reader.get(personal, key))?.data['text']).toContain(latter);
+      }
+      const kinds = (await found(latter)).map(({ kind }) => kind);
+      expect(kinds.sort()).toEqual([
         'memory_decision',
         'memory_learning',
         'memory_node',
