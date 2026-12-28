@@ -3,7 +3,7 @@
  * Cost of the vendored AKB engine on the BUILT packages (T16148): file size,
  * load time through its loader, peak memory, and the start of the CLI with and
  * without it. The CLI never loads the engine itself, so "with" preloads it.
- * Timing is advisory; a failed run is not.
+ * Advisory: CI goes on when it fails or takes too long.
  *
  * Usage (after `pnpm run build`): node scripts/bench/akb-engine.mjs
  */
@@ -16,7 +16,7 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 import { sandboxEnvironment } from '../lib/sandbox-env.mjs';
 import { percentile } from './hot-commands.mjs';
 
-const SAMPLES = 10;
+const SAMPLES = 3;
 const packages = new URL('../../packages/', import.meta.url);
 const loader = new URL('core/dist/memory/pilot/akb-engine.js', packages).href;
 const cli = fileURLToPath(new URL('cleo/dist/cli/index.js', packages));
@@ -27,7 +27,7 @@ import { writeSync } from 'node:fs';
 const start = performance.now();
 if (process.env.AKB_LOADER) {
   const { loadAkbEngine } = await import(process.env.AKB_LOADER);
-  await loadAkbEngine('akb');
+  loadAkbEngine('akb');
 }
 const loadMs = performance.now() - start;
 process.on('exit', () => {

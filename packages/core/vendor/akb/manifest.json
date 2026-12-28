@@ -8,5 +8,12 @@
     "integrity": "sha512-+PnxJ5ybwMBF6JBhdY6e0iNPYZWYLPonK0TKFf4d/B5dLQ3A2zNarBoHRflKWBWXinrwi5nt2sJAUA8mTXWAOA==",
     "repository": "https://github.com/kryptobaseddev/akb-core",
     "commit": "138fe9de8adb9c5d5a82d7adba87e3d97681e63f"
+  },
+  "engine-file.mjs": {
+    "version": "0.13.0",
+    "tarball": "https://registry.npmjs.org/@cleocode/akb-core/-/akb-core-0.13.0.tgz",
+    "sha256": "aa305deab1325e8f8bb5979074e2319c2da0b4710613bbf8257d5c796750b034",
+    "commit": "af155b9c1b1534de1a20a73dd1f1279cbbf7c588",
+    "pin": "packages/core/src/memory/pilot/akb-engine.ts"
   }
 }

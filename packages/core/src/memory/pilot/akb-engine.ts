@@ -7,9 +7,14 @@
  * aa305deab1325e8f8bb5979074e2319c2da0b4710613bbf8257d5c796750b034, built from
  * commit af155b9c1b1534de1a20a73dd1f1279cbbf7c588.
  *
- * The engine opens SQLite itself, outside `openCleoDb`. The database-open lints
- * cannot see that in minified code, so the rule is kept by hand: it may open only
- * files of its own, never a CLEO database.
+ * The engine opens SQLite itself, outside `openCleoDb`, and the database-open
+ * lints cannot see that in minified code. A writable open adds tables, and its
+ * first use turns on WAL for good. So `openStore` is all that is handed out: it
+ * opens only files in the pilot's folder that hold nothing but AKB tables.
+ *
+ * What still gets round it: a file or folder swapped between the check and the
+ * open, foreign tables added to a store that is already open, and code that
+ * imports the vendored file or `node:sqlite` itself.
  *
  * @task T16148
  * @epic T14723
@@ -18,37 +23,37 @@
  */
 
 import { hash } from 'node:crypto';
-import { readFileSync } from 'node:fs';
-import { registerHooks } from 'node:module';
-import { fileURLToPath } from 'node:url';
-import type { AkbEngine } from '@cleocode/contracts/memory/akb-engine.js';
+import { lstatSync, mkdirSync, readFileSync, realpathSync } from 'node:fs';
+import { createRequire, isBuiltin, registerHooks } from 'node:module';
+import { basename, dirname, join, resolve } from 'node:path';
+import { fileURLToPath, pathToFileURL } from 'node:url';
+import type {
+  AkbOpenOptions,
+  AkbPilotEngine,
+  AkbStore,
+} from '@cleocode/contracts/memory/akb-engine.js';
 
 /** Trusted pin, kept in code so that it cannot change together with the file. */
 const SHA256 = '0ec7e6a8110a675a898c7961d0b6bae6391d0debe60c8d477cf19ae415e87693';
 
 /** The same place from `src` and from `dist`. */
-const FILE = new URL('../../../vendor/akb/engine-file.mjs', import.meta.url);
+const FILE = fileURLToPath(new URL('../../../vendor/akb/engine-file.mjs', import.meta.url));
 
-function checkedBytes(): Buffer {
-  let bytes: Buffer;
-  try {
-    bytes = readFileSync(FILE);
-  } catch (cause) {
-    throw new Error(
-      `Cannot read the AKB engine at ${fileURLToPath(FILE)}. The published package leaves it out: run the memory pilot from a source checkout, or set brain.backend to sqlite.`,
-      { cause },
-    );
-  }
-  const found = hash('sha256', bytes);
-  if (found !== SHA256) {
-    throw new Error(
-      `The AKB engine at ${fileURLToPath(FILE)} was changed and was not run: its SHA-256 is ${found}, expected ${SHA256}. Restore the file from Git.`,
-    );
-  }
-  return bytes;
+/** The one folder that may hold AKB stores, under the CLEO home. */
+const STORES = 'akb-pilot';
+
+/** A connection of the engine. */
+interface Driver {
+  close(): Promise<void>;
 }
 
-function isEngine(module: unknown): module is AkbEngine {
+/** What the vendored file exports. Never handed out: `sqlite` opens any file. */
+interface VendoredEngine extends Pick<AkbPilotEngine, 'importRecords' | 'AkbError'> {
+  readonly Akb: { open(driver: Driver, opts: Pick<AkbOpenOptions, 'schema'>): Promise<AkbStore> };
+  sqlite(path: string, opts: { readOnly: boolean }): Driver;
+}
+
+function isEngine(module: unknown): module is VendoredEngine {
   return (
     typeof module === 'object' &&
     module !== null &&
@@ -63,37 +68,135 @@ function isEngine(module: unknown): module is AkbEngine {
   );
 }
 
+function runCheckedBytes(): VendoredEngine {
+  let file: string;
+  let bytes: Buffer;
+  try {
+    // Node resolves links too, so the hook below must know the real path.
+    file = realpathSync(FILE);
+    bytes = readFileSync(file);
+  } catch (cause) {
+    throw new Error(
+      `Cannot read the AKB engine at ${FILE}. The published package leaves it out: run the memory pilot from a source checkout, or set brain.backend to sqlite.`,
+      { cause },
+    );
+  }
+  const found = hash('sha256', bytes);
+  if (found !== SHA256) {
+    throw new Error(
+      `The AKB engine at ${file} was changed and was not run: its SHA-256 is ${found}, expected ${SHA256}. Restore the file from Git.`,
+    );
+  }
+
+  // Loading is synchronous, so while the hook is on nothing but the engine and
+  // Node's own modules can load. Anything else would be bytes nobody checked.
+  const url = pathToFileURL(file).href;
+  let served = false;
+  const hooks = registerHooks({
+    load(wanted, context, nextLoad) {
+      if (isBuiltin(wanted)) return nextLoad(wanted, context);
+      if (wanted !== url) throw new Error(`Refused to load ${wanted} in place of the AKB engine.`);
+      served = true;
+      return { format: 'module', source: bytes.toString('utf8'), shortCircuit: true };
+    },
+  });
+  try {
+    // Not `import()`: Vitest rewrites that and would read the file itself.
+    const loaded: unknown = createRequire(import.meta.url)(file);
+    if (!served) throw new Error('The AKB engine was loaded before without a check.');
+    if (!isEngine(loaded)) throw new Error('The AKB engine lacks an export that the pilot calls.');
+    return loaded;
+  } finally {
+    hooks.deregister();
+  }
+}
+
+/** The real path of a store in the pilot's folder, and whether the file is there. */
+function locateStore(home: string, path: string, readOnly: boolean) {
+  if (path === '' || path === ':memory:' || path.toLowerCase().startsWith('file:')) {
+    throw new Error(`An AKB store needs the path of a file, not "${path}".`);
+  }
+  const folder = join(home, STORES);
+  const asked = resolve(path);
+  if (!readOnly) mkdirSync(folder, { recursive: true, mode: 0o700 });
+  let root: string;
+  let parent: string;
+  try {
+    root = realpathSync(folder);
+    parent = realpathSync(dirname(asked));
+  } catch (cause) {
+    throw new Error(`There is no AKB store at ${asked}. Stores are kept in ${folder}.`, { cause });
+  }
+  if (parent !== root) throw new Error(`${asked} is outside ${folder}, where AKB stores are kept.`);
+  const file = join(root, basename(asked));
+  const stat = lstatSync(file, { throwIfNoEntry: false });
+  if (stat && !stat.isFile()) throw new Error(`${asked} is a link or a folder, not an AKB store.`);
+  if (!stat && readOnly) throw new Error(`There is no AKB store at ${asked}.`);
+  return { file, exists: stat !== undefined };
+}
+
+async function openStore(
+  engine: VendoredEngine,
+  path: string,
+  { readOnly = false, schema }: AkbOpenOptions = {},
+): Promise<AkbStore> {
+  const [{ getCleoHome }, { openCleoDbSnapshot }] = await Promise.all([
+    import('../../paths.js'),
+    import('../../store/open-cleo-db.js'),
+  ]);
+  const { file, exists } = locateStore(getCleoHome(), path, readOnly);
+  if (exists) {
+    const snapshot = openCleoDbSnapshot(file, { readOnly: true, applyPragmas: false });
+    try {
+      const names = snapshot.db
+        .prepare("SELECT name FROM sqlite_schema WHERE type IN ('table', 'view')")
+        .all()
+        .map(({ name }) => String(name));
+      const foreign = names.some((name) => !/^(akb|sqlite)_/.test(name));
+      if (foreign || !names.includes('akb_meta') || !names.includes('akb_schema')) {
+        throw new Error(
+          `${file} is not an AKB store, or holds other tables too. It was not changed.`,
+        );
+      }
+    } finally {
+      snapshot.close();
+    }
+  }
+  const driver = engine.sqlite(file, { readOnly });
+  try {
+    return await engine.Akb.open(driver, { schema });
+  } catch (error) {
+    await driver.close();
+    throw error;
+  }
+}
+
+let engine: VendoredEngine | undefined;
+
 /**
- * Loads the AKB engine after checking its bytes, and runs exactly those bytes.
+ * Loads the AKB engine once per process, after checking its bytes, and runs
+ * exactly those bytes. It is synchronous, so two callers cannot load it twice.
  *
  * @param backend - The `brain.backend` setting. Anything but `akb` is refused
  *   before the file is read.
- * @returns The engine module.
+ * @returns What the pilot may use of the engine.
  * @throws Error when the pilot is off, or the file is absent or changed.
  *
  * @example
  * ```ts
- * const { Akb, sqlite } = await loadAkbEngine('akb');
- * const store = await Akb.open(sqlite(path));
+ * const { openStore } = loadAkbEngine('akb');
+ * const reader = await openStore(path, { readOnly: true });
  * ```
  */
-export async function loadAkbEngine(backend: string | undefined): Promise<AkbEngine> {
+export function loadAkbEngine(backend: string | undefined): AkbPilotEngine {
   if (backend !== 'akb') {
     throw new Error(`The AKB memory pilot is off: brain.backend is ${backend ?? 'not set'}.`);
   }
-  const source = checkedBytes();
-  // A plain import would read the file a second time.
-  const hooks = registerHooks({
-    load(url, context, nextLoad) {
-      if (url !== FILE.href) return nextLoad(url, context);
-      return { format: 'module', source, shortCircuit: true };
-    },
-  });
-  try {
-    const engine: unknown = await import(FILE.href);
-    if (!isEngine(engine)) throw new Error('The AKB engine lacks an export that the pilot calls.');
-    return engine;
-  } finally {
-    hooks.deregister();
-  }
+  engine ??= runCheckedBytes();
+  const vendored = engine;
+  return {
+    openStore: (path: string, opts?: AkbOpenOptions) => openStore(vendored, path, opts),
+    importRecords: vendored.importRecords,
+    AkbError: vendored.AkbError,
+  };
 }

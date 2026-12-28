@@ -1,6 +1,7 @@
 /**
  * The part of the vendored AKB engine that CLEO's memory pilot calls (T16148).
  * The loader in core (`memory/pilot/akb-engine.ts`) is the only way to get one.
+ * An explicit export is the only writer; everything else opens a store read-only.
  *
  * Written by hand and checked by reading against the declarations of
  * `@cleocode/akb-core` 0.13.0. That package is not a dependency, because pinning
@@ -46,31 +47,25 @@ export interface AkbNewEntry {
   readonly title: string;
   readonly audience?: string;
   readonly tags?: string[];
-  readonly pinned?: boolean;
   readonly valid?: AkbPeriod;
-  readonly override?: boolean;
   readonly data: Readonly<Record<string, unknown>>;
   /** Keys of entries that read alike but are about something else. */
   readonly distinct_from?: string[];
 }
 
-/** One change. `base` is the revision it was written for. */
+/**
+ * One change. `base` is the revision it was written for. An update takes no dates:
+ * in 0.13.0 a dated one can undo an end date that was set meanwhile (AKB T062).
+ */
 export type AkbOp =
   | (AkbNewEntry & { readonly op: 'create' })
-  | (AkbNewEntry & {
-      readonly op: 'supersede';
-      readonly replaces: { space?: string; key: string; base: number }[];
-    })
   | {
       readonly op: 'update';
       readonly space?: string;
       readonly key: string;
       readonly base: number;
-      readonly valid?: AkbPeriod;
-      readonly override?: boolean;
-      readonly correct?: boolean;
       readonly distinct_from?: string[];
-      readonly set: Partial<Pick<AkbNewEntry, 'title' | 'audience' | 'tags' | 'pinned' | 'data'>>;
+      readonly set: Partial<Pick<AkbNewEntry, 'title' | 'audience' | 'tags' | 'data'>>;
     }
   | {
       readonly op: 'retire';
@@ -78,8 +73,7 @@ export type AkbOp =
       readonly key: string;
       readonly base: number;
       readonly from?: string;
-    }
-  | { readonly op: 'verify'; readonly space?: string; readonly key: string; readonly base: number };
+    };
 
 /** Changes that are published together or not at all. */
 export interface AkbSubmission {
@@ -123,7 +117,18 @@ export interface AkbEntry {
   readonly verified_at: string;
   /** Set when the requested key was replaced and this is its successor. */
   readonly redirected_from?: string;
+  /** This entry and every fact embedded in it. */
   readonly citations: string[];
+  /** An embedded fact is gone or not for this reader. The text says [unavailable] there. */
+  readonly unresolved?: true;
+  /** Why to look twice before relying on it, in a few words each. */
+  readonly marks?: string[];
+  /** Problems reported since it was last written or confirmed. */
+  readonly flagged?: string[];
+  /** What it rests on that changed after it was last confirmed. */
+  readonly basis_changed?: string[];
+  /** Something it rests on is gone or not for this reader. */
+  readonly basis_missing?: true;
 }
 
 /** One search result. */
@@ -137,6 +142,8 @@ export interface AkbSearchHit {
   readonly trust: string;
   readonly stale: boolean;
   readonly score: number;
+  /** As on an entry. */
+  readonly marks?: string[];
 }
 
 /** A saved search index. Private: keep the digest in trusted storage, apart from the content. */
@@ -162,17 +169,14 @@ export interface AkbImportReceipt {
   readonly results: (AkbSubmitResult & { undone?: true })[] | null;
 }
 
-/** An open store. Keep it with the engine that opened it, and close it. */
-export interface AkbStore {
-  submit(actor: AkbActor, submission: AkbSubmission): Promise<AkbSubmitResult>;
+/** A store opened read-only. Close it. */
+export interface AkbReader {
   /** `null` for an entry that is missing and for one this caller may not read. */
   get(
     actor: AkbActor,
     key: string,
-    opts?: { spaces?: string[]; at?: string; known?: number | string; kind?: string },
+    opts?: { spaces?: string[]; at?: string },
   ): Promise<AkbEntry | null>;
-  /** `null` when the caller's spaces cannot be indexed. */
-  searchIndex(actor: AkbActor): Promise<AkbSearchIndex | null>;
   /** An index that no longer fits is ignored without a word, and the whole store is loaded. */
   search(
     actor: AkbActor,
@@ -187,6 +191,13 @@ export interface AkbStore {
     tables: Record<string, Record<string, string | number | null>[]>;
   }>;
   close(): Promise<void>;
+}
+
+/** A store opened for the export that fills it. */
+export interface AkbStore extends AkbReader {
+  submit(actor: AkbActor, submission: AkbSubmission): Promise<AkbSubmitResult>;
+  /** `null` when the caller's spaces cannot be indexed. */
+  searchIndex(actor: AkbActor): Promise<AkbSearchIndex | null>;
 }
 
 /** What an AKB error says about its cause. */
@@ -222,30 +233,19 @@ export interface AkbEngineError extends Error {
   readonly detail?: unknown;
 }
 
-/** A database connection, passed to `Akb.open` and closed with the store. */
-export interface AkbDriver {
-  readonly dialect: 'sqlite' | 'postgres';
-  close(): Promise<void>;
+/** How to open a store. */
+export interface AkbOpenOptions {
+  readonly readOnly?: boolean;
+  /** Kinds of its own, as plain data with JSON Schema fields. */
+  readonly schema?: Readonly<Record<string, unknown>>;
 }
 
-/** The engine module. */
-export interface AkbEngine {
-  readonly Akb: {
-    open(
-      driver: AkbDriver,
-      opts?: {
-        /** Kinds of its own, as plain data with JSON Schema fields. */
-        schema?: Readonly<Record<string, unknown>>;
-        migrate?: boolean;
-        clock?: () => Date;
-      },
-    ): Promise<AkbStore>;
-  };
-  /**
-   * Opens a file of AKB's own through Node's SQLite, creating it unless `readOnly`.
-   * Never pass a CLEO database: AKB would add its tables and set its own pragmas.
-   */
-  sqlite(path: string, opts?: { readOnly?: boolean }): AkbDriver;
+/** What the loader hands out. The engine's own way to open any file is not part of it. */
+export interface AkbPilotEngine {
+  /** Opens a store in the pilot's own folder, and nowhere else. */
+  openStore(path: string, opts: AkbOpenOptions & { readonly readOnly: true }): Promise<AkbReader>;
+  /** Without `readOnly`, a store that does not exist yet is made. */
+  openStore(path: string, opts?: AkbOpenOptions): Promise<AkbStore>;
   /** Previews a batch. Pass the digest of the preview as `apply` to file it. */
   importRecords(
     store: AkbStore,

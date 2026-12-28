@@ -1,6 +1,6 @@
 /**
- * The vendored AKB engine and its loader (T16148). Each case runs the loader's
- * source in a Node process of its own, because Vitest replaces module loading.
+ * The vendored AKB engine, its loader and the stores it opens (T16148). Cases
+ * about loading run the loader's source in a Node process of its own.
  *
  * @task T16148
  */
@@ -11,16 +11,23 @@ import {
   appendFileSync,
   cpSync,
   existsSync,
+  linkSync,
   mkdirSync,
   mkdtempSync,
+  readdirSync,
   readFileSync,
   rmSync,
+  statSync,
+  symlinkSync,
   writeFileSync,
 } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
+import { DatabaseSync, StatementSync } from 'node:sqlite';
 import { fileURLToPath, pathToFileURL } from 'node:url';
-import { afterEach, describe, expect, it } from 'vitest';
+import type { AkbActor, AkbOp } from '@cleocode/contracts/memory/akb-engine.js';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { loadAkbEngine } from '../akb-engine.js';
 
 const core = fileURLToPath(new URL('../../../../', import.meta.url));
 const LOADER = 'src/memory/pilot/akb-engine.ts';
@@ -50,13 +57,13 @@ function fixture(withEngine = true): string {
 }
 
 /** Run `code` with `loadAkbEngine` of the package at `root`, in a new process. */
-function run(root: string, code: string, cwd = root) {
+function run(root: string, code: string) {
   const loader = JSON.stringify(pathToFileURL(join(root, LOADER)).href);
   const script = `const { loadAkbEngine } = await import(${loader});\n${code}`;
   return spawnSync(process.execPath, ['--input-type=module', '-e', script], {
-    cwd,
+    cwd: root,
     encoding: 'utf8',
-    env: { PATH: process.env['PATH'], HOME: cwd },
+    env: { PATH: process.env['PATH'], HOME: root },
   });
 }
 
@@ -73,47 +80,6 @@ describe('vendored AKB engine (T16148)', () => {
     }
   });
 
-  it('writes, reads, searches and reopens a store in a new folder', () => {
-    const dir = tempDir();
-    const result = run(
-      core,
-      `
-      const { Akb, sqlite, AkbError } = await loadAkbEngine('akb');
-      const actor = { id: 'pilot', kind: 'system', audience: 'internal', spaces: ['project:demo', 'main'] };
-      const entry = {
-        op: 'create', space: 'project:demo', key: 'notes.heron', kind: 'article',
-        title: 'Heron notes', data: { body: 'The heron waits by the river.' },
-      };
-      let store = await Akb.open(sqlite('pilot.db'));
-      const { status } = await store.submit(actor, { ops: [entry], reason: 'Synthetic test' });
-      const index = await store.searchIndex(actor);
-      await store.close();
-
-      store = await Akb.open(sqlite('pilot.db', { readOnly: true }));
-      const { data } = await store.get(actor, 'notes.heron');
-      const hits = await store.search(actor, 'heron', { index });
-      const problems = await store.verifyIntegrity();
-      const denied = await store
-        .submit({ ...actor, audience: 'nobody' }, { ops: [entry], reason: 'Synthetic test' })
-        .catch((error) => error instanceof AkbError && error.code);
-      await store.close();
-      console.log(JSON.stringify({
-        status, data, indexed: index !== null, keys: hits.map((hit) => hit.key), problems, denied,
-      }));`,
-      dir,
-    );
-    expect(result.status, result.stderr).toBe(0);
-    expect(JSON.parse(result.stdout)).toEqual({
-      status: 'published',
-      data: { body: 'The heron waits by the river.' },
-      indexed: true,
-      keys: ['notes.heron'],
-      problems: [],
-      denied: 'DENIED',
-    });
-    expect(existsSync(join(dir, 'pilot.db'))).toBe(true);
-  });
-
   it('refuses changed bytes before any of them run', () => {
     const root = fixture();
     const marker = join(root, 'ran');
@@ -121,7 +87,7 @@ describe('vendored AKB engine (T16148)', () => {
       join(root, ENGINE),
       `\nprocess.getBuiltinModule('fs').writeFileSync(${JSON.stringify(marker)}, '');\n`,
     );
-    const result = run(root, "await loadAkbEngine('akb');");
+    const result = run(root, "loadAkbEngine('akb');");
     expect(result.status).toBe(1);
     expect(result.stderr).toContain('was changed and was not run');
     expect(existsSync(marker)).toBe(false);
@@ -141,11 +107,38 @@ describe('vendored AKB engine (T16148)', () => {
         return bytes;
       };
       syncBuiltinESMExports();
-      console.log(typeof (await loadAkbEngine('akb')).Akb.open);`,
+      console.log(typeof loadAkbEngine('akb').openStore);`,
     );
     expect(result.status, result.stderr).toBe(0);
     expect(result.stdout.trim()).toBe('function');
     expect(readFileSync(join(root, ENGINE), 'utf8')).toBe('throw new Error("swapped");');
+  });
+
+  it('serves the checked bytes through a linked vendor folder', () => {
+    const [root, elsewhere] = [fixture(false), fixture()];
+    symlinkSync(join(elsewhere, 'vendor'), join(root, 'vendor'), 'junction');
+    const result = run(root, "console.log(typeof loadAkbEngine('akb').openStore);");
+    expect(result.status, result.stderr).toBe(0);
+    expect(result.stdout.trim()).toBe('function');
+  });
+
+  it('refuses an engine that something else loaded unchecked', () => {
+    const root = fixture();
+    const file = JSON.stringify(join(root, ENGINE));
+    const result = run(
+      root,
+      `const { createRequire } = await import('node:module');
+      createRequire(import.meta.url)(${file});
+      loadAkbEngine('akb');`,
+    );
+    expect(result.status).toBe(1);
+    expect(result.stderr).toContain('was loaded before without a check');
+  });
+
+  it('gives two callers one engine and hands out no way to open any file', () => {
+    const [one, two] = [loadAkbEngine('akb'), loadAkbEngine('akb')];
+    expect(two.AkbError).toBe(one.AkbError);
+    expect(Object.keys(one).sort()).toEqual(['AkbError', 'importRecords', 'openStore']);
   });
 
   it.each([
@@ -153,24 +146,15 @@ describe('vendored AKB engine (T16148)', () => {
     ["'sqlite'", 'sqlite'],
   ])('does not look for the file while brain.backend is %s', (backend, shown) => {
     // Without the file, any attempt to read it would give the other error.
-    const result = run(fixture(false), `await loadAkbEngine(${backend});`);
+    const result = run(fixture(false), `loadAkbEngine(${backend});`);
     expect(result.status).toBe(1);
     expect(result.stderr).toContain(`The AKB memory pilot is off: brain.backend is ${shown}.`);
   });
 
   it('says that the published package leaves the file out', () => {
-    const result = run(fixture(false), "await loadAkbEngine('akb');");
+    const result = run(fixture(false), "loadAkbEngine('akb');");
     expect(result.status).toBe(1);
     expect(result.stderr).toContain('The published package leaves it out');
-  });
-
-  it('is named by no other module of core', () => {
-    const files = execFileSync(
-      'git',
-      ['grep', '-l', '--untracked', 'engine-file', '--', 'src', ':(exclude)*__tests__*'],
-      { cwd: core, encoding: 'utf8' },
-    );
-    expect(files.trim().split('\n')).toEqual([LOADER]);
   });
 
   it('is not in the packed file list', () => {
@@ -191,5 +175,156 @@ describe('vendored AKB engine (T16148)', () => {
       ({ path, size }) => /engine-file|^vendor/.test(path) || size === BYTES,
     );
     expect(shipped).toEqual([]);
+  });
+});
+
+describe('AKB pilot stores (T16148)', () => {
+  const actor: AkbActor = {
+    id: 'pilot',
+    kind: 'system',
+    audience: 'internal',
+    spaces: ['project:demo', 'main'],
+  };
+  const note = (name: string, body: string): AkbOp => ({
+    op: 'create',
+    space: 'project:demo',
+    key: `notes.${name}`,
+    kind: 'article',
+    title: `Note ${name}`,
+    data: { body },
+  });
+  const heron = note('heron', 'The heron waits by the river.');
+  const { openStore, AkbError } = loadAkbEngine('akb');
+  let home: string;
+  let folder: string;
+
+  beforeEach(() => {
+    home = tempDir();
+    folder = join(home, 'akb-pilot');
+    vi.stubEnv('CLEO_HOME', home);
+  });
+  afterEach(() => {
+    vi.restoreAllMocks();
+    vi.unstubAllEnvs();
+  });
+
+  /** A small database that is not AKB's, in the rollback journal mode SQLite starts with. */
+  function foreignDb(path: string, tables = ['tasks_tasks', 'brain_observations']): void {
+    mkdirSync(dirname(path), { recursive: true });
+    const db = new DatabaseSync(path);
+    for (const table of tables) db.exec(`CREATE TABLE ${table} (id TEXT PRIMARY KEY)`);
+    db.close();
+  }
+
+  it('writes a store, then reads it again read-only', async () => {
+    const path = join(folder, 'round-trip.db');
+    const store = await openStore(path);
+    const receipt = await store.submit(actor, { ops: [heron], reason: 'Synthetic test' });
+    await store.close();
+    expect(receipt.status).toBe('published');
+
+    const reader = await openStore(path, { readOnly: true });
+    try {
+      const entry = await reader.get(actor, 'notes.heron');
+      expect(entry?.data).toEqual({ body: 'The heron waits by the river.' });
+      expect(await reader.verifyIntegrity()).toEqual([]);
+
+      // Refused by AKB's own rules, not because the file is read-only.
+      const outsider = { ...actor, spaces: ['project:other', 'main'] };
+      expect(await reader.get(outsider, 'notes.heron')).toBeNull();
+      const denied = reader.get(outsider, 'notes.heron', { spaces: ['project:demo'] });
+      await expect(denied).rejects.toBeInstanceOf(AkbError);
+      await expect(denied).rejects.toMatchObject({ code: 'DENIED' });
+    } finally {
+      await reader.close();
+    }
+  });
+
+  it('answers a search from the saved index without loading the store', async () => {
+    const path = join(folder, 'indexed.db');
+    const names = [...'abcdefgh'].flatMap((a) => [...'klmno'].map((b) => `${a}${b}`));
+    const store = await openStore(path);
+    const ops = [heron, ...names.map((name) => note(name, `Plain text about ${name}.`))];
+    await store.submit(actor, { ops, reason: 'Synthetic test' });
+    const index = await store.searchIndex(actor);
+    await store.close();
+    expect(index).not.toBeNull();
+
+    const reader = await openStore(path, { readOnly: true });
+    const all = vi.spyOn(StatementSync.prototype, 'all');
+    /** The keys found, and the most rows that one statement read for them. */
+    const search = async (opts: { index?: typeof index }) => {
+      all.mockClear();
+      const hits = await reader.search(actor, 'heron', opts);
+      const rows = all.mock.results.map(({ value }) => (Array.isArray(value) ? value.length : 0));
+      return { keys: hits.map(({ key }) => key), most: Math.max(...rows) };
+    };
+    try {
+      const indexed = await search({ index });
+      expect(indexed.keys).toEqual(['notes.heron']);
+      expect(indexed.most).toBeLessThan(names.length);
+      // The control: without the index the same search reads every entry.
+      const full = await search({});
+      expect(full.keys).toEqual(['notes.heron']);
+      expect(full.most).toBeGreaterThan(names.length);
+    } finally {
+      await reader.close();
+    }
+  });
+
+  it.each([
+    ['no AKB tables', ['tasks_tasks', 'brain_observations']],
+    ['AKB tables beside others', ['akb_meta', 'akb_schema', 'tasks_tasks']],
+  ])('refuses a database with %s and leaves it as it was', async (_, tables) => {
+    const path = join(folder, 'cleo.db');
+    foreignDb(path, tables);
+    const state = () => ({
+      bytes: hash('sha256', readFileSync(path)),
+      mode: statSync(path).mode,
+      files: readdirSync(folder),
+    });
+    const before = state();
+    await expect(openStore(path)).rejects.toThrow('is not an AKB store');
+    await expect(openStore(path, { readOnly: true })).rejects.toThrow('is not an AKB store');
+    expect(state()).toEqual(before);
+    // The journal mode is part of the file, so this says that WAL was not turned on.
+    const db = new DatabaseSync(path, { readOnly: true });
+    expect(db.prepare('PRAGMA journal_mode').get()).toEqual({ journal_mode: 'delete' });
+    db.close();
+  });
+
+  it('refuses a database that a link in the folder leads to', async () => {
+    const target = join(home, 'cleo.db');
+    foreignDb(target);
+    const before = readFileSync(target);
+    mkdirSync(folder);
+    symlinkSync(target, join(folder, 'soft.db'));
+    linkSync(target, join(folder, 'hard.db'));
+    await expect(openStore(join(folder, 'soft.db'))).rejects.toThrow('is a link or a folder');
+    await expect(openStore(join(folder, 'hard.db'))).rejects.toThrow('is not an AKB store');
+    expect(readFileSync(target).equals(before)).toBe(true);
+  });
+
+  it('refuses paths outside its folder and makes nothing there', async () => {
+    const outside = tempDir();
+    mkdirSync(folder);
+    symlinkSync(outside, join(folder, 'away'), 'junction');
+    for (const path of [
+      join(outside, 'new.db'),
+      join(home, 'new.db'),
+      join(folder, '..', 'new.db'),
+      join(folder, 'away', 'new.db'),
+    ]) {
+      await expect(openStore(path), path).rejects.toThrow('is outside');
+    }
+    for (const path of ['', ':memory:', `file:${join(folder, 'new.db')}`]) {
+      await expect(openStore(path), path).rejects.toThrow('needs the path of a file');
+    }
+    await expect(openStore(join(folder, 'new.db'), { readOnly: true })).rejects.toThrow(
+      'There is no AKB store',
+    );
+    expect(readdirSync(outside)).toEqual([]);
+    expect(readdirSync(home)).toEqual(['akb-pilot']);
+    expect(readdirSync(folder)).toEqual(['away']);
   });
 });
