@@ -24,7 +24,6 @@
  * @task T12623
  */
 
-import { execFileSync } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { join, resolve } from 'node:path';
 import type {
@@ -45,7 +44,7 @@ import type {
 } from '@cleocode/contracts';
 import { ExitCode } from '@cleocode/contracts/exit-codes.js';
 import { TERMINAL_TASK_STATUSES } from '@cleocode/contracts/status-registry.js';
-import { boundedExecOptions } from '@cleocode/paths';
+import { boundedExecOptions, execQuerySync, settleGitReads, withQueryCache } from '@cleocode/paths';
 import { type EngineResult, engineSuccess } from '../engine-result.js';
 import { CleoError } from '../errors.js';
 import { cleoErrorToEngineResult } from '../errors-to-engine.js';
@@ -165,6 +164,7 @@ const DONE_PLAN_BLOCKER_ORDER: readonly DonePlanBlockerCode[] = [
   'epic-rollup',
   'cancelled-child-waiver',
   'evidence-refused',
+  'review-required',
   'completion-refused',
 ];
 
@@ -259,7 +259,7 @@ const defaultPreviewEvidence: DoneEvidencePreview = async (storeRoot, taskId, ga
 /** `git` read in `cwd`, trimmed; `null` on failure (a non-zero exit included). */
 function gitRead(cwd: string, args: readonly string[]): string | null {
   try {
-    return execFileSync(
+    return execQuerySync(
       'git',
       args,
       boundedExecOptions({
@@ -1786,6 +1786,15 @@ export async function deriveTaskEvidence(
   ]);
   const cleared = blockerCodesClearedBy(waivedGates);
   const blockers = planBlockers.filter((b) => !cleared.has(b.code));
+  if (policy.lifecycleMode === 'strict' && task.status !== 'done' && task.status !== 'cancelled') {
+    const { localReviewBlocker } = await import('./review-verdict.js');
+    const review = await localReviewBlocker(storeRoot, accessor, task, rows, changeSet);
+    if (review) {
+      // Record pending gates first so the reviewer sees the evidence that will be judged.
+      if (!allPassed) review.next.command = retry;
+      blockers.push(bindChangeSetBlocker(review, context));
+    }
+  }
   const commands = additionalImplemented.map((ev) =>
     context.cleo(`cleo verify ${taskId} --gate implemented --evidence ${shellQuote(ev)}`),
   );
@@ -1895,6 +1904,8 @@ async function planCompletionIntegration(
 ): Promise<WorktreeIntegrationPlan> {
   const { planWorktreeIntegration } = await import('../spawn/branch-integration.js');
   const { integrationDisabledReason } = await import('../orchestrate/worktree-complete.js');
+  // A synchronous Git call cannot join project registration's pending subprocess.
+  await settleGitReads();
   const disabledReason = integrationDisabledReason(noIntegrate);
   return planWorktreeIntegration(taskId, storeRoot, disabledReason ? { disabledReason } : {});
 }
@@ -1919,7 +1930,7 @@ export async function planTaskDone(
   opts: DeriveTaskEvidenceOptions = {},
 ): Promise<EngineResult<DonePlan>> {
   try {
-    return engineSuccess(await deriveTaskEvidence(taskId, opts));
+    return engineSuccess(await withQueryCache(() => deriveTaskEvidence(taskId, opts)));
   } catch (err) {
     // @sync-invariant none:input-shape the read-only plan writes nothing; its failure is reported as is
     return cleoErrorToEngineResult<DonePlan>(err, 'E_DONE_PLAN_FAILED', 'cleo done --plan failed');

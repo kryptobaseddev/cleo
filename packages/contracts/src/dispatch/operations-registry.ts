@@ -105,7 +105,7 @@ export const OPERATIONS: OperationDef[] = [
     domain: 'tasks',
     operation: 'req.replace',
     description:
-      "Replace a typed requirement gate's definition in place, keeping its AC row and REQ-ID; the superseded gate is kept in AC history (T12988)",
+      'Replace a typed gate by REQ-ID or name an unnamed gate by its stored AC number. The criterion keeps its UID, ordinal and history.',
     tier: 1,
     idempotent: true,
     sessionRequired: true,
@@ -116,14 +116,15 @@ export const OPERATIONS: OperationDef[] = [
         name: 'req',
         type: 'string',
         required: true,
-        description: 'REQ-ID of the gate to replace',
+        description: 'Existing REQ-ID or the AC number of an unnamed gate, for example AC4',
         cli: { positional: true },
       },
       {
         name: 'gate',
         type: 'string',
         required: true,
-        description: 'Replacement AcceptanceGate JSON; its req must be absent or equal the REQ-ID',
+        description:
+          'Replacement gate JSON. Supply a unique non-AC "req" for an unnamed gate. For a named gate, omit "req" or repeat its ID.',
         cli: { flag: 'gate' },
       },
       {
@@ -1230,7 +1231,7 @@ export const OPERATIONS: OperationDef[] = [
     domain: 'session',
     operation: 'directive.list',
     description:
-      'List standing lead directives with their state: current, superseded or retired. Read only.',
+      'List standing lead directives and the STOPs and HOLDs in task notes with their state: current, superseded or retired. Read only.',
     tier: 1,
     idempotent: true,
     sessionRequired: false,
@@ -3511,7 +3512,16 @@ export const OPERATIONS: OperationDef[] = [
         name: 'checkpointPr',
         type: 'number',
         required: false,
-        description: 'Save notes as the exact next action on the continuation task for a linked PR',
+        description:
+          'Save one PR action. Separate subsequent PRs with "Queue after it:" and constraints with "Holds:".',
+      },
+      {
+        name: 'confirmDirection',
+        type: 'string',
+        required: false,
+        description:
+          'Confirm a pinned historical direction for review on checkpointPr, preserving the original constraints',
+        cli: { flag: 'confirm-direction' },
       },
       {
         name: 'checkpointTask',
@@ -4511,7 +4521,8 @@ export const OPERATIONS: OperationDef[] = [
         name: 'takeOver',
         type: 'boolean',
         required: false,
-        description: "Take over another session's EXPIRED claim lease (audited)",
+        description:
+          'Take over a lease that expired, or whose holder session ended or process is proven dead (audited)',
         cli: { flag: 'take-over' },
       },
       {
@@ -4661,7 +4672,8 @@ export const OPERATIONS: OperationDef[] = [
         name: 'takeOver',
         type: 'boolean',
         required: false,
-        description: "Take over another session's EXPIRED lease (audited)",
+        description:
+          'Take over a lease that expired, or whose holder session ended or process is proven dead (audited)',
       },
       {
         name: 'forceClaim',
@@ -4918,13 +4930,19 @@ export const OPERATIONS: OperationDef[] = [
     gateway: 'mutate',
     domain: 'session',
     operation: 'directive.retire',
-    description: 'Withdraw a current standing directive. It stays listed as retired.',
+    description:
+      'Withdraw a current standing directive, or the STOP or HOLD of one task note. It stays listed as retired.',
     tier: 1,
     idempotent: false,
     sessionRequired: false,
     requiredParams: ['id', 'reason'],
     params: [
-      { name: 'id', type: 'string', required: true, description: 'Current directive id' },
+      {
+        name: 'id',
+        type: 'string',
+        required: true,
+        description: 'Current directive id, or <taskId>#<note number> for a hold in a task note',
+      },
       { name: 'reason', type: 'string', required: true, description: 'Why it no longer applies' },
     ] satisfies ParamDef[],
     mcpExposed: true,
@@ -5139,7 +5157,8 @@ export const OPERATIONS: OperationDef[] = [
         name: 'takeOver',
         type: 'boolean',
         required: false,
-        description: "Take over another session's EXPIRED claim on toTaskId (audited)",
+        description:
+          'Take over a lease that expired, or whose holder session ended or process is proven dead, on toTaskId (audited)',
         cli: { flag: 'take-over' },
       },
       {

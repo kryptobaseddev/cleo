@@ -334,7 +334,7 @@ describe('durable Orca execution custody', () => {
     const { governor } = await import('../../resources/governor.js');
     const { orchestrateSpawnExecute, SPAWN_BUDGET_MS } = await import('../spawn-ops.js');
     const release = vi.fn(async () => undefined);
-    vi.spyOn(governor, 'tryAcquire').mockResolvedValue({
+    const acquire = vi.spyOn(governor, 'tryAcquire').mockResolvedValue({
       deferred: false,
       class: 'agent-session',
       slot: -1,
@@ -365,7 +365,8 @@ describe('durable Orca execution custody', () => {
       expect(settled).toBe(true);
       expect(await pending).toMatchObject({ success: false, error: { code: 'E_TIMEOUT' } });
       expect(Date.now() - startedAt).toBe(SPAWN_BUDGET_MS);
-      expect(release).toHaveBeenCalledOnce();
+      expect(acquire).not.toHaveBeenCalled();
+      expect(release).not.toHaveBeenCalled();
       expect(fixtureRunner).not.toHaveBeenCalled();
       expect((await env.accessor.loadSingleTask('T001'))?.claim?.sessionId).toBe(
         launch.workerSessionId,

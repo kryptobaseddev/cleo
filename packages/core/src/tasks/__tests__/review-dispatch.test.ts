@@ -14,6 +14,7 @@
 import { createHash, randomUUID } from 'node:crypto';
 import { existsSync, readdirSync, readFileSync, statSync } from 'node:fs';
 import { join } from 'node:path';
+import { ExitCode } from '@cleocode/contracts/exit-codes.js';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
   bindTestSession,
@@ -426,11 +427,11 @@ describe('the dispatched reviewer (T14372)', () => {
     actAs(forger, 'reviewer-counted-pr7-aaaaaaa');
     await expect(verdict('AC1', 'met', false)).rejects.toThrow(/No dispatch of T001/);
     actAs(session, 'agent-lead');
-    // T14852: the dispatch session carries its own reviewer handle, so another CLEO_AGENT_ID is
-    // refused as a disagreement before the dispatch is even looked up.
-    await expect(verdict('AC1', 'met', false)).rejects.toThrow(
-      /names a different agent than the bound session/,
-    );
+    // T15876: the session resolver refuses the mismatched reviewer before dispatch lookup.
+    await expect(verdict('AC1', 'met', false)).rejects.toMatchObject({
+      code: ExitCode.SESSION_UNBOUND,
+      fix: expect.stringContaining('cleo session start'),
+    });
   });
 
   it('a shadow-dispatched reviewer cannot record a counted verdict, and the lead cannot record shadow ones', async () => {

@@ -14,12 +14,13 @@ import { createHash } from 'node:crypto';
 import { mkdirSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import type { GoalOutcome } from '@cleocode/contracts';
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { createTestDb, type TestDbEnv } from '../../store/__tests__/test-db-helper.js';
 import { resetDbState } from '../../store/sqlite.js';
 import { useRealToolRunner } from '../../tasks/__tests__/real-tool-runner.js';
 import { addTask } from '../../tasks/add.js';
 import type { ChangeSetDeps } from '../../tasks/change-set.js';
+import { reqAdd } from '../../tasks/req.js';
 import { closeGoal } from '../close.js';
 
 // tool:typecheck runs a tiny real `node -e 0` through CLEO's tool runner.
@@ -59,6 +60,7 @@ beforeEach(async () => {
 });
 
 afterEach(async () => {
+  vi.unstubAllEnvs();
   delete process.env['CLEO_DIR'];
   resetDbState();
   await env.cleanup();
@@ -128,6 +130,80 @@ const pass = (id: string, evidence: GoalOutcome['results'][number]['evidence']) 
   ({ id, pass: true, by: 'host', evidence }) as const;
 
 describe('closeGoal (T13794)', () => {
+  it.each([
+    'pass',
+    'fail',
+    'no broker',
+  ])('checks the actual typed gate for a host file claim (%s)', async (scenario) => {
+    writeFileSync(
+      join(env.cleoDir, 'project-context.json'),
+      JSON.stringify({ primaryType: 'node', evidence: { allowCachedGates: false } }),
+    );
+    const taskId = await seed('typed goal', []);
+    await reqAdd(
+      root,
+      taskId,
+      {
+        kind: 'file',
+        path: 'src/a.ts',
+        description: 'check output',
+        assertions: [{ type: 'contains', value: scenario === 'fail' ? 'missing' : 'a = 2' }],
+      },
+      env.accessor,
+    );
+    git(['switch', '-qc', `task/${taskId}`]);
+    writeFileSync(join(root, 'src/a.ts'), 'export const a = 2;\n');
+    git(['commit', '-qam', `${taskId}: change a`]);
+    const slug = 'typed-goal';
+    const lock = writeContract(
+      slug,
+      [
+        `{id: C1, statement: output, essential: true, check: {kind: file, path: src/a.ts}, proves: ["${taskId}#AC1"]}`,
+      ],
+      [taskId],
+    );
+    const outcomePath = writeOutcome({
+      schema: 'goal-outcome/v1',
+      goal: slug,
+      lock,
+      baseCommit: null,
+      headCommit: git(['rev-parse', 'HEAD']),
+      results: [pass('C1', { kind: 'file', paths: ['src/a.ts'] })],
+    });
+    if (scenario === 'no broker') {
+      vi.stubEnv('CLEO_AGENT_ROLE', 'orchestrator');
+      vi.stubEnv('CLEO_SIGNING_BROKER_SOCKET', undefined);
+    }
+    const closed = await closeGoal(slug, { projectRoot: root, outcomePath, deps });
+    if (!closed.success) throw new Error(closed.error.message);
+    const result = closed.data.tasks[0];
+    const stored = (await env.accessor.loadSingleTask(taskId))?.verification;
+    if (scenario === 'no broker') {
+      expect(result?.ready).toBe(false);
+      expect(result?.open[0]?.blocker).toContain('E_SIGNING_BROKER_REQUIRED');
+      expect(result?.open[0]?.blocker).toContain('cleo doctor goal-runtime');
+      expect(result?.open[0]?.blocker).toContain('cleo orchestrate lead');
+      expect(stored?.gates?.implemented).not.toBe(true);
+      return;
+    }
+    expect(stored?.gateResults, JSON.stringify(result)).toMatchObject([
+      { kind: 'file', result: scenario, source: 'executed' },
+    ]);
+    if (scenario === 'fail') {
+      expect(result).toMatchObject({
+        ready: false,
+        open: [{ alias: 'AC1', blocker: expect.stringMatching(/fail/i) }],
+      });
+    } else {
+      expect(result).toMatchObject({
+        ready: true,
+        recordedGates: ['implemented'],
+        satisfied: ['AC1'],
+      });
+      expect(stored?.evidence?.implemented?.scope?.criteria).toHaveLength(1);
+    }
+  });
+
   it('closes one task, leaves the other open with named ACs; re-checks claims at head; idempotent', async () => {
     const a = await seed('task a', [
       'src/a.ts exports a = 2',
@@ -224,6 +300,10 @@ describe('closeGoal (T13794)', () => {
     expect(tb?.open[0]?.blocker).toMatch(
       /verifier verdict \(a note; 1\/1 quotes found at head\); a verifier verdict never satisfies a gate/,
     );
+    expect(tb?.evidenceNeeded).toMatchObject({
+      testsPassed: expect.stringContaining(`cleo verify ${b} --gate testsPassed`),
+      qaPassed: expect.stringContaining(`cleo verify ${b} --gate qaPassed`),
+    });
     expect(tb?.open[1]?.blocker).toMatch(/C3 did not pass: exit 1/);
     expect(tb?.open[2]?.blocker).toMatch(
       /C6 does not hold: src\/a\.ts does not contain it at head/,

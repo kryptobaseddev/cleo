@@ -1,6 +1,11 @@
 import { DOCS_LIFECYCLE_STATUSES, OPERATIONS } from '@cleocode/contracts';
 import { describe, expect, it } from 'vitest';
-import { ALL_VALID_STATUSES, SecurityError, sanitizeParams } from './input-sanitization.js';
+import {
+  ALL_VALID_STATUSES,
+  MAX_DOCUMENT_CONTENT_LENGTH,
+  SecurityError,
+  sanitizeParams,
+} from './input-sanitization.js';
 
 describe('sanitizeParams docs.update external file policy (T10616)', () => {
   it('rejects external docs.update file paths unless allowExternal is true', () => {
@@ -21,6 +26,29 @@ describe('sanitizeParams docs.update external file policy (T10616)', () => {
 
     expect(result?.['file']).toBe('/tmp/cleo-doc-update.md');
     expect(result?.['allowExternal']).toBe(true);
+  });
+});
+
+describe('docs content limit (T15239)', () => {
+  it.each([
+    'add',
+    'update',
+  ] as const)('accepts sectioned docs at and above 65,536 characters for %s', (operation) => {
+    for (const length of [65_536, 76_730]) {
+      const prefix = '# The Council\n\n## Phase 1 — advisors\n\n';
+      const content = `${prefix}${'x'.repeat(length - prefix.length)}`;
+      const result = sanitizeParams({ content }, undefined, { domain: 'docs', operation });
+      expect(result?.['content']).toBe(content);
+    }
+  });
+
+  it('retains a measured 1 MiB bound for document bodies', () => {
+    expect(() =>
+      sanitizeParams({ content: 'x'.repeat(MAX_DOCUMENT_CONTENT_LENGTH + 1) }, undefined, {
+        domain: 'docs',
+        operation: 'add',
+      }),
+    ).toThrow(`Content exceeds maximum length (${MAX_DOCUMENT_CONTENT_LENGTH} characters)`);
   });
 });
 

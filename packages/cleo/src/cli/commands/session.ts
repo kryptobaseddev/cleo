@@ -475,9 +475,15 @@ const statusCommand = defineCommand({
     const data = response.data as Record<string, unknown> | null;
     if (!data || data['session'] === null || (data['session'] === undefined && !data['id'])) {
       cliOutput(
-        { session: null },
-        { command: 'session', message: 'No active session', operation: 'session.status' },
+        { session: data ?? null },
+        {
+          command: 'session',
+          message: 'No session is bound. Run cleo session start.',
+          operation: 'session.status',
+        },
       );
+      // No data means no active session at all: an unbound read beside one is an answer.
+      if (data?.['otherSessionActive']) return;
       process.exit(ExitCode.NO_DATA);
       return;
     }
@@ -598,9 +604,16 @@ const directiveReplaceCommand = defineCommand({
 
 /** cleo session directive retire — withdraw a current directive (T15642). */
 const directiveRetireCommand = defineCommand({
-  meta: { name: 'retire', description: 'Withdraw a current directive; it stays listed as retired' },
+  meta: {
+    name: 'retire',
+    description: 'Withdraw a directive or a task-note STOP or HOLD; it stays listed as retired',
+  },
   args: {
-    id: { type: 'positional', description: 'Current directive id', required: true },
+    id: {
+      type: 'positional',
+      description: 'Directive id, or <task>#<note number> for a hold in a task note',
+      required: true,
+    },
     reason: { type: 'string', description: 'Why it no longer applies', required: true },
   },
   async run({ args }) {
@@ -618,9 +631,9 @@ const directiveRetireCommand = defineCommand({
 const directiveListCommand = defineCommand({
   meta: {
     name: 'list',
-    description: 'List directives with their state: current, superseded or retired',
+    description: 'List directives and task-note holds: current, superseded or retired',
   },
-  args: { task: { type: 'string', description: 'Only this root task' } },
+  args: { task: { type: 'string', description: 'Only this task' } },
   async run({ args }) {
     await dispatchFromCli(
       'query',
@@ -723,12 +736,17 @@ const jobListCommand = defineCommand({
   },
   async run({ args }) {
     const { getProjectRoot } = await import('@cleocode/core');
-    const { listBackgroundJobs } = await import('@cleocode/core/sessions/background-jobs.js');
-    const all = await listBackgroundJobs(await getProjectRoot());
-    const jobs = all.filter(
-      (job) =>
-        (!args.gone || job.state === 'gone') && (args.id === undefined || job.id === args.id),
+    const { inspectBackgroundJob, listBackgroundJobs } = await import(
+      '@cleocode/core/sessions/background-jobs.js'
     );
+    const all = await listBackgroundJobs(await getProjectRoot());
+    // A held job shows its hold, never a command an agent could follow against it (T16039).
+    const jobs = all
+      .filter(
+        (job) =>
+          (!args.gone || job.state === 'gone') && (args.id === undefined || job.id === args.id),
+      )
+      .map((job) => (job.restartHold === undefined ? job : inspectBackgroundJob(job)));
     cliOutput({ jobs }, { command: 'session job list', operation: 'session.job.list' });
   },
 });
@@ -788,9 +806,16 @@ const jobRemoveCommand = defineCommand({
   },
   async run({ args }) {
     const { getProjectRoot } = await import('@cleocode/core');
-    const { removeBackgroundJob } = await import('@cleocode/core/sessions/background-jobs.js');
+    const { inspectBackgroundJob, probeBackgroundJob, removeBackgroundJob } = await import(
+      '@cleocode/core/sessions/background-jobs.js'
+    );
     const job = await removeBackgroundJob(await getProjectRoot(), String(args.id));
-    cliOutput({ removed: job }, { command: 'session job remove', operation: 'session.job.remove' });
+    // Removing a held job does not lift its hold, and leaves nothing to release (T16039).
+    const removed =
+      job.restartHold === undefined
+        ? job
+        : { ...inspectBackgroundJob(probeBackgroundJob(job)), releaseCommand: undefined };
+    cliOutput({ removed }, { command: 'session job remove', operation: 'session.job.remove' });
   },
 });
 

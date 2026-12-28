@@ -7,8 +7,10 @@
 import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { ExitCode } from '@cleocode/contracts/exit-codes.js';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { loadConfig } from '../../config.js';
+import { CleoError } from '../../errors.js';
 import { buildSpawnPrompt } from '../../orchestration/spawn-prompt.js';
 import { getProjectRoot } from '../../paths.js';
 import { validateSchema } from '../../validation/schema-validator.js';
@@ -99,6 +101,83 @@ describe('createAgentMbxClient.send', () => {
     await mbx.send(msg);
     await mbx.send(msg);
     expect(cli.calls[0]).not.toContain('--idempotency-key');
+  });
+
+  it('shares an unavailable role check in flight, warns once, and still sends', async () => {
+    const cli = fakeCli();
+    const guard = vi
+      .spyOn(await import('../../sessions/role-guard.js'), 'assertSessionHolder')
+      .mockRejectedValue(new Error('store unavailable'));
+    mailboxWarning.mockClear();
+    try {
+      const mbx = createAgentMbxClient(cli.runner);
+      const msg = { as: 'a', to: 'b', subject: 's', body: 'm' };
+      const results = await Promise.all([mbx.send(msg), mbx.send(msg)]);
+      expect(results.map((result) => result.ok)).toEqual([true, true]);
+      expect(guard).toHaveBeenCalledTimes(1);
+      expect(mailboxWarning).toHaveBeenCalledTimes(1);
+      expect(cli.calls).toHaveLength(2);
+    } finally {
+      guard.mockRestore();
+      mailboxWarning.mockClear();
+    }
+  });
+
+  it('shares a typed duplicate-holder refusal in flight', async () => {
+    const cli = fakeCli();
+    const guard = vi
+      .spyOn(await import('../../sessions/role-guard.js'), 'assertSessionHolder')
+      .mockRejectedValue(
+        new CleoError(ExitCode.SESSION_AMBIGUOUS, 'ses_holder holds agent:worker', {
+          codeName: 'E_SESSION_DUPLICATE_HOLDER',
+        }),
+      );
+    try {
+      const mbx = createAgentMbxClient(cli.runner);
+      const msg = { as: 'worker', to: 'lead', subject: 's', body: 'm' };
+      const results = await Promise.all([mbx.send(msg), mbx.send(msg)]);
+      expect(results.map((result) => result.ok)).toEqual([false, false]);
+      expect(guard).toHaveBeenCalledTimes(1);
+      expect(cli.calls).toHaveLength(0);
+    } finally {
+      guard.mockRestore();
+    }
+  });
+
+  it.each([
+    { name: 'allow then duplicate', sequence: ['allow', 'duplicate'], expected: [true, false] },
+    {
+      name: 'transient failure then duplicate',
+      sequence: ['unavailable', 'duplicate'],
+      expected: [true, false],
+    },
+    { name: 'duplicate then valid', sequence: ['duplicate', 'allow'], expected: [false, true] },
+  ])('rechecks the settled guard: $name', async ({ sequence, expected }) => {
+    const cli = fakeCli();
+    const outcomes = [...sequence];
+    const guard = vi
+      .spyOn(await import('../../sessions/role-guard.js'), 'assertSessionHolder')
+      .mockImplementation(async () => {
+        const next = outcomes.shift() ?? 'allow';
+        if (next === 'duplicate') {
+          throw new CleoError(ExitCode.SESSION_AMBIGUOUS, 'ses_holder holds agent:worker', {
+            codeName: 'E_SESSION_DUPLICATE_HOLDER',
+          });
+        }
+        if (next === 'unavailable') throw new Error('store unavailable');
+      });
+    try {
+      const mbx = createAgentMbxClient(cli.runner);
+      const msg = { as: 'worker', to: 'lead', subject: 's', body: 'm' };
+      const first = await mbx.send(msg);
+      const second = await mbx.send(msg);
+      expect([first.ok, second.ok]).toEqual(expected);
+      expect(guard).toHaveBeenCalledTimes(2);
+      expect(cli.calls).toHaveLength(expected.filter(Boolean).length);
+    } finally {
+      guard.mockRestore();
+      mailboxWarning.mockClear();
+    }
   });
 
   it('fails closed with a warning', async () => {

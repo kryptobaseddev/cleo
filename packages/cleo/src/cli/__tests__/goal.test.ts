@@ -23,6 +23,7 @@ describe('cleo goal — protocol verbs only (T13797)', () => {
       'install',
       'start',
       'status',
+      'wait',
     ]);
   });
 });

@@ -391,6 +391,7 @@ export type {
   AcRow,
   ArchiveFields,
   ArchiveFile,
+  ClaimHolderLiveness,
   DataAccessor,
   DataAccessorAgentInstance,
   QueryTasksResult,
@@ -900,8 +901,32 @@ export type {
   GoalStartRecord,
   GoalStartRefusalRecord,
   GoalStartRole,
+  GoalStartWiring,
 } from './goal-runtime.js';
 export { GOAL_RUNTIME_SCHEMA_VERSION } from './goal-runtime.js';
+// === Durable external goal waits (T15869) ===
+export type {
+  GoalCheckWait,
+  GoalCiWait,
+  GoalDecisionWait,
+  GoalExternalWait,
+  GoalExternalWaitKind,
+  GoalIssueWait,
+  GoalMbxWait,
+  GoalPrWait,
+  GoalReleaseWait,
+  GoalReviewWait,
+  GoalTaskWait,
+  GoalTimerWait,
+  GoalUnknownWait,
+  GoalWaitBase,
+  GoalWaitCadence,
+  GoalWaitContractVersion,
+  GoalWaitHolder,
+  GoalWaitOutcome,
+  GoalWaitResumeRefusal,
+  GoalWaitResumeRequest,
+} from './goal-wait.js';
 // === Graph Intelligence Types (T512, T529, T1862, T9145) ===
 export type {
   AmbiguousProvenance,
@@ -2615,6 +2640,7 @@ export type {
 export type {
   ImplicitSessionStart,
   LeadDirective,
+  LeadOutsideHolds,
   OrphanCloseReason,
   ProjectHandoff,
   ProjectHandoffWorkstream,
@@ -2624,6 +2650,7 @@ export type {
   ResumeBudgetFit,
   ResumeClaim,
   ResumeCoverage,
+  ResumeCrashedSessions,
   ResumeDirectives,
   ResumeEpicRollup,
   ResumeEvidence,
@@ -2654,6 +2681,7 @@ export type {
   ResumeSummary,
   ResumeTask,
   ResumeTaskDecision,
+  ResumeUnknownHolders,
   ResumeWait,
   ResumeWaitingOnGroups,
   SessionContinuation,
@@ -3446,6 +3474,7 @@ export type {
   CloudPaging,
   CloudProjectShowResult,
   CloudProjectsResult,
+  CloudRecoveryStatus,
   CloudRetiredReplica,
   CloudStatusGlobalStore,
   CloudStatusHolder,

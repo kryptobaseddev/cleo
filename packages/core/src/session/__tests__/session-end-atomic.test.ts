@@ -272,6 +272,49 @@ describe('session end (T15648)', () => {
     expect(await listLeadDirectives(root)).toHaveLength(2);
   });
 
+  it('T15902 checks the remembered task separately from session adoption', async () => {
+    const store = await getTaskAccessor(root);
+    const [session] = await store.loadSessions({ id: SID });
+    if (!session) throw new Error('Missing fixture session');
+    const taskId = 'T001';
+    await store.upsertSingleSession({
+      ...session,
+      taskWork: { taskId, setAt: session.startedAt },
+    });
+    const check = async (state: string) => {
+      const result = await sessionResume(root, SID);
+      expect(result).toMatchObject({
+        success: true,
+        data: { focusClaim: { taskId, state, check: 'cleo claim show ' + taskId } },
+      });
+    };
+
+    await check('expired');
+    expect((await sessionEnd(root, NOTE)).success).toBe(true);
+    await check('unclaimed');
+    expect((await store.loadSingleTask('T001'))?.claim).toBeUndefined();
+    const own = await store.claimTask('T001', { sessionId: SID, agentId: 'lead', mode: 'acquire' });
+    await check('held');
+    expect((await store.loadSingleTask('T001'))?.claim).toEqual(own);
+    await store.unclaimTask('T001', { sessionId: SID, force: false });
+    const other = await store.claimTask('T001', {
+      sessionId: SID,
+      agentId: 'other',
+      mode: 'acquire',
+    });
+    await check('other');
+    expect((await store.loadSingleTask('T001'))?.claim).toEqual(other);
+    const tasks = await import('../../tasks/engine-wrap-ops.js');
+    const offline = vi
+      .spyOn(tasks, 'taskClaimShow')
+      .mockRejectedValueOnce(new Error('unavailable'));
+    try {
+      await check('unknown');
+    } finally {
+      offline.mockRestore();
+    }
+  });
+
   it('still ends when a STOP cannot be recorded, and says so (T15642)', async () => {
     agentmbx();
     exec(
@@ -963,9 +1006,19 @@ describe('session end mailbox (T15648)', () => {
     data: { ended: true, mailbox: { state: 'released', name: MAILBOX } },
   };
 
-  it('releases by the recorded harness when the caller runs in another one', async () => {
+  it('refuses a different harness before ending the session or releasing its mailbox', async ({
+    onTestFinished,
+  }) => {
+    const parent = vi.spyOn(process, 'ppid', 'get').mockReturnValue(1);
+    onTestFinished(() => parent.mockRestore());
     vi.stubEnv('CLAUDE_CODE_SESSION_ID', 'harness-2');
     const box = agentmbx();
+    expect(await sessionEnd(root, NOTE)).toMatchObject({
+      success: false,
+      error: { code: 'E_SESSION_UNBOUND' },
+    });
+    expect(box.released).toEqual([]);
+    vi.stubEnv('CLAUDE_CODE_SESSION_ID', HARNESS);
     expect(await sessionEnd(root, NOTE)).toMatchObject(released);
     expect(box.released).toEqual([`claude:${HARNESS}`]);
   });
@@ -1049,6 +1102,69 @@ describe('session end mailbox (T15648)', () => {
     expect(await sessionEnd(root, NOTE)).toMatchObject({
       success: true,
       data: { mailbox: { state: 'unchecked', reason: expect.stringContaining('no harness') } },
+    });
+  });
+
+  describe('AgentMBX installed but unable to list identities (T15876)', () => {
+    const unable = (stderr: string, exitCode: number | null = 3): MbxRunner => {
+      return async (args) =>
+        args[0] === 'status'
+          ? {
+              missing: false,
+              exitCode: 0,
+              stdout: '{"identity":{"name":null,"state":"unbound"}}',
+              stderr: '',
+            }
+          : { missing: false, exitCode, stdout: '', stderr };
+    };
+    const NEVER_SET_UP =
+      'agentmbx: mailbox is not initialized; run agentmbx setup (see: agentmbx identity --help)';
+
+    it('ends a named agent whose HOME never had a mailbox', async () => {
+      fault.mbx = unable(NEVER_SET_UP);
+      expect(await sessionEnd(root, NOTE)).toMatchObject({
+        success: true,
+        data: { ended: true, mailbox: { state: 'unchecked', reason: expect.any(String) } },
+      });
+      expect(await status()).toBe('ended');
+    });
+
+    it.each<[why: string, stderr: string, exitCode: number | null]>([
+      ['a call killed at its time limit', '', null],
+      ['another failure with the same exit code', 'agentmbx: mailbox is locked', 3],
+      ['the same words with another exit code', NEVER_SET_UP, 1],
+    ])('keeps the session open after %s, and a rerun ends it', async (_why, stderr, exitCode) => {
+      fault.mbx = unable(stderr, exitCode);
+      expect(await sessionEnd(root, NOTE)).toMatchObject(refused);
+      expect(await status()).toBe('active');
+      fault.mbx = unable(NEVER_SET_UP);
+      expect(await sessionEnd(root)).toMatchObject({ success: true, data: { ended: true } });
+    });
+
+    it('refuses when a lead record says this session held a mailbox', async () => {
+      writeLeadRecord(root, {
+        epicId: 'T900',
+        processes: [],
+        mode: 'interactive',
+        cleoSessionId: SID,
+        providerSessionId: HARNESS,
+        providerCli: 'claude',
+        mailbox: MAILBOX,
+        mailboxProof: { generation: PROOF.generation, seatEpoch: PROOF.seat_epoch },
+        tempDir: null,
+        startedAt: '2026-12-24T00:00:00.000Z',
+      });
+      fault.mbx = unable(NEVER_SET_UP);
+      expect(await sessionEnd(root, NOTE)).toMatchObject(refused);
+      expect(await status()).toBe('active');
+    });
+
+    it('refuses while an earlier release is unproven', async () => {
+      agentmbx({ answer: PENDING_RELEASE, frees: false });
+      expect(await sessionEnd(root, NOTE)).toMatchObject(refused);
+      fault.mbx = unable(NEVER_SET_UP);
+      expect(await sessionEnd(root)).toMatchObject(refused);
+      expect(await status()).toBe('active');
     });
   });
 

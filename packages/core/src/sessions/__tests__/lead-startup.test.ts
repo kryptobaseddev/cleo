@@ -57,12 +57,107 @@ const ok = (data: object) => ({ success: true, data });
 const stale = { success: false, error: { codeName: 'E_CURSOR_STALE' } };
 
 describe('lead startup host', () => {
+  it('T15865 retains only an exact first-page command while flagging missing revisions', async () => {
+    const command = 'cleo session board --lead --cursor heads.0.' + 'a'.repeat(43);
+    for (const headsRead of [command, command + ' extra']) {
+      const response = ok({
+        ...full,
+        openPrHeads: undefined,
+        prCheck: { ...status.prCheck, headsOmitted: true },
+        headsRead,
+      });
+      const result = await createLeadStartup(async () => response)(project);
+      expect(result.incomplete).toContain('PR heads');
+      expect(result.board?.headsRead).toBe(headsRead === command ? command : undefined);
+      expect(result.board?.roots).toEqual(full.roots);
+      expect(result.transferAuthorized).toBe(false);
+    }
+  });
+
   const counts = { active: 2, waiting: 1, historical: 0, unknown: 0, unregistered: 0 };
   const lookup = {
     cli: 'cleo session board --workers',
     mcp: 'cleo_session_board',
     params: { workers: true },
   };
+
+  it('T15666 keeps a bounded sync line through host startup and drops malformed text', async () => {
+    const line = 'Sync disabled. Last transfer unknown. Check cleo cloud status.';
+    for (const cloud of [line, line.repeat(3), line + '\nnext']) {
+      const start = createLeadStartup(async () => ok({ ...full, cloud }));
+      const result = await start(project);
+      expect(result.board?.cloud).toBe(cloud === line ? line : undefined);
+      expect(result.board?.roots[2]?.note).toBe(full.roots[2]!.note);
+    }
+  });
+
+  it('T15881 refreshes cloud age on unchanged reads and drops missing or malformed evidence', async () => {
+    const at = Date.now() - 60_000;
+    const read = vi.fn(async (_root: string, params: { cursor?: string }) => {
+      const cloud = `Restore unverified. Last transfer ${Math.floor((Date.now() - at) / 60_000)}m ago.`;
+      return ok(params.cursor ? { ...status, unchanged: true, cloud } : { ...full, cloud });
+    });
+    const start = createLeadStartup(read);
+    vi.useFakeTimers({ toFake: ['Date'] });
+    try {
+      expect((await start(project)).board?.cloud).toContain('1m ago');
+      vi.setSystemTime(at + 61 * 60_000);
+      const next = await start(project);
+      expect(next.board?.cloud).toContain('61m ago');
+      expect(next.board?.roots[2]?.note).toBe(full.roots[2]!.note);
+      expect(next.transferAuthorized).toBe(false);
+      expect(read).toHaveBeenLastCalledWith(project.projectRoot, { ...query, cursor });
+      for (const cloud of [undefined, 'invalid\nvalue']) {
+        read.mockResolvedValueOnce(ok({ ...status, unchanged: true, cloud }));
+        const result = await start(project);
+        expect(result.board?.cloud).toBeUndefined();
+        expect(result.board?.roots[2]?.note).toBe(full.roots[2]!.note);
+      }
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('T15798 retains bounded child IDs and refuses to reuse partial or malformed reports', async () => {
+    const valid = { ids: ['T12'] };
+    for (const reviewChildTasks of [valid, { ...valid, more: true }, { ids: ['private text'] }]) {
+      const read = vi.fn().mockResolvedValue(ok({ ...full, reviewChildTasks }));
+      const start = createLeadStartup(read);
+      const result = await start(project);
+      expect(result.board?.roots[2]?.note).toBe(full.roots[2]!.note);
+      expect(JSON.stringify(result)).not.toContain('private text');
+      expect(result.incomplete.includes('child task updates')).toBe(reviewChildTasks !== valid);
+      if (reviewChildTasks === valid)
+        expect(result.board).toHaveProperty('reviewChildTasks', valid);
+      await start(project);
+      expect(read).toHaveBeenNthCalledWith(
+        2,
+        project.projectRoot,
+        reviewChildTasks === valid ? { ...query, cursor } : query,
+      );
+    }
+  });
+
+  it('T15872 keeps the open decision read but never an arbitrary command', async () => {
+    const pendingQuestions = { count: 1, read: 'cleo ask show D123' };
+    const read = () => createLeadStartup(async () => ok({ ...full, pendingQuestions }))(project);
+    expect((await read()).board).toMatchObject({ pendingQuestions });
+    pendingQuestions.read = 'cleo ask show D123 && private';
+    const refused = await read();
+    expect(refused.incomplete).toContain('owner questions');
+    expect(JSON.stringify(refused)).not.toContain('private');
+  });
+
+  it('T16089 keeps what changed since the save but never an arbitrary command', async () => {
+    const row = { id: 'D2', supersededBy: 'D3', read: 'cleo memory decision-get D3' };
+    const changedSinceSave = { count: 1, items: [row] };
+    const read = () => createLeadStartup(async () => ok({ ...full, changedSinceSave }))(project);
+    expect((await read()).board).toMatchObject({ changedSinceSave });
+    row.read = 'cleo memory decision-get D3 && private';
+    const refused = await read();
+    expect(refused.incomplete).toContain('decision changes');
+    expect(JSON.stringify(refused)).not.toContain('private');
+  });
 
   it('T15763 retains local counts on a verified cursor and discards them on replacement', async () => {
     const read = vi

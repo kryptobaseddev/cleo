@@ -15,7 +15,7 @@
  * @task T14423
  */
 
-import { execFileSync } from 'node:child_process';
+import { execFileSync, spawnSync } from 'node:child_process';
 import {
   chmodSync,
   existsSync,
@@ -911,6 +911,28 @@ describe('lead isolation on claude-code (T14363, T14423)', () => {
         env: { PATH: '/usr/bin:/bin' },
       });
     expect(settings.hooks.SessionStart[0].hooks[0].command).toContain('CLEO_AGENT_ROLE=lead');
+    expect(settings.hooks.PreToolUse).toMatchObject([
+      {
+        matcher: 'AskUserQuestion',
+        hooks: [
+          {
+            command: expect.stringContaining(
+              `'${join(bin, 'cleo')}' hook ask-enforce --provider claude-code --park >/dev/null || exit 2`,
+            ),
+          },
+        ],
+      },
+    ]);
+    expect(settings.hooks.PostToolUse).toMatchObject([
+      {
+        matcher: 'AskUserQuestion',
+        hooks: [
+          {
+            command: `CLEO_AGENT_ROLE=lead '${join(bin, 'cleo')}' hook ask-enforce --provider claude-code >/dev/null; exit 0`,
+          },
+        ],
+      },
+    ]);
     expect(settings.hooks.Stop[0].hooks[0].command).toMatch(
       /^CLEO_AGENT_ROLE=lead '.*\/cleo' hook stop --provider claude-code --refresh-lead-checkpoint .*&$/,
     );
@@ -933,6 +955,25 @@ describe('lead isolation on claude-code (T14363, T14423)', () => {
         binaries: { cleo: null, agentmbx: null },
       }),
     ).toThrow();
+  });
+
+  it('T15872 warns and allows the owner dialog when the restricted lead has no trusted CLI', () => {
+    const { hooks } = JSON.parse(
+      leadSessionSettings({
+        dir: spawnDir,
+        mcpFile: join(spawnDir, LEAD_MCP_FILE),
+        binaries: { cleo: null, agentmbx: null },
+      }),
+    );
+    expect(hooks.PreToolUse[0].matcher).toBe('AskUserQuestion');
+    const result = spawnSync('/bin/sh', ['-c', hooks.PreToolUse[0].hooks[0].command], {
+      input: '{}',
+      encoding: 'utf8',
+      env: { PATH: bin },
+    });
+    expect(result.status).toBe(0);
+    expect(result.stderr).toMatch(/warning/);
+    expect(hooks.PostToolUse).toBeUndefined();
   });
 
   it('cleo and agentmbx resolve from absolute PATH entries only, never a relative (project) entry', () => {

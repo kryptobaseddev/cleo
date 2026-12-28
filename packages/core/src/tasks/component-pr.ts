@@ -32,9 +32,8 @@
  * @task T14164
  */
 
-import { execFileSync } from 'node:child_process';
 import { join } from 'node:path';
-import { boundedExecOptions } from '@cleocode/paths';
+import { boundedExecOptions, execQuerySync } from '@cleocode/paths';
 import { discoveryEnv } from '../git/work-tree.js';
 import { allocateScratch, releaseScratch } from '../paths.js';
 import { ghQueryTimeoutMs, ghTimeoutReason, isGhTimeout } from '../release/github-pr.js';
@@ -161,7 +160,7 @@ function runGit(
   opts: { input?: string; env?: NodeJS.ProcessEnv; maxBuffer?: number } = {},
 ): string {
   try {
-    return execFileSync(
+    return execQuerySync(
       'git',
       args,
       boundedExecOptions({
@@ -212,7 +211,7 @@ export const defaultViewComponentPr: ViewComponentPr = async (prNumber, root) =>
   let row: Record<string, unknown>;
   try {
     row = JSON.parse(
-      execFileSync(
+      execQuerySync(
         'gh',
         [
           'pr',
@@ -773,7 +772,7 @@ function searchMergedPrs(search: string, root: string): LandingSearch {
   let parsed: unknown;
   try {
     parsed = JSON.parse(
-      execFileSync(
+      execQuerySync(
         'gh',
         [
           'pr',

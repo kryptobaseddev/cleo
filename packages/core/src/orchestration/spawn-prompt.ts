@@ -1339,8 +1339,10 @@ function buildQualityGateBlock(
  */
 function buildHitlLine(type: string, askProviderId: string | undefined): string {
   const tool = askProviderId ? getProviderAskTool(askProviderId).toolName : null;
-  const how = tool ? `asks via \`${tool}\`` : 'parks it with `cleo ask` and continues';
-  return `HITL: never ask the human. Return \`${type} blocked. manifest:<entryId>\` + blocker: with {question, options[{label,description}], recommended} (2-4, each: what happens and its trade-off) in the manifest; the orchestrator ${how}.`;
+  const how = tool
+    ? `asks via \`${tool}\` after \`cleo ask\``
+    : 'parks it with `cleo ask` and continues';
+  return `HITL: never ask the human. Return \`${type} blocked. manifest:<entryId>\` + blocker: with {question, options[{label,description}], recommended} (2-4, each: what happens and its trade-off) in manifest; the orchestrator ${how}.`;
 }
 
 /**
@@ -1407,7 +1409,7 @@ function buildReturnFormatBlock(protocol: string, askProviderId?: string): strin
   return [
     '## Return Format Contract (MANDATORY)',
     '',
-    'Return ONLY this block, ≤100 words; no findings or diffs (detail → PR body).',
+    'Only this block, ≤100 words; no findings or diffs (detail → PR body).',
     '',
     '```',
     `${type} <complete|partial|blocked>. manifest:<entryId>`,
@@ -1417,7 +1419,7 @@ function buildReturnFormatBlock(protocol: string, askProviderId?: string): strin
     '```',
     '',
     'blocker: none when complete; required when partial/blocked. No proof: line → `cleo done --report` refuses it.',
-    'Leads/orchestrators log why and run audited `cleo claim <id> --take-over` for expired leases or holders ended or provably dead. Only `--force-claim` on live lease + live holder needs owner approval.',
+    'Leads/orchestrators log why, run audited `cleo claim <id> --take-over` for expired leases or holders ended or provably dead. Only `--force-claim` on live lease + live holder needs owner approval.',
     buildHitlLine(type, askProviderId),
   ].join('\n');
 }
@@ -1725,7 +1727,7 @@ function buildAgentCoordinationBlock(
     : "1. Identity first: `mbx_whoami`. If it shows no identity, claim one with `mbx_identity` before any other mbx tool. Claude Code Agent-tool subagents share their parent session's identity.";
   const lead = leadMailbox
     ? `Your lead's mailbox: \`${leadMailbox}\`. Native workers send reports and completion messages there.`
-    : `No lead mailbox was given at spawn: look for it in the task notes (\`cleo show ${taskId} --full\`), otherwise name the gap in your return.`;
+    : `No lead mailbox was given at spawn. Check \`cleo show ${taskId} --recent-notes 3 --field /data/task/notePage\` for the address. If it is missing, report the gap in your return.`;
   return [
     '## Agent Coordination (AgentMBX)',
     '',

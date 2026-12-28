@@ -22,7 +22,7 @@ import { join, resolve } from 'node:path';
 import { promisify } from 'node:util';
 import { ExitCode } from '@cleocode/contracts/exit-codes.js';
 import type { OperationExecutionContext } from '@cleocode/contracts/jobs';
-import { legacyProjectId, readDeclaredProjectIdentity } from '@cleocode/paths';
+import { cachedGitRead, legacyProjectId, readDeclaredProjectIdentity } from '@cleocode/paths';
 import { CleoError } from '../errors.js';
 
 const execFileAsync = promisify(execFile);
@@ -76,6 +76,32 @@ export interface CanonicalProjectIdResult {
 // Git root detection
 // ---------------------------------------------------------------------------
 
+async function readCheckoutGit(
+  fromPath: string,
+  args: string[],
+  execution?: OperationExecutionContext,
+  maxBuffer = 64 * 1024,
+): Promise<string | null> {
+  execution?.assertActive();
+  const cwd = resolve(fromPath);
+  try {
+    return await cachedGitRead(cwd, args, async () => {
+      const { stdout } = await execFileAsync('git', args, {
+        cwd,
+        signal: execution?.signal,
+        timeout: execution ? Math.max(1, execution.remainingMs()) : undefined,
+        killSignal: 'SIGKILL',
+        maxBuffer,
+      });
+      return stdout;
+    });
+  } catch {
+    return null;
+  } finally {
+    execution?.assertActive();
+  }
+}
+
 /**
  * Find the git root for a given directory using `git rev-parse --show-toplevel`.
  *
@@ -95,21 +121,8 @@ export async function findGitRoot(
   fromPath: string,
   execution?: OperationExecutionContext,
 ): Promise<string | null> {
-  execution?.assertActive();
-  try {
-    const { stdout } = await execFileAsync('git', ['rev-parse', '--show-toplevel'], {
-      cwd: resolve(fromPath),
-      signal: execution?.signal,
-      timeout: execution ? Math.max(1, execution.remainingMs()) : undefined,
-      killSignal: 'SIGKILL',
-      maxBuffer: 64 * 1024,
-    });
-    execution?.assertActive();
-    return resolve(stdout.trim());
-  } catch {
-    execution?.assertActive();
-    return null;
-  }
+  const stdout = await readCheckoutGit(fromPath, ['rev-parse', '--show-toplevel'], execution);
+  return stdout === null ? null : resolve(stdout.trim());
 }
 
 /**
@@ -130,22 +143,8 @@ export async function findGitRemoteUrl(
   fromPath: string,
   execution?: OperationExecutionContext,
 ): Promise<string | null> {
-  execution?.assertActive();
-  try {
-    const { stdout } = await execFileAsync('git', ['remote', 'get-url', 'origin'], {
-      cwd: resolve(fromPath),
-      signal: execution?.signal,
-      timeout: execution ? Math.max(1, execution.remainingMs()) : undefined,
-      killSignal: 'SIGKILL',
-      maxBuffer: 64 * 1024,
-    });
-    execution?.assertActive();
-    const url = stdout.trim();
-    return url || null;
-  } catch {
-    execution?.assertActive();
-    return null;
-  }
+  const stdout = await readCheckoutGit(fromPath, ['remote', 'get-url', 'origin'], execution);
+  return stdout?.trim() || null;
 }
 
 /**
@@ -203,27 +202,16 @@ export async function collectCheckoutEvidence(
 ): Promise<CheckoutEvidence> {
   execution?.assertActive();
   const rootCommit = async (): Promise<string | null> => {
-    try {
-      // --no-replace-objects: `refs/replace` must not be able to fake it.
-      const args = ['--no-replace-objects', 'rev-list', '--max-parents=0', 'HEAD'];
-      const { stdout } = await execFileAsync('git', args, {
-        cwd: resolve(fromPath),
-        signal: execution?.signal,
-        timeout: execution ? Math.max(1, execution.remainingMs()) : undefined,
-        killSignal: 'SIGKILL',
-        maxBuffer: 256 * 1024,
-      });
-      execution?.assertActive();
-      const roots = stdout
-        .split(/\r?\n/)
-        .map((line) => line.trim())
-        .filter((line) => /^[0-9a-f]{40,64}$/.test(line))
-        .sort();
-      return roots[0] ?? null;
-    } catch {
-      execution?.assertActive();
-      return null;
-    }
+    // --no-replace-objects: `refs/replace` must not be able to fake it.
+    const args = ['--no-replace-objects', 'rev-list', '--max-parents=0', 'HEAD'];
+    const stdout = await readCheckoutGit(fromPath, args, execution, 256 * 1024);
+    if (stdout === null) return null;
+    const roots = stdout
+      .split(/\r?\n/)
+      .map((line) => line.trim())
+      .filter((line) => /^[0-9a-f]{40,64}$/.test(line))
+      .sort();
+    return roots[0] ?? null;
   };
   const results = await Promise.allSettled([rootCommit(), findGitRemoteUrl(fromPath, execution)]);
   for (const result of results) if (result.status === 'rejected') throw result.reason;

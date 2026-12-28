@@ -151,17 +151,25 @@ describe('orchestrate worker — restart recovery through the CLI', () => {
     return launchOrcaWorker(launch, fixtureContext, new OrcaExecutionBackend());
   }
 
-  async function expectCustody(): Promise<void> {
-    expect((await env.accessor.loadSingleTask('T001'))?.claim).toMatchObject({
-      sessionId: launch.workerSessionId,
-      agentId: launch.agentId,
-    });
+  async function expectCustody(grant: 'held' | 'released' = 'held'): Promise<void> {
+    const task = await env.accessor.loadSingleTask('T001');
+    if (grant === 'released') {
+      expect(task?.status).toBe('pending');
+      expect(task?.claim).toBeUndefined();
+      expect(task?.verification?.gates?.implemented).not.toBe(true);
+    } else {
+      expect(task?.claim).toMatchObject({
+        sessionId: launch.workerSessionId,
+        agentId: launch.agentId,
+      });
+    }
     expect(readWorktreeTaskLock(launch.projectHash, 'T001')?.token).toBe(launch.lockToken);
     expect(readFileSync(join(launch.worktreePath, 'dirty.txt'), 'utf8')).toBe('owner work');
   }
 
   it('ingests an exact worker_done id through CLI parsing and returns the same durable report on restart', async () => {
     const record = await start();
+    await expectCustody();
     const report =
       'Implementation complete. manifest:cli-report\nconclusion: Implemented the change.\nblocker: none\nproof: vitest worker.test.ts => exit 0';
     writeFileSync(join(launch.worktreePath, 'worker-report.txt'), report);
@@ -199,6 +207,7 @@ describe('orchestrate worker — restart recovery through the CLI', () => {
         },
       });
       expect(process.exitCode).toBe(0);
+      await expectCustody('released');
     }
     await run('relay-report', record.recordId);
     expect(fixtureMail.bodies.size).toBe(1);
@@ -209,10 +218,7 @@ describe('orchestrate worker — restart recovery through the CLI', () => {
       'inbox',
       'dispatch-show',
     ]);
-    expect((await env.accessor.loadSingleTask('T001'))?.verification?.gates?.implemented).not.toBe(
-      true,
-    );
-    await expectCustody();
+    await expectCustody('released');
   });
 
   it('shows the stored dispatch and forwards a source-pinned read cursor without consuming mail', async () => {

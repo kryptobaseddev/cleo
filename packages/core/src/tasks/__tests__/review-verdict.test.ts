@@ -26,6 +26,7 @@ import type { ReviewVerdict, Task } from '@cleocode/contracts';
 import { ExitCode } from '@cleocode/contracts/exit-codes.js';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { CleoError } from '../../errors.js';
+import { TERMINAL_KEY_SOURCES } from '../../sessions/terminal-identity.js';
 import {
   BOUND_TEST_SESSION_ID,
   bindTestSession,
@@ -698,6 +699,10 @@ describe('recording a verdict (T14122)', () => {
     await bindTestSession(env);
     await expect(record()).rejects.toThrow(/has no recorded author/);
     vi.stubEnv('CLEO_SESSION_ID', '');
+    // An inherited provider id can mint a session for the named reviewer.
+    for (const source of TERMINAL_KEY_SOURCES) {
+      if (source.kind === 'provider') vi.stubEnv(source.envVar, undefined);
+    }
     await expect(record()).rejects.toThrow(/reviewer’s own CLEO session/);
   });
 
@@ -1411,9 +1416,12 @@ describe('review identity hardening (T14852)', () => {
 
   it('AC1: a claimed author cannot review by setting CLEO_AGENT_ID to another name', async () => {
     const id = await claimed();
-    await expect(verdictFrom(id, 'ses_author', 'agent-worker', 'someone-else')).rejects.toThrow(
-      /names a different agent than the bound session/,
-    );
+    await expect(
+      verdictFrom(id, 'ses_author', 'agent-worker', 'someone-else'),
+    ).rejects.toMatchObject({
+      code: ExitCode.SESSION_UNBOUND,
+      fix: expect.stringContaining('cleo session start'),
+    });
     expect(await reviewVerdictsFor(env.tempDir, id, 7)).toEqual([]);
   });
 

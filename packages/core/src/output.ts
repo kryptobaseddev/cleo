@@ -51,11 +51,36 @@ const pendingWarnings: Warning[] = [];
  * Push a deprecation or informational warning into the current envelope.
  * Warnings are drained (consumed) by the next formatSuccess/formatError call.
  *
+ * @param warning - The warning.
+ * @param onShown - Called after an output that carries the warning was written (T15942).
  * @task T4669
  * @epic T4663
  */
-export function pushWarning(warning: Warning): void {
+export function pushWarning(warning: Warning, onShown?: () => void): void {
+  // One command may resolve its session several times; the same line is said once.
+  if (pendingWarnings.some((w) => w.code === warning.code && w.message === warning.message)) return;
   pendingWarnings.push(warning);
+  if (onShown) shownListeners.set(warning, onShown);
+}
+
+/** Who wants to know that a warning was written, and whom the last drain owes that (T15942). */
+const shownListeners = new WeakMap<Warning, () => void>();
+let drainedListeners: (() => void)[] = [];
+
+/**
+ * The receipt for the last {@link drainWarnings}: call it once the output that carries those
+ * warnings was written. A mode that prints no warnings never asks for it.
+ *
+ * @returns The receipt, or `undefined` when nobody waits for one.
+ * @task T15942
+ */
+export function takeWarningReceipt(): (() => void) | undefined {
+  const listeners = drainedListeners;
+  drainedListeners = [];
+  if (listeners.length === 0) return undefined;
+  return () => {
+    for (const listener of listeners) listener();
+  };
 }
 
 /**
@@ -92,6 +117,7 @@ export function drainWarnings(): Warning[] | undefined {
   const legacy = pendingWarnings.length > 0 ? pendingWarnings.splice(0) : [];
   const collector = getCurrentWarningCollector();
   const als = collector?.drain() ?? [];
+  drainedListeners = legacy.flatMap((warning) => shownListeners.get(warning) ?? []);
 
   if (legacy.length === 0 && als.length === 0) return undefined;
   return [...legacy, ...als];

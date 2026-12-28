@@ -29,19 +29,36 @@ vi.mock('../terminal-identity.js', async (importOriginal) => {
   const actual = await importOriginal<typeof import('../terminal-identity.js')>();
   return {
     ...actual,
+    // The simulated harness is judged against the simulated process table too.
+    isBindingProcessLive: (key: string): boolean =>
+      actual.isBindingProcessLive(
+        key,
+        (pid) => sim.table[pid] !== undefined,
+        (pid) => sim.table[pid] ?? null,
+      ),
     resolveTerminalKeys: (options?: ResolveTerminalKeysOptions): TerminalKey[] =>
-      sim.ppid > 1
-        ? actual.resolveTerminalKeys({
-            ...options,
-            ppid: options?.ppid ?? sim.ppid,
-            lookupProcess: options?.lookupProcess ?? ((pid) => sim.table[pid] ?? null),
-            lookupArgs: options?.lookupArgs ?? ((pid) => sim.table[pid]?.args ?? null),
-          })
-        : actual.resolveTerminalKeys(options),
+      actual.resolveTerminalKeys({
+        ...options,
+        ppid: options?.ppid ?? sim.ppid,
+        lookupProcess: options?.lookupProcess ?? ((pid) => sim.table[pid] ?? null),
+        lookupArgs: options?.lookupArgs ?? ((pid) => sim.table[pid]?.args ?? null),
+      }),
   };
 });
 
+// session start refreshes GLOBAL provider instruction files; never touch the
+// developer's real files from a test.
+vi.mock('../../injection.js', () => ({
+  refreshStaleGlobalInstructions: vi.fn().mockResolvedValue({
+    status: 'skipped',
+    stale: [],
+    duplicates: [],
+    updated: [],
+  }),
+}));
+
 import { CleoError } from '../../errors.js';
+import { sessionStart } from '../../session/engine-ops.js';
 import { createTestDb, seedTasks, type TestDbEnv } from '../../store/__tests__/test-db-helper.js';
 import {
   bindTerminalToSession,
@@ -49,6 +66,8 @@ import {
   endSession,
   ensureAgentSession,
   getSession,
+  isSessionProvenGone,
+  readProviderBinding,
   resolveBoundSession,
   unbindSessionTerminals,
 } from '../../store/session-store.js';
@@ -121,6 +140,13 @@ beforeEach(async () => {
     })),
   );
   // The lead started its session in the harness tab: the plain provider key is its.
+  // Simulate the Claude parent too, so a nested host harness cannot reclassify it.
+  sim.table = {
+    1: simProc(1, 0, 'launchd'),
+    100: simProc(100, 1, 'node', 'node /usr/local/bin/claude'),
+    200: simProc(200, 100, 'bash', "/bin/bash -c 'cleo start T001'"),
+  };
+  sim.ppid = 200;
   const now = new Date().toISOString();
   await createSession(
     {
@@ -211,6 +237,274 @@ describe('per-agent claim identity in one shared harness session (T14269)', () =
     expect(await resolveBoundSession(env.tempDir)).toBeNull();
     as('');
     expect((await resolveBoundSession(env.tempDir))?.session.id).toBe(LEAD);
+  });
+
+  describe('T15876: a start never takes a live agent key', () => {
+    const start = (agentHandle?: string) => sessionStart(env.tempDir, { agentHandle });
+    const boundId = async () => (await resolveBoundSession(env.tempDir))?.session.id;
+    const started = async (agentHandle?: string): Promise<string> => {
+      const res = await start(agentHandle);
+      if (!res.success) throw new Error(res.error?.message);
+      return res.data?.id ?? '';
+    };
+    /** Every row a start writes. */
+    const rows = async () => {
+      const { getDb, getNativeTasksDb } = await import('../../store/sqlite.js');
+      await getDb(env.tempDir);
+      const db = getNativeTasksDb(env.tempDir);
+      return [
+        'SELECT id, status, next_session_id FROM tasks_sessions ORDER BY id',
+        'SELECT binding_key, session_id FROM session_terminal_bindings ORDER BY binding_key',
+        "SELECT key, value FROM tasks_schema_meta WHERE key NOT LIKE 'twin_collapse:%' ORDER BY key",
+        'SELECT id, claimed_by_session, claimed_at FROM tasks_tasks ORDER BY id',
+      ].map((sql) => db?.prepare(sql).all());
+    };
+
+    it('refuses a worker that inherited the lead’s name, and the lead keeps its session and claims', async () => {
+      as('lead');
+      const lead = await started('lead');
+      await startTask('T001', env.tempDir, env.accessor);
+      const before = await rows();
+
+      const refused = await start('worker');
+      expect(refused).toMatchObject({
+        success: false,
+        error: {
+          code: 'E_SESSION_CONFLICT',
+          fix: expect.stringContaining(
+            'export CLEO_AGENT_ID=worker && cleo session start --agent worker',
+          ),
+          details: { callerAgent: 'lead', requestedAgent: 'worker', activeSessionId: lead },
+        },
+      });
+      expect(refused.error?.message).toMatch(/lead.*worker/);
+      expect(await rows()).toEqual(before);
+
+      expect(await boundId()).toBe(lead);
+      await startTask('T002', env.tempDir, env.accessor);
+      expect((await claimOf('T002'))?.sessionId).toBe(lead);
+
+      // The printed command gives the worker a session its next bare call resolves.
+      as('worker');
+      const worker = await started('worker');
+      expect(await boundId()).toBe(worker);
+      as('lead');
+      expect(await boundId()).toBe(lead);
+    });
+
+    it('lets an agent start again after its own session ended', async () => {
+      as('lead');
+      await endSession(await started('lead'), undefined, env.tempDir);
+      const again = await started('lead');
+      expect(await boundId()).toBe(again);
+    });
+
+    it('gives two concurrent first writes one session after the agent’s last one ended', async () => {
+      as('lead');
+      await endSession(await started('lead'), undefined, env.tempDir);
+      const [one, two] = await Promise.all([
+        ensureAgentSession(env.tempDir),
+        ensureAgentSession(env.tempDir),
+      ]);
+      expect(one).toBe(two);
+      expect(await boundId()).toBe(one);
+    });
+
+    it('gives two concurrent starts under one name one winner', async () => {
+      as('shared');
+      const results = await Promise.all([start('one'), start('two')]);
+      const [won, ...others] = results.filter((r) => r.success);
+      expect(others).toEqual([]);
+      expect(results.find((r) => !r.success)?.error?.code).toBe('E_SESSION_CONFLICT');
+      expect(await boundId()).toBe(won?.data?.id);
+    });
+
+    it('a subagent under the hook’s exported name starts its own session once', async () => {
+      // The hook exports a unique name per subagent; the lead has none.
+      as('a1b2c3');
+      const worker = await started('worker');
+      expect(await boundId()).toBe(worker);
+      expect((await start('worker-2')).error?.code).toBe('E_SESSION_CONFLICT');
+      expect(await boundId()).toBe(worker);
+      as('');
+      expect(await boundId()).toBe(LEAD);
+
+      // One whose first write already made a session keeps it.
+      as('d4e5f6');
+      await startTask('T001', env.tempDir, env.accessor);
+      const own = (await claimOf('T001'))?.sessionId;
+      expect((await start('other')).error?.details).toMatchObject({ activeSessionId: own });
+      expect(await boundId()).toBe(own);
+    });
+
+    describe.each([
+      'live',
+      'not started',
+    ] as const)('a helper with the lead’s key starts while the lead (%s)', (lead) => {
+      let own: string;
+      beforeEach(async () => {
+        as('lead');
+        own = await started('lead');
+        if (lead === 'not started') await endSession(own, undefined, env.tempDir);
+      });
+
+      /** One session holds the key and the tasks, whichever caller won, and it exists. */
+      const expectOneHolder = async (
+        helper: Awaited<ReturnType<typeof start>>,
+        taskIds: readonly string[],
+      ) => {
+        const holder = await boundId();
+        expect(holder).toBeTruthy();
+        if (lead === 'live') expect(holder).toBe(own);
+        expect(helper.success ? helper.data?.id : helper.error?.details?.['activeSessionId']).toBe(
+          holder,
+        );
+        for (const id of taskIds) expect((await claimOf(id))?.sessionId).toBe(holder);
+        const { getNativeTasksDb } = await import('../../store/sqlite.js');
+        expect(
+          getNativeTasksDb(env.tempDir)
+            ?.prepare(
+              'SELECT id FROM tasks_tasks WHERE claimed_by_session IS NOT NULL AND claimed_by_session NOT IN (SELECT id FROM tasks_sessions)',
+            )
+            .all(),
+        ).toEqual([]);
+      };
+
+      it('starts a task', async () => {
+        const [, helper] = await Promise.all([
+          startTask('T003', env.tempDir, env.accessor),
+          start('helper'),
+        ]);
+        await expectOneHolder(helper, ['T003']);
+      });
+
+      it('adopts a crashed session', async () => {
+        const gone = 'ses_20260101000000_dead01';
+        const seen = new Date(Date.now() - 600_000).toISOString();
+        await env.accessor.upsertSingleSession({
+          id: gone,
+          name: 'crashed',
+          status: 'active',
+          scope: { type: 'global' },
+          taskWork: { taskId: null, setAt: null },
+          startedAt: seen,
+          lastActivity: seen,
+        });
+        const provider = 'env:CLAUDE_CODE_SESSION_ID=gone';
+        await bindTerminalToSession(gone, env.tempDir, [
+          { key: provider, source: 'CLAUDE_CODE_SESSION_ID', kind: 'provider' },
+          {
+            key: `harness:claude:900031@${SIM_START}|${provider}`,
+            source: 'process',
+            kind: 'harness',
+          },
+        ]);
+        for (const id of ['T001', 'T002'])
+          await env.accessor.claimTask(id, { sessionId: gone, agentId: null, mode: 'acquire' });
+
+        const { adoptSessionClaims } = await import('../orphan-recovery.js');
+        const [adopted, helper] = await Promise.all([
+          adoptSessionClaims(env.tempDir, gone),
+          start('helper'),
+        ]);
+        expect(adopted.adopted).toEqual(['T001', 'T002']);
+        await expectOneHolder(helper, ['T001', 'T002']);
+      });
+    });
+
+    it('a session write made while another caller’s start is open survives its rollback', async () => {
+      const id = 'ses_20260101000000_0dd001';
+      const session = {
+        id,
+        name: 'bystander',
+        status: 'active' as const,
+        scope: { type: 'global' as const },
+        taskWork: { taskId: null, setAt: null },
+        startedAt: new Date().toISOString(),
+      };
+      const opened = Promise.withResolvers<void>();
+      const refuse = Promise.withResolvers<void>();
+      const open = env.accessor.transaction(async () => {
+        opened.resolve();
+        await refuse.promise;
+        throw new Error('refused');
+      });
+      await opened.promise;
+      const writes = [
+        createSession(session, env.tempDir),
+        bindTerminalToSession(LEAD, env.tempDir, [
+          { key: 'env:CODEX_THREAD_ID=other', source: 'CODEX_THREAD_ID', kind: 'provider' },
+        ]),
+        endSession(LEAD, 'done', env.tempDir),
+      ];
+      await new Promise((resolve) => setTimeout(resolve, 50));
+      refuse.resolve();
+      await expect(open).rejects.toThrow('refused');
+      await Promise.all(writes);
+      expect((await getSession(id, env.tempDir))?.status).toBe('active');
+      expect((await getSession(LEAD, env.tempDir))?.status).toBe('ended');
+      expect(await readProviderBinding('env:CODEX_THREAD_ID=other', env.tempDir)).toBe(LEAD);
+    });
+
+    it('a claim whose session has no row can be taken over once its lease lapses', async () => {
+      as('lead');
+      const own = await started('lead');
+      const ghost = { sessionId: 'ses_20260101000000_90057a', agentId: null };
+      await env.accessor.claimTask('T004', { ...ghost, mode: 'acquire' });
+      const take = (now?: string) =>
+        env.accessor.claimTask('T004', { sessionId: own, agentId: 'lead', mode: 'take-over', now });
+      await expect(take()).rejects.toMatchObject({ code: ExitCode.TASK_CLAIMED });
+      const later = new Date(Date.now() + 31 * 60_000).toISOString();
+      expect((await take(later))?.sessionId).toBe(own);
+    });
+
+    it('a reused pid proves its session gone; the same process does not', async () => {
+      const pid = Object.keys(sim.table).map(Number)[0] ?? 4242;
+      sim.table[pid] ??= simProc(pid, 1, 'claude');
+      const start = sim.table[pid]?.startedAt;
+      for (const [id, startedAt, gone] of [
+        ['ses_20260101000000_aaaaaa', start, false],
+        ['ses_20260101000000_bbbbbb', 'Thu Jan 1 00:00:00 1970', true],
+      ] as const) {
+        await createSession(
+          {
+            id,
+            name: id,
+            status: 'active',
+            scope: { type: 'global' },
+            taskWork: { taskId: null, setAt: null },
+            startedAt: new Date().toISOString(),
+          },
+          env.tempDir,
+        );
+        await bindTerminalToSession(id, env.tempDir, [
+          { key: `harness:claude:${pid}@${startedAt}`, source: 'process', kind: 'harness' },
+        ]);
+        expect(await isSessionProvenGone(id, env.tempDir), id).toBe(gone);
+      }
+    });
+
+    it('an old row’s agent field is no alias, even when the caller’s key names the row', async () => {
+      const id = 'ses_20260101000000_01dd01';
+      await createSession(
+        {
+          id,
+          name: 'old',
+          status: 'active',
+          scope: { type: 'global' },
+          taskWork: { taskId: null, setAt: null },
+          startedAt: new Date().toISOString(),
+          agent: 'claude-code',
+          agentHandle: 'fixture-other',
+        },
+        env.tempDir,
+      );
+      as('claude-code');
+      await bindTerminalToSession(id, env.tempDir, resolveTerminalKeys());
+      expect(await resolveBoundSession(env.tempDir)).toBeNull();
+      vi.stubEnv('CLEO_SESSION_ID', id);
+      expect(await resolveBoundSession(env.tempDir)).toBeNull();
+    });
   });
 
   describe('non-provider parent resolution without ppid:1 (T15242)', () => {
@@ -456,5 +750,7 @@ describe('claim compare on (session, agent) (T14269)', () => {
     // An unnamed side matches as before.
     expect(claimAllows(lease, 'acquire', 'ses_shared', now)).toBe(true);
     expect(sameClaimAgent(null, 'lane-b')).toBe(true);
+    expect(claimAllows(lease, 'renew', 'ses_shared', now, [], 'lane-b')).toBe(false);
+    expect(claimAllows(lease, 'renew', 'ses_shared', now, [], 'lane-a')).toBe(true);
   });
 });

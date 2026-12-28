@@ -55,6 +55,7 @@ import { truncateString } from '../render/helpers.js';
 import { atomicWrite, safeReadFile } from '../store/atomic.js';
 import type { DataAccessor } from '../store/data-accessor.js';
 import { getTaskAccessor } from '../store/data-accessor.js';
+import { failOnLeaseRefusal } from '../store/writer-lease.js';
 import {
   getReadinessDependencyBlockers,
   loadReadinessDependencyLookup,
@@ -479,11 +480,21 @@ async function recoveryInventory(root: string, accessor: DataAccessor, window?: 
  * Compute the complete session briefing.
  * Normalized Core signature: (projectRoot, params) → Result.
  * Aggregates data from all 6+ sources.
+ * @throws {LeaseUnavailableError} When a store lease holder kept a section from
+ *   being read: a briefing without its decisions or owner questions is no briefing (T15932).
  * @task T1450
  */
 export async function computeBriefing(
   projectRoot: string,
   params: SessionBriefingShowParams = {},
+): Promise<SessionBriefing> {
+  return failOnLeaseRefusal(() => composeBriefing(projectRoot, params));
+}
+
+/** Build every briefing section; each reports its own failure as a warning. */
+async function composeBriefing(
+  projectRoot: string,
+  params: SessionBriefingShowParams,
 ): Promise<SessionBriefing> {
   // T15476: these two only wait on subprocesses, so they overlap the store reads
   // below. Each is awaited, and its failure handled, where its section is built.
@@ -735,6 +746,10 @@ export async function computeBriefing(
   try {
     const { computeResumeSummary } = await import('./resume-board.js');
     resume = await computeResumeSummary(projectRoot, params.prs);
+    if (resume.crashedSessions || resume.unknownHolders) {
+      const { previewHeldWork } = await import('./orphan-recovery.js');
+      Object.assign(resume, previewHeldWork(resume, 5));
+    }
   } catch (error) {
     knowledgeWarnings.push(
       `Resume board unavailable: ${error instanceof Error ? error.message : String(error)}`,
@@ -838,24 +853,13 @@ export async function computeBriefing(
   try {
     const { buildRetrievalBundle } = await import('../memory/brain-retrieval.js');
 
-    // T9975/T11640: Resolve the CALLER's session via explicit param → identity
-    // resolution (connection-handle → CLEO_SESSION_ID → most-recent-active).
-    // `resolveCurrentSession` honours the env-named session in the engine layer
-    // before calling computeBriefing; here we prefer whatever
-    // `params.activeSessionId` was passed down, then fall back to the resolver.
-    let activeSessionObj = params.activeSessionId
+    const activeSessionObj = params.activeSessionId
       ? await (async () => {
           const sessions = await accessor.loadSessions({ id: params.activeSessionId });
           return sessions.find((s) => s.id === params.activeSessionId) ?? null;
         })()
       : await accessor.resolveCurrentSession();
-    // Display fallback (SCAN-meaning): if the resolved/pinned session is
-    // ended/missing, revert to the most-recent ACTIVE row so the briefing still
-    // surfaces *a* live session rather than an ended one.
-    if (!activeSessionObj || activeSessionObj.status !== 'active') {
-      activeSessionObj = await accessor.getActiveSession(); // get-active-session-allowed: read-only display fallback; sessionBriefing labels it `unbound` (T12500)
-    }
-    const activeSessionId = activeSessionObj?.id ?? '';
+    const activeSessionId = activeSessionObj?.status === 'active' ? activeSessionObj.id : '';
     const activePeerId =
       ((activeSessionObj as Record<string, unknown> | null)?.['activePeerId'] as
         | string
@@ -977,14 +981,15 @@ export async function computeBriefing(
   } catch {
     // Advisory only; the unit record may not exist yet.
   }
-  // T14751: one line when this store's BRAIN maintenance is overdue (never run
-  // included), failing or storeless; nothing when healthy. The unit itself is
-  // the T14750 line above, never repeated here.
+  // T14751: one line when this store's BRAIN maintenance is failing or
+  // storeless. Overdue is doctor's to note, not every session's to run (T15928).
+  // The unit itself is the T14750 line above, never repeated here.
   try {
     const { readProjectMaintainHealth, maintainHealthLine } = await import(
       '../memory/maintain-health.js'
     );
-    const line = maintainHealthLine(await readProjectMaintainHealth(projectRoot));
+    const health = await readProjectMaintainHealth(projectRoot);
+    const line = health.state === 'overdue' ? null : maintainHealthLine(health);
     if (line !== null) warnings.push(line);
   } catch (error) {
     warnings.push(

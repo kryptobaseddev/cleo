@@ -67,7 +67,7 @@ import { join, matchesGlob, resolve } from 'node:path';
 
 import type { HeavyToolResourcePlan } from '@cleocode/contracts';
 import { ExitCode } from '@cleocode/contracts/exit-codes.js';
-import { boundedExecOptions } from '@cleocode/paths';
+import { boundedExecOptions, cachedGitRead } from '@cleocode/paths';
 import { CleoError } from '../errors.js';
 import { discoveryEnv } from '../git/work-tree.js';
 import { allocateScratch, releaseScratch } from '../paths.js';
@@ -1642,7 +1642,7 @@ export const MAX_UNTRACKED_HASH_BYTES = 5 * 1024 * 1024;
  * @task T12958
  */
 export async function captureTreeHash(root: string): Promise<string | null> {
-  return (await captureTree(root)).tree;
+  return cachedGitRead(root, 'tree', async () => (await captureTree(root)).tree);
 }
 
 /**

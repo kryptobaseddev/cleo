@@ -26,12 +26,26 @@ import {
   applySessionEndHook,
   applyStopDispatch,
   excludeLocalSettingsFromGit,
+  installQuestionObservers,
   isStopDispatchHookObject,
+  LEGACY_OWNER_PARK_COMMAND,
   LEGACY_SESSION_END_STOP_COMMAND,
+  NATIVE_OWNER_ANSWER_COMMAND,
+  NATIVE_OWNER_PARK_COMMAND,
+  NATIVE_OWNER_WAIT_COMMAND,
+  NATIVE_PROMPT_WAIT_COMMAND,
   sessionEndHookObject,
   stopDispatchHookObject,
 } from '../shared/heavy-command-hook-install.js';
 import { appendHookEntry, hookMap, isPlainObject, projectClaudeSettingsPath } from './paths.js';
+
+export {
+  MISSING_OWNER_CLI,
+  NATIVE_OWNER_ANSWER_COMMAND,
+  NATIVE_OWNER_PARK_COMMAND,
+  NATIVE_OWNER_WAIT_COMMAND,
+  NATIVE_PROMPT_WAIT_COMMAND,
+} from '../shared/heavy-command-hook-install.js';
 
 /**
  * The `Stop` hook command: the one Stop dispatcher (T13796): a live goal
@@ -61,6 +75,11 @@ export const NATIVE_NEXUS_HOOK_COMMAND =
 /** Every command {@link ClaudeCodeHookProvider.registerNativeHooks} writes, and alone may remove. */
 const NATIVE_HOOK_COMMANDS: ReadonlySet<string> = new Set([
   NATIVE_STOP_HOOK_COMMAND,
+  LEGACY_OWNER_PARK_COMMAND,
+  NATIVE_OWNER_PARK_COMMAND,
+  NATIVE_OWNER_ANSWER_COMMAND,
+  NATIVE_OWNER_WAIT_COMMAND,
+  NATIVE_PROMPT_WAIT_COMMAND,
   NATIVE_SESSION_END_HOOK_COMMAND,
   LEGACY_NATIVE_STOP_HOOK_COMMAND,
   NATIVE_OBSERVE_HOOK_COMMAND,
@@ -225,15 +244,18 @@ export class ClaudeCodeHookProvider implements AdapterHookProvider {
       // T13796: one Stop hook, folding in the separate ask-enforce and old session-end hooks.
       const stopChanged = applyStopDispatch(hooks, 'claude-code', true);
       const endChanged = applySessionEndHook(hooks, true);
-      if (!fresh) return stopChanged || endChanged;
-      appendHookEntry(hooks, 'PostToolUse', {
-        matcher: 'Write|Edit',
-        hooks: [
-          { type: 'command', command: NATIVE_OBSERVE_HOOK_COMMAND },
-          { type: 'command', command: NATIVE_NEXUS_HOOK_COMMAND },
-        ],
-      });
-      return true;
+      if (fresh) {
+        appendHookEntry(hooks, 'PostToolUse', {
+          matcher: 'Write|Edit',
+          hooks: [
+            { type: 'command', command: NATIVE_OBSERVE_HOOK_COMMAND },
+            { type: 'command', command: NATIVE_NEXUS_HOOK_COMMAND },
+          ],
+        });
+      }
+      // Both fresh installs and upgrades append after the existing file hooks.
+      const waitChanged = installQuestionObservers(hooks);
+      return fresh || stopChanged || endChanged || waitChanged;
     });
     if (wrote) excludeLocalSettingsFromGit(projectDir);
   }

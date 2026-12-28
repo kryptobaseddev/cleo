@@ -11,7 +11,7 @@
  */
 
 import type { WorktreeRecoverySummary } from '../doctor.js';
-import type { LeadDirective } from '../resume.js';
+import type { LeadDirective, LeadOutsideHolds } from '../resume.js';
 import type { Session, SessionStartResult } from '../session.js';
 import type { MemoryCompactHit, RetrievalBundle } from './memory.js';
 
@@ -55,7 +55,23 @@ export interface SessionStatusParams {
  */
 export interface SessionStatusResult {
   /** Evidence identifying the caller, omitted for an explicit selection or an unbound read. */
-  bindingSource?: 'connection' | 'env' | 'terminal' | 'agent' | 'seat' | 'mailbox';
+  bindingSource?:
+    | 'connection'
+    | 'env'
+    | 'terminal'
+    | 'agent'
+    | 'seat'
+    | 'mailbox'
+    | 'worktree'
+    | 'conversation'
+    | 'pane'
+    | 'harness';
+  /** No session belongs to this caller. */
+  unbound?: true;
+  /** Unbound, while another caller's session is active in the project. */
+  otherSessionActive?: true;
+  /** How to establish a binding before attempting a write. */
+  fix?: string;
   /** True when the selected session is active. */
   hasActiveSession: boolean;
   /** On explicit reads, the caller's own session ID, or null when unbound. */
@@ -897,12 +913,33 @@ export interface SessionBackgroundJobStatus extends SessionBackgroundJob {
   state: 'running' | 'gone' | 'unknown';
   /** Evidence that the original process is gone. */
   goneReason: 'reboot' | 'exited' | 'pid-reused' | null;
+  /** Why an `unknown` state is not settled, when the pid itself is alive (T16097). */
+  unknownReason?: string;
   /**
    * `true` when the job's command or restart hint names a session scratchpad
    * or temp directory, which a reboot or temp cleanup deletes: move the script
    * into the project before relying on the restart (T14996).
    */
   nonDurable: boolean;
+}
+
+/**
+ * What a job read may show without its launch arguments, restart hint or log paths.
+ * The optional fields are set for a job on hold only (T16039).
+ */
+export interface SessionJobInspection
+  extends Pick<
+      SessionBackgroundJobStatus,
+      'id' | 'purpose' | 'pid' | 'sessionId' | 'state' | 'goneReason' | 'nonDurable' | 'restartHold'
+    >,
+    Partial<
+      Pick<
+        SessionBackgroundJobStatus,
+        'unknownReason' | 'kind' | 'owner' | 'target' | 'host' | 'remoteId' | 'registeredAt'
+      >
+    > {
+  /** Lifts the hold once its reason no longer applies. Never starts the job. */
+  releaseCommand?: string;
 }
 
 /** Local job recovery status from a single registry snapshot. */
@@ -931,6 +968,12 @@ export interface SessionRegisteredJobs {
  * background jobs whose process is gone (T14923).
  */
 export type SessionResumeResult = Session & {
+  /** Last focused task and an independent lease observation. An unavailable read is unknown. */
+  focusClaim?: {
+    taskId: string;
+    state: import('./tasks.js').TasksClaimShowResult['callerState'];
+    check: string;
+  };
   /** Job counts and explicit restart holds from this project. */
   registeredJobs?: SessionRegisteredJobs;
   /**
@@ -1091,24 +1134,7 @@ export interface SessionLintResult {
  */
 export type SessionOps = {
   /** Local inspection excludes command lines, server arguments and restart hints. */
-  readonly 'job.list': readonly [
-    { id?: string; gone?: boolean },
-    {
-      jobs: Array<
-        Pick<
-          SessionBackgroundJobStatus,
-          | 'id'
-          | 'purpose'
-          | 'pid'
-          | 'sessionId'
-          | 'state'
-          | 'goneReason'
-          | 'nonDurable'
-          | 'restartHold'
-        >
-      >;
-    },
-  ];
+  readonly 'job.list': readonly [{ id?: string; gone?: boolean }, { jobs: SessionJobInspection[] }];
   /** Withhold recovery suggestions until the condition has been checked. */
   readonly 'job.hold': readonly [
     { id: string; reason: string },
@@ -1119,8 +1145,20 @@ export type SessionOps = {
     { id: string; holdId: string },
     { id: string; released: string },
   ];
-  /** Every standing directive with its state, superseded and retired ones included (T15642). */
-  readonly 'directive.list': readonly [{ taskId?: string }, { directives: LeadDirective[] }];
+  /**
+   * Every standing directive with its state, superseded and retired ones included (T15642),
+   * then every STOP and HOLD in the notes of that task, or of the lead's roots (T15688).
+   */
+  readonly 'directive.list': readonly [
+    { taskId?: string },
+    {
+      directives: LeadDirective[];
+      /** Unretired holds outside the lead's roots. `directives` has none of them. */
+      outside?: LeadOutsideHolds;
+      /** Tasks whose notes could not all be read, so their holds are unknown. */
+      unreadableTasks?: string[];
+    },
+  ];
   /** Record a standing directive on a root task. */
   readonly 'directive.add': readonly [
     { text: string; taskId?: string },
@@ -1131,7 +1169,7 @@ export type SessionOps = {
     { id: string; text: string; reason?: string },
     { directive: LeadDirective; superseded: LeadDirective },
   ];
-  /** Withdraw a current directive; it stays recorded as retired. */
+  /** Withdraw a current directive or one task note's hold (`<taskId>#<note>`); it stays recorded as retired. */
   readonly 'directive.retire': readonly [
     { id: string; reason: string },
     { directive: LeadDirective },

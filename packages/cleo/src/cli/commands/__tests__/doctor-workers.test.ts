@@ -13,6 +13,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 const core = vi.hoisted(() => ({ inspectCrashWorkers: vi.fn() }));
 const paths = vi.hoisted(() => ({
   getProjectRoot: vi.fn(() => '/worktree/T15780'),
+  resolveCleoDir: vi.fn(() => '/repo/.cleo'),
   resolveStoreOwnerRoot: vi.fn(() => '/repo'),
 }));
 const orca = vi.hoisted(() => ({ activeWorkers: vi.fn() }));

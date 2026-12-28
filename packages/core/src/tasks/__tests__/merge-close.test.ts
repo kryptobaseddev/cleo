@@ -29,6 +29,7 @@ import type {
   AcceptanceGateResult,
   EvidenceAtom,
   GhPrViewPayload,
+  LifecycleEnforcementMode,
   MergeSweepReclaimedLock,
   MergeSweepResult,
   ReviewVerdict,
@@ -45,9 +46,13 @@ import { createTestDb, type TestDbEnv } from '../../store/__tests__/test-db-help
 import { createOperationExecutionContext } from '../../store/background-ops.js';
 import { withLockSync } from '../../store/lock.js';
 import { resetDbState } from '../../store/sqlite.js';
+import { validateGateVerify } from '../../validation/engine-ops.js';
 import { addTask } from '../add.js';
+import { recordClosureWaiver } from '../closure-waiver.js';
 import { createTaskCommandContext } from '../command-context.js';
+import { completeTaskStrict } from '../complete.js';
 import { deriveTaskEvidence } from '../done-plan.js';
+import { composeGateEvidence } from '../evidence.js';
 import { previewTaskGates } from '../gate-preview.js';
 import { type GateCacheEntry, gateInputsHash } from '../gate-result-cache.js';
 import {
@@ -73,6 +78,7 @@ import {
   MERGE_SWEEP_INTERVAL_MS,
   MERGE_SWEEP_LOCK_STALE_MS,
   MERGE_SWEEP_MAX_PAGES,
+  MERGE_SWEEP_MAX_RUN_MS,
   MERGE_SWEEP_PR_LIMIT,
   MERGE_WAITING_MAX_AGE_MS,
   type MergeCloseDeps,
@@ -88,7 +94,7 @@ import {
   sweepRegisteredProjects,
 } from '../merge-close.js';
 import { reqAdd } from '../req.js';
-import { REVIEW_VERDICT_ACTION } from '../review-verdict.js';
+import { localReviewBlocker, REVIEW_VERDICT_ACTION } from '../review-verdict.js';
 import { proveTypedGatesByCi, readTestResultsArtifacts } from '../typed-gate-ci.js';
 
 vi.mock('node:child_process', async (importOriginal) => {
@@ -99,6 +105,14 @@ vi.mock('node:child_process', async (importOriginal) => {
 let env: TestDbEnv;
 const HOUR = 60 * 60_000;
 let root: string;
+
+function git(cwd: string, ...args: string[]): string {
+  return execFileSync('git', ['-c', 'user.name=T', '-c', 'user.email=t@e.x', ...args], {
+    cwd,
+    encoding: 'utf-8',
+    stdio: ['ignore', 'pipe', 'ignore'],
+  }).trim();
+}
 
 beforeEach(async () => {
   env = await createTestDb();
@@ -338,12 +352,6 @@ describe('merge-tree typed-gate cache (T14596)', () => {
     'missing-input-merge',
     'missing-input-changed',
   ])('after main advances, judges the %s pass against the merge inputs', async (source) => {
-    const git = (cwd: string, ...args: string[]): string =>
-      execFileSync('git', ['-c', 'user.name=T', '-c', 'user.email=t@e.x', ...args], {
-        cwd,
-        encoding: 'utf-8',
-        stdio: ['ignore', 'pipe', 'ignore'],
-      }).trim();
     git(root, 'init', '-q', '-b', 'main');
     writeFileSync(join(root, '.gitignore'), '.cleo/\n.cleo-home/\ngate-checkout/\n');
     writeFileSync(join(root, 'check.mjs'), 'process.exit(0);\n');
@@ -843,6 +851,196 @@ describe('receipt without a task store (T14101)', () => {
 });
 
 describe('sweep closes the tasks a merged PR names (T14101)', () => {
+  async function verifiedDocsTask(mode: LifecycleEnforcementMode = 'strict', enabled = true) {
+    writeFileSync(
+      join(env.cleoDir, 'config.json'),
+      JSON.stringify({
+        enforcement: { session: { requiredForMutate: false }, acceptance: { mode: 'off' } },
+        lifecycle: { mode },
+        verification: { enabled, requiredGates: ['implemented'] },
+      }),
+    );
+    git(root, 'init', '-q', '-b', 'main');
+    git(root, 'commit', '--allow-empty', '-qm', 'base');
+    const id = await seedTask(['Document the change in README.md']);
+    git(root, 'switch', '-qc', `task/${id}`);
+    writeFileSync(join(root, 'README.md'), 'Documented change\n');
+    git(root, 'add', 'README.md');
+    git(root, 'commit', '-qm', `${id} document change`);
+    const head = git(root, 'rev-parse', 'HEAD');
+    const verified = await validateGateVerify(root, {
+      taskId: id,
+      gate: 'implemented',
+      evidence: `commit:${head};files:README.md;satisfies:${id}#AC1`,
+    });
+    expect(verified.success, JSON.stringify(verified)).toBe(true);
+    git(root, 'switch', '-q', 'main');
+    git(root, 'merge', '--no-ff', '-qm', 'merge docs', `task/${id}`);
+    const merge = git(root, 'rev-parse', 'HEAD');
+    // Only the GitHub reads are stubbed. Exercise real --pr derivation, planning and completion.
+    const changes = await import('../change-set.js');
+    const derive = changes.deriveTaskChangeSet;
+    const lookup = vi.spyOn(changes, 'deriveTaskChangeSet').mockImplementation((input) =>
+      derive(input, {
+        listMergedPrs: async () => ({ ok: true, prs: [] }),
+        viewPr: async () => null,
+        resolvePr: async (prNumber) =>
+          prNumber === 998
+            ? { ok: false, codeName: 'E_EVIDENCE_TESTS_FAILED', reason: 'Missing checks' }
+            : {
+                ok: true,
+                prNumber,
+                mergeCommitSha: merge,
+                headRefOid: head,
+                mergedAt: '2026-10-28T10:00:00Z',
+                successCount: 1,
+                totalChecks: 1,
+                cacheHit: false,
+                title: 'Docs',
+                body: prNumber === 42 ? `Closes: ${id} AC1` : 'Closes: T99999 AC1',
+                headRefName: 'docs',
+                changedPaths: ['README.md'],
+                changedFileCount: 1,
+              },
+      }),
+    );
+    return { id, head, merge, lookup };
+  }
+
+  it('T15832: a task citation on PR evidence proves no criterion was reviewed', async () => {
+    const id = await seedTask(['first criterion', 'second criterion', 'third criterion']);
+    const task = (await env.accessor.loadSingleTask(id))!;
+    const atom: EvidenceAtom = {
+      kind: 'pr',
+      taskId: id,
+      citesTask: true,
+      prNumber: 42,
+      headSha: 'a'.repeat(40),
+      mergeCommitSha: 'b'.repeat(40),
+      mergedAt: '2026-10-28T10:00:00Z',
+      successCount: 1,
+      totalChecks: 1,
+    };
+    task.verification = {
+      passed: true,
+      round: 1,
+      gates: { implemented: true },
+      lastAgent: null,
+      lastUpdated: null,
+      failureLog: [],
+      evidence: { implemented: composeGateEvidence([atom], 'author') },
+    };
+    const rows = await env.accessor.getAcRows(id);
+    const blocker = await localReviewBlocker(root, env.accessor, task, rows);
+    expect(blocker?.code).toBe('review-required');
+    for (const ac of ['AC1', 'AC2', 'AC3']) expect(blocker?.message).toContain(`${ac}: no verdict`);
+  });
+
+  it('T15832: advisory mode still accepts commit evidence with verification enabled', async () => {
+    const { id, lookup } = await verifiedDocsTask('advisory');
+    try {
+      const plan = await deriveTaskEvidence(id, { projectRoot: root, cwd: root });
+      expect.soft(plan.blockers.map((b) => b.code)).not.toContain('review-required');
+      expect(await completeTaskStrict(root, id)).toMatchObject({ success: true });
+    } finally {
+      lookup.mockRestore();
+    }
+  });
+
+  it('T15832: strict mode requires review even with verification disabled', async () => {
+    const { id, lookup } = await verifiedDocsTask('strict', false);
+    try {
+      const plan = await deriveTaskEvidence(id, { projectRoot: root, cwd: root });
+      expect.soft(plan.blockers.map((b) => b.code)).toContain('review-required');
+      expect(await completeTaskStrict(root, id)).toMatchObject({
+        success: false,
+        error: { fix: expect.stringContaining('cleo review verdict local') },
+      });
+    } finally {
+      lookup.mockRestore();
+    }
+  });
+
+  it('T15832: --pr with an unrelated green merge cannot replace local review', async () => {
+    const { id, merge, lookup } = await verifiedDocsTask();
+    try {
+      const plan = await deriveTaskEvidence(id, { projectRoot: root, cwd: root, prNumber: 999 });
+      expect(plan.changeSet).toMatchObject({
+        source: 'pr',
+        prNumber: 999,
+        mergeCommitSha: merge,
+        candidates: [],
+      });
+      expect.soft(plan.blockers.map((b) => b.code)).toContain('review-required');
+      expect(await completeTaskStrict(root, id, { prNumber: 999 })).toMatchObject({
+        success: false,
+        error: { fix: expect.stringContaining('cleo review verdict local') },
+      });
+      expect((await env.accessor.loadSingleTask(id))?.status).not.toBe('done');
+    } finally {
+      lookup.mockRestore();
+    }
+  });
+
+  it('T15832: a pr-unverified waiver clears provenance only and still needs local review', async () => {
+    const { id, lookup } = await verifiedDocsTask();
+    try {
+      await recordClosureWaiver(
+        {
+          taskId: id,
+          gate: 'pr-unverified',
+          approvedBy: 'another name',
+          recordedBy: 'author',
+          reason: 'No required checks were found for this PR.',
+          prNumber: 998,
+          blockerCodes: async () => ['pr-unverified'],
+        },
+        root,
+        env.accessor,
+      );
+      expect(await completeTaskStrict(root, id)).toMatchObject({
+        success: false,
+        error: { fix: expect.stringContaining('cleo review verdict local') },
+      });
+    } finally {
+      lookup.mockRestore();
+    }
+  });
+
+  it('T15832: a reviewed PR closes with its pre-merge commit evidence intact', async () => {
+    const { id, head, merge, lookup } = await verifiedDocsTask();
+    const { deps } = fakeDeps([
+      { ...pr(42, `Closes: ${id} AC1`), headRefOid: head, mergeCommitSha: merge },
+    ]);
+    try {
+      await env.accessor.appendLog({
+        action: REVIEW_VERDICT_ACTION,
+        taskId: id,
+        actor: 'reviewer',
+        details: verdict(id, 42, 'AC1', head, 'met'),
+      });
+      const plan = await deriveTaskEvidence(id, { projectRoot: root, cwd: root, prNumber: 42 });
+      expect(plan.ready, JSON.stringify(plan.blockers)).toBe(true);
+      const swept = await sweepMergedClosures(
+        root,
+        { force: true, prNumbers: [42] },
+        {
+          ...deps,
+          record: defaultMergeCloseDeps.record,
+          complete: defaultMergeCloseDeps.complete,
+        },
+      );
+      expect(swept.closed, JSON.stringify(swept.prs)).toEqual([id]);
+      const closed = await env.accessor.loadSingleTask(id);
+      expect(closed?.status).toBe('done');
+      expect(closed?.verification?.evidence?.implemented?.atoms).toContainEqual(
+        expect.objectContaining({ kind: 'commit', sha: head }),
+      );
+    } finally {
+      lookup.mockRestore();
+    }
+  });
+
   it('green CI and every criterion mapped: records, completes and audits', async () => {
     const id = await seedTask(['first criterion', 'second criterion']);
     const { deps, calls } = fakeDeps([pr(10, `Closes: ${id} AC1,AC2`)]);
@@ -862,6 +1060,30 @@ describe('sweep closes the tasks a merged PR names (T14101)', () => {
       acs: ['AC1', 'AC2'],
     });
     expect(existsSync(join(root, '.cleo', 'merge-sweep.json'))).toBe(true);
+  });
+
+  it('T15876: closes beside another agent’s active session, and not as that session', async () => {
+    const id = await seedTask(['only criterion']);
+    const { createSession } = await import('../../store/session-store.js');
+    await createSession(
+      {
+        id: 'ses_20260101000000_aaaaaa',
+        name: 'lead',
+        status: 'active',
+        scope: { type: 'global' },
+        taskWork: { taskId: null, setAt: null },
+        startedAt: new Date().toISOString(),
+        agentHandle: 'lead',
+      },
+      root,
+    );
+    const { deps, calls } = fakeDeps([pr(10, `Closes: ${id} AC1`)]);
+    const result = await sweepMergedClosures(root, { force: true }, deps);
+    expect(result.closed).toEqual([id]);
+    expect(calls.complete).toEqual([id]);
+    const rows = await mergeRows(id);
+    expect(rows).toHaveLength(1);
+    expect(JSON.stringify(rows)).not.toContain('ses_20260101000000_aaaaaa');
   });
 
   it('T14696: a flake stand-in closes through applyDirective, and the closed reason names the proving PR', async () => {
@@ -3146,6 +3368,43 @@ describe('re-review fixes (#2555 at d95a2597c)', () => {
     expect(lockHolds(lockPath(), token)).toBe(false);
     release?.();
     expect(readFileSync(lockPath(), 'utf-8')).toBe('someone-else');
+  });
+
+  it('T15915: slow retries leave time to judge PRs and drain the backlog across sweeps', async () => {
+    const id = await seedTask(['only criterion']);
+    const ready = pr(2, `Closes: ${id} AC1`);
+    const { deps, world } = fakeDeps([ready]);
+    const path = join(root, '.cleo', 'merge-sweep.json');
+    const waiting = Array.from({ length: 316 }, (_, i) => i + 1);
+    writeFileSync(path, JSON.stringify({ waiting }));
+    const viewed: number[] = [];
+    const slow: MergeCloseDeps = {
+      ...deps,
+      listMergedPrs: async () => [],
+      viewPr: async (_, n) => {
+        viewed.push(n);
+        world.now += 1000;
+        if (n === 1) return null;
+        return n === 2 ? ready : pr(n, 'no task');
+      },
+    };
+    const start = world.now;
+    const first = await sweepMergedClosures(root, { force: true }, slow);
+    expect(first.closed, `${viewed.length} reads before judging`).toEqual([id]);
+    expect(world.now - start).toBeLessThan(MERGE_SWEEP_MAX_RUN_MS);
+    const pending = JSON.parse(readFileSync(path, 'utf-8')).waiting;
+    expect(Object.keys(pending)).toHaveLength(waiting.length - viewed.length + 1);
+    expect(Date.parse(pending[1].nextAt)).toBeGreaterThan(Date.parse(pending[316].nextAt));
+    expect(pending[316].firstAt).toBe(new Date(start).toISOString());
+
+    // Even when #1 is due again, untouched entries get the next turn.
+    const count = viewed.length;
+    world.now += HOUR;
+    await sweepMergedClosures(root, { force: true }, slow);
+    expect(viewed[count]).toBe(count + 1);
+    const rest = JSON.parse(readFileSync(path, 'utf-8')).waiting;
+    expect(rest[316]).toEqual(pending[316]);
+    expect(Object.keys(rest).length).toBeLessThan(Object.keys(pending).length);
   });
 
   it('a sweep past its run cap carries the rest on the waiting list', async () => {

@@ -234,7 +234,7 @@ export const COMMAND_TOOL_INDEX: readonly CommandToolIndexEntry[] = [
   {
     name: 'claim',
     description:
-      "Take, renew (--renew) or override (--take-over expired or closed holder, --force-claim live holder) your session's leased claim on a task",
+      "Take, renew (--renew) or override (--take-over expired lease or ended or dead holder, --force-claim live holder) your session's leased claim on a task",
     dispatches: ['tasks.claim', 'tasks.claim.show'],
     load: async () => (await import('../commands/claim.js')).claimCommand as CommandDef,
   },
@@ -884,7 +884,7 @@ export const COMMAND_TOOL_INDEX: readonly CommandToolIndexEntry[] = [
   {
     name: 'goal',
     description:
-      'Draft a goal/v1 contract from task ACs, review and start it, close a run, install CLEO Goal or show status.',
+      'Draft a goal/v1 contract from task ACs, review and start it, close a run, install CLEO Goal, show status or manage durable external waits.',
     dispatches: [],
     load: async () => (await import('../commands/goal.js')).goalCommand as CommandDef,
   },
@@ -1058,7 +1058,15 @@ export const COMMAND_TOOL_INDEX: readonly CommandToolIndexEntry[] = [
   {
     name: 'llm',
     description: 'Manage LLM credentials, role profiles, and resolver diagnostics',
-    dispatches: ['llm.add'],
+    dispatches: [
+      'llm.add',
+      'llm.list',
+      'llm.profile',
+      'llm.remove',
+      'llm.test',
+      'llm.use',
+      'llm.whoami',
+    ],
     load: async () => (await import('../commands/llm.js')).llmCommand as CommandDef,
   },
   {
@@ -1084,7 +1092,7 @@ export const COMMAND_TOOL_INDEX: readonly CommandToolIndexEntry[] = [
   {
     name: 'maintain',
     description:
-      'Run one bounded BRAIN maintenance pass across every registered project: per store, take its dream lock, shared with every dream entry (a concurrent run skips it with E_MAINTAIN_LOCKED), record an attempt row before any change, run the reversible consolidation and close the attempt with success or a named failure. Never deletes from synced tables and never runs brain compact or purges.',
+      'Check every registered project: its store can be read and is at its current schema. Changes no memory; this is what the scheduler runs. With --consolidate, run one bounded BRAIN maintenance pass instead: per store, take its dream lock, shared with every dream entry (a concurrent run skips it with E_MAINTAIN_LOCKED), record an attempt row before any change, run the reversible consolidation and close the attempt with success or a named failure. Never deletes from synced tables and never runs brain compact or purges.',
     dispatches: [],
     load: async () => (await import('../commands/maintain.js')).maintainCommand as CommandDef,
   },
@@ -1112,6 +1120,9 @@ export const COMMAND_TOOL_INDEX: readonly CommandToolIndexEntry[] = [
     description:
       'BRAIN memory operations (patterns, learnings, decisions — use decision-store/-find for architectural decisions; usage-report for explicit application)',
     dispatches: [
+      'memory.backfill.approve',
+      'memory.backfill.rollback',
+      'memory.backfill.run',
       'memory.code.auto-link',
       'memory.code.for-memory',
       'memory.code.links',
@@ -1119,6 +1130,8 @@ export const COMMAND_TOOL_INDEX: readonly CommandToolIndexEntry[] = [
       'memory.decision.find',
       'memory.decision.get',
       'memory.decision.store',
+      'memory.diary',
+      'memory.diary.write',
       'memory.digest',
       'memory.doctor',
       'memory.fetch',
@@ -1133,14 +1146,19 @@ export const COMMAND_TOOL_INDEX: readonly CommandToolIndexEntry[] = [
       'memory.graph.trace',
       'memory.learning.find',
       'memory.learning.store',
+      'memory.lesson.replace',
+      'memory.lesson.retire',
+      'memory.lessons',
       'memory.link',
       'memory.llm-status',
       'memory.observe',
       'memory.pattern.find',
       'memory.pattern.store',
       'memory.pending-verify',
+      'memory.precompact-flush',
       'memory.reason.similar',
       'memory.reason.why',
+      'memory.recent',
       'memory.search.hybrid',
       'memory.timeline',
       'memory.usage.report',
@@ -1505,7 +1523,7 @@ export const COMMAND_TOOL_INDEX: readonly CommandToolIndexEntry[] = [
   {
     name: 'review',
     description:
-      'Independent per-criterion PR review by a non-author, bound to the PR head (packet | verdict | add | check | request | dispatch | link | refresh | links)',
+      'Independent per-criterion review by a non-author, bound to a PR head or local evidence (packet | verdict | add | check | request | dispatch | link | refresh | links)',
     dispatches: [],
     load: async () => (await import('../commands/review.js')).reviewCommand as CommandDef,
   },
@@ -1578,7 +1596,7 @@ export const COMMAND_TOOL_INDEX: readonly CommandToolIndexEntry[] = [
   {
     name: 'service',
     description: 'Connect, list, revoke, and inspect service-vault credentials (github, google, …)',
-    dispatches: [],
+    dispatches: ['service.connect', 'service.list', 'service.revoke', 'service.status'],
     load: async () => (await import('../commands/service.js')).serviceCommand as CommandDef,
   },
   {

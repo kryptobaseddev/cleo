@@ -400,6 +400,8 @@ export interface ResumeTask {
   spawn: string | null;
   /** Read the current lease before taking any action on this paused task. */
   checkClaim?: string;
+  /** Renew the original holder's lapsed lease without changing authorship. */
+  renewClaim?: string;
 }
 
 /** Open-work rollup for one epic, with completion over ALL its descendants. */
@@ -492,6 +494,8 @@ export interface ResumeRespawn {
   spawn: string | null;
   /** Read-only retry if ownership needs confirmation. */
   checkClaim?: string;
+  /** Renew the original holder's lapsed lease without changing authorship. */
+  renewClaim?: string;
 }
 
 /**
@@ -580,6 +584,62 @@ export interface ResumeOrphanSession {
   continuation: SessionContinuation | null;
   /** The one command that claims every task in {@link claims} for the caller. */
   adopt: string;
+}
+
+/**
+ * Sessions proven gone that still have unfinished tasks to adopt (T15912),
+ * whether or not CLEO closed them yet. A live session, or one nothing proves
+ * gone, is never listed. Reading this adopts, ends and claims nothing.
+ */
+export interface ResumeCrashedSessions {
+  /** All of them, however many `sessions` shows. Null when the check failed. */
+  count: number | null;
+  /** Newest first, cut to what the surface has room for. */
+  sessions: {
+    sessionId: string;
+    /** Unfinished tasks it left. */
+    tasks: string[];
+    /** Tasks beyond the ones shown. */
+    moreTasks?: number;
+    /** The command that claims them for the caller. It checks the session is gone first. */
+    adopt?: string;
+    /** Instead of `adopt` inside the grace window: how recently it was active, and until when to wait. */
+    wait?: string;
+    /** Instead of `adopt` when the caller already resolves to this session: continues it. */
+    resume?: string;
+  }[];
+  /** Set while another live session leads: that lead decides who runs these commands. */
+  leadDecides?: string;
+  /** The read-only command that prints every session and task. */
+  read: string;
+}
+
+/**
+ * Sessions holding unfinished tasks that nothing proves live or gone (T15912),
+ * such as a spawned worker that recorded no process. Not a claim that they crashed.
+ */
+export interface ResumeUnknownHolders {
+  /** All of them, however many `holders` shows. */
+  count: number;
+  /** Those with a lapsed lease first, then the most recently active. Cut to the room there is. */
+  holders: {
+    sessionId: string;
+    /** When the session was last active (ISO-8601), null when its row is missing. */
+    lastActivity: string | null;
+    tasks: {
+      id: string;
+      /** The audited take-over, present only once the store would allow it. */
+      takeOver?: string;
+      /** Otherwise when the lease lapses (ISO-8601). */
+      leaseUntil?: string;
+    }[];
+    /** Tasks beyond the ones shown. */
+    moreTasks?: number;
+  }[];
+  /** Set while another live session leads: that lead decides who runs these commands. */
+  leadDecides?: string;
+  /** The read-only command that prints every holder and task. */
+  read: string;
 }
 
 /**
@@ -764,6 +824,38 @@ export interface ResumeLeadHandoff {
   readonly savedNextAction: string;
   /** Read-only prose separated from a legacy PR instruction after checking the original note. */
   readonly historicalContext?: string;
+  /** Subsequent directions, separate from both the action and verified PR evidence. */
+  readonly nextQueue?: LeadQueueItem[];
+}
+
+/** One subsequent PR mentioned in prose. A reported short head is never a verified revision. */
+export interface LeadQueueItem {
+  prNumber: number;
+  head?: string;
+  /** Original entry, including punctuation and conditions. */
+  text: string;
+}
+
+/** Original direction for inspection only. No inferred PR is authorized by this record. */
+export interface AmbiguousDirection {
+  /** Verbatim unless clipped, in which case read returns the complete original note. */
+  text: string;
+  /** The direction exceeded the response budget and only a preview is shown. */
+  clipped?: true;
+  boundPr: number;
+  /** Revision recorded on the checkpoint, even if the live head has moved. */
+  boundHead: string;
+  namedPrs: number[];
+  /** Candidate instruction, never an executable action. */
+  actionText?: string;
+  queue?: Pick<LeadQueueItem, 'prNumber' | 'head'>[];
+  constraints?: string[];
+  /** Original note selector when the direction or its derived details did not fit. */
+  read?: string;
+  /** Omitted while another lead holds the seat. */
+  confirmCommand?: string;
+  /** Set instead while another lead holds the seat: who can settle this, and how (T15916). */
+  settledBy?: string;
 }
 
 /**
@@ -793,6 +885,35 @@ export interface ResumeTaskHandoff extends Pick<ResumeLeadHandoff, 'blockers' | 
 
 /** A checked local observation, with the original PR encoding preserved. */
 export type ResumeLeadCheckpoint = ResumeLeadHandoff | ResumeTaskHandoff;
+
+/** A saved PR against GitHub now (T15916). Open and still at the saved head are separate facts. */
+export interface ResumeSavedPr {
+  number: number;
+  /** Its state on GitHub now. Says nothing about its revision. */
+  onGitHub: 'open' | 'merged' | 'closed' | 'not-open' | 'unknown';
+  revision: 'saved-head' | 'moved since the checkpoint' | 'unknown';
+  /** The head when the checkpoint was saved. Never evidence of the current one. */
+  oldSha: string;
+  /** The head now, when it differs. */
+  newSha?: string;
+  /** The saved action names this PR: recheck it before acting. */
+  actionDependsOnIt?: boolean;
+}
+
+/** A saved handoff whose evidence no longer matches (T15916). Shown and marked, never verified. */
+export interface ResumeSavedHandoff {
+  warning: 'Not verified. Recheck before acting.';
+  recheck: 'cleo session board --lead --prs';
+  savedNextAction?: string;
+  blockers?: readonly string[];
+  /** Set instead of the action and blockers when the visible saved note already carries them. */
+  shownAt?:
+    | '/roots/0/note'
+    | '/roots/0/history/historicalCheckpoint'
+    | '/roots/0/queueRead/historical';
+  /** The action's PR, then each other saved PR not at its saved head. */
+  prs?: ResumeSavedPr[];
+}
 
 /** One task note as the lead resume shows it (T15646). A cut note names the read that returns it whole. */
 export interface ResumeLeadNote {
@@ -883,6 +1004,21 @@ export interface ResumeLeadChecks {
   unknown: number[];
 }
 
+/** A competing local conversation. Bindings distinguish copies of one session without revealing provider tokens. */
+export interface DuplicateSession {
+  role: string;
+  holder: string;
+  duplicate: string;
+  holderBinding?: string;
+  duplicateBinding?: string;
+}
+
+/** Bounded diagnostics for competing role or goal bindings. Only the holder can act. */
+export interface DuplicateSessionReport {
+  duplicateSessions?: DuplicateSession[];
+  moreDuplicates?: { count: number; read: string };
+}
+
 /**
  * What `cleo resume` leads with when the project's continuation root holds a
  * typed handoff (T15646), from any session, bound or not: the saved action,
@@ -891,16 +1027,61 @@ export interface ResumeLeadChecks {
  * Nothing is left out without an `omitted` entry. Evidence only: it never grants
  * the lead role.
  */
-export interface ResumeLeadView {
+export interface ResumeLeadView extends DuplicateSessionReport {
+  /** Descendants updated since the checkpoint second, newest first. Read the named tasks for evidence only. */
+  reviewChildTasks?: { ids: string[]; more?: true } | 'incomplete';
+  /** Last local project transfer when space permits. A restore is always unverified here. */
+  cloud?: string;
   /**
-   * First when another live session holds the lead seat: names it and marks this view
-   * read-only. Every command in the view is then a read.
+   * First when another session holds the seat or the lead mailbox is unbound.
+   * The view is read-only: every command in it is a read, except those under
+   * `crashedSessions` and `unknownHolders`, and `newCheckpoint`, which is the lead's. Reclaim guidance does not authorize transfer.
    */
   notice?: string;
+  /** Crashed sessions whose unfinished tasks wait to be adopted, whoever leads (T15912). */
+  crashedSessions?: ResumeCrashedSessions;
+  /** Holders of unfinished tasks whose liveness is unknown (T15912). */
+  unknownHolders?: ResumeUnknownHolders;
+  /** Unretired holds in `holds` that the saved action does not name: check them first (T15717). */
+  holdsCheck?: string;
+  /** Every unretired hold in the notes of the lead's tasks: the board's number (T15688). */
+  holdsTotal?: number;
+  /** Counts the holds on all other tasks. They never change `status` (T15688). */
+  outsideHolds?: string;
+  /** Holds the saved handoff or a later command retired (T15717). */
+  retiredHolds?: ResumeRetiredHolds;
   /** The saved instruction, absent when the text conflicts with the checkpoint target. */
   savedNextAction?: string;
+  /** The saved PR merged or closed: which, and the command its lead saves a new checkpoint with. */
+  newCheckpoint?: string;
+  /** Open decisions across sessions. A failed read has a null count. */
+  pendingQuestions?: { count: number | null; read: string };
+  /**
+   * Owner questions answered and decisions replaced since the save, and any replaced one the
+   * saved text cites. At most three rows. A failed read has a null count. A cited row or an
+   * owner answer the action does not name leaves the action unconfirmed.
+   */
+  changedSinceSave?: {
+    count: number | null;
+    /** Lists the newest decisions with the ones they replaced, when rows are left out. */
+    more?: string;
+    items: {
+      id: string;
+      /** The saved action or a blocker names it without its successor, so the action is unconfirmed. */
+      cited?: true;
+      answer?: string;
+      supersededBy?: string;
+      /** Text of the successor in force. */
+      decision?: string;
+      read: string;
+    }[];
+  };
   /** Context only. The pinned read returns the original, unsplit checkpoint. */
   historicalContext?: { text: string; read: string };
+  /** Unverified legacy text, preserved without shortening or executing it. */
+  ambiguousDirection?: AmbiguousDirection;
+  /** Later PRs in the order the lead named them. */
+  nextQueue?: LeadQueueItem[];
   /**
    * `checked`: the saved evidence still matches. `partial`: read the omitted
    * holds or blockers before acting. `superseded`: it is held or
@@ -927,8 +1108,20 @@ export interface ResumeLeadView {
     taskId: string;
     /** When it was saved (ISO-8601). */
     savedAt: string | null;
+    /** Native tool lifecycle for the last recorded lead. Never approval. */
+    ownerWait?: ResumeLeadCheckpointAge['ownerWait'];
     /** The checkpoint PR with its saved head and live state, for a PR handoff. */
-    pr?: { number: number; head: string; state: ActionPrStatus };
+    pr?: {
+      number: number;
+      /** The head when the checkpoint was saved, not necessarily the current one. */
+      head: string;
+      /** `moved`: open, but no longer at `head`. */
+      state: ActionPrStatus | 'moved';
+      /** Whether it is still at the saved head. Absent when PRs were not read. */
+      revision?: ResumeSavedPr['revision'];
+      /** The head now, when it moved. */
+      currentHead?: string;
+    };
     /** The checkpoint task and its saved status, for a task handoff. */
     task?: { id: string; status: TaskStatus };
   };
@@ -967,6 +1160,21 @@ export interface ResumeLeadView {
           mergeCloseOmitted?: boolean;
         }
       | { omitted: true };
+    /** Saved dispositions and reviews apply to oldSha alone. No permission to act on newSha. */
+    headChanges?: {
+      state: 'head-moved';
+      scope: 'queue' | 'primary-only';
+      fix: string;
+      rows: {
+        number: number;
+        oldSha: string;
+        newSha: string;
+        historical: {
+          disposition?: string;
+          verdicts: Pick<LinkedPr['verdicts'][number], 'ac' | 'verdict'>[];
+        };
+      }[];
+    };
     /** The live queue against the saved one. */
     savedQueue?: 'unknown' | 'differs' | 'matches';
     /** Ordered historical evidence from the saved action, never permission to act. */
@@ -995,8 +1203,11 @@ export interface ResumeLeadView {
    * A `notice` withholds every re-arm command. Nothing here runs a command.
    */
   harnessJobs?: { items: ResumeLeadJob[]; cli: string };
-  /** Worker dispatches this project recorded as current; null when unreadable. `read` checks them live. */
-  workers: {
+  /**
+   * Worker dispatches this project recorded as current; null when unreadable. `read` checks them live.
+   * Absent only when none are recorded and a full view needs the room.
+   */
+  workers?: {
     recorded: number | null;
     read: string;
     /** Local runners may also be registered jobs. Do not add the two counts. */
@@ -1013,8 +1224,8 @@ export interface ResumeLeadView {
   omitted?: ResumeLeadOmission[];
   /** Cursor for `more.lead`: that read answers `unchanged` while this evidence stands. Null when it cannot be bound. */
   cursor: string | null;
-  /** The longer reads: every root note, and the full board. */
-  more: { lead: string; board: string };
+  /** The full board and the recheck read. A child report gap may replace the latter when cursor is null. */
+  more: { lead?: string; board: string };
   /**
    * Measured UTF-8 bytes of this object without `budget`, and the ceiling it was fitted to:
    * 4096, 8192, or 8288 when only the count of jobs left out passes 8192.
@@ -1084,7 +1295,7 @@ export interface ResumeProjectAnchorResolution {
 
 /** A HOLD or STOP saved in the lead handoff or written after it. It outranks the saved action. */
 export interface ResumeHandoffHold extends ResumeLeadHold {
-  /** The open anchor root that carries the note. */
+  /** The open anchor root that carries the note, or the task the saved action is about. */
   taskId: string;
   /** Reads the full note: `cleo show <taskId> --recent-notes 1 --before-note <beforeNote>`. */
   beforeNote: number;
@@ -1099,16 +1310,45 @@ export interface ResumeLeadHolds {
   notes: ResumeHandoffHold[];
 }
 
+/** Unretired holds the saved action does not name. They may still cover it (T15717). */
+export interface ResumeStandingHolds extends ResumeLeadHolds {
+  /** What to do before acting, and how to retire one. */
+  check: string;
+}
+
+/** A STOP or HOLD in a task note that no longer stands, with who wrote and who retired it (T15717). */
+export interface ResumeRetiredHold {
+  taskId: string;
+  /** Reads the full note: `cleo show <taskId> --recent-notes 1 --before-note <beforeNote>`. */
+  beforeNote: number;
+  /** The hold itself, cut like task intent. */
+  text: string;
+  /** Who wrote it, or that the store has no author for the note. */
+  author: string;
+  /** What retired it: a checkpoint note or the retire command, with its author, time and reason. */
+  retiredBy: string;
+}
+
+/** Holds retired since the saved handoff, or by it. `total` also counts those not quoted (T15717). */
+export interface ResumeRetiredHolds {
+  total: number;
+  /** Newest retirement first. */
+  notes: ResumeRetiredHold[];
+  /** Lists every one in full. */
+  read: string;
+}
+
 /** Read declared roots and the possibly unconfirmed incumbent observation without changing sessions or claims. */
 export interface ResumeLeadRead {
-  cli: 'cleo session board --lead';
+  /** With `--prs` when the saved handoff never had its PR heads checked. */
+  cli: 'cleo session board --lead' | 'cleo session board --lead --prs';
   mcp: 'cleo_session_board';
-  params: { lead: true };
+  params: { lead: true; prs?: true };
 }
 
 /** A standing directive of a root task, with what became of it (T15642). */
 export interface LeadDirective {
-  /** Record id, the handle to replace or retire it. */
+  /** Record id, the handle to replace or retire it. A task note's is `<taskId>#<note number>`. */
   id: string;
   /** The root task it stands on; null for a project-wide directive. */
   taskId: string | null;
@@ -1124,26 +1364,61 @@ export interface LeadDirective {
   closedAt?: string;
   /** Why it was replaced or retired, when recorded. */
   reason?: string;
-  /** Set when CLEO captured it from a STOP or HOLD written only at session end. */
-  source?: 'session-end';
-  /** Session that wrote it. */
+  /** Who retired a task note's hold, when recorded (T15688). */
+  closedBy?: string;
+  /**
+   * `session-end` when CLEO captured it from a STOP or HOLD written only at session end.
+   * `task-note` when it is read from a STOP or HOLD in a task note and has no row of its own.
+   */
+  source?: 'session-end' | 'task-note';
+  /** Session that wrote it; null when not recorded. */
   sessionId: string | null;
-  /** Agent that wrote it. */
+  /** Agent that wrote it; null when not recorded. */
   agent: string | null;
   /** When it was written (ISO-8601). */
   createdAt: string;
 }
 
+/** Unretired STOP and HOLD notes on tasks that are not the lead's: closed, moved out of the roots, or below the source only (T15688). */
+export interface LeadOutsideHolds {
+  /** All of them, the number the lead views give. */
+  total: number;
+  /** The newest, each whole. */
+  holds: (Pick<LeadDirective, 'id' | 'text' | 'sessionId' | 'agent' | 'createdAt'> & {
+    /** The task the note is on. */
+    taskId: string;
+    /** That task's status. */
+    taskStatus: string;
+    /** The command that retires this hold. */
+    retire: string;
+  })[];
+  /** The ids of all others. `cleo session directive list --task <taskId>` shows their text. */
+  more?: string[];
+}
+
 /** The standing directives a lead reads first, each whole; what did not fit is counted (T15642). */
 export interface ResumeDirectives {
   /**
-   * Current directives, oldest first, each whole. STOPs and HOLDs are kept before the others.
+   * Current directives, each whole: those recorded with the directive command, then STOPs the
+   * lead's own sessions left at their end, then those of other sessions (T16129). Oldest first
+   * within each; among those of one author group STOPs and HOLDs are kept before the others.
    * When room is short every row loses its source, then its id, before any text is left out.
    */
   current: (Pick<LeadDirective, 'text'> &
-    Partial<Pick<LeadDirective, 'id' | 'taskId' | 'supersedes' | 'source' | 'sessionId'>>)[];
+    Partial<Pick<LeadDirective, 'id' | 'taskId' | 'supersedes' | 'source' | 'sessionId'>> & {
+      /** The lead's own session left it at its end, so it is never cut like those of others. */
+      byLead?: true;
+    })[];
   /** Present when some current directives did not fit this read: how many, and what lists them. */
-  omitted?: { holds: number; others: number; read: 'cleo session directive list' };
+  omitted?: {
+    holds: number;
+    others: number;
+    /** How many of `holds` other sessions left at their end. Absent when none. */
+    foreign?: number;
+    read: 'cleo session directive list';
+    /** With holds left out: how many, how many of them other sessions left, and the command. */
+    warning?: string;
+  };
   /** Directives another one replaced. */
   superseded: number;
   /** Directives withdrawn. */
@@ -1154,6 +1429,21 @@ export interface ResumeDirectives {
 
 /** Project-owned declarations and their sourced current metadata before output budgeting. */
 export interface ResumeProjectAnchors {
+  /** Every unretired hold in the notes of the lead's tasks, those in `standingHolds` included (T15688). */
+  holdsTotal?: number;
+  /** Counts the holds on all other tasks. They never change the state of the action (T15688). */
+  outsideHolds?: string;
+  /** Unretired holds on the lead's tasks that nothing below quotes. Read them before any action (T15717). */
+  standingHolds?: ResumeStandingHolds;
+  /** Holds the saved handoff or a later command retired (T15717). */
+  retiredHolds?: ResumeRetiredHolds;
+  /**
+   * Tasks whose notes could not all be read, so their holds are unknown (T15688). Of more than
+   * four, the first three and how many more: `cleo session directive list` names them all.
+   */
+  unreadableNotes?: string[];
+  /** How many STOPs and HOLDs this read does not show in full, and the read that does (T15916). */
+  holdsWarning?: string;
   /** Standing directives, independent of the declaration and of any task note (T15642). */
   directives?: ResumeDirectives;
   /** Optional declaration diagnostics, separate from reference diagnostics. */
@@ -1208,8 +1498,13 @@ export interface ResumeProjectAnchors {
       /** Unverified, never clipped. Use the lead read for holds that exceed the preview budget. */
       reportedBlockers?: readonly string[];
       /** `drifted` means the evidence behind the saved handoff in text changed. Verify before acting.
-       * `held` means a HOLD or STOP outranks it. Never follow the saved action. */
-      handoffState?: 'current' | 'drifted' | 'held';
+       * `held` means a HOLD or STOP outranks it. Never follow the saved action.
+       * `partial` means a hold stands that it does not name: read `standingHolds` first. */
+      handoffState?: 'current' | 'drifted' | 'held' | 'partial';
+      /** Which saved source changed, when that is known (T15916). */
+      driftCause?: string;
+      /** The saved PR merged or closed: which, and the command its lead saves a new checkpoint with. */
+      newCheckpoint?: string;
       /** Later holds, newest first. Only a new handoff or an explicit retirement clears them. */
       holds?: ResumeLeadHolds;
       /** Newest of the plain notes after the saved handoff in text. They can add holds. */
@@ -1283,10 +1578,10 @@ export interface ResumeCheckpointFreshness {
 
 /** Last-checkpoint timing shown on resume surfaces; it never grants lead authority. */
 export interface ResumeLeadCheckpointAge extends ResumeCheckpointFreshness {
-  /** ISO time of the last local checkpoint. */
-  at: string;
-  /** Whole minutes since the local checkpoint. */
-  minutes: number;
+  /** ISO time of the last local checkpoint. Null for derived work with no save. */
+  at: string | null;
+  /** Whole minutes since the local checkpoint. Null when none was saved. */
+  minutes: number | null;
   /** Human-readable checkpoint age. */
   text: string;
   /** ISO time of the last successful external-fact refresh. */
@@ -1295,6 +1590,25 @@ export interface ResumeLeadCheckpointAge extends ResumeCheckpointFreshness {
   externalMinutes: number | null;
   /** Human-readable external-fact age. */
   externalText: string | null;
+  /** A tool returning says nothing about approval. No observer means unknown. */
+  ownerWait?:
+    | { state: 'unknown'; read?: 'cleo session board --lead --crash-checkpoint' }
+    | {
+        state: 'unknown';
+        reason: 'unverified-start';
+        provider: string;
+        sessionId: string;
+        since: string;
+        read?: 'cleo session board --lead --crash-checkpoint';
+      }
+    | { state: 'pending'; provider: string; sessionId: string; since: string; count: number }
+    | { state: 'interrupted'; provider: string; sessionId: string; since: string }
+    | {
+        state: 'returned' | 'interrupted' | 'failed';
+        provider: string;
+        sessionId: string;
+        at: string;
+      };
   /** Seat transfer that made the current holder, when one happened. */
   transfer?: { from: string; to: string; reason: 'session-ended' | 'process-dead'; at: string };
   /** Bounded saved intent and recovery-item preview; only its read when the board has no room. */
@@ -1310,6 +1624,10 @@ export interface ResumeSummary {
   leadCheckpoint?: ResumeLeadCheckpointAge;
   /** Registered process state and intentional restart holds, when present. */
   registeredJobs?: SessionRegisteredJobs;
+  /** Crashed sessions whose unfinished tasks wait to be adopted, when any (T15912). */
+  crashedSessions?: ResumeCrashedSessions;
+  /** Holders of unfinished tasks whose liveness is unknown (T15912). */
+  unknownHolders?: ResumeUnknownHolders;
   /** Portable roots/index/continuation and source diagnostics, independent of recent sessions. */
   projectAnchors: ResumeProjectAnchors;
   /** Every task by lease-derived status (archived included), uncapped. */
@@ -1424,7 +1742,7 @@ export interface ResumeHarnessJobs {
 }
 
 /** `cleo resume`: the whole project board. */
-export interface ResumeBoard {
+export interface ResumeBoard extends DuplicateSessionReport {
   /** When it was computed. */
   generatedAt: string;
   /** First page only. Latest current project lesson, for review alongside the cited evidence. */
@@ -1455,7 +1773,10 @@ export interface ResumeBoard {
   mail?: {
     /** Project member work, with separate private counts when available. */
     backlog:
-      | { state: 'unknown'; reason: 'unavailable' | 'timeout' | 'invalid' | 'project-mismatch' }
+      | {
+          state: 'unknown';
+          reason: 'unbound' | 'unavailable' | 'timeout' | 'invalid' | 'project-mismatch';
+        }
       | {
           state: 'available';
           deliveries: number;
@@ -1493,6 +1814,8 @@ export interface ResumeBoard {
   mergeQueue: ResumeMergeQueue;
   /** Open owner questions. */
   ownerInput: ResumeOwnerItem[];
+  /** Preserve the recovery command if the budget cuts ownerInput. */
+  pendingQuestions?: ResumeLeadView['pendingQuestions'];
   /** Preview of jobs needing inspection. Expired leases are counted in sections.backgroundJobs. */
   backgroundJobs: ResumeBackgroundJob[];
   /**

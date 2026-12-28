@@ -94,6 +94,7 @@ import {
   insertNewTask,
   loadDependenciesForTasks,
   loadRelationsForTasks,
+  loadRelationsMapForTaskIds,
   noteSessionStatusWritten,
   parseLabels,
   taskWriteError,
@@ -124,9 +125,9 @@ import {
   claimFromColumns,
   derivedStatusSqlParts,
   isClaimExpired,
-  isClosedClaimHolder,
   leaseExpiresAtFrom,
   liveClaimSqlParts,
+  sameClaimAgent,
   type TaskClaimColumns,
   taskClaimedError,
   taskClaimLeaseMs,
@@ -137,7 +138,6 @@ import {
   taskConflictError,
   taskVersion,
 } from './task-version.js';
-import type { TaskRow } from './tasks-schema.js';
 import * as schema from './tasks-schema.js';
 import { assertTwinCollapseWritable, bareCounterOf, mirrorCounterToBare } from './twin-collapse.js';
 import { runHeartbeatWrite, withWriteRetry } from './with-retry.js';
@@ -1525,10 +1525,10 @@ function activeTransactionScope(native: DatabaseSync): TaskTransactionScope | un
  * await scheduleTaskBackground(native, async () => applyFrame());
  * ```
  */
-export async function scheduleTaskBackground(
+export async function scheduleTaskBackground<T>(
   native: DatabaseSync,
-  work: () => Promise<unknown>,
-): Promise<unknown> {
+  work: () => Promise<T>,
+): Promise<T> {
   const previous = taskTransactionQueue.get(native) ?? Promise.resolve();
   const released = Promise.withResolvers<void>();
   const tail = previous.then(() => released.promise);
@@ -1543,6 +1543,21 @@ export async function scheduleTaskBackground(
     released.resolve();
     if (taskTransactionQueue.get(native) === tail) taskTransactionQueue.delete(native);
   }
+}
+
+/**
+ * Run `work` in its turn among the writers of one native handle: at once inside the
+ * caller's own transaction, else after every other caller's. A bare write that runs
+ * while another caller's transaction is open joins it, and is lost if it rolls back.
+ *
+ * @param native - The shared native handle.
+ * @param work - The write, with the reads it decides on.
+ * @returns What `work` returned.
+ * @task T15876
+ */
+export async function inWriteTurn<T>(native: DatabaseSync, work: () => Promise<T>): Promise<T> {
+  if (activeTransactionScope(native)) return work();
+  return scheduleTaskBackground(native, work);
 }
 
 /**
@@ -1692,15 +1707,6 @@ const {
 
 /** Ids bound per query by `loadTaskText` (T15079), under SQLite's variable cap. */
 const TASK_TEXT_CHUNK = 500;
-
-/** The left-out text of a summary row, read back as empty. */
-const SUMMARY_TASK_TEXT = {
-  description: null,
-  notesJson: null,
-  acceptanceJson: null,
-  filesJson: null,
-  verificationJson: null,
-} as const satisfies Partial<TaskRow>;
 
 /**
  * Session columns without the debrief and handoff blobs (T14888): a list of
@@ -1883,6 +1889,7 @@ function assertClaimAllowed(
     'claim',
     guard.mode === 'renew',
     holderSession,
+    guard.holderLiveness,
   );
 }
 
@@ -2658,15 +2665,51 @@ async function createOwnedSqliteDataAccessor(
         conditions.push(inArray(schema.tasks.id, labelMatchIds));
       }
 
-      const where = conditions.length > 0 ? and(...conditions) : undefined;
+      // T15805: push safe candidate filters into SQL so unneeded summary rows
+      // are filtered before Drizzle materializes and maps them.
+      if (filters.urgent) {
+        conditions.push(
+          or(
+            inArray(schema.tasks.priority, ['critical', 'high']),
+            inArray(schema.tasks.severity, ['P0', 'P1']),
+          )!,
+        );
+      }
 
-      // Count total matching rows (before pagination)
-      const countResult = await db
-        .select({ count: sql<number>`count(*)` })
-        .from(schema.tasks)
-        .where(where)
-        .get();
-      const total = countResult?.count ?? 0;
+      if (filters.exactTitle !== undefined) {
+        conditions.push(eq(schema.tasks.title, filters.exactTitle));
+      }
+
+      if (filters.idContains !== undefined) {
+        const needle = filters.idContains.toLowerCase();
+        conditions.push(sql`INSTR(LOWER(${schema.tasks.id}), ${needle}) > 0`);
+      }
+
+      if (
+        filters.anyTerms &&
+        filters.anyTerms.terms.length > 0 &&
+        filters.anyTerms.fields.length > 0
+      ) {
+        const termChecks: ReturnType<typeof sql>[] = [];
+        for (const field of filters.anyTerms.fields) {
+          const col =
+            field === 'id'
+              ? schema.tasks.id
+              : field === 'title'
+                ? schema.tasks.title
+                : field === 'description'
+                  ? schema.tasks.description
+                  : schema.tasks.notesJson;
+          for (const term of filters.anyTerms.terms) {
+            termChecks.push(sql`INSTR(LOWER(COALESCE(${col}, '')), ${term}) > 0`);
+          }
+        }
+        if (termChecks.length > 0) {
+          conditions.push(or(...termChecks)!);
+        }
+      }
+
+      const where = conditions.length > 0 ? and(...conditions) : undefined;
 
       // Build ordered query
       let orderClause: ReturnType<typeof sql>;
@@ -2694,7 +2737,15 @@ async function createOwnedSqliteDataAccessor(
       const limit = filters.limit ?? -1;
       const offset = filters.offset ?? 0;
       const keep = filters.summaryKeep ?? [];
-      const rows: TaskRow[] = filters.summary
+      // T15805: avoid running a separate COUNT(*) scan when the query already
+      // returns every matching row (no pagination window), and map summary rows
+      // directly through rowToTask without an intermediate per-row spread copy.
+      const needsCountQuery = filters.limit !== undefined || offset > 0;
+      const countTotal = needsCountQuery
+        ? ((await db.select({ count: sql<number>`count(*)` }).from(schema.tasks).where(where).get())
+            ?.count ?? 0)
+        : undefined;
+      const tasks = filters.summary
         ? (
             await db
               .select({
@@ -2708,22 +2759,26 @@ async function createOwnedSqliteDataAccessor(
               .limit(limit)
               .offset(offset)
               .all()
-          ).map((row) => ({ ...SUMMARY_TASK_TEXT, ...row }))
-        : await db
-            .select()
-            .from(schema.tasks)
-            .where(where)
-            .orderBy(orderClause)
-            .limit(limit)
-            .offset(offset)
-            .all();
-      const tasks = rows.map(rowToTask);
+          ).map(rowToTask)
+        : (
+            await db
+              .select()
+              .from(schema.tasks)
+              .where(where)
+              .orderBy(orderClause)
+              .limit(limit)
+              .offset(offset)
+              .all()
+          ).map(rowToTask);
+      const total = countTotal ?? tasks.length;
 
       // Load dependencies and relations with full ID set for cross-task refs
       if (tasks.length > 0) {
         const allIds = await getAllTaskIds();
         await loadDependenciesForTasks(db, tasks, allIds);
-        await loadRelationsForTasks(db, tasks);
+        if (!filters.skipRelations) {
+          await loadRelationsForTasks(db, tasks);
+        }
       }
 
       return { tasks, total };
@@ -3003,9 +3058,30 @@ async function createOwnedSqliteDataAccessor(
       return text;
     },
 
-    async loadTasks(taskIds: string[]): Promise<Task[]> {
+    async loadTaskRelations(
+      taskIds: readonly string[],
+    ): Promise<Map<string, NonNullable<Task['relates']>>> {
+      if (taskIds.length === 0) return new Map();
+      const db = await getDb(cwd);
+      return loadRelationsMapForTaskIds(db, taskIds);
+    },
+
+    async loadTasks(taskIds: string[], options?: { summary?: boolean }): Promise<Task[]> {
       if (taskIds.length === 0) return [];
       const db = await getDb(cwd);
+      if (options?.summary) {
+        const tasks: Task[] = [];
+        for (let i = 0; i < taskIds.length; i += TASK_TEXT_CHUNK) {
+          const chunk = taskIds.slice(i, i + TASK_TEXT_CHUNK);
+          const rows = await db
+            .select(SUMMARY_TASK_COLUMNS)
+            .from(schema.tasks)
+            .where(inArray(schema.tasks.id, chunk))
+            .all();
+          for (const row of rows) tasks.push(rowToTask(row));
+        }
+        return tasks;
+      }
       const rows = await db
         .select()
         .from(schema.tasks)
@@ -3120,7 +3196,10 @@ async function createOwnedSqliteDataAccessor(
         const allowedHolders = claimGuard ? await claimAllowedHolders(db, claimGuard) : [];
         const holder =
           current.claimedBySession &&
-          (claimGuard?.mode === 'acquire' || claimGuard?.mode === 'take-over')
+          (claimGuard?.mode === 'acquire' ||
+            claimGuard?.mode === 'take-over' ||
+            (claimGuard?.mode === 'renew' &&
+              !sameClaimAgent(current.claimedByAgent, claimGuard.agentId ?? null)))
             ? await db
                 .select({
                   id: schema.sessions.id,
@@ -3132,7 +3211,17 @@ async function createOwnedSqliteDataAccessor(
                 .get()
             : undefined;
         // BEGIN IMMEDIATE keeps this proof stable through both the guard and the SQL compare-and-set.
-        if (claimGuard?.mode === 'take-over' && holder && isClosedClaimHolder(holder.status)) {
+        if (claimGuard?.mode === 'take-over' && claimGuard.holderLiveness?.state === 'gone') {
+          if (current.claimedBySession) allowedHolders.push(current.claimedBySession);
+        } else if (
+          claimGuard?.mode === 'acquire' &&
+          holder?.status === 'ended' &&
+          claimGuard.sessionId &&
+          claimGuard.sessionId !== holder.id &&
+          fields.claimedBySession === claimGuard.sessionId &&
+          Date.parse(current.leaseExpiresAt ?? '') <= Date.parse(claimGuard.now)
+        ) {
+          // A restored lease can outlive the end trigger. Only a new bound acquisition may replace it.
           allowedHolders.push(holder.id);
         }
         if (claimGuard) assertClaimAllowed(taskId, current, claimGuard, allowedHolders, holder);
@@ -3799,15 +3888,26 @@ async function createOwnedSqliteDataAccessor(
             return null;
           }
           const renewing = before?.sessionId === request.sessionId;
+          if (
+            before &&
+            !renewing &&
+            (request.mode === 'acquire' || request.mode === 'take-over') &&
+            !isClaimExpired(before, now) &&
+            !(await claimAllowedHolders(await getDb(cwd), guard)).includes(before.sessionId)
+          ) {
+            // T15922: judged under this write lock, so a holder that comes back is seen or waits.
+            const { judgeClaimHolder } = await import('../sessions/orphan-recovery.js');
+            guard.holderLiveness = await judgeClaimHolder(cwd ?? getProjectRoot(), before);
+          }
+          const agentId = request.agentId ?? (renewing ? (before?.agentId ?? null) : null);
+          const epoch = before?.epoch ?? task.claimEpoch ?? 0;
+          const nextEpoch = request.mode === 'renew' ? epoch : epoch + 1;
           const lease: TaskClaim = {
             sessionId: request.sessionId,
-            agentId: request.agentId ?? (renewing ? (before?.agentId ?? null) : null),
+            agentId,
             claimedAt: renewing && before ? before.claimedAt : now,
             leaseExpiresAt: leaseExpiresAtFrom(now, request.leaseMs ?? taskClaimLeaseMs()),
-            epoch:
-              request.mode === 'renew'
-                ? (before?.epoch ?? task.claimEpoch ?? 0)
-                : (before?.epoch ?? task.claimEpoch ?? 0) + 1,
+            epoch: nextEpoch,
           };
           await accessor.updateTaskFields(
             taskId,
@@ -3822,6 +3922,18 @@ async function createOwnedSqliteDataAccessor(
             // move the version another writer holds for --if-match.
             { claim: guard, keepVersion: renewing },
           );
+          // Fence stale writers on every acquire, but keep this live dispatch able to report.
+          if (
+            request.mode === 'acquire' &&
+            renewing &&
+            before?.agentId === agentId &&
+            agentId !== null &&
+            epoch > 0 &&
+            !isClaimExpired(before, now)
+          ) {
+            const { advanceWorkerClaimEpoch } = await import('../orchestrate/worker-records.js');
+            advanceWorkerClaimEpoch(await getDb(cwd), taskId, before, nextEpoch);
+          }
           if (request.mode !== 'renew') {
             getNativeTasksDb(cwd)
               ?.prepare(
@@ -3840,7 +3952,7 @@ async function createOwnedSqliteDataAccessor(
           }
           const replaced = before && before.sessionId !== request.sessionId ? before : undefined;
           if (replaced) {
-            // An explicit takeover can also recover a live lease left by a closed session.
+            // An explicit takeover can also recover a running lease whose holder is proven gone.
             const handoff = request.mode === 'acquire' && !isClaimExpired(replaced, now);
             await accessor.appendLog({
               action: handoff
@@ -3855,6 +3967,8 @@ async function createOwnedSqliteDataAccessor(
               details: {
                 mode: request.mode,
                 leaseExpired: replaced.leaseExpiresAt <= now,
+                ...(request.mode === 'take-over' &&
+                  guard.holderLiveness && { proof: guard.holderLiveness }),
               },
               before: replaced,
               after: lease,

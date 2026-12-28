@@ -252,6 +252,7 @@ describe('ensureConfig', () => {
     expect(existsSync(configPath)).toBe(true);
     const config = JSON.parse(readFileSync(configPath, 'utf-8'));
     expect(config).toHaveProperty('version');
+    expect(config.lifecycle.mode).toBe('strict');
   });
 
   it('skips when config already exists', async () => {

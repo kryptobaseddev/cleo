@@ -369,7 +369,8 @@ export async function recordTaskDone(
   }
   // T12672: every plan-visible refusal (worktree, checkout, evidence the
   // validators would refuse) is already a plan blocker — one readiness check.
-  const first = plan.blockers[0];
+  // The reviewer needs recorded evidence. Only completion waits for the verdict.
+  const first = plan.blockers.find((b) => b.code !== 'review-required');
   if (first) return blocked(plan, first);
 
   const steps = opts.steps ?? {};

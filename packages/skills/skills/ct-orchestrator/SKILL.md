@@ -2,7 +2,7 @@
 name: ct-orchestrator
 description: "Pipeline-aware orchestration skill for managing complex workflows through subagent delegation. Use when the user asks to \"orchestrate\", \"orchestrator mode\", \"run as orchestrator\", \"delegate to subagents\", \"coordinate agents\", \"spawn subagents\", \"multi-agent workflow\", \"context-protected workflow\", \"agent farm\", \"HITL orchestration\", \"pipeline management\", or needs to manage complex workflows by delegating work to subagents while protecting the main context window. Enforces ORC-001 through ORC-009 constraints. Provider-neutral — works with any AI agent runtime."
 metadata:
-  version: 4.43.0
+  version: 4.48.0
   tier: core
   install: harness
   covers:
@@ -10,7 +10,7 @@ metadata:
     - packages/core/src/orchestration/spawn-prompt.ts
     - packages/core/src/orchestrate/orca-routing.ts
     - packages/core/src/orchestrate/spawn-ops.ts
-  lastReviewed: 2026-12-25
+  lastReviewed: 2026-12-27
   stability: stable
 ---
 
@@ -307,7 +307,7 @@ A lane (project) runs at most 2 live agent sessions (`orchestrate.maxPerLane`), 
 
 Every spawned worker is told, in its worktree preamble and spawn prompt, to run `cleo worktree publish` right after its first commit and after later ones, so its work reaches the remote; a task brief cannot turn that off. Only `cleo orchestrate spawn <taskId> --local-only --reason "<10+ characters>"` does, for a worker whose commits must stay local; it is refused without the reason and appends `.cleo/audit/spawn-local-only.jsonl`.
 
-Use `cleo orchestrate spawn-execute T1586 --lead-mbx cleocode-lead` to name the live lead mailbox in the worker prompt and Orca record, including tier 0 with `leadWorker.v1` off. An invalid or unheld explicit mailbox refuses launch. Omit the flag for configured routing.
+Use `cleo orchestrate spawn-execute T1586 --lead-mbx cleocode-lead` to name the live lead mailbox in the worker prompt and Orca record, including tier 0 with `leadWorker.v1` off. Use a bare mailbox name held in this project. Both `spawn` and `spawn-execute` check `--lead-mbx` before reserving a worker or worktree. On `E_LEAD_MAILBOX_INVALID` or `E_LEAD_MAILBOX_UNHELD`, verify the name and holder. A refused `--resume` leaves the existing worker bound. If a later check fails after setup, inspect `cleo claim show T1586` and `git worktree list --porcelain` before retrying. Omit the flag for configured routing.
 
 On a host with a Nexus presence enrolment (`CLEO_RPC_ENROLMENT_ID` and `CLEO_RPC_HOST_KEY_FILE`, the env of `cleo cloud listen --enrolment`), `cleo orchestrate spawn-execute` names the worker's mailbox `<task>-worker` (for example `t1586-worker`) in its prompt and posts it to the hub directory with the spawned harness and status `online`, signed with the host key; the listener's 60-second presence keeps it listed while the worker holds the mailbox. The post is best effort: without the env it makes no call, and a failure is logged with its reason and never fails the spawn (T14884).
 
@@ -371,7 +371,9 @@ The worker reports its own exit with `cleo orchestrate worker-exit --instance <i
 `partial`, never `complete`. For a worker that crashed first, `cleo orchestrate
 status` probes each open record's pid. A worker with neither a hook nor a pid gets
 `SubagentStop` at spawn. It fires exactly once whichever path closes the record, and
-`cleo orchestrate status` lists the records under `workers`. Flag off: the old
+`cleo orchestrate status` lists the records under `workers`. Without `--instance`,
+`worker-exit` closes only the caller's own record: an inherited `CLEO_SESSION_ID` that
+names another caller's session closes nothing. Flag off: the old
 behaviour (stop event at spawn).
 
 **Other harnesses**: Pass the resolved prompt to whatever "give this prompt to an agent" mechanism the runtime provides. Results flow back through pipeline_manifest (via `cleo manifest append`) — the universal handoff medium.
@@ -453,7 +455,9 @@ worktree disposal treats the files as regenerable only when they hold CLEO's exa
 peers through AgentMBX (`mbx_*` tools; the `agentmbx` CLI can only send without the
 session's MCP lease). Spawn prompts carry an `## Agent Coordination (AgentMBX)` section and
 no CONDUIT subscription; `cleo orchestrate spawn <taskId> --lead-mbx <you>` names your
-mailbox in it. Tier-0 prompts stay minimal and have no such section; with
+mailbox in it. Without an address, tier 1 and 2 workers check
+`cleo show <taskId> --recent-notes 3 --field /data/task/notePage` and report the gap if it remains.
+Tier-0 prompts stay minimal and have no such section; with
 `orchestrate.leadWorker.v1` on and `--lead-mbx` given, they carry one line naming your mailbox
 and asking for a report of at most 100 words (conclusion, blocker, proof) (T14429). The conduit messaging verbs, including the `conduit-*` sub-commands of
 orchestrate, were removed (T13955).
@@ -568,7 +572,11 @@ document it left out. A worker reads one with that command when its task needs i
 - If a `cleo orchestrate spawn` returns `E_RESOURCE_DEFERRED` (the hard gate
   denied an `agent-session` slot under pressure), treat it as a retryable deferral:
   wait `details.retryAfterMs` and re-spawn. No worktree/process was provisioned,
-  so there is nothing to clean up.
+  so there is nothing to clean up. When spawned sessions hold every slot, the message names
+  them, their age and when the next slot is freed. A killed worker needs no manual release:
+  once its recorded process is proven gone and five minutes pass without a renewal, its slot
+  is free, and the next `cleo resume` closes its session and releases its claims. A running,
+  starting, foreign-host or unreadable worker keeps its slot until its lease expires (T15947).
 
 On an idle host every ready task is `admitted` and behaviour is unchanged.
 
@@ -610,9 +618,11 @@ subagent question with thin options gets filled in before you ask, never passed 
   you, the orchestrator, put that question to the owner via your ask tool, then
   re-spawn or continue with the answer. A returned routine question is yours to
   decide, never to forward.
-- **No ask tool, or no answer yet.** Park it with `cleo ask <taskId> --request
-  '{question, options[{label, description}], recommended}'` and continue the wave
-  with `cleo next`. When the owner answers through your ask tool, record it with
+- **Before opening any dialog.** Park it with `cleo ask <taskId> --request
+  '{question, options[{label, description}], recommended}'`. Wait for the decision ID, then show
+  the same question and options. After a crash, follow `pendingQuestions.read` and reuse the ID.
+  With no ask tool or answer, keep it parked and continue the wave with `cleo next`.
+  When the owner answers through your ask tool, record it with
   `cleo ask answer <decisionId> --option <label> --via ask-tool`; the task returns
   to pending.
 

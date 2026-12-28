@@ -20,6 +20,7 @@ import {
   resultsFromVitestReport,
   timingsFromVitestReport,
 } from '../ci-duration-shards.mjs';
+import { MACOS_SHARDS } from '../ci-platform-matrix.mjs';
 
 const SCRIPT = path.resolve(
   path.dirname(fileURLToPath(import.meta.url)),
@@ -54,7 +55,7 @@ describe('partitionByDuration', () => {
       const full = Object.fromEntries(all.map((i, k) => [i.file, ((k * 7919) % 1000) + 1]));
       const partial = Object.fromEntries(all.filter((_, k) => k % 3 === 0).map((i) => [i.file, 5]));
       for (const timings of [full, partial]) {
-        for (const count of [1, 2, 4, 8, 12]) {
+        for (const count of [1, 2, 4, 8, 10, 12]) {
           const shards = partitionByDuration(all, timings, count);
           expect(shards).toHaveLength(count);
           expectExactCover(shards, all);
@@ -185,7 +186,15 @@ describe('fetch subcommand', () => {
       `#!/usr/bin/env node
 const fs = require('node:fs'), path = require('node:path');
 const a = process.argv.slice(2), d = ${JSON.stringify(dir)};
-if (a[1] === 'list') { process.stdout.write(fs.readFileSync(path.join(d, 'runs.json'))); process.exit(0); }
+if (a[1] === 'list') {
+  const runs = JSON.parse(fs.readFileSync(path.join(d, 'runs.json'), 'utf8'));
+  const workflow = a[a.indexOf('--workflow') + 1];
+  const status = a[a.indexOf('--status') + 1];
+  process.stdout.write(JSON.stringify(runs.filter(r =>
+    (r.workflow ?? 'ci.yml') === workflow && (status === 'completed' || status === r.conclusion)
+  )));
+  process.exit(0);
+}
 const arts = JSON.parse(fs.readFileSync(path.join(d, 'artifacts.json'), 'utf8'))[a[2]];
 if (!arts) { console.error('no valid artifacts found to download'); process.exit(1); }
 const out = a[a.indexOf('--dir') + 1];
@@ -199,9 +208,9 @@ for (const [name, files] of Object.entries(arts)) {
     return bin;
   }
 
-  function fetch(bin) {
+  function fetch(bin, ...args) {
     const out = path.join(dir, 'out.json');
-    const r = spawnSync(process.execPath, [SCRIPT, 'fetch', '--out', out], {
+    const r = spawnSync(process.execPath, [SCRIPT, 'fetch', ...args, '--out', out], {
       encoding: 'utf8',
       env: { ...process.env, DURATION_SHARDS_GH: bin, GITHUB_REPOSITORY: '' },
     });
@@ -224,8 +233,64 @@ for (const [name, files] of Object.entries(arts)) {
     expect(fetch(bin)).toEqual({ runId: 7, files: { 'a.test.ts': 10, 'b.test.ts': 20 } });
   });
 
+  const macosArtifacts = Object.fromEntries(
+    Array.from({ length: MACOS_SHARDS }, (_, i) => [
+      `test-timings-macos-latest-${i + 1}`,
+      { [`file${i + 1}.test.ts`]: i + 1 },
+    ]),
+  );
+
+  it.each([
+    'schedule',
+    'workflow_dispatch',
+    'push',
+  ])('uses complete macOS %s timings only for macOS', (event) => {
+    const bin = fakeGh(
+      [
+        { databaseId: 9, event: 'push' },
+        { databaseId: 8, workflow: 'macos-main.yml', event, conclusion: 'failure' },
+      ],
+      {
+        9: { 'test-timings-ubuntu-1': { 'worktree.test.ts': 6000 } },
+        8: macosArtifacts,
+      },
+    );
+    expect(fetch(bin, '--macos')).toEqual({
+      runId: 8,
+      files: Object.assign({}, ...Object.values(macosArtifacts)),
+    });
+    expect(fetch(bin)).toEqual({ runId: 9, files: { 'worktree.test.ts': 6000 } });
+  });
+
+  it('skips incomplete snapshots even when another artifact brings the count to ten', () => {
+    const incomplete = { ...macosArtifacts, 'test-timings-macos-latest-11': { extra: 123 } };
+    delete incomplete['test-timings-macos-latest-2'];
+    const bin = fakeGh(
+      [10, 9, 8].map((databaseId) => ({
+        databaseId,
+        workflow: 'macos-main.yml',
+        event: 'schedule',
+        conclusion: 'success',
+      })),
+      {
+        10: incomplete,
+        9: { ...macosArtifacts, 'test-timings-macos-latest-2': {} },
+        8: macosArtifacts,
+      },
+    );
+    expect(fetch(bin, '--macos').runId).toBe(8);
+  });
+
+  it('uses main CI measurements while macOS has no history', () => {
+    const bin = fakeGh([{ databaseId: 9, event: 'push' }], {
+      9: { 'test-timings-ubuntu-1': { 'a.test.ts': 6000 } },
+    });
+    expect(fetch(bin, '--macos')).toEqual({ runId: 9, files: { 'a.test.ts': 6000 } });
+  });
+
   it('writes empty timings (the fallback) when no run has any', () => {
     const bin = fakeGh([{ databaseId: 8, event: 'push' }], {});
     expect(fetch(bin)).toEqual({ runId: null, files: {} });
+    expect(fetch(bin, '--macos')).toEqual({ runId: null, files: {} });
   });
 });

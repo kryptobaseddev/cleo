@@ -54,8 +54,12 @@ describe('req argv routing', () => {
     );
   });
 
-  it('routes req replace with the REQ-ID, the gate JSON and an optional reason (T12988)', async () => {
+  it.each([
+    ['PARTNER-121', undefined],
+    ['ac4', 'HOOK-1035'],
+  ] as const)('routes req replace with selector %s, gate JSON and a reason', async (selector, req) => {
     const gate = JSON.stringify({
+      req,
       kind: 'test',
       command: 'pnpm',
       args: ['--filter', 'app', 'exec', 'vitest', 'run'],
@@ -63,13 +67,13 @@ describe('req argv routing', () => {
       description: 'Tests pass',
     });
     await runCommand(reqCommand, {
-      rawArgs: ['replace', 'T121', 'PARTNER-121', '--gate', gate, '--reason', 'moved worktree'],
+      rawArgs: ['replace', 'T121', selector, '--gate', gate, '--reason', 'moved worktree'],
     });
     expect(dispatchFromCli).toHaveBeenCalledExactlyOnceWith(
       'mutate',
       'tasks',
       'req.replace',
-      { taskId: 'T121', req: 'PARTNER-121', gate, reason: 'moved worktree' },
+      { taskId: 'T121', req: selector, gate, reason: 'moved worktree' },
       { command: 'req replace' },
     );
   });

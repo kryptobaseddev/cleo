@@ -18,8 +18,7 @@
  *     with each other and with a full read.
  * It also asserts what the T14853 tests only checked loosely: endStaleSessions
  * ends exactly the stale sessions, endSession through the bound-session path
- * reads and ends only the bound row, and sessionStatus picks the newest active
- * session when the caller is unbound.
+ * reads and ends only the bound row, and sessionStatus reads no session rows for an unbound caller.
  *
  * @task T14860
  */
@@ -412,11 +411,10 @@ describe('session lifecycle gaps left by T14853 (T14860)', () => {
     expect(others.map((s) => s.id).sort()).toEqual([...ACTIVE_OLD, ACTIVE_NEW].sort());
   });
 
-  it('sessionStatus picks the newest active session when the caller is unbound', async () => {
+  it('sessionStatus avoids loading other sessions when unbound', async () => {
     const session = await sessionStatus(tempDir, {});
-    expect(session?.id).toBe(ACTIVE_NEW);
-    expectBounded(4);
-    for (const call of loadCalls) expect(call.filter?.status).toBe('active');
+    expect(session).toBeNull();
+    expect(loadCalls).toHaveLength(0);
   });
 
   it('sessionStatus prefers the bound session over a newer active one', async () => {

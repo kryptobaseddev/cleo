@@ -71,8 +71,11 @@ export {
   type BoundedExecDefaults,
   boundedExecOptions,
   boundedGitExec,
+  cachedGitRead,
+  clearQueryCache,
   type ExecPathOptions,
   execGitSync,
+  execQuerySync,
   executableNames,
   findOnPath,
   GRACEFUL_KILL_GRACE_MS,
@@ -87,8 +90,10 @@ export {
   resolveSpawnInvocation,
   type ShellInvocation,
   type SpawnInvocation,
+  settleGitReads,
   shellInvocation,
   splitPathEnv,
+  withQueryCache,
 } from './exec-path.js';
 export {
   type EnforceOptions,

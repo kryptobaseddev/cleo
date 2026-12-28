@@ -21,19 +21,21 @@ import { migrateSync } from 'drizzle-orm/sqlite-core';
 import { CleoError } from '../errors.js';
 import { getLogger } from '../logger.js';
 import { readMigrationFilesCached } from './migration-files.js';
-import { schemaObjectExists, tableColumns } from './sqlite-native.js';
+import { prefetchTableColumns, schemaObjectExists, tableColumns } from './sqlite-native.js';
 import { isSqliteBusy } from './with-retry.js';
 import { assertNoPendingMigrationsForWorktreeBuild } from './worktree-build-guard.js';
 
 /**
- * Re-export {@link isSqliteBusy} from its canonical home so existing
- * imports like `import { isSqliteBusy } from './migration-manager.js'`
- * and the public re-export chain `sqlite.ts → migration-manager.ts`
- * continue to compile unchanged.
+ * Re-export {@link isSqliteBusy} and {@link prefetchTableColumns} from their
+ * canonical homes so existing imports like
+ * `import { isSqliteBusy } from './migration-manager.js'` and the public
+ * re-export chain `sqlite.ts → migration-manager.ts` continue to compile
+ * without adding direct value imports from `sqlite-native.ts` into `sqlite.ts`.
  *
- * The implementation now lives in `./with-retry.ts` (gh#391).
+ * The implementation now lives in `./with-retry.ts` (gh#391) and
+ * `./sqlite-native.ts` (T15807).
  */
-export { isSqliteBusy };
+export { isSqliteBusy, prefetchTableColumns };
 
 /** The unique index {@link ensureJournalHashUnique} keeps on the shared journal's hash. */
 export const JOURNAL_HASH_UNIQUE_INDEX = 'idx_drizzle_migrations_hash';

@@ -31,7 +31,7 @@ export const mutateTasksReqAdd = <ThrowOnError extends boolean = false>(options:
 });
 
 /**
- * Replace a typed requirement gate's definition in place, keeping its AC row and REQ-ID; the superseded gate is kept in AC history (T12988)
+ * Replace a typed gate by REQ-ID or name an unnamed gate by its stored AC number. The criterion keeps its UID, ordinal and history.
  */
 export const mutateTasksReqReplace = <ThrowOnError extends boolean = false>(options: Options<MutateTasksReqReplaceData, ThrowOnError>): RequestResult<MutateTasksReqReplaceResponses, unknown, ThrowOnError> => (options.client ?? client).post<MutateTasksReqReplaceResponses, unknown, ThrowOnError>({
     url: '/v1/tasks/req.replace',
@@ -431,7 +431,7 @@ export const querySessionJobList = <ThrowOnError extends boolean = false>(option
 });
 
 /**
- * List standing lead directives with their state: current, superseded or retired. Read only.
+ * List standing lead directives and the STOPs and HOLDs in task notes with their state: current, superseded or retired. Read only.
  */
 export const querySessionDirectiveList = <ThrowOnError extends boolean = false>(options?: Options<QuerySessionDirectiveListData, ThrowOnError>): RequestResult<QuerySessionDirectiveListResponses, unknown, ThrowOnError> => (options?.client ?? client).post<QuerySessionDirectiveListResponses, unknown, ThrowOnError>({
     url: '/v1/session/directive.list',
@@ -1829,7 +1829,7 @@ export const mutateSessionDirectiveReplace = <ThrowOnError extends boolean = fal
 });
 
 /**
- * Withdraw a current standing directive. It stays listed as retired.
+ * Withdraw a current standing directive, or the STOP or HOLD of one task note. It stays listed as retired.
  */
 export const mutateSessionDirectiveRetire = <ThrowOnError extends boolean = false>(options: Options<MutateSessionDirectiveRetireData, ThrowOnError>): RequestResult<MutateSessionDirectiveRetireResponses, unknown, ThrowOnError> => (options.client ?? client).post<MutateSessionDirectiveRetireResponses, unknown, ThrowOnError>({
     url: '/v1/session/directive.retire',

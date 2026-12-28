@@ -158,7 +158,8 @@ export interface PreToolUseHookOutput {
  *   project, or the project is the user's home directory (whose provider
  *   configs are user-global, which CLEO never writes).
  * - `blocked` — a path the hook must live under exists but is not a
- *   directory (a stray `.codex` file, say); nothing was written.
+ *   directory (a stray `.codex` file, say), or Claude Code's settings file is
+ *   read-only or a link that leads outside the project; nothing was written.
  * - `unsupported` — the provider cannot take a project-level hook (Kimi reads
  *   hooks only from its global config).
  * - `needs-consent` — the config is the project's own (Codex's committable
@@ -179,9 +180,11 @@ export type HeavyHookDeliveryStatus =
   | 'failed';
 
 /** One provider's result from syncing the hook into a project. */
-export interface HeavyHookDeliveryOutcome {
+export interface HeavyHookDeliveryOutcome<
+  Provider extends HeavyCommandHookProvider | 'antigravity' = HeavyCommandHookProvider,
+> {
   /** The harness. */
-  readonly provider: HeavyCommandHookProvider;
+  readonly provider: Provider;
   /** What the sync did. */
   readonly status: HeavyHookDeliveryStatus;
   /** The config file (or plugin file) the hook lives in, absolute. */
@@ -367,6 +370,10 @@ export interface HeavyHookDeliveryApi {
   ) => Promise<HeavyHookDeliveryOutcome>;
   /** Install the Stop hook in a project-only KIMI_CODE_HOME. Older adapters target global Kimi config. */
   readonly syncProjectKimiStop?: (projectDir: string) => HeavyHookDeliveryOutcome;
+  /** Install a flat Stop handler in the project's .agents/hooks.json. */
+  readonly syncProjectAntigravityStop?: (
+    projectDir: string,
+  ) => Promise<HeavyHookDeliveryOutcome<'antigravity'>>;
   /**
    * Read-only: the project `.codex/hooks.json` files (the project and its
    * linked worktrees) that still hold CLEO's Codex hooks, and what the

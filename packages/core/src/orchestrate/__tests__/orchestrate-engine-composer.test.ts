@@ -25,7 +25,11 @@ import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import type { OrchestrateSpawnResult } from '@cleocode/contracts/operations/orchestrate.js';
-import { composeSpawnForTask, orchestrateSpawn } from '@cleocode/core/internal';
+import {
+  composeSpawnForTask,
+  orchestrateSpawn,
+  orchestrateSpawnExecute,
+} from '@cleocode/core/internal';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { CollectDashboardOptions } from '../../orchestration/dashboard.js';
 
@@ -607,6 +611,70 @@ describe('T932 — orchestrate-engine integration with composeSpawnPayload', () 
           },
         }),
       );
+
+    it.each([
+      ['other@machine', 'E_LEAD_MAILBOX_INVALID'],
+      ['unheld', 'E_LEAD_MAILBOX_UNHELD'],
+    ])('T15887 rejects %s before creating a worker or touching a worktree', async (name, code) => {
+      const { getTaskAccessor } = await import('@cleocode/core/internal');
+      const store = await getTaskAccessor(TEST_ROOT);
+      const before = await store.loadSessions();
+      // An empty .git would make provisioning fail if the mailbox check were late.
+      for (const noWorktree of [false, true]) {
+        const result = await orchestrateSpawn(
+          'T9321',
+          undefined,
+          TEST_ROOT,
+          TIER,
+          noWorktree,
+          undefined,
+          undefined,
+          false,
+          true,
+          name,
+        );
+        expect(result.error?.code).toBe(code);
+        expect((await store.loadSingleTask('T9321'))?.claim).toBeUndefined();
+        expect(await store.loadSessions()).toEqual(before);
+      }
+    });
+
+    it('T15887 refuses an unheld execute destination before provider selection', async () => {
+      const result = await orchestrateSpawnExecute(
+        'T9321',
+        'missing-test-adapter',
+        undefined,
+        TEST_ROOT,
+        TIER,
+        { leadMailbox: 'unheld' },
+      );
+      expect(result.error?.code).toBe('E_LEAD_MAILBOX_UNHELD');
+    });
+
+    it('T15887 rejects an unheld mailbox on resume before rebinding a worker', async () => {
+      const { getTaskAccessor } = await import('@cleocode/core/internal');
+      const store = await getTaskAccessor(TEST_ROOT);
+      const started = await orchestrateSpawn('T9321', undefined, TEST_ROOT, TIER, true);
+      expect(started.success).toBe(true);
+      const before = await store.loadSessions();
+      const claim = (await store.loadSingleTask('T9321'))?.claim;
+      expect(claim).toBeDefined();
+      const result = await orchestrateSpawn(
+        'T9321',
+        undefined,
+        TEST_ROOT,
+        TIER,
+        false,
+        undefined,
+        undefined,
+        true,
+        true,
+        'unheld',
+      );
+      expect(result.error?.code).toBe('E_LEAD_MAILBOX_UNHELD');
+      expect((await store.loadSingleTask('T9321'))?.claim).toEqual(claim);
+      expect(await store.loadSessions()).toEqual(before);
+    });
 
     it('spawn names the recorded lead mailbox when --lead-mbx is not given', async () => {
       await writeConfig(true);

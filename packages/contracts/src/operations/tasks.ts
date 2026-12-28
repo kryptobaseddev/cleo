@@ -1656,6 +1656,8 @@ export interface TasksUpdateQueryParams {
   notes?: string | string[];
   /** Bind the exact note as the next action to a PR linked to a project root. */
   checkpointPr?: number;
+  /** Digest of the ambiguous handoff to confirm for review with checkpointPr. */
+  confirmDirection?: string;
   /** Bind the action to a separate, open task in this project when no PR is in flight. */
   checkpointTask?: string;
   /** Explicit holds for this checkpoint, independent of task status. */
@@ -2000,7 +2002,7 @@ export interface TasksClaimParams {
   agentId?: string;
   /** Renew the caller's own lease instead of taking one (`--renew`). */
   renew?: boolean;
-  /** Take over an EXPIRED lease held by another session (`--take-over`, audited). */
+  /** Take over a lease that expired, or whose holder session ended or process is proven dead (`--take-over`, audited). */
   takeOver?: boolean;
   /** Take over a LIVE lease held by another session (`--force-claim`, audited). */
   forceClaim?: boolean;
@@ -2052,6 +2054,8 @@ export interface TasksClaimShowResult {
   secondsRemaining: number;
   /** True when the caller's bound session holds the lease. Null when no session is bound or the task is unclaimed. */
   heldByCaller: boolean | null;
+  /** Live ownership for this agent. A session match alone can include a different worker. */
+  callerState: 'held' | 'other' | 'expired' | 'unclaimed' | 'unknown';
   /** The lease, absent when the task was never claimed or the claim was released. */
   claim?: TaskClaim;
 }
@@ -2101,7 +2105,7 @@ export interface TasksUnclaimResult {
 export interface TasksStartQueryParams {
   /** Task to start. */
   taskId: string;
-  /** Take over an EXPIRED lease held by another session (`--take-over`). */
+  /** Take over a lease that expired, or whose holder session ended or process is proven dead (`--take-over`). */
   takeOver?: boolean;
   /** Take over a LIVE lease held by another session (`--force-claim`). */
   forceClaim?: boolean;
@@ -2846,6 +2850,7 @@ export const TASKS_UPDATE_INPUT_SCHEMA: JsonSchema = {
       items: { type: 'string', pattern: '\\S' },
     },
     checkpointPr: { type: 'integer', minimum: 1 },
+    confirmDirection: { type: 'string', pattern: '^[a-f0-9]{64}$' },
     checkpointTask: { type: 'string', minLength: 1 },
     checkpointBlockers: { type: 'array', items: { type: 'string', minLength: 1 } },
     retireHandoff: { type: 'boolean' },

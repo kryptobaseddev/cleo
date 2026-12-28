@@ -4,6 +4,7 @@ import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'nod
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
+import { extractFromFile } from '../../packages/cleo/scripts/generate-command-manifest.mjs';
 import {
   checkCapabilities,
   evaluateCapabilities,
@@ -69,6 +70,30 @@ afterEach(() => {
 });
 
 describe('capability inventory', () => {
+  it('attributes a lazy handler only to the command that imports it', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'cleo-lazy-command-'));
+    tempDirs.push(dir);
+    const commands = join(dir, 'src/cli/commands');
+    mkdirSync(commands, { recursive: true });
+    writeFileSync(
+      join(commands, 'rot.ts'),
+      "export const rotCommand = defineCommand({ run: () => dispatchRaw('query', 'docs', 'rot') });",
+    );
+    const file = join(commands, 'docs.ts');
+    writeFileSync(
+      file,
+      `export const otherCommand = defineCommand({ meta: { name: 'other' } });
+export const docsCommand = defineCommand({
+  meta: { name: 'docs' },
+  subCommands: { rot: async () => (await import('./rot.js')).rotCommand },
+});`,
+    );
+    expect(extractFromFile(file)).toMatchObject([
+      { name: 'other', dispatches: [] },
+      { name: 'docs', dispatches: ['docs.rot'] },
+    ]);
+  });
+
   it('distinguishes a committed snapshot from an unresolved base', () => {
     expect(fromGit('HEAD')).toMatchObject({ version: 1, entries: { cli: expect.any(Array) } });
     expect(() => fromGit('refs/heads/__missing_capability_fixture__')).toThrow();

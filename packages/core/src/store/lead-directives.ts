@@ -9,20 +9,19 @@
  * @epic T15641
  */
 
-import type { LeadDirective, ResumeDirectives } from '@cleocode/contracts';
+import type { LeadDirective, LeadOutsideHolds, ResumeDirectives } from '@cleocode/contracts';
 import { ExitCode } from '@cleocode/contracts/exit-codes.js';
-import { asc, eq } from 'drizzle-orm';
+import { and, asc, eq, inArray, like } from 'drizzle-orm';
 import { uuidv7 } from '../cloud/uuidv7.js';
+import { holdsWarning } from '../dispatch/mvi-projection.js';
 import { CleoError } from '../errors.js';
-import { isSessionHold } from '../sessions/handoff.js';
-import { getDb } from './sqlite.js';
+import { DIRECTIVE_BUDGET_BYTES, isSessionHold } from '../sessions/handoff.js';
+import type { HoldRetirement, TaskHoldHistory } from '../sessions/task-holds.js';
+import { getTaskAccessor } from './data-accessor.js';
+import { getDb, getNativeTasksDb } from './sqlite.js';
 import * as schema from './tasks-schema.js';
 
-/**
- * Bytes the current directives may take in a lead read. It decides what that read shows,
- * never what may be recorded: an add is not refused for size.
- */
-export const DIRECTIVE_BUDGET_BYTES = 2048;
+export { DIRECTIVE_BUDGET_BYTES };
 
 type Row = typeof schema.leadRecords.$inferSelect;
 type Db = Awaited<ReturnType<typeof getDb>>;
@@ -76,17 +75,55 @@ function readAll(db: Reader): LeadDirective[] {
     });
 }
 
-function boardRows(all: readonly LeadDirective[]): ResumeDirectives['current'] {
-  return all
-    .filter((d) => d.state === 'current')
-    .map(({ id, taskId, text, supersedes, source, sessionId }) => ({
-      id,
-      taskId,
-      text,
-      ...(supersedes && { supersedes }),
-      ...(source && { source }),
-      sessionId,
-    }));
+function boardRow(
+  { id, taskId, text, supersedes, source, sessionId }: LeadDirective,
+  detail: DirectiveDetail,
+): ResumeDirectives['current'][number] {
+  if (detail !== 'full') return { ...(detail === 'id' && { id }), text };
+  return {
+    id,
+    taskId,
+    text,
+    ...(supersedes && { supersedes }),
+    ...(source && { source }),
+    sessionId,
+  };
+}
+
+/**
+ * The agent name of the last recorded lead, whether its session still runs or not.
+ *
+ * @param projectRoot - Project root.
+ * @returns The name, or null when no lead checkpoint names one.
+ * @task T16129
+ */
+export async function readLeadAgent(projectRoot: string): Promise<string | null> {
+  const accessor = await getTaskAccessor(projectRoot);
+  const seat = await accessor.getMetaValue<{ agent?: string | null }>('lead_checkpoint');
+  return seat?.agent ?? null;
+}
+
+/**
+ * The current directives by who left them, most binding first (T16129). Any session can leave a
+ * STOP at its end, so those never push out what the owner or the lead recorded.
+ *
+ * @param all - Every directive, oldest first.
+ * @param lead - {@link readLeadAgent}.
+ * @returns `own` recorded with the directive command, `ended` left at the end of the lead's own
+ *   sessions, `foreign` left at the end of any other. Each oldest first.
+ */
+export function directivesByAuthor(
+  all: readonly LeadDirective[],
+  lead: string | null,
+): Record<'own' | 'ended' | 'foreign', LeadDirective[]> {
+  const current = all.filter((d) => d.state === 'current');
+  const left = current.filter((d) => d.source === 'session-end');
+  const mine = (d: LeadDirective) => lead !== null && d.agent === lead;
+  return {
+    own: current.filter((d) => d.source !== 'session-end'),
+    ended: left.filter(mine),
+    foreign: left.filter((d) => !mine(d)),
+  };
 }
 
 /**
@@ -105,9 +142,10 @@ export async function listLeadDirectives(
 }
 
 /**
- * The directives part of every lead read. Each one shown is whole. A STOP or HOLD goes
- * before any other directive and newer before older; what does not fit is counted in
- * `omitted` with the command that lists it.
+ * The directives part of every lead read. Each one shown is whole. The groups of
+ * {@link directivesByAuthor} go in their order. In each, a STOP or HOLD goes before any other
+ * directive and newer before older. What does not fit is counted in `omitted` with the
+ * command that lists it.
  *
  * @param projectRoot - Project root.
  * @param holdBytes - Room for STOPs and HOLDs. Other directives never take the total past
@@ -118,7 +156,8 @@ export async function readResumeDirectives(
   projectRoot: string,
   holdBytes = DIRECTIVE_BUDGET_BYTES,
 ): Promise<ResumeDirectives | undefined> {
-  return fitDirectives(await listLeadDirectives(projectRoot), { holdBytes });
+  const all = await listLeadDirectives(projectRoot);
+  return fitDirectives(all, await readLeadAgent(projectRoot), { holdBytes });
 }
 
 /** How much of each directive a read shows, richest first. The text is always whole. */
@@ -129,39 +168,59 @@ export type DirectiveDetail = 'full' | 'id' | 'text';
  * than one size.
  *
  * @param all - Every directive, oldest first.
+ * @param lead - {@link readLeadAgent}.
  * @param fit - Room for STOPs and HOLDs, room for the total once other directives are
  *   added, and which fields each row keeps.
  * @returns The projection, or undefined when no directive was ever recorded.
  */
 export function fitDirectives(
   all: readonly LeadDirective[],
+  lead: string | null,
   fit: { holdBytes: number; otherBytes?: number; detail?: DirectiveDetail },
 ): ResumeDirectives | undefined {
   if (!all.length) return undefined;
   const { holdBytes, otherBytes = DIRECTIVE_BUDGET_BYTES, detail = 'full' } = fit;
-  const rows = boardRows(all).map((row) =>
-    detail === 'full' ? row : { ...(detail === 'id' && { id: row.id }), text: row.text },
-  );
-  const newest = rows.toReversed();
-  const holds = newest.filter((row) => isSessionHold(row.text));
-  const others = newest.filter((row) => !holds.includes(row));
+  const { own, ended, foreign } = directivesByAuthor(all, lead);
+  const row = (d: LeadDirective) => ({
+    ...boardRow(d, detail),
+    ...(detail === 'full' && ended.includes(d) && { byLead: true as const }),
+  });
   let used = 2;
-  const fitting = (from: typeof rows, limit: number) =>
-    from.filter((row) => {
-      const cost = Buffer.byteLength(JSON.stringify(row)) + 1;
-      if (used + cost > limit) return false;
+  const shown = new Set<LeadDirective>();
+  const add = (from: readonly LeadDirective[], limit: number) => {
+    for (const directive of from.toReversed()) {
+      const cost = Buffer.byteLength(JSON.stringify(row(directive))) + 1;
+      if (used + cost > limit) continue;
       used += cost;
-      return true;
-    });
-  const shown = new Set([...fitting(holds, holdBytes), ...fitting(others, otherBytes)]);
-  const missing = (from: typeof rows) => from.filter((row) => !shown.has(row)).length;
+      shown.add(directive);
+    }
+  };
+  for (const group of [own, ended, foreign]) {
+    add(
+      group.filter((d) => isSessionHold(d.text)),
+      holdBytes,
+    );
+    add(
+      group.filter((d) => !isSessionHold(d.text)),
+      otherBytes,
+    );
+  }
+  const rows = [...own, ...ended, ...foreign];
+  const missing = rows.filter((d) => !shown.has(d));
+  const holds = missing.filter((d) => isSessionHold(d.text));
+  const others = holds.filter((d) => foreign.includes(d)).length;
+  const read = 'cleo session directive list' as const;
   return {
-    current: rows.filter((row) => shown.has(row)),
-    ...(shown.size < rows.length && {
+    current: rows.filter((d) => shown.has(d)).map(row),
+    ...(missing.length && {
       omitted: {
-        holds: missing(holds),
-        others: missing(others),
-        read: 'cleo session directive list',
+        holds: holds.length,
+        others: missing.length - holds.length,
+        ...(others && { foreign: others }),
+        read,
+        ...(holds.length && {
+          warning: holdsWarning(holds.length, read, others),
+        }),
       },
     }),
     superseded: all.filter((d) => d.state === 'superseded').length,
@@ -170,16 +229,264 @@ export function fitDirectives(
   };
 }
 
-/** The declared continuation task, else the first root, else null (project-wide). */
-async function defaultRoot(projectRoot: string): Promise<string | null> {
+/** Retirements of single task notes (T15688), by the note key each one names. The first one counts. */
+function noteRetirements(db: Reader): Map<string, HoldRetirement> {
+  const found = new Map<string, HoldRetirement>();
+  const rows = db
+    .select()
+    .from(schema.leadRecords)
+    .where(
+      and(eq(schema.leadRecords.kind, 'retire'), like(schema.leadRecords.supersedes, 'note:%')),
+    )
+    .orderBy(asc(schema.leadRecords.createdAt), asc(schema.leadRecords.id))
+    .all();
+  for (const row of rows) {
+    if (!row.supersedes || found.has(row.supersedes)) continue;
+    found.set(row.supersedes, {
+      at: row.createdAt,
+      reason: body(row).reason ?? 'reason not recorded',
+      agent: row.agent,
+      sessionId: row.sessionId,
+    });
+  }
+  return found;
+}
+
+/**
+ * {@link noteRetirements} of a project.
+ *
+ * @param projectRoot - Project root.
+ * @returns Each retirement by the note key it names.
+ */
+export async function readNoteRetirements(
+  projectRoot: string,
+): Promise<ReadonlyMap<string, HoldRetirement>> {
+  return noteRetirements(await getDb(projectRoot));
+}
+
+/** The notes of these tasks replayed. */
+async function noteHolds(
+  db: Reader,
+  taskIds: readonly string[],
+): Promise<Map<string, TaskHoldHistory>> {
+  const { replayTaskHolds } = await import('../sessions/task-holds.js');
+  const retirements = noteRetirements(db);
+  const rows = db
+    .select({ id: schema.tasks.id, notes: schema.tasks.notesJson })
+    .from(schema.tasks)
+    .where(inArray(schema.tasks.id, [...taskIds]))
+    .all();
+  return new Map(rows.map(({ id, notes }) => [id, replayTaskHolds(id, notes, retirements)]));
+}
+
+/**
+ * Who wrote these task notes, as recorded in the audit row of the update that added each.
+ * A note written before authors were recorded, or by another command, has none.
+ *
+ * @param projectRoot - Project root.
+ * @param notes - The notes, by task and digest.
+ * @returns The authors found, by digest.
+ */
+export async function readNoteAuthors(
+  projectRoot: string,
+  notes: readonly { taskId: string; digest: string }[],
+): Promise<Map<string, Author>> {
+  const found = new Map<string, Author>();
+  if (!notes.length) return found;
+  const wanted = new Set(notes.map((note) => note.digest));
+  const rows = (await getDb(projectRoot))
+    .select({ details: schema.auditLog.detailsJson })
+    .from(schema.auditLog)
+    .where(
+      and(
+        inArray(schema.auditLog.taskId, [...new Set(notes.map((note) => note.taskId))]),
+        eq(schema.auditLog.action, 'task_updated'),
+        like(schema.auditLog.detailsJson, '%"noteAuthor"%'),
+      ),
+    )
+    .all();
+  for (const { details } of rows) {
+    let author: Partial<Author> & { digests?: unknown };
+    try {
+      author = JSON.parse(details ?? '{}').noteAuthor ?? {};
+    } catch {
+      continue;
+    }
+    const { digests, sessionId = null, agent = null } = author;
+    for (const digest of Array.isArray(digests) ? digests : [])
+      if (wanted.has(digest)) found.set(digest, { sessionId, agent });
+  }
+  return found;
+}
+
+/** Outside holds listed with their text. The ids of all others follow. */
+const OUTSIDE_LISTED = 50;
+
+/**
+ * Every directive, then every STOP and HOLD in task notes, each whole and with its state.
+ *
+ * @param projectRoot - Project root.
+ * @param taskId - Only this task. Default: every directive, and the notes of the lead's roots,
+ *   of every open task below them and of the tasks its next action is about. Unretired holds on
+ *   all other tasks are a group of their own, so each hold is in exactly one.
+ * @returns The rows, and the tasks whose notes could not all be read.
+ * @task T15688
+ */
+export async function listStandingInstructions(
+  projectRoot: string,
+  taskId?: string,
+): Promise<{
+  directives: LeadDirective[];
+  outside?: LeadOutsideHolds;
+  unreadableTasks?: string[];
+}> {
+  const { directives, outside, unreadable } = await readInstructions(projectRoot, taskId);
+  const holds = outside
+    .flatMap((row) => row.standing.map((hold) => ({ ...hold, taskStatus: row.status })))
+    .sort((a, b) => (b.at ?? '').localeCompare(a.at ?? '') || a.taskId.localeCompare(b.taskId));
+  const listed = holds.slice(0, OUTSIDE_LISTED);
+  const authors = await readNoteAuthors(projectRoot, listed);
+  const idOf = (hold: { taskId: string; noteNumber: number }) =>
+    `${hold.taskId}#${hold.noteNumber}`;
+  const unreadableTasks = [
+    ...unreadable,
+    ...outside.flatMap((row) => (row.unreadable ? [row.taskId] : [])),
+  ];
+  return {
+    directives,
+    ...(holds.length && {
+      outside: {
+        total: holds.length,
+        holds: listed.map((hold) => ({
+          id: idOf(hold),
+          taskId: hold.taskId,
+          taskStatus: hold.taskStatus,
+          text: hold.text,
+          sessionId: authors.get(hold.digest)?.sessionId ?? null,
+          agent: authors.get(hold.digest)?.agent ?? null,
+          createdAt: hold.at ?? '',
+          retire: `cleo session directive retire ${idOf(hold)} --reason "<why>"`,
+        })),
+        ...(holds.length > listed.length && { more: holds.slice(listed.length).map(idOf) }),
+      },
+    }),
+    ...(unreadableTasks.length && { unreadableTasks }),
+  };
+}
+
+/** The rows of {@link listStandingInstructions}, with the notes outside the lead's tasks replayed. */
+async function readInstructions(
+  projectRoot: string,
+  taskId?: string,
+): Promise<{
+  directives: LeadDirective[];
+  unreadable: string[];
+  outside: (TaskHoldHistory & { taskId: string; status: string })[];
+}> {
+  const directives = await listLeadDirectives(projectRoot, taskId);
+  const { ids, roots } =
+    taskId === undefined ? await declaredTasks(projectRoot) : { ids: [taskId], roots: [] };
+  const [lead] = ids;
+  if (!lead) return { directives, unreadable: [], outside: [] };
+  const db = await getDb(projectRoot);
+  const histories = await noteHolds(db, ids);
+  const outside: (TaskHoldHistory & { taskId: string; status: string })[] = [];
+  const native = getNativeTasksDb(projectRoot);
+  const { readLeadAction, readOtherNotes, replayTaskHolds, retiredBy } = await import(
+    '../sessions/task-holds.js'
+  );
+  if (taskId === undefined && native) {
+    // The views also read the tasks of the next action, so this list must hold them too.
+    const { taskIds } = await readLeadAction(native, lead, histories.get(lead)?.notes ?? []);
+    const named = taskIds.filter((id) => !histories.has(id));
+    for (const [id, row] of await noteHolds(db, named)) histories.set(id, row);
+    const retirements = noteRetirements(db);
+    for (const { taskId: id, status, notes, below } of readOtherNotes(native, roots)) {
+      if (histories.has(id)) continue;
+      const row = replayTaskHolds(id, notes, retirements);
+      if (below) histories.set(id, row);
+      else outside.push({ taskId: id, status, ...row });
+    }
+  }
+  const holds = [...histories.values()].flatMap(({ standing, retired }) => [
+    ...standing.map((hold) => ({ ...hold, retirement: undefined })),
+    ...retired,
+  ]);
+  const authors = await readNoteAuthors(projectRoot, [
+    ...holds,
+    ...holds.flatMap(({ taskId, retirement }) =>
+      retirement?.digest ? [{ taskId, digest: retirement.digest }] : [],
+    ),
+  ]);
+  return {
+    directives: [
+      ...directives,
+      ...holds
+        .sort((a, b) => a.taskId.localeCompare(b.taskId) || a.noteNumber - b.noteNumber)
+        .map(({ taskId, noteNumber, at, text, digest, retirement }): LeadDirective => {
+          const author = authors.get(digest);
+          return {
+            id: `${taskId}#${noteNumber}`,
+            taskId,
+            text,
+            state: retirement ? 'retired' : 'current',
+            ...(retirement && {
+              reason: retirement.reason,
+              ...(retirement.at && { closedAt: retirement.at }),
+              closedBy: retiredBy(retirement, authors.get(retirement.digest ?? '')),
+            }),
+            source: 'task-note',
+            sessionId: author?.sessionId ?? null,
+            agent: author?.agent ?? null,
+            createdAt: at ?? '',
+          };
+        }),
+    ],
+    unreadable: [...histories].flatMap(([id, row]) => (row.unreadable ? [id] : [])),
+    outside,
+  };
+}
+
+/**
+ * The hold counts every lead view gives, for a view that reads no board (T15688).
+ *
+ * @param projectRoot - Project root.
+ * @returns The lead's holds, and the line about all others.
+ */
+export async function standingHoldCounts(
+  projectRoot: string,
+): Promise<{ holdsTotal?: number; outsideHolds?: string }> {
+  const { directives, outside } = await readInstructions(projectRoot);
+  const { outsideHoldsLine } = await import('../sessions/task-holds.js');
+  const holdsTotal = directives.filter(
+    (row) => row.source === 'task-note' && row.state === 'current',
+  ).length;
+  const line = outsideHoldsLine(
+    outside.reduce((n, row) => n + row.standing.length, 0),
+    outside.filter((row) => row.unreadable).length,
+  );
+  return { ...(holdsTotal && { holdsTotal }), ...(line && { outsideHolds: line.text }) };
+}
+
+/** The declared continuation task, then the other roots: alone, and with the source task last. */
+async function declaredTasks(projectRoot: string): Promise<{ ids: string[]; roots: string[] }> {
+  const none = { ids: [], roots: [] };
   const { readDeclaredProjectIdentity } = await import('@cleocode/paths');
   const identity = readDeclaredProjectIdentity(projectRoot);
-  if (!identity) return null;
+  if (!identity) return none;
   const { readProjectResumeAnchors } = await import('../project-info.js');
   const { declaration } = readProjectResumeAnchors(projectRoot, identity.projectId);
-  if (declaration.status !== 'valid') return null;
-  const { continuation, rootTaskIds } = declaration.anchors;
-  return continuation?.kind === 'task' ? continuation.id : (rootTaskIds[0] ?? null);
+  if (declaration.status !== 'valid') return none;
+  const { continuation, rootTaskIds, source } = declaration.anchors;
+  const first = continuation?.kind === 'task' ? [continuation.id] : [];
+  const roots = [...new Set([...first, ...rootTaskIds])];
+  const last = source.kind === 'task' ? [source.id] : [];
+  return { ids: [...new Set([...roots, ...last])], roots };
+}
+
+/** The declared continuation task, else the first root, else null (project-wide). */
+async function defaultRoot(projectRoot: string): Promise<string | null> {
+  return (await declaredTasks(projectRoot)).ids[0] ?? null;
 }
 
 async function caller(projectRoot: string, action: string): Promise<Author> {
@@ -318,19 +625,62 @@ export async function replaceLeadDirective(
   );
 }
 
+/** Retire the hold of one task note (T15688). The note stays; the row names it, who, when and why. */
+async function retireTaskNoteHold(
+  projectRoot: string,
+  taskId: string,
+  noteNumber: number,
+  reason: string,
+): Promise<{ directive: LeadDirective }> {
+  const id = `${taskId}#${noteNumber}`;
+  const author = await caller(projectRoot, 'retire a hold');
+  const db = await getDb(projectRoot);
+  const refuse = (code: ExitCode, message: string, fix: string): never => {
+    // @sync-invariant lead.directive.supersede-current only a standing hold of a plain note is retired here
+    throw new CleoError(code, message, { fix });
+  };
+  const list = `cleo session directive list --task ${taskId}`;
+  const history = (await noteHolds(db, [taskId])).get(taskId);
+  if (!history)
+    return refuse(ExitCode.NOT_FOUND, `Task ${taskId} not found`, 'cleo find "<title words>"');
+  const hold = history.standing.find((row) => row.noteNumber === noteNumber);
+  if (!hold) {
+    const gone = history.retired.find((row) => row.noteNumber === noteNumber);
+    return gone
+      ? refuse(ExitCode.VERSION_CONFLICT, `The hold in ${id} is already retired`, list)
+      : refuse(ExitCode.NOT_FOUND, `Note ${noteNumber} of ${taskId} holds no STOP or HOLD`, list);
+  }
+  const { key } = hold;
+  if (!key)
+    return refuse(
+      ExitCode.VALIDATION_ERROR,
+      `The hold in ${id} is part of a saved checkpoint`,
+      `Save a new checkpoint without it, or withdraw that one: cleo update ${taskId} --retire-handoff`,
+    );
+  // Notes are append-only, so the key read above still names this note. A second retirement
+  // of it by a racing writer changes nothing: the first one counts.
+  insert(db, author, { kind: 'retire', taskId, supersedes: key }, { reason });
+  const { directives } = await listStandingInstructions(projectRoot, taskId);
+  const directive = directives.find((row) => row.id === id);
+  return directive ? { directive } : refuse(ExitCode.NOT_FOUND, `${id} not found`, list);
+}
+
 /**
- * Withdraw a current directive. Its row stays, listed as retired.
+ * Withdraw a current directive, or the STOP or HOLD of one task note. It stays, listed as
+ * retired.
  *
  * @param projectRoot - Project root.
- * @param input - The directive and why it no longer applies.
+ * @param input - The directive id, or `<taskId>#<note number>`, and why it no longer applies.
  * @returns The retired directive.
- * @throws CleoError when the directive is not current or the reason is blank.
+ * @throws CleoError when it does not stand, a checkpoint carries it, or the reason is blank.
  */
 export async function retireLeadDirective(
   projectRoot: string,
   input: { id: string; reason: string },
 ): Promise<{ directive: LeadDirective }> {
   const reason = await required(input.reason, 'reason');
+  const note = /^(T\d+)#([1-9]\d*)$/.exec(input.id);
+  if (note?.[1]) return retireTaskNoteHold(projectRoot, note[1], Number(note[2]), reason);
   const author = await caller(projectRoot, 'retire a directive');
   const db = await getDb(projectRoot);
   return db.transaction(

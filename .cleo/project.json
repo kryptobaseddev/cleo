@@ -1,5 +1,22 @@
 {
   "schemaVersion": 1,
   "id": "c78d09c3a8ee",
-  "name": "cleocode"
+  "name": "cleocode",
+  "resumeAnchors": {
+    "schemaVersion": 1,
+    "projectId": "c78d09c3a8ee",
+    "rootTaskIds": [
+      "T15641",
+      "T15649",
+      "T15675"
+    ],
+    "continuation": {
+      "kind": "task",
+      "id": "T15641"
+    },
+    "source": {
+      "kind": "task",
+      "id": "T15641"
+    }
+  }
 }

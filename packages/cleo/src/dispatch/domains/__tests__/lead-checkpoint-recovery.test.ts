@@ -5,6 +5,7 @@ import { delimiter, join, resolve } from 'node:path';
 import type { ResumeBoard, Session, Task } from '@cleocode/contracts';
 import { allocateScratch, releaseScratch } from '@cleocode/core/paths.js';
 import { readLeadStartup } from '@cleocode/core/sessions/lead-startup';
+import { TERMINAL_KEY_SOURCES } from '@cleocode/core/sessions/terminal-identity.js';
 import { awaitBackgroundOps } from '@cleocode/core/store/background-ops';
 import { getTaskAccessor } from '@cleocode/core/store/data-accessor';
 import { getBrainAccessor } from '@cleocode/core/store/memory-accessor';
@@ -16,7 +17,7 @@ import { expect, it, vi } from 'vitest';
 import { parseSoleEnvelope } from '../../../cli/__tests__/helpers/envelope.js';
 import { SessionHandler } from '../session.js';
 
-async function checkRecovery(kind: 'pr' | 'task' | 'prose' | 'linked' | 'roundtrip') {
+async function checkRecovery(kind: 'pr' | 'task' | 'prose' | 'linked' | 'roundtrip' | 'wait') {
   const root = allocateScratch({ owner: 'session.board', purpose: 'cold-lead' });
   const dir = join(root, '.cleo');
   const home = join(root, 'home');
@@ -76,6 +77,10 @@ async function checkRecovery(kind: 'pr' | 'task' | 'prose' | 'linked' | 'roundtr
     vi.stubEnv('CLEO_HOME', home);
     vi.stubEnv('CLEO_SESSION_ID', undefined);
     vi.stubEnv('CLEO_AGENT_ID', undefined);
+    // Match the fresh CLI process. A second provider identity correctly denies the simulated lead seat.
+    vi.stubEnv('CLEO_AGENT_ROLE', undefined);
+    for (const { kind, envVar } of TERMINAL_KEY_SOURCES)
+      if (kind === 'provider') vi.stubEnv(envVar, undefined);
     vi.stubEnv('CLEO_AGENTMBX_DISABLE', '1');
     const projectId = 'cold-recovery-project';
     const resumeAnchors: ProjectResumeAnchors = {
@@ -95,6 +100,111 @@ async function checkRecovery(kind: 'pr' | 'task' | 'prose' | 'linked' | 'roundtr
       }),
     );
     writeFileSync(join(dir, 'project-info.json'), JSON.stringify({ projectId }));
+    const binary = join(root, 'agentmbx');
+    const observation = {
+      key: projectId,
+      state: 'live',
+      epoch: 1,
+      evidence: null,
+      head: {
+        agent: 'fixture-lead',
+        host: 'fixture',
+        kind: 'owner',
+        authority: 'owner',
+        exp: '2099-01-01T00:00:00.000Z',
+      },
+      liveness: {
+        scope: 'native',
+        state: 'active',
+        authoritative: true,
+        heartbeat_age_s: 1,
+        stale_after_s: 600,
+        session: { cli: 'claude', session_id: 'lead-session' },
+      },
+    };
+    writeFileSync(
+      binary,
+      `#!/bin/sh\ntest "$1 $2" = 'lead state' || exit 9\necho '${JSON.stringify(observation)}'\n`,
+      { mode: 0o700 },
+    );
+    if (kind === 'wait') {
+      const native = { CLAUDE_CODE_SESSION_ID: 'lead-session' };
+      const session = cli(
+        ['session', 'start', '--agent', 'fixture-lead'],
+        undefined,
+        undefined,
+        native,
+      ) as Session;
+      const sendHook = (sessionId: string, event: string, tool: string, offline: boolean) => {
+        const hook = spawnSync(
+          process.execPath,
+          [
+            resolve(import.meta.dirname, '../../../../bin/cleo.js'),
+            'hook',
+            'ask-enforce',
+            '--provider',
+            'claude-code',
+          ],
+          {
+            cwd: root,
+            encoding: 'utf8',
+            timeout: 30000,
+            env: {
+              CLAUDE_CODE_SESSION_ID: sessionId,
+              CLEO_AGENTMBX_BIN: binary,
+              PATH: process.env.PATH,
+              HOME: home,
+              CLEO_HOME: home,
+              CLEO_AGENTMBX_DISABLE: offline ? '1' : '0',
+              CLEO_DISABLE_AUTO_SYNC: '1',
+              CLEO_DAEMON_DISABLE: '1',
+              CLEO_STEWARD_UNIT_DISABLE: '1',
+              CLEO_WARM: '0',
+              CLEO_SESSION_ID: session.id,
+            },
+            input: JSON.stringify({
+              hook_event_name: event,
+              tool_name: 'AskUserQuestion',
+              session_id: sessionId,
+              tool_use_id: tool,
+            }),
+          },
+        );
+        expect(hook.status, hook.stderr).toBe(0);
+      };
+      sendHook('lead-session', 'PreToolUse', 'first-private-id', true);
+      const readWait = (...args: string[]) =>
+        cli(['session', 'board', '--lead', ...args], undefined, undefined, {
+          CLEO_AGENTMBX_BIN: binary,
+          CLEO_AGENTMBX_DISABLE: '0',
+        });
+      const board = readWait();
+      expect(board).toMatchObject({
+        ownerWait: {
+          state: 'unknown',
+          reason: 'unverified-start',
+          since: expect.any(String),
+          provider: 'claude-code',
+          sessionId: session.id,
+        },
+        recheckCursor: null,
+        leadTransfer: { authorized: false },
+      });
+      expect(JSON.stringify(board)).not.toContain('first-private-id');
+      sendHook('lead-session', 'PreToolUse', 'same', false);
+      const pending = { ownerWait: { state: 'pending', sessionId: session.id, count: 1 } };
+      expect(readWait()).toMatchObject(pending);
+      expect(readWait('--crash-checkpoint')).toMatchObject(pending);
+      expect(readWait('--crash-checkpoint', '--cursor', 'previous')).not.toMatchObject(pending);
+      sendHook('nested-session', 'Interrupt', 'same', false);
+      sendHook('nested-session', 'PreToolUse', 'same', true);
+      sendHook('nested-session', 'PostToolUse', 'same', true);
+      expect(readWait()).toMatchObject(pending);
+      sendHook('lead-session', 'PostToolUse', 'same', true);
+      expect(readWait()).toMatchObject({ ownerWait: { state: 'returned', sessionId: session.id } });
+      return;
+    }
+
     const leadHandoff = {
       sourceTaskIds: ['T801', 'T802'],
       prNumber: 317,
@@ -509,33 +619,6 @@ esac
       data: { projectLesson: board.projectLesson },
     });
     expect(initial.content[0]!.text).not.toContain('Private incident history');
-    const binary = join(root, 'agentmbx');
-    const observation = {
-      key: projectId,
-      state: 'live',
-      epoch: 1,
-      evidence: null,
-      head: {
-        agent: 'fixture-lead',
-        host: 'fixture',
-        kind: 'owner',
-        authority: 'owner',
-        exp: '2099-01-01T00:00:00.000Z',
-      },
-      liveness: {
-        scope: 'native',
-        state: 'active',
-        authoritative: true,
-        heartbeat_age_s: 1,
-        stale_after_s: 600,
-        session: { cli: 'claude', session_id: 'lead-session' },
-      },
-    };
-    writeFileSync(
-      binary,
-      `#!/bin/sh\ntest "$1 $2" = 'lead state' || exit 9\necho '${JSON.stringify(observation)}'\n`,
-      { mode: 0o700 },
-    );
     // T15646: the lead view is the same on the CLI and MCP, for any session that names it.
     const view = cli(['session', 'board', '--resume', '--no-mbx', '--no-prs']);
     expect(view).toMatchObject({
@@ -568,8 +651,15 @@ esac
         prs: { state: 'live', open: 2 },
         incumbent: { state: 'live', agent: 'fixture-lead' },
       });
-      // With live PRs and the lead lookup, the native hook carries the same bytes too.
+      // spawnSync gives the CLI only the fixture identity. Give the in-process
+      // gateway the same clean harness, even when Vitest runs inside a worker.
+      for (const { kind, envVar } of TERMINAL_KEY_SOURCES)
+        if (kind === 'provider') vi.stubEnv(envVar, undefined);
       for (const [key, value] of Object.entries(lead)) vi.stubEnv(key, value);
+      vi.stubEnv('CLEO_AGENT_ROLE', 'worker');
+      const worker = await callTool(gateway, 'cleo_session_board', { resume: true });
+      expect(JSON.parse(worker.content[0]!.text).data).toMatchObject({ notice });
+      vi.stubEnv('CLEO_AGENT_ROLE', undefined);
       const reply = await callTool(gateway, 'cleo_session_board', { resume: true });
       expect(JSON.stringify(JSON.parse(reply.content[0]!.text).data)).toBe(live);
       expect(JSON.stringify((await readLeadStartup(root))?.resume)).toBe(live);
@@ -698,6 +788,42 @@ esac
         expect(refusal).not.toHaveProperty('data');
         expect(JSON.stringify(refusal)).not.toContain('Separate release hold');
       }
+      // A worker changed a child of the second declared root. Neither the PRs nor the checkpoint moved.
+      const child: Task = {
+        id: 'T804',
+        title: 'Assigned follow-up',
+        description: 'Fixture',
+        parentId: 'T802',
+        type: 'subtask',
+        status: 'pending',
+        priority: 'medium',
+        createdAt: updatedAt,
+        updatedAt: new Date().toISOString(),
+        notes: ['worker report stays on the task'],
+      };
+      await (await getTaskAccessor(root)).upsertSingleTask(child);
+      const reviewChildTasks = { ids: [child.id] };
+      const revised = await read(refresh);
+      expect(revised).toMatchObject({ success: true, data: { ...captured, reviewChildTasks } });
+      expect(revised.data.recheckCursor).toBeTruthy();
+      expect(revised.data.recheckCursor).not.toBe(first.data.recheckCursor);
+      expect(cli(['session', 'board', '--lead', '--no-mbx', '--prs'])).toEqual(revised.data);
+      const resumed = cli(['session', 'board', '--resume', '--no-mbx', '--prs']);
+      const mcp = await callTool(gateway, 'cleo_session_board', {
+        resume: true,
+        mbx: false,
+        prs: true,
+      });
+      expect(JSON.parse(mcp.content[0]!.text)).toEqual(
+        expect.objectContaining({ success: true, data: resumed }),
+      );
+      expect(resumed).toMatchObject({
+        reviewChildTasks,
+        transferAuthorized: false,
+        savedNextAction: leadHandoff.savedNextAction,
+      });
+      expect(JSON.stringify(resumed)).not.toContain('worker report stays on the task');
+
       renderGitHub('c'.repeat(40));
       const changed = {
         leadTransfer,
@@ -834,6 +960,12 @@ esac
     releaseScratch(root);
   }
 }
+
+it.skipIf(process.platform === 'win32')(
+  'T15699 recovers a first native ask during a mailbox fault in a clean CLI without a checkpoint',
+  () => checkRecovery('wait'),
+  90000,
+);
 
 it.skipIf(process.platform === 'win32')(
   'T15627 T15637 cold CLI, hooks and MCP retain session holds and detect a changed second PR after a linked checkpoint without a queue note',

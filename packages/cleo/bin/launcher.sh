@@ -16,11 +16,16 @@
 # with exit 1, the same envelope bin/cleo.js prints, and to forward signals so
 # the CLI never outlives it.
 
-# Offline probes, native read-only show, and warm-eligible reads exec the native front door;
-# cleo-warm handles native/warm gating and supervises any fallback Node child.
+# Offline probes, native read-only show, native no-goal hook stop, and warm-eligible reads
+# exec the native front door; cleo-warm handles native/warm gating and supervises any fallback Node child.
 case ${1-} in
   --version|--help)
     if [ "$#" -eq 1 ] && [ -x "$CLEO_PKG_DIR/bin/cleo-warm" ]; then
+      CLEO_WARM_DIRECT="$CLEO_PKG_DIR/bin" CLEO_LAUNCH_HEAP_MB="${CLEO_LAUNCH_HEAP_MB:-1536}" \
+        exec "$CLEO_PKG_DIR/bin/cleo-warm" "$@"
+    fi ;;
+  hook)
+    if [ "${2-}" = stop ] && [ "${CLEO_NATIVE-}" != 0 ] && [ -x "$CLEO_PKG_DIR/bin/cleo-warm" ]; then
       CLEO_WARM_DIRECT="$CLEO_PKG_DIR/bin" CLEO_LAUNCH_HEAP_MB="${CLEO_LAUNCH_HEAP_MB:-1536}" \
         exec "$CLEO_PKG_DIR/bin/cleo-warm" "$@"
     fi ;;
@@ -87,8 +92,9 @@ trap 'cleo_forward HUP' HUP
 # With the cap in execArgv, bin/cleo.js imports the CLI in-process.
 # CLEO_LAUNCHER_PIDS names this shell (and any enclosing cleo's), so the CLI
 # never takes it for the calling agent (T15661, core terminal-identity.ts).
+# CLEO_LAUNCHER_PARENT names this shell's own parent, for when `ps` fails (T16024).
 exec 3<&0
-CLEO_LAUNCHER_PIDS="$$${CLEO_LAUNCHER_PIDS:+ $CLEO_LAUNCHER_PIDS}" \
+CLEO_LAUNCHER_PIDS="$$${CLEO_LAUNCHER_PIDS:+ $CLEO_LAUNCHER_PIDS}" CLEO_LAUNCHER_PARENT="$$:$PPID" \
   node "--max-old-space-size=$cleo_mb" --disable-warning=ExperimentalWarning \
   "$CLEO_PKG_DIR/bin/cleo.js" "$@" <&3 3<&- &
 cleo_pid=$!

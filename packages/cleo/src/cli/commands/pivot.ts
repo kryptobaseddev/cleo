@@ -45,7 +45,7 @@ export const pivotCommand = defineCommand({
     'take-over': {
       type: 'boolean',
       description:
-        'Take over an expired lease or a claim left by an ended or orphaned session on toTaskId (audited)',
+        'Take over a lease that expired, or whose holder session ended or process is proven dead, on toTaskId (audited)',
     },
     'force-claim': {
       type: 'boolean',

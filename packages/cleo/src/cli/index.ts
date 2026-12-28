@@ -81,6 +81,15 @@ enforceNodeVersion();
 // exists, drop it from the environment so no spawned tool inherits it.
 releaseCliThreadpoolEnv();
 
+// T16024: who started this process's launcher, for the identity walk when `ps` fails
+// (LAUNCHER_PARENT_KEY in core terminal-identity.ts). No child inherits it.
+Reflect.set(
+  globalThis,
+  Symbol.for('cleocode.sessions.launcherParent'),
+  process.env['CLEO_LAUNCHER_PARENT'],
+);
+delete process.env['CLEO_LAUNCHER_PARENT'];
+
 // T13126 — answer the module resolutions that dominate CLI startup without
 // Node re-parsing each package's whole `exports` map per import edge
 // (nodejs/node#66485). Every command module and all of CORE arrive through
@@ -156,6 +165,8 @@ alias('ls', 'listCommand');
 alias('tags', 'labelsCommand');
 alias('pipeline', 'phaseCommand');
 
+const PLAN_OPT_OUT = new Set(['--', '--no-plan']);
+
 /**
  * Core CLI startup: resolves global flags, optionally runs startup maintenance,
  * wires the main command, and hands off to citty's `runMain`.
@@ -166,7 +177,21 @@ alias('pipeline', 'phaseCommand');
 async function startCli(): Promise<void> {
   const { argv, idempotencyKey } = extractIdempotencyKeyArg(process.argv.slice(2));
   setIdempotencyKeyContext(idempotencyKey);
+  // Include checkout discovery during startup in the command's read snapshot.
+  const plan =
+    argv[0] === 'done' &&
+    argv.includes('--plan') &&
+    !argv.some(
+      (arg) => PLAN_OPT_OUT.has(arg) || arg.startsWith('--plan=') || arg.startsWith('--from-merge'),
+    );
+  if (argv[0] === 'resume' || plan) {
+    const { withQueryCache } = await import('@cleocode/paths');
+    return withQueryCache(() => runCli(argv));
+  }
+  return runCli(argv);
+}
 
+async function runCli(argv: string[]): Promise<void> {
   // Parse global format + field flags from argv.
   const rawOpts: Record<string, unknown> = {};
   let verboseFlag = false;
@@ -467,6 +492,29 @@ function asCittyCliError(value: unknown): CittyCliError | null {
 }
 
 /**
+ * Commands that still run while the damaged global store is stopped (T15933): they inspect or
+ * recover a store, install a fixed CLEO, or (`hook`, `run`) serve a harness or a build and
+ * report no store data.
+ */
+const STOPPED_STORE_COMMANDS = new Set([
+  'doctor',
+  'backup',
+  'restore',
+  'self-update',
+  'upgrade',
+  'hook',
+  'run',
+  'version',
+]);
+
+/**
+ * Commands that still show recovery information while another process holds the damaged global
+ * store, with a `W_DB_DAMAGED` warning (T15933). Closing the holders can take a while, and a
+ * recovering agent needs its own project's records meanwhile.
+ */
+const HELD_STORE_READS = new Set(['briefing', 'resume', 'show', 'session board', 'session status']);
+
+/**
  * Drop-in replacement for citty's `runMain` that ALWAYS emits a LAFS envelope
  * on error.
  *
@@ -693,6 +741,13 @@ async function runMainWithLafsEnvelope(
   await withWarningCollector(collector, async () => {
     await prepareCommand();
     try {
+      // T15933: the startup writes above opened the global store. If it is damaged, stop here,
+      // except for the commands that inspect or recover a store and for harness hooks.
+      const [verb = '', sub = ''] = rawArgs.filter((a) => !a.startsWith('-'));
+      if (!worktreeInventory && !STOPPED_STORE_COMMANDS.has(verb))
+        (await import('@cleocode/core/store/dual-scope-db.js')).assertGlobalStoreNotStopped(
+          HELD_STORE_READS.has(verb) || HELD_STORE_READS.has(`${verb} ${sub}`),
+        );
       await runCommand(cmd, { rawArgs });
     } catch (err) {
       // NOTE: every branch in this catch ends in `settleThenExit`, which exits

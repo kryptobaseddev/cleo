@@ -516,7 +516,7 @@ export const PROBES = Object.freeze([
     maxRssMb: 295,
   },
   {
-    // T15740: `cleo complete` on a task with unmet verification gates exits 45
+    // T15740: in advisory mode, `cleo complete` with unmet verification gates exits 45
     // (E_CLEO_GATE_DEPENDENCY) and projects a task/v1 refusal through
     // `@cleocode/runtime/gateway/mcp/task-v1-emitter`. When
     // `runtime/gateway/mcp/server.ts` imported `getLogger` from `@cleocode/core`
@@ -528,7 +528,7 @@ export const PROBES = Object.freeze([
     args: ['complete', 'T001'],
     needsProject: true,
     session: true,
-    env: { PATH: '' },
+    env: { PATH: '', CLEO_LIFECYCLE_MODE: 'advisory' },
     forbid: [CORE_BARREL, CONTRACTS_BARREL, RUNTIME_MCP_BARREL, MODEL_SDKS, DRIZZLE_CJS],
     expectExit: 45,
     maxModules: 900,

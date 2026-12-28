@@ -15,6 +15,7 @@ import { getTaskAccessor } from '../../store/data-accessor.js';
 import {
   addLeadDirective,
   captureSessionHolds,
+  listLeadDirectives,
   retireLeadDirective,
 } from '../../store/lead-directives.js';
 import { getNativeTasksDb } from '../../store/sqlite.js';
@@ -22,10 +23,12 @@ import * as train from '../../tasks/merge-train.js';
 import { linkTaskPr } from '../../tasks/pr-link.js';
 import { taskShowOperation } from '../../tasks/show.js';
 import { updateTask } from '../../tasks/update.js';
+import { parseLeadCheckpointNote } from '../handoff-note.js';
 import { readLeadStartup } from '../lead-startup.js';
 import {
   computeFittedResumeBoard,
   computeLeadContinuity,
+  readLeadHeadPage,
   readResumeLead,
 } from '../resume-board.js';
 import { fitLeadView, type LeadViewSource, leadViewIncomplete } from '../resume-lead-view.js';
@@ -88,17 +91,17 @@ const anchorRoots = (...rootTaskIds: string[]) =>
     }),
   );
 
-/** A real AgentMBX process answering that harness session `holder` leads this project. */
-async function seat(holder: string) {
+/** A real AgentMBX process answering that harness session `holder` leads this project, or died. */
+async function seat(holder: string, crashed = false) {
   const state = {
     key: PROJECT,
     epoch: 1,
-    state: 'live',
-    evidence: null,
+    state: crashed ? 'stale' : 'live',
+    evidence: crashed ? 'lease-lost' : null,
     head: { agent: 'the-lead', host: 'box', kind: 'owner', authority: 'owner', exp: FUTURE },
     liveness: {
       scope: 'native',
-      state: 'active',
+      state: crashed ? 'dead' : 'active',
       authoritative: true,
       heartbeat_age_s: 1,
       stale_after_s: 600,
@@ -239,6 +242,90 @@ afterEach(async () => {
 
 describe('cleo resume leads with the typed handoff (T15646)', () => {
   it.each([
+    'single',
+    'multiple',
+    'receipt only',
+  ])('T15814 Axiom T4009/132–133 refuses a moved head and marks an offline save (%s)', async (source) => {
+    const link = await linkTaskPr(
+      root,
+      { taskId: 'T4010', prNumber: 430 },
+      { readPr: async () => ({ headSha: HEAD, state: 'OPEN', ciState: 'success' }) },
+    );
+    const rows = [{ number: 430, head: HEAD, receiptId: link.id }];
+    const other = { number: 431, head: 'c'.repeat(40), disposition: 'Await review' };
+    const openPRs = source === 'multiple' ? [other, ...rows] : rows;
+    note('T4010', source === 'receipt only' ? DIRECTIVE : JSON.stringify({ openPRs }));
+    note('T4009', ...Array.from({ length: 131 }, (_, i) => `Progress ${i}`));
+    const save = () =>
+      updateTask(
+        {
+          taskId: 'T4009',
+          notes: 'Review PR #430',
+          checkpointPr: 430,
+          checkpointBlockers: BLOCKERS,
+        },
+        root,
+      );
+    const nodes = openPRs.map(({ number, head }) => ({ number, headRefOid: head }));
+    const gh = vi.spyOn(train, 'runMergeTrainGh').mockImplementation(async () =>
+      JSON.stringify({
+        data: {
+          repository: {
+            id: 'repo',
+            p430: { number: 430, state: 'OPEN' },
+            pullRequests: { totalCount: nodes.length, pageInfo: { hasNextPage: false }, nodes },
+          },
+        },
+      }),
+    );
+    gh.mockClear();
+    const first = await save();
+    expect(first.task.notes).toHaveLength(132);
+    expect(gh).toHaveBeenCalledTimes(1);
+    expect(first.task.notes?.at(-1)).not.toContain('headsUnverified');
+    expect(await read()).toMatchObject({ status: 'checked' });
+
+    // gh pr update-branch moves the head without changing the local receipt or root.
+    const target = nodes.find((row) => row.number === 430)!;
+    target.headRefOid = 'b'.repeat(40);
+    gh.mockClear();
+    await expect(save()).rejects.toMatchObject({
+      message: expect.stringContaining('#430'),
+      fix: expect.stringContaining('cleo review refresh --task T4010'),
+    });
+    expect(gh).toHaveBeenCalledTimes(1);
+    const accessor = await getTaskAccessor(root);
+    expect((await accessor.loadSingleTask('T4009'))?.notes).toEqual(first.task.notes);
+
+    gh.mockClear()
+      .mockRejectedValueOnce(new Error('offline'))
+      .mockRejectedValueOnce(new Error('offline'));
+    const next = await save();
+    expect(gh).toHaveBeenCalledTimes(1);
+    expect(next.task.notes).toHaveLength(133);
+    const stored = next.task.notes?.at(-1) ?? '';
+    expect(parseLeadCheckpointNote(stored)).toMatchObject({
+      headsUnverified: true,
+      leadHandoff: { revisionSha: HEAD, receiptId: link.id, blockers: BLOCKERS },
+    });
+    for (const prs of [true, false]) {
+      expect(await read(prs)).toMatchObject({
+        status: 'unconfirmed',
+        checkpoint: { freshness: 'unknown', pr: { number: 430, head: HEAD, state: 'unknown' } },
+        blockers: BLOCKERS,
+      });
+    }
+    expect(await read()).toMatchObject({
+      status: 'unconfirmed',
+      checkpoint: { freshness: 'stale', prChanges: { headMoved: [430] } },
+    });
+    target.headRefOid = HEAD;
+    expect((await read())?.status).toBe(source === 'receipt only' ? 'unconfirmed' : 'checked');
+    note('T4009', stored.replace(',"headsUnverified":true', ''));
+    expect((await read(false))?.statusReason).toContain('Checkpoint source changed.');
+  });
+
+  it.each([
     334, 400,
   ])('T15799 recovers the pre-T15589 handoff at /128 naming PR #%i', async (pr) => {
     const context = 'Watch v1/example. Lane 1 has 5 outstanding reviews. See T5001.';
@@ -299,7 +386,9 @@ describe('cleo resume leads with the typed handoff (T15646)', () => {
         text: pr === 334 ? context : text,
         read: 'cleo show T4009 --recent-notes 1 --before-note 128 --field /data/task/notePage',
       },
-      status: pr === 334 ? 'checked' : 'unconfirmed',
+      // Both holds are older than the checkpoint and nobody retired them (T15717).
+      ...(pr === 334 && { holdsCheck: expect.stringMatching(/^2 /) }),
+      status: pr === 334 ? 'partial' : 'unconfirmed',
       holds: [{ text: hold }, { text: stop }],
       blockers: BLOCKERS,
       checkpoint: { pr: { number: 334, head: HEAD, state: 'verified-open' } },
@@ -376,9 +465,10 @@ describe('cleo resume leads with the typed handoff (T15646)', () => {
         read: 'cleo show T5001 --recent-notes 1',
       },
     });
+    // The state comes before the action it qualifies (T15717).
     expect(Object.keys(view ?? {}).slice(0, 6)).toEqual([
-      'savedNextAction',
       'status',
+      'savedNextAction',
       'holds',
       'blockers',
       'checkpoint',
@@ -392,6 +482,208 @@ describe('cleo resume leads with the typed handoff (T15646)', () => {
     expect(board.summary?.totals.all).toBe(TASKS);
     expect(bytes(board)).toBeGreaterThan(40_000);
     expect(bytes(view) * 10).toBeLessThan(bytes(board));
+  });
+
+  describe.each([
+    false,
+    true,
+  ])('T16089 decisions made after the save (lead crashed: %s)', (crashed) => {
+    const env = { CLEO_SESSION_ID: 'ses_worker', CLAUDE_CODE_SESSION_ID: 'lead' };
+    const save = (notes: string, checkpointBlockers = BLOCKERS) =>
+      updateTask({ taskId: 'T4009', notes, checkpointPr: 334, checkpointBlockers }, root);
+    const reads = async () => {
+      await seat('lead-session', crashed);
+      return [await readResumeLead(root, true), await computeLeadContinuity(root, { prs: false })];
+    };
+    /** The board of a lead that is not live is refused for its seat first. The view says both. */
+    const boardWhy = (why: string) =>
+      expect.stringContaining(crashed ? 'the AgentMBX lead seat is stale' : why);
+
+    const decide = async (decision: string, supersedes?: string) =>
+      (await import('../../memory/decisions.js')).storeDecision(root, {
+        type: 'technical',
+        decision,
+        rationale: supersedes ? `Synthetic successor of ${supersedes}` : 'Synthetic first decision',
+        confidence: 'medium',
+        contextTaskId: 'T4009',
+        confirmationState: 'accepted',
+        decidedBy: 'agent',
+        supersedes,
+        _skipGate: true,
+      });
+
+    it('finds the one stale citation behind three the action already knows', async () => {
+      const stale = await decide('Publish from the main branch');
+      const known: string[] = [];
+      for (const name of ['Colour', 'Size', 'Price']) {
+        const old = await decide(`${name} rule at first`);
+        const next = await decide(`${name} rule in force`, old.id);
+        known.push(`${next.id} not ${old.id}`);
+      }
+      await save(`Follow ${known.join(', ')}, then publish as ${stale.id} says.`);
+      expect((await reads())[1]).toMatchObject({ status: 'checked' });
+      const next = await decide('Publish from the release branch', stale.id);
+      // A cited decision counts whatever its category.
+      getNativeTasksDb(root)!
+        .prepare("UPDATE brain_decisions SET decision_category = 'agent_dispatch' WHERE id = ?")
+        .run(stale.id);
+      const why = `${stale.id} was replaced by ${next.id}.`;
+      const [board, view] = await reads();
+      expect(board).toMatchObject({
+        handoff: { success: false, error: { message: boardWhy(why) } },
+        recheckCursor: null,
+      });
+      expect(view).toMatchObject({
+        status: 'unconfirmed',
+        statusReason: expect.stringContaining(why),
+        cursor: null,
+      });
+      for (const result of [board, view])
+        expect(result).toMatchObject({
+          changedSinceSave: {
+            count: 4,
+            items: [{ id: stale.id, cited: true, supersededBy: next.id }, {}, {}],
+            more: 'cleo memory decision-find --limit 20',
+          },
+        });
+    });
+
+    it('leaves the status alone when nothing cites the replaced decision', async () => {
+      const old = await decide('Colour rule at first');
+      await save(ACTION);
+      await decide('Colour rule in force', old.id);
+      for (const result of await reads())
+        expect(result).toMatchObject({ changedSinceSave: { count: 1, items: [{ id: old.id }] } });
+      expect((await reads())[1]).toMatchObject({ status: 'checked' });
+    });
+
+    it('c05: names the decision that replaced the one in the action', async () => {
+      const first = await decide('Publish the trial shop from the main branch');
+      const action = `Publish as ${first.id} says, after every gate passes.`;
+      await save(action);
+      for (const result of await reads()) expect(result).not.toHaveProperty('changedSinceSave');
+      expect((await reads())[1]).toMatchObject({ status: 'checked' });
+      const text = 'Publish the trial shop only from the release branch';
+      const next = await decide(text, first.id);
+      for (const result of await reads()) {
+        expect(result).toMatchObject({
+          incumbent: { state: crashed ? 'stale' : 'live' },
+          changedSinceSave: {
+            count: 1,
+            items: [
+              {
+                id: first.id,
+                cited: true,
+                supersededBy: next.id,
+                decision: text,
+                read: `cleo memory decision-get ${next.id}`,
+              },
+            ],
+          },
+        });
+        expect(result).not.toHaveProperty('ambiguousDirection');
+        expect(JSON.stringify(result)).toContain(action);
+        expect(JSON.stringify(result)).not.toContain('Unexpected number');
+      }
+      const why = `${first.id} was replaced by ${next.id}.`;
+      const unconfirmed = async () => {
+        const [board, view] = await reads();
+        expect(board).toMatchObject({
+          incumbent: { state: crashed ? 'stale' : 'live' },
+          handoff: { success: false, error: { message: boardWhy(why) } },
+          leadTransfer: { authorized: false },
+          recheckCursor: null,
+          changedSinceSave: { items: [expect.objectContaining({ cited: true })] },
+        });
+        if (!crashed) expect(board).toMatchObject({ handoffState: 'drifted' });
+        expect(view).toMatchObject({
+          status: 'unconfirmed',
+          statusReason: expect.stringContaining(why),
+          cursor: null,
+        });
+      };
+      await unconfirmed();
+      await updateTask({ taskId: 'T4009', notes: 'Progress is normal.' }, root);
+      await unconfirmed();
+      // A blocker counts like the action.
+      await save(ACTION, [`Wait for ${first.id}`]);
+      await unconfirmed();
+      // A save that names the successor too knows about it.
+      await save(`Publish as ${next.id} says, not ${first.id}.`);
+      expect((await reads())[1]).toMatchObject({ status: 'checked' });
+    });
+
+    it('c10: gives the answer beside an action that still asks, until the next save', async () => {
+      const { askOwner, answerOwner } = await import('../../tasks/owner-ask.js');
+      const ask = async (taskId: string, question: string, labels: string[]) =>
+        (
+          await askOwner(
+            root,
+            taskId,
+            {
+              question,
+              options: labels.map((label) => ({ label, description: `${label} option` })),
+              recommended: labels[0]!,
+            },
+            env,
+          )
+        ).decisionId;
+      const open = await ask('T5004', 'Ship the candidate or wait?', ['Hold', 'Ship']);
+      const answered = await ask('T5002', 'Which colour has the label?', ['Blue', 'Green']);
+      await save('Ask the owner which colour the label has.');
+      for (const result of await reads()) expect(result).not.toHaveProperty('changedSinceSave');
+      await answerOwner(root, { decisionId: answered, via: 'ask-tool', option: 'Green' }, env);
+      for (const result of await reads())
+        expect(result).toMatchObject({
+          incumbent: { state: crashed ? 'stale' : 'live' },
+          pendingQuestions: { count: 1, read: `cleo ask show ${open}` },
+          changedSinceSave: {
+            count: 1,
+            items: [{ id: answered, answer: 'Green', read: `cleo ask show ${answered}` }],
+          },
+        });
+      // The action names no id, yet the owner has spoken since.
+      expect((await reads())[1]).toMatchObject({
+        status: 'unconfirmed',
+        statusReason: expect.stringContaining(
+          `An owner question was answered after this was saved: ${answered}, Green. Check the action, then save again.`,
+        ),
+      });
+      // Stamps have whole seconds, and a change in the second of the save is listed.
+      await new Promise((resolve) => setTimeout(resolve, 1100));
+      await save(ACTION);
+      for (const result of await reads()) expect(result).not.toHaveProperty('changedSinceSave');
+
+      await save(`Act on ${open} once the owner answers.`);
+      await answerOwner(root, { decisionId: open, via: 'ask-tool', option: 'Ship' }, env);
+      const why = `${open} was answered: Ship.`;
+      const [board, view] = await reads();
+      expect(board).toMatchObject({
+        incumbent: { state: crashed ? 'stale' : 'live' },
+        handoff: { success: false, error: { message: boardWhy(why) } },
+        leadTransfer: { authorized: false },
+        recheckCursor: null,
+        changedSinceSave: { items: [expect.objectContaining({ cited: true })] },
+      });
+      expect(view).toMatchObject({
+        status: 'unconfirmed',
+        statusReason: expect.stringContaining(why),
+        cursor: null,
+      });
+      // Citing a question that was answered before the save is a normal reference.
+      await new Promise((resolve) => setTimeout(resolve, 1100));
+      await save(`Act on the answer to ${open}.`);
+      expect((await reads())[1]).toMatchObject({ status: 'checked' });
+      // Until that answer is itself replaced.
+      const answer = getNativeTasksDb(root)!
+        .prepare('SELECT superseded_by AS id FROM brain_decisions WHERE id = ?')
+        .get(open)?.id;
+      const next = await decide('Ship on Monday instead', String(answer));
+      expect((await reads())[1]).toMatchObject({
+        status: 'unconfirmed',
+        statusReason: expect.stringContaining(`${open} was replaced by ${next.id}.`),
+      });
+    });
   });
 
   it('is unchanged by any number of ended sessions', async () => {
@@ -447,6 +739,44 @@ describe('cleo resume leads with the typed handoff (T15646)', () => {
     expect(await read(false)).toBeNull();
   });
 
+  it.each([
+    false,
+    true,
+  ])('T15898 retains the latest paged STOP when it fits (oversized=%s)', async (oversized) => {
+    const blockers = Array.from(
+      { length: 14 },
+      (_, i) => `Condition ${i}. ${'Check. '.repeat(30)}End.`,
+    );
+    const prefix = `STOP: keep the lead until ${'review "Δ" '.repeat(14)}`;
+    const latest = prefix + (oversized ? 'Δ'.repeat(3600) : 'approval of #334');
+    note(
+      'T4010',
+      ...[prefix + 'one', prefix + 'two', prefix + 'three', latest].map((line, i) =>
+        `2026-11-30 12:00:0${i} UTC: Context\n${line}\n`.padEnd(1540, 'x'),
+      ),
+    );
+    await updateTask(
+      { taskId: 'T4009', notes: ACTION, checkpointPr: 334, checkpointBlockers: blockers },
+      root,
+    );
+    const view = (await read())!;
+    expect(view.blockers).toEqual(blockers);
+    const paged = view.omitted?.filter((item) => item.section === 'holds');
+    expect(paged).toHaveLength(4);
+    const last = paged?.find((item) => item.read.includes('--before-note 4'));
+    expect(last?.read).toContain('cleo show T4010 --recent-notes 1 --before-note 4');
+    expect(last?.warning).toEqual(oversized ? expect.stringMatching(/…$/) : latest);
+    expect(
+      paged?.filter((item) => item !== last).every((item) => item.warning?.endsWith('…')),
+    ).toBe(true);
+    // A note too long to show is not missing evidence (T15916): partial, never refused.
+    expect(view.status).toBe('partial');
+    expect(view.transferAuthorized).toBe(false);
+    expect(bytes(view)).toBeLessThanOrEqual(8192);
+    const { budget, ...body } = view;
+    expect(budget.bytes).toBe(bytes(body));
+  });
+
   it('review 1: shows every STOP and HOLD verbatim, whatever was noted after it', async () => {
     const stop = `STOP. Do not merge #334.\n${'Wait for the lab. '.repeat(120)}End.`;
     append('T4009', '2099-01-01 10:00:00', stop);
@@ -481,9 +811,10 @@ describe('cleo resume leads with the typed handoff (T15646)', () => {
       'FYI the changelog is ready.',
       'FYI the docs are published.',
     ]);
-    // A newer typed checkpoint replaces the holds on its own root only.
+    // A checkpoint retires holds only when the verified lead saves it (T15717). This caller is not.
     await updateTask({ taskId: 'T4009', notes: ACTION, checkpointPr: 334 }, root);
     expect((await read())?.holds.map((hold) => hold.taskId ?? hold.sessionId)).toEqual([
+      'T4009',
       'T4010',
       'ses_stopped',
     ]);
@@ -501,7 +832,7 @@ describe('cleo resume leads with the typed handoff (T15646)', () => {
     expect(bytes(view)).toBeLessThanOrEqual(8192);
     expect(view).toMatchObject({ savedNextAction: ACTION, blockers: BLOCKERS });
     const texts = view?.holds.map((hold) => hold.text) ?? [];
-    expect(texts.slice(0, 41)).toEqual(stops.toReversed());
+    expect(texts.filter((line) => line.startsWith('STOP'))).toEqual(stops.toReversed());
     expect(texts.length).toBeLessThan(47);
     expect(view?.omitted).toContainEqual({
       section: 'directives',
@@ -524,6 +855,8 @@ describe('cleo resume leads with the typed handoff (T15646)', () => {
 
   it('shows 45 STOPs whole on the lead board with --prs and a matching handoff (T15642)', async () => {
     await addStops(0, 45);
+    const directives = await listLeadDirectives(root);
+    expect(new Set(directives.map((d) => d.createdAt)).size).toBe(45);
     const board = await readResumeLead(root, false, true);
     expect(bytes(board)).toBeLessThanOrEqual(8192);
     expect(board.directives?.current.map((d) => d.text)).toEqual(
@@ -563,7 +896,9 @@ describe('cleo resume leads with the typed handoff (T15646)', () => {
       recheckCursor: null,
     });
     const view = await read();
-    const left = 70 - (view?.holds.length ?? 0);
+    // Each hold keeps at least a line. A cut one is counted as not shown (T15916).
+    expect(view?.holds).toHaveLength(70);
+    const left = view!.holds.filter((hold) => hold.text.endsWith('…')).length;
     expect(left).toBeGreaterThan(0);
     expect(view).toMatchObject({
       savedNextAction: ACTION,
@@ -579,6 +914,30 @@ describe('cleo resume leads with the typed handoff (T15646)', () => {
     expect(leadViewIncomplete(view!)).toEqual(expect.arrayContaining(['handoff', 'holds']));
   });
 
+  it('T16129 keeps the STOP and the rule of the lead whole behind fifteen long holds of other sessions', async () => {
+    const long = (start: string) =>
+      `${start} ${'ask the reviewer about the finding '.repeat(20)}`.slice(0, 480);
+    const lead = long('STOP: do not merge PR #9101 before the owner says so,');
+    const rule = long('Never merge with --admin,');
+    await addLeadDirective(root, { text: lead });
+    await addLeadDirective(root, { text: rule });
+    for (let i = 1; i <= 15; i++)
+      await captureSessionHolds(root, `ses_${i}`, {
+        note: long(`STOP: worker hold ${i}, leave the labels alone,`),
+      });
+    const view = (await read())!;
+    expect(bytes(view)).toBeLessThanOrEqual(8192);
+    expect(view.holds.slice(0, 2).map((hold) => hold.text)).toEqual([lead, rule]);
+    // Every other hold keeps at least a line (T15916), and the count says whose the cut ones are.
+    expect(view.holds).toHaveLength(17);
+    const left = view.holds.filter((hold) => hold.text.endsWith('…')).length;
+    expect(left).toBeGreaterThan(0);
+    expect(view.statusReason).toContain(
+      `${left} STOP or HOLD did not fit (${left} from other sessions). Run omitted[].read before acting.`,
+    );
+    expect(view).toMatchObject({ savedNextAction: ACTION, blockers: BLOCKERS, status: 'partial' });
+  });
+
   it('shows every standing directive whole until it is retired (T15642)', async () => {
     const rule = 'Ship stable releases, not only canaries.';
     const { directive } = await addLeadDirective(root, { text: rule });
@@ -587,12 +946,12 @@ describe('cleo resume leads with the typed handoff (T15646)', () => {
     await captureSessionHolds(root, 'ses_worker', { note: stop });
     append('T4010', '2026-12-24 08:00:00', 'HOLD the release.');
     const held = await read();
-    expect(held?.holds.map((hold) => hold.text)).toEqual([stop, 'HOLD the release.', rule]);
-    expect(held?.holds[2]).toMatchObject({ directiveId: directive.id, taskId: 'T4009' });
+    expect(held?.holds.map((hold) => hold.text)).toEqual(['HOLD the release.', rule, stop]);
+    expect(held?.holds[1]).toMatchObject({ directiveId: directive.id, taskId: 'T4009' });
     expect(held?.inFlight.map((row) => row.id)).toContain('T5002');
     expect((await readLeadStartup(root))?.resume?.holds).toEqual(held?.holds);
     await retireLeadDirective(root, { id: directive.id, reason: 'Done' });
-    expect((await read())?.holds.map((hold) => hold.text)).toEqual([stop, 'HOLD the release.']);
+    expect((await read())?.holds.map((hold) => hold.text)).toEqual(['HOLD the release.', stop]);
   });
 
   it('review 7: counts every root note it does not show and names the read that lists them', async () => {
@@ -630,17 +989,34 @@ describe('cleo resume leads with the typed handoff (T15646)', () => {
     // The named read returns the rule itself.
     const page = await taskShowOperation(root, { taskId: 'T4009', recentNotes: 1, beforeNote: 1 });
     expect(page).toMatchObject({ data: { task: { notePage: { items: [rule] } } } });
-    // One note page holds 20, so a longer history names the whole list.
-    note('T4010', ...Array.from({ length: 30 }, (_, i) => `Rule ${i}`));
+    // Long histories must remain reachable without fetching every note at once.
+    const rules = Array.from({ length: 30 }, (_, i) => `Rule ${i}`);
+    note('T4010', ...rules);
     expect((await read())?.omitted).toContainEqual({
       section: 'earlierNotes',
       count: 29,
-      read: 'cleo show T4010 --field /data/task/notes',
-      warning,
+      read: 'cleo show T4010 --recent-notes 20 --before-note 29 --field /data/task/notePage',
+      warning: `${warning} Follow nextBeforeNote through note 1.`,
     });
+    const first = await taskShowOperation(root, {
+      taskId: 'T4010',
+      recentNotes: 20,
+      beforeNote: 29,
+    });
+    if (!first.success) throw new Error(first.error.message);
+    expect(first.data.task.notePage).toMatchObject({
+      items: rules.slice(9, 29),
+      nextBeforeNote: 9,
+    });
+    const older = await taskShowOperation(root, {
+      taskId: 'T4010',
+      recentNotes: 20,
+      beforeNote: 9,
+    });
+    expect(older).toMatchObject({ data: { task: { notePage: { items: rules.slice(0, 9) } } } });
   });
 
-  it('review 8: only a valid checkpoint on its own root retires a hold, and it says how many', async () => {
+  it('review 8: no checkpoint of an unverified caller retires a hold, and a retirement is counted', async () => {
     const malformed = JSON.stringify({ leadHandoff: { savedNextAction: 'Ship it.' } });
     const misplaced = JSON.stringify({
       leadHandoff: {
@@ -668,8 +1044,13 @@ describe('cleo resume leads with the typed handoff (T15646)', () => {
       ],
     });
     expect(held?.omitted?.map((entry) => entry.section)).not.toContain('retiredHolds');
-    // A valid checkpoint retires the hold on its own root, and the view counts it.
+    // Valid, but not saved by the verified lead: both stand (T15717).
     await updateTask({ taskId: 'T4009', notes: ACTION, checkpointPr: 334 }, root);
+    const kept = await read();
+    expect(kept?.holds.map((hold) => hold.taskId)).toEqual(['T4009', 'T4010']);
+    expect(kept?.omitted?.map((entry) => entry.section)).not.toContain('retiredHolds');
+    // The command retires one note, and the view counts it.
+    await retireLeadDirective(root, { id: 'T4009#2', reason: 'Merged by the owner.' });
     const retired = await read();
     expect(retired?.holds.map((hold) => hold.taskId)).toEqual(['T4010']);
     expect(retired?.omitted).toContainEqual({
@@ -725,18 +1106,23 @@ describe('cleo resume leads with the typed handoff (T15646)', () => {
     });
   });
 
-  it('review 2: counts the PR heads that do not fit and names the command that lists them', async () => {
-    github('OPEN', 44);
+  it('T15865 counts missing heads and opens the same listing through Cleo', async () => {
+    github('OPEN', 99);
     const view = await read();
     const shown = view?.prs.heads?.length ?? 0;
-    expect(view?.prs.open).toBe(45);
+    expect(view?.prs.open).toBe(100);
     expect(shown).toBeGreaterThan(0);
-    expect(shown).toBeLessThan(45);
+    expect(shown).toBeLessThan(100);
     expect(view?.omitted).toContainEqual({
       section: 'prHeads',
-      count: 45 - shown,
-      read: 'gh pr list --state open --limit 45 --json number,headRefOid',
+      count: 100 - shown,
+      read: expect.stringMatching(/^cleo session board --lead --cursor heads\.0\./),
     });
+    const command = view?.omitted?.find((row) => row.section === 'prHeads')?.read;
+    const cursor = command!.split(' ').at(-1)!;
+    const page = await readLeadHeadPage(root, cursor);
+    expect(page?.openPrHeads).toHaveLength(100);
+    expect(page?.openPrHeads.slice(0, shown)).toEqual(view?.prs.heads);
     // Heads outrank the notes and task rows, which stay reachable.
     expect(shown).toBeGreaterThan(20);
     expect(view?.directives.every((note) => note.read)).toBe(true);
@@ -748,6 +1134,9 @@ describe('cleo resume leads with the typed handoff (T15646)', () => {
     expect(hook?.board).toBeNull();
     expect(hook?.incomplete).toEqual(leadViewIncomplete(hook!.resume!));
     expect(hook?.incomplete).toContain('PR heads');
+    expect(hook?.resume?.omitted?.find((row) => row.section === 'prHeads')?.read).toBe(command);
+    github('OPEN', 45);
+    expect(await readLeadHeadPage(root, cursor)).toBeNull();
   });
 
   it('the seat selects the view, never whether there is one', async () => {
@@ -938,6 +1327,8 @@ describe('cleo resume leads with the typed handoff (T15646)', () => {
       const view = await read();
       const board = await readResumeLead(root, false, true);
       expect(bytes(board)).toBeLessThanOrEqual(8192);
+      if (board.prCheck.state === 'live' && board.prCheck.headsOmitted)
+        expect(board.headsRead).toMatch(/^cleo session board --lead --cursor heads\.0\./);
       expect(view?.cursor).toBe(board.recheckCursor);
       return {
         jobs: Boolean(board.harnessJobs) || board.next === '3 jobs: cleo session job list',
@@ -955,7 +1346,8 @@ describe('cleo resume leads with the typed handoff (T15646)', () => {
       const without = await evidence();
       expect(without.jobs).toBe(false);
       expect(without.board[3]).toBe(partial);
-      expect(without.view[1]).toBe(partial ? 'partial' : 'checked');
+      // The holds leave no room for the root notes, and a cut note is never `checked` (T15916).
+      expect(without.view[1]).toBe('partial');
       for (let i = 0; i < 3; i++)
         await registerBackgroundJob(root, {
           sessionId: 's',
@@ -1026,6 +1418,77 @@ describe('fitLeadView', () => {
     cursor: null,
     more: { lead: 'cleo session board --lead', board: 'cleo resume --board' },
     ...over,
+  });
+
+  it('T15878 previews the actual stop instruction and keeps a short standing rule', () => {
+    const stop = 'STOP: do not merge #900 until the owner answers.';
+    const rule = { directiveId: 'D1', text: 'Review each change with its owner.' };
+    const blockers = Array.from(
+      { length: 14 },
+      (_, i) => `Condition ${i}. ${'Check. '.repeat(30)}`,
+    );
+    const view = fitLeadView(
+      source({
+        blockers,
+        holds: [
+          { ...rule, rule: true },
+          ...Array.from({ length: 4 }, (_, i) => ({
+            taskId: 'T4010',
+            noteNumber: i + 1,
+            at: '2026-11-30T00:00:00.000Z',
+            text: `Workers must not stop at the first red.\n${stop}\n`.padEnd(1540, 'x'),
+          })),
+        ],
+      }),
+    );
+    expect(view.blockers).toEqual(blockers);
+    expect(view.holds).toEqual([{ text: rule.text }]);
+    expect(
+      view.omitted?.filter((row) => row.section === 'holds').map((row) => row.warning),
+    ).toEqual(Array(4).fill(stop));
+    expect(view.status).toBe('partial');
+    expect(bytes(view)).toBeLessThanOrEqual(8192);
+  });
+
+  it('T16129 cuts holds of other sessions to a line before it leaves out a rule or a blocker', () => {
+    const rule = { directiveId: 'D1', rule: true as const, text: `Rule. ${'r'.repeat(470)}` };
+    const foreign = Array.from({ length: 12 }, (_, i) => ({
+      directiveId: `S${i}`,
+      foreign: true as const,
+      text: `STOP lane ${i}. ${'x'.repeat(470)}`,
+    }));
+    for (const count of [10, 11, 12]) {
+      const view = fitLeadView(source({ holds: [...foreign.slice(0, count), rule] }));
+      expect(bytes(view)).toBeLessThanOrEqual(8192);
+      expect(view.holds[0]?.text).toBe(rule.text);
+      expect(view.holds).toHaveLength(count + 1);
+      expect(view.blockers).toEqual(BLOCKERS);
+    }
+  });
+
+  it.each([
+    [10, 4096],
+    [26, 8192],
+  ])('T16096 prints the text of every root note beside %i blockers', (count, limitBytes) => {
+    const text = 'The queue holds PR #9101, then #9102. '.repeat(5);
+    const view = fitLeadView(
+      source({
+        blockers: Array.from(
+          { length: count },
+          (_, i) => `Condition ${i}. ${'Check. '.repeat(10)}`,
+        ),
+        directives: source().directives.map((note) => ({ ...note, text })),
+        inFlight: [],
+        prs: { state: 'live', heads: [{ number: 9101, headRefOid: HEAD }] },
+      }),
+    );
+    for (const note of view.directives) expect(text).toContain(note.text.slice(0, 80));
+    expect(view.directives.map((note) => note.text)).not.toContain('…');
+    expect(view.blockers).toHaveLength(count);
+    expect(view).not.toHaveProperty('omitted');
+    expect(view.budget.limitBytes).toBe(limitBytes);
+    // Room stays for the lines added after the fit.
+    expect(bytes(view)).toBeLessThanOrEqual(limitBytes === 4096 ? 4096 : 8192 - 1024);
   });
 
   it('cuts directives, tasks and heads before the action or a blocker, and says what it cut', () => {
@@ -1115,7 +1578,10 @@ describe('fitLeadView', () => {
       expect(view.holds).toEqual([{ taskId: 'T4010', at: AT, text: `STOP. ${'x'.repeat(room)}` }]);
       expect(view).not.toHaveProperty('omitted');
       const past = fitLeadView(source({ ...over, holds: stop(room + 1), harnessJobs }));
-      expect(past.holds).toEqual([]);
+      // One byte past it, the hold keeps its first line and is counted with its read (T15916).
+      expect(past.holds).toEqual([
+        { taskId: 'T4010', at: AT, text: expect.stringMatching(/^STOP\. x+…$/) },
+      ]);
       expect(past.omitted).toMatchObject([{ section: 'holds', count: 1 }]);
     }
   });
@@ -1289,9 +1755,97 @@ describe('fitLeadView', () => {
         holds: [{ taskId: 'T4010', noteNumber: 3, at: AT, text: 'STOP ' + 'x'.repeat(9000) }],
       }),
     );
-    expect(view).toMatchObject({ status, statusReason, partial: true, transferAuthorized: false });
+    expect(view).toMatchObject({ status, partial: true, transferAuthorized: false });
+    // The reason stays, after the warning that now stands beside every action (T15916).
+    expect(view.statusReason).toBe(
+      `1 STOP or HOLD did not fit. Run omitted[].read before acting. ${statusReason}`,
+    );
     expect(view.omitted).toContainEqual(expect.objectContaining({ section: 'holds', count: 1 }));
     expect(bytes(view)).toBeLessThanOrEqual(8192);
+  });
+
+  it.each([
+    [false, 1610],
+    [true, 1610],
+    [false, 1695],
+  ] as const)('T15817 keeps all nine blockers ahead of root previews (queue %s, hold bytes %i)', (declared, holdBytes) => {
+    const heads = Array.from({ length: 4 }, (_, i) => ({
+      number: 334 + i,
+      headRefOid: String(i + 1).repeat(40),
+    }));
+    const blockers = [
+      'T4015 STOP. Keep the incumbent.',
+      'Wait for green main before deploying.',
+      'T4279 HOLD until cleared by name.',
+      'Keep all pending reports held.',
+      'Owner decisions D962, D963, D964 are parked.',
+      'Do not send announcements.',
+      'T4061 has the active workers. Do not redispatch.',
+      'Keep the open PR cap.',
+      'CI pending.',
+    ].map((text) => text.padEnd(80, ' '));
+    const holds = [1, 2, 3, 4].map((i) => ({
+      taskId: 'T4010',
+      at: AT,
+      noteNumber: 5 - i,
+      text: `STOP ${i}. `.padEnd(i === 4 ? 9000 : holdBytes, 'x'),
+    }));
+    const input = source({
+      status: 'unconfirmed',
+      statusReason: 'PR queue not verified.',
+      holds,
+      blockers,
+      prs: {
+        state: 'live',
+        heads,
+        savedQueue: 'unknown',
+        ...(declared && { savedPrQueue: { source: 'declared', entries: [[334, HEAD, 'HOLD']] } }),
+      },
+      omitted: Array.from({ length: 6 }, (_, i) => ({
+        section: 'earlierNotes',
+        count: 12,
+        read: `cleo show T${i + 1} --recent-notes 12 --before-note 12 --field /data/task/notePage`,
+        warning: 'May hold standing rules.',
+      })),
+    });
+    const view = fitLeadView(input);
+    expect(view).toMatchObject({
+      status: 'unconfirmed',
+      partial: true,
+      transferAuthorized: false,
+      savedNextAction: ACTION,
+      blockers,
+      prs: { heads },
+    });
+    // Three whole holds as before, then the fourth as a line, never out of sight (T15916).
+    expect(view.holds).toHaveLength(holds.length);
+    expect(view.holds.slice(0, 3).map((h) => h.text)).toEqual(holds.slice(0, 3).map((h) => h.text));
+    expect(view.holds[3]?.text).toMatch(/^STOP 4\. x+…$/);
+    if (!declared) {
+      for (const hold of view.holds) expect(hold).toMatchObject({ taskId: 'T4010', at: AT });
+    }
+    expect(view.omitted).toContainEqual({
+      section: 'directives',
+      count: input.directives.length,
+      read: input.more.lead,
+    });
+    expect(view.omitted?.find((row) => row.section === 'holds')?.read).toContain(
+      'cleo show T4010 --recent-notes 1 --before-note 1',
+    );
+    expect(view.omitted?.some((row) => row.section === 'blockers')).toBe(false);
+    expect(bytes(view)).toBeLessThanOrEqual(8192);
+
+    // An oversized last entry must not bring the previews back at the expense of the others.
+    const partial = fitLeadView({ ...input, blockers: [...blockers, 'x'.repeat(9000)] });
+    expect(partial.blockers).toEqual(blockers);
+    expect(partial.omitted).toContainEqual({
+      section: 'blockers',
+      count: 1,
+      read: input.handoffRead,
+    });
+    expect(partial.holds.slice(0, 3)).toEqual(view.holds.slice(0, 3));
+    expect(partial.holds[3]?.text).toMatch(/^STOP 4\. x+…$/);
+    expect(bytes(partial)).toBeLessThanOrEqual(8192);
   });
 
   it('review 6: keeps whole holds ahead of blockers and counts the holds that cannot fit', () => {
@@ -1304,19 +1858,19 @@ describe('fitLeadView', () => {
     const view = fitLeadView(source({ holds }));
     expect(bytes(view)).toBeLessThanOrEqual(8192);
     expect(view.savedNextAction).toBe(ACTION);
-    expect(view.holds.length).toBeGreaterThan(5);
-    expect(view.holds.map((hold) => hold.text)).toEqual(
-      holds.slice(0, view.holds.length).map((hold) => hold.text),
-    );
-    const last = 30 - view.holds.length;
+    // Every hold has a line. Whole texts come first, in order (T15916).
+    expect(view.holds).toHaveLength(30);
+    const whole = view.holds.findIndex((hold) => hold.text.endsWith('…'));
+    expect(whole).toBeGreaterThan(0);
+    for (const [i, hold] of view.holds.entries())
+      if (i < whole) expect(hold.text).toBe(holds[i]!.text);
+      else expect(hold.text).toMatch(new RegExp(`^STOP ${i}\\. x+…$`));
+    const last = 30 - whole;
     expect(view.omitted).toContainEqual({
       section: 'holds',
       count: last,
-      // One page holds 20 notes, so 21 or more need the whole list.
-      read:
-        last > 20
-          ? 'cleo show T4010 --field /data/task/notes'
-          : `cleo show T4010 --recent-notes ${last} --before-note ${last} --field /data/task/notePage`,
+      read: `cleo show T4010 --recent-notes ${Math.min(last, 20)} --before-note ${last}`,
+      ...(last > 20 && { warning: 'Follow nextBeforeNote through note 1.' }),
     });
   });
 

@@ -163,6 +163,8 @@ async function sessionBoardOp(
   const {
     computeFittedResumeBoard,
     computeLeadContinuity,
+    readLeadHeadPage,
+    readLeadCheckpointRecovery,
     readResumeEpicPage,
     readResumeJobs,
     ResumeCursorStaleError,
@@ -272,18 +274,20 @@ async function sessionBoardOp(
         return invalid(
           'Use crashCheckpoint with lead alone, or with cursor=previous, tasks or workers',
         );
-      const { readLeadCheckpointItems, readLeadCrashCheckpoint } = await import(
-        '@cleocode/core/sessions/lead-checkpoint.js'
-      );
-      if (cursor === 'tasks' || cursor === 'workers')
+      if (cursor === 'tasks' || cursor === 'workers') {
+        const { readLeadCheckpointItems } = await import(
+          '@cleocode/core/sessions/lead-checkpoint.js'
+        );
         return {
           success: true as const,
           data: await readLeadCheckpointItems(getProjectRoot(), cursor),
         };
-      return {
-        success: true as const,
-        data: await readLeadCrashCheckpoint(getProjectRoot(), Date.now(), cursor === 'previous'),
-      };
+      }
+      const { warnUnsavedWork } = await import('@cleocode/core/sessions/lead-checkpoint.js');
+      const data = await readLeadCheckpointRecovery(getProjectRoot(), cursor === 'previous');
+      // Not beside the read: a large store blocks this process and uses up Git's time (T16024).
+      await warnUnsavedWork(getProjectRoot());
+      return { success: true as const, data };
     }
     if (
       params.jobs ||
@@ -295,6 +299,22 @@ async function sessionBoardOp(
       return invalid(
         'Use lead with only an optional recheck cursor, compact, prs and mbx settings',
       );
+    if (cursor?.startsWith('heads.')) {
+      if (prs === false) return invalid('A PR head cursor requires a live PR read');
+      const page = await readLeadHeadPage(getProjectRoot(), cursor);
+      return page
+        ? { success: true as const, data: page }
+        : {
+            success: false as const,
+            error: {
+              // @sync-invariant none:local-only A read cannot validate a changed listing.
+              code: 'E_CURSOR_STALE',
+              exitCode: 6,
+              message: 'PR heads changed or could not be verified. Discard the retained listing.',
+              fix: 'Run cleo session board --lead --prs or cleo_session_board with lead=true, prs=true and no cursor.',
+            },
+          };
+    }
     if (cursor?.startsWith('holds.')) {
       const { readSessionHoldPage } = await import('@cleocode/core/sessions/handoff.js');
       const page = await readSessionHoldPage(getProjectRoot(), cursor);
@@ -309,6 +329,7 @@ async function sessionBoardOp(
       return invalid('Pass recheckCursor, refreshCursor or omit cursor');
     const { readResumeLead } = await import('@cleocode/core/sessions/resume-board.js');
     const root = getProjectRoot();
+    const { warnUnsavedWork } = await import('@cleocode/core/sessions/lead-checkpoint.js');
     const board = await readResumeLead(
       root,
       mbx !== false,
@@ -316,6 +337,8 @@ async function sessionBoardOp(
       params.compact === true,
       !!refresh,
     );
+    // After the read, as above.
+    await warnUnsavedWork(root);
     // Bind the old digest to its scope independently of mutable evidence.
     // This is a consistency check, never a credential or a transfer.
     const bind = (digest: string) => {
@@ -358,10 +381,12 @@ async function sessionBoardOp(
       data: {
         leadTransfer: board.leadTransfer,
         unchanged: true,
+        ...(board.cloud && { cloud: board.cloud }),
         authority: board.authority,
         projectId: board.projectId,
         incumbent: board.incumbent,
         prCheck: board.prCheck,
+        ...(board.headsRead && { headsRead: board.headsRead, omittedFields: board.omittedFields }),
         actionPrStatus: board.actionPrStatus,
         ...('checkpointAge' in board && { checkpointAge: board.checkpointAge }),
       },
@@ -536,7 +561,9 @@ async function sessionLintOp(params: SessionLintParams) {
 async function sessionJobListOp(
   params: SessionContracts['job.list'][0],
 ): Promise<SessionContracts['job.list'][1]> {
-  const { listBackgroundJobs } = await import('@cleocode/core/sessions/background-jobs.js');
+  const { inspectBackgroundJob, listBackgroundJobs } = await import(
+    '@cleocode/core/sessions/background-jobs.js'
+  );
   const jobs = await listBackgroundJobs(getProjectRoot());
   // Agent inspection omits launch arguments and log paths. The board provides
   // recovery instructions for unheld jobs whose processes have exited.
@@ -547,16 +574,7 @@ async function sessionJobListOp(
           (params.id === undefined || params.id === job.id) &&
           (!params.gone || job.state === 'gone'),
       )
-      .map(({ id, purpose, pid, sessionId, state, goneReason, nonDurable, restartHold }) => ({
-        id,
-        purpose,
-        pid,
-        sessionId,
-        state,
-        goneReason,
-        nonDurable,
-        restartHold,
-      })),
+      .map(inspectBackgroundJob),
   };
 }
 
@@ -580,8 +598,8 @@ async function sessionJobReleaseOp(
 async function sessionDirectiveListOp(
   params: SessionContracts['directive.list'][0],
 ): Promise<SessionContracts['directive.list'][1]> {
-  const { listLeadDirectives } = await import('@cleocode/core/store/lead-directives.js');
-  return { directives: await listLeadDirectives(getProjectRoot(), params.taskId) };
+  const { listStandingInstructions } = await import('@cleocode/core/store/lead-directives.js');
+  return listStandingInstructions(getProjectRoot(), params.taskId);
 }
 
 async function sessionDirectiveAddOp(
