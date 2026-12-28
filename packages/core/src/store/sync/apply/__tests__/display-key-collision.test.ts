@@ -935,7 +935,7 @@ for (const [kind, source] of [
 
 it('a criterion renumbered twice and deleted in between leaves the middle number (T16060)', () => {
   const update = (t: string, u: string, was: string, id: string): LedgerOp =>
-    LedgerOp.parse({ o: 'U', t, u, a: { id }, b: { id: was }, h: `1-000000-${IDS.a}` });
+    LedgerOp.parse({ o: 'U', t, u, a: { id }, b: { id: was }, h: `0000000000001-000000-${IDS.a}` });
   const middle = buildAcRowId('T1002', 'tests pass');
   const first = [
     update('tasks_tasks', 'task', 'T1001', 'T1002'),
