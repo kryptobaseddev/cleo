@@ -961,6 +961,62 @@ function reserveResume(
   };
 }
 
+/**
+ * Shrink an over-budget briefing around its root records (T16096): evidence detail goes
+ * first, then note history. Only then does a root lose its id, title, status and claim,
+ * from the last one, counted beside the command that prints them all.
+ */
+function fitRootRecords(anchors: Record<string, unknown>, read: string, over: () => boolean) {
+  if (!Array.isArray(anchors['roots'])) return;
+  const roots = [...anchors['roots']];
+  const reduce = (fit: (task: Record<string, unknown>) => Record<string, unknown>) => {
+    if (!over()) return;
+    for (const [i, entry] of roots.entries())
+      if (isRecord(entry) && isRecord(entry['task']))
+        roots[i] = { ...entry, task: fit(entry['task']) };
+    anchors['roots'] = roots;
+  };
+  // An unmet verdict stays visible. Empty evidence and reviewer metadata do not.
+  reduce(({ lastEvidence, linkedPrs, ...task }) => ({
+    ...task,
+    ...(lastEvidence != null && { lastEvidence }),
+    ...(Array.isArray(linkedPrs) &&
+      linkedPrs.length > 0 && {
+        linkedPrs: linkedPrs.map((pr) =>
+          isRecord(pr) && Array.isArray(pr['verdicts'])
+            ? {
+                ...pr,
+                verdicts: pr['verdicts'].map((v) =>
+                  isRecord(v) ? { ac: v['ac'], verdict: v['verdict'], stale: v['stale'] } : v,
+                ),
+              }
+            : pr,
+        ),
+      }),
+  }));
+  reduce(({ id, title, status, stateClass, claim }) => ({ id, title, status, stateClass, claim }));
+  if (!over()) return;
+  // The resume section command in _withheldFetch lists every note read dropped here.
+  Reflect.deleteProperty(anchors, 'rootNotes');
+  const continuation = anchors['continuation'];
+  if (isRecord(continuation) && isRecord(continuation['latestNote'])) {
+    const { source, at, ref, handoffState, actionPrStatus, lead, fetch } =
+      continuation['latestNote'];
+    anchors['continuation'] = {
+      ...continuation,
+      latestNote: { source, at, ref, handoffState, actionPrStatus, lead, fetch },
+    };
+  }
+  let count = 0;
+  for (let i = roots.length - 1; i >= 0 && over(); i--) {
+    const entry = roots[i];
+    if (!isRecord(entry) || !('task' in entry)) continue;
+    const { task: _task, ...reference } = entry;
+    roots[i] = reference;
+    anchors['rootsWithheld'] = { count: ++count, read };
+  }
+}
+
 function handoffPreview(handoff: Record<string, unknown>) {
   const { note, noteChars, nextAction, nextActionChars, continuation, openBlockers } = handoff;
   const clip = (v: unknown) =>
@@ -1317,17 +1373,8 @@ export function capEnvelopeData(data: unknown, options: EnvelopeCapOptions): Env
       }
       if (jsonBytes({ ...minimal, ...links }) <= capBytes) Object.assign(minimal, links);
     }
-    // Retain root identity and resolution before sacrificing any startup instructions.
-    if (
-      'lastSession' in essential &&
-      isRecord(anchors) &&
-      Array.isArray(anchors['roots']) &&
-      jsonBytes(minimal) > capBytes
-    ) {
-      anchors['roots'] = anchors['roots'].map((entry) =>
-        isRecord(entry) ? { ...entry, task: undefined } : entry,
-      );
-    }
+    if ('lastSession' in essential && isRecord(anchors))
+      fitRootRecords(anchors, options.fullView, () => jsonBytes(minimal) > capBytes);
     // Fall back to exact references before giving up job holds or ownership.
     if ('lastSession' in essential && jsonBytes(minimal) > capBytes) {
       Object.assign(minimal, links);

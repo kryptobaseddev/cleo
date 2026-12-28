@@ -488,6 +488,143 @@ it('keeps the lead handoff ahead of historical coverage in both cold starts (T15
   expect(stored.knowledgeCoverage.reasons[0]).toHaveLength(3_600_000);
 });
 
+describe('T16096 root records of a capped briefing', () => {
+  const identity = (i: number) => ({
+    id: 'T' + i,
+    title: 'Area ' + i,
+    status: 'pending',
+    stateClass: 'ready',
+    claim: i === 5 ? { agentId: 'worker-5' } : null,
+  });
+  const pr = (prNumber: number, verdicts: object[] = []) => ({
+    prNumber,
+    headSha: 'a'.repeat(40),
+    state: 'OPEN',
+    ciState: 'success',
+    refreshedAt: '2026-12-28T00:24:30.814Z',
+    verdicts,
+    staleVerdictCount: 0,
+  });
+  const verdict = (ac: string, result: string) => ({
+    id: '060a0d8a-3e50-47b7-a32a-6150f3fd3ec2',
+    ac,
+    verdict: result,
+    reviewer: { sessionId: 'ses_20261228002433_5920af', agentId: 'reviewer' },
+    headSha: 'a'.repeat(40),
+    stale: false,
+    createdAt: '2026-12-28T00:24:34.616Z',
+  });
+  const briefing = (total: number, holdBytes: number) => {
+    const roots = Array.from({ length: total }, (_, i) => ({
+      reference: { kind: 'task', id: 'T' + i },
+      status: 'resolved',
+      task: {
+        ...identity(i),
+        liveness: 'unknown',
+        lastEvidence: null,
+        linkedPrs:
+          i === 1
+            ? [pr(9101, [verdict('AC1', 'met'), verdict('AC2', 'met'), verdict('AC3', 'unmet')])]
+            : [],
+      },
+    }));
+    return {
+      lastSession: { endedAt: '2026-12-28', handoff: { note: 'STOP: do not publish.' } },
+      resume: {
+        projectAnchors: {
+          projectRoot: '/work/' + 'p'.repeat(90),
+          sha256: 'f'.repeat(64),
+          roots,
+          rootNotes: {
+            mcp: 'cleo_tasks_show',
+            items: roots.slice(1).map(({ task: { id: taskId } }) => ({
+              total: 3,
+              params: { taskId, recentNotes: 1, beforeNote: 3 },
+              cli: `cleo show ${taskId} --recent-notes 1 --before-note 3 --field /data/task/notePage`,
+            })),
+          },
+          continuation: {
+            ...roots[0],
+            latestNote: {
+              ref: 'T0',
+              handoffState: 'drifted',
+              text: 'Drifted, verify before acting.',
+              driftCause: 'd'.repeat(160),
+              fetch: { cli: 'cleo show T0 --recent-notes 1' },
+            },
+          },
+        },
+        totals: { all: 19 },
+        open: { ready: 16 },
+        registeredJobs: { counts: { held: 1 }, preview: [{ hold: 'h'.repeat(holdBytes) }] },
+      },
+      projectHandoff: { workstreams: ['w'.repeat(6000)] },
+      ...Object.fromEntries(Array.from({ length: 400 }, (_, i) => ['x' + i, i])),
+    };
+  };
+  const cut = (total: number, holdBytes: number) => {
+    const result = capEnvelopeData(briefing(total, holdBytes), {
+      fullView: 'cleo briefing --full',
+    });
+    expect(result.bytes).toBeLessThanOrEqual(8192);
+    expect(result.data).toHaveProperty('lastSession.handoff.note', 'STOP: do not publish.');
+    return result.data;
+  };
+  const records = (total: number) =>
+    Array.from({ length: total }, (_, i) => ({ status: 'resolved', task: identity(i) }));
+
+  it('keeps 8 of 8 with the unmet verdict when only the evidence detail is too much', () => {
+    const data = cut(8, 3900);
+    expect(data).toMatchObject({
+      resume: {
+        projectAnchors: {
+          roots: records(8),
+          rootNotes: { items: { length: 7 } },
+          continuation: { latestNote: { text: 'Drifted, verify before acting.' } },
+        },
+      },
+    });
+    expect(data).toHaveProperty('resume.projectAnchors.roots.1.task.linkedPrs.0.verdicts.2', {
+      ac: 'AC3',
+      verdict: 'unmet',
+      stale: false,
+    });
+    expect(data).not.toHaveProperty('resume.projectAnchors.rootsWithheld');
+  });
+
+  it('gives up note history before any of 8 records', () => {
+    const data = cut(8, 5400);
+    expect(data).toMatchObject({
+      resume: {
+        projectAnchors: {
+          roots: records(8),
+          continuation: { latestNote: { ref: 'T0', handoffState: 'drifted' } },
+        },
+      },
+    });
+    expect(data).not.toHaveProperty('resume.projectAnchors.rootNotes');
+    expect(data).not.toHaveProperty('resume.projectAnchors.continuation.latestNote.text');
+    expect(data).not.toHaveProperty('resume.projectAnchors.rootsWithheld');
+  });
+
+  it('counts the records that do not fit and names their read', () => {
+    const data = cut(40, 2700) as {
+      resume: {
+        projectAnchors: {
+          roots: { task?: object }[];
+          rootsWithheld: { count: number; read: string };
+        };
+      };
+    };
+    const { roots, rootsWithheld } = data.resume.projectAnchors;
+    const kept = roots.filter((root) => root.task);
+    expect(roots).toHaveLength(40);
+    expect(kept.length).toBeGreaterThan(8);
+    expect(kept).toMatchObject(records(kept.length));
+    expect(rootsWithheld).toEqual({ count: 40 - kept.length, read: 'cleo briefing --full' });
+  });
+});
+
 const FULL_TASK = {
   id: 'T9922',
   title: 'MVI projection default',
