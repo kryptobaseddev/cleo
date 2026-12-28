@@ -397,46 +397,64 @@ describe('T15656 — a red, skipped or missing Continuity Gate blocks the requir
     expect(ci.split(command)).toHaveLength(2);
   });
 
+  it('runs the restart cases beside it, on the oldest and the newest release (T16153)', () => {
+    const cases = jobs['restart-cases'];
+    expect(cases.needs).toEqual(gate.needs);
+    expect(cases.if).toBe(gate.if);
+    expect(cases['timeout-minutes']).toBeLessThanOrEqual(20);
+    expect(cases['continue-on-error']).toBeUndefined();
+    const step = cases.steps.at(-1);
+    expect(step.if).toBeUndefined();
+    expect(step['continue-on-error']).toBeUndefined();
+    expect(step.run).toContain('latest=$(npm view @cleocode/cleo version)\n');
+    expect(step.run).toContain('2026.12.19 "$latest" | sort -u');
+    expect(step.run).toContain('node scripts/lead-recovery-rehearsal.mjs --upgrade-from');
+  });
+
   const code = { code: 'true', scripts: 'false', version_only: 'false', draft: 'false' };
   const docs = { ...code, code: 'false' };
-  it.each([
-    ['success on code', 'success', code, 0],
-    ['failure', 'failure', code, 1],
-    ['cancelled', 'cancelled', code, 1],
-    ['skipped on code', 'skipped', code, 1],
-    ['skipped on scripts', 'skipped', { ...docs, scripts: 'true' }, 1],
-    ['skipped without a reason', 'skipped', {}, 1],
-    ['missing', undefined, code, 1],
-    ['skipped on docs only', 'skipped', docs, 0],
-    ['skipped on a version bump', 'skipped', { ...code, version_only: 'true' }, 0],
-    ['skipped on a draft', 'skipped', { ...code, draft: 'true' }, 0],
-  ])('aggregate: %s', (_what, result, outputs, expected) => {
-    const root = mkdtempSync(path.join(tmpdir(), 'continuity-aggregate-'));
-    try {
-      const needs = Object.fromEntries(jobs.ci.needs.map((name) => [name, { result: 'success' }]));
-      expect(needs).toHaveProperty('continuity-gate');
-      needs.changes.outputs = outputs;
-      if (result) needs['continuity-gate'].result = result;
-      else delete needs['continuity-gate'];
-      const aggregate = jobs.ci.steps.find((step) => step.env?.NEEDS_JSON);
-      const run = spawnSync('bash', ['-e', '-o', 'pipefail', '-c', aggregate.run], {
-        encoding: 'utf8',
-        timeout: 10_000,
-        env: {
-          PATH: process.env.PATH,
-          RESULTS: Object.values(needs)
-            .map((entry) => entry.result)
-            .join(','),
-          NEEDS_JSON: JSON.stringify(needs),
-          ADVISORY_RESULT: 'success',
-          GITHUB_STEP_SUMMARY: path.join(root, 'summary'),
-        },
-      });
-      expect(run.status, run.stdout + run.stderr).toBe(expected);
-      if (expected !== 0) expect(run.stdout).toContain('continuity-gate');
-    } finally {
-      rmSync(root, { recursive: true, force: true });
-    }
+  describe.each(['continuity-gate', 'restart-cases'])('%s', (job) => {
+    it.each([
+      ['success on code', 'success', code, 0],
+      ['failure', 'failure', code, 1],
+      ['cancelled', 'cancelled', code, 1],
+      ['skipped on code', 'skipped', code, 1],
+      ['skipped on scripts', 'skipped', { ...docs, scripts: 'true' }, 1],
+      ['skipped without a reason', 'skipped', {}, 1],
+      ['missing', undefined, code, 1],
+      ['skipped on docs only', 'skipped', docs, 0],
+      ['skipped on a version bump', 'skipped', { ...code, version_only: 'true' }, 0],
+      ['skipped on a draft', 'skipped', { ...code, draft: 'true' }, 0],
+    ])('aggregate: %s', (_what, result, outputs, expected) => {
+      const root = mkdtempSync(path.join(tmpdir(), 'continuity-aggregate-'));
+      try {
+        const needs = Object.fromEntries(
+          jobs.ci.needs.map((name) => [name, { result: 'success' }]),
+        );
+        expect(needs).toHaveProperty(job);
+        needs.changes.outputs = outputs;
+        if (result) needs[job].result = result;
+        else delete needs[job];
+        const aggregate = jobs.ci.steps.find((step) => step.env?.NEEDS_JSON);
+        const run = spawnSync('bash', ['-e', '-o', 'pipefail', '-c', aggregate.run], {
+          encoding: 'utf8',
+          timeout: 10_000,
+          env: {
+            PATH: process.env.PATH,
+            RESULTS: Object.values(needs)
+              .map((entry) => entry.result)
+              .join(','),
+            NEEDS_JSON: JSON.stringify(needs),
+            ADVISORY_RESULT: 'success',
+            GITHUB_STEP_SUMMARY: path.join(root, 'summary'),
+          },
+        });
+        expect(run.status, run.stdout + run.stderr).toBe(expected);
+        if (expected !== 0) expect(run.stdout).toContain(job);
+      } finally {
+        rmSync(root, { recursive: true, force: true });
+      }
+    });
   });
 });
 

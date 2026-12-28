@@ -1895,6 +1895,50 @@ jobs:
       - name: "Continuity Gate (T15656): agents resume and recover on the built CLI"
         run: node scripts/lead-recovery-rehearsal.mjs --synthetic
 
+  # T16153: the offline cases of the restart trial, without a model. A lead's
+  # store is written by an installed npm release, then the built CLI opens it:
+  # the oldest release with a lead handoff, and the newest stable one.
+  restart-cases:
+    name: Restart Cases
+    needs: [ changes, build ]
+    if: >-
+      needs.changes.outputs.version_only != 'true' && needs.changes.outputs.draft != 'true' &&
+      (needs.changes.outputs.code == 'true' || needs.changes.outputs.scripts == 'true')
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24.16.0'
+      - uses: pnpm/action-setup@v4
+        with:
+          version: '10.30.0'
+          run_install: false
+      - name: Get pnpm store directory
+        id: pnpm-cache
+        run: echo "store=$(pnpm store path --silent)" >> $GITHUB_OUTPUT
+      - uses: actions/cache@v4
+        with:
+          path: ${{ steps.pnpm-cache.outputs.store }}
+          key: ${{ runner.os }}-pnpm-store-${{ hashFiles('**/pnpm-lock.yaml') }}
+          restore-keys: |
+            ${{ runner.os }}-pnpm-store-
+      - uses: actions/download-artifact@v4
+        with:
+          name: build-output-ubuntu-latest
+          path: ${{ runner.temp }}/build-output
+      - name: Restore shared build output
+        run: tar -xzf "$RUNNER_TEMP/build-output/build-output.tgz"
+      - run: pnpm install --frozen-lockfile
+      - name: "Restart Cases (T16153): the built CLI continues what a release left"
+        run: |
+          latest=$(npm view @cleocode/cleo version)
+          for version in $(printf '%s\n' 2026.12.19 "$latest" | sort -u); do
+            npm install --global --no-audit --no-fund --prefix "$RUNNER_TEMP/release-$version" "@cleocode/cleo@$version"
+            node scripts/lead-recovery-rehearsal.mjs --upgrade-from "$RUNNER_TEMP/release-$version"
+          done
+
   changeset-lint:
     # T13281: every changeset must parse, even on runs that skip the shared
     # build and the release readiness preflight.
@@ -2942,8 +2986,9 @@ jobs:
   # This job runs ALWAYS (even when upstream jobs are skipped by the path
   # filter) and fails iff any upstream job concluded `failure` or `cancelled`.
   # `skipped` (path-filtered) and `success` are accepted, so docs-only PRs that
-  # skip the code jobs still satisfy the gate. The Continuity Gate is stricter:
-  # its skip passes only for the reasons its own `if` names (T15656).
+  # skip the code jobs still satisfy the gate. The Continuity Gate and the
+  # Restart Cases are stricter: a skip passes only for the reasons their own
+  # `if` names (T15656, T16153).
   # ──────────────────────────────────────────────────────────────────────────
   ci:
     # T14385: on a draft PR this aggregate checks the lint jobs under another
@@ -2962,6 +3007,7 @@ jobs:
       - contracts-dep-lint
       - post-build-checks
       - continuity-gate
+      - restart-cases
       - changeset-lint
       - typecheck
       - build
@@ -3065,16 +3111,18 @@ jobs:
             exit 1
           fi
 
-          # T15656: a skipped or missing Continuity Gate is no proof. It may skip
+          # T15656, T16153: a skipped or missing recovery job is no proof. It may skip
           # only on a version-only or draft run, or when neither code nor scripts
           # changed. An unreadable answer from `changes` is no such reason.
           unproven=$(printf '%s' "${NEEDS_JSON}" | jq -r '
-            .changes.outputs as $o | (.["continuity-gate"].result // "missing") as $r
-            | if $r == "success" or $o.version_only == "true" or $o.draft == "true"
+            .changes.outputs as $o
+            | if $o.version_only == "true" or $o.draft == "true"
                 or ($o.code == "false" and $o.scripts == "false")
-              then "" else $r end')
+              then empty else . end
+            | ("continuity-gate", "restart-cases") as $job
+            | (.[$job].result // "missing") | select(. != "success") | "\($job) is \(.)"')
           if [ -n "${unproven}" ]; then
-            echo "::error title=CI: Continuity Gate did not run::continuity-gate is '${unproven}' although this change needs it. Re-run it."
+            echo "::error title=CI: a recovery job did not run::$(printf '%s' "${unproven}" | tr '\n' ' ') although this change needs it. Re-run it."
             exit 1
           fi
 

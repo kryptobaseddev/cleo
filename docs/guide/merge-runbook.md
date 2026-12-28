@@ -60,6 +60,13 @@ is a personal-account repository, where GraphQL `repository.mergeQueue` is
    break-glass step (log it in `.cleo/audit/force-bypass.jsonl` with PR,
    reason, operator and time).
 
+A fault found by a restart trial (T15638), or by a lead that lost something
+after a restart, gets a case in the `Restart Cases` job in the same PR as its
+fix. The case runs in `scripts/lead-recovery-rehearsal.mjs --upgrade-from`:
+the store is written by an installed release, then the built CLI opens it.
+Show it red without the fix and green with it. A reviewer does not mark the
+criterion met while the case is missing.
+
 ## Which checks run on each event
 
 For code changes, `ci.yml` uses `scripts/ci-platform-matrix.mjs` to select

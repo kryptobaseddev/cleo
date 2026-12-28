@@ -25,6 +25,7 @@ const HEAVY = [
   // the Docs SSoT Drift Gate.
   'post-build-checks',
   'continuity-gate',
+  'restart-cases',
   'worktree-napi-gate',
   'cant-napi-gate',
   'cleo-supervisor-smoke-gate',

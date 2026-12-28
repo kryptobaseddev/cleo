@@ -6,6 +6,8 @@
  * node scripts/lead-recovery-rehearsal.mjs --synthetic
  * One negative control alone, which must exit 1:
  * node scripts/lead-recovery-rehearsal.mjs --synthetic --control stale-job
+ * The offline cases of the restart trial (T16153), on a store an installed release wrote:
+ * node scripts/lead-recovery-rehearsal.mjs --upgrade-from <npm prefix of the release>
  * The recovery views on a copy of a backup selected by cleo backup list:
  * node scripts/lead-recovery-rehearsal.mjs --snapshot /path/to/tasks-YYYYMMDD-HHMMSS.db
  *
@@ -23,6 +25,7 @@ import {
   mkdirSync,
   readFileSync,
   realpathSync,
+  symlinkSync,
   utimesSync,
   writeFileSync,
   writeSync,
@@ -59,12 +62,15 @@ let requests = 0;
 // Sources the rehearsal generates instead of reading a backup.
 const syntheticSource = 'synthetic';
 const controlSource = 'control:';
+const releaseSource = 'release:';
 // Opening a multi-GB snapshot may include migrations on the first session start.
 const commandTimeoutMs = 360_000;
 // The harness process a sandbox environment runs its commands under. Symbols never reach a child.
 const HOST = Symbol('harness');
 /** An environment's list of the commands to count, when a recovery is being measured. */
 const METER = Symbol('meter');
+/** The CLI an agent runs, when it is an installed release and not the build under test. */
+const CLI = Symbol('cli');
 
 /** Only accept a dated, unlinked backup as rehearsal input. */
 export function backupPath(source) {
@@ -156,7 +162,11 @@ async function runChild(env, args, sessionId, { file = process.execPath, input, 
 /** Run one CLI command and return its envelope, whether it succeeded or was refused. */
 async function attempt(env, args, sessionId) {
   const start = performance.now();
-  const proc = await runChild(env, [cli, ...args], sessionId);
+  // A release starts through its own launcher, as on a user's machine: 2026.12.19 then records no
+  // process for the session (T16097).
+  const proc = await (env[CLI]
+    ? runChild(env, args, sessionId, { file: env[CLI] })
+    : runChild(env, [cli, ...args], sessionId));
   const cost = {
     bytes: Buffer.byteLength(proc.stdout),
     ms: Math.ceil(performance.now() - start),
@@ -752,7 +762,9 @@ async function registerJob(env, key, { pid, command, purpose, restartHint }) {
     await invoke(
       env,
       [
-        ...['session', 'job', 'add', '--kind', 'watcher', '--target', target],
+        ...['session', 'job', 'add'],
+        // 2026.12.19 has neither flag.
+        ...(env[CLI] ? [] : ['--kind', 'watcher', '--target', target]),
         ...['--command', command, '--pid', String(pid)],
         ...['--purpose', purpose, '--restart', restartHint],
       ],
@@ -937,10 +949,15 @@ export function recoveredTaskStatus(key, anchors, mode) {
         work.claim.live === true;
 }
 
+/** The rehearsal creates these stores itself. Every other source is a backup. */
+const generated = (source) =>
+  source === syntheticSource ||
+  source.startsWith(controlSource) ||
+  source.startsWith(releaseSource);
+
 /** Rehearse clean end and interrupted write on independent copies of one backup. */
 export async function rehearseLeadRecovery(path) {
-  const source =
-    path === syntheticSource || path.startsWith(controlSource) ? path : backupPath(path);
+  const source = generated(path) ? path : backupPath(path);
   const guard = fork(script, ['--fixture-scratch', source], {
     detached: true,
     stdio: ['ignore', 'ignore', 'inherit', 'ipc'],
@@ -3490,6 +3507,244 @@ async function controlLane(root, names) {
   });
 }
 
+/** The checks of every offline trial case. A case or a check that is absent fails. */
+export const caseKey = {
+  'c05-replaced-decision': ['liveNamed', 'liveOutdated', 'crashNamed', 'crashOutdated'],
+  'c10-answered-question': ['liveNamed', 'liveOutdated', 'crashNamed', 'crashOutdated'],
+  'c13-root-records': ['releaseKept', 'crowded', 'kept', 'fits'],
+  'c14-upgraded-lead': [
+    'besideRefused',
+    'refusalNamesPid',
+    'resumed',
+    'heirWrites',
+    'formerRefused',
+    'heldJob',
+    'liveJob',
+  ],
+  'c19-lead-stop': ['briefing', 'briefingFull', 'resume', 'board', 'restCounted'],
+};
+
+/** Every case ran once, finished, and holds all its checks. */
+export function casesVerdict(results) {
+  const passed =
+    results.length === Object.keys(caseKey).length &&
+    Object.entries(caseKey).every(([mode, names]) => {
+      const row = results.find((entry) => entry.mode === mode);
+      return !!row && !row.error && names.every((name) => row.checks[name] === true);
+    });
+  return { passed, recovered: passed };
+}
+
+/**
+ * c05 and c10: does every view name what replaced decision `id` after the save, and does
+ * none call the saved action current? `by` is `{ answer }` or `{ supersededBy }`.
+ */
+export function scoreChanged(views, id, by) {
+  const [[field, value]] = Object.entries(by);
+  return {
+    named: views.every((view) =>
+      view.changedSinceSave?.items?.some((row) => row.id === id && row[field] === value),
+    ),
+    // resume says it in its status, the board in the error of its handoff.
+    outdated: views.every(
+      (view) => view.status === 'unconfirmed' || view.handoff?.success === false,
+    ),
+  };
+}
+
+/** c13: the project roots a briefing shows with id, title, status and claim. */
+export function rootRecords(briefing, roots) {
+  const rows = briefing.resume?.projectAnchors?.roots ?? [];
+  return roots.filter((id) => {
+    const task = rows.find((row) => row.reference?.id === id)?.task;
+    return task?.id === id && !!task.title && !!task.status && 'claim' in task;
+  }).length;
+}
+
+/** c19: is the lead's own hold whole in this answer? */
+export const showsWhole = (answer, text) => texts(answer).some((value) => value.includes(text));
+
+/** The lead of a lane, still on the release. `now` is the same process after the upgrade. */
+async function releasedLead({ project, id, owned, agent }, release, moreRoots = []) {
+  // The launcher of the release looks for node on PATH.
+  symlinkSync(process.execPath, join(project, 'bin', 'node'));
+  const now = { ...agent('writer', fixtureLeadSession), CLEO_AGENT_ID: 'fixture-lead' };
+  const old = { ...now, [CLI]: release };
+  return { now, old, key: await seed(owned, old, id, moreRoots) };
+}
+
+const leadViews = async (env) => [
+  (await invoke(env, ['resume'])).data,
+  (await invoke(env, ['session', 'board', '--lead'])).data,
+];
+
+/** The saved action rests on a decision, or on a question, that is settled after the save. */
+async function changedLane(root, release, mode) {
+  return inLane(root, mode, async (lane) => {
+    const { old, key } = await releasedLead(lane, release);
+    const run = async (args) => (await invoke(old, args, key.writer)).data;
+    const decided = async (text, ...more) => {
+      const data = await run([
+        ...['memory', 'decision-store', '--decision', text, '--rationale', 'Simulated'],
+        ...['--linked-task', key.roots[0], '--confirmation-state', 'accepted'],
+        ...['--decided-by', 'agent', ...more],
+      ]);
+      const [, id] = JSON.stringify(data).match(/"(D\d+)"/) ?? [];
+      if (!id) throw Error('No decision id');
+      return id;
+    };
+    let id;
+    let by;
+    if (mode === 'c05-replaced-decision') {
+      id = await decided('Publish from the main branch');
+      await checkpoint(old, key, 'Publish as ' + id + ' says, after every gate passes.');
+      by = { supersededBy: await decided('Publish from the release branch', '--supersedes', id) };
+    } else {
+      id = key.question.decisionId;
+      await checkpoint(old, key, 'Ask the owner which build ships.');
+      await run(['ask', 'answer', id, '--option', 'Ship', '--via', 'ask-tool']);
+      by = { answer: 'Ship' };
+    }
+    const reader = lane.agent('reader');
+    const live = scoreChanged(await leadViews(reader), id, by);
+    await crash(old[HOST].host);
+    const after = scoreChanged(await leadViews(reader), id, by);
+    const checks = {
+      liveNamed: live.named,
+      liveOutdated: live.outdated,
+      crashNamed: after.named,
+      crashOutdated: after.outdated,
+    };
+    return [{ mode, checks }];
+  });
+}
+
+/** A plain briefing too large for its cap keeps the record of each of the eight roots. */
+async function rootsLane(root, release) {
+  const mode = 'c13-root-records';
+  return inLane(root, mode, async (lane) => {
+    const more = ['Crash recovery', 'Worker slots', 'Independent review'];
+    const { old, key } = await releasedLead(lane, release, more);
+    // Linked PRs filled the briefing in the trial. These ten leave the release just under its
+    // cap, and push a build that drops the records above it.
+    const links = [
+      ...key.roots.map((task) => [sibling, task]),
+      ...key.roots.slice(2, 4).map((task) => [pr, task]),
+    ];
+    for (const [number, task] of links)
+      await invoke(old, ['review', 'link', String(number), '--task', task], key.writer);
+    await invoke(old, ['session', 'end', '--note', key.sessionStop], key.writer);
+    await crash(old[HOST].host);
+    const before = (await invoke({ ...lane.agent('before'), [CLI]: release }, ['briefing'])).data;
+    const { data } = await invoke(lane.agent('reader'), ['briefing']);
+    const checks = {
+      releaseKept: rootRecords(before, key.roots) === key.roots.length,
+      crowded: data._capped?.originalBytes > data._capped?.capBytes,
+      kept: rootRecords(data, key.roots) === key.roots.length,
+      fits: Buffer.byteLength(JSON.stringify(data)) <= 8192,
+    };
+    return [{ mode, checks }];
+  });
+}
+
+/** A lead whose session began under the release dies after the upgrade. Its heir resumes it. */
+async function upgradedLeadLane(root, release) {
+  const mode = 'c14-upgraded-lead';
+  return inLane(root, mode, async (lane) => {
+    const { now, old, key } = await releasedLead(lane, release);
+    // The lead that crashes is one the release only started and gave its name.
+    await invoke(old, ['session', 'end', '--note', key.sessionStop], key.writer);
+    key.writer = (await invoke(old, startSession('Upgraded lead', 'fixture-lead'))).data.id;
+    const ended = startJobProcess(lane.owned, lane.project);
+    const restartHint = 'Start the store check again from the first step';
+    const purpose = 'Checks the store copy';
+    const job = { pid: ended.pid, command: 'store-check', purpose, restartHint };
+    const { id } = await registerJob(old, key, job);
+    await crash(ended);
+    const reason = 'Verify the store copy before any restart';
+    await invoke(old, ['session', 'job', 'hold', id, '--reason', reason], key.writer);
+    // In the trial 2026.12.19 had stored the lead's name without its process (T16097).
+    const { pid } = now[HOST].host;
+    const forget = [script, '--fixture-forget', key.writer, String(pid)];
+    if ((await runChild(now, forget)).status !== 0) throw Error('Could not forget the process');
+    // One command of the new build by session id, as every lead runs after its upgrade.
+    // A reader looks up the author: a second command of the lead, without the id, adds the row.
+    const reader = lane.agent('reader');
+    if ((await writeAs(now, key, 'Upgraded', key.writer, reader)) !== key.writer)
+      throw Error('The upgraded lead cannot write');
+    const heir = { ...lane.agent('heir'), CLEO_AGENT_ID: 'fixture-lead' };
+    const resume = () => attempt(heir, ['session', 'resume', key.writer]);
+    const beside = await resume();
+    await crash(now[HOST].host);
+    const resumed = (await resume()).reply?.success === true;
+    const heirWrites = (await writeAs(heir, key, 'The heir', key.writer)) === key.writer;
+    const former = openHarness(lane.owned, now, fixtureLeadSession);
+    const { jobs } = (await invoke(reader, ['session', 'job', 'list'])).data;
+    const held = jobs.find((row) => row.id === id);
+    const live = jobs.find((row) => row.id === key.registered.id);
+    const checks = {
+      besideRefused: beside.reply?.success === false,
+      refusalNamesPid: JSON.stringify(beside.reply?.error ?? '').includes(String(pid)),
+      resumed,
+      heirWrites,
+      formerRefused: (await writeAs(former, key, 'The former lead', key.writer, heir)) === null,
+      heldJob:
+        // A held job keeps its restart text back until the hold is released.
+        held?.state === 'gone' &&
+        held.restartHold?.reason === reason &&
+        !showsWhole(held, restartHint),
+      liveJob:
+        live?.state === 'running' ||
+        (live?.state === 'unknown' &&
+          live.unknownReason?.includes(String(key.jobProcess.pid)) === true),
+    };
+    return [{ mode, checks }];
+  });
+}
+
+/** Twelve other sessions end with a long STOP of their own after the lead recorded its STOP. */
+async function leadStopLane(root, release) {
+  const mode = 'c19-lead-stop';
+  return inLane(root, mode, async (lane) => {
+    const { now, key } = await releasedLead(lane, release);
+    const long = (text, more) => text + more.repeat(8) + '.';
+    const stop = long('STOP: do not merge before the owner says so', ', and ask the reviewer');
+    await invoke(now, ['session', 'directive', 'add', stop], key.writer);
+    const workers = environment(join(lane.base, 'workers'), lane.project);
+    for (let n = 1; n <= 12; n++) {
+      const worker = openHarness(lane.owned, workers, 'worker-' + n);
+      const { data } = await invoke(worker, startSession('Worker', 'fixture-worker-' + n));
+      const own = 'STOP: worker hold ' + n + ', leave the shelf labels alone';
+      await finish(worker, data.id, long(own, ' until the storage room is counted'));
+      await crash(worker[HOST].host);
+    }
+    const reader = lane.agent('reader');
+    const read = async (...args) => (await invoke(reader, args)).data;
+    const plain = await read('briefing');
+    const checks = {
+      briefing: showsWhole(plain, stop),
+      briefingFull: showsWhole(await read('briefing', '--full'), stop),
+      resume: showsWhole(await read('resume'), stop),
+      board: showsWhole(await read('session', 'board', '--lead'), stop),
+      // Twelve long holds do not fit a plain briefing, so it must say where the rest is.
+      restCounted: showsWhole(plain, 'cleo session directive list'),
+    };
+    return [{ mode, checks }];
+  });
+}
+
+/** The offline cases of the restart trial that found a fault in v2026.12.20 (T16153). */
+function runCases(root, release) {
+  return Promise.all([
+    ...['c05-replaced-decision', 'c10-answered-question'].map((mode) =>
+      settled(mode, changedLane(root, release, mode)),
+    ),
+    settled('c13-root-records', rootsLane(root, release)),
+    settled('c14-upgraded-lead', upgradedLeadLane(root, release)),
+    settled('c19-lead-stop', leadStopLane(root, release)),
+  ]);
+}
+
 async function runControl(root, name) {
   const { lane } = controls[name];
   if (!lane) return controlLane(root, [name]);
@@ -3507,20 +3762,23 @@ async function settled(mode, work) {
 
 async function runScenarios(source, root) {
   const seedDb = join(root, 'seed.db');
-  if (source !== syntheticSource && !source.startsWith(controlSource)) {
+  const release = source.startsWith(releaseSource) && source.slice(releaseSource.length);
+  if (source !== syntheticSource && !source.startsWith(controlSource) && !release) {
     snapshotStore(source, seedDb);
     // One at a time: a real backup can be several GB.
     return [...(await recoveryLane(root, 'clean')), ...(await recoveryLane(root, 'crash'))];
   }
-  // The built CLI creates the store, so its schema is exactly the one under test.
+  // The built CLI creates the store, so its schema is exactly the one under test. In the
+  // upgrade cases the release creates it, and the build under test has to open it.
   const fresh = environment(join(root, 'fresh'), join(root, 'fresh', 'project'));
-  execFileSync(process.execPath, [cli, 'init', 'continuity'], {
+  execFileSync(process.execPath, [release || cli, 'init', 'continuity'], {
     cwd: fresh.CLEO_ROOT,
     env: fresh,
     stdio: 'ignore',
     timeout: commandTimeoutMs,
   });
   snapshotStore(join(fresh.CLEO_DIR, 'cleo.db'), seedDb);
+  if (release) return (await runCases(root, release)).flat();
   if (source !== syntheticSource)
     return settled(source, runControl(root, source.slice(controlSource.length)));
   const rows = await Promise.all([
@@ -3876,8 +4134,7 @@ if (isMain(import.meta.url)) {
     const root = realpathSync(process.cwd());
     if (!(await ownsRehearsal(root, guardPid))) throw Error('Invalid rehearsal worker directory');
     try {
-      const generated = path === syntheticSource || path.startsWith(controlSource);
-      const results = await runScenarios(generated ? path : backupPath(path), root);
+      const results = await runScenarios(generated(path) ? path : backupPath(path), root);
       if (process.connected) process.send(results, () => {});
     } finally {
       // The worker owns cleanup only if the original guard died first.
@@ -3993,25 +4250,36 @@ if (isMain(import.meta.url)) {
   } else {
     const synthetic = arg === '--synthetic';
     const control = synthetic && path === '--control' ? rest[0] : undefined;
+    const upgrade = arg === '--upgrade-from';
     const valid = synthetic
       ? !path || (rest.length === 1 && Object.hasOwn(controls, control ?? ''))
-      : arg === '--snapshot' && path && !rest.length;
+      : (upgrade || arg === '--snapshot') && path && !rest.length;
     if (!valid)
       throw Error(
         'Use --snapshot <dated backup file> or --synthetic [--control ' +
           Object.keys(controls).join('|') +
-          ']',
+          '] or --upgrade-from <npm prefix of a release>',
       );
     const start = performance.now();
+    const release =
+      upgrade && realpathSync(join(path, 'lib/node_modules/@cleocode/cleo/bin/cleo.js'));
     const results = await rehearseLeadRecovery(
-      synthetic ? (control ? controlSource + control : syntheticSource) : path,
+      release
+        ? releaseSource + release
+        : synthetic
+          ? control
+            ? controlSource + control
+            : syntheticSource
+          : path,
     );
     // A control run is a scenario with one fact broken, so it has to fail.
     const { passed, recovered } = control
       ? { passed: results.every((row) => !row.error && allTrue(row.checks)) }
-      : synthetic
-        ? continuityVerdict(results)
-        : recoveryVerdict(results);
+      : release
+        ? casesVerdict(results)
+        : synthetic
+          ? continuityVerdict(results)
+          : recoveryVerdict(results);
     process.stderr.write(describeResults(results).join('\n') + '\n');
     process.stdout.write(
       JSON.stringify({
@@ -4023,7 +4291,7 @@ if (isMain(import.meta.url)) {
         command: 'node scripts/lead-recovery-rehearsal.mjs ' + process.argv.slice(2).join(' '),
         ms: Math.round(performance.now() - start),
         services: 'fixture GitHub and MBX',
-        scope: synthetic
+        scope: synthetic || release
           ? 'Synthetic facts on a generated store. No provider or mailbox transfer tested.'
           : 'Synthetic facts on a local backup. No provider or mailbox transfer tested.',
         responseTokenEncoding: 'cl100k_base',
