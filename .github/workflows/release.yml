@@ -99,7 +99,7 @@ jobs:
           # Determine npm dist-tag from version suffix.
           #
           # A stable version is gated by a release candidate first (T13181):
-          # Publish puts `<version>-rc.ci.<run number>` on the `canary` dist-tag
+          # Publish puts `<version>-rc.ci.<run number>` on the `candidate` dist-tag
           # through OIDC, proves that rc installable from npm and runs the
           # sandbox soak against it, and only then publishes `<version>` to
           # `latest` from the same commit, also through OIDC. No npm token is
@@ -967,8 +967,11 @@ jobs:
           # `publish_release <version> <dist-tag>` publishes every package at
           # that version under that tag through OIDC, in dependency waves. It
           # runs twice for a stable version (T13181): the release candidate to
-          # `canary`, then — once that candidate installs from npm and passes
-          # the sandbox soak — the release itself to `latest`. VERSION and TAG
+          # `candidate`, then — once that candidate installs from npm and passes
+          # the sandbox soak — the release itself to `latest`. The candidate has
+          # its own tag because a canary run may publish at the same time, and
+          # the gate below needs the tag to stay on the candidate (T16071).
+          # VERSION and TAG
           # are function-local, so every helper below reads the phase's values.
           #
           # T14615/T14630: the one propagation budget every BLOCKING registry
@@ -1004,7 +1007,7 @@ jobs:
 
             # Returns 0 if @cleocode/$1@$VERSION is already on npm (idempotent re-runs).
             # Uses explicit @VERSION qualifier so the check is correct regardless of
-            # which dist-tag (canary/beta/dev) was used and regardless of npm registry
+            # which dist-tag (candidate/canary/beta/dev) was used and regardless of npm registry
             # cache state for the "latest" pointer.
             already_published() {
               local pkg="$1"
@@ -1278,16 +1281,16 @@ jobs:
           # `latest` already carries this version.
           FINAL_ON_NPM=$(timeout -k 10 "$NPM_VIEW_TIMEOUT_S" npm view "@cleocode/cleo@$VERSION" version 2>/dev/null || true)
           if [[ -n "$RC_VERSION" && "$FINAL_ON_NPM" != "$VERSION" ]]; then
-            echo "=== Release candidate $RC_VERSION -> canary ==="
+            echo "=== Release candidate $RC_VERSION -> candidate ==="
             scripts/release-sync-versions.sh "$RC_VERSION"
-            publish_release "$RC_VERSION" canary
+            publish_release "$RC_VERSION" candidate
             # The gate. Both are blocking: no continue-on-error, no `|| true`.
             # The candidate must resolve from npm (metadata, tarball and the
-            # canary dist-tag, every package), within the same bounded backoff
+            # candidate dist-tag, every package), within the same bounded backoff
             # budget as the stable dependency gate (T14630) ...
             env "${BLOCKING_GATE_BUDGET[@]}" node scripts/execute-payload.mjs \
               --version "$RC_VERSION" \
-              --dist-tag canary \
+              --dist-tag candidate \
               --output-dir /tmp/rc-postdeploy
             # ... and install and run from npm in a sandbox (install, coherent
             # @cleocode versions, --version, init, session, saga/epic write,

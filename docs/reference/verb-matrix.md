@@ -170,7 +170,7 @@ stable `cut` requires it before tagging.
 | `X.Y.Z-canary.N` | `canary` | A `-canary` suffix without a number is refused. |
 | `X.Y.Z-alpha…`, `X.Y.Z-dev…` | `dev` | |
 | `X.Y.Z-beta…`, `X.Y.Z-rc…` | `beta` | |
-| `X.Y.Z` (stable) | `latest` | First publishes `X.Y.Z-rc.ci.<run number>` to `canary`, proves it installs from npm and runs the sandbox soak, then publishes `X.Y.Z` to `latest` from the same commit (T13181). Both go through OIDC; no npm token. |
+| `X.Y.Z` (stable) | `latest` | First publishes `X.Y.Z-rc.ci.<run number>` to `candidate`, proves it installs from npm and runs the sandbox soak, then publishes `X.Y.Z` to `latest` from the same commit (T13181). Both go through OIDC; no npm token. |
 
 Before the GitHub Release is built, `release.yml` runs two CHANGELOG steps in
 order: `cleo release write-changelog <ver>` writes the version section from the

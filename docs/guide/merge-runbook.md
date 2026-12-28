@@ -306,7 +306,7 @@ Release preflight runs vitest directly.
   does not block every PR.
 - If the quarantine cannot be read (a `gh` error), it is treated as empty, so failures block.
 
-## Release candidate gate: canary first, then latest (T13144, T13181)
+## Release candidate gate: candidate first, then latest (T13144, T13181)
 
 A stable release reaches users only after its release candidate has been
 installed from npm and checked. Everything runs inside `release.yml`, through
@@ -315,12 +315,12 @@ and no dist-tag move anywhere.
 
 For a tag `v2026.X.Y`, the Publish job:
 
-1. publishes every package as `2026.X.Y-rc.ci.<run number>` under the `canary`
-   dist-tag, from the tagged commit's build. pnpm pins each @cleocode
+1. publishes every package as `2026.X.Y-rc.ci.<run number>` under the `candidate`
+   dist-tag (not `canary`, which an automatic canary may be publishing to), from the tagged commit's build. pnpm pins each @cleocode
    dependency at the candidate's exact version, so the candidate is a coherent
    set;
 2. proves the candidate installable from npm: `scripts/execute-payload.mjs`
-   checks metadata, tarball and `dist-tags.canary` for every package (15 minute
+   checks metadata, tarball and `dist-tags.candidate` for every package (15 minute
    budget);
 3. installs `@cleocode/cleo@2026.X.Y-rc.ci.<n>` from npm into a sandbox and runs
    the health checks (`scripts/release-canary-soak.mjs`: coherent @cleocode
@@ -340,14 +340,14 @@ the 15 minute budget (it has happened for `@cleocode/cleo`) fails step 2; re-run
 the failed job later and it continues from there. A re-run after `2026.X.Y`
 itself published skips the candidate.
 
-**Try a candidate yourself.** `npm i -g @cleocode/cleo@canary` installs the
-newest candidate; `node scripts/release-canary-soak.mjs` (or `--version
-2026.X.Y-rc.ci.<n>`) runs the same health checks in a sandbox.
+**Try a candidate yourself.** `npm i -g @cleocode/cleo@candidate` installs the
+newest candidate; `node scripts/release-canary-soak.mjs --version
+2026.X.Y-rc.ci.<n>` runs the same health checks in a sandbox.
 
 **Rolling back.** Without a token, `latest` cannot be moved by hand. A bad
 release is fixed forward: revert or fix on main and ship the next patch version,
 which goes through the same candidate gate. A package's first-ever publish gets
-`latest` from the registry regardless of `--tag canary` (npm tags a package's
+`latest` from the registry regardless of `--tag candidate` (npm tags a package's
 first version `latest`): when a package is added to `publish_pkg`, its first
 candidate is that package's `latest` until the final phase publishes the release,
 so never add a new package in a hotfix. The automatic candidate is
