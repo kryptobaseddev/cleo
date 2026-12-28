@@ -158,7 +158,14 @@ async function phases(storePath, file) {
   const index = await timed('index', () => store.searchIndex(memoryReader(scope, 'personal')));
   await store.close();
   const reader = await engine.openStore(file);
+  let gets = 0;
+  const get = reader.get.bind(reader);
+  reader.get = (...asked) => {
+    gets++;
+    return get(...asked);
+  };
   const proof = await timed('prove', () => proveMemoryAkb(reader, scope, { report, plan, origin }));
+  measured.prove.gets = gets;
   await reader.close();
   assert.equal(proof.ok, true);
   const again = await engine.openStore(file);
@@ -505,7 +512,7 @@ The export and its phases are **single runs**: read them as a size, not as a pre
       print(
         'single run',
         Object.entries(phasesDone).flatMap(
-          ([name, { time, before, peak, after, alive, added }]) => [
+          ([name, { time, before, peak, after, alive, added, gets }]) => [
             [`phase: ${name}`, ms(time)],
             [`${name}: resident before`, mib(before)],
             [`${name}: resident at its peak`, mib(peak)],
@@ -513,6 +520,7 @@ The export and its phases are **single runs**: read them as a size, not as a pre
             [`${name}: resident after`, mib(after)],
             [`${name}: still in use after a collection`, mib(alive)],
             [`${name}: in use more than before it`, mib(added)],
+            ...(gets === undefined ? [] : [[`${name}: gets`, String(gets)]]),
           ],
         ),
       );

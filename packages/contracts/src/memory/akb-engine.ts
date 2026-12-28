@@ -192,7 +192,8 @@ export interface AkbReader {
   get(
     actor: AkbActor,
     key: string,
-    opts?: { spaces?: string[]; at?: string },
+    /** `known` is the last change to go by, as `seq` of a checkpoint. AKB then reads this entry only, and not the whole store. */
+    opts?: { spaces?: string[]; at?: string; known?: number },
   ): Promise<AkbEntry | null>;
   /** An index that no longer fits is ignored without a word, and the whole store is loaded. */
   search(
@@ -200,6 +201,8 @@ export interface AkbReader {
     query: string,
     opts?: { index?: AkbSearchIndex | null; spaceFirst?: boolean; limit?: number },
   ): Promise<AkbSearchHit[]>;
+  /** The last change; `null` when there is none. */
+  checkpoint(): Promise<{ seq: number; hash: string; at: string } | null>;
   /** Recomputes every hash. An empty list means the history is intact. */
   verifyIntegrity(): Promise<string[]>;
   /** Read what is stored, also what no caller is shown. Calling the reader inside `use` never returns. */

@@ -25,7 +25,7 @@ import {
 } from 'node:fs';
 import { hostname, tmpdir } from 'node:os';
 import { basename, dirname, join } from 'node:path';
-import { DatabaseSync } from 'node:sqlite';
+import { DatabaseSync, StatementSync } from 'node:sqlite';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import type { TableScope } from '@cleocode/contracts';
 import type {
@@ -556,6 +556,73 @@ describe('the proof', () => {
       'akb_unheard_of',
     ]);
     expect(proof.extra.at(-1)?.reason).toBe('holds 2 rows that no export writes');
+  }, 120_000);
+
+  it('names the one closed row that AKB would show, and a kind that shows its source row', async () => {
+    const source = sourceOf(copyOf('project'));
+    const { entries } = source.plan;
+    // The last one is no first of its class, which more is asked of.
+    const closed = entries.filter(({ kind, audience, to }) => {
+      return kind === 'memory_tie' && audience === 'restricted' && to === null;
+    });
+    const leaked = closed.at(-1);
+    if (!leaked || closed.length < 2) throw new Error('the plan closes too few ties');
+    const one = await prove(source, entries, (reader) => {
+      const get = reader.get.bind(reader);
+      reader.get = (actor, key, opts) =>
+        get(key === leaked.key ? { ...actor, audience: 'restricted' } : actor, key, opts);
+    });
+    expect(one).toMatchObject({ ok: false, missing: [], extra: [] });
+    expect(one.changed).toEqual([
+      { table: leaked.row.table, key: leaked.id, reason: 'can be read by personal readers' },
+    ]);
+
+    const kind = await prove(source, entries, (reader) => {
+      const get = reader.get.bind(reader);
+      reader.get = async (actor, key, opts) => {
+        const entry = await get(actor, key, opts);
+        if (entry?.kind !== 'memory_node') return entry;
+        return { ...entry, data: { ...entry.data, origin: 'synthetic' } };
+      };
+    });
+    expect(kind).toMatchObject({ ok: false, missing: [], extra: [] });
+    for (const { table, reason } of kind.changed) {
+      expect(table).toBe('brain_page_nodes');
+      expect(reason).toMatch(/^shows its source row to \w+ readers$/);
+    }
+    expect(kind.changed.length).toBeGreaterThan(0);
+  }, 120_000);
+
+  it('asks AKB for few entries, each as of the last change, and never loads the store', async () => {
+    const source = sourceOf(copyOf('project'));
+    const { entries } = source.plan;
+    expect(entries.length).toBeGreaterThan(200);
+    const asked: Array<Parameters<AkbReader['get']>[2]> = [];
+    let last: number | undefined;
+    const all = vi.spyOn(StatementSync.prototype, 'all');
+    try {
+      const proof = await prove(source, entries, async (reader) => {
+        last = (await reader.checkpoint())?.seq;
+        // It recomputes the hashes of the whole history at once, which is AKB's own affair.
+        vi.spyOn(reader, 'verifyIntegrity').mockResolvedValue([]);
+        const get = reader.get.bind(reader);
+        reader.get = (actor, key, opts) => {
+          asked.push(opts);
+          return get(actor, key, opts);
+        };
+        all.mockClear();
+      });
+      expect(proof.ok).toBe(true);
+      const sizes = all.mock.results.map(({ value }) => (Array.isArray(value) ? value.length : 0));
+      expect(Math.max(...sizes)).toBe(200);
+    } finally {
+      all.mockRestore();
+    }
+    expect(last).toBeGreaterThan(0);
+    expect(asked.every((opts) => opts?.known === last && opts?.at !== undefined)).toBe(true);
+    const closed = entries.filter(({ audience }) => audience === 'restricted').length;
+    expect(asked.length).toBeGreaterThan(closed);
+    expect(asked.length).toBeLessThan(entries.length);
   }, 120_000);
 
   it('fails for a history that does not fit its hashes, and for a file written to meanwhile', async () => {

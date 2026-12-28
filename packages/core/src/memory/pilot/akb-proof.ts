@@ -19,6 +19,14 @@
  * The tables are read a few rows at a time in one transaction (T16218). Of each
  * entry only digests and findings are kept.
  *
+ * What the tables cannot show is what AKB makes of them for a caller. That is asked
+ * of the first entry of each kind, audience and time, and of every entry that differs:
+ * its own readers find it, without the source row, and neither the readers of the level
+ * below nor another project do. Every closed entry is asked for once more, by an
+ * ordinary reader. So one entry that AKB would treat unlike others of its class is
+ * found only when it is closed. The gets name the last change, so they prove AKB's
+ * reading from the file and not from its copy in memory.
+ *
  * @task T16181
  * @task T16246
  * @epic T14723
@@ -436,17 +444,32 @@ function differences(entry: MemoryAkbEntry, stored: StoredEntry<Judged>, space: 
   ];
 }
 
+/** The moment the proof asks about. What has ended or not begun can only be found at its own time. */
+const askedAt = ({ from, to }: MemoryAkbEntry, now: string): string =>
+  to === null && from <= now ? now : from;
+
+/**
+ * What decides who reads an entry, beside its key and its space. AKB looks at nothing else in
+ * it, and the tables say the same of every row, so one row speaks for all that share this.
+ */
+const readingClass = ({ kind, audience, from, to, successor }: MemoryAkbEntry, now: string) =>
+  [
+    kind,
+    audience,
+    from <= now,
+    to === null ? 'open' : to <= now ? 'ended' : 'ends later',
+    successor !== undefined,
+  ].join();
+
 /** Who can read an entry and should not, or the other way round. */
 async function wrongReaders(
   reader: AkbReader,
   scope: MemoryStoreScope,
-  { key, audience, from, to }: MemoryAkbEntry,
-  now: string,
+  { key, audience }: MemoryAkbEntry,
+  at: { readonly at: string; readonly known: number },
 ): Promise<string[]> {
   const levels = ['public', 'internal', 'personal', 'restricted'] as const;
   const below = levels[levels.indexOf(audience) - 1] ?? 'public';
-  // What has ended or not begun can only be found at its own time.
-  const at = to === null && from <= now ? undefined : { at: from };
   const outsider = {
     ...memoryReader(scope, 'restricted'),
     spaces: [memorySpace({ scope: 'project', projectId: 'some-other-project' }), 'main'],
@@ -531,6 +554,10 @@ export async function proveMemoryAkb(
     digests.push(kept.digest);
   }
 
+  // Of one named change, AKB reads each entry from the file and never loads its copy of the store.
+  const known = (await reader.checkpoint())?.seq ?? 0;
+  const ordinary = memoryReader(scope, 'personal');
+  const asked = new Set<string>();
   for (const entry of plan.entries) {
     const name = `${space}/${entry.key}`;
     const found = stored.get(name);
@@ -540,10 +567,19 @@ export async function proveMemoryAkb(
       missing.push({ ...at, reason: there ? 'is not published' : 'is not in the file' });
       continue;
     }
-    const wrong = [
-      ...differences(entry, found, space),
-      ...(await wrongReaders(reader, scope, entry, now)),
-    ];
+    const wrong = differences(entry, found, space);
+    const when = { at: askedAt(entry, now), known };
+    const alike = readingClass(entry, now);
+    if (wrong.length > 0 || !asked.has(alike)) {
+      // One that differs speaks for no other.
+      if (wrong.length === 0) asked.add(alike);
+      wrong.push(...(await wrongReaders(reader, scope, entry, when)));
+    } else if (
+      entry.audience === 'restricted' &&
+      (await reader.get(ordinary, entry.key, when)) !== null
+    ) {
+      wrong.push('can be read by personal readers');
+    }
     if (wrong.length > 0) changed.push({ ...at, reason: wrong.join('; ') });
   }
   for (const [name, entry] of stored) {
