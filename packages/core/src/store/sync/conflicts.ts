@@ -287,7 +287,7 @@ export function reopenIndexRefusals(
       stage(
         s.part === null
           ? [{ stream, seq: s.seq, txnIdx: s.txnIdx }]
-          : (parts.all(stream, s.txn) as InboxKey[]),
+          : (parts.all(stream, s.txn) as Array<{ stream: string; seq: number; txnIdx: number }>),
       );
     }
     db.exec('COMMIT');
