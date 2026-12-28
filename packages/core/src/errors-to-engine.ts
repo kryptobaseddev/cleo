@@ -90,7 +90,8 @@ export function cleoErrorToEngineResult<T>(
  * deferred or aborted), keeping its code (`E_EXODUS_DEFERRED_WRITE_UNSAFE` /
  * `E_EXODUS_ABORT_WRITE_UNSAFE`), message and remedy; or an open refused
  * because such a store could not be guarded ({@link ExodusGuardFailedError},
- * `E_EXODUS_GUARD_FAILED`, T13171). `null` for any other
+ * `E_EXODUS_GUARD_FAILED`, T13171); or a store that an unreleased build may not
+ * migrate (`E_WORKTREE_BUILD_SCHEMA`, T16107). `null` for any other
  * value, so a catch block can fall through to its own handling.
  *
  * @param err - The caught value.
@@ -104,6 +105,8 @@ export function cleoErrorToEngineResult<T>(
  * @task T13167
  */
 export function exodusRefusalToEngineResult<T>(err: unknown): EngineResult<T> | null {
+  if (err instanceof CleoError && err.codeName === 'E_WORKTREE_BUILD_SCHEMA')
+    return cleoErrorToEngineResult<T>(err);
   if (err instanceof ExodusRunInProgressError) {
     // @sync-invariant none:local-only another local process runs this store's legacy migration or reconcile; never replicated
     return engineError<T>(err.codeName, err.message, { fix: err.fix });

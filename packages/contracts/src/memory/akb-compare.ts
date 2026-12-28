@@ -66,11 +66,11 @@ export type MemoryAnswerTallies = Readonly<Record<MemoryRowKind, MemoryAnswerTal
 
 /**
  * How the first ten answers to one search compare. They are never called equal.
+ * It stands where the question stood, whose words are not repeated here.
  *
  * @task T16245
  */
 export interface MemoryFindComparison {
-  readonly query: string;
   /** Found by both, each with its place, the first being 1. */
   readonly overlap: ReadonlyArray<{
     readonly name: string;
@@ -82,8 +82,9 @@ export interface MemoryFindComparison {
   /** Found by AKB alone. */
   readonly extras: readonly string[];
   /**
-   * What AKB found and should not hold, with the saved index or without, wherever
-   * it stood. Any fails the comparison.
+   * What AKB found and an ordinary reader may not see by the plan, or not in this
+   * space, with the saved index or without, wherever it stood: by graph id, by key,
+   * or by space and key. Any fails the comparison.
    */
   readonly disclosed: readonly string[];
   /** Found by SQLite, and held back. */
@@ -91,17 +92,27 @@ export interface MemoryFindComparison {
 }
 
 /**
- * How a saved search index served.
+ * How a saved search index served. AKB does not say, so the counts are inferred
+ * from what the pinned engine reads: whether it looked into the index, and whether
+ * it went on to search the whole store.
  *
  * @task T16245
  */
 export interface MemoryIndexUse {
   /** Searches it answered. */
   readonly hits: number;
-  /** Searches for which AKB put it aside, as it does without a word. */
+  /** Searches for which AKB looked into it and put it aside. */
   readonly refusals: number;
-  /** Searches answered otherwise with it than without it. */
-  readonly differing: readonly string[];
+  /** Searches for which AKB never looked into it. */
+  readonly bypassed: number;
+  /**
+   * Places of the questions whose whole answer, by space, key and order, is another
+   * with it than without it. AKB tests that both are equal, and a finished export
+   * does not change under its index, so any fails the comparison.
+   */
+  readonly differing: readonly number[];
+  /** Places of the questions with the same answer and other scores. This is no fault. */
+  readonly rescored: readonly number[];
 }
 
 /**
@@ -124,8 +135,8 @@ export interface MemoryCompareTiming {
  */
 export interface MemoryComparison {
   /**
-   * Whether the proof holds, fetch, neighbours and trace match, nothing is
-   * disclosed and nothing is unproven.
+   * Whether the proof holds, fetch, neighbours and trace match, a search answers
+   * alike with the saved index, nothing is disclosed and nothing is unproven.
    */
   readonly ok: boolean;
   /** The proof of the whole file, also of the rows that no question asks for. */

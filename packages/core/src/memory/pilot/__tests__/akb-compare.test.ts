@@ -28,9 +28,10 @@ import type {
   MemoryComparison,
   MemoryQuestions,
 } from '@cleocode/contracts/memory/akb-compare.js';
+import type { AkbPilotEngine, AkbReader } from '@cleocode/contracts/memory/akb-engine.js';
 import type { MemoryAkbEntry, MemoryCarriedRow } from '@cleocode/contracts/memory/akb-export.js';
 import type { MemoryStoreScope } from '@cleocode/contracts/memory/backend.js';
-import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
+import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from 'vitest';
 import { _resetDualScopeDbCache } from '../../../store/dual-scope-db.js';
 import { compareMemoryAkb } from '../akb-compare.js';
 import { loadAkbEngine } from '../akb-engine.js';
@@ -39,6 +40,32 @@ import { MEMORY_AKB_SCHEMA, planAkbEntries } from '../akb-plan.js';
 import { memoryOrigin } from '../akb-proof.js';
 import { exportMemoryTables } from '../export.js';
 import { buildSyntheticStores, type SyntheticStores } from './synthetic-store.js';
+
+type Search = AkbReader['search'];
+/** What a test puts between the comparison and AKB's search. */
+const during = vi.hoisted(() => ({
+  search: (ask: Search, ...asked: Parameters<Search>): ReturnType<Search> => ask(...asked),
+}));
+const { search: untouched } = during;
+
+vi.mock('../akb-engine.js', async (importOriginal) => {
+  const original = await importOriginal<typeof import('../akb-engine.js')>();
+  return {
+    ...original,
+    loadAkbEngine: (backend: string | undefined): AkbPilotEngine => {
+      const engine = original.loadAkbEngine(backend);
+      return {
+        ...engine,
+        openStore: async (path) => {
+          const reader = await engine.openStore(path);
+          const ask = reader.search.bind(reader);
+          reader.search = (...asked) => during.search(ask, ...asked);
+          return reader;
+        },
+      };
+    },
+  };
+});
 
 const SCOPES = ['project', 'global'] as const;
 const DEVICE = '3f1c2b4a-5d6e-4f70-8a91-b2c3d4e5f607';
@@ -136,6 +163,10 @@ beforeAll(async () => {
   }
 }, 300_000);
 
+afterEach(() => {
+  during.search = untouched;
+});
+
 afterAll(() => {
   vi.unstubAllEnvs();
   _resetDualScopeDbCache();
@@ -211,12 +242,10 @@ describe.each(SCOPES)('the finished export of the %s store', (scope) => {
     expect(hidden?.staysInSqlite).toContain(
       `observation:${idOf(scope, 'brain_observations:private')}`,
     );
-    expect(found.index).toMatchObject({ hits: found.find.length, refusals: 0 });
+    expect(found.index).toMatchObject({ hits: found.find.length, refusals: 0, bypassed: 0 });
     // No answer holds the text of a row.
     const words = textOf(scope, 'brain_observations:private', 'narrative');
-    expect(
-      JSON.stringify({ ...found, find: found.find.map(({ query: _, ...rest }) => rest) }),
-    ).not.toContain(words);
+    expect(JSON.stringify(found)).not.toContain(words);
   }, 120_000);
 });
 
@@ -225,8 +254,68 @@ it('counts an index that AKB puts aside', async () => {
   copyFileSync(files.project, file);
   const saved = JSON.parse(readFileSync(`${files.project}.index.json`, 'utf8'));
   writeFileSync(`${file}.index.json`, JSON.stringify({ ...saved, digest: 'wrong' }));
-  const { index, find } = await compare('project', file);
-  expect(index).toEqual({ hits: 0, refusals: find.length, differing: [] });
+  const { ok, index, find } = await compare('project', file);
+  const refusals = find.length;
+  expect(index).toEqual({ hits: 0, refusals, bypassed: 0, differing: [], rescored: [] });
+  expect(ok).toBe(true);
+}, 120_000);
+
+it('counts an index that AKB never looks into', async () => {
+  // AKB takes no index for so many answers at once.
+  during.search = async (ask, actor, query, opts) => {
+    if (!opts?.index) return ask(actor, query, opts);
+    return (await ask(actor, query, Object.create(opts, { limit: { value: 300 } }))).slice(0, 200);
+  };
+  const { index, find } = await compare('project');
+  const bypassed = find.length;
+  expect(index).toEqual({ hits: 0, refusals: 0, bypassed, differing: [], rescored: [] });
+}, 120_000);
+
+it('fails when the index answers otherwise, down to the last place', async () => {
+  const [first, second] = questionsFor('project').find;
+  during.search = async (ask, actor, query, opts) => {
+    const hits = await ask(actor, query, opts);
+    if (!opts?.index) return hits;
+    if (query === first) return [...hits.slice(0, -2), ...hits.slice(-2).reverse()];
+    return query === second ? hits.map((hit) => ({ ...hit, score: hit.score + 1 })) : hits;
+  };
+  const found = await compare('project');
+  expect(found.index).toMatchObject({ differing: [0], rescored: [1] });
+  expect(found).toMatchObject({ ok: false, unproven: [], disclosed: [], proof: { ok: true } });
+
+  // Other scores alone are no fault.
+  during.search = async (ask, actor, query, opts) => {
+    const hits = await ask(actor, query, opts);
+    return opts?.index ? hits.map((hit) => ({ ...hit, score: hit.score + 1 })) : hits;
+  };
+  expect(await compare('project')).toMatchObject({ ok: true, index: { differing: [] } });
+}, 120_000);
+
+it('fails when a search finds what is closed to its reader, or lies in another space', async () => {
+  const rows: MemoryCarriedRow[] = [];
+  exportMemoryTables(paths.project, 'project', (row) => rows.push(row));
+  const { entries } = planAkbEntries(rows, scopeOf('project'));
+  const closed = entries.find(({ kind, audience }) => {
+    return kind === 'memory_tie' && audience === 'restricted';
+  });
+  if (!closed) throw new Error('the plan closes no tie');
+  const [first] = questionsFor('project').find;
+  const elsewhere: string[] = [];
+  during.search = async (ask, actor, query, opts) => {
+    const hits = await ask(actor, query, opts);
+    const [hit] = hits;
+    if (query !== first || !hit) return hits;
+    if (opts?.index) return [...hits, { ...hit, key: closed.key }];
+    elsewhere.push(`main/${hit.key}`);
+    return [...hits, { ...hit, space: 'main' }];
+  };
+  const result = await compare('project');
+  expect(result).toMatchObject({ ok: false, unproven: [], disclosed: [], proof: { ok: true } });
+  for (const tallies of [result.fetch, result.neighbours, result.trace]) {
+    expect(faultsOf(tallies)).toEqual({});
+  }
+  expect(elsewhere).toHaveLength(1);
+  expect(result.find[0]?.disclosed).toEqual([...elsewhere, closed.key]);
 }, 120_000);
 
 it('does not pass when nothing is asked or no row is compared', async () => {
@@ -327,6 +416,34 @@ describe('a damaged export', () => {
       `${last} ... ${first}`,
     ]);
     expect(faultsOf(found.fetch)).toEqual({});
+  }, 120_000);
+
+  it('fails for a reversed link, which only neighbours can see', async () => {
+    const [last, second] = ['last', 'second'].map((name) =>
+      id(`brain_page_nodes:observation-superseded-${name}`),
+    );
+    const turned = new Map([
+      ['from', 'to'],
+      ['to', 'from'],
+      ['from_outside', 'to_outside'],
+      ['to_outside', 'from_outside'],
+    ]);
+    const found = await compareWith((entries) =>
+      entries.map((entry): MemoryAkbEntry => {
+        if (entry.id.join(' ') !== `${last} ${second} supersedes`) return entry;
+        const fields = Object.entries(entry.data);
+        const data = Object.fromEntries(
+          fields.map(([name, value]) => [turned.get(name) ?? name, value]),
+        );
+        return { ...entry, data };
+      }),
+    );
+    expect(faultsOf(found.neighbours)).toEqual({
+      'replaced missing': [`${last} supersedes ${second}`],
+      'carried extra': [`${second} supersedes ${last}`],
+    });
+    // The product follows edges both ways.
+    expect(faultsOf(found.trace)).toEqual({});
   }, 120_000);
 
   it('fails for a changed text, and for a changed rank', async () => {
