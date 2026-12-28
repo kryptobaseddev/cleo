@@ -332,7 +332,8 @@ export interface MemoryAkbCompareOptions extends MemoryAkbExportOptions {
  *
  * @param options - The store, its export and the questions.
  * @returns Where the answers differ, by graph id and never by content. Only fetch,
- *   neighbours and trace must match; a search is described, not judged.
+ *   neighbours and trace must match, and a search with the saved index the one without.
+ *   A search in AKB against one in SQLite is described, not judged.
  * @throws When the pilot is off, or the store or the file is not one it may read.
  * @example
  * ```ts
@@ -572,6 +573,7 @@ export async function compareMemoryAkb({
         proof.ok &&
         disclosed.length === 0 &&
         find.every((one) => one.disclosed.length === 0) &&
+        index.differing.length === 0 &&
         unproven.length === 0 &&
         judged.every((one) => faults(one) === 0);
       return {

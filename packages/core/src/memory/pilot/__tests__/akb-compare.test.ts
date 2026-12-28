@@ -268,7 +268,7 @@ it('counts an index that AKB never looks into', async () => {
   expect(index).toEqual({ hits: 0, refusals: 0, bypassed, differing: [], rescored: [] });
 }, 120_000);
 
-it('names the questions that the index answers otherwise, down to the last place', async () => {
+it('fails when the index answers otherwise, down to the last place', async () => {
   const [first, second] = questionsFor('project').find;
   during.search = async (ask, actor, query, opts) => {
     const hits = await ask(actor, query, opts);
@@ -276,10 +276,16 @@ it('names the questions that the index answers otherwise, down to the last place
     if (query === first) return [...hits.slice(0, -2), ...hits.slice(-2).reverse()];
     return query === second ? hits.map((hit) => ({ ...hit, score: hit.score + 1 })) : hits;
   };
-  const { ok, index } = await compare('project');
-  expect(index).toMatchObject({ differing: [0], rescored: [1] });
-  // AKB's documents do not promise equal answers.
-  expect(ok).toBe(true);
+  const found = await compare('project');
+  expect(found.index).toMatchObject({ differing: [0], rescored: [1] });
+  expect(found).toMatchObject({ ok: false, unproven: [], disclosed: [], proof: { ok: true } });
+
+  // Other scores alone are no fault.
+  during.search = async (ask, actor, query, opts) => {
+    const hits = await ask(actor, query, opts);
+    return opts?.index ? hits.map((hit) => ({ ...hit, score: hit.score + 1 })) : hits;
+  };
+  expect(await compare('project')).toMatchObject({ ok: true, index: { differing: [] } });
 }, 120_000);
 
 it('fails when a search finds what is closed to its reader, or lies in another space', async () => {

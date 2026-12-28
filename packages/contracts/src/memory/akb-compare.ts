@@ -107,11 +107,11 @@ export interface MemoryIndexUse {
   readonly bypassed: number;
   /**
    * Places of the questions whose whole answer, by space, key and order, is another
-   * with it than without it. AKB's documents do not promise that both are equal, so
-   * this does not fail the comparison.
+   * with it than without it. AKB tests that both are equal, and a finished export
+   * does not change under its index, so any fails the comparison.
    */
   readonly differing: readonly number[];
-  /** Places of the questions with the same answer and other scores. */
+  /** Places of the questions with the same answer and other scores. This is no fault. */
   readonly rescored: readonly number[];
 }
 
@@ -135,8 +135,8 @@ export interface MemoryCompareTiming {
  */
 export interface MemoryComparison {
   /**
-   * Whether the proof holds, fetch, neighbours and trace match, nothing is
-   * disclosed and nothing is unproven.
+   * Whether the proof holds, fetch, neighbours and trace match, a search answers
+   * alike with the saved index, nothing is disclosed and nothing is unproven.
    */
   readonly ok: boolean;
   /** The proof of the whole file, also of the rows that no question asks for. */
