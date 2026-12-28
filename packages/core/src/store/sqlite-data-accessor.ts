@@ -56,7 +56,6 @@ import {
   worktreeScope,
 } from '../project-scope.js';
 import { acTextHash, buildAcRowId } from '../tasks/ac-identity.js';
-import { refuseHandoffText } from '../tasks/handoff-guard.js';
 import {
   generateAuditLogId,
   pruneAcBindingsForAcIds,
@@ -3837,7 +3836,9 @@ async function createOwnedSqliteDataAccessor(
     // ---- Agent task claiming (leased, T12502) ----
 
     async claimTask(taskId: string, request: TaskClaimRequest): Promise<TaskClaim | null> {
-      refuseHandoffText(request.note);
+      // Loaded for such a text only, before the transaction: every startup reads this module.
+      if (request.note?.includes('"leadHandoff"'))
+        (await import('../tasks/handoff-guard.js')).refuseHandoffText(request.note);
       const now = request.now ?? new Date().toISOString();
       const guard: TaskClaimGuard = {
         sessionId: request.sessionId,
@@ -4004,7 +4005,8 @@ async function createOwnedSqliteDataAccessor(
         note?: string;
       },
     ): Promise<boolean> {
-      refuseHandoffText(release.note);
+      if (release.note?.includes('"leadHandoff"'))
+        (await import('../tasks/handoff-guard.js')).refuseHandoffText(release.note);
       const now = new Date().toISOString();
       return accessor.transaction(
         // @sync-side-effect task.claim.reservation a release and its reservation commit atomically

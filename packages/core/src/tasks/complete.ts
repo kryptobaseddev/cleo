@@ -73,7 +73,6 @@ import {
   typedGateAdmissionMs,
   validateTaskGateCompletion,
 } from './gate-runner.js';
-import { refuseHandoffText } from './handoff-guard.js';
 import { validateNexusImpactGate } from './nexus-impact-gate.js';
 import { isTerminalPipelineStage, isValidPipelineStage } from './pipeline-stage.js';
 import {
@@ -539,7 +538,7 @@ export async function completeTask(
   cwd?: string,
   accessor?: DataAccessor,
 ): Promise<CompleteTaskResult> {
-  refuseHandoffText(options.notes);
+  if (options.notes) (await import('./handoff-guard.js')).refuseHandoffText(options.notes);
   const capturedExecution = worktreeScope.getStore()?.execution;
   const completionRoot = resolve(resolveOrCwd(cwd));
   const acc = accessor ?? (await getTaskAccessor(completionRoot));

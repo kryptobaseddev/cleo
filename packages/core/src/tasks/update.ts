@@ -57,7 +57,6 @@ import {
   validateChildStageCeiling,
   validateEpicStageAdvancement,
 } from './epic-enforcement.js';
-import { refuseHandoffText } from './handoff-guard.js';
 import { childTypeForParentType } from './hierarchy.js';
 import { exceedsMaxDepth, resolveHierarchyPolicy } from './hierarchy-policy.js';
 import {
@@ -501,7 +500,8 @@ export async function updateTask(
   let handoff: UpdateTaskResult['handoff'];
   const history = task.notes ?? [];
   let saved: ReturnType<typeof newestLeadHandoff> = null;
-  if (!checkpoint && !options.retireHandoff) refuseHandoffText(...notes);
+  if (!checkpoint && !options.retireHandoff && notes.length)
+    (await import('./handoff-guard.js')).refuseHandoffText(...notes);
   if (
     checkpoint ||
     options.retireHandoff ||
