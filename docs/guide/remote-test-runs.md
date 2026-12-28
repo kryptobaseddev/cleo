@@ -15,6 +15,7 @@ The command waits, prints the result and exits with it: 0 every step passed, 1 a
 error, 3 the job did not reach the host, 4 the result could not be fetched (ask again with `wait`), 75 the host's CI needed the room (run it again), 124 over
 45 minutes. `--no-wait` returns at once; `scripts/remote/run wait <job>` collects the result later.
 When a waiting command is stopped, the job goes on and keeps its place: use `wait` again.
+`scripts/remote/run cancel <job>` stops a waiting or running job; cancel only your own.
 `scripts/remote/run capacity` shows whether each host would start a job now.
 
 ## Results
@@ -59,8 +60,13 @@ A host works in one of two ways:
   time. One starts only when all of this holds: a slot is free, at most `ADMIT_MAX_CI_VMS` CI machines run,
   the memory limits of all machines together stay within `TOTAL_LIMIT_GIB`, at least `START_FREE_GIB`
   stay free, and no job of the shared slot waits for the host. When CI grows past the total or free memory
-  falls below `WATCHDOG_MIN_AVAIL_GIB`, the newest CLEO machine is stopped. A job whose build is already
-  stored may pass jobs that came up to 10 minutes earlier.
+  falls below `WATCHDOG_MIN_AVAIL_GIB`, the newest CLEO machine is stopped. After each machine the host is
+  left to others for `GAP_MINUTES`. `scripts/remote/run free` stops our machine within seconds and starts
+  none until `scripts/remote/run resume`.
+
+Short jobs go first: those whose build is stored already, and those that only name test files. They may
+pass jobs that came up to 2 hours earlier. The operator can put job ids in `/srv/cleo/slots/first`, one per
+line, to run them before all others. Do not send whole test shards: GitHub runs those.
 
 ## Stored downloads and builds
 
@@ -91,4 +97,4 @@ every job, so there is nothing else to install or update. `host.env` sets:
 | `ADMIT_MIN_AVAIL_GIB`, `ADMIT_MAX_CI_VMS` | shared slot without a queue program: free memory needed, and CI machines allowed, at the start |
 | `WATCHDOG_MIN_AVAIL_GIB` | a run is stopped when less memory is free (0: never) |
 | `QEMU_OOM_SCORE_ADJ` | above 0: the kernel ends our machine before CI's when memory runs out |
-| `OWN_SLOTS`, `SLOT_MEM_GIB`, `TOTAL_LIMIT_GIB`, `START_FREE_GIB` | own slots, see above |
+| `OWN_SLOTS`, `SLOT_MEM_GIB`, `TOTAL_LIMIT_GIB`, `START_FREE_GIB`, `GAP_MINUTES` | own slots, see above |

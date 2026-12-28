@@ -1,12 +1,14 @@
 #!/usr/bin/env python3
 """CLEO's own VM slots on a host whose first job is CI. host.sh uses it when host.env sets OWN_SLOTS.
 
-slots.py run <job> <vm> <GiB> <build stored: 0|1> <command...>   wait for a slot, then run the command in it
+slots.py run <job> <vm> <GiB> <short job: 0|1> <command...>      wait for a slot, then run the command in it
 slots.py check <vm>                                              exit 3 when this VM has to make room
 slots.py capacity                                                one line: would a job start now?
+slots.py free | resume                                           stop our VMs and start none | start again
 
 Limits come from the environment (host.env). A lock lives as long as the process that holds it, so a
-killed job frees its slot without any cleanup.
+killed job frees its slot without any cleanup. After every VM the host is left to others for GAP_MINUTES.
+OWN_SLOT_DIR/first, one job id per line, is the operator's list of jobs that go before all others.
 """
 import contextlib
 import fcntl
@@ -18,7 +20,7 @@ import subprocess
 import sys
 import time
 
-STORED_BUILD_HEAD_START = 600  # seconds: a short job may pass a long one, but not for ever
+SHORT_JOB_HEAD_START = 7200  # seconds: a short job may pass a long one, but not for ever
 
 
 def gib(text):
@@ -55,8 +57,9 @@ def must_stop(vm, vms, ours, starts, available, conf):
     return pressed and vm in starts and starts[vm] == max(starts.values())
 
 
-def order(ticket):
-    return ticket["at"] - (STORED_BUILD_HEAD_START if ticket["stored"] else 0)
+def order(job, ticket, first):
+    """Sort key: the operator's list, then short jobs, then arrival."""
+    return (first.index(job) if job in first else len(first), ticket["at"] - (SHORT_JOB_HEAD_START if ticket["short"] else 0))
 
 
 def available_gib():
@@ -86,6 +89,8 @@ class Slots:
         self.root.mkdir(parents=True, exist_ok=True)
         self.count = int(env["OWN_SLOTS"])
         self.shared = Path(env["AGENT_LOCK"])
+        self.gap = int(env.get("GAP_MINUTES", 0)) * 60
+        self.hold = self.root / "hold"
         self.conf = {"total": int(env["TOTAL_LIMIT_GIB"]), "start_free": int(env["START_FREE_GIB"]),
                      "max_ci": int(env.get("ADMIT_MAX_CI_VMS", -1)), "min_available": int(env.get("WATCHDOG_MIN_AVAIL_GIB", 0))}
 
@@ -106,12 +111,31 @@ class Slots:
                 live[path] = json.loads(path.read_text())
             else:
                 path.unlink()
-        return sorted(live, key=lambda path: order(live[path]))
+        first = self.root / "first"
+        first = first.read_text().split() if first.exists() else []
+        return sorted(live, key=lambda path: order(path.stem, live[path], first))
+
+    def gap_left(self):
+        """Seconds until the host was left alone long enough. A slot whose job was killed ends when we see it."""
+        ends = [0]
+        for n in range(self.count):
+            info = self.root / f"{n}.json"
+            if info.exists() and not held(self.root / f"{n}.lock"):
+                last = json.loads(info.read_text())
+                if "end" not in last:
+                    last["end"] = time.time()
+                    info.write_text(json.dumps(last))
+                ends.append(last["end"])
+        return max(ends) + self.gap - time.time()
 
     def why_not(self, mem):
+        if self.hold.exists():
+            return "the host is kept free (slots.py free)"
         ours, _ = self.running()
         if len(ours) >= self.count:
             return f"all {self.count} slots are taken"
+        if self.gap_left() > 0:
+            return "the gap for other projects' jobs"
         try:
             return refusal(list_vms(), ours, mem, available_gib(), held(self.shared), self.conf)
         except (OSError, ValueError, subprocess.SubprocessError) as error:
@@ -131,11 +155,11 @@ class Slots:
             fcntl.flock(slot, fcntl.LOCK_EX | fcntl.LOCK_NB)
             return slot, ""
 
-    def run(self, job, vm, mem, stored, command):
+    def run(self, job, vm, mem, short, command):
         path = self.root / f"{job}.ticket"
         with self.guard():
             ticket = path.open("x+")
-            json.dump({"at": time.time(), "stored": stored}, ticket)
+            json.dump({"at": time.time(), "short": short}, ticket)
             ticket.flush()
             fcntl.flock(ticket, fcntl.LOCK_EX)
         child, stopped, last = None, 0, None
@@ -163,7 +187,11 @@ class Slots:
         child = subprocess.Popen(command, stdin=subprocess.DEVNULL, pass_fds=(slot.fileno(),))
         if stopped:
             child.terminate()
-        return child.wait()
+        code = child.wait()
+        slot.close()
+        with self.guard():
+            self.gap_left()  # notes the end
+        return code
 
 
 def main(argv):
@@ -171,7 +199,15 @@ def main(argv):
     if argv[0] == "run":
         return slots.run(argv[1], argv[2], int(argv[3]), argv[4] == "1", argv[5:])
     with slots.guard():
+        if argv[0] == "free":
+            slots.hold.touch()
+            return 0
+        if argv[0] == "resume":
+            slots.hold.unlink(missing_ok=True)
+            return 0
         if argv[0] == "check":
+            if slots.hold.exists():
+                return 3
             ours, starts = slots.running()
             return 3 if must_stop(argv[1], list_vms(), ours, starts, available_gib(), slots.conf) else 0
         ours, waiting = slots.running()[0], len(slots.waiting())

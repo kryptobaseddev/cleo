@@ -81,6 +81,14 @@ cmd_discard() {
   if (set -o noclobber; stamp > "$DIR/started") 2>/dev/null; then remove_job; echo REMOVED; else echo STARTED; fi
 }
 
+# Stops a waiting or running job. Every process that runs or guards its VM has "__run <id>" in its
+# arguments; the VM's own process cleans up and writes the manifest.
+cmd_cancel() {
+  [ -f "$DIR/started" ] || { cmd_discard; return; }
+  [ ! -f "$DIR/manifest.json" ] || { echo "already finished"; return; }
+  pkill -TERM -f "host.sh __run $ID " && echo "CANCELLED $ID" || echo "no process of $ID"
+}
+
 # The client has the results.
 cmd_release() {
   [ -f "$DIR/manifest.json" ] || die "job $ID is not finished"
@@ -105,14 +113,15 @@ manifest() { python3 -I "$DIR/manifest.py" "$DIR" "$@" || echo MANIFEST_FAILED; 
 
 # Waits for the host's turn; only the run itself is inside the time limit.
 cmd_queued() {
-  local t0 vm rc stored=0
+  local t0 vm rc short=0
   t0=$(date +%s); vm="agent-rv-${ID:0:40}-$t0"
   # The kill delay covers one VM start (300 s), which bash cannot interrupt, plus the cleanup.
   local job=(timeout -k 600 "$RUN_TIMEOUT" bash "$DIR/host.sh" __run "$ID" "$vm" "$t0")
   if [ -n "${OWN_SLOTS:-}" ]; then
     [ "$MEM" -le "$SLOT_MEM_GIB" ] || { echo "SLOT_BUSY: a slot has $SLOT_MEM_GIB GiB"; manifest "$vm" true 2 "$t0"; return 2; }
-    [ ! -f "$CACHE/build/$SHA.tgz" ] || stored=1
-    python3 -I "$DIR/slots.py" run "$ID" "$vm" "$MEM" "$stored" "${job[@]}"
+    # Short: the build is stored already, or only named test files run.
+    if [ -f "$CACHE/build/$SHA.tgz" ] || { [ ! -s "$DIR/cmd.sh" ] && [ "$(spec TYPECHECK)$(spec BUILD)" = 00 ]; }; then short=1; fi
+    python3 -I "$DIR/slots.py" run "$ID" "$vm" "$MEM" "$short" "${job[@]}"
   elif [ -n "${QUEUE_PROGRAM:-}" ]; then
     python3 "$QUEUE_PROGRAM" --directory "$QUEUE_DIR" --lock "$AGENT_LOCK" --max-vms "$MAX_AGENT_VMS" \
       --mem "$MEM" run "$ID" "$vm" "${job[@]}"
@@ -256,6 +265,7 @@ case "$ACTION" in
   status) cmd_status ;;
   discard) cmd_discard ;;
   release) cmd_release ;;
+  cancel) cmd_cancel ;;
   __sweep) cmd_sweep ;;
   __admit) shift 2; cmd_admit "$@" ;;
   __queued) cmd_queued ;;

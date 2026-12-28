@@ -53,6 +53,23 @@ describe('start of a VM', () => {
   });
 });
 
+describe('order of waiting jobs', () => {
+  it('takes the listed jobs first, then short ones, then the oldest', () => {
+    const first = ['x', 'y'];
+    const jobs = {
+      old: { at: 100, short: false },
+      quick: { at: 5000, short: true },
+      y: { at: 9000, short: false },
+    };
+    const keys = Object.entries(jobs).map(([job, ticket]) => [
+      job,
+      call('order', job, ticket, first),
+    ]);
+    keys.sort(([, a], [, b]) => a[0] - b[0] || a[1] - b[1]);
+    expect(keys.map(([job]) => job)).toEqual(['y', 'quick', 'old']);
+  });
+});
+
 describe('making room for CI', () => {
   const ours = { a: 12, b: 12 };
   const starts = { a: 1, b: 2 };
@@ -79,8 +96,9 @@ describe.skipIf(process.platform !== 'linux')('a slot', () => {
     rmSync(root, { recursive: true, force: true });
   });
 
-  function run(job, seconds) {
+  function run(job, seconds, more = {}) {
     const env = {
+      ...more,
       PATH: `${join(root, 'bin')}:${process.env.PATH}`,
       OWN_SLOTS: '1',
       OWN_SLOT_DIR: join(root, 'slots'),
@@ -99,6 +117,24 @@ describe.skipIf(process.platform !== 'linux')('a slot', () => {
   }
   const started = (job) =>
     expect.poll(() => existsSync(join(root, job)), { timeout: 15_000 }).toBe(true);
+
+  it('leaves the host to others after a job', { timeout: 60_000 }, async () => {
+    const gap = { GAP_MINUTES: '10' };
+    expect(await run('one', 0, gap).exit).toBe(0);
+    run('two', 0, gap);
+    await new Promise((resolve) => setTimeout(resolve, 4000));
+    expect(existsSync(join(root, 'two'))).toBe(false);
+  });
+
+  it('starts nothing while the host is kept free', { timeout: 60_000 }, async () => {
+    mkdirSync(join(root, 'slots'));
+    writeFileSync(join(root, 'slots', 'hold'), '');
+    run('one', 0);
+    await new Promise((resolve) => setTimeout(resolve, 4000));
+    expect(existsSync(join(root, 'one'))).toBe(false);
+    rmSync(join(root, 'slots', 'hold'));
+    await started('one');
+  });
 
   it('runs one job at a time and passes on after a stop', { timeout: 60_000 }, async () => {
     const first = run('one', 300);
