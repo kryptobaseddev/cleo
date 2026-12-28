@@ -1,6 +1,10 @@
 <script lang="ts">
+  import { onMount } from 'svelte';
   import { page } from '$app/stores';
   import ProjectSelector from '$lib/components/ProjectSelector.svelte';
+  import ThemeSwitcher from '$lib/components/shell/ThemeSwitcher.svelte';
+  import { createThemeStore } from '$lib/stores/theme.svelte.js';
+  import { setProjectNavigation, studioNavigation } from '$lib/navigation.js';
   import type { LayoutData } from './$types';
 
   // Font faces — loaded once, globally. Fontsource emits CSS that
@@ -20,34 +24,22 @@
     children: import('svelte').Snippet;
   }
   let { data, children }: Props = $props();
+  const projectNavigation = $state({ editing: false, switching: false });
+  setProjectNavigation(projectNavigation);
 
-  // The operator-console (saga workgraph + live board) is project-scoped, so
-  // its nav target is the active project's saga picker when one is selected.
-  const consoleHref = $derived(
-    data.activeProjectId ? `/studio/${data.activeProjectId}` : '/projects',
-  );
+  const theme = createThemeStore();
+  onMount(() => theme.hydrate());
 
-  const navItems = $derived([
-    { href: '/brain', label: 'Brain', description: '5-substrate living canvas', exact: true },
-    { href: '/brain/overview', label: 'Memory', description: 'BRAIN dashboard (decisions, observations, quality)', exact: false },
-    { href: '/docs', label: 'Docs', description: 'Search documents, pages and knowledge across projects', exact: false },
-    { href: '/code', label: 'Code', description: 'Code intelligence', exact: false },
-    { href: '/tasks', label: 'Tasks', description: 'Task management', exact: false },
-    { href: '/tasks/kanban', label: 'Board', description: 'Agent-lifecycle dispatcher board (read-only)', exact: false },
-    { href: consoleHref, label: 'Console', description: 'Saga operator console — workgraph + live dispatcher board', exact: false },
-    { href: '/settings/vault', label: 'Vault', description: 'Service vault — connected services + agent grants (read-only)', exact: false },
-    { href: '/keys', label: 'Keys', description: 'Credential pool — manage LLM provider API keys', exact: false },
-    { href: '/projects', label: 'Admin', description: 'Project registry — scan, index, and manage projects', exact: false },
-  ]);
+  const nav = $derived(studioNavigation($page.url.pathname, data.activeProjectId));
 </script>
 
 <a class="skip-link" href="#main">Skip to content</a>
 
 <div class="studio-shell">
   <header class="studio-header">
-    <a href="/" class="studio-logo">
-      <span class="logo-mark">C</span>
-      <span class="logo-text">CLEO Studio</span>
+    <a href="/" class="studio-logo" aria-label="Cleo Studio home">
+      <img src={theme.light ? '/symbol-light.svg' : '/symbol-dark.svg'} alt="" width="28" height="28" />
+      <span class="logo-text">Cleo Studio</span>
     </a>
 
     <ProjectSelector
@@ -56,23 +48,33 @@
     />
 
     <nav class="studio-nav" aria-label="Primary">
-      {#each navItems as item}
+      {#each nav.main as item}
         <a
           href={item.href}
           class="nav-link"
-          class:active={item.exact
-            ? $page.url.pathname === item.href
-            : $page.url.pathname.startsWith(item.href)}
+          class:active={item.active}
           title={item.description}
-          aria-current={item.exact
-            ? $page.url.pathname === item.href ? 'page' : undefined
-            : $page.url.pathname.startsWith(item.href) ? 'page' : undefined}
-        >
-          {item.label}
-        </a>
+          aria-current={item.active ? 'page' : undefined}
+        >{item.label}</a>
       {/each}
     </nav>
+    <ThemeSwitcher {theme} />
   </header>
+
+  {#if nav.section.length}
+    <nav class="section-nav" aria-label="Section">
+      {#each nav.section as item}
+        <a
+          href={item.href}
+          class="nav-link"
+          class:active={item.active}
+          title={item.description}
+          aria-current={item.active ? 'page' : undefined}
+          data-sveltekit-preload-data={item.href === '/brain' ? 'off' : 'hover'}
+        >{item.label}</a>
+      {/each}
+    </nav>
+  {/if}
 
   <main id="main" class="studio-main" tabindex="-1">
     {@render children()}
@@ -85,7 +87,7 @@
    * under reduced-motion so the ring still appears instantly for
    * accessibility. */
   :global(*:focus-visible) {
-    outline: 2px solid var(--accent);
+    outline: 2px solid var(--focus);
     outline-offset: 2px;
     box-shadow: var(--shadow-focus);
   }
@@ -126,25 +128,13 @@
     border-radius: var(--radius-sm);
   }
 
-  .logo-mark {
-    display: flex;
-    align-items: center;
-    justify-content: center;
-    width: 1.75rem;
-    height: 1.75rem;
-    background: var(--accent);
-    border-radius: var(--radius-sm);
-    font-weight: 700;
-    font-size: var(--text-sm);
-    color: var(--bg);
-    font-family: var(--font-mono);
+  .logo-text {
+    font-weight: 650;
+    letter-spacing: -0.02em;
   }
 
-  .logo-text {
-    font-size: var(--text-sm);
-    font-weight: 600;
-    letter-spacing: 0.025em;
-    color: var(--text-dim);
+  @media (width <= 540px) {
+    .logo-text { display: none; }
   }
 
   .studio-nav {
@@ -156,7 +146,17 @@
     margin-left: auto;
   }
 
+  .section-nav {
+    display: flex;
+    gap: var(--space-1);
+    overflow-x: auto;
+    scrollbar-width: thin;
+    padding: var(--space-2) var(--space-4);
+    border-bottom: 1px solid var(--border);
+  }
+
   .nav-link {
+    white-space: nowrap;
     padding: var(--space-1) var(--space-3);
     border-radius: var(--radius-sm);
     text-decoration: none;
@@ -172,7 +172,7 @@
   }
 
   .nav-link.active {
-    color: var(--accent);
+    color: var(--active-label);
     background: var(--accent-soft);
   }
 
@@ -190,7 +190,7 @@
     outline: none;
   }
 
-  @media (width <= 640px) {
+  @media (width <= 900px) {
     .studio-header {
       flex-wrap: wrap;
       height: auto;
@@ -199,6 +199,7 @@
     }
 
     .studio-nav {
+      order: 1;
       flex-basis: 100%;
     }
 

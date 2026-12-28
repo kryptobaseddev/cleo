@@ -21,6 +21,7 @@ import type { DataAccessor } from '../data-accessor.js';
 import { getNativeTasksDb, resetDbState } from '../sqlite.js';
 import { createSqliteDataAccessor } from '../sqlite-data-accessor.js';
 import { TEST_FOREIGN_KEYS_OFF_ENV } from '../sqlite-pragmas.js';
+import { createMigratedStore } from './migrated-store.js';
 
 function isWindowsCleanupError(error: unknown): boolean {
   if (process.platform !== 'win32' || typeof error !== 'object' || error === null) {
@@ -120,6 +121,8 @@ export async function createTestDb(): Promise<TestDbEnv> {
   const cleoHome = join(tempDir, '.cleo-home');
   mkdirSync(cleoDir, { recursive: true });
   mkdirSync(cleoHome, { recursive: true });
+  // Before CLEO_DIR names this folder: late work of a prior test may open the store there.
+  await createMigratedStore(join(cleoDir, 'cleo.db'));
   // validateProjectRoot (T1864/T9092) requires a real .git/ directory sibling
   // alongside .cleo/ as the legacy-fallback acceptance marker. Tests that call
   // getProjectRoot() with this tempDir will fail with E_INVALID_PROJECT_ROOT
