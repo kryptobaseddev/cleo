@@ -119,8 +119,11 @@ describe('reaper inactivity proof', () => {
     expect(concerns?.({ taskId: 'T1', metadataJson: '{' })).toBe(true);
     expect(concerns?.({ taskId: 'T2', metadataJson: `{"worktree":"${path}` })).toBe(true);
     expect(concerns?.({ taskId: 'T2', metadataJson: '{' })).toBe(false);
-    vi.mocked(listWorkerRecords).mockRejectedValueOnce(new Error('store unreadable'));
-    expect((await worktreeReaperInUseProbe(base, 'T1', path))()).toContain('unavailable');
+    vi.mocked(listWorkerRecords).mockRejectedValueOnce(new Error('record w9 is corrupt'));
+    // The keep reason names the record, so it can be found and repaired (T16237).
+    expect((await worktreeReaperInUseProbe(base, 'T1', path))()).toBe(
+      'worker record probe unavailable: record w9 is corrupt',
+    );
   });
 
   it.each([

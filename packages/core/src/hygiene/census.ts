@@ -61,7 +61,10 @@ import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { Worker } from 'node:worker_threads';
 import type { WorktreeInfo, WorktreeStatusCategory } from '@cleocode/contracts';
-import type { WorktreeLockRecord } from '@cleocode/contracts/operations/worktree.js';
+import type {
+  WorktreeLockRecord,
+  WorktreeStaleLock,
+} from '@cleocode/contracts/operations/worktree.js';
 import {
   boundedExecOptions,
   computeProjectHash,
@@ -114,6 +117,8 @@ export interface CensusRow {
   nodeModules: 'absent' | 'symlink' | 'real';
   /** Apparent bytes of a `real` `node_modules` (symlinks count as 0); 0 otherwise (T14440). */
   nodeModulesBytes: number;
+  /** Merged, but locked for a task that never closed (T15348); reported, never removed here. */
+  staleLock?: WorktreeStaleLock;
   /** Selected by the TTL and retained-size budget, including in a dry run. */
   selected?: boolean;
   /** Set when `--apply` removed it. */
@@ -634,6 +639,8 @@ export async function collectWorktreeCensus(opts: WorktreeCensusOptions): Promis
       reason: 'census',
       success: disposal.removed,
       ...(row.keepReason !== undefined ? { error: row.keepReason } : {}),
+      ...(disposal.regenerable ? { regenerable: disposal.regenerable } : {}),
+      ...(disposal.mergedLogs ? { mergedLogs: disposal.mergedLogs } : {}),
     });
   };
   // Git's registry covers adopted AND unadopted external worktrees, including
@@ -670,6 +677,20 @@ export async function collectWorktreeCensus(opts: WorktreeCensusOptions): Promis
           : 'snapshot: may lag uncommitted writes'
         : `status unknown: ${statuses.error.message}`,
     );
+    // T15729: store the unread reports of finished workers, so the proof can accept them.
+    if (apply && own && opts.exemptRegenerable === true && applyProjects.has(project)) {
+      const finished = result.data.worktrees.filter((w) =>
+        ['done', 'cancelled'].includes(
+          (statuses.success && statuses.data.get(w.taskId ?? '')) || '',
+        ),
+      );
+      const { preserveWorkerReports } = await import('../worktree/preserve-reports.js');
+      // A report that cannot be stored stays unproven and keeps its worktree.
+      await preserveWorkerReports({
+        projectRoot: project,
+        paths: finished.map((w) => w.path),
+      }).catch(() => undefined);
+    }
     const primary = resolvePrimaryWorktreePath(project);
     // Oldest proven checkouts first: a short run still removes something.
     const ordered = selectFirst
@@ -732,6 +753,7 @@ export async function collectWorktreeCensus(opts: WorktreeCensusOptions): Promis
         dirtyFiles: null,
         nodeModules: nm,
         nodeModulesBytes: 0,
+        ...(worktree.staleLock ? { staleLock: worktree.staleLock } : {}),
       };
       // A known task id without readable task state is not a taskless orphan.
       if (row.taskStatus === null && (row.taskId !== null || row.category === 'redundant')) {
@@ -1331,6 +1353,8 @@ export async function runDailyCensus(
     apply: projectRoot !== undefined,
     applyProjects: projectRoot !== undefined ? [projectRoot] : [],
     announced: before.map((w) => w.path),
+    // T15347: a merged checkout's own source rebuilds its ignored output.
+    exemptRegenerable: true,
     recordDir: dir,
     deadline,
     ...overrides,

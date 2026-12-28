@@ -50,6 +50,7 @@ import {
   worktreeReaperInUseProbe,
 } from './in-use-probe.js';
 import { isPrimaryWorktree, listWorktrees, resolvePrimaryWorktreePath } from './list.js';
+import { staleLockInUseProbe } from './stale-lock.js';
 
 /**
  * Release a terminal task's locks and automatically dispose of its proven-safe
@@ -198,6 +199,7 @@ export async function pruneOrphanedWorktreesByStatus(
   );
   for (const wt of candidates) {
     const reason = reasonForStatus(wt);
+    const { staleLock } = wt;
     // T13924: the one disposal engine — guard, in-use, content and commit proof.
     const disposal = disposeWorktree({
       worktreePath: wt.path,
@@ -208,7 +210,11 @@ export async function pruneOrphanedWorktreesByStatus(
       // T14627: as the listing proved it; the commit proof still holds.
       exemptRegenerable: true,
       ingestedReportDigests: reports(wt.path),
-      inUse: worktreeInUseProbe(readWorktreeTaskLock, opts.projectRoot, wt.taskId, wt.path),
+      inUse: staleLock
+        ? await staleLockInUseProbe(opts.projectRoot, staleLock.taskId, wt.path)
+        : worktreeInUseProbe(readWorktreeTaskLock, opts.projectRoot, wt.taskId, wt.path),
+      // T15348: its task is still open, so the checkout stays restorable.
+      ...(staleLock ? { archive: true } : {}),
       dryRun,
     });
     if (dryRun && disposal.keptReason === undefined) {
@@ -219,6 +225,7 @@ export async function pruneOrphanedWorktreesByStatus(
         reason,
         pruned: false,
         branchDeleted: false,
+        ...(staleLock ? { staleLock } : {}),
       });
       continue;
     }
@@ -236,6 +243,7 @@ export async function pruneOrphanedWorktreesByStatus(
         branchDeleted: false,
         error,
         ...(disposal.kept ? { kept: disposal.kept } : {}),
+        ...(staleLock ? { staleLock } : {}),
       });
       if (!dryRun) {
         appendWorktreeAuditEntry(
@@ -258,9 +266,9 @@ export async function pruneOrphanedWorktreesByStatus(
     }
 
     prunedCount += 1;
-    // Branch cleanup — only a branch whose tip is reachable from main.
+    // Branch cleanup — only a branch whose tip is reachable from main, and never an open task's.
     const branchDeleted =
-      wt.isMerged && wt.branch !== null && wt.branch !== 'HEAD'
+      !staleLock && wt.isMerged && wt.branch !== null && wt.branch !== 'HEAD'
         ? gitSilent(['branch', '-D', wt.branch], opts.projectRoot)
         : false;
     outcomes.push({
@@ -270,6 +278,8 @@ export async function pruneOrphanedWorktreesByStatus(
       reason,
       pruned: true,
       branchDeleted,
+      ...(staleLock ? { staleLock } : {}),
+      ...(disposal.archive ? { archive: disposal.archive } : {}),
     });
     appendWorktreeAuditEntry(
       opts.projectRoot,
@@ -281,6 +291,8 @@ export async function pruneOrphanedWorktreesByStatus(
         ...(wt.taskId ? { taskId: wt.taskId } : {}),
         reason,
         success: true,
+        ...(disposal.regenerable ? { regenerable: disposal.regenerable } : {}),
+        ...(disposal.mergedLogs ? { mergedLogs: disposal.mergedLogs } : {}),
       },
       opts.auditLogPath,
     );
@@ -326,10 +338,12 @@ export async function loadTaskEvidence(
 /**
  * The audit and outcome reason for pruning a `redundant` worktree (T14274):
  * `redundant-done`, `redundant-cancelled`, or `redundant-taskless` (no stored
- * task, idle past the stale window). Any other category maps to itself.
+ * task, idle past the stale window), or `redundant-stale-locked-pr-<n>`
+ * (T15348). Any other category maps to itself.
  */
 export function reasonForStatus(wt: WorktreeInfo): string {
   if (wt.statusCategory !== 'redundant') return wt.statusCategory;
+  if (wt.staleLock) return `redundant-stale-locked-pr-${wt.staleLock.prNumber}`;
   return wt.owningTaskStatus === 'done' || wt.owningTaskStatus === 'cancelled'
     ? `redundant-${wt.owningTaskStatus}`
     : 'redundant-taskless';

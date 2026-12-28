@@ -664,6 +664,8 @@ export interface WorktreeArchiveReceipt {
   receiptPath: string;
   /** ISO-8601 time the archive was written. */
   createdAt: string;
+  /** Secret files the archive leaves out; their content is not kept anywhere (T15729). */
+  omitted?: string[];
   /** Command that restores the archive into a new worktree. */
   restore: string;
 }
@@ -716,6 +718,8 @@ export interface DisposeWorktreeOptions {
    * dependents and evidence guard still keeps the worktree.
    */
   force?: boolean;
+  /** Archive the checkout before removing it even though the proof holds (T15348: its task is still open). */
+  archive?: boolean;
   /** Report what would happen; never write, archive or remove. */
   dryRun?: boolean;
   /**
@@ -790,6 +794,10 @@ export interface DisposeWorktreeResult {
   kept?: WorktreeDisposalBlockers;
   /** The preservation clause that failed, when one did (dirty, untracked, ignored content, unpreserved commits, a failed probe). */
   unpreserved?: string;
+  /** Ignored paths dropped as rebuildable output (T15729); set when removed. */
+  regenerable?: string[];
+  /** Append-only logs whose lines were copied into the main checkout first (T15729). */
+  mergedLogs?: string[];
   /** The archive written before a forced removal. */
   archive?: WorktreeArchiveReceipt;
   /** Set when the removal (or the archive before it) was attempted and failed: an error, not a proof result. */
@@ -1020,6 +1028,37 @@ export interface WorktreeInfo {
   source: WorktreeSource;
   /** Present when a disposal kept this worktree: what still needed it (T13701). */
   kept?: WorktreeKeepMarker;
+  /** Present when this merged worktree is locked for a task that never closed (T15348). */
+  staleLock?: WorktreeStaleLock;
+}
+
+/**
+ * The lock of a merged worktree whose holder is gone while its task stayed
+ * pending: the task, not the work, is what kept the checkout.
+ *
+ * @task T15348
+ */
+export interface WorktreeStaleLock {
+  /** The task that is still pending. */
+  taskId: string;
+  /** The pull request that merged the worktree's HEAD. */
+  prNumber: number;
+  /** ISO-8601 time CLEO locked the worktree. */
+  lockedAt: string;
+  /** Whole days since then. */
+  lockAgeDays: number;
+}
+
+/**
+ * A task still pending although pull requests from its branch were merged.
+ *
+ * @task T15348
+ */
+export interface TaskOpenAfterMerge {
+  /** The pending task. */
+  taskId: string;
+  /** Its merged pull requests, newest first. */
+  prNumbers: number[];
 }
 
 /**
@@ -1139,6 +1178,10 @@ export interface WorktreeLifecycleAuditEntry {
   success: boolean;
   /** Error message when {@link success} is false. */
   error?: string;
+  /** Ignored paths dropped as rebuildable output (T15729). */
+  regenerable?: string[];
+  /** Append-only logs copied into the main checkout before removal (T15729). */
+  mergedLogs?: string[];
 }
 
 /**
@@ -1207,6 +1250,10 @@ export interface PrunedWorktreeOutcome {
   branchDeleted: boolean;
   /** Error message when prune failed (set only on `pruned=false` + error path). */
   error?: string;
+  /** The stale lock this worktree was pruned for, or would be under --dry-run (T15348). */
+  staleLock?: WorktreeStaleLock;
+  /** The archive written before the removal (T15348). */
+  archive?: WorktreeArchiveReceipt;
   /** Set (with `pruned=false`) when the worktree was kept because something still needs its files (T13700). */
   kept?: WorktreeDisposalBlockers;
 }
@@ -1281,6 +1328,8 @@ export interface ForceUnlockWorktreeResult {
 export interface PreserveWorkerReportsOpts {
   /** Absolute path to the project root whose worktrees are scanned. */
   projectRoot: string;
+  /** Only these worktrees (default: all of the project's). */
+  paths?: readonly string[];
   /** Report what would be preserved; write nothing. */
   dryRun?: boolean;
   /** Agent identity recorded on each attachment ref. */

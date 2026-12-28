@@ -89,6 +89,10 @@ describe('cleo worktree preserve-reports (T14694)', () => {
     expect(dry.success && dry.data).toMatchObject({ preservedCount: 1, dryRun: true });
     expect(await createAttachmentStore().listByOwner('task', 'T001', project)).toEqual([]);
 
+    // Limited to other worktrees, it leaves this one alone.
+    const other = await preserveWorkerReports({ projectRoot: project, paths: [] });
+    expect(other.success && other.data.reports).toEqual([]);
+
     const run = await preserveWorkerReports({ projectRoot: project });
     expect(run.success && run.data.reports).toEqual([
       expect.objectContaining({

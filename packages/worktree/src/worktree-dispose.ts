@@ -13,7 +13,8 @@
  * - **content**: no tracked change, and every untracked or ignored path is
  *   either `node_modules`, CLEO's pnpm provisioning (`.pnpm-store/` and the
  *   unchanged `.npmrc` naming it), rebuildable output of a merged checkout,
- *   or the identical tree in the main checkout ({@link unprovenContent});
+ *   an append-only audit log whose lines are copied to the main checkout before
+ *   removal (T15729), or the identical tree in the main checkout ({@link unprovenContent});
  * - **commits**: every commit HEAD reaches is also held by a remote-tracking
  *   ref or the project's local default branch ({@link unpreservedCommits}).
  *
@@ -34,6 +35,7 @@
 import { execFile, execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import {
+  appendFileSync,
   existsSync,
   lstatSync,
   mkdirSync,
@@ -205,6 +207,116 @@ export function isRegenerable(rel: string, declared: readonly string[] = []): bo
     if (declared.some((glob) => matchesGlob(prefix, glob))) return true;
   }
   return false;
+}
+
+/** First line cargo writes to the `CACHEDIR.TAG` of every target directory. */
+const CARGO_TARGET_TAG = 'Signature: 8a477f597d28d172789f06886806bc55';
+
+/**
+ * Tool output the checkout itself proves rebuildable (T15347, T15729): a cargo
+ * `target/` carrying cargo's own tag, a `*.node` addon beside a `Cargo.toml`,
+ * a `.svelte-kit/` beside its config, and CLEO's own `.cleo/cache/`. The name
+ * alone is never enough, and a read error is not proof.
+ */
+function isToolOutput(checkout: string, rel: string): boolean {
+  if (rel === '.cleo/cache' || rel.startsWith('.cleo/cache/')) return true;
+  const dir = join(checkout, dirname(rel));
+  const beside = (name: string): boolean => lstatSync(join(dir, name)).isFile();
+  try {
+    const entry = lstatSync(join(checkout, rel));
+    if (basename(rel) === 'target') {
+      const tag = join(checkout, rel, 'CACHEDIR.TAG');
+      return (
+        entry.isDirectory() &&
+        beside('Cargo.toml') &&
+        readFileSync(tag, 'utf8').startsWith(CARGO_TARGET_TAG)
+      );
+    }
+    if (rel.endsWith('.node')) return entry.isFile() && beside('Cargo.toml');
+    if (basename(rel) === '.svelte-kit') return entry.isDirectory() && beside('svelte.config.js');
+  } catch {
+    return false;
+  }
+  return false;
+}
+
+/** CLEO's per-checkout audit secret: never copied, printed or archived (T15729). */
+const AUDIT_SECRET = '.cleo/audit/.audit-secret';
+
+/** Append-only logs whose lines a disposal copies into the main checkout first (T15729). */
+const MERGED_LOGS: ReadonlySet<string> = new Set([
+  '.cleo/audit/worktree-lifecycle.jsonl',
+  '.cleo/audit/merge-attribution.jsonl',
+]);
+
+/** The non-empty lines of a regular log file, or `null` when it is not one, is too large or unreadable. */
+function logLines(path: string): string[] | null {
+  try {
+    const file = lstatSync(path);
+    if (!file.isFile() || file.size > MAX_COMPARED_FILE_BYTES) return null;
+    return readFileSync(path, 'utf8')
+      .split('\n')
+      .filter((line) => line.trim() !== '');
+  } catch {
+    return null;
+  }
+}
+
+/** The merge a merge-attribution line is about; the newest line of one merge wins. */
+function attributedMerge(line: string): string | null {
+  try {
+    const { prNumber, mergeSha } = JSON.parse(line) as { prNumber?: number; mergeSha?: string };
+    return prNumber !== undefined && mergeSha !== undefined ? `${prNumber} ${mergeSha}` : null;
+  } catch {
+    return null;
+  }
+}
+
+/** Append the lines `file` lacks and read them back; whether it now holds every one. */
+function appendMissing(file: string, lines: readonly string[]): boolean {
+  const held = existsSync(file) ? logLines(file) : [];
+  if (held === null) return false;
+  const known = new Set(held);
+  const missing = lines.filter((line) => !known.has(line));
+  if (missing.length === 0) return true;
+  mkdirSync(dirname(file), { recursive: true });
+  // Close a last line that was cut short before adding to it.
+  const open = held.length > 0 && !readFileSync(file, 'utf8').endsWith('\n');
+  appendFileSync(file, `${open ? '\n' : ''}${missing.join('\n')}\n`);
+  const after = new Set(logLines(file));
+  return missing.every((line) => after.has(line));
+}
+
+/**
+ * Copy a worktree's append-only log lines into the main checkout (T15729). A
+ * line about a merge the main log already judged goes to `<log>.worktrees`
+ * beside it, because appending it would replace the main log's verdict.
+ *
+ * @returns The log that could not be copied, or `null` when all were.
+ */
+function mergeLogs(
+  worktreePath: string,
+  projectRoot: string,
+  logs: readonly string[],
+): string | null {
+  for (const rel of logs) {
+    const main = join(projectRoot, rel);
+    const lines = logLines(join(worktreePath, rel));
+    const held = existsSync(main) ? logLines(main) : [];
+    if (lines === null || held === null) return rel;
+    const exact = new Set(held);
+    const judged = new Set(held.map(attributedMerge));
+    judged.delete(null);
+    const older = lines.filter((l) => !exact.has(l) && judged.has(attributedMerge(l)));
+    const rest = lines.filter((l) => !older.includes(l));
+    try {
+      if (!appendMissing(main, rest)) return rel;
+      if (older.length > 0 && !appendMissing(`${main}.worktrees`, older)) return rel;
+    } catch {
+      return rel;
+    }
+  }
+  return null;
 }
 
 /** The scratch directory a spawned Orca worker writes its report into (spawn-prompt.ts). */
@@ -425,6 +537,10 @@ export interface UnprovenContentOptions {
    * checkout whose commits are preserved: its source rebuilds the output.
    */
   exemptRegenerable?: boolean;
+  /** Receives every ignored path accepted as rebuildable output (T15729). */
+  regenerable?: string[];
+  /** Receives every append-only log that must be copied before removal (T15729). */
+  logs?: string[];
   /** The project's declared build-output globs ({@link declaredOutputPaths}). */
   outputPaths?: readonly string[];
   /** sha256 digests of the worker reports CLEO ingested for this checkout (T14688). */
@@ -507,7 +623,13 @@ export function unprovenContent(
       return 'uncommitted or untracked changes';
     }
     if (code !== '!!') return 'uncommitted or untracked changes';
-    if (opts.exemptRegenerable === true && isRegenerable(rel, opts.outputPaths)) continue;
+    if (
+      opts.exemptRegenerable === true &&
+      (isRegenerable(rel, opts.outputPaths) || isToolOutput(path, rel))
+    ) {
+      opts.regenerable?.push(rel);
+      continue;
+    }
     // The worker's scratch report, nothing else in temp/, once CLEO holds it (T14688).
     const scratch =
       opts.exemptRegenerable === true
@@ -515,6 +637,10 @@ export function unprovenContent(
         : null;
     if (scratch === 'ingested') continue;
     if (!sameTree(join(path, rel), join(projectRoot, rel), budget)) {
+      if (opts.logs && MERGED_LOGS.has(rel) && logLines(join(path, rel)) !== null) {
+        opts.logs.push(rel);
+        continue;
+      }
       if (scratch === 'not-ingested') return `worker report not ingested by CLEO: ${rel}`;
       return `ignored content not in the main checkout: ${rel}`;
     }
@@ -659,6 +785,7 @@ export async function readWorktreeProofReads(
 
 /** Paths `git add -f` must capture: ignored content bar `node_modules`, build output and CLEO's pnpm provisioning. */
 function archivableIgnored(
+  checkout: string,
   entries: readonly StatusEntry[],
   provisioning: (rel: string) => boolean,
   outputPaths: readonly string[],
@@ -670,6 +797,8 @@ function archivableIgnored(
       (rel) =>
         !rel.split('/').includes('node_modules') &&
         !isRegenerable(rel, outputPaths) &&
+        !isToolOutput(checkout, rel) &&
+        rel !== AUDIT_SECRET &&
         !provisioning(rel),
     );
 }
@@ -733,7 +862,8 @@ export function archiveWorktree(
       return { error: 'git read-tree failed' };
     }
     const noNodeModules = [':(exclude,glob)**/node_modules', ':(exclude,glob)**/node_modules/**'];
-    if (git(worktreePath, ['add', '-A', '--', '.', ...noNodeModules], env) === null) {
+    const noSecret = ':(exclude,glob)**/.audit-secret*';
+    if (git(worktreePath, ['add', '-A', '--', '.', ...noNodeModules, noSecret], env) === null) {
       return { error: 'git add -A failed' };
     }
     // Drop exactly the untracked provisioning entries from the temporary
@@ -748,12 +878,14 @@ export function archiveWorktree(
       }
     }
     const ignored = archivableIgnored(
+      worktreePath,
       entries,
       provisioning,
       declaredOutputPaths(projectRoot).globs,
     );
     for (let i = 0; i < ignored.length; i += 200) {
-      if (git(worktreePath, ['add', '-f', '--', ...ignored.slice(i, i + 200)], env) === null) {
+      const batch = ['add', '-f', '--', ...ignored.slice(i, i + 200), noSecret];
+      if (git(worktreePath, batch, env) === null) {
         return { error: 'git add -f of ignored content failed' };
       }
     }
@@ -789,6 +921,7 @@ export function archiveWorktree(
       patchPath,
       receiptPath,
       createdAt,
+      ...(existsSync(join(worktreePath, AUDIT_SECRET)) ? { omitted: [AUDIT_SECRET] } : {}),
       restore: `git worktree add <dir> ${sha}`,
     };
     writeFileSync(receiptPath, `${JSON.stringify(receipt, null, 2)}\n`);
@@ -915,9 +1048,13 @@ function disposeChecked(opts: DisposeWorktreeOptions, releaseLock: boolean): Dis
     opts.exemptRegenerable === true ? declaredOutputPaths(projectRoot) : { globs: [], refused: [] };
   // T15084: a listing's reads made ahead, honoured only by a dry run.
   const reads = opts.dryRun === true ? opts.proofReads : undefined;
+  const regenerable: string[] = [];
+  const logs: string[] = [];
   const unpreserved =
     unprovenContent(worktreePath, projectRoot, {
       exemptRegenerable: opts.exemptRegenerable,
+      regenerable,
+      ...(opts.exemptRegenerable === true ? { logs } : {}),
       outputPaths: declared.globs,
       ...(opts.ingestedReportDigests ? { ingestedReports: opts.ingestedReportDigests } : {}),
       ...(reads ? { status: reads.status, pnpmStore: reads.pnpmStore } : {}),
@@ -943,16 +1080,23 @@ function disposeChecked(opts: DisposeWorktreeOptions, releaseLock: boolean): Dis
   }
 
   let archive: WorktreeArchiveReceipt | undefined;
-  if (unpreserved !== null) {
+  if (unpreserved !== null || opts.archive === true) {
     const written = archiveWorktree(worktreePath, gitRoot, projectRoot, {
       taskId: opts.taskId,
       reason: opts.reason,
     });
     if ('error' in written) {
       const failed = `archive failed (${written.error}); nothing removed`;
-      return keep(failed, { unpreserved, failed });
+      return keep(failed, { failed, ...(unpreserved !== null ? { unpreserved } : {}) });
     }
     archive = written;
+  }
+  if (unpreserved === null) {
+    const failedLog = mergeLogs(worktreePath, projectRoot, logs);
+    if (failedLog !== null) {
+      const failed = `could not copy ${failedLog} into the main checkout; nothing removed`;
+      return keep(failed, { failed });
+    }
   }
 
   if (!removeCheckout(gitRoot, worktreePath)) {
@@ -971,6 +1115,8 @@ function disposeChecked(opts: DisposeWorktreeOptions, releaseLock: boolean): Dis
     worktreePath,
     removed: true,
     ...(unpreserved !== null ? { unpreserved } : {}),
+    ...(regenerable.length > 0 ? { regenerable } : {}),
+    ...(unpreserved === null && logs.length > 0 ? { mergedLogs: logs } : {}),
     ...(archive ? { archive } : {}),
   };
 }

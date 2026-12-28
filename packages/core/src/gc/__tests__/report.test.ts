@@ -246,6 +246,17 @@ describe('buildGcReport on a fixture machine state', () => {
     expect(kept?.detail).toContain('dirty');
   });
 
+  it('reports a merged worktree locked for a pending task with its PR and lock age (T15348)', () => {
+    const [first] = census.rows;
+    if (!first) throw new Error('fixture has no rows');
+    const staleLock = { taskId: 'T1', prNumber: 7, lockedAt: census.startedAt, lockAgeDays: 9 };
+    const rows = [{ ...first, taskStatus: 'pending', staleLock }];
+    const item = buildGcReport({ ...fixture, census: { ...census, rows } }).disk.items.find(
+      (i) => i.id === `stale-locked:${first.path}`,
+    );
+    expect(item?.detail).toContain('PR #7 merged, T1 still pending, locked 9 days');
+  });
+
   it('counts each pid once in the RAM total: only MCP RSS outside session trees is added', () => {
     // Sessions 4096 + 1024 MiB already hold their MCP servers; 100 MiB run outside any session.
     expect(report.ram.totalBytes).toBe((4096 + 1024 + 100) * 1024 ** 2);

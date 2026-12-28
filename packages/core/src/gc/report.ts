@@ -429,16 +429,18 @@ function staleItems(s: GcMachineState): GcReportItem[] {
       ? null
       : Math.max(0, Math.round((s.now - Date.parse(census.finishedAt ?? census.startedAt)) / 1000));
   for (const r of census?.rows ?? []) {
-    if (!r.taskStatus || !DONE_STATUSES.has(r.taskStatus) || r.removed) continue;
+    if (r.removed) continue;
+    const stale = r.staleLock;
+    if (!stale && (!r.taskStatus || !DONE_STATUSES.has(r.taskStatus))) continue;
     const redundant = r.category === 'redundant';
     items.push({
-      id: `done-worktree:${r.path}`,
+      id: `${stale ? 'stale-locked' : 'done-worktree'}:${r.path}`,
       owner: `task ${r.taskId ?? '?'} (${r.taskStatus}) in ${r.project ?? r.projectHash}`,
       bytes: r.apparentBytes,
       partial: census?.partial ?? false,
       sizeAgeSec: censusAge,
       count: 1,
-      detail: `${r.path}, ${size(r.apparentBytes)}, ${r.category}${r.keepReason ? `: ${r.keepReason}` : ''}`,
+      detail: `${r.path}, ${size(r.apparentBytes)}, ${r.category}${r.keepReason ? `: ${r.keepReason}` : ''}${stale ? `; stale-locked: PR #${stale.prNumber} merged, ${stale.taskId} still pending, locked ${stale.lockAgeDays} days` : ''}`,
       remedy: {
         dryRun: 'cleo worktree prune --orphaned --dry-run',
         apply: redundant ? 'cleo worktree prune --orphaned --yes' : null,

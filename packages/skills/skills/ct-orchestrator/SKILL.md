@@ -2,7 +2,7 @@
 name: ct-orchestrator
 description: "Pipeline-aware orchestration skill for managing complex workflows through subagent delegation. Use when the user asks to \"orchestrate\", \"orchestrator mode\", \"run as orchestrator\", \"delegate to subagents\", \"coordinate agents\", \"spawn subagents\", \"multi-agent workflow\", \"context-protected workflow\", \"agent farm\", \"HITL orchestration\", \"pipeline management\", or needs to manage complex workflows by delegating work to subagents while protecting the main context window. Enforces ORC-001 through ORC-009 constraints. Provider-neutral — works with any AI agent runtime."
 metadata:
-  version: 4.48.0
+  version: 4.49.0
   tier: core
   install: harness
   covers:
@@ -10,7 +10,7 @@ metadata:
     - packages/core/src/orchestration/spawn-prompt.ts
     - packages/core/src/orchestrate/orca-routing.ts
     - packages/core/src/orchestrate/spawn-ops.ts
-  lastReviewed: 2026-12-27
+  lastReviewed: 2026-12-28
   stability: stable
 ---
 
@@ -717,8 +717,14 @@ scheduled cleanup select only done or cancelled tasks (D11240), never a pending
 task because its spawner exited. Removal also requires no open worker record,
 live session lease, process cwd or open file; a failed probe keeps the worktree.
 The shared task-lock probe remains strict for legacy callers.
-Ignored build output needs `--include-build-output` on a
-merged branch; nothing is force-archived. CLEO's own pnpm provisioning (the
+The daily background census also drops the ignored build output of merged
+worktrees and first stores unread worker reports on their tasks; a census you
+run needs `--include-build-output` for both. Nothing is force-archived.
+Build output counts only when the checkout proves it (a cargo-tagged `target/`,
+a `*.node` beside a `Cargo.toml`, a `.svelte-kit/` beside its config, or a
+declared output path). The worktree and merge-attribution audit logs are copied
+into the main checkout first; a differing `.audit-secret` keeps the worktree
+and is never archived (T15347, T15729). CLEO's own pnpm provisioning (the
 worktree's `.pnpm-store/` and an unchanged store-dir `.npmrc`) never blocks the
 proof (T14552), and where build output is exempt neither does a spawned
 worker's `temp/` holding only `cleo-worker-report.txt` whose sha256 matches a
