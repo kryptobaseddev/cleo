@@ -576,9 +576,15 @@ export async function linkedCheckpointNote(
     if (bytes <= MAX_CHECKPOINT_NOTE_BYTES) return { note: packed };
     const complete = encode(undefined, live);
     const retained = checkpointBytes(complete) <= MAX_CHECKPOINT_NOTE_BYTES;
+    const { listingTooLarge, holds, notes } = checkpointPartsSize(packed);
+    const advice = listingTooLarge
+      ? 'The listing cannot fit even without notes or blockers.'
+      : holds > notes
+        ? shortenBlockers
+        : 'Shorten --note, keep every --blocker and save again.';
     return {
       note: retained ? complete : boundedCheckpoint(encode(undefined), [root], confirmationRead),
-      warning: `Listing of ${live.nodes.length} ${live.nodes.length === 1 ? 'PR' : 'PRs'} omitted (${bytes} bytes, limit ${MAX_CHECKPOINT_NOTE_BYTES}). Queue comparison ${retained ? 'retained' : 'omitted'}. Shorten --note, keep every --blocker and save again. Check cleo session board --lead --prs.`,
+      warning: `Listing of ${live.nodes.length} ${live.nodes.length === 1 ? 'PR' : 'PRs'} omitted (${bytes} bytes, limit ${MAX_CHECKPOINT_NOTE_BYTES}). Queue comparison ${retained ? 'retained' : 'omitted'}. ${advice} Check cleo session board --lead --prs.`,
     };
   }
   return { note: boundedCheckpoint(encode(undefined), [root], confirmationRead) };
@@ -594,18 +600,35 @@ function checkpointBytes(note: string) {
   return Buffer.byteLength(JSON.stringify(note)) + 'YYYY-MM-DD HH:MM:SS UTC: '.length;
 }
 
-/** Refuse an oversized checkpoint by its size, never as a failed binding (T15702). */
-function boundedCheckpoint(note: string, roots: readonly string[], confirmationRead?: string) {
-  const bytes = checkpointBytes(note);
-  if (bytes <= MAX_CHECKPOINT_NOTE_BYTES) return note;
-  // This is our own encoded wrapper. Measure the escaped contributions,
-  // including multibyte characters, only on the rejection path.
-  const { savedNextAction, blockers, savedPrQueue, nextQueue } = JSON.parse(note)
-    .leadHandoff as ResumeLeadHandoff;
+const shortenBlockers =
+  'Keep every hold in --blocker. Shorten repeated explanations, preserving the condition for lifting each hold.';
+
+/** Only measure escaped contributions after a checkpoint exceeded the limit. */
+function checkpointPartsSize(note: string) {
+  const encoded = JSON.parse(note);
+  const { savedNextAction, blockers, savedPrQueue, nextQueue } =
+    encoded.leadHandoff as ResumeLeadHandoff;
   const weight = (value: unknown) => Buffer.byteLength(JSON.stringify(JSON.stringify(value)));
   const notes = weight(savedNextAction) + (nextQueue ? weight(nextQueue) : 0);
   const holds = weight(blockers);
   const queue = savedPrQueue ? weight(savedPrQueue) : 0;
+  const minimal = {
+    ...encoded.leadHandoff,
+    savedNextAction: '',
+    blockers: [],
+    nextQueue: undefined,
+  };
+  const listingTooLarge =
+    checkpointBytes(JSON.stringify({ ...encoded, leadHandoff: minimal })) >
+    MAX_CHECKPOINT_NOTE_BYTES;
+  return { notes, holds, queue, listingTooLarge };
+}
+
+/** Refuse an oversized checkpoint by its size, never as a failed binding (T15702). */
+function boundedCheckpoint(note: string, roots: readonly string[], confirmationRead?: string) {
+  const bytes = checkpointBytes(note);
+  if (bytes <= MAX_CHECKPOINT_NOTE_BYTES) return note;
+  const { notes, holds, queue } = checkpointPartsSize(note);
   const field = queue > Math.max(notes, holds) ? 'openPRs' : holds > notes ? 'blockers' : 'notes';
   // @sync-invariant none:input-shape Refuse before appending a checkpoint.
   throw new CleoError(
@@ -619,7 +642,7 @@ function boundedCheckpoint(note: string, roots: readonly string[], confirmationR
         : field === 'openPRs'
           ? `Check openPRs[].disposition and the declared queue size on ${roots[0]}. Keep every hold. Shortening --note alone cannot reduce the saved queue.`
           : field === 'blockers'
-            ? 'Keep every hold in --blocker. Shorten repeated explanations, preserving the condition for lifting each hold.'
+            ? shortenBlockers
             : `Run cleo update ${roots.length === 1 ? roots[0] : `<${roots.join('|')}>`} --note "<full context>" first. Then save a short checkpoint: --note names the next action, that task ID and the UTC time of its note, with one --blocker for every hold.`,
       details: {
         field,

@@ -5055,7 +5055,10 @@ function checkpointEvidence(
     preview.checkpoint = check;
     if ('prNumber' in found.handoff)
       preview.actionPrStatus = live?.states[found.handoff.prNumber] ?? 'unknown';
-    if (check.freshness === 'stale' && preview.handoffState === 'current')
+    if (
+      check.freshness === 'stale' &&
+      (preview.handoffState === 'current' || preview.handoffState === 'partial')
+    )
       preview.handoffState = 'drifted';
   }
   const result = { check: heads.size ? check : undefined, moved };

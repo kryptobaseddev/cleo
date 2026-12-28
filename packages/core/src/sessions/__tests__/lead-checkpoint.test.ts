@@ -2401,16 +2401,17 @@ echo '${JSON.stringify({ data: { repository } })}'
   it('T15996 T16198 warns at both automatic queue limits and never presents a partial save as current', async () => {
     await updateTask({ taskId: 'T2', notes: 'See the PR links' }, env.tempDir, env.accessor);
     const nodes = [430, 431].map((number) => ({ number, headRefOid: HEAD }));
-    vi.spyOn(await import('../../tasks/merge-train.js'), 'runMergeTrainGh').mockResolvedValue(
-      JSON.stringify({
-        data: {
-          repository: {
-            id: 'repo',
-            p430: { number: 430, state: 'OPEN' },
-            pullRequests: { totalCount: nodes.length, pageInfo: { hasNextPage: false }, nodes },
+    vi.spyOn(await import('../../tasks/merge-train.js'), 'runMergeTrainGh').mockImplementation(
+      async () =>
+        JSON.stringify({
+          data: {
+            repository: {
+              id: 'repo',
+              p430: { number: 430, state: 'OPEN', headRefOid: nodes[0]!.headRefOid },
+              pullRequests: { totalCount: nodes.length, pageInfo: { hasNextPage: false }, nodes },
+            },
           },
-        },
-      }),
+        }),
     );
     const save = async (length: number) => {
       drainWarnings();
@@ -2453,6 +2454,26 @@ echo '${JSON.stringify({ data: { repository } })}'
       details: { bytes: 5121, limitBytes: 5120 },
     });
     expect((await env.accessor.loadSingleTask('T1'))?.notes?.at(-1)).toBe(last.stored);
+
+    drainWarnings();
+    const hold = 'review pending' + 'x'.repeat(full.limit);
+    const long = await updateTask(
+      { taskId: 'T1', notes: 'Go', checkpointPr: 430, checkpointBlockers: [hold] },
+      env.tempDir,
+      env.accessor,
+    );
+    expect(long.task.notes!.at(-1)).toContain(hold);
+    expect(drainWarnings()?.find((w) => w.code === 'W_CHECKPOINT_QUEUE')?.message).toMatch(
+      /keep every hold in --blocker.*shorten repeated explanations/i,
+    );
+    nodes[0]!.headRefOid = 'b'.repeat(40);
+    const moved = await computeBriefing(env.tempDir, { prs: true });
+    expect(moved.resume?.projectAnchors.continuation?.latestNote?.handoffState).toBe('drifted');
+    nodes[0]!.headRefOid = HEAD;
+    for (let number = 432; number < 530; number++) nodes.push({ number, headRefOid: HEAD });
+    const huge = await save(1);
+    expect(huge.warning?.message).toMatch(/100 PRs.*cannot fit.*cleo session board --lead --prs/);
+    expect(huge.warning?.message).not.toContain('Shorten');
   });
 
   it('T15702 refuses one byte over the limit by size, and shows the largest action in full', async () => {
