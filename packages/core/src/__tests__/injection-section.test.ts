@@ -295,16 +295,26 @@ describe('bundled public reference (T15831)', () => {
     fallback('BAD_DIGEST');
   });
 
-  it.each(['0', '1'])('retains the ordinary build stamp on an incomplete install (opt-in %s)', (flag) => {
+  it.each([
+    '0',
+    '1',
+  ])('retains the ordinary build stamp on an incomplete install (opt-in %s)', (flag) => {
     const root = mkdtempSync(join(tmpdir(), 'cleo-stamp-'));
     dirs.push(root);
     const dist = join(root, 'dist');
     mkdirSync(dist);
     mkdirSync(join(root, 'scripts'));
     for (const script of ['write-build-provenance.mjs', 'package-reference.mjs']) {
-      copyFileSync(new URL(`../../scripts/${script}`, import.meta.url), join(root, 'scripts', script));
+      copyFileSync(
+        new URL(`../../scripts/${script}`, import.meta.url),
+        join(root, 'scripts', script),
+      );
     }
-    for (const file of ['cleo-reference.akb', 'akb-reference-reader.mjs', 'akb-reference-LICENSE']) {
+    for (const file of [
+      'cleo-reference.akb',
+      'akb-reference-reader.mjs',
+      'akb-reference-LICENSE',
+    ]) {
       writeFileSync(join(dist, file), 'stale');
     }
     // Missing compiled leaves must abort an opted-in build after installing
