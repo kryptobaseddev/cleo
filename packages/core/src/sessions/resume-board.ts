@@ -6430,7 +6430,9 @@ async function readResumeBoardSnapshot(
     );
   }
   const decisionOf = new Map(
-    owner.flatMap((q): Array<[string, string]> => (q.taskId ? [[q.taskId, q.decisionId]] : [])),
+    owner.flatMap(
+      (q): Array<[string, string]> => (q.taskId && !q.taskSource ? [[q.taskId, q.decisionId]] : []),
+    ),
   );
 
   const { byTask: branches, available: checkoutsAvailable } = await checkouts.then(
@@ -6533,7 +6535,9 @@ async function readResumeBoardSnapshot(
         return body === undefined ? [] : [{ number: pr.number, body, at: null }];
       });
   const ownerQuestionOf = new Map(
-    owner.flatMap((q): Array<[string, ResumeOwnerItem]> => (q.taskId ? [[q.taskId, q]] : [])),
+    owner.flatMap(
+      (q): Array<[string, ResumeOwnerItem]> => (q.taskId && !q.taskSource ? [[q.taskId, q]] : []),
+    ),
   );
 
   const items: ResumeTask[] = page.rows.map((row) => {

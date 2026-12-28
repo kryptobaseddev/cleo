@@ -93,6 +93,8 @@ export interface StoreDecisionParams {
   validateWithLlm?: boolean;
   /** Environment naming the recording call (T15597); defaults to `process.env`. */
   env?: Readonly<Record<string, string | undefined>>;
+  /** A native owner dialog without a CLEO session must not inherit the terminal's recorder. */
+  unassignedConversationId?: string;
 }
 
 /** Parameters for searching decisions. */
@@ -729,7 +731,12 @@ export async function storeDecision(
     // Gate approved — fall through to native storage below (no recursion needed).
   }
 
-  const recorder = await resolveDecisionRecorder(projectRoot, params.env);
+  const recorder =
+    params.unassignedConversationId &&
+    params.unassignedConversationId === params.env?.CLAUDE_CODE_SESSION_ID &&
+    (params.contextPhase === 'owner-question' || params.contextPhase === 'owner-answer')
+      ? { sessionId: null, agentId: null }
+      : await resolveDecisionRecorder(projectRoot, params.env);
   const accessor = await getBrainAccessor(projectRoot);
 
   // Write-guard: validate cross-db task references before writing
