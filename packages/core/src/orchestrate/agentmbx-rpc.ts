@@ -203,7 +203,10 @@ function parseCapabilities(data: unknown): MbxRpcCapabilities | null {
 
 function parseStages(value: unknown): Record<string, number> | undefined {
   if (value === undefined) return undefined;
-  if (!isRecord(value) || Object.values(value).some((ms) => typeof ms !== 'number' || !Number.isFinite(ms) || ms < 0)) {
+  if (
+    !isRecord(value) ||
+    Object.values(value).some((ms) => typeof ms !== 'number' || !Number.isFinite(ms) || ms < 0)
+  ) {
     throw new Error('AgentMBX RPC returned malformed stage metadata'); // @sync-invariant none:input-shape malformed timing metadata does not affect response data
   }
   return value as Record<string, number>;
@@ -213,7 +216,12 @@ function parseMono(value: unknown): { in: number; out: number } | undefined {
   if (value === undefined) return undefined;
   const receivedIn = isRecord(value) ? value['in'] : undefined;
   const receivedOut = isRecord(value) ? value['out'] : undefined;
-  if (typeof receivedIn !== 'number' || !Number.isFinite(receivedIn) || typeof receivedOut !== 'number' || !Number.isFinite(receivedOut)) {
+  if (
+    typeof receivedIn !== 'number' ||
+    !Number.isFinite(receivedIn) ||
+    typeof receivedOut !== 'number' ||
+    !Number.isFinite(receivedOut)
+  ) {
     throw new Error('AgentMBX RPC returned malformed monotonic metadata'); // @sync-invariant none:input-shape malformed timing metadata does not affect response data
   }
   return { in: receivedIn, out: receivedOut };

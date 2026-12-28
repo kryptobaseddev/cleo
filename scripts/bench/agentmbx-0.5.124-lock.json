@@ -91,7 +91,7 @@
     "runAbSha256": "37c061e1dcba998e8296862949c09ca991cdb1cef0c41194ae86e74c53a9c70b",
     "previousRunAbSha256": "dff752193fb79c36eb83ba08abffb9a16b7f8cddc555abd88702c5a063e75bbc",
     "runAbSha256Reason": "Require a lock before any writes; validate distinct versions and nonempty pins; require current main-cut CI, smoke, restart and continuity receipts while rejecting superseded candidates; verify every report's digest, transport, hardware, workload and direct/group stage samples; require npm-package reports matching each side's integrity, shasum and candidate commit before appending results.",
-    "analyzerSha256": "040c8730f4649bde196716495aa0dcbf7008af1c8add484c2b1d7d9273937d81",
+    "analyzerSha256": "67e2bf1892baa26b555fe8d554d2d5c1779d8384a360ac6cfee11263c1c825d8",
     "benchmarkSha256": "34f73a6d4bc5a2fa43e610562f30b77c1f04b92a80fd02eee36daf12b0dad6cf",
     "benchmarkSourceBranch": "task/T15057-stage-evidence",
     "storedBaselineSha256": "58ad1a9982cce6fff14c91d14a9f909653d63814b4802805b9479dbc8edb1202"

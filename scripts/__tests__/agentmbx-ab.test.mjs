@@ -1,6 +1,14 @@
 import { spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import {
+  cpSync,
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  rmSync,
+  writeFileSync,
+} from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -82,7 +90,10 @@ describe('AgentMBX A/B preflight', () => {
   it('refuses an unauthorized lock before creating output', () => {
     const { root, lock } = stage();
     lock.execution.authorized = false;
-    writeFileSync(join(root, 'scripts', 'bench', 'agentmbx-0.5.124-lock.json'), JSON.stringify(lock));
+    writeFileSync(
+      join(root, 'scripts', 'bench', 'agentmbx-0.5.124-lock.json'),
+      JSON.stringify(lock),
+    );
     const { result, outputExists } = run(root);
     expect(result.status).not.toBe(0);
     expect(result.stderr).toContain('benchmark lock is pending or unauthorized');
@@ -90,15 +101,43 @@ describe('AgentMBX A/B preflight', () => {
   });
 
   it.each([
-    ['baseline integrity', (lock) => { lock.agentmbx.baseline.integrity = ''; }],
-    ['candidate shasum', (lock) => { lock.agentmbx.candidate.shasum = ''; }],
-    ['duplicate versions', (lock) => { lock.agentmbx.candidate.version = lock.agentmbx.baseline.version; }],
-    ['candidate commit', (lock) => { lock.agentmbx.candidate.gitCommit = ''; }],
-    ['benchmark source hash', (lock) => { lock.sources.benchmarkSha256 = '0'.repeat(64); }],
+    [
+      'baseline integrity',
+      (lock) => {
+        lock.agentmbx.baseline.integrity = '';
+      },
+    ],
+    [
+      'candidate shasum',
+      (lock) => {
+        lock.agentmbx.candidate.shasum = '';
+      },
+    ],
+    [
+      'duplicate versions',
+      (lock) => {
+        lock.agentmbx.candidate.version = lock.agentmbx.baseline.version;
+      },
+    ],
+    [
+      'candidate commit',
+      (lock) => {
+        lock.agentmbx.candidate.gitCommit = '';
+      },
+    ],
+    [
+      'benchmark source hash',
+      (lock) => {
+        lock.sources.benchmarkSha256 = '0'.repeat(64);
+      },
+    ],
   ])('refuses a changed %s before creating output', (_name, change) => {
     const { root, lock } = stage();
     change(lock);
-    writeFileSync(join(root, 'scripts', 'bench', 'agentmbx-0.5.124-lock.json'), JSON.stringify(lock));
+    writeFileSync(
+      join(root, 'scripts', 'bench', 'agentmbx-0.5.124-lock.json'),
+      JSON.stringify(lock),
+    );
     const { result, outputExists } = run(root);
     expect(result.status).not.toBe(0);
     expect(outputExists).toBe(false);
@@ -109,8 +148,12 @@ describe('AgentMBX A/B preflight', () => {
     const { result, outputExists } = run(root);
     expect(result.status).toBe(0);
     expect(outputExists).toBe(false);
-    expect(existsSync(join(root, 'temp', 'T15057', 'agentmbx-0.5.124-clean-ab', 'results.jsonl'))).toBe(false);
-    expect(existsSync(join(root, 'temp', 'T15057', 'agentmbx-0.5.124-clean-ab', 'load.log'))).toBe(false);
+    expect(
+      existsSync(join(root, 'temp', 'T15057', 'agentmbx-0.5.124-clean-ab', 'results.jsonl')),
+    ).toBe(false);
+    expect(existsSync(join(root, 'temp', 'T15057', 'agentmbx-0.5.124-clean-ab', 'load.log'))).toBe(
+      false,
+    );
   });
 
   it('keeps the real lock pending and unauthorized', () => {
