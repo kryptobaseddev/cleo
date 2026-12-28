@@ -426,8 +426,21 @@ const seemsExtracted = (row: Row): boolean =>
 
 type Find = (table: string, column: string, value: string) => Row | undefined;
 
-/** What a graph node repeats, where its id names a memory. */
+/**
+ * The row whose words this one repeats: the memory that a graph node names, the
+ * registry row that a document's identity mirrors (store/conduit-doc-history.ts),
+ * or the document of a version.
+ */
 function repeatedBy(row: Row, find: Find): Row | undefined {
+  if (row.table === 'conduit_attachments') {
+    return find('docs_attachments', 'slug', textOf(row, 'slug'));
+  }
+  if (row.table === 'conduit_attachment_versions') {
+    return (
+      find('conduit_attachments', 'uid', textOf(row, 'attachment_uid')) ??
+      find('docs_attachments', 'slug', textOf(row, 'slug'))
+    );
+  }
   if (row.table !== 'brain_page_nodes') return undefined;
   const [type, id] = splitNode(textOf(row, 'id'));
   return find(NODE_TABLES.get(type) ?? '', 'id', id);
@@ -601,19 +614,31 @@ export function planAkbEntries(
       (row.table === 'brain_page_nodes' && !PLAIN_NODES.has(type) && !repeatedBy(row, find));
     if (doubtful) closed.add(row);
   }
+  // The status says so too, as the product reads it (memory/eligibility.ts).
+  const wasReplaced = (row: Row, rule: EntryRule): boolean =>
+    rule.next !== undefined &&
+    (textOf(row, rule.next[0]) !== '' ||
+      (rule.status !== undefined && textOf(row, rule.status) === 'superseded'));
   const audienceOf = (row: Row, rule: EntryRule): MemoryAudience => {
     if (closed.has(row)) return 'restricted';
-    // A node repeats the words of its memory, so it is never more open.
+    // It ends where its own successor begins.
+    if (wasReplaced(row, rule)) return rule.audience;
+    // What repeats a row is never more open, and has no end of its own: open, it would
+    // still say the words of a row that was replaced or has ended.
     const source = repeatedBy(row, find);
-    return source && closed.has(source) ? 'restricted' : rule.audience;
+    const its = source && AKB_RULES[source.table];
+    if (!source || !its || its.kind === 'memory_tie') return rule.audience;
+    const over =
+      wasReplaced(source, its) ||
+      moment(source, its.end) !== undefined ||
+      audienceOf(source, its) === 'restricted';
+    return over ? 'restricted' : rule.audience;
   };
 
   // AKB ties a row to its successor only while the time between them is certain and the same
   // callers may read both. Otherwise the older one is closed: open, it would read as if
   // nothing had replaced it.
   const heirs = new Map<Row, readonly [heir: Row, rule: EntryRule]>();
-  const wasReplaced = (row: Row, rule: EntryRule): boolean =>
-    rule.next !== undefined && textOf(row, rule.next[0]) !== '';
   for (const [row, rule] of speaking) {
     if (!rule.next || !wasReplaced(row, rule)) continue;
     const heir = find(row.table, rule.next[1], textOf(row, rule.next[0]));

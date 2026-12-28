@@ -521,6 +521,80 @@ it('carries one row that replaced two hundred', async () => {
   }
 }, 120_000);
 
+it('finds the new text and not the replaced one, which its own time still has', async () => {
+  const file = join(pilot, 'project.akb');
+  const [former, latter] = ['wallabyformer', 'quokkamarker'];
+  const says = [
+    ['decision', 'decision'],
+    ['learning', 'insight'],
+    ['observation', 'narrative'],
+  ] as const;
+  const store = copyOf(
+    'project',
+    says
+      .flatMap(([type, column]) =>
+        [
+          ['superseded-second', former],
+          ['superseded-last', latter],
+        ].map(([name, word]) => {
+          const id = idOf('project', `brain_${type}s:${name}`);
+          return `UPDATE brain_${type}s SET ${column} = '${word} ${type}' WHERE id = '${id}';
+            UPDATE brain_page_nodes SET label = '${word} ${type}' WHERE id = '${type}:${id}';`;
+        }),
+      )
+      .join('\n'),
+  );
+  const { proof, tables } = await exportTo(file, 'project', store);
+  expect(proof).toMatchObject({ ok: true, missing: [], changed: [], extra: [] });
+  for (const { table, rows, carried, stays } of tables) {
+    const kept = Object.values(stays).reduce((sum, count) => sum + count, 0);
+    expect([table, carried + kept]).toEqual([table, rows]);
+  }
+
+  const index: AkbSearchIndex = JSON.parse(readFileSync(`${file}.index.json`, 'utf8'));
+  const [personal, everything] = (['personal', 'restricted'] as const).map((audience) =>
+    memoryReader(scopeOf('project'), audience),
+  );
+  if (!personal || !everything) throw new Error('two readers were asked for');
+  const old = sourceOf(store).plan.entries.filter(({ data }) =>
+    String(data['text']).includes(former),
+  );
+  const [memory, node] = ['memory', 'node'].map((what) =>
+    old.filter(({ kind }) => (kind === 'memory_node') === (what === 'node')),
+  );
+  expect([memory?.length, node?.length]).toEqual([3, 3]);
+  const reader = await loadAkbEngine('akb').openStore(file);
+  try {
+    for (const saved of [null, index]) {
+      const found = async (word: string) => {
+        const hits = await reader.search(personal, word, { index: saved, limit: 20 });
+        return hits.map(({ kind }) => kind).sort();
+      };
+      expect(await found(former)).toEqual([]);
+      expect(await found(latter)).toEqual([
+        'memory_decision',
+        'memory_learning',
+        'memory_node',
+        'memory_node',
+        'memory_node',
+        'memory_observation',
+      ]);
+    }
+    for (const { key, from, data } of memory ?? []) {
+      expect((await reader.get(personal, key, { at: from }))?.data['text']).toBe(data['text']);
+    }
+    for (const { key, data } of node ?? []) {
+      expect(await reader.get(personal, key)).toBeNull();
+      expect((await reader.get(everything, key))?.data['text']).toBe(data['text']);
+    }
+    // Closed is not held back: every carried row still comes back.
+    const back = await takeBackMemoryRows(reader);
+    expect(back).toHaveLength(tables.reduce((sum, { carried }) => sum + carried, 0));
+  } finally {
+    await reader.close();
+  }
+}, 120_000);
+
 describe('the earlier file', () => {
   const DONE = ['project.akb', 'project.akb.index.json'];
 
