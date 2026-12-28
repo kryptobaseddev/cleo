@@ -87,11 +87,6 @@ export function unshownHolds(
   return count;
 }
 
-/** The one warning resume, briefing and board put beside a saved action (T15916). */
-export function holdsWarning(count: number, read: string): string {
-  return `${count} STOP or HOLD did not fit. Run ${read} before acting.`;
-}
-
 /** Who or what retired a hold, when and why. */
 export interface HoldRetirement {
   at: string | null;
