@@ -23,10 +23,12 @@
 import type { ArgsDef, CommandContext, CommandDef, ParsedArgs, Resolvable } from 'citty';
 import {
   assertKnownFlags,
-  assertNoPositionals,
+  assertNoStrayWords,
+  DESCRIBE_SENTINEL,
   extractPositionalFlags,
   UnexpectedArgumentError,
   UnknownFlagError,
+  UnknownSubcommandError,
 } from './lib/strict-args.js';
 
 /** Resolve Citty's supported value, promise, and factory command declarations. */
@@ -65,8 +67,13 @@ async function validateCommandPath(
     );
   } else {
     assertKnownFlags(rawArgs, schema, label, { argv, offset });
-    // T15764: a command declared with `rejectPositionals` refuses a stray word.
-    assertNoPositionals(command, rawArgs, schema, label);
+    const subcommands = Object.keys(children ?? {});
+    if (subcommands.length === 0) {
+      assertNoStrayWords(command, rawArgs, schema, label);
+    } else if (childName && childName !== DESCRIBE_SENTINEL) {
+      // citty refuses this word too, but only after the startup work (T16069).
+      throw new UnknownSubcommandError(childName, label, subcommands);
+    }
   }
 }
 
@@ -75,8 +82,8 @@ const PREFLIGHTS = new WeakMap<CommandDef, (rawArgs: string[]) => Promise<void>>
 
 /**
  * Run the argument preflight of the command `rawArgs` names, before the CLI's
- * startup bookkeeping (T15764): a refused invocation exits here, before the
- * project encounter, device heartbeat, presence refresh or auto-sync run. A
+ * startup work (T15764, T16069): a refused invocation exits here, before the
+ * maintenance, project encounter, device heartbeat, presence refresh or auto-sync run. A
  * failure other than a refusal is left for the command's own dispatch to
  * report, as before. Commands that are not lazy wrappers are not checked.
  *
@@ -126,8 +133,8 @@ async function installRetiredHostGuard(): Promise<void> {
   installRetiredHostFetchGuard();
 }
 
-/** An argument refusal the preflight renders (T12139, T15764). */
-type ArgumentRefusal = UnknownFlagError | UnexpectedArgumentError;
+/** An argument refusal the preflight renders (T12139, T15764, T16069). */
+type ArgumentRefusal = UnknownFlagError | UnexpectedArgumentError | UnknownSubcommandError;
 
 /**
  * The argument refusal for `rawArgs` on `command`, or `undefined` when they
@@ -142,12 +149,18 @@ async function findRefusal(
     await validateCommandPath(command, rawArgs, label, [label, ...rawArgs], 1);
     return undefined;
   } catch (err) {
-    if (err instanceof UnknownFlagError || err instanceof UnexpectedArgumentError) return err;
+    if (
+      err instanceof UnknownFlagError ||
+      err instanceof UnexpectedArgumentError ||
+      err instanceof UnknownSubcommandError
+    ) {
+      return err;
+    }
     throw err;
   }
 }
 
-/** Render an argument refusal as the LAFS error envelope and exit 6. */
+/** Render an argument refusal as the LAFS error envelope and exit 6 (1 for an unknown subcommand). */
 async function refuse(err: ArgumentRefusal): Promise<never> {
   // Render through the same path `docs` has used since T10359, so the
   // error contract is identical whichever command produced it. The
@@ -157,7 +170,9 @@ async function refuse(err: ArgumentRefusal): Promise<never> {
   // to the 99.9% of calls that pass valid flags.
   const { cliError } = await import('./renderers/index.js');
   const { ExitCode } = await import('@cleocode/contracts/exit-codes.js');
-  cliError(err.message, ExitCode.VALIDATION_ERROR, {
+  const exitCode =
+    err instanceof UnknownSubcommandError ? ExitCode.GENERAL_ERROR : ExitCode.VALIDATION_ERROR;
+  cliError(err.message, exitCode, {
     name: err.code,
     fix: err.fix,
     // `knownFlags` is the command's full accepted surface — the
@@ -172,7 +187,7 @@ async function refuse(err: ArgumentRefusal): Promise<never> {
           }))
         : err.instead.map((command) => ({ action: command, command })),
   });
-  process.exit(ExitCode.VALIDATION_ERROR);
+  process.exit(exitCode);
 }
 
 /**

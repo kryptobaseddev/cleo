@@ -12,6 +12,7 @@ import {
   paramsToCittyArgs,
   registryParamsToDispatchPayload,
 } from '../lib/registry-args.js';
+import { acceptExtraWords } from '../lib/strict-args.js';
 import { cliOutput } from '../renderers/index.js';
 
 /**
@@ -108,6 +109,8 @@ export const showCommand = defineCommand({
     }
   },
 });
+// `cleo show T1 T2 T3` reads every id.
+acceptExtraWords(showCommand);
 
 /**
  * Unwrap the single-show payload to the task record itself.

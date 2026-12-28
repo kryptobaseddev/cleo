@@ -383,6 +383,12 @@ async function runCli(argv: string[]): Promise<void> {
     // process, before anything logs. Without it every `getLogger()` returns
     // the stderr warn fallback and info/debug lines are dropped.
     await startCliFileLogger(quiet);
+    // T15764, T16069 — refuse an unknown flag or a stray word BEFORE the startup
+    // work below: a refused `cleo cloud sync status` or `cleo maintain status`
+    // must open no store, write no row and start no maintenance or auto-sync.
+    if (!argv.includes('--help') && !argv.includes('-h')) {
+      await preflightCommand(subCommands, normalizedArgv);
+    }
     // T13137 — tell an installed CLI that a newer release (or a hotfix) exists:
     // one stderr line from a cached dist-tags check that a detached child
     // refreshes daily. Never stdout, never waits on the network, never throws.
@@ -623,11 +629,6 @@ async function runMainWithLafsEnvelope(
   preloadExitPath();
 
   async function prepareCommand() {
-    // T15764 — refuse an unknown flag or a stray positional BEFORE the startup
-    // bookkeeping below: a refused `cleo cloud sync status` must write no
-    // encounter or heartbeat row and start no presence refresh or auto-sync.
-    await preflightCommand(subCommands, rawArgs);
-
     // T12354 — record this checkout in the registry path map and WAIT for it,
     // BEFORE the command runs: many commands leave through process.exit (an
     // empty `cleo list` exits 100), skipping any hook placed after them, and a

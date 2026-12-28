@@ -8,6 +8,7 @@
 
 import { defineCommand } from 'citty';
 import { dispatchFromCli, dispatchRaw, handleRawError } from '../../dispatch/adapters/cli.js';
+import { acceptExtraWords } from '../lib/strict-args.js';
 
 /**
  * Export tasks to a portable `.cleo-export.json` package for cross-project transfer.
@@ -57,7 +58,7 @@ export const exportTasksCommand = defineCommand({
     const dryRun = args['dry-run'];
 
     const params = {
-      taskIds: args.taskIds ? [args.taskIds] : undefined,
+      taskIds: args.taskIds ? [...new Set([args.taskIds, ...args._])] : undefined,
       output: args.output as string | undefined,
       subtree: args.subtree,
       filter: args.filter as string | undefined,
@@ -80,3 +81,5 @@ export const exportTasksCommand = defineCommand({
     }
   },
 });
+// `cleo export-tasks T1 T2` exports every id.
+acceptExtraWords(exportTasksCommand);

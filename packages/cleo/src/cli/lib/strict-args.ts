@@ -682,8 +682,8 @@ function isBooleanAlias(schema: Record<string, ArgDef>, letter: string | undefin
 }
 
 /**
- * Stable LAFS error code emitted when a command that takes no positional
- * argument is given one (T15764).
+ * Stable LAFS error code emitted when a command is given more words than it
+ * declares (T15764, T16069).
  *
  * @task T15764
  */
@@ -715,15 +715,9 @@ export interface NoPositionalGuidance {
 const NO_POSITIONAL_COMMANDS = new WeakMap<object, NoPositionalGuidance>();
 
 /**
- * Declare that a command takes no positional argument, so a stray word is
- * refused before the command runs instead of being ignored (T15764).
- *
- * citty parses with `strict: false` and binds an undeclared positional to
- * `args._`, which a command that declares none never reads: `cleo cloud sync
- * status` ran a full sync. The lazy-command preflight (`lazy-command.ts`)
- * checks every declared command with {@link assertNoPositionals}, beside the
- * unknown-flag check. Commands that read `args._` or declare positionals must
- * not be declared.
+ * Name what to run instead when a command that takes no positional argument is
+ * given one (T15764). Every command refuses a stray word (T16069); this only
+ * adds the guidance.
  *
  * @param command - The command definition (returned unchanged).
  * @param guidance - What to suggest instead of the stray word.
@@ -746,9 +740,36 @@ export function rejectPositionals<T extends object>(
   return command;
 }
 
+/** Commands declared by {@link acceptExtraWords}. */
+const EXTRA_WORD_COMMANDS = new WeakSet<object>();
+
 /**
- * Structured error thrown by {@link assertNoPositionals} when a command that
- * takes no positional argument is given one.
+ * Declare that a command reads words beyond its declared positionals (from
+ * `args._` or after `--`), so they are not refused (T16069).
+ *
+ * @param command - The command definition.
+ *
+ * @task T16069
+ */
+export function acceptExtraWords(command: object): void {
+  EXTRA_WORD_COMMANDS.add(command);
+}
+
+/**
+ * Whether a command was declared with {@link acceptExtraWords}.
+ *
+ * @param command - The command definition.
+ * @returns True when its extra words are never refused.
+ *
+ * @task T16069
+ */
+export function acceptsExtraWords(command: object): boolean {
+  return EXTRA_WORD_COMMANDS.has(command);
+}
+
+/**
+ * Structured error thrown by {@link assertNoStrayWords} when a command is
+ * given more words than it declares.
  *
  * @task T15764
  */
@@ -765,13 +786,24 @@ export class UnexpectedArgumentError extends Error {
   readonly fix: string;
 
   /**
-   * @param input - The stray token, the command label and the guidance.
+   * @param input - The stray token, the command label, the guidance and the
+   *   names of the positionals the command declares.
    */
-  constructor(input: { argument: string; command: string; instead: readonly string[] }) {
+  constructor(input: {
+    argument: string;
+    command: string;
+    instead: readonly string[];
+    declared?: readonly string[];
+  }) {
     const help = `cleo ${input.command} --help`;
     const instead = input.instead.length > 0 ? input.instead : [help];
+    const declared = input.declared ?? [];
+    const takes =
+      declared.length > 0
+        ? `takes only <${declared.join('> <')}> (quote words that belong together), got extra '${input.argument}'`
+        : `takes no positional argument, got '${input.argument}'`;
     super(
-      `${E_UNEXPECTED_ARGUMENT}: '${input.command}' takes no positional argument, got '${input.argument}'; nothing was run. Instead: ${instead.join(', ')}.`,
+      `${E_UNEXPECTED_ARGUMENT}: '${input.command}' ${takes}; nothing was run. Instead: ${instead.join(', ')}.`,
     );
     this.name = 'UnexpectedArgumentError';
     this.argument = input.argument;
@@ -823,38 +855,76 @@ function collectPositionalTokens(
 }
 
 /**
- * Refuse a positional argument given to a command declared with
- * {@link rejectPositionals} (T15764). Commands not declared, and thunk or
- * promise schemas, are never judged.
+ * Refuse a word beyond the positionals a command declares, before it runs
+ * (T15764, T16069). citty parses with `strict: false` and leaves such a word in
+ * `args._`, which most commands never read: `cleo maintain status` ran the
+ * whole memory consolidation. Commands declared with {@link acceptExtraWords},
+ * and thunk or promise schemas, are not judged.
  *
  * @param command - The resolved command definition.
  * @param rawArgs - The command's argv (after its own name).
  * @param schema - The command's `args:` schema.
  * @param commandName - Human-readable command label (e.g. `'cloud sync'`).
  *
- * @throws {UnexpectedArgumentError} on the first stray positional.
+ * @throws {UnexpectedArgumentError} on the first stray word.
  *
  * @task T15764
  */
-export function assertNoPositionals(
+export function assertNoStrayWords(
   command: object,
   rawArgs: readonly string[] | undefined,
   schema: CittyArgsSchema,
   commandName: string,
 ): void {
-  const guidance = NO_POSITIONAL_COMMANDS.get(command);
-  if (guidance === undefined || !rawArgs || rawArgs.length === 0) return;
+  if (!rawArgs || rawArgs.length === 0 || EXTRA_WORD_COMMANDS.has(command)) return;
   if (
     typeof schema === 'function' ||
     (typeof schema === 'object' && schema !== null && 'then' in schema)
   ) {
     return;
   }
-  const [argument] = collectPositionalTokens(rawArgs, schema ?? {});
+  const resolved = schema ?? {};
+  // A positional given as a flag (`--title X`) no longer takes a word.
+  const { rest, values } = extractPositionalFlags(rawArgs, resolved);
+  const declared = Object.entries(resolved).flatMap(([name, def]) =>
+    def?.type === 'positional' ? [name] : [],
+  );
+  const free = declared.length - Object.keys(values).length;
+  const argument = collectPositionalTokens(rest, resolved)[free];
   if (argument === undefined) return;
   throw new UnexpectedArgumentError({
     argument,
     command: commandName,
-    instead: guidance.instead ?? [],
+    instead: NO_POSITIONAL_COMMANDS.get(command)?.instead ?? [],
+    declared,
   });
+}
+
+/**
+ * Structured error for a word that names no subcommand of a command group. It
+ * keeps citty's code and exit code, but is raised before the startup work, so
+ * nothing is run and no store is opened (T16069).
+ *
+ * @task T16069
+ */
+export class UnknownSubcommandError extends Error {
+  /** citty's error code, kept for callers that branch on it. */
+  readonly code = 'E_UNKNOWN_COMMAND' as const;
+  /** The closest subcommands, then the group's help. */
+  readonly instead: readonly string[];
+  /** Suggested fix: the first of {@link UnknownSubcommandError.instead}. */
+  readonly fix: string;
+
+  /**
+   * @param word - The word given in the subcommand's place.
+   * @param command - Human-readable label of the group (e.g. `'cloud'`).
+   * @param subcommands - The group's subcommand names.
+   */
+  constructor(word: string, command: string, subcommands: string[]) {
+    super(`Unknown command ${word}: 'cleo ${command}' has no such subcommand; nothing was run.`);
+    this.name = 'UnknownSubcommandError';
+    const help = `cleo ${command} --help`;
+    this.instead = [...didYouMean(word, subcommands).map((s) => `cleo ${command} ${s}`), help];
+    this.fix = this.instead[0] ?? help;
+  }
 }

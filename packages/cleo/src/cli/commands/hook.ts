@@ -13,6 +13,7 @@
  */
 
 import { defineCommand, showUsage } from '../lib/define-cli-command.js';
+import { acceptExtraWords } from '../lib/strict-args.js';
 import { cliError, cliOutput } from '../renderers/index.js';
 
 const heavyCommandSubcommand = defineCommand({
@@ -137,6 +138,8 @@ const runSubcommand = defineCommand({
     process.exitCode = await runProjectHookCli(rawArgs ?? []);
   },
 });
+// git passes its own hook arguments after `--`.
+acceptExtraWords(runSubcommand);
 
 const checkSubcommand = defineCommand({
   meta: {

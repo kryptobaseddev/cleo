@@ -60,7 +60,12 @@ import { defineCommand, showUsage } from 'citty';
 import { dispatchFromCli, dispatchRaw, handleRawError } from '../../dispatch/adapters/cli.js';
 import { asCleoErrorLike, cleoErrorCodeName } from '../cleo-error-like.js';
 import { negatedFlag } from '../lib/negated-flag.js';
-import { assertKnownFlags, CLI_GLOBAL_VALUE_FLAGS, UnknownFlagError } from '../lib/strict-args.js';
+import {
+  acceptExtraWords,
+  assertKnownFlags,
+  CLI_GLOBAL_VALUE_FLAGS,
+  UnknownFlagError,
+} from '../lib/strict-args.js';
 import { CLEO_DIR_NAME, MIGRATE_MEMORY_HASHES_JSON } from '../paths.js';
 import { cliError, cliOutput } from '../renderers/index.js';
 
@@ -586,6 +591,8 @@ const fetchCommand = defineCommand({
     );
   },
 });
+// `cleo memory fetch O-1 O-2` reads every id.
+acceptExtraWords(fetchCommand);
 
 /**
  * cleo memory decision-find — search BRAIN decisions (primary lookup).

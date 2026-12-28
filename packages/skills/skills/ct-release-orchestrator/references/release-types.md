@@ -22,7 +22,7 @@ cleo release plan v2026.4.5 --epic T####
 cleo release open v2026.4.5
 # after the release PR merges:
 git tag -a v2026.4.5 -m "Release v2026.4.5" && git push origin v2026.4.5
-cleo check protocol release --version v2026.4.5 --has-changelog true
+cleo check protocol release --version v2026.4.5 --has-changelog
 ```
 
 ## npm-Package Release
@@ -46,9 +46,9 @@ cleo release open v2026.4.5
 # after the release PR merges:
 git tag -a v2026.4.5 -m "Release v2026.4.5" && git push origin v2026.4.5
 # CI handles the publish + attestation; the skill records the result.
-cleo check protocol release --version v2026.4.5 --has-changelog true
-cleo check protocol artifact-publish --artifact-type npm-package --build-passed true
-cleo check protocol provenance --has-attestation true --has-sbom true
+cleo check protocol release --version v2026.4.5 --has-changelog
+cleo check protocol artifact-publish --artifact-type npm-package --build-passed
+cleo check protocol provenance --has-attestation --has-sbom
 ```
 
 ## docker-image Release
@@ -72,8 +72,8 @@ cleo release open v2026.4.5
 # after the release PR merges:
 git tag -a v2026.4.5 -m "Release v2026.4.5" && git push origin v2026.4.5
 # CI runs: docker build → cosign sign → cosign attest → syft sbom → push
-cleo check protocol artifact-publish --artifact-type docker-image --build-passed true
-cleo check protocol provenance --has-attestation true --has-sbom true
+cleo check protocol artifact-publish --artifact-type docker-image --build-passed
+cleo check protocol provenance --has-attestation --has-sbom
 ```
 
 ## cargo-crate Release
@@ -96,7 +96,7 @@ cleo release open v2026.4.5
 # after the release PR merges:
 git tag -a v2026.4.5 -m "Release v2026.4.5" && git push origin v2026.4.5
 # CI runs: cargo test → cargo publish --dry-run → cargo publish
-cleo check protocol artifact-publish --artifact-type cargo-crate --build-passed true
+cleo check protocol artifact-publish --artifact-type cargo-crate --build-passed
 ```
 
 ## github-tarball Release
@@ -118,7 +118,7 @@ cleo release open v2026.4.5
 # after the release PR merges:
 git tag -a v2026.4.5 -m "Release v2026.4.5" && git push origin v2026.4.5
 # gh release create runs in CI with the tarball attached
-cleo check protocol artifact-publish --artifact-type github-release --build-passed true
+cleo check protocol artifact-publish --artifact-type github-release --build-passed
 ```
 
 ## Multi-Artifact Release
@@ -140,7 +140,7 @@ cleo release open v2026.4.5
 # after the release PR merges:
 git tag -a v2026.4.5 -m "Release v2026.4.5" && git push origin v2026.4.5
 # CI orchestrates all publishes; skill records the unified chain
-cleo check protocol release --version v2026.4.5 --has-changelog true
+cleo check protocol release --version v2026.4.5 --has-changelog
 ```
 
 ## Which Checklist Wins?
