@@ -8,6 +8,8 @@
 
 import { getRawConfigValue } from '../config.js';
 import { getTaskAccessor } from '../store/data-accessor.js';
+import { sessionLastSeenMs } from '../store/session-store.js';
+import { autoEndNote, sessionsWithRunningProgram } from './auto-end.js';
 
 /** Default auto-end threshold when no config is set (7 days). */
 const DEFAULT_AUTO_END_DAYS = 7;
@@ -18,6 +20,7 @@ const DEFAULT_AUTO_END_DAYS = 7;
  * Stale active sessions (no activity beyond the configured threshold) are
  * transitioned to 'ended' with an auto-end note. The threshold is read from
  * `retention.autoEndActiveAfterDays` in the project config (default: 7 days).
+ * A session whose recorded program still runs is kept (T16284).
  *
  * @task T2304
  */
@@ -42,20 +45,32 @@ export async function cleanupSessions(
   const autoEndMs = autoEndDays * 24 * 60 * 60 * 1000;
   const now = Date.now();
 
-  for (const session of sessions) {
-    // Auto-end stale active sessions (T2304)
-    if (session.status === 'active') {
-      const sessionTime = new Date(session.startedAt).getTime();
-      if (now - sessionTime > autoEndMs) {
-        session.status = 'ended';
-        session.endedAt = new Date().toISOString();
-        if (!session.notes) session.notes = [];
-        session.notes.push(`Auto-ended: session exceeded ${autoEndDays}-day inactivity threshold`);
-        autoEnded.push(session.id);
-        await accessor.upsertSingleSession(session);
-      }
-    }
+  const idle = sessions.filter(
+    (s) => s.status === 'active' && now - sessionLastSeenMs(s) > autoEndMs,
+  );
+  const running = await sessionsWithRunningProgram(
+    projectRoot,
+    idle.map((s) => s.id),
+    now,
+  );
 
+  for (const session of idle) {
+    if (running.has(session.id)) continue;
+    // Auto-end stale active sessions (T2304)
+    const reason = `session exceeded ${autoEndDays}-day inactivity threshold`;
+    const at = new Date().toISOString();
+    session.status = 'ended';
+    session.endedAt = at;
+    session.notes = [
+      ...(session.notes ?? []),
+      `Auto-ended: ${reason}`,
+      autoEndNote({ reason, at }),
+    ];
+    autoEnded.push(session.id);
+    await accessor.upsertSingleSession(session);
+  }
+
+  for (const session of sessions) {
     // Identify archived sessions to remove
     if ((session.status as string) === 'archived') {
       removed.push(session.id);

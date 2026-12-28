@@ -12,7 +12,7 @@
 
 import type { WorktreeRecoverySummary } from '../doctor.js';
 import type { LeadDirective, LeadOutsideHolds } from '../resume.js';
-import type { Session, SessionStartResult } from '../session.js';
+import type { Session, SessionAutoEnd, SessionStartResult } from '../session.js';
 import type { MemoryCompactHit, RetrievalBundle } from './memory.js';
 
 // ---------------------------------------------------------------------------
@@ -160,7 +160,12 @@ export interface SessionDebriefData {
  *
  * @see SessionDebriefData
  */
-export type SessionShowResult = Session | SessionDebriefData;
+export type SessionShowResult =
+  | (Session & {
+      /** Set when CLEO, not its agent, ended the session last (T16284). */
+      autoEnd?: SessionAutoEnd;
+    })
+  | SessionDebriefData;
 
 // session.find
 /** Parameters for `session.find` — lightweight session discovery. */
@@ -974,6 +979,11 @@ export type SessionResumeResult = Session & {
     state: import('./tasks.js').TasksClaimShowResult['callerState'];
     check: string;
   };
+  /**
+   * Set when CLEO had ended the session by itself (T16284): the open tasks it
+   * held that nobody has claimed since, each with the command that takes it back.
+   */
+  formerClaims?: Array<{ taskId: string; claim: string }>;
   /** Job counts and explicit restart holds from this project. */
   registeredJobs?: SessionRegisteredJobs;
   /**

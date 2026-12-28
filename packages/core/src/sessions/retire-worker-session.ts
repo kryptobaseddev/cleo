@@ -22,6 +22,7 @@ import type { Session } from '@cleocode/contracts';
 import type { WorkerRecord } from '../orchestrate/worker-records.js';
 import { getTaskAccessor } from '../store/data-accessor.js';
 import { getSession } from '../store/session-store.js';
+import { autoEndNote } from './auto-end.js';
 
 /** Prefix of a spawned session's agent handle (`deriveAgentHandle`). */
 const SPAWN_HANDLE_PREFIX = 'agent-';
@@ -124,11 +125,13 @@ export function orcaCustodySettled(sessionId: string, records: readonly WorkerRe
  *
  * @param projectRoot - Project root.
  * @param sessions - Active sessions to orphan.
+ * @param reason - Why, stored on each session (T16284).
  * @returns The task ids whose worktree locks were released.
  */
 export async function orphanSessionsAndReleaseLocks(
   projectRoot: string,
   sessions: readonly Session[],
+  reason: string,
 ): Promise<string[]> {
   if (sessions.length === 0) return [];
   const accessor = await getTaskAccessor(projectRoot);
@@ -139,7 +142,8 @@ export async function orphanSessionsAndReleaseLocks(
   const released: string[] = [];
   const endedAt = new Date().toISOString();
   for (const session of sessions) {
-    await accessor.upsertSingleSession({ ...session, status: 'orphaned', endedAt });
+    const notes = [...(session.notes ?? []), autoEndNote({ reason, at: endedAt })];
+    await accessor.upsertSingleSession({ ...session, status: 'orphaned', endedAt, notes });
     released.push(...releaseSessionWorktreeLocks(projectRoot, session.id, { keepUnsaved }));
   }
   return released;
@@ -173,7 +177,7 @@ export async function retireSpawnedWorkerSession(
     const all = await (await getTaskAccessor(projectRoot)).loadSessions();
     const [worker] = await excludeLeadSessions(projectRoot, [session], all);
     if (!worker) return false;
-    await orphanSessionsAndReleaseLocks(projectRoot, [worker]);
+    await orphanSessionsAndReleaseLocks(projectRoot, [worker], 'its worker exited');
     return true;
   } catch {
     return false;

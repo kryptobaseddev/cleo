@@ -611,7 +611,7 @@ describe('leased task claims (T12502)', () => {
     );
     const { computeHandoff } = await import('../../sessions/handoff.js');
     await env.accessor.claimTask('T001', { sessionId: SES_A, agentId: null, mode: 'acquire' });
-    await orphanSessionsAndReleaseLocks(env.tempDir, [session(SES_A)]);
+    await orphanSessionsAndReleaseLocks(env.tempDir, [session(SES_A)], 'worker exited');
     expect((await env.accessor.loadSingleTask('T001'))?.claim).toBeFalsy();
     const history = await computeHandoff(env.tempDir, { sessionId: SES_A });
     expect(history.claimedTaskIdsAtEnd).toEqual(['T001']);

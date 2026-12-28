@@ -44,6 +44,7 @@ import { resolveAuditActor } from '../store/sync/write-actor.js';
 import { sessionsHoldingLiveClaims } from '../task-work/claims.js';
 import type { AgentSessionHandle } from './agent-session-adapter.js';
 import { closeAgentSession, openAgentSession } from './agent-session-adapter.js';
+import { autoEndNote, sessionsWithRunningProgram } from './auto-end.js';
 import { writeFocusState } from './focus-state-store.js';
 import { isValidSessionId, resolveParentSessionIdFromEnv } from './session-id.js';
 
@@ -660,6 +661,8 @@ export interface GcSessionsOptions {
   now?: number;
   /** Process probe for worker records (tests). */
   isAlive?: (pid: number) => boolean;
+  /** Process-key liveness probe (tests); defaults to `isBindingProcessLive`. */
+  isHarnessLive?: (bindingKey: string) => boolean;
 }
 
 /** Sessions an open worker record names with a running process. */
@@ -730,7 +733,8 @@ export async function sessionsHeldByAgents(
  * Marks orphaned the active sessions idle for longer than `maxAgeDays` —
  * measured from `lastActivity`, else `startedAt` (T12540) — unless they hold
  * a live claim lease (T12502), are the caller's own session, or were active
- * within {@link GC_RECENT_ACTIVITY_MS} (T14690). Orphaning releases the
+ * within {@link GC_RECENT_ACTIVITY_MS} (T14690), or a recorded program of
+ * theirs still runs (T16284). Orphaning releases the
  * session's worktree task locks and takes no backup snapshot. Removes
  * ended/orphaned sessions older than 30 days.
  *
@@ -794,6 +798,14 @@ export async function gcSessions(
     const held = await sessionsHeldByAgents(projectRoot, now, opts.isAlive);
     stale = stale.filter((s) => !held.has(s.id));
   }
+  // T16284: a quiet program that still runs keeps its session, whatever the idle age.
+  const running = await sessionsWithRunningProgram(
+    projectRoot,
+    stale.map((s) => s.id),
+    now,
+    opts,
+  );
+  stale = stale.filter((s) => !running.has(s.id));
   const orphaned = stale.map((s) => s.id);
 
   // Remove very old ended/orphaned sessions (> 30 days); never in a worker sweep.
@@ -812,7 +824,11 @@ export async function gcSessions(
 
   if (params.dryRun) return { orphaned, removed, locksReleased: [], dryRun: true };
 
-  const locksReleased = await orphanSessionsAndReleaseLocks(projectRoot, stale);
+  const locksReleased = await orphanSessionsAndReleaseLocks(
+    projectRoot,
+    stale,
+    `idle for more than ${maxAgeMs / 3_600_000} h, no running program on record`,
+  );
   for (const id of removed) {
     await accessor.removeSingleSession(id);
   }
@@ -824,8 +840,6 @@ export async function gcSessions(
 export interface EndStaleSessionsOptions extends GcSessionsOptions {
   /** Backup request for the batch (tests); defaults to the session-end snapshot. */
   requestBackup?: (projectRoot: string) => Promise<unknown>;
-  /** Process-key liveness probe (tests); defaults to `isBindingProcessLive`. */
-  isHarnessLive?: (bindingKey: string) => boolean;
   /** Single-session writer (tests); defaults to the task accessor's upsert. */
   writeSession?: (session: Session) => Promise<void>;
 }
@@ -920,7 +934,11 @@ export async function endStaleSessions(
   result.ended = [];
   for (const s of stale) {
     try {
-      await writeSession({ ...s, status: 'ended', endedAt });
+      const note = autoEndNote({
+        reason: `idle for more than ${params.stale}, no running program on record`,
+        at: endedAt,
+      });
+      await writeSession({ ...s, status: 'ended', endedAt, notes: [...(s.notes ?? []), note] });
     } catch (err) {
       result.failed = { sessionId: s.id, message: (err as Error).message ?? String(err) };
       break;

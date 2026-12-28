@@ -2719,6 +2719,7 @@ export type {
 // === Session Start Result ===
 export type {
   Session,
+  SessionAutoEnd,
   SessionScope,
   SessionStartResult,
   SessionStartWarnings,

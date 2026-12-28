@@ -43,6 +43,7 @@ import {
   type WorktreeScope,
   worktreeScope,
 } from '../project-scope.js';
+import { autoEndNote } from '../sessions/auto-end.js';
 import {
   getCurrentConnectionSessionId,
   isServingConnection,
@@ -3818,7 +3819,13 @@ export async function ensureAgentSession(
     if (winner && winner.sessionId !== id) {
       await db
         .update(schema.sessions)
-        .set({ status: 'ended', endedAt: now })
+        .set({
+          status: 'ended',
+          endedAt: now,
+          notesJson: JSON.stringify([
+            autoEndNote({ reason: 'another process started this agent first', at: now }),
+          ]),
+        })
         .where(eq(schema.sessions.id, id))
         .run();
       return winner.sessionId;

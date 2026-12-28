@@ -18,6 +18,12 @@ vi.mock('../../config.js', () => ({
   getRawConfigValue: vi.fn(),
 }));
 
+// The program probe reads the real store; auto-end.test.ts covers it (T16284).
+vi.mock('../auto-end.js', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('../auto-end.js')>()),
+  sessionsWithRunningProgram: vi.fn(async () => new Set<string>()),
+}));
+
 import { getRawConfigValue } from '../../config.js';
 import { getAccessor, getTaskAccessor } from '../../store/data-accessor.js';
 import { cleanupSessions } from '../session-cleanup.js';

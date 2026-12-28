@@ -41,6 +41,7 @@ import { CleoError } from '../errors.js';
 import { cleoErrorToEngineResult, exodusRefusalToEngineResult } from '../errors-to-engine.js';
 import { pushWarning } from '../output.js';
 import { createPage } from '../pagination.js';
+import { readAutoEnd } from '../sessions/auto-end.js';
 import { type ContextInjectionData, injectContext } from '../sessions/context-inject.js';
 import {
   readFocusState,
@@ -238,7 +239,8 @@ export interface SessionStartBinding {
   exportCommand?: string;
 }
 
-type SessionResumeBinding = SessionStartBinding & Pick<SessionResumeResult, 'focusClaim'>;
+type SessionResumeBinding = SessionStartBinding &
+  Pick<SessionResumeResult, 'focusClaim' | 'formerClaims'>;
 
 /** Report the new binding and read the remembered task's lease without acquiring it. */
 async function resumeBinding(
@@ -440,7 +442,7 @@ export async function sessionFind(
 export async function sessionShow(
   projectRoot: string,
   sessionId: string,
-): Promise<EngineResult<Session>> {
+): Promise<EngineResult<Awaited<ReturnType<typeof showSession>>>> {
   try {
     const result = await showSession(projectRoot, { sessionId });
     return engineSuccess(result);
@@ -1545,6 +1547,11 @@ export async function sessionResume(
       );
     }
 
+    // T16284: only the end this resume undoes counts, not an older one.
+    const autoEnd = readAutoEnd(session);
+    const held = session.stats?.claimsAtEnd;
+    const lost =
+      autoEnd?.at === session.endedAt && held?.endedAt === autoEnd?.at ? (held?.taskIds ?? []) : [];
     const boundTo = await resumeAsHolder(projectRoot, accessor, sessionId, async () => {
       session.status = 'active';
       session.endedAt = undefined;
@@ -1593,6 +1600,12 @@ export async function sessionResume(
       // Best-effort -- memory context failure should not fail resume
     }
 
+    const { adoptableTasks } = await import('../sessions/orphan-recovery.js');
+    const formerClaims = (await adoptableTasks(projectRoot, lost)).map((taskId) => ({
+      taskId,
+      claim: `cleo claim ${taskId}`,
+    }));
+
     // T14919: the whole-board summary (SQL aggregates), so a resumed session finds every workstream.
     let resume: ResumeSummary | undefined;
     try {
@@ -1606,6 +1619,7 @@ export async function sessionResume(
       ...session,
       ...(memoryContext && { memoryContext }),
       ...(await resumeBinding(projectRoot, session, boundTo)),
+      ...(formerClaims.length > 0 && { formerClaims }),
       ...(resume && { resume }),
     };
 
