@@ -335,13 +335,11 @@ describe('synthetic memory stores', () => {
     const node = (name: string): string =>
       String(named(stores, 'project', `brain_page_nodes:${name}`).key['id']);
     const trace = (name: string, depth: number): Promise<Array<[string, number]>> =>
-      worktreeScope.run(
-        { worktreeRoot: stores.projectDir, projectHash: 'synthetic' },
-        async () =>
-          (await traceBrainGraph(stores.projectDir, node(name), depth)).map((found) => [
-            found.id,
-            found.depth,
-          ]),
+      worktreeScope.run({ worktreeRoot: stores.projectDir, projectHash: 'synthetic' }, async () =>
+        (await traceBrainGraph(stores.projectDir, node(name), depth)).map((found) => [
+          found.id,
+          found.depth,
+        ]),
       );
     expect(await trace('observation-current', 1)).toEqual([
       [node('observation-current'), 0],
