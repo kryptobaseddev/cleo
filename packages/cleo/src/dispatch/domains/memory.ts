@@ -136,6 +136,23 @@ const memoryTimeline = lazyOperation(
   async () => (await import('@cleocode/core/memory/engine-compat')).memoryTimeline,
 );
 
+/**
+ * What is wrong with the origins a store call names, or `undefined`. Dropping
+ * a malformed one would store the entry without its link (T16179).
+ *
+ * @param listKey - The list that carries linked task ids for this operation.
+ */
+function originParamProblem(
+  params: Record<string, unknown> | undefined,
+  listKey: 'examples' | 'applicableTypes',
+): string | undefined {
+  const doc = params?.['linkedDoc'];
+  if (doc !== undefined && typeof doc !== 'string') return 'linkedDoc must be a string';
+  const list = params?.[listKey];
+  const isStrings = Array.isArray(list) && list.every((item) => typeof item === 'string');
+  return list === undefined || isStrings ? undefined : `${listKey} must be an array of strings`;
+}
+
 // ---------------------------------------------------------------------------
 // Memory Handler Class
 // ---------------------------------------------------------------------------
@@ -1788,6 +1805,18 @@ export class MemoryHandler implements DomainHandler {
               startTime,
             );
           }
+          const problem = originParamProblem(params, 'examples');
+          if (problem) {
+            return errorResult(
+              'mutate',
+              'memory',
+              operation,
+              // @sync-invariant none:input-shape a malformed origin is refused before any write
+              'E_INVALID_INPUT',
+              problem,
+              startTime,
+            );
+          }
           const storePatternType = paramString(params, 'type') as
             | Parameters<typeof memoryPatternStore>[0]['type']
             | undefined;
@@ -1821,6 +1850,18 @@ export class MemoryHandler implements DomainHandler {
               operation,
               'E_INVALID_INPUT',
               'insight and source are required',
+              startTime,
+            );
+          }
+          const problem = originParamProblem(params, 'applicableTypes');
+          if (problem) {
+            return errorResult(
+              'mutate',
+              'memory',
+              operation,
+              // @sync-invariant none:input-shape a malformed origin is refused before any write
+              'E_INVALID_INPUT',
+              problem,
               startTime,
             );
           }

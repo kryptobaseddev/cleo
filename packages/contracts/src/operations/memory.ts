@@ -972,6 +972,17 @@ export interface MemoryLessonRetireResult {
   retiredAt: string;
 }
 
+/** What a memory entry can be linked to. */
+export type MemoryOriginKind = 'session' | 'task' | 'document';
+
+/** What was linked to a stored entry, and what was not and why. */
+export interface MemoryOriginReport {
+  /** Origins the entry is now linked to; empty when nothing was linked. */
+  linked: Array<{ kind: MemoryOriginKind; id: string }>;
+  /** Origins that were not linked, each with its reason. */
+  notLinked: Array<{ kind: MemoryOriginKind; id?: string; reason: string }>;
+}
+
 // --------------------------------------------------------------------------
 // memory.pattern.store → store a pattern
 // --------------------------------------------------------------------------
@@ -1007,6 +1018,8 @@ export interface MemoryPatternStoreResult {
   deduplicated: boolean;
   /** ISO 8601 creation timestamp. */
   createdAt: string;
+  /** What the entry was linked to, and what was not and why. */
+  originLinks: MemoryOriginReport;
 }
 
 // --------------------------------------------------------------------------
@@ -1038,6 +1051,8 @@ export interface MemoryLearningStoreResult {
   deduplicated: boolean;
   /** ISO 8601 creation timestamp. */
   createdAt: string;
+  /** What the entry was linked to, and what was not and why. */
+  originLinks: MemoryOriginReport;
 }
 
 // --------------------------------------------------------------------------
