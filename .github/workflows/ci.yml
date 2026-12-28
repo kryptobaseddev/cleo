@@ -1975,7 +1975,7 @@ jobs:
         run: pnpm run typecheck
 
   # Shared build (runs in parallel with `biome`). Builds the native addons and
-  # every package ONCE per OS and hands the result to unit-tests (all shards)
+  # every package once and hands the result to unit-tests (all shards)
   # and install-test, which previously each repeated the cargo builds and
   # `pnpm run build` (~4 min per job). The output is path-independent across
   # jobs: every job checks out to the same runner workspace path, build.mjs
@@ -2000,10 +2000,11 @@ jobs:
     timeout-minutes: 25
     strategy:
       matrix:
-        # Same OS set as unit-tests, selected by scripts/ci-platform-matrix.mjs.
-        os: ${{ fromJson(needs.changes.outputs.build_os) }}
+        # Linux only: a job that needs a matrix waits for every leg, so a macOS
+        # leg here would hold up every Linux job (T16241). See build-macos.
+        os: [ubuntu-latest]
       fail-fast: false
-    steps:
+    steps: &build-steps
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
         with:
@@ -2026,6 +2027,10 @@ jobs:
       # Cargo.lock, the toolchain and the job. Only dependencies are cached;
       # workspace crates are always rebuilt.
       - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
+        with:
+          # The key the job id `build` gives, so that build-macos keeps restoring
+          # the cache the `build` job of macos-main.yml saves on main.
+          shared-key: build
       - name: Build worktree-napi native addon BEFORE pnpm install (T9982)
         # Must run before `pnpm install --frozen-lockfile` so that the file:
         # link to crates/worktree-napi picks up the .node binary into the
@@ -2134,6 +2139,19 @@ jobs:
           compression-level: 0
           retention-days: 1
           if-no-files-found: error
+
+  # T16241: the macOS build apart from the Linux one, for the macOS shards only.
+  build-macos:
+    name: Build (macos-latest)
+    needs: [ changes ]
+    if: needs.changes.outputs.version_only != 'true' && needs.changes.outputs.draft != 'true' && contains(fromJson(needs.changes.outputs.build_os), 'macos-latest')
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 25
+    strategy:
+      matrix:
+        os: [macos-latest]
+      fail-fast: false
+    steps: *build-steps
 
   unit-tests:
     # T14055: floor shards keep their names; Node 26 shards say so.
@@ -2292,7 +2310,7 @@ jobs:
   # preflight and task evidence read a skipped "Unit Tests" job as untested.
   unit-tests-macos:
     name: macOS Unit Tests (shard ${{ matrix.shard }})
-    needs: [ biome, changes, build ]
+    needs: [ biome, changes, build-macos ]
     if: needs.changes.outputs.code == 'true' && needs.changes.outputs.version_only != 'true' && contains(fromJson(needs.changes.outputs.build_os), 'macos-latest')
     runs-on: ${{ matrix.os }}
     timeout-minutes: *unit-test-timeout
@@ -2984,6 +3002,7 @@ jobs:
       - changeset-lint
       - typecheck
       - build
+      - build-macos
       - unit-tests
       - unit-tests-macos
       - flaky-quarantine

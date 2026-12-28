@@ -333,9 +333,16 @@ describe('ci.yml wiring (T13143)', () => {
     for (const key of ['darwin', 'build_os', 'test_matrix', 'macos_test_matrix', 'node_versions']) {
       expect(ci.jobs.changes.outputs[key]).toContain(`steps.platform.outputs.${key}`);
     }
-    // biome-ignore lint/suspicious/noTemplateCurlyInString: a GitHub Actions expression, matched literally in ci.yml
-    const buildOs = '${{ fromJson(needs.changes.outputs.build_os) }}';
-    expect(ci.jobs.build.strategy.matrix.os).toBe(buildOs);
+    // T16241: no Linux job waits for a macOS build.
+    const { build, 'build-macos': macosBuild } = ci.jobs;
+    expect(build.strategy.matrix.os).toEqual(['ubuntu-latest']);
+    expect(macosBuild.strategy.matrix.os).toEqual(['macos-latest']);
+    expect(macosBuild.steps).toEqual(build.steps);
+    expect(macosBuild.if).toBe(
+      `${build.if} && contains(fromJson(needs.changes.outputs.build_os), 'macos-latest')`,
+    );
+    const waiting = Object.entries(ci.jobs).filter(([, job]) => job.needs?.includes('build-macos'));
+    expect(waiting.map(([id]) => id)).toEqual(['unit-tests-macos', 'ci']);
     // T15793: Linux verifies the shared build. Only the selected macOS leg
     // still needs an independent cold build.
     const verify = ci.jobs['build-verify'];
@@ -363,8 +370,10 @@ describe('ci.yml wiring (T13143)', () => {
     expect(macos.if).toBe(
       `${linux.if} && contains(fromJson(needs.changes.outputs.build_os), 'macos-latest')`,
     );
-    for (const key of ['needs', 'runs-on', 'timeout-minutes', 'steps'])
+    for (const key of ['runs-on', 'timeout-minutes', 'steps'])
       expect(macos[key], key).toEqual(linux[key]);
+    expect(linux.needs).toEqual(['biome', 'changes', 'build']);
+    expect(macos.needs).toEqual(['biome', 'changes', 'build-macos']);
     expect(ci.jobs.ci.needs).toContain('unit-tests-macos');
   });
 
