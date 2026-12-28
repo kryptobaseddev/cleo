@@ -29,6 +29,7 @@ import {
   openDualScopeDbAtPath,
 } from '../../../dual-scope-db.js';
 import { finishCaptureFrame, openCaptureFrame, setCaptureEnabled } from '../../capture.js';
+import { underLaterKeys } from '../../collision-settle.js';
 import { listConflicts } from '../../conflicts.js';
 import { setSyncFlag } from '../../flags.js';
 import { accountRebaseRows, holdOp, listHeldOps, renumberedTask } from '../../held.js';
@@ -868,47 +869,65 @@ it('an own move keeps its turn behind an own write that still waits (T16060)', a
   for (const d of [a, b]) expect(places(d)).toEqual(['one 1', 'three 3', 'two 6']);
 });
 
-it('a criterion whose delete still waits leaves the lost number (T16060)', async () => {
-  const [a, b, c] = [await device('a'), await device('b'), await device('c')];
-  const task = (uid: string, id: string): string =>
-    `INSERT INTO tasks_tasks (id, title, type, status, priority, uid, birth_fp)
+for (const [kind, source] of [
+  ['text', null],
+  ['evidence_bound', 'gate:tests'],
+] as const) {
+  it(`a deleted ${kind} criterion leaves the lost number while its delete waits (T16060)`, async () => {
+    const [a, b, c] = [await device('a'), await device('b'), await device('c')];
+    const task = (uid: string, id: string): string =>
+      `INSERT INTO tasks_tasks (id, title, type, status, priority, uid, birth_fp)
        VALUES ('${id}', '${uid}', 'task', 'pending', 'medium', '${uid}', 'fp-${uid}');`;
-  const criterion = (uid: string, owner: string, ordinal: number, id = `ac-${uid}`): string =>
-    `INSERT INTO tasks_task_acceptance_criteria (id, task_id, ordinal, text, kind, uid, birth_fp)
-       VALUES ('${id}', '${owner}', ${ordinal}, 'tests pass', 'text', '${uid}', 'fp-${uid}');`;
-  const derived = buildAcRowId('T1001', 'tests pass');
-  write(a, task('list', 'T1000'));
-  for (const d of [a, b, c]) sync(d);
-  write(b, task('later', 'T1001') + criterion('gone', 'T1001', 1, derived));
-  push(b);
-  pull(a);
-  // The insert of 'late' reaches a last, so b's delete of 'gone' waits there.
-  write(b, criterion('late', 'T1000', 1));
-  push(b);
-  const late = published.pop() as (typeof published)[number];
-  write(
-    b,
-    `UPDATE tasks_task_acceptance_criteria SET text = 'x' WHERE uid = 'late';
+    const criterion = (uid: string, owner: string, ordinal: number, id = `ac-${uid}`): string =>
+      `INSERT INTO tasks_task_acceptance_criteria (id, task_id, ordinal, text, kind, source_key, uid, birth_fp)
+       VALUES ('${id}', '${owner}', ${ordinal}, 'tests pass', '${kind}', ${source ? `'${source}-${owner === 'T1001' ? '' : uid}'` : 'NULL'}, '${uid}', 'fp-${uid}');`;
+    const derived = buildAcRowId('T1001', source ? `${source}-` : 'tests pass');
+    write(a, task('list', 'T1000'));
+    for (const d of [a, b, c]) sync(d);
+    write(b, task('later', 'T1001') + criterion('gone', 'T1001', 1, derived));
+    push(b);
+    pull(a);
+    // The insert of 'late' reaches a last, so b's delete of 'gone' waits there.
+    write(b, criterion('late', 'T1000', 1));
+    push(b);
+    const late = published.pop() as (typeof published)[number];
+    write(
+      b,
+      `UPDATE tasks_task_acceptance_criteria SET text = 'x' WHERE uid = 'late';
      DELETE FROM tasks_task_acceptance_criteria WHERE uid = 'gone';`,
-  );
-  push(b);
-  // c gave the same number, with the same criterion, and keeps it.
-  write(c, task('first', 'T1001') + criterion('kept', 'T1001', 1, derived));
-  push(c);
-  sync(b);
-  push(b);
-  pull(a);
-  const kept = "SELECT id FROM tasks_task_acceptance_criteria WHERE uid = 'kept'";
-  expect(all(a, kept)).toEqual([{ id: derived }]);
-  published.push(late);
-  quiet([a, b, c]);
-  const rows = 'SELECT uid, id, task_id FROM tasks_task_acceptance_criteria ORDER BY uid';
-  for (const d of [a, b, c]) {
-    expect(all(d, rows)).toEqual([
-      { uid: 'kept', id: derived, task_id: 'T1001' },
-      { uid: 'late', id: 'ac-late', task_id: 'T1000' },
-    ]);
-  }
+    );
+    push(b);
+    // c gave the same number, with the same criterion, and keeps it.
+    write(c, task('first', 'T1001') + criterion('kept', 'T1001', 1, derived));
+    push(c);
+    sync(b);
+    push(b);
+    pull(a);
+    const kept = "SELECT id FROM tasks_task_acceptance_criteria WHERE uid = 'kept'";
+    expect(all(a, kept)).toEqual([{ id: derived }]);
+    published.push(late);
+    quiet([a, b, c]);
+    const rows = 'SELECT uid, id, task_id FROM tasks_task_acceptance_criteria ORDER BY uid';
+    for (const d of [a, b, c]) {
+      expect(all(d, rows)).toEqual([
+        { uid: 'kept', id: derived, task_id: 'T1001' },
+        { uid: 'late', id: 'ac-late', task_id: 'T1000' },
+      ]);
+    }
+  });
+}
+
+it('a criterion renumbered twice and deleted in between leaves the middle number (T16060)', () => {
+  const update = (t: string, u: string, was: string, id: string): LedgerOp =>
+    LedgerOp.parse({ o: 'U', t, u, a: { id }, b: { id: was }, h: `1-000000-${IDS.a}` });
+  const middle = buildAcRowId('T1002', 'tests pass');
+  const first = [
+    update('tasks_tasks', 'task', 'T1001', 'T1002'),
+    update('tasks_task_acceptance_criteria', 'gone', buildAcRowId('T1001', 'tests pass'), middle),
+  ];
+  const second = [update('tasks_tasks', 'task', 'T1002', 'T1003')];
+  expect(underLaterKeys(first, [first]).map((o) => o.a?.id)).toEqual(['T1002', middle]);
+  expect(underLaterKeys(first, [first, second]).map((o) => o.a?.id)).toEqual(['T1003', 'gone']);
 });
 
 /**

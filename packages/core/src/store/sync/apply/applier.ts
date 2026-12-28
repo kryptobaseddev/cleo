@@ -1457,22 +1457,22 @@ function followDisplayKey(
   // here: the task that keeps the number derives the same id.
   const named = c.db
     .prepare(
-      `SELECT uid, id, task_id AS task, text FROM main.${CRITERIA}
+      `SELECT uid, id, task_id AS task, kind, text, source_key AS source FROM main.${CRITERIA}
         WHERE (task_id = ? OR source_key = ?) AND uid IS NOT NULL`,
     )
     .all(move.to, `child:${move.to}`) as Array<{
     uid: string;
     id: string;
     task: string;
+    kind: string;
     text: string;
+    source: string | null;
   }>;
-  const lost = named.filter(
-    (r) =>
-      r.id ===
-      (r.task === move.to
-        ? buildAcRowId(move.from, r.text)
-        : buildAcRowId(r.task, `child:${move.from}`)),
-  );
+  const lost = named.filter((r) => {
+    const source = r.source === `child:${move.to}` ? `child:${move.from}` : r.source;
+    const identity = r.kind === 'text' ? r.text : (source ?? '');
+    return r.id === buildAcRowId(r.task === move.to ? move.from : r.task, identity);
+  });
   if (lost.length > 0) {
     const deleted = new Set(
       stagedOps(c.db, c.st.key.stream)
