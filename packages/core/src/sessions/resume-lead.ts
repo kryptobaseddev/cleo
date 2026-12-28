@@ -30,6 +30,7 @@ import { shellQuote } from '../lib/shell-quote.js';
 import type { MbxRunner } from '../orchestrate/agentmbx.js';
 import type { MergeTrainGhOptions, TrainPr } from '../tasks/merge-train.js';
 import {
+  type HandoffSeat,
   isHandoffNote,
   isLeadQueue,
   newestLeadHandoff,
@@ -99,11 +100,12 @@ const queueNote = z.object({
  * Mark a typed checkpoint note whose author could not be verified as the project lead
  * (T15649). The mark sits beside the handoff, so every reader still parses the note.
  *
- * @param note - A note from {@link linkedCheckpointNote}.
- * @returns The same note with `unverified: true`.
+ * @param note - A note from {@link linkedCheckpointNote}, or a retirement.
+ * @param seat - What was known about the author.
+ * @returns The same note with its class and `unverified: true`.
  */
-export function markUnverified(note: string): string {
-  return JSON.stringify({ ...JSON.parse(note), unverified: true });
+export function markUnverified(note: string, seat: HandoffSeat): string {
+  return JSON.stringify({ ...JSON.parse(note), seat, unverified: true });
 }
 
 // Preserve the exact PR digest format. The task variant separates its evidence by kind.
@@ -419,7 +421,7 @@ export function ambiguousDirection(
 function checkpointConflict(action: string, pr?: number): string | undefined {
   const prefix = 'Checkpoint action conflicts with its target.';
   const text = action.replace(
-    /\bT\d+\b|\bAC[1-9]\d*\b|\bv?\d+(?:\.\d+){1,3}(?:-[a-z][\w.-]*)?\b|\b\d{4}-\d{2}-\d{2}(?:T\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?(?:Z|[+-]\d{2}:\d{2})?)?\b|\b\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?Z?\b|\b[a-f0-9]{7,}\b/gi,
+    /\b[TD]\d+\b|\bAC[1-9]\d*\b|\bv?\d+(?:\.\d+){1,3}(?:-[a-z][\w.-]*)?\b|\b\d{4}-\d{2}-\d{2}(?:T\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?(?:Z|[+-]\d{2}:\d{2})?)?\b|\b\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?Z?\b|\b[a-f0-9]{7,}\b/gi,
     // Explicit references keep their digits even when they look like
     // an acceptance criterion, version, date or short revision.
     (token, index: number) =>
@@ -1671,7 +1673,8 @@ const seatHolder = z.object({
  * @param root - Project root.
  * @param expected - The declared project id.
  * @param runner - Replaces the AgentMBX CLI (tests).
- * @returns The observation, and `held`, false whenever it cannot be proven.
+ * @returns The observation, `held`, false whenever it cannot be proven, and `missing` when
+ *   AgentMBX is not installed or disabled, which is no failed read.
  */
 export async function observeLeadSeat(root: string, expected: string | null, runner?: MbxRunner) {
   let raw: unknown;
@@ -1686,7 +1689,12 @@ export async function observeLeadSeat(root: string, expected: string | null, run
     incumbent.liveness.scope !== 'native' ||
     !holder.success
   )
-    return { incumbent, held: false, waitSeat: null };
+    return {
+      incumbent,
+      held: false,
+      waitSeat: null,
+      ...(raw === NOT_INSTALLED && { missing: true as const }),
+    };
   // Wait evidence follows one native lease, even when the same named lead
   // restarts. Never persist the provider's raw session identifier.
   const lease = hash(
@@ -1709,6 +1717,9 @@ export async function observeLeadSeat(root: string, expected: string | null, run
   return { incumbent, held, waitSeat };
 }
 
+/** What {@link observeLead} hands on when there is no AgentMBX to ask. */
+const NOT_INSTALLED = 'not-installed';
+
 /** Read a fresh observation only for a matching portable project. No cache or lease. */
 export async function observeLead(
   root: string,
@@ -1724,7 +1735,10 @@ export async function observeLead(
     const run = runnerOf(runner);
     const disabled = !runner && process.env['CLEO_AGENTMBX_DISABLE'] === '1';
     const result = await run(['lead', 'state', '--project', root, '--json'], { timeoutMs: 1500 });
-    if (result.missing) return unknown(disabled ? 'disabled' : 'unavailable');
+    if (result.missing) {
+      onState?.(NOT_INSTALLED);
+      return unknown(disabled ? 'disabled' : 'unavailable');
+    }
     if (result.exitCode !== 0) return unknown(result.exitCode === null ? 'timeout' : 'unavailable');
     const raw = JSON.parse(result.stdout);
     onState?.(raw);

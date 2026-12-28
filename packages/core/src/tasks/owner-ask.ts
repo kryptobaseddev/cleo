@@ -26,6 +26,7 @@ import { hash } from 'node:crypto';
 import type { DatabaseSync } from 'node:sqlite';
 import { isDeepStrictEqual } from 'node:util';
 import { ExitCode } from '@cleocode/contracts/exit-codes.js';
+import type { ResumeLeadView } from '@cleocode/contracts/resume.js';
 import { z } from 'zod';
 import { CleoError } from '../errors.js';
 import { toIsoUtc } from '../memory/brain-dates.js';
@@ -840,6 +841,11 @@ function questionText(row: BrainDecisionRow): string {
   return row.decision.replace(/^Owner question on \S+ \([^)]*\): /, '');
 }
 
+/** The option label in an answer's decision text. */
+function answerLabel(decision: string): string {
+  return decision.replace(/^Owner answer to \S+ on (?:no task|\S+): /, '');
+}
+
 /**
  * Read the note and relay line {@link answerOwner} put after the option text.
  *
@@ -906,9 +912,7 @@ export async function showOwnerQuestion(
     row.confirmationState === 'accepted' &&
     !row.supersededBy &&
     !row.invalidAt;
-  const label = current
-    ? row.decision.replace(/^Owner answer to \S+ on (?:no task|\S+): /, '')
-    : null;
+  const label = current ? answerLabel(row.decision) : null;
   const chosen = options.find((o) => o.label === label);
   const open = { answer: null, answeredBy: null, via: null, source: null };
   const provenance =
@@ -952,6 +956,193 @@ export function openOwnerQuestionIds(db: DatabaseSync) {
       .map((row) => String(row.id));
   } catch {
     return null;
+  }
+}
+
+/** Decisions in force on the lead's roots (T16207). */
+export interface RootDecisions {
+  /** All of them, or null when the store cannot be read. */
+  count: number | null;
+  /** The newest three, uncut. */
+  newest: { id: string; text: string }[];
+  /** Lists every one of them. */
+  read: string;
+}
+
+/**
+ * The accepted decisions of these tasks that nothing replaced or withdrew, newest first (T16207).
+ * @param db - The existing project connection.
+ * @param taskIds - The lead's root tasks.
+ * @returns The newest and the count, null-counted when unreadable, undefined for none.
+ * @example
+ * ```ts
+ * const decisions = decisionsInForce(db, ['T003']);
+ * ```
+ */
+export function decisionsInForce(
+  db: DatabaseSync,
+  taskIds: readonly string[],
+): RootDecisions | undefined {
+  try {
+    // The memory store adds this column when it first opens. Before that nothing has expired.
+    const expires = db
+      .prepare(
+        "SELECT 1 FROM pragma_table_info('brain_decisions', 'main') WHERE name = 'expired_at'",
+      )
+      .get();
+    // `place` is the position in `decision-find`, so that one command reaches the oldest too.
+    const rows = db
+      .prepare(`SELECT id, decision, place FROM (
+        SELECT id, decision, context_task_id, confirmation_state, created_at,
+          ${expires ? 'expired_at' : 'NULL'} AS expired_at,
+          ROW_NUMBER() OVER (ORDER BY created_at DESC, rowid DESC) AS place
+        FROM main.brain_decisions WHERE decision_category != 'agent_dispatch'
+          ${memoryEligibilityClause('decisions')})
+        WHERE confirmation_state = 'accepted' AND expired_at IS NULL
+          AND context_task_id IN (SELECT value FROM json_each(?))
+        ORDER BY julianday(created_at) DESC, place`)
+      .all(JSON.stringify(taskIds));
+    if (!rows.length) return undefined;
+    return {
+      count: rows.length,
+      newest: rows.slice(0, 3).map((row) => ({ id: String(row.id), text: String(row.decision) })),
+      read: `cleo memory decision-find --limit ${Math.max(...rows.map((row) => Number(row.place)))}`,
+    };
+  } catch {
+    return { count: null, newest: [], read: 'cleo memory decision-find --limit 20' };
+  }
+}
+
+/** Changes a lead read lists before it only counts them, and the characters it quotes of each. */
+const CHANGES_SHOWN = 3;
+const CHANGE_TEXT = 160;
+const quoteChange = (text: string) =>
+  text.length > CHANGE_TEXT ? `${text.slice(0, CHANGE_TEXT)}…` : text;
+
+/** What {@link decisionsChangedSince} found. */
+export interface DecisionChanges {
+  /** The rows a lead read lists, those the saved action may rest on first. */
+  changed: NonNullable<ResumeLeadView['changedSinceSave']>;
+  /** Why the saved action is not current, judged over every change. */
+  outdated?: { message: string; fix: string; details: 'decision-replaced' };
+}
+
+/**
+ * Keep the first rows of a change list. While any is left out, the newest decisions in force
+ * name the ones they replaced.
+ * @param changed - The list with its full count.
+ * @param rows - How many rows to keep.
+ * @returns The shorter list, its count unchanged.
+ */
+export function cutChanges(changed: DecisionChanges['changed'], rows: number) {
+  const items = changed.items.slice(0, rows);
+  return {
+    count: changed.count,
+    items,
+    ...((changed.count ?? 0) > items.length && { more: 'cleo memory decision-find --limit 20' }),
+  };
+}
+
+/**
+ * Owner questions answered and decisions replaced since a lead saved its action (T16089), and
+ * any replaced one the saved text cites, whenever it was replaced. The action is outdated when
+ * it cites a replaced one without its successor, or when an owner question was answered since.
+ * @param db - The existing project connection.
+ * @param savedAt - When the action was saved, or null when unknown.
+ * @param saved - The saved action and blockers.
+ * @returns The changes, null-counted when unreadable, undefined for none.
+ * @example
+ * ```ts
+ * const changes = decisionsChangedSince(db, savedAt, 'Publish as D002 says.');
+ * ```
+ */
+export function decisionsChangedSince(
+  db: DatabaseSync,
+  savedAt: string | null,
+  saved: string,
+): DecisionChanges | undefined {
+  const named = new Set<string>(saved.toUpperCase().match(/\bD\d+\b/g) ?? []);
+  const columns = `d.id, d.decision, d.context_phase AS phase, d.superseded_by AS next,
+    datetime(COALESCE(d.invalid_at, s.created_at)) >= datetime(?) AS since
+    FROM main.brain_decisions d LEFT JOIN main.brain_decisions s ON s.id = d.superseded_by`;
+  try {
+    const rows = db
+      .prepare(`SELECT ${columns}
+        WHERE d.superseded_by IS NOT NULL AND d.superseded_by != d.id
+          AND (d.id IN (SELECT value FROM json_each(?))
+            OR (since = 1 AND d.decision_category != 'agent_dispatch'))
+        ORDER BY datetime(COALESCE(d.invalid_at, s.created_at)) DESC, d.id DESC`)
+      .all(savedAt, JSON.stringify([...named]));
+    const read = db.prepare(`SELECT ${columns} WHERE d.id = ?`);
+    const changes = rows.flatMap((row) => {
+      const id = String(row.id);
+      const seen = new Set([id]);
+      let last = String(row.next);
+      let current = read.get(savedAt, last);
+      const answered = row.phase === OWNER_QUESTION_PHASE && current?.phase === OWNER_ANSWER_PHASE;
+      let since = row.since === 1;
+      // A replacement may itself be replaced. Name the one in force.
+      while (current?.next && !seen.has(last)) {
+        seen.add(last);
+        since ||= current.since === 1;
+        last = String(current.next);
+        current = read.get(savedAt, last);
+      }
+      // Citing a question whose answer still stands since before the save is a normal reference.
+      if (row.phase === OWNER_QUESTION_PHASE && !since) return [];
+      const known = named.has(last);
+      const text = String(current?.decision ?? '');
+      const answer =
+        answered && current?.phase === OWNER_ANSWER_PHASE
+          ? quoteChange(answerLabel(text))
+          : undefined;
+      const cited = named.has(id) && !known;
+      const item: DecisionChanges['changed']['items'][number] = {
+        id,
+        ...(cited && { cited: true as const }),
+        ...(answer !== undefined
+          ? { answer, read: `cleo ask show ${id}` }
+          : {
+              supersededBy: last,
+              decision: quoteChange(text),
+              read: `cleo memory decision-get ${last}`,
+            }),
+      };
+      return [{ item, rank: cited ? 0 : answered && !known ? 1 : 2 }];
+    });
+    if (!changes.length) return undefined;
+    changes.sort((a, b) => a.rank - b.rank);
+    const changed = cutChanges(
+      { count: changes.length, items: changes.map(({ item }) => item) },
+      CHANGES_SHOWN,
+    );
+    const stale = changes.filter(({ rank }) => rank < 2);
+    if (!stale.length) return { changed };
+    const shown = stale.slice(0, CHANGES_SHOWN);
+    const value = ({ answer, supersededBy }: (typeof shown)[number]['item']) =>
+      answer ?? `now ${supersededBy}`;
+    const reasons = shown.map(({ item, rank }) =>
+      rank === 1
+        ? `An owner question was answered after this was saved: ${item.id}, ${value(item)}.`
+        : item.answer === undefined
+          ? `${item.id} was replaced by ${item.supersededBy}.`
+          : `${item.id} was answered: ${item.answer}.`,
+    );
+    const rest = stale.length - shown.length;
+    return {
+      changed,
+      outdated: {
+        message: [
+          ...reasons,
+          ...(rest ? [`${stale.length} such changes in total.`] : []),
+          'Check the action, then save again.',
+        ].join(' '),
+        fix: `Run ${[...shown.map(({ item }) => item.read), ...(rest && changed.more ? [changed.more] : [])].join(' and ')}. The lead then saves a new checkpoint.`,
+        details: 'decision-replaced',
+      },
+    };
+  } catch {
+    return { changed: { count: null, items: [] } };
   }
 }
 

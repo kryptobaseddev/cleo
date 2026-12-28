@@ -1212,7 +1212,8 @@ async function claimedTasks(projectRoot: string) {
  * adopted while the grace window runs, or with how to continue when the caller
  * itself resolves to one. Holders of unknown liveness are listed apart, with the
  * take-over the store allows once a lease lapsed. A live session is in neither
- * group. Read-only: nothing is closed, claimed or adopted.
+ * group, unless a lease of its lapsed: then that task is listed with a read, never a
+ * take-over (T16207). Read-only: nothing is closed, claimed or adopted.
  *
  * @param projectRoot - Project root.
  * @param probes - Clock and liveness probes (tests).
@@ -1270,34 +1271,78 @@ export async function readHeldWork(
         unproven.delete(id);
     }
     const at = new Date(now).toISOString();
-    const holders = [...byHolder]
-      .filter(([id, [row]]) => id !== own && (row?.status !== 'active' || unproven.has(id)))
-      .map(([sessionId, rows]) => {
+    const lapsed = ({ id, lease }: { id: string; lease: string | null }) => ({
+      id,
+      ...(lease && lease <= at && { leaseExpired: lease, check: `cleo claim show ${id}` }),
+    });
+    const unranked = [...byHolder]
+      .filter(([id]) => id !== own)
+      .flatMap(([sessionId, rows]): ResumeUnknownHolders['holders'] => {
         const seen = rows[0]?.status ? sessionLastSeenMs(rows[0]) : 0;
-        return {
-          sessionId,
-          lastActivity: seen ? new Date(seen).toISOString() : null,
-          tasks: rows.map(({ id, lease, status }) =>
-            !lease || lease <= at || isClosedClaimHolder(status ?? undefined)
-              ? { id, takeOver: `cleo claim ${id} --take-over` }
-              : { id, leaseUntil: lease },
-          ),
-        };
-      })
-      .sort(
-        (a, b) =>
-          Number(b.tasks.some((t) => t.takeOver)) - Number(a.tasks.some((t) => t.takeOver)) ||
-          (b.lastActivity ?? '').localeCompare(a.lastActivity ?? ''),
-      );
+        if (rows[0]?.status === 'active' && !unproven.has(sessionId)) {
+          const tasks = rows.map(lapsed).filter((row) => row.leaseExpired);
+          const lastActivity = new Date(seen).toISOString();
+          return tasks.length ? [{ sessionId, lastActivity, running: true as const, tasks }] : [];
+        }
+        return [
+          {
+            sessionId,
+            lastActivity: seen ? new Date(seen).toISOString() : null,
+            tasks: rows.map((row) =>
+              !row.lease || row.lease <= at || isClosedClaimHolder(row.status ?? undefined)
+                ? { ...lapsed(row), takeOver: `cleo claim ${row.id} --take-over` }
+                : { id: row.id, leaseUntil: row.lease },
+            ),
+          },
+        ];
+      });
+    const holders = rankHolders(unranked);
+    const lapsedTasks = holders.flatMap(({ tasks }) => tasks).filter((t) => t.leaseExpired).length;
     return {
       ...(sessions.length && {
         crashedSessions: { count: sessions.length, sessions, read },
       }),
-      ...(holders.length && { unknownHolders: { count: holders.length, holders, read } }),
+      ...(holders.length && {
+        unknownHolders: {
+          count: holders.length,
+          ...(lapsedTasks && { lapsedTasks }),
+          holders,
+          read,
+        },
+      }),
     };
   } catch {
     return { crashedSessions: { count: null, sessions: [], read } };
   }
+}
+
+/**
+ * Order holders for a cut list (T16207): lapsed ones nothing else names, then those that can
+ * be taken over, then the most recently active. One running holder nothing else names comes
+ * first, so that takeable ones cannot hide it.
+ *
+ * @param holders - The holders.
+ * @param named - Tasks the same view already names elsewhere.
+ * @returns The holders in order.
+ * @task T16207
+ */
+export function rankHolders(
+  holders: ResumeUnknownHolders['holders'],
+  named: ReadonlySet<string> = new Set(),
+): ResumeUnknownHolders['holders'] {
+  type Holder = ResumeUnknownHolders['holders'][number];
+  const takeable = ({ tasks }: Holder) => tasks.some((t) => t.takeOver);
+  const unnamed = (row: Holder) =>
+    (row.running || takeable(row)) && row.tasks.some((t) => !named.has(t.id));
+  const ranked = [...holders].sort(
+    (a, b) =>
+      Number(unnamed(b)) - Number(unnamed(a)) ||
+      Number(takeable(b)) - Number(takeable(a)) ||
+      Number(!!b.running) - Number(!!a.running) ||
+      (b.lastActivity ?? '').localeCompare(a.lastActivity ?? ''),
+  );
+  const first = ranked.find((row) => row.running && unnamed(row));
+  return first ? [first, ...ranked.filter((row) => row !== first)] : ranked;
 }
 
 /**

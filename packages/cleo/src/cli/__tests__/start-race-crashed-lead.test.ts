@@ -75,11 +75,23 @@ describe('a worker that starts by name only in the lead’s conversation', () =>
     expect(line(wrote, 'W_SESSION_ACTING'), wrote.label).not.toContain(LEAD);
     const held = `SELECT * FROM session_terminal_bindings WHERE session_id = '${LEAD}' ORDER BY binding_key`;
     const bindings = query(held);
-    for (const caller of [{}, { CLEO_SESSION_ID: LEAD }, { CLEO_AGENT_ID: 'lead' }]) {
+    const named = { CLEO_AGENT_ID: 'lead' };
+    for (const caller of [{}, { CLEO_SESSION_ID: LEAD }, { CLEO_AGENT_ID: 'worker' }, named]) {
       const refused = await shell(`cleo session resume ${LEAD}`, caller);
       expect(refused.code, refused.label).not.toBe(0);
       expect(refused.body.error.codeName, refused.label).toBe('E_SESSION_UNBOUND');
-      expect(refused.body.error.fix, refused.label).not.toContain('cleo session resume');
+      const { fix } = refused.body.error;
+      if (state === 'unknown' && caller === named) {
+        // Changed by T16097: v2026.12.19 stored a lead started with only `--agent` exactly like
+        // this, without a process. Nothing can ever prove its crash, so without a bounded wait the
+        // returned lead is locked out for good. It is still refused now.
+        const wait = /'cleo session resume (\S+)' in (\d+) seconds, or reopen the same conv/.exec(
+          fix,
+        );
+        expect(wait?.[1], refused.label).toBe(LEAD);
+        expect(Number(wait?.[2]), refused.label).toBeGreaterThan(0);
+        expect(Number(wait?.[2]), refused.label).toBeLessThanOrEqual(300);
+      } else expect(fix, refused.label).not.toContain('cleo session resume');
     }
     expect(query(held)).toEqual(bindings);
   }, 180_000);
