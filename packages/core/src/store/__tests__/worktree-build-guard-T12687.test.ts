@@ -19,6 +19,7 @@ import {
   copyFileSync,
   mkdirSync,
   mkdtempSync,
+  readdirSync,
   readFileSync,
   realpathSync,
   rmSync,
@@ -28,10 +29,13 @@ import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { fileURLToPath } from 'node:url';
+import type { MigrationMeta } from 'drizzle-orm/migrator';
 import { drizzle } from 'drizzle-orm/node-sqlite';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { _resetDualScopeDbCache, openDualScopeDbAtPath } from '../dual-scope-db.js';
 import { ensureColumns, migrateSanitized, reconcileJournal } from '../migration-manager.js';
+import { runBracketedMigrations } from '../migration-runner.js';
+import { snapshotBeforePendingMigrations } from '../pre-repair-snapshot.js';
 import {
   ALLOW_WORKTREE_BUILD_MIGRATIONS_ENV,
   devBuildWorktree,
@@ -300,6 +304,58 @@ describe('T16107 — a candidate build is not a release', () => {
       expect(schemaWriteRefusal(r.store, { ...base, ...allow(r.store) })).toBeNull();
       expect(schemaWriteRefusal(r.store, { ...base, ...allow(dirname(r.store)) })).toBeNull();
     }
+  });
+
+  it('a named store is backed up before a pending data migration runs on it', () => {
+    const r = scratchRepos();
+    openAndMigrate(r.store, lineage(join(r.main, '..', 'released'), [BASE]));
+    const folder = lineage(join(r.main, '..', 'next'), [
+      BASE,
+      [SLICE2[0], `${SLICE2[1]}\n--> statement-breakpoint\nINSERT INTO \`t\` (\`id\`) VALUES (1);`],
+    ]);
+    setWorktreeBuildGuardForTests({
+      ...installedCandidate(r),
+      env: { [ALLOW_WORKTREE_BUILD_MIGRATIONS_ENV]: r.store },
+    });
+    const native = new DatabaseSync(r.store);
+    try {
+      installSchemaWriteGuard(native);
+      runBracketedMigrations(native, drizzle({ client: native }), [{ folder }], {
+        beforePendingMigrations: (db: DatabaseSync, pending: readonly MigrationMeta[]) => {
+          snapshotBeforePendingMigrations(db, r.store, pending);
+        },
+      });
+    } finally {
+      native.close();
+    }
+    expect(columns(r.store)).toEqual(['id', 'shape']);
+    const backups = join(dirname(r.store), 'backups', 'sqlite');
+    const copies = readdirSync(backups).filter((f) => f.startsWith('cleo.db.migration-'));
+    expect(copies).toHaveLength(1);
+    expect(columns(join(backups, copies[0] ?? ''))).toEqual(['id']); // taken before the change
+  });
+
+  it('a refused store can still be backed up, and stays refused afterwards', () => {
+    const r = scratchRepos();
+    openAndMigrate(r.store, lineage(join(r.main, '..', 'released'), [BASE]));
+    setWorktreeBuildGuardForTests(installedCandidate(r));
+    const copy = join(dirname(r.store), 'copy.db');
+    const fresh = join(dirname(r.store), 'fresh.db');
+    const native = new DatabaseSync(r.store);
+    try {
+      expect(installSchemaWriteGuard(native)).toBe(true);
+      native.exec(`VACUUM INTO '${copy}'`);
+      expect(() => native.exec('ALTER TABLE t ADD COLUMN shape TEXT')).toThrow(/not authorized/);
+      // The alias alone opens nothing: an existing store under it stays refused,
+      // and so does a new file under any other alias.
+      native.exec(`ATTACH DATABASE '${copy}' AS vacuum_db`);
+      expect(() => native.exec('CREATE TABLE vacuum_db.added (x)')).toThrow(/not authorized/);
+      native.exec(`ATTACH DATABASE '${fresh}' AS other`);
+      expect(() => native.exec('CREATE TABLE other.added (x)')).toThrow(/not authorized/);
+    } finally {
+      native.close();
+    }
+    expect(columns(copy)).toEqual(['id']);
   });
 
   it('a packed candidate leaves a real store unchanged; the release stamp migrates it', () => {
