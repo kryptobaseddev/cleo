@@ -323,7 +323,8 @@ it('names the skipped mailbox check after reboot with the lead seat still held a
 }, 60_000);
 
 it('T15878 keeps the latest blockers before historical holds across three cold processes', async () => {
-  stub();
+  // No other lead is live, so this save is the handoff in force and not one beside it (T16164).
+  seat('none');
   const accessor = await getTaskAccessor(root);
   const leadTask = (await accessor.loadSingleTask('T4009'))!;
   const other = (await accessor.loadSingleTask('T4010'))!;
