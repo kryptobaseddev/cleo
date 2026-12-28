@@ -111,6 +111,9 @@ describe('T9647 — searchAllProjectDocs', () => {
     const filtered = await searchAllProjectDocs('cinnamon', { ...opts, type: 'guide', limit: 1 });
     expect(filtered.hits.map((hit) => hit.slug)).toEqual(['tree-guide']);
     expect((await searchAllProjectDocs('saffron', opts)).hits).toEqual([]);
+    vi.mocked(simMod.rankBySimilarity).mockReturnValue([{ index: 0, score: 0.73 }]);
+    const one = await searchAllProjectDocs('cinnamon', { ...opts, type: 'guide', limit: 1 });
+    expect(one.hits).toMatchObject([{ slug: 'tree-guide', score: 0.73 }]);
   });
 
   it('returns an empty hit list with totalDocs=0 on a fresh project', async () => {

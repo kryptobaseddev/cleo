@@ -394,7 +394,8 @@ function buildSnippet(content: string, query: string, maxChars = SEARCH_SNIPPET_
  *
  * @param query - Free-text search query.
  * @param opts  - Optional `type` filter, `limit`, and `projectRoot` override.
- * @returns Ranked hits with snippet, highest score first.
+ * @returns Hits with a snippet and similarity score. A literal hit below the
+ * similarity cutoff reports zero and still precedes approximate matches.
  *
  * @throws `LLMTXT_PRIMITIVE_UNAVAILABLE` when `llmtxt/similarity` is not installed.
  *
@@ -507,19 +508,21 @@ export async function searchAllProjectDocs(
     return { query, totalDocs: deduped.length, hits: exact.slice(0, limit) };
   }
 
-  const ranked = Array.from(literal, (index) => ({ index, score: 1 }));
-  if (ranked.length + exact.length < limit) {
-    const similar = rankBySimilarity(
-      query,
-      candidates.map((c) => c.content),
-    );
-    for (const hit of similar) {
-      if (!literal.has(hit.index)) ranked.push(hit);
-      if (ranked.length + exact.length >= limit) break;
-    }
+  const similar = rankBySimilarity(
+    query,
+    candidates.map((c) => c.content),
+  );
+  // Preserve the viewer's similarity scores within each priority group.
+  const ranked: SimilarityRankResult[] = [];
+  const remainder: SimilarityRankResult[] = [];
+  for (const hit of similar) {
+    if (literal.delete(hit.index)) ranked.push(hit);
+    else if (remainder.length < limit) remainder.push(hit);
   }
+  for (const index of literal) ranked.push({ index, score: 0 });
 
-  const hits: DocsProjectSearchHit[] = ranked.slice(0, limit).map((r) => {
+  const ordered = ranked.concat(remainder);
+  const hits: DocsProjectSearchHit[] = ordered.slice(0, limit).map((r) => {
     const c = candidates[r.index];
     return {
       id: c.row.metadata.id,
