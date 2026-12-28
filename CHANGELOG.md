@@ -1,5 +1,142 @@
 # Changelog
 
+## [2026.12.20] (2026-12-28)
+
+### Upgrade notes
+
+- Run `cleo upgrade` once in every project after installing this version. With 2026.12.19 and a damaged store, do not run `cleo upgrade --dry-run` or `cleo doctor --all-projects`: install this version first, then follow `E_DB_CORRUPT`.
+- STOP and HOLD notes written with 2026.12.19 could disappear from the lead board after a later note or checkpoint. Check your open tasks once with `cleo show <task> --full`.
+- A lead handoff saved by 2026.12.19 is shown as not verified until a live check or a new checkpoint. Without AgentMBX a lead handoff always reads as not verified.
+- Jobs registered with 2026.12.19 read as "unknown" because no process start time was stored. Register them again.
+- Close second windows of the same conversation before upgrading. If a shell sets `CLEO_AGENT_ID` to the lead's name, `cleo session resume` of another session may be refused there; set `CLEO_SESSION_ID` instead.
+- `cleo backup import` without `--target` restores into the folder the bundle came from. Always pass `--target`.
+- Claim overrides through Cleo Nexus are refused until the server supports them; use the local CLI.
+
+### Added
+
+- Standing lead directives stay in full on the lead board, cleo resume and the lead hooks, whatever is noted later _(provenance: [T15642](https://github.com/kryptobaseddev/cleo/search?q=T15642&type=commits))_
+- cleo doctor workers lists every worker in flight at the last unclean stop with task, last reported SHA, last heartbeat, git remote push state, provider failure kind, and outcome in one read-only call _(provenance: [T15780](https://github.com/kryptobaseddev/cleo/search?q=T15780&type=commits))_
+- cleo doctor knowledge finds and repairs broken supersede links in memory _(provenance: [T15660](https://github.com/kryptobaseddev/cleo/search?q=T15660&type=commits))_
+- cleo doctor worktrees lists unsaved files, local commits, interrupted Git operations and missing upstreams by task. The first briefing after an unclean stop summarizes the inventory. _(provenance: [T15781](https://github.com/kryptobaseddev/cleo/search?q=T15781&type=commits))_
+- Local MCP agents can inspect Nexus callers and coverage with cleo_nexus_impact. _(provenance: [T15575](https://github.com/kryptobaseddev/cleo/search?q=T15575&type=commits))_
+- Inspect active local Orca workers from the project board without knowing a run ID. _(provenance: [T15592](https://github.com/kryptobaseddev/cleo/search?q=T15592&type=commits))_
+- Add signed task/v1 ledger mapping, durable replay, claim epochs and recovery to CLEO _(provenance: [T14981](https://github.com/kryptobaseddev/cleo/search?q=T14981&type=commits))_
+- cleo ask show and cleo memory decision-get read one owner question or decision by id, with the session and agent that recorded it _(provenance: [T15597](https://github.com/kryptobaseddev/cleo/search?q=T15597&type=commits))_
+- Show registered harness jobs with their target, owner, state and re-arm command on resume, and redact more credentials from stored commands. _(provenance: [T15643](https://github.com/kryptobaseddev/cleo/search?q=T15643&type=commits); [#3513](https://github.com/kryptobaseddev/cleo/pull/3513))_
+
+### Changed
+
+- Reuse Git and GitHub lookups within cleo done --plan and cleo resume, including plans for multiple tasks. _(provenance: [T15078](https://github.com/kryptobaseddev/cleo/search?q=T15078&type=commits))_
+- Add native Rust no-goal Stop fast path (<10 ms) and realpath-normalized HOME comparison. _(provenance: [T15742](https://github.com/kryptobaseddev/cleo/search?q=T15742&type=commits))_
+- Push down safe find filters and exclude terminal rows in cold next while deferring relation and external-dependency hydration _(provenance: [T15805](https://github.com/kryptobaseddev/cleo/search?q=T15805&type=commits))_
+- Narrow schema snapshot column reads on cold opens to bounded table subsets and exclude views from bulk column scans. _(provenance: [T15807](https://github.com/kryptobaseddev/cleo/search?q=T15807&type=commits))_
+- Keep large portable import reports in a private local receipt and show agents the totals and next action. _(provenance: [T15900](https://github.com/kryptobaseddev/cleo/search?q=T15900&type=commits))_
+- CI reuses the Ubuntu build for CLI verification and release readiness _(provenance: [T15793](https://github.com/kryptobaseddev/cleo/search?q=T15793&type=commits))_
+- cleo briefing inject --section also prints a project's own AGENTS-REFERENCE.md sections, and this repo's gate table moved there out of every session's startup context _(provenance: [T15669](https://github.com/kryptobaseddev/cleo/search?q=T15669&type=commits))_
+- Run cleo goal status and the Stop hook's goal tick in-process when the installed CLEO Goal exports them. _(provenance: [T15534](https://github.com/kryptobaseddev/cleo/search?q=T15534&type=commits), [T15563](https://github.com/kryptobaseddev/cleo/search?q=T15563&type=commits))_
+- Answer cleo goal status and the Stop hook without a goal in about a third to half the time, opening no store. _(provenance: [T15623](https://github.com/kryptobaseddev/cleo/search?q=T15623&type=commits))_
+- opening a synced store no longer scans the whole change journal under the write lock _(provenance: [T15613](https://github.com/kryptobaseddev/cleo/search?q=T15613&type=commits))_
+- Read commands on a store with sync on no longer wait behind other writers to open it _(provenance: [T15633](https://github.com/kryptobaseddev/cleo/search?q=T15633&type=commits))_
+- Nexus impact reads incoming relationships as it reaches each symbol and checks coverage once. _(provenance: [T11870](https://github.com/kryptobaseddev/cleo/search?q=T11870&type=commits))_
+- Main pushes start eight fewer CI jobs by moving Node 26 unit tests to nightly runs and release preparation. _(provenance: [T15792](https://github.com/kryptobaseddev/cleo/search?q=T15792&type=commits))_
+- Reuse the warm CLI process for passive lead board reads and rechecks. _(provenance: [T15594](https://github.com/kryptobaseddev/cleo/search?q=T15594&type=commits))_
+
+### Fixed
+
+- Memory fetch advertises an array of IDs to MCP and SDK clients and rejects malformed batches before retrieval _(provenance: [T15606](https://github.com/kryptobaseddev/cleo/search?q=T15606&type=commits))_
+- Keep written plans and distinct project holds ahead of automatic claim recovery steps. _(provenance: [T15615](https://github.com/kryptobaseddev/cleo/search?q=T15615&type=commits))_
+- Preflight free space for recovery rehearsals and remove partial sandbox copies when staging fails. _(provenance: [T15620](https://github.com/kryptobaseddev/cleo/search?q=T15620&type=commits))_
+- Cleo doctor flags an outdated macOS worktree addon before a detached lead fails its process identity check. _(provenance: [T15621](https://github.com/kryptobaseddev/cleo/search?q=T15621&type=commits))_
+- Cloud status separates connection health from replication readiness for the project and global stores. _(provenance: [T15624](https://github.com/kryptobaseddev/cleo/search?q=T15624&type=commits))_
+- A linked lead checkpoint can detect changes to other open PRs without a separate queue note. _(provenance: [T15627](https://github.com/kryptobaseddev/cleo/search?q=T15627&type=commits))_
+- Keep the remaining PRs and holds visible after a lead checkpoint merges. _(provenance: [T15631](https://github.com/kryptobaseddev/cleo/search?q=T15631&type=commits))_
+- Preserve written handoffs when computing a session debrief fails. _(provenance: [T15636](https://github.com/kryptobaseddev/cleo/search?q=T15636&type=commits))_
+- Show recent session STOP and HOLD instructions and explicit blockers in lead startup evidence. _(provenance: [T15637](https://github.com/kryptobaseddev/cleo/search?q=T15637&type=commits))_
+- Rehearse lead recovery after a clean end, a writer crash and a changed review. _(provenance: [T15653](https://github.com/kryptobaseddev/cleo/search?q=T15653&type=commits))_
+- The installed cleo command no longer mistakes its own launcher shell for the calling agent. _(provenance: [T15661](https://github.com/kryptobaseddev/cleo/search?q=T15661&type=commits), [T15662](https://github.com/kryptobaseddev/cleo/search?q=T15662&type=commits))_
+- Measure lead board recovery over 100 turns and refuse savings claims when required facts are lost. _(provenance: [T15672](https://github.com/kryptobaseddev/cleo/search?q=T15672&type=commits))_
+- Prioritize saved STOP and HOLD instructions over optional lead board hints. _(provenance: [T15681](https://github.com/kryptobaseddev/cleo/search?q=T15681&type=commits))_
+- Keep the plan and latest progress visible on long goal continuations. _(provenance: [T15711](https://github.com/kryptobaseddev/cleo/search?q=T15711&type=commits))_
+- Keep full Goal instructions readable when the Stop message overflows. _(provenance: [T15728](https://github.com/kryptobaseddev/cleo/search?q=T15728&type=commits))_
+- Keep the best memory matches when an agent asks for fewer results. _(provenance: [T15733](https://github.com/kryptobaseddev/cleo/search?q=T15733&type=commits))_
+- Avoid loading session handoff modules and MCP runtime on plain cleo update --note. _(provenance: [T15739](https://github.com/kryptobaseddev/cleo/search?q=T15739&type=commits))_
+- Shorten warm daemon socket path under 64 bytes, key run files per socket, and harden runtime dir checks. _(provenance: [T15741](https://github.com/kryptobaseddev/cleo/search?q=T15741&type=commits))_
+- Typed verification can recover after a squash or rebase merge, even when the original task worktree still exists. _(provenance: [T15751](https://github.com/kryptobaseddev/cleo/search?q=T15751&type=commits))_
+- Require independent no-PR review in strict mode, now the default for new projects. _(provenance: [T15832](https://github.com/kryptobaseddev/cleo/search?q=T15832&type=commits))_
+- Show which open PRs changed revision during lead recovery. _(provenance: [T15863](https://github.com/kryptobaseddev/cleo/search?q=T15863&type=commits))_
+- Keep STOP instructions visible when Cleo cannot check pull requests. _(provenance: [T15888](https://github.com/kryptobaseddev/cleo/search?q=T15888&type=commits))_
+- Point session-end restore commands to the actual snapshot in the backup directory. _(provenance: [T15892](https://github.com/kryptobaseddev/cleo/search?q=T15892&type=commits))_
+- Return passive lead evidence to Kimi and Antigravity on native SessionStart calls. _(provenance: [T15894](https://github.com/kryptobaseddev/cleo/search?q=T15894&type=commits))_
+- Keep project checks running for non-lead Kimi and Antigravity sessions. _(provenance: [T15897](https://github.com/kryptobaseddev/cleo/search?q=T15897&type=commits))_
+- Keep the latest STOP or HOLD line readable when spare space remains in a dense lead resume. _(provenance: [T15898](https://github.com/kryptobaseddev/cleo/search?q=T15898&type=commits))_
+- Register portable project restores from the destination even when the importing shell is outside a project. _(provenance: [T15899](https://github.com/kryptobaseddev/cleo/search?q=T15899&type=commits))_
+- Flag unread work on idle agents and reuse the project warning for up to ten seconds. _(provenance: [T14956](https://github.com/kryptobaseddev/cleo/search?q=T14956&type=commits))_
+- Reduce cold startup work for docs fetch, docs list, next and worktree list _(provenance: [T15800](https://github.com/kryptobaseddev/cleo/search?q=T15800&type=commits))_
+- Find a current document by its exact slug in memory find and docs query, even when the body search misses it. _(provenance: [T15580](https://github.com/kryptobaseddev/cleo/search?q=T15580&type=commits))_
+- readAvailableBytes takes injectable readers; its test no longer compares against a second live memory sample _(provenance: [T15182](https://github.com/kryptobaseddev/cleo/search?q=T15182&type=commits))_
+- Retain an ending session’s assignment history and recover lead checkpoints with a local readiness check. _(provenance: [T15617](https://github.com/kryptobaseddev/cleo/search?q=T15617&type=commits), [T15619](https://github.com/kryptobaseddev/cleo/search?q=T15619&type=commits))_
+- Resume and briefing --prs flag stale lead checkpoints and list PRs that merged, closed or changed head. Briefing --prs counts merges to the default branch since the checkpoint. Offline checks report unknown. _(provenance: [T15778](https://github.com/kryptobaseddev/cleo/search?q=T15778&type=commits))_
+- Check PR heads before saving a lead checkpoint, including every PR in a declared queue. _(provenance: [T15814](https://github.com/kryptobaseddev/cleo/search?q=T15814&type=commits))_
+- Refuse lead actions that name the wrong PR on save and recovery. Keep historical notes available and include short actions with all their holds in startup previews. _(provenance: [T15589](https://github.com/kryptobaseddev/cleo/search?q=T15589&type=commits))_
+- Append ordered task notes together, validate handoffs before ending a session and verify lead mailbox releases. _(provenance: [T15651](https://github.com/kryptobaseddev/cleo/search?q=T15651&type=commits), [T15664](https://github.com/kryptobaseddev/cleo/search?q=T15664&type=commits), [T15640](https://github.com/kryptobaseddev/cleo/search?q=T15640&type=commits))_
+- When a newer note displaces a lead checkpoint, keep the latest note and return the exact CLI and MCP history page. Do not restore the old action or allow cursor reuse. _(provenance: [T15605](https://github.com/kryptobaseddev/cleo/search?q=T15605&type=commits), [T15608](https://github.com/kryptobaseddev/cleo/search?q=T15608&type=commits))_
+- Withhold a saved lead action if another pull request has changed in the declared queue, even when the target revision is still open. _(provenance: [T15590](https://github.com/kryptobaseddev/cleo/search?q=T15590&type=commits))_
+- Keep PR root links, historical blockers and the local Orca lookup on passive lead startup. _(provenance: [T15635](https://github.com/kryptobaseddev/cleo/search?q=T15635&type=commits))_
+- Follow an old lesson citation via supersededBy in memory fetch. New owner and project replacements preserve the original text and link directly to the next lesson. _(provenance: [T15770](https://github.com/kryptobaseddev/cleo/search?q=T15770&type=commits), [T15771](https://github.com/kryptobaseddev/cleo/search?q=T15771&type=commits), [T15772](https://github.com/kryptobaseddev/cleo/search?q=T15772&type=commits))_
+- Decision supersede is safe in both stores, and lessons can be replaced or retired _(provenance: [T15658](https://github.com/kryptobaseddev/cleo/search?q=T15658&type=commits))_
+- Warn returning agents when another project root has a later note than the saved continuation. _(provenance: [T15593](https://github.com/kryptobaseddev/cleo/search?q=T15593&type=commits))_
+- Keep a writer’s ordered actions and changes visible in a compact briefing after an unrelated worker ends. _(provenance: [T15585](https://github.com/kryptobaseddev/cleo/search?q=T15585&type=commits))_
+- Surface partial lesson suggestions for questions in memory find and honor --include-partial on lesson searches. _(provenance: [T15579](https://github.com/kryptobaseddev/cleo/search?q=T15579&type=commits))_
+- Guide returning leads to the project board without a session ID. _(provenance: [T15595](https://github.com/kryptobaseddev/cleo/search?q=T15595&type=commits))_
+- Show why a task is paused on every board page, even when its lease still says active. _(provenance: [T15588](https://github.com/kryptobaseddev/cleo/search?q=T15588&type=commits))_
+- A plain cleo update --note no longer hides a task's saved lead handoff _(provenance: [T15639](https://github.com/kryptobaseddev/cleo/search?q=T15639&type=commits))_
+- Keep written steps and holds visible when automatic session recovery repeats the same activity. _(provenance: [T15587](https://github.com/kryptobaseddev/cleo/search?q=T15587&type=commits))_
+- cleo review packet reads a PR diff over GitHub's 20,000-line limit from local git _(provenance: [T15609](https://github.com/kryptobaseddev/cleo/search?q=T15609&type=commits))_
+- Use the first written step as the handoff hint when an agent repeats --next-action. _(provenance: [T14963](https://github.com/kryptobaseddev/cleo/search?q=T14963&type=commits))_
+- Prevent duplicate warm daemon starts and wait for supervised server descendants to exit _(provenance: [T15182](https://github.com/kryptobaseddev/cleo/search?q=T15182&type=commits))_
+- Recheck Orca retry reservations after unrelated SQLite writes and stabilize the real-process durability tests _(provenance: [T15182](https://github.com/kryptobaseddev/cleo/search?q=T15182&type=commits))_
+- Council ingest accepts large sectioned docs, records store skips, and counts numbered owner questions _(provenance: [T15239](https://github.com/kryptobaseddev/cleo/search?q=T15239&type=commits))_
+- Surface unchecked queue instructions and separate project source notes on passive lead reads _(provenance: [T15572](https://github.com/kryptobaseddev/cleo/search?q=T15572&type=commits))_
+- cleo session end now saves, releases, commits and reads back as one verified sequence, or names the step that failed and stays active _(provenance: [T15648](https://github.com/kryptobaseddev/cleo/search?q=T15648&type=commits))_
+- Keep unreported Orca retries visible and flag released workers still listed as active. _(provenance: [T15686](https://github.com/kryptobaseddev/cleo/search?q=T15686&type=commits))_
+- A STOP or HOLD in a task note stays on the lead board, briefing and resume until it is retired _(provenance: [T15688](https://github.com/kryptobaseddev/cleo/search?q=T15688&type=commits), [T15717](https://github.com/kryptobaseddev/cleo/search?q=T15717&type=commits))_
+- Run the Stop hook goal tick for projects using .cleo/goals or a .cleo/goal-store.json override, from any subdirectory, and never for the global ~/.cleo. _(provenance: [T15738](https://github.com/kryptobaseddev/cleo/search?q=T15738&type=commits))_
+- A stray word on cloud sync, push, pull, rotate or listen is refused before anything runs _(provenance: [T15764](https://github.com/kryptobaseddev/cleo/search?q=T15764&type=commits))_
+- Document projections keep their original deadline, coverage scans stop on timeout, and agent history reports the latest outcome even for events recorded in the same second. _(provenance: [T15852](https://github.com/kryptobaseddev/cleo/search?q=T15852&type=commits))_
+- Save owner questions before opening the dialog and show pending decisions on resume and the lead board after a crash. _(provenance: [T15872](https://github.com/kryptobaseddev/cleo/search?q=T15872&type=commits))_
+- Distinguish an unbound AgentMBX mailbox from an empty inbox on resume _(provenance: [T15880](https://github.com/kryptobaseddev/cleo/search?q=T15880&type=commits))_
+- Refresh the displayed cloud age on unchanged lead board checks. _(provenance: [T15881](https://github.com/kryptobaseddev/cleo/search?q=T15881&type=commits))_
+- Show the last successful project sync separately from the last data transfer on lead recovery. _(provenance: [T15882](https://github.com/kryptobaseddev/cleo/search?q=T15882&type=commits))_
+- Reject invalid or unheld lead mailboxes before allocating a worker or its worktree. _(provenance: [T15887](https://github.com/kryptobaseddev/cleo/search?q=T15887&type=commits))_
+- Explicit claim renewal requires the stored agent identity, even within one session _(provenance: [T15889](https://github.com/kryptobaseddev/cleo/search?q=T15889&type=commits))_
+- Isolate the AgentMBX benchmark from the parent Claude configuration directory _(provenance: [T15890](https://github.com/kryptobaseddev/cleo/search?q=T15890&type=commits))_
+- AgentMBX sends refuse only a proven duplicate role holder and coalesce in-flight guard checks per client or transport _(provenance: [T15893](https://github.com/kryptobaseddev/cleo/search?q=T15893&type=commits))_
+- Show a hidden restart warning and its exact note lookup when the passive lead board is full. _(provenance: [T15901](https://github.com/kryptobaseddev/cleo/search?q=T15901&type=commits))_
+- Distinguish remembered work from current task ownership when resuming a session. _(provenance: [T15902](https://github.com/kryptobaseddev/cleo/search?q=T15902&type=commits))_
+- Link memory, LLM and service subcommands to their operations in the tool tree. _(provenance: [T15904](https://github.com/kryptobaseddev/cleo/search?q=T15904&type=commits))_
+- Recover an expired lease from an ended session on a normal claim _(provenance: [T15905](https://github.com/kryptobaseddev/cleo/search?q=T15905&type=commits))_
+- Resume and briefing name crashed sessions, their unfinished tasks and the adopt command after the lead ended normally. _(provenance: [T15912](https://github.com/kryptobaseddev/cleo/search?q=T15912&type=commits))_
+- Keep a large queue of GitHub retries from stalling task completion after merge _(provenance: [T15915](https://github.com/kryptobaseddev/cleo/search?q=T15915&type=commits))_
+- Lead resume keeps the saved next action and every hold on a dense project: long notes are shortened or withheld with a count and their exact read command, and a moved, unreadable or unknown PR is marked with its saved and current head instead of hiding the handoff. A drifted checkpoint names what changed, and a passive reader of an ambiguous old direction is told which lead can settle it. A STOP or HOLD inside a long line is quoted from its own sentence, with the rules on the lines after it, and resume, board and briefing warn beside the saved action when any hold is cut or left out. _(provenance: [T15916](https://github.com/kryptobaseddev/cleo/search?q=T15916&type=commits))_
+- Take over a task from a killed holder without waiting for its lease to expire. _(provenance: [T15922](https://github.com/kryptobaseddev/cleo/search?q=T15922&type=commits))_
+- The scheduled cleo maintain works outside a project, a sandbox CLEO_HOME can no longer replace the owner's scheduler unit, and a unit that was changed or stopped working is reported. _(provenance: [T15926](https://github.com/kryptobaseddev/cleo/search?q=T15926&type=commits))_
+- Replace a writer lease at once when its holder was killed or its pid was reused. _(provenance: [T15932](https://github.com/kryptobaseddev/cleo/search?q=T15932&type=commits))_
+- a damaged cleo.db is no longer replaced by an emptier one while the command reports success; commands stop with E_DB_CORRUPT until cleo doctor repair-store runs _(provenance: [T15933](https://github.com/kryptobaseddev/cleo/search?q=T15933&type=commits))_
+- a damaged cleo.db that another process still has open is reported as damaged, with the holder and what to close before cleo doctor repair-store _(provenance: [T15933](https://github.com/kryptobaseddev/cleo/search?q=T15933&type=commits))_
+- Free the spawn slot of a worker that was killed, within five minutes. _(provenance: [T15947](https://github.com/kryptobaseddev/cleo/search?q=T15947&type=commits))_
+- After an upgrade from 2026.12.19, a saved lead handoff is never shown as current on any read. It says what a live check covered and asks for a new checkpoint. _(provenance: [T15980](https://github.com/kryptobaseddev/cleo/search?q=T15980&type=commits))_
+- On a store written by 2026.12.19, a plain shell that gives only the lead's agent name no longer takes the session from a lead that still runs in another process: it is refused with that process id. With no other recorded process alive it gets the session, as before. _(provenance: [T16018](https://github.com/kryptobaseddev/cleo/search?q=T16018&type=commits))_
+- The installed cleo lets a lead or worker that calls it directly keep writing while ps hangs or fails. Its launcher now tells the CLI which process called it. _(provenance: [T16024](https://github.com/kryptobaseddev/cleo/search?q=T16024&type=commits))_
+- cleo session job list no longer shows the command or restart hint of a job on hold; it shows the hold, its reason and the command that lifts it _(provenance: [T16039](https://github.com/kryptobaseddev/cleo/search?q=T16039&type=commits))_
+
+### BREAKING CHANGES
+
+- Unfiltered cleo memory find searches for patterns and learnings now return ranked hits in data.results and mark partial matches. _(provenance: [T15659](https://github.com/kryptobaseddev/cleo/search?q=T15659&type=commits); [#3519](https://github.com/kryptobaseddev/cleo/pull/3519))_
+
+  Migration:
+
+  For --type pattern and --type learning, read data.results instead of data.patterns or data.learnings. Add --exact-only to keep the previous keys and full records. Searches with --pattern-type, --min-confidence or --actionable retain their existing output.
+
 ## [2026.12.19] (2026-12-23)
 
 ### Added
