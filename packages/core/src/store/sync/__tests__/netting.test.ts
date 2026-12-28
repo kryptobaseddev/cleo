@@ -294,6 +294,24 @@ describe('netTransaction: per uid across local keys (T13035)', () => {
     ]);
   });
 
+  it('a row that takes the local key another one leaves in the same transaction stays its own (T16294)', () => {
+    const r = netTransaction(
+      [
+        ac('D', '["a"]', { u: 'one', b: { id: 'a', text: 'a' } }),
+        ac('D', '["b"]', { u: 'two', b: { id: 'b', text: 'b' } }),
+        ac('I', '["b"]', { u: 'one', a: { id: 'b', text: 'b' } }),
+        ac('I', '["c"]', { u: null, a: { id: 'c', text: 'c' } }),
+        ac('K', '["c"]', { u: null, nu: 'two' }),
+      ],
+      facts([], ['one', 'two']),
+      { keyColumns: (t) => (t === A ? ['id'] : []) },
+    );
+    expect(strip(r.ops)).toEqual([
+      { t: A, u: 'one', o: 'U', a: { text: 'b' }, b: { text: 'a' } },
+      { t: A, u: 'two', o: 'U', a: { text: 'c' }, b: { text: 'b' } },
+    ]);
+  });
+
   it('a relink whose insert takes the uid from the fill (K NULL → X) also nets to one U', () => {
     const r = netTransaction(
       [

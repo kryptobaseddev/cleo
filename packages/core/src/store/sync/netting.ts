@@ -317,6 +317,22 @@ export function subtractIntents(ops: readonly DraftOp[]): DraftOp[] {
 }
 
 /**
+ * One local key's drafts, cut after each delete when the key passed to a row of
+ * another uid (T16294): each part is a row of its own. A chain with a real
+ * re-key stays whole, since its uid changes along it.
+ */
+function rowsOf(chain: DraftOp[]): DraftOp[][] {
+  const uids = new Set(chain.map((d) => (d.o === 'K' ? d.nu : d.u)).filter((u) => u != null));
+  if (uids.size < 2 || chain.some((d) => d.o === 'K' && d.u !== null)) return [chain];
+  const parts: DraftOp[][] = [[]];
+  for (const d of chain) {
+    if (parts.at(-1)?.at(-1)?.o === 'D') parts.push([]);
+    parts.at(-1)?.push(d);
+  }
+  return parts;
+}
+
+/**
  * Chain drafts per (table, rk), then merge the chains that carry the same
  * single uid (§2.4 nets per uid; T13035). A chain's uid is its one non-NULL
  * uid, counting a fill's K(NULL → y) as y. A chain with a real re-key (a K
@@ -336,7 +352,7 @@ function chainsOf(drafts: readonly DraftOp[]): DraftOp[][] {
   }
   const out: DraftOp[][] = [];
   const byUid = new Map<string, DraftOp[]>();
-  for (const chain of byRk.values()) {
+  for (const chain of [...byRk.values()].flatMap(rowsOf)) {
     const rekeys = chain.some((d) => d.o === 'K' && d.u !== null);
     const uids = new Set<string>();
     for (const d of chain) {
