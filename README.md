@@ -6,8 +6,7 @@
   <a href="https://cleocode.dev"><b>cleocode.dev</b></a> &nbsp;|&nbsp;
   <a href="#install">Install</a> &nbsp;|&nbsp;
   <a href="#your-first-task">Your first task</a> &nbsp;|&nbsp;
-  <a href="docs">Docs</a> &nbsp;|&nbsp;
-  <a href="https://agentmbx.com">AgentMBX</a>
+  <a href="docs">Docs</a>
 </p>
 
 <p align="center">
