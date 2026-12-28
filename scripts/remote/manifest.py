@@ -59,7 +59,7 @@ manifest = {
     "vitestReportSha256": sha256(results / "vitest.json"),
     "phases": (text(results / "phases.txt") or "").splitlines(),
     "fatal": text(results / "fatal.txt"),
-    "runner": {name: sha256(job / name) for name in ("host.sh", "vm.sh", "manifest.py")},
+    "runner": {name: sha256(job / name) for name in ("host.sh", "slots.py", "vm.sh", "manifest.py")},
     "vm": {"name": vm, "memGiB": spec.get("MEM_GIB"), "cpus": spec.get("CPUS"), "deleted": deleted == "true"},
     "commitRemoved": not (job / "private.git").exists(),
     "exitCode": code,

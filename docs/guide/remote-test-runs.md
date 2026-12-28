@@ -12,8 +12,9 @@ scripts/remote/run --help                                                       
 ```
 
 The command waits, prints the result and exits with it: 0 every step passed, 1 a step failed, 2 usage
-error, 3 the commit did not reach the host, 75 the host's CI needed the room (run it again), 124 over
+error, 3 the job did not reach the host, 4 the result could not be fetched (ask again with `wait`), 75 the host's CI needed the room (run it again), 124 over
 45 minutes. `--no-wait` returns at once; `scripts/remote/run wait <job>` collects the result later.
+When a waiting command is stopped, the job goes on and keeps its place: use `wait` again.
 `scripts/remote/run capacity` shows whether each host would start a job now.
 
 ## Results
@@ -30,21 +31,64 @@ repository, the form a `test-run:` evidence atom reads. CLEO checks that report,
 
 ## Private commits
 
-A commit GitHub does not have goes only to the host, into a repository of that one job. It is deleted
-when the job ends, and its build output is never cached. The logs are deleted from the host once
-`run` or `run wait` has fetched them; a job nobody waits for is swept after 7 days, on the next run.
+A commit GitHub does not have goes only to the host, into a repository of that one job. The job's folder
+is in the memory of the host, so a restart clears it. The commit is deleted when the job ends, and its
+build output is never stored for later jobs.
+
+Logs quote code, so they go too: right after `run` or `run wait` has a complete, readable copy. If that
+never happens, the host removes the folder by itself. A timer of the job checks every minute whether a
+process of the job still lives:
+
+| What happened | When the host removes everything |
+|---|---|
+| The push or the start failed | at once, by the command; after 15 minutes if the command was killed |
+| The job was killed on the host | within about a minute |
+| Nobody fetched the result | 2 hours after the job ended |
 
 ## Sharing the hosts
 
-The queue, the slots and the limits belong to the hosts and are shared with other projects and with
-their CI, which goes first. A run waits for its turn; the wait does not count against the 45 minutes.
-More than 8 GiB (`--mem`) takes both slots of a host, so use it only when 8 GiB is not enough.
+The first host in the list is the default; a job waits for its turn there. Another host is used only with
+`--host`. The host's CI goes first everywhere: when it needs the room, a run is stopped with exit 75.
+Waiting for a turn never counts against the 45 minutes.
 
-## Setting up a host
+A host works in one of two ways:
 
-Host addresses are not in this repository. They come from `GCI_HOSTS="name=user@address=..."` in the
-file `$CLEO_REMOTE_CONFIG` names. Each host needs `/srv/cleo` with `mirror.git` (a bare mirror of the
-public repository: branches and pull request heads, `gc.auto=0`), empty `cache` and `jobs` folders,
-and `host.env` with `VM_IMAGE`, `AGENT_LOCK`, `CAPACITY_COMMAND` and, where the host has a queue
-program, `QUEUE_PROGRAM` and `QUEUE_DIR`. The scripts travel with every job, so there is nothing to
-update on the host.
+- **Shared queue.** The slot, its lock and its limits belong to other projects too. A run takes one place
+  in their queue, and a slot has 8 GiB.
+- **Own slots** (`OWN_SLOTS` in `host.env`). CLEO has its own locks and up to `OWN_SLOTS` machines at a
+  time. One starts only when all of this holds: a slot is free, at most `ADMIT_MAX_CI_VMS` CI machines run,
+  the memory limits of all machines together stay within `TOTAL_LIMIT_GIB`, at least `START_FREE_GIB`
+  stay free, and no job of the shared slot waits for the host. When CI grows past the total or free memory
+  falls below `WATCHDOG_MIN_AVAIL_GIB`, the newest CLEO machine is stopped. A job whose build is already
+  stored may pass jobs that came up to 10 minutes earlier.
+
+## Stored downloads and builds
+
+A job sees the host's `cache` folder read-only; what it writes there stays in its own machine. The host
+stores the build of a public commit before any test or command of the job runs. Native addons are stored
+only from commits on `main`, and only a plain `--build` or `--typecheck` of a commit on `main` can add
+downloads. So nothing a test, a command or a pull request does can reach a job of another commit.
+
+## Setting up
+
+The addresses are not in this repository. Put them in `~/.config/cleo/remote.env`, or in the file
+`$CLEO_REMOTE_CONFIG` names:
+
+```bash
+CLEO_REMOTE_HOSTS="name=user@address other=user@address"
+```
+
+Each host needs `/srv/cleo` with `mirror.git` (a bare mirror of the public repository: branches and pull
+request heads, `gc.auto=0`), empty `cache` and `jobs` folders, and `host.env`. The scripts travel with
+every job, so there is nothing else to install or update. `host.env` sets:
+
+| Name | Meaning |
+|---|---|
+| `VM_IMAGE` | image of the machine |
+| `AGENT_LOCK` | lock file of the slot shared with other projects |
+| `CAPACITY_COMMAND` | prints whether the shared queue would start a job now |
+| `QUEUE_PROGRAM`, `QUEUE_DIR`, `MAX_AGENT_VMS` | the shared queue, where the host has a queue program |
+| `ADMIT_MIN_AVAIL_GIB`, `ADMIT_MAX_CI_VMS` | shared slot without a queue program: free memory needed, and CI machines allowed, at the start |
+| `WATCHDOG_MIN_AVAIL_GIB` | a run is stopped when less memory is free (0: never) |
+| `QEMU_OOM_SCORE_ADJ` | above 0: the kernel ends our machine before CI's when memory runs out |
+| `OWN_SLOTS`, `SLOT_MEM_GIB`, `TOTAL_LIMIT_GIB`, `START_FREE_GIB` | own slots, see above |

@@ -2,8 +2,10 @@
 # Runs inside the job VM as root and follows the Linux jobs of .github/workflows/ci.yml: native
 # addons, frozen install, build, then the requested steps as the unprivileged user "runner".
 # Every step leaves <name>.log and <name>.exit in /root/results.
+# "prepare" ends with the build, "steps" runs the tests and the command; the host stores the build
+# output in between. /cache is a private layer over the host's read-only cache.
 set -uo pipefail
-SOURCE=${1:?repository} PUBLIC=${2:?public 0|1}
+PHASE=${1:?prepare|steps} SOURCE=${2:?repository} NATIVE=${3:?key of the native addons}
 JOB=/root/job OUT=/root/results
 W=/home/runner/work/cleo/cleo
 spec() { sed -n "s/^$1=//p" "$JOB/spec.env" | head -1; }
@@ -23,21 +25,29 @@ step() { # step <name> <shell>
   return "$rc"
 }
 must() { step "$@" || { tail -40 "$OUT/$1.log"; fatal "$1 failed"; }; }
-# Public build output only, and only complete: write beside the target, then rename.
-keep() { # keep <cache file> <paths...>
-  local to=$1; shift
-  [ "$PUBLIC" = 1 ] || return 0
-  as_runner "p=\$(mktemp '$to.XXXXXX') && tar czf \"\$p\" $* && mv \"\$p\" '$to' || rm -f \"\$p\""
+keep() { # keep <outbox file> <tar arguments...>
+  local to=/home/runner/outbox/$1; shift
+  as_runner "tar czf $to.part $* && mv $to.part $to" || echo "not kept for later jobs: $to"
+}
+NODE=none PNPM=none
+versions() {
+  NODE=$(jq -r '.engines.node' "$W/package.json" | tr -d '>=^~ ')
+  PNPM=$(jq -r '.packageManager' "$W/package.json" | sed 's/^pnpm@//; s/+.*//')
+  [[ "$NODE" =~ ^[0-9.]+$ && "$PNPM" =~ ^[0-9.]+$ ]] || fatal "no exact node or pnpm version"
 }
 
+prepare() {
 id runner >/dev/null 2>&1 || useradd -m -s /bin/bash runner
+if [ -d /cache-ro ]; then
+  mkdir -p /cache /var/cache-layer/new /var/cache-layer/work
+  mount -t overlay overlay -o lowerdir=/cache-ro,upperdir=/var/cache-layer/new,workdir=/var/cache-layer/work /cache || fatal "no cache layer"
+fi
 chown runner: /cache
-install -d -o runner -g runner /home/runner/work /home/runner/work/cleo /cache/native /cache/build
+install -d -o runner -g runner /home/runner/work /home/runner/work/cleo /home/runner/outbox
 git config --system --add safe.directory "$SOURCE"
 git config --system --add safe.directory /srv/cleo/mirror.git
 git config --system user.name "CLEO remote run"
 git config --system user.email "remote-run@example.invalid"
-NODE=none PNPM=none
 
 # 1. The exact commit.
 runuser -u runner -- git clone -q --shared --no-checkout "$SOURCE" "$W" \
@@ -46,10 +56,8 @@ runuser -u runner -- git -C "$W" rev-parse --verify HEAD > "$OUT/tree-sha.txt"
 [ "$(cat "$OUT/tree-sha.txt")" = "$SHA" ] || fatal "wrong commit"
 
 # 2. The tools CI uses, each fetched once and checked against its published checksum.
-NODE=$(jq -r '.engines.node' "$W/package.json" | tr -d '>=^~ ')
-PNPM=$(jq -r '.packageManager' "$W/package.json" | sed 's/^pnpm@//; s/+.*//')
+versions
 RG=14.1.1
-[[ "$NODE" =~ ^[0-9.]+$ && "$PNPM" =~ ^[0-9.]+$ ]] || fatal "no exact node or pnpm version"
 if [ ! -d "/cache/node-$NODE" ]; then
   t=$(mktemp -d /cache/tmp.XXXXXX); n=node-v$NODE-linux-x64.tar.xz
   (cd "$t" && curl -fsSLO "https://nodejs.org/dist/v$NODE/$n" && curl -fsSLO "https://nodejs.org/dist/v$NODE/SHASUMS256.txt" \
@@ -70,15 +78,14 @@ fi
 need_build=0
 if [ "$BUILD" = 1 ] || [ -s "$JOB/test.txt" ] || [ -s "$JOB/cmd.sh" ]; then need_build=1; fi
 if [ "$need_build" = 1 ]; then
-  key=$(as_runner "node scripts/native-source-hash.mjs worktree && node scripts/native-source-hash.mjs cant" | sha256sum | cut -c1-40)
-  native=/cache/native/$key.tgz
+  native=/cache/native/$NATIVE.tgz
   if [ -f "$native" ]; then
     must native "tar xzf $native"
   else
     must rust "curl --proto '=https' --tlsv1.2 -fsSL https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain none && rustup toolchain install"
     must native "cargo build --release -p worktree-napi && cp target/release/libworktree_napi.so crates/worktree-napi/worktree-napi.linux-x64-gnu.node \
       && pnpm --filter @cleocode/cant run build:napi"
-    keep "$native" crates/worktree-napi/worktree-napi.linux-x64-gnu.node packages/cant/napi
+    keep native.tgz crates/worktree-napi/worktree-napi.linux-x64-gnu.node packages/cant/napi
   fi
 fi
 must install "pnpm install --frozen-lockfile --prefer-offline"
@@ -98,9 +105,13 @@ if [ "$need_build" = 1 ]; then
     must build "pnpm run build"
     as_runner "{ git ls-files --others --ignored --exclude-standard --directory; git ls-files --others --exclude-standard; } \
       | grep -vE '(^|/)node_modules/?\$' | grep -vE '^target/?\$' | sort -u > /tmp/build-output.list"
-    keep "$built" -T /tmp/build-output.list
+    keep build.tgz -T /tmp/build-output.list
   fi
 fi
+}
+
+steps() {
+versions
 if [ -s "$JOB/test.txt" ]; then
   must studio-types "pnpm --filter @cleocode/studio exec svelte-kit sync"
   files=$(tr '\n' ' ' < "$JOB/test.txt")
@@ -121,3 +132,6 @@ fi
 # 5. Tracked files a step changed, so a result never hides an edited tree.
 runuser -u runner -- git -C "$W" status --porcelain --untracked-files=no > "$OUT/tracked-changes.txt"
 for f in "$OUT"/*.exit; do [ "$(cat "$f")" = 0 ] || exit 1; done
+}
+
+case "$PHASE" in prepare) prepare ;; steps) steps ;; *) exit 2 ;; esac
