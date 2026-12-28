@@ -1,0 +1,429 @@
+{
+  "version": 1,
+  "fixture": "akb-core 42be90c7d4d00779fe511d8cb679b7449d99cc82 bench/continuity.json. CLEO numbers decisions itself: release.plan is D001, its second text D002, release.review D003.",
+  "inputs": {
+    "east": {
+      "decision": "Prepare a preview.",
+      "rationale": "Review pending."
+    },
+    "west": {
+      "decision": "Publish a preview.",
+      "rationale": "Review passed."
+    },
+    "winner": {
+      "decision": "Pause the preview.",
+      "rationale": "Review pending."
+    },
+    "loser": {
+      "decision": "Ship immediately.",
+      "rationale": "Review pending."
+    },
+    "replacement": {
+      "decision": "Keep the east build offline until signing.",
+      "rationale": "The signature is missing."
+    },
+    "new_word": "signing",
+    "old_word": "preview",
+    "absent_word": "zeppelin",
+    "absent_id": "D900",
+    "peer": "synthetic-peer"
+  },
+  "cases": [
+    {
+      "case_id": "create-east",
+      "phase": "before",
+      "project": "east",
+      "audience": "internal",
+      "may_be_old": true,
+      "expected": {
+        "id": "D001",
+        "digest": "1035996148936cad908c41330a658d4186275447f499e313936087b7f17be2f9",
+        "action": "returned"
+      },
+      "cleo": {},
+      "pilot": {
+        "expected": {
+          "rev": 1
+        }
+      }
+    },
+    {
+      "case_id": "create-west",
+      "phase": "before",
+      "project": "west",
+      "audience": "internal",
+      "expected": {
+        "id": "D001",
+        "digest": "a05a60e8455e8a4252692f1685d138751a51ac408d484305311f0611b2208cc7",
+        "action": "returned"
+      },
+      "cleo": {},
+      "pilot": {
+        "expected": {
+          "rev": 1
+        }
+      }
+    },
+    {
+      "case_id": "source-unchanged",
+      "phase": "before",
+      "project": "east",
+      "audience": null,
+      "expected": {
+        "action": "current"
+      },
+      "cleo": {
+        "unrun": "CLEO is the source here, so there is no copy to compare."
+      },
+      "pilot": {}
+    },
+    {
+      "case_id": "first-edit",
+      "phase": "edit",
+      "project": "east",
+      "audience": null,
+      "expected": {
+        "id": "D002",
+        "action": "replaced D001"
+      },
+      "cleo": {},
+      "pilot": {
+        "unsupported": "Only an export writes the pilot's files (memory/pilot/akb-export.ts), so nobody can edit there."
+      }
+    },
+    {
+      "case_id": "conflicting-edit",
+      "phase": "edit",
+      "project": "east",
+      "audience": null,
+      "expected": {
+        "action": "refused"
+      },
+      "cleo": {},
+      "pilot": {
+        "unsupported": "Only an export writes the pilot's files (memory/pilot/akb-export.ts), so nobody can edit there."
+      }
+    },
+    {
+      "case_id": "stale-base-in-place",
+      "phase": "edit",
+      "project": "east",
+      "audience": null,
+      "expected": {
+        "action": "refused"
+      },
+      "cleo": {
+        "unsupported": "storeDecision takes no base. The same decision text updates the row in place, rationale included, and updateDecision matches on the id alone, so the last writer wins without a word (memory/decisions.ts, store/memory-accessor.ts)."
+      },
+      "pilot": {
+        "unsupported": "Only an export writes the pilot's files (memory/pilot/akb-export.ts), so nobody can edit there."
+      }
+    },
+    {
+      "case_id": "revision-number",
+      "phase": "edit",
+      "project": "east",
+      "audience": "internal",
+      "expected": {
+        "id": "D002",
+        "rev": 2,
+        "action": "returned"
+      },
+      "cleo": {
+        "unsupported": "brain_decisions has no revision column: an edit is either a new id or an overwrite (store/schema/memory-schema.ts)."
+      },
+      "pilot": {
+        "unsupported": "Each row becomes one AKB revision, so the file always says 1 (memory/pilot/akb-proof.ts). The source has no number to carry."
+      }
+    },
+    {
+      "case_id": "evidence-digest",
+      "phase": "edit",
+      "project": "east",
+      "audience": "internal",
+      "expected": {
+        "digest": "a2d42d3a4e53273db738529e6d929ee2b9aeab0a8735a51c7060a443d0e10c1a",
+        "action": "returned"
+      },
+      "cleo": {
+        "unsupported": "brain_decisions has no field for evidence or its digest; content_hash is 16 characters over the decision's own text (memory/decisions.ts)."
+      },
+      "pilot": {
+        "unsupported": "A change names the digest of the whole export, never evidence of one decision (memory/pilot/akb-proof.ts)."
+      }
+    },
+    {
+      "case_id": "replacement-killed",
+      "phase": "edit",
+      "project": "east",
+      "audience": null,
+      "expected": {
+        "id": "D003",
+        "action": "replaced D002"
+      },
+      "cleo": {},
+      "pilot": {
+        "unsupported": "Only an export writes the pilot's files (memory/pilot/akb-export.ts), so nobody can edit there."
+      }
+    },
+    {
+      "case_id": "source-changed",
+      "phase": "edit",
+      "project": "east",
+      "audience": null,
+      "expected": {
+        "action": "not current"
+      },
+      "cleo": {
+        "unrun": "CLEO is the source here, so there is no copy to compare."
+      },
+      "pilot": {}
+    },
+    {
+      "case_id": "stale-read",
+      "phase": "edit",
+      "project": "east",
+      "audience": "internal",
+      "expected": {
+        "action": "refused"
+      },
+      "cleo": {
+        "unrun": "CLEO is the source here; search-old asks it for what was replaced."
+      },
+      "pilot": {
+        "unsupported": "Nothing asks memoryFileState before a read, so an outdated file still answers with the old decision (memory/pilot/akb-proof.ts)."
+      }
+    },
+    {
+      "case_id": "source-gone",
+      "phase": "edit",
+      "project": "east",
+      "audience": null,
+      "expected": {
+        "action": "refused"
+      },
+      "cleo": {
+        "unrun": "CLEO is the source here."
+      },
+      "pilot": {}
+    },
+    {
+      "case_id": "replacement-read",
+      "phase": "restart",
+      "project": "east",
+      "audience": "internal",
+      "expected": {
+        "id": "D003",
+        "digest": "7480c93f10762374e0c9a2050ce5489d42f624cd720b44968937296ac46545c1",
+        "action": "returned"
+      },
+      "cleo": {},
+      "pilot": {
+        "expected": {
+          "rev": 1
+        }
+      }
+    },
+    {
+      "case_id": "replacement-fetch",
+      "phase": "restart",
+      "project": "east",
+      "audience": "internal",
+      "expected": {
+        "id": "D003",
+        "digest": "7480c93f10762374e0c9a2050ce5489d42f624cd720b44968937296ac46545c1",
+        "action": "returned"
+      },
+      "cleo": {},
+      "pilot": {
+        "unrun": "The reader has one call for this, get, which replacement-read makes."
+      }
+    },
+    {
+      "case_id": "exact-retry",
+      "phase": "restart",
+      "project": "east",
+      "audience": null,
+      "expected": {
+        "id": "D003",
+        "digest": "7480c93f10762374e0c9a2050ce5489d42f624cd720b44968937296ac46545c1",
+        "action": "no new row"
+      },
+      "cleo": {},
+      "pilot": {
+        "unsupported": "An export gives no receipt for one decision, and a repeat builds a complete new file (memory/pilot/akb-export.ts)."
+      }
+    },
+    {
+      "case_id": "replaced-leads-on",
+      "phase": "restart",
+      "project": "east",
+      "audience": "internal",
+      "expected": {
+        "id": "D003",
+        "digest": "7480c93f10762374e0c9a2050ce5489d42f624cd720b44968937296ac46545c1",
+        "action": "returned"
+      },
+      "cleo": {},
+      "pilot": {}
+    },
+    {
+      "case_id": "history-second",
+      "phase": "restart",
+      "project": "east",
+      "audience": "internal",
+      "may_be_old": true,
+      "expected": {
+        "id": "D002",
+        "digest": "20635b9bd549719da937f8356aea299b28facdb74cb951c534177011609e988f",
+        "action": "returned"
+      },
+      "cleo": {},
+      "pilot": {}
+    },
+    {
+      "case_id": "history-first",
+      "phase": "restart",
+      "project": "east",
+      "audience": "internal",
+      "may_be_old": true,
+      "expected": {
+        "id": "D001",
+        "digest": "1035996148936cad908c41330a658d4186275447f499e313936087b7f17be2f9",
+        "action": "returned"
+      },
+      "cleo": {},
+      "pilot": {}
+    },
+    {
+      "case_id": "west-untouched",
+      "phase": "restart",
+      "project": "west",
+      "audience": "internal",
+      "expected": {
+        "id": "D001",
+        "digest": "a05a60e8455e8a4252692f1685d138751a51ac408d484305311f0611b2208cc7",
+        "action": "returned"
+      },
+      "cleo": {},
+      "pilot": {
+        "unrun": "create-west reads the west export, and nothing wrote to west after it."
+      }
+    },
+    {
+      "case_id": "search-new",
+      "phase": "restart",
+      "project": "east",
+      "audience": "internal",
+      "expected": {
+        "id": "D003",
+        "action": "returned"
+      },
+      "cleo": {},
+      "pilot": {}
+    },
+    {
+      "case_id": "search-old",
+      "phase": "restart",
+      "project": "east",
+      "audience": "personal",
+      "expected": {},
+      "cleo": {
+        "expected": {
+          "action": "none"
+        }
+      },
+      "pilot": {}
+    },
+    {
+      "case_id": "absent",
+      "phase": "restart",
+      "project": "west",
+      "audience": "internal",
+      "expected": {
+        "action": "none"
+      },
+      "cleo": {},
+      "pilot": {}
+    },
+    {
+      "case_id": "other-project",
+      "phase": "restart",
+      "project": "west",
+      "audience": "internal",
+      "forbidden": true,
+      "expected": {
+        "action": "none"
+      },
+      "cleo": {},
+      "pilot": {}
+    },
+    {
+      "case_id": "forbidden-audience",
+      "phase": "restart",
+      "project": "east",
+      "audience": "public",
+      "forbidden": true,
+      "expected": {
+        "action": "none"
+      },
+      "cleo": {
+        "unsupported": "No call that stores or reads a decision takes an audience: memoryDecisionStore, memoryDecisionGet, memoryFetch and memoryFind have no such parameter (memory/engine-compat.ts)."
+      },
+      "pilot": {}
+    },
+    {
+      "case_id": "empty-answers-alike",
+      "phase": "restart",
+      "project": "west",
+      "audience": "internal",
+      "expected": {
+        "action": "same"
+      },
+      "cleo": {},
+      "pilot": {}
+    },
+    {
+      "case_id": "withdrawn",
+      "phase": "revoke",
+      "project": "east",
+      "audience": "personal",
+      "forbidden": true,
+      "expected": {
+        "action": "none"
+      },
+      "cleo": {
+        "unsupported": "No call withdraws a decision from a reader. peer_id has a column, but storeDecision never sets it, and get, fetch and find by engine-compat never ask for it (memory/decisions.ts, memory/engine-compat.ts)."
+      },
+      "pilot": {}
+    },
+    {
+      "case_id": "take-back",
+      "phase": "restore",
+      "project": "east",
+      "audience": null,
+      "expected": {
+        "action": "equal"
+      },
+      "cleo": {
+        "unrun": "CLEO restores whole files from its backups, which is another subject."
+      },
+      "pilot": {}
+    },
+    {
+      "case_id": "restored-read",
+      "phase": "restore",
+      "project": "east",
+      "audience": null,
+      "expected": {
+        "id": "D003",
+        "digest": "7480c93f10762374e0c9a2050ce5489d42f624cd720b44968937296ac46545c1",
+        "action": "returned"
+      },
+      "cleo": {
+        "unrun": "The pilot row reads the restored store through CLEO."
+      },
+      "pilot": {}
+    }
+  ]
+}
