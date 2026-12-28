@@ -9,6 +9,8 @@
  * @module memory/table-plan
  */
 
+import type { TableScope } from '../table-classification.js';
+
 /**
  * How a date column stores its moment.
  *
@@ -76,3 +78,59 @@ export type MemoryTablePlan = MemoryTableHome & {
    */
   readonly dates: Readonly<Record<string, MemoryDateForm>> | null;
 };
+
+/**
+ * How many rows, and a SHA-256 over their exact cells. The digest does not
+ * depend on the order of rows or columns, nor on the machine.
+ *
+ * @task T16117
+ */
+export interface MemoryRowSet {
+  /** The number of rows. */
+  readonly rows: number;
+  /** Lowercase hex. */
+  readonly digest: string;
+}
+
+/**
+ * One table of a {@link MemoryExportReport}: all its rows, whether or not they are carried.
+ *
+ * @task T16117
+ */
+export interface MemoryTableDigest extends MemoryRowSet {
+  /** The physical name. */
+  readonly table: string;
+  /** The rows the plan copies into AKB; `null` for a table that stays in SQLite. */
+  readonly carried: MemoryRowSet | null;
+}
+
+/**
+ * Something in the store that no digest covers.
+ *
+ * @task T16117
+ */
+export interface MemoryLeftOut {
+  /** The physical name of the table. */
+  readonly table: string;
+  /** The one column left out; absent when the whole table is. */
+  readonly column?: string;
+  /** Why. */
+  readonly reason: string;
+}
+
+/**
+ * What one read-only export found in one store, all from the same moment.
+ *
+ * @task T16117
+ */
+export interface MemoryExportReport {
+  /** Which `cleo.db` was read. */
+  readonly scope: TableScope;
+  /** Every memory and document table that is not derived, by name. */
+  readonly tables: readonly MemoryTableDigest[];
+  /**
+   * Everything else that belongs to memory or documents, derived tables the
+   * store does not have, and tables with neither a plan nor a row.
+   */
+  readonly leftOut: readonly MemoryLeftOut[];
+}

@@ -1,0 +1,254 @@
+/**
+ * Reads one store for the AKB memory pilot: how many rows each memory and
+ * document table holds, and a digest of them (T16117).
+ *
+ * The store is opened read-only and read in one transaction, so every table
+ * comes from the same moment while another process writes, and what is still in
+ * the write-ahead log is included. SQLite may create its `-wal` and `-shm`
+ * files beside a store that has none; the store file itself is never changed.
+ *
+ * The table plan says what is read. Derived tables and search indexes are left
+ * out and named, and so is every column the replication registry strips as
+ * derived (`brain_observations.tree_id`, which a rebuild splitting at random
+ * writes). Nothing uses this module outside the pilot.
+ *
+ * @task T16117
+ * @epic T14723
+ * @see docs store `akb-memory-pilot-design`
+ * @module memory/pilot/export
+ */
+
+import { closeSync, openSync, realpathSync, unlinkSync, writeFileSync } from 'node:fs';
+import { basename, dirname, join, resolve } from 'node:path';
+import type { DatabaseSync } from 'node:sqlite';
+import type { TableScope } from '@cleocode/contracts';
+import { ExitCode } from '@cleocode/contracts/exit-codes.js';
+import type {
+  MemoryExportReport,
+  MemoryLeftOut,
+  MemoryRebuild,
+  MemoryRowSet,
+  MemoryTableDigest,
+  MemoryTablePlan,
+} from '@cleocode/contracts/memory/table-plan.js';
+import { gitRootOf } from '../../doctor/system-health.js';
+import { CleoError } from '../../errors.js';
+import { combineDigests, rowDigest } from '../../store/migration-safety.js';
+import { openCleoDbSnapshot } from '../../store/open-cleo-db.js';
+import { classifyTable, getTableRegistry } from '../../store/table-classification.js';
+import { memoryRowStays, memoryTablePlan } from './table-plan.js';
+
+type Value = string | number | bigint | Uint8Array | null;
+
+/** One cell as stored: its SQLite type, and text as bytes, so no decoding can hide a change. */
+interface Cell {
+  readonly column: string;
+  readonly type: string;
+  readonly value: Value;
+}
+
+const q = (name: string): string => `"${name.replaceAll('"', '""')}"`;
+
+const textOf = (value: Value): Value =>
+  value instanceof Uint8Array ? Buffer.from(value).toString('utf8') : value;
+
+const derivedBy = ({ module, fn }: MemoryRebuild): string =>
+  `derived: rebuilt by ${fn} in ${module}`;
+
+/** Columns the replication registry strips whole, because a rebuild writes them. */
+function strippedColumns(scope: TableScope, table: string): MemoryLeftOut[] {
+  const known = classifyTable(scope, table);
+  if (known.kind !== 'entry') return [];
+  return (known.entry.columns ?? [])
+    .filter((column) => column.class === 'strip' && column.jsonPath === undefined)
+    .map(({ column, reason }) => ({ table, column, reason }));
+}
+
+/** Which tables to read, and what is left out. Throws when the store and the plan disagree. */
+function planExport(
+  db: DatabaseSync,
+  scope: TableScope,
+): { read: Array<[table: string, plan: MemoryTablePlan]>; leftOut: MemoryLeftOut[] } {
+  const found = db
+    .prepare("SELECT name, sql FROM sqlite_master WHERE type = 'table' ORDER BY name")
+    .all() as Array<{ name: string; sql: string | null }>;
+  const read: Array<[string, MemoryTablePlan]> = [];
+  const leftOut: MemoryLeftOut[] = [];
+  const wrong: string[] = [];
+  for (const { name, sql } of found) {
+    const plan = memoryTablePlan(scope, name);
+    if (!plan) {
+      if (db.prepare(`SELECT 1 FROM ${q(name)} LIMIT 1`).get()) {
+        wrong.push(`${name} holds rows and has no plan`);
+      } else {
+        leftOut.push({ table: name, reason: 'has no plan, and no rows' });
+      }
+    } else if (plan.dates === null) {
+      // Another domain owns it: nothing to read, and nothing left out.
+    } else if (plan.home === 'derived') {
+      leftOut.push({ table: name, reason: derivedBy(plan.rebuild) });
+    } else if (
+      /^CREATE VIRTUAL/i.test(sql ?? '') ||
+      classifyTable(scope, name).kind === 'pattern'
+    ) {
+      leftOut.push({ table: name, reason: 'a search index over rows of another table' });
+    } else {
+      read.push([name, plan]);
+      leftOut.push(...strippedColumns(scope, name));
+    }
+  }
+  const present = new Set(found.map(({ name }) => name));
+  for (const [name, { status }] of Object.entries(getTableRegistry(scope).tables)) {
+    if (present.has(name)) continue;
+    const plan = memoryTablePlan(scope, name);
+    if (plan?.home === 'derived') {
+      // Such as brain_embeddings, where the vector extension does not load.
+      leftOut.push({ table: name, reason: `not in this store; ${derivedBy(plan.rebuild)}` });
+    } else if (status === 'frozen-legacy' || status === 'optional-transient') {
+      // Tables of these two kinds are in some stores only.
+    } else if (plan && plan.dates !== null) {
+      wrong.push(`${name} is planned and missing`);
+    }
+  }
+  if (wrong.length > 0) {
+    throw new CleoError(
+      ExitCode.VALIDATION_ERROR,
+      `The ${scope} store does not match the AKB pilot's table plan: ${wrong.join('; ')}`,
+      {
+        fix: 'Plan each new table in packages/core/src/memory/pilot/table-plan.ts; open the store with this CLEO version to create a missing one.',
+      },
+    );
+  }
+  return { read, leftOut };
+}
+
+/** The rows of one table, one at a time. */
+function* rowsOf(
+  db: DatabaseSync,
+  table: string,
+  skipped: ReadonlySet<string | undefined>,
+): Generator<Cell[]> {
+  const columns = (
+    db.prepare('SELECT name FROM pragma_table_xinfo(?) WHERE hidden <> 1').all(table) as Array<{
+      name: string;
+    }>
+  )
+    .map(({ name }) => name)
+    .filter((name) => !skipped.has(name));
+  const cells = columns.map(
+    (name, i) =>
+      `typeof(${q(name)}) AS t${i}, CASE typeof(${q(name)}) WHEN 'text' ` +
+      `THEN CAST(${q(name)} AS BLOB) ELSE ${q(name)} END AS v${i}`,
+  );
+  const statement = db.prepare(`SELECT ${cells.join(', ')} FROM ${q(table)}`);
+  // Without it, 1 and 1.0 read alike, and an integer past 2^53 throws.
+  statement.setReadBigInts(true);
+  for (const row of statement.iterate() as Iterable<Record<string, Value>>) {
+    yield columns.map((column, i) => ({
+      column,
+      type: String(row[`t${i}`]),
+      value: row[`v${i}`] ?? null,
+    }));
+  }
+}
+
+/** One line of the rows file: each cell is `null` or `[type, value]`, and bytes are base64. */
+function rowLine(table: string, cells: readonly Cell[]): string {
+  type Entry = [column: string, cell: [type: string, value: string] | null];
+  const row = cells.map(({ column, type, value }): Entry => {
+    if (value === null) return [column, null];
+    if (!(value instanceof Uint8Array)) return [column, [type, String(value)]];
+    const bytes = Buffer.from(value);
+    const text = bytes.toString('utf8');
+    if (type === 'text' && Buffer.from(text, 'utf8').equals(bytes)) return [column, [type, text]];
+    return [column, [type === 'text' ? 'text-base64' : type, bytes.toString('base64')]];
+  });
+  return `${JSON.stringify({ table, cells: Object.fromEntries(row) })}\n`;
+}
+
+/** Create the rows file, for its owner only. Never replaces a file or follows a link to one. */
+function createRowsFile(path: string): { path: string; fd: number } {
+  const full = resolve(path);
+  const real = join(realpathSync(dirname(full)), basename(full));
+  const repository = gitRootOf(dirname(real));
+  if (repository !== null) {
+    throw new CleoError(
+      ExitCode.INVALID_INPUT,
+      `The rows hold private text and may not be written into the git repository ${repository}`,
+      { fix: 'Pass a path outside every git repository.' },
+    );
+  }
+  return { path: real, fd: openSync(real, 'wx', 0o600) };
+}
+
+const rowSet = (digests: readonly string[]): MemoryRowSet => ({
+  rows: digests.length,
+  digest: combineDigests(digests),
+});
+
+/**
+ * Count and digest every memory and document table of one store, from one
+ * consistent snapshot, without writing to it.
+ *
+ * Rows are streamed; only one digest per row of the current table is kept.
+ *
+ * @param storePath - The `cleo.db` to read.
+ * @param scope - Which of the two stores it is.
+ * @param options - `rowsPath` also writes the carried rows there as JSON lines,
+ *   readable by the owner only. They hold private text. Rows that stay in
+ *   SQLite are never written.
+ * @returns The digests, and everything they do not cover.
+ * @throws {CleoError} When a table holds rows and has no plan, when a planned
+ *   table is missing, or when `rowsPath` lies in a git repository.
+ * @example
+ * ```ts
+ * const before = exportMemoryTables(path, 'project');
+ * before.tables.find(({ table }) => table === 'brain_decisions')?.rows;
+ * ```
+ * @task T16117
+ */
+export function exportMemoryTables(
+  storePath: string,
+  scope: TableScope,
+  options: { readonly rowsPath?: string } = {},
+): MemoryExportReport {
+  const snapshot = openCleoDbSnapshot(storePath);
+  let file: { path: string; fd: number } | undefined;
+  let done = false;
+  try {
+    const { db } = snapshot;
+    // The first read fixes the moment; closing the handle ends the transaction.
+    db.exec('BEGIN');
+    const { read, leftOut } = planExport(db, scope);
+    if (options.rowsPath !== undefined) file = createRowsFile(options.rowsPath);
+    const tables = read.map(([table, plan]): MemoryTableDigest => {
+      const skipped = new Set(
+        leftOut.filter((entry) => entry.table === table).map(({ column }) => column),
+      );
+      const deciding = plan.home === 'carried' ? Object.keys(plan.rowsThatStay?.where ?? {}) : [];
+      const all: string[] = [];
+      const carried: string[] = [];
+      for (const cells of rowsOf(db, table, skipped)) {
+        // The type is part of the name, so text and equal bytes differ.
+        const digest = rowDigest(
+          Object.fromEntries(cells.map(({ column, type, value }) => [`${type} ${column}`, value])),
+        );
+        all.push(digest);
+        const decides = cells.filter(({ column }) => deciding.includes(column));
+        const row = Object.fromEntries(decides.map(({ column, value }) => [column, textOf(value)]));
+        if (memoryRowStays(plan, row)) continue;
+        carried.push(digest);
+        if (file) writeFileSync(file.fd, rowLine(table, cells));
+      }
+      return { table, ...rowSet(all), carried: plan.home === 'carried' ? rowSet(carried) : null };
+    });
+    done = true;
+    return { scope, tables, leftOut };
+  } finally {
+    snapshot.close();
+    if (file) {
+      closeSync(file.fd);
+      if (!done) unlinkSync(file.path);
+    }
+  }
+}
