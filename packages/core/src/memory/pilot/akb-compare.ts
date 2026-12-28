@@ -235,13 +235,11 @@ async function akbGraph(
 }
 
 /** The entries of the file: all by key, and the graph ids that memories and nodes have. */
-function entriesOf({ entries }: Holdings, scope: MemoryStoreScope) {
+function entriesOf({ entries }: Holdings<string | undefined>, scope: MemoryStoreScope) {
   const prefix = `${memorySpace(scope)}/`;
   const all = [...entries].map(([path, stored]) => {
     const key = path.startsWith(prefix) ? path.slice(prefix.length) : path;
-    const row = heldRow(stored);
-    const name = row && graphName(row);
-    return { key, kind: stored.kind, from: stored.periods[0]?.[0], name };
+    return { key, kind: stored.kind, from: stored.periods[0]?.[0], name: stored.kept };
   });
   const named = all.flatMap(({ name, ...entry }) =>
     name === undefined ? [] : [{ ...entry, name }],
@@ -382,7 +380,11 @@ export async function compareMemoryAkb({
       const proof = await proveMemoryAkb(reader, scope, { report, plan });
       const { memories, kindOf } = plannedRows(plan);
       const byKey = new Map(plan.entries.map((entry) => [entry.key, entry]));
-      const held = entriesOf(await readHoldings(reader), scope);
+      const holdings = await readHoldings(reader, (_name, data) => {
+        const row = heldRow({ data });
+        return row && graphName(row);
+      });
+      const held = entriesOf(holdings, scope);
       const unplanned = held.all.filter(({ key }) => !byKey.has(key));
       // A memory and its node have one graph id.
       const disclosed = [...new Set(unplanned.map(({ key, name }) => name ?? key))];

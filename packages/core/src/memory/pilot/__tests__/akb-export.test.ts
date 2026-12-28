@@ -20,6 +20,7 @@ import {
   rmSync,
   statSync,
   symlinkSync,
+  utimesSync,
   writeFileSync,
 } from 'node:fs';
 import { hostname, tmpdir } from 'node:os';
@@ -52,6 +53,7 @@ import { AKB_RULES, MEMORY_AKB_SCHEMA, planAkbEntries } from '../akb-plan.js';
 import { memoryOrigin, memoryReader, proveMemoryAkb, takeBackMemoryRows } from '../akb-proof.js';
 import { exportMemoryTables } from '../export.js';
 import { memoryTablePlan } from '../table-plan.js';
+import { alterRows, readAll, type Tables } from './altered-reader.js';
 import { buildSyntheticStores, type SyntheticStores } from './synthetic-store.js';
 
 /** What a test does while a file is written, and when it is read back, just before it is put in place. */
@@ -141,11 +143,11 @@ function sourceOf(store: string): Source {
 async function proveFile(
   file: string,
   source: Source,
-  meddle: (reader: AkbReader) => void = () => {},
+  meddle: (reader: AkbReader) => unknown = () => {},
 ): Promise<MemoryProofReport> {
   const reader = await loadAkbEngine('akb').openStore(file);
   try {
-    meddle(reader);
+    await meddle(reader);
     return await proveMemoryAkb(reader, scopeOf('project'), source);
   } finally {
     await reader.close();
@@ -342,7 +344,7 @@ describe('the proof', () => {
   async function prove(
     source: Source,
     entries: readonly MemoryAkbEntry[],
-    meddle?: (reader: AkbReader) => void,
+    meddle?: (reader: AkbReader) => unknown,
   ): Promise<MemoryProofReport> {
     const engine = loadAkbEngine('akb');
     const file = join(pilot, 'tampered.akb');
@@ -423,17 +425,9 @@ describe('the proof', () => {
     expect(proof.extra).toMatchObject([{ table: held.table }]);
   }, 120_000);
 
-  type Tables = Awaited<ReturnType<AkbReader['dump']>>['tables'];
   /** Prove a true file, of which the proof is shown something else. */
   function proveAltered(source: Source, alter: (tables: Tables) => void) {
-    return prove(source, source.plan.entries, (reader) => {
-      const dump = reader.dump.bind(reader);
-      vi.spyOn(reader, 'dump').mockImplementation(async () => {
-        const copy = await dump();
-        alter(copy.tables);
-        return copy;
-      });
-    });
+    return prove(source, source.plan.entries, (reader) => alterRows(reader, alter));
   }
 
   it('names a tag, a pin and an override that no export sets', async () => {
@@ -493,6 +487,98 @@ describe('the proof', () => {
       ]),
     );
   }, 120_000);
+
+  it('names every other part of an entry or a change that is not as it was planned', async () => {
+    const source = sourceOf(copyOf('project'));
+    const plain = source.plan.entries.filter(
+      ({ row, to }) => row.table === 'brain_page_nodes' && to === null,
+    );
+    const [title, kind, end, twice, heir, text, held, undone, opened, more, gone] = plain;
+    if (!title || !kind || !end || !twice || !heir || !text || !held) throw new Error('too few');
+    if (!undone || !opened || !more || !gone) throw new Error('too few');
+    const proof = await proveAltered(source, (tables) => {
+      const idFor = ({ key }: MemoryAkbEntry) =>
+        tables['akb_entry']?.find((entry) => entry['key'] === key)?.['id'] ?? null;
+      const change = (
+        table: string,
+        entry: MemoryAkbEntry,
+        by: Record<string, string | number>,
+      ) => {
+        const found = tables[table]?.find((row) => {
+          if (table !== 'akb_changeset') return row['entry_id'] === idFor(entry);
+          return JSON.parse(String(row['ops']))[0].key === entry.key;
+        });
+        if (!found) throw new Error(`${table} has no row for ${entry.key}`);
+        return Object.assign(found, by);
+      };
+      const opOf = (entry: MemoryAkbEntry) =>
+        JSON.parse(String(change('akb_changeset', entry, {})['ops']))[0];
+
+      change('akb_revision', title, { title: 'another title' });
+      const named = tables['akb_entry']?.find(({ key }) => key === kind.key);
+      Object.assign(named ?? {}, { kind: 'memory_other' });
+      change('akb_publication', end, { valid_to: '2031-01-01T00:00:00.000Z' });
+      tables['akb_publication']?.push({ ...change('akb_publication', twice, {}), id: 'second' });
+      tables['akb_successor']?.push({
+        entry_id: idFor(heir),
+        successor_id: idFor(title),
+        published_seq: 1,
+        retired_seq: null,
+      });
+      change('akb_revision', text, { data: JSON.stringify({ ...text.data, text: 'other words' }) });
+      change('akb_revision', held, { data: JSON.stringify({ ...held.data, origin: 'no row' }) });
+      change('akb_changeset', undone, { undone_seq: 9 });
+      const ops = JSON.stringify([{ ...opOf(opened), audience: 'public' }]);
+      change('akb_changeset', opened, { ops });
+      change('akb_changeset', more, { ops: JSON.stringify([opOf(more), opOf(more)]) });
+      tables['akb_publication'] = (tables['akb_publication'] ?? []).filter(
+        (row) => row['entry_id'] !== idFor(gone),
+      );
+      tables['akb_unheard_of'] = [{ id: 'x' }, { id: 'y' }];
+    });
+
+    const reasons = new Map(proof.changed.map(({ key, reason }) => [key.join(), reason]));
+    expect(Object.fromEntries(reasons)).toEqual({
+      [title.id.join()]: 'is another kind',
+      [kind.id.join()]: 'is another kind',
+      [end.id.join()]: 'applies at another time',
+      [twice.id.join()]: 'applies at another time',
+      [heir.id.join()]: 'leads to another successor',
+      [text.id.join()]: "the entry's text was changed",
+      [held.id.join()]: 'every column was changed',
+    });
+    expect(proof.missing).toEqual([
+      { table: gone.row.table, key: gone.id, reason: 'is not published' },
+    ]);
+    // Of the title, the text, the held row and the three changed changes, and of what is gone.
+    expect(proof.extra.map(({ table }) => table)).toEqual([
+      ...Array(7).fill('akb_changeset'),
+      'akb_unheard_of',
+    ]);
+    expect(proof.extra.at(-1)?.reason).toBe('holds 2 rows that no export writes');
+  }, 120_000);
+
+  it('fails for a history that does not fit its hashes, and for a file written to meanwhile', async () => {
+    const source = sourceOf(copyOf('project'));
+    const broken = await prove(source, source.plan.entries, (reader) =>
+      vi.spyOn(reader, 'verifyIntegrity').mockResolvedValue(['event 1']),
+    );
+    expect(broken).toMatchObject({ ok: false, missing: [], extra: [] });
+    expect(broken.changed).toEqual([
+      { table: 'akb_event', key: [], reason: '1 hashes of the AKB history do not fit' },
+    ]);
+
+    const file = join(pilot, 'tampered.akb');
+    const written = await proveFile(file, source, () => utimesSync(file, 1, 1));
+    expect(written).toMatchObject({ ok: false, missing: [], extra: [] });
+    expect(written.changed).toEqual([
+      {
+        table: 'akb_event',
+        key: [],
+        reason: 'the file was replaced or written to since it was opened',
+      },
+    ]);
+  }, 120_000);
 });
 
 it('carries one row that replaced two hundred', async () => {
@@ -509,7 +595,7 @@ it('carries one row that replaced two hundred', async () => {
   expect(report.proof.ok).toBe(true);
   const reader = await loadAkbEngine('akb').openStore(file);
   try {
-    const { tables } = await reader.dump();
+    const tables = await readAll(reader);
     const byId = new Map(tables['akb_entry']?.map(({ id, key }) => [id, key]));
     const counts = new Map<unknown, number>();
     for (const { successor_id: id } of tables['akb_successor'] ?? []) {

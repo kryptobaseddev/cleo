@@ -175,6 +175,17 @@ export interface AkbImportReceipt {
   readonly results: (AkbSubmitResult & { undone?: true })[] | null;
 }
 
+/** One stored row, as SQLite gives it. */
+export type AkbRow = Record<string, string | number | null>;
+
+/** The tables of a store, as they stand at one moment. */
+export interface AkbTables {
+  /** Every AKB table that the file has, but `akb_meta` and `akb_identity`. */
+  names(): Promise<string[]>;
+  /** Every row of one table by rowid, read a few at a time. */
+  rows(name: string): AsyncIterable<AkbRow>;
+}
+
 /** A store opened read-only. Close it. */
 export interface AkbReader {
   /** `null` for an entry that is missing and for one this caller may not read. */
@@ -191,16 +202,15 @@ export interface AkbReader {
   ): Promise<AkbSearchHit[]>;
   /** Recomputes every hash. An empty list means the history is intact. */
   verifyIntegrity(): Promise<string[]>;
-  /** A complete copy with its history. */
-  dump(): Promise<{
-    akb_dump: 1;
-    tables: Record<string, Record<string, string | number | null>[]>;
-  }>;
+  /** Read what is stored, also what no caller is shown. Calling the reader inside `use` never returns. */
+  readTables<T>(use: (tables: AkbTables) => Promise<T>): Promise<T>;
+  /** Whether the path still leads to the file that was opened, and nobody has written to it. */
+  unchanged(): boolean;
   close(): Promise<void>;
 }
 
 /** A store opened for the export that fills it. */
-export interface AkbStore extends AkbReader {
+export interface AkbStore extends Omit<AkbReader, 'readTables' | 'unchanged'> {
   submit(actor: AkbActor, submission: AkbSubmission): Promise<AkbSubmitResult>;
   /** `null` when the caller's spaces cannot be indexed. */
   searchIndex(actor: AkbActor): Promise<AkbSearchIndex | null>;

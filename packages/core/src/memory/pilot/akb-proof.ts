@@ -14,7 +14,10 @@
  * Not compared: the reason, run and options of a change, fields of its
  * operation beside space, key, title, audience and data, the details of events,
  * the topic and `managed_by` of an entry, successors that were taken back, more
- * than one schema row, and `akb_meta` and `akb_identity`, which AKB's dump leaves out.
+ * than one schema row, and `akb_meta` and `akb_identity`.
+ *
+ * The tables are read a few rows at a time in one transaction (T16218). Of each
+ * entry only digests and findings are kept.
  *
  * @task T16181
  * @task T16246
@@ -23,8 +26,9 @@
  * @module memory/pilot/akb-proof
  */
 
+import { hash } from 'node:crypto';
 import { isDeepStrictEqual } from 'node:util';
-import type { AkbActor, AkbReader } from '@cleocode/contracts/memory/akb-engine.js';
+import type { AkbActor, AkbReader, AkbTables } from '@cleocode/contracts/memory/akb-engine.js';
 import type {
   MemoryAkbEntry,
   MemoryAkbPlan,
@@ -133,8 +137,11 @@ function originIn(evidence: string): MemoryExportOrigin | undefined {
  */
 export async function readMemoryOrigin(reader: AkbReader): Promise<MemoryExportOrigin | undefined> {
   if ((await reader.verifyIntegrity()).length > 0) return undefined;
-  const { tables } = await reader.dump();
-  const [only, ...others] = new Set(tables.akb_changeset?.map(({ evidence }) => String(evidence)));
+  const [only, ...others] = await reader.readTables(async (tables) => {
+    const found = new Set<string>();
+    for await (const { evidence } of tables.rows('akb_changeset')) found.add(String(evidence));
+    return found;
+  });
   return only === undefined || others.length > 0 ? undefined : originIn(only);
 }
 
@@ -161,12 +168,15 @@ export function memoryFileState(
   return latest && originRef(latest) === originRef(now) ? 'direct predecessor' : 'not current';
 }
 
+type Data = Readonly<Record<string, unknown>>;
+
 /** One entry as the file holds it now. */
-export interface StoredEntry {
+export interface StoredEntry<Kept> {
   readonly kind: string;
   readonly title: string;
   readonly audience: string;
-  readonly data: Readonly<Record<string, unknown>>;
+  /** What the caller keeps of its data. */
+  readonly kept: Kept;
   /** No tags, no pin and no override, as the export sets none. */
   readonly plain: boolean;
   readonly periods: ReadonlyArray<readonly [from: string, to: string]>;
@@ -181,15 +191,15 @@ export interface StoredEntry {
 }
 
 /** Everything an AKB file holds. */
-export interface Holdings {
+export interface Holdings<Kept> {
   /** Every published entry, by space and key. */
-  readonly entries: ReadonlyMap<string, StoredEntry>;
+  readonly entries: ReadonlyMap<string, StoredEntry<Kept>>;
   /** The names of the entries that are not published, which no reader is shown. */
   readonly unpublished: readonly string[];
   /** Rows that belong to no entry, or that no export writes. */
   readonly stray: readonly MemoryRowFinding[];
-  /** The evidence of every change, as stored. */
-  readonly evidence: readonly string[];
+  /** The evidence of the changes as stored, the first one first, and how many have it. */
+  readonly evidence: ReadonlyMap<string, number>;
 }
 
 /**
@@ -209,91 +219,131 @@ export const memoryReader = (
   spaces: [memorySpace(scope), 'main'],
 });
 
-/** The changes that say something else than the entry they made, or made none. */
-function strayChanges(
-  changes: ReadonlyArray<Record<string, string | number | null>>,
-  entries: Holdings['entries'],
-): MemoryRowFinding[] {
-  const made = new Set<string>();
-  return changes.flatMap(({ id, status, undone_seq, ops }) => {
-    const [op, ...more]: Record<string, unknown>[] = JSON.parse(String(ops));
-    const name = `${op?.space}/${op?.key}`;
-    const entry = entries.get(name);
-    const fits =
-      entry !== undefined &&
-      status === 'published' &&
-      undone_seq === null &&
-      more.length === 0 &&
-      !made.has(name) &&
-      op?.title === entry.title &&
-      op?.audience === entry.audience &&
-      isDeepStrictEqual(op?.data, entry.data);
-    made.add(name);
-    const reason = 'is a change that made no entry, or not as it stands';
-    return fits ? [] : [{ table: 'akb_changeset', key: [String(id)], reason }];
-  });
+/**
+ * Parsed JSON as text that is the same for the same value, in any order of its keys. Numbers
+ * that JSON cannot write are kept apart too, as `isDeepStrictEqual` does.
+ */
+function sameText(value: unknown): string {
+  if (typeof value === 'number') return Object.is(value, -0) ? '-0' : String(value);
+  if (typeof value !== 'object' || value === null) return JSON.stringify(value);
+  if (Array.isArray(value)) return `[${value.map(sameText).join()}]`;
+  const fields = Object.entries(value).sort(([one], [other]) => (one < other ? -1 : 1));
+  return `{${fields.map(([name, held]) => `${JSON.stringify(name)}:${sameText(held)}`).join()}}`;
+}
+const dataDigest = (data: unknown): string => hash('sha256', sameText(data));
+
+/** An entry while the tables are read. */
+interface Draft<Kept> {
+  readonly name: string;
+  readonly kind: string;
+  readonly periods: Array<readonly [string, string]>;
+  successor?: string;
+  revisions: number;
+  retired: number;
+  newest?: Pick<StoredEntry<Kept>, 'title' | 'audience' | 'plain' | 'kept'> & {
+    readonly rev: number;
+    readonly digest: string;
+  };
+}
+
+/** Every entry of the file by its id, the ones that no reader is shown included. */
+async function readDrafts<Kept>(
+  tables: AkbTables,
+  keep: (name: string, data: Data) => Kept,
+): Promise<Map<unknown, Draft<Kept>>> {
+  const drafts = new Map<unknown, Draft<Kept>>();
+  for await (const { id, kind, space, key } of tables.rows('akb_entry')) {
+    const name = `${space}/${key}`;
+    drafts.set(id, { name, kind: String(kind), periods: [], revisions: 0, retired: 0 });
+  }
+  for await (const { entry_id, successor_id, retired_seq } of tables.rows('akb_successor')) {
+    const draft = drafts.get(entry_id);
+    if (draft && retired_seq === null) draft.successor = drafts.get(successor_id)?.name;
+  }
+  for await (const row of tables.rows('akb_publication')) {
+    const draft = drafts.get(row.entry_id);
+    if (!draft) continue;
+    if (row.retired_seq !== null) draft.retired++;
+    else draft.periods.push([String(row.valid_from), String(row.valid_to)]);
+  }
+  for await (const row of tables.rows('akb_revision')) {
+    const draft = drafts.get(row.entry_id);
+    if (!draft) continue;
+    draft.revisions++;
+    const rev = Number(row.rev);
+    if (draft.newest && draft.newest.rev >= rev) continue;
+    const data: Data = JSON.parse(String(row.data));
+    draft.newest = {
+      rev,
+      title: String(row.title),
+      audience: String(row.audience),
+      plain: row.tags === '[]' && row.pinned === 0 && row.layer === 0,
+      digest: dataDigest(data),
+      kept: keep(draft.name, data),
+    };
+  }
+  return drafts;
 }
 
 /**
  * Read everything the file holds, also what no reader is shown.
  *
  * @param reader - The file, opened by the pilot's loader.
+ * @param keep - What to keep of the data of an entry. It may not call the reader.
  * @returns Its entries, and what belongs to none. Private.
  * @task T16181
  */
-export async function readHoldings(reader: AkbReader): Promise<Holdings> {
-  const { tables } = await reader.dump();
-  const names = new Map<unknown, string>();
-  for (const { id, space, key } of tables.akb_entry ?? []) names.set(id, `${space}/${key}`);
-  const successors = new Map<unknown, string | undefined>();
-  for (const { entry_id, successor_id, retired_seq } of tables.akb_successor ?? []) {
-    if (retired_seq === null) successors.set(entry_id, names.get(successor_id));
-  }
-  const periods = new Map<unknown, Array<readonly [string, string]>>();
-  const retired = new Map<unknown, number>();
-  for (const { entry_id, valid_from, valid_to, retired_seq } of tables.akb_publication ?? []) {
-    if (retired_seq !== null) {
-      retired.set(entry_id, (retired.get(entry_id) ?? 0) + 1);
-      continue;
+export function readHoldings<Kept>(
+  reader: AkbReader,
+  keep: (name: string, data: Data) => Kept,
+): Promise<Holdings<Kept>> {
+  return reader.readTables(async (tables) => {
+    const entries = new Map<string, StoredEntry<Kept>>();
+    const digests = new Map<string, string>();
+    const unpublished: string[] = [];
+    for (const { name, newest, ...entry } of (await readDrafts(tables, keep)).values()) {
+      if (!newest || entry.periods.length === 0) {
+        unpublished.push(name);
+        continue;
+      }
+      const { rev: _rev, digest, ...said } = newest;
+      entries.set(name, { ...entry, ...said });
+      digests.set(name, digest);
     }
-    const others = periods.get(entry_id) ?? [];
-    periods.set(entry_id, [...others, [String(valid_from), String(valid_to)]]);
-  }
-  const newest = new Map<unknown, Record<string, string | number | null>>();
-  const revisions = new Map<unknown, number>();
-  for (const revision of tables.akb_revision ?? []) {
-    revisions.set(revision.entry_id, (revisions.get(revision.entry_id) ?? 0) + 1);
-    const other = newest.get(revision.entry_id);
-    if (!other || Number(other.rev) < Number(revision.rev)) newest.set(revision.entry_id, revision);
-  }
-  const entries = new Map<string, StoredEntry>();
-  const unpublished: string[] = [];
-  for (const { id, kind, space, key } of tables.akb_entry ?? []) {
-    const [name, revision, applies] = [`${space}/${key}`, newest.get(id), periods.get(id)];
-    if (!revision || !applies) {
-      unpublished.push(name);
-      continue;
+
+    // The changes that say something else than the entry they made, or made none.
+    const stray: MemoryRowFinding[] = [];
+    const evidence = new Map<string, number>();
+    const made = new Set<string>();
+    for await (const change of tables.rows('akb_changeset')) {
+      const said = String(change.evidence);
+      evidence.set(said, (evidence.get(said) ?? 0) + 1);
+      const [op, ...more]: Record<string, unknown>[] = JSON.parse(String(change.ops));
+      const name = `${op?.space}/${op?.key}`;
+      const entry = entries.get(name);
+      const fits =
+        entry !== undefined &&
+        change.status === 'published' &&
+        change.undone_seq === null &&
+        more.length === 0 &&
+        !made.has(name) &&
+        op?.title === entry.title &&
+        op?.audience === entry.audience &&
+        op?.data !== undefined &&
+        dataDigest(op.data) === digests.get(name);
+      made.add(name);
+      const reason = 'is a change that made no entry, or not as it stands';
+      if (!fits) stray.push({ table: 'akb_changeset', key: [String(change.id)], reason });
     }
-    const successor = successors.get(id);
-    entries.set(name, {
-      kind: String(kind),
-      title: String(revision.title),
-      audience: String(revision.audience),
-      data: JSON.parse(String(revision.data)),
-      plain: revision.tags === '[]' && revision.pinned === 0 && revision.layer === 0,
-      periods: applies,
-      ...(successor === undefined ? {} : { successor }),
-      revisions: revisions.get(id) ?? 0,
-      retired: retired.get(id) ?? 0,
-    });
-  }
-  const stray = strayChanges(tables.akb_changeset ?? [], entries);
-  for (const [table, { length }] of Object.entries(tables)) {
-    if (FILLED.has(table) || length === 0) continue;
-    stray.push({ table, key: [], reason: `holds ${length} rows that no export writes` });
-  }
-  const evidence = (tables.akb_changeset ?? []).map((change) => String(change.evidence));
-  return { entries, unpublished, stray, evidence };
+    for (const table of await tables.names()) {
+      if (FILLED.has(table)) continue;
+      let count = 0;
+      for await (const _row of tables.rows(table)) count++;
+      if (count === 0) continue;
+      stray.push({ table, key: [], reason: `holds ${count} rows that no export writes` });
+    }
+    return { entries, unpublished, stray, evidence };
+  });
 }
 
 /**
@@ -303,7 +353,7 @@ export async function readHoldings(reader: AkbReader): Promise<Holdings> {
  * @returns The row; none when what it holds is no row.
  * @task T16181
  */
-export function heldRow({ data }: Pick<StoredEntry, 'data'>): MemoryCarriedRow | undefined {
+export function heldRow({ data }: { readonly data: Data }): MemoryCarriedRow | undefined {
   if (typeof data.origin !== 'string') return undefined;
   try {
     return readRowLine(data.origin);
@@ -324,8 +374,8 @@ export function heldRow({ data }: Pick<StoredEntry, 'data'>): MemoryCarriedRow |
  * @task T16181
  */
 export async function takeBackMemoryRows(reader: AkbReader): Promise<MemoryCarriedRow[]> {
-  const { entries } = await readHoldings(reader);
-  return [...entries.values()].flatMap((entry) => heldRow(entry) ?? []);
+  const { entries } = await readHoldings(reader, (_name, data) => heldRow({ data }));
+  return [...entries.values()].flatMap(({ kept }) => kept ?? []);
 }
 
 /** The columns in which two rows differ, in the type or the value. */
@@ -338,18 +388,40 @@ function changedColumns(source: MemoryCarriedRow, copy: MemoryCarriedRow | undef
   return [...columns].filter((column) => before?.get(column) !== after?.get(column));
 }
 
-/** How the file's entry differs from what its source row asks for. */
-function differences(entry: MemoryAkbEntry, stored: StoredEntry, space: string): string[] {
+/** What the proof keeps of an entry's data. */
+interface Judged {
+  /** The table and the digest of the source row it holds, if it holds one. */
+  readonly table?: string;
+  readonly digest?: string;
+  /** How the data differs from what the plan asks for. */
+  readonly wrong: readonly string[];
+}
+
+/** Judge the data of an entry. Without its `entry` in the plan nothing is asked of it. */
+function judgeData(entry: MemoryAkbEntry | undefined, data: Data): Judged {
+  const row = heldRow({ data });
+  const found = row && { table: row.table, digest: cellsDigest(row.cells) };
+  if (!entry) return { ...found, wrong: [] };
   const { origin: _source, ...asked } = entry.data;
-  const { origin: _copy, ...held } = stored.data;
+  const { origin: _copy, ...held } = data;
   const fields = [...new Set([...Object.keys(asked), ...Object.keys(held)])].filter(
     (field) => JSON.stringify(asked[field]) !== JSON.stringify(held[field]),
   );
+  return {
+    ...found,
+    wrong: [
+      ...changedColumns(entry.row, row).map((column) => `${column} was changed`),
+      ...fields.map((field) => `the entry's ${field} was changed`),
+    ],
+  };
+}
+
+/** How the file's entry differs from what its source row asks for. */
+function differences(entry: MemoryAkbEntry, stored: StoredEntry<Judged>, space: string): string[] {
   const [period, ...more] = stored.periods;
   const heir = entry.successor && `${space}/${entry.successor}`;
   return [
-    ...changedColumns(entry.row, heldRow(stored)).map((column) => `${column} was changed`),
-    ...fields.map((field) => `the entry's ${field} was changed`),
+    ...stored.kept.wrong,
     ...(stored.kind === entry.kind && stored.title === entry.title ? [] : ['is another kind']),
     ...(stored.plain ? [] : ['has a tag, a pin or an override']),
     ...(period?.[0] === entry.from && period[1] === (entry.to ?? NO_END) && more.length === 0
@@ -431,31 +503,36 @@ export async function proveMemoryAkb(
 
   const space = memorySpace(scope);
   const now = new Date().toISOString();
-  const { entries: stored, unpublished, stray, evidence } = await readHoldings(reader);
-  const named = originIn(evidence[0] ?? '[]');
+  const byName = new Map(plan.entries.map((entry) => [`${space}/${entry.key}`, entry]));
+  const {
+    entries: stored,
+    unpublished,
+    stray,
+    evidence,
+  } = await readHoldings(reader, (name, data) => judgeData(byName.get(name), data));
+  const [firstEvidence = '[]'] = evidence.keys();
+  const named = originIn(firstEvidence);
   const wanted = origin ?? (named && memoryOrigin(scope, named.device, report, named.replaces));
   const ref = wanted && originRef(wanted);
-  const strangers = evidence.filter((text) => {
+  let strangers = 0;
+  for (const [text, count] of evidence) {
     const found = originIn(text);
-    return !found || originRef(found) !== ref;
-  }).length;
+    if (!found || originRef(found) !== ref) strangers += count;
+  }
   if (strangers > 0) {
     const reason = `${strangers} changes do not name the origin of this export`;
     changed.push({ table: 'akb_changeset', key: [], reason });
   }
   const copies = new Map<string, string[]>();
-  for (const entry of stored.values()) {
-    const row = heldRow(entry);
-    if (!row) continue;
-    const digests = copies.get(row.table) ?? [];
-    copies.set(row.table, digests);
-    digests.push(cellsDigest(row.cells));
+  for (const { kept } of stored.values()) {
+    if (kept.table === undefined || kept.digest === undefined) continue;
+    const digests = copies.get(kept.table) ?? [];
+    copies.set(kept.table, digests);
+    digests.push(kept.digest);
   }
 
-  const planned = new Set<string>();
   for (const entry of plan.entries) {
     const name = `${space}/${entry.key}`;
-    planned.add(name);
     const found = stored.get(name);
     const at = { table: entry.row.table, key: entry.id };
     if (!found) {
@@ -470,12 +547,12 @@ export async function proveMemoryAkb(
     if (wrong.length > 0) changed.push({ ...at, reason: wrong.join('; ') });
   }
   for (const [name, entry] of stored) {
-    if (planned.has(name)) continue;
-    const table = heldRow(entry)?.table ?? 'akb_entry';
+    if (byName.has(name)) continue;
+    const table = entry.kept.table ?? 'akb_entry';
     extra.push({ table, key: [name], reason: 'has no source row that the plan carries' });
   }
   for (const name of unpublished) {
-    if (planned.has(name)) continue;
+    if (byName.has(name)) continue;
     const reason = 'has no source row that the plan carries, and is not published';
     extra.push({ table: 'akb_entry', key: [name], reason });
   }
@@ -501,6 +578,10 @@ export async function proveMemoryAkb(
     if (copyDigest !== carried.digest && !named) {
       changed.push({ table, key: [], reason: 'its rows are not those of the snapshot' });
     }
+  }
+  if (!reader.unchanged()) {
+    const reason = 'the file was replaced or written to since it was opened';
+    changed.push({ table: 'akb_event', key: [], reason });
   }
   const ok = missing.length + changed.length + extra.length === 0;
   return { ok, tables, missing, changed, extra };

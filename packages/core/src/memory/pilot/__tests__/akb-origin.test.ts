@@ -43,6 +43,7 @@ import {
   takeBackMemoryRows,
 } from '../akb-proof.js';
 import { cellsDigest, exportMemoryTables } from '../export.js';
+import { alterRows, readAll } from './altered-reader.js';
 import { buildSyntheticStores, type SyntheticStores } from './synthetic-store.js';
 
 /** What another writer does while the new file is proven, and right before it is linked. */
@@ -232,8 +233,7 @@ describe('the origin', () => {
         });
         return proof.changed.map(({ reason }) => reason);
       };
-      const whole = await reader.dump();
-      const all = whole.tables['akb_changeset']?.length;
+      const all = (await readAll(reader))['akb_changeset']?.length;
       const strangers = (count: number | undefined) => [
         `${count} changes do not name the origin of this export`,
       ];
@@ -248,13 +248,13 @@ describe('the origin', () => {
         JSON.stringify([{ type: 'system', ref: other }]),
         JSON.stringify([{ type: 'system', ref: originRef(origin), quote: 'more' }]),
       ]) {
-        const [change, ...rest] = whole.tables['akb_changeset'] ?? [];
-        const tables = { ...whole.tables, akb_changeset: [...rest, { ...change, evidence }] };
-        const dump = vi.spyOn(reader, 'dump').mockResolvedValue({ ...whole, tables });
+        const restore = await alterRows(reader, (tables) => {
+          Object.assign(tables['akb_changeset']?.at(-1) ?? {}, { evidence });
+        });
         expect(await reasons(origin)).toEqual(strangers(1));
         expect(await reasons()).toEqual(strangers(1));
         expect(await readMemoryOrigin(reader)).toBeUndefined();
-        dump.mockRestore();
+        restore();
       }
       vi.spyOn(reader, 'verifyIntegrity').mockResolvedValue(['a hash does not fit']);
       expect(await readMemoryOrigin(reader)).toBeUndefined();
