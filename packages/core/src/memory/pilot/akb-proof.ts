@@ -9,12 +9,15 @@
  * where the file departs from the plan, not where the plan is wrong. For that,
  * `__tests__/akb-plan.test.ts` states them by hand.
  *
- * Not compared: the reason, evidence, run and options of a change, fields of its
+ * Every change must also name the one origin of the export (T16246).
+ *
+ * Not compared: the reason, run and options of a change, fields of its
  * operation beside space, key, title, audience and data, the details of events,
  * the topic and `managed_by` of an entry, successors that were taken back, more
  * than one schema row, and `akb_meta` and `akb_identity`, which AKB's dump leaves out.
  *
  * @task T16181
+ * @task T16246
  * @epic T14723
  * @see docs store `akb-memory-pilot-design`
  * @module memory/pilot/akb-proof
@@ -27,6 +30,8 @@ import type {
   MemoryAkbPlan,
   MemoryAudience,
   MemoryCarriedRow,
+  MemoryExportOrigin,
+  MemoryFileState,
 } from '@cleocode/contracts/memory/akb-export.js';
 import type {
   MemoryProofReport,
@@ -35,7 +40,7 @@ import type {
   MemoryTableProof,
 } from '@cleocode/contracts/memory/backend.js';
 import type { MemoryExportReport } from '@cleocode/contracts/memory/table-plan.js';
-import { combineDigests } from '../../store/migration-safety.js';
+import { combineDigests, rowDigest } from '../../store/migration-safety.js';
 import { memorySpace } from './akb-plan.js';
 import { cellsDigest, readRowLine, rowLine } from './export.js';
 
@@ -53,6 +58,108 @@ const FILLED = new Set([
   'akb_reference',
   'akb_event',
 ]);
+
+/** A random UUID (version 4), as `crypto.randomUUID` writes it. */
+const LABEL = '[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}';
+const DEVICE = new RegExp(`^${LABEL}$`);
+const ORIGIN = new RegExp(
+  `^cleo:memory-export\\?scope=(shared:host|project:[a-p]{40})&device=(${LABEL})` +
+    '&source=([0-9a-f]{64})&replaces=([0-9a-f]{64}|none)$',
+);
+
+/**
+ * Whether a device label looks opaque. That it is not the machine's own id,
+ * which may look the same, only the caller can know.
+ *
+ * @param label - What the caller gave.
+ * @returns Whether it is a random UUID in lower case.
+ * @task T16246
+ */
+export const isDeviceLabel = (label: string): boolean => DEVICE.test(label);
+
+/**
+ * The origin that an export of one snapshot names.
+ *
+ * @param scope - The store.
+ * @param device - The caller's label for the device.
+ * @param report - The snapshot.
+ * @param replaces - The `source` of the export it replaces.
+ * @returns The origin. Digests and the label only, nothing that a row says.
+ * @task T16246
+ */
+export const memoryOrigin = (
+  scope: MemoryStoreScope,
+  device: string,
+  report: MemoryExportReport,
+  replaces: string | null = null,
+): MemoryExportOrigin => ({
+  scope: memorySpace(scope),
+  device,
+  source: combineDigests(
+    report.tables.map(({ table, rows, digest, carried }) =>
+      rowDigest({ table, rows, digest, carriedRows: carried?.rows, carried: carried?.digest }),
+    ),
+  ),
+  replaces,
+});
+
+/**
+ * An origin as the evidence of a change holds it, far below AKB's 4,000 characters.
+ *
+ * @param origin - The origin.
+ * @returns The `ref` of the evidence.
+ * @task T16246
+ */
+export const originRef = ({ scope, device, source, replaces }: MemoryExportOrigin): string =>
+  `cleo:memory-export?scope=${scope}&device=${device}&source=${source}&replaces=${replaces ?? 'none'}`;
+
+/** The origin that the stored evidence of a change names, if it names one and nothing else. */
+function originIn(evidence: string): MemoryExportOrigin | undefined {
+  const items: Array<{ ref?: unknown }> = JSON.parse(evidence);
+  const ref = String(items[0]?.ref);
+  const [, scope, device, source, replaces] = ORIGIN.exec(ref) ?? [];
+  if (!scope || !device || !source || !replaces) return undefined;
+  if (!isDeepStrictEqual(items, [{ type: 'system', ref }])) return undefined;
+  return { scope, device, source, replaces: replaces === 'none' ? null : replaces };
+}
+
+/**
+ * Read where a file comes from.
+ *
+ * @param reader - The file, opened by the pilot's loader.
+ * @returns Its origin; none when its history is damaged, it holds no change, or its
+ *   changes do not all name the same one. Nothing can then be said of how current it is.
+ * @task T16246
+ */
+export async function readMemoryOrigin(reader: AkbReader): Promise<MemoryExportOrigin | undefined> {
+  if ((await reader.verifyIntegrity()).length > 0) return undefined;
+  const { tables } = await reader.dump();
+  const [only, ...others] = new Set(tables.akb_changeset?.map(({ evidence }) => String(evidence)));
+  return only === undefined || others.length > 0 ? undefined : originIn(only);
+}
+
+/**
+ * Say how a file stands to a source, from what both hold and never from a path or a date.
+ *
+ * @param file - The file's origin, from {@link readMemoryOrigin}.
+ * @param scope - The store that the source is.
+ * @param report - The source as it is now.
+ * @param latest - The origin of the current export, when there is one.
+ * @returns `current` when both have the same digest, `direct predecessor` when the
+ *   current export names the file as the one it replaced, else only `not current`.
+ * @task T16246
+ */
+export function memoryFileState(
+  file: MemoryExportOrigin,
+  scope: MemoryStoreScope,
+  report: MemoryExportReport,
+  latest?: MemoryExportOrigin,
+): MemoryFileState {
+  const now = memoryOrigin(scope, file.device, report, file.source);
+  if (file.scope !== now.scope) return 'not current';
+  if (file.source === now.source) return 'current';
+  return latest && originRef(latest) === originRef(now) ? 'direct predecessor' : 'not current';
+}
 
 /** One entry as the file holds it now. */
 export interface StoredEntry {
@@ -81,6 +188,8 @@ export interface Holdings {
   readonly unpublished: readonly string[];
   /** Rows that belong to no entry, or that no export writes. */
   readonly stray: readonly MemoryRowFinding[];
+  /** The evidence of every change, as stored. */
+  readonly evidence: readonly string[];
 }
 
 /**
@@ -183,7 +292,8 @@ export async function readHoldings(reader: AkbReader): Promise<Holdings> {
     if (FILLED.has(table) || length === 0) continue;
     stray.push({ table, key: [], reason: `holds ${length} rows that no export writes` });
   }
-  return { entries, unpublished, stray };
+  const evidence = (tables.akb_changeset ?? []).map((change) => String(change.evidence));
+  return { entries, unpublished, stray, evidence };
 }
 
 /**
@@ -287,7 +397,8 @@ async function wrongReaders(
  *
  * @param reader - The file, opened by the pilot's loader.
  * @param scope - The store the snapshot was taken from.
- * @param source - The snapshot's report, and the plan made from its rows.
+ * @param source - The snapshot's report, and the plan made from its rows. Without the
+ *   `origin` that the file should name, its device and what it replaced are not judged.
  * @returns Every row that is missing, changed or extra, each once, by its key and never by content.
  *   Older revisions, unpublished entries and changes that wait are found too, though no reader is shown them.
  * @example
@@ -299,7 +410,15 @@ async function wrongReaders(
 export async function proveMemoryAkb(
   reader: AkbReader,
   scope: MemoryStoreScope,
-  { report, plan }: { readonly report: MemoryExportReport; readonly plan: MemoryAkbPlan },
+  {
+    report,
+    plan,
+    origin,
+  }: {
+    readonly report: MemoryExportReport;
+    readonly plan: MemoryAkbPlan;
+    readonly origin?: MemoryExportOrigin;
+  },
 ): Promise<MemoryProofReport> {
   const missing: MemoryRowFinding[] = [];
   const changed: MemoryRowFinding[] = [];
@@ -312,7 +431,18 @@ export async function proveMemoryAkb(
 
   const space = memorySpace(scope);
   const now = new Date().toISOString();
-  const { entries: stored, unpublished, stray } = await readHoldings(reader);
+  const { entries: stored, unpublished, stray, evidence } = await readHoldings(reader);
+  const named = originIn(evidence[0] ?? '[]');
+  const wanted = origin ?? (named && memoryOrigin(scope, named.device, report, named.replaces));
+  const ref = wanted && originRef(wanted);
+  const strangers = evidence.filter((text) => {
+    const found = originIn(text);
+    return !found || originRef(found) !== ref;
+  }).length;
+  if (strangers > 0) {
+    const reason = `${strangers} changes do not name the origin of this export`;
+    changed.push({ table: 'akb_changeset', key: [], reason });
+  }
   const copies = new Map<string, string[]>();
   for (const entry of stored.values()) {
     const row = heldRow(entry);

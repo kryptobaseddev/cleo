@@ -36,10 +36,12 @@ import { compareMemoryAkb } from '../akb-compare.js';
 import { loadAkbEngine } from '../akb-engine.js';
 import { exportMemoryToAkb, writeMemoryEntries } from '../akb-export.js';
 import { MEMORY_AKB_SCHEMA, planAkbEntries } from '../akb-plan.js';
+import { memoryOrigin } from '../akb-proof.js';
 import { exportMemoryTables } from '../export.js';
 import { buildSyntheticStores, type SyntheticStores } from './synthetic-store.js';
 
 const SCOPES = ['project', 'global'] as const;
+const DEVICE = '3f1c2b4a-5d6e-4f70-8a91-b2c3d4e5f607';
 const scopeOf = (scope: TableScope): MemoryStoreScope =>
   scope === 'global' ? { scope } : { scope, projectId: 'synthetic-one' };
 
@@ -129,6 +131,7 @@ beforeAll(async () => {
       storePath: paths[scope],
       scope: scopeOf(scope),
       file: files[scope],
+      device: DEVICE,
     });
   }
 }, 300_000);
@@ -273,13 +276,14 @@ describe('a damaged export', () => {
     source: (row: MemoryCarriedRow) => MemoryCarriedRow = (row) => row,
   ): Promise<MemoryComparison> {
     const rows: MemoryCarriedRow[] = [];
-    exportMemoryTables(paths.project, 'project', (row) => rows.push(source(row)));
+    const report = exportMemoryTables(paths.project, 'project', (row) => rows.push(source(row)));
     const { entries } = planAkbEntries(rows, scopeOf('project'));
     const file = join(home, 'akb-pilot', `damaged-${count++}.akb`);
     const engine = loadAkbEngine('akb');
     const store = await engine.openForExport(file, { schema: MEMORY_AKB_SCHEMA });
     try {
-      await writeMemoryEntries(engine, store, scopeOf('project'), damage(entries));
+      const origin = memoryOrigin(scopeOf('project'), DEVICE, report);
+      await writeMemoryEntries(engine, store, origin, damage(entries));
     } finally {
       await store.close();
     }

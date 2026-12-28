@@ -312,7 +312,7 @@ async function searchIndexed(
 }
 
 /** What a comparison needs. */
-export interface MemoryAkbCompareOptions extends MemoryAkbExportOptions {
+export interface MemoryAkbCompareOptions extends Omit<MemoryAkbExportOptions, 'device'> {
   readonly questions: MemoryQuestions;
 }
 

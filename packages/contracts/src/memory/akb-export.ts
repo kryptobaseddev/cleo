@@ -102,6 +102,30 @@ export interface MemoryTableAccount {
 }
 
 /**
+ * Where an AKB memory file comes from. Every change in the file names it.
+ *
+ * @task T16246
+ */
+export interface MemoryExportOrigin {
+  /** The AKB space of the store: the hashed project, or the global one. */
+  readonly scope: string;
+  /** The label of the device that the caller gave. An assertion, never a permission. */
+  readonly device: string;
+  /** One digest over every memory and document table of the source, carried or not. */
+  readonly source: string;
+  /** The `source` of the export that was in place when this one began, or `null`. */
+  readonly replaces: string | null;
+}
+
+/**
+ * How an AKB memory file stands to a source. `not current` does not say older:
+ * nothing in the file can prove that.
+ *
+ * @task T16246
+ */
+export type MemoryFileState = 'current' | 'direct predecessor' | 'not current';
+
+/**
  * What one finished export did.
  *
  * @task T16181
@@ -115,6 +139,7 @@ export interface MemoryAkbReport {
   /** Rows of carried tables that were held back. */
   readonly held: readonly MemoryRowFinding[];
   readonly proof: MemoryProofReport;
+  readonly origin: MemoryExportOrigin;
   /**
    * Whether a search index was saved beside the file. AKB ignores one that does
    * not fit without a word, so this does not say that a search uses it.

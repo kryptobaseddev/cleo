@@ -1,0 +1,13 @@
+---
+id: t16246-akb-export-origin
+tasks: [T16246]
+kind: chore
+summary: "An export of the AKB memory pilot names its origin, and does not replace a file from elsewhere"
+---
+
+Off by default, and no command reaches it. Every change in the file names the hashed
+project, a random device label that the caller gives (`device`), the digest of the source
+and the digest of the export it replaced. An export refuses to replace a file of another
+project or device, or one whose origin is missing or mixed, and leaves it as it was.
+Whether a file is current, the direct predecessor or only not current is told from those
+digests alone.

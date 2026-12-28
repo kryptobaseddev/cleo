@@ -49,7 +49,7 @@ import { _resetDualScopeDbCache } from '../../../store/dual-scope-db.js';
 import { loadAkbEngine } from '../akb-engine.js';
 import { exportMemoryToAkb, writeMemoryEntries } from '../akb-export.js';
 import { AKB_RULES, MEMORY_AKB_SCHEMA, planAkbEntries } from '../akb-plan.js';
-import { memoryReader, proveMemoryAkb, takeBackMemoryRows } from '../akb-proof.js';
+import { memoryOrigin, memoryReader, proveMemoryAkb, takeBackMemoryRows } from '../akb-proof.js';
 import { exportMemoryTables } from '../export.js';
 import { memoryTablePlan } from '../table-plan.js';
 import { buildSyntheticStores, type SyntheticStores } from './synthetic-store.js';
@@ -94,6 +94,7 @@ vi.mock('../akb-proof.js', async (importOriginal) => {
 });
 
 const SCOPES = ['project', 'global'] as const;
+const DEVICE = '3f1c2b4a-5d6e-4f70-8a91-b2c3d4e5f607';
 const scopeOf = (scope: TableScope): MemoryStoreScope =>
   scope === 'global' ? { scope } : { scope, projectId: 'synthetic-one' };
 
@@ -122,7 +123,7 @@ const idOf = (scope: TableScope, name: string): string =>
   String(stores.named[scope].get(name)?.key['id']);
 
 const exportTo = (file: string, scope: TableScope, storePath: string): Promise<MemoryAkbReport> =>
-  exportMemoryToAkb({ backend: 'akb', storePath, scope: scopeOf(scope), file });
+  exportMemoryToAkb({ backend: 'akb', storePath, scope: scopeOf(scope), file, device: DEVICE });
 
 interface Source {
   readonly report: MemoryExportReport;
@@ -347,7 +348,8 @@ describe('the proof', () => {
     const file = join(pilot, 'tampered.akb');
     const store = await engine.openForExport(file, { schema: MEMORY_AKB_SCHEMA });
     try {
-      await writeMemoryEntries(engine, store, scopeOf('project'), entries);
+      const origin = memoryOrigin(scopeOf('project'), DEVICE, source.report);
+      await writeMemoryEntries(engine, store, origin, entries);
     } finally {
       await store.close();
     }
@@ -660,7 +662,7 @@ describe('the earlier file', () => {
       DatabaseSync.prototype.exec = deadly('exec', DatabaseSync.prototype.exec);
       syncBuiltinESMExports();
       const scope = { scope: 'project', projectId: 'synthetic-one' };
-      await exportMemoryToAkb({ backend: 'akb', storePath, scope, file });
+      await exportMemoryToAkb({ backend: 'akb', storePath, scope, file, device: '${DEVICE}' });
     `;
     let child: string;
 
@@ -788,7 +790,8 @@ describe('the earlier file', () => {
 describe('the pilot is refused', () => {
   it.each([undefined, 'sqlite'] as const)('when brain.backend is %s', async (backend) => {
     const [storePath, file] = [copyOf('global'), join(pilot, 'global.akb')];
-    const asked = exportMemoryToAkb({ backend, storePath, scope: { scope: 'global' }, file });
+    const scope = scopeOf('global');
+    const asked = exportMemoryToAkb({ backend, storePath, scope, file, device: DEVICE });
     await expect(asked).rejects.toThrow(/pilot is off/);
     expect(existsSync(pilot)).toBe(false);
   });
