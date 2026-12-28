@@ -66,12 +66,11 @@ import type { DatabaseSync } from 'node:sqlite';
 import type { CloudNumberReport, TableScope } from '@cleocode/contracts';
 import type { LedgerActor, LedgerOp, LedgerWireValue } from '@cleocode/contracts/ledger';
 import { yieldedDocSlug } from '../../row-identity.js';
-import { BIRTH_FP_COLUMN, UID_COLUMN } from '../../row-identity-registry.js';
+import { BIRTH_FP_COLUMN, displayKeyColumn, UID_COLUMN } from '../../row-identity-registry.js';
 import { type CaptureTableDef, captureTableDef } from '../capture.js';
 import {
   announcePlacedRekeys,
   type DecisionKeyMove,
-  displayKeyColumn,
   displayKeyReferrers,
   foldDisplayRemints,
   foldKeyColumn,

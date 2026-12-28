@@ -214,7 +214,7 @@ async function shared(...names: Array<keyof typeof IDS>): Promise<Device[]> {
 }
 
 /** The device creates a child offline; returns its birth fingerprint. */
-async function addChild(d: Device, title: string): Promise<string> {
+async function addChild(d: Device, title: string, id = 'T002'): Promise<string> {
   const made = await addTask(
     {
       title,
@@ -224,19 +224,15 @@ async function addChild(d: Device, title: string): Promise<string> {
     },
     d.root,
   );
-  expect(made.task.id, 'the counters gave different numbers').toBe('T002');
+  expect(made.task.id, 'the counters gave different numbers').toBe(id);
   return (
-    d.db.prepare('SELECT birth_fp AS fp FROM tasks_tasks WHERE id = ?').get('T002') as {
+    d.db.prepare('SELECT birth_fp AS fp FROM tasks_tasks WHERE id = ?').get(id) as {
       fp: string;
     }
   ).fp;
 }
 
-/**
- * Tasks with their own criteria, by title. The parent's criterion per child is
- * left out: two offline children of one parent also take one ordinal there,
- * whatever their numbers, which T16060 does not settle.
- */
+/** Tasks with their own criteria by title, and the parent's criterion for each child. */
 const state = (d: Device) => ({
   tasks: all(
     d,
@@ -246,6 +242,11 @@ const state = (d: Device) => ({
     d,
     `SELECT c.uid, c.id, t.title, c.text FROM tasks_task_acceptance_criteria c
        JOIN tasks_tasks t ON t.id = c.task_id WHERE c.kind = 'text' ORDER BY t.title, c.ordinal`,
+  ),
+  places: all(
+    d,
+    `SELECT c.uid, c.id, t.title, c.ordinal FROM tasks_task_acceptance_criteria c
+       JOIN tasks_tasks t ON c.source_key = 'child:' || t.id WHERE c.task_id = 'T001' ORDER BY t.title`,
   ),
 });
 
@@ -262,6 +263,8 @@ function settled(devices: readonly Device[], titles: readonly string[], winner: 
     expect(got.criteria.map((c) => `${c.title}: ${c.text}`)).toEqual(
       [...titles].sort().flatMap((t) => [`${t}: tests pass`, `${t}: only ${t}`]),
     );
+    expect(got.places.map((p) => p.title)).toEqual([...titles].sort());
+    expect(got.places.map((p) => p.ordinal).sort()).toEqual(titles.map((_, i) => i + 1));
     expect(listHeldOps(d.db), 'an own write is held').toEqual([]);
     expect(
       all(d, "SELECT status, reason FROM _sync_inbox WHERE status NOT IN ('applied', 'conflict')"),
@@ -318,19 +321,20 @@ describe('devices that allocated the same T number offline (T16060)', () => {
     const fa = await addChild(a, 'alpha');
     const fb = await addChild(b, 'beta');
     const [win, lose, title] = fa < fb ? [a, b, 'beta'] : [b, a, 'alpha'];
+    await addChild(lose, 'gamma', 'T003');
     write(
       lose,
-      `INSERT INTO tasks_task_relations (task_id, related_to, relation_type) VALUES ('T001', 'T002', 'related');
+      `INSERT INTO tasks_task_relations (task_id, related_to, relation_type) VALUES ('T003', 'T002', 'related');
        UPDATE tasks_tasks SET notes_json = '["a note"]' WHERE id = 'T002'`,
     );
     for (let round = 0; round < 3; round++) for (const d of [win, lose]) sync(d);
-    settled([a, b], ['alpha', 'beta'], title === 'beta' ? 'alpha' : 'beta');
+    settled([a, b], ['alpha', 'beta', 'gamma'], title === 'beta' ? 'alpha' : 'beta');
     for (const d of [a, b]) {
       expect(
         all(
           d,
           `SELECT t.title, t.notes_json AS notes FROM tasks_task_relations r
-             JOIN tasks_tasks t ON t.id = r.related_to WHERE r.task_id = 'T001'`,
+             JOIN tasks_tasks t ON t.id = r.related_to WHERE r.task_id = 'T003'`,
         ),
       ).toEqual([{ title, notes: '["a note"]' }]);
     }
@@ -459,9 +463,9 @@ describe('a store an earlier release left stuck recovers on its next syncs (T160
       pull(lose, (d) => {
         const remint = all(
           d,
-          `SELECT o.rowid AS rid, o.body FROM _sync_op o JOIN _sync_txn t ON t.txn = o.txn
+          `SELECT o.txn, o.idx, o.body FROM _sync_op o JOIN _sync_txn t ON t.txn = o.txn
             WHERE t.kind = 'remint' AND o.tbl = 'tasks_task_acceptance_criteria' AND o.o = 'U'`,
-        ) as Array<{ rid: number; body: string }>;
+        ) as Array<{ txn: string; idx: number; body: string }>;
         if (remint.length === 0) return;
         for (const r of remint) {
           const op = JSON.parse(r.body);
@@ -474,8 +478,8 @@ describe('a store an earlier release left stuck recovers on its next syncs (T160
           op.a.task_id = row.uid;
           op.b = { ...op.b, task_id: null };
           d.db
-            .prepare('UPDATE _sync_op SET body = ? WHERE rowid = ?')
-            .run(JSON.stringify(op), r.rid);
+            .prepare('UPDATE _sync_op SET body = ? WHERE txn = ? AND idx = ?')
+            .run(JSON.stringify(op), r.txn, r.idx);
         }
         throw new Error('cut off');
       }),

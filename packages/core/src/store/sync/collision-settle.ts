@@ -30,9 +30,17 @@ import {
   taskReferenceColumns,
 } from '../display-id-alias.js';
 import { mintRowUid } from '../row-identity.js';
-import { BIRTH_FP_COLUMN, rowIdentitySpec, UID_COLUMN } from '../row-identity-registry.js';
+import {
+  BIRTH_FP_COLUMN,
+  DISPLAY_KEYS,
+  type DisplayKeyTable,
+  displayKeyColumn,
+  rowIdentitySpec,
+  UID_COLUMN,
+} from '../row-identity-registry.js';
 import {
   advanceTaskIdSequence,
+  moveChildAcOrdinalNative,
   renameBrainDisplayKeyNative,
   renameTaskDisplayIdNative,
   repointDecisionReferencesNative,
@@ -416,23 +424,6 @@ export function announcePlacedRekeys(
 /** A value an op carries in `a`. */
 type OpValue = NonNullable<LedgerOp['a']>[string];
 
-/** A table whose local key is a counter display id. */
-interface DisplayKeyTable {
-  /** The key column. */
-  readonly column: string;
-  /** Prefix of the counter (`T`, `D`, `SN-`). */
-  readonly prefix: string;
-  /** Minimum digits (zero-padded). */
-  readonly width: number;
-}
-
-/** Tables whose key the origin re-mints (T13405). */
-const DISPLAY_KEYS: Readonly<Record<string, DisplayKeyTable>> = {
-  tasks_tasks: { column: 'id', prefix: 'T', width: 3 },
-  brain_decisions: { column: 'id', prefix: 'D', width: 3 },
-  brain_sticky_notes: { column: 'id', prefix: 'SN-', width: 3 },
-};
-
 /**
  * What an own row carries behind its number while a row that won the number
  * holds it (T16060): `T005~held`. It lasts from the apply that places the row
@@ -445,17 +436,6 @@ const NODE_KINDS: Readonly<Record<string, string>> = {
   task: 'tasks_tasks',
   decision: 'brain_decisions',
 };
-
-/**
- * The counter display-key column of `table`, or null when its key is not a
- * counter (T13405).
- *
- * @param table - A sync-set table.
- * @returns The key column, or null.
- */
-export function displayKeyColumn(table: string): string | null {
-  return DISPLAY_KEYS[table]?.column ?? null;
-}
 
 /**
  * The local key column a held insert of `table` may take from its origin's
@@ -566,6 +546,13 @@ export function underHeldKeys(db: DatabaseSync, ops: readonly LedgerOp[]): reado
     [...lost].some(([row, k]) => k === key && row.startsWith(`${table}\u0000`)) ||
     db.prepare(`SELECT 1 FROM main.${q(table)} WHERE id = ?`).get(key + HELD_KEY_SUFFIX) !==
       undefined;
+  const placeTaken = (parentUid: string, ordinal: number, uid: string): boolean =>
+    db
+      .prepare(
+        `SELECT 1 FROM main.tasks_task_acceptance_criteria c JOIN main.tasks_tasks t ON t.id = c.task_id
+          WHERE t.uid = ? AND c.ordinal = ? AND c.uid <> ?`,
+      )
+      .get(parentUid, ordinal, uid) !== undefined;
   let changed = false;
   const out = ops.map((op) => {
     if (op.o !== 'I' || !op.a) return op;
@@ -588,7 +575,12 @@ export function underHeldKeys(db: DatabaseSync, ops: readonly LedgerOp[]): reado
         const newSource = childLost ? child + HELD_KEY_SUFFIX : source;
         const identity = (s: OpValue | undefined): string =>
           String((kind === 'text' ? text : s) ?? '');
-        if (childLost) set.source_key = child + HELD_KEY_SUFFIX;
+        if (childLost) {
+          set.source_key = child + HELD_KEY_SUFFIX;
+          // Its place on the parent went with the number: the re-mint finds the next one.
+          const place = op.a.ordinal;
+          if (typeof place === 'number' && placeTaken(owner, place, op.u)) set.ordinal = -place;
+        }
         // The re-mint re-derives an id only when it derives from the key it moves off.
         if (ownerKey !== null && id === buildAcRowId(ownerKey, identity(source))) {
           set.id = buildAcRowId(
@@ -640,6 +632,38 @@ function counterOf(spec: DisplayKeyTable, key: OpValue | string | null | undefin
   return /^[0-9]+$/.test(digits) ? Number(digits) : 0;
 }
 
+/** Every op staged for `stream`, or for any stream when null; none without the inbox. */
+function stagedOps(db: DatabaseSync, stream: string | null): LedgerOp[] {
+  const streams = !hasTable(db, '_sync_inbox')
+    ? []
+    : stream !== null
+      ? [stream]
+      : (
+          db.prepare('SELECT DISTINCT stream FROM _sync_inbox').all() as Array<{ stream: string }>
+        ).map((r) => r.stream);
+  return streams.flatMap((name) => stagedTxns(db, name).flatMap((st) => st.txn.ops));
+}
+
+/** The criterion ordinals staged transactions take on the task `parentUid`: inserts and moves. */
+function stagedPlaces(db: DatabaseSync, stream: string | null, parentUid: string): number[] {
+  const parents = new Map<string, OpValue | undefined>(
+    (
+      db
+        .prepare(
+          `SELECT c.uid FROM main.tasks_task_acceptance_criteria c JOIN main.tasks_tasks t ON t.id = c.task_id
+            WHERE t.uid = ?`,
+        )
+        .all(parentUid) as Array<{ uid: string }>
+    ).map((c) => [c.uid, parentUid]),
+  );
+  return stagedOps(db, stream).flatMap((op) => {
+    if (op.t !== 'tasks_task_acceptance_criteria' || !op.a) return [];
+    if (op.a.task_id !== undefined) parents.set(op.u, op.a.task_id);
+    const { ordinal } = op.a;
+    return parents.get(op.u) === parentUid && typeof ordinal === 'number' ? [ordinal] : [];
+  });
+}
+
 /**
  * The next counter key of `table` above every key it holds and every key a
  * staged transaction would write, so the re-mint never lands on a row that is
@@ -657,20 +681,9 @@ function allocateDisplayKey(db: DatabaseSync, table: string, stream: string | nu
     floor = Math.max(floor, counterOf(spec, r.k));
   }
   // Keys staged for this stream (every stream when `stream` is null: a local
-  // re-key, T14324) are taken too; a store without the inbox has none.
-  const streams = !hasTable(db, '_sync_inbox')
-    ? []
-    : stream !== null
-      ? [stream]
-      : (
-          db.prepare('SELECT DISTINCT stream FROM _sync_inbox').all() as Array<{ stream: string }>
-        ).map((r) => r.stream);
-  for (const name of streams) {
-    for (const st of stagedTxns(db, name)) {
-      for (const op of st.txn.ops) {
-        if (op.t === table && op.a) floor = Math.max(floor, counterOf(spec, op.a[spec.column]));
-      }
-    }
+  // re-key, T14324) are taken too.
+  for (const op of stagedOps(db, stream)) {
+    if (op.t === table && op.a) floor = Math.max(floor, counterOf(spec, op.a[spec.column]));
   }
   const next =
     table === 'tasks_tasks' ? (advanceTaskIdSequence(db, floor) ?? floor + 1) : floor + 1;
@@ -756,6 +769,10 @@ export function remintDisplayKey(
         true,
       ),
     };
+    const places = moveChildAcOrdinalNative(db, toKey, (parentUid) =>
+      stagedPlaces(db, opts.stream, parentUid),
+    );
+    if (places > 0) rewritten['tasks_task_acceptance_criteria.ordinal'] = places;
   } else {
     rewritten = renameBrainDisplayKeyNative(
       db,

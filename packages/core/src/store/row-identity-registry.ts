@@ -1320,3 +1320,31 @@ export function rowIdentityColumns(scope: TableScope, table: string): string[] {
     ...(spec.storedRefUids ?? []).map((ref) => ref.column),
   ];
 }
+
+/** A table whose local key is a counter display id. */
+export interface DisplayKeyTable {
+  /** The key column. */
+  readonly column: string;
+  /** Prefix of the counter (`T`, `D`, `SN-`). */
+  readonly prefix: string;
+  /** Minimum digits (zero-padded). */
+  readonly width: number;
+}
+
+/** Tables whose key the origin re-mints (T13405). */
+export const DISPLAY_KEYS: Readonly<Record<string, DisplayKeyTable>> = {
+  tasks_tasks: { column: 'id', prefix: 'T', width: 3 },
+  brain_decisions: { column: 'id', prefix: 'D', width: 3 },
+  brain_sticky_notes: { column: 'id', prefix: 'SN-', width: 3 },
+};
+
+/**
+ * The counter display-key column of `table`, or null when its key is not a
+ * counter (T13405).
+ *
+ * @param table - A sync-set table.
+ * @returns The key column, or null.
+ */
+export function displayKeyColumn(table: string): string | null {
+  return DISPLAY_KEYS[table]?.column ?? null;
+}

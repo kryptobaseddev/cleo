@@ -10,8 +10,7 @@
 import type { DatabaseSync } from 'node:sqlite';
 import type { CloudNumberReport } from '@cleocode/contracts';
 import type { LedgerOp } from '@cleocode/contracts/ledger';
-import { UID_COLUMN } from '../row-identity-registry.js';
-import { displayKeyColumn } from './collision-settle.js';
+import { displayKeyColumn, UID_COLUMN } from '../row-identity-registry.js';
 import { listHeldOps } from './held.js';
 import { stagedTxns } from './inbox.js';
 import { hasTable } from './schema.js';

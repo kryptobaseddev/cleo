@@ -685,6 +685,56 @@ export function rederiveAcIdsNative(
   return count;
 }
 
+/**
+ * Give a renumbered child's criterion on its parent the next free place when
+ * another child's criterion takes its place (T16060). Two devices that each add
+ * a child to one parent offline give both criteria the same ordinal, which is
+ * unique per task, so one device would refuse the other's.
+ *
+ * @param nativeDb - The project `cleo.db` handle, inside the rename's transaction.
+ * @param childId - The child's new display id.
+ * @param taken - Ordinals other devices' waiting criteria take on a parent, by its uid.
+ * @returns Rows moved.
+ * @task T16060
+ * @sync-side-effect identity.local-minting the re-mint of a colliding task number moves its criterion on the parent (T16060)
+ */
+export function moveChildAcOrdinalNative(
+  nativeDb: DatabaseSync,
+  childId: string,
+  taken: (parentUid: string) => readonly number[],
+): number {
+  if (!hasMainColumn(nativeDb, 'tasks_task_acceptance_criteria', 'source_key')) return 0;
+  const rows = nativeDb
+    .prepare(
+      `SELECT c.uid, c.ordinal, c.task_id AS parent, t.uid AS parentUid
+         FROM main.tasks_task_acceptance_criteria c JOIN main.tasks_tasks t ON t.id = c.task_id
+        WHERE c.source_key = ?`,
+    )
+    .all(`child:${childId}`) as Array<{
+    uid: string;
+    ordinal: number;
+    parent: string;
+    parentUid: string;
+  }>;
+  let moved = 0;
+  for (const row of rows) {
+    const others = taken(row.parentUid);
+    // A negative ordinal is a place already lost, parked by the sync replay.
+    if (row.ordinal > 0 && !others.includes(row.ordinal)) continue;
+    const { top } = nativeDb
+      .prepare(
+        'SELECT max(ordinal) AS top FROM main.tasks_task_acceptance_criteria WHERE task_id = ?',
+      )
+      .get(row.parent) as { top: number };
+    moved += Number(
+      nativeDb
+        .prepare('UPDATE main.tasks_task_acceptance_criteria SET ordinal = ? WHERE uid = ?')
+        .run(Math.max(0, top, ...others) + 1, row.uid).changes,
+    );
+  }
+  return moved;
+}
+
 /** One row of `tasks_display_id_aliases`. */
 export interface DisplayIdAliasRow {
   readonly uid: string;
