@@ -1422,82 +1422,90 @@ export function reconcileBrainMigrationsForConsolidatedDb(
   // classify a satisfied migration as missing.
   let marked = 0;
   let applied = 0;
-  for (const m of localMigrations) {
-    if (existingHashes.has(m.hash)) continue;
-    const fullSql = stripSqlComments(m.sql.join('\n'));
-    // Follow the SQLite table-rebuild/rename idiom (`CREATE TABLE x_new …; ALTER
-    // TABLE x_new RENAME TO x`): the migration's RESULT table is the FINAL name,
-    // not the transient intermediate.
-    const renameMap = new Map<string, string>();
-    const renameFinals: string[] = [];
-    for (const match of fullSql.matchAll(renameRegex)) {
-      renameMap.set(match[1] as string, match[2] as string);
-      renameFinals.push(match[2] as string);
-    }
-    const resultTables = new Set<string>(renameFinals);
-    for (const match of fullSql.matchAll(createTableRegex)) {
-      const created = match[1] as string;
-      resultTables.add(renameMap.get(created) ?? created);
-    }
-    const addColumns: Array<{ table: string; column: string }> = [];
-    for (const match of fullSql.matchAll(addColumnRegex)) {
-      addColumns.push({ table: match[1] as string, column: match[2] as string });
-    }
+  const journaled: string[] = [];
+  try {
+    for (const m of localMigrations) {
+      if (existingHashes.has(m.hash)) continue;
+      const fullSql = stripSqlComments(m.sql.join('\n'));
+      // Follow the SQLite table-rebuild/rename idiom (`CREATE TABLE x_new …; ALTER
+      // TABLE x_new RENAME TO x`): the migration's RESULT table is the FINAL name,
+      // not the transient intermediate.
+      const renameMap = new Map<string, string>();
+      const renameFinals: string[] = [];
+      for (const match of fullSql.matchAll(renameRegex)) {
+        renameMap.set(match[1] as string, match[2] as string);
+        renameFinals.push(match[2] as string);
+      }
+      const resultTables = new Set<string>(renameFinals);
+      for (const match of fullSql.matchAll(createTableRegex)) {
+        const created = match[1] as string;
+        resultTables.add(renameMap.get(created) ?? created);
+      }
+      const addColumns: Array<{ table: string; column: string }> = [];
+      for (const match of fullSql.matchAll(addColumnRegex)) {
+        addColumns.push({ table: match[1] as string, column: match[2] as string });
+      }
 
-    const tablesSatisfied =
-      resultTables.size > 0 &&
-      [...resultTables].every((t) => tableExists(nativeDb, t) || eliminatedTables.has(t));
-    const altersSatisfied =
-      resultTables.size === 0 &&
-      addColumns.length > 0 &&
-      addColumns.every(({ table, column }) => columnExists(table, column));
+      const tablesSatisfied =
+        resultTables.size > 0 &&
+        [...resultTables].every((t) => tableExists(nativeDb, t) || eliminatedTables.has(t));
+      const altersSatisfied =
+        resultTables.size === 0 &&
+        addColumns.length > 0 &&
+        addColumns.every(({ table, column }) => columnExists(table, column));
 
-    if (tablesSatisfied || altersSatisfied) {
-      // Net effect (table/columns) already present — journal without re-running
-      // the table/column DDL. BUT first replay any `CREATE [UNIQUE] INDEX IF NOT
-      // EXISTS` statements the migration carries: the consolidated migration may
-      // create a prefixed table with a DIFFERENT (incomplete) index set than the
-      // legacy `drizzle-brain` lineage. A missing UNIQUE index is not cosmetic —
-      // e.g. `idx_transcript_events_session_seq` powers the
-      // `brain_transcript_events` re-ingest dedup; without it, INSERT-OR-IGNORE
-      // re-inserts duplicates. `CREATE … INDEX IF NOT EXISTS` is idempotent (a
-      // no-op when the index already exists), so replaying them is safe and
-      // closes any consolidated-vs-runtime index drift.
-      for (const statement of m.sql) {
-        // Only replay pure `CREATE [UNIQUE] INDEX IF NOT EXISTS` statements (after
-        // stripping any leading comment). A statement that ALSO contains other
-        // DDL (CREATE TABLE / ALTER) is skipped — re-running those would collide.
-        const stripped = stripSqlComments(statement).trim();
-        if (
-          /^CREATE\s+(?:UNIQUE\s+)?INDEX\s+IF\s+NOT\s+EXISTS/i.test(stripped) &&
-          !/CREATE\s+TABLE|ALTER\s+TABLE/i.test(stripped)
-        ) {
-          nativeDb.exec(statement);
+      if (tablesSatisfied || altersSatisfied) {
+        // Net effect (table/columns) already present — journal without re-running
+        // the table/column DDL. BUT first replay any `CREATE [UNIQUE] INDEX IF NOT
+        // EXISTS` statements the migration carries: the consolidated migration may
+        // create a prefixed table with a DIFFERENT (incomplete) index set than the
+        // legacy `drizzle-brain` lineage. A missing UNIQUE index is not cosmetic —
+        // e.g. `idx_transcript_events_session_seq` powers the
+        // `brain_transcript_events` re-ingest dedup; without it, INSERT-OR-IGNORE
+        // re-inserts duplicates. `CREATE … INDEX IF NOT EXISTS` is idempotent (a
+        // no-op when the index already exists), so replaying them is safe and
+        // closes any consolidated-vs-runtime index drift.
+        for (const statement of m.sql) {
+          // Only replay pure `CREATE [UNIQUE] INDEX IF NOT EXISTS` statements (after
+          // stripping any leading comment). A statement that ALSO contains other
+          // DDL (CREATE TABLE / ALTER) is skipped — re-running those would collide.
+          const stripped = stripSqlComments(statement).trim();
+          if (
+            /^CREATE\s+(?:UNIQUE\s+)?INDEX\s+IF\s+NOT\s+EXISTS/i.test(stripped) &&
+            !/CREATE\s+TABLE|ALTER\s+TABLE/i.test(stripped)
+          ) {
+            nativeDb.exec(statement);
+          }
         }
+        insertJournalEntry(nativeDb, m.hash, m.folderMillis, m.name ?? '');
+        existingHashes.add(m.hash);
+        journaled.push(m.name ?? '');
+        marked++;
+        continue;
+      }
+
+      // Genuinely missing (an unprefixed runtime table the consolidated migration
+      // omits) — execute its statements directly, then journal it. These migrations
+      // are `IF NOT EXISTS` DDL + idempotent backfills, safe to native-exec. An ADD
+      // COLUMN whose column already exists is skipped (T13719): a partly applied
+      // column set (an interrupted run, or an older ad-hoc ALTER) must not throw
+      // "duplicate column name" on every open.
+      for (const statement of m.sql) {
+        const add =
+          /^ALTER\s+TABLE\s+(?:main\.)?[`"]?(\w+)[`"]?\s+ADD\s+COLUMN\s+[`"]?(\w+)[`"]?/i.exec(
+            stripSqlComments(statement).trim(),
+          );
+        if (add && columnExists(add[1] as string, add[2] as string)) continue;
+        nativeDb.exec(statement);
       }
       insertJournalEntry(nativeDb, m.hash, m.folderMillis, m.name ?? '');
       existingHashes.add(m.hash);
-      marked++;
-      continue;
+      journaled.push(m.name ?? '');
+      applied++;
     }
-
-    // Genuinely missing (an unprefixed runtime table the consolidated migration
-    // omits) — execute its statements directly, then journal it. These migrations
-    // are `IF NOT EXISTS` DDL + idempotent backfills, safe to native-exec. An ADD
-    // COLUMN whose column already exists is skipped (T13719): a partly applied
-    // column set (an interrupted run, or an older ad-hoc ALTER) must not throw
-    // "duplicate column name" on every open.
-    for (const statement of m.sql) {
-      const add =
-        /^ALTER\s+TABLE\s+(?:main\.)?[`"]?(\w+)[`"]?\s+ADD\s+COLUMN\s+[`"]?(\w+)[`"]?/i.exec(
-          stripSqlComments(statement).trim(),
-        );
-      if (add && columnExists(add[1] as string, add[2] as string)) continue;
-      nativeDb.exec(statement);
-    }
-    insertJournalEntry(nativeDb, m.hash, m.folderMillis, m.name ?? '');
-    existingHashes.add(m.hash);
-    applied++;
+  } finally {
+    // Each one is committed on its own, so a later failure keeps the ones before it (T16107).
+    recordMigrationRun(nativeDb, journaled);
   }
   return { marked, applied };
 }

@@ -23,7 +23,7 @@ import { join } from 'node:path';
 import type { DatabaseSync } from 'node:sqlite';
 import { resolveCorePackageMigrationsFolder } from '../resolve-migrations-folder.js';
 import { schemaObjectExists } from '../sqlite-native.js';
-import { assertSchemaChangesAllowed } from '../worktree-build-guard.js';
+import { assertSchemaChangesAllowed, recordMigrationRun } from '../worktree-build-guard.js';
 
 /** The migrations sub-directory that holds the sync schema. */
 export const SYNC_SCHEMA_SET = 'sync-journal';
@@ -250,6 +250,7 @@ export function ensureSyncSchema(
   const stamp = (options.now ?? new Date()).toISOString();
   const nested = db.isTransaction;
   db.exec(nested ? 'SAVEPOINT sync_schema' : 'BEGIN IMMEDIATE');
+  let done: string[];
   try {
     const todo = pending(folders, appliedSyncSchemaHashes(db));
     for (const f of todo) {
@@ -260,11 +261,13 @@ export function ensureSyncSchema(
       putSyncMeta(db, `${APPLIED_PREFIX}${f.name}`, f.hash, stamp);
     }
     db.exec(nested ? 'RELEASE sync_schema' : 'COMMIT');
-    return todo.map((f) => f.name);
+    done = todo.map((f) => f.name);
   } catch (err) {
     db.exec(nested ? 'ROLLBACK TO sync_schema; RELEASE sync_schema' : 'ROLLBACK');
     throw err;
   }
+  recordMigrationRun(db, done);
+  return done;
 }
 
 /**

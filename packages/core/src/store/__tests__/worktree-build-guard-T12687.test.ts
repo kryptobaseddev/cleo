@@ -413,15 +413,20 @@ describe('T16107 — a candidate build is not a release', () => {
     }
   });
 
-  /** Forget the newest migration of a lineage, as in a store written by an older build. */
-  function forgetNewest(seed: DatabaseSync, lineageName: string): void {
+  /**
+   * Forget the newest migrations of a lineage, as in a store written by an older build.
+   * Lineages may share a name; the one that ran last holds the newest row.
+   */
+  function forgetNewest(seed: DatabaseSync, lineageName: string, count = 1): string[] {
     const newest = readdirSync(resolveCorePackageMigrationsFolder(lineageName))
       .filter((f) => /^\d{14}_/.test(f))
       .sort()
-      .at(-1);
-    expect(
-      seed.prepare('DELETE FROM "__drizzle_migrations" WHERE name = ?').run(newest ?? '').changes,
-    ).toBe(1);
+      .slice(-count);
+    const forget = seed.prepare(
+      'DELETE FROM "__drizzle_migrations" WHERE id = (SELECT max(id) FROM "__drizzle_migrations" WHERE name = ?)',
+    );
+    for (const name of newest) expect(forget.run(name).changes).toBe(1);
+    return newest;
   }
   /** Run `act` on an open handle of the store, then close it. */
   const onHandle = (act: (native: DatabaseSync) => void) => async (store: string) => {
@@ -487,6 +492,50 @@ describe('T16107 — a candidate build is not a release', () => {
       }
     } finally {
       setWorktreeBuildGuardForTests(null);
+      await env.cleanup();
+    }
+  });
+
+  it('the brain and sync runners record exactly the migrations they journal', async () => {
+    const env = await createTestDb();
+    try {
+      await getBrainDb(env.tempDir);
+      const store = join(realpathSync(env.cleoDir), 'older', 'cleo.db');
+      mkdirSync(dirname(store));
+      const current = new DatabaseSync(join(env.cleoDir, 'cleo.db'));
+      current.exec(`VACUUM INTO '${store}'`);
+      current.close();
+      await onHandle((native) => {
+        const brain = forgetNewest(native, 'drizzle-brain', 2);
+        const names = (sql: string) =>
+          (native.prepare(sql).all() as Array<{ name: string }>).map((row) => row.name);
+        const last = names('SELECT max(id) AS name FROM "__drizzle_migrations"')[0];
+        const recorded = (): string[][] =>
+          readFileSync(migrationRunsPath(store), 'utf8')
+            .trim()
+            .split('\n')
+            .map((line) => (JSON.parse(line) as { migrations: string[] }).migrations);
+
+        establishBrainSchema(native, store);
+        const journaled = names(
+          `SELECT name FROM "__drizzle_migrations" WHERE id > ${last} ORDER BY id`,
+        );
+        expect(journaled).toEqual(brain);
+        expect(recorded()).toEqual([journaled]);
+
+        ensureSyncSchema(native);
+        const applied = names(
+          "SELECT substr(key, 8) AS name FROM _sync_meta WHERE key LIKE 'schema:%' ORDER BY key",
+        );
+        expect(applied.length).toBeGreaterThan(0);
+        expect(recorded()).toEqual([journaled, applied]);
+
+        // Nothing pending, nothing recorded.
+        establishBrainSchema(native, store);
+        ensureSyncSchema(native);
+        expect(recorded()).toHaveLength(2);
+      })(store);
+    } finally {
       await env.cleanup();
     }
   });
