@@ -365,7 +365,12 @@ describe('bundled public reference (T15831)', () => {
     expect(result.status).toBe(flag === '0' ? 0 : 1);
     expect(readdirSync(dist)).toEqual(['build-provenance.json']);
     const stamp = JSON.parse(readFileSync(join(dist, 'build-provenance.json'), 'utf8'));
-    expect(stamp).toEqual({ schema: 1, gitHead: null, builtAt: expect.any(String) });
+    expect(stamp).toEqual({
+      schema: 1,
+      gitHead: null,
+      builtAt: expect.any(String),
+      release: false,
+    });
   });
 
   it('requires exactly the canonical id, text, source and title-free citation', () => {

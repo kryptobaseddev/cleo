@@ -164,6 +164,15 @@ describe('what is exported', () => {
     });
   });
 
+  it('leaves out a search index that no function rebuilds, by name and with a reason', () => {
+    const { tables, leftOut } = exportMemoryTables(stores.paths.project, 'project');
+    expect(leftOut).toContainEqual({
+      table: 'conduit_messages_fts',
+      reason: 'a search index over rows of another table',
+    });
+    expect(tables.filter(({ table }) => table.startsWith('conduit_messages_fts'))).toEqual([]);
+  });
+
   it.each(SCOPES)('%s: names a derived table the store does not have', (scope) => {
     const { leftOut } = exportMemoryTables(stores.paths[scope], scope);
     // No global store has the vector table; a project store lacks it without the extension.
