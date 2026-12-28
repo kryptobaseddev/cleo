@@ -736,6 +736,7 @@ jobs:
           set -euo pipefail
           echo "CANT_SOURCE_HASH=$(node scripts/native-source-hash.mjs cant)" >> "$GITHUB_ENV"
           echo "WORKTREE_SOURCE_HASH=$(node scripts/native-source-hash.mjs worktree)" >> "$GITHUB_ENV"
+          echo "WARM_SOURCE_HASH=$(node scripts/native-source-hash.mjs warm)" >> "$GITHUB_ENV"
 
       - name: Setup pnpm
         uses: pnpm/action-setup@v4
@@ -792,14 +793,11 @@ jobs:
         with:
           pattern: warm-*
           path: packages/cleo/bin/native
+          merge-multiple: true
       - name: Verify bundled clients and render offline root help
         run: |
           cd packages/cleo
-          for platform in darwin-arm64 darwin-x64 linux-arm64 linux-x64 win32-x64; do
-            exe=cleo-warm
-            if [[ "$platform" == win32-* ]]; then exe=cleo-warm.exe; fi
-            test -s "bin/native/warm-$platform/$exe"
-          done
+          bash ../../scripts/verify-warm-clients.sh bin/native "$WARM_SOURCE_HASH"
           bash ../../scripts/render-warm-help.sh
           npm pack --dry-run --json --offline --ignore-scripts > "$RUNNER_TEMP/cli-after.json"
           jq -e '[.[0].files[].path | select(startswith("bin/native/warm-"))] | length == 5' "$RUNNER_TEMP/cli-after.json"

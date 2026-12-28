@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 /**
- * Native SOURCE hash for the napi addons the release bundles.
+ * Native SOURCE hash for the native binaries the release bundles.
  *
  * Until now every native binary was stamped with `GITHUB_SHA`, so the release
  * rebuilt 8 cant triples + WASI and 4 worktree triples from scratch on every
@@ -65,9 +65,9 @@ const SHARED_PATHS = ['Cargo.lock', 'Cargo.toml', 'rust-toolchain.toml', '.cargo
  * `paths` are git pathspecs; `exclude` removes tracked files whose content is
  * covered by a projection instead; `projections` name a manifest and the keys
  * of it that reach the build; `napiCli` names the file that pins the exact
- * `@napi-rs/cli` version the build runs.
+ * `@napi-rs/cli` version the build runs, or is null for a plain cargo build.
  *
- * @type {Record<string, { paths: string[]; exclude: string[]; projections: { file: string; pick: (manifest: Record<string, unknown>) => unknown }[]; napiCli: string }>}
+ * @type {Record<string, { paths: string[]; exclude: string[]; projections: { file: string; pick: (manifest: Record<string, unknown>) => unknown }[]; napiCli: string | null }>}
  */
 export const NATIVE_SOURCE_SETS = {
   cant: {
@@ -120,6 +120,21 @@ export const NATIVE_SOURCE_SETS = {
     // The build step runs `pnpm --package=@napi-rs/cli@<v> dlx napi build`.
     napiCli: '.github/workflows/worktree-napi-prebuild.yml',
   },
+  // The native CLI clients (T16070): plain cargo binaries, no napi CLI.
+  warm: {
+    paths: [
+      'crates/cleo-warm-client',
+      'crates/cleo-store',
+      // Read by crates/cleo-store/build.rs, every lineage folder.
+      'packages/core/migrations',
+      ...SHARED_PATHS,
+      '.github/workflows/cleo-warm-prebuild.yml',
+      'scripts/native-source-hash.mjs',
+    ],
+    exclude: [],
+    projections: [],
+    napiCli: null,
+  },
 };
 
 /**
@@ -158,7 +173,7 @@ export function pinnedNapiCliVersion(text, file) {
 /**
  * Compute the native source hash for one addon.
  *
- * @param {keyof typeof NATIVE_SOURCE_SETS} addon - `cant` or `worktree`
+ * @param {keyof typeof NATIVE_SOURCE_SETS} addon - `cant`, `worktree` or `warm`
  * @param {string} [root] - repository root (defaults to cwd)
  * @returns {string} lowercase hex sha256
  */
@@ -200,11 +215,13 @@ export function computeNativeSourceHash(addon, root = process.cwd()) {
     const picked = projection.pick(JSON.parse(raw));
     hash.update(`${projection.file}\0${JSON.stringify(picked)}\n`);
   }
-  const napiCliText = execFileSync('git', ['cat-file', 'blob', `:${set.napiCli}`], {
-    cwd: root,
-    encoding: 'utf8',
-  });
-  hash.update(`@napi-rs/cli\0${pinnedNapiCliVersion(napiCliText, set.napiCli)}\n`);
+  if (set.napiCli !== null) {
+    const napiCliText = execFileSync('git', ['cat-file', 'blob', `:${set.napiCli}`], {
+      cwd: root,
+      encoding: 'utf8',
+    });
+    hash.update(`@napi-rs/cli\0${pinnedNapiCliVersion(napiCliText, set.napiCli)}\n`);
+  }
   return hash.digest('hex');
 }
 
@@ -214,5 +231,6 @@ if (process.argv[1]?.endsWith('native-source-hash.mjs')) {
     console.error(`usage: native-source-hash.mjs <${Object.keys(NATIVE_SOURCE_SETS).join('|')}>`);
     process.exit(2);
   }
-  process.stdout.write(`${computeNativeSourceHash(/** @type {'cant' | 'worktree'} */ (addon))}\n`);
+  const name = /** @type {'cant' | 'worktree' | 'warm'} */ (addon);
+  process.stdout.write(`${computeNativeSourceHash(name)}\n`);
 }
