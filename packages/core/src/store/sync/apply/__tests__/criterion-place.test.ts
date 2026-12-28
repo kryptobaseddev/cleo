@@ -46,6 +46,26 @@ describe('devices that allocated the same T number offline (T16060)', () => {
       ).map((r) => [r.text, r.ordinal]),
     );
 
+  it('three children under one number and place may leave a place empty: no other criterion is renumbered for it', async () => {
+    const devices = await shared('a', 'b', 'c');
+    for (const [i, title, taskFp, fp] of [
+      [0, 'xray', 'fp-a', 'fp-a'],
+      [1, 'yankee', 'fp-c', 'fp-b'],
+      [2, 'zulu', 'fp-b', 'fp-c'],
+    ] as const) {
+      write(
+        devices[i] as Device,
+        `INSERT INTO tasks_tasks (id, title, type, status, priority, parent_id, uid, birth_fp)
+           VALUES ('T002', '${title}', 'task', 'pending', 'medium', 'T001', 'task-${title}', '${taskFp}');
+         INSERT INTO tasks_task_acceptance_criteria (id, task_id, ordinal, text, kind, source_key, uid, birth_fp)
+           VALUES ('ac-${title}', 'T001', 1, '${title}', 'child_task', 'child:T002', 'uid-${title}', '${fp}')`,
+      );
+    }
+    quiet([...devices].reverse());
+    converged(devices);
+    for (const d of devices) expect(placesOf(d)).toEqual({ xray: 1, yankee: 3, zulu: 4 });
+  });
+
   for (const moved of ['loses', 'wins'] as const) {
     for (const order of [
       [0, 1, 2],

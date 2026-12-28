@@ -452,13 +452,16 @@ function numberClaimed(db: DatabaseSync, staged: readonly StagedTxn[], id: strin
   const col = table ? displayKeyColumn(table) : null;
   if (!table || !col || !hasTable(db, table)) return false;
   const here = db
-    .prepare(`SELECT ${q(UID_COLUMN)} AS uid FROM main.${q(table)} WHERE ${q(col)} = ?`)
-    .get(key) as { uid: string | null } | undefined;
-  return (
-    here !== undefined &&
-    staged.some((st) =>
-      st.txn.ops.some((o) => o.t === table && o.a?.[col] === key && o.u !== here.uid),
+    .prepare(
+      `SELECT ${q(UID_COLUMN)} AS uid, ${q(BIRTH_FP_COLUMN)} AS fp FROM main.${q(table)} WHERE ${q(col)} = ?`,
     )
+    .get(key) as { uid: string | null; fp: string | null } | undefined;
+  if (here === undefined) return false;
+  // Two rows of one second share a uid: the fingerprint tells them apart.
+  const other = (o: LedgerOp): boolean =>
+    o.u !== here.uid || (o.bfp !== undefined && here.fp !== null && o.bfp !== here.fp);
+  return staged.some((st) =>
+    st.txn.ops.some((o) => o.t === table && o.a?.[col] === key && other(o)),
   );
 }
 

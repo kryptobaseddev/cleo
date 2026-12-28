@@ -324,7 +324,11 @@ export function settled(
       [...titles].sort().flatMap((t) => [`${t}: tests pass`, `${t}: only ${t}`]),
     );
     expect(got.places.map((p) => p.title)).toEqual([...titles].sort());
-    expect(got.places.map((p) => p.ordinal).sort()).toEqual(titles.map((_, i) => i + 1));
+    // Each its own place. A place may stay empty: a criterion that lost its place
+    // twice goes above every place taken then (see criterion-place.test.ts).
+    const places = got.places.map((p) => Number(p.ordinal));
+    expect(new Set(places).size).toBe(titles.length);
+    expect(Math.min(...places)).toBe(1);
   }
 }
 

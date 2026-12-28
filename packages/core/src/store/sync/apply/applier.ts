@@ -167,6 +167,7 @@ import {
   followUidAliases,
   hasUidAlias,
   markAliasPlaced,
+  ownRekeyHlc,
   PAGE_NODES,
   recordUidAlias,
 } from '../uid-alias.js';
@@ -628,6 +629,8 @@ function planTxn(
     const k = rowKey(op.t, op.u);
     if (op.o === 'K') {
       const nu = op.nu ?? op.u;
+      // It moves nothing: a device before T16251 could send its own K this way.
+      if (nu === op.u && (op.obfp ?? op.bfp) === op.bfp) continue;
       const known = (u: string): boolean =>
         states.get(rowKey(op.t, u))?.live === true ||
         rowExists(api, op.t, u) ||
@@ -1193,7 +1196,15 @@ function applyRekey(
   // Local captures and unsent ops still naming the old uid follow it (§3.3 G).
   // First: remapping after the re-key would rewrite the re-key's own capture,
   // and it would no longer match its `*K` intent.
-  remapPending(c.db, { table: op.t, oldUid: op.u, newUid: nu, newBfp: op.bfp ?? null });
+  const refsSince = ownRekeyHlc(c.db, op.t, op.u, c.replica);
+  remapPending(c.db, {
+    table: op.t,
+    oldUid: op.u,
+    newUid: nu,
+    newBfp: op.bfp ?? null,
+    ...(oldFp ? { oldBfp: oldFp } : {}),
+    ...(refsSince ? { refsSince } : {}),
+  });
   c.api.rekeyRow(op.t, op.u, nu, op.bfp ?? null);
   // Another replica settled a uid collision by re-keying a loser this replica
   // had placed: its own earlier references to the old uid meant this row, so

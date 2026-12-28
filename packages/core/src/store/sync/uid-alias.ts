@@ -351,6 +351,31 @@ export function followUidAliases(
 }
 
 /**
+ * When this replica gave its own row that had `uid` another one, or null. What
+ * it wrote about `uid` before that means its own row, not the one there now.
+ *
+ * @param db - The store.
+ * @param table - The row's table.
+ * @param uid - The uid the row left.
+ * @param replica - This replica.
+ * @returns The HLC of its last re-key of that uid.
+ */
+export function ownRekeyHlc(
+  db: DatabaseSync,
+  table: string,
+  uid: string,
+  replica: string,
+): string | null {
+  if (!hasTable(db, UID_ALIAS_JOURNAL_TABLE)) return null;
+  const row = db
+    .prepare(
+      `SELECT max(hlc) AS hlc FROM ${UID_ALIAS_JOURNAL_TABLE} WHERE tbl = ? AND old_uid = ? AND origin = ?`,
+    )
+    .get(table, uid, replica) as { hlc: string | null };
+  return row.hlc;
+}
+
+/**
  * Name in every op the uid its row has now: by a later unsent re-key, or by the
  * alias a sequenced one left. A rebase never undoes a re-key, since another row
  * may hold the old uid (T16251).
