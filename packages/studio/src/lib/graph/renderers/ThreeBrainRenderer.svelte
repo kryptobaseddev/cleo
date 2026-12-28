@@ -735,7 +735,8 @@
     // layout a second time per frame, including when the canvas is hidden.
     simulation.stop();
     simulation.tick(1);
-    simulation.alphaTarget(prefersReducedMotion || breathingPaused ? 0 : IDLE_ALPHA);
+    // The tick guard owns pause and reduced motion. Keep the same target on resume.
+    simulation.alphaTarget(IDLE_ALPHA);
 
     // Allocate node geometry buffers.
     const count = graphNodes.length;

@@ -217,6 +217,9 @@ describe('ThreeBrainRenderer — T990 Agent-B rebuild contract', () => {
   it('uses IDLE_ALPHA constant for breathing simulation', () => {
     expect(source).toMatch(/IDLE_ALPHA\s*=\s*0\.012/);
     expect(source).toMatch(/alphaTarget\(IDLE_ALPHA\)/);
+    expect(source).toMatch(
+      /if \(!prefersReducedMotion && !breathingPaused && simulation\) \{\s*simulation\.tick\(1\)/,
+    );
   });
 
   it('has dynamic raycaster threshold based on camera distance', () => {
