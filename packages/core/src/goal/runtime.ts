@@ -24,7 +24,7 @@
  */
 
 import { execFileSync, spawnSync } from 'node:child_process';
-import { lstatSync, readFileSync, realpathSync } from 'node:fs';
+import { readFileSync, realpathSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import { basename, delimiter, dirname, join, sep } from 'node:path';
 import { pathToFileURL } from 'node:url';
@@ -727,13 +727,6 @@ export async function readResumeGoal(
   const read = 'cleo goal status';
   const unavailable = { status: 'unknown', read } as const;
   try {
-    // No store or custom location (Goal ADR-001). Only the runtime reads run records.
-    if (
-      !['.cleo/goals', '.opencode/goals', '.cleo/goal-store.json'].some((path) =>
-        lstatSync(join(projectRoot, path), { throwIfNoEntry: false }),
-      )
-    )
-      return { status: 'none' };
     const bin = resolveGoalBin(env);
     if (!bin) return unavailable;
     const deadline = Date.now() + 500;

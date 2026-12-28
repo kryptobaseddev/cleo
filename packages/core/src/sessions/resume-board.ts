@@ -18,6 +18,7 @@
  */
 
 import { createHash, hash } from 'node:crypto';
+import { lstatSync } from 'node:fs';
 import { access } from 'node:fs/promises';
 import { join } from 'node:path';
 import type { DatabaseSync, SQLOutputValue } from 'node:sqlite';
@@ -59,6 +60,7 @@ import type {
   ActionPrStatus,
   ResumeCheckpointFreshness,
   ResumeDirectives,
+  ResumeGoal,
   ResumeLeadCheckpoint,
   ResumeLeadCheckpointAge,
   ResumeLeadChecks,
@@ -2387,6 +2389,19 @@ function leadSourceGap(
   return undefined;
 }
 
+/** Keep the runtime off the cold path without a store or custom location (Goal ADR-001). */
+async function projectGoal(root: string): Promise<ResumeGoal> {
+  try {
+    const locations = ['.cleo/goals', '.opencode/goals', '.cleo/goal-store.json'];
+    if (!locations.some((path) => lstatSync(join(root, path), { throwIfNoEntry: false })))
+      return { status: 'none' };
+    const { readResumeGoal } = await import('../goal/runtime.js');
+    return await readResumeGoal(root);
+  } catch {
+    return { status: 'unknown', read: 'cleo goal status' };
+  }
+}
+
 /** Read the declared roots, the incumbent and the PR queue once for both projections. */
 async function leadInputs(
   projectRoot: string,
@@ -2437,7 +2452,7 @@ async function leadInputs(
     import('../cloud/project-sync-receipt.js')
       .then(({ projectSyncHint }) => projectSyncHint(projectRoot, db))
       .catch((): ProjectSyncHint => ({ text: 'Project sync unknown. Check cleo cloud status.' })),
-    import('../goal/runtime.js').then(({ readResumeGoal }) => readResumeGoal(projectRoot)),
+    projectGoal(projectRoot),
   ]);
   const notice = unboundLeadNotice(seat.incumbent);
   const rootIds = [a.source, ...a.roots].flatMap((r) => (r?.task ? [r.task.id] : []));
@@ -4795,7 +4810,7 @@ async function summarize(
     ? await (await import('./orphan-recovery.js')).readHeldWork(projectRoot)
     : {};
   const summary: ResumeSummary = {
-    goal: await (await import('../goal/runtime.js')).readResumeGoal(projectRoot),
+    goal: await projectGoal(projectRoot),
     ...held,
     projectAnchors: {
       ...anchors,

@@ -448,6 +448,7 @@ describe('cleo resume leads with the typed handoff (T15646)', () => {
       read: 'cleo goal status',
     } as const;
     const get = vi.spyOn(runtime, 'readResumeGoal').mockResolvedValue(goal);
+    await mkdir(join(root, '.cleo', 'goals'));
     const view = await read();
     expect(view).toMatchObject({
       goal,
