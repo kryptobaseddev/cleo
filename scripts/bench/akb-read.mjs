@@ -10,7 +10,9 @@
  * without the gate, which answers however old the file is.
  *
  * Each is measured on a store that rests, and with a commit of another connection
- * before every call that touches a task and no memory.
+ * before every call that touches a task and no memory. These processes have opened and
+ * closed the file once before, so their opening is a warm reopen. What a cold one costs
+ * is measured apart: from the start of a fresh process to its first permitted answer.
  *
  * It only runs when called: CI does not. After nine minutes it stops, says where, and
  * fails.
@@ -30,6 +32,7 @@ import {
   writeFileSync,
   writeSync,
 } from 'node:fs';
+import { createRequire } from 'node:module';
 import { tmpdir } from 'node:os';
 import { dirname, join, sep } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
@@ -118,29 +121,75 @@ async function make(storePath, file, device, count) {
   };
 }
 
+/**
+ * Make every `get` of the engine name the last change of its file. The gate loads the
+ * engine once for a process, so this reaches its readers too.
+ *
+ * @param {number} [known] - That change. Without it the first `get` asks the file.
+ * @returns {() => number} How often the engine was asked in this way.
+ */
+async function pin(known) {
+  const { loadAkbEngine } = await load('memory/pilot/akb-engine');
+  // Loads and checks the engine. Node then gives the same module again, and opens nothing.
+  loadAkbEngine('akb');
+  const file = new URL('../../packages/core/vendor/akb/engine-file.mjs', import.meta.url);
+  const own = createRequire(import.meta.url)(realpathSync(file)).Akb.prototype;
+  const { get } = own;
+  assert.equal(typeof get, 'function');
+  let last = known;
+  let asked = 0;
+  own.get = async function (actor, key, opts) {
+    last ??= (await this.checkpoint())?.seq;
+    assert(Number.isInteger(last), 'the file names no last change');
+    asked++;
+    return Reflect.apply(get, this, [actor, key, { known: last, ...opts }]);
+  };
+  return () => asked;
+}
+
+/** The reader of the loader alone, or the one behind the gate. */
+async function openReader(storePath, file, device, arm) {
+  if (arm === 'raw') {
+    const { loadAkbEngine } = await load('memory/pilot/akb-engine');
+    const { memoryReader } = await load('memory/pilot/akb-proof');
+    const raw = await loadAkbEngine('akb').openStore(file);
+    const actor = memoryReader(scope, 'personal');
+    return { get: (key) => raw.get(actor, key), close: () => raw.close() };
+  }
+  const { openCurrentMemoryExport } = await load('memory/pilot/akb-read');
+  const caller = () => ({ audience: 'personal', history: false });
+  return openCurrentMemoryExport({ backend: 'akb', storePath, scope, file, device, caller });
+}
+
+const digestOf = (entries) =>
+  createHash('sha256')
+    .update(JSON.stringify(entries.map(({ title, data, citation }) => [title, data, citation])))
+    .digest('hex');
+
+/** Milliseconds from the start of this process by its parent to the first answer. */
+async function first(storePath, file, device, key, arm) {
+  const asked = arm === 'pinned' ? await pin() : () => 0;
+  const reader = await openReader(storePath, file, device, arm);
+  const entry = await reader.get(key);
+  const time = performance.timeOrigin + performance.now() - Number(process.env.AKB_READ_STARTED);
+  assert.equal(entry?.key, key);
+  assert.equal(asked(), arm === 'pinned' ? 1 : 0);
+  await reader.close();
+  return { time, said: digestOf([entry]) };
+}
+
 /** Ten calls, one after the other, and how long each took in milliseconds. */
 async function calls(storePath, file, device, keys, arm, commits) {
   const { loadAkbEngine } = await load('memory/pilot/akb-engine');
-  const { memoryReader } = await load('memory/pilot/akb-proof');
-  const { openCurrentMemoryExport } = await load('memory/pilot/akb-read');
+  // Loaded before anything is timed.
+  await load('memory/pilot/akb-read');
   const { exportMemoryTables } = await load('memory/pilot/export');
-  const engine = loadAkbEngine('akb');
 
   // In every arm, so that all start with an engine that has opened this file once.
-  const first = await engine.openStore(file);
-  const known = (await first.checkpoint())?.seq;
-  const own = Object.getPrototypeOf(first);
-  await first.close();
-  let pinned = 0;
-  if (arm === 'pinned') {
-    assert(Number.isInteger(known), 'the file names no last change');
-    const { get } = own;
-    assert.equal(typeof get, 'function');
-    own.get = function (actor, key, opts) {
-      pinned++;
-      return Reflect.apply(get, this, [actor, key, { known, ...opts }]);
-    };
-  }
+  const before = await loadAkbEngine('akb').openStore(file);
+  const known = (await before.checkpoint())?.seq;
+  await before.close();
+  const asked = arm === 'pinned' ? await pin(known) : () => 0;
 
   const times = {};
   const timed = async (name, step) => {
@@ -149,15 +198,7 @@ async function calls(storePath, file, device, keys, arm, commits) {
     times[name] = performance.now() - start;
     return result;
   };
-  const reader = await timed('open', async () => {
-    if (arm === 'raw') {
-      const raw = await engine.openStore(file);
-      const actor = memoryReader(scope, 'personal');
-      return { get: (key) => raw.get(actor, key), close: () => raw.close() };
-    }
-    const caller = () => ({ audience: 'personal', history: false });
-    return openCurrentMemoryExport({ backend: 'akb', storePath, scope, file, device, caller });
-  });
+  const reader = await timed('warm reopen', () => openReader(storePath, file, device, arm));
 
   const writer = new DatabaseSync(storePath);
   const watcher = new DatabaseSync(storePath, { readOnly: true });
@@ -171,14 +212,14 @@ async function calls(storePath, file, device, keys, arm, commits) {
     }
     const entry = await timed(`get ${i + 1}`, () => reader.get(key));
     assert.equal(entry?.key, key);
-    said.push([entry.title, entry.data, entry.citation]);
+    said.push(entry);
   }
-  assert.equal(pinned, arm === 'pinned' ? CALLS : 0);
+  assert.equal(asked(), arm === 'pinned' ? CALLS : 0);
   watcher.close();
   writer.close();
   await reader.close();
   await timed('digest', () => exportMemoryTables(storePath, scope.scope));
-  return { times, said: createHash('sha256').update(JSON.stringify(said)).digest('hex') };
+  return { times, said: digestOf(said) };
 }
 
 function main(sizes) {
@@ -199,7 +240,11 @@ function main(sizes) {
       const child = spawnSync(process.execPath, [fileURLToPath(import.meta.url), step, ...args], {
         encoding: 'utf8',
         cwd: env.CLEO_PROJECT_ROOT,
-        env: { ...env, AKB_READ_ROOT: root },
+        env: {
+          ...env,
+          AKB_READ_ROOT: root,
+          AKB_READ_STARTED: String(performance.timeOrigin + performance.now()),
+        },
         stdio: ['ignore', 'ignore', 'pipe', 'pipe'],
         timeout: left,
       });
@@ -214,10 +259,12 @@ function main(sizes) {
 
 Node ${process.version} on ${process.platform}-${process.arch} Â· files cached Â· milliseconds, medians of ${SAMPLES} fresh processes each
 
+"start to first answer" is the whole of a fresh process that opens the file for the first time and asks once, Node's own start included. "warm reopen" is the opening in a process that has opened and closed the file before; the ten calls follow it. The first does not depend on commits, so it stands once.
+
 "digest" is one digest of the store alone, which the gate takes at the opening and after a commit. "raw" has no gate.
 
-| Memories | Source rows | Commit before each call | Reader | open | ${Array.from({ length: CALLS }, (_, i) => `get ${i + 1}`).join(' | ')} | digest |
-|${' ---: |'.repeat(CALLS + 6)}`);
+| Memories | Source rows | Commit before each call | Reader | start to first answer | warm reopen | ${Array.from({ length: CALLS }, (_, i) => `get ${i + 1}`).join(' | ')} | digest |
+|${' ---: |'.repeat(CALLS + 7)}`);
 
     /** Measure one size and print a row for each reader. False when the time is over. */
     const measure = (size) => {
@@ -226,6 +273,20 @@ Node ${process.version} on ${process.platform}-${process.arch} Â· files cached Â
       doing = `${size}: making the store and its export`;
       const made = run('make', store, file, device, String(size));
       if (!made) return false;
+
+      doing = `${size}: the first answers`;
+      const firsts = Object.fromEntries(ARMS.map((arm) => [arm, []]));
+      const heard = new Set();
+      for (let i = 0; i < SAMPLES; i++) {
+        for (const arm of ARMS) {
+          const one = run('first', store, file, device, made.keys[0], arm);
+          if (!one) return false;
+          firsts[arm].push(one.time);
+          heard.add(one.said);
+        }
+      }
+      assert.equal(heard.size, 1, 'the readers gave different first answers');
+
       const answers = new Set();
       for (const commits of [false, true]) {
         doing = `${size}: the calls, ${commits ? 'with' : 'without'} commits`;
@@ -244,7 +305,14 @@ Node ${process.version} on ${process.platform}-${process.arch} Â· files cached Â
           const cells = Object.keys(taken[arm][0]).map((name) =>
             ms(taken[arm].map((times) => times[name])),
           );
-          const row = [size, made.rows, commits ? 'yes' : 'no', arm, ...cells];
+          const row = [
+            size,
+            made.rows,
+            commits ? 'yes' : 'no',
+            arm,
+            commits ? '-' : ms(firsts[arm]),
+            ...cells,
+          ];
           console.log(`| ${row.join(' | ')} |`);
         }
       }
@@ -264,7 +332,7 @@ Node ${process.version} on ${process.platform}-${process.arch} Â· files cached Â
 
 if (process.env.AKB_READ_ROOT) {
   const [step, ...args] = process.argv.slice(2);
-  writeSync(3, JSON.stringify(await { make, calls }[step](...args)));
+  writeSync(3, JSON.stringify(await { make, first, calls }[step](...args)));
 } else {
   const asked = process.argv.slice(2).map(Number);
   main(asked.length > 0 ? asked : SIZES);
