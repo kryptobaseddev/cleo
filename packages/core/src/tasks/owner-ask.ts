@@ -965,67 +965,130 @@ const CHANGE_TEXT = 160;
 const quoteChange = (text: string) =>
   text.length > CHANGE_TEXT ? `${text.slice(0, CHANGE_TEXT)}…` : text;
 
+/** What {@link decisionsChangedSince} found. */
+export interface DecisionChanges {
+  /** The rows a lead read lists, those the saved action may rest on first. */
+  changed: NonNullable<ResumeLeadView['changedSinceSave']>;
+  /** Why the saved action is not current, judged over every change. */
+  outdated?: { message: string; fix: string; details: 'decision-replaced' };
+}
+
 /**
- * Owner questions answered and decisions replaced since a lead saved its action (T16089).
- * A replaced one that the saved text cites is listed first, whenever it was replaced. `cited`
- * marks a row the text names without its successor: the saved action rests on it.
+ * Keep the first rows of a change list. While any is left out, the newest decisions in force
+ * name the ones they replaced.
+ * @param changed - The list with its full count.
+ * @param rows - How many rows to keep.
+ * @returns The shorter list, its count unchanged.
+ */
+export function cutChanges(changed: DecisionChanges['changed'], rows: number) {
+  const items = changed.items.slice(0, rows);
+  return {
+    count: changed.count,
+    items,
+    ...((changed.count ?? 0) > items.length && { more: 'cleo memory decision-find --limit 20' }),
+  };
+}
+
+/**
+ * Owner questions answered and decisions replaced since a lead saved its action (T16089), and
+ * any replaced one the saved text cites, whenever it was replaced. The action is outdated when
+ * it cites a replaced one without its successor, or when an owner question was answered since.
  * @param db - The existing project connection.
  * @param savedAt - When the action was saved, or null when unknown.
  * @param saved - The saved action and blockers.
- * @returns The newest changes with their total, null-counted when unreadable, undefined for none.
+ * @returns The changes, null-counted when unreadable, undefined for none.
  * @example
  * ```ts
- * const changed = decisionsChangedSince(db, savedAt, 'Publish as D002 says.');
+ * const changes = decisionsChangedSince(db, savedAt, 'Publish as D002 says.');
  * ```
  */
 export function decisionsChangedSince(
   db: DatabaseSync,
   savedAt: string | null,
   saved: string,
-): ResumeLeadView['changedSinceSave'] {
+): DecisionChanges | undefined {
   const named = new Set<string>(saved.toUpperCase().match(/\bD\d+\b/g) ?? []);
-  const cited = JSON.stringify([...named]);
+  const columns = `d.id, d.decision, d.context_phase AS phase, d.superseded_by AS next,
+    datetime(COALESCE(d.invalid_at, s.created_at)) >= datetime(?) AS since
+    FROM main.brain_decisions d LEFT JOIN main.brain_decisions s ON s.id = d.superseded_by`;
   try {
     const rows = db
-      .prepare(`SELECT d.id, d.context_phase AS phase, d.superseded_by AS next
-        FROM main.brain_decisions d LEFT JOIN main.brain_decisions s ON s.id = d.superseded_by
+      .prepare(`SELECT ${columns}
         WHERE d.superseded_by IS NOT NULL AND d.superseded_by != d.id
-          AND d.decision_category != 'agent_dispatch'
-          AND ((d.context_phase IS NOT ? AND d.id IN (SELECT value FROM json_each(?)))
-            OR datetime(COALESCE(d.invalid_at, s.created_at)) >= datetime(?))
-        ORDER BY d.id IN (SELECT value FROM json_each(?)) DESC,
-          datetime(COALESCE(d.invalid_at, s.created_at)) DESC, d.id DESC`)
-      .all(OWNER_QUESTION_PHASE, cited, savedAt, cited);
-    if (!rows.length) return undefined;
-    const successor = db.prepare(
-      'SELECT decision, context_phase AS phase, superseded_by AS next FROM main.brain_decisions WHERE id = ?',
-    );
-    const items = rows.slice(0, CHANGES_SHOWN).map((row) => {
+          AND (d.id IN (SELECT value FROM json_each(?))
+            OR (since = 1 AND d.decision_category != 'agent_dispatch'))
+        ORDER BY datetime(COALESCE(d.invalid_at, s.created_at)) DESC, d.id DESC`)
+      .all(savedAt, JSON.stringify([...named]));
+    const read = db.prepare(`SELECT ${columns} WHERE d.id = ?`);
+    const changes = rows.flatMap((row) => {
       const id = String(row.id);
       const seen = new Set([id]);
       let last = String(row.next);
-      let current = successor.get(last);
+      let current = read.get(savedAt, last);
+      const answered = row.phase === OWNER_QUESTION_PHASE && current?.phase === OWNER_ANSWER_PHASE;
+      let since = row.since === 1;
       // A replacement may itself be replaced. Name the one in force.
       while (current?.next && !seen.has(last)) {
         seen.add(last);
+        since ||= current.since === 1;
         last = String(current.next);
-        current = successor.get(last);
+        current = read.get(savedAt, last);
       }
+      // Citing a question whose answer still stands since before the save is a normal reference.
+      if (row.phase === OWNER_QUESTION_PHASE && !since) return [];
+      const known = named.has(last);
       const text = String(current?.decision ?? '');
-      const mark = named.has(id) && !named.has(last) && { cited: true as const };
-      return row.phase === OWNER_QUESTION_PHASE && current?.phase === OWNER_ANSWER_PHASE
-        ? { id, ...mark, answer: quoteChange(answerLabel(text)), read: `cleo ask show ${id}` }
-        : {
-            id,
-            ...mark,
-            supersededBy: last,
-            decision: quoteChange(text),
-            read: `cleo memory decision-get ${last}`,
-          };
+      const answer =
+        answered && current?.phase === OWNER_ANSWER_PHASE
+          ? quoteChange(answerLabel(text))
+          : undefined;
+      const cited = named.has(id) && !known;
+      const item: DecisionChanges['changed']['items'][number] = {
+        id,
+        ...(cited && { cited: true as const }),
+        ...(answer !== undefined
+          ? { answer, read: `cleo ask show ${id}` }
+          : {
+              supersededBy: last,
+              decision: quoteChange(text),
+              read: `cleo memory decision-get ${last}`,
+            }),
+      };
+      return [{ item, rank: cited ? 0 : answered && !known ? 1 : 2 }];
     });
-    return { count: rows.length, items };
+    if (!changes.length) return undefined;
+    changes.sort((a, b) => a.rank - b.rank);
+    const changed = cutChanges(
+      { count: changes.length, items: changes.map(({ item }) => item) },
+      CHANGES_SHOWN,
+    );
+    const stale = changes.filter(({ rank }) => rank < 2);
+    if (!stale.length) return { changed };
+    const shown = stale.slice(0, CHANGES_SHOWN);
+    const value = ({ answer, supersededBy }: (typeof shown)[number]['item']) =>
+      answer ?? `now ${supersededBy}`;
+    const reasons = shown.map(({ item, rank }) =>
+      rank === 1
+        ? `An owner question was answered after this was saved: ${item.id}, ${value(item)}.`
+        : item.answer === undefined
+          ? `${item.id} was replaced by ${item.supersededBy}.`
+          : `${item.id} was answered: ${item.answer}.`,
+    );
+    const rest = stale.length - shown.length;
+    return {
+      changed,
+      outdated: {
+        message: [
+          ...reasons,
+          ...(rest ? [`${stale.length} such changes in total.`] : []),
+          'Check the action, then save again.',
+        ].join(' '),
+        fix: `Run ${[...shown.map(({ item }) => item.read), ...(rest && changed.more ? [changed.more] : [])].join(' and ')}. The lead then saves a new checkpoint.`,
+        details: 'decision-replaced',
+      },
+    };
   } catch {
-    return { count: null, items: [] };
+    return { changed: { count: null, items: [] } };
   }
 }
 

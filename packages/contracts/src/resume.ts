@@ -1058,10 +1058,13 @@ export interface ResumeLeadView extends DuplicateSessionReport {
   pendingQuestions?: { count: number | null; read: string };
   /**
    * Owner questions answered and decisions replaced since the save, and any replaced one the
-   * saved text cites. At most three rows. A failed read has a null count.
+   * saved text cites. At most three rows. A failed read has a null count. A cited row or an
+   * owner answer the action does not name leaves the action unconfirmed.
    */
   changedSinceSave?: {
     count: number | null;
+    /** Lists the newest decisions with the ones they replaced, when rows are left out. */
+    more?: string;
     items: {
       id: string;
       /** The saved action or a blocker names it without its successor, so the action is unconfirmed. */

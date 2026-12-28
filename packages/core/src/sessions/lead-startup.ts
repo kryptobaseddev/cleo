@@ -117,6 +117,7 @@ const board = observation.extend({
   changedSinceSave: z
     .object({
       count: count.nullable(),
+      more: z.literal('cleo memory decision-find --limit 20').optional(),
       items: z
         .array(
           z.object({

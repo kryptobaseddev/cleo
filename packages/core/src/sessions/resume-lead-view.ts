@@ -11,6 +11,7 @@ import type {
   ResumeLeadOmission,
   ResumeLeadView,
 } from '@cleocode/contracts/resume.js';
+import { cutChanges } from '../tasks/owner-ask.js';
 import { holdExcerpts } from './handoff.js';
 import { holdsWarning, unshownHolds } from './task-holds.js';
 
@@ -445,7 +446,7 @@ export function fitLeadView(source: LeadViewSource): ResumeLeadView {
   const listed = (rows: number) =>
     fitTotal({
       ...source,
-      changedSinceSave: { ...changed, items: changed.items.slice(0, rows) },
+      changedSinceSave: cutChanges(changed, rows),
     });
   // The count always stays. A row never costs a hold, a blocker or the status.
   const bare = listed(0);

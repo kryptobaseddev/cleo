@@ -495,23 +495,69 @@ describe('cleo resume leads with the typed handoff (T15646)', () => {
       await seat('lead-session', crashed);
       return [await readResumeLead(root, true), await computeLeadContinuity(root, { prs: false })];
     };
+    /** The board of a lead that is not live is refused for its seat first. The view says both. */
+    const boardWhy = (why: string) =>
+      expect.stringContaining(crashed ? 'the AgentMBX lead seat is stale' : why);
+
+    const decide = async (decision: string, supersedes?: string) =>
+      (await import('../../memory/decisions.js')).storeDecision(root, {
+        type: 'technical',
+        decision,
+        rationale: supersedes ? `Synthetic successor of ${supersedes}` : 'Synthetic first decision',
+        confidence: 'medium',
+        contextTaskId: 'T4009',
+        confirmationState: 'accepted',
+        decidedBy: 'agent',
+        supersedes,
+        _skipGate: true,
+      });
+
+    it('finds the one stale citation behind three the action already knows', async () => {
+      const stale = await decide('Publish from the main branch');
+      const known: string[] = [];
+      for (const name of ['Colour', 'Size', 'Price']) {
+        const old = await decide(`${name} rule at first`);
+        const next = await decide(`${name} rule in force`, old.id);
+        known.push(`${next.id} not ${old.id}`);
+      }
+      await save(`Follow ${known.join(', ')}, then publish as ${stale.id} says.`);
+      expect((await reads())[1]).toMatchObject({ status: 'checked' });
+      const next = await decide('Publish from the release branch', stale.id);
+      // A cited decision counts whatever its category.
+      getNativeTasksDb(root)!
+        .prepare("UPDATE brain_decisions SET decision_category = 'agent_dispatch' WHERE id = ?")
+        .run(stale.id);
+      const why = `${stale.id} was replaced by ${next.id}.`;
+      const [board, view] = await reads();
+      expect(board).toMatchObject({
+        handoff: { success: false, error: { message: boardWhy(why) } },
+        recheckCursor: null,
+      });
+      expect(view).toMatchObject({
+        status: 'unconfirmed',
+        statusReason: expect.stringContaining(why),
+        cursor: null,
+      });
+      for (const result of [board, view])
+        expect(result).toMatchObject({
+          changedSinceSave: {
+            count: 4,
+            items: [{ id: stale.id, cited: true, supersededBy: next.id }, {}, {}],
+            more: 'cleo memory decision-find --limit 20',
+          },
+        });
+    });
+
+    it('leaves the status alone when nothing cites the replaced decision', async () => {
+      const old = await decide('Colour rule at first');
+      await save(ACTION);
+      await decide('Colour rule in force', old.id);
+      for (const result of await reads())
+        expect(result).toMatchObject({ changedSinceSave: { count: 1, items: [{ id: old.id }] } });
+      expect((await reads())[1]).toMatchObject({ status: 'checked' });
+    });
 
     it('c05: names the decision that replaced the one in the action', async () => {
-      const { storeDecision } = await import('../../memory/decisions.js');
-      const decide = (decision: string, supersedes?: string) =>
-        storeDecision(root, {
-          type: 'technical',
-          decision,
-          rationale: supersedes
-            ? `Synthetic successor of ${supersedes}`
-            : 'Synthetic first decision',
-          confidence: 'medium',
-          contextTaskId: 'T4009',
-          confirmationState: 'accepted',
-          decidedBy: 'agent',
-          supersedes,
-          _skipGate: true,
-        });
       const first = await decide('Publish the trial shop from the main branch');
       const action = `Publish as ${first.id} says, after every gate passes.`;
       await save(action);
@@ -539,15 +585,19 @@ describe('cleo resume leads with the typed handoff (T15646)', () => {
         expect(JSON.stringify(result)).toContain(action);
         expect(JSON.stringify(result)).not.toContain('Unexpected number');
       }
-      const why = expect.stringContaining(`${first.id} was replaced by ${next.id}.`);
+      const why = `${first.id} was replaced by ${next.id}.`;
       const unconfirmed = async () => {
         const [board, view] = await reads();
         expect(board).toMatchObject({
-          handoff: { success: false, error: { message: why } },
-          handoffState: 'drifted',
+          handoff: { success: false, error: { message: boardWhy(why) } },
           recheckCursor: null,
         });
-        expect(view).toMatchObject({ status: 'unconfirmed', statusReason: why, cursor: null });
+        if (!crashed) expect(board).toMatchObject({ handoffState: 'drifted' });
+        expect(view).toMatchObject({
+          status: 'unconfirmed',
+          statusReason: expect.stringContaining(why),
+          cursor: null,
+        });
       };
       await unconfirmed();
       await updateTask({ taskId: 'T4009', notes: 'Progress is normal.' }, root);
@@ -589,8 +639,13 @@ describe('cleo resume leads with the typed handoff (T15646)', () => {
             items: [{ id: answered, answer: 'Green', read: `cleo ask show ${answered}` }],
           },
         });
-      // The action does not name the question, so the list alone tells.
-      expect((await reads())[1]).toMatchObject({ status: 'checked' });
+      // The action names no id, yet the owner has spoken since.
+      expect((await reads())[1]).toMatchObject({
+        status: 'unconfirmed',
+        statusReason: expect.stringContaining(
+          `An owner question was answered after this was saved: ${answered}, Green. Check the action, then save again.`,
+        ),
+      });
       // Stamps have whole seconds, and a change in the second of the save is listed.
       await new Promise((resolve) => setTimeout(resolve, 1100));
       await save(ACTION);
@@ -598,14 +653,28 @@ describe('cleo resume leads with the typed handoff (T15646)', () => {
 
       await save(`Act on ${open} once the owner answers.`);
       await answerOwner(root, { decisionId: open, via: 'ask-tool', option: 'Ship' }, env);
-      const why = expect.stringContaining(`${open} was answered: Ship.`);
+      const why = `${open} was answered: Ship.`;
       const [board, view] = await reads();
-      expect(board).toMatchObject({ handoff: { success: false, error: { message: why } } });
-      expect(view).toMatchObject({ status: 'unconfirmed', statusReason: why });
+      expect(board).toMatchObject({
+        handoff: { success: false, error: { message: boardWhy(why) } },
+      });
+      expect(view).toMatchObject({
+        status: 'unconfirmed',
+        statusReason: expect.stringContaining(why),
+      });
       // Citing a question that was answered before the save is a normal reference.
       await new Promise((resolve) => setTimeout(resolve, 1100));
       await save(`Act on the answer to ${open}.`);
       expect((await reads())[1]).toMatchObject({ status: 'checked' });
+      // Until that answer is itself replaced.
+      const answer = getNativeTasksDb(root)!
+        .prepare('SELECT superseded_by AS id FROM brain_decisions WHERE id = ?')
+        .get(open)?.id;
+      const next = await decide('Ship on Monday instead', String(answer));
+      expect((await reads())[1]).toMatchObject({
+        status: 'unconfirmed',
+        statusReason: expect.stringContaining(`${open} was replaced by ${next.id}.`),
+      });
     });
   });
 

@@ -1675,10 +1675,10 @@ describe('project anchors beyond recent sessions', () => {
       const savedNextAction = `Publish as ${old.id} says. Ask the owner which colour the label has.`;
       continuation({ savedNextAction });
       const before = await readResumeLead(root);
-      expect(before).toMatchObject({
-        incumbent: { state },
-        handoff: { success: true, data: { savedNextAction } },
-      });
+      expect(before).toMatchObject({ incumbent: { state } });
+      // A crashed lead's seat refuses the board on its own.
+      if (state === 'live')
+        expect(before).toMatchObject({ handoff: { success: true, data: { savedNextAction } } });
       expect(before).not.toHaveProperty('changedSinceSave');
 
       const successor = await decide('Publish only from the release branch', old.id);
@@ -1711,6 +1711,7 @@ describe('project anchors beyond recent sessions', () => {
       for (const result of await both()) {
         expect(result?.changedSinceSave?.count).toBe(4);
         expect(result?.changedSinceSave?.items).toHaveLength(3);
+        expect(result?.changedSinceSave?.more).toBe('cleo memory decision-find --limit 20');
         expect(result?.changedSinceSave?.items[0]).toEqual(replaced);
       }
 

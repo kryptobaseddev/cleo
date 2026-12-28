@@ -87,6 +87,7 @@ import { failOnLeaseRefusal } from '../store/writer-lease.js';
 import { nearestEpicWithClause } from '../tasks/hierarchy.js';
 import type { TrainPr } from '../tasks/merge-train.js';
 import {
+  cutChanges,
   decisionsChangedSince,
   OWNER_DECISION_LABEL,
   openOwnerQuestionIds,
@@ -1654,7 +1655,7 @@ async function readLeadBoard(
   };
   /** Say what the saved action may no longer know. Only hints make way, never a hold or note. */
   const withChanges = (page: ResumeLeadBoard): ResumeLeadBoard => {
-    const { changedSinceSave: changed } = input;
+    const changed = input.changes?.changed;
     if (!changed) return page;
     const recheckCursor =
       page.recheckCursor &&
@@ -1665,18 +1666,20 @@ async function readLeadBoard(
     const terse = { ...page, guidance: undefined, localOrca: undefined };
     for (const rows of [changed.items.length, 1, 0])
       for (const base of [page, terse]) {
-        const changedSinceSave = { ...changed, items: changed.items.slice(0, rows) };
-        const next = { ...base, recheckCursor, changedSinceSave };
+        const next = { ...base, recheckCursor, changedSinceSave: cutChanges(changed, rows) };
         if (Buffer.byteLength(JSON.stringify(next)) <= limit) return next;
       }
     // The shorter reason pays for the count.
-    return {
+    const last = {
       ...terse,
       mcp: undefined,
       recheckCursor,
-      changedSinceSave: { ...changed, items: [] },
+      changedSinceSave: { count: changed.count, items: [] },
       leadTransfer: { ...page.leadTransfer, reason: 'No takeover.' },
     };
+    if (Buffer.byteLength(JSON.stringify(last)) <= limit) return last;
+    // Without the count the page is incomplete, so it gives no cursor to confirm.
+    return { ...page, recheckCursor: null };
   };
   const board = withChanges(
     all.length
@@ -1777,7 +1780,7 @@ async function readLeadBoard(
   return {
     board: withChildReports(),
     reviewChildTasks: reports?.reviewChildTasks,
-    changedSinceSave: input.changedSinceSave,
+    changes: input.changes,
     anchors: input.a,
     cloud: input.cloud,
     governed: governed?.summary,
@@ -2286,21 +2289,6 @@ async function withSavedHandoff(
   return marked && (keeps || !shownAt) ? marked : board;
 }
 
-/** Why an action that rests on a replaced decision or an answered question is not current (T16089). */
-function replacedCitation(changed: ResumeLeadView['changedSinceSave']) {
-  const cited = changed?.items.filter((row) => row.cited) ?? [];
-  if (!cited.length) return undefined;
-  return {
-    message: cited
-      .map(({ id, answer, supersededBy }) =>
-        supersededBy ? `${id} was replaced by ${supersededBy}.` : `${id} was answered: ${answer}.`,
-      )
-      .join(' '),
-    fix: `Run ${cited.map((row) => row.read).join(' and ')}. The lead then saves a new checkpoint.`,
-    details: 'decision-replaced',
-  };
-}
-
 /** The refusal when nothing is missing or stale and only the size is in the way (T15916). */
 const handoffTooLarge = 'The saved handoff does not fit this read.';
 
@@ -2455,7 +2443,7 @@ async function leadInputs(
       newCheckpoint(projectRoot, saved || undefined, rootIds, live ?? undefined, true),
     pages,
     questions,
-    changedSinceSave:
+    changes:
       found.handoff &&
       decisionsChangedSince(
         db,
@@ -2912,13 +2900,13 @@ async function projectLeadSnapshot(
     const verified = typed.success && !('kind' in typed.data);
     prCheck.savedQueue = compareLeadQueue(notes, live, verified ? continuation : undefined);
   }
-  const replaced = replacedCitation(input.changedSinceSave);
-  if (replaced && typed.success && !holds) {
+  const outdated = input.changes?.outdated;
+  if (outdated && typed.success && !holds) {
     result.handoffState = 'drifted';
     refuse({
       // @sync-invariant none:local-only A passive read refuses an action that rests on a replaced decision.
       code: 'E_VALIDATION',
-      ...replaced,
+      ...outdated,
     });
     return listIfFits(incomplete());
   }
@@ -3869,11 +3857,11 @@ async function leadResumeView(
   const withheld = board.roots.flatMap((row) => (row.withheld ? [row.id] : []));
   const tooLong =
     withheld.length > 0 && !handoff.success && handoff.error.message === handoffTooLarge;
-  const replaced = replacedCitation(read.changedSinceSave)?.message;
+  const outdated = read.changes?.outdated?.message;
   const reason = handoff.success
     ? undefined
     : [
-        replaced && !handoff.error.message.includes(replaced) && replaced,
+        outdated && !handoff.error.message.includes(outdated) && outdated,
         prCheck.state === 'unavailable' &&
           'GitHub could not be read, so open PR heads are unchecked.',
         tooLong && `Notes too long to check: ${withheld.join(', ')}.`,
@@ -3927,7 +3915,7 @@ async function leadResumeView(
         }),
     ...(board.newCheckpoint && { newCheckpoint: board.newCheckpoint }),
     ...(board.pendingQuestions && { pendingQuestions: board.pendingQuestions }),
-    ...(read.changedSinceSave && { changedSinceSave: read.changedSinceSave }),
+    ...(read.changes && { changedSinceSave: read.changes.changed }),
     ...(context && !ambiguous?.read && { historicalContext: { text: context, read: handoffRead } }),
     ...('nextQueue' in saved && { nextQueue: saved.nextQueue }),
     status: ambiguous
