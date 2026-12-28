@@ -923,14 +923,16 @@ describe('runWatchdog — active or newer run of the same commit (T16083)', () =
     return summary;
   };
 
-  it.each(['queued', 'in_progress', 'waiting', 'pending'])(
-    'does nothing while the full run is %s',
-    async (status) => {
-      const summary = await watch([full(status), draft]);
-      expect(summary.skippedActive).toEqual([draft.databaseId]);
-      expect(summary.rerun).toEqual([]);
-    },
-  );
+  it.each([
+    'queued',
+    'in_progress',
+    'waiting',
+    'pending',
+  ])('does nothing while the full run is %s', async (status) => {
+    const summary = await watch([full(status), draft]);
+    expect(summary.skippedActive).toEqual([draft.databaseId]);
+    expect(summary.rerun).toEqual([]);
+  });
 
   it('does nothing while an older run of the commit was started again', async () => {
     const older = makeRun({ ...pr3681, databaseId: 1, number: 11700, status: 'in_progress' });
