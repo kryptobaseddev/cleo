@@ -163,6 +163,7 @@ async function sessionBoardOp(
   const {
     computeFittedResumeBoard,
     computeLeadContinuity,
+    readLeadDecisionPage,
     readLeadHeadPage,
     readLeadCheckpointRecovery,
     readResumeEpicPage,
@@ -299,6 +300,12 @@ async function sessionBoardOp(
       return invalid(
         'Use lead with only an optional recheck cursor, compact, prs and mbx settings',
       );
+    if (cursor?.startsWith('decisions.')) {
+      const page = await readLeadDecisionPage(getProjectRoot(), cursor);
+      return page
+        ? { success: true as const, data: page }
+        : invalid('Decision scope or listing changed. Restart with --cursor decisions.focus');
+    }
     if (cursor?.startsWith('heads.')) {
       if (prs === false) return invalid('A PR head cursor requires a live PR read');
       const page = await readLeadHeadPage(getProjectRoot(), cursor);

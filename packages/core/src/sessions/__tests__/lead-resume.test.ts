@@ -29,6 +29,7 @@ import { readLeadStartup } from '../lead-startup.js';
 import {
   computeFittedResumeBoard,
   computeLeadContinuity,
+  readLeadDecisionPage,
   readLeadHeadPage,
   readResumeLead,
 } from '../resume-board.js';
@@ -629,6 +630,99 @@ describe('cleo resume leads with the typed handoff (T15646)', () => {
       expect((await reads())[1]).toMatchObject({ status: 'checked' });
     });
 
+    it('T16210: follows cited children past unrelated decisions without losing the hold', async () => {
+      const db = getNativeTasksDb(root)!;
+      db.prepare("UPDATE tasks_tasks SET parent_id = 'T4009' WHERE id = 'T5002'").run();
+      const first = await decide('The old direction');
+      const second = await decide('Keep the independent review');
+      const next = await decide('The current direction', first.id);
+      const pending = await decide('Waiting for the owner');
+      const withdrawn = await decide('Withdrawn request');
+      db.prepare("UPDATE brain_decisions SET context_task_id = 'T5002'").run();
+      db.prepare("UPDATE brain_decisions SET confirmation_state = 'proposed' WHERE id = ?").run(
+        pending.id,
+      );
+      db.prepare('UPDATE brain_decisions SET invalid_at = ? WHERE id = ?').run(AT, withdrawn.id);
+      for (let i = 0; i < 100; i++) {
+        const unrelated = await decide(`Unrelated work ${i}`);
+        db.prepare("UPDATE brain_decisions SET context_task_id = 'T5003' WHERE id = ?").run(
+          unrelated.id,
+        );
+      }
+      const action = `${ACTION} Follow ${first.id} and ${second.id}.`;
+      await save(action);
+      const [board, view] = await reads();
+      const read = 'cleo session board --lead --cursor decisions.focus';
+      expect(board).toMatchObject({ decisionsRead: read, leadTransfer: { authorized: false } });
+      expect(view).toMatchObject({
+        status: 'unconfirmed',
+        decisions: { count: 2, read },
+      });
+      expect(view?.decisions?.items.map((item) => item.id).sort()).toEqual(
+        [second.id, next.id].sort(),
+      );
+      for (const result of [board, view]) {
+        for (const text of [action, ...BLOCKERS]) expect(JSON.stringify(result)).toContain(text);
+        expect(JSON.stringify(result)).not.toContain('Unrelated work');
+      }
+      const page = (scope: string) => readLeadDecisionPage(root, `decisions.${scope}`);
+      const focus = await page('focus');
+      expect(focus).toMatchObject({ count: 3, omitted: 0, authority: 'evidence-only' });
+      expect(focus?.items).toContainEqual(
+        expect.objectContaining({
+          id: first.id,
+          taskId: 'T5002',
+          status: 'superseded',
+          supersededBy: next.id,
+        }),
+      );
+      expect((await page(`${second.id},${first.id}`))?.items).toEqual(focus?.items);
+      const tree = await page('T4009');
+      expect(tree).toMatchObject({ count: 5, omitted: 1 });
+      expect(JSON.stringify(tree)).not.toContain('Unrelated work');
+      const cursor = tree!.nextCursor!;
+      const final = await readLeadDecisionPage(root, cursor);
+      expect(final).toMatchObject({ count: 5, omitted: 0 });
+      const rows = [...tree!.items, ...final!.items];
+      expect(new Set(rows.map((row) => row.id)).size).toBe(5);
+      expect(rows.find((row) => row.id === withdrawn.id)?.status).toBe('withdrawn');
+      expect(rows.find((row) => row.id === pending.id)?.status).toBe('proposed');
+      expect(await page('T5003')).toBeNull();
+      expect(await page('D1,')).toBeNull();
+      db.prepare('UPDATE brain_decisions SET invalid_at = ? WHERE id = ?').run(AT, second.id);
+      expect(await readLeadDecisionPage(root, cursor)).toBeNull();
+    });
+
+    it('T16210: flags a .19 replacement that left both accepted, without retiring either', async () => {
+      const old = await decide('Use the green label');
+      const newer = await decide('Use the red label');
+      const db = getNativeTasksDb(root)!;
+      db.prepare(
+        "UPDATE brain_decisions SET supersedes = ?, context_task_id = 'T5002' WHERE id = ?",
+      ).run(old.id, newer.id);
+      await save(`${ACTION} Check ${old.id}.`);
+      const [board, view] = await reads();
+      expect(board?.handoff.success).toBe(false);
+      expect(view).toMatchObject({
+        status: 'unconfirmed',
+        statusReason: expect.stringContaining('Conflicting accepted decisions'),
+        decisions: {
+          count: 0,
+          items: [],
+          read: 'cleo session board --lead --cursor decisions.focus',
+        },
+      });
+      const page = await readLeadDecisionPage(root, `decisions.${old.id}`);
+      expect(page?.items.map((row) => [row.id, row.status])).toEqual([
+        [old.id, 'conflict'],
+        [newer.id, 'conflict'],
+      ]);
+      db.prepare("UPDATE brain_decisions SET confirmation_state = 'proposed' WHERE id = ?").run(
+        newer.id,
+      );
+      expect((await reads())[1]?.decisions?.items).toEqual([{ id: old.id, text: old.decision }]);
+    });
+
     it('T16207: names the decisions in force on the roots, newest first, and counts the rest', async () => {
       await save(ACTION);
       const view = async () => (await reads())[1];
@@ -667,12 +761,10 @@ describe('cleo resume leads with the typed handoff (T15646)', () => {
             read: `cleo memory decision-get ${long.id}`,
           },
         ],
-        // The proposed one and the one on T5001 stand between them.
-        read: 'cleo memory decision-find --limit 6',
+        read: 'cleo session board --lead --cursor decisions.focus',
       });
-      const { memoryDecisionFind } = await import('../../memory/engine-compat.js');
-      const listed = await memoryDecisionFind({ limit: 6 }, root);
-      expect(JSON.stringify(listed)).toContain(next.id);
+      const listed = await readLeadDecisionPage(root, 'decisions.focus');
+      expect(listed?.items.map((row) => row.id)).toContain(next.id);
 
       // An expired one is out, and the later time wins although a space sorts before a T.
       set('expired_at', AT, long.id);
