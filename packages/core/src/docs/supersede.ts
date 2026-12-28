@@ -294,7 +294,8 @@ export async function supersedeDoc(
   const cwd = projectRoot;
   // T14288: either slug may be an old alias; resolve each to its doc's live slug.
   const { resolveDocRef } = await import('./slug-rename.js');
-  const oldSlug = (await resolveDocRef(cwd, params.oldSlug))?.slug ?? params.oldSlug;
+  const oldRef = await resolveDocRef(cwd, params.oldSlug);
+  const oldSlug = oldRef?.slug ?? params.oldSlug;
   const newSlug = (await resolveDocRef(cwd, params.newSlug))?.slug ?? params.newSlug;
 
   if (oldSlug === newSlug) {
@@ -389,6 +390,14 @@ export async function supersedeDoc(
         `docs wikilinks rebuild failed after supersede ${oldSlug} -> ${newSlug}: ${boundedErrorMessage(rebuildErr)}`,
       );
     }
+
+    // T16080: the successor's node, owner links and `supersedes` edge; it never throws.
+    const { projectDocumentVersion } = await import('./projection.js');
+    await projectDocumentVersion(cwd, {
+      slug: newSlug,
+      actor: 'cleo-docs-supersede',
+      ...(oldRef ? { replacedSha256: oldRef.sha256 } : {}),
+    });
 
     const edgeId = makeEdgeId(newRow.id, oldRow.id);
 

@@ -11,12 +11,17 @@ import {
   type DocsProjectionReceipt,
   type DocsProjectionSource,
 } from '@cleocode/contracts/operations/docs';
+import { eq } from 'drizzle-orm';
 import { loadProjectInfo } from '../config/registry.js';
+import { boundedErrorMessage } from '../lib/error-message.js';
 import {
+  addGraphEdge,
   DOCUMENTS_EDGE_PROVENANCE,
   ensureLlmtxtNodeScoped,
+  upsertGraphNode,
 } from '../memory/graph-auto-populate.js';
 import { generateProjectHash } from '../nexus/hash.js';
+import { pushWarning } from '../output.js';
 import { worktreeScope } from '../paths.js';
 import { createAttachmentStore } from '../store/attachment-store.js';
 import { assertOperationWriteFence, DurableJobStore } from '../store/background-jobs.js';
@@ -26,9 +31,17 @@ import {
   observeOperation,
   trackBackgroundOp,
 } from '../store/background-ops.js';
+import { getConduitAttachmentVersion } from '../store/conduit-doc-history.js';
 import { resolveDualScopeDbPath } from '../store/dual-scope-db.js';
 import { getBrainAccessor } from '../store/memory-accessor.js';
+import {
+  conduitAttachments,
+  conduitAttachmentVersions,
+  conduitDocHeads,
+} from '../store/schema/cleo-project/conduit.js';
 import { getDb } from '../store/sqlite.js';
+import { docsAttachments } from '../store/tasks-schema.js';
+import { type DocRef, resolveDocRef } from './slug-rename.js';
 
 /**
  * Capture a canonical project identity and one optional-maintenance deadline before storage.
@@ -449,4 +462,170 @@ export async function projectDocumentAttachment(
     coverage: prepared ? (observed.settled ? 'failed' : 'partial') : 'missing',
     diagnostics,
   };
+}
+
+/** Provenance of the `llmtxt --supersedes--> llmtxt` edge from a document version to the one it replaced. */
+const DOCUMENT_VERSION_PROVENANCE = 'docs-version';
+
+/** The content the doc held before its current bytes, from its version history. */
+async function priorContentHash(projectRoot: string, ref: DocRef): Promise<string | undefined> {
+  if (ref.headVersionUid === null) return undefined;
+  const head = await getConduitAttachmentVersion(projectRoot, ref.headVersionUid);
+  // Bytes no version records (a binary update) are newer than the head.
+  if (!head || head.contentHash !== ref.sha256) return head?.contentHash;
+  if (!head.parentVersionUid) return undefined;
+  return (await getConduitAttachmentVersion(projectRoot, head.parentVersionUid))?.contentHash;
+}
+
+/** Whether another doc that is not superseded still has these bytes as its current version. */
+async function isCurrentElsewhere(
+  projectRoot: string,
+  sha256: string,
+  slug: string,
+): Promise<boolean> {
+  const db = await getDb(projectRoot);
+  const heads = await db
+    .select({ slug: conduitAttachments.slug, status: conduitAttachments.lifecycleStatus })
+    .from(conduitDocHeads)
+    .innerJoin(conduitAttachments, eq(conduitAttachments.uid, conduitDocHeads.attachmentUid))
+    .innerJoin(
+      conduitAttachmentVersions,
+      eq(conduitAttachmentVersions.uid, conduitDocHeads.headVersionUid),
+    )
+    .where(eq(conduitAttachmentVersions.contentHash, sha256))
+    .all();
+  const rows = await db
+    .select({ slug: docsAttachments.slug, status: docsAttachments.lifecycleStatus })
+    .from(docsAttachments)
+    .where(eq(docsAttachments.sha256, sha256))
+    .all();
+  return [...heads, ...rows].some(
+    (doc) => doc.slug !== null && doc.slug !== slug && doc.status !== 'superseded',
+  );
+}
+
+/** Write the current version's `supersedes` edge, and drop such an edge onto it when it is live. */
+async function linkReplacedVersion(
+  projectRoot: string,
+  ref: DocRef,
+  replacedSha256: string | undefined,
+): Promise<void> {
+  const nodeId = `llmtxt:${ref.sha256}`;
+  const ensureNode = (sha256: string): Promise<void> =>
+    upsertGraphNode(
+      projectRoot,
+      `llmtxt:${sha256}`,
+      'llmtxt',
+      ref.slug,
+      0.8,
+      sha256,
+      { sha256 },
+      undefined,
+      { explicit: true, ifAbsent: true },
+    );
+  await ensureNode(ref.sha256);
+  if (ref.ownRow.lifecycleStatus !== 'superseded') {
+    // A doc that returned to earlier bytes: they are current again, not replaced.
+    const accessor = await getBrainAccessor(projectRoot);
+    for (const edge of await accessor.getPageEdges(nodeId, 'in')) {
+      if (edge.edgeType === 'supersedes' && edge.provenance === DOCUMENT_VERSION_PROVENANCE)
+        await accessor.removePageEdge(edge.fromId, nodeId, 'supersedes');
+    }
+  }
+  const replaced =
+    replacedSha256 !== undefined && replacedSha256 !== ref.sha256
+      ? replacedSha256
+      : await priorContentHash(projectRoot, ref);
+  if (replaced === undefined || replaced === ref.sha256) return;
+  if (await isCurrentElsewhere(projectRoot, replaced, ref.slug)) return;
+  await ensureNode(replaced);
+  await addGraphEdge(
+    projectRoot,
+    nodeId,
+    `llmtxt:${replaced}`,
+    'supersedes',
+    1,
+    DOCUMENT_VERSION_PROVENANCE,
+    undefined,
+    { explicit: true },
+  );
+}
+
+/**
+ * Project a doc's current version into the graph after a committed `docs update` or
+ * `docs supersede` (T16080): its node, a `documents` edge per owner, and a `supersedes`
+ * edge to the version it replaced, whose own node and edges stay.
+ *
+ * @param projectRoot - Absolute project root.
+ * @param version - The doc's slug, the writer, and the content hash it replaced. Without
+ *   the hash the replaced version is read from the doc's version history.
+ * @returns Nothing. A failure never throws: the document is already saved, so it is
+ *   reported as a `W_DOC_GRAPH_PROJECTION_FAILED` warning on the reply.
+ * @remarks Idempotent: only missing owner links are projected, so the same command run
+ * again finishes a failed projection.
+ * @example
+ * ```ts
+ * await projectDocumentVersion(root, { slug: 'my-spec', actor: 'human', replacedSha256 });
+ * ```
+ * @task T16080
+ */
+export async function projectDocumentVersion(
+  projectRoot: string,
+  version: { readonly slug: string; readonly actor: string; readonly replacedSha256?: string },
+): Promise<void> {
+  const failures: string[] = [];
+  try {
+    const ref = await resolveDocRef(projectRoot, version.slug, { quiet: true });
+    if (!ref) return;
+    try {
+      await linkReplacedVersion(projectRoot, ref, version.replacedSha256);
+    } catch (error) {
+      failures.push(boundedErrorMessage(error));
+    }
+    const accessor = await getBrainAccessor(projectRoot);
+    const linked = new Set(
+      (await accessor.getPageEdges(`llmtxt:${ref.sha256}`, 'out'))
+        .filter((edge) => edge.edgeType === 'documents')
+        .map((edge) => edge.toId),
+    );
+    for (const owner of await createAttachmentStore().listRefs(ref.ownRow.id, projectRoot)) {
+      const ownerNode = `${owner.ownerType}:${owner.ownerId}`;
+      if (linked.has(ownerNode)) continue;
+      const capture = await captureDocumentProjection(projectRoot, version.actor, randomUUID());
+      if (capture.status === 'unavailable') {
+        failures.push(...capture.outcome.diagnostics);
+        break;
+      }
+      try {
+        if (ref.ownRow.sha256 !== ref.sha256) {
+          // The head's bytes are another doc's row, so no attachment binds them to this owner.
+          await ensureLlmtxtNodeScoped(capture.context, ref.sha256, ownerNode, ref.slug);
+          continue;
+        }
+        const outcome = await projectDocumentAttachment(capture.context, {
+          attachmentId: ref.ownRow.id,
+          sha256: ref.sha256,
+          ownerId: owner.ownerId,
+          ownerType: owner.ownerType,
+          label: ref.slug,
+        });
+        if (outcome.status !== 'completed')
+          failures.push(
+            `${ownerNode} ${outcome.status}${outcome.jobId ? ` (job ${outcome.jobId})` : ''}: ${outcome.diagnostics.join('; ')}`,
+          );
+      } finally {
+        capture.context.close();
+      }
+    }
+  } catch (error) {
+    failures.push(boundedErrorMessage(error));
+  }
+  if (failures.length === 0) return;
+  pushWarning({
+    // @sync-invariant none:input-shape the warning only reports a graph projection that did not finish; the document write is committed and nothing is rejected
+    code: 'W_DOC_GRAPH_PROJECTION_FAILED',
+    message:
+      `doc '${version.slug}' is saved, but its graph node and links are incomplete: ${failures.join(' | ')}. ` +
+      'Run the same command again to finish them.',
+  });
 }

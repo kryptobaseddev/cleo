@@ -899,8 +899,11 @@ export async function updateDocBySlug(
     // T14657: a successor writes the same link the deprecated `docs supersede`
     // did (status, superseded_by and the successor's supersedes, one
     // transaction, both identity rows mirrored).
+    const supersedes =
+      successor !== null &&
+      (oldRow.lifecycleStatus !== status || oldRow.supersededBy !== successor.rowId);
     if (successor !== null) {
-      if (oldRow.lifecycleStatus !== status || oldRow.supersededBy !== successor.rowId) {
+      if (supersedes) {
         await supersedeDoc(projectRoot, { oldSlug: slug, newSlug: successor.slug });
       }
     } else if (oldRow.lifecycleStatus !== status) {
@@ -913,6 +916,17 @@ export async function updateDocBySlug(
       // T14288: the doc's identity row carries its lifecycle too.
       const { mirrorConduitDocMeta } = await import('../store/conduit-doc-history.js');
       await mirrorConduitDocMeta(projectRoot, { rowId: oldRow.id });
+    }
+    // T16080: running the same command again finishes a graph projection that
+    // failed. `supersedeDoc` above projects its own link.
+    if (!supersedes) {
+      const { projectDocumentVersion } = await import('./projection.js');
+      await projectDocumentVersion(
+        projectRoot,
+        successor !== null
+          ? { slug: successor.slug, actor: attachedBy, replacedSha256: ref.sha256 }
+          : { slug, actor: attachedBy },
+      );
     }
     const { readDocHeadVersionUid } = await import('./fetch-result.js');
     const noopHead = await readDocHeadVersionUid(projectRoot, slug);
@@ -1390,6 +1404,15 @@ export async function updateDocBySlug(
       });
     }
   }
+
+  // T16080: the new version's node, owner links and `supersedes` edge, once the
+  // head is committed; it never throws.
+  const { projectDocumentVersion } = await import('./projection.js');
+  await projectDocumentVersion(projectRoot, {
+    slug,
+    actor: attachedBy,
+    replacedSha256: ref.sha256,
+  });
 
   const { readDocHeadVersionUid } = await import('./fetch-result.js');
   const headVersionUid = await readDocHeadVersionUid(projectRoot, slug);
