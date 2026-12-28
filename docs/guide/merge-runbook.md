@@ -67,6 +67,21 @@ the store is written by an installed release, then the built CLI opens it.
 Show it red without the fix and green with it. A reviewer does not mark the
 criterion met while the case is missing.
 
+Every release needs these cases of the restart trial green on its candidate:
+
+| Case | What must survive the upgrade or restart |
+|---|---|
+| c05 | the successor of a decision the saved action cites |
+| c10 | the owner's answer to the question in the saved action |
+| c13 | every project root in a plain briefing |
+| c14 | a lead that crashed after the upgrade |
+| c19 | the lead's own STOP among those of other sessions |
+| c20 | a lead and a helper that keep running through the upgrade (T16264) |
+
+The `Restart Cases` job runs them without a model. In c20 a fault locked a
+running lead out of its own session (T16259), which no fresh or crashed
+session could show.
+
 ## Which checks run on each event
 
 For code changes, `ci.yml` uses `scripts/ci-platform-matrix.mjs` to select

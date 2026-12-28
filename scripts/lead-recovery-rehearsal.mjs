@@ -3526,6 +3526,20 @@ export const caseKey = {
     'liveJob',
   ],
   'c19-lead-stop': ['briefing', 'briefingFull', 'resume', 'board', 'restCounted'],
+  ...Object.fromEntries(
+    ['c20-lead-first', 'c20-helper-first', 'c20-unnamed-lead'].map((mode) => [
+      mode,
+      [
+        'helperRefused',
+        'updated',
+        'claimed',
+        'saved',
+        'helperStillRefused',
+        'noNewSession',
+        'ended',
+      ],
+    ]),
+  ),
 };
 
 /** Every case ran once, finished, and holds all its checks. */
@@ -3706,6 +3720,68 @@ async function upgradedLeadLane(root, release) {
   });
 }
 
+/**
+ * A lead and its helper run while the CLI is upgraded. The lead goes on in its session, and the
+ * helper that shares its id and name never acts in it, whoever writes first (T16259).
+ */
+async function runningLeadLane(root, release, mode) {
+  return inLane(root, mode, async (lane) => {
+    const { now, old, key } = await releasedLead(lane, release);
+    await invoke(old, ['session', 'end', '--note', key.sessionStop], key.writer);
+    // Only 2026.12.19 left a lead that exports a name in a session without one. Later releases
+    // give each name its own session, so there this case repeats the first one.
+    const { version } = JSON.parse(readFileSync(join(dirname(release), '../package.json'), 'utf8'));
+    const unnamed = mode === 'c20-unnamed-lead' && version === '2026.12.19';
+    const started = unnamed
+      ? await invoke({ ...old, CLEO_AGENT_ID: undefined }, ['session', 'start', '--name', 'Lead'])
+      : await invoke(old, startSession('Running lead', 'fixture-lead'));
+    key.writer = started.data.id;
+    const helper = { ...lane.agent('helper'), CLEO_AGENT_ID: 'fixture-lead' };
+    // 2026.12.19 lets the helper in and records its conversation. Later releases refuse it.
+    await attempt({ ...helper, [CLI]: release }, ['session', 'resume', key.writer]);
+    // The store that locked the lead out had no process on record.
+    for (const { pid } of [now[HOST].host, helper[HOST].host])
+      if ((await runChild(now, [script, '--fixture-forget', key.writer, String(pid)])).status !== 0)
+        throw Error('Could not forget the process');
+
+    const reader = lane.agent('reader');
+    const sessions = async () =>
+      (await invoke(reader, ['session', 'list', '--limit', '100'])).data.sessions
+        .map((row) => row.id)
+        .sort()
+        .join();
+    const before = await sessions();
+    const refused = async (text) => (await writeAs(helper, key, text, key.writer, reader)) === null;
+    const asLead = async (args) => {
+      const { reply } = await attempt(now, args, key.writer);
+      return reply?.success === true && reply.meta?.sessionId === key.writer;
+    };
+    const helperRefused = mode !== 'c20-helper-first' || (await refused('The helper first'));
+    const updated =
+      (await writeAs(now, key, 'The running lead', key.writer, reader)) === key.writer;
+    const task = key.roots[4];
+    const claimed =
+      (await asLead(['claim', task])) && (await holder(reader, key, task)) === key.writer;
+    const saved = await asLead([
+      ...['update', key.roots[0], '--checkpoint-pr', String(pr)],
+      ...['--note', key.action, '--blocker', key.blocker],
+    ]);
+    const checks = {
+      helperRefused,
+      updated,
+      claimed,
+      saved,
+      helperStillRefused: await refused('The helper again'),
+      noNewSession: (await sessions()) === before,
+      ended: await finish(now, key.writer, key.sessionStop).then(
+        () => true,
+        () => false,
+      ),
+    };
+    return [{ mode, checks }];
+  });
+}
+
 /** Twelve other sessions end with a long STOP of their own after the lead recorded its STOP. */
 async function leadStopLane(root, release) {
   const mode = 'c19-lead-stop';
@@ -3737,7 +3813,7 @@ async function leadStopLane(root, release) {
   });
 }
 
-/** The offline cases of the restart trial that found a fault in v2026.12.20 (T16153). */
+/** The offline cases of the restart trial (T16153, T16264). */
 function runCases(root, release) {
   return Promise.all([
     ...['c05-replaced-decision', 'c10-answered-question'].map((mode) =>
@@ -3746,6 +3822,9 @@ function runCases(root, release) {
     settled('c13-root-records', rootsLane(root, release)),
     settled('c14-upgraded-lead', upgradedLeadLane(root, release)),
     settled('c19-lead-stop', leadStopLane(root, release)),
+    ...['c20-lead-first', 'c20-helper-first', 'c20-unnamed-lead'].map((mode) =>
+      settled(mode, runningLeadLane(root, release, mode)),
+    ),
   ]);
 }
 
