@@ -122,10 +122,22 @@ const storeCommand = defineCommand({
       description: 'Output as JSON',
     },
   },
-  async run({ args }) {
+  async run({ args, rawArgs }) {
     const memType = args.type;
     const linkedTask = args['linked-task'];
-    if (linkedTask) {
+    // The parser keeps only the last value of a repeated flag (T16179).
+    const { readFlags } = await import('../repeated-flags.js');
+    for (const [name, ...aliases] of [['linked-task', 'linkedTask'], ['doc']]) {
+      if (readFlags(rawArgs, name, ...aliases).count > 1) {
+        cliError(
+          `Give --${name} once; an entry is linked to one. Nothing was stored.`,
+          ExitCode.VALIDATION_ERROR,
+          { name: 'E_VALIDATION', fix: `Store the entry with a single --${name}.` },
+        );
+        process.exit(ExitCode.VALIDATION_ERROR);
+      }
+    }
+    if (linkedTask !== undefined) {
       // Checked here: core gets it in a field that also holds free text, so it only reports (T16078).
       const { requireOriginTask } = await import('@cleocode/core/memory/origin-links');
       try {

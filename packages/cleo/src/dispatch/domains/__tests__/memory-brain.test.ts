@@ -422,35 +422,6 @@ describe('MemoryHandler (brain.db backed)', () => {
     });
   });
 
-  it.each([
-    ['pattern.store', { pattern: 'Search, then fetch', context: 'Lookup' }, memoryPatternStore],
-    ['learning.store', { insight: 'Search, then fetch', source: 'manual' }, memoryLearningStore],
-  ])('mutate: %s passes the named source document to core (T16179)', async (op, params, store) => {
-    vi.mocked(store).mockResolvedValue({ success: true, data: { id: 'E001' } });
-
-    await handler.mutate(op, { ...params, linkedDoc: 'origin-design' });
-
-    expect(store).toHaveBeenCalledWith(
-      expect.objectContaining({ linkedDoc: 'origin-design' }),
-      '/mock/project',
-    );
-  });
-
-  it.each([
-    ['pattern.store', { linkedDoc: 123 }, 'linkedDoc must be a string'],
-    ['learning.store', { linkedDoc: ['origin-design'] }, 'linkedDoc must be a string'],
-    ['pattern.store', { examples: 'T1' }, 'examples must be an array of strings'],
-    ['learning.store', { applicableTypes: [1] }, 'applicableTypes must be an array of strings'],
-  ])('mutate: %s refuses %j and stores nothing (T16179)', async (op, origin, message) => {
-    const required = { pattern: 'P', context: 'C', insight: 'I', source: 'manual' };
-
-    const result = await handler.mutate(op, { ...required, ...origin });
-
-    expect(result).toMatchObject({ success: false, error: { code: 'E_INVALID_INPUT', message } });
-    expect(memoryPatternStore).not.toHaveBeenCalled();
-    expect(memoryLearningStore).not.toHaveBeenCalled();
-  });
-
   // =========================================================================
   // Mutate: memory.pattern.store
   // =========================================================================

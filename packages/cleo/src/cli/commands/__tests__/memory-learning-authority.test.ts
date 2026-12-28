@@ -543,9 +543,24 @@ describe('origin of a CLI memory write (T16078)', () => {
       .map((row) => row.to_id);
 
   it.each([
+    ['--linked-task', 'T1', 'T2'],
+    ['--doc', 'first-doc', 'second-doc'],
+  ])('refuses a repeated %s and stores nothing (T16179)', async (flag, first, second) => {
+    await scoped(async () => {
+      const envelope = await run(storeArgs('One origin of each kind', flag, first, flag, second));
+      expect(envelope).toMatchObject({
+        success: false,
+        error: { codeName: 'E_VALIDATION', message: expect.stringContaining(`${flag} once`) },
+      });
+      expect(db.prepare('SELECT id FROM main.brain_learnings').all()).toEqual([]);
+    });
+  });
+
+  it.each([
+    ['', 'E_VALIDATION'],
     ['t1', 'E_VALIDATION'],
     ['T999', 'E_NOT_FOUND'],
-  ])('refuses --linked-task %s and stores nothing', async (task, codeName) => {
+  ])('refuses --linked-task "%s" and stores nothing', async (task, codeName) => {
     await scoped(async () => {
       const envelope = await run(storeArgs('A named origin must exist', '--linked-task', task));
       expect(envelope).toMatchObject({ success: false, error: { codeName } });
