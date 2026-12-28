@@ -23,7 +23,11 @@ import { getLogger } from '../logger.js';
 import { readMigrationFilesCached } from './migration-files.js';
 import { prefetchTableColumns, schemaObjectExists, tableColumns } from './sqlite-native.js';
 import { isSqliteBusy } from './with-retry.js';
-import { assertNoPendingMigrationsForWorktreeBuild } from './worktree-build-guard.js';
+import {
+  assertNoPendingMigrationsForWorktreeBuild,
+  pendingMigrations,
+  recordMigrationRun,
+} from './worktree-build-guard.js';
 
 /**
  * Re-export {@link isSqliteBusy} and {@link prefetchTableColumns} from their
@@ -1635,7 +1639,9 @@ export function migrateSanitized(
   const client = (db as { $client?: DatabaseSync }).$client;
   if (client) assertNoPendingMigrationsForWorktreeBuild(client, raw);
   const sanitized = sanitizeMigrationStatements(raw);
+  const pending = client ? pendingMigrations(client, raw) : [];
   migrateSync(sanitized, db._.session, config);
+  if (client) recordMigrationRun(client, pending);
 }
 
 /**

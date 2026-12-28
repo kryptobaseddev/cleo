@@ -37,6 +37,7 @@ import {
   devBuildWorktree,
   E_WORKTREE_BUILD_SCHEMA,
   installSchemaWriteGuard,
+  migrationRunsPath,
   readBuildProvenance,
   refreshSchemaWriteGuard,
   schemaWriteRefusal,
@@ -221,14 +222,16 @@ describe('T12687 — who may change a store schema', () => {
     const r = scratchRepos();
     const base = { codePath: r.build, provenance: null, env: {}, honourTestSandbox: false };
     const installed = join(r.main, 'node_modules', '@cleocode', 'core', 'dist', 'x.js');
-    // Released: a stamp with no worktree, or an unstamped install.
+    // Released: the release stamp, or an unstamped install. A stamp that only
+    // names no worktree is a candidate since T16107 (own tests below).
     expect(
-      schemaWriteRefusal(r.store, { ...base, provenance: { linkedWorktree: null } }),
+      schemaWriteRefusal(r.store, {
+        ...base,
+        tempRoots: [],
+        provenance: { linkedWorktree: null, release: true },
+      }),
     ).toBeNull();
-    expect(schemaWriteRefusal(r.store, { ...base, codePath: installed })).toBeNull();
-    expect(
-      schemaWriteRefusal(r.store, { ...base, codePath: join(r.main, 'dist', 'x.js') }),
-    ).toBeNull();
+    expect(schemaWriteRefusal(r.store, { ...base, tempRoots: [], codePath: installed })).toBeNull();
     expect(schemaWriteRefusal(join(r.worktree, '.cleo', 'cleo.db'), base)).toBeNull();
     expect(schemaWriteRefusal(r.store, { ...base, env: { VITEST: 'true' } })).toBeNull();
     // A store below the fork sandbox marker (a CLI child a test spawned, no VITEST).
@@ -239,6 +242,113 @@ describe('T12687 — who may change a store schema', () => {
         env: { [ALLOW_WORKTREE_BUILD_MIGRATIONS_ENV]: '1' },
       }),
     ).toBeNull();
+  });
+});
+
+describe('T16107 — a candidate build is not a release', () => {
+  const candidate = { linkedWorktree: null, release: false, gitHead: 'abc123' };
+
+  /** The options of a candidate installed under node_modules; no folder counts as temp. */
+  function installedCandidate(r: ReturnType<typeof scratchRepos>) {
+    return {
+      codePath: join(r.main, 'node_modules', '@cleocode', 'core', 'dist', 'store', 'x.js'),
+      provenance: candidate,
+      env: {},
+      honourTestSandbox: false,
+      tempRoots: [],
+    };
+  }
+
+  it('refuses a real store, naming the build, the store and the way to allow it', () => {
+    const r = scratchRepos();
+    const base = installedCandidate(r);
+    const refusal = schemaWriteRefusal(r.store, base);
+    expect(refusal).toContain('is not a published release (commit abc123');
+    expect(refusal).toContain(base.codePath);
+    expect(refusal).toContain(`${ALLOW_WORKTREE_BUILD_MIGRATIONS_ENV}=${r.store}`);
+    // A stamp from before the release field, and an unstamped build outside node_modules.
+    expect(
+      schemaWriteRefusal(r.store, { ...base, provenance: { linkedWorktree: null } }),
+    ).not.toBeNull();
+    expect(
+      schemaWriteRefusal(r.store, {
+        ...base,
+        provenance: null,
+        codePath: join(r.main, 'dist', 'x.js'),
+      }),
+    ).not.toBeNull();
+  });
+
+  it('allows a store below a temp root, and any store on a GitHub runner', () => {
+    const r = scratchRepos();
+    const base = installedCandidate(r);
+    expect(schemaWriteRefusal(r.store, { ...base, tempRoots: [dirname(r.main)] })).toBeNull();
+    expect(schemaWriteRefusal(r.store, { ...base, env: { GITHUB_ACTIONS: 'true' } })).toBeNull();
+  });
+
+  it('the opt-in 1 never reaches a real store; naming the store or its folder does', () => {
+    const r = scratchRepos();
+    const allow = (value: string) => ({ env: { [ALLOW_WORKTREE_BUILD_MIGRATIONS_ENV]: value } });
+    const builds = [
+      installedCandidate(r),
+      { ...installedCandidate(r), codePath: r.build, provenance: null }, // a worktree build
+    ];
+    for (const base of builds) {
+      expect(schemaWriteRefusal(r.store, { ...base, ...allow('1') })).not.toBeNull();
+      expect(schemaWriteRefusal(r.store, { ...base, ...allow('/') })).not.toBeNull();
+      expect(schemaWriteRefusal(r.store, { ...base, ...allow('.') })).not.toBeNull();
+      expect(schemaWriteRefusal(r.store, { ...base, ...allow(r.store) })).toBeNull();
+      expect(schemaWriteRefusal(r.store, { ...base, ...allow(dirname(r.store)) })).toBeNull();
+    }
+  });
+
+  it('a packed candidate leaves a real store unchanged; the release stamp migrates it', () => {
+    const r = scratchRepos();
+    openAndMigrate(r.store, lineage(join(r.main, '..', 'released'), [BASE]));
+    // Pack and unpack a package that carries the stamp of the real stamp script.
+    const pkg = join(dirname(r.main), 'pkg');
+    mkdirSync(join(pkg, 'scripts'), { recursive: true });
+    const script = join(pkg, 'scripts', 'write-build-provenance.mjs');
+    copyFileSync(
+      fileURLToPath(new URL('../../../scripts/write-build-provenance.mjs', import.meta.url)),
+      script,
+    );
+    writeFileSync(
+      join(pkg, 'package.json'),
+      JSON.stringify({ name: 'candidate', version: '9.9.9', files: ['dist'] }),
+    );
+    git(pkg, 'init', '-b', 'main');
+    const install = (release: string): string => {
+      execFileSync(process.execPath, [script], {
+        env: { ...process.env, CLEO_RELEASE_BUILD: release },
+      });
+      execFileSync('npm', ['pack', '--offline', '--ignore-scripts'], { cwd: pkg, stdio: 'ignore' });
+      const target = join(dirname(r.main), `installed-${release}`, 'node_modules', 'candidate');
+      mkdirSync(target, { recursive: true });
+      const tarball = join(pkg, 'candidate-9.9.9.tgz');
+      execFileSync('tar', ['-xzf', tarball, '-C', target, '--strip-components=1']);
+      return join(target, 'dist', 'x.js');
+    };
+    const next = lineage(join(dirname(r.main), 'next'), [BASE, SLICE2]);
+    const run = (codePath: string): void => {
+      setWorktreeBuildGuardForTests({ codePath, env: {}, honourTestSandbox: false, tempRoots: [] });
+      openAndMigrate(r.store, next);
+    };
+    expect(() => run(install('0'))).toThrow(E_WORKTREE_BUILD_SCHEMA);
+    expect(columns(r.store)).toEqual(['id']);
+
+    const released = install('1');
+    run(released);
+    expect(columns(r.store)).toEqual(['id', 'shape']);
+    const runs = readFileSync(migrationRunsPath(r.store), 'utf8').trim().split('\n');
+    expect(JSON.parse(runs.at(-1) ?? '')).toMatchObject({
+      store: r.store,
+      migrations: [SLICE2[0]],
+      version: '9.9.9',
+      release: true,
+      codePath: released,
+      pid: process.pid,
+    });
   });
 });
 
@@ -408,7 +518,8 @@ describe('T12687 review — stamp fails closed, marker scoping, attached schemas
       join(dist, 'build-provenance.json'),
       JSON.stringify({ schema: 1, gitHead: null }),
     );
-    expect(readBuildProvenance(r.build)).toBeNull();
+    // The stamp is read (T16107 needs its other fields), but names no worktree.
+    expect(readBuildProvenance(r.build)).toEqual({ release: false });
     expect(devBuildWorktree({ codePath: r.build })).toBe(r.worktree);
     // A non-null, non-string value is not trusted either.
     writeFileSync(join(dist, 'build-provenance.json'), JSON.stringify({ linkedWorktree: 0 }));

@@ -207,7 +207,11 @@ jobs:
           pnpm -r exec -- sh -c 'rm -rf dist tsconfig.tsbuildinfo' 2>/dev/null || true
           echo "All dist directories + tsbuildinfo files wiped"
 
+      # T16107: only this build is stamped as a release. Any other build
+      # refuses to change the schema of a store outside a temp folder.
       - name: Build
+        env:
+          CLEO_RELEASE_BUILD: '1'
         run: pnpm run build
 
       # T12011: Build the Studio SvelteKit bundle and stage it into
@@ -760,6 +764,8 @@ jobs:
           rm build-output.tgz
           test -f packages/cleo/dist/cli/index.js
           test -d packages/cleo/studio-dist/client
+          # T16107: without the release stamp an installed CLI could not migrate its stores.
+          node -e 'if (JSON.parse(require("fs").readFileSync("packages/core/dist/build-provenance.json", "utf8")).release !== true) { console.error("::error::packages/core/dist is not stamped as a release build"); process.exit(1); }'
           echo "Restored the build-verify output (dist/, studio-dist/, synced manifests)."
 
       # `pnpm publish` runs each package's prepack/prepublishOnly lifecycle

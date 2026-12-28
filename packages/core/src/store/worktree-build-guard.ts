@@ -39,25 +39,43 @@
  * fork sandbox; or a store below a {@link TEST_SANDBOX_MARKER} for CLI
  * children a test spawns). `VITEST` alone is NOT an exemption: a test that
  * reaches a real checkout's store is refused (T12737). Outside the harness a
- * temp directory alone is not one either — a project cloned under `/tmp` is a
- * real store. Everything else needs `CLEO_ALLOW_WORKTREE_BUILD_MIGRATIONS=1`.
+ * temp directory alone is not one either for a worktree build — a project
+ * cloned under `/tmp` is a real store.
+ *
+ * ## Candidate builds (T16107)
+ *
+ * A build made in a main checkout or a CI clone is not a release either. Only
+ * the release workflow stamps `release: true`; every other build may change
+ * the schema of stores below a temp root only. GitHub Actions runners are
+ * disposable, so candidate builds are not limited there.
+ *
+ * ## The opt-in
+ *
+ * `CLEO_ALLOW_WORKTREE_BUILD_MIGRATIONS=1` covers stores below a temp root.
+ * Any other store must be named by its path, so that a variable set for a test
+ * cannot open whatever store the working directory happens to lead to.
  *
  * @task T12687
+ * @task T16107
  */
 
-import { existsSync, readFileSync, realpathSync } from 'node:fs';
+import { appendFileSync, existsSync, mkdirSync, readFileSync, realpathSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import { tmpdir } from 'node:os';
 import { basename, delimiter, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import type { DatabaseSync } from 'node:sqlite';
 import { fileURLToPath } from 'node:url';
 import { ExitCode } from '@cleocode/contracts/exit-codes.js';
-import { getCleoHome } from '@cleocode/paths';
+import { getCleoHome, getCleoScratchRoot } from '@cleocode/paths';
 import type { MigrationMeta } from 'drizzle-orm/migrator';
 import { CleoError } from '../errors.js';
 import { isGitLinkedCheckout } from '../project-scope.js';
 
-/** Opt-in that lets a worktree build change the schema of a store outside its worktree. */
+/**
+ * Opt-in that lets an unreleased build change a store's schema: `1` for stores
+ * below a temp root, or a path-delimited list of store files (or the folders
+ * directly holding them) for any other store.
+ */
 export const ALLOW_WORKTREE_BUILD_MIGRATIONS_ENV = 'CLEO_ALLOW_WORKTREE_BUILD_MIGRATIONS';
 
 /**
@@ -80,7 +98,11 @@ export interface BuildProvenance {
    * Absent when git could not tell at build time — the guard then decides from
    * the build's path instead of trusting the stamp.
    */
-  linkedWorktree: string | null;
+  linkedWorktree?: string | null;
+  /** True only for a build made by the release workflow (T16107). */
+  release?: boolean;
+  /** Commit the build was made from, when git could tell. */
+  gitHead?: string | null;
 }
 
 /** Inputs of {@link schemaWriteRefusal}; defaults describe this process. */
@@ -100,6 +122,11 @@ export interface WorktreeBuildGuardOptions {
    * `.cleo/cleo.db`) is refused even under `VITEST` (T12737).
    */
   fixtureRoots: readonly string[];
+  /**
+   * Folders whose stores a candidate build may migrate, and the reach of the
+   * opt-in `1`. Defaults to the system temp folders and the CLEO scratch root.
+   */
+  tempRoots: readonly string[];
 }
 
 let overrides: Partial<WorktreeBuildGuardOptions> | null = null;
@@ -125,6 +152,13 @@ function realOrResolved(path: string): string {
   } catch {
     return resolve(path);
   }
+}
+
+/** Real path of a store file that may not exist yet (its folder decides then). */
+function realStorePath(dbPath: string): string {
+  if (existsSync(dbPath)) return realOrResolved(dbPath);
+  const path = resolve(dbPath);
+  return join(realOrResolved(dirname(path)), basename(path));
 }
 
 function isWithin(root: string, path: string): boolean {
@@ -244,7 +278,8 @@ export function linkedWorktreeRootOf(path: string): string | null {
  * walking up from `codePath`, stopping at the package root.
  *
  * @param codePath - A file of the running build.
- * @returns The stamp, or null when there is none (running from source).
+ * @returns The stamp with only its trusted fields, or null when there is none
+ *   (running from source) or it cannot be read.
  */
 export function readBuildProvenance(codePath: string): BuildProvenance | null {
   let dir = dirname(codePath);
@@ -253,10 +288,15 @@ export function readBuildProvenance(codePath: string): BuildProvenance | null {
     if (existsSync(stamp)) {
       try {
         const parsed: unknown = JSON.parse(readFileSync(stamp, 'utf8'));
-        if (typeof parsed === 'object' && parsed !== null && 'linkedWorktree' in parsed) {
-          const value = (parsed as { linkedWorktree: unknown }).linkedWorktree;
+        if (typeof parsed === 'object' && parsed !== null) {
+          const raw = parsed as Record<keyof BuildProvenance, unknown>;
+          const stampRead: BuildProvenance = { release: raw.release === true };
           // Only an explicit null or a path is trusted; anything else falls back.
-          if (value === null || typeof value === 'string') return { linkedWorktree: value };
+          if (raw.linkedWorktree === null || typeof raw.linkedWorktree === 'string') {
+            stampRead.linkedWorktree = raw.linkedWorktree;
+          }
+          if (typeof raw.gitHead === 'string') stampRead.gitHead = raw.gitHead;
+          return stampRead;
         }
       } catch {
         // An unreadable stamp decides nothing; fall back to the path.
@@ -270,13 +310,11 @@ export function readBuildProvenance(codePath: string): BuildProvenance | null {
   }
 }
 
-/**
- * The linked worktree this build came from, or null for a released build.
- *
- * @param options - Injection points; defaults describe this process.
- * @returns The worktree root, or null.
- */
-export function devBuildWorktree(options: Partial<WorktreeBuildGuardOptions> = {}): string | null {
+/** The running build: a file of it, and its stamp. */
+function runningBuild(options: Partial<WorktreeBuildGuardOptions>): {
+  codePath: string;
+  provenance: BuildProvenance | null;
+} {
   const codePath = options.codePath ?? overrides?.codePath ?? fileURLToPath(import.meta.url);
   const provenance =
     options.provenance !== undefined
@@ -284,9 +322,55 @@ export function devBuildWorktree(options: Partial<WorktreeBuildGuardOptions> = {
       : overrides?.provenance !== undefined
         ? overrides.provenance
         : readBuildProvenance(codePath);
-  if (provenance) return provenance.linkedWorktree;
-  if (codePath.split(/[\\/]/).includes('node_modules')) return null;
+  return { codePath, provenance };
+}
+
+function underNodeModules(codePath: string): boolean {
+  return codePath.split(/[\\/]/).includes('node_modules');
+}
+
+/**
+ * The linked worktree this build came from, or null when it came from none
+ * (a release, or a candidate built in a main checkout or CI clone).
+ *
+ * @param options - Injection points; defaults describe this process.
+ * @returns The worktree root, or null.
+ */
+export function devBuildWorktree(options: Partial<WorktreeBuildGuardOptions> = {}): string | null {
+  const { codePath, provenance } = runningBuild(options);
+  if (provenance?.linkedWorktree !== undefined) return provenance.linkedWorktree;
+  if (underNodeModules(codePath)) return null;
   return linkedWorktreeRootOf(codePath);
+}
+
+/**
+ * Describe this build when it is a candidate: not built in a linked worktree,
+ * and not a release either. An unstamped build counts as installed only under
+ * `node_modules`.
+ *
+ * @param options - Injection points; defaults describe this process.
+ * @returns The build's commit and path, or null for a release, a worktree
+ *   build, and any build on a (disposable) GitHub Actions runner.
+ * @task T16107
+ */
+function candidateBuild(options: Partial<WorktreeBuildGuardOptions> = {}): string | null {
+  const env = options.env ?? overrides?.env ?? process.env;
+  if (env['GITHUB_ACTIONS'] === 'true') return null;
+  const { codePath, provenance } = runningBuild(options);
+  if (provenance ? provenance.release === true : underNodeModules(codePath)) return null;
+  if (devBuildWorktree(options) !== null) return null;
+  return `commit ${provenance?.gitHead ?? 'unknown'}, at ${codePath}`;
+}
+
+/** Whether the opt-in value covers `store`: `1` below a temp root, else by path. */
+function optInCovers(value: string | undefined, store: string, tempRoots: string[]): boolean {
+  if (!value) return false;
+  if (value === '1') return tempRoots.some((root) => isWithin(root, store));
+  return value
+    .split(delimiter)
+    .filter((entry) => isAbsolute(entry))
+    .map(realStorePath)
+    .some((entry) => entry === store || entry === dirname(store));
 }
 
 /**
@@ -294,8 +378,9 @@ export function devBuildWorktree(options: Partial<WorktreeBuildGuardOptions> = {
  *
  * @param dbPath - Store path.
  * @param options - Injection points; defaults describe this process.
- * @returns The refusal naming the build's worktree, the store and the opt-in.
+ * @returns The refusal naming the build, the store and the opt-in.
  * @task T12687
+ * @task T16107
  */
 export function schemaWriteRefusal(
   dbPath: string,
@@ -303,9 +388,13 @@ export function schemaWriteRefusal(
 ): string | null {
   const env = options.env ?? overrides?.env ?? process.env;
   const buildWorktree = devBuildWorktree(options);
-  if (buildWorktree === null) return null;
-  const store = realOrResolved(dbPath);
-  if (isWithin(realOrResolved(buildWorktree), store)) return null;
+  const candidate = buildWorktree === null ? candidateBuild(options) : null;
+  if (buildWorktree === null && candidate === null) return null;
+  const store = realStorePath(dbPath);
+  if (buildWorktree !== null && isWithin(realOrResolved(buildWorktree), store)) return null;
+  const system = [tmpdir(), '/tmp', getCleoScratchRoot()]; // scratch-allowed: creates nothing
+  const tempRoots = (options.tempRoots ?? overrides?.tempRoots ?? system).map(realOrResolved);
+  if (candidate !== null && tempRoots.some((root) => isWithin(root, store))) return null;
   // The test harness owns its FIXTURE stores — those under a temp root — and
   // nothing else: an unconditional VITEST exemption let a test run from a
   // worktree migrate the live main-checkout store (T12737).
@@ -315,11 +404,15 @@ export function schemaWriteRefusal(
   }
   const honourTestSandbox = options.honourTestSandbox ?? overrides?.honourTestSandbox ?? true;
   if (honourTestSandbox && insideTestSandbox(store)) return null;
-  if (env[ALLOW_WORKTREE_BUILD_MIGRATIONS_ENV] === '1') return null;
+  if (optInCovers(env[ALLOW_WORKTREE_BUILD_MIGRATIONS_ENV], store, tempRoots)) return null;
+  const build =
+    buildWorktree !== null
+      ? `was built inside the git worktree ${buildWorktree}`
+      : `is not a published release (${candidate})`;
   return (
-    `Refusing to change the schema of ${store}: this CLI was built inside the git worktree ` +
-    `${buildWorktree}, and its schema may be unreleased. Run the released \`cleo\` against this ` +
-    `store, or opt in with ${ALLOW_WORKTREE_BUILD_MIGRATIONS_ENV}=1 (T12687).`
+    `Refusing to change the schema of ${store}: this CLI ${build}, and its schema may be ` +
+    `unreleased. Run the released \`cleo\` against this store, or allow this store with ` +
+    `${ALLOW_WORKTREE_BUILD_MIGRATIONS_ENV}=${store} (T12687, T16107).`
   );
 }
 
@@ -333,7 +426,7 @@ export const worktreeBuildMigrationRefusal = schemaWriteRefusal;
  * @returns The refusal, or null when schema writes are allowed.
  */
 function decisionFor(dbPath: string): string | null {
-  const key = realOrResolved(dbPath);
+  const key = realStorePath(dbPath);
   if (!decisions.has(key)) decisions.set(key, schemaWriteRefusal(key));
   return decisions.get(key) ?? null;
 }
@@ -358,7 +451,8 @@ export class WorktreeBuildSchemaError extends CleoError {
       codeName: E_WORKTREE_BUILD_SCHEMA,
       fix:
         'Use the released `cleo` for this store, run the build against a store inside its own ' +
-        `worktree, or set ${ALLOW_WORKTREE_BUILD_MIGRATIONS_ENV}=1 to accept the schema change.`,
+        `worktree or a temp folder, or set ${ALLOW_WORKTREE_BUILD_MIGRATIONS_ENV} to the path of ` +
+        'the store to accept the schema change.',
     });
   }
 }
@@ -479,25 +573,26 @@ function readSchemas(nativeDb: DatabaseSync): Map<string, SchemaPolicy> {
   return schemas;
 }
 
-let processBuildWorktree: string | null | undefined;
+let processUnreleased: boolean | undefined;
 
 /**
- * Whether this process is a dev build (the guard's precondition). The test
+ * Whether this process is an unreleased build (the guard's precondition). The test
  * harness is not exempt here: {@link schemaWriteRefusal} exempts its fixture
  * stores per store, so a test run from a worktree that reaches a real store is
  * still guarded (T12737).
  */
 function guardActive(): boolean {
-  if (overrides) return devBuildWorktree() !== null;
-  if (processBuildWorktree === undefined) processBuildWorktree = devBuildWorktree();
-  return processBuildWorktree !== null;
+  const unreleased = (): boolean => devBuildWorktree() !== null || candidateBuild() !== null;
+  if (overrides) return unreleased();
+  processUnreleased ??= unreleased();
+  return processUnreleased;
 }
 
 /**
  * Install the schema-write guard on a freshly opened writable handle. Call it
  * right after opening, before any schema code runs.
  *
- * Only a dev build (outside the test harness) installs anything; released
+ * Only an unreleased build (outside the test harness) installs anything; released
  * builds pay nothing. The authorizer then applies, PER SCHEMA, the decision
  * for that schema's file: on a refused schema it denies `ALTER`, `DROP` and
  * any `CREATE` of an object that does not already exist. That covers the main
@@ -647,4 +742,73 @@ export function assertNoPendingMigrationsForWorktreeBuild(
   const pending = pendingMigrations(nativeDb, migrations);
   if (pending.length === 0) return;
   throw new WorktreeBuildSchemaError(`${refusal} Pending migrations: ${pending.join(', ')}.`);
+}
+
+/** One applied set of migrations, as the audit file records it (T16107). */
+export interface MigrationRunRecord {
+  readonly at: string;
+  readonly store: string;
+  readonly migrations: readonly string[];
+  /** Version of the CORE package that ran them, when its manifest is readable. */
+  readonly version: string | null;
+  readonly commit: string | null;
+  readonly release: boolean;
+  /** The CORE file that ran, and the program it ran in. */
+  readonly codePath: string;
+  readonly program: string | null;
+  readonly pid: number;
+}
+
+/**
+ * The file that records which program migrated the stores of a folder.
+ *
+ * @param dbPath - A store file.
+ * @returns `<store folder>/audit/migrations.jsonl`.
+ */
+export function migrationRunsPath(dbPath: string): string {
+  return join(dirname(dbPath), 'audit', 'migrations.jsonl');
+}
+
+/** Version in the nearest `package.json` above `codePath`, or null. */
+function packageVersion(codePath: string): string | null {
+  for (let dir = dirname(codePath); ; dir = dirname(dir)) {
+    const manifest = join(dir, 'package.json');
+    if (existsSync(manifest)) {
+      const parsed = JSON.parse(readFileSync(manifest, 'utf8')) as { version?: string };
+      return parsed.version ?? null;
+    }
+    if (dirname(dir) === dir) return null;
+  }
+}
+
+/**
+ * Record which program applied migrations to a store. The migrations are
+ * already committed, so a failed write only warns.
+ *
+ * @param nativeDb - The migrated store.
+ * @param migrations - Names of the migrations that were applied.
+ * @task T16107
+ */
+export function recordMigrationRun(nativeDb: DatabaseSync, migrations: readonly string[]): void {
+  const store = nativeDb.location();
+  if (!store || migrations.length === 0) return;
+  try {
+    const { codePath, provenance } = runningBuild({});
+    const record: MigrationRunRecord = {
+      at: new Date().toISOString(),
+      store,
+      migrations,
+      version: packageVersion(codePath),
+      commit: provenance?.gitHead ?? null,
+      release: provenance?.release === true,
+      codePath,
+      program: process.argv[1] ?? null,
+      pid: process.pid,
+    };
+    const path = migrationRunsPath(store);
+    mkdirSync(dirname(path), { recursive: true });
+    appendFileSync(path, `${JSON.stringify(record)}\n`);
+  } catch (error) {
+    process.emitWarning(`Could not record the migration of ${store}: ${String(error)}`);
+  }
 }
