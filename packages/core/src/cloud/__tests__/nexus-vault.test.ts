@@ -5174,10 +5174,13 @@ describe("cloud vault restore keeps the store's migration journal (T13104)", () 
     logged.lines.filter((l) => /WITHOUT running|partially-applied|partial migration/.test(l.msg));
 
   it.each([
-    false,
-    true,
-  ])('T15115: restores populated frozen docs with a published receiver %s', async (published) => {
-    setFreezeBuildForTests({ published: false, version: '2026.12.11' });
+    [false, false],
+    [true, false],
+    // Every installed build records the release that froze the docs (T16056).
+    [false, true],
+    [true, true],
+  ])('T15115: restores populated frozen docs with a published receiver %s and sender %s', async (published, sender) => {
+    setFreezeBuildForTests({ published: sender, version: '2026.12.11' });
     try {
       const a = await machine('a', DEVICE_A, REPLICA_A);
       const b = await machine('b', DEVICE_B, REPLICA_B);
@@ -5222,6 +5225,8 @@ describe("cloud vault restore keeps the store's migration journal (T13104)", () 
       }
       // Bind the upgraded store normally, including identities for fixture rows.
       await openStore(a);
+      // The frozen row is now history: a second collapse would undo this edit (T16056).
+      exec(a, "UPDATE docs_attachments SET summary = 'after the freeze' WHERE id = 'legacy-doc'");
       expect(() => exec(a, "DELETE FROM attachments WHERE id = 'legacy-doc'")).toThrow(
         'docs moved to docs_attachments',
       );
@@ -5240,6 +5245,13 @@ describe("cloud vault restore keeps the store's migration journal (T13104)", () 
       ];
       const rows = tables.map((table) => sql(a, `SELECT * FROM ${table}`));
       const guards = schemaOf(a);
+      const collapseKeys = (m: Machine) =>
+        sql(
+          m,
+          "SELECT key, value FROM tasks_schema_meta WHERE key LIKE 'twin_collapse%' ORDER BY key",
+        );
+      const collapsed = collapseKeys(a);
+      expect(collapsed).not.toHaveLength(0);
       const sourceHash = createHash('sha256')
         .update(fs.readFileSync(path.join(a.root, '.cleo', 'cleo.db')))
         .digest('hex');
@@ -5265,6 +5277,7 @@ describe("cloud vault restore keeps the store's migration journal (T13104)", () 
           expect(sql(m, `SELECT * FROM ${table}`), `${m.name}:${table}`).toEqual(rows[index]);
         }
         expect(schemaOf(m)).toEqual(guards);
+        expect(collapseKeys(m), m.name).toEqual(collapsed);
         expect(() => exec(m, "DELETE FROM attachments WHERE id = 'legacy-doc'")).toThrow(
           'docs moved to docs_attachments',
         );
