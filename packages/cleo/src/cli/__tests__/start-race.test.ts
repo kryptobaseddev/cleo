@@ -454,7 +454,7 @@ describe('a worker that starts by name only in the lead’s conversation', () =>
   beforeEach(async () => {
     await addTask('T7000');
     await addTask('T7001');
-    for (const program of ['claude', 'codex', 'kimi', 'agy', 'plainsh'])
+    for (const program of 'claude codex kimi agy gemini cursor-agent opencode plainsh'.split(' '))
       symlinkSync('/bin/bash', join(root, program));
     mkdirSync(join(root, 'bin'));
     writeFileSync(join(root, 'bin/cleo'), `#!/bin/sh\nexec '${process.execPath}' '${CLI}' "$@"\n`, {
@@ -1186,10 +1186,16 @@ describe('a worker that starts by name only in the lead’s conversation', () =>
       ['codex', 'CODEX_THREAD_ID', 'its conversation'],
       ['kimi', 'KIMI_CODE_SESSION_ID', 'its conversation'],
       ['agy', 'ANTIGRAVITY_CONVERSATION_ID', 'its conversation'],
+      ['gemini', 'GEMINI_SESSION_ID', 'its conversation'],
+      ['cursor-agent', 'CURSOR_CONVERSATION_ID', 'its conversation'],
+      ['opencode', 'OPENCODE_SESSION_ID', 'its conversation'],
       ['claude', 'CLAUDE_CODE_SESSION_ID', 'no conversation'],
       ['codex', 'CODEX_THREAD_ID', 'no conversation'],
       ['kimi', 'KIMI_CODE_SESSION_ID', 'no conversation'],
       ['agy', 'ANTIGRAVITY_CONVERSATION_ID', 'no conversation'],
+      ['gemini', 'GEMINI_SESSION_ID', 'no conversation'],
+      ['cursor-agent', 'CURSOR_CONVERSATION_ID', 'no conversation'],
+      ['opencode', 'OPENCODE_SESSION_ID', 'no conversation'],
     ])(
       'T16276: after its program ended, an unseen %s conversation (%s) with the inherited id and name needs a resume, with %s on record',
       async (program, variable, record) => {
