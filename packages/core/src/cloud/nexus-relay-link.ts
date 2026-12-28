@@ -4,8 +4,9 @@
  * Nexus reads a project's live board through its relay project. `cleo cloud listen`
  * knows both names, so it sends the link when it starts:
  * `PUT /v1/projects/:projectId/relay-link` with this machine's device credential.
- * Nexus accepts it only when an active host of the same user serves the relay
- * project, and a device may set a missing link but never change one.
+ * Nexus accepts it only when this device itself enrolled the host that serves the
+ * relay project and holds a replica of the project. A device may set a missing
+ * link but never change one. In every other case the person links it under Goals.
  *
  * @task T16090
  */
