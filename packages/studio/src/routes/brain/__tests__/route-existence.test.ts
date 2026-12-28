@@ -8,9 +8,18 @@
 import { existsSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { describe, expect, it } from 'vitest';
-import { mapSource, studioNavigation } from '../../../lib/navigation.js';
+import { mapSource, studioNavigation, switchDocsHref } from '../../../lib/navigation.js';
 
 describe('Studio navigation', () => {
+  it('discards old AKB citations on project switches but keeps matching cross-project links', () => {
+    const fact = new URL(
+      'https://studio.test/docs?project=a&source=akb&id=x&citation=c&artifactDigest=d',
+    );
+    expect(switchDocsHref(fact, 'b', 'pear & apple')).toBe('/docs?project=b&q=pear+%26+apple');
+    expect(switchDocsHref(fact, 'a')).toBeNull();
+    expect(switchDocsHref(new URL('/tasks', fact), 'b')).toBeNull();
+  });
+
   it('opens scoped source records and keeps unsupported node types out of unrelated views', () => {
     expect(mapSource('brain:O-42', 'observation', 'a b')).toBe(
       '/docs?project=a+b&source=memory&id=O-42',

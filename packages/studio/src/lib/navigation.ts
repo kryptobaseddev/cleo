@@ -1,3 +1,21 @@
+import { createContext } from 'svelte';
+
+interface ProjectNavigation {
+  editing: boolean;
+  switching: boolean;
+}
+
+/** Coordinate editor and project transitions within a single Studio layout. */
+export const [getProjectNavigation, setProjectNavigation] = createContext<ProjectNavigation>();
+
+/** Drop the previous project's selection and approval on a Docs project switch. */
+export function switchDocsHref(current: URL, project: string, query = ''): string | null {
+  if (current.pathname !== '/docs' || current.searchParams.get('project') === project) return null;
+  const params = new URLSearchParams({ project });
+  if (query) params.set('q', query);
+  return '/docs?' + params;
+}
+
 interface Destination {
   label: string;
   href: string;

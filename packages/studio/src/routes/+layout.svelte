@@ -4,7 +4,7 @@
   import ProjectSelector from '$lib/components/ProjectSelector.svelte';
   import ThemeSwitcher from '$lib/components/shell/ThemeSwitcher.svelte';
   import { createThemeStore } from '$lib/stores/theme.svelte.js';
-  import { studioNavigation } from '$lib/navigation.js';
+  import { setProjectNavigation, studioNavigation } from '$lib/navigation.js';
   import type { LayoutData } from './$types';
 
   // Font faces — loaded once, globally. Fontsource emits CSS that
@@ -24,6 +24,8 @@
     children: import('svelte').Snippet;
   }
   let { data, children }: Props = $props();
+  const projectNavigation = $state({ editing: false, switching: false });
+  setProjectNavigation(projectNavigation);
 
   const theme = createThemeStore();
   onMount(() => theme.hydrate());
