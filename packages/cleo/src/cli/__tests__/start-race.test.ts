@@ -725,11 +725,23 @@ describe('a worker that starts by name only in the lead’s conversation', () =>
     expect(line(wrote, 'W_SESSION_ACTING'), wrote.label).not.toContain(LEAD);
     const held = `SELECT * FROM session_terminal_bindings WHERE session_id = '${LEAD}' ORDER BY binding_key`;
     const bindings = query(held);
-    for (const caller of [{}, { CLEO_SESSION_ID: LEAD }, { CLEO_AGENT_ID: 'lead' }]) {
+    const named = { CLEO_AGENT_ID: 'lead' };
+    for (const caller of [{}, { CLEO_SESSION_ID: LEAD }, { CLEO_AGENT_ID: 'worker' }, named]) {
       const refused = await shell(`cleo session resume ${LEAD}`, caller);
       expect(refused.code, refused.label).not.toBe(0);
       expect(refused.body.error.codeName, refused.label).toBe('E_SESSION_UNBOUND');
-      expect(refused.body.error.fix, refused.label).not.toContain('cleo session resume');
+      const { fix } = refused.body.error;
+      if (state === 'unknown' && caller === named) {
+        // Changed by T16097: v2026.12.19 stored a lead started with only `--agent` exactly like
+        // this, without a process. Nothing can ever prove its crash, so without a bounded wait the
+        // returned lead is locked out for good. It is still refused now.
+        const wait = /'cleo session resume (\S+)' in (\d+) seconds, or reopen the same conv/.exec(
+          fix,
+        );
+        expect(wait?.[1], refused.label).toBe(LEAD);
+        expect(Number(wait?.[2]), refused.label).toBeGreaterThan(0);
+        expect(Number(wait?.[2]), refused.label).toBeLessThanOrEqual(300);
+      } else expect(fix, refused.label).not.toContain('cleo session resume');
     }
     expect(query(held)).toEqual(bindings);
   }, 180_000);
@@ -940,6 +952,111 @@ describe('a worker that starts by name only in the lead’s conversation', () =>
     expect(back.code, back.label).toBe(0);
     expect(back.body.meta.sessionId, back.label).toBe(lead);
   }, 180_000);
+
+  describe('T16097: a lead that v2026.12.19 stored with its conversation and name only', () => {
+    const named = { CLEO_AGENT_ID: 'lead' };
+    const second = { ...named, CLAUDE_CODE_SESSION_ID: 'race-second' };
+    const until = (name: string) => `while [ ! -e ${name} ]; do sleep 0.1; done`;
+    const seen = (name: string) =>
+      vi.waitFor(() => expect(existsSync(join(root, name))).toBe(true), 60_000);
+
+    /** v2026.12.19 kept the agent row with `CLEO_AGENT_ID` set, else the conversation's own. */
+    async function startUnder19(caller: NodeJS.ProcessEnv = named) {
+      const agent = caller === named;
+      const started = await shell(
+        'cleo session start --agent lead >&2 && cleo claim T7001',
+        caller,
+      );
+      expect(started.code, started.label).toBe(0);
+      query(
+        `DELETE FROM session_terminal_bindings WHERE key_kind <> '${agent ? 'agent' : 'provider'}' RETURNING session_id`,
+      );
+      expect(query('SELECT binding_key AS k FROM session_terminal_bindings')).toEqual([
+        { k: agent ? `${conversation}|agent:lead` : conversation },
+      ]);
+      return String(holder('T7001'));
+    }
+
+    it.each([
+      ['CLEO_AGENT_ID', named, named],
+      ['only --agent', {}, {}],
+      ['only --agent, then CLEO_AGENT_ID', {}, named],
+    ])(
+      'started with %s, returns after a crash once it wrote by its id, and is protected while it runs',
+      async (_, caller, writer) => {
+        const lead = await startUnder19(caller);
+        const running = shell(
+          `cleo update T7001 --note upgraded >&2 && echo $$ > pid && touch up; ${until('go')}; cleo update T7001 --note still`,
+          { ...writer, CLEO_SESSION_ID: lead },
+        );
+        try {
+          await seen('up');
+          const refused = await shell(`cleo session resume ${lead}`, second);
+          expect(refused.code, refused.label).not.toBe(0);
+          const pid = readFileSync(join(root, 'pid'), 'utf8').trim();
+          expect(refused.body.error.message, refused.label).toContain(`(pid ${pid})`);
+        } finally {
+          writeFileSync(join(root, 'go'), '');
+        }
+        const wrote = await running;
+        expect(wrote.code, wrote.label).toBe(0);
+        expect(wrote.body.meta.sessionId, wrote.label).toBe(lead);
+        const back = await shell(
+          `cleo session resume ${lead} >&2 && cleo update T7001 --note back`,
+          second,
+        );
+        expect(back.code, back.label).toBe(0);
+        expect(back.body.meta.sessionId, back.label).toBe(lead);
+      },
+      180_000,
+    );
+
+    it.each([
+      ['CLEO_AGENT_ID', named],
+      ['only --agent', {}],
+    ])(
+      'started with %s, returns after 5 quiet minutes without a process on record, and its earlier copy is refused',
+      async (_, caller) => {
+        const lead = await startUnder19(caller);
+        const early = await shell(`cleo session resume ${lead}`, second);
+        expect(early.code, early.label).not.toBe(0);
+        expect(early.body.error.fix, early.label).toMatch(
+          new RegExp(
+            `'cleo session resume ${lead}' in \\d+ seconds, or reopen the same conversation`,
+          ),
+        );
+        const quiet = new Date(Date.now() - 6 * 60_000).toISOString();
+        query(
+          `UPDATE tasks_sessions SET started_at = '${quiet}', last_activity = '${quiet}' WHERE id = '${lead}' RETURNING id`,
+        );
+        const other = await shell(`cleo session resume ${lead}`, {
+          ...second,
+          CLEO_AGENT_ID: 'worker',
+        });
+        expect(other.code, other.label).not.toBe(0);
+        const copy = shell(`${until('go')}; cleo update T7001 --note copy`, {
+          ...caller,
+          CLEO_SESSION_ID: lead,
+        });
+        const back = shell(
+          `cleo session resume ${lead} > resumed.json; touch go; ${until('done')}; cleo update T7001 --note back`,
+          second,
+        );
+        try {
+          const refused = await copy;
+          expect(refused.code, refused.label).not.toBe(0);
+        } finally {
+          writeFileSync(join(root, 'done'), '');
+        }
+        const wrote = await back;
+        expect(wrote.code, wrote.label).toBe(0);
+        expect(wrote.body.meta.sessionId, wrote.label).toBe(lead);
+        const resumed = JSON.parse(readFileSync(join(root, 'resumed.json'), 'utf8'));
+        expect(JSON.stringify(resumed.meta.warnings)).toContain('had no process on record');
+      },
+      180_000,
+    );
+  });
 
   it('keeps a crashed lead’s session from a second live process of the returned lead’s conversation', async () => {
     const { lead, there } = await crashInWorktree();
