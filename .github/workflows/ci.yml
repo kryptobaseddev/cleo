@@ -2693,7 +2693,7 @@ jobs:
     # changed.
     name: Worktree NAPI Prebuild Gate (T11127)
     needs: [ changes ]
-    if: needs.changes.outputs.worktree_napi == 'true' && needs.changes.outputs.draft != 'true' && needs.changes.outputs.reuse_run == ''
+    if: needs.changes.outputs.worktree_napi == 'true' && needs.changes.outputs.draft != 'true'
     uses: ./.github/workflows/worktree-napi-prebuild.yml
 
   forge-ts-check:
@@ -2925,12 +2925,12 @@ jobs:
   cant-napi-gate:
     name: cant-napi build
     needs: [ changes ]
-    if: needs.changes.outputs.cant_napi == 'true' && needs.changes.outputs.draft != 'true' && needs.changes.outputs.reuse_run == ''
+    if: needs.changes.outputs.cant_napi == 'true' && needs.changes.outputs.draft != 'true'
     uses: ./.github/workflows/cant-napi-build.yml
 
   warm-prebuild:
     needs: [ changes ]
-    if: needs.changes.outputs.warm_client == 'true' && needs.changes.outputs.draft != 'true' && needs.changes.outputs.version_only != 'true' && needs.changes.outputs.reuse_run == ''
+    if: needs.changes.outputs.warm_client == 'true' && needs.changes.outputs.draft != 'true' && needs.changes.outputs.version_only != 'true'
     uses: ./.github/workflows/cleo-warm-prebuild.yml
 
   # Install the same tarballs on both hosts, with the release's five clients.

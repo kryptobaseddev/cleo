@@ -38,15 +38,16 @@ const CODE_JOBS = [
   'Packed CLI and Studio Artifact',
   'Core Bundle Budget (T14257)',
   'Changeset Lint (T13281)',
+  'Documentation Coverage (forge-ts)',
 ];
+
+/** Path filters of the native builds. Only a run outside a PR saves their bundle, and releases use it. */
+const NATIVE_FILTERS = ['worktree_napi', 'cant_napi', 'warm_client'];
 
 /** Path filter → the job it starts. A trailing ` /` is a called workflow: all of its jobs. */
 export const FILTER_JOBS = {
   scripts: 'Scripts Tests',
   install_deps: 'Packed CLI Install (linux/arm64)',
-  worktree_napi: 'Worktree NAPI Prebuild Gate (T11127) /',
-  cant_napi: 'cant-napi build /',
-  warm_client: 'warm-pack',
   supervisor_smoke: 'cleo-supervisor smoke /',
   skills_depth: 'Skills Depth Check /',
   release_matrix: 'Release Pipeline Matrix /',
@@ -79,6 +80,8 @@ export function findPrRun({ repo, outputs, now, run = exec }) {
 
   if (outputs.code !== 'true' || outputs.version_only === 'true')
     return no('main runs no unit tests for this change');
+  const native = NATIVE_FILTERS.find((key) => outputs[key] === 'true');
+  if (native) return no(`main must build and save the native bundle (${native})`);
   const [, base, head, extra] = git('rev-list', '--parents', '-1', 'HEAD').split(' ');
   if (!base || !head || extra) return no('HEAD is not a merge of one pull request');
   const tree = git('rev-parse', 'HEAD^{tree}');

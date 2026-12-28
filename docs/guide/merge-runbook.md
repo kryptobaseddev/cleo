@@ -85,8 +85,9 @@ repository, not a fork; it is green and at most 24 hours old; every job main
 would run succeeded in it; every unit shard ran the full suite; and the merge
 commit it tested, signed by GitHub, has main's exact tree and parents. A PR that
 changes `.github/`, a `scripts/ci-*` or `scripts/lib/` file, a vitest config,
-`package.json`, `build.mjs` or the lockfile is never accepted. Any refusal or
-API error means the full run; the job log and summary give the reason.
+`package.json`, `build.mjs` or the lockfile is never accepted, nor is one that
+changes native sources: only main saves those bundles, and a release uses them.
+Any refusal or API error means the full run; the job log and summary give the reason.
 
 - `CI_REUSE_PR_RUN` unset: main runs everything as well, and `CI` compares the
   two results. A difference fails `CI` with "PR run and main differ on the same

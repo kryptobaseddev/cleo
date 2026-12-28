@@ -56,6 +56,7 @@ function facts() {
         'Packed CLI and Studio Artifact',
         'Core Bundle Budget (T14257)',
         'Changeset Lint (T13281)',
+        'Documentation Coverage (forge-ts)',
       ].map((name) => job(name)),
       ...SHARDS.map((name) =>
         job(name, [{ name: `Full suite on ${TESTED}`, conclusion: 'success' }]),
@@ -138,6 +139,9 @@ describe('findPrRun (T16074)', () => {
       'older than 24 hours',
     ],
     'a commit that is no merge': [(f) => (f.parents = `merge ${BASE}`), 'not a merge'],
+    'a cant change': [(f) => (f.outputs.cant_napi = 'true'), 'native bundle (cant_napi)'],
+    'a worktree crate change': [(f) => (f.outputs.worktree_napi = 'true'), 'native bundle'],
+    'a warm client change': [(f) => (f.outputs.warm_client = 'true'), 'native bundle'],
     'a version bump': [(f) => (f.outputs.version_only = 'true'), 'runs no unit tests'],
   };
   for (const [name, [change, reason]] of Object.entries(refusals)) {
@@ -151,9 +155,9 @@ describe('findPrRun (T16074)', () => {
   it('needs every job of a called workflow that ran, and at least one', () => {
     const called = (...conclusions) =>
       decide((f) => {
-        f.outputs.cant_napi = 'true';
+        f.outputs.supervisor_smoke = 'true';
         for (const [i, conclusion] of conclusions.entries())
-          f.jobs.push({ name: `cant-napi build / ${i}`, conclusion, completed_at: null });
+          f.jobs.push({ name: `cleo-supervisor smoke / ${i}`, conclusion, completed_at: null });
       });
     expect(called('success', 'skipped').ok).toBe(true);
     expect(called('success', 'failure').ok).toBe(false);
@@ -198,7 +202,7 @@ describe('ci.yml wiring (T16074)', () => {
     const ids = Object.keys(ci.jobs);
     for (const name of Object.values(FILTER_JOBS))
       expect(names.includes(name.replace(/ \/$/, '')) || ids.includes(name)).toBe(true);
-    for (const { name } of facts().jobs.slice(1, 7))
+    for (const { name } of facts().jobs.slice(1, 8))
       expect(names.includes(name) || name === 'Build (ubuntu-latest)').toBe(true);
     expect(ci.jobs['unit-tests'].name).toBe(
       // biome-ignore lint/suspicious/noTemplateCurlyInString: GitHub Actions expression
