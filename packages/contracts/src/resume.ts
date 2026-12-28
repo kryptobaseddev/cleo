@@ -1137,7 +1137,7 @@ export interface ResumeLeadView extends DuplicateSessionReport, ResumeHandoffLab
   unmetVerdicts?: {
     count: number | null;
     items: { pr: number; task: string; acs: string[]; read: string }[];
-    /** When some are not in `items`: judges one PR of `rest` on its live head. */
+    /** Continue the omitted verdicts and moved revisions from this snapshot. */
     read?: string;
     /** The PRs without a row, by task and criteria, as in `T5002 AC1,AC2`. */
     rest?: Record<string, number[]>;
@@ -1146,7 +1146,7 @@ export interface ResumeLeadView extends DuplicateSessionReport, ResumeHandoffLab
   movedHeads?: {
     count: number;
     items: { number: number; recorded: string; live: string }[];
-    /** When some are not in `items`: prints every live head. */
+    /** Continue omitted recorded/live revision pairs and verdicts from this snapshot. */
     read?: string;
     /** What `read` prints, and where the recorded heads are. */
     shows?: string;

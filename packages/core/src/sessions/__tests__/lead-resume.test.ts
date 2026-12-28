@@ -30,6 +30,7 @@ import {
   computeFittedResumeBoard,
   computeLeadContinuity,
   readLeadHeadPage,
+  readLeadReviewPage,
   readResumeLead,
 } from '../resume-board.js';
 import { fitLeadView, type LeadViewSource, leadViewIncomplete } from '../resume-lead-view.js';
@@ -1409,8 +1410,9 @@ describe('cleo resume leads with the typed handoff (T15646)', () => {
     // Many of both: the counts are exact and no blocker pays for a row.
     github('OPEN', 0);
     const many = Array.from({ length: 60 }, (_, i) => 400 + i);
+    const prior = (pr: number) => OLD.slice(0, 36) + String(pr).padStart(4, '0');
     for (const pr of many) {
-      await link(pr, OLD);
+      await link(pr, prior(pr));
       judge(`many${pr}`, pr, 'AC2', 'unmet');
     }
     const blockers = many.map((pr) => `CI of #${pr} is red`);
@@ -1423,7 +1425,7 @@ describe('cleo resume leads with the typed handoff (T15646)', () => {
     const { unmetVerdicts, movedHeads, checkpoint } = full;
     expect(unmetVerdicts).toMatchObject({
       count: 60,
-      read: 'cleo review check <pr> --task <task> --ac <ac>',
+      read: expect.stringMatching(/^cleo session board --lead --cursor heads\.pr\./),
     });
     expect([
       ...unmetVerdicts!.items.map(({ pr }) => pr),
@@ -1444,7 +1446,7 @@ describe('cleo resume leads with the typed handoff (T15646)', () => {
     const [check] = await checkPrReviews(root, 459, ['T5002'], { deps, acs: ['AC2'] });
     expect(check?.gaps).toEqual([unmetGap]);
     // The visible and the named ones are all 60, each with the head recorded at the save.
-    expect(movedHeads).toMatchObject({ count: 60, shows: 'live heads; saved ones are in rest' });
+    expect(movedHeads).toMatchObject({ count: 60, read: unmetVerdicts!.read });
     expect(movedHeads?.items.length).toBeLessThan(60);
     const saved = {
       ...Object.fromEntries(movedHeads!.items.map((row) => [row.number, row.recorded.slice(0, 7)])),
@@ -1452,9 +1454,32 @@ describe('cleo resume leads with the typed handoff (T15646)', () => {
     };
     expect(saved).toEqual(Object.fromEntries(many.map((pr) => [pr, OLD.slice(0, 7)])));
     expect(checkpoint.prChanges?.headMoved).toEqual(many);
-    const page = await readLeadHeadPage(root, movedHeads!.read!.split(' ').at(-1)!);
-    const live = new Map(page?.openPrHeads.map((pr) => [pr.number, pr.headRefOid]));
-    expect(many.filter((pr) => live.get(pr) !== HEAD)).toEqual([]);
+    // T16212: seven matching digits cannot identify any of these sixty saved heads.
+    const moved = [...movedHeads!.items];
+    const verdicts = unmetVerdicts!.items.map(({ pr, task, acs }) => ({ pr, task, acs }));
+    const first = movedHeads!.read!.split(' ').at(-1)!;
+    let cursor: string | undefined = first;
+    let pages = 0;
+    while (cursor) {
+      const page = await readLeadReviewPage(root, cursor);
+      expect(page?.authority).toBe('evidence-only');
+      expect(bytes(page)).toBeLessThanOrEqual(8192);
+      moved.push(...page!.movedHeads);
+      verdicts.push(...page!.unmetVerdicts!);
+      cursor = page!.next?.split(' ').at(-1);
+      expect(++pages).toBeLessThan(10);
+    }
+    expect(pages).toBeGreaterThan(1);
+    expect(moved).toEqual(many.map((number) => ({ number, recorded: prior(number), live: HEAD })));
+    expect(verdicts).toEqual(many.map((pr) => ({ pr, task: 'T5002', acs: ['AC2'] })));
+    github('OPEN', 59);
+    expect(await readLeadReviewPage(root, first)).toBeNull();
+    github('OPEN', 60);
+    judge('answered459', 459, 'AC2', 'met', { answers: 'many459', createdAt: FUTURE });
+    expect(await readLeadReviewPage(root, first)).toBeNull();
+    const changed = (await read())!.movedHeads!.read!.split(' ').at(-1)!;
+    await blocked([...blockers, 'Keep the new hold']);
+    expect(await readLeadReviewPage(root, changed)).toBeNull();
   }, 60_000);
 
   it('T16207: counts the jobs that no row names', async () => {

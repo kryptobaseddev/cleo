@@ -164,6 +164,7 @@ async function sessionBoardOp(
     computeFittedResumeBoard,
     computeLeadContinuity,
     readLeadHeadPage,
+    readLeadReviewPage,
     readLeadCheckpointRecovery,
     readResumeEpicPage,
     readResumeJobs,
@@ -301,7 +302,9 @@ async function sessionBoardOp(
       );
     if (cursor?.startsWith('heads.')) {
       if (prs === false) return invalid('A PR head cursor requires a live PR read');
-      const page = await readLeadHeadPage(getProjectRoot(), cursor);
+      const reviews = cursor.startsWith('heads.pr.');
+      const read = reviews ? readLeadReviewPage : readLeadHeadPage;
+      const page = await read(getProjectRoot(), cursor);
       return page
         ? { success: true as const, data: page }
         : {
@@ -310,8 +313,12 @@ async function sessionBoardOp(
               // @sync-invariant none:local-only A read cannot validate a changed listing.
               code: 'E_CURSOR_STALE',
               exitCode: 6,
-              message: 'PR heads changed or could not be verified. Discard the retained listing.',
-              fix: 'Run cleo session board --lead --prs or cleo_session_board with lead=true, prs=true and no cursor.',
+              message: reviews
+                ? 'PR evidence changed or could not be verified. Discard the retained pages.'
+                : 'PR heads changed or could not be verified. Discard the retained listing.',
+              fix: reviews
+                ? 'Run cleo resume or cleo_session_board with resume=true, prs=true and no cursor.'
+                : 'Run cleo session board --lead --prs or cleo_session_board with lead=true, prs=true and no cursor.',
             },
           };
     }
