@@ -266,6 +266,60 @@ it('preserves standalone HTML fragments through an inline update', async () => {
   });
 });
 
+it('can reopen the current record returned for a superseded AKB citation', async () => {
+  const path = join(root, 'kb.db');
+  const space = 'project:east';
+  const author: Actor = {
+    id: 'owner',
+    kind: 'human',
+    roles: ['owner'],
+    audience: 'restricted',
+    spaces: [space],
+  };
+  const kb = await Akb.open(sqlite(path));
+  try {
+    await kb.submit(author, {
+      reason: 'record a preview plan',
+      ops: [
+        {
+          op: 'create',
+          space,
+          key: 'release.plan',
+          kind: 'decision',
+          title: 'Preview',
+          audience: 'public',
+          data: { decision: 'Prepare a preview.', rationale: 'Review pending.' },
+        },
+      ],
+    });
+    await kb.submit(author, {
+      reason: 'replace the plan with the signing review',
+      ops: [
+        {
+          op: 'supersede',
+          space,
+          key: 'release.review',
+          kind: 'decision',
+          title: 'Review',
+          audience: 'public',
+          data: { decision: 'Hold the preview.', rationale: 'Missing signature.' },
+          replaces: [{ space, key: 'release.plan', base: 1 }],
+        },
+      ],
+    });
+    vi.stubEnv('CLEO_STUDIO_AKB', JSON.stringify({ alpha: { space, path, subject: 'reader' } }));
+    const record = await readAkb(projects[0], 'release.plan', 'project:east/release.plan@1');
+    if (!record?.citation) throw new Error('Missing successor citation');
+    expect(record.id).toBe('release.review');
+    expect(record.citation).toBe('project:east/release.review@1');
+    const expanded = await readAkb(projects[0], record.id, record.citation);
+    expect(expanded?.content).toContain('Hold the preview.');
+    expect(await readAkb(projects[1], record.id, record.citation)).toBeNull();
+  } finally {
+    await kb.close();
+  }
+});
+
 it('checks live, public AKB citations in one space without copying or changing its store', async () => {
   const path = join(root, 'kb.db');
   const kb = await Akb.open(sqlite(path));
