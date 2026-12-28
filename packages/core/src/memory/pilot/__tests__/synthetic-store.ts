@@ -72,6 +72,11 @@ export interface SyntheticRow {
 /** The two finished stores. Both files are closed. */
 export interface SyntheticStores {
   readonly projectDir: string;
+  /**
+   * Planned tables this machine could not create, so nothing about them is
+   * tested here: `brain_embeddings` where the vector extension does not load.
+   */
+  readonly absent: Readonly<Record<TableScope, readonly string[]>>;
   readonly paths: Readonly<Record<TableScope, string>>;
   /** Named rows by `<table>:<name>`, such as `brain_decisions:private`. */
   readonly named: Readonly<Record<TableScope, ReadonlyMap<string, SyntheticRow>>>;
@@ -126,6 +131,10 @@ const FIRST_BULK = 1_000;
 const BATCH = 1_000;
 
 const TASK = 'T1';
+/** The project the global store names; a made-up id in the real form. */
+const PROJECT_ID = '00000000-0000-4000-8000-000000000001';
+/** Who owns a private row. Search shows it to this peer only. */
+const PEER = 'synthetic-peer';
 const AGENT = 'synthetic-agent';
 /** Bodies of the two documents that stay: the first links to the second and to nothing. */
 const DOCS = [
@@ -205,21 +214,25 @@ class Source {
   }
 }
 
+const RATIONALE = 'synthetic';
+
 /** A memory row as its writer stores it, before a case changes it. */
 function memoryRow(table: TypedTable, id: string, text: string, at: string): Row {
+  // A decision is told apart by its rationale as well (memory/decisions.ts).
+  const hashed = table === 'brain_decisions' ? `${text.trim()}\n${RATIONALE}` : text.trim();
   const common: Row = {
     id,
     [SHAPE[table].text]: text,
     quality_score: 0.7,
     valid_at: at,
-    content_hash: sha256(text.trim().toLowerCase()).slice(0, 16),
+    content_hash: sha256(hashed.toLowerCase()).slice(0, 16),
   };
   switch (table) {
     case 'brain_decisions':
       return {
         ...common,
         type: 'technical',
-        rationale: 'synthetic',
+        rationale: RATIONALE,
         confidence: 'high',
         created_at: at,
       };
@@ -258,7 +271,8 @@ function memoryCase(src: Source, table: TypedTable, name: Case): Row {
     case 'ended':
       return make(text, { invalid_at: closed });
     case 'private':
-      return make(text, { peer_id: 'synthetic-peer', peer_scope: 'peer' });
+      // Writers that name a peer keep the scope 'project' (memory/specialists.ts).
+      return make(text, { peer_id: PEER });
     case 'superseded-first':
       return make(text, replacedBy('superseded-second'));
     case 'superseded-second':
@@ -554,13 +568,14 @@ function templates(src: Source): Readonly<Record<string, Template>> {
       session_id: key('session', i),
       created_at: at(i),
     }),
+    // The global store names the project too, and keeps ISO text (memory/quality-feedback.ts).
     brain_usage_log: (i) => ({
       id: i + 1,
       entry_id: memory('brain_observations', i),
-      task_id: TASK,
+      task_id: src.scope === 'global' ? `${PROJECT_ID}:${TASK}` : TASK,
       used: 1,
       outcome: i === 1 ? 'success' : 'unknown',
-      created_at: at(i),
+      created_at: src.scope === 'global' ? iso(ms(i)) : at(i),
     }),
     brain_plasticity_events: (i) => ({
       id: i + 1,
@@ -736,7 +751,7 @@ function templates(src: Source): Readonly<Record<string, Template>> {
     // Messages
     conduit_conversations: (i) => ({
       id: key('conversation', i),
-      participants: JSON.stringify([AGENT, 'synthetic-peer']),
+      participants: JSON.stringify([AGENT, PEER]),
       visibility: 'private',
       message_count: 1,
       last_message_at: iso(ms(i)),
@@ -747,7 +762,7 @@ function templates(src: Source): Readonly<Record<string, Template>> {
       id: key('message', i),
       conversation_id: key('conversation', i),
       from_agent_id: AGENT,
-      to_agent_id: 'synthetic-peer',
+      to_agent_id: PEER,
       content: src.text(`message:${i}`),
       created_at: iso(ms(i)),
       ...ended(i, { status: 'read', delivered_at: iso(ms(i)), read_at: iso(ms(i) + 1_000) }),
@@ -861,6 +876,30 @@ function awkwardRows(src: Source): Array<[table: string, name: string, row: Row]
       ],
     );
   }
+  const addNode = (table: TypedTable, name: string, memory: Row): void => {
+    const kind = SHAPE[table].node;
+    const label = String(memory[SHAPE[table].text]).slice(0, 200);
+    const row = { id: `${kind}:${memory['id']}`, node_type: kind, label };
+    const dates = { created_at: at, updated_at: at, last_activity_at: at };
+    rows.push(['brain_page_nodes', `${kind}-${name}`, { ...row, ...dates }]);
+  };
+  // Every memory has a graph node, as its writer gives it one.
+  for (const table of TYPED) {
+    for (const name of CASES) {
+      // The template made the decision nodes of the stages; a deleted memory keeps none.
+      const made = table === 'brain_decisions' && STAGES.some((stage) => stage === name);
+      if (!made && name !== 'deleted') addNode(table, name, memoryCase(src, table, name));
+    }
+  }
+  // Numbered as the normal writer allocates, so each store has its own D001 and D002.
+  for (const [name, id] of [
+    ['numbered-first', 'D001'],
+    ['numbered-second', 'D002'],
+  ] as const) {
+    const decision = memoryRow('brain_decisions', id, src.text(`brain_decisions:${name}`), at);
+    rows.push(['brain_decisions', name, decision]);
+    addNode('brain_decisions', name, decision);
+  }
   if (src.scope === 'global') return rows;
   for (const table of ['docs_pipeline_manifest', 'pipeline_manifest']) {
     for (const [name, createdAt] of Object.entries(MANIFEST_DATES)) {
@@ -884,8 +923,7 @@ function* bulkRows(src: Source, count: number): Generator<[table: string, row: R
       {
         ...memoryRow(table, id, text, at),
         invalid_at: n % 25 === 0 ? at : null,
-        peer_id: n % 10 === 0 ? 'synthetic-peer' : 'global',
-        peer_scope: n % 10 === 0 ? 'peer' : 'project',
+        peer_id: n % 10 === 0 ? PEER : 'global',
       },
     ];
     yield [
@@ -900,14 +938,24 @@ function* bulkRows(src: Source, count: number): Generator<[table: string, row: R
   }
 }
 
+const hasTable = (db: DatabaseSync, name: string): boolean =>
+  db.prepare('SELECT 1 FROM sqlite_master WHERE name = ?').get(name) !== undefined;
+
 const insertSql = (table: string, row: Row): string => {
   const columns = Object.keys(row);
   const names = columns.map((column) => `"${column}"`).join(', ');
   return `INSERT INTO "${table}" (${names}) VALUES (${columns.map(() => '?').join(', ')})`;
 };
 
-/** Every planned memory or document table, and how it gets its rows. */
-function plannedTables(
+/**
+ * Every planned memory or document table of a store, frozen copies and the
+ * inner tables of search indexes aside.
+ *
+ * @param db - A synthetic store.
+ * @param scope - Which of the two it is.
+ * @returns Names, sorted, and whether this file makes the rows or the product does.
+ */
+export function plannedTables(
   db: DatabaseSync,
   scope: TableScope,
 ): Array<{ name: string; needsTemplate: boolean }> {
@@ -1020,8 +1068,7 @@ function buildTree(db: DatabaseSync, src: Source): void {
     id: src.named('brain_observations', name),
     vector: src.vector(n),
   }));
-  const indexed = db.prepare("SELECT 1 FROM sqlite_master WHERE name = 'brain_embeddings'").get();
-  if (indexed) upsertEmbeddingRowsNative(db, 'synthetic-model', rows);
+  if (hasTable(db, 'brain_embeddings')) upsertEmbeddingRowsNative(db, 'synthetic-model', rows);
   buildSurprisalTree(rows.map(({ id, vector }) => ({ id, embedding: Array.from(vector) })), { db });
   // The builder stamps the time of the run.
   const at = iso(SYNTHETIC_EPOCH_MS);
@@ -1107,6 +1154,7 @@ export async function buildSyntheticStores(
     return named;
   };
 
+  let absent: readonly string[] = [];
   // The scope wins over CLEO_DIR and CLEO_ROOT, which could name a live store.
   const project = await worktreeScope.run(
     { worktreeRoot: projectDir, projectHash: 'synthetic' },
@@ -1121,6 +1169,8 @@ export async function buildSyntheticStores(
         await getBrainDb(projectDir);
         await bindConduitDomain(projectDir);
         const db = handle.db.$client;
+        // Only the project store gets a vector table, and only with the extension.
+        if (!hasTable(db, 'brain_embeddings')) absent = ['brain_embeddings'];
         ensureFts5Tables(db);
         await rebuildDocsFts(projectDir, db);
         return await build('project', db, (src, named) =>
@@ -1135,7 +1185,12 @@ export async function buildSyntheticStores(
   const handle = await openDualScopeDbAtPath('global', paths.global);
   try {
     const global = await build('global', handle.db.$client);
-    return { projectDir, paths, named: { project, global } };
+    return {
+      projectDir,
+      paths,
+      absent: { project: absent, global: [] },
+      named: { project, global },
+    };
   } finally {
     handle.close();
   }
