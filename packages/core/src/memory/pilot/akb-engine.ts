@@ -24,7 +24,7 @@
  */
 
 import { hash } from 'node:crypto';
-import { lstatSync, mkdirSync, readFileSync, realpathSync } from 'node:fs';
+import { existsSync, lstatSync, mkdirSync, readFileSync, realpathSync, statSync } from 'node:fs';
 import { createRequire, isBuiltin, registerHooks } from 'node:module';
 import { basename, dirname, join, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
@@ -113,6 +113,36 @@ function runCheckedBytes(): VendoredEngine {
   }
 }
 
+/**
+ * Whether a path is a folder or lies in it. The folders are compared by device
+ * and inode: where the file system ignores case, one folder has many names, and
+ * `realpathSync` keeps the one it was given.
+ *
+ * @param path - A file or folder. It need not exist.
+ * @param folder - The folder. If it does not exist, only its name is compared.
+ * @returns True also when a link leads into the folder.
+ * @example
+ * ```ts
+ * liesIn(storePath, getDefaultCleoHome());
+ * ```
+ * @task T16148
+ */
+export function liesIn(path: string, folder: string): boolean {
+  const upFrom = (at: string): string[] =>
+    dirname(at) === at ? [at] : [at, ...upFrom(dirname(at))];
+  const identity = (at: string): string | undefined => {
+    const stat = statSync(at, { bigint: true, throwIfNoEntry: false });
+    return stat && `${stat.dev}:${stat.ino}`;
+  };
+  const asked = upFrom(resolve(path));
+  const there = asked.find((at) => existsSync(at));
+  const above = there === undefined ? asked : [...asked, ...upFrom(realpathSync(there))];
+  const wanted = identity(folder);
+  return above.some(
+    (at) => at === resolve(folder) || (wanted !== undefined && identity(at) === wanted),
+  );
+}
+
 /** The real path of a store in the pilot's folder, and whether the file is there. */
 function locateStore(home: string, path: string, forExport: boolean) {
   if (path === '' || path === ':memory:' || path.toLowerCase().startsWith('file:')) {
@@ -165,11 +195,13 @@ function guardUpdates(store: AkbStore, AkbError: VendoredEngine['AkbError']): Ak
 
 /** The real path of a store that is safe to open. Changes nothing, but makes the folder for an export. */
 async function checkStore(path: string, forExport: boolean): Promise<string> {
-  const [{ canonicalizePath, getCleoHome, getDefaultCleoHome }, { openCleoDbImmutable }] =
-    await Promise.all([import('@cleocode/paths'), import('../../store/open-cleo-db.js')]);
+  const [{ getCleoHome, getDefaultCleoHome }, { openCleoDbImmutable }] = await Promise.all([
+    import('@cleocode/paths'),
+    import('../../store/open-cleo-db.js'),
+  ]);
   const home = getCleoHome();
   // Also true when CLEO_HOME is not set.
-  if (canonicalizePath(home) === canonicalizePath(getDefaultCleoHome())) {
+  if (liesIn(home, getDefaultCleoHome())) {
     throw new Error(
       `The AKB pilot does not run in the default CLEO home, ${home}. Set CLEO_HOME to another folder.`,
     );
