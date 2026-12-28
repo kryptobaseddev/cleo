@@ -17,7 +17,10 @@ import type { DatabaseSync } from 'node:sqlite';
 import { LedgerActor, LedgerOp, type LedgerTxn } from '@cleocode/contracts/ledger';
 import { SYNC_SCHEMA_VERSION } from '@cleocode/contracts/sync-schema.js';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { drainWarnings } from '../../../../output.js';
+import { computeBriefing } from '../../../../sessions/briefing.js';
 import { addTask } from '../../../../tasks/add.js';
+import { showTask } from '../../../../tasks/show.js';
 import {
   _resetDualScopeDbCache,
   getDualScopeNativeDb,
@@ -449,6 +452,46 @@ describe('a store an earlier release left stuck recovers on its next syncs (T160
     for (const d of [a, b]) expect(state(d).tasks).toEqual([]);
     for (let round = 0; round < 3; round++) for (const d of [a, b]) sync(d);
     settled([a, b], ['alpha', 'beta'], fa < fb ? 'alpha' : 'beta');
+  });
+
+  it('briefing and show name the held task, then its new number', async () => {
+    const [a, b] = (await shared('a', 'b')) as [Device, Device];
+    const fa = await addChild(a, 'alpha');
+    const fb = await addChild(b, 'beta');
+    const [win, lose, title] = fa < fb ? [a, b, 'beta'] : [b, a, 'alpha'];
+    writeFileSync(join(lose.root, '.cleo', 'nexus-link.json'), '{"version":1,"links":{}}');
+    const briefed = async (): Promise<string[]> =>
+      ((await computeBriefing(lose.root)).warnings ?? []).filter((line) =>
+        line.startsWith('W_SYNC_NUMBERS'),
+      );
+    push(win);
+    push(lose);
+    strand(lose);
+    expect(await briefed()).toEqual([
+      `W_SYNC_NUMBERS: T002 "${title}" from this device is held by sync and not listed (UNIQUE constraint failed: tasks_tasks.id); nothing is lost. Run cleo cloud sync, then cleo cloud conflicts if it stays.`,
+    ]);
+    await expect(showTask('T002', lose.root)).rejects.toMatchObject({
+      codeName: 'E_SYNC_HELD',
+      held: { values: { title } },
+    });
+
+    for (let round = 0; round < 3; round++) for (const d of [win, lose]) sync(d);
+    const moved = all(lose, `SELECT id FROM tasks_tasks WHERE title = '${title}'`)[0]?.id as string;
+    expect(moved).not.toBe('T002');
+    expect(await briefed()).toEqual([
+      `W_SYNC_NUMBERS: T002 "${title}" is now ${moved}: two devices had both used T002.`,
+    ]);
+    const warned = async (id: string): Promise<string[]> => {
+      drainWarnings();
+      await showTask(id, lose.root);
+      return (drainWarnings() ?? [])
+        .filter((warning) => warning.code === 'W_TASK_RENUMBERED')
+        .map((warning) => warning.message);
+    };
+    expect(await warned('T002')).toEqual([
+      `Two devices had both used T002: the other task is now ${moved}.`,
+    ]);
+    expect(await warned(moved)).toEqual([]);
   });
 
   it('a re-mint sealed with a criterion moving from no task never empties it', async () => {
