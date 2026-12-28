@@ -138,7 +138,7 @@ describe('warm CLI daemon (T15090)', () => {
         if (process.argv[3] === 'noisy') process.stderr.write('preflight warning\n');
         return true;
       },
-      run: async () => {
+      run: async (deferUntilResponse) => {
         const mode = process.argv[3];
         seen.push({
           argv: process.argv.slice(2),
@@ -148,6 +148,7 @@ describe('warm CLI daemon (T15090)', () => {
           callerStart: Reflect.get(globalThis, CALLER_START_KEY),
           stdoutIsTTY: process.stdout.isTTY,
         });
+        if (mode === 'late-hang') deferUntilResponse?.(() => new Promise<void>(() => {}));
         if (mode === 'slow') await new Promise((r) => setTimeout(r, 175));
         if (mode === 'hang' || process.argv[4] === 'hang') return new Promise<void>(() => {});
         process.stdout.write('{"success":true}\n');
@@ -408,6 +409,11 @@ describe('warm CLI daemon (T15090)', () => {
     expect(await client(['show', 'T1']).code).toBe(0);
     expect(seen.map((s) => s.argv)).toEqual([['show', 'T1']]);
     expect(handle?.served()).toBe(1);
+  });
+
+  it('answers, then closes, when work after the reply never settles', async () => {
+    expect(await client(['briefing', 'late-hang']).code).toBe(0);
+    expect(await closeReasons()).toEqual(['request-timeout']);
   });
 
   it('refuses a noisy preflight without sending any of its stderr to the caller', async () => {

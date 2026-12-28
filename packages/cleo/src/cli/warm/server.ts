@@ -401,6 +401,19 @@ export async function startWarmServer(opts: WarmServerOptions): Promise<WarmServ
     socket.end(encodeWarmFrame(WARM_FRAME_REFUSE, code));
   }
 
+  /** Whether `work` is still unsettled at the request deadline. */
+  async function overruns(work: Promise<void>): Promise<boolean> {
+    let deadline: NodeJS.Timeout | undefined;
+    const late = await Promise.race([
+      work.then(() => false),
+      new Promise<boolean>((r) => {
+        deadline = setTimeout(() => r(true), requestTimeoutMs);
+      }),
+    ]);
+    clearTimeout(deadline);
+    return late;
+  }
+
   /** A timed-out caller cannot ACK a queued request, even across a socket close race. */
   async function confirmDispatch(scope: RequestScope): Promise<boolean> {
     const { socket } = scope;
@@ -473,15 +486,7 @@ export async function startWarmServer(opts: WarmServerOptions): Promise<WarmServ
           scope.finish(1);
         }
       });
-      let deadline: NodeJS.Timeout | undefined;
-      const timedOut = await Promise.race([
-        finished.then(() => false),
-        new Promise<boolean>((r) => {
-          deadline = setTimeout(() => r(true), requestTimeoutMs);
-        }),
-      ]);
-      clearTimeout(deadline);
-      if (timedOut) {
+      if (await overruns(finished)) {
         // The command still runs and holds the process: answer the caller,
         // then close, so nothing waits behind it.
         if (scope.phase !== 'running') {
@@ -512,13 +517,17 @@ export async function startWarmServer(opts: WarmServerOptions): Promise<WarmServ
       // The response is complete. Settle optional work before another caller can
       // replace cwd and process.env. A failed job can never change the exit code.
       if (afterResponse.length) {
-        if (!socket.destroyed && !socket.writableFinished) {
-          await new Promise<void>((resolve) => {
-            socket.once('finish', resolve);
-            socket.once('close', () => resolve());
-          });
-        }
-        await Promise.allSettled(afterResponse.map(async (work) => work()));
+        const settle = async () => {
+          if (!socket.destroyed && !socket.writableFinished) {
+            await new Promise<void>((resolve) => {
+              socket.once('finish', resolve);
+              socket.once('close', () => resolve());
+            });
+          }
+          await Promise.allSettled(afterResponse.map(async (work) => work()));
+        };
+        // Like a hung command, a hung job or a caller that never reads ends the daemon.
+        if (await overruns(settle())) void close('request-timeout');
       }
       process.exitCode = undefined;
       process.argv = savedArgv;

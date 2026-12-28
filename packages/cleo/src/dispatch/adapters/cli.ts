@@ -556,8 +556,9 @@ export function createCliDispatcher(): Dispatcher {
   // T13126: one lazy proxy per domain. A command loads its own domain module
   // on first dispatch instead of all 29 (and every CORE subsystem they use).
   const handlers = createLazyDomainHandlers();
-  // Preflight already ruled out a due heartbeat, grade audit and diagnostics.
-  // Do not start one mid-read if a lease or setting changes after admission.
+  // Preflight already ruled out a grade audit and diagnostics. Do not start one
+  // mid-read if a setting changes after admission. The heartbeat stays: a lead's
+  // read saves its checkpoint and can carry the reminder to save actions (T15942).
   const unlessPassive =
     (write: Middleware): Middleware =>
     (req, next) =>
@@ -572,7 +573,7 @@ export function createCliDispatcher(): Dispatcher {
       createStoreWriteGuard(() => getProjectRoot()),
       createSessionResolver(lookupCliSession, warnUnboundMutation, startImplicitCliSession), // T4959: session identity first; T14996: start one implicitly; T12500: warn when still unbound
       createWriteActor(), // T13229: local write frames record the command as actor.op
-      unlessPassive(createClaimHeartbeat(heartbeatCliSession)), // T12502 · T12540 · T14546: a bound session's mutation refreshes lastActivity + renews its leases; its read renews a stale lease
+      createClaimHeartbeat(heartbeatCliSession), // T12502 · T12540 · T14546: a bound session's mutation refreshes lastActivity + renews its leases; its read renews a stale lease
       createSanitizer(() => getProjectRoot()),
       createFieldFilter(),
       // T9922 (Saga T9855 / E8.3): MVI record projection default for read ops.

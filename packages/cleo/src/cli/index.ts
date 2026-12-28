@@ -112,8 +112,13 @@ let warmRequest: false | 'read' | WorktreeScope['deferUntilResponse'] = false;
 
 /** Use the same bookkeeping on both paths, after the reply for passive reads. */
 async function runOrDefer(work: () => Promise<void>): Promise<void> {
-  if (typeof warmRequest === 'function') warmRequest(work);
-  else await work();
+  if (typeof warmRequest !== 'function') return work();
+  warmRequest(async () => {
+    await work();
+    // A lead check still waiting for AgentMBX reads this caller's environment.
+    const { awaitBackgroundOps } = await import('@cleocode/core/store/background-ops');
+    await awaitBackgroundOps();
+  });
 }
 
 // ---------------------------------------------------------------------------
@@ -1135,7 +1140,11 @@ async function canRunWarmContext(): Promise<boolean> {
     setCallerDirectory(process.cwd());
     const { canReadSessionPassively } = await import('@cleocode/core/store/session-store');
     const { getProjectRoot } = await import('@cleocode/core/project-scope');
-    return canReadSessionPassively(getProjectRoot());
+    const { drainWarnings } = await import('@cleocode/core/output');
+    drainWarnings(); // left by an earlier caller
+    const passive = await canReadSessionPassively(getProjectRoot());
+    // Some warnings are said once per process. Let the direct path say them.
+    return !drainWarnings() && passive;
   });
 }
 
@@ -1144,6 +1153,13 @@ export async function runWarmCliRequest(
   deferUntilResponse?: WorktreeScope['deferUntilResponse'],
 ): Promise<void> {
   const { runWithWorktreeScopeFromEnv } = await import('@cleocode/core/paths.js');
+  const { drainWarnings } = await import('@cleocode/core/output');
+  const { noteCallerSession, resolveSessionIdFromEnv } = await import(
+    '@cleocode/core/sessions/session-id'
+  );
+  // An earlier caller's late warning and resolved session are not this caller's.
+  drainWarnings();
+  noteCallerSession(resolveSessionIdFromEnv());
   warmRequest = deferUntilResponse ?? 'read';
   try {
     await runWithWorktreeScopeFromEnv(async () => {

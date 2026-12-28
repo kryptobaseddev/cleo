@@ -4137,7 +4137,8 @@ export async function resolveBoundSession(
 ): Promise<BoundSessionResolution | null> {
   const scope = captureProjectScope(cwd ?? getProjectRoot(), worktreeScope.getStore());
   return worktreeScope.run(scope, async () => {
-    if (scope.deferUntilResponse) options = { readOnly: true, skipRestart: true };
+    // Keep reportDispute: a warm read warns of a disputed conversation as a direct one does.
+    if (scope.deferUntilResponse) options = { ...options, readOnly: true, skipRestart: true };
     // T12501: resolution is a READ. With no project store there is no session
     // row to bind to, so the caller is unbound — and opening the store here
     // would CREATE `<root>/.cleo` (mkdir) just to find it empty, or fail with
@@ -4238,12 +4239,18 @@ export async function resolveBoundSession(
  */
 export async function canReadSessionPassively(root: string): Promise<boolean> {
   if (process.env['CLEO_SESSION_GRADE'] === 'true' || !existsSync(getDbPath(root))) return false;
+  // Every direct call examines and reports a damaged store. A daemon's open handle does not (T15933).
+  const [{ heldStoreDamage, readStoreDamageNotice }, { resolveDualScopeDbPath }] =
+    await Promise.all([import('./restore-marker.js'), import('./dual-scope-db.js')]);
+  for (const path of [getDbPath(root), resolveDualScopeDbPath('global')])
+    if (readStoreDamageNotice(path) || heldStoreDamage(path)) return false;
   const bound = await resolveBoundSession(root, undefined, { readOnly: true, skipRestart: true });
   if (bound?.session.gradeMode) return false;
   if (bound && (await sessionHoldsStaleClaim(bound.session.id, root))) return false;
   if (bound?.via === 'env' || bound?.via === 'connection') return true;
   const { agent, provider, harnessProcess, pane } = splitTerminalKeys(resolveTerminalKeys());
-  if (!bound) return !agent && !provider && pane?.kind !== 'harness';
+  // An exported id may name a session this caller could continue; the direct path decides (T15876).
+  if (!bound) return !resolveSessionIdFromEnv() && !agent && !provider && pane?.kind !== 'harness';
   if (bound.adopted) return false;
   // A new process behind an existing provider may need a binding and crash audit.
   if (harnessProcess)
