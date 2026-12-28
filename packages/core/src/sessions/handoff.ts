@@ -611,6 +611,12 @@ export function splitNote(
   return { at: isoOf(stamp.slice(0, 19) || undefined), text: note.slice(stamp.length) };
 }
 
+/**
+ * Bytes the current directives may take in a lead read. It decides what that read shows,
+ * never what may be recorded: an add is not refused for size.
+ */
+export const DIRECTIVE_BUDGET_BYTES = 2048;
+
 /** Recognize explicit markers, capitalized commands and conditional instructions. @internal */
 export function isSessionHold(text: string): boolean {
   return text.split(sentenceEnd).some(isHoldSentence);

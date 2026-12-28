@@ -834,8 +834,11 @@ export function rankAndCapFindHits(
       return terms.filter((term) => tokens.has(term)).length;
     }
     // An inferred document name must not displace a matching decision or STOP at limit one.
-    if (inferredName && hit.type !== 'doc' && title.includes(phrase))
-      return words.length + (hit.type === 'decision' ? 4 : 3);
+    if (inferredName && hit.type !== 'doc') {
+      const exact = title.includes(phrase);
+      if (exact || (words.length && words.every((w) => title.includes(w))))
+        return words.length + (exact ? 5 : 3) + Number(hit.type === 'decision');
+    }
     if (words.length > 1 && title.includes(phrase)) return words.length + 1;
     return words.filter((w) => title.includes(w)).length;
   };

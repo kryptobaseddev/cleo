@@ -14,6 +14,7 @@ import {
   bindResumedSession,
   holdingProcess,
   isDetachedScript,
+  isQuietUnrecorded,
   isSessionProvenGone,
   listSessionBindingKeys,
   resolveBoundSession,
@@ -71,7 +72,7 @@ export async function leadSeatSession(root: string): Promise<string | undefined>
  * stale env id) always comes after incumbents. Heartbeats affect eligibility,
  * never the order of eligible holders.
  */
-async function conflicts(root: string, target?: string) {
+async function conflicts(root: string, target?: string, quiet = false) {
   const db = await getDb(root);
   const active = eq(sessions.status, 'active');
   const rows = db
@@ -264,7 +265,7 @@ async function conflicts(root: string, target?: string) {
         target &&
         !pid &&
         key !== caller?.key &&
-        (mine.has(key) || (!recorded && resolveSessionIdFromEnv() === id))
+        (quiet || mine.has(key) || (!recorded && resolveSessionIdFromEnv() === id))
       )
         continue;
       if (target && pid && key !== caller?.key && processOf(key) !== holding) continue;
@@ -321,10 +322,18 @@ export function resumeAsHolder(
 ) {
   return runWithWriteActorOp('session.resume', () =>
     accessor.transaction(async () => {
-      await assertSessionHolder(root, sessionId);
+      const quiet = await isQuietUnrecorded(sessionId, root);
+      await assertSessionHolder(root, sessionId, false, quiet);
       await activate?.();
       await touchSessionActivity(sessionId, root, Date.now(), 'resume');
-      return bindResumedSession(sessionId, root);
+      const bound = await bindResumedSession(sessionId, root, quiet);
+      if (quiet)
+        (await import('../output.js')).pushWarning({
+          // @sync-invariant none:local-only the resume went through; the line names its one assumption
+          code: 'W_SESSION_ACTING',
+          message: `Session ${sessionId} had no process on record and was quiet for 5 minutes, so this program now holds it. If its earlier program still runs, close it: its next write there is refused.`,
+        });
+      return bound;
     }),
   );
 }
@@ -371,6 +380,7 @@ export async function duplicateSessions(
  * @param root - Project directory, defaulting to the caller's project.
  * @param sessionId - Resolved session ID, or omit to resolve without rebinding.
  * @param releasingSelf - Permit ending or suspending this session, unless another harness owns it.
+ * @param quiet - A resume of a session without a process on record that was quiet long enough (T16097).
  * @throws CleoError naming the holder when another conversation owns the seat.
  * @example
  * ```typescript
@@ -381,13 +391,14 @@ export async function assertSessionHolder(
   root = getProjectRoot(),
   sessionId?: string,
   releasingSelf = false,
+  quiet = false,
 ): Promise<void> {
   if (!existsSync(getDbPath(root))) return;
   const id =
     sessionId ??
     (await resolveBoundSession(root, undefined, { readOnly: true, skipRestart: true }))?.session.id;
   if (!id) return;
-  const conflict = (await conflicts(root, id)).find(
+  const conflict = (await conflicts(root, id, quiet)).find(
     (row) => row.duplicate === id && (!releasingSelf || row.holder === id),
   );
   if (!conflict) return;

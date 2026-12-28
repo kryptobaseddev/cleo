@@ -18,6 +18,7 @@ import { once } from 'node:events';
 import {
   constants,
   copyFileSync,
+  existsSync,
   lstatSync,
   mkdirSync,
   readFileSync,
@@ -106,7 +107,9 @@ function openHarness(owned, env, conversation) {
   if (guardLost()) throw Error('Rehearsal guard exited');
   const program = join(env.CLEO_ROOT, 'bin', 'claude.mjs');
   mkdirSync(dirname(program), { recursive: true });
-  copyFileSync(join(dirname(script), 'lib', 'fixture-harness.mjs'), program);
+  // Once: a harness that starts while the file is written again loads an empty module and exits.
+  if (!existsSync(program))
+    copyFileSync(join(dirname(script), 'lib', 'fixture-harness.mjs'), program);
   const own = { ...env, CLAUDE_CODE_SESSION_ID: conversation };
   const host = fork(program, [], { cwd: env.CLEO_ROOT, env: own, execArgv: [] });
   const replies = new Map();
@@ -128,7 +131,7 @@ async function runChild(env, args, sessionId, { file = process.execPath, input, 
   if (guardLost()) throw Error('Rehearsal guard exited');
   const { host, replies, exited } = env[HOST];
   const id = ++requests;
-  let failure = 'Rehearsal harness exited';
+  let failure;
   // Disconnecting makes the harness kill its active command and exit.
   const stop = () => host.connected && host.disconnect();
   process.once('disconnect', stop);
@@ -139,8 +142,8 @@ async function runChild(env, args, sessionId, { file = process.execPath, input, 
   try {
     const reply = new Promise((done) => replies.set(id, done));
     host.send({ id, file, args, env: { ...env, CLEO_SESSION_ID: sessionId }, input, fault });
-    const lost = exited.then(() => {
-      throw Error(failure);
+    const lost = exited.then(([code, signal]) => {
+      throw Error(failure ?? `Rehearsal harness exited (${signal ?? code})`);
     });
     return await Promise.race([reply, lost]);
   } finally {
@@ -3353,6 +3356,8 @@ async function movedLane(root) {
 const controls = {
   'missing-question': {
     check: 'question',
+    // The owner's answer also outdates the action saved before it (T16089).
+    also: 'receipt',
     apply: ({ run, key }) =>
       run([
         ...['ask', 'answer', key.question.decisionId],
@@ -3387,6 +3392,8 @@ const controls = {
   },
   'missing-action': {
     check: 'receipt',
+    // The answer above outdated the saved action. Save it again, so this change is what loses it.
+    restore: ({ env, key }) => checkpoint(env, key, key.action),
     apply: ({ env, key }) => checkpoint(env, key, 'Inspect something else on PR #3335'),
   },
   'missing-task': { check: 'taskStatus', apply: ({ run }) => run(['stop']) },
@@ -3447,8 +3454,8 @@ const controls = {
 };
 
 /**
- * Apply each control to one seeded project and score it again. The check has to be
- * true right before the change and false right after it.
+ * Apply each control to one seeded project and score it again. The check, and the one it
+ * names in `also`, has to be true right before the change and false right after it.
  */
 async function controlLane(root, names) {
   return inLane(root, 'controls', async ({ project, id, owned, agent }) => {
@@ -3463,10 +3470,10 @@ async function controlLane(root, names) {
     const rows = [];
     let current = await look();
     for (const name of names) {
-      const { check, apply, restore } = controls[name];
+      const { check, also = check, apply, restore } = controls[name];
       const context = { env, run, key, agent, project, id };
       if (restore) {
-        restore(context);
+        await restore(context);
         current = await look();
       }
       const before = current.checks;
@@ -3476,7 +3483,7 @@ async function controlLane(root, names) {
         mode: 'control:' + name,
         check,
         checks: current.checks,
-        red: before[check] === true && current.checks[check] === false,
+        red: [check, also].every((fact) => before[fact] === true && current.checks[fact] === false),
       });
     }
     return rows;

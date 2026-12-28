@@ -396,7 +396,12 @@ it.each([
   expect((docs.data as SearchBrainCompactResult).results.every((h) => h.type === 'doc')).toBe(true);
 });
 
-it('keeps a HOLD decision and a STOP observation ahead of a document inferred from plain words (T16075)', async () => {
+it.each([
+  ['HOLD the release plan', 'STOP the release plan'],
+  ['HOLD the release until the plan is approved', 'STOP the release, the plan is wrong'],
+  ['HOLD: do not act on the plan for this release', 'STOP the plan before release'],
+  ['HOLD release-plan until review', 'STOP the release-plan'],
+])('keeps "%s" and "%s" ahead of an inferred document name (T16075)', async (hold, stop) => {
   const { createAttachmentStore } = await import('../../store/attachment-store.js');
   const bytes = Buffer.from('Instructions for the next version.');
   await createAttachmentStore().put(
@@ -410,12 +415,12 @@ it('keeps a HOLD decision and a STOP observation ahead of a document inferred fr
   );
   const query = 'release plan';
   const decision = await memoryDecisionStore(
-    { decision: 'HOLD the release plan', rationale: 'Await independent review' },
+    { decision: hold, rationale: 'Await independent review' },
     env.tempDir,
   );
   expect(decision.success).toBe(true);
   const observation = await memoryObserve(
-    { title: 'STOP the release plan', text: 'The release plan is on hold.', scope: 'project' },
+    { title: stop, text: 'The release plan is on hold.', scope: 'project' },
     env.tempDir,
   );
   expect(observation.success).toBe(true);
@@ -456,6 +461,11 @@ it('keeps project evidence, direct titles and the best document ahead of an owne
   const current = { ...doc('current'), replaces: 'worker-mailbox' };
   const stop = { ...owner, title: 'STOP the worker mailbox' };
   expect(ids([current, stop])).toEqual(['owner', 'current']);
+  const split = { ...stop, title: 'STOP the worker before using its mailbox' };
+  const hold = { ...doc('hold'), type: 'decision' as const, title: 'HOLD the worker-mailbox' };
+  expect(ids([split, current, hold])).toEqual(['hold', 'owner', 'current']);
+  expect(ids([{ ...stop, title: 'STOP the worker' }, current])).toEqual(['current', 'owner']);
+  expect(ids([owner, doc('a-b')], 'a b')).toEqual(['a-b', 'owner']);
   expect(ids([stop, current], 'worker-mailbox')).toEqual(['current', 'owner']);
   expect(ids([mention, current])).toEqual(['current', 'mention']);
   expect(ids([mention, current], 'worker mailbox?')).toEqual(['mention', 'current']);
