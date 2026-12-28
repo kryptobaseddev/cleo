@@ -156,8 +156,8 @@ export async function assertTaskStartable(acc: DataAccessor, taskId: string): Pr
  * T12502: the start takes the caller session's claim lease on the task with a
  * compare-and-set inside the same write transaction as the focus write. When
  * another session holds the task the start is refused with `E_TASK_CLAIMED`
- * naming the holder and lease expiry; `takeOver` takes an expired lease and
- * `forceClaim` a live one (both audited). The human `assignee` is not touched.
+ * naming the holder and lease expiry; `takeOver` takes an expired lease or
+ * one whose holder is proven gone, `forceClaim` a live one (both audited). The human `assignee` is not touched.
  * Starting a new task releases the lease this session held on its previous one.
  *
  * @param taskId - Task to start.

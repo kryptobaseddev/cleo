@@ -1,5 +1,5 @@
 /**
- * The unbound-session warning, through the real CLI process (T14890, nit 1 of
+ * The unbound-session refusal, through the real CLI process (T14890, nit 1 of
  * AgentMBX Dev's review of #3129). unbound-warning-envelope.test.ts calls
  * warnUnboundMutation and cliOutput in-process; the AC is about what a pipe
  * sees, so this spawns the built CLI with stderr merged into stdout (2>&1) and
@@ -43,8 +43,11 @@ let root: string;
 const ACC = ' --acceptance "a one" --acceptance "b two" --acceptance "c three"';
 
 /** Run the CLI in the fixture project, with stderr and stdout merged as a pipe would see them. */
-function cliMerged(args: string): { merged: string; status: number | null } {
-  // T14996: implicit session start is off, so the unbound path this test covers is reached.
+function cliMerged(
+  args: string,
+  own: NodeJS.ProcessEnv = {},
+): { merged: string; status: number | null } {
+  // A live peer makes an unbound write unsafe even when implicit start is disabled.
   const env: NodeJS.ProcessEnv = {
     ...process.env,
     CLEO_ROOT: root,
@@ -52,6 +55,7 @@ function cliMerged(args: string): { merged: string; status: number | null } {
     CLEO_IMPLICIT_SESSION: '0',
   };
   for (const key of SESSION_ENV) delete env[key];
+  Object.assign(env, { CLAUDE_CODE_SESSION_ID: 'unbound-spawn' }, own);
   const r = spawnSync('sh', ['-c', 'node ' + JSON.stringify(CLI_DIST) + ' ' + args + ' 2>&1'], {
     cwd: root,
     env,
@@ -89,20 +93,32 @@ describe.skipIf(!CLI_DIST_AVAILABLE)('unbound warning through the real CLI (T148
     rmSync(root, { recursive: true, force: true });
   });
 
-  it('cleo add 2>&1 | jq: the whole merged stream is one envelope carrying W_SESSION_UNBOUND', () => {
-    const { merged } = cliMerged('add --type saga --title "unbound spawn check"' + ACC);
-    const envelope = JSON.parse(merged.trim()) as {
-      success: boolean;
-      meta: { warnings?: { code: string }[] };
-    };
-    expect(envelope.success, merged).toBe(true);
-    expect(envelope.meta.warnings?.map((w) => w.code)).toContain('W_SESSION_UNBOUND');
+  it('T15876: the merged stream is one refusal envelope when another agent is active', () => {
+    const { merged, status } = cliMerged('add --type saga --title "unbound spawn check"' + ACC);
+    expect(status).toBe(24);
+    expect(JSON.parse(merged.trim())).toMatchObject({
+      success: false,
+      error: { codeName: 'E_SESSION_UNBOUND', fix: expect.stringContaining('cleo session start') },
+    });
+    expect(merged).not.toContain(OTHER);
   });
 
-  it('--human prints the one stderr line, and --human --quiet prints none', () => {
-    const loud = cliMerged('add --type saga --title "unbound human" --human' + ACC);
-    expect(loud.merged).toContain('warning: no session is bound to this terminal');
-    const quiet = cliMerged('add --type saga --title "unbound human quiet" --human --quiet' + ACC);
-    expect(quiet.merged).not.toContain('no session is bound');
+  it('T15876: the command the refusal prints works at once, and the write then succeeds', () => {
+    const add = 'add --type saga --title "unbound remedy"' + ACC;
+    const { fix } = (JSON.parse(cliMerged(add).merged.trim()) as { error: { fix: string } }).error;
+    const agent = /'export CLEO_AGENT_ID=(\S+) && cleo session start --agent \1'/.exec(fix)?.[1];
+    expect(agent, fix).toBeTruthy();
+    const env = { CLEO_AGENT_ID: agent, CLAUDE_CODE_SESSION_ID: 'unbound-remedy' };
+    const started = cliMerged(`session start --agent ${agent}`, env);
+    expect(started.status, started.merged).toBe(0);
+    const wrote = cliMerged(add, env);
+    expect(wrote.status, wrote.merged).toBe(0);
+  });
+
+  it.each(['--human', '--human --quiet'])('prints the remedy even with %s', (args) => {
+    const { merged, status } = cliMerged(`add --type saga --title "unbound human" ${args}` + ACC);
+    expect(status).toBe(24);
+    expect(merged).toContain('no session is bound');
+    expect(merged).toContain('cleo session start');
   });
 });

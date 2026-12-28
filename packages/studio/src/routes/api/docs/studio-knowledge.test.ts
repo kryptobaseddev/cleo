@@ -1,15 +1,19 @@
 import { execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { type Actor, Akb, sqlite } from '@cleocode/akb-core';
 import { buildGitDocs, type GitDocs } from '@cleocode/akb-core/git';
 import type { BlobAttachment } from '@cleocode/contracts';
 import type { KnowledgeRecord, KnowledgeSearch } from '@cleocode/contracts/docs-library.js';
+import { syncDocsFts } from '@cleocode/core/docs/docs-fts';
+import { ensureFts5Tables, rebuildFts5Index } from '@cleocode/core/memory/brain-search';
 import { observeBrain } from '@cleocode/core/memory/retrieval/observe';
 import { createAttachmentStore } from '@cleocode/core/store/attachment-store';
-import { closeDb } from '@cleocode/core/store/sqlite';
+import { readMigrationFilesCached } from '@cleocode/core/store/migration-files';
+import { resolveCorePackageMigrationsFolder } from '@cleocode/core/store/resolve-migrations-folder';
+import { bindTasksDomain, closeAllDatabases, closeDb } from '@cleocode/core/store/sqlite';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { getTasksDbPath, withStudioProjectScope } from '$lib/server/cleo-home.js';
 import { readAkb, searchAkb } from '$lib/server/docs-akb.js';
@@ -82,6 +86,48 @@ function event(query: string, init?: RequestInit): Parameters<typeof GET>[0] {
   };
 }
 
+it('leaves an inactive store with a pending migration untouched, even on a targeted read', async () => {
+  for (const { projectPath } of projects)
+    await withStudioProjectScope(projectPath, () => syncDocsFts(projectPath));
+  const { projectPath } = projects[1];
+  await withStudioProjectScope(projectPath, async () => {
+    const { native } = await bindTasksDomain(projectPath);
+    const newest = readMigrationFilesCached(
+      resolveCorePackageMigrationsFolder('drizzle-cleo-project'),
+    ).at(-1);
+    if (!newest) throw new Error('No project migrations');
+    const removed = native
+      .prepare('DELETE FROM __drizzle_migrations WHERE hash = ?')
+      .run(newest.hash);
+    expect(removed.changes).toBe(1);
+  });
+  await closeAllDatabases();
+  const digest = () =>
+    createHash('sha256')
+      .update(readFileSync(getTasksDbPath(projectPath)))
+      .digest('hex');
+  const before = digest();
+  for (const query of ['', 'q=orchard', 'project=beta&source=memory&q=orchard']) {
+    const result: KnowledgeSearch = await (await GET(event(query))).json();
+    expect(result.issues).toContainEqual(expect.stringMatching(/^beta .*upgrade/));
+    expect(result.hits.some((hit) => hit.project === 'beta')).toBe(false);
+  }
+  await expect(GET(event('project=beta&id=manual'))).rejects.toMatchObject({ status: 409 });
+  expect(digest()).toBe(before);
+});
+
+it('reports an absent index without creating it in another project', async () => {
+  const { projectPath } = projects[1];
+  await withStudioProjectScope(projectPath, async () => {
+    const { native } = await bindTasksDomain(projectPath);
+    native.exec('DROP TABLE IF EXISTS docs_fts');
+  });
+  for (const query of ['project=beta', 'project=beta&source=page&q=orchard']) {
+    const result: KnowledgeSearch = await (await GET(event(query))).json();
+    expect(result.issues).toEqual(['beta · Docs index unavailable']);
+  }
+});
+
 it('keeps identical slugs distinct, reads live heads and rejects stale or wrong-project writes', async () => {
   for (const { projectId, projectPath } of projects) {
     const bytes = Buffer.from('# ' + projectId + ' orchard\n\n[[guide]]\n');
@@ -92,6 +138,8 @@ it('keeps identical slugs distinct, reads live heads and rejects stale or wrong-
       }),
     );
   }
+  const beta = projects[1].projectPath;
+  await withStudioProjectScope(beta, () => syncDocsFts(beta));
   const search: KnowledgeSearch = await (await GET(event('source=page&q=orchard'))).json();
   expect(search.issues).toEqual([]);
   expect(search.hits.map((h) => h.project)).toEqual(['alpha', 'beta']);
@@ -136,6 +184,8 @@ it('finds identical heads across projects and refuses a reassigned project path'
       }),
     );
   }
+  const beta = projects[1].projectPath;
+  await withStudioProjectScope(beta, () => syncDocsFts(beta));
   const doc: KnowledgeRecord = await (await GET(event('project=alpha&id=manual'))).json();
   expect(doc.links).toEqual(
     expect.arrayContaining([
@@ -167,6 +217,12 @@ it('retrieves memory in the project that supplied the search hit', async () => {
       }),
     );
   }
+  const beta = projects[1].projectPath;
+  await withStudioProjectScope(beta, async () => {
+    const { native } = await bindTasksDomain(beta);
+    ensureFts5Tables(native);
+    rebuildFts5Index(native);
+  });
   const found: KnowledgeSearch = await (
     await GET(event('project=beta&source=memory&q=quince'))
   ).json();

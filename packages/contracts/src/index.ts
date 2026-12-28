@@ -391,6 +391,7 @@ export type {
   AcRow,
   ArchiveFields,
   ArchiveFile,
+  ClaimHolderLiveness,
   DataAccessor,
   DataAccessorAgentInstance,
   QueryTasksResult,
@@ -2639,6 +2640,7 @@ export type {
 export type {
   ImplicitSessionStart,
   LeadDirective,
+  LeadOutsideHolds,
   OrphanCloseReason,
   ProjectHandoff,
   ProjectHandoffWorkstream,

@@ -637,7 +637,7 @@ const tasksClaimOutputContract: OperationOutputContract = {
   operation: 'tasks.claim',
   shapeNote:
     'The lease now held by your session is at /data/claim; renew it with --renew. ' +
-    'Another holder fails with E_TASK_CLAIMED (exit 35): --take-over (expired) or --force-claim (live).',
+    'Another holder fails with E_TASK_CLAIMED (exit 35): --take-over (expired lease, or ended or dead holder) or --force-claim (live holder, owner decision).',
   dataSchema: {
     type: 'object',
     required: ['taskId', 'agentId', 'claim'],

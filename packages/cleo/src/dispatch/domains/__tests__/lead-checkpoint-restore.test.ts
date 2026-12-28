@@ -1,11 +1,16 @@
 /** Offline project-only restore, with and without a machine checkpoint (T15818). */
 import { hash } from 'node:crypto';
-import { cpSync, mkdirSync, readdirSync, writeFileSync } from 'node:fs';
+import { cpSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { allocateScratch, releaseScratch } from '@cleocode/core/paths.js';
 import {
+  holdBackgroundJob,
+  registerBackgroundJob,
+} from '@cleocode/core/sessions/background-jobs.js';
+import {
   LEAD_CHECKPOINT_KEY,
+  LEAD_CHECKPOINT_PREVIOUS_KEY,
   type LeadCrashCheckpoint,
 } from '@cleocode/core/sessions/lead-checkpoint.js';
 import { computeLeadContinuity } from '@cleocode/core/sessions/resume-board.js';
@@ -18,6 +23,7 @@ import { importPortableBundle } from '@cleocode/core/store/portable-bundle-impor
 import { closeAllDatabases } from '@cleocode/core/store/sqlite';
 import { formatProjectManifest } from '@cleocode/paths';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
+import { doctorHeavyCommandHookCommand } from '../../../cli/commands/doctor-heavy-command-hook.js';
 import { SessionHandler } from '../session.js';
 
 const projectId = 'checkpoint-restore';
@@ -41,6 +47,27 @@ const intent = { savedNextAction: 'Review PR #430', blockers: ['HOLD release unt
 const crash = { lead: true, crashCheckpoint: true };
 const board = (params: Parameters<SessionHandler['query']>[1]) =>
   new SessionHandler().query('board', params);
+/** A saved crash snapshot of the lead. */
+const stored: LeadCrashCheckpoint = {
+  version: 1,
+  phase: 'active',
+  at,
+  externalAt: at,
+  sessionId,
+  agent: 'lead',
+  officeEpoch: 3,
+  taskId: 'T1',
+  intent: { ...intent, note: 'saved' },
+  tasks: [],
+  prs: [],
+  workers: [],
+  jobs: [],
+  mail: [],
+  openPrHeads: [{ number: 430, headRefOid: head }],
+  omitted: { tasks: 0, prs: 0, workers: 0, jobs: 0, mail: 0, openPrHeads: 0 },
+  warnings: [],
+};
+
 let scratch: string;
 let root: string;
 
@@ -94,30 +121,44 @@ async function restore() {
 }
 
 it('preserves the complete current crash snapshot through project backup export and import', async () => {
-  const stored: LeadCrashCheckpoint = {
-    version: 1,
-    phase: 'active',
-    at,
-    externalAt: at,
-    sessionId,
-    agent: 'lead',
-    officeEpoch: 3,
-    taskId: 'T1',
-    intent: { ...intent, note: 'saved' },
-    tasks: [],
-    prs: [],
-    workers: [],
-    jobs: [],
-    mail: [],
-    openPrHeads: [{ number: 430, headRefOid: head }],
-    omitted: { tasks: 0, prs: 0, workers: 0, jobs: 0, mail: 0, openPrHeads: 0 },
-    warnings: [],
-  };
   await (await getTaskAccessor(root)).setMetaValue(LEAD_CHECKPOINT_KEY, stored);
   expect(await board(crash)).toMatchObject({ success: true, data: stored });
   await restore();
   expect(await (await getTaskAccessor(root)).getMetaValue(LEAD_CHECKPOINT_KEY)).toEqual(stored);
   expect(await board(crash)).toMatchObject({ success: true, data: stored });
+});
+
+it('shows no command of a held or unregistered job in the crash checkpoint read (T16039)', async () => {
+  const { id } = await registerBackgroundJob(root, {
+    command: './held-command',
+    purpose: 'watch merges',
+    restartHint: './held-restart',
+    sessionId,
+  });
+  const job = {
+    id,
+    sessionId,
+    purpose: 'watch merges',
+    command: './held-command',
+    restartHint: './held-restart',
+    pid: null,
+    registeredAt: at,
+    state: 'gone' as const,
+  };
+  const jobs = [job, { ...job, id: 'job_0000lost' }];
+  const accessor = await getTaskAccessor(root);
+  await accessor.setMetaValue(LEAD_CHECKPOINT_KEY, { ...stored, jobs });
+  await accessor.setMetaValue(LEAD_CHECKPOINT_PREVIOUS_KEY, { ...stored, jobs });
+  const hold = await holdBackgroundJob(root, id, 'Wait for the owner');
+  const current = await board(crash);
+  const previous = await board({ ...crash, cursor: 'previous' });
+  const held = { id, restartHold: hold, releaseCommand: expect.stringContaining(hold.id) };
+  expect(current).toMatchObject({ success: true, data: { jobs: [held] } });
+  expect(previous).toMatchObject({
+    success: true,
+    data: { jobs: [held, { id: 'job_0000lost', hold: 'hold unknown, check the job' }] },
+  });
+  expect(JSON.stringify([current, previous])).not.toMatch(/held-(?:command|restart)/);
 });
 
 it('recovers the .19 stamped note and queue after a lead disappears before session end', async () => {
@@ -255,6 +296,49 @@ it('recovers the .19 stamped note and queue after a lead disappears before sessi
   expect(await board(crash)).toMatchObject({
     data: { source: 'unavailable', fix: expect.stringContaining('cleo show T1') },
   });
+});
+
+it('names the command that installs missing question hooks, and that command installs them (T15705)', async () => {
+  const settings = join(root, '.claude', 'settings.local.json');
+  const mine = { matcher: 'Write', hooks: [{ type: 'command', command: 'mine' }] };
+  mkdirSync(join(root, '.claude'));
+  writeFileSync(settings, JSON.stringify({ hooks: { PreToolUse: [mine] } }));
+  // The doctor also probes the `cleo` the hooks would call.
+  const bin = join(scratch, 'bin');
+  mkdirSync(bin);
+  writeFileSync(join(bin, 'cleo'), '#!/bin/sh\nexit 0\n', { mode: 0o755 });
+  vi.stubEnv('PATH', bin + ':/usr/bin:/bin');
+
+  const command = 'cleo doctor heavy-command-hook --fix';
+  expect(await board(crash)).toMatchObject({
+    data: { ownerWait: { state: 'unknown', hooks: 'missing', fix: command } },
+  });
+  expect(JSON.stringify(await board({ lead: true, mbx: false, prs: false }))).not.toContain(
+    command,
+  );
+  expect(await board({ ...crash, cursor: 'previous' })).not.toHaveProperty('data.ownerWait');
+  // A saved snapshot names it as well.
+  await (await getTaskAccessor(root)).setMetaValue(LEAD_CHECKPOINT_KEY, stored);
+  expect(await board(crash)).toMatchObject({
+    data: { intent, ownerWait: { state: 'unknown', hooks: 'missing', fix: command } },
+  });
+
+  vi.spyOn(process.stdout, 'write').mockReturnValue(true);
+  const exitCode = process.exitCode;
+  await doctorHeavyCommandHookCommand.run?.({
+    args: { _: [], fix: true },
+    rawArgs: ['--fix'],
+    cmd: doctorHeavyCommandHookCommand,
+  });
+  process.exitCode = exitCode;
+  vi.restoreAllMocks();
+  const { hooks } = JSON.parse(readFileSync(settings, 'utf-8'));
+  expect(hooks.PreToolUse[0]).toEqual(mine);
+  expect(JSON.stringify(hooks)).toContain('# cleo-owner-wait');
+  // Still unknown: installed hooks do not prove that no question is waiting.
+  const after = await board(crash);
+  expect(after).toMatchObject({ data: { ownerWait: { state: 'unknown' } } });
+  expect(after).not.toHaveProperty('data.ownerWait.fix');
 });
 
 it('explains an absent or unreadable checkpoint and gives an executable recovery read', async () => {

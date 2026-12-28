@@ -13,7 +13,13 @@ import { existsSync, writeFileSync } from 'node:fs';
 import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { isAbsolute, join, relative } from 'node:path';
-import type { BlobAttachment, ResumeMergeQueue, Session, Task } from '@cleocode/contracts';
+import type {
+  BlobAttachment,
+  ResumeLeadView,
+  ResumeMergeQueue,
+  Session,
+  Task,
+} from '@cleocode/contracts';
 import { estimateTokens } from '@cleocode/lafs';
 import { formatProjectManifest, type ProjectResumeAnchors } from '@cleocode/paths';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -1426,6 +1432,18 @@ describe('project anchors beyond recent sessions', () => {
       expect(Buffer.byteLength(JSON.stringify(board))).toBeLessThanOrEqual(8192);
       return board;
     };
+    /** A verified handoff whose notes are partly withheld: shown, partial, never reusable (T15916). */
+    const shortened = async () => {
+      const board = await read();
+      expect(board).toMatchObject({
+        handoff: { success: true },
+        handoffState: 'partial',
+        recheckCursor: null,
+        leadTransfer: { authorized: false },
+      });
+      expect(Buffer.byteLength(JSON.stringify(board))).toBeLessThanOrEqual(8192);
+      return board;
+    };
     beforeEach(() => {
       writeProjectResumeAnchors(root, ANCHOR_PROJECT, anchors({ rootTaskIds: ['T9002', 'T9003'] }));
       continuation();
@@ -1609,6 +1627,113 @@ describe('project anchors beyond recent sessions', () => {
       expect(await computeLeadContinuity(root, { mbx: false, prs: false })).not.toHaveProperty(
         'pendingQuestions',
       );
+    });
+
+    it.each([
+      'live',
+      'stale',
+    ] as const)('T16089 names what was answered or replaced since the save (%s lead)', async (state) => {
+      const { askOwnerUnparked, answerOwner } = await import('../../tasks/owner-ask.js');
+      const { storeDecision } = await import('../../memory/decisions.js');
+      const { computeLeadContinuity } = await import('../resume-board.js');
+      const mbx = await import('../../orchestrate/agentmbx.js');
+      const reply = liveMailbox(12);
+      const seat = JSON.parse(reply.stdout);
+      if (state === 'stale') {
+        Object.assign(seat, { state, evidence: 'lease-lost' });
+        seat.liveness.state = 'dead';
+      }
+      vi.spyOn(mbx, 'runnerOf').mockReturnValue(async () => ({
+        ...reply,
+        stdout: JSON.stringify(seat),
+      }));
+      const decide = (decision: string, supersedes?: string) =>
+        storeDecision(root, {
+          type: 'technical',
+          decision,
+          rationale: 'Fixture',
+          confidence: 'high',
+          confirmationState: 'accepted',
+          supersedes,
+          _skipGate: true,
+        });
+      const env = { CLEO_SESSION_ID: 'ses_live', CLAUDE_CODE_SESSION_ID: 'lead' };
+      const old = await decide('Publish from any branch');
+      const { decisionId } = await askOwnerUnparked(
+        root,
+        'ask-tool',
+        {
+          question: 'Which colour has the label?',
+          options: [
+            { label: 'Blue', description: 'Blue label' },
+            { label: 'Green', description: 'Green label' },
+          ],
+          recommended: 'Blue',
+        },
+        env,
+      );
+      const savedNextAction = `Publish as ${old.id} says. Ask the owner which colour the label has.`;
+      continuation({ savedNextAction });
+      const before = await readResumeLead(root);
+      expect(before).toMatchObject({ incumbent: { state } });
+      // A crashed lead's seat refuses the board on its own.
+      if (state === 'live')
+        expect(before).toMatchObject({ handoff: { success: true, data: { savedNextAction } } });
+      else {
+        expect(before).toMatchObject({
+          handoff: {
+            success: false,
+            error: { message: expect.stringContaining('the AgentMBX lead seat is stale') },
+          },
+          leadTransfer: { authorized: false },
+          recheckCursor: null,
+        });
+        expect(JSON.stringify(before.roots)).toContain(savedNextAction);
+      }
+      expect(before).not.toHaveProperty('changedSinceSave');
+
+      const successor = await decide('Publish only from the release branch', old.id);
+      await answerOwner(root, { decisionId, via: 'ask-tool', option: 'Green' }, env);
+      const replaced = {
+        id: old.id,
+        cited: true,
+        supersededBy: successor.id,
+        decision: 'Publish only from the release branch',
+        read: `cleo memory decision-get ${successor.id}`,
+      };
+      const changedSinceSave = {
+        count: 2,
+        items: [replaced, { id: decisionId, answer: 'Green', read: `cleo ask show ${decisionId}` }],
+      };
+      const both = async () => [
+        await readResumeLead(root),
+        await computeLeadContinuity(root, { prs: false }),
+      ];
+      for (const result of await both()) {
+        expect(result).toMatchObject({ incumbent: { state }, changedSinceSave });
+        expect(result).not.toHaveProperty('ambiguousDirection');
+        expect(Buffer.byteLength(JSON.stringify(result))).toBeLessThanOrEqual(8192);
+      }
+      if (state === 'live')
+        expect((await readResumeLead(root)).recheckCursor).not.toBe(before.recheckCursor);
+
+      for (const name of ['Alpha', 'Beta'])
+        await decide(`${name} rule in force`, (await decide(`${name} rule at first`)).id);
+      for (const result of await both()) {
+        expect(result?.changedSinceSave?.count).toBe(4);
+        expect(result?.changedSinceSave?.items).toHaveLength(3);
+        expect(result?.changedSinceSave?.more).toBe('cleo memory decision-find --limit 20');
+        expect(result?.changedSinceSave?.items[0]).toEqual(replaced);
+      }
+
+      // A long hold takes the rows' place, never the count's.
+      const stop = 'STOP '.padEnd(5500, 'x');
+      note('T9003', stop);
+      for (const result of await both()) {
+        expect(JSON.stringify(result)).toContain(stop);
+        expect(result?.changedSinceSave?.count).toBe(4);
+        expect(Buffer.byteLength(JSON.stringify(result))).toBeLessThanOrEqual(8192);
+      }
     });
 
     it('T15760 keeps governed counts discoverable, attempt-bound, and below holds in priority', async () => {
@@ -2387,8 +2512,15 @@ describe('project anchors beyond recent sessions', () => {
 
     it('T15683 omits lookup help before a hold even with a withheld root', async () => {
       note('T9003', 'x'.repeat(9000));
-      const before = await refused();
       const row = { sessionId: 'ses_withheld', endedAt: PAST, note: 'STOP: keep the lead' };
+      // Ordinary notes make way for a long hold, so size against the roots shown beside one.
+      row.note = row.note.padEnd(6300, 'x');
+      const accessor = await getTaskAccessor(root);
+      await accessor.upsertSingleSession({
+        ...session(row.sessionId, 'ended'),
+        handoffJson: JSON.stringify({ note: row.note }),
+      });
+      const before = await shortened();
       const roots = before.roots.map((r) => ({ ...r, title: undefined }));
       const withHint = {
         ...before,
@@ -2401,11 +2533,11 @@ describe('project anchors beyond recent sessions', () => {
       };
       expect(before.withheldRead).toBeTruthy();
       row.note += 'x'.repeat(8192 + 40 - Buffer.byteLength(JSON.stringify(withHint)));
-      await (await getTaskAccessor(root)).upsertSingleSession({
+      await accessor.upsertSingleSession({
         ...session(row.sessionId, 'ended'),
         handoffJson: JSON.stringify({ note: row.note }),
       });
-      const board = await refused();
+      const board = await shortened();
       expect(board.recentSessionHolds).toEqual([row]);
       expect(board.roots).toEqual(roots);
       expect(board.roots[2]).toMatchObject({ id: 'T9003', withheld: true, beforeNote: 1 });
@@ -2593,6 +2725,15 @@ describe('project anchors beyond recent sessions', () => {
           'STOP: stale',
           '2026-12-21 00:00:00 UTC: Pins\n' + line + '\n' + 'y'.repeat(4100),
         );
+      // Size alone no longer refuses (T15916), so refuse for evidence that is really missing.
+      writeProjectResumeAnchors(
+        root,
+        ANCHOR_PROJECT,
+        anchors({
+          rootTaskIds: ['T9002', 'T9003'],
+          index: { kind: 'document', slug: 'missing-index', sha256: '0'.repeat(64) },
+        }),
+      );
       put(warning);
       const board = await refused();
       expect(board.roots[0]?.note).toContain(JSON.stringify(blockers));
@@ -2607,7 +2748,12 @@ describe('project anchors beyond recent sessions', () => {
       expect(board.recheckCursor).toBeNull();
       expect(board.leadTransfer.authorized).toBe(false);
       expect(board.handoffState).toBeUndefined();
-      expect(JSON.stringify(board)).not.toContain('STOP: stale');
+      // Nobody retired it, so it stands with its source and never as the current warning (T15688).
+      const stale = { taskId: 'T9003', beforeNote: 1, text: 'STOP: stale' };
+      expect(board).toMatchObject({
+        standingHolds: { notes: expect.arrayContaining([expect.objectContaining(stale)]) },
+      });
+      expect(JSON.stringify(board.roots)).not.toContain('STOP: stale');
 
       put('HOLD: ' + '🐾'.repeat(3000));
       const huge = await refused();
@@ -2616,7 +2762,7 @@ describe('project anchors beyond recent sessions', () => {
       put('Review the inventory');
       const plain = await refused();
       expect(plain.roots[2]).not.toHaveProperty('historicalWarning');
-      expect(JSON.stringify(plain)).not.toContain('STOP: stale');
+      expect(JSON.stringify(plain.roots)).not.toContain('STOP: stale');
     });
 
     it('T15901 finishes only the pinned hold when earlier notes have the same clipped prefix', async () => {
@@ -2680,10 +2826,15 @@ describe('project anchors beyond recent sessions', () => {
       expect(JSON.stringify(board)).not.toContain('Historical instruction');
       expect(JSON.stringify((await computeResumeSummary(root)).projectAnchors)).not.toContain(hold);
       note('T9007', 'x'.repeat(9000));
-      const large = await refused();
-      expect(large.recheckCursor).toBeNull();
+      const large = await shortened();
+      expect(large.leadTransfer.reviewHoldsOn).toContain('T9007');
       expect(large.roots).toContainEqual(
-        expect.objectContaining({ id: 'T9007', withheld: true, beforeNote: 1 }),
+        expect.objectContaining({
+          id: 'T9007',
+          withheld: true,
+          beforeNote: 1,
+          read: 'cleo show T9007 --recent-notes 1 --before-note 1',
+        }),
       );
     });
 
@@ -3558,6 +3709,19 @@ describe('project anchors beyond recent sessions', () => {
           }
         });
 
+        /** The total may make way in a full view only while no hold is out of sight uncounted (T15688). */
+        const expectCounted = (
+          view: ResumeLeadView | null | undefined,
+          holds: readonly string[],
+          label: string,
+        ) => {
+          if (view?.holdsTotal) return;
+          const whole = holds.every((text) => view?.holds.some((hold) => hold.text === text));
+          const counted =
+            view?.holdsCheck?.includes('cleo session directive list') ||
+            view?.omitted?.some((row) => row.section === 'holds' && row.count && row.read);
+          expect(whole || counted, `${label}: a hold is out of sight without a count`).toBeTruthy();
+        };
         const checkHolds = async (
           source: 'declared' | 'listing',
           count: number,
@@ -3623,7 +3787,11 @@ describe('project anchors beyond recent sessions', () => {
               if (movement !== 'none') {
                 expect(board.handoff.success, label).toBe(false);
                 expect(board.recheckCursor, label).toBeNull();
-              } else if (!baseline) expect(board.handoff.success).toBe(sourceBytes === 0);
+              } else if (!baseline) {
+                // A long source note no longer refuses a verified handoff (T15916).
+                expect(board.handoff.success, label).toBe(true);
+                if (sourceBytes) expect(board.handoffState, label).toBe('partial');
+              }
               if (
                 baseline &&
                 sessionBytes &&
@@ -3664,6 +3832,7 @@ describe('project anchors beyond recent sessions', () => {
             if (!confirmed) expect(view?.status, label).toBe('unconfirmed');
             const visible = view?.holds.map((hold) => hold.text);
             if (rootBytes) expect(visible, label).toContain(rootStop);
+            expectCounted(view, rootBytes ? [rootStop] : [], label);
             // Bare resume on bd71a00f54 also fits a 1 KB session STOP
             // beside a 6 KB root STOP for these five small-source cases.
             const lastFits = sourceBytes === 0 && (source === 'listing' || count === 2);
@@ -3952,14 +4121,21 @@ describe('project anchors beyond recent sessions', () => {
                       /^cleo session board --lead --cursor heads\.0\./,
                     );
                   expect(board.roots.map((row) => row.id)).toEqual(['T9001', 'T9002', 'T9003']);
+                  // A moved PR may show the saved action marked, in place of its note (T15916).
                   if ((moved || !compact) && older / 5 < threeNotes)
-                    expect(board.roots.every((row) => row.note)).toBe(true);
+                    expect(
+                      board.roots.every(
+                        (row) =>
+                          row.note || (row.id === 'T9001' && board.savedHandoff?.savedNextAction),
+                      ),
+                    ).toBe(true);
                 }
                 const view = await computeLeadContinuity(root, { mbx: false, prs: true });
                 const minimum = resumeMin[older / 5]!;
                 check(view, minimum, previewAt.includes(older));
+                expectCounted(view, rootBytes ? [stop] : [], JSON.stringify(wait));
                 const revisions = view?.omitted?.find((row) => row.section === 'prHeads');
-                if (revisions && revisions.read !== view?.more.lead)
+                if (revisions && revisions.read !== 'cleo session board --lead --prs --no-mbx')
                   expect(revisions.read).toMatch(/^cleo session board --lead --cursor heads\.0\./);
                 if (
                   'sessionId' in wait &&
@@ -3970,7 +4146,10 @@ describe('project anchors beyond recent sessions', () => {
                   expect(view?.holds).toHaveLength(25);
                   expect(view?.holds.every((hold) => !!hold.at)).toBe(true);
                 }
-                if (!moved && minimum === older) expect(view?.status).toBe('checked');
+                // A root note left out whole makes the view partial, as on the board (T15916).
+                const left = view?.omitted?.some((row) => row.section === 'directives');
+                if (!moved && minimum === older)
+                  expect(view?.status).toBe(left ? 'partial' : 'checked');
                 const { budget, ...data } = view!;
                 expect(Buffer.byteLength(JSON.stringify(data))).toBe(budget.bytes);
               }
@@ -4112,6 +4291,12 @@ describe('project anchors beyond recent sessions', () => {
             expect(view?.transferAuthorized).toBe(false);
             expect(Buffer.byteLength(JSON.stringify(view))).toBeLessThanOrEqual(8192);
             if (movement !== 'none') expect(view?.status).toBe('unconfirmed');
+            // The holds leave no room for the whole command, so the view names its read (T15942).
+            expect(view?.newCheckpoint).toBe(
+              movement === 'merged'
+                ? 'PR #430 was merged. New checkpoint: cleo session board --lead --prs --no-mbx'
+                : undefined,
+            );
           } finally {
             gh.mockRestore();
           }
@@ -4149,7 +4334,7 @@ describe('project anchors beyond recent sessions', () => {
             expect(board.roots[1]?.withheld).toBe(true);
             if (kind === 'root') expect(board.roots[2]?.note).toBe(hold);
             else expect(board).toMatchObject({ recentSessionHolds: [{ note: hold }] });
-            expect(board.handoff.success).toBe(false);
+            expect(board).toMatchObject({ handoff: { success: true }, handoffState: 'partial' });
             expect(board.recheckCursor).toBeNull();
             expect(board.leadTransfer.authorized).toBe(false);
             expect(Buffer.byteLength(JSON.stringify(board))).toBeLessThanOrEqual(8192);
@@ -4668,12 +4853,13 @@ describe('project anchors beyond recent sessions', () => {
                 authorized: false,
                 reviewHoldsOn: expect.arrayContaining(['T9002']),
               });
-              expect(board.handoff.success).toBe(false);
+              // Only the moved head refuses. The withheld note alone does not (T15916).
+              expect(board.handoff.success).toBe(expected === 'matches');
               expect(board.recheckCursor).toBeNull();
               expect(JSON.stringify(board)).not.toContain('private background');
               expect(Buffer.byteLength(JSON.stringify(board))).toBeLessThanOrEqual(8192);
             }
-            expect((await refused()).prCheck).toMatchObject({
+            expect((await shortened()).prCheck).toMatchObject({
               state: 'unchecked',
               savedPrQueue: declared,
             });
@@ -4918,7 +5104,10 @@ describe('project anchors beyond recent sessions', () => {
           note('T9001', entry);
           const changed = await read();
           expect(changed.roots[0]?.noteParts).toBeUndefined();
-          expect(changed.roots[0]?.note).toBe(entry);
+          // It is shown whole or withheld with its read, never as an inexact copy.
+          if (changed.roots[0]?.withheld)
+            expect(changed.roots[0].read).toBe('cleo show T9001 --recent-notes 1 --before-note 1');
+          else expect(changed.roots[0]?.note).toBe(entry);
           expect(changed.recheckCursor).not.toBe(board.recheckCursor);
           expect(Buffer.byteLength(JSON.stringify(changed))).toBeLessThanOrEqual(8192);
         }
@@ -5386,7 +5575,7 @@ describe('project anchors beyond recent sessions', () => {
         const holds = [];
         for (let i = 1; i <= 3; i++) {
           const sessionId = 'ses_0' + i;
-          const note = ('STOP release ' + i + ' ').padEnd(1200, 'x');
+          const note = ('STOP release ' + i + ' ').padEnd(1175, 'x');
           await accessor.upsertSingleSession({
             ...session(sessionId, 'ended'),
             endedAt: '2026-12-21T12:00:0' + i + '.000Z',
@@ -5481,8 +5670,12 @@ describe('project anchors beyond recent sessions', () => {
         note('T9003', '界'.repeat(4000));
         const withheld = await atAge(3);
         expect(withheld.roots[2]?.withheld).toBe(true);
-        expect(withheld.prCheck).toMatchObject({ state: 'live', open: 2, headsOmitted: true });
-        expect(withheld).not.toHaveProperty('openPrHeads');
+        // The withheld note leaves room for the action and the live heads (T15916).
+        expect(withheld).toMatchObject({
+          handoff: { success: true, data: saved },
+          handoffState: 'partial',
+          openPrHeads: nodes,
+        });
         expect(withheld.recheckCursor).toBeNull();
       } finally {
         runner.mockRestore();
@@ -5585,8 +5778,13 @@ describe('project anchors beyond recent sessions', () => {
           const texts = local.holds.map((h) => h.text);
           expect(texts).toContain(directive);
           if (id === 'T9002') {
-            expect(texts).toContain(stop);
-            if (size === 5600) expect(texts).toContain(hold);
+            // Every hold has at least a line, so the longest one may be cut and counted (T15916).
+            expect(texts).toHaveLength(3);
+            if (size === 5600) expect(texts).toEqual(expect.arrayContaining([stop, hold]));
+            else
+              expect(texts.includes(stop)).toBe(
+                !local.omitted?.some((item) => item.read.includes('cleo show T9002')),
+              );
           }
           const shown = offline.holds.map((h) => h.text);
           for (const text of texts) {
@@ -6461,6 +6659,7 @@ describe('project anchors beyond recent sessions', () => {
         ownerWait: undefined, // Force overflow even after dropping the extra lookup.
         localOrca: undefined,
         cloud: undefined,
+        checkpointAge: undefined, // Optional too. It gives way before the lookup.
         roots: board.roots.map((item) => ({ ...item, title: undefined })),
       };
       const longer =
@@ -6522,9 +6721,16 @@ describe('project anchors beyond recent sessions', () => {
 
     it('never truncates data or drops a note to fit the extra copy', async () => {
       continuation({ savedNextAction: '💡'.repeat(1000) });
-      const full = await refused();
-      expect(full.roots[0]?.note).toContain('💡'.repeat(1000));
-      expect(full.recheckCursor).toBeTruthy();
+      const full = await shortened();
+      // The action is shown once, whole. Its long note is withheld with its read (T15916).
+      expect(full.handoff).toMatchObject({
+        success: true,
+        data: { savedNextAction: '💡'.repeat(1000) },
+      });
+      expect(full.roots[0]).toMatchObject({
+        withheld: true,
+        read: 'cleo show T9001 --recent-notes 1 --before-note 1',
+      });
       note('T9002', '💡'.repeat(3300));
       expect((await refused()).recheckCursor).toBeNull();
     });
@@ -6643,7 +6849,13 @@ describe('project anchors beyond recent sessions', () => {
       expect(board.leadTransfer.authorized).toBe(false);
       expect(board.leadTransfer.reason).toContain(live ? 'live incumbent' : 'cannot assume');
       if (!live) expect(board.leadTransfer.reason).not.toContain('@');
-      expect(Object.keys(board).slice(0, 3)).toEqual(['leadTransfer', 'authority', 'handoff']);
+      // The state comes before the action it qualifies (T15717).
+      expect(Object.keys(board).slice(0, 4)).toEqual([
+        'handoffState',
+        'leadTransfer',
+        'authority',
+        'handoff',
+      ]);
       expect(Buffer.byteLength(JSON.stringify(board))).toBeLessThanOrEqual(8192);
       return board.recheckCursor;
     };
@@ -6664,7 +6876,12 @@ describe('project anchors beyond recent sessions', () => {
     expect(absent).not.toBe(current);
     const skipped = await readResumeLead(root, false);
     expect(skipped.incumbent).toMatchObject({ check: 'AgentMBX', state: 'skipped' });
-    expect(Object.keys(skipped).slice(0, 3)).toEqual(['leadTransfer', 'authority', 'handoff']);
+    expect(Object.keys(skipped).slice(0, 4)).toEqual([
+      'handoffState',
+      'leadTransfer',
+      'authority',
+      'handoff',
+    ]);
     expect(skipped.open).toEqual(shared.open);
     expect(skipped.leadTransfer).toMatchObject({
       authorized: false,
@@ -6681,7 +6898,12 @@ describe('project anchors beyond recent sessions', () => {
     expect(named.leadTransfer.reason).toContain(`${longHead.agent}@${longHead.host}`);
     // Measure from the incumbent and evidence alone. The optional worker
     // lookup would otherwise absorb the padding before the repeated name.
-    const required = { ...named, localOrca: undefined, cloud: undefined };
+    const required = {
+      ...named,
+      localOrca: undefined,
+      cloud: undefined,
+      checkpointAge: undefined,
+    };
     const hold = 'Hold ' + 'x'.repeat(8192 - Buffer.byteLength(JSON.stringify(required)) + 80);
     getNativeTasksDb(root)!
       .prepare("UPDATE tasks_tasks SET notes_json = ? WHERE id='T9001'")

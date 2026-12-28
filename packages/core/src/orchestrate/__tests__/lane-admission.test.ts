@@ -317,10 +317,13 @@ describe('lane lock across real processes (T14805)', () => {
     const read = (rel: string): string => readFileSync(new URL(rel, import.meta.url), 'utf8');
     writeFileSync(
       join(dir, 'agent-lease.mjs'),
-      stripTypeScriptTypes(read('../../resources/agent-lease.ts')).replace(
-        "import { getCleoHome } from '@cleocode/paths';",
-        "const getCleoHome = () => '/nonexistent';",
-      ),
+      // The copy runs alone, so its own-package imports, which the lock never calls, go.
+      stripTypeScriptTypes(read('../../resources/agent-lease.ts'))
+        .replace(
+          "import { getCleoHome } from '@cleocode/paths';",
+          "const getCleoHome = () => '/nonexistent';",
+        )
+        .replace(/^import .* from '\.\..*;$/gm, ''),
     );
     writeFileSync(
       join(dir, 'lane-admission.mjs'),

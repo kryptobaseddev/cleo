@@ -19,6 +19,7 @@ import {
 import { basename, dirname, isAbsolute, join, resolve } from 'node:path';
 import { setImmediate } from 'node:timers/promises';
 import type {
+  StoreDamageNotice,
   StoreGeneration,
   StoreRepairOptions,
   StoreRepairPhase,
@@ -27,13 +28,18 @@ import type {
 } from '@cleocode/contracts/db-recovery.js';
 import { boundedExecOptions } from '@cleocode/paths';
 import { CleoError } from '../errors.js';
+import { queryLogs } from '../observability/index.js';
+import { pushWarning } from '../output.js';
 import { allocateScratch, releaseScratch } from '../paths.js';
+import { isMissingProjectError } from '../project-scope.js';
 import { lockCompromiseTracker, withLock } from './lock.js';
 import {
   captureStoreRestoreIntent,
   inspectStoreRestoreIntent,
   openCleoDbSnapshot,
   prepareStoreRestoreIntent,
+  STORE_EMPTIED_DETAIL,
+  storeEmptied,
 } from './open-cleo-db.js';
 import {
   advanceStoreGeneration,
@@ -53,28 +59,143 @@ import {
 } from './repair-store-files.js';
 import { repairTableCounts, salvageIntoSnapshot } from './repair-store-salvage.js';
 import {
+  acknowledgeStoreLoss,
   holdRestoreMarker,
   storeCorruptError,
+  writeStoreDamageNotice,
   writeStoreRestoreIntentMarker,
 } from './restore-marker.js';
 
+/** The project's store, or undefined outside a project, where only the global store applies. */
+async function projectStorePath(projectRoot: string): Promise<string | undefined> {
+  const { resolveDualScopeDbPath } = await import('./dual-scope-db.js');
+  try {
+    return resolveDualScopeDbPath('project', projectRoot);
+  } catch (error) {
+    if (isMissingProjectError(error)) return;
+    throw error;
+  }
+}
+
 /**
  * The error's exact repair command also handles global damage encountered by
- * a project command. An explicit global scope restricts repair to that store.
+ * a project command, or outside any project. An explicit global scope restricts
+ * repair to that store.
  */
 export async function repairStoresFromDoctor(
   opts: StoreRepairOptions,
 ): Promise<StoreRepairReceipt[]> {
   const stores: StoreRepairReceipt[] = [];
-  if (opts.scope !== 'global') {
-    const { resolveDualScopeDbPath } = await import('./dual-scope-db.js');
-    const global = resolveDualScopeDbPath('global');
-    if (!inspectStoreIntegrity(global).healthy || pendingCheckpoint(global, 'global')) {
-      stores.push(await repairStore({ ...opts, scope: 'global' }));
-    }
-  }
-  stores.push(await repairStore(opts));
+  const repair = async (scope: StoreRepairOptions['scope']): Promise<void> => {
+    const receipt = await repairStore({ ...opts, scope });
+    stores.push(receipt);
+    if (receipt.status === 'repaired')
+      pushWarning({
+        // @sync-invariant none:local-only reports the local recovery receipt; no replicated write rejection
+        code: 'W_DB_REPAIRED',
+        severity: 'warn',
+        message: describeStoreRepair(receipt),
+      });
+  };
+  const { resolveDualScopeDbPath } = await import('./dual-scope-db.js');
+  const global = resolveDualScopeDbPath('global');
+  const inProject =
+    opts.scope !== 'global' && (await projectStorePath(opts.projectRoot)) !== undefined;
+  if (!inProject || !inspectStoreIntegrity(global).healthy || pendingCheckpoint(global, 'global'))
+    await repair('global');
+  if (inProject) await repair(opts.scope);
   return stores;
+}
+
+/** Acknowledge possible loss with the same store selection as {@link repairStoresFromDoctor}. */
+export async function acknowledgeStoreLossFromDoctor(
+  opts: Pick<StoreRepairOptions, 'projectRoot' | 'scope'>,
+): Promise<StoreDamageNotice[]> {
+  const { resolveDualScopeDbPath } = await import('./dual-scope-db.js');
+  const { resolveAuditActor } = await import('./sync/write-actor.js');
+  const project = opts.scope === 'global' ? undefined : await projectStorePath(opts.projectRoot);
+  return [resolveDualScopeDbPath('global'), project].flatMap(
+    (target) => (target && acknowledgeStoreLoss(target, resolveAuditActor())) || [],
+  );
+}
+
+/** The table that shows at a glance whether a store kept its contents. */
+const ANCHOR = {
+  project: { table: 'tasks_tasks', label: 'tasks' },
+  global: { table: 'nexus_project_registry', label: 'projects' },
+} as const;
+
+/** What a repair restored, from when, and the rows only one of its sources had. */
+export function describeStoreRepair(receipt: StoreRepairReceipt): string {
+  const { table, label } = ANCHOR[receipt.scope];
+  const anchor = receipt.tables[table];
+  let fromDamaged = 0;
+  for (const t of Object.values(receipt.tables)) {
+    if (t.rebuilt) continue;
+    fromDamaged += t.merged;
+  }
+  const written = receipt.damagedAt ?? 'an unknown date';
+  const source = receipt.snapshot
+    ? `Newest verified backup: ${receipt.snapshot} from ${receipt.snapshotAt}, with ${anchor?.snapshot ?? 0} ${label}`
+    : `No verified backup, so nothing shows how many ${label} there were`;
+  const differences = receipt.snapshot
+    ? ` ${fromDamaged} rows were added or updated from the damaged file.`
+    : '';
+  return (
+    `${receipt.target}: ${source}. Damaged file, last written ${written}: ` +
+    `${anchor?.salvaged ?? 0} ${label} readable.${differences} ` +
+    `Repaired store: ${anchor?.final ?? 0} ${label}. ${receipt.missing ?? 'No row was lost.'} ` +
+    `The damaged original is kept in ${receipt.quarantineDir}.`
+  );
+}
+
+/** What a repair with possible loss cannot vouch for, with the evidence already on disk. */
+function whatMayBeMissing(receipt: StoreRepairReceipt, projectRoot: string): string {
+  if (!receipt.snapshotAt) return 'Unknown what is missing: whatever could not be read.';
+  const parts = [`Unknown what is missing: anything written after ${receipt.snapshotAt} may be.`];
+  // Only a project keeps a log of its changes; the global store has just the two dates.
+  if (receipt.scope === 'project') {
+    const changes = queryLogs(
+      { since: receipt.snapshotAt, subsystem: 'audit' },
+      { since: receipt.snapshotAt },
+      projectRoot,
+    )
+      .entries.filter(
+        ({ extra }) =>
+          extra.gateway === 'mutate' && extra.success === true && extra.domain !== 'admin',
+      )
+      .sort((a, b) => a.time.localeCompare(b.time));
+    const last = changes.at(-1);
+    if (last)
+      parts.push(
+        `The project log shows ${changes.length} successful changes since then, the last at ${last.time} (${last.extra.domain}.${last.extra.operation}).`,
+      );
+  }
+  const unchecked = Object.values(receipt.tables).reduce(
+    (sum, t) => sum + (t.possiblyResurrected ?? 0),
+    0,
+  );
+  if (unchecked > 0)
+    parts.push(
+      `${unchecked} rows come from the backup unchecked, so items deleted after it may be back.`,
+    );
+  return parts.join(' ');
+}
+
+/**
+ * Whether a validated repair may lack rows the store had. Anything the salvage could not
+ * read completely counts, except the migration journal, which the migrations rebuild.
+ */
+function mayHaveLostRows(receipt: StoreRepairReceipt, original: string): boolean {
+  if (receipt.delta === false) return false; // a chosen snapshot-only restore
+  if (statSync(original).size === 0) return true;
+  const tables = Object.entries(receipt.tables).filter(([name]) => name !== '__drizzle_migrations');
+  return (
+    !tables.some(([, t]) => t.salvaged > 0) ||
+    tables.some(
+      ([, t]) => t.unreadable !== 0 || (!t.rebuilt && t.final + (t.deleted ?? 0) < t.salvaged),
+    )
+  );
 }
 
 /** Validate a private copy. Never probe the live file with SQLite. */
@@ -316,10 +437,23 @@ export async function repairStore(opts: StoreRepairOptions): Promise<StoreRepair
     return receipt;
   }
   const scratch = allocateScratch({ owner: 'store/repair-store', purpose: 'repair' });
+  const holderWaitMs = opts.openTime ? 2_000 : undefined;
   let assertCommitGuard = (): void => {};
   const phase = (name: StoreRepairPhase): void => {
     receiptFile(receipt);
     opts.onPhase?.(name);
+  };
+  /** Make later opens refuse at once instead of examining the same damage again. */
+  const stopOpens = (message: string): Error => {
+    if (opts.openTime && receipt.quarantineDir)
+      writeStoreDamageNotice({
+        target,
+        state: 'stopped',
+        message,
+        quarantineDir: receipt.quarantineDir,
+      });
+    // @sync-invariant none:local-only local recovery refuses before publishing a staged store image
+    return new Error(message);
   };
   const execute = async (): Promise<StoreRepairReceipt> => {
     let committed = false;
@@ -367,14 +501,20 @@ export async function repairStore(opts: StoreRepairOptions): Promise<StoreRepair
           finishCheckpoint(preview, counts);
         } else {
           committed = true;
-          await assertRepairQuiescent(target, receipt.diagnostics);
+          await assertRepairQuiescent(target, receipt.diagnostics, holderWaitMs);
           assertCommitGuard();
           finishCheckpoint(target, counts);
         }
         return receipt;
       }
       if (!opts.dryRun) {
-        await assertRepairQuiescent(target, receipt.diagnostics);
+        await assertRepairQuiescent(target, receipt.diagnostics, holderWaitMs);
+        if (current.detail === STORE_EMPTIED_DETAIL && !storeEmptied(target)) {
+          // Another process was creating the store; it had no bytes yet.
+          receipt.status = 'healthy';
+          receipt.integrityOK = true;
+          return receipt;
+        }
         const root = join(dirname(target), 'quarantine');
         mkdirSync(root, { recursive: true, mode: 0o700 });
         receipt.quarantineDir = mkdtempSync(
@@ -383,6 +523,7 @@ export async function repairStore(opts: StoreRepairOptions): Promise<StoreRepair
       }
       const work = receipt.quarantineDir ?? scratch;
       const original = join(work, basename(target));
+      receipt.damagedAt = statSync(target).mtime.toISOString();
       receipt.files = copyRepairOriginals(target, original);
       phase('quarantine');
       const withWal = join(scratch, 'with-wal.db');
@@ -454,8 +595,8 @@ export async function repairStore(opts: StoreRepairOptions): Promise<StoreRepair
         !receipt.freshness.some((f) => f.kind === 'snapshot' && f.authoritative !== false)
       )
         // @sync-invariant none:local-only undecodable WAL commits require a newer recovery source
-        throw new Error(
-          'Unapplied WAL commits are unreadable and no newer snapshot proves recovery; originals remain quarantined',
+        throw stopOpens(
+          `Unapplied WAL commits are unreadable and no newer snapshot proves recovery; originals remain quarantined in ${work}`,
         );
       if (opts.noDelta && receipt.snapshot)
         receipt.restoreIntent = captureStoreRestoreIntent(
@@ -539,14 +680,32 @@ export async function repairStore(opts: StoreRepairOptions): Promise<StoreRepair
         };
         receipt.tables[table].final = n;
       }
-      receipt.missingTaskIds = missingTasks(staged, receipt, opts.projectRoot);
+      receipt.possibleLoss = mayHaveLostRows(receipt, original);
+      if (receipt.possibleLoss) receipt.missing = whatMayBeMissing(receipt, opts.projectRoot);
+      if (receipt.possibleLoss && opts.openTime && receipt.quarantineDir) {
+        // T15933: an ordinary command never replaces a store when rows may be lost.
+        for (const s of ['', '-wal', '-shm', '-journal']) rmSync(staged + s, { force: true });
+        // @sync-invariant none:local-only local recovery refuses before publishing a staged store image
+        throw stopOpens(
+          `the store is damaged and a repair may lose rows, so it was not replaced. A repair would give: ${describeStoreRepair(receipt)}`,
+        );
+      }
+      const missingIds = missingTasks(staged, receipt, opts.projectRoot);
+      receipt.missingTaskIds = receipt.possibleLoss && missingIds.length === 0 ? null : missingIds;
       const wal = join(work, 'install.wal');
       prepareRepairCommit(staged, original, wal);
       // Validate exactly the bytes that the single rename will make visible,
       // including the original main and SHM, before touching either original.
       const proof = join(scratch, 'commit-proof.db');
       copyRepairOriginals(original, proof);
-      copyFileSync(wal, `${proof}-wal`);
+      // SQLite discards a WAL beside a zero-byte main file, so that one is replaced whole.
+      // Its old WAL goes first, or SQLite would replay it over the new image; the copy is quarantined.
+      const emptied = statSync(original).size === 0;
+      const dropSidecars = (file: string): void => {
+        for (const s of ['-wal', '-shm', '-journal']) rmSync(file + s, { force: true });
+      };
+      if (emptied) dropSidecars(proof);
+      copyFileSync(emptied ? staged : wal, emptied ? proof : `${proof}-wal`);
       verify(proof, counts);
       receipt.integrityOK = true;
       phase('validate');
@@ -556,7 +715,7 @@ export async function repairStore(opts: StoreRepairOptions): Promise<StoreRepair
       }
       await setImmediate();
       assertCommitGuard();
-      await assertRepairQuiescent(target, receipt.diagnostics);
+      await assertRepairQuiescent(target, receipt.diagnostics, holderWaitMs);
       assertRepairOriginals(target, receipt.files);
       receipt.commitWalSha256 = repairFileHash(wal);
       receipt.commitMainSha256 = repairFileHash(staged);
@@ -570,7 +729,21 @@ export async function repairStore(opts: StoreRepairOptions): Promise<StoreRepair
           receipt.commitMainSha256,
           receipt.commitWalSha256,
         );
-      commitRepairImage(wal, target);
+      if (receipt.possibleLoss && receipt.quarantineDir)
+        writeStoreDamageNotice({
+          target,
+          state: 'possible-loss',
+          message: describeStoreRepair(receipt),
+          quarantineDir: receipt.quarantineDir,
+        });
+      if (emptied) {
+        // The installed WAL image is the same store; publish its main file instead.
+        const image = join(work, 'install.db');
+        copyFileSync(staged, image);
+        repairFsync(image);
+        dropSidecars(target);
+        renameSync(image, target);
+      } else commitRepairImage(wal, target);
       committed = true;
       if (process.platform !== 'win32') repairFsync(dirname(target));
       finishCheckpoint(target, counts);

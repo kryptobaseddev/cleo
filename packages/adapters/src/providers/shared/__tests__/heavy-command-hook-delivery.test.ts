@@ -25,16 +25,26 @@ import { execFileSync } from 'node:child_process';
 import {
   chmodSync,
   existsSync,
+  lstatSync,
   mkdirSync,
   mkdtempSync,
   readFileSync,
+  readlinkSync,
   rmSync,
+  statSync,
+  symlinkSync,
   utimesSync,
   writeFileSync,
 } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import {
+  NATIVE_OWNER_ANSWER_COMMAND,
+  NATIVE_OWNER_PARK_COMMAND,
+  NATIVE_OWNER_WAIT_COMMAND,
+  NATIVE_PROMPT_WAIT_COMMAND,
+} from '../../claude-code/hooks.js';
 import {
   detectHeavyHookProvider,
   heavyHookDeliveryApi,
@@ -46,7 +56,9 @@ import {
   heavyCommandHookEntry,
   OLDER_CLEO_MARKER_PREFIX,
   planCodexProjectHookMigration,
+  sessionEndHookObject,
   stopDispatchHookObject,
+  subagentStartHookObject,
 } from '../heavy-command-hook-install.js';
 
 let dir: string;
@@ -238,6 +250,243 @@ describe('syncProjectHeavyCommandHooks', () => {
       kimi: 'unchanged',
     });
     expect(existsSync(join(home, '.codex', 'hooks.json'))).toBe(true);
+  });
+});
+
+describe('Claude question hooks reach new and upgraded projects (T15705)', () => {
+  const custom = {
+    matcher: 'Write',
+    hooks: [{ type: 'command', command: 'my-write "$X"  # mine' }],
+  };
+  const ask = { matcher: 'AskUserQuestion', hooks: [{ type: 'command', command: 'my-ask' }] };
+  const observers = {
+    PreToolUse: NATIVE_OWNER_PARK_COMMAND,
+    PostToolUse: NATIVE_OWNER_ANSWER_COMMAND,
+    PostToolUseFailure: NATIVE_OWNER_WAIT_COMMAND,
+    PermissionDenied: NATIVE_OWNER_WAIT_COMMAND,
+    Interrupt: NATIVE_OWNER_WAIT_COMMAND,
+    UserPromptSubmit: NATIVE_PROMPT_WAIT_COMMAND,
+  };
+  const none = Object.fromEntries(Object.keys(observers).map((event) => [event, 0]));
+  const once = Object.fromEntries(Object.keys(observers).map((event) => [event, 1]));
+  const local = () => join(project, '.claude', 'settings.local.json');
+  const hooks = () => JSON.parse(readFileSync(local(), 'utf-8')).hooks;
+  const counts = () =>
+    Object.fromEntries(
+      Object.entries(observers).map(([event, command]) => [
+        event,
+        (hooks()[event] ?? [])
+          .flatMap((group: { hooks: { command: string }[] }) => group.hooks)
+          .filter((hook: { command: string }) => hook.command === command).length,
+      ]),
+    );
+  /** What v2026.12.19 left in a project, beside the user's own hooks. */
+  function released(extra: Record<string, unknown> = {}): string {
+    mkdirSync(join(project, '.claude'), { recursive: true });
+    const text = JSON.stringify({
+      permissions: { allow: ['Bash(ls)'] },
+      hooks: {
+        PreToolUse: [custom, ask, heavyCommandHookEntry('claude-code')],
+        Stop: [{ hooks: [stopDispatchHookObject('claude-code')] }],
+        SessionEnd: [{ hooks: [sessionEndHookObject()] }],
+        SubagentStart: [{ hooks: [subagentStartHookObject()] }],
+        ...extra,
+      },
+    });
+    writeFileSync(local(), text);
+    return text;
+  }
+  // What init and upgrade run: no user-global consent.
+  const deliver = async () =>
+    (
+      await syncProjectHeavyCommandHooks(project, 'rewrite', { env, providers: ['claude-code'] })
+    )[0];
+  const inspect = () =>
+    inspectProjectHeavyCommandHooks(project, 'rewrite', { env, providers: ['claude-code'] })[0];
+
+  it('adds them once to a v2026.12.19 project and keeps the user hooks and global settings', async () => {
+    released();
+    mkdirSync(join(home, '.claude'));
+    const global = join(home, '.claude', 'settings.json');
+    writeFileSync(global, '{ "hooks": {} }');
+    expect(counts()).toEqual(none);
+    expect(inspect()).toMatchObject({
+      state: 'outdated',
+      detail: expect.stringContaining('its owner-question hooks are missing'),
+      remedy: 'run: cleo doctor heavy-command-hook --fix',
+    });
+
+    expect(await deliver()).toMatchObject({ status: 'updated' });
+    expect(counts()).toEqual(once);
+    expect(hooks().PreToolUse.slice(0, 2)).toEqual([custom, ask]);
+    expect(JSON.parse(readFileSync(local(), 'utf-8')).permissions).toEqual({ allow: ['Bash(ls)'] });
+    expect(inspect()?.state).toBe('installed');
+
+    const settled = readFileSync(local(), 'utf-8');
+    expect(await deliver()).toMatchObject({ status: 'unchanged' });
+    expect(readFileSync(local(), 'utf-8')).toBe(settled);
+    expect(readFileSync(global, 'utf-8')).toBe('{ "hooks": {} }');
+  });
+
+  it('installs them in a fresh project', async () => {
+    mkdirSync(join(project, '.claude'));
+    expect(await deliver()).toMatchObject({ status: 'installed' });
+    expect(counts()).toEqual(once);
+  });
+
+  it.each([
+    ['invalid JSON', () => '{ "hooks": '],
+    ['an event that is not a list', () => released({ PermissionDenied: 'mine' })],
+  ])('reports %s and leaves the file as it was', async (_name, text) => {
+    mkdirSync(join(project, '.claude'), { recursive: true });
+    const before = text();
+    writeFileSync(local(), before);
+    expect(await deliver()).toMatchObject({ status: 'failed', reason: expect.any(String) });
+    expect(readFileSync(local(), 'utf-8')).toBe(before);
+    expect(inspect()?.state).toBe('unreadable');
+  });
+
+  describe('a settings file CLEO must not write', () => {
+    const old = new Date('2026-01-01T00:00:00Z');
+    /** Everything a write, or a rename over the link, would change. */
+    const facts = (link: string, target: string) => {
+      const at = lstatSync(link);
+      const to = statSync(target);
+      return {
+        link: [at.isSymbolicLink() && readlinkSync(link), at.ino, at.mode, at.mtimeMs],
+        target: [readFileSync(target, 'utf-8'), to.ino, to.mode, to.mtimeMs],
+      };
+    };
+    const outside = (name: string) => {
+      const target = join(dir, 'elsewhere', name);
+      mkdirSync(join(dir, 'elsewhere'), { recursive: true });
+      return target;
+    };
+    const cases: [string, () => { link: string; target: string }, RegExp, RegExp][] = [
+      [
+        'linked outside the project',
+        () => {
+          const target = outside('mine.json');
+          writeFileSync(target, released());
+          rmSync(local());
+          symlinkSync(target, local());
+          return { link: local(), target };
+        },
+        /settings\.local\.json is a link to .*mine\.json, outside the project/,
+        /^replace the link .*settings\.local\.json with a file of the project's own/,
+      ],
+      [
+        'linked to the user-global settings',
+        () => {
+          mkdirSync(join(home, '.claude'));
+          const target = join(home, '.claude', 'settings.json');
+          writeFileSync(target, released());
+          rmSync(local());
+          symlinkSync(target, local());
+          return { link: local(), target };
+        },
+        /is a link to .*home\/\.claude\/settings\.json, outside the project/,
+        /^replace the link/,
+      ],
+      [
+        'in a linked .claude directory',
+        () => {
+          const target = outside('settings.local.json');
+          writeFileSync(target, '{ "mine": true }');
+          symlinkSync(join(dir, 'elsewhere'), join(project, '.claude'));
+          return { link: join(project, '.claude'), target };
+        },
+        /\.claude is a link to .*elsewhere, outside the project/,
+        /^replace the link .*\.claude with a directory of the project's own/,
+      ],
+      [
+        'read-only (0444)',
+        () => {
+          released();
+          chmodSync(local(), 0o444);
+          return { link: local(), target: local() };
+        },
+        /settings\.local\.json is read-only/,
+        /^make .*settings\.local\.json writable \(chmod u\+w\)/,
+      ],
+    ];
+    it.each(
+      cases,
+    )('refuses one %s, and leaves link and target alone', async (_n, make, why, how) => {
+      const { link, target } = make();
+      utimesSync(target, old, old);
+      const before = facts(link, target);
+      const outcome = await deliver();
+      expect(facts(link, target)).toEqual(before);
+      expect(outcome).toMatchObject({
+        status: 'blocked',
+        reason: expect.stringMatching(why),
+        remedy: expect.stringMatching(how),
+      });
+      // The doctor names the reason and never a fix that would be refused.
+      expect(inspect()).toMatchObject({
+        state: 'blocked',
+        detail: expect.stringMatching(why),
+        remedy: expect.stringMatching(how),
+      });
+      const goal = await heavyHookDeliveryApi.syncProjectStopDispatch?.(project, 'claude-code');
+      expect(goal).toMatchObject({ status: 'failed', remedy: expect.stringMatching(how) });
+      expect(facts(link, target)).toEqual(before);
+    });
+
+    it('refuses a dangling link and creates nothing', async () => {
+      mkdirSync(join(project, '.claude'));
+      const target = outside('none.json');
+      symlinkSync(target, local());
+      expect(await deliver()).toMatchObject({
+        status: 'blocked',
+        reason: expect.stringContaining('is a link to a missing target'),
+      });
+      expect(existsSync(target)).toBe(false);
+      expect(readlinkSync(local())).toBe(target);
+    });
+
+    it('never removes the legacy hook through a linked settings.json', async () => {
+      released();
+      const target = outside('shared.json');
+      const shared = JSON.stringify({
+        hooks: { PreToolUse: [heavyCommandHookEntry('claude-code')] },
+      });
+      writeFileSync(target, shared);
+      symlinkSync(target, join(project, '.claude', 'settings.json'));
+      expect(await deliver()).toMatchObject({ status: 'updated' });
+      expect(readFileSync(target, 'utf-8')).toBe(shared);
+      expect(readlinkSync(join(project, '.claude', 'settings.json'))).toBe(target);
+    });
+
+    it('writes through a link that stays inside the project, and keeps the link', async () => {
+      const text = released();
+      const target = join(project, 'config', 'claude.json');
+      mkdirSync(join(project, 'config'));
+      writeFileSync(target, text);
+      rmSync(local());
+      symlinkSync('../config/claude.json', local());
+      expect(await deliver()).toMatchObject({ status: 'updated' });
+      expect(readlinkSync(local())).toBe('../config/claude.json');
+      expect(counts()).toEqual(once);
+      expect(JSON.parse(readFileSync(target, 'utf-8')).permissions).toEqual({
+        allow: ['Bash(ls)'],
+      });
+    });
+
+    it('says nothing when a read-only file already holds the hooks', async () => {
+      released();
+      await deliver();
+      chmodSync(local(), 0o444);
+      expect(await deliver()).toMatchObject({ status: 'unchanged' });
+      expect(inspect()?.state).toBe('installed');
+    });
+  });
+
+  it('leaves the Stop-only goal install without them', async () => {
+    mkdirSync(join(project, '.claude'));
+    await heavyHookDeliveryApi.syncProjectStopDispatch?.(project, 'claude-code');
+    expect(Object.keys(hooks()).sort()).toEqual(['SessionEnd', 'Stop']);
   });
 });
 

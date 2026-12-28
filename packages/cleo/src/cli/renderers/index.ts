@@ -43,7 +43,12 @@ import {
   serializePointerValue,
 } from '@cleocode/core/dispatch/projection';
 import { resolveErrorRecovery } from '@cleocode/core/errors';
-import { drainWarnings, type FormatOptions, formatSuccess } from '@cleocode/core/output';
+import {
+  drainWarnings,
+  type FormatOptions,
+  formatSuccess,
+  takeWarningReceipt,
+} from '@cleocode/core/output';
 import type * as CoreRender from '@cleocode/core/render/index';
 import type { CliEnvelope, CliMeta, Warning } from '@cleocode/lafs';
 import { applyFieldFilter, extractFieldFromResult } from '@cleocode/lafs/fieldExtraction';
@@ -140,6 +145,7 @@ function humanRenderers(): Record<string, HumanRenderer> {
     // which renderTree handles via its data.waves branch (T1194/T1195).
     orchestrate: r.renderTree,
     session: r.renderSession,
+    'session job list': r.renderJobList,
     version: r.renderVersion,
     // T1593 — `cleo briefing` reads tasks.db + brain.db (NEVER markdown handoffs).
     briefing: r.renderBriefing,
@@ -407,6 +413,8 @@ export function cliOutput(data: unknown, opts: CliOutputOptions): void {
   const fieldCtx = getFieldContext();
   const outputMode = getOutputMode();
   const summary = getSummaryMode();
+  if (outputMode !== 'envelope' || summary || fieldCtx.field)
+    showWarningsWithoutEnvelope(ctx.quiet);
   const matching = formatTaskMatching(data);
   if (
     matching &&
@@ -770,7 +778,17 @@ export function cliOutput(data: unknown, opts: CliOutputOptions): void {
     }
   }
 
-  process.stdout.write(envelopeString + '\n');
+  writeEnvelope(process.stdout, envelopeString);
+}
+
+/** Write an envelope, then confirm the warnings it carries (T15942). */
+function writeEnvelope(stream: NodeJS.WriteStream, envelope: string): void {
+  const shown = takeWarningReceipt();
+  if (!shown) stream.write(`${envelope}\n`);
+  else
+    stream.write(`${envelope}\n`, (error) => {
+      if (!error) shown();
+    });
 }
 
 // ---------------------------------------------------------------------------
@@ -820,6 +838,19 @@ function showPushedWarningsToHumans(): void {
   const pushed = drainWarnings();
   if (!pushed) return;
   for (const w of pushed) humanWarn(`warning: ${w.message}`);
+  if (humanEnabled()) takeWarningReceipt()?.();
+}
+
+/**
+ * Print the queued warnings on stderr for an answer that has no envelope to carry them
+ * (`--field`, `--output id`, ...); stdout is unchanged. `--quiet` keeps only the ones that say
+ * which session the command acted in (T15876).
+ */
+function showWarningsWithoutEnvelope(quiet: boolean): void {
+  for (const w of drainWarnings() ?? [])
+    if (!quiet || /^W_SESSION_(ACTING|DISPUTED|CONVERSATION)$/.test(w.code))
+      process.stderr.write(`warning: ${w.message}\n`);
+  if (!quiet) takeWarningReceipt()?.();
 }
 
 /** Warning to stderr. Silent in --json / --quiet. Use for non-fatal chrome. */
@@ -932,7 +963,11 @@ export function cliError(
   ) {
     code = 3;
     // @sync-invariant none:local-only normalize local SQLite failure output without a row write
-    details = { ...details, name: 'E_DB_CORRUPT', fix: 'cleo doctor repair-store' };
+    // Keep a fix that says what to close first; otherwise callers' generic hints are replaced.
+    const repair = 'cleo doctor repair-store';
+    const given = details?.fix;
+    const fix = typeof given === 'string' && given.includes(repair) ? given : repair;
+    details = { ...details, name: 'E_DB_CORRUPT', fix };
   }
   const ctx = getFormatContext();
   const outputMode = getOutputMode();
@@ -1017,11 +1052,12 @@ export function cliError(
 
   if (options?.writeJson) {
     options.writeJson(JSON.stringify(envelope) + '\n');
+    takeWarningReceipt()?.();
     return;
   }
   if (options?.stderr === true) {
-    process.stderr.write(`${JSON.stringify(envelope)}\n`);
+    writeEnvelope(process.stderr, JSON.stringify(envelope));
     return;
   }
-  process.stdout.write(JSON.stringify(envelope) + '\n');
+  writeEnvelope(process.stdout, JSON.stringify(envelope));
 }

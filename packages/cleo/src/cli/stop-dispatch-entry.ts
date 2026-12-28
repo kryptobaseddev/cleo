@@ -57,7 +57,7 @@ import { GOAL_TICK_PROVIDER_ENV } from '@cleocode/contracts/goal-runtime.js';
 import type { GoalTickRun } from '@cleocode/core/goal/runtime.js';
 import { killProcessGroup } from '@cleocode/core/resources/safe-signal';
 import { atomicWrite } from '@cleocode/core/store/atomic.js';
-import { getCleoScratchRoot, getCleoStateDir } from '@cleocode/paths';
+import { getCleoHome, getCleoScratchRoot, getCleoStateDir } from '@cleocode/paths';
 
 /** Harnesses `cleo hook stop` dispatches for. */
 export const STOP_DISPATCH_PROVIDERS = ['claude-code', 'codex', 'kimi', 'antigravity'] as const;
@@ -138,8 +138,8 @@ export interface StopDispatchDeps {
   readonly runTick: (command: string, input: string, timeoutMs: number) => Promise<TickRun>;
   /** The ask-enforce hook's stdout for this Stop (empty when it does not answer). */
   readonly askEnforce: (input: string) => Promise<string>;
-  /** Start a detached lead-checkpoint refresh without delaying the Stop answer. */
-  readonly refreshCheckpoint?: (input: string) => void;
+  /** Start a detached refresh. Only a previously queued local reminder reaches this turn. */
+  readonly refreshCheckpoint?: (input: string) => undefined | Promise<string | undefined>;
   /** One diagnostic line to stderr (a deadline hit). */
   readonly warn?: (line: string) => void;
 }
@@ -618,8 +618,9 @@ export async function stopDispatch(
   }
   // Valid terminal or busy Stops still refresh the checkpoint and run ask-enforce.
   const canContinue = conversation !== null;
+  let reminder: Promise<string | undefined> | undefined;
   try {
-    deps.refreshCheckpoint?.(stdin);
+    reminder = deps.refreshCheckpoint?.(stdin)?.catch(() => undefined);
   } catch {
     // Crash recovery is best-effort and never holds or blocks the turn.
   }
@@ -685,6 +686,11 @@ export async function stopDispatch(
       `[cleo hook] ask-enforce gave no answer within ${ASK_ENFORCE_DEADLINE_MS} ms; treated as no block\n`,
     ),
   ).catch(() => '');
+  if (canContinue && !asked && !notice && !idle && reminder) {
+    const message = await withDeadline(reminder, 250, undefined);
+    if (message)
+      notice = `${JSON.stringify({ systemMessage: message.slice(0, MAX_REASON_CHARS) })}\n`;
+  }
   return { stdout: canContinue ? asked || idle || notice : idle, ...abandoned };
 }
 
@@ -850,13 +856,27 @@ export function processStopDispatchDeps(
     // Without a declared role the child reads it from the session record; a declared worker never asks.
     ...(!env.CLEO_AGENT_ROLE || env.CLEO_AGENT_ROLE === 'lead'
       ? {
-          refreshCheckpoint: (input) => {
+          refreshCheckpoint: async (input) => {
             if (env.CLEO_AGENT_ROLE === 'lead' || stopInsideCleoProject(input, env))
               refreshLeadCheckpointDetached(
                 provider,
                 env,
                 provider === 'antigravity' ? stopDirectory(input, env) : undefined,
               );
+            if (!existsSync(join(getCleoHome(), 'run', 'lead-reminders'))) return;
+            const payload: HookJsonValue = JSON.parse(input);
+            const native =
+              isRecord(payload) && typeof payload.session_id === 'string'
+                ? payload.session_id
+                : undefined;
+            for (const dir of stopDirectories(input, env)) {
+              if (!existsSync(join(dir, '.cleo'))) continue;
+              const { takeLeadActionReminder } = await import(
+                '@cleocode/core/sessions/lead-checkpoint.js'
+              );
+              return takeLeadActionReminder(dir, env, native);
+            }
+            return undefined;
           },
         }
       : {}),

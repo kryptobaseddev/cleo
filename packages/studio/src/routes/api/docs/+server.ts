@@ -1,5 +1,6 @@
 import { createHash } from 'node:crypto';
 import { existsSync } from 'node:fs';
+import type { DatabaseSync } from 'node:sqlite';
 import type {
   KnowledgeRecord,
   KnowledgeRef,
@@ -11,11 +12,17 @@ import { browseDocs, textAttachmentMime } from '@cleocode/core/docs/docs-fts';
 import { updateDocBySlug } from '@cleocode/core/docs/docs-update';
 import { namedTextDoc } from '@cleocode/core/docs/lineage';
 import { getDocsWikilinks } from '@cleocode/core/docs/wikilinks';
+import { searchBrainSnapshot } from '@cleocode/core/memory/brain-search';
 import { fetchBrainEntries } from '@cleocode/core/memory/retrieval/fetch';
 import { searchBrainCompact } from '@cleocode/core/memory/retrieval/search';
 import { requireNexusProjectId } from '@cleocode/core/nexus/identity';
+import { loadNodeSqliteDrizzle } from '@cleocode/core/store/drizzle-node-sqlite';
+import { lineageAtHead } from '@cleocode/core/store/migration-runner';
+import { resolveCorePackageMigrationsFolder } from '@cleocode/core/store/resolve-migrations-folder';
+import { tasksSchemaAtHead } from '@cleocode/core/store/sqlite';
 import { error, json } from '@sveltejs/kit';
 import { withStudioProjectScope } from '$lib/server/cleo-home.js';
+import { withStudioReadSnapshot } from '$lib/server/db/connections.js';
 import { readAkb, searchAkb } from '$lib/server/docs-akb.js';
 import { listRegisteredProjects } from '$lib/server/project-context.js';
 import { runCleoCli } from '$lib/server/spawn-cli.js';
@@ -56,6 +63,32 @@ function scoped<T>(p: Project, read: () => T): T {
   });
 }
 
+function activeProject(p: Project, locals: DocsEvent['locals']) {
+  return (
+    p.projectId === locals.projectCtx.projectId && p.projectPath === locals.projectCtx.projectPath
+  );
+}
+
+function readStore<T>(
+  p: Project,
+  locals: DocsEvent['locals'],
+  read: (snapshot?: DatabaseSync) => Promise<T>,
+) {
+  if (activeProject(p, locals)) return read();
+  if (!p.tasksDbPath) error(409, 'Project store unavailable');
+  const result = withStudioReadSnapshot(p.tasksDbPath, (db) => {
+    db.exec('BEGIN');
+    if (
+      !lineageAtHead(db, resolveCorePackageMigrationsFolder('drizzle-cleo-project')) ||
+      !tasksSchemaAtHead(db)
+    )
+      error(409, 'Project store needs an upgrade');
+    return read(db);
+  });
+  if (!result) error(409, 'Project store unavailable');
+  return result;
+}
+
 function linked(project: string, target: string): KnowledgeRef {
   const akb = /^project:[^/]+\/([^@]+)@\d+$/.exec(target);
   if (akb) return { project, source: 'akb', id: akb[1], title: target, citation: target };
@@ -76,6 +109,7 @@ async function openRecord(
   id: string,
   citation: string,
   artifactDigest?: string,
+  snapshot?: DatabaseSync,
 ): Promise<KnowledgeRecord | null> {
   const { projectId: project, projectPath: root } = p;
   if (source === 'akb') {
@@ -91,8 +125,9 @@ async function openRecord(
       error(409, 'AKB source unavailable or changed. Refresh the search.');
     }
   }
+  const db = snapshot && loadNodeSqliteDrizzle()({ client: snapshot });
   if (source === 'memory') {
-    const result = await fetchBrainEntries(root, { ids: [id] });
+    const result = await fetchBrainEntries(root, { ids: [id] }, db);
     const entry = result.results[0];
     if (!entry?.data || typeof entry.data !== 'object') return null;
     const content = JSON.stringify(entry.data, null, 2);
@@ -128,7 +163,7 @@ async function openRecord(
       links: extractWikilinkTargets(content).map((t) => linked(project, t)),
     };
   }
-  const doc = await namedTextDoc(root, id);
+  const doc = await namedTextDoc(root, id, db);
   if (!doc) return null;
   const { ref, bytes } = doc;
   if (bytes.length > 1024 * 1024 || bytes.includes(0))
@@ -137,7 +172,7 @@ async function openRecord(
   const html =
     textAttachmentMime(ref.row.attachmentJson)?.split(';')[0] === 'text/html' ||
     /^\s*(?:<!doctype html|<html\b)/i.test(content);
-  const edges = await getDocsWikilinks(ref.slug, { projectRoot: root });
+  const edges = await getDocsWikilinks(ref.slug, { projectRoot: root, snapshot: db });
   const links = new Map<string, KnowledgeRef>();
   for (const target of extractWikilinkTargets(content))
     links.set(target, { ...linked(project, target), detail: 'Links to' });
@@ -164,58 +199,81 @@ async function openRecord(
   };
 }
 
-async function searchProject(p: Project, params: URLSearchParams, result: KnowledgeSearch) {
+async function searchProject(
+  p: Project,
+  params: URLSearchParams,
+  result: KnowledgeSearch,
+  locals: DocsEvent['locals'],
+) {
   const { projectId: project, projectPath: root } = p;
   const source = params.get('source') || '';
   const query = params.get('q')?.trim() || '';
   const offset = Number(params.get('offset') || 0);
   const sha256 = params.get('sha256') || undefined;
-  if (!source || source === 'doc' || source === 'page') {
-    try {
-      const docs = await browseDocs(root, query, {
-        offset,
-        limit: batch + 1,
-        page: source ? source === 'page' : undefined,
-        sha256,
-      });
-      result.more ||= docs.length > batch;
-      for (const doc of docs.slice(0, batch)) {
-        result.hits.push({
-          project,
-          source: doc.page ? 'page' : 'doc',
-          id: doc.slug,
-          title: doc.summary || doc.slug,
-          sha256: doc.sha256,
-          detail: doc.kind ?? 'Document',
-        });
+  async function searchStore(snapshot?: DatabaseSync) {
+    if (!source || source === 'doc' || source === 'page') {
+      try {
+        const docs = await browseDocs(
+          root,
+          query,
+          {
+            offset,
+            limit: batch + 1,
+            page: source ? source === 'page' : undefined,
+            sha256,
+          },
+          snapshot,
+        );
+        result.more ||= docs.length > batch;
+        for (const doc of docs.slice(0, batch)) {
+          result.hits.push({
+            project,
+            source: doc.page ? 'page' : 'doc',
+            id: doc.slug,
+            title: doc.summary || doc.slug,
+            sha256: doc.sha256,
+            detail: doc.kind ?? 'Document',
+          });
+        }
+      } catch {
+        result.issues.push(p.name + ' · Docs index unavailable');
       }
-    } catch {
-      result.issues.push(p.name + ' · Docs index unavailable');
+    }
+    if (sha256) return;
+    if (query && (!source || source === 'memory')) {
+      try {
+        const found = snapshot
+          ? searchBrainSnapshot(snapshot, query, offset + batch + 1)
+          : (
+              await searchBrainCompact(
+                root,
+                { query, limit: offset + batch + 1, mode: 'lexical' },
+                'defer',
+              )
+            ).results;
+        result.more ||= found.length > offset + batch;
+        for (const hit of found.slice(offset, offset + batch)) {
+          result.hits.push({
+            project,
+            source: 'memory',
+            id: hit.id,
+            title: hit.title.slice(0, 80),
+            detail: hit.type,
+          });
+        }
+      } catch {
+        result.issues.push(p.name + ' · Memory unavailable');
+      }
     }
   }
-  if (sha256) return;
-  if (query && (!source || source === 'memory')) {
+  if (source !== 'akb') {
     try {
-      const found = await searchBrainCompact(
-        root,
-        { query, limit: offset + batch + 1, mode: 'lexical' },
-        'defer',
-      );
-      result.more ||= found.results.length > offset + batch;
-      for (const hit of found.results.slice(offset, offset + batch)) {
-        result.hits.push({
-          project,
-          source: 'memory',
-          id: hit.id,
-          title: hit.title,
-          detail: hit.type,
-        });
-      }
+      await readStore(p, locals, searchStore);
     } catch {
-      result.issues.push(p.name + ' · Memory unavailable');
+      result.issues.push(p.name + ' · Project store unavailable or needs an upgrade');
     }
   }
-  if (!source || source === 'akb') {
+  if (!sha256 && (!source || source === 'akb')) {
     try {
       const hits = await searchAkb(p, query, offset + batch + 1);
       if (!hits) result.unconfigured.push(project);
@@ -230,7 +288,7 @@ async function searchProject(p: Project, params: URLSearchParams, result: Knowle
 }
 
 /** List and search registered projects, or dereference one project-qualified result. */
-export const GET = async ({ url, request, getClientAddress }: DocsEvent) => {
+export const GET = async ({ url, request, locals, getClientAddress }: DocsEvent) => {
   local(url, request, getClientAddress());
   const params = url.searchParams;
   const project = params.get('project');
@@ -249,14 +307,17 @@ export const GET = async ({ url, request, getClientAddress }: DocsEvent) => {
   if (project && !projects.length) error(404, 'Unknown project');
   if (id) {
     const p = projects[0];
-    const record = await scoped(p, () =>
+    const lookup = (snapshot?: DatabaseSync) =>
       openRecord(
         p,
         source,
         id,
         params.get('citation') ?? '',
         params.get('artifactDigest') ?? undefined,
-      ),
+        snapshot,
+      );
+    const record = await scoped(p, () =>
+      source === 'akb' ? lookup() : readStore(p, locals, lookup),
     );
     if (!record) error(404, 'Record not available');
     const etag = entityTag(record);
@@ -268,7 +329,7 @@ export const GET = async ({ url, request, getClientAddress }: DocsEvent) => {
   for (const p of projects) {
     if (request.signal.aborted) break;
     try {
-      await scoped(p, () => searchProject(p, params, result));
+      await scoped(p, () => searchProject(p, params, result, locals));
     } catch {
       result.issues.push(p.name + ' · Project unavailable');
     }
@@ -285,12 +346,7 @@ export const POST = async ({ url, request, locals, getClientAddress }: DocsEvent
   const slug = url.searchParams.get('id') ?? '';
   const owner = url.searchParams.get('owner');
   const p = listRegisteredProjects().find((row) => row.projectId === project);
-  if (
-    !p ||
-    p.projectId !== locals.projectCtx.projectId ||
-    p.projectPath !== locals.projectCtx.projectPath
-  )
-    error(403, 'Select this project in Studio before saving');
+  if (!p || !activeProject(p, locals)) error(403, 'Select this project in Studio before saving');
   if (
     !/^[a-z0-9][a-z0-9_-]{0,127}$/i.test(slug) ||
     (owner !== null && (!/^T\d+$/.test(owner) || docNameViolation(slug)))
