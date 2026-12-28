@@ -421,14 +421,14 @@ describe('vendored AKB builder and reader (T16048)', () => {
       'export const isBriefingRecoverySection = () => false;\n',
     );
     // Every child process gets a fixed clock and no network. SWAP replaces the
-    // builder on disk as soon as the packager has read it.
+    // builder or reader on disk as soon as its bytes have been read.
     writeFileSync(
       join(root, 'preload.mjs'),
       `import fs from 'node:fs';
       import { syncBuiltinESMExports } from 'node:module';
       import net from 'node:net';
       net.Socket.prototype.connect = globalThis.fetch = () => { throw new Error('network'); };
-      const { NOW, SWAP, INTERRUPT } = process.env;
+      const { NOW, SWAP, INTERRUPT, SWAP_TARGET = '/vendor/akb/build-reference.js' } = process.env;
       const write = fs.writeFileSync;
       if (INTERRUPT) fs.writeFileSync = (path, ...args) => {
         write(path, ...args);
@@ -441,7 +441,7 @@ describe('vendored AKB builder and reader (T16048)', () => {
       const read = fs.readFileSync;
       if (SWAP) fs.readFileSync = (path, ...rest) => {
         const bytes = read(path, ...rest);
-        if (String(path).endsWith('/vendor/akb/build-reference.js')) fs.writeFileSync(path, SWAP);
+        if (String(path).endsWith(SWAP_TARGET)) fs.writeFileSync(path, SWAP);
         return bytes;
       };
       syncBuiltinESMExports();`,
@@ -612,6 +612,27 @@ describe('vendored AKB builder and reader (T16048)', () => {
     expect(result.status, result.stderr).toBe(0);
     expect(readFileSync(join(root, 'vendor/akb/build-reference.js'), 'utf8')).toBe(SWAP);
     for (const hit of lookup(root)) expect(hit).toEqual({ same: true, via: 'akb' });
+  });
+
+  it('loads the checked reader bytes and rejects the same-path swap on reuse (T16217)', () => {
+    const root = fixture();
+    const built = build(root);
+    expect(built.status, built.stderr).toBe(0);
+    const SWAP_TARGET = 'akb-reference-reader.mjs';
+    const SWAP = 'export {};';
+    const code = `
+      import assert from 'node:assert/strict';
+      import { readFileSync } from 'node:fs';
+      import { checkedReferenceReader } from './dist/templates/injection-sections.js';
+      const { reference } = JSON.parse(readFileSync('dist/build-provenance.json', 'utf8'));
+      const { openReference } = checkedReferenceReader();
+      const bytes = readFileSync('dist/cleo-reference.akb');
+      const reader = openReference(bytes, reference.digest, () => reference.source);
+      assert.equal(reader.get('nexus').id, 'nexus');
+      assert.throws(checkedReferenceReader, { code: 'BAD_DIGEST' });`;
+    const result = node(root, ['--input-type=module', '-e', code], { SWAP_TARGET, SWAP });
+    expect(result.status, result.stderr).toBe(0);
+    expect(readFileSync(join(root, 'dist', SWAP_TARGET), 'utf8')).toBe(SWAP);
   });
 
   it.each(['build-reference.js', 'reference.js', 'LICENSE'])('refuses a changed %s', (name) => {
