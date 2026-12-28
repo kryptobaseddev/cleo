@@ -1,0 +1,169 @@
+# Temporary: lives only on measure/pilot-2, is never merged, and the branch is deleted after the run.
+name: Measure the memory pilot
+on:
+  push:
+    branches: [measure/pilot-2]
+permissions:
+  contents: read
+defaults:
+  run:
+    shell: bash # with pipefail, so that tee hides no failure
+jobs:
+  measure:
+    runs-on: ubuntu-latest
+    timeout-minutes: 75
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24.16.0'
+      - uses: pnpm/action-setup@v4
+        with:
+          version: '10.30.0'
+          run_install: false
+      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
+      # 1. Install and build. build.mjs has no smaller target that gives packages/core/dist.
+      - name: Install
+        id: install
+        timeout-minutes: 10
+        run: |
+          mkdir -p "$RUNNER_TEMP/results"
+          echo "OUT=$RUNNER_TEMP/results" >> "$GITHUB_ENV"
+          cargo build --release -p worktree-napi
+          cp target/release/libworktree_napi.so crates/worktree-napi/worktree-napi.linux-x64-gnu.node
+          pnpm install --frozen-lockfile
+          pnpm --filter @cleocode/cant run build:napi
+      - name: Build
+        id: build
+        timeout-minutes: 8
+        run: pnpm run build
+
+      # 2. Vitest reads the sources, so these need no build.
+      - name: Pilot tests
+        id: pilot
+        if: ${{ !cancelled() && steps.install.outcome == 'success' }}
+        timeout-minutes: 6
+        run: pnpm exec vitest run --project @cleocode/core packages/core/src/memory/pilot --reporter=default --reporter=json --outputFile.json="$OUT/pilot.json" 2>&1 | tee "$OUT/pilot.log"
+      - name: Reference tests
+        id: reference
+        if: ${{ !cancelled() && steps.install.outcome == 'success' }}
+        timeout-minutes: 3
+        run: pnpm exec vitest run --project scripts scripts/__tests__/akb-reference.test.mjs --reporter=default --reporter=json --outputFile.json="$OUT/reference.json" 2>&1 | tee "$OUT/reference.log"
+
+      # 3. One call for each size, as the script stops itself after five minutes.
+      - name: Export at three sizes
+        id: export
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        timeout-minutes: 16
+        run: |
+          failed=0
+          for size in 100 1000 10000; do
+            node scripts/bench/akb-export.mjs "$size" 2>&1 | tee "$OUT/akb-export-$size.md" || failed=1
+          done
+          exit "$failed"
+
+      # 4. Every read goes through the gate now, so nothing may fail.
+      - name: Continuity cases
+        id: continuity
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        timeout-minutes: 6
+        run: |
+          code=0
+          node scripts/bench/memory-continuity.mjs > "$OUT/memory-continuity.jsonl" 2> "$OUT/memory-continuity.err" || code=$?
+          cat "$OUT/memory-continuity.jsonl" "$OUT/memory-continuity.err"
+          CODE=$code node <<'JS'
+          const { readFileSync, writeFileSync } = require('node:fs');
+          const { CODE, OUT } = process.env;
+          const lines = readFileSync(OUT + '/memory-continuity.jsonl', 'utf8').trim().split('\n').map((line) => JSON.parse(line));
+          const { outcomes } = lines.pop();
+          const show = (counts) => Object.entries(counts).map(([name, count]) => count + ' ' + name).join(', ');
+          const expected = show({ pass: 42, fail: 0, unsupported: 16, unrun: 11 });
+          const failed = lines.filter(({ outcome }) => outcome === 'fail').map(({ surface, case_id }) => surface + ' ' + case_id);
+          const said = 'exit ' + CODE + '; ' + show(outcomes) + '; expected exit 0; ' + expected + '; failed: ' + (failed.join(', ') || 'none');
+          writeFileSync(OUT + '/continuity.txt', said);
+          console.log(said);
+          if (CODE !== '0' || show(outcomes) !== expected) process.exitCode = 1;
+          JS
+
+      # Each check of the gate is taken out once; a test must then fail.
+      - name: Red controls of the gate
+        id: red
+        if: ${{ !cancelled() && steps.install.outcome == 'success' }}
+        timeout-minutes: 8
+        run: |
+          node <<'JS'
+          const { readFileSync, writeFileSync } = require('node:fs');
+          const { spawnSync } = require('node:child_process');
+          const { OUT } = process.env;
+          const path = 'packages/core/src/memory/pilot/akb-read.ts';
+          const whole = readFileSync(path, 'utf8');
+          const controls = {
+            'export log': [['        hasUnreadLog(file) ||\n', '']],
+            'order of checks': [['      const asked = whoAsks();\n', '      const current = isCurrent();\n      const asked = whoAsks();\n'], ['        !isCurrent()\n', '        !current\n']],
+            'frozen links': [['Object.freeze({ edge', '({ edge']],
+          };
+          const said = [];
+          for (const [name, edits] of Object.entries(controls)) {
+            let text = whole;
+            for (const [from, to] of edits) {
+              if (text.split(from).length !== 2) throw new Error(name + ': the line is not there once');
+              text = text.replace(from, () => to);
+            }
+            writeFileSync(path, text);
+            const file = OUT + '/red-' + name.replaceAll(' ', '-') + '.json';
+            const run = spawnSync('pnpm', ['exec', 'vitest', 'run', '--project', '@cleocode/core', 'packages/core/src/memory/pilot/__tests__/akb-read.test.ts', '--reporter=json', '--outputFile.json=' + file], { stdio: 'inherit' });
+            const tests = JSON.parse(readFileSync(file, 'utf8')).testResults.flatMap((result) => result.assertionResults);
+            const failed = tests.filter(({ status }) => status === 'failed').map(({ title }) => title);
+            said.push(name + ': exit ' + run.status + ', ' + failed.length + ' of ' + tests.length + ' failed: ' + failed.join('; '));
+            if (failed.length === 0) process.exitCode = 1;
+          }
+          writeFileSync(path, whole);
+          writeFileSync(OUT + '/red.txt', said.join('\n'));
+          console.log(said.join('\n'));
+          JS
+          git diff --exit-code -- packages
+      - name: Types
+        id: types
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        timeout-minutes: 12
+        run: pnpm run typecheck 2>&1 | tee "$OUT/types.log"
+      - name: Guarded reads one by one
+        id: reads
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        timeout-minutes: 10
+        run: node scripts/bench/akb-read.mjs 100 10000 2>&1 | tee "$OUT/akb-read.md"
+
+      - name: Summary
+        if: always()
+        env:
+          STEPS: ${{ toJSON(steps) }}
+        run: |
+          node <<'JS' >> "$GITHUB_STEP_SUMMARY"
+          const { existsSync, readFileSync } = require('node:fs');
+          const { OUT, STEPS } = process.env;
+          const text = (name) => (existsSync(OUT + '/' + name) ? readFileSync(OUT + '/' + name, 'utf8') : '');
+          console.log('| Step | Outcome | Result |\n| --- | --- | --- |');
+          for (const [id, { outcome }] of Object.entries(JSON.parse(STEPS))) {
+            const report = text(id + '.json');
+            let result = id === 'continuity' || id === 'red' ? text(id + '.txt').replaceAll('\n', '<br>') : '';
+            if (report) {
+              const { numPassedTests, numFailedTests, numPendingTests, testResults } = JSON.parse(report);
+              result = numPassedTests + ' passed, ' + numFailedTests + ' failed, ' + numPendingTests + ' skipped, ' + testResults.length + ' files';
+            }
+            console.log('| ' + id + ' | ' + outcome + ' | ' + result + ' |');
+          }
+          console.log('\n' + text('akb-read.md'));
+          for (const size of [100, 1000, 10000]) console.log('\n' + text('akb-export-' + size + '.md'));
+          JS
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: pilot-results-2
+          path: ${{ runner.temp }}/results
+          retention-days: 7
+[stderr]
+
+Shell cwd was reset to /Users/keatonhoskins/projects/akb-core
