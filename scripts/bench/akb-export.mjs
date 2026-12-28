@@ -23,7 +23,7 @@ import { spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { delimiter, join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { sandboxEnvironment } from '../lib/sandbox-env.mjs';
@@ -286,7 +286,10 @@ function main(sizes) {
   let doing = '';
   try {
     const env = sandboxEnvironment(root);
-    mkdirSync(join(root, 'stores'));
+    const stores = join(root, 'stores');
+    mkdirSync(stores);
+    // An unreleased build may migrate these stores too (T16107).
+    env.CLEO_ALLOW_WORKTREE_BUILD_MIGRATIONS += `${delimiter}${stores}`;
 
     /** Every step in a fresh process, whose homes all lie in the temporary folder. */
     const run = (step, ...args) => {

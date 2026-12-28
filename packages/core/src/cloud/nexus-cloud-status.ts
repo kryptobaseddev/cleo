@@ -65,6 +65,7 @@ import {
   nexusCloudStatusSchema,
   nexusCloudWhoamiSchema,
 } from '@cleocode/contracts/nexus-cloud.js';
+import { z } from 'zod';
 import { getCleoHome, resolveCleoDir } from '../paths.js';
 import { NexusAccountError, resolveNexusApiUrl } from './nexus-auth.js';
 import {
@@ -1074,6 +1075,35 @@ async function remoteStatus(
   return composeNexusStatus(conn, projectId, replicaId, now);
 }
 
+/** `GET /v1/projects/:projectId/relay-link`, the part shown here. */
+const relayLinkSchema = z.object({ relaySlug: z.string().nullable() });
+
+/**
+ * Say which relay project Nexus reads this project's board through (T16090).
+ * Optional: it never changes the verdict, and an older server gets no check.
+ */
+async function addRelayLinkCheck(
+  conn: NexusCloudConnection,
+  status: NexusCloudStatus,
+): Promise<void> {
+  if (!status.project?.registered) return;
+  const path = `/v1/projects/${encodeURIComponent(status.project.projectId)}/relay-link`;
+  const link = await conn.find(path, relayLinkSchema).catch(() => undefined);
+  if (link === null) return;
+  status.checks.push(
+    check(
+      'project.relay-link',
+      Boolean(link?.relaySlug),
+      false,
+      link === undefined
+        ? 'could not be read'
+        : link.relaySlug
+          ? `served as ${link.relaySlug}`
+          : 'no device serves this project yet; run cleo cloud listen in it, or choose it under Goals in Cleo Nexus',
+    ),
+  );
+}
+
 /** Apply the local downgrades (§4.4) to the remote verdict. */
 function localVerdict(
   remote: NexusCloudStatus,
@@ -1234,6 +1264,7 @@ export async function getNexusCloudStatus(
       .then((m) => m.readAgentMbxLinkStatus({ apiUrl, signedIn: true }))
       .catch(() => null);
     const remote = await remoteStatus(conn, projectId, replicaId, opts.now, warnings);
+    await addRelayLinkCheck(conn, remote);
     const agentMbxWarning = (await agentMbx)?.warning;
     if (agentMbxWarning) warnings.push(agentMbxWarning);
     const connectionVerdict = localVerdict(remote, project, isLocal, replica, warnings);

@@ -32,7 +32,13 @@
 import type { DatabaseSync, SQLInputValue, StatementSync } from 'node:sqlite';
 import type { TableScope } from '@cleocode/contracts';
 import type { LedgerWireValue } from '@cleocode/contracts/ledger';
-import { BIRTH_FP_COLUMN, UID_COLUMN } from '../../row-identity-registry.js';
+import {
+  BIRTH_FP_COLUMN,
+  CRITERIA,
+  PARK_STEP,
+  placeOf,
+  UID_COLUMN,
+} from '../../row-identity-registry.js';
 import { transformColumnValue } from '../../schema/schema-utils.js';
 import {
   type ApplyIntent,
@@ -58,6 +64,14 @@ import {
 import { decodeEnc } from '../sealer-values.js';
 import { isTriggerClassSuspended } from '../trigger-classes.js';
 import { type ChildKey, localChildKeys, syncSetChildKeys } from './fk.js';
+
+/** The first free parked ordinal for `place` on the task with display id `taskId` (T16060). */
+function parkedOrdinal(db: DatabaseSync, taskId: LedgerWireValue, place: number): number {
+  const taken = db.prepare(`SELECT 1 FROM main.${CRITERIA} WHERE task_id = ? AND ordinal = ?`);
+  let at = -(place + PARK_STEP);
+  while (taken.get(String(taskId), at) !== undefined) at -= PARK_STEP;
+  return at;
+}
 
 /** A write the API refuses (unknown table or column, a missing row). */
 export class ApplyWriteError extends Error {
@@ -513,34 +527,64 @@ export function createApplyWriteApi(
   };
   const AGENT_JUNCTION_COLUMNS = new Set(['capabilities', 'skills']);
 
+  const setFields: ApplyWriteApi['writeFields'] = (table, uid, values) => {
+    const def = defOf(table);
+    const cols = Object.keys(values).sort();
+    if (cols.length === 0) return {};
+    checkColumns(def, cols);
+    const row = prepare(
+      `UPDATE main.${ident(table)} SET ${cols.map((c) => `${ident(c)} = ?`).join(', ')} ` +
+        `WHERE ${ident(UID_COLUMN)} = ? RETURNING ${returning(cols)}`,
+    ).get(...cols.map((c) => wireToSql(asStored(table, c, values[c]))), uid) as
+      | Record<string, unknown>
+      | undefined;
+    if (!row) {
+      // @sync-invariant none:input-shape the merge engine sends updates only for live rows; a missing one is a caller bug
+      throw new ApplyWriteError(`${table}: no row with uid ${uid}`);
+    }
+    const stored = unpack(row, cols);
+    record(cols.map((c) => intentFor(def, uid, c, stored[c] as string)));
+    if (table === 'agent_registry_agents' && cols.some((c) => AGENT_JUNCTION_COLUMNS.has(c))) {
+      refreshAgentJunctions(uid);
+    }
+    return stored;
+  };
+
+  /**
+   * `values` with the place they give the criterion `uid`, which is free now:
+   * another criterion that has it is parked ({@link placeOf}, T16060).
+   */
+  const makeRoom = (
+    uid: string,
+    values: Readonly<Record<string, LedgerWireValue>>,
+  ): Readonly<Record<string, LedgerWireValue>> => {
+    if (values.ordinal === undefined && values.task_id === undefined) return values;
+    const own = prepare(`SELECT task_id AS task, ordinal FROM main.${CRITERIA} WHERE uid = ?`).get(
+      uid,
+    ) as { task: string; ordinal: number } | undefined;
+    const task = values.task_id ?? own?.task;
+    const ordinal = values.ordinal ?? own?.ordinal;
+    if (typeof task !== 'string' || typeof ordinal !== 'number') return values;
+    const place = placeOf(ordinal);
+    const holder = prepare(
+      `SELECT uid FROM main.${CRITERIA} WHERE task_id = ? AND ordinal = ? AND uid <> ?`,
+    ).get(task, place, uid) as { uid: string } | undefined;
+    if (holder) setFields(CRITERIA, holder.uid, { ordinal: parkedOrdinal(db, task, place) });
+    return place === own?.ordinal && values.ordinal === undefined
+      ? values
+      : { ...values, ordinal: place };
+  };
+
   return {
-    writeFields(table, uid, values) {
+    writeFields(table, uid, fields) {
       assertActive();
-      const def = defOf(table);
-      const cols = Object.keys(values).sort();
-      if (cols.length === 0) return {};
-      checkColumns(def, cols);
-      const row = prepare(
-        `UPDATE main.${ident(table)} SET ${cols.map((c) => `${ident(c)} = ?`).join(', ')} ` +
-          `WHERE ${ident(UID_COLUMN)} = ? RETURNING ${returning(cols)}`,
-      ).get(...cols.map((c) => wireToSql(asStored(table, c, values[c]))), uid) as
-        | Record<string, unknown>
-        | undefined;
-      if (!row) {
-        // @sync-invariant none:input-shape the merge engine sends updates only for live rows; a missing one is a caller bug
-        throw new ApplyWriteError(`${table}: no row with uid ${uid}`);
-      }
-      const stored = unpack(row, cols);
-      record(cols.map((c) => intentFor(def, uid, c, stored[c] as string)));
-      if (table === 'agent_registry_agents' && cols.some((c) => AGENT_JUNCTION_COLUMNS.has(c))) {
-        refreshAgentJunctions(uid);
-      }
-      return stored;
+      return setFields(table, uid, table === CRITERIA ? makeRoom(uid, fields) : fields);
     },
 
-    insertRow(table, uid, values) {
+    insertRow(table, uid, fields) {
       assertActive();
       const def = defOf(table);
+      const values = table === CRITERIA ? makeRoom(uid, fields) : fields;
       const cols = Object.keys(values).sort();
       checkColumns(def, cols);
       // The insert capture reads identity from the live row; a trigger-filled

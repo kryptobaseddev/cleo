@@ -16,6 +16,10 @@
  * a CI clone, which is how released packages are built. It is omitted when git
  * cannot tell, so the runtime falls back to the build's path.
  *
+ * `release` is true only for the build of the release workflow, which sets
+ * `CLEO_RELEASE_BUILD=1`. Every other build is a candidate and may not change
+ * the schema of a store outside a temp folder (T16107).
+ *
  * @module write-build-provenance
  * @task T12687
  */
@@ -42,6 +46,7 @@ const commonDir = git('rev-parse', '--path-format=absolute', '--git-common-dir')
 // --path-format, safe.directory refusal), OMIT linkedWorktree. The runtime
 // then decides from the build's path instead of trusting a guessed null.
 const stamp = { schema: 1, gitHead: git('rev-parse', 'HEAD'), builtAt: new Date().toISOString() };
+stamp.release = process.env.CLEO_RELEASE_BUILD === '1';
 if (gitDir && commonDir) {
   stamp.linkedWorktree =
     resolve(gitDir) !== resolve(commonDir) ? git('rev-parse', '--show-toplevel') : null;
