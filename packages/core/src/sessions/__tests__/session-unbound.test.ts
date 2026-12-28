@@ -359,7 +359,10 @@ describe('unbound callers (T12500)', () => {
       () => requireBoundSession('test', tempDir).catch((e: CleoError) => e),
     );
     expect((write as CleoError).message).toContain('cannot check whether it still runs');
-    expect(first((write as CleoError).fix)).toBe(LIST);
+    const fix = (write as CleoError).fix ?? '';
+    expect(first(fix)).toBe(LIST);
+    // Every command ends where its sentence goes on, so a reader copies no prose with it.
+    expect(fix).not.toMatch(/run '[^']+'(?![.,])/);
   });
 
   it('decisions from an unbound terminal are refused, not filed under the newest session', async () => {

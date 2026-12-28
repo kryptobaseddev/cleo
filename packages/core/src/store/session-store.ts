@@ -4579,7 +4579,7 @@ async function wayBack(root: string): Promise<string> {
     !(await isResumeLost(only.id, root, resolveTerminalKeys())) &&
     !(await isRoleHeld(only.id, root))
     ? `To return to session ${only.id}, which no running program holds, ${resumeCommand(only.id)}. `
-    : "To return to a session you had, run 'cleo session list --status active' and resume it by its id. ";
+    : "To return to a session you had, run 'cleo session list --status active'. Then resume it by its id. ";
 }
 
 /** Whether a running program holds the session in the project's lead seat. */
