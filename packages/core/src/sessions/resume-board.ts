@@ -91,6 +91,7 @@ import {
   aggregateProjectHandoff,
   handoffCuts,
   holdExcerpts,
+  holdsWarning,
   isSessionHold,
   prioritizeHandoffs,
   readHandoffWindow,
@@ -726,7 +727,7 @@ async function readProjectAnchors(
     }
     if (leadPages || !holds) return result;
     // The briefing shows a saved action and no root's note, so say what it leaves out (T15916).
-    const { unshownHolds, holdsWarning } = await import('./task-holds.js');
+    const { unshownHolds } = await import('./task-holds.js');
     const latest = result.continuation?.latestNote;
     const count = unshownHolds(holds.standing, [
       { text: latest?.text },
@@ -1465,7 +1466,7 @@ async function readLeadBoard(
   previousObservation?: WaitSeat | null,
 ) {
   await getTaskAccessor(projectRoot);
-  const { fitDirectives, listLeadDirectives, readRecordedHolds } = await import(
+  const { fitDirectives, listLeadDirectives, readLeadAgent, readRecordedHolds } = await import(
     '../store/lead-directives.js'
   );
   // One registry read, so the jobs a caller shows are the ones the cursor covers.
@@ -1474,9 +1475,10 @@ async function readLeadBoard(
     import('./resume-governed.js'),
   ]);
   const registry = listBackgroundJobs(projectRoot);
-  const [input, all, holds, { harnessJobs: jobs }, governed] = await Promise.all([
+  const [input, all, lead, holds, { harnessJobs: jobs }, governed] = await Promise.all([
     leadInputs(projectRoot, mbx, prs, previousObservation),
     listLeadDirectives(projectRoot),
+    readLeadAgent(projectRoot),
     readRecordedHolds(projectRoot)
       .then((recorded) => readSessionHoldPage(projectRoot, undefined, recorded))
       .catch(() => null),
@@ -1648,7 +1650,7 @@ async function readLeadBoard(
     return board;
   };
   const board = all.length
-    ? await fitLeadDirectives((fit) => render(fitDirectives(all, fit), fit.otherBytes === 0))
+    ? await fitLeadDirectives((fit) => render(fitDirectives(all, lead, fit), fit.otherBytes === 0))
     : await render();
   // Bare resume fits standing directives independently, against the same sources.
   const plain = async () => (all.length ? render() : board);
@@ -2260,7 +2262,7 @@ const handoffTooLarge = 'The saved handoff does not fit this read.';
  * (T15916). The check returns the warning, with their count and the command that prints them.
  */
 async function holdsCheck(holds: readonly TaskHold[]) {
-  const { unshownHolds, holdsWarning } = await import('./task-holds.js');
+  const { unshownHolds } = await import('./task-holds.js');
   return (board: {
     handoff: EngineResult<ResumeLeadCheckpoint>;
     holds?: ResumeLeadHolds;
@@ -3680,7 +3682,9 @@ async function leadResumeView(
   const { saved, note: handoffNote, noteNumber: savedAt } = found;
   const newest = pages.get(continuation);
   const superseded = newest?.beforeNote !== savedAt;
-  const { listLeadDirectives } = await import('../store/lead-directives.js');
+  const { directivesByAuthor, listLeadDirectives, readLeadAgent } = await import(
+    '../store/lead-directives.js'
+  );
   const { HOLD_CHECK_BRIEF } = await import('./task-holds.js');
   const {
     standing: taskHolds = [],
@@ -3691,25 +3695,25 @@ async function leadResumeView(
   } = read.taskHolds ?? {};
   // More could never fit, and each one costs another try. The rest are counted.
   const unlisted = Math.max(0, taskHolds.filter((hold) => hold.below).length - VIEW_BELOW_MAX);
-  const [workers, recorded] = await Promise.all([
+  const [workers, recorded, lead] = await Promise.all([
     recordedWorkers(projectRoot),
     listLeadDirectives(projectRoot),
+    readLeadAgent(projectRoot),
   ]);
   // The session scan leaves out a hold that is a directive now, so the view takes it from here.
-  // Newest first, so the oldest is the first one left out.
-  const standing = recorded
-    .filter((d) => d.state === 'current')
-    .toReversed()
-    .map(
-      ({ id, taskId, sessionId, createdAt, text }): LeadHoldSource => ({
-        ...(!isSessionHold(text) && { rule: true }),
-        directiveId: id,
-        ...(taskId && { taskId }),
-        ...(sessionId && { sessionId }),
-        at: createdAt,
-        text,
-      }),
-    );
+  // Newest first, so the oldest is the first one left out, and other sessions' last (T16129).
+  const { own, ended, foreign } = directivesByAuthor(recorded, lead);
+  const standing = [...own.toReversed(), ...ended.toReversed(), ...foreign.toReversed()].map(
+    (d): LeadHoldSource => ({
+      ...(!isSessionHold(d.text) && { rule: true }),
+      ...(foreign.includes(d) && { foreign: true }),
+      directiveId: d.id,
+      ...(d.taskId && { taskId: d.taskId }),
+      ...(d.sessionId && { sessionId: d.sessionId }),
+      at: d.createdAt,
+      text: d.text,
+    }),
+  );
   const fromSessions = sessionHolds(
     read.holds,
     'recentSessionHolds' in read.board &&
@@ -3896,7 +3900,7 @@ async function leadResumeView(
       },
     }),
     holds: [
-      ...standing.filter((hold) => !hold.rule),
+      ...standing.filter((hold) => !hold.rule && !hold.foreign),
       ...taskHolds
         .slice(0, taskHolds.length - unlisted)
         .map(({ taskId, noteNumber, at, text, below }) => ({
@@ -3906,6 +3910,7 @@ async function leadResumeView(
           text,
           ...(below && { below }),
         })),
+      ...standing.filter((hold) => hold.foreign),
       ...fromSessions.holds,
       ...standing.filter((hold) => hold.rule),
     ],

@@ -611,6 +611,25 @@ export function splitNote(
   return { at: isoOf(stamp.slice(0, 19) || undefined), text: note.slice(stamp.length) };
 }
 
+/**
+ * Bytes the current directives may take in a lead read. It decides what that read shows,
+ * never what may be recorded: an add is not refused for size.
+ */
+export const DIRECTIVE_BUDGET_BYTES = 2048;
+
+/**
+ * The one warning resume, briefing and board put beside a saved action (T15916).
+ *
+ * @param count - How many a read left out.
+ * @param read - The command, or the field that names it, which lists them.
+ * @param foreign - How many of them other sessions left at their end (T16129).
+ * @returns The warning.
+ */
+export function holdsWarning(count: number, read: string, foreign = 0): string {
+  const whose = foreign ? ` (${foreign} from other sessions)` : '';
+  return `${count} STOP or HOLD did not fit${whose}. Run ${read} before acting.`;
+}
+
 /** Recognize explicit markers, capitalized commands and conditional instructions. @internal */
 export function isSessionHold(text: string): boolean {
   return text.split(sentenceEnd).some(isHoldSentence);

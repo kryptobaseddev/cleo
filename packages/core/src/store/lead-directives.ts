@@ -14,16 +14,13 @@ import { ExitCode } from '@cleocode/contracts/exit-codes.js';
 import { and, asc, eq, inArray, like } from 'drizzle-orm';
 import { uuidv7 } from '../cloud/uuidv7.js';
 import { CleoError } from '../errors.js';
-import { isSessionHold } from '../sessions/handoff.js';
+import { DIRECTIVE_BUDGET_BYTES, holdsWarning, isSessionHold } from '../sessions/handoff.js';
 import type { HoldRetirement, TaskHoldHistory } from '../sessions/task-holds.js';
+import { getTaskAccessor } from './data-accessor.js';
 import { getDb, getNativeTasksDb } from './sqlite.js';
 import * as schema from './tasks-schema.js';
 
-/**
- * Bytes the current directives may take in a lead read. It decides what that read shows,
- * never what may be recorded: an add is not refused for size.
- */
-export const DIRECTIVE_BUDGET_BYTES = 2048;
+export { DIRECTIVE_BUDGET_BYTES };
 
 type Row = typeof schema.leadRecords.$inferSelect;
 type Db = Awaited<ReturnType<typeof getDb>>;
@@ -77,17 +74,55 @@ function readAll(db: Reader): LeadDirective[] {
     });
 }
 
-function boardRows(all: readonly LeadDirective[]): ResumeDirectives['current'] {
-  return all
-    .filter((d) => d.state === 'current')
-    .map(({ id, taskId, text, supersedes, source, sessionId }) => ({
-      id,
-      taskId,
-      text,
-      ...(supersedes && { supersedes }),
-      ...(source && { source }),
-      sessionId,
-    }));
+function boardRow(
+  { id, taskId, text, supersedes, source, sessionId }: LeadDirective,
+  detail: DirectiveDetail,
+): ResumeDirectives['current'][number] {
+  if (detail !== 'full') return { ...(detail === 'id' && { id }), text };
+  return {
+    id,
+    taskId,
+    text,
+    ...(supersedes && { supersedes }),
+    ...(source && { source }),
+    sessionId,
+  };
+}
+
+/**
+ * The agent name of the last recorded lead, whether its session still runs or not.
+ *
+ * @param projectRoot - Project root.
+ * @returns The name, or null when no lead checkpoint names one.
+ * @task T16129
+ */
+export async function readLeadAgent(projectRoot: string): Promise<string | null> {
+  const accessor = await getTaskAccessor(projectRoot);
+  const seat = await accessor.getMetaValue<{ agent?: string | null }>('lead_checkpoint');
+  return seat?.agent ?? null;
+}
+
+/**
+ * The current directives by who left them, most binding first (T16129). Any session can leave a
+ * STOP at its end, so those never push out what the owner or the lead recorded.
+ *
+ * @param all - Every directive, oldest first.
+ * @param lead - {@link readLeadAgent}.
+ * @returns `own` recorded with the directive command, `ended` left at the end of the lead's own
+ *   sessions, `foreign` left at the end of any other. Each oldest first.
+ */
+export function directivesByAuthor(
+  all: readonly LeadDirective[],
+  lead: string | null,
+): Record<'own' | 'ended' | 'foreign', LeadDirective[]> {
+  const current = all.filter((d) => d.state === 'current');
+  const left = current.filter((d) => d.source === 'session-end');
+  const mine = (d: LeadDirective) => lead !== null && d.agent === lead;
+  return {
+    own: current.filter((d) => d.source !== 'session-end'),
+    ended: left.filter(mine),
+    foreign: left.filter((d) => !mine(d)),
+  };
 }
 
 /**
@@ -106,9 +141,10 @@ export async function listLeadDirectives(
 }
 
 /**
- * The directives part of every lead read. Each one shown is whole. A STOP or HOLD goes
- * before any other directive and newer before older; what does not fit is counted in
- * `omitted` with the command that lists it.
+ * The directives part of every lead read. Each one shown is whole. The groups of
+ * {@link directivesByAuthor} go in their order. In each, a STOP or HOLD goes before any other
+ * directive and newer before older. What does not fit is counted in `omitted` with the
+ * command that lists it.
  *
  * @param projectRoot - Project root.
  * @param holdBytes - Room for STOPs and HOLDs. Other directives never take the total past
@@ -119,7 +155,8 @@ export async function readResumeDirectives(
   projectRoot: string,
   holdBytes = DIRECTIVE_BUDGET_BYTES,
 ): Promise<ResumeDirectives | undefined> {
-  return fitDirectives(await listLeadDirectives(projectRoot), { holdBytes });
+  const all = await listLeadDirectives(projectRoot);
+  return fitDirectives(all, await readLeadAgent(projectRoot), { holdBytes });
 }
 
 /** How much of each directive a read shows, richest first. The text is always whole. */
@@ -130,39 +167,57 @@ export type DirectiveDetail = 'full' | 'id' | 'text';
  * than one size.
  *
  * @param all - Every directive, oldest first.
+ * @param lead - {@link readLeadAgent}.
  * @param fit - Room for STOPs and HOLDs, room for the total once other directives are
  *   added, and which fields each row keeps.
  * @returns The projection, or undefined when no directive was ever recorded.
  */
 export function fitDirectives(
   all: readonly LeadDirective[],
+  lead: string | null,
   fit: { holdBytes: number; otherBytes?: number; detail?: DirectiveDetail },
 ): ResumeDirectives | undefined {
   if (!all.length) return undefined;
   const { holdBytes, otherBytes = DIRECTIVE_BUDGET_BYTES, detail = 'full' } = fit;
-  const rows = boardRows(all).map((row) =>
-    detail === 'full' ? row : { ...(detail === 'id' && { id: row.id }), text: row.text },
-  );
-  const newest = rows.toReversed();
-  const holds = newest.filter((row) => isSessionHold(row.text));
-  const others = newest.filter((row) => !holds.includes(row));
+  const { own, ended, foreign } = directivesByAuthor(all, lead);
   let used = 2;
-  const fitting = (from: typeof rows, limit: number) =>
-    from.filter((row) => {
-      const cost = Buffer.byteLength(JSON.stringify(row)) + 1;
-      if (used + cost > limit) return false;
+  const shown = new Set<LeadDirective>();
+  const add = (from: readonly LeadDirective[], limit: number) => {
+    for (const directive of from.toReversed()) {
+      const cost = Buffer.byteLength(JSON.stringify(boardRow(directive, detail))) + 1;
+      if (used + cost > limit) continue;
       used += cost;
-      return true;
-    });
-  const shown = new Set([...fitting(holds, holdBytes), ...fitting(others, otherBytes)]);
-  const missing = (from: typeof rows) => from.filter((row) => !shown.has(row)).length;
+      shown.add(directive);
+    }
+  };
+  for (const group of [own, ended, foreign]) {
+    add(
+      group.filter((d) => isSessionHold(d.text)),
+      holdBytes,
+    );
+    add(
+      group.filter((d) => !isSessionHold(d.text)),
+      otherBytes,
+    );
+  }
+  const rows = [...own, ...ended, ...foreign];
+  const missing = rows.filter((d) => !shown.has(d));
+  const holds = missing.filter((d) => isSessionHold(d.text));
+  const read = 'cleo session directive list' as const;
   return {
-    current: rows.filter((row) => shown.has(row)),
-    ...(shown.size < rows.length && {
+    current: rows.filter((d) => shown.has(d)).map((d) => boardRow(d, detail)),
+    ...(missing.length && {
       omitted: {
-        holds: missing(holds),
-        others: missing(others),
-        read: 'cleo session directive list',
+        holds: holds.length,
+        others: missing.length - holds.length,
+        read,
+        ...(holds.length && {
+          warning: holdsWarning(
+            holds.length,
+            read,
+            holds.filter((d) => foreign.includes(d)).length,
+          ),
+        }),
       },
     }),
     superseded: all.filter((d) => d.state === 'superseded').length,
