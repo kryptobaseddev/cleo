@@ -4,7 +4,7 @@
  * An explicit export is the only writer; everything else opens a store read-only.
  *
  * Written by hand and checked by reading against the declarations of
- * `@cleocode/akb-core` 0.13.0. That package is not a dependency, because pinning
+ * `@cleocode/akb-core` 0.14.0. That package is not a dependency, because pinning
  * it re-resolved unrelated Zod peers. Check this file again when the pin moves.
  * What an entry holds stays `unknown`: check it where it arrives.
  *
@@ -54,8 +54,10 @@ export interface AkbNewEntry {
 }
 
 /**
- * One change. `base` is the revision it was written for. An update takes no dates:
- * in 0.13.0 a dated one can undo an end date that was set meanwhile (AKB T062).
+ * One change. `base` is the revision it was written for. The pilot needs no
+ * update with dates, and one can undo an end date that was set meanwhile. AKB's
+ * guard against that, `read`, is left out here with the dates. Without it, any
+ * update can bring back an entry that was ended meanwhile (AKB T062).
  */
 export type AkbOp =
   | (AkbNewEntry & { readonly op: 'create' })

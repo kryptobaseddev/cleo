@@ -2,10 +2,10 @@
  * The only way to the vendored AKB engine, for the memory pilot that is off by
  * default. Importing this module does not touch the engine file.
  *
- * The file is `dist/engine-file.js` of `@cleocode/akb-core` 0.13.0, unchanged and
+ * The file is `dist/engine-file.js` of `@cleocode/akb-core` 0.14.0, unchanged and
  * with its licence notices: npm tarball SHA-256
- * aa305deab1325e8f8bb5979074e2319c2da0b4710613bbf8257d5c796750b034, built from
- * commit af155b9c1b1534de1a20a73dd1f1279cbbf7c588.
+ * d1cb4e4a03d5cca8407bd0277fa74e6cc5128096a04823e27dec4d8faeeadb40, built from
+ * commit 07144707c6516627f2ae08195bbad41c74893dee.
  *
  * The engine opens SQLite itself, outside `openCleoDb`, and the database-open
  * lints cannot see that in minified code. A writable open adds tables, and its
@@ -36,7 +36,7 @@ import type {
 } from '@cleocode/contracts/memory/akb-engine.js';
 
 /** Trusted pin, kept in code so that it cannot change together with the file. */
-const SHA256 = '0ec7e6a8110a675a898c7961d0b6bae6391d0debe60c8d477cf19ae415e87693';
+const SHA256 = '9b42c2688165548ae928cdfe0f6da5039715444a81ee9c8e14c74a259e9bae96';
 
 /** The same place from `src` and from `dist`. */
 const FILE = fileURLToPath(new URL('../../../vendor/akb/engine-file.mjs', import.meta.url));
@@ -174,9 +174,9 @@ function locateStore(home: string, path: string, forExport: boolean) {
 }
 
 /**
- * Refuses what the types leave out of an update: in AKB 0.13.0 a dated one can
- * undo an end date that was set meanwhile (AKB T062). Remove this when the
- * pinned engine has the guard, which is in AKB 0.14.0.
+ * Refuses what the types leave out of an update. A dated one can undo an end
+ * date that was set meanwhile, unless it gives the dates it was planned from as
+ * `read` (AKB T062). The pilot needs no dated update, so it takes none.
  */
 function guardUpdates(store: AkbStore, AkbError: VendoredEngine['AkbError']): AkbStore {
   const submit = store.submit.bind(store);
