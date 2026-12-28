@@ -187,6 +187,18 @@ describe('Lifecycle Engine', () => {
     });
   });
 
+  it('rejects unknown gate stages before creating any lifecycle state', async () => {
+    const gate = 'fixture-quality';
+    const pass = await lifecycleGatePass('T501', gate, 'agent-1', undefined, TEST_ROOT);
+    const fail = await lifecycleGateFail('T502', gate, 'Missing findings', TEST_ROOT);
+    for (const result of [pass, fail]) {
+      expect(result.error?.code).toBe('E_INVALID_INPUT');
+      expect(result.error?.message).toContain('research-review');
+      expect(result.error?.message).not.toMatch(/insert into|params:/i);
+    }
+    expect(existsSync(join(TEST_ROOT, '.cleo', 'cleo.db'))).toBe(false);
+  });
+
   describe('lifecycleGatePass', () => {
     it('should mark gate as passed', async () => {
       const result = await lifecycleGatePass(

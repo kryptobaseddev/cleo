@@ -653,7 +653,7 @@ interface EnsureLifecycleContextOptions {
 
 async function ensureLifecycleContext(
   epicId: string,
-  stageName: string,
+  requestedStage: string,
   cwd: string | undefined,
   options: EnsureLifecycleContextOptions,
 ): Promise<{
@@ -661,6 +661,15 @@ async function ensureLifecycleContext(
   pipelineId: string;
   stageId: string;
 }> {
+  // Gate prefixes also allow the cross-cutting contribution stage.
+  const stageName = schema.LIFECYCLE_STAGE_NAMES.find((name) => name === requestedStage);
+  if (!stageName) {
+    throw new CleoError(
+      ExitCode.INVALID_INPUT,
+      'Start the gate name with a lifecycle stage, for example research-review.',
+      { codeName: 'E_INVALID_INPUT' },
+    );
+  }
   const { getDb } = await import('../store/sqlite.js');
   const { eq } = await import('drizzle-orm');
   const db = await getDb(cwd);
@@ -702,13 +711,13 @@ async function ensureLifecycleContext(
     .all();
 
   if (existingStage.length === 0) {
-    const sequence = isValidStage(stageName) ? STAGE_ORDER[stageName as Stage] : 0;
+    const sequence = isValidStage(stageName) ? STAGE_ORDER[stageName] : 0;
     await db
       .insert(schema.lifecycleStages)
       .values({
         id: stageId,
         pipelineId,
-        stageName: stageName as (typeof schema.LIFECYCLE_STAGE_NAMES)[number],
+        stageName,
         status: options.stageStatusOnCreate,
         sequence,
         startedAt: options.now,
