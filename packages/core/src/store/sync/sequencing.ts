@@ -421,6 +421,8 @@ export function markAllSequenced(
 
 /** One sealed, unsequenced local transaction, with its ops (a rebase's unit). */
 export interface UnsequencedTxn extends LocalTxn {
+  /** The frame kind it was sealed under (`write`, `remint`, …). */
+  readonly kind: string;
   /**
    * The transaction only journals rows as they already stood (T15089): a
    * repair diff or rebind reconcile frame (`via` `repair` / `rebind`). An
@@ -466,11 +468,17 @@ export function unsequencedLocalTxns(
 ): UnsequencedTxn[] {
   const txns = db
     .prepare(
-      `SELECT t.txn, t.frame, t.via, t.actor FROM _sync_txn t
+      `SELECT t.txn, t.frame, t.via, t.kind, t.actor FROM _sync_txn t
         WHERE t.state IN ('sealed', 'segmented') AND NOT EXISTS (SELECT 1 FROM _sync_sequenced s WHERE s.txn = t.txn)
         ORDER BY t.local_seq`,
     )
-    .all() as Array<{ txn: string; frame: string | null; via: string; actor: string | null }>;
+    .all() as Array<{
+    txn: string;
+    frame: string | null;
+    via: string;
+    kind: string;
+    actor: string | null;
+  }>;
   const ops = db.prepare('SELECT body FROM _sync_op WHERE txn = ? ORDER BY idx');
   // Every frame's undo position in one pass (T15148): `_sync_undo` has no
   // `txn_local` index, and a lookup per transaction scanned it each time.
@@ -500,6 +508,7 @@ export function unsequencedLocalTxns(
     }
     return {
       ...local,
+      kind: t.kind,
       journalOnly: isJournalVia(t.via) && t.actor !== FK_ORPHANS_ACTOR,
       actor,
       actorOp: actorOpOf(t.actor),

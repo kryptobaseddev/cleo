@@ -290,6 +290,42 @@ fn falls_back_on_structured_or_malformed_acceptance_gates() -> Result<(), Box<dy
 }
 
 #[test]
+fn falls_back_when_the_number_was_two_tasks() -> Result<(), Box<dyn std::error::Error>> {
+    let dir = tempfile::tempdir()?;
+    let cleo_dir = dir.path().join(".cleo");
+    std::fs::create_dir_all(&cleo_dir)?;
+    let db_path = cleo_dir.join("cleo.db");
+    {
+        let conn = seed_migrated_project_db(&db_path)?;
+        conn.execute_batch(
+            "INSERT INTO main.tasks_tasks (id, title, description, status, priority, role, scope, created_at, position_version)
+             VALUES ('T1', 'Kept it', '', 'pending', 'medium', 'work', 'feature', '2026-12-21T00:00:00.000Z', 0);
+             INSERT INTO main.tasks_display_id_aliases (uid, entity_table, display_id, entity_uid, reason, created_at)
+             VALUES ('alias-1', 'tasks_tasks', 'T1', 'other-task', 'collision-remint', '2026-12-21T00:00:00.000Z');",
+        )?;
+    }
+    let store = ProjectStore::open_readonly(&db_path)?;
+    let err = execute_show_with_env(
+        &store,
+        &ShowRequest {
+            raw_task_id: "T1",
+            full: false,
+            field_pointer: None,
+            project_root_display: Some("~/fixture"),
+            cleo_dir: &cleo_dir,
+            caller_worktree_root: None,
+        },
+        |_| None,
+    )
+    .err();
+    assert!(matches!(
+        err,
+        Some(StoreError::Unsupported("sync-number-collision"))
+    ));
+    Ok(())
+}
+
+#[test]
 fn terminal_binding_precedence_and_fallbacks_match_node() -> Result<(), Box<dyn std::error::Error>>
 {
     let dir = tempfile::tempdir()?;

@@ -158,6 +158,17 @@ export async function showTask(
     });
   }
 
+  // This device's own task of that number, taken out by a sync until it gets a new one.
+  const held = await findHeldTask(taskId, cwd);
+  if (held) {
+    pushWarning({
+      // @sync-invariant none:local-only advisory read-path warning; show writes nothing
+      code: 'W_TASK_HELD',
+      severity: 'warn',
+      message: `This device also made a task ${taskId}, "${String(held.values.title ?? '')}". Sync holds it until it gets a new number; nothing is lost. Run cleo cloud sync.`,
+    });
+  }
+
   const detail: TaskDetail = { ...task, isArchived };
 
   // T10508 — hydrate AC rows from the new task_acceptance_criteria table.

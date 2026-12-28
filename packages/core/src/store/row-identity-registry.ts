@@ -1339,6 +1339,13 @@ export const DISPLAY_KEYS: Readonly<Record<string, DisplayKeyTable>> = {
 };
 
 /**
+ * What an own row carries behind its number while a row that won the number
+ * holds it (T16060): `T005~held`. It lasts from the apply that places the row
+ * to the re-mint right after it, or to a later sync when that one is cut off.
+ */
+export const HELD_KEY_SUFFIX = '~held';
+
+/**
  * The counter display-key column of `table`, or null when its key is not a
  * counter (T13405).
  *

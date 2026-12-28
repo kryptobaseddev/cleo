@@ -26,6 +26,7 @@ import {
   getDualScopeNativeDb,
   openDualScopeDbAtPath,
 } from '../../../dual-scope-db.js';
+import { advanceTaskIdSequence } from '../../../sqlite-data-accessor.js';
 import { finishCaptureFrame, openCaptureFrame, setCaptureEnabled } from '../../capture.js';
 import { listConflicts } from '../../conflicts.js';
 import { setSyncFlag } from '../../flags.js';
@@ -253,10 +254,25 @@ const state = (d: Device) => ({
   ),
 });
 
+/** Every device has the same rows, and nothing waits or is held. */
+function converged(devices: readonly Device[]): void {
+  for (const d of devices) {
+    expect(state(d), 'the devices differ').toEqual(state(devices[0] as Device));
+    expect(listHeldOps(d.db), 'an own write is held').toEqual([]);
+    expect(
+      all(d, "SELECT status, reason FROM _sync_inbox WHERE status NOT IN ('applied', 'conflict')"),
+      'a transaction waits',
+    ).toEqual([]);
+    expect(listConflicts(d.db, { open: true }).filter((c) => c.kind === 'key-collision')).toEqual(
+      [],
+    );
+  }
+}
+
 function settled(devices: readonly Device[], titles: readonly string[], winner: string): void {
+  converged(devices);
   for (const d of devices) {
     const got = state(d);
-    expect(got, 'the devices differ').toEqual(state(devices[0] as Device));
     expect(got.tasks.map((t) => t.title)).toEqual([...titles].sort());
     expect(new Set(got.tasks.map((t) => t.id)).size).toBe(titles.length);
     expect(got.tasks.find((t) => t.id === 'T002')?.title, 'the smaller fingerprint keeps it').toBe(
@@ -268,14 +284,6 @@ function settled(devices: readonly Device[], titles: readonly string[], winner: 
     );
     expect(got.places.map((p) => p.title)).toEqual([...titles].sort());
     expect(got.places.map((p) => p.ordinal).sort()).toEqual(titles.map((_, i) => i + 1));
-    expect(listHeldOps(d.db), 'an own write is held').toEqual([]);
-    expect(
-      all(d, "SELECT status, reason FROM _sync_inbox WHERE status NOT IN ('applied', 'conflict')"),
-      'a transaction waits',
-    ).toEqual([]);
-    expect(listConflicts(d.db, { open: true }).filter((c) => c.kind === 'key-collision')).toEqual(
-      [],
-    );
   }
 }
 
@@ -319,6 +327,76 @@ describe('devices that allocated the same T number offline (T16060)', () => {
     });
   }
 
+  for (const order of [
+    [0, 1],
+    [1, 0],
+  ]) {
+    it(`children with different numbers take the same place, order ${order.join('-')}: both stay`, async () => {
+      const devices = (await shared('a', 'b')) as [Device, Device];
+      await addChild(devices[0], 'alpha');
+      advanceTaskIdSequence(devices[1].db, 1);
+      await addChild(devices[1], 'beta', 'T003');
+      for (let round = 0; round < 3; round++) for (const i of order) sync(devices[i] as Device);
+      settled(devices, ['alpha', 'beta'], 'alpha');
+      const segments = published.length;
+      for (const d of devices) sync(d);
+      expect(published.length).toBe(segments);
+    });
+
+    it(`a lost number and a lost place together, order ${order.join('-')}: all tasks stay`, async () => {
+      const devices = (await shared('a', 'b')) as [Device, Device];
+      const [a, b] = devices;
+      const top = await addTask(
+        {
+          title: 'top',
+          description: 'A task of its own under no parent',
+          type: 'epic',
+          skipContainmentInvariant: true,
+        },
+        a.root,
+      );
+      expect(top.task.id).toBe('T002');
+      await addChild(a, 'gamma', 'T003');
+      await addChild(b, 'beta');
+      for (let round = 0; round < 4; round++) for (const i of order) sync(devices[i] as Device);
+      converged(devices);
+      for (const d of devices) {
+        const got = state(d);
+        expect(got.tasks.map((t) => [t.title, t.parent_id])).toEqual([
+          ['beta', 'T001'],
+          ['gamma', 'T001'],
+          ['top', null],
+        ]);
+        expect(new Set(got.tasks.map((t) => t.id)).size).toBe(3);
+        expect(got.places.map((p) => p.title)).toEqual(['beta', 'gamma']);
+        expect(got.places.map((p) => p.ordinal).sort()).toEqual([1, 2]);
+      }
+    });
+  }
+
+  it('a later write to a shared row wins although an earlier one of that device waited', async () => {
+    const [a, b] = (await shared('a', 'b')) as [Device, Device];
+    const fa = await addChild(a, 'alpha');
+    const fb = await addChild(b, 'beta');
+    const [win, lose] = fa < fb ? [a, b] : [b, a];
+    // The first write waits with an insert whose number is taken; the second does not.
+    write(
+      lose,
+      `INSERT INTO tasks_tasks (id, title, type, status, priority, parent_id) VALUES ('T003', 'delta', 'task', 'pending', 'medium', 'T001');
+       UPDATE tasks_tasks SET status = 'active', priority = 'high' WHERE id = 'T001'`,
+    );
+    write(lose, "UPDATE tasks_tasks SET status = 'blocked', priority = 'low' WHERE id = 'T001'");
+    await addChild(win, 'gamma', 'T003');
+    for (let round = 0; round < 4; round++) for (const d of [lose, win]) sync(d);
+    for (const d of [a, b]) {
+      expect(all(d, "SELECT status, priority FROM tasks_tasks WHERE id = 'T001'")).toEqual([
+        { status: 'blocked', priority: 'low' },
+      ]);
+      expect(state(d).tasks.map((t) => t.title)).toEqual(['alpha', 'beta', 'delta', 'gamma']);
+    }
+    converged([a, b]);
+  });
+
   it('what is written to the task before the first sync follows it to its new number', async () => {
     const [a, b] = (await shared('a', 'b')) as [Device, Device];
     const fa = await addChild(a, 'alpha');
@@ -328,6 +406,7 @@ describe('devices that allocated the same T number offline (T16060)', () => {
     write(
       lose,
       `INSERT INTO tasks_task_relations (task_id, related_to, relation_type) VALUES ('T003', 'T002', 'related');
+       INSERT INTO brain_page_edges (from_id, to_id, edge_type) VALUES ('task:T003', 'task:T002', 'relates');
        UPDATE tasks_tasks SET notes_json = '["a note"]' WHERE id = 'T002'`,
     );
     for (let round = 0; round < 3; round++) for (const d of [win, lose]) sync(d);
@@ -340,6 +419,13 @@ describe('devices that allocated the same T number offline (T16060)', () => {
              JOIN tasks_tasks t ON t.id = r.related_to WHERE r.task_id = 'T003'`,
         ),
       ).toEqual([{ title, notes: '["a note"]' }]);
+      expect(
+        all(
+          d,
+          `SELECT t.title FROM brain_page_edges e JOIN tasks_tasks t ON e.to_id = 'task:' || t.id
+            WHERE e.from_id = 'task:T003' AND e.edge_type = 'relates'`,
+        ),
+      ).toEqual([{ title }]);
     }
   });
 
@@ -371,7 +457,8 @@ describe('devices that allocated the same T number offline (T16060)', () => {
       'decision',
       (text: string, i: number) =>
         `INSERT INTO brain_decisions (id, type, decision, rationale, confidence, created_at)
-           VALUES ('D001', 'technical', '${text}', 'why', 'high', '2026-09-01 09:00:0${i}')`,
+           VALUES ('D001', 'technical', '${text}', 'why', 'high', '2026-09-01 09:00:0${i}');
+         INSERT INTO brain_page_edges (from_id, to_id, edge_type) VALUES ('decision:D001', 'doc:${text}', 'cites')`,
     ],
     [
       'brain_sticky_notes',
@@ -399,6 +486,16 @@ describe('devices that allocated the same T number offline (T16060)', () => {
           expect(rowsOf(d)).toEqual(rowsOf(devices[0] as Device));
           expect(rowsOf(d).map((r) => r.text)).toEqual(['row 0', 'row 1', 'row 2']);
           expect(new Set(rowsOf(d).map((r) => r.id)).size).toBe(3);
+          if (table === 'brain_decisions') {
+            expect(
+              all(
+                d,
+                `SELECT r.decision AS text, e.to_id AS cites FROM brain_page_edges e
+                   JOIN brain_decisions r ON e.from_id = 'decision:' || r.id ORDER BY r.decision`,
+              ),
+              'an edge names another decision',
+            ).toEqual([0, 1, 2].map((i) => ({ text: `row ${i}`, cites: `doc:row ${i}` })));
+          }
           expect(listHeldOps(d.db)).toEqual([]);
           expect(listConflicts(d.db, { open: true })).toEqual([]);
         }
@@ -468,7 +565,7 @@ describe('a store an earlier release left stuck recovers on its next syncs (T160
     push(lose);
     strand(lose);
     expect(await briefed()).toEqual([
-      `W_SYNC_NUMBERS: T002 "${title}" from this device is held by sync and not listed (UNIQUE constraint failed: tasks_tasks.id); nothing is lost. Run cleo cloud sync, then cleo cloud conflicts if it stays.`,
+      `W_SYNC_NUMBERS: T002 "${title}" from this device is held by sync (UNIQUE constraint failed: tasks_tasks.id); nothing is lost. Run cleo cloud sync, then cleo cloud conflicts if it stays.`,
     ]);
     await expect(showTask('T002', lose.root)).rejects.toMatchObject({
       codeName: 'E_SYNC_HELD',
@@ -492,6 +589,48 @@ describe('a store an earlier release left stuck recovers on its next syncs (T160
       `Two devices had both used T002: the other task is now ${moved}.`,
     ]);
     expect(await warned(moved)).toEqual([]);
+  });
+
+  it('briefing and show name the own task while the other one has its number', async () => {
+    const [a, b] = (await shared('a', 'b')) as [Device, Device];
+    const fa = await addChild(a, 'alpha');
+    const fb = await addChild(b, 'beta');
+    const [win, lose, title] = fa < fb ? [a, b, 'beta'] : [b, a, 'alpha'];
+    writeFileSync(join(lose.root, '.cleo', 'nexus-link.json'), '{"version":1,"links":{}}');
+    push(win);
+    push(lose);
+    const stop = (when: string): void => {
+      lose.db.exec('DROP TRIGGER IF EXISTS test_stop');
+      if (when) {
+        lose.db.exec(
+          `CREATE TRIGGER test_stop BEFORE ${when} BEGIN SELECT RAISE(ABORT, 'cut off'); END`,
+        );
+      }
+    };
+    // Held: an earlier release left it out while the other task arrived.
+    strand(lose);
+    stop("INSERT ON tasks_tasks WHEN NEW.id LIKE '%~held'");
+    pull(lose);
+    drainWarnings();
+    expect((await showTask('T002', lose.root)).title).not.toBe(title);
+    expect(
+      (drainWarnings() ?? []).filter((w) => w.code === 'W_TASK_HELD').map((w) => w.message),
+    ).toEqual([
+      `This device also made a task T002, "${title}". Sync holds it until it gets a new number; nothing is lost. Run cleo cloud sync.`,
+    ]);
+    // Placed, but the sync was cut off before the new number.
+    stop("UPDATE OF id ON tasks_tasks WHEN OLD.id LIKE '%~held'");
+    expect(() => pull(lose)).toThrow('cut off');
+    expect(
+      ((await computeBriefing(lose.root)).warnings ?? []).filter((l) =>
+        l.startsWith('W_SYNC_NUMBERS'),
+      ),
+    ).toEqual([
+      `W_SYNC_NUMBERS: T002 "${title}" from this device is held by sync (another device has its number, it gets a new one); nothing is lost. Run cleo cloud sync, then cleo cloud conflicts if it stays.`,
+    ]);
+    stop('');
+    for (let round = 0; round < 3; round++) for (const d of [win, lose]) sync(d);
+    settled([a, b], ['alpha', 'beta'], win === a ? 'alpha' : 'beta');
   });
 
   it('a re-mint sealed with a criterion moving from no task never empties it', async () => {

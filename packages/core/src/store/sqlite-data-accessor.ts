@@ -686,6 +686,35 @@ export function rederiveAcIdsNative(
 }
 
 /**
+ * Move a criterion to the next free place on its task (T16060): above every
+ * place taken there and in `taken`.
+ *
+ * @param nativeDb - The project `cleo.db` handle, inside the caller's transaction.
+ * @param uid - The criterion.
+ * @param taken - Places other devices' waiting criteria take on the task.
+ * @returns The new place.
+ * @task T16060
+ * @sync-side-effect identity.local-minting a criterion that lost its place to another device's takes the next one (T16060)
+ */
+export function moveAcOrdinalNative(
+  nativeDb: DatabaseSync,
+  uid: string,
+  taken: readonly number[],
+): number {
+  const { top } = nativeDb
+    .prepare(
+      `SELECT max(o.ordinal) AS top FROM main.tasks_task_acceptance_criteria o
+        WHERE o.task_id = (SELECT task_id FROM main.tasks_task_acceptance_criteria WHERE uid = ?)`,
+    )
+    .get(uid) as { top: number | null };
+  const next = taken.reduce((a, b) => Math.max(a, b), Math.max(0, top ?? 0)) + 1;
+  nativeDb
+    .prepare('UPDATE main.tasks_task_acceptance_criteria SET ordinal = ? WHERE uid = ?')
+    .run(next, uid);
+  return next;
+}
+
+/**
  * Give a renumbered child's criterion on its parent the next free place when
  * another child's criterion takes its place (T16060). Two devices that each add
  * a child to one parent offline give both criteria the same ordinal, which is
@@ -696,7 +725,6 @@ export function rederiveAcIdsNative(
  * @param taken - Ordinals other devices' waiting criteria take on a parent, by its uid.
  * @returns Rows moved.
  * @task T16060
- * @sync-side-effect identity.local-minting the re-mint of a colliding task number moves its criterion on the parent (T16060)
  */
 export function moveChildAcOrdinalNative(
   nativeDb: DatabaseSync,
@@ -706,14 +734,13 @@ export function moveChildAcOrdinalNative(
   if (!hasMainColumn(nativeDb, 'tasks_task_acceptance_criteria', 'source_key')) return 0;
   const rows = nativeDb
     .prepare(
-      `SELECT c.uid, c.ordinal, c.task_id AS parent, t.uid AS parentUid
+      `SELECT c.uid, c.ordinal, t.uid AS parentUid
          FROM main.tasks_task_acceptance_criteria c JOIN main.tasks_tasks t ON t.id = c.task_id
         WHERE c.source_key = ?`,
     )
     .all(`child:${childId}`) as Array<{
     uid: string;
     ordinal: number;
-    parent: string;
     parentUid: string;
   }>;
   let moved = 0;
@@ -721,16 +748,8 @@ export function moveChildAcOrdinalNative(
     const others = taken(row.parentUid);
     // A negative ordinal is a place already lost, parked by the sync replay.
     if (row.ordinal > 0 && !others.includes(row.ordinal)) continue;
-    const { top } = nativeDb
-      .prepare(
-        'SELECT max(ordinal) AS top FROM main.tasks_task_acceptance_criteria WHERE task_id = ?',
-      )
-      .get(row.parent) as { top: number };
-    moved += Number(
-      nativeDb
-        .prepare('UPDATE main.tasks_task_acceptance_criteria SET ordinal = ? WHERE uid = ?')
-        .run(Math.max(0, top, ...others) + 1, row.uid).changes,
-    );
+    moveAcOrdinalNative(nativeDb, row.uid, others);
+    moved++;
   }
   return moved;
 }
@@ -1316,6 +1335,7 @@ export function renameBrainDisplayKeyNative(
  * @param toId - Its new key.
  * @param onlyOrigin - Limit edges and atoms to those this replica wrote.
  * @param renameNode - Rename the decision's page node (default: when unlimited).
+ * @param before - Limit edges and atoms to those written before this time (epoch ms).
  * @returns Rows changed per `table.column`.
  * @sync-side-effect identity.local-minting the re-mint of a colliding counter key renames its local references (T13405)
  * @task T13405
@@ -1326,16 +1346,17 @@ export function repointDecisionReferencesNative(
   toId: string,
   onlyOrigin?: string,
   renameNode: boolean = onlyOrigin === undefined,
+  before?: number,
 ): Record<string, number> {
   const oldNode = `decision:${fromId}`;
   const newNode = `decision:${toId}`;
-  const out = repointPageNodeNative(nativeDb, oldNode, newNode, onlyOrigin, renameNode);
+  const out = repointPageNodeNative(nativeDb, oldNode, newNode, onlyOrigin, renameNode, before);
   if (hasMainColumn(nativeDb, 'tasks_tasks', 'verification_json')) {
     const atom = new RegExp(
       `decision:${fromId.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}(?![\\w-])`,
       'g',
     );
-    const mine = writtenBy(onlyOrigin, 'tasks_tasks', 'verification_json');
+    const mine = writtenBy(onlyOrigin, 'tasks_tasks', 'verification_json', before);
     const rows = nativeDb
       .prepare(
         `SELECT rowid AS rid, verification_json AS v FROM main.tasks_tasks WHERE instr(verification_json, ?) > 0${mine.sql}`,
@@ -1360,18 +1381,23 @@ export function repointDecisionReferencesNative(
  * (`fhlc` entry, else the row HLC), never the row's newest origin, which a
  * later edit of another column moves. A row with no sync meta was never
  * replicated, so it is local text. The HLC wire form is
- * `PPPPPPPPPPPPP-CCCCCC-<replica>`: the replica starts at 22.
+ * `PPPPPPPPPPPPP-CCCCCC-<replica>`: the replica starts at 22. With `before`
+ * (epoch ms), only writes known to be older (T16060).
  */
 function writtenBy(
   origin: string | undefined,
   tbl: string,
   col: string,
+  before?: number,
 ): { sql: string; args: string[] } {
-  return origin === undefined
-    ? { sql: '', args: [] }
+  if (origin === undefined) return { sql: '', args: [] };
+  const hlc = `(SELECT coalesce(json_extract(m.fhlc, '$.${col}'), m.hlc) FROM main._sync_row_meta m WHERE m.tbl = '${tbl}' AND m.uid = main.${tbl}.uid)`;
+  const own = { sql: ` AND coalesce(substr(${hlc}, 22), ?) = ?`, args: [origin, origin] };
+  return before === undefined
+    ? own
     : {
-        sql: ` AND coalesce((SELECT substr(coalesce(json_extract(m.fhlc, '$.${col}'), m.hlc), 22) FROM main._sync_row_meta m WHERE m.tbl = '${tbl}' AND m.uid = main.${tbl}.uid), ?) = ?`,
-        args: [origin, origin],
+        sql: `${own.sql} AND substr(${hlc}, 1, 13) < ?`,
+        args: [...own.args, String(before).padStart(13, '0')],
       };
 }
 
@@ -1385,6 +1411,7 @@ function writtenBy(
  * @param newNode - Its new id.
  * @param onlyOrigin - Limit edges to those this replica wrote.
  * @param renameNode - Rename the node itself (default: when unlimited).
+ * @param before - Limit edges to those written before this time (epoch ms).
  * @returns Rows changed per `table.column`.
  * @sync-side-effect identity.local-minting the re-mint of a colliding counter key renames its graph node (T16060)
  * @task T16060
@@ -1395,6 +1422,7 @@ export function repointPageNodeNative(
   newNode: string,
   onlyOrigin?: string,
   renameNode: boolean = onlyOrigin === undefined,
+  before?: number,
 ): Record<string, number> {
   const out: Record<string, number> = {};
   const add = (key: string, n: number): void => {
@@ -1421,7 +1449,7 @@ export function repointPageNodeNative(
     const list = cols.map(quoteIdent).join(', ');
     // The key columns are identity (no field HLC); created_at is written once,
     // at the edge's birth, so its field HLC names the edge's writer.
-    const mine = writtenBy(onlyOrigin, 'brain_page_edges', 'created_at');
+    const mine = writtenBy(onlyOrigin, 'brain_page_edges', 'created_at', before);
     for (const col of ['from_id', 'to_id']) {
       const values = cols.map((c) => (c === col ? '?' : quoteIdent(c))).join(', ');
       // The natural uid is a function of the raw key: a new key is a new row.

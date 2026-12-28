@@ -10,7 +10,12 @@
 import type { DatabaseSync } from 'node:sqlite';
 import type { CloudNumberReport } from '@cleocode/contracts';
 import type { LedgerOp } from '@cleocode/contracts/ledger';
-import { displayKeyColumn, UID_COLUMN } from '../row-identity-registry.js';
+import {
+  DISPLAY_KEYS,
+  displayKeyColumn,
+  HELD_KEY_SUFFIX,
+  UID_COLUMN,
+} from '../row-identity-registry.js';
 import { listHeldOps } from './held.js';
 import { stagedTxns } from './inbox.js';
 import { hasTable } from './schema.js';
@@ -28,8 +33,8 @@ function numbered(op: LedgerOp | undefined): { id: string; title: string | null 
 
 /**
  * The rows of a store that took a new number since `since`, on any device,
- * and those that wait: an own row a sync holds, and an incoming row whose
- * number a row here has.
+ * and those that wait: an own row a sync holds or has not renumbered yet, and
+ * an incoming row whose number, or another key it brings, a row here has.
  *
  * @param db - The store.
  * @param since - Only new numbers given at or after this time (ISO).
@@ -66,20 +71,39 @@ export function numberReport(db: DatabaseSync, since: string): CloudNumberReport
     const item = numbered(row ? (JSON.parse(row.body) as LedgerOp) : undefined);
     if (item) out.waiting.push({ ...item, own: true, reason: h.reason });
   }
+  for (const [table, { column }] of Object.entries(DISPLAY_KEYS)) {
+    if (!hasTable(db, table)) continue;
+    const rows = db
+      .prepare(
+        `SELECT "${column}" AS id${table === 'tasks_tasks' ? ', title' : ''} FROM main."${table}" WHERE substr("${column}", -${HELD_KEY_SUFFIX.length}) = ?`,
+      )
+      .all(HELD_KEY_SUFFIX) as Array<{ id: string; title?: string }>;
+    for (const r of rows) {
+      out.waiting.push({
+        id: r.id.slice(0, -HELD_KEY_SUFFIX.length),
+        title: r.title ?? null,
+        own: true,
+        reason: 'another device has its number, it gets a new one',
+      });
+    }
+  }
   if (!hasTable(db, '_sync_conflict') || !hasTable(db, '_sync_inbox')) return out;
   const open = db
     .prepare(
-      `SELECT stream, seq, txn_idx AS txnIdx, op_idx AS opIdx FROM _sync_conflict
-        WHERE kind = 'key-collision' AND resolved_at IS NULL ORDER BY id`,
+      `SELECT stream, seq, txn_idx AS txnIdx, min(op_idx) AS opIdx FROM _sync_conflict
+        WHERE kind = 'key-collision' AND resolved_at IS NULL
+        GROUP BY stream, seq, txn_idx ORDER BY min(id)`,
     )
     .all() as Array<{ stream: string; seq: number; txnIdx: number; opIdx: number }>;
   for (const stream of new Set(open.map((c) => c.stream))) {
     const staged = stagedTxns(db, stream);
     for (const c of open.filter((o) => o.stream === stream)) {
       const st = staged.find((s) => s.key.seq === c.seq && s.key.txnIdx === c.txnIdx);
-      const item = numbered(st?.txn.ops[c.opIdx]);
+      const number = numbered(st?.txn.ops[c.opIdx]);
+      const item = number ?? st?.txn.ops.map(numbered).find((n) => n !== null);
       if (item) {
-        out.waiting.push({ ...item, own: false, reason: 'its number is taken on this device' });
+        const reason = `its ${number ? 'number' : 'place on its parent'} is taken on this device`;
+        out.waiting.push({ ...item, own: false, reason });
       }
     }
   }
@@ -100,8 +124,8 @@ export function numberReportLines(report: CloudNumberReport): string[] {
     ),
     ...report.waiting.map((w) =>
       w.own
-        ? `${name(w.id, w.title)} from this device is held by sync and not listed (${w.reason || 'the stream refused it'}); nothing is lost. Run cleo cloud sync, then cleo cloud conflicts if it stays.`
-        : `${name(w.id, w.title)} from another device waits: ${w.reason}. It arrives under a new number once that device syncs.`,
+        ? `${name(w.id, w.title)} from this device is held by sync (${w.reason || 'the stream refused it'}); nothing is lost. Run cleo cloud sync, then cleo cloud conflicts if it stays.`
+        : `${name(w.id, w.title)} from another device waits: ${w.reason}. It arrives once that device syncs.`,
     ),
   ];
 }

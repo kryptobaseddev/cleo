@@ -35,11 +35,13 @@ import {
   DISPLAY_KEYS,
   type DisplayKeyTable,
   displayKeyColumn,
+  HELD_KEY_SUFFIX,
   rowIdentitySpec,
   UID_COLUMN,
 } from '../row-identity-registry.js';
 import {
   advanceTaskIdSequence,
+  moveAcOrdinalNative,
   moveChildAcOrdinalNative,
   renameBrainDisplayKeyNative,
   renameTaskDisplayIdNative,
@@ -218,7 +220,8 @@ export function settleLostUidCollisions(db: DatabaseSync, opts: SettleOptions): 
  * here (`key-collision`); the greater birth fingerprint loses, as for uids.
  * Its origin gives it the next free key in a local `remint` frame, so the
  * held insert places on the next pass and every receiver folds the rename
- * into the insert it holds ({@link foldDisplayRemints}).
+ * into the insert it holds ({@link foldDisplayRemints}). A criterion's place on
+ * its task is settled the same way (T16060, {@link placeClash}).
  *
  * Driven by the open conflicts, not by the uid re-key: a re-mint that fails
  * (a kill, `SQLITE_BUSY`) leaves the conflict open, and the next apply re-mints
@@ -238,14 +241,11 @@ export function remintLostKeyCollisions(db: DatabaseSync, opts: SettleOptions): 
     )
     .all(opts.stream) as Array<{ seq: number; txnIdx: number; opIdx: number; tbl: string }>;
   const out: DisplayRemint[] = [];
-  const remint = (table: string, uid: string, fp: string): void => {
+  const settle = (move: () => DisplayRemint | null): void => {
     db.exec('BEGIN IMMEDIATE');
     try {
       const frame = openCaptureFrame(db, 'remint', null);
-      const done = remintDisplayKey(db, opts.scope, table, uid, fp, {
-        stream: opts.stream,
-        origin: opts.replica,
-      });
+      const done = move();
       finishCaptureFrame(db, frame);
       db.exec('COMMIT');
       if (done) out.push(done);
@@ -254,6 +254,13 @@ export function remintLostKeyCollisions(db: DatabaseSync, opts: SettleOptions): 
       throw err;
     }
   };
+  const remint = (table: string, uid: string, fp: string): void =>
+    settle(() =>
+      remintDisplayKey(db, opts.scope, table, uid, fp, {
+        stream: opts.stream,
+        origin: opts.replica,
+      }),
+    );
   // An own loser placed under a held key takes its number now (T16060).
   for (const [table, spec] of Object.entries(DISPLAY_KEYS)) {
     if (!hasTable(db, table)) continue;
@@ -264,15 +271,36 @@ export function remintLostKeyCollisions(db: DatabaseSync, opts: SettleOptions): 
       .all(HELD_KEY_SUFFIX) as Array<{ uid: string; fp: string }>;
     for (const r of held) remint(table, r.uid, r.fp);
   }
+  // So does an own criterion parked off the place it lost.
+  if (hasTable(db, CRITERIA)) {
+    const parked = db
+      .prepare(`SELECT uid, birth_fp AS fp FROM main.${CRITERIA} WHERE ordinal < 0`)
+      .all() as Array<{ uid: string; fp: string | null }>;
+    for (const r of parked) {
+      if (r.fp && authoredFpHere(db, CRITERIA, r.fp, opts.replica)) {
+        settle(() => moveCriterion(db, r.uid, opts.stream));
+      }
+    }
+  }
   // Read under the keys the ops would take here: a rename can collide too.
   const defs = (table: string) => captureTableDef(db, opts.scope, table) ?? null;
   const staged = open.length > 0 ? foldDisplayRemints(db, stagedTxns(db, opts.stream), defs) : [];
   for (const c of open) {
     const col = displayKeyColumn(c.tbl);
-    if (!col) continue;
-    const op = staged.find((s) => s.key.seq === c.seq && s.key.txnIdx === c.txnIdx)?.txn.ops[
-      c.opIdx
-    ];
+    if (!col && c.tbl !== CRITERIA) continue;
+    const st = staged.find((s) => s.key.seq === c.seq && s.key.txnIdx === c.txnIdx);
+    const op = st?.txn.ops[c.opIdx];
+    if (!col) {
+      // A criterion under another's id is no question of its place.
+      if (!st || !op || foreignKeyHolder(db, op) !== null) continue;
+      const uid = placeClash(db, op, st.txn);
+      const loser = uid === null ? null : placeOf(db, uid);
+      const winnerFp = op.bfp ?? placeOf(db, op.u)?.fp;
+      if (!loser?.fp || !winnerFp || !(winnerFp < loser.fp)) continue;
+      if (!authoredFpHere(db, CRITERIA, loser.fp, opts.replica)) continue;
+      settle(() => moveCriterion(db, loser.uid, opts.stream));
+      continue;
+    }
     const key = op?.a?.[col];
     if (!op?.bfp || typeof key !== 'string') continue;
     const holder = db
@@ -424,13 +452,6 @@ export function announcePlacedRekeys(
 /** A value an op carries in `a`. */
 type OpValue = NonNullable<LedgerOp['a']>[string];
 
-/**
- * What an own row carries behind its number while a row that won the number
- * holds it (T16060): `T005~held`. It lasts from the apply that places the row
- * to the re-mint right after it, or to the next sync when that one is cut off.
- */
-const HELD_KEY_SUFFIX = '~held';
-
 /** Page-node kinds named after a counter key, and the table of that key. */
 const NODE_KINDS: Readonly<Record<string, string>> = {
   task: 'tasks_tasks',
@@ -452,18 +473,128 @@ export function foldKeyColumn(table: string): string | null {
     : displayKeyColumn(table);
 }
 
+/** The table whose rows hold a place, unique per task, beside their own key. */
+const CRITERIA = 'tasks_task_acceptance_criteria';
+
+/** A criterion and the place it holds on its task (T16060). */
+export interface CriterionPlace {
+  readonly uid: string;
+  /** The task's uid. */
+  readonly parent: string;
+  readonly ordinal: number;
+  /** Whether it stands for a child task: `cleo add` places it, no person does. */
+  readonly child: boolean;
+  readonly fp: string | null;
+}
+
+const PLACE = `SELECT c.uid, t.uid AS parent, c.ordinal, c.kind = 'child_task' AS child, c.birth_fp AS fp
+  FROM main.${CRITERIA} c JOIN main.tasks_tasks t ON t.id = c.task_id`;
+
+type PlaceRow = Omit<CriterionPlace, 'child'> & { child: number };
+
+/** The place the live criterion `uid` holds, or null. */
+function placeOf(db: DatabaseSync, uid: string): CriterionPlace | null {
+  const row = db.prepare(`${PLACE} WHERE c.uid = ?`).get(uid) as PlaceRow | undefined;
+  return row ? { ...row, child: row.child === 1 } : null;
+}
+
+/** Map key of a place. */
+const placeKey = (at: { readonly parent: string; readonly ordinal: number }): string =>
+  `${at.parent}\u0000${at.ordinal}`;
+
 /**
- * Whether a transaction moves a row to another counter key: an origin's
- * re-mint. Its number was allocated above every key the store had seen, so it
- * is never taken back by a rewind (T16060).
+ * The places the criteria `ops` write hold here, by {@link placeKey}: what a
+ * rewind of those ops keeps a claim on.
  *
- * @param ops - The transaction's ops.
+ * @param db - The store, before the rewind.
+ * @param ops - The ops about to be rewound.
+ * @returns The places.
+ */
+export function placeClaims(
+  db: DatabaseSync,
+  ops: readonly LedgerOp[],
+): ReadonlyMap<string, CriterionPlace> {
+  return new Map(
+    ops.flatMap((op) => {
+      const at = op.t === CRITERIA ? placeOf(db, op.u) : null;
+      return at ? [[placeKey(at), at] as const] : [];
+    }),
+  );
+}
+
+/**
+ * The criterion that holds the place `op` gives its own, or null (T16060).
+ * Two devices that each add a child to one task offline take the same place;
+ * the later insert waits like one whose number is taken, instead of being
+ * voided by the UNIQUE index. A clash between two written criteria is an edit
+ * conflict and stays one, unless a re-mint made the move.
+ *
+ * @param db - The store.
+ * @param op - An insert or update.
+ * @param txn - Its transaction: a holder it moves or deletes is not in the way.
+ * @param claims - Places of own rows a rewind took out for now.
+ * @returns The holder's uid, or null.
+ */
+export function placeClash(
+  db: DatabaseSync,
+  op: LedgerOp,
+  txn: { readonly kind: string; readonly ops: readonly LedgerOp[] },
+  claims?: ReadonlyMap<string, CriterionPlace>,
+): string | null {
+  const ordinal = op.a?.ordinal;
+  if (op.t !== CRITERIA || (op.o !== 'I' && op.o !== 'U') || typeof ordinal !== 'number') {
+    return null;
+  }
+  const own = placeOf(db, op.u);
+  const parent = op.a?.task_id ?? own?.parent;
+  if (typeof parent !== 'string') return null;
+  const live = db
+    .prepare(`${PLACE} WHERE t.uid = ? AND c.ordinal = ? AND c.uid <> ?`)
+    .get(parent, ordinal, op.u) as PlaceRow | undefined;
+  const holder = live
+    ? { uid: live.uid, child: live.child === 1 }
+    : claims?.get(placeKey({ parent, ordinal }));
+  if (!holder || holder.uid === op.u) return null;
+  const child = op.a?.kind === undefined ? own?.child : op.a.kind === 'child_task';
+  if (!child && !holder.child && txn.kind !== 'remint') return null;
+  const leaves = txn.ops.some(
+    (o) =>
+      o.t === CRITERIA && o.u === holder.uid && (o.o === 'D' || typeof o.a?.ordinal === 'number'),
+  );
+  return leaves ? null : holder.uid;
+}
+
+/** ORIGIN ONLY: move a criterion that lost its place to the next free one. */
+function moveCriterion(db: DatabaseSync, uid: string, stream: string): DisplayRemint | null {
+  const at = placeOf(db, uid);
+  if (!at) return null;
+  const to = moveAcOrdinalNative(db, uid, stagedPlaces(db, stream, at.parent));
+  return {
+    table: CRITERIA,
+    uid,
+    fromKey: String(at.ordinal),
+    toKey: String(to),
+    rewritten: { [`${CRITERIA}.ordinal`]: 1 },
+  };
+}
+
+/**
+ * Whether a transaction moves a row to another counter key, or a criterion
+ * off a place it lost: an origin's re-mint. The new key was allocated above
+ * every key the store had seen, so it is never taken back by a rewind (T16060).
+ *
+ * @param txn - The transaction's kind and ops.
  * @returns True for a re-mint.
  */
-export function isDisplayRename(ops: readonly LedgerOp[]): boolean {
-  return ops.some((o) => {
-    const col = o.o === 'U' ? displayKeyColumn(o.t) : null;
-    return col !== null && typeof o.a?.[col] === 'string';
+export function isDisplayRename(txn: {
+  readonly kind: string;
+  readonly ops: readonly LedgerOp[];
+}): boolean {
+  return txn.ops.some((o) => {
+    if (o.o !== 'U') return false;
+    const col = displayKeyColumn(o.t);
+    if (col !== null) return typeof o.a?.[col] === 'string';
+    return txn.kind === 'remint' && o.t === CRITERIA && typeof o.a?.ordinal === 'number';
   });
 }
 
@@ -507,6 +638,7 @@ export function underLaterKeys(
  * OWN OPS: place an insert that lost its counter key to a live row under a
  * held key instead of refusing it (T16060), with what is named after the key:
  * its page node, its criteria's derived ids and its parent's child criterion.
+ * A criterion that lost its place on the task is parked at the negative place.
  * {@link remintLostKeyCollisions} then gives the row its new number. Stores
  * that refused such an insert before this existed recover the same way.
  *
@@ -546,13 +678,6 @@ export function underHeldKeys(db: DatabaseSync, ops: readonly LedgerOp[]): reado
     [...lost].some(([row, k]) => k === key && row.startsWith(`${table}\u0000`)) ||
     db.prepare(`SELECT 1 FROM main.${q(table)} WHERE id = ?`).get(key + HELD_KEY_SUFFIX) !==
       undefined;
-  const placeTaken = (parentUid: string, ordinal: number, uid: string): boolean =>
-    db
-      .prepare(
-        `SELECT 1 FROM main.tasks_task_acceptance_criteria c JOIN main.tasks_tasks t ON t.id = c.task_id
-          WHERE t.uid = ? AND c.ordinal = ? AND c.uid <> ?`,
-      )
-      .get(parentUid, ordinal, uid) !== undefined;
   let changed = false;
   const out = ops.map((op) => {
     if (op.o !== 'I' || !op.a) return op;
@@ -566,7 +691,10 @@ export function underHeldKeys(db: DatabaseSync, ops: readonly LedgerOp[]): reado
       const table = NODE_KINDS[kind];
       if (table && hasTable(db, table) && isLost(table, name)) set.id = op.a.id + HELD_KEY_SUFFIX;
     } else if (op.t === 'tasks_task_acceptance_criteria' && typeof op.a.task_id === 'string') {
-      const { id, task_id: owner, kind, text, source_key: source } = op.a;
+      const { id, task_id: owner, kind, text, source_key: source, ordinal: place } = op.a;
+      if (typeof place === 'number' && placeClash(db, op, { kind: 'write', ops }) !== null) {
+        set.ordinal = -place;
+      }
       const lostOwner = lostBy('tasks_tasks', owner);
       const ownerKey = lostOwner ?? keyOf('tasks_tasks', owner);
       const child = typeof source === 'string' && source.startsWith('child:') ? source : null;
@@ -575,12 +703,7 @@ export function underHeldKeys(db: DatabaseSync, ops: readonly LedgerOp[]): reado
         const newSource = childLost ? child + HELD_KEY_SUFFIX : source;
         const identity = (s: OpValue | undefined): string =>
           String((kind === 'text' ? text : s) ?? '');
-        if (childLost) {
-          set.source_key = child + HELD_KEY_SUFFIX;
-          // Its place on the parent went with the number: the re-mint finds the next one.
-          const place = op.a.ordinal;
-          if (typeof place === 'number' && placeTaken(owner, place, op.u)) set.ordinal = -place;
-        }
+        if (childLost) set.source_key = child + HELD_KEY_SUFFIX;
         // The re-mint re-derives an id only when it derives from the key it moves off.
         if (ownerKey !== null && id === buildAcRowId(ownerKey, identity(source))) {
           set.id = buildAcRowId(
@@ -706,6 +829,18 @@ function taskKeyColumns(db: DatabaseSync): ReturnType<typeof taskReferenceColumn
     : cols;
 }
 
+/** When the stream first placed the row that holds `key` here (epoch ms), or null when unknown. */
+function landedAt(db: DatabaseSync, table: string, key: string): number | null {
+  if (!hasTable(db, '_sync_inbox')) return null;
+  const row = db
+    .prepare(
+      `SELECT min(i.applied_at) AS at FROM _sync_inbox i, main.${q(table)} r
+        WHERE r.id = ? AND i.applied_at IS NOT NULL AND instr(i.txn_json, r.uid) > 0`,
+    )
+    .get(key) as { at: string | null };
+  return row.at === null ? null : Date.parse(row.at);
+}
+
 /** A re-mint the origin made. */
 export interface DisplayRemint {
   readonly table: string;
@@ -755,6 +890,9 @@ export function remintDisplayKey(
     ? fromKey.slice(0, -HELD_KEY_SUFFIX.length)
     : fromKey;
   const toKey = allocateDisplayKey(db, table, opts.stream);
+  // A recovered row's edges and evidence still name the number it lost: those
+  // this device wrote before the winner's row came (T16060).
+  const lostAt = shownKey === fromKey ? null : landedAt(db, table, shownKey);
   db.exec('PRAGMA defer_foreign_keys = ON');
   let rewritten: Record<string, number>;
   if (table === 'tasks_tasks') {
@@ -769,6 +907,13 @@ export function remintDisplayKey(
         true,
       ),
     };
+    if (lostAt !== null && opts.origin !== null) {
+      for (const [k, n] of Object.entries(
+        repointPageNodeNative(db, `task:${shownKey}`, `task:${toKey}`, opts.origin, false, lostAt),
+      )) {
+        rewritten[k] = (rewritten[k] ?? 0) + n;
+      }
+    }
     const places = moveChildAcOrdinalNative(db, toKey, (parentUid) =>
       stagedPlaces(db, opts.stream, parentUid),
     );
@@ -788,6 +933,13 @@ export function remintDisplayKey(
       )) {
         rewritten[k] = (rewritten[k] ?? 0) + n;
       }
+      if (lostAt !== null && opts.origin !== null) {
+        for (const [k, n] of Object.entries(
+          repointDecisionReferencesNative(db, shownKey, toKey, opts.origin, false, lostAt),
+        )) {
+          rewritten[k] = (rewritten[k] ?? 0) + n;
+        }
+      }
     }
   }
   // The portable display alias lets `T0001` still resolve (project store only).
@@ -806,8 +958,8 @@ export function remintDisplayKey(
 
 /**
  * RECEIVER: fold an origin's re-mint into the insert it held (module doc).
- * A transaction that writes a counter key (or a key named after one) a live
- * row of another uid holds here is read under the keys the same origin's later
+ * A transaction that writes a counter key (or a key named after one, or a
+ * criterion's place) a live row of another uid holds here is read under the keys the same origin's later
  * staged re-mints gave its rows ({@link underLaterKeys}). The re-mints still
  * apply (and change nothing). Pure over `staged`; reads the store.
  *
@@ -825,14 +977,18 @@ export function foldDisplayRemints(
 ): StagedTxn[] {
   const out = [...staged];
   for (const [i, st] of staged.entries()) {
-    if (!st.txn.ops.some((op) => defs(op.t) && foreignKeyHolder(db, op) !== null)) continue;
+    const taken = st.txn.ops.some(
+      (op) =>
+        defs(op.t) && (foreignKeyHolder(db, op) !== null || placeClash(db, op, st.txn) !== null),
+    );
+    if (!taken) continue;
     function* renames() {
       for (const later of staged.slice(i + 1)) {
-        if (later.replicaId === st.replicaId && isDisplayRename(later.txn.ops)) yield later.txn.ops;
+        if (later.replicaId === st.replicaId && isDisplayRename(later.txn)) yield later.txn.ops;
       }
       if (!following) return;
       for (const later of following()) {
-        if (later.replicaId === st.replicaId && isDisplayRename(later.txn.ops)) yield later.txn.ops;
+        if (later.replicaId === st.replicaId && isDisplayRename(later.txn)) yield later.txn.ops;
       }
     }
     const ops = underLaterKeys(st.txn.ops, renames());
