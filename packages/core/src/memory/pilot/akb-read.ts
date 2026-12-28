@@ -27,9 +27,18 @@
  *   store without that file gives no answer, nor does the global store.
  * - Two stores with the same memory rows have one digest. Their answers are alike.
  * - The device label is an assertion of the caller.
- * - The file must come from `exportMemoryToAkb`, which proves it. Nothing here shows
- *   that a file with the right origin holds the right entries.
  * - A write that lands after the last check, while the answer is on its way.
+ *
+ * What the gate takes for granted, and does not judge:
+ * - The file passed our own proof, as every file of `exportMemoryToAkb` has. A foreign
+ *   file that names the right origin would be believed, whatever it holds.
+ * - CLEO has authenticated which project the store belongs to. `project-info.json` is
+ *   compared with `scope` and believed. Two projects of one audience whose records name
+ *   each other's id are not told apart.
+ *
+ * Of CLEO's own reads, `find` is `search` here, and `fetch` is `get` with one key of this
+ * file, not an id of CLEO. Not supported: several keys in one call, further pages, the
+ * timeline, and any answer from elsewhere when this one is withheld.
  *
  * @task T16300
  * @epic T14723
@@ -50,7 +59,7 @@ import type { MemoryStoreScope } from '@cleocode/contracts/memory/backend.js';
 import { CleoError } from '../../errors.js';
 import { openCleoDbSnapshot } from '../../store/open-cleo-db.js';
 import { restoreMarkerBlocks } from '../../store/restore-marker.js';
-import { loadAkbEngine } from './akb-engine.js';
+import { hasUnreadLog, loadAkbEngine } from './akb-engine.js';
 import { type MemoryAkbExportOptions, refuseRealStore } from './akb-export.js';
 import { memorySpace } from './akb-plan.js';
 import { memoryFileState, memoryReader, readHoldings, readMemoryOrigin } from './akb-proof.js';
@@ -174,19 +183,22 @@ export async function openCurrentMemoryExport({
       }
     };
     const check = (): MemoryCaller => {
-      const current = opened.length > 0 && isCurrent();
-      const caller = whoAsks();
+      // The host's code runs here and may change anything, so all else is looked at after it.
+      const asked = whoAsks();
+      const caller = asked && { audience: asked.audience, history: asked.history === true };
       if (
-        !current ||
         !caller ||
         !['internal', 'personal'].includes(caller.audience) ||
+        opened.length === 0 ||
         projectOf(storePath) !== scope.projectId ||
-        identityOf(file, true) !== exported
+        identityOf(file, true) !== exported ||
+        hasUnreadLog(file) ||
+        !isCurrent()
       ) {
         // @sync-invariant none:local-only a read is refused, and nothing is written
         throw withheld();
       }
-      return { audience: caller.audience, history: caller.history === true };
+      return caller;
     };
     /** Read between two checks. Whatever goes wrong says no more than that there is no answer. */
     const answer = async <T>(
@@ -216,8 +228,13 @@ export async function openCurrentMemoryExport({
           Array.isArray(end) ? end[0] : undefined,
         );
         if (typeof from !== 'string' || typeof to !== 'string') continue;
-        const link = { edge: String(data.edge), from, to };
-        for (const end of new Set([from, to])) found.set(end, [...(found.get(end) ?? []), link]);
+        // Handed out as it is kept, so nobody may change it.
+        const link = Object.freeze({ edge: String(data.edge), from, to });
+        for (const end of new Set([from, to])) {
+          const joined = found.get(end);
+          if (joined) joined.push(link);
+          else found.set(end, [link]);
+        }
       }
       ties = found;
       return found;
