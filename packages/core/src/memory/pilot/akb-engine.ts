@@ -202,6 +202,21 @@ function guardUpdates(store: AkbStore, AkbError: VendoredEngine['AkbError']): Ak
   return store;
 }
 
+/**
+ * Whether a log beside an AKB file holds something. An immutable open does not see it,
+ * so the file alone is then not all there is. An empty log holds nothing to miss.
+ *
+ * @param file - The AKB file.
+ * @returns Whether to refuse the file.
+ * @example
+ * ```ts
+ * if (hasUnreadLog(file)) throw new Error('in use, or was not closed');
+ * ```
+ * @task T16300
+ */
+export const hasUnreadLog = (file: string): boolean =>
+  Boolean(lstatSync(`${file}-wal`, { throwIfNoEntry: false })?.size);
+
 /** The real path of a store that is safe to open. Changes nothing, but makes the folder for an export. */
 async function checkStore(path: string, forExport: boolean): Promise<string> {
   const [{ getCleoHome, getDefaultCleoHome }, { openCleoDbImmutable }] = await Promise.all([
@@ -217,9 +232,7 @@ async function checkStore(path: string, forExport: boolean): Promise<string> {
   }
   const { file, exists } = locateStore(home, path, forExport);
   if (exists) {
-    // An immutable open leaves no files behind, but does not see what is in a -wal.
-    // An empty one holds nothing to miss.
-    if (lstatSync(`${file}-wal`, { throwIfNoEntry: false })?.size) {
+    if (hasUnreadLog(file)) {
       throw new Error(
         `${file} was not opened: it is in use or was not closed, as ${file}-wal is not empty.`,
       );

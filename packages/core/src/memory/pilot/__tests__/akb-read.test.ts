@@ -295,6 +295,15 @@ describe('a current export', () => {
     expect(digests).toBe(3);
   }, 120_000);
 
+  it('gives links that no caller can change for the next', async () => {
+    const memory = await open(sides.east.store);
+    const links = await memory.links(tie.from.key);
+    const before = structuredClone(links);
+    expect(before.length).toBeGreaterThan(0);
+    for (const link of links) Reflect.set(link, 'edge', 'changed');
+    expect(await memory.links(tie.from.key)).toEqual(before);
+  });
+
   it('shows the missing and the forbidden alike, also at the end of a tie', async () => {
     const memory = await open(sides.east.store);
     const outsider = await open(sides.east.store, {
@@ -526,6 +535,53 @@ describe('who and what is asked', () => {
     }
     caller = undefined;
     for (const [, ask] of routes) await isWithheld(ask(memory));
+  }, 120_000);
+
+  it.each([
+    'in its answer',
+    'in a field of its answer',
+  ])('gives nothing when the host withdraws an entry %s to the last check', async (where) => {
+    for (const [, ask] of routes) {
+      const store = copyOf(sides.east.store, PROJECTS.east);
+      let asked = 0;
+      const withdrawOnce = (): void => {
+        // The first check is that of the opening, the second comes before the read.
+        if (asked++ === 2) change(store, withdraw());
+      };
+      const memory = await open(store, {
+        caller: () => {
+          if (where === 'in its answer') withdrawOnce();
+          return {
+            get audience() {
+              if (where !== 'in its answer') withdrawOnce();
+              return PERSONAL.audience;
+            },
+            history: false,
+          };
+        },
+      });
+      await isWithheld(ask(memory));
+      expect(asked).toBe(3);
+    }
+  }, 120_000);
+
+  it('gives nothing while a log beside the file holds something, as a new reader does not', async () => {
+    const file = fileCopy('east');
+    const log = `${file}-wal`;
+    const memory = await open(sides.east.store, { file });
+    writeFileSync(log, '');
+    expect(await memory.get(decision().key)).not.toBeNull();
+    const arrives = () => writeFileSync(log, 'not empty');
+    for (const [, ask] of routes) {
+      during.read = arrives;
+      await isWithheld(ask(memory));
+      during.read = () => {};
+      // It is there before the read too.
+      await isWithheld(ask(memory));
+      rmSync(log);
+    }
+    arrives();
+    await isWithheld(open(sides.east.store, { file }));
   }, 120_000);
 
   it('gives nothing when the file is replaced or gone, or once it is closed', async () => {
