@@ -330,6 +330,27 @@ function linkIfFree(path: string, name: string): boolean {
 }
 
 /**
+ * Write a new file with its index. AKB keeps its copy of the store in memory for as long
+ * as the store can be reached, also when it is closed. So it never leaves this function.
+ */
+async function writeStore(
+  engine: AkbPilotEngine,
+  partial: string,
+  scope: MemoryStoreScope,
+  read: () => { report: MemoryExportReport; plan: MemoryAkbPlan; origin: MemoryExportOrigin },
+): Promise<ReturnType<typeof read> & { index: AkbSearchIndex | null }> {
+  const store = await engine.openForExport(partial, { schema: MEMORY_AKB_SCHEMA });
+  try {
+    const source = read();
+    await writeMemoryEntries(engine, store, source.origin, source.plan.entries);
+    const index = await store.searchIndex(memoryReader(scope, 'personal'));
+    return { ...source, index };
+  } finally {
+    await store.close();
+  }
+}
+
+/**
  * Export the memory of one store into a new AKB file and put it in place once
  * it is proven.
  *
@@ -373,17 +394,12 @@ export async function exportMemoryToAkb({
   const unique = `${process.pid}-${randomBytes(4).toString('hex')}`;
   const partial = `${partialPrefix(target)}${unique}.partial`;
   try {
-    const store = await engine.openForExport(partial, { schema: MEMORY_AKB_SCHEMA });
-    let report: MemoryExportReport;
-    let plan: MemoryAkbPlan;
-    let origin: MemoryExportOrigin;
-    let index: AkbSearchIndex | null;
-    try {
+    const { report, plan, origin, index } = await writeStore(engine, partial, scope, () => {
       // The loader has checked the home and the folder by now.
       removeAbandoned(target);
       const rows: MemoryCarriedRow[] = [];
-      report = exportMemoryTables(storePath, scope.scope, (row) => rows.push(row));
-      plan = planAkbEntries(rows, scope);
+      const report = exportMemoryTables(storePath, scope.scope, (row) => rows.push(row));
+      const plan = planAkbEntries(rows, scope);
       if (plan.entries.length === 0) {
         // @sync-invariant none:local-only the new AKB file is dropped, and no synced row is written
         throw refuse(
@@ -391,12 +407,8 @@ export async function exportMemoryToAkb({
           'Export a store that holds a memory. The earlier file was kept.',
         );
       }
-      origin = memoryOrigin(scope, device, report, earlier.origin?.source);
-      await writeMemoryEntries(engine, store, origin, plan.entries);
-      index = await store.searchIndex(memoryReader(scope, 'personal'));
-    } finally {
-      await store.close();
-    }
+      return { report, plan, origin: memoryOrigin(scope, device, report, earlier.origin?.source) };
+    });
 
     const reader = await engine.openStore(partial);
     let proof: MemoryAkbReport['proof'];

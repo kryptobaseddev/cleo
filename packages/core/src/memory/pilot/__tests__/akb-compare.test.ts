@@ -190,7 +190,9 @@ describe.each(SCOPES)('the finished export of the %s store', (scope) => {
     expect(state()).toEqual(before);
 
     expect(found).toMatchObject({ ok: true, unproven: [], disclosed: [], proof: { ok: true } });
-    expect(found.find.flatMap(({ disclosed }) => disclosed)).toEqual([]);
+    expect(found.find.flatMap(({ disclosed, outdated }) => [...disclosed, ...outdated])).toEqual(
+      [],
+    );
     for (const tallies of [found.fetch, found.fetchThroughPlan, found.neighbours, found.trace]) {
       expect(faultsOf(tallies)).toEqual({});
     }
@@ -316,6 +318,49 @@ it('fails when a search finds what is closed to its reader, or lies in another s
   }
   expect(elsewhere).toHaveLength(1);
   expect(result.find[0]?.disclosed).toEqual([...elsewhere, closed.key]);
+}, 120_000);
+
+it('fails when both searches find what was replaced, or old words under a current key', async () => {
+  const rows: MemoryCarriedRow[] = [];
+  exportMemoryTables(paths.project, 'project', (row) => rows.push(row));
+  const { entries } = planAkbEntries(rows, scopeOf('project'));
+  // Open to the same readers as what replaced it, so only its time closes it.
+  const replaced = entries.find(({ row, audience, successor }) => {
+    return row.table === 'brain_decisions' && audience !== 'restricted' && successor !== undefined;
+  });
+  const seen = idOf('project', 'brain_observations:current');
+  const current = entries.find(({ row, id }) => {
+    return row.table === 'brain_observations' && id.join() === seen;
+  });
+  if (!replaced?.to || !current) throw new Error('the plan lacks a replaced or a current row');
+  const words = String(replaced.data.text);
+  // Short enough for AKB to show all of it, so its words are not what fails.
+  expect(words.length).toBeLessThan(240);
+
+  const [first, second] = questionsFor('project').find;
+  during.search = async (ask, actor, query, opts) => {
+    const hits = await ask(actor, query, opts);
+    const [hit] = hits;
+    if (query === first && hit) return [...hits, { ...hit, key: replaced.key, snippet: words }];
+    if (query !== second) return hits;
+    return hits.map((one) => (one.key === current.key ? { ...one, snippet: words } : one));
+  };
+  const found = await compare('project');
+  // Both searches agree, and nothing else is wrong.
+  expect(found).toMatchObject({
+    ok: false,
+    unproven: [],
+    disclosed: [],
+    index: { differing: [], rescored: [] },
+    proof: { ok: true },
+  });
+  expect(found.find.flatMap(({ disclosed }) => disclosed)).toEqual([]);
+  expect(found.find.map(({ outdated }) => outdated)).toEqual([
+    [`decision:${replaced.id.join()}`],
+    [`observation:${seen}`],
+    [],
+    [],
+  ]);
 }, 120_000);
 
 it('does not pass when nothing is asked or no row is compared', async () => {
