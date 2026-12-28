@@ -9,5 +9,6 @@ Off by default, and no command reaches it. Every change in the file names the ha
 project, a random device label that the caller gives (`device`), the digest of the source
 and the digest of the export it replaced. An export refuses to replace a file of another
 project or device, or one whose origin is missing or mixed, and leaves it as it was.
+Of two exports at once the first to finish stays, and the other is refused.
 Whether a file is current, the direct predecessor or only not current is told from those
 digests alone.

@@ -141,6 +141,9 @@ export async function readMemoryOrigin(reader: AkbReader): Promise<MemoryExportO
 /**
  * Say how a file stands to a source, from what both hold and never from a path or a date.
  *
+ * A check of content only. The device is taken from the file, so it is not compared, and
+ * who may be trusted with which store is for the one who reads for an answer to settle.
+ *
  * @param file - The file's origin, from {@link readMemoryOrigin}.
  * @param scope - The store that the source is.
  * @param report - The source as it is now.
