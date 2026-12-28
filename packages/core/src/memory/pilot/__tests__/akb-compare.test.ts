@@ -221,9 +221,10 @@ describe.each(SCOPES)('the finished export of the %s store', (scope) => {
     expect([counts(found.fetch), counts(found.fetchThroughPlan)]).toEqual(
       scope === 'global' ? [two, others] : [both, none],
     );
-    const last = idOf(scope, 'brain_page_nodes:observation-superseded-last');
     expect(found.neighbours.replaced.same).toBe(2);
-    expect(found.trace.replaced.same).toBeGreaterThan(2);
+    // Same rows are counted, not named. `current` and `observation-current` reach each
+    // other; the last and the second of the chain each reach all three of it, one carried.
+    expect([found.trace.carried.same, found.trace.replaced.same]).toEqual([2 * 2 + 2, 2 * 2]);
     // The learned edge is not carried, and the first of the bulk rows is private.
     const [current, seen] = ['current', 'observation-current'].map((name) =>
       idOf(scope, `brain_page_nodes:${name}`),
@@ -231,7 +232,6 @@ describe.each(SCOPES)('the finished export of the %s store', (scope) => {
     expect(found.neighbours.carried.staysInSqlite).toEqual([`${seen} co_retrieved ${current}`]);
     expect(found.trace.private.staysInSqlite.length).toBeGreaterThan(0);
     expect(found.trace.carried.staysInSqlite.length).toBeGreaterThan(0);
-    expect(JSON.stringify(found.trace)).toContain(last);
 
     const [decision, observation, hidden] = found.find;
     expect(decision?.overlap[0]).toMatchObject({ name: current, sqlite: 1 });
