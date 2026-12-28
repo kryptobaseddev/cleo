@@ -134,6 +134,14 @@ export const DROP_NETTED_UNDO_SQL = `DELETE FROM _sync_undo WHERE txn_local IS N
   AND NOT EXISTS (SELECT 1 FROM _sync_txn t WHERE t.frame = _sync_undo.txn_local)
   AND NOT EXISTS (SELECT 1 FROM _sync_capture c WHERE c.frame = _sync_undo.txn_local AND c.state = 'live')`;
 
+/**
+ * Drop the undo of unframed writes that are sealed (T16102): only the sealer
+ * reads undo by seq, and an unframed transaction has no frame to find it by
+ * later, so it would count against the budget for good.
+ */
+export const DROP_UNFRAMED_UNDO_SQL = `DELETE FROM _sync_undo WHERE txn_local IS NULL
+  AND NOT EXISTS (SELECT 1 FROM _sync_capture c WHERE c.seq = _sync_undo.seq AND c.state = 'live')`;
+
 /** The oldest unsequenced local transaction's position, or null when none has undo. */
 function oldestUnsequencedPosition(db: DatabaseSync): number | null {
   const row = db.prepare(OLDEST_UNSEQUENCED_SQL).get() as { p: number | null };
@@ -395,6 +403,7 @@ export function markAllSequenced(
   // undo can never be sequenced or rewound, so it goes too (its captures are
   // consumed; a frame still waiting to seal keeps live captures).
   db.prepare(DROP_NETTED_UNDO_SQL).run();
+  db.prepare(DROP_UNFRAMED_UNDO_SQL).run();
   const oldest = oldestUnsequencedPosition(db);
   if (oldest === null) {
     db.prepare('DELETE FROM _sync_foreign_touch').run();
