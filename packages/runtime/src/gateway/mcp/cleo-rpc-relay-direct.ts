@@ -295,6 +295,73 @@ export function createNexusHostGrantSource(o: NexusHostGrantSourceOptions): {
   };
 }
 
+/** Options for {@link createRelayAcceptKeySource}. */
+export interface RelayAcceptKeySourceOptions {
+  /** relay-cf origin, e.g. https://relay-staging.cleocode.dev. */
+  relayUrl: string;
+  /** Relay project slug. */
+  project: string;
+  fetch?: RelayDirectFetch;
+}
+
+const keyError = (code: string, message: string): Error =>
+  Object.assign(new Error(message), { code });
+
+/**
+ * Reads the key relay-cf signs this project's accepts with, from the relay's own
+ * key document (T16134). The relay makes that key when a host of the project
+ * first calls it with its Nexus grant, so ask only after a pull. The answer is
+ * kept for the life of the process: a key that changes under a running listener
+ * makes accepts fail instead of being taken over silently.
+ *
+ * @param o - Options.
+ * @returns get(): the raw Ed25519 public key as base64; throws a coded error with the next step.
+ */
+export function createRelayAcceptKeySource(o: RelayAcceptKeySourceOptions): {
+  get(): Promise<string>;
+} {
+  const f: RelayDirectFetch =
+    o.fetch ?? ((url, init) => fetch(url, { ...init, signal: AbortSignal.timeout(10_000) }));
+  const url = new URL('/.well-known/relay-keys.json', o.relayUrl);
+  url.searchParams.set('project', o.project);
+  let key: string | null = null;
+  return {
+    async get(): Promise<string> {
+      if (key) return key;
+      const res = await f(url.href, {
+        method: 'GET',
+        redirect: 'error',
+        headers: { accept: 'application/json' },
+      }).catch(() => null);
+      const doc = res?.status === 200 ? await res.json().catch(() => null) : null;
+      const keys = (doc as { keys?: unknown } | null)?.keys;
+      if (res?.status !== 404 && !Array.isArray(keys)) {
+        throw keyError(
+          'E_RELAY_KEYS_UNAVAILABLE',
+          'the relay key page cannot be read now; no call was run. The listener tries again by itself',
+        );
+      }
+      for (const row of Array.isArray(keys) ? (keys as unknown[]) : []) {
+        const j = row as Record<string, unknown> | null;
+        // Only this project's own entry: the document also lists the relay's wake key and other projects.
+        if (j?.kid !== 'project:' + o.project || j.kty !== 'OKP' || j.crv !== 'Ed25519') continue;
+        if (j.project !== undefined && j.project !== o.project) continue;
+        const raw = typeof j.x === 'string' ? Buffer.from(j.x, 'base64url') : null;
+        if (raw?.length === 32) {
+          key = raw.toString('base64');
+          return key;
+        }
+      }
+      throw keyError(
+        'E_RELAY_KEY_MISSING',
+        'the relay has no key for project ' +
+          o.project +
+          '; no call was run. Check --relay-project against this enrolment, or pass --relay-pubkey',
+      );
+    },
+  };
+}
+
 /** Options for {@link createRelayDirectRpcMailbox}. */
 export interface RelayDirectRpcMailboxOptions {
   /** The loaded agentmbx/relay module. */
@@ -311,8 +378,12 @@ export interface RelayDirectRpcMailboxOptions {
   encKey: RelayDirectKeyPair;
   /** Current grant (a {@link createNexusHostGrantSource}). */
   grant: (force?: boolean) => Promise<{ grant: string }>;
-  /** relay-cf's per-project accept key; when set, reply accepts must verify against it. */
-  relayPubkey?: string;
+  /**
+   * relay-cf's per-project accept key, or how to read it (a {@link createRelayAcceptKeySource}).
+   * Reply accepts must verify against it. A source is asked after the first pull and before any
+   * request is handed out, so nothing runs whose reply could not be checked.
+   */
+  relayPubkey: string | (() => Promise<string>);
   /** Raw public keys pinned for each sending host; required for an authenticated address. */
   senderKeys?: (host: string) => readonly string[] | undefined;
   /** Refresh sender keys before a pull; true forces a fetch after a pin miss. Failure leaves the poll unacknowledged. */
@@ -363,6 +434,7 @@ export function createRelayDirectRpcMailbox(
   /** Reply idempotency: key -> sent item id. */
   const replies = new Map<string, string>();
   let lastGrant: string | null = null;
+  let relayPubkey = typeof o.relayPubkey === 'string' ? o.relayPubkey : null;
   let client: RelayDirectClient | null = null;
   const pinRetries = new Map<number, RelayDirectPulledItem>();
   const forcedPinRefreshAt = new Map<string, number>();
@@ -381,7 +453,7 @@ export function createRelayDirectRpcMailbox(
         hostKey: o.hostKey,
         encKey: o.encKey,
         grant,
-        ...(o.relayPubkey ? { relayPubkey: o.relayPubkey } : {}),
+        ...(relayPubkey ? { relayPubkey } : {}),
       });
       lastGrant = grant;
     }
@@ -424,8 +496,14 @@ export function createRelayDirectRpcMailbox(
   return {
     async list({ limit: want }): Promise<readonly CleoRpcInboxHeader[]> {
       await o.refreshSenderKeys?.();
-      const c = await getClient();
+      let c = await getClient();
       const page = await c.pull({ after: cursor, limit, ...(epoch ? { epoch } : {}) });
+      if (relayPubkey === null) {
+        // The cursor has not moved, so a failure here leaves the page for the next poll.
+        relayPubkey = await (o.relayPubkey as () => Promise<string>)();
+        client = null;
+        c = await getClient();
+      }
       if (epoch !== null && page.epoch !== epoch) {
         // The relay store was restored or rotated: start over from its new epoch.
         resetForEpoch(page.epoch);
@@ -548,10 +626,11 @@ export function createRelayDirectRpcMailbox(
           { code: 'E_RELAY_REJECTED' },
         );
       }
-      if (o.relayPubkey && ok.some((t) => t.status === 'accepted' && !t.accept_verified)) {
-        throw Object.assign(new Error('the relay accept is not signed by the pinned relay key'), {
-          code: 'E_RELAY_ACCEPT_UNVERIFIED',
-        });
+      if (ok.some((t) => t.status === 'accepted' && !t.accept_verified)) {
+        throw keyError(
+          'E_RELAY_ACCEPT_UNVERIFIED',
+          'the relay accept is not signed by the key of this project. If the relay key was changed on purpose, restart the listener',
+        );
       }
       replies.set(key, sent.item_id);
       if (replies.size > 10_000) replies.delete(replies.keys().next().value as string);

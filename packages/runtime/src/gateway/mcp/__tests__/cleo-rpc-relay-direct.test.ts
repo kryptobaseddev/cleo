@@ -10,6 +10,7 @@ import { describe, expect, it, vi } from 'vitest';
 import {
   type AgentMbxRelayModule,
   createNexusHostGrantSource,
+  createRelayAcceptKeySource,
   createRelayDirectRpcMailbox,
   NexusHostGrantError,
   type RelayDirectClient,
@@ -59,10 +60,12 @@ function fakeRelay(
     /** Delay (ms) before ackThrough resolves, by through value. */
     ackDelay?: (through: number) => number;
     ackFails?: boolean;
+    /** The key the relay signs accepts with: they verify only when the client pins this one. */
+    acceptKey?: string;
   } = {},
 ) {
   const calls = {
-    creates: [] as { grant?: string }[],
+    creates: [] as { grant?: string; relayPubkey?: string }[],
     pulls: [] as { after?: number; epoch?: string }[],
     acks: [] as { epoch: string; through: number }[],
     sends: [] as {
@@ -155,7 +158,7 @@ function fakeRelay(
           host_pubkey: t.host_pubkey,
           status,
           seq: 1,
-          accept_verified: true,
+          accept_verified: !opts.acceptKey || calls.creates.at(-1)?.relayPubkey === opts.acceptKey,
         })),
       };
     },
@@ -166,7 +169,10 @@ function fakeRelay(
   };
   const relay: AgentMbxRelayModule = {
     createStatelessRelayClient(o) {
-      calls.creates.push({ grant: o.grant });
+      calls.creates.push({
+        grant: o.grant,
+        ...(o.relayPubkey ? { relayPubkey: o.relayPubkey } : {}),
+      });
       return client;
     },
     hostSigner: () => ({ publicKey: 'pub', sign: () => 'sig' }),
@@ -181,11 +187,13 @@ function mailbox(
     onAckError?: (err: unknown) => void;
     senderKeys?: ((host: string) => readonly string[] | undefined) | null;
     refreshSenderKeys?: () => Promise<void>;
+    relayPubkey?: string | (() => Promise<string>);
   } = {},
 ) {
   return createRelayDirectRpcMailbox({
     ...extra,
     relay,
+    relayPubkey: extra.relayPubkey ?? 'pinned',
     relayUrl: 'https://relay.example.dev',
     project: 'cleo',
     host: 'mini',
@@ -488,6 +496,7 @@ describe('createRelayDirectRpcMailbox', () => {
     let g = { grant: 'g1' };
     const mb = createRelayDirectRpcMailbox({
       relay: r.relay,
+      relayPubkey: 'pinned',
       relayUrl: 'https://relay.example.dev',
       project: 'cleo',
       host: 'mini',
@@ -501,6 +510,89 @@ describe('createRelayDirectRpcMailbox', () => {
     g = { grant: 'g2' };
     await mb.list({ limit: 1 });
     expect(r.calls.creates.map((c) => c.grant)).toEqual(['g1', 'g2']);
+  });
+});
+
+describe('createRelayAcceptKeySource (T16134)', () => {
+  const key = Buffer.alloc(32, 7);
+  const other = Buffer.alloc(32, 9);
+  const row = (project: string, k: Buffer) => ({
+    kid: 'project:' + project,
+    project,
+    kty: 'OKP',
+    crv: 'Ed25519',
+    x: k.toString('base64url'),
+  });
+  const wake = { kid: 'relay-wake', kty: 'OKP', crv: 'Ed25519', x: other.toString('base64url') };
+  const answer = (status: number, body: unknown = null) => ({ status, json: async () => body });
+  const reply = {
+    to: 'cleo-rpc@nexus-acme',
+    inReplyTo: 'A',
+    subject: 's',
+    body: 'b',
+    idempotencyKey: 'k',
+  };
+
+  it('hands out no request until the relay publishes the key, then checks accepts against it', async () => {
+    const r = fakeRelay([{ seq: 1, id: 'A' }], { acceptKey: key.toString('base64') });
+    let now = answer(404);
+    const asked: string[] = [];
+    const source = createRelayAcceptKeySource({
+      relayUrl: 'https://relay.example.dev',
+      project: 'fresh',
+      fetch: async (url) => {
+        // The relay makes the key at the host's first signed call, so the pull comes first.
+        expect(r.calls.pulls.length).toBeGreaterThan(0);
+        asked.push(url);
+        return now;
+      },
+    });
+    const mb = mailbox(r.relay, undefined, { relayPubkey: source.get });
+    await expect(mb.list({ limit: 10 })).rejects.toMatchObject({
+      code: 'E_RELAY_KEY_MISSING',
+      message: expect.stringContaining('--relay-project'),
+    });
+    now = answer(503);
+    await expect(mb.list({ limit: 10 })).rejects.toMatchObject({
+      code: 'E_RELAY_KEYS_UNAVAILABLE',
+    });
+    now = answer(200, { keys: [wake, row('cleo', other), row('fresh', key)] });
+    expect((await mb.list({ limit: 10 })).map((h) => h.id)).toEqual(['A']);
+    expect(await mb.reply(reply)).toEqual({ id: 'R1' });
+    await mb.list({ limit: 10 });
+    expect(asked).toEqual(
+      Array(3).fill('https://relay.example.dev/.well-known/relay-keys.json?project=fresh'),
+    );
+  });
+
+  it('refuses an accept signed by another key', async () => {
+    const r = fakeRelay([{ seq: 1, id: 'A' }], { acceptKey: other.toString('base64') });
+    const source = createRelayAcceptKeySource({
+      relayUrl: 'https://relay.example.dev',
+      project: 'fresh',
+      fetch: async () => answer(200, { keys: [row('fresh', key)] }),
+    });
+    const mb = mailbox(r.relay, undefined, { relayPubkey: source.get });
+    await mb.list({ limit: 10 });
+    await expect(mb.reply(reply)).rejects.toMatchObject({ code: 'E_RELAY_ACCEPT_UNVERIFIED' });
+  });
+
+  it('never takes the wake key, another project or a malformed key', async () => {
+    for (const rows of [
+      [],
+      [wake],
+      [row('cleo', key)],
+      [{ ...row('fresh', key), project: 'cleo' }],
+      [{ ...row('fresh', key), x: 'short' }],
+      [null],
+    ]) {
+      const source = createRelayAcceptKeySource({
+        relayUrl: 'https://relay.example.dev',
+        project: 'fresh',
+        fetch: async () => answer(200, { keys: rows }),
+      });
+      await expect(source.get()).rejects.toMatchObject({ code: 'E_RELAY_KEY_MISSING' });
+    }
   });
 });
 
