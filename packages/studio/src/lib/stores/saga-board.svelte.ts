@@ -37,7 +37,7 @@
  * @saga T11555
  */
 
-import type { TaskPriority, TaskStatus } from '@cleocode/contracts';
+import type { Task, TaskPriority, TaskStatus } from '@cleocode/contracts';
 import {
   AGENT_LIFECYCLE_LANE_HINTS,
   AGENT_LIFECYCLE_LANE_LABELS,
@@ -53,6 +53,7 @@ import {
   type BoardSnapshotRow,
   type BoardSubscription,
   type BoardSubscriptionFactory,
+  boardSignal,
   type CommandData,
   type CommandResult,
   type CreateCommand,
@@ -79,6 +80,8 @@ export interface SagaBoardColumn {
 
 /** Dependency bundle the store is constructed with (DIP — all injectable). */
 export interface SagaBoardDeps {
+  /** Route-scoped explorer rows to show immediately, before any client requests. */
+  initialTasks?: readonly Task[];
   /** Reads the board snapshot (defaults to the HTTP/gateway hydrator). */
   hydrator?: BoardHydrator;
   /** Issues mutations (defaults to the HTTP/gateway command client). */
@@ -156,6 +159,18 @@ export class SagaBoardStore {
         deps.subscriptionFactory ?? eventSourceBoardSubscriptionFactory(deps.root),
     };
     this.#root = deps.root;
+    if (deps.initialTasks) {
+      this.#rows = deps.initialTasks.map((task) => ({
+        id: task.id,
+        title: task.title,
+        status: task.status,
+        priority: task.priority,
+        size: task.size ?? null,
+        parentId: task.parentId ?? null,
+        verificationJson: task.verification ? JSON.stringify(task.verification) : null,
+        signal: boardSignal(task, undefined, false),
+      }));
+    }
   }
 
   // ---- Reactive reads ($derived getters) ----

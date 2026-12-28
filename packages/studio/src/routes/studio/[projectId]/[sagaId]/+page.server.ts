@@ -34,6 +34,8 @@ export interface SagaShellData {
   saga: Pick<Task, 'id' | 'title' | 'type' | 'status'> | null;
   /** The shared explorer bundle (tasks + deps) — both panes project this. */
   explorer: ExplorerBundle | null;
+  /** Only the selected project may use cookie-scoped task commands and streams. */
+  snapshotOnly?: boolean;
   /** Set when the project / tasks.db could not be read. */
   error?: string;
 }
@@ -49,18 +51,6 @@ export const load: PageServerLoad = async ({ params, locals }): Promise<SagaShel
       ? locals.projectCtx
       : (resolveProjectContext(projectId) ?? null);
 
-  // The live board uses the active project cookie. Never mount a board for
-  // a different project than its server-rendered graph.
-  if (ctx && ctx.projectId !== locals.projectCtx.projectId) {
-    return {
-      projectId,
-      projectName: ctx.name,
-      sagaId,
-      saga: null,
-      explorer: null,
-      error: 'Select ' + ctx.name + ' in the project menu to open this board.',
-    };
-  }
   if (!ctx?.tasksDbExists) {
     return {
       projectId,
@@ -79,6 +69,7 @@ export const load: PageServerLoad = async ({ params, locals }): Promise<SagaShel
       projectId,
       projectName: ctx.name,
       sagaId,
+      snapshotOnly: ctx.projectId !== locals.projectCtx.projectId,
       saga: sagaTask
         ? { id: sagaTask.id, title: sagaTask.title, type: sagaTask.type, status: sagaTask.status }
         : null,

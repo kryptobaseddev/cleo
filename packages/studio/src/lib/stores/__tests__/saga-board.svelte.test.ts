@@ -87,6 +87,34 @@ const ROW = (id: string, status: BoardSnapshotRow['status']): BoardSnapshotRow =
 });
 
 describe('SagaBoardStore', () => {
+  it('shows the linked project before hydration even when a selected project has the same id', () => {
+    const hydrator = staticHydrator([ROW('T101', 'pending')]);
+    const hydrate = vi.spyOn(hydrator, 'hydrate');
+    const subscriptionFactory = vi.fn(captureSubscription().factory);
+    const board = createSagaBoard({
+      initialTasks: [
+        {
+          id: 'T101',
+          title: 'Linked project',
+          description: 'Loaded by project ID from the route',
+          status: 'done',
+          priority: 'high',
+          createdAt: '2026-01-01',
+        },
+      ],
+      hydrator,
+      subscriptionFactory,
+    });
+    const cleanup = $effect.root(() => {
+      flushSync();
+      expect(board.cards).toMatchObject([{ id: 'T101', title: 'Linked project', status: 'done' }]);
+      expect(board.hydrated).toBe(false);
+      expect(hydrate).not.toHaveBeenCalled();
+      expect(subscriptionFactory).not.toHaveBeenCalled();
+    });
+    cleanup();
+  });
+
   it('hydrates once and buckets rows into agent-lifecycle lanes', async () => {
     const board = createSagaBoard({
       hydrator: staticHydrator([ROW('T1', 'pending'), ROW('T2', 'active')], ['T2']),
