@@ -298,12 +298,14 @@ export function nextUnsequenced(db: DatabaseSync, localSeq: number): NextUnseque
  * @param db - The store.
  * @param next - The first unsequenced local transaction.
  * @param ops - The ops the echo carries.
+ * @param received - What receiving does to an op's columns, done to the sealed ones too.
  * @returns True when applying the echo could change nothing.
  */
 export function echoUnchanged(
   db: DatabaseSync,
   next: NextUnsequenced,
   ops: readonly LedgerOp[],
+  received: (ops: readonly LedgerOp[]) => readonly LedgerOp[],
 ): boolean {
   if (counterRestarted(db)) return false;
   if (
@@ -320,13 +322,12 @@ export function echoUnchanged(
     const position = unsequencedLocalTxn(db, next.txn)?.position ?? null;
     if (position === null || Number(touch.p) >= position) return false;
   }
-  const sealed = db
+  const rows = db
     .prepare('SELECT body FROM _sync_op WHERE txn = ? ORDER BY idx')
     .all(next.txn) as Array<{ body: string }>;
-  return (
-    sealed.length === ops.length &&
-    sealed.every((s, i) => canonicalJson(JSON.parse(s.body)) === canonicalJson(ops[i]))
-  );
+  if (rows.length !== ops.length) return false;
+  const sealed = received(rows.map((r) => JSON.parse(r.body) as LedgerOp));
+  return sealed.every((op, i) => canonicalJson(op) === canonicalJson(ops[i]));
 }
 
 /** Whether a rebase replayed any op of `txn` (its row undo then holds the values it sat on). */

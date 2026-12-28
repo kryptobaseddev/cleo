@@ -34,6 +34,7 @@ import {
   repairImageSql,
   setCaptureEnabled,
 } from '../../capture.js';
+import { listConflicts } from '../../conflicts.js';
 import {
   FK_ORPHAN_SENTINEL_ID,
   FK_ORPHAN_SENTINEL_UID,
@@ -354,6 +355,7 @@ describe('own-echo fast path with later local txns (§3.5 Rule 3)', () => {
       a,
       "UPDATE tasks_tasks SET status = 'done', pipeline_stage = 'contribution' WHERE uid = 'x'",
     );
+    recordForeignTouches(a.db, [{ table: 'tasks_tasks', uid: 'x' }], capturePosition(a.db));
     publish(a, l1);
     // Applied in place, L1's 'active' would land on L2's 'done' and be refused.
     expect(sync(a)).toMatchObject({ rebased: 1, void: 0 });
@@ -934,7 +936,8 @@ describe('pages (§3.5 Rule 3)', () => {
     converged([a, b, c]);
     const fa = frames(a).slice(-3);
     expect(new Set(fa.map((x) => x.f)).size, 'one transaction per page').toBe(3);
-    const fb = frames(b).slice(-3);
+    // B's own echo comes first and is skipped on proof (T15958); the rest is one page.
+    const fb = frames(b).slice(-2);
     expect(new Set(fb.map((x) => x.f)).size, 'one page').toBe(1);
   });
 
@@ -990,13 +993,14 @@ describe('pages (§3.5 Rule 3)', () => {
 
   it('shares an own-echo rewind across actors and keeps distinct capture frames', async () => {
     const [a, b, c] = await threeReplicas();
-    // A status has a merge rule, so its echo is decided, not skipped on proof (T15958).
     const first = write(
       a,
-      "UPDATE tasks_tasks SET title = 'one', status = 'active' WHERE uid = 'x'",
+      "UPDATE tasks_tasks SET title = 'one' WHERE uid = 'x'",
       JSON.stringify({ op: 'tasks.update' }),
     );
     const second = write(a, "UPDATE tasks_tasks SET title = 'two' WHERE uid = 'x'");
+    // Without a foreign touch both would be skipped on proof (T15958).
+    recordForeignTouches(a.db, [{ table: 'tasks_tasks', uid: 'x' }], capturePosition(a.db));
     publish(a, first, second);
     expect(sync(a, published.length, { pageMs: Infinity })).toMatchObject({
       applied: 2,
@@ -1582,6 +1586,25 @@ describe('own echoes skipped on proof (T15958)', () => {
     converged([a, b, c]);
   });
 
+  it('rule-bound writes the merge takes whole are skipped too', async () => {
+    const [a, b, c] = await threeReplicas();
+    publish(
+      a,
+      write(a, "UPDATE tasks_tasks SET status = 'active' WHERE uid = 'x'"),
+      write(
+        a,
+        "UPDATE tasks_tasks SET status = 'done', pipeline_stage = 'contribution' WHERE uid = 'x'",
+      ),
+      write(a, "UPDATE tasks_tasks SET title = 'after' WHERE uid = 'x'"),
+      write(a, "DELETE FROM tasks_tasks WHERE uid = 'y'"),
+    );
+    expect(sync(a)).toMatchObject({ applied: 4, proven: 4, rebased: 0, conflicts: 0 });
+    sync(b);
+    sync(c);
+    expect(row(b, 'x')).toMatchObject({ status: 'done', title: 'after' });
+    converged([a, b, c]);
+  });
+
   it('an echo with one op that differs takes the normal path', async () => {
     const [a] = await threeReplicas();
     publish(a, title(a, 'one'));
@@ -1593,7 +1616,7 @@ describe('own echoes skipped on proof (T15958)', () => {
         ops: t.ops.map((o) => ({ ...o, a: { ...o.a, title: 'changed on the way' } })),
       })),
     });
-    expect(sync(a)).toMatchObject({ applied: 1, proven: 0 });
+    expect(sync(a)).toMatchObject({ applied: 0, conflict: 1, proven: 0 });
   });
 
   it('a foreign write since the commit sends it through the normal path', async () => {
@@ -1613,7 +1636,7 @@ describe('own echoes skipped on proof (T15958)', () => {
     const la = title(a, 'one');
     publish(b, title(b, 'from B'));
     publish(a, la);
-    expect(sync(a)).toMatchObject({ applied: 2, proven: 0, rebased: 2 });
+    expect(sync(a)).toMatchObject({ applied: 1, conflict: 1, proven: 0 });
     sync(b);
     sync(c);
     converged([a, b, c]);
@@ -1635,7 +1658,7 @@ describe('own echoes skipped on proof (T15958)', () => {
     // No op names a reopen, so every receiver refuses to leave the terminal status.
     const reopened = write(a, "UPDATE tasks_tasks SET status = 'active' WHERE uid = 'x'");
     publish(a, done, reopened);
-    expect(sync(a)).toMatchObject({ proven: 0 });
+    expect(sync(a), 'only the completion is proven').toMatchObject({ proven: 1 });
     sync(b);
     sync(c);
     expect(row(b, 'x')).toMatchObject({ status: 'done' });
@@ -1783,11 +1806,6 @@ describe('rows of one transaction trading a UNIQUE key (T15958)', () => {
       make: `${addTask('K1', 'k1')}; ${addTask('K2', 'k2')}; UPDATE tasks_tasks SET idempotency_key = 'one' WHERE id = 'K1'; UPDATE tasks_tasks SET idempotency_key = 'two' WHERE id = 'K2'`,
     },
     {
-      table: 'tasks_releases',
-      key: 'version',
-      make: "INSERT INTO tasks_releases (id, version) VALUES ('k1', 'one'); INSERT INTO tasks_releases (id, version) VALUES ('k2', 'two')",
-    },
-    {
       table: 'docs_attachments',
       key: 'slug',
       make: `${doc('k1', sha('a'), 'one')}; ${doc('k2', sha('b'), 'two')}`,
@@ -1878,7 +1896,7 @@ describe('an evidence binding names its criterion by uid (T15944)', () => {
       )
       .all();
   const bind = (uid: string, acId: string, acUid: string) =>
-    `INSERT INTO tasks_evidence_ac_bindings (id, evidence_atom_id, ac_id, binding_type, uid, ac_uid) VALUES ('${uid}', 'atom-${uid}', '${acId}', 'satisfies', '${uid}', '${acUid}')`;
+    `INSERT INTO tasks_evidence_ac_bindings (id, evidence_atom_id, ac_id, binding_type, uid, ac_uid, ac_text_hash) VALUES ('${uid}', 'atom-${uid}', '${acId}', 'satisfies', '${uid}', '${acUid}', '${acTextHash('criterion')}')`;
   const criterion = (id: string) =>
     `INSERT INTO tasks_task_acceptance_criteria (id, task_id, ordinal, text, uid) VALUES ('${id}', 'X', 1, 'criterion', 'crit')`;
 

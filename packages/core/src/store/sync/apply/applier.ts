@@ -108,7 +108,7 @@ import {
 } from '../inbox.js';
 import { inheritRetiredTxns } from '../inherit.js';
 import { applyOp, checkSchemaVersion } from '../merge/engine.js';
-import { mergeGroupsOf, mergeMayRefuse, mergeSpecFor } from '../merge/rules.js';
+import { mergeGroupsOf, mergeSpecFor } from '../merge/rules.js';
 import {
   type FieldState,
   type MergeConflict,
@@ -1477,8 +1477,16 @@ function withoutLocalColumns(
   st: StagedTxn,
   defs: (table: string) => CaptureTableDef | null,
 ): StagedTxn {
-  let changed = false;
-  const ops = st.txn.ops.map((op): LedgerOp => {
+  const ops = withoutLocalValues(st.txn.ops, defs);
+  return ops.some((op, i) => op !== st.txn.ops[i]) ? { ...st, txn: { ...st.txn, ops } } : st;
+}
+
+/** The ops of {@link withoutLocalColumns}; one that names no such column is returned as is. */
+function withoutLocalValues(
+  all: readonly LedgerOp[],
+  defs: (table: string) => CaptureTableDef | null,
+): LedgerOp[] {
+  return all.map((op): LedgerOp => {
     const def = defs(op.t);
     const local = new Set([
       ...(def?.localOnly ?? (def?.localRowid ? [def.localRowid] : [])),
@@ -1487,7 +1495,6 @@ function withoutLocalColumns(
     const has = (v: Readonly<Record<string, unknown>> | undefined): boolean =>
       v !== undefined && Object.keys(v).some((k) => local.has(k));
     if (!has(op.a) && !has(op.b) && !has(op.fh)) return op;
-    changed = true;
     return {
       ...op,
       ...(op.a ? { a: omitKeys(op.a, local) } : {}),
@@ -1495,7 +1502,6 @@ function withoutLocalColumns(
       ...(op.fh ? { fh: omitKeys(op.fh, local) } : {}),
     };
   });
-  return changed ? { ...st, txn: { ...st.txn, ops } } : st;
 }
 
 /** `record` without `keys`. */
@@ -1619,10 +1625,12 @@ function planOwnRebase(
 /**
  * Plan a page's scoped rebase (Rule 3): the unsequenced local transactions
  * whose footprint meets a foreign transaction of the page, or an own echo
- * of the page that fails the fast path, to a fixed point. Null when none.
+ * of the page that fails the fast path or that receivers would not take whole
+ * (T15958), to a fixed point. Null when none.
  */
 function planPageRebase(
   db: DatabaseSync,
+  api: ApplyApi,
   page: readonly StagedTxn[],
   defs: (table: string) => CaptureTableDef | null,
   localReplica: string,
@@ -1654,7 +1662,10 @@ function planPageRebase(
       const i = locals.findIndex((l) => l.txn === st.txn.txn);
       const own = locals[i];
       if (!own) continue;
-      if (echoInPlace(db, fp, own, i, latest)) {
+      if (
+        echoInPlace(db, fp, own, i, latest) &&
+        !mergeWouldDiffer(db, { api, defs }, localReplica, st)
+      ) {
         inPlace.add(own.txn);
         continue;
       }
@@ -1981,13 +1992,156 @@ function takePage(
   return out;
 }
 
+/** The value `col` had right after op `idx` of `next`: what a later own op moved it from, else its value now. */
+function valueAfter(
+  db: DatabaseSync,
+  api: ApplyApi,
+  def: CaptureTableDef,
+  uid: string,
+  col: string,
+  replica: string,
+  at: { readonly localSeq: number; readonly idx: number },
+): LedgerWireValue | undefined {
+  const later = db
+    .prepare(
+      `SELECT o.body, t.via FROM _sync_op o JOIN _sync_txn t ON t.txn = o.txn
+        WHERE o.tbl = ? AND o.uid = ? AND (t.local_seq > ? OR (t.local_seq = ? AND o.idx > ?))
+        ORDER BY t.local_seq, o.idx`,
+    )
+    .all(def.table, uid, at.localSeq, at.localSeq, at.idx) as Array<{ body: string; via: string }>;
+  for (const l of later) {
+    const op = JSON.parse(l.body) as LedgerOp;
+    if (op.b && col in op.b) return op.b[col];
+    // A repair or a rebind journals the row as it already stood.
+    const stood = op.a?.[col];
+    if (isJournalVia(l.via) && stood !== undefined) return stood as LedgerWireValue;
+    if (op.o !== 'U' || (op.a && col in op.a)) return undefined; // moved, from an unknown value
+  }
+  // A write not sealed yet may have moved it since.
+  if (db.prepare('SELECT 1 FROM _sync_capture WHERE tbl = ? AND uid = ?').get(def.table, uid)) {
+    return undefined;
+  }
+  return loadRowState(db, api, def, uid, replica).fields[col]?.value;
+}
+
+/**
+ * Whether the merge takes op `idx` of the own transaction `next` whole,
+ * judged as a receiver judges it: against the state the op was written on,
+ * which its row undo still holds (T15958). Read-only. A typed rule that would
+ * drop or change part of it, a conflict, or a state no longer known is a no.
+ *
+ * Rank-max candidates a terminal status hides are not compared: an echo
+ * applied in place does not record them on its origin either.
+ */
+function mergeTakesWhole(
+  db: DatabaseSync,
+  at: { readonly api: ApplyApi; readonly defs: (table: string) => CaptureTableDef | null },
+  replica: string,
+  st: StagedTxn,
+  next: { readonly txn: string; readonly localSeq: number },
+  idx: number,
+  op: LedgerOp,
+): boolean {
+  const def = at.defs(op.t);
+  const undo = readRowUndo(db, next.txn, idx);
+  if (!def || op.o === 'K' || (!undo && op.o !== 'I')) return false;
+  const spec = mergeSpecFor(op.t, def.columns);
+  const meta = undo?.meta ?? null;
+  let before: RowState = UNSEEN_ROW;
+  if (meta?.deleted) before = { live: false, tombstone: meta.hlc, fields: {} };
+  else if (meta || op.o !== 'I') {
+    // A repair or a rebind changes no value here, so a rebase judges it on its own values too.
+    const own = isJournalVia(st.txn.via) ? (op.a as Record<string, LedgerWireValue>) : undefined;
+    const was: Record<string, LedgerWireValue> = { ...own, ...(undo?.values ?? op.b) };
+    const read = new Set([
+      ...(spec.coupled ?? []).flatMap((c) => [c.status, c.column]),
+      ...Object.values(spec.rules ?? {}).flatMap((r) =>
+        r.kind === 'frozen-while' ? r.column : [],
+      ),
+      ...(isJournalVia(st.txn.via) ? mergeGroupsOf(op.t, def.columns).flat() : []),
+    ]);
+    if (op.o === 'U') {
+      for (const col of Object.keys(op.a ?? {})) if (!(col in was)) return false;
+      for (const col of read) {
+        if (col in was || !def.columns.includes(col)) continue;
+        const value = valueAfter(db, at.api, def, op.u, col, replica, {
+          localSeq: next.localSeq,
+          idx,
+        });
+        if (value === undefined) return false;
+        was[col] = value;
+      }
+    }
+    const fields: Record<string, FieldState> = {};
+    // A row from before the journal has no meta: it stands at the genesis HLC.
+    const floor = encodeHlc(genesisHlc(replica));
+    const hlcs = meta ? fieldHlcsOf(def, meta) : {};
+    for (const col of def.columns) {
+      if (def.identity.includes(col)) continue;
+      const hlc = hlcs[col] ?? floor;
+      const leave = undo?.state?.leaves[col];
+      const frontier = undo?.state?.frontiers[col];
+      fields[col] = {
+        value: was[col] ?? null, // read by no rule unless it is in `was`
+        hlc,
+        ...(leave !== undefined ? { leave } : {}),
+        ...(frontier !== undefined ? { frontier } : {}),
+      };
+    }
+    before = { live: true, tombstone: null, fields };
+  }
+  const echo = journalGroups(ownEcho(op, st, replica), st, before, def.columns);
+  const out = applyOp(before, echo, { table: spec, actorOp: st.txn.actor?.op ?? null });
+  // A rebind also journals rows that were gone already: gone is gone, whatever the stamps.
+  if (op.o === 'D') {
+    return !out.next.live && (out.conflicts.length === 0 || isJournalVia(st.txn.via));
+  }
+  if (out.status === 'void' || out.status === 'pending' || out.status === 'refused-schema') {
+    return false;
+  }
+  // Every column stands as the op has it, whether it wins now or stood there already.
+  return (
+    (out.conflicts.length === 0 || isJournalVia(st.txn.via)) &&
+    [...Object.keys(echo.a ?? {}), ...out.written].every(
+      (col) =>
+        canonicalJson(out.next.fields[col]?.value ?? null) === canonicalJson(echo.a?.[col] ?? null),
+    )
+  );
+}
+
+/**
+ * Whether receivers would drop or change part of this own echo. In place it
+ * merges into a row that already holds it, so no rule would refuse it here and
+ * the origin alone would keep the value: it has to be rewound first (T15958).
+ * An op without row undo cannot be rewound and is not judged.
+ */
+function mergeWouldDiffer(
+  db: DatabaseSync,
+  at: { readonly api: ApplyApi; readonly defs: (table: string) => CaptureTableDef | null },
+  replica: string,
+  st: StagedTxn,
+): boolean {
+  const { txn } = st.txn;
+  const row = db.prepare('SELECT local_seq AS n FROM _sync_txn WHERE txn = ?').get(txn) as
+    | { n: number }
+    | undefined;
+  if (!row) return false;
+  const next = { txn, localSeq: Number(row.n) };
+  return st.txn.ops.some(
+    (op, i) =>
+      op.o !== 'K' &&
+      readRowUndo(db, txn, i) !== undefined &&
+      !mergeTakesWhole(db, at, replica, st, next, i, op),
+  );
+}
+
 /**
  * Sequence the own echoes at the head of `staged` that provably change nothing
  * (T15958), without rewinding or applying them. Each must be the next own
  * transaction in commit order, equal the sealed one op for op, meet no foreign
- * write since, carry no hold or conflict, and write nothing the merge or a
- * post-apply check could decide otherwise on a receiver. The first that fails
- * one of these ends the run and takes the normal path.
+ * write since, carry no hold or conflict, and be taken whole by the merge and
+ * the post-apply checks, as on a receiver ({@link mergeTakesWhole}). The first
+ * that fails one of these ends the run and takes the normal path.
  *
  * @param after - The last own transaction (`local_seq`) already proven.
  * @returns The transactions sequenced, and the last one's `local_seq`.
@@ -1996,7 +2150,12 @@ function sequenceProven(
   db: DatabaseSync,
   staged: Iterable<StagedTxn>,
   opts: ApplyStagedOptions,
-  at: { readonly frame: string | null; readonly after: number; readonly now: () => number },
+  at: {
+    readonly api: ApplyApi;
+    readonly defs: (table: string) => CaptureTableDef | null;
+    readonly after: number;
+    readonly now: () => number;
+  },
 ): { readonly done: readonly StagedTxn[]; readonly after: number } {
   const start = at.now();
   const nowIso = new Date(start).toISOString();
@@ -2006,16 +2165,20 @@ function sequenceProven(
   const done: StagedTxn[] = [];
   const marks: Parameters<typeof markAllSequenced>[1][number][] = [];
   let after = at.after;
+  let ops = 0;
   for (const st of staged) {
+    ops += st.txn.ops.length;
+    // The bounds of any page; one larger transaction still goes whole.
+    if (done.length > 0 && ops > (opts.pageOps ?? REBASE_PAGE_OPS)) break;
     if (done.length > 0 && at.now() - start > (opts.pageMs ?? REBASE_PAGE_MS)) break;
-    if (st.replicaId !== opts.replica || isJournalVia(st.txn.via)) break;
-    if (st.txn.ops.some(mergeMayRefuse)) break;
+    if (st.replicaId !== opts.replica) break;
     if (checkSchemaVersion(st.schemaVersion, st.txn.v)) break;
     if (!isWithinSkew(parseHlc(st.txn.hlc), start)) break;
     const next = nextUnsequenced(db, after);
     if (next?.txn !== st.txn.txn || txnHasHold(db, next.txn)) break;
     if (conflicted.get(st.key.stream, st.key.seq, st.key.txnIdx) !== undefined) break;
-    if (!echoUnchanged(db, next, st.txn.ops)) break;
+    if (!echoUnchanged(db, next, st.txn.ops, (o) => withoutLocalValues(o, at.defs))) break;
+    if (!st.txn.ops.every((op, i) => mergeTakesWhole(db, at, opts.replica, st, next, i, op))) break;
     if (checkTaskTreeShape(db, treeShapePage(st.txn.ops)).length > 0) break;
     after = next.localSeq;
     marks.push({ local: next, at: { stream: st.key.stream, seq: st.key.seq, nowIso } });
@@ -2024,7 +2187,7 @@ function sequenceProven(
   if (done.length > 0) {
     markAllSequenced(db, marks);
     for (const st of done) {
-      markTxns(db, st.parts, 'applied', { frame: at.frame, reason: null, nowIso });
+      markTxns(db, st.parts, 'applied', { frame: at.api.frame, reason: null, nowIso });
     }
   }
   return { done, after };
@@ -2369,7 +2532,8 @@ export function applyStagedTxns(db: DatabaseSync, opts: ApplyStagedOptions): App
           const pageIso = new Date(pageStart).toISOString();
           if (sequencingOn && held.size === 0 && heldReplicas.size === 0) {
             const run = sequenceProven(db, staged.slice(at), opts, {
-              frame: api.frame,
+              api,
+              defs,
               after: provenUpTo,
               now,
             });
@@ -2385,6 +2549,7 @@ export function applyStagedTxns(db: DatabaseSync, opts: ApplyStagedOptions): App
           const planned = sequencingOn
             ? planPageRebase(
                 db,
+                api,
                 page.map((p) => p.st),
                 defs,
                 opts.replica,
