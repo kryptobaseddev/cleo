@@ -1185,13 +1185,15 @@ export function insertIdentityRowNative(
 
 /**
  * Give the row of `table` identified by (`oldUid`, `birthFp`) the uid
- * `newUid` (a uid re-key; the birth fingerprint never changes).
+ * `newUid` (a uid re-key). The birth fingerprint changes only when the row
+ * becomes another device's row of the same entity (T16251).
  *
  * @param nativeDb - The project `cleo.db` handle.
  * @param table - Declared minted table.
  * @param oldUid - The colliding uid.
  * @param birthFp - The row's birth fingerprint.
  * @param newUid - Its new uid.
+ * @param newBirthFp - Its new birth fingerprint, when that changes too.
  * @returns Rows changed (0 or 1).
  * @task T12341
  */
@@ -1201,11 +1203,14 @@ export function setRowUidNative(
   oldUid: string,
   birthFp: string,
   newUid: string,
+  newBirthFp: string = birthFp,
 ): number {
   return Number(
     nativeDb
-      .prepare(`UPDATE main.${quoteIdent(table)} SET uid = ? WHERE uid = ? AND birth_fp = ?`)
-      .run(newUid, oldUid, birthFp).changes,
+      .prepare(
+        `UPDATE main.${quoteIdent(table)} SET uid = ?, birth_fp = ? WHERE uid = ? AND birth_fp = ?`,
+      )
+      .run(newUid, newBirthFp, oldUid, birthFp).changes,
   );
 }
 

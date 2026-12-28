@@ -43,6 +43,7 @@ import {
 import { type RowMetaFull, readRowMetaFull } from './row-meta.js';
 import { hasTable } from './schema.js';
 import { canonicalJson } from './sealer-values.js';
+import { MAX_ALIAS_HOPS, rowAlias, UID_ALIAS_JOURNAL_TABLE } from './uid-alias.js';
 
 /** The ledger schemas, loaded (with zod) on first validation. */
 const ledger = lazyModule<typeof Ledger>('@cleocode/contracts/ledger');
@@ -428,6 +429,8 @@ export interface UnsequencedTxn extends LocalTxn {
    * `via: 'repair'` too, and its actor tells it apart.
    */
   readonly journalOnly: boolean;
+  /** This replica gave a row that lost its uid another one; a rewind leaves that standing (T16251). */
+  readonly rekey: boolean;
   /** The frame's actor (`LedgerActor`), when it was JSON. */
   readonly actor: LedgerActor | null;
   readonly actorOp: string | null;
@@ -454,7 +457,9 @@ export function isJournalVia(via: string): boolean {
 }
 
 /**
- * Every sealed local transaction not yet sequenced, in local commit order.
+ * Every sealed local transaction not yet sequenced, in local commit order. An
+ * op on a row this replica re-keyed later names the uid the row has now: the
+ * re-key is never rewound, since another row holds the old uid (T16251).
  *
  * @param db - The store.
  * @param parsed - Per-apply cache keyed by the complete body, so a rewritten op always misses.
@@ -466,11 +471,17 @@ export function unsequencedLocalTxns(
 ): UnsequencedTxn[] {
   const txns = db
     .prepare(
-      `SELECT t.txn, t.frame, t.via, t.actor FROM _sync_txn t
+      `SELECT t.txn, t.frame, t.via, t.kind, t.actor FROM _sync_txn t
         WHERE t.state IN ('sealed', 'segmented') AND NOT EXISTS (SELECT 1 FROM _sync_sequenced s WHERE s.txn = t.txn)
         ORDER BY t.local_seq`,
     )
-    .all() as Array<{ txn: string; frame: string | null; via: string; actor: string | null }>;
+    .all() as Array<{
+    txn: string;
+    frame: string | null;
+    via: string;
+    kind: string;
+    actor: string | null;
+  }>;
   const ops = db.prepare('SELECT body FROM _sync_op WHERE txn = ? ORDER BY idx');
   // Every frame's undo position in one pass (T15148): `_sync_undo` has no
   // `txn_local` index, and a lookup per transaction scanned it each time.
@@ -483,7 +494,7 @@ export function unsequencedLocalTxns(
         .all() as Array<{ frame: string; p: number }>
     ).map((r) => [r.frame, Number(r.p)]),
   );
-  return txns.map((t) => {
+  const out = txns.map((t): UnsequencedTxn => {
     const local: LocalTxn = {
       txn: t.txn,
       frame: t.frame,
@@ -501,6 +512,7 @@ export function unsequencedLocalTxns(
     return {
       ...local,
       journalOnly: isJournalVia(t.via) && t.actor !== FK_ORPHANS_ACTOR,
+      rekey: t.kind === 'rekey',
       actor,
       actorOp: actorOpOf(t.actor),
       ops: (ops.all(t.txn) as Array<{ body: string }>).map(({ body }) => {
@@ -513,6 +525,36 @@ export function unsequencedLocalTxns(
       }),
     };
   });
+  followOwnRekeys(db, out);
+  return out;
+}
+
+/** Name in every op the uid its row has now: by a later unsent re-key, or by the alias a sequenced one left. */
+function followOwnRekeys(db: DatabaseSync, txns: UnsequencedTxn[]): void {
+  const later = new Map<string, LedgerOp>();
+  const rowOf = (o: LedgerOp, bfp: string | undefined): string => `${o.t}\u0000${o.u}\u0000${bfp}`;
+  const aliases = hasTable(db, UID_ALIAS_JOURNAL_TABLE);
+  const step = (o: LedgerOp): LedgerOp => {
+    const k = later.get(rowOf(o, o.bfp));
+    if (k?.nu) return { ...o, u: k.nu, ...(k.bfp ? { bfp: k.bfp } : {}) };
+    const at = aliases && o.bfp ? rowAlias(db, o.t, o.u, o.bfp) : null;
+    return at ? { ...o, u: at.uid, bfp: at.bfp } : o;
+  };
+  const follow = (o: LedgerOp): LedgerOp => {
+    let cur = o;
+    for (let hop = 0; hop < MAX_ALIAS_HOPS; hop++) {
+      const next = step(cur);
+      if (next.u === cur.u && next.bfp === cur.bfp) break;
+      cur = next;
+    }
+    return cur;
+  };
+  for (let i = txns.length - 1; i >= 0; i--) {
+    const l = txns[i] as UnsequencedTxn;
+    if (l.rekey) {
+      for (const o of l.ops) if (o.o === 'K') later.set(rowOf(o, o.obfp ?? o.bfp), o);
+    } else txns[i] = { ...l, ops: l.ops.map(follow) };
+  }
 }
 
 /** A local op's row undo: the merge state (and, once replayed, the values) before it. */

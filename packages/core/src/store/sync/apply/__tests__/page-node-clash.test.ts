@@ -1,0 +1,223 @@
+/**
+ * Two devices that derive the same page node, or give out one number in the
+ * same second, settle (T16251).
+ *
+ * @task T16251
+ */
+
+import { describe, expect, it } from 'vitest';
+import {
+  addChild,
+  all,
+  converged,
+  type Device,
+  device,
+  newStream,
+  push,
+  quiet,
+  settled,
+  shared,
+  state,
+  sync,
+  write,
+} from './display-key-fixture.js';
+
+const ORDERS = [
+  [0, 1, 2],
+  [2, 1, 0],
+  [1, 2, 0],
+] as const;
+
+/** The node as a device derives it: raw SQL, so its uid is made from id and second. */
+const node = (id: string, label: string, second: number): string =>
+  `INSERT INTO brain_page_nodes (id, node_type, label, created_at, updated_at, last_activity_at)
+     VALUES ('${id}', '${id.split(':')[0]}', '${label}', '2026-12-28 10:00:0${second}', '2026-12-28 10:00:0${second}', '2026-12-28 10:00:0${second}')`;
+const nodes = (d: Device) =>
+  all(
+    d,
+    'SELECT id, uid, birth_fp, label, quality_score, metadata_json, unixepoch(created_at) AS born FROM brain_page_nodes ORDER BY id',
+  );
+
+/** Every device holds the same nodes, one of each id, and nothing waits. */
+function oneNode(devices: readonly Device[], id: string): void {
+  converged(devices);
+  const [first] = devices as [Device];
+  expect(nodes(first).filter((n) => n.id === id)).toHaveLength(1);
+  for (const d of devices) expect(nodes(d)).toEqual(nodes(first));
+}
+
+describe('devices that derive the same page node (T16251)', () => {
+  for (const id of ['task:T900', 'session:ses_1', 'observation:O-1']) {
+    for (const order of [
+      [0, 1],
+      [1, 0],
+    ]) {
+      it(`${id}: two devices, order ${order.join('-')}`, async () => {
+        const devices = [await device('a'), await device('b')];
+        if (id.startsWith('task:')) {
+          write(
+            devices[0] as Device,
+            "INSERT INTO tasks_tasks (id, title, type, status, priority) VALUES ('T900', 'one task', 'epic', 'pending', 'medium')",
+          );
+          for (const d of [...devices, ...devices]) sync(d);
+        }
+        for (const [i, d] of devices.entries()) write(d, node(id, `from ${i}`, i));
+        quiet(order.map((i) => devices[i] as Device));
+        oneNode(devices, id);
+        // What each writes to it later reaches the other.
+        for (const [i, score] of [0.1, 0.9].entries()) {
+          write(
+            devices[i] as Device,
+            `UPDATE brain_page_nodes SET quality_score = ${score} WHERE id = '${id}'`,
+          );
+          quiet(devices);
+          oneNode(devices, id);
+          expect(nodes(devices[0] as Device).find((n) => n.id === id)?.quality_score).toBe(score);
+        }
+      });
+    }
+  }
+
+  it('three devices, in every publish order, with a write before the first sync', async () => {
+    for (const [run, order] of ORDERS.entries()) {
+      newStream();
+      const devices: Device[] = [];
+      for (const name of ['a', 'b', 'c'] as const) devices.push(await device(name, name + run));
+      for (const [i, d] of devices.entries()) {
+        write(d, node(`session:${run}`, `from ${i}`, i));
+        write(d, `UPDATE brain_page_nodes SET metadata_json = '{"by":${i}}'`);
+      }
+      quiet(order.map((i) => devices[i] as Device));
+      oneNode(devices, `session:${run}`);
+    }
+  });
+
+  it('a delete on one device meets the node the other one derives', async () => {
+    // The same nodes on both; the text of a deleted twin may stay on one device
+    // until the node is derived again.
+    const ids = (d: Device) => nodes(d).map((n) => [n.id, n.uid, n.birth_fp]);
+    let run = 0;
+    for (const order of [
+      [0, 1],
+      [1, 0],
+    ]) {
+      for (const deleter of [0, 1]) {
+        newStream();
+        const devices: Device[] = [];
+        for (const name of ['a', 'b'] as const) devices.push(await device(name, name + run));
+        run += 1;
+        const own = devices[deleter] as Device;
+        for (const [i, d] of devices.entries()) write(d, node('session:x', `from ${i}`, i));
+        write(own, "DELETE FROM brain_page_nodes WHERE id = 'session:x'");
+        quiet(order.map((i) => devices[i] as Device));
+        converged(devices);
+        expect(ids(devices[1] as Device)).toEqual(ids(devices[0] as Device));
+        for (const [i, d] of devices.entries()) write(d, node('session:y', `from ${i}`, i));
+        push(own);
+        write(own, "DELETE FROM brain_page_nodes WHERE id = 'session:y'");
+        quiet(order.map((i) => devices[i] as Device));
+        converged(devices);
+        expect(ids(devices[1] as Device)).toEqual(ids(devices[0] as Device));
+      }
+    }
+  });
+
+  it('a delete and a later new node under the id reach both devices', async () => {
+    const devices = [await device('a'), await device('b')] as [Device, Device];
+    for (const [i, d] of devices.entries()) write(d, node('session:x', `from ${i}`, i));
+    quiet(devices);
+    write(devices[1], "DELETE FROM brain_page_nodes WHERE id = 'session:x'");
+    quiet(devices);
+    for (const d of devices) expect(nodes(d)).toEqual([]);
+    write(devices[0], node('session:x', 'again', 5));
+    quiet(devices);
+    oneNode(devices, 'session:x');
+  });
+});
+
+describe('one number given out twice in the same second (T16251)', () => {
+  /** Both create it at the same instant. */
+  const sameSecond = async (devices: readonly Device[]): Promise<string[]> => {
+    const now = Date.now();
+    const fps: string[] = [];
+    for (const [i, d] of devices.entries()) fps.push(await addChild(d, `task ${i}`, 'T002', now));
+    return fps;
+  };
+
+  for (const order of [
+    [0, 1],
+    [1, 0],
+  ]) {
+    it(`two devices, order ${order.join('-')}`, async () => {
+      const devices = await shared('a', 'b');
+      const fps = await sameSecond(devices);
+      quiet(order.map((i) => devices[i] as Device));
+      settled(
+        devices,
+        ['task 0', 'task 1'],
+        (fps[0] as string) < (fps[1] as string) ? 'task 0' : 'task 1',
+      );
+      for (const d of devices) expect(nodes(d)).toEqual(nodes(devices[0] as Device));
+    });
+  }
+
+  for (const [table, column, kind, id, extra, values] of [
+    [
+      'brain_decisions',
+      'decision',
+      'decision',
+      'D001',
+      'type, rationale, confidence',
+      "'technical', 'why', 'high'",
+    ],
+    ['brain_sticky_notes', 'content', 'sticky', 'SN-001', 'status', "'active'"],
+  ] as const) {
+    it(`${table}: three devices, in every publish order`, async () => {
+      for (const [run, order] of ORDERS.entries()) {
+        newStream();
+        const devices: Device[] = [];
+        for (const name of ['a', 'b', 'c'] as const) devices.push(await device(name, name + run));
+        for (const [i, d] of devices.entries()) {
+          write(
+            d,
+            `INSERT INTO ${table} (id, ${column}, ${extra}, created_at)
+               VALUES ('${id}', 'text ${i}', ${values}, '2026-12-28 10:00:00');
+             ${node(`${kind}:${id}`, `text ${i}`, 0)}`,
+          );
+        }
+        quiet(order.map((i) => devices[i] as Device));
+        converged(devices);
+        const rows = (d: Device) =>
+          all(d, `SELECT uid, id, ${column} AS text FROM ${table} ORDER BY uid`);
+        for (const d of devices) {
+          expect(rows(d)).toEqual(rows(devices[0] as Device));
+          expect(nodes(d)).toEqual(nodes(devices[0] as Device));
+        }
+        const got = rows(devices[0] as Device);
+        expect(got.map((r) => r.text).sort()).toEqual(['text 0', 'text 1', 'text 2']);
+        expect(new Set(got.map((r) => r.id)).size).toBe(3);
+        // A decision's node is renamed with it, so each keeps its own.
+        if (kind === 'decision') {
+          expect(
+            nodes(devices[0] as Device)
+              .map((n) => [n.id, n.label])
+              .sort(),
+          ).toEqual(got.map((r) => [`decision:${r.id}`, r.text]).sort());
+        }
+      }
+    });
+  }
+
+  for (const order of ORDERS) {
+    it(`three devices, order ${order.join('-')}`, async () => {
+      const devices = await shared('a', 'b', 'c');
+      await sameSecond(devices);
+      quiet(order.map((i) => devices[i] as Device));
+      converged(devices);
+      for (const d of devices) {
+        expect(state(d).tasks.map((t) => t.title)).toEqual(['task 0', 'task 1', 'task 2']);
+        expect(nodes(d)).toEqual(nodes(devices[0] as Device));
+      }
+    });
+  }
+});
