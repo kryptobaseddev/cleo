@@ -82,7 +82,9 @@ async function openRecord(
     try {
       const entry = await readAkb(p, id, citation, artifactDigest);
       if (entry?.provenance) {
-        entry.links = extractWikilinkTargets(entry.content).map((target) => linked(project, target));
+        entry.links = extractWikilinkTargets(entry.content).map((target) =>
+          linked(project, target),
+        );
       }
       return entry;
     } catch {
