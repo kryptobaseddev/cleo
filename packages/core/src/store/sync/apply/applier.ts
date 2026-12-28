@@ -65,8 +65,15 @@
 import type { DatabaseSync } from 'node:sqlite';
 import type { CloudNumberReport, TableScope } from '@cleocode/contracts';
 import type { LedgerActor, LedgerOp, LedgerWireValue } from '@cleocode/contracts/ledger';
+import { buildAcRowId } from '../../../tasks/ac-identity.js';
 import { yieldedDocSlug } from '../../row-identity.js';
-import { BIRTH_FP_COLUMN, displayKeyColumn, UID_COLUMN } from '../../row-identity-registry.js';
+import {
+  BIRTH_FP_COLUMN,
+  CRITERIA,
+  displayKeyColumn,
+  placeOf,
+  UID_COLUMN,
+} from '../../row-identity-registry.js';
 import { type CaptureTableDef, captureTableDef } from '../capture.js';
 import {
   announcePlacedRekeys,
@@ -78,14 +85,17 @@ import {
   foreignKeyHolder,
   isDisplayRename,
   keyClaim,
+  outdated,
+  parkedCriteria,
   remintLostKeyCollisions,
   repointOwnDecisionText,
+  seatCriteria,
   settleLostUidCollisions,
+  stagedOps,
   underHeldKeys,
   underLaterKeys,
 } from '../collision-settle.js';
 import { recordConflictOnce, recordConflicts, resolveHeldConflicts } from '../conflicts.js';
-import { CRITERIA, parkedCriteria, placeOf, seatCriteria } from '../criterion-place.js';
 import {
   clearFieldLeaves,
   type FieldFrontier,
@@ -116,7 +126,6 @@ import {
   type TableMergeSpec,
   UNSEEN_ROW,
 } from '../merge/types.js';
-import { numberReport } from '../number-collisions.js';
 import { remapPending } from '../remap.js';
 import { isInheritedHistory } from '../retire.js';
 import { fieldHlcsOf, type RowMetaFull, readRowMetaFull, restoreRowMeta } from '../row-meta.js';
@@ -194,6 +203,11 @@ export interface ApplyStagedOptions {
    * An op whose sealed secret has no entry here stays pending.
    */
   readonly secrets?: ReadonlyMap<string, LedgerWireValue>;
+  /**
+   * Reads the numbers two devices both gave, for {@link ApplyReport.numbers}
+   * (T16060). The pull loads and passes it, so the store's start path does not.
+   */
+  readonly numberReport?: (db: DatabaseSync, since: string) => CloudNumberReport;
 }
 
 /**
@@ -448,12 +462,6 @@ function uidCollision(
     resolution,
     opHlc: op.h,
   };
-}
-
-/** Whether the live row already has a newer value of `col` than the update `op` brings. */
-function outdated(db: DatabaseSync, def: CaptureTableDef, op: LedgerOp, col: string): boolean {
-  const meta = op.o === 'U' ? readRowMetaFull(db, op.t, op.u) : undefined;
-  return meta !== undefined && !meta.deleted && (fieldHlcsOf(def, meta)[col] ?? meta.hlc) > op.h;
 }
 
 /**
@@ -1444,6 +1452,34 @@ function followDisplayKey(
   for (const r of child) {
     if (taken.get(r.task, `child:${move.to}`) !== undefined) continue;
     c.api.writeFields(CRITERIA, r.uid, { source_key: `child:${move.to}` });
+  }
+  // The same for an id derived from the old number, while that delete waits
+  // here: the task that keeps the number derives the same id.
+  const named = c.db
+    .prepare(
+      `SELECT uid, id, task_id AS task, text FROM main.${CRITERIA}
+        WHERE (task_id = ? OR source_key = ?) AND uid IS NOT NULL`,
+    )
+    .all(move.to, `child:${move.to}`) as Array<{
+    uid: string;
+    id: string;
+    task: string;
+    text: string;
+  }>;
+  const lost = named.filter(
+    (r) =>
+      r.id ===
+      (r.task === move.to
+        ? buildAcRowId(move.from, r.text)
+        : buildAcRowId(r.task, `child:${move.from}`)),
+  );
+  if (lost.length > 0) {
+    const deleted = new Set(
+      stagedOps(c.db, c.st.key.stream)
+        .filter((o) => o.o === 'D' && o.t === CRITERIA)
+        .map((o) => o.u),
+    );
+    for (const r of lost) if (deleted.has(r.uid)) c.api.writeFields(CRITERIA, r.uid, { id: r.uid });
   }
   followLocalTaskRefs(c.db, c.defs, move.from, move.to);
 }
@@ -2568,7 +2604,9 @@ export function applyStagedTxns(db: DatabaseSync, opts: ApplyStagedOptions): App
       deferred: 0,
     };
   }
-  const known = new Set(numberReport(db, NUMBERS_SINCE).renumbered.map((r) => `${r.from}>${r.to}`));
+  const report = (): CloudNumberReport =>
+    opts.numberReport?.(db, NUMBERS_SINCE) ?? { renumbered: [], waiting: [] };
+  const known = new Set(report().renumbered.map((r) => `${r.from}>${r.to}`));
   reopenRefusedSchema(db, opts.stream);
   inheritRetiredTxns(db, opts.scope, opts.replica);
   opts.seal?.();
@@ -2768,7 +2806,7 @@ export function applyStagedTxns(db: DatabaseSync, opts: ApplyStagedOptions): App
   // Every other replica that had placed a re-keyed loser announces the
   // re-key, so its earlier references follow the loser too (T13399).
   if (announcePlacedRekeys(db, opts, new Date(now()).toISOString()) > 0) opts.seal?.();
-  const numbers = numberReport(db, NUMBERS_SINCE);
+  const numbers = report();
   const renumbered = numbers.renumbered.filter((r) => !known.has(`${r.from}>${r.to}`));
   const count = (s: InboxStatus): number => [...last.values()].filter((v) => v === s).length;
   return {

@@ -1345,6 +1345,31 @@ export const DISPLAY_KEYS: Readonly<Record<string, DisplayKeyTable>> = {
  */
 export const HELD_KEY_SUFFIX = '~held';
 
+/** The table whose rows hold a place, unique per task. */
+export const CRITERIA = 'tasks_task_acceptance_criteria';
+
+/** Parked ordinals of one place are this far apart; no task has as many criteria. */
+export const PARK_STEP = 1_000_000;
+
+/**
+ * The place a criterion's stored or sealed ordinal stands for (T16060).
+ *
+ * `UNIQUE(task_id, ordinal)` gives a place to one criterion, but two devices
+ * can give it to two while offline. A place is therefore never a reason to
+ * refuse or hold a write. The merge knows the place the newest write gave each
+ * criterion; the store shows it there, or parks it off the list while a
+ * criterion with a better claim has that place. A parked ordinal is negative
+ * and still tells the place, so which criterion is shown where depends only on
+ * the merged rows, never on the order they came in. The device that finds one
+ * parked then writes it a free place.
+ *
+ * @param ordinal - The ordinal.
+ * @returns The place.
+ */
+export function placeOf(ordinal: number): number {
+  return ordinal < 0 ? -ordinal % PARK_STEP : ordinal;
+}
+
 /**
  * The counter display-key column of `table`, or null when its key is not a
  * counter (T13405).

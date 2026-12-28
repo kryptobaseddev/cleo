@@ -32,7 +32,13 @@
 import type { DatabaseSync, SQLInputValue, StatementSync } from 'node:sqlite';
 import type { TableScope } from '@cleocode/contracts';
 import type { LedgerWireValue } from '@cleocode/contracts/ledger';
-import { BIRTH_FP_COLUMN, UID_COLUMN } from '../../row-identity-registry.js';
+import {
+  BIRTH_FP_COLUMN,
+  CRITERIA,
+  PARK_STEP,
+  placeOf,
+  UID_COLUMN,
+} from '../../row-identity-registry.js';
 import { transformColumnValue } from '../../schema/schema-utils.js';
 import {
   type ApplyIntent,
@@ -43,7 +49,6 @@ import {
   SECRET_INTENT,
 } from '../apply-intent.js';
 import { type CaptureTableDef, captureTableDef, enc } from '../capture.js';
-import { CRITERIA, parkedOrdinal, placeOf } from '../criterion-place.js';
 import { moveFieldState } from '../field-leave.js';
 import { syncSetTables } from '../flags.js';
 import {
@@ -58,6 +63,14 @@ import {
 import { decodeEnc } from '../sealer-values.js';
 import { isTriggerClassSuspended } from '../trigger-classes.js';
 import { type ChildKey, localChildKeys, syncSetChildKeys } from './fk.js';
+
+/** The first free parked ordinal for `place` on the task with display id `taskId` (T16060). */
+function parkedOrdinal(db: DatabaseSync, taskId: LedgerWireValue, place: number): number {
+  const taken = db.prepare(`SELECT 1 FROM main.${CRITERIA} WHERE task_id = ? AND ordinal = ?`);
+  let at = -(place + PARK_STEP);
+  while (taken.get(String(taskId), at) !== undefined) at -= PARK_STEP;
+  return at;
+}
 
 /** A write the API refuses (unknown table or column, a missing row). */
 export class ApplyWriteError extends Error {

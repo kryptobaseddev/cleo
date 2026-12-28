@@ -55,7 +55,13 @@ import { createHash } from 'node:crypto';
 import type { DatabaseSync, StatementSync } from 'node:sqlite';
 import type { TableScope } from '@cleocode/contracts';
 import { naturalRowUid } from '../row-identity.js';
-import { BIRTH_FP_COLUMN, rowIdentitySpec, UID_COLUMN } from '../row-identity-registry.js';
+import {
+  BIRTH_FP_COLUMN,
+  CRITERIA,
+  placeOf,
+  rowIdentitySpec,
+  UID_COLUMN,
+} from '../row-identity-registry.js';
 import { loadFrameIntents, subtractApplyIntents } from './apply-intent.js';
 import {
   type CaptureTableDef,
@@ -66,7 +72,6 @@ import {
   syncSetTables,
 } from './capture.js';
 import { sealWallCeiling, tickClock, withImmediateTransaction } from './clock-store.js';
-import { CRITERIA, placeOf } from './criterion-place.js';
 import {
   actorOpOf,
   clearFieldLeaves,

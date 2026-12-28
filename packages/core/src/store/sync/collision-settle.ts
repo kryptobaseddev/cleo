@@ -32,10 +32,12 @@ import {
 import { mintRowUid } from '../row-identity.js';
 import {
   BIRTH_FP_COLUMN,
+  CRITERIA,
   DISPLAY_KEYS,
   type DisplayKeyTable,
   displayKeyColumn,
   HELD_KEY_SUFFIX,
+  placeOf,
   rowIdentitySpec,
   UID_COLUMN,
 } from '../row-identity-registry.js';
@@ -56,8 +58,8 @@ import {
   finishCaptureFrame,
   openCaptureFrame,
 } from './capture.js';
-import { CRITERIA, parkedCriteria, placeOf } from './criterion-place.js';
 import { type StagedTxn, stagedTxns } from './inbox.js';
+import { fieldHlcsOf, readRowMetaFull } from './row-meta.js';
 import { hasTable } from './schema.js';
 import { markAliasAnnounced, owedAnnouncements } from './uid-alias.js';
 
@@ -137,12 +139,12 @@ function authoredHere(
 
 /**
  * The replica that stands for `replica` now: itself, or the last of its
- * successors on `stream` when a rebind retired it.
+ * confirmed successors on `stream` when a rebind retired it.
  */
 function heirOf(db: DatabaseSync, stream: string, replica: string): string {
   if (!hasTable(db, '_sync_retired')) return replica;
   const next = db.prepare(
-    'SELECT successor FROM _sync_retired WHERE stream = ? AND replica_id = ?',
+    'SELECT successor FROM _sync_retired WHERE stream = ? AND replica_id = ? AND confirmed_at IS NOT NULL',
   );
   const seen = new Set<string>();
   let at = replica;
@@ -310,6 +312,8 @@ export function remintLostKeyCollisions(db: DatabaseSync, opts: SettleOptions): 
       .get(key) as { uid: string | null; fp: string | null } | undefined;
     // Only the loser (the greater fingerprint) moves, and only by its origin.
     if (!holder?.uid || !holder.fp || holder.uid === op.u || !(op.bfp < holder.fp)) continue;
+    const def = defs(op.t);
+    if (def && outdated(db, def, op, col)) continue;
     if (!authoredFpHere(db, op.t, holder.fp, opts)) continue;
     remint(op.t, holder.uid, holder.fp);
   }
@@ -473,6 +477,57 @@ export function foldKeyColumn(table: string): string | null {
     : displayKeyColumn(table);
 }
 
+/** A criterion as its claim on a place is judged. */
+type Claim = {
+  readonly uid: string;
+  readonly task: string;
+  readonly ordinal: number;
+  /** 1 when it stands for a child task: `cleo add` placed it, no person did. */
+  readonly child: number;
+  readonly fp: string;
+};
+
+const CLAIM = `SELECT uid, task_id AS task, ordinal, kind = 'child_task' AS child,
+  coalesce(birth_fp, '') AS fp FROM main.${CRITERIA}`;
+
+/** Whether `a` keeps a place `b` claims too: a written criterion, then the smaller fingerprint. */
+function keepsPlace(a: Claim, b: Claim): boolean {
+  if (a.child !== b.child) return a.child < b.child;
+  return a.fp === b.fp ? a.uid < b.uid : a.fp < b.fp;
+}
+
+/** The parked criteria. */
+function parked(db: DatabaseSync): Claim[] {
+  if (!hasTable(db, CRITERIA)) return [];
+  return db.prepare(`${CLAIM} WHERE ordinal < 0 AND uid IS NOT NULL ORDER BY uid`).all() as Claim[];
+}
+
+/**
+ * The criteria parked off their place.
+ *
+ * @param db - The store.
+ * @returns Their uids.
+ */
+export function parkedCriteria(db: DatabaseSync): string[] {
+  return parked(db).map((c) => c.uid);
+}
+
+/**
+ * Give each place to the criterion with the best claim on it.
+ *
+ * @param db - The store.
+ * @param seat - Writes a criterion's ordinal in an apply frame, parking who has it.
+ */
+export function seatCriteria(db: DatabaseSync, seat: (uid: string, ordinal: number) => void): void {
+  const at = db.prepare(`${CLAIM} WHERE task_id = ? AND ordinal = ?`);
+  // One turn each: a criterion a better one parks here has lost the place for good.
+  for (const row of parked(db)) {
+    const place = placeOf(row.ordinal);
+    const holder = at.get(row.task, place) as Claim | undefined;
+    if (!holder || keepsPlace(row, holder)) seat(row.uid, place);
+  }
+}
+
 /** Move a criterion that lost its place to the next free one. */
 function moveCriterion(db: DatabaseSync, uid: string): DisplayRemint {
   const { from, to } = moveAcOrdinalNative(db, uid);
@@ -501,6 +556,26 @@ export function isDisplayRename(ops: readonly LedgerOp[]): boolean {
 }
 
 /**
+ * Whether the live row already has a newer value of `col` than the update `op`
+ * brings, so `op` cannot take the key it names (T16060).
+ *
+ * @param db - The store.
+ * @param def - The capture definition of the op's table.
+ * @param op - The op.
+ * @param col - The key column.
+ * @returns False for anything but an update of a live row.
+ */
+export function outdated(
+  db: DatabaseSync,
+  def: CaptureTableDef,
+  op: LedgerOp,
+  col: string,
+): boolean {
+  const meta = op.o === 'U' ? readRowMetaFull(db, op.t, op.u) : undefined;
+  return meta !== undefined && !meta.deleted && (fieldHlcsOf(def, meta)[col] ?? meta.hlc) > op.h;
+}
+
+/**
  * `ops` under the keys later re-mints of the same origin gave their rows
  * (T16060): an insert takes every column a re-mint wrote, an update only the
  * columns it writes itself; the latest re-mint wins. A criterion deleted before
@@ -516,7 +591,7 @@ export function underLaterKeys(
   renames: Iterable<readonly LedgerOp[]>,
 ): readonly LedgerOp[] {
   const later = new Map<string, { readonly bfp: string | undefined; readonly a: LedgerOp['a'] }>();
-  const tasks = new Set<string>(); // renumbered tasks
+  const numbers = new Map<string, Set<string>>(); // renumbered task -> the numbers it lost
   const children = new Map<OpValue, OpValue>(); // child criterion key -> its new one
   for (const rename of renames) {
     for (const u of rename) {
@@ -524,14 +599,18 @@ export function underLaterKeys(
       const k = `${u.t}\u0000${u.u}`;
       later.set(k, { bfp: u.bfp, a: { ...later.get(k)?.a, ...u.a } });
       if (u.t !== 'tasks_tasks' || typeof u.a.id !== 'string') continue;
-      tasks.add(u.u);
-      const from = `child:${String(u.b?.id).replace(HELD_KEY_SUFFIX, '')}`;
+      const lost = String(u.b?.id).replace(HELD_KEY_SUFFIX, '');
+      numbers.set(u.u, (numbers.get(u.u) ?? new Set<string>()).add(lost));
+      const from = `child:${lost}`;
       const to = `child:${u.a.id}`;
       for (const [old, now] of children) if (now === from) children.set(old, to);
       if (!children.has(from)) children.set(from, to);
       // A criterion an earlier re-mint moved and a delete then took: it follows too.
       for (const [row, l] of later) {
-        if (l.a?.source_key === from) later.set(row, { ...l, a: { ...l.a, source_key: to } });
+        if (l.a?.source_key !== from) continue;
+        // A live one gets its next derived id from this re-mint's own op, below.
+        const id = l.a.id === undefined ? {} : { id: row.slice(row.indexOf('\u0000') + 1) };
+        later.set(row, { ...l, a: { ...l.a, source_key: to, ...id } });
       }
     }
   }
@@ -539,26 +618,33 @@ export function underLaterKeys(
   let changed = false;
   const out = ops.map((op) => {
     const to = later.get(`${op.t}\u0000${op.u}`);
-    if (!to && op.t === CRITERIA && op.o !== 'D' && op.a) {
-      // Deleted before its task got the new number, so no re-mint names it.
-      const child = children.get(op.a.source_key ?? null);
-      if (child === undefined && !tasks.has(String(op.a.task_id))) return op;
-      changed = true;
-      return {
-        ...op,
-        a: {
-          ...op.a,
-          ...('id' in op.a ? { id: op.u } : {}),
-          ...(child ? { source_key: child } : {}),
-        },
-      };
-    }
-    if (!to?.a || !op.a || (to.bfp && op.bfp && to.bfp !== op.bfp)) return op;
+    if (!op.a || op.o === 'D') return op;
     const own = op.a;
-    const set = Object.entries(to.a).filter(([col]) => op.o === 'I' || col in own);
-    if (set.length === 0) return op;
+    const named: NonNullable<LedgerOp['a']> =
+      to?.a && !(to.bfp && op.bfp && to.bfp !== op.bfp) ? to.a : {};
+    const set: Record<string, OpValue> = Object.fromEntries(
+      Object.entries(named).filter(([col]) => op.o === 'I' || col in own),
+    );
+    if (op.t === CRITERIA) {
+      // Deleted before its task got the new number, a criterion is in no re-mint
+      // that would give it the new keys: it must leave the old ones, since the
+      // task that kept the number derives the same. One with its own id keeps it.
+      const source = own.source_key ?? null;
+      const child = 'source_key' in set ? undefined : children.get(source);
+      if (child !== undefined) set.source_key = child;
+      const id = set.id ?? own.id;
+      const identity = String((own.kind === 'text' ? own.text : source) ?? '');
+      const lost = [...(numbers.get(String(own.task_id)) ?? [])];
+      if (
+        id !== undefined &&
+        (child !== undefined || lost.some((n) => id === buildAcRowId(n, identity)))
+      ) {
+        set.id = op.u;
+      }
+    }
+    if (Object.keys(set).length === 0) return op;
     changed = true;
-    return { ...op, a: { ...own, ...Object.fromEntries(set) } };
+    return { ...op, a: { ...own, ...set } };
   });
   return changed ? out : ops;
 }
@@ -681,7 +767,7 @@ function counterOf(spec: DisplayKeyTable, key: OpValue | string | null | undefin
 }
 
 /** Every op staged for `stream`, or for any stream when null; none without the inbox. */
-function stagedOps(db: DatabaseSync, stream: string | null): LedgerOp[] {
+export function stagedOps(db: DatabaseSync, stream: string | null): LedgerOp[] {
   const streams = !hasTable(db, '_sync_inbox')
     ? []
     : stream !== null

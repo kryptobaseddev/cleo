@@ -20,6 +20,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { drainWarnings } from '../../../../output.js';
 import { allocateNextTaskId } from '../../../../sequence/index.js';
 import { computeBriefing } from '../../../../sessions/briefing.js';
+import { buildAcRowId } from '../../../../tasks/ac-identity.js';
 import { addTask } from '../../../../tasks/add.js';
 import { showTask } from '../../../../tasks/show.js';
 import {
@@ -32,7 +33,7 @@ import { listConflicts } from '../../conflicts.js';
 import { setSyncFlag } from '../../flags.js';
 import { accountRebaseRows, holdOp, listHeldOps, renumberedTask } from '../../held.js';
 import { stageTxns } from '../../inbox.js';
-import { numberReportLines } from '../../number-collisions.js';
+import { numberReport, numberReportLines } from '../../number-collisions.js';
 import { readRowMetaFull } from '../../row-meta.js';
 import { sealPending } from '../../sealer.js';
 import { withTriggersSuspended } from '../../trigger-classes.js';
@@ -149,8 +150,8 @@ function push(d: Device): number {
   return txns.length;
 }
 
-/** Apply what was published; a negative `pageMs` commits every transaction in its own page. */
-function pull(d: Device, afterSeal: (d: Device) => void = () => {}, pageMs?: number): ApplyReport {
+/** Receive what was published, without applying it. */
+function stage(d: Device): void {
   for (; d.cursor < published.length; d.cursor++) {
     const s = published[d.cursor] as { replicaId: string; txns: LedgerTxn[] };
     stageTxns(
@@ -167,11 +168,17 @@ function pull(d: Device, afterSeal: (d: Device) => void = () => {}, pageMs?: num
       new Date().toISOString(),
     );
   }
+}
+
+/** Apply what was published; a negative `pageMs` commits every transaction in its own page. */
+function pull(d: Device, afterSeal: (d: Device) => void = () => {}, pageMs?: number): ApplyReport {
+  stage(d);
   return applyStagedTxns(d.db, {
     scope: 'project',
     stream: STREAM,
     replica: d.id,
     now: () => Date.now(),
+    numberReport,
     ...(pageMs === undefined ? {} : { pageMs }),
     seal: () => {
       seal(d);
@@ -502,8 +509,8 @@ describe('devices that allocated the same T number offline (T16060)', () => {
     for (const d of [win, lose]) {
       d.db
         .prepare(
-          `INSERT INTO _sync_retired (stream, replica_id, successor, last_replica_seq, txn, hlc)
-             VALUES (?, ?, ?, 1, ?, ?)`,
+          `INSERT INTO _sync_retired (stream, replica_id, successor, last_replica_seq, txn, hlc, confirmed_at)
+             VALUES (?, ?, ?, 1, ?, ?, '2026-12-28T00:00:00.000Z')`,
         )
         .run(STREAM, lose.id, heir.id, `${heir.id}:retire`, `0000000000001-000000-${heir.id}`);
     }
@@ -681,9 +688,15 @@ function randomEdits(
   const pick = draws(seed);
   const [first] = devices as [Device];
   const log = new Map(Array.from({ length: lists }, (_, i) => [`T${1000 + i}`, [] as string[]]));
-  const criterion = (key: string, task: string, kind: string, source: string): string =>
+  const criterion = (
+    key: string,
+    task: string,
+    kind: string,
+    source: string,
+    id = `ac-${key}`,
+  ): string =>
     `INSERT INTO tasks_task_acceptance_criteria (id, task_id, ordinal, text, kind, source_key, uid, birth_fp)
-       VALUES ('ac-${key}', '${task}', -999, '${key}', '${kind}', ${source}, '${key}', 'fp-${pick(1000)}-${key}');`;
+       VALUES ('${id}', '${task}', -999, '${key}', '${kind}', ${source}, '${key}', 'fp-${pick(1000)}-${key}');`;
   for (const task of log.keys()) {
     write(
       first,
@@ -719,7 +732,9 @@ function randomEdits(
           [...list, key],
           `INSERT INTO tasks_tasks (id, title, type, status, priority, parent_id, uid, birth_fp)
              VALUES ('T${n}', '${key}', 'task', 'pending', 'medium', '${task}', 'task-${key}', 'fp-${pick(1000)}-${key}');
-           ${criterion(key, task, 'child_task', `'child:T${n}'`)}`,
+           ${criterion(key, task, 'child_task', `'child:T${n}'`, buildAcRowId(task, `child:T${n}`))}
+           INSERT INTO tasks_task_acceptance_criteria (id, task_id, ordinal, text, kind, uid, birth_fp)
+             VALUES ('${n % 2 ? `own-${key}` : buildAcRowId(`T${n}`, 'tests pass')}', 'T${n}', 1, 'tests pass', 'text', 'own-${key}', 'fp-own-${key}');`,
         );
       } else if (what < 6) {
         order([...list.slice(0, at), key, ...list.slice(at)], criterion(key, task, 'text', 'NULL'));
@@ -755,7 +770,7 @@ describe('random edits end in equal stores, whatever the order (T16060)', () => 
   // Each seed of three lists failed once while this was written, and so did 14.
   for (const { names, lists, every, seeds } of [
     { names: ['a', 'b'], lists: 3, every: 6, seeds: [511, 528] },
-    { names: ['a', 'b', 'c'], lists: 3, every: 6, seeds: [203, 211, 226, 237, 252, 645] },
+    { names: ['a', 'b', 'c'], lists: 3, every: 6, seeds: [203, 211, 226, 237, 252, 645, 8120] },
     { names: ['a', 'b', 'c'], lists: 50, every: 25, seeds: [14] },
   ] as const) {
     for (const seed of seeds) {
@@ -772,6 +787,9 @@ describe('random edits end in equal stores, whatever the order (T16060)', () => 
           }
           const tasks = 'SELECT uid, id, title, parent_id FROM tasks_tasks ORDER BY uid';
           expect(all(d, tasks), `seed ${seed}`).toEqual(all(first, tasks));
+          const criteria =
+            'SELECT uid, id, task_id, source_key, ordinal FROM tasks_task_acceptance_criteria ORDER BY uid';
+          expect(all(d, criteria), `seed ${seed}`).toEqual(all(first, criteria));
           expect(parkedOn(d), `seed ${seed}`).toEqual([]);
           expect(listHeldOps(d.db), `seed ${seed}`).toEqual([]);
           expect(
@@ -798,6 +816,19 @@ describe('random edits end in equal stores, whatever the order (T16060)', () => 
       }, 180_000);
     }
   }
+});
+
+it('a parked place is sent as the place it stands for (T16060)', async () => {
+  const a = await device('a');
+  write(
+    a,
+    `INSERT INTO tasks_tasks (id, title, type, status, priority) VALUES ('T1000', 'list', 'epic', 'pending', 'medium');
+     INSERT INTO tasks_task_acceptance_criteria (id, task_id, ordinal, text, kind, uid, birth_fp)
+       VALUES ('ac-one', 'T1000', -1000005, 'one', 'text', 'one', 'fp-one');`,
+  );
+  push(a);
+  const sent = published.flatMap((s) => s.txns.flatMap((t) => t.ops)).find((o) => o.u === 'one');
+  expect(sent?.a?.ordinal).toBe(5);
 });
 
 it('an own move keeps its turn behind an own write that still waits (T16060)', async () => {
@@ -837,6 +868,49 @@ it('an own move keeps its turn behind an own write that still waits (T16060)', a
   for (const d of [a, b]) expect(places(d)).toEqual(['one 1', 'three 3', 'two 6']);
 });
 
+it('a criterion whose delete still waits leaves the lost number (T16060)', async () => {
+  const [a, b, c] = [await device('a'), await device('b'), await device('c')];
+  const task = (uid: string, id: string): string =>
+    `INSERT INTO tasks_tasks (id, title, type, status, priority, uid, birth_fp)
+       VALUES ('${id}', '${uid}', 'task', 'pending', 'medium', '${uid}', 'fp-${uid}');`;
+  const criterion = (uid: string, owner: string, ordinal: number, id = `ac-${uid}`): string =>
+    `INSERT INTO tasks_task_acceptance_criteria (id, task_id, ordinal, text, kind, uid, birth_fp)
+       VALUES ('${id}', '${owner}', ${ordinal}, 'tests pass', 'text', '${uid}', 'fp-${uid}');`;
+  const derived = buildAcRowId('T1001', 'tests pass');
+  write(a, task('list', 'T1000'));
+  for (const d of [a, b, c]) sync(d);
+  write(b, task('later', 'T1001') + criterion('gone', 'T1001', 1, derived));
+  push(b);
+  pull(a);
+  // The insert of 'late' reaches a last, so b's delete of 'gone' waits there.
+  write(b, criterion('late', 'T1000', 1));
+  push(b);
+  const late = published.pop() as (typeof published)[number];
+  write(
+    b,
+    `UPDATE tasks_task_acceptance_criteria SET text = 'x' WHERE uid = 'late';
+     DELETE FROM tasks_task_acceptance_criteria WHERE uid = 'gone';`,
+  );
+  push(b);
+  // c gave the same number, with the same criterion, and keeps it.
+  write(c, task('first', 'T1001') + criterion('kept', 'T1001', 1, derived));
+  push(c);
+  sync(b);
+  push(b);
+  pull(a);
+  const kept = "SELECT id FROM tasks_task_acceptance_criteria WHERE uid = 'kept'";
+  expect(all(a, kept)).toEqual([{ id: derived }]);
+  published.push(late);
+  quiet([a, b, c]);
+  const rows = 'SELECT uid, id, task_id FROM tasks_task_acceptance_criteria ORDER BY uid';
+  for (const d of [a, b, c]) {
+    expect(all(d, rows)).toEqual([
+      { uid: 'kept', id: derived, task_id: 'T1001' },
+      { uid: 'late', id: 'ac-late', task_id: 'T1000' },
+    ]);
+  }
+});
+
 /**
  * Leave the device as a release before T16060 left it: its own unsequenced
  * row of `table` taken out by the rewind and held, since another has its number.
@@ -873,6 +947,51 @@ function strand(d: Device, table = 'tasks_tasks'): void {
 }
 
 describe('a store an earlier release left stuck recovers on its next syncs (T16060)', () => {
+  it('a pull that failed on a taken place applies everything on the next sync', async () => {
+    const [a, b] = [await device('a'), await device('b')];
+    const add = (uid: string, ordinal: number): string =>
+      `INSERT INTO tasks_task_acceptance_criteria (id, task_id, ordinal, text, kind, uid, birth_fp)
+         VALUES ('ac-${uid}', 'T1000', ${ordinal}, '${uid}', 'text', '${uid}', 'fp-${uid}');`;
+    write(
+      a,
+      `INSERT INTO tasks_tasks (id, title, type, status, priority) VALUES ('T1000', 'list', 'epic', 'pending', 'medium');
+       ${add('one', 1)} ${add('two', 2)}`,
+    );
+    for (const d of [a, b, a]) sync(d);
+    // b puts a new criterion in place 1 and moves the old one to 3.
+    write(
+      b,
+      `${add('mine', -999)}
+       UPDATE tasks_task_acceptance_criteria SET ordinal = 3 WHERE uid = 'one';
+       UPDATE tasks_task_acceptance_criteria SET ordinal = 1 WHERE uid = 'mine';`,
+    );
+    // a writes 'one' too and takes place 3, so b takes its change back first. 2026.12.19 put 'one' back
+    // while 'mine' still had the place and threw "UNIQUE constraint failed: ... task_id,
+    // ... ordinal" on every pull: the rows stayed staged and nothing was applied.
+    write(
+      a,
+      `UPDATE tasks_task_acceptance_criteria SET text = 'from a' WHERE uid = 'one'; ${add('theirs', 3)}`,
+    );
+    push(a);
+    push(b);
+    stage(b);
+    const waiting = "SELECT status FROM _sync_inbox WHERE status NOT IN ('applied', 'conflict')";
+    expect(all(b, waiting).length).toBeGreaterThan(0);
+    sync(b);
+    expect(all(b, waiting)).toEqual([]);
+    quiet([a, b]);
+    for (const d of [a, b]) {
+      expect(
+        all(d, 'SELECT ordinal, uid, text FROM tasks_task_acceptance_criteria ORDER BY ordinal'),
+      ).toEqual([
+        { ordinal: 1, uid: 'mine', text: 'mine' },
+        { ordinal: 2, uid: 'two', text: 'two' },
+        { ordinal: 3, uid: 'one', text: 'from a' },
+        { ordinal: 4, uid: 'theirs', text: 'theirs' },
+      ]);
+    }
+  });
+
   it('own tasks held on both devices come back, one under a new number', async () => {
     const [a, b] = (await shared('a', 'b')) as [Device, Device];
     const fa = await addChild(a, 'alpha');
