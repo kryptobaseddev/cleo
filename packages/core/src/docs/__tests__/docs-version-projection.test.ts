@@ -10,14 +10,32 @@
 import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { drainWarnings } from '../../output.js';
 import { createAttachmentStore } from '../../store/attachment-store.js';
+import type * as BackgroundOps from '../../store/background-ops.js';
 import { closeAllDatabases, getNativeDb } from '../../store/sqlite.js';
 import { recordNewDocIdentity, updateDocBySlug } from '../docs-update.js';
+import { projectDocumentVersion } from '../projection.js';
 import { renameDocSlug } from '../slug-rename.js';
 import { supersedeDoc } from '../supersede.js';
 
+// A budget no loaded shard reaches: the tests never race the 2 second default.
+vi.mock('../../store/background-ops.js', async (importOriginal) => {
+  const actual = await importOriginal<typeof BackgroundOps>();
+  const createOperationExecutionContext: typeof actual.createOperationExecutionContext = (
+    identity,
+    options,
+  ) =>
+    actual.createOperationExecutionContext(identity, {
+      ...options,
+      budgetMs: 60_000,
+      deadlineAt: undefined,
+    });
+  return { ...actual, createOperationExecutionContext };
+});
+
+const UNKNOWN = 'W_DOC_REPLACED_VERSION_UNKNOWN';
 const FAILED = 'W_DOC_GRAPH_PROJECTION_FAILED';
 let root: string;
 
@@ -92,6 +110,15 @@ function edges(edgeType: 'documents' | 'embeds' | 'supersedes'): string[] {
     .map((row) => String(row['pair']));
 }
 
+/** How many durable projection jobs the store holds. */
+const jobs = () => getNativeDb(root)!.prepare('SELECT id FROM background_jobs').all().length;
+
+/** The label of a content node. */
+const label = (sha256: string) =>
+  getNativeDb(root)!
+    .prepare('SELECT label FROM brain_page_nodes WHERE id = ?')
+    .get(`llmtxt:${sha256}`)?.['label'];
+
 const failures = () => (drainWarnings() ?? []).filter((warning) => warning.code === FAILED);
 
 describe('a new document version in the graph (T16080)', () => {
@@ -113,6 +140,74 @@ describe('a new document version in the graph (T16080)', () => {
     expect(failures()).toEqual([]);
     expect(edges('documents')).toEqual([`llmtxt:${newer} -> task:T456`]);
     expect(edges('supersedes')).toEqual([`llmtxt:${newer} -> llmtxt:${older}`]);
+    expect([label(older), label(newer)]).toEqual(['old-spec', 'new-spec']);
+  });
+
+  it('a repeated run attempts no graph write and adds no job', async () => {
+    await seed('spec', '# Spec\n\none\n');
+    await update('spec', '# Spec\n\ntwo\n');
+    await update('spec', '# Spec\n\nthree\n');
+    const before = jobs();
+    for (const table of ['brain_page_nodes', 'brain_page_edges'])
+      for (const write of ['INSERT', 'UPDATE', 'DELETE'])
+        getNativeDb(root)!.exec(`CREATE TRIGGER refuse_${table}_${write} BEFORE ${write} ON ${table}
+          BEGIN SELECT RAISE(ABORT, 'graph write'); END`);
+    await projectDocumentVersion(root, 'spec', 'fixture');
+
+    expect(failures()).toEqual([]);
+    expect(jobs()).toBe(before);
+  });
+
+  it('with autoCapture off a repeated run does not project the owner again', async () => {
+    await writeFile(
+      join(root, '.cleo/config.json'),
+      JSON.stringify({ brain: { autoCapture: false } }),
+    );
+    await seed('spec', '# Spec\n\none\n');
+    const v2 = await update('spec', '# Spec\n\ntwo\n');
+    expect(edges('documents')).toEqual([`llmtxt:${v2} -> task:T123`]);
+    expect(edges('embeds')).toEqual([]);
+
+    const before = jobs();
+    await update('spec', '# Spec\n\ntwo\n');
+    expect(failures()).toEqual([]);
+    expect(jobs()).toBe(before);
+  });
+
+  it('an unavailable project identity is reported, and a rerun finishes the links', async () => {
+    const v1 = await seed('spec', '# Spec\n\none\n');
+    const info = join(root, '.cleo/project-info.json');
+    await rm(info);
+    const v2 = await update('spec', '# Spec\n\ntwo\n');
+    expect(failures()).toHaveLength(1);
+    expect((await createAttachmentStore().findBySlug('spec', root))?.sha256).toBe(v2);
+
+    await writeFile(info, JSON.stringify({ projectId: 'fixture-project', projectRoot: root }));
+    await update('spec', '# Spec\n\ntwo\n');
+    expect(failures()).toEqual([]);
+    expect(edges('documents')).toEqual([`llmtxt:${v2} -> task:T123`]);
+    expect(edges('supersedes')).toEqual([`llmtxt:${v2} -> llmtxt:${v1}`]);
+  });
+
+  it('a version that came back and was replaced again follows its last occurrence', async () => {
+    const v1 = await seed('spec', '# Spec\n\none\n');
+    const v2 = await update('spec', '# Spec\n\ntwo\n');
+    await update('spec', '# Spec\n\none\n');
+    const v3 = await update('spec', '# Spec\n\nthree\n');
+
+    expect(edges('supersedes')).toEqual(
+      [`llmtxt:${v1} -> llmtxt:${v2}`, `llmtxt:${v3} -> llmtxt:${v1}`].sort(),
+    );
+  });
+
+  it('a doc updated before it had version history gets the unknown-version warning', async () => {
+    await seed('spec', '# Spec\n');
+    getNativeDb(root)!.exec("UPDATE docs_attachments SET doc_version = 2 WHERE slug = 'spec'");
+    drainWarnings();
+    expect((await updateDocBySlug(root, { slug: 'spec', status: 'accepted' })).ok).toBe(true);
+
+    const warning = drainWarnings()?.find((w) => w.code === UNKNOWN);
+    expect(warning?.message).toContain('updates made before version history');
   });
 
   it('a failed projection keeps the update, is reported, and the same command finishes it', async () => {
@@ -207,13 +302,14 @@ describe('a new document version in the graph (T16080)', () => {
       { slug: 'data', type: 'note' },
     );
     await recordNewDocIdentity(root, { slug: 'data', authorAgentId: 'a', bytes: bytes(0) });
-    for (const n of [1, 2]) {
+    // The last one returns to the first bytes: the version it replaced is unknown too.
+    for (const n of [1, 2, 0]) {
       await writeFile(file, bytes(n));
       drainWarnings();
       const res = await updateDocBySlug(root, { slug: 'data', file });
       if (!res.ok) throw new Error(res.error.message);
       const codes = (drainWarnings() ?? []).map((warning) => warning.code);
-      expect(codes).toContain('W_DOC_REPLACED_VERSION_UNKNOWN');
+      expect(codes).toContain(UNKNOWN);
       expect(codes).not.toContain(FAILED);
       expect(edges('documents')).toContain(`llmtxt:${res.result.sha256} -> task:T123`);
     }

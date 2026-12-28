@@ -11,13 +11,13 @@ import {
   type DocsProjectionReceipt,
   type DocsProjectionSource,
 } from '@cleocode/contracts/operations/docs';
-import { loadProjectInfo } from '../config/registry.js';
+import { and, eq, inArray } from 'drizzle-orm';
+import { loadProjectInfo, resolveCleoConfig } from '../config/registry.js';
 import { boundedErrorMessage } from '../lib/error-message.js';
 import {
-  addGraphEdge,
   DOCUMENTS_EDGE_PROVENANCE,
   ensureLlmtxtNodeScoped,
-  upsertGraphNode,
+  writeGraphBatch,
 } from '../memory/graph-auto-populate.js';
 import { generateProjectHash } from '../nexus/hash.js';
 import { pushWarning } from '../output.js';
@@ -30,11 +30,19 @@ import {
   observeOperation,
   trackBackgroundOp,
 } from '../store/background-ops.js';
+import { getConduitAttachmentVersion } from '../store/conduit-doc-history.js';
 import { resolveDualScopeDbPath } from '../store/dual-scope-db.js';
 import { getBrainAccessor } from '../store/memory-accessor.js';
-import { conduitAttachmentVersions } from '../store/schema/cleo-project/conduit.js';
+import { getBrainDb } from '../store/memory-sqlite.js';
+import { isYieldedDocSlug } from '../store/row-identity.js';
+import {
+  conduitAttachments,
+  conduitAttachmentVersions,
+} from '../store/schema/cleo-project/conduit.js';
+import { brainPageEdges } from '../store/schema/memory-schema.js';
 import { getDb } from '../store/sqlite.js';
-import { type DocRef, listDocRefs, resolveDocRef } from './slug-rename.js';
+import { docsAttachments } from '../store/tasks-schema.js';
+import { type DocRef, resolveDocRef, supersessionSlugs } from './slug-rename.js';
 
 /**
  * Capture a canonical project identity and one optional-maintenance deadline before storage.
@@ -460,102 +468,178 @@ export async function projectDocumentAttachment(
 /** Provenance of the `supersedes` edges between document versions, newer to older. */
 const DOCUMENT_VERSION_PROVENANCE = 'docs-version';
 
+/** Whether the store tells which version the doc's current bytes replaced, if they did. */
+async function recordsReplacedVersion(projectRoot: string, ref: DocRef): Promise<boolean> {
+  if (ref.ownRow.docVersion === 1) return true;
+  if (!ref.headVersionUid) return false;
+  const head = await getConduitAttachmentVersion(projectRoot, ref.headVersionUid);
+  return head?.contentHash === ref.sha256 && head.parentVersionUid !== null;
+}
+
 /**
  * Make the `supersedes` edges onto a doc's versions, and onto the docs it replaced, match
- * the store: content is replaced by what followed it on the way to a doc's head and by the
- * successor of a superseded doc, and content a live doc still holds is not replaced.
- *
- * @returns Whether the store records which version the doc's current bytes replaced.
+ * the store. Content is replaced by what followed its last occurrence on the way to a doc's
+ * head, and by the successor of a superseded doc. Content a live doc holds is not replaced.
+ * Only docs that share this content are read, and only differences are written.
  */
-async function matchReplacedVersions(projectRoot: string, ref: DocRef): Promise<boolean> {
-  const docs = await listDocRefs(projectRoot);
+async function matchReplacedVersions(
+  context: OperationExecutionContext,
+  ref: DocRef,
+): Promise<void> {
+  const { projectRoot } = context.identity;
   const db = await getDb(projectRoot);
-  const versions = await db
-    .select({
-      uid: conduitAttachmentVersions.uid,
-      docUid: conduitAttachmentVersions.attachmentUid,
-      parentUid: conduitAttachmentVersions.parentVersionUid,
-      sha256: conduitAttachmentVersions.contentHash,
-    })
-    .from(conduitAttachmentVersions)
-    .all();
-  const versionOf = new Map(versions.map((version) => [version.uid, version]));
-  const current = new Map(
-    docs.flatMap((doc) => [
-      [doc.docUid, doc.sha256] as const,
-      ...(doc.ownRow.slug === doc.slug ? [[doc.ownRow.id, doc.sha256] as const] : []),
-    ]),
+  const docs = new Map([[ref.slug, ref]]);
+  const load = async (rows: ReadonlyArray<{ slug: string | null }>): Promise<void> => {
+    for (const { slug } of rows) {
+      if (slug === null || docs.has(slug)) continue;
+      const doc = await resolveDocRef(projectRoot, slug, { quiet: true });
+      if (doc && !isYieldedDocSlug(doc.slug, doc.ownRow.uid)) docs.set(doc.slug, doc);
+    }
+  };
+  const versionsOf = async (refs: Iterable<DocRef>) =>
+    db
+      .select({
+        uid: conduitAttachmentVersions.uid,
+        parentUid: conduitAttachmentVersions.parentVersionUid,
+        sha256: conduitAttachmentVersions.contentHash,
+      })
+      .from(conduitAttachmentVersions)
+      .where(
+        inArray(
+          conduitAttachmentVersions.attachmentUid,
+          Array.from(refs).flatMap((doc) => doc.docUid ?? []),
+        ),
+      )
+      .all();
+
+  // The docs this one replaced, then every doc that holds or held the content involved.
+  if (ref.docUid)
+    await load(
+      await db
+        .select({ slug: conduitAttachments.slug })
+        .from(conduitAttachments)
+        .where(eq(conduitAttachments.supersededByUid, ref.docUid))
+        .all(),
+    );
+  await load(
+    await db
+      .select({ slug: docsAttachments.slug })
+      .from(docsAttachments)
+      .where(eq(docsAttachments.supersededBy, ref.ownRow.id))
+      .all(),
+  );
+  const involved = new Set([
+    ...Array.from(docs.values(), (doc) => doc.sha256),
+    ...(await versionsOf([ref])).map((version) => version.sha256),
+  ]);
+  await load(
+    await db
+      .selectDistinct({ slug: conduitAttachments.slug })
+      .from(conduitAttachmentVersions)
+      .innerJoin(
+        conduitAttachments,
+        eq(conduitAttachments.uid, conduitAttachmentVersions.attachmentUid),
+      )
+      .where(inArray(conduitAttachmentVersions.contentHash, [...involved]))
+      .all(),
+  );
+  await load(
+    await db
+      .select({ slug: docsAttachments.slug })
+      .from(docsAttachments)
+      .where(inArray(docsAttachments.sha256, [...involved]))
+      .all(),
+  );
+
+  const versionOf = new Map(
+    (await versionsOf(docs.values())).map((version) => [version.uid, version]),
   );
   const live = new Set<string>();
+  const slugOf = new Map<string, string>();
   const replacedBy = new Map<string, Set<string>>();
   const replace = (older: string, newer: string): void => {
     if (older === newer) return;
     replacedBy.set(older, (replacedBy.get(older) ?? new Set<string>()).add(newer));
   };
-  const own = versions.filter((version) => ref.docUid && version.docUid === ref.docUid);
-  const involved = new Set([ref.sha256, ...own.map((version) => version.sha256)]);
-  for (const doc of docs) {
-    const seen = new Set<string>();
-    let version = doc.headVersionUid ? versionOf.get(doc.headVersionUid) : undefined;
-    while (version?.parentUid && !seen.has(version.parentUid)) {
-      seen.add(version.parentUid);
-      const parent: (typeof versions)[number] | undefined = versionOf.get(version.parentUid);
-      if (parent) replace(parent.sha256, version.sha256);
-      version = parent;
-    }
+  const name = (sha256: string, slug: string): void => {
+    if (!slugOf.has(sha256)) slugOf.set(sha256, slug);
+  };
+  for (const doc of docs.values()) {
     if (doc.meta.lifecycleStatus !== 'superseded') {
       live.add(doc.sha256);
+      slugOf.set(doc.sha256, doc.slug);
       continue;
     }
-    const { supersededByUid } = doc.meta;
+    name(doc.sha256, doc.slug);
+    const { supersededBy } = await supersessionSlugs(projectRoot, doc);
     const successor =
-      (supersededByUid ? current.get(supersededByUid) : undefined) ??
-      (doc.ownRow.supersededBy ? current.get(doc.ownRow.supersededBy) : undefined);
-    if (successor) replace(doc.sha256, successor);
-    if (successor === ref.sha256) involved.add(doc.sha256);
+      supersededBy && (await resolveDocRef(projectRoot, supersededBy, { quiet: true }));
+    if (!successor) continue;
+    replace(doc.sha256, successor.sha256);
+    name(successor.sha256, successor.slug);
+  }
+  for (const doc of docs.values()) {
+    let version = doc.headVersionUid ? versionOf.get(doc.headVersionUid) : undefined;
+    const visited = new Set<string>();
+    const followed = new Set(version ? [version.sha256] : []);
+    while (version) {
+      name(version.sha256, doc.slug);
+      const { parentUid }: { parentUid: string | null } = version;
+      if (!parentUid || visited.has(parentUid)) break;
+      visited.add(parentUid);
+      const parent = versionOf.get(parentUid);
+      if (parent && !followed.has(parent.sha256)) {
+        followed.add(parent.sha256);
+        replace(parent.sha256, version.sha256);
+      }
+      version = parent;
+    }
   }
 
+  const nodeOf = (sha256: string): string => `llmtxt:${sha256}`;
+  const existing = await (await getBrainDb(projectRoot))
+    .select()
+    .from(brainPageEdges)
+    .where(
+      and(
+        eq(brainPageEdges.edgeType, 'supersedes'),
+        inArray(brainPageEdges.toId, Array.from(involved, nodeOf)),
+      ),
+    )
+    .all();
   const accessor = await getBrainAccessor(projectRoot);
-  const ensureNode = async (sha256: string): Promise<string> => {
-    const nodeId = `llmtxt:${sha256}`;
-    const write = { explicit: true, ifAbsent: true };
-    await upsertGraphNode(
-      projectRoot,
-      nodeId,
-      'llmtxt',
-      ref.slug,
-      0.8,
-      sha256,
-      { sha256 },
-      undefined,
-      write,
-    );
-    return nodeId;
-  };
-  await ensureNode(ref.sha256);
+  const nodes = new Set((await accessor.getPageNode(nodeOf(ref.sha256))) ? [] : [ref.sha256]);
+  const missing: Parameters<typeof writeGraphBatch>[2][number][] = [];
+  const stale = new Set(existing.filter((e) => e.provenance === DOCUMENT_VERSION_PROVENANCE));
   for (const older of involved) {
-    const wanted = new Set<string>();
-    for (const newer of live.has(older) ? [] : (replacedBy.get(older) ?? [])) {
-      const from = await ensureNode(newer);
-      const to = await ensureNode(older);
+    if (live.has(older)) continue;
+    for (const newer of replacedBy.get(older) ?? []) {
+      const [fromId, toId] = [nodeOf(newer), nodeOf(older)];
+      const found = existing.find((edge) => edge.fromId === fromId && edge.toId === toId);
+      if (found) {
+        stale.delete(found);
+        continue;
+      }
+      nodes.add(newer).add(older);
       const provenance = DOCUMENT_VERSION_PROVENANCE;
-      await addGraphEdge(projectRoot, from, to, 'supersedes', 1, provenance, undefined, {
-        explicit: true,
-      });
-      wanted.add(from);
-    }
-    for (const edge of await accessor.getPageEdges(`llmtxt:${older}`, 'in')) {
-      if (
-        edge.edgeType === 'supersedes' &&
-        edge.provenance === DOCUMENT_VERSION_PROVENANCE &&
-        !wanted.has(edge.fromId)
-      )
-        await accessor.removePageEdge(edge.fromId, edge.toId, 'supersedes');
+      missing.push({ fromId, toId, edgeType: 'supersedes', provenance });
     }
   }
-  return ref.docUid
-    ? own.some((version) => version.sha256 === ref.sha256)
-    : ref.ownRow.docVersion === 1;
+  context.assertActive();
+  await writeGraphBatch(
+    projectRoot,
+    Array.from(nodes, (sha256) => ({
+      id: nodeOf(sha256),
+      nodeType: 'llmtxt' as const,
+      label: slugOf.get(sha256) ?? ref.slug,
+      qualityScore: 0.8,
+    })),
+    missing,
+  );
+  for (const edge of stale) {
+    context.assertActive();
+    await accessor.removePageEdge(edge.fromId, edge.toId, 'supersedes');
+  }
 }
 
 /**
@@ -569,8 +653,8 @@ async function matchReplacedVersions(projectRoot: string, ref: DocRef): Promise<
  * @returns Nothing. A failure never throws, since the document is already saved: it is a
  *   `W_DOC_GRAPH_PROJECTION_FAILED` warning on the reply.
  * @remarks Everything is worked out from the store, so running it again always reaches
- * the same graph. A binary update records no version: its replaced version is unknown, and
- * a `W_DOC_REPLACED_VERSION_UNKNOWN` warning says so instead of an edge that guesses.
+ * the same graph, and writes nothing once it is there. When the store does not record which
+ * version was replaced, a `W_DOC_REPLACED_VERSION_UNKNOWN` warning says so.
  * @example
  * ```ts
  * await projectDocumentVersion(root, 'my-spec', 'human');
@@ -582,42 +666,59 @@ export async function projectDocumentVersion(
   slug: string,
   actor: string,
 ): Promise<void> {
-  const failures: string[] = [];
+  const failures = new Set<string>();
+  /** Run one step under its own captured deadline; its failure never stops the next. */
+  const attempt = async (
+    step: (context: OperationExecutionContext) => Promise<void>,
+  ): Promise<void> => {
+    const capture = await captureDocumentProjection(projectRoot, actor, randomUUID());
+    if (capture.status === 'unavailable') {
+      for (const diagnostic of capture.outcome.diagnostics) failures.add(diagnostic);
+      return;
+    }
+    try {
+      await step(capture.context);
+    } catch (error) {
+      failures.add(boundedErrorMessage(error));
+    } finally {
+      capture.context.close();
+    }
+  };
   try {
     const ref = await resolveDocRef(projectRoot, slug, { quiet: true });
     if (!ref) return;
-    try {
-      if (!(await matchReplacedVersions(projectRoot, ref)))
-        pushWarning({
-          // @sync-invariant none:input-shape the warning only says a replaced version is not recorded; nothing is rejected
-          code: 'W_DOC_REPLACED_VERSION_UNKNOWN',
-          message: `doc '${ref.slug}' has no version record for its current bytes (a binary update records none), so the version they replaced is not marked in the graph.`,
-        });
-    } catch (error) {
-      failures.push(boundedErrorMessage(error));
-    }
+    if (!(await recordsReplacedVersion(projectRoot, ref)))
+      pushWarning({
+        // @sync-invariant none:input-shape the warning only says a replaced version is not recorded; nothing is rejected
+        code: 'W_DOC_REPLACED_VERSION_UNKNOWN',
+        message:
+          `the store does not record which version the current bytes of doc '${ref.slug}' replaced, so that version is not marked as replaced in the graph ` +
+          '(updates of binary files, and updates made before version history, are not recorded).',
+      });
+    const { brain } = await resolveCleoConfig({ scope: 'merged', projectRoot });
+    const embeds = !(
+      typeof brain === 'object' &&
+      brain !== null &&
+      'autoCapture' in brain &&
+      brain.autoCapture === false
+    );
     const nodeId = `llmtxt:${ref.sha256}`;
     const edges = await (await getBrainAccessor(projectRoot)).getPageEdges(nodeId);
     for (const owner of await createAttachmentStore().listRefs(ref.ownRow.id, projectRoot)) {
       const ownerNode = `${owner.ownerType}:${owner.ownerId}`;
-      // Both edges, or a run that failed between them would never be finished.
+      // Every edge the projection writes, or a run that failed between them stays unfinished.
       if (
         edges.some((edge) => edge.edgeType === 'documents' && edge.toId === ownerNode) &&
-        edges.some((edge) => edge.edgeType === 'embeds' && edge.fromId === ownerNode)
+        (!embeds || edges.some((edge) => edge.edgeType === 'embeds' && edge.fromId === ownerNode))
       )
         continue;
-      const capture = await captureDocumentProjection(projectRoot, actor, randomUUID());
-      if (capture.status === 'unavailable') {
-        failures.push(...capture.outcome.diagnostics);
-        break;
-      }
-      try {
+      await attempt(async (context) => {
         if (ref.ownRow.sha256 !== ref.sha256) {
           // The head's bytes are another row, so no attachment binds them to this owner.
-          await ensureLlmtxtNodeScoped(capture.context, ref.sha256, ownerNode, ref.slug);
-          continue;
+          await ensureLlmtxtNodeScoped(context, ref.sha256, ownerNode, ref.slug);
+          return;
         }
-        const outcome = await projectDocumentAttachment(capture.context, {
+        const outcome = await projectDocumentAttachment(context, {
           attachmentId: ref.ownRow.id,
           sha256: ref.sha256,
           ownerId: owner.ownerId,
@@ -625,20 +726,19 @@ export async function projectDocumentVersion(
           label: ref.slug,
         });
         if (outcome.status !== 'completed')
-          failures.push(`${ownerNode} ${outcome.status}: ${outcome.diagnostics.join('; ')}`);
-      } finally {
-        capture.context.close();
-      }
+          failures.add(`${ownerNode} ${outcome.status}: ${outcome.diagnostics.join('; ')}`);
+      });
     }
+    await attempt((context) => matchReplacedVersions(context, ref));
   } catch (error) {
-    failures.push(boundedErrorMessage(error));
+    failures.add(boundedErrorMessage(error));
   }
-  if (failures.length === 0) return;
+  if (failures.size === 0) return;
   pushWarning({
     // @sync-invariant none:input-shape the warning only reports a graph projection that did not finish; the document write is committed and nothing is rejected
     code: 'W_DOC_GRAPH_PROJECTION_FAILED',
     message:
-      `doc '${slug}' is saved, but its graph node and links are incomplete: ${failures.join(' | ')}. ` +
+      `doc '${slug}' is saved, but its graph node and links are incomplete: ${[...failures].join(' | ')}. ` +
       'Run the same command again to finish them.',
   });
 }
