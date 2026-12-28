@@ -1173,19 +1173,16 @@ export async function runWarmCliRequest(
         '@cleocode/core/project-scope'
       );
       const scope = captureProjectScope(getProjectRoot(), worktreeScope.getStore());
-      // A new process has no provider yet when `memory find` looks for one, and compares the
-      // full-text index with its tables. One left by an earlier caller would change the hits.
-      if (process.argv[2] === 'memory') {
-        const [{ clearEmbeddingProvider }, { resetFts5Cache }] = await Promise.all([
-          import('@cleocode/core/memory/brain-embedding'),
-          import('@cleocode/core/memory/brain-search'),
-        ]);
-        clearEmbeddingProvider();
+      const verb = process.argv[2] ?? '';
+      // A new process compares the full-text index with its tables before it searches.
+      if (verb === 'memory') {
+        const { resetFts5Cache } = await import('@cleocode/core/memory/brain-search');
         resetFts5Cache();
       }
       // A new process searches before its embedding provider is registered. Here one may be left
-      // by an earlier request, or land at any moment. Goes when T16150 is fixed.
-      const withoutVectorSearch = process.argv[2] === 'briefing';
+      // by an earlier request, or land at any moment. Of `memory`, only find and fetch are
+      // served. Goes when T16150 is fixed.
+      const withoutVectorSearch = ['briefing', 'memory'].includes(verb);
       await worktreeScope.run({ ...scope, deferUntilResponse, withoutVectorSearch }, startCli);
     });
   } finally {
