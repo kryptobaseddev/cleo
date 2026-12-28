@@ -3,7 +3,6 @@ import assert from 'node:assert/strict';
 import { hash } from 'node:crypto';
 import { readFileSync, writeFileSync } from 'node:fs';
 import { createRequire, isBuiltin, registerHooks } from 'node:module';
-import { dirname, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { isBriefingRecoverySection } from '../dist/sessions/briefing-recovery.js';
 import {
@@ -14,7 +13,7 @@ import {
   verifiedReferenceHit,
 } from '../dist/templates/injection-sections.js';
 
-/** Stage only the pinned SDK's standalone reader, its license and the derived data. */
+/** Stage only the vendored AKB reader, its license and the data its builder derives (T16048). */
 export async function packageReference() {
   const template = new URL(`../templates/${CLEO_REFERENCE_TEMPLATE}`, import.meta.url);
   const bytes = readFileSync(template);
@@ -26,24 +25,24 @@ export async function packageReference() {
     assert(!reserved.has(id) && !isBriefingRecoverySection(id), `Reserved reference id ${id}`);
   }
 
-  // Resolve the two published entry points to the SAME SDK before loading it.
-  const vendor = fileURLToPath(import.meta.resolve('@cleocode/akb-core/reference'));
-  const sdk = resolve(dirname(vendor), '..');
-  assert.equal(vendor, resolve(sdk, 'dist/reference.js'));
-  const main = fileURLToPath(import.meta.resolve('@cleocode/akb-core'));
-  assert.equal(dirname(main), resolve(sdk, 'dist'));
-  const manifest = JSON.parse(readFileSync(resolve(sdk, 'package.json'), 'utf8'));
+  // Check every vendored byte before loading or copying any of it.
+  const vendor = new URL('../vendor/akb/', import.meta.url);
+  const manifest = JSON.parse(readFileSync(new URL('manifest.json', vendor), 'utf8'));
   assert.equal(manifest.name, '@cleocode/akb-core');
   assert.equal(manifest.version, REFERENCE_PACKAGE_VERSION);
-  assert.equal(manifest.license, 'MIT');
-  const license = readFileSync(resolve(sdk, 'LICENSE'));
-  assert.match(license.toString('utf8'), /Permission is hereby granted, free of charge/);
+  const pinned = (name) => {
+    const file = readFileSync(new URL(name, vendor));
+    assert.equal(hash('sha256', file), manifest.files[name], `Vendored ${name} failed its SHA-256`);
+    return file;
+  };
+  const license = pinned('LICENSE');
+  const reader = pinned('reference.js');
+  pinned('build-reference.js');
 
-  const { buildReference } = await import('@cleocode/akb-core');
+  const { buildReference } = await import(new URL('build-reference.js', vendor).href);
   const { content, digest } = buildReference(sections, source);
   assert.equal(typeof content, 'string');
   assert.equal(digest, hash('sha256', content));
-  const reader = readFileSync(vendor);
   const staged = new URL('../dist/akb-reference-reader.mjs', import.meta.url);
   const artifact = new URL('../dist/cleo-reference.akb', import.meta.url);
   writeFileSync(staged, reader, { flag: 'wx' });
@@ -51,7 +50,7 @@ export async function packageReference() {
   writeFileSync(artifact, content, { flag: 'wx' });
 
   // Exercise the exact synchronous entry shipped to the CLI, without letting
-  // SDK or workspace dependencies silently satisfy a non-standalone reader.
+  // installed or workspace dependencies silently satisfy a non-standalone reader.
   const hooks = registerHooks({
     resolve(specifier, context, nextResolve) {
       if (context.parentURL === staged.href) {

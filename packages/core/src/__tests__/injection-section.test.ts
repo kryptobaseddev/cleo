@@ -8,10 +8,13 @@
  * @task T12580
  */
 
-import { spawnSync } from 'node:child_process';
+import { execFileSync, spawnSync } from 'node:child_process';
 import { hash } from 'node:crypto';
 import {
+  appendFileSync,
   copyFileSync,
+  cpSync,
+  existsSync,
   mkdirSync,
   mkdtempSync,
   readFileSync,
@@ -19,7 +22,7 @@ import {
   rmSync,
   writeFileSync,
 } from 'node:fs';
-import { createRequire } from 'node:module';
+import { createRequire, stripTypeScriptTypes } from 'node:module';
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -347,5 +350,128 @@ describe('bundled public reference (T15831)', () => {
     expect(readInjectionSection('nexus', dir)).not.toHaveProperty('reference');
     expect(readInjectionSection('house-rules', undefined, dir)).not.toHaveProperty('reference');
     expect(readInjectionSection('does-not-exist')).not.toHaveProperty('reference');
+  });
+});
+
+describe('vendored AKB builder and reader (T16048)', () => {
+  const core = fileURLToPath(new URL('../../', import.meta.url));
+  const staged = ['cleo-reference.akb', 'akb-reference-reader.mjs', 'akb-reference-LICENSE'];
+
+  /** A private core package with the two compiled leaves the packager needs and no node_modules. */
+  function fixture(): string {
+    const root = mkdtempSync(join(tmpdir(), 'cleo-vendor-'));
+    dirs.push(root);
+    for (const path of ['package.json', 'scripts', 'templates', 'vendor']) {
+      cpSync(join(core, path), join(root, path), { recursive: true });
+    }
+    mkdirSync(join(root, 'dist', 'templates'), { recursive: true });
+    mkdirSync(join(root, 'dist', 'sessions'));
+    writeFileSync(join(root, 'dist/index.js'), '');
+    const leaf = readFileSync(join(core, 'src/templates/injection-sections.ts'), 'utf8');
+    writeFileSync(join(root, 'dist/templates/injection-sections.js'), stripTypeScriptTypes(leaf));
+    writeFileSync(
+      join(root, 'dist/sessions/briefing-recovery.js'),
+      'export const isBriefingRecoverySection = () => false;\n',
+    );
+    return root;
+  }
+
+  function node(root: string, args: string[]) {
+    return spawnSync(process.execPath, args, {
+      cwd: root,
+      encoding: 'utf8',
+      env: {
+        PATH: process.env['PATH'],
+        HOME: root,
+        GIT_CEILING_DIRECTORIES: dirname(root),
+        CLEO_BUILD_AKB_REFERENCE: '1',
+      },
+    });
+  }
+  const build = (root: string) => node(root, ['scripts/write-build-provenance.mjs']);
+  const stamp = (root: string) =>
+    JSON.parse(readFileSync(join(root, 'dist/build-provenance.json'), 'utf8'));
+
+  /** Look up every public section in a fresh process whose network calls throw. */
+  function lookup(root: string) {
+    const code = `
+      import net from 'node:net';
+      import { readFileSync } from 'node:fs';
+      net.Socket.prototype.connect = globalThis.fetch = () => { throw new Error('network'); };
+      const leaf = await import('./dist/templates/injection-sections.js');
+      const bytes = readFileSync('templates/CLEO-REFERENCE.md');
+      console.log(JSON.stringify(leaf.publicReferenceSections(bytes).map(({ id, text }) => {
+        const hit = leaf.lookupReferenceSection(bytes, id, text);
+        return { same: hit.content === text, via: hit.reference.via, reason: hit.reference.reason };
+      })));`;
+    const result = node(root, ['--input-type=module', '-e', code]);
+    expect(result.status, result.stderr).toBe(0);
+    const hits: { same: boolean; via: string; reason?: string }[] = JSON.parse(result.stdout);
+    expect(hits.length).toBeGreaterThan(0);
+    return hits;
+  }
+
+  it('pins the released files and adds no dependency', () => {
+    const vendor = join(core, 'vendor/akb');
+    const manifest = JSON.parse(readFileSync(join(vendor, 'manifest.json'), 'utf8'));
+    expect(manifest.version).toBe(REFERENCE_PACKAGE_VERSION);
+    expect(manifest.files).toEqual({
+      LICENSE: 'a5374df24f9d702c33a6f9faf7c8c6a0c98302dd047ad53ce0e55e5e2e8ddcb1',
+      'build-reference.js': '249f0d1ef4b9a2b54c639f3b98139d1eb26f68376e4a15d4d68ba6169062f026',
+      'reference.js': 'c945a31bf96969a1e4b6d8cb21d81f1e1e786f527d23a71cf9aaf55169ddcbf0',
+    });
+    for (const [name, digest] of Object.entries(manifest.files)) {
+      const bytes = readFileSync(join(vendor, name));
+      expect(hash('sha256', bytes)).toBe(digest);
+      expect(bytes.toString('utf8')).toContain('Permission is hereby granted, free of charge');
+    }
+
+    const repo = resolve(core, '../..');
+    const tracked = execFileSync('git', ['ls-files', '-z', '*package.json', 'pnpm-lock.yaml'], {
+      cwd: repo,
+      encoding: 'utf8',
+    });
+    const files = tracked.split('\0').filter(Boolean);
+    expect(files).toEqual(
+      expect.arrayContaining(['package.json', 'packages/core/package.json', 'pnpm-lock.yaml']),
+    );
+    const using = files.filter((f) =>
+      readFileSync(join(repo, f), 'utf8').includes('@cleocode/akb-core'),
+    );
+    expect(using).toEqual([]);
+  });
+
+  it('packages the same bytes twice, reads them offline and falls back on damage', () => {
+    const [root, again] = [fixture(), fixture()];
+    for (const dir of [root, again]) {
+      const result = build(dir);
+      expect(result.status, result.stderr).toBe(0);
+    }
+    for (const file of staged) {
+      const bytes = readFileSync(join(root, 'dist', file));
+      expect(bytes.equals(readFileSync(join(again, 'dist', file)))).toBe(true);
+    }
+    expect(stamp(root).reference).toEqual(stamp(again).reference);
+    for (const hit of lookup(root)) expect(hit).toEqual({ same: true, via: 'akb' });
+
+    appendFileSync(join(root, 'dist/cleo-reference.akb'), ' ');
+    appendFileSync(join(again, 'dist/akb-reference-reader.mjs'), '\n');
+    for (const hit of [...lookup(root), ...lookup(again)]) {
+      expect(hit).toEqual({ same: true, via: 'canonical', reason: 'BAD_DIGEST' });
+    }
+  });
+
+  it.each(['build-reference.js', 'reference.js', 'LICENSE'])('refuses a changed %s', (name) => {
+    const root = fixture();
+    // The marker proves a changed builder is refused before it runs.
+    const marker = join(root, 'ran');
+    const change = `\nprocess.getBuiltinModule('fs').writeFileSync(${JSON.stringify(marker)}, '');\n`;
+    appendFileSync(join(root, 'vendor/akb', name), change);
+    const result = build(root);
+    expect(result.status).toBe(1);
+    expect(result.stderr).toContain(`Vendored ${name} failed its SHA-256`);
+    expect(existsSync(marker)).toBe(false);
+    for (const file of staged) expect(existsSync(join(root, 'dist', file))).toBe(false);
+    expect(stamp(root)).not.toHaveProperty('reference');
   });
 });

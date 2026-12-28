@@ -80,8 +80,8 @@ export function publicReferenceSections(bytes: Buffer) {
   });
 }
 
-/** The sole build-time SDK version whose standalone reader this projection accepts. */
-export const REFERENCE_PACKAGE_VERSION = '0.11.0';
+/** The sole vendored AKB version (`vendor/akb/manifest.json`) this projection accepts. */
+export const REFERENCE_PACKAGE_VERSION = '0.12.0';
 
 function fail(code: string): never {
   throw Object.assign(new Error(code), { code });
