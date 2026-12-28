@@ -6,8 +6,9 @@
  * Keyed on physical names, like the replication registry
  * (`store/table-classification.ts`), which answers what it already knows:
  * which tables exist, which are frozen copies, and which are index shadows.
- * A table neither side knows has no plan, and the test over freshly created
- * stores fails on it.
+ * Every other table is named here one by one, so a new table has no plan until
+ * someone decides, even when the registry already classifies it. The test over
+ * freshly created stores fails on a table without a plan.
  *
  * @task T16114
  * @epic T14723
@@ -25,9 +26,11 @@ import { timestampColumns } from '../../store/sync/timestamp-canon.js';
 import { classifyTable } from '../../store/table-classification.js';
 
 const stays = (reason: string): MemoryTableHome => ({ home: 'sqlite', reason });
-const rebuiltBy = (module: string, fn: string): MemoryTableHome => ({
+const privateText = (what: string): MemoryTableHome =>
+  stays(`${what}: private, and by default AKB cannot erase from a project or shared space`);
+const rebuiltBy = (module: string, fn: string, needs?: string): MemoryTableHome => ({
   home: 'derived',
-  rebuild: { module, fn },
+  rebuild: { module, fn, ...(needs === undefined ? {} : { needs }) },
 });
 
 const CARRIED: MemoryTableHome = { home: 'carried' };
@@ -39,9 +42,10 @@ const ONE_DEVICE = stays('state of one device or of one database file');
 const DOCUMENT_RULES = stays('the document store resolves and enforces it');
 const MESSAGING = stays('messages between agents belong to the messaging domain');
 const ADR_INDEX = stays('the ADR index of the task store; the text of an ADR is a document');
-const UNUSED_TWIN = stays('no runtime code reads or writes it; its twin is the carried table');
+const NARRATIVE_TEXT = privateText('a rolling summary of the conversation');
+const SESSION_TEXT = privateText('session notes, handoffs and directives in free text');
 const RELEASES = stays('the release ledger');
-const OTHER_DOMAIN = stays('not memory or documents: another domain owns it');
+const OTHER_DOMAIN = stays('another domain owns it, and the pilot copies none of it');
 const BRAIN_FTS = rebuiltBy('memory/brain-search', 'rebuildFts5Index');
 const DOCS_FTS = rebuiltBy('docs/docs-fts', 'rebuildDocsFts');
 
@@ -66,11 +70,15 @@ const HOMES: Readonly<Record<string, MemoryTableHome>> = {
   brain_memory_links: CARRIED,
   brain_task_observations: CARRIED,
   // The runtime writes the bare table (memory/session-narrative.ts), never its twin.
-  session_narrative: CARRIED,
-  brain_session_narrative: UNUSED_TWIN,
-  brain_transcript_events: stays(
-    'private transcripts, which AKB cannot erase from a project space',
-  ),
+  session_narrative: NARRATIVE_TEXT,
+  brain_session_narrative: NARRATIVE_TEXT,
+  brain_transcript_events: privateText('conversation transcripts'),
+  pi_session_entries: privateText('the messages of agent sessions'),
+  tasks_sessions: SESSION_TEXT,
+  tasks_session_handoff_entries: SESSION_TEXT,
+  tasks_lead_records: SESSION_TEXT,
+  nexus_user_profile: privateText('personal traits inferred from conversations'),
+  nexus_sigils: stays('agent identity and system prompt text, synced from the agent files'),
   brain_retrieval_log: LEARNING,
   brain_usage_log: LEARNING,
   brain_plasticity_events: LEARNING,
@@ -85,7 +93,12 @@ const HOMES: Readonly<Record<string, MemoryTableHome>> = {
   brain_deriver_queue: ONE_DEVICE,
   deriver_queue: ONE_DEVICE,
   brain_schema_meta: ONE_DEVICE,
-  brain_memory_trees: rebuiltBy('memory/surprisal-tree', 'buildSurprisalTree'),
+  brain_memory_trees: rebuiltBy(
+    'memory/surprisal-tree',
+    'buildSurprisalTree',
+    'populateEmbeddings first; then the caller passes at least two observations with their ' +
+      'current-model embeddings, as sleep consolidation does (memory/sleep-consolidation.ts)',
+  ),
   brain_embeddings: rebuiltBy('memory/retrieval/observe', 'populateEmbeddings'),
   brain_decisions_fts: BRAIN_FTS,
   brain_patterns_fts: BRAIN_FTS,
@@ -96,7 +109,7 @@ const HOMES: Readonly<Record<string, MemoryTableHome>> = {
   docs_attachments: CARRIED,
   docs_attachment_refs: CARRIED,
   docs_manifest_entries: CARRIED,
-  manifest_entries: UNUSED_TWIN,
+  manifest_entries: stays('no runtime code reads or writes it; docs_manifest_entries is carried'),
   // Manifest reads merge both tables (memory/pipeline-manifest-sqlite.ts).
   docs_pipeline_manifest: CARRIED,
   pipeline_manifest: CARRIED,
@@ -115,7 +128,15 @@ const HOMES: Readonly<Record<string, MemoryTableHome>> = {
   ),
   docs_fts: DOCS_FTS,
   docs_fts_rows: DOCS_FTS,
-  docs_wikilinks: rebuiltBy('docs/wikilinks', 'rebuildDocsWikilinks'),
+  // Only a document write derives `links-to` from the body; no rebuild rereads bodies.
+  docs_wikilinks: {
+    home: 'carried',
+    rowsThatStay: {
+      reason: 'derived from the columns of the document rows',
+      rebuild: { module: 'docs/wikilinks', fn: 'rebuildDocsWikilinks' },
+      where: { relation: ['supersedes', 'superseded-by', 'related-task', 'topic'] },
+    },
+  },
   architecture_decisions: ADR_INDEX,
   tasks_architecture_decisions: ADR_INDEX,
   adr_task_links: ADR_INDEX,
@@ -146,7 +167,9 @@ const EXPIRED = utc('expired_at');
 const QUEUE = utc('created_at', 'claimed_at', 'completed_at');
 const NARRATIVE = { last_updated_at: 'utc-ms' } as const;
 const MANIFEST_ENTRY = { ...utc('created_at'), date: 'not-utc' } as const;
-const MANIFEST = utc('created_at', 'archived_at');
+// Appends store the entry's `date` text with ' 00:00:00' added, other writers real UTC
+// (entryToRow in memory/pipeline-manifest-sqlite.ts; memory/manifest-ingestion.ts).
+const MANIFEST = { ...utc('archived_at'), created_at: 'not-utc' } as const;
 // `date` and `accepted_at` are copied from the ADR's front matter (adrs/sync.ts).
 const ADR = {
   ...utc('created_at', 'updated_at'),
@@ -166,6 +189,11 @@ const MORE_DATES: Readonly<Record<string, Readonly<Record<string, MemoryDateForm
   brain_attention: { created_at: 'utc-ms', expires_at: 'utc-ms' },
   session_narrative: NARRATIVE,
   brain_session_narrative: NARRATIVE,
+  // The caller of appendEntry supplies it, unchecked (llm/pi/pi-session-storage.ts).
+  pi_session_entries: { ts: 'not-utc' },
+  tasks_sessions: utc('last_activity'),
+  nexus_user_profile: utc('first_observed_at', 'last_reinforced_at'),
+  nexus_sigils: utc('created_at', 'updated_at'),
   brain_plasticity_events: utc('timestamp'),
   nexus_relation_weights: utc('last_accessed_at'),
   brain_v2_candidate: utc('created_at', 'new_invalid_at'),
@@ -193,19 +221,47 @@ const MORE_DATES: Readonly<Record<string, Readonly<Record<string, MemoryDateForm
   conduit_dead_letters: utc('created_at'),
 };
 
-/**
- * Tables of the other domains. The `tasks_` tables about memory or ADRs are
- * left out, so each needs an entry in {@link HOMES}; so does a new bare name.
- */
-const OTHER_DOMAINS = new RegExp(
-  '^(_|sqlite_|nexus_|agent_registry_|skills_|telemetry_)' +
-    '|^tasks_(?!brain_|docs_|adr_|architecture_)' +
-    '|^(accounts|agent_error_log|agent_instances|agent_service_grants|audit_log|background_jobs' +
-    '|cleo_trigger_suspend|experiments|models_catalog|office|office_event|pi_session_entries' +
-    '|pi_session_leaf|providers|schedules|selfimprove_dhq|service_configs|service_connections' +
-    '|session_manifest|session_terminal_bindings|status_registry|token_usage' +
-    '|warp_chain_instances|warp_chains)$',
+/** Tables of the other domains, by exact name: a new table is never taken for one of these. */
+const OTHER_TABLES: ReadonlySet<string> = new Set(
+  `
+  __catalog_meta __drizzle_migrations _agent_registry_meta _agent_registry_migrations
+  _conduit_meta _conduit_migrations _exodus_database_identity _fts5_check _nexus_meta
+  _nexus_parse_cache _store_generation _writer_leases _writer_queue accounts agent_error_log
+  agent_instances agent_registry_accounts agent_registry_agent_capabilities
+  agent_registry_agent_connections agent_registry_agent_skills agent_registry_agents
+  agent_registry_capabilities agent_registry_claim_codes agent_registry_org_agent_keys
+  agent_registry_organization agent_registry_sessions agent_registry_skills agent_registry_users
+  agent_registry_verifications agent_service_grants audit_log background_jobs cleo_trigger_suspend
+  experiments models_catalog nexus_audit_log nexus_code_index nexus_contracts nexus_devices
+  nexus_nodes nexus_project_git_state nexus_project_id_aliases nexus_project_locations
+  nexus_project_paths nexus_project_registry nexus_relations nexus_schema_meta nexus_symbols_fts
+  office office_event pi_session_leaf providers schedules selfimprove_dhq service_configs
+  service_connections session_manifest session_terminal_bindings skills_skill_patches
+  skills_skill_reviews skills_skill_usage skills_skills sqlite_sequence status_registry
+  tasks_ac_uid_graveyard tasks_acceptance_projection_dirty tasks_acceptance_projection_state
+  tasks_agent_credentials tasks_agent_error_log tasks_agent_instances tasks_audit_log
+  tasks_background_jobs tasks_commit_files tasks_commits tasks_display_id_aliases
+  tasks_evidence_ac_bindings tasks_experiments tasks_external_task_links tasks_goal
+  tasks_goal_wait tasks_goal_wait_outcome tasks_identity_quarantine tasks_lifecycle_evidence
+  tasks_lifecycle_gate_results tasks_lifecycle_pipelines tasks_lifecycle_stages
+  tasks_lifecycle_transitions tasks_playbook_approvals tasks_playbook_runs tasks_pr_commits
+  tasks_pr_tasks tasks_pull_requests tasks_release_artifacts tasks_release_changes
+  tasks_release_changesets tasks_release_commits tasks_releases tasks_row_identity_meta
+  tasks_rpc_grant_usage tasks_schema_meta tasks_status_registry tasks_task_acceptance_criteria
+  tasks_task_acceptance_criteria_history tasks_task_claim_reservations tasks_task_commits
+  tasks_task_dependencies tasks_task_labels tasks_task_operation_results tasks_task_relations
+  tasks_task_v1_outbox tasks_task_work_history tasks_tasks tasks_token_usage tasks_uid_aliases
+  tasks_warp_chain_instances tasks_warp_chains telemetry_events telemetry_schema_meta token_usage
+  warp_chain_instances warp_chains
+  `
+    .trim()
+    .split(/\s+/),
 );
+
+/** Families whose members only the sync journal and store recovery create. */
+const INTERNAL_FAMILY = /^_(sync|exodus_recovery)_/;
+
+const isOther = (table: string): boolean => OTHER_TABLES.has(table) || INTERNAL_FAMILY.test(table);
 
 /**
  * Where one physical table lives during the pilot. Pure: no store is opened.
@@ -234,14 +290,17 @@ export function memoryTablePlan(scope: TableScope, table: string): MemoryTablePl
     const live = twin === undefined ? undefined : memoryTablePlan(scope, twin);
     return live && { ...stays(`frozen copy of ${twin}`), dates: live.dates };
   }
+  if (isOther(table)) return { ...OTHER_DOMAIN, dates: null };
   if (known.kind === 'pattern') {
     // An index shadow follows its index: the longest planned name it extends.
     for (let end = table.lastIndexOf('_'); end > 0; end = table.lastIndexOf('_', end - 1)) {
-      const index = HOMES[table.slice(0, end)];
+      const name = table.slice(0, end);
+      const index = HOMES[name];
       if (index) return { ...index, dates: {} };
+      if (isOther(name)) return { ...OTHER_DOMAIN, dates: null };
     }
   }
-  return OTHER_DOMAINS.test(table) ? { ...OTHER_DOMAIN, dates: null } : undefined;
+  return undefined;
 }
 
 /**

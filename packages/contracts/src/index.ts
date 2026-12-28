@@ -1351,6 +1351,7 @@ export type {
 // === AKB memory pilot: where each table lives (T16114) ===
 export type {
   MemoryDateForm,
+  MemoryRebuild,
   MemoryRowsThatStay,
   MemoryTableHome,
   MemoryTablePlan,

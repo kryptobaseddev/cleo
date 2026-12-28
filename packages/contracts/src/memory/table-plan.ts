@@ -14,11 +14,26 @@
  *
  * - `utc-text` — UTC text, with or without a zone (`datetime('now')` writes none).
  * - `utc-ms` — an INTEGER count of milliseconds since the Unix epoch.
- * - `not-utc` — a calendar date or hand-written text; never read it as an instant.
+ * - `not-utc` — not reliably UTC: a calendar date, a caller's own text, or a mix
+ *   of those with real instants. Never read it as an instant.
  *
  * @task T16114
  */
 export type MemoryDateForm = 'utc-text' | 'utc-ms' | 'not-utc';
+
+/**
+ * The exported function that rebuilds derived rows.
+ *
+ * @task T16114
+ */
+export interface MemoryRebuild {
+  /** Its module under `packages/core/src`, without the extension. */
+  readonly module: string;
+  /** The exported name. */
+  readonly fn: string;
+  /** What must run first, or what the caller must pass, when it is not enough alone. */
+  readonly needs?: string;
+}
 
 /**
  * Rows of a carried table that stay in SQLite all the same.
@@ -28,6 +43,8 @@ export type MemoryDateForm = 'utc-text' | 'utc-ms' | 'not-utc';
 export interface MemoryRowsThatStay {
   /** Why these rows stay. */
   readonly reason: string;
+  /** What rebuilds these rows, when they are derived. */
+  readonly rebuild?: MemoryRebuild;
   /** Column to values: a row stays when any named column holds a listed value. */
   readonly where: Readonly<Record<string, readonly string[]>>;
 }
@@ -45,11 +62,7 @@ export interface MemoryRowsThatStay {
 export type MemoryTableHome =
   | { readonly home: 'carried'; readonly rowsThatStay?: MemoryRowsThatStay }
   | { readonly home: 'sqlite'; readonly reason: string }
-  | {
-      readonly home: 'derived';
-      /** The exported function that rebuilds it, and its module under `packages/core/src`. */
-      readonly rebuild: { readonly module: string; readonly fn: string };
-    };
+  | { readonly home: 'derived'; readonly rebuild: MemoryRebuild };
 
 /**
  * The pilot's plan for one physical table.
