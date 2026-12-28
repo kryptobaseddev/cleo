@@ -28,6 +28,7 @@ import {
   AGENTMBX_CLOUD_AUDIENCE,
   ensureAgentMbxLinked,
   linkAgentMbxAfterLogin,
+  NEXUS_HOST_ENROLMENT_CHALLENGE_PATH,
   NEXUS_HOST_ENROLMENTS_PATH,
   NEXUS_IDENTITY_ASSERTION_PATH,
 } from '../nexus-agentmbx-link.js';
@@ -226,6 +227,8 @@ interface FakeHost {
   presence: { linked: boolean; apiUrl: string | null };
   /** Exit of `agentmbx nexus link`. */
   nexusLinkExit?: number;
+  /** What `agentmbx nexus enrol-proof` prints; absent on a version without it (exit 64). */
+  proof?: Record<string, string>;
   missing?: boolean;
 }
 
@@ -260,6 +263,7 @@ function fakeHost(h: FakeHost) {
     }
     if (a === 'login --print-host-jwk') return reply(JWK);
     if (a === 'login --from-cleo') return reply({ ok: true, linked: true, host_id: 'hst_01ABC' });
+    if (args[1] === 'enrol-proof' && h.proof) return reply(h.proof);
     if (args[0] === 'nexus' && args[1] === 'link') return reply('', h.nexusLinkExit ?? 0);
     return reply('', 64);
   };
@@ -448,6 +452,120 @@ describe('ensureAgentMbxLinked (T15015)', () => {
     expect(r.presence?.state).toBe('failed');
     expect(r.presence?.reason).toContain('agentmbx nexus link failed (exit 2)');
     expect(r.fix).toBe(AGENTMBX_LINK_FIX);
+  });
+});
+
+describe('signed host enrolment (T16169)', () => {
+  const unlinked = { account: 'linked', presence: { linked: false, apiUrl: null } } as const;
+  const proof = { signature: 'c2ln', ed25519_pub: ED, x25519_pub: X };
+  /** A Nexus that issues nonce-1, nonce-2, ... and answers each enrolment with `enrol(n)`. */
+  const signing = (enrol: (n: number) => Response = () => ok({ enrolment_id: ENROLMENT })) => {
+    let nonces = 0;
+    let enrolments = 0;
+    return fakeNexus(
+      () => fail(404, 'E_NOT_FOUND'),
+      (path) => {
+        if (path === NEXUS_HOST_ENROLMENT_CHALLENGE_PATH) {
+          nonces += 1;
+          return ok({ nonce: `nonce-${nonces}`, expires_in: 300 });
+        }
+        if (path !== NEXUS_HOST_ENROLMENTS_PATH) return null;
+        enrolments += 1;
+        return enrol(enrolments);
+      },
+    );
+  };
+  const enrolled = (nexus: ReturnType<typeof fakeNexus>) =>
+    nexus.calls
+      .filter((c) => c.path === NEXUS_HOST_ENROLMENTS_PATH)
+      .map((c) => (c.body as { proof?: unknown }).proof);
+
+  it('has AgentMBX sign the nonce for this user and address, and sends the signature', async () => {
+    const nexus = signing();
+    // The same keys in another spelling are the same keys.
+    const mbx = fakeHost({
+      ...unlinked,
+      proof: { ...proof, ed25519_pub: Buffer.from(ED, 'base64url').toString('base64') },
+    });
+    const r = await ensure(nexus.fetch, mbx.runner);
+    expect(r.presence).toEqual({ state: 'linked', reason: null, enrolmentId: ENROLMENT });
+    expect(nexus.calls.find((c) => c.path === NEXUS_HOST_ENROLMENT_CHALLENGE_PATH)?.body).toEqual({
+      ed25519_pub: Buffer.from(ED, 'base64url').toString('base64'),
+    });
+    expect(mbx.calls.find((c) => c.args[1] === 'enrol-proof')?.args.slice(2)).toEqual([
+      '--api',
+      API,
+      '--org',
+      'personal',
+      '--user',
+      USER,
+      '--nonce',
+      'nonce-1',
+    ]);
+    expect(enrolled(nexus)).toEqual([{ nonce: 'nonce-1', signature: 'c2ln' }]);
+  });
+
+  it('enrols nothing when AgentMBX signed with other keys', async () => {
+    for (const other of ['ed25519_pub', 'x25519_pub']) {
+      const nexus = signing();
+      const mbx = fakeHost({
+        ...unlinked,
+        proof: { ...proof, [other]: randomBytes(32).toString('base64url') },
+      });
+      const r = await ensure(nexus.fetch, mbx.runner);
+      expect(r.presence?.state).toBe('failed');
+      expect(r.presence?.reason).toContain('signed with other keys');
+      expect(enrolled(nexus)).toEqual([]);
+    }
+  });
+
+  it('enrols unsigned with an older AgentMBX, and names the version when Nexus needs the signature', async () => {
+    const accepting = signing();
+    const r = await ensure(accepting.fetch, fakeHost(unlinked).runner);
+    expect(r.presence?.state).toBe('linked');
+    expect(enrolled(accepting)).toEqual([undefined]);
+
+    const requiring = signing(() =>
+      fail(403, 'E_FORBIDDEN', 'the device itself has to sign', { reason: 'host-proof-required' }),
+    );
+    const refused = await ensure(requiring.fetch, fakeHost(unlinked).runner);
+    expect(refused.presence?.state).toBe('failed');
+    expect(refused.presence?.reason).toContain('install agentmbx 0.5.125 or newer');
+  });
+
+  it('enrols unsigned with a Nexus that issues no nonce, without asking AgentMBX to sign', async () => {
+    const nexus = fakeNexusRoutes();
+    const mbx = fakeHost({ ...unlinked, proof });
+    expect((await ensure(nexus.fetch, mbx.runner)).presence?.state).toBe('linked');
+    expect(enrolled(nexus)).toEqual([undefined]);
+    expect(mbx.calls.some((c) => c.args[1] === 'enrol-proof')).toBe(false);
+  });
+
+  it('never passes a nonce to AgentMBX that reads as an option', async () => {
+    const nexus = fakeNexus(
+      () => fail(404, 'E_NOT_FOUND'),
+      (path) =>
+        path === NEXUS_HOST_ENROLMENT_CHALLENGE_PATH ? ok({ nonce: '--api=https://x' }) : null,
+    );
+    const mbx = fakeHost({ ...unlinked, proof });
+    expect((await ensure(nexus.fetch, mbx.runner)).presence?.state).toBe('failed');
+    expect(mbx.calls.some((c) => c.args[1] === 'enrol-proof')).toBe(false);
+  });
+
+  it('retries once with a new nonce when the first expired, and not twice', async () => {
+    const expired = () => fail(403, 'E_FORBIDDEN', 'too old', { reason: 'host-proof-expired' });
+    const once = signing((n) => (n === 1 ? expired() : ok({ enrolment_id: ENROLMENT })));
+    const r = await ensure(once.fetch, fakeHost({ ...unlinked, proof }).runner);
+    expect(r.presence?.state).toBe('linked');
+    expect(enrolled(once)).toEqual([
+      { nonce: 'nonce-1', signature: 'c2ln' },
+      { nonce: 'nonce-2', signature: 'c2ln' },
+    ]);
+
+    const always = signing(expired);
+    const failed = await ensure(always.fetch, fakeHost({ ...unlinked, proof }).runner);
+    expect(failed.presence?.state).toBe('failed');
+    expect(enrolled(always)).toHaveLength(2);
   });
 });
 

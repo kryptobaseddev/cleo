@@ -2077,6 +2077,53 @@ export async function linkAgentMbxNexus(
   };
 }
 
+/** Oldest agentmbx with `agentmbx nexus enrol-proof` (T16169). */
+export const MBX_ENROL_PROOF_MIN_VERSION = '0.5.125';
+
+/** What the host key signs for one Nexus enrolment, besides its own two public keys. */
+export interface MbxEnrolProofInput {
+  /** The Nexus API origin. */
+  apiUrl: string;
+  /** The organization as sent to Nexus, or `personal`. */
+  org: string;
+  /** The signed-in Nexus user id. */
+  userId: string;
+  /** The nonce Nexus issued for this user and key. */
+  nonce: string;
+}
+
+/**
+ * This host's signature for one Nexus enrolment (`agentmbx nexus enrol-proof`). AgentMBX builds the signed text
+ * itself and names the keys it used, so the caller can compare them with the ones it enrols.
+ *
+ * @param input - The fields to sign.
+ * @param runner - Process runner (default {@link runAgentMbx}; absent when `CLEO_AGENTMBX_DISABLE=1`).
+ * @returns The signature and public keys, or why there is none; never throws.
+ * @task T16169
+ */
+export async function readAgentMbxEnrolProof(
+  input: MbxEnrolProofInput,
+  runner?: MbxRunner,
+): Promise<MbxOutcome<{ signature: string; ed25519Pub: string; x25519Pub: string }>> {
+  const fields = ['--api', input.apiUrl, '--org', input.org, '--user', input.userId];
+  const r = await runnerOf(runner)(['nexus', 'enrol-proof', ...fields, '--nonce', input.nonce], {
+    timeoutMs: AGENTMBX_LOCAL_READ_TIMEOUT_MS,
+  });
+  if (r.missing) return { ok: false, warning: 'agentmbx is not installed' };
+  const s = asRecord(parseJson(r.stdout.trim()));
+  const signature = str(s, 'signature');
+  if (r.exitCode !== 0 || signature === '') {
+    return {
+      ok: false,
+      warning: `agentmbx nexus enrol-proof gave no signature (exit ${r.exitCode ?? 'killed'}); agentmbx ${MBX_ENROL_PROOF_MIN_VERSION} or newer is needed`,
+    };
+  }
+  return {
+    ok: true,
+    value: { signature, ed25519Pub: str(s, 'ed25519_pub'), x25519Pub: str(s, 'x25519_pub') },
+  };
+}
+
 /** The label every fleet view carries, so nobody mistakes it for a row this host verified. */
 export const MBX_FLEET_SOURCE = 'owner cloud fleet view';
 
