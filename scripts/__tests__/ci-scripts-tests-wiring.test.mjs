@@ -193,9 +193,10 @@ describe('T14368 — the built-CLI gates restore the shared build, never rebuild
   });
 
   it('runs wherever `build` runs, which no longer requires a code change', () => {
-    // T14385 added the draft skip to both; neither is gated on `code`.
+    // T14385 added the draft skip to both, T16074 the taken-over PR run;
+    // neither is gated on `code`.
     expect(workflow.jobs.build.if).toBe(
-      "needs.changes.outputs.version_only != 'true' && needs.changes.outputs.draft != 'true'",
+      "needs.changes.outputs.version_only != 'true' && needs.changes.outputs.draft != 'true' && needs.changes.outputs.reuse_run == ''",
     );
     expect(job.if).toBe(workflow.jobs.build.if);
     expect(workflow.jobs.ci.needs).toContain('post-build-checks');
@@ -392,7 +393,8 @@ describe('T15656 — a red, skipped or missing Continuity Gate blocks the requir
     expect(at('build-output.tgz')).toBeGreaterThan(-1);
     expect(at('pnpm install --frozen-lockfile')).toBeGreaterThan(at('build-output.tgz'));
     expect(gate.steps.at(-1).run).toBe(command);
-    expect(gate.steps.at(-1).if).toBeUndefined();
+    // T16074: it steps aside only for a PR run that already passed on this tree.
+    expect(gate.steps.at(-1).if).toBe("needs.changes.outputs.reuse_run == ''");
     expect(gate.steps.at(-1)['continue-on-error']).toBeUndefined();
     expect(ci.split(command)).toHaveLength(2);
   });
@@ -494,9 +496,9 @@ describe('T12273 package artifact checks reach the required PR and merge-group g
   )('evaluates packed verification for the independent input %s as %s', (changedPath, expected) => {
     // The path terms are wrapped in `( ... ) && version_only != 'true'`: the
     // release bump-PR shape skips packed verification (ci-detect-version-only),
-    // and so does a draft pull request (T14385).
+    // and so do a draft pull request (T14385) and a taken-over PR run (T16074).
     const wrapped =
-      /^\((.*)\) && needs\.changes\.outputs\.version_only != 'true' && needs\.changes\.outputs\.draft != 'true'$/.exec(
+      /^\((.*)\) && needs\.changes\.outputs\.version_only != 'true' && needs\.changes\.outputs\.draft != 'true' && needs\.changes\.outputs\.reuse_run == ''$/.exec(
         job.if,
       );
     expect(wrapped, `unsupported gate expression: ${job.if}`).not.toBeNull();

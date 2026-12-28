@@ -7,7 +7,7 @@ adrRefs:
   - ADR-063
   - ADR-065
 metadata:
-  version: 3.14.0
+  version: 3.15.0
   tier: on-demand
   install: harness
   covers:
@@ -79,6 +79,7 @@ cleo release cut v2026.10.28 --sha <sha> --lead lead.md --yes   # the printed co
 - **Docs rot (T14111):** the dry run shows `cleo docs rot` findings; a real stable cut refuses with `E_DOCS_ROT` before tagging while any stale, duplicate or orphaned doc remains; on a prerelease (canary) it is a warning only.
 - **Real-store smoke (T14250):** before a stable cut, check out the commit to cut and run `node scripts/release-mac-smoke.mjs --record <releaseEpicId>` (add `--project <dir>` once per extra project; each durability phase smokes this project and one other). It builds that commit and runs the built CLI on read-only copies of each real store in a sandboxed HOME: reads, a cancel cascade, `done --plan` on an epic with settled children, a docs fetch, an admission report and a session end, with the copy's test commands replaced so nothing starts a suite. `results.json` (commands, stores, CLI version, result) goes to `.cleo/release-smoke/<sha12>/` and is attached to the epic. A real stable cut reads that receipt and refuses with `E_RELEASE_SMOKE_MISSING` when it is missing, failed, or names another commit (the dry run shows it as `smoke`; a prerelease only warns). The fallback `cleo release open` applies the same gate to a stable version, against the dispatch branch head: fix forward and smoke the new commit.
 - **Provenance:** the merge sweep reconciles the newest stable tag automatically once its GitHub release exists (ADR-099); there is no manual reconcile step.
+- **Recent full test run (T16074):** with `release.stableFullRunMaxAgeHours` set in `.cleo/project-context.json`, a stable cut refuses with `E_RELEASE_NO_GREEN_COMMIT` unless every `evidence.ciChecks.jobs.tests` job of a main run of that commit succeeded within that many hours. A main run that took over its pull request's result counts from the time that run finished. Fix: `gh run rerun <id>` as the refusal names it, then cut again. The dry run shows it as a warning; a prerelease ignores it.
 - **Cleanup (T14142):** the report shows the plan for the release tasks' worktrees and `task/*` branches, plus nested repository copies proven redundant (clean, every ref on origin) only inside the worktrees of the release's done or cancelled tasks; a confirmed cut applies it after the tag. A cleanup failure never fails the cut, and changesets naming no task skip it.
 - **Which checkout (T14160):** `cut` runs every git and gh call, the docs-rot scan and `checkoutAtMain` in the checkout it is started from (a CLEO worktree, or the project root); it never runs git in another checkout. From a worktree the merge sweep and the cleanup, which work on the project checkout, are skipped and named in the report.
 - **Task status is reported, never gated.** Green CI on the sha is the gate; a pending task does not block the cut.

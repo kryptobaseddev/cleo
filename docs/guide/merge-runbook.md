@@ -69,7 +69,7 @@ Node 24.16.0. Each Linux version runs eight shards.
 | Event | Type Check | Linux unit tests | macOS unit tests in the same workflow |
 |---|---|---|---|
 | Ready `pull_request` to `main` | Floor | Floor, affected projects with a full-suite fallback | Four floor shards for the `macos` label or a Darwin-specific change |
-| `push` to `main` | Floor and 26 | Floor, full suite | None |
+| `push` to `main` | Floor and 26 | Floor, full suite, or taken over from the PR run (below) | None |
 | `merge_group` (if enabled) | Floor and 26 | Floor and 26, full suite | Eight floor shards |
 | Nightly `schedule` (07:17 UTC) or full `workflow_dispatch` | Floor and 26 | Floor and 26, full suite | None |
 | Release preflight in `release-prepare.yml` | Node 24 | Node 26 always, plus Node 24 unless reused | None |
@@ -77,6 +77,35 @@ Node 24.16.0. Each Linux version runs eight shards.
 For older runs, look for the `test-nodes` output in `release-prepare.yml`
 (T15792). On revisions without it, main pushes also ran Node 26 unit tests
 and release preflight ran only the Node 24 shards unless it reused them.
+
+**A main push can take over its PR's result (T16074).** The `Detect Changes`
+job runs `scripts/ci-reuse-pr-run.mjs`. It looks for the merged PR's own
+`ci.yml` run and accepts it only when all of this holds: the run belongs to this
+repository, not a fork; it is green and at most 24 hours old; every job main
+would run succeeded in it; every unit shard ran the full suite; and the merge
+commit it tested, signed by GitHub, has main's exact tree and parents. A PR that
+changes `.github/`, a `scripts/ci-*` or `scripts/lib/` file, a vitest config,
+`package.json`, `build.mjs` or the lockfile is never accepted, nor is one that
+changes native sources: only main saves those bundles, and a release uses them.
+Any refusal or API error means the full run; the job log and summary give the reason.
+
+- `CI_REUSE_PR_RUN` unset: main runs everything as well, and `CI` compares the
+  two results. A difference fails `CI` with "PR run and main differ on the same
+  tree".
+- `gh variable set CI_REUSE_PR_RUN --body on`: the heavy jobs are skipped.
+  `Unit Tests` and `Continuity Gate` keep their names, and their first line is
+  "no tests run here; taken over from PR run <link>, tree <id>". Lint, Repo Lints,
+  Contracts Dep Lint and both type checks still run. Turn it on after five
+  comparisons that agree.
+- `gh variable set CI_REUSE_PR_RUN --body off`: no lookup at all.
+
+`gh run rerun <id>` on a main run always tests in full. A stable
+`cleo release cut` needs a full run of its tree at most 24 hours old
+(`release.stableFullRunMaxAgeHours`); a taken-over PR run counts from the time
+that run finished.
+
+A PR runs the full suite instead of affected projects when the file-level
+selection gives up and the affected projects include core.
 
 Draft PRs skip the heavy CI jobs until marked ready. Path filters can skip
 code checks, and a version-only bump can skip unit tests. Nightly CI forces

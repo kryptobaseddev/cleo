@@ -80,6 +80,16 @@ export const NODE_FLOOR = '24.16.0';
  */
 export const NODE_VERSIONS = [NODE_FLOOR, '26'];
 
+/**
+ * A unit shard's check name, as ci.yml's `unit-tests` job renders it.
+ *
+ * @param {{ os: string, node: string, shard: number }} leg - An entry of `test_matrix`.
+ * @returns {string}
+ */
+export function unitTestJobName({ os, node, shard }) {
+  return `Unit Tests (${os}, ${node === NODE_FLOOR ? '' : `node ${node}, `}shard ${shard})`;
+}
+
 /** The pull request label that turns the macOS legs on (T14367). */
 export const MACOS_LABEL = 'macos';
 

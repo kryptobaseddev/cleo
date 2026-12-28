@@ -297,6 +297,11 @@
           "additionalProperties": { "type": "string", "minLength": 1 },
           "description": "Command that deploys main to each environment, keyed by environment (<provider>:<probe host>) or provider. cleo doctor names it when a deployed SHA trails origin/main (T14877)."
         },
+        "stableFullRunMaxAgeHours": {
+          "type": "number",
+          "exclusiveMinimum": 0,
+          "description": "A stable cleo release cut needs a full test run (evidence.ciChecks.jobs.tests) of the commit's tree at most this many hours old; a pull request run main took over counts (T16074). Unset: no age limit."
+        },
         "macosRegressionParent": {
           "type": "string",
           "pattern": "^T[0-9]+$",

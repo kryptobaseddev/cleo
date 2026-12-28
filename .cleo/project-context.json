@@ -67,7 +67,8 @@
         "workflow": ".github/workflows/ci.yml"
       }
     ],
-    "macosRegressionParent": "T12956"
+    "macosRegressionParent": "T12956",
+    "stableFullRunMaxAgeHours": 24
   },
   "evidence": {
     "ciSatisfies": true,
