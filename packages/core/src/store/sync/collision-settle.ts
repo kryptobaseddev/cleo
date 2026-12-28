@@ -20,9 +20,10 @@
  */
 
 import type { DatabaseSync } from 'node:sqlite';
-import type { TableScope } from '@cleocode/contracts';
+import type { AcRow, TableScope } from '@cleocode/contracts';
 import type { LedgerOp } from '@cleocode/contracts/ledger';
-import { buildAcRowId } from '../../tasks/ac-identity.js';
+import { acItemToText, buildAcRowId, evidenceBoundSourceKey } from '../../tasks/ac-identity.js';
+import { acceptanceOfRows, childOfText, storedAcceptance } from '../converters.js';
 import {
   type DisplayIdAliasReason,
   recordDisplayIdAlias,
@@ -525,6 +526,69 @@ export function seatCriteria(db: DatabaseSync, seat: (uid: string, ordinal: numb
     const place = placeOf(row.ordinal);
     const holder = at.get(row.task, place) as Claim | undefined;
     if (!holder || keepsPlace(row, holder)) seat(row.uid, place);
+  }
+}
+
+/**
+ * The tasks whose acceptance text can differ from their criteria after `ops`:
+ * those whose text or criterion rows the ops write (T16188).
+ *
+ * @param db - The store; for an update that does not name its task, the live row does.
+ * @param ops - The ops of a transaction.
+ * @returns Task uids.
+ */
+export function tasksOfCriteria(db: DatabaseSync, ops: readonly LedgerOp[]): string[] {
+  const owner = `SELECT t.uid FROM main.${CRITERIA} c JOIN main.tasks_tasks t ON t.id = c.task_id WHERE c.uid = ?`;
+  return ops
+    .flatMap((op) => {
+      if (op.t === 'tasks_tasks') return op.a && 'acceptance_json' in op.a ? [op.u] : [];
+      if (op.t !== CRITERIA) return []; // the global store has no such table
+      return [op.a?.task_id, op.b?.task_id, db.prepare(owner).get(op.u)?.uid];
+    })
+    .filter((uid): uid is string => typeof uid === 'string');
+}
+
+/**
+ * Write the acceptance text of these tasks as their criterion rows say it
+ * (T16188). The text is one newest-wins field, the rows merge one by one: after
+ * two devices each added a child it named one of them. Every device derives the
+ * same text from the same rows, so nothing is sent.
+ *
+ * @param db - The store.
+ * @param tasks - Task uids.
+ * @param set - Writes a task's text in an apply frame.
+ */
+export function rebuildAcceptanceText(
+  db: DatabaseSync,
+  tasks: Iterable<string>,
+  set: (uid: string, text: string) => void,
+): void {
+  const task = db.prepare('SELECT id, acceptance_json AS text FROM main.tasks_tasks WHERE uid = ?');
+  const rows = db.prepare(
+    `SELECT text, kind, source_key AS sourceKey FROM main.${CRITERIA} WHERE task_id = ? ORDER BY ordinal`,
+  );
+  // A removed or replaced criterion leaves its id here, in the same transaction.
+  const removed = db.prepare(`SELECT 1 FROM main.${CRITERIA}_history WHERE ac_id = ? LIMIT 1`);
+  for (const uid of tasks) {
+    const t = task.get(uid) as { id: string; text: string | null } | undefined;
+    const stored = t && storedAcceptance(t.text);
+    if (!t || !stored) continue;
+    const items = acceptanceOfRows(
+      stored,
+      rows.all(t.id) as Array<Pick<AcRow, 'text' | 'kind' | 'sourceKey'>>,
+      (item) => {
+        const text = acItemToText(item);
+        const child = childOfText(text);
+        const source =
+          typeof item === 'object'
+            ? evidenceBoundSourceKey(item, text)
+            : child
+              ? `child:${child}`
+              : text;
+        return removed.get(buildAcRowId(t.id, source)) !== undefined;
+      },
+    );
+    if (items !== stored) set(uid, JSON.stringify(items));
   }
 }
 

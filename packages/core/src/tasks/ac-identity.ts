@@ -13,6 +13,7 @@
  */
 
 import { createHash } from 'node:crypto';
+import type { AcceptanceGate, AcceptanceItem } from '@cleocode/contracts';
 
 /**
  * Canonical text used for AC hashing/idempotency. It deliberately ignores
@@ -43,4 +44,46 @@ export function buildAcRowId(taskId: string, canonicalIdentity: string): string 
   return `${chars.slice(0, 8).join('')}-${chars.slice(8, 12).join('')}-${chars
     .slice(12, 16)
     .join('')}-${chars.slice(16, 20).join('')}-${chars.slice(20, 32).join('')}`;
+}
+
+type CanonicalJson =
+  | null
+  | boolean
+  | number
+  | string
+  | CanonicalJson[]
+  | { [key: string]: CanonicalJson };
+
+/** Deterministically stringify structured AC objects by sorting object keys recursively. */
+function stableStringify(value: CanonicalJson): string {
+  if (value === null || typeof value !== 'object') return JSON.stringify(value);
+  if (Array.isArray(value)) return `[${value.map((item) => stableStringify(item)).join(',')}]`;
+  const entries = Object.entries(value).sort(([a], [b]) => a.localeCompare(b));
+  return `{${entries
+    .map(([key, item]) => `${JSON.stringify(key)}:${stableStringify(item)}`)
+    .join(',')}}`;
+}
+
+/**
+ * Coerce an {@link AcceptanceItem} into the canonical row `text` form.
+ *
+ * Plain strings pass through; structured {@link import('@cleocode/contracts').AcceptanceGate}
+ * objects are JSON-serialised so the row preserves the structured payload
+ * for future round-tripping (decision D013 § "structured-gate retention").
+ *
+ * @param item — AC item from the in-memory Task.acceptance array
+ * @returns canonical text string for the `task_acceptance_criteria.text` column
+ */
+export function acItemToText(item: AcceptanceItem): string {
+  if (typeof item === 'string') return item.trim();
+  // Structured gate — preserve full shape as canonical JSON. Readers may
+  // JSON-parse when they detect a leading `{`.
+  return stableStringify(item as unknown as CanonicalJson);
+}
+
+/** Stable source key for a T760 structured gate projected into an evidence-bound AC row. */
+export function evidenceBoundSourceKey(gate: AcceptanceGate, canonicalText: string): string {
+  const req = typeof gate.req === 'string' ? gate.req.trim() : '';
+  if (req.length > 0) return `evidence:${req}`;
+  return `evidence:${acTextHash(canonicalText).slice(0, 32)}`;
 }
