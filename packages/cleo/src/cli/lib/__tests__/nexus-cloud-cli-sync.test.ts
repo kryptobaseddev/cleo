@@ -115,12 +115,13 @@ describe('cloud status sync clause: the stream position (T13370)', () => {
       stream: 'home:u1',
       genesisCut: 12,
       genesisPending: false,
+      unsealedOps: 1,
       unsentOps: { known: true, value: 3 },
       lastPulledSeq: { known: true, value: 40 },
     });
     expect(line).toContain('Sync (global home:u1)');
     expect(line).toContain('cut at 12');
-    expect(line).toContain('3 unsent');
+    expect(line).toContain('3 unsent, 1 of them unsealed');
     expect(line).toContain('pulled to 40');
     expect(line).not.toContain('server fields unknown');
   });

@@ -81,18 +81,24 @@ export function lastApplyFailure(db: DatabaseSync, stream: string): ApplyFailure
   return row?.value ? { at: row.at, message: row.value } : null;
 }
 
-/** Run a stream's apply, keeping its failure for {@link lastApplyFailure} and clearing an earlier one. */
-async function recordingFailure<T>(
+/**
+ * Run a stream's apply, keeping its failure for {@link lastApplyFailure} and
+ * clearing an earlier one. An apply the store's state blocks reports the
+ * reason instead of throwing: it applied nothing, so that is a failure too.
+ */
+async function recordingFailure(
   db: DatabaseSync,
   stream: string,
   now: () => number,
-  apply: () => Promise<T>,
-): Promise<T> {
+  apply: () => Promise<ApplyReport>,
+): Promise<ApplyReport> {
   const key = APPLY_ERROR_KEY_PREFIX + stream;
   const at = (): string => new Date(now()).toISOString();
   try {
     const out = await apply();
-    if (lastApplyFailure(db, stream) !== null) putSyncMeta(db, key, '', at());
+    if (out.blocked || lastApplyFailure(db, stream) !== null) {
+      putSyncMeta(db, key, out.blocked ?? '', at());
+    }
     return out;
   } catch (err) {
     try {

@@ -144,7 +144,7 @@ export function cloudStatusSummary(r: CloudStatusResult): string {
 
 /**
  * The local sync journal of each store, one clause per store (T12998), e.g.
- * ` Sync (project): capture on; 3 unsealed; last sealed seq 41; pushed to 40; pulled to 40; server head 40; lag 0 op(s).`
+ * ` Sync (project): capture on; 5 unsent, 3 of them unsealed; last sealed seq 41; pushed to 40; pulled to 40; server head 40; lag 0 op(s).`
  */
 function syncSummary(r: CloudStatusResult): string {
   if (r.sync === undefined) return '';
@@ -172,12 +172,13 @@ export function syncStreamClause(st: CloudStatusSyncStream): string {
       : on.length > 0
         ? `${on.join(', ')} on`
         : 'all flags off',
-    `${st.unsealedOps} unsealed`,
+    st.unsentOps.known
+      ? `${st.unsentOps.value} unsent, ${st.unsealedOps} of them unsealed`
+      : `${st.unsealedOps} unsealed`,
     `last sealed seq ${st.lastSealedSeq ?? 'none'}`,
     ...(st.genesisCut === null
       ? []
       : [`cut at ${st.genesisCut}${st.genesisPending ? ' (checkpoint not yet stored)' : ''}`]),
-    ...(st.unsentOps.known ? [`${st.unsentOps.value} unsent`] : []),
     ...(st.lastPushedSeq.known ? [`pushed to ${st.lastPushedSeq.value}`] : []),
     ...(st.lastPulledSeq.known ? [`pulled to ${st.lastPulledSeq.value}`] : []),
     ...(st.serverHeadSeq.known ? [`server head ${st.serverHeadSeq.value}`] : []),

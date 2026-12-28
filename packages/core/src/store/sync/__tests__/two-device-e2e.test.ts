@@ -420,7 +420,9 @@ describe('two devices editing one task converge (T13371)', () => {
     });
     // The next pull applies it and clears the failure.
     await pull(b, stream);
+    // Whatever B still had to send moves the head past its pull: pull that too.
     await push(b, stream);
+    await pull(b, stream);
     const healed = await status();
     expect(healed?.incoming?.waiting).toBe(0);
     expect(healed?.applyError).toBeNull();
