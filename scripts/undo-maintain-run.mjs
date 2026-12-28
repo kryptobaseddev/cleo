@@ -14,6 +14,7 @@
  * --before   snapshot from before the run; needed to reset `prune_candidate`
  * --backup   snapshot taken after the run; must hold the same captures
  *
+ * Every mode refuses when CLEO_DIR names another store than --project.
  * `--apply` refuses while sync seal, push or pull is on, while a maintain or
  * dream run holds the store, or when the queue differs from the dry run. It
  * writes the export and the receipt under .cleo/backups/run-undo/ before the
@@ -37,6 +38,7 @@ import {
   exportRun,
   planRunUndo,
   redoRunUndo,
+  runUndoStorePath,
 } from '../packages/core/dist/store/sync/undo-run.js';
 
 const { values: args } = parseArgs({
@@ -83,7 +85,7 @@ const summary = (plan) => {
 
 if (!args.project) fail('--project <root> is required');
 const root = resolve(args.project);
-const dbPath = join(root, '.cleo', 'cleo.db');
+const dbPath = runUndoStorePath(root);
 
 if (args.redo) {
   const receipt = JSON.parse(readFileSync(args.redo, 'utf8'));

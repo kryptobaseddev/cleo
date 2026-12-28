@@ -6,17 +6,24 @@
  * @task T16063
  */
 
-import { copyFileSync, mkdirSync, mkdtempSync, rmSync } from 'node:fs';
+import { copyFileSync, mkdirSync, mkdtempSync, realpathSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import type { DatabaseSync } from 'node:sqlite';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { ensureFts5Tables } from '../../../memory/brain-search.js';
+import { tryAcquireDreamLock } from '../../../memory/dream-lock.js';
 import { _resetDualScopeDbCache, openDualScopeDbAtPath } from '../../dual-scope-db.js';
 import { openCleoDbSnapshot } from '../../open-cleo-db.js';
 import { finishCaptureFrame, openCaptureFrame, setCaptureEnabled } from '../capture.js';
 import { setSyncFlag } from '../flags.js';
-import { applyRunUndo, exportRun, planRunUndo, redoRunUndo } from '../undo-run.js';
+import {
+  applyRunUndo,
+  exportRun,
+  planRunUndo,
+  redoRunUndo,
+  runUndoStorePath,
+} from '../undo-run.js';
 
 const SYNC_SCHEMA = resolve(import.meta.dirname, '../../../../migrations/sync-journal');
 
@@ -208,6 +215,25 @@ describe('undo of an unframed BRAIN run (T16063)', () => {
     const late = snapshot('late.db');
     expect(() => planRunUndo(db, range, late.db)).toThrow(/not taken before the run/);
     late.close();
+  });
+
+  it('names the store the dream lock guards, and refuses when CLEO_DIR is another one', async () => {
+    const project = join(dir, 'project');
+    const other = join(dir, 'other', '.cleo');
+    mkdirSync(other, { recursive: true });
+    for (const cleoDir of [undefined, join(project, '.cleo')]) {
+      vi.stubEnv('CLEO_DIR', cleoDir);
+      expect(runUndoStorePath(project)).toBe(dbPath);
+      const lock = await tryAcquireDreamLock(project);
+      expect(realpathSync(lock?.path ?? '')).toBe(
+        join(realpathSync(project), '.cleo', 'dream.lock'),
+      );
+      await lock?.release();
+    }
+    for (const cleoDir of [other, join(dir, 'missing', '.cleo')]) {
+      vi.stubEnv('CLEO_DIR', cleoDir);
+      expect(() => runUndoStorePath(project)).toThrow(/CLEO resolves it to/);
+    }
   });
 
   it('puts an undone run back from its export', () => {

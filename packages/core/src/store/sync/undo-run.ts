@@ -28,9 +28,11 @@
  */
 
 import { createHash } from 'node:crypto';
-import { closeSync, fsyncSync, openSync, readFileSync, writeSync } from 'node:fs';
+import { closeSync, fsyncSync, openSync, readFileSync, realpathSync, writeSync } from 'node:fs';
+import { join } from 'node:path';
 import type { DatabaseSync, SQLInputValue, StatementSync } from 'node:sqlite';
 import { gunzipSync, gzipSync } from 'node:zlib';
+import { resolveCleoDir } from '../../paths.js';
 import { type CaptureTableDef, captureTableDef, enc } from './capture.js';
 import { withImmediateTransaction } from './clock-store.js';
 import { readSyncFlags } from './flags.js';
@@ -418,6 +420,35 @@ export function exportRun(
     closeSync(fd);
   }
   return { rows, sha256: hash.digest('hex') };
+}
+
+/**
+ * The store of a project, refused when CLEO resolves the project to another
+ * folder. The dream lock follows an absolute `CLEO_DIR`: with that naming
+ * another store, the undo would lock one store and write the other.
+ *
+ * @param projectRoot - Project whose store to undo in.
+ * @returns The path of its `cleo.db`.
+ * @throws RunUndoError (`E_RUN_UNDO_REFUSED`) when the two folders differ.
+ */
+export function runUndoStorePath(projectRoot: string): string {
+  const own = join(projectRoot, '.cleo');
+  const resolved = resolveCleoDir(projectRoot);
+  const real = (path: string): string | undefined => {
+    try {
+      return realpathSync(path);
+    } catch {
+      return undefined;
+    }
+  };
+  if (real(own) === undefined || real(own) !== real(resolved)) {
+    // @sync-invariant none:local-only the undo is refused before a store is opened
+    throw new RunUndoError(
+      'E_RUN_UNDO_REFUSED',
+      `the project's store folder is ${own}, but CLEO resolves it to ${resolved}: set CLEO_DIR to the project's own .cleo, or unset it`,
+    );
+  }
+  return join(own, 'cleo.db');
 }
 
 /** Refuse unless sealing, pushing and pulling are off and no maintain run is live. */
