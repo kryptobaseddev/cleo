@@ -254,7 +254,7 @@ export function reopenIndexRefusals(
 ): number {
   const sites = db
     .prepare(
-      `SELECT DISTINCT c.seq, c.txn_idx AS txnIdx, json_extract(i.txn_json, '$.txn') AS txn,
+      `SELECT c.id, c.seq, c.txn_idx AS txnIdx, json_extract(i.txn_json, '$.txn') AS txn,
               json_type(i.txn_json, '$.part') AS part
          FROM _sync_conflict c
          JOIN _sync_inbox i ON i.stream = c.stream AND i.seq = c.seq AND i.txn_idx = c.txn_idx
@@ -266,27 +266,24 @@ export function reopenIndexRefusals(
               AND p.op_idx = c.op_idx AND p.kind = 'guard' AND p.id < c.id)`,
     )
     .all(stream) as Array<{
+    id: number;
     seq: number;
     txnIdx: number;
     txn: string;
     part: string | null;
   }>;
   if (sites.length === 0) return 0;
-  const hold = db.prepare(
-    `UPDATE _sync_conflict SET resolution = 'op-held'
-      WHERE stream = ? AND seq = ? AND txn_idx = ? AND kind = 'guard'
-        AND resolution = 'op-voided' AND resolved_at IS NULL`,
-  );
+  // Only these: a NOT NULL or trigger refusal of the same transaction stays open.
+  const hold = db.prepare("UPDATE _sync_conflict SET resolution = 'op-held' WHERE id = ?");
   // Every part of a split transaction: they apply together.
   const parts = db.prepare(
     `SELECT stream, seq, txn_idx AS txnIdx FROM _sync_inbox WHERE stream = ? AND json_valid(txn_json)
         AND json_extract(txn_json, '$.txn') = ?`,
   );
-  let held = 0;
   db.exec('BEGIN IMMEDIATE');
   try {
     for (const s of sites) {
-      held += Number(hold.run(stream, s.seq, s.txnIdx).changes);
+      hold.run(s.id);
       stage(
         s.part === null
           ? [{ stream, seq: s.seq, txnIdx: s.txnIdx }]
@@ -298,7 +295,7 @@ export function reopenIndexRefusals(
     db.exec('ROLLBACK');
     throw err;
   }
-  return held;
+  return sites.length;
 }
 
 /**
