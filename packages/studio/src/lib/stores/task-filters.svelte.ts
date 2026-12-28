@@ -54,7 +54,7 @@
  */
 
 import type { TaskPriority, TaskStatus } from '@cleocode/contracts';
-import { TASK_STATUSES } from '@cleocode/contracts';
+import { TASK_STATUSES } from '@cleocode/contracts/status-registry.js';
 
 // ---------------------------------------------------------------------------
 // Types

@@ -263,6 +263,24 @@ export interface CloudSyncPushEnableResult {
   warnings: CloudWarning[];
 }
 
+/** Rows whose number two devices both gave out (T16060). */
+export interface CloudNumberReport {
+  /** Rows that took a new number: what they were called, and are called now. */
+  renumbered: Array<{ from: string; to: string; title: string | null }>;
+  /**
+   * Rows not listed until they get one: `own` ones are held here, others wait to
+   * arrive. `device` is the Nexus device whose row must give up the number, or
+   * null when that is this device or unknown (T16168).
+   */
+  waiting: Array<{
+    id: string;
+    title: string | null;
+    own: boolean;
+    reason: string;
+    device: string | null;
+  }>;
+}
+
 /** One stream of `cleo cloud sync` (T12996). */
 export interface CloudSyncStreamResult {
   scope: CloudVaultScope;
@@ -292,11 +310,16 @@ export interface CloudSyncStreamResult {
   redelivered: number;
   /** Transactions applied; still held (pending, clock skew, or a newer schema); in conflict. */
   applied: number;
+  /** Own transactions skipped on proof that the store holds them; transactions applied in a rebase. */
+  proven: number;
+  rebased: number;
   held: number;
   conflicts: number;
   /** The stream position this store has staged up to, and the server's head (null when not pulled). */
   after: number | null;
   head: number | null;
+  /** New numbers this sync gave or received, and rows that wait for one; absent when none (T16060). */
+  numbers?: CloudNumberReport;
 }
 
 /** `cleo cloud sync` (T12996): seal, push, pull and apply each attached stream. */
@@ -635,6 +658,32 @@ export interface CloudConflictsResult {
   /** All conflicts in the store. */
   total: number;
   conflicts: CloudConflict[];
+  warnings: CloudWarning[];
+}
+
+/** `cleo cloud conflicts retry [--apply]` (T15944). */
+export interface CloudConflictsRetryResult {
+  scope: CloudVaultScope;
+  /** True unless `--apply` was given: everything was rolled back. */
+  dryRun: boolean;
+  restored: number;
+  /** Rows that were already here; their conflicts close. */
+  present: number;
+  /** Still refused: their conflicts stay open. */
+  refused: number;
+  /** Open conflicts of any kind, before and after. */
+  open: { before: number; after: number };
+  /** Rows per table looked at, before and after. */
+  rows: Record<string, { before: number; after: number }>;
+  items: {
+    id: number;
+    table: string;
+    uid: string;
+    outcome: 'restored' | 'present' | 'refused';
+    reason: string | null;
+  }[];
+  /** Whether a store backup was written first (`cleo backup list`). */
+  backup: boolean;
   warnings: CloudWarning[];
 }
 

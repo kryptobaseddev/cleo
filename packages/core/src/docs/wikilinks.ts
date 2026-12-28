@@ -29,7 +29,7 @@
 import { and, count, eq, getTableColumns, ne, or } from 'drizzle-orm';
 import { getProjectRoot } from '../paths.js';
 import { type DocsWikilinkRelation, docsWikilinks } from '../store/schema/attachments.js';
-import { getDb } from '../store/sqlite.js';
+import { getDb, type NodeSQLiteDatabase } from '../store/sqlite.js';
 
 /**
  * A single slug-addressed wikilink edge.
@@ -302,11 +302,14 @@ export function deriveWikilinkEdges(rows: readonly DerivationRow[]): WikilinkEdg
  */
 export async function getDocsWikilinks(
   slug: string,
-  opts: { direction?: 'both' | 'out' | 'in'; projectRoot?: string } = {},
+  opts: {
+    direction?: 'both' | 'out' | 'in';
+    projectRoot?: string;
+    snapshot?: NodeSQLiteDatabase;
+  } = {},
 ): Promise<WikilinkEdge[]> {
   const direction = opts.direction ?? 'both';
-  const projectRoot = opts.projectRoot ?? getProjectRoot();
-  const db = await getDb(projectRoot);
+  const db = opts.snapshot ?? (await getDb(opts.projectRoot ?? getProjectRoot()));
 
   const predicate =
     direction === 'out'

@@ -337,5 +337,7 @@ describe('G11 cloud listen sender wiring (T14903)', () => {
     expect(src).toContain('createAgentMbxCoreRpcMailbox(mbx, wiring.mailboxOptions)');
     expect(src).toContain('allowedSenderKeyIds: wiring.allowedSenderKeyIds');
     expect(src).toContain('withOrgBoundSender(mailbox, wiring.policy)');
+    // T16090: only the relay-direct listener sends its project link.
+    expect(src).toContain('cfg.relayDirect ? linkRelayProject(cfg, projectRoot, ac.signal) : null');
   });
 });

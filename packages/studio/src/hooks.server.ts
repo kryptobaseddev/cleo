@@ -23,9 +23,19 @@ import { type Handle, json } from '@sveltejs/kit';
 import { isSameOriginRequest, refreshCsrfToken } from '$lib/server/csrf.js';
 import {
   getActiveProjectId,
+  type ProjectContext,
   resolveDefaultProjectContext,
   resolveProjectContext,
 } from '$lib/server/project-context.js';
+
+declare global {
+  namespace App {
+    /** Every Studio route receives the project chosen by this hook. */
+    interface Locals {
+      projectCtx: ProjectContext;
+    }
+  }
+}
 
 // Studio is a long-lived server: its brain writes run on the worker thread (T13126).
 useBrainWriterThread();

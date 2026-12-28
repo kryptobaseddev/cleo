@@ -1,37 +1,21 @@
-import { existsSync, readFileSync, writeFileSync } from 'node:fs';
+import { readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
-import { describe, expect, it, vi } from 'vitest';
+import { describe, expect, it } from 'vitest';
 import {
-  conversation,
-  holder,
+  named,
   query,
   root,
+  seen,
   shell,
+  startUnder19,
+  until,
   useSharedConversation,
 } from './helpers/start-race.js';
 
 describe('T16097: a lead that v2026.12.19 stored with its conversation and name only', () => {
   useSharedConversation();
 
-  const named = { CLEO_AGENT_ID: 'lead' };
   const second = { ...named, CLAUDE_CODE_SESSION_ID: 'race-second' };
-  const until = (name: string) => `while [ ! -e ${name} ]; do sleep 0.1; done`;
-  const seen = (name: string) =>
-    vi.waitFor(() => expect(existsSync(join(root, name))).toBe(true), 60_000);
-
-  /** v2026.12.19 kept the agent row with `CLEO_AGENT_ID` set, else the conversation's own. */
-  async function startUnder19(caller: NodeJS.ProcessEnv = named) {
-    const agent = caller === named;
-    const started = await shell('cleo session start --agent lead >&2 && cleo claim T7001', caller);
-    expect(started.code, started.label).toBe(0);
-    query(
-      `DELETE FROM session_terminal_bindings WHERE key_kind <> '${agent ? 'agent' : 'provider'}' RETURNING session_id`,
-    );
-    expect(query('SELECT binding_key AS k FROM session_terminal_bindings')).toEqual([
-      { k: agent ? `${conversation}|agent:lead` : conversation },
-    ]);
-    return String(holder('T7001'));
-  }
 
   it.each([
     ['CLEO_AGENT_ID', named, named],

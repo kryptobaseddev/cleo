@@ -146,6 +146,13 @@ function requireNonEmpty(name: string, value: string): void {
   }
 }
 
+/** Keep all document reads on the caller's snapshot when one is supplied. */
+export async function dbForDocRead(
+  source: string | NodeSQLiteDatabase,
+): Promise<NodeSQLiteDatabase> {
+  return typeof source === 'string' ? getDb(source) : source;
+}
+
 /**
  * Resolve a document slug to its immutable row uid.
  *
@@ -153,16 +160,16 @@ function requireNonEmpty(name: string, value: string): void {
  * always wins), then the newest alias in `conduit_doc_slug_aliases` (the
  * old-slug lookup, T13354 AC2).
  *
- * @param projectRoot - Absolute path to the CLEO project root.
+ * @param projectRoot - Project root or an already open read snapshot.
  * @param slug - The slug to resolve.
  * @returns The doc's `conduit_attachments.uid`, or `null` when unknown.
  */
 export async function resolveConduitDocUid(
-  projectRoot: string,
+  projectRoot: string | NodeSQLiteDatabase,
   slug: string,
 ): Promise<string | null> {
   requireNonEmpty('slug', slug);
-  const db = await getDb(projectRoot);
+  const db = await dbForDocRead(projectRoot);
   const live = await db
     .select({ uid: conduitAttachments.uid })
     .from(conduitAttachments)
@@ -474,18 +481,18 @@ export async function mirrorUnmirroredConduitDocs(projectRoot: string): Promise<
  * A row holding a slug of its own resolves to that slug, whatever its bytes:
  * a doc added with the bytes of another doc's old version is its own doc.
  *
- * @param projectRoot - Absolute path to the CLEO project root.
+ * @param projectRoot - Project root or an already open read snapshot.
  * @param rowId - A `docs_attachments.id`, or null.
  * @returns The doc's live slug; the row's own slug when no single doc's
  *   history records it; null for no row or a slugless row of no known doc.
  * @task T14565
  */
 export async function resolveRegistryRowDocSlug(
-  projectRoot: string,
+  projectRoot: string | NodeSQLiteDatabase,
   rowId: string | null,
 ): Promise<string | null> {
   if (rowId === null) return null;
-  const db = await getDb(projectRoot);
+  const db = await dbForDocRead(projectRoot);
   const row = await db
     .select({
       slug: docsAttachments.slug,
@@ -524,13 +531,13 @@ export async function resolveRegistryRowDocSlug(
  * identity yet. A pointer resolves to its doc, not to the row it names
  * (T14565, {@link resolveRegistryRowDocSlug}).
  *
- * @param projectRoot - Absolute path to the CLEO project root.
+ * @param projectRoot - Project root or an already open read snapshot.
  * @param row - The `docs_attachments` row.
  * @returns The metadata for {@link setConduitDocMeta}.
  * @task T14288
  */
 export async function conduitDocMetaOfRow(
-  projectRoot: string,
+  projectRoot: string | NodeSQLiteDatabase,
   row: typeof docsAttachments.$inferSelect,
 ): Promise<ConduitDocMeta> {
   const uidOfRow = async (id: string | null): Promise<string | null> => {
@@ -807,16 +814,16 @@ export async function listConduitHistorySha256Set(projectRoot: string): Promise<
 /**
  * Read one version row by its wire identity (`uid`).
  *
- * @param projectRoot - Absolute path to the CLEO project root.
+ * @param projectRoot - Project root or an already open read snapshot.
  * @param versionUid - The version's `uid`.
  * @returns The version row, or `null` when unknown.
  */
 export async function getConduitAttachmentVersion(
-  projectRoot: string,
+  projectRoot: string | NodeSQLiteDatabase,
   versionUid: string,
 ): Promise<ConduitAttachmentVersionRow | null> {
   requireNonEmpty('versionUid', versionUid);
-  const db = await getDb(projectRoot);
+  const db = await dbForDocRead(projectRoot);
   const row = await db
     .select()
     .from(conduitAttachmentVersions)
@@ -1119,16 +1126,16 @@ export async function upsertConduitDocHead(
 /**
  * Read a document's current-version projection row.
  *
- * @param projectRoot - Absolute path to the CLEO project root.
+ * @param projectRoot - Project root or an already open read snapshot.
  * @param attachmentUid - The doc's immutable uid.
  * @returns The head row, or `null` when the doc has no projection yet.
  */
 export async function getConduitDocHead(
-  projectRoot: string,
+  projectRoot: string | NodeSQLiteDatabase,
   attachmentUid: string,
 ): Promise<ConduitDocHeadRow | null> {
   requireNonEmpty('attachmentUid', attachmentUid);
-  const db = await getDb(projectRoot);
+  const db = await dbForDocRead(projectRoot);
   const row = await db
     .select()
     .from(conduitDocHeads)
