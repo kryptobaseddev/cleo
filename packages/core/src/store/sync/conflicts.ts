@@ -229,10 +229,96 @@ export function resolveHeldConflicts(db: DatabaseSync, key: InboxKey, nowIso: st
     .prepare(
       `UPDATE _sync_conflict SET resolved_at = ?
         WHERE stream = ? AND seq = ? AND txn_idx = ? AND resolution = 'op-held'
-          AND kind IN ('uid-collision', 'key-collision') AND resolved_at IS NULL`,
+          AND kind IN ('uid-collision', 'key-collision', 'guard') AND resolved_at IS NULL`,
     )
     .run(nowIso, key.stream, key.seq, key.txnIdx);
   return Number(r.changes);
+}
+
+/**
+ * Give the ops a UNIQUE index refused another turn (T16168). A release before
+ * T16060 refused a criterion whose place, or a row whose number, was taken, and
+ * was done with the transaction; both are settled now. Its transaction is
+ * staged again and those ops are held on it ({@link heldRefusals}). An op gets
+ * one more turn, so one refused again stays refused.
+ *
+ * @param db - The store, outside a transaction.
+ * @param stream - The stream id.
+ * @param stage - Marks a transaction's inbox rows staged.
+ * @returns How many ops get another turn.
+ */
+export function reopenIndexRefusals(
+  db: DatabaseSync,
+  stream: string,
+  stage: (parts: readonly InboxKey[]) => void,
+): number {
+  const sites = db
+    .prepare(
+      `SELECT c.id, c.seq, c.txn_idx AS txnIdx, json_extract(i.txn_json, '$.txn') AS txn,
+              json_type(i.txn_json, '$.part') AS part
+         FROM _sync_conflict c
+         JOIN _sync_inbox i ON i.stream = c.stream AND i.seq = c.seq AND i.txn_idx = c.txn_idx
+        WHERE c.stream = ? AND c.kind = 'guard' AND c.resolution = 'op-voided'
+          AND c.resolved_at IS NULL AND c.rule LIKE 'UNIQUE constraint failed:%'
+          AND i.status IN ('void', 'conflict') AND json_valid(i.txn_json)
+          AND NOT EXISTS (SELECT 1 FROM _sync_conflict p
+            WHERE p.stream = c.stream AND p.seq = c.seq AND p.txn_idx = c.txn_idx
+              AND p.op_idx = c.op_idx AND p.kind = 'guard' AND p.id < c.id)`,
+    )
+    .all(stream) as Array<{
+    id: number;
+    seq: number;
+    txnIdx: number;
+    txn: string;
+    part: string | null;
+  }>;
+  if (sites.length === 0) return 0;
+  // Only these: a NOT NULL or trigger refusal of the same transaction stays open.
+  const hold = db.prepare("UPDATE _sync_conflict SET resolution = 'op-held' WHERE id = ?");
+  // Every part of a split transaction: they apply together.
+  const parts = db.prepare(
+    `SELECT stream, seq, txn_idx AS txnIdx FROM _sync_inbox WHERE stream = ? AND json_valid(txn_json)
+        AND json_extract(txn_json, '$.txn') = ?`,
+  );
+  db.exec('BEGIN IMMEDIATE');
+  try {
+    for (const s of sites) {
+      hold.run(s.id);
+      stage(
+        s.part === null
+          ? [{ stream, seq: s.seq, txnIdx: s.txnIdx }]
+          : (parts.all(stream, s.txn) as Array<{ stream: string; seq: number; txnIdx: number }>),
+      );
+    }
+    db.exec('COMMIT');
+  } catch (err) {
+    db.exec('ROLLBACK');
+    throw err;
+  }
+  return sites.length;
+}
+
+/**
+ * The refused ops that have another turn ({@link reopenIndexRefusals}), by
+ * inbox position `seq:txnIdx`: of these transactions only these ops still apply.
+ *
+ * @param db - The store.
+ * @param stream - The stream id.
+ * @returns The op indexes per transaction.
+ */
+export function heldRefusals(db: DatabaseSync, stream: string): Map<string, Set<number>> {
+  const out = new Map<string, Set<number>>();
+  const rows = db
+    .prepare(
+      `SELECT seq, txn_idx AS txnIdx, op_idx AS opIdx FROM _sync_conflict
+        WHERE stream = ? AND kind = 'guard' AND resolution = 'op-held' AND resolved_at IS NULL`,
+    )
+    .all(stream) as Array<{ seq: number; txnIdx: number; opIdx: number }>;
+  for (const r of rows) {
+    const at = `${r.seq}:${r.txnIdx}`;
+    out.set(at, (out.get(at) ?? new Set<number>()).add(r.opIdx));
+  }
+  return out;
 }
 
 /**
