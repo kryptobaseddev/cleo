@@ -214,7 +214,7 @@ fn falls_back_when_the_daemon_refuses() {
     let parsed: serde_json::Value = serde_json::from_str(&request).unwrap();
     assert_eq!(parsed["version"], "1.0.0");
     assert_eq!(parsed["token"], "token");
-    assert_eq!(parsed["v"], 3);
+    assert_eq!(parsed["v"], 2);
     assert!(request.contains("\"ppidStart\":\""), "{request}");
 }
 

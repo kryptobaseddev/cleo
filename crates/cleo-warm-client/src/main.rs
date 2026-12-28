@@ -33,7 +33,7 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 /// Must equal WARM_PROTOCOL_VERSION in protocol.ts.
-const PROTOCOL_VERSION: u32 = 3;
+const PROTOCOL_VERSION: u32 = 2;
 /// Must equal WARM_COMMANDS in protocol.ts.
 const WARM_COMMANDS: [&str; 7] = [
     "show",

@@ -35,7 +35,7 @@ import { isContextRead, isWarmCommand } from './warm-commands.js';
 export { WARM_COMMANDS } from './warm-commands.js';
 
 /** Must equal WARM_PROTOCOL_VERSION in src/cli/warm/protocol.ts. */
-export const WARM_PROTOCOL_VERSION = 3;
+export const WARM_PROTOCOL_VERSION = 2;
 /** Frame kinds; must equal WARM_FRAME_* in src/cli/warm/protocol.ts. */
 export const WARM_FRAMES = Object.freeze({ stdout: 1, stderr: 2, exit: 3, refuse: 4, dispatch: 5 });
 /** Longest Unix socket path every supported platform binds (macOS sun_path is 104 bytes). */

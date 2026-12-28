@@ -20,8 +20,12 @@
  * @task T15090
  */
 
-/** Protocol version carried in every request; v3 requires consent before dispatching a context read. */
-export const WARM_PROTOCOL_VERSION = 3;
+/**
+ * Protocol version carried in every request; 2 adds `ppidStart`. Raise it only when the request
+ * line changes. Peers of different package versions never serve each other, and an older daemon
+ * refuses a higher number without closing, which would keep every new client off it (T15847).
+ */
+export const WARM_PROTOCOL_VERSION = 2;
 
 /** Frame kind: bytes for the caller's stdout. */
 export const WARM_FRAME_STDOUT = 1;
