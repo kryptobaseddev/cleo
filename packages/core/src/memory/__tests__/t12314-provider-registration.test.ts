@@ -17,7 +17,8 @@
  * @task T12314
  */
 
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { worktreeScope } from '../../project-scope.js';
 import {
   clearEmbeddingProvider,
   EMBEDDING_DIMENSIONS,
@@ -26,9 +27,27 @@ import {
   isEmbeddingAvailable,
   setEmbeddingProvider,
 } from '../brain-embedding.js';
+import { searchSimilarWithStatus } from '../brain-similarity.js';
 
 beforeEach(() => clearEmbeddingProvider());
 afterEach(() => clearEmbeddingProvider());
+
+it('ignores a provider that lands inside a warm request, as a new process has none (T16149)', async () => {
+  const embed = vi.fn(async () => new Float32Array(EMBEDDING_DIMENSIONS));
+  const scope = { worktreeRoot: '/none', projectHash: 'none', deferUntilResponse: () => {} };
+  const found = await worktreeScope.run(scope, () => {
+    setEmbeddingProvider({
+      dimensions: EMBEDDING_DIMENSIONS,
+      model: 'test-model',
+      isAvailable: () => true,
+      embed,
+    });
+    return searchSimilarWithStatus('worktree', '/none');
+  });
+  expect(isEmbeddingAvailable()).toBe(true);
+  expect(found).toEqual({ results: [], unavailable: 'no embedding provider' });
+  expect(embed).not.toHaveBeenCalled();
+});
 
 describe('T12314 AC1 — a consumer ensures registration rather than assuming it', () => {
   it('reports unavailable before registration, which is the raced state', () => {

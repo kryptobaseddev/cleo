@@ -12,6 +12,7 @@ import {
   pathsOutside,
   percentile,
   SHIM_SOURCE,
+  sameEnvelope,
   sandboxEnv,
   splitPhases,
   summarize,
@@ -40,6 +41,14 @@ describe('hot-commands bench helpers', () => {
     expect(percentile([10, 20, 30, 40], 0.5)).toBe(25);
     expect(percentile([], 0.95)).toBe(0);
     expect(summarize([40, 10, 30, 20])).toEqual({ p50: 25, p95: 38.5 });
+  });
+
+  it('masks only the per-call fields when it compares two answers', () => {
+    const answer = (requestId, hit) =>
+      JSON.stringify({ data: { results: [{ id: hit }] }, meta: { requestId } });
+    expect(sameEnvelope(answer('a', 'O-1'), answer('b', 'O-1'))).toBe(true);
+    expect(sameEnvelope(answer('a', 'O-1'), answer('b', 'O-2'))).toBe(false);
+    expect(sameEnvelope('T1\n', 'T2\n')).toBe(false);
   });
 
   it('attributes profile self time to files, functions, the module loader and GC', () => {

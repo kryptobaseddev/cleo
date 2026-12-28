@@ -1,18 +1,22 @@
 /** T15847. Exercise the actual launcher clients, daemon and direct CLI on one migrated fixture. */
-import { spawnSync } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
+import { once } from 'node:events';
 import {
   existsSync,
+  mkdirSync,
   mkdtempSync,
   readFileSync,
   realpathSync,
   rmSync,
   writeFileSync,
 } from 'node:fs';
+import { createServer } from 'node:net';
 import { tmpdir } from 'node:os';
 import { delimiter, dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { expect, it } from 'vitest';
-import { isContextRead } from '../../packages/cleo/bin/warm-commands.js';
+import { WARM_FRAMES, warmPaths } from '../../packages/cleo/bin/warm-client.js';
+import { isContextRead, isWarmCommand } from '../../packages/cleo/bin/warm-commands.js';
 import { seed, withDaemon } from '../bench/installed-warm.mjs';
 import { sandboxEnvironment } from '../lib/sandbox-env.mjs';
 
@@ -31,6 +35,74 @@ function stable(stdout) {
     .replace(`"duration_ms":${meta.duration_ms}`, '"duration_ms":0')
     .replace(`"assessedAt":"${data?.knowledgeCoverage?.assessedAt}"`, '"assessedAt":"<time>"');
 }
+
+it.skipIf(!required && !native)('admits the same commands in Rust as in JS (T16149)', async () => {
+  expect(native && existsSync(native), 'CLEO_TEST_NATIVE_BIN must be built').toBe(true);
+  const root = realpathSync(mkdtempSync(join(tmpdir(), 'warm-rule-')));
+  const env = {
+    PATH: [dirname(process.execPath), process.env.PATH].join(delimiter),
+    HOME: root,
+    CLEO_HOME: root,
+    CLEO_NATIVE: '0',
+    CLEO_WARM: '1',
+    CLEO_WARM_AUTOSTART: '0',
+    CLEO_WARM_DIRECT: join(root, 'pkg/bin'),
+  };
+  const { socket, token } = warmPaths(root, env);
+  let seen = [];
+  // Notes what the client sends, then refuses it, so that every command ends in the stub.
+  const server = createServer((peer) => {
+    peer.on('error', () => {});
+    peer.once('data', (line) => {
+      seen.push(JSON.parse(line.toString()).argv);
+      const code = 'E_WARM_VERSION';
+      const frame = Buffer.alloc(5 + code.length);
+      frame[0] = WARM_FRAMES.refuse;
+      frame.writeUInt32BE(code.length, 1);
+      frame.write(code, 5);
+      peer.end(frame);
+    });
+  });
+  try {
+    mkdirSync(env.CLEO_WARM_DIRECT, { recursive: true });
+    writeFileSync(join(root, 'pkg/package.json'), '{"version":"1.0.0"}');
+    writeFileSync(join(root, 'pkg/bin/cleo.js'), 'process.exit(7)');
+    mkdirSync(dirname(token), { recursive: true });
+    writeFileSync(token, 'token');
+    mkdirSync(dirname(socket), { recursive: true, mode: 0o700 });
+    server.listen(socket);
+    await once(server, 'listening');
+    let admitted = 0;
+    const cursor = `lead.${'a'.repeat(43)}`;
+    const commands = [
+      'find x|current|next --help|list|update T1|add x',
+      'briefing|briefing --full|briefing inject|briefing -h',
+      'session|session status|session status --help|session end|session board|session board --lead',
+      `session board --lead --no-mbx --cursor ${cursor}|session board --lead --cursor lead.short`,
+      'docs|docs fetch|docs fetch x|docs fetch x --content|docs update x',
+      'memory|memory find|memory fetch|memory observe x|memory find x|memory fetch O-1,D001 P-2',
+      'memory find x --help|memory find x -h|memory find x -|memory find -- x|memory find -x',
+      'memory find x --limit 0|memory find x --limit=0|memory find x --limit -1|memory find x --limits 1',
+      'memory find --type lesson x --no-docs|memory find x --type=a=b|memory find x --=y',
+      'memory find x --agent one --exact-only|memory find x --describe|memory find x --unknown=1',
+      'memory fetch O-1 --field /data/results|memory fetch O-1 --session s',
+      'memory fetch O-1 --idempotency-key k|memory fetch --json',
+    ].flatMap((line) => line.split('|').map((command) => command.split(' ')));
+    for (const args of [...commands, ['memory', 'find', ''], ['memory', 'find', 'two words']]) {
+      seen = [];
+      const child = spawn(native, args, { cwd: root, env, stdio: 'ignore' });
+      const [code] = await once(child, 'exit');
+      expect(code, args.join(' ')).toBe(7);
+      expect(seen, args.join(' ')).toEqual(isWarmCommand(args) ? [args] : []);
+      admitted += seen.length;
+    }
+    expect(admitted).toBeGreaterThan(15);
+  } finally {
+    server.close();
+    rmSync(dirname(socket), { recursive: true, force: true });
+    rmSync(root, { recursive: true, force: true });
+  }
+});
 
 it.skipIf(!required && !native)(
   'compares context reads, including errors, with no silent fallback',
