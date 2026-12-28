@@ -225,7 +225,10 @@ describe('what is exported', () => {
     const broken = file.replaceAll('invented USING fts5(x)', 'invented USING nope(x)');
     writeFileSync(path, broken, 'latin1');
     expect(() => exportMemoryTables(path, 'project')).toThrow(
-      /brain_invented cannot be read and has no plan/,
+      expect.objectContaining({
+        message: expect.stringContaining('brain_invented cannot be read and has no plan'),
+        cause: expect.objectContaining({ message: expect.stringContaining('nope') }),
+      }),
     );
   });
 
@@ -421,11 +424,16 @@ describe('the rows file', () => {
     expect(run(join(repository, 'inner', 'rows.jsonl'))).toThrow(/git repository/);
     expect(readdirSync(join(repository, 'inner'))).toEqual([]);
 
-    const taken = join(emptyDir(), 'taken');
-    writeFileSync(taken, 'mine');
-    expect(run(taken)).toThrow(/EEXIST/);
-    expect(readFileSync(taken, 'utf8')).toBe('mine');
-    expect(readdirSync(dirname(taken))).toEqual(['taken']);
+    for (const name of ['rows.jsonl', 'rows.jsonl.partial']) {
+      const taken = join(emptyDir(), name);
+      writeFileSync(taken, 'mine');
+      const rowsPath = join(dirname(taken), 'rows.jsonl');
+      // The store does not exist either: the file is refused before it is opened.
+      const early = () => exportMemoryTables(join(root, 'no-store.db'), 'project', { rowsPath });
+      expect(early).toThrow(`${name} already exists. Remove it if no export is running.`);
+      expect(readFileSync(taken, 'utf8')).toBe('mine');
+      expect(readdirSync(dirname(taken))).toEqual([name]);
+    }
 
     const dir = emptyDir();
     during.table = 'brain_decisions';

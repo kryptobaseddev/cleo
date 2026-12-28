@@ -22,7 +22,16 @@
  * @module memory/pilot/export
  */
 
-import { closeSync, linkSync, openSync, realpathSync, unlinkSync, writeFileSync } from 'node:fs';
+import {
+  closeSync,
+  fsyncSync,
+  linkSync,
+  lstatSync,
+  openSync,
+  realpathSync,
+  unlinkSync,
+  writeFileSync,
+} from 'node:fs';
 import { basename, dirname, join, resolve } from 'node:path';
 import type { DatabaseSync } from 'node:sqlite';
 import type { TableScope } from '@cleocode/contracts';
@@ -68,15 +77,6 @@ function strippedColumns(scope: TableScope, table: string): MemoryLeftOut[] {
     .map(({ column, reason }) => ({ table, column, reason }));
 }
 
-/** Whether a table holds a row; `null` if unreadable, as a virtual table without its module. */
-function holdsRows(db: DatabaseSync, table: string): boolean | null {
-  try {
-    return db.prepare(`SELECT 1 FROM ${q(table)} LIMIT 1`).get() !== undefined;
-  } catch {
-    return null;
-  }
-}
-
 /** Which tables to read, and what is left out. Throws when the store and the plan disagree. */
 function planExport(
   db: DatabaseSync,
@@ -88,14 +88,23 @@ function planExport(
   const read: Array<[string, MemoryTablePlan]> = [];
   const leftOut: MemoryLeftOut[] = [];
   const wrong: string[] = [];
+  let cause: unknown;
   for (const { name, sql } of found) {
     const plan = memoryTablePlan(scope, name);
     if (/^sqlite_stat\d$/.test(name)) {
       leftOut.push({ table: name, reason: 'statistics that ANALYZE keeps for the query planner' });
     } else if (!plan) {
-      const rows = holdsRows(db, name);
-      if (rows === false) leftOut.push({ table: name, reason: 'has no plan, and no rows' });
-      else wrong.push(`${name} ${rows ? 'holds rows' : 'cannot be read'} and has no plan`);
+      try {
+        if (db.prepare(`SELECT 1 FROM ${q(name)} LIMIT 1`).get()) {
+          wrong.push(`${name} holds rows and has no plan`);
+        } else {
+          leftOut.push({ table: name, reason: 'has no plan, and no rows' });
+        }
+      } catch (error) {
+        // Such as a virtual table without its module. The first cause is kept.
+        wrong.push(`${name} cannot be read and has no plan`);
+        cause ??= error;
+      }
     } else if (plan.dates === null) {
       // Another domain owns it: nothing to read, and nothing left out.
     } else if (plan.home === 'derived') {
@@ -129,6 +138,7 @@ function planExport(
       `The ${scope} store does not match the AKB pilot's table plan: ${wrong.join('; ')}`,
       {
         fix: 'Plan each new table in packages/core/src/memory/pilot/table-plan.ts; open the store with this CLEO version to create a missing one.',
+        cause,
       },
     );
   }
@@ -181,8 +191,8 @@ function rowLine(table: string, cells: readonly Cell[]): string {
 
 /**
  * Create the rows file, for its owner only, under a temporary name beside its
- * own. A killed process leaves that `.partial` file, private rows included, and
- * the next export to the same path refuses until someone removes it.
+ * own. Refuses when either name is taken: a killed process leaves its `.partial`
+ * file, private rows included, until someone removes it.
  */
 function createRowsFile(path: string): { path: string; partial: string; fd: number } {
   const full = resolve(path);
@@ -196,6 +206,14 @@ function createRowsFile(path: string): { path: string; partial: string; fd: numb
     );
   }
   const partial = `${real}.partial`;
+  for (const taken of [real, partial]) {
+    if (!lstatSync(taken, { throwIfNoEntry: false })) continue;
+    throw new CleoError(
+      ExitCode.INVALID_INPUT,
+      `${taken} already exists. Remove it if no export is running.`,
+      { fix: 'Remove the file, or pass another path.' },
+    );
+  }
   return { path: real, partial, fd: openSync(partial, 'wx', 0o600) };
 }
 
@@ -204,40 +222,14 @@ const rowSet = (digests: readonly string[]): MemoryRowSet => ({
   digest: combineDigests(digests),
 });
 
-/**
- * Count and digest every memory and document table of one store, from one
- * consistent snapshot, without writing to it.
- *
- * Rows are streamed; only one digest per row of the current table is kept.
- *
- * @param storePath - The `cleo.db` to read.
- * @param scope - Which of the two stores it is.
- * @param options - `rowsPath` also writes the carried rows there as JSON lines,
- *   readable by the owner only. They hold private text. Rows that stay in
- *   SQLite are never written.
- * @returns The digests, and everything they do not cover. Private: see the module.
- * @throws {CleoError} When a table without a plan holds rows or cannot be read, when a planned
- *   table is missing, or when `rowsPath` lies in a git repository.
- * @example
- * ```ts
- * const before = exportMemoryTables(path, 'project');
- * before.tables.find(({ table }) => table === 'brain_decisions')?.rows;
- * ```
- * @task T16117
- */
-export function exportMemoryTables(
-  storePath: string,
-  scope: TableScope,
-  options: { readonly rowsPath?: string } = {},
-): MemoryExportReport {
+/** Read one store, and write the carried rows to `rowsFd` when there is one. */
+function readStore(storePath: string, scope: TableScope, rowsFd?: number): MemoryExportReport {
   const snapshot = openCleoDbSnapshot(storePath);
-  let file: ReturnType<typeof createRowsFile> | undefined;
   try {
     const { db } = snapshot;
     // The first read fixes the moment; closing the handle ends the transaction.
     db.exec('BEGIN');
     const { read, leftOut } = planExport(db, scope);
-    if (options.rowsPath !== undefined) file = createRowsFile(options.rowsPath);
     const tables = read.map(([table, plan]): MemoryTableDigest => {
       const skipped = new Set(
         leftOut.filter((entry) => entry.table === table).map(({ column }) => column),
@@ -255,18 +247,56 @@ export function exportMemoryTables(
         const row = Object.fromEntries(decides.map(({ column, value }) => [column, textOf(value)]));
         if (memoryRowStays(plan, row)) continue;
         carried.push(digest);
-        if (file) writeFileSync(file.fd, rowLine(table, cells));
+        if (rowsFd !== undefined) writeFileSync(rowsFd, rowLine(table, cells));
       }
       return { table, ...rowSet(all), carried: plan.home === 'carried' ? rowSet(carried) : null };
     });
-    // Unlike a rename, a link never replaces a file that is already there.
-    if (file) linkSync(file.partial, file.path);
     return { scope, tables, leftOut };
   } finally {
     snapshot.close();
-    if (file) {
-      closeSync(file.fd);
-      unlinkSync(file.partial);
-    }
+  }
+}
+
+/**
+ * Count and digest every memory and document table of one store, from one
+ * consistent snapshot, without writing to it.
+ *
+ * Rows are streamed; only one digest per row of the current table is kept.
+ *
+ * @param storePath - The `cleo.db` to read.
+ * @param scope - Which of the two stores it is.
+ * @param options - `rowsPath` also writes the carried rows there as JSON lines,
+ *   readable by the owner only. They hold private text. Rows that stay in
+ *   SQLite are never written.
+ * @returns The digests, and everything they do not cover. Private: see the module.
+ * @throws {CleoError} When a table without a plan holds rows or cannot be read, when a planned
+ *   table is missing, or when `rowsPath` lies in a git repository or is taken.
+ * @example
+ * ```ts
+ * const before = exportMemoryTables(path, 'project');
+ * before.tables.find(({ table }) => table === 'brain_decisions')?.rows;
+ * ```
+ * @task T16117
+ */
+export function exportMemoryTables(
+  storePath: string,
+  scope: TableScope,
+  options: { readonly rowsPath?: string } = {},
+): MemoryExportReport {
+  if (options.rowsPath === undefined) return readStore(storePath, scope);
+  const file = createRowsFile(options.rowsPath);
+  let open = true;
+  try {
+    const report = readStore(storePath, scope, file.fd);
+    // A late write error shows here, before the file gets its final name.
+    fsyncSync(file.fd);
+    open = false;
+    closeSync(file.fd);
+    // Unlike a rename, a link never replaces a file that is already there.
+    linkSync(file.partial, file.path);
+    return report;
+  } finally {
+    if (open) closeSync(file.fd);
+    unlinkSync(file.partial);
   }
 }
