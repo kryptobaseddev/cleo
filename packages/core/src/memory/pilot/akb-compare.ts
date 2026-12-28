@@ -71,6 +71,12 @@ const DEPTH = 3;
 const FIRST = 10;
 /** How many AKB is asked for: it also finds nodes, notes and documents, which are left out. */
 const ASKED = 200;
+/** The most UTF-16 units that AKB shows of a text. */
+const SNIPPET = 240;
+
+/** What the pinned engine shows of a text: all of it, or its start, no character halved, and a sign. */
+const snippetOf = (text: string): string =>
+  text.length > SNIPPET ? `${text.slice(0, SNIPPET - 1).replace(/[\uD800-\uDBFF]$/, '')}…` : text;
 
 const KINDS = ['carried', 'replaced', 'ended', 'deleted', 'private'] as const;
 
@@ -487,14 +493,12 @@ export async function compareMemoryAkb({
         return planned !== undefined && planned.audience !== 'restricted';
       };
       /** Whether what was found applied at the moment of the snapshot, and is shown in its own words. */
-      const applies = ({ key, snippet }: AkbSearchHit): boolean => {
+      const applies = ({ key, kind, title, snippet }: AkbSearchHit): boolean => {
         const planned = byKey.get(key);
         if (!planned || planned.from > moment) return false;
         if (planned.to !== null && planned.to <= moment) return false;
-        const text = String(planned.data.text);
-        // AKB cuts a long text and ends it with this sign.
-        const cut = snippet.endsWith('…') && snippet.length <= text.length;
-        return snippet === text || (cut && text.startsWith(snippet.slice(0, -1)));
+        if (kind !== planned.kind || title !== planned.title) return false;
+        return snippet === snippetOf(String(planned.data.text));
       };
       const labelOf = (hit: AkbSearchHit): string =>
         hit.space === space ? (held.names.get(hit.key) ?? hit.key) : `${hit.space}/${hit.key}`;
