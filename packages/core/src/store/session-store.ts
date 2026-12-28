@@ -3027,7 +3027,7 @@ async function mailboxObjection(
   if (!holders.ok)
     return {
       reason: `AgentMBX did not say who holds its mailbox (${holders.warning}), so its agent may still be working. Nothing was written.`,
-      fix: "Repeat this command. If it keeps failing, run 'agentmbx doctor'.",
+      fix: "Repeat this command. If it keeps failing, run 'agentmbx doctor'. Reopening the conversation that ran the session needs no answer from AgentMBX.",
     };
   for (const holder of holders.value) {
     const source = TERMINAL_KEY_SOURCES.find((s) => s.mailboxCli === holder.cli)?.envVar;
