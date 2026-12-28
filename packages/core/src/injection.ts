@@ -27,6 +27,12 @@ import type { UpgradeFileJournal } from './scaffold/upgrade-file-journal.js';
 import { getPackageRoot, stripCLEOBlocks } from './scaffold.js';
 import { resolveBridgeMode } from './system/bridge-mode.js';
 import { resolveGlobalHubContent } from './system/cleo-link.js';
+import {
+  CLEO_REFERENCE_TEMPLATE,
+  extractInjectionSection,
+  listInjectionSections,
+  lookupReferenceSection,
+} from './templates/injection-sections.js';
 
 // ── Types ────────────────────────────────────────────────────────────
 //
@@ -50,6 +56,7 @@ import {
 import type { ScaffoldResult } from '@cleocode/contracts/scaffold-diagnostics';
 
 export type { ScaffoldResult } from '@cleocode/contracts/scaffold-diagnostics';
+export { CLEO_REFERENCE_TEMPLATE, extractInjectionSection, listInjectionSections };
 
 /** Structural alias of {@link CheckResult} used by injection health checks. */
 export interface InjectionCheckResult {
@@ -77,52 +84,6 @@ export function getInjectionTemplateContent(): string | null {
 }
 
 /**
- * File name of the on-demand protocol reference shipped beside
- * `CLEO-INJECTION.md` in the package `templates/` directory.
- *
- * `CLEO-INJECTION.md` is the always-loaded core that every session and
- * tier-1 spawn prompt carries. Reference sections (task creation, sagas,
- * nexus, orchestration, docs, evidence detail, …) live in this file, which is
- * never `@`-referenced — agents print one section on demand with
- * `cleo briefing inject --section <name>`, and tier-2 spawn prompts embed it.
- *
- * @task T12580
- */
-export const CLEO_REFERENCE_TEMPLATE = 'CLEO-REFERENCE.md';
-
-/**
- * Extract a named section delimited by
- * `<!-- CLEO-INJECTION:section=NAME -->` … `<!-- /CLEO-INJECTION:section=NAME -->`.
- *
- * @param content - Template text (core or reference).
- * @param sectionName - Section anchor name.
- * @returns The trimmed content between the anchors, or null when absent.
- */
-export function extractInjectionSection(content: string, sectionName: string): string | null {
-  const openTag = `<!-- CLEO-INJECTION:section=${sectionName} -->`;
-  const closeTag = `<!-- /CLEO-INJECTION:section=${sectionName} -->`;
-  const start = content.indexOf(openTag);
-  if (start === -1) return null;
-  const contentStart = start + openTag.length;
-  const end = content.indexOf(closeTag, contentStart);
-  if (end === -1) return null;
-  return content.slice(contentStart, end).trim();
-}
-
-/**
- * List every section anchor name declared in a template, in document order.
- *
- * @param content - Template text (core or reference).
- * @returns Section names; duplicates are dropped.
- */
-export function listInjectionSections(content: string): string[] {
-  const names = [...content.matchAll(/<!-- CLEO-INJECTION:section=([a-z0-9-]+) -->/g)].map(
-    (m) => m[1] as string,
-  );
-  return [...new Set(names)];
-}
-
-/**
  * File name of a project's own on-demand reference, beside its `AGENTS.md`.
  *
  * It uses the same section anchors as {@link CLEO_REFERENCE_TEMPLATE} and is
@@ -143,6 +104,8 @@ export interface InjectionSectionLookup {
   source: string | null;
   /** Every section name the searched sources declare (core first, project last). */
   available: string[];
+  /** Provenance only for opted-in reads of the bundled protocol reference. */
+  reference?: ReturnType<typeof lookupReferenceSection>['reference'];
 }
 
 /**
@@ -165,34 +128,49 @@ export interface InjectionSectionLookup {
  */
 export function readInjectionSection(
   sectionName: string,
-  templatesDir: string = join(getPackageRoot(), 'templates'),
+  templatesDir?: string,
   checkoutRoot?: string,
 ): InjectionSectionLookup {
+  const dir = templatesDir ?? join(getPackageRoot(), 'templates');
+  const bundled = join(dir, CLEO_REFERENCE_TEMPLATE);
   const candidates = [
-    join(templatesDir, 'CLEO-INJECTION.md'),
-    join(templatesDir, CLEO_REFERENCE_TEMPLATE),
+    join(dir, 'CLEO-INJECTION.md'),
+    bundled,
     join(getCleoHome(), 'templates', 'CLEO-INJECTION.md'),
     ...(checkoutRoot === undefined ? [] : [join(checkoutRoot, PROJECT_REFERENCE_FILE)]),
   ];
   const available: string[] = [];
-  let found: { content: string; source: string } | null = null;
+  const result: InjectionSectionLookup = {
+    section: sectionName,
+    content: null,
+    source: null,
+    available,
+  };
+  let blankReference = false;
   for (const path of candidates) {
     if (!existsSync(path)) continue;
-    const text = readFileSync(path, 'utf-8');
+    const bytes = readFileSync(path);
+    const text = bytes.toString('utf8');
     for (const name of listInjectionSections(text)) {
       if (!available.includes(name)) available.push(name);
     }
-    if (found === null) {
-      const section = extractInjectionSection(text, sectionName);
-      if (section !== null) found = { content: section, source: path };
+    if (result.source !== null || blankReference) continue;
+    const section = extractInjectionSection(text, sectionName);
+    if (section === null) continue;
+    const pilot =
+      templatesDir === undefined && path === bundled && process.env['CLEO_AKB_REFERENCE'] === '1';
+    if (pilot && section === '') {
+      // A blank protocol body is a miss. Keep collecting other names without
+      // letting a stale artifact or a lower-priority source fill this one.
+      blankReference = true;
+      continue;
     }
+    result.source = path;
+    result.content = section;
+    if (pilot) Object.assign(result, lookupReferenceSection(bytes, sectionName, section));
   }
-  return {
-    section: sectionName,
-    content: found?.content ?? null,
-    source: found?.source ?? null,
-    available,
-  };
+  if (blankReference) result.available = available.filter((name) => name !== sectionName);
+  return result;
 }
 
 // ── Legacy cleanup ───────────────────────────────────────────────────
