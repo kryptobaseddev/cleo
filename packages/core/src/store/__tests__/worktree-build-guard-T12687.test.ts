@@ -540,6 +540,31 @@ describe('T16107 — a candidate build is not a release', () => {
     }
   });
 
+  it('a store still opens, migrated, when its migrations cannot be recorded', async () => {
+    const { main } = scratchRepos();
+    const store = join(main, '.cleo', 'unrecorded', 'cleo.db');
+    mkdirSync(dirname(store), { recursive: true });
+    writeFileSync(join(dirname(store), 'audit'), 'a file where the folder belongs');
+    const warn = vi.spyOn(process, 'emitWarning').mockImplementation(() => undefined);
+    try {
+      const { db } = await openDualScopeDbAtPath('project', store);
+      expect(db).toBeDefined();
+      const said = warn.mock.calls.map(([text]) => String(text));
+      expect(said).toContainEqual(
+        expect.stringMatching(/^Could not record the migration of .*unrecorded.*cleo\.db: .*audit/),
+      );
+    } finally {
+      warn.mockRestore();
+      _resetDualScopeDbCache();
+    }
+    const native = new DatabaseSync(store, { readOnly: true });
+    const { n } = native.prepare('SELECT count(*) AS n FROM "__drizzle_migrations"').get() as {
+      n: number;
+    };
+    native.close();
+    expect(n).toBeGreaterThan(0);
+  });
+
   it('completing a partly applied migration is recorded too', () => {
     const r = scratchRepos();
     openAndMigrate(r.store, lineage(join(r.main, '..', 'released'), [BASE]));

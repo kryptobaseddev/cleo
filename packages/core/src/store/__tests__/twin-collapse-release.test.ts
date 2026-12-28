@@ -247,7 +247,8 @@ describe('refused before a recovery', () => {
 
   it('a failed audit write refuses the release and restores the pin', async () => {
     collapsedWithoutLoss();
-    writeFileSync(join(projectDir, '.cleo', 'audit'), 'not a directory');
+    // Opening the store records its migrations in this folder, so block the release's own file.
+    mkdirSync(auditPath(), { recursive: true });
     await expect(
       releaseProjectTwinCollapseSnapshot(projectDir, ID, { ...opts(), confirm: true }),
     ).rejects.toThrow();
