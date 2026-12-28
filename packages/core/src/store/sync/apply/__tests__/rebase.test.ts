@@ -1700,6 +1700,26 @@ describe('rows of one transaction trading a UNIQUE key (T15958)', () => {
     });
   }
 
+  it('interleaved swaps never park two rows on one spare value', async () => {
+    const [a, b, c] = await withCriteria();
+    publish(a, write(a, [4, 5, 6].map(crit).join('; ')));
+    for (const r of [a, b, c]) sync(r);
+    // c2 leaves its spare while c4 still holds one, then c6 needs a third.
+    const to = { c1: 2, c3: 4, c2: 1, c5: 6, c4: 3, c6: 5 };
+    const move = write(a, renumber(to));
+    publish(
+      b,
+      write(b, "UPDATE tasks_task_acceptance_criteria SET text = 'from B' WHERE uid = 'c2'"),
+    );
+    expect(sync(a)).toMatchObject({ rebased: 1 });
+    publish(a, move);
+    for (const r of [a, b, c]) sync(r);
+    for (const r of [a, b, c]) {
+      expect(ordinals(r), r.id).toEqual(to);
+      expect(conflicts(r), r.id).toBe(0);
+    }
+  });
+
   it('a delete that frees the ordinal its sibling takes applies and rewinds', async () => {
     const [a, b, c] = await withCriteria();
     const move = write(

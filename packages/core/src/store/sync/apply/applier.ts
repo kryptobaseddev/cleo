@@ -913,6 +913,8 @@ interface KeyTrade {
   readonly owed: Map<string, OwedWrite>;
   /** Parked columns, by {@link rowKey}. */
   readonly parked: Map<string, Map<string, ParkedValue>>;
+  /** Spare numbers handed out: never reused, since an earlier one may still be held. */
+  spares: number;
 }
 
 /** A parked row never moved off its spare value: the ops must apply without parking. */
@@ -929,7 +931,7 @@ function tradeOf(ops: readonly LedgerOp[], removes: 'D' | 'I'): KeyTrade {
     if (op.o === 'U') for (const col of Object.keys(op.a ?? {})) o.columns.add(col);
     owed.set(key, o);
   }
-  return { owed, parked: new Map() };
+  return { owed, parked: new Map(), spares: 0 };
 }
 
 /** Park the siblings holding a UNIQUE key `values` gives the row `uid`; returns the rows parked. */
@@ -952,9 +954,9 @@ function parkKeyHolders(
     const held = c.api.readRow(def.table, holder.uid)?.[column] ?? null;
     const cols = trade.parked.get(key) ?? new Map<string, ParkedValue>();
     trade.parked.set(key, cols);
-    // One spare per parked row, outside every real ordinal.
-    const spare =
-      typeof held === 'number' ? -(2 ** 40) - trade.parked.size : `parked:${holder.uid}`;
+    // One spare per parked value, outside every real ordinal.
+    trade.spares += 1;
+    const spare = typeof held === 'number' ? -(2 ** 40) - trade.spares : `parked:${holder.uid}`;
     c.api.writeFields(def.table, holder.uid, { [column]: spare });
     cols.set(column, { held, spare });
     out.push(key);
