@@ -26,6 +26,7 @@ import { dirname, join } from 'node:path';
 import { DatabaseSync, StatementSync } from 'node:sqlite';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import type { AkbActor, AkbOp } from '@cleocode/contracts/memory/akb-engine.js';
+import { getDefaultCleoHome } from '@cleocode/paths';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { loadAkbEngine } from '../akb-engine.js';
 
@@ -208,10 +209,15 @@ describe('AKB pilot stores (T16148)', () => {
     vi.unstubAllEnvs();
   });
 
-  /** A small database that is not AKB's, in the rollback journal mode SQLite starts with. */
-  function foreignDb(path: string, tables = ['tasks_tasks', 'brain_observations']): void {
+  /** A small database that is not AKB's. */
+  function foreignDb(
+    path: string,
+    tables = ['tasks_tasks', 'brain_observations'],
+    journal = 'delete',
+  ): void {
     mkdirSync(dirname(path), { recursive: true });
     const db = new DatabaseSync(path);
+    db.exec(`PRAGMA journal_mode=${journal}`);
     for (const table of tables) db.exec(`CREATE TABLE ${table} (id TEXT PRIMARY KEY)`);
     db.close();
   }
@@ -272,25 +278,94 @@ describe('AKB pilot stores (T16148)', () => {
     }
   });
 
-  it.each([
-    ['no AKB tables', ['tasks_tasks', 'brain_observations']],
-    ['AKB tables beside others', ['akb_meta', 'akb_schema', 'tasks_tasks']],
-  ])('refuses a database with %s and leaves it as it was', async (_, tables) => {
-    const path = join(folder, 'cleo.db');
-    foreignDb(path, tables);
-    const state = () => ({
-      bytes: hash('sha256', readFileSync(path)),
-      mode: statSync(path).mode,
-      files: readdirSync(folder),
+  /** Every file in the pilot's folder, with its bytes and mode. */
+  const state = () =>
+    readdirSync(folder).map((name) => {
+      const path = join(folder, name);
+      return { name, bytes: hash('sha256', readFileSync(path)), mode: statSync(path).mode };
     });
+
+  it.each([
+    ['no AKB tables', ['tasks_tasks', 'brain_observations'], 'delete'],
+    ['AKB tables beside others', ['akb_meta', 'akb_schema', 'tasks_tasks'], 'delete'],
+    ['no AKB tables, in WAL mode,', ['tasks_tasks', 'brain_observations'], 'wal'],
+  ])('refuses a database with %s and leaves it as it was', async (_, tables, journal) => {
+    const path = join(folder, 'cleo.db');
+    foreignDb(path, tables, journal);
     const before = state();
+    expect(before.map(({ name }) => name)).toEqual(['cleo.db']);
     await expect(openStore(path)).rejects.toThrow('is not an AKB store');
     await expect(openStore(path, { readOnly: true })).rejects.toThrow('is not an AKB store');
     expect(state()).toEqual(before);
     // The journal mode is part of the file, so this says that WAL was not turned on.
     const db = new DatabaseSync(path, { readOnly: true });
-    expect(db.prepare('PRAGMA journal_mode').get()).toEqual({ journal_mode: 'delete' });
+    expect(db.prepare('PRAGMA journal_mode').get()).toEqual({ journal_mode: journal });
     db.close();
+  });
+
+  it('refuses a database that has a -wal without opening it', async () => {
+    const source = join(tempDir(), 'cleo.db');
+    foreignDb(source, undefined, 'wal');
+    const db = new DatabaseSync(source);
+    db.exec("INSERT INTO tasks_tasks VALUES ('T1')");
+    mkdirSync(folder);
+    const path = join(folder, 'cleo.db');
+    for (const end of ['', '-wal']) cpSync(source + end, path + end);
+    db.close();
+    const before = state();
+    await expect(openStore(path)).rejects.toThrow('was not opened');
+    await expect(openStore(path, { readOnly: true })).rejects.toThrow('was not opened');
+    expect(state()).toEqual(before);
+  });
+
+  it('refuses a pilot folder that is a link and makes nothing behind it', async () => {
+    const outside = tempDir();
+    symlinkSync(outside, folder, 'junction');
+    for (const path of [join(folder, 'cleo.db'), join(outside, 'cleo.db')]) {
+      await expect(openStore(path), path).rejects.toThrow('is a link');
+    }
+    expect(readdirSync(outside)).toEqual([]);
+  });
+
+  it('refuses the default CLEO home, named, linked or by leaving CLEO_HOME out', async () => {
+    // In the sandbox of the test setup, which also refuses writes to the real one.
+    const usual = getDefaultCleoHome();
+    mkdirSync(usual, { recursive: true });
+    const link = join(home, 'link');
+    symlinkSync(usual, link, 'junction');
+    for (const value of [undefined, '', usual, link]) {
+      vi.stubEnv('CLEO_HOME', value);
+      const path = join(value || usual, 'akb-pilot', 'new.db');
+      await expect(openStore(path), String(value)).rejects.toThrow('default CLEO home');
+    }
+    expect(existsSync(join(usual, 'akb-pilot'))).toBe(false);
+  });
+
+  it.each([
+    ['valid', { to: '2030-01-01' }],
+    ['override', true],
+    ['correct', true],
+  ])('refuses an update that sets %s and takes one that does not', async (field, value) => {
+    const store = await openStore(join(folder, 'updates.db'));
+    try {
+      const reason = 'Synthetic test';
+      await store.submit(actor, { ops: [heron], reason });
+      const update: AkbOp = {
+        op: 'update',
+        space: 'project:demo',
+        key: 'notes.heron',
+        base: 1,
+        set: { title: 'Heron by the river' },
+      };
+      const refused = store.submit(actor, { ops: [{ ...update, [field]: value }], reason });
+      await expect(refused).rejects.toBeInstanceOf(AkbError);
+      await expect(refused).rejects.toThrow(`cannot set ${field}`);
+      expect((await store.get(actor, 'notes.heron'))?.rev).toBe(1);
+      await store.submit(actor, { ops: [update], reason });
+      expect((await store.get(actor, 'notes.heron'))?.rev).toBe(2);
+    } finally {
+      await store.close();
+    }
   });
 
   it('refuses a database that a link in the folder leads to', async () => {
@@ -319,6 +394,9 @@ describe('AKB pilot stores (T16148)', () => {
     }
     for (const path of ['', ':memory:', `file:${join(folder, 'new.db')}`]) {
       await expect(openStore(path), path).rejects.toThrow('needs the path of a file');
+    }
+    for (const name of ['a?b.db', 'a#b.db', 'a%62.db']) {
+      await expect(openStore(join(folder, name)), name).rejects.toThrow('cannot hold');
     }
     await expect(openStore(join(folder, 'new.db'), { readOnly: true })).rejects.toThrow(
       'There is no AKB store',

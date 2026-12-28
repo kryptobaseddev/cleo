@@ -10,7 +10,8 @@
  * The engine opens SQLite itself, outside `openCleoDb`, and the database-open
  * lints cannot see that in minified code. A writable open adds tables, and its
  * first use turns on WAL for good. So `openStore` is all that is handed out: it
- * opens only files in the pilot's folder that hold nothing but AKB tables.
+ * opens only files in the pilot's folder that hold nothing but AKB tables, and
+ * never in the default CLEO home.
  *
  * What still gets round it: a file or folder swapped between the check and the
  * open, foreign tables added to a store that is already open, and code that
@@ -118,6 +119,9 @@ function locateStore(home: string, path: string, readOnly: boolean) {
   }
   const folder = join(home, STORES);
   const asked = resolve(path);
+  if (lstatSync(folder, { throwIfNoEntry: false })?.isSymbolicLink()) {
+    throw new Error(`${folder} is a link. AKB stores need a real folder.`);
+  }
   if (!readOnly) mkdirSync(folder, { recursive: true, mode: 0o700 });
   let root: string;
   let parent: string;
@@ -132,7 +136,30 @@ function locateStore(home: string, path: string, readOnly: boolean) {
   const stat = lstatSync(file, { throwIfNoEntry: false });
   if (stat && !stat.isFile()) throw new Error(`${asked} is a link or a folder, not an AKB store.`);
   if (!stat && readOnly) throw new Error(`There is no AKB store at ${asked}.`);
+  // The check opens the path as a URI, where these would lead to another file.
+  if (/[?#%]/.test(file))
+    throw new Error(`The path of an AKB store cannot hold ?, # or %: ${file}`);
   return { file, exists: stat !== undefined };
+}
+
+/**
+ * Refuses what the types leave out of an update: in AKB 0.13.0 a dated one can
+ * undo an end date that was set meanwhile (AKB T062). Remove this when the
+ * pinned engine has the guard, which is in AKB 0.14.0.
+ */
+function guardUpdates(store: AkbStore, AkbError: VendoredEngine['AkbError']): AkbStore {
+  const submit = store.submit.bind(store);
+  // Set on the store itself: importRecords needs the real object, and never updates.
+  store.submit = async (actor, submission) => {
+    for (const op of submission.ops) {
+      const field = ['valid', 'override', 'correct'].find((name) => name in op);
+      if (op.op === 'update' && field) {
+        throw new AkbError('INVALID', `An update of ${op.key} cannot set ${field} in the pilot.`);
+      }
+    }
+    return submit(actor, submission);
+  };
+  return store;
 }
 
 async function openStore(
@@ -140,13 +167,24 @@ async function openStore(
   path: string,
   { readOnly = false, schema }: AkbOpenOptions = {},
 ): Promise<AkbStore> {
-  const [{ getCleoHome }, { openCleoDbSnapshot }] = await Promise.all([
-    import('../../paths.js'),
-    import('../../store/open-cleo-db.js'),
-  ]);
-  const { file, exists } = locateStore(getCleoHome(), path, readOnly);
+  const [{ canonicalizePath, getCleoHome, getDefaultCleoHome }, { openCleoDbImmutable }] =
+    await Promise.all([import('@cleocode/paths'), import('../../store/open-cleo-db.js')]);
+  const home = getCleoHome();
+  // Also true when CLEO_HOME is not set.
+  if (canonicalizePath(home) === canonicalizePath(getDefaultCleoHome())) {
+    throw new Error(
+      `The AKB pilot does not run in the default CLEO home, ${home}. Set CLEO_HOME to another folder.`,
+    );
+  }
+  const { file, exists } = locateStore(home, path, readOnly);
   if (exists) {
-    const snapshot = openCleoDbSnapshot(file, { readOnly: true, applyPragmas: false });
+    // An immutable open leaves no files behind, but does not see what is in a -wal.
+    if (lstatSync(`${file}-wal`, { throwIfNoEntry: false })) {
+      throw new Error(
+        `${file} was not opened: it is in use or was not closed, as ${file}-wal exists.`,
+      );
+    }
+    const snapshot = openCleoDbImmutable(file);
     try {
       const names = snapshot.db
         .prepare("SELECT name FROM sqlite_schema WHERE type IN ('table', 'view')")
@@ -164,7 +202,7 @@ async function openStore(
   }
   const driver = engine.sqlite(file, { readOnly });
   try {
-    return await engine.Akb.open(driver, { schema });
+    return guardUpdates(await engine.Akb.open(driver, { schema }), engine.AkbError);
   } catch (error) {
     await driver.close();
     throw error;
