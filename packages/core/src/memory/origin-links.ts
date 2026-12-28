@@ -189,7 +189,7 @@ export async function linkMemoryOrigins(
 ): Promise<MemoryOriginReport> {
   const report: MemoryOriginReport = { linked: [], notLinked: [] };
   const fromId = `${entry.kind}:${entry.id}`;
-  const tasks = [...new Set((named.tasks ?? []).filter(isTaskId))];
+  const tasks: string[] = [...new Set((named.tasks ?? []).filter(isTaskId))];
 
   const link = async (
     kind: MemoryOriginKind,
