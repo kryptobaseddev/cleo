@@ -227,6 +227,12 @@ describe('project mail on first resume (T14983)', () => {
     vi.spyOn(mbx, 'runnerOf').mockReturnValue(run);
     vi.stubEnv('CODEX_THREAD_ID', 'current-thread');
     vi.stubEnv('CLEO_AGENT_ID', 'other-name');
+    // The runner may be a child of a different provider.
+    const terminal = await import('../terminal-identity.js');
+    const resolve = terminal.resolveTerminalKeys;
+    vi.spyOn(terminal, 'resolveTerminalKeys').mockImplementation(() =>
+      resolve({ cwd: null, ppid: 0, env: { CODEX_THREAD_ID: process.env['CODEX_THREAD_ID'] } }),
+    );
     const { readResumeMail } = await import('../resume-mail.js');
     const mail = await readResumeMail(root);
     expect(run).toHaveBeenCalledWith(
