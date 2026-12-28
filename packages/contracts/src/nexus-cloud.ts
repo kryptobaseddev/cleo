@@ -532,6 +532,10 @@ export interface CloudRecoveryStatus {
     | 'blocked'
     | 'no-confirmed-sync'
     | 'missing-checkpoint'
+    /** The last apply of received changes failed (T16195). */
+    | 'apply-failed'
+    /** Received changes wait in the inbox (T16195). */
+    | 'incoming-waiting'
     | 'local-changes'
     | 'conflicts'
     | 'head-mismatch'
@@ -581,8 +585,15 @@ export interface CloudStatusSummary {
   >;
   /** The project stream's head. */
   headSeq: number | null;
-  /** Open conflicts on the project stream. */
+  /**
+   * Open conflicts of the project: the larger of the two counts below, which
+   * overlap, so it is zero only when both are.
+   */
   openConflicts: number | null;
+  /** Open conflicts Cleo Nexus reports for the project stream, or `null` when not asked (T16195). */
+  readonly serverOpenConflicts?: number | null;
+  /** Open conflicts this store's own log holds (`cleo cloud conflicts`), or `null` when unknown (T16195). */
+  readonly localOpenConflicts?: number | null;
 }
 
 /** Project store ownership on disk. These are local device ids, independent of Nexus enrolment. */
@@ -775,6 +786,20 @@ export interface CloudStatusSeenTxns {
   readonly byStream: Readonly<Record<string, number>>;
 }
 
+/** `CloudStatusSyncStream.incoming`: received transactions waiting in the inbox (T16195). */
+export interface CloudStatusIncoming {
+  /** All that wait: the sum of the counts below. */
+  readonly waiting: number;
+  /** Received, not tried yet. */
+  readonly staged: number;
+  /** Tried, waiting for a change they need. */
+  readonly pending: number;
+  /** Written by a clock too far ahead. */
+  readonly heldSkew: number;
+  /** Written by a newer CLEO, waiting for an upgrade here. */
+  readonly refusedSchema: number;
+}
+
 export interface CloudStatusSyncStream {
   /** Which store. */
   readonly scope: 'project' | 'global';
@@ -816,12 +841,16 @@ export interface CloudStatusSyncStream {
   readonly undo: CloudStatusUndoBudget;
   /** The seen-transaction ledger's size; it grows until pruning has a proven floor (T13317). */
   readonly seenTxns: CloudStatusSeenTxns;
-  /** Sealed ops not yet handed to the outbox for sending. */
+  /** Local changes not sent yet: sealed ops, plus the `unsealedOps` captures (T16195). */
   readonly unsentOps: CloudSyncFact<number>;
   /** The last sequence this store pushed to the server. */
   readonly lastPushedSeq: CloudSyncFact<number>;
-  /** The last server sequence this store pulled. */
+  /** The last server sequence this store received; `incoming` says what of it is not applied. */
   readonly lastPulledSeq: CloudSyncFact<number>;
+  /** Received transactions not applied yet (T16195); absent from older results. */
+  readonly incoming?: CloudStatusIncoming;
+  /** Why the last apply of received changes failed, `null` when it did not (T16195). */
+  readonly applyError?: { readonly at: string; readonly message: string } | null;
   /** The server's head sequence for this stream. */
   readonly serverHeadSeq: CloudSyncFact<number>;
   /** Devices attached to this stream and when each last synced. */

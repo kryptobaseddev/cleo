@@ -130,7 +130,11 @@ export function cloudStatusSummary(r: CloudStatusResult): string {
     }
     parts.push(`${s.devices} device(s)`);
     if (s.headSeq !== null) parts.push(`head ${s.headSeq}`);
-    if (s.openConflicts !== null) parts.push(`${s.openConflicts} open conflict(s)`);
+    if (s.serverOpenConflicts != null || s.localOpenConflicts != null) {
+      parts.push(
+        `open conflicts: ${s.serverOpenConflicts ?? 'unknown'} on the server, ${s.localOpenConflicts ?? 'unknown'} in this store`,
+      );
+    } else if (s.openConflicts !== null) parts.push(`${s.openConflicts} open conflict(s)`);
   }
   parts.push(`global recovery ${s.recovery.global.state}`);
   const blocked = (['project', 'global'] as const).filter((scope) => !s.replicationReady[scope]);
@@ -177,6 +181,10 @@ export function syncStreamClause(st: CloudStatusSyncStream): string {
     ...(st.lastPushedSeq.known ? [`pushed to ${st.lastPushedSeq.value}`] : []),
     ...(st.lastPulledSeq.known ? [`pulled to ${st.lastPulledSeq.value}`] : []),
     ...(st.serverHeadSeq.known ? [`server head ${st.serverHeadSeq.value}`] : []),
+    ...(st.incoming?.waiting ? [`${st.incoming.waiting} received, not applied`] : []),
+    ...(st.applyError
+      ? [`last apply FAILED at ${st.applyError.at}: ${terminalSafe(st.applyError.message)}`]
+      : []),
     ...(st.lag.known ? [`lag ${st.lag.value.ops} op(s)`] : []),
     ...(st.devices.known ? [`${st.devices.value.length} device(s) synced`] : []),
     ...(quarantined > 0 ? [`${quarantined} quarantined`] : []),

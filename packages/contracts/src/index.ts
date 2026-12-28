@@ -3478,6 +3478,7 @@ export type {
   CloudRetiredReplica,
   CloudStatusGlobalStore,
   CloudStatusHolder,
+  CloudStatusIncoming,
   CloudStatusLocal,
   CloudStatusOfflineDetails,
   CloudStatusResult,

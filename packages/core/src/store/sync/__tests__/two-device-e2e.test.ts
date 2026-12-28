@@ -35,6 +35,7 @@ import { deriveKey, generateEd25519, hmacSha256, randomKey } from '../../../clou
 import { pullDocBytes, pushDocBytes } from '../../../cloud/doc-bytes.js';
 import { Http } from '../../../cloud/http.js';
 import { Journal } from '../../../cloud/journal.js';
+import { readStoreSyncStream, withServerFacts } from '../../../cloud/nexus-cloud-status.js';
 import {
   prepareSecretOpens,
   prepareSecretSeals,
@@ -383,6 +384,47 @@ describe('two devices editing one task converge (T13371)', () => {
     expect(columns.has('acceptance_json')).toBe(true);
     // Only B changed priority: no divergence, no conflict.
     expect(columns.has('priority')).toBe(false);
+  });
+
+  it('a pull that stages its segments and then fails on the apply does not report zero lag (T16195)', async () => {
+    const { a, b } = await twoDevices();
+    const stream = fakeStream();
+    write(
+      a.db,
+      `INSERT INTO tasks_tasks (id, title, type, status, priority, uid, birth_fp)
+       VALUES ('T1', 'never applied', 'task', 'pending', 'medium', 'uid-T1', 'fp-T1')`,
+    );
+    await push(a, stream);
+    const status = async () => {
+      const st = await readStoreSyncStream(b.db, 'project', STREAM, 'cleo.db');
+      const facts = { streamId: STREAM, headSeq: stream.segments.length };
+      return withServerFacts({ streams: [st], partial: true }, facts).streams[0];
+    };
+    // Staging inserts; the apply is what moves a transaction to another status.
+    b.db.exec(
+      `CREATE TEMP TRIGGER break_apply BEFORE UPDATE OF status ON main._sync_inbox
+       BEGIN SELECT RAISE(ABORT, 'the apply broke'); END`,
+    );
+    await expect(pull(b, stream)).rejects.toThrow('the apply broke');
+    b.db.exec('DROP TRIGGER temp.break_apply');
+    const failed = await status();
+    // The cursor stands at the head and nothing is unsent, yet nothing was applied.
+    expect(failed?.lastPulledSeq).toEqual(failed?.serverHeadSeq);
+    expect(failed?.unsentOps).toEqual({ known: true, value: 0 });
+    expect(task(b.db, 'T1')).toBeUndefined();
+    expect(failed?.incoming).toMatchObject({ waiting: 1, staged: 1 });
+    expect(failed?.applyError?.message).toContain('the apply broke');
+    expect(failed?.lag).toMatchObject({
+      known: false,
+      reason: expect.stringContaining('the apply broke'),
+    });
+    // The next pull applies it and clears the failure.
+    await pull(b, stream);
+    await push(b, stream);
+    const healed = await status();
+    expect(healed?.incoming?.waiting).toBe(0);
+    expect(healed?.applyError).toBeNull();
+    expect(healed?.lag).toEqual({ known: true, value: { ops: 0, ms: 0 } });
   });
 
   it("both replicas' per-table content checksums match after convergence", async () => {
