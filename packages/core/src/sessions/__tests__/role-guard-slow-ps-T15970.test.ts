@@ -2,6 +2,7 @@
  * A slow `ps` must not hide a second copy of a conversation, nor lock out the only one (T15970).
  * A stand-in `ps` answers late. The caller's parent process stands for its harness.
  */
+import { spawn } from 'node:child_process';
 import { chmod, mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -13,7 +14,11 @@ import {
   requireBoundSession,
 } from '../../store/session-store.js';
 import { assertSessionHolder, resumeAsHolder } from '../role-guard.js';
-import { CALLER_START_KEY, TERMINAL_KEY_SOURCES } from '../terminal-identity.js';
+import {
+  CALLER_START_KEY,
+  LAUNCHER_PARENT_KEY,
+  TERMINAL_KEY_SOURCES,
+} from '../terminal-identity.js';
 
 const ID = 'ses_20261227090000_lead01';
 const START = 'Sun Dec 27 05:49:21 2026';
@@ -55,6 +60,7 @@ describe.skipIf(process.platform === 'win32')('a slow ps (T15970)', () => {
 
   afterEach(async () => {
     Reflect.deleteProperty(globalThis, CALLER_START_KEY);
+    Reflect.deleteProperty(globalThis, LAUNCHER_PARENT_KEY);
     vi.unstubAllEnvs();
     const { closeAllDatabases } = await import('../../store/sqlite.js');
     await closeAllDatabases();
@@ -127,6 +133,73 @@ describe.skipIf(process.platform === 'win32')('a slow ps (T15970)', () => {
       await heldBy(process.ppid, { ...rest, key: key.replace(`|${provider.key}`, agent) });
       expect(await writes()).toMatchObject(allowed);
     });
+  });
+
+  describe.each([
+    ['fails', 'exit 1'],
+    ['never answers', 'sleep 30'],
+  ])('behind the launcher when ps %s', (_how, script) => {
+    const passed = (value: string) => Reflect.set(globalThis, LAUNCHER_PARENT_KEY, value);
+
+    it('knows the holder by the parent the launcher passed', async () => {
+      const holder = spawn('/bin/sleep', ['60'], { stdio: 'ignore' });
+      try {
+        await fakePs(script);
+        await heldBy(Number(holder.pid));
+        passed(`${process.ppid}:${holder.pid}`);
+        expect(await writes()).toMatchObject(allowed);
+      } finally {
+        holder.kill();
+      }
+    }, 60_000);
+
+    it('refuses a second copy, whose launcher passes its own parent', async () => {
+      const other = spawn('/bin/sleep', ['60'], { stdio: 'ignore' });
+      try {
+        await fakePs(script);
+        await heldBy(process.pid);
+        passed(`${process.ppid}:${other.pid}`);
+        for (const write of await writes())
+          expect(write).toMatchObject({
+            status: 'rejected',
+            reason: { details: { duplicateBinding: `unread pid ${other.pid}` } },
+          });
+      } finally {
+        other.kill();
+      }
+    }, 60_000);
+
+    it.each([
+      ['a launcher that names itself', () => `${process.ppid}:${process.ppid}`],
+      ['a launcher whose parent is its own child', () => `${process.ppid}:${process.pid}`],
+      ['a value inherited from another launcher', () => `${process.pid}:${process.pid}`],
+      ['a malformed value', () => `${process.ppid}:${process.pid}:1`],
+    ])(
+      'refuses %s',
+      async (_what, value) => {
+        await fakePs(script);
+        await heldBy(process.pid);
+        passed(value());
+        for (const write of await writes())
+          expect(write).toMatchObject({
+            status: 'rejected',
+            reason: { details: { duplicateBinding: `unread pid ${process.ppid}` } },
+          });
+      },
+      60_000,
+    );
+  });
+
+  it('believes a working ps, not the launcher', async () => {
+    const other = spawn('/bin/sleep', ['60'], { stdio: 'ignore' });
+    try {
+      await slowPs(0);
+      await heldBy(Number(other.pid));
+      Reflect.set(globalThis, LAUNCHER_PARENT_KEY, `${process.ppid}:${other.pid}`);
+      for (const write of await writes()) expect(write).toMatchObject({ status: 'rejected' });
+    } finally {
+      other.kill();
+    }
   });
 
   it('refuses another conversation of the holder process when ps fails', async () => {

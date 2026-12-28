@@ -33,7 +33,8 @@ import { buildFreshAcRows } from '@cleocode/core/tasks/ac-table';
 import { formatProjectManifest } from '@cleocode/paths';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
-const CLI = join(import.meta.dirname, '../../../dist/cli/index.js');
+const PACKAGE = join(import.meta.dirname, '../../..');
+const CLI = join(PACKAGE, 'dist/cli/index.js');
 const PROJECT = 'start-race';
 const ROUNDS = 5;
 /** Below init, so the harness running this suite is no ancestor of the CLI. */
@@ -960,6 +961,45 @@ describe('a worker that starts by name only in the lead’s conversation', () =>
     expect(String(notes())).not.toContain('copy');
     expect(holder('T7001')).toBe(lead);
   }, 180_000);
+
+  it.each([
+    ['node bin/cleo.js', `exec '${process.execPath}' '${PACKAGE}/bin/cleo.js' "$@"`],
+    ['the installed sh launcher', `CLEO_PKG_DIR='${PACKAGE}'\n. "$CLEO_PKG_DIR/bin/launcher.sh"`],
+  ])(
+    'T16024: through %s, a lead writes while ps fails and its copy is refused',
+    async (_how, start) => {
+      writeFileSync(join(root, 'bin/cleo'), `#!/bin/sh\n${start}\n`);
+      writeFileSync(join(root, 'failing-ps'), '#!/bin/sh\nexit 1\n', { mode: 0o755 });
+      // What the store holds, read beside the CLI just before and just after the refused copy.
+      writeFileSync(
+        join(root, 'dump.mjs'),
+        `import { DatabaseSync } from 'node:sqlite';
+const db = new DatabaseSync('.cleo/cleo.db', { readOnly: true });
+const tables = ['tasks_tasks', 'tasks_sessions', 'session_terminal_bindings', 'tasks_audit_log'];
+console.log(JSON.stringify(tables.map((name) => db.prepare('SELECT * FROM ' + name).all())));`,
+      );
+      const dump = `'${process.execPath}' dump.mjs`;
+      const copy = `${dump} >before.json && '${root}/claude' -c "cleo update T7000 --note copy >copy.json; echo \\$? >copy.code" && ${dump} >after.json`;
+      const own = await shell(
+        `cleo session start --agent lead --field /data/id >own.id && mv failing-ps bin/ps && ${copy} && cleo update T7000 --note own`,
+        { CLEO_AGENT_ID: 'lead' },
+      );
+      expect(own.code, own.label).toBe(0);
+      expect(own.body.meta.sessionId).toBe(readFileSync(join(root, 'own.id'), 'utf8').trim());
+      const refused = JSON.parse(readFileSync(join(root, 'copy.json'), 'utf8'));
+      expect(refused.error?.codeName, JSON.stringify(refused)).toBe('E_SESSION_AMBIGUOUS');
+      expect(refused.error.message).toContain('ps could not read your own process');
+      expect(readFileSync(join(root, 'copy.code'), 'utf8').trim()).toBe('27');
+      const [before, after] = ['before.json', 'after.json'].map((name) =>
+        JSON.parse(readFileSync(join(root, name), 'utf8')),
+      );
+      expect(before[0]).toHaveLength(2);
+      expect(after).toEqual(before);
+      expect(String(notes())).toContain('own');
+      expect(String(notes())).not.toContain('copy');
+    },
+    120_000,
+  );
 
   it('never lets a named worker act by the inherited id of an unnamed lead', async () => {
     const lead = (await cli('session', 'start')).body.data.id;

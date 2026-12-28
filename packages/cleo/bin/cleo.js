@@ -208,7 +208,12 @@ async function runCliChild(capArgs) {
   const child = spawn(
     process.execPath,
     [...capArgs, '--disable-warning=ExperimentalWarning', cliPath, ...args],
-    { stdio: 'inherit', cwd: process.cwd() },
+    {
+      stdio: 'inherit',
+      cwd: process.cwd(),
+      // T16024: this process hides the caller from the child when `ps` fails.
+      env: { ...process.env, CLEO_LAUNCHER_PARENT: `${process.pid}:${process.ppid}` },
+    },
   );
   for (const signal of ['SIGINT', 'SIGTERM', 'SIGHUP']) {
     process.on(signal, () => {
