@@ -12,9 +12,13 @@ export interface LearningsPageData {
   initial: BrainLearningsResponse | null;
 }
 
-export const load: PageServerLoad = async ({ fetch }): Promise<LearningsPageData> => {
+export const load: PageServerLoad = async ({ fetch, url }): Promise<LearningsPageData> => {
   try {
-    const res = await fetch('/api/memory/learnings?limit=50&offset=0&sort=created_desc');
+    const params = new URLSearchParams(url?.searchParams);
+    params.set('limit', '50');
+    if (!params.has('offset')) params.set('offset', '0');
+    if (!params.has('sort')) params.set('sort', 'created_desc');
+    const res = await fetch('/api/memory/learnings?' + params);
     if (!res.ok) return { initial: null };
     const initial = (await res.json()) as BrainLearningsResponse;
     return { initial };
