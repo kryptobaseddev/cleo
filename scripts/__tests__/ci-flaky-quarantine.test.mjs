@@ -1067,10 +1067,11 @@ describe('ci.yml wiring (T13145)', () => {
     expect(tests.stdout).toContain('unit-tests');
   });
 
-  it('files only from main, may write issues, and is gated by the CI aggregate', () => {
+  it('files only from main, may write issues, and is not awaited by the CI aggregate', () => {
     const job = ci.jobs['flaky-quarantine'];
     expect(job.if).toContain("github.ref == 'refs/heads/main'");
     expect(job.permissions.issues).toBe('write');
-    expect(ci.jobs.ci.needs).toContain('flaky-quarantine');
+    // T16270: it never fails, and awaiting it queued CI for a runner twice.
+    expect(ci.jobs.ci.needs).not.toContain('flaky-quarantine');
   });
 });

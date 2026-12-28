@@ -1739,18 +1739,4 @@ jobs:
 
       - name: Open the auto-merging PR
         if: steps.apply.outputs.changed == 'true'
-        run: |
-          set -euo pipefail
-          BRANCH="release/v${VERSION}"
-          git config user.email "actions@github.com"
-          git config user.name "GitHub Actions"
-          git checkout -b "$BRANCH"
-          git commit -am "release: CHANGELOG and versions for v${VERSION}"
-          git push origin "$BRANCH"
-          gh pr create --base main --head "$BRANCH" --label release \
-            --title "release: CHANGELOG and versions for v${VERSION}" \
-            --body "v${VERSION} is published. This PR records its CHANGELOG section and package versions on main (T14102). It merges itself once CI is green."
-          gh pr merge "$BRANCH" --auto --merge
-          # A GITHUB_TOKEN push starts no workflow; dispatch the checks the PR needs.
-          gh workflow run worktree-napi-prebuild.yml --ref "$BRANCH" || echo "::warning::Could not dispatch worktree-napi-prebuild.yml for $BRANCH."
-          gh workflow run ci.yml --ref "$BRANCH" || echo "::warning::Could not dispatch ci.yml for $BRANCH; run: gh workflow run ci.yml --ref $BRANCH"
+        run: bash scripts/open-version-pr.sh
