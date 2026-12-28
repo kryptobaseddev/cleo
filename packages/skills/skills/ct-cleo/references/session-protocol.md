@@ -57,7 +57,9 @@ commands for held jobs. The typed handoff view lists gone, unknown,
 then live jobs in the room its notes and tasks leave. `rearmBytes` marks a cut
 command. For it, or for omitted jobs, run `cleo session job list`. A held
 job there shows its hold and `releaseCommand` instead of its command, and
-`cleo session job remove` leaves the command out too.
+`cleo session job remove` leaves the command out too. So does the lead crash
+checkpoint, which checks the hold when it is read; `hold unknown, check the job`
+means the registry no longer has that job or cannot be read.
 
 ### Standing directives
 
