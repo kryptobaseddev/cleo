@@ -12,7 +12,8 @@ import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { bindTasksDomain } from '../sqlite.js';
 
-let migrated: Promise<Buffer> | undefined;
+/** By `CLEO_ROW_UID_FILL`, the one switch that changes the schema of a new store. */
+const migrated = new Map<string | undefined, Promise<Buffer>>();
 
 async function buildMigratedStore(): Promise<Buffer> {
   const root = mkdtempSync(join(tmpdir(), 'cleo-migrated-store-'));
@@ -44,8 +45,10 @@ async function buildMigratedStore(): Promise<Buffer> {
  * @param dbPath - The store file to create; it must not exist.
  */
 export async function createMigratedStore(dbPath: string): Promise<void> {
-  migrated ??= buildMigratedStore();
-  const bytes = await migrated;
+  const fill = process.env['CLEO_ROW_UID_FILL'];
+  const build = migrated.get(fill) ?? buildMigratedStore();
+  migrated.set(fill, build);
+  const bytes = await build;
   mkdirSync(dirname(dbPath), { recursive: true });
   writeFileSync(dbPath, bytes, { flag: 'wx' });
 }

@@ -121,6 +121,8 @@ export async function createTestDb(): Promise<TestDbEnv> {
   const cleoHome = join(tempDir, '.cleo-home');
   mkdirSync(cleoDir, { recursive: true });
   mkdirSync(cleoHome, { recursive: true });
+  // Before CLEO_DIR names this folder: late work of a prior test may open the store there.
+  await createMigratedStore(join(cleoDir, 'cleo.db'));
   // validateProjectRoot (T1864/T9092) requires a real .git/ directory sibling
   // alongside .cleo/ as the legacy-fallback acceptance marker. Tests that call
   // getProjectRoot() with this tempDir will fail with E_INVALID_PROJECT_ROOT
@@ -173,7 +175,6 @@ export async function createTestDb(): Promise<TestDbEnv> {
     await worktreeScope.run({ worktreeRoot: tempDir, projectHash: projectId, execution }, () =>
       registerProjectOnEncounter(tempDir, projectId),
     );
-    await createMigratedStore(join(cleoDir, 'cleo.db'));
     accessor = await createSqliteDataAccessor(tempDir);
   } catch (error) {
     if (previousCleoDir === undefined) delete process.env['CLEO_DIR'];
