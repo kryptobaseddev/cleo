@@ -1146,7 +1146,10 @@ export async function readResumeLead(
   };
   const finishQuotes = async (page: ResumeLeadBoard): Promise<ResumeLeadBoard> => {
     const checked = await withChecks(page);
-    const result = fitLeadAddition(checked, limit, { ...checked, goal: read.goal });
+    const result =
+      read.goal.status === 'none'
+        ? checked
+        : fitLeadAddition(checked, limit, { ...checked, goal: read.goal });
     const expanded = { ...result, cloud: cloud.text };
     const projected =
       Buffer.byteLength(JSON.stringify(expanded)) + (cloud.ageReserve ?? 0) <= limit
