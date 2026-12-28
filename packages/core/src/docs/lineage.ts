@@ -26,6 +26,7 @@ import {
 } from '../store/schema/cleo-project/conduit.js';
 import { getDb } from '../store/sqlite.js';
 import { attachmentRefs, attachments } from '../store/tasks-schema.js';
+import { docQuerySlug } from './slug-normalize.js';
 import type { DocRef } from './slug-rename.js';
 
 /** Hops followed along `superseded_by` before giving up (a cycle guard). */
@@ -276,8 +277,8 @@ const DOC_RRF_K = 60;
  * @internal
  */
 export async function namedTextDoc(root: string, query: string) {
-  const name = query.trim();
-  if (!/^[a-z0-9][a-z0-9_-]*$/i.test(name)) return null;
+  const name = docQuerySlug(query);
+  if (!name) return null;
   const lineage = await readDocLineage(root, name);
   if (!lineage) return null;
   const { resolveDocRef } = await import('./slug-rename.js');
@@ -287,7 +288,7 @@ export async function namedTextDoc(root: string, query: string) {
   const { isTextAttachment } = await import('./docs-fts.js');
   if (!isTextAttachment(ref.row.attachmentJson)) return null;
   const bytes = readVerifiedBlobBytes(resolveCleoDir(root), ref.sha256);
-  return bytes ? { ref, bytes } : null;
+  return bytes ? { name, ref, bytes } : null;
 }
 
 /** Count the same owned, distinct attachments as listAllInProject without loading the corpus. */
@@ -340,11 +341,11 @@ export async function findCurrentDocs(
     }
   }
   // The head can be newer than the index, or have no indexable words.
-  if (named) slugs = [query.trim(), ...slugs.filter((slug) => slug !== query.trim())];
+  if (named) slugs = [named.name, ...slugs.filter((slug) => slug !== named.name)];
   const out: BrainCompactHit[] = [];
   for (const slug of slugs) {
     if (out.length >= limit) break;
-    const direct = slug === query.trim() ? named?.ref : undefined;
+    const direct = slug === named?.name ? named.ref : undefined;
     const current = direct?.slug ?? (await readDocLineage(projectRoot, slug))?.currentSlug;
     if (!current) continue;
     const existing = out.find((h) => h.id === current);

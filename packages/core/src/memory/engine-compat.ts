@@ -36,6 +36,7 @@ import {
   type MemoryLessonRetireResult,
   memoryFetchIdsSchema,
 } from '@cleocode/contracts/operations/memory.js';
+import { docQuerySlug } from '../docs/slug-normalize.js';
 import { type EngineResult, engineError } from '../engine-result.js';
 import { CleoError } from '../errors.js';
 import { cleoErrorToEngineResult } from '../errors-to-engine.js';
@@ -819,15 +820,24 @@ export function rankAndCapFindHits(
   );
   const phrase = query.trim().toLowerCase().replace(/\s+/g, ' ');
   const terms = lessonScores?.size ? lessonTerms(query) : undefined;
+  const docName = docQuerySlug(query);
+  const namedDoc = (hit: BrainCompactHit) =>
+    hit.type === 'doc' && !!docName && (hit.id === docName || hit.replaces === docName);
+  const inferredName = docName && docName !== query.trim() && hits.some(namedDoc);
   const score = (hit: BrainCompactHit): number => {
-    if (hit.type === 'doc' && (hit.id === query.trim() || hit.replaces === query.trim()))
-      return words.length + 2;
+    if (namedDoc(hit)) return words.length + 2;
     const title = hit.title.toLowerCase();
     if (hit.partial && terms) {
       const support = lessonScores?.get(hit);
       if (support !== undefined) return support;
       const tokens = wordSet(title);
       return terms.filter((term) => tokens.has(term)).length;
+    }
+    // An inferred document name must not displace a matching decision or STOP at limit one.
+    if (inferredName && hit.type !== 'doc') {
+      const exact = title.includes(phrase);
+      if (exact || (words.length && words.every((w) => title.includes(w))))
+        return words.length + (exact ? 5 : 3) + Number(hit.type === 'decision');
     }
     if (words.length > 1 && title.includes(phrase)) return words.length + 1;
     return words.filter((w) => title.includes(w)).length;

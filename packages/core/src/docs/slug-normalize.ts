@@ -71,3 +71,10 @@ export function normalizeSlug(input: string): string {
     .replace(/[^a-z0-9]+/g, '-')
     .replace(/^-+|-+$/g, '');
 }
+
+/** Preserve a literal slug or try a complete sequence of words as its canonical name. */
+export function docQuerySlug(query: string): string | undefined {
+  const name = query.trim();
+  if (/^[a-z0-9][a-z0-9_-]*$/i.test(name)) return name;
+  return /^[a-z0-9]+(?:[ \t-]+[a-z0-9]+)+$/i.test(name) ? normalizeSlug(name) : undefined;
+}

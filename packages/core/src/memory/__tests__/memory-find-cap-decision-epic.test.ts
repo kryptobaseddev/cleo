@@ -396,6 +396,47 @@ it.each([
   expect((docs.data as SearchBrainCompactResult).results.every((h) => h.type === 'doc')).toBe(true);
 });
 
+it.each([
+  ['HOLD the release plan', 'STOP the release plan'],
+  ['HOLD the release until the plan is approved', 'STOP the release, the plan is wrong'],
+  ['HOLD: do not act on the plan for this release', 'STOP the plan before release'],
+  ['HOLD release-plan until review', 'STOP the release-plan'],
+])('keeps "%s" and "%s" ahead of an inferred document name (T16075)', async (hold, stop) => {
+  const { createAttachmentStore } = await import('../../store/attachment-store.js');
+  const bytes = Buffer.from('Instructions for the next version.');
+  await createAttachmentStore().put(
+    bytes,
+    { kind: 'blob', storageKey: '', mime: 'text/markdown', size: bytes.length },
+    'task',
+    'T101',
+    'test',
+    env.tempDir,
+    { slug: 'release-plan', type: 'plan' },
+  );
+  const query = 'release plan';
+  const decision = await memoryDecisionStore(
+    { decision: hold, rationale: 'Await independent review' },
+    env.tempDir,
+  );
+  expect(decision.success).toBe(true);
+  const observation = await memoryObserve(
+    { title: stop, text: 'The release plan is on hold.', scope: 'project' },
+    env.tempDir,
+  );
+  expect(observation.success).toBe(true);
+  const find = async (tables: string[], limit = 1) => {
+    const result = await memoryFind({ query, tables, limit, compact: true }, env.tempDir);
+    expect(result.success).toBe(true);
+    return (result.data as SearchBrainCompactResult).results.map((hit) => hit.type);
+  };
+  expect(await find(['docs'])).toEqual(['doc']);
+  expect(await find(['decisions', 'docs'])).toEqual(['decision']);
+  expect(await find(['observations', 'docs'])).toEqual(['observation']);
+  const all = ['decisions', 'observations', 'docs'];
+  expect(await find(all)).toEqual(['decision']);
+  expect(await find(all, 3)).toEqual(['decision', 'observation', 'doc']);
+});
+
 it('keeps project evidence, direct titles and the best document ahead of an owner body tie (T15296)', () => {
   const doc = (id: string): BrainCompactHit => ({
     id,
@@ -416,6 +457,18 @@ it('keeps project evidence, direct titles and the best document ahead of an owne
   ];
   const ids = (items: BrainCompactHit[], query = 'worker mailbox') =>
     rankAndCapFindHits(items, query, 10).results.map((h) => h.id);
+  const mention = { ...doc('mention'), title: 'worker mailbox' };
+  const current = { ...doc('current'), replaces: 'worker-mailbox' };
+  const stop = { ...owner, title: 'STOP the worker mailbox' };
+  expect(ids([current, stop])).toEqual(['owner', 'current']);
+  const split = { ...stop, title: 'STOP the worker before using its mailbox' };
+  const hold = { ...doc('hold'), type: 'decision' as const, title: 'HOLD the worker-mailbox' };
+  expect(ids([split, current, hold])).toEqual(['hold', 'owner', 'current']);
+  expect(ids([{ ...stop, title: 'STOP the worker' }, current])).toEqual(['current', 'owner']);
+  expect(ids([owner, doc('a-b')], 'a b')).toEqual(['a-b', 'owner']);
+  expect(ids([stop, current], 'worker-mailbox')).toEqual(['current', 'owner']);
+  expect(ids([mention, current])).toEqual(['current', 'mention']);
+  expect(ids([mention, current], 'worker mailbox?')).toEqual(['mention', 'current']);
   expect(ids(entries)).toEqual(['exact', 'a', 'b', 'local', 'c', 'owner', 'd', 'partial']);
   expect(ids(entries, 'worker')).toEqual([
     'exact',
