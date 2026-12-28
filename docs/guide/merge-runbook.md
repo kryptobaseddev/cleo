@@ -329,6 +329,14 @@ For a tag `v2026.X.Y`, the Publish job:
    `show`, `find`, `doctor`);
 4. only if both pass, publishes `2026.X.Y` under `latest` from the same commit.
 
+Steps 1 to 3 are skipped when a canary already proved this exact commit
+(T16253): its `release.yml` run succeeded and left a `canary-soak-<version>`
+receipt in which every check passed. The log then says `Release candidate
+skipped: <canary>`. `scripts/canary-proof.mjs <sha>` prints that canary, or says
+why there is none; anything it cannot read counts as no proof and the full round
+runs. The check that the first 17 packages install before `@cleocode/cleo` is
+published to `latest` always runs.
+
 Steps 2 and 3 are blocking: a failure stops the job before `latest` is touched,
 and users keep the previous release. The Post-Deploy and Release Verdict jobs
 then verify `2026.X.Y` under `latest` as before. Prereleases (`-beta`, `-dev`)
