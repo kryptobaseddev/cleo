@@ -22,6 +22,7 @@ import {
   seedTasks,
   type TestDbEnv,
 } from '../../../../../core/src/store/__tests__/test-db-helper.js';
+import { captureSessionHolds } from '../../../../../core/src/store/lead-directives.js';
 import { linkTaskPr } from '../../../../../core/src/tasks/pr-link.js';
 import { resetCliDispatcher } from '../../../dispatch/adapters/cli.js';
 import { SessionHandler } from '../../../dispatch/domains/session.js';
@@ -293,6 +294,96 @@ describe('with a saved checkpoint', () => {
       statusReason: expect.stringContaining('T005'),
     });
   });
+});
+
+describe('a crowded plain briefing (T16129)', () => {
+  const long = (start: string) =>
+    `${start} ${'until the count of the storage room is written down '.repeat(12)}`.slice(0, 480);
+  const LEAD_HOLD = long('STOP: do not merge PR #317 before the owner says so,');
+  const RULE = long('Never merge with --admin,');
+  const READ = 'cleo session directive list';
+
+  it.each(
+    [3, 6, 12, 20, 40].flatMap((others) =>
+      (
+        [
+          [LEAD_HOLD],
+          [LEAD_HOLD, RULE],
+          Array.from({ length: 3 }, (_, i) => long(`STOP: lead ${i},`)),
+        ] as const
+      ).map((own) => ({ others, own, count: own.length })),
+    ),
+  )('keeps $count of the lead before $others long holds of others', async ({ others, own }) => {
+    const roots = Array.from({ length: 6 }, (_, i) => `T10${i}`);
+    await seedTasks(
+      env.accessor,
+      roots.map((id) => ({ id, title: `Root ${id} ${'of the release '.repeat(12)}` })),
+    );
+    declareContinuation('T001', 'T002', ['T001', 'T002', ...roots]);
+    await save('T001');
+    for (const id of roots) await note(id, long('Progress'));
+    for (const id of roots.slice(0, 2)) await note(id, long('HOLD: no transfer,'));
+    // The next action is held.
+    const next = `STOP: ${'wait for the count, '.repeat(8)}then write.`;
+    await note('T001', next);
+    // An ended session with a full handoff, and two offline ones that still hold claims.
+    const at = new Date(Date.now() - 3 * 3_600_000).toISOString();
+    const session = { scope: { type: 'global' as const }, startedAt: at, lastActivity: at };
+    const taskWork = { taskId: null, setAt: null };
+    const steps = ['棚を数える。'.repeat(60), '一覧を書く。'.repeat(60)];
+    await env.accessor.upsertSingleSession({
+      ...session,
+      id: 'ses_20261226000003_ended0',
+      name: 'ended',
+      status: 'ended',
+      endedAt: at,
+      taskWork,
+      handoffJson: JSON.stringify({
+        lastTask: 'T100',
+        tasksCompleted: [],
+        tasksCreated: [],
+        decisionsRecorded: 0,
+        nextSuggested: roots,
+        openBlockers: roots,
+        openBugs: [],
+        note: '倉庫を確認した。'.repeat(60),
+        nextAction: steps[0],
+        continuation: { nextActions: steps, blockers: steps },
+      }),
+    });
+    for (const [i, id] of ['ses_20261226000004_gone00', 'ses_20261226000005_gone10'].entries()) {
+      const offline = { ...session, id, name: id, status: 'active' as const, taskWork };
+      await env.accessor.upsertSingleSession(offline);
+      await env.accessor.claimTask(`T10${i}`, {
+        sessionId: id,
+        agentId: `agent-${i}`,
+        mode: 'acquire',
+      });
+      // A claim counts as activity.
+      await env.accessor.upsertSingleSession(offline);
+    }
+    for (const text of own) await cli(sessionCommand, 'directive', 'add', text, '--task', 'T001');
+    for (let i = 0; i < others; i++)
+      await captureSessionHolds(env.tempDir, `ses_other_${i}`, {
+        note: long(`STOP: worker hold ${i}, leave the labels alone`),
+      });
+    const view = (await cli(briefingCommand)) as Anchors & { _withheldFetch?: object };
+    expect(Buffer.byteLength(JSON.stringify(view))).toBeLessThanOrEqual(8192);
+    expect(view._withheldFetch).toBeDefined();
+    const { directives, continuation } = view.resume.projectAnchors;
+    const shown = directives?.current.map((row) => row.text) ?? [];
+    expect(shown.slice(0, own.length)).toEqual([...own]);
+    const left = others + own.length - shown.length;
+    expect(directives?.omitted).toEqual({
+      holds: left,
+      others: 0,
+      foreign: left,
+      read: READ,
+      warning: `${left} STOP or HOLD did not fit (${left} from other sessions). Run ${READ} before acting.`,
+    });
+    expect(continuation?.latestNote?.text).toContain(next);
+    expect(view.resume).toMatchObject({ next: 'cleo resume' });
+  }, 60_000);
 });
 
 /** T002 has an open child T010 with a child T011, and a closed child T012 with an open child T013. */
