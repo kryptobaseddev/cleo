@@ -25,6 +25,7 @@ import {
   memoryObserve,
   memoryPatternStore,
 } from '../engine-compat.js';
+import * as graph from '../graph-auto-populate.js';
 import {
   type MemoryOriginReport,
   requireOriginTask,
@@ -245,12 +246,16 @@ describe.each([
     expect(await count()).toBe(1);
   });
 
-  it("leaves the entry's graph node with its full content", async () => {
+  it("writes the entry's full graph node without the store's own background write", async () => {
+    const write = graph.upsertGraphNode;
+    // Only the linker writes explicitly; drop the store's best-effort write of the same node.
+    const upsert = vi
+      .spyOn(graph, 'upsertGraphNode')
+      .mockImplementation(async (...args) => (args[8]?.explicit ? write(...args) : undefined));
     await bindSession('T1');
     const { id } = stored(await store());
-    // Settles the store's own background write of the same node.
-    await new Promise((resolve) => setTimeout(resolve, 100));
     await awaitBackgroundOps();
+    expect(upsert.mock.calls.some((args) => !args[8]?.explicit)).toBe(true);
     const row = await (await getBrainAccessor(env.tempDir)).getPageNode(`${kind}:${id}`);
     expect(row).toMatchObject({
       nodeType: kind,
