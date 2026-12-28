@@ -555,7 +555,7 @@ export function isCiDocumentPath(path: string): boolean {
 }
 
 /** `*`-glob to an anchored regular expression. */
-function globToRegExp(glob: string): RegExp {
+export function globToRegExp(glob: string): RegExp {
   return new RegExp(
     `^${glob
       .split('*')

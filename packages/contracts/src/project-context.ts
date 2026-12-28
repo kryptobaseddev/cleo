@@ -213,6 +213,12 @@ export interface ProjectReleaseContext {
    * and reports a listed environment with no recorded deployment as unknown.
    */
   deployCommands?: Record<string, string>;
+  /**
+   * A stable `cleo release cut` needs a full test run of the commit's tree at
+   * most this many hours old (T16074); a pull request run main took over
+   * counts. The jobs are `evidence.ciChecks.jobs.tests`. Unset: no age limit.
+   */
+  stableFullRunMaxAgeHours?: number;
 }
 
 /** Schema-compliant project context for LLM agent consumption. */

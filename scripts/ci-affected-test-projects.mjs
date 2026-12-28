@@ -6,7 +6,8 @@
  * a changed module (`selectAffectedTestFiles` in core), passed to vitest as
  * file filters. When the graph cannot speak for the change (a non-module file
  * such as a migration, fixture or template, a module no test reaches, or too
- * many files), the package-level selection below runs instead.
+ * many files), the package-level selection below runs instead, or the full suite
+ * when that selection includes core (T16074).
  *
  * Each PR ran all four unit shards over the whole suite (~7,100 tests,
  * 10–17 min a shard), whatever it changed. A PR now runs the projects of the
@@ -62,6 +63,10 @@ export async function selectTests(changed, files, projects) {
     if (sel.mode === 'affected')
       return { mode: 'affected', testFiles: sel.testFiles, reason: sel.reason };
     const fallback = await projects(changed);
+    // T16074: core holds most of the tests, so this selection is nearly the whole
+    // suite. Run all of it: only a full run proves the tree to main.
+    if (fallback.mode === 'affected' && fallback.projects.includes('@cleocode/core'))
+      return { mode: 'full', reason: `file-level: ${sel.reason}; package-level includes core` };
     return { ...fallback, reason: `file-level: ${sel.reason}; package-level: ${fallback.reason}` };
   }
   return projects(changed);

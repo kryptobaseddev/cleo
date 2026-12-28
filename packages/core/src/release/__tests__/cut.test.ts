@@ -493,6 +493,65 @@ describe('releaseCut (T14102)', () => {
     expect(passed.success && passed.data.smoke).toEqual({ receipt, problem: null });
   });
 
+  it('refuses a stable cut without a full test run of its tree in the age limit (T16074)', async () => {
+    write(
+      work,
+      '.cleo/project-context.json',
+      JSON.stringify({
+        release: { stableFullRunMaxAgeHours: 24 },
+        evidence: { ciChecks: { jobs: { tests: ['Unit Tests*'] } } },
+      }),
+    );
+    git(work, 'add', '.cleo/project-context.json');
+    git(work, 'commit', '--quiet', '-m', 'limit the age');
+    const sha = git(work, 'rev-parse', 'HEAD');
+    git(work, 'push', '--quiet', 'origin', 'main');
+    smokeReceipt(sha, true);
+    ttyAnswer = NEXT;
+    const hoursAgo = (h: number) => new Date(Date.now() - h * 3_600_000).toISOString();
+    const cutWith = async (jobs: unknown[], version = NEXT) => {
+      const { runner } = fakeRunner({ [sha]: 'success' });
+      return releaseCut({
+        ...confirmed,
+        version,
+        projectRoot: work,
+        runner: {
+          ...runner,
+          runGh: (args, cwd) => {
+            const path = args.join(' ');
+            if (path.includes('status=success'))
+              return JSON.stringify({ workflow_runs: [{ id: 900, event: 'push' }] });
+            if (path.includes('actions/runs/900/')) return JSON.stringify({ jobs });
+            return runner.runGh(args, cwd);
+          },
+        },
+      });
+    };
+    const shard = (completedAt: string, steps: unknown[] = []) => ({
+      name: 'Unit Tests (shard 1)',
+      status: 'completed',
+      conclusion: 'success',
+      completed_at: completedAt,
+      steps,
+    });
+    const takenOver = (finished: string) => [
+      { name: `Taken over from PR run 7 finished ${finished}`, conclusion: 'success' },
+    ];
+
+    const none = errorOf(await cutWith([]));
+    expect(none.code).toBe('E_RELEASE_NO_GREEN_COMMIT');
+    expect(none.message).toContain('ran the full test suite');
+    expect(errorOf(await cutWith([shard(hoursAgo(25))])).fix).toContain('gh run rerun 900');
+    // A result main took over is as old as the pull request run it came from.
+    expect(errorOf(await cutWith([shard(hoursAgo(1), takenOver(hoursAgo(25)))])).message).toContain(
+      'older than 24 hours',
+    );
+    ttyAnswer = `v${NEXT}-canary.1`;
+    expect((await cutWith([], `${NEXT}-canary.1`)).success).toBe(true);
+    ttyAnswer = NEXT;
+    expect((await cutWith([shard(hoursAgo(1), takenOver(hoursAgo(23)))])).success).toBe(true);
+  });
+
   it('only reports a missing release smoke on a prerelease, and tags it', async () => {
     rmSync(join(work, '.cleo', 'release-smoke'), { recursive: true });
     const { runner } = fakeRunner({ [shas.head]: 'success' });

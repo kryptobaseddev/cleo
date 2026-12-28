@@ -108,6 +108,16 @@ describe('selectTests (T14366)', () => {
     expect(await selectTests(['pnpm-lock.yaml'], files, byPackage)).toMatchObject({ mode: 'full' });
   });
 
+  it('runs the full suite when the package-level selection includes core (T16074)', async () => {
+    const files = () => ({ mode: 'full', reason: 'too many files' });
+    const core = async (changed) =>
+      selectTestProjects(changed, derive, targets(['@cleocode/skills', '@cleocode/core']));
+    expect(await selectTests(['packages/skills/x.md'], files, core)).toEqual({
+      mode: 'full',
+      reason: 'file-level: too many files; package-level includes core',
+    });
+  });
+
   it('never asks the file level about an unreadable or empty diff', async () => {
     const never = () => {
       throw new Error('files must not be asked');
@@ -145,7 +155,7 @@ describe('ci.yml wiring (T13142)', () => {
     const select = steps.find((s) => s.id === 'affected');
     expect(select?.if).toBe("github.event_name == 'pull_request'");
     expect(select?.run).toBe('node scripts/ci-affected-test-projects.mjs HEAD^1 HEAD');
-    expect(steps[0].with?.['fetch-depth']).toBe(2);
+    expect(steps.find((s) => s.uses === 'actions/checkout@v4').with?.['fetch-depth']).toBe(2);
     // It runs after the build output and dependencies are in place, before the tests.
     const at = (pred) => steps.findIndex(pred);
     expect(at((s) => s.id === 'affected')).toBeGreaterThan(

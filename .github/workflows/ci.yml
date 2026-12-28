@@ -137,6 +137,13 @@ jobs:
       # built-CLI gates, native and smoke gates) skips on it; jobs that need
       # `build` skip with it. Lint and admission jobs still run.
       draft: ${{ github.event_name == 'pull_request' && github.event.pull_request.draft && 'true' || 'false' }}
+      # T16074: set on a main push whose tree a pull request run already tested
+      # in full (scripts/ci-reuse-pr-run.mjs). `same_tree_url` names that run;
+      # `reuse_run` is set only when its result is taken over, else both run.
+      same_tree_url: ${{ steps.reuse.outputs.same_tree_url }}
+      reuse_run: ${{ steps.reuse.outputs.run }}
+      reuse_tree: ${{ steps.reuse.outputs.tree }}
+      reuse_finished: ${{ steps.reuse.outputs.finished }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -420,6 +427,27 @@ jobs:
               - 'scripts/packed-install-smoke.mjs'
               - 'scripts/lib/packed-grammars.mjs'
               - 'packages/nexus/src/code/**'
+      # T16074: `gh variable set CI_REUSE_PR_RUN --body on` takes the PR result
+      # over; `off` stops even the lookup; unset runs everything and compares.
+      - name: Look for a PR run that tested this tree in full (T16074)
+        id: reuse
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main' && vars.CI_REUSE_PR_RUN != 'off'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REUSE: ${{ vars.CI_REUSE_PR_RUN }}
+          OUTPUTS: >-
+            {"code":"${{ steps.filter.outputs.code }}",
+            "version_only":"${{ steps.version-only-push.outputs.version_only }}",
+            "scripts":"${{ steps.filter.outputs.scripts }}",
+            "install_deps":"${{ steps.filter.outputs.install_deps }}",
+            "worktree_napi":"${{ steps.filter.outputs.worktree_napi }}",
+            "cant_napi":"${{ steps.filter.outputs.cant_napi }}",
+            "warm_client":"${{ steps.filter.outputs.warm_client }}",
+            "supervisor_smoke":"${{ steps.filter.outputs.supervisor_smoke }}",
+            "skills_depth":"${{ steps.filter.outputs.skills_depth }}",
+            "release_matrix":"${{ steps.filter.outputs.release_matrix }}",
+            "test_matrix":${{ toJSON(steps.platform.outputs.test_matrix) }}}
+        run: node scripts/ci-reuse-pr-run.mjs
       # T14369: per-file test durations from the newest main run, fetched ONCE
       # here so every unit shard splits by the same data (a per-shard fetch
       # could disagree and drop or repeat files). None found: file-count split.
@@ -1621,7 +1649,7 @@ jobs:
   post-build-checks:
     name: Post-build Checks
     needs: [ biome, changes, build ]
-    if: needs.changes.outputs.version_only != 'true' && needs.changes.outputs.draft != 'true'
+    if: needs.changes.outputs.version_only != 'true' && needs.changes.outputs.draft != 'true' && needs.changes.outputs.reuse_run == ''
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
@@ -1861,23 +1889,36 @@ jobs:
     name: Continuity Gate
     needs: [ changes, build ]
     if: >-
+      !cancelled() && (needs.build.result == 'success' || needs.changes.outputs.reuse_run != '') &&
       needs.changes.outputs.version_only != 'true' && needs.changes.outputs.draft != 'true' &&
       (needs.changes.outputs.code == 'true' || needs.changes.outputs.scripts == 'true')
     runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:
+      # T16074: first, so nobody mistakes this job for a fresh run.
+      - name: Taken over from PR run ${{ needs.changes.outputs.reuse_run }} finished ${{ needs.changes.outputs.reuse_finished }}
+        if: needs.changes.outputs.reuse_run != ''
+        shell: bash
+        env:
+          TEXT: no tests run here; taken over from PR run ${{ needs.changes.outputs.same_tree_url }}, tree ${{ needs.changes.outputs.reuse_tree }}
+        run: echo "$TEXT" | tee -a "$GITHUB_STEP_SUMMARY"
       - uses: actions/checkout@v4
+        if: needs.changes.outputs.reuse_run == ''
       - uses: actions/setup-node@v4
+        if: needs.changes.outputs.reuse_run == ''
         with:
           node-version: '24.16.0'
       - uses: pnpm/action-setup@v4
+        if: needs.changes.outputs.reuse_run == ''
         with:
           version: '10.30.0'
           run_install: false
       - name: Get pnpm store directory
+        if: needs.changes.outputs.reuse_run == ''
         id: pnpm-cache
         run: echo "store=$(pnpm store path --silent)" >> $GITHUB_OUTPUT
       - uses: actions/cache@v4
+        if: needs.changes.outputs.reuse_run == ''
         with:
           path: ${{ steps.pnpm-cache.outputs.store }}
           key: ${{ runner.os }}-pnpm-store-${{ hashFiles('**/pnpm-lock.yaml') }}
@@ -1886,13 +1927,17 @@ jobs:
       # Restored BEFORE install, so the file: link to crates/worktree-napi
       # picks up the .node (T9982).
       - uses: actions/download-artifact@v4
+        if: needs.changes.outputs.reuse_run == ''
         with:
           name: build-output-ubuntu-latest
           path: ${{ runner.temp }}/build-output
       - name: Restore shared build output
+        if: needs.changes.outputs.reuse_run == ''
         run: tar -xzf "$RUNNER_TEMP/build-output/build-output.tgz"
       - run: pnpm install --frozen-lockfile
+        if: needs.changes.outputs.reuse_run == ''
       - name: "Continuity Gate (T15656): agents resume and recover on the built CLI"
+        if: needs.changes.outputs.reuse_run == ''
         run: node scripts/lead-recovery-rehearsal.mjs --synthetic
 
   changeset-lint:
@@ -1900,7 +1945,7 @@ jobs:
     # build and the release readiness preflight.
     name: Changeset Lint (T13281)
     needs: [ changes, build ]
-    if: always() && needs.changes.result == 'success' && (needs.build.result == 'success' || needs.build.result == 'skipped')
+    if: always() && needs.changes.result == 'success' && needs.changes.outputs.reuse_run == '' && (needs.build.result == 'success' || needs.build.result == 'skipped')
     runs-on: ubuntu-latest
     timeout-minutes: 25
     steps:
@@ -1994,7 +2039,7 @@ jobs:
     # T14368: not gated on `code`. Post-build Checks and Scripts Tests run on
     # docs-only and scripts-only changes too, and restore this output instead
     # of building themselves.
-    if: needs.changes.outputs.version_only != 'true' && needs.changes.outputs.draft != 'true'
+    if: needs.changes.outputs.version_only != 'true' && needs.changes.outputs.draft != 'true' && needs.changes.outputs.reuse_run == ''
     runs-on: ${{ matrix.os }}
     timeout-minutes: 25
     strategy:
@@ -2138,7 +2183,16 @@ jobs:
     # T14055: floor shards keep their names; Node 26 shards say so.
     name: Unit Tests (${{ matrix.os }}, ${{ matrix.node != '24.16.0' && format('node {0}, ', matrix.node) || '' }}shard ${{ matrix.shard }})
     needs: [ biome, changes, build ]
-    if: needs.changes.outputs.code == 'true' && needs.changes.outputs.version_only != 'true'
+    # T16074: a taken-over result skips `build`; the job then runs no test, it only says so.
+    if: >-
+      !cancelled() && needs.biome.result == 'success' && needs.changes.outputs.code == 'true' &&
+      needs.changes.outputs.version_only != 'true' &&
+      (needs.build.result == 'success' || needs.changes.outputs.reuse_run != '')
+    # `actions: read` fetches a taken-over run's results (T16074); `issues: read` the quarantine.
+    permissions:
+      actions: read
+      contents: read
+      issues: read
     runs-on: ${{ matrix.os }}
     # T12768: retain the existing PR ceilings independently of shard count.
     timeout-minutes: ${{ matrix.os == 'macos-latest' && github.event_name == 'pull_request' && 90 || 55 }}
@@ -2149,23 +2203,45 @@ jobs:
         include: ${{ fromJson(needs.changes.outputs.test_matrix) }}
       fail-fast: false
     steps:
+      # T16074: first, so nobody mistakes this job for a fresh run.
+      - name: Taken over from PR run ${{ needs.changes.outputs.reuse_run }} finished ${{ needs.changes.outputs.reuse_finished }}
+        if: needs.changes.outputs.reuse_run != ''
+        shell: bash
+        env:
+          TEXT: no tests run here; taken over from PR run ${{ needs.changes.outputs.same_tree_url }}, tree ${{ needs.changes.outputs.reuse_tree }}
+        run: echo "$TEXT" | tee -a "$GITHUB_STEP_SUMMARY"
+      # The merge sweep proves typed test gates from main's per-file results and
+      # the next runs split shards by them, so they are taken over as well.
+      - name: Fetch the per-file results of the PR run (T16074)
+        if: needs.changes.outputs.reuse_run != ''
+        uses: actions/download-artifact@v4
+        with:
+          name: test-timings-${{ matrix.os }}-${{ matrix.node }}-${{ matrix.shard }}
+          path: ${{ runner.temp }}
+          run-id: ${{ needs.changes.outputs.reuse_run }}
+          github-token: ${{ github.token }}
       - uses: actions/checkout@v4
+        if: needs.changes.outputs.reuse_run == ''
         with:
           # T13142: a pull_request checks out its merge commit; its first parent
           # is the base tip, so `HEAD^1..HEAD` is exactly the PR's change.
           fetch-depth: 2
       - uses: actions/setup-node@v4
+        if: needs.changes.outputs.reuse_run == ''
         with:
           node-version: ${{ matrix.node }}
       - uses: pnpm/action-setup@v4
+        if: needs.changes.outputs.reuse_run == ''
         with:
           version: '10.30.0'
           run_install: false
       - name: Get pnpm store directory
+        if: needs.changes.outputs.reuse_run == ''
         id: pnpm-cache
         shell: bash
         run: echo "store=$(pnpm store path --silent)" >> $GITHUB_OUTPUT
       - uses: actions/cache@v4
+        if: needs.changes.outputs.reuse_run == ''
         with:
           path: ${{ steps.pnpm-cache.outputs.store }}
           key: ${{ runner.os }}-pnpm-store-${{ hashFiles('**/pnpm-lock.yaml') }}
@@ -2178,16 +2254,21 @@ jobs:
       # (T9982 — the crate's package.json only ships `worktree-napi.*.node`
       # files that exist at install time).
       - uses: actions/download-artifact@v4
+        if: needs.changes.outputs.reuse_run == ''
         with:
           name: build-output-${{ matrix.os }}
           path: ${{ runner.temp }}/build-output
       - name: Restore shared build output
+        if: needs.changes.outputs.reuse_run == ''
         shell: bash
         run: tar -xzf "$RUNNER_TEMP/build-output/build-output.tgz"
       - run: pnpm install --frozen-lockfile
+        if: needs.changes.outputs.reuse_run == ''
       - name: Install ripgrep (required for T1605 callsite-coverage validator)
+        if: needs.changes.outputs.reuse_run == ''
         uses: ./.github/actions/install-ripgrep
       - name: Generate SvelteKit type stubs (required for studio tests)
+        if: needs.changes.outputs.reuse_run == ''
         # packages/studio/tsconfig.json extends .svelte-kit/tsconfig.json which
         # is generated by svelte-kit sync. Previously .svelte-kit/ was tracked in
         # git (inadvertently). After adding it to .gitignore (v2026.4.60), we must
@@ -2207,13 +2288,21 @@ jobs:
         if: github.event_name == 'pull_request'
         shell: bash
         run: node scripts/ci-affected-test-projects.mjs HEAD^1 HEAD
+      # T16074: main reads this step's name from the API: the shard ran every
+      # test of this commit. An affected-only shard skips it.
+      - name: Full suite on ${{ github.sha }}
+        if: needs.changes.outputs.reuse_run == '' && steps.affected.outputs.mode != 'affected'
+        shell: bash
+        run: echo "Full suite on ${{ github.sha }}"
       # T14369: the timings the `changes` job fetched; read by the vitest
       # sequencer (scripts/ci-duration-sequencer.mjs) to split by duration.
       - uses: actions/download-artifact@v4
+        if: needs.changes.outputs.reuse_run == ''
         with:
           name: shard-timings
           path: ${{ runner.temp }}/shard-timings
       - name: Run unit tests (shard ${{ matrix.shard }}/${{ matrix.total }})
+        if: needs.changes.outputs.reuse_run == ''
         shell: bash
         # T14902: the step stops BEFORE the job does. A job killed by its 55-minute
         # timeout lost its log (T14776 shard 6, T14864 shard 2: 55 min, no culprit); a
@@ -2270,9 +2359,10 @@ jobs:
           if-no-files-found: ignore
           # D11216: read only by this run's flaky-quarantine job.
           retention-days: 1
-      # T14369: main's per-file durations, the next runs' shard timings.
+      # T14369: main's per-file durations, the next runs' shard timings. T16074: a
+      # full PR shard uploads them too, for the main run that takes it over.
       - name: Upload test timings (T14369)
-        if: always() && github.ref == 'refs/heads/main' && (github.event_name == 'push' || github.event_name == 'schedule') && matrix.os == 'ubuntu-latest' && matrix.node == '24.16.0'
+        if: always() && ((github.ref == 'refs/heads/main' && (github.event_name == 'push' || github.event_name == 'schedule')) || (github.event_name == 'pull_request' && steps.affected.outputs.mode != 'affected')) && matrix.os == 'ubuntu-latest' && matrix.node == '24.16.0'
         uses: actions/upload-artifact@v4
         with:
           name: test-timings-${{ matrix.os }}-${{ matrix.node }}-${{ matrix.shard }}
@@ -2280,7 +2370,7 @@ jobs:
           if-no-files-found: ignore
           retention-days: 7
       - name: T9170 — schema-warning budget gate (shard ${{ matrix.shard }}/${{ matrix.total }})
-        if: matrix.os == 'ubuntu-latest'
+        if: matrix.os == 'ubuntu-latest' && needs.changes.outputs.reuse_run == ''
         shell: bash
         run: node scripts/check-schema-warning-budget.mjs /tmp/vitest-shard${{ matrix.shard }}.log
 
@@ -2449,7 +2539,7 @@ jobs:
     name: Packed CLI and Studio Artifact
     needs: [ biome, changes ]
     # Includes native and package-manager inputs, even without JavaScript changes.
-    if: (needs.changes.outputs.packaging == 'true' || needs.changes.outputs.code == 'true' || needs.changes.outputs.scripts == 'true' || needs.changes.outputs.workflows == 'true') && needs.changes.outputs.version_only != 'true' && needs.changes.outputs.draft != 'true'
+    if: (needs.changes.outputs.packaging == 'true' || needs.changes.outputs.code == 'true' || needs.changes.outputs.scripts == 'true' || needs.changes.outputs.workflows == 'true') && needs.changes.outputs.version_only != 'true' && needs.changes.outputs.draft != 'true' && needs.changes.outputs.reuse_run == ''
     runs-on: ubuntu-latest
     timeout-minutes: 25
     env:
@@ -2550,7 +2640,7 @@ jobs:
     # second install runs in a toolchain-free image.
     name: Packed CLI Install (linux/arm64)
     needs: [ biome, changes ]
-    if: needs.changes.outputs.install_deps == 'true' && needs.changes.outputs.version_only != 'true' && needs.changes.outputs.draft != 'true'
+    if: needs.changes.outputs.install_deps == 'true' && needs.changes.outputs.version_only != 'true' && needs.changes.outputs.draft != 'true' && needs.changes.outputs.reuse_run == ''
     runs-on: ubuntu-24.04-arm
     timeout-minutes: 30
     env:
@@ -2603,13 +2693,13 @@ jobs:
     # changed.
     name: Worktree NAPI Prebuild Gate (T11127)
     needs: [ changes ]
-    if: needs.changes.outputs.worktree_napi == 'true' && needs.changes.outputs.draft != 'true'
+    if: needs.changes.outputs.worktree_napi == 'true' && needs.changes.outputs.draft != 'true' && needs.changes.outputs.reuse_run == ''
     uses: ./.github/workflows/worktree-napi-prebuild.yml
 
   forge-ts-check:
     name: Documentation Coverage (forge-ts)
     needs: [ biome, changes ]
-    if: needs.changes.outputs.code == 'true' && needs.changes.outputs.version_only != 'true' && needs.changes.outputs.draft != 'true'
+    if: needs.changes.outputs.code == 'true' && needs.changes.outputs.version_only != 'true' && needs.changes.outputs.draft != 'true' && needs.changes.outputs.reuse_run == ''
     runs-on: ubuntu-latest
     # A TIMEOUT concludes the job as `cancelled`, which `continue-on-error`
     # does NOT mask (T11967), and a cancelled job blocks the merge. The job
@@ -2835,12 +2925,12 @@ jobs:
   cant-napi-gate:
     name: cant-napi build
     needs: [ changes ]
-    if: needs.changes.outputs.cant_napi == 'true' && needs.changes.outputs.draft != 'true'
+    if: needs.changes.outputs.cant_napi == 'true' && needs.changes.outputs.draft != 'true' && needs.changes.outputs.reuse_run == ''
     uses: ./.github/workflows/cant-napi-build.yml
 
   warm-prebuild:
     needs: [ changes ]
-    if: needs.changes.outputs.warm_client == 'true' && needs.changes.outputs.draft != 'true' && needs.changes.outputs.version_only != 'true'
+    if: needs.changes.outputs.warm_client == 'true' && needs.changes.outputs.draft != 'true' && needs.changes.outputs.version_only != 'true' && needs.changes.outputs.reuse_run == ''
     uses: ./.github/workflows/cleo-warm-prebuild.yml
 
   # Install the same tarballs on both hosts, with the release's five clients.
@@ -2917,19 +3007,19 @@ jobs:
   cleo-supervisor-smoke-gate:
     name: cleo-supervisor smoke
     needs: [ changes ]
-    if: needs.changes.outputs.supervisor_smoke == 'true' && needs.changes.outputs.draft != 'true'
+    if: needs.changes.outputs.supervisor_smoke == 'true' && needs.changes.outputs.draft != 'true' && needs.changes.outputs.reuse_run == ''
     uses: ./.github/workflows/cleo-supervisor-smoke.yml
 
   skills-depth-gate:
     name: Skills Depth Check
     needs: [ changes ]
-    if: needs.changes.outputs.skills_depth == 'true'
+    if: needs.changes.outputs.skills_depth == 'true' && needs.changes.outputs.reuse_run == ''
     uses: ./.github/workflows/skills-depth-check.yml
 
   release-pipeline-matrix-gate:
     name: Release Pipeline Matrix
     needs: [ changes ]
-    if: needs.changes.outputs.release_matrix == 'true' && needs.changes.outputs.draft != 'true'
+    if: needs.changes.outputs.release_matrix == 'true' && needs.changes.outputs.draft != 'true' && needs.changes.outputs.reuse_run == ''
     uses: ./.github/workflows/release-pipeline-matrix.yml
 
   # ──────────────────────────────────────────────────────────────────────────
@@ -3079,3 +3169,23 @@ jobs:
           fi
 
           echo "All required CI jobs succeeded or were skipped."
+
+      # T16074: until CI_REUSE_PR_RUN is on, main also runs everything on a tree
+      # a pull request run already proved; the two results must agree.
+      - name: Compare with the PR run of the same tree (T16074)
+        if: always() && needs.changes.outputs.same_tree_url != '' && needs.changes.outputs.reuse_run == ''
+        env:
+          MAIN: ${{ job.status }}
+          PR_RUN: ${{ needs.changes.outputs.same_tree_url }}
+          TREE: ${{ needs.changes.outputs.reuse_tree }}
+          CANCELLED: ${{ contains(needs.*.result, 'cancelled') }}
+        run: |
+          if [ "$MAIN" = success ]; then
+            echo "Same result as PR run $PR_RUN on tree $TREE: success." | tee -a "$GITHUB_STEP_SUMMARY"
+          elif [ "$CANCELLED" = true ]; then
+            echo "Not compared with PR run $PR_RUN: this run was cancelled." | tee -a "$GITHUB_STEP_SUMMARY"
+          else
+            echo "Different result: PR run $PR_RUN was green on tree $TREE, this run is not." >> "$GITHUB_STEP_SUMMARY"
+            echo "::error title=PR run and main differ on the same tree::PR run $PR_RUN was green on tree $TREE. Keep CI_REUSE_PR_RUN unset until this is explained."
+            exit 1
+          fi

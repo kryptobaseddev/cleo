@@ -47,6 +47,7 @@ import type {
   MergedCleanupOpts,
   MergedCleanupResult,
 } from '@cleocode/contracts/operations/worktree.js';
+import type { ProjectContext } from '@cleocode/contracts/project-context.js';
 import { parseChangesetDir } from '../changesets/index.js';
 import { getConfigValue } from '../config/registry.js';
 import { scanDocsRot } from '../docs/rot.js';
@@ -56,6 +57,7 @@ import { sweepMergedClosures } from '../tasks/merge-close.js';
 import { cleanupMergedWork } from '../worktree/merged-cleanup.js';
 import { AUTHORIZED_BY_TRAILER, releaseAuthorizationFor } from './authorization.js';
 import { aggregateChangesetsForRelease } from './changesets-aggregator.js';
+import { globToRegExp } from './ci-evidence.js';
 import { newestReachableReleaseTag, writeChangelogSection } from './plan.js';
 import { readRequiredCheckPins, resolveRequiredWorkflows } from './pr-evidence.js';
 import { githubReleaseState } from './release-published.js';
@@ -254,18 +256,22 @@ interface RequiredCheck {
   workflow?: string;
 }
 
+/** The tracked `.cleo/project-context.json` at `ref`, or null when it cannot be read. */
+function trackedContext<T>(runner: ReleaseCutRunner, cwd: string, ref: string): T | null {
+  try {
+    return JSON.parse(runner.runGit(['show', `${ref}:.cleo/project-context.json`], cwd));
+  } catch {
+    return null;
+  }
+}
+
 /**
  * The checks `release.prRequiredWorkflows` requires, with their pins, read from
  * the tracked `.cleo/project-context.json` at `ref`: the tree being released
  * decides what it must pass, not the caller's checkout.
  */
 function requiredChecks(runner: ReleaseCutRunner, cwd: string, ref: string): RequiredCheck[] {
-  let context: Record<string, unknown> | null = null;
-  try {
-    context = JSON.parse(runner.runGit(['show', `${ref}:.cleo/project-context.json`], cwd));
-  } catch {
-    context = null;
-  }
+  const context = trackedContext<Record<string, unknown>>(runner, cwd, ref);
   const pins = readRequiredCheckPins(context);
   return resolveRequiredWorkflows(process.env, context)
     .filter((name) => pins[name]?.event !== 'pull_request')
@@ -358,26 +364,107 @@ function pushRunJobs(
   const run = (listed.workflow_runs ?? []).sort((a, b) => b.id - a.id)[0];
   if (run === undefined) return `no ${file} push run`;
   if (run.status !== 'completed') return run.status;
-  const jobs = new Map<string, string>();
+  return new Map(
+    listRunJobs(runner, cwd, run.id, run.run_attempt).map((job) => [
+      job.name,
+      job.status !== 'completed' ? job.status : (job.conclusion ?? 'none'),
+    ]),
+  );
+}
+
+/** A job of a workflow run, as the GitHub API lists it (fields read here). */
+interface RunJob {
+  name: string;
+  status: string;
+  conclusion: string | null;
+  completed_at?: string | null;
+  steps?: Array<{ name: string; conclusion: string | null }>;
+}
+
+/** The jobs of one attempt of a workflow run (at most 500). */
+function listRunJobs(runner: ReleaseCutRunner, cwd: string, runId: number, attempt = 1): RunJob[] {
+  const jobs: RunJob[] = [];
   for (let page = 1; page <= 5; page++) {
-    const body: {
-      total_count?: number;
-      jobs?: Array<{ name: string; status: string; conclusion: string | null }>;
-    } = JSON.parse(
+    const body: { jobs?: RunJob[] } = JSON.parse(
       runner.runGh(
         [
           'api',
-          `repos/{owner}/{repo}/actions/runs/${run.id}/attempts/${run.run_attempt ?? 1}/jobs?per_page=100&page=${page}`,
+          `repos/{owner}/{repo}/actions/runs/${runId}/attempts/${attempt}/jobs?per_page=100&page=${page}`,
         ],
         cwd,
       ),
     );
-    for (const job of body.jobs ?? []) {
-      jobs.set(job.name, job.status !== 'completed' ? job.status : (job.conclusion ?? 'none'));
-    }
+    jobs.push(...(body.jobs ?? []));
     if ((body.jobs ?? []).length < 100) break;
   }
   return jobs;
+}
+
+/** The step a main CI job runs instead of its tests when it takes over a PR run's result (T16074). */
+const TAKEN_OVER_STEP = /^Taken over from PR run \d+ finished (\S+)$/;
+
+/**
+ * Why no full test run of `sha`'s tree is recent enough for a stable release,
+ * with the way out, or null when one is, or when the project sets no
+ * `release.stableFullRunMaxAgeHours` (T16074). A run counts when every job
+ * `evidence.ciChecks.jobs.tests` names succeeded in it; a main run that took
+ * over a pull request run of the same tree is as old as that run.
+ */
+function staleFullRun(
+  runner: ReleaseCutRunner,
+  cwd: string,
+  sha: string,
+  branch: string,
+  checks: readonly RequiredCheck[],
+): { problem: string; fix: string } | null {
+  const context = trackedContext<Pick<ProjectContext, 'release' | 'evidence'>>(
+    runner,
+    cwd,
+    `origin/${branch}`,
+  );
+  const maxAge = context?.release?.stableFullRunMaxAgeHours;
+  if (maxAge === undefined) return null;
+  const declared = context?.evidence?.ciChecks?.jobs?.tests ?? [];
+  const globs = (Array.isArray(declared) ? declared : declared.push).map(globToRegExp);
+  const workflow = checks.find((check) => check.workflow)?.workflow ?? 'ci.yml';
+  const listed: {
+    workflow_runs?: Array<{ id: number; run_attempt?: number; event: string }>;
+  } = JSON.parse(
+    runner.runGh(
+      [
+        'api',
+        `repos/{owner}/{repo}/actions/workflows/${basename(workflow)}/runs?head_sha=${sha}&branch=${branch}&status=success&per_page=20`,
+      ],
+      cwd,
+    ),
+  );
+  let newest: { id: number; at: number } | null = null;
+  for (const run of listed.workflow_runs ?? []) {
+    if (run.event !== 'push' && run.event !== 'schedule') continue;
+    const jobs = listRunJobs(runner, cwd, run.id, run.run_attempt);
+    const tests = globs.map((glob) => jobs.filter((job) => glob.test(job.name)));
+    if (tests.length === 0 || tests.some((matched) => matched.length === 0)) continue;
+    if (tests.flat().some((job) => job.conclusion !== 'success')) continue;
+    const at = Math.min(
+      ...tests.flat().map((job) => {
+        const taken = (job.steps ?? []).flatMap((step) =>
+          step.conclusion === 'success' ? (TAKEN_OVER_STEP.exec(step.name)?.[1] ?? []) : [],
+        );
+        return Date.parse(taken[0] ?? job.completed_at ?? '');
+      }),
+    );
+    if (Date.now() - at <= maxAge * 3_600_000) return null;
+    if (newest === null || at > newest.at) newest = { id: run.id, at };
+  }
+  if (newest === null)
+    return {
+      problem: `no main run of ${sha} ran the full test suite`,
+      fix: 'Pin a commit whose main run did with --sha <commit>, or cut after the nightly run of this commit',
+    };
+  return {
+    problem: `the last full test run of ${sha} is older than ${maxAge} hours (run ${newest.id})`,
+    fix: `gh run rerun ${newest.id}  (a re-run always tests in full), then re-run the cut when it is green`,
+  };
 }
 
 /** True when `sha` is a first-parent commit of `origin/<branch>` (ADR-099 §2.2). */
@@ -900,6 +987,8 @@ export async function releaseCut(opts: ReleaseCutOptions): Promise<EngineResult<
   const docsRot = scanDocsRot({ projectRoot: cwd });
   const rotFindings = docsRot.stale.length + docsRot.duplicates.length + docsRot.orphans.length;
   const smoke = releaseSmokeCheck([cwd, storeRoot], sha);
+  const fullRun =
+    channelOf(version) === 'latest' ? staleFullRun(runner, cwd, sha, branch, checks) : null;
   const checkoutAtMain =
     runner.runGit(['rev-parse', 'HEAD'], cwd).trim() ===
     runner.runGit(['rev-parse', `origin/${branch}`], cwd).trim();
@@ -926,6 +1015,7 @@ export async function releaseCut(opts: ReleaseCutOptions): Promise<EngineResult<
       ...(rotFindings > 0 && channelOf(version) !== 'latest'
         ? [`Docs rot (does not block a prerelease): ${docsRot.summary}`]
         : []),
+      ...(fullRun ? [`A real cut is refused: ${fullRun.problem}`] : []),
       ...inFlight.map(
         (r) =>
           `release.yml run ${r.runId} for ${r.tag} is still ${r.status}; a real cut waits for it`,
@@ -996,6 +1086,13 @@ export async function releaseCut(opts: ReleaseCutOptions): Promise<EngineResult<
       'Wait for the required checks on the default branch, then re-run',
       { sha, ci: ciNow },
     );
+  }
+
+  // T16074: main may take over a PR's result, so a stable release names its own age limit.
+  if (fullRun !== null) {
+    return refuse(E_RELEASE_NO_GREEN_COMMIT, `Stable release: ${fullRun.problem}`, fullRun.fix, {
+      sha,
+    });
   }
 
   // D11212: a standing authorization, the `release.agentCut` setting (D11221),
