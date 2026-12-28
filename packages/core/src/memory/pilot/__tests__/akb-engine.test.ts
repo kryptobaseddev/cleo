@@ -303,7 +303,7 @@ describe('AKB pilot stores (T16148)', () => {
     db.close();
   });
 
-  it('refuses a database that has a -wal without opening it', async () => {
+  it('refuses a database whose -wal is not empty without opening it', async () => {
     const source = join(tempDir(), 'cleo.db');
     foreignDb(source, undefined, 'wal');
     const db = new DatabaseSync(source);
@@ -316,6 +316,19 @@ describe('AKB pilot stores (T16148)', () => {
     await expect(openStore(path)).rejects.toThrow('was not opened');
     await expect(openStore(path, { readOnly: true })).rejects.toThrow('was not opened');
     expect(state()).toEqual(before);
+  });
+
+  it('opens a store again beside the empty -wal that a reader may leave', async () => {
+    const path = join(folder, 'again.db');
+    const store = await openStore(path);
+    await store.submit(actor, { ops: [heron], reason: 'Synthetic test' });
+    await store.close();
+    writeFileSync(`${path}-wal`, '');
+    for (const _ of ['first', 'second']) {
+      const reader = await openStore(path, { readOnly: true });
+      expect((await reader.get(actor, 'notes.heron'))?.rev).toBe(1);
+      await reader.close();
+    }
   });
 
   it('refuses a pilot folder that is a link and makes nothing behind it', async () => {

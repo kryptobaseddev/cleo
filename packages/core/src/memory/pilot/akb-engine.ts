@@ -179,9 +179,10 @@ async function openStore(
   const { file, exists } = locateStore(home, path, readOnly);
   if (exists) {
     // An immutable open leaves no files behind, but does not see what is in a -wal.
-    if (lstatSync(`${file}-wal`, { throwIfNoEntry: false })) {
+    // A reader may leave an empty one, which holds nothing to miss.
+    if (lstatSync(`${file}-wal`, { throwIfNoEntry: false })?.size) {
       throw new Error(
-        `${file} was not opened: it is in use or was not closed, as ${file}-wal exists.`,
+        `${file} was not opened: it is in use or was not closed, as ${file}-wal is not empty.`,
       );
     }
     const snapshot = openCleoDbImmutable(file);
