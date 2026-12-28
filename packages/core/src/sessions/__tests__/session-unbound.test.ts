@@ -161,6 +161,50 @@ describe('unbound callers (T12500)', () => {
     expect(await statusOf(sessionB)).toBe('active');
   });
 
+  it('T16178: the fix names the way back first, and never a session whose program runs', async () => {
+    const { readProcessEntry } = await import('../terminal-identity.js');
+    const runIn = (id: string, conversation: string, pid: number, startedAt = 'gone') =>
+      bindTerminalToSession(id, tempDir, [
+        {
+          key: `harness:claude:${pid}@${startedAt}|env:CLAUDE_CODE_SESSION_ID=${conversation}`,
+          source: 'process',
+          kind: 'harness',
+        },
+      ]);
+    const fixes = () =>
+      inTerminal(TERMINAL_C, async () => {
+        const write = await requireBoundSession('test', tempDir).catch((e: CleoError) => e);
+        const status = await sessionStatus(tempDir);
+        return [(write as CleoError).fix, (status.data as { fix?: string }).fix];
+      });
+    const own = 'To work in a session of your own';
+
+    const live = await inTerminal(TERMINAL_A, () =>
+      startSession(tempDir, { scope: 'global', name: 'live' }),
+    );
+    await runIn(live.id, 'claude-aaaa', process.pid, readProcessEntry(process.pid)?.startedAt);
+    for (const fix of await fixes()) {
+      expect(fix?.startsWith(own)).toBe(true);
+      expect(fix).not.toContain(live.id);
+    }
+    const gone = await inTerminal({ CLAUDE_CODE_SESSION_ID: 'claude-gone' }, () =>
+      startSession(tempDir, { scope: 'global', name: 'gone' }),
+    );
+    await runIn(gone.id, 'claude-gone', 999_999_999);
+    for (const fix of await fixes()) {
+      // One plain command, before any advice to start another session.
+      expect(/'([^']+)'/.exec(fix ?? '')?.[1]).toBe(`cleo session resume ${gone.id}`);
+      expect(fix).toContain('cleo session start');
+      expect(fix).not.toContain(live.id);
+    }
+    await startIn({ TERM_SESSION_ID: 'w0t1p0:QUIET' }, 'quiet');
+    // The write already names the one session proven gone; the status names the list of both.
+    expect((await fixes()).map((fix) => /'([^']+)'/.exec(fix ?? '')?.[1])).toEqual([
+      `cleo session resume ${gone.id}`,
+      'cleo session list --status active',
+    ]);
+  });
+
   it('decisions from an unbound terminal are refused, not filed under the newest session', async () => {
     await startIn(TERMINAL_A, 'agent-a');
     await startIn(TERMINAL_B, 'agent-b');

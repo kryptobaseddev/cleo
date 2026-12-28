@@ -74,7 +74,7 @@ export async function sessionStatus(
         overrideCount: 0,
         unbound: true as const,
         ...((await hasActiveSession(projectRoot)) && { otherSessionActive: true as const }),
-        fix: sessionUnboundFix(),
+        fix: await sessionUnboundFix(projectRoot),
       });
     }
     // T11345 — read the per-session focus_state key for the resolved session.

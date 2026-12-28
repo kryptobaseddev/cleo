@@ -1091,7 +1091,7 @@ export async function sessionEnd(
         const ambiguous = resolveTerminalKeys().find((k) => k.kind === 'ambiguous');
         if (ambiguous) await refuseAmbiguousHarness(ambiguous, projectRoot);
         return engineError('E_SESSION_UNBOUND', sessionUnboundMessage('end the session'), {
-          fix: sessionUnboundFix(),
+          fix: await sessionUnboundFix(projectRoot),
           alternatives: [...SESSION_UNBOUND_ALTERNATIVES],
         });
       }
@@ -1835,7 +1835,7 @@ export async function sessionRecordDecision(
       const bound = await resolveBoundSession(projectRoot);
       if (!bound && (await hasActiveSession(projectRoot))) {
         return engineError('E_SESSION_UNBOUND', sessionUnboundMessage('record the decision'), {
-          fix: sessionUnboundFix(),
+          fix: await sessionUnboundFix(projectRoot),
           alternatives: [...SESSION_UNBOUND_ALTERNATIVES],
         });
       }

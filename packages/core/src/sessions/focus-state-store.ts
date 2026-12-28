@@ -354,7 +354,7 @@ export async function requireFocusSessionId(operation: string, cwd?: string): Pr
   const { resolveTerminalKeys } = await import('./terminal-identity.js');
   const stableTerminal = resolveTerminalKeys().some((k) => k.kind !== 'ppid');
   throw new CleoError(ExitCode.SESSION_UNBOUND, focusUnboundMessage(operation, stableTerminal), {
-    fix: sessionUnboundFix(),
+    fix: await sessionUnboundFix(cwd),
     alternatives: [...SESSION_UNBOUND_ALTERNATIVES],
   });
 }
