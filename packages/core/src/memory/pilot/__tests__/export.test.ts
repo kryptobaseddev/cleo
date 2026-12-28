@@ -18,8 +18,9 @@ import {
   writeFileSync,
 } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
+import { inspect } from 'node:util';
 import type { TableScope } from '@cleocode/contracts';
 import type {
   MemoryExportReport,
@@ -82,14 +83,11 @@ function tableOf(report: MemoryExportReport, name: string): MemoryTableDigest {
   return found;
 }
 
-/** The tables whose count or digest differ. */
+/** The tables whose count or digest differ, over all rows or over the carried ones. */
 function changed(before: MemoryExportReport, after: MemoryExportReport): string[] {
   expect(after.tables.map(({ table }) => table)).toEqual(before.tables.map(({ table }) => table));
   return before.tables
-    .filter(({ table, rows, digest }) => {
-      const now = tableOf(after, table);
-      return now.rows !== rows || now.digest !== digest;
-    })
+    .filter((was) => JSON.stringify(tableOf(after, was.table)) !== JSON.stringify(was))
     .map(({ table }) => table);
 }
 
@@ -185,7 +183,15 @@ describe('what is exported', () => {
     expect(changed(before, after)).toEqual(['brain_page_edges']);
     const [was, now] = [before, after].map((report) => tableOf(report, 'brain_page_edges'));
     expect(now?.carried).toEqual(was?.carried);
+    expect(now?.digest).not.toBe(was?.digest);
     expect(was?.carried?.rows).toBeLessThan(was?.rows ?? 0);
+
+    // A carried edge moves both digests.
+    change(path, "UPDATE brain_page_edges SET weight = 0.123 WHERE edge_type = 'supersedes'");
+    const later = tableOf(exportMemoryTables(path, 'project'), 'brain_page_edges');
+    expect(later.digest).not.toBe(now?.digest);
+    expect(later.carried?.digest).not.toBe(now?.carried?.digest);
+    expect(later.carried?.rows).toBe(now?.carried?.rows);
     expect(tableOf(before, 'brain_transcript_events').carried).toBeNull();
   });
 
@@ -196,10 +202,40 @@ describe('what is exported', () => {
       table: 'brain_invented',
       reason: 'has no plan, and no rows',
     });
-    change(path, "INSERT INTO brain_invented VALUES ('x'); DROP TABLE brain_sticky_tags");
-    expect(() => exportMemoryTables(path, 'project')).toThrow(
+    change(path, "INSERT INTO brain_invented VALUES ('secret'); DROP TABLE brain_sticky_tags");
+    let error: unknown;
+    try {
+      exportMemoryTables(path, 'project');
+    } catch (caught) {
+      error = caught;
+    }
+    expect(String(error)).toMatch(
       /brain_invented holds rows and has no plan; brain_sticky_tags is planned and missing/,
     );
+    // Names only: no text of any row, in the message or beside it.
+    expect(inspect(error, { depth: null, showHidden: true })).not.toContain('secret');
+  });
+
+  it('names a table without a plan that cannot be read', () => {
+    const path = copyOf('project');
+    change(path, 'CREATE VIRTUAL TABLE brain_invented USING fts5(x)');
+    // The same length, so the file stays whole; no such module exists.
+    const file = readFileSync(path, 'latin1');
+    expect(file).toContain('brain_invented USING fts5(x)');
+    const broken = file.replaceAll('invented USING fts5(x)', 'invented USING nope(x)');
+    writeFileSync(path, broken, 'latin1');
+    expect(() => exportMemoryTables(path, 'project')).toThrow(
+      /brain_invented cannot be read and has no plan/,
+    );
+  });
+
+  it('leaves out the statistics of ANALYZE by name', () => {
+    const path = copyOf('project');
+    const before = exportMemoryTables(path, 'project');
+    change(path, 'ANALYZE brain_decisions');
+    const after = exportMemoryTables(path, 'project');
+    expect(after.leftOut.map(({ table }) => table)).toContain('sqlite_stat1');
+    expect(changed(before, after)).toEqual([]);
   });
 });
 
@@ -209,6 +245,22 @@ describe('the digest', () => {
     const before = exportMemoryTables(path, 'project');
     reversed(path, 'brain_memory_links');
     expect(changed(before, exportMemoryTables(path, 'project'))).toEqual([]);
+  });
+
+  it('counts duplicate rows, in a table without a primary key', () => {
+    const path = copyOf('project');
+    reversed(path, 'brain_memory_links');
+    const links = (): MemoryTableDigest =>
+      tableOf(exportMemoryTables(path, 'project'), 'brain_memory_links');
+    const copyOne = 'INSERT INTO brain_memory_links SELECT * FROM brain_memory_links LIMIT 1';
+    const seen = [links()];
+    for (let i = 0; i < 2; i++) {
+      change(path, copyOne);
+      seen.push(links());
+    }
+    const [first] = seen;
+    expect(seen.map(({ rows }) => rows - (first?.rows ?? 0))).toEqual([0, 1, 2]);
+    expect(new Set(seen.map(({ digest }) => digest)).size).toBe(3);
   });
 
   it('tells apart values that look alike', () => {
@@ -259,7 +311,12 @@ describe('the digest', () => {
       const path = copyOf(scope);
       const before = exportMemoryTables(path, scope);
       change(path, sql);
-      expect(changed(before, exportMemoryTables(path, scope)), sql).toEqual(tables);
+      const after = exportMemoryTables(path, scope);
+      expect(changed(before, after), sql).toEqual(tables);
+      for (const table of tables) {
+        const digests = [before, after].map((report) => tableOf(report, table).carried?.digest);
+        expect(new Set(digests).size, sql).toBe(2);
+      }
     }
   });
 });
@@ -284,6 +341,29 @@ describe('the source', () => {
     } finally {
       writer.close();
     }
+  });
+
+  it('stays byte-identical when the export is its only connection', () => {
+    const path = copyOf('project');
+    const before = exportMemoryTables(path, 'project');
+    const alone = join(emptyDir(), 'cleo.db');
+    const files = [alone, `${alone}-wal`];
+    const writer = new DatabaseSync(path);
+    try {
+      writer.exec('PRAGMA wal_autocheckpoint = 0');
+      writer.exec("UPDATE brain_sticky_notes SET content = 'only in the log'");
+      copyFileSync(path, alone);
+      copyFileSync(`${path}-wal`, `${alone}-wal`);
+    } finally {
+      writer.close();
+    }
+    const bytes = files.map((file) => readFileSync(file));
+    // The last connection to close moves the log into the store, unless it is read-only.
+    const after = exportMemoryTables(alone, 'project');
+    expect(changed(before, after)).toEqual(['brain_sticky_notes']);
+    files.forEach((file, i) => {
+      expect(readFileSync(file).equals(bytes[i] ?? Buffer.alloc(0)), file).toBe(true);
+    });
   });
 
   it('is read as of one moment while another process commits', () => {
@@ -318,6 +398,7 @@ describe('the rows file', () => {
   it('holds the carried rows only, for its owner only', () => {
     const rowsPath = join(emptyDir(), 'rows.jsonl');
     const report = exportMemoryTables(stores.paths.project, 'project', { rowsPath });
+    expect(readdirSync(dirname(rowsPath))).toEqual(['rows.jsonl']);
     if (process.platform !== 'win32') expect(statSync(rowsPath).mode & 0o777).toBe(0o600);
     const lines = readFileSync(rowsPath, 'utf8').trimEnd().split('\n');
     const rows = lines.map(
@@ -344,6 +425,7 @@ describe('the rows file', () => {
     writeFileSync(taken, 'mine');
     expect(run(taken)).toThrow(/EEXIST/);
     expect(readFileSync(taken, 'utf8')).toBe('mine');
+    expect(readdirSync(dirname(taken))).toEqual(['taken']);
 
     const dir = emptyDir();
     during.table = 'brain_decisions';

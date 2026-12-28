@@ -4,8 +4,12 @@
  *
  * The store is opened read-only and read in one transaction, so every table
  * comes from the same moment while another process writes, and what is still in
- * the write-ahead log is included. SQLite may create its `-wal` and `-shm`
- * files beside a store that has none; the store file itself is never changed.
+ * the write-ahead log is included. The store file and a `-wal` that holds rows
+ * are never changed. SQLite does mark its reads in an existing `-shm`, and may
+ * create both files beside a store that has none and leave them behind.
+ *
+ * Digests are not salted: whoever can guess a row can check the guess. So a
+ * report about private tables is itself private.
  *
  * The table plan says what is read. Derived tables and search indexes are left
  * out and named, and so is every column the replication registry strips as
@@ -18,7 +22,7 @@
  * @module memory/pilot/export
  */
 
-import { closeSync, openSync, realpathSync, unlinkSync, writeFileSync } from 'node:fs';
+import { closeSync, linkSync, openSync, realpathSync, unlinkSync, writeFileSync } from 'node:fs';
 import { basename, dirname, join, resolve } from 'node:path';
 import type { DatabaseSync } from 'node:sqlite';
 import type { TableScope } from '@cleocode/contracts';
@@ -64,6 +68,15 @@ function strippedColumns(scope: TableScope, table: string): MemoryLeftOut[] {
     .map(({ column, reason }) => ({ table, column, reason }));
 }
 
+/** Whether a table holds a row; `null` if unreadable, as a virtual table without its module. */
+function holdsRows(db: DatabaseSync, table: string): boolean | null {
+  try {
+    return db.prepare(`SELECT 1 FROM ${q(table)} LIMIT 1`).get() !== undefined;
+  } catch {
+    return null;
+  }
+}
+
 /** Which tables to read, and what is left out. Throws when the store and the plan disagree. */
 function planExport(
   db: DatabaseSync,
@@ -77,12 +90,12 @@ function planExport(
   const wrong: string[] = [];
   for (const { name, sql } of found) {
     const plan = memoryTablePlan(scope, name);
-    if (!plan) {
-      if (db.prepare(`SELECT 1 FROM ${q(name)} LIMIT 1`).get()) {
-        wrong.push(`${name} holds rows and has no plan`);
-      } else {
-        leftOut.push({ table: name, reason: 'has no plan, and no rows' });
-      }
+    if (/^sqlite_stat\d$/.test(name)) {
+      leftOut.push({ table: name, reason: 'statistics that ANALYZE keeps for the query planner' });
+    } else if (!plan) {
+      const rows = holdsRows(db, name);
+      if (rows === false) leftOut.push({ table: name, reason: 'has no plan, and no rows' });
+      else wrong.push(`${name} ${rows ? 'holds rows' : 'cannot be read'} and has no plan`);
     } else if (plan.dates === null) {
       // Another domain owns it: nothing to read, and nothing left out.
     } else if (plan.home === 'derived') {
@@ -166,8 +179,12 @@ function rowLine(table: string, cells: readonly Cell[]): string {
   return `${JSON.stringify({ table, cells: Object.fromEntries(row) })}\n`;
 }
 
-/** Create the rows file, for its owner only. Never replaces a file or follows a link to one. */
-function createRowsFile(path: string): { path: string; fd: number } {
+/**
+ * Create the rows file, for its owner only, under a temporary name beside its
+ * own. A killed process leaves that `.partial` file, private rows included, and
+ * the next export to the same path refuses until someone removes it.
+ */
+function createRowsFile(path: string): { path: string; partial: string; fd: number } {
   const full = resolve(path);
   const real = join(realpathSync(dirname(full)), basename(full));
   const repository = gitRootOf(dirname(real));
@@ -178,7 +195,8 @@ function createRowsFile(path: string): { path: string; fd: number } {
       { fix: 'Pass a path outside every git repository.' },
     );
   }
-  return { path: real, fd: openSync(real, 'wx', 0o600) };
+  const partial = `${real}.partial`;
+  return { path: real, partial, fd: openSync(partial, 'wx', 0o600) };
 }
 
 const rowSet = (digests: readonly string[]): MemoryRowSet => ({
@@ -197,8 +215,8 @@ const rowSet = (digests: readonly string[]): MemoryRowSet => ({
  * @param options - `rowsPath` also writes the carried rows there as JSON lines,
  *   readable by the owner only. They hold private text. Rows that stay in
  *   SQLite are never written.
- * @returns The digests, and everything they do not cover.
- * @throws {CleoError} When a table holds rows and has no plan, when a planned
+ * @returns The digests, and everything they do not cover. Private: see the module.
+ * @throws {CleoError} When a table without a plan holds rows or cannot be read, when a planned
  *   table is missing, or when `rowsPath` lies in a git repository.
  * @example
  * ```ts
@@ -213,8 +231,7 @@ export function exportMemoryTables(
   options: { readonly rowsPath?: string } = {},
 ): MemoryExportReport {
   const snapshot = openCleoDbSnapshot(storePath);
-  let file: { path: string; fd: number } | undefined;
-  let done = false;
+  let file: ReturnType<typeof createRowsFile> | undefined;
   try {
     const { db } = snapshot;
     // The first read fixes the moment; closing the handle ends the transaction.
@@ -242,13 +259,14 @@ export function exportMemoryTables(
       }
       return { table, ...rowSet(all), carried: plan.home === 'carried' ? rowSet(carried) : null };
     });
-    done = true;
+    // Unlike a rename, a link never replaces a file that is already there.
+    if (file) linkSync(file.partial, file.path);
     return { scope, tables, leftOut };
   } finally {
     snapshot.close();
     if (file) {
       closeSync(file.fd);
-      if (!done) unlinkSync(file.path);
+      unlinkSync(file.partial);
     }
   }
 }
