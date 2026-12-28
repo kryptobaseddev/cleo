@@ -130,7 +130,9 @@ describe('an end killed before it committed (T16277)', () => {
       expect(failed).toEqual([]);
       expect(closed.map((o) => o.sessionId)).toEqual([KILLED]);
       const briefing = await computeBriefing(env.tempDir);
-      expect(briefing.lastSession?.handoff.note).toBe('KILLED NOTE');
+      expect(briefing.lastSession?.handoff.note).toMatch(
+        new RegExp(`^\\[recovered from ${KILLED}, end interrupted \\S+Z\\] KILLED NOTE$`),
+      );
       expect(await env.accessor.getMetaValue(key)).toBeNull();
       expect((await closeOrphan()).closed).toEqual([]);
     },
@@ -151,7 +153,9 @@ describe('an end killed before it committed (T16277)', () => {
 
     const briefing = await computeBriefing(env.tempDir);
     expect(briefing.lastSession?.handoff.note).toBe('NEW NOTE');
-    expect(briefing.projectHandoff?.workstreams.map((w) => w.note)).toContain('OLD NOTE');
+    expect(briefing.projectHandoff?.workstreams.map((w) => w.note)).toContainEqual(
+      expect.stringMatching(/^\[recovered from .+ OLD NOTE$/),
+    );
   });
 
   it('keeps the derived steps beside a note saved by an older CLEO', async () => {
@@ -159,7 +163,7 @@ describe('an end killed before it committed (T16277)', () => {
     await savedOnly({ inputs: { note: 'JUST A NOTE' } });
     await closeOrphan();
     const handoff = await handoffOf(KILLED);
-    expect(handoff.note).toBe('JUST A NOTE');
+    expect(handoff.note).toMatch(/\] JUST A NOTE$/);
     expect(handoff.generatedContinuation).toBe(true);
   });
 
@@ -172,6 +176,7 @@ describe('an end killed before it committed (T16277)', () => {
     const { closed } = await closeOrphan();
     const handoff = await handoffOf(KILLED);
     expect(handoff.nextAction).toBe('Ship it');
+    expect(handoff.note).toContain(`[recovered from ${KILLED}, `);
     expect(handoff.generatedContinuation).toBeUndefined();
     expect(closed[0]?.continuation).toEqual(handoff.continuation);
   });
@@ -184,7 +189,7 @@ describe('an end killed before it committed (T16277)', () => {
     });
     await closeOrphan();
     const handoff = await handoffOf(KILLED);
-    expect(handoff.note).toBe('STILL TOLD');
+    expect(handoff.note).toMatch(/\] STILL TOLD$/);
     expect(handoff.nextAction).toContain('continue T001');
     expect(handoff.generatedContinuation).toBe(true);
   });
@@ -203,6 +208,6 @@ describe('an end killed before it committed (T16277)', () => {
       savedAt: new Date(Date.now() + MINUTE).toISOString(),
     });
     expect((await closeOrphan()).failed).toEqual([]);
-    expect((await handoffOf(KILLED)).note).toBe('LATER');
+    expect((await handoffOf(KILLED)).note).toMatch(/\] LATER$/);
   });
 });

@@ -650,7 +650,7 @@ function logFirstHandoff(db: SessionDb, sessionId: string, handoffJson: string):
  * holds become standing directives and the saved copy goes, so it is used once.
  *
  * @param sessionId - The session being closed.
- * @param inputs - The instructions the end was given.
+ * @param inputs - The instructions the end was given, marked by `markRecoveredEnd`.
  * @param handoffJson - The handoff that carries them.
  * @param cwd - Project root.
  * @task T16277

@@ -37,6 +37,7 @@ import type {
   ResumeUnknownHolders,
   Session,
   SessionContinuation,
+  SessionEndInputs,
   TaskClaim,
 } from '@cleocode/contracts';
 import type { SQL } from 'drizzle-orm';
@@ -877,12 +878,14 @@ async function closeOrphans(
     let handoffJson: string | null = null;
     let handoffError: string | null = null;
     let uncommitted: UncommittedSessionEnd | null = null;
+    let given: SessionEndInputs | null = null;
     try {
       // The handoff a clean `session end` would compute, with the derived
       // continuation as its next action, plus the orphan marker.
-      const { computeHandoff } = await import('./handoff.js');
+      const { computeHandoff, markRecoveredEnd } = await import('./handoff.js');
       uncommitted = await readUncommittedEnd(session, projectRoot);
-      const given = uncommitted?.inputs;
+      if (uncommitted)
+        given = markRecoveredEnd(uncommitted.inputs, session.id, uncommitted.savedAt);
       // Steps the agent gave replace the derived ones, unless it worked on after a refused
       // end: then they are old. A note stands beside the derived ones.
       const derived =
@@ -935,8 +938,7 @@ async function closeOrphans(
         if (saved?.json !== uncommitted?.json) return false;
         if (handoffJson !== null) {
           try {
-            if (uncommitted)
-              await commitUncommittedEnd(session.id, uncommitted.inputs, handoffJson, projectRoot);
+            if (given) await commitUncommittedEnd(session.id, given, handoffJson, projectRoot);
             else await insertHandoffEntry(session.id, handoffJson, projectRoot, 'locked');
           } catch (err) {
             handoffError = err instanceof Error ? err.message : String(err);
