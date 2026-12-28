@@ -362,6 +362,14 @@ function replay(root) {
     served: [],
     evidence: result.error?.code,
   });
+  /** What a word of replaced decisions finds now. It must find them in the past, or nothing is shown. */
+  const oldWord = (now, past, replaced) => {
+    const found = replaced.every((text) => past.served.includes(text));
+    const right = now.served.every((text) => text === inputs.replacement.decision);
+    let action = right ? 'replacement or nothing' : 'something else';
+    if (!found) action = 'the word does not find the past';
+    return { ...now, action, evidence: `now: ${now.served.join(' | ') || 'nothing'}` };
+  };
   const get = (id) => ['memoryDecisionGet', { id }];
   const fetch = (...ids) => ['memoryFetch', { ids }];
   const find = (query, includeHistory) => ['memoryFind', { query, compact: true, includeHistory }];
@@ -431,14 +439,7 @@ function replay(root) {
       'history-second': fetched(all, before('D003')),
       'history-first': fetched(all, before(before('D003'))),
       'search-new': hits(fresh),
-      // The same word must find them in the history, or an empty answer would say nothing.
-      'search-old': {
-        ...hits(old),
-        action: `${hits(old).action} now, ${history.result.data?.results
-          .map(({ id }) => id)
-          .sort()
-          .join(' ')} in history`,
-      },
+      'search-old': oldWord(hits(old), hits(history), REPLACED),
       'trace-author': {
         ...row(third),
         action: `recorded by ${third.result.data?.recorder.agentId}`,
@@ -498,6 +499,11 @@ function replay(root) {
     });
   });
   attempt(() => {
+    // Still the first export, in which the word finds the decision that was current then.
+    const [before] = run('east', 'read', {
+      ...last,
+      asks: [{ audience: 'personal', word: inputs.old_word }],
+    });
     run('east', 'exportStore', { ...last, device, kill: true });
     const standing = run('east', 'state', last);
     const audience = 'internal';
@@ -543,7 +549,7 @@ function replay(root) {
       'history-second': atSecond,
       'history-first': atFirst,
       'search-new': fresh,
-      'search-old': { ...old, evidence: `served: ${old.served.join(' | ')}` },
+      'search-old': oldWord(old, before, [inputs.east.decision]),
       absent: none,
       'other-project': both(west, westHit),
       'forbidden-audience': both(open, openHit),

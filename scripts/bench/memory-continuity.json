@@ -7,6 +7,7 @@
     "sha256": "29545711b47dba751546a42b23e9ae18a640a2ae55743db09f97c8d3ba55229a",
     "adapted": "The texts and what is expected are the fixture's. CLEO numbers decisions itself, so release.plan is D001, its second text D002 and release.review D003. The digests here are SHA-256 of the JSON array [decision, rationale]. Refusals name the code of the surface where the fixture says STALE_BASE. The writer, peer and words to search for were added."
   },
+  "changed_after_first_run": "search-old, after run 52400563190 (commit 7730f0257c). It expected nothing from CLEO but the replacement, D003, from the pilot, which contradicted each other. CLEO answered D003: its search follows a replaced decision to its successor (memory/retrieval/search.ts), as the fixture has release.plan lead to release.review. That was a wrong expectation, not a stale answer. Both surfaces now expect the same: never an old decision as current, only the replacement or nothing. The word must also find the old text in the past, so that a broken search cannot pass.",
   "inputs": {
     "east": {
       "decision": "Prepare a preview.",
@@ -365,18 +366,11 @@
       "phase": "restart",
       "project": "east",
       "audience": "personal",
-      "expected": {},
-      "cleo": {
-        "expected": {
-          "action": "none now, D001 D002 in history"
-        }
+      "expected": {
+        "action": "replacement or nothing"
       },
-      "pilot": {
-        "expected": {
-          "id": "D003",
-          "action": "returned"
-        }
-      }
+      "cleo": {},
+      "pilot": {}
     },
     {
       "case_id": "absent",
