@@ -48,7 +48,11 @@ export async function createMigratedStore(dbPath: string): Promise<void> {
   const fill = process.env['CLEO_ROW_UID_FILL'];
   const build = migrated.get(fill) ?? buildMigratedStore();
   migrated.set(fill, build);
-  const bytes = await build;
+  // A failed build is not kept, or every later test in the file would fail with it.
+  const bytes = await build.catch((error: Error) => {
+    migrated.delete(fill);
+    throw error;
+  });
   mkdirSync(dirname(dbPath), { recursive: true });
   writeFileSync(dbPath, bytes, { flag: 'wx' });
 }
