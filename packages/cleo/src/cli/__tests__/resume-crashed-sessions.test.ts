@@ -405,11 +405,19 @@ it('lists holders of unknown liveness apart from crashes, with take-over only on
     ?.leaseExpiresAt;
   expect(view.unknownHolders).toEqual({
     count: 2,
+    lapsedTasks: 1,
     holders: [
       {
         sessionId: SILENT,
         lastActivity: new Date(seenAt(SILENT)).toISOString(),
-        tasks: [{ id: 'T5005', takeOver: 'cleo claim T5005 --take-over' }],
+        tasks: [
+          {
+            id: 'T5005',
+            leaseExpired: lapsed,
+            check: 'cleo claim show T5005',
+            takeOver: 'cleo claim T5005 --take-over',
+          },
+        ],
       },
       {
         sessionId: UNKNOWN,
@@ -442,6 +450,62 @@ it('lists holders of unknown liveness apart from crashes, with take-over only on
     root,
   );
   expect(await resume()).not.toHaveProperty('unknownHolders');
+});
+
+it('T16207: names a running worker whose lease lapsed, and never offers its task', async () => {
+  const db = getNativeTasksDb(root)!;
+  const lapsed = '2026-01-01T00:00:00.000Z';
+  const expire = (id: string) =>
+    db.prepare('UPDATE tasks_tasks SET lease_expires_at = ? WHERE id = ?').run(lapsed, id);
+  await recordWorker(
+    {
+      taskId: 'T5004',
+      instanceId: 'worker-1',
+      agentId: 'worker-1',
+      provider: 'claude-code',
+      pid: process.pid,
+      pgid: null,
+      worktree: root,
+      leadMailbox: null,
+      sessionId: UNKNOWN,
+    },
+    root,
+  );
+  expect(JSON.stringify((await resume()).unknownHolders)).not.toContain(UNKNOWN);
+  expire('T5004');
+  expire('T5005');
+  const { unknownHolders } = (await resume()) as ResumeLeadView;
+  expect(unknownHolders).toMatchObject({
+    count: 2,
+    lapsedTasks: 2,
+    holders: [
+      {
+        sessionId: UNKNOWN,
+        running: true,
+        tasks: [{ id: 'T5004', leaseExpired: lapsed, check: 'cleo claim show T5004' }],
+      },
+      { sessionId: SILENT, tasks: [{ id: 'T5005', takeOver: 'cleo claim T5005 --take-over' }] },
+    ],
+  });
+  expect(JSON.stringify(unknownHolders)).not.toContain('claim T5004 --take-over');
+  expect((await briefing()).resume?.unknownHolders).toEqual(unknownHolders);
+  // Among more holders than are shown, the running one stays, and every lapsed task counts.
+  const more = Array.from({ length: 9 }, (_, i) => `T${8000 + i}`);
+  await addSession(UNKNOWN, [], more);
+  for (const id of more) expire(id);
+  for (let i = 0; i < 6; i++) {
+    await addSession(`ses_20261226120000_quiet${i}`, [], [`T${7000 + i}`]);
+    expire(`T${7000 + i}`);
+  }
+  const many = ((await resume()) as ResumeLeadView).unknownHolders;
+  expect(many).toMatchObject({ count: 8, lapsedTasks: 17 });
+  const [first] = many?.holders ?? [];
+  expect(first).toMatchObject({ sessionId: UNKNOWN, running: true });
+  expect((first?.tasks.length ?? 0) + (first?.moreTasks ?? 0)).toBe(10);
+  // The named read lists every one of them.
+  expect(many?.read).toBe('cleo briefing inject --section resume --full');
+  const whole = await computeBriefingRecoverySection(root, 'resume');
+  expect(JSON.stringify(whole).match(/"check":"cleo claim show T\d+"/g)).toHaveLength(17);
 });
 
 it('keeps the count of unknown holders when their rows are cut', async () => {

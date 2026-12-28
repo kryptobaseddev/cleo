@@ -3,7 +3,8 @@ name: CI Phantom-Cancel Watchdog
 # @task T12103
 # Owner-CI cron — scans recent completed runs for the phantom-cancel
 # signature (job conclusion `cancelled` while every step reported success)
-# and re-runs the affected runs automatically. We cannot fix the hosted
+# and re-runs the affected runs automatically, unless somebody or a newer run
+# cancelled them or the cause is not known (T16083). We cannot fix the hosted
 # runner's orphan-process reaper; this eliminates the manual-recovery cost.
 
 on:
@@ -20,6 +21,7 @@ on:
 permissions:
   contents: read # also serves the PR head lookup: `pulls/<n>` is public read (T14488)
   actions: write # required for `gh run rerun`
+  checks: read # the cause of a cancel is an annotation on the job (T16083)
 
 jobs:
   watchdog:

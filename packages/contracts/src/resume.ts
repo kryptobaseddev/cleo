@@ -617,17 +617,25 @@ export interface ResumeCrashedSessions {
 /**
  * Sessions holding unfinished tasks that nothing proves live or gone (T15912),
  * such as a spawned worker that recorded no process. Not a claim that they crashed.
+ * One whose process runs although its lease lapsed is here too, as `running` (T16207).
  */
 export interface ResumeUnknownHolders {
   /** All of them, however many `holders` shows. */
   count: number;
-  /** Those with a lapsed lease first, then the most recently active. Cut to the room there is. */
+  /** Tasks with a lapsed lease over all holders, shown below or not (T16207). */
+  lapsedTasks?: number;
+  /** Lapsed ones first, and of those the ones no other part of the view names. Cut to the room there is. */
   holders: {
     sessionId: string;
     /** When the session was last active (ISO-8601), null when its row is missing. */
     lastActivity: string | null;
+    /** Its recorded process still runs. Only its lapsed claims are listed, without a take-over. */
+    running?: true;
     tasks: {
       id: string;
+      /** When the lease lapsed (ISO-8601), and the read that shows the claim. */
+      leaseExpired?: string;
+      check?: string;
       /** The audited take-over, present only once the store would allow it. */
       takeOver?: string;
       /** Otherwise when the lease lapses (ISO-8601). */
@@ -982,7 +990,11 @@ export interface ResumeLeadOmission {
     /** Ended sessions not checked for a STOP or HOLD. */
     | 'sessions'
     /** Registered jobs. */
-    | 'jobs';
+    | 'jobs'
+    /** Accepted decisions of the roots (T16207). */
+    | 'decisions'
+    /** Declared roots that supplied no note. */
+    | 'rootsWithoutNote';
   /** How many; null when the source could not be read. */
   count: number | null;
   read: string;
@@ -1086,6 +1098,17 @@ export interface ResumeLeadView extends DuplicateSessionReport, ResumeHandoffLab
   /** Open decisions across sessions. A failed read has a null count. */
   pendingQuestions?: { count: number | null; read: string };
   /**
+   * Accepted decisions of the lead's roots that are in force, newest first, at most three (T16207).
+   * They use spare bytes only. A failed read has a null count.
+   */
+  decisions?: {
+    count: number | null;
+    /** `read` prints a shortened text whole. */
+    items: { id: string; text: string; read?: string }[];
+    /** Lists them all, when some are not in `items`. */
+    read?: string;
+  };
+  /**
    * Owner questions answered and decisions replaced since the save, and any replaced one the
    * saved text cites. At most three rows. A failed read has a null count. A cited row or an
    * owner answer the action does not name leaves the action unconfirmed.
@@ -1107,6 +1130,29 @@ export interface ResumeLeadView extends DuplicateSessionReport, ResumeHandoffLab
   };
   /** Context only. The pinned read returns the original, unsplit checkpoint. */
   historicalContext?: { text: string; read: string };
+  /**
+   * Unanswered unmet verdicts on the live heads of open PRs, one row per PR and task (T16207).
+   * Verdicts on an older head do not count. A failed read has a null count.
+   */
+  unmetVerdicts?: {
+    count: number | null;
+    items: { pr: number; task: string; acs: string[]; read: string }[];
+    /** When some are not in `items`: judges one PR of `rest` on its live head. */
+    read?: string;
+    /** The PRs without a row, by task and criteria, as in `T5002 AC1,AC2`. */
+    rest?: Record<string, number[]>;
+  };
+  /** PRs of the checkpoint whose live head differs from the recorded one, with both (T16207). */
+  movedHeads?: {
+    count: number;
+    items: { number: number; recorded: string; live: string }[];
+    /** When some are not in `items`: prints every live head. */
+    read?: string;
+    /** What `read` prints, and where the recorded heads are. */
+    shows?: string;
+    /** The PRs without a row, each with the first 7 digits of its recorded head. */
+    rest?: Record<string, string>;
+  };
   /** Unverified legacy text, preserved without shortening or executing it. */
   ambiguousDirection?: AmbiguousDirection;
   /** Later PRs in the order the lead named them. */
@@ -1232,6 +1278,8 @@ export interface ResumeLeadView extends DuplicateSessionReport, ResumeHandoffLab
    * A `notice` withholds every re-arm command. Nothing here runs a command.
    */
   harnessJobs?: { items: ResumeLeadJob[]; cli: string };
+  /** Every registered job by state, when some have no row in `harnessJobs` (T16207). Spare bytes only. */
+  registeredJobs?: Pick<SessionRegisteredJobs, 'counts' | 'cli'>;
   /**
    * Worker dispatches this project recorded as current; null when unreadable. `read` checks them live.
    * Absent only when none are recorded and a full view needs the room.
