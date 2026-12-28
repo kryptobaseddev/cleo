@@ -80,7 +80,7 @@ and release preflight ran only the Node 24 shards unless it reused them.
 
 Draft PRs skip the heavy CI jobs until marked ready. Path filters can skip
 code checks, and a version-only bump can skip unit tests. Nightly CI forces
-the full Linux run. `Build` and `Build & Verify` use the same OS selection as
+the full Linux run. The macOS build and `Build & Verify` use the same OS selection as
 `Unit Tests` in `ci.yml`. CI adds the `macos` label and runs the macOS jobs
 immediately for a Darwin-specific change. After adding the label manually,
 rerun CI or push a commit.
