@@ -16,6 +16,7 @@ import { createAttachmentStore } from '../../store/attachment-store.js';
 import { bindTasksDomain, closeDb, getDbPath } from '../../store/sqlite.js';
 import {
   browseDocs,
+  DOCS_FTS_ROWS_TABLE,
   DOCS_FTS_TABLE,
   docsFtsMatch,
   searchDocsFts,
@@ -124,6 +125,39 @@ describe('T14197 — docs full-text index', () => {
       native.exec('ROLLBACK TO temporary; RELEASE temporary');
     }
     expect(await browseDocs(projectRoot)).toHaveLength(2);
+  });
+
+  it('indexes consecutive edits even when SQLite last inserted a wide rowid', async () => {
+    await seed('garden', 'parsnips');
+    await seed('harvest-page', 'peaches');
+    await syncDocsFts(projectRoot);
+    const { native } = await bindTasksDomain(projectRoot);
+    native.exec('CREATE TEMP TABLE prior_write (id INTEGER PRIMARY KEY)');
+    for (const [slug, prior, content] of [
+      ['harvest-page', 'peaches', 'nectarines'],
+      ['garden', 'parsnips', 'radishes'],
+    ] as const) {
+      expect((await updateDocBySlug(projectRoot, { slug, content })).ok).toBe(true);
+      // DELETE.run() also returns the connection's previous lastInsertRowid.
+      native.exec('DELETE FROM prior_write; INSERT INTO prior_write VALUES (9007336693694464)');
+      expect(await searchDocsFts(projectRoot, content, 10)).toEqual([slug]);
+      expect(await searchDocsFts(projectRoot, prior, 10)).toEqual([]);
+    }
+  });
+
+  it('removes a stale index row above the safe integer limit without rounding it', async () => {
+    await seed('garden', 'radishes');
+    await syncDocsFts(projectRoot);
+    const { native } = await bindTasksDomain(projectRoot);
+    native.exec(`
+      INSERT INTO ${DOCS_FTS_ROWS_TABLE}(rowid, slug, sha256)
+        VALUES (9007199254740993, 'retired', 'obsolete');
+      INSERT INTO ${DOCS_FTS_TABLE}(rowid, title, body)
+        VALUES (9007199254740993, 'retired', 'parsnips');
+    `);
+    expect(await syncDocsFts(projectRoot)).toMatchObject({ removed: 1, total: 1 });
+    expect(await searchDocsFts(projectRoot, 'parsnips', 10)).toEqual([]);
+    expect(await searchDocsFts(projectRoot, 'radishes', 10)).toEqual(['garden']);
   });
 
   it('AC1: rebuilds from the store when the index is missing', async () => {
