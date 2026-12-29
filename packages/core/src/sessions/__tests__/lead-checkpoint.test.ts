@@ -18,6 +18,7 @@ import { leadRecordsDir } from '../../orchestrate/lead-records-dir.js';
 import { recordWorker } from '../../orchestrate/worker-records.js';
 import { drainWarnings, takeWarningReceipt } from '../../output.js';
 import { writeProjectResumeAnchors } from '../../project-info.js';
+import { reapOrphanedServers } from '../../resources/supervised-server.js';
 import { sessionStart, sessionStatus } from '../../session/engine-ops.js';
 import {
   bindTestSession,
@@ -1020,6 +1021,57 @@ echo '${JSON.stringify({ data: { repository } })}'
       expect(view).toMatchObject([{ id, hold: 'hold unknown, check the job' }]);
       expect(JSON.stringify(view)).not.toMatch(/run watcher|restart watcher/);
     }
+  });
+
+  it('T16040 the stop note of a held server names the job, never its command line', async () => {
+    const old = 'Supervised server stopped (ttl): node ./earlier-server: 1 min. Log: old.log';
+    await updateTask({ taskId: 'T1', notes: old }, env.tempDir, env.accessor);
+    await saveAction();
+    const logPath = join(env.cleoDir, 'server.log');
+    const { id } = await registerBackgroundJob(env.tempDir, {
+      command: 'node ./held-server --port 1',
+      purpose: 'preview',
+      restartHint: 'cleo run --class server -- node ./held-server --port 1',
+      sessionId: LEAD,
+      server: {
+        argv: ['node', './held-server', '--port', '1'],
+        cwd: env.tempDir,
+        logPath,
+        heapMb: 256,
+        ceilingBytes: 1024 ** 3,
+        idleMs: 60_000,
+        ttlMs: 60_000,
+        graceMs: 1,
+        taskId: 'T1',
+        ownerPid: null,
+        serverPid: null,
+        serverStartedAtMs: null,
+        supervisorStartedAtMs: 1,
+        stoppedAt: null,
+        stopReason: null,
+        peakFootprintBytes: 0,
+      },
+    });
+    await holdBackgroundJob(env.tempDir, id, 'Wait for the owner');
+
+    expect(await reapOrphanedServers(env.tempDir)).toEqual([id]);
+
+    const notes = (await env.accessor.loadSingleTask('T1'))?.notes ?? [];
+    expect(notes.at(-1)).toContain(`Supervised server ${id} stopped (supervisor-lost)`);
+    expect(notes.at(-1)).toContain(`Log: ${logPath}`);
+    expect(notes.some((note) => note.includes(old))).toBe(true);
+    const now = await readLeadCrashCheckpoint(env.tempDir);
+    const derived = await readDerivedLeadWork(env.tempDir, now);
+    expect(derived?.tasks.find((task) => task.id === 'T1')?.latestNote).toContain(id);
+    const reads = [
+      now,
+      derived,
+      await readLeadCheckpointRecovery(env.tempDir),
+      await readResumeLead(env.tempDir, false, true),
+      await computeResumeSummary(env.tempDir, true),
+      await computeBriefing(env.tempDir),
+    ];
+    for (const read of reads) expect(JSON.stringify(read)).not.toContain('held-server');
   });
 
   it('T16039 long hold reasons keep the checkpoint read within its budget', async () => {
