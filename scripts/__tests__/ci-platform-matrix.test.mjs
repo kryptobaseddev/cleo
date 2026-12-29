@@ -357,10 +357,13 @@ describe('ci.yml wiring (T13143)', () => {
     expect(ci.jobs['unit-tests'].strategy.matrix.include).toBe(testMatrix);
   });
 
-  it('at most three macOS shards run at once, Linux shards without a limit (T16231)', () => {
+  it('at most three macOS shards run at once, Linux shards four at a time only on a PR of its own (T16231, T16399)', () => {
     const linux = ci.jobs['unit-tests'];
     const macos = ci.jobs['unit-tests-macos'];
-    expect(linux.strategy['max-parallel']).toBeUndefined();
+    const single = "github.event_name == 'pull_request' && !startsWith(github.head_ref, 'train/')";
+    expect(linux.strategy['max-parallel']).toBe(`\${{ ${single} && 4 || 256 }}`);
+    // There the first failed shard stops the others; joint, nightly and rerun shards finish.
+    expect(linux.strategy['fail-fast']).toContain(`|| (${single} && github.run_attempt == '1')`);
     expect(macos.strategy).toEqual({
       'max-parallel': 3,
       // biome-ignore lint/suspicious/noTemplateCurlyInString: a GitHub Actions expression, matched literally in ci.yml
