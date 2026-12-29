@@ -1165,7 +1165,8 @@ describe('outside the roots', () => {
       standingHolds: { total: 2 },
     });
     const listed = (await directives()) as Listed;
-    expect(listed.directives.map(({ id }) => id)).toEqual(['T001#1', 'T005#1', 'T011#1']);
+    // One checkpoint can carry several holds, so its ids also name the text (T16632).
+    expect(listed.directives.map(({ id }) => id)).toEqual(['T001#1.2', 'T005#1', 'T011#1']);
     expect(listed.outside).toMatchObject({ total: 1, holds: [{ id: 'T012#1' }] });
     // Without a saved copy the crash checkpoint is read from the note, and says the same.
     const { getNativeTasksDb } = await import('../../../../../core/src/store/sqlite.js');
