@@ -203,7 +203,8 @@ function inStore<T>(
  * @param options - The store, the choices, and `actor` to apply; without it nothing is written.
  *   While received changes wait to be applied, an apply brings a row whose successor is
  *   missing back only with `confirmMissing`: that successor may be among them.
- * @returns Every changed row before and after, and the receipt of an apply.
+ * @returns The changed rows before and after, their number, and the receipt of an apply, which
+ *   names every row.
  * @throws ObservationSupersedeError when a row is not broken or a successor is not current.
  * @example
  * ```ts
@@ -220,7 +221,7 @@ export async function repairObservationLinks(
   },
 ): Promise<ObservationLinkRepairResult> {
   const { store, choices, actor } = options;
-  const { planObservationLinkRepairs } = await import('./supersede-repair.js');
+  const { MAX_LISTED_UNDATED, planObservationLinkRepairs } = await import('./supersede-repair.js');
   const { unappliedCount } = await import('../store/sync/inbox.js');
   const repairedAt = new Date().toISOString();
   const planOn = (db: DatabaseSync): ObservationLinkChange[] => {
@@ -229,6 +230,18 @@ export async function repairObservationLinks(
     if (!plan.ok) throw new ObservationSupersedeError('E_SUPERSEDE_LINKS', plan.reason);
     return plan.changes;
   };
+  /** The rows to print: all the caller named, or the first of a bulk repair. */
+  const listed = (
+    changes: ObservationLinkChange[],
+    where: string,
+  ): Pick<ObservationLinkRepairResult, 'total' | 'changes' | 'note'> =>
+    choices === 'end-date' && changes.length > MAX_LISTED_UNDATED
+      ? {
+          total: changes.length,
+          changes: changes.slice(0, MAX_LISTED_UNDATED),
+          note: `Only the first ${MAX_LISTED_UNDATED} of ${changes.length} rows are shown. ${where}`,
+        }
+      : { total: changes.length, changes };
   const { resolveDualScopeDbPath } = await import('../store/dual-scope-db.js');
   const path = resolveDualScopeDbPath(store, projectRoot);
   if (!existsSync(path))
@@ -238,7 +251,11 @@ export async function repairObservationLinks(
     const { openCleoDbSnapshot } = await import('../store/open-cleo-db.js');
     const snapshot = openCleoDbSnapshot(path, { readOnly: true, applyPragmas: false });
     try {
-      return { dryRun: true, store, changes: planOn(snapshot.db) };
+      return {
+        dryRun: true,
+        store,
+        ...listed(planOn(snapshot.db), 'The receipt of an apply names all of them.'),
+      };
     } finally {
       snapshot.close();
     }
@@ -272,7 +289,12 @@ export async function repairObservationLinks(
     return started;
   });
   writeReceipt(receiptPath, { ...receipt, status: 'complete' });
-  return { dryRun: false, store, changes: receipt.changes, receipt: receiptPath };
+  return {
+    dryRun: false,
+    store,
+    ...listed(receipt.changes, 'The receipt names all of them.'),
+    receipt: receiptPath,
+  };
 }
 
 const linkSchema = z.object({ id: z.string(), survivorId: z.string() });

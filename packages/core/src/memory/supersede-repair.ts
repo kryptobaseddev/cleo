@@ -699,11 +699,12 @@ export function scanBrokenObservationLinks(
  * here, but another device can show them. Broken links are left to
  * {@link scanBrokenObservationLinks}.
  *
- * The date is the creation of the successor, or of the row itself if that is later, in the
- * form sync sends: two devices that hold the same rows find the same date.
+ * The date is the creation of the successor, or the row's own creation or `valid_at` if later,
+ * so that no row ends before it starts. It has the form sync sends: two devices that hold the
+ * same rows find the same date.
  *
  * @param db - Open project or global database handle.
- * @returns The rows sorted by id; `endDate` is null when a creation date cannot be read.
+ * @returns The rows sorted by id; `endDate` is null when one of the dates cannot be read.
  * @example
  * ```ts
  * const undated = scanUndatedObservationLinks(db);
@@ -715,22 +716,26 @@ export function scanUndatedObservationLinks(
   const broken = new Set(scanBrokenObservationLinks(db).map(({ id }) => id));
   return db
     .prepare(
-      `SELECT o.id, o.superseded_by, o.created_at AS own, s.created_at AS successor
+      `SELECT o.id, o.superseded_by, o.created_at AS own, o.valid_at AS start, s.created_at AS successor
          FROM main.brain_observations o JOIN main.brain_observations s ON s.id = o.superseded_by
         WHERE o.invalid_at IS NULL ORDER BY o.id`,
     )
     .all()
     .map((row) => {
-      const own = canonicalStoreTimestamp(String(row.own));
-      const successor = canonicalStoreTimestamp(String(row.successor));
+      const dates = [row.successor, row.own, row.start].map((date) =>
+        canonicalStoreTimestamp(String(date)),
+      );
       return {
         id: String(row.id),
         supersededBy: String(row.superseded_by),
-        endDate: own && successor && (own > successor ? own : successor),
+        endDate: dates.reduce((a, b) => a && b && (a > b ? a : b)),
       };
     })
     .filter(({ id }) => !broken.has(id));
 }
+
+/** Rows without an end date named in a finding or a result, which gives the full count (T16458). */
+export const MAX_LISTED_UNDATED = 25;
 
 /** What to check before a missing successor is taken for lost (T16390). */
 export const MISSING_SUCCESSOR_ADVICE =
@@ -778,7 +783,8 @@ export function parseObservationLinkChoices(
  * successor must be repaired first.
  *
  * `end-date` instead gives every row of {@link scanUndatedObservationLinks} its date and
- * leaves the successors alone.
+ * leaves the successors alone. A row whose dates cannot be read gets `at` when the caller
+ * confirms it by naming the successor it already has.
  *
  * @param db - Open project or global database handle.
  * @param choices - What becomes of each observation, or `end-date`.
@@ -838,6 +844,11 @@ export function planObservationLinkRepairs(
     }
     return false;
   };
+  const undatable = new Set(
+    scanUndatedObservationLinks(db)
+      .filter((row) => row.endDate === null)
+      .map((row) => row.id),
+  );
   const changes: ObservationLinkChange[] = [];
   for (const one of choices) {
     const { id } = one;
@@ -845,6 +856,10 @@ export function planObservationLinkRepairs(
     if (!before) return { ok: false, reason: `${id} is not an observation of this store.` };
     const { supersededBy } = before;
     if (supersededBy === null) return { ok: false, reason: `${id} names no successor.` };
+    if (one.choice === 'replace' && one.successorId === supersededBy && undatable.has(id)) {
+      changes.push({ id, before, after: { supersededBy, invalidAt: at } });
+      continue;
+    }
     const missing = !stateOf(supersededBy);
     if (!missing && !isOnLoop(id, supersededBy))
       return {

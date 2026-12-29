@@ -611,8 +611,8 @@ describe('the main brain stream (home:<user>) end to end (T13370)', () => {
     writeBrain(a.db);
     write(
       a.db,
-      `INSERT INTO brain_observations (id, type, title, created_at) VALUES
-         ('O-home0002', 'discovery', 'home stream verified', '2026-10-10 10:00:00');
+      `INSERT INTO brain_observations (id, type, title, created_at, valid_at) VALUES
+         ('O-home0002', 'discovery', 'home stream verified', '2026-10-10 10:00:00', '2026-10-10 10:00:00');
        UPDATE brain_observations SET superseded_by = 'O-home0002' WHERE id = 'O-home0001';`,
     );
     const sync = async () => {

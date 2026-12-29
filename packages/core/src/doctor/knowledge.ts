@@ -72,9 +72,6 @@ import { getDb, getNativeDb } from '../store/sqlite.js';
 /** Look-alike decision pairs listed one by one; the full count is always reported. */
 const MAX_LISTED_SIMILARITY_PAIRS = 100;
 
-/** Replaced observations without an end date named in a finding, which gives the full count. */
-const MAX_LISTED_UNDATED = 25;
-
 /** Supersede-repair scanners and planners, loaded only when an assessment or repair runs. */
 type SupersedeRepairModule = typeof SupersedeRepair;
 
@@ -3142,12 +3139,14 @@ async function assessKnowledge(
       });
     }
     for (const { store, undated } of undatedObservationLinks) {
-      const undatable = undated.filter((row) => row.endDate === null).length;
+      const cap = repairModule.MAX_LISTED_UNDATED;
+      const undatable = undated.filter((row) => row.endDate === null);
+      const confirm = undatable.slice(0, cap).map((row) => `${row.id}=${row.supersededBy}`);
       result.health.findings.push({
         id: `supersede-undated-observations:${store === 'global' ? store : coverage.projectId}`,
         projectId: coverage.projectId,
-        affectedRecordIds: undated.slice(0, MAX_LISTED_UNDATED).map((row) => row.id),
-        description: `${undated.length} observation(s) of the ${store} store are replaced but have no end date${undated.length > MAX_LISTED_UNDATED ? ` (the first ${MAX_LISTED_UNDATED} are listed)` : ''}. They are hidden here, but another device may show them as current: an older CLEO release looks only at the end date${store === 'global' ? ', and sync drops a link to a missing row' : ''}.${undatable > 0 ? ` ${undatable} of them cannot be dated: a creation date cannot be read.` : ''}`,
+        affectedRecordIds: undated.slice(0, cap).map((row) => row.id),
+        description: `${undated.length} observation(s) of the ${store} store are replaced but have no end date${undated.length > cap ? ` (the first ${cap} are listed)` : ''}. They are hidden here, but another device may show them as current: an older CLEO release looks only at the end date${store === 'global' ? ', and sync drops a link to a missing row' : ''}.${undatable.length > 0 ? ` ${undatable.length} of them cannot be dated from the store, because a stored date cannot be read.` : ''}`,
         evidence: [
           {
             id: 'brain_observations',
@@ -3161,7 +3160,12 @@ async function assessKnowledge(
         state: 'unresolved',
         proposedAction: null,
         verification: [
-          `Preview: cleo doctor knowledge --scope ${store} --links "all=end-date". Each row gets the date its successor was created, or its own if later, so every device writes the same. Add --fix --actor <name> to apply.`,
+          `Preview: cleo doctor knowledge --scope ${store} --links "all=end-date". Each row gets the date its successor was created, or its own start if later, so every device writes the same. Add --fix --actor <name> to apply.`,
+          ...(confirm.length > 0
+            ? [
+                `Rows that cannot be dated: name the successor each already has to end it at the time of the repair, on one device only: --links "${confirm.join(',')}".`,
+              ]
+            : []),
         ],
         recovery: null,
       });

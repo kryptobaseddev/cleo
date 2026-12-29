@@ -808,8 +808,12 @@ export interface ObservationLinkRepairResult {
   dryRun: boolean;
   /** The store that holds the observations. */
   store: 'project' | 'global';
-  /** Every row the repair changes, and no other. */
+  /** How many rows the repair changes. */
+  total: number;
+  /** The rows it changes, and no other; of `end-date` only the first ones. The receipt keeps all. */
   changes: ObservationLinkChange[];
+  /** Set when `changes` is cut short: where all rows are named. */
+  note?: string;
   /** Receipt that `cleo memory supersede-rollback` undoes the repair from; absent in a preview. */
   receipt?: string;
 }

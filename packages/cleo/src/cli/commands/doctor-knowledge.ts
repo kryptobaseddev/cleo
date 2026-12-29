@@ -72,7 +72,8 @@ export const doctorKnowledgeSubcommand = defineCommand({
         'Preview your choice for each observation whose successor is missing or loops: ' +
         '<id>=restore (bring back), <id>=end (keep hidden with an end date) or <id>=<successor id>, ' +
         'separated by commas. Or all=end-date: give every observation that has a valid successor ' +
-        'but no end date the date its successor was created. --fix applies all or none; cleo memory supersede-rollback undoes it. ' +
+        'but no end date the date its successor was created. Rows that ended long ago may lose their embedding at the ' +
+        'next cleo brain compact --apply; it can be made again. --fix applies all or none; cleo memory supersede-rollback undoes it. ' +
         'A missing successor may not have synced yet: check cleo cloud status first',
     },
     'confirm-missing': {
