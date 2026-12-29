@@ -1483,6 +1483,22 @@ describe('session end mailbox (T15648)', () => {
     expect(box.held).toBe(true);
   });
 
+  it('T16437: skips worker loading when only stopped and foreign workers exist', async () => {
+    exec(`INSERT INTO tasks_agent_instances (id, agent_type, session_id, stopped_at) VALUES
+      ('old', 'executor', '${SID}', '2026-12-24T01:00:00Z'),
+      ('other', 'executor', 'ses_20261224000001_abcdef', NULL)`);
+    const load = vi.fn(() => vi.importActual('../../orchestrate/worker-records.js'));
+    vi.doMock('../../orchestrate/worker-records.js', load);
+    try {
+      const box = agentmbx();
+      expect(await sessionEnd(root, NOTE)).toMatchObject(released);
+      expect(box.released).toEqual([`claude:${HARNESS}`]);
+      expect(load).not.toHaveBeenCalled();
+    } finally {
+      vi.doUnmock('../../orchestrate/worker-records.js');
+    }
+  });
+
   // T16364: the store records which mailbox the spawn named for the worker of this session.
   it.each([
     ['releases the mailbox on its worker record', null],
