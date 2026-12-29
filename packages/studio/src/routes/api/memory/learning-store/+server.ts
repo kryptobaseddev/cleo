@@ -1,12 +1,6 @@
 /**
  * Memory learning-store write endpoint (T990 Wave 1D).
  *
- * @remarks T9616 follow-up: `storeLearning` from
- * `packages/core/src/memory/learnings.ts` is not yet promoted to the CORE
- * public API (`packages/core/src/memory/public-api.ts`). Once promoted, this
- * handler should be migrated to call `storeLearning` rather than issuing raw
- * SQL. See `cleo docs fetch e-core-first-arch` Task 2.
- *
  * POST /api/memory/learning-store
  *   body: {
  *     insight: string,
@@ -16,18 +10,27 @@
  *     application?: string,
  *     applicableTypes?: string[]
  *   }
- *   → LAFS envelope { success, data: { id, deduplicated, createdAt } }
+ *   → LAFS envelope { success, data: { id, deduplicated, createdAt, originLinks } }
  *
- * Inserts a new row into `brain_learnings`. Dedup matches on lowered
- * insight — if a match is found, the confidence is averaged with the
- * existing value and `deduplicated: true` is returned.
+ * Stores through core's `memoryLearningStore`, as `cleo memory store` does, in
+ * the selected project's store. Core opens it, and so migrates it when it is behind; a
+ * project without a store answers 503 and none is created.
+ * A repeated insight returns the existing entry with `deduplicated: true`. Core refuses
+ * an entry below its minimum confidence. Task ids in `applicableTypes` are linked; an
+ * unknown one is named in `originLinks.notLinked`, because the field also holds free text.
  *
  * @task T990
  * @wave 1D
  */
 
+import { getErrorDefinition } from '@cleocode/core/error-catalog';
+import { toIsoUtc } from '@cleocode/core/memory/brain-dates.js';
+import { memoryLearningStore } from '@cleocode/core/memory/engine-compat.js';
+import type { storeLearning } from '@cleocode/core/memory/learnings.js';
+import type { MemoryOriginReport } from '@cleocode/core/memory/origin-links.js';
+import { runWithConnectionHandle } from '@cleocode/core/sessions/connection-session-handle.js';
 import { json } from '@sveltejs/kit';
-import { getBrainDb } from '$lib/server/db/connections.js';
+import { dbExists, withStudioProjectScope } from '$lib/server/cleo-home.js';
 import {
   err,
   isParseError,
@@ -38,7 +41,6 @@ import {
   optionalUnit,
   parseJsonBody,
   requireString,
-  shortId,
 } from '../_lafs.js';
 import type { RequestHandler } from './$types';
 
@@ -47,6 +49,8 @@ export interface LearningStoreData {
   id: string;
   deduplicated: boolean;
   createdAt: string;
+  /** The tasks this entry was linked to, and what was not linked and why. */
+  originLinks: MemoryOriginReport;
 }
 
 export const POST: RequestHandler = async ({ locals, request }) => {
@@ -69,53 +73,46 @@ export const POST: RequestHandler = async ({ locals, request }) => {
   const application = optionalString(body, 'application');
   const applicableTypes = optionalStringArray(body, 'applicableTypes');
 
-  const db = getBrainDb(locals.projectCtx);
-  if (!db) {
-    return json(err('E_BRAIN_UNAVAILABLE', 'brain.db is unavailable for this project'), {
+  const { projectPath, brainDbPath } = locals.projectCtx;
+  if (!dbExists(brainDbPath)) {
+    return json(err('E_BRAIN_UNAVAILABLE', 'The memory store is unavailable for this project'), {
       status: 503,
     });
   }
 
-  try {
-    const dupe = db
-      .prepare(
-        `SELECT id, confidence FROM brain_learnings
-         WHERE LOWER(insight) = LOWER(?)
-         LIMIT 1`,
-      )
-      .get(insightR.value) as { id: string; confidence: number | null } | undefined;
-
-    const createdAt = new Date().toISOString();
-
-    if (dupe) {
-      const base = typeof dupe.confidence === 'number' ? dupe.confidence : 0.5;
-      const merged = Math.max(0, Math.min(1, (base + confidence) / 2));
-      db.prepare('UPDATE brain_learnings SET confidence = ? WHERE id = ?').run(merged, dupe.id);
-      return json(ok<LearningStoreData>({ id: dupe.id, deduplicated: true, createdAt }));
-    }
-
-    const id = `L-${shortId()}`;
-
-    db.prepare(
-      `INSERT INTO brain_learnings
-         (id, insight, source, confidence, actionable, application, applicable_types_json,
-          memory_tier, verified, prune_candidate, created_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?,
-               'short', 0, 0, ?)`,
-    ).run(
-      id,
-      insightR.value,
-      sourceR.value,
-      confidence,
-      actionable ? 1 : 0,
-      application ?? null,
-      applicableTypes ? JSON.stringify(applicableTypes) : null,
-      createdAt,
-    );
-
-    return json(ok<LearningStoreData>({ id, deduplicated: false, createdAt }));
-  } catch (e) {
-    const msg = e instanceof Error ? e.message : 'Insert failed';
-    return json(err('E_BRAIN_WRITE', msg), { status: 500 });
+  // The caller is a person in a browser, not the session or agent this server was started from.
+  // The scope keeps an ambient CLEO_DIR from redirecting the write to another project.
+  const result = await runWithConnectionHandle('studio', () =>
+    withStudioProjectScope(projectPath, () =>
+      memoryLearningStore(
+        {
+          insight: insightR.value,
+          source: sourceR.value,
+          confidence,
+          actionable,
+          application,
+          applicableTypes,
+        },
+        projectPath,
+      ),
+    ),
+  );
+  if (!result.success) {
+    const { code, message, exitCode } = result.error;
+    return json(err(code, message), {
+      status: getErrorDefinition(exitCode ?? 1)?.httpStatus ?? 500,
+    });
   }
+
+  const { id, stored, createdAt, originLinks } = result.data as Awaited<
+    ReturnType<typeof storeLearning>
+  > & { originLinks: MemoryOriginReport };
+  return json(
+    ok<LearningStoreData>({
+      id,
+      deduplicated: !stored,
+      createdAt: toIsoUtc(createdAt),
+      originLinks,
+    }),
+  );
 };

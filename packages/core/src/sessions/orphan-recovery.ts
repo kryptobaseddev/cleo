@@ -37,6 +37,7 @@ import type {
   ResumeUnknownHolders,
   Session,
   SessionContinuation,
+  SessionEndInputs,
   TaskClaim,
 } from '@cleocode/contracts';
 import type { SQL } from 'drizzle-orm';
@@ -49,9 +50,11 @@ import {
 } from '../resources/agent-lease.js';
 import {
   claimTerminalForSession,
+  commitUncommittedEnd,
   createSession,
   ensureAgentSession,
   getSession,
+  hasEndInputs,
   IMPLICIT_SESSION_NOTE,
   insertHandoffEntry,
   isImplicitSession,
@@ -59,11 +62,13 @@ import {
   linkSessionSuccessor,
   listLiveAgentsUnderProvider,
   listSessionBindingKeys,
+  readUncommittedEnd,
   resolveBoundSession,
   resolveHarnessParent,
   resolveTerminalBinding,
   sessionLastSeenMs,
   sessionsHeldByBindings,
+  type UncommittedSessionEnd,
   unbindSessionTerminals,
   updateSession,
 } from '../store/session-store.js';
@@ -771,6 +776,11 @@ export async function deriveSessionContinuation(
   });
 }
 
+/** Whether a session was active after `at` (ISO-8601). */
+function workedAfter(session: Pick<Session, 'startedAt' | 'lastActivity'>, at: string): boolean {
+  return sessionLastSeenMs(session) > Date.parse(at);
+}
+
 /** Read a closed orphan's marker and continuation from its handoff JSON. */
 function parseOrphanHandoff(
   json: string | null | undefined,
@@ -792,11 +802,13 @@ function parseOrphanHandoff(
  * Close every orphaned session (T14996). The handoff carrying the derived
  * continuation and the held task ids is saved in the same transaction that marks
  * the session ended (its claims are released by the store's end trigger,
- * exactly as a clean end). Then its terminal bindings are dropped and its worktree
- * locks given back (keeping those with unsaved work). When the handoff cannot
- * be written the session is left active with its claims and reported in
- * `failed`, so nothing it held disappears. One backup snapshot is requested
- * for the batch.
+ * exactly as a clean end). An end killed before it committed left its note saved:
+ * the handoff carries it and the session ends when it was given, so it never
+ * stands before a newer session's note (T16277). Then its terminal bindings are
+ * dropped and its worktree locks given back (keeping those with unsaved work).
+ * When the handoff cannot be written the session is left active with its claims
+ * and reported in `failed`, so nothing it held disappears. One backup snapshot
+ * is requested for the batch.
  *
  * @param projectRoot - Project root.
  * @param opts - Caller session, probes and clock.
@@ -865,22 +877,38 @@ async function closeOrphans(
     }
     let handoffJson: string | null = null;
     let handoffError: string | null = null;
+    let uncommitted: UncommittedSessionEnd | null = null;
+    let given: SessionEndInputs | null = null;
     try {
       // The handoff a clean `session end` would compute, with the derived
       // continuation as its next action, plus the orphan marker.
-      const { computeHandoff } = await import('./handoff.js');
+      const { computeHandoff, markRecoveredEnd } = await import('./handoff.js');
+      uncommitted = await readUncommittedEnd(session, projectRoot);
+      if (uncommitted)
+        given = markRecoveredEnd(uncommitted.inputs, session.id, uncommitted.savedAt);
+      // Steps the agent gave replace the derived ones, unless it worked on after a refused
+      // end: then they are old. A note stands beside the derived ones.
+      const derived =
+        uncommitted &&
+        hasEndInputs({ ...uncommitted.inputs, note: undefined }) &&
+        !(continuation?.nextActions.length && workedAfter(session, uncommitted.savedAt))
+          ? null
+          : continuation;
       const handoff = await computeHandoff(projectRoot, {
         sessionId: session.id,
-        ...(continuation
+        ...given,
+        ...(derived
           ? {
-              continuation,
-              ...(continuation.nextActions[0] ? { nextAction: continuation.nextActions[0] } : {}),
+              continuation: derived,
+              ...(derived.nextActions[0] ? { nextAction: derived.nextActions[0] } : {}),
             }
           : {}),
       });
+      // The recovery shows the steps that are stored.
+      if (!derived) continuation = handoff.continuation ?? null;
       handoffJson = JSON.stringify({
         ...handoff,
-        ...(continuation?.nextActions.length && { generatedContinuation: true }),
+        ...(derived?.nextActions.length && { generatedContinuation: true }),
         orphan: marker,
       });
     } catch (err) {
@@ -905,9 +933,13 @@ async function closeOrphans(
       const ended = await withStoreLocked(projectRoot, async () => {
         const fresh = await unchangedSince(projectRoot, session, leases);
         if (!fresh) return false;
+        // Another end saved its note since: the next reconcile reads that one.
+        const saved = await readUncommittedEnd(fresh, projectRoot);
+        if (saved?.json !== uncommitted?.json) return false;
         if (handoffJson !== null) {
           try {
-            await insertHandoffEntry(session.id, handoffJson, projectRoot, 'locked');
+            if (given) await commitUncommittedEnd(session.id, given, handoffJson, projectRoot);
+            else await insertHandoffEntry(session.id, handoffJson, projectRoot, 'locked');
           } catch (err) {
             handoffError = err instanceof Error ? err.message : String(err);
           }
@@ -930,7 +962,7 @@ async function closeOrphans(
           session.id,
           {
             status: 'ended',
-            endedAt: closedAt,
+            endedAt: uncommitted?.savedAt ?? closedAt,
             notes: [
               ...(fresh.notes ?? []),
               `Closed by CLEO (${reason}); continuation derived from audit, claims, commits and PRs.`,

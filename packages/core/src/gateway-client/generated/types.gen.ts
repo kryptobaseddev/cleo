@@ -8183,6 +8183,10 @@ export type MutateMemoryPatternStoreData = {
          * context parameter
          */
         context: string;
+        /**
+         * Source document by slug, id or SHA-256; an unknown one is refused and nothing is stored
+         */
+        linkedDoc?: string;
     };
     path?: never;
     query?: never;
@@ -8220,6 +8224,10 @@ export type MutateMemoryLearningStoreData = {
          * source parameter
          */
         source: string;
+        /**
+         * Source document by slug, id or SHA-256; an unknown one is refused and nothing is stored
+         */
+        linkedDoc?: string;
     };
     path?: never;
     query?: never;

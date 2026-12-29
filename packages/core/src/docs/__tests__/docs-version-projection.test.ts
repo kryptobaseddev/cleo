@@ -289,8 +289,9 @@ describe('a new document version in the graph (T16080)', () => {
     expect(edges('supersedes')).toEqual([`llmtxt:${final} -> llmtxt:${older}`]);
   });
 
-  it('a binary update links its owner and says the replaced version is unknown', async () => {
+  it('a binary update links its owner and marks the version it replaced', async () => {
     const bytes = (n: number): Buffer => Buffer.from([0, 255, n]);
+    const hashes: string[] = [];
     const file = join(root, 'data.bin');
     await createAttachmentStore().put(
       bytes(0),
@@ -302,19 +303,84 @@ describe('a new document version in the graph (T16080)', () => {
       { slug: 'data', type: 'note' },
     );
     await recordNewDocIdentity(root, { slug: 'data', authorAgentId: 'a', bytes: bytes(0) });
-    // The last one returns to the first bytes: the version it replaced is unknown too.
+    // The last one returns to the first bytes.
     for (const n of [1, 2, 0]) {
       await writeFile(file, bytes(n));
       drainWarnings();
       const res = await updateDocBySlug(root, { slug: 'data', file });
       if (!res.ok) throw new Error(res.error.message);
       const codes = (drainWarnings() ?? []).map((warning) => warning.code);
-      expect(codes).toContain(UNKNOWN);
+      expect(codes).not.toContain(UNKNOWN);
       expect(codes).not.toContain(FAILED);
       expect(edges('documents')).toContain(`llmtxt:${res.result.sha256} -> task:T123`);
+      hashes.push(res.result.sha256);
     }
-    expect((await updateDocBySlug(root, { slug: 'data', status: 'accepted' })).ok).toBe(true);
-    expect(edges('supersedes')).toEqual([]);
+    const [one, two, first] = hashes;
+    expect(edges('supersedes')).toEqual(
+      [`llmtxt:${two} -> llmtxt:${one}`, `llmtxt:${first} -> llmtxt:${two}`].sort(),
+    );
+  });
+
+  it('a binary update of a doc without history records the bytes it replaced', async () => {
+    const v1 = await seed('spec', 'Intro.\n\n# Spec\n');
+    const file = join(root, 'data.bin');
+    await writeFile(file, Buffer.from([0, 255, 1]));
+    const res = await updateDocBySlug(root, { slug: 'spec', file });
+    if (!res.ok) throw new Error(res.error.message);
+    const binary = res.result.sha256;
+    expect(res.result.version).toBe(2);
+    expect(edges('supersedes')).toEqual([`llmtxt:${binary} -> llmtxt:${v1}`]);
+  });
+
+  it('a text update after a binary one lands whole, without a section conflict', async () => {
+    await seed('spec', 'Intro.\n\n# Spec\n\none\n');
+    await update('spec', 'Intro two.\n\n# Spec\n\ntwo\n');
+    const file = join(root, 'data.bin');
+    await writeFile(file, Buffer.from([0, 255, 1]));
+    const binary = await updateDocBySlug(root, { slug: 'spec', file });
+    if (!binary.ok) throw new Error(binary.error.message);
+
+    const text = 'Another start.\n\n# Spec\n\nthree\n';
+    const res = await updateDocBySlug(root, { slug: 'spec', content: text });
+    if (!res.ok) throw new Error(res.error.message);
+    expect(res.result.sectionConflicts).toBeUndefined();
+    const stored = await createAttachmentStore().get(res.result.sha256, root);
+    expect(stored?.bytes.toString()).toBe(text);
+    expect(edges('supersedes')).toContain(
+      `llmtxt:${res.result.sha256} -> llmtxt:${binary.result.sha256}`,
+    );
+  });
+
+  it('a text update based on a version before the binary head is refused, not merged', async () => {
+    await seed('spec', '# Spec\n\none\n');
+    const v1 = await updateDocBySlug(root, { slug: 'spec', content: '# Spec\n\ntwo\n' });
+    if (!v1.ok) throw new Error(v1.error.message);
+    const file = join(root, 'data.bin');
+    await writeFile(file, Buffer.from([0, 255, 1]));
+    const binary = await updateDocBySlug(root, { slug: 'spec', file });
+    if (!binary.ok) throw new Error(binary.error.message);
+
+    const content = '# Spec\n\nthree\n';
+    const stale = await updateDocBySlug(root, {
+      slug: 'spec',
+      content,
+      baseVersionUid: v1.result.headVersionUid,
+    });
+    expect(stale.ok ? null : stale.error.code).toBe('E_DOC_BASE_UNSUPPORTED');
+    expect((await createAttachmentStore().findBySlug('spec', root))?.metadata.sha256).toBe(
+      binary.result.sha256,
+    );
+
+    // The fix it names: the current version as the base replaces it whole.
+    const res = await updateDocBySlug(root, {
+      slug: 'spec',
+      content,
+      baseVersionUid: binary.result.headVersionUid,
+    });
+    if (!res.ok) throw new Error(res.error.message);
+    expect((await createAttachmentStore().get(res.result.sha256, root))?.bytes.toString()).toBe(
+      content,
+    );
   });
 
   it('keeps every owner and the earlier version linked when updated through an alias', async () => {
@@ -360,5 +426,112 @@ describe('a new document version in the graph (T16080)', () => {
         `llmtxt:${moved} -> llmtxt:${shared}`,
       ].sort(),
     );
+  });
+});
+
+describe('a removed document in the graph (T16080)', () => {
+  const store = createAttachmentStore();
+  const project = (slug: string) => projectDocumentVersion(root, slug, 'fixture');
+  const idOf = async (sha256: string): Promise<string> => {
+    const row = await store.getMetadata(sha256, root);
+    if (!row) throw new Error(`no attachment holds ${sha256}`);
+    return row.id;
+  };
+  /** Every edge at a content node, also one whose other end has no node. */
+  const edgesAt = (sha256: string): number =>
+    getNativeDb(root)!
+      .prepare('SELECT 1 FROM brain_page_edges WHERE from_id = ?1 OR to_id = ?1')
+      .all(`llmtxt:${sha256}`).length;
+
+  it('the last owner takes its links and leaves the node, which another device may still link', async () => {
+    const sha = await seed('spec', '# Spec\n');
+    await project('spec');
+    expect(edgesAt(sha)).toBe(2);
+
+    expect(await store.deref(await idOf(sha), 'task', 'T123', root)).toEqual({ status: 'removed' });
+    expect(failures()).toEqual([]);
+    expect(edgesAt(sha)).toBe(0);
+    expect(label(sha)).toBe('spec');
+  });
+
+  it('one of several owners takes only its own links', async () => {
+    const sha = await seed('spec', '# Spec\n');
+    const id = await idOf(sha);
+    await store.ref(id, 'task', 'T456', 'fixture', root);
+    await project('spec');
+
+    expect((await store.deref(id, 'task', 'T123', root)).status).toBe('derefd');
+    expect(edges('documents')).toEqual([`llmtxt:${sha} -> task:T456`]);
+    expect(edges('embeds')).toEqual([`task:T456 -> llmtxt:${sha}`]);
+  });
+
+  it('removing an earlier version keeps the current one and what it replaced', async () => {
+    const v1 = await seed('spec', '# Spec\n\none\n');
+    await project('spec');
+    const v2 = await update('spec', '# Spec\n\ntwo\n');
+
+    await store.deref(await idOf(v1), 'task', 'T123', root);
+    expect(edges('documents')).toEqual([`llmtxt:${v2} -> task:T123`]);
+    expect(edges('supersedes')).toEqual([`llmtxt:${v2} -> llmtxt:${v1}`]);
+  });
+
+  it('removing the current version keeps the links of the earlier one', async () => {
+    const v1 = await seed('spec', '# Spec\n\none\n');
+    await project('spec');
+    const v2 = await update('spec', '# Spec\n\ntwo\n');
+
+    await store.deref(await idOf(v2), 'task', 'T123', root);
+    expect(edges('documents')).toEqual([`llmtxt:${v1} -> task:T123`]);
+    expect(edges('supersedes')).toEqual([`llmtxt:${v2} -> llmtxt:${v1}`]);
+  });
+
+  it('a doc whose bytes another doc also holds takes only its own owner', async () => {
+    const shared = await seed('first', '# Shared\n');
+    const own = await seed('second', '# Second\n', 'T456');
+    await project('first');
+    await update('second', '# Shared\n');
+    expect(edges('documents')).toHaveLength(2);
+
+    await store.deref(await idOf(own), 'task', 'T456', root);
+    expect(edges('documents')).toEqual([`llmtxt:${shared} -> task:T123`]);
+  });
+
+  it('an owner of two docs with the same bytes keeps its link until both are gone', async () => {
+    const shared = await seed('first', '# Shared\n');
+    await seed('second', '# Second\n');
+    await update('second', '# Shared\n');
+
+    await store.deref(await idOf(shared), 'task', 'T123', root);
+    expect(edges('documents')).toEqual([`llmtxt:${shared} -> task:T123`]);
+  });
+
+  it('a failed graph step keeps the removal, is reported, and a rerun finishes it', async () => {
+    const sha = await seed('spec', '# Spec\n');
+    await project('spec');
+    const id = await idOf(sha);
+    const native = getNativeDb(root)!;
+    native.exec(`CREATE TRIGGER keep_edges BEFORE DELETE ON brain_page_edges
+      BEGIN SELECT RAISE(ABORT, 'edge fault'); END`);
+
+    expect(await store.deref(id, 'task', 'T123', root)).toEqual({ status: 'removed' });
+    const [warning] = failures();
+    expect(warning?.message).toContain('edge fault');
+    expect(await store.getMetadata(sha, root)).toBeNull();
+    expect(edgesAt(sha)).toBe(2);
+
+    native.exec('DROP TRIGGER keep_edges');
+    expect(await store.deref(id, 'task', 'T123', root)).toEqual({
+      status: 'not-found',
+      linksCleared: true,
+    });
+    expect(failures()).toEqual([]);
+    expect(edgesAt(sha)).toBe(0);
+    expect(await store.deref(id, 'task', 'T123', root)).toEqual({ status: 'not-found' });
+  });
+
+  it('a document the graph never held is removed without a warning', async () => {
+    const sha = await seed('spec', '# Spec\n');
+    expect(await store.deref(await idOf(sha), 'task', 'T123', root)).toEqual({ status: 'removed' });
+    expect(failures()).toEqual([]);
   });
 });

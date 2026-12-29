@@ -100,6 +100,58 @@ afterEach(() => {
   rmSync(base, { recursive: true, force: true });
 });
 
+describe('worktree.holdRemoval (T16296)', () => {
+  const setConfig = (body: string): void => {
+    mkdirSync(join(repo, '.cleo'), { recursive: true });
+    writeFileSync(join(repo, '.cleo', 'config.json'), body);
+  };
+  const held = JSON.stringify({ worktree: { holdRemoval: true } });
+
+  it('keeps a proven-safe worktree from every automatic removal, forced ones included', () => {
+    const wt = worktree('T70');
+    setConfig(held);
+    for (const force of [false, true]) {
+      const r = disposeWorktree({ worktreePath: wt, taskId: 'T70', reason: 'census', force });
+      expect(r.removed).toBe(false);
+      expect(r.keptReason).toContain('worktree.holdRemoval is on');
+    }
+    const pruned = pruneWorktrees({ projectRoot: repo, preserveTaskIds: new Set(['T1']) });
+    expect(pruned.removed).toBe(0);
+    expect(existsSync(wt)).toBe(true);
+    // A preview still says what would go.
+    const preview = disposeWorktree({ worktreePath: wt, taskId: 'T70', reason: 'x', dryRun: true });
+    expect(preview.keptReason).toBeUndefined();
+  });
+
+  it('is read from the main checkout when the caller passes a linked worktree as project root', () => {
+    const wt = worktree('T71');
+    setConfig(held);
+    const r = disposeWorktree({
+      worktreePath: wt,
+      projectRoot: worktree('T72'),
+      taskId: 'T71',
+      reason: 'done',
+    });
+    expect(r.keptReason).toContain('worktree.holdRemoval is on');
+  });
+
+  it('a config that cannot be read holds; false does not', () => {
+    const wt = worktree('T73');
+    setConfig('{');
+    const dispose = () => disposeWorktree({ worktreePath: wt, taskId: 'T73', reason: 'census' });
+    expect(dispose().keptReason).toContain('could not be read');
+    setConfig(JSON.stringify({ worktree: { holdRemoval: false } }));
+    expect(dispose().removed).toBe(true);
+  });
+
+  it('does not stop a requested destroy', async () => {
+    const wt = worktree('T74');
+    setConfig(held);
+    expect((await destroyWorktree(repo, { taskId: 'T74' })).worktreeRemoved).toBe(true);
+    expect(existsSync(wt)).toBe(false);
+  });
+});
+
 describe('disposeWorktree proof (T13924)', () => {
   it('a report-only proof leaves the Git index unchanged when file metadata changes', () => {
     const wt = worktree('T20');
