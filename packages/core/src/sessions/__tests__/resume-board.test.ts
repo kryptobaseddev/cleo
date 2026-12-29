@@ -3230,6 +3230,20 @@ describe('project anchors beyond recent sessions', () => {
         const original = await read();
         expect(original.handoff.success).toBe(true);
         const cases: [boolean, string][] = [
+          [true, 'Next action: PR #430 waits for the job on host1; then merge.'],
+          [true, 'Wait for ci-us-4 on host1.example.net at epoch 5 before merging #430'],
+          [true, 'Wait for 3 jobs and 28 cases on job-4 before reviewing #430'],
+          [true, 'Review PR #430 at 320 and 390 pixels per T4009'],
+          [false, 'Wait for ci-us-4 on host1 then merge PR431'],
+          [false, 'Review PR 431 comments on host1'],
+          [false, 'Review #431 checks on host1'],
+          [false, 'gh pr view 431 comments'],
+          [false, 'gh pr merge --squash 431 checks'],
+          [false, 'gh pr merge 1234567'],
+          [false, 'Review PR no. 1234567'],
+          [false, 'Wait for ci-us-4 then gh pr merge 431'],
+          [false, 'Wait for ci-us-4 then merge 431'],
+          [false, 'Review #430 and PR-431 on host1'],
           [false, 'gh pr merge 431'],
           [false, 'Review #430 and 431'],
           [false, 'PR-430 or 431'],
@@ -3300,7 +3314,7 @@ describe('project anchors beyond recent sessions', () => {
           [false, 'Check /api/ready --repo other/repo'],
           [false, 'Check /api/ready. Then run gh pr view -R other/repo 430'],
           [false, 'Read https://example.org/repo/pull/430'],
-          [false, 'Review #430 and 3 test shards'],
+          [true, 'Review #430 and 3 test shards'],
           [true, 'Run gh pr list and triage'],
           [true, 'gh pr status'],
           [true, 'gh pr create --fill'],
@@ -3309,17 +3323,17 @@ describe('project anchors beyond recent sessions', () => {
           [true, 'gh pr merge #430'],
           [true, 'gh pr merge #430 if green'],
           [true, 'Check 430 at 2026-12-23T08:04:33.123Z for a431aaa or 1111111'],
-          [false, 'Merge #430, 3 approvals recorded'],
+          [true, 'Merge #430, 3 approvals recorded'],
           [true, 'gh pr merge 430 -r'],
-          [false, 'gh pr merge 430 after 3 approvals'],
-          [false, 'gh pr checks 430 then wait 5 minutes'],
+          [true, 'gh pr merge 430 after 3 approvals'],
+          [true, 'gh pr checks 430 then wait 5 minutes'],
           [true, 'gh pr review --approve 430 and then gh pr checks 430'],
           [true, 'gh pr merge -s 430'],
           [true, '(gh pr merge 430)'],
           [true, 'Run "gh pr merge 430"'],
           [true, 'gh pr merge --match-head-commit abc 430'],
           [false, 'Review 430, 431 then 432'],
-          [false, 'Recheck #430, main has 3444 open items'],
+          [true, 'Recheck #430, main has 3444 open items'],
           [false, '#430 then 431'],
           [false, 'Merge 431'],
           [false, 'gh pr view 430, 431'],
@@ -3343,11 +3357,11 @@ describe('project anchors beyond recent sessions', () => {
           [false, 'merge #430 and then 431'],
           [false, 'PRs 430/431'],
           [false, 'Recheck 431'],
-          [false, 'Review 3 comments'],
+          [true, 'Review 3 comments'],
           [true, 'Review three comments on #430 every thirty seconds'],
           [true, 'Review T4009 PR #430 on 2026.12.19 or v0.14.3-rc1 at 18:41:24Z'],
           [true, 'T32 and T77 at 18:41, check PR #430'],
-          [false, 'SG-32 and E77 at 18:41, check PR #430'],
+          [true, 'SG-32 and E77 at 18:41, check PR #430'],
           [false, 'gh api repos/other/repo/pulls/430/merge'],
           [false, 'GH_REPO=other/repo gh pr merge 430'],
           [false, 'Merge other/repo PR 430'],
@@ -3355,7 +3369,7 @@ describe('project anchors beyond recent sessions', () => {
           [false, 'Merge #4310000'],
           [false, 'PR E431'],
           [false, 'PR 431.0'],
-          [false, 'Already in laneX431'],
+          [true, 'Already in laneX431'],
           [false, 'gh pr merge --repo other/repo 430'],
           [false, 'Review #430 against T4009 at 320/390 widths'],
         ];
@@ -6265,6 +6279,7 @@ describe('project anchors beyond recent sessions', () => {
         for (const notes of [
           'Ship #430',
           'gh pr close 43',
+          'gh pr merge --squash 431 checks on host1',
           'merge PR431',
           'merge 431',
           'view 431',
@@ -6591,13 +6606,25 @@ describe('project anchors beyond recent sessions', () => {
       expect(budget.limitBytes).toBeLessThanOrEqual(8192);
     });
 
-    it('T15589 keeps exact historical context when unrelated numbers disqualify the action', async () => {
-      const action = 'Review PR #430 at 320 and 390 pixels per T4009';
+    it('T16453 reads hostnames and counts intact without making them PRs', async () => {
+      queue(pr);
+      const action = 'Review PR #430 at 320 and 390 pixels on host1 per T4009';
+      continuation({ savedNextAction: action });
+      const board = await read();
+      expect(board.handoff).toMatchObject({
+        success: true,
+        data: { savedNextAction: action, blockers: saved.blockers },
+      });
+      expect(board.leadTransfer.authorized).toBe(false);
+    });
+
+    it('T15589 keeps the historical text and identifies a conflicting reference beside counts', async () => {
+      const action = 'Review PR #430 and #320 at 390 pixels per T4009';
       continuation({ savedNextAction: action });
       const board = await refused();
       expect(board.handoff).toMatchObject({
         error: {
-          message: expect.stringContaining('Unexpected number 320'),
+          message: expect.stringContaining('#320'),
           fix: expect.stringContaining('Name only PR #430'),
         },
       });
