@@ -82,9 +82,13 @@ vi.mock('../section-write-path.js', async (importOriginal) => {
       if (failPreview) throw new Error('injected preview failure');
       return actual.previewDocUpdateThroughSections(root, withHlc(input));
     },
-    projectDocUpdateThroughSections: (root: string, input: Input) => {
+    projectDocUpdateThroughSections: (
+      root: string,
+      input: Input,
+      commit: Parameters<typeof actual.projectDocUpdateThroughSections>[2],
+    ) => {
       if (failCommit) throw new Error('injected commit failure');
-      return actual.projectDocUpdateThroughSections(root, withHlc(input));
+      return actual.projectDocUpdateThroughSections(root, withHlc(input), commit);
     },
   };
 });
@@ -743,6 +747,131 @@ describe("docs fetch serves the merged head, not the last writer's raw input (T1
       'utf-8',
     );
   }
+
+  it('accepts just one simultaneous replacement and preserves the rejected draft for a retry', async () => {
+    await withStore(async (root) => {
+      const uid = await resolveConduitDocUid(root, SLUG);
+      if (!uid) throw new Error('missing identity');
+      const base = await getConduitDocHead(root, uid);
+      if (!base) throw new Error('missing head');
+      const before = await listConduitAttachmentVersions(root, uid);
+      const drafts = [SEED + TAIL_A, SEED + TAIL_B];
+      const results = await Promise.all(
+        drafts.map((content) =>
+          updateDocBySlug(root, {
+            slug: SLUG,
+            content,
+            ifMatch: base.headVersionUid,
+          }),
+        ),
+      );
+      expect(results.filter((r) => r.ok)).toHaveLength(1);
+      const winner = results.findIndex((r) => r.ok);
+      const head = await getConduitDocHead(root, uid);
+      expect(head?.headVersionUid).not.toBe(base.headVersionUid);
+      const stored = drafts[winner] ?? '';
+      const sha256 = createHash('sha256').update(stored).digest('hex');
+      expect(results[1 - winner]).toMatchObject({
+        ok: false,
+        error: { code: 'E_DOC_CHANGED', details: { headVersionUid: head?.headVersionUid, sha256 } },
+      });
+      expect(await fetchedBody(root)).toBe(stored);
+      expect(await headText(root)).toBe(stored);
+      expect(await listConduitAttachmentVersions(root, uid)).toHaveLength(before.length + 1);
+      const retry = await updateDocBySlug(root, {
+        slug: SLUG,
+        content: stored + (winner === 0 ? TAIL_B : TAIL_A),
+        ifMatch: sha256,
+      });
+      expect(retry.ok).toBe(true);
+      expect(await fetchedBody(root)).toContain(TAIL_A);
+      expect(await fetchedBody(root)).toContain(TAIL_B);
+    });
+  });
+
+  it('rejects stale digests even with a current UID and refuses legacy mismatches before adoption', async () => {
+    await withStore(async (root) => {
+      const { aText, docUid, base } = await landA(root);
+      const head = await getConduitDocHead(root, docUid);
+      const sha256 = createHash('sha256').update(aText).digest('hex');
+      for (const condition of [
+        { ifMatch: '0'.repeat(64), baseVersionUid: head?.headVersionUid },
+        { ifMatch: sha256, baseVersionUid: base },
+        { ifMatch: base },
+      ]) {
+        expect(
+          await updateDocBySlug(root, {
+            slug: SLUG,
+            content: aText,
+            status: 'accepted',
+            ...condition,
+          }),
+        ).toMatchObject({ ok: false, error: { code: 'E_DOC_CHANGED', details: { sha256 } } });
+      }
+      expect(await getConduitDocHead(root, docUid)).toEqual(head);
+      await seedLegacyDoc(root, 'legacy-other');
+      const legacy = { slug: 'legacy-other', content: '# Revised legacy' };
+      expect(await updateDocBySlug(root, { ...legacy, ifMatch: 'f'.repeat(64) })).toMatchObject({
+        ok: false,
+        error: { code: 'E_DOC_CHANGED' },
+      });
+      const digest = createHash('sha256').update('# legacy-other\n\nv0 body').digest('hex');
+      expect((await updateDocBySlug(root, { ...legacy, ifMatch: digest })).ok).toBe(true);
+      expect(await updateDocBySlug(root, { ...legacy, ifMatch: digest })).toMatchObject({
+        ok: false,
+        error: { code: 'E_DOC_CHANGED' },
+      });
+    });
+  });
+
+  it('keeps both binary slugs when conditional saves share identical bytes', async () => {
+    await withStore(async (root) => {
+      const file = join(root, 'image.bin');
+      writeFileSync(file, Buffer.from([0x89, 0x50, 0x00, 0xff]));
+      await seedLegacyDoc(root, 'other-binary');
+      expect((await updateDocBySlug(root, { slug: 'other-binary', content: '# Other' })).ok).toBe(
+        true,
+      );
+      const { resolveDocRef } = await import('../slug-rename.js');
+      for (const slug of [SLUG, 'other-binary']) {
+        const before = await resolveDocRef(root, slug);
+        if (!before?.headVersionUid) throw new Error('missing base');
+        const params = { slug, file, ifMatch: before.headVersionUid };
+        const result = await updateDocBySlug(root, params);
+        expect(result.ok).toBe(true);
+        expect(await updateDocBySlug(root, params)).toMatchObject({
+          ok: false,
+          error: { code: 'E_DOC_CHANGED' },
+        });
+      }
+      const first = await resolveDocRef(root, SLUG);
+      const second = await resolveDocRef(root, 'other-binary');
+      expect(first?.slug).toBe(SLUG);
+      expect(second?.slug).toBe('other-binary');
+      expect(second?.docUid).not.toBe(first?.docUid);
+      expect(second?.sha256).toBe(first?.sha256);
+    });
+  });
+
+  it('rolls back a losing section projection instead of committing its registry row', async () => {
+    await withStore(async (root) => {
+      const uid = await resolveConduitDocUid(root, SLUG);
+      if (!uid) throw new Error('missing identity');
+      const before = await listConduitAttachmentVersions(root, uid);
+      const head = await getConduitDocHead(root, uid);
+      if (!head) throw new Error('missing head');
+      forcedHlc = '0000000000001-000000-f4d5b7e5-4a36-4c39-9f8b-8e2d6a1f2c40';
+      const saved = await updateDocBySlug(root, {
+        slug: SLUG,
+        content: SEED + TAIL_A,
+        ifMatch: head.headVersionUid,
+      });
+      expect(saved).toMatchObject({ ok: false, error: { code: 'E_DOC_CHANGED' } });
+      expect(await fetchedBody(root)).toBe(SEED);
+      expect(await getConduitDocHead(root, uid)).toEqual(head);
+      expect(await listConduitAttachmentVersions(root, uid)).toEqual(before);
+    });
+  });
 
   it("a stale-base append merge: the fetched body carries both writers' lines", async () => {
     await withStore(async (root) => {
