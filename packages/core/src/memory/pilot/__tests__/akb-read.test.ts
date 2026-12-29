@@ -380,7 +380,6 @@ describe('a change in CLEO', () => {
   }, 120_000);
 
   it.each<[string, (store: string) => void]>([
-    ['learning feedback', (store) => change(store, 'DELETE FROM brain_usage_log')],
     ['a deletion', (store) => change(store, 'DELETE FROM brain_sticky_notes')],
     [
       'a migration of a memory table',
@@ -455,12 +454,13 @@ describe('a change in CLEO', () => {
 });
 
 it.each([
-  ['before there was a mark of the rules', null],
-  ['by other rules', 'c'.repeat(64)],
+  ['before there was a mark of the rules', { rules: null }],
+  ['by other rules', { rules: 'c'.repeat(64) }],
+  ['before there was a digest for its answers', { answers: null }],
 ])(
   'a file made %s gives no answer, and a new export replaces it',
-  async (_when, rules) => {
-    const file = join(pilot, `rules-${rules === null ? 'none' : 'other'}.akb`);
+  async (_when, older) => {
+    const file = join(pilot, `older-${copies++}.akb`);
     const { store } = sides.east;
     const exported = () =>
       exportMemoryToAkb({
@@ -470,12 +470,12 @@ it.each([
         file,
         device: DEVICE,
       });
-    during.origin = (origin) => ({ ...origin, rules });
+    during.origin = (origin) => ({ ...origin, ...older });
     const old = await exported();
-    expect(old.origin.rules).toBe(rules);
+    expect(old.origin).toMatchObject(older);
     await isWithheld(open(store, { file }));
     during.origin = (origin) => origin;
-    // The rows are the same: only the rules made the older file outdated.
+    // The rows are the same: only what the older file names made it outdated.
     expect((await exported()).origin.source).toBe(old.origin.source);
     expect(await (await open(store, { file })).get(decision().key)).not.toBeNull();
   },

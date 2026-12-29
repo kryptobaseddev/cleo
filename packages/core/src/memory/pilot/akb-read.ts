@@ -5,8 +5,10 @@
  * No product code calls it: SQLite answers every live read.
  *
  * Current means that the memory and document tables of CLEO's store have the digest
- * that the file names, and that the rules of this version made its entries. The
- * digest reads every such row, so it is taken again only when a sign has moved. The
+ * that the file names for its answers, and that the rules of this version made its
+ * entries. That digest leaves out the logs of everyday work (`memoryWorkLog`), so it
+ * does not say that the file is a complete copy. It is still taken from every row, so it
+ * is taken again only when a sign has moved. The
  * sign is SQLite's `data_version` on a connection that stays open and never writes,
  * with the identity, size and times of the store file and its log.
  *
@@ -62,7 +64,7 @@ import { restoreMarkerBlocks } from '../../store/restore-marker.js';
 import { hasUnreadLog, loadAkbEngine } from './akb-engine.js';
 import { type MemoryAkbExportOptions, refuseRealStore } from './akb-export.js';
 import { memorySpace } from './akb-plan.js';
-import { memoryFileState, memoryReader, readHoldings, readMemoryOrigin } from './akb-proof.js';
+import { memoryFileAnswers, memoryReader, readHoldings, readMemoryOrigin } from './akb-proof.js';
 import { exportMemoryTables } from './export.js';
 
 /** The product's default depth of a trace. */
@@ -191,7 +193,7 @@ export async function openCurrentMemoryExport({
         if (digests === DIGESTS) return false;
         // On a connection of its own, which has kept no page from before.
         const report = exportMemoryTables(storePath, scope.scope);
-        judged = { sign: now, current: memoryFileState(origin, scope, report) === 'current' };
+        judged = { sign: now, current: memoryFileAnswers(origin, scope, report) };
       }
     };
     const check = (): MemoryCaller => {

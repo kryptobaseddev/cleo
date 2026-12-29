@@ -65,6 +65,7 @@ import type { MemoryExportReport } from '@cleocode/contracts/memory/table-plan.j
 import { combineDigests, rowDigest } from '../../store/migration-safety.js';
 import { memorySpace, textOf } from './akb-plan.js';
 import { cellsDigest, readRowLine, rowLine } from './export.js';
+import { memoryWorkLog } from './table-plan.js';
 
 /** The last moment AKB knows: an entry that ends then has no end. */
 const NO_END = '9999-12-31T23:59:59.999Z';
@@ -86,7 +87,8 @@ const LABEL = '[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{1
 const DEVICE = new RegExp(`^${LABEL}$`);
 const ORIGIN = new RegExp(
   `^cleo:memory-export\\?scope=(shared:host|project:[a-p]{40})&device=(${LABEL})` +
-    '&source=([0-9a-f]{64})(?:&rules=([0-9a-f]{64}))?&replaces=([0-9a-f]{64}|none)$',
+    '&source=([0-9a-f]{64})(?:&answers=([0-9a-f]{64}))?(?:&rules=([0-9a-f]{64}))?' +
+    '&replaces=([0-9a-f]{64}|none)$',
 );
 
 /**
@@ -97,7 +99,7 @@ const ORIGIN = new RegExp(
  *
  * @task T16246
  */
-export const MEMORY_PLAN_RULES = 'b4b6ccf334285ba905ba208af76174e204c163fc82d7315fc6a2544281a2d55a';
+export const MEMORY_PLAN_RULES = '70b7964ca7566e3b37b5287bf457173bc741085953594516ca59a80c7c6989e8';
 
 /**
  * Whether a device label looks opaque. That it is not the machine's own id,
@@ -132,6 +134,13 @@ export const memoryOrigin = (
       rowDigest({ table, rows, digest, carriedRows: carried?.rows, carried: carried?.digest }),
     ),
   ),
+  answers: combineDigests(
+    report.tables.flatMap(({ table, rows, digest, carried }) => {
+      const kept = carried && { carriedRows: carried.rows, carried: carried.digest };
+      if (memoryWorkLog(table) === undefined) return rowDigest({ table, rows, digest, ...kept });
+      return kept ? rowDigest({ table, ...kept }) : [];
+    }),
+  ),
   rules: MEMORY_PLAN_RULES,
   replaces,
 });
@@ -143,18 +152,26 @@ export const memoryOrigin = (
  * @returns The `ref` of the evidence.
  * @task T16246
  */
-export const originRef = ({ scope, device, source, rules, replaces }: MemoryExportOrigin): string =>
+export const originRef = ({
+  scope,
+  device,
+  source,
+  answers,
+  rules,
+  replaces,
+}: MemoryExportOrigin): string =>
   `cleo:memory-export?scope=${scope}&device=${device}&source=${source}` +
+  `${answers === null ? '' : `&answers=${answers}`}` +
   `${rules === null ? '' : `&rules=${rules}`}&replaces=${replaces ?? 'none'}`;
 
 /** The origin that the stored evidence of a change names, if it names one and nothing else. */
 function originIn(evidence: string): MemoryExportOrigin | undefined {
   const items: Array<{ ref?: unknown }> = JSON.parse(evidence);
   const ref = String(items[0]?.ref);
-  const [, scope, device, source, rules = null, replaces] = ORIGIN.exec(ref) ?? [];
+  const [, scope, device, source, answers = null, rules = null, replaces] = ORIGIN.exec(ref) ?? [];
   if (!scope || !device || !source || !replaces) return undefined;
   if (!isDeepStrictEqual(items, [{ type: 'system', ref }])) return undefined;
-  return { scope, device, source, rules, replaces: replaces === 'none' ? null : replaces };
+  return { scope, device, source, answers, rules, replaces: replaces === 'none' ? null : replaces };
 }
 
 /**
@@ -185,7 +202,7 @@ export async function readMemoryOrigin(reader: AkbReader): Promise<MemoryExportO
  * @param scope - The store that the source is.
  * @param report - The source as it is now.
  * @param latest - The origin of the current export, when there is one.
- * @returns `current` when both have the same digest and the file was made by the rules of
+ * @returns `current` when both have the same full digest and the file was made by the rules of
  *   this version, `direct predecessor` when the
  *   current export names the file as the one it replaced, else only `not current`.
  * @task T16246
@@ -200,6 +217,25 @@ export function memoryFileState(
   if (file.scope !== now.scope) return 'not current';
   if (file.source === now.source && file.rules === now.rules) return 'current';
   return latest && originRef(latest) === originRef(now) ? 'direct predecessor' : 'not current';
+}
+
+/**
+ * Say whether a file may still answer for a source. Logs of everyday work do not count, so
+ * this never says that the file is a complete copy: only {@link memoryFileState} does.
+ *
+ * @param file - The file's origin, from {@link readMemoryOrigin}.
+ * @param scope - The store that the source is.
+ * @param report - The source as it is now.
+ * @returns False too for a file made by other rules or before it named such a digest.
+ * @task T16567
+ */
+export function memoryFileAnswers(
+  file: MemoryExportOrigin,
+  scope: MemoryStoreScope,
+  report: MemoryExportReport,
+): boolean {
+  const now = memoryOrigin(scope, file.device, report);
+  return file.scope === now.scope && file.answers === now.answers && file.rules === now.rules;
 }
 
 type Data = Readonly<Record<string, unknown>>;
