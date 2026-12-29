@@ -28,6 +28,7 @@ vi.mock('@cleocode/core/project-scope', async (importOriginal) => ({
 import { SessionHandler } from '../../../dispatch/domains/session.js';
 import { resolveFieldContext, setFieldContext } from '../../field-context.js';
 import { setFormatContext } from '../../format-context.js';
+import { cliOutput } from '../../renderers/index.js';
 import { sessionCommand } from '../session.js';
 
 const registry = join(root, '.cleo', 'background-jobs.json');
@@ -181,7 +182,28 @@ describe('cleo session job list and a restart hold (T16039)', () => {
 
   it('remove --human shows no command for a held job', async () => {
     setFormatContext({ format: 'human', source: 'flag', quiet: false });
-    expect(await run('remove', 'job_0000held')).not.toMatch(HELD_COMMAND);
+    const out = await run('remove', 'job_0000held');
+    expect(out).not.toMatch(HELD_COMMAND);
+    expect(out).toContain(HOLD.reason);
+    expect(out).not.toMatch(/\[object Object\]|undefined/);
+  });
+
+  it('a crash checkpoint shown with --human names the hold and how to lift it (T16040)', () => {
+    setFormatContext({ format: 'human', source: 'flag', quiet: false });
+    const print = vi.spyOn(console, 'log').mockImplementation(() => undefined);
+    const write = vi.spyOn(process.stdout, 'write').mockImplementation(() => true);
+    try {
+      cliOutput(
+        { jobs: [{ id: 'job_0000held', restartHold: HOLD, releaseCommand: RELEASE }] },
+        { command: 'session board', operation: 'session.board' },
+      );
+      const out = [...print.mock.calls, ...write.mock.calls].join('');
+      expect(out).toContain(HOLD.reason);
+      expect(out).toContain(RELEASE);
+    } finally {
+      print.mockRestore();
+      write.mockRestore();
+    }
   });
 
   it('the registry read keeps the stored values', async () => {

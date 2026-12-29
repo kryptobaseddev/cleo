@@ -2,12 +2,14 @@ import { beforeEach, describe, expect, it, vi } from 'vitest';
 
 // T14905 review nits: the CLI layer of cleo sync disable. Unregistering the subcommand, or
 // dropping --scope on the way to the store, must fail here.
-const calls = vi.hoisted(() => ({ disable: [] as Array<{ scope?: string; flags?: string[] }> }));
+const calls = vi.hoisted(() => ({
+  disable: [] as Array<{ scope?: string; flags?: string[]; reason?: string }>,
+}));
 vi.mock('@cleocode/core/cloud/nexus-sync-switch.js', async (importOriginal) => {
   const actual = await importOriginal<typeof import('@cleocode/core/cloud/nexus-sync-switch.js')>();
   return {
     ...actual,
-    disableSyncStore: async (opts: { scope?: string; flags?: string[] }) => {
+    disableSyncStore: async (opts: { scope?: string; flags?: string[]; reason?: string }) => {
       calls.disable.push(opts);
       return {
         scope: opts.scope ?? 'project',
@@ -51,7 +53,10 @@ describe('cleo sync disable CLI layer (T14905)', () => {
   it('the registered disable subcommand runs the same path with its --scope', async () => {
     const run = subs()['disable']?.run;
     expect(run).toBeTypeOf('function');
-    await run?.({ args: { scope: 'global' }, rawArgs: ['--scope', 'global'] });
-    expect(calls.disable[0]).toMatchObject({ scope: 'global' });
+    await run?.({
+      args: { scope: 'global', reason: 'large backlog' },
+      rawArgs: ['--scope', 'global', '--reason', 'large backlog'],
+    });
+    expect(calls.disable[0]).toMatchObject({ scope: 'global', reason: 'large backlog' });
   });
 });

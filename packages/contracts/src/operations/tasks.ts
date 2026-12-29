@@ -52,7 +52,13 @@ import type {
   TaskPlanResult,
   TaskView,
 } from '../tasks/index.js';
-import type { TasksTreeParamsInput, WorkGraphTreeResult } from '../workgraph.js';
+import type {
+  TasksFrontierParamsInput,
+  TasksTreeParamsInput,
+  WorkGraphReadyFrontierResult,
+  WorkGraphSubtreeSummaryResult,
+  WorkGraphTreeResult,
+} from '../workgraph.js';
 import type { DocsType } from './docs.js';
 import type { JsonSchema, OperationInputContract } from './input-contract.js';
 
@@ -2509,6 +2515,11 @@ export type TasksOps = {
   readonly list: readonly [TasksListParams, TasksListResult];
   readonly find: readonly [TasksFindParams, TasksFindResult];
   readonly tree: readonly [TasksTreeDispatchParams, TasksTreeDispatchResult];
+  readonly rollup: readonly [
+    { rootId: string; expectedDirectRollup?: string },
+    WorkGraphSubtreeSummaryResult,
+  ];
+  readonly frontier: readonly [TasksFrontierParamsInput, WorkGraphReadyFrontierResult];
   readonly blockers: readonly [TasksBlockersQueryParams, TasksBlockersQueryResult];
   readonly depends: readonly [TasksDependsParams, TasksDependsResult];
   readonly slice: readonly [TasksSliceParams, TasksSliceResult];

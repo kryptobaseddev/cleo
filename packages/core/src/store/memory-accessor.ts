@@ -941,6 +941,7 @@ export class BrainDataAccessor {
       type?: (typeof brainSchema.BRAIN_DECISION_TYPES)[number];
       confidence?: (typeof brainSchema.BRAIN_CONFIDENCE_LEVELS)[number];
       outcome?: (typeof brainSchema.BRAIN_OUTCOME_TYPES)[number];
+      confirmationState?: BrainDecisionRow['confirmationState'];
       contextTaskId?: string;
       limit?: number;
       /** Include invalidated and superseded records for historical inspection. */
@@ -970,6 +971,9 @@ export class BrainDataAccessor {
     }
     if (params.outcome) {
       conditions.push(eq(brainSchema.brainDecisions.outcome, params.outcome));
+    }
+    if (params.confirmationState) {
+      conditions.push(eq(brainSchema.brainDecisions.confirmationState, params.confirmationState));
     }
     if (params.contextTaskId) {
       conditions.push(eq(brainSchema.brainDecisions.contextTaskId, params.contextTaskId));

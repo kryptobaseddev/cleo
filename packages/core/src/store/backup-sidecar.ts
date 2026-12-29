@@ -30,7 +30,11 @@ import { createRequire } from 'node:module';
 import { basename, dirname, join } from 'node:path';
 import type { DatabaseSync } from 'node:sqlite';
 import { getLogger } from '../logger.js';
-import { snapshotRecoveryReason } from './recover-malformed-db.js';
+import {
+  openStoreRecoverySnapshot,
+  snapshotRecoveryReason,
+  storeSnapshotIdentity,
+} from './recover-malformed-db.js';
 
 /**
  * Format a Date as `YYYYMMDD-HHmmss` (local time) — mirrors the helper of
@@ -737,6 +741,63 @@ export function snapshotOpens(path: string): boolean {
   return probeSnapshot(path) === 'ok';
 }
 
+/** Per backup directory: the copies whose content passed, by name, with the file identity checked. */
+const VERIFIED_COPIES_FILE = '.verified-copies.json';
+
+/** The recorded checks of a backup directory; empty when missing or unreadable. */
+function readVerifiedCopies(backupDir: string): Record<string, string> {
+  try {
+    const parsed: Record<string, string> | null = JSON.parse(
+      readFileSync(join(backupDir, VERIFIED_COPIES_FILE), 'utf-8'),
+    );
+    return parsed !== null && typeof parsed === 'object' ? parsed : {};
+  } catch {
+    return {};
+  }
+}
+
+/**
+ * Whether a database copy holds a readable store: it has a schema and passes
+ * `PRAGMA quick_check`, which reads every page ({@link snapshotOpens} reads the
+ * schema only and passes a copy with damaged data pages). The check costs one
+ * full read of the file, so a pass is recorded in the backup directory with
+ * the file's identity (size, times, inode, header) and not repeated, in any
+ * process, until the file changes.
+ *
+ * @param path - The copy, in its final place.
+ * @returns True when its content was checked and is sound.
+ * @task T16331
+ */
+export function copyVerified(path: string): boolean {
+  if (!snapshotOpens(path)) return false;
+  const backupDir = dirname(path);
+  const name = basename(path);
+  let db: DatabaseSync | undefined;
+  try {
+    const identity = storeSnapshotIdentity(path).cacheKey;
+    if (readVerifiedCopies(backupDir)[name] === identity) return true;
+    db = openStoreRecoverySnapshot(path);
+    const rows = db.prepare('PRAGMA quick_check').all();
+    if (rows.length !== 1 || rows[0]?.['quick_check'] !== 'ok') return false;
+    const present = Object.entries(readVerifiedCopies(backupDir)).filter(([file]) =>
+      existsSync(join(backupDir, file)),
+    );
+    try {
+      writeFileSync(
+        join(backupDir, VERIFIED_COPIES_FILE),
+        JSON.stringify({ ...Object.fromEntries(present), [name]: identity }),
+      );
+    } catch {
+      // Not recorded: the next reader checks again.
+    }
+    return true;
+  } catch {
+    return false;
+  } finally {
+    db?.close();
+  }
+}
+
 /** Group a backup directory's files into capped sets; other files belong to none. */
 function backupSets(names: readonly string[]): Map<string, BackupSet> {
   const sets = new Map<string, BackupSet>();
@@ -815,7 +876,10 @@ export function enforceBackupByteCap(
     }
     return result;
   };
-  const opens = (name: string): boolean => state(name) === 'ok';
+  // Before a set goes, the copy that covers it must hold readable content (T16331).
+  const opens = (name: string): boolean =>
+    state(name) === 'ok' &&
+    (opts.probe !== undefined || !/\.db(\.|-|$)/.test(name) || copyVerified(join(backupDir, name)));
   // Sorted: readdir order differs by filesystem, and the plan must not.
   const names = readdirSync(backupDir)
     .filter((n) => !n.endsWith('.tmp'))
@@ -972,6 +1036,69 @@ export function enforceBackupByteCap(
   return finish();
 }
 
+/** The `backup` section of the project's `.cleo/config.json`; empty when it cannot be read. */
+function backupConfig(backupDir: string): { maxBytes?: unknown; autoMinAgeMinutes?: unknown } {
+  try {
+    const config = JSON.parse(
+      readFileSync(join(backupDir, '..', '..', 'config.json'), 'utf-8'),
+    ) as { backup?: { maxBytes?: unknown; autoMinAgeMinutes?: unknown } };
+    return config.backup ?? {};
+  } catch {
+    return {};
+  }
+}
+
+/** The default `backup.autoMinAgeMinutes`: one hour. */
+export const DEFAULT_AUTO_BACKUP_MIN_AGE_MINUTES = 60;
+
+/**
+ * How old the newest verified copy must be before an AUTOMATIC snapshot
+ * (session end, after a write) makes another one: `backup.autoMinAgeMinutes`
+ * from the project's `.cleo/config.json`, else
+ * {@link DEFAULT_AUTO_BACKUP_MIN_AGE_MINUTES}. `0` turns the rule off. Copies
+ * before a risky step and copies made by hand never consult it.
+ *
+ * @param backupDir - `<root>/.cleo/backups/sqlite`.
+ * @returns The minimum age in milliseconds.
+ * @task T16331
+ */
+export function resolveAutoBackupMinAgeMs(backupDir: string): number {
+  const configured = backupConfig(backupDir).autoMinAgeMinutes;
+  const minutes =
+    typeof configured === 'number' && configured >= 0
+      ? configured
+      : DEFAULT_AUTO_BACKUP_MIN_AGE_MINUTES;
+  return minutes * 60_000;
+}
+
+/** A copy CLEO made by itself: `<prefix>-<stamp>.db` or a migration copy. */
+const AUTOMATIC_COPY_RE =
+  /^(?:[a-z][a-z0-9_-]*-\d{8}-\d{6}\.db|.+\.migration-\d{8}-\d{6}(?:-\d+)?)$/;
+
+/**
+ * Count and size of the copies CLEO made by itself in a backup directory
+ * (session end, after a write, before a risky step); `cleo backup add` copies
+ * are not counted.
+ *
+ * @param backupDir - `<root>/.cleo/backups/sqlite`.
+ * @returns The number of files and their total size; zeros when there is no directory.
+ * @task T16331
+ */
+export function automaticCopyUsage(backupDir: string): { files: number; bytes: number } {
+  const usage = { files: 0, bytes: 0 };
+  if (!existsSync(backupDir)) return usage;
+  for (const name of readdirSync(backupDir)) {
+    if (!AUTOMATIC_COPY_RE.test(name)) continue;
+    try {
+      usage.bytes += statSync(join(backupDir, name)).size;
+      usage.files += 1;
+    } catch {
+      // rotated away meanwhile
+    }
+  }
+  return usage;
+}
+
 /**
  * The byte cap for a backup directory (T14278): `backup.maxBytes` from the
  * project's `.cleo/config.json`, else {@link DEFAULT_BACKUP_MAX_BYTES_FACTOR}
@@ -983,15 +1110,7 @@ export function enforceBackupByteCap(
  */
 export function resolveBackupMaxBytes(backupDir: string): number | null {
   const cleoDir = join(backupDir, '..', '..');
-  let configured: unknown;
-  try {
-    const config = JSON.parse(readFileSync(join(cleoDir, 'config.json'), 'utf-8')) as {
-      backup?: { maxBytes?: unknown };
-    };
-    configured = config.backup?.maxBytes;
-  } catch {
-    configured = undefined;
-  }
+  const configured = backupConfig(backupDir).maxBytes;
   if (typeof configured === 'number' && configured > 0) return configured;
   try {
     const maxBytes = DEFAULT_BACKUP_MAX_BYTES_FACTOR * statSync(join(cleoDir, 'cleo.db')).size;
