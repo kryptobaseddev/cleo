@@ -6,10 +6,11 @@
  * module after each file write; the second write to such a file in a session
  * gets one line naming the CLEO command that fits. It only ever warns.
  *
- * The rule reads the file NAME only, and only a name made up entirely of
- * status words, so `http-status-codes.md` or `todo-app-tutorial.md` stay
- * silent. What is kept is two empty marker files per hinted file, named by a
- * hash of its path, under `~/.cache/cleo/status-file/<session>/`.
+ * The rule reads the file's PATH only, never its text: a name made up entirely
+ * of status words, outside folders of commands, templates and test data, so `http-status-codes.md` or `todo-app-tutorial.md` stay
+ * silent. A name without an ending counts only in capitals (`TODO`), since
+ * `bin/status` is a script. What is kept is two empty marker files per hinted
+ * file, named by a hash of its path, under `~/.cache/cleo/status-file/<session>/`.
  *
  * @task T16511
  */
@@ -42,8 +43,12 @@ const STAMP = /^[tv]?\d+$/;
 /** Files CLEO or a package manager owns. A worktree under `.cleo/worktrees` is an ordinary checkout. */
 const MANAGED = /(?:^|\/)(?:\.cleo\/(?!worktrees\/)|\.changeset\/|node_modules\/)/;
 
-/** Folders whose files are named after what they do, such as a `/handoff` slash command. */
-const DEFINITIONS = /(?:^|\/)(?:commands|skills|agents|prompts|templates)\/[^/]+$/;
+/** Folders, at any depth, of slash commands, templates, examples and test data. */
+const DEFINITIONS =
+  /(?:^|\/)(?:commands|skills|agents|prompts|templates|examples?|tests?|__tests__|(?:__)?fixtures?(?:__)?)\//i;
+
+/** Below a documentation folder a one-word name (`docs/api/status.md`) is a page about the word. */
+const DOCS = /(?:^|\/)(?:docs?|documentation)\//i;
 
 /** Unused session folders are removed after this long. */
 const KEEP_MS = 7 * 24 * 60 * 60 * 1000;
@@ -70,13 +75,14 @@ const COMMANDS: Readonly<Record<StatusFileKind, string>> = {
  * ```
  */
 export function statusFileKind(path: string, root: string): StatusFileKind | null {
-  const name = /^(?:(.+)\.(?:md|markdown|txt)|([^.]+))$/i.exec(basename(path));
-  if (!name) return null;
-  const words = (name[1] ?? name[2] ?? '')
+  const file = basename(path);
+  const name = /^(.+)\.(?:md|markdown|txt)$/i.exec(file)?.[1] ?? /^[A-Z0-9_-]+$/.exec(file)?.[0];
+  if (name === undefined) return null;
+  const parts = name
     .toLowerCase()
     .split(/[^a-z0-9]+/)
-    .filter((word) => word !== '' && !STAMP.test(word))
-    .join('-');
+    .filter((word) => word !== '');
+  const words = parts.filter((word) => !STAMP.test(word)).join('-');
   if (!STATUS_NAME.test(words)) return null;
   const kind = KINDS.find(([, kindWords]) =>
     new RegExp(`(?:^|-)(?:${kindWords})(?:-|$)`).test(words),
@@ -86,7 +92,8 @@ export function statusFileKind(path: string, root: string): StatusFileKind | nul
   const place = (inside.startsWith('..') || isAbsolute(inside) ? path : inside)
     .split(sep)
     .join('/');
-  return MANAGED.test(place) || DEFINITIONS.test(place) ? null : kind[0];
+  if (MANAGED.test(place) || DEFINITIONS.test(place)) return null;
+  return parts.length === 1 && DOCS.test(place) ? null : kind[0];
 }
 
 /** Create an empty marker; `false` when it was already there. */
