@@ -25,6 +25,7 @@ const headPage = vi.hoisted(() => vi.fn());
 const crashRead = vi.hoisted(() => vi.fn());
 const itemsRead = vi.hoisted(() => vi.fn());
 const leadResume = vi.hoisted(() => vi.fn());
+const unsaved = vi.hoisted(() => vi.fn());
 const activeWorkers = vi.hoisted(() => vi.fn());
 vi.mock('@cleocode/adapters/orca-execution', () => ({
   OrcaExecutionBackend: class {
@@ -49,7 +50,7 @@ vi.mock('@cleocode/core/sessions/resume-board.js', async (original) => ({
 
 vi.mock('@cleocode/core/sessions/lead-checkpoint.js', () => ({
   readLeadCheckpointItems: itemsRead,
-  warnUnsavedWork: async () => {},
+  warnUnsavedWork: unsaved,
 }));
 
 import { SessionHandler } from '../session.js';
@@ -69,6 +70,7 @@ describe('session.board is a read-only project query (T15277)', () => {
     crashRead.mockReset().mockResolvedValue({ intent: { savedNextAction: 'Recover' }, mail: [] });
     leadResume.mockReset().mockResolvedValue(null);
     decisionPage.mockReset();
+    unsaved.mockClear();
   });
 
   it('T15646 leads with the typed handoff on CLI and MCP and keeps the board behind a flag', async () => {
@@ -278,6 +280,7 @@ describe('session.board is a read-only project query (T15277)', () => {
       });
       expect((await handler.query('board', { ...params, prs: false })).success).toBe(false);
       expect(headPage).toHaveBeenCalledTimes(2);
+      expect(unsaved).not.toHaveBeenCalled();
       expect(leadRead).not.toHaveBeenCalled();
     } finally {
       dispatch.mockRestore();
@@ -371,6 +374,7 @@ describe('session.board is a read-only project query (T15277)', () => {
         expect(itemsRead).toHaveBeenLastCalledWith('/local-project', section);
       }
       expect((await handler.query('board', { ...params, cursor: 'other' })).success).toBe(false);
+      expect(unsaved).toHaveBeenCalledTimes(2);
       expect(leadRead).not.toHaveBeenCalled();
       expect((await handler.query('board', { crashCheckpoint: true })).success).toBe(false);
       expect(
