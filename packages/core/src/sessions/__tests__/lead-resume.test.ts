@@ -18,6 +18,7 @@ import {
   listLeadDirectives,
   retireLeadDirective,
 } from '../../store/lead-directives.js';
+import { getBrainAccessor } from '../../store/memory-accessor.js';
 import { bindTerminalToSession, savedSessionEndKey } from '../../store/session-store.js';
 import { getNativeTasksDb } from '../../store/sqlite.js';
 import * as train from '../../tasks/merge-train.js';
@@ -1498,6 +1499,47 @@ describe('cleo resume leads with the typed handoff (T15646)', () => {
     expect((await readLeadStartup(root))?.resume).toBeNull();
   });
 
+  it('T16323: rechecks the current project lesson without exposing its incident', async () => {
+    const brain = await getBrainAccessor(root);
+    const before = (await read())!;
+    expect(before).not.toHaveProperty('projectLesson');
+    const lesson = {
+      id: 'O-check',
+      type: 'lesson',
+      title: 'Check the saved head before merging',
+      narrative: 'Private incident detail',
+      sourceType: 'manual',
+      createdAt: AT,
+    } as const;
+    await brain.addObservation(lesson);
+    const view = (await read())!;
+    expect(view.projectLesson).toEqual({
+      id: lesson.id,
+      rule: lesson.title,
+      _next: { fetch: 'cleo memory fetch O-check' },
+    });
+    expect(JSON.stringify(view)).not.toContain(lesson.narrative);
+    expect(view.cursor).toMatch(/^lead\./);
+    expect(view.cursor).not.toBe(before.cursor);
+    expect((await readResumeLead(root, false, true)).recheckCursor).toBe(view.cursor);
+
+    const replacement = { ...lesson, id: 'O-new', title: 'Verify both heads before merging' };
+    await brain.addObservation(replacement);
+    await brain.updateObservation(lesson.id, { invalidAt: AT, supersededBy: replacement.id });
+    const changed = (await read())!;
+    expect(changed.projectLesson?.rule).toBe(replacement.title);
+    expect(changed.cursor).not.toBe(view.cursor);
+    await brain.updateObservation(replacement.id, { invalidAt: AT });
+    const retired = (await read())!;
+    expect(retired).not.toHaveProperty('projectLesson');
+    expect(retired.cursor).not.toBe(changed.cursor);
+    await brain.addObservation({ ...lesson, id: 'O-unsafe && false' });
+    const unavailable = (await read())!;
+    expect(unavailable.projectLesson).toBeNull();
+    expect(unavailable.savedNextAction).toBe(ACTION);
+    expect(JSON.stringify(unavailable)).not.toContain('O-unsafe');
+  });
+
   it('T16207: names a moved head with both revisions and an unanswered unmet verdict', async () => {
     const OLD = 'cd34'.repeat(10);
     const link = (prNumber: number, headSha: string) =>
@@ -1581,7 +1623,21 @@ describe('cleo resume leads with the typed handoff (T15646)', () => {
     const blockers = many.map((pr) => `CI of #${pr} is red`);
     await blocked(blockers);
     github('OPEN', 60);
+    const beforeLesson = (await read())!;
+    const lessonId = 'O-6cab47f2-d5c9-4fed-ae96-1433c7037332';
+    await (await getBrainAccessor(root)).addObservation({
+      id: lessonId,
+      type: 'lesson',
+      title: 'Δ'.repeat(200),
+      sourceType: 'manual',
+      createdAt: AT,
+    });
     const full = (await read())!;
+    expect(full.projectLesson?._next.fetch).toBe(`cleo memory fetch ${lessonId}`);
+    expect(full.projectLesson?.rule).toBeNull();
+    expect(full.holds).toEqual(beforeLesson.holds);
+    expect(full.incumbent).toEqual(beforeLesson.incumbent);
+    expect(full.transferAuthorized).toBe(beforeLesson.transferAuthorized);
     expect(bytes(full)).toBeLessThanOrEqual(8192);
     expect(full).toMatchObject({ savedNextAction: ACTION, blockers });
     // What has no row is still named, and the named read shows it as it is on GitHub now.
