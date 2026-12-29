@@ -56,6 +56,8 @@ export interface SideFileSession {
 
 /** A session with what its files are judged by. */
 export interface SideFileCaller extends SideFileSession {
+  /** Directory the session or its tool works in. */
+  readonly cwd: string;
   /** Root of the CLEO project, or `null` outside any. */
   readonly project: string | null;
   /** Whether the person named this file in a message of their own. Asked only before a refusal. */
@@ -66,8 +68,6 @@ export interface SideFileCaller extends SideFileSession {
 export interface SideFileCall extends SideFileCaller {
   /** Input of the tool, unchanged. */
   readonly input: HookJsonValue | undefined;
-  /** Directory the tool runs in. */
-  readonly cwd: string;
 }
 
 /** A write that must not happen; its text is stored. */
@@ -111,6 +111,15 @@ export function repositoryOf(path: string): string | null {
   }
 }
 
+/** Whether the file lies in one of the session's folders, or in an Obsidian vault. */
+export function isWorkspace(path: string, folders: readonly (string | null)[], env: Env): boolean {
+  const home = env.HOME ? realPath(env.HOME) : undefined;
+  const own = folders.flatMap((folder) => (folder ? [realPath(folder)] : []));
+  for (let dir = dirname(path); dir !== home && dirname(dir) !== dir; dir = dirname(dir))
+    if (own.includes(dir) || existsSync(join(dir, '.obsidian'))) return true;
+  return false;
+}
+
 /** Whether git tracks the file. No answer counts as yes: it must not lead to a refusal. */
 function isTracked(repo: string, path: string): boolean {
   try {
@@ -139,20 +148,22 @@ function isAskedFor(call: SideFileCaller, path: string, env: Env): boolean {
 
 /** Decide one write; git and the person's messages are asked only when it matters. */
 export function judge(
-  write: Pick<ToolWrite, 'text' | 'generated'>,
+  write: Pick<ToolWrite, 'text' | 'edits' | 'generated'>,
   path: string,
   call: SideFileCaller,
   env: Env,
   staged = false,
 ): SideFileVerdict {
   const repo = repositoryOf(path);
+  const text = write.text ?? write.edits?.map((edit) => edit.next).join('\n');
   const facts = {
     path,
     repo,
     tracked: false,
     named: false,
+    workspace: repo === null && isWorkspace(path, [call.cwd, call.project], env),
     generated: write.generated,
-    ...(write.text !== null && { text: write.text }),
+    ...(text !== undefined && { text }),
   };
   const first = classifySideFile(facts, env);
   if (first.action !== 'refuse' && first.action !== 'count') return first;
@@ -200,7 +211,7 @@ export function storeSideFile(
     agent: env.CLEO_AGENT_ID?.trim() || `${call.provider}:${call.sessionId}`,
     source: `file:${path}`,
     // The harness's own files are not what `cleo resume` starts from.
-    kind: verdict.action === 'mirror' ? 'harness' : (verdict.kind ?? undefined),
+    kind: verdict.action === 'mirror' ? 'harness' : (verdict.kind ?? 'notes'),
     origin: { harness: call.provider, path },
     timeoutMs: SIDE_FILE_SAVE_MS,
   });
@@ -367,6 +378,6 @@ export function refusalText(refused: readonly RefusedSideFile[]): string {
   return [
     '[cleo] Not written, and nothing is lost. CLEO keeps the state of your work, so that cleo resume and every other agent can see it.',
     ...refused.map(storedLine),
-    'To change it, send the whole file again: that becomes the next version. A shell command did not run at all; repeat the rest of it without this file. If the person asked for this file by name, tell them it was held back.',
+    'To change it, send the whole file again: that becomes the next version. A shell command did not run at all; repeat the rest of it without this file. Text that only feeds a command, such as a commit message, belongs in the temporary folder. If the person asked for this file by name, tell them it was held back.',
   ].join('\n');
 }

@@ -2077,6 +2077,7 @@
       "supersedes",
       "task_id",
       "text",
+      "uid",
       "visibility"
     ],
     "tasks_schema_meta": [

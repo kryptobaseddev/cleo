@@ -10,7 +10,7 @@ export interface SaveStateInput {
   project: string;
   /** The whole state, in any form. */
   text: string;
-  /** Who saves. Default: `CLEO_AGENT_ID`, then the bound session. */
+  /** Who saves. Default: `CLEO_AGENT_ID`, then the name in the bound session, then its id. */
   agent?: string;
   /** Session it was written in. Default: the caller's own, when it has one. */
   sessionId?: string;
@@ -66,6 +66,8 @@ export interface SavedStatePart {
   text?: string;
   /** Why it could not. */
   error?: string;
+  /** True when a credential in it was masked. */
+  masked?: boolean;
 }
 
 /** Tasks, pull requests and runs a saved text names. */
@@ -116,10 +118,36 @@ export interface SavedState {
   current: boolean;
 }
 
+/** One saved state on one line. */
+export interface SavedStateLine {
+  /** Who saved it. */
+  agent: string;
+  /** What it replaces when saved again, when it is not a save by command. */
+  source?: string;
+  /** When it was saved. */
+  createdAt: string;
+  /** First line of the text. */
+  text: string;
+  /** Command that prints it whole. */
+  read: string;
+}
+
+/** Saved states as `cleo resume`, `cleo briefing` and a session start show them. */
+export interface ResumeSavedStates {
+  /** What the asking agent saved last, whole in `cleo resume`. `clipped`: only its start. */
+  own?: SavedStateLine & { clipped?: true };
+  /** Newest first: other texts of this agent, then, for the lead, those of every other agent. */
+  others?: SavedStateLine[];
+  /** How many are not shown, and the command that lists them. */
+  more?: { count: number; read: string };
+}
+
 /** The answer to a save. It is given only once the state is on disk. */
 export interface SaveStateResult {
   /** Record id. */
   id: string;
+  /** Name of the project it was saved in. */
+  project: string;
   /** Who it was saved for. */
   agent: string;
   /** Command that prints it whole. */
@@ -130,7 +158,7 @@ export interface SaveStateResult {
   digest: string;
   /** False when the last save already said the same: `id` is then that one. */
   changed: boolean;
-  /** True when a credential was masked, so the stored text is not the whole one. */
+  /** True when a credential was masked, in the text or in a part: `notes` says where. */
   masked: boolean;
   /** The save it took the place of, still readable by id. */
   replaced?: string;

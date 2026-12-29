@@ -44,8 +44,6 @@ const OPEN: ReadonlySet<unknown> = new Set(['failed', 'text-not-seen', 'no-proje
 
 /** A turn or session that ends. */
 export interface SideFileTurn extends SideFileCaller {
-  /** Directory the session works in. */
-  readonly cwd: string;
   /** When the session began, in milliseconds; unknown for a harness that does not tell. */
   readonly started?: number;
 }

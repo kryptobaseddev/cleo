@@ -33,6 +33,7 @@ import type {
   KnowledgeReplacement,
   ProjectHandoff,
   ResumeBoard,
+  ResumeSavedStates,
   ResumeSummary,
   RetrievalBundle,
   SessionBriefingShowParams,
@@ -311,6 +312,8 @@ export interface SessionBriefing {
    * the store could not be read (a warning says so).
    */
   resume?: ResumeSummary;
+  /** What the caller saved last, in one line, and how many other texts there are (T16577). */
+  savedStates?: ResumeSavedStates;
   /** Checkout counts on the first briefing after an interrupted session. */
   worktreeRecovery?: WorktreeRecoverySummary;
   /**
@@ -774,6 +777,16 @@ async function composeBriefing(
       `Resume board unavailable: ${error instanceof Error ? error.message : String(error)}`,
     );
   }
+  // T16577: what the caller saved last. `cleo resume` prints it whole.
+  let savedStates: ResumeSavedStates | undefined;
+  try {
+    const { savedStatesForResume } = await import('./save-state.js');
+    savedStates = await savedStatesForResume(projectRoot, { brief: true });
+  } catch (error) {
+    knowledgeWarnings.push(
+      `Saved states unavailable: ${error instanceof Error ? error.message : String(error)}. Run cleo save --list`,
+    );
+  }
   // T14926: claims whose agent went offline past the threshold strand their
   // tasks. Include checks before advising any release.
   let unownedClaims: ResumeBoard['unowned'] | undefined;
@@ -1171,6 +1184,7 @@ async function composeBriefing(
   // Build partial briefing for contract assertion
   const partialBriefing: SessionBriefing = {
     ...(resume && { resume }),
+    ...(savedStates && { savedStates }),
     ...(worktreeRecovery && { worktreeRecovery }),
     ...(unownedClaims && { unownedClaims }),
     lastSession: cleanedLastSession,
