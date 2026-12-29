@@ -26,9 +26,24 @@ function isRecord(value: HookJsonValue | undefined): value is JsonObject {
 const NOT_THE_PERSON =
   /<(system-reminder|teammate-message|task-notification|local-command-\w+)\b[\s\S]*?<\/\1>/g;
 
+/** Whether a person wrote this turn. Claude Code writes the summary of a compacted session as a user turn. */
+function isPersonTurn(turn: JsonObject): boolean {
+  if (turn.type !== 'user' || turn.isMeta === true || turn.isSidechain === true) return false;
+  if (turn.isCompactSummary === true) return false;
+  return !isRecord(turn.origin) || turn.origin.kind === 'human';
+}
+
+/** Whether a text holds this file name, and not only as the end of a longer one. */
+function holdsName(text: string, name: string): boolean {
+  for (let at = text.indexOf(name); at >= 0; at = text.indexOf(name, at + 1))
+    if (!/[\w.-]/.test(text[at - 1] ?? '') && !/[\w-]/.test(text[at + name.length] ?? ''))
+      return true;
+  return false;
+}
+
 /**
  * Whether the person named a file in a message of their own. Tool results,
- * turns of subagents and messages of other agents do not count.
+ * turns of subagents, summaries and messages of other agents do not count.
  *
  * @param transcript - the end of the session's transcript, one JSON object per line.
  * @param file - the file's name.
@@ -43,19 +58,14 @@ export function personNamed(transcript: string, file: string): boolean {
     } catch {
       return false;
     }
-    if (
-      !isRecord(turn) ||
-      turn.type !== 'user' ||
-      turn.isMeta === true ||
-      turn.isSidechain === true
-    )
-      return false;
+    if (!isRecord(turn) || !isPersonTurn(turn)) return false;
     const content = isRecord(turn.message) ? turn.message.content : undefined;
     const parts = Array.isArray(content) ? content : [content];
     return parts.some((part) => {
       const text = isRecord(part) && part.type === 'text' ? part.text : part;
       return (
-        typeof text === 'string' && text.replace(NOT_THE_PERSON, '').toLowerCase().includes(wanted)
+        typeof text === 'string' &&
+        holdsName(text.replace(NOT_THE_PERSON, '').toLowerCase(), wanted)
       );
     });
   });

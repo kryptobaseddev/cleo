@@ -7,8 +7,10 @@
  * carries out the answer; no adapter has a rule of its own.
  *
  * The question is turned round: a text file counts as tracking material unless
- * something speaks against it. Only a clear name outside the product is refused.
- * The rest is counted, so false alarms are measured before more is refused.
+ * something speaks against it. Refused are a clear name outside the product, and
+ * sentences the agent keeps in a lasting folder that belongs to no repository and
+ * no work of its own. The rest is counted, so false alarms are measured before
+ * more is refused.
  *
  * Pure: it opens no file. The caller finds the repository of the file, asks git
  * whether it is tracked, and passes the text it was about to write.
@@ -51,6 +53,7 @@ export type SideFileReason =
   | 'tracked'
   | 'data'
   | 'tracking-name'
+  | 'agent-notes'
   | 'unclear';
 
 /** The answer of {@link classifySideFile}. */
@@ -71,6 +74,8 @@ export interface SideFileWrite {
   readonly tracked: boolean;
   /** The person named this file in a message of their own. */
   readonly named: boolean;
+  /** The file lies in the folder the session works in, or in a person's notes vault. */
+  readonly workspace?: boolean;
   /** The output of a program, not text the agent wrote. */
   readonly generated?: boolean;
   /** The new text, when the harness shows it; tells prose from data in JSON and YAML. */
@@ -79,7 +84,7 @@ export interface SideFileWrite {
 
 /** Tracking words, first match wins. A name's words are joined with `-` before matching. */
 const KINDS: ReadonlyArray<readonly [SideFileKind, string]> = [
-  ['waiting', 'waiting(?:-on|-for)?'],
+  ['waiting', 'waiting(?:-on|-for)?|owner-(?:questions?|answers?|decisions?|directions?)'],
   ['todo', 'to-?dos?(?:-?list)?|open-?(?:items?|tasks?|points?)|next-?steps?'],
   ['handoff', 'hand-?(?:offs?|overs?)'],
   ['resume', 'resume(?:-?points?)?'],
@@ -99,8 +104,8 @@ const TRACKING_NAME = new RegExp(`^(?:(?:${QUALIFIER}|${ANY_KIND})(?:-|$))+$`);
 /** A date, a number, a version or a task id: `2026`, `05`, `v3`, `t1566`. */
 const STAMP = /^[tv]?\d+$/;
 
-/** Written by a package manager or for a release. A worktree under `.cleo/worktrees` is an ordinary checkout. */
-const MANAGED = /(?:^|\/)(?:\.changeset|node_modules|\.git)\//;
+/** Written by a package manager or for a release, or thrown away. A worktree under `.cleo/worktrees` is an ordinary checkout. */
+const MANAGED = /(?:^|\/)(?:\.changeset|node_modules|\.git|\.Trash)\//;
 
 /** CLEO's own folder. The CLI writes there, an agent's file tool should not. */
 const CLEO_FOLDER = /(?:^|\/)\.cleo\/(?!worktrees\/)/;
@@ -115,6 +120,20 @@ const DOCS = /(?:^|\/)(?:docs?|documentation)\//i;
 /** Further folders of a repository that hold the product itself. */
 const PRODUCT =
   /(?:^|\/)(?:src|lib|app|public|static|assets|content|config|locales|i18n|migrations|schemas?|\.github)\//i;
+
+/** Folders for what a command reads once: a commit message, the text of a pull request. */
+const TEMPORARY =
+  /^(?:\/private)?\/(?:tmp|var\/(?:tmp|folders))\/|(?:^|\/)(?:te?mp|scratch(?:pad)?)\//i;
+
+/** Below the home directory: what a person opens, and the settings of programs. */
+const PERSONAL =
+  /^(?:Desktop|Documents|Downloads|Library|OneDrive|Dropbox|\.config|\.claude|\.codex|\.agents|\.kimi(?:-code)?|\.opencode|\.orca)\//;
+
+/** Notes in words. A page in HTML is mostly a product, and `x.test.ts.txt` is a copy of source. */
+const NOTE_NAME = /^[^.]+(?:\.\d[^.]*)*\.(?:md|markdown|txt)$/i;
+
+/** Marked as not for others, such as a customer's case; it does not go into the store unasked. */
+const PRIVATE = /[^a-z]private(?:[^a-z]|$)/i;
 
 /** Files that belong to a project or a harness by name, wherever they lie. */
 const PRODUCT_NAME =
@@ -242,6 +261,21 @@ function holdsProse(text: string): boolean {
 }
 
 /**
+ * Whether an agent keeps notes for itself here: sentences, in a lasting folder
+ * outside every repository, that is neither the person's nor the session's work.
+ */
+function isAgentNote(write: SideFileWrite, home: string | undefined): boolean {
+  const { path, repo, text } = write;
+  if (repo !== null || write.workspace || write.generated || text === undefined) return false;
+  const place = path.split(sep).join('/');
+  const own = home ? placeOf(path, home) : place;
+  const elsewhere = [TEMPORARY, CLEO_FOLDER, DEFINITIONS, DOCS, PRODUCT, PRIVATE].some((folder) =>
+    folder.test(place),
+  );
+  return NOTE_NAME.test(basename(path)) && !elsewhere && !PERSONAL.test(own) && holdsProse(text);
+}
+
+/**
  * Decide what happens to one write.
  *
  * @param write - the file and what is known about it.
@@ -273,8 +307,8 @@ export function classifySideFile(
   const product =
     repo !== null && (DEFINITIONS.test(place) || DOCS.test(place) || PRODUCT.test(place));
   if (kind !== null) {
-    // `resume.md` alone may be a CV, and `status.json` the output of a program.
-    const clear = !data && !(kind === 'resume' && /^resume\./.test(file));
+    // `resume.md` alone may be a CV, `receipt.html` a page, and `status.json` the output of a program.
+    const clear = !data && !/^resume\.|^[a-z]+\.html?$/.test(file);
     const refuse = clear && !product && !write.tracked && !write.generated;
     return { action: refuse ? 'refuse' : 'count', reason: 'tracking-name', kind };
   }
@@ -282,5 +316,6 @@ export function classifySideFile(
   if (write.tracked) return pass('tracked');
   if (write.generated) return pass('data');
   if (data && (write.text === undefined || !holdsProse(write.text))) return pass('data');
+  if (isAgentNote(write, env.HOME)) return { action: 'refuse', reason: 'agent-notes', kind: null };
   return { action: 'count', reason: 'unclear', kind: null };
 }
