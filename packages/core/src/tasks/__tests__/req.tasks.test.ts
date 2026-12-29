@@ -11,6 +11,7 @@ import { CleoError } from '../../errors.js';
 import { captureProjectScope, worktreeScope } from '../../project-scope.js';
 import { _forceSystemdRunAvailable } from '../../resources/spawn-wrapper.js';
 import { awaitBackgroundOps, createOperationExecutionContext } from '../../store/background-ops.js';
+import { acceptanceOfRows } from '../../store/converters.js';
 import type { DataAccessor } from '../../store/data-accessor.js';
 import { closeDb, getNativeTasksDb } from '../../store/sqlite.js';
 import { createSqliteDataAccessor } from '../../store/sqlite-data-accessor.js';
@@ -110,6 +111,31 @@ describe('typed requirement persistence', () => {
     vi.unstubAllEnvs();
     _forceSystemdRunAvailable(undefined);
     await rm(root, { recursive: true, force: true });
+  });
+
+  it('keeps a criterion the acceptance text lacks when it adds a gate (T16188)', async () => {
+    await accessor.transaction((tx) =>
+      tx.updateTaskFields('T121', { acceptanceJson: JSON.stringify(original.slice(1)) }),
+    );
+    const typed = gate();
+    const { task } = await reqAdd(root, 'T121', typed, accessor);
+    expect(task.acceptance).toEqual([...original, typed]);
+    expect((await accessor.getAcRows('T121')).slice(0, 2).map((r) => r.text)).toEqual(original);
+  });
+
+  it('rebuilds the text from the rows and keeps what no row holds unless it was removed (T16188)', () => {
+    const rows = [
+      { text: 'tests pass', kind: 'text', sourceKey: 'text:1' },
+      { text: 'Complete child T2: new title', kind: 'child_task', sourceKey: 'child:T2' },
+    ] as const;
+    const stored = ['never had a row', 'Complete child T2: old title', 'removed', 'tests pass'];
+    expect(acceptanceOfRows(stored, rows, (item) => item === 'removed')).toEqual([
+      'tests pass',
+      'Complete child T2: new title',
+      'never had a row',
+    ]);
+    const same = rows.map((r) => r.text);
+    expect(acceptanceOfRows(same, rows)).toBe(same);
   });
 
   it('preserves every gate field, literal text and canonical AC projection in a fresh process', async () => {
@@ -703,12 +729,14 @@ describe('typed requirement persistence', () => {
     });
 
     it('migrate proposes the executable in cmd and its arguments in args', async () => {
+      const command = 'pnpm run check returns exit 0';
       const task = (await accessor.loadSingleTask('T121'))!;
       await accessor.transaction(async (tx) => {
-        await tx.upsertSingleTask({ ...task, acceptance: ['pnpm run check returns exit 0'] });
+        await tx.upsertSingleTask({ ...task, acceptance: [command] });
       });
       const preview = await reqMigrate(root, 'T121', false, accessor);
-      expect(preview.proposals[0]!.proposed).toMatchObject({
+      // The criteria the text no longer names are listed too (T16188).
+      expect(preview.proposals.find((p) => p.original === command)?.proposed).toMatchObject({
         kind: 'command',
         cmd: 'pnpm',
         args: ['run', 'check'],

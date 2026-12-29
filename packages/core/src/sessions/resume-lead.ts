@@ -411,7 +411,7 @@ export function ambiguousDirection(
     }),
     ...(readOnly &&
       lead && {
-        settledBy: `Only the current lead, ${lead.agent}@${lead.host}, can settle this. That lead runs cleo session board --lead, which gives it the exact confirmation command.`,
+        settledBy: `Only the current lead, ${lead.agent}@${lead.host}, can settle this. That lead runs cleo session board --lead to review the evidence.`,
       }),
   };
 }
@@ -747,9 +747,9 @@ export async function readLeadHandoff(
     const refused = engineError<ResumeLeadCheckpoint>('E_VALIDATION', conflict, {
       details: 'context-only',
       fix:
-        (checked.success && checked.older
-          ? 'Read the root notes, then save a new checkpoint. '
-          : '') + targetFix('kind' in saved ? undefined : saved.prNumber),
+        checked.success && checked.older
+          ? 'Read the root notes and verify the current target before saving a new checkpoint.'
+          : targetFix('kind' in saved ? undefined : saved.prNumber),
     });
     if (!ambiguous) return { ...refused, older: checked.success && checked.older };
     return {
@@ -1637,6 +1637,19 @@ const observation = z.object({
     .nullable(),
 });
 
+/** AgentMBX's mark on a seat whose holder it lost sight of, while the lease stands (T16196). */
+const unverifiedSeat = z.object({
+  state: z.literal('stale'),
+  evidence: z.enum(['unknown', 'unverified']),
+  liveness: z.object({
+    state: z.literal('unknown'),
+    unverified: z.object({
+      reason: z.string().regex(/^[a-z-]{1,40}$/),
+      last_confirmed: z.string().datetime().nullable().catch(null),
+    }),
+  }),
+});
+
 /** A lease-bound wait and a private correlation key for an uncertain start. */
 export type WaitSeat = { lease: string; native: string };
 
@@ -1753,6 +1766,12 @@ export async function observeLead(
     if (!parsed.success) return unknown('invalid');
     const { key, epoch, state, evidence, head, liveness } = parsed.data;
     if (key !== expected) return unknown('project-mismatch');
+    // Neither proof of life nor a free seat. A lead that is truly stale has no such mark.
+    const lost = unverifiedSeat.safeParse(raw);
+    if (head && lost.success) {
+      const { reason, last_confirmed: lastConfirmed } = lost.data.liveness.unverified;
+      return { state: 'unverified' as const, reason, lastConfirmed, epoch, head };
+    }
     if (evidence === 'unverified' || (state === 'none') !== (head === null))
       return unknown('unverified');
     // A new mailbox after a restore can be empty while the same project

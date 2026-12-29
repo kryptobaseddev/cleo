@@ -21,6 +21,7 @@ import {
   provider,
   query,
   root,
+  session,
   shell,
   useSharedConversation,
   WORKER,
@@ -35,17 +36,22 @@ import {
 describe('a worker that starts by name only in the lead’s conversation', () => {
   useSharedConversation();
 
-  it('continues a crashed lead whose id is still exported, and leaves the worker its conversation', async () => {
+  it('hands a crashed lead whose id is still exported over by a resume only', async () => {
     const started = await shell('cleo session start --agent lead', {
       CLAUDE_CODE_SESSION_ID: 'race-earlier',
     });
     const lead = started.body.data.id;
     const worker = (await cli('session', 'start', '--agent', 'worker')).body.data.id;
     const exported = (text: string) => shell(text, { CLEO_SESSION_ID: lead });
-    // The exported id is enough: every process of that session is gone (T15876).
-    await leadSwitchesBack('true', lead, exported);
+    // Changed by T16276: a helper inherits the id too, so it no longer hands the session over.
+    const refused = await exported('cleo update T7000 --note inherited');
+    expect(refused.body.error?.codeName, refused.label).toBe('E_SESSION_UNBOUND');
+    expect(refused.body.error.fix, refused.label).toContain(`'cleo session resume ${lead}'`);
+    expect(notes()).not.toContain('inherited');
     const plainly = await cli(...write);
     expect(plainly.body.meta.sessionId, plainly.label).toBe(worker);
+    await leadSwitchesBack(`cleo session resume ${lead}`, lead, exported);
+    expect(session(worker)).toBe('active');
   }, 180_000);
 
   it.each([

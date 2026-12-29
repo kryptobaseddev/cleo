@@ -128,14 +128,14 @@ describe('listWorktrees — multi-source union (T9804)', () => {
     vi.clearAllMocks();
   });
 
-  it('git-native entries without sentinel match get source=cleo-spawn', async () => {
+  it('git-native entries without sentinel match get source=manual (T16296)', async () => {
     const result = await listWorktrees({ projectRoot: tmpDir });
     expect(result.success).toBe(true);
     if (!result.success) return;
 
     const wt1 = result.data.worktrees.find((w) => w.branch === 'task/T1001');
     expect(wt1).toBeDefined();
-    expect(wt1?.source).toBe('cleo-spawn');
+    expect(wt1?.source).toBe('manual');
   });
 
   it('git-native entry WITH matching sentinel entry gets source from sentinel', async () => {
@@ -226,7 +226,7 @@ describe('listWorktrees — multi-source union (T9804)', () => {
     // Should have exactly 2 entries: primary + wt1
     expect(result.data.worktrees).toHaveLength(2);
     for (const wt of result.data.worktrees) {
-      expect(wt.source).toBe('cleo-spawn');
+      expect(wt.source).toBe('manual');
     }
   });
 
@@ -237,7 +237,7 @@ describe('listWorktrees — multi-source union (T9804)', () => {
     if (!result.success) return;
     expect(result.data.worktrees).toHaveLength(2);
     for (const wt of result.data.worktrees) {
-      expect(wt.source).toBe('cleo-spawn');
+      expect(wt.source).toBe('manual');
     }
   });
 });

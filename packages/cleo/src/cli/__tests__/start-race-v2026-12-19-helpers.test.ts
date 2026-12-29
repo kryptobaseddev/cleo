@@ -1,15 +1,15 @@
 import { existsSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { getTaskAccessor } from '@cleocode/core/store/data-accessor';
-import { formatProjectManifest } from '@cleocode/paths';
 import { describe, expect, it } from 'vitest';
 import {
   addTask,
   conversation,
   holder,
+  kept,
   named,
   notes,
-  PROJECT,
+  prepareWork,
   query,
   root,
   seen,
@@ -44,14 +44,6 @@ describe('T16259: a lead that v2026.12.19 stored, beside helpers on record in it
       ...{ ...none, omitted, warnings: [] },
     });
   };
-  /** What a refused caller must leave as it was. */
-  const kept = () =>
-    [
-      'SELECT * FROM session_terminal_bindings ORDER BY rowid',
-      'SELECT id, status, claimed_by_session, lease_expires_at, notes_json FROM tasks_tasks ORDER BY id',
-      'SELECT id, status, ended_at FROM tasks_sessions ORDER BY id',
-      "SELECT value FROM tasks_schema_meta WHERE key = 'lead_checkpoint'",
-    ].map(query);
   /** Every way to act in the session, by a caller that must not: each is refused and writes nothing. */
   const refusedEverywhere = async (caller: NodeJS.ProcessEnv, id: string) => {
     const before = kept();
@@ -72,26 +64,6 @@ describe('T16259: a lead that v2026.12.19 stored, beside helpers on record in it
       expect(hook.label).not.toContain('"sessionId":"' + id);
     }
     expect(kept()).toEqual(before);
-  };
-  /** The tasks of `work`, with T7001 as the declared continuation, so that it takes a checkpoint. */
-  const prepareWork = async () => {
-    await addTask('T7002');
-    await addTask('T7003');
-    writeFileSync(
-      join(root, '.cleo', 'project.json'),
-      formatProjectManifest({
-        schemaVersion: 1,
-        id: PROJECT,
-        name: 'Start race',
-        resumeAnchors: {
-          schemaVersion: 1,
-          projectId: PROJECT,
-          rootTaskIds: ['T7001', 'T7003'],
-          continuation: { kind: 'task', id: 'T7001' },
-          source: { kind: 'task', id: 'T7003' },
-        },
-      }),
-    );
   };
   /** Update, claim and checkpoint in one program, which stays until \`go\`. */
   const work = `cleo update T7000 --note first >&2 && cleo claim T7002 >&2 && cleo update T7001 --checkpoint-task T7003 --note next >&2 && touch up; ${until('go')}; cleo update T7000 --note second`;

@@ -135,6 +135,26 @@ const memorySearchHybrid = lazyOperation(
 const memoryTimeline = lazyOperation(
   async () => (await import('@cleocode/core/memory/engine-compat')).memoryTimeline,
 );
+const verifyMemoryEntry = lazyOperation(
+  async () => (await import('@cleocode/core/memory/public-api')).verifyMemoryEntry,
+);
+
+/**
+ * What is wrong with the origins a store call names, or `undefined`. Dropping
+ * a malformed one would store the entry without its link (T16179).
+ *
+ * @param listKey - The list that carries linked task ids for this operation.
+ */
+function originParamProblem(
+  params: Record<string, unknown> | undefined,
+  listKey: 'examples' | 'applicableTypes',
+): string | undefined {
+  const doc = params?.['linkedDoc'];
+  if (doc !== undefined && typeof doc !== 'string') return 'linkedDoc must be a string';
+  const list = params?.[listKey];
+  const isStrings = Array.isArray(list) && list.every((item) => typeof item === 'string');
+  return list === undefined || isStrings ? undefined : `${listKey} must be an array of strings`;
+}
 
 // ---------------------------------------------------------------------------
 // Memory Handler Class
@@ -1788,6 +1808,18 @@ export class MemoryHandler implements DomainHandler {
               startTime,
             );
           }
+          const problem = originParamProblem(params, 'examples');
+          if (problem) {
+            return errorResult(
+              'mutate',
+              'memory',
+              operation,
+              // @sync-invariant none:input-shape a malformed origin is refused before any write
+              'E_INVALID_INPUT',
+              problem,
+              startTime,
+            );
+          }
           const storePatternType = paramString(params, 'type') as
             | Parameters<typeof memoryPatternStore>[0]['type']
             | undefined;
@@ -1804,6 +1836,7 @@ export class MemoryHandler implements DomainHandler {
               mitigation: paramString(params, 'mitigation'),
               examples: paramStringArray(params, 'examples'),
               successRate: paramNumber(params, 'successRate'),
+              linkedDoc: paramString(params, 'linkedDoc'),
             },
             projectRoot,
           );
@@ -1823,6 +1856,18 @@ export class MemoryHandler implements DomainHandler {
               startTime,
             );
           }
+          const problem = originParamProblem(params, 'applicableTypes');
+          if (problem) {
+            return errorResult(
+              'mutate',
+              'memory',
+              operation,
+              // @sync-invariant none:input-shape a malformed origin is refused before any write
+              'E_INVALID_INPUT',
+              problem,
+              startTime,
+            );
+          }
           const result = await memoryLearningStore(
             {
               insight,
@@ -1831,6 +1876,7 @@ export class MemoryHandler implements DomainHandler {
               actionable: paramBool(params, 'actionable'),
               application: paramString(params, 'application'),
               applicableTypes: paramStringArray(params, 'applicableTypes'),
+              linkedDoc: paramString(params, 'linkedDoc'),
             },
             projectRoot,
           );
@@ -1961,90 +2007,12 @@ export class MemoryHandler implements DomainHandler {
           }
 
           try {
-            await getBrainDb(projectRoot);
-            const nativeDb = getBrainNativeDb(projectRoot);
-            if (!nativeDb) {
-              return errorResult(
-                'mutate',
-                'memory',
-                operation,
-                'E_DB_UNAVAILABLE',
-                'brain.db is unavailable',
-                startTime,
-              );
+            const verified = await verifyMemoryEntry(projectRoot, entryId);
+            if (!verified.success) {
+              const { code, message } = verified.error;
+              return errorResult('mutate', 'memory', operation, code, message, startTime);
             }
-
-            const tables = [
-              'brain_observations',
-              'brain_decisions',
-              'brain_patterns',
-              'brain_learnings',
-            ] as const;
-
-            const now = new Date().toISOString().replace('T', ' ').slice(0, 19);
-            let found = false;
-            let foundTable = '';
-            let alreadyVerified = false;
-
-            // T9976 — track narrative for doc-attachment round-trip check.
-            let foundNarrative: string | null = null;
-
-            for (const tbl of tables) {
-              try {
-                // For brain_observations, also fetch narrative so we can detect
-                // doc-attachment entries and round-trip against the docs store.
-                const selectSql =
-                  tbl === 'brain_observations'
-                    ? `SELECT id, verified, narrative FROM ${tbl} WHERE id = ? AND invalid_at IS NULL LIMIT 1`
-                    : `SELECT id, verified FROM ${tbl} WHERE id = ? AND invalid_at IS NULL LIMIT 1`;
-                const row = nativeDb.prepare(selectSql).get(entryId) as
-                  | { id: string; verified: number; narrative?: string | null }
-                  | undefined;
-
-                if (row) {
-                  found = true;
-                  foundTable = tbl;
-                  alreadyVerified = row.verified === 1;
-                  foundNarrative = row.narrative ?? null;
-
-                  if (!alreadyVerified) {
-                    if (tbl === 'brain_observations') {
-                      // T1897: also write validated_at for ground-truth promotion timestamp
-                      try {
-                        nativeDb
-                          .prepare(
-                            `UPDATE ${tbl} SET verified = 1, updated_at = ?, validated_at = ? WHERE id = ?`,
-                          )
-                          .run(now, now, entryId);
-                      } catch {
-                        // validated_at may not exist on older DBs — fall back to verified-only
-                        nativeDb
-                          .prepare(`UPDATE ${tbl} SET verified = 1, updated_at = ? WHERE id = ?`)
-                          .run(now, entryId);
-                      }
-                    } else {
-                      nativeDb
-                        .prepare(`UPDATE ${tbl} SET verified = 1, updated_at = ? WHERE id = ?`)
-                        .run(now, entryId);
-                    }
-                  }
-                  break;
-                }
-              } catch {
-                // Try next table
-              }
-            }
-
-            if (!found) {
-              return errorResult(
-                'mutate',
-                'memory',
-                operation,
-                'E_NOT_FOUND',
-                `Entry '${entryId}' not found in any brain table (or is invalidated)`,
-                startTime,
-              );
-            }
+            const { table, alreadyVerified, verifiedAt, narrative } = verified.data;
 
             // T9976 — doc-attachment round-trip check.
             // When the verified entry is a doc-attachment observation, confirm
@@ -2052,11 +2020,9 @@ export class MemoryHandler implements DomainHandler {
             // removed, surface a warning without blocking the verify.
             let attachmentMissing: boolean | undefined;
             let attachmentId: string | undefined;
-            if (foundTable === 'brain_observations' && foundNarrative) {
+            if (table === 'brain_observations' && narrative) {
               try {
-                const payload = JSON.parse(
-                  foundNarrative,
-                ) as Partial<DocAttachmentObservationPayload>;
+                const payload = JSON.parse(narrative) as Partial<DocAttachmentObservationPayload>;
                 if (payload.kind === 'doc-attachment' && typeof payload.attachmentId === 'string') {
                   attachmentId = payload.attachmentId;
                   const store = createAttachmentStore();
@@ -2073,10 +2039,10 @@ export class MemoryHandler implements DomainHandler {
                 success: true,
                 data: {
                   id: entryId,
-                  table: foundTable.replace('brain_', ''),
+                  table: table.replace('brain_', ''),
                   verified: true,
                   alreadyVerified,
-                  verifiedAt: alreadyVerified ? null : now,
+                  verifiedAt,
                   // T9976 — doc-attachment round-trip fields (only present when applicable).
                   ...(attachmentId !== undefined ? { attachmentId } : {}),
                   ...(attachmentMissing !== undefined ? { attachmentMissing } : {}),

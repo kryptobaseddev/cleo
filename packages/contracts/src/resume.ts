@@ -580,7 +580,7 @@ export interface ResumeOrphanSession {
   closedAt: string;
   /** Open tasks it held that no session has claimed since: adopt them with {@link adopt}. */
   claims: string[];
-  /** What it was doing, derived from audit, claims, commits and PRs. */
+  /** What it was doing, derived from audit, claims, commits and PRs, or the steps its own end gave. */
   continuation: SessionContinuation | null;
   /** The one command that claims every task in {@link claims} for the caller. */
   adopt: string;
@@ -1098,14 +1098,14 @@ export interface ResumeLeadView extends DuplicateSessionReport, ResumeHandoffLab
   /** Open decisions across sessions. A failed read has a null count. */
   pendingQuestions?: { count: number | null; read: string };
   /**
-   * Accepted decisions of the lead's roots that are in force, newest first, at most three (T16207).
+   * Up to three current accepted decisions, checkpoint citations and replacements before roots.
    * They use spare bytes only. A failed read has a null count.
    */
   decisions?: {
     count: number | null;
     /** `read` prints a shortened text whole. */
     items: { id: string; text: string; read?: string }[];
-    /** Lists them all, when some are not in `items`. */
+    /** Pages all sources, including cited pending, withdrawn and replaced decisions. */
     read?: string;
   };
   /**
@@ -1130,6 +1130,8 @@ export interface ResumeLeadView extends DuplicateSessionReport, ResumeHandoffLab
   };
   /** Context only. The pinned read returns the original, unsplit checkpoint. */
   historicalContext?: { text: string; read: string };
+  /** Latest project rule. A null rule needs a fetch. A null preview means the read failed. */
+  projectLesson?: ResumeBoard['projectLesson'] | null;
   /**
    * Unanswered unmet verdicts on the live heads of open PRs, one row per PR and task (T16207).
    * Verdicts on an older head do not count. A failed read has a null count.
@@ -1257,7 +1259,14 @@ export interface ResumeLeadView extends DuplicateSessionReport, ResumeHandoffLab
     heads?: { number: number; headRefOid: string }[];
   };
   /** The recorded lead. An observation, never the reader's authority. */
-  incumbent: { state: string; agent?: string; host?: string };
+  incumbent: {
+    state: string;
+    agent?: string;
+    host?: string;
+    /** Only when `unverified`: AgentMBX lost sight of the holder, who may still run (T16196). */
+    reason?: string;
+    lastConfirmed?: string | null;
+  };
   /** This read never transfers the role. */
   transferAuthorized: false;
   /** Session recovery this call performed, when it changed, kept or failed anything (CLI `cleo resume` only). */
@@ -1550,6 +1559,8 @@ export interface ResumeProjectAnchors {
   rootNotes?: {
     /** Pass each params object directly to this tool. The continuation has its own fetch. */
     mcp: 'cleo_tasks_show';
+    /** Older or undated reads left out of a capped briefing. The full view lists them all. */
+    omitted?: number;
     items: {
       /** Compare to notePage.total and refresh the board after a concurrent append. */
       total: number;

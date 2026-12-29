@@ -103,6 +103,15 @@ describe('a worker that starts by name only in the lead’s conversation', () =>
         `export R=${reviewer} C=${checker} CLEO_AGENT_ID=lead`,
         'say start cleo session start --agent lead --field /data/id; cat start.json >lead.id',
         'say evidence cleo verify T7001 --gate implemented --evidence "commit:$(git rev-parse HEAD);files:work.txt;satisfies:T7001#AC1;satisfies:T7001#AC2;satisfies:T7001#AC3;satisfies:T7001#AC4"',
+        // Changed by T16276: this lead has no checkpoint, and a helper with a session of its own
+        // looks the same. A second session whose program is gone needs one resume.
+        ...(left === 'a dead process'
+          ? [
+              'say early env -u CLEO_AGENT_ID CLEO_SESSION_ID=$R cleo update T7000 --note early',
+              'say resume1 env CLEO_SESSION_ID=$R CLEO_AGENT_ID=reviewer cleo session resume $R',
+              'say resume2 env -u CLEO_AGENT_ID CLEO_SESSION_ID=$C cleo session resume $C',
+            ]
+          : []),
         'say own env CLEO_SESSION_ID=$R CLEO_AGENT_ID=reviewer cleo update T7000 --note own',
         'say lead1 cleo update T7000 --note lead1',
         'say leadname env CLEO_SESSION_ID=$R cleo update T7000 --note leadname',
@@ -119,6 +128,11 @@ describe('a worker that starts by name only in the lead’s conversation', () =>
       await vi.waitFor(() => expect(existsSync(at('ready'))).toBe(true), 120_000);
       for (const name of ['start', 'evidence', 'packet'])
         expect(ran(name).code, ran(name).label).toBe(0);
+      if (left === 'a dead process') {
+        expect(ran('early').code, ran('early').label).toBe(24);
+        expect(ran('early').label).toContain(`cleo session resume ${reviewer}`);
+        for (const name of ['resume1', 'resume2']) expect(ran(name).code, ran(name).label).toBe(0);
+      }
       const id = readFileSync(at('lead.id'), 'utf8').trim();
       const wrote = { own: reviewer, lead1: id, leadname: reviewer, lead2: id, bare: reviewer };
       const script = { 'script-own': reviewer, 'script-lead': reviewer, 'script-bare': reviewer };
@@ -203,8 +217,11 @@ describe('a worker that starts by name only in the lead’s conversation', () =>
     if (seat === 'without') {
       expect(wrote.code, wrote.label).toBe(24);
       expect(wrote.body.error.fix).toContain("put 'env -u CLEO_AGENT_ID' before this command");
+      // Changed by T16276: without the seat the id alone is no proof; the printed resume comes first.
+      const resume = `env -u CLEO_AGENT_ID cleo session resume ${reviewer}`;
+      expect(wrote.body.error.fix).toContain(`run '${resume}' once`);
       const again = await shell(
-        `CLEO_SESSION_ID=${reviewer} env -u CLEO_AGENT_ID cleo update T7001 --note second`,
+        `export CLEO_SESSION_ID=${reviewer}; ! env -u CLEO_AGENT_ID cleo update T7001 --note early >&2 && ${resume} >&2 && env -u CLEO_AGENT_ID cleo update T7001 --note second`,
         { CLEO_AGENT_ID: 'lead' },
       );
       expect(again.code, again.label).toBe(0);

@@ -88,15 +88,22 @@ describe('a worker that starts by name only in the lead’s conversation', () =>
       );
       expect(wrote.code, wrote.label).toBe(0);
       expect(wrote.body.meta.sessionId, wrote.label).toBe(holder('T7001'));
-      // Its process is gone: the exported id continues it from another conversation, and says so.
+      // Its process is gone. Changed by T16276: a helper inherits the exported id too, so another
+      // conversation continues the session only after the resume that its refusal names.
+      const id = String(holder('T7001'));
+      const later = { ...caller, [conversation]: 'race-other', CLEO_SESSION_ID: id };
+      const refused = await shell('cleo update T7000 --note other', later, program);
+      expect(refused.body.error?.codeName, refused.label).toBe('E_SESSION_UNBOUND');
+      expect(refused.body.error.fix, refused.label).toContain(`'cleo session resume ${id}'`);
+      expect(notes()).not.toContain('other');
       const other = await shell(
-        'cleo update T7000 --note other',
-        { ...caller, [conversation]: 'race-other', CLEO_SESSION_ID: String(holder('T7001')) },
+        `cleo session resume ${id} >&2 && cleo update T7000 --note other`,
+        later,
         program,
       );
       expect(other.code, other.label).toBe(0);
-      expect(other.body.meta.sessionId, other.label).toBe(holder('T7001'));
-      expect(line(other, 'W_SESSION_ACTING'), other.label).toContain("agent 'lead', holds T7001");
+      expect(other.body.meta.sessionId, other.label).toBe(id);
+      expect(holder('T7001')).toBe(id);
     },
     180_000,
   );

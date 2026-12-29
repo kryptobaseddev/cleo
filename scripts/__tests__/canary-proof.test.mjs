@@ -28,12 +28,12 @@ const proof = (runs, reports = { 7: REPORT }) => provenCanary(SHA, gh(runs, repo
 
 describe('provenCanary (T16253)', () => {
   it('takes a canary of the same commit whose run and soak passed', () => {
-    expect(proof([RUN])).toBe(V);
+    expect(proof([RUN])).toEqual({ version: V, runId: 7 });
   });
 
   it('passes over an unproven canary to an older proven one', () => {
     const newer = { ...RUN, id: 8, head_branch: 'v2026.12.21-canary.4', conclusion: 'failure' };
-    expect(proof([newer, RUN])).toBe(V);
+    expect(proof([newer, RUN])).toEqual({ version: V, runId: 7 });
   });
 
   it.each([
