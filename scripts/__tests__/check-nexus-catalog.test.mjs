@@ -1,4 +1,4 @@
-/** @task T15328 */
+/** @task T15992 */
 import { describe, expect, it } from 'vitest';
 import { compareNexusCatalogs } from '../check-nexus-catalog.mjs';
 
@@ -51,35 +51,79 @@ function fixture() {
     },
   };
   const wire = {
-    CLEO_RPC_REMOTE_OPERATIONS: ['tasks.find', 'tasks.delete', 'tasks.claim'],
+    CLEO_RPC_REMOTE_OPERATIONS: host.CLEO_RPC_REMOTE_OPERATIONS.filter(
+      (key) => key !== 'check.review.verdict',
+    ),
     CLEO_RPC_MUTATE_OPERATIONS: ['tasks.delete', 'tasks.claim'],
     CLEO_RPC_SESSION_BOUND_OPERATIONS: ['tasks.claim'],
     CLEO_RPC_APPROVAL_OPERATIONS: ['tasks.delete'],
   };
-  const read = ['nexus_whoami', 'cleo_tasks_find'];
-  const listings = { read, full: [...read, 'cleo_tasks_claim', 'cleo_tasks_delete'] };
+  const read = ['nexus_whoami', 'cleo_tasks_find', 'cleo_tasks_claim_show', 'cleo_admin_tool_tree'];
+  const context = host
+    .exposedOperations()
+    .filter(
+      (op) => op.gateway === 'query' && ['check', 'docs', 'session', 'memory'].includes(op.domain),
+    )
+    .map((op) => ({ name: host.operationToToolName(op) }));
+  const listings = {
+    read,
+    context,
+    full: [...read, ...context, 'cleo_tasks_claim', 'cleo_tasks_delete'],
+  };
   return { host, wire, listings, check: () => compareNexusCatalogs(host, wire, listings) };
 }
 
 describe('Nexus catalog audit', () => {
-  it('distinguishes a missing source route from a deployment awaiting a release', () => {
-    const { wire, listings, check } = fixture();
-    const initial = check();
-    expect(initial).toMatchObject({ host: 27, nexus: 3, read: 1, full: 3, writes: 2 });
-    expect(initial.gaps).toHaveLength(24);
-    expect(initial.gaps.filter((g) => g.kind === 'memory read')).toHaveLength(8);
-    expect(initial.gaps.every((g) => g.missing === 'Nexus allowlist')).toBe(true);
-    wire.CLEO_RPC_REMOTE_OPERATIONS.push('tasks.claim.show');
-    expect(check().gaps.filter((g) => g.missing === 'deployment')).toEqual([
-      { tool: 'cleo_tasks_claim_show', kind: 'discovery read', missing: 'deployment' },
-    ]);
-    for (const list of [listings.read, listings.full]) list.push({ name: 'cleo_tasks_claim_show' });
-    expect(check().gaps.map((g) => g.tool)).not.toContain('cleo_tasks_claim_show');
+  it('separates ordinary reads from consented context and keeps the verdict host-only', () => {
+    expect(fixture().check()).toMatchObject({
+      host: 27,
+      nexus: 26,
+      read: 3,
+      context: 21,
+      full: 26,
+      writes: 2,
+      gaps: [{ tool: 'cleo_check_review_verdict', missing: 'Nexus allowlist' }],
+    });
   });
   it.each([
     ['stale gap', ({ host }) => host.CLEO_RPC_REMOTE_OPERATIONS.pop()],
     ['unclassified omission', ({ host }) => host.CLEO_RPC_REMOTE_OPERATIONS.push('tasks.new')],
-    ['new source route', ({ wire }) => wire.CLEO_RPC_REMOTE_OPERATIONS.push('memory.find')],
+    ['reviewer route', ({ wire }) => wire.CLEO_RPC_REMOTE_OPERATIONS.push('check.review.verdict')],
+    ['reviewer listing', ({ listings }) => listings.full.push('cleo_check_review_verdict')],
+    [
+      'missing context listing',
+      ({ listings }) => {
+        delete listings.context;
+      },
+    ],
+    ['context omits a read', ({ listings }) => listings.context.pop()],
+    ['duplicate context entry', ({ listings }) => listings.context.push('cleo_memory_find')],
+    ['ordinary read exposes memory', ({ listings }) => listings.read.push('cleo_memory_find')],
+    ['context exposes ordinary read', ({ listings }) => listings.context.push('cleo_tasks_find')],
+    ['context permits writes', ({ listings }) => listings.context.push('cleo_tasks_claim')],
+    [
+      'new context read advertised as ordinary',
+      ({ host, wire, listings }) => {
+        host.CLEO_RPC_REMOTE_OPERATIONS.push('memory.new');
+        wire.CLEO_RPC_REMOTE_OPERATIONS.push('memory.new');
+        listings.read.push('cleo_memory_new');
+        listings.full.push('cleo_memory_new');
+      },
+    ],
+    [
+      'missing tree route',
+      ({ wire }) => {
+        wire.CLEO_RPC_REMOTE_OPERATIONS = wire.CLEO_RPC_REMOTE_OPERATIONS.filter(
+          (k) => k !== 'admin.tool-tree',
+        );
+      },
+    ],
+    [
+      'missing claim discovery',
+      ({ listings }) => {
+        listings.full = listings.full.filter((tool) => tool !== 'cleo_tasks_claim_show');
+      },
+    ],
     [
       'unadvertised host operation',
       ({ wire }) => wire.CLEO_RPC_REMOTE_OPERATIONS.push('tasks.unknown'),
