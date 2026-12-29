@@ -1896,7 +1896,8 @@ export const SYNC_CATALOG: SyncCatalog = {
         "committed_at": {"type":"TEXT","timestamp":true},
         "tagged_at": {"type":"TEXT","timestamp":true},
         "pushed_at": {"type":"TEXT","timestamp":true},
-        "uid": {"type":"TEXT"}
+        "uid": {"type":"TEXT"},
+        "operations_json": {"type":"TEXT"}
       },
       "references": [],
       "foreignKeys": [],

@@ -1049,6 +1049,7 @@ export interface ResumeLeadBoard
   decisionsRead?: string;
   /** Worktrees CLEO removed by itself (T16412). Absent when there was none. */
   removedWorktrees?: WorktreeAutoRemovals;
+  liveRelease?: ResumeLeadView['liveRelease'];
 }
 
 /**
@@ -1152,6 +1153,17 @@ export async function readResumeLead(
   const unshown = await holdsCheck(taskHolds?.standing ?? []);
   const { HOLD_CHECK } = await import('./task-holds.js');
   const finish = async (source: ResumeLeadBoard): Promise<ResumeLeadBoard> => {
+    const page = await finishRemovals(source);
+    const { liveRelease } = read;
+    if (liveRelease === undefined) return page;
+    const { liveReleaseViews } = await import('./resume-lead-view.js');
+    const views = liveReleaseViews(liveRelease);
+    const shown = views.map((view): ResumeLeadBoard => ({ ...page, liveRelease: view }));
+    // The generic pointer gives way before the live release does.
+    const last = { ...page, guidance: undefined, liveRelease: views.at(-1) };
+    return fitLeadAddition(page, limit, ...shown, last);
+  };
+  const finishRemovals = async (source: ResumeLeadBoard): Promise<ResumeLeadBoard> => {
     const page = await finishAction(source);
     const { readWorktreeAutoRemovals } = await import('../worktree/audit.js');
     const removed = readWorktreeAutoRemovals(projectRoot, saved?.at ?? null);
@@ -1479,6 +1491,16 @@ function currentProjectLesson(db: DatabaseSync) {
   }
 }
 
+/** The live release, undefined when none is recorded, null when the read failed (T16551). */
+async function currentLiveRelease(db: DatabaseSync) {
+  const { readLiveRelease } = await import('../release/release-record.js');
+  try {
+    return readLiveRelease(db);
+  } catch {
+    return null;
+  }
+}
+
 /** Apply one owner-wait observation after all source, queue and hold projections. */
 async function readLeadWithWait(
   projectRoot: string,
@@ -1521,6 +1543,10 @@ async function readLeadWithWait(
   if (recheckCursor && projectLesson !== undefined)
     recheckCursor =
       'lead.' + hash('sha256', JSON.stringify([recheckCursor, projectLesson]), 'base64url');
+  const liveRelease = await currentLiveRelease(nativeDb(projectRoot));
+  if (recheckCursor && liveRelease !== undefined)
+    recheckCursor =
+      'lead.' + hash('sha256', JSON.stringify([recheckCursor, liveRelease]), 'base64url');
   const changes = read.check?.prChanges;
   const headChanges =
     !board.handoff.success &&
@@ -1541,6 +1567,7 @@ async function readLeadWithWait(
   return {
     ...read,
     projectLesson,
+    liveRelease,
     // A refreshed link can hide a moved head from the handoff check. The old reviews cannot authorize a cache hit.
     board: { ...board, recheckCursor: headChanges ? null : recheckCursor },
     saved,
@@ -4807,6 +4834,7 @@ async function addLeadFacts(
     moved,
     decisions,
     projectLesson,
+    liveRelease,
     jobs,
     registeredJobs,
   }: Awaited<ReturnType<typeof readLeadWithWait>>,
@@ -4950,6 +4978,17 @@ async function addLeadFacts(
         { ...page, projectLesson },
         { ...page, projectLesson: reference },
       ]),
+    );
+  }
+  if (liveRelease !== undefined) {
+    const { liveReleaseViews } = await import('./resume-lead-view.js');
+    const views = liveReleaseViews(liveRelease);
+    fitted = fitLeadAddition(
+      fitted,
+      spare,
+      ...views.map((shown) => ({ ...fitted, liveRelease: shown })),
+      // Rows that only repeat what a named read prints give way to it.
+      ...leanerViews(fitted, headsPage).map((page) => ({ ...page, liveRelease: views.at(-1) })),
     );
   }
   const bytes = Buffer.byteLength(JSON.stringify(fitted));
@@ -6796,6 +6835,11 @@ async function readResumeBoardSnapshot(
   const db = nativeDb(projectRoot);
   const projectLesson = !after && !gitAfter ? currentProjectLesson(db) : undefined;
   if (projectLesson === null) warnings.push('Project lesson unavailable');
+  const liveRelease = !after && !gitAfter ? await currentLiveRelease(db) : undefined;
+  if (liveRelease === null) warnings.push('Live release unavailable');
+  // It stands before the tasks and owner questions, so its size is bounded here.
+  const shownRelease =
+    liveRelease && (await import('./resume-lead-view.js')).liveReleaseViews(liveRelease)[1];
 
   const readLinkedPrs = (targetIds: readonly string[]) =>
     guarded<LinkedPr[]>(
@@ -7263,6 +7307,7 @@ async function readResumeBoardSnapshot(
       pendingQuestions: pendingOwnerQuestions(owner.map((q) => q.decisionId)),
     }),
     ...(projectLesson && { projectLesson }),
+    ...(shownRelease && { liveRelease: shownRelease }),
     ...(taskMemory && { taskMemory }),
     summary,
     ...(registered.harnessJobs && { harnessJobs: registered.harnessJobs }),

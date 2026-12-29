@@ -2,6 +2,7 @@
  * Fit the lead's typed handoff into the few KB `cleo resume` prints first.
  * @task T15646
  */
+import type { LiveRelease } from '@cleocode/contracts';
 import type {
   AmbiguousDirection,
   ResumeHarnessJobs,
@@ -815,4 +816,41 @@ export function leadViewIncomplete(view: ResumeLeadView): string[] {
   else if (prs.savedQueue !== 'matches') gaps.add('unknown PR queue');
   for (const { section } of omitted) gaps.add(section === 'prHeads' ? 'PR heads' : section);
   return [...gaps];
+}
+
+/** Bytes of one follow-up, and of the version the platform gave. */
+const RELEASE_TEXT_BYTES = 160;
+
+/** A longer rollback is left out whole: nobody should run half a command. */
+const RELEASE_ROLLBACK_BYTES = 480;
+
+/**
+ * The live release for a view of limited size, from ten follow-ups to none (T16551).
+ * The count, the notice and the command that prints the whole record always stay.
+ *
+ * @param live - The live release, or null when it could not be read.
+ * @returns Ever smaller views. The second is short enough for any page.
+ */
+export function liveReleaseViews(live: LiveRelease | null): (LiveRelease | null)[] {
+  if (!live) return [null];
+  const { rollback, liveVersion, openFollowUps, ...facts } = live;
+  const { count, items } = openFollowUps;
+  const bare = {
+    ...facts,
+    ...(liveVersion && { liveVersion: firstLine(liveVersion, RELEASE_TEXT_BYTES) }),
+  };
+  const full = {
+    ...bare,
+    ...(rollback && size(rollback) <= RELEASE_ROLLBACK_BYTES && { rollback }),
+  };
+  const rows = (shown: number) => ({
+    count,
+    items: items.slice(0, shown).map((item) => firstLine(item, RELEASE_TEXT_BYTES)),
+  });
+  return [
+    { ...full, openFollowUps: rows(10) },
+    { ...full, openFollowUps: rows(3) },
+    { ...full, openFollowUps: rows(0) },
+    { ...bare, openFollowUps: rows(0) },
+  ];
 }

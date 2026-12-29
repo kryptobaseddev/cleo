@@ -16,6 +16,7 @@ import type {
   SessionEndResult,
   SessionRegisteredJobs,
 } from './operations/session.js';
+import type { LiveRelease } from './release/release-record.js';
 import type { LinkedPr } from './review-verdict.js';
 import type { TaskPriority, TaskStatus, TaskType, TaskWaitingOn } from './task.js';
 import type { UnownedClaim, UnownedClaimsReport } from './unowned-claims.js';
@@ -1145,6 +1146,8 @@ export interface ResumeLeadView extends DuplicateSessionReport, ResumeHandoffLab
   historicalContext?: { text: string; read: string };
   /** Latest project rule. A null rule needs a fetch. A null preview means the read failed. */
   projectLesson?: ResumeBoard['projectLesson'] | null;
+  /** The live release and its open follow-ups (T16551). Absent when none is recorded, null when unreadable. */
+  liveRelease?: LiveRelease | null;
   /**
    * Unanswered unmet verdicts on the live heads of open PRs, one row per PR and task (T16207).
    * Verdicts on an older head do not count. A failed read has a null count.
@@ -1887,6 +1890,8 @@ export interface ResumeBoard extends DuplicateSessionReport {
     rule: string | null;
     _next: { fetch: string };
   };
+  /** First page only. The live release and its open follow-ups (T16551). */
+  liveRelease?: LiveRelease;
   /** First page only. Up to two project decisions and two lessons linked to the task or its epic. */
   taskMemory?: {
     taskId: string;

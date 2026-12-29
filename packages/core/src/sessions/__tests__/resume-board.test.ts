@@ -14,6 +14,7 @@ import { join } from 'node:path';
 import type { ResumeMergeQueue } from '@cleocode/contracts';
 import { formatProjectManifest } from '@cleocode/paths';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { recordRelease } from '../../release/release-record.js';
 import { getTaskAccessor } from '../../store/data-accessor.js';
 import { getBrainAccessor } from '../../store/memory-accessor.js';
 import { bindTerminalToSession } from '../../store/session-store.js';
@@ -852,6 +853,32 @@ it('T15304 shows an SDK end without a stored handoff and preserves real history'
   expect(mixed.projectHandoff.sessionsRead).toBe(1);
   expect(mixed.continuity).toMatchObject([{ id: 'ses_other', note: 'handoff of ses_other' }]);
   expect(recent().map((r) => r.rows)).toEqual([1]);
+});
+
+it('T16551: many long follow-ups of the live release push no task or owner question off the board', async () => {
+  const options = { prs: false, mbx: false, gitPage: false, limit: 5 };
+  const { board: before } = await computeFittedResumeBoard(root, options);
+  expect(before.ownerInput?.length).toBeGreaterThan(0);
+  expect(before).not.toHaveProperty('liveRelease');
+  await recordRelease(
+    root,
+    '1.4.0',
+    {
+      rollback: { command: 'publish 1.3', target: '1.3.0' },
+      followUps: Array.from({ length: 40 }, (_, i) => `${i} ${'x'.repeat(300)}`),
+    },
+    true,
+  );
+  const { board } = await computeFittedResumeBoard(root, options);
+  expect(board.liveRelease).toMatchObject({
+    version: 'v1.4.0',
+    openFollowUps: { count: 40 },
+    read: 'cleo release show v1.4.0',
+  });
+  expect(board.liveRelease?.openFollowUps.items).toHaveLength(3);
+  expect(Buffer.byteLength(JSON.stringify(board.liveRelease))).toBeLessThan(1200);
+  expect(board.tasks?.items.map(({ id }) => id)).toEqual(before.tasks?.items.map(({ id }) => id));
+  expect(board.ownerInput).toEqual(before.ownerInput);
 });
 
 describe('T15551 project lesson on cold resume', () => {

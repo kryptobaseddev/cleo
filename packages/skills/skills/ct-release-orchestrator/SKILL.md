@@ -7,7 +7,7 @@ adrRefs:
   - ADR-063
   - ADR-065
 metadata:
-  version: 3.21.0
+  version: 3.22.0
   tier: on-demand
   install: harness
   covers:
@@ -15,6 +15,7 @@ metadata:
     - packages/core/src/validation/protocols/protocols-markdown/release.md
     - packages/cleo/src/cli/commands/release.ts
     - packages/core/src/release/cut.ts
+    - packages/core/src/release/release-record.ts
     - packages/core/src/release/authorization.ts
   loomStage: release
   lastReviewed: 2026-12-21
@@ -54,6 +55,22 @@ Owns the canonical 4-verb release pipeline established by SPEC-T9345 and finalis
 > Each verb owns exactly one state transition. No verb performs more than one mutation. Multi-step orchestration uses `ship-e2e-smoke` (validator) — never compose the verbs into a custom script. The one sanctioned end-to-end runner is `scripts/release-run.mjs` (below).
 
 **Single release PR (T13825, owner choice 2026-10-16).** `node scripts/release-run.mjs <ver> --epic <id> --notes-review <file> [--execute]` runs plan → independent notes review (`{"reviewer","notesSha256","approved":true}` by someone other than the operator, for the plan's exact `meta.releaseNotes`) → `release/plan-<ver>` (one commit, plan + CHANGELOG.md, on the default branch's HEAD, made through the GitHub API) → `cleo release open <ver> --ref release/plan-<ver>` → waits for release-prepare and the bump PR's dispatched `CI` on its exact head → version-only assert against the merge-base → `gh pr merge --admin --merge --match-head-commit` plus the `.cleo/audit/force-bypass.jsonl` line → explicit `git tag -a` on the merge commit and push. The bump PR carries the plan and the bump. Dry-run by default; every step resumes on re-run. `--ref` alone dispatches on any plan branch; preflight skips carry over only when it adds release-plan files alone.
+
+## Record what runs and undoes a release (T16551)
+
+For any project, also one that publishes no package:
+
+```bash
+cleo release record 1.4.0 --data '{"liveVersion":"212","targets":["place-1"],"commit":"<sha>","buildFile":"build/game.rbxl","approval":{"by":"owner","how":"ask tool"},"followUps":["T123"]}'
+cleo release record 1.4.0 --live --data '{"smoke":"join and save pass","restart":"servers restarted","rollback":{"command":"<command>","target":"1.3.2"},"dataChecks":["saves load"]}'
+cleo release show 1.4.0
+cleo release rollback 1.4.0 --reason "..."          # marks it only and returns the recorded command: run that yourself
+```
+
+- `--live` is refused without `rollback`. With no way back, say why: `{"none":"..."}`.
+- A given field replaces the stored one, `null` clears it. Put fields of your own under `extra`. The record syncs to other devices: no secrets, no local paths.
+- `cleo resume` and `cleo session board --lead` show the live release and its open follow-ups. A task id closes with its task; clear a text by sending the list again.
+- After a rollback the release before it is the live one again. The version that was rolled back cannot go live again.
 
 ## One-command release (default, T14102)
 

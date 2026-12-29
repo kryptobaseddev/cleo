@@ -11,6 +11,7 @@ import type { Session, Task } from '@cleocode/contracts';
 import { formatProjectManifest } from '@cleocode/paths';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { readProjectResumeAnchors } from '../../project-info.js';
+import { recordRelease } from '../../release/release-record.js';
 import { getTaskAccessor } from '../../store/data-accessor.js';
 import {
   addLeadDirective,
@@ -1634,6 +1635,35 @@ describe('cleo resume leads with the typed handoff (T15646)', () => {
     expect(unavailable.projectLesson).toBeNull();
     expect(unavailable.savedNextAction).toBe(ACTION);
     expect(JSON.stringify(unavailable)).not.toContain('O-unsafe');
+  });
+
+  it('T16551: shows the live release and its open follow-ups on resume and the lead board', async () => {
+    const before = (await read())!;
+    expect(before).not.toHaveProperty('liveRelease');
+    const record = (followUps: string[]) =>
+      recordRelease(
+        root,
+        '1.4.0',
+        { rollback: { command: 'publish 1.3', target: '1.3.0' }, followUps },
+        true,
+      );
+    await record(['watch the save errors']);
+    const view = (await read())!;
+    expect(view.liveRelease).toMatchObject({
+      version: 'v1.4.0',
+      rollback: { target: '1.3.0' },
+      openFollowUps: { count: 1, items: ['watch the save errors'] },
+      read: 'cleo release show v1.4.0',
+    });
+    expect(view).toMatchObject({ savedNextAction: ACTION, holds: before.holds });
+    expect(view.cursor).not.toBe(before.cursor);
+    expect((await readResumeLead(root, false, true)).liveRelease).toEqual(view.liveRelease);
+    // Many long follow-ups are cut, never the count, the action or the ceiling.
+    await record(Array.from({ length: 40 }, (_, i) => `${i} ${'x'.repeat(300)}`));
+    const full = (await read())!;
+    expect(full.liveRelease?.openFollowUps.count).toBe(40);
+    expect(full.savedNextAction).toBe(ACTION);
+    expect(bytes(full)).toBeLessThanOrEqual(8192);
   });
 
   it('T16207: names a moved head with both revisions and an unanswered unmet verdict', async () => {
