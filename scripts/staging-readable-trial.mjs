@@ -128,7 +128,7 @@ async function main(secret, dir) {
     for (let n = 1; n <= TASKS; n++)
       task.run(`T${n}`, `made-up task ${n}`, ids.uuidv7(), `fp-${n}`);
     db.prepare(
-      `INSERT INTO brain_attention (id, content, scope_kind, scope_id, created_at, uid, birth_fp)
+      `INSERT INTO main.brain_attention (id, content, scope_kind, scope_id, created_at, uid, birth_fp)
        VALUES ('n1', 'made-up note', 'global', 'x', 1, ?, 'fp-n1')`,
     ).run(ids.uuidv7());
   });
