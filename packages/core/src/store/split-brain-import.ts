@@ -643,7 +643,7 @@ function runImport(
         importedMemory.has(String(row['memory_id'])) ||
         (typeof row['task_id'] === 'string' && taskMap.has(row['task_id']));
       if (!touches) continue;
-      const out = { ...row, task_id: remapTask(row['task_id']) };
+      const out: Row = { ...row, task_id: remapTask(row['task_id']) };
       if (existing.has(pkKey(out, pk))) continue;
       plan.add('brain_memory_links', out);
       importedLinks.push({

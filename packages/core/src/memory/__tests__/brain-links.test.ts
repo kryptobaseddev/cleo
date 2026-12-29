@@ -444,7 +444,8 @@ describe('Brain Memory Links', () => {
 
       // Every step of a trace searches an index, none scans the links per path.
       let asked = '';
-      const prepare = vi.spyOn(db, 'prepare').mockImplementation((text) => {
+      const prepare = vi.spyOn(db, 'prepare');
+      prepare.mockImplementation((text) => {
         asked = text;
         prepare.mockRestore();
         return db.prepare(text);

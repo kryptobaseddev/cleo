@@ -229,7 +229,8 @@ describe('importSplitBrain', () => {
            link_type TEXT, created_at TEXT NOT NULL,
            PRIMARY KEY (memory_type, memory_id, task_id, link_type));
          CREATE TABLE brain_page_nodes (id TEXT PRIMARY KEY, node_type TEXT, label TEXT,
-           quality_score REAL, last_activity_at TEXT, created_at TEXT, updated_at TEXT);
+           quality_score REAL, content_hash TEXT, last_activity_at TEXT, metadata_json TEXT,
+           created_at TEXT, updated_at TEXT);
          CREATE TABLE brain_page_edges (from_id TEXT, to_id TEXT, edge_type TEXT, weight REAL,
            provenance TEXT, created_at TEXT, PRIMARY KEY (from_id, to_id, edge_type));`,
       );
