@@ -410,6 +410,7 @@ jobs:
               - 'packages/core/src/tasks/engine-converters.ts'
               - 'packages/core/src/store/converters.ts'
               - 'packages/core/src/store/restore-marker.ts'
+              - 'packages/core/src/store/session-store.ts'
               - 'packages/core/src/project-scope.ts'
               - 'packages/core/src/project-tombstone.ts'
               - 'packages/core/src/sessions/terminal-identity.ts'
