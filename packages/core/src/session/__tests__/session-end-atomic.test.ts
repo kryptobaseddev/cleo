@@ -19,6 +19,8 @@ const fault = vi.hoisted(() => ({
   project: null as string | null,
   mbx: null as MbxRunner | null,
   rpc: null as MbxRpcClient | null,
+  /** Runs once between the lookup of the caller's session and what follows it. */
+  afterLookup: null as (() => unknown) | null,
 }));
 
 vi.mock('../../sessions/decisions.js', async (original) => {
@@ -35,6 +37,13 @@ vi.mock('../../store/session-store.js', async (original) => {
   const real = await original<typeof import('../../store/session-store.js')>();
   return {
     ...real,
+    requireBoundSession: async (...args: Parameters<typeof real.requireBoundSession>) => {
+      const bound = await real.requireBoundSession(...args);
+      const run = fault.afterLookup;
+      fault.afterLookup = null;
+      await run?.();
+      return bound;
+    },
     readSessionEnd: (...args: Parameters<typeof real.readSessionEnd>) => {
       const onDisk = real.readSessionEnd(...args);
       return ++fault.reads === fault.readBack
@@ -87,6 +96,7 @@ import { ExodusRunInProgressError } from '../../store/exodus/abort-events.js';
 import { listLeadDirectives } from '../../store/lead-directives.js';
 import { readSessionEnd } from '../../store/session-store.js';
 import { closeAllDatabases, getNativeTasksDb } from '../../store/sqlite.js';
+import { safestop } from '../../system/safestop.js';
 import { sessionEnd, sessionResume, sessionStatus } from '../engine-ops.js';
 
 const SID = 'ses_20261224000000_abcdef';
@@ -209,6 +219,7 @@ beforeEach(async () => {
     project: null,
     mbx: null,
     rpc: null,
+    afterLookup: null,
   });
   root = allocateScratch({ owner: 'session.end', purpose: 'atomic' });
   mkdirSync(join(root, '.cleo'));
@@ -484,6 +495,54 @@ describe('session end (T15648)', () => {
       data: { ended: true, claimsReleased: ['T001'] },
     });
     expect(freshProcess()).toMatchObject({ status: 'ended', handoff: { note: NOTE }, claims: 0 });
+  });
+
+  it.each([
+    ['mail.release', true, 'is stored; the session did not end'],
+    ['save', false, 'was not stored; the session did not end'],
+  ])('T16408: a safestop whose end fails at %s says what became of the note', async (step, saved, text) => {
+    const [, inject, clear] = faults.find(([name]) => name === step) ?? [];
+    if (!inject || !clear) throw new Error(`no fault for ${step}`);
+    inject();
+    await expect(safestop(root, { handoff: NOTE })).rejects.toMatchObject({
+      message: expect.stringContaining(text),
+      fix: expect.stringContaining('cleo session end'),
+      details: { saved, ended: false, failedStep: step },
+    });
+    clear();
+    if (!saved) return;
+    expect(await sessionEnd(root)).toMatchObject({ success: true });
+    expect(freshProcess()).toMatchObject({ status: 'ended', handoff: { note: NOTE } });
+  });
+
+  const notes = async () =>
+    (await (await getTaskAccessor(root)).loadSessions({ id: SID }))[0]?.notes ?? [];
+
+  it('T16408: a note is refused when the session ended after it was looked up', async () => {
+    fault.afterLookup = () =>
+      exec(`UPDATE tasks_sessions SET status = 'ended' WHERE id = '${SID}'`);
+    await expect(safestop(root, { handoff: NOTE, noSessionEnd: true })).rejects.toMatchObject({
+      message: expect.stringContaining(`was not stored: session ${SID} is ended`),
+      fix: expect.stringContaining(`cleo session resume ${SID}`),
+    });
+    expect(await notes()).toEqual([]);
+  });
+
+  it('T16408: a note added after the lookup of another one is kept beside it', async () => {
+    fault.afterLookup = () => safestop(root, { handoff: 'other writer', noSessionEnd: true });
+    await safestop(root, { handoff: NOTE, noSessionEnd: true });
+    expect(await notes()).toEqual([
+      expect.stringContaining('other writer'),
+      expect.stringContaining(NOTE),
+    ]);
+  });
+
+  it('T16408: a safestop that should show the handoff fails when the session does not end', async () => {
+    agentmbx({ answer: PENDING_RELEASE, frees: false });
+    await expect(safestop(root, { handoff: '-' })).rejects.toMatchObject({
+      message: expect.stringContaining('no handoff document to show; the session did not end'),
+      details: { ended: false, failedStep: 'mail.release' },
+    });
   });
 
   it('names the step on a typed store refusal, keeping its code and fix', async () => {
