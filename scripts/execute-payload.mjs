@@ -488,9 +488,23 @@ export async function verifyAll(packages, ver, opts = {}) {
   // may still finish later; it must not change the verdict already reported.
   let closed = false;
 
+  // npm stores the tarball a few seconds after the version document appears,
+  // and a 404 for the tarball came back for five minutes after one early
+  // request (T16474). So a version that was missing until this round gets its
+  // tarball asked for in the next one.
+  const checkOnce = async (pkg) => {
+    if (pendingDetail.get(pkg)?.rung === 'metadata') {
+      const meta = await checkMetadata(pkg, ver, fetchImpl);
+      return meta.state === 'ok'
+        ? { state: 'pending', detail: 'version just listed, tarball next', rung: 'tarball' }
+        : { ...meta, rung: 'metadata' };
+    }
+    return checkPackage(pkg, ver, fetchImpl, distTag);
+  };
+
   const round = async () => {
     const results = await Promise.all(
-      pending.map(async (pkg) => ({ pkg, ...(await checkPackage(pkg, ver, fetchImpl, distTag)) })),
+      pending.map(async (pkg) => ({ pkg, ...(await checkOnce(pkg)) })),
     );
     if (closed) return { settled: false, value: undefined };
 
