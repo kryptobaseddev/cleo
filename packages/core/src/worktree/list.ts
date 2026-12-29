@@ -257,7 +257,7 @@ export async function listWorktrees(
   // T16296: a worktree nobody recorded is recorded the first time it is listed.
   if (opts.taskId === undefined) {
     const { recordUnseenWorktrees } = await import('./unexplained.js');
-    await recordUnseenWorktrees(
+    recordUnseenWorktrees(
       projectRoot,
       porcelainEntries.filter((entry) => !isPrimaryWorktree(entry.path, primaryWorktreePath)),
     );

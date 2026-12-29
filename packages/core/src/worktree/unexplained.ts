@@ -8,8 +8,13 @@
  */
 
 import { execFileSync } from 'node:child_process';
-import type { UnexplainedWorktreesResult, WorktreeUnexplainedReason } from '@cleocode/contracts';
+import type {
+  BranchMaker,
+  UnexplainedWorktreesResult,
+  WorktreeUnexplainedReason,
+} from '@cleocode/contracts';
 import { boundedExecOptions } from '@cleocode/paths';
+import type { BranchBindingConfig } from '@cleocode/worktree/branch-binding.js';
 import { appendWorktreeAuditEntry } from './audit.js';
 import { PROTECTED_BRANCHES } from './publish.js';
 import {
@@ -22,41 +27,45 @@ import {
 } from './sentinel-index.js';
 
 /**
- * Record each linked worktree the lifecycle log does not know: path, branch,
- * task, and the maker only when the branch's own binding names one. Best
- * effort, one row per worktree; it never fails the listing that calls it.
+ * Record each linked worktree the lifecycle log does not know: path, branch
+ * and task, with the maker unknown: whoever made the branch need not have made
+ * this worktree. Best effort, one row per worktree; it never fails the listing that calls it.
  *
  * @param projectRoot - Absolute path to the project root.
  * @param linked - The linked worktrees (not the primary checkout).
  * @example
  * ```ts
- * await recordUnseenWorktrees('/repo', enumerateWorktrees('/repo').slice(1));
+ * recordUnseenWorktrees('/repo', enumerateWorktrees('/repo').slice(1));
  * ```
  */
-export async function recordUnseenWorktrees(
+export function recordUnseenWorktrees(
   projectRoot: string,
   linked: readonly PorcelainEntry[],
-): Promise<void> {
+): void {
   const explain = worktreeRecordReader(projectRoot);
   const unseen = linked.filter((entry) => explain(entry.path, null).record === undefined);
-  if (unseen.length === 0) return;
-  const { readBranchBindings } = await import('@cleocode/worktree/branch-binding.js');
-  const bindings = readBranchBindings(projectRoot);
   for (const { path, branch } of unseen) {
-    const binding = bindings.get(branch);
     const taskId = worktreeTaskId(branch, path);
     appendWorktreeAuditEntry(projectRoot, {
-      actor: binding?.agent ?? 'unknown',
+      actor: 'unknown',
       action: 'discover',
       target: path,
       branch,
       ...(taskId !== null ? { taskId } : {}),
-      ...(binding?.session ? { sessionId: binding.session } : {}),
-      ...(binding?.conversation ? { conversation: binding.conversation } : {}),
       reason: 'first-seen',
       success: true,
     });
   }
+}
+
+/** Who the branch's own binding names, or undefined when it names nobody. */
+function branchMaker(binding: BranchBindingConfig | undefined): BranchMaker | undefined {
+  if (!binding?.session && !binding?.agent && !binding?.conversation) return undefined;
+  return {
+    ...(binding.agent ? { agent: binding.agent } : {}),
+    ...(binding.session ? { sessionId: binding.session } : {}),
+    ...(binding.conversation ? { conversation: binding.conversation } : {}),
+  };
 }
 
 /**
@@ -77,17 +86,23 @@ export async function listUnexplainedWorktrees(
 ): Promise<UnexplainedWorktreesResult> {
   // git lists the primary checkout first.
   const linked = enumerateWorktrees(projectRoot).slice(1);
-  await recordUnseenWorktrees(projectRoot, linked);
+  recordUnseenWorktrees(projectRoot, linked);
   const explain = worktreeRecordReader(projectRoot);
   const paths = new Set(linked.map((entry) => entry.path));
   const bound = listWorktreeBindings(projectRoot);
-  const worktrees = bound
-    .filter((row) => paths.has(row.path))
-    .map((row) => ({ ...row, ...explain(row.path, row.taskId) }))
-    .filter((row) => row.unexplained !== undefined);
-
   const { readBranchBindings } = await import('@cleocode/worktree/branch-binding.js');
   const bindings = readBranchBindings(projectRoot);
+  const worktrees = bound
+    .filter((row) => paths.has(row.path))
+    .map((row) => {
+      const maker = branchMaker(bindings.get(row.branch));
+      return {
+        ...row,
+        ...explain(row.path, row.taskId),
+        ...(maker ? { branchMaker: maker } : {}),
+      };
+    })
+    .filter((row) => row.unexplained !== undefined);
   const checkedOut = new Set(bound.map((row) => row.branch));
   const refs = execFileSync(
     'git',
@@ -107,9 +122,7 @@ export async function listUnexplainedWorktrees(
     const binding = bindings.get(branch);
     const taskId = binding?.task ?? taskIdFromBranch(branch);
     const unexplained: WorktreeUnexplainedReason[] = [
-      ...(binding?.session || binding?.agent || binding?.conversation
-        ? []
-        : (['maker-unknown'] as const)),
+      ...(branchMaker(binding) ? [] : (['maker-unknown'] as const)),
       ...(taskId === null ? (['no-task'] as const) : []),
     ];
     return unexplained.length > 0 ? [{ branch, taskId, lastCommit, unexplained }] : [];

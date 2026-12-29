@@ -968,6 +968,16 @@ export interface WorktreeRecord {
  */
 export type WorktreeUnexplainedReason = 'maker-unknown' | 'no-task';
 
+/** Who made a branch, from its own binding (T16296). Not proof of who made a worktree on it. */
+export interface BranchMaker {
+  /** The agent, when recorded. */
+  agent?: string;
+  /** The CLEO session, when recorded. */
+  sessionId?: string;
+  /** The harness conversation, `<harness>:<id>`, when recorded. */
+  conversation?: string;
+}
+
 /** One local branch without a worktree that has no known maker or task (T16296). */
 export interface UnexplainedBranch {
   /** Branch name. */
@@ -987,8 +997,10 @@ export interface UnexplainedBranch {
  * @task T16296
  */
 export interface UnexplainedWorktreesResult {
-  /** Unexplained linked worktrees. */
-  worktrees: Array<WorktreeBinding & Pick<WorktreeInfo, 'record' | 'unexplained'>>;
+  /** Unexplained linked worktrees, with the maker of the branch when that is recorded. */
+  worktrees: Array<
+    WorktreeBinding & Pick<WorktreeInfo, 'record' | 'unexplained'> & { branchMaker?: BranchMaker }
+  >;
   /** Unexplained local branches that no worktree has checked out. */
   branches: UnexplainedBranch[];
   /** Everything looked at, explained or not. */

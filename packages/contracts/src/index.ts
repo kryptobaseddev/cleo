@@ -2270,6 +2270,7 @@ export type {
 export type {
   AdoptWorktreeOpts,
   AdoptWorktreeResult,
+  BranchMaker,
   CreateWorktreeFailure,
   CreateWorktreeOptions,
   CreateWorktreeResult,

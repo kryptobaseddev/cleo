@@ -325,6 +325,28 @@ describe('listWorktrees — integration (T9546 AC1-AC5)', () => {
       expect(stale?.unexplained).toEqual(['maker-unknown']);
     });
 
+    it('names the maker of the branch apart: a later worktree on it has an unknown maker', async () => {
+      if (!fixture) throw new Error('fixture not initialised');
+      const root = fixture.projectRoot;
+      const path = addLinkedWorktree(fixture, 'T7008');
+      for (const [key, value] of [
+        ['cleoAgent', 'ann'],
+        ['cleoSession', 'ses_a'],
+      ])
+        execFileSync('git', ['config', `branch.task/T7008.${key}`, value as string], { cwd: root });
+
+      const { listUnexplainedWorktrees } = await import('../worktree/unexplained.js');
+      const [row] = (await listUnexplainedWorktrees(root)).worktrees;
+      expect(row).toMatchObject({
+        path,
+        record: { via: 'discover', actor: null },
+        unexplained: ['maker-unknown'],
+        branchMaker: { agent: 'ann', sessionId: 'ses_a' },
+      });
+      expect(row?.record?.sessionId).toBeUndefined();
+      expect(rows(root)[0]).not.toHaveProperty('sessionId');
+    });
+
     it('--unexplained lists only worktrees and branches with no known maker or task', async () => {
       if (!fixture) throw new Error('fixture not initialised');
       const root = fixture.projectRoot;
