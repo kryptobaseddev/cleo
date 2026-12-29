@@ -588,16 +588,24 @@ export interface ResumeOrphanSession {
 
 /**
  * Sessions proven gone that still have unfinished tasks to adopt (T15912),
- * whether or not CLEO closed them yet. A live session, or one nothing proves
+ * whether or not CLEO closed them yet, or whose interrupted end left a note no
+ * handoff carries yet (T16480). A live session, or one nothing proves
  * gone, is never listed. Reading this adopts, ends and claims nothing.
  */
 export interface ResumeCrashedSessions {
   /** All of them, however many `sessions` shows. Null when the check failed. */
   count: number | null;
-  /** Newest first, cut to what the surface has room for. */
+  /** Those with a note first, then newest first, cut to what the surface has room for. */
   sessions: {
     sessionId: string;
-    /** Unfinished tasks it left. */
+    /**
+     * What its interrupted end was told, marked as recovered with the session and time (T16480).
+     * A cut one ends in `…`; `read` prints it whole. `adopt` moves it into a handoff.
+     */
+    note?: string;
+    /** How many STOP or HOLD that note gives, shown or cut. */
+    noteHolds?: number;
+    /** Unfinished tasks it left. Empty when it left only a note. */
     tasks: string[];
     /** Tasks beyond the ones shown. */
     moreTasks?: number;
