@@ -464,6 +464,25 @@ function build(
  * @returns The view, never above the ceiling in its `budget`.
  */
 export function fitLeadView(source: LeadViewSource): ResumeLeadView {
+  const full = fitChanges(source);
+  const { targetCi, ...prs } = source.prs;
+  if (!targetCi || !source.holds.length) return full;
+  // A check or its lookup must never cost the reader an instruction.
+  const bare = fitChanges({ ...source, prs });
+  if (firm(full) === firm(bare)) return full;
+  if (targetCi.read) {
+    const { read: _, ...summary } = targetCi;
+    const short = fitChanges({ ...source, prs: { ...prs, targetCi: summary } });
+    if (firm(short) === firm(bare)) return short;
+  }
+  return bare;
+}
+
+function firm({ status, savedNextAction, holds, blockers }: ResumeLeadView) {
+  return JSON.stringify([status, savedNextAction, holds, blockers]);
+}
+
+function fitChanges(source: LeadViewSource): ResumeLeadView {
   const { changedSinceSave: changed } = source;
   if (!changed?.items.length) return fitTotal(source);
   const listed = (rows: number) =>
@@ -473,8 +492,6 @@ export function fitLeadView(source: LeadViewSource): ResumeLeadView {
     });
   // The count always stays. A row never costs a hold, a blocker or the status.
   const bare = listed(0);
-  const firm = ({ status, savedNextAction, holds, blockers }: ResumeLeadView) =>
-    JSON.stringify([status, savedNextAction, holds, blockers]);
   for (const rows of [changed.items.length, 1]) {
     const view = listed(rows);
     if (firm(view) === firm(bare)) return view;

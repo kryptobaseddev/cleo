@@ -1229,6 +1229,16 @@ export interface ResumeLeadView extends DuplicateSessionReport, ResumeHandoffLab
   prs: {
     state: 'live' | 'unavailable' | 'unchecked';
     open?: number;
+    /** A saved CI blocker and fresh evidence for that exact PR revision. Never merge authority. */
+    targetCi?: {
+      number: number;
+      saved: 'pending' | 'failure' | 'none';
+      live: 'success' | 'pending' | 'failure' | 'unknown';
+      /** GitHub's separate cleo/merge-close status, when observed. */
+      mergeClose?: string;
+      /** Bounded independent check when evidence for the saved revision is missing. */
+      read?: string;
+    };
     /** Optional live check results, reduced to counts on a crowded page. Absence is not success. */
     ci?:
       | ResumeLeadChecks
