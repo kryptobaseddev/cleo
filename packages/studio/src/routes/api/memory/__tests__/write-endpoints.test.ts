@@ -2,7 +2,8 @@
  * Smoke tests for the /api/memory/* endpoints (T990 Wave 1D).
  *
  * Covers:
- *   - observe / decision-store / pattern-store / learning-store / verify (POST)
+ *   - observe / decision-store (POST); what the store routes and verify write is
+ *     covered against a real store in store-through-core.test.ts
  *   - find / patterns / learnings / pending-verify / reason-why (GET)
  *
  * Each test seeds an ephemeral on-disk SQLite at a tmp path, builds a
@@ -24,14 +25,11 @@ import { describe, expect, it } from 'vitest';
 import type { ProjectContext } from '$lib/server/project-context.js';
 import { POST as decisionPOST } from '../decision-store/+server.js';
 import { GET as findGET } from '../find/+server.js';
-import { POST as learningPOST } from '../learning-store/+server.js';
 import { GET as learningsGET } from '../learnings/+server.js';
 import { POST as observePOST } from '../observe/+server.js';
-import { POST as patternPOST } from '../pattern-store/+server.js';
 import { GET as patternsGET } from '../patterns/+server.js';
 import { GET as pendingGET } from '../pending-verify/+server.js';
 import { GET as reasonWhyGET } from '../reason-why/+server.js';
-import { POST as verifyPOST } from '../verify/+server.js';
 
 const _require = createRequire(import.meta.url);
 const { DatabaseSync: SqliteCtor } = _require('node:sqlite') as {
@@ -59,6 +57,7 @@ const BRAIN_DDL = `
     verified INTEGER DEFAULT 0,
     valid_at TEXT,
     invalid_at TEXT,
+    superseded_by TEXT,
     prune_candidate INTEGER DEFAULT 0,
     citation_count INTEGER DEFAULT 0,
     created_at TEXT
@@ -79,6 +78,8 @@ const BRAIN_DDL = `
     verified INTEGER DEFAULT 0,
     valid_at TEXT,
     invalid_at TEXT,
+    superseded_by TEXT,
+    confirmation_state TEXT NOT NULL DEFAULT 'accepted',
     prune_candidate INTEGER DEFAULT 0,
     citation_count INTEGER DEFAULT 0,
     created_at TEXT,
@@ -168,12 +169,8 @@ function makeTmpCtx(): { ctx: ProjectContext; dir: string } {
   // T9616: do NOT pre-seed brain.db with the minimal BRAIN_DDL — observeBrain()
   // initializes brain.db via drizzle on first call with the canonical full
   // schema. Pre-creating the minimal subset would conflict with the drizzle
-  // CREATE TABLE statements on first observe POST. The decision-store /
-  // pattern-store / learning-store endpoints share the same db file once
-  // observeBrain has materialized it, so they're tested AFTER the implicit
-  // first-observe initialization. Tests below that issue raw-SQL writes
-  // through Studio's getBrainDb(ctx) without an observe call first will
-  // tolerate the empty-tables case via column-presence guards.
+  // CREATE TABLE statements on first observe POST. Tests below that read through
+  // Studio's getBrainDb(ctx) use the minimal tables.
   const b = new SqliteCtor(brainPath);
   b.exec(BRAIN_DDL);
   b.close();
@@ -301,66 +298,6 @@ describe('POST /api/memory/observe', () => {
 });
 
 describe('POST /api/memory/decision-store', () => {
-  it('stores a decision with alternatives', async () => {
-    const { ctx, dir } = makeTmpCtx();
-    try {
-      const ev = event(ctx, 'http://localhost/api/memory/decision-store', 'POST', {
-        decision: 'Use SQLite',
-        rationale: 'Simplicity and portability',
-        alternatives: ['Postgres', 'DynamoDB'],
-        taskId: 'T42',
-      });
-      const res = await decisionPOST(asEv<typeof decisionPOST>(ev));
-      const body = (await res.json()) as {
-        success: boolean;
-        data?: { id: string; createdAt: string };
-      };
-      expect(body.success).toBe(true);
-      expect(body.data?.id).toMatch(/^D-/);
-    } finally {
-      cleanupCtx(dir);
-    }
-  });
-
-  /** Replace the recorder columns, POST a decision, and return the stored row. */
-  async function storeWithRecorderColumns(ddl: string) {
-    const { ctx, dir } = makeTmpCtx();
-    try {
-      const db = new SqliteCtor(ctx.brainDbPath);
-      db.exec(
-        `ALTER TABLE brain_decisions DROP COLUMN recorder_session_id;
-         ALTER TABLE brain_decisions DROP COLUMN recorder_agent_id;
-         ${ddl}`,
-      );
-      const ev = event(ctx, 'http://localhost/api/memory/decision-store', 'POST', {
-        decision: 'Use SQLite',
-        rationale: 'Simplicity',
-        alternatives: ['Postgres'],
-      });
-      const { status } = await decisionPOST(asEv<typeof decisionPOST>(ev));
-      const row = db.prepare('SELECT * FROM brain_decisions').get();
-      db.close();
-      return { status, row };
-    } finally {
-      cleanupCtx(dir);
-    }
-  }
-
-  it('writes the recorder as null explicitly, whatever the column default (T15597)', async () => {
-    const { status, row } = await storeWithRecorderColumns(
-      `ALTER TABLE brain_decisions ADD COLUMN recorder_session_id TEXT DEFAULT 'unwritten';
-       ALTER TABLE brain_decisions ADD COLUMN recorder_agent_id TEXT DEFAULT 'unwritten';`,
-    );
-    expect(status).toBe(200);
-    expect(row).toMatchObject({ recorder_session_id: null, recorder_agent_id: null });
-  });
-
-  it('stores into a store that has no recorder columns yet (T15597)', async () => {
-    const { status, row } = await storeWithRecorderColumns('');
-    expect(status).toBe(200);
-    expect(row).toMatchObject({ decision: 'Use SQLite', alternatives: '["Postgres"]' });
-  });
-
   it('rejects when rationale is missing', async () => {
     const { ctx, dir } = makeTmpCtx();
     try {
@@ -369,141 +306,6 @@ describe('POST /api/memory/decision-store', () => {
       });
       const res = await decisionPOST(asEv<typeof decisionPOST>(ev));
       expect(res.status).toBe(400);
-    } finally {
-      cleanupCtx(dir);
-    }
-  });
-});
-
-describe('POST /api/memory/pattern-store', () => {
-  it('stores a pattern and deduplicates on second write', async () => {
-    const { ctx, dir } = makeTmpCtx();
-    try {
-      const body = {
-        pattern: 'Always run tests before completing',
-        context: 'Task completion workflow',
-        type: 'workflow',
-        impact: 'high',
-      };
-      const res1 = await patternPOST(
-        asEv<typeof patternPOST>(event(ctx, 'http://localhost/x', 'POST', body)),
-      );
-      const b1 = (await res1.json()) as {
-        success: boolean;
-        data?: { id: string; deduplicated: boolean };
-      };
-      expect(b1.success).toBe(true);
-      expect(b1.data?.deduplicated).toBe(false);
-
-      const res2 = await patternPOST(
-        asEv<typeof patternPOST>(event(ctx, 'http://localhost/x', 'POST', body)),
-      );
-      const b2 = (await res2.json()) as {
-        success: boolean;
-        data?: { id: string; deduplicated: boolean };
-      };
-      expect(b2.success).toBe(true);
-      expect(b2.data?.deduplicated).toBe(true);
-      expect(b2.data?.id).toBe(b1.data?.id);
-    } finally {
-      cleanupCtx(dir);
-    }
-  });
-});
-
-describe('POST /api/memory/learning-store', () => {
-  it('stores a learning and surfaces a confidence merge on dedup', async () => {
-    const { ctx, dir } = makeTmpCtx();
-    try {
-      const body = {
-        insight: 'SQLite WAL requires sidecar journaling discipline',
-        source: 'T5158',
-        confidence: 0.6,
-        applicableTypes: ['storage'],
-      };
-      const res1 = await learningPOST(
-        asEv<typeof learningPOST>(event(ctx, 'http://localhost/x', 'POST', body)),
-      );
-      const b1 = (await res1.json()) as {
-        success: boolean;
-        data?: { deduplicated: boolean };
-      };
-      expect(b1.success).toBe(true);
-      expect(b1.data?.deduplicated).toBe(false);
-
-      const list = await learningsGET(
-        asEv<typeof learningsGET>(event(ctx, 'http://localhost/api/memory/learnings?q=storage')),
-      );
-      expect(await list.json()).toMatchObject({
-        filtered: 1,
-        learnings: [{ insight: body.insight, applicableTypes: ['storage'] }],
-      });
-
-      const res2 = await learningPOST(
-        asEv<typeof learningPOST>(
-          event(ctx, 'http://localhost/x', 'POST', { ...body, confidence: 0.9 }),
-        ),
-      );
-      const b2 = (await res2.json()) as {
-        success: boolean;
-        data?: { deduplicated: boolean };
-      };
-      expect(b2.data?.deduplicated).toBe(true);
-    } finally {
-      cleanupCtx(dir);
-    }
-  });
-});
-
-describe('POST /api/memory/verify', () => {
-  // T9616 follow-up: depends on observe POST writing a row first; see comment
-  // above on the observe describe block.
-  it.todo('routes an id prefix to the correct table', async () => {
-    const { ctx, dir } = makeTmpCtx();
-    try {
-      const obsRes = await observePOST(
-        asEv<typeof observePOST>(
-          event(ctx, 'http://localhost/x', 'POST', { title: 'To verify', text: 'body' }),
-        ),
-      );
-      const obsBody = (await obsRes.json()) as { data?: { id: string } };
-      const id = obsBody.data?.id ?? '';
-      expect(id).toMatch(/^O-/);
-
-      const res = await verifyPOST(
-        asEv<typeof verifyPOST>(event(ctx, 'http://localhost/x', 'POST', { id })),
-      );
-      const body = (await res.json()) as {
-        success: boolean;
-        data?: { id: string; table: string; verified: number };
-      };
-      expect(body.success).toBe(true);
-      expect(body.data?.table).toBe('brain_observations');
-      expect(body.data?.verified).toBe(1);
-    } finally {
-      cleanupCtx(dir);
-    }
-  });
-
-  it('rejects unknown id prefixes', async () => {
-    const { ctx, dir } = makeTmpCtx();
-    try {
-      const res = await verifyPOST(
-        asEv<typeof verifyPOST>(event(ctx, 'http://localhost/x', 'POST', { id: 'X-unknown' })),
-      );
-      expect(res.status).toBe(400);
-    } finally {
-      cleanupCtx(dir);
-    }
-  });
-
-  it('returns 404 when id is missing from its table', async () => {
-    const { ctx, dir } = makeTmpCtx();
-    try {
-      const res = await verifyPOST(
-        asEv<typeof verifyPOST>(event(ctx, 'http://localhost/x', 'POST', { id: 'O-ghost' })),
-      );
-      expect(res.status).toBe(404);
     } finally {
       cleanupCtx(dir);
     }
@@ -665,6 +467,40 @@ describe('GET /api/memory/pending-verify', () => {
 });
 
 describe('GET /api/memory/reason-why', () => {
+  it('leaves replaced decisions out of a blocker (T14732)', async () => {
+    const { ctx, dir } = makeTmpCtx();
+    try {
+      const tasksDb = new SqliteCtor(ctx.tasksDbPath);
+      tasksDb.exec(`
+        CREATE TABLE tasks_tasks (id TEXT PRIMARY KEY, title TEXT, status TEXT,
+          claimed_by_session TEXT, lease_expires_at TEXT);
+        CREATE TABLE tasks_task_dependencies (task_id TEXT, depends_on TEXT);
+        INSERT INTO tasks_tasks (id, title, status) VALUES
+          ('T1', 'Blocked', 'pending'), ('T2', 'Blocker', 'pending');
+        INSERT INTO tasks_task_dependencies VALUES ('T1', 'T2');
+      `);
+      tasksDb.close();
+      const brainDb = new SqliteCtor(ctx.brainDbPath);
+      brainDb.exec(`
+        INSERT INTO brain_decisions
+          (id, decision, rationale, context_task_id, superseded_by, confirmation_state) VALUES
+          ('D-new', 'New', 'why', 'T2', NULL, 'accepted'),
+          ('D-old', 'Old', 'why', 'T2', 'D-new', 'accepted'),
+          ('D-state', 'State', 'why', 'T2', NULL, 'superseded');
+      `);
+      brainDb.close();
+      const res = await reasonWhyGET(
+        asEv<typeof reasonWhyGET>(event(ctx, 'http://localhost/api/memory/reason-why?taskId=T1')),
+      );
+      const body = (await res.json()) as {
+        blockers: Array<{ taskId: string; decisions: Array<{ id: string }> }>;
+      };
+      expect(body.blockers.flatMap((b) => b.decisions.map((d) => d.id))).toEqual(['D-new']);
+    } finally {
+      cleanupCtx(dir);
+    }
+  });
+
   it('returns an empty trace when the task does not exist', async () => {
     const { ctx, dir } = makeTmpCtx();
     try {

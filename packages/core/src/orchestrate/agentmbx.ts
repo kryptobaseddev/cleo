@@ -68,10 +68,18 @@ export type MbxRunner = (args: readonly string[], opts?: MbxRunOptions) => Promi
 /**
  * Outcome of an adapter call: a value, or a warning when it failed closed.
  * `receiptId` names the AgentMBX request behind an unproven release (T15648).
+ * `unverifiedHolder` is who a release read named while AgentMBX could not verify
+ * that process (`unknown`) or saw it `idle`: never proof of a holder, and never a
+ * lease to release (T16186).
  */
 export type MbxOutcome<T> =
   | { ok: true; value: T }
-  | { ok: false; warning: string; receiptId?: string };
+  | {
+      ok: false;
+      warning: string;
+      receiptId?: string;
+      unverifiedHolder?: Required<MbxSession> & { state: 'unknown' | 'idle' };
+    };
 
 /** Message kinds `agentmbx send --kind` accepts. */
 export type MbxKind = 'message' | 'request' | 'reply' | 'status' | 'decision' | 'alert' | 'task';
@@ -383,6 +391,7 @@ export function resolveAgentMbxBin(
  */
 export const runAgentMbx: MbxRunner = (args, opts) =>
   new Promise((resolve) => {
+    const seatRead = args[0] === 'lead' && args[1] === 'state';
     const child = execFile(
       resolveAgentMbxBin(),
       [...args],
@@ -393,20 +402,21 @@ export const runAgentMbx: MbxRunner = (args, opts) =>
           args[0] === 'search' ||
           args[0] === 'status' ||
           (args[0] === 'inbox' && args[1] === '--backlog') ||
-          (args[0] === 'lead' && args[1] === 'state')
+          seatRead
             ? 'SIGKILL'
             : 'SIGTERM',
         maxBuffer: 4 * 1024 * 1024,
         env: { ...process.env, MBX_BUSY_DEADLINE_MS: String(MBX_BUSY_DEADLINE_MS) },
       },
       (err, stdout, stderr) => {
-        const code = err ? err.code : 0;
+        // A deadline can close stdout just as the child exits zero. Keep the seat retry eligible.
+        const code = err ? err.code : seatRead && child.killed ? null : 0;
         // A spawn error other than a missing binary (EACCES, ENOEXEC...) is an answer, not a
         // timeout: report 126 (cannot execute) so a send is never retried as if it timed out.
         const cannotRun = typeof code === 'string' && code !== 'ENOENT';
         resolve({
           missing: code === 'ENOENT',
-          exitCode: typeof code === 'number' ? code : cannotRun ? 126 : err ? null : 0,
+          exitCode: typeof code === 'number' ? code : cannotRun ? 126 : null,
           stdout: String(stdout),
           stderr: cannotRun && err ? String(stderr) || err.message : String(stderr),
         });
@@ -1235,14 +1245,28 @@ export function createAgentMbxClient(
       const holder = asRecord(row['holder']);
       const cli = str(holder, 'cli');
       const session = str(holder, 'session_id');
-      if (
-        row['state'] !== 'held' ||
-        !cli ||
-        !session ||
-        cli !== cli.trim() ||
-        session !== session.trim()
-      )
-        return invalid;
+      if (!cli || !session || cli !== cli.trim() || session !== session.trim()) return invalid;
+      const inProject = (): boolean => {
+        try {
+          return (
+            inventory?.['project'] === project || inventory?.['project'] === realpathSync(project)
+          );
+        } catch {
+          return false;
+        }
+      };
+      if (row['state'] !== 'held') {
+        // A sandbox hides the holder's process (`unknown`), or its shared process was quiet (`idle`).
+        const { state, claimable } = row;
+        return release &&
+          ((state === 'unknown' && claimable === false) ||
+            (state === 'idle' && claimable === true)) &&
+          rows.length === 1 &&
+          inventory?.['release_proof'] === null &&
+          inProject()
+          ? { ...invalid, unverifiedHolder: { cli, session, state } }
+          : invalid;
+      }
       if (release) {
         const issued = asRecord(inventory?.['release_proof']);
         const proof = {
@@ -1256,15 +1280,7 @@ export function createAgentMbxClient(
             warning:
               'AgentMBX could not prove the original mailbox generation and seat epoch. Keep the holder.',
           };
-        try {
-          if (
-            inventory?.['project'] !== project &&
-            inventory?.['project'] !== realpathSync(project)
-          )
-            return invalid;
-        } catch {
-          return invalid;
-        }
+        if (!inProject()) return invalid;
         return { ok: true, value: { cli, session, releaseProof: proof } };
       }
       return { ok: true, value: { cli, session } };
@@ -1329,6 +1345,45 @@ export async function listLiveMailboxes(runner?: MbxRunner): Promise<MbxOutcome<
       harness: harnessOfMbxCli(cli),
       status: state === 'held' ? 'online' : 'idle',
     });
+  }
+  return { ok: true, value };
+}
+
+/**
+ * The mailboxes of a project that a provider session holds now (T16276). The session ids are for a
+ * comparison only: never print or store them.
+ *
+ * @param projectRoot - The project directory.
+ * @param runner - Process runner (default {@link runAgentMbx}).
+ * @returns Name, harness CLI, provider session and process of each holder; none when AgentMBX is
+ *   absent or disabled. A warning when it is there and its answer failed or is incomplete: a holder
+ *   may be missing from it.
+ */
+export async function listMailboxHolders(
+  projectRoot: string,
+  runner?: MbxRunner,
+): Promise<MbxOutcome<Array<Required<MbxSession> & { name: string; pid?: number }>>> {
+  const args = ['identity', 'list', '--project', resolve(projectRoot), '--json'];
+  const r = await runnerOf(runner)(args);
+  if (r.missing) return { ok: true, value: [] };
+  if (r.exitCode !== 0)
+    return { ok: false, warning: `agentmbx identity list failed (exit ${r.exitCode ?? 'killed'})` };
+  const incomplete = { ok: false, warning: 'agentmbx identity list: incomplete answer' } as const;
+  const rows = asRecord(parseJson(r.stdout))?.['identities'];
+  if (!Array.isArray(rows)) return incomplete;
+  const value: Array<Required<MbxSession> & { name: string; pid?: number }> = [];
+  for (const row of rows.map(asRecord)) {
+    const holder = asRecord(row?.['holder']);
+    const [name, cli, session, pid] = [
+      str(row, 'name'),
+      str(holder, 'cli'),
+      str(holder, 'session_id'),
+      holder?.['pid'],
+    ];
+    if (row?.['registered'] === false || row?.['retired'] === true) continue;
+    if (name && row?.['state'] === 'available') continue;
+    if (!name || !str(row, 'state') || !cli || !session) return incomplete;
+    value.push({ name, cli, session, ...(typeof pid === 'number' && pid > 0 && { pid }) });
   }
   return { ok: true, value };
 }

@@ -241,17 +241,15 @@ export async function findGlobalBrain(
   const sources: string[] = [];
   if (want('observations')) {
     sources.push(`SELECT 'observation' AS kind, id, title, narrative AS body, created_at, NULL AS verified
-      FROM main.brain_observations ${opts.includeHistory ? '' : 'WHERE invalid_at IS NULL'}`);
+      FROM main.brain_observations
+      WHERE 1=1${memoryEligibilityClause('observations', undefined, opts.includeHistory)}`);
   } else if (want('decisions')) {
     sources.push(decisionObservationSource(opts.includeHistory));
   }
   if (want('decisions')) {
     sources.push(`SELECT 'decision' AS kind, id, decision AS title, rationale AS body, created_at, NULL AS verified
-      FROM main.brain_decisions ${
-        opts.includeHistory
-          ? ''
-          : "WHERE invalid_at IS NULL AND superseded_by IS NULL AND confirmation_state != 'superseded'"
-      }`);
+      FROM main.brain_decisions
+      WHERE 1=1${memoryEligibilityClause('decisions', undefined, opts.includeHistory)}`);
   }
   if (!sources.length) return [];
   const db = snapshot ?? (await globalNativeDb());

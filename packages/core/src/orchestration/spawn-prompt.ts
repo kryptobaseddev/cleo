@@ -1237,6 +1237,8 @@ export interface ProjectCommands {
   affectedTest?: string;
   /** `build.command`. */
   build?: string;
+  /** `testing.remoteCommand`: runs heavy work of a commit on another machine (T16289). */
+  remote?: string;
 }
 
 /**
@@ -1270,10 +1272,12 @@ export function readProjectCommands(projectRoot: string): ProjectCommands {
   const test = pick('testing', 'command');
   const affectedTest = pick('testing', 'affectedCommand');
   const build = pick('build', 'command');
+  const remote = pick('testing', 'remoteCommand');
   return {
     ...(test ? { test } : {}),
     ...(affectedTest ? { affectedTest } : {}),
     ...(build ? { build } : {}),
+    ...(remote ? { remote } : {}),
   };
 }
 
@@ -1308,6 +1312,12 @@ function buildQualityGateBlock(
     '',
     GOVERNED_HEAVY_WORK_LINE,
     '',
+    ...(commands.remote
+      ? [
+          `Run heavy work on this project's remote runner first: \`${commands.remote}\` (\`--help\` lists its options). It tests committed work only, so commit before you run it. Use \`cleo run\` on this machine only when the runner cannot do the job or does not answer.`,
+          '',
+        ]
+      : []),
     SUPERVISED_SERVER_LINE,
     '',
     ...(ciOnly

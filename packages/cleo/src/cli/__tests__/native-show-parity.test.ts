@@ -1584,28 +1584,34 @@ describe.runIf(posix && nativeBin !== null && nodeCli !== null)(
           timeout: 30_000,
         });
       const cli = nodeCli as NonNullable<typeof nodeCli>;
-      const inherited = claude('owner');
-      const nodeRes = underKimi(
-        cli.cmd,
-        [...cli.prefixArgs, ...args],
-        baseEnv(fixtureHome, { CLEO_NATIVE: '0', ...inherited }),
-      );
-      expect(nodeRes.status, nodeRes.stderr).toBe(0);
-      expect(
-        (JSON.parse(nodeRes.stdout) as { meta: { sessionId?: string } }).meta.sessionId,
-        'wrong harness: Node refuses',
-      ).toBeUndefined();
-      const spy = underKimi(
-        nativeBin as string,
-        args,
-        baseEnv(fixtureHome, {
-          CLEO_NATIVE: '1',
-          CLEO_WARM_DIRECT: BIN_DIR,
-          PATH: `${fakeNodeDir}${delimiter}${process.env.PATH ?? '/usr/bin:/bin'}`,
-          ...inherited,
-        }),
-      );
-      expect.soft(spy.status, 'wrong harness: fallback').toBe(91);
+      const callers: Array<[string, Record<string, string>]> = [
+        ['wrong harness', claude('owner')],
+        // T16276: the exported id alone does not hand the session to an agent program.
+        ['no conversation, explicit id', { CLEO_SESSION_ID: owned }],
+      ];
+      for (const [label, inherited] of callers) {
+        const nodeRes = underKimi(
+          cli.cmd,
+          [...cli.prefixArgs, ...args],
+          baseEnv(fixtureHome, { CLEO_NATIVE: '0', ...inherited }),
+        );
+        expect(nodeRes.status, nodeRes.stderr).toBe(0);
+        expect(
+          (JSON.parse(nodeRes.stdout) as { meta: { sessionId?: string } }).meta.sessionId,
+          `${label}: Node refuses`,
+        ).toBeUndefined();
+        const spy = underKimi(
+          nativeBin as string,
+          args,
+          baseEnv(fixtureHome, {
+            CLEO_NATIVE: '1',
+            CLEO_WARM_DIRECT: BIN_DIR,
+            PATH: `${fakeNodeDir}${delimiter}${process.env.PATH ?? '/usr/bin:/bin'}`,
+            ...inherited,
+          }),
+        );
+        expect.soft(spy.status, `${label}: fallback`).toBe(91);
+      }
     }, 90_000);
 
     it('T15876: native and Node name the same session for a caller that exports a second one', () => {
@@ -1615,19 +1621,23 @@ describe.runIf(posix && nativeBin !== null && nodeCli !== null)(
       const lead = startBoundSession(project, 'lead', leadEnv);
       const unchecked = startBoundSession(project, 'unchecked', claude('earlier'));
       const died = startBoundSession(project, 'died', claude('crashed'));
+      const workerEnv = { ...claude('worked'), CLEO_AGENT_ID: 'worker' };
+      const worker = startBoundSession(project, 'worker', workerEnv);
       const db = new DatabaseSync(join(project, '.cleo/cleo.db'));
-      db.prepare(
+      const ran = db.prepare(
         `INSERT INTO session_terminal_bindings (binding_key, key_source, key_kind, session_id, bound_by_provider)
          VALUES (?, 'process', 'harness', ?, 1)`,
-      ).run(
-        'harness:claude:999999@Mon Dec 21 00:00:00 2026|env:CLAUDE_CODE_SESSION_ID=crashed',
-        died,
       );
+      const program = 'harness:claude:999999@Mon Dec 21 00:00:00 2026|env:CLAUDE_CODE_SESSION_ID=';
+      ran.run(`${program}crashed`, died);
+      ran.run(`${program}worked`, worker);
       db.close();
 
       const args = ['show', activeTaskId];
       const cases: Array<[string, Record<string, string>, string | undefined, number]> = [
-        ['the lead in its own', { ...leadEnv, CLEO_SESSION_ID: lead }, lead, 0],
+        ['a program on record', { ...workerEnv, CLEO_SESSION_ID: worker }, worker, 0],
+        // Started below init, so no program is on record: Node checks who started it (T16276).
+        ['the lead in its own', { ...leadEnv, CLEO_SESSION_ID: lead }, lead, 91],
         [
           'the lead, no process on record',
           { ...leadEnv, CLEO_SESSION_ID: unchecked },
@@ -1640,11 +1650,12 @@ describe.runIf(posix && nativeBin !== null && nodeCli !== null)(
           unchecked,
           91,
         ],
-        ['the lead, a dead process', { ...leadEnv, CLEO_SESSION_ID: died }, died, 91],
+        // Changed by T16276: a helper inherits the id too, so a dead program needs a resume first.
+        ['the lead, a dead process', { ...leadEnv, CLEO_SESSION_ID: died }, undefined, 91],
         [
           'a new conversation, a dead process',
           { ...claude('new'), CLEO_SESSION_ID: died },
-          died,
+          undefined,
           91,
         ],
       ];

@@ -42,6 +42,7 @@ import {
   pathEnvKey,
   prependPathEntry,
   resolveWorktreeRootForHash,
+  worktreeRemovalHeld,
 } from '@cleocode/paths';
 import { shellQuoteAlways } from '../lib/shell-quote.js';
 import { type LocalOnlySpawn, publishInstructionLines } from './publish-instruction.js';
@@ -374,7 +375,8 @@ export function pruneWorktree(
       taskId,
       status: 'skipped',
       worktreeRemoved: false,
-      branchDeleted: deleteBranchWithoutNewCommits(gitRoot, branch),
+      branchDeleted:
+        worktreeRemovalHeld(projectRoot) === null && deleteBranchWithoutNewCommits(gitRoot, branch),
       wasDirty: false,
     };
   }

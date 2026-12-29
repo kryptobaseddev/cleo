@@ -25,6 +25,7 @@ import {
   NEXUS_PRESENCE_FRESH_SECONDS,
 } from '@cleocode/contracts/nexus-cloud.js';
 import { emitNexusResult, failNexus, nexusApiUrlArg } from './nexus-account-cli.js';
+import { confirmSignedOut, tellSignedOutCheck } from './signed-out-cli.js';
 import { terminalSafe } from './terminal-safe.js';
 
 /** Parsed citty args. */
@@ -381,6 +382,22 @@ export async function runCloudDevices(args: Args): Promise<void> {
     'cloud.devices.list',
     async () => {
       const state = deviceStateArg(args);
+      if (args['accept-signed-out-devices'] === true) {
+        const { acceptSignedOutDevices } = await import(
+          /* webpackIgnore: true */ '@cleocode/core/cloud/revoked-history.js'
+        );
+        // A person at a terminal is always asked; elsewhere the flag is the answer.
+        const accepted = await acceptSignedOutDevices({
+          apiUrl: nexusApiUrlArg(args),
+          confirm: confirmSignedOut(false) ?? confirmSignedOut(true),
+          onCheck: tellSignedOutCheck,
+        });
+        process.stderr.write(
+          accepted.length === 0
+            ? 'No signed-out device is waiting to be accepted.\n'
+            : `Accepted: ${accepted.map((d) => terminalSafe(d.name ?? d.deviceId)).join(', ')}. Run \`cleo cloud sync\` next.\n`,
+        );
+      }
       const { listNexusCloudDevices } = await import(
         /* webpackIgnore: true */ '@cleocode/core/cloud/nexus-cloud.js'
       );

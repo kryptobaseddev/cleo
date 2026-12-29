@@ -152,12 +152,6 @@ export interface MemoryComparison {
   readonly unproven: readonly string[];
   /** Entries of the file that the plan does not carry, such as a private row: by graph id, or by key. */
   readonly disclosed: readonly string[];
-  /**
-   * Replaced without an end date: CLEO shows it as current, the plan as replaced. By graph id,
-   * and in no tally. AKB does with it what the plan says. No written rule settles which of the
-   * two is right, so any fails the comparison.
-   */
-  readonly unended: readonly string[];
   /** Against the product's own fetch. */
   readonly fetch: MemoryAnswerTallies;
   /**
