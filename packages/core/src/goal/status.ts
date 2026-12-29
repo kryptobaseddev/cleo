@@ -12,8 +12,8 @@
  * @task T13821
  */
 
-import { existsSync, readdirSync, readFileSync } from 'node:fs';
-import { join } from 'node:path';
+import { existsSync, readdirSync, readFileSync, realpathSync } from 'node:fs';
+import { join, sep } from 'node:path';
 import type { EngineResult, GoalDraftEntry, GoalStatusReport } from '@cleocode/contracts';
 import { engineSuccess } from '@cleocode/contracts/engine-result.js';
 import { getProjectRoot } from '../paths.js';
@@ -42,6 +42,20 @@ function contractTasks(contract: { [key: string]: Json }): string[] {
 }
 
 /**
+ * The real path of a drafted goal's `goal.yaml`, or `null` when a link leads out
+ * of the project's own `.opencode/goals`: such a file is never read (T16332).
+ *
+ * @param projectRoot - Project root.
+ * @param slug - Name of a goal directory that holds a `goal.yaml`.
+ * @returns The path to read, or `null`.
+ */
+export function goalContractPath(projectRoot: string, slug: string): string | null {
+  const goals = join(realpathSync(projectRoot), '.opencode', 'goals');
+  const path = realpathSync(join(goals, slug, 'goal.yaml'));
+  return path.startsWith(goals + sep) ? path : null;
+}
+
+/**
  * The drafted goals of a project, from each `.opencode/goals/<slug>/goal.yaml`.
  *
  * The YAML library loads only when there is a `goal.yaml` to parse (T15623).
@@ -54,9 +68,14 @@ export async function draftedGoals(projectRoot: string): Promise<GoalDraftEntry[
   if (!existsSync(dir)) return [];
   const entries: GoalDraftEntry[] = [];
   for (const d of readdirSync(dir, { withFileTypes: true })) {
-    const contractPath = join(dir, d.name, 'goal.yaml');
-    if (!d.isDirectory() || !existsSync(contractPath)) continue;
+    if (!d.isDirectory() || !existsSync(join(dir, d.name, 'goal.yaml'))) continue;
     const entry: GoalDraftEntry = { slug: d.name, title: null, tasks: [] };
+    const contractPath = goalContractPath(projectRoot, d.name);
+    if (contractPath === null) {
+      entry.problem = 'goal.yaml is a link out of .opencode/goals; not read';
+      entries.push(entry);
+      continue;
+    }
     const { parse: parseYaml } = await import('yaml');
     try {
       const contract = parseYaml(readFileSync(contractPath, 'utf8')) as Json;

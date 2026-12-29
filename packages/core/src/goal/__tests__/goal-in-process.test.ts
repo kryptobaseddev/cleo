@@ -26,6 +26,7 @@ import { createRequire } from 'node:module';
 import { tmpdir } from 'node:os';
 import { delimiter, dirname, join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { runWithConnectionHandle } from '../../sessions/connection-session-handle.js';
 import { createTestDb, seedTasks, type TestDbEnv } from '../../store/__tests__/test-db-helper.js';
 import { resetDbState } from '../../store/sqlite.js';
 import { taskList } from '../../tasks/list.js';
@@ -211,6 +212,38 @@ process.stdout.write(JSON.stringify(r[process.argv.slice(2).join(' ')] ?? { succ
       expect.stringContaining('"E_STATUS"'),
       expect.stringContaining('"E_STATE_CORRUPT"'),
     ]);
+  });
+
+  it('starts no program for a served connection, and reads as before without one (T16332)', async () => {
+    await seedTasks(env.accessor, [
+      { id: 'T3', title: 'Loose', type: 'task', status: 'pending', acceptance: ['c'] },
+    ]);
+    liveGoal('cleo: {tasks: [T3]}');
+    const started = join(aux, 'started');
+    const cleo = join(aux, 'other-cleo');
+    script(cleo, `#!/bin/sh\necho "$CLEO_SESSION_ID" >> '${started}'\necho '{}'\n`);
+    const host = { CLEO_SESSION_ID: 'ses_20261228000001_aaaaaa' };
+    const older = { ...runtime('older'), ...host };
+    script(join(aux, 'older', 'bin', 'cleo'), readFileSync(cleo, 'utf8'));
+    const exported = { ...runtime('exports'), ...host };
+    const read = (e: NodeJS.ProcessEnv) => goalStatus({ projectRoot: root, env: e });
+    const served = (e: NodeJS.ProcessEnv) =>
+      runWithConnectionHandle('conn-1', () => read(e), 'ses_20261228000002_bbbbbb');
+
+    for (const e of [older, { ...exported, OCGOAL_CLEO_BIN: cleo }]) {
+      expect(await served(e)).toMatchObject({
+        success: false,
+        error: { code: 'E_GOAL_RUNTIME_FAILED', fix: expect.stringContaining('OCGOAL_CLEO_BIN') },
+      });
+    }
+    expect(existsSync(started)).toBe(false);
+    expect(await served(exported)).toMatchObject({
+      data: { live: { goal: 'ship-a', cleo: { tasks: [{ id: 'T3' }], unread: [] } } },
+    });
+    expect(existsSync(started)).toBe(false);
+    // Without a connection the older runtime is still started, as before.
+    expect((await read(older)).success).toBe(true);
+    expect(readFileSync(started, 'utf8')).toContain(host.CLEO_SESSION_ID);
   });
 
   it('looks through a mise shim to the runtime it runs', async () => {

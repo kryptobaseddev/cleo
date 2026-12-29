@@ -10,6 +10,7 @@ import {
   mkdirSync,
   mkdtempSync,
   readdirSync,
+  renameSync,
   rmSync,
   symlinkSync,
   writeFileSync,
@@ -18,6 +19,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { goalDraftShow, goalProgress } from '../read.js';
+import { goalStatus } from '../status.js';
 
 let base: string;
 let root: string;
@@ -154,14 +156,34 @@ describe('goalDraftShow (T16332)', () => {
     }
   });
 
-  it('does not read a goal.yaml linked from outside the project', async () => {
-    writeFileSync(join(base, 'outside.yaml'), YAML);
+  it.each([
+    ['a file outside the project', () => join(base, 'outside.env')],
+    ['a file elsewhere in the project', () => join(root, 'inside.env')],
+  ])('neither read shows %s through a linked goal.yaml', async (_name, target) => {
+    // Does not parse as YAML, so a parse error would quote it.
+    writeFileSync(target(), 'TOKEN: "hunter2\n  - ]: {');
     mkdirSync(join(root, '.opencode', 'goals', 'linked'));
-    symlinkSync(
-      join(base, 'outside.yaml'),
-      join(root, '.opencode', 'goals', 'linked', 'goal.yaml'),
-    );
-    const r = await goalDraftShow({ projectRoot: root, slug: 'linked' });
-    expect(r).toMatchObject({ success: false, error: { code: 'E_NOT_FOUND' } });
+    symlinkSync(target(), join(root, '.opencode', 'goals', 'linked', 'goal.yaml'));
+    const status = await goalStatus({ projectRoot: root, env: { PATH: bin } });
+    expect(status).toMatchObject({
+      success: true,
+      data: {
+        goals: [
+          { slug: 'linked', title: null, tasks: [], problem: expect.stringContaining('not read') },
+          { slug: 'ship-a', tasks: ['T1', 'T3'] },
+        ],
+      },
+    });
+    const show = await goalDraftShow({ projectRoot: root, slug: 'linked' });
+    expect(show).toMatchObject({ success: false, error: { code: 'E_NOT_FOUND' } });
+    expect(JSON.stringify([status, show])).not.toMatch(/TOKEN|hunter2/);
+  });
+
+  it('shows nothing through a linked goals folder', async () => {
+    const goals = join(root, '.opencode', 'goals');
+    renameSync(goals, join(base, 'goals'));
+    symlinkSync(join(base, 'goals'), goals);
+    const show = await goalDraftShow({ projectRoot: root, slug: 'ship-a' });
+    expect(show).toMatchObject({ success: false, error: { code: 'E_NOT_FOUND' } });
   });
 });

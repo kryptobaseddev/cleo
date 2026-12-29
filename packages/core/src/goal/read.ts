@@ -6,14 +6,12 @@
  */
 
 import { readFileSync, realpathSync } from 'node:fs';
-import { join } from 'node:path';
 import type { EngineResult } from '@cleocode/contracts';
 import { engineError, engineSuccess } from '@cleocode/contracts/engine-result.js';
 import { ExitCode } from '@cleocode/contracts/exit-codes.js';
 import type { GoalDraftShowResult, GoalProgressResult } from '@cleocode/contracts/operations/goal';
-import { isWithin } from '../nexus/stored-roots.js';
 import { getProjectRoot } from '../paths.js';
-import { draftedGoals, goalStatus } from './status.js';
+import { draftedGoals, goalContractPath, goalStatus } from './status.js';
 
 /** Run states with no next step. */
 const ENDED: readonly string[] = ['complete', 'failed', 'aborted', 'superseded'];
@@ -71,7 +69,7 @@ export async function goalProgress(
  * One drafted goal's contract, by slug.
  *
  * The slug is matched against the goal directories, never joined into a path,
- * and a `goal.yaml` linked from outside the project is not read.
+ * and a `goal.yaml` linked from outside `.opencode/goals` is not read.
  *
  * @param opts - The slug and the project root.
  * @returns The contract with its lock and issues, or `E_NOT_FOUND`.
@@ -82,8 +80,8 @@ export async function goalDraftShow(opts: {
 }): Promise<EngineResult<GoalDraftShowResult>> {
   const root = realpathSync(opts.projectRoot ?? getProjectRoot());
   const entry = (await draftedGoals(root)).find((g) => g.slug === opts.slug);
-  const path = entry && realpathSync(join(root, '.opencode', 'goals', entry.slug, 'goal.yaml'));
-  if (!entry || !path || !isWithin(root, path)) {
+  const path = entry && goalContractPath(root, entry.slug);
+  if (!entry || !path) {
     // @sync-invariant none:input-shape no drafted goal has this slug; nothing is written
     return engineError('E_NOT_FOUND', `No drafted goal named '${opts.slug}'`, {
       exitCode: ExitCode.NOT_FOUND,
