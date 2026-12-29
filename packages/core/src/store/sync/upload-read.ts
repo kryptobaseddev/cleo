@@ -37,6 +37,7 @@ import { loadRowState } from './apply/applier.js';
 import { createApplyWriteApi } from './apply/write-api.js';
 import { captureTableDef } from './capture.js';
 import { type ConflictRecord, conflictIncomingOp, listConflicts } from './conflicts.js';
+import { parseHlc } from './hlc.js';
 import { SYNC_CATALOG, type SyncRowsTable } from './merge/sync-catalog.js';
 import type { RowState } from './merge/types.js';
 import { readRowAuthors } from './row-author.js';
@@ -409,7 +410,12 @@ function read(db: DatabaseSync, opts: UploadReadOptions): UploadReading {
       pages.highest[name] = highest;
     }
     const cutoff = pages && table.appendOnly ? pruneCutoffOf(db, name) : undefined;
-    if (cutoff) pages?.addCutoff(cutoff, before?.cutoff(pages.stream, name));
+    if (!pages || !cutoff) continue;
+    // Its clock is the insert of the newest pruned row, so it has that row's author.
+    const reason =
+      table.class === 'portable-personal' ? notMine(parseHlc(cutoff.cutoffHlc).replica) : null;
+    if (reason) leave(name, reason);
+    else pages.addCutoff(cutoff, before?.cutoff(pages.stream, name));
   }
 
   /** The rows that are in the report, by table. */

@@ -362,6 +362,17 @@ describe('what a row carries', () => {
     });
     expect(read().rows.map((r) => r.uid)).toEqual(expect.arrayContaining(['w-kept', 'w-3']));
 
+    // When the newest pruned row is not the uploader's, neither is the cutoff.
+    for (const mine of [false, null]) {
+      const theirs = read({ isMine: () => mine });
+      expect(theirs.pages.flatMap((p) => p.items.cutoffs)).toEqual([]);
+      expect(theirs.report.streams[PERSONAL]?.cutoffs).toEqual(none);
+      // The two rows that are left, and the cutoff.
+      expect(theirs.leftOut.brain_weight_history).toEqual({
+        [mine === false ? 'other-person' : 'unknown-author']: 3,
+      });
+    }
+
     // Sent once: no page brings it again, and the report still counts it.
     const { pages, report } = read({
       before: {
