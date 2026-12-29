@@ -158,7 +158,7 @@ function checkDependencyCycles(dbPath: string): HealthCheck | null {
     }
     return {
       name: 'dependency_cycles',
-      status: 'warn',
+      status: 'fail',
       message:
         `${DEPENDENCY_CYCLE_CODE}: ${cycleCount} stored dependency cycle(s); cleo doctor exits 2. ` +
         'Review the repair plan: cleo doctor dep-cycles',
@@ -173,6 +173,64 @@ function checkDependencyCycles(dbPath: string): HealthCheck | null {
     };
   } catch {
     return null;
+  }
+}
+
+/** The first few items of a list for a one-line message; `details` carries them all. */
+function firstFew(items: string[]): string {
+  const shown = items.slice(0, 3).join('; ');
+  return items.length > 3 ? `${shown}; and ${items.length - 3} more` : shown;
+}
+
+/** Saga invariant violations (ADR-073), each with its repair command (T16481). */
+async function checkSagaHierarchy(projectRoot: string): Promise<HealthCheck> {
+  const name = 'saga_hierarchy';
+  try {
+    const { auditSagaHierarchy } = await import('../doctor/saga-audit.js');
+    const { sagas, count } = await auditSagaHierarchy(projectRoot);
+    if (count === 0)
+      return { name, status: 'pass', message: `no saga violations (${sagas.length} saga(s))` };
+    const violations = sagas
+      .flatMap((saga) => saga.violations)
+      .filter((violation) => violation.kind !== 'auto-close-drift');
+    return {
+      name,
+      status: 'fail',
+      message: `${count} saga violation(s): ${firstFew(violations.map((v) => v.message))}`,
+      details: { count, violations },
+    };
+  } catch (error) {
+    return {
+      name,
+      status: 'info',
+      message: `saga audit did not run: ${error instanceof Error ? error.message : String(error)}`,
+    };
+  }
+}
+
+/** Open conflicts of `cleo migrate agents-v2`, each with its repair command (T16481). */
+async function checkAgentMigrationConflicts(projectRoot: string): Promise<HealthCheck> {
+  const name = 'agent_migration_conflicts';
+  try {
+    const { readMigrationConflicts } = await import('../doctor/agent-migration-conflicts.js');
+    const conflicts = readMigrationConflicts(projectRoot);
+    if (conflicts.length === 0)
+      return { name, status: 'pass', message: 'no agent migration conflicts' };
+    const repairs = conflicts.map((c) => `cleo agent install --force ${c.filePath}`);
+    return {
+      name,
+      status: 'fail',
+      message:
+        `${conflicts.length} agent file(s) differ from the registry. Keep the file with: ` +
+        `${firstFew(repairs)}. Or remove it. Then run: cleo migrate agents-v2`,
+      details: { count: conflicts.length, conflicts, repairs },
+    };
+  } catch (error) {
+    return {
+      name,
+      status: 'info',
+      message: `agent migration log not read: ${error instanceof Error ? error.message : String(error)}`,
+    };
   }
 }
 
@@ -682,6 +740,11 @@ export async function getSystemHealth(
   } catch {
     // An unreadable enrollment must not break doctor; resolveOverrideCap audits it.
   }
+
+  // T16481: findings that make `cleo doctor` exit 2 stand in its report. The
+  // saga audit opens the store, so it runs only on one the probe passed.
+  if (storeProbeOk) checks.push(await checkSagaHierarchy(projectRoot));
+  if (existsSync(cleoDir)) checks.push(await checkAgentMigrationConflicts(projectRoot));
 
   // T15040: a stale CAAMP-managed protocol block in the project's AGENTS.md or
   // CLAUDE.md loads a second, older protocol version; `cleo doctor --fix` refreshes it.

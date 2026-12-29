@@ -1,6 +1,7 @@
 /**
- * `cleo doctor dep-cycles` and the default `cleo doctor` run report stored
- * dependency cycles and exit 2 while one remains (T12886).
+ * `cleo doctor dep-cycles` reports stored dependency cycles and exits 2 while
+ * one remains (T12886). The default `cleo doctor` run prints them for a human;
+ * its exit code comes from the report alone (T16481).
  *
  * Core is mocked: no store is opened. The store-level detection is covered by
  * `packages/core/src/store/__tests__/dependency-cycle-guard.test.ts`.
@@ -13,13 +14,17 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 const cycles = vi.hoisted(() => ({ scanDependencyCycles: vi.fn() }));
 const saga = vi.hoisted(() => ({ auditSagaHierarchy: vi.fn() }));
 const dispatch = vi.hoisted(() => ({ dispatchFromCli: vi.fn(), dispatchRaw: vi.fn() }));
-const lines = vi.hoisted(() => ({ humanLine: vi.fn(), cliOutput: vi.fn(), cliError: vi.fn() }));
+const lines = vi.hoisted(() => ({
+  humanLine: vi.fn(),
+  cliOutput: vi.fn(),
+  cliError: vi.fn(),
+  isHumanOutput: vi.fn(() => true),
+}));
 
 vi.mock('@cleocode/core/doctor/dependency-cycles.js', () => cycles);
 vi.mock('@cleocode/core/doctor/saga-audit.js', () => saga);
 vi.mock('@cleocode/core/paths.js', () => ({ getProjectRoot: () => '/tmp/no-such-project' }));
 vi.mock('../../../dispatch/adapters/cli.js', () => dispatch);
-vi.mock('../migrate-agents-v2.js', () => ({ readMigrationConflicts: () => [] }));
 vi.mock('../../renderers/index.js', async (importOriginal) => ({
   ...(await importOriginal<typeof import('../../renderers/index.js')>()),
   ...lines,
@@ -88,7 +93,7 @@ describe('default cleo doctor run', () => {
   const run = () =>
     runOf(doctorCommand)({ args: {}, rawArgs: [], cmd: { subCommands: undefined } });
 
-  it('prints the cycles and repair plan and exits 2', async () => {
+  it('prints the cycles and repair plan, and leaves the exit code to the report', async () => {
     cycles.scanDependencyCycles.mockResolvedValue(CYCLIC);
     await run();
     expect(dispatch.dispatchFromCli).toHaveBeenCalledWith(
@@ -102,12 +107,14 @@ describe('default cleo doctor run', () => {
     expect(printed).toContain('Dependency cycles: 1');
     expect(printed).toContain('T1 → T2 → T1');
     expect(printed).toContain('cleo update T2 --remove-depends T1');
-    expect(process.exitCode).toBe(2);
+    expect(process.exitCode).toBeUndefined();
   });
 
-  it('leaves the exit code alone when there is no cycle', async () => {
-    cycles.scanDependencyCycles.mockResolvedValue(CLEAN);
+  it('audits nothing a second time when the output is JSON', async () => {
+    lines.isHumanOutput.mockReturnValueOnce(false);
     await run();
-    expect(process.exitCode).toBeUndefined();
+    expect(dispatch.dispatchFromCli).toHaveBeenCalled();
+    expect(saga.auditSagaHierarchy).not.toHaveBeenCalled();
+    expect(cycles.scanDependencyCycles).not.toHaveBeenCalled();
   });
 });

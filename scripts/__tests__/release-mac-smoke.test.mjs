@@ -285,19 +285,23 @@ describe('release-mac-smoke (T14250)', () => {
     const cycles = { name: 'dependency_cycles', status: 'fail' };
 
     expect(run(report([store, cycles]))).toMatchObject({ ok: true, exit: 2, error: null });
-    // Saga violations raise 2 without a check of their own in the report.
-    expect(run(report([store]))).toMatchObject({ ok: true, exit: 2 });
+    const sagas = { name: 'saga_hierarchy', status: 'fail' };
+    expect(run(report([store, sagas]))).toMatchObject({ ok: true, exit: 2 });
     const { okExits: _, ...strict } = step;
     expect(run(report([store, cycles]), { steps: [strict] })).toMatchObject({
       ok: false,
       error: 'exit 2',
     });
 
-    for (const name of ['tasks_db', 'tasks_wipe_guard', 'a_check_nobody_knows']) {
+    for (const name of ['tasks_db', 'agent_migration_conflicts', 'a_check_nobody_knows']) {
       const failing = report([store, cycles, { name, status: 'fail' }]);
       expect(run(failing)).toMatchObject({ ok: false, error: `doctor failed: ${name}` });
     }
     expect(run(report([cycles]))).toMatchObject({ ok: false });
+    expect(run(report([store]))).toMatchObject({
+      ok: false,
+      error: 'exit 2, but the report names no failing check',
+    });
     expect(run(JSON.stringify({ success: true }))).toMatchObject({ ok: false });
     expect(run(report([store], false))).toMatchObject({ ok: false, error: 'exit 2' });
     expect(run('not an envelope')).toMatchObject({ ok: false, error: 'exit 2' });

@@ -93,12 +93,12 @@ const STORE_FAILURE =
  */
 
 /** Doctor checks about task data. Any other failing check, known or not, fails the smoke. */
-const TASK_DATA_CHECKS = new Set(['dependency_cycles']);
+const TASK_DATA_CHECKS = new Set(['dependency_cycles', 'saga_hierarchy']);
 
 /**
- * Judge a doctor report that came with exit 2. Cycles and sagas in the copied
- * tasks may pass (doctor can raise 2 for them with no failing check in the
- * report); a store it did not confirm may not.
+ * Judge a doctor report that came with exit 2. Dependency cycles and saga
+ * violations in the copied tasks may pass; any other failing check, a report
+ * that names no failing check, and a store doctor did not confirm may not.
  *
  * @param {{data?: {checks?: Array<{name?: string, status?: string}>}}} envelope
  * @param {number} exit
@@ -107,7 +107,9 @@ const TASK_DATA_CHECKS = new Set(['dependency_cycles']);
 function doctorProblem(envelope, exit) {
   if (exit === 0) return null;
   const checks = Array.isArray(envelope.data?.checks) ? envelope.data.checks : [];
-  const failed = checks.filter((c) => c?.status === 'fail' && !TASK_DATA_CHECKS.has(c.name));
+  const failing = checks.filter((c) => c?.status === 'fail');
+  if (failing.length === 0) return `exit ${exit}, but the report names no failing check`;
+  const failed = failing.filter((c) => !TASK_DATA_CHECKS.has(c.name));
   if (failed.length > 0) return `doctor failed: ${failed.map((c) => c.name).join(', ')}`;
   if (!checks.some((c) => c?.name === 'tasks_db' && c.status === 'pass'))
     return `exit ${exit}, and doctor did not confirm the store (no passing tasks_db check)`;

@@ -192,6 +192,16 @@ describe('auditSagaHierarchy (T10119)', () => {
     expect(i5?.message).toContain('T9390');
     expect(i5?.repairCommand).toBe('cleo saga repair T9302');
     expect(result.count).toBeGreaterThanOrEqual(1);
+
+    // T16481: doctor's report names the violation as a failing check.
+    await mkdir(join(tempDir, '.git'), { recursive: true });
+    const { getSystemHealth } = await import('../../system/health.js');
+    const health = await getSystemHealth(tempDir);
+    expect(health.overall).toBe('error');
+    const check = health.checks.find((c) => c.name === 'saga_hierarchy');
+    expect(check).toMatchObject({ status: 'fail', details: { count: result.count } });
+    expect(check?.message).toContain(`${result.count} saga violation(s)`);
+    expect(check?.message).toContain('cleo saga repair T9302');
   });
 
   it('detects I7 violation when a saga member is itself a saga', async () => {
