@@ -995,13 +995,16 @@ export interface WorkerMcpReport {
  * @task T16360
  */
 export interface WorkerMailReport {
-  /** AgentMBX address that accepts mail for the worker, or `null` when none does yet. */
+  /** AgentMBX address that accepts mail for the worker, or `null` when none is proven. */
   readonly address: string | null;
-  /** `not_registered`: the worker has no mailbox yet. `unavailable`: AgentMBX does not answer. */
-  readonly state: 'not_registered' | 'unavailable';
-  /** Why there is no address. */
+  /**
+   * `registered_unclaimed`: the mailbox takes mail and the worker has not claimed it yet.
+   * `not_registered`: no mailbox is proven. `unavailable`: AgentMBX does not answer.
+   */
+  readonly state: 'registered_unclaimed' | 'not_registered' | 'unavailable';
+  /** What the state rests on. */
   readonly reason: string;
-  /** How to reach the worker instead. */
+  /** How to reach the worker now. */
   readonly reach: string;
 }
 

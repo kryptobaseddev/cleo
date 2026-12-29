@@ -355,9 +355,8 @@ export interface BuildSpawnPromptInput {
   /** The caller explicitly requested a verified return address, even for tier zero. */
   explicitLeadMailbox?: boolean;
   /**
-   * AgentMBX mailbox this agent claims (`t123-worker`), set when spawn posts it
-   * to the Nexus hub directory (T14884). The Agent Coordination section names
-   * it so the agent holds the mailbox the directory lists.
+   * AgentMBX mailbox this agent claims (`<project alias>-t123`), set when spawn named
+   * one (T16360). Every tier names it, so the agent holds the mailbox its lead writes to.
    */
   workerMailbox?: string;
   /**
@@ -1723,7 +1722,7 @@ function buildDashboardContextBlock(summary: string): string {
  *
  * @param taskId - Task the spawned agent works on, cited in every message.
  * @param leadMailbox - AgentMBX mailbox of the spawning lead, when known.
- * @param workerMailbox - Mailbox this agent claims, when spawn assigned one (T14884).
+ * @param workerMailbox - Mailbox this agent claims, when spawn named one (T16360).
  * @returns Markdown section ready to concatenate into the spawn prompt.
  * @task T13943
  */
@@ -1733,7 +1732,7 @@ function buildAgentCoordinationBlock(
   workerMailbox?: string,
 ): string {
   const identity = workerMailbox
-    ? `1. Identity first: \`mbx_whoami\`. If it shows no identity, claim \`${workerMailbox}\` with \`mbx_identity\` (register it with role worker if it does not exist) before any other mbx tool: the Nexus hub directory lists you under that name. Claude Code Agent-tool subagents share their parent session's identity.`
+    ? `1. ${buildClaimMailboxLine(workerMailbox)} Claude Code Agent-tool subagents share their parent session's identity.`
     : "1. Identity first: `mbx_whoami`. If it shows no identity, claim one with `mbx_identity` before any other mbx tool. Claude Code Agent-tool subagents share their parent session's identity.";
   const lead = leadMailbox
     ? `Your lead's mailbox: \`${leadMailbox}\`. Native workers send reports and completion messages there.`
@@ -1750,6 +1749,17 @@ function buildAgentCoordinationBlock(
     '',
     'Task state, evidence and results stay in CLEO (`cleo update`, `cleo verify`, `cleo manifest append`); a message never replaces them.',
   ].join('\n');
+}
+
+/**
+ * Build the line that tells a worker to claim the mailbox spawn named for it.
+ *
+ * @param workerMailbox - The mailbox name.
+ * @returns A single Markdown line.
+ * @task T16360
+ */
+function buildClaimMailboxLine(workerMailbox: string): string {
+  return `Identity first: \`mbx_whoami\`. If it shows no identity, claim exactly \`${workerMailbox}\` before any other mbx tool: \`mbx_identity {"action":"claim","name":"${workerMailbox}","role":"worker"}\`. Mail for you goes to that name.`;
 }
 
 /**
@@ -1966,6 +1976,10 @@ export function buildSpawnPrompt(input: BuildSpawnPromptInput): BuildSpawnPrompt
     if (constraintsBlock) {
       authoredSections.push(constraintsBlock);
     }
+  }
+  // T16360 — tier 0 has no Agent Coordination section, but its worker has a mailbox to claim.
+  if (tier === 0 && input.workerMailbox) {
+    authoredSections.push(buildClaimMailboxLine(input.workerMailbox));
   }
   // Agent Coordination (T13943, D11172) — tier 1/2 agents coordinate over
   // AgentMBX; the CONDUIT subscription block it replaces could not run.

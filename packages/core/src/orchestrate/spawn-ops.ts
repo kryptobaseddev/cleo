@@ -152,8 +152,8 @@ import { bindWorktreeToSession, resolveBoundSession } from '../store/session-sto
 import { getTaskPipelineStageSource } from '../tasks/pipeline-stage.js';
 import {
   harnessOfMbxCli,
+  planWorkerMailbox,
   resolveLeadMailbox,
-  workerMailboxName,
   workerMailReport,
 } from './agentmbx.js';
 import { isLeadWorkerV1Enabled, resolveIsolation } from './isolation-policy.js';
@@ -1197,10 +1197,22 @@ export async function orchestrateSpawnExecute(
       role: opts.lead ? 'lead' : 'worker',
     };
 
-    // T14884 AC3 — on a host with a presence enrolment, a worker gets a named
-    // mailbox: its prompt says to claim it, and spawn posts it to the hub directory.
-    const workerMailbox =
-      opts.lead === undefined && hostPresenceEnrolled() ? workerMailboxName(taskId) : null;
+    // T16360 — a worker gets a mailbox name of its own: its prompt says to claim it, and
+    // the lead's start message opens it once the worker runs.
+    const plannedMailbox =
+      opts.lead === undefined
+        ? await planWorkerMailbox(taskId, {
+            root: cwd,
+            id: readDeclaredProjectIdentity(cwd)?.projectId,
+          })
+        : null;
+    const workerMailbox = plannedMailbox?.name;
+    const mailStart = {
+      projectRoot: cwd,
+      mailbox: plannedMailbox,
+      // The name is part of the key: a second worker can reuse the task's session.
+      key: `cleo-worker-start:${activeSessionId}:${workerMailbox}`,
+    };
     let payload = await composeTaskPrompt(
       taskId,
       cwd,
@@ -1606,7 +1618,10 @@ export async function orchestrateSpawnExecute(
             // T15081 — the MCP servers the Orca worker loads.
             ...(workerMcp ? { workerMcp } : {}),
             // T16360 — "ready" is Orca's word for the terminal, not for mail.
-            workerMail: await workerMailReport(taskId),
+            workerMail: await workerMailReport(taskId, {
+              ...mailStart,
+              leadMailbox: record.leadMailbox,
+            }),
             execution: {
               runtimeId: execution.context.runtimeId,
               runId: execution.runId,
@@ -1831,7 +1846,7 @@ export async function orchestrateSpawnExecute(
 
     // T14884 AC3 — list the started worker in the Nexus hub directory with its
     // harness. Best effort and bounded: it never fails or blocks the spawn.
-    if (workerMailbox && dispatched) {
+    if (workerMailbox && dispatched && hostPresenceEnrolled()) {
       const presence = await registerWorkerPresence({
         name: workerMailbox,
         harness: harnessOfMbxCli(adapter.providerId),
@@ -2012,7 +2027,14 @@ export async function orchestrateSpawnExecute(
         ...(result.workerMcp ? { workerMcp: result.workerMcp } : {}),
         // T16360 — whether the running worker can be reached by mail.
         ...(opts.lead === undefined && keepExecLock
-          ? { workerMail: await workerMailReport(taskId) }
+          ? {
+              workerMail: await workerMailReport(taskId, {
+                ...mailStart,
+                leadMailbox: plannedMailbox
+                  ? (verifiedLead ?? (await resolveLeadMailbox(cwd).catch(() => undefined)))
+                  : undefined,
+              }),
+            }
           : {}),
         // T14363 — a detached lead's temp dir, for its lead record.
         ...(result.leadTempDir ? { leadTempDir: result.leadTempDir } : {}),
