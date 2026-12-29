@@ -16,26 +16,30 @@ import type {
 } from '@cleocode/contracts/operations/goal';
 import { getProjectRoot } from '../paths.js';
 import { isStoredDraft, readDraft } from './draft-paths.js';
+import { GOAL_PACKAGE } from './runtime.js';
 import { draftedGoals, goalStatus } from './status.js';
 
 /**
- * The refusal of a goal store that cannot be read. The cause can name a path of
- * the host or quote a file, so only `cleo goal status` on the host shows it.
+ * A failed read as a host gets it. The cause can name a path of the host or quote
+ * a file or program output, so only `cleo goal status` on the host shows it.
  */
-function storeRefusal(): EngineResult<never> {
-  // @sync-invariant none:input-shape the project's goal store cannot be read; nothing is written
-  return engineError('E_VALIDATION', "This project's goal store cannot be read", {
-    exitCode: ExitCode.VALIDATION_ERROR,
-    fix: 'On the host, run: cleo goal status',
+function refusal(
+  code = 'E_VALIDATION',
+  exitCode: number = ExitCode.VALIDATION_ERROR,
+): EngineResult<never> {
+  // @sync-invariant none:input-shape this project's goals cannot be read; nothing is written
+  return engineError(code, "This project's goals cannot be read", {
+    exitCode,
+    fix: `On the host, run cleo goal status. If that works, install ${GOAL_PACKAGE}@latest there and unset OCGOAL_CLEO_BIN`,
   });
 }
 
-/** {@link goalStatus} without the cause of an unreadable store. */
+/** {@link goalStatus} without the cause of a failure. */
 async function readStatus(
   opts: Parameters<typeof goalStatus>[0],
 ): Promise<EngineResult<GoalStatusReport>> {
   const status = await goalStatus(opts);
-  return !status.success && status.error.code === 'E_VALIDATION' ? storeRefusal() : status;
+  return status.success ? status : refusal(status.error.code, status.error.exitCode);
 }
 
 /**
@@ -46,7 +50,7 @@ async function readStatus(
  * `cleo goal status` keeps them all.
  *
  * @param opts - Project root, a task to filter by, and the environment.
- * @returns The report, or the runtime's refusal.
+ * @returns The report, or a refusal without its cause.
  */
 export async function hostedGoalStatus(
   opts: {
@@ -114,7 +118,7 @@ const ENDED: readonly string[] = ['complete', 'failed', 'aborted', 'superseded']
  * each criterion's state and the first one still open.
  *
  * @param opts - Project root, a task to filter by, and the environment.
- * @returns The progress, or the runtime's refusal.
+ * @returns The progress, or a refusal without its cause.
  */
 export async function goalProgress(
   opts: {
@@ -180,7 +184,7 @@ export async function goalDraftShow(opts: {
     entry = (await draftedGoals(root)).find((g) => g.slug === opts.slug);
     if (entry && (await isStoredDraft(root, entry.slug))) text = await readDraft(root, entry.slug);
   } catch {
-    return storeRefusal();
+    return refusal();
   }
   if (!entry || text === undefined) {
     // @sync-invariant none:input-shape no drafted goal has this slug; nothing is written

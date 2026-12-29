@@ -238,6 +238,17 @@ describe('goalDraftShow (T16332)', () => {
     }
   });
 
+  it('gives the code of a runtime failure, not its output or the path it names', async () => {
+    writeFileSync(join(bin, 'cleo-goal'), '#!/bin/sh\necho hunter2 >&2\nexit 2\n');
+    chmodSync(join(bin, 'cleo-goal'), 0o755);
+    const opts = { projectRoot: root, env: { PATH: bin } };
+    expect(JSON.stringify(await goalStatus(opts))).toMatch(/hunter2/);
+    for (const r of [await hostedGoalStatus(opts), await goalProgress(opts)]) {
+      expect(r).toMatchObject({ success: false, error: { code: 'E_GOAL_RUNTIME_USAGE' } });
+      expect(JSON.stringify(r)).not.toMatch(/hunter2|cleo-goal-read-/);
+    }
+  });
+
   it('refuses an unknown slug and one that is a path', async () => {
     writeFileSync(join(root, 'goal.yaml'), YAML);
     for (const slug of ['nope', '../..', '../goals/ship-a', '']) {
