@@ -105,18 +105,6 @@ describe('sync catalog', () => {
     }
   });
 
-  it.skipIf(UPDATE)('says which tables name a file, and in which column (T16535)', () => {
-    const files = (['project', 'global'] as const).flatMap((scope) =>
-      Object.entries(SYNC_CATALOG[scope]).flatMap(([name, table]) =>
-        table.sync === 'rows' && table.file ? [`${scope}.${name}.${table.file.sha256}`] : [],
-      ),
-    );
-    expect(files).toEqual([
-      'project.conduit_attachment_versions.content_hash',
-      'project.docs_attachments.sha256',
-    ]);
-  });
-
   it.skipIf(UPDATE)('looks a table up by scope and name', () => {
     expect(syncCatalogTable('project', 'tasks_tasks')).toMatchObject({
       sync: 'rows',
@@ -141,5 +129,17 @@ describe('sync catalog', () => {
     ).toBe(true);
     expect(syncCatalogTable('global', 'tasks_tasks')).toBeUndefined();
     expect(syncCatalogTable('project', 'constructor')).toBeUndefined();
+  });
+
+  it.skipIf(UPDATE)('says which tables name a file, and in which column (T16535)', () => {
+    const files = (['project', 'global'] as const).flatMap((scope) =>
+      Object.entries(SYNC_CATALOG[scope]).flatMap(([name, table]) =>
+        table.sync === 'rows' && table.file ? [`${scope}.${name}.${table.file.sha256}`] : [],
+      ),
+    );
+    expect(files).toEqual([
+      'project.conduit_attachment_versions.content_hash',
+      'project.docs_attachments.sha256',
+    ]);
   });
 });
