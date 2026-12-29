@@ -19,7 +19,7 @@ export const doctorAgentMbxCommand = defineCommand({
   meta: {
     name: 'agentmbx',
     description:
-      "Report the host's AgentMBX install against CLEO's tested range, with agentmbx doctor --json embedded as reported (read-only).",
+      "Only checks the host's AgentMBX installation against CLEO's tested range (read-only, agentmbx doctor --json embedded). Mail is sent and read with the mbx tools of your harness or the agentmbx command.",
   },
   args: {
     json: { type: 'boolean', description: 'Output as JSON' },

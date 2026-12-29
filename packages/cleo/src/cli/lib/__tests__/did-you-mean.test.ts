@@ -4,6 +4,7 @@ import {
   INTENT_SUGGESTIONS,
   levenshteinDistance,
   suggestCommands,
+  unknownCommandText,
 } from '../did-you-mean.js';
 
 describe('levenshteinDistance', () => {
@@ -108,6 +109,26 @@ describe('didYouMean', () => {
     const suggestions = didYouMean('', commands);
     // Empty string is 1-2 edits from single-char commands
     expect(Array.isArray(suggestions)).toBe(true);
+  });
+});
+
+describe('unknownCommandText (T16351)', () => {
+  // The names an edit distance would offer for these words.
+  const commands = ['map', 'add', 'adr', 'main', 'show', 'update'];
+
+  it.each(['mbx', 'mail', 'message', 'MBX'])('%s names the mail route, not look-alikes', (word) => {
+    const [head, blank, route, ...rest] = unknownCommandText(word, commands).split('\n');
+    expect(head).toBe(`Unknown command ${word}`);
+    expect(blank).toBe('');
+    expect(route).toMatch(/mbx tools of your harness.*agentmbx send/);
+    expect(rest).toEqual(['']);
+  });
+
+  it('an ordinary unknown word keeps its suggestions, or none', () => {
+    expect(unknownCommandText('shwo', commands)).toBe(
+      'Unknown command shwo\n\nDid you mean one of:\n  cleo show\n',
+    );
+    expect(unknownCommandText('zzzzzzzzzz', commands)).toBe('Unknown command zzzzzzzzzz\n');
   });
 });
 
