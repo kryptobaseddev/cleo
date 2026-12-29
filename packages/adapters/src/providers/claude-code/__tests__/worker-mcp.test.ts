@@ -171,6 +171,45 @@ describe('worker MCP profile (T15065)', () => {
     );
   });
 
+  it('the mailbox is also found when node runs its installed script, whatever its name (T15081)', async () => {
+    const node = join(root, 'bin', 'node');
+    writeFileSync(node, '#!/bin/sh\n');
+    const script = join(root, 'lib', 'node_modules', 'agentmbx', 'bin', 'agentmbx.js');
+    mkdirSync(join(script, '..'), { recursive: true });
+    writeFileSync(script, '');
+    const other = join(root, 'other.js');
+    writeFileSync(other, '');
+    const user = (args: string[]) =>
+      writeFileSync(
+        join(root, '.claude.json'),
+        JSON.stringify({ mcpServers: { mailbox: { type: 'stdio', command: node, args } } }),
+      );
+    user([script, 'mcp']);
+    expect(await writeClaudeWorktreeMcp(project, ['mbx'], { HOME: root })).toEqual({
+      servers: ['mailbox'],
+      missing: [],
+      applied: true,
+    });
+    // Another script, or the mailbox script with another verb, is not the mailbox.
+    for (const args of [
+      [other, 'mcp'],
+      [script, 'login'],
+      ['-e', script, 'mcp'],
+    ]) {
+      user(args);
+      const report = await writeClaudeWorktreeMcp(project, ['mbx'], { HOME: root });
+      expect(report).toMatchObject({ applied: false });
+    }
+    writeFileSync(
+      join(root, 'config.toml'),
+      `[mcp_servers.mailbox]\ncommand = "${node}"\nargs = ["${script}", "mcp"]\n[mcp_servers.other]\ncommand = "${node}"\nargs = ["${other}"]\n`,
+    );
+    expect(codexWorkerMcp(['mbx'], { CODEX_HOME: root })).toMatchObject({
+      disabled: ['other'],
+      report: { servers: ['mailbox'], missing: [] },
+    });
+  });
+
   it('orca claude: without a valid mailbox nothing is written (T15081)', async () => {
     writeFileSync(join(root, '.claude.json'), JSON.stringify({ mcpServers: {} }));
     const report = await writeClaudeWorktreeMcp(project, ['mbx'], { HOME: root });
