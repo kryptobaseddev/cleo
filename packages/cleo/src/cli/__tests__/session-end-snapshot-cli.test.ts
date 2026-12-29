@@ -305,7 +305,10 @@ describe.skipIf(!CLI_DIST_AVAILABLE)('cleo session end — detached snapshot (T1
     [[]],
     [['--no-session-end']],
   ])('T16408: safestop without a session refuses the note (%j)', (flags) => {
-    const refused = cli(['safestop', '--handoff', 'SAFESTOP NOTE', ...flags]);
+    // A caller CLEO can name (a CI job, a terminal tab) gets a session of its own on its first write.
+    const refused = cli(['safestop', '--handoff', 'SAFESTOP NOTE', ...flags], {
+      CLEO_IMPLICIT_SESSION: '0',
+    });
     expect(refused.status).not.toBe(0);
     expect(refused.json).toMatchObject({
       success: false,
