@@ -488,38 +488,52 @@ describe('memory find', () => {
     }
   });
 
-  it('adds no measurable time to a search of 10,000 memories', async () => {
+  // The time itself: scripts/bench/memory-find-quality.mjs.
+  it('ranking by quality adds no query and reads no more rows', async () => {
     const root = await openStore();
+    for (let i = 0; i < 12; i++) await addTwin(root, 'learnings', `X-${i}`, 0.3 + i / 20);
     const db = await brain(root);
-    db.prepare(
-      `WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 10000)
-       INSERT INTO main.brain_learnings
-         (id, insight, source, confidence, quality_score, created_at, valid_at)
-       SELECT 'L-' || i, 'ledger rotation needs a lock', 'synthetic', 0.7,
-              0.3 + (i % 70) / 100.0, ?, ? FROM n`,
-    ).run(SEEDED_AT, SEEDED_AT);
-    const search = () => searchBrain(root, QUERY, { tables: ['learnings'], limit: 78 });
-    const prepare = db.prepare.bind(db);
-    let ranked = true;
-    let stripped = 0;
-    vi.spyOn(db, 'prepare').mockImplementation((sql) => {
-      const plain = sql.replace(/, COALESCE\(l\.quality_score, 0\.5\) DESC/, '');
-      if (!ranked && plain !== sql) stripped++;
-      return prepare(ranked ? sql : plain);
-    });
-    expect((await search()).learnings[0]?.qualityScore).toBeCloseTo(0.99, 9);
+    const search = () => searchBrain(root, QUERY, { limit: 5 });
+    await search(); // The first search of a store also checks its indexes.
 
-    // The fastest of interleaved runs, every row matching: the worst case for a sort.
-    const fastest = { ranked: Infinity, plain: Infinity };
-    for (let run = 0; run < 24; run++) {
-      ranked = run % 2 === 0;
-      const start = performance.now();
-      await search();
-      const arm = ranked ? 'ranked' : 'plain';
-      fastest[arm] = Math.min(fastest[arm], performance.now() - start);
-    }
-    expect(stripped).toBe(12);
-    expect(fastest.ranked).toBeLessThan(fastest.plain * 1.5 + 5);
+    /** Search once, with or without the quality terms, and record what SQLite was asked. */
+    const measure = async (ranked: boolean) => {
+      const prepare = db.prepare.bind(db);
+      const queries: string[] = [];
+      const reads: Array<{ mock: { results: Array<{ value: unknown }> } }> = [];
+      const spy = vi.spyOn(db, 'prepare').mockImplementation((sql) => {
+        const asked = ranked
+          ? sql
+          : sql.replace(/, COALESCE\(\w+\.quality_score, [\d.]+\) DESC/, '');
+        queries.push(asked);
+        const statement = prepare(asked);
+        reads.push(vi.spyOn(statement, 'all'));
+        return statement;
+      });
+      const { learnings: hits } = await search();
+      spy.mockRestore();
+      const rows = reads
+        .flatMap((read) => read.mock.results)
+        .reduce((sum, { value }) => sum + (Array.isArray(value) ? value.length : 0), 0);
+      // The plan names every table and index that is scanned, and every sort.
+      const plans = queries
+        .filter((sql) => sql.includes(' MATCH ?'))
+        .map((sql) =>
+          prepare(`EXPLAIN QUERY PLAN ${sql}`)
+            .all()
+            .map((step) => step.detail),
+        );
+      return { queries, rows, plans, best: hits[0]?.id };
+    };
+
+    const plain = await measure(false);
+    const ranked = await measure(true);
+    expect(ranked.best).toBe('X-11');
+    expect(plain.queries).not.toEqual(ranked.queries);
+    expect(ranked.queries).toHaveLength(plain.queries.length);
+    expect(ranked.rows).toBe(plain.rows);
+    expect(ranked.plans).toHaveLength(4);
+    expect(ranked.plans).toEqual(plain.plans);
   });
 });
 
