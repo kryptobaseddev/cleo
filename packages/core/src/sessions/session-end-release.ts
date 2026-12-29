@@ -114,13 +114,15 @@ function providerKeyOf(holder: { cli: string; session: string }): string | null 
 /**
  * Release every mailbox a session holds, and prove each is free.
  *
- * Whose mailbox it is comes from what the store recorded about the session:
- * its lead record, the harness sessions bound to it, and its agent name. The
- * caller's own harness counts only when `CLEO_SESSION_ID` names this session.
- * Teammates share one harness session, so a mailbox reached through a shared
- * one is released only when it carries this session's agent name. One that
- * another active session owns is left alone; one nobody can place is refused,
- * and so is a harness AgentMBX has no name for: whether it holds one is unknown.
+ * Only a mailbox on record for this session is ever released: the one in its
+ * lead record, the one that carries its agent name, or one that an interrupted
+ * end saved (T16349). Agents share a conversation, so holding a mailbox through
+ * the same one proves nothing: any other mailbox there is left alone, and a
+ * session with no such record ends without reading AgentMBX at all.
+ * The harness sessions bound to it only lead to the holder. The caller's own
+ * counts only when `CLEO_SESSION_ID` names this session. A recorded mailbox
+ * nobody can place is refused, and so is a harness AgentMBX has no name for:
+ * whether it holds one is unknown.
  *
  * A mailbox counts as released only on a verified AgentMBX receipt for that
  * claim. One an interrupted end left behind that is now free, or held by a
@@ -193,6 +195,9 @@ export async function releaseSessionMailbox(
       harnesses.push({ cli: lead.providerCli, session: lead.providerSessionId, own: true });
     }
   }
+  const recorded = new Set([...names, ...leads.flatMap((lead) => lead.mailbox ?? [])]);
+  if (recorded.size === 0 && claims.length === 0)
+    return { state: 'unchecked', reason: 'no mailbox is on record for this session' };
   for (const { key, kind } of await listSessionBindings(session.id, projectRoot)) {
     const harness = harnessOf(key, kind === 'provider');
     if (harness) harnesses.push(harness);
@@ -247,6 +252,10 @@ export async function releaseSessionMailbox(
       throw refuse(`AgentMBX reports ${cli} session ${id} as ${state}, not as unbound`);
     }
     if (name === null || claimed(name)) continue;
+    if (!recorded.has(name)) {
+      foreign.push(`${name} is not on record as this session's mailbox`);
+      continue;
+    }
     if (own) claims.push({ name, ...holder });
     else await place(name, holder);
   }

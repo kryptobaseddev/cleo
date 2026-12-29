@@ -91,7 +91,8 @@ import { sessionEnd, sessionResume, sessionStatus } from '../engine-ops.js';
 const SID = 'ses_20261224000000_abcdef';
 const HARNESS = 'harness-1';
 const NOTE = 'HOLD for inventory Δ';
-const MAILBOX = 'probe-lead';
+/** The agent name of the session: only that puts a mailbox on its record (T16349). */
+const MAILBOX = 'lead';
 let root: string;
 
 const PROOF = { generation: 'a'.repeat(64), seat_epoch: 0 };
@@ -394,7 +395,7 @@ describe('session end (T15648)', () => {
         ended: true,
         handoffVerified: true,
         claimsReleased: ['T001'],
-        mailbox: { state: 'released', name: 'probe-lead' },
+        mailbox: { state: 'released', name: MAILBOX },
         rearm: [{ id: kept.id, ...job }],
       },
     });
@@ -1094,7 +1095,7 @@ describe('session end mailbox (T15648)', () => {
     expect(box.released).toEqual(['kimi:kimi-9']);
   });
 
-  // The agent is 'lead' and the mailbox 'probe-lead', so only the binding leads to it.
+  // The caller has no conversation of its own, so only the binding leads to the holder.
   it.each([
     ['codex', 'CODEX_THREAD_ID'],
     ['kimi', 'KIMI_CODE_SESSION_ID'],
@@ -1110,16 +1111,18 @@ describe('session end mailbox (T15648)', () => {
     expect(box.released).toEqual([`${cli}:conv-1`]);
   });
 
-  it('refuses a mailbox named unlike the agent in a harness session it shares', async () => {
+  // Changed by T16349: refused until then, which kept the helper of a lead from ending.
+  it('leaves a mailbox named unlike the agent in a harness session it shares alone', async () => {
     exec('DELETE FROM session_terminal_bindings');
     vi.stubEnv('CLAUDE_CODE_SESSION_ID', undefined);
     bind('env:KIMI_CODE_SESSION_ID=conv-1|agent:lead', SID, 'agent');
-    const box = agentmbx({ cli: 'kimi', session: 'conv-1' });
-    const failed = await sessionEnd(root, NOTE);
-    expect(failed).toMatchObject(refused);
-    expect(failed.error?.fix).toContain(BY_HAND);
+    const box = agentmbx({ cli: 'kimi', session: 'conv-1', name: 'probe-lead' });
+    expect(await sessionEnd(root, NOTE)).toMatchObject({
+      success: true,
+      data: { mailbox: { state: 'unchecked', reason: expect.stringContaining('not on record') } },
+    });
     expect(box.released).toEqual([]);
-    expect(await status()).toBe('active');
+    expect(box.held).toBe(true);
   });
 
   it.each([
@@ -1148,7 +1151,7 @@ describe('session end mailbox (T15648)', () => {
   it('reports unchecked, not not-held, when no harness session is recorded', async () => {
     exec('DELETE FROM session_terminal_bindings');
     vi.stubEnv('CLAUDE_CODE_SESSION_ID', undefined);
-    agentmbx({ cli: 'kimi', session: 'conv-1' });
+    agentmbx({ cli: 'kimi', session: 'conv-1', name: 'probe-lead' });
     expect(await sessionEnd(root, NOTE)).toMatchObject({
       success: true,
       data: { mailbox: { state: 'unchecked', reason: expect.stringContaining('no harness') } },
@@ -1245,7 +1248,7 @@ describe('session end mailbox (T15648)', () => {
       data: { ended: true, mailbox: { state: 'open', name: MAILBOX } },
     });
     const warnings = ended.success ? (ended.data.warnings ?? []) : [];
-    expect(warnings.filter((text) => text.includes(MAILBOX))).toEqual([
+    expect(warnings.filter((text) => text.includes(`mailbox ${MAILBOX}`))).toEqual([
       expect.stringMatching(new RegExp(`${why}.*mbx_identity \\{"action":"release"\\}`)),
     ]);
     expect(await status()).toBe('ended');
@@ -1321,18 +1324,28 @@ describe('session end mailbox (T15648)', () => {
       cleoSessionId: SID,
       providerSessionId: HARNESS,
       providerCli: 'claude',
-      mailbox: MAILBOX,
+      mailbox: 'epic-lead',
       mailboxProof: { generation: PROOF.generation, seatEpoch: PROOF.seat_epoch },
       tempDir: null,
       startedAt: '2026-12-24T00:00:00.000Z',
     });
     vi.stubEnv('CLAUDE_CODE_SESSION_ID', undefined);
-    agentmbx();
-    expect(await sessionEnd(root, NOTE)).toMatchObject(released);
+    const answer = {
+      ...RECEIPT,
+      target: { ...RECEIPT.target, agent: 'epic-lead' },
+      result: { ...RECEIPT.result, agent: 'epic-lead' },
+    };
+    const box = agentmbx({ name: 'epic-lead', answer });
+    expect(await sessionEnd(root, NOTE)).toMatchObject({
+      success: true,
+      data: { ended: true, mailbox: { state: 'released', name: 'epic-lead' } },
+    });
+    expect(box.released).toEqual([`claude:${HARNESS}`]);
   });
 
-  it('fails with a fix when nothing recorded says whose mailbox the harness holds', async () => {
+  it('fails with a fix when another active session has the same agent name', async () => {
     exec('DELETE FROM session_terminal_bindings');
+    await setAgent('ses_20261224000001_abcdef', MAILBOX);
     const box = agentmbx();
     const failed = await sessionEnd(root, NOTE);
     expect(failed).toMatchObject(refused);
