@@ -1779,7 +1779,7 @@ function buildTier0LeadReportLine(taskId: string, leadMailbox: string): string {
 function buildWorkMessageLine(taskId: string, leadMailbox?: string): string {
   const send = leadMailbox ? ` Send them with \`mbx_send\` to \`${leadMailbox}\`.` : '';
   const missing = leadMailbox ? 'a mailbox of your own' : 'a lead address';
-  return `Every worker, Orca's included: questions, blockers and messages to other agents during the work go through AgentMBX, never through Orca's messages.${send} Without ${missing}, put them on the task (\`cleo update ${taskId} --note "<question>"\`) and in your final report.`;
+  return `Every worker, Orca's included: questions, blockers and messages to other agents during the work go through AgentMBX, never through Orca's messages.${send} A subagent that shares its lead's mailbox identity uses the built-in message tool or returns the question in its result. Without ${missing}, put them on the task (\`cleo update ${taskId} --note "<question>"\`) and in your final report.`;
 }
 
 /** Orca transports wake notifications; the durable CLEO outbox owns its sole mailbox report. */

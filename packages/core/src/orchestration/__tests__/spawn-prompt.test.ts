@@ -587,17 +587,19 @@ describe('buildSpawnPrompt — messages during the work (T16351)', () => {
       ...(leadMailbox ? { leadMailbox } : {}),
     }).prompt;
   const ROUTE = "go through AgentMBX, never through Orca's messages.";
+  const SUBAGENT =
+    "A subagent that shares its lead's mailbox identity uses the built-in message tool or returns the question in its result.";
   const NOTE = 'put them on the task (`cleo update T9000 --note "<question>"`)';
 
   it.each([0, 1, 2] as const)('tier %i names the lead and the note fallback', (tier) => {
     const prompt = build(tier, 'lead-t9000');
-    expect(prompt).toContain(`${ROUTE} Send them with \`mbx_send\` to \`lead-t9000\`.`);
+    expect(prompt).toContain(`${ROUTE} Send them with \`mbx_send\` to \`lead-t9000\`. ${SUBAGENT}`);
     expect(prompt).toContain(`Without a mailbox of your own, ${NOTE}`);
   });
 
   it.each([0, 1, 2] as const)('tier %i without a lead address names the note only', (tier) => {
     const prompt = build(tier);
-    expect(prompt).toContain(`${ROUTE} Without a lead address, ${NOTE}`);
+    expect(prompt).toContain(`${ROUTE} ${SUBAGENT} Without a lead address, ${NOTE}`);
     expect(prompt).not.toContain('Send them with');
   });
 });
