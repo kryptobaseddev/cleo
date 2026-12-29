@@ -956,7 +956,10 @@ describe('first setup pulls the project Cleo Nexus already holds (T16373)', () =
     const s = stubs();
     s.cloudBackup.mockResolvedValue(true);
     const held = { code: 'W_SYNC_HELD', message: 'on hold' };
-    s.enableSync.mockResolvedValue({ warnings: [held] });
+    // As enableSyncPush answers: a hold is a project's, never the global store's.
+    s.enableSync.mockImplementation(async (o: unknown) =>
+      (o as { scope: string }).scope === 'project' ? { warnings: [held] } : {},
+    );
     const r = await pull(s, projectRoot, async () => null);
     expect(r).toMatchObject({ state: 'restored', syncOn: false, warnings: [held] });
   });
