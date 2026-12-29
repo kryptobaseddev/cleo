@@ -356,10 +356,12 @@ describe.skipIf(!HAS_BUNDLE)('mutation exit and persistence contract (T12258)', 
     ['claim', 'T999999'],
     ['saga', 'create', '--title', 'No acceptance'],
     ['show', 'T999999'],
-  ])('a refused %s %s leaves stdout empty with --field and --output id (T16627)', (...args) => {
+  ])('a refused %s %s leaves stdout empty with --field and --output id, also with = (T16627)', (...args) => {
     for (const form of [
       ['--field', '/data/created/0'],
       ['--output', 'id'],
+      ['--field=/data/created/0'],
+      ['--output=id'],
     ]) {
       const result = runCli([...args, ...form]);
       expect(result.status, result.stderr).not.toBe(0);

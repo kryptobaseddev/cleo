@@ -96,14 +96,18 @@ value per line.
 cleo add 'Foo' --type task --acceptance "..." | jq -r '.data.task.id'
 
 # After
-cleo add 'Foo' --type task --acceptance "..." --field /data/task/id
+cleo add 'Foo' --type task --acceptance "..." --field /data/created/0
 # → "T9920\n"
 ```
 
 **A failure never fills the variable (T16627).** When a command run with
 `--field` is refused or fails, stdout stays EMPTY, the exit code is not zero and
-the error envelope goes to stderr. A pointer that resolves to nothing
-(`E_FIELD_NOT_FOUND`, code 4) is such a failure. The same holds for `--output`
+the error envelope goes to stderr. On a read, a pointer that resolves to nothing
+(`E_FIELD_NOT_FOUND`, code 4) is such a failure. After a change that succeeded, a
+wrong pointer also leaves stdout empty but exits 0, because the change is made:
+`|| exit 1` does not catch it. A command that finished and reports a problem
+(`review check` not ready, `show` with one unknown id among several, a partly
+done prune) still prints the value asked for and exits nonzero. The same holds for `--output`
 `id`, `count`, `table` and `silent` (§2.3), for every command. This is the one
 exception to §2.7. It applies from the version that contains T16627; older
 versions still print the envelope on stdout.
@@ -284,7 +288,7 @@ transcripts post-E9):
 - ❌ `cleo show T123 | tail -1 | jq -r .data.task.id` → use `--field /data/task/id`
 - ❌ `cleo list --parent E1 | jq -r '.data.tasks[].id'` → use `--output id`
 - ❌ `cleo show T123 | python3 -c 'import json,sys; …'` → use `--field`
-- ❌ `cleo add 'X' 2>&1 | grep -oE 'T[0-9]+'` → use `--field /data/task/id`
+- ❌ `cleo add 'X' 2>&1 | grep -oE 'T[0-9]+'` → use `--field /data/created/0`
 
 ---
 
