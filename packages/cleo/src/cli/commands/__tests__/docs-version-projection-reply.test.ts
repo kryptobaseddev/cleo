@@ -138,3 +138,76 @@ it('docs remove with an unknown name removes nothing, says so and audits nothing
   expect(links()).toBe(2);
   expect(audited()).toBe(before);
 });
+
+it('docs remove names the owners when --from does not hold the document, and changes nothing (T16262)', async () => {
+  const added = await new DocsHandler().mutate('add', {
+    ownerId: 'T100',
+    content: '# Spec\n',
+    slug: 'spec',
+    type: 'note',
+  });
+  expect(added.success, JSON.stringify(added)).toBe(true);
+  const { attachmentId, sha256 } = added.data as { attachmentId: string; sha256: string };
+  const native = getNativeDb(env.tempDir)!;
+  const state = () =>
+    JSON.stringify([
+      native.prepare('SELECT * FROM docs_attachments').all(),
+      native.prepare('SELECT * FROM docs_attachment_refs').all(),
+      native.prepare('SELECT from_id, to_id, edge_type FROM brain_page_edges').all(),
+      readAuditLog(env.tempDir).entries,
+    ]);
+  const before = state();
+  vi.spyOn(process, 'exit').mockImplementation((code) => {
+    throw new Error(`process.exit(${code})`);
+  });
+  for (const ref of [attachmentId, sha256]) {
+    stdout = [];
+    await expect(
+      runCommand(docsCommand, { rawArgs: ['remove', ref, '--from', 'T999'] }),
+    ).rejects.toThrow('process.exit(4)');
+    const line = stdout
+      .join('')
+      .split('\n')
+      .find((text) => text.startsWith('{'));
+    const reply = JSON.parse(line ?? '{}') as {
+      success?: boolean;
+      error?: { codeName?: string; message?: string };
+    };
+    expect(reply.success).toBe(false);
+    expect(reply.error?.codeName).toBe('E_NOT_FOUND');
+    expect(reply.error?.message).toContain('is not attached to task T999');
+    expect(reply.error?.message).toContain('it is attached to task T100');
+  }
+  expect(state()).toBe(before);
+});
+
+it('docs remove of a document no owner holds gives the steps that remove it (T16262)', async () => {
+  const docs = new DocsHandler();
+  const added = await docs.mutate('add', {
+    ownerId: 'T100',
+    content: '# Spec',
+    slug: 'spec',
+    type: 'note',
+  });
+  expect(added.success, JSON.stringify(added)).toBe(true);
+  const { attachmentId } = added.data as { attachmentId: string };
+  const native = getNativeDb(env.tempDir)!;
+  // Two devices each removed a different last owner: both refs are gone, the row and its count stay.
+  native.exec('DELETE FROM docs_attachment_refs');
+
+  const params = { attachmentRef: attachmentId, from: 'T100' };
+  const refused = await docs.mutate('remove', params);
+  expect(refused.error?.message).toContain('it is attached to no owner');
+  expect(refused.error?.fix).toBe(
+    `cleo docs add T100 "$(cleo docs fetch ${attachmentId} --field /data/path)" && ` +
+      `cleo docs remove ${attachmentId} --from T100`,
+  );
+
+  const { path } = (await docs.query('fetch', { attachmentRef: attachmentId })).data as {
+    path: string;
+  };
+  const again = await docs.mutate('add', { ownerId: 'T100', file: path });
+  expect((again.data as { attachmentId: string }).attachmentId).toBe(attachmentId);
+  expect((await docs.mutate('remove', params)).data).toMatchObject({ removed: true });
+  expect(native.prepare('SELECT id FROM docs_attachments').all()).toEqual([]);
+});

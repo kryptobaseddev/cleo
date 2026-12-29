@@ -402,7 +402,7 @@ it('keeps ranked memory and whole fetch commands through both startup paths (T15
 });
 
 it('shrinks resume to the holds of the lead, the count and the next action, never drops it (T16129)', () => {
-  const read = 'cleo session directive list';
+  const read = 'cleo session board --cursor rules';
   const text = (who: string) => `STOP: ${who} ${'x'.repeat(460)}`;
   const own = [
     { id: 'a', text: text('lead') },

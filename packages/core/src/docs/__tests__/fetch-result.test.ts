@@ -20,9 +20,10 @@ import { createTestDb, type TestDbEnv } from '../../store/__tests__/test-db-help
 import { createAttachmentStore } from '../../store/attachment-store.js';
 import { getNativeDb } from '../../store/sqlite.js';
 import { createDocsReadModel, type ResolvedDoc } from '../docs-read-model.js';
+import { updateDocBySlug } from '../docs-update.js';
 import { buildDocsFetchResult, docsStoragePath, isTextMime } from '../fetch-result.js';
 import { runLegacyDocMigration } from '../legacy-doc-migration.js';
-import { renameDocSlug } from '../slug-rename.js';
+import { renameDocSlug, resolveDocRef } from '../slug-rename.js';
 
 const SHA = 'a'.repeat(64);
 const ROOT = '/tmp/t13352-project';
@@ -193,6 +194,50 @@ describe('binary byte fidelity (T15143)', () => {
     await env.cleanup();
   });
 
+  it('binds the edit base to the body resolved before a concurrent save (T14288)', async () => {
+    const root = env.tempDir;
+    const slug = 'binary-document';
+    const content = '# First\n\nA note.\n';
+    await seedDoc(env, Buffer.from(content), 'text/markdown');
+    const db = getNativeDb(root);
+    if (!db) throw new Error('Expected the native fixture store');
+    await runLegacyDocMigration({ projectRoot: root, db, cwd: root });
+    const model = createDocsReadModel(root);
+    const before = await model.fetchDecoded(slug);
+    expect(before.ok).toBe(true);
+    if (!before.ok) return;
+    const first = before.doc.resolvedHeadVersionUid;
+    expect(first).toBeTruthy();
+    const saved = await updateDocBySlug(root, {
+      slug,
+      content: content + '\n## Second\n\nUpdated concurrently.\n',
+      baseVersionUid: first,
+    });
+    expect(saved.ok).toBe(true);
+    const old = await buildDocsFetchResult({ projectRoot: root, ...before });
+    expect(old.metadata).toMatchObject({
+      versionUid: first,
+      headVersionUid: first,
+      parentVersionUid: null,
+    });
+    const after = await model.fetchDecoded(slug);
+    expect(after.ok).toBe(true);
+    if (!after.ok) return;
+    const current = await buildDocsFetchResult({ projectRoot: root, ...after });
+    expect(current.metadata.docUid).toBe(old.metadata.docUid);
+    expect(current.metadata.parentVersionUid).toBe(first);
+    expect(current.metadata.versionUid).toBeTruthy();
+    expect(current.metadata.versionUid).not.toBe(first);
+
+    const mismatched = await buildDocsFetchResult({
+      projectRoot: root,
+      content,
+      doc: { ...before.doc, resolvedHeadVersionUid: current.metadata.versionUid },
+    });
+    expect(mismatched.metadata.versionUid).toBeUndefined();
+    expect(mismatched.metadata.headVersionUid).toBeUndefined();
+  });
+
   it.each([
     'alias',
     'attachment ID',
@@ -238,7 +283,15 @@ describe('binary byte fidelity (T15143)', () => {
       slug: 'binary-renamed',
       type: 'research',
     });
+    const pinned = await resolveDocRef(env.tempDir, 'binary-document');
+    expect(pinned?.docUid).toBeTruthy();
     expect(result.metadata.headVersionUid).toBeTruthy();
+    expect(result.metadata).toMatchObject({
+      docUid: pinned?.docUid,
+      versionUid: pinned?.headVersionUid,
+      headVersionUid: pinned?.headVersionUid,
+      parentVersionUid: null,
+    });
     expect(result.lineage?.currentSlug).toBe('binary-renamed');
     expect(result.linkedDecisions).toEqual(['D15143']);
     expect(result.path).toBe(join(env.cleoDir, 'blobs', 'blobs', hash(bytes)));

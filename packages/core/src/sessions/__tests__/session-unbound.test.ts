@@ -414,7 +414,7 @@ describe('unbound callers (T12500)', () => {
       safestop(tempDir, { handoff: 'kept open', noSessionEnd: true }),
     );
     expect(open.sessionEnded).toBe(false);
-    expect(open.warnings).toHaveLength(1);
+    expect((await getSession(id, tempDir))?.notes).toEqual([expect.stringContaining('kept open')]);
 
     const stopped = await inTerminal(TERMINAL_A, () =>
       safestop(tempDir, { reason: 'test', handoff: 'SAFESTOP NOTE' }),

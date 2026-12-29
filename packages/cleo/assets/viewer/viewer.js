@@ -3,6 +3,8 @@
 // lists, links, blockquotes, inline-code, bold, italic, tables, hr). For
 // anything richer we recommend wiring a real markdown lib later.
 
+import { pageFrame } from './page-frame.js';
+
 const $list = document.getElementById('doc-list');
 const $render = document.getElementById('doc-render');
 const $filter = document.getElementById('filter');
@@ -13,6 +15,7 @@ const state = {
   docs: [],
   activeSlug: null,
   searchSeq: 0,
+  request: null,
 };
 
 function escapeHtml(str) {
@@ -195,14 +198,15 @@ function inlineMd(s) {
   str = str.replace(/(?<!\*)\*([^*]+)\*(?!\*)/g, '<em>$1</em>');
   // Links [text](href)
   str = str.replace(/\[([^\]]+)\]\(([^)]+)\)/g, (_, text, href) => {
+    if (!/^(?:https?:\/\/|mailto:|\/docs\/|#)/i.test(href)) return text;
     const safe = String(href).replace(/"/g, '%22');
     return `<a href="${safe}" target="_blank" rel="noopener">${text}</a>`;
   });
   return str;
 }
 
-async function fetchJson(url) {
-  const res = await fetch(url, { headers: { Accept: 'application/json' } });
+async function fetchJson(url, signal) {
+  const res = await fetch(url, { signal, headers: { Accept: 'application/json' } });
   const body = await res.json().catch(() => null);
   if (!res.ok || !body) {
     const code = body?.error?.code ?? 'E_HTTP';
@@ -217,14 +221,14 @@ async function fetchJson(url) {
 
 function renderDocList(docs) {
   if (docs.length === 0) {
-    $list.innerHTML = '<p class="hint">No published docs in this project. Run <code>cleo docs publish</code> first.</p>';
+    $list.innerHTML = '<p class="hint">No matching documents.</p>';
     return;
   }
   const html = docs
     .map((d) => {
       const slug = escapeHtml(d.slug || d.id);
       const title = escapeHtml(d.title || d.slug || d.id);
-      const type = d.type ? `<small>${escapeHtml(d.type)}</small>` : '';
+      const type = d.mime?.split(';')[0] === 'text/html' ? '<small>Page</small>' : d.type ? `<small>${escapeHtml(d.type)}</small>` : '';
       const isActive = d.slug === state.activeSlug ? ' class="active"' : '';
       return `<a href="/docs/${slug}" data-slug="${slug}"${isActive}>${title}${type}</a>`;
     })
@@ -252,23 +256,80 @@ function applyFilter(q) {
   renderDocList(filtered);
 }
 
+function showPage(data) {
+  const toolbar = document.createElement('div');
+  toolbar.className = 'page-actions';
+  const toggle = document.createElement('button');
+  const download = document.createElement('button');
+  const note = document.createElement('span');
+  download.textContent = 'Save offline';
+  toolbar.append(toggle, download, note);
+  let running = false;
+  const display = () => {
+    const frame = document.createElement('iframe');
+    frame.title = data.title || data.slug;
+    frame.referrerPolicy = 'no-referrer';
+    frame.setAttribute('sandbox', running ? 'allow-scripts' : '');
+    frame.srcdoc = pageFrame(data.content, running);
+    toggle.textContent = running ? 'Stop scripts' : 'Run page';
+    note.textContent = running ? 'Scripts running in an isolated frame.' : 'Scripts are off. Only run pages you trust.';
+    $render.replaceChildren(toolbar, frame);
+  };
+  toggle.addEventListener('click', () => {
+    running = !running;
+    display();
+  });
+  download.addEventListener('click', () => {
+    // Keep the exported content in an escaped attribute inside the same sandbox.
+    // Recreate the frame on explicit activation, even when exported from a running page.
+    const html = `<!doctype html><meta charset="utf-8"><meta name="referrer" content="no-referrer">
+      <meta name="viewport" content="width=device-width,initial-scale=1">
+      <meta http-equiv="Content-Security-Policy" content="frame-src 'self'; object-src 'none'; base-uri 'none'">
+      <title>${escapeHtml(data.title || data.slug)}</title>
+      <style>body{margin:0;font:16px system-ui}button{font:inherit;margin:.5rem}iframe{width:100%;height:calc(100dvh - 4rem);border:0}</style>
+      <button type="button">Run page</button> Only run pages you trust.
+      <iframe title="Offline Cleo Page" referrerpolicy="no-referrer" sandbox="" srcdoc="${escapeHtml(pageFrame(data.content, true))}"></iframe>
+      <script>document.querySelector('button').onclick=function(){
+        const current=document.querySelector('iframe'), next=current.cloneNode(false);
+        const active=current.getAttribute('sandbox')!=='allow-scripts';
+        next.setAttribute('sandbox',active?'allow-scripts':'');
+        this.textContent=active?'Stop scripts':'Run page';
+        current.replaceWith(next);
+      }</script>`;
+    const link = document.createElement('a');
+    link.download = data.slug + '.html';
+    link.href = URL.createObjectURL(new Blob([html], { type: 'text/html' }));
+    link.click();
+    setTimeout(() => URL.revokeObjectURL(link.href), 30000);
+  });
+  display();
+}
+
 async function loadDoc(slug) {
+  state.request?.abort();
+  const controller = new AbortController();
+  state.request = controller;
+  state.activeSlug = slug;
   if (!slug) {
     $render.innerHTML = '<p class="hint">Select a document from the sidebar.</p>';
     return;
   }
-  state.activeSlug = slug;
   $render.innerHTML = '<p class="hint">Loading...</p>';
   try {
-    const data = await fetchJson(`/api/docs/${encodeURIComponent(slug)}`);
-    const md = data.content ?? '';
-    $render.innerHTML = renderMarkdown(md);
+    const data = await fetchJson(`/api/docs/${encodeURIComponent(slug)}`,controller.signal);
+    if (controller.signal.aborted) return;
+    if (data.mime?.split(';')[0].toLowerCase() === 'text/html' && typeof data.content === 'string') {
+      showPage(data);
+    } else {
+      $render.innerHTML = renderMarkdown(data.content ?? '');
+    }
     document.title = `${data.title || slug} — CLEO Docs`;
     // Highlight active in sidebar
     $list.querySelectorAll('a').forEach((a) => {
       a.classList.toggle('active', a.getAttribute('data-slug') === slug);
     });
   } catch (err) {
+    if (controller.signal.aborted) return;
     $render.innerHTML = `<p class="error">${escapeHtml(String(err.message || err))}</p>`;
   }
 }
@@ -280,7 +341,7 @@ function navigate(slug) {
 
 window.addEventListener('popstate', (e) => {
   const slug = e.state?.slug || slugFromPath(location.pathname);
-  if (slug) loadDoc(slug);
+  loadDoc(slug);
 });
 
 function slugFromPath(pathname) {

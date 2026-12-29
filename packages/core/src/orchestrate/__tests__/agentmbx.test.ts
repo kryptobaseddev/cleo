@@ -22,9 +22,11 @@ import {
   leadMailboxName,
   MBX_NAME,
   type MbxRunner,
+  planWorkerMailbox,
   resolveAgentMbxBin,
   resolveLeadMailbox,
   runAgentMbx,
+  workerMailReport,
 } from '../agentmbx.js';
 
 const { mailboxWarning } = vi.hoisted(() => ({ mailboxWarning: vi.fn() }));
@@ -638,6 +640,7 @@ describe('AgentMBX registration names (T14477)', () => {
     'a_b',
     'a.b',
     'a@b',
+    'epic-lead@',
     'a'.repeat(41),
   ])('refuses an unregistrable explicit destination: %s', async (name) => {
     const cli = fakeCli();
@@ -676,6 +679,165 @@ describe('AgentMBX registration names (T14477)', () => {
       leadMailboxName(prefix, 'id', `${'T'.repeat(30)}2`),
     ];
     expect(new Set(names).size).toBe(names.length);
+  });
+});
+
+describe('worker start receipt and full lead address (T16360)', () => {
+  /** A machine called `macbook` where a codex session holds `epic-lead`. */
+  const machine: MbxRunner = async (args) => ({
+    missing: false,
+    exitCode: 0,
+    stderr: '',
+    stdout: JSON.stringify(
+      args[0] === 'status'
+        ? { identity: { name: 'epic-lead', role: 'lead', state: 'bound' }, unread: 0 }
+        : {
+            host: 'macbook',
+            identities: [
+              {
+                name: 'epic-lead',
+                registered: true,
+                retired: false,
+                state: 'held',
+                holder: { cli: 'codex', session_id: 's1' },
+              },
+            ],
+          },
+    ),
+  });
+
+  it.each([
+    'epic-lead',
+    'epic-lead@macbook',
+  ])('accepts %s and returns the bare name', async (to) => {
+    const client = createAgentMbxClient(machine);
+    expect(await resolveLeadMailbox(getProjectRoot(), to, client)).toBe('epic-lead');
+  });
+
+  it('refuses the same name on another machine, naming this one', async () => {
+    await expect(
+      resolveLeadMailbox(getProjectRoot(), 'epic-lead@other', createAgentMbxClient(machine)),
+    ).rejects.toMatchObject({
+      codeName: 'E_LEAD_MAILBOX_UNHELD',
+      message: expect.stringContaining('epic-lead@other is not on this machine (macbook)'),
+    });
+  });
+
+  const root = '/work/Fixture App';
+  /** AgentMBX's list of every name on this machine. */
+  const names =
+    (...identities: object[]): MbxRunner =>
+    async () => ({
+      missing: false,
+      exitCode: 0,
+      stderr: '',
+      stdout: JSON.stringify({ host: 'macbook', identities }),
+    });
+  const plan = (runner: MbxRunner) =>
+    planWorkerMailbox('T454', { root, id: 'ab12cd34ef56' }, runner);
+
+  it('names a worker by project and task, and never gives a name twice', async () => {
+    expect(await plan(names())).toEqual({ name: 'fixture-app-t454', host: 'macbook' });
+    const started = { name: 'fixture-app-t454', projects: [], repo: null };
+    expect((await plan(names(started)))?.name).toBe('fixture-app-t454-2');
+    const finished = { name: 'fixture-app-t454-2', projects: [root], retired: true };
+    expect((await plan(names(started, finished)))?.name).toBe('fixture-app-t454-3');
+  });
+
+  it('adds the project id only when another project owns the name', async () => {
+    const other = { name: 'fixture-app-t454', projects: ['/elsewhere/fixture-app'] };
+    expect((await plan(names(other)))?.name).toBe('fixture-app-ab12cd-t454');
+    const own = { name: 'fixture-app-ab12cd-t454', projects: [] };
+    expect((await plan(names(other, own)))?.name).toBe('fixture-app-ab12cd-t454-2');
+  });
+
+  it('keeps a long project name inside the mailbox limit and names nothing without a list', async () => {
+    const long = await planWorkerMailbox('T454', { root: `/work/${'a'.repeat(60)}` }, names());
+    expect(long?.name).toMatch(MBX_NAME);
+    expect(long?.name).toMatch(/-t454$/);
+    expect(await plan(absent)).toBeNull();
+    expect(await plan(names({ state: 'held' }))).toBeNull();
+  });
+
+  const start = {
+    projectRoot: getProjectRoot(),
+    mailbox: { name: 'fixture-app-t454', host: 'macbook' },
+    leadMailbox: 'epic-lead',
+    key: 'cleo-worker-start:ses_1',
+  };
+
+  it('names the address once AgentMBX took the start message, once per dispatch', async () => {
+    const cli = fakeCli();
+    const client = createAgentMbxClient(cli.runner);
+    const report = await workerMailReport('T454', start, client);
+    expect(report).toMatchObject({
+      address: 'fixture-app-t454@macbook',
+      state: 'registered_unclaimed',
+      reason: expect.stringContaining('not claimed yet'),
+    });
+    expect(await workerMailReport('T454', start, client)).toEqual(report);
+    expect(cli.delivered).toHaveLength(1);
+    const sends = cli.calls.filter(([verb]) => verb === 'send');
+    expect(sends[0]?.slice(0, 5)).toEqual([
+      'send',
+      '--as',
+      'epic-lead',
+      '--to',
+      'fixture-app-t454',
+    ]);
+    expect(sends[0]).toContain('--new-mailbox');
+    expect(cli.calls.some((args) => args.includes('claim'))).toBe(false);
+  });
+
+  it('opens a new mailbox through the CLI, never through the daemon', async () => {
+    const cli = fakeCli();
+    const call = vi.fn();
+    const client = createAgentMbxClient(cli.runner, {
+      call,
+      capabilities: async () => ({
+        agentmbx: '0.5.126',
+        rpc: [1],
+        rpcRevision: 1,
+        verbs: ['send'],
+      }),
+    });
+    expect((await workerMailReport('T454', start, client)).state).toBe('registered_unclaimed');
+    expect(call).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    ['no lead is known', undefined, fakeCli().runner, 'No live lead mailbox'],
+    [
+      'AgentMBX refuses the message',
+      'epic-lead',
+      (async () => ({
+        missing: false,
+        exitCode: 1,
+        stdout: '',
+        stderr: 'this sender name is leased',
+      })) satisfies MbxRunner,
+      'this sender name is leased',
+    ],
+  ])('names no address when %s', async (_case, leadMailbox, runner, why) => {
+    const report = await workerMailReport(
+      'T454',
+      { ...start, leadMailbox },
+      createAgentMbxClient(runner),
+    );
+    expect(report).toMatchObject({ address: null, state: 'not_registered' });
+    expect(report.reason).toContain(why);
+    expect(report.reach).toContain('claim fixture-app-t454');
+    expect(report.reach).toContain('cleo update T454 --note');
+  });
+
+  it('says that mail is unavailable when AgentMBX does not answer', async () => {
+    const report = await workerMailReport(
+      'T454',
+      { ...start, mailbox: null },
+      createAgentMbxClient(absent),
+    );
+    expect(report).toMatchObject({ address: null, state: 'unavailable' });
+    expect(report.reach).toContain('cleo update T454 --note');
   });
 });
 

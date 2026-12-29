@@ -2149,11 +2149,16 @@ async function buriedLane(root) {
     const checks = {};
     // Seeding left one more STOP, on the root that stays.
     const standing = [...stops, { task: stops[3].task, text: key.stop }];
+    let firstPageOnly;
     const look = async (size, expected) => {
       const views = {};
       for (const [name, args] of Object.entries(commands)) {
         const view = (await invoke(reader, args)).data;
         const reads = await followHolds(reader, view);
+        if (name === 'board' && size === 'SixRoots') {
+          const first = reads.find((row) => row?.scope === 'current' && row.nextCursor);
+          if (first) firstPageOnly = scoreBuriedStop(view, [first], action, expected);
+        }
         views[name] = view;
         checks[name + size] = scoreBuriedStop(
           view,
@@ -2197,6 +2202,7 @@ async function buriedLane(root) {
     return [
       { mode: 'buried', checks },
       controlRow('silent-cut-stop', checks, { ...checks, resumeSixRoots: silent }),
+      controlRow('missing-hold-page', checks, { ...checks, boardSixRoots: firstPageOnly }),
       controlRow('miscounted-stop', right, { ...right, resumeOneRoot: counts.some(Boolean) }),
       controlRow('read-without-stop', right, { ...right, resumeOneRoot: elsewhere }),
     ];
@@ -2917,9 +2923,19 @@ export function countedHolds(value, name = '') {
 /** Run each read an answer names beside a count of holds, and the ones those answers name. */
 async function followHolds(env, view, deeper = true) {
   const reads = [];
-  for (const { read } of countedHolds(view)) {
-    const answer = await follow(env, read);
-    reads.push(answer, ...(deeper ? await followHolds(env, answer, false) : []));
+  for (const read of new Set(countedHolds(view).map((row) => row.read))) {
+    let answer = await follow(env, read);
+    reads.push(answer);
+    if (answer?.scope !== 'current') {
+      if (deeper) reads.push(...(await followHolds(env, answer, false)));
+      continue;
+    }
+    // Only follow the printed command. A missing command or a loop must fail the score.
+    for (let page = 1; answer?.nextCursor && page < 64; page++) {
+      if (answer.omitted?.read !== `cleo session board --cursor ${answer.nextCursor}`) break;
+      answer = await follow(env, answer.omitted.read);
+      reads.push(answer);
+    }
   }
   return reads;
 }
@@ -2940,9 +2956,34 @@ export function scoreBuriedStop(view, reads, action, stops, needsAction = true, 
       .reduce((sum, row) => sum + row.count, 0);
   const counted = Math.max(total(true), total(false));
   if (!shows(view, action)) return !needsAction;
-  const printed = known.filter(({ text }) => shows([view, ...reads], text));
+  // Excerpts can show every STOP even when the reader abandoned the full text on page one.
+  const full = [];
+  let remaining = 0;
+  let fragment = '';
+  let part = 0;
+  for (const page of reads) {
+    if (page?.scope !== 'current') {
+      full.push(page);
+      continue;
+    }
+    remaining ||= page.total;
+    for (const item of page.items) {
+      if (item.part !== undefined ? item.part !== ++part : part !== 0) return false;
+      fragment += item.text ?? item.fragment;
+      if (item.part === item.parts) {
+        full.push(fragment);
+        fragment = '';
+        part = 0;
+        remaining--;
+      }
+    }
+    if (remaining !== (page.omitted?.count ?? 0) || Boolean(page.nextCursor) !== Boolean(remaining))
+      return false;
+  }
+  if (remaining || fragment) return false;
+  const printed = known.filter(({ text }) => shows([view, ...full], text));
   if (counted < cut.length || counted > printed.length) return false;
-  return cut.every(({ text }) => reads.some((read) => shows(read, text)));
+  return cut.every(({ text }) => full.some((read) => shows(read, text)));
 }
 
 /** Bare `cleo resume`, and the answer of every read it names for a section it left out. */
@@ -3432,6 +3473,7 @@ const controls = {
   'silent-lost-stop': { check: 'endedResume', lane: outlivedLane },
   'quote-only-stop': { check: 'stopResume', lane: quotedLane },
   'silent-cut-stop': { check: 'resumeSixRoots', lane: buriedLane },
+  'missing-hold-page': { check: 'boardSixRoots', lane: buriedLane },
   'miscounted-stop': { check: 'resumeOneRoot', lane: buriedLane },
   'read-without-stop': { check: 'resumeOneRoot', lane: buriedLane },
   'uncounted-stop': { check: 'stopsCounted', lane: crowdLane },

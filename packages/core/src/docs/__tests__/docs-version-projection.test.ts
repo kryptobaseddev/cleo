@@ -529,6 +529,33 @@ describe('a removed document in the graph (T16080)', () => {
     expect(await store.deref(id, 'task', 'T123', root)).toEqual({ status: 'not-found' });
   });
 
+  it('a rerun for an owner already removed finishes its links and leaves the other owner (T16262)', async () => {
+    const sha = await seed('spec', '# Spec\n');
+    const id = await idOf(sha);
+    await store.ref(id, 'task', 'T456', 'fixture', root);
+    await project('spec');
+    const native = getNativeDb(root)!;
+    native.exec(`CREATE TRIGGER keep_edges BEFORE DELETE ON brain_page_edges
+      BEGIN SELECT RAISE(ABORT, 'edge fault'); END`);
+    expect((await store.deref(id, 'task', 'T123', root)).status).toBe('derefd');
+    native.exec('DROP TRIGGER keep_edges');
+
+    expect(await store.deref(id, 'task', 'T123', root)).toEqual({
+      status: 'not-attached',
+      linksCleared: true,
+    });
+    expect(await store.deref(id, 'task', 'T123', root)).toEqual({ status: 'not-attached' });
+    expect(edges('documents')).toEqual([`llmtxt:${sha} -> task:T456`]);
+    expect(await store.listRefs(id, root)).toEqual([{ ownerType: 'task', ownerId: 'T456' }]);
+  });
+
+  it('a document no owner holds is not deleted by naming one (T16262)', async () => {
+    const id = await idOf(await seed('spec', '# Spec\n'));
+    getNativeDb(root)!.exec('DELETE FROM docs_attachment_refs');
+    expect((await store.deref(id, 'task', 'T999', root)).status).toBe('not-attached');
+    expect(await store.getMetadata(id, root)).not.toBeNull();
+  });
+
   it('a document the graph never held is removed without a warning', async () => {
     const sha = await seed('spec', '# Spec\n');
     expect(await store.deref(await idOf(sha), 'task', 'T123', root)).toEqual({ status: 'removed' });

@@ -66,6 +66,9 @@ jobs:
     name: Build & Verify
     runs-on: ubuntu-latest
     timeout-minutes: 60
+    env:
+      # Package the public reference. Runtime lookup remains opt-in.
+      CLEO_BUILD_AKB_REFERENCE: '1'
 
     # Published so downstream jobs consume ONE derivation of these values.
     # execute-payload used to re-derive `version` with a copy of the shell below
@@ -778,6 +781,7 @@ jobs:
     timeout-minutes: 355
     env:
       VERSION: ${{ needs.build-verify.outputs.version }}
+      CLEO_BUILD_AKB_REFERENCE: '1'
     # T14192: supervisor-attach runs whenever the GitHub Release exists, even
     # when a later step of this job fails.
     outputs:
@@ -821,6 +825,9 @@ jobs:
           rm build-output.tgz
           test -f packages/cleo/dist/cli/index.js
           test -d packages/cleo/studio-dist/client
+          test -s packages/core/dist/cleo-reference.akb
+          test -s packages/core/dist/akb-reference-reader.mjs
+          test -s packages/core/dist/akb-reference-LICENSE
           # T16107: without the release stamp an installed CLI could not migrate its stores.
           node -e 'if (JSON.parse(require("fs").readFileSync("packages/core/dist/build-provenance.json", "utf8")).release !== true) { console.error("::error::packages/core/dist is not stamped as a release build"); process.exit(1); }'
           echo "Restored the build-verify output (dist/, studio-dist/, synced manifests)."

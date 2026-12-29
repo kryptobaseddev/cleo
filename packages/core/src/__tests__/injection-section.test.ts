@@ -28,6 +28,7 @@ import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
+  BUNDLED_REFERENCE_IDS,
   CLEO_REFERENCE_TEMPLATE,
   extractInjectionSection,
   getInjectionTemplateContent,
@@ -181,6 +182,7 @@ describe('bundled public reference (T15831)', () => {
     const template = new URL(`../../templates/${CLEO_REFERENCE_TEMPLATE}`, import.meta.url);
     const bytes = readFileSync(template);
     const sections = publicReferenceSections(bytes);
+    expect(sections.map(({ id }) => id).sort()).toEqual([...BUNDLED_REFERENCE_IDS].sort());
     expect(sections.map(({ id }) => id)).toEqual(listInjectionSections(bytes.toString('utf8')));
     vi.stubEnv('CLEO_AKB_REFERENCE', '0');
     for (const { id, text } of sections) {
@@ -203,43 +205,72 @@ describe('bundled public reference (T15831)', () => {
     expect(() => publicReferenceSections(Buffer.from(input))).toThrow();
   });
 
-  it('requires a current nonblank package body before consulting the pilot', () => {
+  it('blocks lower-priority overrides when public instructions are lost or damaged', () => {
     const root = mkdtempSync(join(tmpdir(), 'cleo-reference-source-'));
     dirs.push(root);
     mkdirSync(join(root, 'templates'));
     const bundled = join(root, 'templates', CLEO_REFERENCE_TEMPLATE);
     vi.spyOn(scaffold, 'getPackageRoot').mockReturnValue(root);
-    vi.stubEnv('CLEO_HOME', join(root, 'home'));
-    vi.stubEnv('CLEO_AKB_REFERENCE', '1');
-    const read = () => readInjectionSection('nexus', undefined, root);
-    const miss = () => {
-      const result = read();
-      expect(result).toMatchObject({ content: null, source: null });
-      expect(result).not.toHaveProperty('reference');
-      expect(result.available).not.toContain('nexus');
-    };
-
-    miss();
-    writeFileSync(bundled, section('nexus', 'Updated procedure'));
-    expect(read()).toMatchObject({
-      content: 'Updated procedure',
-      source: bundled,
-      reference: { via: 'canonical' },
-    });
-    writeFileSync(bundled, '');
-    miss();
-    writeFileSync(bundled, section('renamed', 'Updated procedure'));
-    miss();
-
-    // A declared but blank protocol section still takes precedence over a
-    // same-name project section. A project cannot supply the missing procedure.
-    writeFileSync(bundled, section('nexus', ' \t\r\n '));
+    const home = join(root, 'home');
+    vi.stubEnv('CLEO_HOME', home);
+    mkdirSync(join(home, 'templates'), { recursive: true });
+    writeFileSync(join(home, 'templates', 'CLEO-INJECTION.md'), section('nexus', 'Older copy'));
     writeFileSync(
       join(root, PROJECT_REFERENCE_FILE),
       section('nexus', 'Project override') + section('house-rules', 'Project only'),
     );
-    miss();
-    expect(read().available).toContain('house-rules');
+    vi.stubEnv('CLEO_AKB_REFERENCE', '1');
+    const read = () => readInjectionSection('nexus', undefined, root);
+    const miss = (reason: string) => {
+      const result = read();
+      expect(result).toMatchObject({
+        content: null,
+        source: null,
+        reference: { via: 'unavailable', reason },
+      });
+      expect(result.available).not.toContain('nexus');
+      expect(result.available).toContain('house-rules');
+      const project = readInjectionSection('house-rules', undefined, root);
+      expect(project.content).toBe('Project only');
+      expect(project).not.toHaveProperty('reference');
+    };
+
+    miss('SOURCE_MISSING');
+    mkdirSync(bundled); // Deterministically unreadable, including for privileged test runners.
+    miss('SOURCE_UNREADABLE');
+    rmSync(bundled, { recursive: true });
+    const original = section('nexus', 'Original procedure');
+    for (const text of [original, section('nexus', 'Updated procedure')]) {
+      writeFileSync(bundled, text);
+      expect(read()).toMatchObject({
+        content: extractInjectionSection(text, 'nexus'),
+        source: bundled,
+        reference: { via: 'canonical' },
+      });
+    }
+    for (const text of ['', section('renamed', 'Updated procedure')]) {
+      writeFileSync(bundled, text);
+      miss('SECTION_MISSING');
+    }
+    for (const text of [
+      original.replace('<!-- /', '<!-- '),
+      original.replace('section=nexus', 'section=other'),
+      original + original,
+      section('nexus', section('inner', 'Nested')),
+      Buffer.concat([Buffer.from(original), Buffer.of(0xff)]),
+    ]) {
+      writeFileSync(bundled, text);
+      miss('SOURCE_INVALID');
+    }
+    writeFileSync(bundled, section('nexus', ' \t\r\n '));
+    miss('SECTION_EMPTY');
+    writeFileSync(bundled, original);
+    expect(read().content).toBe('Original procedure');
+
+    rmSync(bundled);
+    vi.stubEnv('CLEO_AKB_REFERENCE', '0');
+    expect(read().content).toBe('Older copy');
+    expect(read()).not.toHaveProperty('reference');
   });
 
   it('keeps the canonical text on an interrupted build, reset or damaged install', () => {
@@ -386,23 +417,24 @@ describe('vendored AKB builder and reader (T16048)', () => {
     mkdirSync(join(root, 'dist', 'sessions'));
     writeFileSync(join(root, 'dist/index.js'), '');
     mkdirSync(join(root, 'dist', 'scaffold'));
-    for (const name of ['templates/injection-sections', 'scaffold/init']) {
+    for (const name of ['templates/injection-sections', 'scaffold/init', 'sessions/types']) {
       const code = stripTypeScriptTypes(readFileSync(join(core, `src/${name}.ts`), 'utf8'));
       writeFileSync(join(root, `dist/${name}.js`), code);
     }
-    writeFileSync(
-      join(root, 'dist/sessions/briefing-recovery.js'),
-      'export const isBriefingRecoverySection = () => false;\n',
-    );
     // Every child process gets a fixed clock and no network. SWAP replaces the
-    // builder on disk as soon as the packager has read it.
+    // builder or reader on disk as soon as its bytes have been read.
     writeFileSync(
       join(root, 'preload.mjs'),
       `import fs from 'node:fs';
       import { syncBuiltinESMExports } from 'node:module';
       import net from 'node:net';
       net.Socket.prototype.connect = globalThis.fetch = () => { throw new Error('network'); };
-      const { NOW, SWAP } = process.env;
+      const { NOW, SWAP, INTERRUPT, SWAP_TARGET = '/vendor/akb/build-reference.js' } = process.env;
+      const write = fs.writeFileSync;
+      if (INTERRUPT) fs.writeFileSync = (path, ...args) => {
+        write(path, ...args);
+        if (String(path).endsWith('/cleo-reference.akb')) process.exit(79);
+      };
       globalThis.Date = class extends Date {
         constructor(...args) { super(...(args.length ? args : [NOW])); }
         static now() { return new this().getTime(); }
@@ -410,7 +442,7 @@ describe('vendored AKB builder and reader (T16048)', () => {
       const read = fs.readFileSync;
       if (SWAP) fs.readFileSync = (path, ...rest) => {
         const bytes = read(path, ...rest);
-        if (String(path).endsWith('/vendor/akb/build-reference.js')) fs.writeFileSync(path, SWAP);
+        if (String(path).endsWith(SWAP_TARGET)) fs.writeFileSync(path, SWAP);
         return bytes;
       };
       syncBuiltinESMExports();`,
@@ -486,6 +518,17 @@ describe('vendored AKB builder and reader (T16048)', () => {
     expect(using).toEqual(['packages/studio/package.json', 'pnpm-lock.yaml']);
   });
 
+  it('reserves recovery names before the session runtime and adapters exist', () => {
+    const root = fixture();
+    writeFileSync(join(root, 'templates', CLEO_REFERENCE_TEMPLATE), section('resume', 'public'));
+    const result = build(root, { CLEO_RELEASE_BUILD: '1' });
+    expect(result.status).toBe(1);
+    expect(result.stderr).toContain('Reserved reference id resume');
+    expect(stamp(root)).toMatchObject({ release: true });
+    expect(stamp(root)).not.toHaveProperty('reference');
+    for (const file of staged) expect(existsSync(join(root, 'dist', file))).toBe(false);
+  });
+
   it('packages the same bytes twice, reads them offline and falls back on damage', () => {
     const [root, again] = [fixture(), fixture()];
     const clocks = [
@@ -493,8 +536,9 @@ describe('vendored AKB builder and reader (T16048)', () => {
       { dir: again, TZ: 'America/Los_Angeles', NOW: '2042-11-12T13:14:15.000Z' },
     ];
     for (const { dir, ...env } of clocks) {
-      const result = build(dir, env);
+      const result = build(dir, { ...env, CLEO_RELEASE_BUILD: '1' });
       expect(result.status, result.stderr).toBe(0);
+      expect(stamp(dir).release).toBe(true);
       expect(stamp(dir).builtAt).toBe(env.NOW);
     }
     for (const file of staged) {
@@ -509,6 +553,53 @@ describe('vendored AKB builder and reader (T16048)', () => {
     for (const hit of [...lookup(root), ...lookup(again)]) {
       expect(hit).toEqual({ same: true, via: 'canonical', reason: 'BAD_DIGEST' });
     }
+  });
+
+  it('rejects same-path replacements and interrupted or disabled rebuilds without restarting', () => {
+    const root = fixture();
+    const initial = build(root);
+    expect(initial.status, initial.stderr).toBe(0);
+    const load = createRequire(import.meta.url);
+    const leaf: typeof import('../templates/injection-sections.js') = load(
+      join(root, 'dist/templates/injection-sections.js'),
+    );
+    const source = readFileSync(join(root, 'templates', CLEO_REFERENCE_TEMPLATE));
+    const text = extractInjectionSection(source.toString(), 'nexus');
+    if (!text) throw new Error('Expected the packaged nexus procedure');
+    const lookup = () => leaf.lookupReferenceSection(source, 'nexus', text);
+    const fallback = (reason: string) =>
+      expect(lookup()).toEqual({ content: text, reference: { via: 'canonical', reason } });
+    const reader = leaf.openBundledReference();
+    expect(reader.ids).toContain('nexus');
+    expect(lookup().reference.via).toBe('akb');
+
+    const stampFile = join(root, 'dist/build-provenance.json');
+    const initialStamp = stamp(root);
+    for (const [file, key] of [
+      ['akb-reference-reader.mjs', 'readerDigest'],
+      ['cleo-reference.akb', 'digest'],
+    ] as const) {
+      const path = join(root, 'dist', file);
+      const original = readFileSync(path);
+      appendFileSync(path, '\n');
+      fallback('BAD_DIGEST');
+      const replacement = stamp(root);
+      replacement.reference[key] = hash('sha256', readFileSync(path));
+      writeFileSync(stampFile, JSON.stringify(replacement));
+      expect(() => reader.ids).toThrow();
+      if (key === 'readerDigest') fallback('BAD_DIGEST');
+      writeFileSync(path, original);
+      writeFileSync(stampFile, JSON.stringify(initialStamp));
+      expect(lookup().reference.via).toBe('akb');
+    }
+
+    expect(build(root, { INTERRUPT: '1' }).status).toBe(79);
+    expect(stamp(root)).not.toHaveProperty('reference');
+    expect(() => reader.ids).toThrow();
+    fallback('INVALID');
+    expect(build(root, { CLEO_BUILD_AKB_REFERENCE: '0' }).status).toBe(0);
+    for (const file of staged) expect(existsSync(join(root, 'dist', file))).toBe(false);
+    fallback('INVALID');
   });
 
   it('ships the staged files without the vendored folder', () => {
@@ -534,6 +625,27 @@ describe('vendored AKB builder and reader (T16048)', () => {
     expect(result.status, result.stderr).toBe(0);
     expect(readFileSync(join(root, 'vendor/akb/build-reference.js'), 'utf8')).toBe(SWAP);
     for (const hit of lookup(root)) expect(hit).toEqual({ same: true, via: 'akb' });
+  });
+
+  it('loads the checked reader bytes and rejects the same-path swap on reuse (T16217)', () => {
+    const root = fixture();
+    const built = build(root);
+    expect(built.status, built.stderr).toBe(0);
+    const SWAP_TARGET = 'akb-reference-reader.mjs';
+    const SWAP = 'export {};';
+    const code = `
+      import assert from 'node:assert/strict';
+      import { readFileSync } from 'node:fs';
+      import { checkedReferenceReader } from './dist/templates/injection-sections.js';
+      const { reference } = JSON.parse(readFileSync('dist/build-provenance.json', 'utf8'));
+      const { openReference } = checkedReferenceReader();
+      const bytes = readFileSync('dist/cleo-reference.akb');
+      const reader = openReference(bytes, reference.digest, () => reference.source);
+      assert.equal(reader.get('nexus').id, 'nexus');
+      assert.throws(checkedReferenceReader, { code: 'BAD_DIGEST' });`;
+    const result = node(root, ['--input-type=module', '-e', code], { SWAP_TARGET, SWAP });
+    expect(result.status, result.stderr).toBe(0);
+    expect(readFileSync(join(root, 'dist', SWAP_TARGET), 'utf8')).toBe(SWAP);
   });
 
   it.each(['build-reference.js', 'reference.js', 'LICENSE'])('refuses a changed %s', (name) => {

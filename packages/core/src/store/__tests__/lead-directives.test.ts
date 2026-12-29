@@ -192,7 +192,7 @@ describe('standing directives on every lead read (T15642 AC1)', () => {
     expect(board.directives?.omitted).toEqual({
       holds: 0,
       others: 4,
-      read: 'cleo session directive list',
+      read: 'cleo session board --cursor rules',
     });
     const hook = await createLeadStartup(async () => ({ success: true, data: board }))({
       projectRoot: root,
@@ -242,9 +242,9 @@ describe('the lead and the owner before other sessions (T16129)', () => {
       holds: 11,
       others: 0,
       foreign: 11,
-      read: 'cleo session directive list',
+      read: 'cleo session board --cursor rules',
       warning:
-        '11 STOP or HOLD did not fit (11 from other sessions). Run cleo session directive list before acting.',
+        '11 STOP or HOLD did not fit (11 from other sessions). Run cleo session board --cursor rules before acting.',
     });
     const { board: full } = await computeFittedResumeBoard(root, {
       mbx: false,
@@ -268,7 +268,7 @@ describe('the lead and the owner before other sessions (T16129)', () => {
   it('does not blame other sessions for holds of the lead', async () => {
     for (let i = 1; i <= 6; i++) await addLeadDirective(root, { text: worker(i) });
     expect((await readResumeDirectives(root))?.omitted?.warning).toBe(
-      '3 STOP or HOLD did not fit. Run cleo session directive list before acting.',
+      '3 STOP or HOLD did not fit. Run cleo session board --cursor rules before acting.',
     );
   });
 });

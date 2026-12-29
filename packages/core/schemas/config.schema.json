@@ -1406,7 +1406,7 @@
         "holdRemoval": {
           "type": "boolean",
           "default": false,
-          "description": "Keep every worktree and branch until someone runs cleo worktree destroy. The daily census, the cleanup after a merge, task completion and the daemon then only report. The project or the global config can set it; either one holds."
+          "description": "Keep every worktree and branch until someone runs cleo worktree destroy. The daily census, the cleanup after a merge, task completion and the daemon then only report. A spawn that fails or times out still removes the worktree it was making, and archives unsaved work first. The project or the global config can set it; either one holds."
         }
       }
     },

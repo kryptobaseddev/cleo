@@ -3283,6 +3283,24 @@ function indexOfRun(lines: readonly string[], run: readonly string[]): number {
   return -1;
 }
 
+/**
+ * The newest first-parent commits of the default branch that contain
+ * `mergeSha`, newest first (T16394).
+ *
+ * @param mergeSha - The merge commit; never listed itself.
+ * @param limit - Most commits to return.
+ * @param cwd - Repository work tree.
+ * @returns Commit SHAs; empty when the merge is not on the default branch or git cannot tell.
+ * @task T16394
+ */
+export function newestMainDescendants(mergeSha: string, limit: number, cwd: string): string[] {
+  const { ref, landed } = defaultOnDefaultBranch(mergeSha, cwd);
+  if (ref === null || !landed) return [];
+  const range = `${mergeSha}..${ref}`;
+  const args = ['log', '--first-parent', '--ancestry-path', `-${limit}`, '--format=%H', range];
+  return (gitRead(cwd, args) ?? '').split('\n').filter((sha) => /^[0-9a-f]{40}$/.test(sha));
+}
+
 /** Default {@link ResolveCiEvidenceOptions.treeOf}: `git rev-parse <sha>^{tree}`. */
 function defaultTreeOf(sha: string, cwd: string): string | null {
   return gitRead(cwd, ['rev-parse', '--verify', '--quiet', `${sha}^{tree}`]);

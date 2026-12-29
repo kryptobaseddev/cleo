@@ -285,8 +285,7 @@ describe.runIf(CLI_DIST_AVAILABLE)('docs canonical six-verb CLI integration', ()
         ['docs', 'remove', doc.attachmentId, '--from', 'T99999', '--json'],
         projectRoot,
       );
-      // The remove command succeeds even if the attachment hasn't been ref-counted
-      // previously — it's idempotent.
+      // Only an owner that holds the document can remove it; repeating this fails (T16262).
       expect(result.status).toBe(0);
       const env = parseEnvelope(result.stdout);
       expect(env.success).toBe(true);
@@ -301,6 +300,22 @@ describe.runIf(CLI_DIST_AVAILABLE)('docs canonical six-verb CLI integration', ()
   // ═════════════════════════════════════════════════════════════════════════
   // docs publish
   // ═════════════════════════════════════════════════════════════════════════
+
+  it('uses a conditional CLI replacement and reports the stored head on a stale digest', async () => {
+    const slug = 'conditional-note';
+    const seed = await addDocFile(projectRoot, 'T99999', '# First', { slug });
+    const edit = (body: string) =>
+      runCli(
+        ['docs', 'update', slug, '--content', body, '--if-match', seed.sha256, '--json'],
+        projectRoot,
+      );
+    expect(edit('# Second').status).toBe(0);
+    const rejected = edit('# Late');
+    expect(rejected.status).not.toBe(0);
+    expect(rejected.stdout).toContain('E_DOC_CHANGED');
+    const current = runCli(['docs', 'fetch', slug, '--json'], projectRoot);
+    expect(parseEnvelope(current.stdout).data).toMatchObject({ content: '# Second' });
+  });
 
   describe('docs publish', () => {
     it('publishes through dispatch with exact bytes and records an in-sync publication', async () => {
