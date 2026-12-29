@@ -51,7 +51,7 @@ jobs:
         id: reference
         if: ${{ !cancelled() && steps.install.outcome == 'success' }}
         timeout-minutes: 3
-        run: pnpm exec vitest run --project scripts scripts/__tests__/akb-reference.test.mjs --reporter=default --reporter=json --outputFile.json="$OUT/reference.json" 2>&1 | tee "$OUT/reference.log"
+        run: pnpm exec vitest run --project scripts scripts/__tests__/akb-reference.test.mjs scripts/__tests__/memory-evidence.test.mjs --reporter=default --reporter=json --outputFile.json="$OUT/reference.json" 2>&1 | tee "$OUT/reference.log"
 
       # 3. One call for each size, as the script stops itself after five minutes.
       - name: Export at three sizes
