@@ -112,15 +112,32 @@ const storeCommand = defineCommand({
       type: 'string',
       description: 'Task ID to link this memory to',
     },
+    doc: {
+      type: 'string',
+      description:
+        'Source document by slug, id or SHA-256; an unknown one is refused and nothing is stored',
+    },
     json: {
       type: 'boolean',
       description: 'Output as JSON',
     },
   },
-  async run({ args }) {
+  async run({ args, rawArgs }) {
     const memType = args.type;
     const linkedTask = args['linked-task'];
-    if (linkedTask) {
+    // The parser keeps only the last value of a repeated flag (T16179).
+    const { readFlags } = await import('../repeated-flags.js');
+    for (const [name, ...aliases] of [['linked-task', 'linkedTask'], ['doc']]) {
+      if (readFlags(rawArgs, name, ...aliases).count > 1) {
+        cliError(
+          `Give --${name} once; an entry is linked to one. Nothing was stored.`,
+          ExitCode.VALIDATION_ERROR,
+          { name: 'E_VALIDATION', fix: `Store the entry with a single --${name}.` },
+        );
+        process.exit(ExitCode.VALIDATION_ERROR);
+      }
+    }
+    if (linkedTask !== undefined) {
       // Checked here: core gets it in a field that also holds free text, so it only reports (T16078).
       const { requireOriginTask } = await import('@cleocode/core/memory/origin-links');
       try {
@@ -147,6 +164,7 @@ const storeCommand = defineCommand({
           context: args.context || 'Unspecified context',
           impact: args.impact as string | undefined,
           examples: linkedTask ? [linkedTask] : [],
+          linkedDoc: args.doc,
         },
         { command: 'memory', operation: 'memory.pattern.store' },
       );
@@ -161,6 +179,7 @@ const storeCommand = defineCommand({
           confidence: args.confidence !== undefined ? parseFloat(args.confidence) : 0.5,
           actionable: !!args.actionable,
           applicableTypes: linkedTask ? [linkedTask] : [],
+          linkedDoc: args.doc,
         },
         { command: 'memory', operation: 'memory.learning.store' },
       );

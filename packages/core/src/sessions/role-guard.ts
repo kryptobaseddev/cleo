@@ -330,6 +330,7 @@ async function conflicts(root: string, target?: string, quiet = false) {
  * @param accessor - Accessor for that project.
  * @param sessionId - Session being resumed.
  * @param activate - Write activation and focus changes after winning the seat.
+ * @param proven - AgentMBX names the caller as the live lead, so an earlier conversation yields.
  * @returns The terminal key kinds that now identify this caller.
  * @example
  * ```typescript
@@ -341,14 +342,15 @@ export function resumeAsHolder(
   accessor: DataAccessor,
   sessionId: string,
   activate?: () => Promise<void>,
+  proven = false,
 ) {
   return runWithWriteActorOp('session.resume', () =>
     accessor.transaction(async () => {
-      const quiet = await isQuietUnrecorded(sessionId, root);
-      await assertSessionHolder(root, sessionId, false, quiet);
+      const quiet = !proven && (await isQuietUnrecorded(sessionId, root));
+      await assertSessionHolder(root, sessionId, false, quiet || proven);
       await activate?.();
       await touchSessionActivity(sessionId, root, Date.now(), 'resume');
-      const bound = await bindResumedSession(sessionId, root, quiet);
+      const bound = await bindResumedSession(sessionId, root, quiet || proven);
       if (quiet)
         (await import('../output.js')).pushWarning({
           // @sync-invariant none:local-only the resume went through; the line names its one assumption

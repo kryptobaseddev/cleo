@@ -1392,6 +1392,18 @@
         "mode": "strict"
       }
     },
+    "worktree": {
+      "type": "object",
+      "description": "Worktree settings (T16296).",
+      "additionalProperties": false,
+      "properties": {
+        "holdRemoval": {
+          "type": "boolean",
+          "default": false,
+          "description": "Keep every worktree and branch until someone runs cleo worktree destroy. The daily census, the cleanup after a merge, task completion and the daemon then only report. The project or the global config can set it; either one holds."
+        }
+      }
+    },
     "contributor": {
       "type": "object",
       "description": "Contributor/dev-mode settings. Auto-populated when CLEO detects it is running inside its own source repository (ADR-016 §2.3, ADR-029).",

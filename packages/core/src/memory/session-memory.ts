@@ -84,13 +84,12 @@ export interface SessionMemoryContext {
  * - Decisions (from debrief.decisions[]) -> observations with type='decision'
  * - Tasks completed summary -> observation with type='change'
  *
- * The session note is deliberately not extracted (T14619). A `cleo session end`
- * that completes keeps it in the debrief and the handoff, where the next
- * session's briefing reads it; an end killed between save and commit and
- * `cleo safestop --handoff` do not (T16277). As an observation it would only
- * repeat the handoff among the recent observations of that same briefing; the
- * gate refuses "Session note:" titles for that reason, and `brain-purge`
- * deletes them.
+ * The session note is deliberately not extracted (T14619). The end keeps it in
+ * the debrief and the handoff, where the next session's briefing reads it; the
+ * note of an end killed before it committed reaches the handoff when the orphan
+ * is closed (T16277). As an observation it would only repeat the handoff among
+ * the recent observations of that same briefing; the gate refuses
+ * "Session note:" titles for that reason, and `brain-purge` deletes them.
  */
 export function extractMemoryItems(
   sessionId: string,

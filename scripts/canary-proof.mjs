@@ -2,10 +2,12 @@
 /**
  * Find a canary of exactly this commit that installed from npm and passed the
  * sandbox soak, so a stable release need not publish and soak a candidate of
- * the same code again (T16253). Run by release.yml's Publish job.
+ * the same code again, nor build it again (T16253). Run by release.yml's
+ * Build & Verify job.
  *
- * Prints the canary's version when it is proven, nothing otherwise. It never
- * fails: whatever cannot be read is no proof, and the full candidate round runs.
+ * Prints `version=` and `run_id=` lines (step outputs) when a canary is proven,
+ * nothing otherwise. It never fails: whatever cannot be read is no proof, and
+ * the release builds and runs the full candidate round.
  *
  * Usage: `node scripts/canary-proof.mjs <commit sha>` (needs `gh` and `actions: read`)
  */
@@ -48,7 +50,8 @@ function gh(args) {
  * @param {string} sha - The commit being released.
  * @param {(args: string[]) => string} [run] - Runs `gh`; tests replace it.
  * @param {(line: string) => void} [log] - Receives why a canary was not taken.
- * @returns {string | null} Its version without a leading `v`.
+ * @returns {{ version: string, runId: number } | null} Its version without a
+ *   leading `v`, and the run that built and published it.
  */
 export function provenCanary(sha, run = gh, log = console.error) {
   if (!/^[0-9a-f]{40}$/.test(sha)) throw new Error(`not a commit sha: ${sha}`);
@@ -70,7 +73,7 @@ export function provenCanary(sha, run = gh, log = console.error) {
     try {
       run(['run', 'download', String(r.id), '--name', `canary-soak-${version}`, '--dir', dir]);
       const reason = unproven(JSON.parse(readFileSync(join(dir, RECEIPT), 'utf8')), version);
-      if (reason === null) return version;
+      if (reason === null) return { version, runId: r.id };
       log(`${version}: ${reason}`);
     } catch (error) {
       log(`${version}: no readable soak report (${error.message.split('\n')[0]})`);
@@ -83,8 +86,8 @@ export function provenCanary(sha, run = gh, log = console.error) {
 
 if (isMain(import.meta.url)) {
   try {
-    const version = provenCanary(process.argv[2] ?? '');
-    if (version) console.log(version);
+    const proof = provenCanary(process.argv[2] ?? '');
+    if (proof) console.log(`version=${proof.version}\nrun_id=${proof.runId}`);
   } catch (error) {
     console.error(`no canary proof: ${error.message}`);
   }

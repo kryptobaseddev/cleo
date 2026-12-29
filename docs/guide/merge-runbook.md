@@ -335,7 +335,10 @@ receipt in which every check passed. The log then says `Release candidate
 skipped: <canary>`. `scripts/canary-proof.mjs <sha>` prints that canary, or says
 why there is none; anything it cannot read counts as no proof and the full round
 runs. The check that the first 17 packages install before `@cleocode/cleo` is
-published to `latest` always runs.
+published to `latest` always runs. The release also takes that canary's build
+instead of building again: only when its stamp names this commit and a release
+build, and the canary's version appears nowhere in it. Versions, CHANGELOG and
+every check after the build are done anew.
 
 Steps 2 and 3 are blocking: a failure stops the job before `latest` is touched,
 and users keep the previous release. The Post-Deploy and Release Verdict jobs

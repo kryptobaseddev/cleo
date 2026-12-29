@@ -487,7 +487,7 @@ export async function warnUnboundMutation(req: DispatchRequest): Promise<void> {
     '.' +
     req.operation +
     " is not attributed to any session (bind: 'cleo session start' | " +
-    "'cleo session resume <id>', from your worktree when you have one | CLEO_SESSION_ID=<id>)";
+    "'cleo session resume <id>', from your worktree when you have one | in a script, CLEO_SESSION_ID=<id>)";
   if (ctx.format === 'human') {
     process.stderr.write('[cleo] warning: ' + message + '\n');
     return;

@@ -202,6 +202,7 @@ export async function destroyWorktree(
       ...(inUse ? { inUse } : {}),
       // T14627: ignored build output never blocks by itself; the commit proof still holds.
       exemptRegenerable: true,
+      requested: true,
       force,
       probe,
     });
