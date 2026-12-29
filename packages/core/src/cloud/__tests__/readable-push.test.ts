@@ -20,8 +20,12 @@ import {
   openDualScopeDbAtPath,
 } from '../../store/dual-scope-db.js';
 import { setCaptureEnabled } from '../../store/sync/capture.js';
-import { blockReadableStream, joinReadableStreams } from '../../store/sync/readable-stream.js';
-import { ensureProjectReplica, type SyncOpenOptions } from '../../store/sync/replica.js';
+import {
+  blockReadableStream,
+  checkReadableStore,
+  joinReadableStreams,
+} from '../../store/sync/readable-stream.js';
+import type { SyncOpenOptions } from '../../store/sync/replica.js';
 import { ReplicaRegistry } from '../../store/sync/replica-registry.js';
 import { type FetchLike, Http } from '../http.js';
 import { pushReadableStream } from '../readable-push.js';
@@ -126,7 +130,7 @@ async function fresh(name: string): Promise<void> {
   setCaptureEnabled(db, 'project', true, { schemaRoot: SYNC_SCHEMA });
   const registry = new ReplicaRegistry(join(dir, `${name}.json`), 'dev-a');
   open = { dbPath, scope: 'project', mode: 'test', registry };
-  replica = ensureProjectReplica(db, open).replicaId;
+  replica = checkReadableStore(db, open);
   joinReadableStreams(db, [STREAM], { epoch: EPOCH, state: 'open', cursor: null });
   server = new StandIn();
 }
