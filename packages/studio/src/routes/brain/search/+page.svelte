@@ -6,6 +6,8 @@
 -->
 <script lang="ts">
   import { onMount } from 'svelte';
+  import { memoryHref } from '$lib/navigation.js';
+  import { page } from '$app/state';
   import { Badge, Button, Card, EmptyState, Input, Spinner } from '$lib/ui';
   import { QualityBar, TierBadge } from '$lib/components/memory';
   import type {
@@ -149,8 +151,9 @@
   });
 
   function hitRoute(h: MemorySearchHit): string {
-    const base = `/brain/${h.table}`;
-    return `${base}#${encodeURIComponent(h.id)}`;
+    const project = page.data.activeProjectId;
+    if (!project) return '/brain/' + h.table;
+    return memoryHref(project, h.id);
   }
 
   onMount(() => {
@@ -170,11 +173,14 @@
     <div class="head-left">
       <a class="back" href="/brain/overview">← Overview</a>
       <h1 class="title">Search</h1>
-      <span class="subtitle">Cross-table memory retrieval — observations, decisions, patterns, learnings</span>
+      <span class="subtitle">Search observations, decisions, patterns and learnings</span>
     </div>
   </header>
 
   <div class="search-shell">
+    <a href={'/docs?' + new URLSearchParams({ q: query, project: page.data.activeProjectId ?? '' })}>
+      Search Docs and Pages{query.trim() ? ' for “' + query.trim() + '”' : ''}
+    </a>
     <Input
       type="search"
       value={query}

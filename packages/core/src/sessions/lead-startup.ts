@@ -253,19 +253,22 @@ export async function readLeadStartup(cwd: string) {
   const projectRoot = getProjectRoot(cwd);
   const projectId = readDeclaredProjectIdentity(projectRoot)?.projectId;
   if (!projectId) return null;
-  const { computeLeadContinuity, readResumeLead } = await import('./resume-board.js');
+  const { computeLeadContinuity, freeSeatOf, readResumeLead } = await import('./resume-board.js');
   // A failed view throws, so the host shows its refusal instead of a longer board.
   const resume = await computeLeadContinuity(projectRoot);
   if (resume) {
     const { leadViewIncomplete } = await import('./resume-lead-view.js');
     const incomplete = leadViewIncomplete(resume);
-    return { transferAuthorized: false as const, incomplete, board: null, resume };
+    const seatFree = freeSeatOf(resume.notice);
+    return { transferAuthorized: false as const, incomplete, board: null, resume, seatFree };
   }
   const read = createLeadStartup(async (root, params) => ({
     success: true,
     data: await readResumeLead(root, true, params.prs),
   }));
-  return { ...(await read({ projectRoot, projectId })), resume: null };
+  const evidence = await read({ projectRoot, projectId });
+  const seatFree = freeSeatOf(evidence.board?.leadTransfer?.['notice']);
+  return { ...evidence, resume: null, seatFree };
 }
 
 function projectEvidence(value: Board) {

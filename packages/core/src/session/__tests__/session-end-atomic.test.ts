@@ -72,9 +72,12 @@ vi.mock('../../orchestrate/agentmbx.js', async (original) => {
   };
 });
 
+import { getTaskLinks } from '../../memory/brain-links.js';
+import { fetchBrainEntries } from '../../memory/brain-retrieval.js';
 import { writeLeadRecord } from '../../orchestrate/lead-records.js';
 import { allocateScratch, releaseScratch } from '../../paths.js';
 import { registerBackgroundJob } from '../../sessions/background-jobs.js';
+import { recordDecision } from '../../sessions/decisions.js';
 import { getHandoff, readSessionHoldPage } from '../../sessions/handoff.js';
 import { TERMINAL_KEY_SOURCES } from '../../sessions/terminal-identity.js';
 import { awaitBackgroundOps } from '../../store/background-ops.js';
@@ -83,7 +86,7 @@ import { ExodusRunInProgressError } from '../../store/exodus/abort-events.js';
 import { listLeadDirectives } from '../../store/lead-directives.js';
 import { readSessionEnd } from '../../store/session-store.js';
 import { closeAllDatabases, getNativeTasksDb } from '../../store/sqlite.js';
-import { sessionEnd, sessionResume } from '../engine-ops.js';
+import { sessionEnd, sessionResume, sessionStatus } from '../engine-ops.js';
 
 const SID = 'ses_20261224000000_abcdef';
 const HARNESS = 'harness-1';
@@ -328,6 +331,51 @@ describe('session end (T15648)', () => {
       },
     });
     expect((await readSessionHoldPage(root))?.holds).toMatchObject([{ note: 'STOP: no merges.' }]);
+  });
+
+  it('ends with one memory item failing, and status still says what was stored (T15626, T16269)', async () => {
+    agentmbx();
+    for (const decision of ['Keep one store', 'Refused by the store']) {
+      await recordDecision(root, {
+        sessionId: SID,
+        taskId: 'T001',
+        decision,
+        rationale: 'Fewer moving parts',
+      });
+    }
+    exec(
+      "CREATE TRIGGER refuse_memory BEFORE INSERT ON brain_observations WHEN NEW.title = 'Refused by the store' BEGIN SELECT RAISE(ABORT, 'refused'); END;",
+    );
+    const memory = { created: 1, merged: 0, pending: 0, rejected: 0, linksCreated: 1, errors: 1 };
+    expect(await sessionEnd(root, NOTE)).toMatchObject({
+      success: true,
+      data: {
+        ended: true,
+        memory,
+        warnings: [expect.stringMatching(/^session memory incomplete: .*refused/)],
+      },
+    });
+    expect(await sessionStatus(root, SID)).toMatchObject({
+      success: true,
+      data: { session: { id: SID, status: 'ended' }, memory },
+    });
+    const linked = (await getTaskLinks(root, 'T001'))
+      .filter((link) => link.memoryType === 'observation')
+      .map((link) => link.memoryId);
+    expect(linked).toHaveLength(1);
+    expect(await fetchBrainEntries(root, { ids: linked })).toMatchObject({
+      notFound: [],
+      results: [{ data: { title: 'Keep one store' } }],
+    });
+
+    // A later end replaces the counts: the stored decision now merges.
+    exec('DROP TRIGGER refuse_memory');
+    expect((await sessionResume(root, SID)).success).toBe(true);
+    expect((await sessionStatus(root, SID)).data).not.toHaveProperty('memory');
+    expect((await sessionEnd(root, NOTE)).success).toBe(true);
+    expect(await sessionStatus(root, SID)).toMatchObject({
+      data: { memory: { created: 1, merged: 1, linksCreated: 1, errors: 0 } },
+    });
   });
 
   it('commits handoff, debrief, status and claims together and reports what it released', async () => {

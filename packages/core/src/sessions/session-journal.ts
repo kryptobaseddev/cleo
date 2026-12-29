@@ -37,7 +37,7 @@
 
 import { appendFile, mkdir, readdir, readFile, stat, unlink, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
-import type { SessionJournalEntry } from '@cleocode/contracts';
+import type { SessionJournalEntry, SessionJournalMemorySummary } from '@cleocode/contracts';
 import { assertProjectInitialized } from '../paths.js';
 
 // ============================================================================
@@ -215,6 +215,53 @@ export async function readRecentJournals(
   }
 
   return result;
+}
+
+/**
+ * Read what the end of one session stored in session memory (T16269).
+ *
+ * Reads only the daily files that can hold that end: the day it ended and the
+ * day after, for an end that crossed midnight UTC. An entry older than
+ * `endedAt` belongs to an earlier end of a session that was resumed since.
+ *
+ * @param projectRoot - Absolute path to the project root.
+ * @param sessionId - The ended session.
+ * @param endedAt - When it ended, as its record says.
+ * @returns The counts, or undefined when the end had nothing to store or its
+ *   journal is unreadable or rotated away.
+ */
+export async function readSessionEndMemory(
+  projectRoot: string,
+  sessionId: string,
+  endedAt: string,
+): Promise<SessionJournalMemorySummary | undefined> {
+  const ended = Date.parse(endedAt);
+  if (Number.isNaN(ended)) return undefined;
+  for (const day of [ended + 24 * 60 * 60 * 1000, ended]) {
+    let content: string;
+    try {
+      content = await readFile(getSessionJournalPath(projectRoot, new Date(day)), 'utf-8');
+    } catch {
+      continue; // No session was journalled that day
+    }
+    for (const line of content.split('\n').reverse()) {
+      if (!line.includes(sessionId)) continue;
+      try {
+        const entry = JSON.parse(line) as SessionJournalEntry;
+        if (
+          entry.sessionId === sessionId &&
+          entry.eventType === 'session_end' &&
+          entry.memory &&
+          Date.parse(entry.timestamp) >= ended
+        ) {
+          return entry.memory;
+        }
+      } catch {
+        // Malformed line — skip silently
+      }
+    }
+  }
+  return undefined;
 }
 
 // ============================================================================

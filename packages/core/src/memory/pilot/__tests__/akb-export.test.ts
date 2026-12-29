@@ -575,7 +575,8 @@ describe('the proof', () => {
       { table: leaked.row.table, key: leaked.id, reason: 'can be read by personal readers' },
     ]);
 
-    const kind = await prove(source, entries, (reader) => {
+    // The same file again, as only the reader was altered.
+    const kind = await proveFile(join(pilot, 'tampered.akb'), source, (reader) => {
       const get = reader.get.bind(reader);
       reader.get = async (actor, key, opts) => {
         const entry = await get(actor, key, opts);

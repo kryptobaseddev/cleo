@@ -233,11 +233,22 @@ async function syncWith(projectRoot: string, native: DatabaseSync): Promise<Docs
   const { listDocRefsFromDb } = await import('./slug-rename.js');
   const store = catalogOf(await listDocRefsFromDb(loadNodeSqliteDrizzle()({ client: native })));
 
-  const indexedRows = native
-    .prepare(`SELECT rowid, slug, sha256 FROM ${DOCS_FTS_ROWS_TABLE}`)
-    .all() as Array<{ rowid: number; slug: string; sha256: string }>;
+  // FTS5 can leave a 64-bit last_insert_rowid on this connection. Node also
+  // returns that value from DELETE.run(), even when we ignore the result.
+  function prepare(sql: string) {
+    const statement = native.prepare(sql);
+    statement.setReadBigInts(true);
+    return statement;
+  }
+  const indexedRows = prepare(
+    `SELECT rowid, slug, sha256 FROM ${DOCS_FTS_ROWS_TABLE}`,
+  ).all() as Array<{
+    rowid: bigint;
+    slug: string;
+    sha256: string;
+  }>;
   const current = new Set<string>();
-  const stale: number[] = [];
+  const stale: bigint[] = [];
   for (const row of indexedRows) {
     if (store.get(row.slug)?.sha256 === row.sha256 && !current.has(row.slug)) current.add(row.slug);
     else stale.push(row.rowid);
@@ -261,16 +272,14 @@ async function syncWith(projectRoot: string, native: DatabaseSync): Promise<Docs
 
   native.exec('SAVEPOINT docs_fts_sync');
   try {
-    const removeText = native.prepare(`DELETE FROM ${DOCS_FTS_TABLE} WHERE rowid = ?`);
-    const removeRow = native.prepare(`DELETE FROM ${DOCS_FTS_ROWS_TABLE} WHERE rowid = ?`);
+    const removeText = prepare(`DELETE FROM ${DOCS_FTS_TABLE} WHERE rowid = ?`);
+    const removeRow = prepare(`DELETE FROM ${DOCS_FTS_ROWS_TABLE} WHERE rowid = ?`);
     for (const rowid of stale) {
       removeText.run(rowid);
       removeRow.run(rowid);
     }
-    const insertRow = native.prepare(
-      `INSERT INTO ${DOCS_FTS_ROWS_TABLE}(slug, sha256) VALUES (?, ?)`,
-    );
-    const insertText = native.prepare(
+    const insertRow = prepare(`INSERT INTO ${DOCS_FTS_ROWS_TABLE}(slug, sha256) VALUES (?, ?)`);
+    const insertText = prepare(
       `INSERT INTO ${DOCS_FTS_TABLE}(rowid, title, body) VALUES (?, ?, ?)`,
     );
     for (const { doc, body } of bodies) {

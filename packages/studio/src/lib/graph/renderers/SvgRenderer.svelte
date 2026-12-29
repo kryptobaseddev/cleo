@@ -124,6 +124,8 @@
     showLabels?: SvgLabelMode;
     /** Node renderer flavour. */
     nodeRenderer?: SvgNodeRenderer;
+    /** Follow the layout until the user moves the camera or a node. */
+    autoFit?: boolean;
     /** Min/max zoom scale. Defaults to `[0.25, 4]`. */
     zoomExtent?: [number, number];
     /**
@@ -160,6 +162,7 @@
     onNodeClick,
     showLabels = 'id-only',
     nodeRenderer = 'pill',
+    autoFit = false,
     zoomExtent = [0.25, 4],
     reducedMotion,
     ariaLabel = 'Graph visualisation',
@@ -180,8 +183,11 @@
   let viewBoxH = $state(700);
 
   let simNodes: SimGraphNode[] = $state([]);
+  const simNodeById = $derived(new Map(simNodes.map((node) => [node.id, node] as const)));
   let simLinks: SimGraphEdge[] = $state([]);
+  let manualView = false;
   let simulation: d3.Simulation<SimGraphNode, SimGraphEdge> | null = null;
+  let draw: () => void;
   let physicsPaused = $state(false);
 
   // Hover tracking — a single node at a time.
@@ -194,7 +200,7 @@
   let panStart: { x: number; y: number; vbX: number; vbY: number } | null = null;
 
   // Drag state for node manipulation.
-  let draggingId: string | null = null;
+  let draggingNode: SimGraphNode | undefined;
   let dragOffset: { dx: number; dy: number } | null = null;
 
   // Resolved node status colours — read from tokens on mount.
@@ -273,8 +279,25 @@
       )
       .force('charge', d3.forceManyBody<SimGraphNode>().strength(-320))
       .force('center', d3.forceCenter(width / 2, height / 2))
-      .force('collide', d3.forceCollide<SimGraphNode>(38));
+      .force('collide', d3.forceCollide<SimGraphNode>(nodeRenderer === 'card' ? 58 : 38))
+      .alphaMin(0.01);
 
+    if (autoFit) {
+      // Unconnected memories should remain near the linked records.
+      simulation
+        .force('x', d3.forceX<SimGraphNode>(width / 2).strength(0.055))
+        .force('y', d3.forceY<SimGraphNode>(height / 2).strength(0.09));
+    }
+
+    draw = () => {
+      simNodes = [...projected];
+      simLinks = [...projectedLinks];
+      if (autoFit && !manualView) fitView();
+    };
+
+    simulation.on('tick', draw).on('end', () => {
+      physicsPaused = true;
+    });
     if (reducedMotion) {
       // Tick synchronously for N iterations, then stop.
       for (let i = 0; i < 200 && simulation.alpha() > 0.01; i += 1) {
@@ -282,30 +305,13 @@
       }
       simulation.stop();
       physicsPaused = true;
-      simNodes = [...projected];
-      simLinks = [...projectedLinks];
+      draw();
     } else {
-      simulation
-        .on('tick', () => {
-          simNodes = [...projected];
-          simLinks = [...projectedLinks];
-        })
-        .on('end', () => {
-          physicsPaused = true;
-        });
+      if (autoFit) {
+        simulation.tick();
+        draw();
+      }
       physicsPaused = false;
-      // Stop once alpha drops.
-      const interval = setInterval(() => {
-        if (!simulation) {
-          clearInterval(interval);
-          return;
-        }
-        if (simulation.alpha() < 0.01) {
-          simulation.stop();
-          physicsPaused = true;
-          clearInterval(interval);
-        }
-      }, 250);
     }
   }
 
@@ -321,7 +327,6 @@
     }
 
     statusColors = readStatusColors();
-    startSimulation(nodes, visibleEdges);
   });
 
   onDestroy(() => {
@@ -376,6 +381,10 @@
    * the same palette; card nodes use the status colour as a left stripe.
    */
   function nodeFillFor(node: SimGraphNode): string {
+    if (node.substrate === 'brain') return 'var(--info)';
+    if (node.substrate === 'nexus') return 'var(--success)';
+    if (node.substrate === 'conduit') return 'var(--accent)';
+    if (node.substrate === 'agent-registry') return 'var(--danger)';
     const status = (node.meta?.['status'] as string | undefined) ?? 'pending';
     return statusColors[status] ?? statusColors['pending'] ?? 'var(--status-pending)';
   }
@@ -438,6 +447,7 @@
   // Pan + zoom.
   function onSvgWheel(e: WheelEvent): void {
     e.preventDefault();
+    manualView = true;
     const factor = e.deltaY > 0 ? 1.1 : 0.9;
     const cx = viewBoxX + viewBoxW / 2;
     const cy = viewBoxY + viewBoxH / 2;
@@ -464,52 +474,45 @@
 
   function onWindowMouseMove(e: MouseEvent): void {
     if (isPanning && panStart && svgEl) {
-      const rect = svgEl.getBoundingClientRect();
-      const scaleX = viewBoxW / rect.width;
-      const scaleY = viewBoxH / rect.height;
-      viewBoxX = panStart.vbX - (e.clientX - panStart.x) * scaleX;
-      viewBoxY = panStart.vbY - (e.clientY - panStart.y) * scaleY;
+      manualView = true;
+      const scale = svgEl.getScreenCTM()?.a || 1;
+      viewBoxX = panStart.vbX - (e.clientX - panStart.x) / scale;
+      viewBoxY = panStart.vbY - (e.clientY - panStart.y) / scale;
       return;
     }
-    if (draggingId && dragOffset) {
-      const node = simNodes.find((nn) => nn.id === draggingId);
-      if (!node) return;
-      const vb = clientToViewBox(e.clientX, e.clientY);
-      node.fx = vb.x - dragOffset.dx;
-      node.fy = vb.y - dragOffset.dy;
-      simNodes = [...simNodes];
+    if (draggingNode && dragOffset && svgEl) {
+      manualView = true;
+      const [x, y] = d3.pointer(e, svgEl);
+      draggingNode.fx = x - dragOffset.dx;
+      draggingNode.fy = y - dragOffset.dy;
+      if (reducedMotion) {
+        draggingNode.x = draggingNode.fx;
+        draggingNode.y = draggingNode.fy;
+        draw();
+      } else {
+        simulation?.alphaTarget(0.3).restart();
+        physicsPaused = false;
+      }
     }
   }
 
   function onWindowMouseUp(): void {
     isPanning = false;
     panStart = null;
-    if (draggingId) {
+    if (draggingNode) {
       if (simulation) simulation.alphaTarget(0);
-      draggingId = null;
+      draggingNode = undefined;
       dragOffset = null;
     }
   }
 
-  function clientToViewBox(ex: number, ey: number): { x: number; y: number } {
-    if (!svgEl) return { x: 0, y: 0 };
-    const rect = svgEl.getBoundingClientRect();
-    return {
-      x: viewBoxX + ((ex - rect.left) / rect.width) * viewBoxW,
-      y: viewBoxY + ((ey - rect.top) / rect.height) * viewBoxH,
-    };
-  }
-
   function onNodeMouseDown(e: MouseEvent, n: SimGraphNode): void {
     e.stopPropagation();
-    if (e.button !== 0) return;
-    draggingId = n.id;
-    const vb = clientToViewBox(e.clientX, e.clientY);
-    dragOffset = { dx: vb.x - (n.x ?? 0), dy: vb.y - (n.y ?? 0) };
-    n.fx = n.x ?? 0;
-    n.fy = n.y ?? 0;
-    if (simulation) simulation.alphaTarget(0.3).restart();
-    physicsPaused = false;
+    if (e.button !== 0 || !svgEl) return;
+    // D3 reads fixed positions on its own nodes, outside Svelte's proxies.
+    draggingNode = simulation?.nodes().find((node: SimGraphNode) => node.id === n.id);
+    const [x, y] = d3.pointer(e, svgEl);
+    dragOffset = { dx: x - (n.x ?? 0), dy: y - (n.y ?? 0) };
   }
 
   // ---------------------------------------------------------------------------
@@ -521,7 +524,7 @@
    */
   function releaseLayout(): void {
     if (!simulation) return;
-    for (const n of simNodes) {
+    for (const n of simulation.nodes()) {
       n.fx = n.x ?? 0;
       n.fy = n.y ?? 0;
     }
@@ -535,7 +538,7 @@
    * on the layout again.
    */
   function resumeLayout(): void {
-    for (const n of simNodes) {
+    for (const n of simulation?.nodes() ?? []) {
       n.fx = null;
       n.fy = null;
     }
@@ -550,7 +553,8 @@
   /**
    * Fit the viewport to the full node set (centred at (0, 0)).
    */
-  function resetView(): void {
+  export function fitView(): void {
+    manualView = false;
     if (simNodes.length === 0) {
       viewBoxX = 0;
       viewBoxY = 0;
@@ -577,10 +581,10 @@
       return;
     }
     const pad = 80;
-    viewBoxX = minX - pad;
-    viewBoxY = minY - pad;
     viewBoxW = Math.max(300, maxX - minX + pad * 2);
     viewBoxH = Math.max(300, maxY - minY + pad * 2);
+    viewBoxX = (minX + maxX - viewBoxW) / 2;
+    viewBoxY = (minY + maxY - viewBoxH) / 2;
   }
 
   // Legend derivation — distinct kinds present in the current edge set.
@@ -611,7 +615,7 @@
     end: 'source' | 'target',
   ): SimGraphNode | null {
     const v = link[end];
-    if (typeof v === 'string') return simNodes.find((n) => n.id === v) ?? null;
+    if (typeof v === 'string') return simNodeById.get(v) ?? null;
     return v;
   }
 
@@ -665,7 +669,7 @@
     for (const cluster of clusters) {
       if (cluster.memberIds.length < 3) continue;
       const members = cluster.memberIds
-        .map((id) => simNodes.find((n) => n.id === id))
+        .map((id) => simNodeById.get(id))
         .filter((n): n is SimGraphNode => !!n && n.x !== undefined && n.y !== undefined);
       if (members.length < 3) continue;
       let sx = 0;
@@ -878,7 +882,7 @@
                 pointer-events="none"
                 fill={nodeRenderer === 'card' ? 'var(--accent)' : 'var(--bg)'}
               >
-                {n.id}
+                {nodeRenderer === 'card' ? n.kind.toUpperCase() : n.id}
               </text>
               <text
                 class="node-label"
@@ -924,7 +928,7 @@
       <button
         type="button"
         class="tb-btn"
-        onclick={resetView}
+        onclick={fitView}
         aria-label="Reset view"
       >
         Reset view
