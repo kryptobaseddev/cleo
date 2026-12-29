@@ -10,6 +10,7 @@ import {
   type CiTestResultsArtifact,
   proveTypedGatesByCi,
   readTestResultsArtifacts,
+  typedGateCiObstacle,
   typedGateTestTarget,
 } from '../typed-gate-ci.js';
 
@@ -69,6 +70,33 @@ describe('typed test gate proven by merged CI (T14484)', () => {
     ).toEqual({
       files: ['a.test.ts'],
     });
+    for (const dir of [['--dir', 'apps/api'], ['-C', 'apps/api'], ['--dir=apps/api']])
+      expect(
+        typedGateTestTarget(
+          gate('x', { args: [...dir, 'exec', 'vitest', 'run', 'test/a.test.ts'] }),
+        ),
+      ).toEqual({ files: ['apps/api/test/a.test.ts'] });
+  });
+
+  it('names the argument that keeps CI from proving a gate, and the form that works (T16394)', () => {
+    const run = (...args: string[]) => typedGateCiObstacle(gate('x', { args }));
+    const vitest = ['exec', 'vitest', 'run'];
+    expect(run(...vitest, 'a.test.ts')).toBeNull();
+    expect(run(...vitest, 'a.test.ts', '-t', 'one')).toBe(
+      'its argument "-t" may narrow or change the run; CI can prove ' +
+        '"pnpm [--filter <package> | --dir <dir>] exec vitest run <test files>"',
+    );
+    expect(run(...vitest, 'a.test.ts:12')).toContain('its argument "a.test.ts:12"');
+    expect(run(...vitest)).toContain('it names no test file');
+    expect(run('test')).toContain('not a vitest run of named test files');
+    expect(run('--dir', '/abs', ...vitest, 'a.test.ts')).toContain('its --dir is absolute');
+    expect(run('--dir', 'x', '--filter', 'y', ...vitest, 'a.test.ts')).toContain(
+      '--dir with --filter',
+    );
+    expect(typedGateCiObstacle(gate('a.test.ts', { env: { FOO: 'bar' } }))).toContain('"env"');
+    // Never judged by this repository's CI, so nothing to report.
+    expect(typedGateCiObstacle(gate('a.test.ts:1', { advisory: true }))).toBeNull();
+    expect(typedGateCiObstacle(gate('a.test.ts:1', { repo: 'other' }))).toBeNull();
   });
 
   it('refuses a command that is not a plain vitest run of its files', () => {
@@ -156,14 +184,22 @@ describe('typed test gate proven by merged CI (T14484)', () => {
     // b has no record from a real job, c is advisory, d has too few passing tests,
     // e failed, g passed only in a failed shard. Keyed by task and requirement.
     expect(asked).toEqual([1]);
-    expect(problems).toEqual([]);
+    const missing = (file: string, min = '1 passing test') =>
+      `typed gates not proven by CI: no green test job recorded packages/cleo/src/${file}.test.ts as passed with at least ${min}`;
+    expect(problems).toEqual([
+      expect.stringContaining('"ENV-1": it sets "env"; CI can prove'),
+      missing('b'),
+      missing('d', '10 passing tests'),
+      missing('e'),
+      missing('g'),
+    ]);
     expect([...proven.keys()]).toEqual(['T1#A-1', 'T1#F-1']);
     expect(proven.get('T1#A-1')).toBe(
       'packages/cleo/src/a.test.ts: 6 passing in "Unit Tests (ubuntu-latest, shard 1)" on aaaaaaaaaaaa',
     );
   });
 
-  it('proves nothing when the run has no results artifact, and reports a failed download', async () => {
+  it('proves nothing when the run has no results artifact, names the CI step, and reports a failed download', async () => {
     const checks = async () => ({
       ok: true as const,
       checks: [job(1, 'Unit Tests (ubuntu-latest, shard 1)')],
@@ -173,9 +209,54 @@ describe('typed test gate proven by merged CI (T14484)', () => {
       store,
       root,
       SHA,
-      { fetchChecks: checks, fetchTestResults: async () => ({ ok: true, artifacts: [] }) },
+      {
+        fetchChecks: checks,
+        fetchTestResults: async () => ({ ok: true, artifacts: [] }),
+        laterCommits: () => [],
+      },
     );
-    expect(none).toEqual({ proven: new Map(), problems: [] });
+    expect(none.proven.size).toBe(0);
+    expect(none.problems).toEqual([
+      expect.stringMatching(
+        /run 1 has no per-file test results; add the CI step that uploads them to the test job \(https:.*merge-runbook\.md#let-ci-prove-typed-test-gates\)$/,
+      ),
+    ]);
+    // gh fails the download when nothing matches; that is the same missing step, not a read failure.
+    const unmatched = await proveTypedGatesByCi(
+      { id: 'T1', acceptance: [gate('a.test.ts')] },
+      store,
+      root,
+      SHA,
+      {
+        fetchChecks: checks,
+        fetchTestResults: async () => ({
+          ok: false,
+          reason: 'no artifact matches any of the names or patterns provided',
+        }),
+        laterCommits: () => [],
+      },
+    );
+    expect(unmatched).toEqual(none);
+    // Neither the artifact's name nor its file says that this job ran the tests.
+    const misnamed = await proveTypedGatesByCi(
+      { id: 'T1', acceptance: [gate('a.test.ts')] },
+      store,
+      root,
+      SHA,
+      {
+        fetchChecks: async () => ({ ok: true, checks: [job(1, 'Unit Tests')] }),
+        fetchTestResults: async () => ({
+          ok: true,
+          artifacts: [
+            { name: 'test-timings-ubuntu-latest-24-1', results: { 'a.test.ts': pass(1) } },
+          ],
+        }),
+      },
+    );
+    expect(misnamed.proven.size).toBe(0);
+    expect(misnamed.problems).toEqual([
+      expect.stringContaining('belongs to no green test job; set "job" in its test-timings.json'),
+    ]);
     const failed = await proveTypedGatesByCi(
       { id: 'T1', acceptance: [gate('a.test.ts')] },
       store,
@@ -192,17 +273,137 @@ describe('typed test gate proven by merged CI (T14484)', () => {
     ]);
   });
 
+  it('takes the artifact of the job its file names, only while that job is green (T16394)', async () => {
+    const named = (jobName: string, conclusion = 'success') =>
+      proveTypedGatesByCi(
+        { id: 'T1', acceptance: [gate('a.test.ts', { req: 'A-1' })] },
+        store,
+        root,
+        SHA,
+        {
+          fetchChecks: async () => ({
+            ok: true,
+            checks: [job(1, 'Unit Tests and build', conclusion), job(2, 'Unit Tests lint')],
+          }),
+          fetchTestResults: async () => ({
+            ok: true,
+            artifacts: [
+              { name: 'test-timings-unit', job: jobName, results: { 'a.test.ts': pass(2) } },
+            ],
+          }),
+        },
+      );
+    expect((await named('Unit Tests and build')).proven.get('T1#A-1')).toBe(
+      'a.test.ts: 2 passing in "Unit Tests and build" on aaaaaaaaaaaa',
+    );
+    expect((await named('Unit Tests and build', 'failure')).proven.size).toBe(0);
+    expect((await named('Unit Tests')).proven.size).toBe(0);
+  });
+
+  describe('a merge commit whose run kept no results (T16394)', () => {
+    const [OLD, NEW, HEAD] = ['b', 'c', 'd'].map((c) => c.repeat(40)) as [string, string, string];
+    const prove = async (
+      byCommit: Record<string, CiTestResults | undefined>,
+      extra: { touched?: null | string; event?: string; own?: 'results' | 'unreadable' } = {},
+    ) => {
+      const shas = [SHA, OLD, NEW, HEAD];
+      const asked: string[] = [];
+      const out = await proveTypedGatesByCi(
+        { id: 'T1', acceptance: [gate('a.test.ts', { req: 'A-1' })] },
+        store,
+        root,
+        SHA,
+        {
+          fetchChecks: async (sha) => {
+            asked.push(sha);
+            return {
+              ok: true,
+              checks: [
+                {
+                  ...job(1, 'Unit Tests (ubuntu-latest, shard 1)', 'success', shas.indexOf(sha)),
+                  headSha: sha,
+                  event: sha === SHA ? 'push' : (extra.event ?? 'push'),
+                },
+              ],
+            };
+          },
+          fetchTestResults: async (runId) => {
+            const results = byCommit[shas[runId]!];
+            if (runId === 0 && extra.own === 'unreadable') return { ok: false, reason: 'HTTP 502' };
+            return results
+              ? { ok: true, artifacts: [{ name: 'test-timings-ubuntu-latest-24-1', results }] }
+              : { ok: false, reason: 'no valid artifacts found to download' };
+          },
+          laterCommits: () => [HEAD, NEW, OLD],
+          touchingCommits: () =>
+            extra.touched === null
+              ? null
+              : extra.touched
+                ? [{ sha: extra.touched, parents: 2 }]
+                : [],
+        },
+      );
+      return { ...out, asked };
+    };
+
+    it('is proven by the newest later main commit with results, which the proof names', async () => {
+      const out = await prove({ [NEW]: { 'a.test.ts': pass(3) }, [OLD]: { 'a.test.ts': pass(9) } });
+      expect(out.proven.get('T1#A-1')).toBe(
+        'a.test.ts: 3 passing in "Unit Tests (ubuntu-latest, shard 1)" on cccccccccccc, a later main commit that contains merge aaaaaaaaaaaa',
+      );
+      expect(out.problems).toEqual([]);
+      expect(out.asked).toEqual([SHA, HEAD, NEW]);
+    });
+
+    it('never looks past a red, skipped or missing file for an older green run', async () => {
+      for (const newest of [
+        { 'a.test.ts': { status: 'failed', passed: 2, failed: 1 } },
+        { 'a.test.ts': { status: 'skipped', passed: 0, failed: 0 } },
+        { 'b.test.ts': pass(1) },
+      ] satisfies CiTestResults[]) {
+        const out = await prove({ [HEAD]: newest, [NEW]: { 'a.test.ts': pass(3) } });
+        expect(out.proven.size).toBe(0);
+        expect(out.problems).toEqual([
+          expect.stringContaining(
+            'recorded a.test.ts as passed with at least 1 passing test on ddd',
+          ),
+        ]);
+      }
+    });
+
+    it('proves nothing once the test file changed, or without a push run on main', async () => {
+      const green = { [HEAD]: { 'a.test.ts': pass(3) } };
+      const changed = await prove(green, { touched: OLD });
+      expect(changed.proven.size).toBe(0);
+      expect(changed.problems).toEqual([
+        expect.stringContaining('a.test.ts changed before the later'),
+      ]);
+      expect((await prove(green, { touched: null })).proven.size).toBe(0);
+      expect((await prove(green, { event: 'pull_request' })).proven.size).toBe(0);
+    });
+
+    it('stays with the merge commit when its own run kept results or could not be read', async () => {
+      const later = { [HEAD]: { 'a.test.ts': pass(3) } };
+      const own = await prove({ ...later, [SHA]: { 'b.test.ts': pass(1) } });
+      expect([own.proven.size, own.asked]).toEqual([0, [SHA]]);
+      const unread = await prove(later, { own: 'unreadable' });
+      expect([unread.proven.size, unread.asked]).toEqual([0, [SHA]]);
+    });
+  });
+
   it('reads one results artifact per downloaded directory, skipping one without results', () => {
     const dir = join(root, 'download');
     for (const [name, body] of [
       ['test-timings-ubuntu-latest-24.16.0-1', { files: {}, results: { 'a.test.ts': pass(1) } }],
       ['test-timings-ubuntu-latest-24.16.0-2', { files: {} }],
+      ['test-timings-unit', { job: 'Tests', results: { 'b.test.ts': pass(1) } }],
     ] as const) {
       mkdirSync(join(dir, name), { recursive: true });
       writeFileSync(join(dir, name, 'test-timings.json'), JSON.stringify(body));
     }
-    expect(readTestResultsArtifacts(dir)).toEqual([
+    expect(readTestResultsArtifacts(dir).sort((a, b) => a.name.localeCompare(b.name))).toEqual([
       { name: 'test-timings-ubuntu-latest-24.16.0-1', results: { 'a.test.ts': pass(1) } },
+      { name: 'test-timings-unit', job: 'Tests', results: { 'b.test.ts': pass(1) } },
     ]);
   });
 
@@ -223,6 +424,11 @@ describe('typed test gate proven by merged CI (T14484)', () => {
       },
     );
     expect(proven.proven.size).toBe(0);
+    expect(proven.problems).toEqual([
+      expect.stringContaining(
+        'evidence.ciChecks.jobs.tests in .cleo/project-context.json names no',
+      ),
+    ]);
   });
 
   it('a closed sweep outcome reports advisory gates left without a pass', () => {

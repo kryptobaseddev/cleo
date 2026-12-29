@@ -138,6 +138,52 @@ larger plan or larger runners (both paid) help.
   no task lines, malformed lines or missing verdicts closes nothing, and its
   receipt says why.
 
+### Let CI prove typed test gates
+
+With `evidence.ciSatisfies` on, the sweep accepts a typed `test` gate when CI
+on `main` recorded its test files as passed, so nobody runs them again. This
+works in any project whose CI uploads per-file results; here `ci.yml` does it.
+Elsewhere, add one step to the job that runs the tests:
+
+```yaml
+- run: pnpm -r exec vitest run --reporter=default --reporter=json --outputFile.json=vitest-results.json
+- name: Per-file test results
+  shell: node {0}
+  run: |
+    const fs = require('node:fs'), path = require('node:path'), results = {};
+    for (const f of fs.globSync('{apps,packages}/*/vitest-results.json'))
+      for (const t of JSON.parse(fs.readFileSync(f, 'utf8')).testResults) {
+        const n = (s) => t.assertionResults.filter((a) => a.status === s).length;
+        results[path.relative('', t.name)] = { status: t.status, passed: n('passed'), failed: n('failed') };
+      }
+    fs.writeFileSync('test-timings.json', JSON.stringify({ job: 'Tests', results }));
+- uses: actions/upload-artifact@v4
+  with:
+    name: test-timings-unit
+    path: test-timings.json
+    retention-days: 30
+```
+
+- `job` is the job's exact name as the PR shows it. The artifact name starts
+  with `test-timings-`; paths in `results` start at the repository root.
+- The same job must be named in `.cleo/project-context.json`:
+  `{"evidence": {"ciSatisfies": true, "ciChecks": {"jobs": {"tests": ["Tests"]}}}}`.
+- The workflow must run on every push to `main`.
+- Without `job`, the artifact name `test-timings-<os>-<node>-<shard>` stands
+  for the job whose name ends in `(<os>, shard <n>)`, as in this repository.
+
+The gate must run whole files: `pnpm [--filter <package> | --dir <dir>] exec
+vitest run <test files>`. CI cannot prove a gate with `-t`, `--config`,
+`--project`, a line filter (`a.test.ts:12`) or `env`; `cleo req add` and
+`cleo req replace` warn about one.
+
+A merge commit whose run kept no results, for example one from before the step
+existed, is judged by the newest of the last three `main` commits that kept
+some. That commit contains the merge, and the receipt names it. A test file that
+is missing, skipped or failed there, or that changed since the merge, proves
+nothing; then run the gate once with the command the sweep prints. When a
+gate is not proven, the waiting reason names what is missing.
+
 ---
 
 ## The bump-PR opens with zero checks (T12094 — fixed)
