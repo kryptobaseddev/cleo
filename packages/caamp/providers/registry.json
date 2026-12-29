@@ -642,8 +642,8 @@
         "@~/.cleo/templates/CLEO-INJECTION.md",
         "@.cleo/memory-bridge.md"
       ],
-      "pathSkills": "$HOME/.kimi/skills",
-      "pathProjectSkills": ".kimi/skills",
+      "pathSkills": "$HOME/.kimi-code/skills",
+      "pathProjectSkills": ".kimi-code/skills",
       "detection": {
         "methods": [
           "binary",

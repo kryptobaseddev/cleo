@@ -32,7 +32,7 @@ Providers read skills from their own vendor-specific directories. Symlinks point
 | github-copilot | `$HOME/.copilot/skills` | `.github/skills` | Yes |
 | windsurf | `$HOME/.codeium/windsurf/skills` | `.windsurf/skills` | No |
 | opencode | `$HOME/.config/opencode/skills` | `.opencode/skills` | Yes |
-| kimi-coding | `$HOME/.kimi/skills` | `.kimi/skills` | No |
+| kimi-coding | `$HOME/.kimi-code/skills` | `.kimi-code/skills` | No |
 | antigravity | `$HOME/.antigravity/skills` | `.agent/skills` | Yes |
 
 **Global skills** are available across all projects for that provider. **Project skills** are scoped to the repository they live in.
@@ -93,7 +93,7 @@ For providers that do not support symlinks (windsurf, kimi-coding), copy the dir
 
 ```bash
 cp -r ~/shared-skills/my-skill ~/.codeium/windsurf/skills/my-skill
-cp -r ~/shared-skills/my-skill ~/.kimi/skills/my-skill
+cp -r ~/shared-skills/my-skill ~/.kimi-code/skills/my-skill
 ```
 
 ### Project-Level Skills

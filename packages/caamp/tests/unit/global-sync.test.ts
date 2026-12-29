@@ -366,6 +366,7 @@ describe('refresh of an old embedded copy (T16507)', () => {
   });
 
   it('gives Kimi, which reads the hub itself, only the protocol, at ~/.kimi-code', async () => {
+    expect(getProvider('kimi')?.pathSkills).toBe(join(home, '.kimi-code', 'skills'));
     await installHub('2.75.0', NEW_RULE);
     const result = await syncGlobalInstructions({ providers: providers('kimi'), userRequested: true });
     expect(result.files[0]?.path).toBe(join(home, '.kimi-code', 'AGENTS.md'));

@@ -136,12 +136,14 @@ export {
 // Global instruction delivery — the one regenerator + staleness check (T12377 · T12378)
 export type {
   GlobalInstructionOptions,
+  InstructionFileTarget,
   SyncGlobalInstructionsOptions,
 } from './core/instructions/global-sync.js';
 export {
   checkGlobalInstructionStaleness,
   listedInstructionFiles,
   syncGlobalInstructions,
+  syncInstructionFiles,
 } from './core/instructions/global-sync.js';
 // Instructions
 export { isHomeProject } from './core/instructions/home-project.js';

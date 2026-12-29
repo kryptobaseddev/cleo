@@ -476,10 +476,28 @@ export async function syncGlobalInstructions(
     return result;
   }
 
-  const planned: Array<{ entry: GlobalInstructionSyncFile; writes: PlannedWrite[] }> = [];
+  return writePlanned(
+    result,
+    await planAll(targets, (target) => planTarget(target, sources, options)),
+    options,
+  );
+}
+
+/** The report entry of one file and the files it changes. */
+interface FilePlan {
+  entry: GlobalInstructionSyncFile;
+  writes: PlannedWrite[];
+}
+
+/** Plan every file; one that cannot be planned is reported and stops no other. */
+async function planAll<T extends { path: string; providers: string[] }>(
+  targets: T[],
+  plan: (target: T) => Promise<FilePlan>,
+): Promise<FilePlan[]> {
+  const planned: FilePlan[] = [];
   for (const target of targets) {
     try {
-      planned.push(await planTarget(target, sources, options));
+      planned.push(await plan(target));
     } catch (err) {
       const error = err instanceof Error ? err.message : String(err);
       const { path, providers } = target;
@@ -492,6 +510,15 @@ export async function syncGlobalInstructions(
       });
     }
   }
+  return planned;
+}
+
+/** Store backups and the receipt, then write what was planned; a dry run only reports it. */
+async function writePlanned(
+  result: GlobalInstructionSyncResult,
+  planned: FilePlan[],
+  options: SyncGlobalInstructionsOptions,
+): Promise<GlobalInstructionSyncResult> {
   result.files = planned.map(({ entry }) => entry);
   const writes = planned.flatMap((plan) => plan.writes);
 
@@ -525,6 +552,66 @@ export async function syncGlobalInstructions(
   }
   await closeReceipt(receipt);
   return result;
+}
+
+/**
+ * An instruction file whose managed block should hold `body`.
+ *
+ * @public
+ */
+export interface InstructionFileTarget {
+  /** Absolute path of an existing file that already has a managed block. */
+  path: string;
+  /** New block body. */
+  body: string;
+  /** Text CLEO delivers or delivered here, to tell it from an owner's. */
+  known: string[];
+}
+
+/**
+ * Replace the managed block of project instruction files, for a command the
+ * user ran. The rules are those of {@link syncGlobalInstructions}: text that is
+ * not CLEO's moves below the block, a doubt leaves the file alone, all other
+ * bytes stay, one receipt covers the run and {@link undoGlobalInstructions}
+ * takes it back. No file and no block is created.
+ *
+ * @param targets - Files and their new block body.
+ * @param options - `dryRun` reports without writing.
+ * @returns One entry per file, and the receipt id when something was written.
+ * @example
+ * ```typescript
+ * await syncInstructionFiles([{ path, body: '@AGENTS.md', known: [] }], { dryRun: true });
+ * ```
+ * @public
+ */
+export async function syncInstructionFiles(
+  targets: InstructionFileTarget[],
+  options: { dryRun?: boolean } = {},
+): Promise<GlobalInstructionSyncResult> {
+  const plan = async (target: InstructionFileTarget): Promise<FilePlan> => {
+    const { path, text } = await readTarget(target.path);
+    const entry: GlobalInstructionSyncFile = { path: target.path, providers: [], action: 'intact' };
+    if (text === null || parseBlocks(normalizeMarkers(text).content).length === 0) {
+      return { entry, writes: [] };
+    }
+    const block = planBlock(text, target.body, target.known);
+    entry.action = block.action;
+    if (block.doubt !== null) {
+      entry.reason = `${block.doubt}; move your text below the block, then run the command again`;
+      return { entry, writes: [] };
+    }
+    if (block.movedOut.length > 0) entry.movedOut = block.movedOut;
+    const { after, movedOut } = block;
+    return { entry, writes: after === text ? [] : [{ path, before: text, after, movedOut }] };
+  };
+  return writePlanned(
+    { status: 'synced', files: [], findings: [], legacyStripped: [], skippedProviders: [] },
+    await planAll(
+      targets.map((target) => ({ ...target, providers: [] })),
+      plan,
+    ),
+    { ...options, userRequested: true, keepLegacyBlocks: true },
+  );
 }
 
 /** Hash of a source file, or `null` when it cannot be read. Text kept for duplicate matching. */

@@ -14,7 +14,7 @@
  * @task T9420
  */
 
-import { existsSync, mkdirSync, readFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { _resetCleoPlatformPathsCache } from '@cleocode/paths';
@@ -884,9 +884,50 @@ describe('harness section', () => {
     await run([true]);
     expect(readFileSync(configPath, 'utf-8')).toContain('keepCurrentSince');
     const third = await run([]);
-    expect(third.promptHistory.some((entry) => entry.question.includes('May CLEO keep'))).toBe(
+    expect(third.promptHistory.some((entry) => entry.question.includes('May CLEO put'))).toBe(
       false,
     );
+  });
+
+  it('interactive: one yes writes every harness found, Kimi too; a no writes none (T16507)', async () => {
+    const { root, projectRoot } = makeTempRoot();
+    const { resetDetectionCache, resetRegistry } = await import('@cleocode/caamp');
+    resetRegistry();
+    resetDetectionCache();
+    const template = join(root, '.cleo', 'templates', 'CLEO-INJECTION.md');
+    mkdirSync(join(root, '.cleo', 'templates'), { recursive: true });
+    writeFileSync(template, '# CLEO Protocol\n\nCheck authority first.\n');
+    mkdirSync(join(root, '.agents'), { recursive: true });
+    writeFileSync(
+      join(root, '.agents', 'AGENTS.md'),
+      '<!-- CAAMP:START -->\n@~/.cleo/templates/CLEO-INJECTION.md\n<!-- CAAMP:END -->\n',
+    );
+    for (const dir of ['.claude', '.codex', '.kimi-code']) mkdirSync(join(root, dir));
+    const codex = join(root, '.codex', 'AGENTS.md');
+    const kimi = join(root, '.kimi-code', 'AGENTS.md');
+    writeFileSync(codex, '# My rule\n');
+    const run = (answer: boolean) =>
+      new WizardRunner([createHarnessSection()]).runSection(
+        'harness',
+        new StubWizardIO({ selects: ['claude-code'], confirms: [answer] }),
+        { projectRoot },
+      );
+    try {
+      await run(false);
+      expect(readFileSync(codex, 'utf-8')).toBe('# My rule\n');
+      expect(existsSync(kimi)).toBe(false);
+      await run(true);
+      expect(readFileSync(join(root, '.claude', 'CLAUDE.md'), 'utf-8')).toContain(
+        '@~/.agents/AGENTS.md',
+      );
+      expect(readFileSync(kimi, 'utf-8')).toContain('Check authority first.');
+      const written = readFileSync(codex, 'utf-8');
+      expect(written).toContain('Check authority first.');
+      expect(written).toContain('# My rule\n');
+    } finally {
+      resetRegistry();
+      resetDetectionCache();
+    }
   });
 
   it('interactive: claude-code selection emits harness doctor note (HARN-4)', async () => {

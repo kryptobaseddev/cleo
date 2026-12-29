@@ -38,7 +38,11 @@
  */
 
 import { getConfigValue, setConfigValue } from '../../config.js';
-import { readInstructionConsent, setInstructionConsent } from '../../injection.js';
+import {
+  readInstructionConsent,
+  setInstructionConsent,
+  setUpEveryHarness,
+} from '../../injection.js';
 import type { WizardIO, WizardOptions, WizardSectionRunner } from '../wizard.js';
 
 /**
@@ -180,15 +184,22 @@ export function createHarnessSection(): WizardSectionRunner {
       // D11314: one consent, asked once, for CLEO's own block in the user's files.
       if (options.nonInteractive !== true && readInstructionConsent() === null) {
         const keep = await io.confirm(
-          'May CLEO keep its own marked block in your global instruction files (CLAUDE.md, AGENTS.md, ...) ' +
-            'current after each update? For OpenCode it moves the block to the "instructions" list of ' +
-            'its config. It backs up each file, creates none and never touches your own text.',
+          'May CLEO put its own marked block into the global instruction file of every agent harness on ' +
+            'this computer (CLAUDE.md, AGENTS.md, ...) now, and keep that block current after each ' +
+            'update? For OpenCode it uses the "instructions" list of its config. Now it creates a ' +
+            'missing file, later it creates none. It backs up each file and never touches your own text.',
           false,
         );
         if (keep) {
           await setInstructionConsent(true);
           fragments.push('CLEO keeps its instruction blocks current');
         }
+      }
+      // With the consent on record, setup itself reaches every harness it finds.
+      if (readInstructionConsent() !== null) {
+        const { changed, attention } = await setUpEveryHarness();
+        for (const line of changed) io.info(line);
+        for (const line of attention) io.warn(line);
       }
 
       return {

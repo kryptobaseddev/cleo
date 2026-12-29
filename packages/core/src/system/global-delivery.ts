@@ -59,8 +59,8 @@ export const GLOBAL_DELIVERY_REPAIR_COMMAND = 'cleo doctor global-delivery --rep
  * Skill dirs scanned in addition to the provider registry, relative to the
  * home directory, so their stale links are reported and repaired rather than
  * left dangling forever:
- * - `.kimi-code/skills` — written by an older release; the registry no
- *   longer lists it.
+ * - `.kimi/skills` — the registry listed it until T16507; Kimi Code reads
+ *   `.kimi-code/skills`.
  * - `.config/opencode/skills` — the registry resolves OpenCode's dir through
  *   `XDG_CONFIG_HOME`, so when that is set elsewhere (or the registry entry
  *   changes) the home-relative dir that older installs populated would be
@@ -68,7 +68,7 @@ export const GLOBAL_DELIVERY_REPAIR_COMMAND = 'cleo doctor global-delivery --rep
  *   through `~/.cleo`.
  */
 export const LEGACY_HARNESS_SKILL_DIRS: readonly string[] = [
-  '.kimi-code/skills',
+  '.kimi/skills',
   '.config/opencode/skills',
 ];
 
@@ -431,12 +431,13 @@ function relinkEntry(
  * canonical path. `orphan` entries are reported, never deleted. The hub needs
  * no rewrite once `~/.cleo` resolves; `cleo install-global` refreshes it.
  *
- * @param opts - `dryRun` plans without writing; plus injection points.
+ * @param opts - `dryRun` plans without writing; `everyHarness` also gives a
+ *   harness without a CLEO block one (T16507); plus injection points.
  * @returns The post-repair audit and the receipt.
  * @task T12598
  */
 export async function repairGlobalDelivery(
-  opts: GlobalDeliveryOptions & { dryRun?: boolean } = {},
+  opts: GlobalDeliveryOptions & { dryRun?: boolean; everyHarness?: boolean } = {},
 ): Promise<{ audit: GlobalDeliveryAudit; receipt: GlobalDeliveryReceipt }> {
   const dryRun = opts.dryRun === true;
   const before = await auditGlobalDelivery(opts);
@@ -491,7 +492,10 @@ export async function repairGlobalDelivery(
     // T14304: refresh only the stale CAAMP blocks. This is the explicit user
     // command T13409 allows to write user-global files; legacy blocks and all
     // other text outside the block are kept byte for byte.
-    if ((before.instructions?.needsSync.length ?? 0) > 0) {
+    const missing =
+      opts.everyHarness === true &&
+      before.instructions?.files.some((file) => file.state !== 'current');
+    if (missing || (before.instructions?.needsSync.length ?? 0) > 0) {
       const { syncGlobalInstructions } = await import('@cleocode/caamp');
       receipt.instructions = await syncGlobalInstructions({
         ...opts.instructionTargets,

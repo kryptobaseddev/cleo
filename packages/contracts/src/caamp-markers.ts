@@ -396,6 +396,65 @@ export interface GlobalInstructionSyncResult {
 }
 
 /**
+ * CLEO text someone wrote or pasted outside CLEO's own block. It is reported,
+ * never changed.
+ *
+ * @task T16507
+ */
+export interface HandwrittenInstruction {
+  /** First line of it, 1-based. */
+  line: number;
+  /** The heading it stands under, or its first line. */
+  text: string;
+  /**
+   * `copy`: lines of the current protocol; `legacy-block`: a pre-CAAMP
+   * `CLEO:START` block; `reference`: a second link to the hub or the template;
+   * `commands`: own rules that name `cleo` commands.
+   */
+  kind: 'copy' | 'legacy-block' | 'reference' | 'commands';
+}
+
+/**
+ * How one instruction file delivers CLEO.
+ *
+ * @task T16507
+ */
+export interface InstructionFileReport {
+  /** Absolute path. */
+  path: string;
+  /**
+   * `linked`: `@path` lines; `copy`: an embedded copy that is current; `old`: an
+   * embedded copy whose sources moved on; `damaged`: broken, unbalanced or
+   * several blocks; `none`: no CLEO block; `unreadable`.
+   */
+  state: 'linked' | 'copy' | 'old' | 'damaged' | 'none' | 'unreadable';
+  /** Protocol versions of the embedded copies. */
+  versions: string[];
+  /** CLEO text outside the block. */
+  handwritten: HandwrittenInstruction[];
+}
+
+/**
+ * The instruction files of every registered project, and what a repair did.
+ *
+ * @task T16507
+ */
+export interface ProjectInstructionReport {
+  /** Projects found on this machine. */
+  projects: Array<{ name: string; path: string; files: InstructionFileReport[] }>;
+  /** Registered projects whose folder is not here; nothing is known about them. */
+  unreachable: number;
+  /** Global instruction files that hold CLEO text outside the block. */
+  global: InstructionFileReport[];
+  /** Files a repair would look at: every `copy`, `old` and `damaged` one. */
+  needsRepair: string[];
+  /** The one command that repairs them, or null. */
+  remedy: string | null;
+  /** Outcome of the repair or its dry run; null for a plain check. */
+  repair: GlobalInstructionSyncResult | null;
+}
+
+/**
  * Report of an automatic global-instruction refresh run at session start or briefing.
  *
  * @task T12378

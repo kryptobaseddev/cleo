@@ -21,6 +21,7 @@
  * @task T12598
  */
 
+import type { ProjectInstructionReport } from '@cleocode/contracts/caamp-markers';
 import { readInstructionConsent, setInstructionConsent } from '@cleocode/core/injection';
 import {
   auditGlobalDelivery,
@@ -28,6 +29,31 @@ import {
 } from '@cleocode/core/system/global-delivery.js';
 import { defineCommand } from '../lib/define-cli-command.js';
 import { cliError, cliOutput } from '../renderers/index.js';
+
+/**
+ * The registered projects, repaired after the global files when `--repair` ran.
+ * A dry run assumes the global repair it just planned.
+ */
+async function projectReport(
+  result: Awaited<ReturnType<typeof repairGlobalDelivery>> | null,
+  dryRun: boolean,
+): Promise<ProjectInstructionReport> {
+  const { checkProjectInstructions, repairProjectInstructions } = await import(
+    '@cleocode/core/system/project-instructions.js'
+  );
+  if (result === null) return checkProjectInstructions();
+  const planned = result.receipt.instructions;
+  return repairProjectInstructions(
+    dryRun && planned !== null
+      ? {
+          dryRun,
+          delivered:
+            planned.findings.length === 0 &&
+            planned.files.every((file) => file.action === 'planned' || file.action === 'intact'),
+        }
+      : { dryRun },
+  );
+}
 
 /**
  * `cleo doctor global-delivery` subcommand. Exits non-zero while unhealthy.
@@ -41,7 +67,7 @@ export const doctorGlobalDeliveryCommand = defineCommand({
       'Check that ~/.cleo, the global hub reference and every harness CLEO skill install ' +
       'resolve, and that every managed instruction block hashes to the current template. ' +
       'Read-only; --repair relinks them and refreshes only stale managed blocks, with a receipt ' +
-      '(--dry-run to preview).',
+      '(--dry-run to preview). --projects also covers every registered project.',
   },
   args: {
     repair: {
@@ -54,6 +80,14 @@ export const doctorGlobalDeliveryCommand = defineCommand({
     'dry-run': {
       type: 'boolean',
       description: 'With --repair: report the receipt without touching disk',
+    },
+    projects: {
+      type: 'boolean',
+      description:
+        'Also list the instruction files of every registered project: linked, embedded copy, old ' +
+        'copy, and CLEO text written by hand (file and line, never changed). With --repair: give ' +
+        'every harness its global block, then turn the copies in the projects into links, with ' +
+        'backups and one receipt',
     },
     undo: {
       type: 'string',
@@ -120,7 +154,7 @@ export const doctorGlobalDeliveryCommand = defineCommand({
     let result: Awaited<ReturnType<typeof repairGlobalDelivery>> | null = null;
     if (args.repair === true) {
       try {
-        result = await repairGlobalDelivery({ dryRun });
+        result = await repairGlobalDelivery({ dryRun, everyHarness: args.projects === true });
       } catch (err) {
         // A symlink/junction failure (e.g. Windows without Developer Mode or
         // admin). The repair rolled the previous entry back before throwing.
@@ -143,14 +177,21 @@ export const doctorGlobalDeliveryCommand = defineCommand({
       }
     }
     const audit = result?.audit ?? (await auditGlobalDelivery());
+    const projects = args.projects === true ? await projectReport(result, dryRun) : null;
 
     cliOutput(
-      { ...audit, receipt: result?.receipt ?? null, keepCurrentSince: readInstructionConsent() },
+      {
+        ...audit,
+        receipt: result?.receipt ?? null,
+        keepCurrentSince: readInstructionConsent(),
+        ...(projects ? { projects } : {}),
+      },
       { command: 'doctor', operation: 'doctor.global-delivery.run' },
     );
 
     const refused = result?.receipt.link.action === 'refused';
-    if ((refused || (!audit.healthy && !dryRun)) && (process.exitCode ?? 0) === 0) {
+    const oldCopies = (projects?.needsRepair.length ?? 0) > 0;
+    if ((refused || ((!audit.healthy || oldCopies) && !dryRun)) && (process.exitCode ?? 0) === 0) {
       process.exitCode = 1;
     }
   },

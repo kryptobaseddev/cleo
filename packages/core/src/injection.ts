@@ -308,6 +308,61 @@ export async function stripGitNexusBlocks(filePath: string): Promise<boolean> {
 // ── Ensure injection ─────────────────────────────────────────────────
 
 /**
+ * The block body of a project's AGENTS.md in link form: the global hub, the
+ * project context, the memory bridge and, in the CLEO source repository, the
+ * contributor note.
+ *
+ * @param projectRoot - Absolute project root.
+ * @returns The `@path` lines, joined by newlines.
+ */
+export async function projectInstructionReference(projectRoot: string): Promise<string> {
+  const lines = ['@~/.agents/AGENTS.md'];
+
+  const projectContextPath = join(projectRoot, '.cleo', 'project-context.json');
+  if (existsSync(projectContextPath)) {
+    lines.push('@.cleo/project-context.json');
+  }
+
+  // Memory bridge + nexus bridge: gated by brain.memoryBridge.mode (T999 · T9425)
+  // mode='cli' (default): inject a CLI directive so agents query brain.db live
+  // mode='file': legacy @-inject of auto-generated markdown files (backcompat)
+  // mode='disabled': suppress BRAIN-driven AGENTS.md augmentation entirely
+  const bridgeMode = await resolveBridgeMode(projectRoot);
+  if (bridgeMode === 'file') {
+    const memoryBridgePath = join(projectRoot, '.cleo', 'memory-bridge.md');
+    if (existsSync(memoryBridgePath)) {
+      lines.push('@.cleo/memory-bridge.md');
+    }
+
+    const nexusBridgePath = join(projectRoot, '.cleo', 'nexus-bridge.md');
+    if (existsSync(nexusBridgePath)) {
+      lines.push('@.cleo/nexus-bridge.md');
+    }
+  } else if (bridgeMode === 'cli') {
+    // cli mode: inject a directive instructing agents to query live context.
+    //
+    // gh#1373: the directive used to read `cleo memory digest --brief`.
+    // `digest` declares no `--brief` — its flags are `--hygiene`, `--limit`,
+    // `--json` — and citty parses non-strictly, so the flag was absorbed and
+    // discarded. The command still produced a digest because a digest is what
+    // it does by default, which is precisely why nothing ever reported it:
+    // this line wrote a nonexistent flag into the AGENTS.md of every project
+    // using cli bridge mode, and the output looked correct every time.
+    lines.push('# Run: cleo memory digest');
+  }
+  // 'disabled' mode: no bridge injection at all (T9425).
+
+  // Contributor project warning (ADR-029): inject dev-channel guidance when
+  // this project IS the CLEO source repo, so agents use cleo-dev not @latest.
+  const contributorBlock = buildContributorInjectionBlock(projectRoot);
+  if (contributorBlock) {
+    lines.push(contributorBlock);
+  }
+
+  return lines.join('\n');
+}
+
+/**
  * Full injection refresh: strip legacy blocks, inject CAAMP content,
  * install global template, create hub.
  *
@@ -318,9 +373,8 @@ export async function stripGitNexusBlocks(filePath: string): Promise<boolean> {
  *   AGENTS.md -> @~/.agents/AGENTS.md + @.cleo/project-context.json + @.cleo/memory-bridge.md + @.cleo/nexus-bridge.md
  *
  * In `upgrade` mode (T13409) the files the project owns are refreshed only
- * inside an existing CAAMP block (references in a git-tracked file, embedded
- * otherwise; `injection.delivery` overrides), a file without markers is left alone, an
- * absent provider file is not created, the existing `~/.agents/AGENTS.md` hub is
+ * inside an existing CAAMP block ({@link projectLinkPolicy} picks the form), a
+ * file without markers is left alone, an absent provider file is not created, the existing `~/.agents/AGENTS.md` hub is
  * never rewritten, and every changed file is backed up through `options.journal`.
  *
  * @param projectRoot - Absolute project root.
@@ -392,50 +446,7 @@ export async function ensureInjection(
   // Step 2: Inject CLEO protocol content into AGENTS.md itself
   // Project AGENTS.md references the global hub, which loads CLEO-INJECTION.md
   const agentsMdPath = join(projectRoot, 'AGENTS.md');
-  const agentsMdLines = ['@~/.agents/AGENTS.md'];
-
-  const projectContextPath = join(projectRoot, '.cleo', 'project-context.json');
-  if (existsSync(projectContextPath)) {
-    agentsMdLines.push('@.cleo/project-context.json');
-  }
-
-  // Memory bridge + nexus bridge: gated by brain.memoryBridge.mode (T999 · T9425)
-  // mode='cli' (default): inject a CLI directive so agents query brain.db live
-  // mode='file': legacy @-inject of auto-generated markdown files (backcompat)
-  // mode='disabled': suppress BRAIN-driven AGENTS.md augmentation entirely
-  const bridgeMode = await resolveBridgeMode(projectRoot);
-  if (bridgeMode === 'file') {
-    const memoryBridgePath = join(projectRoot, '.cleo', 'memory-bridge.md');
-    if (existsSync(memoryBridgePath)) {
-      agentsMdLines.push('@.cleo/memory-bridge.md');
-    }
-
-    const nexusBridgePath = join(projectRoot, '.cleo', 'nexus-bridge.md');
-    if (existsSync(nexusBridgePath)) {
-      agentsMdLines.push('@.cleo/nexus-bridge.md');
-    }
-  } else if (bridgeMode === 'cli') {
-    // cli mode: inject a directive instructing agents to query live context.
-    //
-    // gh#1373: the directive used to read `cleo memory digest --brief`.
-    // `digest` declares no `--brief` — its flags are `--hygiene`, `--limit`,
-    // `--json` — and citty parses non-strictly, so the flag was absorbed and
-    // discarded. The command still produced a digest because a digest is what
-    // it does by default, which is precisely why nothing ever reported it:
-    // this line wrote a nonexistent flag into the AGENTS.md of every project
-    // using cli bridge mode, and the output looked correct every time.
-    agentsMdLines.push('# Run: cleo memory digest');
-  }
-  // 'disabled' mode: no bridge injection at all (T9425).
-
-  // Contributor project warning (ADR-029): inject dev-channel guidance when
-  // this project IS the CLEO source repo, so agents use cleo-dev not @latest.
-  const contributorBlock = buildContributorInjectionBlock(projectRoot);
-  if (contributorBlock) {
-    agentsMdLines.push(contributorBlock);
-  }
-
-  const agentsMdContent = agentsMdLines.join('\n');
+  const agentsMdContent = await projectInstructionReference(projectRoot);
 
   // Step 3: Install CLEO-INJECTION.md to global templates dir
   const content = getInjectionTemplateContent();
@@ -660,6 +671,44 @@ async function injectReferences(
   return { action: 'repaired', path: input.agentsMdPath, details: actions.join('; ') };
 }
 
+/**
+ * Whether every installed harness that cannot follow `@path` links holds the
+ * current protocol in its global file. Then a project file needs no copy of its
+ * own (T16507). False when that cannot be checked.
+ */
+export async function globalFilesDeliver(): Promise<boolean> {
+  try {
+    const { checkGlobalInstructionStaleness, getInstalledProviders } = await import(
+      '@cleocode/caamp'
+    );
+    const installed = getInstalledProviders();
+    const providers = installed.filter((provider) => provider.instructionDelivery !== 'link');
+    const { files } = await checkGlobalInstructionStaleness({ providers });
+    return installed.length > 0 && files.every((file) => file.state === 'current');
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Which block form a project's files take: links when `injection.delivery`
+ * says so, for a git-tracked file (no machine path in the repository, T13489),
+ * and wherever the global files already deliver the protocol; else a copy.
+ *
+ * @param projectRoot - Absolute project root.
+ * @param delivered - {@link globalFilesDeliver}, when the caller already knows it.
+ * @returns A predicate over the project's instruction files.
+ */
+export async function projectLinkPolicy(
+  projectRoot: string,
+  delivered?: boolean,
+): Promise<(path: string) => boolean> {
+  const optIn = readDeliveryOptIn(projectRoot);
+  if (optIn !== null) return () => optIn === 'reference';
+  const everywhere = delivered ?? (await globalFilesDeliver());
+  return (path) => everywhere || isGitTracked(projectRoot, path);
+}
+
 /** Inputs to {@link refreshManagedProjectFiles}. */
 interface ManagedRefreshInput {
   agentsMdPath: string;
@@ -675,9 +724,8 @@ interface ManagedRefreshInput {
  * Upgrade-mode refresh of the project's instruction files (T13409).
  *
  * Each existing file is rewritten only inside its CAAMP block: `@path`
- * references for a git-tracked file (no machine paths in the repository), the
- * self-contained (embedded) delivery for an untracked one, unless
- * `.cleo/config.json` sets `injection.delivery`. Legacy `CLEO:START` blocks (CLEO-managed)
+ * references or the self-contained (embedded) delivery, as
+ * {@link projectLinkPolicy} decides. Legacy `CLEO:START` blocks (CLEO-managed)
  * are dropped. User text outside the markers, including the user's own `@path`
  * lines, is byte-identical; a file without markers is skipped, an absent
  * provider file is not created, and a changed file is backed up first.
@@ -691,7 +739,7 @@ async function refreshManagedProjectFiles(
   const { parseCaampBlocks, reconcile, resolveInstructionDelivery } = caamp;
   // Loaded lazily: injection.ts is on the startup path of read commands (gate 39).
   const { writeIfChanged } = await import('./scaffold/upgrade-file-journal.js');
-  const optIn = readDeliveryOptIn(projectRoot);
+  const linked = await projectLinkPolicy(projectRoot);
   const { actions, journal } = input;
 
   /** Block body for an existing file, or null when the file is left alone. */
@@ -702,7 +750,7 @@ async function refreshManagedProjectFiles(
     createWhenAbsent: boolean,
   ): Promise<string | null> => {
     const name = basename(path);
-    const useReference = optIn !== null ? optIn === 'reference' : isGitTracked(projectRoot, path);
+    const useReference = linked(path);
     if (!existsSync(path)) {
       if (!createWhenAbsent) return null;
       const body = useReference ? reference : await embedded();
@@ -718,9 +766,6 @@ async function refreshManagedProjectFiles(
       actions.push(`${name} (no CAAMP markers; left unchanged)`);
       return null;
     }
-    // T13489: a git-tracked file keeps `@path` references — an embedded block
-    // writes this machine's absolute paths into the repository. An untracked
-    // file gets the self-contained delivery. `injection.delivery` overrides both.
     const body = useReference ? reference : await embedded();
     if (body === null) {
       actions.push(`${name} (embedded delivery unresolved; left unchanged)`);
@@ -868,7 +913,7 @@ const STALE_BLOCK_FIX = 'cleo doctor --fix';
  * protocol; once its source moves on, the copy is a second, older protocol
  * version loaded beside the current one. Empty for a reference-only block.
  */
-function staleEmbeddedSources(content: string): string[] {
+export function staleEmbeddedSources(content: string): string[] {
   const stale: string[] = [];
   const blocks = content.match(/<!-- CAAMP:START -->[\s\S]*?<!-- CAAMP:END -->/g) ?? [];
   for (const block of blocks) {
@@ -1225,6 +1270,24 @@ export function describeInstructionRefresh(result: GlobalInstructionSyncResult):
   if (result.receiptId) {
     changed.push(`undo: cleo doctor global-delivery --undo ${result.receiptId}`);
   }
+  return { changed, attention };
+}
+
+/**
+ * Give every harness found on this computer CLEO's instructions and skills, for
+ * the setup step the user just agreed to. A harness without an instruction file
+ * gets one; text of the user's own stays as it is.
+ *
+ * @returns Changed files, and the ones left for the user with the reason.
+ * @task T16507
+ */
+export async function setUpEveryHarness(): Promise<{ changed: string[]; attention: string[] }> {
+  const { syncGlobalInstructions } = await import('@cleocode/caamp');
+  const { changed, attention } = describeInstructionRefresh(
+    await syncGlobalInstructions({ userRequested: true, keepLegacyBlocks: true }),
+  );
+  const { initCoreSkills } = await import('./init.js');
+  await initCoreSkills(changed, attention);
   return { changed, attention };
 }
 

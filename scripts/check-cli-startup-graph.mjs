@@ -683,7 +683,8 @@ export const PROBES = Object.freeze([
     // T14876: +2 for the stuck_processes check: doctor/stuck-processes.js and the
     // ps reader it shares with `cleo doctor system`, doctor/system-health.js.
     // T15187: +1 for store/schema/column-transforms.js, split out so that Nexus can use the merge rules without Drizzle.
-    maxModules: 1024,
+    // T16507: +1 for the instruction files of registered projects, system/project-instructions.js.
+    maxModules: 1025,
     maxRssMb: 310,
   },
   {
