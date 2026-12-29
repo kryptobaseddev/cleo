@@ -35,7 +35,7 @@ export const doctorSyncJournalCommand = defineCommand({
       type: 'boolean',
       description:
         'Seal pending captures, emit I/U/D repair ops for every row of each suspect table in a ' +
-        'repair frame, seal them, verify (clean rescan, ledger equals count) and clear the ' +
+        'repair frame, seal them, verify (clean rescan, row counter set to the count) and clear the ' +
         'suspect mark. Opens the store like any cleo command, so pending migrations are applied',
     },
     scope: {

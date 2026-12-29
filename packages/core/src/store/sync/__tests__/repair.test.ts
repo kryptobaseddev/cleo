@@ -339,14 +339,19 @@ describe('the suspect key clears only after verification (T12987)', () => {
     expect(suspect(db)).not.toContain('tasks_release_changes');
   });
 
-  it('a ledger that disagrees with the count keeps the table suspect', async () => {
+  it('one repair sets a drifted ledger to the verified rows, reports it and clears the table (T15709)', async () => {
     const db = await baselinedStore();
     db.exec("UPDATE _sync_ledger SET live = live + 5 WHERE tbl = 'tasks_tasks'");
+    uncaptured(db, "DELETE FROM tasks_tasks WHERE id = 'T2'");
     markSuspect(db, 'project', ['tasks_tasks']);
     const r = repair(db);
-    expect(r.tables[0]?.cleared).toBe(false);
-    expect(r.tables[0]?.reason).toMatch(/ledger 7 differs from count 2/);
-    expect(suspect(db)).toContain('tasks_tasks');
+    // The orphan's delete still travels; its seal took one off the drifted 7.
+    expect(repairOps(db).map((o) => [o.o, o.u])).toContainEqual(['D', 'uid-T2']);
+    expect(r.tables[0]).toMatchObject({ ledger: { from: 6, to: 1 }, cleared: true, reason: null });
+    expect(ledger(db, 'tasks_tasks')?.live).toBe(1);
+    expect(suspect(db)).toEqual([]);
+    // Converged: nothing is suspect, so a second run compares no table.
+    expect(repair(db).tables).toEqual([]);
   });
 
   it('a dry run writes, seals and clears nothing', async () => {

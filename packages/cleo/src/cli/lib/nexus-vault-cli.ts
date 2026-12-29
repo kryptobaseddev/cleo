@@ -36,6 +36,7 @@ import { shellQuote } from '@cleocode/core/lib/shell-quote';
 import { describeSyncDisabled } from '@cleocode/core/store/sync/disable.js';
 import { failNexus, nexusApiUrlArg } from './nexus-account-cli.js';
 import { runCloudRead, stringArg } from './nexus-cloud-cli.js';
+import { confirmSignedOut, tellSignedOutCheck } from './signed-out-cli.js';
 import { terminalSafe } from './terminal-safe.js';
 
 /** Parsed citty args. */
@@ -276,6 +277,8 @@ async function runCloudRestoreLike(
         ...common(args, operation),
         mode,
         force: args['force'] === true,
+        confirmSignedOut: confirmSignedOut(args['accept-signed-out-devices'] === true),
+        onSignedOutCheck: tellSignedOutCheck,
         ...(mode === 'restore' && checkpointId !== undefined ? { checkpointId } : {}),
         ...(mode === 'restore' && projectId !== undefined ? { projectId } : {}),
         ...(mode === 'restore' && into !== undefined ? { into } : {}),
@@ -325,8 +328,12 @@ export function cloudRestoreSummary(r: CloudRestoreResult): string {
     : carried
       ? `; this copy now has its own replica ${r.replica.current} (${r.replica.reason}: it carried ${r.replica.retired} ${carried})`
       : `; replica ${r.replica.retired} retired → ${r.replica.current}`;
+  const newer = r.newerChanges ? `; ${r.newerChanges} newer change(s) applied` : '';
+  const behind = r.warnings.some((w) => w.code === 'W_NEXUS_VAULT_JOURNAL_UNREAD')
+    ? ' This copy is NOT current yet: see the warning above.'
+    : '';
   const next = r.next ? ` Next: ${r.next.command}` : '';
-  return `Restored ${r.scope} snapshot ${r.snapshot?.checkpointId} into ${r.target}: ${r.tables} table(s) verified by count and hash${backup}${replica}.${next}`;
+  return `Restored ${r.scope} snapshot ${r.snapshot?.checkpointId} into ${r.target}: ${r.tables} table(s) verified by count and hash${backup}${replica}${newer}.${behind}${next}`;
 }
 
 /**

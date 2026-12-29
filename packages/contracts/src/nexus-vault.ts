@@ -363,6 +363,12 @@ export interface CloudRestoreResult {
     current: string;
     reason: 'vault-restore' | 'file-identity' | 'foreign-device' | null;
   } | null;
+  /**
+   * Changes newer than the snapshot that the restore read from the change journal and applied
+   * (T16325). Absent when there were none, or when sync is off here. A
+   * `W_NEXUS_VAULT_JOURNAL_UNREAD` warning says the copy is still behind.
+   */
+  newerChanges?: number;
   warnings: CloudWarning[];
   /**
    * The step that makes a project restored into another directory usable: the

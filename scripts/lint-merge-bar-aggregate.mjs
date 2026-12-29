@@ -98,6 +98,14 @@ const GATED_WORKFLOWS = [
   },
 ];
 
+/**
+ * Jobs that only report and never fail, so the aggregate must not wait for
+ * them (T16270): each `needs:` hop queues once more behind every PR's jobs.
+ */
+const REPORT_ONLY_JOBS = {
+  'flaky-quarantine': 'files issues on main; a `gh` error is a warning (T13145)',
+};
+
 /** Workflows whose own check is a required context in branch protection. */
 const REQUIRED_CONTEXT_WORKFLOWS = ['.github/workflows/ci.yml'];
 
@@ -215,7 +223,9 @@ function validateWorkflow(entry) {
   const siblings = jobIds.filter((j) => j !== aggId);
   const declaredNeeds = normalizeNeeds(aggJob.needs);
 
-  const missing = siblings.filter((s) => !declaredNeeds.includes(s));
+  const missing = siblings.filter(
+    (s) => !declaredNeeds.includes(s) && !Object.hasOwn(REPORT_ONLY_JOBS, s),
+  );
   for (const m of missing) {
     violations.push(
       `aggregate job '${aggId}' does not 'needs:' sibling job '${m}' — every job must gate the merge bar`,
