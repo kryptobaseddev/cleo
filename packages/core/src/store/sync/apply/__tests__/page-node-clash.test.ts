@@ -5,19 +5,27 @@
  * @task T16251
  */
 
+import { randomUUID } from 'node:crypto';
+import { mkdirSync } from 'node:fs';
+import { join } from 'node:path';
 import { describe, expect, it } from 'vitest';
+import { getDualScopeNativeDb, openDualScopeDbAtPath } from '../../../dual-scope-db.js';
+import { applyStagedTxns } from '../applier.js';
 import {
   addChild,
   all,
   converged,
   type Device,
   device,
+  dir,
   newStream,
   published,
   push,
   quiet,
+  STREAM,
   settled,
   shared,
+  stage,
   state,
   sync,
   write,
@@ -137,6 +145,60 @@ describe('devices that derive the same page node (T16251)', () => {
     quiet(devices);
     oneNode(devices, 'session:x');
   });
+});
+
+it('a copy that captures but never seals still takes every change (T16452)', async () => {
+  const uids = new Set<unknown>();
+  let stuck = 0;
+  for (const [run, names] of (
+    [
+      ['a', 'b'],
+      ['b', 'a'],
+    ] as const
+  ).entries()) {
+    newStream();
+    const [holder, other] = [
+      await device(names[0], names[0] + run),
+      await device(names[1], names[1] + run),
+    ];
+    for (const [d, name] of [
+      [holder, names[0]],
+      [other, names[1]],
+    ] as const) {
+      write(d, node('session:x', `from ${name}`, name === 'a' ? 0 : 1));
+    }
+    sync(holder);
+    push(other);
+    // As the merged state of a reconcile is opened: a copy of a store, bound to no replica.
+    for (const [i, seal] of [undefined, () => {}].entries()) {
+      const root = join(dir, `copy-${run}-${i}`);
+      mkdirSync(root);
+      const path = join(root, 'cleo.db');
+      holder.db.exec(`VACUUM INTO '${path}'`);
+      const handle = await openDualScopeDbAtPath('project', path, undefined, {
+        dedicated: true,
+        syncMode: 'off',
+      });
+      const db = getDualScopeNativeDb(handle);
+      const copy: Device = { db, id: randomUUID(), root, sent: new Set(), cursor: 1 };
+      stage(copy);
+      const out = applyStagedTxns(db, {
+        scope: 'project',
+        stream: STREAM,
+        replica: copy.id,
+        seal,
+      });
+      if (seal) stuck += out.deferred;
+      else {
+        expect(out.deferred).toBe(0);
+        oneNode([copy], 'session:x');
+        uids.add(nodes(copy)[0]?.uid);
+      }
+      handle.close();
+    }
+  }
+  expect(uids.size, 'either way the same node stays').toBe(1);
+  expect(stuck, 'the clash does leave a capture nothing seals').toBeGreaterThan(0);
 });
 
 describe('one number given out twice in the same second (T16251)', () => {
