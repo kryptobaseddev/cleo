@@ -110,7 +110,7 @@ jobs:
         run: |
           tree="$RUNNER_TEMP/joint"
           git fetch -q origin task/T16285-joint
-          git worktree add --detach "$tree" e31074f42f
+          git worktree add --detach "$tree" c1b72ac21d
           cp crates/worktree-napi/*.node "$tree/crates/worktree-napi/"
           cp -R packages/cant/napi "$tree/packages/cant/"
           cd "$tree"
