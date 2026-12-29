@@ -2061,6 +2061,24 @@
       "uid",
       "updated_at"
     ],
+    "tasks_saved_records": [
+      "agent",
+      "created_at",
+      "digest",
+      "id",
+      "kind",
+      "links_json",
+      "origin_json",
+      "parts_json",
+      "project_id",
+      "revision",
+      "session_id",
+      "source",
+      "supersedes",
+      "task_id",
+      "text",
+      "visibility"
+    ],
     "tasks_schema_meta": [
       "key",
       "value"
