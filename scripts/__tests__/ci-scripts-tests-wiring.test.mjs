@@ -42,6 +42,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { describe, expect, it } from 'vitest';
 import { parse as parseYaml } from 'yaml';
+import { gateParts } from '../lead-recovery-rehearsal.mjs';
 
 const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../..');
 const CI_YML = path.join(REPO_ROOT, '.github/workflows/ci.yml');
@@ -380,21 +381,45 @@ describe('T14367 — folded sub-minute gates still fail the required CI aggregat
 
 describe('T15656 — a red, skipped or missing Continuity Gate blocks the required CI aggregate', () => {
   const { jobs } = parseYaml(ci);
-  const gate = jobs['continuity-gate'];
+  const gate = jobs['continuity-parts'];
+  const verdict = jobs['continuity-gate'];
   const command = 'node scripts/lead-recovery-rehearsal.mjs --synthetic';
 
   it('is a job of its own on the shared build', () => {
-    expect(gate.name).toBe('Continuity Gate');
+    expect(gate.if).toContain("needs.changes.outputs.code == 'true'");
     expect(gate.needs).toEqual(['changes', 'build']);
     expect(gate['timeout-minutes']).toBe(20);
     expect(gate['continue-on-error']).toBeUndefined();
     const at = (text) => gate.steps.findIndex((step) => step.run?.includes(text));
     expect(at('build-output.tgz')).toBeGreaterThan(-1);
     expect(at('pnpm install --frozen-lockfile')).toBeGreaterThan(at('build-output.tgz'));
-    expect(gate.steps.at(-1).run).toBe(command);
+    expect(gate.steps.at(-1).run).toBe(command + ' --part ${{ matrix.part }}');
     expect(gate.steps.at(-1).if).toBeUndefined();
     expect(gate.steps.at(-1)['continue-on-error']).toBeUndefined();
     expect(ci.split(command)).toHaveLength(2);
+  });
+
+  it('runs every part, and is green only when all of them are (T16424)', () => {
+    expect(gate.strategy).toEqual({
+      'fail-fast': false,
+      matrix: { part: gateParts.map((_, index) => index + 1) },
+    });
+    expect(verdict.name).toBe('Continuity Gate');
+    expect(verdict.needs).toEqual(['changes', 'continuity-parts']);
+    // The same reasons to skip as the parts, and no others: a part that never ran turns it red.
+    expect(verdict.if).toBe('always() && ' + gate.if);
+    const [step, ...others] = verdict.steps;
+    expect(others).toEqual([]);
+    for (const [result, status] of [
+      ['success', 0],
+      ['failure', 1],
+      ['cancelled', 1],
+      ['skipped', 1],
+      ['', 1],
+    ]) {
+      const script = step.run.replace('${{ needs.continuity-parts.result }}', result);
+      expect(spawnSync('bash', ['-e', '-c', script]).status, result).toBe(status);
+    }
   });
 
   const code = { code: 'true', scripts: 'false', version_only: 'false', draft: 'false' };

@@ -1887,14 +1887,20 @@ jobs:
   # and every negative control must turn its check red. No scenario is skipped.
   # A job of its own: it takes about nine minutes. The `ci` aggregate fails on
   # a red gate and on one skipped without the reason in this `if`.
-  continuity-gate:
-    name: Continuity Gate
+  # T16424: the scenarios of the Continuity Gate, in parallel jobs.
+  continuity-parts:
+    name: Continuity Gate, part ${{ matrix.part }}
     needs: [ changes, build ]
     if: >-
       needs.changes.outputs.version_only != 'true' && needs.changes.outputs.draft != 'true' &&
       (needs.changes.outputs.code == 'true' || needs.changes.outputs.scripts == 'true')
     runs-on: ubuntu-latest
     timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        # One job per entry of gateParts in scripts/lead-recovery-rehearsal.mjs.
+        part: [1, 2, 3]
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
@@ -1923,7 +1929,20 @@ jobs:
         run: tar -xzf "$RUNNER_TEMP/build-output/build-output.tgz"
       - run: pnpm install --frozen-lockfile
       - name: "Continuity Gate (T15656): agents resume and recover on the built CLI"
-        run: node scripts/lead-recovery-rehearsal.mjs --synthetic
+        run: node scripts/lead-recovery-rehearsal.mjs --synthetic --part ${{ matrix.part }}
+
+  # The one name the release and canary checks ask for: green only when every part is.
+  continuity-gate:
+    name: Continuity Gate
+    needs: [ changes, continuity-parts ]
+    if: >-
+      always() && needs.changes.outputs.version_only != 'true' && needs.changes.outputs.draft != 'true' &&
+      (needs.changes.outputs.code == 'true' || needs.changes.outputs.scripts == 'true')
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Every part passed
+        run: test "${{ needs.continuity-parts.result }}" = success
 
   changeset-lint:
     # T13281: every changeset must parse, even on runs that skip the shared

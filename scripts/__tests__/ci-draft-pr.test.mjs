@@ -25,6 +25,7 @@ const HEAVY = [
   // T14368: one job replaced Manual Write Sweep, both Canon Drift Checks and
   // the Docs SSoT Drift Gate.
   'post-build-checks',
+  'continuity-parts',
   'continuity-gate',
   'worktree-napi-gate',
   'cant-napi-gate',
