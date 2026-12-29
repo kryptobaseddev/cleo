@@ -432,10 +432,18 @@ describe('review hardening (#2253)', () => {
     rmSync(join(backupDir, `docs-bytes.json.${id}`));
     wipeKeepingBackups();
 
+    const dryRun = await restoreStoreSnapshot({
+      projectRoot: env.tempDir,
+      cwd: env.tempDir,
+      backupId: id,
+      dryRun: true,
+    });
+    expect(dryRun).toMatchObject({ partial: true, restored: false });
     const result = await restoreId(id);
 
     expect(result.restored).toBe(true);
     expect(result.partial).toBe(true);
+    expect(result.warnings).toEqual(dryRun.warnings);
     expect(result.warnings).toEqual([
       `docs-bytes.json.${id} is missing (the backup recorded docs bytes)`,
     ]);
@@ -473,7 +481,10 @@ describe('review hardening (#2253)', () => {
     writeFileSync(path, JSON.stringify({ ...meta, captureErrors }));
     for (const dryRun of [true, false]) {
       const result = await restoreStoreSnapshot({
-        projectRoot: env.tempDir, cwd: env.tempDir, backupId: id, dryRun,
+        projectRoot: env.tempDir,
+        cwd: env.tempDir,
+        backupId: id,
+        dryRun,
       });
       expect(result).toMatchObject({ partial: true, dryRun, restored: false, undo: null });
       expect(result.warnings).toEqual([
@@ -512,10 +523,11 @@ describe('review hardening (#2253)', () => {
 
     const undoId = String(result.undo).split(' ').pop() as string;
     resetDbState();
-    const undone = await restoreId(undoId);
+    const undone = await restoreBackupById(env.tempDir, { backupId: undoId, cwd: env.tempDir });
 
     expect(undone.restored).toBe(true);
-    expect(undone.docsBytes?.complete).toBe(true);
+    expect(undone.filesRestored).not.toContain('cleo.db');
+    expect(undone.store?.docsBytes?.complete).toBe(true);
     expect(existsSync(join(cleoDir, 'blobs', 'blobs', liveOnly))).toBe(true);
     expect(dbValues('blobs/manifest.db')).toEqual(['manifest:# in the backup\n', 'live row']);
   });

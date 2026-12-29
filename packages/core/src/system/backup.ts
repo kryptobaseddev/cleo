@@ -77,6 +77,7 @@ import { getLogger } from '../logger.js';
 import { resolveStoreCleoDir } from '../paths.js';
 import {
   applyBackupByteCap,
+  type BackupSidecar,
   formatBackupTimestamp,
   rotateBackupDir,
 } from '../store/backup-sidecar.js';
@@ -380,11 +381,12 @@ export async function createBackup(
   // Open the project store so getNativeDb returns its live handle. Best
   // effort: if it fails, the JSON files are still backed up. A dynamic import
   // keeps drizzle out of test suites that mock the store layer.
+  let openError: string | undefined;
   try {
     const { getDb } = await import('../store/sqlite.js');
     await getDb(projectRoot);
-  } catch {
-    // the store open failed: the sqlite target below is skipped
+  } catch (err) {
+    openError = err instanceof Error ? err.message : String(err);
   }
 
   /**
@@ -417,17 +419,14 @@ export async function createBackup(
     // source availability. The project-bound native handle is authoritative.
     // The store may legitimately not exist (a fresh project) — that is a
     // skip, not a failure. Existing-but-uncapturable is the failure.
-    const storePresent = existsSync(join(cleoDir, target.file));
+    const storePath = resolveDualScopeDbPath('project', projectRoot);
+    const storePresent = existsSync(storePath);
     try {
       let ok = false;
       for (let attempt = 1; ; attempt++) {
         try {
-          const native = target.getDb();
-          ok = safeSqliteSnapshot(
-            native,
-            join(backupDir, `${target.file}.${backupId}`),
-            join(cleoDir, target.file),
-          );
+          const native = openError === undefined ? target.getDb() : null;
+          ok = safeSqliteSnapshot(native, join(backupDir, `${target.file}.${backupId}`), storePath);
           break;
         } catch (err) {
           // Another writer published this id first: its backup stays, take the next id.
@@ -440,7 +439,7 @@ export async function createBackup(
       } else if (storePresent) {
         captureErrors.push({
           target: target.file,
-          error: 'no live store handle: the store open failed before the snapshot',
+          error: openError ?? 'no live store handle: the store open failed before the snapshot',
         });
       }
     } catch (err) {
@@ -1225,7 +1224,7 @@ export function restoreBackup(
 
 /** Result of {@link restoreBackupById}. */
 export interface BackupIdRestoreResult extends RestoreResult {
-  /** The store restore (`null` when the backup holds no store file). */
+  /** The store restore or refusal, null for legacy file-only backups. */
   store: StoreRestoreResult | null;
 }
 
@@ -1266,11 +1265,11 @@ export async function restoreBackupById(
         .find((p) => existsSync(p))
     : undefined;
   let store: StoreRestoreResult | null = null;
-  if (storeFile) {
+  const canonical = dir !== undefined && dir === dirs[0];
+  if (canonical || storeFile) {
     const { restoreStoreSnapshot } = await import('../store/restore-store.js');
     // A canonical backup goes by id, so its docs byte surfaces come back with
     // the store (T13708); a legacy-dir backup predates them.
-    const canonical = dir === dirs[0];
     store = await restoreStoreSnapshot({
       projectRoot,
       ...(canonical ? { backupId: params.backupId } : { snapshot: storeFile }),
@@ -1278,11 +1277,17 @@ export async function restoreBackupById(
       cwd: params.cwd,
     });
   }
+  if (store?.partial && !store.restored && dir) {
+    const meta = join(dir, `${params.backupId}.meta.json`);
+    const { timestamp } = JSON.parse(readFileSync(meta, 'utf-8')) as BackupSidecar;
+    return { backupId: params.backupId, timestamp, restored: false, filesRestored: [], store };
+  }
   const files = restoreBackup(projectRoot, { ...params, skipStoreFiles: true });
   return {
     ...files,
     restored: files.restored || store?.restored === true,
-    filesRestored: store?.restored ? ['cleo.db', ...files.filesRestored] : files.filesRestored,
+    filesRestored:
+      storeFile && store?.restored ? ['cleo.db', ...files.filesRestored] : files.filesRestored,
     store,
   };
 }
@@ -1303,7 +1308,7 @@ async function restoreGlobalBackupById(params: {
   const store = await restoreStoreSnapshot({
     scope: 'global',
     projectRoot: params.cwd,
-    snapshot: join(dir, `cleo.db.${params.backupId}`),
+    backupId: params.backupId,
     cwd: params.cwd,
   });
   const timestamp = (JSON.parse(readFileSync(meta, 'utf-8')) as { timestamp?: string }).timestamp;

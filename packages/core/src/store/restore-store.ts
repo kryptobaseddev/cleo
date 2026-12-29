@@ -76,6 +76,7 @@ import {
   docsDbsOpenElsewhere,
   hasDocsBytes,
   liveDocsDbLabels,
+  readRestoreMetadata,
   restoreDocsBytes,
 } from './docs-bytes-backup.js';
 import { resolveDualScopeDbPath } from './dual-scope-db.js';
@@ -182,23 +183,13 @@ function resolveSource(opts: StoreRestoreOptions, cleoDir: string): StoreRestore
     const file = STORE_LABELS.map((label) => join(dir, `${label}.${id}`)).find((p) =>
       existsSync(p),
     );
-    if (!file) {
-      // A docs-only backup (the undo of a restore onto a project with no live store).
-      if (hasDocsBytes(dir, id)) {
-        return {
-          kind: 'backup',
-          path: join(dir, `${DOCS_BYTES_SIDECAR_LABEL}.${id}`),
-          backupId: id,
-        };
-      }
-      // @sync-invariant none:input-shape the backup holds no store file
-      throw restoreError(
-        ExitCode.NOT_FOUND,
-        'E_RESTORE_SOURCE',
-        `backup ${id} holds no store file (${STORE_LABELS.map((l) => `${l}.${id}`).join(', ')})`,
-      );
-    }
-    return { kind: 'backup', path: file, backupId: id };
+    // Keep the metadata as the source of an incomplete backup for a diagnostic dry run.
+    const path =
+      file ??
+      (hasDocsBytes(dir, id)
+        ? join(dir, `${DOCS_BYTES_SIDECAR_LABEL}.${id}`)
+        : join(dir, `${id}.meta.json`));
+    return { kind: 'backup', path, backupId: id };
   }
   const named = resolve(opts.cwd, String(opts.snapshot));
   if (!existsSync(named) || !statSync(named).isFile()) {
@@ -509,6 +500,7 @@ function restoreDocsOnly(
   source: StoreRestoreSource,
   target: string,
   backupId: string,
+  docsWarnings: string[],
 ): StoreRestoreResult {
   const base = {
     scope: 'project' as const,
@@ -540,7 +532,7 @@ function restoreDocsOnly(
   }
   const docsBytes = restoreDocsBytes(cleoDir, sqliteDir, backupId);
   const warnings = [
-    ...docsBytesMetaWarnings(sqliteDir, backupId),
+    ...docsWarnings,
     ...(docsBytes?.failed.map((f) => `docs bytes not restored: ${f}`) ?? []),
   ];
   return {
@@ -589,12 +581,53 @@ export async function restoreStoreSnapshot(opts: StoreRestoreOptions): Promise<S
       : resolveDualScopeDbPath('global');
   const cleoDir = dirname(target);
   const source = resolveSource(opts, cleoDir);
-  if (
-    scope === 'project' &&
-    source.backupId !== null &&
-    basename(source.path).startsWith(`${DOCS_BYTES_SIDECAR_LABEL}.`)
-  ) {
-    return restoreDocsOnly(opts, source, target, source.backupId);
+  let docsWarnings: string[] = [];
+  if (source.backupId !== null) {
+    const id = source.backupId;
+    const meta = readRestoreMetadata(dirname(source.path), id);
+    if (!meta) {
+      // @sync-invariant none:local-only invalid local backup metadata, no files placed
+      throw restoreError(
+        ExitCode.FILE_ERROR,
+        'E_RESTORE_SOURCE',
+        `invalid backup metadata for ${id}`,
+      );
+    }
+    const docsOnly = basename(source.path) === `${DOCS_BYTES_SIDECAR_LABEL}.${id}`;
+    const undo =
+      docsOnly &&
+      scope === 'project' &&
+      id.startsWith('pre-restore-') &&
+      meta.type === 'pre-restore' &&
+      meta.files.length === 0;
+    const errors = meta.captureErrors ?? [];
+    const warnings = errors.map(({ target, error }) => `${target} was not captured: ${error}`);
+    if (
+      !undo &&
+      (docsOnly || basename(source.path) === `${id}.meta.json`) &&
+      !errors.some((e) => e.target === 'cleo.db')
+    ) {
+      warnings.push(`cleo.db is missing from backup ${id}`);
+    }
+    if (warnings.length) {
+      return {
+        scope,
+        target,
+        source,
+        dryRun: opts.dryRun === true,
+        restored: false,
+        partial: true,
+        warnings,
+        verification: { integrity: 'not checked: incomplete backup', tasks: 0, sizeBytes: 0 },
+        kept: null,
+        removedSidecars: [],
+        undo: null,
+      };
+    }
+    if (scope === 'project') {
+      docsWarnings = docsBytesMetaWarnings(dirname(source.path), id, meta);
+    }
+    if (undo) return restoreDocsOnly(opts, source, target, id, docsWarnings);
   }
   const live = existsSync(target) ? realpathSync(target) : target;
   if ([live, ...SIDECARS.map((x) => live + x)].includes(source.path)) {
@@ -610,6 +643,7 @@ export async function restoreStoreSnapshot(opts: StoreRestoreOptions): Promise<S
       target,
       source,
       verification: verifySnapshot(source.path, scope),
+      ...(docsWarnings.length > 0 ? { partial: true, warnings: docsWarnings } : {}),
       kept: null,
       removedSidecars: [],
       undo: null,
@@ -691,9 +725,7 @@ export async function restoreStoreSnapshot(opts: StoreRestoreOptions): Promise<S
     );
     const docsBytes = docsFrom !== null ? restoreDocsBytes(cleoDir, sqliteDir, docsFrom) : null;
     const warnings = [
-      ...(scope === 'project' && source.backupId !== null
-        ? docsBytesMetaWarnings(sqliteDir, source.backupId)
-        : []),
+      ...docsWarnings,
       ...(docsBytes?.failed.map((f) => `docs bytes not restored: ${f}`) ?? []),
     ];
     if (warnings.length > 0) {
