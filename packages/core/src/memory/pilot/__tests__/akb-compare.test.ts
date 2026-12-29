@@ -195,6 +195,7 @@ describe.each(SCOPES)('the finished export of the %s store', (scope) => {
     expect(state()).toEqual(before);
 
     expect(found).toMatchObject({ ok: true, unproven: [], disclosed: [], proof: { ok: true } });
+    expect(found.unended).toEqual([]);
     expect(found.find.flatMap(({ disclosed, outdated }) => [...disclosed, ...outdated])).toEqual(
       [],
     );
@@ -255,6 +256,55 @@ describe.each(SCOPES)('the finished export of the %s store', (scope) => {
     expect(JSON.stringify(found)).not.toContain(words);
   }, 120_000);
 });
+
+it.each(
+  SCOPES,
+)('names what was replaced without an end date in the %s store, apart from every fault', async (kind) => {
+  const storePath = join(mkdtempSync(join(root, 'copy-')), 'cleo.db');
+  for (const suffix of ['', '-wal']) {
+    const from = `${paths[kind]}${suffix}`;
+    if (existsSync(from)) copyFileSync(from, `${storePath}${suffix}`);
+  }
+  // Patterns and learnings have no column that names a successor.
+  const db = new DatabaseSync(storePath);
+  try {
+    const observe = db.prepare(
+      `INSERT INTO brain_observations (id, type, title, narrative, created_at, superseded_by)
+         VALUES (?, 'discovery', 'Half replaced', ?, ?, ?)`,
+    );
+    const decide = db.prepare(
+      `INSERT INTO brain_decisions
+         (id, type, decision, rationale, confidence, created_at, superseded_by)
+         VALUES (?, 'process', ?, 'synthetic', 'high', ?, ?)`,
+    );
+    const [older, newer] = ['2026-03-01 00:00:00', '2026-03-02 00:00:00'];
+    observe.run('O-half-new', 'the newer note', newer, null);
+    observe.run('O-half-old', 'the older note', older, 'O-half-new');
+    observe.run('O-half-lost', 'its successor is gone', older, 'O-half-gone');
+    decide.run('D-half-new', 'the newer choice', newer, null);
+    decide.run('D-half-old', 'the older choice', older, 'D-half-new');
+  } finally {
+    db.close();
+  }
+  const file = join(home, 'akb-pilot', `half-${kind}.akb`);
+  const scope = scopeOf(kind);
+  await exportMemoryToAkb({ backend: 'akb', storePath, scope, file, device: DEVICE });
+  const questions = questionsFor(kind);
+  const added = ['O-half-new', 'O-half-old', 'O-half-lost', 'D-half-new', 'D-half-old'];
+  const fetch = [...questions.fetch, ...added];
+  const ask = { backend: 'akb', storePath, scope, file } as const;
+  const found = await compareMemoryAkb({ ...ask, questions: { ...questions, fetch } });
+  // CLEO goes by the successor of a decision, so there both agree.
+  expect(found.unended).toEqual(['observation:O-half-old', 'observation:O-half-lost']);
+  expect(found).toMatchObject({ ok: false, unproven: [], disclosed: [], proof: { ok: true } });
+  expect(found.find.flatMap(({ disclosed, outdated }) => [...disclosed, ...outdated])).toEqual([]);
+  expect(found.index.differing).toEqual([]);
+  for (const tallies of [found.fetch, found.fetchThroughPlan, found.neighbours, found.trace]) {
+    expect(faultsOf(tallies)).toEqual({});
+  }
+  // Without them nothing is wrong.
+  expect(await compareMemoryAkb({ ...ask, questions })).toMatchObject({ ok: true, unended: [] });
+}, 120_000);
 
 it('counts an index that AKB puts aside', async () => {
   const file = join(home, 'akb-pilot', 'refused.akb');
