@@ -194,16 +194,27 @@ describe('saveState', () => {
     ]);
   });
 
-  it('writes no part into the pinned project when the environment names one', async () => {
-    vi.stubEnv('CLEO_ROOT', root);
-    const saved = await saveState({
-      project: root,
-      agent: 'lead',
-      text: 'whole',
-      parts: [{ project: other, text: 'for two' }],
-    });
-    expect(saved.parts?.[0]).toMatchObject({ text: 'for two', error: expect.any(String) });
+  it('writes no part anywhere when the environment is bound to one project', async () => {
+    const save = () =>
+      saveState({
+        project: root,
+        agent: 'lead',
+        text: 'whole',
+        parts: [{ project: other, text: 'for two' }],
+      });
+    for (const [key, value] of [
+      ['CLEO_ROOT', root],
+      ['CLEO_PROJECT_ROOT', root],
+      ['CLEO_DIR', join(root, '.cleo')],
+    ] as const) {
+      vi.stubEnv(key, value);
+      expect((await save()).parts).toEqual([
+        { project: other, text: 'for two', error: expect.stringContaining('bound to the store') },
+      ]);
+      vi.stubEnv(key, undefined);
+    }
     expect(await listSavedStates(root)).toHaveLength(1);
+    expect(await listSavedStates(other)).toEqual([]);
   });
 
   it('refuses a project other than the one the environment is bound to', async () => {

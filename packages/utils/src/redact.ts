@@ -373,9 +373,10 @@ const WORD_CHAR = String.raw`(?!["'\x60](?:[)\]},;:.!?]*(?:\s|$)|[)\]}]*,["{[]))
  * a word may go on right after it), or a word.
  */
 const WRITTEN_PASSWORD_RE = new RegExp(
-  String.raw`(pass(?:word|wd|phrase)["'*\x60]*[ \t]*[:=]\**[ \t]*)` +
-    String.raw`(?!["'\x60]?\[REDACTED\]|(["'\x60])\2(?:[\s,;)\]}]|$))` +
-    String.raw`(?:(\\?["'\x60])(?:(?!\3)(?:\\.|[^\\\n]))+\3(?:\w(?:${WORD_CHAR})*)?|(?:${WORD_CHAR})+)`,
+  // The captured lookahead takes bold marks and blanks for good: giving one back would make it the value.
+  String.raw`(pass(?:word|wd|phrase)["'*\x60]*[ \t]*[:=](?=(\**[ \t]*))\2)` +
+    String.raw`(?!["'\x60]?\[REDACTED\]|(["'\x60])\3(?:[\s,;)\]}]|$))` +
+    String.raw`(?:(\\?["'\x60])(?:(?!\4)(?:\\.|[^\\\n]))+\4(?:\w(?:${WORD_CHAR})*)?|(?:${WORD_CHAR})+)`,
   'gi',
 );
 

@@ -18,6 +18,7 @@ import type {
   SavedStateOrigin,
   SavedStatePart,
   SaveStateInput,
+  SaveStatePart,
   SaveStateResult,
 } from '@cleocode/contracts';
 import { ExitCode } from '@cleocode/contracts/exit-codes.js';
@@ -202,6 +203,24 @@ function storeRoot(project: string): string {
   return root;
 }
 
+/** A part and the project it goes to, or why it cannot. */
+type PartTarget = SaveStatePart & { root?: string; error?: unknown };
+
+/** Find the project of a part, by the same check as the main save. Writes nothing. */
+async function partTarget(part: SaveStatePart): Promise<PartTarget> {
+  try {
+    const path = isAbsolute(part.project)
+      ? part.project
+      : await (await import('../nexus/query.js')).resolveProjectPath(part.project);
+    const root = storeRoot(path);
+    if (realpathSync(root) === realpathSync(path)) return { ...part, root };
+    // @sync-invariant none:input-shape a directory inside a project is not that project's name
+    throw new CleoError(ExitCode.NOT_FOUND, `${path} is not the root of a CLEO project`);
+  } catch (error) {
+    return { ...part, error };
+  }
+}
+
 interface Entry {
   agent: string;
   sessionId: string | null;
@@ -317,38 +336,29 @@ async function writeState(root: string, entry: Entry) {
   }
 }
 
-/** The root of another project, refused when the environment pins every path to one project. */
-async function otherRoot(project: string): Promise<string> {
-  const path = isAbsolute(project)
-    ? project
-    : await (await import('../nexus/query.js')).resolveProjectPath(project);
-  const store = resolveDualScopeDbPath('project', path);
-  if (!existsSync(store) || realpathSync(dirname(dirname(store))) !== realpathSync(path)) {
-    // @sync-invariant none:input-shape the part must never land in another project's store
-    throw new CleoError(ExitCode.NOT_FOUND, `No CLEO store reachable at ${path}`);
-  }
-  return path;
-}
-
-/** Store one part in its own project. What cannot go there is kept whole in the main save. */
+/**
+ * Store one part in its own project. What cannot go there is kept whole in the main save.
+ *
+ * @param from - Identity of the saving project. Two projects may share a display name.
+ */
 async function writePart(
-  part: { project: string; text: string; task?: string },
-  /** Identity of the saving project. Two projects may share a display name. */
+  { project, root, error, ...part }: PartTarget,
   from: string,
   entry: Entry,
 ): Promise<SavedStatePart> {
   try {
-    const { id, masked } = await writeState(await otherRoot(part.project), {
+    if (root === undefined) throw error;
+    const { id, masked } = await writeState(root, {
       ...entry,
       source: `from:${from}:${entry.source}`,
       text: part.text,
       task: part.task,
     });
-    return { project: part.project, id, read: savedStateRead(id), ...(masked && { masked }) };
-  } catch (error) {
+    return { project, id, read: savedStateRead(id), ...(masked && { masked }) };
+  } catch (reason) {
     const text = redactWrittenText(part.text);
     const masked = text !== part.text;
-    return { project: part.project, text, error: messageOf(error), ...(masked && { masked }) };
+    return { project, text, error: messageOf(reason), ...(masked && { masked }) };
   }
 }
 
@@ -426,10 +436,12 @@ export async function saveState(input: SaveStateInput): Promise<SaveStateResult>
     text: input.text,
     task: input.task?.trim() || undefined,
   };
+  // Every target is checked before the first part is written.
+  const targets = await Promise.all(parts.map(partTarget));
   const placed: SavedStatePart[] = [];
   const project = getProjectDisplayName(root);
   const from = readDeclaredProjectIdentity(root)?.projectId ?? computeStableProjectHash(root);
-  for (const part of parts) placed.push(await writePart(part, from, entry));
+  for (const target of targets) placed.push(await writePart(target, from, entry));
   const { unknown, replaced, ...written } = await writeState(root, { ...entry, parts: placed });
   return {
     ...written,
