@@ -56,14 +56,18 @@ const SEAL_PASSES = 8;
 /** `_sync_meta` key set while push is paused for a clock ahead of the server's (`cleo doctor`). */
 export const CLOCK_AHEAD_KEY = 'sync.clock_ahead';
 
+/** `_sync_meta` key set while the server takes no changes of this stream because sync was stopped. */
+const STOPPED_KEY = 'sync.stopped';
+
 /**
  * Uploads one persisted segment; resolves with the server's seq, `duplicate` when it was stored already, or with
- * `planRefused`: the server takes nothing new until the workspace has a plan.
+ * `refused`: the server takes nothing new, because the workspace has no plan or sync was stopped.
  */
 export type SegmentUploader = (
   segment: PersistedSegment,
 ) => Promise<
-  { readonly seq: number; readonly duplicate: boolean } | { readonly planRefused: string }
+  | { readonly seq: number; readonly duplicate: boolean }
+  | { readonly refused: string; readonly kind: 'plan' | 'stopped' }
 >;
 
 /** Options for {@link pushStream}. */
@@ -109,7 +113,9 @@ export interface PushStreamOptions {
  * - `reconcile-pending`: the store rebound at open and has not reconciled
  *   against the stream yet (§1.5 N7, T13335);
  * - `plan`: the server takes no new changes without a running plan. Segments
- *   before the refusal may be stored; the rest stay unsent.
+ *   before the refusal may be stored; the rest stay unsent;
+ * - `stopped`: sync of the project was stopped, or the project is moving or
+ *   has moved to readable sync (T16459). As with `plan`, the rest stay unsent.
  */
 export type PushRefusal =
   | 'schema-missing'
@@ -118,7 +124,8 @@ export type PushRefusal =
   | 'genesis-pending'
   | 'store-behind'
   | 'reconcile-pending'
-  | 'plan';
+  | 'plan'
+  | 'stopped';
 
 /** What {@link pushStream} did. */
 export interface PushStreamReport {
@@ -154,7 +161,23 @@ const empty = (stream: string, fields: Partial<PushStreamReport>): PushStreamRep
   ...fields,
 });
 
-/** Set or clear {@link CLOCK_AHEAD_KEY}. */
+/**
+ * Since when the server takes no changes of this store because sync was
+ * stopped, and why, or null (T16459). Read-only.
+ *
+ * @param db - The store.
+ * @returns The stop the last push met.
+ */
+export function readSyncStop(
+  db: DatabaseSync,
+): { readonly since: string; readonly message: string } | null {
+  if (!hasTable(db, '_sync_meta')) return null;
+  const row = db.prepare('SELECT value FROM _sync_meta WHERE key = ?').get(STOPPED_KEY) as
+    | { value: string }
+    | undefined;
+  return row ? (JSON.parse(row.value) as { since: string; message: string }) : null;
+}
+
 /** Set (or, with null, clear) one of push's `_sync_meta` keys. */
 function setPushMeta(db: DatabaseSync, key: string, value: string | null, atIso: string): void {
   if (value === null) {
@@ -279,10 +302,14 @@ export async function pushStream(
   let lastServerSeq: number | null = null;
   for (const seg of unpushedSegments(db, o.stream, o.replica)) {
     const stored = await o.upload(seg);
-    if ('planRefused' in stored) {
+    if ('refused' in stored) {
+      const { refused, kind } = stored;
+      const since = readSyncStop(db)?.since ?? atIso;
+      const stop = kind === 'stopped' ? JSON.stringify({ since, message: refused }) : null;
+      setPushMeta(db, STOPPED_KEY, stop, atIso);
       return empty(o.stream, {
-        refused: stored.planRefused,
-        refusedKind: 'plan',
+        refused,
+        refusedKind: kind,
         sealed,
         built,
         pushed,
@@ -302,5 +329,6 @@ export async function pushStream(
     if (stored.duplicate) duplicates += 1;
     lastServerSeq = stored.seq;
   }
+  setPushMeta(db, STOPPED_KEY, null, atIso);
   return empty(o.stream, { sealed, built, pushed, duplicates, lastServerSeq, held });
 }

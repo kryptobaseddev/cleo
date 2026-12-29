@@ -287,7 +287,8 @@ export interface CloudSyncStreamResult {
   streamId: string | null;
   /**
    * `synced`: pushed and pulled what was enabled; `disabled`: neither `sync.push` nor `sync.pull` is on;
-   * `paused`: push paused for a device clock ahead of the server's; `not-attached`: this machine has no
+   * `paused`: push paused for a device clock ahead of the server's, or while sync of the project is
+   * stopped on the server (see `refused`; T16459); `not-attached`: this machine has no
    * store on that stream; `refused`: a precondition or the server refused (see `refused`); `failed`: an
    * error stopped this stream (see `refused`); the other streams still synced.
    */
