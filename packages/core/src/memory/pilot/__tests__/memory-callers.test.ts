@@ -14,15 +14,16 @@
  *
  * What it cannot see: SQL whose table name is put together from parts, a command inside a
  * longer text, and a caller of one of these callers. What a caller only hands on is found
- * at its first step. Not searched, because it does not run in the product: tests, texts,
- * data, migrations, vendored code, and the scripts that build a package.
+ * at its first step. Not searched: generated files, and what does not run in the product,
+ * which is tests, texts, data, migrations, vendored code, and the scripts that build a package.
+ * A folder of memory modules stands on the list as one line, and covers all files in it.
  *
  * @task T16558
  * @epic T14723
  */
 
 import { execFileSync } from 'node:child_process';
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -44,6 +45,10 @@ const SHIPPED = [
     '**/*.json',
     '**/*.sql',
     '**/*.snapshot',
+    '**/generated/**',
+    '**/generated.*',
+    '**/*.generated.*',
+    '**/*.gen.ts',
     'packages/*/scripts/**',
     'packages/*/vitest*',
     'packages/caamp/docs/**',
@@ -154,37 +159,115 @@ function memoryCallers(root: string): string[] {
   for (const [file, lines] of source) {
     // The words of one request may stand on lines of their own.
     const text = lines.join('\n');
-    // What a file calls its own function says nothing.
-    const through = text.match(word)?.some((name) => !exported.get(name)?.includes(file));
+    // What a file calls its own function says nothing, unless another file exports that name
+    // too: then one of them may stand in front of the other.
+    const through = text
+      .match(word)
+      ?.some((name) => exported.get(name)?.some((exporter) => exporter !== file));
     if (through || BY_NAME.some((asked) => asked.test(text))) found.push(file);
   }
   return [...new Set(found)].sort();
 }
 
-const { changes, reads, names } = MEMORY_CALLERS;
-const listed = [...changes, ...reads, ...names];
+/** Files that write a carried table themselves. */
+function memoryWriters(root: string): string[] {
+  const tables = '(main\\.)?(' + [...CARRIED, 'attachments', 'attachment_refs'].join('|') + ')';
+  const drizzle = [...CARRIED.map(drizzleName), ...RENAMED].join('|');
+  const sql = '(INSERT (OR [A-Z]+ )?INTO|UPDATE|DELETE FROM) ' + tables + '\\b';
+  const calls = '\\.(insert|update|delete)\\((\\w+\\.)?(' + drizzle + ')\\)';
+  return filesWith(readSource(root), new RegExp(sql + '|' + calls));
+}
+
+type Callers = typeof MEMORY_CALLERS;
+const inFolder = ({ folders }: Callers, file: string): boolean =>
+  folders.some((folder) => file.startsWith(folder));
+
+/** What to do about each file that is found and not listed, or listed and not found. */
+function problems(root: string, callers: Callers): string[] {
+  const found = memoryCallers(root);
+  const writers = memoryWriters(root);
+  const files = [...callers.changes, ...callers.reads, ...callers.names];
+  const missing = found
+    .filter((file) => !files.includes(file) && !inFolder(callers, file))
+    .map((file) => {
+      const group = writers.includes(file)
+        ? 'changes'
+        : 'reads (or changes, if what it calls writes memory)';
+      return (
+        file +
+        ' uses memory. Add this line to memory-callers.ts, group ' +
+        group +
+        ":  '" +
+        file +
+        "',  The list exists so that somebody looks at every use of memory before memory gets " +
+        'a second backend.'
+      );
+    });
+  const stale = [...callers.folders, ...files]
+    .filter(
+      (path) =>
+        !found.some((file) => file === path || (path.endsWith('/') && file.startsWith(path))),
+    )
+    .map((path) =>
+      existsSync(join(root, path))
+        ? path + ' no longer uses memory. Take its line out of memory-callers.ts.'
+        : path +
+          ' was renamed or deleted. Change its line in memory-callers.ts to the new name, or take it out.',
+    );
+  return [...missing, ...stale];
+}
 
 describe('the map of every memory caller', () => {
   it('lists each shipped file that reads or changes memory, and no other', () => {
     expect(CARRIED).toHaveLength(21);
-    const found = memoryCallers(ROOT);
-    // Add a new file to memory-callers.ts, under what it does. Take out one that is gone.
-    expect({
-      notListed: found.filter((file) => !listed.includes(file)),
-      gone: listed.filter((file) => !found.includes(file)),
-    }).toEqual({ notListed: [], gone: [] });
-    expect(new Set(listed).size).toBe(listed.length);
+    const found = problems(ROOT, MEMORY_CALLERS);
+    expect(found, found.join('\n')).toEqual([]);
+    const { changes, reads, names } = MEMORY_CALLERS;
+    const files = [...changes, ...reads, ...names];
+    expect(new Set(files).size).toBe(files.length);
+    expect(files.filter((file) => inFolder(MEMORY_CALLERS, file))).toEqual([]);
   }, 60_000);
 
   it('lists no file as a reader that writes a carried table itself', () => {
-    const tables = '(main\\.)?(' + [...CARRIED, 'attachments', 'attachment_refs'].join('|') + ')';
-    const drizzle = [...CARRIED.map(drizzleName), ...RENAMED].join('|');
-    const sql = '(INSERT (OR [A-Z]+ )?INTO|UPDATE|DELETE FROM) ' + tables + '\\b';
-    const calls = '\\.(insert|update|delete)\\((\\w+\\.)?(' + drizzle + ')\\)';
-    const writers = filesWith(readSource(ROOT), new RegExp(sql + '|' + calls));
+    const writers = memoryWriters(ROOT);
     expect(writers.length).toBeGreaterThan(20);
-    expect(writers.filter((file) => !changes.includes(file))).toEqual([]);
+    const { changes } = MEMORY_CALLERS;
+    const others = writers.filter((file) => !inFolder(MEMORY_CALLERS, file));
+    expect(others.filter((file) => !changes.includes(file))).toEqual([]);
   }, 60_000);
+
+  it('says what to do about a new, a renamed and a former caller', () => {
+    const root = mkdtempSync(join(tmpdir(), 'memory-callers-'));
+    try {
+      const files = {
+        'packages/one/src/reads.ts': 'const db = await getBrainDb(root);',
+        'packages/one/src/writes.ts': "db.exec('DELETE FROM brain_attention');",
+        'packages/one/src/former.ts': 'export const nothing = 1;',
+        'packages/two/src/covered.ts': 'const db = await getBrainDb(root);',
+      };
+      for (const [file, text] of Object.entries(files)) {
+        mkdirSync(dirname(join(root, file)), { recursive: true });
+        writeFileSync(join(root, file), text + '\n');
+      }
+      const said = problems(root, {
+        folders: ['packages/two/src/', 'packages/three/src/'],
+        changes: ['packages/one/src/renamed.ts'],
+        reads: ['packages/one/src/former.ts'],
+        names: [],
+      });
+      expect(said).toEqual([
+        expect.stringContaining(
+          "group reads (or changes, if what it calls writes memory):  'packages/one/src/reads.ts',",
+        ),
+        expect.stringContaining("group changes:  'packages/one/src/writes.ts',"),
+        expect.stringContaining('packages/three/src/ was renamed or deleted.'),
+        expect.stringContaining('packages/one/src/renamed.ts was renamed or deleted.'),
+        expect.stringContaining('packages/one/src/former.ts no longer uses memory.'),
+      ]);
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
 
   it('finds an invented caller in each area, and nothing else', () => {
     const root = mkdtempSync(join(tmpdir(), 'memory-callers-'));
@@ -200,6 +283,12 @@ describe('the map of every memory caller', () => {
         [MEMORY + 'invented.ts']: ['export async function recallInvented() {}', false],
         'packages/one/src/calls.ts': ['await recallInvented();', true],
         [MEMORY + 'session-invented.ts']: ['const kept = await recallInvented();', true],
+        // Two files with one name for a function, where one stands in front of the other
+        [MEMORY + 'llm-kept.ts']: ['export async function keepAlike() {}', true],
+        [MEMORY + 'auto-kept.ts']: [
+          "export async function keepAlike() {\n  (await import('./llm-kept.js')).keepAlike();\n}",
+          true,
+        ],
         // Folders beside src
         'packages/four/extensions/hooks.ts': ['  spawn("cleo", [\n  "memory", "observe",', true],
         'packages/four/extensions/bridge.ts': ['await core.recallInvented(query);', true],
@@ -226,6 +315,7 @@ describe('the map of every memory caller', () => {
         'packages/one/src/other.ts': ["const words = ['tasks', 'brain_decisions_other'];", false],
         'packages/one/src/words.ts': ["const areas = ['tasks', 'docs', 'memory', 'check'];", false],
         'packages/one/src/field.ts': ['for (const attachment of mail.attachments) {}', false],
+        'packages/one/src/generated/sql.ts': ['SELECT 1 FROM brain_decisions', false],
         'packages/one/src/__tests__/sql.test.ts': ['SELECT 1 FROM brain_decisions', false],
       };
       for (const [file, [text]] of Object.entries(files)) {
