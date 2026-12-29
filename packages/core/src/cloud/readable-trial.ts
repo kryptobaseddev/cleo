@@ -47,10 +47,12 @@ import { sha256Hex } from './crypto.js';
 import type { FetchLike } from './http.js';
 import { type HandshakeCalls, syncRefusalOf } from './readable-sync.js';
 
-/** Pages held in memory at once, at most 4 MiB each. A larger store is read again for the rest. */
-const PAGES_PER_READING = 16;
-/** Readings in one run, enough for 60 GiB. A busy or larger store goes on in the next run. */
-const READINGS_PER_RUN = 1000;
+const LIMITS = {
+  /** Pages held in memory at once, at most 4 MiB each. A larger store is read again for the rest. */
+  pagesPerReading: 16,
+  /** Enough for 60 GiB. A busy or larger store goes on in the next run. */
+  readingsPerRun: 1000,
+};
 /** Page numbers found used in one run. A lost answer explains one; more means that the server is wrong. */
 const USED_NUMBERS_PER_RUN = 3;
 /** Files offered in one call. Their links end after 15 minutes. */
@@ -67,6 +69,8 @@ export interface TrialOptions {
   readonly isMine: UploadReadOptions['isMine'];
   /** Sends the bytes of a file to its link. */
   readonly fetch: FetchLike;
+  /** Tests shrink them. */
+  readonly limits?: { readonly pagesPerReading: number; readonly readingsPerRun: number };
 }
 
 /** What a trial found. */
@@ -146,8 +150,9 @@ export async function runReadableTrial(o: TrialOptions): Promise<TrialResult> {
 /** Send what the server does not have, until one reading fits what was sent. */
 async function sendPages(run: Run): Promise<UploadReading> {
   const { db, at, both, streams, calls, ask } = run;
+  const { pagesPerReading, readingsPerRun } = run.limits ?? LIMITS;
   let used = 0;
-  for (let readings = 0; readings < READINGS_PER_RUN; readings++) {
+  for (let readings = 0; readings < readingsPerRun; readings++) {
     forgetUnanswered(db, at);
     const before = sentBefore(db, at);
     const pages: UploadPage[] = [];
@@ -159,7 +164,7 @@ async function sendPages(run: Run): Promise<UploadReading> {
       isMine: run.isMine,
       before,
       onPage: (page) => {
-        if (pages.length < PAGES_PER_READING) pages.push(page);
+        if (pages.length < pagesPerReading) pages.push(page);
         else whole = false;
       },
     });

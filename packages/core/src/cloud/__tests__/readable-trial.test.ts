@@ -381,6 +381,14 @@ describe('a trial', () => {
     expect(server.rows.size).toBe(rows.size);
   });
 
+  it('stops at its limit of readings, and the next run goes on', async () => {
+    // One page at a time never gets past the first one, which every reading brings.
+    const limits = { pagesPerReading: 1, readingsPerRun: 3 };
+    await expect(trial({ limits })).rejects.toThrow(/this run sent its limit/);
+    expect(server.calls.filter((call) => call.startsWith('PUT'))).toHaveLength(3);
+    expect((await trial()).comparison.status).toBe('verified');
+  });
+
   it('gives up when the server calls every page number used', async () => {
     server.alwaysUsed = true;
     await expect(trial()).rejects.toMatchObject({ details: { reason: 'page-number-used' } });
