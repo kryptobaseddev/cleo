@@ -743,6 +743,7 @@ describe('the version step derives the tag and the candidate', () => {
     expect(run(`${VERSION}-rc.candidate.1`)).toEqual({ tag: 'candidate', rc: '' });
     expect(run(`${VERSION}-rc.candidate`)).toEqual({ tag: 'beta', rc: '' });
     expect(() => run(`${VERSION}-candidate.1`)).toThrow();
+    expect(() => run(`${VERSION}-hotfix.1`)).toThrow();
   });
   it('an unnumbered canary cannot fall through to latest', () => {
     expect(() => run(`${VERSION}-canary`)).toThrow();
