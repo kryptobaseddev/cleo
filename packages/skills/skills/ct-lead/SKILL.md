@@ -2,7 +2,7 @@
 name: ct-lead
 description: "Phase Lead orchestration playbook for spawning and supervising a parallel worker swarm in one wave. Use when spawned by ct-orchestrator with role=orchestrator to fan out N leaf workers in one `cleo orchestrate fanout` call, read worker completion messages on AgentMBX plus pipeline_manifest, await rollupWaveStatus convergence, and return ONE rolled-up contract string to the parent Orchestrator. Triggers: 'phase lead', 'wave lead', 'supervise wave', 'fan out workers', 'aggregate worker results', 'rollup wave', any task with role=orchestrator that is itself a child of another orchestrator. Implements ADR-070 hierarchical orchestration."
 metadata:
-  version: 1.25.0
+  version: 1.26.0
   tier: core
   install: harness
   covers:
@@ -36,6 +36,8 @@ Check `claimedTaskIdsAtEnd` in the last handoff. If the count exceeds the
 preview, follow the full last-session read. After another session ends,
 use the project handoff history. Check each task's current owner, status
 and dependencies before resuming it. A saved assignment grants no authority.
+`cleo session show <id>` prints `autoEnd` when an exit, a reaper or a sweep, not
+the lead, ended the session.
 If Cleo cannot confirm the exit, it retains the lead record for the reaper.
 Wait for a confirmed end before replacing that lead.
 
