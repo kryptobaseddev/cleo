@@ -117,7 +117,6 @@ import {
 } from './sync/capture.js';
 import { anySyncFlagOn, readSyncFlags } from './sync/flags.js';
 import { prepareRowIdentityUnderCapture } from './sync/identity-fill.js';
-import { syncMigrationHooks } from './sync/migration-hooks.js';
 import { auditScrubPending } from './sync/schema.js';
 import {
   ensureTriggerSuspendTable,
@@ -1093,6 +1092,8 @@ async function migrateScopeSchema(
   sync: { readonly mode: StoreSyncMode; readonly dbPath: string },
   execution?: OperationExecutionContext,
 ): Promise<void> {
+  // Only this pass needs the sealer behind the hooks: a store at head never loads it (T16413).
+  const { syncMigrationHooks } = await import('./sync/migration-hooks.js');
   execution?.assertActive();
   // S2 ruling (c): before any write, refuse a store that requires a newer
   // writer (sync capture on under a newer build).
