@@ -689,6 +689,15 @@ export interface SessionEndParams {
   /** With `stale`: end the selected sessions. Without it the call is a dry run. */
   apply?: boolean;
 }
+/** The instructions one end carries to the next session. */
+export type SessionEndInputs = Pick<SessionEndParams, 'note' | 'nextAction' | 'continuation'>;
+/** What `session.end` saves before it commits, so an end killed in between keeps its note. */
+export interface SessionEndSaved {
+  /** The instructions as given. */
+  inputs: SessionEndInputs;
+  /** When they were given, ISO-8601. Absent on an end saved before T16277. */
+  savedAt?: string;
+}
 /**
  * Why a session idle past the `stale` age was still kept (T14708): the
  * caller's own; a live claim lease; a live worker pid or agent lease; an
@@ -791,7 +800,10 @@ export interface SessionEndResult {
   seatReleased?: number;
   /** Registered jobs to re-arm in the next session, except those on hold (T15648). */
   rearm?: SessionEndRearmJob[];
-  /** Follow-up work that failed after the end committed (T15648). */
+  /**
+   * Follow-up work that failed after the end committed (T15648), and each mailbox left
+   * alone because nothing shows that it is this session's (T16293).
+   */
   warnings?: string[];
   /**
    * What became of the session's memory items (T15626); the session journal keeps

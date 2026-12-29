@@ -19,10 +19,12 @@ import type {
   Session,
   SessionContinuation,
   SessionCountFilter,
+  SessionEndInputs,
   SessionEndMailbox,
   SessionEndParams,
   SessionEndRearmJob,
   SessionEndResult,
+  SessionEndSaved,
   SessionEndStaleResult,
   SessionEndStep,
   SessionGcParams,
@@ -98,6 +100,7 @@ import {
   findNewestEndedSession,
   findSessionStartConflicts,
   hasActiveSession,
+  hasEndInputs,
   leadSessionFix,
   linkSessionSuccessor,
   readSessionEnd,
@@ -108,6 +111,7 @@ import {
   type SessionBindingSource,
   type SessionEndCommitted,
   type SessionStartConflicts,
+  savedSessionEndKey,
   sessionAdoptedEndMessage,
   sessionUnboundFix,
   sessionUnboundMessage,
@@ -1137,29 +1141,13 @@ export async function sessionEnd(
 }
 
 /** What {@link endResolvedSession} saves before it releases anything. */
-interface SavedSessionEnd {
-  /** The instructions as given, so a rerun with none keeps them. */
-  inputs: SessionEndInputs;
+interface SavedSessionEnd extends SessionEndSaved {
   /** Absent when the end was interrupted before the debrief was computed. */
   debrief?: DebriefData;
   /** Mailboxes whose release was started, for a rerun to prove free. */
   mailboxes?: readonly SessionMailboxClaim[];
   /** Epoch of the project office seat when the end began; a later claim is not this session's. */
   seatEpoch?: number;
-}
-
-/** The instructions one end carries to the next session. */
-type SessionEndInputs = Pick<SessionEndParams, 'note' | 'nextAction' | 'continuation'>;
-
-/** Whether an end was given any instructions (the CLI passes empty lists for none). */
-function hasEndInputs(inputs: SessionEndInputs): boolean {
-  return Boolean(
-    inputs.note?.trim() ||
-      inputs.nextAction?.trim() ||
-      Object.values(inputs.continuation ?? {}).some(
-        (values) => Array.isArray(values) && values.some((v) => typeof v === 'string' && v.trim()),
-      ),
-  );
 }
 
 /** The cause of a failed step, without the statement and values a store error echoes. */
@@ -1187,7 +1175,7 @@ async function endResolvedSession(
   params: SessionEndOptions | undefined,
 ): Promise<EngineResult<SessionEndResult>> {
   const sessionId = session.id;
-  const savedKey = `session_end:${sessionId}`;
+  const savedKey = savedSessionEndKey(sessionId);
   const warnings: string[] = [];
   const endedAt = new Date().toISOString();
   let step: SessionEndStep = 'save';
@@ -1208,9 +1196,11 @@ async function endResolvedSession(
     // An end given no instructions keeps the ones this session already saved:
     // in an end that was interrupted, or before it was resumed.
     let kept: HandoffData | null = null;
+    let savedAt = endedAt;
     const interrupted = await accessor.getMetaValue<SavedSessionEnd>(savedKey);
     if (!hasEndInputs(inputs)) {
       kept = interrupted ? null : readSessionHandoff(session);
+      savedAt = interrupted?.savedAt ?? endedAt;
       inputs = interrupted?.inputs ?? {
         note: kept?.note ?? undefined,
         nextAction: kept?.nextAction ?? undefined,
@@ -1235,7 +1225,7 @@ async function endResolvedSession(
       ...(mailboxes && { mailboxes }),
       ...(seatEpoch !== null && { seatEpoch }),
     });
-    await save({ inputs, ...releases() });
+    await save({ inputs, savedAt, ...releases() });
     saved = true;
     step = 'prepare';
     debrief = await computeDebrief(projectRoot, {
@@ -1272,7 +1262,7 @@ async function endResolvedSession(
     seatEpoch ??= await readSessionSeat(projectRoot, seatAgent);
 
     step = 'save';
-    const content = { inputs, debrief };
+    const content = { inputs, savedAt, debrief };
     const complete: SavedSessionEnd = { ...content, ...releases() };
     await save(complete);
     step = 'save.verify';
@@ -1287,6 +1277,7 @@ async function endResolvedSession(
     mailbox = await releaseSessionMailbox(projectRoot, session, {
       pending: mailboxes,
       save: (claims) => save({ ...content, ...releases(), mailboxes: claims }),
+      warn: (message) => warnings.push(message),
     });
     if (mailbox.state === 'unresolved') {
       const lookup = mailbox.receiptId
