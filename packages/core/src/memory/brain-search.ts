@@ -1019,7 +1019,14 @@ export function isQuestionFiller(word: string): boolean {
   );
 }
 
-const LETTERS_AND_DIGITS = /[\p{L}\p{N}]+/gu;
+/** The words of a text without case and accents, which the full-text index folds as well. */
+const foldedWords = (text: string) =>
+  text
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .normalize('NFC')
+    .toLowerCase()
+    .match(/[\p{L}\p{N}]+/gu) ?? [];
 
 /**
  * The words of a query that a text can be compared by (T16268): framing, words
@@ -1027,7 +1034,7 @@ const LETTERS_AND_DIGITS = /[\p{L}\p{N}]+/gu;
  * A regular plural loses its s, as a full-text search also accepts the singular.
  */
 export function questionWords(query: string): string[] {
-  const words = (query.toLowerCase().match(LETTERS_AND_DIGITS) ?? [])
+  const words = foldedWords(query)
     .filter((word) => word.length >= 3 && !/^lessons?$/.test(word) && !isQuestionFiller(word))
     .map((word) =>
       /^[a-z]{4,}s$/.test(word) && !/(ss|us|is|ies)$/.test(word) ? word.slice(0, -1) : word,
@@ -1037,7 +1044,7 @@ export function questionWords(query: string): string[] {
 
 /** How many of {@link questionWords} a text holds. As in the search, a word may go on. */
 export function countWordsHeld(words: readonly string[], text: string): number {
-  const held = text.toLowerCase().match(LETTERS_AND_DIGITS) ?? [];
+  const held = foldedWords(text);
   return words.filter((word) => held.some((other) => other.startsWith(word))).length;
 }
 

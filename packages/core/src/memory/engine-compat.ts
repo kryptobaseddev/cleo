@@ -911,7 +911,7 @@ function compactFindHits(hits: BrainCompactHit[]): BrainCompactHit[] {
 
 /**
  * Below this share of the question's words in the best hit, `memory find` calls
- * its hits a weak match (T16268). On the tuning half of
+ * its partial hits a weak match (T16268). On the tuning half of
  * scripts/bench/memory-evidence.json the entries that were right held 3/4 or
  * more and the best of the unrelated ones 3/5. This lies between, so a question
  * of three words may miss one. Tune it on that half only.
@@ -934,6 +934,9 @@ const SEARCHED_FIELDS = [
  * How many of the question's words the best of the returned hits holds in its
  * stored text (T16268). A single word gets the count but no mark: it is often
  * a task or a name that a link leads from, and the linked text need not repeat it.
+ * Only hits that the search itself calls partial can be weak. One without that
+ * sign matched whole, matched parts of words, or came by a link; and the current
+ * entry that stands for a replaced one need not repeat the words that were found.
  * Words cannot tell another wording, a missing detail or a missing source.
  *
  * @param root - The project root.
@@ -969,9 +972,12 @@ async function wordEvidence(
       const { bestDocWordCount } = await import('../docs/docs-fts.js');
       best = Math.max(best, await bestDocWordCount(root, docs, words));
     }
+    const allPartial = hits.every(
+      (hit) => hit.partial && !hit.replaces && !hit.matchedHistoricalIds,
+    );
     return {
       wordsCovered: { best, of: words.length },
-      ...(words.length > 1 && best / words.length < ANSWER_WORD_SHARE
+      ...(allPartial && words.length > 1 && best / words.length < ANSWER_WORD_SHARE
         ? { weakMatch: true as const }
         : {}),
     };

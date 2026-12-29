@@ -184,8 +184,8 @@ export interface SearchBrainCompactResult {
    */
   wordsCovered?: { best: number; of: number };
   /**
-   * `memory find` only: no returned hit holds enough of the question's words, so
-   * ask again in other words or treat the hits as unproven (T16268). An answer in
+   * `memory find` only: the search found every returned hit by some of the
+   * words only, and none holds enough of them, so ask again in other words or treat the hits as unproven (T16268). An answer in
    * other words is marked too. Its absence proves nothing: words cannot tell a
    * missing detail or a missing source.
    */
