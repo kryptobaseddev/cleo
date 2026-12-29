@@ -111,7 +111,6 @@ describe('GoalHandler (T16332)', () => {
         '',
       ].join('\n'),
     );
-    writeFileSync(join(project, '.gitignore'), '*\n');
     execFileSync(
       'git',
       [
@@ -122,7 +121,7 @@ describe('GoalHandler (T16332)', () => {
         'commit',
         '--allow-empty',
         '-qm',
-        'start',
+        'T16416: initialize the goal fixture',
       ],
       { cwd: project, env: clean },
     );
