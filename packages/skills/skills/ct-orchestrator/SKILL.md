@@ -2,7 +2,7 @@
 name: ct-orchestrator
 description: "Pipeline-aware orchestration skill for managing complex workflows through subagent delegation. Use when the user asks to \"orchestrate\", \"orchestrator mode\", \"run as orchestrator\", \"delegate to subagents\", \"coordinate agents\", \"spawn subagents\", \"multi-agent workflow\", \"context-protected workflow\", \"agent farm\", \"HITL orchestration\", \"pipeline management\", or needs to manage complex workflows by delegating work to subagents while protecting the main context window. Enforces ORC-001 through ORC-009 constraints. Provider-neutral — works with any AI agent runtime."
 metadata:
-  version: 4.50.0
+  version: 4.51.0
   tier: core
   install: harness
   covers:
@@ -449,7 +449,10 @@ same profile is written into the task worktree first (T15081): Claude Code gets
 gets `enabled = false` tables in a self-ignoring `.codex/config.toml`; a file CLEO did not write
 is never touched (the profile is then not applied). The mailbox is found by its `agentmbx`
 command and never turned off; OpenCode and Grok workers report `applied: false` (T15099), and
-worktree disposal treats the files as regenerable only when they hold CLEO's exact bytes. The Orca spawn result carries the same `data.workerMcp`.
+worktree disposal treats the files as regenerable only when they hold CLEO's exact bytes.
+`cleo orchestrate spawn` writes the Claude Code and Codex profile when it makes the worktree, so a
+worker you start there yourself loads only those servers too (`data.worktreeMcp`); a session in the
+main checkout keeps every server. The Orca spawn result carries the same `data.workerMcp`.
 
 **Agents talk over AgentMBX (D11172).** Spawned agents coordinate with their lead and
 peers through AgentMBX (`mbx_*` tools; the `agentmbx` CLI can only send without the

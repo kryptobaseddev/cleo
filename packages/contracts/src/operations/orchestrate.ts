@@ -641,6 +641,12 @@ export interface OrchestrateSpawnResult {
    */
   install?: import('./worktree.js').WorktreeInstallOutcome | null;
   /**
+   * Per harness, the MCP servers a worker started in the worktree loads: the
+   * profile written there before anyone starts it. Absent without a worktree.
+   * @task T15081
+   */
+  worktreeMcp?: Record<string, WorkerMcpReport>;
+  /**
    * Legacy mirror of the prompt/protocolType/tier bundle for readers that
    * still consume `spawnContext.*`.
    * @task T963
