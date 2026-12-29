@@ -1732,23 +1732,24 @@ async function applyDirective(
   // Only failed CI, an unknown task and an unknown criterion are final; every
   // other gap waits and is re-judged each sweep (a later verdict, a later
   // Refs: merge, a transient gh or store failure).
-  // T16335: a PR that landed inside a joint branch stands on the joint PR's CI.
-  let joint: MergedPrRecord | null = null;
-  if (!open && !receipt.ciGreen) {
+  // T16335: a PR that landed inside a joint branch stands on the joint PR's CI, however
+  // green its own run was: the joint branch may have undone part of its change.
+  const landed = open ? null : await findJointCi();
+  if (landed?.ok === false)
+    return {
+      ...base,
+      action: landed.waiting ? 'waiting' : 'refused',
+      reason: receipt.ciGreen
+        ? landed.reason
+        : `its own required checks were not green, and ${landed.reason}`,
+    };
+  if (!open && landed === null && !receipt.ciGreen) {
     const reason = receipt.closesNothing ?? 'CI was not green.';
-    const landed = await findJointCi();
-    if (landed === null)
-      return headCiUnfinished(pr)
-        ? { ...base, action: 'waiting', reason, ciWait: true }
-        : { ...base, action: 'refused', reason };
-    if (!landed.ok)
-      return {
-        ...base,
-        action: landed.waiting ? 'waiting' : 'refused',
-        reason: `its own required checks were not green, and ${landed.reason}`,
-      };
-    joint = landed.pr;
+    return headCiUnfinished(pr)
+      ? { ...base, action: 'waiting', reason, ciWait: true }
+      : { ...base, action: 'refused', reason };
   }
+  const joint = landed?.pr ?? null;
   /** The PR whose merge commit carries the default-branch CI. */
   const landing = joint ?? pr;
   // T14122 (D11211): satisfies: comes only from an independent reviewer's

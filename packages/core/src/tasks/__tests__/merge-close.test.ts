@@ -4332,13 +4332,14 @@ describe('a PR that landed inside a joint branch closes on the joint PR (T16335)
     },
   ];
 
-  /** Member #50 with only a draft run, landed by joint PR #60 with `rollup`. */
+  /** Member #50 with its `own` checks (default: only a draft run), landed by joint PR #60 with `rollup`. */
   async function sweepMember(
     rollup: GhPrViewPayload['statusCheckRollup'],
     change: Partial<MergeCloseDeps> = {},
+    own: GhPrViewPayload['statusCheckRollup'] = draftOnly,
   ) {
     const id = await seedTask(['only criterion']);
-    const member = pr(50, `Closes: ${id} AC1`, draftOnly);
+    const member = pr(50, `Closes: ${id} AC1`, own);
     const joint = pr(60, 'train of #50', rollup);
     const { deps, calls } = fakeDeps([member]);
     const proofShas: string[] = [];
@@ -4376,8 +4377,11 @@ describe('a PR that landed inside a joint branch closes on the joint PR (T16335)
     return { id, member, joint, result, calls, proofShas };
   }
 
-  it('closes with its own verdicts and the green joint run, and the record names both PRs', async () => {
-    const { id, joint, result, calls, proofShas } = await sweepMember(green);
+  it.each([
+    ['only a draft run', draftOnly],
+    ['its own green run', green],
+  ])('a member with %s closes on its verdicts and the green joint run, and the record names both PRs', async (_what, own) => {
+    const { id, joint, result, calls, proofShas } = await sweepMember(green, {}, own);
     expect(result.closed).toEqual([id]);
     expect(result.prs[0]?.outcomes[0]?.reason).toMatch(/CI from joint PR #60/);
     expect(calls.record).toEqual([{ taskId: id, prNumber: 50, acs: ['AC1'], dryRun: false }]);
@@ -4397,6 +4401,23 @@ describe('a PR that landed inside a joint branch closes on the joint PR (T16335)
     const { result, calls } = await sweepMember(rollup);
     expect(result.closed).toEqual([]);
     expect(result.refused[0]?.reason).toMatch(/joint PR #60's required checks were not green/);
+    expect(calls.record).toHaveLength(0);
+  });
+
+  it('refuses a member with its own green run when the joint branch undid part of its change', async () => {
+    const { result, calls } = await sweepMember(
+      green,
+      {
+        jointLanding: async () => ({
+          ok: false,
+          codeName: 'E_EVIDENCE_CONTENT_MISMATCH',
+          reason: 'the merge undid a.ts',
+        }),
+      },
+      green,
+    );
+    expect(result.closed).toEqual([]);
+    expect(result.refused[0]?.reason).toBe('the merge undid a.ts');
     expect(calls.record).toHaveLength(0);
   });
 
