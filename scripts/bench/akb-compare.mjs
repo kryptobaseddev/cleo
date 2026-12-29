@@ -11,13 +11,22 @@
  * explains is counted as such. AKB gives only the total of a score, so no cause says
  * which part of it put a hit ahead.
  *
+ * Which side answers better is measured apart (T16466). The generator knows which words it
+ * put into a memory, and each question names the subjects it means, so what is relevant is
+ * fixed before either side is asked. A relevant memory is current and holds every subject
+ * asked for, in any form. One that holds only some of them is counted as partly relevant.
+ * Where a learning comes from is no subject of it, though CLEO also searches that column.
+ * A question for which AKB has fewer relevant memories in its first ten than CLEO is named
+ * as a regression, also when AKB holds them back on purpose. The questions of --held-back
+ * are for a last check: change neither side, nor these lists, after seeing their answers.
+ *
  * No ranking fails the script: there is no threshold. It fails when the comparison is
  * not ok, which is about wrong answers and not about order. Times stand apart, as they
  * say nothing about quality.
  *
  * It only runs when called: CI does not. After five minutes it stops and fails.
  *
- * Usage (after `pnpm run build`): node scripts/bench/akb-compare.mjs [memories]
+ * Usage (after `pnpm run build`): node scripts/bench/akb-compare.mjs [memories] [--held-back]
  */
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
@@ -27,6 +36,7 @@ import {
   existsSync,
   mkdirSync,
   mkdtempSync,
+  readFileSync,
   realpathSync,
   rmSync,
   writeSync,
@@ -44,29 +54,76 @@ const MOST_MS = 290_000;
 /** How many answers the comparison looks at, and more than any store here holds. */
 const FIRST = 10;
 const ALL = 100_000;
+/** How often each time is taken. */
+const ROUNDS = 5;
+const SIDES = ['CLEO', 'AKB', 'AKB with the index'];
+const REPO = fileURLToPath(new URL('../../', import.meta.url));
+const ENGINE = join(REPO, 'packages/core/vendor/akb');
 const UNKNOWN = 'not explained by the data';
 /** Some are forms of one another, or the start of a longer one. */
 const WORDS =
   'queue queues cache caching index indexed retry retries batch batches token tokenizer parser writer reader ledger branch segment checkpoint buffer flush'.split(
     ' ',
   );
-/** One word, several, another form, a misspelling and the start of a word. */
-export const QUESTIONS = [
-  'queue',
-  'ledger',
-  'checkpoint',
-  'queue cache',
-  'flush buffer',
-  'segment writer reader',
-  'queues',
-  'batches',
-  'caching index',
-  'retries token',
-  'ledgr',
-  'checkpont flush',
-  'tok',
-  'seg',
+/** The subjects with more than one form. Every other word is a subject of its own, also "tokenizer". */
+const FORMS = {
+  queue: ['queue', 'queues'],
+  cache: ['cache', 'caching'],
+  index: ['index', 'indexed'],
+  retry: ['retry', 'retries'],
+  batch: ['batch', 'batches'],
+};
+/**
+ * One word, several, another form, a misspelling and the start of a word. After each question
+ * stand the subjects it means, where a list says that any of them will do.
+ */
+const ASKED = [
+  ['queue', 'queue'],
+  ['ledger', 'ledger'],
+  ['checkpoint', 'checkpoint'],
+  ['queue cache', 'queue', 'cache'],
+  ['flush buffer', 'flush', 'buffer'],
+  ['segment writer reader', 'segment', 'writer', 'reader'],
+  ['queues', 'queue'],
+  ['batches', 'batch'],
+  ['caching index', 'cache', 'index'],
+  ['retries token', 'retry', 'token'],
+  ['ledgr', 'ledger'],
+  ['checkpont flush', 'checkpoint', 'flush'],
+  ['tok', ['token', 'tokenizer']],
+  ['seg', 'segment'],
 ];
+/** Of the same sorts, asked only with --held-back, and only for relevance. */
+const HELD_BACK = [
+  ['cache', 'cache'],
+  ['parser', 'parser'],
+  ['branch', 'branch'],
+  ['retry index', 'retry', 'index'],
+  ['writer buffer', 'writer', 'buffer'],
+  ['token ledger reader', 'token', 'ledger', 'reader'],
+  ['indexed', 'index'],
+  ['retries', 'retry'],
+  ['caching batch', 'cache', 'batch'],
+  ['tokens parser', 'token', 'parser'],
+  ['bufer', 'buffer'],
+  ['tokenzer queue', 'tokenizer', 'queue'],
+  ['che', 'checkpoint'],
+  ['bra', 'branch'],
+];
+export const QUESTIONS = ASKED.map(([query]) => query);
+/** The change that hides a replaced observation without an end date (T14732, #3860). */
+const END_DATE_FIX = '47f433e41596f699e6e7662692191c5f3ab1032b';
+/**
+ * Questions of the known set on which the sides differed most, named in every report beside what
+ * 2cb8318af9 gave with AKB 0.14.0: how many of ten answers CLEO had, AKB had, and both shared.
+ */
+const PROBES = {
+  queues: { project: [10, 10, 3], global: [10, 10, 0] },
+  tok: { project: [10, 0, 0], global: [10, 0, 0] },
+  seg: { project: [10, 0, 0], global: [10, 0, 0] },
+  ledgr: { project: [0, 10, 0], global: [0, 10, 0] },
+  'checkpont flush': { project: [0, 10, 0], global: [0, 10, 0] },
+};
 const SOURCES = ['owner', 'task-outcome', 'agent', 'speculative'];
 const QUALITIES = [0.9, 0.7, 0.7, 0.5, null, 0.1];
 /** The tables a search reads, by the type of their graph ids, with the columns of CLEO's text index. */
@@ -107,8 +164,12 @@ async function makeEmpty(scope, path) {
   }
 }
 
-/** Fill a store with memories, a node and an edge for each. Gives back their graph ids. */
+/**
+ * Fill a store with memories, a node and an edge for each. Gives back the graph id of each,
+ * the words put into it, and whether it is current.
+ */
 function fill(path, count) {
+  const made = [];
   const db = new DatabaseSync(path);
   const put = (table, row) =>
     db
@@ -136,11 +197,17 @@ function fill(path, count) {
     const replaced =
       standing === 2 && i + TYPES.length < count && ['decision', 'observation'].includes(type);
     // One in five decisions reads as transcript extraction writes it, which the plan closes.
+    const unsaid = type === 'decision' && bytes[23] % 5 === 0;
+    made.push({
+      name: nameOf(i),
+      words: unsaid ? said.slice(0, 3) : said,
+      current: standing !== 1 && !replaced,
+    });
     const texts = {
       decision: {
         type: 'technical',
         decision: head,
-        rationale: bytes[23] % 5 === 0 ? 'See justification' : body,
+        rationale: unsaid ? 'See justification' : body,
         confidence: 'high',
       },
       pattern: { type: 'workflow', pattern: head, context: body },
@@ -184,13 +251,78 @@ function fill(path, count) {
   }
   db.exec('COMMIT');
   db.close();
-  return Array.from({ length: count }, (_, i) => nameOf(i));
+  return made;
+}
+
+/**
+ * Which memories are relevant to a question, from what the generator put into them.
+ *
+ * @param {{name: string, words: string[], current: boolean}[]} memories - Those that both sides can list.
+ * @param {(string | string[])[]} subjects - What the question means. A list says that any of them will do.
+ * @returns {{full: Set<string>, part: Set<string>}} By graph id: with every subject, and with only some.
+ */
+export function relevantTo(memories, subjects) {
+  const relevant = { full: new Set(), part: new Set() };
+  for (const { name, words, current } of memories) {
+    const held = subjects.filter((subject) =>
+      [subject].flat().some((one) => (FORMS[one] ?? [one]).some((form) => words.includes(form))),
+    );
+    if (!current || held.length === 0) continue;
+    relevant[held.length === subjects.length ? 'full' : 'part'].add(name);
+  }
+  return relevant;
+}
+
+/**
+ * How relevant the first ten answers of one side are.
+ *
+ * @param {string[]} answers - Graph ids in their order.
+ * @param {{full: Set<string>, part: Set<string>}} relevant - As relevantTo gives it.
+ * @returns {{relevant: number, first: number | null, part: number, without: number}} How many are
+ *   relevant, the place of the first of these, how many are partly relevant, and how many not at all.
+ */
+export function scoreOf(answers, { full, part }) {
+  const ten = answers.slice(0, FIRST);
+  const relevant = ten.filter((name) => full.has(name)).length;
+  const partly = ten.filter((name) => part.has(name)).length;
+  const at = ten.findIndex((name) => full.has(name));
+  return {
+    relevant,
+    first: at < 0 ? null : at + 1,
+    part: partly,
+    without: ten.length - relevant - partly,
+  };
+}
+
+/**
+ * What stands out in the scores of a store: where one side finds fewer relevant memories than
+ * the other, by question, and where a side finds nothing.
+ *
+ * @param {{query: string, sides: {names: string[], score: {relevant: number}}[], only: string[][], withheld: string[]}[]} rows -
+ *   One for each question, with CLEO first and AKB second. "only" has the relevant ones that the
+ *   other side lacks, and "withheld" those of CLEO that the export does not show.
+ * @returns {{regressions: string[], gains: string[], silent: string[][]}} The first two with counts and ids.
+ */
+export function summaryOf(rows) {
+  const summary = { regressions: [], gains: [], silent: [[], []] };
+  for (const { query, sides, withheld, only } of rows) {
+    const [cleo, akb] = sides.map(({ score }) => score.relevant);
+    const said = `"${query}" CLEO ${cleo}, AKB ${akb}`;
+    if (akb < cleo) {
+      const why = withheld.length > 0 ? `; AKB holds back on purpose: ${withheld.join(' ')}` : '';
+      summary.regressions.push(`${said} (only CLEO: ${only[0].join(' ')}${why})`);
+    } else if (akb > cleo) summary.gains.push(`${said} (only AKB: ${only[1].join(' ')})`);
+    for (const [side, { names }] of sides.entries()) {
+      if (names.length === 0) summary.silent[side].push(`"${query}"`);
+    }
+  }
+  return summary;
 }
 
 const wordsOf = (text) => text.toLowerCase().match(/[\p{L}\p{N}]+/gu) ?? [];
 
 /** Look for the causes of every difference that a comparison reports. */
-async function explain(scope, storePath, file, found) {
+async function explain(scope, storePath, file, found, sets) {
   const { openCleoDbSnapshot } = await load('store/open-cleo-db');
   const { exportMemoryTables } = await load('memory/pilot/export');
   const { graphName, planAkbEntries } = await load('memory/pilot/akb-plan');
@@ -447,7 +579,29 @@ async function explain(scope, storePath, file, found) {
         stays: staysInSqlite.length,
       });
     }
-    return { questions, tallies };
+    const relevance = {};
+    for (const [set, asked] of Object.entries(sets)) {
+      relevance[set] = [];
+      for (const { query, full, part } of asked) {
+        const relevant = { full: new Set(full), part: new Set(part) };
+        const lists = [await searchCleo(query, FIRST), await searchAkb(query)].map((hits) =>
+          hits.slice(0, FIRST).map(({ name }) => name),
+        );
+        const only = lists.map((names, side) =>
+          names.filter((name) => relevant.full.has(name) && !lists[1 - side].includes(name)),
+        );
+        relevance[set].push({
+          query,
+          all: full.length,
+          sides: lists.map((names) => ({ names, score: scoreOf(names, relevant) })),
+          only,
+          withheld: only[0].filter(
+            (name) => (entries.get(name)?.audience ?? 'restricted') === 'restricted',
+          ),
+        });
+      }
+    }
+    return { questions, tallies, relevance };
   } finally {
     await reader.close();
     snapshot.close();
@@ -510,13 +664,23 @@ export function countersOf(index, searches) {
 }
 
 /** One scope, from an empty store to its explained comparison. */
-async function compareScope(name, storePath, count) {
+async function compareScope(name, storePath, count, heldBack) {
   const scope = SCOPES[name];
   mkdirSync(dirname(storePath));
   await makeEmpty(scope, storePath);
   const { exportMemoryToAkb } = await load('memory/pilot/akb-export');
   const { compareMemoryAkb } = await load('memory/pilot/akb-compare');
-  const names = fill(storePath, count);
+  const made = fill(storePath, count);
+  const names = made.map((one) => one.name);
+  // Before either side is asked. CLEO's global search reads two of the four tables.
+  const listed =
+    name === 'global' ? made.filter((one) => /^(decision|observation):/.test(one.name)) : made;
+  const relevantIn = (asked) =>
+    asked.map(([query, ...subjects]) => {
+      const { full, part } = relevantTo(listed, subjects);
+      return { query, full: [...full], part: [...part] };
+    });
+  const sets = { asked: relevantIn(ASKED), ...(heldBack ? { held: relevantIn(HELD_BACK) } : {}) };
   const file = join(process.env.CLEO_HOME, 'akb-pilot', `${name}.akb`);
   await exportMemoryToAkb({ backend: 'akb', storePath, scope, file, device: randomUUID() });
   const questions = {
@@ -525,25 +689,168 @@ async function compareScope(name, storePath, count) {
     trace: names.slice(0, 10),
     find: QUESTIONS,
   };
-  const found = await compareMemoryAkb({ backend: 'akb', storePath, scope, file, questions });
+  const compare = () => compareMemoryAkb({ backend: 'akb', storePath, scope, file, questions });
+  const found = await compare();
+  // The first comparison only warms up. Each opens both files anew and reads them before it asks.
+  const rounds = [];
+  for (let i = 0; i < ROUNDS; i++) {
+    const { ok, timing } = await compare();
+    assert.equal(ok, found.ok, 'the comparison said something else the second time');
+    rounds.push(timing);
+  }
   const saved = existsSync(`${file}.index.json`);
-  const { ok, index, timing, find } = found;
+  const { ok, index, find } = found;
   return {
     ok,
     reasons: reasonsOf(found),
     index: { ...index, saved, counters: countersOf(index, find.length) },
-    timing,
+    rounds,
+    asked: {
+      fetch: questions.fetch.length,
+      graph: `${questions.neighbours.length} + ${questions.trace.length}`,
+    },
     disclosed: find.reduce((sum, one) => sum + one.disclosed.length, 0),
     outdated: find.reduce((sum, one) => sum + one.outdated.length, 0),
-    ...(await explain(scope, storePath, file, found)),
+    ...(await explain(scope, storePath, file, found, sets)),
   };
 }
 
-function print(name, found) {
-  const { index, timing } = found;
+/** One side opens its file in a fresh process and answers its first question. */
+async function openCold(name, storePath, file, side) {
+  const scope = SCOPES[name];
+  const [query] = QUESTIONS;
+  const { openCleoDbSnapshot } = await load('store/open-cleo-db');
+  const { searchBrainSnapshot } = await load('memory/brain-search');
+  const { findGlobalBrain } = await load('memory/global-brain');
+  const { loadAkbEngine } = await load('memory/pilot/akb-engine');
+  const { memoryReader } = await load('memory/pilot/akb-proof');
+  const started = performance.now();
+  let opened;
+  let hits;
+  if (side === SIDES[0]) {
+    const { db } = openCleoDbSnapshot(storePath);
+    opened = performance.now();
+    hits =
+      name === 'project'
+        ? searchBrainSnapshot(db, query, FIRST)
+        : await findGlobalBrain(query, { limit: FIRST }, db);
+  } else {
+    const reader = await loadAkbEngine('akb').openStore(file);
+    opened = performance.now();
+    const index = side === SIDES[2] ? JSON.parse(readFileSync(`${file}.index.json`, 'utf8')) : null;
+    hits = await reader.search(memoryReader(scope, 'personal'), query, { index, limit: FIRST });
+  }
+  const done = performance.now();
+  assert(hits.length > 0, `${side} found nothing`);
+  return { open: opened - started, first: done - opened };
+}
+
+/** Whether the built packages hide a replaced observation that has no end date (T14732). */
+async function hidesReplaced() {
+  const { memoryEligibilityClause } = await load('memory/eligibility');
+  return memoryEligibilityClause('observations').includes('superseded_by');
+}
+
+/** What was compared: both revisions, read from Git and from the engine file itself. */
+function revisions(fixed) {
+  const git = (...args) => {
+    return spawnSync('git', args, { cwd: REPO, encoding: 'utf8' });
+  };
+  const head = git('rev-parse', 'HEAD');
+  const revision = head.status === 0 ? head.stdout.trim() : 'UNKNOWN';
+  const changed = git('status', '--porcelain', '--untracked-files=no').stdout?.trim();
+  // 1 says no. Anything else is no answer, such as for a commit that a shallow clone lacks.
+  const { status } = git('merge-base', '--is-ancestor', END_DATE_FIX, 'HEAD');
+  const contained = { 0: 'yes', 1: 'NO' }[status] ?? 'UNKNOWN';
+  const pin = JSON.parse(readFileSync(join(ENGINE, 'manifest.json'), 'utf8'))['engine-file.mjs'];
+  const digest = createHash('sha256').update(readFileSync(join(ENGINE, 'engine-file.mjs')));
+  return `CLEO ${revision}${changed ? ', with uncommitted changes' : ''}. Contains #3860 (${END_DATE_FIX.slice(0, 10)}): ${contained}. The built packages hide a replaced observation without an end date: ${fixed ? 'yes' : 'NO'}.
+AKB ${pin.version}, commit ${pin.commit}, SHA-256 of the engine file ${digest.digest('hex')}.`;
+}
+
+function printRelevance(title, rows) {
+  const { regressions, gains, silent } = summaryOf(rows);
+  const list = (what) => (what.length > 0 ? what.map((one) => `\n- ${one}`).join('') : ' none');
+  console.log(`
+#### ${title}
+
+Regressions, fewer relevant memories in the first ten of AKB than of CLEO: ${regressions.length} of ${rows.length}.${list(regressions)}
+
+The reverse, fewer in the first ten of CLEO: ${gains.length} of ${rows.length}.${list(gains)}
+
+Found nothing at all: CLEO ${silent[0].join(', ') || 'never'}; AKB ${silent[1].join(', ') || 'never'}.
+
+"relevant" is in the first ten, of those in the store. "first" is the place of the first of them. "partly" has some of the subjects asked for, "without" none, or is not current.
+
+| question | in the store | CLEO relevant | first | partly | without | AKB relevant | first | partly | without |
+| --- |${' ---: |'.repeat(9)}`);
+  for (const { query, all, sides } of rows) {
+    const cells = sides.flatMap(({ score }) => [
+      score.relevant,
+      score.first ?? '-',
+      score.part,
+      score.without,
+    ]);
+    console.log(`| ${[query, all, ...cells].join(' | ')} |`);
+  }
+}
+
+function printTimes({ rounds, asked }, cold) {
+  const spread = (values) => {
+    const sorted = [...values].sort((a, b) => a - b);
+    const [low, middle, high] = [0, (sorted.length - 1) / 2, sorted.length - 1].map((at) =>
+      sorted[at].toFixed(1),
+    );
+    return `${middle} (${low} to ${high})`;
+  };
+  const warm = (what, side) => spread(rounds.map((round) => round[what][side]));
+  const opened = (what) => SIDES.map((side) => spread(cold[side].map((one) => one[what])));
+  const row = (what, cells) => console.log(`| ${[what, ...cells].join(' | ')} |`);
+  console.log(`
+Times in milliseconds, the median of ${ROUNDS} rounds with the least and the most, no measure of quality. Cold is a fresh process each time, without Node's start and the loading of CLEO's modules, and with the file system's cache. Warm is one process, all questions of a kind together. In "fetch" AKB is asked twice for each memory, at its own time and now. In "graph" AKB first reads the graph out of the file.
+
+| what | ${SIDES.join(' | ')} |
+| --- |${' ---: |'.repeat(SIDES.length)}`);
+  row('cold: open', opened('open'));
+  row('cold: first find after that', opened('first'));
+  row(
+    `warm: find, ${QUESTIONS.length} questions`,
+    ['sqlite', 'akb', 'indexed'].map((side) => warm('find', side)),
+  );
+  row(`warm: fetch, ${asked.fetch} ids`, [warm('fetch', 'sqlite'), warm('fetch', 'akb'), '-']);
+  row(`warm: graph, ${asked.graph} neighbours + traces`, [
+    warm('graph', 'sqlite'),
+    warm('graph', 'akb'),
+    '-',
+  ]);
+}
+
+/** The known probes, before and now. */
+function printProbes(name, { questions, relevance }) {
+  console.log(`
+#### Known regression probes, ${name} store
+
+Answers in the first ten, on 2cb8318af9 with AKB 0.14.0 and now.
+
+| question | CLEO, AKB, shared before | now | relevant now, CLEO and AKB |
+| --- | --- | --- | --- |`);
+  for (const [query, before] of Object.entries(PROBES)) {
+    const now = questions.find((one) => one.query === query);
+    const { sides } = relevance.asked.find((one) => one.query === query);
+    const relevant = sides.map(({ score }) => score.relevant).join(', ');
+    console.log(
+      `| ${query} | ${before[name].join(', ')} | ${now.cleo}, ${now.akb}, ${now.both.length} | ${relevant} |`,
+    );
+  }
+}
+
+function print(name, found, cold, compared) {
+  const { index, relevance } = found;
   const state = found.ok ? 'ok' : 'NOT OK';
   console.log(`
 ### ${name} store
+
+${compared}
 
 Comparison: ${state}.${found.reasons.map((one) => `\n- ${one}`).join('')}
 
@@ -565,14 +872,16 @@ Hits that a reader may not see: ${found.disclosed}. Hits that do not apply now: 
       console.log(`| ${kind} | ${cause} | ${count} | ${example} |`);
     }
   }
-  const ms = (value) => `${value.toFixed(1)} ms`;
   console.log(`
-Saved index: ${index.saved ? 'there' : 'MISSING'}. Searches by how it served: ${index.counters}. Other answers than without it: ${index.differing.length}, same answers with other scores: ${index.rescored.length}.
-
-Times, one run each, all questions together, no measure of quality: find CLEO ${ms(timing.find.sqlite)}, AKB ${ms(timing.find.akb)}, AKB with the index ${ms(timing.find.indexed)}; fetch CLEO ${ms(timing.fetch.sqlite)}, AKB ${ms(timing.fetch.akb)}; graph CLEO ${ms(timing.graph.sqlite)}, AKB ${ms(timing.graph.akb)}.`);
+Saved index: ${index.saved ? 'there' : 'MISSING'}. Searches by how it served: ${index.counters}. Other answers than without it: ${index.differing.length}, same answers with other scores: ${index.rescored.length}.`);
+  printRelevance(`Relevance, ${name} store`, relevance.asked);
+  printProbes(name, found);
+  if (relevance.held)
+    printRelevance(`Relevance, ${name} store, questions held back`, relevance.held);
+  printTimes(found, cold);
 }
 
-function main(count) {
+function main(count, heldBack) {
   assert(Number.isInteger(count) && count >= 100, 'give a whole number of memories, at least 100');
   const started = performance.now();
   const root = realpathSync(mkdtempSync(join(tmpdir(), 'cleo-akb-compare-')));
@@ -585,32 +894,44 @@ function main(count) {
     for (const name of Object.keys(SCOPES)) {
       env.CLEO_ALLOW_WORKTREE_BUILD_MIGRATIONS += `${delimiter}${join(stores, name)}`;
     }
-    console.log(`## AKB memory search against CLEO
-
-Node ${process.version} on ${process.platform}-${process.arch}. ${count} synthetic memories in each store, the first ${FIRST} answers of each side. A difference with several causes counts for each.`);
-    for (const name of Object.keys(SCOPES)) {
-      // A fresh process for each scope, whose homes all lie in the temporary folder.
+    /** A step in a fresh process, whose homes all lie in the temporary folder. */
+    const run = (step, name, ...args) => {
       const child = spawnSync(
         process.execPath,
         [
           fileURLToPath(import.meta.url),
-          'scope',
+          step,
           name,
           join(stores, name, 'cleo.db'),
-          String(count),
+          ...args.map(String),
         ],
         {
           encoding: 'utf8',
           cwd: env.CLEO_PROJECT_ROOT,
           env: { ...env, AKB_COMPARE_ROOT: root },
           stdio: ['ignore', 'ignore', 'pipe', 'pipe'],
+          maxBuffer: 64 * 1024 * 1024,
           timeout: Math.max(1, Math.floor(MOST_MS - (performance.now() - started))),
         },
       );
       assert.notEqual(child.error?.code, 'ETIMEDOUT', `out of time at the ${name} store`);
       assert.equal(child.status, 0, child.stderr);
-      const found = JSON.parse(child.output[3]);
-      print(name, found);
+      return JSON.parse(child.output[3]);
+    };
+    const compared = revisions(run('rules', 'project'));
+    console.log(`## AKB memory search against CLEO
+
+${compared}
+Node ${process.version} on ${process.platform}-${process.arch}. ${count} synthetic memories in each store, the first ${FIRST} answers of each side. A difference with several causes counts for each.`);
+    for (const name of Object.keys(SCOPES)) {
+      const found = run('scope', name, count, heldBack ? 'held-back' : '');
+      const cold = Object.fromEntries(SIDES.map((side) => [side, []]));
+      for (let i = 0; i < ROUNDS; i++) {
+        for (const side of SIDES) {
+          cold[side].push(run('open', name, join(env.CLEO_HOME, 'akb-pilot', `${name}.akb`), side));
+        }
+      }
+      print(name, found, cold, compared);
       if (!found.ok) process.exitCode = 1;
     }
   } finally {
@@ -621,9 +942,19 @@ Node ${process.version} on ${process.platform}-${process.arch}. ${count} synthet
 if (isMain(import.meta.url)) {
   const [first, ...rest] = process.argv.slice(2);
   if (first === 'scope') {
-    const [name, storePath, count] = rest;
-    writeSync(3, JSON.stringify(await compareScope(name, storePath, Number(count))));
+    const [name, storePath, count, heldBack] = rest;
+    writeSync(
+      3,
+      JSON.stringify(await compareScope(name, storePath, Number(count), heldBack !== '')),
+    );
+  } else if (first === 'rules') {
+    writeSync(3, JSON.stringify(await hidesReplaced()));
+  } else if (first === 'open') {
+    writeSync(3, JSON.stringify(await openCold(...rest)));
   } else {
-    main(first === undefined ? MEMORIES : Number(first));
+    const given = process.argv.slice(2);
+    const [count = MEMORIES, ...more] = given.filter((one) => one !== '--held-back');
+    assert.equal(more.length, 0, `not understood: ${more.join(' ')}`);
+    main(Number(count), given.includes('--held-back'));
   }
 }
