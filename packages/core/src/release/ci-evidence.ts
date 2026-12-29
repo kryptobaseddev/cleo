@@ -247,6 +247,14 @@ export const CI_DESCENDANT_MAX_AGE_SECONDS = 7 * 24 * 60 * 60;
 export const CURRENT_HEAD_STAND_IN_OPEN =
   'a green push run of the required checks on the default branch head will stand in';
 
+/**
+ * What a `ci:` refusal says while the push run it needs is unfinished or missing. It is a
+ * judgement of the PR's CI, not of one task, so the merge sweep reads it to ask once per PR.
+ *
+ * @task T16533
+ */
+export const MERGE_CI_UNFINISHED = 'to finish, then verify again';
+
 /** Merge-commit verdicts a later green main run may stand in for (T12742). */
 const SUPERSEDED_VERDICTS: ReadonlySet<string> = new Set(['cancelled', 'skipped']);
 
@@ -3310,28 +3318,6 @@ function defaultIsAncestor(ancestor: string, descendant: string, cwd: string): b
   return gitRead(cwd, ['merge-base', '--is-ancestor', ancestor, descendant]) !== null;
 }
 
-/**
- * Whether the PR head's own checks ran on exactly the tree that landed (the T12634 rule of
- * {@link resolveCiEvidenceAtom}): equal trees, and the merge's first parent was already in the
- * head. Local git only; false when git cannot tell.
- *
- * @param headSha - The PR's final head.
- * @param mergeSha - Its merge commit.
- * @param cwd - The checkout.
- * @returns True when the head's green checks stand for the merge commit.
- * @task T16533
- */
-export function headTestedLandedTree(headSha: string, mergeSha: string, cwd: string): boolean {
-  const tree = defaultTreeOf(mergeSha, cwd);
-  const parent = defaultFirstParentOf(mergeSha, cwd);
-  return (
-    tree !== null &&
-    parent !== null &&
-    defaultTreeOf(headSha, cwd) === tree &&
-    defaultIsAncestor(parent, headSha, cwd)
-  );
-}
-
 function defaultOnDefaultBranch(sha: string, cwd: string): { ref: string | null; landed: boolean } {
   // T15353: a local-only repository (zero remotes) checks ancestry on its local
   // default branch without calling `gh`. Repos with any remote keep the forge
@@ -4562,10 +4548,10 @@ export async function resolveCiEvidenceAtom(
     const lead = mainOnly
       ? `PR #${prNumber} edits the pinned workflow ${editedWorkflows.join(', ')}, so only main's push CI attests it (T13174)` +
         (waiting
-          ? `: wait for the push run on ${merge12} (or a later main commit) to finish, then verify again. No local run is needed.`
+          ? `: wait for the push run on ${merge12} (or a later main commit) ${MERGE_CI_UNFINISHED}. No local run is needed.`
           : `, and it is not green: ${judgedChecks.reasons[0]}.`)
       : `Required CI on PR #${prNumber}'s merge commit ${merge12} is not green: ${judgedChecks.reasons[0]}` +
-        (waiting ? '; wait for it to finish, then verify again.' : '.');
+        (waiting ? `; wait for it ${MERGE_CI_UNFINISHED}.` : '.');
     return {
       ok: false,
       codeName: 'E_EVIDENCE_TESTS_FAILED',

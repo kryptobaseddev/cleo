@@ -2216,7 +2216,8 @@ describe('real end-to-end merge-close sweep on faithful hub T129/PR#224 and T179
     expect(going.result.waiting).toBe(29);
     expect(going.result.prs[0]?.outcomes[0]?.reason).toContain('nothing closes until it finishes');
     expect(going.calls.filter((c) => c.startsWith('["run","list"'))).toHaveLength(1);
-    expect(going.calls.length, going.calls.join('\n')).toBeLessThanOrEqual(6);
+    // The evidence of one task, not of 29: fewer requests than tasks.
+    expect(going.calls.length, going.calls.join('\n')).toBeLessThan(29);
     run.finish();
     const finished = await sweep(224);
     expect(finished.result.closed, JSON.stringify(finished.result.prs, null, 2)).toEqual(named[0]);

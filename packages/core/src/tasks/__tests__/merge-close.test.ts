@@ -41,7 +41,11 @@ import { engineError, engineSuccess } from '@cleocode/contracts/engine-result.js
 import { execQuerySync } from '@cleocode/paths';
 import { afterAll, afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { readProjectInfoAtDirectorySync, worktreeScope } from '../../project-scope.js';
-import { CURRENT_HEAD_STAND_IN_OPEN, defaultFlakeFixProof } from '../../release/ci-evidence.js';
+import {
+  CURRENT_HEAD_STAND_IN_OPEN,
+  defaultFlakeFixProof,
+  MERGE_CI_UNFINISHED,
+} from '../../release/ci-evidence.js';
 import { getActiveSessionInfo } from '../../sessions/session-enforcement.js';
 import { createTestDb, type TestDbEnv } from '../../store/__tests__/test-db-helper.js';
 import { createOperationExecutionContext } from '../../store/background-ops.js';
@@ -2469,7 +2473,6 @@ describe('a merge whose own CI run was cancelled waits, and is rerun once (T1410
     // A wait on the merge's own CI resolves itself: never commented.
     expect(calls.comments).toHaveLength(0);
     world.recordRefusal = null;
-    world.mergeRun = { runId: 78, status: 'completed', conclusion: 'success' };
     world.now += HOUR * 7;
     const third = await sweepMergedClosures(root, { force: true }, laterSweeps);
     expect(third.closed).toEqual([id]);
@@ -2717,8 +2720,7 @@ describe("the merge run is found by the required check's workflow, not its name 
           },
         },
       );
-      // Asked before the evidence too, and anew before a refusal (T16533): only ever that workflow.
-      expect([...new Set(asked)]).toEqual(['main-only.yml']);
+      expect(asked).toEqual(['main-only.yml']);
       expect(result.prs[0]?.outcomes[0]).toMatchObject({
         action: state === 'failure' ? 'refused' : 'waiting',
         reason: expect.stringContaining('main-only.yml'),
@@ -3474,23 +3476,40 @@ describe('re-review fixes (#2555 at d95a2597c)', () => {
     }
   });
 
-  it('a merge run lookup that throws keeps no PR from closing (T16533)', async () => {
-    const ids = [await seedTask(['one']), await seedTask(['one'])];
-    const { deps } = fakeDeps([pr(85, `Closes: ${ids[0]} AC1`), pr(86, `Closes: ${ids[1]} AC1`)]);
-    const mergeCiRun = vi.fn(deps.mergeCiRun).mockRejectedValueOnce(new Error('unreadable JSON'));
-    const result = await sweepMergedClosures(root, { force: true }, { ...deps, mergeCiRun });
-    expect(mergeCiRun).toHaveBeenCalledTimes(2);
-    expect(result.closed).toEqual(ids);
-  });
-
-  it('while the merge run is going a Refs: line binds and only the closing waits (T16533)', async () => {
-    const [bound, closing] = [await seedTask(['one']), await seedTask(['one'])];
-    const { deps, calls, world } = fakeDeps([pr(83, `Refs: ${bound} AC1\nCloses: ${closing} AC1`)]);
+  it('the evidence that merge CI is unfinished is read once for a PR; its Refs: lines bind (T16533)', async () => {
+    const [bound, ...closing] = [
+      await seedTask(['one']),
+      await seedTask(['one']),
+      await seedTask(['one']),
+    ];
+    const lines = [`Refs: ${bound} AC1`, ...closing.map((id) => `Closes: ${id} AC1`)];
+    const { deps, calls, world } = fakeDeps([pr(83, lines.join('\n'))]);
+    world.recordRefusal = `CI: pending; wait for it ${MERGE_CI_UNFINISHED}.`;
     world.mergeRun = { runId: 78, status: 'in_progress', conclusion: null };
     const result = await sweepMergedClosures(root, { force: true }, deps);
     expect(result.bound).toEqual([bound]);
+    expect(result.waiting).toBe(2);
     expect(waitingOn(result)).toContain('nothing closes until it finishes green');
-    expect(calls.record).toEqual([]);
+    expect(calls.record.map((c) => c.taskId)).toEqual(closing.slice(0, 1));
+  });
+
+  it("another task's own refusal holds back no task whose evidence is there (T16533)", async () => {
+    const [refused, ready] = [await seedTask(['one']), await seedTask(['one'])];
+    const { deps, world } = fakeDeps([pr(85, `Closes: ${refused} AC1\nCloses: ${ready} AC1`)]);
+    // Its run still goes, but a green later main run already stands in for it (T14032).
+    world.mergeRun = { runId: 78, status: 'in_progress', conclusion: null };
+    const result = await sweepMergedClosures(
+      root,
+      { force: true },
+      {
+        ...deps,
+        record: async (...args) =>
+          args[1] === refused
+            ? { ok: false, reason: 'a typed gate of this task failed' }
+            : deps.record(...args),
+      },
+    );
+    expect(result.closed).toEqual([ready]);
   });
 
   it('a PR with many tasks goes on where the time ran out, before older waiting PRs (T16543)', async () => {
