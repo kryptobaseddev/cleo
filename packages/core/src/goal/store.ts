@@ -299,6 +299,8 @@ export async function getActiveGoal(cwd?: string, owner?: GoalOwner): Promise<Go
   // on the owner columns and avoids an OR-of-statuses scan. The owner set is
   // small (a handful of goals per agent), so this is O(few).
   for (const row of rows) {
+    // T16589: a copied goal belongs to the harness that drives it, not to a caller without a session.
+    if (row.goalKind.kind === 'contract' || row.goalKind.kind === 'harness') continue;
     if (row.status === 'active' || row.status === 'paused') {
       return toGoalRecord(row);
     }

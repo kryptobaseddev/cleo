@@ -48,6 +48,7 @@ import {
   resolveGateTimeoutMs,
 } from '../tasks/gate-runner.js';
 import { resolveToolCommand } from '../tasks/tool-resolver.js';
+import { GOAL_ID } from './draft-paths.js';
 
 /** One task and its stored criterion rows, the input of {@link buildGoalDraft}. */
 export interface GoalDraftTask {

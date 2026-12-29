@@ -120,7 +120,9 @@ export interface ContractGoal {
   readonly runId: string | null;
   /** Tasks the contract names or proves. */
   readonly tasks: readonly string[];
-  /** Goal folder from the project root, as the runtime exported it. */
+  /** Checkout that holds the folder, absolute: every worktree has its own, the store is shared. */
+  readonly root: string;
+  /** Goal folder from `root`, as the runtime exported it. */
   readonly dir: string;
   /** Which of the runtime's stores the folder is in, such as `canonical`. */
   readonly rootKind: string;
@@ -164,7 +166,7 @@ export interface GoalRunCopy {
   readonly turn: number;
   /** Harness that drives the run, or `null` when none is recorded. */
   readonly harness: string | null;
-  /** Harness session the run is bound to. Local: never sent to a host. */
+  /** Harness session the run is bound to. */
   readonly harnessSessionId: string | null;
   /** Every criterion in contract order. */
   readonly criteria: readonly {
@@ -174,6 +176,8 @@ export interface GoalRunCopy {
   }[];
   /** The next step the worker recorded. */
   readonly next: string | null;
+  /** When the run started, epoch milliseconds; the newest run of a goal is its current one. */
+  readonly startedAt: number;
   /** When the engine last wrote the run, epoch milliseconds. */
   readonly updatedAt: number;
 }
@@ -196,6 +200,11 @@ export interface GoalFileCopy {
   readonly symlink?: string;
   /** Set when the file was too large to copy: the store knows its size and hash, not its bytes. */
   readonly omitted?: true;
+  /**
+   * Path of the file this is another version of. The store keeps both when a file
+   * on disk would have replaced a fuller or a locked one.
+   */
+  readonly variantOf?: string;
 }
 
 /**

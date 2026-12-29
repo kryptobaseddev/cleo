@@ -40,6 +40,14 @@ export interface GoalFolder {
   readonly stamp: string;
 }
 
+/** What the last finished copy left for one folder. */
+export interface CopiedGoal {
+  /** The folder's stamp at that time. */
+  readonly stamp: string;
+  /** What the stored copy lacks or keeps apart, for people. */
+  readonly gap?: string;
+}
+
 /** Target of the lock that lets one process at a time copy a project's goals. */
 export const goalCopyLock = (root: string): string => join(resolveStoreCleoDir(root), 'goal-copy');
 
@@ -90,14 +98,14 @@ function storeMark(root: string): string {
 }
 
 /**
- * The stamps of the last finished copy, by folder.
+ * What the last finished copy left, by folder.
  *
  * @param root - Real path of the project root.
  * @returns Empty when nothing was copied into this store file yet.
  */
-export function copiedStamps(root: string): ReadonlyMap<string, string> {
+export function copiedStamps(root: string): ReadonlyMap<string, CopiedGoal> {
   try {
-    const saved: { store?: string; goals?: Record<string, string> } = JSON.parse(
+    const saved: { store?: string; goals?: Record<string, CopiedGoal> } = JSON.parse(
       readFileSync(stampFile(root), 'utf8'),
     );
     return new Map(saved.store === storeMark(root) ? Object.entries(saved.goals ?? {}) : []);
@@ -107,7 +115,7 @@ export function copiedStamps(root: string): ReadonlyMap<string, string> {
 }
 
 /** Record the folders whose copy is committed. Call it only after the commit. */
-export function saveCopiedStamps(root: string, goals: ReadonlyMap<string, string>): void {
+export function saveCopiedStamps(root: string, goals: ReadonlyMap<string, CopiedGoal>): void {
   const path = stampFile(root);
   mkdirSync(dirname(path), { recursive: true });
   const pending = `${path}.${process.pid}.tmp`;
@@ -121,7 +129,7 @@ export function saveCopiedStamps(root: string, goals: ReadonlyMap<string, string
 /** Whether a goal changed since its last finished copy. */
 async function hasChangedGoal(root: string): Promise<boolean> {
   const copied = copiedStamps(root);
-  return (await goalFolders(root)).some(({ dir, stamp }) => copied.get(dir) !== stamp);
+  return (await goalFolders(root)).some(({ dir, stamp }) => copied.get(dir)?.stamp !== stamp);
 }
 
 /**
@@ -130,19 +138,25 @@ async function hasChangedGoal(root: string): Promise<boolean> {
  * changed.
  *
  * @param projectRoot - Project root.
- * @returns `null` when every changed goal is stored in full. Never throws.
+ * @returns `null` when every goal is stored in full. Never throws.
  */
 export async function copyGoalsNow(projectRoot: string): Promise<string | null> {
   try {
     const root = realpathSync(projectRoot);
-    if (!(await hasChangedGoal(root))) return null;
-    const { copyGoals } = await import('./copy.js');
-    const results = await copyGoals(root, { wait: true });
-    if (results === null) return 'another process was still copying the goals';
-    const missing = results.flatMap(({ slug, problem, notStored }) => [
-      ...(problem ? [`${slug}: ${problem}`] : []),
-      ...notStored.map((file) => `${slug}: ${file.path} is too large (${file.bytes} bytes)`),
-    ]);
+    const missing: string[] = [];
+    if (await hasChangedGoal(root)) {
+      const { copyGoals } = await import('./copy.js');
+      const results = await copyGoals(root, { wait: true });
+      if (results === null) return 'another process was still copying the goals';
+      for (const { slug, state, problem } of results)
+        if (state === 'failed') missing.push(`${slug}: ${problem}`);
+    }
+    // A gap found by an earlier copy is still one.
+    const copied = copiedStamps(root);
+    for (const { slug, dir } of await goalFolders(root)) {
+      const gap = copied.get(dir)?.gap;
+      if (gap) missing.push(`${slug}: ${gap}`);
+    }
     return missing.length > 0 ? missing.join('; ') : null;
   } catch (error) {
     return error instanceof Error ? error.message : String(error);
