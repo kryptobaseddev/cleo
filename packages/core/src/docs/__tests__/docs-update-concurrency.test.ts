@@ -712,13 +712,9 @@ describe('concurrent docs updates through docs-update (T13585, real path)', () =
       // The base comes from the docs.fetch envelope, the surface writers read
       // (the builder behind both `docs fetch` and `docs view --json`).
       const model = new DocsReadModel({ projectRoot: root });
-      const resolved = await model.resolveBySlug(SLUG);
-      if (resolved === null) throw new Error('seeded doc did not resolve');
-      const fetched = await buildDocsFetchResult({
-        doc: resolved,
-        content: BASE_DOC,
-        projectRoot: root,
-      });
+      const before = await model.fetchDecoded(SLUG);
+      if (!before.ok) throw new Error('seeded doc did not resolve');
+      const fetched = await buildDocsFetchResult({ projectRoot: root, ...before });
       const base = fetched.metadata.headVersionUid;
       expect(base).toBeDefined();
 
@@ -756,12 +752,12 @@ describe('concurrent docs updates through docs-update (T13585, real path)', () =
       expect(third.result.staleBaseMerged).toBeUndefined();
       expect(third.result.sectionConflicts).toBeUndefined();
 
-      // A re-fetch reports the head the last update returned, and both writers survive.
-      const refetched = await buildDocsFetchResult({
-        doc: resolved,
-        content: '',
-        projectRoot: root,
-      });
+      // An earlier read retains its own edit token. Re-resolve the actual bytes for a fresh head.
+      const original = await buildDocsFetchResult({ projectRoot: root, ...before });
+      expect(original.metadata.headVersionUid).toBe(base);
+      const after = await model.fetchDecoded(SLUG);
+      if (!after.ok) throw new Error('updated doc did not resolve');
+      const refetched = await buildDocsFetchResult({ projectRoot: root, ...after });
       expect(refetched.metadata.headVersionUid).toBe(third.result.headVersionUid);
       const docUid = (await resolveConduitDocUid(root, SLUG)) as string;
       const head = await getConduitDocHead(root, docUid);
@@ -771,6 +767,7 @@ describe('concurrent docs updates through docs-update (T13585, real path)', () =
         join(getCleoDirAbsolute(root), 'attachments', 'sha256', headVersion?.storageKey ?? ''),
         'utf-8',
       );
+      expect(after.content).toBe(headText);
       expect(headText).toContain(MARKER_A);
       expect(headText).toContain(MARKER_B);
     } finally {
