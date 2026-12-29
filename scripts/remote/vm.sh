@@ -15,7 +15,8 @@ fatal() { echo "$1" | tee "$OUT/fatal.txt"; exit 6; }
 as_runner() {
   runuser -u runner -- env -i HOME=/home/runner USER=runner LOGNAME=runner SHELL=/bin/bash LANG=C.UTF-8 CI=true \
     PATH="/cache/node-$NODE/bin:/cache/tools-$PNPM/bin:/home/runner/.cargo/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin" \
-    npm_config_update_notifier=false npm_config_store_dir=/cache/pnpm-store ${HEAP:+NODE_OPTIONS=$HEAP} bash -c "cd '$W' && $1"
+    npm_config_update_notifier=false npm_config_store_dir=/cache/pnpm-store ${HEAP:+NODE_OPTIONS=$HEAP} \
+    ${SESSION:+XDG_RUNTIME_DIR=$SESSION} bash -c "cd '$W' && $1"
 }
 step() { # step <name> <shell>
   local t rc; t=$(date +%s)
@@ -34,6 +35,17 @@ versions() {
   NODE=$(jq -r '.engines.node' "$W/package.json" | tr -d '>=^~ ')
   PNPM=$(jq -r '.packageManager' "$W/package.json" | sed 's/^pnpm@//; s/+.*//')
   [[ "$NODE" =~ ^[0-9.]+$ && "$PNPM" =~ ^[0-9.]+$ ]] || fatal "no exact node or pnpm version"
+}
+
+# A systemd user manager for "runner", as on CI's runners: the packed smoke puts its commands into user scopes.
+user_session() {
+  local dir; dir=/run/user/$(id -u runner)
+  loginctl enable-linger runner
+  for _ in $(seq 1 30); do
+    if [ -S "$dir/bus" ]; then SESSION=$dir; return; fi
+    sleep 1
+  done
+  echo "NO_USER_SESSION: systemd-run --user does not work in this run"
 }
 
 prepare() {
@@ -118,6 +130,7 @@ fi
 
 steps() {
 versions
+user_session
 if [ -s "$JOB/test.txt" ]; then
   must studio-types "pnpm --filter @cleocode/studio exec svelte-kit sync"
   files=$(tr '\n' ' ' < "$JOB/test.txt")
