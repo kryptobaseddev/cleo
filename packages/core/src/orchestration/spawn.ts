@@ -898,9 +898,7 @@ export async function composeSpawnPayload(
     projectRoot,
     sessionId,
   });
-  const localOnly = options.worktreePath
-    ? localOnlyFor(options.localOnly, options.worktreePath)
-    : options.localOnly;
+  const localOnly = localOnlyFor(options.localOnly, options.worktreePath ?? projectRoot);
   const promptResult = buildSpawnPrompt({
     task,
     protocol,
