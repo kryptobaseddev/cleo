@@ -87,10 +87,9 @@ export async function readDoc(slug: string, opts: ReadDocOptions = {}): Promise<
   const projectRoot = opts.projectRoot ?? getProjectRoot();
   // T14288: slug (live or an alias) → the doc's identity → its head; the
   // metadata comes from the identity (the registry row for a legacy doc).
-  const { resolveCurrentDoc } = await import('./lineage.js');
-  const resolved = await resolveCurrentDoc(projectRoot, slug);
-  if (!resolved) throw new DocNotFoundError(slug);
-  const { ref, links, successorRemoved } = resolved;
+  const { resolveDocRef, supersessionSlugs } = await import('./slug-rename.js');
+  const ref = await resolveDocRef(projectRoot, slug);
+  if (!ref) throw new DocNotFoundError(slug);
   const frontmatterRow: FrontmatterRow = {
     id: ref.ownRow.id,
     sha256: ref.sha256,
@@ -106,6 +105,10 @@ export async function readDoc(slug: string, opts: ReadDocOptions = {}): Promise<
     docVersion: ref.ownRow.docVersion,
     createdAt: ref.ownRow.createdAt,
   };
+  const { supersedes: supersedesSlug, supersededBy: supersededBySlug } = await supersessionSlugs(
+    projectRoot,
+    ref,
+  );
 
   // Fetch the RAW body bytes (not a decoded string) so binary blobs survive the
   // base64 path with full fidelity — `TextDecoder` would lossily replace
@@ -120,9 +123,8 @@ export async function readDoc(slug: string, opts: ReadDocOptions = {}): Promise<
     lifecycleStatus: frontmatterRow.lifecycleStatus,
     docVersion: frontmatterRow.docVersion,
     ownerVersion: frontmatterRow.ownerVersion,
-    supersedes: links.supersedes,
-    supersededBy: links.supersededBy,
-    ...(successorRemoved !== undefined ? { successorRemoved } : {}),
+    supersedes: supersedesSlug,
+    supersededBy: supersededBySlug,
     topics: parseStringArray(frontmatterRow.topics),
     relatedTasks: parseStringArray(frontmatterRow.relatedTasks),
     sha256: frontmatterRow.sha256,

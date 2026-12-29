@@ -30,7 +30,6 @@ import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { withheldRecoveryCommands } from '@cleocode/core/sessions/briefing-recovery';
-import { TERMINAL_KEY_SOURCES } from '@cleocode/core/sessions/terminal-identity';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
@@ -306,11 +305,10 @@ describe.skipIf(!CLI_DIST_AVAILABLE)('cleo session end — detached snapshot (T1
     [[]],
     [['--no-session-end']],
   ])('T16408: safestop without a session refuses the note (%j)', (flags) => {
-    // A caller with a terminal or CI job id gets a session on its first write, and the note with it.
-    const nobody = Object.fromEntries(
-      TERMINAL_KEY_SOURCES.map(({ envVar }) => [envVar, undefined]),
-    );
-    const refused = cli(['safestop', '--handoff', 'SAFESTOP NOTE', ...flags], nobody);
+    // A caller CLEO can name (a CI job, a terminal tab) gets a session of its own on its first write.
+    const refused = cli(['safestop', '--handoff', 'SAFESTOP NOTE', ...flags], {
+      CLEO_IMPLICIT_SESSION: '0',
+    });
     expect(refused.status).not.toBe(0);
     expect(refused.json).toMatchObject({
       success: false,

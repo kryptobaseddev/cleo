@@ -1904,7 +1904,7 @@ describe('cleo resume leads with the typed handoff (T15646)', () => {
       await addStops(from, to, padding);
       const without = await evidence();
       // Matching two smaller pages would still lose STOPs.
-      expect(without.board[0]?.current.length).toBeGreaterThanOrEqual(partial ? 24 : 45);
+      expect(without.board[0]?.current.length).toBeGreaterThanOrEqual(partial ? 25 : 45);
       expect(without.jobs).toBe(false);
       expect(without.board[3]).toBe(partial);
       // The holds leave no room for the root notes, and a cut note is never `checked` (T15916).
