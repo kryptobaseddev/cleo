@@ -117,6 +117,16 @@ function read(over: Partial<UploadReadOptions> = {}) {
   return { ...out, pages, rows };
 }
 
+/** Say that `by` signed the insert of a row that was sealed on its own. */
+function insertedBy(uid: string, by: string): void {
+  const done = db
+    .prepare(
+      "UPDATE _sync_txn SET replica = ? WHERE txn = (SELECT txn FROM _sync_op WHERE uid = ? AND o = 'I')",
+    )
+    .run(by, uid);
+  expect(done.changes).toBe(1);
+}
+
 /** Say that `by` made the last change to a row. */
 function writtenBy(table: string, uid: string, by: string): void {
   const m = readRowMeta(db, table, uid);
@@ -352,6 +362,17 @@ describe('what a row carries', () => {
     });
     expect(read().rows.map((r) => r.uid)).toEqual(expect.arrayContaining(['w-kept', 'w-3']));
 
+    // When the newest pruned row is not the uploader's, neither is the cutoff.
+    for (const mine of [false, null]) {
+      const theirs = read({ isMine: () => mine });
+      expect(theirs.pages.flatMap((p) => p.items.cutoffs)).toEqual([]);
+      expect(theirs.report.streams[PERSONAL]?.cutoffs).toEqual(none);
+      // The two rows that are left, and the cutoff.
+      expect(theirs.leftOut.brain_weight_history).toEqual({
+        [mine === false ? 'other-person' : 'unknown-author']: 3,
+      });
+    }
+
     // Sent once: no page brings it again, and the report still counts it.
     const { pages, report } = read({
       before: {
@@ -412,7 +433,7 @@ describe('what a row carries', () => {
 describe('conflicts', () => {
   const site = { stream: SHARED, seq: 1, txnIdx: 0, opIdx: 0 };
   const conflict = (columns: string[]) => ({
-    ...{ kind: 'concurrent-edit' as const, table: 'tasks_tasks', uid: 'u1', columns },
+    ...{ kind: 'field' as const, table: 'tasks_tasks', uid: 'u1', columns },
     ...{
       resolution: 'incoming-dropped' as const,
       opHlc: encodeHlc({ phys: 1, ctr: 0, replica: OTHER }),
@@ -469,10 +490,15 @@ describe('conflicts', () => {
 
 describe('what stays behind', () => {
   it('is every personal row of another or an unknown person, counted by table', () => {
-    write(note('mine') + note('other') + note('stranger') + task('T001', 'u1'));
-    seal();
-    writtenBy('brain_attention', 'uid-other', OTHER);
-    writtenBy('brain_attention', 'uid-stranger', STRANGER);
+    for (const sql of [note('mine') + task('T001', 'u1'), note('other'), note('stranger')]) {
+      write(sql);
+      seal();
+    }
+    insertedBy('uid-other', OTHER);
+    insertedBy('uid-stranger', STRANGER);
+    // Who changed a row last says nothing about whose it is.
+    writtenBy('brain_attention', 'uid-mine', OTHER);
+    writtenBy('brain_attention', 'uid-other', replica);
     writtenBy('tasks_tasks', 'u1', OTHER);
     const { pages, rows, leftOut, report } = read();
     expect(rows.filter((r) => r.tbl === 'brain_attention').map((r) => r.uid)).toEqual(['uid-mine']);
@@ -481,6 +507,37 @@ describe('what stays behind', () => {
     expect(report.streams[PERSONAL]?.tables.brain_attention?.count).toBe(1);
     // A shared row goes up whoever wrote it.
     expect(rows.map((r) => r.uid)).toContain('u1');
+  });
+
+  it('is a personal row whose insert is not known, unless the project had one member only', () => {
+    write(note('n1'));
+    seal();
+    db.exec('DELETE FROM _sync_op; DELETE FROM _sync_authored;');
+    expect(read().leftOut).toEqual({ brain_attention: { 'unknown-author': 1 } });
+    const alone = read({ isMine: () => true });
+    expect([alone.leftOut, alone.rows.map((r) => r.uid)]).toEqual([{}, ['uid-n1']]);
+  });
+
+  it('is what another person inserted under the uid of an own personal row', () => {
+    write(note('mine'));
+    seal();
+    const about = (uid: string) => ({
+      ...{ kind: 'uid-collision' as const, table: 'brain_attention', uid, columns: ['content'] },
+      ...{ resolution: 'op-voided' as const },
+      opHlc: encodeHlc({ phys: 1, ctr: 0, replica: OTHER }),
+    });
+    recordConflicts(
+      db,
+      { stream: SHARED, seq: 1, txnIdx: 0, opIdx: 0 },
+      [about('uid-mine')],
+      OTHER,
+      NOW,
+      { content: 'private mine' },
+      { content: 'private other' },
+    );
+    const { pages, leftOut } = read();
+    expect(JSON.stringify(pages)).not.toContain('private other');
+    expect(leftOut).toEqual({ brain_attention: { 'other-person': 1 } });
   });
 
   it('is a row without a clock, and a change that waits for its seal is told', () => {

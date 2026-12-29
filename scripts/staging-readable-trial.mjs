@@ -138,7 +138,7 @@ async function main(secret, dir) {
   // An open conflict, as if a change of another device had lost.
   const other = ids.uuidv7();
   const { uid } = db.prepare("SELECT uid FROM tasks_tasks WHERE id = 'T6'").get();
-  const lost = { kind: 'concurrent-edit', table: 'tasks_tasks', uid, columns: ['title'] };
+  const lost = { kind: 'field', table: 'tasks_tasks', uid, columns: ['title'] };
   const opHlc = clocks.encodeHlc({ phys: Date.now(), ctr: 0, replica: other });
   conflicts.recordConflicts(
     db,
