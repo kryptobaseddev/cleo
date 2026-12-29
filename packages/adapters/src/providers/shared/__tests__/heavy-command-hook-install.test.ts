@@ -550,6 +550,116 @@ describe('syncOpencodeHeavyCommandPlugin', () => {
     expect([other.args.command, light.args.command]).toEqual(['pnpm test', 'cat test-notes.md']);
     expect(calls()).toBe(1);
   });
+
+  it('has the default definition OpenCode 2 requires, and routes its shell tool (T15966)', async () => {
+    const project = join(dir, 'project');
+    syncOpencodeHeavyCommandPlugin(project, 'rewrite');
+    const mjs = join(dir, 'plugin-v2.mjs');
+    copyFileSync(join(project, '.opencode', 'plugins', OPENCODE_HEAVY_COMMAND_PLUGIN), mjs);
+    const answer = { command: 'cleo run -- pnpm test', timeout: 240_000, context: '[cleo] routed' };
+    fakeCleo(`cat > /dev/null\necho '${JSON.stringify(answer)}'`);
+    process.env.PATH = `${bin}:/usr/bin:/bin`;
+    type Content = string | Array<{ type: string; text: string }>;
+    interface ToolEvent {
+      tool: string;
+      id: string;
+      input?: { command?: string; timeout?: number; description?: string };
+      status?: string;
+      result?: { content: Content };
+    }
+    type Hook = (event: ToolEvent) => Promise<void> | void;
+    const mod = (await import(pathToFileURL(mjs).href)) as {
+      CleoHeavyCommand: (ctx: { directory: string }) => Promise<object>;
+      default: {
+        id: string;
+        server: (ctx: { directory: string }) => Promise<object>;
+        setup: (ctx: object) => Promise<void>;
+      };
+    };
+    expect(mod.default.id).toBe('cleo-heavy-command');
+    // OpenCode 1 reads the same definition through `server`.
+    expect(mod.default.server).toBe(mod.CleoHeavyCommand);
+    await mod.default.setup({});
+
+    const hooks = new Map<string, Hook>();
+    await mod.default.setup({
+      location: { directory: project },
+      tool: { hook: async (name: string, hook: Hook) => void hooks.set(name, hook) },
+    });
+    const runBefore = async (event: ToolEvent) => {
+      await hooks.get('execute.before')?.(event);
+      return event.input;
+    };
+    const runAfter = async (id: string, content: Content, status = 'completed') => {
+      const event: ToolEvent = { tool: 'shell', id, status, result: { content } };
+      await hooks.get('execute.after')?.(event);
+      return event.result?.content;
+    };
+    const input = { command: 'pnpm test', description: 'd' };
+    expect(await runBefore({ tool: 'shell', id: 'a', input })).toEqual({
+      command: answer.command,
+      timeout: 240_000,
+      description: 'd',
+    });
+    const passed = { type: 'text', text: 'passed' };
+    expect(await runAfter('a', [passed])).toEqual([
+      passed,
+      { type: 'text', text: '[cleo] routed' },
+    ]);
+    await runBefore({ tool: 'shell', id: 'b', input });
+    expect(await runAfter('b', 'passed')).toBe('passed\n\n[cleo] routed');
+    await runBefore({ tool: 'shell', id: 'c', input });
+    expect(await runAfter('c', 'boom', 'error')).toBe('boom');
+    expect(await runAfter('unknown', 'x')).toBe('x');
+    expect(await runBefore({ tool: 'read', id: 'd', input })).toEqual(input);
+    expect(await runBefore({ tool: 'shell', id: 'e' })).toBeUndefined();
+
+    // cleo cannot answer: the command runs unchanged, on both majors.
+    type V1Args = { args: { command: string } };
+    type V1Before = (input: { tool: string; callID: string }, output: V1Args) => Promise<void>;
+    const v1 = (await mod.default.server({ directory: project })) as {
+      'tool.execute.before': V1Before;
+    };
+    for (const script of ['cat > /dev/null\nexit 3', "cat > /dev/null\necho '{ not json'"]) {
+      fakeCleo(script);
+      expect(await runBefore({ tool: 'shell', id: 'f', input })).toEqual(input);
+      const output: V1Args = { args: { command: 'pnpm test' } };
+      await v1['tool.execute.before']({ tool: 'bash', callID: 'f' }, output);
+      expect(output.args).toEqual({ command: 'pnpm test' });
+    }
+  });
+
+  it.each([
+    ['1.2.10', true],
+    ['1.3.3', true],
+    ['1.3.4', false],
+    ['opencode v2.6.7', false],
+    ['unknown', false],
+  ])('loads in opencode %s, which calls every export: %s (T15966)', async (version, everyExport) => {
+    const own = join(dir, 'opencode-bin');
+    mkdirSync(own);
+    writeFileSync(join(own, 'opencode'), `#!/bin/sh\necho '${version}'\n`);
+    chmodSync(join(own, 'opencode'), 0o755);
+    process.env.PATH = `${own}:/usr/bin:/bin`;
+    const project = join(dir, 'project');
+    syncOpencodeHeavyCommandPlugin(project, 'rewrite');
+    expect(syncOpencodeHeavyCommandPlugin(project, 'rewrite')).toBe('unchanged');
+    const mjs = join(dir, 'plugin-loader.mjs');
+    copyFileSync(join(project, '.opencode', 'plugins', OPENCODE_HEAVY_COMMAND_PLUGIN), mjs);
+    type Loader = (input: { directory: string }) => Promise<object>;
+    const mod = (await import(pathToFileURL(mjs).href)) as Record<string, Loader | object>;
+    expect('default' in mod).toBe(!everyExport);
+    if (!everyExport) return;
+    // The loader of opencode before 1.3.4: each distinct export is called.
+    for (const plugin of new Set(Object.values(mod))) {
+      expect(plugin).toBeTypeOf('function');
+      if (typeof plugin !== 'function') continue;
+      expect(Object.keys(await plugin({ directory: project }))).toEqual([
+        'tool.execute.before',
+        'tool.execute.after',
+      ]);
+    }
+  });
 });
 
 describe('installer wiring', () => {
