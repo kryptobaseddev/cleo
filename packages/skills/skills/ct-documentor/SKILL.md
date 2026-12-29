@@ -1,7 +1,7 @@
 ---
 name: ct-documentor
 description: Documentation coordinator with CLEO style guide compliance. Routes every canonical-doc write (spec, adr, research, handoff, note, llm-readme) through the docs SSoT via `cleo docs add` / `cleo docs publish` / `cleo docs fetch` — never raw filesystem writes. Carries the CLEO writing and review guides as references and coordinates ct-spec-writer and ct-adr-recorder. Use when creating or updating documentation files, consolidating scattered documentation, or validating documentation against style standards. Triggers on documentation tasks, doc update requests, or style guide compliance checks.
-version: 3.52.0
+version: 3.53.0
 protocol: null
 dependencies:
   - ct-spec-writer
@@ -16,7 +16,7 @@ compatibility:
   - gemini-cli
 license: MIT
 metadata:
-  version: 3.52.0
+  version: 3.53.0
   tier: core
   install: harness
   covers:
@@ -53,6 +53,14 @@ surfaces** — do not present them as the default path to agents.
 `supersede`, `query --similar`, `graph`, `versions`, `sync`, `merge`,
 `schema`, `list-types`, `serve`/`open`/`stop`/`viewer-status`, `status`,
 `publish-pr`, `doctor`.
+
+For offline agent handoff, `cleo docs llm-output --for T123 --mode pack --out notes.zst`
+creates a private new file containing that task's current named text, including Pages.
+Keep packs private. They are unencrypted and may contain sensitive content written into a document. The limits are 4096 documents, 16 MiB each and 512 MiB total.
+List it with `cleo docs llm-output --for T123 --mode pack --in notes.zst`.
+Append `--query "harvest"` for exact case-sensitive body search or `--slug field-guide`
+for one verified UTF-8 body with its version and SHA-256. Read the JSON content field
+without normalizing line endings. Retrieve referenced slugs independently.
 
 T13361 retired the legacy verbs `search`, `find`, `rank` (use `query`),
 `generate`, `export` (use `llm-output`), `gap-check` (use `check`), and
