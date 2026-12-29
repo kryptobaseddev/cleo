@@ -362,11 +362,22 @@ export function redactJsonText(text: string): string {
 }
 
 /**
- * A password written down in prose or YAML: `password: x`, `dbPassword=x`, `**Passphrase:** "x y"`.
- * A masked one is left as it is.
+ * One character of an unquoted word. A quotation mark belongs to it (`hun"ter2`), unless it closes
+ * what stands around the word: only closing punctuation, or the next JSON field, follows it.
  */
-const WRITTEN_PASSWORD_RE =
-  /(pass(?:word|wd|phrase)["'*`]*[ \t]*[:=]\**[ \t]*)(?!["'`]?\[REDACTED\])(?:"[^"\n]+"|'[^'\n]+'|`[^`\n]+`|[^\s"'`]+)/gi;
+const WORD_CHAR = String.raw`(?!["'\x60](?:[)\]},;:.!?]*(?:\s|$)|[)\]}]*,["{[]))\S`;
+
+/**
+ * A password written down in prose or YAML: `password: x`, `dbPassword=x`, `**Passphrase:** "x y"`.
+ * In order: the label; not a masked or empty value; a quoted text (its marks may be escaped, and
+ * a word may go on right after it), or a word.
+ */
+const WRITTEN_PASSWORD_RE = new RegExp(
+  String.raw`(pass(?:word|wd|phrase)["'*\x60]*[ \t]*[:=]\**[ \t]*)` +
+    String.raw`(?!["'\x60]?\[REDACTED\]|(["'\x60])\2(?:[\s,;)\]}]|$))` +
+    String.raw`(?:(\\?["'\x60])(?:(?!\3)(?:\\.|[^\\\n]))+\3(?:\w(?:${WORD_CHAR})*)?|(?:${WORD_CHAR})+)`,
+  'gi',
+);
 
 /**
  * Redact a text an agent wrote for others to read: {@link redactJsonText}, and the word or the
