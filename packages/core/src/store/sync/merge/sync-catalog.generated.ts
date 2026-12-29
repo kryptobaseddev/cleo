@@ -802,6 +802,9 @@ export const SYNC_CATALOG: SyncCatalog = {
         {"columns":["attachment_uid"],"table":"conduit_attachments","targetColumns":["uid"],"onDelete":"NO ACTION"}
       ],
       "onParentDelete": "conflict",
+      "file": {
+        "sha256": "content_hash"
+      },
       "uniqueKeys": [
         {"columns":["id"],"onClash":"refuse"}
       ]
@@ -1054,6 +1057,9 @@ export const SYNC_CATALOG: SyncCatalog = {
         {"columns":["supersedes"],"table":"docs_attachments","targetColumns":["id"],"onDelete":"NO ACTION"}
       ],
       "onParentDelete": "conflict",
+      "file": {
+        "sha256": "sha256"
+      },
       "uniqueKeys": [
         {"columns":["sha256"],"onClash":"same-row"},
         {"columns":["slug"],"where":"slug IS NOT NULL","onClash":"suffix-uid"}

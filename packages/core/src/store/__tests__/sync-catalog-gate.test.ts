@@ -88,6 +88,7 @@ describe('sync catalog', () => {
       stores.project.exec(`CREATE UNIQUE INDEX t16180_a ON tasks_tasks (title);
         CREATE UNIQUE INDEX t16180_b ON tasks_sessions (lower(name));
         DROP INDEX uniq_docs_attachments_slug;
+        ALTER TABLE conduit_attachment_versions RENAME COLUMN content_hash TO t16535;
         CREATE TABLE t16180_new (id TEXT PRIMARY KEY);`);
       const derive = () => deriveSyncCatalog(stores);
       expect(derive).toThrow(/project\.tasks_tasks: unique key \(title\) has no clash answer/);
@@ -96,9 +97,24 @@ describe('sync catalog', () => {
       );
       expect(derive).toThrow(/project\.docs_attachments: KEY_CLASHES answers \(slug\)/);
       expect(derive).toThrow(/project\.t16180_new: it has no class/);
+      expect(derive).toThrow(
+        /project\.conduit_attachment_versions: FILE_COLUMNS names content_hash, which does not travel/,
+      );
     } finally {
       stores.project.exec('ROLLBACK TO t16180; RELEASE t16180');
     }
+  });
+
+  it.skipIf(UPDATE)('says which tables name a file, and in which column (T16535)', () => {
+    const files = (['project', 'global'] as const).flatMap((scope) =>
+      Object.entries(SYNC_CATALOG[scope]).flatMap(([name, table]) =>
+        table.sync === 'rows' && table.file ? [`${scope}.${name}.${table.file.sha256}`] : [],
+      ),
+    );
+    expect(files).toEqual([
+      'project.conduit_attachment_versions.content_hash',
+      'project.docs_attachments.sha256',
+    ]);
   });
 
   it.skipIf(UPDATE)('looks a table up by scope and name', () => {

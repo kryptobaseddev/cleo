@@ -69,6 +69,20 @@ const KEY_CLASHES: Readonly<
   },
 };
 
+/**
+ * The column with the sha256 of a body in the blob store
+ * (`.cleo/blobs/blobs/<sha256>`), for each table whose rows name one. Other
+ * hash columns only compare: what a publication last wrote, a stored row's text.
+ */
+export const FILE_COLUMNS: Readonly<Record<TableScope, Readonly<Record<string, string>>>> = {
+  project: {
+    docs_attachments: 'sha256',
+    // Every version of a document. Its readers resolve the body by this hash (T14329).
+    conduit_attachment_versions: 'content_hash',
+  },
+  global: {},
+};
+
 interface ColumnRow {
   readonly name: string;
   readonly type: string;
@@ -340,6 +354,9 @@ function rowsTable(
     references,
     foreignKeys: foreignKeysOf(db, spec.table),
     ...(isParent && onParentDelete ? { onParentDelete } : {}),
+    ...(FILE_COLUMNS[scope][spec.table]
+      ? { file: { sha256: FILE_COLUMNS[scope][spec.table] } }
+      : {}),
     uniqueKeys: uniqueKeysOf(db, scope, def, spec, info, report),
   };
   return table;
@@ -398,6 +415,12 @@ function scopeCatalog(
     } else {
       report('its class syncs, but it has neither a row identity nor an exemption');
     }
+  }
+  for (const [name, column] of Object.entries(FILE_COLUMNS[scope])) {
+    const table = out[name];
+    const fact = table?.sync === 'rows' ? table.columns[column] : undefined;
+    if (!fact || fact.onWire === false)
+      problems.push(`${scope}.${name}: FILE_COLUMNS names ${column}, which does not travel`);
   }
   return out;
 }
