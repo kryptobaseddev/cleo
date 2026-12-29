@@ -1560,6 +1560,7 @@ export async function orchestrateSpawnExecute(
             lockToken: execLock.token,
             prompt: rawPrompt,
             leadMailbox: (await resolveLeadMailbox(cwd, opts.leadMailbox)) ?? null,
+            ...(workerMailbox ? { mailbox: workerMailbox } : {}),
             // T15383: forward the broker socket address (not a bearer token) to Orca launch.
             ...(brokerSocket ? { signingBrokerSocket: brokerSocket } : {}),
           },
@@ -1798,6 +1799,7 @@ export async function orchestrateSpawnExecute(
             pgid: null,
             worktree: agentWorkingDirectory,
             leadMailbox: (await resolveLeadMailbox(cwd, opts.leadMailbox)) ?? null,
+            mailbox: workerMailbox,
             sessionId: activeSessionId,
           },
           cwd,

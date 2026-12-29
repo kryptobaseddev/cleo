@@ -1579,6 +1579,41 @@ export function stuckAgentsLine(agents: readonly MbxStuckAgent[]): string | null
   return `W_STUCK_AGENTS: ${agents.length} agent(s) show ${state} but look stuck: ${parts.join('; ')}. Snapshot up to 10 s old. Check each session (agentmbx diagnostics --mailbox <name>) before acting.`;
 }
 
+/** Who holds a mailbox and what waits in it, from {@link readMailboxState}. */
+export interface MailboxState {
+  /** The session holding it, or `null` when it can be claimed or does not exist. */
+  holder: Required<MbxSession> | null;
+  /** Messages nobody acknowledged, without a lone first message (a worker's start message). */
+  unread: number;
+}
+
+/**
+ * Read one mailbox of this machine, whether or not it was ever claimed (T16364). Read-only.
+ *
+ * @param name - Mailbox name.
+ * @param runner - Process runner (default {@link runAgentMbx}).
+ * @returns Holder and unread count, or a warning when AgentMBX does not say.
+ * @task T16364
+ */
+export async function readMailboxState(
+  name: string,
+  runner?: MbxRunner,
+): Promise<MbxOutcome<MailboxState>> {
+  const r = await runnerOf(runner)(['identity', 'list', '--all', '--json']);
+  const rows = r.exitCode === 0 ? asRecord(parseJson(r.stdout))?.['identities'] : null;
+  if (!Array.isArray(rows)) return { ok: false, warning: 'AgentMBX gave no list of mailboxes.' };
+  const row = rows.map(asRecord).find((item) => str(item, 'name') === name);
+  if (!row) return { ok: true, value: { holder: null, unread: 0 } };
+  const unread = typeof row['unread'] === 'number' ? row['unread'] : 0;
+  const value = { holder: null, unread: row['messages'] === 1 ? 0 : unread };
+  if (row['claimable'] === true) return { ok: true, value };
+  const held = asRecord(row['holder']);
+  const holder = { cli: str(held, 'cli'), session: str(held, 'session_id') };
+  return holder.cli && holder.session
+    ? { ok: true, value: { ...value, holder } }
+    : { ok: false, warning: `AgentMBX does not say who holds ${name}.` };
+}
+
 /** The mailbox a worker is started with (T16360). */
 export interface WorkerMailbox {
   /** Mailbox name; no mailbox of that name existed on this machine when it was planned. */

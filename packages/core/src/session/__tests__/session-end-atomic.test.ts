@@ -75,6 +75,7 @@ vi.mock('../../orchestrate/agentmbx.js', async (original) => {
 import { getTaskLinks } from '../../memory/brain-links.js';
 import { fetchBrainEntries } from '../../memory/brain-retrieval.js';
 import { writeLeadRecord } from '../../orchestrate/lead-records.js';
+import { recordWorker } from '../../orchestrate/worker-records.js';
 import { allocateScratch, releaseScratch } from '../../paths.js';
 import { registerBackgroundJob } from '../../sessions/background-jobs.js';
 import { recordDecision } from '../../sessions/decisions.js';
@@ -1423,6 +1424,44 @@ describe('session end mailbox (T15648)', () => {
     expect(box.held).toBe(true);
   });
 
+  // T16364: the store records which mailbox the spawn named for the worker of this session.
+  it.each([
+    ['releases the mailbox on its worker record', null],
+    ['leaves it when another live session goes by that name', 'proj-t001'],
+    ['leaves it when the record belongs to another session', 'other-record'],
+  ])('T16364: the end of a worker %s', async (_, other) => {
+    const name = 'proj-t001';
+    const sibling = 'ses_20261224000001_abcdef';
+    await setAgent(sibling, other ?? 'someone-else');
+    await recordWorker(
+      {
+        taskId: 'T001',
+        instanceId: 'inst-1',
+        agentId: 'lead',
+        provider: 'claude-code',
+        pid: null,
+        pgid: null,
+        worktree: root,
+        leadMailbox: null,
+        mailbox: name,
+        sessionId: other === 'other-record' ? sibling : SID,
+      },
+      root,
+    );
+    const answer = {
+      ...RECEIPT,
+      target: { ...RECEIPT.target, agent: name },
+      result: { ...RECEIPT.result, agent: name },
+    };
+    const box = agentmbx({ name, answer });
+    expect(await sessionEnd(root, NOTE)).toMatchObject(
+      other
+        ? { success: true, data: { mailbox: { state: 'unchecked' } } }
+        : { success: true, data: { ended: true, mailbox: { state: 'released', name } } },
+    );
+    expect(box.released).toEqual(other ? [] : [`claude:${HARNESS}`]);
+  });
+
   it.each([
     'ended',
     'crashed, and is still marked active',
@@ -1459,6 +1498,29 @@ describe('session end mailbox (T15648)', () => {
     });
     expect(box.released).toEqual([`claude:${HARNESS}`]);
     expect(office().holder).toBeNull();
+  });
+
+  it('releases the mailbox its spawn named for a worker in that same harness (T16364)', async () => {
+    exec('DELETE FROM session_terminal_bindings');
+    const { recordWorker } = await import('../../orchestrate/worker-records.js');
+    await recordWorker(
+      {
+        taskId: 'T001',
+        instanceId: 'inst-1',
+        agentId: 'agent-t001',
+        provider: 'claude-code',
+        pid: null,
+        pgid: null,
+        worktree: root,
+        leadMailbox: null,
+        mailbox: MAILBOX,
+        sessionId: SID,
+      },
+      root,
+    );
+    const box = agentmbx();
+    expect(await sessionEnd(root, NOTE)).toMatchObject(released);
+    expect(box.released).toEqual([`claude:${HARNESS}`]);
   });
 
   it('leaves a mailbox alone when its harness session belongs to another active session', async () => {
