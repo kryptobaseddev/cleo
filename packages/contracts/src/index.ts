@@ -3592,6 +3592,7 @@ export {
   type CloudJournalTableOps,
   type CloudLeaseReleaseResult,
   type CloudNumberReport,
+  type CloudOldReopen,
   type CloudPushResult,
   type CloudRestoreNext,
   type CloudRestoreResult,

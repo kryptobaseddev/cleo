@@ -35,6 +35,7 @@ import {
   listConflicts,
   resolveConflict,
 } from '../store/sync/conflicts.js';
+import { waitingOldReopens } from '../store/sync/old-reopens.js';
 import { activeReplica } from '../store/sync/replica.js';
 import { hasTable } from '../store/sync/schema.js';
 import type { NexusCloudOptions } from './nexus-cloud.js';
@@ -78,8 +79,9 @@ export async function nexusCloudConflicts(
 ): Promise<CloudConflictsResult> {
   const scope = opts.scope ?? 'project';
   const db = await storeOf(scope, opts.cwd);
+  const oldReopens = scope === 'project' ? waitingOldReopens(db) : [];
   if (!hasTable(db, '_sync_conflict')) {
-    return { scope, open: 0, total: 0, conflicts: [], warnings: [NOT_SYNCING] };
+    return { scope, open: 0, total: 0, conflicts: [], oldReopens, warnings: [NOT_SYNCING] };
   }
   const rows = listConflicts(db, {
     open: opts.all !== true,
@@ -105,6 +107,7 @@ export async function nexusCloudConflicts(
         fields: d.fields.map((f) => ({ ...f })),
       };
     }),
+    oldReopens,
     warnings: warning ? [warning] : [],
   };
 }

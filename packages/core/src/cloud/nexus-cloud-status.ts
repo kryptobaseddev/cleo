@@ -305,6 +305,9 @@ async function readStoreSnapshot<T>(
 /** Warning: a store's sync journal could not be read for `cleo cloud status` (T12998). */
 export const W_NEXUS_SYNC_UNREADABLE = 'W_NEXUS_SYNC_UNREADABLE';
 
+/** Warning: waiting changes hold reopens that sync will refuse (T16487). */
+export const W_SYNC_OLD_REOPENS = 'W_SYNC_OLD_REOPENS';
+
 /** No outbox to count yet: the store has not joined a stream (T13717). */
 const UNSENT_UNKNOWN: CloudSyncUnknown = {
   known: false,
@@ -700,9 +703,16 @@ export async function readCloudSyncStatus(
   stores.push({ scope: 'global', path: join(globalHome, 'cleo.db'), stream: null });
   const streams: CloudStatusSyncStream[] = [];
   for (const store of stores) {
-    const read = await readStoreSnapshot(store.path, (db) =>
-      readStoreSyncStream(db, store.scope, store.stream, store.path),
-    );
+    const read = await readStoreSnapshot(store.path, async (db) => {
+      if (store.scope === 'project') {
+        const { oldReopensMessage, waitingOldReopens } = await import(
+          '../store/sync/old-reopens.js'
+        );
+        const message = oldReopensMessage(waitingOldReopens(db));
+        if (message !== null) warnings.push({ code: W_SYNC_OLD_REOPENS, message });
+      }
+      return readStoreSyncStream(db, store.scope, store.stream, store.path);
+    });
     if (read.kind === 'absent') continue;
     if (read.kind === 'unreadable') {
       warnings.push({

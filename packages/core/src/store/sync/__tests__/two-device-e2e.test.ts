@@ -35,7 +35,13 @@ import { deriveKey, generateEd25519, hmacSha256, randomKey } from '../../../clou
 import { pullDocBytes, pushDocBytes } from '../../../cloud/doc-bytes.js';
 import { Http } from '../../../cloud/http.js';
 import { Journal } from '../../../cloud/journal.js';
-import { readStoreSyncStream, withServerFacts } from '../../../cloud/nexus-cloud-status.js';
+import { nexusCloudConflicts } from '../../../cloud/nexus-cloud-conflicts.js';
+import {
+  readCloudSyncStatus,
+  readStoreSyncStream,
+  W_SYNC_OLD_REOPENS,
+  withServerFacts,
+} from '../../../cloud/nexus-cloud-status.js';
 import {
   prepareSecretOpens,
   prepareSecretSeals,
@@ -71,6 +77,7 @@ import { listConflicts } from '../conflicts.js';
 import { setSyncFlag, syncSetTables } from '../flags.js';
 import { completeGenesis, cutGenesis, cutGenesisWithSnapshot, joinStream } from '../genesis.js';
 import { inboxCounts } from '../inbox.js';
+import { waitingOldReopens } from '../old-reopens.js';
 import {
   type PulledStreamSegment,
   type PullStreamOptions,
@@ -564,6 +571,81 @@ describe('evidence dropped with a refused reopen can be brought back (T16357)', 
     await pull(a, stream);
     await pull(b, stream);
     for (const r of [a, b]) expect(row(r)).toEqual({ status: 'done', evidence: '{"v":"third"}' });
+  });
+});
+
+describe('old-style reopens are listed before a drain refuses them (T16487)', () => {
+  const task = `INSERT INTO tasks_tasks (id, title, type, status, priority, uid, birth_fp)
+    VALUES ('T1', 'shared task', 'task', 'pending', 'medium', 'uid-T1', 'fp-T1')`;
+  const evidence = (v: string): string =>
+    `UPDATE tasks_tasks SET verification_json = '{"v":"${v}"}' WHERE id = 'T1'`;
+  const done =
+    "UPDATE tasks_tasks SET status = 'done', pipeline_stage = 'contribution' WHERE id = 'T1'";
+  /** Completed, reopened under `op`, evidence twice, completed again. */
+  const history = (db: DatabaseSync, op: string): void => {
+    write(db, task);
+    write(db, evidence('first'));
+    write(db, done);
+    write(db, "UPDATE tasks_tasks SET status = 'pending' WHERE id = 'T1'", JSON.stringify({ op }));
+    write(db, evidence('second'));
+    write(db, evidence('third'));
+    write(db, done);
+  };
+  const found = (source: 'received' | 'unsent') => [
+    { taskId: 'T1', uid: 'uid-T1', source, reopens: 1, evidence: 2 },
+  ];
+  const statusWarnings = async (name: string): Promise<CloudWarning[]> => {
+    const warnings: CloudWarning[] = [];
+    await readCloudSyncStatus(join(dir, name), STREAM, warnings, join(dir, 'cleo'));
+    return warnings.filter((w) => w.code === W_SYNC_OLD_REOPENS);
+  };
+
+  it('captured, packed and received ones, as many as the drain then refuses', async () => {
+    const { a, b } = await twoDevices();
+    const stream = fakeStream();
+    history(a.db, 'tasks.update');
+    expect(waitingOldReopens(a.db)).toEqual(found('unsent'));
+    sealPending(a.db, {
+      scope: 'project',
+      replica: replicaOf(a),
+      now: nextClock,
+      env: {},
+      allowUnreleased: true,
+    });
+    expect(a.db.prepare('SELECT count(*) AS n FROM _sync_capture').get()).toEqual({ n: 0 });
+    expect(waitingOldReopens(a.db)).toEqual(found('unsent'));
+    const [warning] = await statusWarnings('a');
+    expect(warning?.message).toMatch(
+      /2 later evidence change\(s\).*Nothing is lost.*conflict record/,
+    );
+    expect(warning?.message).toContain('cleo cloud conflicts');
+
+    await push(a, stream);
+    expect(waitingOldReopens(a.db)).toEqual([]);
+    await pull(b, stream);
+    expect(waitingOldReopens(b.db)).toEqual([]);
+    const refused = listConflicts(b.db, { stream: STREAM }).map((c) => c.rule);
+    expect(refused.filter((r) => r === 'task.status.absorbing')).toHaveLength(1);
+    expect(refused.filter((r) => r === 'task.verification.frozen-on-done')).toHaveLength(2);
+
+    // The same transactions as they stood before the apply took them.
+    b.db.exec("UPDATE _sync_inbox SET status = 'staged'");
+    const { oldReopens } = await nexusCloudConflicts({ cwd: join(dir, 'b'), offline: true });
+    expect(oldReopens).toEqual(found('received'));
+    expect(await statusWarnings('b')).toHaveLength(1);
+  });
+
+  it('a reopen under its own name is none', async () => {
+    const { a, b } = await twoDevices();
+    const stream = fakeStream();
+    history(a.db, 'tasks.reopen');
+    expect(waitingOldReopens(a.db)).toEqual([]);
+    expect(await statusWarnings('a')).toEqual([]);
+    await push(a, stream);
+    await pull(b, stream);
+    expect(listConflicts(b.db, { stream: STREAM })).toEqual([]);
+    b.db.exec("UPDATE _sync_inbox SET status = 'staged'");
+    expect(waitingOldReopens(b.db)).toEqual([]);
   });
 });
 
