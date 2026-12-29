@@ -12,7 +12,6 @@
 
 import type { BrainObservationType } from '@cleocode/contracts';
 import { ExitCode } from '@cleocode/contracts/exit-codes.js';
-import { boundedErrorMessage } from '../lib/error-message.js';
 import type { DebriefData, DebriefDecision } from '../sessions/handoff.js';
 import type { BrainCompactHit, SearchBrainCompactResult } from './brain-retrieval.js';
 
@@ -157,6 +156,12 @@ function emptyResult(): SessionMemoryResult {
   };
 }
 
+/** The bounded cause of a failure; its module loads only here, never at startup (T13126). */
+async function causeOf(err: unknown): Promise<string> {
+  const { boundedErrorMessage } = await import('../lib/error-message.js');
+  return boundedErrorMessage(err);
+}
+
 /** Primary SQLite result codes of a store that is out: BUSY, CORRUPT, CANTOPEN, NOTADB. */
 const STORE_OUT_CODES: readonly number[] = [5, 11, 14, 26];
 
@@ -181,7 +186,7 @@ async function isStoreOut(err: unknown): Promise<boolean> {
   }
   const { isSqliteBusy } = await import('../store/with-retry.js');
   const { isStoreCorruption } = await import('../store/restore-marker.js');
-  const text = new Error(boundedErrorMessage(err));
+  const text = new Error(await causeOf(err));
   return (
     isSqliteBusy(text) ||
     isStoreCorruption(text) ||
@@ -232,15 +237,13 @@ async function recordItem(
       result.observationsPending++;
     } else if (observed.gateReason?.startsWith('gate-error:')) {
       // The gate could not read the store: a failure, not a verdict on the item.
-      result.errors.push(
-        `Failed to create observation: ${boundedErrorMessage(observed.gateReason)}`,
-      );
+      result.errors.push(`Failed to create observation: ${await causeOf(observed.gateReason)}`);
       if (await isStoreOut(new Error(observed.gateReason))) return 'store-out';
     } else {
       result.observationsRejected++;
     }
   } catch (err) {
-    result.errors.push(`Failed to create observation: ${boundedErrorMessage(err)}`);
+    result.errors.push(`Failed to create observation: ${await causeOf(err)}`);
     if (await isStoreOut(err)) return 'store-out';
   }
   return null;
@@ -291,7 +294,7 @@ export async function persistSessionMemory(
     getMemoryLinks = links.getMemoryLinks;
     linkPrevalidatedMemoryToTask = links.linkPrevalidatedMemoryToTask;
   } catch (err) {
-    result.errors.push(`Failed to load brain modules: ${boundedErrorMessage(err)}`);
+    result.errors.push(`Failed to load brain modules: ${await causeOf(err)}`);
     return result;
   }
 
@@ -364,7 +367,7 @@ export async function persistSessionMemory(
       result.linksCreated++;
     } catch (err) {
       result.errors.push(
-        `Failed to link observation ${entry.id} to task ${taskId}: ${boundedErrorMessage(err)}`,
+        `Failed to link observation ${entry.id} to task ${taskId}: ${await causeOf(err)}`,
       );
       if (await isStoreOut(err)) {
         reportNotTried(items.slice(index + 1), result);
@@ -481,7 +484,7 @@ export async function ingestStructuredSummary(
     }
   } catch (err) {
     // A malformed summary: what was read before the fault is still stored.
-    result.errors.push(`Failed to read the session summary: ${boundedErrorMessage(err)}`);
+    result.errors.push(`Failed to read the session summary: ${await causeOf(err)}`);
   }
   try {
     const { observeBrain } = await import('./brain-retrieval.js');
@@ -492,7 +495,7 @@ export async function ingestStructuredSummary(
       }
     }
   } catch (err) {
-    result.errors.push(`Failed to load brain modules: ${boundedErrorMessage(err)}`);
+    result.errors.push(`Failed to load brain modules: ${await causeOf(err)}`);
   }
   return result;
 }

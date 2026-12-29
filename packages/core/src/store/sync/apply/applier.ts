@@ -530,6 +530,8 @@ function keyCollision(
     | undefined;
   // The holder is this row, or a row the transaction deletes first (a key re-used).
   if (!row || row.uid === op.u || (row.uid !== null && goneInTxn(row.uid))) return null;
+  // A criterion's one key is its id, judged above by its holder's uid: this one gives it up (T16294).
+  if (op.t === CRITERIA && row.uid !== null) return null;
   return {
     kind: 'key-collision',
     table: op.t,
@@ -673,9 +675,13 @@ function planTxn(
         holds: holds(),
       };
     }
+    // An own criterion's echo passes the claim of a later own one: this device gave
+    // the later one the id only after the edit that freed it (T16294).
+    const passesClaim = op.t === CRITERIA && st.replicaId === localReplica;
+    const gone = (uid: string): boolean => states.get(rowKey(op.t, uid))?.live === false;
     const keyClash = states.has(k)
       ? null
-      : keyCollision(db, def, op, (uid) => states.get(rowKey(op.t, uid))?.live === false, claims);
+      : keyCollision(db, def, op, gone, passesClaim ? undefined : claims);
     if (keyClash !== null) {
       return {
         kind: 'pending',
