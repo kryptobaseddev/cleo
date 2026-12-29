@@ -27,6 +27,7 @@ import { captureSessionHolds } from '../../../../../core/src/store/lead-directiv
 import { linkTaskPr } from '../../../../../core/src/tasks/pr-link.js';
 import { resetCliDispatcher } from '../../../dispatch/adapters/cli.js';
 import { SessionHandler } from '../../../dispatch/domains/session.js';
+import { TasksHandler } from '../../../dispatch/domains/tasks.js';
 import { cliOutput } from '../../renderers/index.js';
 import { briefingCommand } from '../briefing.js';
 import { resumeCommand } from '../resume.js';
@@ -547,6 +548,82 @@ const views: Record<string, () => Promise<unknown>> = {
 
 type Listed = SessionOps['directive.list'][1];
 const directives = () => cli(sessionCommand, 'directive', 'list');
+
+describe('T16476 note hold receipts', () => {
+  const timed = 'After main run 52528791735 ends: no merge for 20 minutes.';
+  const history = 'Yesterday the team waited 20 minutes before merging.';
+  const ifHold = "cleo session directive add 'HOLD: <restriction and expiry>' --task T001";
+
+  it('keeps routine updates short even alongside a recognized hold', async () => {
+    const result = await cli(updateCommand, 'T001', '--note', history, '--note', HOLD);
+    expect(result).toMatchObject({ noteHolds: { recognized: [2], notesOnly: [1] } });
+    expect(result).not.toHaveProperty('noteHolds.ifHold');
+  });
+
+  it('suggests a directive for an unrecognized instruction without changing its meaning', async () => {
+    expect(await note('T001', 'Do not restart the release job.')).toMatchObject({
+      noteHolds: { recognized: [], notesOnly: [1], ifHold },
+    });
+    expect(await directives()).toMatchObject({ directives: [] });
+  });
+
+  it('warns on prose, then carries the explicit directive and its retirement across sessions', async () => {
+    expect(await note('T001', timed)).toMatchObject({
+      noteHolds: { recognized: [], notesOnly: [1], ifHold },
+    });
+    expect(await directives()).toMatchObject({ directives: [] });
+    const text = `HOLD: ${timed}`;
+    const { directive } = (await cli(
+      sessionCommand,
+      'directive',
+      'add',
+      text,
+      '--task',
+      'T001',
+    )) as SessionOps['directive.add'][1];
+    expect(await save('T001')).not.toHaveProperty('noteHolds');
+    asWorker(0);
+    for (const read of [await surfaces.board(), await views['MCP lead']!()]) {
+      expect(read).toMatchObject({
+        directives: { current: [{ id: directive.id, text }] },
+        authority: 'evidence-only',
+        leadTransfer: { authorized: false },
+      });
+    }
+    for (const read of [await surfaces.resume(), await views['MCP resume']!()]) {
+      expect(JSON.stringify(read)).toContain(text);
+    }
+    expect(await mcp('cleo_session_directive_list', {})).toMatchObject({
+      directives: [{ id: directive.id, text, state: 'current' }],
+    });
+    asLead();
+    await retire(directive.id, 'Run ended and the interval elapsed');
+    asWorker(1);
+    for (const read of [await directives(), await mcp('cleo_session_directive_list', {})]) {
+      expect(read).toMatchObject({ directives: [{ id: directive.id, text, state: 'retired' }] });
+    }
+  });
+
+  it('uses persisted note numbers for mixed batches and never promotes a historical mention', async () => {
+    expect(await note('T001', HOLD)).toMatchObject({
+      noteHolds: { recognized: [1], notesOnly: [] },
+    });
+    const gateway = createGatewayHandler({ handlers: new Map([['tasks', new TasksHandler()]]) });
+    const result = await callTool(gateway, 'cleo_tasks_update', {
+      taskId: 'T001',
+      notes: [history, STOP, timed],
+    });
+    expect(JSON.parse(result.content[0]!.text).data).toMatchObject({
+      noteHolds: { recognized: [3], notesOnly: [2, 4], ifHold },
+    });
+    expect(await directives()).toMatchObject({
+      directives: [
+        { id: 'T001#1', text: HOLD },
+        { id: 'T001#3', text: STOP },
+      ],
+    });
+  });
+});
 
 describe('T16361 current instruction pages', () => {
   const page = async (cursor: string) => {
