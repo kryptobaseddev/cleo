@@ -613,7 +613,9 @@ describe('T932 — orchestrate-engine integration with composeSpawnPayload', () 
       );
 
     it.each([
-      ['other@machine', 'E_LEAD_MAILBOX_INVALID'],
+      ['other@', 'E_LEAD_MAILBOX_INVALID'],
+      // A full address is valid since T16360, but only one of this machine is held here.
+      ['other@machine', 'E_LEAD_MAILBOX_UNHELD'],
       ['unheld', 'E_LEAD_MAILBOX_UNHELD'],
     ])('T15887 rejects %s before creating a worker or touching a worktree', async (name, code) => {
       const { getTaskAccessor } = await import('@cleocode/core/internal');

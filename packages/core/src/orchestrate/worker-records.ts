@@ -1500,21 +1500,24 @@ export async function settleWorkerAtSpawn(
     cwd,
   );
   if (spawned.running && (hasExitHook || pid !== null)) return true;
-  // A still-running worker closed only for lack of tracking keeps its session.
-  const closed = await closeWorker(updated, spawned.stopStatus, cwd, !spawned.running);
+  // A still-running worker closed only for lack of tracking keeps its session. A failed spawn
+  // ends its own session, after it gave the task claim back (T12502).
+  const ran = spawned.stopStatus !== 'failed';
+  const closed = await closeWorker(updated, spawned.stopStatus, cwd, !spawned.running, ran);
   if (closed && !spawned.running) await skipWorkerNotice(closed, cwd);
   return false;
 }
 
 /**
- * Close a pre-spawn record whose spawn threw: the worker never ran.
+ * Close a pre-spawn record whose spawn threw: the worker never ran. Its session is left to
+ * the spawn, which first gives the task claim back (T12502).
  *
  * @param record - The record written before spawn.
  * @param cwd - Project root.
  */
 export async function abandonWorkerRecord(record: WorkerRecord, cwd: string): Promise<void> {
   if (record.execution) return;
-  const closed = await closeWorker(record, 'failed', cwd, true);
+  const closed = await closeWorker(record, 'failed', cwd, true, false);
   if (closed) await skipWorkerNotice(closed, cwd);
 }
 
@@ -1575,6 +1578,7 @@ export async function deriveWorkerExitStatus(
  * exit ({@link settleOrcaWorkerResource}).
  *
  * @param workerGone - True when the worker process has exited or never ran.
+ * @param retireSession - False when the spawn ends the session of a gone worker itself.
  * @returns The closed record, or null when another caller closed it first.
  */
 async function closeWorker(
@@ -1582,12 +1586,13 @@ async function closeWorker(
   explicitStatus: WorkerExitStatus | undefined,
   cwd: string,
   workerGone: boolean,
+  retireSession = true,
 ): Promise<WorkerRecord | null> {
   const closed = await claimWorkerStop(record.recordId, explicitStatus, cwd, workerGone);
   if (!closed?.stoppedAt) return null;
   await dispatchWorkerStop(closed, closed.stoppedAt, closed.exitStatus, cwd);
   if (workerGone) {
-    await endWorkerSession(closed, cwd);
+    await endWorkerSession(closed, cwd, retireSession);
     await settleWorkerMailbox(closed, cwd);
   }
   return closed;
@@ -1596,10 +1601,13 @@ async function closeWorker(
 /**
  * End the session of a worker that is gone, which releases the claims that session holds and no
  * other, then note it on the record: a session somebody resumes later is never ended again.
+ * Without `retire` it is only noted: a failed spawn ends its session itself, or keeps a reused one.
  */
-async function endWorkerSession(record: WorkerRecord, cwd: string): Promise<void> {
-  const { retireSpawnedWorkerSession } = await import('../sessions/retire-worker-session.js');
-  await retireSpawnedWorkerSession(cwd, record.sessionId);
+async function endWorkerSession(record: WorkerRecord, cwd: string, retire = true): Promise<void> {
+  if (retire) {
+    const { retireSpawnedWorkerSession } = await import('../sessions/retire-worker-session.js');
+    await retireSpawnedWorkerSession(cwd, record.sessionId);
+  }
   const db = await getDb(cwd);
   db.update(tasksAgentInstances)
     .set({
