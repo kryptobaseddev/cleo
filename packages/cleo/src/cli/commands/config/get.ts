@@ -3,7 +3,8 @@
  *
  * Thin wrapper over `getConfigValue` from the CORE registry
  * (`@cleocode/core/config/registry`, T9878). Returns `E_NOT_FOUND` when the
- * key is absent — distinguishing missing keys from `null`/`false`/`0` values.
+ * key is absent and unset has no value in effect (T16481) — distinguishing
+ * missing keys from `null`/`false`/`0` values.
  *
  * @task T9887
  * @saga T9855
@@ -85,6 +86,10 @@ export const configGetCommand = defineCommand({
     try {
       const projectRoot = getProjectRoot();
       value = await getConfigValue<unknown>(key, { scope, projectRoot });
+      if (value === undefined && scope === 'merged') {
+        const { unsetConfigValueInEffect } = await import('@cleocode/core/config');
+        value = unsetConfigValueInEffect(key);
+      }
     } catch (err) {
       const message = err instanceof Error ? err.message : String(err);
       cliError(`config get failed: ${message}`, ExitCode.GENERAL_ERROR, {

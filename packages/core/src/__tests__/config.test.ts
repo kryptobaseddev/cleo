@@ -6,7 +6,7 @@
 
 import { createHash } from 'node:crypto';
 import * as fs from 'node:fs';
-import { mkdir, mkdtemp, rm, symlink, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, readFile, rm, symlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import type { ProjectResumeAnchors } from '@cleocode/paths';
@@ -327,6 +327,32 @@ describe('readMemoryBackendSetting (T16115)', () => {
     expect(setting.backend).toBe('sqlite');
     expect(setting.problem).toContain('cannot be read');
     expect(setting.problem).not.toContain('synthetic');
+  });
+
+  it.each([
+    ['brain.backend', 'nonsense'],
+    ['brain.backend', 'AKB'],
+    ['brain.backend', 'null'],
+    ['brain.backend.name', 'akb'],
+    ['brain', { backend: 'nonsense' }],
+  ])('refuses to set %s to %j and leaves the file alone (T16481)', async (key, value) => {
+    const text = '{"brain":{"autoCapture":true}}';
+    await writeProject(text);
+    await expect(setConfigValue(key, value, projectDir)).rejects.toThrow(
+      'brain.backend must be one of "sqlite", "akb"',
+    );
+    expect(await readFile(join(projectDir, '.cleo', 'config.json'), 'utf8')).toBe(text);
+  });
+
+  it('sets both values, and other keys beside a bad value (T16481)', async () => {
+    for (const backend of ['akb', 'sqlite']) {
+      await setConfigValue('brain.backend', backend, projectDir);
+      expect(await readMemoryBackendSetting(projectDir)).toEqual({ backend });
+    }
+    await writeProject('{"brain":{"backend":"nonsense"}}');
+    await expect(setConfigValue('brain.backend', 'nonsense', projectDir)).rejects.toThrow();
+    await setConfigValue('brain.autoCapture', false, projectDir);
+    expect(await getRawConfigValue('brain.autoCapture', projectDir)).toBe(false);
   });
 
   it('adds nothing to the config the CLI shows while it is unset', async () => {

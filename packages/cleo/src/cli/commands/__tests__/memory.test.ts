@@ -341,6 +341,38 @@ describe('explicit memory-use front door (T15117)', () => {
     }
   });
 
+  it('finds memories by words in other scripts (T16337)', async () => {
+    const memory = await getBrainAccessor(project);
+    for (const [id, title] of [
+      ['O-cyrillic', 'Йога по средам'],
+      ['O-greek', 'Ο λόγος της απόφασης'],
+      ['O-arabic', 'قرار النشر اليوم'],
+      ['O-hebrew', 'החלטה על פריסה'],
+      ['O-chinese', '部署决定，今天生效'],
+      ['O-japanese', 'デプロイの決定'],
+      ['O-tea', '茶 と 水'],
+    ] as const)
+      await memory.addObservation({ id, type: 'discovery', title, sourceType: 'manual' });
+    const found = async (query: string) => {
+      const { data } = JSON.parse(await runMemory(['find', query]));
+      return data.results.map(({ id }: { id: string }) => id);
+    };
+    expect(await found('йога')).toEqual(['O-cyrillic']);
+    expect(await found('«СРЕДАМ»')).toEqual(['O-cyrillic']);
+    expect(await found('λόγος')).toEqual(['O-greek']);
+    expect(await found('النشر')).toEqual(['O-arabic']);
+    expect(await found('פריסה')).toEqual(['O-hebrew']);
+    // Without spaces the index takes a run up to the next punctuation mark for one word:
+    // a search finds what the run starts with, and nothing further inside.
+    expect(await found('部署')).toEqual(['O-chinese']);
+    expect(await found('今天')).toEqual(['O-chinese']);
+    expect(await found('决定')).toEqual([]);
+    expect(await found('デプロイ')).toEqual(['O-japanese']);
+    expect(await found('決定')).toEqual([]);
+    // A word of one character is not searched for.
+    expect(await found('茶')).toEqual([]);
+  });
+
   it('exposes the same partial search switch through CLI and memory dispatch (T15269)', async () => {
     const query = 'fixture nonexistentword';
     const base = ['find', query, '--type', 'observation', '--compact'];

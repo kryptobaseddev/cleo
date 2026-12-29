@@ -176,23 +176,6 @@ export function projectClaudeSettingsPath(projectDir: string): string {
 }
 
 /**
- * The project's Claude Code hook-script dir, `<project>/.claude/hooks`, where
- * the PreCompact templates are copied (T13227).
- *
- * @param projectDir - the project root.
- * @returns the absolute hooks dir.
- * @throws {@link UserGlobalClaudeConfigError} when it would be user-global.
- *
- * @example
- * ```typescript
- * const dir = projectClaudeHooksDir('/repo'); // /repo/.claude/hooks
- * ```
- */
-export function projectClaudeHooksDir(projectDir: string): string {
-  return assertProjectScoped(projectDir, join(projectDir, '.claude', 'hooks'));
-}
-
-/**
  * Refuse a project whose `CLAUDE.md` would be user-global in effect (T13227
  * review): a root inside the user-global Claude config dir (in any spelling),
  * where it is Claude Code's user-global memory file `~/.claude/CLAUDE.md`, or
@@ -233,7 +216,6 @@ export function projectClaudeCommandsDir(projectDir: string): string {
 export {
   appendHookEntry,
   CLEO_HOOK_MARKER,
-  hasCleoHook,
   hookMap,
   isCleoHookEntry,
   isPlainObject,

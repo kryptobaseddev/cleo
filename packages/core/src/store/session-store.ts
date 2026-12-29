@@ -63,7 +63,9 @@ import {
   harnessAbove,
   isBindingProcessLive,
   isResumableProviderKey,
+  isScriptOf,
   movedOn,
+  namesNoAgent,
   parentTerminalKeys,
   readProcessEntry,
   resolveTerminalKeys,
@@ -2353,6 +2355,7 @@ async function matchesCaller(
     const process = keys.find((k) => k.key.startsWith('harness:'))?.key;
     const stored = (await listSessionBindingKeys([session.id], root)).get(session.id) ?? [];
     if (process && stored.some((k) => sameProcess(k.key, process))) return true;
+    if (!process && stored.some((k) => isScriptOf(k.key, keys, session.id))) return true;
     if (!process || stored.some((k) => bindingProcess(k.key))) return false;
   }
   return isOneOfItsConversations(session.id, root, keys);
@@ -2516,8 +2519,9 @@ async function isRecordedHelper(
  * inherits the id and the name, so once the program that ran a named session is gone, a caller CLEO
  * has not seen there takes it over only with an explicit `cleo session resume`.
  *
- * Never for a script without an agent program, a session nobody ran yet (a spawned worker's first
- * write), the program or conversation on record, or a session without a name whose caller gives none.
+ * Never for a script without an agent program (one that gives an agent name: in a session that only
+ * such scripts ran), a session nobody ran yet (a spawned worker's first write), the program or
+ * conversation on record, or a session without a name whose caller gives none.
  */
 async function needsHandover(
   session: Session,
@@ -2535,7 +2539,8 @@ async function needsHandover(
   if (stored.some((k) => bindingProcess(k.key))) {
     if (provider && conversations.includes(provider)) return false;
     if (!(await isLeftBehind(session.id, root, keys))) return false;
-    if (!provider) return true;
+    // Scripts without an agent program: each is a new process, and no conversation ran the session.
+    if (!provider) return ![...keys, ...stored].every(namesNoAgent);
     // The recorded lead also goes on in its second session, by the id alone. A session of its own
     // without the seat proves nothing: a helper that inherited the id has one too.
     const own = await ownBesideNamed(session, root, keys);

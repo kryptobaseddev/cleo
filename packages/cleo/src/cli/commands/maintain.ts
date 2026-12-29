@@ -26,7 +26,7 @@ export const maintainCommand = defineCommand({
   meta: {
     name: 'maintain',
     description:
-      'Check every registered project: its store can be read and is at its current schema. Changes no memory; this is what the scheduler runs. With --consolidate, run one bounded BRAIN maintenance pass instead: per store, take its dream lock, shared with every dream entry (a concurrent run skips it with E_MAINTAIN_LOCKED), record an attempt row before any change, run the reversible consolidation and close the attempt with success or a named failure. Never deletes from synced tables and never runs brain compact or purges.',
+      "Check the integrity of CLEO itself and of every registered project store. Restores CLEO's own shipped schema and template files, with a backup, and reports everything else with its fix command. Changes no memory; this is what the scheduler runs. With --consolidate, run one bounded BRAIN maintenance pass instead: per store, take its dream lock, shared with every dream entry (a concurrent run skips it with E_MAINTAIN_LOCKED), record an attempt row before any change, run the reversible consolidation and close the attempt with success or a named failure. Never deletes from synced tables and never runs brain compact or purges.",
   },
   args: {
     'max-seconds': {
@@ -51,6 +51,11 @@ export const maintainCommand = defineCommand({
       type: 'boolean',
       description: 'Start --consolidate. Without it, --consolidate only says what it would do.',
     },
+    'dry-run': {
+      type: 'boolean',
+      description:
+        'Only run the integrity self-check and show what it finds and would repair. Changes nothing and visits no project.',
+    },
     'install-unit': {
       type: 'boolean',
       description:
@@ -65,11 +70,11 @@ export const maintainCommand = defineCommand({
   async run({ args, rawArgs }) {
     // A switch given a value ("--yes=false", "--yes 0") reads as on, so refuse it.
     const valued = rawArgs.find((arg) =>
-      /^--(consolidate|yes|install-?unit|uninstall-?unit)=/i.test(arg),
+      /^--(consolidate|yes|dry-?run|install-?unit|uninstall-?unit)=/i.test(arg),
     );
     if (valued !== undefined || args._.length > 0) {
       cliError(
-        `maintain: ${valued ?? args._[0]}: --consolidate, --yes, --install-unit and --uninstall-unit take no value; leave one out to turn it off`,
+        `maintain: ${valued ?? args._[0]}: --consolidate, --yes, --dry-run, --install-unit and --uninstall-unit take no value; leave one out to turn it off`,
         ExitCode.INVALID_INPUT,
         { name: 'E_VALIDATION', fix: 'cleo maintain' },
       );
@@ -110,6 +115,14 @@ export const maintainCommand = defineCommand({
       );
       return;
     }
+    const { runStewardChecks, STEWARD_CHECK_BUDGET_MS } = await import(
+      '@cleocode/core/memory/steward-check'
+    );
+    if (args['dry-run']) {
+      const selfCheck = await runStewardChecks({ dryRun: true });
+      cliOutput({ selfCheck }, { command: 'maintain', operation: 'maintain.check' });
+      return;
+    }
     const { capStewardLog, isScheduledPass, recordStewardRun } = await import(
       '@cleocode/core/memory/steward-unit'
     );
@@ -121,11 +134,21 @@ export const maintainCommand = defineCommand({
     try {
       // T14750: keep the log the scheduler unit appends to bounded.
       capStewardLog();
-      const { runMaintain } = await import('@cleocode/core/memory/maintain');
+      const { DEFAULT_MAINTAIN_BUDGET, runMaintain } = await import(
+        '@cleocode/core/memory/maintain'
+      );
+      // T15925: CLEO's own integrity first, so a pass that then fails still
+      // checked it. It never throws, and leaves the pass most of its time.
+      const totalMs =
+        seconds === undefined ? DEFAULT_MAINTAIN_BUDGET.maxDurationMs : seconds * 1000;
+      const checkStarted = Date.now();
+      const selfCheck = await runStewardChecks({
+        budgetMs: Math.min(STEWARD_CHECK_BUDGET_MS, totalMs / 5),
+      });
       const result = await runMaintain({
         checkOnly: !args.consolidate,
         budget: {
-          ...(seconds !== undefined && { maxDurationMs: seconds * 1000 }),
+          maxDurationMs: Math.max(1, totalMs - (Date.now() - checkStarted)),
           ...(maxProjects !== undefined && { maxProjects }),
           ...(rssMb !== undefined && { maxRssBytes: rssMb * 1024 * 1024 }),
         },
@@ -139,7 +162,7 @@ export const maintainCommand = defineCommand({
         ...(failed > 0 && { failed }),
         ...(!ok && { error: `none of the ${total} registered projects could be read` }),
       });
-      cliOutput(result, { command: 'maintain', operation: 'maintain.run' });
+      cliOutput({ ...result, selfCheck }, { command: 'maintain', operation: 'maintain.run' });
     } catch (err) {
       const message = err instanceof Error ? err.message : String(err);
       recordRun({

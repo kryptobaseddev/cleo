@@ -237,28 +237,73 @@ export async function findGlobalBrain(
   opts: { limit?: number; tables?: readonly string[]; includeHistory?: boolean } = {},
   snapshot?: DatabaseSync,
 ): Promise<BrainCompactHit[]> {
-  const want = (table: string) => !opts.tables || opts.tables.includes(table);
-  const sources: string[] = [];
-  if (want('observations')) {
-    sources.push(`SELECT 'observation' AS kind, id, title, narrative AS body, created_at, NULL AS verified
-      FROM main.brain_observations ${opts.includeHistory ? '' : 'WHERE invalid_at IS NULL'}`);
-  } else if (want('decisions')) {
-    sources.push(decisionObservationSource(opts.includeHistory));
-  }
-  if (want('decisions')) {
-    sources.push(`SELECT 'decision' AS kind, id, decision AS title, rationale AS body, created_at, NULL AS verified
-      FROM main.brain_decisions ${
-        opts.includeHistory
-          ? ''
-          : "WHERE invalid_at IS NULL AND superseded_by IS NULL AND confirmation_state != 'superseded'"
-      }`);
-  }
+  const sources = globalSources(opts);
   if (!sources.length) return [];
   const db = snapshot ?? (await globalNativeDb());
   return matchEntries(db, sources, query, opts.limit).map((entry) => ({
     ...entry,
     scope: 'global',
   }));
+}
+
+/** What {@link readGlobalWords} reads: the newest entries, and the start of each text. */
+const GLOBAL_WORDS_LIMITS = { entries: 2000, characters: 4000 } as const;
+
+/**
+ * The words of the main brain's entries that a search with these options may show, each
+ * with the number of entries that hold it (T16467). The main brain is searched
+ * without an index, so this reads the texts.
+ *
+ * @param opts - The options of the search; `lessons`: current lessons only.
+ * @returns Lower-case words with their entry counts.
+ */
+export async function readGlobalWords(opts: {
+  tables?: readonly string[];
+  includeHistory?: boolean;
+  lessons?: boolean;
+}): Promise<Map<string, number>> {
+  const sources = opts.lessons
+    ? [
+        `SELECT title, narrative AS body, created_at FROM main.brain_observations
+         WHERE type = 'lesson' AND invalid_at IS NULL`,
+      ]
+    : globalSources(opts);
+  const words = new Map<string, number>();
+  if (!sources.length) return words;
+  const rows = (await globalNativeDb())
+    .prepare(
+      `WITH entries AS (${sources.join(' UNION ALL ')})
+       SELECT substr(concat_ws(' ', title, body), 1, ?) AS text FROM entries
+       ORDER BY created_at DESC LIMIT ?`,
+    )
+    .all(GLOBAL_WORDS_LIMITS.characters, GLOBAL_WORDS_LIMITS.entries);
+  for (const { text } of rows)
+    for (const word of new Set(
+      String(text)
+        .toLowerCase()
+        .match(/[\p{L}\p{M}]+/gu),
+    ))
+      words.set(word, (words.get(word) ?? 0) + 1);
+  return words;
+}
+
+/** The main-brain entries that a search with these options may show, as SQL. */
+function globalSources(opts: { tables?: readonly string[]; includeHistory?: boolean }): string[] {
+  const want = (table: string) => !opts.tables || opts.tables.includes(table);
+  const sources: string[] = [];
+  if (want('observations')) {
+    sources.push(`SELECT 'observation' AS kind, id, title, narrative AS body, created_at, NULL AS verified
+      FROM main.brain_observations
+      WHERE 1=1${memoryEligibilityClause('observations', undefined, opts.includeHistory)}`);
+  } else if (want('decisions')) {
+    sources.push(decisionObservationSource(opts.includeHistory));
+  }
+  if (want('decisions')) {
+    sources.push(`SELECT 'decision' AS kind, id, decision AS title, rationale AS body, created_at, NULL AS verified
+      FROM main.brain_decisions
+      WHERE 1=1${memoryEligibilityClause('decisions', undefined, opts.includeHistory)}`);
+  }
+  return sources;
 }
 
 function decisionObservationSource(includeHistory = false): string {
