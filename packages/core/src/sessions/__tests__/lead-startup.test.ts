@@ -57,6 +57,20 @@ const ok = (data: object) => ({ success: true, data });
 const stale = { success: false, error: { codeName: 'E_CURSOR_STALE' } };
 
 describe('lead startup host', () => {
+  it('T16501 keeps the outside read safe and does not treat the bounded board as complete', async () => {
+    const line =
+      "26 STOP or HOLD outside the lead's roots. All: cleo session board --cursor rules.all";
+    const read = (outsideHolds: string) =>
+      createLeadStartup(async () => ok({ ...full, outsideHolds }))(project);
+    const value = await read(line);
+    expect(value.board).toMatchObject({ outsideHolds: line });
+    expect(value.incomplete).toContain('outside holds');
+    expect(value.transferAuthorized).toBe(false);
+    const bad = await read(line + ' && unexpected');
+    expect(JSON.stringify(bad)).not.toContain('unexpected');
+    expect(bad.board?.handoff).toEqual(full.handoff);
+    expect(bad.incomplete).toContain('outside holds');
+  });
   it('keeps project goal progress and refuses inconsistent proof without losing the holds', async () => {
     const goal = {
       goal: 'release',

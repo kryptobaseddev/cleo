@@ -225,7 +225,11 @@ async function sessionBoardOp(
       return invalid('Read current instructions with cursor alone');
     const { readDirectivePage } = await import('@cleocode/core/store/lead-directives.js');
     const data = await readDirectivePage(getProjectRoot(), cursor);
-    const start = cursor.startsWith('rules.all') ? 'rules.all' : 'rules';
+    const start = cursor.startsWith('rules.all.text')
+      ? 'rules.all.text'
+      : cursor.startsWith('rules.all')
+        ? 'rules.all'
+        : 'rules';
     return data
       ? { success: true as const, data }
       : {

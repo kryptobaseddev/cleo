@@ -144,6 +144,13 @@ const runs = z
   })
   .refine((row) => row.unregistered <= row.active + row.waiting + row.unknown);
 const board = observation.extend({
+  outsideHolds: z
+    .string()
+    .regex(
+      /^\d+ STOP or HOLD outside the lead's roots(?:, notes of \d+ task\(s\) unreadable)?\. All: cleo session (?:directive list|board --cursor rules\.all)$/,
+    )
+    .optional()
+    .catch('Outside holds unknown. Run cleo session directive list.'),
   goal: goal.optional().catch({ status: 'unknown', read: 'cleo goal status' }),
   governed: runs.nullish().catch(null),
   reviewChildTasks: z
@@ -350,6 +357,7 @@ function projectEvidence(value: Board) {
   if ((jobs && (!jobs.available || jobs.omitted)) || (next && next !== 'cleo session board'))
     incomplete.push('jobs');
   if (data.directives?.omitted) incomplete.push('directives');
+  if (data.outsideHolds) incomplete.push('outside holds');
   if (data.sessionHoldsIncomplete || typeof data.recentSessionHolds === 'string')
     incomplete.push('session holds');
   if (

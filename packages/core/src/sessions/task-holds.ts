@@ -29,7 +29,14 @@ import { isoOf } from './resume-intent.js';
 export { HOLD_CHECK_BRIEF };
 
 /** The line that stands with every unretired hold the saved action does not name. */
-export const HOLD_CHECK = `Not retired. Check all pages before acting. ${HOLD_CHECK_BRIEF}`;
+export function holdCheck(read: string = HOLD_CHECK_BRIEF): string {
+  return `Not retired. Check all pages before acting. ${read}`;
+}
+
+export const HOLD_CHECK = holdCheck();
+
+/** The outside read also covers current holds unless some notes could not be read. */
+const PROJECT_RULES = `${HOLD_CHECK_BRIEF}.all` as const;
 
 /** A STOP or HOLD in one stored task note. */
 export interface TaskHold {
@@ -310,11 +317,14 @@ export function readOtherNotes(
 export function outsideHoldsLine(
   count: number,
   unreadable: number,
-): { text: string; brief: string } | undefined {
+):
+  | { text: string; brief: string; currentRead: typeof HOLD_CHECK_BRIEF | typeof PROJECT_RULES }
+  | undefined {
   if (!count && !unreadable) return undefined;
   const unread = unreadable ? `, notes of ${unreadable} task(s) unreadable` : '';
-  const read = unreadable ? 'cleo session directive list' : 'cleo session board --cursor rules.all';
+  const read = unreadable ? 'cleo session directive list' : PROJECT_RULES;
   return {
+    currentRead: unreadable ? HOLD_CHECK_BRIEF : PROJECT_RULES,
     text: `${count} STOP or HOLD outside the lead's roots${unread}. All: ${read}`,
     brief: `${count} outside${unreadable ? `, ${unreadable} unreadable` : ''}: ${read}`,
   };
