@@ -1572,10 +1572,47 @@ export async function syncClaudeCodeHeavyCommandHook(
   return result;
 }
 
+/** Answers of {@link opencodeCallsEveryExport}, by the PATH they were read under. */
+const callsEveryExport = new Map<string | undefined, boolean>();
+
 /**
- * Source of the opencode plugin, one file for both majors: OpenCode 1 calls
- * `server` for a hooks object, OpenCode 2 calls `setup` and refuses a file
- * without that default definition (T15966). opencode runs plugins in-process:
+ * Whether the installed opencode is older than 1.3.4. Those call every export
+ * of a plugin file as a function, so a default definition, which is an object,
+ * stops opencode or the plugin (T15966). False when the version cannot be read.
+ */
+function opencodeCallsEveryExport(): boolean {
+  const path = process.env.PATH;
+  const known = callsEveryExport.get(path);
+  if (known !== undefined) return known;
+  let old = false;
+  try {
+    const text = execFileSync(
+      'opencode',
+      ['--version'],
+      boundedExecOptions({
+        encoding: 'utf-8',
+        stdio: ['ignore', 'pipe', 'ignore'],
+        timeout: 5000,
+        // npm installs opencode as a .cmd file on Windows, which only a shell starts.
+        shell: process.platform === 'win32',
+      }),
+    );
+    const [major = 0, minor = 0, patch = 0] = (/\d+\.\d+\.\d+/.exec(text)?.[0] ?? '2.0.0')
+      .split('.')
+      .map(Number);
+    old = major < 1 || (major === 1 && (minor < 3 || (minor === 3 && patch < 4)));
+  } catch {
+    // Not installed, or no answer.
+  }
+  callsEveryExport.set(path, old);
+  return old;
+}
+
+/**
+ * Source of the opencode plugin. From 1.3.4 on one file serves both majors:
+ * OpenCode 1 calls `server` for a hooks object, OpenCode 2 calls `setup` and
+ * refuses a file whose default export is not such an object (T15966). Older
+ * ones get the named function alone. opencode runs plugins in-process:
  * the before hook may replace the tool's arguments, and the after hook may
  * extend its output. The plugin skips calls
  * with no {@link HEAVY_TOOL_WORDS} word, asks
@@ -1663,8 +1700,9 @@ export function opencodeHeavyCommandPluginSource(): string {
     '  });',
     '}',
     '',
-    "export default { id: 'cleo-heavy-command', server: CleoHeavyCommand, setup };",
-    '',
+    ...(opencodeCallsEveryExport()
+      ? []
+      : ["export default { id: 'cleo-heavy-command', server: CleoHeavyCommand, setup };", '']),
   ].join('\n');
 }
 
