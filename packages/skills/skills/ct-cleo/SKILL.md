@@ -1,8 +1,8 @@
 ---
 name: ct-cleo
-description: CLEO task management protocol - session, task, and workflow guidance. Use when managing tasks, sessions, or multi-agent workflows with the CLEO CLI protocol.
+description: CLEO task management protocol - session, task, and workflow guidance. Use when managing tasks, sessions, or multi-agent workflows with the CLEO CLI protocol, and when asked to ask, tell, message, notify or reply to another agent in a CLEO project (project AgentMBX first, not Orca mail).
 metadata:
-  version: 2.73.0
+  version: 2.74.0
   tier: core
   install: harness
   covers:
@@ -37,13 +37,13 @@ Decide routine choices yourself (merge order, fixes, scope splits, design, revie
 For an expired lease or a live lease whose holder session is ended or provably dead, leads and orchestrators run the audited `cleo claim <id> --take-over` and record why without asking the owner. Only `--force-claim` on a live lease held by a live session requires an owner decision. Ask the owner ONLY for: money or spend; irreversible harm or data loss on ANY data, the owner's own included (force or destructive operations, deletions without a backup, public posts as the owner); secrets or credentials; and owner-reserved items: branch-protection or deploy bypasses, kind:human goal criteria that name the owner, and anything the owner explicitly reserved.
 For those, use the ask tool (`AskUserQuestion` in Claude Code, or the provider equivalent in CAAMP's `PROVIDER_ASK_TOOLS`)
 with 2-4 concrete, selectable options, recommended first, each stating what happens and its trade-offs. Never ask inside a response or bury a question in prose.
-Answer first in every reply: the first line is the result, answer or decision; then only the
-evidence the reader needs and what was skipped or unverified. No preamble, recap or routine
-status chatter: report only when done or when a closed-list decision is needed.
+Answer first: line one is the result, answer or decision; then only needed evidence and what was
+skipped or unverified. No preamble, recap or routine status chatter: report only when done or a closed-list decision is needed.
 
 - **Subagents never ask the human.** Return a closed-list question with its options to your
   orchestrator (`blocked` plus `{question, options[{label, description}], recommended}`
   in the manifest); the orchestrator asks via its ask tool.
+- **Messaging another agent:** project AgentMBX first (`mbx_whoami`, `mbx_send`, `mbx_inbox`). No mailbox: read the task result, then assign a newly named agent. Running in Orca is no request for Orca mail; Orca workers still hand their final report to the CLEO bridge (`worker_done --report-path`) and do not mail it again.
 - Before opening any dialog, park it with `cleo ask <taskId> --request '<that JSON>'`. Wait for its decision ID, then show the same question and options. With no tool or answer, leave it parked and continue with `cleo next`.
   After a crash, follow `pendingQuestions.read` or check `ownerInput` and run `cleo ask show <decisionId>`. Reuse the ID. Relay only the owner's choice with `cleo ask answer <decisionId> --option <label> --via ask-tool`.
 

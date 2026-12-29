@@ -261,9 +261,22 @@ describe('CLEO-INJECTION CLI-only template', () => {
       /Deletion is a soft archive/,
       /Record `testsPassed` and `qaPassed` separately/,
       /--limit 0` means EVERY match/,
+      // T16351: which mail reaches another agent, and the one report that takes another way.
+      /project AgentMBX \(`mbx_\*` tools\) first; no mailbox: read the task result, then assign a newly named agent/,
+      /Running in Orca is no request for Orca mail\. Orca workers' final report goes to the CLEO bridge only/,
     ])('keeps %s in the always-loaded core', (clause) => {
       expect(content.replace(/\s+/g, ' ')).toMatch(clause);
     });
+  });
+
+  it('the ct-cleo description matches a request to message another agent (T16351)', () => {
+    const skill = readFileSync(
+      join(corePackageRoot, '..', 'skills', 'skills', 'ct-cleo', 'SKILL.md'),
+      'utf-8',
+    );
+    const description = /^description: (.*)$/m.exec(skill)?.[1] ?? '';
+    expect(description).toMatch(/ask, tell, message.*another agent.*project AgentMBX first/);
+    expect(skill).toMatch(/Orca workers still hand their final report to the CLEO bridge/);
   });
 
   describe('Core / on-demand split (T12580)', () => {
