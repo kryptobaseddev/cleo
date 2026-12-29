@@ -1748,6 +1748,8 @@ export interface TasksUpdateQueryParams {
  * @task T1703
  */
 export interface TasksUpdateQueryResult extends TaskMutationEnvelope<[], TaskRecord[], []> {
+  /** One-based task note numbers classified by the same rule as session replay. */
+  noteHolds?: { recognized: number[]; notesOnly: number[]; ifHold?: string };
   /** Updated task record. */
   task: TaskRecord;
   /** Human-readable list of fields that were changed. @defaultValue undefined */
