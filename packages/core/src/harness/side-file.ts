@@ -115,7 +115,7 @@ const DEFINITIONS =
   /(?:^|\/)(?:commands|skills|agents|prompts|templates|examples?|tests?|__tests__|(?:__)?fixtures?(?:__)?)\//i;
 
 /** Below a documentation folder a one-word name (`docs/api/status.md`) is a page about the word. */
-const DOCS = /(?:^|\/)(?:docs?|documentation)\//i;
+const DOCS = /(?:^|\/)(?:docs?|documentation|runbooks?)\//i;
 
 /** Further folders of a repository that hold the product itself. */
 const PRODUCT =

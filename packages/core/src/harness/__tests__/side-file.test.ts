@@ -92,6 +92,7 @@ describe('classifySideFile', () => {
     '/home/a/Documents/letter.md',
     '/home/a/.claude/rules/style.md',
     '/home/a/site/docs/adr/adr-037.md',
+    '/home/a/work/operations/runbooks/monthly-limit/APPROVAL.md',
     '/home/a/lead-keep/answers.json',
     '/home/a/lead-keep/page.html',
     '/home/a/lead-keep/probe.test.ts.txt',
