@@ -376,13 +376,6 @@ function rowsTable(
     report('synced tables have foreign keys to it, but ON_REMOTE_PARENT_DELETE has no rule for it');
   }
   const { rowRouting } = cls.entry;
-  const columns = columnsOf(scope, def, spec, info);
-  for (const [name, column] of Object.entries(columns)) {
-    if (column.onWire === false || !HASH_NAME.test(name)) continue;
-    if (FILE_COLUMNS[scope][spec.table] === name) continue;
-    if (NOT_A_FILE.has(name) || NOT_A_FILE.has(`${spec.table}.${name}`)) continue;
-    report(`${name} looks like a file's hash: add it to FILE_COLUMNS or NOT_A_FILE`);
-  }
   const table: SyncRowsTable = {
     sync: 'rows',
     class: cls.class,
@@ -390,7 +383,7 @@ function rowsTable(
     ...(rowRouting ? { rowRouting: { column: rowRouting.column, routes: rowRouting.routes } } : {}),
     identity: identityOf(spec),
     ...(def.appendOnly ? { appendOnly: true } : {}),
-    columns,
+    columns: columnsOf(scope, def, spec, info),
     ...(def.retired ? { retired: [...def.retired].sort() } : {}),
     references,
     foreignKeys: foreignKeysOf(db, spec.table),
@@ -400,6 +393,12 @@ function rowsTable(
       : {}),
     uniqueKeys: uniqueKeysOf(db, scope, def, spec, info, report),
   };
+  for (const [name, column] of Object.entries(table.columns)) {
+    if (column.onWire === false || !HASH_NAME.test(name)) continue;
+    if (table.file?.sha256 === name) continue;
+    if (NOT_A_FILE.has(name) || NOT_A_FILE.has(`${spec.table}.${name}`)) continue;
+    report(`${name} looks like a file's hash: add it to FILE_COLUMNS or NOT_A_FILE`);
+  }
   return table;
 }
 
