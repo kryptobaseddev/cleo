@@ -16,16 +16,16 @@
  *    `PRAGMA integrity_check` = ok, and a project store's shape.
  * 3. Refuse unless nobody else uses the live store: this process's handles
  *    are closed first, then the operating system is asked who has the file
- *    open. The live files are never opened with SQLite, so a damaged store can
- *    be asked about and a refusal leaves it as it was. A holder that is seen
- *    refuses; when nothing proves that nobody is there, only the operator's
- *    word (`--force`) goes on.
+ *    open, which works on a damaged store and leaves it as it was. A holder
+ *    that is seen refuses. Only for a store that SQLite cannot probe and that
+ *    others may write is the operator's word (`--force`) needed.
  * 4. Under the first-open lock (a store's first open also takes it), keep the
  *    replaced store: copy it with its sidecars, byte for byte, and list it as
  *    a `pre-restore-*` backup, so `--id` undoes the restore (its WAL is folded
  *    in then, in the private copy). A copy that fails replaces nothing.
  * 5. Check once more that nobody opened the store and that no byte changed
- *    since the keep; a refusal here names the kept files. Then remove the live `-wal`/`-shm`/`-journal` (they belong to the replaced
+ *    since the keep, and probe SQLite's locks on the live store if its copy
+ *    can be probed; a refusal here names the kept files. Then remove the live `-wal`/`-shm`/`-journal` (they belong to the replaced
  *    file), rename the verified copy over `cleo.db`, and check the result.
  * 6. For a backup id that captured the docs byte surfaces (T13708): before
  *    step 4's lock, refuse while a docs database is open elsewhere and keep
@@ -100,6 +100,7 @@ import {
   assertRestoreTargetConfirmed,
   ownerStoreRewriteRefusal,
 } from './worktree-isolation-guard.js';
+import { foreignWriterLeases, storeOpenElsewhere } from './writer-lease.js';
 
 /** Options of {@link restoreStoreSnapshot}. Exactly one of `snapshot` and `backupId`. */
 export interface StoreRestoreOptions {
@@ -333,9 +334,33 @@ async function closeOwnHandles(): Promise<void> {
 }
 
 /**
- * Refuse unless the operating system shows that nobody has `target` open. The
- * live files are never opened with SQLite: closing such a handle would fold the
- * WAL in and delete it, on a store that may then not be restored (T16479).
+ * Whether SQLite can take its locks on these bytes, tried on a private copy:
+ * when it can, a failure to lock the live store means that somebody holds it.
+ */
+async function lockProbeWorks(fileOf: (suffix: string) => string): Promise<boolean> {
+  const { allocateScratch, releaseScratch } = await import('../paths.js');
+  const scratch = allocateScratch({ owner: 'store/restore-store', purpose: 'lock-probe-copy' });
+  try {
+    const copy = join(scratch, 'cleo.db');
+    for (const s of ['', '-wal', '-journal'])
+      if (existsSync(fileOf(s))) copyFileSync(fileOf(s), copy + s);
+    try {
+      foreignWriterLeases(copy);
+    } catch {
+      return false;
+    }
+    return !storeOpenElsewhere(copy);
+  } finally {
+    releaseScratch(scratch);
+  }
+}
+
+/**
+ * Refuse when a process is seen using `target`, or when nothing can say that
+ * nobody does: others could write to it unseen, and it is too damaged for
+ * SQLite's locks, which the last check before the swap asks. The live files are
+ * not opened with SQLite here: closing such a handle would fold the WAL in and
+ * delete it, on a store that may then not be restored (T16479).
  */
 async function assertQuiescent(
   target: string,
@@ -356,8 +381,9 @@ async function assertQuiescent(
       `${answer.fix ?? 'Stop it.'} Then run it again (\`cleo daemon stop\` stops the daemon).${globalHintOf(scope)}`,
     );
   }
-  // Nobody was seen and nothing proves that nobody is there; the operator vouched for it.
-  if (assumeStoppedIfUnverifiable) return;
+  // Nobody was seen and nothing proves that nobody is there: the operator vouched
+  // for it, or SQLite's locks will tell.
+  if (assumeStoppedIfUnverifiable || (await lockProbeWorks((s) => target + s))) return;
   // @sync-invariant none:local-only the liveness of the store cannot be proven; nothing is replaced
   throw restoreError(
     ExitCode.LOCK_TIMEOUT,
@@ -515,8 +541,9 @@ function keepLiveStore(target: string, sqliteDir: string, backupId: string, now:
 }
 
 /**
- * The last check before the swap: nobody opened the store and no byte of it
- * changed since it was kept. A refusal names the kept files.
+ * The last check before the swap: nobody opened the store, no byte of it
+ * changed since it was kept, and, when it can be probed, nobody holds one of
+ * SQLite's locks, which are seen across users. A refusal names the kept files.
  */
 async function assertUnchangedSinceKept(
   target: string,
@@ -524,9 +551,10 @@ async function assertUnchangedSinceKept(
   assumeStoppedIfUnverifiable: boolean,
   scope: 'project' | 'global',
 ): Promise<void> {
+  const probeable = await lockProbeWorks((s) => (s === '' ? kept.path : keptSidecar(kept.path, s)));
   const where = `; nothing was replaced, and the store as it was is kept as backup ${kept.backupId} (${[kept.path, ...kept.sidecars].join(', ')})`;
   try {
-    await assertQuiescent(target, assumeStoppedIfUnverifiable, scope);
+    await assertQuiescent(target, assumeStoppedIfUnverifiable || probeable, scope);
   } catch (err) {
     if (!(err instanceof CleoError)) throw err;
     // @sync-invariant none:local-only a holder appeared after the keep; nothing is replaced
@@ -542,6 +570,15 @@ async function assertUnchangedSinceKept(
       'E_RESTORE_RACED',
       `another process changed ${target} while it was being restored${where}`,
       'stop every process that writes to this store, then run the restore again',
+    );
+  }
+  if (probeable && storeOpenElsewhere(target)) {
+    // @sync-invariant none:local-only another connection holds the store open; nothing is replaced
+    throw restoreError(
+      ExitCode.LOCK_TIMEOUT,
+      'E_RESTORE_STORE_BUSY',
+      `another process that is not visible to this user holds a lock on ${target}${where}`,
+      `stop the program of the other user or container that has this store open, then run it again.${globalHintOf(scope)}`,
     );
   }
 }

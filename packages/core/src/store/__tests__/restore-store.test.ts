@@ -79,13 +79,14 @@ const restore = (o: {
   assumeStoppedIfUnverifiable?: boolean;
 }) => restoreStoreSnapshot({ projectRoot: env.tempDir, cwd: env.tempDir, ...o });
 
-beforeEach(async () => {
+async function setUp(): Promise<void> {
   env = await createTestDb();
   await seedTasks(env.accessor, [{ id: 'T001', title: 'kept in the snapshot', type: 'task' }]);
   live = join(env.tempDir, '.cleo', 'cleo.db');
   backups = join(env.tempDir, '.cleo', 'backups', 'sqlite');
   mkdirSync(backups, { recursive: true });
-});
+}
+beforeEach(setUp);
 
 afterEach(async () => {
   resetDbState();
@@ -306,11 +307,11 @@ describe('restoreStoreSnapshot (T13240)', () => {
         damage();
         vi.spyOn(repairFiles, 'probeStoreHolders').mockResolvedValue({
           state: 'unknown',
-          reason: 'other users can open it',
+          reason: 'other users can write to it',
         });
         const fix = expect.stringMatching(/--id <backupId> --force.*With --force you vouch/);
         await expect(restore({ snapshot: snap })).rejects.toMatchObject({
-          message: expect.stringMatching(/cannot tell whether .* other users can open it/),
+          message: expect.stringMatching(/cannot tell whether .* other users can write to it/),
           fix,
         });
         const plan = await restore({ snapshot: snap, dryRun: true });
@@ -343,6 +344,115 @@ describe('restoreStoreSnapshot (T13240)', () => {
     } finally {
       child.kill();
     }
+  });
+
+  // /tmp is open to everyone, so only the mode of the store decides who may write to it.
+  describe.skipIf(process.platform === 'win32')('a store in a folder open to all (T16479)', () => {
+    let snap: string;
+    let child: ChildProcess | undefined;
+
+    beforeEach(async () => {
+      await env.cleanup();
+      vi.stubEnv('TMPDIR', '/tmp');
+      await setUp();
+      chmodSync(env.tempDir, 0o755);
+      chmodSync(join(env.tempDir, '.cleo'), 0o755);
+      snap = snapshot('snap.db');
+      await seedTasks(env.accessor, [{ id: 'T002', title: 'live', type: 'task' }]);
+      resetDbState();
+    });
+    afterEach(async () => {
+      vi.restoreAllMocks();
+      vi.unstubAllEnvs();
+      if (child) {
+        const exited = once(child, 'exit');
+        child.kill('SIGKILL');
+        await exited;
+        child = undefined;
+      }
+    });
+
+    function prepare(state: 'sound' | 'damaged', mode: number): void {
+      if (state === 'damaged') {
+        const bytes = readFileSync(live);
+        bytes.fill(0x42, 0, 100);
+        writeFileSync(live, bytes);
+      }
+      for (const s of ['', '-wal', '-shm']) if (existsSync(live + s)) chmodSync(live + s, mode);
+    }
+
+    /** Another process with an open connection to the still sound store. */
+    async function hold(): Promise<void> {
+      const holder = spawn(
+        process.execPath,
+        [
+          '-e',
+          `const { DatabaseSync } = require('node:sqlite');
+           const db = new DatabaseSync(process.argv[1]);
+           db.exec('BEGIN IMMEDIATE');
+           process.stdout.write('ready\\n');
+           setInterval(() => {}, 1000);`,
+          live,
+        ],
+        { stdio: ['ignore', 'pipe', 'inherit'] },
+      );
+      child = holder;
+      await new Promise<void>((ok, fail) => {
+        holder.stdout?.once('data', () => ok());
+        holder.once('exit', (code) => fail(new Error(`holder exited ${code}`)));
+      });
+    }
+
+    it.each([
+      ['sound', 0o644],
+      ['damaged', 0o644],
+      ['sound', 0o666],
+    ] as const)('%s, mode %o: restored without the flag', async (state, mode) => {
+      prepare(state, mode);
+      expect((await restore({ snapshot: snap, dryRun: true })).blocked).toBeUndefined();
+      expect((await restore({ snapshot: snap })).restored).toBe(true);
+      expect(taskIds(live)).toEqual(['T001']);
+    });
+
+    it('damaged, and others may write to it: refused, unless the operator vouches', async () => {
+      prepare('damaged', 0o666);
+      const before = liveBytes();
+      const refusal = /cannot tell whether .*other users can write to .*\(mode 0666\)/;
+      expect((await restore({ snapshot: snap, dryRun: true })).blocked?.reason).toMatch(refusal);
+      await expect(restore({ snapshot: snap })).rejects.toThrow(refusal);
+      expect(liveBytes()).toEqual(before);
+      const result = await restore({ snapshot: snap, assumeStoppedIfUnverifiable: true });
+      expect(result.restored).toBe(true);
+    });
+
+    it.each([
+      ['sound', 0o644],
+      ['damaged', 0o644],
+      ['sound', 0o666],
+      ['damaged', 0o666],
+    ] as const)('%s, mode %o, with a writer: refused, also with the flag', async (state, mode) => {
+      await hold();
+      prepare(state, mode);
+      const before = liveBytes();
+      for (const assumeStoppedIfUnverifiable of [false, true]) {
+        await expect(restore({ snapshot: snap, assumeStoppedIfUnverifiable })).rejects.toThrow(
+          new RegExp(`E_RESTORE_STORE_BUSY.*pid ${child?.pid} \\(`),
+        );
+      }
+      expect(liveBytes()).toEqual(before);
+    });
+
+    it("a sound store whose holder is not visible: SQLite's lock refuses, also with the flag", async () => {
+      await hold();
+      vi.spyOn(repairFiles, 'probeStoreHolders').mockResolvedValue({ state: 'free' });
+      const before = liveBytes();
+      for (const assumeStoppedIfUnverifiable of [false, true]) {
+        await expect(restore({ snapshot: snap, assumeStoppedIfUnverifiable })).rejects.toThrow(
+          /E_RESTORE_STORE_BUSY.*not visible to this user holds a lock.*cleo\.db\.pre-restore-/,
+        );
+      }
+      expect(liveBytes()).toEqual(before);
+    });
   });
 
   describe('a bad snapshot is refused before anything is touched', () => {
@@ -515,7 +625,7 @@ describe('restoreStoreSnapshot (T13240)', () => {
   });
 
   it.skipIf(process.platform === 'win32')(
-    'seeing nobody proves nothing for a file that other users can open (T16479)',
+    'seeing nobody proves nothing for a file that other users can write (T16479)',
     () => {
       // /tmp itself is open to everyone; the usual test folder may not be.
       const dir = mkdtempSync('/tmp/cleo-unseen-');
@@ -529,7 +639,9 @@ describe('restoreStoreSnapshot (T13240)', () => {
         };
         expect(reason(0o755, 0o600)).toBeNull();
         expect(reason(0o700, 0o644)).toBeNull();
-        expect(reason(0o755, 0o644)).toMatch(/other users can open .*\(mode 0644\)/);
+        expect(reason(0o755, 0o644)).toBeNull();
+        expect(reason(0o700, 0o666)).toBeNull();
+        expect(reason(0o755, 0o666)).toMatch(/other users can write to .*\(mode 0666\)/);
       } finally {
         rmSync(dir, { recursive: true, force: true });
       }

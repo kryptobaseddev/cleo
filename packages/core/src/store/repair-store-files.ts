@@ -223,11 +223,12 @@ function groupIsShared(gid: number): boolean {
 }
 
 /**
- * Why a process outside our view could have the store open, or null when none
+ * Why a process outside our view could be writing to the store, or null when none
  * could. Without root, lsof and /proc show only this user's processes, and
  * /proc shows nothing of other containers. So seeing nobody proves something
- * only for files that this user alone can open: they are ours, and group and
- * others have no access to them or cannot pass a folder above them.
+ * only for files that this user alone can write: they are ours, and group and
+ * others may not write them or cannot pass a folder above them. A process that
+ * can only read keeps the old file open and loses nothing (0644 is enough).
  *
  * @param files - The store file and its existing sidecars.
  */
@@ -247,7 +248,7 @@ export function unseenHolderReason(files: readonly string[]): string | null {
     const { uid, gid, mode } = statSync(file);
     if (uid !== me)
       return `${file} belongs to another user (uid ${uid}), whose processes are not visible`;
-    if ((mode & 0o006) === 0 && !groupHas(gid, mode, 0o060)) continue;
+    if ((mode & 0o002) === 0 && !groupHas(gid, mode, 0o020)) continue;
     let folder = dirname(file);
     let reachable = true;
     for (;;) {
@@ -261,7 +262,7 @@ export function unseenHolderReason(files: readonly string[]): string | null {
       folder = dirname(folder);
     }
     if (reachable)
-      return `other users can open ${file} (mode ${(mode & 0o777).toString(8).padStart(4, '0')}), and their processes are not visible`;
+      return `other users can write to ${file} (mode ${(mode & 0o777).toString(8).padStart(4, '0')}), and their processes are not visible`;
   }
   return null;
 }
