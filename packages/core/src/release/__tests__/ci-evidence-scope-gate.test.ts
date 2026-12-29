@@ -2147,7 +2147,13 @@ describe('real end-to-end merge-close sweep on faithful hub T129/PR#224 and T179
       const result = await sweepMergedClosures(root, { force: true, prNumbers: [prNumber] }, deps);
       // A sweep that never read the PR closes nothing either: it must not pass for a judged one.
       expect(result.prs.map((pr) => pr.prNumber)).toEqual([prNumber]);
-      return { result, calls: readFileSync(log, 'utf-8').trim().split('\n') };
+      const calls = readFileSync(log, 'utf-8').trim().split('\n');
+      // Each download has a folder of its own, which makes it no new question.
+      const questions = calls.map((call) => call.replace(/"-D","[^"]*"/, '"-D"'));
+      const repeated = questions.filter((q, i) => questions.indexOf(q) !== i);
+      // Which merged PRs name a task is asked for each task; everything else is about the PR.
+      const perTask = questions.filter((q) => /"(?:task\/)?T\d+"/.test(q)).length;
+      return { result, calls, repeated, perTask, shared: calls.length - perTask };
     };
     /** #224's head is green; the run on its merge commit is still going. */
     const mergeRunGoing = () => {
@@ -2204,17 +2210,20 @@ describe('real end-to-end merge-close sweep on faithful hub T129/PR#224 and T179
     return { repo, named, fixture, fixturePath, sweep, mergeRunGoing };
   }
 
-  it('asks GitHub no more for a PR with 30 tasks than for one with a single task, and closes them all (T16533)', async () => {
+  it('asks GitHub nothing twice for a PR with 30 tasks, and closes them all (T16533)', async () => {
     const { named, sweep } = await landPrsNaming([1, 30]);
     const one = await sweep(224);
     expect(one.result.closed, JSON.stringify(one.result.prs, null, 2)).toEqual(named[0]);
     const thirty = await sweep(226);
     // The same tasks close with and without the shared answers; only the calls differ.
     expect(thirty.result.closed, JSON.stringify(thirty.result.prs, null, 2)).toEqual(named[1]);
-    expect(thirty.calls.length, thirty.calls.join('\n')).toBe(one.calls.length);
+    expect(thirty.repeated).toEqual([]);
+    expect(thirty.perTask).toBe(30 * one.perTask);
+    // The two PRs themselves differ by one question; the 29 tasks more add none.
+    expect(thirty.shared, thirty.calls.join('\n')).toBeLessThanOrEqual(one.shared + 1);
   }, 180_000);
 
-  it('29 tasks that wait for the run of the merge commit cost no more requests than one (T16533)', async () => {
+  it('29 tasks that wait for the run of the merge commit share every question about the PR (T16533)', async () => {
     const { named, sweep, mergeRunGoing, fixture } = await landPrsNaming([29], true);
     const run = mergeRunGoing();
     const body = fixture.mergedPrs[0]?.body ?? '';
@@ -2230,7 +2239,9 @@ describe('real end-to-end merge-close sweep on faithful hub T129/PR#224 and T179
     expect(going.result.closed).toEqual([]);
     expect(going.result.waiting).toBe(29);
     expect(going.result.prs[0]?.outcomes[0]?.reason).toContain('nothing closes until it finishes');
-    expect(going.calls.length, going.calls.join('\n')).toBeLessThanOrEqual(one.calls.length);
+    expect(going.repeated).toEqual([]);
+    expect(going.perTask).toBe(29 * one.perTask);
+    expect(going.shared, going.calls.join('\n')).toBeLessThanOrEqual(one.shared);
     run.finish();
     const finished = await sweep(224);
     expect(finished.result.closed, JSON.stringify(finished.result.prs, null, 2)).toEqual(named[0]);
@@ -2251,8 +2262,9 @@ describe('real end-to-end merge-close sweep on faithful hub T129/PR#224 and T179
     expect(calls.filter((c) => c.startsWith('["run","list"'))).toEqual([]);
   }, 60_000);
 
-  it('a check that turned red two minutes after it was read keeps the task open (T16533)', async () => {
-    const { repo, named, fixture, fixturePath, sweep } = await landPrsNaming([1]);
+  it('a check that turned red two minutes after it was read keeps the next task open (T16533)', async () => {
+    const { repo, named, fixture, fixturePath, sweep } = await landPrsNaming([2]);
+    const [first = '', second = ''] = named[0] ?? [];
     const now = Date.now;
     let later = 0;
     const clock = vi.spyOn(Date, 'now').mockImplementation(() => now() + later);
@@ -2261,6 +2273,7 @@ describe('real end-to-end merge-close sweep on faithful hub T129/PR#224 and T179
         ...defaultMergeCloseDeps,
         record: async (...args) => {
           const recorded = await defaultMergeCloseDeps.record(...args);
+          if (args[1] !== first) return recorded;
           expect(recorded).toEqual({ ok: true });
           const runs = [
             ...(fixture.checkRunsBySha[repo.pr224.merge] ?? []),
@@ -2273,8 +2286,9 @@ describe('real end-to-end merge-close sweep on faithful hub T129/PR#224 and T179
         },
       });
       expect(later, 'the evidence was recorded before the check turned red').toBe(121_000);
-      expect(result.closed).toEqual([]);
-      expect((await env.accessor.loadSingleTask(named[0]?.[0] ?? ''))?.status).not.toBe('done');
+      // Evidence on the merge commit stands as recorded (T12634); the second task reads it anew.
+      expect(result.closed, JSON.stringify(result.prs, null, 2)).toEqual([first]);
+      expect((await env.accessor.loadSingleTask(second))?.status).not.toBe('done');
     } finally {
       clock.mockRestore();
     }

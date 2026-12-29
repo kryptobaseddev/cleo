@@ -885,6 +885,8 @@ function exited(error: Error): boolean {
  * @param file - Query executable.
  * @param args - Arguments without the executable.
  * @param options - Bounded exec options for this probe.
+ * @param ask - Asks the question when no shared answer stands. Pass one for an answer that is
+ *   no stdout, such as a downloaded file; `args` still name the question. @defaultValue run it
  * @returns The original stdout, without trimming.
  * @throws The child process error on failure.
  * @example
@@ -896,9 +898,10 @@ export function execQuerySync(
   file: 'git' | 'gh',
   args: readonly string[],
   options: ExecFileSyncOptionsWithStringEncoding,
+  ask: () => string = () => execFileSync(file, args, options),
 ): string {
   const cache = sharedAnswers(file);
-  if (!cache) return execFileSync(file, args, options);
+  if (!cache) return ask();
   if (file === 'git' && isGitWriteInvocation(args)) {
     cache.clear();
     return execFileSync(file, args, options);
@@ -925,7 +928,7 @@ export function execQuerySync(
   try {
     // An answer is as old as its question.
     const askedAt = Date.now();
-    const out = execFileSync(file, args, options);
+    const out = ask();
     cache.set(key, out);
     readAt?.set(key, askedAt);
     return out;

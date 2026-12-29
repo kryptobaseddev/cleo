@@ -1149,33 +1149,40 @@ export async function defaultFetchScopeManifestBytes(
   }
   const repo = repoSlugForGh(cwd);
   const repoArgs = repo ? ['--repo', repo] : [];
-  const dir = allocateScratch({ owner: 'release/ci-scope-manifest', purpose: 'scope-manifest' });
+  const args = ['run', 'download', String(runId), ...repoArgs, '-n', artifactName];
+  const options = { cwd, timeout: ghQueryTimeoutMs() };
+  /** The manifest as base64, or '' when the artifact holds none. */
+  const download = (): string => {
+    const dir = allocateScratch({ owner: 'release/ci-scope-manifest', purpose: 'scope-manifest' });
+    try {
+      execFileSync('gh', [...args, '-D', dir], boundedExecOptions({ ...options, stdio: 'ignore' }));
+      const file = join(dir, CI_SCOPE_MANIFEST_FILENAME);
+      return existsSync(file) ? readFileSync(file, 'base64') : '';
+    } finally {
+      releaseScratch(dir);
+    }
+  };
   try {
-    execFileSync(
+    // T16533: every gate of every task of a PR reads this file; one sweep downloads it once.
+    const encoded = execQuerySync(
       'gh',
-      ['run', 'download', String(runId), ...repoArgs, '-n', artifactName, '-D', dir],
-      boundedExecOptions({
-        cwd,
-        stdio: 'ignore',
-        timeout: ghQueryTimeoutMs(),
-      }),
+      args,
+      boundedExecOptions({ ...options, encoding: 'utf-8' }),
+      download,
     );
-    const file = join(dir, CI_SCOPE_MANIFEST_FILENAME);
-    if (!existsSync(file)) {
+    if (encoded === '') {
       return {
         ok: false,
         reason: `Scope artifact "${artifactName}" from run ${runId} did not contain ${CI_SCOPE_MANIFEST_FILENAME}.`,
       };
     }
-    return { ok: true, rawBytes: readFileSync(file) };
+    return { ok: true, rawBytes: Buffer.from(encoded, 'base64') };
   } catch (err) {
     const msg = err instanceof Error ? err.message : String(err);
     return {
       ok: false,
       reason: `Failed to download scope artifact "${artifactName}" from run ${runId}: ${msg.slice(0, 240)}`,
     };
-  } finally {
-    releaseScratch(dir);
   }
 }
 
