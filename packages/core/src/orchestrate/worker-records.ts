@@ -51,13 +51,11 @@ import { CleoError } from '../errors.js';
 import { hooks } from '../hooks/registry.js';
 import { getLogger } from '../logger.js';
 import { getTaskAccessor } from '../store/data-accessor.js';
-import { loadNodeSqliteDrizzle } from '../store/drizzle-node-sqlite.js';
-import { type CleoDbSnapshotHandle, openCleoDbSnapshot } from '../store/open-cleo-db.js';
 import { tasksAgentInstances } from '../store/schema/cleo-project/runtime.js';
 import { tasksTasks } from '../store/schema/cleo-project/tasks-core.js';
-import { getDb, getDbPath } from '../store/sqlite.js';
+import { readExecutorSnapshot } from '../store/session-store.js';
+import { getDb } from '../store/sqlite.js';
 import { claimFromColumns, isLiveClaim } from '../store/task-claim.js';
-import { assertStorePathIsNotWorktreeResident } from '../store/worktree-isolation-guard.js';
 import type { MbxReleaseProof } from './agentmbx.js';
 import type { MailboxAttempt } from './lead-records.js';
 
@@ -1149,24 +1147,23 @@ export async function listWorkerRecords(
   strict: boolean | ((recordId: string) => void) = false,
   concerns?: (row: Pick<AgentInstanceRow, 'taskId' | 'metadataJson'>) => boolean,
 ): Promise<WorkerRecord[]> {
-  // A passive board must see committed WAL rows without starting migrations or recovery.
-  let snapshot: CleoDbSnapshotHandle | undefined;
-  if (typeof strict === 'function') {
-    const path = getDbPath(cwd);
-    assertStorePathIsNotWorktreeResident('tasks', path);
-    snapshot = openCleoDbSnapshot(path, { readOnly: true, applyPragmas: false });
-  }
-  let rows: AgentInstanceRow[];
-  try {
-    const db = snapshot ? loadNodeSqliteDrizzle()({ client: snapshot.db }) : await getDb(cwd);
-    rows = db
-      .select()
-      .from(tasksAgentInstances)
-      .where(eq(tasksAgentInstances.agentType, 'executor'))
-      .all();
-  } finally {
-    snapshot?.close();
-  }
+  const rows =
+    typeof strict === 'function'
+      ? readExecutorSnapshot(cwd)
+      : (await getDb(cwd))
+          .select()
+          .from(tasksAgentInstances)
+          .where(eq(tasksAgentInstances.agentType, 'executor'))
+          .all();
+  return workerRecordsFromRows(rows, strict, concerns);
+}
+
+/** Apply the same custody and metadata checks to a full census or one session's workers. */
+export function workerRecordsFromRows(
+  rows: AgentInstanceRow[],
+  strict: boolean | ((recordId: string) => void),
+  concerns?: (row: Pick<AgentInstanceRow, 'taskId' | 'metadataJson'>) => boolean,
+): WorkerRecord[] {
   const records: WorkerRecord[] = [];
   for (const row of rows) {
     let meta: WorkerMetadata | null;

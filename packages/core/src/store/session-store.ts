@@ -75,16 +75,51 @@ import {
 } from '../sessions/terminal-identity.js';
 import { rowToSession } from './converters.js';
 import { noteSessionStatusWritten, sessionStatsAtEnd } from './db-helpers.js';
+import { loadNodeSqliteDrizzle } from './drizzle-node-sqlite.js';
 import { assertExodusWriteSafe } from './dual-scope-db.js';
+import { openCleoDbSnapshot } from './open-cleo-db.js';
 import { probePidLiveness } from './pid-alive.js';
+import { tasksAgentInstances } from './schema/cleo-project/runtime.js';
 import { SESSION_HOLD_CANDIDATE } from './schema/cleo-project/tasks-core.js';
 import { sessionTerminalBindings } from './session-binding-schema.js';
 import { getDb, getDbPath, getNativeTasksDb } from './sqlite.js';
 import { taskClaimLeaseMs, unownedThresholdMs } from './task-claim.js';
 import * as schema from './tasks-schema.js';
 import { runHeartbeatWrite } from './with-retry.js';
+import { assertStorePathIsNotWorktreeResident } from './worktree-isolation-guard.js';
 
 // === CRUD OPERATIONS ===
+
+/**
+ * Read committed executor rows including the WAL, without migrations or recovery.
+ * @param cwd - Project root.
+ * @param openSessionId - Limit a session end to its own open executors. A board needs all rows.
+ * @returns Executor rows for the worker metadata validator.
+ */
+export function readExecutorSnapshot(
+  cwd?: string,
+  openSessionId?: string,
+): (typeof tasksAgentInstances.$inferSelect)[] {
+  const path = getDbPath(cwd);
+  assertStorePathIsNotWorktreeResident('tasks', path);
+  const snapshot = openCleoDbSnapshot(path, { readOnly: true, applyPragmas: false });
+  try {
+    const db = loadNodeSqliteDrizzle()({ client: snapshot.db });
+    const t = tasksAgentInstances;
+    const executor = eq(t.agentType, 'executor');
+    return db
+      .select()
+      .from(t)
+      .where(
+        openSessionId === undefined
+          ? executor
+          : and(eq(t.sessionId, openSessionId), executor, isNull(t.stoppedAt)),
+      )
+      .all();
+  } finally {
+    snapshot.close();
+  }
+}
 
 /**
  * Page the partial index in a single snapshot. A candidate can be ordinary

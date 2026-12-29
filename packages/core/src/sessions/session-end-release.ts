@@ -27,6 +27,7 @@ import {
   isSessionProvenGone,
   listSessionBindings,
   listSessions,
+  readExecutorSnapshot,
   readProviderBinding,
 } from '../store/session-store.js';
 import { resolveSessionIdFromEnv } from './session-id.js';
@@ -266,8 +267,14 @@ export async function releaseSessionMailbox(
   // passes the same check, and it counts only where a harness of this session holds it.
   const workerBoxes = new Set<string>();
   let contestedBox: string | null = null;
-  const { listWorkerRecords } = await import('../orchestrate/worker-records.js');
-  for (const worker of await listWorkerRecords(projectRoot, () => undefined)) {
+  const rows = readExecutorSnapshot(projectRoot, session.id);
+  const workers = rows.length
+    ? (await import('../orchestrate/worker-records.js')).workerRecordsFromRows(
+        rows,
+        () => undefined,
+      )
+    : [];
+  for (const worker of workers) {
     if (worker.sessionId !== session.id || worker.stoppedAt !== null || !worker.mailbox) continue;
     const box = { ...session, agentHandle: worker.mailbox, agentIdentifier: null };
     const why = await contestedAgentName(projectRoot, box);

@@ -66,6 +66,7 @@ function agentmbx(over: { held?: boolean; exists?: boolean; unread?: number } = 
     result: { agent: MAILBOX, released: true, detached: true, seat_epoch: 0 },
   });
   const runner: MbxRunner = async (args) => {
+    if (args[0] === '--version') return { ...ok({}), stdout: '0.5.111' };
     const arg = (flag: string) => args[args.indexOf(flag) + 1] ?? '';
     if (args[0] === 'send') {
       if (box.failSend) return refused;
