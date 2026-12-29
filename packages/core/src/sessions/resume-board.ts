@@ -2116,6 +2116,12 @@ type ObservedSeat =
   | Awaited<ReturnType<typeof import('./resume-lead.js').observeLeadSeat>>['incumbent']
   | { state: 'skipped' };
 
+/** Why a seat is unverified, and when its holder was last seen (T16196). */
+const lastSeen = (seat: ObservedSeat) =>
+  seat.state === 'unverified'
+    ? ` (${seat.reason}, last confirmed ${seat.lastConfirmed ?? 'unknown'})`
+    : '';
+
 /** Whether `mbx_identity` accepts the name and the epoch. */
 const claimableSeat = (agent: string, epoch: number) =>
   epoch <= 2 ** 31 && /^[a-z0-9][a-z0-9-]{1,39}$/.test(agent);
@@ -2697,7 +2703,7 @@ async function projectLeadSnapshot(
     (incumbent.state === 'unknown' && incumbent.reason === 'no-local-record') ||
     verifiedLive
       ? undefined
-      : `the AgentMBX lead seat is ${incumbent.state}. Check it with mbx_whoami.`;
+      : `the AgentMBX lead seat is ${incumbent.state}${lastSeen(incumbent)}. Check it with mbx_whoami.`;
   const gap =
     live === null
       ? 'GitHub could not be read. Check gh auth status, then retry.'
@@ -4228,6 +4234,10 @@ async function leadResumeView(
     },
     incumbent: {
       state: incumbent.state,
+      ...(incumbent.state === 'unverified' && {
+        reason: incumbent.reason,
+        lastConfirmed: incumbent.lastConfirmed,
+      }),
       ...(head && { agent: head.agent, host: head.host }),
     },
     transferAuthorized: false,
