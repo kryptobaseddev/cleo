@@ -1494,6 +1494,23 @@ describe('retirement', () => {
     expect(await withdraw('--reason', 'Done')).toMatchObject({ handoff: 'retired' });
   });
 
+  it('a hold in new words stands beside the old one, and no handoff takes either away (T16632)', async () => {
+    const [first, second] = ['HOLD: no release before Monday', 'HOLD: no release before Tuesday'];
+    await save('T001', ACTION, '--blocker', first);
+    expect(await save('T001', ACTION, '--blocker', second)).toMatchObject({
+      keptHolds: [{ id: 'T001#1.2', text: first }],
+    });
+    await expectShown(first, second);
+    // Neither names the owner, and the first belongs to an older checkpoint.
+    vi.mocked(cliError).mockClear();
+    await expect(
+      cli(updateCommand, 'T001', '--retire-handoff', '--reason', 'Done'),
+    ).rejects.toThrow('process.exit(6)');
+    const said = String(vi.mocked(cliError).mock.calls.at(-1)?.[0]);
+    for (const text of [`T001#1.2: ${first}`, `T001#2.2: ${second}`]) expect(said).toContain(text);
+    await expectShown(first, second);
+  });
+
   it('a STOP repeated as a blocker stands once', async () => {
     await note('T001', STOP);
     expect(await save('T001', ACTION, '--blocker', STOP)).not.toHaveProperty('retiredHolds');
