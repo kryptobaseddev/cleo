@@ -30,6 +30,8 @@ const FIELDS: readonly string[] = [
 /** Statuses that already say a release is out. Recording it as live keeps them. */
 const SHIPPED: readonly string[] = ['pushed', 'published', 'reconciled'];
 
+const byVersion = new Intl.Collator('en', { numeric: true });
+
 const ROLLBACK_SHAPE = '{"command":"…","target":"…"} or {"none":"why there is no way back"}';
 
 /** What is wrong, and what to give instead. */
@@ -227,28 +229,30 @@ export function readLiveRelease(db: DatabaseSync): LiveRelease | undefined {
       .all(JSON.stringify(followUps ?? []))
       .map((task) => String(task['id'])),
   );
+  // The pipeline ships without `record --live`. `published_at` may hold the time of the release
+  // before it, so the newest stamp counts. An old version reconciled again is not newer.
+  const newer = db
+    .prepare(
+      `SELECT version FROM tasks_releases
+        WHERE status IN ('pushed', 'published', 'reconciled')
+          AND channel IN ('latest', 'hotfix') AND release_kind != 'prerelease'
+          AND max(coalesce(julianday(published_at), 0), coalesce(julianday(pushed_at), 0),
+                  coalesce(julianday(reconciled_at), 0)) > julianday(?)`,
+    )
+    .all(String(liveAt))
+    .map((later) => String(later['version']))
+    .filter((later) => byVersion.compare(later, version) > 0)
+    .sort(byVersion.compare)
+    .at(-1);
   const items = (followUps ?? []).filter((item) => !finished.has(item));
   return {
     version,
     liveAt: String(liveAt),
+    ...(newer && { notice: `${newer} was published later, not recorded as live` }),
     ...(liveVersion && { liveVersion }),
     ...(row['merge_commit_sha'] && { commit: String(row['merge_commit_sha']) }),
     ...(rollback && { rollback }),
     openFollowUps: { count: items.length, items },
     read: `cleo release show ${version}`,
   };
-}
-
-/** The live release with ever fewer details, for a view of limited size. The count and the read stay. */
-export function liveReleaseViews(live: LiveRelease | null): (LiveRelease | null)[] {
-  if (!live) return [null];
-  const { rollback: _rollback, ...bare } = live;
-  const { count, items } = live.openFollowUps;
-  const rows = (shown: number) => ({ count, items: items.slice(0, shown) });
-  return [
-    live,
-    { ...live, openFollowUps: rows(3) },
-    { ...live, openFollowUps: rows(0) },
-    { ...bare, openFollowUps: rows(0) },
-  ];
 }

@@ -68,7 +68,7 @@ cleo release rollback 1.4.0 --reason "..."          # marks it only and returns 
 ```
 
 - `--live` is refused without `rollback`. With no way back, say why: `{"none":"..."}`.
-- A given field replaces the stored one, `null` clears it. Put fields of your own under `extra`. Never store a secret.
+- A given field replaces the stored one, `null` clears it. Put fields of your own under `extra`. The record syncs to other devices: no secrets, no local paths.
 - `cleo resume` and `cleo session board --lead` show the live release and its open follow-ups. A task id closes with its task; clear a text by sending the list again.
 - After a rollback the release before it is the live one again. The version that was rolled back cannot go live again.
 

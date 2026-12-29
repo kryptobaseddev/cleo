@@ -10,9 +10,10 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import type { ReleaseRecordInput } from '@cleocode/contracts';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { liveReleaseViews } from '../../sessions/resume-lead-view.js';
 import { closeDb, getDb, getNativeDb } from '../../store/sqlite.js';
 import { rollbackRelease, showRelease } from '../release-manifest.js';
-import { liveReleaseViews, readLiveRelease, recordRelease } from '../release-record.js';
+import { readLiveRelease, recordRelease } from '../release-record.js';
 
 let root: string;
 const COMMIT = 'ab12'.repeat(10);
@@ -134,6 +135,43 @@ describe('cleo release record (T16551)', () => {
     const input: ReleaseRecordInput = JSON.parse(json);
     await expect(recordRelease(root, '3.0.0', input)).rejects.toThrow(problem);
     await expect(showRelease('3.0.0', root)).rejects.toThrow(/not found/);
+  });
+
+  it('says when the pipeline shipped a later version that nobody recorded as live', async () => {
+    await recordRelease(root, '1.4.0', { rollback }, true);
+    const add = (version: string, status: string, at: string, kind = 'regular') =>
+      getNativeDb(root)
+        ?.prepare(
+          'INSERT INTO tasks_releases (id, version, status, release_kind, reconciled_at) VALUES (?, ?, ?, ?, ?)',
+        )
+        .run(version, version, status, kind, at);
+    const later = '2999-01-01T00:00:00.000Z';
+    add('v1.2.0', 'reconciled', later);
+    add('v1.6.0', 'planned', later);
+    add('v1.7.0', 'reconciled', '2020-01-01T00:00:00.000Z');
+    add('v1.8.0-beta.1', 'reconciled', later, 'prerelease');
+    expect(live()).not.toHaveProperty('notice');
+    add('v1.5.0', 'reconciled', later);
+    expect(live()).toMatchObject({
+      version: 'v1.4.0',
+      notice: 'v1.5.0 was published later, not recorded as live',
+    });
+    await rollbackRelease('1.5.0', 'broken', root);
+    expect(live()).not.toHaveProperty('notice');
+  });
+
+  it('leaves a long rollback out whole and cuts long texts', async () => {
+    const long = 'x'.repeat(900);
+    await recordRelease(
+      root,
+      '4.1.0',
+      { rollback: { command: long, target: '4.0.0' }, liveVersion: long, followUps: [long] },
+      true,
+    );
+    const [first] = liveReleaseViews(live() ?? null);
+    expect(first).not.toHaveProperty('rollback');
+    expect(first?.liveVersion?.length).toBeLessThan(200);
+    expect(first?.openFollowUps.items[0]?.length).toBeLessThan(200);
   });
 
   it('keeps the count and the read in the smallest view', async () => {

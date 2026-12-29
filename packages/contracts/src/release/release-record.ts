@@ -50,9 +50,11 @@ export interface LiveRelease {
   version: string;
   /** When it was recorded as live. */
   liveAt: string;
+  /** A later version shipped without being recorded as live, so this one may be out of date. */
+  notice?: string;
   liveVersion?: string;
   commit?: string;
-  /** Left out when there is no room. `read` prints it. */
+  /** Left out when it is long or there is no room. `read` prints it. */
   rollback?: ReleaseRollbackPlan;
   /** `items` may hold fewer rows than `count`. */
   openFollowUps: { count: number; items: string[] };

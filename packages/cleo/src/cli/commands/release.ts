@@ -795,7 +795,7 @@ const recordCommand = defineCommand({
   meta: {
     name: 'record',
     description:
-      'Record what running and undoing a release takes, for any project: live version, targets, commit, build file, approval, smoke result, restart, rollback, data checks, follow-ups. --live marks it as the live release and needs its rollback. Runs nothing itself. No secrets',
+      'Record what running and undoing a release takes, for any project: live version, targets, commit, build file, approval, smoke result, restart, rollback, data checks, follow-ups. --live marks it as the live release and needs its rollback. Runs nothing itself. It syncs to other devices: no secrets, no local paths',
   },
   args: {
     version: { type: 'positional', description: 'Release version', required: true },

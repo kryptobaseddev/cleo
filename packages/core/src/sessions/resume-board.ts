@@ -1156,7 +1156,7 @@ export async function readResumeLead(
     const page = await finishRemovals(source);
     const { liveRelease } = read;
     if (liveRelease === undefined) return page;
-    const { liveReleaseViews } = await import('../release/release-record.js');
+    const { liveReleaseViews } = await import('./resume-lead-view.js');
     const views = liveReleaseViews(liveRelease);
     const shown = views.map((view): ResumeLeadBoard => ({ ...page, liveRelease: view }));
     // The generic pointer gives way before the live release does.
@@ -4981,7 +4981,7 @@ async function addLeadFacts(
     );
   }
   if (liveRelease !== undefined) {
-    const { liveReleaseViews } = await import('../release/release-record.js');
+    const { liveReleaseViews } = await import('./resume-lead-view.js');
     const views = liveReleaseViews(liveRelease);
     fitted = fitLeadAddition(
       fitted,
@@ -6837,6 +6837,9 @@ async function readResumeBoardSnapshot(
   if (projectLesson === null) warnings.push('Project lesson unavailable');
   const liveRelease = !after && !gitAfter ? await currentLiveRelease(db) : undefined;
   if (liveRelease === null) warnings.push('Live release unavailable');
+  // It stands before the tasks and owner questions, so its size is bounded here.
+  const shownRelease =
+    liveRelease && (await import('./resume-lead-view.js')).liveReleaseViews(liveRelease)[1];
 
   const readLinkedPrs = (targetIds: readonly string[]) =>
     guarded<LinkedPr[]>(
@@ -7304,7 +7307,7 @@ async function readResumeBoardSnapshot(
       pendingQuestions: pendingOwnerQuestions(owner.map((q) => q.decisionId)),
     }),
     ...(projectLesson && { projectLesson }),
-    ...(liveRelease && { liveRelease }),
+    ...(shownRelease && { liveRelease: shownRelease }),
     ...(taskMemory && { taskMemory }),
     summary,
     ...(registered.harnessJobs && { harnessJobs: registered.harnessJobs }),
