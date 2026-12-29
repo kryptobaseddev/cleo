@@ -63,6 +63,7 @@ import { resolveConflictKeeping } from '../apply/resolve-conflict.js';
 import {
   captureTableDef,
   dropCaptureTriggers,
+  establishLazySchemas,
   finishCaptureFrame,
   installCaptureTriggers,
   openCaptureFrame,
@@ -2427,6 +2428,8 @@ describe('values that never leave the device (T16407)', () => {
   /** A holds a done task with evidence and an observation in a tree; both devices have the rows. */
   async function shared(done: boolean) {
     const { a, b } = await twoDevices();
+    // As on a device in use: the first pull would add brain columns after the seal.
+    await establishLazySchemas(a.db, 'project');
     const stream = fakeStream();
     write(
       a.db,
