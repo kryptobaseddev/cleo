@@ -41,7 +41,8 @@ vi.mock('@cleocode/core/memory/brain-embedding.js', async (importOriginal) => ({
 }));
 
 const SESSION = 'S-studio-host';
-const TEXT = 'Compare the project index to the current work queue before resuming.';
+/** Core links a decision to each capitalised word of four letters or more as a code symbol; this has none. */
+const TEXT = 'The project index can lag behind the work queue, so compare both before resuming.';
 const NO_SESSION = { kind: 'session', reason: 'no active session for this caller' };
 
 /** The reply of a store route. */
