@@ -24,16 +24,17 @@ import {
   resolveDualScopeDbPath,
 } from '../store/dual-scope-db.js';
 import { openCleoDbSnapshot } from '../store/open-cleo-db.js';
-import { MAX_TXN_OPS } from '../store/sync/capture.js';
+import { tooLargeTxns } from '../store/sync/capture.js';
 import { HELD_WARN_DAYS, type HoldsReport, holdsReport } from '../store/sync/held.js';
 import { type RepairReport, repairSuspectTables } from '../store/sync/repair.js';
-import { hasTable } from '../store/sync/schema.js';
 import { UNDO_BUDGET_BYTES, type UndoBudget, undoBudget } from '../store/sync/sequencing.js';
 
 /** What `cleo doctor sync-journal` reports. */
 export interface SyncRepairResult {
   readonly dbPath: string;
   readonly storeExists: boolean;
+  /** Sealed transactions not sent yet with more operations than one may have (T16436). */
+  readonly tooLarge: ReturnType<typeof tooLargeTxns>;
   readonly report: RepairReport;
   /** Tables that stay suspect (a plan in a dry run; unverified after a repair). */
   readonly suspect: readonly string[];
@@ -43,8 +44,6 @@ export interface SyncRepairResult {
   readonly undo: UndoBudget;
   /** Who turned sync off on purpose, when and why (T16333); `null` when nobody did. */
   readonly syncDisabled: CloudSyncDisabled | null;
-  /** Sealed transactions not sent yet with more operations than one may have (T16436). */
-  readonly tooLarge: readonly { readonly txn: string; readonly ops: number }[];
 }
 
 /**
@@ -74,6 +73,7 @@ export async function runSyncRepair(
     return {
       dbPath,
       storeExists: false,
+      tooLarge: [],
       report: none,
       suspect: [],
       holds: holdsReportOfNone(),
@@ -84,55 +84,43 @@ export async function runSyncRepair(
         exceededAt: null,
       },
       syncDisabled: null,
-      tooLarge: [],
     };
   }
   const { readSyncDisabled } = await import('../store/sync/disable.js');
+  let tooLarge: SyncRepairResult['tooLarge'];
   let report: RepairReport;
   let holds: HoldsReport;
   let undo: UndoBudget;
   let syncDisabled: CloudSyncDisabled | null;
-  let tooLarge: SyncRepairResult['tooLarge'];
   if (dryRun) {
     const snap = openCleoDbSnapshot(dbPath, { readOnly: true });
     try {
+      tooLarge = tooLargeTxns(snap.db);
       report = repairSuspectTables(snap.db, { scope, dryRun: true });
       holds = holdsReport(snap.db, nowMs);
       undo = undoBudget(snap.db, options.undoBudgetBytes);
       syncDisabled = readSyncDisabled(snap.db);
-      tooLarge = tooLargeTxns(snap.db);
     } finally {
       snap.close();
     }
   } else {
     const db = await openLive(scope, projectRoot);
     report = repairSuspectTables(db, { scope });
+    tooLarge = tooLargeTxns(db);
     holds = holdsReport(db, nowMs);
     undo = undoBudget(db, options.undoBudgetBytes);
     syncDisabled = readSyncDisabled(db);
-    tooLarge = tooLargeTxns(db);
   }
   return {
     dbPath,
     storeExists: true,
+    tooLarge,
     report,
     suspect: report.tables.filter((t) => !t.cleared).map((t) => t.table),
     holds,
     undo,
     syncDisabled,
-    tooLarge,
   };
-}
-
-/** The sealed, unsent transactions above {@link MAX_TXN_OPS}, oldest first. */
-function tooLargeTxns(db: DatabaseSync): SyncRepairResult['tooLarge'] {
-  if (!hasTable(db, '_sync_txn')) return [];
-  const rows = db
-    .prepare(
-      "SELECT txn, op_count FROM _sync_txn WHERE state = 'sealed' AND op_count > ? ORDER BY local_seq",
-    )
-    .all(MAX_TXN_OPS) as Array<{ txn: string; op_count: number }>;
-  return rows.map((r) => ({ txn: r.txn, ops: r.op_count }));
 }
 
 /** The store opened like any command (pending migrations applied). */

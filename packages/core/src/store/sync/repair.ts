@@ -357,11 +357,10 @@ export function keyValues(rk: string): Array<string | number | bigint | Uint8Arr
 }
 
 /**
- * Write a plan's ops as the captures of one `repair` frame, or of several
- * for a large table ({@link splitCaptureFrame}). Runs in the caller's
- * transaction.
+ * Write a plan's ops as the captures of one `repair` frame. Runs in the
+ * caller's transaction.
  *
- * @returns The first frame, or null when the plan emits nothing.
+ * @returns The frame (the first of several for a large table), or null when the plan emits nothing.
  */
 function writeRepairFrame(db: DatabaseSync, def: CaptureTableDef, plan: RepairPlan): string | null {
   const deletes = plan.deletes.filter((uid) => !forgetUnjournaledOrphan(db, def.table, uid));

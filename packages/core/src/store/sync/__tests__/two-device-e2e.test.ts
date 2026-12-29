@@ -27,7 +27,7 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import type { DatabaseSync } from 'node:sqlite';
-import { deflateRawSync, inflateRawSync } from 'node:zlib';
+import { inflateRawSync } from 'node:zlib';
 import type { CloudWarning } from '@cleocode/contracts';
 import type { LedgerTxn } from '@cleocode/contracts/ledger';
 import { SYNC_SCHEMA_VERSION } from '@cleocode/contracts/sync-schema.js';
@@ -85,6 +85,7 @@ import { planRepair } from '../repair.js';
 import { activeReplica, ensureProjectReplica } from '../replica.js';
 import { ReplicaRegistry } from '../replica-registry.js';
 import { rowChash, type SecretSeals, sealPending } from '../sealer.js';
+import { segmentPlaintext } from '../segments.js';
 import { firstBadTxnSignature, signTxn } from '../txn-signing.js';
 
 const SYNC_SCHEMA = resolve(import.meta.dirname, '../../../../migrations/sync-journal');
@@ -414,7 +415,7 @@ describe('two devices editing one task converge (T13371)', () => {
       signTxn(KEYS['dev-a'], STREAM, { ...whole, sig: '', ops, part: [i + 1, 2] }),
     );
     const sent = lost ? parts.slice(0, 1) : parts;
-    const plaintext = deflateRawSync(Buffer.from(JSON.stringify(sent), 'utf8'));
+    const plaintext = segmentPlaintext(sent);
     stream.segments[0] = { ...seg, plaintext };
     const report = await pull(b, stream);
     expect(report).toMatchObject({ staged: sent.length, redelivered: 0 });

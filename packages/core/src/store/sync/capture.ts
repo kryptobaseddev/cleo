@@ -1019,6 +1019,24 @@ export function splitCaptureFrame(db: DatabaseSync, frame: string): void {
 }
 
 /**
+ * The sealed transactions not sent yet with more than {@link MAX_TXN_OPS}
+ * operations, oldest first (T16436). Read-only.
+ *
+ * @param db - The store.
+ * @returns Each one's id and operations.
+ */
+export function tooLargeTxns(
+  db: DatabaseSync,
+): readonly { readonly txn: string; readonly ops: number }[] {
+  if (!hasTable(db, '_sync_txn')) return [];
+  return db
+    .prepare(
+      "SELECT txn, op_count AS ops FROM _sync_txn WHERE state = 'sealed' AND op_count > ? ORDER BY local_seq",
+    )
+    .all(MAX_TXN_OPS) as Array<{ txn: string; ops: number }>;
+}
+
+/**
  * Before COMMIT: label the frame's captures and undo rows (one UPDATE each
  * over its seq range), drop the undo of an `apply` / `rebase` frame (D1), and
  * delete the frame's row when no capture carries it, so a read-only
