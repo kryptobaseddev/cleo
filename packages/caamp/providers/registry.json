@@ -141,6 +141,7 @@
       "pathGlobal": "$HOME/.claude",
       "pathProject": ".claude",
       "instructFile": "CLAUDE.md",
+      "instructionDelivery": "link",
       "instructionReferences": [
         "@~/.cleo/templates/CLEO-INJECTION.md",
         "@.cleo/memory-bridge.md"
@@ -522,6 +523,7 @@
       "pathGlobal": "$CONFIG/opencode",
       "pathProject": ".opencode",
       "instructFile": "AGENTS.md",
+      "instructionDelivery": "config-list",
       "instructionReferences": [
         "@~/.cleo/templates/CLEO-INJECTION.md",
         "@.cleo/memory-bridge.md"
@@ -632,9 +634,10 @@
       "aliases": [
         "kimi-coding"
       ],
-      "pathGlobal": "$HOME/.kimi",
+      "pathGlobal": "$HOME/.kimi-code",
       "pathProject": ".kimi",
       "instructFile": "AGENTS.md",
+      "readsGlobalHub": true,
       "instructionReferences": [
         "@~/.cleo/templates/CLEO-INJECTION.md",
         "@.cleo/memory-bridge.md"
@@ -648,6 +651,7 @@
         ],
         "binary": "kimi",
         "directories": [
+          "$HOME/.kimi-code",
           "$HOME/.kimi"
         ]
       },

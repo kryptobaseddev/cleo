@@ -441,7 +441,7 @@ function reportGlobalInstructionStaleness(
 ): void {
   for (const path of report.needsSync) {
     ctx.warnings.push(
-      `${path.replace(homedir(), '~')} is stale; CLEO does not write user-global instruction files. To refresh it yourself: ${GLOBAL_INSTRUCTION_REFRESH_COMMAND}`,
+      `${path.replace(homedir(), '~')} is stale. Refresh it: ${GLOBAL_INSTRUCTION_REFRESH_COMMAND} (add --keep-current on to let every install do it)`,
     );
   }
 }
@@ -526,10 +526,20 @@ async function injectAgentsHub(ctx: BootstrapContext): Promise<void> {
       ctx.created.push('~/.agents/AGENTS.md (would create/update CAAMP block)');
     }
 
-    // T13409: CLEO never writes a user-global provider instruction file
-    // (~/.claude/CLAUDE.md, ~/.codex/AGENTS.md, ~/.gemini/GEMINI.md, ...). It
-    // only reports the stale ones; the owner refreshes them with caamp.
-    reportGlobalInstructionStaleness(ctx, await checkGlobalInstructionStaleness());
+    // T13409, narrowed by D11314: CLEO refreshes its own block in the
+    // user-global provider files only with the consent given at setup;
+    // otherwise it reports the stale ones and names the command.
+    const { describeInstructionRefresh, refreshInstructionsWithConsent } = await import(
+      './injection.js'
+    );
+    const refreshed = ctx.isDryRun ? null : await refreshInstructionsWithConsent();
+    if (refreshed === null) {
+      reportGlobalInstructionStaleness(ctx, await checkGlobalInstructionStaleness());
+    } else {
+      const { changed, attention } = describeInstructionRefresh(refreshed);
+      ctx.created.push(...changed);
+      ctx.warnings.push(...attention);
+    }
   } catch (err) {
     ctx.warnings.push(`CAAMP injection: ${err instanceof Error ? err.message : String(err)}`);
   }

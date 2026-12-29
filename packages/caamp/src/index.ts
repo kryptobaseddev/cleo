@@ -140,8 +140,10 @@ export type {
 } from './core/instructions/global-sync.js';
 export {
   checkGlobalInstructionStaleness,
+  listedInstructionFiles,
   syncGlobalInstructions,
 } from './core/instructions/global-sync.js';
+export { undoGlobalInstructions } from './core/instructions/instruction-receipts.js';
 // Instructions
 export { isHomeProject } from './core/instructions/home-project.js';
 export type {

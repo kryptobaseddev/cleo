@@ -24,8 +24,9 @@
 
 import { createHash } from 'node:crypto';
 import { existsSync } from 'node:fs';
-import { readFile } from 'node:fs/promises';
+import { readFile, realpath, stat } from 'node:fs/promises';
 import { homedir } from 'node:os';
+import { isAbsolute, join } from 'node:path';
 import {
   CAAMP_SOURCE_STAMP_PATTERN_SOURCE,
   GLOBAL_INSTRUCTION_HUB_REFERENCE,
@@ -33,14 +34,34 @@ import {
   type GlobalInstructionStalenessReport,
   type GlobalInstructionSyncFile,
   type GlobalInstructionSyncResult,
+  type InstructionDelivery,
+  type InstructionDeliveryForm,
 } from '@cleocode/contracts/caamp-markers';
-import { writeFileAtomic } from '@cleocode/core/tools/fs.js';
+import * as jsonc from 'jsonc-parser';
 import type { Provider } from '../../types.js';
-import { withFileLock } from '../fs/atomic.js';
+import { assertNotTornRead } from '../fs/atomic.js';
 import { getInstalledProviders } from '../registry/detection.js';
-import { inject, resolveGlobalInstructionPath } from './injector.js';
-import { blockPattern, parseBlocks } from './markers.js';
+import { examineBlock, sha256, stampBody } from './block-proof.js';
+import { resolveGlobalInstructionPath } from './injector.js';
+import {
+  applyWrite,
+  closeReceipt,
+  openReceipt,
+  type PlannedWrite,
+  readOrNull,
+} from './instruction-receipts.js';
+import {
+  assertBalancedMarkers,
+  blockPattern,
+  buildBlock,
+  normalizeMarkers,
+  parseBlocks,
+  reconcile,
+} from './markers.js';
 import { resolveInstructionDelivery } from './templates.js';
+
+/** The protocol template, as a harness config lists it. */
+const TEMPLATE_PATH = '~/.cleo/templates/CLEO-INJECTION.md';
 
 /** Legacy pre-CAAMP block, bare or versioned (`<!-- CLEO:START v0.53.4 -->`). */
 const LEGACY_CLEO_BLOCK = /\n?<!-- CLEO:START[^>]*-->[\s\S]*?<!-- CLEO:END -->\n?/g;
@@ -75,12 +96,17 @@ export interface SyncGlobalInstructionsOptions extends GlobalInstructionOptions 
   dryRun?: boolean;
   /**
    * The user ran a command whose whole purpose is to write these files
-   * (`caamp instructions update --global`). Without it nothing is written and
-   * the result is `refused`: the files are the owner's, and automatic paths
-   * (npm postinstall, `cleo upgrade`, session start) must never rewrite them
-   * (T13409). @defaultValue false
+   * (`cleo doctor global-delivery --repair`). Without it, or
+   * {@link SyncGlobalInstructionsOptions.consentAt}, nothing is written and the
+   * result is `refused`: the files are the owner's (T13409). @defaultValue false
    */
   userRequested?: boolean;
+  /**
+   * When the user agreed at setup that CLEO keeps its own blocks current
+   * (D11314): lets an install or `cleo upgrade` refresh them. A file whose
+   * owner has no CLEO block in it is then left alone. @defaultValue none
+   */
+  consentAt?: string;
   /**
    * Leave legacy `CLEO:START` blocks in place, so every byte outside the CAAMP
    * block stays as it is (`cleo doctor global-delivery --repair`, T14304).
@@ -89,16 +115,35 @@ export interface SyncGlobalInstructionsOptions extends GlobalInstructionOptions 
   keepLegacyBlocks?: boolean;
 }
 
+/** One global instruction file and the form its harness takes. */
+interface GlobalTarget {
+  path: string;
+  providers: string[];
+  form: InstructionDeliveryForm;
+  /** Reference resolved into an embedded block. */
+  reference: string;
+  /** Harness config that lists instruction files, for `config-list`. */
+  configPath: string | null;
+}
+
+/** The config file a `config-list` harness reads: an existing `.jsonc` before the `.json`. */
+function instructionConfigPath(provider: Provider): string | null {
+  const json = provider.capabilities.mcp?.configPathGlobal;
+  if (!json) return null;
+  return existsSync(`${json}c`) ? `${json}c` : json;
+}
+
 /**
- * Group providers by their global instruction file.
+ * Group providers by their global instruction file. Providers that share a
+ * file but take different forms get the embedded one, which each can read.
  *
- * @returns Absolute path → provider ids, plus the providers with no global file.
+ * @returns One target per file, plus the providers with no global file.
  */
-function groupGlobalTargets(providers: Provider[]): {
-  targets: Map<string, string[]>;
-  skipped: string[];
-} {
-  const targets = new Map<string, string[]>();
+function groupGlobalTargets(
+  providers: Provider[],
+  hubReference: string,
+): { targets: GlobalTarget[]; skipped: string[] } {
+  const targets = new Map<string, GlobalTarget>();
   const skipped: string[] = [];
   for (const provider of providers) {
     const path = resolveGlobalInstructionPath(provider);
@@ -106,45 +151,227 @@ function groupGlobalTargets(providers: Provider[]): {
       skipped.push(provider.id);
       continue;
     }
-    targets.set(path, [...(targets.get(path) ?? []), provider.id]);
+    const configPath = instructionConfigPath(provider);
+    let form = provider.instructionDelivery ?? 'embed';
+    if (form === 'config-list' && configPath === null) form = 'embed';
+    const reference = provider.readsGlobalHub ? `@${TEMPLATE_PATH}` : hubReference;
+    const known = targets.get(path);
+    if (known === undefined) {
+      targets.set(path, { path, providers: [provider.id], form, reference, configPath });
+      continue;
+    }
+    known.providers.push(provider.id);
+    if (known.form !== form) known.form = 'embed';
+    if (known.reference !== reference) known.reference = hubReference;
   }
-  return { targets, skipped };
+  return { targets: [...targets.values()], skipped };
 }
 
-/** Remove a legacy `CLEO:START` block, under the same lock and atomic write as `inject()`. */
-async function stripLegacyCleoBlock(path: string): Promise<boolean> {
-  if (!existsSync(path)) return false;
-  return withFileLock(path, async () => {
-    const content = await readFile(path, 'utf8');
-    const stripped = content.replace(LEGACY_CLEO_BLOCK, '');
-    if (stripped === content) return false;
-    await writeFileAtomic({ path, content: stripped });
-    return true;
-  });
+/** What every target of one run is written from. */
+interface DeliverySources {
+  /** Resolved delivery per reference. */
+  deliveries: Map<string, InstructionDelivery>;
+  /** Files a `config-list` harness must list. */
+  listed: string[];
+  /** Current text of every source, to tell delivered text from an owner's. */
+  texts: string[];
+}
+
+async function resolveSources(
+  targets: GlobalTarget[],
+  hubReference: string,
+  baseDir: string,
+): Promise<DeliverySources> {
+  const deliveries = new Map<string, InstructionDelivery>();
+  for (const reference of new Set([hubReference, ...targets.map((target) => target.reference)])) {
+    deliveries.set(reference, await resolveInstructionDelivery(reference, baseDir));
+  }
+  const paths = new Set([...deliveries.values()].flatMap((delivery) => delivery.sources));
+  const hub = deliveries.get(hubReference);
+  return {
+    deliveries,
+    // A hub that embeds the protocol itself is the only file to list.
+    listed: [hubReference.slice(1), ...((hub?.sources.length ?? 0) > 1 ? [TEMPLATE_PATH] : [])],
+    texts: await Promise.all([...paths].map((path) => readFile(path, 'utf8'))),
+  };
+}
+
+/** Body the managed block of a target should hold, or null for no block. */
+function desiredBody(target: GlobalTarget, sources: DeliverySources): string | null {
+  if (target.form === 'config-list') return null;
+  if (target.form === 'link') return target.reference;
+  return stampBody(sources.deliveries.get(target.reference)?.content ?? '');
+}
+
+/** The new text of an instruction file, or why it must stay as it is. */
+interface BlockPlan {
+  after: string | null;
+  action: GlobalInstructionSyncFile['action'];
+  movedOut: string[];
+  doubt: string | null;
 }
 
 /**
- * Regenerate every global provider instruction file from its sources.
+ * Plan the managed block of one file: ours is replaced, anyone else's text
+ * inside it moves below it unchanged, and a doubt leaves the file alone. Every
+ * byte outside the block is copied as it is.
+ */
+function planBlock(before: string | null, body: string | null, texts: string[]): BlockPlan {
+  const plan = (after: string | null, action: BlockPlan['action'], movedOut: string[] = []) => ({
+    after,
+    action: after === before ? ('intact' as const) : action,
+    movedOut,
+    doubt: null,
+  });
+  if (before === null) {
+    return body === null ? plan(null, 'intact') : plan(`${buildBlock(body)}\n`, 'created');
+  }
+  const { content: healed, repaired } = normalizeMarkers(before);
+  assertBalancedMarkers(healed);
+  const blocks = parseBlocks(healed);
+  if (blocks.length === 0) {
+    return body === null ? plan(before, 'intact') : plan(reconcile(before, body).content, 'added');
+  }
+
+  const movedOut: string[] = [];
+  for (const block of blocks) {
+    const { foreign, doubt } = examineBlock(block.content, texts);
+    if (doubt !== null) return { after: before, action: 'needs-review', movedOut: [], doubt };
+    movedOut.push(...foreign);
+  }
+  let after = '';
+  let cursor = 0;
+  for (const [index, block] of blocks.entries()) {
+    after += healed.slice(cursor, block.startIndex);
+    cursor = block.endIndex;
+    if (index === 0) {
+      after += [...(body === null ? [] : [buildBlock(body)]), ...movedOut].join('\n\n');
+    }
+  }
+  after += healed.slice(cursor);
+  if (body === null) return plan(after.trim() === '' ? null : after, 'removed', movedOut);
+  if (repaired > 0) return plan(after, 'repaired', movedOut);
+  return plan(after, blocks.length > 1 ? 'consolidated' : 'updated', movedOut);
+}
+
+/** The `instructions` array of a harness config; null when it has another shape. */
+function listedInstructions(config: string | null): string[] | null {
+  const errors: jsonc.ParseError[] = [];
+  const parsed: { instructions?: string[] } | undefined = config?.trim()
+    ? jsonc.parse(config, errors, { allowTrailingComma: true })
+    : {};
+  if (errors.length > 0 || typeof parsed !== 'object' || parsed === null) return null;
+  const listed = parsed.instructions ?? [];
+  return Array.isArray(listed) ? listed : null;
+}
+
+/**
+ * The local files a `config-list` harness loads through its config.
+ *
+ * @param provider - Provider whose config is read.
+ * @returns Absolute paths; globs and URLs are left out.
+ * @public
+ */
+export async function listedInstructionFiles(provider: Provider): Promise<string[]> {
+  const path = instructionConfigPath(provider);
+  const listed = path === null ? [] : (listedInstructions(await readOrNull(path)) ?? []);
+  return listed
+    .map((entry) => (entry.startsWith('~/') ? join(homedir(), entry.slice(2)) : entry))
+    .filter((entry) => isAbsolute(entry) && !entry.includes('*'));
+}
+
+/** Add the missing instruction files to a harness config, keeping comments and order. */
+function planConfig(before: string | null, listed: string[]): string | null {
+  const present = listedInstructions(before);
+  if (present === null) return null;
+  const missing = listed.filter((path) => !present.includes(path));
+  if (missing.length === 0) return before;
+  const text = before?.trim() ? before : '{}\n';
+  const edits = jsonc.modify(text, ['instructions'], [...present, ...missing], {
+    formattingOptions: { insertSpaces: true, tabSize: 2, eol: '\n' },
+  });
+  return jsonc.applyEdits(text, edits);
+}
+
+/** Read a file for planning; a torn read must not look like an empty file. */
+async function readTarget(path: string): Promise<{ path: string; text: string | null }> {
+  if (!existsSync(path)) return { path, text: null };
+  // Write through a symlink (dotfiles, shared account homes), never over it.
+  const real = await realpath(path);
+  const text = await readOrNull(real);
+  if (text === '') assertNotTornRead(real, text, (await stat(real)).size);
+  return { path: real, text };
+}
+
+/** Plan one target: the report entry and the files it changes, config first. */
+async function planTarget(
+  target: GlobalTarget,
+  sources: DeliverySources,
+  options: SyncGlobalInstructionsOptions,
+): Promise<{ entry: GlobalInstructionSyncFile; writes: PlannedWrite[] }> {
+  const entry: GlobalInstructionSyncFile = {
+    path: target.path,
+    providers: target.providers,
+    action: 'intact',
+  };
+  const writes: PlannedWrite[] = [];
+  const { path, text } = await readTarget(target.path);
+  if (options.userRequested !== true && text !== null && parseBlocks(text).length === 0) {
+    entry.reason = 'the file has no managed block; only a command you run adds one';
+    return { entry, writes };
+  }
+  const stripped =
+    options.keepLegacyBlocks === true ? text : (text?.replace(LEGACY_CLEO_BLOCK, '') ?? null);
+  const block = planBlock(stripped, desiredBody(target, sources), sources.texts);
+  entry.action = block.action;
+  if (block.doubt !== null) {
+    entry.reason = `${block.doubt}; move your text below the block, then run the command again`;
+    return { entry, writes };
+  }
+  if (block.movedOut.length > 0) entry.movedOut = block.movedOut;
+
+  if (target.form === 'config-list' && target.configPath !== null) {
+    const config = await readTarget(target.configPath);
+    const after = planConfig(config.text, sources.listed);
+    if (after === null) {
+      entry.action = 'needs-review';
+      entry.reason = `${target.configPath} has no readable "instructions" list`;
+      return { entry, writes };
+    }
+    if (after !== config.text) {
+      if (entry.action === 'intact') entry.action = 'updated';
+      writes.push({ path: config.path, before: config.text, after, movedOut: [] });
+    }
+  }
+  if (block.after !== text) {
+    if (entry.action === 'intact') entry.action = 'updated';
+    writes.push({ path, before: text, after: block.after, movedOut: block.movedOut });
+  }
+  return { entry, writes };
+}
+
+/**
+ * Refresh CLEO's own part of every global provider instruction file.
  *
  * @remarks
  * The single global regenerator (T12377). It writes only for a user-run
- * command that passes `userRequested: true` — today `caamp instructions update
- * --global`. Every other caller gets `refused` with the planned targets: CLEO's
- * install, upgrade and session paths never write user-global files (T13409).
+ * command (`userRequested`) or under the consent given at setup
+ * (`consentAt`, D11314); every other caller gets `refused` with the planned
+ * targets (T13409).
  *
- * 1. Resolves {@link GLOBAL_INSTRUCTION_HUB_REFERENCE} into a self-contained,
- *    source-stamped delivery. Any defect other than a benign duplicate stops
- *    the run before a byte is written — a partial delivery must never replace
- *    a usable one.
- * 2. Strips legacy `CLEO:START` blocks.
- * 3. Injects the delivery into each distinct global file. `inject()` is
- *    idempotent (`intact` when unchanged) and preserves all text outside the
- *    managed block.
+ * 1. Resolves the hub. Any defect other than a benign duplicate stops the run
+ *    before a byte is written: a partial delivery must never replace a usable one.
+ * 2. Plans every file in the form its harness can read: one `@` link, entries
+ *    in the harness config, or an embedded, stamped copy.
+ * 3. Text inside a block that is not CLEO's moves below it unchanged; when that
+ *    cannot be decided the file is `needs-review` and stays as it is.
+ * 4. Stores the backups and the receipt, then writes. Text outside the block is
+ *    kept byte for byte. {@link undoGlobalInstructions} takes the run back.
  *
  * Providers without an absolute global path are skipped and reported (T12379).
  * One failing file does not stop the others; it is reported as `failed`.
  *
- * @param options - Targets, hub reference and dry-run switch.
+ * @param options - Targets, hub reference, authority and dry-run switch.
  * @returns What was written, or why nothing was.
  *
  * @example
@@ -158,8 +385,11 @@ async function stripLegacyCleoBlock(path: string): Promise<boolean> {
 export async function syncGlobalInstructions(
   options: SyncGlobalInstructionsOptions = {},
 ): Promise<GlobalInstructionSyncResult> {
-  const providers = options.providers ?? getInstalledProviders();
-  const { targets, skipped } = groupGlobalTargets(providers);
+  const hubReference = options.hubReference ?? GLOBAL_INSTRUCTION_HUB_REFERENCE;
+  const { targets, skipped } = groupGlobalTargets(
+    options.providers ?? getInstalledProviders(),
+    hubReference,
+  );
   const result: GlobalInstructionSyncResult = {
     status: 'synced',
     files: [],
@@ -168,45 +398,69 @@ export async function syncGlobalInstructions(
     skippedProviders: skipped,
   };
 
-  if (targets.size === 0) {
+  if (targets.length === 0) {
     result.status = 'no-providers';
     return result;
   }
 
-  if (options.dryRun || options.userRequested !== true) {
-    // T13409: the chokepoint. Only an explicit user command writes user-global files.
-    result.status = options.dryRun ? 'dry-run' : 'refused';
-    for (const [path, ids] of targets) {
-      result.files.push({ path, providers: ids, action: 'planned' });
-    }
+  if (!options.dryRun && options.userRequested !== true && !options.consentAt) {
+    // T13409: the chokepoint. Without a command or a consent nothing is written.
+    result.status = 'refused';
+    result.files = targets.map(({ path, providers }) => ({ path, providers, action: 'planned' }));
     return result;
   }
 
-  const delivery = await resolveInstructionDelivery(
-    options.hubReference ?? GLOBAL_INSTRUCTION_HUB_REFERENCE,
-    options.baseDir ?? homedir(),
-  );
-  const blocking = delivery.findings.filter((finding) => finding.kind !== 'duplicate');
-  if (blocking.length > 0) {
+  const sources = await resolveSources(targets, hubReference, options.baseDir ?? homedir());
+  result.findings = [...sources.deliveries.values()]
+    .flatMap((delivery) => delivery.findings)
+    .filter((finding) => finding.kind !== 'duplicate');
+  if (result.findings.length > 0) {
     result.status = 'unresolved';
-    result.findings = blocking;
     return result;
   }
 
-  for (const [path, ids] of targets) {
-    const entry: GlobalInstructionSyncFile = { path, providers: ids, action: 'intact' };
+  const planned: Array<{ entry: GlobalInstructionSyncFile; writes: PlannedWrite[] }> = [];
+  for (const target of targets) {
     try {
-      if (options.keepLegacyBlocks !== true && (await stripLegacyCleoBlock(path))) {
-        result.legacyStripped.push(path);
+      planned.push(await planTarget(target, sources, options));
+    } catch (err) {
+      const error = err instanceof Error ? err.message : String(err);
+      const { path, providers } = target;
+      planned.push({ entry: { path, providers, action: 'failed', error }, writes: [] });
+    }
+  }
+  result.files = planned.map(({ entry }) => entry);
+  const writes = planned.flatMap((plan) => plan.writes);
+
+  if (options.dryRun) {
+    result.status = 'dry-run';
+    for (const plan of planned) if (plan.writes.length > 0) plan.entry.action = 'planned';
+    return result;
+  }
+  if (writes.length === 0) return result;
+
+  const receipt = await openReceipt(
+    writes,
+    options.userRequested === true
+      ? { authority: 'user-command', consentAt: null }
+      : { authority: 'setup-consent', consentAt: options.consentAt ?? null },
+  );
+  result.receiptId = receipt.id;
+  for (const { entry, writes: files } of planned) {
+    try {
+      // The config entry lands before the block goes, so a crash never leaves neither.
+      for (const write of files) {
+        await applyWrite(write);
+        if (write.before?.match(LEGACY_CLEO_BLOCK) && options.keepLegacyBlocks !== true) {
+          result.legacyStripped.push(entry.path);
+        }
       }
-      entry.action = await inject(path, delivery.content);
     } catch (err) {
       entry.action = 'failed';
       entry.error = err instanceof Error ? err.message : String(err);
     }
-    result.files.push(entry);
   }
-
+  await closeReceipt(receipt);
   return result;
 }
 
@@ -214,11 +468,6 @@ export async function syncGlobalInstructions(
 interface SourceSnapshot {
   digest: string | null;
   lines: string[];
-}
-
-/** sha256 hex of a string. */
-function sha256(text: string): string {
-  return createHash('sha256').update(text).digest('hex');
 }
 
 async function snapshotSource(path: string): Promise<SourceSnapshot> {
@@ -242,6 +491,27 @@ function evidenceLine(line: string): string | null {
   return trimmed;
 }
 
+/** State of a file whose harness needs no embedded copy, or null for an embedded one. */
+async function unembeddedFormState(
+  target: GlobalTarget,
+  content: string | null,
+  sources: DeliverySources,
+): Promise<GlobalInstructionFileStatus['state'] | null> {
+  if (target.form === 'embed') return null;
+  const blocks = content === null ? [] : parseBlocks(content);
+  if (target.form === 'link') {
+    if (blocks.length === 0) return content === null ? 'absent' : 'no-block';
+    return blocks.length === 1 && blocks[0]?.content.trim() === target.reference
+      ? 'current'
+      : 'stale';
+  }
+  if (blocks.length > 0) return 'stale';
+  const config = target.configPath === null ? null : await readOrNull(target.configPath);
+  const listed = listedInstructions(config) ?? [];
+  if (sources.listed.every((path) => listed.includes(path))) return 'current';
+  return content === null ? 'absent' : 'no-block';
+}
+
 /**
  * Cheap staleness scan over every global provider instruction file.
  *
@@ -250,16 +520,17 @@ function evidenceLine(line: string): string | null {
  * once, and resolves the hub once for the body a sync would write. No writes.
  * A file is:
  *
- * - `stale` when a `CAAMP:SOURCE` stamp's sha256 no longer matches its source
- *   (or the source is gone), or when the block's body hash differs from the
- *   body a sync would write now (T14304);
- * - `unembedded` when its managed block carries no stamp at all (a
- *   reference-only block or the generic stub written before T12377).
+ * - `stale` when its block is not in the form its harness takes (T16507), a
+ *   `CAAMP:SOURCE` stamp's sha256 no longer matches its source (or the source
+ *   is gone), or the block's body hash differs from the body a sync would write
+ *   now (T14304);
+ * - `unembedded` when its harness needs the text itself but the managed block
+ *   carries no stamp at all (a reference-only block or the generic stub).
  *
  * It also reports a hand-appended copy of managed content OUTSIDE the managed
  * block as a duplicate: at least two substantial lines outside the block that
- * also occur in a stamped source. Duplicates are reported only — user text is
- * never deleted automatically.
+ * also occur in a source. Duplicates are reported only — user text is never
+ * deleted automatically.
  *
  * @param options - Targets to scan.
  * @returns Per-file verdicts plus the files a sync would repair.
@@ -267,7 +538,7 @@ function evidenceLine(line: string): string | null {
  * @example
  * ```typescript
  * const report = await checkGlobalInstructionStaleness();
- * if (report.needsSync.length > 0) await syncGlobalInstructions();
+ * console.log(report.needsSync);
  * ```
  *
  * @public
@@ -275,25 +546,28 @@ function evidenceLine(line: string): string | null {
 export async function checkGlobalInstructionStaleness(
   options: GlobalInstructionOptions = {},
 ): Promise<GlobalInstructionStalenessReport> {
-  const providers = options.providers ?? getInstalledProviders();
-  const { targets } = groupGlobalTargets(providers);
-  const sources = new Map<string, SourceSnapshot>();
+  const hubReference = options.hubReference ?? GLOBAL_INSTRUCTION_HUB_REFERENCE;
+  const { targets } = groupGlobalTargets(
+    options.providers ?? getInstalledProviders(),
+    hubReference,
+  );
+  const stamped = new Map<string, SourceSnapshot>();
   const outsideByFile = new Map<string, string>();
   const files: GlobalInstructionFileStatus[] = [];
-  // T14304: the body a sync would write now. A block that differs is stale
-  // even when every source stamp still matches.
-  const delivery = await resolveInstructionDelivery(
-    options.hubReference ?? GLOBAL_INSTRUCTION_HUB_REFERENCE,
-    options.baseDir ?? homedir(),
+  const sources = await resolveSources(targets, hubReference, options.baseDir ?? homedir());
+  const resolves = [...sources.deliveries.values()].every((delivery) =>
+    delivery.findings.every((finding) => finding.kind === 'duplicate'),
   );
-  const expectedSha256 = delivery.findings.some((f) => f.kind !== 'duplicate')
-    ? null
-    : sha256(delivery.content.trim());
 
-  for (const [path, ids] of targets) {
+  for (const target of targets) {
+    const { path, providers } = target;
+    // T14304: the body a sync would write now. A block that differs is stale
+    // even when every source stamp still matches.
+    const body = desiredBody(target, sources);
+    const expectedSha256 = resolves && body !== null ? sha256(body.trim()) : null;
     const status: GlobalInstructionFileStatus = {
       path,
-      providers: ids,
+      providers,
       state: 'current',
       staleSources: [],
       duplicateLines: 0,
@@ -302,21 +576,27 @@ export async function checkGlobalInstructionStaleness(
     };
     files.push(status);
 
-    let content: string;
+    let content: string | null;
     try {
-      content = await readFile(path, 'utf8');
+      content = await readOrNull(path);
     } catch {
       status.state = 'absent';
       continue;
     }
-
-    const blocks = parseBlocks(content);
-    if (blocks.length === 0) {
-      status.state = 'no-block';
+    const blocks = content === null ? [] : parseBlocks(content);
+    if (content !== null && blocks.length > 0) {
+      outsideByFile.set(path, content.replace(blockPattern(), ''));
+      status.blockSha256 = sha256(blocks.map((block) => block.content).join('\n'));
+    }
+    const formState = await unembeddedFormState(target, content, sources);
+    if (formState !== null) {
+      status.state = formState;
       continue;
     }
-    outsideByFile.set(path, content.replace(blockPattern(), ''));
-    status.blockSha256 = sha256(blocks.map((block) => block.content).join('\n'));
+    if (blocks.length === 0) {
+      status.state = content === null ? 'absent' : 'no-block';
+      continue;
+    }
 
     const stamps = blocks.flatMap((block) => [
       ...block.content.matchAll(new RegExp(CAAMP_SOURCE_STAMP_PATTERN_SOURCE, 'gm')),
@@ -336,10 +616,10 @@ export async function checkGlobalInstructionStaleness(
       } catch {
         source = encoded;
       }
-      let snapshot = sources.get(source);
+      let snapshot = stamped.get(source);
       if (!snapshot) {
         snapshot = await snapshotSource(source);
-        sources.set(source, snapshot);
+        stamped.set(source, snapshot);
       }
       if (snapshot.digest !== expected && !status.staleSources.includes(source)) {
         status.staleSources.push(source);
@@ -351,13 +631,12 @@ export async function checkGlobalInstructionStaleness(
   }
 
   // Duplicate detection runs after every source is known, so a file whose own
-  // block is unembedded is still checked against the sources other files embed.
+  // block embeds nothing is still checked against the sources it delivers.
   const managedLines = new Set<string>();
-  for (const snapshot of sources.values()) {
-    for (const line of snapshot.lines) {
-      const evidence = evidenceLine(line);
-      if (evidence !== null) managedLines.add(evidence);
-    }
+  const texts = sources.texts.flatMap((text) => text.split('\n'));
+  for (const line of [...texts, ...[...stamped.values()].flatMap((source) => source.lines)]) {
+    const evidence = evidenceLine(line);
+    if (evidence !== null) managedLines.add(evidence);
   }
   for (const status of files) {
     const outside = outsideByFile.get(status.path);

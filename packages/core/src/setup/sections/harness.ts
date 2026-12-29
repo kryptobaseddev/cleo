@@ -38,6 +38,7 @@
  */
 
 import { getConfigValue, setConfigValue } from '../../config.js';
+import { readInstructionConsent, setInstructionConsent } from '../../injection.js';
 import type { WizardIO, WizardOptions, WizardSectionRunner } from '../wizard.js';
 
 /**
@@ -174,6 +175,19 @@ export function createHarnessSection(): WizardSectionRunner {
       // HARN-4: Claude Code note when claude-code is selected.
       if (choice === 'claude-code') {
         io.info('Ensure `claude` is on your PATH. Run `cleo harness doctor` to verify.');
+      }
+
+      // D11314: one consent, asked once, for CLEO's own block in the user's files.
+      if (options.nonInteractive !== true && readInstructionConsent() === null) {
+        const keep = await io.confirm(
+          'May CLEO keep its own marked block in your global instruction files (CLAUDE.md, AGENTS.md, ...) ' +
+            'current after each update? It backs up each file and never touches your own text.',
+          true,
+        );
+        if (keep) {
+          await setInstructionConsent(true);
+          fragments.push('CLEO keeps its instruction blocks current');
+        }
       }
 
       return {
