@@ -9,6 +9,7 @@ import { join } from 'node:path';
 import type { DocsListResult, DocsRemoveResult } from '@cleocode/contracts/operations/docs';
 import { createAttachmentStore } from '@cleocode/core/store/attachment-store';
 import { CleoBlobStore } from '@cleocode/core/store/llmtxt-blob-adapter';
+import { getNativeTasksDb } from '@cleocode/core/store/sqlite';
 import { runCommand } from 'citty';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import {
@@ -152,6 +153,49 @@ it('remove hands the earlier versions to an owner who joined later (T16544)', as
   await remove(current, 'T200');
   expect(await listed('--project')).toEqual([]);
   expect(await store.getMetadata(first.attachmentId, env.tempDir)).toBeNull();
+});
+
+it('the last removal of a document that went back to earlier bytes leaves no version', async () => {
+  const text = (n: number) => `${COURIER}\nVersion ${n}.\n`;
+  await add('T100', 'courier', text(1));
+  for (const n of [2, 3, 2]) await docs('update', 'courier', '--content', text(n));
+  const current = (await docs<DocsListResult>('list', '--task', 'T100')).attachments[0]?.id ?? '';
+
+  await remove(current, 'T100');
+  expect(await listed('--task', 'T100')).toEqual([]);
+  expect(await listed('--project')).toEqual([]);
+  expect(await createAttachmentStore().listAllInProject(env.tempDir)).toEqual([]);
+});
+
+it('an update that lands just before the removal does not lose the version it replaced', async () => {
+  const first = await add('T100', 'courier', COURIER);
+  await docs('update', 'courier', '--content', `${COURIER}\nLate parcels wait.\n`);
+  const store = createAttachmentStore();
+  const second = (await docs<DocsListResult>('list', '--task', 'T100')).attachments[0]?.id ?? '';
+  await store.ref(second, 'task', 'T200', 'test', env.tempDir);
+  const native = getNativeTasksDb(env.tempDir);
+  if (!native) throw new Error('no store');
+  const giveSlugTo = (id: string) => {
+    native.exec('UPDATE docs_attachments SET slug = NULL');
+    native.exec(`UPDATE docs_attachments SET slug = 'courier' WHERE id = '${id}'`);
+  };
+  // The slug is still on the first version when the removal reads the row, and moves to the
+  // second one before its transaction starts.
+  giveSlugTo(first.attachmentId);
+  const prepare = native.prepare.bind(native);
+  let landed = false;
+  vi.spyOn(native, 'prepare').mockImplementation((sql) => {
+    if (sql === 'BEGIN IMMEDIATE' && !landed) {
+      landed = true;
+      giveSlugTo(second);
+    }
+    return prepare(sql);
+  });
+
+  const keep = { keepVersions: 'all' } as const;
+  await store.deref(first.attachmentId, 'task', 'T100', env.tempDir, keep);
+  expect(landed).toBe(true);
+  expect(await store.getMetadata(first.attachmentId, env.tempDir)).not.toBeNull();
 });
 
 it('an entry of the blob store with a name of its own is no copy, whatever its bytes', async () => {

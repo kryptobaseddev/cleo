@@ -876,12 +876,14 @@ export async function listConduitDocAliases(projectRoot: string): Promise<Map<st
  *
  * @param db - The caller's transaction handle.
  * @param sha256 - Content hash of the version.
+ * @param leaving - An owner giving up the doc, who counts only while holding its live row.
  * @returns The owner, or undefined when no such doc has one.
  * @task T16544
  */
 export async function findOwnerOfVersion(
   db: NodeSQLiteDatabase,
   sha256: string,
+  leaving?: { ownerType: string; ownerId: string },
 ): Promise<Pick<typeof docsAttachmentRefs.$inferSelect, 'ownerType' | 'ownerId'> | undefined> {
   const head = alias(conduitAttachmentVersions, 'head');
   return (
@@ -903,7 +905,13 @@ export async function findOwnerOfVersion(
         ),
       )
       .innerJoin(docsAttachmentRefs, eq(docsAttachmentRefs.attachmentId, docsAttachments.id))
-      .where(eq(conduitAttachmentVersions.contentHash, sha256))
+      .where(
+        and(
+          eq(conduitAttachmentVersions.contentHash, sha256),
+          leaving &&
+            sql`(${docsAttachments.slug} IS NOT NULL OR ${docsAttachmentRefs.ownerType} <> ${leaving.ownerType} OR ${docsAttachmentRefs.ownerId} <> ${leaving.ownerId})`,
+        ),
+      )
       .get()
   );
 }

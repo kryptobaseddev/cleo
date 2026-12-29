@@ -402,7 +402,8 @@ export interface AttachmentStore {
    * @param cwd          - Optional working directory for path resolution
    * @param opts         - `keepVersions`: a slugless row that is a version of a document
    *   which still has an owner goes to that owner, in the same transaction, instead of
-   *   being deleted with its last ref (T16544)
+   *   being deleted with its last ref (T16544). With `'leaving'` the owner is giving up the
+   *   document itself, and counts as its owner only while holding its live row
    * @returns Discriminated union:
    *   - `{ status: 'not-found' }` if the attachment does not exist, `{ status: 'not-attached' }`
    *     if it does but this owner holds no ref to it, so nothing was removed (T16262);
@@ -417,7 +418,7 @@ export interface AttachmentStore {
     ownerType: string,
     ownerId: string,
     cwd?: string,
-    opts?: { keepVersions?: boolean },
+    opts?: { keepVersions?: 'all' | 'leaving' },
   ): Promise<DerefResult>;
 }
 
@@ -1208,6 +1209,15 @@ export function createAttachmentStore(): AttachmentStore {
           // Delete the ref row.
           await db.delete(attachmentRefs).where(ownRef).run();
 
+          // Read again: a `docs update` since the read above may have moved the slug (T16544).
+          const slug = (
+            await db
+              .select({ slug: attachments.slug })
+              .from(attachments)
+              .where(eq(attachments.id, attachmentId))
+              .get()
+          )?.slug;
+
           // T12535: count the refs that remain instead of trusting the stored
           // `ref_count` (a merge or an older build may have added refs).
           let newCount =
@@ -1219,9 +1229,13 @@ export function createAttachmentStore(): AttachmentStore {
                 .get()
             )?.n ?? 0;
 
-          if (newCount === 0 && opts?.keepVersions && existing.slug === null) {
+          if (newCount === 0 && opts?.keepVersions && !slug) {
             const { findOwnerOfVersion } = await import('./conduit-doc-history.js');
-            const heir = await findOwnerOfVersion(db, existing.sha256);
+            const heir = await findOwnerOfVersion(
+              db,
+              existing.sha256,
+              opts.keepVersions === 'leaving' ? { ownerType, ownerId } : undefined,
+            );
             if (heir) {
               await db
                 .insert(attachmentRefs)
@@ -1252,12 +1266,12 @@ export function createAttachmentStore(): AttachmentStore {
 
             // T14113: a removed doc's body links leave the graph with it
             // (post-commit and best-effort, like the put-path graph refresh).
-            if (existing.slug) {
+            if (slug) {
               try {
                 const { rebuildDocsWikilinks, syncDocBodyWikilinks } = await import(
                   '../docs/wikilinks.js'
                 );
-                await syncDocBodyWikilinks(existing.slug, [], { projectRoot: cwd });
+                await syncDocBodyWikilinks(slug, [], { projectRoot: cwd });
                 if (lostNames) await rebuildDocsWikilinks({ projectRoot: cwd });
               } catch {
                 // `cleo docs doctor` can re-derive the graph.
