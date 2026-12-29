@@ -69,7 +69,7 @@ export function changedTests(tracked, changed, read) {
   return tracked.filter((f) => TEST_FILE.test(f) && (isChanged.has(f) || near(f))).sort();
 }
 
-/** One machine runs about this many test files in its 60 minutes (#3860: 797 of 835). */
+/** A margin, not the measured capacity: one machine ran 797 of 835 files of #3860 in 60 minutes. */
 export const MOST = 300;
 
 /**
