@@ -30,7 +30,7 @@ import {
   isValidPipelineStage,
   TASK_PIPELINE_STAGES,
 } from '@cleocode/core/tasks/pipeline-stage';
-import { defineCommand, showUsage } from 'citty';
+import { defineCommand } from 'citty';
 import {
   dispatchFromCli,
   dispatchRaw,
@@ -38,6 +38,7 @@ import {
   maybeEmitDescribe,
 } from '../../dispatch/adapters/cli.js';
 import { collectMutateInput } from '../lib/collect-input.js';
+import { assertArgument } from '../lib/strict-args.js';
 import { cliError, cliOutput } from '../renderers/index.js';
 import {
   mergedAcceptance,
@@ -350,7 +351,7 @@ export const updateCommand = defineCommand({
       description: 'Remove related tasks by taskId (comma-separated)',
     },
   },
-  async run({ args, cmd, rawArgs }) {
+  async run({ args, rawArgs }) {
     // T11692 (DHQ-057) — `cleo update --describe` prints the op's I/O schema
     // (updated task lands at /data/updated/0).
     if (maybeEmitDescribe('mutate', 'tasks', 'update', { command: 'update' })) return;
@@ -464,10 +465,7 @@ export const updateCommand = defineCommand({
       return;
     }
 
-    if (!args.taskId) {
-      await showUsage(cmd);
-      return;
-    }
+    assertArgument(args.taskId, 'taskId');
 
     // T14809: an extra positional word (say a second criterion left outside --acceptance) used
     // to be dropped without a word. Refuse it, naming the word.
