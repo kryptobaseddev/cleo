@@ -888,7 +888,8 @@ const findCommand = defineCommand({
     },
     query: {
       type: 'string',
-      description: 'Fuzzy match on session name or ID',
+      description:
+        'Part of a session name or ID, or an exact agent handle or identifier. Check parentSessionId before resuming.',
     },
     limit: {
       type: 'string',

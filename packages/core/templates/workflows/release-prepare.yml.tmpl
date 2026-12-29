@@ -131,6 +131,14 @@ jobs:
       reused-ci-run-url: ${{ steps.tests.outputs.reused_url }}
     steps:
       - uses: actions/checkout@v4
+      # T16445: no full macOS suite on main speaks for this commit: start it now.
+      # This workflow does not wait for it; release.yml does (T16450).
+      - name: Start the full macOS suite on main when it is due (T16445)
+        if: hashFiles('scripts/macos-main-fresh.mjs') != ''
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: node scripts/macos-main-fresh.mjs
       # The ONE place that decides which preflight test suites run, so the
       # test jobs and the run summary can never disagree. A skip is honoured
       # only for the commit it was verified against: `cleo release open`
@@ -399,7 +407,8 @@ jobs:
         timeout-minutes: 55
 
   # T14104: keep macOS unit shards off the release path. macos-main.yml
-  # checks main every six hours and on demand. The release branch still
+  # checks main once a night and on demand; dispatch-preconditions starts it
+  # when that run is red or old (T16445). The release branch still
   # dispatches the native macOS prebuild, and scripts/release-mac-smoke.mjs
   # checks the release commit on the owner's Mac.
   preflight-build:

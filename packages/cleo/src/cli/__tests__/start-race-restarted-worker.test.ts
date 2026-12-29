@@ -20,6 +20,7 @@ import {
   type Result,
   root,
   shell,
+  until,
   useSharedConversation,
   WORKER,
   write,
@@ -88,7 +89,7 @@ describe('a worker that starts by name only in the lead’s conversation', () =>
 
       // One command in the new process, then a long silent build.
       const restarted = shell(
-        `${act}; echo $? > acted; echo $$ > worker.pid; while [ ! -e stop ]; do sleep 0.1; done; cleo update T7000 --note still && kill -9 $$`,
+        `${act}; echo $? > acted; echo $$ > worker.pid; ${until('stop')}; cleo update T7000 --note still && kill -9 $$`,
         caller,
       );
       try {
@@ -144,13 +145,12 @@ describe('a worker that starts by name only in the lead’s conversation', () =>
           timeout: 60_000,
           interval: 100,
         });
-      const pause = (name: string) => `while [ ! -e ${name} ]; do sleep 0.1; done`;
       const recorded = (id: string) =>
         query(`SELECT binding_key AS k FROM session_terminal_bindings WHERE session_id = '${id}'`)
           .map((row) => /^harness:claude:(\d+)@/.exec(String(row['k']))?.[1])
           .filter((pid) => pid !== undefined);
       const first = shell(
-        `cleo session start --field /data/id > s.id && cleo update T7000 --note one; echo $$ > first.pid; ${pause('first.end')}`,
+        `cleo session start --field /data/id > s.id && cleo update T7000 --note one; echo $$ > first.pid; ${until('first.end')}`,
       );
       let second: Promise<Result> | undefined;
       try {
@@ -159,7 +159,7 @@ describe('a worker that starts by name only in the lead’s conversation', () =>
         const pid = readFileSync(at('first.pid'), 'utf8').trim();
         expect(recorded(id)).toEqual([pid]);
         second = shell(
-          `cleo update T7000 --note two; echo $$ > second.pid; ${pause('second.go')}; cleo update T7000 --note three; echo $? > third; ${pause('second.end')}`,
+          `cleo update T7000 --note two; echo $$ > second.pid; ${until('second.go')}; cleo update T7000 --note three; echo $? > third; ${until('second.end')}`,
           { CLAUDE_CODE_SESSION_ID: conversationId, CLEO_SESSION_ID: id },
         );
         await reached('second.pid');

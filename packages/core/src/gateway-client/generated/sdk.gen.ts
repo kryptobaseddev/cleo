@@ -1091,7 +1091,14 @@ export const queryAdminStats = <ThrowOnError extends boolean = false>(options?: 
 /**
  * admin.context (query)
  */
-export const queryAdminContext = <ThrowOnError extends boolean = false>(options?: Options<QueryAdminContextData, ThrowOnError>): RequestResult<QueryAdminContextResponses, unknown, ThrowOnError> => (options?.client ?? client).post<QueryAdminContextResponses, unknown, ThrowOnError>({ url: '/v1/admin/context', ...options });
+export const queryAdminContext = <ThrowOnError extends boolean = false>(options?: Options<QueryAdminContextData, ThrowOnError>): RequestResult<QueryAdminContextResponses, unknown, ThrowOnError> => (options?.client ?? client).post<QueryAdminContextResponses, unknown, ThrowOnError>({
+    url: '/v1/admin/context',
+    ...options,
+    headers: {
+        'Content-Type': 'application/json',
+        ...options?.headers
+    }
+});
 
 /**
  * admin.context.pull (query) — JIT bundle: task details + brain memories + last handoff
@@ -1179,7 +1186,14 @@ export const queryToolsSkillList = <ThrowOnError extends boolean = false>(option
 /**
  * tools.skill.show (query)
  */
-export const queryToolsSkillShow = <ThrowOnError extends boolean = false>(options?: Options<QueryToolsSkillShowData, ThrowOnError>): RequestResult<QueryToolsSkillShowResponses, unknown, ThrowOnError> => (options?.client ?? client).post<QueryToolsSkillShowResponses, unknown, ThrowOnError>({ url: '/v1/tools/skill.show', ...options });
+export const queryToolsSkillShow = <ThrowOnError extends boolean = false>(options?: Options<QueryToolsSkillShowData, ThrowOnError>): RequestResult<QueryToolsSkillShowResponses, unknown, ThrowOnError> => (options?.client ?? client).post<QueryToolsSkillShowResponses, unknown, ThrowOnError>({
+    url: '/v1/tools/skill.show',
+    ...options,
+    headers: {
+        'Content-Type': 'application/json',
+        ...options?.headers
+    }
+});
 
 /**
  * tools.skill.find (query)
@@ -1199,7 +1213,14 @@ export const queryToolsSkillDispatch = <ThrowOnError extends boolean = false>(op
 /**
  * tools.skill.verify (query)
  */
-export const queryToolsSkillVerify = <ThrowOnError extends boolean = false>(options?: Options<QueryToolsSkillVerifyData, ThrowOnError>): RequestResult<QueryToolsSkillVerifyResponses, unknown, ThrowOnError> => (options?.client ?? client).post<QueryToolsSkillVerifyResponses, unknown, ThrowOnError>({ url: '/v1/tools/skill.verify', ...options });
+export const queryToolsSkillVerify = <ThrowOnError extends boolean = false>(options?: Options<QueryToolsSkillVerifyData, ThrowOnError>): RequestResult<QueryToolsSkillVerifyResponses, unknown, ThrowOnError> => (options?.client ?? client).post<QueryToolsSkillVerifyResponses, unknown, ThrowOnError>({
+    url: '/v1/tools/skill.verify',
+    ...options,
+    headers: {
+        'Content-Type': 'application/json',
+        ...options?.headers
+    }
+});
 
 /**
  * tools.skill.dependencies (query)
@@ -2572,7 +2593,14 @@ export const queryAdminBackup = <ThrowOnError extends boolean = false>(options?:
 /**
  * admin.backup (mutate) — absorbs restore and backup.restore via action param
  */
-export const mutateAdminBackup = <ThrowOnError extends boolean = false>(options?: Options<MutateAdminBackupData, ThrowOnError>): RequestResult<MutateAdminBackupResponses, unknown, ThrowOnError> => (options?.client ?? client).post<MutateAdminBackupResponses, unknown, ThrowOnError>({ url: '/v1/admin/backup/mutate', ...options });
+export const mutateAdminBackup = <ThrowOnError extends boolean = false>(options?: Options<MutateAdminBackupData, ThrowOnError>): RequestResult<MutateAdminBackupResponses, unknown, ThrowOnError> => (options?.client ?? client).post<MutateAdminBackupResponses, unknown, ThrowOnError>({
+    url: '/v1/admin/backup/mutate',
+    ...options,
+    headers: {
+        'Content-Type': 'application/json',
+        ...options?.headers
+    }
+});
 
 /**
  * admin.migrate (mutate)
@@ -2602,12 +2630,26 @@ export const mutateAdminInjectGenerate = <ThrowOnError extends boolean = false>(
 /**
  * tools.skill.install (mutate)
  */
-export const mutateToolsSkillInstall = <ThrowOnError extends boolean = false>(options?: Options<MutateToolsSkillInstallData, ThrowOnError>): RequestResult<MutateToolsSkillInstallResponses, unknown, ThrowOnError> => (options?.client ?? client).post<MutateToolsSkillInstallResponses, unknown, ThrowOnError>({ url: '/v1/tools/skill.install', ...options });
+export const mutateToolsSkillInstall = <ThrowOnError extends boolean = false>(options?: Options<MutateToolsSkillInstallData, ThrowOnError>): RequestResult<MutateToolsSkillInstallResponses, unknown, ThrowOnError> => (options?.client ?? client).post<MutateToolsSkillInstallResponses, unknown, ThrowOnError>({
+    url: '/v1/tools/skill.install',
+    ...options,
+    headers: {
+        'Content-Type': 'application/json',
+        ...options?.headers
+    }
+});
 
 /**
  * tools.skill.uninstall (mutate)
  */
-export const mutateToolsSkillUninstall = <ThrowOnError extends boolean = false>(options?: Options<MutateToolsSkillUninstallData, ThrowOnError>): RequestResult<MutateToolsSkillUninstallResponses, unknown, ThrowOnError> => (options?.client ?? client).post<MutateToolsSkillUninstallResponses, unknown, ThrowOnError>({ url: '/v1/tools/skill.uninstall', ...options });
+export const mutateToolsSkillUninstall = <ThrowOnError extends boolean = false>(options?: Options<MutateToolsSkillUninstallData, ThrowOnError>): RequestResult<MutateToolsSkillUninstallResponses, unknown, ThrowOnError> => (options?.client ?? client).post<MutateToolsSkillUninstallResponses, unknown, ThrowOnError>({
+    url: '/v1/tools/skill.uninstall',
+    ...options,
+    headers: {
+        'Content-Type': 'application/json',
+        ...options?.headers
+    }
+});
 
 /**
  * tools.skill.refresh (mutate)
@@ -4933,7 +4975,7 @@ export const mutateAdminJanitorRun = <ThrowOnError extends boolean = false>(opti
 });
 
 /**
- * goal.list (query) — live project goals, independent of a host session.
+ * goal.list (query) — live project goals or one named goal in any state, independent of a host session.
  */
 export const queryGoalList = <ThrowOnError extends boolean = false>(options?: Options<QueryGoalListData, ThrowOnError>): RequestResult<QueryGoalListResponses, unknown, ThrowOnError> => (options?.client ?? client).post<QueryGoalListResponses, unknown, ThrowOnError>({
     url: '/v1/goal/list',

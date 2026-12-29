@@ -341,7 +341,7 @@
     "packages/cleo/src/dispatch/domains/admin.ts :: E_ADR_VALIDATION": 1,
     "packages/cleo/src/dispatch/domains/admin.ts :: E_CLEANUP_FAILED": 1,
     "packages/cleo/src/dispatch/domains/admin.ts :: E_FILE_ERROR": 1,
-    "packages/cleo/src/dispatch/domains/admin.ts :: E_GENERAL": 7,
+    "packages/cleo/src/dispatch/domains/admin.ts :: E_GENERAL": 6,
     "packages/cleo/src/dispatch/domains/admin.ts :: E_INTERNAL": 8,
     "packages/cleo/src/dispatch/domains/admin.ts :: E_INVALID_INPUT": 8,
     "packages/cleo/src/dispatch/domains/admin.ts :: E_MIGRATE_FAILED": 1,

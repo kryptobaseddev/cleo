@@ -26,13 +26,13 @@ export interface ProjectGoal {
   slug: string;
   /** Contract title or the slug when no display title is available. */
   title: string;
-  /** Runtime state of the unfinished run. */
+  /** Runtime state, draft for an unstarted slug, or unreadable for a damaged run. */
   state: string;
   /** Only counts reported for this exact run. */
   progress: { proven: number; total: number } | null;
   /** Recorded harness, when available. */
   harness: string | null;
-  /** Agent recorded by the runtime, never the host identity. */
+  /** Agent that started the run, if recorded. This does not identify its current holder. */
   agent: string | null;
 }
 
@@ -40,7 +40,7 @@ export interface ProjectGoal {
 export interface GoalListResult {
   /** Independent of the caller's session. */
   view: 'project';
-  /** Exact live matches before applying the response cap. */
+  /** Matches before applying the response cap, including unreadable runs. */
   total: number;
   /** Whether more goals matched than fit. */
   truncated: boolean;
@@ -125,6 +125,8 @@ export interface GoalProgressResult {
   runtime: 'installed' | 'not-installed';
   /** The run, or `null` when the project (or task) has none. */
   run: GoalProgressRun | null;
+  /** Why the harness cannot continue the run, or why that is unproven, and how to proceed. */
+  continuationWarning?: string;
 }
 
 /** Parameters for `goal.draft.show`. */

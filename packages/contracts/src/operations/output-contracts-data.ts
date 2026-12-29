@@ -840,7 +840,8 @@ const goalStatusOutputContract: OperationOutputContract = {
 /** Project view. Keep all session and evidence fields out of this schema. */
 const goalListOutputContract: OperationOutputContract = {
   operation: 'goal.list',
-  shapeNote: 'Up to 25 live project goals in slug order. Null progress means unknown.',
+  shapeNote:
+    'Up to 25 live goals in slug order, or one named goal in any state. Damaged runs are unreadable. Null progress means unknown. Agent identifies the starter.',
   dataSchema: {
     type: 'object',
     required: ['view', 'total', 'truncated', 'goals'],
@@ -861,7 +862,10 @@ const goalListOutputContract: OperationOutputContract = {
             title: { type: 'string' },
             state: { type: 'string' },
             harness: { type: ['string', 'null'] },
-            agent: { type: ['string', 'null'] },
+            agent: {
+              type: ['string', 'null'],
+              description: 'Starting agent, not necessarily the current holder.',
+            },
             progress: {
               type: ['object', 'null'],
               additionalProperties: false,
@@ -932,6 +936,7 @@ const goalProgressOutputContract: OperationOutputContract = {
           updatedAt: { type: 'number' },
         },
       },
+      continuationWarning: { type: 'string' },
     },
   },
   fieldPointers: [

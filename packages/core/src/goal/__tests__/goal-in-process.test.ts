@@ -108,7 +108,7 @@ function liveGoal(cleo = '', statements = ['s']): void {
       'criteria:',
       ...statements.map(
         (statement, i) =>
-          `  - {id: C${i + 1}, statement: ${JSON.stringify(statement)}, essential: true, check: {kind: command, run: "test -f done.txt"}}`,
+          `  - {id: C${i + 1}, statement: ${JSON.stringify(statement)}, essential: true, check: {kind: command, run: "test -f done${i || ''}.txt"}}`,
       ),
       '',
     ].join('\n'),
@@ -142,14 +142,27 @@ describe('T16416 project goals without a session', () => {
       success: true,
       data: { view: 'project', goals: [], total: 0, truncated: false },
     });
-    expect((await listProjectGoals({ projectRoot: root, env: runtime('older') })).success).toBe(
-      false,
-    );
+    const older = runtime('older');
+    expect(await listProjectGoals({ projectRoot: root, env: older })).toMatchObject({
+      success: true,
+      data: { total: 0, goals: [] },
+    });
     liveGoal();
+    expect(await listProjectGoals({ projectRoot: root, env: older })).toMatchObject({
+      success: false,
+      error: { code: 'E_GOAL_RUNTIME_MISSING' },
+    });
     const runPath = join(root, '.opencode/goals/ship-a/run.json');
     const run = JSON.parse(readFileSync(runPath, 'utf8'));
     rmSync(runPath);
     expect(await read()).toMatchObject({ success: true, data: { total: 0, goals: [] } });
+    expect(await listProjectGoals({ projectRoot: root, env, slug: 'ship-a' })).toMatchObject({
+      success: true,
+      data: {
+        total: 1,
+        goals: [{ slug: 'ship-a', title: 'Ship A', state: 'draft', progress: null }],
+      },
+    });
     writeFileSync(runPath, JSON.stringify({ ...run, status: 'exec /private/check' }));
     const invalid = await read();
     expect(invalid.success).toBe(false);
@@ -157,7 +170,29 @@ describe('T16416 project goals without a session', () => {
     writeFileSync(runPath, '{');
     const result = await read();
     expect(result.success).toBe(false);
+    expect(JSON.stringify(result)).toContain('ship-a');
     expect(JSON.stringify(result)).not.toContain(root);
+  });
+
+  it('keeps punctuation, strips controls and marks a clipped title', async () => {
+    liveGoal();
+    const env = runtime('exports');
+    const dir = join(root, '.opencode/goals/ship-a');
+    const file = join(dir, 'goal.yaml');
+    const title = 'CI/CD & $5 | build; \\release\n' + '🚀'.repeat(90);
+    writeFileSync(file, readFileSync(file, 'utf8').replace('Ship A', JSON.stringify(title)));
+    rmSync(join(dir, 'run.json'));
+    const result = await listProjectGoals({ projectRoot: root, env, slug: 'ship-a' });
+    expect(result).toMatchObject({
+      success: true,
+      data: {
+        goals: [
+          {
+            title: [...title.replace('\n', ' ')].slice(0, 79).join('') + '…',
+          },
+        ],
+      },
+    });
   });
 
   it('reads only the enrolled project and never exposes the host, session or evidence', async () => {
@@ -249,11 +284,28 @@ describe('T16416 project goals without a session', () => {
     expect(result.data.goals).toHaveLength(25);
     expect(result.data.goals.filter((g) => g.progress !== null).length).toBeLessThanOrEqual(1);
     expect(result.data.goals.some((g) => g.slug === 'job-0')).toBe(false);
+    expect(await listProjectGoals({ projectRoot: root, env, slug: 'job-0' })).toMatchObject({
+      success: true,
+      data: { total: 1, goals: [{ slug: 'job-0', state: 'complete', progress: null }] },
+    });
     expect(result.data.goals.find((g) => g.slug === 'job-1')?.agent).toBe('worker-1');
     expect(await listProjectGoals({ projectRoot: root, env, slug: 'ship-a' })).toMatchObject({
       success: true,
       data: { total: 1, truncated: false, goals: [{ slug: 'ship-a' }] },
     });
+    writeFileSync(join(root, '.cleo/goals/job-1/run.json'), '{');
+    const damaged = await listProjectGoals({ projectRoot: root, env });
+    expect(damaged).toMatchObject({
+      success: true,
+      data: {
+        total: 28,
+        goals: expect.arrayContaining([
+          expect.objectContaining({ slug: 'job-1', state: 'unreadable' }),
+          expect.objectContaining({ slug: 'job-2', state: 'running' }),
+        ]),
+      },
+    });
+    expect(JSON.stringify(damaged)).not.toContain(root);
   });
 
   it('respects a configured store, deduplicates legacy goals and refuses invalid settings', async () => {
@@ -262,6 +314,7 @@ describe('T16416 project goals without a session', () => {
     const config = join(root, '.cleo/goal-store.json');
     cpSync(join(root, '.opencode/goals'), join(root, 'plan/goals'), { recursive: true });
     writeFileSync(config, JSON.stringify({ goalsDir: 'plan/goals' }));
+    symlinkSync(aux, join(root, 'plan/goals/foreign'));
     const read = () => listProjectGoals({ projectRoot: root, env });
     expect(await read()).toMatchObject({
       success: true,
@@ -273,6 +326,115 @@ describe('T16416 project goals without a session', () => {
 });
 
 describe('goal status in-process (T15534)', () => {
+  it('recovers project proof and the next criterion in briefing and resume without a rollup subprocess', async () => {
+    const { computeBriefing } = await import('../../sessions/briefing.js');
+    const { computeFittedResumeBoard } = await import('../../sessions/resume-board.js');
+    liveGoal('cleo: {epics: [T1]}', ['Recover the release evidence', 'Second']);
+    const installed = runtime('exports');
+    vi.stubEnv('PATH', installed.PATH);
+    const sentinel = join(aux, 'invoked');
+    const external = join(aux, 'external');
+    script(external, `#!/bin/sh\ntouch "${sentinel}"\nexit 1\n`);
+    vi.stubEnv('OCGOAL_CLEO_BIN', external);
+    const brief = await computeBriefing(root, { prs: false });
+    const { board } = await computeFittedResumeBoard(root, {
+      prs: false,
+      mbx: false,
+      reconcile: false,
+    });
+    expect(existsSync(sentinel)).toBe(false);
+    expect(brief.resume?.goal).toMatchObject({
+      goal: 'ship-a',
+      selection: 'latest-live',
+      runId: expect.any(String),
+      status: 'running',
+      proven: 0,
+      total: 2,
+      counts: { unknown: 2 },
+      byCriterion: { C1: 'unknown', C2: 'unknown' },
+      next: { id: 'C1', status: 'unknown', statement: 'Recover the release evidence' },
+      read: 'cleo goal status',
+    });
+    expect(board.summary?.goal).toEqual(brief.resume?.goal);
+  });
+
+  it('T16204 names each passing criterion and the remaining failure after a real tick', async () => {
+    const { readResumeGoal } = await import('../runtime.js');
+    liveGoal('', ['Build', 'Test', 'Review', 'Publish', 'Confirm']);
+    for (const file of ['done.txt', 'done1.txt', 'done2.txt', 'done3.txt']) {
+      writeFileSync(join(root, file), 'proof');
+    }
+    const env = runtime('exports');
+    execFileSync(
+      process.execPath,
+      [join(DIST, 'cli.js'), 'claim', '--session', 's1', '--summary', 'Check all five files'],
+      { cwd: root, env: { ...env, CLEO_HOOK_PROVIDER: PROVIDER } },
+    );
+    const result = await runGoalTick(STOP, {
+      projectRoot: root,
+      provider: PROVIDER,
+      timeoutMs: 20_000,
+      env,
+    });
+    expect(result?.status).toBe(0);
+    expect(await readResumeGoal(root, env)).toMatchObject({
+      proven: 4,
+      total: 5,
+      byCriterion: { C1: 'pass', C2: 'pass', C3: 'pass', C4: 'pass', C5: 'fail' },
+      next: { id: 'C5', status: 'fail', statement: 'Confirm' },
+    });
+  }, 30_000);
+
+  it('T16204 never presents a partial criterion list as the full run', async () => {
+    const { readResumeGoal } = await import('../runtime.js');
+    liveGoal(
+      '',
+      Array.from({ length: 20 }, (_, i) => `Check result ${i}`),
+    );
+    const goal = await readResumeGoal(root, runtime('exports'));
+    expect(goal).toMatchObject({
+      counts: { unknown: 20 },
+      next: { id: 'C1', statement: 'Check result 0' },
+      read: 'cleo goal status',
+    });
+    expect(goal).not.toHaveProperty('byCriterion');
+    expect(Buffer.byteLength(JSON.stringify(goal))).toBeLessThanOrEqual(384);
+  });
+
+  it('keeps a long multibyte criterion recoverable without quoting a partial instruction', async () => {
+    const { readResumeGoal } = await import('../runtime.js');
+    liveGoal('', ['Δ'.repeat(260)]);
+    const goal = await readResumeGoal(root, runtime('exports'));
+    expect(goal).toMatchObject({ next: { id: 'C1', status: 'unknown' }, read: 'cleo goal status' });
+    expect(goal).not.toHaveProperty('next.statement');
+    expect(Buffer.byteLength(JSON.stringify(goal))).toBeLessThanOrEqual(384);
+  });
+
+  it('T15374 never recommends continuing an unfinished criterion of a terminal run', async () => {
+    const { readResumeGoal } = await import('../runtime.js');
+    liveGoal();
+    const path = join(root, '.opencode', 'goals', 'ship-a', 'run.json');
+    const saved = JSON.parse(readFileSync(path, 'utf8'));
+    const env = runtime('exports');
+    for (const status of ['aborted', 'failed', 'superseded', 'complete']) {
+      writeFileSync(path, JSON.stringify({ ...saved, status }));
+      const goal = await readResumeGoal(root, env);
+      expect(goal).toMatchObject({ status, selection: 'latest-finished', total: 1, proven: 0 });
+      expect(goal).not.toHaveProperty('next');
+    }
+  });
+
+  it('distinguishes no project goal from a runtime with no in-process read', async () => {
+    const { computeResumeSummary } = await import('../../sessions/resume-board.js');
+    expect((await computeResumeSummary(root, false)).goal).toEqual({ status: 'none' });
+    liveGoal();
+    vi.stubEnv('PATH', runtime('older').PATH);
+    expect((await computeResumeSummary(root, false)).goal).toEqual({
+      status: 'unknown',
+      read: 'cleo goal status',
+    });
+  });
+
   it('reports the same JSON as the spawned bin, including the CLEO rollup read from core', async () => {
     await seedTasks(env.accessor, [
       { id: 'T1', title: 'Epic', type: 'epic', status: 'active' },

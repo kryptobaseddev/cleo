@@ -2,7 +2,7 @@
 name: ct-orchestrator
 description: "Pipeline-aware orchestration skill for managing complex workflows through subagent delegation. Use when the user asks to \"orchestrate\", \"orchestrator mode\", \"run as orchestrator\", \"delegate to subagents\", \"coordinate agents\", \"spawn subagents\", \"multi-agent workflow\", \"context-protected workflow\", \"agent farm\", \"HITL orchestration\", \"pipeline management\", or needs to manage complex workflows by delegating work to subagents while protecting the main context window. Enforces ORC-001 through ORC-009 constraints. Provider-neutral — works with any AI agent runtime."
 metadata:
-  version: 4.50.0
+  version: 4.58.0
   tier: core
   install: harness
   covers:
@@ -10,7 +10,7 @@ metadata:
     - packages/core/src/orchestration/spawn-prompt.ts
     - packages/core/src/orchestrate/orca-routing.ts
     - packages/core/src/orchestrate/spawn-ops.ts
-  lastReviewed: 2026-12-27
+  lastReviewed: 2026-12-29
   stability: stable
 ---
 
@@ -132,8 +132,9 @@ independently send another AgentMBX completion report.
 Only affirmative release proof (including stopped helpers where required) records
 `resourceRelease` and emits one `SubagentStop`; done, retained, missing or unknown
 observations keep custody. Physical exit can precede or follow report ingestion.
-Neither releases the CLEO task claim or worktree, changes acceptance gates or
-creates a replacement Orca Task. An explicit resource-free retry retires the
+An ingested complete report releases the worker's own task claim. Without one the claim stays
+for the retry, also after the exit; it lapses with its lease. Neither releases the worktree,
+changes acceptance gates or creates a replacement Orca Task. An explicit resource-free retry retires the
 predecessor mapping separately from its original physical exit timestamp.
 
 ## Trustworthy project knowledge
@@ -298,18 +299,25 @@ Returns: resolved prompt with base protocol + conditional protocol + task contex
 The prompt's `## Lean Change` block follows the effective ct-lean level (T13663):
 `CLEO_LEAN_LEVEL`, then the spawning session's `cleo lean level --session`, then `lean.level`,
 then `full`. At `off` the block is omitted, so set the level before spawning, not after.
+Worker prompts and the SubagentStart hook also carry the scratch rule (T16368): heavy copies on the
+server, one store copy at a time, evidence in one named durable folder, own scratch folder cleaned up
+at the end. `cleo gc --report` shows what large scratch folders hold and what deleting them frees.
 
 The spawn provisions the worker's worktree, and its `pnpm install` is admitted through the heavy queue or deferred to the worker; the envelope's `install.status` says which. `cleo orchestrate spawn T1586 --no-install` provisions without installing, and the envelope names the command the worker runs instead (T13524).
 
 To start a worker from its dependencies' work, `cleo orchestrate spawn T1586 --base task/T1585` creates the task branch from that ref (branch, tag or sha) instead of HEAD; everything else (lock, session, guards) matches a normal spawn. The ref is resolved to a commit first and must exist (`E_WORKTREE_BASE_INVALID`), the primary checkout never moves, and the sha is recorded as `baseSha` in `.cleo/audit/worktree-lifecycle.jsonl`. An existing worktree or branch for the task with another base is refused with `E_WORKTREE_BASE_MISMATCH` and left untouched (T14027). `cleo orchestrate spawn-execute T1586 --base task/T1585` takes the same flag; a provisioning failure under `--base` refuses the spawn instead of running the agent in the project root (T14046). `--include-deps` (T14045) starts the branch from a `--no-ff` merge of each dependency's `task/<id>` branch onto the base (HEAD, or `--base`), built in a temporary worktree under the canonical worktree root: the primary checkout never moves, a dependency with no branch (`E_INCLUDE_DEPS_MISSING`) or one that does not merge cleanly (`E_INCLUDE_DEPS_DIVERGED`) refuses the spawn, and the base and dependency shas are recorded in `.cleo/audit/worktree-integration.jsonl`.
 
-A lane (project) runs at most 2 live agent sessions (`orchestrate.maxPerLane`), and every spawn queues while the 1-minute load average is above 36 (`orchestrate.loadQueueThreshold`) (T14805). A spawn that cannot start provisions nothing and exits 75 with `E_SPAWN_QUEUED`: the envelope names the sessions holding the lane, its place in the first-in-first-out queue and `retryAfterMs`; retry the same command and queued spawns start in the order they asked (a place unclaimed for 15 minutes drops out). If the lane queue itself cannot be locked within 5s (or read or written), the spawn is refused, never let through: exit 75 with `E_SPAWN_LANE_UNAVAILABLE`, `details.retryable: true`, `retryAfterMs` and the lock file; retry once the lock or file is readable again. `--override` does not help: it takes the same lane lock and queue file. A spawn that starts reports its lane under `data.lane` (holders, queue, load1, maxPerLane, loadQueueThreshold, overridden). `cleo orchestrate spawn T1586 --override --override-reason "<why, 10+ characters>"` bypasses both limits and writes the reason to `.cleo/audit/spawn-override.jsonl`. When a task completes (`cleo done`, a merge close or the merge train) its worker record, agent-session leases, queue place and worker process group are ended, once; a worker that completes its own task is never signalled.
+A lane (project) runs at most 2 live agent sessions (`orchestrate.maxPerLane`), and every spawn queues while the 1-minute load average is above 36 (`orchestrate.loadQueueThreshold`) (T14805). A spawn that cannot start provisions nothing and exits 75 with `E_SPAWN_QUEUED`: the envelope names the sessions holding the lane, its place in the first-in-first-out queue and `retryAfterMs`; retry the same command and queued spawns start in the order they asked (a place unclaimed for 15 minutes drops out). If the lane queue itself cannot be locked within 5s (or read or written), the spawn is refused, never let through: exit 75 with `E_SPAWN_LANE_UNAVAILABLE`, `details.retryable: true`, `retryAfterMs` and the lock file; retry once the lock or file is readable again. `--override` does not help: it takes the same lane lock and queue file. A spawn that starts reports its lane under `data.lane` (holders, queue, load1, maxPerLane, loadQueueThreshold, overridden). `cleo orchestrate spawn T1586 --override --override-reason "<why, 10+ characters>"` bypasses both limits and writes the reason to `.cleo/audit/spawn-override.jsonl`. When a task completes (`cleo done`, a merge close or the merge train) its worker record, agent-session leases, queue place and worker process group are ended, once; a worker that completes its own task is never signalled, and its record, session and mailbox stay open until it exits, so it can still store its report. A worker whose task someone else closes before it stored its report gets 60 seconds for it; the close does not wait, and a background process (or the next `cleo orchestrate status`) then ends the worker. When `ps` fails, nothing is signalled and record and lease stay for a later try. What a worker that is gone left in its process group is ended too, when every member started between the worker's start and its end; else the group is only reported. A process whose start time does not match the recorded one is never signalled.
 
 Every spawned worker is told, in its worktree preamble and spawn prompt, to run `cleo worktree publish` right after its first commit and after later ones, so its work reaches the remote; a task brief cannot turn that off. Only `cleo orchestrate spawn <taskId> --local-only --reason "<10+ characters>"` does, for a worker whose commits must stay local; it is refused without the reason and appends `.cleo/audit/spawn-local-only.jsonl`. In a repository without a git remote the worker gets the local-only text by itself, with no flag.
 
-Use `cleo orchestrate spawn-execute T1586 --lead-mbx cleocode-lead` to name the live lead mailbox in the worker prompt and Orca record, including tier 0 with `leadWorker.v1` off. Use a bare mailbox name held in this project. Both `spawn` and `spawn-execute` check `--lead-mbx` before reserving a worker or worktree. On `E_LEAD_MAILBOX_INVALID` or `E_LEAD_MAILBOX_UNHELD`, verify the name and holder. A refused `--resume` leaves the existing worker bound. If a later check fails after setup, inspect `cleo claim show T1586` and `git worktree list --porcelain` before retrying. Omit the flag for configured routing.
+Use `cleo orchestrate spawn-execute T1586 --lead-mbx cleocode-lead` to name the live lead mailbox in the worker prompt and Orca record, including tier 0 with `leadWorker.v1` off. Use a mailbox name held in this project, bare or with this machine's name (`cleocode-lead@macbook`). Both `spawn` and `spawn-execute` check `--lead-mbx` before reserving a worker or worktree. On `E_LEAD_MAILBOX_INVALID` or `E_LEAD_MAILBOX_UNHELD`, verify the name and holder. A refused `--resume` leaves the existing worker bound. If a later check fails after setup, inspect `cleo claim show T1586` and `git worktree list --porcelain` before retrying. Omit the flag for configured routing.
 
-On a host with a Nexus presence enrolment (`CLEO_RPC_ENROLMENT_ID` and `CLEO_RPC_HOST_KEY_FILE`, the env of `cleo cloud listen --enrolment`), `cleo orchestrate spawn-execute` names the worker's mailbox `<task>-worker` (for example `t1586-worker`) in its prompt and posts it to the hub directory with the spawned harness and status `online`, signed with the host key; the listener's 60-second presence keeps it listed while the worker holds the mailbox. The post is best effort: without the env it makes no call, and a failure is logged with its reason and never fails the spawn (T14884).
+`spawn-execute` names a mailbox for each worker, `<project alias>-t1586`, and `<project alias>-t1586-2` for a second worker while the first one runs; the follow-up of a worker that has ended gets the same name, with the mail left in it. The start text tells the worker to claim exactly that name. Once the worker runs, a start message from the lead's mailbox opens it. The receipt says under `data.workerMail` whether mail reaches the worker (T16360): `registered_unclaimed` with an `address` once AgentMBX took that message, else `address: null` with `not_registered` (no live lead mailbox, or AgentMBX refused; `reason` says which) or `unavailable` (AgentMBX does not answer), and `reach` names the way instead. Mail never fails a start. `agentId` is a CLEO session name, never a mail address, and `execution.state: ready` speaks of the terminal, not of mail.
+
+Such a worker is ephemeral. As a lead or orchestrator you can start a persistent agent with a name and mailbox it keeps instead: `cleo orchestrate spawn-execute T1586 --role docs` (T16374). Who is who, what the lifetime means and what is listed: `references/agent-hierarchy.md`.
+
+On a host with a Nexus presence enrolment (`CLEO_RPC_ENROLMENT_ID` and `CLEO_RPC_HOST_KEY_FILE`, the env of `cleo cloud listen --enrolment`), `cleo orchestrate spawn-execute` also posts the worker's mailbox to the hub directory with the spawned harness and status `online`, signed with the host key; the listener's 60-second presence keeps it listed while the worker holds the mailbox. The post is best effort: without the env it makes no call, and a failure is logged with its reason and never fails the spawn (T14884).
 
 A spawn refused before an agent runs keeps the refusal's own code, message and `fix` on both `spawn` and `spawn-execute`. That includes a store refusal raised while the custody read opens the project store: `E_STORE_RESTORING` while another process replaces it, or `E_WORKTREE_BUILD_SCHEMA` when the worktree build would migrate a store it does not own. Report those codes verbatim and follow the `fix`; they are never a generic spawn failure (T14490).
 
@@ -362,19 +370,58 @@ the stage's provenance in the task audit; legacy rows without proof stay unknown
 classification never decides owner intent. For intentional research/design under an
 implementation stage, pass `--protocol research`; the stage disagreement stays visible.
 
-**Worker completion (T14359, behind `orchestrate.leadWorker.v1`)**: `cleo orchestrate
-spawn-execute` stores a durable worker record (task, instance id, pid/pgid, worktree,
+**Worker completion (T14359, T16366)**: for every worker, whatever `orchestrate.leadWorker.v1`
+says, `cleo orchestrate spawn-execute` stores a durable worker record (task, instance id, pid/pgid, worktree,
 lead mailbox, provider) before it spawns and does not fire `SubagentStop` at spawn.
 The worker reports its own exit with `cleo orchestrate worker-exit --instance <id>`
-(the claude-code adapter installs it as the worker's `SessionEnd` hook); without
+(the claude-code adapter installs it as the worker's `SessionEnd` hook; for codex, opencode, pi and
+gemini a shell around the CLI runs it, with `--status failed` when the CLI fails); without
 `--status` the status comes from the task, so an exit with the task still active is
 `partial`, never `complete`. For a worker that crashed first, `cleo orchestrate
 status` probes each open record's pid. A worker with neither a hook nor a pid gets
 `SubagentStop` at spawn. It fires exactly once whichever path closes the record, and
-`cleo orchestrate status` lists the records under `workers`. Without `--instance`,
+`cleo orchestrate status` lists the current records under `workers`; a finished worker is found with
+`cleo orchestrate status <taskId>` (T16374). Live workers that have no record follow, such as one a
+harness started (T15823): `source: session`, with the task of their worktree's branch, session and
+parent session. Without `--instance`,
 `worker-exit` closes only the caller's own record: an inherited `CLEO_SESSION_ID` that
-names another caller's session closes nothing. Flag off: the old
-behaviour (stop event at spawn).
+names another caller's session closes nothing.
+
+**Final result of a worker (T16367)**: `worker-exit` is the entry point for a worker's end. As its last
+step the worker runs `cleo orchestrate worker-exit --report "<Return Format Contract block>"`; its start
+text says so. That stores status, conclusion, blocker, proof and manifest id on its own record while it
+still runs, so a crash afterwards loses nothing. A report without proof, or a complete one without a
+completed manifest entry of the task, is refused with a fix. The first report is final. A worker that
+ends without one gets a result from its task, marked `source: "derived"`: nobody reported it, so check
+the work. Read it without mail in `cleo orchestrate status <taskId>` under `workers[].result`.
+A record closed at spawn (no hook, no pid) shows no `result` until the worker
+reports.
+
+**Claim of a finished worker (T16371)**: when a worker CLEO started has ended, CLEO ends its
+session, which releases the claims that session holds and no other. If CLEO died in between,
+the next `cleo orchestrate status` does it. Orca workers: see above.
+
+**Mailbox of a finished worker (T16364)**: the record names the worker's own `mailbox`. After the
+stored exit (for an Orca worker, once its resources are released) CLEO gives the mailbox back with
+AgentMBX's lease proof, at most once, and records it under `workers[].mailboxEnd`: `released`,
+`free` (nobody holds it), `held` (a session CLEO cannot tie to the worker; left alone, `reason`
+names it) or `unconfirmed`. `cleo orchestrate status` checks an open one again, five times at most within half an hour.
+Unread mail stays there: your mailbox gets one message with the count, and you move the mail from
+your own session with `agentmbx identity forward <worker mailbox> <your mailbox>`.
+
+**Message about a finished worker (T16372)**: when a worker with a known lead mailbox has ended,
+that mailbox gets one message with its status, conclusion, blocker and proof, or that it ended
+without a report. The worker does not mail the same report. `workers[].leadNotice` says `delivered`,
+`unconfirmed` (with `reason`; it may have arrived) or `skipped` (the start itself failed).
+`cleo orchestrate status` repeats an unconfirmed one with the same key, five times at most. A
+missing message is no proof that a worker still runs: read `workers[].result` with
+`cleo orchestrate status <taskId>`. A report Orca
+relays has its own delivery, see `reportDelivery`.
+
+**Old worker records (T14400)**: each new worker start removes closed records older than 30 days,
+and those beyond the newest 500 once they are a day old and their result has reached you. Never
+removed: an open record, one with unread or uncounted mail, an undelivered Orca report, an Orca
+worker of an open task.
 
 **Other harnesses**: Pass the resolved prompt to whatever "give this prompt to an agent" mechanism the runtime provides. Results flow back through pipeline_manifest (via `cleo manifest append`) — the universal handoff medium.
 
@@ -457,9 +504,13 @@ session's MCP lease). Spawn prompts carry an `## Agent Coordination (AgentMBX)` 
 no CONDUIT subscription; `cleo orchestrate spawn <taskId> --lead-mbx <you>` names your
 mailbox in it. Without an address, tier 1 and 2 workers check
 `cleo show <taskId> --recent-notes 3 --field /data/task/notePage` and report the gap if it remains.
+Every tier tells every worker, Orca's included, that questions and blockers during the work go
+through AgentMBX, never through Orca's messages; without a mailbox or lead address they become a
+task note and part of the final report (T16351), so read the notes of such a worker.
 Tier-0 prompts stay minimal and have no such section; with
 `orchestrate.leadWorker.v1` on and `--lead-mbx` given, they carry one line naming your mailbox
-and asking for a report of at most 100 words (conclusion, blocker, proof) (T14429). The conduit messaging verbs, including the `conduit-*` sub-commands of
+and asking for a report of at most 100 words (conclusion, blocker, proof) (T14429). A worker that
+`spawn-execute` starts is not asked to mail its report: CLEO passes the stored one on (T16372). The conduit messaging verbs, including the `conduit-*` sub-commands of
 orchestrate, were removed (T13955).
 
 `--lead-mbx` can name the held owner-designated project mailbox or an epic
@@ -661,7 +712,7 @@ When operating without continuous HITL oversight, additional constraints apply: 
 | `cleo orchestrate ready T1575` | Parallel-safe tasks in current wave |
 | `cleo orchestrate spawn T1586 --json` | Generate resolved spawn prompt |
 | `cleo orchestrate next T1575` | Suggest next task |
-| `cleo orchestrate status T1575` | Epic status plus durable worker records (`workers`); omit the ID for overall project status, or use `--epic T1575` (a positional and a different `--epic` is refused) |
+| `cleo orchestrate status T1575` | Epic status plus current worker records (`workers`); a task ID lists every worker of that task; omit the ID for overall project status, or use `--epic T1575` (a positional and a different `--epic` is refused) |
 | `cleo saga rollup <sagaId>` | Cross-Epic status aggregation when orchestrating a multi-Epic Saga (ADR-073) |
 | `cleo saga members <sagaId>` | Member Epics of a Saga (parent_id containment — NOT `task_relations.groups`) |
 | `cleo find "query"` | Search tasks |
@@ -776,6 +827,7 @@ before the verify call — audited to `.cleo/audit/force-bypass.jsonl`.
 
 | Topic | File |
 |-------|------|
+| Agent hierarchy, persistent and ephemeral agents | `references/agent-hierarchy.md` |
 | Spawn workflow & skill dispatch | `references/orchestrator-spawning.md` |
 | Protocol compliance & retry | `references/orchestrator-compliance.md` |
 | Token injection system | `references/orchestrator-tokens.md` |

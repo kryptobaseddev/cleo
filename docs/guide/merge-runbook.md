@@ -91,11 +91,24 @@ runs `cleo doctor release-readiness`. The required `CI` check includes
 `Changeset Lint` independently. A push to `main` or a release dispatch does
 not trigger Release Readiness.
 
-**macOS on main.** `macos-main.yml` builds and runs eight unit shards every
-six hours at 01:41, 07:41, 13:41 and 19:41 UTC. A push does not start this
-workflow. To check between runs, use `gh workflow run macos-main.yml --ref main`.
-A failure on `main` opens or updates the `macos-regression` issue. Neither PR
-merges nor release preparation wait for this scheduled check.
+**macOS on a PR.** A PR that runs macOS runs there the build, the cold build
+and, in two shards, the test files with Mac-specific code, the test files it
+changes and those that import a changed Mac-specific module. For the full suite
+on a branch, use `gh workflow run macos-main.yml --ref <branch>`.
+
+**macOS on main.** `macos-main.yml` builds and runs the full suite in ten
+shards once a night at 07:41 UTC. A push does not start this workflow. A stable
+release needs a green run not older than 24 hours with no Mac-relevant change
+after it; `release.yml` starts one on the release tag when there is none and
+publishes only after it is green; its log and `cleo release cut` name the run and
+its state. Jobs that only a machine or the network failed run once more by
+themselves. To save that wait, start it right after the last merge:
+`gh workflow run macos-main.yml --ref main`. A run on a commit newer than
+the release does not count. When the run is red by chance, run its failed jobs
+again (`gh run rerun <id> --failed`), then those of the release run. When it
+needs a fix, that version cannot be released: merge the fix and cut the next
+one. A failure on `main` opens or updates the `macos-regression` issue.
+PR merges do not wait for this check.
 
 **macOS at release.** After opening the bump PR, `release-prepare.yml`
 dispatches `worktree-napi-prebuild.yml` on the release branch alongside CI.
@@ -107,7 +120,12 @@ check the release commit against copies of real stores.
 fails, the run stops, so the next commit starts. The first failed unit shard stops the other shards;
 any other required job is handled by `Stop a failed main run`, which starts when its group of jobs has
 finished and force-cancels the run. Such a run ends as `cancelled` with the failed job visible in it.
-PR, nightly and rerun runs finish in full, so rerun it (`gh run rerun <id>`) to see every failure.
+Joint (`train/`), release (`release/`), nightly and rerun runs finish in full, so rerun it (`gh run rerun <id>`) to see every failure.
+
+**A pull request on its own takes fewer runners (T16399).** Its Linux unit shards run four at a time, and
+the first failed one stops the others. Joint branches, main and releases have no such limit. CI knows a joint
+branch only by its name, so name it `train/…`; under any other name it runs as a single PR. Keep a PR
+that will land in a joint branch a draft: marking it ready runs the full suite a second time.
 
 **Main and release jobs wait in the same line as PR jobs.** GitHub has no job priority: every
 standard runner, `ubuntu-slim` included, counts against one limit for the account (20 jobs on the
@@ -132,6 +150,53 @@ larger plan or larger runners (both paid) help.
   commit and task, so a rerun records nothing twice. A PR merged with red `CI`,
   no task lines, malformed lines or missing verdicts closes nothing, and its
   receipt says why.
+
+### Let CI prove typed test gates
+
+With `evidence.ciSatisfies` on, the sweep accepts a typed `test` gate when CI
+on `main` recorded its test files as passed, so nobody runs them again. This
+works in any project whose CI uploads per-file results; here `ci.yml` does it.
+Elsewhere, add one step to the job that runs the tests:
+
+```yaml
+- run: pnpm -r exec vitest run --reporter=default --reporter=json --outputFile.json=vitest-results.json
+- name: Per-file test results
+  shell: node {0}
+  run: |
+    const fs = require('node:fs'), path = require('node:path'), results = {};
+    for (const f of fs.globSync('{apps,packages}/*/vitest-results.json'))
+      for (const t of JSON.parse(fs.readFileSync(f, 'utf8')).testResults) {
+        const n = (s) => t.assertionResults.filter((a) => a.status === s).length;
+        results[path.relative('', t.name)] = { status: t.status, passed: n('passed'), failed: n('failed') };
+      }
+    fs.writeFileSync('test-timings.json', JSON.stringify({ job: 'Tests', results }));
+- uses: actions/upload-artifact@v4
+  with:
+    name: test-timings-unit
+    path: test-timings.json
+    retention-days: 30
+```
+
+- `job` is the job's exact name as the PR shows it. The artifact name starts
+  with `test-timings-`; paths in `results` start at the repository root.
+- The same job must be named in `.cleo/project-context.json`:
+  `{"evidence": {"ciSatisfies": true, "ciChecks": {"jobs": {"tests": ["Tests"]}}}}`.
+- The workflow must run on every push to `main`.
+- Without `job`, the artifact name `test-timings-<os>-<node>-<shard>` stands
+  for the job whose name ends in `(<os>, shard <n>)`, as in this repository.
+
+The gate must run whole files: `pnpm [--filter <package> | --dir <dir>] exec
+vitest run <test files>`. CI cannot prove a gate with `-t`, `--config`,
+`--project`, a line filter (`a.test.ts:12`) or `env`; `cleo req add` and
+`cleo req replace` warn about one.
+
+A merge commit whose run kept no results, for example one from before the step
+existed, is judged by the newest of the last three `main` commits that kept
+some. That commit contains the merge, and the receipt names it. A test file that
+is missing, skipped or failed there, or that changed since the merge, proves
+nothing. Neither does a later commit with a red test job or with results that
+could not be read, and no older commit is asked in its place; then run the gate once with the command the sweep prints. When a
+gate is not proven, the waiting reason names what is missing.
 
 ---
 
@@ -353,6 +418,21 @@ instead of building again: only when its stamp names this commit and a release
 build, and the canary's version appears nowhere in it. Versions, CHANGELOG and
 every check after the build are done anew.
 
+**Prove a commit before its release.** Tag the main commit you intend to release
+as soon as it is on main; there is no need to wait for its CI:
+
+```bash
+git push origin <sha>:refs/tags/v2026.X.Y-rc.candidate.1   # X.Y: the next stable version
+```
+
+`release.yml` builds that commit, publishes it under `candidate`, runs steps 2 and
+3 and keeps the receipt. It creates no GitHub Release. The stable tag on exactly
+that commit then skips steps 1 to 3 like after a canary. The candidate says nothing about
+CI: the stable run still refuses a commit whose CI on main is not green. Release runs go
+one at a time, so a stable tag pushed while the candidate runs waits for it. After a
+failed candidate, re-run its failed jobs or go on: without a receipt the stable run does the full round.
+Never move a candidate tag to another commit; take the next number. A moved tag counts as no proof.
+
 Steps 2 and 3 are blocking: a failure stops the job before `latest` is touched,
 and users keep the previous release. The Post-Deploy and Release Verdict jobs
 then verify `2026.X.Y` under `latest` as before. Prereleases (`-beta`, `-dev`)
@@ -393,7 +473,8 @@ installed CLIs show the stronger HOTFIX notice once it is `latest` (see
 - **What qualifies.** The commit's own CI push run has `CI`, `Contracts Dep Lint`, the
   `Continuity Gate` and every unit-test shard at `success`; a skipped job does not count.
   `release.yml` then verifies the tag again before it publishes.
-- **Pace.** At most one an hour, and none while another `release.yml` run is active. A running
+- **Pace.** At most one an hour, and none while another `release.yml` run or the CI run of a joint
+  pull request (`train/…`) is active (that one for six hours after the last canary at most), or for a commit that brings only version files. A running
   canary does not block a stable cut: the tag is pushed at once, and its run waits for the canary's.
   Releases run one at a time, and a waiting run is never dropped (`queue: max` in `release.yml`).
   When a stable release has waited more than 30 minutes for a canary, cancel the canary run

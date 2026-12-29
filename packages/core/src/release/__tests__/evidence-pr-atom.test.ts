@@ -1002,6 +1002,27 @@ describe('evaluateRollup', () => {
     expect(r.ok).toBe(true);
   });
 
+  // T16362 — a draft run reports its aggregate as "CI (draft, lint only)" and no "CI" check.
+  it('never counts a head that only had a draft run, and judges the full run once there is one', () => {
+    const job = (name: string, conclusion?: 'SUCCESS' | 'FAILURE') =>
+      conclusion
+        ? { name, workflowName: 'CI', conclusion, status: 'COMPLETED' as const }
+        : { name, workflowName: 'CI', status: 'IN_PROGRESS' as const };
+    const draft = [job('Lint & Format', 'SUCCESS'), job('CI (draft, lint only)', 'SUCCESS')];
+    expect(evaluateRollup(draft, ['CI'])).toMatchObject({
+      ok: false,
+      checksStatus: 'failed',
+      reason: expect.stringContaining('CI (only a draft run, which skips the tests)'),
+    });
+    expect(evaluateRollup([...draft, job('Unit Tests')], ['CI'])).toMatchObject({
+      ok: false,
+      checksStatus: 'pending',
+    });
+    expect(evaluateRollup([...draft, job('CI', 'SUCCESS')], ['CI']).ok).toBe(true);
+    expect(evaluateRollup([...draft, job('CI', 'FAILURE')], ['CI']).ok).toBe(false);
+    expect(evaluateRollup([job('Unit Tests', 'SUCCESS')], ['CI']).ok).toBe(true);
+  });
+
   // T13506 — a check that failed and was re-run green on the same head.
   it('accepts a required check whose latest run passed after an earlier failure', () => {
     const r = evaluateRollup(

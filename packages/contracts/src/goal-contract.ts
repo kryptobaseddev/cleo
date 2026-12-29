@@ -587,7 +587,7 @@ export interface GoalStatusReport {
   install?: string[];
   /** The live run, from `cleo-goal status --json`; null when not installed. */
   live: GoalRuntimeStatus | null;
-  /** Why the harness cannot continue this goal and how to proceed. */
+  /** Why the harness cannot continue this goal, or why that is unproven, and how to proceed. */
   continuationWarning?: string;
   /** The drafted goals (filtered to one task with `--task`). */
   goals: GoalDraftEntry[];

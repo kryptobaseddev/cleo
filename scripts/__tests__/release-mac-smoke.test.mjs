@@ -235,6 +235,36 @@ describe('release-mac-smoke (T14250)', () => {
     expect(results[0]).toMatchObject({ ok: false, error: 'timed out after 1s, exit 1' });
   });
 
+  it('records a closed budget as deferred, and still fails on a real failure of cleo run (T16434)', () => {
+    const cli = join(root, 'closed.cjs');
+    writeFileSync(
+      cli,
+      `console.log(JSON.stringify({ success: false, error: { message: 'not admitted' } }));
+       process.exit(Number(process.env.STUB_EXIT));`,
+    );
+    const step = SMOKE_STEPS.find((s) => s.argv[0] === 'run');
+    const run = (exit) =>
+      runSteps({
+        cli,
+        env: { PATH: process.env.PATH, STUB_EXIT: String(exit) },
+        cwd: root,
+        out: join(root, 'out'),
+        steps: [step],
+      }).results[0];
+    expect(run(75)).toMatchObject({
+      ok: true,
+      exit: 75,
+      error: null,
+      deferred: 'memory pressure',
+    });
+    expect(run(1)).toMatchObject({ ok: false, error: 'exit 1' });
+    expect(run(1)).not.toHaveProperty('deferred');
+    // cleo run gives up long before the step does, or 75 never arrives.
+    const inner = Number(step.argv[step.argv.indexOf('--timeout') + 1]) * 1000;
+    expect(inner).toBeLessThanOrEqual(60_000);
+    expect(step.timeoutMs).toBeGreaterThanOrEqual(2 * inner);
+  });
+
   it('fails a step that succeeds over its budget, and budgets the first store open (T15691)', () => {
     const slow = join(root, 'slow-ok.cjs');
     writeFileSync(slow, 'setTimeout(() => console.log(JSON.stringify({ success: true })), 300);');

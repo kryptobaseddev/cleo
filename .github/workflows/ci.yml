@@ -138,6 +138,10 @@ jobs:
       # built-CLI gates, native and smoke gates) skips on it; jobs that need
       # `build` skip with it. Lint and admission jobs still run.
       draft: ${{ github.event_name == 'pull_request' && github.event.pull_request.draft && 'true' || 'false' }}
+      # T16428: `true` on a draft that changes what a lead reads at resume, board or
+      # briefing. Such a draft runs the build, the read scenarios of the Continuity
+      # Gate and the session tests, so it does not break first in a joint branch.
+      session_draft: ${{ github.event_name == 'pull_request' && github.event.pull_request.draft && steps.filter.outputs.session == 'true' && 'true' || 'false' }}
       # T16071: on a push to main, the newest earlier main commit with a green
       # run; empty for any other event or when there is none.
       green_base: ${{ steps.push-base.outputs.green }}
@@ -353,6 +357,21 @@ jobs:
             # 777-file suite (~19 min/shard) on every scripts change. This
             # narrower filter drives a scoped `--project=scripts` job instead,
             # which is the suite that can actually be affected.
+            # T16428: resume, board, briefing and session reads (see session_draft).
+            session:
+              - 'packages/core/src/session/**'
+              - 'packages/core/src/sessions/**'
+              - 'packages/core/src/task-work/**'
+              - 'packages/core/src/store/lead-directives.ts'
+              - 'packages/core/src/store/session-store.ts'
+              - 'packages/core/src/dispatch/mvi-projection.ts'
+              - 'packages/core/src/goal/runtime.ts'
+              - 'packages/contracts/src/resume.ts'
+              - 'packages/cleo/src/dispatch/domains/session.ts'
+              - 'packages/cleo/src/cli/commands/briefing.ts'
+              - 'packages/cleo/src/cli/commands/resume.ts'
+              - 'packages/cleo/src/cli/commands/session.ts'
+              - 'scripts/lead-recovery-rehearsal.mjs'
             scripts:
               - 'scripts/**'
               # T12307: was '.js'; the tracked file is '.ts', so this never matched.
@@ -404,8 +423,11 @@ jobs:
             warm_client:
               - 'crates/cleo-store/**'
               - 'crates/cleo-warm-client/**'
-              - 'packages/core/migrations/drizzle-cleo-project/**'
-              - 'packages/core/migrations/drizzle-cleo-global/**'
+              - 'packages/core/migrations/**'
+              - 'rust-toolchain.toml'
+              - 'Cargo.toml'
+              - 'Cargo.lock'
+              - 'scripts/native-source-hash.mjs'
               - 'packages/core/src/tasks/show.ts'
               - 'packages/core/src/tasks/engine-converters.ts'
               - 'packages/core/src/store/converters.ts'
@@ -1854,6 +1876,11 @@ jobs:
       - name: "Verdict Exit Smoke (T14670): built review verdict exits and reaps"
         if: ${{ !cancelled() && needs.changes.outputs.code == 'true' }}
         run: node scripts/smoke-review-verdict-exit.mjs
+      - name: "Goal list (T16416) - cold CLI and sessionless RPC agree"
+        if: ${{ !cancelled() && needs.changes.outputs.code == 'true' }}
+        env:
+          CLEO_TEST_GOAL_CLI: ${{ github.workspace }}/packages/cleo/bin/cleo.js
+        run: pnpm exec vitest run packages/cleo/src/dispatch/domains/__tests__/goal-dispatch.test.ts -t T16416
       # T15691 AC4: the BUILT `cleo session status` first open after an upgrade
       # (9 pending project migrations + 20k sealed untouched synced rows +
       # pre-migration snapshot) must finish within budget and never re-hash
@@ -1887,14 +1914,21 @@ jobs:
   # and every negative control must turn its check red. No scenario is skipped.
   # A job of its own: it takes about nine minutes. The `ci` aggregate fails on
   # a red gate and on one skipped without the reason in this `if`.
-  continuity-gate:
-    name: Continuity Gate
+  # T16424: the scenarios of the Continuity Gate, in parallel jobs.
+  continuity-parts:
+    name: Continuity Gate, part ${{ matrix.part }}
     needs: [ changes, build ]
     if: >-
-      needs.changes.outputs.version_only != 'true' && needs.changes.outputs.draft != 'true' &&
+      needs.changes.outputs.version_only != 'true' && (needs.changes.outputs.draft != 'true' || needs.changes.outputs.session_draft == 'true') &&
       (needs.changes.outputs.code == 'true' || needs.changes.outputs.scripts == 'true')
     runs-on: ubuntu-latest
-    timeout-minutes: 20
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        # One job per entry of gateParts in scripts/lead-recovery-rehearsal.mjs.
+        # A draft runs part 2, the scenarios that only read (T16428).
+        part: ${{ fromJson(needs.changes.outputs.draft == 'true' && '[2]' || '[1, 2, 3]') }}
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
@@ -1923,7 +1957,30 @@ jobs:
         run: tar -xzf "$RUNNER_TEMP/build-output/build-output.tgz"
       - run: pnpm install --frozen-lockfile
       - name: "Continuity Gate (T15656): agents resume and recover on the built CLI"
-        run: node scripts/lead-recovery-rehearsal.mjs --synthetic
+        run: node scripts/lead-recovery-rehearsal.mjs --synthetic --part ${{ matrix.part }}
+      # The unit shards skip a draft; a full run has them.
+      - name: Session read tests of a draft (T16428)
+        if: ${{ !cancelled() && needs.changes.outputs.draft == 'true' }}
+        run: >-
+          pnpm exec vitest run
+          packages/core/src/sessions/__tests__/session-safety.test.ts
+          packages/core/src/sessions/__tests__/session-find.test.ts
+          packages/core/src/sessions/__tests__/resume-
+          packages/core/src/sessions/__tests__/lead-resume
+          packages/cleo/src/cli/commands/__tests__/task-note-holds.test.ts
+
+  # The one name the release and canary checks ask for: green only when every part is.
+  continuity-gate:
+    name: Continuity Gate
+    needs: [ changes, continuity-parts ]
+    if: >-
+      always() && needs.changes.outputs.version_only != 'true' && (needs.changes.outputs.draft != 'true' || needs.changes.outputs.session_draft == 'true') &&
+      (needs.changes.outputs.code == 'true' || needs.changes.outputs.scripts == 'true')
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Every part passed
+        run: test "${{ needs.continuity-parts.result }}" = success
 
   changeset-lint:
     # T13281: every changeset must parse, even on runs that skip the shared
@@ -2003,6 +2060,24 @@ jobs:
       - name: Type check with project references
         run: pnpm run typecheck
 
+  # T16428: code that does not compile makes every other job of a pull request
+  # worthless. End the run and give its runners back.
+  stop-red-types:
+    name: Stop a pull request that does not type-check
+    needs: [ typecheck ]
+    if: always() && needs.typecheck.result == 'failure' && github.event_name == 'pull_request' && github.run_attempt == '1'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      actions: write
+    steps:
+      - name: End this run
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          echo "::error title=Type Check failed::The remaining jobs were stopped (T16428). Fix the types first; a rerun runs everything."
+          gh api -X POST "repos/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}/force-cancel"
+
   # Shared build (runs in parallel with `biome`). Builds the native addons and
   # every package once and hands the result to unit-tests (all shards)
   # and install-test, which previously each repeated the cargo builds and
@@ -2024,7 +2099,7 @@ jobs:
     # T14368: not gated on `code`. Post-build Checks and Scripts Tests run on
     # docs-only and scripts-only changes too, and restore this output instead
     # of building themselves.
-    if: needs.changes.outputs.version_only != 'true' && needs.changes.outputs.draft != 'true'
+    if: needs.changes.outputs.version_only != 'true' && (needs.changes.outputs.draft != 'true' || needs.changes.outputs.session_draft == 'true')
     runs-on: ${{ matrix.os }}
     timeout-minutes: 25
     strategy:
@@ -2195,7 +2270,7 @@ jobs:
     # T14055: floor shards keep their names; Node 26 shards say so.
     name: Unit Tests (${{ matrix.os }}, ${{ matrix.node != '24.16.0' && format('node {0}, ', matrix.node) || '' }}shard ${{ matrix.shard }})
     needs: [ biome, changes, build ]
-    if: needs.changes.outputs.code == 'true' && needs.changes.outputs.version_only != 'true'
+    if: needs.changes.outputs.code == 'true' && needs.changes.outputs.version_only != 'true' && needs.changes.outputs.draft != 'true'
     runs-on: ${{ matrix.os }}
     # T12768: retain the existing PR ceilings independently of shard count.
     timeout-minutes: &unit-test-timeout ${{ matrix.os == 'macos-latest' && github.event_name == 'pull_request' && 90 || 55 }}
@@ -2204,10 +2279,15 @@ jobs:
         # scripts/ci-platform-matrix.mjs selects the Node version and shard
         # count. macos-main.yml runs the scheduled macOS suite.
         include: ${{ fromJson(needs.changes.outputs.test_matrix) }}
-      # T16270: on main the first failed shard stops the others; their result
-      # cannot make the run green, and the next main run waits for this one.
-      # PR, nightly and rerun shards all finish, so each names every failure.
-      fail-fast: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' && github.run_attempt == '1' }}
+      # T16399: GitHub has no job priority, so a pull request on its own takes
+      # half its shards at a time and leaves runners to main, releases and
+      # joint branches (release/, train/), which have no limit (256 is GitHub's own).
+      max-parallel: ${{ github.event_name == 'pull_request' && !startsWith(github.head_ref, 'train/') && !startsWith(github.head_ref, 'release/') && 4 || 256 }}
+      # T16270, T16399: on main, and on a pull request that is not a joint or
+      # release branch, the first failed shard stops the others; their result
+      # cannot make the run green. Joint, release, nightly and rerun shards all
+      # finish, so each names every failure.
+      fail-fast: ${{ (github.event_name == 'push' && github.ref == 'refs/heads/main' && github.run_attempt == '1') || (github.event_name == 'pull_request' && !startsWith(github.head_ref, 'train/') && !startsWith(github.head_ref, 'release/') && github.run_attempt == '1') }}
     steps: &unit-test-steps
       - uses: actions/checkout@v4
         with:
@@ -2266,7 +2346,8 @@ jobs:
         id: affected
         if: github.event_name == 'pull_request'
         shell: bash
-        run: node scripts/ci-affected-test-projects.mjs HEAD^1 HEAD
+        # T16445: macOS runs its own selection, the Mac-specific and changed tests.
+        run: node scripts/${{ matrix.os == 'macos-latest' && 'ci-platform-matrix.mjs macos-tests' || 'ci-affected-test-projects.mjs' }} HEAD^1 HEAD
       # T14369: the timings the `changes` job fetched; read by the vitest
       # sequencer (scripts/ci-duration-sequencer.mjs) to split by duration.
       - uses: actions/download-artifact@v4
@@ -2352,7 +2433,7 @@ jobs:
   unit-tests-macos:
     name: macOS Unit Tests (shard ${{ matrix.shard }})
     needs: [ biome, changes, build-macos ]
-    if: needs.changes.outputs.code == 'true' && needs.changes.outputs.version_only != 'true' && contains(fromJson(needs.changes.outputs.build_os), 'macos-latest')
+    if: needs.changes.outputs.code == 'true' && needs.changes.outputs.version_only != 'true' && needs.changes.outputs.draft != 'true' && contains(fromJson(needs.changes.outputs.build_os), 'macos-latest')
     runs-on: ${{ matrix.os }}
     timeout-minutes: *unit-test-timeout
     strategy:
@@ -2432,7 +2513,7 @@ jobs:
   core-bundle-budget:
     name: Core Bundle Budget (T14257)
     needs: [ changes, build ]
-    if: needs.changes.outputs.code == 'true' && needs.changes.outputs.version_only != 'true'
+    if: needs.changes.outputs.code == 'true' && needs.changes.outputs.version_only != 'true' && needs.changes.outputs.draft != 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
@@ -2535,6 +2616,7 @@ jobs:
     timeout-minutes: 25
     env:
       CARGO_BUILD_JOBS: '2'
+      CLEO_BUILD_AKB_REFERENCE: '1'
       NODE_OPTIONS: --max-old-space-size=4096
     steps:
       - uses: actions/checkout@v4
@@ -3051,7 +3133,7 @@ jobs:
 
   stop-failed-main-late:
     name: Stop a failed main run (slow jobs)
-    needs: [ continuity-gate, warm-prebuild, warm-pack, warm-benchmark, cleo-supervisor-smoke-gate, release-pipeline-matrix-gate, build-macos, unit-tests-macos ]
+    needs: [ continuity-parts, continuity-gate, warm-prebuild, warm-pack, warm-benchmark, cleo-supervisor-smoke-gate, release-pipeline-matrix-gate, build-macos, unit-tests-macos ]
     if: failure() && github.event_name == 'push' && github.ref == 'refs/heads/main' && github.run_attempt == '1'
     runs-on: ubuntu-latest
     timeout-minutes: 5
@@ -3081,6 +3163,7 @@ jobs:
       - repo-lints
       - contracts-dep-lint
       - post-build-checks
+      - continuity-parts
       - continuity-gate
       - changeset-lint
       - typecheck
@@ -3105,6 +3188,7 @@ jobs:
       - release-pipeline-matrix-gate
       - stop-failed-main
       - stop-failed-main-late
+      - stop-red-types
     steps:
       - name: Verify every required job passed (or was skipped)
         env:
@@ -3189,11 +3273,11 @@ jobs:
           fi
 
           # T15656: a skipped or missing Continuity Gate is no proof. It may skip
-          # only on a version-only or draft run, or when neither code nor scripts
+          # only on a version-only run, a draft that changes no session read, or when neither code nor scripts
           # changed. An unreadable answer from `changes` is no such reason.
           unproven=$(printf '%s' "${NEEDS_JSON}" | jq -r '
             .changes.outputs as $o | (.["continuity-gate"].result // "missing") as $r
-            | if $r == "success" or $o.version_only == "true" or $o.draft == "true"
+            | if $r == "success" or $o.version_only == "true" or ($o.draft == "true" and $o.session_draft != "true")
                 or ($o.code == "false" and $o.scripts == "false")
               then "" else $r end')
           if [ -n "${unproven}" ]; then

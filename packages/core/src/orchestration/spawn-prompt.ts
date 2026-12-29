@@ -54,7 +54,7 @@ import { provisionIsolatedShell } from '../sdk/isolation.js';
 import { resolveSkillLocation, resolveSkillPath } from '../skills/skill-paths.js';
 import { bundledSkillFallbackEnabled, resolveBundledSkillDir } from '../skills/skill-root.js';
 import { publishInstructionLines } from '../spawn/publish-instruction.js';
-import { buildLeanChangeBlock } from './lean-change.js';
+import { AGENT_SCRATCH_RULE, buildLeanChangeBlock } from './lean-change.js';
 import {
   buildBudgetedPsycheMemoryBlock,
   relevanceContextFromTask,
@@ -355,11 +355,14 @@ export interface BuildSpawnPromptInput {
   /** The caller explicitly requested a verified return address, even for tier zero. */
   explicitLeadMailbox?: boolean;
   /**
-   * AgentMBX mailbox this agent claims (`t123-worker`), set when spawn posts it
-   * to the Nexus hub directory (T14884). The Agent Coordination section names
-   * it so the agent holds the mailbox the directory lists.
+   * AgentMBX mailbox this agent claims (`<project alias>-t123`), set when spawn named
+   * one (T16360). Every tier names it, so the agent holds the mailbox its lead writes to.
    */
   workerMailbox?: string;
+  /** Persistent role the agent was started as, named in its claim (T16374). */
+  persistentRole?: string;
+  /** CLEO records this worker and passes its stored result to the lead, so the prompt asks for no report by mail (T16372). */
+  workerRecorded?: boolean;
   /**
    * Whether `orchestrate.leadWorker.v1` is on. With it on and a
    * {@link leadMailbox} known, a tier-0 prompt (which has no Agent
@@ -1741,7 +1744,9 @@ function buildDashboardContextBlock(summary: string): string {
  *
  * @param taskId - Task the spawned agent works on, cited in every message.
  * @param leadMailbox - AgentMBX mailbox of the spawning lead, when known.
- * @param workerMailbox - Mailbox this agent claims, when spawn assigned one (T14884).
+ * @param workerMailbox - Mailbox this agent claims, when spawn named one (T16360).
+ * @param persistentRole - Role it was started as, when it is a persistent one (T16374).
+ * @param workerRecorded - CLEO passes its stored result to the lead (T16372).
  * @returns Markdown section ready to concatenate into the spawn prompt.
  * @task T13943
  */
@@ -1749,18 +1754,21 @@ function buildAgentCoordinationBlock(
   taskId: string,
   leadMailbox?: string,
   workerMailbox?: string,
+  persistentRole?: string,
+  workerRecorded?: boolean,
 ): string {
   const identity = workerMailbox
-    ? `1. Identity first: \`mbx_whoami\`. If it shows no identity, claim \`${workerMailbox}\` with \`mbx_identity\` (register it with role worker if it does not exist) before any other mbx tool: the Nexus hub directory lists you under that name. Claude Code Agent-tool subagents share their parent session's identity.`
+    ? `1. ${buildClaimMailboxLine(workerMailbox, persistentRole)} Claude Code Agent-tool subagents share their parent session's identity.`
     : "1. Identity first: `mbx_whoami`. If it shows no identity, claim one with `mbx_identity` before any other mbx tool. Claude Code Agent-tool subagents share their parent session's identity.";
   const lead = leadMailbox
-    ? `Your lead's mailbox: \`${leadMailbox}\`. Native workers send reports and completion messages there.`
+    ? `Your lead's mailbox: \`${leadMailbox}\`.${workerRecorded ? '' : ' Native workers send reports and completion messages there.'}`
     : `No lead mailbox was given at spawn. Check \`cleo show ${taskId} --recent-notes 3 --field /data/task/notePage\` for the address. If it is missing, report the gap in your return.`;
   return [
     '## Agent Coordination (AgentMBX)',
     '',
     `Talk to your lead and other agents over AgentMBX, citing \`${taskId}\` in every message. ${lead}`,
     ORCA_REPORT_TRANSPORT,
+    buildWorkMessageLine(taskId, leadMailbox),
     '',
     identity,
     '2. `mbx_inbox` at start and after every wait; `mbx_send` to your lead; `mbx_reply` in a thread; `mbx_ack` what you acted on.',
@@ -1771,16 +1779,51 @@ function buildAgentCoordinationBlock(
 }
 
 /**
+ * Build the line that tells a worker to claim the mailbox spawn named for it.
+ *
+ * @param workerMailbox - The mailbox name.
+ * @param role - The mailbox role: a persistent role, else `worker`.
+ * @returns A single Markdown line.
+ * @task T16360
+ */
+function buildClaimMailboxLine(workerMailbox: string, role = 'worker'): string {
+  return `Identity first: \`mbx_whoami\`. If it shows no identity, claim exactly \`${workerMailbox}\` before any other mbx tool: \`mbx_identity {"action":"claim","name":"${workerMailbox}","role":"${role}"}\`. Mail for you goes to that name.`;
+}
+
+/**
  * Build the one-line lead report address for tier-0 prompts under
  * `orchestrate.leadWorker.v1`, where the Agent Coordination section is absent.
  *
  * @param taskId - Task the worker reports on.
  * @param leadMailbox - AgentMBX mailbox of the spawning lead.
+ * @param workerRecorded - CLEO passes its stored result to the lead (T16372).
  * @returns A single Markdown line.
  * @task T14429
  */
-function buildTier0LeadReportLine(taskId: string, leadMailbox: string): string {
-  return `Native workers: **Report to your lead:** \`mbx_send\` to \`${leadMailbox}\` (without the MCP server: \`agentmbx send --as <you> --to ${leadMailbox} --subject "${taskId}" -m "<report>"\`) a report of at most 100 words: conclusion, blocker, proof. ${ORCA_REPORT_TRANSPORT}`;
+function buildTier0LeadReportLine(
+  taskId: string,
+  leadMailbox: string,
+  workerRecorded?: boolean,
+): string {
+  const rest = `${ORCA_REPORT_TRANSPORT} ${buildWorkMessageLine(taskId, leadMailbox)}`;
+  if (workerRecorded) return `Your lead's mailbox: \`${leadMailbox}\`. ${rest}`;
+  return `Native workers: **Report to your lead:** \`mbx_send\` to \`${leadMailbox}\` (without the MCP server: \`agentmbx send --as <you> --to ${leadMailbox} --subject "${taskId}" -m "<report>"\`) a report of at most 100 words: conclusion, blocker, proof. ${rest}`;
+}
+
+/**
+ * Build the line that tells every worker where questions and blockers go while
+ * it works. Workers started by Orca took Orca's own messages when only the final
+ * report had a named route.
+ *
+ * @param taskId - Task the worker writes a note on when it cannot send mail.
+ * @param leadMailbox - AgentMBX mailbox of the spawning lead, when known.
+ * @returns A single Markdown line.
+ * @task T16351
+ */
+function buildWorkMessageLine(taskId: string, leadMailbox?: string): string {
+  const send = leadMailbox ? ` Send them with \`mbx_send\` to \`${leadMailbox}\`.` : '';
+  const missing = leadMailbox ? 'a mailbox of your own' : 'a lead address';
+  return `Every worker, Orca's included: questions, blockers and messages to other agents during the work go through AgentMBX, never through Orca's messages.${send} A subagent that shares its lead's mailbox identity uses the built-in message tool or returns the question in its result. Without ${missing}, put them on the task (\`cleo update ${taskId} --note "<question>"\`) and in your final report.`;
 }
 
 /** Orca transports wake notifications; the durable CLEO outbox owns its sole mailbox report. */
@@ -1987,15 +2030,29 @@ export function buildSpawnPrompt(input: BuildSpawnPromptInput): BuildSpawnPrompt
       authoredSections.push(constraintsBlock);
     }
   }
+  // T16360 — tier 0 has no Agent Coordination section, but its worker has a mailbox to claim.
+  if (tier === 0 && input.workerMailbox) {
+    authoredSections.push(buildClaimMailboxLine(input.workerMailbox, input.persistentRole));
+  }
   // Agent Coordination (T13943, D11172) — tier 1/2 agents coordinate over
   // AgentMBX; the CONDUIT subscription block it replaces could not run.
   if (tier >= 1) {
     authoredSections.push(
-      buildAgentCoordinationBlock(taskId, input.leadMailbox, input.workerMailbox),
+      buildAgentCoordinationBlock(
+        taskId,
+        input.leadMailbox,
+        input.workerMailbox,
+        input.persistentRole,
+        input.workerRecorded,
+      ),
     );
   } else if ((input.leadWorkerV1 || input.explicitLeadMailbox) && input.leadMailbox) {
     // T14429 — tier 0 stays minimal, but a lead/worker worker needs its address.
-    authoredSections.push(buildTier0LeadReportLine(taskId, input.leadMailbox));
+    authoredSections.push(
+      buildTier0LeadReportLine(taskId, input.leadMailbox, input.workerRecorded),
+    );
+  } else {
+    authoredSections.push(buildWorkMessageLine(taskId));
   }
   if (tier >= 1 && input.dashboardSummary) {
     authoredSections.push(buildDashboardContextBlock(input.dashboardSummary));
@@ -2034,6 +2091,7 @@ export function buildSpawnPrompt(input: BuildSpawnPromptInput): BuildSpawnPrompt
     );
     const leanBlock = buildLeanChangeBlock(input.leanLevel ?? 'full');
     if (leanBlock !== null) authoredSections.push(leanBlock);
+    authoredSections.push(AGENT_SCRATCH_RULE);
   }
 
   // Tier-specific content — tier 0 pointer is authored; tier 1/2 embeds

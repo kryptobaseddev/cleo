@@ -68,6 +68,7 @@ import type {
 import { ExitCode } from '@cleocode/contracts/exit-codes.js';
 import { CleoError } from '../errors.js';
 import { getLogger } from '../logger.js';
+import { PLAIN_NAME } from '../security/input-sanitization.js';
 import { formatBackupTimestamp } from './backup-sidecar.js';
 import {
   backupDocsBytes,
@@ -76,6 +77,7 @@ import {
   docsDbsOpenElsewhere,
   hasDocsBytes,
   liveDocsDbLabels,
+  readRestoreMetadata,
   restoreDocsBytes,
 } from './docs-bytes-backup.js';
 import { resolveDualScopeDbPath } from './dual-scope-db.js';
@@ -133,9 +135,6 @@ export interface StoreRestoreOptions {
 /** A project store's file sidecars, in the order SQLite reads them. */
 const SIDECARS = ['-wal', '-shm', '-journal'] as const;
 
-/** Backup ids are plain names: no separators, no traversal. */
-const BACKUP_ID = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/;
-
 /** Store-file labels a backup may carry, newest name first; all hold the same file. */
 const STORE_LABELS = ['cleo.db', 'tasks.db', 'brain.db'] as const;
 
@@ -165,7 +164,7 @@ function resolveSource(opts: StoreRestoreOptions, cleoDir: string): StoreRestore
   }
   if (opts.backupId !== undefined) {
     const id = opts.backupId;
-    if (!BACKUP_ID.test(id)) {
+    if (!PLAIN_NAME.test(id)) {
       // @sync-invariant none:input-shape a backup id is a plain name
       throw restoreError(ExitCode.INVALID_INPUT, 'E_RESTORE_SOURCE', `invalid backup id: ${id}`);
     }
@@ -182,23 +181,13 @@ function resolveSource(opts: StoreRestoreOptions, cleoDir: string): StoreRestore
     const file = STORE_LABELS.map((label) => join(dir, `${label}.${id}`)).find((p) =>
       existsSync(p),
     );
-    if (!file) {
-      // A docs-only backup (the undo of a restore onto a project with no live store).
-      if (hasDocsBytes(dir, id)) {
-        return {
-          kind: 'backup',
-          path: join(dir, `${DOCS_BYTES_SIDECAR_LABEL}.${id}`),
-          backupId: id,
-        };
-      }
-      // @sync-invariant none:input-shape the backup holds no store file
-      throw restoreError(
-        ExitCode.NOT_FOUND,
-        'E_RESTORE_SOURCE',
-        `backup ${id} holds no store file (${STORE_LABELS.map((l) => `${l}.${id}`).join(', ')})`,
-      );
-    }
-    return { kind: 'backup', path: file, backupId: id };
+    // Keep the metadata as the source of an incomplete backup for a diagnostic dry run.
+    const path =
+      file ??
+      (hasDocsBytes(dir, id)
+        ? join(dir, `${DOCS_BYTES_SIDECAR_LABEL}.${id}`)
+        : join(dir, `${id}.meta.json`));
+    return { kind: 'backup', path, backupId: id };
   }
   const named = resolve(opts.cwd, String(opts.snapshot));
   if (!existsSync(named) || !statSync(named).isFile()) {
@@ -509,6 +498,7 @@ function restoreDocsOnly(
   source: StoreRestoreSource,
   target: string,
   backupId: string,
+  captureWarnings: string[],
 ): StoreRestoreResult {
   const base = {
     scope: 'project' as const,
@@ -518,7 +508,14 @@ function restoreDocsOnly(
     kept: null,
     removedSidecars: [],
   };
-  if (opts.dryRun === true) return { ...base, dryRun: true, restored: false, undo: null };
+  if (opts.dryRun === true)
+    return {
+      ...base,
+      dryRun: true,
+      restored: false,
+      undo: null,
+      ...(captureWarnings.length > 0 ? { partial: true, warnings: captureWarnings } : {}),
+    };
   assertRestoreTargetConfirmed(opts.projectRoot, {
     cwd: opts.cwd,
     confirmOwnerStore: opts.confirmOwnerStore,
@@ -540,7 +537,7 @@ function restoreDocsOnly(
   }
   const docsBytes = restoreDocsBytes(cleoDir, sqliteDir, backupId);
   const warnings = [
-    ...docsBytesMetaWarnings(sqliteDir, backupId),
+    ...captureWarnings,
     ...(docsBytes?.failed.map((f) => `docs bytes not restored: ${f}`) ?? []),
   ];
   return {
@@ -589,12 +586,49 @@ export async function restoreStoreSnapshot(opts: StoreRestoreOptions): Promise<S
       : resolveDualScopeDbPath('global');
   const cleoDir = dirname(target);
   const source = resolveSource(opts, cleoDir);
-  if (
-    scope === 'project' &&
-    source.backupId !== null &&
-    basename(source.path).startsWith(`${DOCS_BYTES_SIDECAR_LABEL}.`)
-  ) {
-    return restoreDocsOnly(opts, source, target, source.backupId);
+  let captureWarnings: string[] = [];
+  if (source.backupId !== null) {
+    const id = source.backupId;
+    const meta = readRestoreMetadata(dirname(source.path), id);
+    if (!meta) {
+      // @sync-invariant none:local-only invalid local backup metadata, no files placed
+      throw restoreError(
+        ExitCode.FILE_ERROR,
+        'E_RESTORE_SOURCE',
+        `invalid backup metadata for ${id}`,
+      );
+    }
+    const docsOnly = basename(source.path) === `${DOCS_BYTES_SIDECAR_LABEL}.${id}`;
+    const undo =
+      docsOnly &&
+      scope === 'project' &&
+      id.startsWith('pre-restore-') &&
+      meta.type === 'pre-restore' &&
+      meta.files.length === 0;
+    const errors = meta.captureErrors ?? [];
+    const storeFailed = errors.some((e) => STORE_LABELS.some((label) => label === e.target));
+    const storeMissing = !undo && (docsOnly || basename(source.path) === `${id}.meta.json`);
+    captureWarnings = errors.map(({ target, error }) => `${target} was not captured: ${error}`);
+    if (storeMissing && !storeFailed) captureWarnings.push(`cleo.db is missing from backup ${id}`);
+    if (scope === 'project') {
+      captureWarnings.push(...docsBytesMetaWarnings(dirname(source.path), id, meta));
+    }
+    if (storeMissing || storeFailed) {
+      return {
+        scope,
+        target,
+        source,
+        dryRun: opts.dryRun === true,
+        restored: false,
+        partial: true,
+        warnings: captureWarnings,
+        verification: { integrity: 'not checked: incomplete backup', tasks: 0, sizeBytes: 0 },
+        kept: null,
+        removedSidecars: [],
+        undo: null,
+      };
+    }
+    if (undo) return restoreDocsOnly(opts, source, target, id, captureWarnings);
   }
   const live = existsSync(target) ? realpathSync(target) : target;
   if ([live, ...SIDECARS.map((x) => live + x)].includes(source.path)) {
@@ -610,6 +644,7 @@ export async function restoreStoreSnapshot(opts: StoreRestoreOptions): Promise<S
       target,
       source,
       verification: verifySnapshot(source.path, scope),
+      ...(captureWarnings.length > 0 ? { partial: true, warnings: captureWarnings } : {}),
       kept: null,
       removedSidecars: [],
       undo: null,
@@ -691,9 +726,7 @@ export async function restoreStoreSnapshot(opts: StoreRestoreOptions): Promise<S
     );
     const docsBytes = docsFrom !== null ? restoreDocsBytes(cleoDir, sqliteDir, docsFrom) : null;
     const warnings = [
-      ...(scope === 'project' && source.backupId !== null
-        ? docsBytesMetaWarnings(sqliteDir, source.backupId)
-        : []),
+      ...captureWarnings,
       ...(docsBytes?.failed.map((f) => `docs bytes not restored: ${f}`) ?? []),
     ];
     if (warnings.length > 0) {

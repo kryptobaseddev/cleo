@@ -27,11 +27,13 @@ import { type EngineResult, engineError, engineSuccess } from '../engine-result.
 import { cleoErrorToEngineResult } from '../errors-to-engine.js';
 import { predictImpact } from '../intelligence/impact.js';
 import type { ImpactReport } from '../intelligence/types.js';
+import type { TransactionAccessor } from '../store/data-accessor.js';
 import { getTaskAccessor } from '../store/data-accessor.js';
 import { boundedStoreWriteFailure } from '../store/db-helpers.js';
-import { runWithWriteActorOp } from '../store/sync/write-actor.js';
+import { runAsReopen, runWithWriteActorOp } from '../store/sync/write-actor.js';
 import type { SqliteWorkGraphContainmentQueryService } from '../workgraph/containment.js';
 import { canCancel } from './cancel-ops.js';
+import { doneAncestors } from './child-disposition.js';
 import { discoverRelated, suggestRelated } from './relates.js';
 import { coreTaskAnalyze } from './task-analyze.js';
 import { coreTaskBlockers } from './task-blockers.js';
@@ -344,7 +346,7 @@ export async function coreTaskCancel(
   // T14217: the children and the parent commit together or not at all, so a
   // failed parent write can never leave cancelled or moved children under a
   // live parent.
-  await accessor.transaction(async (tx) => {
+  const persist = async (tx: TransactionAccessor): Promise<void> => {
     for (const descendant of descendantsToCancel) await tx.upsertSingleTask(descendant);
     if (childStrategy === 'reparent' && params?.reparentTo) {
       // T11811: move each direct child under the target parent via
@@ -357,7 +359,19 @@ export async function coreTaskCancel(
     }
     if (largeSubtreeWaiver) await tx.appendLog(largeSubtreeWaiver);
     await tx.upsertSingleTask(task);
-  });
+  };
+  // T16357: a move reopens the done ancestors on both sides, which sync keeps
+  // only under a reopen's name.
+  const target =
+    childStrategy === 'reparent' && affectedTasks.length > 0 && params?.reparentTo
+      ? await accessor.loadSingleTask(params.reparentTo)
+      : null;
+  const reopened = target
+    ? [...(await doneAncestors(accessor, target)), ...(await accessor.getAncestorChain(taskId))]
+    : [];
+  await runAsReopen(reopened.some((t) => t.status === 'done') ? ['done'] : [], () =>
+    accessor.transaction(persist),
+  );
 
   const { releaseTaskWorktrees } = await import('../worktree/prune.js');
   const worktreeRelease: DisposeWorktreeResult[] = [];

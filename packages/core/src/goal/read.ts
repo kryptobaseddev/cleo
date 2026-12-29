@@ -5,11 +5,12 @@
  * @task T16332
  */
 
-import { lstatSync, readdirSync, readFileSync, realpathSync } from 'node:fs';
-import { isAbsolute, join } from 'node:path';
-import type { EngineResult } from '@cleocode/contracts';
+import { lstatSync, readdirSync, realpathSync } from 'node:fs';
+import { join } from 'node:path';
+import type { EngineResult, GoalDraftEntry, GoalStatusReport } from '@cleocode/contracts';
 import { engineError, engineSuccess } from '@cleocode/contracts/engine-result.js';
 import { ExitCode } from '@cleocode/contracts/exit-codes.js';
+import { GOAL_RUN_STATES, GOAL_RUNTIME_SCHEMA_VERSION } from '@cleocode/contracts/goal-runtime.js';
 import type {
   GoalDraftShowResult,
   GoalListParams,
@@ -18,54 +19,65 @@ import type {
   GoalStatusResult,
 } from '@cleocode/contracts/operations/goal';
 import { getProjectRoot } from '../paths.js';
-import { projectGoalReader } from './runtime.js';
-import { draftedGoals, goalContractPath, goalStatus } from './status.js';
+import { draftDirectories, isStoredDraft, readDraft } from './draft-paths.js';
+import { GOAL_PACKAGE, projectGoalReader } from './runtime.js';
+import { draftedGoals, goalStatus } from './status.js';
+
+/**
+ * A failed read as a host gets it. The cause can name a path of the host or quote
+ * a file or program output, so only `cleo goal status` on the host shows it.
+ */
+function refusal(
+  code = 'E_VALIDATION',
+  exitCode: number = ExitCode.VALIDATION_ERROR,
+): EngineResult<never> {
+  // @sync-invariant none:input-shape this project's goals cannot be read; nothing is written
+  return engineError(code, "This project's goals cannot be read", {
+    exitCode,
+    fix: `On the host, run cleo goal status. If that works, install ${GOAL_PACKAGE}@latest there and unset OCGOAL_CLEO_BIN`,
+  });
+}
+
+/** {@link goalStatus} without the cause of a failure. */
+async function readStatus(
+  opts: Parameters<typeof goalStatus>[0],
+): Promise<EngineResult<GoalStatusReport>> {
+  const status = await goalStatus(opts);
+  return status.success ? status : refusal(status.error.code, status.error.exitCode);
+}
 
 const PROJECT_LIMIT = 25;
 const goalId = /^[a-z0-9][a-z0-9-]*$/;
-// The runtime also reads projects created by other harnesses. Reject unknown state text.
-const liveStates = new Set([
-  'running',
-  'waiting',
-  'verifying',
-  'paused',
-  'blocked',
-  'needs_review',
-  'budget_limited',
-  'backstop_limited',
-]);
 
-// Enumerate names only. The installed goal runtime owns state and precedence across layouts.
-function projectFolders(root: string) {
-  const config = join(root, '.cleo/goal-store.json');
-  let active = '.cleo/goals';
-  if (lstatSync(config, { throwIfNoEntry: false })) {
-    if (realpathSync(config) !== config) throw Error('Linked goal settings');
-    const settings = JSON.parse(readFileSync(config, 'utf8'));
-    if (settings.goalsDir !== undefined) active = settings.goalsDir.trim();
-  }
-  if (
-    !active ||
-    isAbsolute(active) ||
-    active.split(/[\\/]/).some((s) => ['..', '.git', 'node_modules'].includes(s))
-  )
-    throw Error('Invalid goal store');
-  const folders = new Map<string, string>();
-  for (const dir of new Set([join(root, active), join(root, '.opencode/goals')])) {
+/** Check paths before the runtime reads them. A current draft shadows a legacy run. */
+async function projectFolders(root: string) {
+  const folders = new Map<string, 'draft' | 'run' | 'linked'>();
+  for (const dir of new Set(await draftDirectories(root))) {
     if (!lstatSync(dir, { throwIfNoEntry: false })) continue;
     if (dir === root || realpathSync(dir) !== dir) throw Error('Linked goal store');
     for (const item of readdirSync(dir, { withFileTypes: true })) {
-      if (item.isSymbolicLink()) throw Error('Linked goal directory');
-      if (!item.isDirectory() || !goalId.test(item.name)) continue;
-      const folder = join(dir, item.name);
-      const files = readdirSync(folder, { withFileTypes: true });
+      if (!goalId.test(item.name) || folders.has(item.name)) continue;
+      if (item.isSymbolicLink()) {
+        folders.set(item.name, 'linked');
+        continue;
+      }
+      if (!item.isDirectory()) continue;
+      const files = readdirSync(join(dir, item.name), { withFileTypes: true });
       if (files.some((file) => file.isSymbolicLink())) throw Error('Linked goal file');
-      // A draft has no live run. Asking for its status would also search the archive.
-      if (!folders.has(item.name) && files.some((file) => file.name === 'run.json'))
-        folders.set(item.name, folder);
+      if (files.some((file) => file.name === 'run.json')) folders.set(item.name, 'run');
+      else if (files.some((file) => file.name === 'goal.yaml')) folders.set(item.name, 'draft');
     }
   }
   return folders;
+}
+
+async function goalTitle(root: string, slug: string, title: unknown) {
+  if (!title && (await isStoredDraft(root, slug))) {
+    const { parse } = await import('yaml');
+    title = parse(await readDraft(root, slug))?.title;
+  }
+  const chars = [...(typeof title === 'string' ? title.replace(/\p{Cc}/gu, ' ').trim() : '')];
+  return chars.length > 80 ? chars.slice(0, 79).join('') + '…' : chars.join('') || slug;
 }
 
 // A project read must never start a CLI or ask the host session for its task rollup.
@@ -90,8 +102,34 @@ export async function listProjectGoals(
   if (opts.slug !== undefined && !goalId.test(opts.slug)) return missing();
   try {
     const root = realpathSync(opts.projectRoot ?? getProjectRoot());
-    const folders = projectFolders(root);
-    if (opts.slug !== undefined && !folders.has(opts.slug)) return missing();
+    const folders = await projectFolders(root);
+    const goals: GoalListResult['goals'] = [];
+    if (opts.slug !== undefined) {
+      const kind = folders.get(opts.slug);
+      if (!kind || kind === 'linked') return missing();
+      if (kind === 'draft') {
+        goals.push({
+          slug: opts.slug,
+          title: await goalTitle(root, opts.slug, null),
+          state: 'draft',
+          progress: null,
+          agent: null,
+          harness: null,
+        });
+        return engineSuccess<GoalListResult>({
+          view: 'project',
+          total: 1,
+          truncated: false,
+          goals,
+        });
+      }
+    }
+    const runs =
+      opts.slug === undefined
+        ? [...folders.keys()].filter((slug) => folders.get(slug) === 'run').sort()
+        : [opts.slug];
+    if (!runs.length)
+      return engineSuccess<GoalListResult>({ view: 'project', total: 0, truncated: false, goals });
     const read = await projectGoalReader(opts.env);
     if (!read)
       return engineError(
@@ -99,36 +137,50 @@ export async function listProjectGoals(
         'Project goals require the in-process goal runtime',
         { exitCode: ExitCode.DEPENDENCY_ERROR },
       );
-    const live = await read(root, { env: {}, cleo: skipRollup });
-    if (live.schemaVersion !== 1) throw Error('Incompatible goal runtime');
-    const goals: GoalListResult['goals'] = [];
+    // The aggregate reader scans all runs. Avoid linked folders and keep individual
+    // states available when one broken run prevents the optional progress read.
+    const live = [...folders.values()].includes('linked')
+      ? null
+      : await read(root, { env: {}, cleo: skipRollup }).catch(() => null);
+    if (live && live.schemaVersion !== GOAL_RUNTIME_SCHEMA_VERSION) return refusal();
     let total = 0;
-    for (const slug of opts.slug === undefined ? [...folders.keys()].sort() : [opts.slug]) {
-      const row = await read(root, { slug, env: {} });
-      if (row.schema !== 'open-goal.status/v1' || row.slug !== slug)
-        throw Error('Inconsistent goal status');
-      if (row.state === 'finished') continue;
-      if (row.state !== 'live' || !row.status || !liveStates.has(row.status) || !row.runId)
-        throw Error('Invalid run state');
+    for (const slug of runs) {
+      const row = await read(root, { slug, env: {} }).catch(() => null);
+      if (
+        !row ||
+        row.schema !== 'open-goal.status/v1' ||
+        row.slug !== slug ||
+        !row.runId ||
+        !row.status ||
+        row.status === 'draft' ||
+        !GOAL_RUN_STATES.includes(row.status) ||
+        (row.state !== 'live' && row.state !== 'finished')
+      ) {
+        if (runs.length === 1)
+          return engineError('E_GOAL_RUNTIME_FAILED', 'Cannot read goal ' + slug, {
+            exitCode: ExitCode.DEPENDENCY_ERROR,
+          });
+        total++;
+        if (goals.length < PROJECT_LIMIT)
+          goals.push({
+            slug,
+            title: slug,
+            state: 'unreadable',
+            progress: null,
+            harness: null,
+            agent: null,
+          });
+        continue;
+      }
+      if (row.state === 'finished' && opts.slug === undefined) continue;
       total++;
       if (goals.length >= PROJECT_LIMIT) continue;
       const selected =
-        live.goal === slug && live.runId === row.runId && live.updatedAt === row.updatedAt;
-      let title = selected ? live.title : null;
-      if (!title) {
-        const path = join(folders.get(slug)!, 'goal.yaml');
-        if (lstatSync(path, { throwIfNoEntry: false })) {
-          const { parse } = await import('yaml');
-          title = parse(readFileSync(path, 'utf8'))?.title;
-        }
-      }
+        live?.goal === slug && live.runId === row.runId && live.updatedAt === row.updatedAt;
       const agent = row.provenance?.agent;
       goals.push({
         slug,
-        title:
-          typeof title === 'string' && title.length <= 80 && !/[\\/\r\n|;$&]/.test(title)
-            ? title
-            : slug,
+        title: await goalTitle(root, slug, selected ? live.title : null).catch(() => slug),
         state: row.status,
         progress: selected ? { proven: live.proven, total: live.total } : null,
         harness:
@@ -157,11 +209,12 @@ export async function listProjectGoals(
 /**
  * {@link goalStatus} for a host: only the fields the contract lists. Left out are
  * each criterion's `detail` and the verdict's `lines`, which can quote check output,
- * and whatever else the runtime reports, such as the harness session a run is bound
- * to. `cleo goal status` keeps them all.
+ * the id of the harness session a run is bound to, why a draft cannot be read (it can
+ * name a path or quote the file), and whatever else the runtime reports.
+ * `cleo goal status` keeps them all.
  *
  * @param opts - Project root, a task to filter by, and the environment.
- * @returns The report, or the runtime's refusal.
+ * @returns The report, or a refusal without its cause.
  */
 export async function hostedGoalStatus(
   opts: {
@@ -170,9 +223,13 @@ export async function hostedGoalStatus(
     env?: Readonly<Record<string, string | undefined>>;
   } = {},
 ): Promise<EngineResult<GoalStatusResult>> {
-  const status = await goalStatus(opts);
+  const status = await readStatus(opts);
   if (!status.success) return status;
-  const { live, ...report } = status.data;
+  const { live, ...rest } = status.data;
+  const report = {
+    ...rest,
+    goals: rest.goals.map((g) => (g.problem ? { ...g, problem: 'goal.yaml cannot be read' } : g)),
+  };
   if (!live) return engineSuccess({ ...report, live });
   return engineSuccess({
     ...report,
@@ -183,6 +240,18 @@ export async function hostedGoalStatus(
       title: live.title,
       status: live.status,
       harness: live.harness,
+      bound: live.bound && {
+        harness: live.bound.harness,
+        stops: live.bound.stops,
+        seen: live.bound.seen,
+      },
+      recovery: live.recovery && {
+        reason: live.recovery.reason,
+        since: live.recovery.since,
+        note: live.recovery.note,
+        resume: live.recovery.resume,
+        abort: live.recovery.abort,
+      },
       refusal: live.refusal,
       priority: live.priority,
       turn: live.turn,
@@ -213,7 +282,7 @@ const ENDED: readonly string[] = ['complete', 'failed', 'aborted', 'superseded']
  * each criterion's state and the first one still open.
  *
  * @param opts - Project root, a task to filter by, and the environment.
- * @returns The progress, or the runtime's refusal.
+ * @returns The progress, or a refusal without its cause.
  */
 export async function goalProgress(
   opts: {
@@ -222,9 +291,9 @@ export async function goalProgress(
     env?: Readonly<Record<string, string | undefined>>;
   } = {},
 ): Promise<EngineResult<GoalProgressResult>> {
-  const status = await goalStatus(opts);
+  const status = await readStatus(opts);
   if (!status.success) return status;
-  const { runtime, live, goals } = status.data;
+  const { runtime, live, goals, continuationWarning } = status.data;
   if (!live?.goal) return engineSuccess({ runtime, run: null });
   const open = ENDED.includes(live.status)
     ? undefined
@@ -254,14 +323,16 @@ export async function goalProgress(
       blocker: live.blocker?.reason ?? null,
       updatedAt: live.updatedAt,
     },
+    ...(continuationWarning !== undefined ? { continuationWarning } : {}),
   });
 }
 
 /**
  * One drafted goal's contract, by slug.
  *
- * The slug is matched against the goal directories, never joined into a path,
- * and a `goal.yaml` linked from outside `.opencode/goals` is not read.
+ * Drafts are looked up as goal start does. The slug is matched against the goal
+ * directories before it becomes part of a path, and a `goal.yaml` that links to a
+ * file outside the goal stores is not read.
  *
  * @param opts - The slug and the project root.
  * @returns The contract with its lock and issues, or `E_NOT_FOUND`.
@@ -271,9 +342,15 @@ export async function goalDraftShow(opts: {
   projectRoot?: string;
 }): Promise<EngineResult<GoalDraftShowResult>> {
   const root = realpathSync(opts.projectRoot ?? getProjectRoot());
-  const entry = (await draftedGoals(root)).find((g) => g.slug === opts.slug);
-  const path = entry && goalContractPath(root, entry.slug);
-  if (!entry || !path) {
+  let entry: GoalDraftEntry | undefined;
+  let text: string | undefined;
+  try {
+    entry = (await draftedGoals(root)).find((g) => g.slug === opts.slug);
+    if (entry && (await isStoredDraft(root, entry.slug))) text = await readDraft(root, entry.slug);
+  } catch {
+    return refusal();
+  }
+  if (!entry || text === undefined) {
     // @sync-invariant none:input-shape no drafted goal has this slug; nothing is written
     return engineError('E_NOT_FOUND', `No drafted goal named '${opts.slug}'`, {
       exitCode: ExitCode.NOT_FOUND,
@@ -281,7 +358,7 @@ export async function goalDraftShow(opts: {
     });
   }
   const { parseContract } = await import('./contract/parse.js');
-  const { contract, issues, lock } = parseContract(readFileSync(path, 'utf8'), {
+  const { contract, issues, lock } = parseContract(text, {
     slug: entry.slug,
     projectRoot: root,
   });
