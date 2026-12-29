@@ -16,6 +16,7 @@ import {
   provider,
   root,
   shell,
+  until,
   useSharedConversation,
 } from './helpers/start-race.js';
 
@@ -113,7 +114,7 @@ describe('a worker that starts by name only in the lead’s conversation', () =>
         "say packet cleo review packet local --task T7001 --field /data/packetSha256; tr -d '\"\\n' <packet.json >packet",
         'say verdict env CLEO_SESSION_ID=$R CLEO_AGENT_ID=reviewer cleo review verdict local --task T7001 --ac AC1 --met --reason "It does" --packet "$(cat packet)"',
         '(nohup /bin/sh detached.sh >/dev/null 2>&1 &)',
-        'while [ ! -e script.done ]; do sleep 0.1; done; touch ready; while [ ! -e stop ]; do sleep 0.1; done',
+        `${until('script.done')}; touch ready; ${until('stop')}`,
         'cleo update T7000 --note last',
       ].join('\n'),
     );

@@ -2,7 +2,7 @@
  * Shared set-up of the start-race suites (T15876): real CLI processes on one throwaway store.
  * The suites are split so that no file dominates a CI shard (T16073).
  */
-import { spawn, spawnSync } from 'node:child_process';
+import { spawnSync } from 'node:child_process';
 import { once } from 'node:events';
 import {
   existsSync,
@@ -24,12 +24,13 @@ import { bindTerminalToSession } from '@cleocode/core/store/session-store';
 import { closeAllDatabases, getNativeTasksDb } from '@cleocode/core/store/sqlite';
 import { formatProjectManifest } from '@cleocode/paths';
 import { afterEach, beforeEach, expect, vi } from 'vitest';
+import { endGroups, guardGroups, spawnGroup } from './process-groups.js';
 
 export const PACKAGE = join(import.meta.dirname, '../../../..');
 export const CLI = join(PACKAGE, 'dist/cli/index.js');
 export const PROJECT = 'start-race';
 /** Below init, so the harness running this suite is no ancestor of the CLI. */
-export const NEUTRAL = `/bin/sh -c 'while kill -0 "$0" 2>/dev/null; do sleep 0.01; done; "$@" 3>&-; echo $? >&3' $$ "$@" &`;
+export const NEUTRAL = `/bin/sh -c 'n=0; while kill -0 "$0" 2>/dev/null; do [ $((n+=1)) -gt 6000 ] && exit 124; sleep 0.01; done; "$@" 3>&-; echo $? >&3' $$ "$@" &`;
 export let root: string;
 
 /** One `cleo` command as agent `lead` of one Claude conversation, on throwaway homes only. */
@@ -38,7 +39,7 @@ export const cleo = (...args: string[]) => run([process.execPath, CLI, ...args])
 /** `argv` as one caller; `caller` overrides the conversation, agent and session it inherits. */
 export async function run(argv: string[], caller: NodeJS.ProcessEnv = {}, stdin = '') {
   const home = join(root, 'home');
-  const child = spawn('/bin/sh', ['-c', NEUTRAL, 'neutral', ...argv], {
+  const child = spawnGroup('/bin/sh', ['-c', NEUTRAL, 'neutral', ...argv], {
     cwd: root,
     env: {
       PATH: process.env['PATH'],
@@ -125,6 +126,7 @@ export async function crash(id: string, taskId: string) {
 export function useRaceProject(): void {
   beforeEach(async () => {
     root = realpathSync(mkdtempSync(join(tmpdir(), 'cleo-start-race-')));
+    guardGroups(`${root}.groups`);
     expect(spawnSync('git', ['init', '--quiet'], { cwd: root }).status).toBe(0);
     mkdirSync(join(root, '.cleo'));
     mkdirSync(join(root, 'home'));
@@ -143,6 +145,7 @@ export function useRaceProject(): void {
   });
 
   afterEach(async () => {
+    endGroups();
     await awaitBackgroundOps();
     await closeAllDatabases();
     vi.unstubAllEnvs();
@@ -274,10 +277,12 @@ export async function unattended(text: string) {
   const home = join(root, 'home');
   const env = { PATH: `${root}/bin:${process.env['PATH']}`, HOME: home, CLEO_HOME: home };
   const off = { CLEO_DAEMON_DISABLE: '1', CLEO_DISABLE_AUTO_SYNC: '1', CLEO_WARM: '0' };
-  spawnSync('/bin/sh', ['-c', '(nohup /bin/sh job.sh >/dev/null 2>&1 &)'], {
+  const start = spawnGroup('/bin/sh', ['-c', '(nohup /bin/sh job.sh >/dev/null 2>&1 &)'], {
     cwd: root,
     env: { ...env, ...off },
+    stdio: 'ignore',
   });
+  await once(start, 'close');
   const code = () => {
     const file = join(root, 'job.code');
     return existsSync(file) ? readFileSync(file, 'utf8').trim() : '';
@@ -303,8 +308,9 @@ export function useSharedConversation(): void {
 
 /** The lead as it named itself under v2026.12.19 (T16097). */
 export const named = { CLEO_AGENT_ID: 'lead' };
-/** Shell text that waits for a file. */
-export const until = (name: string) => `while [ ! -e ${name} ]; do sleep 0.1; done`;
+/** Shell text that waits for a file (`-s`: with content), for longer than any test may take. */
+export const until = (name: string, is = '-e') =>
+  `n=0; while [ ! ${is} ${name} ]; do [ $((n+=1)) -gt 3000 ] && exit 124; sleep 0.1; done`;
 /** Waits until a program wrote a file. */
 export const seen = (name: string) =>
   vi.waitFor(() => expect(existsSync(join(root, name))).toBe(true), 60_000);
