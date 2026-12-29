@@ -136,9 +136,10 @@ describe('spawned worker sessions are retired with their worker (T14690)', () =>
     };
 
     beforeEach(async () => {
+      // Not `active`: seedTasks gives such a task a claim of the bound test session (T14268).
       await seedTasks(env.accessor, [
-        { id: 'T2', title: 'Work', type: 'task', status: 'active', priority: 'medium' },
-        { id: 'T3', title: 'Other', type: 'task', status: 'active', priority: 'medium' },
+        { id: 'T2', title: 'Work', type: 'task', status: 'pending', priority: 'medium' },
+        { id: 'T3', title: 'Other', type: 'task', status: 'pending', priority: 'medium' },
       ]);
       await seed(LEAD, now);
       await seed(WORKER, now, LEAD);

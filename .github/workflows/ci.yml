@@ -2425,7 +2425,7 @@ jobs:
   unit-tests-macos:
     name: macOS Unit Tests (shard ${{ matrix.shard }})
     needs: [ biome, changes, build-macos ]
-    if: needs.changes.outputs.code == 'true' && needs.changes.outputs.version_only != 'true' && contains(fromJson(needs.changes.outputs.build_os), 'macos-latest')
+    if: needs.changes.outputs.code == 'true' && needs.changes.outputs.version_only != 'true' && needs.changes.outputs.draft != 'true' && contains(fromJson(needs.changes.outputs.build_os), 'macos-latest')
     runs-on: ${{ matrix.os }}
     timeout-minutes: *unit-test-timeout
     strategy:
@@ -3125,7 +3125,7 @@ jobs:
 
   stop-failed-main-late:
     name: Stop a failed main run (slow jobs)
-    needs: [ continuity-gate, warm-prebuild, warm-pack, warm-benchmark, cleo-supervisor-smoke-gate, release-pipeline-matrix-gate, build-macos, unit-tests-macos ]
+    needs: [ continuity-parts, continuity-gate, warm-prebuild, warm-pack, warm-benchmark, cleo-supervisor-smoke-gate, release-pipeline-matrix-gate, build-macos, unit-tests-macos ]
     if: failure() && github.event_name == 'push' && github.ref == 'refs/heads/main' && github.run_attempt == '1'
     runs-on: ubuntu-latest
     timeout-minutes: 5
@@ -3155,6 +3155,7 @@ jobs:
       - repo-lints
       - contracts-dep-lint
       - post-build-checks
+      - continuity-parts
       - continuity-gate
       - changeset-lint
       - typecheck

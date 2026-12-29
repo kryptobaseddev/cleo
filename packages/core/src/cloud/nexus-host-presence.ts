@@ -35,7 +35,7 @@
 import { readFileSync, statSync } from 'node:fs';
 import type { AgentLifetime } from '@cleocode/contracts';
 import { NEXUS_DEFAULT_API_URL } from '@cleocode/contracts/nexus-account.js';
-import { AGENT_TASK_ID } from '@cleocode/contracts/operations/orchestrate.js';
+import { TASK_ID_REGEX } from '@cleocode/contracts/task-id.js';
 import { conduitFetch } from '../conduit/cloud-endpoint.js';
 
 /** Cadence of a presence post. */
@@ -113,7 +113,7 @@ export function buildHostPresenceBody(
       status: a.status,
       ...(a.lifetime ? { lifetime: a.lifetime } : {}),
       ...(a.role && ROLE.test(a.role) ? { role: a.role } : {}),
-      ...(a.task && AGENT_TASK_ID.test(a.task) ? { task: a.task } : {}),
+      ...(a.task && TASK_ID_REGEX.test(a.task) ? { task: a.task } : {}),
       ttl_seconds: ttlSeconds,
     });
     if (out.length === HOST_PRESENCE_MAX_AGENTS) break;

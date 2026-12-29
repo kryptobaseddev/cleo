@@ -100,10 +100,11 @@ describe('gh#1362 / T14103 — CI concurrency', () => {
     // own fail-fast or, for `changes`, by everything that needs it.
     const advisory = ['forge-ts-check', 'flaky-quarantine-budget', 'core-bundle-budget'];
     const watched = stops.flatMap((id) => jobs[id].needs);
+    // T16428: `stop-red-types` is a stop job of pull requests; it never runs on main.
+    const notWatched = [...stops, 'stop-red-types', ...advisory, 'changes', 'unit-tests'];
+    expect(jobs['stop-red-types'].if).toContain("github.event_name == 'pull_request'");
     expect([...watched].sort()).toEqual(
-      jobs.ci.needs
-        .filter((id) => ![...stops, ...advisory, 'changes', 'unit-tests'].includes(id))
-        .sort(),
+      jobs.ci.needs.filter((id) => !notWatched.includes(id)).sort(),
     );
   });
 

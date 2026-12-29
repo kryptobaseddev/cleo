@@ -32,7 +32,7 @@ import type {
   WorkerMailReport,
 } from '@cleocode/contracts';
 import { ExitCode } from '@cleocode/contracts/exit-codes.js';
-import { AGENT_TASK_ID } from '@cleocode/contracts/operations/orchestrate.js';
+import { TASK_ID_REGEX } from '@cleocode/contracts/task-id.js';
 import type { TaskV1Meta } from '@cleocode/contracts/task-v1.js';
 import { loadConfig, setConfigValue } from '../config.js';
 import { CleoError } from '../errors.js';
@@ -1856,7 +1856,7 @@ export async function workerMailReport(
                 mailbox: {
                   lifetime: start.role ? ('persistent' as const) : ('ephemeral' as const),
                   role: start.role ?? 'worker',
-                  ...(AGENT_TASK_ID.test(taskId) ? { task: taskId } : {}),
+                  ...(TASK_ID_REGEX.test(taskId) ? { task: taskId } : {}),
                 },
               }
             : {}),

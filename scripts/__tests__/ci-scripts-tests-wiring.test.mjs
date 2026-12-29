@@ -193,12 +193,15 @@ describe('T14368 — the built-CLI gates restore the shared build, never rebuild
     }
   });
 
-  it('runs wherever `build` runs, which no longer requires a code change', () => {
-    // T14385 added the draft skip to both; neither is gated on `code`.
+  it('runs wherever `build` runs, except on a session draft, without requiring a code change', () => {
+    // T14385 added the draft skip to both; neither is gated on `code`. T16428: a draft
+    // that changes session reads needs the build for its scenarios, not these gates.
     expect(workflow.jobs.build.if).toBe(
+      "needs.changes.outputs.version_only != 'true' && (needs.changes.outputs.draft != 'true' || needs.changes.outputs.session_draft == 'true')",
+    );
+    expect(job.if).toBe(
       "needs.changes.outputs.version_only != 'true' && needs.changes.outputs.draft != 'true'",
     );
-    expect(job.if).toBe(workflow.jobs.build.if);
     expect(workflow.jobs.ci.needs).toContain('post-build-checks');
   });
 
