@@ -1251,7 +1251,7 @@ const USAGE =
   '       cleo hook stop [--provider claude-code|codex|kimi|antigravity] < stop-input.json\n' +
   '       cleo hook session-end [--provider claude-code]\n' +
   '       cleo hook subagent-start [--provider claude-code] < subagent-start-input.json\n' +
-  '       cleo hook side-file [--provider claude-code] < pre-tool-use-input.json\n';
+  '       cleo hook side-file [--provider claude-code|codex|kimi|opencode] < pre-tool-use-input.json\n';
 
 /**
  * `cleo hook subagent-start` (T13667): the lean rules for harness-spawned
@@ -1281,12 +1281,14 @@ async function runSubagentStart(rest: readonly string[], io: HookIo): Promise<nu
  */
 async function runSideFile(rest: readonly string[], io: HookIo): Promise<number> {
   const entry = await import('./side-file-entry.js');
-  if (!entry.SIDE_FILE_PROVIDERS.some((p) => p === providerArg(rest))) {
+  const value = providerArg(rest);
+  const provider = entry.SIDE_FILE_PROVIDERS.find((p) => p === value);
+  if (provider === undefined) {
     io.writeStderr(USAGE);
     return 1;
   }
   try {
-    const answer = await entry.sideFileHook(await io.readStdin(), io.env, io.cwd);
+    const answer = await entry.sideFileHook(provider, await io.readStdin(), io.env, io.cwd);
     if (answer !== '') io.writeStdout(answer);
   } catch (err) {
     io.writeStderr(

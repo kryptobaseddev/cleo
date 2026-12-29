@@ -551,6 +551,64 @@ describe('syncOpencodeHeavyCommandPlugin', () => {
     expect(calls()).toBe(1);
   });
 
+  it('refuses a side file CLEO has stored, on both majors, and passes on names a person gives (T16578)', async () => {
+    const project = join(dir, 'project');
+    syncOpencodeHeavyCommandPlugin(project, 'rewrite');
+    const mjs = join(dir, 'plugin-side-file.mjs');
+    copyFileSync(join(project, '.opencode', 'plugins', OPENCODE_HEAVY_COMMAND_PLUGIN), mjs);
+    const seen = join(dir, 'seen');
+    process.env.PATH = `${bin}:/usr/bin:/bin`;
+    type V1 = Record<string, (input: object, output: object) => Promise<void>>;
+    type Hook = (event: object) => Promise<void>;
+    const mod = (await import(pathToFileURL(mjs).href)) as {
+      default: {
+        server: (ctx: { directory: string }) => Promise<V1>;
+        setup: (ctx: object) => Promise<void>;
+      };
+    };
+    const v1 = await mod.default.server({ directory: project });
+    const v2 = new Map<string, Hook>();
+    const register = { hook: async (name: string, hook: Hook) => void v2.set(name, hook) };
+    await mod.default.setup({
+      location: { directory: project },
+      tool: register,
+      session: register,
+    });
+    const args = { filePath: 'RESUME.md', content: 'state' };
+    const first = (tool: string, input: object) =>
+      v1['tool.execute.before']?.({ tool, sessionID: 's1', callID: 'c' }, { args: input });
+    const second = (tool: string, input: object) =>
+      v2.get('execute.before')?.({ tool, sessionID: 's1', id: 'c', input });
+
+    fakeCleo(`cat >> "${seen}"\necho '{"refuse":"stored as sr-1"}'`);
+    for (const run of [first, second]) {
+      await expect(run('write', args)).rejects.toThrow('stored as sr-1');
+      await expect(run('bash', { command: 'echo x > RESUME.md' })).rejects.toThrow(
+        'stored as sr-1',
+      );
+    }
+    writeFileSync(seen, '');
+    for (const run of [first, second]) {
+      await run('write', { filePath: 'src/a.ts', content: 'x' });
+      await run('read', args);
+      await run('bash', { command: 'cat RESUME.md' });
+    }
+    expect(readFileSync(seen, 'utf-8')).toBe('');
+
+    await v1['chat.message']?.(
+      { sessionID: 's1' },
+      { parts: [{ text: 'write a.md' }, { text: 'made up b.md', synthetic: true }] },
+    );
+    await v2.get('prompt')?.({ sessionID: 's2', prompt: { text: 'write c.md' } });
+    const heard = readFileSync(seen, 'utf-8');
+    expect(heard).toContain('"prompt":"write a.md"');
+    expect(heard).toContain('"prompt":"write c.md"');
+    expect(heard).not.toContain('b.md');
+
+    fakeCleo('cat > /dev/null\nexit 3');
+    for (const run of [first, second]) await run('write', args);
+  });
+
   it('has the default definition OpenCode 2 requires, and routes its shell tool (T15966)', async () => {
     const project = join(dir, 'project');
     syncOpencodeHeavyCommandPlugin(project, 'rewrite');

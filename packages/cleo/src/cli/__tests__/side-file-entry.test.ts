@@ -26,7 +26,19 @@ describe('cleo hook side-file', () => {
   });
 
   it('refuses a harness it has no answer for', async () => {
-    expect(await hook('{}', ['--provider', 'codex'])).toEqual({ code: 1, stdout: '' });
+    expect(await hook('{}', ['--provider', 'cursor'])).toEqual({ code: 1, stdout: '' });
+  });
+
+  it.each([
+    'review_only',
+    'tool_target_is_remote',
+  ])('leaves a Codex call with %s alone', async (flag) => {
+    const patch = '*** Begin Patch\n*** Add File: RESUME.md\n+x\n*** End Patch';
+    const event = { session_id: 's1', cwd: '/', tool_input: { command: patch }, [flag]: true };
+    expect(await hook(JSON.stringify(event), ['--provider', 'codex'])).toEqual({
+      code: 0,
+      stdout: '',
+    });
   });
 });
 
@@ -37,6 +49,13 @@ describe('personNamed', () => {
   it('takes the words of the person', () => {
     expect(personNamed(turn('please write resume.md'), 'RESUME.md')).toBe(true);
     expect(personNamed(turn([{ type: 'text', text: 'into RESUME.md' }]), 'RESUME.md')).toBe(true);
+  });
+
+  it("takes the person's words from a Codex transcript, and nobody else's", () => {
+    const event = (payload: object) => JSON.stringify({ type: 'event_msg', payload });
+    const said = { type: 'user_message', message: 'write RESUME.md' };
+    expect(personNamed(event(said), 'RESUME.md')).toBe(true);
+    expect(personNamed(event({ ...said, type: 'agent_message' }), 'RESUME.md')).toBe(false);
   });
 
   it.each([

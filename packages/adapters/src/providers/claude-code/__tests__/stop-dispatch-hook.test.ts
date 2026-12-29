@@ -186,6 +186,14 @@ describe('Claude Code Stop dispatcher hook (T13796)', () => {
     });
 
     it.each([
+      ['notes/RESUME.md', true],
+      ['src/status.ts', false],
+    ])('reads the file of a Codex patch: %s', (file, started) => {
+      const command = `*** Begin Patch\n*** Add File: ${file}\n+see RESUME.md\n*** End Patch`;
+      expect(ran({ tool_name: 'apply_patch', tool_input: { command } }).started).toBe(started);
+    });
+
+    it.each([
       'git status',
       'cat README.md',
       'pnpm test > /dev/null',

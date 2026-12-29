@@ -18,7 +18,12 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import type { HookJsonValue, SaveStateInput, SaveStateResult } from '@cleocode/contracts';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
-import { captureSideFiles, refusalText } from '../side-file-capture.js';
+import {
+  captureSideFiles,
+  isNamedFile,
+  refusalText,
+  rememberNamedFiles,
+} from '../side-file-capture.js';
 
 let root: string;
 let home: string;
@@ -184,6 +189,18 @@ describe('captureSideFiles', () => {
     expect(await capture({ file_path: join(repo, 'TODO.md'), content: 'y' })).toEqual([]);
     expect(await capture(resume(), { named: (file) => file === 'RESUME.md' })).toEqual([]);
     expect(saved).toEqual([]);
+  });
+
+  it('keeps the file names of a message, and nothing else of it', () => {
+    const session = { provider: 'kimi', sessionId: 's1' };
+    const env = { HOME: home };
+    rememberNamedFiles(session, 'my secret wish: put it into docs/Notes.md, then TODO', env);
+    expect(isNamedFile(session, 'notes.md', env)).toBe(true);
+    expect(isNamedFile(session, 'TODO', env)).toBe(true);
+    expect(isNamedFile(session, 'RESUME.md', env)).toBe(false);
+    expect(isNamedFile({ ...session, sessionId: 's2' }, 'notes.md', env)).toBe(false);
+    const kept = readFileSync(join(home, '.cache/cleo/side-files/kimi-s1.names'), 'utf-8');
+    expect(kept).toBe('notes.md\ntodo\n');
   });
 
   it('leaves source files and secret files without a trace', async () => {

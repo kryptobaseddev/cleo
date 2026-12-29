@@ -194,6 +194,38 @@ function note(
   }
 }
 
+/** Words of a message that may be the name of a text file, such as `notes.md` or `TODO`. */
+const FILE_NAME = /[\w.-]+\.(?:md|markdown|txt|html?|ya?ml|json)\b|\b[A-Z][A-Z0-9_-]{2,}\b/g;
+
+const namesFile = (session: SideFileSession, env: Env): string | null =>
+  countFile(session, env)?.replace(/jsonl$/, 'names') ?? null;
+
+/**
+ * Keep the names of the files a person mentions, for a harness whose tool
+ * events do not show the person's words. Only the names are kept, not the text.
+ *
+ * @param session - the session the message was sent to.
+ * @param said - the person's own words.
+ * @param env - environment of the hook (`HOME`).
+ */
+export function rememberNamedFiles(session: SideFileSession, said: string, env: Env): void {
+  const names = [...new Set(said.match(FILE_NAME))].slice(0, 100);
+  const file = namesFile(session, env);
+  if (file === null || names.length === 0) return;
+  mkdirSync(dirname(file), { recursive: true, mode: 0o700 });
+  appendFileSync(file, `${names.join('\n').toLowerCase()}\n`, { mode: 0o600 });
+}
+
+/** Whether {@link rememberNamedFiles} has seen this file name in the session. */
+export function isNamedFile(session: SideFileSession, name: string, env: Env): boolean {
+  const file = namesFile(session, env);
+  return (
+    file !== null &&
+    existsSync(file) &&
+    readFileSync(file, 'utf-8').split('\n').includes(name.toLowerCase())
+  );
+}
+
 /** Say once in a row that this session runs with the check off, by whom and by what. */
 function noteOff(session: SideFileSession, env: Env, by: string): void {
   const file = countFile(session, env);

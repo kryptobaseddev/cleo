@@ -1,9 +1,13 @@
 /**
- * `cleo hook side-file --provider claude-code`: before a file or shell tool
- * runs, store the side files it writes and refuse the clear ones (T16578).
+ * `cleo hook side-file --provider <p>`: before a file or shell tool runs, store
+ * the side files it writes and refuse the clear ones (T16578).
  *
- * This is the thin part: it reads Claude Code's `PreToolUse` payload and answers
- * in its protocol. The rule and the store are in core (`harness/side-file*`).
+ * This is the thin part: it reads the harness's event and answers in its
+ * protocol. The rule and the store are in core (`harness/side-file*`).
+ *
+ * Claude Code and Codex name the transcript, where the person's own words stand.
+ * Kimi and OpenCode do not, so they also send each message of the person
+ * (`UserPromptSubmit`), of which only file names are kept.
  *
  * @task T16578
  * @task T16621
@@ -14,7 +18,10 @@ import { join } from 'node:path';
 import type { HookJsonValue } from '@cleocode/contracts';
 
 /** Harnesses `cleo hook side-file` answers for. */
-export const SIDE_FILE_PROVIDERS = ['claude-code'] as const;
+export const SIDE_FILE_PROVIDERS = ['claude-code', 'codex', 'kimi', 'opencode'] as const;
+
+/** One of {@link SIDE_FILE_PROVIDERS}. */
+export type SideFileProvider = (typeof SIDE_FILE_PROVIDERS)[number];
 
 type JsonObject = { readonly [key: string]: HookJsonValue };
 
@@ -22,9 +29,30 @@ function isRecord(value: HookJsonValue | undefined): value is JsonObject {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
 }
 
+/** How far back the person's words count. Read only before a refusal, so rarely. */
+const TRANSCRIPT_BYTES = 16 * 1024 * 1024;
+
 /** Text in a user turn that the harness or another agent put there. */
 const NOT_THE_PERSON =
   /<(system-reminder|teammate-message|task-notification|local-command-\w+)\b[\s\S]*?<\/\1>/g;
+
+/** The person's words in one transcript line of Claude Code or Codex; `null` for any other line. */
+function saidIn(turn: JsonObject): HookJsonValue | undefined | null {
+  const { payload } = turn;
+  if (turn.type === 'event_msg' && isRecord(payload))
+    return payload.type === 'user_message' ? payload.message : null;
+  if (turn.type !== 'user' || turn.isMeta === true || turn.isSidechain === true) return null;
+  return isRecord(turn.message) ? turn.message.content : null;
+}
+
+/** The text of a message, given whole or in parts, without what others put there. */
+function wordsOf(content: HookJsonValue | undefined | null): string {
+  return (Array.isArray(content) ? content : [content])
+    .map((part) => (isRecord(part) && part.type === 'text' ? part.text : part))
+    .filter((part) => typeof part === 'string')
+    .map((part) => part.replace(NOT_THE_PERSON, ''))
+    .join('\n');
+}
 
 /**
  * Whether the person named a file in a message of their own. Tool results,
@@ -43,66 +71,66 @@ export function personNamed(transcript: string, file: string): boolean {
     } catch {
       return false;
     }
-    if (
-      !isRecord(turn) ||
-      turn.type !== 'user' ||
-      turn.isMeta === true ||
-      turn.isSidechain === true
-    )
-      return false;
-    const content = isRecord(turn.message) ? turn.message.content : undefined;
-    const parts = Array.isArray(content) ? content : [content];
-    return parts.some((part) => {
-      const text = isRecord(part) && part.type === 'text' ? part.text : part;
-      return (
-        typeof text === 'string' && text.replace(NOT_THE_PERSON, '').toLowerCase().includes(wanted)
-      );
-    });
+    return isRecord(turn) && wordsOf(saidIn(turn)).toLowerCase().includes(wanted);
   });
 }
 
 /**
- * Answer one `PreToolUse` payload of a file or shell tool.
+ * Answer one event of a harness.
  *
- * @param stdin - the payload.
+ * @param provider - the harness.
+ * @param stdin - the event.
  * @param env - environment (`HOME`, `CLAUDE_PROJECT_DIR`, `CLEO_SIDE_FILES`).
  * @param cwd - the hook's working directory.
  * @returns a refusal in the harness's protocol, or `''` to let the tool run.
  */
 export async function sideFileHook(
+  provider: SideFileProvider,
   stdin: string,
   env: Readonly<Record<string, string | undefined>>,
   cwd: string,
 ): Promise<string> {
   const raw = JSON.parse(stdin) as HookJsonValue;
   if (!isRecord(raw) || typeof raw.session_id !== 'string') return '';
-  const { captureSideFiles, refusalText } = await import(
+  // Codex: nothing will be written, or it is written on another machine.
+  if (raw.review_only === true || raw.tool_target_is_remote === true) return '';
+  const { captureSideFiles, isNamedFile, refusalText, rememberNamedFiles } = await import(
     '@cleocode/core/harness/side-file-capture.js'
   );
+  const session = { provider, sessionId: raw.session_id };
+  if (raw.hook_event_name === 'UserPromptSubmit') {
+    rememberNamedFiles(session, wordsOf(raw.prompt), env);
+    return '';
+  }
   const { heavyHookProjectRoot } = await import('@cleocode/core/resources/heavy-command.js');
   const dir = typeof raw.cwd === 'string' ? raw.cwd : cwd;
-  const root = heavyHookProjectRoot(env.CLAUDE_PROJECT_DIR || dir);
+  const root = heavyHookProjectRoot((provider === 'claude-code' && env.CLAUDE_PROJECT_DIR) || dir);
   const transcript = raw.transcript_path;
   const { readTranscriptTail } = await import('./ask-enforce-entry.js');
   const refused = await captureSideFiles(
     {
-      provider: 'claude-code',
-      sessionId: raw.session_id,
+      ...session,
       input: raw.tool_input,
       cwd: dir,
       project: existsSync(join(root, '.cleo')) ? root : null,
       named: (file) =>
-        typeof transcript === 'string' && personNamed(readTranscriptTail(transcript), file),
+        typeof transcript === 'string'
+          ? personNamed(readTranscriptTail(transcript, TRANSCRIPT_BYTES), file)
+          : isNamedFile(session, file, env),
     },
     env,
   );
   if (refused.length === 0) return '';
-  const answer: HookJsonValue = {
-    hookSpecificOutput: {
-      hookEventName: 'PreToolUse',
-      permissionDecision: 'deny',
-      permissionDecisionReason: refusalText(refused),
-    },
-  };
+  const reason = refusalText(refused);
+  const answer: HookJsonValue =
+    provider === 'opencode'
+      ? { refuse: reason }
+      : {
+          hookSpecificOutput: {
+            hookEventName: 'PreToolUse',
+            permissionDecision: 'deny',
+            permissionDecisionReason: reason,
+          },
+        };
   return `${JSON.stringify(answer)}\n`;
 }

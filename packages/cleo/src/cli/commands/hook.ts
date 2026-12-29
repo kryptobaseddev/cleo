@@ -255,12 +255,12 @@ const sideFileSubcommand = defineCommand({
   meta: {
     name: 'side-file',
     description:
-      'PreToolUse hook (T16578): store a state, handoff, plan or to-do file in CLEO before an agent writes it, and refuse the clear ones with the id of the record. CLEO_SIDE_FILES=enforce|observe|off. Any failure lets the write through. Reads the hook JSON on stdin; prints the harness answer.',
+      'PreToolUse hook (T16578): store a state, handoff, plan or to-do file in CLEO before an agent writes it, and refuse the clear ones with the id of the record. Mode: sideFiles.mode or CLEO_SIDE_FILES, enforce|observe|off. Any failure lets the write through. Reads the hook JSON on stdin; prints the harness answer.',
   },
   args: {
     provider: {
       type: 'string',
-      description: 'Harness protocol to answer in: claude-code (default)',
+      description: 'Harness protocol to answer in: claude-code (default) | codex | kimi | opencode',
     },
   },
   async run({ args }) {
