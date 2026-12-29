@@ -88,6 +88,7 @@ export const SYNC_REFUSAL_REASONS = [
   'old-log-moved',
   'not-closing',
   'not-verified',
+  'base-waiting',
   'project-not-moved',
   // An upload page.
   'page-number-used',
@@ -106,6 +107,8 @@ export const SYNC_REFUSAL_REASONS = [
   'replica-retired',
   'bad-signature',
   'no-write-access',
+  'project-role',
+  'project-deleted',
   'plan-required',
   'plan-lapsed',
   'plan-limit',
@@ -323,7 +326,12 @@ export const HandshakeVerified = HandshakeRenewed.extend({
   differences: z.array(TableDifference),
   missingFiles: z.array(MissingFiles),
   unchecked: Unchecked,
-  /** Whether a switch at this closing point is allowed now. */
+  /** Everything is equal at the closing point. A server without bases leaves it out. */
+  proven: z.boolean().optional(),
+  /**
+   * Whether a switch at this closing point is allowed now. False with `proven`:
+   * the server still stores the base, and a switch answers `base-waiting` until then.
+   */
   maySwitch: z.boolean(),
 });
 export type HandshakeVerified = z.infer<typeof HandshakeVerified>;
@@ -482,6 +490,16 @@ export const PulledConflict = z.object({
 });
 export type PulledConflict = z.infer<typeof PulledConflict>;
 
+/** Content that was removed for good, such as a password: delete it from the row and from undo data too. */
+export const RemovedContent = z.object({
+  seq: Sequence,
+  tbl: z.string().min(1),
+  uid: z.string().min(1),
+  /** The entry of the log that held it. */
+  opSeq: Sequence,
+});
+export type RemovedContent = z.infer<typeof RemovedContent>;
+
 /** How far this store's own pushes were taken, and what became of those it has not confirmed. */
 export const ReplicaOutcomes = z.object({
   /** Null when the server has nothing from it. */
@@ -509,6 +527,8 @@ export const PullPage = z.object({
   cutoffs: z.array(PruneCutoff),
   rows: z.array(PulledRow),
   conflicts: z.array(PulledConflict),
+  /** Left out by a server that cannot report removals yet: that is not the same as none. */
+  removed: z.array(RemovedContent).optional(),
 });
 export type PullPage = z.infer<typeof PullPage>;
 

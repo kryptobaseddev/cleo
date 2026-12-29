@@ -253,7 +253,8 @@ export class HandshakeCalls {
     if (
       status !== says ||
       devicePages !== report.pages ||
-      (answer.maySwitch && (status !== 'verified' || closedAt === null))
+      (answer.maySwitch && answer.proven === false) ||
+      ((answer.maySwitch || answer.proven) && (status !== 'verified' || closedAt === null))
     )
       throw broken('the result of the comparison contradicts what it lists');
     return answer;
@@ -356,6 +357,9 @@ export class ReadableStreamCalls {
 
   /**
    * One page of what changed after a cursor.
+   *
+   * `cursor-expired` (410), also from the beginning: take the stream's base, then
+   * pull from the cursor that comes with it. Unsent changes stay.
    *
    * @param at - Without an epoch only from the beginning, and without `outcomesAfter` and `confirmed`.
    */

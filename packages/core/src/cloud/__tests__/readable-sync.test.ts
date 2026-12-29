@@ -35,7 +35,7 @@ function standIn(answer: { data: object } | { status: number; error: object }) {
   const http = new Http({
     baseUrl: 'https://nexus.test',
     token: 't',
-    maxAttempts: 1,
+    sleep: async () => {},
     fetch: async (input, init) => {
       sent.push({
         method: init?.method ?? 'GET',
@@ -195,6 +195,10 @@ describe('the handshake', () => {
     await isBroken(verify({ unchecked: ['merge'] }));
     await isBroken(verify({ status: 'incomplete', unchecked: ['merge'] }));
     await isBroken(verify({}, null));
+    await isBroken(verify({ proven: false }));
+    await isBroken(verify({ proven: true, maySwitch: false }, null));
+    const storing = await verify({ proven: true, maySwitch: false });
+    expect([storing.proven, storing.maySwitch]).toEqual([true, false]);
     const mismatch = { status: 'mismatch', maySwitch: false };
     expect((await verify({ ...mismatch, missingFiles: [missing] })).status).toBe('mismatch');
     const incomplete = { status: 'incomplete', maySwitch: false, unchecked: ['files'] };
@@ -389,6 +393,24 @@ describe('pull', () => {
       outcomesAfter: '-1',
       confirmed: '4',
     });
+  });
+
+  it('returns removed content, and tells no list from an empty one', async () => {
+    const removed = [{ seq: 9, tbl: 'tasks_tasks', uid: 'u1', opSeq: 4 }];
+    expect((await answers({ ...page, removed }).stream.pull()).removed).toEqual(removed);
+    expect((await answers({ ...page, removed: [] }).stream.pull()).removed).toEqual([]);
+    expect((await answers(page).stream.pull()).removed).toBeUndefined();
+    await isBroken(answers({ ...page, removed: [{ seq: 9 }] }).stream.pull());
+  });
+
+  it('is told once that its cursor expired', async () => {
+    const details = { reason: 'cursor-expired', retryable: false, seq: 8, fix: 'Take the base.' };
+    const error = { code: 'E_GONE', message: 'gone', requestId: 'r', details };
+    const server = standIn({ status: 410, error });
+    const err = await server.stream.pull({ epoch: EPOCH, after: 'c1' }).catch((e: unknown) => e);
+    expect(err).toMatchObject({ status: 410 });
+    expect(syncRefusalOf(err)).toMatchObject({ reason: 'cursor-expired', retryable: false });
+    expect(server.sent).toHaveLength(1);
   });
 
   it('starts without an epoch', async () => {
