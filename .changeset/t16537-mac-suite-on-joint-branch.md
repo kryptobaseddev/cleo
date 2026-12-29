@@ -1,7 +1,7 @@
 ---
 id: t16537-mac-suite-on-joint-branch
 tasks: [T16537]
-kind: improvement
+kind: chore
 summary: The full macOS suite a release needs starts on the joint branch once its Linux tests are green, and only changes in packages/ and crates/ void an older green run
 ---
 
