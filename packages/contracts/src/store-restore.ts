@@ -75,7 +75,7 @@ export interface StoreRestoreResult {
   readonly docsBytes?: StoreRestoreDocsBytes;
   /**
    * True for an incomplete backup refused before placement (restored=false)
-   * or a restore that left out docs bytes. Either exits non-zero (T13709, T13755).
+   * or a restore that left out other files. Either exits non-zero (T13709, T13755).
    */
   readonly partial?: boolean;
   /** What the partial restore left out, one line each. */

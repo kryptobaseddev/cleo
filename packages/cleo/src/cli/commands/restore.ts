@@ -210,14 +210,12 @@ const backupSubCommand = defineCommand({
         });
         if (result.partial === true) {
           cliError(
-            `E_RESTORE_PARTIAL: ${result.restored ? 'restored only in part' : 'nothing restored'}: ${(result.warnings ?? []).join('; ')}`,
+            `E_RESTORE_PARTIAL: ${result.dryRun ? 'dry run found an incomplete backup' : result.restored ? 'restored only in part' : 'nothing restored'}: ${(result.warnings ?? []).join('; ')}`,
             ExitCode.CHECKSUM_MISMATCH,
             {
               name: 'E_RESTORE_PARTIAL',
               details: result,
-              fix: result.restored
-                ? `cleo docs doctor --repair can backfill missing bytes${result.undo ? `; undo with ${result.undo}` : ''}`
-                : 'Choose a complete backup with cleo backup list',
+              fix: `Choose a complete backup with cleo backup list${result.undo ? `; undo with ${result.undo}` : ''}`,
             },
           );
           process.exit(ExitCode.CHECKSUM_MISMATCH);

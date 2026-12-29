@@ -1115,9 +1115,7 @@ const _adminTypedHandler = defineTypedHandler<AdminOps>('admin', {
             'E_RESTORE_PARTIAL',
             `backup ${backupId} ${data.restored ? 'restored only in part' : 'not restored'}: ${(data.store.warnings ?? []).join('; ')}`,
             'backup.mutate',
-            data.restored
-              ? 'cleo docs doctor --repair can backfill missing bytes; or restore another backup'
-              : 'Choose a complete backup with cleo backup list',
+            `Choose a complete backup with cleo backup list${data.store.undo ? `; undo with ${data.store.undo}` : ''}`,
             { result: data },
           );
         }

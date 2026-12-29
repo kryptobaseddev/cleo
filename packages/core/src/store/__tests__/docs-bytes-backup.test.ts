@@ -471,7 +471,10 @@ describe('review hardening (#2253)', () => {
   });
 
   it('reports each failed capture even with a readable store, including on dry runs (T13755)', async () => {
+    const config = join(cleoDir, 'config.json');
+    writeFileSync(config, '{}');
     const id = await backupAt(1);
+    writeFileSync(config, '{"live":true}');
     const path = join(backupDir, `${id}.meta.json`);
     const meta = JSON.parse(readFileSync(path, 'utf-8'));
     const captureErrors = [
@@ -486,12 +489,29 @@ describe('review hardening (#2253)', () => {
         backupId: id,
         dryRun,
       });
-      expect(result).toMatchObject({ partial: true, dryRun, restored: false, undo: null });
+      expect(result).toMatchObject({ partial: true, dryRun, restored: !dryRun });
+      expect(result.verification.integrity).toBe('ok');
+      if (dryRun) expect(result.undo).toBeNull();
+      else expect(result.undo).toMatch(/^cleo restore backup --id pre-restore-/);
       expect(result.warnings).toEqual([
         expect.stringMatching(/project-info\.json.*disk full/),
         expect.stringMatching(/config\.json.*permission denied/),
       ]);
     }
+
+    const dispatch = await restoreBackupById(env.tempDir, { backupId: id, cwd: env.tempDir });
+    expect(dispatch).toMatchObject({ restored: true, store: { partial: true } });
+    expect(dispatch.filesRestored).toEqual(['cleo.db']);
+    expect(readFileSync(config, 'utf-8')).toBe('{"live":true}');
+
+    // A leftover file cannot override a failed store capture.
+    writeFileSync(
+      path,
+      JSON.stringify({ ...meta, captureErrors: [{ target: 'cleo.db', error: 'store denied' }] }),
+    );
+    const denied = await restoreId(id);
+    expect(denied).toMatchObject({ partial: true, restored: false, undo: null });
+    expect(denied.warnings).toEqual([expect.stringMatching(/cleo\.db.*store denied/)]);
 
     writeFileSync(path, JSON.stringify({ ...meta, captureErrors: [{}] }));
     await expect(restoreId(id)).rejects.toThrow(/metadata/);

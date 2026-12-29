@@ -1179,7 +1179,7 @@ export function restoreBackup(
 
   if (foundInLegacy) emitLegacyDeprecationWarning();
 
-  let meta: { files: string[]; timestamp: string };
+  let meta: { files: string[]; timestamp: string; captureErrors?: BackupCaptureError[] };
   try {
     meta = JSON.parse(readFileSync(metaPath, 'utf-8'));
   } catch {
@@ -1188,6 +1188,7 @@ export function restoreBackup(
 
   const restored: string[] = [];
   for (const file of meta.files ?? []) {
+    if (meta.captureErrors?.some((failure) => failure.target === file)) continue;
     // T13240: the live store is never plain-copied over: `cleo restore
     // backup --id` (restoreStoreSnapshot) verifies the file, refuses live
     // writers, handles the WAL and keeps the replaced store.

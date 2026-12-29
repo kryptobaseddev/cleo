@@ -500,7 +500,7 @@ function restoreDocsOnly(
   source: StoreRestoreSource,
   target: string,
   backupId: string,
-  docsWarnings: string[],
+  captureWarnings: string[],
 ): StoreRestoreResult {
   const base = {
     scope: 'project' as const,
@@ -510,7 +510,14 @@ function restoreDocsOnly(
     kept: null,
     removedSidecars: [],
   };
-  if (opts.dryRun === true) return { ...base, dryRun: true, restored: false, undo: null };
+  if (opts.dryRun === true)
+    return {
+      ...base,
+      dryRun: true,
+      restored: false,
+      undo: null,
+      ...(captureWarnings.length > 0 ? { partial: true, warnings: captureWarnings } : {}),
+    };
   assertRestoreTargetConfirmed(opts.projectRoot, {
     cwd: opts.cwd,
     confirmOwnerStore: opts.confirmOwnerStore,
@@ -532,7 +539,7 @@ function restoreDocsOnly(
   }
   const docsBytes = restoreDocsBytes(cleoDir, sqliteDir, backupId);
   const warnings = [
-    ...docsWarnings,
+    ...captureWarnings,
     ...(docsBytes?.failed.map((f) => `docs bytes not restored: ${f}`) ?? []),
   ];
   return {
@@ -581,7 +588,7 @@ export async function restoreStoreSnapshot(opts: StoreRestoreOptions): Promise<S
       : resolveDualScopeDbPath('global');
   const cleoDir = dirname(target);
   const source = resolveSource(opts, cleoDir);
-  let docsWarnings: string[] = [];
+  let captureWarnings: string[] = [];
   if (source.backupId !== null) {
     const id = source.backupId;
     const meta = readRestoreMetadata(dirname(source.path), id);
@@ -601,15 +608,14 @@ export async function restoreStoreSnapshot(opts: StoreRestoreOptions): Promise<S
       meta.type === 'pre-restore' &&
       meta.files.length === 0;
     const errors = meta.captureErrors ?? [];
-    const warnings = errors.map(({ target, error }) => `${target} was not captured: ${error}`);
-    if (
-      !undo &&
-      (docsOnly || basename(source.path) === `${id}.meta.json`) &&
-      !errors.some((e) => e.target === 'cleo.db')
-    ) {
-      warnings.push(`cleo.db is missing from backup ${id}`);
+    const storeFailed = errors.some((e) => STORE_LABELS.some((label) => label === e.target));
+    const storeMissing = !undo && (docsOnly || basename(source.path) === `${id}.meta.json`);
+    captureWarnings = errors.map(({ target, error }) => `${target} was not captured: ${error}`);
+    if (storeMissing && !storeFailed) captureWarnings.push(`cleo.db is missing from backup ${id}`);
+    if (scope === 'project') {
+      captureWarnings.push(...docsBytesMetaWarnings(dirname(source.path), id, meta));
     }
-    if (warnings.length) {
+    if (storeMissing || storeFailed) {
       return {
         scope,
         target,
@@ -617,17 +623,14 @@ export async function restoreStoreSnapshot(opts: StoreRestoreOptions): Promise<S
         dryRun: opts.dryRun === true,
         restored: false,
         partial: true,
-        warnings,
+        warnings: captureWarnings,
         verification: { integrity: 'not checked: incomplete backup', tasks: 0, sizeBytes: 0 },
         kept: null,
         removedSidecars: [],
         undo: null,
       };
     }
-    if (scope === 'project') {
-      docsWarnings = docsBytesMetaWarnings(dirname(source.path), id, meta);
-    }
-    if (undo) return restoreDocsOnly(opts, source, target, id, docsWarnings);
+    if (undo) return restoreDocsOnly(opts, source, target, id, captureWarnings);
   }
   const live = existsSync(target) ? realpathSync(target) : target;
   if ([live, ...SIDECARS.map((x) => live + x)].includes(source.path)) {
@@ -643,7 +646,7 @@ export async function restoreStoreSnapshot(opts: StoreRestoreOptions): Promise<S
       target,
       source,
       verification: verifySnapshot(source.path, scope),
-      ...(docsWarnings.length > 0 ? { partial: true, warnings: docsWarnings } : {}),
+      ...(captureWarnings.length > 0 ? { partial: true, warnings: captureWarnings } : {}),
       kept: null,
       removedSidecars: [],
       undo: null,
@@ -725,7 +728,7 @@ export async function restoreStoreSnapshot(opts: StoreRestoreOptions): Promise<S
     );
     const docsBytes = docsFrom !== null ? restoreDocsBytes(cleoDir, sqliteDir, docsFrom) : null;
     const warnings = [
-      ...docsWarnings,
+      ...captureWarnings,
       ...(docsBytes?.failed.map((f) => `docs bytes not restored: ${f}`) ?? []),
     ];
     if (warnings.length > 0) {
