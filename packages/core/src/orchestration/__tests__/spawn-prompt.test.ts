@@ -586,7 +586,7 @@ describe('buildSpawnPrompt — messages during the work (T16351)', () => {
       leadWorkerV1: true,
       ...(leadMailbox ? { leadMailbox } : {}),
     }).prompt;
-  const ROUTE = 'go through AgentMBX, never through Orca\'s messages.';
+  const ROUTE = "go through AgentMBX, never through Orca's messages.";
   const NOTE = 'put them on the task (`cleo update T9000 --note "<question>"`)';
 
   it.each([0, 1, 2] as const)('tier %i names the lead and the note fallback', (tier) => {
