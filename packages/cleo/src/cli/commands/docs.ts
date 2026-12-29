@@ -767,8 +767,8 @@ const removeCommand = defineCommand({
   meta: {
     name: 'remove',
     description:
-      'Remove an attachment ref from an owner entity. ' +
-      'When refCount reaches zero the blob file is purged from disk. ' +
+      'Take a document, with its earlier versions, from an owner entity. ' +
+      'No stored bytes are deleted; the reply says whether they can still be fetched by hash. ' +
       'A doc it had replaced stays superseded and never comes back into force by itself: it is then ' +
       'replaced by the next doc in the chain, or docs fetch shows lineage.noCurrentDoc and, when both docs ' +
       'have a version history, the removed one in lineage.successorRemoved. ' +

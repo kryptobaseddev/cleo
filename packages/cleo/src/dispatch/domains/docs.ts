@@ -5,7 +5,7 @@
  *   - add    — attach a local file or URL to a CLEO owner entity
  *   - list   — list attachments for an owner entity
  *   - fetch  — retrieve attachment bytes and metadata by ID or SHA-256
- *   - remove — remove an attachment ref; purges blob when refCount hits zero
+ *   - remove — take a document from an owner; no stored bytes are deleted
  *
  * All storage delegates to `AttachmentStore` from `@cleocode/core/internal`.
  * Owner type is auto-detected from the owner ID prefix:
@@ -72,7 +72,6 @@ import { CleoError } from '@cleocode/core/errors';
 import type {
   AttachmentBackend,
   AttachmentRef,
-  DerefResult,
   ExportDocumentOptions,
   LlmsTxtAttachment,
   LocalFileAttachment,
@@ -2076,7 +2075,12 @@ const _docsTypedHandler = defineTypedHandler<DocsTypedOps>('docs', {
       attachmentId = (await store.getMetadata(ref))?.id ?? ref;
     }
 
-    const derefResult: DerefResult = await store.deref(attachmentId, ownerType, fromOwner);
+    const { removeDocument } = await import('@cleocode/core/docs/document-copies');
+    const {
+      deref: derefResult,
+      versionsRemoved,
+      bytes,
+    } = await removeDocument(getProjectRoot(), attachmentId, ownerType, fromOwner);
 
     if (derefResult.status === 'not-found' || derefResult.status === 'not-attached') {
       const holders = (await store.listRefs(attachmentId)).map(
@@ -2101,17 +2105,9 @@ const _docsTypedHandler = defineTypedHandler<DocsTypedOps>('docs', {
       );
     }
 
-    const blobPurged = derefResult.status === 'removed';
+    const removed = derefResult.status === 'removed';
     const refCountAfter = derefResult.status === 'derefd' ? derefResult.refCountAfter : 0;
 
-    // T947 Wave C — mirror the remove so llmtxt manifests
-    // also soft-delete. Best-effort.
-    try {
-      const blobMirror = createAttachmentBlobStore(getProjectRoot());
-      await blobMirror.remove(attachmentId, fromOwner);
-    } catch {
-      /* Mirror remove is best-effort. */
-    }
     // Wave C — always 'llmtxt' for llmtxt-backed stores.
     const backend: AttachmentBackend = await currentAttachmentBackend();
 
@@ -2121,7 +2117,7 @@ const _docsTypedHandler = defineTypedHandler<DocsTypedOps>('docs', {
         op: 'docs.remove',
         attachmentId,
         ownerId: fromOwner,
-        summary: `Removed attachment ${attachmentId} from owner ${fromOwner}${blobPurged ? ' (blob purged)' : ''}`,
+        summary: `Removed attachment ${attachmentId} from owner ${fromOwner}`,
       });
     } catch {
       /* best-effort */
@@ -2129,11 +2125,13 @@ const _docsTypedHandler = defineTypedHandler<DocsTypedOps>('docs', {
 
     return lafsSuccess<DocsRemoveResult>(
       {
-        removed: blobPurged,
+        removed,
         attachmentId,
         from: fromOwner,
         refCountAfter,
-        blobPurged,
+        blobPurged: false,
+        ...(versionsRemoved.length > 0 ? { versionsRemoved: [...versionsRemoved] } : {}),
+        ...(bytes ? { bytes } : {}),
         // Cast: core returns 'llmtxt'|'legacy'; contracts uses 'legacy'|'llmstxt-v2' (T1529)
         attachmentBackend: backend as DocsRemoveResult['attachmentBackend'],
       },

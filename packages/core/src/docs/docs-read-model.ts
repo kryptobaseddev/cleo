@@ -34,7 +34,7 @@ import type { AttachmentMetadata, DocKind } from '@cleocode/contracts';
 import { getProjectRoot } from '../paths.js';
 import { createAttachmentStore } from '../store/attachment-store.js';
 import type { BlobListEntry } from '../store/blob-ops.js';
-import { blobList, blobRead, blobReadBySha } from '../store/blob-ops.js';
+import { blobList, blobOwners, blobRead, blobReadBySha } from '../store/blob-ops.js';
 import {
   type AttachmentLifecycleStatus,
   isAttachmentLifecycleStatus,
@@ -271,8 +271,8 @@ export class DocsReadModel {
    * Resolve all documents owned by a given entity.
    *
    * Merges results from both tasks.db (via `listByOwner`) and manifest.db
-   * (via `blobList`). Tasks.db attachments take precedence when both stores
-   * have entries for the same owner + blob name combination.
+   * (via `blobList`). A manifest entry is listed only when no document of this
+   * owner has its bytes, and an earlier version only through its document (T16544).
    *
    * @param ownerId - Task, session, or observation ID (e.g. "T11049").
    * @param opts.ownerType - Owner type. Defaults to 'task'.
@@ -286,20 +286,17 @@ export class DocsReadModel {
     const ownerType = opts?.ownerType ?? 'task';
     const kindFilter = opts?.kind ?? null;
 
-    const [attachmentDocs, blobDocs] = await Promise.all([
+    const { readDocumentCopies } = await import('./document-copies.js');
+    const [attachmentDocs, blobDocs, copies] = await Promise.all([
       this.resolveFromTasksDbByOwner(ownerId, ownerType),
       this.resolveFromManifestByOwner(ownerId),
+      readDocumentCopies(this.projectRoot, ownerId),
     ]);
 
-    // Merge by blob name: tasks.db wins, manifest entries only added when
-    // there is no tasks.db entry with the same blobName.
-    const merged = new Map<string, ResolvedDoc>();
-    for (const doc of attachmentDocs) merged.set(doc.blobName, doc);
-    for (const doc of blobDocs) {
-      if (!merged.has(doc.blobName)) merged.set(doc.blobName, doc);
-    }
-
-    let results = Array.from(merged.values());
+    let results = [
+      ...attachmentDocs.filter((doc) => !copies.isVersionRow(ownerId, doc.id)),
+      ...blobDocs.filter((doc) => !copies.holds(ownerId, doc.sha256)),
+    ];
     if (kindFilter) results = results.filter((d) => d.kind === kindFilter);
     return results;
   }
@@ -382,8 +379,9 @@ export class DocsReadModel {
   /**
    * List all documents in the project, merged from all backing stores.
    *
-   * Deduplicates by SHA-256 content hash + slug, preferring tasks.db entries
-   * over raw blob store entries when both exist for the same slug.
+   * Each registry document is listed once, whatever its owners and versions. A
+   * blob store entry is listed only when no document of its owner has its
+   * bytes: a doc from before the registry (T16544).
    *
    * @param opts - Optional filters and pagination.
    * @returns Array of resolved docs sorted by creation date (newest first).
@@ -392,24 +390,26 @@ export class DocsReadModel {
     const limit = opts?.limit !== undefined && opts.limit > 0 ? opts.limit : undefined;
     const kindFilter = opts?.kind ?? null;
 
-    const [attachmentDocs, blobDocs, publications] = await Promise.all([
+    const { readDocumentCopies } = await import('./document-copies.js');
+    const [attachmentDocs, blobDocs, publications, copies] = await Promise.all([
       this.resolveAllFromTasksDb(),
       this.resolveAllFromManifest(),
       this.loadPublications(),
+      readDocumentCopies(this.projectRoot),
     ]);
 
-    // Dedupe: key by slug when available, otherwise by (ownerId, blobName) pair.
+    // One entry per document: a slugless one has a row here for each of its owners.
     const merged = new Map<string, ResolvedDoc>();
 
     for (const doc of attachmentDocs) {
-      const key = doc.slug ?? `${doc.ownerId}:${doc.blobName}`;
-      merged.set(key, doc);
+      if (copies.isVersionRow(doc.ownerId, doc.id)) continue;
+      const key = doc.slug ?? doc.id;
+      if (!merged.has(key)) merged.set(key, doc);
     }
 
     for (const doc of blobDocs) {
-      const key = `${doc.ownerId}:${doc.blobName}`;
-      if (!merged.has(key)) {
-        merged.set(key, doc);
+      if (!copies.holds(doc.ownerId, doc.sha256)) {
+        merged.set(`${doc.ownerId}:${doc.blobName}`, doc);
       }
     }
 
@@ -712,24 +712,13 @@ export class DocsReadModel {
   }
 
   /**
-   * Resolve ALL docs from manifest.db across all known owners.
-   *
-   * Since manifest.db does not support "list all owners" natively, this
-   * is best-effort — it queries all owner IDs we know about from tasks.db
-   * and the publications ledger.
+   * Resolve ALL docs from manifest.db, across the owners the manifest itself
+   * names: an owner whose last registry document was removed keeps the docs
+   * that exist only here (T16544).
    */
   private async resolveAllFromManifest(): Promise<ResolvedDoc[]> {
-    // Discover owner IDs from tasks.db attachment refs
-    const store = createAttachmentStore();
-    const allRows = await store.listAllInProject(this.projectRoot);
-    const ownerIds = new Set(allRows.map((r) => r.ownerId));
-
-    // Also include owner IDs from the publications ledger
-    const pubs = await this.loadPublications();
-    for (const p of pubs) ownerIds.add(p.ownerId);
-
     const results: ResolvedDoc[] = [];
-    for (const ownerId of ownerIds) {
+    for (const ownerId of await blobOwners(this.projectRoot).catch(() => [])) {
       const blobs = await blobList(ownerId, this.projectRoot).catch(() => []);
       for (const b of blobs) {
         results.push(this.buildResolvedDocFromBlob(ownerId, b));
@@ -745,15 +734,7 @@ export class DocsReadModel {
    * For large projects this is expensive — prefer attachment-ID lookup.
    */
   private async resolveFromBlobStoreBySha(sha256: string): Promise<ResolvedDoc | null> {
-    // Discover known owners
-    const store = createAttachmentStore();
-    const allRows = await store.listAllInProject(this.projectRoot);
-    const ownerIds = new Set(allRows.map((r) => r.ownerId));
-
-    const pubs = await this.loadPublications();
-    for (const p of pubs) ownerIds.add(p.ownerId);
-
-    for (const ownerId of ownerIds) {
+    for (const ownerId of await blobOwners(this.projectRoot).catch(() => [])) {
       const blobs = await blobList(ownerId, this.projectRoot).catch(() => []);
       const match = blobs.find((b) => b.sha256 === sha256);
       if (match) return this.buildResolvedDocFromBlob(ownerId, match);

@@ -9,7 +9,7 @@
  *   - list       — list attachments for an owner entity
  *   - generate   — generate llms.txt summary for a task/epic, optionally attach as blob
  *   - fetch      — retrieve attachment bytes and metadata by ID or SHA-256
- *   - remove     — remove an attachment ref; purges blob when refCount hits zero
+ *   - remove     — take a document from an owner; no stored bytes are deleted
  *   - update     — UPDATE-in-place via slug (T10161)
  *   - supersede  — atomically flip an older doc to `superseded` and link it to its successor (T10162)
  *
@@ -848,20 +848,36 @@ export interface DocsRemoveParams {
   from: string;
 }
 
+/** What is left of a removed document's bytes (T16544). */
+export interface DocsRemovedBytes {
+  /** Content hash of the bytes the document had when it was removed. */
+  sha256: string;
+  /** True when this store still holds the bytes. */
+  kept: boolean;
+  /** True when `docs fetch <sha256>` still finds them. */
+  fetchableByHash: boolean;
+  /** Why. */
+  reason: string;
+}
+
 /**
  * Result of `docs.remove`.
  */
 export interface DocsRemoveResult {
-  /** True when the attachment blob was fully purged (refCount hit zero). */
+  /** True when no owner is left, so the document is gone from the registry. */
   removed: boolean;
   /** Attachment ID that was dereferenced. */
   attachmentId: string;
   /** Owner entity ID. */
   from: string;
-  /** Reference count after dereference (0 if blob was purged). */
+  /** Number of owners left. */
   refCountAfter: number;
-  /** True when blob was purged (duplicate of `removed` for clarity). */
+  /** Always false: removing a document deletes no stored bytes. See `bytes`. */
   blobPurged: boolean;
+  /** Attachment IDs of the document's earlier versions taken from the owner with it. */
+  versionsRemoved?: string[];
+  /** What is left of the bytes. */
+  bytes?: DocsRemovedBytes;
   /** Current attachment backend in use. */
   attachmentBackend?: AttachmentBackend;
 }

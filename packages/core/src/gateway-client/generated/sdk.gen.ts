@@ -3802,7 +3802,7 @@ export const queryDocsFetch = <ThrowOnError extends boolean = false>(options: Op
 });
 
 /**
- * docs.remove (mutate) — remove an attachment ref from an owner; purges blob when refCount reaches zero
+ * docs.remove (mutate) — take a document and its earlier versions from an owner; no stored bytes are deleted
  */
 export const mutateDocsRemove = <ThrowOnError extends boolean = false>(options: Options<MutateDocsRemoveData, ThrowOnError>): RequestResult<MutateDocsRemoveResponses, unknown, ThrowOnError> => (options.client ?? client).post<MutateDocsRemoveResponses, unknown, ThrowOnError>({
     url: '/v1/docs/remove',

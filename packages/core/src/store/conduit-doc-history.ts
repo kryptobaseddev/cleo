@@ -825,6 +825,31 @@ export async function listConduitHistorySha256Set(projectRoot: string): Promise<
 }
 
 /**
+ * The docs whose recorded version history names each content hash.
+ *
+ * @param projectRoot - Project root.
+ * @returns Content hash to the uids of the docs that had it as a version.
+ * @task T16544
+ */
+export async function listConduitVersionDocs(
+  projectRoot: string,
+): Promise<Map<string, Set<string>>> {
+  const db = await getDb(projectRoot);
+  const rows = await db
+    .select({
+      doc: conduitAttachmentVersions.attachmentUid,
+      hash: conduitAttachmentVersions.contentHash,
+    })
+    .from(conduitAttachmentVersions)
+    .all();
+  const docs = new Map<string, Set<string>>();
+  for (const { doc, hash } of rows) {
+    if (doc) docs.set(hash, (docs.get(hash) ?? new Set<string>()).add(doc));
+  }
+  return docs;
+}
+
+/**
  * Read one version row by its wire identity (`uid`).
  *
  * @param projectRoot - Project root or an already open read snapshot.

@@ -1,0 +1,185 @@
+/**
+ * `cleo docs list` shows each document once, and `cleo docs remove` leaves none of its copies
+ * listed and says what is left of its bytes, all through the real command (T16544).
+ *
+ * @task T16544
+ */
+import { existsSync } from 'node:fs';
+import { join } from 'node:path';
+import type { DocsListResult, DocsRemoveResult } from '@cleocode/contracts/operations/docs';
+import { createAttachmentStore } from '@cleocode/core/store/attachment-store';
+import { CleoBlobStore } from '@cleocode/core/store/llmtxt-blob-adapter';
+import { runCommand } from 'citty';
+import { afterEach, beforeEach, expect, it, vi } from 'vitest';
+import {
+  createTestDb,
+  type TestDbEnv,
+} from '../../../../../core/src/store/__tests__/test-db-helper.js';
+import { resetCliDispatcher } from '../../../dispatch/adapters/cli.js';
+import { setFormatContext } from '../../format-context.js';
+import { docsCommand } from '../docs.js';
+
+const COURIER = '# Courier cutoff\n\nParcels leave at noon.\n';
+const PRINTER = '# Printer setup\n\nInstall the driver first.\n';
+
+let env: TestDbEnv;
+let stdout: string[];
+
+beforeEach(async () => {
+  env = await createTestDb();
+  vi.stubEnv('CLEO_DIR', env.cleoDir);
+  vi.stubEnv('CLEO_PROJECT_ROOT', env.tempDir);
+  vi.stubEnv('CLEO_ROOT', env.tempDir);
+  vi.stubEnv('CLEO_IDENTITY_SEED', 'ab'.repeat(32));
+  vi.stubEnv('CLEO_SESSION_GRADE', 'true');
+  vi.stubEnv('CLEO_BRAIN_BYPASS_WRITER_THREAD', '1');
+  resetCliDispatcher();
+  setFormatContext({ format: 'json', source: 'flag', quiet: false });
+  vi.spyOn(process.stdout, 'write').mockImplementation((chunk: string | Uint8Array) => {
+    stdout.push(String(chunk));
+    return true;
+  });
+  vi.spyOn(process, 'exit').mockImplementation((code) => {
+    throw new Error(`process.exit(${code})`);
+  });
+});
+
+afterEach(async () => {
+  resetCliDispatcher();
+  setFormatContext({ format: 'json', source: 'default', quiet: false });
+  vi.restoreAllMocks();
+  vi.unstubAllEnvs();
+  await env.cleanup();
+});
+
+/** Run `cleo docs <argv>` and return the data of its printed reply. */
+async function docs<T>(...argv: string[]): Promise<T> {
+  stdout = [];
+  await runCommand(docsCommand, { rawArgs: argv });
+  const line = stdout
+    .join('')
+    .split('\n')
+    .find((text) => text.startsWith('{'));
+  const reply = JSON.parse(line ?? '{}') as { success?: boolean; data?: T };
+  expect(reply.success, line).toBe(true);
+  return reply.data as T;
+}
+
+const add = (owner: string, slug: string, content: string) =>
+  docs<{ attachmentId: string; sha256: string }>(
+    ...['add', owner, '--content', content, '--slug', slug, '--type', 'note'],
+  );
+const remove = (id: string, owner: string) => docs<DocsRemoveResult>('remove', id, '--from', owner);
+
+/** Slug, or the id of a row without one, of every listed document. */
+async function listed(...scope: string[]): Promise<string[]> {
+  const { attachments } = await docs<DocsListResult>('list', ...scope, '--limit', '0');
+  return attachments.map((doc) => doc.slug ?? doc.id).sort();
+}
+
+/** Put bytes in the blob store only, as before the store kept documents. */
+async function mirrorOnly(owner: string, name: string, content: string): Promise<void> {
+  const blobs = new CleoBlobStore({ projectRoot: env.tempDir });
+  await blobs.open();
+  try {
+    await blobs.attach(owner, name, new TextEncoder().encode(content), 'text/markdown');
+  } finally {
+    await blobs.close();
+  }
+}
+
+const bytesOnDisk = (sha256: string) => existsSync(join(env.cleoDir, 'blobs', 'blobs', sha256));
+
+it('lists each document once, with all its owners and versions', async () => {
+  const courier = await add('T100', 'courier', COURIER);
+  await add('T100', 'printer', PRINTER);
+  await createAttachmentStore().ref(courier.attachmentId, 'task', 'T200', 'test', env.tempDir);
+  await docs('update', 'courier', '--content', `${COURIER}\nLate parcels wait.\n`);
+
+  expect(await listed('--project')).toEqual(['courier', 'printer']);
+  expect(await listed('--task', 'T100')).toEqual(['courier', 'printer']);
+  expect(await listed('--task', 'T200')).toEqual(['courier']);
+});
+
+it('remove leaves no copy of the document listed and says where its bytes are', async () => {
+  const courier = await add('T100', 'courier', COURIER);
+  await add('T100', 'printer', PRINTER);
+
+  const reply = await remove(courier.attachmentId, 'T100');
+  expect(await listed('--project')).toEqual(['printer']);
+  expect(await listed('--task', 'T100')).toEqual(['printer']);
+  expect(reply).toMatchObject({
+    removed: true,
+    blobPurged: false,
+    bytes: { sha256: courier.sha256, kept: true, fetchableByHash: false },
+  });
+  expect(reply.bytes?.reason).toContain('deletes no file');
+  expect(bytesOnDisk(courier.sha256)).toBe(true);
+  await expect(docs('fetch', courier.sha256)).rejects.toThrow('process.exit(4)');
+});
+
+it('remove takes the earlier versions of the document along', async () => {
+  const first = await add('T100', 'courier', COURIER);
+  await docs('update', 'courier', '--content', `${COURIER}\nLate parcels wait.\n`);
+  const { attachments } = await docs<DocsListResult>('list', '--task', 'T100');
+
+  const reply = await remove(attachments[0]?.id ?? '', 'T100');
+  expect(reply.versionsRemoved).toEqual([first.attachmentId]);
+  expect(await listed('--project')).toEqual([]);
+  expect(await listed('--task', 'T100')).toEqual([]);
+  expect(bytesOnDisk(first.sha256)).toBe(true);
+});
+
+it('remove keeps what another task still uses, and says so', async () => {
+  const courier = await add('T100', 'courier', COURIER);
+  await createAttachmentStore().ref(courier.attachmentId, 'task', 'T200', 'test', env.tempDir);
+  await mirrorOnly('T200', 'courier', COURIER);
+
+  const reply = await remove(courier.attachmentId, 'T100');
+  expect(reply).toMatchObject({
+    removed: false,
+    refCountAfter: 1,
+    bytes: { kept: true, fetchableByHash: true, reason: 'Still used by task T200.' },
+  });
+  expect(await listed('--task', 'T100')).toEqual([]);
+  expect(await listed('--task', 'T200')).toEqual(['courier']);
+  expect(await listed('--project')).toEqual(['courier']);
+  await docs('fetch', courier.sha256);
+  const blobs = new CleoBlobStore({ projectRoot: env.tempDir });
+  await blobs.open();
+  expect((await blobs.list('T200')).map((blob) => blob.hash)).toEqual([courier.sha256]);
+  await blobs.close();
+});
+
+it('remove keeps the copy another document of the same task needs', async () => {
+  const courier = await add('T100', 'courier', COURIER);
+  const printer = await add('T100', 'printer', PRINTER);
+  // Both documents now have the same bytes; the printer document keeps its own row.
+  await docs('update', 'printer', '--content', COURIER);
+
+  await remove(courier.attachmentId, 'T100');
+  const blobs = new CleoBlobStore({ projectRoot: env.tempDir });
+  await blobs.open();
+  expect((await blobs.list('T100')).map((blob) => blob.hash)).toContain(courier.sha256);
+  await blobs.close();
+  expect(await listed('--task', 'T100')).toEqual(['printer']);
+  expect(printer.sha256).not.toBe(courier.sha256);
+});
+
+it('documents that exist only in the blob store stay listed and fetchable', async () => {
+  const courier = await add('T100', 'courier', COURIER);
+  const old = 'SPEC-OLD-only-in-the-blob-store';
+  // The second one has the same name as a registry document but other bytes.
+  await mirrorOnly('T100', `${old}.md`, '# Old text\n');
+  await mirrorOnly('T200', 'courier', '# Another courier text\n');
+  await createAttachmentStore().ref(courier.attachmentId, 'task', 'T200', 'test', env.tempDir);
+
+  expect(await listed('--task', 'T100')).toEqual([old, 'courier']);
+  expect(await listed('--task', 'T200')).toHaveLength(2);
+  expect(await listed('--project')).toHaveLength(3);
+
+  await remove(courier.attachmentId, 'T100');
+  expect(await listed('--task', 'T100')).toEqual([old]);
+  expect(await listed('--project')).toContain(old);
+  expect(JSON.stringify(await docs('fetch', old))).toContain('# Old text');
+});
