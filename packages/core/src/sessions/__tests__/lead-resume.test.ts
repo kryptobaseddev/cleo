@@ -18,21 +18,33 @@ import {
   listLeadDirectives,
   retireLeadDirective,
 } from '../../store/lead-directives.js';
+import { getBrainAccessor } from '../../store/memory-accessor.js';
+import { bindTerminalToSession, savedSessionEndKey } from '../../store/session-store.js';
 import { getNativeTasksDb } from '../../store/sqlite.js';
 import * as train from '../../tasks/merge-train.js';
 import { linkTaskPr } from '../../tasks/pr-link.js';
 import { checkPrReviews } from '../../tasks/review-verdict.js';
 import { taskShowOperation } from '../../tasks/show.js';
 import { updateTask } from '../../tasks/update.js';
+import { computeBriefing } from '../briefing.js';
+import { holdExcerpts } from '../handoff.js';
 import { parseLeadCheckpointNote } from '../handoff-note.js';
 import { readLeadStartup } from '../lead-startup.js';
+import { closeOrphanedSessions } from '../orphan-recovery.js';
 import {
   computeFittedResumeBoard,
   computeLeadContinuity,
+  computeResumeBoard,
+  readLeadDecisionPage,
   readLeadHeadPage,
   readResumeLead,
 } from '../resume-board.js';
-import { fitLeadView, type LeadViewSource, leadViewIncomplete } from '../resume-lead-view.js';
+import {
+  fitLeadView,
+  holdLines,
+  type LeadViewSource,
+  leadViewIncomplete,
+} from '../resume-lead-view.js';
 
 const PROJECT = 'lead-resume-project';
 const HEAD = '12ab'.repeat(10);
@@ -342,6 +354,7 @@ describe('cleo resume leads with the typed handoff (T15646)', () => {
   it.each([
     334, 400,
   ])('T15799 recovers the pre-T15589 handoff at /128 naming PR #%i', async (pr) => {
+    await anchorRoots('T4009', 'T4010', 'T5001', 'T5002');
     const context = 'Watch v1/example. Lane 1 has 5 outstanding reviews. See T5001.';
     const action = `Review PR #${pr}.`;
     const text = `${context} ${action}`;
@@ -423,6 +436,11 @@ describe('cleo resume leads with the typed handoff (T15646)', () => {
       expect(view).not.toHaveProperty('savedNextAction');
       expect(board.handoff.success).toBe(false);
       expect(board.handoff).not.toHaveProperty('data');
+      // T16283: of two visible corrections, point to the newest regardless of declaration order.
+      note('T5002', '2026-12-20 10:00:00 UTC: Check PR #400 next.');
+      const fresh = await read();
+      expect(fresh?.statusReason).toContain('cleo show T5001 --recent-notes 1 --before-note 2');
+      expect(fresh?.ambiguousDirection).not.toHaveProperty('confirmCommand');
     }
     expect(board.roots[0]?.note).toBe(checkpoint);
     await expect(
@@ -629,6 +647,124 @@ describe('cleo resume leads with the typed handoff (T15646)', () => {
       expect((await reads())[1]).toMatchObject({ status: 'checked' });
     });
 
+    it('T16210: follows cited children past unrelated decisions without losing the hold', async () => {
+      const db = getNativeTasksDb(root)!;
+      db.prepare("UPDATE tasks_tasks SET parent_id = 'T4009' WHERE id = 'T5002'").run();
+      const first = await decide('The old direction');
+      const second = await decide('Keep the independent review');
+      const next = await decide('The current direction', first.id);
+      const pending = await decide('Waiting for the owner');
+      const withdrawn = await decide('Withdrawn request');
+      db.prepare("UPDATE brain_decisions SET context_task_id = 'T5002'").run();
+      db.prepare("UPDATE brain_decisions SET confirmation_state = 'proposed' WHERE id = ?").run(
+        pending.id,
+      );
+      db.prepare('UPDATE brain_decisions SET invalid_at = ? WHERE id = ?').run(AT, withdrawn.id);
+      for (let i = 0; i < 100; i++) {
+        const unrelated = await decide(`Unrelated work ${i}`);
+        db.prepare("UPDATE brain_decisions SET context_task_id = 'T5003' WHERE id = ?").run(
+          unrelated.id,
+        );
+      }
+      const action = `${ACTION} Follow ${first.id} and ${second.id}.`;
+      await save(action);
+      const [board, view] = await reads();
+      const read = 'cleo session board --lead --cursor decisions.focus';
+      expect(board).toMatchObject({ decisionsRead: read, leadTransfer: { authorized: false } });
+      expect(view).toMatchObject({
+        status: 'unconfirmed',
+        decisions: { count: 2, read },
+      });
+      expect(view?.decisions?.items.map((item) => item.id).sort()).toEqual(
+        [second.id, next.id].sort(),
+      );
+      for (const result of [board, view]) {
+        for (const text of [action, ...BLOCKERS]) expect(JSON.stringify(result)).toContain(text);
+        expect(JSON.stringify(result)).not.toContain('Unrelated work');
+      }
+      const page = (scope: string) => readLeadDecisionPage(root, `decisions.${scope}`);
+      const focus = await page('focus');
+      expect(focus).toMatchObject({ count: 3, omitted: 0, authority: 'evidence-only' });
+      expect(focus?.items).toContainEqual(
+        expect.objectContaining({
+          id: first.id,
+          taskId: 'T5002',
+          status: 'superseded',
+          supersededBy: next.id,
+        }),
+      );
+      expect((await page(`${second.id},${first.id}`))?.items).toEqual(focus?.items);
+      const tree = await page('T4009');
+      expect(tree).toMatchObject({ count: 5, omitted: 1 });
+      expect(JSON.stringify(tree)).not.toContain('Unrelated work');
+      const cursor = tree!.nextCursor!;
+      const final = await readLeadDecisionPage(root, cursor);
+      expect(final).toMatchObject({ count: 5, omitted: 0 });
+      const rows = [...tree!.items, ...final!.items];
+      expect(new Set(rows.map((row) => row.id)).size).toBe(5);
+      expect(rows.find((row) => row.id === withdrawn.id)?.status).toBe('withdrawn');
+      expect(rows.find((row) => row.id === pending.id)?.status).toBe('proposed');
+      expect(await page('T5003')).toBeNull();
+      expect(await page('D1,')).toBeNull();
+      db.prepare('UPDATE brain_decisions SET invalid_at = ? WHERE id = ?').run(AT, second.id);
+      expect(await readLeadDecisionPage(root, cursor)).toBeNull();
+    });
+
+    it('T16210: flags a .19 replacement that left both accepted, without retiring either', async () => {
+      const old = await decide('Use the green label');
+      const newer = await decide('Use the red label');
+      const db = getNativeTasksDb(root)!;
+      db.prepare(
+        "UPDATE brain_decisions SET supersedes = ?, context_task_id = 'T5002' WHERE id = ?",
+      ).run(old.id, newer.id);
+      await save(`${ACTION} Check ${old.id}.`);
+      const [board, view] = await reads();
+      expect(board?.handoff.success).toBe(false);
+      expect(view).toMatchObject({
+        status: 'unconfirmed',
+        statusReason: expect.stringContaining('Conflicting accepted decisions'),
+        decisions: {
+          count: 0,
+          items: [],
+          read: 'cleo session board --lead --cursor decisions.focus',
+        },
+      });
+      const page = await readLeadDecisionPage(root, `decisions.${old.id}`);
+      expect(page?.items.map((row) => [row.id, row.status])).toEqual([
+        [old.id, 'conflict'],
+        [newer.id, 'conflict'],
+      ]);
+      db.prepare("UPDATE brain_decisions SET confirmation_state = 'proposed' WHERE id = ?").run(
+        newer.id,
+      );
+      expect((await reads())[1]?.decisions?.items).toEqual([{ id: old.id, text: old.decision }]);
+    });
+
+    it('T16210: keeps a one-sided conflict visible after a second replacement', async () => {
+      const old = await decide('Use green');
+      const middle = await decide('Use red');
+      const db = getNativeTasksDb(root)!;
+      db.prepare('UPDATE brain_decisions SET supersedes = ? WHERE id = ?').run(old.id, middle.id);
+      const latest = await decide('Use blue', middle.id);
+      await save(`${ACTION} Check ${old.id}.`, [...BLOCKERS, 'D01: Keep shipping on hold']);
+
+      const [, view] = await reads();
+      expect(view).toMatchObject({
+        status: 'unconfirmed',
+        decisions: { count: 0, items: [] },
+      });
+      for (const scope of ['focus', old.id, latest.id]) {
+        const page = await readLeadDecisionPage(root, `decisions.${scope}`);
+        expect(page?.items.map((row) => [row.id, row.status]).sort()).toEqual([
+          [old.id, 'conflict'],
+          [middle.id, 'superseded'],
+          [latest.id, 'conflict'],
+        ]);
+      }
+      db.prepare('UPDATE brain_decisions SET invalid_at = ? WHERE id = ?').run(AT, latest.id);
+      expect((await reads())[1]?.decisions?.items).toEqual([{ id: old.id, text: old.decision }]);
+    });
+
     it('T16207: names the decisions in force on the roots, newest first, and counts the rest', async () => {
       await save(ACTION);
       const view = async () => (await reads())[1];
@@ -667,12 +803,10 @@ describe('cleo resume leads with the typed handoff (T15646)', () => {
             read: `cleo memory decision-get ${long.id}`,
           },
         ],
-        // The proposed one and the one on T5001 stand between them.
-        read: 'cleo memory decision-find --limit 6',
+        read: 'cleo session board --lead --cursor decisions.focus',
       });
-      const { memoryDecisionFind } = await import('../../memory/engine-compat.js');
-      const listed = await memoryDecisionFind({ limit: 6 }, root);
-      expect(JSON.stringify(listed)).toContain(next.id);
+      const listed = await readLeadDecisionPage(root, 'decisions.focus');
+      expect(listed?.items.map((row) => row.id)).toContain(next.id);
 
       // An expired one is out, and the later time wins although a space sorts before a T.
       set('expired_at', AT, long.id);
@@ -807,6 +941,38 @@ describe('cleo resume leads with the typed handoff (T15646)', () => {
     });
     await updateTask({ taskId: 'T4009', retireHandoff: true }, root);
     expect(await read(false)).toBeNull();
+  });
+
+  it('T16277: names the session and time of a recovered note in the briefing, resume and its directives', async () => {
+    const mark = '[recovered from ses_worker, end interrupted 2027-02-01T10:20Z]';
+    await (await getTaskAccessor(root)).setMetaValue(savedSessionEndKey('ses_worker'), {
+      inputs: { note: 'Built it. STOP merging #334.\n\nFYI\n\nHold all releases until T5002.' },
+      savedAt: '2027-02-01T10:20:30.400Z',
+    });
+    await bindTerminalToSession('ses_worker', root, [
+      { key: 'harness:claude:900001@Thu Jan 1 00:00:00 1970', source: 'process', kind: 'harness' },
+    ]);
+    const { failed } = await closeOrphanedSessions(root, { isHarnessLive: () => false, keys: [] });
+    expect(failed).toEqual([]);
+
+    const stop = `${mark} Built it. ${mark} STOP merging #334.`;
+    const hold = `${mark} Hold all releases until T5002.`;
+    const whole = `${stop}\n\nFYI\n\n${hold}`;
+    expect((await computeBriefing(root)).lastSession?.handoff.note).toBe(whole);
+    const board = await computeResumeBoard(root, { prs: false, mbx: false });
+    expect(board.projectHandoff.workstreams.map((w) => w.note)).toContain(whole);
+    expect((await listLeadDirectives(root)).map((d) => d.text)).toEqual([stop, hold]);
+    const shown = (await read(false))?.holds.map((h) => h.text);
+    expect(shown).toEqual(expect.arrayContaining([stop, hold]));
+    // A short read quotes each hold from its own marker, and still says where it is from.
+    expect(holdExcerpts(whole)).toEqual([`${mark} STOP merging #334.`, hold]);
+    // Cut to a line, the order comes before the details of the mark.
+    for (const bytes of [60, 30]) {
+      const [first, second] = holdLines(whole, bytes);
+      expect(first).toMatch(/^\[recovered\] STOP merging #334/);
+      expect(second).toMatch(/^\[recovered\] Hold all releases/);
+    }
+    expect(holdLines(whole, 240)).toEqual(holdExcerpts(whole));
   });
 
   it.each([
@@ -1333,6 +1499,47 @@ describe('cleo resume leads with the typed handoff (T15646)', () => {
     expect((await readLeadStartup(root))?.resume).toBeNull();
   });
 
+  it('T16323: rechecks the current project lesson without exposing its incident', async () => {
+    const brain = await getBrainAccessor(root);
+    const before = (await read())!;
+    expect(before).not.toHaveProperty('projectLesson');
+    const lesson = {
+      id: 'O-check',
+      type: 'lesson',
+      title: 'Check the saved head before merging',
+      narrative: 'Private incident detail',
+      sourceType: 'manual',
+      createdAt: AT,
+    } as const;
+    await brain.addObservation(lesson);
+    const view = (await read())!;
+    expect(view.projectLesson).toEqual({
+      id: lesson.id,
+      rule: lesson.title,
+      _next: { fetch: 'cleo memory fetch O-check' },
+    });
+    expect(JSON.stringify(view)).not.toContain(lesson.narrative);
+    expect(view.cursor).toMatch(/^lead\./);
+    expect(view.cursor).not.toBe(before.cursor);
+    expect((await readResumeLead(root, false, true)).recheckCursor).toBe(view.cursor);
+
+    const replacement = { ...lesson, id: 'O-new', title: 'Verify both heads before merging' };
+    await brain.addObservation(replacement);
+    await brain.updateObservation(lesson.id, { invalidAt: AT, supersededBy: replacement.id });
+    const changed = (await read())!;
+    expect(changed.projectLesson?.rule).toBe(replacement.title);
+    expect(changed.cursor).not.toBe(view.cursor);
+    await brain.updateObservation(replacement.id, { invalidAt: AT });
+    const retired = (await read())!;
+    expect(retired).not.toHaveProperty('projectLesson');
+    expect(retired.cursor).not.toBe(changed.cursor);
+    await brain.addObservation({ ...lesson, id: 'O-unsafe && false' });
+    const unavailable = (await read())!;
+    expect(unavailable.projectLesson).toBeNull();
+    expect(unavailable.savedNextAction).toBe(ACTION);
+    expect(JSON.stringify(unavailable)).not.toContain('O-unsafe');
+  });
+
   it('T16207: names a moved head with both revisions and an unanswered unmet verdict', async () => {
     const OLD = 'cd34'.repeat(10);
     const link = (prNumber: number, headSha: string) =>
@@ -1416,7 +1623,21 @@ describe('cleo resume leads with the typed handoff (T15646)', () => {
     const blockers = many.map((pr) => `CI of #${pr} is red`);
     await blocked(blockers);
     github('OPEN', 60);
+    const beforeLesson = (await read())!;
+    const lessonId = 'O-6cab47f2-d5c9-4fed-ae96-1433c7037332';
+    await (await getBrainAccessor(root)).addObservation({
+      id: lessonId,
+      type: 'lesson',
+      title: 'Δ'.repeat(200),
+      sourceType: 'manual',
+      createdAt: AT,
+    });
     const full = (await read())!;
+    expect(full.projectLesson?._next.fetch).toBe(`cleo memory fetch ${lessonId}`);
+    expect(full.projectLesson?.rule).toBeNull();
+    expect(full.holds).toEqual(beforeLesson.holds);
+    expect(full.incumbent).toEqual(beforeLesson.incumbent);
+    expect(full.transferAuthorized).toBe(beforeLesson.transferAuthorized);
     expect(bytes(full)).toBeLessThanOrEqual(8192);
     expect(full).toMatchObject({ savedNextAction: ACTION, blockers });
     // What has no row is still named, and the named read shows it as it is on GitHub now.

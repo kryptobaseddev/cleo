@@ -3124,9 +3124,9 @@ async function contentionLane(root) {
 
 /**
  * An agent is killed while it holds tasks. Nobody may take one while it runs, nor while work it
- * started may still run, nor after it came back by its session id alone and wrote once, however
- * quiet it is: in the same conversation, in none, or in a new one. Once it is gone and quiet, two
- * leads try at the same moment and one gets the task (T15922).
+ * started may still run, nor after it came back and wrote once, however quiet it is: in the same
+ * conversation by its session id alone, in none or a new one after one resume (T16276). Once it is
+ * gone and quiet, two leads try at the same moment and one gets the task (T15922).
  */
 async function takeoverLane(root) {
   return inLane(root, 'takeover', async ({ id, owned, agent }) => {
@@ -3180,7 +3180,11 @@ async function takeoverLane(root) {
       ['returnedBare', undefined, bare],
     ]) {
       const env = openHarness(owned, lead, conversation);
-      checks[name] = (await comeBack(env, task)).held;
+      // Without its conversation, CLEO cannot tell it from another agent with an inherited id.
+      const refused =
+        conversation || (await writeAs(env, key, 'Not back yet', key.writer)) === null;
+      if (!conversation) await invoke(env, ['session', 'resume', key.writer], key.writer);
+      checks[name] = Boolean(refused) && (await comeBack(env, task)).held;
       await crash(env[HOST].host);
     }
     // A conversation CLEO never saw first runs the resume its refusal names.

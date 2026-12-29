@@ -34,6 +34,8 @@ export interface SagaShellData {
   saga: Pick<Task, 'id' | 'title' | 'type' | 'status'> | null;
   /** The shared explorer bundle (tasks + deps) — both panes project this. */
   explorer: ExplorerBundle | null;
+  /** Only the selected project may use cookie-scoped task commands and streams. */
+  snapshotOnly?: boolean;
   /** Set when the project / tasks.db could not be read. */
   error?: string;
 }
@@ -67,6 +69,7 @@ export const load: PageServerLoad = async ({ params, locals }): Promise<SagaShel
       projectId,
       projectName: ctx.name,
       sagaId,
+      snapshotOnly: ctx.projectId !== locals.projectCtx.projectId,
       saga: sagaTask
         ? { id: sagaTask.id, title: sagaTask.title, type: sagaTask.type, status: sagaTask.status }
         : null,

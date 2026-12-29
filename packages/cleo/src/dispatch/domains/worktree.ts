@@ -138,6 +138,7 @@ export class WorktreeHandler implements DomainHandler {
         case 'list': {
           const opts: ListWorktreesOpts = {
             projectRoot: getProjectRoot(),
+            recordUnseen: true,
             statusFilter: coerceStatusFilter(params?.['statusFilter']),
             staleDays:
               typeof params?.['staleDays'] === 'number'

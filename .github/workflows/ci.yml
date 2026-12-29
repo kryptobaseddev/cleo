@@ -130,6 +130,7 @@ jobs:
       darwin: ${{ steps.platform.outputs.darwin }}
       build_os: ${{ steps.platform.outputs.build_os }}
       test_matrix: ${{ steps.platform.outputs.test_matrix }}
+      macos_test_matrix: ${{ steps.platform.outputs.macos_test_matrix }}
       # Type Check keeps Node 26 on main pushes even though test_matrix
       # runs only the floor there. Pull requests use the floor for both.
       node_versions: ${{ steps.platform.outputs.node_versions }}
@@ -409,6 +410,7 @@ jobs:
               - 'packages/core/src/tasks/engine-converters.ts'
               - 'packages/core/src/store/converters.ts'
               - 'packages/core/src/store/restore-marker.ts'
+              - 'packages/core/src/store/session-store.ts'
               - 'packages/core/src/project-scope.ts'
               - 'packages/core/src/project-tombstone.ts'
               - 'packages/core/src/sessions/terminal-identity.ts'
@@ -2002,7 +2004,7 @@ jobs:
         run: pnpm run typecheck
 
   # Shared build (runs in parallel with `biome`). Builds the native addons and
-  # every package ONCE per OS and hands the result to unit-tests (all shards)
+  # every package once and hands the result to unit-tests (all shards)
   # and install-test, which previously each repeated the cargo builds and
   # `pnpm run build` (~4 min per job). The output is path-independent across
   # jobs: every job checks out to the same runner workspace path, build.mjs
@@ -2027,10 +2029,11 @@ jobs:
     timeout-minutes: 25
     strategy:
       matrix:
-        # Same OS set as unit-tests, selected by scripts/ci-platform-matrix.mjs.
-        os: ${{ fromJson(needs.changes.outputs.build_os) }}
+        # Linux only: a job that needs a matrix waits for every leg, so a macOS
+        # leg here would hold up every Linux job (T16241). See build-macos.
+        os: [ubuntu-latest]
       fail-fast: false
-    steps:
+    steps: &build-steps
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
         with:
@@ -2053,6 +2056,10 @@ jobs:
       # Cargo.lock, the toolchain and the job. Only dependencies are cached;
       # workspace crates are always rebuilt.
       - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
+        with:
+          # The key the job id `build` gives, so that build-macos keeps restoring
+          # the cache the `build` job of macos-main.yml saves on main.
+          shared-key: build
       - name: Build worktree-napi native addon BEFORE pnpm install (T9982)
         # Must run before `pnpm install --frozen-lockfile` so that the file:
         # link to crates/worktree-napi picks up the .node binary into the
@@ -2128,6 +2135,12 @@ jobs:
         if: *verify-linux
         shell: bash
         run: node scripts/check-cli-startup-graph.mjs
+      - name: Cost of the vendored AKB engine (T16148, timing is advisory)
+        if: *verify-linux
+        timeout-minutes: 1
+        continue-on-error: true
+        shell: bash
+        run: node scripts/bench/akb-engine.mjs
       # T13686: the generated gateway client is derived from the OPERATIONS
       # registry; an op added without `pnpm --filter @cleocode/core run gen:sdk`
       # fails here. It reads the core dist the step above just built.
@@ -2162,6 +2175,22 @@ jobs:
           retention-days: 1
           if-no-files-found: error
 
+  # T16241: the macOS build apart from the Linux one, for the macOS shards only.
+  build-macos:
+    name: Build (macos-latest)
+    needs: [ changes ]
+    if: needs.changes.outputs.version_only != 'true' && needs.changes.outputs.draft != 'true' && contains(fromJson(needs.changes.outputs.build_os), 'macos-latest')
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 25
+    strategy:
+      matrix:
+        os: [macos-latest]
+      fail-fast: false
+    env:
+      # Node's default limit on the Mac runner is 2 GB; tsc for playbooks reached it.
+      NODE_OPTIONS: --max-old-space-size=4096
+    steps: *build-steps
+
   unit-tests:
     # T14055: floor shards keep their names; Node 26 shards say so.
     name: Unit Tests (${{ matrix.os }}, ${{ matrix.node != '24.16.0' && format('node {0}, ', matrix.node) || '' }}shard ${{ matrix.shard }})
@@ -2169,14 +2198,17 @@ jobs:
     if: needs.changes.outputs.code == 'true' && needs.changes.outputs.version_only != 'true'
     runs-on: ${{ matrix.os }}
     # T12768: retain the existing PR ceilings independently of shard count.
-    timeout-minutes: ${{ matrix.os == 'macos-latest' && github.event_name == 'pull_request' && 90 || 55 }}
+    timeout-minutes: &unit-test-timeout ${{ matrix.os == 'macos-latest' && github.event_name == 'pull_request' && 90 || 55 }}
     strategy:
       matrix:
-        # scripts/ci-platform-matrix.mjs selects the OS, Node version and
-        # shard count. macos-main.yml runs the scheduled macOS suite.
+        # scripts/ci-platform-matrix.mjs selects the Node version and shard
+        # count. macos-main.yml runs the scheduled macOS suite.
         include: ${{ fromJson(needs.changes.outputs.test_matrix) }}
-      fail-fast: false
-    steps:
+      # T16270: on main the first failed shard stops the others; their result
+      # cannot make the run green, and the next main run waits for this one.
+      # PR, nightly and rerun shards all finish, so each names every failure.
+      fail-fast: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' && github.run_attempt == '1' }}
+    steps: &unit-test-steps
       - uses: actions/checkout@v4
         with:
           # T13142: a pull_request checks out its merge commit; its first parent
@@ -2312,12 +2344,31 @@ jobs:
         shell: bash
         run: node scripts/check-schema-warning-budget.mjs /tmp/vitest-shard${{ matrix.shard }}.log
 
+  # T16231: the macOS shards are a job of their own, because max-parallel
+  # counts a whole matrix and would slow the Linux shards too. Three at once
+  # leave two of the five macOS runners free for a release. Its name must not
+  # start with "Unit Tests": this job is skipped on most runs, and release
+  # preflight and task evidence read a skipped "Unit Tests" job as untested.
+  unit-tests-macos:
+    name: macOS Unit Tests (shard ${{ matrix.shard }})
+    needs: [ biome, changes, build-macos ]
+    if: needs.changes.outputs.code == 'true' && needs.changes.outputs.version_only != 'true' && contains(fromJson(needs.changes.outputs.build_os), 'macos-latest')
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: *unit-test-timeout
+    strategy:
+      max-parallel: 3
+      matrix:
+        include: ${{ fromJson(needs.changes.outputs.macos_test_matrix) }}
+      fail-fast: false
+    steps: *unit-test-steps
+
   # T13145: files each flaky or quarantined-failing test the unit shards
   # reported as an open `flaky-quarantine` issue (the open issues ARE the
   # quarantine the shards read), and on the nightly run closes the issues with
   # no new observation for 14 days, so a test leaves quarantine on its own.
   # Main only: a PR run reports its flakes in the summary without filing.
-  # Never fails: a `gh` error is a warning.
+  # Never fails: a `gh` error is a warning. So `ci` does not need it: both wait
+  # for a runner at the same time instead of one after the other (T16270).
   flaky-quarantine:
     name: Flaky Test Quarantine (T13145)
     needs: [ unit-tests ]
@@ -2424,6 +2475,8 @@ jobs:
     runs-on: macos-latest
     # T13205: the cold macOS build exceeded ten minutes in 6 of 20 runs.
     timeout-minutes: 20
+    env:
+      NODE_OPTIONS: --max-old-space-size=4096
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
@@ -2973,6 +3026,45 @@ jobs:
   # skip the code jobs still satisfy the gate. The Continuity Gate is stricter:
   # its skip passes only for the reasons its own `if` names (T15656).
   # ──────────────────────────────────────────────────────────────────────────
+  # T16270: main runs one CI run at a time, so a run that cannot turn green any
+  # more keeps the next commit waiting. These two jobs end it. They are skipped
+  # (and take no runner) unless a job they need failed. A job starts only when
+  # everything it needs has finished, hence two: quick jobs, then slow ones.
+  # Failed unit shards stop each other (`fail-fast` above).
+  # force-cancel, not cancel: a plain cancel still queues the `always()` jobs
+  # for a runner (run 52382751687 held main for 19 more minutes that way).
+  stop-failed-main:
+    name: Stop a failed main run
+    needs: [ biome, repo-lints, contracts-dep-lint, typecheck, build, post-build-checks, changeset-lint, scripts-tests, build-verify, packed-artifact, packed-install-arm64, worktree-napi-gate, cant-napi-gate, skills-depth-gate ]
+    if: failure() && github.event_name == 'push' && github.ref == 'refs/heads/main' && github.run_attempt == '1'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      actions: write
+    steps:
+      - name: End this run
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          echo "::error title=Main run stopped::A required job failed; the remaining jobs were stopped so the next main run can start (T16270)."
+          gh api -X POST "repos/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}/force-cancel"
+
+  stop-failed-main-late:
+    name: Stop a failed main run (slow jobs)
+    needs: [ continuity-gate, warm-prebuild, warm-pack, warm-benchmark, cleo-supervisor-smoke-gate, release-pipeline-matrix-gate, build-macos, unit-tests-macos ]
+    if: failure() && github.event_name == 'push' && github.ref == 'refs/heads/main' && github.run_attempt == '1'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      actions: write
+    steps:
+      - name: End this run
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          echo "::error title=Main run stopped::A required job failed; the remaining jobs were stopped so the next main run can start (T16270)."
+          gh api -X POST "repos/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}/force-cancel"
+
   ci:
     # T14385: on a draft PR this aggregate checks the lint jobs under another
     # name, so the required `CI` context is never reported for a draft and
@@ -2993,8 +3085,9 @@ jobs:
       - changeset-lint
       - typecheck
       - build
+      - build-macos
       - unit-tests
-      - flaky-quarantine
+      - unit-tests-macos
       - flaky-quarantine-budget
       - core-bundle-budget
       - scripts-tests
@@ -3010,6 +3103,8 @@ jobs:
       - cleo-supervisor-smoke-gate
       - skills-depth-gate
       - release-pipeline-matrix-gate
+      - stop-failed-main
+      - stop-failed-main-late
     steps:
       - name: Verify every required job passed (or was skipped)
         env:

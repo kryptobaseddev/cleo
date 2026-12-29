@@ -23,7 +23,7 @@ import type {
   WorktreeIntegrationPlan,
   WorktreeMergeResult,
 } from '@cleocode/contracts';
-import { execGitSync } from '@cleocode/paths';
+import { execGitSync, worktreeRemovalHeld } from '@cleocode/paths';
 import {
   getGitRoot,
   gitSilent,
@@ -709,7 +709,8 @@ export function completeAgentWorktreeViaMerge(
       upstream.kind === 'landed' &&
       pruneResult !== null &&
       !branchDeleted &&
-      !existsSync(worktreePath)
+      !existsSync(worktreePath) &&
+      worktreeRemovalHeld(projectRoot) === null
     ) {
       branchDeleted = gitSilent(['branch', '-D', branch], gitRoot);
     }

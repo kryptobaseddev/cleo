@@ -72,9 +72,12 @@ vi.mock('../../orchestrate/agentmbx.js', async (original) => {
   };
 });
 
+import { getTaskLinks } from '../../memory/brain-links.js';
+import { fetchBrainEntries } from '../../memory/brain-retrieval.js';
 import { writeLeadRecord } from '../../orchestrate/lead-records.js';
 import { allocateScratch, releaseScratch } from '../../paths.js';
 import { registerBackgroundJob } from '../../sessions/background-jobs.js';
+import { recordDecision } from '../../sessions/decisions.js';
 import { getHandoff, readSessionHoldPage } from '../../sessions/handoff.js';
 import { TERMINAL_KEY_SOURCES } from '../../sessions/terminal-identity.js';
 import { awaitBackgroundOps } from '../../store/background-ops.js';
@@ -83,7 +86,7 @@ import { ExodusRunInProgressError } from '../../store/exodus/abort-events.js';
 import { listLeadDirectives } from '../../store/lead-directives.js';
 import { readSessionEnd } from '../../store/session-store.js';
 import { closeAllDatabases, getNativeTasksDb } from '../../store/sqlite.js';
-import { sessionEnd, sessionResume } from '../engine-ops.js';
+import { sessionEnd, sessionResume, sessionStatus } from '../engine-ops.js';
 
 const SID = 'ses_20261224000000_abcdef';
 const HARNESS = 'harness-1';
@@ -128,6 +131,8 @@ function agentmbx({
     /** What `identity result` finds for a release; null when it has no such receipt. */
     callerIds: false,
     proof: PROOF as typeof PROOF | null,
+    /** Overrides of the listed row. */
+    row: {} as Record<string, unknown>,
     receipt: answer,
     runner: null as MbxRunner | null,
   };
@@ -155,7 +160,7 @@ function agentmbx({
           release_proof: box.proof,
           release_request_id: box.callerIds,
         }),
-        identities: [{ name, registered: true, retired: false, ...state }],
+        identities: [{ name, registered: true, retired: false, ...state, ...box.row }],
       });
     }
     if (args[1] === 'result') {
@@ -328,6 +333,51 @@ describe('session end (T15648)', () => {
       },
     });
     expect((await readSessionHoldPage(root))?.holds).toMatchObject([{ note: 'STOP: no merges.' }]);
+  });
+
+  it('ends with one memory item failing, and status still says what was stored (T15626, T16269)', async () => {
+    agentmbx();
+    for (const decision of ['Keep one store', 'Refused by the store']) {
+      await recordDecision(root, {
+        sessionId: SID,
+        taskId: 'T001',
+        decision,
+        rationale: 'Fewer moving parts',
+      });
+    }
+    exec(
+      "CREATE TRIGGER refuse_memory BEFORE INSERT ON brain_observations WHEN NEW.title = 'Refused by the store' BEGIN SELECT RAISE(ABORT, 'refused'); END;",
+    );
+    const memory = { created: 1, merged: 0, pending: 0, rejected: 0, linksCreated: 1, errors: 1 };
+    expect(await sessionEnd(root, NOTE)).toMatchObject({
+      success: true,
+      data: {
+        ended: true,
+        memory,
+        warnings: [expect.stringMatching(/^session memory incomplete: .*refused/)],
+      },
+    });
+    expect(await sessionStatus(root, SID)).toMatchObject({
+      success: true,
+      data: { session: { id: SID, status: 'ended' }, memory },
+    });
+    const linked = (await getTaskLinks(root, 'T001'))
+      .filter((link) => link.memoryType === 'observation')
+      .map((link) => link.memoryId);
+    expect(linked).toHaveLength(1);
+    expect(await fetchBrainEntries(root, { ids: linked })).toMatchObject({
+      notFound: [],
+      results: [{ data: { title: 'Keep one store' } }],
+    });
+
+    // A later end replaces the counts: the stored decision now merges.
+    exec('DROP TRIGGER refuse_memory');
+    expect((await sessionResume(root, SID)).success).toBe(true);
+    expect((await sessionStatus(root, SID)).data).not.toHaveProperty('memory');
+    expect((await sessionEnd(root, NOTE)).success).toBe(true);
+    expect(await sessionStatus(root, SID)).toMatchObject({
+      data: { memory: { created: 1, merged: 1, linksCreated: 1, errors: 0 } },
+    });
   });
 
   it('commits handoff, debrief, status and claims together and reports what it released', async () => {
@@ -1166,6 +1216,100 @@ describe('session end mailbox (T15648)', () => {
       expect(await sessionEnd(root)).toMatchObject(refused);
       expect(await status()).toBe('active');
     });
+  });
+
+  // What AgentMBX 0.5.123 answers when it may not signal the holder, as from a sandbox (T16186).
+  const UNVERIFIED = {
+    state: 'unknown',
+    claimable: false,
+    reason: `held by claude session ${HARNESS}, whose process could not be verified right now; retry shortly`,
+  };
+  const unverified = (row: Record<string, unknown> = {}) => {
+    const box = agentmbx();
+    box.proof = null;
+    box.row = { ...UNVERIFIED, ...row };
+    return box;
+  };
+  const openMailboxes = async () =>
+    (await getTaskAccessor(root)).getMetaValue('session_end_open_mailboxes');
+  const OPEN = { sessionId: SID, name: MAILBOX, cli: 'claude', session: HARNESS };
+
+  it.each<[row: string, row: Record<string, unknown>, why: string]>([
+    ['unverifiable', {}, 'cannot verify it from here'],
+    ['quiet in a shared process', { state: 'idle', claimable: true }, 'no mailbox activity'],
+  ])('T16186: ends, and leaves its own mailbox held, when AgentMBX calls it %s', async (_, row, why) => {
+    const box = unverified(row);
+    const ended = await sessionEnd(root, NOTE);
+    expect(ended).toMatchObject({
+      success: true,
+      data: { ended: true, mailbox: { state: 'open', name: MAILBOX } },
+    });
+    const warnings = ended.success ? (ended.data.warnings ?? []) : [];
+    expect(warnings.filter((text) => text.includes(MAILBOX))).toEqual([
+      expect.stringMatching(new RegExp(`${why}.*mbx_identity \\{"action":"release"\\}`)),
+    ]);
+    expect(await status()).toBe('ended');
+    expect(box.released).toEqual([]);
+    expect(await openMailboxes()).toEqual([OPEN]);
+  });
+
+  it.each<[why: string, change: (box: ReturnType<typeof agentmbx>) => void]>([
+    ['another conversation holds it', (box) => (box.holder = { cli: 'claude', session_id: 'x' })],
+    ['another harness holds it', (box) => (box.holder = { cli: 'codex', session_id: HARNESS })],
+    ['the name is in conflict', (box) => (box.row['state'] = 'conflict')],
+    ['the row contradicts itself', (box) => (box.row['claimable'] = true)],
+    ['a lease proof comes with it', (box) => (box.proof = PROOF)],
+    ['the holder has no session', (box) => (box.row['holder'] = { cli: 'claude' })],
+    // The bound harness still names the mailbox; the caller is no conversation at all.
+    ['nobody calls from it', () => vi.stubEnv('CLAUDE_CODE_SESSION_ID', undefined)],
+  ])('T16186: still refuses when %s', async (_, change) => {
+    const box = unverified();
+    change(box);
+    expect(await sessionEnd(root, NOTE)).toMatchObject(refused);
+    expect(await status()).toBe('active');
+    expect(box.released).toEqual([]);
+    expect(await openMailboxes()).toBeNull();
+  });
+
+  it('T16186: still refuses when a release was started before the row became unverifiable', async () => {
+    const box = agentmbx({ answer: PENDING_RELEASE, frees: false });
+    expect(await sessionEnd(root, NOTE)).toMatchObject(refused);
+    expect(box.released).toHaveLength(1);
+    box.proof = null;
+    box.row = { ...UNVERIFIED };
+    expect(await sessionEnd(root)).toMatchObject(refused);
+    expect(await status()).toBe('active');
+    expect(box.released).toHaveLength(1);
+    expect(await openMailboxes()).toBeNull();
+  });
+
+  it.each<[now: string, change: (box: ReturnType<typeof agentmbx>) => void, open: object[]]>([
+    ['is still held as recorded', () => {}, [OPEN]],
+    ['cannot be read', (box) => (box.row['state'] = 'conflict'), [OPEN]],
+    ['is free', (box) => Object.assign(box, { held: false, row: {} }), []],
+    [
+      'has a new holder',
+      (box) =>
+        Object.assign(box, {
+          row: {},
+          proof: PROOF,
+          holder: { cli: 'codex', session_id: 'successor' },
+        }),
+      [],
+    ],
+  ])('T16186: a later end checks a mailbox left open that %s, and never releases it', async (_, change, open) => {
+    const box = unverified();
+    expect(await sessionEnd(root, NOTE)).toMatchObject({ success: true });
+    change(box);
+    const next = 'ses_20261224000002_abcdef';
+    await setAgent(next, 'successor');
+    bind('env:CODEX_THREAD_ID=codex-1', next, 'provider');
+    vi.stubEnv('CLAUDE_CODE_SESSION_ID', undefined);
+    vi.stubEnv('CODEX_THREAD_ID', 'codex-1');
+    vi.stubEnv('CLEO_SESSION_ID', next);
+    expect(await sessionEnd(root, NOTE)).toMatchObject({ success: true, data: { ended: true } });
+    expect(await openMailboxes()).toEqual(open);
+    expect(box.released).toEqual([]);
   });
 
   it("releases the mailbox of the session's lead record", async () => {

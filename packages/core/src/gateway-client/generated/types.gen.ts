@@ -602,9 +602,17 @@ export type QueryTasksFrontierData = {
          */
         rootId: string;
         /**
-         * Optional assignee/role lane filter
+         * Optional task kind filter (stored role, e.g. work or bug)
          */
         role?: string;
+        /**
+         * Tasks per page (default 20, maximum 500)
+         */
+        limit?: number;
+        /**
+         * Use pageInfo.nextCursor with the same root and role
+         */
+        cursor?: string;
     };
     path?: never;
     query?: never;
@@ -613,13 +621,20 @@ export type QueryTasksFrontierData = {
 
 export type QueryTasksFrontierResponses = {
     /**
-     * Workgraph result — top-level keys: rootId, role, groups. Pointers are rooted at /data/<key>.
+     * Workgraph result — top-level keys: rootId, role, pageInfo, groups. Pointers are rooted at /data/<key>.
      */
     200: {
         success: true;
         data: {
             rootId: string;
             role?: string;
+            pageInfo: {
+                nextCursor?: string;
+                hasMore: boolean;
+                total: number;
+                ready: number;
+                blocked: number;
+            };
             groups: {
                 ready: Array<{
                     id: string;
@@ -631,7 +646,7 @@ export type QueryTasksFrontierResponses = {
                     role?: string;
                     dependencyBlockers: Array<{
                         taskId: string;
-                        status: 'pending' | 'active' | 'blocked' | 'done' | 'cancelled' | 'archived' | 'proposed';
+                        status: 'pending' | 'active' | 'blocked' | 'done' | 'cancelled' | 'archived' | 'proposed' | 'unknown';
                     }>;
                     gateBlockers: Array<{
                         gate: 'implemented' | 'testsPassed' | 'qaPassed' | 'cleanupDone' | 'securityPassed' | 'documented' | 'nexusImpact';
@@ -647,7 +662,7 @@ export type QueryTasksFrontierResponses = {
                     role?: string;
                     dependencyBlockers: Array<{
                         taskId: string;
-                        status: 'pending' | 'active' | 'blocked' | 'done' | 'cancelled' | 'archived' | 'proposed';
+                        status: 'pending' | 'active' | 'blocked' | 'done' | 'cancelled' | 'archived' | 'proposed' | 'unknown';
                     }>;
                     gateBlockers: Array<{
                         gate: 'implemented' | 'testsPassed' | 'qaPassed' | 'cleanupDone' | 'securityPassed' | 'documented' | 'nexusImpact';
@@ -747,6 +762,13 @@ export type QueryTasksWorkgraphAuditResponses = {
             frontier: {
                 rootId: string;
                 role?: string;
+                pageInfo: {
+                    nextCursor?: string;
+                    hasMore: boolean;
+                    total: number;
+                    ready: number;
+                    blocked: number;
+                };
                 groups: {
                     ready: Array<{
                         id: string;
@@ -758,7 +780,7 @@ export type QueryTasksWorkgraphAuditResponses = {
                         role?: string;
                         dependencyBlockers: Array<{
                             taskId: string;
-                            status: 'pending' | 'active' | 'blocked' | 'done' | 'cancelled' | 'archived' | 'proposed';
+                            status: 'pending' | 'active' | 'blocked' | 'done' | 'cancelled' | 'archived' | 'proposed' | 'unknown';
                         }>;
                         gateBlockers: Array<{
                             gate: 'implemented' | 'testsPassed' | 'qaPassed' | 'cleanupDone' | 'securityPassed' | 'documented' | 'nexusImpact';
@@ -774,7 +796,7 @@ export type QueryTasksWorkgraphAuditResponses = {
                         role?: string;
                         dependencyBlockers: Array<{
                             taskId: string;
-                            status: 'pending' | 'active' | 'blocked' | 'done' | 'cancelled' | 'archived' | 'proposed';
+                            status: 'pending' | 'active' | 'blocked' | 'done' | 'cancelled' | 'archived' | 'proposed' | 'unknown';
                         }>;
                         gateBlockers: Array<{
                             gate: 'implemented' | 'testsPassed' | 'qaPassed' | 'cleanupDone' | 'securityPassed' | 'documented' | 'nexusImpact';
@@ -8183,6 +8205,10 @@ export type MutateMemoryPatternStoreData = {
          * context parameter
          */
         context: string;
+        /**
+         * Source document by slug, id or SHA-256; an unknown one is refused and nothing is stored
+         */
+        linkedDoc?: string;
     };
     path?: never;
     query?: never;
@@ -8220,6 +8246,10 @@ export type MutateMemoryLearningStoreData = {
          * source parameter
          */
         source: string;
+        /**
+         * Source document by slug, id or SHA-256; an unknown one is refused and nothing is stored
+         */
+        linkedDoc?: string;
     };
     path?: never;
     query?: never;

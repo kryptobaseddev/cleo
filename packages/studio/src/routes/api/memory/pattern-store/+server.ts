@@ -1,12 +1,6 @@
 /**
  * Memory pattern-store write endpoint (T990 Wave 1D).
  *
- * @remarks T9616 follow-up: `storePattern` from
- * `packages/core/src/memory/patterns.ts` is not yet promoted to the CORE
- * public API (`packages/core/src/memory/public-api.ts`). Once promoted, this
- * handler should be migrated to call `storePattern` rather than issuing raw
- * SQL. See `cleo docs fetch e-core-first-arch` Task 2.
- *
  * POST /api/memory/pattern-store
  *   body: {
  *     pattern: string,
@@ -17,19 +11,27 @@
  *     mitigation?: string,
  *     examples?: string[]
  *   }
- *   → LAFS envelope { success, data: { id, deduplicated, createdAt } }
+ *   → LAFS envelope { success, data: { id, deduplicated, createdAt, originLinks } }
  *
- * Inserts a new row into `brain_patterns` (note: table uses
- * `extracted_at` rather than `created_at`). Dedup is best-effort —
- * match on lowercased-pattern + type; if hit, increment frequency and
- * return `deduplicated: true` without inserting.
+ * Stores through core's `memoryPatternStore`, as `cleo memory store` does, in
+ * the selected project's store. Core opens it, and so migrates it when it is behind; a
+ * project without a store answers 503 and none is created.
+ * A repeated pattern returns the existing entry with `deduplicated: true`. Task ids in
+ * `examples` are linked; an unknown one is named in `originLinks.notLinked`, because the
+ * field also holds free text.
  *
  * @task T990
  * @wave 1D
  */
 
+import { getErrorDefinition } from '@cleocode/core/error-catalog';
+import { toIsoUtc } from '@cleocode/core/memory/brain-dates.js';
+import { memoryPatternStore } from '@cleocode/core/memory/engine-compat.js';
+import type { MemoryOriginReport } from '@cleocode/core/memory/origin-links.js';
+import type { PatternImpact, PatternType, storePattern } from '@cleocode/core/memory/patterns.js';
+import { runWithConnectionHandle } from '@cleocode/core/sessions/connection-session-handle.js';
 import { json } from '@sveltejs/kit';
-import { getBrainDb } from '$lib/server/db/connections.js';
+import { dbExists, withStudioProjectScope } from '$lib/server/cleo-home.js';
 import {
   err,
   isParseError,
@@ -38,7 +40,6 @@ import {
   optionalStringArray,
   parseJsonBody,
   requireString,
-  shortId,
 } from '../_lafs.js';
 import type { RequestHandler } from './$types';
 
@@ -47,10 +48,18 @@ export interface PatternStoreData {
   id: string;
   deduplicated: boolean;
   createdAt: string;
+  /** The tasks this entry was linked to, and what was not linked and why. */
+  originLinks: MemoryOriginReport;
 }
 
-const VALID_TYPES = new Set(['workflow', 'blocker', 'success', 'failure', 'optimization']);
-const VALID_IMPACTS = new Set(['low', 'medium', 'high']);
+const VALID_TYPES: readonly PatternType[] = [
+  'workflow',
+  'blocker',
+  'success',
+  'failure',
+  'optimization',
+];
+const VALID_IMPACTS: readonly PatternImpact[] = ['low', 'medium', 'high'];
 
 export const POST: RequestHandler = async ({ locals, request }) => {
   const body = await parseJsonBody(request);
@@ -67,61 +76,55 @@ export const POST: RequestHandler = async ({ locals, request }) => {
     return json(err('E_VALIDATION', contextR.message), { status: 400 });
   }
 
-  const typeIn = optionalString(body, 'type') ?? 'workflow';
-  const type = VALID_TYPES.has(typeIn) ? typeIn : 'workflow';
-  const impactIn = optionalString(body, 'impact') ?? 'medium';
-  const impact = VALID_IMPACTS.has(impactIn) ? impactIn : 'medium';
+  const typeIn = optionalString(body, 'type');
+  const type = VALID_TYPES.find((t) => t === typeIn) ?? 'workflow';
+  const impactIn = optionalString(body, 'impact');
+  const impact = VALID_IMPACTS.find((i) => i === impactIn) ?? 'medium';
   const antiPattern = optionalString(body, 'antiPattern');
   const mitigation = optionalString(body, 'mitigation');
   const examples = optionalStringArray(body, 'examples');
 
-  const db = getBrainDb(locals.projectCtx);
-  if (!db) {
-    return json(err('E_BRAIN_UNAVAILABLE', 'brain.db is unavailable for this project'), {
+  const { projectPath, brainDbPath } = locals.projectCtx;
+  if (!dbExists(brainDbPath)) {
+    return json(err('E_BRAIN_UNAVAILABLE', 'The memory store is unavailable for this project'), {
       status: 503,
     });
   }
 
-  try {
-    // Dedup probe — match on pattern + type (case-insensitive).
-    const dupe = db
-      .prepare(
-        `SELECT id, frequency FROM brain_patterns
-         WHERE LOWER(pattern) = LOWER(?) AND type = ?
-         LIMIT 1`,
-      )
-      .get(patternR.value, type) as { id: string; frequency: number } | undefined;
-
-    const createdAt = new Date().toISOString();
-
-    if (dupe) {
-      db.prepare(`UPDATE brain_patterns SET frequency = frequency + 1 WHERE id = ?`).run(dupe.id);
-      return json(ok<PatternStoreData>({ id: dupe.id, deduplicated: true, createdAt }));
-    }
-
-    const id = `P-${shortId()}`;
-
-    db.prepare(
-      `INSERT INTO brain_patterns
-         (id, type, pattern, context, impact, anti_pattern, mitigation, examples,
-          frequency, memory_tier, verified, prune_candidate, extracted_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?,
-               1, 'short', 0, 0, ?)`,
-    ).run(
-      id,
-      type,
-      patternR.value,
-      contextR.value,
-      impact,
-      antiPattern ?? null,
-      mitigation ?? null,
-      examples ? JSON.stringify(examples) : null,
-      createdAt,
-    );
-
-    return json(ok<PatternStoreData>({ id, deduplicated: false, createdAt }));
-  } catch (e) {
-    const msg = e instanceof Error ? e.message : 'Insert failed';
-    return json(err('E_BRAIN_WRITE', msg), { status: 500 });
+  // The caller is a person in a browser, not the session or agent this server was started from.
+  // The scope keeps an ambient CLEO_DIR from redirecting the write to another project.
+  const result = await runWithConnectionHandle('studio', () =>
+    withStudioProjectScope(projectPath, () =>
+      memoryPatternStore(
+        {
+          pattern: patternR.value,
+          context: contextR.value,
+          type,
+          impact,
+          antiPattern,
+          mitigation,
+          examples,
+        },
+        projectPath,
+      ),
+    ),
+  );
+  if (!result.success) {
+    const { code, message, exitCode } = result.error;
+    return json(err(code, message), {
+      status: getErrorDefinition(exitCode ?? 1)?.httpStatus ?? 500,
+    });
   }
+
+  const { id, stored, extractedAt, originLinks } = result.data as Awaited<
+    ReturnType<typeof storePattern>
+  > & { originLinks: MemoryOriginReport };
+  return json(
+    ok<PatternStoreData>({
+      id,
+      deduplicated: !stored,
+      createdAt: toIsoUtc(extractedAt),
+      originLinks,
+    }),
+  );
 };

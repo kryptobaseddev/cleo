@@ -6,6 +6,8 @@
   @wave 1D
 -->
 <script lang="ts">
+  import { page } from '$app/state';
+  import { memoryHref } from '$lib/navigation.js';
   import { onMount } from 'svelte';
   import { Badge, Button, EmptyState, Spinner } from '$lib/ui';
   import {
@@ -161,7 +163,7 @@
       </span>
     </div>
     <div class="head-right">
-      <a class="canvas-pill" href="/brain?scope=brain&type=decision">Open in Canvas →</a>
+      <a class="canvas-pill" href="/brain?scope=brain&type=decision">View on map →</a>
       <Button variant="primary" size="sm" onclick={() => (modalOpen = true)}>
         + Store decision
       </Button>
@@ -248,6 +250,9 @@
 
             {#if expandedId === dec.id}
               <div class="tl-detail">
+                {#if page.data.activeProjectId}
+                  <a href={memoryHref(page.data.activeProjectId, dec.id)}>Open record and connections</a>
+                {/if}
                 <div class="detail-section">
                   <span class="detail-label">Rationale</span>
                   <p class="detail-text">{dec.rationale}</p>
@@ -260,12 +265,12 @@
                 {/if}
                 <div class="detail-footer">
                   {#if dec.context_task_id}
-                    <a class="ctx-chip" href={`/tasks#${dec.context_task_id}`}>
+                    <a class="ctx-chip" href={`/tasks/${dec.context_task_id}`}>
                       Task · <code>{dec.context_task_id}</code>
                     </a>
                   {/if}
                   {#if dec.context_epic_id}
-                    <a class="ctx-chip" href={`/tasks#${dec.context_epic_id}`}>
+                    <a class="ctx-chip" href={`/tasks/${dec.context_epic_id}`}>
                       Epic · <code>{dec.context_epic_id}</code>
                     </a>
                   {/if}

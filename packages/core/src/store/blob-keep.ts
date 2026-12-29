@@ -210,16 +210,54 @@ export function restoreBlob(cleoDir: string, sha256: string, primary: string): b
  * @param primary - The blob's primary path (pinned first, so the tombstone has
  *   a keep-link to guard).
  * @param now - The tombstone time (ms since the epoch).
+ * @param removed - The removed attachment's id and the content hashes it stood for, so a
+ *   repeated removal still knows them ({@link removedContents}, T16080).
  */
-export function tombstoneBlob(cleoDir: string, sha256: string, primary: string, now: number): void {
+export function tombstoneBlob(
+  cleoDir: string,
+  sha256: string,
+  primary: string,
+  now: number,
+  removed?: { readonly attachmentId: string; readonly contents: readonly string[] },
+): void {
   pinBlob(cleoDir, sha256, primary);
   const keep = keepPath(cleoDir, sha256);
   try {
     mkdirSync(dirname(keep), { recursive: true });
-    writeFileSync(`${keep}.tomb`, JSON.stringify({ primary, at: now }));
+    writeFileSync(`${keep}.tomb`, JSON.stringify({ primary, at: now, ...removed }));
   } catch {
     // best effort: without a tombstone the blob is simply kept
   }
+}
+
+/**
+ * The content hashes a removed attachment stood for, from its tombstone (T16080).
+ *
+ * @param cleoDir - The project's `.cleo` directory.
+ * @param ref - The attachment's id, or a content hash, which always names itself too.
+ * @returns The hashes; empty for a name nothing removed here carried.
+ */
+export function removedContents(cleoDir: string, ref: string): string[] {
+  const contents = new Set(/^[0-9a-f]{64}$/i.test(ref) ? [ref.toLowerCase()] : []);
+  const root = join(cleoDir, 'attachments', 'keep');
+  const files = existsSync(root) ? readdirSync(root, { recursive: true, encoding: 'utf8' }) : [];
+  for (const file of files) {
+    if (!file.endsWith('.tomb')) continue;
+    let tomb: unknown;
+    try {
+      tomb = JSON.parse(readFileSync(join(root, file), 'utf8'));
+    } catch {
+      continue;
+    }
+    if (typeof tomb !== 'object' || tomb === null || !('contents' in tomb)) continue;
+    const named =
+      contents.has(file.slice(0, -'.tomb'.length).replace(/[\\/]/, '')) ||
+      ('attachmentId' in tomb && tomb.attachmentId === ref);
+    if (!named || !Array.isArray(tomb.contents)) continue;
+    for (const sha256 of tomb.contents) if (typeof sha256 === 'string') contents.add(sha256);
+    break;
+  }
+  return [...contents];
 }
 
 /** What {@link collectBlobGarbage} did. */
@@ -336,6 +374,13 @@ export function isTombstoned(cleoDir: string, sha256: string): boolean {
 export function unpinBlob(cleoDir: string, sha256: string): void {
   rmSync(keepPath(cleoDir, sha256), { force: true });
   rmSync(`${keepPath(cleoDir, sha256)}.tomb`, { force: true });
+}
+
+/** The bytes as text when they are valid UTF-8 without NUL bytes; else null. */
+export function utf8TextOf(buf: Buffer): string | null {
+  if (buf.includes(0)) return null;
+  const text = buf.toString('utf-8');
+  return Buffer.from(text, 'utf-8').equals(buf) ? text : null;
 }
 
 /**
