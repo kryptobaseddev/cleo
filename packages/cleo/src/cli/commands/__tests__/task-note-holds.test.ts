@@ -17,7 +17,7 @@ import { callTool } from '@cleocode/runtime/gateway/mcp';
 import { runCommand } from 'citty';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { drainWarnings } from '../../../../../core/src/output.js';
-import { refreshLeadCrashCheckpoint } from '../../../../../core/src/sessions/lead-checkpoint.js';
+import * as checkpoints from '../../../../../core/src/sessions/lead-checkpoint.js';
 import {
   bindTestSession,
   createTestDb,
@@ -691,6 +691,65 @@ describe('T16486 work notes newer than the saved action', () => {
   const readFirst = 'cleo show T4061 --recent-notes 1 --before-note 491';
   const action = 'Release the build. Read the latest queue on T4061.';
 
+  it.each([
+    'numbered',
+    'legacy',
+  ])('ignores its own %s save on the named focus but catches the next note', async (format) => {
+    const lead = (await env.accessor.loadSessions({ status: 'active' })).find(
+      (s) => s.id === LEAD,
+    )!;
+    await env.accessor.upsertSingleSession({
+      ...lead,
+      taskWork: { taskId: 'T001', setAt: new Date().toISOString() },
+    });
+    const prepare = checkpoints.prepareLeadCrashCheckpoint;
+    const start = Date.now();
+    try {
+      vi.setSystemTime(start);
+      vi.spyOn(checkpoints, 'prepareLeadCrashCheckpoint').mockImplementationOnce(
+        async (...args) => {
+          const prepared = await prepare(...args);
+          if (format === 'legacy' && prepared && typeof prepared !== 'string') {
+            delete prepared.checkpoint.intent?.noteNumber;
+          }
+          vi.setSystemTime(start + 2000);
+          return prepared;
+        },
+      );
+      await save('T001', 'Read T001.');
+      expect(Date.now()).toBe(start + 2000);
+      const saved = await crash();
+      expect(saved).not.toHaveProperty('workNoteCheck');
+      if (format === 'numbered') expect(saved).toMatchObject({ intent: { noteNumber: 1 } });
+      expect(await surfaces.board()).toMatchObject({ handoffState: 'current' });
+      vi.setSystemTime(start + 3000);
+      await note('T001', 'Release complete.');
+      expect(await crash()).toMatchObject({
+        workNoteCheck: { newer: 1, readFirst: 'cleo show T001 --recent-notes 1 --before-note 2' },
+      });
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it.each([
+    1, 17,
+  ])('keeps a usable handoff with %i task references and one unchecked', async (count) => {
+    const ids = Array.from({ length: count }, (_, i) => `T${100 + i}`);
+    if (count > 1)
+      await seedTasks(
+        env.accessor,
+        ids.map((id) => ({ id, title: id })),
+      );
+    await save('T001', `Review ${ids.join(' ')}.`);
+    expect(await surfaces.board()).toMatchObject({
+      handoffState: 'current',
+      handoff: { success: true },
+      workNoteCheck: { newer: 0, unchecked: 1 },
+    });
+    expect(await surfaces.resume()).toMatchObject({ workNoteCheck: { newer: 0, unchecked: 1 } });
+  });
+
   it('keeps an exact lookup beside many holds when note times tie within a second', async () => {
     await seedTasks(env.accessor, [
       {
@@ -741,7 +800,10 @@ describe('T16486 work notes newer than the saved action', () => {
       asLead();
       drainWarnings();
       expect(
-        await refreshLeadCrashCheckpoint(env.tempDir, LEAD, { command: true, force: true }),
+        await checkpoints.refreshLeadCrashCheckpoint(env.tempDir, LEAD, {
+          command: true,
+          force: true,
+        }),
       ).toBe('refreshed');
       expect(drainWarnings() ?? []).toContainEqual(
         expect.objectContaining({

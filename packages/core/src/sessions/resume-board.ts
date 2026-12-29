@@ -3164,10 +3164,10 @@ async function projectLeadSnapshot(
   }
   const outdated =
     input.changes?.outdated ??
-    (input.workNoteCheck && {
+    (input.workNoteCheck?.readFirst && {
       message: input.workNoteCheck.newer
         ? 'A work note is newer than the saved action.'
-        : 'Work note coverage is incomplete.',
+        : 'A work note may have changed in the same second as the saved action.',
       fix: 'Review workNoteCheck and verify the saved action before acting.',
     });
   if (outdated && typed.success && !holds) {
