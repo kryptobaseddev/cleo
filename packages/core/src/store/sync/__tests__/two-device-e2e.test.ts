@@ -27,6 +27,7 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import type { DatabaseSync } from 'node:sqlite';
+import { inflateRawSync } from 'node:zlib';
 import type { CloudWarning } from '@cleocode/contracts';
 import type { LedgerTxn } from '@cleocode/contracts/ledger';
 import { SYNC_SCHEMA_VERSION } from '@cleocode/contracts/sync-schema.js';
@@ -79,11 +80,14 @@ import {
   type StreamCursor,
 } from '../pull.js';
 import { pushStream } from '../push.js';
+import { rebindAtHead } from '../rebind.js';
 import { reconcileCopy } from '../reconcile-copy.js';
-import { planRepair } from '../repair.js';
-import { activeReplica, ensureProjectReplica } from '../replica.js';
+import { planRepair, repairSuspectTables } from '../repair.js';
+import { activeReplica, ensureProjectReplica, rebindReplica } from '../replica.js';
 import { ReplicaRegistry } from '../replica-registry.js';
 import { rowChash, type SecretSeals, sealPending } from '../sealer.js';
+import { recordUndoBudget } from '../sequencing.js';
+import { markSuspect } from '../structural.js';
 import { firstBadTxnSignature, signTxn } from '../txn-signing.js';
 
 const SYNC_SCHEMA = resolve(import.meta.dirname, '../../../../migrations/sync-journal');
@@ -564,6 +568,247 @@ describe('evidence dropped with a refused reopen can be brought back (T16357)', 
     await pull(a, stream);
     await pull(b, stream);
     for (const r of [a, b]) expect(row(r)).toEqual({ status: 'done', evidence: '{"v":"third"}' });
+  });
+});
+
+describe('unsent work survives a replica change as it was written (T16418)', () => {
+  const newTask = (id: string, more = "'pending', NULL, NULL, NULL, NULL"): string =>
+    `INSERT INTO tasks_tasks (id, title, type, priority, uid, birth_fp, status, completed_at,
+       cancelled_at, pipeline_stage, verification_json)
+     VALUES ('${id}', 'shared', 'task', 'medium', 'uid-${id}', 'fp-${id}', ${more});`;
+  const by = (op: string): string => JSON.stringify({ op, session: 'S9', agent: 'agent-a' });
+  const retitle = (r: Replica, id: string, title: string): void =>
+    write(r.db, `UPDATE tasks_tasks SET title = '${title}' WHERE id = '${id}'`, by('tasks.update'));
+
+  /** Both devices hold open tasks T1, T4 and T5, done T2, cancelled T3 and the ended session S1. */
+  async function sharedRows() {
+    const { a, b } = await twoDevices();
+    const stream = fakeStream();
+    write(
+      a.db,
+      `${newTask('T1')} ${newTask('T4')} ${newTask('T5')}
+       ${newTask('T2', `'done', '2026-12-25T00:00:00.000Z', NULL, 'contribution', '{"v":"first"}'`)}
+       ${newTask('T3', "'cancelled', NULL, '2026-12-25T00:00:00.000Z', 'cancelled', NULL")}
+       INSERT INTO tasks_sessions (id, name, status, ended_at, uid, birth_fp)
+         VALUES ('S1', 'shared', 'ended', '2026-12-25T00:00:00.000Z', 'uid-S1', 'fp-S1');`,
+    );
+    await push(a, stream);
+    await pull(b, stream);
+    await pull(a, stream);
+    return { a, b, stream };
+  }
+
+  /** What A did offline: old titles for T1 and T5, then T2, T3 and S1 opened again. */
+  function offlineWork(a: Replica): void {
+    retitle(a, 'T1', 'older on A');
+    retitle(a, 'T5', 'older on A');
+    write(
+      a.db,
+      `UPDATE tasks_tasks SET status = 'pending', completed_at = NULL,
+         verification_json = '{"v":"second"}' WHERE id = 'T2'`,
+      by('tasks.reopen'),
+    );
+    write(
+      a.db,
+      "UPDATE tasks_tasks SET status = 'pending', cancelled_at = NULL WHERE id = 'T3'",
+      by('tasks.restore'),
+    );
+    write(
+      a.db,
+      "UPDATE tasks_sessions SET status = 'active', ended_at = NULL WHERE id = 'S1'",
+      by('session.resume'),
+    );
+  }
+
+  const openOptions = (r: Replica, name: string) => ({
+    dbPath: join(dir, name, '.cleo', 'cleo.db'),
+    scope: 'project' as const,
+    mode: 'test' as const,
+    registry: new ReplicaRegistry(join(dir, `registry-${name}.json`), r.device),
+  });
+
+  const WAYS: ReadonlyArray<{
+    readonly way: string;
+    readonly change: (a: Replica, stream: Stream) => Promise<void>;
+  }> = [
+    { way: 'the same replica', change: async () => {} },
+    {
+      way: 'a copy that reconciles with the stream',
+      change: async (a, stream) => {
+        rebindReplica(a.db, openOptions(a, 'a'), 'device-reenrolled');
+        mkdirSync(join(dir, 'scratch'), { recursive: true });
+        const merged = getDualScopeNativeDb(
+          await openDualScopeDbAtPath('project', join(dir, 'scratch', 'cleo.db'), undefined, {
+            dedicated: true,
+            syncMode: 'off',
+          }),
+        );
+        setSyncFlag(merged, 'sync.pull', true, { schemaRoot: SYNC_SCHEMA, allowUnreleased: true });
+        const pulled = await pullStream(merged, {
+          scope: 'project',
+          stream: STREAM,
+          replica: randomUUID(),
+          pull: stream.pull,
+          verify: () => null,
+          initialCursor: START,
+          now: nextClock,
+          env: {},
+          seal: () => {},
+        });
+        expect(pulled.refused).toBeNull();
+        const report = reconcileCopy(a.db, merged, {
+          scope: 'project',
+          stream: STREAM,
+          mergedCursor: readStreamCursor(merged, STREAM) ?? START,
+          now: nextClock,
+        });
+        expect(report).not.toBeNull();
+      },
+    },
+    {
+      way: 'a full undo budget at the head of the stream',
+      change: async (a, stream) => {
+        await pull(a, stream);
+        recordUndoBudget(a.db, new Date(nextClock()).toISOString(), 1);
+        const report = rebindAtHead(a.db, {
+          ...openOptions(a, 'a'),
+          stream: STREAM,
+          cursor: readStreamCursor(a.db, STREAM) ?? START,
+          undoBudgetBytes: 1,
+        });
+        expect(report).not.toBeNull();
+      },
+    },
+  ];
+
+  const decode = (s: PulledStreamSegment): LedgerTxn[] =>
+    JSON.parse(inflateRawSync(s.plaintext).toString('utf8')) as LedgerTxn[];
+  const opened = (r: Replica): unknown => [
+    ...r.db
+      .prepare(
+        "SELECT id, status, verification_json AS evidence FROM tasks_tasks WHERE id IN ('T2', 'T3') ORDER BY id",
+      )
+      .all(),
+    ...r.db.prepare("SELECT id, status FROM tasks_sessions WHERE id = 'S1'").all(),
+  ];
+  const titleOf = (r: Replica, id: string): unknown =>
+    r.db.prepare('SELECT title FROM tasks_tasks WHERE id = ?').get(id)?.title;
+  const settleAll = async (a: Replica, b: Replica, stream: Stream): Promise<void> => {
+    for (let round = 0; round < 3; round++) {
+      for (const r of [a, b]) {
+        await push(r, stream);
+        await pull(r, stream);
+      }
+    }
+  };
+
+  describe.each(WAYS)('$way', ({ change }) => {
+    it('a task or session opened again and not yet sent stays open on both devices', async () => {
+      const { a, b, stream } = await sharedRows();
+      offlineWork(a);
+      const want = opened(a);
+      expect(want).toEqual([
+        { id: 'T2', status: 'pending', evidence: '{"v":"second"}' },
+        { id: 'T3', status: 'pending', evidence: null },
+        { id: 'S1', status: 'active' },
+      ]);
+      await change(a, stream);
+      await settleAll(a, b, stream);
+      expect(opened(a)).toEqual(want);
+      expect(opened(b)).toEqual(want);
+    });
+
+    it('an older unsent edit neither beats a newer one nor hides the conflict', async () => {
+      const { a, b, stream } = await sharedRows();
+      offlineWork(a);
+      retitle(b, 'T1', 'newer on B');
+      await push(b, stream); // before A changes its replica
+      retitle(b, 'T5', 'newer on B'); // still unsent then
+      retitle(a, 'T4', 'latest on A'); // A's clock is past both of B's edits
+      await change(a, stream);
+      await settleAll(a, b, stream);
+      for (const r of [a, b]) {
+        expect([titleOf(r, 'T1'), titleOf(r, 'T5'), titleOf(r, 'T4')]).toEqual([
+          'newer on B',
+          'newer on B',
+          'latest on A',
+        ]);
+        const divergent = listConflicts(r.db, { stream: STREAM })
+          .filter((c) => c.columns.includes('title'))
+          .map((c) => c.uid);
+        expect([...new Set(divergent)].sort(), 'both edits are on record').toEqual([
+          'uid-T1',
+          'uid-T5',
+        ]);
+      }
+    });
+
+    it('each change is sent again alone, in order, with its kind, actor, old values and clocks', async () => {
+      const { a, stream } = await sharedRows();
+      offlineWork(a);
+      settle(a);
+      const sealed = (
+        a.db
+          .prepare(
+            `SELECT txn, hlc, kind, via, actor FROM _sync_txn
+              WHERE state = 'sealed' ORDER BY local_seq`,
+          )
+          .all() as Array<Record<'txn' | 'hlc' | 'kind' | 'via' | 'actor', string>>
+      ).map(({ txn, actor, ...t }) => ({
+        ...t,
+        actor: JSON.parse(actor) as unknown,
+        ops: (
+          a.db.prepare('SELECT body FROM _sync_op WHERE txn = ? ORDER BY idx').all(txn) as Array<{
+            body: string;
+          }>
+        ).map((o) => JSON.parse(o.body) as unknown),
+      }));
+      expect(sealed).toHaveLength(5);
+      const before = stream.segments.length;
+      await change(a, stream);
+      await push(a, stream);
+      const sent = stream.segments.slice(before).flatMap(decode);
+      expect(sent.every((t) => t.txn.startsWith(`${replicaOf(a)}:`))).toBe(true);
+      expect(
+        sent
+          .filter((t) => t.kind !== 'retire')
+          .map(({ hlc, kind, via, actor, ops }) => ({ hlc, kind, via, actor, ops })),
+      ).toEqual(sealed);
+    });
+  });
+
+  it('a repair of a write made behind the journal beats neither a newer edit nor a reopen, and shows both', async () => {
+    const { a, b, stream } = await sharedRows();
+    settle(a);
+    dropCaptureTriggers(a.db);
+    a.db.exec(
+      `UPDATE tasks_tasks SET title = 'behind the journal' WHERE id IN ('T1', 'T4');
+       UPDATE tasks_tasks SET completed_at = '2026-12-26T00:00:00.000Z' WHERE id = 'T2';`,
+    );
+    installCaptureTriggers(a.db, 'project');
+    retitle(b, 'T1', 'newer on B');
+    write(
+      b.db,
+      "UPDATE tasks_tasks SET status = 'pending', completed_at = NULL WHERE id = 'T2'",
+      by('tasks.reopen'),
+    );
+    markSuspect(a.db, 'project', ['tasks_tasks']);
+    const report = repairSuspectTables(a.db, {
+      scope: 'project',
+      replica: replicaOf(a),
+      env: {},
+      allowUnreleased: true,
+      now: nextClock,
+    });
+    expect(report.tables[0]?.counts.updates).toBe(3);
+    await settleAll(a, b, stream);
+    for (const r of [a, b]) {
+      expect(titleOf(r, 'T1')).toBe('newer on B');
+      expect(titleOf(r, 'T4'), 'nobody else changed it').toBe('behind the journal');
+      expect(opened(r)).toMatchObject([{ id: 'T2', status: 'pending' }, {}, {}]);
+      const shown = listConflicts(r.db, { stream: STREAM }).map((c) => c.uid);
+      expect(shown).toEqual(expect.arrayContaining(['uid-T1', 'uid-T2']));
+    }
   });
 });
 
