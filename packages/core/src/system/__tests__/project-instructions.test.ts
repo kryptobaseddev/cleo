@@ -7,10 +7,18 @@
 
 import { execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import {
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  rmSync,
+  symlinkSync,
+  writeFileSync,
+} from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
-import { undoGlobalInstructions } from '@cleocode/caamp';
+import { resetDetectionCache, resetRegistry, undoGlobalInstructions } from '@cleocode/caamp';
 import { CAAMP_MARKER_END, CAAMP_MARKER_START } from '@cleocode/contracts/caamp-markers';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import {
@@ -54,6 +62,9 @@ beforeEach(() => {
   put(join(base, '.cleo', 'templates', 'CLEO-INJECTION.md'), '# CLEO Protocol\n\nVersion: 9.0.0\n');
   put(join(base, '.agents', 'AGENTS.md'), block('@~/.cleo/templates/CLEO-INJECTION.md'));
   mkdirSync(project);
+  // The registry resolves $HOME once.
+  resetRegistry();
+  resetDetectionCache();
 });
 
 afterEach(() => {
@@ -62,6 +73,8 @@ afterEach(() => {
     else process.env[name] = value;
   }
   rmSync(base, { recursive: true, force: true });
+  resetRegistry();
+  resetDetectionCache();
 });
 
 describe('checkProjectInstructions (T16507 AC2)', () => {
@@ -151,13 +164,82 @@ describe('repairProjectInstructions (T16507 AC2)', () => {
     expect(read('AGENTS.md')).toBe(edited);
   });
 
-  it('keeps an untracked copy while a harness may need it, but links a tracked one', async () => {
+  it('writes no link that leads nowhere', async () => {
+    put(join(project, 'AGENTS.md'), oldCopy());
+    put(join(project, '.cleo', 'config.json'), '{"injection":{"delivery":"reference"}}');
+    rmSync(join(base, '.cleo', 'templates'), { recursive: true });
+    const { repair } = await repairProjectInstructions({ projects: projects(), delivered: false });
+    expect(repair?.files).toEqual([expect.objectContaining({ action: 'needs-review' })]);
+    expect(repair?.files[0]?.reason).toContain('CLEO-INJECTION.md');
+    expect(read('AGENTS.md')).toBe(oldCopy());
+  });
+
+  it('gives CLAUDE.md its own CLEO links when AGENTS.md brings none', async () => {
+    put(join(project, 'AGENTS.md'), MINE);
+    put(join(project, 'CLAUDE.md'), oldCopy());
+    await repairProjectInstructions({ projects: projects(), delivered: true });
+    expect(read('AGENTS.md')).toBe(MINE);
+    expect(read('CLAUDE.md')).toBe(block(`@AGENTS.md\n${LINKS}`));
+  });
+
+  it("leaves out a harness's global file and the hub, also behind a link", async () => {
+    const codex = join(base, '.codex');
+    const dotfiles = join(base, 'dotfiles');
+    put(join(codex, 'CLAUDE.md'), MINE);
+    put(join(dotfiles, 'AGENTS.md'), oldCopy());
+    symlinkSync(join(dotfiles, 'AGENTS.md'), join(codex, 'AGENTS.md'));
+    const report = await repairProjectInstructions({
+      projects: [codex, dotfiles, join(base, '.agents')].map((path) => ({ name: 'home', path })),
+      delivered: true,
+    });
+    expect(report.projects.map(({ files }) => files.length)).toEqual([1, 0, 0]);
+    expect(report.needsRepair).toEqual([]);
+    expect(readFileSync(join(dotfiles, 'AGENTS.md'), 'utf-8')).toBe(oldCopy());
+
+    const { ensureInjection } = await import('../../injection.js');
+    expect((await ensureInjection(dotfiles, { mode: 'upgrade' })).action).toBe('skipped');
+    expect(readFileSync(join(dotfiles, 'AGENTS.md'), 'utf-8')).toBe(oldCopy());
+  });
+
+  it('refreshes an old copy where a harness needs one, then has nothing left to do', async () => {
+    put(join(project, 'AGENTS.md'), oldCopy() + MINE);
+    put(join(project, 'CLAUDE.md'), oldCopy());
+    const options = { projects: projects(), delivered: false };
+    const { needsRepair, projects: after } = await repairProjectInstructions(options);
+    expect(needsRepair).toEqual([]);
+    expect(after[0]?.files.map(({ state, versions }) => [state, versions])).toEqual([
+      ['copy', ['9.0.0']],
+      ['copy', ['9.0.0']],
+    ]);
+    expect(read('AGENTS.md').endsWith(MINE)).toBe(true);
+    expect(read('CLAUDE.md')).toContain('- keep me');
+    expect((await checkProjectInstructions({ ...options, delivered: true })).needsRepair).toEqual([
+      join(project, 'AGENTS.md'),
+      join(project, 'CLAUDE.md'),
+    ]);
+  });
+
+  it('trusts global files only when every installed harness is proven to read its own', async () => {
+    const { getAllProviders } = await import('@cleocode/caamp');
+    const proven = getAllProviders().filter((provider) => provider.projectLinksSuffice);
+    expect(proven.map(({ id }) => id).sort()).toEqual([
+      'claude-code',
+      'claude-desktop',
+      'codex',
+      'gemini-cli',
+      'kimi',
+      'opencode',
+      'pi',
+    ]);
+  });
+
+  it('refreshes an untracked copy while a harness may need it, but links a tracked one', async () => {
     put(join(project, 'AGENTS.md'), oldCopy());
     put(join(project, 'CLAUDE.md'), oldCopy());
     execFileSync('git', ['init', '-q'], { cwd: project });
     execFileSync('git', ['add', 'AGENTS.md'], { cwd: project });
     await repairProjectInstructions({ projects: projects(), delivered: false });
     expect(read('AGENTS.md')).toBe(block(LINKS));
-    expect(read('CLAUDE.md')).toBe(oldCopy());
+    expect(read('CLAUDE.md')).toContain('Version: 9.0.0');
   });
 });

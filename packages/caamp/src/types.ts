@@ -422,6 +422,8 @@ export interface Provider {
   instructionDelivery?: InstructionDeliveryForm;
   /** The harness reads `~/.agents/AGENTS.md` on its own. @defaultValue false */
   readsGlobalHub?: boolean;
+  /** Proven: links in project files suffice, no embedded copy needed. @defaultValue false */
+  projectLinksSuffice?: boolean;
 
   /** Resolved global skills directory path. */
   pathSkills: string;

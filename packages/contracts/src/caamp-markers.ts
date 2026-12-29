@@ -446,7 +446,7 @@ export interface ProjectInstructionReport {
   unreachable: number;
   /** Global instruction files that hold CLEO text outside the block. */
   global: InstructionFileReport[];
-  /** Files a repair would look at: every `copy`, `old` and `damaged` one. */
+  /** Files a repair would look at: every `old` and `damaged` one, and a `copy` where links suffice. */
   needsRepair: string[];
   /** The one command that repairs them, or null. */
   remedy: string | null;

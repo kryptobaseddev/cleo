@@ -14,7 +14,7 @@
  * @task T9420
  */
 
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { _resetCleoPlatformPathsCache } from '@cleocode/paths';
@@ -924,6 +924,10 @@ describe('harness section', () => {
       const written = readFileSync(codex, 'utf-8');
       expect(written).toContain('Check authority first.');
       expect(written).toContain('# My rule\n');
+      // The recorded consent covers existing blocks only, in later runs too.
+      rmSync(kimi);
+      await run(false);
+      expect(existsSync(kimi)).toBe(false);
     } finally {
       resetRegistry();
       resetDetectionCache();

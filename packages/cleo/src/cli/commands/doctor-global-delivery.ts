@@ -42,17 +42,10 @@ async function projectReport(
     '@cleocode/core/system/project-instructions.js'
   );
   if (result === null) return checkProjectInstructions();
-  const planned = result.receipt.instructions;
-  return repairProjectInstructions(
-    dryRun && planned !== null
-      ? {
-          dryRun,
-          delivered:
-            planned.findings.length === 0 &&
-            planned.files.every((file) => file.action === 'planned' || file.action === 'intact'),
-        }
-      : { dryRun },
-  );
+  return repairProjectInstructions({
+    dryRun,
+    planned: dryRun ? result.receipt.instructions : null,
+  });
 }
 
 /**
@@ -86,8 +79,8 @@ export const doctorGlobalDeliveryCommand = defineCommand({
       description:
         'Also list the instruction files of every registered project: linked, embedded copy, old ' +
         'copy, and CLEO text written by hand (file and line, never changed). With --repair: give ' +
-        'every harness its global block, then turn the copies in the projects into links, with ' +
-        'backups and one receipt',
+        'every harness its global block, then turn the copies in the projects into links (or refresh ' +
+        'an old copy where a harness needs one), with backups and one receipt',
     },
     undo: {
       type: 'string',

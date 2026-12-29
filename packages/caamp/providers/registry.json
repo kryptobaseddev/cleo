@@ -141,6 +141,7 @@
       "pathGlobal": "$HOME/.claude",
       "pathProject": ".claude",
       "instructFile": "CLAUDE.md",
+      "projectLinksSuffice": true,
       "instructionDelivery": "link",
       "instructionReferences": [
         "@~/.cleo/templates/CLEO-INJECTION.md",
@@ -341,6 +342,7 @@
       "pathGlobal": "$HOME/.codex",
       "pathProject": ".codex",
       "instructFile": "AGENTS.md",
+      "projectLinksSuffice": true,
       "instructionReferences": [
         "@~/.cleo/templates/CLEO-INJECTION.md",
         "@.cleo/memory-bridge.md"
@@ -407,6 +409,7 @@
       "pathGlobal": "$HOME/.gemini",
       "pathProject": ".gemini",
       "instructFile": "GEMINI.md",
+      "projectLinksSuffice": true,
       "instructionReferences": [
         "@~/.cleo/templates/CLEO-INJECTION.md",
         "@.cleo/memory-bridge.md"
@@ -523,6 +526,7 @@
       "pathGlobal": "$CONFIG/opencode",
       "pathProject": ".opencode",
       "instructFile": "AGENTS.md",
+      "projectLinksSuffice": true,
       "instructionDelivery": "config-list",
       "instructionReferences": [
         "@~/.cleo/templates/CLEO-INJECTION.md",
@@ -637,6 +641,7 @@
       "pathGlobal": "$HOME/.kimi-code",
       "pathProject": ".kimi",
       "instructFile": "AGENTS.md",
+      "projectLinksSuffice": true,
       "readsGlobalHub": true,
       "instructionReferences": [
         "@~/.cleo/templates/CLEO-INJECTION.md",
@@ -776,6 +781,7 @@
       "pathGlobal": "$CLAUDE_DESKTOP_CONFIG",
       "pathProject": "",
       "instructFile": "CLAUDE.md",
+      "projectLinksSuffice": true,
       "pathSkills": "",
       "pathProjectSkills": "",
       "detection": {
@@ -2008,6 +2014,7 @@
       "pathGlobal": "$HOME/.pi/agent",
       "pathProject": ".pi",
       "instructFile": "AGENTS.md",
+      "projectLinksSuffice": true,
       "instructionReferences": [
         "@~/.cleo/templates/CLEO-INJECTION.md",
         "@.cleo/memory-bridge.md"

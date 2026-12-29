@@ -3,8 +3,8 @@
  *
  * A project file holds CLEO as links (always current), as an embedded copy
  * (old after the next release), or as text someone wrote by hand. The check
- * lists all of them; the repair turns copies into links and never touches a
- * handwritten line.
+ * lists all of them; the repair turns copies into links, or refreshes them where
+ * a harness needs one, and never touches a handwritten line.
  *
  * Code placed in `packages/core/` per Package-Boundary Check — verified against AGENTS.md.
  *
@@ -24,9 +24,11 @@ import type {
 import {
   getInjectionTemplateContent,
   globalFilesDeliver,
+  globalInstructionFiles,
   type InjectionCheckResult,
   projectInstructionReference,
   projectLinkPolicy,
+  providerFileReference,
   staleEmbeddedSources,
 } from '../injection.js';
 
@@ -81,7 +83,8 @@ function findHandwritten(
     }
     const starts = line.includes('<!-- CLEO:START');
     if (starts) {
-      legacy = true;
+      // Without its end marker only this line is known to be the old block.
+      legacy = lines.slice(index).some((later) => later.includes('<!-- CLEO:END'));
       current = null;
     }
     const copied = line.trim().length >= COPIED_LINE_MIN_LENGTH && protocol.has(line.trim());
@@ -169,6 +172,8 @@ async function localProjects(
 export interface ProjectInstructionOptions {
   /** Projects to look at. @defaultValue every registered project on this machine */
   projects?: LocalProject[];
+  /** Whether links suffice here. @defaultValue {@link globalFilesDeliver} */
+  delivered?: boolean;
 }
 
 /**
@@ -195,8 +200,8 @@ export async function checkProjectInstructions(
     'AGENTS.md',
     ...caamp.getAllProviders().map((provider) => provider.instructFile),
   ]);
-  const inspect = (paths: Iterable<string>): InstructionFileReport[] => {
-    const seen = new Set<string>();
+  const inspect = (paths: Iterable<string>, leaveOut?: Set<string>): InstructionFileReport[] => {
+    const seen = new Set(leaveOut);
     const reports: InstructionFileReport[] = [];
     for (const path of paths) {
       const report = inspectFile(path, caamp, protocol);
@@ -208,9 +213,15 @@ export async function checkProjectInstructions(
     }
     return reports;
   };
+  // A project may be a harness's home or the dotfiles behind it: those files are
+  // global ones, in another form.
+  const globals = globalInstructionFiles(caamp);
   const projects = found.map((project) => ({
     ...project,
-    files: inspect([...names].map((name) => join(project.path, name))),
+    files: inspect(
+      [...names].map((name) => join(project.path, name)),
+      globals,
+    ),
   }));
   const global = inspect([
     join(homedir(), '.agents', 'AGENTS.md'),
@@ -218,10 +229,19 @@ export async function checkProjectInstructions(
       .getInstalledProviders()
       .flatMap((provider) => caamp.resolveGlobalInstructionPath(provider) ?? []),
   ]).filter((file) => file.handwritten.length > 0);
-  const needsRepair = projects
-    .flatMap((project) => project.files)
-    .filter((file) => file.state === 'copy' || file.state === 'old' || file.state === 'damaged')
-    .map((file) => file.path);
+  const needsRepair: string[] = [];
+  let delivered = options.delivered;
+  for (const { path: root, files } of projects) {
+    // A current copy is right where a harness needs one.
+    const copies = files.some((file) => file.state === 'copy');
+    if (copies) delivered ??= await globalFilesDeliver();
+    const linked = copies ? await projectLinkPolicy(root, delivered) : () => false;
+    for (const { path, state } of files) {
+      if (state === 'old' || state === 'damaged' || (state === 'copy' && linked(path))) {
+        needsRepair.push(path);
+      }
+    }
+  }
   return {
     projects,
     unreachable,
@@ -267,12 +287,12 @@ export async function projectInstructionCheck(): Promise<InjectionCheckResult> {
     if (report.needsRepair.length > 0) {
       return result(
         'warning',
-        `${report.needsRepair.length} instruction file(s) in registered projects hold a copy of the CLEO text instead of links${note}`,
+        `${report.needsRepair.length} instruction file(s) in registered projects hold an old or damaged copy of the CLEO text, or a copy where links suffice${note}`,
         `${PROJECT_INSTRUCTION_REMEDY} (preview: add --dry-run)`,
         details,
       );
     }
-    const summary = `Instruction files of ${report.projects.length} registered project(s) hold no CLEO copy`;
+    const summary = `Instruction files of ${report.projects.length} registered project(s) load the current CLEO text`;
     return result(byHand.length > 0 ? 'info' : 'passed', summary + note, null, details);
   } catch (err) {
     const why = err instanceof Error ? err.message : String(err);
@@ -282,11 +302,13 @@ export async function projectInstructionCheck(): Promise<InjectionCheckResult> {
 
 /**
  * Turn every embedded copy in the registered projects into links, for a command
- * the user ran. Text that is not CLEO's moves below the block, a doubt leaves
- * the file alone, no file is created, and one receipt undoes the run
- * (`cleo doctor global-delivery --undo`).
+ * the user ran. Where an installed harness needs a copy, an old one becomes a
+ * current one. Text that is not CLEO's moves below the block, a doubt or a link
+ * that leads nowhere leaves the file alone, no file is created, and one receipt
+ * undoes the run (`cleo doctor global-delivery --undo`).
  *
- * @param options - Projects, dry run, and whether the global files deliver CLEO.
+ * @param options - Projects, whether links suffice, dry run, and the dry run of
+ *   the global refresh that would come first.
  * @returns The state after the run (before it, for a dry run) and the outcome per file.
  * @example
  * ```typescript
@@ -294,11 +316,14 @@ export async function projectInstructionCheck(): Promise<InjectionCheckResult> {
  * ```
  */
 export async function repairProjectInstructions(
-  options: ProjectInstructionOptions & { dryRun?: boolean; delivered?: boolean } = {},
+  options: ProjectInstructionOptions & {
+    dryRun?: boolean;
+    planned?: GlobalInstructionSyncResult | null;
+  } = {},
 ): Promise<ProjectInstructionReport> {
   const caamp = await import('@cleocode/caamp');
-  const before = await checkProjectInstructions(options);
-  const delivered = options.delivered ?? (await globalFilesDeliver());
+  const delivered = options.delivered ?? (await globalFilesDeliver(options.planned));
+  const before = await checkProjectInstructions({ ...options, delivered });
   const needed = new Set(before.needsRepair);
   const left: GlobalInstructionSyncFile[] = [];
   const targets: Parameters<typeof caamp.syncInstructionFiles>[0] = [];
@@ -314,26 +339,36 @@ export async function repairProjectInstructions(
     const reference = await projectInstructionReference(project.path);
     const agentsMd = join(project.path, 'AGENTS.md');
     const root = realpathSync(project.path) + sep;
+    const ownRules = read(agentsMd).replace(caamp.blockPattern(), '');
     for (const { path } of files) {
+      const own = path === agentsMd;
+      const useLinks = linked(path);
+      const delivery = await caamp.resolveInstructionDelivery(
+        own || useLinks ? reference : `${reference}\n\n${ownRules}`,
+        project.path,
+      );
+      // Links to nothing, or half a copy, must not replace a usable copy.
+      const broken = delivery.findings.filter((finding) => finding.kind !== 'duplicate');
       const reason = !realpathSync(path).startsWith(root)
         ? 'a link to a file outside the project'
-        : linked(path)
-          ? null
-          : 'a harness here may need this copy: its global file does not deliver CLEO, or the project asks for a copy (injection.delivery)';
+        : broken.length > 0
+          ? `CLEO's text cannot be loaded from here: ${broken.map(({ kind, path: source }) => `${kind}: ${source}`).join('; ')}`
+          : null;
       if (reason !== null) {
         left.push({ path, providers: [], action: 'needs-review', reason });
         continue;
       }
+      const links = own ? reference : providerFileReference(read(agentsMd), reference);
       targets.push({
         path,
-        body: path === agentsMd || !existsSync(agentsMd) ? reference : '@AGENTS.md',
+        body: useLinks ? links : delivery.content,
         known: [
           reference,
           ...EARLIER_BLOCK_LINES,
           ...hub,
           read(join(project.path, '.cleo', 'project-context.json')),
           // A copy in CLAUDE.md also holds the project's own AGENTS.md rules.
-          ...(path === agentsMd ? [] : [read(agentsMd).replace(caamp.blockPattern(), '')]),
+          ...(own ? [] : [ownRules]),
         ],
       });
     }
@@ -341,7 +376,24 @@ export async function repairProjectInstructions(
   const repair: GlobalInstructionSyncResult = await caamp.syncInstructionFiles(targets, {
     dryRun: options.dryRun === true,
   });
+  const linkedPaths = new Set(
+    targets.filter(({ body }) => !caamp.isEmbeddedDelivery(body)).map(({ path }) => path),
+  );
+  for (const file of repair.files) {
+    const notes = [
+      ...(file.movedOut && !file.path.endsWith(`${sep}AGENTS.md`)
+        ? ['the moved text may hold rules since deleted from AGENTS.md']
+        : []),
+      ...(!delivered && linkedPaths.has(file.path)
+        ? [
+            'a harness here may not follow these links: not every global file is proven to bring CLEO',
+          ]
+        : []),
+    ];
+    if (file.reason === undefined && notes.length > 0) file.reason = notes.join('; ');
+  }
   repair.files.push(...left);
-  const report = options.dryRun === true ? before : await checkProjectInstructions(options);
+  const report =
+    options.dryRun === true ? before : await checkProjectInstructions({ ...options, delivered });
   return { ...report, repair };
 }

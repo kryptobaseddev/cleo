@@ -39,7 +39,9 @@
 
 import { getConfigValue, setConfigValue } from '../../config.js';
 import {
+  describeInstructionRefresh,
   readInstructionConsent,
+  refreshInstructionsWithConsent,
   setInstructionConsent,
   setUpEveryHarness,
 } from '../../injection.js';
@@ -182,25 +184,29 @@ export function createHarnessSection(): WizardSectionRunner {
       }
 
       // D11314: one consent, asked once, for CLEO's own block in the user's files.
+      let agreedNow = false;
       if (options.nonInteractive !== true && readInstructionConsent() === null) {
-        const keep = await io.confirm(
+        agreedNow = await io.confirm(
           'May CLEO put its own marked block into the global instruction file of every agent harness on ' +
             'this computer (CLAUDE.md, AGENTS.md, ...) now, and keep that block current after each ' +
             'update? For OpenCode it uses the "instructions" list of its config. Now it creates a ' +
             'missing file, later it creates none. It backs up each file and never touches your own text.',
           false,
         );
-        if (keep) {
+        if (agreedNow) {
           await setInstructionConsent(true);
           fragments.push('CLEO keeps its instruction blocks current');
         }
       }
-      // With the consent on record, setup itself reaches every harness it finds.
-      if (readInstructionConsent() !== null) {
-        const { changed, attention } = await setUpEveryHarness();
-        for (const line of changed) io.info(line);
-        for (const line of attention) io.warn(line);
-      }
+      // The yes just given covers new files; a consent from an earlier run does not.
+      const refreshed = agreedNow ? null : await refreshInstructionsWithConsent();
+      const { changed, attention } = agreedNow
+        ? await setUpEveryHarness()
+        : refreshed === null
+          ? { changed: [], attention: [] }
+          : describeInstructionRefresh(refreshed);
+      for (const line of changed) io.info(line);
+      for (const line of attention) io.warn(line);
 
       return {
         changed: true,

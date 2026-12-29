@@ -52,6 +52,7 @@ import { readInstalledInjectionVersion } from './templates/registry.js';
 import {
   CAAMP_DAMAGED_END_PATTERN_SOURCE,
   CAAMP_DAMAGED_START_PATTERN_SOURCE,
+  CAAMP_MARKER_START,
   CAAMP_SOURCE_STAMP_PATTERN_SOURCE,
   GLOBAL_INSTRUCTION_REFRESH_COMMAND,
   type GlobalInstructionRefreshReport,
@@ -417,7 +418,21 @@ export async function ensureInjection(
   }
   const { getInstalledProviders, inject, injectAll, resolveInstructionDelivery } = caamp;
 
-  const providers = getInstalledProviders();
+  // T16507: a project may BE a harness's home, or the dotfiles repo behind it.
+  // Its global file has its own form and its own command.
+  const globals = globalInstructionFiles(caamp);
+  if (globals.has(realFile(join(projectRoot, 'AGENTS.md')))) {
+    return {
+      action: 'skipped',
+      path: join(projectRoot, 'AGENTS.md'),
+      details:
+        "injection skipped: this AGENTS.md is a harness's global instruction file or the CLEO hub; " +
+        'cleo doctor global-delivery --repair looks after it.',
+    };
+  }
+  const providers = getInstalledProviders().filter(
+    (provider) => !globals.has(realFile(join(projectRoot, provider.instructFile))),
+  );
   const actions: string[] = [];
 
   if (providers.length === 0) {
@@ -671,20 +686,77 @@ async function injectReferences(
   return { action: 'repaired', path: input.agentsMdPath, details: actions.join('; ') };
 }
 
+/** The file behind a path, symlinks resolved, also when it does not exist yet. */
+function realFile(path: string): string {
+  if (existsSync(path)) return realpathSync(path);
+  const dir = dirname(path);
+  return existsSync(dir) ? join(realpathSync(dir), basename(path)) : path;
+}
+
 /**
- * Whether every installed harness that cannot follow `@path` links holds the
- * current protocol in its global file. Then a project file needs no copy of its
- * own (T16507). False when that cannot be checked.
+ * The real files behind the CLEO hub and every harness's global instruction
+ * file. A project that holds one of them must not have it treated as its own.
+ *
+ * @param caamp - The loaded CAAMP module.
+ * @returns Absolute paths, symlinks resolved.
  */
-export async function globalFilesDeliver(): Promise<boolean> {
+export function globalInstructionFiles(caamp: typeof import('@cleocode/caamp')): Set<string> {
+  const files = new Set([realFile(join(getAgentsHome(), 'AGENTS.md'))]);
+  for (const provider of caamp.getAllProviders()) {
+    const registered = caamp.resolveGlobalInstructionPath(provider);
+    const moved = process.env[HARNESS_HOME_ENV[provider.id] ?? ''];
+    if (registered !== null) files.add(realFile(registered));
+    if (moved) files.add(realFile(join(moved, provider.instructFile)));
+  }
+  return files;
+}
+
+/**
+ * Links for a project file other than AGENTS.md. It relies on AGENTS.md only
+ * when that file brings CLEO itself; else it holds CLEO's own links too.
+ *
+ * @param agentsMd - Text of the project's AGENTS.md, empty when there is none.
+ * @param reference - {@link projectInstructionReference} of the project.
+ * @returns The block body in link form.
+ */
+export function providerFileReference(agentsMd: string, reference: string): string {
+  if (agentsMd === '') return reference;
+  const delivers =
+    agentsMd.includes(CAAMP_MARKER_START) || /^\s*@~\/\.agents\/AGENTS\.md\s*$/m.test(agentsMd);
+  return delivers ? '@AGENTS.md' : `@AGENTS.md\n${reference}`;
+}
+
+/**
+ * Whether no installed harness needs a copy of its own in a project (T16507):
+ * each is proven to need links only, and each that cannot follow `@path` links
+ * holds the current protocol in its global file. False when that cannot be
+ * checked.
+ *
+ * @param planned - A dry run of the global refresh, to answer for the state after it.
+ */
+export async function globalFilesDeliver(
+  planned: GlobalInstructionSyncResult | null = null,
+): Promise<boolean> {
   try {
     const { checkGlobalInstructionStaleness, getInstalledProviders } = await import(
       '@cleocode/caamp'
     );
     const installed = getInstalledProviders();
+    if (
+      installed.length === 0 ||
+      installed.some((provider) => provider.projectLinksSuffice !== true)
+    ) {
+      return false;
+    }
+    if (planned !== null) {
+      return (
+        planned.findings.length === 0 &&
+        planned.files.every((file) => file.action === 'planned' || file.action === 'intact')
+      );
+    }
     const providers = installed.filter((provider) => provider.instructionDelivery !== 'link');
     const { files } = await checkGlobalInstructionStaleness({ providers });
-    return installed.length > 0 && files.every((file) => file.state === 'current');
+    return files.every((file) => file.state === 'current');
   } catch {
     return false;
   }
@@ -795,11 +867,13 @@ async function refreshManagedProjectFiles(
     true,
   );
 
+  const agentsMd = existsSync(input.agentsMdPath) ? readFileSync(input.agentsMdPath, 'utf-8') : '';
+  const reference = providerFileReference(agentsMd, input.agentsReference);
   // Each provider file gets its own block embedding AGENTS.md, resolved once.
   let providerEmbedded: string | null | undefined;
   const embedProjectRules = async (): Promise<string | null> => {
     if (providerEmbedded !== undefined) return providerEmbedded;
-    const rules = existsSync(input.agentsMdPath) ? readFileSync(input.agentsMdPath, 'utf-8') : '';
+    const rules = reference === '@AGENTS.md' ? agentsMd : `${agentsMd}\n${input.agentsReference}`;
     const delivery = await resolveInstructionDelivery(rules, projectRoot);
     const failures = delivery.findings.filter((finding) => finding.kind !== 'duplicate');
     providerEmbedded = failures.length > 0 ? null : delivery.content;
@@ -811,7 +885,7 @@ async function refreshManagedProjectFiles(
     const path = join(projectRoot, provider.instructFile);
     if (seen.has(path)) continue;
     seen.add(path);
-    await refreshed(path, '@AGENTS.md', embedProjectRules, false);
+    await refreshed(path, reference, embedProjectRules, false);
   }
 
   return {
