@@ -28,6 +28,7 @@ import {
   resolve as resolvePath,
   sep,
 } from 'node:path';
+import type { DatabaseSync } from 'node:sqlite';
 import type { LocalFileAttachment } from '@cleocode/contracts';
 import { ExitCode } from '@cleocode/contracts/exit-codes.js';
 import {
@@ -462,7 +463,7 @@ export async function searchAllProjectDocs(
     const db = loadNodeSqliteDrizzle()({ client: snapshot.db });
     return await worktreeScope.run(
       { ...worktreeScope.getStore(), worktreeRoot: project.path, projectHash: project.hash },
-      () => searchProjectText(project.path, query, opts, db),
+      () => searchProjectText(project.path, query, opts, db, snapshot.db),
     );
   } finally {
     snapshot.close();
@@ -474,6 +475,7 @@ async function searchProjectText(
   query: string,
   opts: ProjectSearchOptions,
   snapshot?: NodeSQLiteDatabase,
+  peer?: DatabaseSync,
 ): Promise<DocsProjectSearchResult> {
   let rankBySimilarity: (
     q: string,
@@ -565,7 +567,16 @@ async function searchProjectText(
   const titled = new Set<number>();
   const { getDb } = await import('../store/sqlite.js');
   const revisions = await olderRevisions(snapshot ?? (await getDb(root)));
-  for (const row of deduped) {
+  // Read the docs that may carry this very title first, so the rest can stop at the limit.
+  const { docsMaybeTitled } = await import('./docs-fts.js');
+  const maybe = wanted === '' ? [] : await docsMaybeTitled(root, wanted, peer);
+  const likely = new Set(maybe ?? []);
+  const isLikely = (row: (typeof deduped)[number]) => row.slug !== null && likely.has(row.slug);
+  const scan = [...deduped.filter(isLikely), ...deduped.filter((row) => !isLikely(row))];
+  for (const row of scan) {
+    // Without an index only a full read finds an exact title.
+    const enough = literal.size + titled.size + exact.length >= limit;
+    if (enough && maybe !== null && !isLikely(row)) break;
     if (row.metadata.id === named?.ref.ownRow.id) continue;
     if (named && row.slug !== null && names.includes(row.slug)) continue;
     const mime =
@@ -586,7 +597,7 @@ async function searchProjectText(
       const exactTitle =
         !older && wanted !== '' && foldDocName(markdownTitle(text) ?? '') === wanted;
       // Enough literal matches: only a doc with this very title can still outrank them.
-      if (!exactTitle && literal.size + titled.size + exact.length >= limit) continue;
+      if (enough && !exactTitle) continue;
       if (exactTitle) titled.add(candidates.length);
       else if (word && row.slug && !older && word.test(text)) literal.add(candidates.length);
       candidates.push({ row, content: text, revisionOf, older });

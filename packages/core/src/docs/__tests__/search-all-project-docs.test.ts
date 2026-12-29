@@ -117,6 +117,26 @@ describe('T9647 — searchAllProjectDocs', () => {
     expect(one.hits).toMatchObject([{ slug: 'tree-guide', score: 0.73 }]);
   });
 
+  it('finds an exact title without reading every doc that has the words (T16616)', async () => {
+    const store = createAttachmentStore();
+    for (let i = 0; i < 60; i++)
+      await publishDoc(store, `# Note ${i}\n\nlab report reader ${i}`, `note-${i}`, 'note');
+    // Last in the store: every note before it holds the words.
+    await publishDoc(store, '# Lab Report Reader\n\nSteps.', 'steps-doc', 'note');
+    const read: number[] = [];
+    vi.mocked(simMod.rankBySimilarity).mockImplementation((_q, bodies) => {
+      read.push(bodies.length);
+      return bodies.map((_text, index) => ({ index, score: 0.5 }));
+    });
+    const opts = { projectRoot: tmpRoot, limit: 2 };
+    const { hits, totalDocs } = await searchAllProjectDocs('lab report reader', opts);
+    expect(hits[0]).toMatchObject({ slug: 'steps-doc', score: 1 });
+    expect(hits).toHaveLength(2);
+    expect(totalDocs).toBe(61);
+    expect(read).toHaveLength(1);
+    expect(read[0]).toBeLessThan(10);
+  });
+
   it('filters before ranking words, phrases and exact slugs, including multi-owner docs', async () => {
     const store = createAttachmentStore();
     const body = 'Cinnamon  orchard\n' + 'ripe pears '.repeat(100);
@@ -238,7 +258,8 @@ describe('T9647 — searchAllProjectDocs', () => {
       ];
     });
 
-    const result = await searchAllProjectDocs('release pipeline', {
+    // Words of the body: the slug typed as words is an exact match of its own (T16616).
+    const result = await searchAllProjectDocs('marker term', {
       projectRoot: tmpRoot,
       limit: 10,
     });
