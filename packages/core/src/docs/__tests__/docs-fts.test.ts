@@ -155,7 +155,26 @@ describe('T14197 — docs full-text index', () => {
       INSERT INTO ${DOCS_FTS_TABLE}(rowid, title, body)
         VALUES (9007199254740993, 'retired', 'parsnips');
     `);
+    const checkConnection = () => {
+      const id = native.prepare('SELECT last_insert_rowid() AS id').get()?.id;
+      expect(Number.isSafeInteger(id)).toBe(true);
+      expect(native.prepare('UPDATE next_write SET value = value + 1').run().changes).toBe(1);
+      expect(
+        native.prepare("SELECT 1 FROM sqlite_temp_master WHERE name='cleo_fts_rowid'").get(),
+      ).toBeUndefined();
+    };
+    native.exec(`
+      CREATE TEMP TABLE next_write (value INTEGER);
+      INSERT INTO next_write(rowid, value) VALUES (9007336693694464, 0);
+      CREATE TEMP TRIGGER fail_removal BEFORE DELETE ON ${DOCS_FTS_ROWS_TABLE}
+        BEGIN SELECT RAISE(ABORT, 'injected removal failure'); END;
+    `);
+    await expect(syncDocsFts(projectRoot)).rejects.toThrow('injected removal failure');
+    checkConnection();
+    native.exec('DROP TRIGGER fail_removal');
     expect(await syncDocsFts(projectRoot)).toMatchObject({ removed: 1, total: 1 });
+    checkConnection();
+    expect(native.prepare('SELECT value FROM next_write').get()?.value).toBe(2);
     expect(await searchDocsFts(projectRoot, 'parsnips', 10)).toEqual([]);
     expect(await searchDocsFts(projectRoot, 'radishes', 10)).toEqual(['garden']);
   });
