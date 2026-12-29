@@ -358,6 +358,7 @@ fn terminal_binding_precedence_and_fallbacks_match_node() -> Result<(), Box<dyn 
             ("ses_gitlab", "active", None),
             ("ses_ended", "ended", None),
             ("ses_proc", "active", None),
+            ("ses_run", "active", Some("agent-2")),
         ] {
             conn.execute(
                 "INSERT INTO main.tasks_sessions (id, status, grade_mode, agent_handle, started_at)
@@ -436,6 +437,21 @@ fn terminal_binding_precedence_and_fallbacks_match_node() -> Result<(), Box<dyn 
                 "process",
                 "harness",
                 "ses_proc",
+                1,
+            ),
+            (
+                "env:CLAUDE_CODE_SESSION_ID=claude-2|agent:agent-2".to_owned(),
+                "CLAUDE_CODE_SESSION_ID",
+                "agent",
+                "ses_run",
+                1,
+            ),
+            (
+                "harness:claude:99998@Mon Dec 21 00:00:00 2026|env:CLAUDE_CODE_SESSION_ID=claude-2"
+                    .to_owned(),
+                "process",
+                "harness",
+                "ses_run",
                 1,
             ),
         ];
@@ -690,15 +706,15 @@ fn terminal_binding_precedence_and_fallbacks_match_node() -> Result<(), Box<dyn 
         run_session(
             None,
             &[
-                ("CLEO_SESSION_ID", "ses_agent"),
-                ("CLEO_AGENT_ID", "agent-1"),
-                // T16276: without its conversation, Node may ask this caller for a resume.
-                ("CLAUDE_CODE_SESSION_ID", "claude-1"),
+                // T16276: without its conversation and a program on record, Node may ask for a resume.
+                ("CLEO_SESSION_ID", "ses_run"),
+                ("CLEO_AGENT_ID", "agent-2"),
+                ("CLAUDE_CODE_SESSION_ID", "claude-2"),
             ],
             AncestorKind::None,
         )?
         .as_deref(),
-        Some("ses_agent")
+        Some("ses_run")
     );
     assert!(matches!(
         run_session(
@@ -1032,6 +1048,14 @@ fn unproven_callers_fall_back_to_node() -> Result<(), Box<dyn std::error::Error>
             FRESH,
             &[alpha],
             &[("CLEO_AGENT_ID", "alpha"), by_id],
+            None,
+            none,
+        ),
+        (
+            "explicit id and name, own conversation, no program on record",
+            FRESH,
+            &[own, alpha],
+            &[CLAUDE, ("CLEO_AGENT_ID", "alpha"), by_id],
             None,
             none,
         ),

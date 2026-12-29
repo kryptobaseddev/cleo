@@ -858,8 +858,9 @@ where
     if (!conversation && !process) || (conversation && process && !provider_keys.is_empty()) {
         return Ok(false);
     }
-    // A recorded program may be gone, and an agent name makes any host program an identity.
-    if (process && !provider_keys.is_empty()) || (agent_id.is_some() && provider_keys.is_empty()) {
+    // A recorded program may be gone. With an agent name, any host program counts as the caller's
+    // own, which the probe below does not report.
+    if (process && !provider_keys.is_empty()) || agent_id.is_some() {
         return Ok(true);
     }
     // What is left concerns a caller that an agent program runs.

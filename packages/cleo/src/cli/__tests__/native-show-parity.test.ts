@@ -1621,19 +1621,23 @@ describe.runIf(posix && nativeBin !== null && nodeCli !== null)(
       const lead = startBoundSession(project, 'lead', leadEnv);
       const unchecked = startBoundSession(project, 'unchecked', claude('earlier'));
       const died = startBoundSession(project, 'died', claude('crashed'));
+      const workerEnv = { ...claude('worked'), CLEO_AGENT_ID: 'worker' };
+      const worker = startBoundSession(project, 'worker', workerEnv);
       const db = new DatabaseSync(join(project, '.cleo/cleo.db'));
-      db.prepare(
+      const ran = db.prepare(
         `INSERT INTO session_terminal_bindings (binding_key, key_source, key_kind, session_id, bound_by_provider)
          VALUES (?, 'process', 'harness', ?, 1)`,
-      ).run(
-        'harness:claude:999999@Mon Dec 21 00:00:00 2026|env:CLAUDE_CODE_SESSION_ID=crashed',
-        died,
       );
+      const program = 'harness:claude:999999@Mon Dec 21 00:00:00 2026|env:CLAUDE_CODE_SESSION_ID=';
+      ran.run(`${program}crashed`, died);
+      ran.run(`${program}worked`, worker);
       db.close();
 
       const args = ['show', activeTaskId];
       const cases: Array<[string, Record<string, string>, string | undefined, number]> = [
-        ['the lead in its own', { ...leadEnv, CLEO_SESSION_ID: lead }, lead, 0],
+        ['a program on record', { ...workerEnv, CLEO_SESSION_ID: worker }, worker, 0],
+        // Started below init, so no program is on record: Node checks who started it (T16276).
+        ['the lead in its own', { ...leadEnv, CLEO_SESSION_ID: lead }, lead, 91],
         [
           'the lead, no process on record',
           { ...leadEnv, CLEO_SESSION_ID: unchecked },
