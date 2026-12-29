@@ -17,6 +17,8 @@ import { createGatewayHandler } from '@cleocode/runtime/gateway/dispatch';
 import { callTool } from '@cleocode/runtime/gateway/mcp';
 import { runCommand } from 'citty';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { drainWarnings } from '../../../../../core/src/output.js';
+import * as checkpoints from '../../../../../core/src/sessions/lead-checkpoint.js';
 import {
   bindTestSession,
   createTestDb,
@@ -910,6 +912,192 @@ describe('T16361 current instruction pages', () => {
     } while (cursor && parts.length < 50);
     expect(parts.join('')).toBe(text);
   }, 60_000);
+});
+
+describe('T16486 work notes newer than the saved action', () => {
+  const crash = views['board --crash-checkpoint']!;
+  const readFirst = 'cleo show T4061 --recent-notes 1 --before-note 491';
+  const action = 'Release the build. Read the latest queue on T4061.';
+
+  it.each([
+    'numbered',
+    'legacy',
+  ])('ignores its own %s save on the named focus but catches the next note', async (format) => {
+    const lead = (await env.accessor.loadSessions({ status: 'active' })).find(
+      (s) => s.id === LEAD,
+    )!;
+    await env.accessor.upsertSingleSession({
+      ...lead,
+      taskWork: { taskId: 'T001', setAt: new Date().toISOString() },
+    });
+    const prepare = checkpoints.prepareLeadCrashCheckpoint;
+    const start = Date.now();
+    try {
+      vi.setSystemTime(start);
+      vi.spyOn(checkpoints, 'prepareLeadCrashCheckpoint').mockImplementationOnce(
+        async (...args) => {
+          const prepared = await prepare(...args);
+          if (format === 'legacy' && prepared && typeof prepared !== 'string') {
+            delete prepared.checkpoint.intent?.noteNumber;
+          }
+          vi.setSystemTime(start + 2000);
+          return prepared;
+        },
+      );
+      await save('T001', 'Read T001.');
+      expect(Date.now()).toBe(start + 2000);
+      const saved = await crash();
+      expect(saved).not.toHaveProperty('workNoteCheck');
+      if (format === 'numbered') expect(saved).toMatchObject({ intent: { noteNumber: 1 } });
+      expect(await surfaces.board()).toMatchObject({ handoffState: 'current' });
+      vi.setSystemTime(start + 3000);
+      await note('T001', 'Release complete.');
+      expect(await crash()).toMatchObject({
+        workNoteCheck: { newer: 1, readFirst: 'cleo show T001 --recent-notes 1 --before-note 2' },
+      });
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it.each([
+    1, 17,
+  ])('keeps a usable handoff with %i task references and one unchecked', async (count) => {
+    const ids = Array.from({ length: count }, (_, i) => `T${100 + i}`);
+    if (count > 1)
+      await seedTasks(
+        env.accessor,
+        ids.map((id) => ({ id, title: id })),
+      );
+    await save('T001', `Review ${ids.join(' ')}.`);
+    expect(await surfaces.board()).toMatchObject({
+      handoffState: 'current',
+      handoff: { success: true },
+      workNoteCheck: { newer: 0, unchecked: 1 },
+    });
+    expect(await surfaces.resume()).toMatchObject({ workNoteCheck: { newer: 0, unchecked: 1 } });
+  });
+
+  it('keeps an exact lookup beside many holds when note times tie within a second', async () => {
+    await seedTasks(env.accessor, [
+      {
+        id: 'T005',
+        title: 'Holds',
+        notes: Array.from({ length: 61 }, (_, i) => `HOLD: wait for case ${i}`),
+      },
+    ]);
+    try {
+      const second = Math.ceil(Date.now() / 1000) * 1000;
+      vi.setSystemTime(second);
+      await save('T001', 'Review the ledger.', '--blocker', 'Check the work log on T009.');
+      vi.setSystemTime(second + 500);
+      asWorker(0);
+      await note('T009', 'New release status.');
+      for (const read of [
+        await crash(),
+        await surfaces.board(),
+        await surfaces.resume(),
+        await views['MCP resume']!(),
+      ]) {
+        expect(read).toMatchObject({
+          holdsTotal: 61,
+          workNoteCheck: {
+            newer: 0,
+            unchecked: 1,
+            readFirst: 'cleo show T009 --recent-notes 1 --before-note 1',
+          },
+        });
+        expect(Buffer.byteLength(JSON.stringify(read))).toBeLessThanOrEqual(8192);
+      }
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('warns on an off-root note across an automatic refresh and clears only on a new save', async () => {
+    await seedTasks(env.accessor, [
+      { id: 'T4061', title: 'Work queue', notes: Array(490).fill('Prior update') },
+    ]);
+    await save('T001', action, '--blocker', HOLD);
+    const before = (await crash()) as { intent: { savedAt: string } };
+    const now = Date.now();
+    try {
+      vi.setSystemTime(now + 2000);
+      asWorker(0);
+      await note('T4061', 'Released. No merge for another 20 minutes.');
+      asLead();
+      drainWarnings();
+      expect(
+        await checkpoints.refreshLeadCrashCheckpoint(env.tempDir, LEAD, {
+          command: true,
+          force: true,
+        }),
+      ).toBe('refreshed');
+      expect(drainWarnings() ?? []).toContainEqual(
+        expect.objectContaining({
+          code: 'W_LEAD_ACTION',
+          message: expect.stringContaining(readFirst),
+        }),
+      );
+      asWorker(1);
+      const saved = await crash();
+      expect(saved).toMatchObject({
+        freshness: 'fresh',
+        intent: { savedAt: before.intent.savedAt, savedNextAction: action, blockers: [HOLD] },
+      });
+      for (const read of [
+        saved,
+        await mcp('cleo_session_board', { lead: true, crashCheckpoint: true }),
+        await surfaces.board(),
+        await views['MCP lead']!(),
+        await surfaces.resume(),
+        await views['MCP resume']!(),
+      ]) {
+        expect(read).toMatchObject({ workNoteCheck: { newer: 1, readFirst } });
+        const body = JSON.stringify(read);
+        expect(Buffer.byteLength(body)).toBeLessThanOrEqual(8192);
+        expect(body).toContain(HOLD);
+        expect(body).not.toMatch(
+          /"authorized":true|"transferAuthorized":true|"status":"checked"|"handoffState":"current"/,
+        );
+      }
+      asLead();
+      vi.setSystemTime(now + 4000);
+      await save('T001', 'Check the updated queue on T4061.', '--blocker', HOLD);
+      for (const read of [await crash(), await surfaces.board(), await surfaces.resume()]) {
+        expect(read).not.toHaveProperty('workNoteCheck');
+      }
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('checks the recorded lead focus and counts an unavailable task without printing its note', async () => {
+    await save('T001', 'Review T999.');
+    const lead = (await env.accessor.loadSessions({ status: 'active' })).find(
+      (s) => s.id === LEAD,
+    )!;
+    await env.accessor.upsertSingleSession({
+      ...lead,
+      taskWork: { taskId: 'T009', setAt: new Date().toISOString() },
+    });
+    try {
+      vi.setSystemTime(Date.now() + 3000);
+      await note('T009', 'Release already finished.');
+      asWorker(0);
+      for (const read of [await crash(), await surfaces.board(), await surfaces.resume()]) {
+        expect(read).toMatchObject({
+          workNoteCheck: {
+            newer: 1,
+            unchecked: 1,
+            readFirst: 'cleo show T009 --recent-notes 1 --before-note 1',
+          },
+        });
+      }
+    } finally {
+      vi.useRealTimers();
+    }
+  });
 });
 
 describe('outside the roots', () => {
