@@ -529,6 +529,19 @@ describe('T16476 note hold receipts', () => {
   const history = 'Yesterday the team waited 20 minutes before merging.';
   const ifHold = "cleo session directive add 'HOLD: <restriction and expiry>' --task T001";
 
+  it('keeps routine updates short even alongside a recognized hold', async () => {
+    const result = await cli(updateCommand, 'T001', '--note', history, '--note', HOLD);
+    expect(result).toMatchObject({ noteHolds: { recognized: [2], notesOnly: [1] } });
+    expect(result).not.toHaveProperty('noteHolds.ifHold');
+  });
+
+  it('suggests a directive for an unrecognized instruction without changing its meaning', async () => {
+    expect(await note('T001', 'Do not restart the release job.')).toMatchObject({
+      noteHolds: { recognized: [], notesOnly: [1], ifHold },
+    });
+    expect(await directives()).toMatchObject({ directives: [] });
+  });
+
   it('warns on prose, then carries the explicit directive and its retirement across sessions', async () => {
     expect(await note('T001', timed)).toMatchObject({
       noteHolds: { recognized: [], notesOnly: [1], ifHold },

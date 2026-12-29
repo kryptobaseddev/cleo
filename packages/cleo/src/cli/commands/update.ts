@@ -148,7 +148,8 @@ export const updateCommand = defineCommand({
     },
     notes: {
       type: 'string',
-      description: 'Append a note. Repeat --note or --notes to append several in order.',
+      description:
+        'Append a note. Repeat --note or --notes to append several in order. Check noteHolds. Use cleo session directive add for standing instructions.',
     },
     note: {
       type: 'string',

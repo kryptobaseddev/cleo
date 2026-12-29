@@ -40,9 +40,7 @@ export function renderUpdate(data: Record<string, unknown>, quiet: boolean): str
   const holds = data['noteHolds'] as TasksUpdateQueryResult['noteHolds'];
   if (holds?.recognized.length)
     lines.push(`  Holds recognized in notes ${holds.recognized.join(', ')}`);
-  if (holds?.ifHold)
-    lines.push(
-      `  Notes only (${holds.notesOnly.join(', ')}). To record a hold, run ${holds.ifHold}`,
-    );
+  if (holds?.notesOnly.length) lines.push(`  Notes only (${holds.notesOnly.join(', ')})`);
+  if (holds?.ifHold) lines.push(`  To record a hold, run ${holds.ifHold}`);
   return lines.join('\n');
 }

@@ -1291,7 +1291,10 @@ export async function updateTask(
     const notesOnly: number[] = [];
     for (const [i, hold] of holds.entries()) (hold ? recognized : notesOnly).push(first + i);
     noteHolds = { recognized, notesOnly };
-    if (notesOnly.length)
+    // Only a hint. This test never turns prose into a standing instruction.
+    const restriction =
+      /\b(?:hold|stop|(?:do|must)\s+not|don['’]t|(?:wait|blocked)\s+until|no\b[^.!?\r\n]{1,96}\b(?:until|for|before|after))\b/i;
+    if (holds.some((hold, i) => !hold && restriction.test(notes[i] ?? '')))
       noteHolds.ifHold = `cleo session directive add 'HOLD: <restriction and expiry>' --task ${written.id}`;
   }
   return {
