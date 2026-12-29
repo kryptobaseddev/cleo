@@ -23,6 +23,12 @@
  * covered (T12508 round 5). A burst therefore keeps at most two workers alive
  * (one running, one queued) and produces at most two snapshots.
  *
+ * The worker does not copy a database whose newest verified copy is younger
+ * than `backup.autoMinAgeMinutes` (default 60; T16331): on a multi-gigabyte
+ * store one full copy per session end filled the disk. The outcome then names
+ * that copy and its age. "Unconditionally" above means "never counted as
+ * covered by another run's generation", not "however young the last copy is".
+ *
  * After the snapshot the same run takes the hourly global backup and the
  * daily audit retention prune (`autoPruneAuditLog`, T13828).
  *
@@ -149,6 +155,7 @@ export async function snapshotAfterSessionEnd(
     const result = await vacuumIntoBackupAll({
       cwd: projectRoot,
       mode: 'required',
+      automatic: true,
       lockWaitRetries: opts.lockWaitRetries ?? SESSION_END_LOCK_WAIT_RETRIES,
       ...(opts.seenGeneration !== undefined && { seenGeneration: opts.seenGeneration }),
       ...(opts.alwaysSnapshot !== undefined && { alwaysSnapshot: opts.alwaysSnapshot }),
@@ -156,6 +163,12 @@ export async function snapshotAfterSessionEnd(
     });
     const miss = describeSnapshotMiss(result);
     if (miss) log.warn({ projectRoot, cause: miss }, 'Session-end snapshot not taken');
+    if (result?.recent) {
+      log.info(
+        { projectRoot, recent: result.recent },
+        'Session-end snapshot skipped: a verified copy younger than backup.autoMinAgeMinutes exists',
+      );
+    }
     // T13245: the global store (global brain, nexus, agent registry) had no
     // backup at all; it gets an hourly-debounced one here.
     const { autoGlobalBackup } = await import('../system/backup.js');

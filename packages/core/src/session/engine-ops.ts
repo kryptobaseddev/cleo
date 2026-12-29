@@ -1257,10 +1257,12 @@ async function endResolvedSession(
       warnings.push(`Jobs to re-arm could not be listed: ${endFailureCause(err)}`);
     }
 
-    const { readSessionSeat, releaseSessionMailbox, releaseSessionSeat } = await import(
-      '../sessions/session-end-release.js'
-    );
-    const seatAgent = session.agentHandle ?? session.agentIdentifier;
+    const { contestedAgentName, readSessionSeat, releaseSessionMailbox, releaseSessionSeat } =
+      await import('../sessions/session-end-release.js');
+    // The seat goes by the agent name alone, which a helper may have inherited (T16349).
+    const seatAgent = (await contestedAgentName(projectRoot, session))
+      ? null
+      : (session.agentHandle ?? session.agentIdentifier);
     step = 'seat.release';
     seatEpoch ??= await readSessionSeat(projectRoot, seatAgent);
 

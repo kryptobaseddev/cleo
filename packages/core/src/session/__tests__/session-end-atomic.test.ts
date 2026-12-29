@@ -91,7 +91,8 @@ import { sessionEnd, sessionResume, sessionStatus } from '../engine-ops.js';
 const SID = 'ses_20261224000000_abcdef';
 const HARNESS = 'harness-1';
 const NOTE = 'HOLD for inventory Δ';
-const MAILBOX = 'probe-lead';
+/** The agent name of the session: only that puts a mailbox on its record (T16349). */
+const MAILBOX = 'lead';
 let root: string;
 
 const PROOF = { generation: 'a'.repeat(64), seat_epoch: 0 };
@@ -394,7 +395,7 @@ describe('session end (T15648)', () => {
         ended: true,
         handoffVerified: true,
         claimsReleased: ['T001'],
-        mailbox: { state: 'released', name: 'probe-lead' },
+        mailbox: { state: 'released', name: MAILBOX },
         rearm: [{ id: kept.id, ...job }],
       },
     });
@@ -1014,7 +1015,8 @@ describe('session end mailbox (T15648)', () => {
     expect(await status()).toBe('active');
   });
 
-  it('releases the seat its agent holds and reports the epoch', async () => {
+  /** The office seat of the project, held by the agent `lead`. */
+  const holdSeat = async () => {
     const office = await import('../../agents/office.js');
     fault.project = 'probe-project';
     const db = await office.openOfficeStore();
@@ -1026,12 +1028,17 @@ describe('session end mailbox (T15648)', () => {
       expiresAt: new Date(Date.now() + 86_400_000).toISOString(),
     });
     office.claimOffice(db, { scope, agent: 'lead', epoch: offered.offer?.epoch ?? -1 });
-    const { epoch } = office.showOffice(db, scope).office;
+    return () => office.showOffice(db, scope).office;
+  };
+
+  it('releases the seat its agent holds and reports the epoch', async () => {
+    const seat = await holdSeat();
+    const { epoch } = seat();
     expect(await sessionEnd(root, NOTE)).toMatchObject({
       success: true,
       data: { ended: true, seatReleased: epoch },
     });
-    expect(office.showOffice(db, scope).office.holder).toBeNull();
+    expect(seat().holder).toBeNull();
   });
 
   const KEY = `env:CLAUDE_CODE_SESSION_ID=${HARNESS}`;
@@ -1094,7 +1101,7 @@ describe('session end mailbox (T15648)', () => {
     expect(box.released).toEqual(['kimi:kimi-9']);
   });
 
-  // The agent is 'lead' and the mailbox 'probe-lead', so only the binding leads to it.
+  // The caller has no conversation of its own, so only the binding leads to the holder.
   it.each([
     ['codex', 'CODEX_THREAD_ID'],
     ['kimi', 'KIMI_CODE_SESSION_ID'],
@@ -1110,16 +1117,18 @@ describe('session end mailbox (T15648)', () => {
     expect(box.released).toEqual([`${cli}:conv-1`]);
   });
 
-  it('refuses a mailbox named unlike the agent in a harness session it shares', async () => {
+  // Changed by T16349: refused until then, which kept the helper of a lead from ending.
+  it('leaves a mailbox named unlike the agent in a harness session it shares alone', async () => {
     exec('DELETE FROM session_terminal_bindings');
     vi.stubEnv('CLAUDE_CODE_SESSION_ID', undefined);
     bind('env:KIMI_CODE_SESSION_ID=conv-1|agent:lead', SID, 'agent');
-    const box = agentmbx({ cli: 'kimi', session: 'conv-1' });
-    const failed = await sessionEnd(root, NOTE);
-    expect(failed).toMatchObject(refused);
-    expect(failed.error?.fix).toContain(BY_HAND);
+    const box = agentmbx({ cli: 'kimi', session: 'conv-1', name: 'probe-lead' });
+    expect(await sessionEnd(root, NOTE)).toMatchObject({
+      success: true,
+      data: { mailbox: { state: 'unchecked', reason: expect.stringContaining('not on record') } },
+    });
     expect(box.released).toEqual([]);
-    expect(await status()).toBe('active');
+    expect(box.held).toBe(true);
   });
 
   it.each([
@@ -1148,7 +1157,7 @@ describe('session end mailbox (T15648)', () => {
   it('reports unchecked, not not-held, when no harness session is recorded', async () => {
     exec('DELETE FROM session_terminal_bindings');
     vi.stubEnv('CLAUDE_CODE_SESSION_ID', undefined);
-    agentmbx({ cli: 'kimi', session: 'conv-1' });
+    agentmbx({ cli: 'kimi', session: 'conv-1', name: 'probe-lead' });
     expect(await sessionEnd(root, NOTE)).toMatchObject({
       success: true,
       data: { mailbox: { state: 'unchecked', reason: expect.stringContaining('no harness') } },
@@ -1245,7 +1254,7 @@ describe('session end mailbox (T15648)', () => {
       data: { ended: true, mailbox: { state: 'open', name: MAILBOX } },
     });
     const warnings = ended.success ? (ended.data.warnings ?? []) : [];
-    expect(warnings.filter((text) => text.includes(MAILBOX))).toEqual([
+    expect(warnings.filter((text) => text.includes(`mailbox ${MAILBOX}`))).toEqual([
       expect.stringMatching(new RegExp(`${why}.*mbx_identity \\{"action":"release"\\}`)),
     ]);
     expect(await status()).toBe('ended');
@@ -1321,24 +1330,135 @@ describe('session end mailbox (T15648)', () => {
       cleoSessionId: SID,
       providerSessionId: HARNESS,
       providerCli: 'claude',
-      mailbox: MAILBOX,
+      mailbox: 'epic-lead',
       mailboxProof: { generation: PROOF.generation, seatEpoch: PROOF.seat_epoch },
       tempDir: null,
       startedAt: '2026-12-24T00:00:00.000Z',
     });
     vi.stubEnv('CLAUDE_CODE_SESSION_ID', undefined);
-    agentmbx();
-    expect(await sessionEnd(root, NOTE)).toMatchObject(released);
+    const answer = {
+      ...RECEIPT,
+      target: { ...RECEIPT.target, agent: 'epic-lead' },
+      result: { ...RECEIPT.result, agent: 'epic-lead' },
+    };
+    const box = agentmbx({ name: 'epic-lead', answer });
+    expect(await sessionEnd(root, NOTE)).toMatchObject({
+      success: true,
+      data: { ended: true, mailbox: { state: 'released', name: 'epic-lead' } },
+    });
+    expect(box.released).toEqual([`claude:${HARNESS}`]);
   });
 
-  it('fails with a fix when nothing recorded says whose mailbox the harness holds', async () => {
+  // T16349: a helper's end released the seat of the live lead whose conversation it ran in.
+  it.each([
+    ['without an agent name', null, 'provider'],
+    ['with its own name, as the last to start there', 'helper', 'provider'],
+    ['with its own name beside the lead', 'helper', 'agent'],
+  ])('T16349: ends a helper %s, and leaves the mailbox of the lead in its conversation alone', async (_, agent, kind) => {
+    const lead = 'ses_20261224000001_abcdef';
     exec('DELETE FROM session_terminal_bindings');
-    const box = agentmbx();
-    const failed = await sessionEnd(root, NOTE);
-    expect(failed).toMatchObject(refused);
-    expect(failed.error?.fix).toContain(BY_HAND);
-    expect(failed.error?.fix).not.toMatch(BYPASS);
+    await setAgent(lead, 'office-lead');
+    bind(`${KEY}|agent:office-lead`, lead, 'agent');
+    bind(kind === 'agent' ? `${KEY}|agent:helper` : KEY, SID, kind);
+    exec(
+      `UPDATE tasks_sessions SET agent_identifier = ${agent ? `'${agent}'` : 'NULL'} WHERE id = '${SID}'`,
+    );
+    const box = agentmbx({ name: 'office-lead' });
+    const runner = box.runner;
+    if (!runner) throw new Error('no runner');
+    const calls: string[] = [];
+    fault.mbx = async (args) => {
+      calls.push(args.slice(0, 2).join(' '));
+      return runner(args);
+    };
+    expect(await sessionEnd(root, NOTE)).toMatchObject({
+      success: true,
+      data: { ended: true, mailbox: { state: 'unchecked' } },
+    });
+    expect(await status()).toBe('ended');
     expect(box.released).toEqual([]);
+    expect(box.held).toBe(true);
+    // Without a name or a lead record nothing is even read.
+    if (!agent) expect(calls).toEqual([]);
+  });
+
+  it.each<[who: string, lead: { name: string; status: string; seat?: true }, child: string | null]>(
+    [
+      ['a child of the live lead', { name: 'lead', status: 'active' }, 'parent_session_id'],
+      ['a helper the lead spawned', { name: 'lead', status: 'ended' }, 'spawned_by_session_id'],
+      ['a child of an ended lead', { name: 'lead', status: 'ended' }, 'parent_session_id'],
+      ['a session beside the live lead', { name: 'lead', status: 'active' }, null],
+      ['one beside a lead by its checkpoint', { name: 'x', status: 'active', seat: true }, null],
+    ],
+  )('T16349: ends %s that inherited its agent name, and leaves mailbox and office seat held', async (_, {
+    name,
+    status: leadStatus,
+    seat,
+  }, child) => {
+    const lead = 'ses_20261224000001_abcdef';
+    await setAgent(lead, name);
+    exec(`UPDATE tasks_sessions SET status = '${leadStatus}' WHERE id = '${lead}'`);
+    if (child) exec(`UPDATE tasks_sessions SET ${child} = '${lead}' WHERE id = '${SID}'`);
+    if (seat) {
+      const none = { tasks: [], prs: [], workers: [], jobs: [], mail: [], openPrHeads: [] };
+      const omitted = { tasks: 0, prs: 0, workers: 0, jobs: 0, mail: 0, openPrHeads: 0 };
+      await (await getTaskAccessor(root)).setMetaValue('lead_checkpoint', {
+        ...{ version: 1, phase: 'active', at: new Date().toISOString(), externalAt: null },
+        ...{ sessionId: lead, agent: MAILBOX, officeEpoch: null, taskId: null, intent: null },
+        ...{ ...none, omitted, warnings: [] },
+      });
+    }
+    const box = agentmbx();
+    const office = await holdSeat();
+    const { epoch } = office();
+    const ended = await sessionEnd(root, NOTE);
+    expect(ended).toMatchObject({
+      success: true,
+      data: { mailbox: { state: 'unchecked', reason: expect.stringContaining('stays held') } },
+    });
+    expect(ended.success && ended.data.seatReleased).toBeUndefined();
+    expect(office()).toMatchObject({ holder: 'lead', epoch });
+    expect(await status()).toBe('ended');
+    expect(box.released).toEqual([]);
+    expect(box.held).toBe(true);
+  });
+
+  it.each([
+    'ended',
+    'crashed, and is still marked active',
+    'may still run, and the lead has a lead record',
+  ])('T16349: a lead still releases its own beside another session of its name that %s', async (how) => {
+    const other = 'ses_20261224000001_abcdef';
+    await setAgent(other, MAILBOX);
+    if (how === 'ended') exec(`UPDATE tasks_sessions SET status = 'ended' WHERE id = '${other}'`);
+    else if (how.startsWith('crashed'))
+      bind(
+        'harness:claude:99999999@Thu Jan 1 00:00:00 1970|env:CLAUDE_CODE_SESSION_ID=harness-0',
+        other,
+        'harness',
+      );
+    else
+      writeLeadRecord(root, {
+        epicId: 'T900',
+        processes: [],
+        mode: 'interactive',
+        cleoSessionId: SID,
+        providerSessionId: HARNESS,
+        providerCli: 'claude',
+        mailbox: MAILBOX,
+        mailboxProof: { generation: PROOF.generation, seatEpoch: PROOF.seat_epoch },
+        tempDir: null,
+        startedAt: '2026-12-24T00:00:00.000Z',
+      });
+    const box = agentmbx();
+    const office = await holdSeat();
+    const { epoch } = office();
+    expect(await sessionEnd(root, NOTE)).toMatchObject({
+      ...released,
+      data: { ...released.data, seatReleased: epoch },
+    });
+    expect(box.released).toEqual([`claude:${HARNESS}`]);
+    expect(office().holder).toBeNull();
   });
 
   it('leaves a mailbox alone when its harness session belongs to another active session', async () => {
