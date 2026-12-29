@@ -1951,6 +1951,7 @@ export type {
   OrchestrateReportEntry,
   OrchestrateReportGroup,
   OrchestrateReportParams,
+  OrchestrateSessionWorker,
   WorkerMcpReport,
   WorkerProof,
   WorkerReport,

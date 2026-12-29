@@ -2,7 +2,7 @@
 name: ct-orchestrator
 description: "Pipeline-aware orchestration skill for managing complex workflows through subagent delegation. Use when the user asks to \"orchestrate\", \"orchestrator mode\", \"run as orchestrator\", \"delegate to subagents\", \"coordinate agents\", \"spawn subagents\", \"multi-agent workflow\", \"context-protected workflow\", \"agent farm\", \"HITL orchestration\", \"pipeline management\", or needs to manage complex workflows by delegating work to subagents while protecting the main context window. Enforces ORC-001 through ORC-009 constraints. Provider-neutral — works with any AI agent runtime."
 metadata:
-  version: 4.49.0
+  version: 4.50.0
   tier: core
   install: harness
   covers:
@@ -371,7 +371,9 @@ The worker reports its own exit with `cleo orchestrate worker-exit --instance <i
 `partial`, never `complete`. For a worker that crashed first, `cleo orchestrate
 status` probes each open record's pid. A worker with neither a hook nor a pid gets
 `SubagentStop` at spawn. It fires exactly once whichever path closes the record, and
-`cleo orchestrate status` lists the records under `workers`. Without `--instance`,
+`cleo orchestrate status` lists the records under `workers`, followed by live workers that
+have no record, such as one a harness started (T15823): `source: session`, with the task of
+their worktree's branch, session and parent session. Without `--instance`,
 `worker-exit` closes only the caller's own record: an inherited `CLEO_SESSION_ID` that
 names another caller's session closes nothing. Flag off: the old
 behaviour (stop event at spawn).
