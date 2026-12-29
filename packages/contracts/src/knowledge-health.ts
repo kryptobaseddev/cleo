@@ -775,6 +775,13 @@ export type ObservationLinkChoice =
   | { id: string; choice: 'restore' | 'end' }
   | { id: string; choice: 'replace'; successorId: string };
 
+/**
+ * What a link repair does: one choice per named row, or `end-date` for every row that has a
+ * valid successor and no end date (T16458). Those are unambiguous, and the date comes from
+ * stored data, so every device writes the same.
+ */
+export type ObservationLinkChoices = readonly ObservationLinkChoice[] | 'end-date';
+
 /** The two columns that hide an observation. */
 export interface ObservationLinkState {
   /** The successor it names. */
@@ -801,8 +808,12 @@ export interface ObservationLinkRepairResult {
   dryRun: boolean;
   /** The store that holds the observations. */
   store: 'project' | 'global';
-  /** Every row the repair changes, and no other. */
+  /** How many rows the repair changes. */
+  total: number;
+  /** The rows it changes, and no other; of `end-date` only the first ones. The receipt keeps all. */
   changes: ObservationLinkChange[];
+  /** Set when `changes` is cut short: where all rows are named. */
+  note?: string;
   /** Receipt that `cleo memory supersede-rollback` undoes the repair from; absent in a preview. */
   receipt?: string;
 }

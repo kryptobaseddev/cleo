@@ -605,6 +605,57 @@ describe('the main brain stream (home:<user>) end to end (T13370)', () => {
     }
   });
 
+  it('a replaced row dated on both devices at once stays hidden on both, also when one deletes the successor (T16458)', async () => {
+    const { a, b } = await twoDevices();
+    const stream = fakeStream();
+    writeBrain(a.db);
+    write(
+      a.db,
+      `INSERT INTO brain_observations (id, type, title, created_at, valid_at) VALUES
+         ('O-home0002', 'discovery', 'home stream verified', '2026-10-10 10:00:00', '2026-10-10 10:00:00');
+       UPDATE brain_observations SET superseded_by = 'O-home0002' WHERE id = 'O-home0001';`,
+    );
+    const sync = async () => {
+      await push(a, stream);
+      await push(b, stream);
+      await pull(a, stream);
+      await pull(b, stream);
+    };
+    /** The end date on A and B, and whether the eligibility rule shows the row there. */
+    const states = () =>
+      [a.db, b.db].map((db) => [
+        db.prepare("SELECT invalid_at FROM brain_observations WHERE id = 'O-home0001'").get()
+          ?.invalid_at,
+        db
+          .prepare(
+            `SELECT 1 FROM brain_observations WHERE id = 'O-home0001'${memoryEligibilityClause('brain_observations')}`,
+          )
+          .get() !== undefined,
+      ]);
+    await sync();
+    expect(states()).toEqual([
+      [null, false],
+      [null, false],
+    ]);
+
+    for (const name of ['a', 'b']) {
+      vi.stubEnv('CLEO_HOME', join(dir, name));
+      await repairObservationLinks(dir, { store: 'global', choices: 'end-date', actor: name });
+    }
+    await sync();
+    const hidden = ['2026-10-10T10:00:00.000Z', false];
+    expect(states()).toEqual([hidden, hidden]);
+    for (const { db } of [a, b]) expect(listConflicts(db, { stream: STREAM })).toEqual([]);
+    expect(rowHashes(b.db, 'brain_observations')).toEqual(rowHashes(a.db, 'brain_observations'));
+
+    write(b.db, "DELETE FROM brain_observations WHERE id = 'O-home0002'");
+    await sync();
+    expect(
+      a.db.prepare("SELECT 1 FROM brain_observations WHERE id = 'O-home0002'").get(),
+    ).toBeUndefined();
+    expect(states()).toEqual([hidden, hidden]);
+  });
+
   it('brings no row back while received changes wait, unless confirmed (T16390)', async () => {
     const { a, b } = await twoDevices();
     const stream = fakeStream();

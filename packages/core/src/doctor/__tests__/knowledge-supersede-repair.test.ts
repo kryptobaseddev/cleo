@@ -12,7 +12,7 @@
  */
 
 import { createHash } from 'node:crypto';
-import { mkdirSync, mkdtempSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import type { KnowledgeRepairProposal } from '@cleocode/contracts';
@@ -26,6 +26,7 @@ import {
 import {
   decodeObservationMergeLinks,
   encodeObservationMergeLinks,
+  MAX_LISTED_UNDATED,
   parseObservationLinkChoices,
   scanBrokenDecisionLinks,
   scanDeclaredDecisionReplacements,
@@ -749,6 +750,119 @@ describe('memory supersede-repair job via cleo doctor knowledge (T15660)', () =>
     expect(
       db.prepare("SELECT superseded_by FROM main.brain_observations WHERE id = 'O-lost'").get(),
     ).toEqual({ superseded_by: 'O-late' });
+  });
+
+  it.each([
+    'project',
+    'global',
+  ] as const)('dates replaced observations of the %s store from stored data, and takes it back (T16458)', async (store) => {
+    const db =
+      store === 'project'
+        ? getBrainNativeDb(root)!
+        : getDualScopeNativeDb(await openDualScopeDb('global'));
+    const add = db.prepare(
+      `INSERT INTO main.brain_observations (id, type, title, narrative, created_at, valid_at, superseded_by, invalid_at)
+       VALUES (?, 'discovery', ?, 'Content', ?, ?, ?, ?)`,
+    );
+    const ended = '2026-05-01T00:00:00.000Z';
+    for (const [id, created, next, end] of [
+      ['O-now', '2026-03-02 10:00:00', null, null],
+      ['O-old', '2026-03-01 10:00:00', 'O-now', null],
+      ['O-late', '2026-03-03T10:00:00.5Z', 'O-now', null],
+      // Imported: created long ago, valid since the import.
+      ['O-import', '2026-03-01 10:00:00', 'O-now', null],
+      ['O-dated', '2026-03-01 10:00:00', 'O-now', ended],
+      ['O-odd', 'long ago', 'O-now', null],
+      ['O-lost', '2026-03-01 10:00:00', 'O-gone', null],
+    ] as const)
+      add.run(
+        id,
+        id,
+        created,
+        id === 'O-import' ? '2026-04-01 10:00:00' : '2026-03-01 09:00:00',
+        next,
+        end,
+      );
+    const rows = () => db.prepare('SELECT * FROM main.brain_observations ORDER BY id').all();
+    const before = rows();
+    const undated = async () =>
+      (await assess()).health.findings.find((f) => f.id.startsWith('supersede-undated-'));
+
+    const finding = await undated();
+    expect(finding?.affectedRecordIds).toEqual(['O-import', 'O-late', 'O-odd', 'O-old']);
+    expect(finding?.description).toContain(`4 observation(s) of the ${store} store`);
+    expect(finding?.description).toContain('another device may show them as current');
+    expect(finding?.description).toContain('1 of them cannot be dated');
+    expect(finding?.verification.join()).toContain('--links "O-odd=O-now"');
+
+    const parsed = parseObservationLinkChoices('all=end-date');
+    if (!parsed.ok) throw new Error(parsed.reason);
+    const repair = (actor?: string) =>
+      repairObservationLinks(root, { store, choices: parsed.choices, actor });
+    expect((await repair()).changes.map(({ id, after }) => [id, after])).toEqual([
+      ['O-import', { supersededBy: 'O-now', invalidAt: '2026-04-01T10:00:00.000Z' }],
+      ['O-late', { supersededBy: 'O-now', invalidAt: '2026-03-03T10:00:00.500Z' }],
+      ['O-old', { supersededBy: 'O-now', invalidAt: '2026-03-02T10:00:00.000Z' }],
+    ]);
+    expect(rows()).toEqual(before);
+
+    const { receipt } = await repair('tester');
+    const dates: Record<string, string> = {
+      'O-import': '2026-04-01T10:00:00.000Z',
+      'O-late': '2026-03-03T10:00:00.500Z',
+      'O-old': '2026-03-02T10:00:00.000Z',
+    };
+    expect(rows()).toEqual(
+      before.map((row) => ({ ...row, invalid_at: dates[String(row.id)] ?? row.invalid_at })),
+    );
+    expect((await undated())?.affectedRecordIds).toEqual(['O-odd']);
+    await expect(repair('tester')).rejects.toThrow('No observation of this store lacks only');
+
+    // Naming the successor it already has ends the row that cannot be dated.
+    const confirm = (id: string) =>
+      repairObservationLinks(root, {
+        store,
+        choices: [{ id, choice: 'replace', successorId: 'O-now' }],
+        actor: 'tester',
+      });
+    await expect(confirm('O-old')).rejects.toThrow('O-old was replaced by O-now, which exists');
+    const confirmed = await confirm('O-odd');
+    expect(confirmed.changes[0]?.after).toEqual({
+      supersededBy: 'O-now',
+      invalidAt: expect.any(String),
+    });
+    expect(await undated()).toBeUndefined();
+    await rollbackObservationSupersede(root, confirmed.receipt!);
+    await rollbackObservationSupersede(root, receipt!);
+    expect(rows()).toEqual(before);
+  });
+
+  it('shows the first rows of a large repair and their total; the receipt keeps all (T16458)', async () => {
+    const db = getBrainNativeDb(root)!;
+    insertObservation('O-now', 'Now', 'Content', { type: 'discovery' });
+    const total = MAX_LISTED_UNDATED + 2;
+    for (let i = 0; i < total; i++)
+      insertObservation(`O-many-${i}`, `Note ${i}`, `Content ${i}`, { type: 'discovery' });
+    db.exec("UPDATE main.brain_observations SET superseded_by = 'O-now' WHERE id LIKE 'O-many-%'");
+    const undatedCount = () =>
+      db
+        .prepare(
+          "SELECT count(*) AS n FROM main.brain_observations WHERE id LIKE 'O-many-%' AND invalid_at IS NULL",
+        )
+        .get()?.n;
+    const repair = (actor?: string) =>
+      repairObservationLinks(root, { store: 'project', choices: 'end-date', actor });
+
+    const preview = await repair();
+    expect(preview).toMatchObject({ total, note: expect.stringContaining('receipt') });
+    expect(preview.changes).toHaveLength(MAX_LISTED_UNDATED);
+    const applied = await repair('tester');
+    expect(applied).toMatchObject({ total, note: expect.stringContaining('receipt') });
+    expect(applied.changes).toHaveLength(MAX_LISTED_UNDATED);
+    expect(undatedCount()).toBe(0);
+    expect(JSON.parse(readFileSync(applied.receipt!, 'utf8')).changes).toHaveLength(total);
+    await rollbackObservationSupersede(root, applied.receipt!);
+    expect(undatedCount()).toBe(total);
   });
 
   it('refuses choices it cannot read (T16390)', () => {
