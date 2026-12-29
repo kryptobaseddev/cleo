@@ -7,7 +7,10 @@
  * @task T10131
  */
 
-import type { SessionJobInspection } from '@cleocode/contracts/operations/session.js';
+import type {
+  SessionJobInspection,
+  SessionStatusResult,
+} from '@cleocode/contracts/operations/session.js';
 import { BOLD, DIM, GREEN, NC } from '../colors.js';
 import { formatLabel } from '../format-label.js';
 import { renderGeneric } from './generic.js';
@@ -39,11 +42,15 @@ export function renderSession(data: Record<string, unknown>, quiet: boolean): st
     }
     const selected = 'session' in result && result.session;
     if (selected && typeof selected === 'object' && 'id' in selected) {
+      const memory = (result as SessionStatusResult).memory;
       return renderSession(
         {
           sessionId: selected.id,
           status: 'status' in selected ? selected.status : undefined,
           bindingSource: 'bindingSource' in result ? result.bindingSource : undefined,
+          memory:
+            memory &&
+            `${memory.created} stored, ${memory.merged} merged, ${memory.pending} queued, ${memory.rejected} refused, ${memory.errors} failed`,
         },
         quiet,
       );

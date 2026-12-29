@@ -80,7 +80,7 @@ and release preflight ran only the Node 24 shards unless it reused them.
 
 Draft PRs skip the heavy CI jobs until marked ready. Path filters can skip
 code checks, and a version-only bump can skip unit tests. Nightly CI forces
-the full Linux run. `Build` and `Build & Verify` use the same OS selection as
+the full Linux run. The macOS build and `Build & Verify` use the same OS selection as
 `Unit Tests` in `ci.yml`. CI adds the `macos` label and runs the macOS jobs
 immediately for a Darwin-specific change. After adding the label manually,
 rerun CI or push a commit.
@@ -328,6 +328,14 @@ For a tag `v2026.X.Y`, the Publish job:
    versions, `--version`, `init`, `session start`, a saga and epic write,
    `show`, `find`, `doctor`);
 4. only if both pass, publishes `2026.X.Y` under `latest` from the same commit.
+
+Steps 1 to 3 are skipped when a canary already proved this exact commit
+(T16253): its `release.yml` run succeeded and left a `canary-soak-<version>`
+receipt in which every check passed. The log then says `Release candidate
+skipped: <canary>`. `scripts/canary-proof.mjs <sha>` prints that canary, or says
+why there is none; anything it cannot read counts as no proof and the full round
+runs. The check that the first 17 packages install before `@cleocode/cleo` is
+published to `latest` always runs.
 
 Steps 2 and 3 are blocking: a failure stops the job before `latest` is touched,
 and users keep the previous release. The Post-Deploy and Release Verdict jobs

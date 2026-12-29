@@ -1357,6 +1357,7 @@ export function capEnvelopeData(data: unknown, options: EnvelopeCapOptions): Env
       '/bindingSource',
       '/unbound',
       '/overrideCount',
+      '/memory',
       '/session/id',
       '/session/status',
       '/session/taskWork',

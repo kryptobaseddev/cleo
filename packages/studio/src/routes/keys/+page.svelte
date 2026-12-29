@@ -153,7 +153,7 @@
     if (
       !confirm(
         `Remove credential '${entry.provider}/${entry.label}' (source: ${entry.source})?\n\n` +
-          `This will also suppress its source from future seed passes.`,
+          `This may also remove matching credentials from connected tools and block future automatic imports.`,
       )
     ) {
       return;
@@ -235,16 +235,16 @@
 </script>
 
 <svelte:head>
-  <title>Credentials — CLEO Studio</title>
+  <title>Provider keys · Vault — CLEO Studio</title>
 </svelte:head>
 
 <section class="keys-page">
   <header class="page-header">
     <div>
-      <h1>Credential pool</h1>
+      <h1>Provider keys</h1>
       <p class="muted">
-        Manage the unified LLM credential pool. Secrets are write-only — values are never returned
-        to the browser.
+        Add or remove model provider credentials. Saved values stay hidden.
+        Review connected accounts in <a href="/settings/vault">Services &amp; grants</a>.
       </p>
     </div>
     <Button variant="primary" onclick={() => (formOpen = !formOpen)}>
@@ -275,7 +275,7 @@
           placeholder="paste the raw key — never displayed again"
           bind:value={formApiKey}
           required
-          description="Stored at 0600 in ~/.cleo/llm-credentials.json; the API will never echo it back."
+          description="Encrypted on this device. The saved value cannot be shown again."
         />
         {#if formError}
           <div class="form-error" role="alert">{formError}</div>
@@ -393,7 +393,7 @@
   }
 
   .muted {
-    color: var(--text-dim, #888);
+    color: var(--text-dim);
     font-size: 0.9rem;
     margin: 0;
   }
@@ -411,8 +411,8 @@
 
   .form-error,
   .load-error {
-    color: var(--danger, #c33);
-    background: var(--danger-bg, #fee);
+    color: var(--danger);
+    background: var(--danger-soft);
     padding: 0.5rem 0.75rem;
     border-radius: 4px;
     font-size: 0.875rem;
@@ -431,7 +431,7 @@
     display: flex;
     align-items: center;
     gap: 0.5rem;
-    background: var(--bg-elev-2, #f4f4f4);
+    background: var(--bg-elev-2);
     border-radius: 4px;
     padding: 0.5rem 0.75rem;
     font-size: 0.875rem;
@@ -444,11 +444,11 @@
     font-size: 1.1rem;
     line-height: 1;
     padding: 0 0.25rem;
-    color: var(--text-dim, #666);
+    color: var(--text-dim);
   }
 
   .toast-close:hover {
-    color: var(--text, #000);
+    color: var(--text);
   }
 
   .groups {
@@ -472,13 +472,13 @@
   table.entries td {
     text-align: left;
     padding: 0.5rem 0.75rem;
-    border-bottom: 1px solid var(--border, #eee);
+    border-bottom: 1px solid var(--border);
     font-size: 0.9rem;
   }
 
   table.entries th {
     font-weight: 600;
-    color: var(--text-dim, #666);
+    color: var(--text-dim);
     background: var(--bg-elev-1, transparent);
   }
 

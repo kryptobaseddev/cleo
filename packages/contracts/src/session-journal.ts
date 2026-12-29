@@ -81,6 +81,26 @@ export const sessionJournalDebriefSummarySchema = z.object({
 });
 
 /**
+ * Zod schema for what a session end did with the session's memory items (T15626).
+ *
+ * Counts only, so no memory text reaches the journal.
+ */
+export const sessionJournalMemorySummarySchema = z.object({
+  /** Items stored as a new observation. */
+  created: z.number().int().nonnegative(),
+  /** Items merged into an entry that already existed. */
+  merged: z.number().int().nonnegative(),
+  /** Items the extraction gate deferred; not stored. */
+  pending: z.number().int().nonnegative(),
+  /** Items the extraction gate declined; not stored. */
+  rejected: z.number().int().nonnegative(),
+  /** New links from an observation to a task. */
+  linksCreated: z.number().int().nonnegative(),
+  /** Items and links that failed or were not tried; `session.end` names each in `warnings`. */
+  errors: z.number().int().nonnegative(),
+});
+
+/**
  * Zod schema for a single session journal entry.
  *
  * All fields except the identity fields are optional to allow incremental
@@ -125,6 +145,9 @@ export const sessionJournalEntrySchema = z.object({
   /** Compact excerpt from session debrief data. */
   debriefSummary: sessionJournalDebriefSummarySchema.optional(),
 
+  /** What the end stored in session memory. Absent when it had nothing to store. */
+  memory: sessionJournalMemorySummarySchema.optional(),
+
   // Optional hash chain
   /** SHA-256 hex of the previous entry's raw JSON string (for integrity chain). */
   prevEntryHash: z.string().optional(),
@@ -139,6 +162,9 @@ export type SessionJournalDoctorSummary = z.infer<typeof sessionJournalDoctorSum
 
 /** Debrief summary embedded in session journal entries at session-end. */
 export type SessionJournalDebriefSummary = z.infer<typeof sessionJournalDebriefSummarySchema>;
+
+/** What a session end did with the session's memory items, as counts (T15626). */
+export type SessionJournalMemorySummary = z.infer<typeof sessionJournalMemorySummarySchema>;
 
 /**
  * A single entry in a session journal JSONL file.
