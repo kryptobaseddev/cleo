@@ -164,6 +164,7 @@ import {
   newWorkerInstanceId,
   recordWorker,
   settleWorkerAtSpawn,
+  WORKER_RESULT_LINE,
   type WorkerRecord,
 } from './worker-records.js';
 
@@ -1527,7 +1528,9 @@ export async function orchestrateSpawnExecute(
     // A lead's mode-specific instructions follow the final bound prompt.
     const rawPrompt = opts.lead?.promptAppendix
       ? `${composedPrompt}\n\n${opts.lead.promptAppendix}`
-      : composedPrompt;
+      : opts.lead === undefined && (orca || leadWorkerV1)
+        ? `${composedPrompt}\n\n${WORKER_RESULT_LINE}`
+        : composedPrompt;
     if (orca && opts.orca) {
       const identity = readDeclaredProjectIdentity(cwd);
       if (!identity || !execLock || isolationResolution.kind !== 'isolated') {
