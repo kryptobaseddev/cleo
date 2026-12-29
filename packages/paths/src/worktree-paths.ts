@@ -210,6 +210,9 @@ export function resolveWorktreeIndexPath(projectRoot: string): string {
   return joinSegments(projectRoot, '.cleo', 'worktrees.json');
 }
 
+/** Relative path within a project root of the worktree lifecycle audit log. */
+export const WORKTREE_LIFECYCLE_AUDIT_FILE = '.cleo/audit/worktree-lifecycle.jsonl';
+
 /** Subdirectory of `<cleoHome>` holding per-task worktree lock files (T12506). */
 const WORKTREE_LOCKS_SUBDIR = ['locks', 'worktrees'] as const;
 

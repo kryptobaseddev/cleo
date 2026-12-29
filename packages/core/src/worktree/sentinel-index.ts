@@ -33,6 +33,7 @@ import type {
   WorktreeSource,
   WorktreeUnexplainedReason,
 } from '@cleocode/contracts';
+import { WORKTREE_LIFECYCLE_AUDIT_FILE } from '@cleocode/paths';
 import { readWorktreePorcelain } from '@cleocode/worktree/worktree-locate.js';
 import { getLogger } from '../logger.js';
 
@@ -40,9 +41,6 @@ const log = getLogger('worktree:sentinel-index');
 
 /** Relative path within the project root for the sentinel index. */
 export const WORKTREE_SENTINEL_INDEX_PATH = '.cleo/worktrees.json';
-
-/** Relative path within project root for worktree lifecycle audit log. */
-export const WORKTREE_LIFECYCLE_AUDIT_FILE = '.cleo/audit/worktree-lifecycle.jsonl';
 
 /**
  * Source classifier for a sentinel index entry.

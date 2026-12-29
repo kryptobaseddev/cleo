@@ -28,10 +28,10 @@
 import { appendFileSync, mkdirSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import type { WorktreeLifecycleAuditEntry } from '@cleocode/contracts';
+import { WORKTREE_LIFECYCLE_AUDIT_FILE } from '@cleocode/paths';
 import { getLogger } from '../logger.js';
 import { assertLiveProjectRoot } from '../paths.js';
 import { resolveAuditActor } from '../store/sync/write-actor.js';
-import { WORKTREE_LIFECYCLE_AUDIT_FILE } from './sentinel-index.js';
 
 const log = getLogger('worktree:audit');
 
