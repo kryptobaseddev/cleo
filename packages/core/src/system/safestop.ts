@@ -25,30 +25,33 @@ export interface UncancelResult {
 /**
  * Append a note to the caller's open session, where `cleo session show <id>` reads it (T16408).
  *
- * @throws {CleoError} When no session is bound to the caller; nothing is stored then.
+ * @throws {CleoError} When the caller has no session that is still open; nothing is stored then.
  */
 async function addSessionNote(projectRoot: string, note: string): Promise<void> {
   // Loaded on use, as the session engine below.
   const { getSession, requireBoundSession, updateSession } = await import(
     '../store/session-store.js'
   );
-  const session = await requireBoundSession('store the handoff note', projectRoot);
+  const bound = await requireBoundSession('store the handoff note', projectRoot);
   const accessor = await getTaskAccessor(projectRoot);
-  const updated =
-    session &&
-    (await accessor.transaction(async () => {
-      const notes = (await getSession(session.id, projectRoot))?.notes ?? [];
-      const entry = `[${new Date().toISOString()}] ${note}`;
-      return updateSession(session.id, { notes: [...notes, entry] }, projectRoot);
-    }));
-  if (!updated) {
-    // @sync-invariant none:local-only without a session there is no row to write
-    throw new CleoError(
-      ExitCode.SESSION_NOT_FOUND,
-      'The handoff note was not stored: no session is active.',
-      { fix: 'cleo session start' },
-    );
-  }
+  // Read again under the write lock: another process may have ended the session, or added a note.
+  await accessor.transaction(async () => {
+    const session = bound && (await getSession(bound.id, projectRoot));
+    if (session?.status !== 'active') {
+      // @sync-invariant none:local-only no row is written without an open session
+      throw new CleoError(
+        ExitCode.SESSION_NOT_FOUND,
+        `The handoff note was not stored: ${session ? `session ${session.id} is ${session.status}` : 'no session is active'}.`,
+        {
+          fix: session
+            ? `Run 'cleo session resume ${session.id}', then the same command again.`
+            : "Run 'cleo session start', then the same command again.",
+        },
+      );
+    }
+    const entry = `[${new Date().toISOString()}] ${note}`;
+    await updateSession(session.id, { notes: [...(session.notes ?? []), entry] }, projectRoot);
+  });
 }
 
 // SSoT-EXEMPT:engine-migration-T1571

@@ -19,6 +19,8 @@ const fault = vi.hoisted(() => ({
   project: null as string | null,
   mbx: null as MbxRunner | null,
   rpc: null as MbxRpcClient | null,
+  /** Runs once between the lookup of the caller's session and what follows it. */
+  afterLookup: null as (() => unknown) | null,
 }));
 
 vi.mock('../../sessions/decisions.js', async (original) => {
@@ -35,6 +37,13 @@ vi.mock('../../store/session-store.js', async (original) => {
   const real = await original<typeof import('../../store/session-store.js')>();
   return {
     ...real,
+    requireBoundSession: async (...args: Parameters<typeof real.requireBoundSession>) => {
+      const bound = await real.requireBoundSession(...args);
+      const run = fault.afterLookup;
+      fault.afterLookup = null;
+      await run?.();
+      return bound;
+    },
     readSessionEnd: (...args: Parameters<typeof real.readSessionEnd>) => {
       const onDisk = real.readSessionEnd(...args);
       return ++fault.reads === fault.readBack
@@ -209,6 +218,7 @@ beforeEach(async () => {
     project: null,
     mbx: null,
     rpc: null,
+    afterLookup: null,
   });
   root = allocateScratch({ owner: 'session.end', purpose: 'atomic' });
   mkdirSync(join(root, '.cleo'));
@@ -502,6 +512,28 @@ describe('session end (T15648)', () => {
     if (!saved) return;
     expect(await sessionEnd(root)).toMatchObject({ success: true });
     expect(freshProcess()).toMatchObject({ status: 'ended', handoff: { note: NOTE } });
+  });
+
+  const notes = async () =>
+    (await (await getTaskAccessor(root)).loadSessions({ id: SID }))[0]?.notes ?? [];
+
+  it('T16408: a note is refused when the session ended after it was looked up', async () => {
+    fault.afterLookup = () =>
+      exec(`UPDATE tasks_sessions SET status = 'ended' WHERE id = '${SID}'`);
+    await expect(safestop(root, { handoff: NOTE, noSessionEnd: true })).rejects.toMatchObject({
+      message: expect.stringContaining(`was not stored: session ${SID} is ended`),
+      fix: expect.stringContaining(`cleo session resume ${SID}`),
+    });
+    expect(await notes()).toEqual([]);
+  });
+
+  it('T16408: a note added after the lookup of another one is kept beside it', async () => {
+    fault.afterLookup = () => safestop(root, { handoff: 'other writer', noSessionEnd: true });
+    await safestop(root, { handoff: NOTE, noSessionEnd: true });
+    expect(await notes()).toEqual([
+      expect.stringContaining('other writer'),
+      expect.stringContaining(NOTE),
+    ]);
   });
 
   it('T16408: a safestop that should show the handoff fails when the session does not end', async () => {
