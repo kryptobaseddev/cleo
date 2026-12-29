@@ -6324,6 +6324,7 @@ describe('sync enable push: the genesis checkpoint (T12343 S4-1b)', () => {
     expect(result.state).toBe(signIn === 'first' && starts ? 'backed-up' : refused);
     expect(result.warnings.filter((w) => w.code === 'W_SYNC_HELD')).toHaveLength(starts ? 0 : 1);
     expect(fake.stream(STREAM).checkpoints.length > 0).toBe(starts);
+    expect(fake.projectKeys.has(REMOTE_PROJECT)).toBe(starts);
     await on(m, async () => {
       expect(isSyncFlagOn(await storeOf(dbPath), 'sync.push', {})).toBe(starts);
     });
@@ -8478,10 +8479,11 @@ describe('sync enable push: the genesis checkpoint (T12343 S4-1b)', () => {
           isSyncFlagOn(openB, 'sync.pull', {}),
         ];
       });
-      const openB = await on(b, () => storeOf(bDb));
-      const byHand = await on(b, () =>
-        enableSyncPush(vopts(b, { scope: 'project', allowUnreleased: true, onHeld })),
-      );
+      let openB: Awaited<ReturnType<typeof storeOf>>;
+      const byHand = await on(b, async () => {
+        openB = await storeOf(bDb);
+        return enableSyncPush(vopts(b, { scope: 'project', allowUnreleased: true, onHeld }));
+      });
       expect(byHand.status).toBe('joined');
       expect(onHeld).toHaveBeenCalledWith({ code: 'W_SYNC_HELD', message: HELD_LINE });
       expect(flagsWhenNamed).toEqual([false, false]);

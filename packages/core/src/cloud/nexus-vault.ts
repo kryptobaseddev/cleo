@@ -360,7 +360,8 @@ interface VaultTarget {
   dataKey: Buffer;
 }
 
-const tableScopeOf = (t: VaultTarget) => (t.scope === 'global' ? 'global' : 'project');
+const tableScopeOf = (t: Pick<VaultTarget, 'scope'>) =>
+  t.scope === 'global' ? 'global' : 'project';
 const hashKeyOf = (dataKey: Buffer) => deriveKey(dataKey, 'vault-manifest');
 const streamPath = (streamId: string) => `/v1/streams/${encodeURIComponent(streamId)}`;
 
@@ -383,6 +384,16 @@ async function resolveTarget(
   opts: NexusVaultCommandOptions,
   mode: 'push' | 'read',
 ): Promise<VaultTarget> {
+  const store = await resolveStore(conn, opts, mode);
+  return { ...store, dataKey: await storeDataKey(conn, mk, store, mode) };
+}
+
+/** {@link resolveTarget} without the data key, which a push may have to create on the server. */
+async function resolveStore(
+  conn: NexusVaultConnection,
+  opts: NexusVaultCommandOptions,
+  mode: 'push' | 'read',
+): Promise<Omit<VaultTarget, 'dataKey'>> {
   if (opts.scope === 'global') {
     const cleoHome = getCleoHome();
     const dbPath = path.join(cleoHome, 'cleo.db');
@@ -402,7 +413,6 @@ async function resolveTarget(
       dbPath,
       projectId: null,
       replicaId,
-      dataKey: nexusHomeDataKey(mk),
     };
   }
   const root = path.resolve(resolveOrCwd(opts.projectRoot));
@@ -421,14 +431,6 @@ async function resolveTarget(
       'run `cleo project link`',
     );
   }
-  const dataKey = await nexusProjectDataKey(conn, mk, link.remoteProjectId, mode === 'push');
-  if (dataKey === null) {
-    throw vaultError(
-      'E_NEXUS_VAULT_EMPTY',
-      'the cloud holds no snapshot of this project yet',
-      'run `cleo cloud push` on a device that has it',
-    );
-  }
   return {
     scope: 'project',
     streamId: link.streamId || projectStream(link.remoteProjectId),
@@ -436,8 +438,25 @@ async function resolveTarget(
     dbPath: path.join(root, '.cleo', 'cleo.db'),
     projectId: link.remoteProjectId,
     replicaId: link.replicaId && link.nexusDeviceId === conn.deviceId ? link.replicaId : null,
-    dataKey,
   };
+}
+
+async function storeDataKey(
+  conn: NexusVaultConnection,
+  mk: Buffer,
+  store: Pick<VaultTarget, 'projectId'>,
+  mode: 'push' | 'read',
+): Promise<Buffer> {
+  if (store.projectId === null) return nexusHomeDataKey(mk);
+  const dataKey = await nexusProjectDataKey(conn, mk, store.projectId, mode === 'push');
+  if (dataKey === null) {
+    throw vaultError(
+      'E_NEXUS_VAULT_EMPTY',
+      'the cloud holds no snapshot of this project yet',
+      'run `cleo cloud push` on a device that has it',
+    );
+  }
+  return dataKey;
 }
 
 function journalFor(conn: NexusVaultConnection, t: VaultTarget): Journal {
@@ -2320,9 +2339,12 @@ async function enableSyncPushImpl(
   }
   const conn = await connectNexusVault(opts);
   const key = await unlockNexusAccountKey(conn);
-  const t = await resolveTarget(conn, key.masterKey, opts, 'push');
+  const store = await resolveStore(conn, opts, 'push');
+  const dataKeyOf = () => storeDataKey(conn, key.masterKey, store, 'push');
+  // An automatic caller asks about a hold before it may create the project's key (T16381).
+  const dataKey = opts.keepDisabled === true ? null : await dataKeyOf();
   const warnings: CloudWarning[] = [...conn.warnings];
-  const replicaId = t.replicaId;
+  const replicaId = store.replicaId;
   if (!replicaId) {
     throw vaultError(
       'E_NEXUS_VAULT_NOT_LINKED',
@@ -2332,16 +2354,16 @@ async function enableSyncPushImpl(
   }
   const { openDualScopeDbAtPath, getDualScopeNativeDb } = await import('../store/dual-scope-db.js');
   const db = getDualScopeNativeDb(
-    t.scope === 'global'
-      ? await openDualScopeDbAtPath('global', t.dbPath)
-      : await openDualScopeDbAtPath('project', t.dbPath),
+    store.scope === 'global'
+      ? await openDualScopeDbAtPath('global', store.dbPath)
+      : await openDualScopeDbAtPath('project', store.dbPath),
   );
   const keptOff = (warning: CloudWarning): CloudSyncPushEnableResult => ({
     apiUrl: conn.apiUrl,
-    scope: t.scope,
-    streamId: t.streamId,
+    scope: store.scope,
+    streamId: store.streamId,
     status: 'kept-off',
-    cut: genesisCutOf(db, t.streamId) ?? 0,
+    cut: genesisCutOf(db, store.streamId) ?? 0,
     sealed: 0,
     folded: 0,
     baselined: {},
@@ -2366,19 +2388,19 @@ async function enableSyncPushImpl(
     clearSyncDisabled(db);
   }
   // The cut seals as the store's bound replica; the stream knows it by the link's.
-  const bound = activeReplica(db, tableScopeOf(t))?.replicaId ?? null;
+  const bound = activeReplica(db, tableScopeOf(store))?.replicaId ?? null;
   if (bound !== replicaId) {
     throw vaultError(
       'E_NEXUS_SYNC_REFUSED',
-      `this store is bound to replica ${bound ?? '(none)'}, but ${t.streamId} knows it as ${replicaId}`,
+      `this store is bound to replica ${bound ?? '(none)'}, but ${store.streamId} knows it as ${replicaId}`,
       'nothing was cut; relink the project (`cleo project link`) so both name one replica',
     );
   }
   // T16381: turning a project's push on asks Cleo Nexus for a hold first. The mark a hold leaves in
   // another computer's store never reaches this one, so only the server can say.
   let holdUnknown = false;
-  if (t.projectId !== null && !readSyncFlags(db)['sync.push']) {
-    const answer = await askSyncHold(conn, t.projectId);
+  if (store.projectId !== null && !readSyncFlags(db)['sync.push']) {
+    const answer = await askSyncHold(conn, store.projectId);
     if (answer === undefined || answer === 'unanswered') {
       holdUnknown = true;
       if (opts.keepDisabled === true && readSyncHold(db) === null) {
@@ -2403,6 +2425,7 @@ async function enableSyncPushImpl(
       clearSyncHold(db);
     }
   }
+  const t: VaultTarget = { ...store, dataKey: dataKey ?? (await dataKeyOf()) };
   const saved = genesisBundlePaths(t);
   const cutBefore = genesisCutOf(db, t.streamId);
   const pendingCut = cutBefore !== undefined && genesisPending(db, t.streamId);
