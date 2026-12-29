@@ -19,6 +19,8 @@ import {
   activeHolds,
   answerKey,
   backupPath,
+  caseKey,
+  casesVerdict,
   continuityVerdict,
   controlRow,
   countedHolds,
@@ -32,9 +34,11 @@ import {
   recoveryPass,
   recoveryVerdict,
   rehearseLeadRecovery,
+  rootRecords,
   scoreActor,
   scoreAdoption,
   scoreBuriedStop,
+  scoreChanged,
   scoreCrowd,
   scoreDenseBoard,
   scoreDenseResume,
@@ -52,6 +56,7 @@ import {
   scoreRefusedStart,
   scoreUnsaved,
   scoreUpgraded,
+  showsWhole,
   unmarkedPrs,
   untilAnswered,
   withoutQuote,
@@ -1302,4 +1307,51 @@ it('finds the files and the task a dead lead left behind', () => {
   const lost = { deadLeadTask: false, releasedMarked: false };
   expect(scoreLeftTask({ tasks: [{ ...row, sessionId: 'ses_2' }] }, 'T9', 'ses_1')).toEqual(lost);
   expect(scoreLeftTask({ tasks: [], note: mark }, 'T9', 'ses_1')).toEqual(lost);
+});
+
+it('fails the restart cases on one false, missing or unfinished check (T16153)', () => {
+  const row = ([mode, names]) => ({
+    mode,
+    checks: Object.fromEntries(names.map((name) => [name, true])),
+  });
+  const rows = Object.entries(caseKey).map(row);
+  expect(casesVerdict(rows).passed).toBe(true);
+  expect(casesVerdict(rows.slice(1)).passed).toBe(false);
+  for (const [at, [, names]] of Object.entries(caseKey).entries()) {
+    const other = (change) => rows.with(at, { ...rows[at], ...change });
+    expect(casesVerdict(other({ error: 'resume 24' })).passed).toBe(false);
+    for (const name of names) {
+      const checks = { ...rows[at].checks, [name]: false };
+      expect(casesVerdict(other({ checks })).passed).toBe(false);
+    }
+  }
+});
+
+it('scores what the restart trial found on f349200340 as red (T16153)', () => {
+  const by = { supersededBy: 'D003' };
+  // c05: the view refused the number of the replaced decision and never named its successor.
+  const refused = { status: 'unconfirmed', statusReason: 'Unexpected number 002.' };
+  const told = {
+    status: 'unconfirmed',
+    changedSinceSave: { count: 1, items: [{ id: 'D002', cited: true, supersededBy: 'D003' }] },
+  };
+  expect(scoreChanged([told, told], 'D002', by)).toEqual({ named: true, outdated: true });
+  expect(scoreChanged([told, refused], 'D002', by).named).toBe(false);
+  expect(scoreChanged([told, told], 'D002', { answer: 'Green' }).named).toBe(false);
+  const board = { ...told, status: undefined, handoff: { success: false } };
+  expect(scoreChanged([told, board], 'D002', by).outdated).toBe(true);
+  expect(scoreChanged([{ ...told, status: 'checked' }], 'D002', by).outdated).toBe(false);
+  expect(scoreChanged([{ ...board, handoff: { success: true } }], 'D002', by).outdated).toBe(false);
+  // c13: the roots kept their id and lost title, status and claim.
+  const reference = { kind: 'task', id: 'T003' };
+  const task = { id: 'T003', title: 'Release', status: 'pending', claim: null };
+  const briefing = (...roots) => ({ resume: { projectAnchors: { roots } } });
+  expect(rootRecords(briefing({ reference, task }), ['T003'])).toBe(1);
+  expect(rootRecords(briefing({ reference, status: 'resolved' }), ['T003'])).toBe(0);
+  const { claim: _, ...unclaimed } = task;
+  expect(rootRecords(briefing({ reference, task: unclaimed }), ['T003'])).toBe(0);
+  // c19: the long hold of the lead was cut.
+  const stop = 'STOP: do not merge before the owner says so, and ask the reviewer again.';
+  expect(showsWhole({ holds: [{ text: stop }] }, stop)).toBe(true);
+  expect(showsWhole({ holds: [{ text: stop.slice(0, 40) + '…' }] }, stop)).toBe(false);
 });
