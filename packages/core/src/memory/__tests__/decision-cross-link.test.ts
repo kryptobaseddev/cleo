@@ -237,4 +237,68 @@ describe('autoCrossLinkDecision', () => {
     );
     expect(decisionsEdges.length).toBeGreaterThanOrEqual(1);
   });
+
+  describe('single capitalised words (T16327)', () => {
+    /** Open the store with an index that names `Engine` as a class and `Compare` as a folder. */
+    async function openIndexed() {
+      const { writeFile } = await import('node:fs/promises');
+      await writeFile(
+        join(cleoDir, 'config.json'),
+        JSON.stringify({ brain: { autoCapture: true } }),
+      );
+      const { getBrainDb, getBrainNativeDb } = await import('../../store/memory-sqlite.js');
+      await getBrainDb(tempDir);
+      const db = getBrainNativeDb(tempDir);
+      if (!db) throw new Error('Missing store');
+      db.exec(
+        "INSERT INTO main.nexus_nodes (id, kind, name, label, file_path) VALUES ('src/engine.ts::Engine', 'class', 'Engine', 'Engine', 'src/engine.ts'), ('Compare', 'folder', 'Compare', 'Compare', 'Compare')",
+      );
+      return (decisionId: string) =>
+        db
+          .prepare('SELECT to_id FROM main.brain_page_edges WHERE from_id = ? ORDER BY to_id')
+          .all(`decision:${decisionId}`)
+          .map((row) => row.to_id);
+    }
+
+    it('links no ordinary word, whatever its place in the sentence', async () => {
+      const targets = await openIndexed();
+      const { autoCrossLinkDecision } = await import('../decision-cross-link.js');
+      await autoCrossLinkDecision(
+        tempDir,
+        'D001',
+        'Compare the project index with the store. Postpone the rest until Monday',
+        'Nobody reads it: Keeping both costs more. See T1234',
+      );
+      expect(targets('D001')).toEqual([]);
+    });
+
+    it('links a word the index names, and every name with an inner capital or two underscores', async () => {
+      const targets = await openIndexed();
+      const { autoCrossLinkDecision } = await import('../decision-cross-link.js');
+      await autoCrossLinkDecision(
+        tempDir,
+        'D002',
+        'Engine owns the write. BrainStore and storeDecision call it',
+        'Rows go to brain_page_edges',
+      );
+      expect(targets('D002')).toEqual([
+        'symbol:BrainStore',
+        'symbol:Engine',
+        'symbol:brain_page_edges',
+        'symbol:storeDecision',
+      ]);
+    });
+
+    it('leaves the links of an earlier release in place', async () => {
+      const targets = await openIndexed();
+      const { autoCrossLinkDecision, extractReferencedSymbols, linkDecisionToTargets } =
+        await import('../decision-cross-link.js');
+      const text = 'Compare the project index. Postpone the rest';
+      // What an earlier release stored: every capitalised word.
+      await linkDecisionToTargets(tempDir, 'D003', extractReferencedSymbols(text));
+      expect(targets('D003')).toEqual(['symbol:Compare', 'symbol:Postpone']);
+      await autoCrossLinkDecision(tempDir, 'D003', text, '');
+      expect(targets('D003')).toEqual(['symbol:Compare', 'symbol:Postpone']);
+    });
+  });
 });
