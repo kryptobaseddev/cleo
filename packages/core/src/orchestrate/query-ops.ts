@@ -45,7 +45,12 @@ import { loadRankingContext } from '../tasks/task-next.js';
 import { computeAgentAdmission } from './admission.js';
 import type { ReapedLead } from './lead-records.js';
 import { hasLeadRecords } from './lead-records-dir.js';
-import { listWorkerRecords, reconcileWorkerExits, type WorkerRecord } from './worker-records.js';
+import {
+  isListedWorker,
+  listWorkerRecords,
+  reconcileWorkerExits,
+  type WorkerRecord,
+} from './worker-records.js';
 
 // ---------------------------------------------------------------------------
 // Constants
@@ -223,6 +228,31 @@ async function loadSessionWorkers(
   }
 }
 
+/**
+ * The current workers for a status payload, and how many finished ones it leaves out (T16374).
+ *
+ * @param all - Every worker of the project.
+ * @param own - Task whose workers are all listed, finished ones included.
+ * @param inScope - Which other tasks count. Default: every task.
+ */
+function listedWorkers(
+  all: readonly (WorkerRecord | OrchestrateSessionWorker)[],
+  own?: string,
+  inScope: (taskId: string) => boolean = () => true,
+): { workers: typeof all; finishedWorkers?: { count: number; read: string } } {
+  const scoped = all.filter((w) => w.taskId === own || inScope(w.taskId));
+  const records = all.filter((w) => 'recordId' in w);
+  // A worker known only by its session is live.
+  const workers = scoped.filter(
+    (w) => w.taskId === own || !('recordId' in w) || isListedWorker(w, records),
+  );
+  const count = scoped.length - workers.length;
+  return {
+    workers,
+    ...(count > 0 ? { finishedWorkers: { count, read: 'cleo orchestrate status <taskId>' } } : {}),
+  };
+}
+
 /** `reapedLeads` for a status payload, only when the reap found a dead lead. */
 function reapReport(reapedLeads: ReapedLead[]): { reapedLeads?: ReapedLead[] } {
   return reapedLeads.length > 0 ? { reapedLeads } : {};
@@ -231,10 +261,11 @@ function reapReport(reapedLeads: ReapedLead[]): { reapedLeads?: ReapedLead[] } {
 /**
  * orchestrate.status - Get orchestrator status
  *
- * @param epicId - Optional epic id to scope status to a single epic.
+ * @param epicId - Optional epic id to scope status to a single epic. Any task id also lists every
+ *   worker of that task, finished ones with their result (T16374).
  * @param projectRoot - Optional project root path.
- * @returns Engine result with status data, plus `workers`: the durable worker
- *   records (T14359), after emitting SubagentStop for any that have exited, then the live
+ * @returns Engine result with status data, plus `workers`: the current durable worker
+ *   records (T14359, T16374), after emitting SubagentStop for any that have exited, then the live
  *   workers known only by their session (T15823), and
  *   `reapedLeads` when a dead lead record was found, removed or kept (T14513).
  * @task T4478
@@ -252,6 +283,9 @@ export async function orchestrateStatus(
       if (epicId) {
         const epic = tasks.find((t) => t.id === epicId);
         if (!epic) {
+          // An archived task keeps its workers findable.
+          const own = (await loadWorkerRecords(root)).workers.filter((w) => w.taskId === epicId);
+          if (own.length > 0) return { success: true, data: { taskId: epicId, workers: own } };
           return engineError('E_NOT_FOUND', `Epic ${epicId} not found`);
         }
 
@@ -267,9 +301,9 @@ export async function orchestrateStatus(
         const status = computeEpicStatus(epicId, epic.title, children, waves);
         const childIds = new Set(children.map((t) => t.id));
         const loaded = await loadWorkerRecords(root);
-        const workers = loaded.workers.filter((w) => childIds.has(w.taskId));
+        const listed = listedWorkers(loaded.workers, epicId, (id) => childIds.has(id));
 
-        return { success: true, data: { ...status, workers, ...reapReport(loaded.reapedLeads) } };
+        return { success: true, data: { ...status, ...listed, ...reapReport(loaded.reapedLeads) } };
       }
 
       // No epicId - return overall status
@@ -277,7 +311,7 @@ export async function orchestrateStatus(
       const loaded = await loadWorkerRecords(root);
       return {
         success: true,
-        data: { ...status, workers: loaded.workers, ...reapReport(loaded.reapedLeads) },
+        data: { ...status, ...listedWorkers(loaded.workers), ...reapReport(loaded.reapedLeads) },
       };
     });
   } catch (err: unknown) {

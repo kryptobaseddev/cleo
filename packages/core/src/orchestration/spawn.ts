@@ -255,6 +255,8 @@ export interface ComposeSpawnPayloadOptions {
   explicitLeadMailbox?: boolean;
   /** Mailbox the worker claims, named in its prompt (T14884). Passed through to {@link buildSpawnPrompt}. */
   workerMailbox?: string;
+  /** Persistent role the agent was started as (T16374). Passed through to {@link buildSpawnPrompt}. */
+  persistentRole?: string;
   /**
    * Glob patterns excluded from the worktree via spawn-clone-exclude filter
    * (T9226). Passed through verbatim to {@link buildSpawnPrompt}.
@@ -924,6 +926,7 @@ export async function composeSpawnPayload(
     ...(options.leadMailbox ? { leadMailbox: options.leadMailbox } : {}),
     explicitLeadMailbox: options.explicitLeadMailbox,
     ...(options.workerMailbox ? { workerMailbox: options.workerMailbox } : {}),
+    ...(options.persistentRole ? { persistentRole: options.persistentRole } : {}),
     ...(leadWorkerV1 ? { leadWorkerV1 } : {}),
     dashboardSummary,
     retrievalBundle,

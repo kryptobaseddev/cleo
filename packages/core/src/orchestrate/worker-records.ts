@@ -33,7 +33,13 @@
 
 import { createHash } from 'node:crypto';
 import { isAbsolute } from 'node:path';
-import type { AgentSuiteOwnership, TaskClaim, TaskStatus, WorkerReport } from '@cleocode/contracts';
+import type {
+  AgentLifetime,
+  AgentSuiteOwnership,
+  TaskClaim,
+  TaskStatus,
+  WorkerReport,
+} from '@cleocode/contracts';
 import { ExitCode } from '@cleocode/contracts/exit-codes.js';
 import {
   type OrcaAttempt,
@@ -151,6 +157,10 @@ export interface WorkerRecord extends OrcaWorkerSettlement {
   leadMailbox: string | null;
   /** The worker's own AgentMBX mailbox, when its spawn named one (T16364). */
   mailbox?: string | null;
+  /** `persistent` for a named role, else `ephemeral`; never read to decide a permission (T16374). */
+  lifetime: AgentLifetime;
+  /** The role name, or `worker` for a worker named after its task. */
+  role: string;
   /** What became of that mailbox after the worker stopped. */
   mailboxEnd?: WorkerMailboxEnd;
   /** Whether the lead was told about the end. */
@@ -177,20 +187,23 @@ export interface WorkerRecord extends OrcaWorkerSettlement {
   report?: OrcaWorkerReport;
 }
 
-/** Input for {@link recordWorker}: a {@link WorkerRecord} before it is stored. */
-export type NewWorkerRecord = Omit<
-  WorkerRecord,
-  | 'recordId'
-  | 'startedAt'
-  | 'lastHeartbeat'
-  | 'stoppedAt'
-  | 'report'
-  | 'endDueAt'
-  | 'exitStatus'
-  | 'result'
-  | 'mailboxEnd'
-  | keyof OrcaWorkerSettlement
->;
+/** Input for {@link recordWorker}: a {@link WorkerRecord} to store; no lifetime means ephemeral. */
+export type NewWorkerRecord = Partial<Pick<WorkerRecord, 'lifetime' | 'role'>> &
+  Omit<
+    WorkerRecord,
+    | 'lifetime'
+    | 'role'
+    | 'recordId'
+    | 'startedAt'
+    | 'lastHeartbeat'
+    | 'stoppedAt'
+    | 'report'
+    | 'endDueAt'
+    | 'exitStatus'
+    | 'result'
+    | 'mailboxEnd'
+    | keyof OrcaWorkerSettlement
+  >;
 
 /** Metadata keys stored in `agent_instances.metadata_json` for a worker. */
 interface WorkerMetadata extends OrcaWorkerSettlement {
@@ -203,6 +216,8 @@ interface WorkerMetadata extends OrcaWorkerSettlement {
   worktree: string;
   leadMailbox?: string | null;
   mailbox?: string | null;
+  /** The role of a persistent agent; absent for an ephemeral one. */
+  persistentRole?: string;
   mailboxEnd?: WorkerMailboxEnd;
   leadNotice?: WorkerNotice;
   /** The worker's session was dealt with after its stop ({@link endWorkerSession}). */
@@ -315,6 +330,8 @@ function toWorkerRecord(row: AgentInstanceRow, meta: WorkerMetadata): WorkerReco
     worktree: meta.worktree,
     leadMailbox: meta.leadMailbox ?? null,
     ...(meta.mailbox ? { mailbox: meta.mailbox } : {}),
+    lifetime: meta.persistentRole ? 'persistent' : 'ephemeral',
+    role: meta.persistentRole ?? 'worker',
     ...(meta.mailboxEnd ? { mailboxEnd: meta.mailboxEnd } : {}),
     ...(meta.leadNotice ? { leadNotice: meta.leadNotice } : {}),
     ...(meta.sessionHandled ? { sessionHandled: true } : {}),
@@ -374,6 +391,7 @@ export async function recordWorker(
     worktree: worker.worktree,
     leadMailbox: worker.leadMailbox,
     ...(worker.mailbox ? { mailbox: worker.mailbox } : {}),
+    ...(worker.lifetime === 'persistent' && worker.role ? { persistentRole: worker.role } : {}),
     ...(worker.execution ? { execution: orcaAttemptSchema.parse(worker.execution) } : {}),
   };
   if (
@@ -1654,6 +1672,53 @@ export function isWorkerNoticeOpen(record: WorkerRecord): boolean {
 }
 
 /**
+ * The mailboxes a task's follow-up worker may take over (T16374): an ended worker of that task gave
+ * it back, and no running one has it.
+ *
+ * @param records - Every record of the project.
+ * @param taskId - The task.
+ * @returns The mailbox names.
+ * @task T16374
+ */
+export function endedWorkerMailboxes(
+  records: readonly WorkerRecord[],
+  taskId: string,
+): Set<string> {
+  const mine = records.filter((r) => r.taskId === taskId && r.lifetime === 'ephemeral');
+  const open = new Set(
+    records.filter((r) => r.stoppedAt === null || isCurrentOrcaWorker(r)).map((r) => r.mailbox),
+  );
+  return new Set(
+    mine.flatMap(({ mailbox, mailboxEnd }) =>
+      mailbox && !open.has(mailbox) && isMailboxFree(mailboxEnd) ? [mailbox] : [],
+    ),
+  );
+}
+
+/**
+ * Whether a worker belongs in the current lists (T16374): it runs, CLEO is still handling its end,
+ * or it is the last run of a persistent role. Any other one is found by its task.
+ *
+ * @param record - The worker.
+ * @param all - Every record of the project.
+ * @returns `true` when the worker is listed without asking for its task.
+ * @task T16374
+ */
+export function isListedWorker(record: WorkerRecord, all: readonly WorkerRecord[]): boolean {
+  if (record.stoppedAt === null || isCurrentOrcaWorker(record)) return true;
+  if (isWorkerNoticeOpen(record) || isWorkerMailboxOpen(record)) return true;
+  return (
+    record.lifetime === 'persistent' &&
+    !all.some(
+      (other) =>
+        other.lifetime === 'persistent' &&
+        other.role === record.role &&
+        other.startedAt > record.startedAt,
+    )
+  );
+}
+
+/**
  * Store a step of what follows a worker's stop when nobody else stored one since.
  *
  * @param recordId - The worker record.
@@ -1686,6 +1751,32 @@ export async function saveWorkerEndStep<K extends 'mailboxEnd' | 'leadNotice'>(
   );
 }
 
+function isMailboxFree(end: WorkerMailboxEnd | undefined): boolean {
+  return end?.state === 'free' || end?.state === 'released';
+}
+
+/**
+ * Tell Nexus at once that an ephemeral worker is gone (T16374). Nexus knows no such status, so the
+ * row goes `away` and expires after the shortest time it takes. Best effort.
+ */
+async function reportWorkerGone(record: WorkerRecord): Promise<void> {
+  if (record.lifetime !== 'ephemeral' || !record.mailbox) return;
+  const nexus = await import('../cloud/nexus-host-presence.js');
+  if (!nexus.hostPresenceEnrolled()) return;
+  const { harnessOfMbxCli } = await import('./agentmbx.js');
+  await nexus.registerWorkerPresence(
+    {
+      name: record.mailbox,
+      harness: harnessOfMbxCli(record.provider),
+      status: 'away',
+      lifetime: record.lifetime,
+      role: record.role,
+      task: record.taskId,
+    },
+    { ttlSeconds: nexus.HOST_PRESENCE_MIN_TTL_SECONDS },
+  );
+}
+
 /**
  * Settle the mailbox of a stopped worker (T16364). Never throws: mail must not fail an exit or a
  * status read, and the next check continues where this one stopped.
@@ -1699,7 +1790,8 @@ export async function settleWorkerMailbox(record: WorkerRecord, cwd: string): Pr
   if (isWorkerEndCheckEarly(record.mailboxEnd)) return;
   try {
     const { endWorkerMailbox } = await import('./worker-mailbox.js');
-    await endWorkerMailbox(record, cwd);
+    const end = await endWorkerMailbox(record, cwd);
+    if (isMailboxFree(end) && !isMailboxFree(record.mailboxEnd)) await reportWorkerGone(record);
   } catch (err) {
     getLogger('engine:orchestrate').warn(
       { taskId: record.taskId, mailbox: record.mailbox, err: String(err) },
