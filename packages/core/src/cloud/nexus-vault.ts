@@ -123,6 +123,7 @@ import {
 import { writeRestoreMarker } from '../store/restore-marker.js';
 import { ROW_IDENTITY_EXEMPT } from '../store/row-identity-registry.js';
 import { FIRST_OPEN_LOCK_SUFFIX } from '../store/sqlite.js';
+import { localBacklog } from '../store/sync/apply-intent.js';
 import { setCaptureEnabled } from '../store/sync/capture.js';
 import {
   clearSyncDisabled,
@@ -4660,7 +4661,7 @@ async function journalVerifySide(
     return {
       rows,
       cloudAdvanced: after < window.head,
-      localChanged: unpushed > 0 || sealBacklog(db).live > 0,
+      localChanged: unpushed > 0 || localBacklog(db).live > 0,
       authoritative: new Set(Object.keys(ROW_IDENTITY_EXEMPT[tableScopeOf(t)])),
     };
   } finally {

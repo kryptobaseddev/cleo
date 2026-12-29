@@ -857,7 +857,7 @@ export interface CloudStatusSyncStream {
   readonly undo: CloudStatusUndoBudget;
   /** The seen-transaction ledger's size; it grows until pruning has a proven floor (T13317). */
   readonly seenTxns: CloudStatusSeenTxns;
-  /** Local changes not sent yet: sealed ops, plus the `unsealedOps` captures (T16195). */
+  /** Local changes not sent yet: sealed ops, plus the `unsealedOps` captures (T16195); neither counts what a pull applied (T16346). */
   readonly unsentOps: CloudSyncFact<number>;
   /** The last sequence this store pushed to the server. */
   readonly lastPushedSeq: CloudSyncFact<number>;

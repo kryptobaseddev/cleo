@@ -18,6 +18,7 @@ import type {
 } from '@cleocode/contracts';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { _resetDualScopeDbCache, openDualScopeDbAtPath } from '../../store/dual-scope-db.js';
+import { INTENT_INSERT, recordApplyIntents } from '../../store/sync/apply-intent.js';
 import {
   finishCaptureFrame,
   openCaptureFrame,
@@ -270,6 +271,35 @@ describe('cloud status sync block (T12998)', () => {
   it('no store anywhere: no block', async () => {
     const warnings: CloudWarning[] = [];
     expect(await readCloudSyncStatus(null, null, warnings, home)).toBeUndefined();
+  });
+
+  it('changes a pull applied are not unsent; a local one after them is (T16346)', async () => {
+    const db = await store(true);
+    db.exec('BEGIN IMMEDIATE');
+    const frame = openCaptureFrame(db, 'apply', 'test') as string;
+    db.exec(
+      "INSERT INTO tasks_tasks (id, title, type, status, priority, uid, birth_fp) VALUES ('T1', 'one', 'task', 'pending', 'medium', 'uid-T1', 'fp-T1')",
+    );
+    const image = JSON.parse(
+      (db.prepare('SELECT img FROM _sync_capture').get() as { img: string }).img,
+    ) as Record<string, string>;
+    recordApplyIntents(db, frame, [
+      { tbl: 'tasks_tasks', uid: 'uid-T1', col: INTENT_INSERT, enc: '' },
+      ...Object.entries(image).map(([col, enc]) => ({
+        tbl: 'tasks_tasks',
+        uid: 'uid-T1',
+        col,
+        enc,
+      })),
+    ]);
+    finishCaptureFrame(db, frame);
+    db.exec('COMMIT');
+    expect((await projectBlock()).project).toMatchObject({
+      unsealedOps: 0,
+      oldestUnsealedAtMs: null,
+    });
+    addTask(await store(true), 'T2');
+    expect((await projectBlock()).project?.unsealedOps).toBe(1);
   });
 });
 
