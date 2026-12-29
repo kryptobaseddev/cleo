@@ -52,6 +52,9 @@ beforeEach(() => {
   vi.stubEnv('CLEO_ALLOW_WORKTREE_BUILD_MIGRATIONS', '1');
   state.root = mkdtempSync(join(tmpdir(), 'cleo-goal-wait-cli-'));
   mkdirSync(join(state.root, '.cleo'), { recursive: true });
+  // The test setup pins one store for the whole file, and that pin wins over the root.
+  vi.stubEnv('CLEO_ROOT', state.root);
+  vi.stubEnv('CLEO_DIR', join(state.root, '.cleo'));
   setFormatContext({ ...format, format: 'json', quiet: false });
   out = vi.spyOn(process.stdout, 'write').mockReturnValue(true);
   process.exitCode = undefined;
