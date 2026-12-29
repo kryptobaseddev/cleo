@@ -1268,6 +1268,7 @@ const actionState = z
   .object({
     number,
     state: z.enum(['OPEN', 'MERGED', 'CLOSED']),
+    mergedAt: z.string().datetime().nullish().catch(null),
     headRefOid: revision.optional(),
   })
   .nullable();
@@ -1348,7 +1349,12 @@ export async function readLeadPrHeads(
     // Only a briefing needs head aliases. A null timestamp still checks revisions without a merge count.
     const fields =
       !includeHeads && since !== undefined ? 'number state headRefOid' : 'number state';
-    const requests = ids.map((id) => `p${id}:pullRequest(number:${id}){${fields}}`).join(' ');
+    const requests = ids
+      .map(
+        (id) =>
+          `p${id}:pullRequest(number:${id}){${fields}${checkpointIds.length ? ' mergedAt' : ''}}`,
+      )
+      .join(' ');
     const queue = typeof includeHeads === 'object' ? includeHeads.queue : undefined;
     const queueFields = queue
       ? ' headRefName isCrossRepository isDraft body baseRefName labels(first:100){nodes{name}} files(first:100){pageInfo{hasNextPage} nodes{path changeType}}'
@@ -1420,6 +1426,7 @@ export async function readLeadPrHeads(
     nodes.sort((a, b) => a.number - b.number);
     if (nodes.some((pr, i) => pr.number === nodes[i - 1]?.number)) return null;
     const states: Record<number, ActionPrStatus> = {};
+    const mergedAt: Record<number, string> = {};
     for (const number of ids) {
       // The complete listing already proves a secondary open head. Absence never proves a merge.
       if (!actions.includes(number) && repo[`p${number}`] === undefined) {
@@ -1435,6 +1442,7 @@ export async function readLeadPrHeads(
       )
         return null;
       states[number] = pr ? statuses[pr.state] : 'unknown';
+      if (pr?.state === 'MERGED' && pr.mergedAt) mergedAt[number] = pr.mergedAt;
       if (!includeHeads && pr?.state === 'OPEN' && pr.headRefOid)
         nodes.push({ number, headRefOid: pr.headRefOid });
     }
@@ -1459,6 +1467,7 @@ export async function readLeadPrHeads(
       // Only revisions belong in the saved queue digest. The live cursor also covers CI.
       nodes: nodes.map(({ number, headRefOid }) => ({ number, headRefOid })),
       states,
+      ...(Object.keys(mergedAt).length && { mergedAt }),
       ...(ci && { ci }),
       ...(checksTimedOut && { checksTimedOut }),
       ...(queue && { open: queueNodes.parse(repo.pullRequests.nodes) }),

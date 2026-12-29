@@ -518,7 +518,7 @@ describe('lead crash checkpoint (T15649)', () => {
       id: 'repo',
       pullRequests: { totalCount: 1, pageInfo: { hasNextPage: false }, nodes: [node] },
       p430: { number: 430, state: 'OPEN' },
-      p431: { number: 431, state: 'MERGED' },
+      p431: { number: 431, state: 'MERGED', mergedAt: new Date(Date.now() + 60_000).toISOString() },
     };
     writeFileSync(
       join(env.tempDir, 'gh'),
@@ -550,7 +550,7 @@ echo '${JSON.stringify({ data: { repository } })}'
       const reads = readFileSync(calls, 'utf8').trim().split('\n');
       expect(reads).toHaveLength(1);
       expect(reads[0]).toContain('pullRequests(');
-      expect(reads[0]).toContain('p431:pullRequest(number:431){number state}');
+      expect(reads[0]).toContain('p431:pullRequest(number:431){number state mergedAt}');
     } finally {
       vi.doUnmock('node:child_process');
     }

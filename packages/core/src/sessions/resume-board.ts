@@ -3186,7 +3186,8 @@ async function projectLeadSnapshot(
         ? 'A work note is newer than the saved action.'
         : 'A work note may have changed in the same second as the saved action.',
       fix: 'Review workNoteCheck and verify the saved action before acting.',
-    });
+    }) ??
+    input.blockerMerge;
   if (outdated && typed.success && !holds) {
     result.handoffState = 'drifted';
     refuse({
@@ -5228,7 +5229,7 @@ async function readCheckpointBindings(
         ...(saved.nextQueue ?? []).map((row) => row.text),
       ]) {
         const refs = actionReferences(text);
-        if (!refs || /\b(?:queue|stack|PRs|pull requests)\b/i.test(text)) {
+        if (!refs || /\b(?:entire queue|whole queue|stack|PRs|pull requests)\b/i.test(text)) {
           relevant = undefined;
           break;
         }
@@ -5237,11 +5238,13 @@ async function readCheckpointBindings(
     }
   }
   const blockers = saved?.blockers ?? checkpoint?.intent?.blockers;
+  const blockerOnly = new Set<number>();
   if (blockers?.length) {
     const { actionReferences } = await import('./resume-lead.js');
     for (const blocker of blockers) {
       for (const id of actionReferences(blocker) ?? []) {
         if (id > 2147483647 || heads.has(id)) continue;
+        blockerOnly.add(id);
         const head =
           checkpoint?.openPrHeads.find((pr) => pr.number === id)?.headRefOid ??
           checkpoint?.prs.find((pr) => pr.number === id && pr.state === 'OPEN')?.headSha;
@@ -5267,12 +5270,12 @@ async function readCheckpointBindings(
     !checkpoint && !found.handoff && waitSeat !== undefined
       ? await (await import('./owner-wait.js')).readCurrentOwnerWait(projectRoot, waitSeat)
       : undefined;
-  return { checkpoint, heads, found, ownerWait, relevant, waiting };
+  return { checkpoint, heads, found, ownerWait, relevant, waiting, blockerOnly };
 }
 
 type CheckpointRead = Pick<
   NonNullable<Awaited<ReturnType<typeof import('./resume-lead.js').readLeadPrHeads>>>,
-  'nodes' | 'states' | 'mergesToMainSince' | 'checksTimedOut'
+  'nodes' | 'states' | 'mergedAt' | 'mergesToMainSince' | 'checksTimedOut'
 >;
 
 /** The compact previews say it too. Their PR rows are never a complete listing. */
@@ -5303,6 +5306,7 @@ function checkpointEvidence(
     ownerWait,
     relevant,
     waiting,
+    blockerOnly,
   }: Awaited<ReturnType<typeof readCheckpointBindings>>,
   live: CheckpointRead | null | undefined,
   summary?: ResumeSummary,
@@ -5311,8 +5315,29 @@ function checkpointEvidence(
   const current = new Map(live?.nodes.map(({ number, headRefOid }) => [number, headRefOid]));
   const changes: NonNullable<ResumeCheckpointFreshness['prChanges']> = {};
   const moved: NonNullable<ResumeLeadView['movedHeads']>['items'] = [];
+  let blockerMerge: { message: string; fix: string } | undefined;
+  let historical = 0;
   for (const [number, head] of heads) {
-    const state = live?.states[number];
+    let state = live?.states[number];
+    // Only a blocker can cite an already merged PR. Never exempt the target or a saved open head.
+    if (state === 'merged' && blockerOnly.has(number)) {
+      const save = Date.parse(
+        found.handoff ? (found.savedAt ?? '') : (checkpoint?.intent?.savedAt ?? ''),
+      );
+      const merge = Date.parse(live?.mergedAt?.[number] ?? '');
+      if (merge < save) {
+        historical++;
+        continue;
+      }
+      if (!(merge > save)) state = 'unknown';
+      blockerMerge ??= {
+        message:
+          state === 'merged'
+            ? `Blocker PR #${number} merged after the save.`
+            : `Blocker PR #${number} merge time unverified.`,
+        fix: 'Check the blocker before acting.',
+      };
+    }
     const reason =
       state === 'merged' || state === 'closed'
         ? state
@@ -5333,7 +5358,7 @@ function checkpointEvidence(
   const unrelated =
     complete &&
     relevant &&
-    current.size === heads.size &&
+    current.size === heads.size - historical &&
     changes.headMoved?.every((number) => !relevant.has(number));
   const check: ResumeCheckpointFreshness = {
     ...(unrelated
@@ -5360,7 +5385,7 @@ function checkpointEvidence(
     if (check.freshness === 'stale' && preview.handoffState === 'current')
       preview.handoffState = 'drifted';
   }
-  const result = { check: heads.size ? check : undefined, moved };
+  const result = { check: heads.size ? check : undefined, moved, blockerMerge };
   // Do not scan all workers, jobs and links on every briefing. The named read gathers
   // them once, from their own records, without trusting the caller as a lead.
   const missing = !found.handoff && !checkpoint?.intent;
@@ -5976,6 +6001,7 @@ interface CachedPrs {
 interface QueueSnapshot {
   /** States looked up alongside this listing. Absence from the listing alone proves nothing. */
   states?: Record<number, ActionPrStatus>;
+  mergedAt?: Record<number, string>;
   /** Read review, CI and migration detail only for a page which can display it. */
   finish?: (needed: boolean) => Promise<ResumeMergeQueue>;
   queue: ResumeMergeQueue;
@@ -6253,6 +6279,7 @@ async function readQueueSource(
   const cache = resumePrCache(root, reconcile ? [...scope, 'reconcile'] : scope);
   const cached = await cache.read(decodeCachedPrs);
   let states: QueueSnapshot['states'];
+  let mergedAt: QueueSnapshot['mergedAt'];
   let open: TrainPr[];
   if (cached?.open) {
     open = cached.open;
@@ -6271,6 +6298,7 @@ async function readQueueSource(
       const { readLeadPrHeads } = await import('./resume-lead.js');
       const live = await readLeadPrHeads(root, [], { queue }, ids);
       states = live?.states;
+      mergedAt = live?.mergedAt;
       return live?.open;
     };
     try {
@@ -6316,6 +6344,7 @@ async function readQueueSource(
   return {
     ...partial,
     states,
+    mergedAt,
     async finish(needed) {
       if (!needed) return partial.queue;
       const { fork } = await import('node:child_process');
@@ -6359,7 +6388,7 @@ async function readQueueSource(
 /** Cached and supplied listings already establish the open heads. Ask only about missing numbers. */
 async function queueEvidence(
   root: string,
-  { queue, states }: QueueSnapshot,
+  { queue, states, mergedAt }: QueueSnapshot,
   ids: number[],
 ): Promise<CheckpointRead | undefined> {
   if (
@@ -6370,7 +6399,7 @@ async function queueEvidence(
   )
     return;
   const nodes = queue.prs.map(({ number, headSha }) => ({ number, headRefOid: headSha }));
-  if (states) return { nodes, states };
+  if (states) return { nodes, states, mergedAt };
   const combined: Record<number, ActionPrStatus> = {};
   for (const pr of nodes) combined[pr.number] = 'verified-open';
   const missing = ids.filter((id) => !combined[id]);
@@ -6378,8 +6407,9 @@ async function queueEvidence(
     const { readLeadPrHeads } = await import('./resume-lead.js');
     const lookup = await readLeadPrHeads(root, [], false, missing);
     Object.assign(combined, lookup?.states);
+    mergedAt = lookup?.mergedAt;
   }
-  return { nodes, states: combined };
+  return { nodes, states: combined, mergedAt };
 }
 
 /** Read only the local job store. No Git, session, mailbox or executor work. */

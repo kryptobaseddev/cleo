@@ -267,6 +267,58 @@ afterEach(async () => {
 });
 
 describe('cleo resume leads with the typed handoff (T15646)', () => {
+  it('T16531 compares a blocker-only merge to the original action save, without a second query', async () => {
+    const nodes = [334, 400].map((number) => ({ number, headRefOid: HEAD }));
+    let mergedAt: string | undefined;
+    const gh = vi.spyOn(train, 'runMergeTrainGh').mockImplementation(async () =>
+      JSON.stringify({
+        data: {
+          repository: {
+            id: 'repo',
+            p334: { number: 334, state: 'OPEN' },
+            p404: { number: 404, state: 'MERGED', mergedAt },
+            pullRequests: { totalCount: nodes.length, pageInfo: { hasNextPage: false }, nodes },
+          },
+        },
+      }),
+    );
+    const blockers = ['Release #404 with this change.'];
+    await updateTask(
+      {
+        taskId: 'T4009',
+        notes: 'Wait for CI on PR #334.',
+        checkpointPr: 334,
+        checkpointBlockers: blockers,
+      },
+      root,
+    );
+    verified();
+    const savedAt = (await read(false))!.checkpoint.savedAt!;
+    const saved = Date.parse(savedAt);
+    const before = new Date(saved - 60_000).toISOString();
+    const after = new Date(saved + 60_000).toISOString();
+    for (const [time, expected] of [
+      [before, 'fresh'],
+      [after, 'stale'],
+      [savedAt, 'unknown'],
+      [undefined, 'unknown'],
+      ['invalid', 'unknown'],
+    ] as const) {
+      mergedAt = time;
+      gh.mockClear();
+      const view = (await read())!;
+      expect(view.checkpoint.freshness).toBe(expected);
+      expect(view.status).toBe(expected === 'fresh' ? 'checked' : 'unconfirmed');
+      expect(view.blockers).toContain(blockers[0]);
+      expect(view.checkpoint.savedAt).toBe(savedAt);
+      expect(view.transferAuthorized).toBe(false);
+      expect(gh).toHaveBeenCalledTimes(1);
+      expect(gh.mock.calls[0]![0].join(' ')).toContain('mergedAt');
+      if (expected !== 'fresh') expect(view.cursor).toBeNull();
+      expect((await readResumeLead(root, false, true)).handoff.success).toBe(expected === 'fresh');
+    }
+  });
+
   it('T16531 separates an unrelated push from a changed target or blocker among five PRs', async () => {
     let id = 'repo';
     const nodes = [334, 400, 401, 402, 403].map((number) => ({ number, headRefOid: HEAD }));
