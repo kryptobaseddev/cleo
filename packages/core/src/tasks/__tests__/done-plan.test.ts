@@ -2879,6 +2879,8 @@ describe('research and no-change-set tasks', () => {
     expect(plan.ready).toBe(false);
     // T14065: the documentation route names declaring its documents.
     expect(plan.blockers[0]?.next.why).toContain(`cleo update ${id} --files <doc paths>`);
+    // T16529: with nothing attached, research is offered beside the profile.
+    expect(plan.blockers[0]?.next.why).toContain(`cleo update ${id} --kind research`);
   });
 
   it('T14065: a task whose criteria name only documents is planned as documentation', async () => {
@@ -2938,6 +2940,53 @@ describe('T14180: a no-code task with attached records and linked decisions', ()
       plannedCleo(root, `cleo update ${id} --add-labels profile:ops`),
     );
     expect(plan.commands.some((c) => c.includes('cleo complete'))).toBe(false);
+  });
+
+  it('T16549: a QA task with two documents names what they can prove, and never says there is none', async () => {
+    const { id, recordDeps } = await recordOnlyTask();
+    const [doc] = (await recordDeps.listTaskDocs?.(root, id)) ?? [];
+    const plan = await deriveTaskEvidence(id, {
+      projectRoot: root,
+      cwd: root,
+      deps: {
+        ...recordDeps,
+        listTaskDocs: async () => (doc ? [doc] : []),
+        listTaskDecisions: async () => [],
+      },
+    });
+    const none = plan.blockers.find((b) => b.code === 'no-change-set');
+    expect(none?.message).toContain(`Missing: the declaration that ${id} changed no code.`);
+    expect(none?.message).toContain('they can prove AC1');
+    expect(none?.next.why).toContain(`cleo done ${id} --satisfies AC1`);
+    // T16529: both declarations, each with what proves the task then.
+    expect(none?.next.why).toContain(`cleo update ${id} --kind research`);
+    expect(none?.next.why).toContain('a linked decision proves it');
+    const said = [...plan.blockers, ...plan.changeSet.blockers].map((b) => b.message).join(' ');
+    expect(said).not.toContain('attached document references');
+    expect(plan.changeSet.blockers[0]?.message).toContain('legacy-blob-coverage-rows');
+  });
+
+  it('T16549: documents of a task that names code do not offer a profile that would not apply', async () => {
+    const { recordDeps } = await recordOnlyTask();
+    const id = await seedTask(['Change src/a.ts']);
+    const plan = await deriveTaskEvidence(id, { projectRoot: root, cwd: root, deps: recordDeps });
+    const none = plan.blockers.find((b) => b.code === 'no-change-set');
+    expect(none?.message).toContain('AC1 names the code path src/a.ts');
+    expect(none?.next.command).toContain(`git switch -c task/${id}`);
+    expect(none?.next.why).not.toContain('profile:ops');
+  });
+
+  it('T16549: a document beside a merged or branch change never replaces the code evidence', async () => {
+    const { id, recordDeps } = await recordOnlyTask();
+    git(root, ['switch', '-q', '-c', `task/${id}`]);
+    mkdirSync(join(root, 'src'), { recursive: true });
+    writeFileSync(join(root, 'src', 'a.ts'), 'export const a = 4;\n');
+    git(root, ['add', 'src/a.ts']);
+    git(root, ['commit', '-q', '-m', `${id}: code`]);
+    const plan = await deriveTaskEvidence(id, { projectRoot: root, cwd: root, deps: recordDeps });
+    expect(plan.changeSet.source).toBe('branch');
+    expect(plan.changeSet.files).toEqual(['src/a.ts']);
+    expect(plan.gates.map((g) => g.gate)).toContain('testsPassed');
   });
 
   it('with profile:ops the same records plan implemented, and no no-change-set blocker', async () => {

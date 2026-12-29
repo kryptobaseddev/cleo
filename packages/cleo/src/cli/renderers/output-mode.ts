@@ -355,7 +355,8 @@ export function formatTaskPopulation(data: unknown): string | undefined {
 /**
  * Render a list-shaped payload as a fixed-width ASCII table.
  *
- * Columns: `id`, `status`, `priority`, `title` (truncated to 60 chars).
+ * Columns: `id`, `status`, `priority`, `title` (truncated to 60 chars; a row
+ * without a title shows its slug or name).
  * Each column is sized to the widest cell up to the title cap so the
  * output remains scannable in a 132-col terminal.
  */
@@ -370,7 +371,13 @@ function renderTableList(
     id: typeof t[identityField] === 'string' ? (t[identityField] as string) : '',
     status: typeof t['status'] === 'string' ? t['status'] : '',
     priority: typeof t['priority'] === 'string' ? t['priority'] : '',
-    title: truncateString(typeof t['title'] === 'string' ? t['title'] : '', COL_TITLE_MAX),
+    // A document found by search has a slug and no title (T16529).
+    title: truncateString(
+      [t['title'], t['slug'], t['name']].find(
+        (value): value is string => typeof value === 'string' && value !== '',
+      ) ?? '',
+      COL_TITLE_MAX,
+    ),
   }));
 
   const widths = {

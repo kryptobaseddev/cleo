@@ -2187,6 +2187,8 @@ interface DocKindMetadataWire {
   readonly publishDir: string;
   readonly requiresEntityId: boolean;
   readonly entityIdPattern?: string;
+  /** Headings a body of this kind must have (T16529). */
+  readonly requiredSections: readonly string[];
   readonly isExtension: boolean;
 }
 
@@ -2196,7 +2198,7 @@ interface DocKindMetadataWire {
  * @internal
  * @task T9788
  */
-function toWireKind(meta: DocKindMetadata): DocKindMetadataWire {
+export function toWireKind(meta: DocKindMetadata): DocKindMetadataWire {
   return {
     kind: meta.kind,
     label: meta.label,
@@ -2205,6 +2207,7 @@ function toWireKind(meta: DocKindMetadata): DocKindMetadataWire {
     publishDir: meta.publishDir,
     requiresEntityId: meta.requiresEntityId,
     ...(meta.entityIdPattern ? { entityIdPattern: meta.entityIdPattern.source } : {}),
+    requiredSections: meta.requiredSections ?? [],
     isExtension: meta.isExtension === true,
   };
 }
@@ -2250,7 +2253,8 @@ const schemaCommand = defineCommand({
     description:
       'Emit the canonical doc-kind taxonomy registry (built-ins + project extensions) ' +
       'as a LAFS envelope. The schema is the single source of truth for the ' +
-      '--type values accepted by `cleo docs add` and the publish-dir layout used by ' +
+      '--type values accepted by `cleo docs add`, the headings each kind requires ' +
+      '(requiredSections) and the publish-dir layout used by ' +
       '`cleo docs publish-pr`. (T11142).',
   },
   args: {

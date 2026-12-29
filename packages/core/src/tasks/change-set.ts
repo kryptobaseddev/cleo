@@ -2213,6 +2213,26 @@ async function deriveDocsChangeSet(
   return true;
 }
 
+/**
+ * Name the documents attached to a task and the decisions linked to it, as
+ * `attached document a and linked decision D1`.
+ *
+ * @param records - The change set's documents and decisions.
+ * @returns The phrase; empty when there are none.
+ * @task T16549
+ */
+export function describeTaskRecords(records: Pick<TaskChangeSet, 'docs' | 'decisions'>): string {
+  const part = (label: string, names: string[]): string[] =>
+    names.length > 0 ? [`${label}${names.length === 1 ? '' : 's'} ${names.join(', ')}`] : [];
+  return [
+    ...part(
+      'attached document',
+      records.docs.map((d) => d.slug ?? d.id.slice(0, 12)),
+    ),
+    ...part('linked decision', records.decisions),
+  ].join(' and ');
+}
+
 /** The documents attached to a task (as owner) and the decisions linked to it. */
 async function taskRecords(
   input: DeriveChangeSetInput,
@@ -2333,10 +2353,13 @@ export async function deriveTaskChangeSet(
     cs.docs = records.docs;
     cs.decisions = records.decisions;
   }
+  const records = describeTaskRecords(cs);
   cs.blockers.push(
     blocker(
       'no-change-set',
-      `No merged PR, task branch or attached document references ${id}.`,
+      records
+        ? `No merged PR, task branch or commit references ${id}. It has ${records}, which prove it only once ${id} is declared a task without code.`
+        : `No merged PR, task branch or attached document references ${id}.`,
       `git switch -c task/${id}`,
       `Commit the work on task/${id}, or pass --pr <n> if a PR that does not cite ${id} implements it.`,
     ),

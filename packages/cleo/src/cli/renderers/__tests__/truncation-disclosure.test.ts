@@ -185,6 +185,18 @@ describe('canonical population render parity (T12200)', () => {
       'cleo: population matched=13 returned=2 truncated=true archive=excluded limit=2 offset=0',
     );
   });
+  it('a table row without a title shows its slug, else its name (T16529)', () => {
+    const { text } = renderOutputMode('table', {
+      hits: [
+        { id: 'a1', slug: 'store-recovery', name: 'store-recovery.md' },
+        { id: 'a2', slug: null, name: 'notes.md' },
+        { id: 'a3', slug: 'other', title: 'A real title' },
+      ],
+    });
+    expect(text).toMatch(/a1 .*store-recovery *$/m);
+    expect(text).toMatch(/a2 .*notes\.md *$/m);
+    expect(text).toMatch(/a3 .*A real title *$/m);
+  });
   it('empty pages disclose existing matches and archive scope', () => {
     const data = {
       results: [],
