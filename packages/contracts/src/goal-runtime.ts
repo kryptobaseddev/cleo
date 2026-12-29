@@ -165,6 +165,14 @@ export interface GoalRuntimeStatus {
     readonly capabilities: readonly string[] | null;
     readonly continuationLimit?: number;
   };
+  /** The harness session the run is bound to; omitted by runtimes that do not report Stops (T16352). */
+  readonly bound?: {
+    readonly harness: string;
+    /** Stop events that have arrived from that session. */
+    readonly stops?: number;
+    /** Whether any Stop has arrived. */
+    readonly seen?: boolean;
+  } | null;
   /** The tick's continuation refusal, when the runtime includes it in status. */
   readonly refusal?: {
     readonly harness: string;

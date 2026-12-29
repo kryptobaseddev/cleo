@@ -115,7 +115,8 @@ export async function goalStatus(
   const run = relevant ? live.data : null;
   const report: GoalStatusReport = { runtime: 'installed', live: run, goals };
   if (!run?.goal) return engineSuccess(report);
-  const { refusal, harness } = run;
+  const { refusal, harness, bound } = run;
+  const ended = ['complete', 'failed', 'aborted', 'superseded', 'none'].includes(run.status);
   const refused = refusal?.harness === 'kimi' && refusal.goal === run.goal;
   // Older status replies advertise capabilities but omit the tick's refusal.
   const profileOnly =
@@ -123,7 +124,7 @@ export async function goalStatus(
     harness?.name === 'kimi' &&
     Array.isArray(harness.capabilities) &&
     !harness.capabilities.includes('continuation') &&
-    !['complete', 'failed', 'aborted', 'superseded', 'none'].includes(run.status);
+    !ended;
   if (refused || profileOnly) {
     const limit = refusal ? refusal.limit : harness?.continuationLimit;
     const retries =
@@ -137,6 +138,13 @@ export async function goalStatus(
         ? refusal.remedy
         : 'Send another prompt or use a harness that supports continuation.';
     report.continuationWarning = `Kimi cannot continue goal ${run.goal} automatically.${retries} ${remedy}`;
+  } else if (!ended && bound?.stops === 0 && bound.seen !== true) {
+    // CLEO cannot see whether a harness runs its Stop hook; a Stop that arrived is the only proof (T16352).
+    const next =
+      bound.harness === 'codex'
+        ? 'Codex skips a new or changed hook until a person trusts it: open /hooks in Codex and trust the "cleo hook stop" entry.'
+        : 'This is normal until the first turn ends.';
+    report.continuationWarning = `Continuation of goal ${run.goal} is unproven: no Stop from ${bound.harness} has arrived yet. ${next}`;
   }
   return engineSuccess(report);
 }

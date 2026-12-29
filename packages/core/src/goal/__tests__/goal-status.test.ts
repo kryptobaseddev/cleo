@@ -152,6 +152,33 @@ describe('goalStatus (T13821)', () => {
     });
   });
 
+  it('calls the continuation unproven until a first Stop has arrived (T16352)', async () => {
+    const status = async (extra: object) => {
+      fakeBin({ ...LIVE, ...extra });
+      const r = await goalStatus({ projectRoot: root, env: { PATH: bin } });
+      if (!r.success) throw new Error(r.error.message);
+      return r.data;
+    };
+    const none = (harness: string) => ({ bound: { harness, stops: 0, seen: false } });
+
+    const codex = await status(none('codex'));
+    expect(codex.continuationWarning).toMatch(/ship-a is unproven: no Stop from codex.*\/hooks/);
+    expect(codex.live?.status).toBe('running');
+    const claude = await status(none('claude'));
+    expect(claude.continuationWarning).toMatch(/ship-a is unproven: no Stop from claude/);
+    expect(claude.continuationWarning).not.toContain('/hooks');
+
+    const quiet = [
+      { bound: { harness: 'codex', stops: 1, seen: true } },
+      ...['complete', 'failed', 'aborted'].map((s) => ({ ...none('codex'), status: s })),
+      { bound: { harness: 'codex' } },
+      { bound: null },
+      {},
+    ];
+    for (const extra of quiet)
+      expect(await status(extra)).not.toHaveProperty('continuationWarning');
+  });
+
   it('refuses a status schema version it does not recognise', async () => {
     fakeBin({ ...LIVE, schemaVersion: 2 });
     const r = await goalStatus({ projectRoot: root, env: { PATH: bin } });
