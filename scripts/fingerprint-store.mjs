@@ -197,6 +197,7 @@ import {
   ROW_IDENTITY_TABLES,
   rowIdentityColumns,
 } from '../packages/core/src/store/row-identity-registry.ts';
+import { withoutHomePaths } from '../packages/core/src/store/sync/home-paths.ts';
 import {
   canonicalStoreTimestamp,
   SYNC_TIMESTAMP_COLUMNS,
@@ -462,7 +463,12 @@ for (const t of tables) {
     }
     const jsonStrips = overrides
       .filter((o) => o.jsonPath)
-      .map((o) => [o.column, parseJsonPath(o.jsonPath), o.absoluteOnly === true]);
+      .map((o) => [
+        o.column,
+        parseJsonPath(o.jsonPath),
+        o.absoluteOnly === true,
+        o.homePaths === true,
+      ]);
     const cols = q(`PRAGMA table_info(${ident(t)})`)
       .map((c) => c.name)
       .filter((c) => !excluded.has(c))
@@ -479,8 +485,16 @@ for (const t of tables) {
     stmt.setReadBigInts(true);
     const hashes = [];
     for (const row of stmt.iterate()) {
-      for (const [col, segments, absoluteOnly] of jsonStrips) {
+      for (const [col, segments, absoluteOnly, homePaths] of jsonStrips) {
         if (typeof row[col] !== 'string') continue;
+        if (homePaths) {
+          row[col] = withoutHomePaths(row[col]);
+          continue;
+        }
+        if (segments.length === 0) {
+          if (/^(?:[\\/]|[A-Za-z]:[\\/])/.test(row[col])) row[col] = null;
+          continue;
+        }
         try {
           const parsed = JSON.parse(row[col]);
           removeJsonPath(parsed, segments, absoluteOnly);

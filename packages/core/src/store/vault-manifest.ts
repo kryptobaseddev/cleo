@@ -53,6 +53,7 @@ import { localizedValue, sharedValue, stripRulesOf } from './sync/strip-values.j
 import {
   hasTriggerSuspendTable,
   TRIGGER_SUSPEND_TABLE,
+  withStagedTextWritable,
   withTriggersSuspended,
 } from './sync/trigger-classes.js';
 import {
@@ -360,12 +361,18 @@ export function buildVaultManifest(
           );
           digests.push(crypto.createHash('sha256').update(rowDigestText(values)).digest());
           if (parts.size > 0) {
-            const shared = cells.map(([col, v], i) =>
-              parts.has(col) && !cleared.has(col)
-                ? digestCell(sharedValue(parts.get(col), v), relocatorOf(col))
-                : (values[i] ?? null),
+            let same = true;
+            const shared = cells.map(([col, v], i) => {
+              const out = parts.has(col) && !cleared.has(col) ? sharedValue(parts.get(col), v) : v;
+              if (out === v) return values[i] ?? null;
+              same = false;
+              return digestCell(out, relocatorOf(col));
+            });
+            sharedDigests.push(
+              same
+                ? (digests.at(-1) as Buffer)
+                : crypto.createHash('sha256').update(rowDigestText(shared)).digest(),
             );
-            sharedDigests.push(crypto.createHash('sha256').update(rowDigestText(shared)).digest());
           }
           if (readSide.size > 0) {
             const kept = values.map((v, i) => (readSide.has(cells[i]![0]) ? null : v));
@@ -851,6 +858,7 @@ function carryJsonParts(
     const theirs = staged.prepare(`SELECT ${c} AS v FROM ${t} WHERE uid = ?`);
     const put = staged.prepare(`UPDATE ${t} SET ${c} = ? WHERE uid = ?`);
     for (const { uid, v } of mine.iterate() as Iterable<{ uid: string; v: Cell }>) {
+      if (sharedValue(rules, v) === v) continue;
       const now = (theirs.get(uid) as { v: Cell } | undefined)?.v;
       if (typeof now !== 'string' || sharedValue(rules, now) !== now) continue;
       const next = localizedValue(rules, now, v);
@@ -1081,7 +1089,9 @@ export function carryMachineState(
           }
 
           const common = new Set(stagedCols.filter((n) => liveCols.includes(n)));
-          if (common.has(UID_COLUMN)) carryJsonParts(staged, live, scope, t, common);
+          if (common.has(UID_COLUMN)) {
+            withStagedTextWritable(staged, () => carryJsonParts(staged, live, scope, t, common));
+          }
           const local = vaultLocalColumns(scope, t).filter((n) => stagedCols.includes(n));
           if (c.class !== 'portable-secret' && local.length === 0) continue;
           // This machine's rows: a secret table's whole (kept whole or inserted);

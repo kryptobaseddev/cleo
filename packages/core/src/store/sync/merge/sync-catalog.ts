@@ -33,6 +33,13 @@ export interface SyncStripPart {
    * its last segment. Otherwise the part never travels.
    */
   readonly absoluteOnly?: true;
+  /**
+   * Present on `$`. `true`: the text travels with every home directory as `~`
+   * (`withoutHomePaths`, T16413). `'kept'`: it travels as written, because a
+   * stored hash covers it, so never rewrite it. A home directory in it has to be
+   * edited out before a project moves to the readable stream.
+   */
+  readonly homePaths?: true | 'kept';
 }
 
 /** One column of a synced table. */
