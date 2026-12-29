@@ -134,7 +134,9 @@ export function releaseInheritedCaptures(db: DatabaseSync): void {
  *
  * Left `inherited`: a transaction a pushed segment carries or the merged state
  * already holds, a retirement, and what an older CLEO's reconcile sent again
- * in its `rebind` transaction.
+ * in its `rebind` transaction. The merged state knows only the transactions it
+ * pulled after its checkpoint: one the checkpoint already covers counts as
+ * unsent and is sent again with its old clocks (T16444).
  *
  * @param db - The store, inside a transaction.
  * @param merged - The merged state, whose seen transactions are on the stream.

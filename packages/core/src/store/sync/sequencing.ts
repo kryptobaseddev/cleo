@@ -624,7 +624,7 @@ export function resnapshotRowUndo(
   ).run(txn, idx, tbl, uid, meta ? canonicalJson(meta) : null, state, canonicalJson(values));
 }
 
-/** Undo a store may hold before it warns and schedules a rebind (§3.5 Rule 2, C1). */
+/** Undo a store may hold before it warns; nothing is dropped or rebound at it (§3.5 Rule 2, T16418). */
 export const UNDO_BUDGET_BYTES = 256 * 1024 * 1024;
 
 /** The share of {@link UNDO_BUDGET_BYTES} at which `cleo doctor` and status warn. */

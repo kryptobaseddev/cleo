@@ -813,6 +813,49 @@ describe('unsent work survives a replica change as it was written (T16418)', () 
     expect(drained.apply?.undoBudget).toMatchObject({ state: 'ok', bytes: 0, exceededAt: null });
   });
 
+  it('a repaired delete shows the reopen it removes, and a repaired insert loses to a newer row', async () => {
+    const { a, b, stream } = await sharedRows();
+    settle(a);
+    const pipeline = (status: string, at: string): string =>
+      `INSERT INTO tasks_lifecycle_pipelines (id, task_id, status, started_at, updated_at)
+       VALUES ('pipeline-T1', 'T1', '${status}', '${at}', '${at}')`;
+    dropCaptureTriggers(a.db);
+    a.db.exec(
+      `DELETE FROM tasks_tasks WHERE id IN ('T2', 'T5');
+       ${pipeline('failed', '2026-01-02T00:00:00.000Z')};`,
+    );
+    installCaptureTriggers(a.db, 'project');
+    write(
+      b.db,
+      "UPDATE tasks_tasks SET status = 'pending', completed_at = NULL WHERE id = 'T2'",
+      by('tasks.reopen'),
+    );
+    write(b.db, pipeline('completed', '2026-12-26T00:00:00.000Z'));
+    await push(b, stream);
+    markSuspect(a.db, 'project', ['tasks_tasks', 'tasks_lifecycle_pipelines']);
+    const report = repairSuspectTables(a.db, {
+      scope: 'project',
+      replica: replicaOf(a),
+      env: {},
+      allowUnreleased: true,
+      now: nextClock,
+    });
+    const counts = Object.fromEntries(report.tables.map((t) => [t.table, t.counts]));
+    expect(counts['tasks_tasks']?.deletes).toBe(2);
+    expect(counts['tasks_lifecycle_pipelines']?.inserts).toBe(1);
+    await settleAll(a, b, stream);
+    for (const r of [a, b]) {
+      expect([titleOf(r, 'T2'), titleOf(r, 'T5')]).toEqual([undefined, undefined]);
+      const shown = listConflicts(r.db, { stream: STREAM })
+        .filter((c) => c.kind === 'delete-vs-edit')
+        .map((c) => c.uid);
+      expect([...new Set(shown)], 'only the reopened task was changed since').toEqual(['uid-T2']);
+      expect(r.db.prepare('SELECT id, status FROM tasks_lifecycle_pipelines').all()).toEqual([
+        { id: 'pipeline-T1', status: 'completed' },
+      ]);
+    }
+  });
+
   it('a repair of a write made behind the journal beats neither a newer edit nor a reopen, and shows both', async () => {
     const { a, b, stream } = await sharedRows();
     settle(a);
