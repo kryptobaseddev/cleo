@@ -180,3 +180,34 @@ it('docs remove names the owners when --from does not hold the document, and cha
   }
   expect(state()).toBe(before);
 });
+
+it('docs remove of a document no owner holds gives the steps that remove it (T16262)', async () => {
+  const docs = new DocsHandler();
+  const added = await docs.mutate('add', {
+    ownerId: 'T100',
+    content: '# Spec',
+    slug: 'spec',
+    type: 'note',
+  });
+  expect(added.success, JSON.stringify(added)).toBe(true);
+  const { attachmentId } = added.data as { attachmentId: string };
+  const native = getNativeDb(env.tempDir)!;
+  // Two devices each removed a different last owner: both refs are gone, the row and its count stay.
+  native.exec('DELETE FROM docs_attachment_refs');
+
+  const params = { attachmentRef: attachmentId, from: 'T100' };
+  const refused = await docs.mutate('remove', params);
+  expect(refused.error?.message).toContain('it is attached to no owner');
+  expect(refused.error?.fix).toBe(
+    `cleo docs add T100 "$(cleo docs fetch ${attachmentId} --field /data/path)" && ` +
+      `cleo docs remove ${attachmentId} --from T100`,
+  );
+
+  const { path } = (await docs.query('fetch', { attachmentRef: attachmentId })).data as {
+    path: string;
+  };
+  const again = await docs.mutate('add', { ownerId: 'T100', file: path });
+  expect((again.data as { attachmentId: string }).attachmentId).toBe(attachmentId);
+  expect((await docs.mutate('remove', params)).data).toMatchObject({ removed: true });
+  expect(native.prepare('SELECT id FROM docs_attachments').all()).toEqual([]);
+});

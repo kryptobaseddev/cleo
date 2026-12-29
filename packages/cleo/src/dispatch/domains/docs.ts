@@ -2095,6 +2095,12 @@ const _docsTypedHandler = defineTypedHandler<DocsTypedOps>('docs', {
             ? `; graph links an earlier removal of it had left to ${fromOwner} are now cleared`
             : ''),
         'remove',
+        // The stored file holds the exact bytes, so the add finds this row again and only
+        // gives it an owner; two devices that each removed a different last owner leave none.
+        derefResult.status === 'not-attached' && holders.length === 0
+          ? `cleo docs add ${shellQuote(fromOwner)} "$(cleo docs fetch ${shellQuote(attachmentId)} --field /data/path)" && ` +
+              `cleo docs remove ${shellQuote(attachmentId)} --from ${shellQuote(fromOwner)}`
+          : undefined,
       );
     }
 
