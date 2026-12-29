@@ -198,9 +198,13 @@ describe.skipIf(!existsSync(join(PKG, 'dist/cli/index.js')))(
       seat('here', delay);
       const runs = [await cleo(LEAD, 'here'), await cleo(LEAD, 'here'), await cleo(LEAD, 'here')];
       expect(runs.flatMap(({ codes }) => codes)).toEqual(['W_LEAD_SEAT_UNVERIFIED']);
-      expect(runs.flatMap(({ told }) => told)[0]?.message).toContain(
+      const message = runs.flatMap(({ told }) => told)[0]?.message;
+      expect(message).toContain(
         'Automatic lead checkpoint skipped because AgentMBX did not answer in time',
       );
+      expect(message).toContain('cleo session board --lead --crash-checkpoint.');
+      expect(message).toContain('unverifiedSave.read');
+      expect(message).not.toContain('--field');
       expect(await saved()).toBeUndefined();
     }, 60_000);
 

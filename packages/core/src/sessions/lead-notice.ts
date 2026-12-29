@@ -124,7 +124,7 @@ export function notSavedNotice(because: string, fix: string): Notice {
     // @sync-invariant none:local-only This advisory refuses nothing. The next command checks again.
     code: 'W_LEAD_SEAT_UNVERIFIED',
     state: because,
-    text: `Automatic lead checkpoint skipped because ${because}. Before retrying an explicit save, check savedAt and savedNextAction with cleo session board --lead --crash-checkpoint --field /data/intent. ${fix} Until then keep each next step with cleo update <task> --note "<next step>".`,
+    text: `Automatic lead checkpoint skipped because ${because}. Before retrying an explicit save, run cleo session board --lead --crash-checkpoint. Check intent.savedAt, intent.savedNextAction and any newer unverifiedSave. Follow unverifiedSave.read for the full note. ${fix} Until then keep each next step with cleo update <task> --note "<next step>".`,
   };
 }
 
