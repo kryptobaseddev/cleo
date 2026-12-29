@@ -1,14 +1,14 @@
 /**
  * Supervised servers (T15059): the memory ceiling on the physical footprint
  * (SIGTERM, then SIGKILL after the grace period), unknown footprints, the
- * maximum lifetime, the dispatch-end stops (task, worker_done, claim no longer
- * live), a supervisor killed with SIGKILL, pid reuse and the janitor's reaper.
+ * maximum lifetime, the dispatch-end stops (task, worker_done, session, take-over
+ * of the task), a supervisor killed with SIGKILL, pid reuse and the janitor's reaper.
  *
  * @task T15059
  */
 
 import { type ChildProcess, spawn } from 'node:child_process';
-import { mkdirSync, mkdtempSync, rmSync, statSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, statSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -27,6 +27,7 @@ import {
   treePids,
 } from '../process-footprint.js';
 import {
+  decideDispatchEnd,
   decideServerStop,
   planServerLimits,
   reapOrphanedServers,
@@ -141,7 +142,7 @@ function spawnGroup(): ChildProcess {
   return child;
 }
 
-const quiet = { sampleMs: 20, notify: async () => undefined, dispatchLive: async () => true };
+const quiet = { sampleMs: 20, notify: async () => undefined, dispatchEnd: async () => null };
 
 describe('decideServerStop (T15059)', () => {
   const base = {
@@ -286,14 +287,57 @@ describe('superviseServer (T15059)', () => {
     expect(groupAlive(job?.server?.serverPid ?? 0)).toBe(false);
   });
 
-  it("stops the server when its worker's claim is no longer live (the task left active)", async () => {
+  it('stops the server when another session takes its task over, and says so', async () => {
     const id = await register();
     const outcome = await superviseServer(root, id, {
-      deps: { ...quiet, sample: () => 1, dispatchCheckMs: 0, dispatchLive: async () => false },
+      deps: {
+        ...quiet,
+        sample: () => 1,
+        dispatchCheckMs: 0,
+        dispatchEnd: async () => 'task-taken-over',
+      },
     });
-    expect(outcome.reason).toBe('dispatch-ended');
+    expect(outcome.reason).toBe('task-taken-over');
+    expect(readFileSync(join(root, 'server.log'), 'utf8')).toContain(
+      '(task-taken-over): ' + STUBBORN.join(' ') + ': another session claimed its task T1',
+    );
     const [job] = await listBackgroundJobs(root);
+    expect(job?.server?.stopReason).toBe('task-taken-over');
     expect(groupAlive(job?.server?.serverPid ?? 0)).toBe(false);
+  });
+
+  describe('the end of a dispatch', () => {
+    const now = '2026-12-29T01:00:00.000Z';
+    const claim = (sessionId: string, leaseExpiresAt: string) => ({
+      sessionId,
+      agentId: null,
+      claimedAt: '2026-12-29T00:00:00.000Z',
+      leaseExpiresAt,
+    });
+    const live = '2026-12-29T01:10:00.000Z';
+    const expired = '2026-12-29T00:30:00.000Z';
+    const active = { status: 'active' } as const;
+
+    it.each([
+      ['its own claim is live', claim('ses_a', live)],
+      ['its own lease expired', claim('ses_a', expired)],
+      ['the session claimed another task and released this one', undefined],
+      ['an expired claim of another session is left', claim('ses_b', expired)],
+    ])('is not reached while %s', (_name, held) => {
+      const task = { status: 'pending', claim: held } as const;
+      expect(decideDispatchEnd('ses_a', active, task, now)).toBeNull();
+    });
+
+    it('is reached with the session, the task or a take-over', () => {
+      const open = { status: 'active', claim: claim('ses_a', live) } as const;
+      expect(decideDispatchEnd('ses_a', { status: 'ended' }, open, now)).toBe('session-ended');
+      expect(decideDispatchEnd('ses_a', { status: 'orphaned' }, null, now)).toBe('session-ended');
+      for (const status of ['done', 'cancelled'] as const) {
+        expect(decideDispatchEnd('ses_a', active, { status }, now)).toBe('task-closed');
+      }
+      const taken = { status: 'active', claim: claim('ses_b', live) } as const;
+      expect(decideDispatchEnd('ses_a', active, taken, now)).toBe('task-taken-over');
+    });
   });
 
   it("stops the server when its worker's dispatch ends, and drops the job", async () => {
