@@ -890,7 +890,7 @@ export async function prepareLeadCheckpoint(
         'Run cleo resume and review the current direction.',
       );
     }
-    // Replacing a checkpoint retires its root holds. Carry them forward, even on a rebind.
+    // A rebind can move the checkpoint to a task without them. Carry the root holds forward.
     const { standing: holds } = await leadTaskHolds(
       projectRoot,
       nativeDb(projectRoot),
@@ -2167,7 +2167,7 @@ async function checkpointParts(note: string, data: ResumeLeadCheckpoint, compact
       (stamp && isoOf(stamp) === `${stamp.replace(' ', 'T')}.000Z`)) &&
     suffix &&
     ((compact && suffix === '}') ||
-      /^,"queueDigest":"[a-f0-9]{64}"(?:,"headsDigest":"[a-f0-9]{64}"|,"headsUnverified":true)?(?:,"rootNotes":\{[^{}]*\})?(?:(?:,"seat":"(?:beside|provisional|none)")?,"unverified":true)?\}$/.test(
+      /^,"queueDigest":"[a-f0-9]{64}"(?:,"headsDigest":"[a-f0-9]{64}"|,"headsUnverified":true)?(?:,"rootNotes":\{[^{}]*\})?(?:,"keepsHolds":true)?(?:(?:,"seat":"(?:beside|provisional|none)")?,"unverified":true)?\}$/.test(
         suffix,
       )) &&
     !more.length
@@ -3746,6 +3746,7 @@ async function leadTaskHolds(
       outsideHoldsLine,
       authorName,
       retiredBy,
+      ownerFirst,
       HOLD_CHECK,
     },
     { readNoteRetirements, readNoteAuthors },
@@ -3819,13 +3820,15 @@ async function leadTaskHolds(
   };
   const quote = (holds: readonly TaskHold[]): ResumeLeadHolds => ({
     total: holds.length,
-    notes: holds.slice(0, HOLDS_MAX).map(({ taskId, at, noteNumber, text: hold, author }) => ({
-      taskId,
-      at,
-      beforeNote: noteNumber,
-      text: holdQuote(hold),
-      ...(author && { author }),
-    })),
+    notes: ownerFirst(holds)
+      .slice(0, HOLDS_MAX)
+      .map(({ taskId, at, noteNumber, text: hold, author }) => ({
+        taskId,
+        at,
+        beforeNote: noteNumber,
+        text: holdQuote(hold),
+        ...(author && { author }),
+      })),
   });
   const lent = [...rootHolds, ...targets.flatMap((row) => row.standing)].filter(
     (hold) => hold.unverified,
@@ -3837,10 +3840,10 @@ async function leadTaskHolds(
     ...own,
     ...onRoots,
     ...onTargets(false),
-    ...below
-      .flatMap((row) => row.standing)
-      .sort(newest)
-      .map((hold) => ({ ...hold, below: true as const })),
+    ...ownerFirst(below.flatMap((row) => row.standing).sort(newest)).map((hold) => ({
+      ...hold,
+      below: true as const,
+    })),
   ];
   const held = [...kept, ...(found ? own : []), ...onRoots.filter(outranks)];
   const outranking = new Set<TaskHold>(held);
@@ -4183,7 +4186,7 @@ async function leadResumeView(
   const { directivesByAuthor, listLeadDirectives, readLeadAgent } = await import(
     '../store/lead-directives.js'
   );
-  const { HOLD_CHECK_BRIEF } = await import('./task-holds.js');
+  const { HOLD_CHECK_BRIEF, ownerFirst } = await import('./task-holds.js');
   const {
     standing: taskHolds = [],
     retired = [],
@@ -4407,19 +4410,21 @@ async function leadResumeView(
       },
     }),
     holds: [
-      ...standing.filter((hold) => !hold.rule && !hold.foreign),
-      ...taskHolds
-        .slice(0, taskHolds.length - unlisted)
-        .map(({ taskId, noteNumber, at, text, below, author }) => ({
-          taskId,
-          noteNumber,
-          at,
-          text,
-          ...(author && { author }),
-          ...(below && { below }),
-        })),
-      ...standing.filter((hold) => hold.foreign),
-      ...fromSessions.holds,
+      ...ownerFirst<LeadHoldSource>([
+        ...standing.filter((hold) => !hold.rule && !hold.foreign),
+        ...taskHolds
+          .slice(0, taskHolds.length - unlisted)
+          .map(({ taskId, noteNumber, at, text, below, author }) => ({
+            taskId,
+            noteNumber,
+            at,
+            text,
+            ...(author && { author }),
+            ...(below && { below }),
+          })),
+        ...standing.filter((hold) => hold.foreign),
+        ...fromSessions.holds,
+      ]),
       ...standing.filter((hold) => hold.rule),
     ],
     blockers: saved.blockers,

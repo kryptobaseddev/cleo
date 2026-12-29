@@ -353,16 +353,14 @@ function rebaseTaskUpdate(
   return next;
 }
 
-/** A STOP or HOLD this save retired, and how to put it back (T15717). */
+/** A STOP or HOLD `--retire-handoff` retired, and how to put it back (T15717). */
 export interface RetiredHoldReceipt {
-  /** `<taskId>#<note number>` of the note that held it. */
+  /** The hold's id, as `cleo session directive list` gives it. */
   id: string;
   /** The hold in full. */
   text: string;
   /** Who wrote it, or that nobody was recorded. */
   author: string;
-  /** Options that keep it: save the checkpoint again with them added. Absent for `--retire-handoff`. */
-  keep?: string;
   /** Puts it back at once, as a standing directive. */
   undo: string;
 }
@@ -778,10 +776,10 @@ export async function updateTask(
   const stamp = now.replace('T', ' ').replace(/\.\d+Z$/, ' UTC');
   let timestampedNotes = notes.map((note) => `${stamp}: ${note}`);
   applyCollectionOps(task, options, timestampedNotes);
-  let retiredHolds =
-    checkpoint || options.retireHandoff
-      ? await holdsRetiredBySave(resolveOrCwd(cwd), options.taskId, history, timestampedNotes)
-      : [];
+  // A checkpoint retires none (T16632). Only a withdrawn handoff takes its own holds with it.
+  const retiredHolds = options.retireHandoff
+    ? await holdsRetiredBySave(resolveOrCwd(cwd), options.taskId, history, timestampedNotes)
+    : [];
   let noteAuthor = timestampedNotes.length
     ? await noteAuthorOf(cwd, options.taskId, timestampedNotes)
     : undefined;
@@ -1060,10 +1058,9 @@ export async function updateTask(
     if (durableCheckpoint) {
       const { commitLeadCrashCheckpoint } = await import('../sessions/lead-checkpoint.js');
       if (!(await commitLeadCrashCheckpoint(acc, tx, durableCheckpoint))) {
-        // Another session leads now, so this save retires nothing and stays beside (T16164).
+        // Another session leads now, so this save stays beside (T16164).
         await markSave('beside');
         timestampedNotes = notes.map((note) => `${stamp}: ${note}`);
-        retiredHolds = [];
         noteAuthor = await noteAuthorOf(cwd, options.taskId, timestampedNotes);
       }
     }
@@ -1323,35 +1320,49 @@ async function noteAuthorOf(cwd: string | undefined, taskId: string, notes: read
   };
 }
 
-/** The holds that `added` retires on its task, each with the way to keep it or put it back. */
+/**
+ * The holds that `added` withdraws on its task, each with the way to put it back.
+ * One of the owner is never withdrawn: the update is refused with its text (T16632).
+ */
 async function holdsRetiredBySave(
   projectRoot: string,
   taskId: string,
   history: readonly string[],
   added: readonly string[],
 ): Promise<RetiredHoldReceipt[]> {
-  const [{ replayTaskHolds, authorName }, directives, { shellQuoteAlways }] = await Promise.all([
-    import('../sessions/task-holds.js'),
-    import('../store/lead-directives.js'),
-    import('../lib/shell-quote.js'),
-  ]);
+  const [{ replayTaskHolds, authorName, holdId, isOwnerHold }, directives, { shellQuoteAlways }] =
+    await Promise.all([
+      import('../sessions/task-holds.js'),
+      import('../store/lead-directives.js'),
+      import('../lib/shell-quote.js'),
+    ]);
   const { retired } = replayTaskHolds(
     taskId,
     [...history, ...added],
     await directives.readNoteRetirements(projectRoot),
   );
   const now = retired.filter((hold) => (hold.retirement.noteNumber ?? 0) > history.length);
+  const owners = now.filter((hold) => isOwnerHold(hold.text));
+  if (owners.length)
+    // @sync-invariant none:local-only a handoff that carries the owner's hold is not withdrawn
+    throw new CleoError(
+      ExitCode.VALIDATION_ERROR,
+      `This would end ${owners.length} hold(s) of the owner. Nothing was changed. ${owners
+        .map((hold) => `${holdId(hold)}: ${hold.text}`)
+        .join('\n')}`,
+      {
+        fix: `Only once the owner lifted it: cleo session directive retire ${owners[0] ? holdId(owners[0]) : ''} --reason "<why>". Then retry.`,
+      },
+    );
   const authors = await directives.readNoteAuthors(projectRoot, now);
   const { holdExcerpts } = await import('../sessions/handoff.js');
-  return now.map(({ noteNumber, text, digest, retirement }) => {
-    const words = holdExcerpts(text).join('\n');
-    const quoted = shellQuoteAlways(words);
+  return now.map((hold) => {
+    const words = holdExcerpts(hold.text).join('\n');
     return {
-      id: `${taskId}#${noteNumber}`,
+      id: holdId(hold),
       text: words,
-      author: authorName(authors.get(digest)),
-      ...(!retirement.withdrawn && { keep: `--blocker ${quoted}` }),
-      undo: `cleo session directive add ${quoted} --task ${taskId}`,
+      author: authorName(authors.get(hold.digest)),
+      undo: `cleo session directive add ${shellQuoteAlways(words)} --task ${taskId}`,
     };
   });
 }

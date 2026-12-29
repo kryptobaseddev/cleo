@@ -22,9 +22,8 @@ export function renderUpdate(data: Record<string, unknown>, quiet: boolean): str
 
   // A STOP or HOLD this save retired comes before anything else it reports (T15717).
   const retired = data['retiredHolds'] as RetiredHoldReceipt[] | undefined;
-  const lines = (retired ?? []).flatMap(({ id, text, author, keep, undo }) => [
+  const lines = (retired ?? []).flatMap(({ id, text, author, undo }) => [
     `${BOLD}Retired hold ${id}${NC} (${author}): ${text}`,
-    ...(keep ? [`  Keep it: save the checkpoint again with ${keep}`] : []),
     `  Put it back: ${undo}`,
   ]);
   lines.push(`${GREEN}Updated:${NC} ${BOLD}${task.id}${NC} ${task.title}`);
