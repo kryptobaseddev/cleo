@@ -40,6 +40,7 @@ import {
   type PushTxn,
   type ReadableStreamId,
   RowDigestPage,
+  StreamBase,
   type SyncEpoch,
   SyncRefusalReason,
   type SyncReport,
@@ -316,13 +317,13 @@ const bindingOf = ({ epoch, replicaId, handshakeId }: HandshakeBinding): Handsha
 
 /** The calls on one stream that has moved. */
 export class ReadableStreamCalls {
-  private readonly base: string;
+  private readonly root: string;
 
   constructor(
     private readonly http: Http,
-    streamId: ReadableStreamId,
+    private readonly streamId: ReadableStreamId,
   ) {
-    this.base = `/v1/streams/${encodeURIComponent(streamId)}`;
+    this.root = `/v1/streams/${encodeURIComponent(streamId)}`;
   }
 
   /**
@@ -338,7 +339,7 @@ export class ReadableStreamCalls {
    */
   async push(from: StoreAt, txns: readonly PushTxn[], confirmed?: number): Promise<PushAnswer> {
     const { epoch, replicaId } = from;
-    const answer = await call(this.http, 'POST', `${this.base}/ops`, PushAnswer, epoch, {
+    const answer = await call(this.http, 'POST', `${this.root}/ops`, PushAnswer, epoch, {
       v: 1,
       epoch,
       replicaId,
@@ -358,7 +359,7 @@ export class ReadableStreamCalls {
   /**
    * One page of what changed after a cursor.
    *
-   * `cursor-expired` (410), also from the beginning: take the stream's base, then
+   * `cursor-expired` (410), also from the beginning: take the {@link base}, then
    * pull from the cursor that comes with it. Unsent changes stay.
    *
    * @param at - Without an epoch only from the beginning, and without `outcomesAfter` and `confirmed`.
@@ -378,12 +379,29 @@ export class ReadableStreamCalls {
     } = {},
   ): Promise<PullPage> {
     const { replicaId: replica, ...rest } = at;
-    const path = `${this.base}/changes${query({ replica, ...rest })}`;
+    const path = `${this.root}/changes${query({ replica, ...rest })}`;
     const answer = await call(this.http, 'GET', path, PullPage, at.epoch);
     if (answer.more && answer.next === at.after)
       throw broken('more changes follow, but the cursor stayed where it was');
     if ((answer.replica === null) !== (replica === undefined))
       throw broken('the outcomes of the store are missing, or were not asked for');
+    return answer;
+  }
+
+  /**
+   * Where the stream's base is, and the cursor to pull from after it. The caller
+   * checks the hash of what it loads. `no-base`: pull from the beginning.
+   */
+  async base(epoch?: SyncEpoch): Promise<StreamBase> {
+    const answer = await call(
+      this.http,
+      'GET',
+      `${this.root}/base${query({ epoch })}`,
+      StreamBase,
+      epoch,
+    );
+    if (answer.stream !== this.streamId) throw broken('the base belongs to another stream');
+    if (!isSecureUrl(answer.url)) throw broken('a download link must be https');
     return answer;
   }
 
@@ -397,7 +415,7 @@ export class ReadableStreamCalls {
     ask: { readonly kind?: string; readonly highest?: Readonly<Record<string, number>> },
   ): Promise<NumberBlock | null> {
     const { epoch, replicaId } = from;
-    const path = `${this.base}/number-blocks`;
+    const path = `${this.root}/number-blocks`;
     const body = { epoch, replicaId, kind: ask.kind, highest: ask.highest };
     const { first, last } = await call(this.http, 'POST', path, NumberAnswer, epoch, body);
     if (first === undefined && last === undefined) return null;
@@ -409,25 +427,25 @@ export class ReadableStreamCalls {
   /** Give back the rest of a block. Its numbers stay this store's own. */
   async returnNumbers(from: StoreAt, kind: string, first: number): Promise<void> {
     const { epoch, replicaId } = from;
-    const path = `${this.base}/number-blocks/return`;
+    const path = `${this.root}/number-blocks/return`;
     await call(this.http, 'POST', path, EpochAnswer, epoch, { epoch, replicaId, kind, first });
   }
 
   /** Ask where to send files, before the push that names them. */
   offerFiles(from: StoreAt, files: readonly OfferedFile[]): Promise<FileUpload[]> {
     const { epoch, replicaId } = from;
-    return offer(this.http, `${this.base}/files`, { epoch, replicaId }, files);
+    return offer(this.http, `${this.root}/files`, { epoch, replicaId }, files);
   }
 
   /** Have the server look whether the bytes arrived. */
   filesArrived(from: StoreAt, files: readonly string[]): Promise<FileArrivals['files']> {
     const { epoch, replicaId } = from;
-    return arrived(this.http, `${this.base}/files/complete`, { epoch, replicaId }, files);
+    return arrived(this.http, `${this.root}/files/complete`, { epoch, replicaId }, files);
   }
 
   /** A short-lived link to a stored file. The caller checks the hash of what it loads. */
   async fileLink(sha256: string): Promise<FileLink> {
-    const answer = await this.http.request('GET', `${this.base}/files/${sha256}`, FileLink);
+    const answer = await this.http.request('GET', `${this.root}/files/${sha256}`, FileLink);
     if (!isSecureUrl(answer.url)) throw broken('a download link must be https');
     return answer;
   }

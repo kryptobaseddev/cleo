@@ -274,6 +274,13 @@ describe('files', () => {
     const url = 'http://store.test/x';
     await isBroken(answers({ url, expiresInSeconds: 300 }).stream.fileLink(A));
   });
+
+  it('are fetched by a link', async () => {
+    const server = answers({ url: 'https://store.test/x', expiresInSeconds: 300 });
+    expect((await server.stream.fileLink(A)).url).toBe('https://store.test/x');
+    const path = `/v1/streams/project%3A${PROJECT}/files/${A}`;
+    expect(server.sent).toEqual([{ method: 'GET', path, body: undefined }]);
+  });
 });
 
 describe('push', () => {
@@ -321,6 +328,7 @@ describe('push', () => {
       { status: 'rejected', reason: 'bad-signature' },
       { status: 'rejected', reason: 'forbidden-table', table: 'x' },
       { status: 'rejected', reason: 'forbidden-column', table: 'x', column: 'y' },
+      { status: 'rejected', reason: 'removed-content', table: 'x', uid: 'u1', column: 'y' },
     ]) {
       const stopped = { replicaSeq: 6, ...stop };
       const server = answers({ headSeq: 45, results: [taken(5)], stopped });
@@ -396,7 +404,12 @@ describe('pull', () => {
   });
 
   it('returns removed content, and tells no list from an empty one', async () => {
-    const removed = [{ seq: 9, tbl: 'tasks_tasks', uid: 'u1', opSeq: 4 }];
+    const entry = { seq: 9, tbl: 'tasks_tasks', uid: 'u1' };
+    const removed = [
+      { ...entry, opSeq: 4, columns: ['title'] },
+      { ...entry, opSeq: null, columns: ['title'] },
+      { ...entry, opSeq: 5, columns: [] },
+    ];
     expect((await answers({ ...page, removed }).stream.pull()).removed).toEqual(removed);
     expect((await answers({ ...page, removed: [] }).stream.pull()).removed).toEqual([]);
     expect((await answers(page).stream.pull()).removed).toBeUndefined();
@@ -429,6 +442,38 @@ describe('pull', () => {
     await isBroken(pull({ rows: [{ ...first, data: { title: { $new: 1 } } }] }));
     await isBroken(pull({ rows: [{ ...first, merge: { status: { later: HLC } } }] }));
     await isBroken(answers(page).stream.pull(from));
+  });
+});
+
+describe('the base', () => {
+  const base = {
+    stream: STREAM,
+    format: 1,
+    seq: 8,
+    next: 'c1',
+    sha256: A,
+    bytes: 100,
+    rows: 3,
+    url: 'https://store.test/base',
+    expiresInSeconds: 300,
+  };
+
+  it('comes with its hash and the cursor to go on from', async () => {
+    const server = answers(base);
+    expect(await server.stream.base(EPOCH)).toEqual({ epoch: EPOCH, ...base });
+    expect(await server.stream.base()).toMatchObject({ next: 'c1' });
+    const path = `/v1/streams/project%3A${PROJECT}/base`;
+    expect(server.sent.map((s) => s.path)).toEqual([`${path}?epoch=${EPOCH}`, path]);
+  });
+
+  it('is refused in an unknown form, of another stream, or without https', async () => {
+    for (const change of [
+      { format: 2 },
+      { stream: 'home:12345678' },
+      { url: 'http://store.test/base' },
+      { epoch: OTHER_EPOCH },
+    ])
+      await isBroken(answers({ ...base, ...change }).stream.base(EPOCH));
   });
 });
 

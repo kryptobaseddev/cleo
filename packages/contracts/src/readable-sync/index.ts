@@ -73,6 +73,7 @@ export const SYNC_REFUSAL_REASONS = [
   // The store has to join again before anything else.
   'epoch-changed',
   'cursor-expired',
+  'no-base',
   // Which path is in charge.
   'handshake-needed',
   'stream-closing',
@@ -436,12 +437,19 @@ export const PushStop = z.discriminatedUnion('status', [
   z.object({ replicaSeq: Sequence, status: z.literal('wait'), serverVersion: z.number() }),
   /** A clock is too far ahead: correct it and sign again. */
   z.object({ replicaSeq: Sequence, status: z.literal('sign-again'), serverTimeMs: z.number() }),
-  /** Not provably from this device, or it holds what may not travel. */
+  /** Not provably from this device, or it holds what may not travel or was removed for good. */
   z.object({
     replicaSeq: Sequence,
     status: z.literal('rejected'),
-    reason: z.enum(['not-canonical', 'bad-signature', 'forbidden-table', 'forbidden-column']),
+    reason: z.enum([
+      'not-canonical',
+      'bad-signature',
+      'forbidden-table',
+      'forbidden-column',
+      'removed-content',
+    ]),
     table: z.string().optional(),
+    uid: z.string().optional(),
     column: z.string().optional(),
   }),
 ]);
@@ -490,13 +498,19 @@ export const PulledConflict = z.object({
 });
 export type PulledConflict = z.infer<typeof PulledConflict>;
 
-/** Content that was removed for good, such as a password: delete it from the row and from undo data too. */
+/**
+ * A text was removed for good, such as a password. The row comes as the server
+ * now has it, with its old clocks. Undo data and kept transactions are the
+ * device's to clean. The text itself is never named.
+ */
 export const RemovedContent = z.object({
   seq: Sequence,
   tbl: z.string().min(1),
   uid: z.string().min(1),
-  /** The entry of the log that held it. */
-  opSeq: Sequence,
+  /** The entry of the log that lost its content. Null when the text came with the first upload. */
+  opSeq: Sequence.nullable(),
+  /** The columns that held it. Empty when it stays in the row, in a column that says which row it is. */
+  columns: z.array(z.string()),
 });
 export type RemovedContent = z.infer<typeof RemovedContent>;
 
@@ -531,6 +545,24 @@ export const PullPage = z.object({
   removed: z.array(RemovedContent).optional(),
 });
 export type PullPage = z.infer<typeof PullPage>;
+
+/** The file a device starts from: every row and conflict of the stream up to one point, as a pull gives them. */
+export const StreamBase = z.object({
+  epoch: SyncEpoch,
+  stream: ReadableStreamId,
+  /** The form of the file. A reader refuses one it does not know. */
+  format: z.literal(1),
+  seq: Sequence,
+  /** The cursor to pull from after it. */
+  next: z.string().min(1),
+  /** Of the gzip file as it is, like `bytes`. */
+  sha256: Sha256Hex,
+  bytes: Sequence,
+  rows: Sequence,
+  url: z.string().min(1),
+  expiresInSeconds: z.number(),
+});
+export type StreamBase = z.infer<typeof StreamBase>;
 
 // ---------- numbers ----------
 
