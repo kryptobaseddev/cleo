@@ -10,6 +10,7 @@ import { join } from 'node:path';
 import type { SearchBrainCompactResult } from '@cleocode/contracts';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { createTestDb, type TestDbEnv } from '../../store/__tests__/test-db-helper.js';
+import { countWordsHeld, questionWords } from '../brain-search.js';
 import { memoryFind, memoryObserve } from '../engine-compat.js';
 
 let env: TestDbEnv;
@@ -57,6 +58,28 @@ async function find(
   const result = await memoryFind({ query, includePartial: true, ...options }, env.tempDir);
   if (!result.success) throw new Error(JSON.stringify(result.error));
   return result.data as SearchBrainCompactResult;
+}
+
+/** Save a project observation. */
+async function observe(id: string, title: string, type: 'discovery' | 'lesson' = 'discovery') {
+  const { getBrainAccessor } = await import('../../store/memory-accessor.js');
+  const accessor = await getBrainAccessor(env.tempDir);
+  await accessor.addObservation({ id, type, title, narrative: 'Noted.', sourceType: 'manual' });
+}
+
+/** Save a document. */
+async function saveDoc(slug: string, body: string) {
+  const { createAttachmentStore } = await import('../../store/attachment-store.js');
+  const bytes = Buffer.from(body);
+  await createAttachmentStore().put(
+    bytes,
+    { kind: 'blob', storageKey: '', mime: 'text/markdown', size: bytes.length },
+    'task',
+    'T101',
+    'test',
+    env.tempDir,
+    { slug, type: 'plan' },
+  );
 }
 
 describe('the words of the question in the reply of memory find (T16268)', () => {
@@ -119,17 +142,7 @@ describe('the words of the question in the reply of memory find (T16268)', () =>
   });
 
   it('reads the body of a document', async () => {
-    const { createAttachmentStore } = await import('../../store/attachment-store.js');
-    const bytes = Buffer.from('Harbour crane permits expire in June.');
-    await createAttachmentStore().put(
-      bytes,
-      { kind: 'blob', storageKey: '', mime: 'text/markdown', size: bytes.length },
-      'task',
-      'T101',
-      'test',
-      env.tempDir,
-      { slug: 'lifting', type: 'plan' },
-    );
+    await saveDoc('lifting', 'Harbour crane permits expire in June.');
     const right = await find('When do harbour crane permits expire?', { tables: ['docs'] });
     expect(right.results).toMatchObject([{ id: 'lifting', type: 'doc', partial: true }]);
     expect(right.wordsCovered).toEqual({ best: 4, of: 4 });
@@ -137,6 +150,92 @@ describe('the words of the question in the reply of memory find (T16268)', () =>
     const weak = await find('harbour swimming lanes', { tables: ['docs'] });
     expect(weak.results).toHaveLength(1);
     expect(weak).toMatchObject({ wordsCovered: { best: 1, of: 3 }, weakMatch: true });
+  });
+
+  it('does not mark a main-brain hit that matched parts of words, even beside a partial one', async () => {
+    const saved = await memoryObserve(
+      { title: 'Transport gate', text: 'It closes at dusk.', scope: 'global' },
+      env.tempDir,
+    );
+    expect(saved.success).toBe(true);
+    const alone = await find('port gate');
+    expect(alone.results).toMatchObject([{ title: 'Transport gate', scope: 'global' }]);
+    expect(alone.wordsCovered).toEqual({ best: 1, of: 2 });
+    expect(alone).not.toHaveProperty('weakMatch');
+
+    await observe('O-gate', 'Gate keys hang in the office');
+    const both = await find('port gate');
+    expect(both.results).toHaveLength(2);
+    expect(both.results.find(({ id }) => id === 'O-gate')).toMatchObject({ partial: true });
+    expect(both).not.toHaveProperty('weakMatch');
+  });
+
+  it('does not mark a lesson that matched parts of words', async () => {
+    await observe('O-transport', 'Lock the transport gate', 'lesson');
+    const data = await find('port gate', { lessons: true });
+    expect(data.results).toMatchObject([{ id: 'O-transport' }]);
+    expect(data.results[0]).not.toHaveProperty('partial');
+    expect(data.wordsCovered).toEqual({ best: 1, of: 2 });
+    expect(data).not.toHaveProperty('weakMatch');
+  });
+
+  it('folds accents as the search does', async () => {
+    await observe('O-cafe', 'Café menu for Mondays');
+    for (const query of ['cafe menu', 'café menu', 'cafe\u0301 menu']) {
+      const data = await find(query);
+      expect(data.results).toMatchObject([{ id: 'O-cafe' }]);
+      expect(data.wordsCovered).toEqual({ best: 2, of: 2 });
+      expect(data).not.toHaveProperty('weakMatch');
+    }
+    const some = await find('Who prints the cafe menu?');
+    expect(some.results).toMatchObject([{ id: 'O-cafe', partial: true }]);
+    expect(some.wordsCovered).toEqual({ best: 2, of: 3 });
+    expect(some).not.toHaveProperty('weakMatch');
+    expect(countWordsHeld(questionWords('café menu'), 'The cafe menu')).toBe(2);
+  });
+
+  it('does not mark the decision that replaced the one found', async () => {
+    const { getBrainAccessor } = await import('../../store/memory-accessor.js');
+    const accessor = await getBrainAccessor(env.tempDir);
+    const state = { type: 'technical', confidence: 'high' } as const;
+    await accessor.addDecision({
+      ...state,
+      id: 'D902',
+      decision: 'Use the southern basin',
+      rationale: 'Dredging has finished.',
+      confirmationState: 'accepted',
+    });
+    await accessor.addDecision({
+      ...state,
+      id: 'D901',
+      decision: 'Berth barges at the north quay',
+      rationale: 'It is sheltered.',
+      confirmationState: 'superseded',
+      supersededBy: 'D902',
+    });
+    const whole = await find('berth barges north quay');
+    const some = await find('Which barges berth beside warehouses?');
+    for (const { results } of [whole, some])
+      expect(results).toMatchObject([{ id: 'D902', matchedHistoricalIds: ['D901'] }]);
+    expect(whole.wordsCovered).toEqual({ best: 0, of: 4 });
+    expect(whole).not.toHaveProperty('weakMatch');
+    expect(some.results[0]).toHaveProperty('partial', true);
+    expect(some).not.toHaveProperty('weakMatch');
+  });
+
+  it('does not mark the document that replaced the one found', async () => {
+    await saveDoc('lifting', 'Harbour crane permits expire in June.');
+    await saveDoc('hoisting', 'Read the yearly notice.');
+    const { supersedeDoc } = await import('../../docs/supersede.js');
+    await supersedeDoc(env.tempDir, { oldSlug: 'lifting', newSlug: 'hoisting' });
+    const whole = await find('harbour crane permits', { tables: ['docs'] });
+    const some = await find('harbour swimming lanes', { tables: ['docs'] });
+    for (const { results } of [whole, some])
+      expect(results).toMatchObject([{ id: 'hoisting', replaces: 'lifting' }]);
+    expect(whole.wordsCovered).toEqual({ best: 0, of: 3 });
+    expect(whole).not.toHaveProperty('weakMatch');
+    expect(some.results[0]).toHaveProperty('partial', true);
+    expect(some).not.toHaveProperty('weakMatch');
   });
 
   it('adds 33 bytes to a reply, and 50 with the mark', async () => {
