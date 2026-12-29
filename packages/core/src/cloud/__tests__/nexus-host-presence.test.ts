@@ -130,6 +130,63 @@ describe('postHostPresence', () => {
   });
 });
 
+describe('lifetime, role and task (T16374)', () => {
+  const worker = {
+    name: 'proj-t1',
+    status: 'online' as const,
+    lifetime: 'ephemeral' as const,
+    role: 'worker',
+    task: 'T1',
+  };
+  const plain = { name: 'proj-t1', status: 'online', ttl_seconds: 180 };
+  const target = { apiUrl: API, enrolmentId: ENROLMENT, sign: () => SIGNATURE };
+
+  it('posts them, and leaves out a role or task Nexus would refuse', () => {
+    expect(buildHostPresenceBody([worker]).agents).toEqual([{ ...worker, ttl_seconds: 180 }]);
+    expect(buildHostPresenceBody([{ ...worker, role: 'a\nb', task: 'proj-1' }]).agents).toEqual([
+      { ...plain, lifetime: 'ephemeral' },
+    ]);
+  });
+
+  it('repeats a refused post once without them, and never a second time', async () => {
+    const older = server([{ status: 400 }, { status: 200 }]);
+    const body = buildHostPresenceBody([worker]);
+    expect(await postHostPresence({ ...target, fetch: older.fetch }, body)).toEqual({
+      ok: true,
+      agents: 1,
+      plain: true,
+    });
+    expect(older.sent.map((s) => s.body)).toEqual([body, { agents: [plain] }]);
+
+    const refusing = server([{ status: 400 }]);
+    expect(await postHostPresence({ ...target, fetch: refusing.fetch }, body)).toMatchObject({
+      ok: false,
+      status: 400,
+    });
+    expect(refusing.sent).toHaveLength(2);
+  });
+
+  it('the listener stops sending them once they were refused', async () => {
+    vi.useFakeTimers();
+    const { sent, fetch } = server([{ status: 400 }, { status: 200 }]);
+    const ac = new AbortController();
+    startHostPresenceLoop({
+      ...target,
+      fetch,
+      listAgents: async () => [worker],
+      signal: ac.signal,
+    });
+    await vi.advanceTimersByTimeAsync(HOST_PRESENCE_INTERVAL_MS);
+    ac.abort();
+    vi.useRealTimers();
+    expect(sent.map((s) => s.body)).toEqual([
+      buildHostPresenceBody([worker]),
+      { agents: [plain] },
+      { agents: [plain] },
+    ]);
+  });
+});
+
 describe('startHostPresenceLoop', () => {
   beforeEach(() => vi.useFakeTimers());
   afterEach(() => vi.useRealTimers());

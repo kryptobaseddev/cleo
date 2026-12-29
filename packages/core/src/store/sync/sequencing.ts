@@ -213,6 +213,26 @@ export interface LocalTxn {
 }
 
 /**
+ * {@link unsequencedLocalTxn} without its position, whose lookup reads the whole undo.
+ *
+ * @param db - The store.
+ * @param txn - The transaction id the echo carries.
+ * @returns The transaction and its frame, or null.
+ */
+export function unsequencedFrame(
+  db: DatabaseSync,
+  txn: string,
+): Pick<LocalTxn, 'txn' | 'frame'> | null {
+  const t = db
+    .prepare(
+      `SELECT t.txn, t.frame FROM _sync_txn t WHERE t.txn = ?
+         AND NOT EXISTS (SELECT 1 FROM _sync_sequenced s WHERE s.txn = t.txn)`,
+    )
+    .get(txn) as { txn: string; frame: string | null } | undefined;
+  return t ?? null;
+}
+
+/**
  * The unsequenced sealed local transaction with this id, or null (not ours,
  * or already sequenced).
  *
@@ -221,12 +241,7 @@ export interface LocalTxn {
  * @returns The local transaction, or null.
  */
 export function unsequencedLocalTxn(db: DatabaseSync, txn: string): LocalTxn | null {
-  const t = db
-    .prepare(
-      `SELECT t.txn, t.frame FROM _sync_txn t WHERE t.txn = ?
-         AND NOT EXISTS (SELECT 1 FROM _sync_sequenced s WHERE s.txn = t.txn)`,
-    )
-    .get(txn) as { txn: string; frame: string | null } | undefined;
+  const t = unsequencedFrame(db, txn);
   if (!t) return null;
   const p =
     t.frame === null
@@ -347,21 +362,6 @@ function replayedOverForeign(db: DatabaseSync, txn: string): boolean {
   );
 }
 
-/**
- * Mark an own transaction sequenced by its echo: record it, drop its undo
- * and row undo (and the undo of frames that netted to no transaction), and
- * prune the foreign-touch index past the new oldest
- * unsequenced transaction (resetting it, and its incomplete mark, when none
- * is left).
- *
- * @param db - The store, inside the apply frame.
- * @param local - The echoed local transaction.
- * @param at - The echo's stream position and the time.
- */
-export function markSequenced(db: DatabaseSync, local: LocalTxn, at: SequencedAt): void {
-  markAllSequenced(db, [{ local, at }]);
-}
-
 /** Where, when and how a stream decided an own transaction. */
 export interface SequencedAt {
   readonly stream: string;
@@ -372,8 +372,12 @@ export interface SequencedAt {
 }
 
 /**
- * {@link markSequenced} for several transactions. `_sync_undo` has no
- * `txn_local` index, so their undo goes in one scan, not one each (T15958).
+ * Mark own transactions sequenced by their echoes: record them, drop their undo
+ * and row undo (and the undo of frames that netted to no transaction), and
+ * prune the foreign-touch index past the new oldest
+ * unsequenced transaction (resetting it, and its incomplete mark, when none
+ * is left).
+ * `_sync_undo` has no `txn_local` index, so their undo goes in one scan, not one each (T15958).
  *
  * @param db - The store, inside the apply frame.
  * @param done - The echoed local transactions, each with its stream position.
@@ -382,6 +386,21 @@ export function markAllSequenced(
   db: DatabaseSync,
   done: readonly { readonly local: Pick<LocalTxn, 'txn' | 'frame'>; readonly at: SequencedAt }[],
 ): void {
+  settleSequenced(db, recordSequenced(db, done));
+}
+
+/**
+ * The first half of {@link markAllSequenced}: record the echoes and drop their
+ * row undo, by key. {@link settleSequenced} must follow in the same frame.
+ *
+ * @param db - The store, inside the apply frame.
+ * @param done - The echoed local transactions, each with its stream position.
+ * @returns The frames whose undo {@link settleSequenced} drops.
+ */
+export function recordSequenced(
+  db: DatabaseSync,
+  done: readonly { readonly local: Pick<LocalTxn, 'txn' | 'frame'>; readonly at: SequencedAt }[],
+): string[] {
   const sequenced = db.prepare(
     'INSERT INTO _sync_sequenced (txn, stream, seq, at, outcome) VALUES (?, ?, ?, ?, ?) ON CONFLICT DO NOTHING',
   );
@@ -394,6 +413,17 @@ export function markAllSequenced(
     if (local.frame !== null) frames.push(local.frame);
     dropRowUndo.run(local.txn);
   }
+  return frames;
+}
+
+/**
+ * The second half of {@link markAllSequenced}, which reads the whole undo: a
+ * page runs it once for all its echoes, not once each (T15193).
+ *
+ * @param db - The store, inside the apply frame.
+ * @param frames - What {@link recordSequenced} returned.
+ */
+export function settleSequenced(db: DatabaseSync, frames: readonly string[]): void {
   if (frames.length > 0) {
     db.prepare('DELETE FROM _sync_undo WHERE txn_local IN (SELECT value FROM json_each(?))').run(
       JSON.stringify(frames),

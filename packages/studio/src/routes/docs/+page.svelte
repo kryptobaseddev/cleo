@@ -92,16 +92,20 @@
     refresh;
     pending = true;
     const timer = setTimeout(async () => {
+      let issue = 'Search unavailable. Try refreshing.';
       try {
         const response = await fetch('/api/docs?' + params, { signal: controller.signal });
-        if (!response.ok) throw new Error();
+        if (!response.ok) {
+          issue = await signInAdvice(response, issue);
+          throw new Error();
+        }
         const next: KnowledgeSearch = await response.json();
         if (!controller.signal.aborted) result = next;
       } catch {
         if (!controller.signal.aborted)
           result = {
             hits: [],
-            issues: ['Search unavailable. Try refreshing.'],
+            issues: [issue],
             unconfigured: [],
             more: false,
           };
@@ -135,7 +139,12 @@
         });
         if (response.status === 304) return;
         if (!response.ok)
-          throw new Error('Could not open this record. Check its source and project.');
+          throw new Error(
+            await signInAdvice(
+              response,
+              'Could not open this record. Check its source and project.',
+            ),
+          );
         const next: KnowledgeRecord = await response.json();
         if (controller.signal.aborted || saving || record !== prior) return;
         if (editing) {
@@ -207,6 +216,13 @@
     };
   });
 
+  /** The Studio hook answers a browser whose sign-in ended with 401 and says how to go on (T16144). */
+  async function signInAdvice(response: Response, otherwise: string): Promise<string> {
+    if (response.status !== 401) return otherwise;
+    const body = await response.json().catch(() => null);
+    return body?.error?.message || otherwise;
+  }
+
   function download() {
     const file = URL.createObjectURL(new Blob([draft], { type: 'text/plain;charset=utf-8' }));
     const link = document.createElement('a');
@@ -252,7 +268,9 @@
       });
       if (!response.ok) {
         const failure = await response.json();
-        throw new Error(failure.message || 'Save failed. Check the current version.');
+        throw new Error(
+          failure.message || failure.error?.message || 'Save failed. Check the current version.',
+        );
       }
       const saved: KnowledgeRecord = await response.json();
       editing = creating = changed = saving = false;

@@ -4,8 +4,9 @@
  * @epic T4540
  */
 
+import { execFileSync } from 'node:child_process';
 import { readdirSync, realpathSync } from 'node:fs';
-import { mkdir, mkdtemp, rename, rm, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, readFile, rename, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import type { Task } from '@cleocode/contracts';
@@ -60,6 +61,13 @@ async function createTestProjectDb(
   await seedTasks(accessor, tasks);
   await accessor.close();
   resetDbState();
+}
+
+/** Makes `dir` a repository with one commit. */
+function commitAll(dir: string): void {
+  const identity = ['-c', 'user.name=t', '-c', 'user.email=t@t', '-c', 'commit.gpgsign=false'];
+  execFileSync('git', ['init', '-q'], { cwd: dir });
+  execFileSync('git', [...identity, 'commit', '-q', '--allow-empty', '-m', 'x'], { cwd: dir });
 }
 
 let testDir: string;
@@ -299,10 +307,42 @@ describe('portable query identity (T12472)', () => {
       const bridge = await generateNexusBridgeContent(id, root);
       expect(bridge).toContain(`community-${index}`);
       expect(bridge).not.toContain(`community-${1 - index}`);
+      commitAll(root);
       const result = await diffNexusIndex(root, { beforeRef: 'HEAD', afterRef: 'HEAD' });
       expect(result.projectId).toBe(id);
       expect(result.nodesBefore).toBe(2);
     }
+  });
+});
+
+describe('nexus diff and the refs of its caller (T16144)', () => {
+  it('never gives git an option in place of a ref', async () => {
+    await writeFile(join(projectDir, '.cleo/project-id'), '7f6b09d3-0b65-487d-a35e-e251b6c5df50\n');
+    commitAll(projectDir);
+    const target = join(testDir, 'target.txt');
+    for (const refs of [
+      { beforeRef: `--output=${target}`, afterRef: 'HEAD' },
+      { beforeRef: 'HEAD', afterRef: `--output=${target}` },
+      { beforeRef: 'no-such-ref', afterRef: 'HEAD' },
+    ]) {
+      await writeFile(target, 'keep');
+      const outcome = await diffNexusIndex(projectDir, refs).catch((error: Error) => error.message);
+      expect(await readFile(target, 'utf8')).toBe('keep');
+      expect(outcome).toMatch(/does not name a commit/);
+    }
+  });
+
+  it('goes on without a file list when only its own default names no commit', async () => {
+    await writeFile(join(projectDir, '.cleo/project-id'), '7f6b09d3-0b65-487d-a35e-e251b6c5df50\n');
+    commitAll(projectDir); // one commit, so there is no HEAD~1
+    expect(await diffNexusIndex(projectDir)).toMatchObject({
+      beforeRef: 'HEAD~1',
+      afterRef: 'HEAD',
+      changedFiles: [],
+    });
+    await expect(diffNexusIndex(projectDir, { beforeRef: 'HEAD~1' })).rejects.toThrow(
+      /does not name a commit/,
+    );
   });
 });
 

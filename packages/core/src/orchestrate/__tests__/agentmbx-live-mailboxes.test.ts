@@ -89,6 +89,30 @@ describe('listMailboxHolders (T16276)', () => {
 });
 
 describe('listLiveMailboxes', () => {
+  it('adds the lifetime, role and task AgentMBX stores, and no older role alone (T16374)', async () => {
+    const held = { state: 'held', holder: { cli: 'codex' } };
+    const identities = [
+      identity({ name: 'proj-t1', ...held, lifetime: 'ephemeral', role: 'worker', task: 'T1' }),
+      identity({ name: 'proj-lead', ...held, lifetime: 'persistent', role: 'lead', task: null }),
+      identity({ name: 'older', ...held, lifetime: null, role: 'executor' }),
+    ];
+    const r = await listLiveMailboxes(async () => ({
+      missing: false,
+      exitCode: 0,
+      stdout: JSON.stringify({ identities }),
+      stderr: '',
+    }));
+    const row = { harness: 'codex', status: 'online' };
+    expect(r).toEqual({
+      ok: true,
+      value: [
+        { ...row, name: 'proj-t1', lifetime: 'ephemeral', role: 'worker', task: 'T1' },
+        { ...row, name: 'proj-lead', lifetime: 'persistent', role: 'lead' },
+        { ...row, name: 'older' },
+      ],
+    });
+  });
+
   it('reads `identity list --all --json` and returns name, harness and status only', async () => {
     const seen: string[][] = [];
     let timeoutMs: number | undefined;

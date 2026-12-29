@@ -612,10 +612,12 @@ describe('T932 — orchestrate-engine integration with composeSpawnPayload', () 
         }),
       );
 
+    // A qualified address needs a host. A valid address still needs a confirmed local holder.
     it.each([
-      ['other@machine', 'E_LEAD_MAILBOX_INVALID'],
+      ['other@', 'E_LEAD_MAILBOX_INVALID'],
+      ['other@machine', 'E_LEAD_MAILBOX_UNHELD'],
       ['unheld', 'E_LEAD_MAILBOX_UNHELD'],
-    ])('T15887 rejects %s before creating a worker or touching a worktree', async (name, code) => {
+    ])('T15887 rejects %s with %s before worker or worktree creation', async (name, code) => {
       const { getTaskAccessor } = await import('@cleocode/core/internal');
       const store = await getTaskAccessor(TEST_ROOT);
       const before = await store.loadSessions();

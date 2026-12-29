@@ -7,7 +7,7 @@
  * @task T13821
  */
 
-import { chmodSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
@@ -29,8 +29,8 @@ afterEach(() => {
   rmSync(base, { recursive: true, force: true });
 });
 
-function goal(slug: string, yaml: string): void {
-  const dir = join(root, '.opencode', 'goals', slug);
+function goal(slug: string, yaml: string, store = '.opencode/goals'): void {
+  const dir = join(root, store, slug);
   mkdirSync(dir, { recursive: true });
   writeFileSync(join(dir, 'goal.yaml'), yaml);
   // A runtime-internal file CLEO must never read.
@@ -83,6 +83,61 @@ describe('goalStatus (T13821)', () => {
       { slug: 'later', title: 'Later', tasks: ['T9'] },
       { slug: 'ship-a', title: 'Ship A', tasks: ['T1', 'T2', 'T3'] },
     ]);
+  });
+
+  it('finds a .cleo draft and its live run for the primary, additional and proves-only tasks', async () => {
+    goal(
+      'ship-a',
+      'title: Current\ncleo: {tasks: [{id: T366}, {id: T364}, {id: T365}]}\ncriteria: [{proves: ["T360#AC1"]}]',
+      '.cleo/goals',
+    );
+    fakeBin(LIVE);
+    const status = (taskId: string) =>
+      goalStatus({ projectRoot: root, taskId, env: { PATH: bin } });
+    for (const taskId of ['T366', 'T364', 'T365', 'T360']) {
+      expect(await status(taskId)).toMatchObject({
+        success: true,
+        data: { goals: [{ slug: 'ship-a', title: 'Current' }], live: LIVE },
+      });
+    }
+    expect(await status('T1')).toMatchObject({ data: { goals: [], live: null } });
+    expect((await draftedGoals(root)).map((g) => g.slug)).toEqual(['later', 'ship-a']);
+  });
+
+  it('uses the configured store before legacy goals, including when pinned to the legacy store', async () => {
+    goal('ignored', 'title: Wrong store', '.cleo/goals');
+    goal('ship-a', 'title: Pinned\ncleo: {tasks: [T42]}', 'custom/goals');
+    const config = join(root, '.cleo/goal-store.json');
+    writeFileSync(config, JSON.stringify({ goalsDir: 'custom/goals' }));
+    expect(await draftedGoals(root)).toEqual([
+      { slug: 'later', title: 'Later', tasks: ['T9'] },
+      { slug: 'ship-a', title: 'Pinned', tasks: ['T42'] },
+    ]);
+    writeFileSync(config, JSON.stringify({ goalsDir: '.opencode/goals' }));
+    expect((await draftedGoals(root)).map((g) => g.slug)).toEqual(['later', 'ship-a']);
+  });
+
+  it('refuses a store outside the project', async () => {
+    mkdirSync(join(root, '.cleo'));
+    writeFileSync(join(root, '.cleo/goal-store.json'), JSON.stringify({ goalsDir: '../other' }));
+    expect(await goalStatus({ projectRoot: root })).toMatchObject({
+      success: false,
+      error: { code: 'E_VALIDATION' },
+    });
+  });
+
+  it('does not read a linked contract outside the project', async () => {
+    const dir = join(root, '.cleo/goals/linked');
+    mkdirSync(dir, { recursive: true });
+    const other = join(base, 'outside.yaml');
+    writeFileSync(other, 'title: Outside\ncleo: {tasks: [T99]}');
+    symlinkSync(other, join(dir, 'goal.yaml'));
+    expect(await draftedGoals(root)).toContainEqual({
+      slug: 'linked',
+      title: null,
+      tasks: [],
+      problem: expect.any(String),
+    });
   });
 
   it('reads the live run only through cleo-goal status --json; --task scopes it', async () => {
@@ -150,6 +205,33 @@ describe('goalStatus (T13821)', () => {
     expect(await goalStatus({ projectRoot: root, env: { PATH: bin } })).toMatchObject({
       data: { continuationWarning: expect.stringMatching(/Kimi.*ship-a.*2.*prompt/) },
     });
+  });
+
+  it('calls the continuation unproven until a first Stop has arrived (T16352)', async () => {
+    const status = async (extra: object) => {
+      fakeBin({ ...LIVE, ...extra });
+      const r = await goalStatus({ projectRoot: root, env: { PATH: bin } });
+      if (!r.success) throw new Error(r.error.message);
+      return r.data;
+    };
+    const none = (harness: string) => ({ bound: { harness, stops: 0, seen: false } });
+
+    const codex = await status(none('codex'));
+    expect(codex.continuationWarning).toMatch(/ship-a is unproven: no Stop from codex.*\/hooks/);
+    expect(codex.live?.status).toBe('running');
+    const claude = await status(none('claude'));
+    expect(claude.continuationWarning).toMatch(/ship-a is unproven: no Stop from claude/);
+    expect(claude.continuationWarning).not.toContain('/hooks');
+
+    const quiet = [
+      { bound: { harness: 'codex', stops: 1, seen: true } },
+      ...['complete', 'failed', 'aborted'].map((s) => ({ ...none('codex'), status: s })),
+      { bound: { harness: 'codex' } },
+      { bound: null },
+      {},
+    ];
+    for (const extra of quiet)
+      expect(await status(extra)).not.toHaveProperty('continuationWarning');
   });
 
   it('refuses a status schema version it does not recognise', async () => {

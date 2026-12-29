@@ -131,6 +131,14 @@ const briefingInjectCommand = defineCommand({
     const { readInjectionSection } = await import('@cleocode/core/injection');
     const { resolveInvokingCheckout } = await import('@cleocode/core/paths.js');
     const lookup = readInjectionSection(sectionName, undefined, resolveInvokingCheckout());
+    const { reference } = lookup;
+    if (reference?.via === 'unavailable') {
+      failInject(
+        `Section "${sectionName}" unavailable in CLEO-REFERENCE.md (${reference.reason}).`,
+        'Reinstall @cleocode/cleo to restore its bundled CLEO-REFERENCE.md, then retry.',
+      );
+      return;
+    }
     if (lookup.content === null) {
       const available = [...lookup.available, ...recovery.BRIEFING_RECOVERY_SECTIONS].join(', ');
       failInject(
@@ -157,7 +165,6 @@ const briefingInjectCommand = defineCommand({
       }
       output = renderForAdapter(sectionName, lookup.content, adapterName as AdapterFormat);
     }
-    const { reference } = lookup;
     if (reference?.via === 'canonical') {
       const code = 'W_AKB_REFERENCE_FALLBACK';
       const message = `Using CLEO-REFERENCE.md because the AKB read failed (${reference.reason}).`;

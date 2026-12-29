@@ -22,12 +22,14 @@ import { execFile } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { existsSync, realpathSync } from 'node:fs';
 import { homedir } from 'node:os';
-import { join, resolve } from 'node:path';
+import { basename, join, resolve } from 'node:path';
 import type {
+  AgentLifetime,
   CloudFleetAgent,
   CloudFleetHost,
   CloudFleetResult,
   LeadMailbox,
+  WorkerMailReport,
 } from '@cleocode/contracts';
 import { ExitCode } from '@cleocode/contracts/exit-codes.js';
 import type { TaskV1Meta } from '@cleocode/contracts/task-v1.js';
@@ -102,6 +104,10 @@ export interface MbxSendInput {
   replyTo?: string;
   /** Whether a response is required (`--needs-reply`). */
   needsReply?: boolean;
+  /** Create the recipient's mailbox when it does not exist yet (`--new-mailbox`, CLI only). */
+  newMailbox?: boolean;
+  /** What the created mailbox is; only for an AgentMBX that says it stores it (T16374). */
+  mailbox?: { lifetime: AgentLifetime; role: string; task?: string };
   /** Signed task/v1 metadata; supported only by the in-process signed-node transport. */
   metadata?: { task: TaskV1Meta };
   /**
@@ -202,7 +208,10 @@ export interface AgentMbxClient {
   ): Promise<MbxOutcome<MbxIdentityStatus>>;
   /** The identity a provider session holds. */
   status(session: MbxSession): Promise<MbxOutcome<MbxIdentityStatus>>;
-  /** Live holder of a registered mailbox in this project, or null. */
+  /**
+   * Live holder of a registered mailbox in this project, or null. `name` may be the
+   * full address on this machine (`name@host`); another host is a warning.
+   */
   holder(
     name: string,
     projectRoot: string,
@@ -831,23 +840,36 @@ export function createAgentMbxClient(
           ...(input.replyTo ? ['--reply-to', input.replyTo] : []),
           ...(input.needsReply ? ['--needs-reply'] : []),
           ...(input.idempotencyKey ? ['--idempotency-key', input.idempotencyKey] : []),
+          ...(input.newMailbox ? ['--new-mailbox'] : []),
+          ...(input.mailbox
+            ? [
+                MAILBOX_LIFETIME.lifetimeFlag,
+                input.mailbox.lifetime,
+                MAILBOX_LIFETIME.roleFlag,
+                input.mailbox.role,
+                ...(input.mailbox.task ? [MAILBOX_LIFETIME.taskFlag, input.mailbox.task] : []),
+              ]
+            : []),
           ...sessionArgs(input.session),
           '--json',
         ],
-        {
-          verb: 'send',
-          args: {
-            as: input.as,
-            to: input.to,
-            kind: input.kind ?? 'message',
-            subject: input.subject,
-            body: input.body,
-            ...(input.replyTo ? { reply_to: input.replyTo } : {}),
-            ...(input.needsReply ? { needs_reply: true } : {}),
-            ...(input.idempotencyKey ? { idempotency_key: input.idempotencyKey } : {}),
-            ...sessionRpcArgs(input.session),
-          },
-        },
+        // The daemon's send has no switch for a new mailbox and would refuse the recipient.
+        input.newMailbox
+          ? undefined
+          : {
+              verb: 'send',
+              args: {
+                as: input.as,
+                to: input.to,
+                kind: input.kind ?? 'message',
+                subject: input.subject,
+                body: input.body,
+                ...(input.replyTo ? { reply_to: input.replyTo } : {}),
+                ...(input.needsReply ? { needs_reply: true } : {}),
+                ...(input.idempotencyKey ? { idempotency_key: input.idempotencyKey } : {}),
+                ...sessionRpcArgs(input.session),
+              },
+            },
       );
       if (!r.ok) return r;
       const rec = asRecord(parseJson(r.value));
@@ -1190,7 +1212,8 @@ export function createAgentMbxClient(
       return r.ok ? { ok: true, value: parseIdentity(asRecord(parseJson(r.value))) } : r;
     },
     async holder(name, projectRoot, purpose) {
-      if (!MBX_NAME.test(name))
+      const { mailbox, host } = splitMailboxAddress(name);
+      if (!MBX_NAME.test(mailbox) || host === '')
         return { ok: false, warning: `invalid AgentMBX mailbox name: ${name}` };
       const project = resolve(projectRoot);
       const release = purpose === 'release';
@@ -1200,12 +1223,12 @@ export function createAgentMbxClient(
           'list',
           '--project',
           project,
-          ...(release ? ['--release-for', name] : []),
+          ...(release ? ['--release-for', mailbox] : []),
           '--json',
         ],
         {
           verb: 'identity.list',
-          args: { project, ...(release && { release_for: name }) },
+          args: { project, ...(release && { release_for: mailbox }) },
         },
       );
       if (!r.ok) return r;
@@ -1216,7 +1239,12 @@ export function createAgentMbxClient(
         warning: 'AgentMBX returned incomplete mailbox holder evidence.',
       } as const;
       if (!Array.isArray(rows) || rows.some((row) => !str(asRecord(row), 'name'))) return invalid;
-      const matches = rows.map(asRecord).filter((row) => str(row, 'name') === name);
+      if (host !== undefined && str(inventory, 'host') !== host)
+        return {
+          ok: false,
+          warning: `${name} is not on this machine (${str(inventory, 'host') || 'host unknown'})`,
+        };
+      const matches = rows.map(asRecord).filter((row) => str(row, 'name') === mailbox);
       if (!matches.length) {
         // A project filter can omit a registered identity. Never release a global match.
         if (purpose === 'release') {
@@ -1230,7 +1258,7 @@ export function createAgentMbxClient(
             !Array.isArray(identities) ||
             identities.some((item) => {
               const agent = str(asRecord(item), 'name');
-              return !agent || agent === name;
+              return !agent || agent === mailbox;
             })
           )
             return invalid;
@@ -1296,6 +1324,10 @@ export interface MbxLiveMailbox {
   harness: string;
   /** `online` while held by a live session, `idle` while its session is idle. */
   status: 'online' | 'idle';
+  /** Set when AgentMBX stores the lifetime of the mailbox, with its role and task (T16374). */
+  lifetime?: AgentLifetime;
+  role?: string;
+  task?: string;
 }
 
 /** Provider CLI names agentmbx reports that differ from the Nexus harness name. */
@@ -1316,7 +1348,8 @@ export function harnessOfMbxCli(cli: string): string {
 /**
  * Every registered, non-retired local mailbox a provider session holds
  * (`agentmbx identity list --all --json`, read-only): state `held` → online,
- * `idle` → idle. Only name, harness and status are returned; session ids,
+ * `idle` → idle. Only name, harness, status and what AgentMBX stores as its
+ * lifetime, role and task (T16374) are returned; session ids,
  * paths and descriptions are dropped. A spawned worker that claims a mailbox
  * shows here with its harness, so host presence lists it (T14884).
  *
@@ -1357,6 +1390,7 @@ export async function listLiveMailboxes(
       name,
       harness: harnessOfMbxCli(cli),
       status: state === 'held' ? 'online' : 'idle',
+      ...listedLifetime(row),
     });
   }
   return { ok: true, value };
@@ -1563,16 +1597,154 @@ export function stuckAgentsLine(agents: readonly MbxStuckAgent[]): string | null
   return `W_STUCK_AGENTS: ${agents.length} agent(s) show ${state} but look stuck: ${parts.join('; ')}. Snapshot up to 10 s old. Check each session (agentmbx diagnostics --mailbox <name>) before acting.`;
 }
 
+/** Who holds a mailbox and what waits in it, from {@link readMailboxState}. */
+export interface MailboxState {
+  /** The session holding it, or `null` when it can be claimed or does not exist. */
+  holder: Required<MbxSession> | null;
+  /** Messages nobody acknowledged, without a lone first message (a worker's start message). */
+  unread: number;
+}
+
 /**
- * The AgentMBX mailbox of the worker `orchestrate spawn` starts for a task
- * (`t123-worker`): named in its prompt and posted to the hub directory (T14884).
+ * Read one mailbox of this machine, whether or not it was ever claimed (T16364). Read-only.
+ *
+ * @param name - Mailbox name.
+ * @param runner - Process runner (default {@link runAgentMbx}).
+ * @returns Holder and unread count, or a warning when AgentMBX does not say.
+ * @task T16364
+ */
+export async function readMailboxState(
+  name: string,
+  runner?: MbxRunner,
+): Promise<MbxOutcome<MailboxState>> {
+  const r = await runnerOf(runner)(['identity', 'list', '--all', '--json']);
+  const rows = r.exitCode === 0 ? asRecord(parseJson(r.stdout))?.['identities'] : null;
+  if (!Array.isArray(rows)) return { ok: false, warning: 'AgentMBX gave no list of mailboxes.' };
+  const row = rows.map(asRecord).find((item) => str(item, 'name') === name);
+  if (!row) return { ok: true, value: { holder: null, unread: 0 } };
+  const unread = typeof row['unread'] === 'number' ? row['unread'] : 0;
+  const value = { holder: null, unread: row['messages'] === 1 ? 0 : unread };
+  if (row['claimable'] === true) return { ok: true, value };
+  const held = asRecord(row['holder']);
+  const holder = { cli: str(held, 'cli'), session: str(held, 'session_id') };
+  return holder.cli && holder.session
+    ? { ok: true, value: { ...value, holder } }
+    : { ok: false, warning: `AgentMBX does not say who holds ${name}.` };
+}
+
+/** The mailbox a worker is started with (T16360). */
+export interface WorkerMailbox {
+  /**
+   * Mailbox name. No mailbox of that name existed on this machine when it was planned, except for a
+   * persistent role and for a task whose earlier worker has ended (T16374).
+   */
+  name: string;
+  /** This machine's AgentMBX name, or `null` when AgentMBX does not say. */
+  host: string | null;
+  /** This AgentMBX stores the lifetime, role and task of a mailbox. */
+  storesLifetime?: true;
+  /** Why a persistent role cannot use its mailbox now. */
+  taken?: string;
+}
+
+/**
+ * How AgentMBX spells the lifetime, role and task of a mailbox (T16374). The only place that does:
+ * the flags of `send`, the list of lifetimes it supports, and the fields of a listed mailbox.
+ */
+const MAILBOX_LIFETIME = {
+  lifetimeFlag: '--mailbox-lifetime',
+  roleFlag: '--mailbox-role',
+  taskFlag: '--mailbox-task',
+  supported: 'mailbox_lifetimes',
+  lifetime: 'lifetime',
+  role: 'role',
+  task: 'task',
+} as const;
+
+/** The lifetime, role and task of a listed mailbox; empty when AgentMBX stores no lifetime for it. */
+function listedLifetime(
+  row: Record<string, unknown> | null,
+): { lifetime: AgentLifetime; role?: string; task?: string } | undefined {
+  const lifetime = str(row, MAILBOX_LIFETIME.lifetime);
+  if (lifetime !== 'persistent' && lifetime !== 'ephemeral') return undefined;
+  const role = str(row, MAILBOX_LIFETIME.role);
+  const task = str(row, MAILBOX_LIFETIME.task);
+  return { lifetime, ...(role ? { role } : {}), ...(task ? { task } : {}) };
+}
+
+/** A name as the part of a mailbox name, without a leading or trailing hyphen. */
+function mailboxPart(text: string): string {
+  return text
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, '-')
+    .replace(/^-+|-+$/g, '');
+}
+
+/**
+ * Name the mailbox of the worker a spawn starts for a task: `<project alias>-t123`, and
+ * `<project alias>-t123-2` for the next worker of that task. The alias is the project folder's
+ * name, as AgentMBX shows it. The number counts up while another worker still has the name; the
+ * follow-up of a worker that ended gets the same name again (T16374). Only when another project
+ * owns the name do six characters of the project id follow the alias.
+ *
+ * A persistent role is named `<project alias>-<role>` and keeps that mailbox and the mail in it
+ * from one start to the next; `taken` says when it cannot (T16374).
  *
  * @param taskId - Task id.
- * @returns A {@link MBX_NAME}, or `null` when the task id cannot form one.
+ * @param project - Project root, its portable id when it has one, the persistent role to name, and
+ *   the mailboxes CLEO saw given back by this task's ended workers.
+ * @param runner - Process runner (default {@link runAgentMbx}).
+ * @returns The mailbox, or `null` when AgentMBX gives no complete list of names.
+ * @task T16360
  */
-export function workerMailboxName(taskId: string): string | null {
-  const name = `${taskId.toLowerCase().replace(/[^a-z0-9-]+/g, '-')}-worker`.slice(0, 40);
-  return MBX_NAME.test(name) ? name : null;
+export async function planWorkerMailbox(
+  taskId: string,
+  project: { root: string; id?: string; role?: string; ended?: ReadonlySet<string> },
+  runner?: MbxRunner,
+): Promise<WorkerMailbox | null> {
+  const r = await runnerOf(runner)(['identity', 'list', '--all', '--json']);
+  const inventory = r.exitCode === 0 ? asRecord(parseJson(r.stdout)) : null;
+  const rows = inventory?.['identities'];
+  if (!Array.isArray(rows)) return null;
+  const taken = new Map(rows.map(asRecord).map((row) => [str(row, 'name'), row]));
+  if (taken.has('')) return null;
+  const alias = mailboxPart(basename(project.root)) || 'project';
+  const id = mailboxPart(
+    project.id ?? createHash('sha256').update(project.root).digest('hex'),
+  ).slice(0, 6);
+  const lifetimes = inventory?.[MAILBOX_LIFETIME.supported];
+  const found = {
+    host: str(inventory, 'host') || null,
+    ...(Array.isArray(lifetimes) &&
+    lifetimes.includes('persistent') &&
+    lifetimes.includes('ephemeral')
+      ? { storesLifetime: true as const }
+      : {}),
+  };
+  let mark = '';
+  for (let n = 1; ; n += 1) {
+    const tail = `${mark}-${project.role ?? mailboxPart(taskId)}${n > 1 ? `-${n}` : ''}`;
+    const name = `${alias.slice(0, Math.max(0, 40 - tail.length))}${tail}`;
+    if (!taken.has(name)) return MBX_NAME.test(name) ? { name, ...found } : null;
+    const row = taken.get(name) ?? null;
+    const projects = row?.['projects'];
+    if (
+      !mark &&
+      Array.isArray(projects) &&
+      projects.length > 0 &&
+      !rowInProject(row, project.root)
+    ) {
+      mark = `-${id}`;
+      n = 0;
+    } else if (project.role) {
+      if (str(row, 'role') === 'lead') return { name, ...found, taken: 'it is a lead mailbox' };
+      return row?.['claimable'] === true
+        ? { name, ...found }
+        : { name, ...found, taken: 'another session holds it' };
+    } else if (project.ended?.has(name) && row?.['claimable'] === true && row['retired'] !== true) {
+      return { name, ...found };
+    }
+  }
 }
 
 /**
@@ -1602,6 +1774,119 @@ export function leadMailboxName(projectName: string, projectId: string, epicId?:
     .slice(0, 12);
   const suffix = `${epic}-${hash}-lead`;
   return `${(slug || 'project').slice(0, 40 - suffix.length)}${suffix}`;
+}
+
+/** Split `name@host`; `host` is absent for a bare name. */
+function splitMailboxAddress(address: string): { mailbox: string; host?: string } {
+  const at = address.indexOf('@');
+  return at < 0
+    ? { mailbox: address }
+    : { mailbox: address.slice(0, at), host: address.slice(at + 1) };
+}
+
+/** What {@link workerMailReport} needs to open a worker's mailbox. */
+export interface WorkerMailStart {
+  /** Project the lead and the worker belong to. */
+  projectRoot: string;
+  /** The planned mailbox, or `null` when none could be named. */
+  mailbox: WorkerMailbox | null;
+  /** Mailbox of the live lead that sends the start message. */
+  leadMailbox?: string | null;
+  /** One key per dispatch: a repeated send opens no second mailbox and sends no second message. */
+  key: string;
+  /** The persistent role started, when it is one (T16374). */
+  role?: string;
+}
+
+/**
+ * Open a started worker's mailbox and say on its start receipt whether mail reaches it (T16360).
+ * The lead's start message creates the mailbox; nothing is claimed for the worker, which claims
+ * the name itself. The receipt names an address only after AgentMBX accepted that message.
+ *
+ * @param taskId - Task the worker runs.
+ * @param start - Planned mailbox, sender and key.
+ * @param client - AgentMBX adapter.
+ * @param retry - Backoff and sleep overrides for the send.
+ * @returns The report; never throws, so mail cannot fail a start.
+ */
+export async function workerMailReport(
+  taskId: string,
+  start: WorkerMailStart,
+  client: AgentMbxClient = createAgentMbxClient(),
+  retry?: SendRetryOptions,
+): Promise<WorkerMailReport> {
+  const { mailbox, leadMailbox } = start;
+  const note = `put it on the task: cleo update ${taskId} --note "<message>"`;
+  if (!mailbox) {
+    return (await client.available().catch(() => false))
+      ? {
+          address: null,
+          state: 'not_registered',
+          reason: 'AgentMBX gave no list of mailbox names, so the worker got no name.',
+          reach: `Reply to the first message the worker sends. Until then ${note}`,
+        }
+      : {
+          address: null,
+          state: 'unavailable',
+          reason: 'AgentMBX does not answer on this machine.',
+          reach: `No mail reaches the worker; ${note}`,
+        };
+  }
+  const lifetimeNote = mailbox.storesLifetime
+    ? {}
+    : {
+        lifetimeNote:
+          'This AgentMBX does not store the lifetime, role and task of a mailbox yet; CLEO keeps them on the worker record.',
+      };
+  const owner = start.role ? `belongs to the role ${start.role}; you hold it` : 'is yours';
+  let refusal = 'No live lead mailbox is known, so no start message was sent.';
+  if (leadMailbox) {
+    try {
+      // Loaded here: briefing and session end load this file and have no module to spare (gate 39).
+      const { TASK_ID_REGEX } = await import('@cleocode/contracts/task-id.js');
+      const { outcome } = await sendWithRetry(
+        await createProjectAgentMbxClient(start.projectRoot, client),
+        {
+          as: leadMailbox,
+          to: mailbox.name,
+          subject: `${taskId}: your mailbox`,
+          body: `This mailbox ${owner} while you work on ${taskId}. Your task is in your start text. Send questions and blockers to ${leadMailbox}.`,
+          newMailbox: true,
+          ...(mailbox.storesLifetime
+            ? {
+                mailbox: {
+                  lifetime: start.role ? ('persistent' as const) : ('ephemeral' as const),
+                  role: start.role ?? 'worker',
+                  ...(TASK_ID_REGEX.test(taskId) ? { task: taskId } : {}),
+                },
+              }
+            : {}),
+          idempotencyKey: start.key,
+        },
+        retry,
+      );
+      if (outcome.ok) {
+        const address = mailbox.host ? `${mailbox.name}@${mailbox.host}` : mailbox.name;
+        return {
+          address,
+          state: 'registered_unclaimed',
+          reason: 'Registered, not claimed yet: the worker claims this mailbox when it starts.',
+          reach: `Send to ${address}. The worker reads it once it has claimed the mailbox.`,
+          ...lifetimeNote,
+        };
+      }
+      refusal = `AgentMBX did not confirm the start message: ${outcome.warning}`;
+    } catch (error) {
+      refusal = `The start message was not sent: ${error instanceof Error ? error.message : String(error)}`;
+    }
+  }
+  return {
+    address: null,
+    state: 'not_registered',
+    reason: refusal,
+    reach: `The worker is told to claim ${mailbox.name}, which takes mail once it has. Until then ${note}`,
+    ...lifetimeNote,
+  };
 }
 
 /** Why a client-isolation guard refused a send. */
@@ -1777,30 +2062,31 @@ export async function ensureLeadMailbox(
  * environment; manual callers can name a held mailbox with `--lead-mbx`.
  *
  * @param projectRoot - Project root.
- * @param explicit - Mailbox given on the command line.
+ * @param explicit - Mailbox given on the command line: a bare name, or `name@host` for this machine.
  * @param client - AgentMBX adapter.
- * @returns A valid mailbox name, or `undefined`.
+ * @returns A valid bare mailbox name, or `undefined`.
  */
 export async function resolveLeadMailbox(
   projectRoot: string,
   explicit?: string,
   client: AgentMbxClient = createAgentMbxClient(),
 ): Promise<string | undefined> {
-  if (explicit && !MBX_NAME.test(explicit)) {
+  const given = explicit === undefined ? undefined : splitMailboxAddress(explicit);
+  if (explicit && given && (!MBX_NAME.test(given.mailbox) || given.host === '')) {
     // @sync-invariant none:input-shape explicit report destinations must be registerable mailbox names
     throw new CleoError(ExitCode.VALIDATION_ERROR, 'Invalid AgentMBX mailbox name', {
       codeName: 'E_LEAD_MAILBOX_INVALID',
-      fix: 'Use a 2–40 character lowercase mailbox name containing only letters, digits and hyphens, starting with a letter or digit.',
+      fix: 'Use a 2–40 character lowercase mailbox name containing only letters, digits and hyphens, starting with a letter or digit, or its full address on this machine (name@host).',
     });
   }
   const orchestrate = (await loadConfig(projectRoot)).orchestrate;
   const name =
-    explicit ??
+    given?.mailbox ??
     (orchestrate?.leadWorker?.v1 === true
       ? (process.env['CLEO_LEAD_MAILBOX'] ?? orchestrate.leadMailbox?.name)
       : undefined);
   if (!name || !MBX_NAME.test(name)) return undefined;
-  const holder = await client.holder(name, projectRoot);
+  const holder = await client.holder(explicit ?? name, projectRoot);
   const status = holder.ok && holder.value ? await client.status(holder.value) : null;
   if (status?.ok && status.value.name === name && status.value.state === 'bound') return name;
   const check =

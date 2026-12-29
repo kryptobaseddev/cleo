@@ -158,7 +158,8 @@ const statusCommand = defineCommand({
   args: {
     epicId: {
       type: 'positional',
-      description: 'Epic ID to scope status to (omit for overall project)',
+      description:
+        'Epic ID to scope status to (omit for overall project); a task ID lists every worker of that task, finished ones included',
       required: false,
     },
     epic: {
@@ -824,6 +825,12 @@ const spawnExecuteCommand = defineCommand({
       type: 'string',
       description: 'Route worker reports to this verified, held AgentMBX mailbox.',
     },
+    role: {
+      type: 'string',
+      description:
+        'T16374: start a persistent agent under this role name, with a mailbox it keeps, instead of a ' +
+        'worker named after the task. Leads and orchestrators only; it changes no permission.',
+    },
     adapter: {
       type: 'string',
       description: 'Explicit harness (default: verified Orca rotation, otherwise native selection)',
@@ -862,6 +869,7 @@ const spawnExecuteCommand = defineCommand({
         taskId: args.taskId,
         ...(args.adapter !== undefined ? { adapterId: args.adapter } : {}),
         ...(args['lead-mbx'] !== undefined ? { leadMbx: args['lead-mbx'] } : {}),
+        ...(args.role !== undefined ? { role: args.role } : {}),
         ...(args.base !== undefined ? { baseRef: args.base } : {}),
         ...(args.override === true
           ? {
@@ -886,6 +894,10 @@ const spawnExecuteCommand = defineCommand({
  * `--instance` it names the open record of the caller's session
  * (`CLEO_SESSION_ID`). Never fails the hook: an unknown or already-closed
  * worker reports `emitted: false`.
+ *
+ * With `--report` the running worker stores its final result on its own record
+ * (T16367); the record closes later, when its session ends. A report that proves
+ * nothing is refused.
  */
 const workerExitCommand = defineCommand({
   meta: { name: 'worker-exit', description: "Record a worker's exit and fire SubagentStop once" },
@@ -896,11 +908,38 @@ const workerExitCommand = defineCommand({
       description:
         'Completion status: complete | partial | blocked | failed (default: derived from the task)',
     },
+    report: {
+      type: 'string',
+      description:
+        "Store the calling worker's final report (the Return Format Contract block) on its own record, before it exits. Its first line names the status, so --status and --instance are refused with it",
+    },
   },
   async run({ args }) {
     const { WORKER_EXIT_STATUSES, markWorkerExited } = await import(
       '@cleocode/core/orchestrate/worker-records'
     );
+    if (typeof args.report === 'string') {
+      if (args.status !== undefined || args.instance !== undefined) {
+        cliError('--report takes neither --status nor --instance', 'E_INVALID_INPUT', {
+          fix: 'Pass only --report: its first line names the status, and it is stored for the calling worker.',
+        });
+        process.exitCode = ExitCode.VALIDATION_ERROR;
+        return;
+      }
+      const [{ checkedEnvSessionId }, { storeWorkerResult }] = await Promise.all([
+        import('@cleocode/core/store/session-store'),
+        import('@cleocode/core/orchestrate/worker-result'),
+      ]);
+      const root = getProjectRoot();
+      const stored = await storeWorkerResult(await checkedEnvSessionId(root), args.report, root);
+      if (!stored.success) {
+        cliError(stored.error.message, stored.error.code, { fix: stored.error.fix });
+        process.exitCode = stored.error.exitCode ?? ExitCode.VALIDATION_ERROR;
+        return;
+      }
+      cliOutput(stored.data, { command: 'orchestrate worker-exit' });
+      return;
+    }
     const status = WORKER_EXIT_STATUSES.find((s) => s === args.status);
     if (args.status !== undefined && status === undefined) {
       const message = `--status must be one of ${WORKER_EXIT_STATUSES.join(', ')}`;

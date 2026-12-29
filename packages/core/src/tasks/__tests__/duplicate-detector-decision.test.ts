@@ -15,7 +15,17 @@ import type { AddressInfo } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import type { Task } from '@cleocode/contracts';
-import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
+import {
+  afterAll,
+  afterEach,
+  beforeAll,
+  beforeEach,
+  describe,
+  expect,
+  it,
+  type MockInstance,
+  vi,
+} from 'vitest';
 import type { DecisionAuditEntry, DecisionAuditSink } from '../../decide/audit.js';
 import { createMemoryTokenBucket } from '../../decide/budget.js';
 import type { DecideOptions } from '../../decide/client.js';
@@ -168,6 +178,7 @@ function stubWiring(audit: DecisionAuditSink): DecideOptions {
 let projectDir: string;
 let homeDir: string;
 let previousHome: string | undefined;
+let budgetSignal: MockInstance<typeof AbortSignal.timeout> | undefined;
 
 beforeEach(() => {
   stubMode = 'fast';
@@ -180,6 +191,7 @@ beforeEach(() => {
 });
 
 afterEach(() => {
+  runBudgetClock();
   vi.unstubAllGlobals();
   if (previousHome === undefined) delete process.env['CLEO_HOME'];
   else process.env['CLEO_HOME'] = previousHome;
@@ -187,11 +199,30 @@ afterEach(() => {
   rmSync(homeDir, { recursive: true, force: true });
 });
 
+/**
+ * Stop the clocks of the decision budget. Its 300 ms are wall time: on a busy runner they can
+ * end before the request reaches the stub, and only the slow-provider test is about that.
+ */
+function stopBudgetClock(): void {
+  vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+  budgetSignal = vi
+    .spyOn(AbortSignal, 'timeout')
+    .mockImplementation(() => new AbortController().signal);
+}
+
+function runBudgetClock(): void {
+  vi.useRealTimers();
+  budgetSignal?.mockRestore();
+  budgetSignal = undefined;
+}
+
 // ---------------------------------------------------------------------------
 // Tests
 // ---------------------------------------------------------------------------
 
 describe('System One duplicate decision — configured', () => {
+  beforeEach(stopBudgetClock);
+
   it('sends ONE request with at most 3 noul questions and a bounded state', async () => {
     const audit = memoryAudit();
     await checkDuplicates(NEW_TITLE, NEW_DESCRIPTION, accessor, [], projectDir, {
@@ -274,6 +305,7 @@ describe('System One duplicate decision — configured', () => {
   });
 
   it('slow provider: falls back within the budget and audits `timeout`', async () => {
+    runBudgetClock();
     stubMode = 'slow';
     const audit = memoryAudit();
     const started = performance.now();
@@ -317,6 +349,8 @@ describe('System One duplicate decision — configured', () => {
 });
 
 describe('System One duplicate decision — shadow agreement is measurable', () => {
+  beforeEach(stopBudgetClock);
+
   it("records each candidate's Tier-3 heuristic verdict (warn/pass) and raw score", async () => {
     // Tier-1 0.894 (warn zone) and 0.796 (pass); both Tier-2 ambiguous.
     const warnPair = {
@@ -357,6 +391,8 @@ describe('System One duplicate decision — shadow agreement is measurable', () 
 });
 
 describe('System One duplicate decision — redaction before clipping', () => {
+  beforeEach(stopBudgetClock);
+
   const PAD =
     'Context: the sender posts signed payloads to customer endpoints and records every attempt. '
       .repeat(5)
