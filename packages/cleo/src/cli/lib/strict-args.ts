@@ -871,14 +871,14 @@ function collectPositionalTokens(
 }
 
 /**
- * Refuse a positional argument given to a command declared with
- * {@link rejectPositionals} (T15764). Commands not declared, and thunk or
- * promise schemas, are never judged.
+ * Refuse positionals on argument-free leaves and commands declared with
+ * {@link rejectPositionals}. Unresolved schemas are never judged.
  *
  * @param command - The resolved command definition.
  * @param rawArgs - The command's argv (after its own name).
  * @param schema - The command's `args:` schema.
  * @param commandName - Human-readable command label (e.g. `'cloud sync'`).
+ * @param noArgs - The resolved command has neither children nor arguments.
  *
  * @throws {UnexpectedArgumentError} on the first stray positional.
  *
@@ -889,9 +889,10 @@ export function assertNoPositionals(
   rawArgs: readonly string[] | undefined,
   schema: CittyArgsSchema,
   commandName: string,
+  noArgs = false,
 ): void {
   const guidance = NO_POSITIONAL_COMMANDS.get(command);
-  if (guidance === undefined || !rawArgs || rawArgs.length === 0) return;
+  if ((!noArgs && !guidance) || !rawArgs?.length) return;
   if (
     typeof schema === 'function' ||
     (typeof schema === 'object' && schema !== null && 'then' in schema)
@@ -903,6 +904,6 @@ export function assertNoPositionals(
   throw new UnexpectedArgumentError({
     argument,
     command: commandName,
-    instead: guidance.instead ?? [],
+    instead: guidance?.instead ?? [],
   });
 }

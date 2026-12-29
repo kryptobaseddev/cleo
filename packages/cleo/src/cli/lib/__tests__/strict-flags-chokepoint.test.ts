@@ -13,7 +13,7 @@
  * @task T12139
  */
 
-import { runCommand } from 'citty';
+import { type CommandDef, runCommand } from 'citty';
 import { describe, expect, it, vi } from 'vitest';
 import { assertKnownFlags, CLI_GLOBAL_FLAGS, UnknownFlagError } from '../strict-args.js';
 
@@ -103,6 +103,52 @@ describe('the chokepoint actually reaches the guard (T12139)', () => {
     expect(() => assertKnownFlags(['--definitely-not-a-flag'], thunk, 'list')).not.toThrow();
   });
 });
+
+it('refuses stray words and flags on every argument-free command before dispatch (T16614)', async () => {
+  const { COMMAND_MANIFEST } = await import('../../generated/command-manifest.js');
+  const { buildToolTree } = await import('../tool-tree.js');
+  const { lazyCommand, preflightCommand } = await import('../../lazy-command.js');
+  const renderers = await import('../../renderers/index.js');
+  const commands: Record<string, CommandDef> = { version: {} };
+  for (const entry of COMMAND_MANIFEST) commands[entry.name] = lazyCommand(entry, entry.load);
+  const { cli } = await buildToolTree();
+  const paths = cli.filter((c) => !c.subcommands.length && c.args?.length === 0).map((c) => c.path);
+  expect(paths).toContain('plan');
+  expect(paths.some((path) => path.includes(' '))).toBe(true);
+
+  const error = vi.spyOn(renderers, 'cliError').mockReturnValue(undefined);
+  const exit = vi.spyOn(process, 'exit').mockImplementation(() => {
+    throw new Error('__exit__');
+  });
+  try {
+    for (const path of [...paths, 'version']) {
+      const argv = path.split(' ');
+      await preflightCommand(commands, argv);
+      await preflightCommand(commands, [...argv, '--field', '/data']);
+      for (const [token, name] of [
+        ['stray', 'E_UNEXPECTED_ARGUMENT'],
+        ['--bogus', 'E_UNKNOWN_FLAG'],
+      ] as const) {
+        error.mockClear();
+        await expect(preflightCommand(commands, [...argv, token]), path).rejects.toThrow(
+          '__exit__',
+        );
+        expect(exit).toHaveBeenLastCalledWith(6);
+        expect(error.mock.lastCall?.[2], path).toMatchObject({
+          name,
+          fix: expect.stringContaining('cleo '),
+        });
+      }
+    }
+    for (const args of [['show', 'T4873'], ['--', 'stray'], ['-z'], ['nonsense', '--bogus']]) {
+      await expect(preflightCommand(commands, ['plan', ...args])).rejects.toThrow('__exit__');
+      expect(error.mock.lastCall?.[2]?.fix).toBe('cleo plan --help');
+    }
+  } finally {
+    exit.mockRestore();
+    error.mockRestore();
+  }
+}, 30_000);
 
 describe('lazy-command wiring (T12139)', () => {
   it('validates child flags against the resolved child schema before any hooks', async () => {

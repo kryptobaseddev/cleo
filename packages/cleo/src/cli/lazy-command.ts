@@ -53,7 +53,9 @@ async function validateCommandPath(
   const childIndex = rawArgs.findIndex((argument) => !argument.startsWith('-'));
   const childName = rawArgs[childIndex];
   const child =
-    childName && children?.[childName] ? await resolveCommandValue(children[childName]) : undefined;
+    childName && children && Object.hasOwn(children, childName)
+      ? await resolveCommandValue(children[childName])
+      : undefined;
   if (child) {
     assertKnownFlags(rawArgs.slice(0, childIndex), schema, label, { argv, offset });
     await validateCommandPath(
@@ -64,9 +66,10 @@ async function validateCommandPath(
       offset + childIndex + 1,
     );
   } else {
-    assertKnownFlags(rawArgs, schema, label, { argv, offset });
-    // T15764: a command declared with `rejectPositionals` refuses a stray word.
-    assertNoPositionals(command, rawArgs, schema, label);
+    // An omitted schema on a leaf means no arguments. Groups still own dispatch.
+    const noArgs = !Object.keys(children ?? {}).length && !Object.keys(schema ?? {}).length;
+    assertKnownFlags(rawArgs, noArgs ? {} : schema, label, { argv, offset });
+    assertNoPositionals(command, rawArgs, schema, label, noArgs);
   }
 }
 
@@ -78,7 +81,7 @@ const PREFLIGHTS = new WeakMap<CommandDef, (rawArgs: string[]) => Promise<void>>
  * startup bookkeeping (T15764): a refused invocation exits here, before the
  * project encounter, device heartbeat, presence refresh or auto-sync run. A
  * failure other than a refusal is left for the command's own dispatch to
- * report, as before. Commands that are not lazy wrappers are not checked.
+ * report, as before. Inline commands use the same validator.
  *
  * @param subCommands - The root command's subcommand map (lazy wrappers).
  * @param rawArgs - argv after `cleo`, as citty receives it.
@@ -94,8 +97,12 @@ export async function preflightCommand(
   const name = rawArgs[index];
   const wrapper =
     name !== undefined && Object.hasOwn(subCommands, name) ? subCommands[name] : undefined;
-  const preflight = wrapper ? PREFLIGHTS.get(wrapper) : undefined;
-  if (preflight) await preflight(rawArgs.slice(index + 1));
+  if (!wrapper || !name) return;
+  const args = rawArgs.slice(index + 1);
+  const preflight = PREFLIGHTS.get(wrapper);
+  if (preflight) return preflight(args);
+  const refusal = await findRefusal(wrapper, args, name);
+  if (refusal) await refuse(refusal);
 }
 
 /**
