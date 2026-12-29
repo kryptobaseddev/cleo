@@ -672,8 +672,7 @@ export function maybeEmitDescribe(
  * - --fields <list>  → field-filter middleware filters the JSON response
  * - --mvi <level>    → envelope verbosity passed to field-filter middleware
  *
- * On success: calls cliOutput(response.data, outputOpts); a health report whose
- * overall result is `error` also sets exit code 2 (T16481)
+ * On success: calls cliOutput(response.data, outputOpts)
  * On error: calls cliError(message, exitCode) + process.exit(the code it printed)
  *
  * @epic T4953
@@ -815,17 +814,6 @@ export async function dispatchFromCli(
       opts.responseMeta = response.meta;
     }
     cliOutput(response.data, opts);
-    // T16481: a health report whose overall result is an error is a failed check.
-    if (operation === 'health' && domain === 'admin' && !process.exitCode) {
-      const report: unknown = response.data;
-      if (
-        typeof report === 'object' &&
-        report !== null &&
-        'overall' in report &&
-        report.overall === 'error'
-      )
-        process.exitCode = 2;
-    }
   } else {
     // Derive exit code from the string error code when exitCode is not set
     const errorCode = response.error?.code ?? 'E_GENERAL';

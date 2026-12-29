@@ -172,7 +172,7 @@ describe.skipIf(!existsSync(CLI_DIST))('a damaged store', () => {
     );
   }, 180_000);
 
-  it('memory find and doctor exit with what they report about a project store (T16481)', () => {
+  it('memory find exits with the code it reports for a damaged project store (T16481)', () => {
     initProjects();
     destroy(projectStore());
     for (const command of ['find anything', 'memory find anything']) {
@@ -183,12 +183,6 @@ describe.skipIf(!existsSync(CLI_DIST))('a damaged store', () => {
       });
       expect(status, command).toBe(3);
     }
-
-    for (const suffix of ['', '-wal', '-shm'])
-      rmSync(projectStore('two') + suffix, { force: true });
-    const { status, envelope } = cli('doctor', 'two');
-    expect(envelope).toMatchObject({ success: true, data: { overall: 'error' } });
-    expect(status).toBe(2);
   }, 180_000);
 
   it('names the process that holds the damaged store and what to close, on every command', async () => {
