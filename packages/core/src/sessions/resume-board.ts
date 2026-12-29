@@ -965,7 +965,7 @@ function checkpointCi(
       number,
       saved: prior,
       live: 'unknown',
-      read: `gh pr view ${number} --json headRefOid,statusCheckRollup --jq '[.headRefOid, (.statusCheckRollup | map([.name // .context, .conclusion // .state // .status])[:100])]'`,
+      read: `gh pr view ${number} --json headRefOid,statusCheckRollup --jq '[.headRefOid, (.statusCheckRollup | length), (.statusCheckRollup | map([.name // .context, (if (.conclusion // "") != "" then .conclusion else .state // .status end)])[:100])]'`,
     };
   }
   // latestChecks puts every observed head in exactly one bucket.
@@ -4514,6 +4514,17 @@ async function leadResumeView(
         ? expanded
         : undefined;
     };
+    const target = uncut.prs.targetCi;
+    if (target && !view.prs.targetCi && view.omitted?.some((row) => row.section === 'holds')) {
+      // The omission warning already says how to read the holds. Retire advice stays on the board.
+      const { budget: _, ...body } = view;
+      const { read: _lookup, ...targetCi } = target;
+      const statusReason = body.statusReason?.replace(
+        `Held by a STOP or HOLD note. ${resolveLeadHolds}`,
+        'Held.',
+      );
+      view = fit({ ...body, statusReason, prs: { ...body.prs, targetCi } }) ?? view;
+    }
     if (!handoff.success && read.headChanges && !superseded) {
       const { budget: _, ...body } = view;
       view = fit({ ...body, prs: { ...body.prs, headChanges: read.headChanges } }) ?? view;

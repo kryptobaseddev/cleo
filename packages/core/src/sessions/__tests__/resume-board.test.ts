@@ -4611,9 +4611,17 @@ describe('project anchors beyond recent sessions', () => {
             const offline = await computeLeadContinuity(root, { mbx: false, prs: false });
             expect(offline?.prs).toMatchObject({
               state: 'unchecked',
-              targetCi: { live: 'unknown', read: expect.stringContaining('430') },
+              targetCi: {
+                live: 'unknown',
+                read: `gh pr view 430 --json headRefOid,statusCheckRollup --jq '[.headRefOid, (.statusCheckRollup | length), (.statusCheckRollup | map([.name // .context, (if (.conclusion // "") != "" then .conclusion else .state // .status end)])[:100])]'`,
+              },
             });
             expect(gh).toHaveBeenCalledTimes(2);
+            target.headRefOid = other;
+            expect((await view())?.prs).toMatchObject({
+              targetCi: { saved: 'pending', live: 'unknown', read: expect.stringContaining('430') },
+            });
+            target.headRefOid = head;
             note(
               'T9003',
               ...Array.from(
@@ -4632,7 +4640,11 @@ describe('project anchors beyond recent sessions', () => {
             });
             target.headRefOid = other;
             const moved = await view();
-            expect(moved?.prs).toMatchObject({
+            expect(moved?.checkpoint.pr?.state).toBe('moved');
+            expect(moved?.transferAuthorized).toBe(false);
+            expect(Buffer.byteLength(JSON.stringify(moved))).toBeLessThanOrEqual(8192);
+            expect(moved?.more.lead).toContain('session board --lead --prs');
+            expect((await live()).prCheck).toMatchObject({
               targetCi: { saved: 'pending', live: 'unknown', read: expect.stringContaining('430') },
             });
             expect(moved?.prs).not.toHaveProperty('targetCi.mergeClose');
@@ -4649,7 +4661,7 @@ describe('project anchors beyond recent sessions', () => {
             expect((await view())?.prs.targetCi?.live).toBe('unknown');
             target.commits = undefined;
             expect((await view())?.prs.targetCi?.live).toBe('unknown');
-            expect(gh).toHaveBeenCalledTimes(8);
+            expect(gh).toHaveBeenCalledTimes(10);
           } finally {
             gh.mockRestore();
           }
