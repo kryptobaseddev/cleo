@@ -23,6 +23,7 @@ import {
   openCaptureFrame,
   setCaptureEnabled,
 } from '../../store/sync/capture.js';
+import { markSyncDisabled } from '../../store/sync/disable.js';
 import { setSyncFlag } from '../../store/sync/flags.js';
 import { sealPending } from '../../store/sync/sealer.js';
 import { readCloudSyncStatus, withServerFacts } from '../nexus-cloud-status.js';
@@ -254,6 +255,16 @@ describe('cloud status sync block (T12998)', () => {
     await projectBlock();
     expect(readFileSync(dbPath).equals(before.bytes)).toBe(true);
     expect(statSync(dbPath).mtimeMs).toBe(before.mtime);
+  });
+
+  it('names who turned sync off on purpose, when and why (T16333)', async () => {
+    markSyncDisabled(await store(true), { by: 'agent-a', reason: 'large backlog' });
+    const { project } = await projectBlock();
+    expect(project?.disabled).toMatchObject({
+      by: 'agent-a',
+      sessionId: null,
+      reason: 'large backlog',
+    });
   });
 
   it('no store anywhere: no block', async () => {

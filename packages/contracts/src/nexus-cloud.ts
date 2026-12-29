@@ -802,6 +802,18 @@ export interface CloudStatusIncoming {
   readonly refusedSchema: number;
 }
 
+/** Who turned a store's sync off with `cleo sync disable`, when and why (T16333). */
+export interface CloudSyncDisabled {
+  /** When (ISO timestamp). */
+  readonly at: string;
+  /** The agent, or `null` when none was named or an older CLEO wrote the mark. */
+  readonly by: string | null;
+  /** The session it ran in, or `null` when unknown. */
+  readonly sessionId: string | null;
+  /** The reason given with `--reason`, or `null`. */
+  readonly reason: string | null;
+}
+
 export interface CloudStatusSyncStream {
   /** Which store. */
   readonly scope: 'project' | 'global';
@@ -823,6 +835,8 @@ export interface CloudStatusSyncStream {
   readonly journalInstalled: boolean;
   /** The store's sync flags. */
   readonly flags: CloudSyncFlags;
+  /** Sync was turned off here on purpose (T16333); `null` when it was not, absent from older results. */
+  readonly disabled?: CloudSyncDisabled | null;
   /** Captured changes not yet sealed into ops (`_sync_capture` live rows). */
   readonly unsealedOps: number;
   /** When the oldest unsealed change was captured (epoch ms), or `null`. */

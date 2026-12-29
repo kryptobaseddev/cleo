@@ -24,6 +24,7 @@ import {
   NEXUS_DEVICE_LIST_STATES,
   NEXUS_PRESENCE_FRESH_SECONDS,
 } from '@cleocode/contracts/nexus-cloud.js';
+import { describeSyncDisabled } from '@cleocode/core/store/sync/disable.js';
 import { emitNexusResult, failNexus, nexusApiUrlArg } from './nexus-account-cli.js';
 import { terminalSafe } from './terminal-safe.js';
 
@@ -172,6 +173,7 @@ export function syncStreamClause(st: CloudStatusSyncStream): string {
       : on.length > 0
         ? `${on.join(', ')} on`
         : 'all flags off',
+    ...(st.disabled ? [terminalSafe(describeSyncDisabled(st.disabled))] : []),
     st.unsentOps.known
       ? `${st.unsentOps.value} unsent, ${st.unsealedOps} of them unsealed`
       : `${st.unsealedOps} unsealed`,

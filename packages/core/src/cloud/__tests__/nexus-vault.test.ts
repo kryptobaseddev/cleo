@@ -6921,6 +6921,46 @@ describe('sync enable push: the genesis checkpoint (T12343 S4-1b)', () => {
       expect(JSON.stringify(await old.json())).toContain('E_STREAM_VERSION');
     });
 
+    it('T16333: a store whose sync was turned off on purpose is told so by verify, sync and pull, never to turn it on', async () => {
+      const { a, aDb } = await journalDevices(false);
+      const { b, bDb } = await restoredJoiner();
+      vi.stubEnv('CLEO_AGENT_ID', 'agent-b');
+      await on(b, async () => {
+        const { disableSyncStore } = await import('../nexus-sync-switch.js');
+        const opts = { scope: 'project', projectRoot: b.root } as const;
+        await disableSyncStore({ ...opts, reason: 'backlog under repair' });
+        // A repeat without a reason keeps the record.
+        const again = await disableSyncStore(opts);
+        expect(again.disabled).toMatchObject({ by: 'agent-b', reason: 'backlog under repair' });
+        (await storeOf(bDb))
+          .prepare(
+            `INSERT INTO _sync_inbox (stream, seq, txn_idx, replica_id, replica_seq, device_id, schema_version, txn_json, hlc, status, staged_at)
+             VALUES (?, 1, 0, 'r', 1, 'd', 1, '{}', 'h', 'staged', 'x')`,
+          )
+          .run(STREAM);
+      });
+      await on(a, async () => (await storeOf(aDb)).exec(insertTask('T3', 'from A')));
+      await sync(a);
+      const verified = await on(b, () => verifyNexusVault(vopts(b)));
+      expect(verified.verdict).toBe('behind');
+      expect(verified.syncDisabled).toMatchObject({
+        by: 'agent-b',
+        reason: 'backlog under repair',
+      });
+      const pulled = await failure(on(b, () => restoreNexusVault(vopts(b, { mode: 'pull' }))));
+      expect(pulled.code).toBe('E_NEXUS_VAULT_BEHIND');
+      const synced = await failure(
+        on(b, () => cloudSync(vopts(b, { scope: 'project', allowUnreleased: true }))),
+      );
+      expect(synced.code).toBe('E_SYNC_DISABLED');
+      for (const advice of [verified.remedy, pulled.fix, synced.fix]) {
+        expect(advice).toContain('turned off on purpose by agent-b');
+        expect(advice).toContain('a dry run without --apply');
+        expect(advice).toContain('1 received change(s) wait');
+        expect(advice).not.toContain('sync enable');
+      }
+    });
+
     it('T13867: on a journal head, a table only snapshots carry is listed but does not decide the verdict', async () => {
       const { a, aDb } = await journalDevices(false);
       await on(a, async () =>

@@ -493,6 +493,7 @@ export async function readStoreSyncStream(
     { seenTxnReport },
     { activeReplica, reconcileDue },
     { conflictCounts },
+    { readSyncDisabled },
   ] = await Promise.all([
     import('../store/sync/flags.js'),
     import('../store/sync/schema.js'),
@@ -503,6 +504,7 @@ export async function readStoreSyncStream(
     import('../store/sync/pull.js'),
     import('../store/sync/replica.js'),
     import('../store/sync/conflicts.js'),
+    import('../store/sync/disable.js'),
   ]);
   const holds = holdsReport(db, Date.now());
   const flags = readSyncFlags(db);
@@ -550,6 +552,7 @@ export async function readStoreSyncStream(
       pull: flags['sync.pull'],
       strict: flags['sync.strict'],
     },
+    disabled: readSyncDisabled(db),
     unsealedOps: backlog.live,
     oldestUnsealedAtMs: backlog.oldestAtMs,
     lastSealedSeq,
