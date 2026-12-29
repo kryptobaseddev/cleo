@@ -93,6 +93,7 @@ import {
   cutChanges,
   decisionsChangedSince,
   decisionsInForce,
+  leadDecisionRows,
   OWNER_DECISION_LABEL,
   openOwnerQuestionIds,
 } from '../tasks/owner-ask.js';
@@ -1004,6 +1005,7 @@ export interface ResumeLeadBoard
   ownerWait?: ResumeLeadCheckpointAge['ownerWait'];
   omittedFields?: string[];
   headsRead?: string;
+  decisionsRead?: string;
 }
 
 /**
@@ -1725,13 +1727,19 @@ async function readLeadBoard(
     // Without the count the page is incomplete, so it gives no cursor to confirm.
     return { ...page, recheckCursor: null };
   };
-  const board = withChanges(
+  const changed = withChanges(
     all.length
       ? await fitLeadDirectives((fit) =>
           render(fitDirectives(all, lead, fit), fit.otherBytes === 0),
         )
       : await render(),
   );
+  const board = input.decisions?.cited
+    ? fitLeadAddition(changed, leadByteLimit(0), {
+        ...changed,
+        decisionsRead: input.decisions.read,
+      })
+    : changed;
   // Bare resume fits standing directives independently, against the same sources.
   const plain = async () => (all.length ? render() : board);
   /** Add registered jobs in the bytes the finished board left, and bind its cursor to them. */
@@ -2474,6 +2482,64 @@ function leadSourceGap(
   return undefined;
 }
 
+/** Only the saved action and blockers can name decisions outside a lead's roots. */
+function leadDecisionScope(
+  anchors: ResumeProjectAnchors,
+  intent?: Pick<ResumeLeadCheckpoint, 'savedNextAction' | 'blockers'> | null,
+) {
+  const saved = intent ? [intent.savedNextAction, ...intent.blockers].join(' ') : '';
+  const roots = anchors.roots.flatMap(({ task }) => (task ? [task.id] : []));
+  const citations = [...new Set(saved.toUpperCase().match(/\bD\d{3,}\b/g) ?? [])];
+  return { roots, citations };
+}
+
+/** Page the lead's decisions without taking its seat, resuming work or reading global memory. */
+export async function readLeadDecisionPage(root: string, cursor: string) {
+  const match =
+    /^decisions\.(focus|T\d+|SG-[\w-]+|D\d+(?:,D\d+){0,19})(?:\.([1-9]\d{0,8})\.([\w-]{43}))?$/.exec(
+      cursor,
+    );
+  if (!match || cursor.length > 512) return null;
+  const scope = match[1]!;
+  const offset = Number(match[2] ?? 0);
+  await getTaskAccessor(root);
+  const db = nativeDb(root);
+  const found: AnchorEvidence = {};
+  const anchors = await readProjectAnchors(root, db, claimClockNow(), new Map(), found);
+  const byId = scope.startsWith('D');
+  const subtree = scope !== 'focus' && !byId;
+  const fallback =
+    scope === 'focus' && !found.handoff
+      ? (await readCheckpointBindings(root, Date.now(), found)).checkpoint?.intent
+      : undefined;
+  const { roots, citations } = leadDecisionScope(anchors, found.handoff ?? fallback);
+  if (subtree && !roots.includes(scope)) return null;
+  const rows = leadDecisionRows(
+    db,
+    subtree ? [scope] : byId ? [] : roots,
+    byId ? scope.split(',') : subtree ? [] : citations,
+    subtree,
+  );
+  const digest = hash('sha256', JSON.stringify([root, scope, rows]), 'base64url');
+  const at = (n: number) =>
+    `decisions.${scope}.${n}.${hash('sha256', `${digest}:${n}`, 'base64url')}`;
+  if (offset && (offset >= rows.length || cursor !== at(offset))) return null;
+  const { firstLine } = await import('./resume-lead-view.js');
+  const items = rows.slice(offset, offset + 4).map(({ text, ...row }) => ({
+    ...row,
+    text: firstLine(text, 240),
+    ...(row.status !== 'unavailable' && { read: `cleo memory decision-get ${row.id}` }),
+  }));
+  const end = offset + items.length;
+  return {
+    authority: 'evidence-only' as const,
+    count: rows.length,
+    omitted: rows.length - end,
+    items,
+    nextCursor: end < rows.length ? at(end) : null,
+  };
+}
+
 /** Read the declared roots, the incumbent and the PR queue once for both projections. */
 async function leadInputs(
   projectRoot: string,
@@ -2537,6 +2603,15 @@ async function leadInputs(
     : [];
   const notice = unboundLeadNotice(seat.incumbent);
   const rootIds = [a.source, ...a.roots].flatMap((r) => (r?.task ? [r.task.id] : []));
+  const scope = leadDecisionScope(a, found.handoff ?? bindings.checkpoint?.intent);
+  const decisions = decisionsInForce(db, scope.roots, scope.citations);
+  const changes =
+    found.handoff &&
+    decisionsChangedSince(
+      db,
+      found.savedAt ?? null,
+      [found.handoff.savedNextAction, ...found.handoff.blockers].join(' '),
+    );
   const ambiguous =
     saved && saved.sourceTaskIds[0] === continuation
       ? ambiguousDirection(
@@ -2558,17 +2633,17 @@ async function leadInputs(
     pages,
     questions,
     unmet,
-    decisions: decisionsInForce(
-      db,
-      a.roots.flatMap(({ task }) => (task ? [task.id] : [])),
-    ),
-    changes:
-      found.handoff &&
-      decisionsChangedSince(
-        db,
-        found.savedAt ?? null,
-        [found.handoff.savedNextAction, ...found.handoff.blockers].join(' '),
-      ),
+    decisions,
+    changes: decisions?.conflict
+      ? {
+          changed: changes?.changed ?? { count: 0, items: [] },
+          outdated: {
+            message: `Conflicting accepted decisions include ${decisions.conflict}. Check both sources. After confirmation, record the agreed text with --supersedes <old-id>.`,
+            fix: decisions.read,
+            details: 'decision-replaced' as const,
+          },
+        }
+      : changes,
     target,
     observation: seat.incumbent,
     notice,
@@ -4702,7 +4777,7 @@ async function addLeadFacts(
       spare,
       ...items.map((_, i) => {
         const shown = items.slice(0, items.length - i);
-        const rest = shown.length !== count;
+        const rest = decisions.cited || shown.length !== count;
         return { ...fitted, decisions: { count, items: shown, ...(rest && { read }) } };
       }),
       { ...fitted, decisions: { count, items: [], read } },

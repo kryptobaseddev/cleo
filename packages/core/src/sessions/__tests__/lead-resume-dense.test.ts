@@ -332,7 +332,7 @@ describe('long notes (T15916)', () => {
       expect(JSON.stringify(view)).not.toMatch(/\\ud[89ab]/i);
       expect(view.decisions).toMatchObject({
         count: 24,
-        read: 'cleo memory decision-find --limit 24',
+        read: 'cleo session board --lead --cursor decisions.focus',
       });
       shown.add(view.decisions?.items.length);
     }

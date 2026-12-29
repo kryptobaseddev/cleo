@@ -1098,14 +1098,14 @@ export interface ResumeLeadView extends DuplicateSessionReport, ResumeHandoffLab
   /** Open decisions across sessions. A failed read has a null count. */
   pendingQuestions?: { count: number | null; read: string };
   /**
-   * Accepted decisions of the lead's roots that are in force, newest first, at most three (T16207).
+   * Up to three current accepted decisions, checkpoint citations and replacements before roots.
    * They use spare bytes only. A failed read has a null count.
    */
   decisions?: {
     count: number | null;
     /** `read` prints a shortened text whole. */
     items: { id: string; text: string; read?: string }[];
-    /** Lists them all, when some are not in `items`. */
+    /** Pages all sources, including cited pending, withdrawn and replaced decisions. */
     read?: string;
   };
   /**
