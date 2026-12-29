@@ -58,6 +58,7 @@ import {
   ROW_IDENTITY_RECIPE,
   ROW_IDENTITY_RECIPE_KEY,
 } from '../../row-identity.js';
+import { resolveConflictKeeping } from '../apply/resolve-conflict.js';
 import {
   captureTableDef,
   dropCaptureTriggers,
@@ -178,12 +179,12 @@ async function twoDevices(): Promise<{ a: Replica; b: Replica }> {
 }
 
 /** One local write, in its own capture frame, as a command would make it. */
-function write(db: DatabaseSync, sql: string): void {
+function write(db: DatabaseSync, sql: string, actor: string | null = null): void {
   db.exec('BEGIN IMMEDIATE');
   const beforeSeq = (
     db.prepare('SELECT COALESCE(MAX(seq), 0) AS m FROM _sync_capture').get() as { m: number }
   ).m;
-  const frame = openCaptureFrame(db, 'write', null);
+  const frame = openCaptureFrame(db, 'write', actor);
   db.exec(sql);
   finishCaptureFrame(db, frame);
   db.prepare('UPDATE _sync_capture SET at_ms = ? WHERE seq > ?').run(nextClock(), beforeSeq);
@@ -490,6 +491,79 @@ describe('two devices editing one task converge (T13371)', () => {
     // A is untouched.
     const atA = planRepair(a.db, 'project', 'tasks_tasks');
     expect(atA.updates.length).toBe(0);
+  });
+});
+
+describe('evidence dropped with a refused reopen can be brought back (T16357)', () => {
+  const row = (r: Replica): unknown =>
+    r.db
+      .prepare("SELECT status, verification_json AS evidence FROM tasks_tasks WHERE id = 'T1'")
+      .get();
+  const record = (r: Replica, v: string): void =>
+    write(r.db, `UPDATE tasks_tasks SET verification_json = '{"v":"${v}"}' WHERE id = 'T1'`);
+  const complete = (r: Replica): void =>
+    write(
+      r.db,
+      `UPDATE tasks_tasks SET status = 'done', completed_at = '${new Date(nextClock()).toISOString()}',
+         pipeline_stage = 'contribution' WHERE id = 'T1'`,
+    );
+  const reopen = (r: Replica, op: string): void =>
+    write(
+      r.db,
+      "UPDATE tasks_tasks SET status = 'pending', completed_at = NULL WHERE id = 'T1'",
+      JSON.stringify({ op }),
+    );
+
+  it.each([
+    ['the value the conflict kept, the inbox row gone', 'DELETE FROM _sync_inbox'],
+    [
+      'the inbox row, for a conflict of an older release',
+      'UPDATE _sync_conflict SET incoming_json = NULL',
+    ],
+  ])('restore, --keep theirs, complete: from %s', async (_from, lose) => {
+    const { a, b } = await twoDevices();
+    const stream = fakeStream();
+    write(
+      a.db,
+      `INSERT INTO tasks_tasks (id, title, type, status, priority, uid, birth_fp)
+       VALUES ('T1', 'shared task', 'task', 'pending', 'medium', 'uid-T1', 'fp-T1')`,
+    );
+    record(a, 'first');
+    complete(a);
+    // An older release names this reopen tasks.update, which every device refuses.
+    reopen(a, 'tasks.update');
+    record(a, 'second');
+    record(a, 'third');
+    complete(a);
+    await push(a, stream);
+    await pull(a, stream);
+    await pull(b, stream);
+    for (const r of [a, b]) expect(row(r)).toEqual({ status: 'done', evidence: '{"v":"first"}' });
+    const dropped = listConflicts(a.db, { stream: STREAM }).filter(
+      (c) => c.rule === 'task.verification.frozen-on-done',
+    );
+    expect(dropped.map((c) => c.incoming)).toEqual([
+      { verification_json: '{"v":"second"}' },
+      { verification_json: '{"v":"third"}' },
+    ]);
+    a.db.exec(lose);
+    const keepLast = () =>
+      resolveConflictKeeping(
+        a.db,
+        'project',
+        dropped.at(-1)?.id ?? 0,
+        'theirs',
+        new Date(nextClock()).toISOString(),
+      );
+    expect(keepLast, 'a done task keeps its evidence').toThrow(/frozen-on-done/);
+
+    reopen(a, 'tasks.reopen');
+    expect(keepLast().written).toEqual(['verification_json']);
+    complete(a);
+    await push(a, stream);
+    await pull(a, stream);
+    await pull(b, stream);
+    for (const r of [a, b]) expect(row(r)).toEqual({ status: 'done', evidence: '{"v":"third"}' });
   });
 });
 

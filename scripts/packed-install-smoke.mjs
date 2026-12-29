@@ -12,6 +12,7 @@
  * `--toolchain-image=<image>` then reinstalls in that image, which has the
  * toolchain, and requires every dropped grammar to come back and parse.
  */
+import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
 import {
@@ -1581,6 +1582,109 @@ async function verifyPackedRuntimeInScope(app, root, env, deadlineAt) {
   return receipt;
 }
 
+/** Bound the three extra AKB artifacts and the reference pin in the existing build stamp. */
+export function packedReferenceSize(files, stamp) {
+  const allowed = [
+    'dist/akb-reference-LICENSE',
+    'dist/akb-reference-reader.mjs',
+    'dist/cleo-reference.akb',
+  ];
+  const { reference, ...plain } = JSON.parse(stamp);
+  assert.ok(reference?.digest && reference.readerDigest, 'Missing AKB build pin');
+  const stampBytes =
+    Buffer.byteLength(stamp) - Buffer.byteLength(JSON.stringify(plain, null, 2) + '\n');
+  assert.ok(stampBytes > 0, 'Invalid AKB build stamp');
+  const sizes = {};
+  for (const { path, bytes } of files) {
+    if (path === 'templates/CLEO-REFERENCE.md') continue;
+    if (allowed.includes(path)) {
+      assert.ok(!Object.hasOwn(sizes, path) && bytes > 0, 'Duplicate or empty AKB artifact');
+      sizes[path] = bytes;
+    } else if (
+      /^dist\/akb[-.]|(^|\/)(vendor|engine-file|build-reference|akb-reference|cleo-reference)([./-]|$)|\.akb$|(^|\/)reference\.js$/i.test(
+        path,
+      )
+    ) {
+      throw new Error('Unexpected AKB artifact or vendor file');
+    }
+  }
+  assert.equal(Object.keys(sizes).length, allowed.length, 'Missing AKB artifact');
+  const addedBytes = Object.values(sizes).reduce((a, b) => a + b, stampBytes);
+  assert.ok(addedBytes <= 1_000_000, 'AKB exceeds the 1,000,000 unpacked byte budget');
+  return { sizes, stampBytes, addedBytes };
+}
+
+// The ordinary smoke has already compared all installed bytes with the actual tarballs.
+async function verifyPackedReference(app, root, files, systemdControl) {
+  const installed = join(app, 'node_modules/@cleocode/core');
+  const stamp = readFileSync(join(installed, 'dist/build-provenance.json'), 'utf8');
+  const footprint = packedReferenceSize(files, stamp);
+  const vendor = join(REPO_ROOT, 'packages/core/vendor/akb');
+  const digestOf = (file) => sha256(readFileSync(file));
+  assert.equal(
+    digestOf(join(installed, 'dist/akb-reference-LICENSE')),
+    digestOf(join(vendor, 'LICENSE')),
+  );
+  assert.equal(
+    digestOf(join(installed, 'dist/akb-reference-reader.mjs')),
+    digestOf(join(vendor, 'reference.js')),
+  );
+  const buildOnly = new Set(
+    ['engine-file.mjs', 'build-reference.js', 'manifest.json'].map((name) =>
+      digestOf(join(vendor, name)),
+    ),
+  );
+  assert.ok(!files.some((file) => buildOnly.has(file.sha256)), 'Build-only AKB input was packed');
+  const binary = join(app, 'node_modules/.bin/cleo');
+  assert.equal(realpathSync(binary), join(app, 'node_modules/@cleocode/cleo/bin/cleo.js'));
+  const env = packedEnvironment(join(root, 'reference'));
+  const sandbox = { cwd: env.CLEO_ROOT, env, systemdControl, timeout: 30_000 };
+  const section = 'nexus';
+  const source = join(installed, 'templates/CLEO-REFERENCE.md');
+  const digest = digestOf(join(REPO_ROOT, 'packages/core/templates/CLEO-REFERENCE.md'));
+  assert.equal(digestOf(source), digest);
+  const scorer = new URL('./bench/akb-reference.mjs', import.meta.url).href;
+  const { referenceBodies, scoreExact } = await import(scorer);
+  const content = referenceBodies(readFileSync(source, 'utf8')).get(section);
+  assert.ok(content, 'Missing public reference section');
+  const inject = async (childEnv) => {
+    const args = [binary, 'briefing', 'inject', '--section', section];
+    const reply = JSON.parse(
+      await runPackedCommand(process.execPath, args, { ...sandbox, env: childEnv }),
+    );
+    assert.equal(reply.success, true);
+    assert.ok(!reply.meta?.warnings?.some(({ code }) => code === 'W_AKB_REFERENCE_FALLBACK'));
+    return reply.data;
+  };
+  const baseline = await inject(env);
+  const pilot = await inject({ ...env, CLEO_AKB_REFERENCE: '1' });
+  const lookup = scoreExact({ section, source, content }, digest, baseline, pilot);
+  assert.ok(
+    lookup.injectHit && lookup.akbHit,
+    'Installed CLI route, citation, source or body differs',
+  );
+  const inspect = `const { scorePackage } = await import(process.argv[1]);
+process.stdout.write(JSON.stringify(await scorePackage(process.argv[2])));`;
+  const scores = JSON.parse(
+    await runPackedCommand(
+      process.execPath,
+      ['--input-type=module', '-e', inspect, scorer, installed],
+      sandbox,
+    ),
+  );
+  assert.equal(scores.source, digest);
+  assert.equal(scores.knownKeys.injectHitRate, 1);
+  assert.equal(scores.knownKeys.akbHitRate, 1);
+  assert.ok(scores.searchAvailable, 'Installed reader is unavailable');
+  // Ranking and abstention are empirical results, separate from invalid or missing evidence.
+  for (const suite of [scores.discovery, scores.heldOut]) {
+    for (const { error } of suite.rows) {
+      if (error) assert.ok(['forbidden', 'unexpected'].includes(error), 'Invalid search result');
+    }
+  }
+  return { footprint, lookup, citation: pilot.reference.citation, scores };
+}
+
 /**
  * Pack every published workspace package, install the CLI from the tarballs and verify it.
  * @param {{installOnly?: boolean}} [options] - `installOnly` (T14629) stops after the
@@ -1956,6 +2060,15 @@ syncBuiltinESMExports();
         `[packed-smoke] Installed CLI version verified on ${process.platform}/${process.arch}${toolchainFreeImage ? ` in toolchain-free ${toolchainFreeImage}` : ''} (${version}); optional native: ${JSON.stringify(manifest.optionalNative)}; grammars: ${JSON.stringify(manifest.grammars)}; dropped: ${JSON.stringify(manifest.droppedGrammars ?? [])}; reinstall: ${JSON.stringify(manifest.reinstall ?? null)}. Evidence: ${root}`,
       );
       return;
+    }
+    if (process.env.CLEO_BUILD_AKB_REFERENCE === '1') {
+      const core = manifest.packages.find(({ name }) => name === '@cleocode/core');
+      assert.equal(core.installed, 'expected-packed-files-byte-verified');
+      manifest.reference = await verifyPackedReference(app, root, core.files, systemdControl);
+      save();
+      console.log(
+        `[packed-smoke] AKB reference bytes ${JSON.stringify(manifest.reference.footprint)}`,
+      );
     }
     manifest.runtime = await verifyPackedRuntime(app, root, env, { systemdControl });
     manifest.coverage.health = manifest.runtime.health;

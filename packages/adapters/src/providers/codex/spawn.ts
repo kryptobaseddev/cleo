@@ -48,6 +48,13 @@ import { spawnCli } from '../shared/cli-spawn.js';
 import { assertLeadToolsStrippable } from '../shared/lead-tool-strip.js';
 import { removeSpawnPromptFile, writeSpawnPromptFile } from '../shared/prompt-file.js';
 import { createSpawnExecGate, mergeSanitizedChildEnv } from '../shared/signing-env.js';
+import {
+  detachedOwnership,
+  endDetachedWorker,
+  envStrings,
+  trackedWorkerCommand,
+  trackedWorkerInstanceId,
+} from '../shared/tracked-worker.js';
 
 /** A bare TOML table header `[mcp_servers.<name>]` in Codex's config. */
 const CODEX_MCP_TABLE = /^[ \t]*\[[ \t]*mcp_servers\.([A-Za-z0-9_-]+)[ \t]*\][ \t]*(?:#.*)?$/gm;
@@ -213,7 +220,9 @@ export class CodexSpawnProvider implements AdapterSpawnProvider {
    */
   async spawn(context: SpawnContext): Promise<SpawnResult> {
     assertLeadToolsStrippable('codex', this.leadToolStrip, context);
-    const instanceId = `codex-${Date.now()}-${Math.random().toString(36).substring(2, 9)}`;
+    const trackedId = trackedWorkerInstanceId(context.options);
+    const instanceId =
+      trackedId ?? `codex-${Date.now()}-${Math.random().toString(36).substring(2, 9)}`;
     const startTime = new Date().toISOString();
     let tmpFile: string | undefined;
 
@@ -236,24 +245,22 @@ export class CodexSpawnProvider implements AdapterSpawnProvider {
 
       // T15065: a worker starts only the MCP servers its profile names, read
       // from the config the worker's own environment points at.
-      const optionsEnv: Record<string, string> = {};
-      const rawEnv = context.options?.env;
-      if (typeof rawEnv === 'object' && rawEnv !== null) {
-        for (const [key, value] of Object.entries(rawEnv)) {
-          if (typeof value === 'string') optionsEnv[key] = value;
-        }
-      }
-      const workerEnv = mergeSanitizedChildEnv(process.env, optionsEnv);
+      const workerEnv = mergeSanitizedChildEnv(process.env, envStrings(context.options));
       const workerMcp = context.workerMcpServers
         ? codexWorkerMcp(context.workerMcpServers, workerEnv)
         : undefined;
       // --full-auto: non-interactive batch mode (auto-approve all actions)
-      const args = [...(workerMcp?.args ?? []), '--full-auto', tmpFile];
+      const run = trackedWorkerCommand(
+        'codex',
+        [...(workerMcp?.args ?? []), '--full-auto', tmpFile],
+        trackedId,
+        workerEnv,
+      );
       const spawnOpts: SpawnOptions = {
         detached: true,
         stdio: 'ignore',
         // T15383: always pass the sanitized environment so parent signing
-        // secrets are never inherited even when optionsEnv is empty.
+        // secrets are never inherited even when options.env is empty.
         env: workerEnv,
       };
 
@@ -265,14 +272,16 @@ export class CodexSpawnProvider implements AdapterSpawnProvider {
       // bound on the signing broker before `codex` runs; kill and fail on error.
       const execGate =
         context.onProcessStarted && process.platform !== 'win32'
-          ? createSpawnExecGate('codex', args, context.scratch)
+          ? createSpawnExecGate(run.command, run.args, context.scratch)
           : null;
       let child: ReturnType<typeof spawnCli> | undefined;
       let gateReleased = false;
       try {
         child = execGate
           ? spawnCli(execGate.command, execGate.args, spawnOpts)
-          : spawnCli('codex', args, spawnOpts);
+          : spawnCli(run.command, run.args, spawnOpts);
+        // A missing CLI is reported below; without a listener the event would end this process.
+        child.on('error', () => undefined);
         child.unref();
 
         if (child.pid === undefined) {
@@ -329,6 +338,7 @@ export class CodexSpawnProvider implements AdapterSpawnProvider {
         providerId: 'codex',
         status: 'running',
         startTime,
+        ownership: detachedOwnership(child.pid),
         ...(workerMcp ? { workerMcp: workerMcp.report } : {}),
       };
     } catch (error) {
@@ -382,7 +392,7 @@ export class CodexSpawnProvider implements AdapterSpawnProvider {
   /**
    * Terminate a running spawn by instance ID.
    *
-   * Sends SIGTERM to the tracked process. If the process is not found
+   * Sends SIGTERM to the worker's process group. If the process is not found
    * or has already exited, this is a no-op.
    *
    * @param instanceId - ID of the spawn instance to terminate
@@ -391,11 +401,7 @@ export class CodexSpawnProvider implements AdapterSpawnProvider {
     const tracked = this.processMap.get(instanceId);
     if (!tracked) return;
 
-    try {
-      process.kill(tracked.pid, 'SIGTERM');
-    } catch {
-      // Process may have already exited
-    }
+    endDetachedWorker(tracked.pid);
     this.processMap.delete(instanceId);
   }
 }

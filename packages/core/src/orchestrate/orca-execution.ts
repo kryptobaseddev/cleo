@@ -47,6 +47,7 @@ import {
   recordWorkerReport,
   recordWorkerReportDelivery,
   settleOrcaWorkerResource,
+  settleWorkerMailbox,
   updateWorkerExecution,
   type WorkerRecord,
 } from './worker-records.js';
@@ -112,6 +113,7 @@ export async function launchOrcaWorker(
       pgid: null,
       worktree: launch.worktreePath,
       leadMailbox: launch.leadMailbox,
+      mailbox: launch.mailbox,
       sessionId: launch.workerSessionId,
       execution,
     },
@@ -157,6 +159,7 @@ export async function observeOrcaWorker(
   );
   const settled = await settleOrcaWorkerResource(observed, cwd);
   await retireSettledOrcaWorkerSession(settled, cwd);
+  await settleWorkerMailbox(settled, cwd);
   return settled;
 }
 

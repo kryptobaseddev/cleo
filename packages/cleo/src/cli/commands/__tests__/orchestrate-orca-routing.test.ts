@@ -136,6 +136,10 @@ vi.mock('../../../../../core/src/orchestrate/agentmbx.js', async (importOriginal
     createAgentMbxClient: () => client,
     resolveLeadMailbox: (root: string, explicit?: string) =>
       actual.resolveLeadMailbox(root, explicit, client),
+    planWorkerMailbox: (...[task, project]: Parameters<typeof actual.planWorkerMailbox>) =>
+      actual.planWorkerMailbox(task, { ...project, root: '/work/fixture-app' }, runMbxFixture),
+    workerMailReport: (...[task, start]: Parameters<typeof actual.workerMailReport>) =>
+      actual.workerMailReport(task, start, client),
   };
 });
 vi.mock('../../../../../core/src/orchestration/spawn.js', async (original) => ({
@@ -352,14 +356,32 @@ describe('Orca AC1 routing across product worker entry points', () => {
       leadMbx: 'fixture-lead',
       tier,
     });
-    expect(result).toMatchObject({ success: true, data: { backend: 'orca' } });
+    expect(result).toMatchObject({
+      success: true,
+      // T16360: the lead's start message opened the mailbox; the worker still has to claim it.
+      data: {
+        backend: 'orca',
+        workerMail: {
+          address: 'fixture-app-t001@fixture-host',
+          state: 'registered_unclaimed',
+        },
+      },
+    });
     const [record] = await listWorkerRecords(env.tempDir);
     expect(record?.leadMailbox).toBe('fixture-lead');
+    expect(record?.mailbox).toBe('fixture-app-t001');
+    expect(record?.execution?.launch.prompt).toContain('claim exactly `fixture-app-t001`');
+    expect(record?.execution?.launch.prompt).toContain('cleo orchestrate worker-exit --report');
     expect(record?.execution?.launch.prompt).toContain(
       tier === 0
         ? '**Report to your lead:** `mbx_send` to `fixture-lead`'
         : "Your lead's mailbox: `fixture-lead`",
     );
+    // T16351: the text Orca hands over names the route for questions, and keeps the report bridge.
+    expect(record?.execution?.launch.prompt).toContain(
+      "never through Orca's messages. Send them with `mbx_send` to `fixture-lead`.",
+    );
+    expect(record?.execution?.launch.prompt).toContain('worker_done --report-path');
     expect(starts()[0]?.[3]).toBe(record?.execution?.launch.prompt);
   });
 
@@ -403,12 +425,16 @@ describe('Orca AC1 routing across product worker entry points', () => {
       taskId: 'T001',
       tier: 0,
     });
-    expect(result).toMatchObject({ success: true, data: { backend: 'orca' } });
+    expect(result).toMatchObject({
+      success: true,
+      data: { backend: 'orca', workerMail: { address: null, state: 'not_registered' } },
+    });
     const [record] = await listWorkerRecords(env.tempDir);
     expect(record?.leadMailbox).toBeNull();
     expect(starts()).toHaveLength(1);
     expect(starts()[0]?.[3]).toBe(record?.execution?.launch.prompt);
     expect(starts()[0]?.[3]).not.toContain('**Report to your lead:**');
+    expect(starts()[0]?.[3]).toContain('Without a lead address, put them on the task');
     expect(starts()[0]?.[3]).not.toContain('## Agent Coordination (AgentMBX)');
   });
 

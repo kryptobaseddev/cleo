@@ -49,6 +49,33 @@ describe('docs dispatch — slug/type/project (T9636/T9637/T9638)', () => {
   // T9636 — slug
   // ────────────────────────────────────────────────────────────────────────
 
+  it('searches owner content and refuses project selection outside the CLI', async () => {
+    const handler = new DocsHandler();
+    await writeFile(fixtureA, 'Cinnamon orchard\n' + 'ripe pears '.repeat(100));
+    await writeFile(fixtureB, 'Other cinnamon orchard');
+    expect(
+      (await handler.mutate('add', { ownerId: 'T100', file: fixtureA, slug: 'fruit-guide' }))
+        .success,
+    ).toBe(true);
+    expect(
+      (await handler.mutate('add', { ownerId: 'T101', file: fixtureB, slug: 'other-guide' }))
+        .success,
+    ).toBe(true);
+    for (const query of ['cinnamon', 'Cinnamon orchard', 'fruit-guide']) {
+      const response = await handler.query('search', { ownerId: 'T100', query }, 'cli');
+      expect(response).toMatchObject({
+        success: true,
+        data: { totalDocs: 1, hits: [{ slug: 'fruit-guide', ownerId: 'T100' }] },
+      });
+    }
+    expect(
+      (await handler.query('search', { query: 'fruit-guide', project: 'orchard' })).success,
+    ).toBe(false);
+    expect(
+      (await handler.query('search', { query: 'cinnamon', ownerId: '  ' }, 'cli')).success,
+    ).toBe(false);
+  });
+
   it('docs.add --slug stores the slug and surfaces it on the result', async () => {
     const handler = new DocsHandler();
 

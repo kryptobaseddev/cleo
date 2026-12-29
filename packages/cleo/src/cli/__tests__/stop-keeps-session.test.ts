@@ -445,6 +445,19 @@ describe('a turn end keeps the bound session (T13962)', () => {
     };
     expect(await notices()).toEqual([undefined, undefined, undefined]);
 
+    // T16216: an MCP read must carry its own notice without queuing paths for the next caller.
+    const { SessionHandler } = await import('../../dispatch/domains/session.js');
+    const handler = new SessionHandler();
+    const mcpWarnings = async (params: Record<string, boolean>) => {
+      drainWarnings();
+      const reply = await handler.query('board', params, 'mcp');
+      expect(reply.success).toBe(true);
+      expect(drainWarnings()?.some((w) => w.code === 'W_UNSAVED_WORK')).not.toBe(true);
+      return reply.meta.warnings;
+    };
+    const resume = { resume: true, mbx: false, prs: false };
+    expect(await mcpWarnings(resume)).toBeUndefined();
+
     await writeFile(join(project, 'base.txt'), 'changed');
     await writeFile(join(tree, 'new.txt'), 'new');
     git(tree, 'commit', '-q', '--allow-empty', '-m', 'local');
@@ -454,6 +467,16 @@ describe('a turn end keeps the bound session (T13962)', () => {
       );
       expect(notice).toContain('cleo doctor worktrees');
       expect(notice).not.toContain('new.txt');
+    }
+
+    for (const params of [resume, { lead: true }, { lead: true, crashCheckpoint: true }] as const) {
+      expect(await mcpWarnings(params)).toEqual([
+        {
+          code: 'W_UNSAVED_WORK',
+          message:
+            'Work in 2 of 2 checkouts exists only on this machine. Run cleo doctor worktrees.',
+        },
+      ]);
     }
 
     // A large store blocks this process for longer than Git may take (T16024).
@@ -489,15 +512,26 @@ describe('a turn end keeps the bound session (T13962)', () => {
     }
 
     // A machine short of memory runs Git slowly. The first read after a crash must still count.
-    const realGit = execFileSync('/usr/bin/which', ['git'], { encoding: 'utf8' }).trim();
     const slow = join(home, 'slow');
     await mkdir(slow);
-    await writeFile(join(slow, 'git'), `#!/bin/sh\n/bin/sleep 0.25\nexec ${realGit} "$@"\n`, {
-      mode: 0o700,
-    });
+    // Drop only this delay wrapper so a Git shim cannot delegate back into it.
+    await writeFile(
+      join(slow, 'git'),
+      `#!/bin/sh\n/bin/sleep 0.25\nPATH="\${PATH#*:}" exec git "$@"\n`,
+      {
+        mode: 0o700,
+      },
+    );
     vi.stubEnv('PATH', `${slow}:${process.env['PATH']}`);
     for (const notice of await notices())
       expect(notice).toMatch(/: 1 changed, .*: 1 untracked, 1 /);
+    // Five sequential Git calls at 250 ms each exceed the shared MCP budget.
+    expect(await mcpWarnings(resume)).toMatchObject([
+      {
+        code: 'W_UNSAVED_WORK',
+        message: expect.stringContaining('2 of 2 checkouts were not fully checked'),
+      },
+    ]);
     vi.stubEnv('PATH', process.env['PATH']?.slice(slow.length + 1));
 
     // The checkout of a saved task may hold the dead lead's work, so say which one is unreadable.
@@ -524,6 +558,13 @@ describe('a turn end keeps the bound session (T13962)', () => {
       expect(notice).toMatch(
         new RegExp(`1 of 3 checkouts were not fully checked, among them \\S*${added.task.id} `),
       );
+    expect(await mcpWarnings(resume)).toEqual([
+      {
+        code: 'W_UNSAVED_WORK',
+        message:
+          'Work in 2 of 3 checkouts exists only on this machine. 1 of 3 checkouts were not fully checked. Run cleo doctor worktrees.',
+      },
+    ]);
     await writeFile(join(damaged, '.git'), link);
 
     git(project, 'checkout', '--', 'base.txt');

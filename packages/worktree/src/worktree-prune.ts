@@ -26,7 +26,7 @@ import { execFileSync } from 'node:child_process';
 import { existsSync, readdirSync, statSync } from 'node:fs';
 import { join } from 'node:path';
 import type { PruneWorktreesOptions, PruneWorktreesResult } from '@cleocode/contracts';
-import { boundedExecOptions } from '@cleocode/paths';
+import { boundedExecOptions, worktreeRemovalHeld } from '@cleocode/paths';
 import { getGitRoot, gitSilent } from './git.js';
 import { pruneWorktrees as napiPrune } from './napi-binding.js';
 import { computeProjectHash, resolveWorktreeRootForHash } from './paths.js';
@@ -61,7 +61,11 @@ export function pruneWorktrees(options: PruneWorktreesOptions): PruneWorktreesRe
   const removed: string[] = [];
   const quarantined: string[] = [];
   const errors: Array<{ path: string; reason: string }> = [];
-  const gitPruneRan = gitPrune ? runGitPruneAdminCleanup(gitRoot) : false;
+  // T16400: a folder on a disconnected drive looks gone; a held project keeps its entry.
+  const gitPruneRan =
+    gitPrune && worktreeRemovalHeld(projectRoot) === null
+      ? runGitPruneAdminCleanup(gitRoot)
+      : false;
   if ((preserveTaskIds === undefined && idleDays === undefined) || !existsSync(worktreeRoot)) {
     return {
       removed: 0,

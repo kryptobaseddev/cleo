@@ -1,5 +1,153 @@
 # Changelog
 
+## [2026.12.25] (2026-12-29)
+
+### What is new
+
+- **A reopened task stays open on every computer.** A finished task that you opened again with `cleo update <id> --status pending` went back to done at the next sync, and proof recorded before the second completion was lost. The same happened to a finished epic that got a new or moved subtask, or was repaired by `cleo doctor type-matrix`. Now every computer takes the reopening.
+- **A sync conflict keeps the value that was not taken.** You can still choose it later, also after a cloud restore.
+- **A backup says what is missing.** When a database or a settings file could not be copied, the backup keeps the original error. `cleo restore backup --id <id>` and its `--dry-run` name each missing part and end with `E_RESTORE_PARTIAL`. A missing database stops the restore before anything changes. When only a settings file is missing, the database is restored and your present settings file stays.
+- **A busy computer no longer makes its agents look stale in Cleo Nexus.** The listener waits up to 10 seconds for the local mailbox list, tries again after a minute, and logs the real cause.
+- **A server started with `cleo run --class server` keeps running** when its agent moves on to another task or its claim runs out. It ends when its session ends, its task is closed, or another session takes the task, and the note says which.
+- **Tasks of a change that lands inside a joint branch close by themselves,** with their own verdicts and the green tests of the joint pull request. A green draft run no longer counts as the required test.
+
+### Before you install
+
+- **Update every computer of a project before you go on syncing it.** Until all of them run this release, reopen a finished task with `cleo restore task <id>`, not with `cleo update <id> --status pending`. Do the same for a finished parent before you add or move a task under it.
+- Run `cleo backup add` in each project. The backup is your way back.
+- Stop running agents on every computer.
+
+### Everyone
+
+- Install with `npm install -g @cleocode/cleo`, then run `cleo upgrade` once in every project. Then start your agents again, and restart a Cleo Nexus listener if you run one.
+- To bring back proof that a sync removed, on one computer: `cleo restore task <id>`, then `cleo cloud conflicts resolve <conflict> --keep theirs` for the newest conflict about the proof of that task, then complete it again, with every parent the restore reopened.
+- The earlier advice still applies: do not link a second computer to the same Cleo Nexus project yet, do not restore a project on a second computer while it has unsent changes, and do not sync a project with a very large backlog yet.
+
+### Known
+
+- `cleo safestop --handoff "<text>"` without `--reason` ends without an error but stores nothing. Write `cleo safestop --reason "<why>" --handoff "<text>"`. The next release corrects this.
+- A full resume overview of a lead with many instructions can be slightly larger than its limit of 8192 bytes. The next release corrects this too.
+- A backup does not yet hold the two history logs of the documents and the folder `.cleo/modernize`. Do not delete them.
+
+### Added
+
+- A remote run that fits into the time left starts before one that does not, and can state its time limit _(provenance: [T16321](https://github.com/kryptobaseddev/cleo/search?q=T16321&type=commits))_
+- A PR that lands inside a joint branch closes its tasks with its own verdicts and the joint PR's green CI, and a green draft run no longer counts as the required CI check. _(provenance: [T16335](https://github.com/kryptobaseddev/cleo/search?q=T16335&type=commits), [T16362](https://github.com/kryptobaseddev/cleo/search?q=T16362&type=commits))_
+
+### Fixed
+
+- Refuse incomplete store backups before changing the live store, Docs or configuration _(provenance: [T13755](https://github.com/kryptobaseddev/cleo/search?q=T13755&type=commits))_
+- A supervised server keeps running when its session claims another task or its claim lease expires, and a stop names what happened _(provenance: [T16320](https://github.com/kryptobaseddev/cleo/search?q=T16320&type=commits))_
+- A reopened task stays open after a sync, and its new evidence is kept _(provenance: [T16357](https://github.com/kryptobaseddev/cleo/search?q=T16357&type=commits))_
+- A killed test run no longer leaves start-race fixture processes running for hours, and the next run removes its sandbox. _(provenance: [T16384](https://github.com/kryptobaseddev/cleo/search?q=T16384&type=commits))_
+- The lead notice test accepts a notice that comes one command later, as on a busy runner. _(provenance: [T16393](https://github.com/kryptobaseddev/cleo/search?q=T16393&type=commits))_
+- The cloud listener waits up to 10 seconds for the local AgentMBX mailbox list instead of 3, tries again after a minute when that read fails, and logs the real cause (list-agents-timeout, list-agents-missing or list-agents-failed), so a busy computer no longer makes its agents look stale in Cleo Nexus. _(provenance: [T16395](https://github.com/kryptobaseddev/cleo/search?q=T16395&type=commits))_
+
+## [2026.12.24] (2026-12-29)
+
+### What is new
+
+- **After a restart, an agent gets its own session back without help.** A lead that is still running, or any agent that holds its own AgentMBX mailbox, can write in its session again at once, also in a session from an older version. A helper that was only given the lead's name and session id can no longer become the lead when the lead's program has ended.
+- **You can restore a cloud backup when all your earlier devices are signed out.** `cleo cloud restore` names each signed-out device that wrote part of the backup and asks once if you accept what it wrote. After the restore it also fetches the changes that are newer than the backup. If something is still missing, it says that the copy is not current and what to run.
+- **Sync keeps all criteria of a task.** When two computers each added a subtask to the same task, the task's text named only one of them, and a later `cleo req add` could delete the other one everywhere. The text now names every criterion again after a sync.
+- **The journal repair finishes.** `cleo doctor sync-journal --repair` could leave a table marked as damaged, and the project could then not make its first cloud backup. It now corrects the counter, clears the mark and shows both values. A row that was removed before it was sent no longer stops a restored computer from joining.
+- **You can see who made a worktree or branch.** `cleo worktree list --unexplained` lists those with no known maker or task. A worktree made by hand is now called `manual`; before, it was shown as made by CLEO.
+- **You can stop every automatic cleanup.** With `cleo config set worktree.holdRemoval true --type boolean` nothing removes a worktree or its branch by itself; only `cleo worktree destroy` does. Add `--scope global` for all projects. Older versions ignore this setting.
+- **Notes at the end of a session are kept.** `cleo safestop --handoff "<text>"` now stores its text; before, it only printed it. When `cleo session end` is killed halfway, the next briefing still shows its note, marked as recovered.
+- **Resuming a lead shows more of what counts:** the decisions its checkpoint names and what replaced them, the newest project lesson when there is room, and newer project notes when the saved plan is out of date. A lead that AgentMBX cannot see at the moment reads "unverified" instead of "stale".
+- **A learning can name its document.** `cleo memory store --type learning --doc <name>` links the two. Entries stored in Studio now get the same links and checks as on the command line.
+- **`cleo docs remove` also removes the links** between the document and its owner. An update of a document that is not text now keeps a record of the version it replaced.
+- **Agents can read the state of a task tree** with `cleo workgraph rollup`, `frontier` and `completion`, and with the matching MCP tools, which failed before.
+- **A refused `--severity` says what to do:** leave it out and use `--priority`.
+- **`cleo session end` works in a sandbox** where AgentMBX cannot check the agent's own program. The mailbox stays held, and a warning names the call that gives it up.
+
+- **Fewer copies of the project store.** A session end no longer makes a full copy when a sound one from the last hour exists. Copies before an upgrade, repair or migration, and those you make yourself, are always made. CLEO keeps the last three copies and one per day for seven days, within the size limit. Change the hour with `backup.autoMinAgeMinutes`; `0` turns the rule off. The newest copy can therefore be up to an hour older than your last change.
+- **`cleo cloud sync` warns** when received changes wait or conflicts are open. Before, it only said "synced". The exit code stays the same.
+- **`cleo cloud status` no longer counts received changes as unsent.** Right after a restore it could show more than a hundred.
+- **Sync that you turned off stays off.** `cleo sync disable --reason "<text>"` records who, when and why. CLEO shows this and no longer advises you to turn sync on again.
+- **`cleo doctor` no longer reports damage** only because an agent writes to the project store at the same time. If the writing does not stop, it asks you to try again.
+- **The document search finds more.** `cleo docs query "<words>" --owner <task>` now searches the text of the documents, not only their names. With `--project <name>` you search another project on this computer.
+- **A helper that ends its session leaves the lead's mailbox alone.**
+- **Projects without a remote** get advice that fits: merge and review locally, instead of a push or a pull request.
+- **The note about a stopped server** names the job, the reason and the log, not the command. Notes already written stay as they are.
+- **A warning about unsaved work** now reaches the agent that asked, also over MCP, and without local paths.
+
+### Before you install
+
+- **Update every computer of a project before you go on syncing it.** A computer with an older version can still delete a criterion that another one added.
+- Run `cleo backup add` in each project. The backup is your way back.
+- Stop running agents on every computer.
+
+### Everyone
+
+- Install with `npm install -g @cleocode/cleo`, then run `cleo upgrade` once in every project. This also installs the new Git hook that records worktrees. Then start your agents again.
+- The advice of 2026.12.23 still applies: do not link a second computer to the same Cleo Nexus project yet, and do not sync a project with a very large backlog yet.
+- A task whose text already misses a criterion is corrected when a sync next changes it, or at the next `cleo req` command, not at once.
+
+### Only if you run lead agents
+
+- If you restart a named agent in a new conversation, it can be refused once with `E_SESSION_UNBOUND`. Nothing is lost. Run `cleo session resume <id>` once in that conversation; the message names the command.
+- That resume is refused while another running conversation holds the agent's mailbox, or while AgentMBX does not answer. End the other one, or try again.
+
+### Known limits
+
+- **Reopen a finished task with `cleo restore task <id>`**, not with `cleo update <id> --status pending`. In a synced project the second way can set the task back to done, and newer evidence is lost with it. The same can happen to a finished parent when you add or move a task under it: reopen the parent first. This will be fixed in a later release.
+- When you accept a signed-out device in a restore, everything it wrote until then counts as yours. A device that may use only some projects cannot accept one. In a project shared with other people the restore can stop and name a device; nothing is changed then.
+- `cleo worktree list --unexplained` shows a branch made with `git branch <name>` as "maker unknown", because Git runs no hook for it.
+- The note of a session end that was killed is not recovered when `cleo session end --stale`, `cleo session gc` or the 7-day cleanup closes that session.
+
+### Only if you build CLEO yourself
+
+- `scripts/remote/run` runs tests, type checks and builds of one commit on another machine. The guide is `docs/guide/remote-test-runs.md`. A project that sets `testing.remoteCommand` has its workers run heavy work there first.
+- A stable release reuses the build of a test version of the same commit that passed its checks. A failed run on main stops itself, so the next one starts sooner.
+
+### Added
+
+- cleo memory store takes --doc, so a learning or pattern is linked to the document it came from _(provenance: [T16179](https://github.com/kryptobaseddev/cleo/search?q=T16179&type=commits))_
+- Tests, type checks and builds of an exact commit can run on a remote host instead of the development machine _(provenance: [T16289](https://github.com/kryptobaseddev/cleo/search?q=T16289&type=commits))_
+- CLEO records who made every worktree and branch, and cleo worktree list --unexplained shows the ones nobody accounts for. _(provenance: [T16296](https://github.com/kryptobaseddev/cleo/search?q=T16296&type=commits), [T16290](https://github.com/kryptobaseddev/cleo/search?q=T16290&type=commits))_
+
+### Changed
+
+- Check lead resume and session continuity with the optional AKB settings on and off _(provenance: [T16233](https://github.com/kryptobaseddev/cleo/search?q=T16233&type=commits))_
+- Check elapsed time for the first lead briefing and for both initial and repeat lead board and resume reads in the CLI startup gate. _(provenance: [T16248](https://github.com/kryptobaseddev/cleo/search?q=T16248&type=commits))_
+- A stable release takes the build of a proven canary of the same commit instead of building again _(provenance: [T16253](https://github.com/kryptobaseddev/cleo/search?q=T16253&type=commits))_
+- A failed main CI run ends itself, and a leftover release branch no longer fails the version PR _(provenance: [T16270](https://github.com/kryptobaseddev/cleo/search?q=T16270&type=commits))_
+- Project briefings select the latest five eligible accepted decisions directly in the store, avoiding a read of every decision on large projects. _(provenance: [T16319](https://github.com/kryptobaseddev/cleo/search?q=T16319&type=commits))_
+
+### Fixed
+
+- Point a refused legacy handoff to newer project notes before choosing a PR. _(provenance: [T16283](https://github.com/kryptobaseddev/cleo/search?q=T16283&type=commits))_
+- In a git repository without a remote, CLEO names the local merge and review instead of a PR or a push. _(provenance: [T15353](https://github.com/kryptobaseddev/cleo/search?q=T15353&type=commits))_
+- cleo doctor sync-journal --repair finishes, and a removed row no longer comes back through an old upload _(provenance: [T15709](https://github.com/kryptobaseddev/cleo/search?q=T15709&type=commits))_
+- Distinguish a changing store from damage during read-only doctor checks. _(provenance: [T15982](https://github.com/kryptobaseddev/cleo/search?q=T15982&type=commits))_
+- The stop notice of a supervised server names the job, not its command line _(provenance: [T16040](https://github.com/kryptobaseddev/cleo/search?q=T16040&type=commits))_
+- docs remove now takes the owner's links to the document out of the graph, and updates of binary documents record the version they replaced _(provenance: [T16080](https://github.com/kryptobaseddev/cleo/search?q=T16080&type=commits))_
+- A refused --severity now says what to do instead _(provenance: [T16145](https://github.com/kryptobaseddev/cleo/search?q=T16145&type=commits))_
+- Studio stores and verifies memory entries as the command line does, and a repeated decision is linked to the task it names _(provenance: [T16184](https://github.com/kryptobaseddev/cleo/search?q=T16184&type=commits))_
+- cleo session end no longer refuses when AgentMBX names this very conversation as the mailbox holder but cannot verify its process, as in a sandbox. The session ends, the mailbox stays untouched, and a warning names the command that gives it up. _(provenance: [T16186](https://github.com/kryptobaseddev/cleo/search?q=T16186&type=commits))_
+- After a sync a task's acceptance text names every criterion the task has _(provenance: [T16188](https://github.com/kryptobaseddev/cleo/search?q=T16188&type=commits))_
+- When AgentMBX lost sight of the lead but still keeps its lease, cleo resume, the lead board and the startup hook now say the seat is unverified, with the reason and the time it was last confirmed, instead of stale. An unverified seat is neither proof that the lead runs nor a free seat. A lead that is truly stale still reads stale. _(provenance: [T16196](https://github.com/kryptobaseddev/cleo/search?q=T16196&type=commits))_
+- Keep lead verification eligible for retry when AgentMBX times out as the process exits. _(provenance: [T16209](https://github.com/kryptobaseddev/cleo/search?q=T16209&type=commits))_
+- Lead recovery follows checkpoint decisions and their replacements even on child tasks. Page the sources with cleo session board --lead --cursor decisions.focus, decisions.T4009 for a declared root or decisions.D001,D002 for IDs. The same cursor works with cleo_session_board. _(provenance: [T16210](https://github.com/kryptobaseddev/cleo/search?q=T16210&type=commits))_
+- Agents can query task rollups, ready and blocked work, and completion criteria through MCP and cleo workgraph. _(provenance: [T16213](https://github.com/kryptobaseddev/cleo/search?q=T16213&type=commits), [T15603](https://github.com/kryptobaseddev/cleo/search?q=T15603&type=commits), [T16222](https://github.com/kryptobaseddev/cleo/search?q=T16222&type=commits), [T16223](https://github.com/kryptobaseddev/cleo/search?q=T16223&type=commits))_
+- Lead, crash checkpoint and resume reads now tell MCP callers about unsaved work without sharing local paths or passing warnings to later requests. _(provenance: [T16216](https://github.com/kryptobaseddev/cleo/search?q=T16216&type=commits))_
+- Decision detail pages of the lead board no longer run the unsaved-work check, like the other detail pages. _(provenance: [T16216](https://github.com/kryptobaseddev/cleo/search?q=T16216&type=commits))_
+- A helper that inherited its lead's session id and name no longer becomes that lead once the lead's program has ended. A conversation CLEO has not seen in a named session, or an agent program without a conversation id, is refused with E_SESSION_UNBOUND, and the refusal names the deliberate step: 'cleo session resume <id>'. The resume itself is refused while another conversation still holds the session's AgentMBX mailbox; it works once that program ended or gave the mailbox up. While an installed AgentMBX does not answer, the resume is refused too and can be repeated. The session's own conversation still continues by itself after a crash, a spawned worker still makes its first write by its id, and a plain script still acts in the session it names. If you restart a named agent in a new conversation, run 'cleo session resume <id>' once. The live lead needs no resume: when AgentMBX names its own conversation as the holder of the project's lead seat, its first write is accepted and recorded, also in a session that an older release stored without the lead's name. Any other named agent needs none either when its own conversation holds the AgentMBX mailbox with the session's agent name. The same applies once to a named agent that resumed its session under 2026.12.19, when no program is on record for it, and to a spawned worker that restarts after only its program was recorded. _(provenance: [T16276](https://github.com/kryptobaseddev/cleo/search?q=T16276&type=commits))_
+- cleo safestop --handoff stores its text, and the note of a session end killed before it committed reaches the next briefing _(provenance: [T16277](https://github.com/kryptobaseddev/cleo/search?q=T16277&type=commits))_
+- A short briefing uses spare space to show which project notes are newer than the saved handoff and how to read them from the CLI or MCP. Holds and claims keep priority. _(provenance: [T16303](https://github.com/kryptobaseddev/cleo/search?q=T16303&type=commits))_
+- When a large briefing samples tasks, it points to project counts and gives read-only CLI and MCP commands for paging all open tasks. _(provenance: [T16306](https://github.com/kryptobaseddev/cleo/search?q=T16306&type=commits))_
+- Compact lead resume includes the latest current project lesson or its fetch command when space permits. Rechecking the handoff detects a changed lesson. _(provenance: [T16323](https://github.com/kryptobaseddev/cleo/search?q=T16323&type=commits))_
+- cleo cloud restore works again when every earlier device was signed out or removed: when the backup or a change after it was signed by such a device, it checks that device's whole history, names it, asks once, and refuses anything its key signs later. A restore now ends at the current state, or says that the copy is not current and what to run. _(provenance: [T16325](https://github.com/kryptobaseddev/cleo/search?q=T16325&type=commits))_
+- When Orca reports an active worker with a null provider, CLEO now shows the worker with an unknown provider and keeps its reported liveness. A worker in another project no longer makes the local roster incomplete just because its provider is null. _(provenance: [T16329](https://github.com/kryptobaseddev/cleo/search?q=T16329&type=commits))_
+- Automatic store copies are at least an hour apart _(provenance: [T16331](https://github.com/kryptobaseddev/cleo/search?q=T16331&type=commits))_
+- A store whose sync was turned off on purpose is no longer told to turn it on _(provenance: [T16333](https://github.com/kryptobaseddev/cleo/search?q=T16333&type=commits))_
+- Wait for release sandbox writers before doctor and cleanup, preserving check failures if cleanup cannot finish. _(provenance: [T16334](https://github.com/kryptobaseddev/cleo/search?q=T16334&type=commits))_
+- cleo cloud sync warns when received changes are not applied or conflicts are open _(provenance: [T16336](https://github.com/kryptobaseddev/cleo/search?q=T16336&type=commits))_
+- The fast native 'cleo show' no longer names a session that a write would refuse: when an exported session id may need an explicit 'cleo session resume', it lets Node decide. _(provenance: [T16344](https://github.com/kryptobaseddev/cleo/search?q=T16344&type=commits))_
+- cleo cloud status no longer counts received changes as unsent right after a restore or a sync, and cleo cloud verify no longer takes them for local changes _(provenance: [T16346](https://github.com/kryptobaseddev/cleo/search?q=T16346&type=commits))_
+- 'cleo session end' releases only a mailbox on record for that session: the one in its lead record or with its agent name. A helper that ends its own session in a lead's conversation no longer releases the lead's mailbox, and is no longer refused because of it. _(provenance: [T16349](https://github.com/kryptobaseddev/cleo/search?q=T16349&type=commits))_
+
 ## [2026.12.23] (2026-12-29)
 
 ### What is new
