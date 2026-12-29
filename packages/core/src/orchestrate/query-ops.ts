@@ -42,7 +42,6 @@ import {
   loadReadinessDependencyLookup,
 } from '../tasks/dependency-check.js';
 import { loadRankingContext } from '../tasks/task-next.js';
-import { computeAgentAdmission } from './admission.js';
 import type { ReapedLead } from './lead-records.js';
 import { hasLeadRecords } from './lead-records-dir.js';
 import { listWorkerRecords, reconcileWorkerExits, type WorkerRecord } from './worker-records.js';
@@ -57,6 +56,11 @@ import { listWorkerRecords, reconcileWorkerExits, type WorkerRecord } from './wo
  * @task T1858
  */
 export const ORCHESTRATE_DEPS_BYPASS_AUDIT_FILE = '.cleo/audit/orchestrate-deps-bypass.jsonl';
+
+/** Loaded only by the verbs that size a fan-out, so status stays inside its gate-39 budget. */
+const computeAgentAdmission: typeof import('./admission.js').computeAgentAdmission = async (
+  ...args
+) => (await import('./admission.js')).computeAgentAdmission(...args);
 
 // ---------------------------------------------------------------------------
 // Audit entry type
