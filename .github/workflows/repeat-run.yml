@@ -124,6 +124,7 @@ jobs:
       sha: ${{ steps.select.outputs.sha }}
       base: ${{ steps.select.outputs.base }}
       count: ${{ steps.select.outputs.count }}
+      near: ${{ steps.select.outputs.near }}
       not_run: ${{ steps.select.outputs.not_run }}
     steps:
       - uses: actions/checkout@v4
@@ -205,6 +206,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           SHA: ${{ needs.changed-tests.outputs.sha }}
           COUNT: ${{ needs.changed-tests.outputs.count }}
+          NEAR: ${{ needs.changed-tests.outputs.near }}
           NOT_RUN: ${{ needs.changed-tests.outputs.not_run }}
           STATE: ${{ needs.changed-tests.result == 'success' && 'success' || 'failure' }}
           BASE: ${{ needs.changed-tests.outputs.base }}
@@ -212,7 +214,7 @@ jobs:
         # scripts/train-join.mjs reads the base at the end. At most 140 characters.
         run: |
           context='Member tests'
-          description="$COUNT test files ($NOT_RUN never run in CI), module budgets, docs rot, types, base $BASE"
+          description="$COUNT of $NEAR near test files ($NOT_RUN more never run in CI), module budgets, docs rot, types, base $BASE"
           if [ "$JOINED" = true ]; then
             context='Joined tree'
             description='Module budgets, docs rot and types of a joined tree; no tests ran'

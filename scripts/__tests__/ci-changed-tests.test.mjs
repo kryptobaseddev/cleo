@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { changedTests } from '../ci-changed-tests.mjs';
+import { changedTests, MOST, withinOneMachine } from '../ci-changed-tests.mjs';
 
 describe('changedTests (T16448)', () => {
   const files = {
@@ -26,6 +26,12 @@ describe('changedTests (T16448)', () => {
 
   it('takes the tests that name a changed file by its path', () => {
     expect(select('.github/workflows/ci.yml')).toEqual(['ci.test.mjs']);
+  });
+
+  it('runs only the changed test files when more are near than one machine can run', () => {
+    const near = Array.from({ length: MOST }, (_, n) => `${n}.test.ts`);
+    expect(withinOneMachine(near, ['1.test.ts', 'a.ts'])).toEqual(near);
+    expect(withinOneMachine([...near, 'x.test.ts'], ['1.test.ts', 'a.ts'])).toEqual(['1.test.ts']);
   });
 
   it('a changed barrel or an unknown file selects nothing', () => {

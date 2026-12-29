@@ -12,7 +12,7 @@
  *   node scripts/ci-changed-tests.mjs <base-ref> <head-ref>
  *
  * Runs in a checkout of the head. Writes `args=<test files>` (empty when no
- * test is near the change), their `count` and `not_run` (near, but never run in CI) to
+ * test is near the change), their `count`, the `near` ones that could run and `not_run` (never run in CI) to
  * `$GITHUB_OUTPUT`, and fails when git cannot read the change. Not seen: a change
  * that a test reaches only through a barrel or a second module. The pull request's own CI covers those.
  *
@@ -69,28 +69,45 @@ export function changedTests(tracked, changed, read) {
   return tracked.filter((f) => TEST_FILE.test(f) && (isChanged.has(f) || near(f))).sort();
 }
 
+/** One machine runs about this many test files in its 60 minutes (#3860: 797 of 835). */
+export const MOST = 300;
+
+/**
+ * What one machine runs of the near files: all, or above {@link MOST} only the
+ * changed test files. The CI of the group runs the others.
+ *
+ * @param {readonly string[]} near - From {@link changedTests}.
+ * @param {readonly string[]} changed - The changed paths.
+ * @returns {string[]} In the order of `near`.
+ */
+export function withinOneMachine(near, changed) {
+  return near.length > MOST ? near.filter((f) => changed.includes(f)) : [...near];
+}
+
 function main() {
   const [base, head] = process.argv.slice(2);
   const git = (/** @type {string[]} */ ...args) =>
     execFileSync('git', args, { encoding: 'utf8', maxBuffer: 64 * 1024 * 1024 })
       .split('\n')
       .filter(Boolean);
-  const near = changedTests(
-    git('ls-files'),
-    git('diff', '--name-only', '--no-renames', `${base}...${head}`),
-    (f) => readFileSync(f, 'utf8'),
-  );
+  const changed = git('diff', '--name-only', '--no-renames', `${base}...${head}`);
+  const near = changedTests(git('ls-files'), changed, (f) => readFileSync(f, 'utf8'));
   const never = new Set([
     ...quarantinedFiles(readFileSync('packages/cleo/vitest.quarantine.ts', 'utf8')),
     ...Object.keys(BASELINE),
   ]);
-  const files = near.filter((f) => !never.has(f));
+  const runnable = near.filter((f) => !never.has(f));
+  const files = withinOneMachine(runnable, changed);
   const notRun = near.filter((f) => never.has(f));
   console.log(
     files.length === 0
       ? '::notice::No test file that runs is near this change.'
       : `${files.length} test files near the change:\n${files.join('\n')}`,
   );
+  if (files.length < runnable.length)
+    console.log(
+      `::warning::${runnable.length} test files are near this change, more than ${MOST}: only its own changed ones run here, the CI of the group runs the others.`,
+    );
   if (notRun.length > 0)
     console.log(
       `::warning::Not run: CI never runs these (vitest.quarantine.ts, lint-test-files-run.mjs): ${notRun.join(', ')}`,
@@ -98,7 +115,7 @@ function main() {
   if (process.env.GITHUB_OUTPUT)
     appendFileSync(
       process.env.GITHUB_OUTPUT,
-      `args=${testFileArgs(files)}\ncount=${files.length}\nnot_run=${notRun.length}\n`,
+      `args=${testFileArgs(files)}\ncount=${files.length}\nnear=${runnable.length}\nnot_run=${notRun.length}\n`,
     );
 }
 

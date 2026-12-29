@@ -65,6 +65,15 @@ describe('train-join (T16451)', () => {
     ]);
   });
 
+  it('takes a red member that the lead excepts, and one stacked on it', () => {
+    const large = { ...member('#1', own('failure')), sha: 'other' };
+    const stacked = { ...member('#2', own('success', sha('2'))), sha: 'sibling' };
+    expect(judge([large, stacked])).toHaveLength(2);
+    expect(refusals([large, stacked], ['main'], contains, new Map([['#1', 'too large']]))).toEqual(
+      [],
+    );
+  });
+
   it('a joined tree runs no tests and its status is none of a member', () => {
     const wf = parseYaml(readFileSync(path.join(ROOT, '.github/workflows/repeat-run.yml'), 'utf8'));
     const [{ run }] = wf.jobs['report-changed-tests'].steps;
@@ -75,6 +84,7 @@ describe('train-join (T16451)', () => {
           ...process.env,
           JOINED,
           COUNT: '123',
+          NEAR: '1234',
           NOT_RUN: '10',
           BASE: sha('0'),
           STATE: 'success',
