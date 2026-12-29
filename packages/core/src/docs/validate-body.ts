@@ -45,11 +45,16 @@ export interface ValidateDocBodyResult {
  */
 function extractH2Sections(body: string): string[] {
   const out: string[] = [];
-  const lines = body.split(/\r?\n/);
-  for (const line of lines) {
-    const match = /^##\s+(.+?)\s*#*\s*$/.exec(line);
-    if (!match) continue;
-    const title = match[1]!.replace(/[:.]+$/, '').trim();
+  // Ignore non-headings without allocating a string array for every line of a large Page.
+  for (const [line] of body.matchAll(/^##[^\S\r\n]+[^\r\n]*/gm)) {
+    const heading = line.slice(2).trim();
+    let end = heading.length;
+    while (end && heading[end - 1] === '#') end--;
+    const title = heading
+      .slice(0, end)
+      .trimEnd()
+      .replace(/[:.]+$/, '')
+      .trim();
     if (title.length > 0) out.push(title);
   }
   return out;
@@ -89,7 +94,7 @@ function normaliseSection(title: string): string {
  */
 export function validateDocBody(
   kind: string,
-  body: string,
+  body: string | Buffer,
   registry?: DocKindRegistry,
 ): ValidateDocBodyResult {
   const meta = lookupMetadata(kind, registry);
@@ -97,7 +102,7 @@ export function validateDocBody(
     return { ok: true, missing: [] };
   }
 
-  const presentRaw = extractH2Sections(body);
+  const presentRaw = extractH2Sections(typeof body === 'string' ? body : body.toString('utf8'));
   const presentNorm = new Set(presentRaw.map(normaliseSection));
 
   const missing: string[] = [];

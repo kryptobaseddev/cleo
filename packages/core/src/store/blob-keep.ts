@@ -28,6 +28,7 @@
  * @task T12535
  */
 
+import { isUtf8 } from 'node:buffer';
 import { createHash, randomUUID } from 'node:crypto';
 import {
   copyFileSync,
@@ -41,7 +42,7 @@ import {
   statSync,
   writeFileSync,
 } from 'node:fs';
-import { readFile } from 'node:fs/promises';
+import { open, readFile } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
 
 /**
@@ -376,11 +377,47 @@ export function unpinBlob(cleoDir: string, sha256: string): void {
   rmSync(`${keepPath(cleoDir, sha256)}.tomb`, { force: true });
 }
 
-/** The bytes as text when they are valid UTF-8 without NUL bytes; else null. */
+/** Largest local Docs upload accepted by both the registry and its blob backend. */
+export const MAX_DOC_UPLOAD_BYTES = 256 * 1024 * 1024;
+
+/** Bound work per body for near-duplicate detection and editable section state. */
+export const MAX_DOC_TEXT_BYTES = 1024 * 1024;
+
+/** Read a single, bounded file snapshot. Oversize inputs return their size without allocating it. */
+export async function readDocUpload(path: string): Promise<Buffer | number> {
+  const file = await open(path, 'r');
+  try {
+    const before = await file.stat();
+    if (before.size > MAX_DOC_UPLOAD_BYTES) return before.size;
+    // @sync-invariant none:input-shape reject streams without a bounded, stable length
+    if (!before.isFile()) throw new Error('A regular document file is required');
+    const bytes = Buffer.alloc(before.size);
+    let offset = 0;
+    while (offset < bytes.length) {
+      const { bytesRead } = await file.read(bytes, offset, bytes.length - offset, offset);
+      // @sync-invariant none:input-shape never store a truncated upload
+      if (!bytesRead) throw new Error('Document changed during upload');
+      offset += bytesRead;
+    }
+    const after = await file.stat();
+    if (after.size !== before.size || after.mtimeMs !== before.mtimeMs) {
+      // @sync-invariant none:input-shape never store a changed upload under the earlier size
+      throw new Error('Document changed during upload');
+    }
+    return bytes;
+  } finally {
+    await file.close();
+  }
+}
+
+/** Distinguish text from binary bytes without allocating a decoded copy. */
+export function isDocText(buf: Buffer): boolean {
+  return !buf.includes(0) && isUtf8(buf);
+}
+
+/** The bytes as text when they are valid UTF-8 without NUL bytes, else null. */
 export function utf8TextOf(buf: Buffer): string | null {
-  if (buf.includes(0)) return null;
-  const text = buf.toString('utf-8');
-  return Buffer.from(text, 'utf-8').equals(buf) ? text : null;
+  return isDocText(buf) ? buf.toString('utf-8') : null;
 }
 
 /**

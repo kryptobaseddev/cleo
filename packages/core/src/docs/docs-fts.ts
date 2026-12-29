@@ -266,7 +266,10 @@ async function syncWith(projectRoot: string, native: DatabaseSync): Promise<Docs
     for (const doc of missing) {
       const fetched = readVerifiedBlobBytes(resolveCleoDir(projectRoot), doc.sha256);
       if (!fetched) continue;
-      bodies.push({ doc, body: fetched.toString('utf8').slice(0, DOCS_FTS_MAX_BYTES) });
+      bodies.push({
+        doc,
+        body: fetched.toString('utf8', 0, 4 * DOCS_FTS_MAX_BYTES).slice(0, DOCS_FTS_MAX_BYTES),
+      });
     }
   }
 

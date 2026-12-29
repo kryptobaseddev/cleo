@@ -37,7 +37,12 @@ import { and, eq } from 'drizzle-orm';
 import { shellQuote } from '../lib/shell-quote.js';
 import { pushWarning } from '../output.js';
 import { getCleoDirAbsolute, resolveCleoDir } from '../paths.js';
-import { fileBytesMatchSha256, readVerifiedBlobBytes, utf8TextOf } from '../store/blob-keep.js';
+import {
+  fileBytesMatchSha256,
+  MAX_DOC_TEXT_BYTES,
+  readVerifiedBlobBytes,
+  utf8TextOf,
+} from '../store/blob-keep.js';
 import {
   conduitAttachments,
   conduitAttachmentVersions,
@@ -1676,7 +1681,9 @@ export async function recordNewDocIdentity(
   input: { slug: string; authorAgentId: string; bytes: Buffer },
 ): Promise<{ docUid: string; headVersionUid: string }> {
   const { projectDocCreate } = await import('./section-write-path.js');
-  return projectDocCreate(projectRoot, { ...input, text: utf8TextOf(input.bytes) });
+  // Oversized HTML and other large text retain a byte-exact head without building a Loro document.
+  const text = input.bytes.length <= MAX_DOC_TEXT_BYTES ? utf8TextOf(input.bytes) : null;
+  return projectDocCreate(projectRoot, { ...input, text });
 }
 
 /**

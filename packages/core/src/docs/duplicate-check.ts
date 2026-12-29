@@ -23,6 +23,7 @@
 import { appendFile, mkdir, readFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { parse as parseYaml } from 'yaml';
+import { MAX_DOC_TEXT_BYTES } from '../store/blob-keep.js';
 import { similarityScore } from './slug-similarity.js';
 
 /** Default thresholds; a project may only tighten them (lower values catch more). */
@@ -37,8 +38,8 @@ const UNCOMPARED_KINDS: ReadonlySet<string> = new Set(['changeset', 'rcasd']);
 /** Words a doc needs before its content is compared. */
 const MIN_CONTENT_WORDS = 50;
 
-/** Bytes of an existing doc read for the content comparison. */
-const MAX_CONTENT_BYTES = 1_048_576;
+/** Keep at most eight candidate bodies resident, independent of the project size. */
+const BODY_BATCH = 8;
 
 /** Words that carry no subject in a title. */
 const STOPWORDS = new Set([
@@ -147,6 +148,12 @@ function titleScore(a: string, b: string): number {
 
 /** Word 5-gram shingles of a text. */
 function shingles(text: string): Set<string> | null {
+  if (
+    text.length > MAX_DOC_TEXT_BYTES ||
+    Buffer.byteLength(text) > MAX_DOC_TEXT_BYTES ||
+    text.includes('\0')
+  )
+    return null;
   const words = text
     .toLowerCase()
     .split(/[^a-z0-9]+/)
@@ -184,8 +191,11 @@ function slugScore(a: string, b: string): number {
  * @returns The heading text, or null.
  */
 export function markdownTitle(content: string): string | null {
-  const match = /^#\s+(.+?)\s*#*\s*$/m.exec(content);
-  return match?.[1] ?? null;
+  const heading = /^#[^\S\r\n]+([^\r\n]*)/m.exec(content)?.[1]?.trim();
+  if (!heading) return null;
+  let end = heading.length;
+  while (end > 1 && heading[end - 1] === '#') end--;
+  return heading.slice(0, end).trimEnd();
 }
 
 /**
@@ -203,6 +213,10 @@ export function findDuplicateDoc(
   existing: readonly DuplicateCandidate[],
   thresholds: DuplicateThresholds = {},
 ): DuplicateMatch | null {
+  return duplicateMatcher(proposed, thresholds)(existing);
+}
+
+function duplicateMatcher(proposed: ProposedDoc, thresholds: DuplicateThresholds) {
   const limit = (rule: 'slug' | 'title' | 'content'): number =>
     Math.min(thresholds[rule] ?? DUPLICATE_THRESHOLDS[rule], DUPLICATE_THRESHOLDS[rule]);
   const proposedShingles = proposed.content === undefined ? null : shingles(proposed.content);
@@ -216,27 +230,53 @@ export function findDuplicateDoc(
     )
       best = { slug: candidate.slug, kind: candidate.kind, title: candidate.title, rule, score };
   };
-  // Only canonical docs (typed with a DocKind) are compared: an untyped task
-  // attachment may share a blob with another owner by design.
-  if (proposed.kind === undefined || UNCOMPARED_KINDS.has(proposed.kind)) return null;
-  for (const candidate of existing) {
-    if (candidate.kind === null || UNCOMPARED_KINDS.has(candidate.kind)) continue;
-    if (proposed.slug !== undefined && candidate.slug === proposed.slug) continue;
-    if (proposed.sha256 !== undefined && proposed.sha256 === candidate.sha256) {
-      consider(candidate, 'exact', 1);
-      continue;
+  return (existing: readonly DuplicateCandidate[]): DuplicateMatch | null => {
+    // Only canonical docs (typed with a DocKind) are compared: an untyped task
+    // attachment may share a blob with another owner by design.
+    if (proposed.kind === undefined || UNCOMPARED_KINDS.has(proposed.kind)) return null;
+    for (const candidate of existing) {
+      if (candidate.kind === null || UNCOMPARED_KINDS.has(candidate.kind)) continue;
+      if (proposed.slug !== undefined && candidate.slug === proposed.slug) continue;
+      if (proposed.sha256 !== undefined && proposed.sha256 === candidate.sha256) {
+        consider(candidate, 'exact', 1);
+        continue;
+      }
+      if (proposed.slug !== undefined && candidate.kind === proposed.kind) {
+        const score = slugScore(proposed.slug, candidate.slug);
+        if (score >= limit('slug')) consider(candidate, 'slug', score);
+      }
+      if (proposed.title !== undefined && candidate.kind === proposed.kind) {
+        const score = titleScore(proposed.title, candidate.title);
+        if (score >= limit('title')) consider(candidate, 'title', score);
+      }
+      const shared =
+        candidate.kind === proposed.kind ? containment(proposedShingles, candidate.content) : 0;
+      if (shared >= limit('content')) consider(candidate, 'content', shared);
     }
-    if (proposed.slug !== undefined && candidate.kind === proposed.kind) {
-      const score = slugScore(proposed.slug, candidate.slug);
-      if (score >= limit('slug')) consider(candidate, 'slug', score);
-    }
-    if (proposed.title !== undefined && candidate.kind === proposed.kind) {
-      const score = titleScore(proposed.title, candidate.title);
-      if (score >= limit('title')) consider(candidate, 'title', score);
-    }
-    const shared =
-      candidate.kind === proposed.kind ? containment(proposedShingles, candidate.content) : 0;
-    if (shared >= limit('content')) consider(candidate, 'content', shared);
+    return best;
+  };
+}
+
+/**
+ * Check a local upload against the entire registry, retaining only the best match.
+ * Exact hashes and names cover every size. Binary files and text above 1 MiB skip
+ * word comparisons. At most eight 1 MiB candidates and one pair of shingle sets
+ * are live per batch. Work is linear in the bounded bodies plus registry rows.
+ */
+export async function findProjectDuplicate(
+  projectRoot: string,
+  proposed: ProposedDoc,
+): Promise<DuplicateMatch | null> {
+  if (!proposed.kind || UNCOMPARED_KINDS.has(proposed.kind)) return null;
+  const compare = duplicateMatcher(proposed, await readDuplicateThresholds(projectRoot));
+  let best: DuplicateMatch | null = null;
+  for await (const batch of candidateBatches(
+    projectRoot,
+    proposed.kind,
+    proposed.content !== undefined || proposed.title !== undefined,
+  )) {
+    best = compare(batch);
+    if (best?.rule === 'exact') break;
   }
   return best;
 }
@@ -281,31 +321,45 @@ export async function loadDuplicateCandidates(
   projectRoot: string,
   proposed: { kind?: string } = {},
 ): Promise<DuplicateCandidate[]> {
+  const all: DuplicateCandidate[] = [];
+  for await (const batch of candidateBatches(projectRoot, proposed.kind, true)) all.push(...batch);
+  return all;
+}
+
+async function* candidateBatches(
+  projectRoot: string,
+  kind: string | undefined,
+  readBodies: boolean,
+) {
   const { createDocsReadModel } = await import('./docs-read-model.js');
   const model = createDocsReadModel(projectRoot);
-  const docs = await model.listProjectDocs({ sluggedOnly: true });
-  const readable = docs.filter(
-    (doc) =>
-      proposed.kind !== undefined &&
-      doc.kind === proposed.kind &&
-      doc.sizeBytes <= MAX_CONTENT_BYTES,
-  );
-  const bodies =
-    readable.length > 0 ? await model.fetchContentBatch(readable) : new Map<string, string>();
-  return docs.flatMap((doc) => {
-    if (doc.slug === null) return [];
-    const text = bodies.get(doc.id) ?? null;
-    const content = text !== null && !text.includes('\u0000') ? text : null;
-    return [
-      {
-        slug: doc.slug,
-        kind: doc.kind,
-        title: (content ? markdownTitle(content) : null) ?? doc.summary ?? doc.slug,
-        sha256: doc.sha256,
-        content,
-      },
-    ];
-  });
+  const catalog = await model.listProjectDocs({ sluggedOnly: true });
+  for (let index = 0; index < catalog.length; index += BODY_BATCH) {
+    const docs = catalog.slice(index, index + BODY_BATCH);
+    const readable = docs.filter(
+      (doc) =>
+        readBodies &&
+        kind !== undefined &&
+        doc.kind === kind &&
+        doc.sizeBytes <= MAX_DOC_TEXT_BYTES,
+    );
+    const bodies =
+      readable.length > 0 ? await model.fetchContentBatch(readable) : new Map<string, string>();
+    yield docs.flatMap((doc) => {
+      if (doc.slug === null) return [];
+      const text = bodies.get(doc.id) ?? null;
+      const content = text !== null && !text.includes('\u0000') ? text : null;
+      return [
+        {
+          slug: doc.slug,
+          kind: doc.kind,
+          title: (content ? markdownTitle(content) : null) ?? doc.summary ?? doc.slug,
+          sha256: doc.sha256,
+          content,
+        },
+      ];
+    });
+  }
 }
 
 /**

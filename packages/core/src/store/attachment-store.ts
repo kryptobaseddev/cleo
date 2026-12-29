@@ -26,6 +26,7 @@ import { resolveCleoDir } from '../paths.js';
 import {
   extFromMime,
   fileBytesMatchSha256,
+  MAX_DOC_UPLOAD_BYTES,
   pinBlob,
   removedContents,
   restoreBlob,
@@ -1435,7 +1436,7 @@ export function createAttachmentBlobStore(projectRoot: string): AttachmentBlobSt
 
     try {
       const { CleoBlobStore } = await import('./llmtxt-blob-adapter.js');
-      const store = new CleoBlobStore({ projectRoot });
+      const store = new CleoBlobStore({ projectRoot, maxBlobSizeBytes: MAX_DOC_UPLOAD_BYTES });
       await store.open();
       llmtxtStore = store;
       return store;
