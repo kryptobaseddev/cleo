@@ -2624,7 +2624,7 @@ async function checkOpenPrs(
     // T14878: a forced refresh (`cleo merge-close --pr N`) posts whatever the cache says.
     if (refresh.force !== true && posted[String(pr.number)] === key) {
       // The cache says posted; trust it only while GitHub still shows it (T14722).
-      const remote = await deps.getStatus(root, pr.headRefOid).catch(() => null);
+      const remote = await deps.getStatus(root, pr.headRefOid).catch(unlessLimited(null));
       if (
         remote?.state === state &&
         withoutJudgedAt(remote.description) === withoutJudgedAt(judged)
@@ -2984,7 +2984,7 @@ async function runSweep(
   const mismatch =
     storeRepoMismatch(storeRoot, root) ??
     repoTargetMismatch(
-      await deps.repoTargets(storeRoot, root).catch(() => ({ gh: null, store: null })),
+      await deps.repoTargets(storeRoot, root).catch(unlessLimited({ gh: null, store: null })),
     );
   if (mismatch !== null) return { ...empty, skippedReason: mismatch };
   const state = readSweepState(storeRoot);
@@ -3264,7 +3264,7 @@ export async function mergeReceiptFor(
  * under the task `release.macosRegressionParent` names (an epic; unset, the
  * sync reads nothing), linked by issue URL in the external
  * task links so a rerun creates nothing twice; close an issue once its task is
- * done. Never throws. Under `dryRun` it creates and closes nothing.
+ * done. Throws only on a used-up GitHub limit. Under `dryRun` it creates and closes nothing.
  */
 async function syncMacosRegressionIssues(
   storeRoot: string,
@@ -3333,7 +3333,8 @@ async function syncMacosRegressionIssues(
       if (task?.status !== 'done' || dryRun) continue;
       const comment = `CLEO: ${task.id} is done; closing this macOS regression.`;
       if (await deps.closeIssue(root, issue.url, comment)) sync.closedIssues.push(issue.url);
-    } catch {
+    } catch (err) {
+      if (err instanceof GithubLimitError) throw err;
       // One issue's failure never stops the others; the next sweep retries it.
     }
   }
@@ -3388,6 +3389,14 @@ export function newestStatus(out: string): { state: string; description: string 
 
 /** GitHub refuses requests for now (T16493): it ends the sweep, which never retries by itself. */
 class GithubLimitError extends Error {}
+
+/** A `.catch` handler: `fallback` for any failure but a used-up GitHub limit, which ends the sweep. */
+function unlessLimited<T>(fallback: T): (err: Error) => T {
+  return (err) => {
+    if (err instanceof GithubLimitError) throw err;
+    return fallback;
+  };
+}
 
 /** The refusal with its reset time; reading that time costs no request of the limit. */
 async function githubLimitError(cwd: string): Promise<GithubLimitError> {

@@ -4267,11 +4267,14 @@ describe('merge sweep lock recovery, PID-reuse guard, exit cleanup and reporting
       const result = await sweepMergedClosures(
         root,
         { prNumbers: [7] },
-        { ...deps, viewPr: defaultMergeCloseDeps.viewPr },
+        { ...deps, repoTargets: defaultMergeCloseDeps.repoTargets },
       );
       expect(result.swept).toBe(false);
       expect(result.refreshSkips?.[0]?.reason).toContain(new Date(1798560000_000).toISOString());
-      expect(asked.map((args) => args[1])).toEqual(['view', 'rate_limit']);
+      expect(asked.map((args) => args.slice(0, 2))).toEqual([
+        ['repo', 'view'],
+        ['api', 'rate_limit'],
+      ]);
       expect(calls.statuses).toHaveLength(0);
       expect(existsSync(lockPath())).toBe(false);
     } finally {
