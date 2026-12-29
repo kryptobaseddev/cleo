@@ -75,6 +75,15 @@ describe('lead startup host', () => {
     expect((await read(goal)).board?.goal).toEqual(goal);
     const quiet = { ...goal, status: 'running', stalledSince: 11 };
     expect((await read(quiet)).board?.goal).toEqual(quiet);
+    const gone = {
+      ...goal,
+      status: 'files-missing',
+      selection: 'latest-open',
+      title: 'Release',
+      state: 'stored, files missing, nobody drives it',
+      continue: 'cleo goal resume release',
+    };
+    expect((await read(gone)).board?.goal).toEqual(gone);
     const marker = { status: 'withheld', read: 'cleo goal status' };
     const crowded = await read(marker);
     expect(crowded.board?.goal).toEqual(marker);

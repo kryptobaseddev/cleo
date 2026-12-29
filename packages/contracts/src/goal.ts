@@ -176,6 +176,11 @@ export interface GoalRunCopy {
   }[];
   /** The next step the worker recorded. */
   readonly next: string | null;
+  /**
+   * Who ended the run, as the runtime's export says; `null` while it is open or when
+   * the runtime does not say. `session-gone` is no one's decision: the goal stays open.
+   */
+  readonly endedBy: string | null;
   /** When the run started, epoch milliseconds; the newest run of a goal is its current one. */
   readonly startedAt: number;
   /** When the engine last wrote the run, epoch milliseconds. */

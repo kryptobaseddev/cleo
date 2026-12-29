@@ -1199,6 +1199,24 @@ describe('cleo resume leads with the typed handoff (T15646)', () => {
     expect(bytes(resumed)).toBeLessThanOrEqual(8192);
   });
 
+  it('T16589 names the goal where holds are already cut, and hides no hold for it', async () => {
+    await addStops(0, 45);
+    for (let i = 45; i < 70; i++)
+      await captureSessionHolds(root, `ses_${i}`, { note: `${stopText(i)} ${'x'.repeat(200)}` });
+    const plain = await read();
+    await activeGoal();
+    const view = await read();
+    expect(view?.goal).toMatchObject({
+      goal: 'release',
+      counts: { fail: 1 },
+      next: { id: 'C1', status: 'fail' },
+    });
+    expect(view?.holds).toHaveLength(plain?.holds.length ?? 0);
+    expect(view?.blockers).toEqual(plain?.blockers);
+    expect(view?.savedNextAction).toBe(plain?.savedNextAction);
+    expect(bytes(view)).toBeLessThanOrEqual(8192);
+  });
+
   it('T15374 keeps a goal read on a full board without displacing STOPs', async () => {
     await activeGoal();
     await addStops(0, 75);

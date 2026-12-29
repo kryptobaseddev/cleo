@@ -274,8 +274,21 @@ const statusCommand = defineCommand({
   },
   args: {
     task: { type: 'string', description: 'Only goals serving this task (T123)' },
+    open: {
+      type: 'boolean',
+      description:
+        'List every open goal with its state, holder and criteria counts, also when its run is used up or its folder is gone',
+    },
   },
   async run({ args }) {
+    if (args.open === true) {
+      const { listOpenGoals } = await import('@cleocode/core/goal/current.js');
+      cliOutput(
+        { goals: await listOpenGoals(getProjectRoot()) },
+        { command: 'goal status', operation: 'goal.status' },
+      );
+      return;
+    }
     // bin/cleo.js answers the plain form through goal-status-entry.ts, without this CLI (T15623).
     await emitGoalStatus(typeof args.task === 'string' ? args.task : undefined);
   },
@@ -334,6 +347,43 @@ const storeCommand = defineCommand({
       return;
     }
     cliOutput({ goals }, meta);
+  },
+});
+
+/**
+ * `cleo goal resume [<slug>] [--from <session>]` — continue an open goal in this
+ * harness session. The runtime decides about the take-over, and its refusal is
+ * passed on unchanged.
+ *
+ * @task T16589
+ */
+const resumeCommand = defineCommand({
+  meta: {
+    name: 'resume',
+    description:
+      'Continue an open goal in this harness session: take it over from the session that held it, and bring its files back from the CLEO store when the goal folder is gone.',
+  },
+  args: {
+    slug: { type: 'positional', description: 'Goal (default: the only open one)', required: false },
+    from: {
+      type: 'string',
+      description:
+        'Session it is taken from; needed when that session was seen in the last 30 minutes',
+    },
+  },
+  async run({ args }) {
+    const { resumeGoal } = await import('@cleocode/core/goal/resume.js');
+    const result = await resumeGoal(getProjectRoot(), {
+      ...(typeof args.slug === 'string' && args.slug && { slug: args.slug }),
+      ...(typeof args.from === 'string' && args.from && { from: args.from }),
+    });
+    if (!result.success) {
+      const { message, code, fix, details, exitCode } = result.error;
+      cliError(message, code, { fix, details });
+      process.exitCode = exitCode ?? 1;
+      return;
+    }
+    cliOutput(result.data, { command: 'goal resume', operation: 'goal.resume' });
   },
 });
 
@@ -604,7 +654,7 @@ const waitCommand = defineCommand({
 
 /**
  * Parent `cleo goal` command — routes to the protocol verbs `draft`, `start`, `close`,
- * `install`, `status`, `store` and `wait`; prints usage when invoked bare.
+ * `install`, `resume`, `status`, `store` and `wait`; prints usage when invoked bare.
  *
  * @task T13797
  */
@@ -619,6 +669,7 @@ export const goalCommand = defineCommand({
     start: startCommand,
     close: closeCommand,
     install: installCommand,
+    resume: resumeCommand,
     status: statusCommand,
     store: storeCommand,
     wait: waitCommand,

@@ -565,6 +565,57 @@ export function importGoal(
   });
 }
 
+/** The runtime's answer to a take-over: the hand-over, or who holds the goal and why it stays there. */
+export type GoalTakeover =
+  | { readonly ok: true; readonly slug: string; readonly runId: string; readonly next: string }
+  | { readonly ok: false; readonly code: string; readonly reason: string };
+
+/**
+ * Let the calling harness session take a goal over (T16589). The runtime decides:
+ * a holder seen in the last 30 minutes is replaced only when `from` names it.
+ *
+ * @param projectRoot - Directory the caller works in.
+ * @param goalRoot - Checkout that holds the goal.
+ * @param slug - The goal.
+ * @param from - Session it is taken from.
+ * @param env - Environment for the bin lookup and spawn; it names the calling session.
+ * @returns The runtime's hand-over, or its refusal unchanged.
+ */
+export function takeoverGoal(
+  projectRoot: string,
+  goalRoot: string,
+  slug: string,
+  from: string | undefined,
+  env: Env = process.env,
+): EngineResult<Extract<GoalTakeover, { ok: true }>> {
+  const bin = resolveGoalBin(env);
+  if (bin === null) return goalRuntimeMissing();
+  const args = ['takeover', slug, '--project', goalRoot, ...(from ? ['--from', from] : [])];
+  const r = spawnSync(bin, args, {
+    cwd: projectRoot,
+    encoding: 'utf-8',
+    timeout: GOAL_TRANSFER_MS,
+    env: { ...env },
+  });
+  const answer = safeParseJson<GoalTakeover>(r.stdout ?? '');
+  if (r.status === 0 && answer?.ok) return engineSuccess(answer);
+  if (answer?.ok === false) {
+    const { code, reason, ok: _ok, ...details } = answer;
+    // @sync-invariant none:local-only the runtime decides who drives a run; no cleo.db write
+    return engineError(code, reason, { exitCode: ExitCode.GENERAL_ERROR, details });
+  }
+  // Without an answer of its own, exit 2 is the runtime's usage page: it has no take-over yet.
+  const said =
+    r.status === 2
+      ? `${bin} cannot take a goal over yet`
+      : (r.stderr || r.error?.message || 'no answer').trim().slice(0, 2000);
+  // @sync-invariant none:local-only the runtime did not change the run; no cleo.db write
+  return engineError('E_GOAL_TAKEOVER_FAILED', said, {
+    exitCode: ExitCode.GENERAL_ERROR,
+    fix: `Nothing was taken over. Install the current runtime: ${GOAL_INSTALL_COMMAND}`,
+  });
+}
+
 /**
  * Read a JSON reply per the CLEO Goal exit contract: 0 = the `T` shape, 1 =
  * {@link GoalRuntimeError}, 2 = usage error on stderr. Any `schemaVersion`
@@ -804,12 +855,13 @@ async function turnsOf(
     const state = await api.readStatus(root, { slug, env });
     if (state.runId !== runId) return NO_TURNS;
     const wait = state.holds.find((hold) => hold.kind === 'wait');
-    return {
+    const turns = {
       lastTurnAt: state.lastTick?.at ?? null,
       boundAt: state.bound?.at ?? null,
       sessionId: state.bound?.sessionID ?? null,
       waitUntil: wait?.until ?? null,
     };
+    return knownGoalTurns(turns, state.bound?.seen === true);
   } catch {
     return NO_TURNS;
   }
@@ -846,8 +898,9 @@ export async function readGoalTurns(
 }
 
 /**
- * Project evidence for briefing and resume (T15374). Use the installed runtime's
- * read-only selector, including runs bound to a different harness. Never tick,
+ * Project evidence for briefing and resume (T15374). An open goal comes from its own
+ * files or the stored copy, so it shows whatever runtime is installed (T16589). Without
+ * one, use the installed runtime's read-only selector for the last run. Never tick,
  * spawn the fallback bin or recursively query CLEO for linked task rollups.
  */
 export async function readResumeGoal(
@@ -857,6 +910,9 @@ export async function readResumeGoal(
   const read = 'cleo goal status';
   const unavailable = { status: 'unknown', read } as const;
   try {
+    const { currentGoal } = await import('./current.js');
+    const open = await currentGoal(realpathSync(projectRoot), env);
+    if (open) return open;
     const bin = resolveGoalBin(env);
     if (!bin) return unavailable;
     const deadline = Date.now() + 500;

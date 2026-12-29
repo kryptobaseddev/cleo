@@ -61,6 +61,7 @@ import type {
   ActionPrStatus,
   ResumeCheckpointFreshness,
   ResumeDirectives,
+  ResumeGoal,
   ResumeHandoffLabels,
   ResumeLeadCheckpoint,
   ResumeLeadCheckpointAge,
@@ -1190,7 +1191,12 @@ export async function readResumeLead(
     const page =
       read.goal.status === 'none'
         ? held
-        : fitLeadAddition(held, limit - (cloud.ageReserve ?? 0), { ...held, goal: read.goal });
+        : fitLeadAddition(
+            held,
+            limit - (cloud.ageReserve ?? 0),
+            { ...held, goal: read.goal },
+            { ...held, goal: briefGoal(read.goal) },
+          );
     if (page.newCheckpoint || page.handoffState === 'current') return page;
     // Without --prs nobody asked whether the saved PR ended. Every hold comes first.
     const way = await read.unlessOpen();
@@ -2587,8 +2593,8 @@ function leadSourceGap(
 async function projectGoal(root: string): Promise<NonNullable<ResumeSummary['goal']>> {
   try {
     const locations = ['.cleo/goals', '.opencode/goals', '.cleo/goal-store.json'];
-    if (!locations.some((path) => lstatSync(join(root, path), { throwIfNoEntry: false })))
-      return { status: 'none' };
+    const kept = locations.some((path) => lstatSync(join(root, path), { throwIfNoEntry: false }));
+    if (!kept && !hasStoredGoal(root)) return { status: 'none' };
     const { copyChangedGoalsInBackground } = await import('../goal/copy-stamp.js');
     await copyChangedGoalsInBackground(root);
     const { readResumeGoal } = await import('../goal/runtime.js');
@@ -2596,6 +2602,44 @@ async function projectGoal(root: string): Promise<NonNullable<ResumeSummary['goa
   } catch {
     return { status: 'unknown', read: 'cleo goal status' };
   }
+}
+
+/** Whether the store holds a goal, whose folder may be gone or in another checkout (T16589). */
+function hasStoredGoal(root: string): boolean {
+  try {
+    const contract = "json_extract(goal_kind, '$.kind') = 'contract'";
+    return !!nativeDb(root).prepare(`SELECT 1 FROM tasks_goal WHERE ${contract} LIMIT 1`).get();
+  } catch {
+    return false;
+  }
+}
+
+/** The goal without what a crowded view can do without: title, counts, next step and holder stay. */
+function briefGoal(goal: ResumeGoal): ResumeGoal {
+  if (!('runId' in goal)) return goal;
+  const { byCriterion: _b, step: _p, stalledSince: _q, selection: _s, next, ...brief } = goal;
+  return { ...brief, ...(next && { next: { id: next.id, status: next.status } }) };
+}
+
+/**
+ * Whether a view that names the goal still carries all that ranks above it: the action, every
+ * hold and blocker, the PR heads and the cursor. Where holds are already cut to a line, one more
+ * may be: it stays listed and counted. A view with every hold whole keeps them whole.
+ */
+function keepsLeadText(plain: ResumeLeadView, named: ResumeLeadView): boolean {
+  const left = (view: ResumeLeadView, section: string) =>
+    view.omitted?.find((row) => row.section === section);
+  const cut = left(plain, 'holds')?.count ?? 0;
+  const above = ['blockers', 'sessionBlockers', 'prHeads'];
+  return (
+    named.status === plain.status &&
+    named.savedNextAction === plain.savedNextAction &&
+    named.holds.length >= plain.holds.length &&
+    named.blockers.length >= plain.blockers.length &&
+    (named.cursor !== null || plain.cursor === null) &&
+    (left(named, 'holds')?.count ?? 0) <= cut + (cut > 0 ? 1 : 0) &&
+    above.every((section) => !left(named, section) || left(plain, section))
+  );
 }
 
 /** Both views reserve only a lookup until STOPs and PR heads have taken their space. */
@@ -4613,10 +4657,10 @@ async function leadResumeView(
     }
     return fallback ?? view;
   };
-  const finish = async (settleCount?: true): Promise<ResumeLeadView> => {
+  const finish = async (from: LeadViewSource, settleCount?: true): Promise<ResumeLeadView> => {
     const { source, floor, unknownHolders } = await fitHeldWork(
       await readHeld(),
-      uncut,
+      from,
       liveLeadName(incumbent, !!notice),
       read.wait,
       fitLeadView,
@@ -4680,8 +4724,15 @@ async function leadResumeView(
   };
   // The count of unknown holders is never dropped. When it finds no room at the end, fit the
   // view again with it, before the optional text spends those bytes (T16165).
-  const view = await finish();
-  return view.unknownHolders && view.budget.bytes + 48 > 8192 ? finish(true) : view;
+  const settle = async (from: LeadViewSource): Promise<ResumeLeadView> => {
+    const view = await finish(from);
+    return view.unknownHolders && view.budget.bytes + 48 > 8192 ? finish(from, true) : view;
+  };
+  const plain = await settle(uncut);
+  // The goal needs its place before the hold texts take every spare byte (T16589).
+  if (plain.goal?.status !== 'withheld') return plain;
+  const withGoal = await settle({ ...uncut, goal: briefGoal(read.goal) });
+  return keepsLeadText(plain, withGoal) ? withGoal : plain;
 }
 
 /** Name what was retired in spare bytes: each hold, else its count. `omitted` counts them anyway. */
@@ -4791,7 +4842,12 @@ function finishLeadView(
       break;
     }
   }
-  fitted = fitLeadAddition(fitted, limit, { ...fitted, goal });
+  fitted = fitLeadAddition(
+    fitted,
+    limit,
+    { ...fitted, goal },
+    { ...fitted, goal: briefGoal(goal) },
+  );
   return { ...fitted, budget: { ...budget, bytes: Buffer.byteLength(JSON.stringify(fitted)) } };
 }
 

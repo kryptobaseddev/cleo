@@ -1727,15 +1727,32 @@ export interface ResumeLeadCheckpointAge extends ResumeCheckpointFreshness {
   recovery: ResumeLeadCheckpointRecovery | Pick<ResumeLeadCheckpointRecovery, 'read'>;
 }
 
-/** Latest project goal across harnesses. Proof counts cover goal criteria, not linked tasks. */
+/**
+ * The project's current goal, whichever harness set it: the open one with the newest activity,
+ * else the last finished run. A goal stays current until it is met, ended or replaced, also when
+ * its run is used up. Proof counts cover goal criteria, not linked tasks.
+ */
 export type ResumeGoal =
   | { status: 'none' }
   | { status: 'unknown' | 'withheld'; read: 'cleo goal status' }
   | {
-      status: Exclude<GoalRuntimeRunStatus, 'none'>;
-      /** The runtime selects one run. Other project goals can still be active. */
-      selection?: 'latest-live' | 'latest-finished';
+      /** `files-missing`: only the stored copy is left, so no state of the run is live. */
+      status: Exclude<GoalRuntimeRunStatus, 'none'> | 'files-missing';
+      /** `latest-open`: the goal is open and nobody drives it. */
+      selection?: 'latest-live' | 'latest-open' | 'latest-finished';
+      /** The goal's id. */
       goal: string;
+      title?: string;
+      /** Set when nobody drives the goal: why. */
+      state?: string;
+      /** The command that continues it then. */
+      continue?: string;
+      /** Harness that holds the run. */
+      harness?: string;
+      /** Next action the holder recorded. */
+      step?: string;
+      /** The other open goals as a count, with the command that lists them. */
+      others?: string;
       runId: string;
       proven: number;
       total: number;
