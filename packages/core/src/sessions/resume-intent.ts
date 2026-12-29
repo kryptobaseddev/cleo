@@ -594,14 +594,20 @@ function decodeTaskSearch(
   return entries;
 }
 
+/** Transient search failures do not revoke access to earlier results. */
+function mailboxRefused(result: MbxRunResult): boolean {
+  return (
+    result.exitCode === 6 ||
+    (result.exitCode === 1 &&
+      /no current identity lease|IDENTITY_NO_CALLER_LEASE/i.test(result.stderr))
+  );
+}
+
 /** Do not expose raw mailbox errors, which can include private details. */
 function mailboxFailure(result: MbxRunResult): string {
   if (result.missing) return 'agentmbx unavailable';
   if (result.exitCode === null) return 'agentmbx search timed out';
-  if (
-    result.exitCode === 1 &&
-    /no current identity lease|IDENTITY_NO_CALLER_LEASE/i.test(result.stderr)
-  )
+  if (result.exitCode === 1 && mailboxRefused(result))
     return 'no current mailbox lease. Run agentmbx identity list and resume in the provider session holding the lease';
   if (result.exitCode === 5)
     return 'AgentMBX store busy. Retry cleo resume after contention clears';
@@ -669,10 +675,11 @@ async function writeMbxNoTasksCache(identity: string): Promise<void> {
 
 /** Recheck the current lease on each resume. A cached mailbox name cannot prove access. */
 async function searchTaskMail(tasks: readonly string[], projectRoot: string, deadline?: number) {
-  const unavailable = (why: string) => ({
+  const unavailable = (why: string | MbxRunResult) => ({
     byTask: new Map<string, ResumeIntentEntry>(),
-    warning: `mbx threads: not read (${why})`,
+    warning: `mbx threads: not read (${typeof why === 'string' ? why : mailboxFailure(why)})`,
     unavailable: true,
+    accessDenied: typeof why !== 'string' && mailboxRefused(why),
   });
   try {
     const { resolveAgentMbxBin, runAgentMbx, runnerOf } = await import(
@@ -698,11 +705,11 @@ async function searchTaskMail(tasks: readonly string[], projectRoot: string, dea
         return unavailable('invalid task ID for legacy search');
       const search = (id: string) => run(['search', id, '--project', root, '--json']);
       const first = await search(tasks[0]!);
-      if (first.exitCode !== 0) return unavailable(mailboxFailure(first));
+      if (first.exitCode !== 0) return unavailable(first);
       const byTask = new Map<string, ResumeIntentEntry>();
       const replies = [first, ...(await Promise.all(tasks.slice(1).map(search)))];
-      const denied = replies.find((reply) => reply.exitCode === 1 || reply.exitCode === 6);
-      if (denied) return unavailable(mailboxFailure(denied));
+      const denied = replies.find(mailboxRefused);
+      if (denied) return unavailable(denied);
       for (const [i, reply] of replies.entries()) {
         if (reply.exitCode !== 0) continue;
         const entry = mbxIntentFromSearch(reply.stdout);
@@ -724,7 +731,7 @@ async function searchTaskMail(tasks: readonly string[], projectRoot: string, dea
       if (identity) await writeMbxNoTasksCache(identity);
       return await runLegacySearch();
     }
-    if (result.exitCode !== 0) return unavailable(mailboxFailure(result));
+    if (result.exitCode !== 0) return unavailable(result);
     const byTask = decodeTaskSearch(result.stdout, tasks);
     return byTask
       ? { byTask, warning: null, unavailable: false }
@@ -756,6 +763,7 @@ export async function readMbxIntents(
   byTask: Map<string, ResumeIntentEntry>;
   warning: string | null;
   unavailable: boolean;
+  accessDenied?: boolean;
 }> {
   const byTask = new Map<string, ResumeIntentEntry>();
   const tasks = [...new Set(ids)].slice(0, MBX_TASKS_MAX);

@@ -6708,7 +6708,10 @@ async function readResumeBoardSnapshot(
     );
   const hasWork = (row: PageRow) =>
     (row.state !== 'ready' && row.state !== 'proposed') || row.waiting_on !== null;
-  const readMailbox = (targetIds: string[], deadline?: number) =>
+  const readMailbox = (
+    targetIds: string[],
+    deadline?: number,
+  ): ReturnType<typeof readMbxIntents> =>
     options.mbx === false
       ? Promise.resolve({
           byTask: new Map<string, ResumeIntentEntry>(),
@@ -6983,7 +6986,7 @@ async function readResumeBoardSnapshot(
     }
     const earlySet = new Set(earlyMbxIds);
     const missingIds = inFlight.filter((id) => !earlySet.has(id));
-    const base = earlyMailbox
+    const base: Awaited<ReturnType<typeof readMbxIntents>> = earlyMailbox
       ? await earlyMailbox
       : { byTask: new Map<string, ResumeIntentEntry>(), warning: null, unavailable: false };
     const byTask = new Map<string, ResumeIntentEntry>();
@@ -6996,6 +6999,11 @@ async function readResumeBoardSnapshot(
       if (w && !mbxWarnings.includes(w)) mbxWarnings.push(w);
     };
     pushWarning(base.warning);
+    const unchecked = (count: number, reason: string) =>
+      pushWarning(
+        `mbx threads: ${reason} with ${count} tasks unchecked. Retry with --limit ${MBX_TASKS_MAX} and follow the task cursor.`,
+      );
+    if (base.unavailable && !base.accessDenied) unchecked(inFlight.length, 'interrupted');
     // Only skip the follow-up fetch on a global mailbox outage; a non-fatal
     // warning (such as legacy AgentMBX scope limitations) must still read mail
     // for branch- or PR-backed ready and proposed tasks (T15265).
@@ -7015,15 +7023,14 @@ async function readResumeBoardSnapshot(
                 deadline,
               );
         if (!extra || typeof extra === 'symbol') {
-          pushWarning(
-            `mbx threads: deadline exceeded with ${missingIds.length - i} tasks unchecked. Retry with --limit ${MBX_TASKS_MAX} and follow the task cursor.`,
-          );
+          unchecked(missingIds.length - i, 'deadline exceeded');
           break;
         }
         pushWarning(extra.warning);
         if (extra.unavailable) {
-          // A later lease refusal invalidates the earlier mailbox snapshot too.
-          byTask.clear();
+          // Only a refused lease or grant invalidates the earlier authorized pages.
+          if (extra.accessDenied) byTask.clear();
+          else unchecked(missingIds.length - i, 'interrupted');
           break;
         }
         for (const [id, hit] of extra.byTask) byTask.set(id, hit);

@@ -1225,7 +1225,7 @@ it('keeps task mail past the tenth row and stops on loss of the mailbox lease (T
   }
   const mbx = await import('../../orchestrate/agentmbx.js');
   const batches: string[][] = [];
-  let failure: 'revoke' | 'stall' | undefined;
+  let failure: 'revoke' | 'stall' | 'busy' | 'timeout' | 'invalid' | 'lease' | undefined;
   const timeouts: (number | undefined)[] = [];
   vi.spyOn(mbx, 'runnerOf').mockReturnValue(async (args, opts) => {
     const ok = { missing: false, exitCode: 0, stderr: '' };
@@ -1234,6 +1234,12 @@ it('keeps task mail past the tenth row and stops on loss of the mailbox lease (T
     timeouts.push(opts?.timeoutMs);
     batches.push(ids);
     if (failure === 'stall' && batches.length === 2) return new Promise<never>(() => {});
+    if (batches.length === 2 && failure === 'busy')
+      return { ...ok, exitCode: 5, stderr: 'private lock', stdout: '' };
+    if (batches.length === 2 && failure === 'timeout') return { ...ok, exitCode: null, stdout: '' };
+    if (batches.length === 2 && failure === 'invalid') return { ...ok, stdout: 'private response' };
+    if (batches.length === 2 && failure === 'lease')
+      return { ...ok, exitCode: 1, stderr: 'IDENTITY_NO_CALLER_LEASE', stdout: '' };
     if (failure === 'revoke' && batches.length === 2) {
       return { ...ok, exitCode: 6, stderr: 'private denial', stdout: '' };
     }
@@ -1264,6 +1270,22 @@ it('keeps task mail past the tenth row and stops on loss of the mailbox lease (T
     cursor = page.tasks.coverage.nextCursor ?? undefined;
   } while (cursor);
   expect(paged).toEqual(wide.tasks.items);
+
+  for (const cause of ['busy', 'timeout', 'invalid'] as const) {
+    batches.length = 0;
+    failure = cause;
+    const interrupted = await computeResumeBoard(root, options);
+    expect(batches).toHaveLength(2);
+    expect(interrupted.tasks.items.slice(0, 10)).toEqual(wide.tasks.items.slice(0, 10));
+    expect(JSON.stringify(interrupted.tasks.items.slice(10))).not.toContain('peer@host');
+    expect(interrupted.warnings.join(' ')).toMatch(/11 tasks unchecked.*--limit 10/);
+    expect(JSON.stringify(interrupted)).not.toMatch(/private lock|private response/);
+  }
+
+  batches.length = 0;
+  failure = 'lease';
+  expect(JSON.stringify(await computeResumeBoard(root, options))).not.toContain('peer@host');
+  expect(batches).toHaveLength(2);
 
   batches.length = 0;
   failure = 'revoke';
