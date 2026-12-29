@@ -780,8 +780,12 @@ async function composeBriefing(
   // T16577: what the caller saved last. `cleo resume` prints it whole.
   let savedStates: ResumeSavedStates | undefined;
   try {
-    const { savedStatesForResume } = await import('./save-state.js');
-    savedStates = await savedStatesForResume(projectRoot, { brief: true });
+    // Most stores have none, and then its module stays out of the briefing (gate 39).
+    const { hasSavedRecords } = await import('../store/sqlite.js');
+    if (await hasSavedRecords(projectRoot)) {
+      const { savedStatesForResume } = await import('./save-state.js');
+      savedStates = await savedStatesForResume(projectRoot, { brief: true });
+    }
   } catch (error) {
     knowledgeWarnings.push(
       `Saved states unavailable: ${error instanceof Error ? error.message : String(error)}. Run cleo save --list`,
@@ -1001,9 +1005,17 @@ async function composeBriefing(
   }
   // T14275: one line when the machine's last worktree census kept worktrees.
   try {
-    const { censusBriefingLine } = await import('../hygiene/census.js');
-    const census = censusBriefingLine(undefined, projectRoot);
-    if (census !== null) warnings.push(census);
+    // Nothing to say without a hold or a census. The folder name inline: the module and the five
+    // it needs would load for every project (gate 39).
+    const { getCleoHome, worktreeRemovalHeld } = await import('@cleocode/paths');
+    if (
+      existsSync(join(getCleoHome(), 'hygiene', 'census')) ||
+      worktreeRemovalHeld(projectRoot) !== null
+    ) {
+      const { censusBriefingLine } = await import('../hygiene/census.js');
+      const census = censusBriefingLine(undefined, projectRoot);
+      if (census !== null) warnings.push(census);
+    }
   } catch {
     // Advisory only; the census record may not exist yet.
   }
