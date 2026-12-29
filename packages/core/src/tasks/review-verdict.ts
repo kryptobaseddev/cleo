@@ -1134,6 +1134,8 @@ export interface ReviewVerdictInput {
   answers?: string;
   /** Record a shadow verdict (T14372): every check still applies; it never counts toward a merge. */
   shadow?: boolean;
+  /** Test files changed after the merge that the reviewer accepts, and the `main` commit they were read on (T15622). */
+  laterTest?: { commit: string; files: readonly string[] };
   /** Reject the verdict when the retained claim generation differs (task/v1 fencing). */
   expectedEpoch?: number;
 }
@@ -1243,6 +1245,7 @@ export async function recordReviewVerdict(
     });
   }
   const reviewer = await resolveReviewer(projectRoot, env);
+  const laterTest = input.laterTest && readLaterTest(projectRoot, input.laterTest);
 
   const local = input.prNumber === LOCAL_REVIEW;
   const target = local ? 'local' : input.prNumber;
@@ -1449,6 +1452,7 @@ export async function recordReviewVerdict(
     packetSha256: packet.packetSha256,
     acTextSha256: acRow ? acTextSha256(acRow.text) : undefined,
     reviewer,
+    laterTest,
   });
   if (repeat !== undefined) {
     if (input.expectedEpoch !== undefined) {
@@ -1484,6 +1488,7 @@ export async function recordReviewVerdict(
     packetSha256: packet.packetSha256,
     ...(input.answers !== undefined ? { answers: input.answers } : {}),
     ...(input.shadow === true ? { shadow: true as const } : {}),
+    ...(laterTest ? { laterTest } : {}),
     createdAt: new Date().toISOString(),
   };
   const entry = {
@@ -1518,6 +1523,32 @@ export async function recordReviewVerdict(
     });
   }
   return verdict;
+}
+
+/** The full commit and files of a `laterTest`; refused when the commit does not have a file. */
+function readLaterTest(
+  cwd: string,
+  { commit, files }: { commit: string; files: readonly string[] },
+): { commit: string; files: string[] } {
+  const git = (...args: string[]): string =>
+    execFileSync(
+      'git',
+      args,
+      boundedExecOptions({ cwd, encoding: 'utf-8', stdio: ['ignore', 'pipe', 'ignore'] }),
+    ).trim();
+  try {
+    const sha = git('rev-parse', '--verify', '--quiet', '--end-of-options', `${commit}^{commit}`);
+    for (const file of files) git('cat-file', '-e', `${sha}:${file}`);
+    if (files.length > 0) return { commit: sha, files: [...files] };
+  } catch {}
+  // @sync-invariant none:input-shape a later test that git cannot read is refused before anything is written
+  throw new CleoError(
+    ExitCode.VALIDATION_ERROR,
+    `Commit ${commit} does not have ${files.join(', ') || 'a named test file'} here`,
+    {
+      fix: 'Run git fetch, then give a commit of main in --commit and test files relative to the repository root, comma-separated, in --files.',
+    },
+  );
 }
 
 /**
@@ -1588,6 +1619,7 @@ async function repeatedVerdict(
     packetSha256: string;
     acTextSha256: string | undefined;
     reviewer: { sessionId: string; agentId: string | null };
+    laterTest: ReviewVerdict['laterTest'];
   },
 ): Promise<ReviewVerdict | undefined> {
   const prior = (
@@ -1608,7 +1640,8 @@ async function repeatedVerdict(
     latest.packetSha256 === bound.packetSha256 &&
     latest.acTextSha256 === bound.acTextSha256 &&
     (latest.answers ?? undefined) === (input.answers ?? undefined) &&
-    (latest.shadow === true) === (input.shadow === true);
+    (latest.shadow === true) === (input.shadow === true) &&
+    canonicalJson(latest.laterTest ?? null) === canonicalJson(bound.laterTest ?? null);
   return same ? latest : undefined;
 }
 

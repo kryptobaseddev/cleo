@@ -67,6 +67,7 @@ import type {
 import type { CiScopeManifestRef } from '@cleocode/contracts/release/ci-scope-manifest.js';
 import { boundedExecOptions, clearQueryCache, readPortableProjectId } from '@cleocode/paths';
 import { discoveryEnv } from '../git/work-tree.js';
+import { shellQuote } from '../lib/shell-quote.js';
 import {
   _resolveMainRepoFromGitlink,
   captureProjectScope,
@@ -80,6 +81,7 @@ import { withLockSync } from '../store/lock.js';
 import { probePidLiveness } from '../store/pid-alive.js';
 import { createTaskCommandContext } from './command-context.js';
 import type { ComponentLanding } from './component-pr.js';
+import type { ChangedTestGate, ReviewedLaterTest } from './typed-gate-ci.js';
 
 /** The audit action of an applied `Closes:` / `Refs:` line. */
 export const MERGE_CLOSE_AUDIT_ACTION = 'merge_close';
@@ -226,7 +228,13 @@ export interface MergeCloseDeps {
     root: string,
     task: Task,
     mergeSha: string,
-  ): Promise<{ proven: ReadonlyMap<string, string>; problems: readonly string[] }>;
+    /** Test files that non-author reviewers accepted as changed after the merge (T15622). */
+    reviewed?: readonly ReviewedLaterTest[],
+  ): Promise<{
+    proven: ReadonlyMap<string, string>;
+    problems: readonly string[];
+    changed?: readonly ChangedTestGate[];
+  }>;
   /** Open issues carrying a label (one `gh` call), or null when `gh` failed. */
   listLabelledIssues(
     root: string,
@@ -475,6 +483,25 @@ export async function unverifiedCriteria(
   if (headSha === null) return acs.map((ac) => `${ac}: the PR's head is unknown`);
   const { judgeReviewVerdicts } = await import('./review-verdict.js');
   return judgeReviewVerdicts(verdicts, acs, headSha, texts).gaps.map((gap) => gap.reason);
+}
+
+/**
+ * The changed test files that standing `met` verdicts on the PR's head accept (T15622). A verdict
+ * counts only when it would stand alone and no other verdict leaves its criterion unmet.
+ */
+async function reviewedLaterTests(
+  verdicts: readonly ReviewVerdict[],
+  headSha: string | null,
+  texts: ReadonlyMap<string, string>,
+): Promise<ReviewedLaterTest[]> {
+  if (headSha === null) return [];
+  const { judgeReviewVerdicts } = await import('./review-verdict.js');
+  return verdicts.flatMap((v) =>
+    v.laterTest &&
+    [[v], verdicts].every((on) => judgeReviewVerdicts(on, [v.ac], headSha, texts).met.length > 0)
+      ? [{ ac: v.ac, ...v.laterTest, verdictId: v.id }]
+      : [],
+  );
 }
 
 /** A task's current criterion texts by alias, for the verdicts' text binding (T14259). */
@@ -1805,8 +1832,14 @@ async function applyDirective(
   const { readCiSatisfies } = await import('../release/ci-evidence.js');
   const ciProof =
     landing.mergeCommitSha && deps.typedGateCiProof && readCiSatisfies(storeRoot)
-      ? await deps.typedGateCiProof(storeRoot, root, task, landing.mergeCommitSha)
-      : { proven: new Map<string, string>(), problems: [] };
+      ? await deps.typedGateCiProof(
+          storeRoot,
+          root,
+          task,
+          landing.mergeCommitSha,
+          await reviewedLaterTests(verdicts, pr.headRefOid, await currentTexts(storeRoot, taskId)),
+        )
+      : { proven: new Map<string, string>(), problems: [], changed: [] };
   const typedGateCiProven = ciProof.proven;
   // A failed CI read leaves the gate waiting; the reason says why it was not proven.
   const ciProblems = ciProof.problems.length > 0 ? ` (${ciProof.problems.join('; ')})` : '';
@@ -1814,6 +1847,13 @@ async function applyDirective(
     ...captureProjectScope(storeRoot, worktreeScope.getStore()),
     typedGateCommit: landing.mergeCommitSha ?? undefined,
     ...(typedGateCiProven.size > 0 ? { typedGateCiProven } : {}),
+    typedGateReview: new Map(
+      (ciProof.changed ?? []).map((gate) => [
+        `${taskId}#${gate.label}`,
+        `cleo review verdict ${pr.number} --task ${taskId} --ac ${gate.ac} --met --commit ${gate.commit} ` +
+          `--files ${shellQuote(gate.files.join(','))} --reason '<why the newer test covers ${gate.ac}>' --packet '<packetSha256>'`,
+      ]),
+    ),
   };
   const recorded = await worktreeScope.run(gateScope, () =>
     deps.record(storeRoot, taskId, pr.number, [...union], dryRun),
@@ -3344,9 +3384,9 @@ function stepOf<T>(r: EngineResult<T>): StepResult {
 
 /** The default {@link MergeCloseDeps}: `gh`, and the `cleo done --pr` record and complete path. */
 export const defaultMergeCloseDeps: MergeCloseDeps = {
-  async typedGateCiProof(storeRoot, root, task, mergeSha) {
+  async typedGateCiProof(storeRoot, root, task, mergeSha, reviewed) {
     const { proveTypedGatesByCi } = await import('./typed-gate-ci.js');
-    return proveTypedGatesByCi(task, storeRoot, root, mergeSha);
+    return proveTypedGatesByCi(task, storeRoot, root, mergeSha, {}, reviewed);
   },
   async listMergedPrs(root, since, until) {
     const out = await gh(

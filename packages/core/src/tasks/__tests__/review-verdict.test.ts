@@ -589,6 +589,47 @@ describe('recording a verdict (T14122)', () => {
     expect(await reviewVerdictsFor(env.tempDir, 'T001', 8)).toEqual([]);
   });
 
+  it('records the later commit and files of a changed test, and refuses what git does not have (T15622)', async () => {
+    await env.accessor.claimTask('T001', {
+      sessionId: 'ses_author',
+      agentId: 'agent-author',
+      mode: 'acquire',
+    });
+    await bindTestSession(env);
+    const git = (...args: string[]): string =>
+      execFileSync('git', ['-c', 'user.name=t', '-c', 'user.email=t@example.test', ...args], {
+        cwd: env.tempDir,
+        encoding: 'utf-8',
+      }).trim();
+    git('init', '--quiet');
+    const blob = execFileSync('git', ['hash-object', '-w', '--stdin'], {
+      cwd: env.tempDir,
+      input: 'test',
+      encoding: 'utf-8',
+    }).trim();
+    git('update-index', '--add', '--cacheinfo', `100644,${blob},src/list.test.ts`);
+    git('commit', '--quiet', '--no-verify', '-m', 'later test');
+    const commit = git('rev-parse', 'HEAD');
+    const met = { verdict: 'met' as const, reason: 'The newer test still covers it.' };
+
+    const plain = await record(met);
+    const later = await record({
+      ...met,
+      laterTest: { commit: commit.slice(0, 10), files: ['src/list.test.ts'] },
+    });
+    expect(later.laterTest).toEqual({ commit, files: ['src/list.test.ts'] });
+    expect(later.id).not.toBe(plain.id);
+    for (const laterTest of [
+      { commit, files: ['src/other.test.ts'] },
+      { commit: 'd'.repeat(40), files: ['src/list.test.ts'] },
+      { commit, files: [] },
+    ])
+      await expect(record({ ...met, laterTest })).rejects.toMatchObject({
+        fix: expect.stringContaining('git fetch'),
+      });
+    expect(await reviewVerdictsFor(env.tempDir, 'T001', 7)).toEqual([plain, later]);
+  });
+
   it('fences new and repeated verdicts to the remote claim generation', async () => {
     await env.accessor.claimTask('T001', {
       sessionId: 'ses_remote',

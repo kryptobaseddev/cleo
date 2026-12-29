@@ -971,6 +971,16 @@ describe('merged-PR CI replaces local tool runs when the project opts in (T12634
     });
     const unproven = await worktreeScope.run(scope(), () => deriveTaskEvidence(id, options));
     expect(unproven.blockers.map((b) => b.code)).toEqual(['typed-gate-not-run']);
+    expect(unproven.blockers[0]?.next.command).toContain('worktree add');
+    // T15622: a test that changed after the merge needs a reviewer, not a run of the old test.
+    const typedGateReview = new Map([[`${id}#CI-RAN`, 'cleo review verdict 42']]);
+    const changed = await worktreeScope.run({ ...scope(), typedGateReview }, () =>
+      deriveTaskEvidence(id, options),
+    );
+    expect(changed.blockers[0]?.next).toMatchObject({
+      command: 'cleo review verdict 42',
+      reason: expect.stringContaining('a reviewer who is not an author'),
+    });
     const proven = await worktreeScope.run(
       scope(new Map([[`${id}#CI-RAN`, 'src/a.test.ts: 3 passing']])),
       () => deriveTaskEvidence(id, options),

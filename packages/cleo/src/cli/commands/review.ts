@@ -124,6 +124,16 @@ const verdictCommand = defineCommand({
       description:
         'With --met: the id of the earlier unmet verdict on this head it answers (an unanswered unmet keeps the criterion unmet)',
     },
+    commit: {
+      type: 'string',
+      description:
+        'With --files: the later main commit on which you read test files that changed after the merge',
+    },
+    files: {
+      type: 'string',
+      description:
+        'With --met and --commit: the changed test files that still test the criterion, comma-separated; a green main run with the same files then proves its typed test gate',
+    },
     shadow: {
       type: 'boolean',
       description:
@@ -136,6 +146,9 @@ const verdictCommand = defineCommand({
     if ((args.met === true) === (args.unmet === true)) {
       return invalid('Give exactly one of --met or --unmet');
     }
+    const later = [args.commit, args.files].filter((v) => typeof v === 'string' && v !== '');
+    if (later.length === 1 || (later.length === 2 && (args.met !== true || pr === LOCAL_REVIEW)))
+      return invalid('Give --commit and --files together, with --met, on a PR number');
     const root = getProjectRoot();
     const verdict = await recordReviewVerdict(root, {
       prNumber: pr,
@@ -146,6 +159,17 @@ const verdictCommand = defineCommand({
       packetSha256: String(args.packet),
       ...(typeof args.answers === 'string' && args.answers !== '' ? { answers: args.answers } : {}),
       ...(args.shadow === true ? { shadow: true } : {}),
+      ...(later.length === 2
+        ? {
+            laterTest: {
+              commit: String(args.commit),
+              files: String(args.files)
+                .split(',')
+                .map((file) => file.trim())
+                .filter((file) => file !== ''),
+            },
+          }
+        : {}),
     });
     // T14817: a counted verdict changes what the PR's cleo/merge-close status says (and, on a
     // merged PR, whether its task can close); refresh both now instead of at the next lazy sweep.

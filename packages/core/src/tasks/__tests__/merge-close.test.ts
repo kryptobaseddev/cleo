@@ -4327,6 +4327,120 @@ describe('the sweep proves a typed test gate from a merged CI results artifact (
     expect(swept.prs[0]?.outcomes[0]?.action).toBe('closed');
   });
 
+  it('takes a test changed after the merge once a non-author accepted it, and asks for that (T15622)', async () => {
+    writeFileSync(
+      join(root, '.cleo', 'project-context.json'),
+      JSON.stringify({
+        evidence: { ciSatisfies: true, ciChecks: { jobs: { tests: ['Unit Tests'] } } },
+      }),
+    );
+    const id = await seedTask(['merged code ships']);
+    const file = 'packages/x/src/a.test.ts';
+    await reqAdd(
+      root,
+      id,
+      {
+        kind: 'test',
+        command: 'pnpm',
+        args: ['exec', 'vitest', 'run', file],
+        expect: 'exit0',
+        req: 'CI-2',
+        description: 'the merged test file',
+      },
+      env.accessor,
+    );
+    const merged = pr(61, `Closes: ${id} AC1,AC2`);
+    const head = merged.headRefOid ?? '';
+    const newer = 'c'.repeat(40);
+    const met = [verdict(id, 61, 'AC1', head, 'met'), verdict(id, 61, 'AC2', head, 'met')];
+    const accepts = (v: ReviewVerdict): ReviewVerdict => ({
+      ...v,
+      id: `later-${v.id}`,
+      createdAt: '2026-10-28T09:00:00Z',
+      laterTest: { commit: newer, files: [file] },
+    });
+    const { deps, calls } = fakeDeps([merged]);
+    let asked: string | undefined;
+    const sweep = (verdicts: ReviewVerdict[]) =>
+      sweepMergedClosures(
+        root,
+        { force: true },
+        {
+          ...deps,
+          reviewVerdicts: async () => verdicts,
+          typedGateCiProof: (storeRoot, repoRoot, task, mergeSha, reviewed) =>
+            proveTypedGatesByCi(
+              task,
+              storeRoot,
+              repoRoot,
+              mergeSha,
+              {
+                fetchChecks: async (sha) => ({
+                  ok: true,
+                  checks: [
+                    {
+                      id: 1,
+                      name: 'Unit Tests',
+                      source: 'check-run',
+                      status: 'completed',
+                      conclusion: 'success',
+                      headSha: sha,
+                      event: 'push',
+                      runId: sha === newer ? 2 : 1,
+                    },
+                  ],
+                }),
+                fetchTestResults: async (runId) => ({
+                  ok: true,
+                  artifacts:
+                    runId === 2
+                      ? [
+                          {
+                            name: 'test-timings-unit',
+                            job: 'Unit Tests',
+                            results: { [file]: { status: 'passed', passed: 3, failed: 0 } },
+                          },
+                        ]
+                      : [],
+                }),
+                laterCommits: () => [newer],
+                touchingCommits: () => [{ sha: newer, parents: 2 }],
+              },
+              reviewed,
+            ),
+          record: async (...args) => {
+            const scope = worktreeScope.getStore();
+            asked = scope?.typedGateReview?.get(`${id}#CI-2`);
+            return scope?.typedGateCiProven?.size
+              ? deps.record(...args)
+              : { ok: false, reason: 'typed gate not run' };
+          },
+        },
+      );
+
+    const author = { sessionId: 'ses_author', agentId: 'author' };
+    for (const [what, verdicts] of Object.entries({
+      'no verdict on the changed test': met,
+      'the verdict of an author': [
+        { ...accepts(met[1]!), reviewer: author, createdAt: '2026-10-28T07:00:00Z' },
+        ...met,
+      ],
+      'a verdict on another criterion': [...met, accepts(met[0]!)],
+    })) {
+      expect(waitingOn(await sweep(verdicts)), what).toMatch(
+        /typed gate not run.*a\.test\.ts changed before the later run on cccccccccccc/,
+      );
+    }
+    expect(calls.complete).toEqual([]);
+    expect(asked).toContain(
+      `cleo review verdict 61 --task ${id} --ac AC2 --met --commit ${newer} --files `,
+    );
+    expect(asked).toContain(file);
+
+    expect((await sweep([...met, accepts(met[1]!)])).closed).toEqual([id]);
+    expect(asked).toBeUndefined();
+  });
+
   it('waits, naming the failed download, when the artifact cannot be read', async () => {
     const { swept, calls } = await fixture('fails');
     expect(calls.complete).toEqual([]);
