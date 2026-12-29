@@ -1020,6 +1020,7 @@ export async function findJointLanding(
     const head = c.headRefOid;
     if (!hasCommit(root, merge) || !hasCommit(root, head)) {
       return refuse(
+        // @sync-invariant none:local-only reads git and gh; the caller records nothing on a refusal
         'E_EVIDENCE_INSUFFICIENT',
         `PR #${n}'s head or merge commit is not available locally in ${root} (git fetch origin).`,
       );
@@ -1028,6 +1029,7 @@ export async function findJointLanding(
     if (landedBy === merge) return null;
     if (landedBy === null) {
       return refuse(
+        // @sync-invariant none:local-only reads git and gh; the caller records nothing on a refusal
         'E_EVIDENCE_INSUFFICIENT',
         `PR #${n}'s merge commit ${merge.slice(0, 12)} is not on ${defaultRef} yet.`,
       );
@@ -1035,6 +1037,7 @@ export async function findJointLanding(
     const parents = (git(root, ['rev-list', '--parents', '-n', '1', merge]) ?? '').split(' ');
     if (!parents.slice(2).includes(head)) {
       return refuse(
+        // @sync-invariant none:local-only reads git and gh; the caller records nothing on a refusal
         'E_EVIDENCE_CONTENT_MISMATCH',
         `PR #${n}'s exact head ${head.slice(0, 12)} is not a merged parent of ${merge.slice(0, 12)} (squashed, rebased or cherry-picked).`,
       );
@@ -1045,12 +1048,14 @@ export async function findJointLanding(
     const joint = `joint PR #${found.landing.number}`;
     if (!hasCommit(root, jointHead)) {
       return refuse(
+        // @sync-invariant none:local-only reads git and gh; the caller records nothing on a refusal
         'E_EVIDENCE_INSUFFICIENT',
         `The head of ${joint} is not available locally in ${root} (git fetch origin).`,
       );
     }
     if (!isAncestor(root, merge, jointHead)) {
       return refuse(
+        // @sync-invariant none:local-only reads git and gh; the caller records nothing on a refusal
         'E_EVIDENCE_CONTENT_MISMATCH',
         `The head of ${joint} does not contain PR #${n}'s merge commit ${merge.slice(0, 12)}.`,
       );
@@ -1070,6 +1075,7 @@ export async function findJointLanding(
       `${merge}..${jointHead}`,
     ]);
     if (!own || !kept || !solved || !later || direct === null) {
+      // @sync-invariant none:local-only reads git and gh; the caller records nothing on a refusal
       return refuse('E_EVIDENCE_TOOL_FAILED', `git could not compare PR #${n} with ${joint}.`);
     }
     // The merge took the branch's side although the PR's side differs.
@@ -1084,6 +1090,7 @@ export async function findJointLanding(
           ? ['were undone in its merge commit', undone]
           : ['were changed on the joint branch after its merge', changed];
       return refuse(
+        // @sync-invariant none:local-only reads git and gh; the caller records nothing on a refusal
         'E_EVIDENCE_CONTENT_MISMATCH',
         `Files of PR #${n} ${what} (${joint}): ${paths.slice(0, 5).join(', ')}${paths.length > 5 ? ', …' : ''}. Put its Closes:/Refs: lines on ${joint} and record the verdicts on that head.`,
       );
