@@ -7,9 +7,9 @@
 
 import {
   closeSync,
-  copyFileSync,
   openSync,
   readdirSync,
+  readFileSync,
   renameSync,
   writeFileSync,
   writeSync,
@@ -97,20 +97,24 @@ describe('minimum age between automatic copies (T16331)', () => {
   });
 
   it('a young copy from another store does not count', async () => {
+    // CLEO_DIR names the other store until its cleanup, so take its copy first.
     const other = await createTestDb();
+    let theirCopy: Buffer;
     try {
-      await snapshotAfterSessionEnd(other.tempDir, { alwaysSnapshot: true });
-      const theirs = join(other.cleoDir, 'backups', 'sqlite');
-      const [file = ''] = readdirSync(theirs).filter((f) => f.startsWith('tasks-'));
-      await sessionEnd();
-      age(HOUR + 60_000);
-      const foreign = `tasks-${formatBackupTimestamp(new Date(Date.now() - 60_000))}.db`;
-      copyFileSync(join(theirs, file), join(dir, foreign));
-      expect(copyVerified(join(dir, foreign))).toBe(true);
-      expect((await sessionEnd())?.snapshotted).toContain('tasks');
+      const theirs = await snapshotAfterSessionEnd(other.tempDir, { alwaysSnapshot: true });
+      expect(theirs?.snapshotted).toContain('tasks');
+      const theirDir = join(other.cleoDir, 'backups', 'sqlite');
+      const [file = ''] = readdirSync(theirDir).filter((f) => f.startsWith('tasks-'));
+      theirCopy = readFileSync(join(theirDir, file));
     } finally {
       await other.cleanup();
     }
+    expect((await sessionEnd())?.snapshotted).toContain('tasks');
+    age(HOUR + 60_000);
+    const foreign = `tasks-${formatBackupTimestamp(new Date(Date.now() - 60_000))}.db`;
+    writeFileSync(join(dir, foreign), theirCopy);
+    expect(copyVerified(join(dir, foreign))).toBe(true);
+    expect((await sessionEnd())?.snapshotted).toContain('tasks');
   });
 
   it('a young copy taken before an older state was restored does not count', async () => {
