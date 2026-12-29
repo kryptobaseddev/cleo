@@ -416,6 +416,13 @@ describe('savedStatesForResume', () => {
     });
   });
 
+  it('never answers with the states of the project the environment is bound to', async () => {
+    await save('a', 'of one');
+    vi.stubEnv('CLEO_ROOT', root);
+    await expect(savedStatesForResume(other, { agent: 'a' })).rejects.toThrow('bound to the store');
+    expect((await savedStatesForResume(root, { agent: 'a' }))?.own?.text).toBe('of one');
+  });
+
   it('names the command for what it does not show', async () => {
     const long = await save('lead', 'x'.repeat(7000));
     for (let i = 0; i < 14; i++) await save(`helper-${i}`, `state ${i}`);

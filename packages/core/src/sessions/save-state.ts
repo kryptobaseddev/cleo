@@ -392,6 +392,7 @@ async function holdsLeadSeat(root: string, sessionId: string | null, name: strin
  * @param options - `brief`: one line of the own state and the count of the rest. `agent`: who
  *   asks, when it is not the caller of the command.
  * @returns The states, or undefined when nothing was ever saved.
+ * @throws CleoError when the environment binds this process to the store of another project.
  */
 export async function savedStatesForResume(
   project: string,
@@ -399,7 +400,8 @@ export async function savedStatesForResume(
 ): Promise<ResumeSavedStates | undefined> {
   const root = getProjectRoot(project);
   if (!existsSync(resolveDualScopeDbPath('project', root))) return undefined;
-  const all = (await listSavedStates(root)).filter((state) => state.kind !== MIRRORED_FILE_KIND);
+  // The project as it was named: the root above is already the one the environment is bound to.
+  const all = (await listSavedStates(project)).filter((state) => state.kind !== MIRRORED_FILE_KIND);
   if (!all.length) return undefined;
   const { agent, sessionId } = await author(root, options);
   const mine = all.filter(
