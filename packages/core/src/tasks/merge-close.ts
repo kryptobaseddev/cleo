@@ -200,12 +200,6 @@ export interface MergeCloseDeps {
   /** Required check names for the event (PR prechecks by default), including unscoped entries. */
   requiredChecks(storeRoot: string, event?: 'pull_request' | 'push'): Promise<string[]>;
   /**
-   * Required names the project pins to a workflow, so they are job names
-   * (T16335): a green draft run, whose aggregate has another name, never
-   * counts for one. Unset: none is pinned.
-   */
-  requiredJobs?(storeRoot: string): Promise<ReadonlySet<string>>;
-  /**
    * The joint PR whose branch landed this merged PR's exact head, proven in
    * git (T16335); null when the PR landed directly. Unset: no PR is followed.
    */
@@ -655,14 +649,10 @@ export function parseMergeDirectives(body: string): {
 async function judgeMergedPrDetailed(
   pr: MergedPrRecord,
   required: readonly string[],
-  jobNames?: ReadonlySet<string>,
 ): Promise<{ receipt: MergeReceipt; checksStatus: 'missing' | 'pending' | 'failed' | null }> {
   const { directives, errors } = parseMergeDirectives(pr.body);
   const { evaluateRollup } = await import('../release/pr-evidence.js');
-  const ci = evaluateRollup(pr.statusCheckRollup ?? [], required, {
-    prNumber: pr.number,
-    ...(jobNames ? { jobNames } : {}),
-  });
+  const ci = evaluateRollup(pr.statusCheckRollup ?? [], required, { prNumber: pr.number });
   const closesNothing =
     errors.length > 0
       ? `its Closes:/Refs: lines are malformed: ${errors.join(' ')}`
@@ -1670,7 +1660,6 @@ async function jointCi(
   root: string,
   pr: MergedPrRecord,
   required: readonly string[],
-  jobNames: ReadonlySet<string> | undefined,
   deps: MergeCloseDeps,
 ): Promise<JointCi | null> {
   const landed = (await deps.jointLanding?.(root, pr)) ?? null;
@@ -1685,7 +1674,7 @@ async function jointCi(
   const joint = await deps.viewPr(root, number);
   if (joint === null || joint.headRefOid !== headRefOid)
     return { ok: false, waiting: true, reason: `joint PR #${number} could not be read` };
-  const { receipt, checksStatus } = await judgeMergedPrDetailed(joint, required, jobNames);
+  const { receipt, checksStatus } = await judgeMergedPrDetailed(joint, required);
   if (receipt.ciGreen) return { ok: true, pr: joint };
   return {
     ok: false,
@@ -1980,13 +1969,12 @@ async function applyMergedPrs(
       ? (await import('@cleocode/worktree')).createWorktreeDependentsScan()
       : undefined;
   let attributed = 0;
-  const jobNames = await deps.requiredJobs?.(storeRoot);
   for (const pr of [...prs].sort((a, b) => a.mergedAt.localeCompare(b.mergedAt))) {
     if (clock() > deadline) {
       carried.push(pr.number);
       continue;
     }
-    let { receipt, checksStatus } = await judgeMergedPrDetailed(pr, required, jobNames);
+    let { receipt, checksStatus } = await judgeMergedPrDetailed(pr, required);
     // D11295 (T15241): when a merged PR's head rollup failed ONLY because
     // required heavy checks were absent (never failed, cancelled, or pending),
     // consult the pinned scope gate; only an explicit verified `not-applicable`
@@ -2065,7 +2053,7 @@ async function applyMergedPrs(
     }
     let foundJointCi: Promise<JointCi | null> | undefined;
     const findJointCi = (): Promise<JointCi | null> => {
-      foundJointCi ??= jointCi(root, pr, required, jobNames, deps);
+      foundJointCi ??= jointCi(root, pr, required, deps);
       return foundJointCi;
     };
     for (const directive of receipt.directives) {
@@ -3400,18 +3388,25 @@ export const defaultMergeCloseDeps: MergeCloseDeps = {
       (name) => pins[name]?.event === undefined || pins[name]?.event === event,
     );
   },
-  async requiredJobs(storeRoot) {
-    const { loadProjectContext } = await import('../agents/variable-substitution.js');
-    const { readRequiredCheckPins } = await import('../release/pr-evidence.js');
-    const ctx = loadProjectContext(storeRoot);
-    const pins = Object.entries(readRequiredCheckPins(ctx.loaded ? ctx.context : null));
-    return new Set(pins.filter(([, pin]) => pin.workflow !== undefined).map(([name]) => name));
-  },
   async jointLanding(root, pr) {
-    const { defaultViewComponentPr, findJointLanding } = await import('./component-pr.js');
+    const { defaultViewComponentPr, findJointLanding, landingCommitOn } = await import(
+      './component-pr.js'
+    );
     const { resolveOriginDefault } = await import('../git/base-ref.js');
     const defaultRef = resolveOriginDefault(root);
-    if (defaultRef === null) return null;
+    const merge = pr.mergeCommitSha;
+    if (defaultRef === null || merge === null) return null;
+    let landedBy = landingCommitOn(root, merge, defaultRef);
+    if (landedBy === null) {
+      // Right after a merge its commits exist only on the remote.
+      const { fetchOriginDefault } = await import('./change-set.js');
+      if (fetchOriginDefault(root)) {
+        clearQueryCache();
+        landedBy = landingCommitOn(root, merge, defaultRef);
+      }
+    }
+    // Landed directly: git knows, no `gh` call.
+    if (landedBy === merge) return null;
     const view = await defaultViewComponentPr(pr.number, root);
     if (view === null)
       return {
@@ -3419,13 +3414,7 @@ export const defaultMergeCloseDeps: MergeCloseDeps = {
         codeName: 'E_EVIDENCE_TOOL_FAILED',
         reason: `gh could not read the commits of PR #${pr.number}`,
       };
-    const member = { ...view, headRefOid: pr.headRefOid, mergeCommitSha: pr.mergeCommitSha };
-    const found = await findJointLanding(root, member, defaultRef);
-    if (found === null || found.ok || found.codeName !== 'E_EVIDENCE_INSUFFICIENT') return found;
-    // Right after the joint merge its commits exist only on the remote.
-    const { fetchOriginDefault } = await import('./change-set.js');
-    if (!fetchOriginDefault(root)) return found;
-    clearQueryCache();
+    const member = { ...view, headRefOid: pr.headRefOid, mergeCommitSha: merge };
     return findJointLanding(root, member, defaultRef);
   },
   async ghAvailable() {

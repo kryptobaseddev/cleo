@@ -4352,7 +4352,6 @@ describe('a PR that landed inside a joint branch closes on the joint PR (T16335)
       {
         ...deps,
         viewPr: async (_root, n) => (n === 60 ? joint : n === 50 ? member : null),
-        requiredJobs: async () => new Set(['CI']),
         typedGateCiProof: async (_store, _root, _task, sha) => {
           proofShas.push(sha);
           return { proven: new Map<string, string>(), problems: [] };
