@@ -4921,19 +4921,6 @@ async function addLeadFacts(
   // Jobs without a target have no row, so their states are at least counted (T16207).
   if (counts && cli && Object.values(counts).reduce((a, b) => a + b) > (jobs?.items.length ?? 0))
     fitted = fitLeadAddition(fitted, spare, { ...fitted, registeredJobs: { counts, cli } });
-  // Plans never cost a goal, hold, action or PR head. One line may fold task notes and titles (T16615).
-  const { openPlansOrUnknown } = await import('../docs/open-plans.js');
-  const plans = await openPlansOrUnknown(root);
-  if (plans) {
-    const some = (shown: number) => ({ ...plans, lines: plans.lines.slice(0, shown) });
-    const folded = leanerViews(fitted, headsPage).slice(0, 4);
-    fitted = fitLeadAddition(
-      fitted,
-      spare,
-      ...plans.lines.map((_, i) => ({ ...fitted, plans: some(plans.lines.length - i) })),
-      ...[1, 0].flatMap((shown) => folded.map((page) => ({ ...page, plans: some(shown) }))),
-    );
-  }
   if (decisions?.newest.length) {
     const { firstLine } = await import('./resume-lead-view.js');
     const items = decisions.newest.map(({ id, text }) => {
@@ -4950,6 +4937,20 @@ async function addLeadFacts(
         return { ...fitted, decisions: { count, items: shown, ...(rest && { read }) } };
       }),
       { ...fitted, decisions: { count, items: [], read } },
+    );
+  }
+  // Plans never cost a goal, hold, action, PR head or decision, so they come after those. One
+  // line may fold the sync line, task notes and titles (T16615).
+  const { openPlansOrUnknown } = await import('../docs/open-plans.js');
+  const plans = await openPlansOrUnknown(root);
+  if (plans) {
+    const some = (shown: number) => ({ ...plans, lines: plans.lines.slice(0, shown) });
+    const folded = leanerViews(fitted, headsPage).slice(0, 4);
+    fitted = fitLeadAddition(
+      fitted,
+      spare,
+      ...plans.lines.map((_, i) => ({ ...fitted, plans: some(plans.lines.length - i) })),
+      ...[1, 0].flatMap((shown) => folded.map((page) => ({ ...page, plans: some(shown) }))),
     );
   }
   if (projectLesson !== undefined) {

@@ -1231,14 +1231,35 @@ describe('cleo resume leads with the typed handoff (T15646)', () => {
 
   it.each([
     0, 20, 40, 60,
-  ])('plans take no goal, hold or action from resume with %i STOPs (T16615)', async (stops) => {
+  ])('plans take no goal, hold, action or decision from resume with %i STOPs (T16615)', async (stops) => {
     await activeGoal();
+    const { storeDecision } = await import('../../memory/decisions.js');
+    for (const n of [1, 2, 3])
+      await storeDecision(root, {
+        type: 'technical',
+        decision: `Rule number ${n} ${'in force '.repeat(20)}`,
+        rationale: 'Synthetic decision',
+        confidence: 'medium',
+        contextTaskId: 'T4009',
+        confirmationState: 'accepted',
+        decidedBy: 'agent',
+        _skipGate: true,
+      });
     await addStops(0, stops, ' Record approval in the log.');
     const before = await read();
     await addPlans();
     const after = await read();
-    for (const key of ['goal', 'holds', 'savedNextAction', 'blockers', 'status', 'prs'] as const)
+    for (const key of [
+      'goal',
+      'holds',
+      'savedNextAction',
+      'blockers',
+      'status',
+      'prs',
+      'decisions',
+    ] as const)
       expect(after?.[key], key).toEqual(before?.[key]);
+    if (stops === 0) expect(before?.decisions?.items).toHaveLength(3);
     expect(bytes(after)).toBeLessThanOrEqual(8192);
   });
 
