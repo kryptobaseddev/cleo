@@ -3521,5 +3521,126 @@
       "text": "10:7902699be42c8a8e46fbbb4501726517e86b22c56a189f7625a6da49081b2451\n9:2c624232cdd221771294dfbb310aca000a0df6ac8b66b696d90ef06fdefb64a3\nB:ef2d127de37b942baad06145e54b0c619a1f22327b2ebbcfbec78f5564afe39d\na:6b86b273ff34fce19d6b804eff5a3f5747ada4eaa22f1d49c01e52ddb7875b4b\nab:e7f6c011776e8db7cd330b54174fd76f7d0216b612387a5ffcfb81e6f0919683\nb:5feceb66ffc86f38d952786c6d696c79c2dbc239dd4e91b46729d73a27fb57e9\nä:4b227777d4dd1fc61c6f884f48641d02b4d121d3fd328cb08b5531fcacdabf8a\n～:4e07408562bedb8b60ce05c1decfe3ad16b72230967de01f640b7e4729b49fce\n😀:d4735e3a265e16eee03f59718b9b5d03019c07d8b6c51f90da3a666eec13ab35\n",
       "sha256": "d4f6d94f0e7149718ae9907f2331075e9b164cb2f0da97adb3e5e9e5033ab580"
     }
+  ],
+  "tables": [
+    {
+      "name": "live and deleted rows",
+      "rows": [
+        {
+          "uid": "uid-c",
+          "deleted": false,
+          "data": {
+            "status": "pending",
+            "title": "a"
+          },
+          "fhlc": {
+            "status": "1700000000004-000000-11111111-1111-4111-8111-111111111111",
+            "title": "1700000000001-000000-11111111-1111-4111-8111-111111111111"
+          },
+          "merge": {
+            "status": {
+              "leave": "1700000000004-000000-11111111-1111-4111-8111-111111111111"
+            }
+          },
+          "hlc": "1700000000004-000000-11111111-1111-4111-8111-111111111111",
+          "birthFp": "fp-1",
+          "movedTo": null
+        },
+        {
+          "uid": "uid-a",
+          "deleted": true,
+          "data": {},
+          "fhlc": {},
+          "merge": {},
+          "hlc": "1700000000007-000000-11111111-1111-4111-8111-111111111111",
+          "birthFp": "fp-1",
+          "movedTo": null
+        },
+        {
+          "uid": "uid-b",
+          "deleted": false,
+          "data": {
+            "status": "cancelled",
+            "pipeline_stage": "cancelled"
+          },
+          "fhlc": {
+            "status": "1700000000006-000000-11111111-1111-4111-8111-111111111111",
+            "pipeline_stage": "1700000000006-000000-11111111-1111-4111-8111-111111111111"
+          },
+          "merge": {
+            "pipeline_stage": {
+              "derived": true,
+              "leave": "1700000000002-000000-11111111-1111-4111-8111-111111111111",
+              "frontier": [
+                {
+                  "value": "testing",
+                  "hlc": "1700000000003-000000-11111111-1111-4111-8111-111111111111"
+                },
+                {
+                  "value": "implementation",
+                  "hlc": "1700000000005-000000-22222222-2222-4222-8222-222222222222"
+                }
+              ]
+            }
+          },
+          "hlc": "1700000000006-000000-11111111-1111-4111-8111-111111111111",
+          "birthFp": "fp-1",
+          "movedTo": null
+        },
+        {
+          "uid": "uid-1",
+          "deleted": true,
+          "data": {},
+          "fhlc": {},
+          "merge": {},
+          "hlc": "1700000000008-000000-11111111-1111-4111-8111-111111111111",
+          "birthFp": null,
+          "movedTo": "uid-2"
+        }
+      ],
+      "count": 2,
+      "values": {
+        "text": "uid-b:3f3d2196c9a81f140f3891d9312d715197ef83fb2a2391f61395806ea0d1ba5d\nuid-c:0bfd180d141c6942647d1e931c8cb5758c6f5dfb9be7ffcd4f3dabb704980fb1\n",
+        "sha256": "12375fbe010ff43eee6103bd6fb0e4a3f35c911bcafe79c11c818543761835c5"
+      },
+      "merge": {
+        "text": "uid-1:3638e84afc44636cd53ebab3002dcf4b68b3be0bc4cec16fd4b410054b35a52b\nuid-a:6f3c18d5c0d30405857410701a646908faa0c573259f9c60f1c154b4b1992a9a\nuid-b:4fd73d6ac97c8f9da059c4d8e5f414f805a8741d273cdbc0b04efdec8e3b631b\nuid-c:fda1e48106c9b293bd1270d2990ea1d23c13bcb69563c7e3eeb1949b6699ccd1\n",
+        "sha256": "bf68f17ad4cda222b1921d858d9a726740be10de198890c420beb409f784886e"
+      }
+    },
+    {
+      "name": "only deleted rows",
+      "rows": [
+        {
+          "uid": "uid-b",
+          "deleted": true,
+          "data": {},
+          "fhlc": {},
+          "merge": {},
+          "hlc": "1700000000008-000000-11111111-1111-4111-8111-111111111111",
+          "birthFp": null,
+          "movedTo": "uid-2"
+        },
+        {
+          "uid": "uid-a",
+          "deleted": true,
+          "data": {},
+          "fhlc": {},
+          "merge": {},
+          "hlc": "1700000000007-000000-11111111-1111-4111-8111-111111111111",
+          "birthFp": "fp-1",
+          "movedTo": null
+        }
+      ],
+      "count": 0,
+      "values": {
+        "text": "",
+        "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+      },
+      "merge": {
+        "text": "uid-a:6f3c18d5c0d30405857410701a646908faa0c573259f9c60f1c154b4b1992a9a\nuid-b:3638e84afc44636cd53ebab3002dcf4b68b3be0bc4cec16fd4b410054b35a52b\n",
+        "sha256": "7a9c13d5496769fe669d097f5751f35fcae1b3b41f0687612f31f2080a0dd8c7"
+      }
+    }
   ]
 }

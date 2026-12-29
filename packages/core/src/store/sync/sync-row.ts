@@ -29,7 +29,7 @@ export interface SyncRow {
   readonly fhlc: Readonly<Record<string, string>>;
   /** Only the columns that have such state. */
   readonly merge: Readonly<Record<string, SyncFieldMerge>>;
-  /** The newest clock of `fhlc`; of a deleted row the tombstone. */
+  /** The newest clock of `fhlc`; of a deleted row the tombstone; empty for a row without either. */
   readonly hlc: string;
   readonly birthFp: string | null;
   /** The uid this row was re-keyed to. */
@@ -43,8 +43,7 @@ export interface SyncRow {
  *
  * @param state - The row, live or deleted.
  * @param identity - Its birth fingerprint, and the uid it moved to.
- * @returns The row to send or to digest.
- * @throws {Error} When the row has no clock: never seen, or live without a column.
+ * @returns The row to send or to digest. Without any clock its `hlc` is empty, which the server refuses.
  */
 export function syncRowOf(
   state: RowState,
@@ -53,12 +52,12 @@ export function syncRowOf(
   const data: Record<string, LedgerWireValue> = {};
   const fhlc: Record<string, string> = {};
   const merge: Record<string, SyncFieldMerge> = {};
-  let hlc = state.live ? '' : (state.tombstone ?? '');
-  for (const [column, field] of state.live ? Object.entries(state.fields) : []) {
+  let newest = '';
+  for (const [column, field] of Object.entries(state.fields)) {
     const { value, hlc: at, leave, frontier, derived } = field;
     data[column] = value;
     fhlc[column] = at;
-    if (at > hlc) hlc = at;
+    if (at > newest) newest = at;
     if (leave !== undefined || frontier !== undefined || derived !== undefined) {
       merge[column] = {
         ...(leave !== undefined ? { leave } : {}),
@@ -67,10 +66,16 @@ export function syncRowOf(
       };
     }
   }
-  // @sync-invariant none:input-shape a row without a clock is refused before it is sent; nothing is written
-  if (hlc === '') throw new Error('sync row: the row has no clock');
   const { birthFp, movedTo } = identity;
-  return { deleted: !state.live, data, fhlc, merge, hlc, birthFp, movedTo };
+  return {
+    deleted: !state.live,
+    data,
+    fhlc,
+    merge,
+    hlc: state.tombstone ?? newest,
+    birthFp,
+    movedTo,
+  };
 }
 
 /**
@@ -104,6 +109,9 @@ export function syncRowMergeText(row: Omit<SyncRow, 'data'>): string {
 /**
  * The text of a list's checksum: one line `<key>:<value>` per entry, by key in
  * UTF-8 byte order (a plain string sort differs beyond the basic plane).
+ *
+ * A table has two: `rows` over its live rows only, which are also its count,
+ * and `merge` over all rows, deleted ones too.
  *
  * @param entries - The entries, for a table each row's uid and digest.
  * @returns The lines, each with a line feed; empty for no entries.

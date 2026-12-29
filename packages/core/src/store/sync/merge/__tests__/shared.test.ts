@@ -67,6 +67,13 @@ const golden = JSON.parse(readFileSync(VECTORS, 'utf8')) as {
     readonly values: GoldenText;
     readonly merge: GoldenText;
   }>;
+  readonly tables: ReadonlyArray<{
+    readonly name: string;
+    readonly rows: ReadonlyArray<SyncRow & { readonly uid: string }>;
+    readonly count: number;
+    readonly values: GoldenText;
+    readonly merge: GoldenText;
+  }>;
   readonly checksums: ReadonlyArray<
     GoldenText & {
       readonly name: string;
@@ -202,6 +209,18 @@ describe('@cleocode/core/sync/merge', () => {
     expect(hashed(checksumText(c.entries))).toEqual({ text: c.text, sha256: c.sha256 });
   });
 
+  it.each(golden.tables.map((c) => [c.name, c] as const))('table: %s', (_name, c) => {
+    const live = c.rows.filter((r) => !r.deleted);
+    expect(live).toHaveLength(c.count);
+    const values = live.map((r) => ({
+      key: r.uid,
+      value: hashed(syncRowValuesText(r.data)).sha256,
+    }));
+    const merge = c.rows.map((r) => ({ key: r.uid, value: hashed(syncRowMergeText(r)).sha256 }));
+    expect(hashed(checksumText(values))).toEqual(c.values);
+    expect(hashed(checksumText(merge))).toEqual(c.merge);
+  });
+
   it('takes the row clock from the fields, not from the stored row', () => {
     // The store after a held edit went out with its old clock: the row clock is newer than every field.
     const at = (n: number) => `170000000000${n}-000000-11111111-1111-4111-8111-111111111111`;
@@ -222,7 +241,7 @@ describe('@cleocode/core/sync/merge', () => {
     );
     const id = { birthFp: null, movedTo: null };
     expect(syncRowOf({ live: true, tombstone: null, fields }, id).hlc).toBe(at(2));
-    expect(() => syncRowOf(UNSEEN_ROW, id)).toThrow(/no clock/);
+    expect(syncRowOf(UNSEEN_ROW, id).hlc).toBe('');
   });
 
   it('decodes a re-key op, which the field merge refuses', () => {
