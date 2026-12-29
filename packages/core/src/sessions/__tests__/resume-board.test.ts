@@ -1425,6 +1425,14 @@ describe('project anchors beyond recent sessions', () => {
     const queue = (...entries: object[]) =>
       note('T9002', stamp + JSON.stringify({ openPRs: entries }));
     const read = () => readResumeLead(root, false);
+    const conflictingLists = [
+      'PRs 430 and 431 checks',
+      'Merge PRs #430, 431 reviews',
+      'Review 430 and 431 comments',
+      'Merge PR (431 checks)',
+      'PRs 430, 430 and 431',
+      'PRs 430 and 1234567 checks',
+    ];
     const refused = async () => {
       const board = await read();
       expect(board.handoff).toMatchObject({ success: false, error: { fix: expect.any(String) } });
@@ -3230,6 +3238,17 @@ describe('project anchors beyond recent sessions', () => {
         const original = await read();
         expect(original.handoff.success).toBe(true);
         const cases: [boolean, string][] = [
+          ...conflictingLists.map((text): [boolean, string] => [false, text]),
+          [true, 'Merge #430, then close T4333'],
+          [true, 'gh pr merge 430, then record AC1 and AC2'],
+          [true, 'gh pr merge 430. Record 28 checks on host1.'],
+          [true, 'Close T9005 after review'],
+          [true, 'Recheck AC2 and AC3'],
+          [true, 'Merge fe3ed439 into main'],
+          [true, 'Close host1 tunnel, then review #430'],
+          [true, 'Merge #430. Wait for 28 checks on host1 first.'],
+          [true, 'Wait for 28 checks on host1 first. Merge #430.'],
+          [true, 'Wait for 47 containers and 8 replicas before merging #430'],
           [true, 'Next action: PR #430 waits for the job on host1; then merge.'],
           [true, 'Wait for ci-us-4 on host1.example.net at epoch 5 before merging #430'],
           [true, 'Wait for 3 jobs and 28 cases on job-4 before reviewing #430'],
@@ -3314,7 +3333,8 @@ describe('project anchors beyond recent sessions', () => {
           [false, 'Check /api/ready --repo other/repo'],
           [false, 'Check /api/ready. Then run gh pr view -R other/repo 430'],
           [false, 'Read https://example.org/repo/pull/430'],
-          [true, 'Review #430 and 3 test shards'],
+          [false, 'Review #430 and 3 test shards'],
+          [true, 'Review #430 with 3 test shards'],
           [true, 'Run gh pr list and triage'],
           [true, 'gh pr status'],
           [true, 'gh pr create --fill'],
@@ -3323,7 +3343,8 @@ describe('project anchors beyond recent sessions', () => {
           [true, 'gh pr merge #430'],
           [true, 'gh pr merge #430 if green'],
           [true, 'Check 430 at 2026-12-23T08:04:33.123Z for a431aaa or 1111111'],
-          [true, 'Merge #430, 3 approvals recorded'],
+          [false, 'Merge #430, 3 approvals recorded'],
+          [true, 'Merge #430 after 3 approvals'],
           [true, 'gh pr merge 430 -r'],
           [true, 'gh pr merge 430 after 3 approvals'],
           [true, 'gh pr checks 430 then wait 5 minutes'],
@@ -3392,7 +3413,10 @@ describe('project anchors beyond recent sessions', () => {
         for (const [allowed, text] of cases) {
           if (!allowed) continue;
           await save(target, render(text));
-          expect((await read()).handoff.success, text).toBe(true);
+          expect((await read()).handoff, text).toMatchObject({
+            success: true,
+            data: { savedNextAction: render(text) },
+          });
         }
       });
 
@@ -6540,14 +6564,16 @@ describe('project anchors beyond recent sessions', () => {
         expect(Buffer.byteLength(JSON.stringify(page))).toBeLessThanOrEqual(8192);
     });
 
-    it('T15799 separates legacy version and path context from a local PR action', async () => {
+    it('T15799 isolates a legacy version path and preserves valid instructions intact', async () => {
       queue(pr);
       const action = 'Review PR #430.';
       for (const context of ['Watch v1/example.', 'Watch v1.', '5 open items on T4009.']) {
         continuation({ savedNextAction: context + ' ' + action });
         expect((await read()).handoff).toMatchObject({
           success: true,
-          data: { ...saved, savedNextAction: action, historicalContext: context },
+          data: context.includes('/')
+            ? { ...saved, savedNextAction: action, historicalContext: context }
+            : { ...saved, savedNextAction: context + ' ' + action },
         });
       }
       continuation({ savedNextAction: action });
@@ -6556,6 +6582,7 @@ describe('project anchors beyond recent sessions', () => {
         data: { ...saved, savedNextAction: action },
       });
       for (const text of [
+        ...conflictingLists,
         'Review PR #431.',
         'Watch v1/example. Review PR #431.',
         'Watch v1/example. Review PR #430. Merge #431.',

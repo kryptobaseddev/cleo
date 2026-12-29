@@ -339,7 +339,7 @@ export function targetFix(pr?: number, short = false) {
   const target = `Name only PR #${pr}.`;
   return short
     ? target
-    : `${target} Put later PRs after "Queue after it: #..." and conditions in --blocker. Name the unit for a count, for example "3 comments".`;
+    : `${target} Put later PRs after "Queue after it: #..." and conditions in --blocker. Separate counts from the PR list, for example "Wait for 3 checks."`;
 }
 
 // These references are for display only. Never use them for a lookup, receipt or target choice.
@@ -416,44 +416,43 @@ export function ambiguousDirection(
   };
 }
 
-// Prose and command flags cannot reliably distinguish a second PR from an
-// unrelated number. Reject ambiguity without rewriting the evidence.
+// A unit never cancels a target in a PR list. Outside a target, quantities and identifiers are prose.
 function checkpointConflict(action: string, pr?: number): string | undefined {
   const prefix = 'Checkpoint action conflicts with its target.';
-  const isTarget = (before: string) =>
-    /(?:#|\b(?:prs?|pulls?(?: requests?)?)(?: no\.?)?|\b(?:merge|close|view|recheck))[\s:/-]*$/i.test(
-      before,
-    ) ||
-    (/\bgh\s+pr\b[^;\n|&]*$/i.test(before) &&
-      !/(?:\b(?:after|wait|for|at|on)|--match-head-commit)\s+$/i.test(before));
+  const named = /(?:#|\b(?:prs?|pulls?(?: requests?)?)(?: no\.?)?)[\s:/(_-]*$/i;
+  const verb = /\b(?:merge|close|view|recheck)\s+$/i;
+  const command = /\bgh\s+pr\b(?:(?!\.\s|\b(?:after|before|then|until|when|if)\b)[^;\n|&])*$/i;
   const text = action.replace(
     /\b[TD]\d+\b|\bAC[1-9]\d*\b|\bv?\d+(?:\.\d+){1,3}(?:-[a-z][\w.-]*)?\b|\b\d{4}-\d{2}-\d{2}(?:T\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?(?:Z|[+-]\d{2}:\d{2})?)?\b|\b\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?Z?\b|\b[a-f0-9]{7,}\b/gi,
-    // Explicit references keep their digits even when they look like
-    // an acceptance criterion, version, date or short revision.
-    (token, index: number) => (isTarget(action.slice(0, index)) ? token : ' '),
+    (token, index: number) => {
+      const before = action.slice(0, index);
+      // A long numeric PR can look like a short SHA.
+      return named.test(before) || (/^\d+$/.test(token) && !/--match-head-commit\s+$/i.test(before))
+        ? token
+        : '_';
+    },
   );
-  for (const word of text.matchAll(/[#\w-]+/g)) {
+  let end: number | undefined;
+  for (const word of text.matchAll(/[#\w-]+(?:\.\d+)*/g)) {
     const token = word[0];
     if (!/\d/.test(token)) continue;
     const before = text.slice(0, word.index);
     const after = text.slice(word.index + token.length);
-    // An explicit reference or command argument takes precedence over a unit or identifier.
-    const target =
-      token.includes('#') || /^(?:prs?|pulls?)[-_]?\d/i.test(token) || isTarget(before);
-    if (!target) {
-      if (/^[a-z]/i.test(token)) continue;
-      if (
-        /^\d+$/.test(token) &&
-        (/\b(?:epoch|lane|count|job|attempt|step)\s+$/i.test(before) ||
-          /^\s+(?:(?:and|by|to)\s+\d+\s+)?(?:(?:open|pending|outstanding|test)\s+)?(?:items?|reviews?|heads?|checks?|comments?|approvals?|workers?|jobs?|tests?|shards?|pixels?|seconds?|minutes?|hours?|days?|tasks?|files?|runs?|cases?|rows?|errors?|failures?)\b/i.test(
-            after,
-          ))
-      )
-        continue;
+    const explicit =
+      token.includes('#') || /^(?:prs?|pulls?)[-_]?\d/i.test(token) || named.test(before);
+    if (!explicit) {
+      if (!/^\d/.test(token)) continue;
+      const list =
+        end !== undefined &&
+        /^(?:[\s,;&/+.()-]|\b(?:and|or|then|plus|once)\b)+$/i.test(before.slice(end));
+      const review =
+        /\breview\s+$/i.test(before) && /^\s*(?:$|[,;&/+.-]|(?:and|or|then|plus)\b)/i.test(after);
+      if (!list && !command.test(before) && !review && !verb.test(before)) continue;
     }
     for (const [digits] of token.matchAll(/\d+/g)) {
       if (digits !== pr?.toString()) return `${prefix} Unexpected number ${digits} in "${token}".`;
     }
+    end = word.index + token.length;
   }
   // No authenticated repository binding is available in a historical preview.
   // Treat repository overrides and qualified targets as unverifiable.
@@ -677,21 +676,18 @@ type CheckedHandoff = EngineResult<ResumeLeadCheckpoint> & {
 
 // Pre-T15589 writers put context and instructions in one field. Split only at
 // sentence boundaries, never inside a command or a qualified PR reference.
-function checkpointAction(saved: ResumeLeadCheckpoint): {
-  action?: string;
-  context?: string;
-  conflict?: string;
-} {
+function checkpointAction(saved: ResumeLeadCheckpoint) {
   const text = saved.savedNextAction;
   const pr = 'kind' in saved ? undefined : saved.prNumber;
   const conflict = checkpointConflict(text, pr);
-  const whole = conflict ? { conflict } : { action: text };
-  if (pr === undefined) return whole;
+  if (!conflict) return { action: text };
+  // Only a legacy version path may be isolated. Check all other text together, including lists.
+  if (pr === undefined || checkpointConflict(text.replace(/\bv\d+(?:\/[\w.-]+)+/gi, ' '), pr))
+    return { conflict };
   const sentences = text.split(/(?<=[.!?])\s+|[\r\n]+/u);
-  if (sentences.length === 1) return whole;
   const targets = sentences.filter((sentence) => actionNumber(sentence) !== undefined);
   const [action] = targets;
-  if (!action || targets.length !== 1) return whole;
+  if (!action || targets.length !== 1 || sentences.length === 1) return { conflict };
   const problem = checkpointConflict(action, pr);
   if (problem) return { conflict: problem };
 
@@ -704,15 +700,8 @@ function checkpointAction(saved: ResumeLeadCheckpoint): {
       context,
     )
   )
-    return whole;
-  const rest = context
-    .replace(/\bv\d+\b(?:\/[\w.-]+)*/gi, ' ')
-    .replace(
-      /\blane \d+\b|\b\d+ (?:(?:open|outstanding|pending) )?(?:items?|reviews?|heads?|checks?|comments?|approvals?|workers?|jobs?|tests?)\b/gi,
-      ' ',
-    );
-  if (!conflict && rest === context) return whole;
-  return checkpointConflict(rest) ? whole : { action, context };
+    return { conflict };
+  return { action, context };
 }
 
 /**
