@@ -320,6 +320,25 @@ describe('typed rules (§3.6.6)', () => {
     expect(val(reopen.next, 'verification_json')).toBe('{"v":0}');
   });
 
+  it('T16357: a write on the value the stream holds is no race, so done does not freeze it', () => {
+    const verify = (at: string, was: string | null, v: string): LedgerOp => ({
+      ...op('U', at, { verification_json: v }),
+      b: { verification_json: was },
+    });
+    const done = live({ status: 'done', verification_json: '1' }, h(10));
+    const second = applyOp(done, verify(h(20), '1', '2'), TASKS);
+    expect(second).toMatchObject({ status: 'applied', conflicts: [] });
+    const third = applyOp(second.next, verify(h(30), '2', '3'), TASKS);
+    expect(val(third.next, 'verification_json')).toBe('3');
+    // Another device wrote on '1' too: the first in the stream stays.
+    const raced = applyOp(second.next, verify(h(40, R2), '1', 'x'), TASKS);
+    expect(val(raced.next, 'verification_json')).toBe('2');
+    expect(raced.conflicts[0]).toMatchObject({ resolution: 'incoming-dropped' });
+    // First evidence of a task completed without any.
+    const bare = live({ status: 'done' }, h(10));
+    expect(applyOp(bare, verify(h(20), null, '1'), TASKS).status).toBe('applied');
+  });
+
   it('write-once refuses a different later value', () => {
     const spec: MergeContext = {
       table: { columns: ['k'], rules: { k: { kind: 'write-once', id: 'test.write-once' } } },

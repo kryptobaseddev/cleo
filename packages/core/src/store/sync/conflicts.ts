@@ -53,6 +53,11 @@ export interface ConflictRecord extends ConflictSite {
    * (references as uids), or null when unknown (T13624).
    */
   readonly local: Readonly<Record<string, LedgerWireValue>> | null;
+  /**
+   * The non-secret values of the conflicting columns the merge did not take
+   * (references as uids), or null when it took them or they are unknown (T16357).
+   */
+  readonly incoming: Readonly<Record<string, LedgerValue>> | null;
 }
 
 type ConflictRow = {
@@ -73,6 +78,7 @@ type ConflictRow = {
   created_at: string;
   resolved_at: string | null;
   local_json?: string | null;
+  incoming_json?: string | null;
 };
 
 /**
@@ -85,6 +91,8 @@ type ConflictRow = {
  * @param nowIso - The time.
  * @param local - This store's pre-merge non-secret values of the row, kept for
  *   each conflict's columns (T13624); omitted when unknown.
+ * @param incoming - The op's non-secret values, kept for the columns of a
+ *   conflict that dropped or voided them (T16357).
  */
 export function recordConflicts(
   db: DatabaseSync,
@@ -93,17 +101,22 @@ export function recordConflicts(
   origin: string,
   nowIso: string,
   local?: Readonly<Record<string, LedgerWireValue>> | null,
+  incoming?: Readonly<Record<string, LedgerValue>> | null,
 ): void {
   if (conflicts.length === 0) return;
   const ins = db.prepare(
     `INSERT INTO _sync_conflict (stream, seq, txn_idx, op_idx, kind, tbl, uid, columns_json,
-       rule, resolution, op_hlc, local_hlc, origin, created_at, local_json)
-     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+       rule, resolution, op_hlc, local_hlc, origin, created_at, local_json, incoming_json)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
   );
   for (const c of conflicts) {
-    const kept = local
-      ? Object.fromEntries(c.columns.filter((col) => col in local).map((col) => [col, local[col]]))
-      : null;
+    const keep = (values: Readonly<Record<string, LedgerValue>> | null | undefined) => {
+      const cols = values ? c.columns.filter((col) => col in values) : [];
+      return cols.length > 0
+        ? canonicalJson(Object.fromEntries(cols.map((col) => [col, values?.[col]])))
+        : null;
+    };
+    const lost = c.resolution === 'incoming-dropped' || c.resolution === 'op-voided';
     ins.run(
       site.stream,
       site.seq,
@@ -119,7 +132,8 @@ export function recordConflicts(
       c.localHlc ?? null,
       origin,
       nowIso,
-      kept && Object.keys(kept).length > 0 ? canonicalJson(kept) : null,
+      keep(local),
+      lost ? keep(incoming) : null,
     );
   }
 }
@@ -195,6 +209,7 @@ export function listConflicts(
     createdAt: r.created_at,
     resolvedAt: r.resolved_at,
     local: r.local_json ? (JSON.parse(r.local_json) as Record<string, LedgerWireValue>) : null,
+    incoming: r.incoming_json ? (JSON.parse(r.incoming_json) as Record<string, LedgerValue>) : null,
   }));
 }
 
@@ -342,7 +357,8 @@ export interface ConflictFieldValues {
   readonly column: string;
   /**
    * The incoming op's value (a reference as the target's local key when this
-   * store has it); null when the op did not set it or is no longer in the inbox.
+   * store has it); null when the op did not set it, or neither the inbox nor
+   * the conflict holds it any more.
    */
   readonly theirs: LedgerValue | null;
   /** This store's current value; null when the row is gone. */
@@ -357,7 +373,7 @@ export interface ConflictDetail {
   readonly humanId: string | null;
   /** The Nexus device that wrote the op; null once its inbox row is pruned. */
   readonly deviceId: string | null;
-  /** Whether the incoming op is still in the inbox (applied rows are pruned after a checkpoint). */
+  /** Whether the incoming values are known: the op is still in the inbox, or the conflict kept them. */
   readonly opKnown: boolean;
   readonly fields: readonly ConflictFieldValues[];
 }
@@ -497,7 +513,7 @@ export function conflictDetail(
     keyParts.length > 0 && keyParts.every((p) => p !== null) ? keyParts.join('/') : null;
   const fields = c.columns.map((column): ConflictFieldValues => {
     if (def?.secret.has(column)) return { column, theirs: null, mine: null, withheld: true };
-    const raw = op?.a?.[column] ?? op?.k?.[column] ?? null;
+    const raw = op?.a?.[column] ?? op?.k?.[column] ?? c.incoming?.[column] ?? null;
     const ref = def?.refs.get(column);
     // Mine is what this store held before the merge (T13624), else its current value.
     const kept = c.local?.[column];
@@ -513,5 +529,5 @@ export function conflictDetail(
       withheld: false,
     };
   });
-  return { humanId, deviceId, opKnown: op !== undefined, fields };
+  return { humanId, deviceId, opKnown: op !== undefined || c.incoming !== null, fields };
 }

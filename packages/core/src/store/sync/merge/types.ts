@@ -94,8 +94,9 @@ export type FieldRule =
   | {
       /**
        * The column is frozen while `column` holds one of `values`
-       * (verification_json once status = done). A write is refused unless the
-       * transaction's `actor.op` is an unfreeze op.
+       * (verification_json once status = done). A write is refused unless its
+       * before-image is the value the column holds (its writer had seen it,
+       * T16357) or the transaction's `actor.op` is an unfreeze op.
        */
       readonly kind: 'frozen-while';
       readonly id: string;

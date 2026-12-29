@@ -864,7 +864,11 @@ function effect(
             .map(([col, f]) => [col, f.value]),
         )
       : null;
-    recordConflicts(db, siteOf(st, opIdx), out.conflicts, st.replicaId, nowIso, local);
+    // And the values it did not take, which the inbox alone held (T16357).
+    const incoming = Object.fromEntries(
+      Object.entries(op.a ?? {}).filter(([col]) => !def.secret.has(col)),
+    );
+    recordConflicts(db, siteOf(st, opIdx), out.conflicts, st.replicaId, nowIso, local, incoming);
   }
   return out.conflicts.length;
 }

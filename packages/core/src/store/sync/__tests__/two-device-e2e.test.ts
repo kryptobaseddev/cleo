@@ -58,6 +58,7 @@ import {
   ROW_IDENTITY_RECIPE,
   ROW_IDENTITY_RECIPE_KEY,
 } from '../../row-identity.js';
+import { resolveConflictKeeping } from '../apply/resolve-conflict.js';
 import {
   captureTableDef,
   dropCaptureTriggers,
@@ -490,6 +491,80 @@ describe('two devices editing one task converge (T13371)', () => {
     // A is untouched.
     const atA = planRepair(a.db, 'project', 'tasks_tasks');
     expect(atA.updates.length).toBe(0);
+  });
+});
+
+describe('evidence recorded again on a done task (T16357)', () => {
+  const evidence = (r: Replica): unknown =>
+    r.db.prepare("SELECT verification_json AS v FROM tasks_tasks WHERE id = 'T1'").get()?.v;
+  const record = (r: Replica, v: string): void =>
+    write(r.db, `UPDATE tasks_tasks SET verification_json = '{"v":"${v}"}' WHERE id = 'T1'`);
+
+  /** T1 is done with evidence 'first' on both devices, and A has sequenced its own echo. */
+  async function doneTask() {
+    const { a, b } = await twoDevices();
+    const stream = fakeStream();
+    write(
+      a.db,
+      `INSERT INTO tasks_tasks (id, title, type, status, priority, uid, birth_fp)
+       VALUES ('T1', 'shared task', 'task', 'pending', 'medium', 'uid-T1', 'fp-T1')`,
+    );
+    write(
+      a.db,
+      `UPDATE tasks_tasks SET status = 'done', completed_at = '${new Date(nextClock()).toISOString()}',
+         pipeline_stage = 'contribution', verification_json = '{"v":"first"}' WHERE id = 'T1'`,
+    );
+    await push(a, stream);
+    await pull(a, stream);
+    await pull(b, stream);
+    return { a, b, stream };
+  }
+
+  it('one device: its own later evidence is not taken back, and a second device takes it', async () => {
+    const { a, b, stream } = await doneTask();
+    record(a, 'second');
+    record(a, 'third');
+    await push(a, stream);
+    await pull(a, stream);
+    await pull(b, stream);
+    expect(evidence(a)).toBe('{"v":"third"}');
+    expect(evidence(b)).toBe('{"v":"third"}');
+    expect(conflictKeys(a.db)).toEqual([]);
+    expect(conflictKeys(b.db)).toEqual([]);
+  });
+
+  it('two devices: both keep the first in the stream, and the other value can be taken without the inbox', async () => {
+    const { a, b, stream } = await doneTask();
+    record(a, 'by a');
+    record(b, 'by b');
+    await push(a, stream);
+    await push(b, stream);
+    await pull(a, stream);
+    await pull(b, stream);
+    expect(evidence(a)).toBe('{"v":"by a"}');
+    expect(evidence(b)).toBe('{"v":"by a"}');
+    for (const r of [a, b]) {
+      expect(listConflicts(r.db, { stream: STREAM }).map((c) => [c.rule, c.incoming])).toEqual([
+        ['task.verification.frozen-on-done', { verification_json: '{"v":"by b"}' }],
+      ]);
+    }
+    // A cloud restore replaces the inbox: the conflict alone still holds the value.
+    a.db.exec('DELETE FROM _sync_inbox');
+    const [held] = listConflicts(a.db, { stream: STREAM });
+    expect(
+      resolveConflictKeeping(
+        a.db,
+        'project',
+        held?.id ?? 0,
+        'theirs',
+        new Date(nextClock()).toISOString(),
+      ).written,
+    ).toEqual(['verification_json']);
+    await push(a, stream);
+    await pull(a, stream);
+    await pull(b, stream);
+    expect(evidence(a)).toBe('{"v":"by b"}');
+    expect(evidence(b)).toBe('{"v":"by b"}');
   });
 });
 
