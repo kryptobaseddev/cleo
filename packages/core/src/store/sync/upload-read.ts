@@ -35,9 +35,9 @@ import { loadRowState } from './apply/applier.js';
 import { createApplyWriteApi } from './apply/write-api.js';
 import { captureTableDef } from './capture.js';
 import { type ConflictRecord, conflictIncomingOp, listConflicts } from './conflicts.js';
-import { parseHlc } from './hlc.js';
 import { SYNC_CATALOG, type SyncRowsTable } from './merge/sync-catalog.js';
 import type { RowState } from './merge/types.js';
+import { readRowAuthors } from './row-author.js';
 import { hasTable, UID_ALIAS_JOURNAL_TABLE } from './schema.js';
 import { canonicalJson } from './sealer-values.js';
 import { type StripRules, sharedValue } from './strip-values.js';
@@ -51,9 +51,9 @@ import {
 
 /** Why something of the store is in no page. */
 export type LeftOutReason =
-  /** A personal row that another person wrote or changed. */
+  /** A personal row that another person inserted. */
   | 'other-person'
-  /** A personal row with a writer nobody can name. */
+  /** A personal row whose insert is not known, or came from a replica nobody can name. */
   | 'unknown-author'
   /** Its last change is not sealed, so it has no clock yet. */
   | 'unsealed'
@@ -96,8 +96,12 @@ export interface UploadReadOptions {
     readonly 'portable-project': string | null;
     readonly 'portable-personal': string | null;
   };
-  /** Whether a replica belongs to the person who uploads; null when nobody can tell. */
-  readonly isMine: (replica: string) => boolean | null;
+  /**
+   * Whether a personal row is the uploader's, by the replica that inserted it;
+   * null when nobody can tell. The replica is null when no insert is known: only
+   * in a project that never had a second member is such a row the uploader's.
+   */
+  readonly isMine: (replica: string | null) => boolean | null;
   /** Only what changed since goes into pages. The report always covers everything. */
   readonly before?: SentBefore;
   /** Takes each page. It must not write to `db`: the read ends in a rollback. */
@@ -116,6 +120,12 @@ export interface UploadReading {
 }
 
 type UploadConflict = UploadPageItems['conflicts'][number];
+
+interface TakenRow {
+  readonly live: boolean;
+  readonly cls: TableClass;
+  readonly birthFp: string | null;
+}
 
 const q = (id: string): string => `"${id.replaceAll('"', '""')}"`;
 const sha256 = (text: string): string => createHash('sha256').update(text, 'utf8').digest('hex');
@@ -242,19 +252,6 @@ function withoutLocalParts(state: RowState, strip: StripRules | undefined): RowS
   return { ...state, fields };
 }
 
-/** Every replica that wrote a part of the row. */
-function writersOf(row: SyncRow, origin: string): Set<string> {
-  const clocks = [row.hlc, ...Object.values(row.fhlc)];
-  for (const { leave, frontier = [] } of Object.values(row.merge)) {
-    if (leave !== undefined) clocks.push(leave);
-    clocks.push(...frontier.map((f) => f.hlc));
-  }
-  const writers = new Set(clocks.map((at) => parseHlc(at).replica));
-  // A compacted tombstone has no origin any more.
-  if (origin !== '') writers.add(origin);
-  return writers;
-}
-
 /** The highest number the store knows of a table with counted ids. */
 function highestNumber(db: DatabaseSync, name: string, table: SyncRowsTable): number {
   const id = table.identity.displayId;
@@ -353,13 +350,6 @@ function read(db: DatabaseSync, opts: UploadReadOptions): UploadReading {
     leftOut[table] ??= {};
     leftOut[table][reason] = (leftOut[table][reason] ?? 0) + count;
   };
-  /** Why this person may not upload what these replicas wrote. A home store has one person only. */
-  const notMine = (cls: TableClass, writers: Iterable<string>): LeftOutReason | null => {
-    if (scope !== 'project' || cls !== 'portable-personal') return null;
-    const mine = [...writers].map(isMine);
-    if (mine.includes(false)) return 'other-person';
-    return mine.every((m) => m === true) ? null : 'unknown-author';
-  };
 
   const waiting: Record<string, number> = {};
   if (hasTable(db, '_sync_capture')) {
@@ -374,32 +364,49 @@ function read(db: DatabaseSync, opts: UploadReadOptions): UploadReading {
   const catalog = Object.entries(SYNC_CATALOG[scope]).filter(
     (entry): entry is [string, SyncRowsTable] => entry[1].sync === 'rows' && hasTable(db, entry[0]),
   );
+  const classOf = (table: SyncRowsTable, routed: unknown): TableClass => {
+    const routes = table.rowRouting?.routes ?? {};
+    const own = typeof routed === 'string' && Object.hasOwn(routes, routed) ? routes[routed] : null;
+    return own ?? table.class;
+  };
+  const authorOf = readRowAuthors(
+    db,
+    new Set(
+      catalog
+        .filter(([, { class: cls, rowRouting }]) =>
+          [cls, ...Object.values(rowRouting?.routes ?? {})].includes('portable-personal'),
+        )
+        .map(([name]) => name),
+    ),
+  );
+  /** Why this person may not upload a personal row. A home store has one person only. */
+  const notMine = (inserter: string | null): LeftOutReason | null => {
+    if (scope !== 'project') return null;
+    const mine = isMine(inserter);
+    if (mine === true) return null;
+    return mine === false ? 'other-person' : 'unknown-author';
+  };
   for (const [name, table] of catalog) {
     const pages = pagesOf(table.class);
     const highest = pages ? highestNumber(db, name, table) : 0;
     if (pages && highest > 0) pages.highest[name] = highest;
   }
 
-  /** The rows that are in the report, by table: whether each is live. */
-  const taken = new Map<string, Map<string, boolean>>();
+  /** The rows that are in the report, by table. */
+  const taken = new Map<string, Map<string, TakenRow>>();
   const conflicts = listConflicts(db);
   for (const [name, table] of catalog) {
     const def = captureTableDef(db, scope, name);
     const spec = rowIdentitySpec(scope, name);
     if (!def || !spec) continue;
     const columns = travellingColumns(table, def.strip);
-    const inTable = new Map<string, boolean>();
+    const inTable = new Map<string, TakenRow>();
     taken.set(name, inTable);
-    const routing = table.rowRouting;
-    const take = (uid: string, row: SyncRow, origin: string): void => {
-      const routed = routing ? row.data[routing.column] : undefined;
-      const cls =
-        typeof routed === 'string' && routing && Object.hasOwn(routing.routes, routed)
-          ? routing.routes[routed]
-          : table.class;
+    const take = (uid: string, row: SyncRow): void => {
+      const cls = classOf(table, row.data[table.rowRouting?.column ?? '']);
       const pages = pagesOf(cls);
-      if (!pages || !cls) return;
-      const reason = notMine(cls, writersOf(row, origin));
+      if (!pages) return;
+      const reason = cls === 'portable-personal' ? notMine(authorOf(name, uid, row.birthFp)) : null;
       if (reason) {
         leave(name, reason);
         return;
@@ -412,7 +419,7 @@ function read(db: DatabaseSync, opts: UploadReadOptions): UploadReading {
       pages.tables.set(name, sums);
       if (!row.deleted) sums.rows.push({ key: uid, value: digests.rows });
       sums.merge.push({ key: uid, value: digests.merge });
-      inTable.set(uid, !row.deleted);
+      inTable.set(uid, { live: !row.deleted, cls, birthFp: row.birthFp });
       const sent = before?.row(pages.stream, name, uid);
       if (sent?.rows === digests.rows && sent.merge === digests.merge) return;
       pages.addRow(name, uid, row, digests);
@@ -420,13 +427,12 @@ function read(db: DatabaseSync, opts: UploadReadOptions): UploadReading {
 
     const meta = new Map(
       db
-        .prepare('SELECT uid, hlc, origin, deleted, held, bfp FROM _sync_row_meta WHERE tbl = ?')
+        .prepare('SELECT uid, hlc, deleted, held, bfp FROM _sync_row_meta WHERE tbl = ?')
         .all(name)
         .map((m) => [
           String(m.uid),
           {
             hlc: String(m.hlc),
-            origin: String(m.origin),
             deleted: m.deleted === 1,
             held: m.held === 1,
             bfp: typeof m.bfp === 'string' ? m.bfp : null,
@@ -457,7 +463,7 @@ function read(db: DatabaseSync, opts: UploadReadOptions): UploadReading {
           birthFp,
           movedTo: null,
         });
-        take(uid, row, m.origin);
+        take(uid, row);
       }
     }
     for (const [uid, m] of meta) {
@@ -466,13 +472,13 @@ function read(db: DatabaseSync, opts: UploadReadOptions): UploadReading {
       else if (!m.deleted) leave(name, 'unsealed');
       else {
         const gone: RowState = { live: false, tombstone: m.hlc, fields: {} };
-        take(uid, syncRowOf(gone, columns, { birthFp: m.bfp, movedTo: null }), m.origin);
+        take(uid, syncRowOf(gone, columns, { birthFp: m.bfp, movedTo: null }));
       }
     }
     if (hasTable(db, UID_ALIAS_JOURNAL_TABLE)) {
       const moves = db
         .prepare(
-          `SELECT old_uid, old_bfp, new_uid, origin, hlc FROM ${UID_ALIAS_JOURNAL_TABLE} WHERE tbl = ? ORDER BY old_uid, old_bfp`,
+          `SELECT old_uid, old_bfp, new_uid, hlc FROM ${UID_ALIAS_JOURNAL_TABLE} WHERE tbl = ? ORDER BY old_uid, old_bfp`,
         )
         .all(name);
       for (const move of moves) {
@@ -481,39 +487,51 @@ function read(db: DatabaseSync, opts: UploadReadOptions): UploadReading {
         if (live.has(uid) || meta.has(uid) || inTable.has(uid) || move.new_uid === uid) continue;
         const gone: RowState = { live: false, tombstone: String(move.hlc), fields: {} };
         const identity = { birthFp: String(move.old_bfp), movedTo: String(move.new_uid) };
-        take(uid, syncRowOf(gone, columns, identity), String(move.origin));
+        take(uid, syncRowOf(gone, columns, identity));
       }
     }
   }
 
   const tables = new Map(catalog);
   for (const c of conflicts) {
-    const table = tables.get(c.table);
-    const pages = pagesOf(table?.class);
-    if (table && !pages) continue;
     const conflictId = conflictIdOf(replica, c.id);
-    const sent = pages && before?.conflict(pages.stream, conflictId);
     // The server needs to hear of a settled one only when it knows it as open.
-    if (c.resolvedAt !== null && sent === undefined) continue;
-    const isLive = taken.get(c.table)?.get(c.uid);
+    if (
+      c.resolvedAt !== null &&
+      ![...streams.keys()].some((stream) => before?.conflict(stream, conflictId) !== undefined)
+    ) {
+      continue;
+    }
+    const table = tables.get(c.table);
+    const row = taken.get(c.table)?.get(c.uid);
     const strip = captureTableDef(db, scope, c.table)?.strip;
     const travelling = table ? travellingColumns(table, strip) : new Set<string>();
     const columns = c.columns.filter((column) => travelling.has(column));
+    const values = conflictValues(db, c, columns, strip);
+    const routing = table?.rowRouting?.column ?? '';
+    const routed = values.present[routing] ?? values.incoming[routing];
+    const cls = row?.cls ?? (table && classOf(table, routed));
+    const pages = pagesOf(cls);
+    if (table && !pages) continue;
+    const sent = pages && before?.conflict(pages.stream, conflictId);
+    if (c.resolvedAt !== null && sent === undefined) continue;
     if (!table || !pages || (columns.length === 0 && c.columns.length > 0)) {
       leave(c.table, 'conflict');
       continue;
     }
-    const personal = scope === 'project' && table.class === 'portable-personal';
-    const reason = notMine(table.class, [c.origin]);
-    if (reason || (personal && isLive === undefined)) {
-      leave(c.table, reason ?? 'conflict');
+    // Of a personal row that stays behind, both sides stay behind.
+    const personal = scope === 'project' && cls === 'portable-personal';
+    // Without the routing value the server looks at the row itself.
+    if ((personal && !row) || (routing !== '' && routed === undefined && !row?.live)) {
+      leave(c.table, 'conflict');
       continue;
     }
-    const values = conflictValues(db, c, columns, strip);
-    const routing = table.rowRouting?.column;
-    // Without the routing value the server looks at the row itself.
-    if (routing && !(routing in values.incoming) && !(routing in values.present) && !isLive) {
-      leave(c.table, 'conflict');
+    // An insert, or a change of another row born under this uid, brought values of its own row.
+    const { op } = conflictIncomingOp(db, c);
+    const sameRow = op !== undefined && op.o !== 'I' && (op.bfp ?? null) === row?.birthFp;
+    const reason = personal && !sameRow ? notMine(c.origin) : null;
+    if (reason) {
+      leave(c.table, reason);
       continue;
     }
     const facts = { type: c.kind, tbl: c.table, uid: c.uid, values };
