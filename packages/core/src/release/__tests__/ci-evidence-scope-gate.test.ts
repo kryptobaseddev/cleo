@@ -2043,6 +2043,7 @@ describe('real end-to-end merge-close sweep on faithful hub T129/PR#224 and T179
           requiredGatesByKind: { documentation: ['implemented', 'testsPassed', 'qaPassed'] },
         },
         lifecycle: { mode: 'advisory' },
+        enforcement: { acceptance: { mode: 'warn' } },
         session: { autoStart: false, multiSession: false },
       }),
     );

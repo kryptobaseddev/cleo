@@ -2469,6 +2469,7 @@ describe('a merge whose own CI run was cancelled waits, and is rerun once (T1410
     // A wait on the merge's own CI resolves itself: never commented.
     expect(calls.comments).toHaveLength(0);
     world.recordRefusal = null;
+    world.mergeRun = { runId: 78, status: 'completed', conclusion: 'success' };
     world.now += HOUR * 7;
     const third = await sweepMergedClosures(root, { force: true }, laterSweeps);
     expect(third.closed).toEqual([id]);
@@ -2716,7 +2717,8 @@ describe("the merge run is found by the required check's workflow, not its name 
           },
         },
       );
-      expect(asked).toEqual(['main-only.yml']);
+      // Asked before the evidence too, and anew before a refusal (T16533): only ever that workflow.
+      expect([...new Set(asked)]).toEqual(['main-only.yml']);
       expect(result.prs[0]?.outcomes[0]).toMatchObject({
         action: state === 'failure' ? 'refused' : 'waiting',
         reason: expect.stringContaining('main-only.yml'),
@@ -3524,6 +3526,7 @@ describe('re-review fixes (#2555 at d95a2597c)', () => {
       { force: true },
       {
         ...sweep,
+        complete: deps.complete,
         listMergedPrs: async () => [],
         viewPr: async (_, n) => {
           viewed.push(n);
