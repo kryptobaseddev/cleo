@@ -1,32 +1,41 @@
 import { statSync } from 'node:fs';
 
-function updated(res) {
+function unavailable(res, error) {
   if (res.destroyed || res.writableEnded) return;
-  // Mid-response failures cannot replace the status or leave a cacheable partial response.
+  // An interrupted response cannot be replaced with a new HTTP status.
   if (res.headersSent) return res.destroy();
-  res.writeHead(503, { 'Cache-Control': 'no-store', 'Content-Type': 'text/plain; charset=utf-8' });
-  res.end('CLEO was updated, restart Studio');
+  const missing = !error || error.code === 'ENOENT' || error.code === 'ENOTDIR';
+  res.writeHead(missing ? 503 : 500, {
+    'Cache-Control': 'no-store',
+    'Content-Type': 'text/plain; charset=utf-8',
+  });
+  res.end(missing ? 'CLEO was updated, restart Studio' : 'Unable to read Studio file');
 }
 
-/** Retire the entire running adapter when npm replaces the bundle under it. */
-export function guardStudio(handler, url) {
-  const initial = statSync(url);
+/** Retire the running adapter when npm replaces the bundle under it. */
+export function guardStudio(handler, moduleUrl) {
+  const file = new URL(moduleUrl);
+  const initial = statSync(file);
   return (req, res, next) => {
     let current;
     try {
-      current = statSync(url);
-    } catch {
-      return updated(res);
+      current = statSync(file);
+    } catch (error) {
+      return unavailable(res, error);
     }
-    if (current.dev !== initial.dev || current.ino !== initial.ino ||
-        current.mtimeMs !== initial.mtimeMs || current.size !== initial.size) return updated(res);
+    if (
+      current.dev !== initial.dev ||
+      current.ino !== initial.ino ||
+      current.mtimeMs !== initial.mtimeMs ||
+      current.size !== initial.size
+    ) return unavailable(res);
     return handler(req, res, next);
   };
 }
 
 /** sirv caches file paths at startup. Delay success until this request opens the file. */
 export function sendStudioFile(stream, res, code, headers) {
-  stream.once('error', () => updated(res));
+  stream.once('error', (error) => unavailable(res, error));
   res.once('close', () => stream.destroy());
   stream.once('open', () => {
     if (res.destroyed) return stream.destroy();
