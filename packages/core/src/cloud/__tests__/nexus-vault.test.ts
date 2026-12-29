@@ -6921,6 +6921,26 @@ describe('sync enable push: the genesis checkpoint (T12343 S4-1b)', () => {
       expect(JSON.stringify(await old.json())).toContain('E_STREAM_VERSION');
     });
 
+    it('T16346: what a pull applied is no local change: verify says behind, not diverged, when the cloud moves on', async () => {
+      const { a, aDb, b, bDb } = await journalDevices(true);
+      if (!b || !bDb) throw new Error('no B');
+      await sync(b);
+      const waiting = await on(b, async () =>
+        (await storeOf(bDb))
+          .prepare(
+            "SELECT count(*) AS n FROM _sync_capture WHERE state = 'live' AND kind = 'apply'",
+          )
+          .get(),
+      );
+      expect(Number(waiting?.['n'])).toBeGreaterThan(0);
+      expect((await on(b, () => verifyNexusVault(vopts(b)))).verdict).toBe('match');
+      await on(a, async () => (await storeOf(aDb)).exec(insertTask('T4', 'from A')));
+      await sync(a);
+      expect((await on(b, () => verifyNexusVault(vopts(b)))).verdict).toBe('behind');
+      await on(b, async () => (await storeOf(bDb)).exec(insertTask('T10', 'from B')));
+      expect((await on(b, () => verifyNexusVault(vopts(b)))).verdict).toBe('diverged');
+    });
+
     it('T13867: on a journal head, a table only snapshots carry is listed but does not decide the verdict', async () => {
       const { a, aDb } = await journalDevices(false);
       await on(a, async () =>

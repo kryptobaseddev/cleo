@@ -823,7 +823,7 @@ export interface CloudStatusSyncStream {
   readonly journalInstalled: boolean;
   /** The store's sync flags. */
   readonly flags: CloudSyncFlags;
-  /** Changes made here and not yet sealed into ops; captures of applied changes do not count (T16346). */
+  /** Captured changes not yet sealed into ops (`_sync_capture` live rows). */
   readonly unsealedOps: number;
   /** When the oldest unsealed change was captured (epoch ms), or `null`. */
   readonly oldestUnsealedAtMs: number | null;
@@ -843,7 +843,7 @@ export interface CloudStatusSyncStream {
   readonly undo: CloudStatusUndoBudget;
   /** The seen-transaction ledger's size; it grows until pruning has a proven floor (T13317). */
   readonly seenTxns: CloudStatusSeenTxns;
-  /** Local changes not sent yet: sealed ops, plus the `unsealedOps` captures (T16195). */
+  /** Local changes not sent yet: sealed ops, plus the `unsealedOps` captures (T16195); neither counts what a pull applied (T16346). */
   readonly unsentOps: CloudSyncFact<number>;
   /** The last sequence this store pushed to the server. */
   readonly lastPushedSeq: CloudSyncFact<number>;

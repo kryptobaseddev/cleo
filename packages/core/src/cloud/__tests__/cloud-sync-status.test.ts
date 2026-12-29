@@ -257,6 +257,11 @@ describe('cloud status sync block (T12998)', () => {
     expect(statSync(dbPath).mtimeMs).toBe(before.mtime);
   });
 
+  it('no store anywhere: no block', async () => {
+    const warnings: CloudWarning[] = [];
+    expect(await readCloudSyncStatus(null, null, warnings, home)).toBeUndefined();
+  });
+
   it('changes a pull applied are not unsent; a local one after them is (T16346)', async () => {
     const db = await store(true);
     db.exec('BEGIN IMMEDIATE');
@@ -284,11 +289,6 @@ describe('cloud status sync block (T12998)', () => {
     });
     addTask(await store(true), 'T2');
     expect((await projectBlock()).project?.unsealedOps).toBe(1);
-  });
-
-  it('no store anywhere: no block', async () => {
-    const warnings: CloudWarning[] = [];
-    expect(await readCloudSyncStatus(null, null, warnings, home)).toBeUndefined();
   });
 });
 
