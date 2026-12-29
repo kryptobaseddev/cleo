@@ -1731,34 +1731,36 @@ export interface ResumeLeadCheckpointAge extends ResumeCheckpointFreshness {
 export type ResumeGoalRead = 'cleo goal status' | 'cleo goal status --open';
 
 /**
- * The project's current goal, whichever harness set it: the open one with the newest activity,
+ * The project's current goal, whichever harness set it: the open one the owner set last,
  * else the last finished run. A goal stays current until it is met, ended or replaced, also when
  * its run is used up. Proof counts cover goal criteria, not linked tasks.
  */
 export type ResumeGoal =
   | { status: 'none' }
-  | { status: 'unknown' | 'withheld'; state?: string; read: ResumeGoalRead }
+  | {
+      status: 'unknown' | 'withheld';
+      /** The open goal in one line. It is never left out, however crowded the view is. */
+      line?: string;
+      state?: string;
+      read: ResumeGoalRead;
+    }
   | {
       /**
        * `files-missing`: only the stored copy is left, so no state of the run is live.
-       * `unrecognized`: this CLEO does not know the state; `state` names it.
+       * `unrecognized`: this CLEO does not know the state; `line` names it.
        */
       status: Exclude<GoalRuntimeRunStatus, 'none'> | 'files-missing' | 'unrecognized';
       /** `latest-open`: the goal is open and nobody drives it. */
       selection?: 'latest-live' | 'latest-open' | 'latest-finished';
       /** The goal's id. */
       goal: string;
-      title?: string;
-      /** Set when nobody drives the goal, or its files are not the ones stored: why. */
-      state?: string;
-      /** The command that continues it then. */
-      continue?: string;
-      /** Harness that holds the run. */
-      harness?: string;
+      /**
+       * Title, id, counts, holder or why nobody drives it, the command that goes on, and
+       * the other open goals as a count. Absent for a goal that is over.
+       */
+      line?: string;
       /** Next action the holder recorded. */
       step?: string;
-      /** The other open goals as a count, with the command that lists them. */
-      others?: string;
       runId: string;
       proven: number;
       total: number;

@@ -39,7 +39,7 @@ const RECENT_MS = 7 * 24 * 60 * 60 * 1000;
 export interface GoalRecordLine {
   /** The owner's full text. */
   readonly text: string;
-  /** `set`, `open` after a turn that did not meet it, `met`, or `cleared` by `/goal clear`. */
+  /** `set`, `open` after a turn that did not meet it, `met`, or `cleared` with `/goal clear`. */
   readonly event: 'set' | 'open' | 'met' | 'cleared';
   /** Why the harness judged so. */
   readonly reason: string | null;
@@ -61,13 +61,13 @@ export interface HarnessGoal {
   readonly run: GoalRunCopy;
 }
 
-/** One session file with goal records the store has not seen. */
+/** One session file with goal records the store has not seen, or with more unread than was looked at. */
 export interface UnreadGoals {
   /** The session file. */
   readonly path: string;
   /** The harness session. */
   readonly sessionId: string;
-  /** Its unread goal records, oldest first. */
+  /** Its unread goal records, oldest first. Empty when only the end of the file was read. */
   readonly records: readonly GoalRecordLine[];
 }
 
@@ -174,11 +174,20 @@ export function readGoalRecords(
   }
 }
 
-/** The last records a session file has after an offset, from a bounded part of it. */
-function readTail(path: string, offset: number): ReturnType<typeof readGoalRecords> {
+/**
+ * The last records a session file has after an offset, from a bounded part of it.
+ * `skipped` when none is in that part and unread lines stand before it.
+ */
+function readTail(
+  path: string,
+  offset: number,
+  limit: number,
+): ReturnType<typeof readGoalRecords> & { readonly skipped: boolean } {
   const { size } = statSync(path);
-  if (offset === size) return { records: [], end: size };
-  return readGoalRecords(path, Math.max(offset > size ? 0 : offset, size - TAIL_BYTES));
+  if (offset === size) return { records: [], end: size, skipped: false };
+  const start = offset > size ? 0 : offset;
+  const read = readGoalRecords(path, Math.max(start, size - limit));
+  return { ...read, skipped: read.records.length === 0 && size - limit > start };
 }
 
 /**
@@ -186,13 +195,14 @@ function readTail(path: string, offset: number): ReturnType<typeof readGoalRecor
  *
  * @param root - Project root.
  * @param path - The session file the harness named.
- * @returns Whether it holds goal records the store has not seen.
+ * @param limit - Most of its end that is read here.
+ * @returns Whether it holds goal records the store has not seen, or may hold some.
  */
-export function noteSession(root: string, path: string): boolean {
+export function noteSession(root: string, path: string, limit = TAIL_BYTES): boolean {
   if (!path.endsWith('.jsonl') || !existsSync(path)) return false;
   const known = loadMarks(root).read[path];
-  const { records, end } = readTail(path, known ?? 0);
-  if (records.length === 0) {
+  const { records, end, skipped } = readTail(path, known ?? 0, limit);
+  if (records.length === 0 && !skipped) {
     if (end !== known) markRead(root, path, end);
     return false;
   }
@@ -217,25 +227,27 @@ function sessionFiles(root: string, env: Env): string[] {
 
 /**
  * The session files with goal records the store has not seen. A file without any is
- * marked as read.
+ * marked as read, but never past lines nobody looked at.
  *
  * @param root - Project root.
  * @param store - The store file; what another one holds counts as unread.
  * @param whole - Read all that is unread, not only the end of each file.
  * @param env - Environment that says where Claude Code keeps its files.
- * @returns One entry per session file with such records, with the offset read up to.
+ * @param limit - Most of the end of a file that is read when `whole` is not set.
+ * @returns One entry per session file with such records, or that must be read whole, with the offset read up to.
  */
 export function unreadGoals(
   root: string,
   store: string,
   whole = false,
   env: Env = process.env,
+  limit = TAIL_BYTES,
 ): (UnreadGoals & { readonly end: number })[] {
   const marks = loadMarks(root);
   return sessionFiles(root, env).flatMap((path) => {
     const offset = marks.store === store ? (marks.read[path] ?? 0) : 0;
-    const tail = readTail(path, offset);
-    if (tail.records.length === 0) {
+    const tail = readTail(path, offset, limit);
+    if (tail.records.length === 0 && !tail.skipped) {
       if (tail.end !== offset) markRead(root, path, tail.end, store);
       return [];
     }
@@ -245,8 +257,31 @@ export function unreadGoals(
 }
 
 /**
+ * When a session last wrote anything. A long turn writes no goal record, but its file grows.
+ *
+ * @param root - Project root.
+ * @param sessionId - The harness session.
+ * @param env - Environment that says where Claude Code keeps its files.
+ * @returns Epoch milliseconds, 0 when its file is not found.
+ */
+export function sessionActiveAt(root: string, sessionId: string, env: Env = process.env): number {
+  const name = `${sessionId}.jsonl`;
+  const paths = Object.keys(loadMarks(root).read).filter((path) => basename(path) === name);
+  return Math.max(
+    0,
+    ...[...paths, join(claudeSessionFolder(root, env), name)].map(
+      (path) => statSync(path, { throwIfNoEntry: false })?.mtimeMs ?? 0,
+    ),
+  );
+}
+
+/**
  * The goals of one session after its records. A session has one goal at a time: a new
  * one replaces the one before. Reading the same records twice changes nothing.
+ *
+ * `/goal clear` ends the loop of the harness and not the goal: a program that owns the
+ * session can send it too, so the record does not say by whom. A goal ended with
+ * `cleo goal end` is open again when its session sets it again later.
  *
  * @param sessionId - The harness session.
  * @param records - Its goal records, oldest first.
@@ -266,7 +301,7 @@ export function goalsAfter(
     const open = event === 'set' || event === 'open';
     if (open)
       for (const [other, goal] of goals)
-        if (other !== id && goal.run.status === 'running')
+        if (other !== id && ['running', 'aborted'].includes(goal.run.status))
           goals.set(other, { ...goal, run: { ...goal.run, status: 'superseded' } });
     goals.set(id, {
       id,
@@ -282,8 +317,8 @@ export function goalsAfter(
         next: open ? (reason ?? held?.next ?? null) : null,
         startedAt: Math.min(held?.startedAt ?? at, at),
         updatedAt: at,
-        // Only the owner's /goal clear leaves this record.
-        endedBy: event === 'cleared' ? 'owner' : null,
+        endedBy: event === 'cleared' ? 'unknown' : null,
+        ...(held?.ended && !(event === 'set' && at > held.ended.at) && { ended: held.ended }),
       },
     });
   }

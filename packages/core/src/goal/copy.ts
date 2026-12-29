@@ -12,6 +12,9 @@
  * written, and the goal still counts as changed (`copy-stamp.ts`). A worse reading
  * never replaces a better copy: the store keeps its own and says so.
  *
+ * Each folder has rows of its own. A goal that is in two checkouts is stored twice:
+ * CLEO neither chooses between them nor joins them.
+ *
  * @module @cleocode/core/goal/copy
  * @task T16589
  */
@@ -52,6 +55,7 @@ import { storeHarnessGoals } from './harness-copy.js';
 import { unreadGoals } from './harness-goal.js';
 import {
   contractOf,
+  goalRowId,
   goalStatusOf,
   holdsGoal,
   parseRun,
@@ -78,7 +82,7 @@ const PRIMARY_FILES: readonly string[] = [
 const sha256 = (bytes: Uint8Array): string => createHash('sha256').update(bytes).digest('hex');
 
 const rawFile = z.object({ base64: z.string(), bytes: z.number(), sha256: z.string() });
-/** `cleo-goal-export` v1. Of the head a newer runtime adds, only what run.json lacks is read. */
+/** `cleo-goal-export` v1. Of the head a newer runtime adds, only what the files do not say is read. */
 const goalBundle = z.object({
   format: z.literal('cleo-goal-export'),
   goals: z.array(
@@ -87,7 +91,9 @@ const goalBundle = z.object({
       rootKind: z.string(),
       dir: z.string(),
       primary: z.record(z.string(), rawFile.nullable()),
-      head: z.object({ endedBy: z.string().nullable() }).optional(),
+      head: z
+        .object({ endedBy: z.string().nullable(), damage: z.string().nullable().optional() })
+        .optional(),
       files: z.array(
         z.union([
           z.object({ path: z.string(), symlink: z.string() }),
@@ -106,11 +112,11 @@ export interface GoalCopyResult {
   /** The stored row, or `null` when the goal could not be read. */
   readonly id: string | null;
   /**
-   * `older`: the store holds a later state of this run. `elsewhere`: it follows
-   * the same goal in another checkout. `shadowed`: a draft the runtime does not
-   * read, because the project's current store has the same name. None is copied.
+   * `older`: the store holds a later state of this run. `shadowed`: a draft the
+   * runtime does not read, because the project's current store has the same name.
+   * Neither is copied.
    */
-  readonly state: 'stored' | 'unchanged' | 'older' | 'elsewhere' | 'shadowed' | 'failed';
+  readonly state: 'stored' | 'unchanged' | 'older' | 'shadowed' | 'failed';
   /** Files that are not in the copy, each with its size. */
   readonly notStored: readonly { readonly path: string; readonly bytes: number }[];
   /** Files where the store keeps a fuller version than the one on disk. */
@@ -179,11 +185,47 @@ function tasksOf(contract: GoalContract): string[] {
   return [...new Set([...named, ...proven])].filter((id): id is string => !!id).sort();
 }
 
-/** The id of a stored goal: one row per run, and per owner text of a draft. */
-function goalIdOf(slug: string, run: RunFile | null, contract: GoalContract | undefined): string {
-  if (run) return `${slug}:${run.runId}`;
+/** The row of a goal folder: one per run, and one per owner text of a draft. */
+function goalIdOf(
+  slug: string,
+  folder: string,
+  run: RunFile | null,
+  contract: GoalContract | undefined,
+): string {
+  if (run) return goalRowId(slug, run.runId, folder);
   const text = contract?.intent.verbatim;
-  return `${slug}:draft-${text === undefined ? 'unreadable' : sha256(Buffer.from(text)).slice(0, 12)}`;
+  const draft = text === undefined ? 'unreadable' : sha256(Buffer.from(text)).slice(0, 12);
+  return goalRowId(slug, `draft-${draft}`, folder);
+}
+
+/** The stored runs of a goal in one checkout. */
+function runsOf(db: Pick<NodeSQLiteDatabase, 'select'>, root: string, slug: string) {
+  return db
+    .select({
+      id: tasksGoal.idempotencyKey,
+      status: tasksGoal.status,
+      goalKind: jsonbText<GoalKind>(sql`${tasksGoal.goalKind}`),
+      run: jsonbText<GoalRunCopy | null>(sql`${tasksGoal.run}`),
+    })
+    .from(tasksGoal)
+    .all()
+    .flatMap(({ goalKind: kind, run, ...row }) =>
+      kind.kind === 'contract' && kind.slug === slug && kind.root === root && kind.runId && run
+        ? [{ ...row, kind, run }]
+        : [],
+    )
+    .sort((a, b) => b.run.startedAt - a.run.startedAt);
+}
+
+/** The run in an export. One the runtime calls damaged may be unreadable. */
+function runIn(goal: ExportedGoal, text: string | undefined): RunFile | null {
+  if (text === undefined) return null;
+  try {
+    return parseRun(text);
+  } catch (error) {
+    if (goal.head?.damage) return null;
+    throw error;
+  }
 }
 
 /** Write one file's changed parts, and drop the parts it no longer has. */
@@ -227,14 +269,24 @@ async function copyExported(root: string, goal: ExportedGoal): Promise<GoalCopyR
   const read = readExported(goal);
   const text = (path: string): string | undefined => read.get(path)?.bytes.toString('utf8');
   const runText = text('run.json');
-  const run = runText === undefined ? null : parseRun(runText);
+  const run = runIn(goal, runText);
+  const damage = goal.head?.damage ?? null;
+  const folder = join(root, dir);
   const contract = contractOf(root, slug, run, text);
   const readable =
     parseContract(text('goal.yaml') ?? '', { slug, projectRoot: root }).contract !== undefined;
   const runId = run?.runId ?? null;
-  const id = goalIdOf(slug, run, contract);
-
   const db = (await getDb(root)) as NodeSQLiteDatabase;
+  // A run.json nobody can read does not say which run it was: the last one of this folder.
+  const id =
+    runText !== undefined && !run
+      ? runsOf(db, root, slug).find(({ kind }) => kind.dir === dir)?.id
+      : goalIdOf(slug, folder, run, contract);
+  if (id === undefined) {
+    // @sync-invariant none:local-only nothing readable to store; the goal stays marked as changed
+    throw new Error(`${damage}, and the store holds no earlier copy of ${folder}`);
+  }
+
   return db.transaction(
     // @sync-invariant none:local-only a goal's rows stay on this device
     (tx): GoalCopyResult => {
@@ -255,69 +307,42 @@ async function copyExported(root: string, goal: ExportedGoal): Promise<GoalCopyR
       const knownEnd = stored?.run?.status === run?.status ? stored?.run?.endedBy : null;
       const endedBy = goal.head?.endedBy ?? knownEnd ?? null;
       const copy = runCopy(run, contract, stored?.run ?? null, endedBy);
-      const refused = (state: GoalCopyResult['state'], problem: string): GoalCopyResult => ({
-        slug,
-        id,
-        state,
-        notStored: [],
-        kept: [],
-        problem,
-      });
       const storedRevision = stored?.run?.engineRevision ?? 0;
-      if (stored && storedRevision > copy.engineRevision)
-        return refused(
-          'older',
-          `the store holds revision ${storedRevision}, the folder revision ${copy.engineRevision}`,
-        );
+      if (stored && !damage && storedRevision > copy.engineRevision) {
+        const problem = `the store holds revision ${storedRevision}, the folder revision ${copy.engineRevision}`;
+        return { slug, id, state: 'older', notStored: [], kept: [], problem };
+      }
 
       const merged = mergeFiles(stored?.files ?? [], read, {
         readable,
+        damaged: damage !== null,
         sha256,
         bodyOf: (path) => storedBody(tx, id, path),
       });
       const notStored = [...read.values()]
         .filter(({ listed }) => listed.omitted)
         .map(({ listed: { path, bytes } }) => ({ path, bytes }));
-      const folder = join(root, dir);
-      const followed = storedKind && join(storedKind.root, storedKind.dir);
-      const moved = followed !== null && followed !== folder;
-      const twin = moved && holdsGoal(followed, runId);
-      const problems = [
-        ...(contract ? [] : ['its contract cannot be read; the stored text stays']),
-        ...(twin ? [`the same goal is also in ${followed}`] : []),
-      ];
+      const problem = damage
+        ? `the goal on disk is damaged (${damage}); its files are stored apart from any good copy`
+        : contract
+          ? undefined
+          : 'its contract cannot be read; the stored text stays';
       const result = {
         slug,
         id,
         notStored,
-        kept: merged.kept,
-        ...(problems.length > 0 && { problem: problems.join('; ') }),
+        kept: damage ? [] : merged.kept,
+        ...(problem && { problem }),
       };
       const sameEnd = endedBy === (stored?.run?.endedBy ?? null);
-      if (stored && merged.writes.length === 0 && (twin || (!moved && sameEnd)))
+      if (stored && merged.writes.length === 0 && (damage || sameEnd))
         return { ...result, state: 'unchanged' };
       const now = new Date().toISOString();
-      // Of two copies in two checkouts, only the one that went further is followed:
-      // the higher revision, else the ledger that goes on where the other one ends.
-      const further =
-        copy.engineRevision > storedRevision ||
-        merged.writes.some(({ listed }) => listed.path === 'ledger.jsonl');
-      if (stored && twin && !further) {
-        // Where the ledgers differ, neither is the longer one. The store keeps both and says so.
-        const apart = merged.writes.filter(({ listed }) => listed.variantOf === 'ledger.jsonl');
-        if (apart.length === 0)
-          return refused('elsewhere', `the store follows the same goal in ${followed}`);
-        for (const file of apart) writeParts(tx, id, file);
+      if (stored && damage) {
+        for (const file of merged.writes) writeParts(tx, id, file);
+        const revision = stored.revision + 1;
         tx.update(tasksGoal)
-          .set({
-            files: merged.files.filter(
-              (file) =>
-                stored.files?.some(({ path }) => path === file.path) ||
-                file.variantOf === 'ledger.jsonl',
-            ),
-            revision: stored.revision + 1,
-            updatedAt: now,
-          })
+          .set({ files: [...merged.files], revision, updatedAt: now })
           .where(eq(tasksGoal.idempotencyKey, id))
           .run();
         return { ...result, state: 'stored' };
@@ -356,7 +381,7 @@ async function copyExported(root: string, goal: ExportedGoal): Promise<GoalCopyR
         })
         .onConflictDoUpdate({ target: tasksGoal.idempotencyKey, set: values })
         .run();
-      if (run) endReplacedRuns(tx, slug, now);
+      if (run) endReplacedRuns(tx, root, slug, now);
       return { ...result, state: 'stored' };
     },
     { behavior: 'immediate' },
@@ -364,37 +389,28 @@ async function copyExported(root: string, goal: ExportedGoal): Promise<GoalCopyR
 }
 
 /**
- * End the runs a later one replaced. Checkouts share the store, and each can drive a
- * run of its own, so a run is replaced only when its folder no longer holds it or is
- * an archive. The engine's start time decides which is later, not the time of the copy.
+ * End the runs of this checkout whose folder is gone or an archive, once a later run
+ * or a later place of the same run is stored. The engine's start time decides which
+ * run is later, not the time of the copy.
  */
 // @sync-invariant none:local-only a goal's rows stay on this device, with the runs they replace
 function endReplacedRuns(
   tx: Pick<NodeSQLiteDatabase, 'select' | 'update'>,
+  root: string,
   slug: string,
   now: string,
 ): void {
-  const runs = tx
-    .select({
-      id: tasksGoal.idempotencyKey,
-      status: tasksGoal.status,
-      goalKind: jsonbText<GoalKind>(sql`${tasksGoal.goalKind}`),
-      run: jsonbText<GoalRunCopy | null>(sql`${tasksGoal.run}`),
-    })
-    .from(tasksGoal)
-    .all()
-    .flatMap(({ goalKind: kind, run, ...row }) =>
-      kind.kind === 'contract' && kind.slug === slug && kind.runId && run?.startedAt
-        ? [{ ...row, kind, startedAt: run.startedAt }]
-        : [],
-    );
-  const last = Math.max(...runs.map(({ startedAt }) => startedAt));
+  const runs = runsOf(tx, root, slug);
   const replaced = runs
     .filter(
-      ({ status, startedAt, kind }) =>
+      ({ id, status, kind, run }) =>
         (status === 'active' || status === 'paused') &&
-        startedAt < last &&
-        (kind.rootKind.endsWith('archive') || !holdsGoal(join(kind.root, kind.dir), kind.runId)),
+        (kind.rootKind.endsWith('archive') || !holdsGoal(join(root, kind.dir), kind.runId)) &&
+        runs.some((later) =>
+          later.kind.runId === kind.runId
+            ? later.id !== id && later.run.engineRevision >= run.engineRevision
+            : run.startedAt > 0 && later.run.startedAt > run.startedAt,
+        ),
     )
     .map(({ id }) => id);
   if (replaced.length === 0) return;
@@ -421,7 +437,7 @@ function storedBody(tx: Pick<NodeSQLiteDatabase, 'select'>, id: string, path: st
 async function behind(root: string, slug: string, dir: string, cause: string): Promise<string> {
   try {
     const run = parseRun(readFileSync(join(root, dir, 'run.json'), 'utf8'));
-    const held = (await storedRun(root, slug, run.runId))?.engineRevision ?? 'none';
+    const held = (await storedRevisionOf(root, slug, run.runId)) ?? 'none';
     return `copy behind (stored revision ${held}, on disk ${run.revision ?? 0}): ${cause}`;
   } catch {
     return `copy behind: ${cause}`;
@@ -530,7 +546,7 @@ export async function copyGoals(
 }
 
 /**
- * Whether the store already holds this state of a run or a later one.
+ * Whether the store already holds this checkout's state of a run or a later one.
  *
  * @param projectRoot - Project root.
  * @param slug - The goal.
@@ -544,19 +560,19 @@ export async function isGoalStored(
   runId: string,
   revision: number,
 ): Promise<boolean> {
-  const run = await storedRun(projectRoot, slug, runId);
-  return run !== null && run.engineRevision >= revision;
+  const held = await storedRevisionOf(realpathSync(projectRoot), slug, runId);
+  return held !== undefined && held >= revision;
 }
 
-/** The facts of a stored run, or `null` when the store does not hold it. */
-async function storedRun(root: string, slug: string, runId: string): Promise<GoalRunCopy | null> {
-  const db = (await getDb(root)) as NodeSQLiteDatabase;
-  const row = db
-    .select({ run: jsonbText<GoalRunCopy | null>(sql`${tasksGoal.run}`) })
-    .from(tasksGoal)
-    .where(eq(tasksGoal.idempotencyKey, `${slug}:${runId}`))
-    .get();
-  return row?.run ?? null;
+/** The engine revision this checkout's stored copy of a run is at. */
+async function storedRevisionOf(
+  root: string,
+  slug: string,
+  runId: string,
+): Promise<number | undefined> {
+  const runs = runsOf((await getDb(root)) as NodeSQLiteDatabase, root, slug);
+  const held = runs.filter(({ kind }) => kind.runId === runId);
+  return held.length > 0 ? Math.max(...held.map(({ run }) => run.engineRevision)) : undefined;
 }
 
 /** What {@link restoreGoal} gave back. */
@@ -585,7 +601,8 @@ function occupied(
   const contract = join(folder, 'goal.yaml');
   if (existsSync(join(folder, 'run.json'))) {
     const there = readRun(folder);
-    if (!there || there.runId !== runId) return 'another run is there';
+    if (!there) return 'its run.json cannot be read; move the folder aside first';
+    if (there.runId !== runId) return 'another run is there';
     const onDisk = there.revision ?? 0;
     return revision > onDisk
       ? null
@@ -609,7 +626,7 @@ async function archivedIn(roots: readonly string[], slug: string, runId: string)
  * Give a stored goal back to the runtime, which writes its files and refuses to
  * replace a newer run. It goes into the project's main checkout, never into a
  * worktree. Nothing is handed over when the run has ended or is archived, when
- * another checkout still has the goal, when the folder holds another goal or newer
+ * its own folder in another checkout still has a goal, when the store has only damaged files, when the folder holds another goal or newer
  * work, or when a stored file does not match its hash.
  *
  * @param id - The stored goal's id.
@@ -653,20 +670,30 @@ export async function restoreGoal(
   const { run, status, goalKind } = read.goal;
   const over = run && ['complete', 'aborted', 'superseded'].includes(run.status);
   const archived = runId && (await archivedIn([target, goalKind.root, root], slug, runId));
-  const refusal = over
-    ? `its run is ${run.status}; only an unfinished run can go on`
-    : status !== 'active' && status !== 'paused'
-      ? 'a later run replaced it'
-      : archived || rootKind.endsWith('archive')
-        ? `it is archived in ${archived || followed}`
-        : followed !== folder && holdsGoal(followed, runId)
-          ? `${followed} still has this goal`
-          : occupied(folder, runId, run?.engineRevision ?? 0, contractHash);
+  const refusal = run?.ended
+    ? `it was ended by ${run.ended.by}`
+    : over
+      ? `its run is ${run.status}; only an unfinished run can go on`
+      : status !== 'active' && status !== 'paused'
+        ? 'a later run replaced it'
+        : archived || rootKind.endsWith('archive')
+          ? `it is archived in ${archived || followed}`
+          : followed !== folder && existsSync(join(followed, 'goal.yaml'))
+            ? `${followed} still has ${holdsGoal(followed, runId) ? 'this goal' : 'another run of it'}`
+            : occupied(folder, runId, run?.engineRevision ?? 0, contractHash);
   if (refusal) {
     // @sync-invariant none:local-only two goal folders on this device; nothing is written
     return engineError('E_GOAL_FOLDER_TAKEN', `${id} was not restored to ${folder}: ${refusal}`, {
       exitCode: ExitCode.VALIDATION_ERROR,
       fix: `Look at the folder first: ${relative(target, folder)}. The stored copy is unchanged.`,
+    });
+  }
+  const core = runId ? 'run.json' : 'goal.yaml';
+  if (!read.goal.files.some(({ path }) => path === core)) {
+    // @sync-invariant none:local-only the store never got a good copy; nothing is written
+    return engineError('E_GOAL_COPY_DAMAGED', `The store holds only damaged files of ${id}`, {
+      exitCode: ExitCode.VALIDATION_ERROR,
+      fix: 'Restore a backup of this store that holds the goal: cleo restore backup --help',
     });
   }
   const primary: Record<string, z.infer<typeof rawFile> | null> = Object.fromEntries(

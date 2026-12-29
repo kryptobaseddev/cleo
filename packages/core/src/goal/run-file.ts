@@ -5,6 +5,7 @@
  * @task T16589
  */
 
+import { createHash } from 'node:crypto';
 import { existsSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import type { GoalContract, GoalRunCopy, GoalStatus } from '@cleocode/contracts';
@@ -29,6 +30,19 @@ const runFile = z.object({
 });
 /** One run as its run.json records it. */
 export type RunFile = z.infer<typeof runFile>;
+
+/**
+ * The id of a stored goal. Every folder has rows of its own, so the copy of one
+ * checkout never touches that of another.
+ *
+ * @param slug - The goal.
+ * @param state - Its run id, or `draft-…` for one that never ran.
+ * @param folder - Real path of the goal folder.
+ * @returns The row id.
+ */
+export function goalRowId(slug: string, state: string, folder: string): string {
+  return `${slug}:${state}:${createHash('sha256').update(folder).digest('hex').slice(0, 12)}`;
+}
 
 /**
  * Read a run.json.
@@ -69,15 +83,19 @@ export function holdsGoal(folder: string, runId: string | null): boolean {
 /**
  * Whether a run ended its goal: met, given up by the owner or replaced. An aborted
  * run whose end is not known to be the owner's leaves the goal open, as does every
- * state CLEO does not know.
+ * state CLEO does not know. `cleo goal end` ends a goal in any state.
  *
  * @param run - The run.
  * @returns `true` when the goal is history.
  */
-export function endsGoal(run: Pick<GoalRunCopy, 'status' | 'endedBy'>): boolean {
+export function endsGoal(run: Pick<GoalRunCopy, 'status' | 'endedBy' | 'ended'>): boolean {
+  if (run.ended) return true;
   if (run.status === 'aborted') return run.endedBy === 'owner';
   return run.status === 'complete' || run.status === 'superseded';
 }
+
+/** A moment as a reader needs it: UTC, to the minute. */
+export const minuteOf = (at: number): string => `${new Date(at).toISOString().slice(0, 16)}Z`;
 
 /**
  * CLEO's own state for a runtime state. A run that stopped short of the goal leaves it open.
@@ -85,7 +103,7 @@ export function endsGoal(run: Pick<GoalRunCopy, 'status' | 'endedBy'>): boolean 
  * @param run - The run.
  * @returns The state of the goal's row.
  */
-export function goalStatusOf(run: Pick<GoalRunCopy, 'status' | 'endedBy'>): GoalStatus {
+export function goalStatusOf(run: Pick<GoalRunCopy, 'status' | 'endedBy' | 'ended'>): GoalStatus {
   if (endsGoal(run)) return run.status === 'complete' ? 'satisfied' : 'abandoned';
   return ['running', 'waiting', 'verifying'].includes(run.status) ? 'active' : 'paused';
 }
@@ -110,6 +128,8 @@ export function runCopy(
     : (stored?.criteria ?? []);
   const statements = new Map(listed.map((c) => [c.id, c.statement]));
   const ids = new Set([...statements.keys(), ...Object.keys(run?.criteria ?? {})]);
+  // Work after the end opens the goal again.
+  const ended = (run?.revision ?? 0) <= (stored?.ended?.revision ?? -1) ? stored?.ended : undefined;
   return {
     status: run?.status ?? 'draft',
     engineRevision: run?.revision ?? 0,
@@ -125,6 +145,7 @@ export function runCopy(
     endedBy,
     startedAt: run?.createdAt ?? 0,
     updatedAt: run?.updatedAt ?? 0,
+    ...(ended && { ended }),
   };
 }
 
