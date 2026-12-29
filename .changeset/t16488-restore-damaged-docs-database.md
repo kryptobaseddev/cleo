@@ -13,6 +13,9 @@ whole store was refused as "another process has it open".
   then SQLite's own locks when a copy of the file can take them. A process that
   holds one is still refused, and now named with its program and pid. The dry run
   says the same.
-- Their files are copied raw, with the WAL, before SQLite opens them. A damaged
-  database stays kept as these files, next to the `pre-restore-*` backup, and the
-  answer names them in `damaged`. If a copy fails, nothing is replaced.
+- Their files are copied raw, with the WAL, before SQLite opens them, because
+  opening folds the WAL in. The raw copies of a damaged database stay beside the
+  `pre-restore-*` backup, also when SQLite could still copy it, and the answer
+  names them in `damaged`. If a copy fails, nothing is replaced.
+- When the restore fails after SQLite opened the live files, all raw copies stay,
+  and the error names them.

@@ -75,6 +75,11 @@ export interface StoreRestoreResult {
    */
   readonly undo: string | null;
   /**
+   * Why `undo` is not offered although the replaced store was not found damaged,
+   * for example a full disk when it was verified, and how to undo later (T16489).
+   */
+  readonly undoNote?: string;
+  /**
    * Replaced files that were damaged, kept byte for byte, and what can be done
    * with them: `undo` does not bring them back (T16488). Absent when none was.
    */

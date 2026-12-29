@@ -266,7 +266,7 @@ describe('restoreStoreSnapshot (T13240)', () => {
       expect(staged()).toEqual([]);
     };
 
-    async function expectRestored(vouched = false): Promise<void> {
+    async function expectRestored(vouched = false) {
       const result = await restore({ snapshot: snap, assumeStoppedIfUnverifiable: vouched });
       expect(result.restored).toBe(true);
       expect(taskIds(live)).toEqual(['T001']);
@@ -287,7 +287,6 @@ describe('restoreStoreSnapshot (T13240)', () => {
         () => true,
         () => false,
       );
-      if (part !== 'leftover WAL') expect(verifies).toBe(false);
       if (verifies) expect(result).toMatchObject({ undo });
       else {
         expect(result).toMatchObject({ undo: null, damaged: { files: kept } });
@@ -299,6 +298,7 @@ describe('restoreStoreSnapshot (T13240)', () => {
       expect(
         readdirSync(backups).filter((f) => /\.pre-restore-.*-(?:wal|shm|journal)$/.test(f)),
       ).toEqual([]);
+      return result;
     }
 
     it('nobody holds it: restored, and the damaged store is kept and named', async () => {
@@ -306,7 +306,8 @@ describe('restoreStoreSnapshot (T13240)', () => {
       const plan = await restore({ snapshot: snap, dryRun: true });
       expect(plan.blocked).toBeUndefined();
       untouched();
-      await expectRestored();
+      const { undo } = await expectRestored();
+      if (part !== 'leftover WAL') expect(undo).toBeNull();
     });
 
     it('a live writer: refused, whatever the operator says, and the dry run says so; restored once it is gone', async () => {
@@ -641,6 +642,33 @@ describe('restoreStoreSnapshot (T13240)', () => {
       resetDbState();
     });
     afterEach(() => vi.restoreAllMocks());
+
+    it.each([
+      'the scratch folder takes no copy',
+      'SQLite finds the disk full',
+    ])('%s when the kept store is verified: that is told, not damage (T16489)', async (name) => {
+      const reason = 'no space left';
+      if (name === 'SQLite finds the disk full') {
+        const open = openDb.openCleoDbSnapshot;
+        vi.spyOn(openDb, 'openCleoDbSnapshot').mockImplementation((path, options) => {
+          if (path.includes('verify-copy')) throw Object.assign(new Error(reason), { errcode: 13 });
+          return open(path, options);
+        });
+      } else {
+        const allocate = paths.allocateScratch;
+        vi.spyOn(paths, 'allocateScratch').mockImplementation((options) => {
+          if (options.purpose !== 'verify-copy') return allocate(options);
+          throw Object.assign(new Error(reason), { code: 'ENOSPC' });
+        });
+      }
+      const result = await restore({ snapshot: snap });
+      expect(result).toMatchObject({ restored: true, undo: null });
+      expect(result.damaged).toBeUndefined();
+      expect(result.undoNote).toContain(reason);
+      expect(result.undoNote).toContain(String(result.kept?.path));
+      expect(result.undoNote).toContain(`--id ${result.kept?.backupId} --dry-run`);
+      expect(result.undoNote).not.toMatch(/damage/);
+    });
 
     it('two restores in the same second keep a store each, and both survive', async () => {
       const now = new Date();

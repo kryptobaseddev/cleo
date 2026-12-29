@@ -34,6 +34,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { createBackup, restoreBackupById } from '../../system/backup.js';
 import { docsBytePoolDir } from '../docs-bytes-backup.js';
 import * as openDb from '../open-cleo-db.js';
+import * as bundleScan from '../portable-bundle-scan.js';
 import { restoreStoreSnapshot } from '../restore-store.js';
 import { resetDbState } from '../sqlite.js';
 import { createTestDb, type TestDbEnv } from './test-db-helper.js';
@@ -572,10 +573,18 @@ describe('a damaged live docs database (T16488)', () => {
     }
   });
 
-  /** With its header destroyed it opens for nobody; with its pages destroyed it still locks. */
-  function damage(part: 'header' | 'pages'): void {
+  /** The raw copies of the live index under the backup id `keepId`. */
+  const rawFiles = (keepId: string) =>
+    ['', '-wal'].map((s) => join(backupDir, `attachments.index.raw.db${s}.${keepId}`));
+
+  /**
+   * With its header destroyed it opens for nobody; with its pages destroyed it still
+   * locks; with a wrong free list SQLite can still make a sound copy of it.
+   */
+  function damage(part: 'header' | 'pages' | 'free list'): void {
     const bytes = readFileSync(index);
     if (part === 'header') bytes.fill(0x42, 0, 100);
+    else if (part === 'free list') bytes.writeUInt32BE(5, 36);
     else for (let off = 4096; off < bytes.length; off += 4096) bytes.fill(0xa5, off + 8, off + 200);
     writeFileSync(index, bytes);
     // SQLite removes this file when it closes the database: the keep must come first.
@@ -585,6 +594,7 @@ describe('a damaged live docs database (T16488)', () => {
   it.each([
     'header',
     'pages',
+    'free list',
   ] as const)('its %s destroyed, held by nobody: restored, and its files are kept byte for byte and named', async (part) => {
     damage(part);
     const before = live();
@@ -596,14 +606,18 @@ describe('a damaged live docs database (T16488)', () => {
     expect(result.partial).toBeUndefined();
     expect(dbValues('attachments/index.db')).toEqual(['index:# in the backup\n']);
     const keepId = String(result.kept?.backupId);
-    expect(filesOf((s) => join(backupDir, `attachments.index.db${s}.${keepId}`))).toEqual(before);
-    expect(result.damaged?.files).toEqual(
-      ['', '-wal'].map((s) => join(backupDir, `attachments.index.db${s}.${keepId}`)),
+    expect(filesOf((s) => join(backupDir, `attachments.index.raw.db${s}.${keepId}`))).toEqual(
+      before,
     );
+    expect(result.damaged?.files).toEqual(rawFiles(keepId));
+    // The sound database has its verified capture; no raw copy of it stays.
+    expect(keptFiles().filter((f) => f.startsWith('blobs.manifest.raw'))).toEqual([]);
     // The store is sound: --id brings it back with the other docs database (T16489).
     expect(result.undo).toBe(`cleo restore backup --id ${keepId}`);
-    expect(result.damaged?.next).toContain('no backup id brings them back');
-    expect(sidecarOf(keepId).dbs.map((d) => d.label)).toEqual(['blobs.manifest.db']);
+    expect(result.damaged?.next).toContain('These replaced files were damaged');
+    expect(sidecarOf(keepId).dbs.map((d) => d.label)).toEqual(
+      part === 'free list' ? ['blobs.manifest.db', 'attachments.index.db'] : ['blobs.manifest.db'],
+    );
   });
 
   it.each([
@@ -636,7 +650,7 @@ describe('a damaged live docs database (T16488)', () => {
     'a byte file that the disk does not take is named, and nothing is replaced (T16490)',
     async () => {
       addBlob('# only live\n');
-      const before = live();
+      const main = readFileSync(index);
       const store = readFileSync(join(cleoDir, 'cleo.db'));
       chmodSync(pool, 0o555);
       try {
@@ -648,11 +662,42 @@ describe('a damaged live docs database (T16488)', () => {
       } finally {
         chmodSync(pool, 0o755);
       }
-      expect(live()).toEqual(before);
+      expect(readFileSync(index).equals(main)).toBe(true);
       expect(readFileSync(join(cleoDir, 'cleo.db')).equals(store)).toBe(true);
-      expect(keptFiles()).toEqual([]);
     },
   );
+
+  it.each([
+    'the second database',
+    'the store',
+  ])('%s cannot be kept after SQLite opened the live files: their raw copies stay and are named', async (failing) => {
+    // SQLite deletes this WAL when it closes the database.
+    writeFileSync(`${index}-wal`, 'left over');
+    const before = live();
+    const copy = openDb.copyRepairOriginals;
+    vi.spyOn(openDb, 'copyRepairOriginals').mockImplementation((from, to, sidecars) => {
+      if (failing === 'the store' && to.includes('cleo.db.pre-restore-'))
+        throw new Error('copy failed');
+      return copy(from, to, sidecars);
+    });
+    if (failing === 'the second database')
+      vi.spyOn(bundleScan, 'vacuumSnapshot').mockImplementation(() => {
+        throw new Error('copy failed');
+      });
+    const error = await restore().then(
+      () => null,
+      (err: Error) => err,
+    );
+    expect(error?.message).toMatch(/E_RESTORE_KEEP_FAILED.*copy failed/);
+    expect(live()).not.toEqual(before);
+    const keepId = keptFiles()
+      .find((f) => f.startsWith('attachments.index.raw.db.'))
+      ?.slice('attachments.index.raw.db.'.length);
+    expect(filesOf((s) => join(backupDir, `attachments.index.raw.db${s}.${keepId}`))).toEqual(
+      before,
+    );
+    for (const file of rawFiles(String(keepId))) expect(error?.message).toContain(file);
+  });
 
   it('when its files cannot be copied, nothing is replaced and no partial copy stays', async () => {
     damage('header');
@@ -660,7 +705,7 @@ describe('a damaged live docs database (T16488)', () => {
     const store = readFileSync(join(cleoDir, 'cleo.db'));
     const copy = openDb.copyRepairOriginals;
     vi.spyOn(openDb, 'copyRepairOriginals').mockImplementation((from, to, sidecars) => {
-      if (!to.includes('attachments.index.db.pre-restore-')) return copy(from, to, sidecars);
+      if (!to.includes('attachments.index.raw.db.pre-restore-')) return copy(from, to, sidecars);
       writeFileSync(to, 'half');
       throw new Error('copy failed');
     });

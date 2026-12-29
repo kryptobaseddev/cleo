@@ -9,6 +9,8 @@ After a damaged store was replaced, the answer offered `cleo restore backup --id
 pre-restore-…` as undo, and that command refused the damaged copy.
 
 - The kept store is verified on a private copy before `undo` is offered.
-- When it does not verify, `undo` is `null`, and `damaged` lists the kept files,
+- When it could not be verified for another reason, for example a full disk,
+  `undoNote` gives that reason and how to undo later. It is not called damaged.
+- When it is found damaged, `undo` is `null`, and `damaged` lists the kept files,
   says why they are refused, how to save what is left in them with `sqlite3`, and
   how to place the result.
