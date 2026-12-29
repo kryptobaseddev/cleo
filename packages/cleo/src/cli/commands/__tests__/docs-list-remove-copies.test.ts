@@ -189,6 +189,30 @@ it.each([
   expect(await listed('--project')).toEqual([]);
 });
 
+it('docs sync of bytes the task already has as a document adds nothing and names the document', async () => {
+  const { attachmentId } = await addFile('T100', 'first.md', COURIER);
+  await addFile('T200', 'other-name.md', COURIER);
+
+  const synced = await docs('sync', '--from', 'other-name.md', '--for', 'T200');
+  expect(synced).toMatchObject({ action: 'noop', blobName: 'first.md' });
+  expect(await listed('--task', 'T200')).toEqual([attachmentId]);
+  expect(await listed('--project')).toEqual([attachmentId]);
+});
+
+it('docs publish by the other file name is refused with the name the document has', async () => {
+  await addFile('T100', 'first.md', COURIER);
+  await addFile('T200', 'other-name.md', COURIER);
+  const publish = (name: string) =>
+    docs('publish', name, '--for', 'T200', '--attachment', name, '--to', 'out.md');
+
+  await expect(publish('other-name.md')).rejects.toThrow();
+  expect(stdout.join('')).toContain('first.md');
+  expect(existsSync(join(env.tempDir, 'out.md'))).toBe(false);
+
+  await publish('first.md');
+  expect(existsSync(join(env.tempDir, 'out.md'))).toBe(true);
+});
+
 it('adding known bytes does not replace another text the task has under that name', async () => {
   await add('T100', 'courier', COURIER);
   await mirrorOnly('T200', 'courier', '# Another courier text\n');

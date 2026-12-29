@@ -1503,8 +1503,11 @@ export async function publishDocs(opts: {
     if (!opts.attachmentId && !blobs.length)
       // @sync-invariant none:local-only absent readable owner content prevents local publication; no synced state is changed.
       throw new Error(`publishDocs: no attachments found for owner "${opts.ownerId}"`);
+    // T16544: a file name whose bytes already were a document is only an alias of its name.
+    const names = blobs.map((b) => `"${b.name}"`).join(', ');
     throw new Error(
-      `publishDocs: attachment "${opts.attachmentId}" not found for owner "${opts.ownerId}"`,
+      `publishDocs: attachment "${opts.attachmentId}" not found for owner "${opts.ownerId}"` +
+        (names ? `; its documents are ${names}` : ''),
     );
   }
 
@@ -1734,7 +1737,8 @@ export interface DocsSyncFromGitResult {
    * What happened during ingest:
    *   - `created` — first time this `(ownerId, name)` pair was seen.
    *   - `updated` — content differs from the latest stored blob.
-   *   - `noop`    — content sha matches the latest stored blob; no new blob was written.
+   *   - `noop`    — content sha matches the latest stored blob, or the owner already has these
+   *     bytes as a document, which `blobName` then names; no new blob was written.
    */
   readonly action: 'created' | 'updated' | 'noop';
 }
@@ -1744,7 +1748,8 @@ export interface DocsSyncFromGitResult {
  *
  * Reads `fromPath`, computes its SHA-256, and:
  *   - Returns `{action: 'noop'}` when the latest stored blob for
- *     `(ownerId, blobName)` already matches the content sha (idempotency).
+ *     `(ownerId, blobName)` already matches the content sha (idempotency), or when the
+ *     owner already has the same bytes as a document, whose name is then answered (T16544).
  *   - Otherwise attaches a new blob via `CleoBlobStore.attach` and returns
  *     `{action: 'created' | 'updated', newSha, oldSha?}`.
  *
@@ -1806,6 +1811,23 @@ export async function syncFromGit(opts: {
       sourcePath: sourceRel,
       newSha,
       oldSha,
+      bytes: bytes.byteLength,
+      action: 'noop',
+    };
+  }
+
+  // T16544: bytes the owner already has as a document need no second entry under this name.
+  const held = (
+    await createAttachmentStore().listAllInProject(root, { ownerId: opts.ownerId })
+  ).find(({ metadata }) => metadata.sha256 === newSha);
+  if (held) {
+    const { extractBlobName } = await import('./docs-read-model.js');
+    return {
+      ownerId: opts.ownerId,
+      blobName: held.slug ?? extractBlobName(held.metadata) ?? newSha.slice(0, 12),
+      sourcePath: sourceRel,
+      newSha,
+      oldSha: newSha,
       bytes: bytes.byteLength,
       action: 'noop',
     };
