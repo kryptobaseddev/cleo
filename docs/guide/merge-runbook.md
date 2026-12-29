@@ -97,9 +97,12 @@ changes and those that import a changed Mac-specific module. For the full suite
 on a branch, use `gh workflow run macos-main.yml --ref <branch>`.
 
 **macOS on main.** `macos-main.yml` builds and runs the full suite in ten
-shards once a night at 07:41 UTC. A push does not start this workflow. A stable
-release needs a green run not older than 24 hours with no Mac-relevant change
-after it; `release.yml` starts one on the release tag when there is none and
+shards once a night at 07:41 UTC. A push to `main` does not start this workflow.
+CI starts it on a joint (`train/`) branch once its Linux tests are green, unless a
+green run already speaks for that commit; a newer push replaces it. A candidate tag
+starts it too. The shards use all five Macs, or three when another job waits for one at the end of the build. A stable
+release needs a green run not older than 24 hours, on `main`, the tag or a merged
+joint branch, with no Mac-relevant change in `packages/` or `crates/` after it; `release.yml` starts one on the release tag when there is none and
 publishes only after it is green; its log and `cleo release cut` name the run and
 its state. Jobs that only a machine or the network failed run once more by
 themselves. To save that wait, start it right after the last merge:
