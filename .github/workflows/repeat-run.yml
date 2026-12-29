@@ -135,7 +135,18 @@ jobs:
         with:
           version: '10.30.0'
           run_install: false
+      # Both native addons from source, as ci.yml's build job does: the published ones
+      # can be older than the tested commit (worktree locks, T14491).
+      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
+        with:
+          shared-key: build
+          save-if: false
+      - name: Build worktree-napi before pnpm install (T9982)
+        run: |
+          cargo build --release -p worktree-napi
+          cp target/release/libworktree_napi.so crates/worktree-napi/worktree-napi.linux-x64-gnu.node
       - run: pnpm install --frozen-lockfile
+      - run: pnpm --filter @cleocode/cant run build:napi
       - name: Build
         run: pnpm run build
       # Before the type check: `tsc -b` overwrites the built CLI.
