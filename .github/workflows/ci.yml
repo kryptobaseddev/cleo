@@ -1705,6 +1705,9 @@ jobs:
       - name: "Canon Drift Check: Run canon drift gate"
         if: ${{ !cancelled() }}
         run: node packages/cleo/dist/cli/index.js check canon
+      - name: "Docs recovery (T16415): compare two isolated restores with independent synthetic evidence"
+        if: ${{ !cancelled() && needs.changes.outputs.code == 'true' }}
+        run: node scripts/docs-recovery-proof.mjs --synthetic
       # T9796 — Docs canon-routing gate. Loads `.cleo/canon.yml` and rejects
       # NEW *.md files (git diff --diff-filter=A vs the PR's base ref) that
       # land inside a `rawMdPaths` directory whose owning DocKind has
