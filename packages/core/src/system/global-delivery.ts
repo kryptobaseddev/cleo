@@ -130,7 +130,7 @@ export interface GlobalDeliveryAudit {
   instructions: GlobalInstructionStalenessReport | null;
   /** Why the instruction scan could not run, or null. */
   instructionsError: string | null;
-  /** True when the link, hub, every skill entry and every managed block are current. */
+  /** True when the link, hub, every skill entry and every harness's instructions are current. */
   healthy: boolean;
   /** Exact repair command, or null when healthy. */
   remedy: string | null;
@@ -174,7 +174,8 @@ export interface GlobalDeliveryReceipt {
   skills: SkillRepairOutcome[];
   /**
    * The managed-block refresh (T14304): only the CAAMP block of each provider
-   * file is rewritten, every byte outside it kept. Null when no block was stale.
+   * file is rewritten, every byte outside it kept; a missing file is written
+   * (T16622). Null when no block was stale and no file missing.
    */
   instructions: GlobalInstructionSyncResult | null;
   /** JSONL file the receipt was appended to, or null on a dry run. */
@@ -361,7 +362,8 @@ export async function auditGlobalDelivery(
     (hub.state === 'reference' || hub.state === 'embedded') &&
     skillCounts.dangling === 0 &&
     skillCounts['legacy-route'] === 0 &&
-    (instructions.report?.needsSync.length ?? 0) === 0;
+    (instructions.report?.needsSync.length ?? 0) === 0 &&
+    (instructions.report?.missing.length ?? 0) === 0;
   return {
     link,
     hub,
@@ -491,13 +493,16 @@ export async function repairGlobalDelivery(
     // T14304: refresh only the stale CAAMP blocks. This is the explicit user
     // command T13409 allows to write user-global files; legacy blocks and all
     // other text outside the block are kept byte for byte.
-    if ((before.instructions?.needsSync.length ?? 0) > 0) {
+    // T16622: a harness without a file gets one; alone, that touches no other file.
+    const stale = (before.instructions?.needsSync.length ?? 0) > 0;
+    if (stale || (before.instructions?.missing.length ?? 0) > 0) {
       const { syncGlobalInstructions } = await import('@cleocode/caamp');
       receipt.instructions = await syncGlobalInstructions({
         ...opts.instructionTargets,
         dryRun,
         userRequested: true,
         keepLegacyBlocks: true,
+        onlyMissing: !stale,
       });
     }
   } catch (err) {

@@ -7,12 +7,18 @@
  * Vitest guard that otherwise keeps the refresh away from real provider files.
  */
 
+import { existsSync } from 'node:fs';
 import { chmod, mkdir, mkdtemp, readFile, rm, symlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import type { Provider } from '@cleocode/caamp';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
-import { checkCaampBinary, refreshStaleGlobalInstructions } from '../injection.js';
+import {
+  checkCaampBinary,
+  checkGlobalInstructionDelivery,
+  refreshStaleGlobalInstructions,
+  writeMissingGlobalInstructions,
+} from '../injection.js';
 
 let home: string;
 let originalHome: string | undefined;
@@ -87,6 +93,48 @@ describe('refreshStaleGlobalInstructions', () => {
     const report = await refreshStaleGlobalInstructions({ force: true, providers });
     expect(report.status).toBe('current');
     expect(report.updated).toEqual([]);
+  });
+
+  it('reports a harness without instructions as missing and writes nothing (T16622)', async () => {
+    const providers = await targets();
+    await writeHub('');
+    const pi = join(home, '.pi', 'agent', 'AGENTS.md');
+    const claude = join(home, '.claude', 'CLAUDE.md');
+
+    const report = await refreshStaleGlobalInstructions({ force: true, providers });
+    expect(report).toMatchObject({
+      status: 'missing',
+      stale: [],
+      remedy: 'cleo doctor global-delivery --repair',
+    });
+    expect(report.missing.sort()).toEqual([claude, pi].sort());
+    expect(existsSync(claude)).toBe(false);
+
+    // The next init covers a harness installed later and leaves the first one's file alone.
+    const [claudeCode] = providers;
+    if (!claudeCode) throw new Error('claude-code provider missing');
+    expect(await writeMissingGlobalInstructions([claudeCode])).toEqual([`${claude} (created)`]);
+    await writeFile(claude, '# Mine now\n');
+    expect(await writeMissingGlobalInstructions(providers)).toEqual([`${pi} (created)`]);
+    expect(await readFile(claude, 'utf8')).toBe('# Mine now\n');
+    expect(await readFile(pi, 'utf8')).toContain('Check authority first.');
+    expect(await refreshStaleGlobalInstructions({ force: true, providers })).toMatchObject({
+      status: 'current',
+      missing: [],
+    });
+  });
+
+  it('cleo doctor names the missing file and the command (T16622)', async () => {
+    await targets();
+    await writeHub('');
+    const { resetDetectionCache } = await import('@cleocode/caamp');
+    resetDetectionCache();
+    const [delivery] = await checkGlobalInstructionDelivery();
+    expect(delivery).toMatchObject({
+      status: 'warning',
+      fix: 'cleo doctor global-delivery --repair',
+    });
+    expect(delivery?.message).toContain(join(home, '.claude', 'CLAUDE.md'));
   });
 
   it('leaves an unresolvable delivery untouched and names the owner command', async () => {

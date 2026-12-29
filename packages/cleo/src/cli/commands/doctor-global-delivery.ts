@@ -37,7 +37,8 @@ export const doctorGlobalDeliveryCommand = defineCommand({
     description:
       'Check that ~/.cleo, the global hub reference and every harness CLEO skill install ' +
       'resolve, and that every managed instruction block hashes to the current template. ' +
-      'Read-only; --repair relinks them and refreshes only stale managed blocks, with a receipt ' +
+      'Read-only; --repair relinks them, refreshes only stale managed blocks and writes the ' +
+      'instruction file of an installed harness that has none, with a receipt ' +
       '(--dry-run to preview).',
   },
   args: {
@@ -45,8 +46,8 @@ export const doctorGlobalDeliveryCommand = defineCommand({
       type: 'boolean',
       description:
         'Relink ~/.cleo to the OS data dir and every dangling or ~/.cleo-routed skill entry ' +
-        'to the physical skills dir (verified symlink, else copy), and rewrite only the stale ' +
-        'CAAMP block of each provider instruction file. Appends a receipt.',
+        'to the physical skills dir (verified symlink, else copy), rewrite only the stale ' +
+        'CAAMP block of each provider instruction file and write a missing file. Appends a receipt.',
     },
     'dry-run': {
       type: 'boolean',

@@ -256,6 +256,8 @@ export interface GlobalInstructionStalenessReport {
   files: GlobalInstructionFileStatus[];
   /** Files whose state is `stale` or `unembedded`: the ones a sync repairs. */
   needsSync: string[];
+  /** Files whose state is `absent`: their installed harness gets no instructions (T16622). */
+  missing: string[];
   /** Files holding a hand-appended copy of managed content outside the block. */
   duplicates: string[];
 }
@@ -320,12 +322,15 @@ export interface GlobalInstructionSyncResult {
  */
 export interface GlobalInstructionRefreshReport {
   /**
-   * `current` when nothing needed a refresh, `refreshed` when a sync ran, `skipped`
-   * when the refresh did not run, `failed` when it ran and could not complete.
+   * `current` when nothing needed a refresh, `missing` when an installed harness has
+   * no instruction file (T16622), `refreshed` when a sync ran, `skipped` when the
+   * refresh did not run, `failed` when it ran and could not complete.
    */
-  status: 'current' | 'refreshed' | 'skipped' | 'failed';
+  status: 'current' | 'missing' | 'refreshed' | 'skipped' | 'failed';
   /** Files that were stale or unembedded before the refresh. */
   stale: string[];
+  /** Instruction files an installed harness should have and does not (T16622). */
+  missing: string[];
   /** Files holding a hand-appended copy of managed content outside the block. */
   duplicates: string[];
   /** Files written by the refresh. */

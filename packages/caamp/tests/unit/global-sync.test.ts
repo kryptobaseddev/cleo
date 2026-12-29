@@ -7,7 +7,7 @@
  */
 
 import { existsSync } from 'node:fs';
-import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, readFile, readlink, rm, symlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
@@ -121,6 +121,23 @@ describe('syncGlobalInstructions (T12377)', () => {
     expect(existsSync(join(home, '.codex', 'AGENTS.md'))).toBe(false);
   });
 
+  it('onlyMissing writes the absent files and changes no existing one (T16622)', async () => {
+    await writeHub();
+    const claude = join(home, '.claude', 'CLAUDE.md');
+    const pi = join(home, '.pi', 'agent', 'AGENTS.md');
+    await writeFile(claude, '<!-- CLEO:START -->old<!-- CLEO:END -->\n# My notes\n');
+    await symlink(join(home, 'gone.md'), pi);
+
+    const targets = providers('claude-code', 'codex', 'pi');
+    const result = await syncGlobalInstructions({ providers: targets, userRequested: true, onlyMissing: true });
+
+    const codex = join(home, '.codex', 'AGENTS.md');
+    expect(result.files).toEqual([{ path: codex, providers: ['codex'], action: 'created' }]);
+    expect(await readFile(codex, 'utf8')).toContain('Check authority first.');
+    expect(await readFile(claude, 'utf8')).toBe('<!-- CLEO:START -->old<!-- CLEO:END -->\n# My notes\n');
+    expect(await readlink(pi)).toBe(join(home, 'gone.md'));
+  });
+
   it('dry run plans without writing', async () => {
     await writeHub();
     const result = await syncGlobalInstructions({ providers: providers('codex'), dryRun: true });
@@ -175,6 +192,7 @@ describe('checkGlobalInstructionStaleness (T12378)', () => {
     const states = Object.fromEntries(report.files.map((f) => [f.providers[0], f.state]));
     expect(states).toEqual({ 'claude-code': 'current', codex: 'no-block', pi: 'absent' });
     expect(report.needsSync).toEqual([]);
+    expect(report.missing).toEqual([join(home, '.pi', 'agent', 'AGENTS.md')]);
   });
 
   it('reports a hand-appended copy of managed content outside CAAMP:END as a duplicate', async () => {

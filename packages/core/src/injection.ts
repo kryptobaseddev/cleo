@@ -34,6 +34,7 @@ import type { UpgradeFileJournal } from './scaffold/upgrade-file-journal.js';
 import { getPackageRoot, stripCLEOBlocks } from './scaffold.js';
 import { resolveBridgeMode } from './system/bridge-mode.js';
 import { resolveGlobalHubContent } from './system/cleo-link.js';
+import { GLOBAL_DELIVERY_REPAIR_COMMAND } from './system/global-delivery.js';
 import type * as InjectionSections from './templates/injection-sections.js';
 
 // ── Types ────────────────────────────────────────────────────────────
@@ -319,6 +320,7 @@ export async function stripGitNexusBlocks(filePath: string): Promise<boolean> {
  * otherwise; `injection.delivery` overrides), a file without markers is left alone, an
  * absent provider file is not created, the existing `~/.agents/AGENTS.md` hub is
  * never rewritten, and every changed file is backed up through `options.journal`.
+ * Only `init` mode writes the global file of an installed harness that has none (T16622).
  *
  * @param projectRoot - Absolute project root.
  * @param options - Mode and backup journal.
@@ -471,6 +473,15 @@ export async function ensureInjection(
     }
   } catch {
     // Best-effort — don't fail if global hub creation fails
+  }
+
+  // Step 5 (T16622): npm skips install scripts by default, so init gives every
+  // installed harness the global file it lacks. Tests never write the real home.
+  if (!upgrade && !process.env['VITEST']) {
+    const lines = await writeMissingGlobalInstructions().catch((err: Error) => [
+      `global instructions not written: ${err.message}`,
+    ]);
+    actions.push(...lines);
   }
 
   // Resolve before writing project/provider files. Provider reference expansion is
@@ -1122,6 +1133,35 @@ export const GLOBAL_INSTRUCTION_REMEDY = GLOBAL_INSTRUCTION_REFRESH_COMMAND;
 /** Exact command that restores a missing or dead `caamp` binary. */
 export const CAAMP_BINARY_REMEDY = 'npm install -g @cleocode/caamp';
 
+/**
+ * Write the global instruction file of every installed harness that has none,
+ * with the protocol text embedded. An existing file is never changed.
+ *
+ * @param providers - Harnesses to cover. @defaultValue every installed one
+ * @returns One line per file written or not writable; empty when none was missing.
+ *
+ * @example
+ * ```typescript
+ * await writeMissingGlobalInstructions(); // ['/home/u/.codex/AGENTS.md (created)']
+ * ```
+ *
+ * @task T16622
+ */
+export async function writeMissingGlobalInstructions(providers?: Provider[]): Promise<string[]> {
+  const { syncGlobalInstructions } = await import('@cleocode/caamp');
+  const { files, findings } = await syncGlobalInstructions({
+    providers,
+    userRequested: true,
+    onlyMissing: true,
+  });
+  return [
+    ...files.map((file) => `${file.path} (${file.error ?? file.action})`),
+    ...findings.map(
+      (finding) => `global instructions not written: ${finding.kind}: ${finding.path}`,
+    ),
+  ];
+}
+
 /** Default wall-clock bound for the automatic refresh. */
 const GLOBAL_REFRESH_TIMEOUT_MS = 2000;
 
@@ -1147,6 +1187,7 @@ function failedRefresh(reason: string): GlobalInstructionRefreshReport {
   return {
     status: 'failed',
     stale: [],
+    missing: [],
     duplicates: [],
     updated: [],
     reason,
@@ -1155,10 +1196,11 @@ function failedRefresh(reason: string): GlobalInstructionRefreshReport {
 }
 
 /**
- * Scan the global provider instruction files and report the stale ones.
+ * Scan the global provider instruction files and report the missing and stale ones.
  *
  * Never writes (T13409): those files are the owner's, so a stale one is
- * reported as `skipped` with the command that refreshes it.
+ * reported as `skipped` and an absent one as `missing` (T16622), each with the
+ * command that repairs it.
  */
 async function runGlobalRefresh(providers?: Provider[]): Promise<GlobalInstructionRefreshReport> {
   const { checkGlobalInstructionStaleness } = await import('@cleocode/caamp');
@@ -1166,10 +1208,17 @@ async function runGlobalRefresh(providers?: Provider[]): Promise<GlobalInstructi
   const report: GlobalInstructionRefreshReport = {
     status: 'current',
     stale: scan.needsSync,
+    missing: scan.missing,
     duplicates: scan.duplicates,
     updated: [],
     ...(scan.duplicates.length > 0 ? { remedy: duplicateRemedy(scan.duplicates) } : {}),
   };
+  if (scan.missing.length > 0) {
+    report.status = 'missing';
+    report.reason = 'an installed harness has no CLEO instructions; its agents never hear of CLEO';
+    report.remedy = GLOBAL_DELIVERY_REPAIR_COMMAND;
+    return report;
+  }
   if (scan.needsSync.length === 0) return report;
   report.status = 'skipped';
   report.reason =
@@ -1212,6 +1261,7 @@ export async function refreshStaleGlobalInstructions(
   const skipped = (reason: string): GlobalInstructionRefreshReport => ({
     status: 'skipped',
     stale: [],
+    missing: [],
     duplicates: [],
     updated: [],
     reason,
@@ -1269,8 +1319,16 @@ export async function checkGlobalInstructionDelivery(): Promise<InjectionCheckRe
     ];
   }
 
+  const problems = [
+    ...(scan.missing.length > 0
+      ? [`Missing global provider instructions: ${scan.missing.join(', ')}`]
+      : []),
+    ...(scan.needsSync.length > 0
+      ? [`Stale global provider instructions: ${scan.needsSync.join(', ')}`]
+      : []),
+  ];
   const delivery: InjectionCheckResult =
-    scan.needsSync.length === 0
+    problems.length === 0
       ? {
           id: 'global_instruction_delivery',
           category: 'configuration',
@@ -1283,13 +1341,13 @@ export async function checkGlobalInstructionDelivery(): Promise<InjectionCheckRe
           id: 'global_instruction_delivery',
           category: 'configuration',
           status: 'warning',
-          message: `Stale global provider instructions: ${scan.needsSync.join(', ')}`,
+          message: problems.join('; '),
           details: {
             files: scan.files
-              .filter((file) => scan.needsSync.includes(file.path))
+              .filter((file) => file.state === 'absent' || scan.needsSync.includes(file.path))
               .map((file) => ({ path: file.path, state: file.state, sources: file.staleSources })),
           },
-          fix: GLOBAL_INSTRUCTION_REMEDY,
+          fix: scan.missing.length > 0 ? GLOBAL_DELIVERY_REPAIR_COMMAND : GLOBAL_INSTRUCTION_REMEDY,
         };
 
   const duplicates: InjectionCheckResult =
