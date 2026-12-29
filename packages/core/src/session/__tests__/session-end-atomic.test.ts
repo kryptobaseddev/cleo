@@ -504,6 +504,14 @@ describe('session end (T15648)', () => {
     expect(freshProcess()).toMatchObject({ status: 'ended', handoff: { note: NOTE } });
   });
 
+  it('T16408: a safestop that should show the handoff fails when the session does not end', async () => {
+    agentmbx({ answer: PENDING_RELEASE, frees: false });
+    await expect(safestop(root, { handoff: '-' })).rejects.toMatchObject({
+      message: expect.stringContaining('no handoff document to show; the session did not end'),
+      details: { ended: false, failedStep: 'mail.release' },
+    });
+  });
+
   it('names the step on a typed store refusal, keeping its code and fix', async () => {
     const refusal = new ExodusRunInProgressError(join(root, '.cleo', 'cleo.db'));
     fault.decisions = refusal;

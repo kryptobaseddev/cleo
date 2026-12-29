@@ -10,4 +10,5 @@ summary: cleo safestop stores the note it is given, or fails and says what becam
 - With `--no-session-end` the note is added to the notes of the open session; `cleo session show <id>` reads it. It was dropped with a warning. Without a session the command fails.
 - An empty or blank note is refused before anything is ended. It ended the session without a note.
 - When the session end fails, a safestop with a note fails with the code and fix of that end, and says whether the note is stored and whether the session ended. It reported success with a warning.
-- The precompact hook saves the handoff document in the file it names. It stored the file name as the note and wrote no file.
+- `cleo safestop --handoff -` fails when the session does not end. It exited 0 without a document.
+- The precompact hook is written to save the handoff document in the file it names, and to name none when the safestop fails. It passed the file name as the note. The hook does not fire today, because nothing writes the `.current-session` file it waits for (T16411).

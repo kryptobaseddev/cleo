@@ -57,7 +57,8 @@ async function addSessionNote(projectRoot: string, note: string): Promise<void> 
  * session (T12500) as `cleo session end --note` does, with `handoff` as the note (T16277).
  * A note is stored, or refused with what became of it and of the session (T16408): with
  * `noSessionEnd` it goes onto the open session's own notes, and a blank one stops nothing.
- * `-` is no note: it asks for the handoff document of the ended session in the output.
+ * `-` is no note: it asks for the handoff document of the ended session in the output, and
+ * fails when the session does not end.
  */
 export async function safestop(
   projectRoot: string,
@@ -90,23 +91,26 @@ export async function safestop(
     // Loaded on use, so the barrels that export this module do not load the session engine.
     const { sessionEnd } = await import('../session/engine-ops.js');
     const ended = await sessionEnd(projectRoot, note);
-    if (!ended.success && note) {
+    if (!ended.success && opts?.handoff !== undefined) {
       const { code: codeName, message, exitCode, fix, alternatives } = ended.error;
       const details: Record<string, unknown> = { ...(ended.error.details ?? {}) };
-      const stored = details['saved'] === true ? 'is stored' : 'was not stored';
+      const outcome = show
+        ? 'There is no handoff document to show'
+        : `The handoff note ${details['saved'] === true ? 'is' : 'was not'} stored`;
       const state =
         details['ended'] === 'unknown'
           ? 'it is unknown whether the session ended'
           : 'the session did not end';
       // @sync-invariant none:local-only passes the refusal of the session end through
-      throw new CleoError(
-        exitCode ?? ExitCode.GENERAL_ERROR,
-        `The handoff note ${stored}; ${state}: ${message}`,
-        { codeName, fix, alternatives, details: { field: 'handoff', ...details } },
-      );
+      throw new CleoError(exitCode ?? ExitCode.GENERAL_ERROR, `${outcome}; ${state}: ${message}`, {
+        codeName,
+        fix,
+        alternatives,
+        details: { field: 'handoff', ...details },
+      });
     }
     sessionEnded = ended.success;
-    // Non-fatal without a note: a stop goes on without the end, but says why.
+    // Non-fatal without --handoff: a stop goes on without the end, but says why.
     warnings = ended.success
       ? (ended.data.warnings ?? [])
       : [[ended.error.message, ended.error.fix].filter(Boolean).join(' Fix: ')];

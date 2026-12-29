@@ -329,21 +329,23 @@ describe.skipIf(!CLI_DIST_AVAILABLE)('cleo session end — detached snapshot (T1
       PKG_ROOT,
       '../adapters/src/providers/shared/templates/hooks/cleo-precompact-core.sh',
     );
-    const run = spawnSync(
-      'bash',
-      [
-        '-c',
-        'source "$1"; cleo_core_run_precompact precompact-emergency >&2; printf %s "$CLEO_PRECOMPACT_HANDOFF"',
-        'hook',
-        hook,
-      ],
-      {
-        cwd: project,
-        env: { ...env, CLEO_SESSION_ID: id, CLEO_SESSION_END_SNAPSHOT: 'inline' },
-        encoding: 'utf-8',
-        timeout: 60_000,
-      },
-    );
+    const runHook = () =>
+      spawnSync(
+        'bash',
+        [
+          '-c',
+          'source "$1"; cleo_core_run_precompact precompact-emergency >&2; printf %s "$CLEO_PRECOMPACT_HANDOFF"',
+          'hook',
+          hook,
+        ],
+        {
+          cwd: project,
+          env: { ...env, CLEO_SESSION_ID: id, CLEO_SESSION_END_SNAPSHOT: 'inline' },
+          encoding: 'utf-8',
+          timeout: 60_000,
+        },
+      );
+    const run = runHook();
     expect(run.stdout, run.stderr).toContain('handoff-emergency-');
     expect(JSON.parse(readFileSync(run.stdout, 'utf-8'))).toMatchObject({
       success: true,
@@ -352,6 +354,10 @@ describe.skipIf(!CLI_DIST_AVAILABLE)('cleo session end — detached snapshot (T1
     expect(cli(['session', 'handoff']).json.data).toMatchObject({
       handoff: { sessionId: id, note: null },
     });
+    // The session is ended now, so a second run has nothing to save and names no file.
+    const again = runHook();
+    expect(again.stdout).toBe('');
+    expect(again.stderr).toContain('ERROR: safestop failed');
   }, 90_000);
 
   it('returns at CLI speed and the snapshot appears afterwards', async () => {
