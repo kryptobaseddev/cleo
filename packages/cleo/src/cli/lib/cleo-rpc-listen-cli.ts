@@ -57,6 +57,7 @@ import {
   createNexusCleoRpcVerifiers,
   createNexusHostGrantSource,
   createNexusOrgSenderPolicy,
+  createRelayAcceptKeySource,
   createRelayDirectRpcMailbox,
   createTaskV1ResultReporter,
   createTaskV1RpcAdapter,
@@ -658,24 +659,14 @@ export async function runCloudListen(args: Args): Promise<Record<string, unknown
           force === true,
         );
       },
-      ...(rd.relayPubkey ? { relayPubkey: rd.relayPubkey } : {}),
+      relayPubkey:
+        rd.relayPubkey ??
+        createRelayAcceptKeySource({ relayUrl: rd.relayUrl, project: rd.relayProject }).get,
       onAckError: (err) =>
         writeLog({ level: 'warn', event: 'relay.ack-failed', error: describeListenerError(err) }),
     });
     // G11: a relay-direct sender key id is checked against the org too.
     mailbox = withOrgBoundSender(mailbox, wiring.policy);
-    if (!rd.relayPubkey) {
-      writeLog({
-        level: 'warn',
-        event: 'relay.accept-unverified',
-        reason:
-          'no --relay-pubkey: reply accepts from the relay are not checked against the relay key (TLS only). Pass --relay-pubkey <base64> from ' +
-          rd.relayUrl +
-          '/.well-known/relay-keys.json (kid project:' +
-          rd.relayProject +
-          ').',
-      });
-    }
   }
   const ac = new AbortController();
   if (!presenceSigner) {

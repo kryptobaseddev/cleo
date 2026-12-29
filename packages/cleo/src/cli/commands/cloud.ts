@@ -476,7 +476,7 @@ const listenSubCommand = rejectPositionals(
       'relay-pubkey': {
         type: 'string',
         description:
-          "Relay-direct: pin relay-cf's per-project accept key (base64); reply accepts must verify against it. Strongly recommended: without it a reply accept is trusted on TLS alone, and the listener logs a warning.",
+          "Relay-direct: pin relay-cf's per-project accept key (base64). Default: the listener reads it from the relay's own key page after its first poll. Reply accepts must verify against it.",
       },
       'host-key-file': {
         type: 'string',

@@ -107,6 +107,7 @@ export {
 export {
   type AgentMbxRelayModule,
   createNexusHostGrantSource,
+  createRelayAcceptKeySource,
   createRelayDirectRpcMailbox,
   type NexusHostGrant,
   NexusHostGrantError,
