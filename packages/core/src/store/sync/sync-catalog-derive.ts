@@ -48,8 +48,7 @@ const KEY_CLASHES: Readonly<
   project: {
     tasks_tasks: { idempotency_key: 'refuse' },
     tasks_task_acceptance_criteria: {
-      // T16060 is changing what a device does here: answer it when that lands.
-      'task_id,ordinal': 'undecided, T16060',
+      'task_id,ordinal': 'park',
       'task_id,source_key': 'refuse',
     },
     tasks_evidence_ac_bindings: { 'evidence_atom_id,ac_id,binding_type': 'refuse' },

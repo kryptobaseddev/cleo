@@ -224,6 +224,8 @@ function pullOpts(r: Replica, stream: Stream, extra: Partial<PullStreamOptions> 
       });
     },
     rebind: { dbPath: r.path, mode: 'test' as const, deviceId: r.device, registry: r.registry },
+    // The same budget the tests pass to recordUndoBudget.
+    apply: { undoBudgetBytes: 1 },
     ...extra,
   };
 }
@@ -520,7 +522,7 @@ describe('the undo-budget rebind at the next pull to head (T13278, D5)', () => {
     stream.append(late.sealed, late.rs, old, a.device);
     const partial = await pullStream(
       a.db,
-      pullOpts(a, stream, { apply: { budgetMs: 0, pageOps: 1 } }),
+      pullOpts(a, stream, { apply: { budgetMs: 0, pageOps: 1, undoBudgetBytes: 1 } }),
     );
     expect(partial.after).toBe(stream.segments.length);
     expect(partial.apply?.deferred).toBeGreaterThan(0);
@@ -532,6 +534,30 @@ describe('the undo-budget rebind at the next pull to head (T13278, D5)', () => {
     expect(done.apply?.deferred).toBe(0);
     expect(done.rebind?.previousReplicaId).toBe(old);
     expect(undoBudgetRebindDue(a.db)).toBe(false);
+  });
+
+  it('a pull to head that drained the undo keeps the replica and clears the key, with newer local work unsent (T15958)', async () => {
+    const a = await author();
+    const stream = fakeStream();
+    write(a.db, addTask('T1'));
+    write(a.db, addTask('T2'));
+    await push(a, stream);
+    const old = replicaOf(a);
+    const budget = undoBudget(a.db).bytes;
+    expect(recordUndoBudget(a.db, new Date(++clock).toISOString(), budget).state).toBe('exceeded');
+    // Written after the push: its echo is not in this pull.
+    write(a.db, "UPDATE tasks_tasks SET priority = 'high' WHERE id = 'T1'");
+    const r = await pullStream(a.db, pullOpts(a, stream, { apply: { undoBudgetBytes: budget } }));
+    expect(r.refused).toBeNull();
+    expect(r.rebind).toBeNull();
+    expect(replicaOf(a)).toBe(old);
+    expect(undoBudgetRebindDue(a.db)).toBe(false);
+    expect(pendingRebind(a.db)).toBeNull();
+    // The unsent write is still this replica's own: it goes out and comes back as an own echo.
+    await push(a, stream);
+    const next = await pullStream(a.db, pullOpts(a, stream));
+    expect(next.apply).toMatchObject({ proven: 1, conflicts: 0 });
+    expect(replicaOf(a)).toBe(old);
   });
 
   it('a replica that never landed a segment retires with no journal transaction', async () => {

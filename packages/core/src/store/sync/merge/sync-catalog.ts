@@ -97,15 +97,12 @@ export interface SyncForeignKey {
  * - `next-free`: a number; the later row takes the next free one.
  * - `suffix-uid`: the row with the greater uid takes
  *   `<value>-<last 8 hex digits of its uid>`.
+ * - `park`: never a reason to refuse. Both rows stand; the one with the better
+ *   claim shows the value, and the other holds a negative stand-in for it until a
+ *   device writes it a free one (`placeOf` in the row identity registry, T16060).
  * - `refuse`: the later write does not stand.
- * - `undecided, T<number>`: that task settles it. Do not guess an answer.
  */
-export type SyncKeyClash =
-  | 'same-row'
-  | 'next-free'
-  | 'suffix-uid'
-  | 'refuse'
-  | `undecided, T${number}`;
+export type SyncKeyClash = 'same-row' | 'next-free' | 'suffix-uid' | 'park' | 'refuse';
 
 /** A primary key or UNIQUE index that holds across devices. */
 export interface SyncUniqueKey {

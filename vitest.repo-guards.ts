@@ -17,10 +17,14 @@ export const REPO_GUARD_TESTS: readonly string[] = [
   'packages/core/src/__tests__/pragma-drift-guard.test.ts',
   // Scans packages/core/src, packages/cleo/src and packages/studio/src.
   'packages/core/src/tasks/__tests__/workgraph-architecture.test.ts',
+  // Searches packages/*/src and packages/*/bin for importers of the AKB engine loader.
+  'packages/core/src/memory/pilot/__tests__/akb-engine-importers.test.ts',
   // Reads the real packages/playbooks/starter tree.
   'packages/core/src/playbooks/__tests__/playbook-resolver.test.ts',
   // Reads packages/core/templates/workflows.
   'packages/contracts/src/operations/__tests__/release-shared-surface.test.ts',
+  // Searches packages/*/src, packages/*/bin, crates/*/src and every package.json.
+  'packages/core/src/memory/pilot/__tests__/memory-backend-readers.test.ts',
   // Reads packages/core/templates/CLEO-INJECTION.md and CLEO-REFERENCE.md.
   'packages/skills/skills/ct-cleo/__tests__/injection-content.test.ts',
   // Not here while quarantined (packages/cleo/vitest.quarantine.ts, T12072):
