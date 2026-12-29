@@ -34,6 +34,7 @@
 import { readFileSync, statSync } from 'node:fs';
 import type { AgentLifetime } from '@cleocode/contracts';
 import { NEXUS_DEFAULT_API_URL } from '@cleocode/contracts/nexus-account.js';
+import { AGENT_TASK_ID } from '@cleocode/contracts/operations/orchestrate.js';
 import { conduitFetch } from '../conduit/cloud-endpoint.js';
 
 /** Cadence of a presence post. */
@@ -60,9 +61,8 @@ const AGENT_NAME = /^[a-z0-9][a-z0-9._-]{0,63}$/;
 /** Nexus `HARNESS_RE`. */
 const HARNESS = /^[a-z0-9][a-z0-9._-]{0,31}$/;
 
-/** Nexus's rules for `role` and `task`; one refused value would cost every row its fields. */
+/** Nexus's rule for `role`; one refused value would cost every row its fields. */
 const ROLE = /^(?=\S)[^\p{Cc}\p{Cf}\p{Zl}\p{Zp}]{1,64}$/u;
-const TASK = /^T[0-9]{1,7}$/;
 
 /** Presence status Nexus accepts. */
 export type HostPresenceStatus = 'online' | 'busy' | 'idle' | 'away';
@@ -112,7 +112,7 @@ export function buildHostPresenceBody(
       status: a.status,
       ...(a.lifetime ? { lifetime: a.lifetime } : {}),
       ...(a.role && ROLE.test(a.role) ? { role: a.role } : {}),
-      ...(a.task && TASK.test(a.task) ? { task: a.task } : {}),
+      ...(a.task && AGENT_TASK_ID.test(a.task) ? { task: a.task } : {}),
       ttl_seconds: ttlSeconds,
     });
     if (out.length === HOST_PRESENCE_MAX_AGENTS) break;

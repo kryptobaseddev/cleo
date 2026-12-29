@@ -849,6 +849,10 @@ describe('worker start receipt and full lead address (T16360)', () => {
       '--mailbox-task',
       'T454',
     ]);
+    const longId = createAgentMbxClient(fakeCli().runner);
+    const other = vi.spyOn(longId, 'send');
+    await workerMailReport('T12345678', { ...start, mailbox }, longId);
+    expect(other.mock.calls[0]?.[0].mailbox).toEqual({ lifetime: 'ephemeral', role: 'worker' });
     const older = await sent({});
     expect(older.flags).toBeNull();
     expect(older.report).toMatchObject({
