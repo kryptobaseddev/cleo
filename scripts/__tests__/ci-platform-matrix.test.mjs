@@ -548,10 +548,11 @@ describe('macos-main.yml scheduled validation (T15791)', () => {
       schedule: [{ cron: '41 7 * * *' }],
       workflow_dispatch: null,
     });
-    // T16537: main and tags share one group and are never cancelled; a joint branch replaces its own run.
+    // T16537: main and release tags share one group; only a joint branch replaces its own run.
     const joint = "startsWith(github.ref, 'refs/heads/train/')";
+    const own = `(${joint} || contains(github.ref, '-rc.candidate.'))`;
     expect(wf.concurrency).toEqual({
-      group: `macos-main\${{ ${joint} && format('-{0}', github.ref) || '' }}`,
+      group: `macos-main\${{ ${own} && format('-{0}', github.ref) || '' }}`,
       'cancel-in-progress': `\${{ ${joint} }}`,
     });
     expect(platformMatrix('schedule', true).buildOs).toEqual(['ubuntu-latest']);
@@ -576,7 +577,14 @@ describe('macos-main.yml scheduled validation (T15791)', () => {
     );
     const run = tests.steps.find((s) => String(s.name).startsWith('Run unit tests'));
     expect(run.run).toContain(`/${MACOS_SHARDS} --retry=2`);
-    expect(tests.strategy['max-parallel']).toBe(3);
+    // T16537: the build job ends by counting the machines; without an answer, three.
+    expect(tests.strategy['max-parallel']).toContain(
+      "fromJSON(needs.build.outputs.machines || '3')",
+    );
+    expect(wf.jobs.build.outputs.machines).toContain('steps.machines.outputs.machines');
+    const count = wf.jobs.build.steps.at(-1);
+    expect(count.id).toBe('machines');
+    expect(count.run).toBe('node scripts/macos-main-fresh.mjs --machines');
     const pin = (steps, action, key) => steps.find((s) => s.uses?.startsWith(action))?.with?.[key];
     // T14055: ci.yml's unit shards read the matrix Node; macOS runs the floor.
     expect(pin(tests.steps, 'actions/setup-node', 'node-version')).toBe(NODE_FLOOR);

@@ -10,6 +10,7 @@ import {
   find,
   giveWay,
   machineFailure,
+  machines,
   macosEvidence,
   resume,
   SUITE_JOB,
@@ -301,6 +302,19 @@ describe('a release and the full suite', () => {
     expect(await cancels([queued, queued], [linux])).toEqual([]);
   });
 
+  it('uses every Mac unless a job waits for one or GitHub cannot say (T16537)', () => {
+    const active = [{ databaseId: 1, status: 'in_progress' }];
+    const count = (...jobs) => machines(answers([jobs], active).run);
+    expect(count(mac('in_progress'), linux)).toBe(5);
+    expect(count(mac('queued'))).toBe(3);
+    // A finished run is not read at all.
+    expect(machines(answers([], [{ databaseId: 1, status: 'completed' }]).run)).toBe(5);
+    const offline = () => {
+      throw new Error('HTTP 502');
+    };
+    expect(machines(offline)).toBe(3);
+  });
+
   it('continues the run that gave way, and no other cancelled run', () => {
     const since = Date.parse('2026-12-29T13:00:00Z');
     const resumed = (updatedAt) => {
@@ -347,6 +361,11 @@ describe('the workflows', () => {
     const wait = job.steps.find((s) => s.run?.includes('--wait'));
     expect(wait.if).toBe(`steps.${first.id}.outputs.run != ''`);
     for (const step of [first, wait]) expect(step['continue-on-error']).toBeUndefined();
+    // T16537: a candidate starts the suite and does not wait for it.
+    const early = job.steps.find((s) => s.name === 'Start it early for a candidate');
+    expect(early.if).toBe("contains(inputs.version || github.ref_name, '-rc.candidate.')");
+    expect(early.run).toBe(first.run);
+    expect([early.id, early['continue-on-error']]).toEqual([undefined, true]);
     expect(job.steps.at(-1).if).toBe(`steps.${first.id}.outputs.run == ''`);
   });
 

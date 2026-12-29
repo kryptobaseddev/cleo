@@ -25,8 +25,11 @@
  * - `--resume` (release.yml): the same for a release that waits for no full run.
  * - `--after-release` (macos-main.yml, first job): a new run waits for those builds.
  *
- * Usage: node scripts/macos-main-fresh.mjs [--ref <branch> | --wait <id> | --give-way | --resume | --after-release]
- * (`gh` with actions: write; --after-release only reads)
+ * `--machines` (macos-main.yml, end of the build) writes `machines=5` for the shards, or 3 while
+ * another job waits for a Mac.
+ *
+ * Usage: node scripts/macos-main-fresh.mjs [--ref <branch> | --wait <id> | --give-way | --resume | --after-release | --machines]
+ * (`gh` with actions: write; --after-release and --machines only read)
  *
  * @task T16445
  * @task T16450
@@ -319,6 +322,27 @@ const onMac = (/** @type {{ labels: string[] }} */ job) =>
   job.labels.some((label) => label.startsWith('macos'));
 
 /**
+ * How many shards of the full suite may run at once: every macOS runner of the account, or three
+ * while a job of this repository waits for one, or when GitHub cannot say.
+ *
+ * @param {typeof gh} [run] - Calls gh; tests replace it.
+ * @returns {3 | 5}
+ */
+export function machines(run = gh) {
+  try {
+    const waiting = JSON.parse(run('run', 'list', '--limit', '50', '--json', 'databaseId,status'))
+      .filter((/** @type {MacRun} */ r) => r.status !== 'completed')
+      .flatMap((/** @type {MacRun} */ r) => jobsOf(run, r.databaseId))
+      .filter((/** @type {{ status: string, labels: string[] }} */ j) => j.status === 'queued')
+      .some(onMac);
+    return waiting ? 3 : 5;
+  } catch (err) {
+    console.log(`Could not look for waiting Mac jobs: ${String(err).slice(0, 200)}`);
+    return 3;
+  }
+}
+
+/**
  * While this release builds, cancel the full run that holds Mac machines once a Mac job of the
  * release waits for one. Every job waits for a moment, so only the second look in a row counts.
  *
@@ -421,6 +445,11 @@ if (isMain(import.meta.url)) {
   else if (flag === '--give-way') process.exitCode = await giveWay(release ?? id);
   else if (flag === '--after-release') process.exitCode = await afterRelease();
   else if (flag === '--resume') process.exitCode = resume(started() ?? Number.POSITIVE_INFINITY);
+  else if (flag === '--machines') {
+    const line = `machines=${machines()}\n`;
+    console.log(line);
+    if (process.env.GITHUB_OUTPUT) appendFileSync(process.env.GITHUB_OUTPUT, line);
+  }
   // The CI run of a joint branch: no release, so nothing gave way to it.
   else if (flag === '--ref') process.exitCode = await find(id, head);
   else
