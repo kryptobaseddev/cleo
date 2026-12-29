@@ -418,7 +418,14 @@ describe('scratchChecks (cleo doctor)', () => {
     expect(total?.message).toContain('partial: time ran out, 4 folders not reached');
     expect(total?.message).toContain('2 entries could not be read');
     expect(scratchChecks({ ...report, partial: true })[0]?.message).toContain('at least 15.0 GiB');
-    expect(scratchChecks(null)[0]?.message).toContain('could not be sized');
+    // Where nothing says what frees now, a large du size is a warning too.
+    const unknown = (gib: number) =>
+      scratchChecks({ ...report, folders: [], total: sizes(gib, null) })[0]?.status;
+    expect([unknown(300), unknown(1)]).toEqual(['warning', 'info']);
+    expect(scratchChecks(null)[0]).toMatchObject({
+      status: 'warning',
+      message: expect.stringContaining('could not be sized'),
+    });
     expect(scratchChecks({ ...report, folders: [], total: sizes(0, 0) })).toEqual([]);
   });
 });

@@ -1118,7 +1118,7 @@ export const doctorCommand = defineCommand({
           'query',
           'admin',
           'health',
-          { detailed: args.detailed },
+          { detailed: args.detailed, scratch: true },
           { command: 'doctor', operation: 'admin.health' },
         );
 

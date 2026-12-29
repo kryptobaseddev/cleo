@@ -634,7 +634,13 @@ export function scratchChecks(report: ScratchReport | null): CheckResult[] {
     fix: string | null = null,
   ): CheckResult => ({ id, category: 'global', status, message, details: {}, fix });
   if (report === null)
-    return [line('agent_scratch', 'Agent scratch: could not be sized (perl is missing or failed)')];
+    return [
+      line(
+        'agent_scratch',
+        'Agent scratch: could not be sized (perl is missing or failed)',
+        'warning',
+      ),
+    ];
   const { total, folders, notReached } = report;
   const partial = report.partial || notReached > 0;
   if (total.duBytes === 0 && !partial) return [];
@@ -650,7 +656,8 @@ export function scratchChecks(report: ScratchReport | null): CheckResult[] {
     ...(unread > 0 ? [`${unread} entries could not be read`] : []),
   ];
   // What was not reached may be the large part, so a partial read is never "ok".
-  const look = partial || (total.freesNow !== null && total.freesNow >= SCRATCH_WARN_BYTES);
+  // Where the system cannot tell what frees now, the du size decides.
+  const look = partial || (total.freesNow ?? total.duBytes) >= SCRATCH_WARN_BYTES;
   return [
     line(
       'agent_scratch',

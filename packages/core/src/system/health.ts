@@ -284,10 +284,17 @@ export function countStoredTasks(db: {
   return count('tasks') ?? 0;
 }
 
-/** Run system health checks (SQLite-first per ADR-006). */
+/**
+ * Run system health checks (SQLite-first per ADR-006).
+ *
+ * @param projectRoot - The project's root.
+ * @param opts - `scratch` adds the agent scratch lines, which can take 5 seconds
+ *   (T16368); only `cleo doctor` asks for them.
+ * @returns Every check with the overall state.
+ */
 export async function getSystemHealth(
   projectRoot: string,
-  opts?: { detailed?: boolean },
+  opts?: { detailed?: boolean; scratch?: boolean },
 ): Promise<HealthResult> {
   const cleoDir = join(projectRoot, '.cleo');
   const checks: HealthCheck[] = [];
@@ -713,6 +720,17 @@ export async function getSystemHealth(
       });
   } catch {
     // An unreadable grant file must not break doctor.
+  }
+
+  if (opts?.scratch) {
+    const { checkAgentScratch } = await import('../gc/scratch.js');
+    for (const { id, status, message, fix } of await checkAgentScratch(projectRoot)) {
+      checks.push({
+        name: id,
+        status: status === 'warning' ? 'warn' : status === 'failed' ? 'fail' : 'pass',
+        message: fix ? `${message}. Run: ${fix}` : message,
+      });
+    }
   }
 
   // Get version

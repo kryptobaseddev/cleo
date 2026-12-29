@@ -24,6 +24,15 @@ vi.mock('../../orchestrate/agentmbx-host.js', async (importOriginal) => ({
   },
 }));
 
+// T16368: the real check reads the scratch folders of the whole machine.
+vi.mock('../../gc/scratch.js', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('../../gc/scratch.js')>()),
+  checkAgentScratch: async () => [
+    { id: 'agent_scratch', status: 'warning', message: 'Agent scratch: a lot', fix: 'cleo gc' },
+    { id: 'agent_scratch_1', status: 'info', message: 'one folder', fix: null },
+  ],
+}));
+
 const _require = createRequire(import.meta.url);
 const { DatabaseSync } = _require('node:sqlite') as typeof import('node:sqlite');
 
@@ -105,6 +114,18 @@ describe('system health audit_log checks', () => {
     );
     expect(whole?.status).toBe('warn');
     expect(whole?.message).toMatch(/runs the whole suite/);
+  });
+
+  it('shows agent scratch lines when asked, and only then (T16368)', async () => {
+    const scratch = async (opts?: { scratch: boolean }) =>
+      (await getSystemHealth(projectRoot, opts)).checks.filter((c) =>
+        c.name.startsWith('agent_scratch'),
+      );
+    expect(await scratch()).toEqual([]);
+    expect(await scratch({ scratch: true })).toEqual([
+      { name: 'agent_scratch', status: 'warn', message: 'Agent scratch: a lot. Run: cleo gc' },
+      { name: 'agent_scratch_1', status: 'pass', message: 'one folder' },
+    ]);
   });
 
   it('includes audit_log check in doctor report', async () => {
