@@ -10,6 +10,8 @@
  * - an argument needed only in some modes when it is a named flag, or stands
  *   beside a required one (`ask answer`, `claim show`): only the source search
  *   for a printed help looks at those;
+ * - a named flag that is always needed but not declared `required: true`: citty
+ *   does not know it, so only its handler can refuse;
  * - the commands marked BELOW: dispatch or core refuses them, and their handlers
  *   are not called here;
  * - a description that wrongly says the argument may be left out is believed.
@@ -54,6 +56,7 @@ const GUARDED: ReadonlyArray<readonly [command: string, argument: string]> = [
 const REFUSED_BY_HANDLER: readonly string[] = [
   ...GUARDED.map(([command]) => command),
   'backup recover',
+  'docs audit',
   'docs query',
   'reason impact',
   'recover',
