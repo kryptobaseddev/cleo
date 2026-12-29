@@ -16,7 +16,15 @@
  *   when it ends green. Jobs that only a machine or the network failed run once
  *   more by themselves; any other red run fails the release.
  *
- * Usage: node scripts/macos-main-fresh.mjs [--wait <id>]   (`gh` with actions: write)
+ * A release comes before the full suite, by three more calls:
+ *
+ * - `--give-way` (release.yml): while the release still builds, cancels a full run when a Mac
+ *   job of the release waits for a machine.
+ * - `--resume` (release.yml, after those builds): runs the cancelled jobs again; the green ones stay.
+ * - `--after-release` (macos-main.yml, first job): a new run waits for those builds.
+ *
+ * Usage: node scripts/macos-main-fresh.mjs [--wait <id> | --give-way | --resume | --after-release]
+ * (`gh` with actions: write; --after-release only reads)
  *
  * @task T16445
  * @task T16450
@@ -258,9 +266,133 @@ export async function wait(id, run = gh, pause = () => sleep(POLL_MS)) {
   }
 }
 
+/** The release.yml job that needs every Mac build of a release: once GitHub lists it, they are over. */
+export const SUITE_JOB = 'Full macOS suite on main';
+
+/** The jobs of a run that exist so far. @returns {{ name: string, status: string, labels: string[] }[]} */
+const jobsOf = (/** @type {typeof gh} */ run, /** @type {string | number} */ id) =>
+  JSON.parse(run('api', `repos/{owner}/{repo}/actions/runs/${id}/jobs?per_page=100`)).jobs;
+
+/** Whether a release run still builds. One that waits for another release has no job yet. */
+const builds = (/** @type {readonly { name: string }[]} */ jobs) =>
+  jobs.length > 0 && !jobs.some((job) => job.name === SUITE_JOB);
+
+/** The newest full runs on any branch. */
+const allMacRuns = (/** @type {typeof gh} */ run) =>
+  JSON.parse(
+    run(
+      ...['run', 'list', '--workflow', 'macos-main.yml', '--limit', '10'],
+      ...['--json', 'databaseId,status,conclusion,headSha,updatedAt'],
+    ),
+  );
+
+/**
+ * While this release builds, cancel the full runs once one of its Mac jobs waits for a machine.
+ *
+ * @param {string} release - The id of this release run.
+ * @param {typeof gh} [run] - Calls gh; tests replace it.
+ * @param {() => Promise<unknown>} [pause] - Between two looks.
+ * @returns {Promise<number>} Exit code; always 0, the job's timeout is the limit.
+ */
+export async function giveWay(release, run = gh, pause = () => sleep(60_000)) {
+  for (;;) {
+    try {
+      const jobs = jobsOf(run, release);
+      if (jobs.length > 0 && !builds(jobs)) return 0;
+      const waiting = jobs.filter(
+        (job) => job.status === 'queued' && job.labels.some((label) => label.startsWith('macos')),
+      );
+      if (waiting.length > 0)
+        for (const mac of allMacRuns(run).filter((r) => r.status !== 'completed')) {
+          console.log(
+            `::notice::${waiting.map((job) => job.name).join(', ')} waits for a Mac; stopping ${runUrl(mac.databaseId)}. It goes on after the builds.`,
+          );
+          run('run', 'cancel', String(mac.databaseId));
+        }
+    } catch (err) {
+      console.log(`Looking again: ${String(err).slice(0, 200)}`);
+    }
+    await pause();
+  }
+}
+
+/**
+ * Continue the full run that {@link giveWay} cancelled, when there is one.
+ *
+ * @param {string} release - The id of this release run.
+ * @param {(sha: string) => boolean} speaksFor - Whether to continue a run on that commit. A stable
+ *   release takes only one that counts for it: any other would keep its own run waiting.
+ * @param {typeof gh} [run] - Calls gh; tests replace it.
+ * @param {() => Promise<unknown>} [pause] - Between two looks at a run that is still stopping.
+ * @returns {Promise<number>} Exit code; always 0, `find` starts a run when none counts.
+ */
+export async function resume(release, speaksFor, run = gh, pause = () => sleep(30_000)) {
+  try {
+    const { startedAt } = JSON.parse(run('run', 'view', release, '--json', 'startedAt'));
+    for (let i = 0; i < 6; i++) {
+      const stopped = allMacRuns(run).find(
+        (/** @type {any} */ r) =>
+          r.conclusion === 'cancelled' && Date.parse(r.updatedAt) >= Date.parse(startedAt),
+      );
+      if (!stopped) return 0;
+      if (!speaksFor(stopped.headSha)) return 0;
+      try {
+        run('run', 'rerun', String(stopped.databaseId), '--failed');
+        console.log(`::notice::Continuing ${runUrl(stopped.databaseId)}`);
+        return 0;
+      } catch (err) {
+        console.log(`Not yet: ${String(err).slice(0, 200)}`);
+        await pause();
+      }
+    }
+  } catch (err) {
+    console.log(`::warning::Could not continue the full macOS suite: ${String(err).slice(0, 200)}`);
+  }
+  return 0;
+}
+
+/**
+ * Hold a new full run back while a release still builds. A release that waits for this very run
+ * is past its builds, so the two never wait for each other.
+ *
+ * @param {typeof gh} [run] - Calls gh; tests replace it.
+ * @param {() => Promise<unknown>} [pause] - Between two looks.
+ * @returns {Promise<number>} Exit code; always 0, after 30 looks the run starts anyway.
+ */
+export async function afterRelease(run = gh, pause = () => sleep(POLL_MS)) {
+  for (let i = 0; i < 30; i++) {
+    try {
+      const releases = JSON.parse(
+        run(
+          ...['run', 'list', '--workflow', 'release.yml', '--limit', '10'],
+          ...['--json', 'databaseId,status'],
+        ),
+      );
+      const building = releases.find(
+        (/** @type {MacRun} */ r) => r.status !== 'completed' && builds(jobsOf(run, r.databaseId)),
+      );
+      if (!building) return 0;
+      console.log(`Waiting for the builds of ${runUrl(building.databaseId)}`);
+    } catch (err) {
+      console.log(`Looking again: ${String(err).slice(0, 200)}`);
+    }
+    await pause();
+  }
+  return 0;
+}
+
 if (isMain(import.meta.url)) {
   const [flag, id] = process.argv.slice(2);
   const tag = process.env.GITHUB_REF_TYPE === 'tag' ? process.env.GITHUB_REF_NAME : undefined;
   const head = execFileSync('git', ['rev-parse', 'HEAD'], { encoding: 'utf8' }).trim();
-  process.exitCode = flag === '--wait' ? await wait(id) : await find(tag ?? 'main', head);
+  const release = process.env.GITHUB_RUN_ID ?? '';
+  if (flag === '--wait') process.exitCode = await wait(id);
+  else if (flag === '--give-way') process.exitCode = await giveWay(release);
+  else if (flag === '--after-release') process.exitCode = await afterRelease();
+  else if (flag === '--resume')
+    process.exitCode = await resume(
+      release,
+      process.env.PRERELEASE === 'true' ? () => true : covers(head),
+    );
+  else process.exitCode = await find(tag ?? 'main', head);
 }

@@ -110,6 +110,10 @@ needs a fix, that version cannot be released: merge the fix and cut the next
 one. A failure on `main` opens or updates the `macos-regression` issue.
 PR merges do not wait for this check.
 
+A release comes before this run. While its builds wait for a Mac, `release.yml`
+stops a full run and continues it after the builds; the green shards stay. A
+full run that starts during those builds waits for them.
+
 **macOS at release.** After opening the bump PR, `release-prepare.yml`
 dispatches `worktree-napi-prebuild.yml` on the release branch alongside CI.
 A cache miss builds the native addon for Darwin ARM64 on macOS. Before
