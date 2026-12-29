@@ -539,6 +539,7 @@ describe('T16361 current instruction pages', () => {
     await seedTasks(env.accessor, [{ id: 'T002', title: 'Second root', notes }]);
     await save('T001');
     let result = await page('rules');
+    expect(result.excerptsOmitted).toBeUndefined();
     expect(result.excerpts).toEqual(
       stops.map((excerpt) => ({
         taskId: 'T002',
@@ -599,6 +600,9 @@ describe('T16361 current instruction pages', () => {
       transferAuthorized: false,
     });
     expect(first.recheckCursor).toBeUndefined();
+    expect(first.warning).toContain('Excerpts are incomplete');
+    expect(first.excerptsOmitted).toBeGreaterThan(0);
+    expect(first.excerpts.length + first.excerptsOmitted).toBe(notes.length);
     expect(JSON.stringify(first)).not.toContain('obsolete');
     const recovered = [...first.items];
     let last = first;

@@ -447,6 +447,7 @@ export async function readDirectivePage(projectRoot: string, cursor: string) {
 
   const items: ReturnType<typeof instructionParts>[number][] = [];
   const excerpts = [];
+  let excerptsOmitted = 0;
   let bytes = 0;
   let remaining = current.length;
   let index = 0;
@@ -463,7 +464,10 @@ export async function readDirectivePage(projectRoot: string, cursor: string) {
             const read = 'cleo session directive list' + (taskId ? ` --task ${taskId}` : '');
             const preview = { taskId, excerpt, read };
             const size = Buffer.byteLength(JSON.stringify(preview)) + 1;
-            if (bytes + cost + size > 7500) continue;
+            if (bytes + cost + size > 7500) {
+              excerptsOmitted++;
+              continue;
+            }
             excerpts.push(preview);
             bytes += size;
           }
@@ -484,6 +488,7 @@ export async function readDirectivePage(projectRoot: string, cursor: string) {
     ...scope,
     partial,
     ...(excerpts.length && { excerpts }),
+    ...(excerptsOmitted && { excerptsOmitted }),
     items,
     outside: outsideCount,
     history: 'cleo session directive list',
@@ -491,7 +496,7 @@ export async function readDirectivePage(projectRoot: string, cursor: string) {
     ...(coverageUnknown && { coverageUnknown: true }),
     ...(nextCursor && {
       nextCursor,
-      warning: 'Read all pages before acting. Excerpts can omit conditions.',
+      warning: 'Read all pages before acting. Excerpts are incomplete and can omit conditions.',
       omitted: {
         section: 'holds',
         count: remaining,
