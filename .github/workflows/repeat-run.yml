@@ -79,7 +79,13 @@ jobs:
   repeat:
     name: Repeat test file
     if: startsWith(github.ref, 'refs/heads/') && inputs.commit == ''
-    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    env:
+      NODE_OPTIONS: --max-old-space-size=4096
+    runs-on: ${{ matrix.os }}
     timeout-minutes: 90
     steps:
       - uses: actions/checkout@v4
@@ -105,12 +111,16 @@ jobs:
           REPEAT_RUNS: ${{ inputs.runs }}
           REPEAT_TEST_NAME: ${{ inputs.test_name }}
           REPEAT_OUT: ${{ runner.temp }}/repeat-run
-        run: node scripts/ci-repeat-run.mjs run
+        run: |
+          for i in $(seq 1 $(( $(getconf _NPROCESSORS_ONLN) * 2 ))); do (while :; do :; done) & done
+          uptime
+          status=0; node scripts/ci-repeat-run.mjs run || status=$?
+          uptime; kill $(jobs -p); exit $status
       - name: Upload the repeat report
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: repeat-report
+          name: repeat-report-${{ matrix.os }}
           path: ${{ runner.temp }}/repeat-run/repeat-report.json
           if-no-files-found: ignore
           retention-days: 90
