@@ -1271,6 +1271,13 @@ export const COMMAND_MANIFEST: readonly CommandManifestEntry[] = [
     load: async () => (await import('../commands/saga.js')).sagaCommand as CommandDef,
   },
   {
+    exportName: 'saveCommand',
+    name: 'save',
+    description:
+      'Save your whole present state in one step: what runs, what is next, what binds you. Any text, no session needed. The next save replaces it and keeps the history',
+    load: async () => (await import('../commands/save.js')).saveCommand as CommandDef,
+  },
+  {
     exportName: 'schemaCommand',
     name: 'schema',
     description: 'Introspect a CLEO operation: show params, types, enums, and declared gates',

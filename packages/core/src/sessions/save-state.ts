@@ -21,6 +21,7 @@ import type {
 import { ExitCode } from '@cleocode/contracts/exit-codes.js';
 import { redactJsonText } from '@cleocode/utils';
 import { and, desc, eq, inArray, sql } from 'drizzle-orm';
+import { z } from 'zod';
 import { uuidv7 } from '../cloud/uuidv7.js';
 import { CleoError } from '../errors.js';
 import { getProjectDisplayName, getProjectRoot } from '../project-scope.js';
@@ -37,6 +38,15 @@ export const UNNAMED_AGENT = 'unnamed';
 
 type Row = typeof schema.leadRecords.$inferSelect;
 type Db = Awaited<ReturnType<typeof getDb>>;
+
+// Strict: an unknown field would be lost, so the whole input is kept as text instead.
+const saveFields = z.strictObject({
+  text: z.string().optional(),
+  task: z.string().optional(),
+  parts: z
+    .array(z.strictObject({ project: z.string(), text: z.string(), task: z.string().optional() }))
+    .optional(),
+});
 
 const isState = eq(schema.leadRecords.kind, SAVED_STATE_KIND);
 const newestFirst = [desc(schema.leadRecords.createdAt), desc(schema.leadRecords.id)] as const;
@@ -265,6 +275,38 @@ async function writePart(
   } catch (error) {
     return { project: part.project, text: redactJsonText(part.text), error: messageOf(error) };
   }
+}
+
+/**
+ * The first line of a saved text that says something, for a list.
+ *
+ * @param text - The whole text.
+ * @returns At most 160 characters, marked when anything is left out.
+ */
+export function firstLineOf(text: string): string {
+  const whole = text.trim();
+  const line = whole.split(/\r?\n/, 1)[0] ?? '';
+  const shown = Array.from(line).slice(0, 160).join('');
+  return shown === whole ? shown : `${shown}…`;
+}
+
+/**
+ * What a caller typed or piped, as a save. A JSON object with a `text` or `parts` field gives
+ * the fields it holds. Everything else, broken JSON too, is the text itself.
+ *
+ * @param raw - The text as it came in.
+ * @returns The fields found. A field of the wrong kind leaves the whole input as text.
+ */
+export function parseSaveInput(raw: string): Pick<SaveStateInput, 'text' | 'task' | 'parts'> {
+  let value: unknown;
+  try {
+    value = JSON.parse(raw);
+  } catch {
+    return { text: raw };
+  }
+  const fields = saveFields.safeParse(value);
+  if (!fields.success || (!fields.data.text && !fields.data.parts)) return { text: raw };
+  return { ...fields.data, text: fields.data.text ?? '' };
 }
 
 /**

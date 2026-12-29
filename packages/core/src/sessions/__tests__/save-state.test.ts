@@ -14,7 +14,13 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { getTaskAccessor } from '../../store/data-accessor.js';
 import { listLeadDirectives } from '../../store/lead-directives.js';
 import { bindTasksDomain, closeAllDatabases } from '../../store/sqlite.js';
-import { listSavedStates, readSavedState, savedStateLinks, saveState } from '../save-state.js';
+import {
+  listSavedStates,
+  parseSaveInput,
+  readSavedState,
+  savedStateLinks,
+  saveState,
+} from '../save-state.js';
 
 const AT = '2026-01-01T00:00:00.000Z';
 let base: string;
@@ -180,6 +186,15 @@ describe('saveState', () => {
       saved.id,
     ]);
     expect(read.stdout.toString().trim()).toBe('1');
+  });
+});
+
+describe('parseSaveInput', () => {
+  it('takes the fields of a JSON object and keeps every other input as text', () => {
+    const fields = { text: 'whole', task: 'T1', parts: [{ project: 'two', text: 'for two' }] };
+    expect(parseSaveInput(JSON.stringify(fields))).toEqual(fields);
+    for (const raw of ['plain', '{ broken', '[1]', '{"text":5}', '{"text":"a","next":"b"}', '{}'])
+      expect(parseSaveInput(raw)).toEqual({ text: raw });
   });
 });
 
