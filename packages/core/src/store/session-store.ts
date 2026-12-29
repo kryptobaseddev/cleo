@@ -64,7 +64,7 @@ import {
   isBindingProcessLive,
   isResumableProviderKey,
   movedOn,
-  OWNER_PROCESS_SHELLS,
+  namesNoAgent,
   parentTerminalKeys,
   readProcessEntry,
   resolveTerminalKeys,
@@ -2429,17 +2429,6 @@ async function isRecordedHelper(
 }
 
 /**
- * Whether the key names no agent program and no conversation: a shell that ran a script under
- * `CLEO_AGENT_ID`. Such a shell, a `$(…)` too, ends with its commands (T16461). Keys of a place
- * (worktree, pane, tab) name neither.
- */
-function ranInShell(key: Pick<TerminalKey, 'key'>): boolean {
-  if (conversationKey([key])) return false;
-  const program = /^harness:([^:]+):/.exec(key.key)?.[1];
-  return program === undefined || OWNER_PROCESS_SHELLS.has(program);
-}
-
-/**
  * Whether the session changes hands, so that its exported id alone is no proof (T16276). A helper
  * inherits the id and the name, so once the program that ran a named session is gone, a caller CLEO
  * has not seen there takes it over only with an explicit `cleo session resume`.
@@ -2464,8 +2453,8 @@ async function needsHandover(
   if (stored.some((k) => bindingProcess(k.key))) {
     if (provider && conversations.includes(provider)) return false;
     if (!(await isLeftBehind(session.id, root, keys))) return false;
-    // Scripts without an agent program: each runs in a new shell, and no conversation ran the session.
-    if (!provider) return ![...keys, ...stored].every(ranInShell);
+    // Scripts without an agent program: each is a new process, and no conversation ran the session.
+    if (!provider) return ![...keys, ...stored].every(namesNoAgent);
     // The recorded lead also goes on in its second session, by the id alone. A session of its own
     // without the seat proves nothing: a helper that inherited the id has one too.
     const own = await ownBesideNamed(session, root, keys);

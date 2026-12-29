@@ -1534,6 +1534,44 @@ export function harnessAbove(
   return 'unread';
 }
 
+/**
+ * Whether the key names no agent program and no conversation: a shell, `node` or any other program
+ * that ran a script under `CLEO_AGENT_ID`. It ends with its script (T16461). Keys of a place
+ * (worktree, pane, tab) name neither.
+ *
+ * @param key - A caller's or a recorded key.
+ * @returns `true` when the key is no sign of an agent.
+ * @task T16461
+ */
+export function namesNoAgent(key: Pick<TerminalKey, 'key'>): boolean {
+  if (conversationKey([key])) return false;
+  const program = /^harness:([^:]+):/.exec(key.key)?.[1];
+  return program === undefined || !KNOWN_HARNESSES.has(program);
+}
+
+/**
+ * Whether the caller is a script that the holder of a session runs: the recorded process is above
+ * it, with no other agent program between them (T16461). Such a script is no second copy.
+ *
+ * @param holder - The recorded key of the process that holds the session.
+ * @param keys - The caller's identity keys.
+ * @returns `true` only when the holder was found above the caller.
+ * @task T16461
+ */
+export function isScriptOf(holder: string, keys: readonly TerminalKey[]): boolean {
+  const proc = bindingProcess(holder);
+  if (!proc || !keys.every(namesNoAgent)) return false;
+  let pid = process.ppid;
+  for (let depth = 0; depth < 64 && pid > 1; depth++) {
+    const row = readLiveRow(pid);
+    if (!row) return false;
+    if (pid === proc.pid) return row.entry.startedAt === proc.startedAt;
+    if (KNOWN_HARNESSES.has(programName(row.args ?? row.entry.command))) return false;
+    pid = row.entry.ppid;
+  }
+  return false;
+}
+
 /** Whether `options` inject no process reader, so the live process table is read. */
 function readsLiveProcess(options: ResolveTerminalKeysOptions): boolean {
   return (
