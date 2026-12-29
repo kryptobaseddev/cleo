@@ -28,7 +28,14 @@ import {
   isCurrentMemoryEntry,
   memoryEligibilityClause,
 } from '../eligibility.js';
-import { MATCH_WEIGHTS, rankFtsAcrossTables, UNSCORED_QUALITY } from '../recall-ranking.js';
+import {
+  MATCH_WEIGHTS,
+  rankFtsAcrossTables,
+  recentSince,
+  TEXT_MATCH,
+  UNSCORED_QUALITY,
+  weighMatch,
+} from '../recall-ranking.js';
 import { scheduleRetrievalTelemetry } from './telemetry.js';
 
 // Re-export budget types so callers that import from brain-retrieval.ts keep working.
@@ -556,8 +563,6 @@ async function retrieveWithBudgetScoped(
 
   const candidateMap = new Map<string, ScoredEntry>();
 
-  // FTS results (normalized score 0.5 starting point — BM25 doesn't give 0..1)
-  const FTS_BASE = 0.5;
   for (const d of ftsResult.decisions) {
     const id = d.id;
     candidateMap.set(id, {
@@ -565,7 +570,7 @@ async function retrieveWithBudgetScoped(
       type: 'decision',
       title: d.decision.slice(0, 120),
       text: `${d.decision} — ${d.rationale}`,
-      ftsScore: FTS_BASE,
+      ftsScore: TEXT_MATCH,
       vecScore: 0,
       graphScore: 0,
       qualityScore: d.qualityScore ?? UNSCORED_QUALITY,
@@ -582,7 +587,7 @@ async function retrieveWithBudgetScoped(
       type: 'pattern',
       title: p.pattern.slice(0, 120),
       text: `${p.pattern} — ${p.context}`,
-      ftsScore: FTS_BASE,
+      ftsScore: TEXT_MATCH,
       vecScore: 0,
       graphScore: 0,
       qualityScore: p.qualityScore ?? UNSCORED_QUALITY,
@@ -599,7 +604,7 @@ async function retrieveWithBudgetScoped(
       type: 'learning',
       title: l.insight.slice(0, 120),
       text: `${l.insight} (source: ${l.source})`,
-      ftsScore: FTS_BASE,
+      ftsScore: TEXT_MATCH,
       vecScore: 0,
       graphScore: 0,
       qualityScore: l.qualityScore ?? UNSCORED_QUALITY,
@@ -616,7 +621,7 @@ async function retrieveWithBudgetScoped(
       type: 'observation',
       title: o.title.slice(0, 120),
       text: o.narrative ?? o.title,
-      ftsScore: FTS_BASE,
+      ftsScore: TEXT_MATCH,
       vecScore: 0,
       graphScore: 0,
       qualityScore: o.qualityScore ?? UNSCORED_QUALITY,
@@ -662,25 +667,14 @@ async function retrieveWithBudgetScoped(
   // -------------------------------------------------------------------------
   // Score fusion + ranking
   // -------------------------------------------------------------------------
-  const sevenDaysAgo = new Date(Date.now() - 7 * 24 * 60 * 60 * 1000)
-    .toISOString()
-    .replace('T', ' ')
-    .slice(0, 19);
+  const since = recentSince();
 
   const candidates = Array.from(candidateMap.values()).map((c) => {
-    // Fused score
-    let score =
+    const match =
       c.ftsScore * MATCH_WEIGHTS.text +
       c.vecScore * MATCH_WEIGHTS.vector +
       c.graphScore * MATCH_WEIGHTS.graph;
-
-    // Quality multiplier
-    score *= c.qualityScore;
-
-    // Recency boost for recently-updated entries
-    if (c.updatedAt && c.updatedAt >= sevenDaysAgo) {
-      score += 0.05;
-    }
+    let score = weighMatch(match, c, since);
 
     // Type priority boost for procedural entries (always-useful rules)
     if (c.memoryType === 'procedural' || c.type === 'pattern') {

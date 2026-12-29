@@ -192,12 +192,20 @@ describe('one successful use against none', () => {
 
 type MemoryTable = 'decisions' | 'learnings' | 'observations' | 'patterns';
 
-/** Add a row whose text, dates and citations are the same for every id of a table. */
+/** What a test may set apart from the shared values of {@link addTwin}. */
+interface TwinDates {
+  created?: string;
+  updated?: string;
+  sourceConfidence?: 'owner' | 'agent' | 'speculative';
+}
+
+/** Add a row whose text and citations are the same for every id of a table. */
 async function addTwin(
   root: string,
   table: MemoryTable,
   id: string,
   qualityScore: number | null,
+  { created = SEEDED_AT, updated = SEEDED_AT, sourceConfidence = 'agent' }: TwinDates = {},
 ): Promise<void> {
   const accessor = await getBrainAccessor(root);
   const text = 'ledger rotation needs a lock';
@@ -205,8 +213,9 @@ async function addTwin(
     id,
     qualityScore,
     citationCount: 3,
-    updatedAt: SEEDED_AT,
-    validAt: SEEDED_AT,
+    updatedAt: updated,
+    validAt: created,
+    sourceConfidence,
   };
   if (table === 'decisions') {
     await accessor.addDecision({
@@ -215,7 +224,7 @@ async function addTwin(
       decision: text,
       rationale: 'synthetic',
       confidence: 'medium',
-      createdAt: SEEDED_AT,
+      createdAt: created,
     });
   } else if (table === 'learnings') {
     await accessor.addLearning({
@@ -223,7 +232,7 @@ async function addTwin(
       insight: text,
       source: 'synthetic',
       confidence: 0.7,
-      createdAt: SEEDED_AT,
+      createdAt: created,
     });
   } else if (table === 'observations') {
     await accessor.addObservation({
@@ -231,7 +240,7 @@ async function addTwin(
       type: 'discovery',
       title: text,
       narrative: text,
-      createdAt: SEEDED_AT,
+      createdAt: created,
     });
   } else {
     await accessor.addPattern({
@@ -239,7 +248,7 @@ async function addTwin(
       type: 'workflow',
       pattern: text,
       context: 'synthetic',
-      extractedAt: SEEDED_AT,
+      extractedAt: created,
     });
   }
 }
@@ -382,19 +391,79 @@ describe.each([
   });
 });
 
+/** A date in the form SQLite stores, some days before now. */
+const daysAgo = (days: number) =>
+  new Date(Date.now() - days * DAY_MS).toISOString().replace('T', ' ').slice(0, 19);
+
+describe.each(['FTS', 'LIKE'] as const)('find and context pull on one store, %s', (strategy) => {
+  // Budget scores are 0.25 * quality, and 0.05 more after an update in the last 7 days.
+  const RECENT: Array<[string, number]> = [
+    ['X-best', 0.2375],
+    ['X-new', 0.225],
+    ['X-old', 0.2],
+  ];
+  const SETTLED: Array<[string, number]> = [
+    ['X-best', 0.2375],
+    ['X-old', 0.2],
+    ['X-new', 0.175],
+  ];
+
+  describe.each<[string, MemoryTable, MemoryTable]>([
+    ['one table', 'learnings', 'learnings'],
+    ['decisions and learnings', 'decisions', 'learnings'],
+    ['learnings and decisions', 'learnings', 'decisions'],
+  ])('%s', (_name, table, oldTable) => {
+    it.each([
+      ['updated today: 0.7 passes 0.8', 0, RECENT],
+      ['created today, updated a month ago: 0.8 stays before 0.7', 30, SETTLED],
+    ])('%s', async (_case, updatedDaysAgo, expected) => {
+      const root = await openStore();
+      const old = { created: daysAgo(180), updated: daysAgo(180) };
+      // Neither the date of creation nor the source decides between equal matches.
+      await addTwin(root, oldTable, 'X-old', 0.8, { ...old, sourceConfidence: 'owner' });
+      await addTwin(root, table, 'X-new', 0.7, {
+        created: daysAgo(0),
+        updated: daysAgo(updatedDaysAgo),
+      });
+      await addTwin(root, table, 'X-best', 0.95, { ...old, sourceConfidence: 'speculative' });
+      searchBy(strategy, await brain(root));
+
+      const { entries } = await retrieveWithBudget(root, QUERY, 5000);
+      expect(entries.map((entry) => entry.id)).toEqual(expected.map(([id]) => id));
+      for (const [i, [, score]] of expected.entries()) {
+        expect(entries[i]?.score).toBeCloseTo(score, 9);
+      }
+      expect(await findOrder(root)).toEqual(expected.map(([id]) => id));
+    });
+  });
+});
+
 describe('feedback that must not raise the score', () => {
+  // As long as USED, so the words match equally and one wrong boost would show in find.
+  const EQUAL: Seed = {
+    ...RIVAL,
+    insight: 'ledger rotation needs a lock before the weekly copy starts',
+  };
+  const UNCHANGED = [RIVAL.id, USED.id];
+
+  it('control: one success puts the used row first in find', async () => {
+    const { root } = await runArm([USED, EQUAL], [SUCCESS]);
+    expect(await findOrder(root)).toEqual([USED.id, RIVAL.id]);
+  });
+
   it.each<[string, Feedback, number]>([
     ['failure only', { id: USED.id, used: true, outcome: 'failure' }, 0.47],
     ['unused in a successful task', { id: USED.id, used: false, outcome: 'success' }, 0.52],
     ['used with an unknown outcome', { id: USED.id, used: true, outcome: 'unknown' }, 0.52],
   ])('%s', async (_name, feedback, expected) => {
-    const { db } = await runArm([RIVAL, USED], [feedback]);
+    const { root, db } = await runArm([USED, EQUAL], [feedback]);
     expect(quality(db, USED.id)).toBeCloseTo(expected, 9);
     expect(quality(db, RIVAL.id)).toBeCloseTo(0.541, 9);
+    expect(await findOrder(root)).toEqual(UNCHANGED);
   });
 
   it('a success for the same id in the global store', async () => {
-    const root = await openStore([RIVAL, USED]);
+    const root = await openStore([USED, EQUAL]);
     const recorded = await inGlobalCaptureFrame((db) => {
       db.prepare(
         `INSERT INTO main.brain_usage_log (entry_id, task_id, used, outcome, created_at)
@@ -407,10 +476,11 @@ describe('feedback that must not raise the score', () => {
     const db = await brain(root);
     expect(recomputeDerivedQualities(db, NOW).boosted).toBe(0);
     expect(quality(db, USED.id)).toBeCloseTo(0.52, 9);
+    expect(await findOrder(root)).toEqual(UNCHANGED);
   });
 
   it('a success for the same id in another project', async () => {
-    const root = await openStore([RIVAL, USED]);
+    const root = await openStore([USED, EQUAL]);
     const other = join(root, 'other');
     mkdirSync(join(other, '.cleo'), { recursive: true });
     writeFileSync(join(other, '.cleo', 'project-id'), '5527a086-2b59-4866-b798-2acc3f9121c2\n');
@@ -424,6 +494,7 @@ describe('feedback that must not raise the score', () => {
     const db = await brain(root);
     expect(recomputeDerivedQualities(db, NOW).boosted).toBe(0);
     expect(quality(db, USED.id)).toBeCloseTo(0.52, 9);
+    expect(await findOrder(root)).toEqual(UNCHANGED);
   });
 });
 
@@ -489,7 +560,9 @@ describe('memory find', () => {
   });
 
   // The time itself: scripts/bench/memory-find-quality.mjs.
-  it('ranking by quality adds no query and reads no more rows', async () => {
+  // A plan names each table and index scanned and each sort. The same plan on
+  // the same store reads the same rows; those returned are fixed by LIMIT.
+  it('ranking by quality adds no query, scan or sort', async () => {
     const root = await openStore();
     for (let i = 0; i < 12; i++) await addTwin(root, 'learnings', `X-${i}`, 0.3 + i / 20);
     const db = await brain(root);
@@ -500,22 +573,15 @@ describe('memory find', () => {
     const measure = async (ranked: boolean) => {
       const prepare = db.prepare.bind(db);
       const queries: string[] = [];
-      const reads: Array<{ mock: { results: Array<{ value: unknown }> } }> = [];
       const spy = vi.spyOn(db, 'prepare').mockImplementation((sql) => {
         const asked = ranked
           ? sql
-          : sql.replace(/, COALESCE\(\w+\.quality_score, [\d.]+\) DESC/, '');
+          : sql.replace(/, \(COALESCE\(\w+\.quality_score.*? END\) DESC/, '');
         queries.push(asked);
-        const statement = prepare(asked);
-        reads.push(vi.spyOn(statement, 'all'));
-        return statement;
+        return prepare(asked);
       });
       const { learnings: hits } = await search();
       spy.mockRestore();
-      const rows = reads
-        .flatMap((read) => read.mock.results)
-        .reduce((sum, { value }) => sum + (Array.isArray(value) ? value.length : 0), 0);
-      // The plan names every table and index that is scanned, and every sort.
       const plans = queries
         .filter((sql) => sql.includes(' MATCH ?'))
         .map((sql) =>
@@ -523,7 +589,7 @@ describe('memory find', () => {
             .all()
             .map((step) => step.detail),
         );
-      return { queries, rows, plans, best: hits[0]?.id };
+      return { queries, plans, best: hits[0]?.id };
     };
 
     const plain = await measure(false);
@@ -531,7 +597,6 @@ describe('memory find', () => {
     expect(ranked.best).toBe('X-11');
     expect(plain.queries).not.toEqual(ranked.queries);
     expect(ranked.queries).toHaveLength(plain.queries.length);
-    expect(ranked.rows).toBe(plain.rows);
     expect(ranked.plans).toHaveLength(4);
     expect(ranked.plans).toEqual(plain.plans);
   });

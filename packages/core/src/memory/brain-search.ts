@@ -24,7 +24,7 @@ import type { SimilaritySearch } from './brain-similarity.js';
 import { searchSimilarWithStatus } from './brain-similarity.js';
 import { autoRowExclusionClause, memoryEligibilityClause } from './eligibility.js';
 import { QUALITY_SCORE_THRESHOLD } from './quality-scoring.js';
-import { rankFtsAcrossTables, UNSCORED_QUALITY } from './recall-ranking.js';
+import { rankFtsAcrossTables, recentSince, setMatchRank, weighMatchSql } from './recall-ranking.js';
 
 /** Search result grouped by backing memory table. */
 export interface BrainMemorySearchResult {
@@ -598,21 +598,34 @@ export function searchBrainSnapshot(db: DatabaseSync, query: string, limit: numb
  * Run a `SELECT *` over a memory table. The one place a searched row becomes
  * typed: raw rows carry column names (`quality_score`), which the row types
  * do not have, so readers saw them as missing (T16113).
+ *
+ * Columns named `match_*` say how well a row matched the words. Rows arrive
+ * sorted by them, so equal neighbours share a rank; the row itself drops them.
  */
 function memoryRows<T extends Record<string, SQLOutputValue | boolean>>(
   stmt: StatementSync,
   ...params: SQLInputValue[]
 ): T[] {
-  return stmt.all(...params).map((row) => camelRow(row) as T);
+  let last: string | undefined;
+  let rank = 0;
+  return stmt.all(...params).map((raw, index) => {
+    const isMatch = ([name]: [string, SQLOutputValue]) => name.startsWith('match_');
+    const columns = Object.entries(raw);
+    const match = columns.filter(isMatch).join();
+    if (match !== last) rank = index;
+    last = match;
+    const row = camelRow(Object.fromEntries(columns.filter((column) => !isMatch(column)))) as T;
+    setMatchRank(row, rank);
+    return row;
+  });
 }
 
 /**
- * ORDER BY term that puts the higher stored quality first among rows matching
- * the words equally (T16285). It follows the match terms and precedes LIMIT, so
- * a tie never drops the better row.
+ * ORDER BY term for rows that match the words equally (T16285). It follows the
+ * match terms and precedes LIMIT, so a tie never drops the better row.
  */
-function qualityOrder(tableAlias: string): string {
-  return `COALESCE(${tableAlias}.quality_score, ${UNSCORED_QUALITY}) DESC`;
+function weightOrder(tableAlias: string): string {
+  return `${weighMatchSql(tableAlias, recentSince())} DESC`;
 }
 
 /**
@@ -645,14 +658,15 @@ function searchWithFts5(
     const { clause, params } = buildPeerClause('d', peerId, includeGlobal);
     try {
       const stmt = nativeDb.prepare(`
-        SELECT d.*
+        SELECT d.*, (d.decision_category IS 'agent_dispatch') AS match_dispatch,
+          bm25(brain_decisions_fts) AS match_words
         FROM brain_decisions_fts fts
         JOIN brain_decisions d ON d.rowid = fts.rowid
         WHERE brain_decisions_fts MATCH ?
           AND (d.quality_score IS NULL OR d.quality_score >= ?)
           ${memoryEligibilityClause('decisions', 'd', includeHistory)}
           ${clause}
-        ORDER BY CASE WHEN d.decision_category = 'agent_dispatch' THEN 1 ELSE 0 END, bm25(brain_decisions_fts), ${qualityOrder('d')}
+        ORDER BY match_dispatch, match_words, ${weightOrder('d')}
         LIMIT ?
       `);
       const rows = matchConjunctiveFirst<BrainDecisionRow>(
@@ -679,7 +693,7 @@ function searchWithFts5(
     const { clause, params } = buildPeerClause('p', peerId, includeGlobal);
     try {
       const stmt = nativeDb.prepare(`
-        SELECT p.*
+        SELECT p.*, bm25(brain_patterns_fts) AS match_words
         FROM brain_patterns_fts fts
         JOIN brain_patterns p ON p.rowid = fts.rowid
         WHERE brain_patterns_fts MATCH ?
@@ -687,7 +701,7 @@ function searchWithFts5(
           ${memoryEligibilityClause('patterns', 'p', includeHistory)}
           ${autoRowExclusionClause('patterns', 'p')}
           ${clause}
-        ORDER BY bm25(brain_patterns_fts), ${qualityOrder('p')}
+        ORDER BY match_words, ${weightOrder('p')}
         LIMIT ?
       `);
       const rows = matchConjunctiveFirst<BrainPatternRow>(
@@ -713,14 +727,14 @@ function searchWithFts5(
     const { clause, params } = buildPeerClause('l', peerId, includeGlobal);
     try {
       const stmt = nativeDb.prepare(`
-        SELECT l.*
+        SELECT l.*, bm25(brain_learnings_fts) AS match_words
         FROM brain_learnings_fts fts
         JOIN brain_learnings l ON l.rowid = fts.rowid
         WHERE brain_learnings_fts MATCH ?
           AND (l.quality_score IS NULL OR l.quality_score >= ?)
           ${memoryEligibilityClause('learnings', 'l', includeHistory)}
           ${clause}
-        ORDER BY bm25(brain_learnings_fts), ${qualityOrder('l')}
+        ORDER BY match_words, ${weightOrder('l')}
         LIMIT ?
       `);
       const rows = matchConjunctiveFirst<BrainLearningRow>(
@@ -746,7 +760,10 @@ function searchWithFts5(
     const { clause, params } = buildPeerClause('o', peerId, includeGlobal);
     try {
       const stmt = nativeDb.prepare(`
-        SELECT o.*
+        SELECT o.*,
+          (o.title LIKE 'Task start:%' OR o.title LIKE 'Task complete:%') AS match_stub,
+          (instr(lower(o.title), ?) > 0) AS match_title,
+          bm25(brain_observations_fts) AS match_words
         FROM brain_observations_fts fts
         JOIN brain_observations o ON o.rowid = fts.rowid
         WHERE brain_observations_fts MATCH ?
@@ -754,8 +771,7 @@ function searchWithFts5(
           ${memoryEligibilityClause('observations', 'o', includeHistory)}
           ${autoRowExclusionClause('observations', 'o')}
           ${clause}
-        ORDER BY CASE WHEN o.title LIKE 'Task start:%' OR o.title LIKE 'Task complete:%' THEN 1 ELSE 0 END,
-          (instr(lower(o.title), ?) > 0) DESC, bm25(brain_observations_fts), ${qualityOrder('o')}
+        ORDER BY match_stub, match_title DESC, match_words, ${weightOrder('o')}
         LIMIT ?
       `);
       // Apply the title preference before LIMIT. The final cross-source rank
@@ -765,10 +781,10 @@ function searchWithFts5(
         (matchExpr) =>
           memoryRows<BrainObservationRow>(
             stmt,
+            phrase,
             matchExpr,
             QUALITY_SCORE_THRESHOLD,
             ...params,
-            phrase,
             limit,
           ),
         fts5Queries,
@@ -793,7 +809,7 @@ function searchWithFts5(
 
 /**
  * Search using LIKE queries as fallback when FTS5 is unavailable. Every hit
- * holds the whole query, so stored quality decides before date or frequency.
+ * holds the whole query, so {@link weightOrder} decides before date or frequency.
  */
 function searchWithLike(
   nativeDb: DatabaseSync,
@@ -876,7 +892,7 @@ function likeSearchDecisions(
       AND (quality_score IS NULL OR quality_score >= ?)
       ${eligibility}
       ${clause}
-    ORDER BY ${qualityOrder('brain_decisions')}, created_at DESC
+    ORDER BY ${weightOrder('brain_decisions')}, created_at DESC
     LIMIT ?
   `),
     likePattern,
@@ -905,7 +921,7 @@ function likeSearchPatterns(
       AND (quality_score IS NULL OR quality_score >= ?)
       ${eligibility}
       ${clause}
-    ORDER BY ${qualityOrder('brain_patterns')}, frequency DESC
+    ORDER BY ${weightOrder('brain_patterns')}, frequency DESC
     LIMIT ?
   `),
     likePattern,
@@ -934,7 +950,7 @@ function likeSearchLearnings(
       AND (quality_score IS NULL OR quality_score >= ?)
       ${eligibility}
       ${clause}
-    ORDER BY ${qualityOrder('brain_learnings')}, confidence DESC
+    ORDER BY ${weightOrder('brain_learnings')}, confidence DESC
     LIMIT ?
   `),
     likePattern,
@@ -958,19 +974,19 @@ function likeSearchObservations(
   const eligibility = `${memoryEligibilityClause('observations', 'brain_observations', includeHistory)}${autoRowExclusionClause('observations')}`;
   return memoryRows<BrainObservationRow>(
     nativeDb.prepare(`
-    SELECT * FROM brain_observations
+    SELECT *, (instr(lower(title), ?) > 0) AS match_title FROM brain_observations
     WHERE (title LIKE ? OR narrative LIKE ?)
       AND (quality_score IS NULL OR quality_score >= ?)
       ${eligibility}
       ${clause}
-    ORDER BY (instr(lower(title), ?) > 0) DESC, ${qualityOrder('brain_observations')}, created_at DESC
+    ORDER BY match_title DESC, ${weightOrder('brain_observations')}, created_at DESC
     LIMIT ?
   `),
+    query.trim().toLowerCase().replace(/\s+/g, ' '),
     likePattern,
     likePattern,
     QUALITY_SCORE_THRESHOLD,
     ...params,
-    query.trim().toLowerCase().replace(/\s+/g, ' '),
     limit,
   );
 }

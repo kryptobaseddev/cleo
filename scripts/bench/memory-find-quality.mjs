@@ -2,7 +2,8 @@
 /**
  * Cost of ranking `cleo memory find` by stored quality (T16285), on the BUILT
  * packages and one synthetic store of 10,000 memories that all match the query.
- * "Before" sends the same queries without their quality term. It prints medians
+ * "Before" sends the same queries without their quality term; the merge of the
+ * tables that follows is the same in both. It prints medians
  * and sets no limit: the suite checks the queries, this shows the time.
  *
  * Usage (after `pnpm run build`): node scripts/bench/memory-find-quality.mjs
@@ -22,7 +23,7 @@ const ROUNDS = 15;
 const QUERY = 'ledger rotation';
 /** The rows a default `memory find` asks of each table. */
 const FIND_ROWS = 156;
-const QUALITY_TERM = /, COALESCE\(\w+\.quality_score, [\d.]+\) DESC/;
+const QUALITY_TERM = /, \(COALESCE\(\w+\.quality_score.*? END\) DESC/;
 const packages = new URL('../../packages/', import.meta.url);
 const load = (path) => import(new URL(`core/dist/${path}.js`, packages).href);
 
