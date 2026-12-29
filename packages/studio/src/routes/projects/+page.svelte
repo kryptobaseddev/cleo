@@ -15,6 +15,7 @@
   @wave 1E
 -->
 <script lang="ts">
+  import Confirm from '$lib/ui/Confirm.svelte';
   import { enhance } from '$app/forms';
   import AuditLogPanel from '$lib/components/admin/AuditLogPanel.svelte';
   import BackupModal from '$lib/components/admin/BackupModal.svelte';
@@ -199,7 +200,7 @@
   }
 
   async function runBulkReindex(): Promise<void> {
-    if (!confirm('Re-index every registered project serially? This can take a while.')) {
+    if (!(await confirmation.ask('Re-index all projects?', 'Studio will rebuild each registered project index in sequence.', 'Re-index all'))) {
       return;
     }
     bulkRunning = true;
@@ -237,7 +238,10 @@
       bulkRunning = false;
     }
   }
+  let confirmation: Confirm;
 </script>
+
+<Confirm bind:this={confirmation} />
 
 <svelte:head>
   <title>Admin — CLEO Studio</title>

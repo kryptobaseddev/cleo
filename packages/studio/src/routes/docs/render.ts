@@ -1,4 +1,12 @@
-import { Marked } from 'marked';
+import { Marked, type Token } from 'marked';
+import { noteParts } from './links.js';
+
+/** A token and its editable range in the original string, excluding trailing line endings. */
+interface NoteBlock {
+  start: number;
+  end: number;
+  token: Token;
+}
 
 const markdown = new Marked({
   renderer: {
@@ -12,6 +20,75 @@ const markdown = new Marked({
     },
   },
 });
+
+/** Project directly onto the author's bytes. Marked normalizes CRLF and may omit definitions. */
+export function noteBlocks(source: string): NoteBlock[] {
+  const normalized = source.replace(/\r\n?/g, '\n');
+  const blocks: NoteBlock[] = [];
+  let cursor = 0;
+  let offset = 0;
+  for (const token of markdown.lexer(normalized)) {
+    if (token.type === 'space') continue;
+    const raw = token.raw.replace(/\n+$/, '');
+    if (!raw) continue;
+    const index = normalized.indexOf(raw, cursor);
+    if (index < 0 || normalized.slice(cursor, index).trim()) {
+      // A non-contiguous token (e.g. a link definition) must never swallow the omitted bytes.
+      return [
+        {
+          start: 0,
+          end: source.length,
+          token: { type: 'code' as const, text: source, raw: source },
+        },
+      ];
+    }
+    const advance = (end: number) => {
+      while (cursor < end) {
+        if (source[offset] === '\r' && source[offset + 1] === '\n') offset++;
+        offset++;
+        cursor++;
+      }
+      return offset;
+    };
+    const start = advance(index);
+    blocks.push({ start, end: advance(index + raw.length), token });
+  }
+  if (source.slice(offset).trim() || !blocks.length)
+    blocks.push({
+      start: offset,
+      end: source.length,
+      token: { type: 'code' as const, text: source.slice(offset), raw: source.slice(offset) },
+    });
+  return blocks;
+}
+
+/** Check indexed candidates against prose so ordinary words and code samples do not become tags. */
+export function hasSymbol(source: string, symbol: string) {
+  const term = symbol.toLowerCase();
+  let found = false;
+  markdown.walkTokens(markdown.lexer(source), (token) => {
+    if (!found && token.type === 'text' && !token.tokens)
+      found = noteParts(token.raw).some((part, i) => i % 2 === 1 && part.toLowerCase() === term);
+  });
+  return found;
+}
+
+/** The inline editor can edit text around an agent widget, never replace its executable payload. */
+export function sameWidgets(before: string, after: string) {
+  const widgets = (value: string) =>
+    markdown
+      .lexer(value)
+      .filter((token) => token.type === 'code' && token.lang === 'cleo-html')
+      .map((token) => token.raw.trimEnd());
+  const previous = widgets(before);
+  const next = widgets(after);
+  return previous.length === next.length && next.every((value, i) => previous[i] === value);
+}
+
+/** The one declarative component supported in either a note or a Page. */
+export function queryText(raw: string) {
+  return raw.trim().match(/^<CleoQuery q="([^"\n]{1,180})"\s*\/>$/)?.[1] ?? '';
+}
 
 /** Render a restricted Markdown/MDX page for an opaque-origin frame only. */
 export function renderPage(source: string, htmlPage: boolean, run: boolean) {
@@ -28,8 +105,8 @@ export function renderPage(source: string, htmlPage: boolean, run: boolean) {
         body += token.text;
         continue;
       }
-      const component = token.raw.trim().match(/^<CleoQuery q="([^"\n]{1,180})"\s*\/>$/);
-      if (component && !query) query = component[1];
+      const component = queryText(token.raw);
+      if (component && !query) query = component;
       else body += markdown.parser([token]);
     }
   }

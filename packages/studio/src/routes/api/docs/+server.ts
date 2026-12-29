@@ -16,6 +16,7 @@ import { searchBrainSnapshot } from '@cleocode/core/memory/brain-search';
 import { fetchBrainEntries } from '@cleocode/core/memory/retrieval/fetch';
 import { searchBrainCompact } from '@cleocode/core/memory/retrieval/search';
 import { requireNexusProjectId } from '@cleocode/core/nexus/identity';
+import { createAttachmentStore } from '@cleocode/core/store/attachment-store';
 import { loadNodeSqliteDrizzle } from '@cleocode/core/store/drizzle-node-sqlite';
 import { lineageAtHead } from '@cleocode/core/store/migration-runner';
 import { resolveCorePackageMigrationsFolder } from '@cleocode/core/store/resolve-migrations-folder';
@@ -26,6 +27,7 @@ import { withStudioReadSnapshot } from '$lib/server/db/connections.js';
 import { readAkb, searchAkb } from '$lib/server/docs-akb.js';
 import { listRegisteredProjects } from '$lib/server/project-context.js';
 import { runCleoCli } from '$lib/server/spawn-cli.js';
+import { linked } from '../../docs/links.js';
 import type { RequestHandler } from './$types';
 
 type Project = ReturnType<typeof listRegisteredProjects>[number];
@@ -87,20 +89,6 @@ function readStore<T>(
   });
   if (!result) error(409, 'Project store unavailable');
   return result;
-}
-
-function linked(project: string, target: string): KnowledgeRef {
-  const akb = /^project:[^/]+\/([^@]+)@\d+$/.exec(target);
-  if (akb) return { project, source: 'akb', id: akb[1], title: target, citation: target };
-  if (target.startsWith('memory:'))
-    return { project, source: 'memory', id: target.slice(7), title: target };
-  const slash = target.indexOf('/');
-  return {
-    project: slash < 0 ? project : target.slice(0, slash),
-    source: 'doc',
-    id: target.slice(slash + 1),
-    title: target,
-  };
 }
 
 async function openRecord(
@@ -185,8 +173,19 @@ async function openRecord(
       detail: incoming ? 'Linked from' : edge.relation,
     });
   }
+  let taskOwner: string | undefined;
+  if (
+    !snapshot &&
+    (ref.meta.docType ?? ref.ownRow.type) === 'note' &&
+    ref.ownRow.slug === ref.slug
+  ) {
+    const owners = await createAttachmentStore().listRefs(ref.ownRow.id, root);
+    if (owners.length === 1 && owners[0].ownerType === 'task' && /^T\d+$/.test(owners[0].ownerId))
+      taskOwner = owners[0].ownerId;
+  }
   return {
     project,
+    taskOwner,
     html,
     source: ref.slug.endsWith('-page') || html ? 'page' : 'doc',
     id: ref.slug,
@@ -225,7 +224,14 @@ async function searchProject(
           snapshot,
         );
         result.more ||= docs.length > batch;
+        const symbol = /^[@#][\p{L}\p{N}_][\p{L}\p{N}_/-]{0,95}$/u.test(query);
+        const db = symbol && snapshot ? loadNodeSqliteDrizzle()({ client: snapshot }) : undefined;
         for (const doc of docs.slice(0, batch)) {
+          if (symbol) {
+            const { hasSymbol } = await import('../../docs/render.js');
+            const candidate = await namedTextDoc(root, doc.slug, db);
+            if (!candidate || !hasSymbol(candidate.bytes.toString('utf8'), query)) continue;
+          }
           result.hits.push({
             project,
             source: doc.page ? 'page' : 'doc',
@@ -338,6 +344,54 @@ export const GET = async ({ url, request, locals, getClientAddress }: DocsEvent)
 };
 
 const saving = new Set<string>();
+
+/** Remove only the displayed task binding. The CLI owns history, graph and retention rules. */
+export const DELETE = async ({ url, request, locals, getClientAddress }: DocsEvent) => {
+  local(url, request, getClientAddress());
+  const slug = url.searchParams.get('id') ?? '';
+  const p = listRegisteredProjects().find(
+    (row) => row.projectId === url.searchParams.get('project'),
+  );
+  if (!p || !activeProject(p, locals)) error(403, 'Select this project before removing a note');
+  if (!/^[a-z0-9][a-z0-9_-]{0,127}$/i.test(slug)) error(400, 'Invalid document slug');
+  if (saving.has(p.projectId)) error(409, 'A change is already in progress');
+  saving.add(p.projectId);
+  try {
+    return await scoped(p, async () => {
+      const root = p.projectPath;
+      const binding = await namedTextDoc(root, slug);
+      const current = await openRecord(p, 'doc', slug, '');
+      if (
+        !binding ||
+        !current ||
+        current.id !== slug ||
+        request.headers.get('if-match') !== entityTag(current) ||
+        current.sha256 !== binding.ref.sha256 ||
+        current.version !== binding.ref.headVersionUid
+      )
+        error(412, 'Note changed. Reopen it before removing it.');
+      if (
+        current.source !== 'doc' ||
+        !current.taskOwner ||
+        current.taskOwner !== url.searchParams.get('owner')
+      )
+        error(409, 'Only a note with one task owner can be removed here.');
+      const result = await runCleoCli(
+        ['docs', 'remove', binding.ref.ownRow.id, '--from', current.taskOwner],
+        { cwd: root },
+      );
+      if (!result.ok || !result.envelope?.success)
+        error(
+          409,
+          result.envelope?.error?.message ??
+            'Removal could not be confirmed. Refresh before retrying.',
+        );
+      return new Response(null, { status: 204, headers });
+    });
+  } finally {
+    saving.delete(p.projectId);
+  }
+};
 
 /** Only the selected project can be edited. The hook also requires a same-origin mutation. */
 export const POST = async ({ url, request, locals, getClientAddress }: DocsEvent) => {
