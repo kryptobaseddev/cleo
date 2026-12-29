@@ -5,7 +5,14 @@
  * @task T16466
  */
 import { describe, expect, it } from 'vitest';
-import { countersOf, QUESTIONS, relevantTo, scoreOf, summaryOf } from '../bench/akb-compare.mjs';
+import {
+  countersOf,
+  QUESTIONS,
+  relevantTo,
+  scoreOf,
+  summaryOf,
+  withheldBy,
+} from '../bench/akb-compare.mjs';
 
 const all = QUESTIONS.length;
 const good = { used: all, bypassed: 0, rejected: 0, missing: 0 };
@@ -55,10 +62,11 @@ describe('relevance', () => {
 
   it('scores the first ten answers alone', () => {
     const answers = ['learning:L-6', 'pattern:P-3', 'observation:O-2', 'decision:D-5'];
-    const nothing = { relevant: 0, first: null, part: 0, without: 0, lost: [] };
+    const nothing = { relevant: 0, own: 0, first: null, part: 0, without: 0, lost: [] };
     expect(scoreOf(answers, both, none)).toEqual({
       ...nothing,
       relevant: 1,
+      own: 1,
       first: 3,
       part: 1,
       without: 2,
@@ -76,6 +84,7 @@ describe('relevance', () => {
     const answers = ['decision:D-1', 'pattern:P-3', 'observation:O-2', 'learning:L-6'];
     expect(scoreOf(answers, both, withheld)).toEqual({
       relevant: 1,
+      own: 2,
       first: 3,
       part: 0,
       without: 1,
@@ -88,6 +97,53 @@ describe('relevance', () => {
     }));
     const { regressions, gains } = summaryOf([{ query: 'same', sides, only: [[], []] }]);
     expect([regressions, gains]).toEqual([[], []]);
+  });
+
+  it('withholds what either side leaves out for a known reason, and names every other gap', () => {
+    const plain = { current: true, quality: null, extracted: false };
+    const store = [
+      { ...plain, name: 'pattern:P-1' },
+      { ...plain, name: 'pattern:P-2', quality: 0.3 },
+      { ...plain, name: 'pattern:P-3', quality: 0.1 },
+      { ...plain, name: 'pattern:P-4' },
+      { ...plain, name: 'pattern:P-5', quality: 0.1 },
+      { ...plain, name: 'decision:D-6', extracted: true },
+      { ...plain, name: 'decision:D-7' },
+      { ...plain, name: 'decision:D-8' },
+      { ...plain, name: 'decision:D-9', current: false },
+    ];
+    const held = new Map([
+      ['pattern:P-4', 'names a peer'],
+      ['pattern:P-5', 'names a peer'],
+    ]);
+    const audiences = new Map([
+      ['pattern:P-1', 'internal'],
+      ['pattern:P-2', 'internal'],
+      ['pattern:P-3', 'internal'],
+      ['decision:D-6', 'restricted'],
+      ['decision:D-7', 'restricted'],
+      // An ended one may be closed for its successor's sake, and no search shows it.
+      ['decision:D-9', 'restricted'],
+    ]);
+    const low = 'CLEO drops it: its quality is under 0.3';
+    const peer = 'AKB lacks it: names a peer';
+    const closed = 'AKB closes it: a decision that reads as extracted';
+    const faults = [
+      'decision:D-7 is closed by the plan for no reason we know',
+      'decision:D-8 is not in the plan, which gives no reason',
+    ];
+    const project = withheldBy(store, { floor: 0.3, held, audiences });
+    expect([...project.withheld]).toEqual([
+      ['pattern:P-3', low],
+      ['pattern:P-4', peer],
+      ['pattern:P-5', `${low}, and ${peer}`],
+      ['decision:D-6', closed],
+    ]);
+    expect(project.faults).toEqual(faults);
+    // CLEO's global search has no floor.
+    const all = withheldBy(store, { floor: null, held, audiences });
+    expect([...all.withheld.keys()]).toEqual(['pattern:P-4', 'pattern:P-5', 'decision:D-6']);
+    expect(all.faults).toEqual(faults);
   });
 
   it('names a regression, the reverse and a side that finds nothing', () => {
@@ -114,7 +170,7 @@ describe('relevance', () => {
         `"nothing" CLEO 1, AKB 0 (only CLEO: ${one})`,
       ],
       gains: [
-        `"better" CLEO 0, AKB 1 (only AKB: ${one}; places lost to withheld ones: CLEO 1, AKB 0)`,
+        `"better" CLEO 0, AKB 1 (only AKB: ${one}; places lost to withheld ones: CLEO 1, AKB 0, which can explain it)`,
         `"silent" CLEO 0, AKB 1 (only AKB: ${one})`,
       ],
       silent: [['"silent"'], ['"nothing"']],

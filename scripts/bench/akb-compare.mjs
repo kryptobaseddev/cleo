@@ -17,9 +17,10 @@
  * asked for, in any form. One that holds only some of them is counted as partly relevant.
  * Where a learning comes from is no subject of it, though CLEO also searches that column.
  * A question for which AKB has fewer relevant memories in its first ten than CLEO is named
- * as a regression. What the export plan holds back or closes to ordinary readers is withheld
- * on purpose: it counts as found for neither side, is named with its reason, and where it
- * takes one of a side's ten places the report says so. The questions of --held-back are for
+ * as a regression. What one side withholds on purpose, by the quality floor of CLEO's project
+ * search or by the export plan, counts as found for neither side. It is named with its reason
+ * and counted beside, also where it takes one of the other side's ten places. A memory that
+ * the plan lacks or closes without a reason we know is a fault, and the report is not ok. The questions of --held-back are for
  * a last check: change neither side, nor these lists, after seeing their answers.
  *
  * No ranking fails the script: there is no threshold. It fails when the comparison is
@@ -206,6 +207,9 @@ function fill(path, count) {
       name: nameOf(i),
       words: unsaid ? said.slice(0, 3) : said,
       current: standing !== 1 && !replaced,
+      quality: QUALITIES[bytes[20] % QUALITIES.length],
+      extracted: unsaid,
+      source: type === 'learning' ? [WORDS[bytes[24] % WORDS.length]] : [],
     });
     const texts = {
       decision: {
@@ -278,14 +282,44 @@ export function relevantTo(memories, subjects) {
 }
 
 /**
+ * What a side withholds on purpose, and what the plan lacks or closes for no reason we know.
+ *
+ * @param {{name: string, current: boolean, quality: number | null, extracted: boolean}[]} memories - The whole store.
+ * @param {{floor: number | null, held: Map<string, string>, audiences: Map<string, string>}} rules - The
+ *   quality under which CLEO's search drops a memory, if it does; and from the plan, the reason of
+ *   each memory that it holds back, and the audience of each that it carries.
+ * @returns {{withheld: Map<string, string>, faults: string[]}} The first with the reasons, by graph id.
+ */
+export function withheldBy(memories, { floor, held, audiences }) {
+  const withheld = new Map();
+  const faults = [];
+  for (const { name, current, quality, extracted } of memories) {
+    const reasons = [];
+    if (floor !== null && quality !== null && quality < floor) {
+      reasons.push(`CLEO drops it: its quality is under ${floor}`);
+    }
+    if (held.has(name)) reasons.push(`AKB lacks it: ${held.get(name)}`);
+    else if (!audiences.has(name)) faults.push(`${name} is not in the plan, which gives no reason`);
+    else if (current && audiences.get(name) === 'restricted') {
+      // The plan reports that it closes a memory, not why. For a current one here this is its only rule.
+      if (extracted) reasons.push('AKB closes it: a decision that reads as extracted');
+      else faults.push(`${name} is closed by the plan for no reason we know`);
+    }
+    if (reasons.length > 0) withheld.set(name, reasons.join(', and '));
+  }
+  return { withheld, faults };
+}
+
+/**
  * How relevant the first ten answers of one side are.
  *
  * @param {string[]} answers - Graph ids in their order.
  * @param {{full: Set<string>, part: Set<string>}} relevant - As relevantTo gives it.
- * @param {Map<string, string>} withheld - What the plan withholds on purpose, relevant or not, with the reason.
- * @returns {{relevant: number, first: number | null, part: number, without: number, lost: string[]}} How many
- *   are relevant, the place of the first of these, how many are partly relevant and how many not at
- *   all. "lost" names the withheld ones, which take a place and count for nothing else.
+ * @param {Map<string, string>} withheld - What a side withholds on purpose, relevant or not, with the reason.
+ * @returns {{relevant: number, own: number, first: number | null, part: number, without: number, lost: string[]}}
+ *   How many are relevant, the place of the first of these, how many are partly relevant and how
+ *   many not at all, each of those that both sides would show. "lost" names the others, which take
+ *   a place. "own" is how many are relevant with them.
  */
 export function scoreOf(answers, { full, part }, withheld) {
   const all = answers.slice(0, FIRST);
@@ -297,6 +331,7 @@ export function scoreOf(answers, { full, part }, withheld) {
   const at = ten.findIndex((name) => full.has(name));
   return {
     relevant,
+    own: all.filter((name) => full.has(name)).length,
     first: at < 0 ? null : at + 1,
     part: partly,
     without: ten.length - relevant - partly - lost.length,
@@ -319,8 +354,9 @@ export function summaryOf(rows) {
     const [cleo, akb] = sides.map(({ score }) => score.relevant);
     const said = `"${query}" CLEO ${cleo}, AKB ${akb}`;
     const lost = sides.map(({ score }) => score.lost.length);
+    const enough = Math.abs(cleo - akb) <= lost[akb < cleo ? 1 : 0];
     const places = lost.some((one) => one > 0)
-      ? `; places lost to withheld ones: CLEO ${lost[0]}, AKB ${lost[1]}`
+      ? `; places lost to withheld ones: CLEO ${lost[0]}, AKB ${lost[1]}${enough ? ', which can explain it' : ''}`
       : '';
     if (akb < cleo) {
       summary.regressions.push(`${said} (only CLEO: ${only[0].join(' ')}${places})`);
@@ -337,7 +373,7 @@ export function summaryOf(rows) {
 const wordsOf = (text) => text.toLowerCase().match(/[\p{L}\p{N}]+/gu) ?? [];
 
 /** Look for the causes of every difference that a comparison reports. */
-async function explain(scope, storePath, file, found, sets) {
+async function explain(scope, storePath, file, found, sets, made) {
   const { openCleoDbSnapshot } = await load('store/open-cleo-db');
   const { exportMemoryTables } = await load('memory/pilot/export');
   const { graphName, planAkbEntries } = await load('memory/pilot/akb-plan');
@@ -594,23 +630,20 @@ async function explain(scope, storePath, file, found, sets) {
         stays: staysInSqlite.length,
       });
     }
-    // From the plan alone, before any answer. A row that is held back has no entry.
-    const reasons = new Map(plan.held.map(({ row, reason }) => [graphName(row), reason]));
-    const withheld = new Map();
-    for (const [name, { type, row }] of sources) {
-      if (!compared.includes(type)) continue;
-      const entry = entries.get(name);
-      if (!entry) withheld.set(name, `held back: ${reasons.get(name) ?? 'NO REASON GIVEN'}`);
-      else if (entry.audience === 'restricted') {
-        // The plan names no reason for these. The generator makes only this one for a current row.
-        const extracted = row.rationale === UNSAID;
-        withheld.set(name, `closed: ${extracted ? 'reads as extracted' : 'NO REASON KNOWN'}`);
-      }
-    }
+    // From the rules of both sides alone, before any answer. A node has the graph id of its memory.
+    const { withheld, faults } = withheldBy(made, {
+      floor: project ? QUALITY_SCORE_THRESHOLD : null,
+      held: new Map(
+        plan.held
+          .filter(({ table }) => table !== 'brain_page_nodes')
+          .map(({ row, reason }) => [graphName(row), reason]),
+      ),
+      audiences: new Map([...entries].map(([name, { audience }]) => [name, audience])),
+    });
     const relevance = {};
     for (const [set, asked] of Object.entries(sets)) {
       relevance[set] = [];
-      for (const { query, full, part } of asked) {
+      for (const { query, full, part, sourced } of asked) {
         const relevant = { full: new Set(full), part: new Set(part) };
         const lists = [await searchCleo(query, FIRST), await searchAkb(query)].map((hits) =>
           hits.slice(0, FIRST).map(({ name }) => name),
@@ -629,13 +662,14 @@ async function explain(scope, storePath, file, found, sets) {
             .map((name) => [name, withheld.get(name)]),
           sides: lists.map((names) => ({ names, score: scoreOf(names, relevant, withheld) })),
           only,
+          bySource: sourced.filter((name) => lists.flat().includes(name)),
           lost: [...new Set(lists.flat())]
             .filter((name) => withheld.has(name))
             .map((name) => [name, withheld.get(name)]),
         });
       }
     }
-    return { questions, tallies, relevance };
+    return { questions, tallies, relevance, faults };
   } finally {
     await reader.close();
     snapshot.close();
@@ -712,7 +746,9 @@ async function compareScope(name, storePath, count, heldBack) {
   const relevantIn = (asked) =>
     asked.map(([query, ...subjects]) => {
       const { full, part } = relevantTo(listed, subjects);
-      return { query, full: [...full], part: [...part] };
+      const withSource = listed.map((one) => ({ ...one, words: [...one.words, ...one.source] }));
+      const sourced = [...relevantTo(withSource, subjects).full].filter((name) => !full.has(name));
+      return { query, full: [...full], part: [...part], sourced };
     });
   const sets = { asked: relevantIn(ASKED), ...(heldBack ? { held: relevantIn(HELD_BACK) } : {}) };
   const file = join(process.env.CLEO_HOME, 'akb-pilot', `${name}.akb`);
@@ -734,9 +770,10 @@ async function compareScope(name, storePath, count, heldBack) {
   }
   const saved = existsSync(`${file}.index.json`);
   const { ok, index, find } = found;
+  const { faults, ...explained } = await explain(scope, storePath, file, found, sets, made);
   return {
-    ok,
-    reasons: reasonsOf(found),
+    ok: ok && faults.length === 0,
+    reasons: [...reasonsOf(found), ...faults],
     index: { ...index, saved, counters: countersOf(index, find.length) },
     rounds,
     asked: {
@@ -745,7 +782,7 @@ async function compareScope(name, storePath, count, heldBack) {
     },
     disclosed: find.reduce((sum, one) => sum + one.disclosed.length, 0),
     outdated: find.reduce((sum, one) => sum + one.outdated.length, 0),
-    ...(await explain(scope, storePath, file, found, sets)),
+    ...explained,
   };
 }
 
@@ -753,15 +790,16 @@ async function compareScope(name, storePath, count, heldBack) {
 async function openCold(name, storePath, file, side) {
   const scope = SCOPES[name];
   const [query] = QUESTIONS;
-  const { openCleoDbSnapshot } = await load('store/open-cleo-db');
-  const { searchBrainSnapshot } = await load('memory/brain-search');
-  const { findGlobalBrain } = await load('memory/global-brain');
-  const { loadAkbEngine } = await load('memory/pilot/akb-engine');
-  const { memoryReader } = await load('memory/pilot/akb-proof');
   const started = performance.now();
+  let loaded;
   let opened;
   let hits;
   if (side === SIDES[0]) {
+    const { openCleoDbSnapshot } = await load('store/open-cleo-db');
+    const { searchBrainSnapshot, findGlobalBrain } = await load(
+      name === 'project' ? 'memory/brain-search' : 'memory/global-brain',
+    );
+    loaded = performance.now();
     const { db } = openCleoDbSnapshot(storePath);
     opened = performance.now();
     hits =
@@ -769,14 +807,23 @@ async function openCold(name, storePath, file, side) {
         ? searchBrainSnapshot(db, query, FIRST)
         : await findGlobalBrain(query, { limit: FIRST }, db);
   } else {
-    const reader = await loadAkbEngine('akb').openStore(file);
+    const { loadAkbEngine } = await load('memory/pilot/akb-engine');
+    const { memoryReader } = await load('memory/pilot/akb-proof');
+    const engine = loadAkbEngine('akb');
+    loaded = performance.now();
+    const reader = await engine.openStore(file);
     opened = performance.now();
     const index = side === SIDES[2] ? JSON.parse(readFileSync(`${file}.index.json`, 'utf8')) : null;
     hits = await reader.search(memoryReader(scope, 'personal'), query, { index, limit: FIRST });
   }
   const done = performance.now();
   assert(hits.length > 0, `${side} found nothing`);
-  return { open: opened - started, first: done - opened };
+  return {
+    load: loaded - started,
+    open: opened - loaded,
+    first: done - opened,
+    all: done - started,
+  };
 }
 
 /** Whether the built packages hide a replaced observation that has no end date (T14732). */
@@ -823,17 +870,20 @@ The reverse, fewer in the first ten of CLEO: ${gains.length} of ${rows.length}.$
 
 Found nothing at all: CLEO ${silent[0].join(', ') || 'never'}; AKB ${silent[1].join(', ') || 'never'}.
 
-Withheld on purpose, so found by neither side and no regression. Relevant ones, by reason:${list(byReason(rows.map((one) => one.withheld)))}
+Withheld on purpose by one side, so found by neither and no regression. Relevant ones, by reason:${list(byReason(rows.map((one) => one.withheld)))}
 
 Places in the first ten lost to withheld ones, relevant or not:${list(byReason(rows.map((one) => one.lost)))}
 
-"relevant" is in the first ten. "with" and "without withheld" count the relevant ones in the store. "first" is the place of the first of them. "partly" has some of the subjects asked for, "none" has none or is not current. "lost" is a place that a withheld one takes.
+Learnings that have an asked subject only as their source, which CLEO searches and AKB's entry does not repeat. They count as partly relevant or as "none", mostly against CLEO:${list(rows.filter((one) => one.bySource.length > 0).map((one) => `"${one.query}" ${one.bySource.join(' ')}`))}
 
-| question | with withheld | without withheld | CLEO relevant | first | partly | none | lost | AKB relevant | first | partly | none | lost |
-| --- |${' ---: |'.repeat(12)}`);
+"relevant" is in the first ten, of those that both sides would show, and "own" adds those that only this side would. "with" and "without withheld" count the relevant ones in the store. "first" is the place of the first of them. "partly" has some of the subjects asked for, "none" has none or is not current. "lost" is a place that a withheld one takes.
+
+| question | with withheld | without withheld | CLEO relevant | own | first | partly | none | lost | AKB relevant | own | first | partly | none | lost |
+| --- |${' ---: |'.repeat(14)}`);
   for (const { query, all, withheld, sides } of rows) {
     const cells = sides.flatMap(({ score }) => [
       score.relevant,
+      score.own,
       score.first ?? '-',
       score.part,
       score.without,
@@ -855,12 +905,14 @@ function printTimes({ rounds, asked }, cold) {
   const opened = (what) => SIDES.map((side) => spread(cold[side].map((one) => one[what])));
   const row = (what, cells) => console.log(`| ${[what, ...cells].join(' | ')} |`);
   console.log(`
-Times in milliseconds, the median of ${ROUNDS} rounds with the least and the most, no measure of quality. Cold is a fresh process each time, without Node's start and the loading of CLEO's modules, and with the file system's cache. Warm is one process, all questions of a kind together. In "fetch" AKB is asked twice for each memory, at its own time and now. In "graph" AKB first reads the graph out of the file.
+Times in milliseconds, the median of ${ROUNDS} rounds with the least and the most, no measure of quality. Cold is a fresh process each time, without Node's start and with the file system's cache. "load" is the code each side needs and no other: the modules of CLEO's store and search, or those of the pilot's reader with the check and start of the AKB engine. Warm is one process, all questions of a kind together. In "fetch" AKB is asked twice for each memory, at its own time and now. In "graph" AKB first reads the graph out of the file.
 
 | what | ${SIDES.join(' | ')} |
 | --- |${' ---: |'.repeat(SIDES.length)}`);
+  row('cold: load', opened('load'));
   row('cold: open', opened('open'));
-  row('cold: first find after that', opened('first'));
+  row('cold: first find', opened('first'));
+  row('cold: all three', opened('all'));
   row(
     `warm: find, ${QUESTIONS.length} questions`,
     ['sqlite', 'akb', 'indexed'].map((side) => warm('find', side)),
