@@ -352,3 +352,11 @@ export const prepareWork = async () => {
     }),
   );
 };
+
+/** Two helpers that resumed under v2026.12.19: again a conversation each and no process. */
+export const recordHelpers = (after = 3_600_000) => {
+  for (const helper of ['race-helper', 'race-helper-2'])
+    query(
+      `INSERT INTO session_terminal_bindings (binding_key, session_id, key_kind, key_source, bound_by_provider, bound_at) SELECT replace(binding_key, 'race-conversation', '${helper}'), session_id, key_kind, key_source, bound_by_provider, '${new Date(Date.now() + after).toISOString()}' FROM session_terminal_bindings WHERE binding_key LIKE '%race-conversation%' RETURNING session_id`,
+    );
+};
