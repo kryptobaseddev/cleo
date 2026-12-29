@@ -54,7 +54,8 @@ export interface StreamSourceContext {
   /** Bound by the server. An absent origin keeps standalone heartbeat support. */
   projectEvents?: {
     readonly projectId: string | null;
-    open(domain: string, root: string | null): ChangeCursor;
+    matchesProject?(id: string): boolean;
+    open(domain: string, root: string | null, taskId?: string): ChangeCursor;
   };
   /** The canonical domain segment of the streaming route. */
   domain: string;
@@ -150,7 +151,11 @@ export const tickStreamSource: GatewayStreamSource = (emitter, context) => {
   let cursor: ChangeCursor | undefined;
   try {
     // Capture the baseline before telling the client it's connected.
-    cursor = projectEvents?.open(domain, root);
+    cursor = projectEvents?.open(
+      domain,
+      root,
+      typeof params.taskId === 'string' ? params.taskId : undefined,
+    );
   } catch {
     failed();
     return undefined;

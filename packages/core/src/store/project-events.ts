@@ -1,6 +1,6 @@
 import { statSync } from 'node:fs';
 import { dirname } from 'node:path';
-import { readDeclaredProjectIdentity } from '@cleocode/paths';
+import { readDeclaredProjectIdentity, resolveCanonicalCleoDir } from '@cleocode/paths';
 import { tryResolveCleoDir } from '../paths.js';
 import { openCleoDbSnapshot } from './open-cleo-db.js';
 import { getDbPath } from './sqlite.js';
@@ -13,7 +13,7 @@ const subtree = `WITH RECURSIVE branch(id) AS (
   UNION SELECT t.id FROM tasks_tasks t JOIN branch b ON t.parent_id = b.id
 )`;
 
-function openView(path: string, workers: boolean, root: string | null) {
+function openView(path: string, workers: boolean, root: string | null, taskId?: string) {
   const file = statSync(path);
   const handle = openCleoDbSnapshot(path, { readOnly: true, applyPragmas: false });
   try {
@@ -27,11 +27,12 @@ function openView(path: string, workers: boolean, root: string | null) {
            json_array(uid, updated_at, title, parent_id, priority, position, position_version,
              assignee, claimed_by_agent, claim_epoch, blocked_by) AS stamp
          FROM tasks_tasks WHERE status != 'archived'`;
-    const query = handle.db.prepare(
+    const scoped =
       root === null
         ? sql
-        : `${subtree} ${sql} AND ${workers ? 'task_id' : 'id'} IN (SELECT id FROM branch)`,
-    );
+        : `${subtree} ${sql} AND ${workers ? 'task_id' : 'id'} IN (SELECT id FROM branch)`;
+    const query = handle.db.prepare(taskId === undefined ? scoped : scoped + ' AND task_id = ?');
+    const bindings = [root, taskId].filter((id): id is string => typeof id === 'string');
     const version = handle.db.prepare('PRAGMA data_version');
     let last: number | undefined;
     let rows = new Map<string, Row>();
@@ -47,7 +48,7 @@ function openView(path: string, workers: boolean, root: string | null) {
         const next = Number(version.get()?.['data_version']);
         if (last !== next) {
           const fresh = new Map<string, Row>();
-          for (const value of query.iterate(...(root === null ? [] : [root]))) {
+          for (const value of query.iterate(...bindings)) {
             const row = value as Row;
             fresh.set(row.id, row);
           }
@@ -77,14 +78,17 @@ export function createProjectEvents(cwd?: string) {
   const views = new Map<string, ReturnType<typeof openView>>();
   return {
     projectId,
-    open(domain: string, root: string | null) {
+    matchesProject(id: string) {
+      return id === projectId || (!!dir && !!projectId && resolveCanonicalCleoDir(id) === dir);
+    },
+    open(domain: string, root: string | null, taskId?: string) {
       if (!path || identity() !== projectId) {
         // @sync-invariant none:local-only a missing or changed project has no safe live cursor
         throw new Error('Gateway project unavailable');
       }
       const workers = domain === 'orchestrate';
-      const key = JSON.stringify([domain, root]);
-      const view = views.get(key) ?? openView(path, workers, root);
+      const key = JSON.stringify([domain, root, taskId]);
+      const view = views.get(key) ?? openView(path, workers, root, taskId);
       views.set(key, view);
       view.users++;
       let closed = false;

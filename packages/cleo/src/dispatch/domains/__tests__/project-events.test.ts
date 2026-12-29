@@ -6,7 +6,7 @@ import { expect, it, vi } from 'vitest';
 import { withContainmentFixture } from './helpers/containment-fixture.js';
 
 async function subscribe(port: number, route: string) {
-  const res = await fetch(`http://127.0.0.1:${port}/v1/${route}?root=T100`);
+  const res = await fetch(`http://127.0.0.1:${port}/v1/${route}`);
   expect(res.ok).toBe(true);
   const reader = res.body!.getReader();
   const decoder = new TextDecoder();
@@ -20,7 +20,7 @@ async function subscribe(port: number, route: string) {
     const end = pending.indexOf('\n\n');
     const frame = pending.slice(0, end);
     pending = pending.slice(end + 2);
-    expect(frame).not.toMatch(/private|T201|worktree|metadata_json/);
+    expect(frame).not.toMatch(/private|T201|T102|worktree|metadata_json/);
     return JSON.parse(frame.slice(frame.indexOf('data: ') + 6));
   };
 }
@@ -59,12 +59,14 @@ it('T15007 streams only committed changes in the selected subtree from a separat
     const projectEvents = createProjectEvents(root);
     const server = await serveGateway({ handler: { handle: vi.fn() }, projectEvents, port: 0 });
     try {
-      const tasks = await subscribe(server.port, 'tasks/subscribe');
-      const events = await subscribe(server.port, 'orchestrate/events');
+      const tasks = await subscribe(server.port, 'tasks/subscribe?root=T100');
+      const events = await subscribe(server.port, 'orchestrate/events?taskId=T101');
+      const scoped = await subscribe(server.port, 'orchestrate/events?root=T100&taskId=T201');
       expect(await tasks()).toMatchObject({ seq: 0, data: { event: 'heartbeat', root: 'T100' } });
       expect(await events()).toMatchObject({ seq: 0, data: { tick: 0 } });
       await edit('T201');
       await start('T201');
+      await start('T102');
       await edit('T103');
       await start('T101');
       expect(await nextChange(tasks)).toMatchObject({ data: { event: 'updated', taskId: 'T103' } });
@@ -76,6 +78,9 @@ it('T15007 streams only committed changes in the selected subtree from a separat
         data: { event: 'worker.updated', taskId: 'T101', status: 'stopped' },
       });
       expect(await tasks()).toMatchObject({ data: { event: 'heartbeat' } });
+      expect(await scoped()).toMatchObject({ data: { tick: 0 } });
+      expect(await scoped()).toMatchObject({ data: { tick: 1 } });
+      expect(await scoped()).toMatchObject({ data: { tick: 2 } });
     } finally {
       await server.close();
     }

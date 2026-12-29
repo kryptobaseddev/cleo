@@ -351,6 +351,7 @@ function writeHealth(res: ServerResponse): void {
 function parseStreamParams(
   url: string | undefined,
   origin: HttpServerOptions['projectEvents'],
+  domain: string,
 ): Record<string, unknown> | null {
   const parsed = new URL(url ?? '/', 'http://localhost');
   const params: Record<string, unknown> = Object.create(null);
@@ -359,8 +360,9 @@ function parseStreamParams(
       origin &&
       (key in params ||
         !value.trim() ||
-        !['projectId', 'root', 'ticks'].includes(key) ||
-        (key === 'projectId' && value !== origin.projectId))
+        (!['projectId', 'root', 'ticks'].includes(key) &&
+          !(domain === 'orchestrate' && key === 'taskId')) ||
+        (key === 'projectId' && value !== origin.projectId && !origin.matchesProject?.(value)))
     )
       return null;
     params[key] =
@@ -437,7 +439,7 @@ async function handleStreamRequest(
     return;
   }
 
-  const params = parseStreamParams(req.url, projectEvents);
+  const params = parseStreamParams(req.url, projectEvents, domain);
   if (!params) {
     writeEdgeError(res, 400, 'E_HTTP_BAD_REQUEST', 'Invalid stream parameters or project mismatch');
     return;

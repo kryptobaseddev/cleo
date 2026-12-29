@@ -505,23 +505,25 @@ export const OPERATIONS: OperationDef[] = [
   },
   // T11785 (epic T11556 · E1-GATEWAY-CRUD) — the FIRST streaming task op. Served
   // as `GET /v1/tasks/subscribe` → a `text/event-stream` body of
-  // `GatewayStreamEvent` frames (task/board created/updated/deleted lifecycle
-  // events), scoped to an optional saga/parent root. Studio's interactive Kanban
-  // (T11929) and the Pi-TUI board consume it for live updates. The default
-  // source ships a bounded heartbeat producer (stream-sources.ts); the daemon
-  // injects its real origin-tailing source via `registerStreamSource`.
+  // `GatewayStreamEvent` frames. The daemon supplies a read-only project view.
   {
     gateway: 'query',
     domain: 'tasks',
     operation: 'subscribe',
     description:
-      'tasks.subscribe (query, streaming) — SSE stream of task/board lifecycle events (created/updated/deleted), optionally scoped to a saga/parent root',
+      'tasks.subscribe (query, streaming) — SSE notifications for created, updated and removed tasks. Changes can coalesce. Refresh on reload or reconnect. Idle frames are heartbeats.',
     tier: 2,
     idempotent: true,
     sessionRequired: false,
     streaming: true,
     requiredParams: [],
     params: [
+      {
+        name: 'projectId',
+        type: 'string',
+        required: false,
+        description: 'Expected gateway project ID',
+      },
       {
         name: 'root',
         type: 'string',
@@ -1449,13 +1451,31 @@ export const OPERATIONS: OperationDef[] = [
     domain: 'orchestrate',
     operation: 'events',
     description:
-      'orchestrate.events (query, streaming) — SSE stream of agent/worker/board lifecycle events',
+      'orchestrate.events (query, streaming) — SSE notifications for worker.created, worker.updated and worker.removed. Changes can coalesce. Refresh on reload or reconnect. Idle frames are ticks.',
     tier: 2,
     idempotent: true,
     sessionRequired: false,
     streaming: true,
     requiredParams: [],
     params: [
+      {
+        name: 'projectId',
+        type: 'string',
+        required: false,
+        description: 'Expected gateway project ID',
+      },
+      {
+        name: 'root',
+        type: 'string',
+        required: false,
+        description: 'Include this root and its descendants',
+      },
+      {
+        name: 'taskId',
+        type: 'string',
+        required: false,
+        description: 'Only workers for this exact task within the selected scope',
+      },
       {
         name: 'ticks',
         type: 'number',

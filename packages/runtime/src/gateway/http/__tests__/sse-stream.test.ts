@@ -160,7 +160,7 @@ describe('T11921 in-process SSE round-trip (AC3+AC4)', () => {
     const live = await openSse(server.port, '/v1/tasks/subscribe?projectId=local&root=007');
     live.destroy();
     await vi.waitFor(() => expect(close).toHaveBeenCalledOnce());
-    expect(open).toHaveBeenCalledWith('tasks', '007');
+    expect(open).toHaveBeenCalledWith('tasks', '007', undefined);
     const workers = await openSse(server.port, '/v1/orchestrate/events');
     await server.close();
     await vi.waitFor(() => expect(close).toHaveBeenCalledTimes(2));

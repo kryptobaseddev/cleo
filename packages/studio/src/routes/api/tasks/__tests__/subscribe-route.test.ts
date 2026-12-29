@@ -7,15 +7,19 @@ const { open, close } = vi.hoisted(() => {
 });
 vi.mock('../_dispatch.js', () => ({ resolveGatewayBaseUrl: () => 'http://gateway' }));
 vi.mock('@cleocode/core/store/project-events', () => ({
-  createProjectEvents: () => ({ projectId: 'local', open }),
+  createProjectEvents: () => ({
+    projectId: 'local',
+    open,
+    matchesProject: (id: string) => ['legacy', 'local'].includes(id),
+  }),
 }));
 vi.mock('$lib/server/cleo-home.js', () => ({
   withStudioProjectScope: (_path: string, fn: () => unknown) => fn(),
 }));
 
-const subscribe = (request: Request) =>
+const subscribe = (request: Request, projectId = 'local') =>
   GET({
-    locals: { projectCtx: { projectId: 'local', projectPath: '/fixture' } },
+    locals: { projectCtx: { projectId, projectPath: '/fixture' } },
     url: new URL(request.url),
     request,
   } as Parameters<typeof GET>[0]);
@@ -28,12 +32,15 @@ afterEach(() => {
 it('T15007 keeps project and root on fallback and closes the local cursor', async () => {
   const fetch = vi.fn(async () => new Response('wrong project', { status: 400 }));
   vi.stubGlobal('fetch', fetch);
-  const response = await subscribe(new Request('http://studio/api/tasks/subscribe?root=SG-1'));
+  const request = new Request('http://studio/api/tasks/subscribe?root=SG-1');
+  expect((await subscribe(request, 'unrelated')).status).toBe(409);
+  expect(fetch).not.toHaveBeenCalled();
+  const response = await subscribe(request, 'legacy');
   expect(fetch).toHaveBeenCalledWith(
     'http://gateway/v1/tasks/subscribe?projectId=local&root=SG-1',
     expect.anything(),
   );
-  expect(open).toHaveBeenCalledWith('tasks', 'SG-1');
+  expect(open).toHaveBeenCalledWith('tasks', 'SG-1', undefined);
   await response.body?.cancel();
   expect(close).toHaveBeenCalledOnce();
 });

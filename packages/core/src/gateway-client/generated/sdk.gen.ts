@@ -163,7 +163,7 @@ export const queryTasksWorkgraphAudit = <ThrowOnError extends boolean = false>(o
 });
 
 /**
- * tasks.subscribe (query, streaming) — SSE stream of task/board lifecycle events (created/updated/deleted), optionally scoped to a saga/parent root
+ * tasks.subscribe (query, streaming) — SSE notifications for created, updated and removed tasks. Changes can coalesce. Refresh on reload or reconnect. Idle frames are heartbeats.
  */
 export const queryTasksSubscribe = <ThrowOnError extends boolean = false>(options?: Options<QueryTasksSubscribeData, ThrowOnError>): RequestResult<QueryTasksSubscribeResponses, unknown, ThrowOnError> => (options?.client ?? client).post<QueryTasksSubscribeResponses, unknown, ThrowOnError>({
     url: '/v1/tasks/subscribe',
@@ -496,7 +496,7 @@ export const querySessionLint = <ThrowOnError extends boolean = false>(options: 
 export const queryOrchestrateStatus = <ThrowOnError extends boolean = false>(options?: Options<QueryOrchestrateStatusData, ThrowOnError>): RequestResult<QueryOrchestrateStatusResponses, unknown, ThrowOnError> => (options?.client ?? client).post<QueryOrchestrateStatusResponses, unknown, ThrowOnError>({ url: '/v1/orchestrate/status', ...options });
 
 /**
- * orchestrate.events (query, streaming) — SSE stream of agent/worker/board lifecycle events
+ * orchestrate.events (query, streaming) — SSE notifications for worker.created, worker.updated and worker.removed. Changes can coalesce. Refresh on reload or reconnect. Idle frames are ticks.
  */
 export const queryOrchestrateEvents = <ThrowOnError extends boolean = false>(options?: Options<QueryOrchestrateEventsData, ThrowOnError>): RequestResult<QueryOrchestrateEventsResponses, unknown, ThrowOnError> => (options?.client ?? client).post<QueryOrchestrateEventsResponses, unknown, ThrowOnError>({
     url: '/v1/orchestrate/events',

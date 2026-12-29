@@ -41,7 +41,8 @@ async function tryProxyGatewayStream(projectId: string, root: string | null, sig
   const connect = new AbortController();
   const timeout = setTimeout(() => connect.abort(), 1500);
   try {
-    const res = await fetch(`${resolveGatewayBaseUrl()}/v1/tasks/subscribe?${params}`, {
+    const url = `${resolveGatewayBaseUrl()}/v1/tasks/subscribe?${params}`;
+    const res = await fetch(url, {
       headers: { accept: 'text/event-stream' },
       signal: AbortSignal.any([signal, connect.signal]),
     });
@@ -61,14 +62,14 @@ export const GET: RequestHandler = async ({ locals, url, request }) => {
   if (root !== null && (!root.trim() || url.searchParams.getAll('root').length !== 1)) {
     return new Response('Invalid root', { status: 400 });
   }
-  const upstream = await tryProxyGatewayStream(projectId, root, request.signal);
+  const projectEvents = withStudioProjectScope(projectPath, () => createProjectEvents(projectPath));
+  if (projectEvents.projectId && projectId && !projectEvents.matchesProject(projectId)) {
+    return new Response('Project mismatch', { status: 409 });
+  }
+  const upstream = await tryProxyGatewayStream(projectEvents.projectId ?? '', root, request.signal);
   if (upstream) return new Response(upstream, { headers: SSE_HEADERS });
   const source = resolveStreamSource('tasks', 'subscribe');
   if (!source) return new Response('Subscription unavailable', { status: 503 });
-  const projectEvents = withStudioProjectScope(projectPath, () => createProjectEvents(projectPath));
-  if (projectEvents.projectId && projectEvents.projectId !== projectId) {
-    return new Response('Project mismatch', { status: 409 });
-  }
   const stream = createSseStream(
     (emitter) =>
       source(emitter, {
