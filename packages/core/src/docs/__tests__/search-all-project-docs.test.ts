@@ -9,7 +9,7 @@
  * @epic T9631
  */
 
-import { mkdir, mkdtemp, rm } from 'node:fs/promises';
+import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -50,12 +50,13 @@ async function publishDoc(
   slug: string,
   type: string,
   mime = 'text/markdown',
+  owner = 'T9647',
 ) {
   await store.put(
     Buffer.from(body, 'utf8'),
     { kind: 'blob', mime } as Parameters<typeof store.put>[1],
     'task',
-    'T9647',
+    owner,
     'search-test',
     tmpRoot,
     { slug, type },
@@ -95,6 +96,89 @@ describe('T9647 — searchAllProjectDocs', () => {
     const note = { projectRoot: tmpRoot, type: 'note', limit: 1 };
     expect((await searchAllProjectDocs('project-work-index', note)).hits).toEqual([]);
     expect((await searchAllProjectDocs('other-file', note)).hits).toEqual([]);
+  });
+
+  it('finds whole words in Docs and Pages below the similarity cutoff (T16275)', async () => {
+    const store = createAttachmentStore();
+    await publishDoc(store, '# Spices\n\nCinnamon orchard', 'tree-guide', 'guide');
+    await publishDoc(store, '<p>cinnamon orchard</p>', 'dashboard-page', 'note', 'text/html');
+    await publishDoc(store, 'cinnamonroll', 'bakery', 'note');
+    vi.mocked(simMod.rankBySimilarity).mockReturnValue([]);
+
+    const opts = { projectRoot: tmpRoot };
+    const { hits } = await searchAllProjectDocs('CINNAMON', opts);
+    expect(hits.map((hit) => hit.slug).sort()).toEqual(['dashboard-page', 'tree-guide']);
+    expect(hits.every((hit) => /cinnamon/i.test(hit.snippet))).toBe(true);
+    const filtered = await searchAllProjectDocs('cinnamon', { ...opts, type: 'guide', limit: 1 });
+    expect(filtered.hits.map((hit) => hit.slug)).toEqual(['tree-guide']);
+    expect((await searchAllProjectDocs('saffron', opts)).hits).toEqual([]);
+    vi.mocked(simMod.rankBySimilarity).mockReturnValue([{ index: 0, score: 0.73 }]);
+    const one = await searchAllProjectDocs('cinnamon', { ...opts, type: 'guide', limit: 1 });
+    expect(one.hits).toMatchObject([{ slug: 'tree-guide', score: 0.73 }]);
+  });
+
+  it('filters before ranking words, phrases and exact slugs, including multi-owner docs', async () => {
+    const store = createAttachmentStore();
+    const body = 'Cinnamon  orchard\n' + 'ripe pears '.repeat(100);
+    await publishDoc(store, 'Hidden cinnamon orchard', 'private-page', 'note', 'text/html', 'T111');
+    await publishDoc(store, body, 'harvest', 'note');
+    vi.mocked(simMod.rankBySimilarity).mockReturnValue([]);
+    const opts = { projectRoot: tmpRoot, ownerId: 'T9647', limit: 1 };
+    for (const q of ['CINNAMON', 'cinnamon orchard', 'harvest']) {
+      const found = await searchAllProjectDocs(q, opts);
+      expect(found.totalDocs).toBe(1);
+      expect(found.hits).toMatchObject([{ slug: 'harvest', ownerId: 'T9647' }]);
+    }
+    expect((await searchAllProjectDocs('private-page', opts)).hits).toEqual([]);
+    expect((await searchAllProjectDocs('harvest', { ...opts, type: 'guide' })).hits).toEqual([]);
+    await publishDoc(store, body, 'harvest', 'note', 'text/markdown', 'T222');
+    expect(
+      (await searchAllProjectDocs('harvest', { ...opts, ownerId: 'T222' })).hits,
+    ).toMatchObject([{ slug: 'harvest', ownerId: 'T222' }]);
+  });
+
+  it('opens only the selected registered store, read-only, under a different active scope', async () => {
+    vi.stubEnv('CLEO_HOME', join(tmpRoot, 'home'));
+    const { nexusRegister, resetNexusDbState } = await import('../../nexus/registry.js');
+    const { worktreeScope } = await import('../../paths.js');
+    const { registryStorePath } = await import('../../nexus/registry-hygiene.js');
+    const { awaitBackgroundOps } = await import('../../store/background-ops.js');
+    const id = '7f6b09d3-0b65-487d-a35e-e251b6c5df50';
+    await writeFile(join(tmpRoot, '.cleo/project-id'), id + '\n');
+    resetNexusDbState();
+    try {
+      await nexusRegister(tmpRoot, { path: tmpRoot, name: 'orchard', permission: 'read' });
+      await publishDoc(createAttachmentStore(), 'Green quince', 'fruit-page', 'note', 'text/html');
+      await awaitBackgroundOps();
+      vi.mocked(simMod.rankBySimilarity).mockReturnValue([]);
+      const file = registryStorePath(tmpRoot);
+      const before = await readFile(file);
+      const active = join(tmpRoot, 'active');
+      await mkdir(join(active, '.cleo'), { recursive: true });
+      await worktreeScope.run({ worktreeRoot: active, projectHash: 'local' }, async () => {
+        for (const project of ['orchard', id]) {
+          for (const query of ['fruit-page', 'green quince']) {
+            const found = await searchAllProjectDocs(query, {
+              project,
+              ownerId: 'T9647',
+              limit: 1,
+            });
+            expect(found.hits).toMatchObject([
+              { slug: 'fruit-page', snippet: expect.stringContaining('Green quince') },
+            ]);
+          }
+        }
+        await expect(searchAllProjectDocs('fruit-page', { project: 'absent' })).rejects.toThrow();
+        await writeFile(
+          join(tmpRoot, '.cleo/project-id'),
+          'd663d489-3d2d-488b-8637-b191ce83456b\n',
+        );
+        await expect(searchAllProjectDocs('fruit-page', { project: id })).rejects.toThrow();
+      });
+      expect((await readFile(file)).equals(before)).toBe(true);
+    } finally {
+      resetNexusDbState();
+    }
   });
 
   it('returns an empty hit list with totalDocs=0 on a fresh project', async () => {

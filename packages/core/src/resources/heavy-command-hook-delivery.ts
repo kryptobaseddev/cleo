@@ -107,6 +107,13 @@ export async function deliverHeavyCommandHooks(
   const api = injected ?? (await loadHeavyHookDelivery());
   const mode = await installedHeavyHookMode(projectRoot);
   const outcomes = await api.syncProjectHeavyCommandHooks(projectRoot, mode, delivery);
+  // T15705: a refused write is said aloud too; init, upgrade and doctor also put it in the envelope.
+  for (const o of outcomes) {
+    if (o.status === 'blocked')
+      process.stderr.write(
+        `[cleo] ${o.provider} hooks not written: ${o.reason}. Remedy: ${o.remedy}\n`,
+      );
+  }
   return { mode, outcomes };
 }
 
@@ -302,9 +309,14 @@ export async function heavyHookBriefingWarning(
     (i) => isHeavyHookProblem(i) && i.state !== 'needs-consent',
   );
   if (problems.length === 0) return null;
+  const refused = problems.find((p) => p.provider === 'claude-code' && p.state === 'blocked');
   const list = problems.map((p) => `${p.provider} (${p.state})`).join(', ');
   return (
     `Heavy-command hook not in place for ${list}: agent-run tests, builds and typechecks ` +
-    `bypass the machine-wide resource budget. Remedy: ${HEAVY_HOOK_FIX}`
+    `bypass the machine-wide resource budget. Remedy: ${refused === undefined ? HEAVY_HOOK_FIX : `${refused.remedy} (${refused.detail})`}` +
+    // The question hooks ship beside the heavy-command hook, for Claude Code only (T15705).
+    (problems.some((p) => p.provider === 'claude-code')
+      ? `. Open questions of a crashed Claude Code lead can also stay unknown until ${refused === undefined ? `${HEAVY_HOOK_FIX} or cleo upgrade has run in this project` : 'that is done'}; only questions asked after that are recorded, an older open question stays unknown.`
+      : '')
   );
 }

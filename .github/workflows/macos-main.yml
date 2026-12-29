@@ -31,6 +31,9 @@ jobs:
       contents: read
       actions: read
     timeout-minutes: 25
+    env:
+      # Node's default limit on the Mac runner is 2 GB; tsc for playbooks reached it (T16386).
+      NODE_OPTIONS: --max-old-space-size=4096
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
@@ -98,6 +101,8 @@ jobs:
     runs-on: macos-latest
     timeout-minutes: 55
     strategy:
+      # T16231: leave two of the five macOS runners free for a release.
+      max-parallel: 3
       matrix:
         # Keep in step with MACOS_SHARDS in scripts/ci-platform-matrix.mjs.
         shard: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10]

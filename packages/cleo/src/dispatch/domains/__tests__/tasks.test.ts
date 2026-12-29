@@ -1,12 +1,18 @@
 import { OPERATIONS } from '@cleocode/contracts';
-import { tasksTreeResultSchema } from '@cleocode/contracts/workgraph.js';
+import { completionEvaluationSchema } from '@cleocode/contracts/tasks';
+import {
+  tasksFrontierResultSchema,
+  tasksRollupResultSchema,
+  tasksTreeResultSchema,
+} from '@cleocode/contracts/workgraph.js';
 import { trackTaskMemoryOutcome } from '@cleocode/core/memory/quality-feedback';
 import { getProjectRoot } from '@cleocode/core/project-scope';
 import { reconcileSaga } from '@cleocode/core/sagas';
 import { awaitBackgroundOps } from '@cleocode/core/store/background-ops';
+import { getTaskAccessor } from '@cleocode/core/store/data-accessor';
 import { parseGateJson, reqAdd, reqList, reqMigrate } from '@cleocode/core/tasks/req';
 import { createGatewayHandler } from '@cleocode/runtime/gateway/dispatch';
-import { callTool } from '@cleocode/runtime/gateway/mcp';
+import { callTool, stdioOperations } from '@cleocode/runtime/gateway/mcp';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { withContainmentFixture } from './helpers/containment-fixture.js';
 
@@ -200,6 +206,9 @@ describe('TasksHandler', () => {
         'list',
         'find',
         'tree',
+        'rollup',
+        'frontier',
+        'completion.evaluate',
         'blockers',
         'claim.show',
         'depends',
@@ -230,6 +239,7 @@ describe('TasksHandler', () => {
       const ops = handler.getSupportedOperations();
       expect(ops.mutate).toEqual([
         'add',
+        'add-batch',
         'update',
         'complete',
         // T9947 regression lock: `cancel` MUST appear in the dispatch registry
@@ -237,6 +247,8 @@ describe('TasksHandler', () => {
         // surfaced in `--help` but absent from the registry — invoking it
         // returned E_NOT_FOUND.
         'cancel',
+        'decompose',
+        'reconcile-scope',
         'delete',
         'archive',
         'restore',
@@ -246,6 +258,7 @@ describe('TasksHandler', () => {
         'bulk-move',
         'assignee',
         'relates.add',
+        'relates.add-batch',
         'relates.remove',
         'ranking.revert',
         'start',
@@ -443,6 +456,173 @@ describe('TasksHandler', () => {
         status: 'active',
         includeArchive: true,
         offset: 5,
+      });
+    });
+
+    it('T16213 advertises only task tools supported by the resolved handler', () => {
+      const ops = handler.getSupportedOperations();
+      for (const tool of stdioOperations().filter((op) => op.domain === 'tasks')) {
+        expect(ops[tool.gateway]).toContain(tool.operation);
+      }
+    });
+
+    it('T16213 reads scoped progress, blocked work and unmet criteria through MCP', async () => {
+      await withContainmentFixture(async (root) => {
+        vi.mocked(getProjectRoot).mockReturnValue(root);
+        try {
+          const store = await getTaskAccessor(root);
+          const child = await store.loadSingleTask('T102');
+          if (!child) throw new Error('Fixture missing T102');
+          await store.upsertSingleTask({ ...child, kind: 'bug', depends: ['T101'] });
+          await store.transaction(async (tx) => {
+            await tx.insertAcRows([
+              { id: 'T101AC1', taskId: 'T101', ordinal: 1, text: 'Check evidence' },
+            ]);
+          });
+          const gateway = createGatewayHandler({ handlers: new Map([['tasks', handler]]) });
+          const read = async (name: string, params: Record<string, unknown>) => {
+            const tool = await callTool(gateway, 'cleo_tasks_' + name, params);
+            const response = JSON.parse(tool.content[0].text);
+            expect(response).toMatchObject({ success: true });
+            return response.data;
+          };
+          const scope = { rootId: 'T100' };
+          const rollup = tasksRollupResultSchema.parse(
+            await read('rollup', {
+              ...scope,
+              expectedDirectRollup: JSON.stringify({ total: 0, byStatus: {}, byType: {} }),
+            }),
+          );
+          expect(rollup).toMatchObject({
+            direct: { total: 2 },
+            subtree: { total: 3 },
+            staleProjection: true,
+          });
+          const frontier = tasksFrontierResultSchema.parse(await read('frontier', scope));
+          expect(frontier.groups.ready.map((t) => t.id).sort()).toEqual(['T101', 'T103']);
+          expect(frontier.groups.blocked).toMatchObject([
+            { id: 'T102', dependencyBlockers: [{ taskId: 'T101' }] },
+          ]);
+          expect(await read('frontier', { ...scope, role: 'bug' })).toMatchObject({
+            groups: { ready: [], blocked: [{ id: 'T102' }] },
+          });
+          const task = { taskId: 'T101' };
+          const evaluation = completionEvaluationSchema.parse(
+            await read('completion_evaluate', task),
+          );
+          expect(evaluation).toMatchObject({ ready: false, totals: { unsatisfied: 1 } });
+          expect(evaluation.contextPack).toBeUndefined();
+          const since = '2026-01-01T00:00:00Z';
+          expect(
+            await read('completion_evaluate', {
+              ...task,
+              includeContext: true,
+              limit: 1,
+              since,
+              relationDepth: 0,
+            }),
+          ).toMatchObject({
+            contextPack: {
+              window: { limit: 1, since, relationDepth: 0, relatedTaskIds: ['T101'] },
+            },
+          });
+          for (const op of ['rollup', 'frontier', 'completion.evaluate']) {
+            const key = op === 'completion.evaluate' ? 'taskId' : 'rootId';
+            expect(await handler.query(op, { [key]: 'T999' })).toMatchObject({
+              success: false,
+              error: { code: 'E_NOT_FOUND' },
+            });
+            expect(await handler.query(op, { [key]: ' ' })).toMatchObject({ success: false });
+          }
+          expect(
+            await handler.query('rollup', { ...scope, expectedDirectRollup: '{' }),
+          ).toMatchObject({ success: false });
+          expect(
+            await handler.query('rollup', { ...scope, expectedDirectRollup: '{}' }),
+          ).toMatchObject({ success: false });
+          expect(await handler.query('frontier', { ...scope, role: ' ' })).toMatchObject({
+            success: false,
+          });
+          expect(await handler.query('completion.evaluate', { ...task, limit: 0 })).toMatchObject({
+            success: false,
+          });
+        } finally {
+          vi.mocked(getProjectRoot).mockReturnValue('/mock/project');
+        }
+      });
+    });
+
+    it('T16222 shares frontier pages across dispatch and MCP and rejects stale cursors', async () => {
+      await withContainmentFixture(async (root) => {
+        vi.mocked(getProjectRoot).mockReturnValue(root);
+        try {
+          const gateway = createGatewayHandler({ handlers: new Map([['tasks', handler]]) });
+          const params = { rootId: 'T100', limit: 1 };
+          const ids: string[] = [];
+          let cursor: string | undefined;
+          let firstCursor: string | undefined;
+          for (let i = 0; i < 3; i++) {
+            const input = cursor ? { ...params, cursor } : params;
+            const response = await handler.query('frontier', input);
+            const tool = await callTool(gateway, 'cleo_tasks_frontier', input);
+            expect(JSON.parse(tool.content[0].text).data).toEqual(response.data);
+            const { pageInfo, groups } = tasksFrontierResultSchema.parse(response.data);
+            expect(pageInfo).toMatchObject({ total: 3, ready: 3, blocked: 0, hasMore: i < 2 });
+            expect(groups.ready).toHaveLength(1);
+            ids.push(...groups.ready.map((task) => task.id));
+            cursor = pageInfo.nextCursor;
+            firstCursor ??= cursor;
+          }
+          expect(cursor).toBeUndefined();
+          expect(ids.sort()).toEqual(['T101', 'T102', 'T103']);
+          const store = await getTaskAccessor(root);
+          const child = await store.loadSingleTask('T103');
+          if (!child) throw new Error('Fixture missing T103');
+          await store.upsertSingleTask({ ...child, title: 'Changed out of page' });
+          const stale = { ...params, cursor: firstCursor };
+          const tool = await callTool(gateway, 'cleo_tasks_frontier', stale);
+          for (const result of [
+            await handler.query('frontier', stale),
+            JSON.parse(tool.content[0].text),
+          ]) {
+            expect(result).toMatchObject({ success: false, error: { code: 'E_CURSOR_STALE' } });
+          }
+          for (const limit of [0, 501, 1.1]) {
+            expect(await handler.query('frontier', { ...params, limit })).toMatchObject({
+              success: false,
+            });
+          }
+        } finally {
+          vi.mocked(getProjectRoot).mockReturnValue('/mock/project');
+        }
+      });
+    });
+
+    it('T16223 marks a missing prerequisite unknown in both dispatch and MCP', async () => {
+      // Simulate a partial replica in this disposable test database only.
+      vi.stubEnv('CLEO_TEST_FOREIGN_KEYS_OFF', '1');
+      await withContainmentFixture(async (root) => {
+        vi.mocked(getProjectRoot).mockReturnValue(root);
+        try {
+          const store = await getTaskAccessor(root);
+          const child = await store.loadSingleTask('T102');
+          if (!child) throw new Error('Fixture missing T102');
+          await store.upsertSingleTask({ ...child, depends: ['T999'] });
+          const gateway = createGatewayHandler({ handlers: new Map([['tasks', handler]]) });
+          const scope = { rootId: 'T100' };
+          const mcp = await callTool(gateway, 'cleo_tasks_frontier', scope);
+          const direct = await handler.query('frontier', scope);
+          for (const result of [direct, JSON.parse(mcp.content[0].text)]) {
+            expect(result.success).toBe(true);
+            const { groups } = tasksFrontierResultSchema.parse(result.data);
+            expect(groups.ready.map((t) => t.id).sort()).toEqual(['T101', 'T103']);
+            expect(groups.blocked).toMatchObject([
+              { id: 'T102', dependencyBlockers: [{ taskId: 'T999', status: 'unknown' }] },
+            ]);
+          }
+        } finally {
+          vi.mocked(getProjectRoot).mockReturnValue('/mock/project');
+        }
       });
     });
 

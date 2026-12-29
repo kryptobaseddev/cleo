@@ -16,6 +16,7 @@ const DRAFT_GATE = "needs.changes.outputs.draft != 'true'";
 /** A job that runs the build, the test suites or a native/smoke gate. */
 const HEAVY = [
   'build',
+  'build-macos',
   'typecheck',
   'build-verify',
   'packed-artifact',
@@ -24,6 +25,7 @@ const HEAVY = [
   // T14368: one job replaced Manual Write Sweep, both Canon Drift Checks and
   // the Docs SSoT Drift Gate.
   'post-build-checks',
+  'continuity-gate',
   'worktree-napi-gate',
   'cant-napi-gate',
   'cleo-supervisor-smoke-gate',

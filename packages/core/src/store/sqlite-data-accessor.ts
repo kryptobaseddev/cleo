@@ -125,7 +125,6 @@ import {
   claimFromColumns,
   derivedStatusSqlParts,
   isClaimExpired,
-  isClosedClaimHolder,
   leaseExpiresAtFrom,
   liveClaimSqlParts,
   sameClaimAgent,
@@ -686,6 +685,34 @@ export function rederiveAcIdsNative(
   return count;
 }
 
+/**
+ * Move a criterion to the next free place on its task (T16060), above every
+ * place taken there.
+ *
+ * @param nativeDb - The project `cleo.db` handle, inside the caller's transaction.
+ * @param uid - The criterion; must exist.
+ * @returns The ordinal it had and its new one.
+ * @task T16060
+ * @sync-side-effect identity.local-minting a criterion that lost its place to another device's takes the next one (T16060)
+ */
+export function moveAcOrdinalNative(
+  nativeDb: DatabaseSync,
+  uid: string,
+): { readonly from: number; readonly to: number } {
+  const { own, top } = nativeDb
+    .prepare(
+      `SELECT c.ordinal AS own, (SELECT max(o.ordinal) FROM main.tasks_task_acceptance_criteria o
+          WHERE o.task_id = c.task_id) AS top
+         FROM main.tasks_task_acceptance_criteria c WHERE c.uid = ?`,
+    )
+    .get(uid) as { own: number; top: number };
+  const to = Math.max(0, top) + 1;
+  nativeDb
+    .prepare('UPDATE main.tasks_task_acceptance_criteria SET ordinal = ? WHERE uid = ?')
+    .run(to, uid);
+  return { from: own, to };
+}
+
 /** One row of `tasks_display_id_aliases`. */
 export interface DisplayIdAliasRow {
   readonly uid: string;
@@ -1158,13 +1185,15 @@ export function insertIdentityRowNative(
 
 /**
  * Give the row of `table` identified by (`oldUid`, `birthFp`) the uid
- * `newUid` (a uid re-key; the birth fingerprint never changes).
+ * `newUid` (a uid re-key). The birth fingerprint changes only when the row
+ * becomes another device's row of the same entity (T16251).
  *
  * @param nativeDb - The project `cleo.db` handle.
  * @param table - Declared minted table.
  * @param oldUid - The colliding uid.
  * @param birthFp - The row's birth fingerprint.
  * @param newUid - Its new uid.
+ * @param newBirthFp - Its new birth fingerprint, when that changes too.
  * @returns Rows changed (0 or 1).
  * @task T12341
  */
@@ -1174,11 +1203,14 @@ export function setRowUidNative(
   oldUid: string,
   birthFp: string,
   newUid: string,
+  newBirthFp: string = birthFp,
 ): number {
   return Number(
     nativeDb
-      .prepare(`UPDATE main.${quoteIdent(table)} SET uid = ? WHERE uid = ? AND birth_fp = ?`)
-      .run(newUid, oldUid, birthFp).changes,
+      .prepare(
+        `UPDATE main.${quoteIdent(table)} SET uid = ?, birth_fp = ? WHERE uid = ? AND birth_fp = ?`,
+      )
+      .run(newUid, newBirthFp, oldUid, birthFp).changes,
   );
 }
 
@@ -1267,6 +1299,7 @@ export function renameBrainDisplayKeyNative(
  * @param toId - Its new key.
  * @param onlyOrigin - Limit edges and atoms to those this replica wrote.
  * @param renameNode - Rename the decision's page node (default: when unlimited).
+ * @param before - Limit edges and atoms to those written before this time (epoch ms).
  * @returns Rows changed per `table.column`.
  * @sync-side-effect identity.local-minting the re-mint of a colliding counter key renames its local references (T13405)
  * @task T13405
@@ -1277,25 +1310,88 @@ export function repointDecisionReferencesNative(
   toId: string,
   onlyOrigin?: string,
   renameNode: boolean = onlyOrigin === undefined,
+  before?: number,
+): Record<string, number> {
+  const oldNode = `decision:${fromId}`;
+  const newNode = `decision:${toId}`;
+  const out = repointPageNodeNative(nativeDb, oldNode, newNode, onlyOrigin, renameNode, before);
+  if (hasMainColumn(nativeDb, 'tasks_tasks', 'verification_json')) {
+    const atom = new RegExp(
+      `decision:${fromId.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}(?![\\w-])`,
+      'g',
+    );
+    const mine = writtenBy(onlyOrigin, 'tasks_tasks', 'verification_json', before);
+    const rows = nativeDb
+      .prepare(
+        `SELECT rowid AS rid, verification_json AS v FROM main.tasks_tasks WHERE instr(verification_json, ?) > 0${mine.sql}`,
+      )
+      .all(oldNode, ...mine.args) as Array<{ rid: number; v: string }>;
+    const write = nativeDb.prepare(
+      'UPDATE main.tasks_tasks SET verification_json = ? WHERE rowid = ?',
+    );
+    let changed = 0;
+    for (const r of rows) {
+      const next = r.v.replace(atom, newNode);
+      if (next !== r.v) changed += Number(write.run(next, r.rid).changes);
+    }
+    if (changed > 0) out['tasks_tasks.verification_json'] = changed;
+  }
+  return out;
+}
+
+/**
+ * SQL limiting an UPDATE to rows whose `col` the replica `origin` wrote, or
+ * nothing when unlimited (T13456): the replica of the column's field HLC
+ * (`fhlc` entry, else the row HLC), never the row's newest origin, which a
+ * later edit of another column moves. A row with no sync meta was never
+ * replicated, so it is local text. The HLC wire form is
+ * `PPPPPPPPPPPPP-CCCCCC-<replica>`: the replica starts at 22. With `before`
+ * (epoch ms), only writes known to be older (T16060).
+ */
+function writtenBy(
+  origin: string | undefined,
+  tbl: string,
+  col: string,
+  before?: number,
+): { sql: string; args: string[] } {
+  if (origin === undefined) return { sql: '', args: [] };
+  const hlc = `(SELECT coalesce(json_extract(m.fhlc, '$.${col}'), m.hlc) FROM main._sync_row_meta m WHERE m.tbl = '${tbl}' AND m.uid = main.${tbl}.uid)`;
+  const own = { sql: ` AND coalesce(substr(${hlc}, 22), ?) = ?`, args: [origin, origin] };
+  return before === undefined
+    ? own
+    : {
+        sql: `${own.sql} AND substr(${hlc}, 1, 13) < ?`,
+        args: [...own.args, String(before).padStart(13, '0')],
+      };
+}
+
+/**
+ * Rename a page node (minted, so its uid stays) and re-insert the page edges
+ * that name it under their new natural key: the graph half of a counter-key
+ * re-mint, for `decision:<id>` (T13405) and `task:<id>` (T16060) nodes.
+ *
+ * @param nativeDb - The store handle (project or global).
+ * @param oldNode - The node's id.
+ * @param newNode - Its new id.
+ * @param onlyOrigin - Limit edges to those this replica wrote.
+ * @param renameNode - Rename the node itself (default: when unlimited).
+ * @param before - Limit edges to those written before this time (epoch ms).
+ * @returns Rows changed per `table.column`.
+ * @sync-side-effect identity.local-minting the re-mint of a colliding counter key renames its graph node (T16060)
+ * @task T16060
+ */
+export function repointPageNodeNative(
+  nativeDb: DatabaseSync,
+  oldNode: string,
+  newNode: string,
+  onlyOrigin?: string,
+  renameNode: boolean = onlyOrigin === undefined,
+  before?: number,
 ): Record<string, number> {
   const out: Record<string, number> = {};
   const add = (key: string, n: number): void => {
     if (n > 0) out[key] = (out[key] ?? 0) + n;
   };
-  const oldNode = `decision:${fromId}`;
-  const newNode = `decision:${toId}`;
-  // Rows of `tbl` whose `col` this replica wrote, when limited (T13456): the
-  // replica of the column's field HLC (`fhlc` entry, else the row HLC), never
-  // the row's newest origin, which a later edit of another column moves. A row
-  // with no sync meta was never replicated, so it is local text. The HLC wire
-  // form is `PPPPPPPPPPPPP-CCCCCC-<replica>`: the replica starts at 22.
-  const own = (tbl: string, col: string): { sql: string; args: string[] } =>
-    onlyOrigin === undefined
-      ? { sql: '', args: [] }
-      : {
-          sql: ` AND coalesce((SELECT substr(coalesce(json_extract(m.fhlc, '$.${col}'), m.hlc), 22) FROM main._sync_row_meta m WHERE m.tbl = '${tbl}' AND m.uid = main.${tbl}.uid), ?) = ?`,
-          args: [onlyOrigin, onlyOrigin],
-        };
   if (renameNode && hasMainColumn(nativeDb, 'brain_page_nodes', 'id')) {
     add(
       'brain_page_nodes.id',
@@ -1317,7 +1413,7 @@ export function repointDecisionReferencesNative(
     const list = cols.map(quoteIdent).join(', ');
     // The key columns are identity (no field HLC); created_at is written once,
     // at the edge's birth, so its field HLC names the edge's writer.
-    const mine = own('brain_page_edges', 'created_at');
+    const mine = writtenBy(onlyOrigin, 'brain_page_edges', 'created_at', before);
     for (const col of ['from_id', 'to_id']) {
       const values = cols.map((c) => (c === col ? '?' : quoteIdent(c))).join(', ');
       // The natural uid is a function of the raw key: a new key is a new row.
@@ -1332,26 +1428,6 @@ export function repointDecisionReferencesNative(
         .prepare(`DELETE FROM main.brain_page_edges WHERE ${quoteIdent(col)} = ?${mine.sql}`)
         .run(oldNode, ...mine.args);
       add(`brain_page_edges.${col}`, moved);
-    }
-  }
-  if (hasMainColumn(nativeDb, 'tasks_tasks', 'verification_json')) {
-    const atom = new RegExp(
-      `decision:${fromId.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}(?![\\w-])`,
-      'g',
-    );
-    const mine = own('tasks_tasks', 'verification_json');
-    const rows = nativeDb
-      .prepare(
-        `SELECT rowid AS rid, verification_json AS v FROM main.tasks_tasks WHERE instr(verification_json, ?) > 0${mine.sql}`,
-      )
-      .all(oldNode, ...mine.args) as Array<{ rid: number; v: string }>;
-    const write = nativeDb.prepare(
-      'UPDATE main.tasks_tasks SET verification_json = ? WHERE rowid = ?',
-    );
-    for (const r of rows) {
-      const next = r.v.replace(atom, newNode);
-      if (next !== r.v)
-        add('tasks_tasks.verification_json', Number(write.run(next, r.rid).changes));
     }
   }
   return out;
@@ -1526,10 +1602,10 @@ function activeTransactionScope(native: DatabaseSync): TaskTransactionScope | un
  * await scheduleTaskBackground(native, async () => applyFrame());
  * ```
  */
-export async function scheduleTaskBackground(
+export async function scheduleTaskBackground<T>(
   native: DatabaseSync,
-  work: () => Promise<unknown>,
-): Promise<unknown> {
+  work: () => Promise<T>,
+): Promise<T> {
   const previous = taskTransactionQueue.get(native) ?? Promise.resolve();
   const released = Promise.withResolvers<void>();
   const tail = previous.then(() => released.promise);
@@ -1544,6 +1620,21 @@ export async function scheduleTaskBackground(
     released.resolve();
     if (taskTransactionQueue.get(native) === tail) taskTransactionQueue.delete(native);
   }
+}
+
+/**
+ * Run `work` in its turn among the writers of one native handle: at once inside the
+ * caller's own transaction, else after every other caller's. A bare write that runs
+ * while another caller's transaction is open joins it, and is lost if it rolls back.
+ *
+ * @param native - The shared native handle.
+ * @param work - The write, with the reads it decides on.
+ * @returns What `work` returned.
+ * @task T15876
+ */
+export async function inWriteTurn<T>(native: DatabaseSync, work: () => Promise<T>): Promise<T> {
+  if (activeTransactionScope(native)) return work();
+  return scheduleTaskBackground(native, work);
 }
 
 /**
@@ -1875,6 +1966,7 @@ function assertClaimAllowed(
     'claim',
     guard.mode === 'renew',
     holderSession,
+    guard.holderLiveness,
   );
 }
 
@@ -3196,8 +3288,8 @@ async function createOwnedSqliteDataAccessor(
                 .get()
             : undefined;
         // BEGIN IMMEDIATE keeps this proof stable through both the guard and the SQL compare-and-set.
-        if (claimGuard?.mode === 'take-over' && holder && isClosedClaimHolder(holder.status)) {
-          allowedHolders.push(holder.id);
+        if (claimGuard?.mode === 'take-over' && claimGuard.holderLiveness?.state === 'gone') {
+          if (current.claimedBySession) allowedHolders.push(current.claimedBySession);
         } else if (
           claimGuard?.mode === 'acquire' &&
           holder?.status === 'ended' &&
@@ -3821,6 +3913,9 @@ async function createOwnedSqliteDataAccessor(
     // ---- Agent task claiming (leased, T12502) ----
 
     async claimTask(taskId: string, request: TaskClaimRequest): Promise<TaskClaim | null> {
+      // Loaded for such a text only, before the transaction: every startup reads this module.
+      if (request.note?.includes('"leadHandoff"'))
+        (await import('../tasks/handoff-guard.js')).refuseHandoffText(request.note);
       const now = request.now ?? new Date().toISOString();
       const guard: TaskClaimGuard = {
         sessionId: request.sessionId,
@@ -3873,6 +3968,17 @@ async function createOwnedSqliteDataAccessor(
             return null;
           }
           const renewing = before?.sessionId === request.sessionId;
+          if (
+            before &&
+            !renewing &&
+            (request.mode === 'acquire' || request.mode === 'take-over') &&
+            !isClaimExpired(before, now) &&
+            !(await claimAllowedHolders(await getDb(cwd), guard)).includes(before.sessionId)
+          ) {
+            // T15922: judged under this write lock, so a holder that comes back is seen or waits.
+            const { judgeClaimHolder } = await import('../sessions/orphan-recovery.js');
+            guard.holderLiveness = await judgeClaimHolder(cwd ?? getProjectRoot(), before);
+          }
           const agentId = request.agentId ?? (renewing ? (before?.agentId ?? null) : null);
           const epoch = before?.epoch ?? task.claimEpoch ?? 0;
           const nextEpoch = request.mode === 'renew' ? epoch : epoch + 1;
@@ -3926,7 +4032,7 @@ async function createOwnedSqliteDataAccessor(
           }
           const replaced = before && before.sessionId !== request.sessionId ? before : undefined;
           if (replaced) {
-            // An explicit takeover can also recover a live lease left by a closed session.
+            // An explicit takeover can also recover a running lease whose holder is proven gone.
             const handoff = request.mode === 'acquire' && !isClaimExpired(replaced, now);
             await accessor.appendLog({
               action: handoff
@@ -3941,6 +4047,8 @@ async function createOwnedSqliteDataAccessor(
               details: {
                 mode: request.mode,
                 leaseExpired: replaced.leaseExpiresAt <= now,
+                ...(request.mode === 'take-over' &&
+                  guard.holderLiveness && { proof: guard.holderLiveness }),
               },
               before: replaced,
               after: lease,
@@ -3974,6 +4082,8 @@ async function createOwnedSqliteDataAccessor(
         note?: string;
       },
     ): Promise<boolean> {
+      if (release.note?.includes('"leadHandoff"'))
+        (await import('../tasks/handoff-guard.js')).refuseHandoffText(release.note);
       const now = new Date().toISOString();
       return accessor.transaction(
         // @sync-side-effect task.claim.reservation a release and its reservation commit atomically

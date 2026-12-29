@@ -30,6 +30,7 @@ import { shellQuote } from '../lib/shell-quote.js';
 import type { MbxRunner } from '../orchestrate/agentmbx.js';
 import type { MergeTrainGhOptions, TrainPr } from '../tasks/merge-train.js';
 import {
+  type HandoffSeat,
   isHandoffNote,
   isLeadQueue,
   newestLeadHandoff,
@@ -99,11 +100,12 @@ const queueNote = z.object({
  * Mark a typed checkpoint note whose author could not be verified as the project lead
  * (T15649). The mark sits beside the handoff, so every reader still parses the note.
  *
- * @param note - A note from {@link linkedCheckpointNote}.
- * @returns The same note with `unverified: true`.
+ * @param note - A note from {@link linkedCheckpointNote}, or a retirement.
+ * @param seat - What was known about the author.
+ * @returns The same note with its class and `unverified: true`.
  */
-export function markUnverified(note: string): string {
-  return JSON.stringify({ ...JSON.parse(note), unverified: true });
+export function markUnverified(note: string, seat: HandoffSeat): string {
+  return JSON.stringify({ ...JSON.parse(note), seat, unverified: true });
 }
 
 // Preserve the exact PR digest format. The task variant separates its evidence by kind.
@@ -409,7 +411,7 @@ export function ambiguousDirection(
     }),
     ...(readOnly &&
       lead && {
-        settledBy: `Only the current lead, ${lead.agent}@${lead.host}, can settle this. That lead runs cleo session board --lead, which gives it the exact confirmation command.`,
+        settledBy: `Only the current lead, ${lead.agent}@${lead.host}, can settle this. That lead runs cleo session board --lead to review the evidence.`,
       }),
   };
 }
@@ -419,7 +421,7 @@ export function ambiguousDirection(
 function checkpointConflict(action: string, pr?: number): string | undefined {
   const prefix = 'Checkpoint action conflicts with its target.';
   const text = action.replace(
-    /\bT\d+\b|\bAC[1-9]\d*\b|\bv?\d+(?:\.\d+){1,3}(?:-[a-z][\w.-]*)?\b|\b\d{4}-\d{2}-\d{2}(?:T\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?(?:Z|[+-]\d{2}:\d{2})?)?\b|\b\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?Z?\b|\b[a-f0-9]{7,}\b/gi,
+    /\b[TD]\d+\b|\bAC[1-9]\d*\b|\bv?\d+(?:\.\d+){1,3}(?:-[a-z][\w.-]*)?\b|\b\d{4}-\d{2}-\d{2}(?:T\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?(?:Z|[+-]\d{2}:\d{2})?)?\b|\b\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?Z?\b|\b[a-f0-9]{7,}\b/gi,
     // Explicit references keep their digits even when they look like
     // an acceptance criterion, version, date or short revision.
     (token, index: number) =>
@@ -637,6 +639,8 @@ function encodeCheckpoint(
 /** `drifted` is a saved handoff whose evidence changed: shown and labelled, never verified. */
 type CheckedHandoff = EngineResult<ResumeLeadCheckpoint> & {
   headsUnverified?: true;
+  /** Saved by a version that checked no PR heads and did not say so. */
+  older?: boolean;
   unboundQueue?: string;
   drifted?: ResumeLeadCheckpoint;
   /** Which saved source differs now. */
@@ -742,9 +746,12 @@ export async function readLeadHandoff(
     // @sync-invariant none:local-only Preserve the stored instruction for inspection.
     const refused = engineError<ResumeLeadCheckpoint>('E_VALIDATION', conflict, {
       details: 'context-only',
-      fix: targetFix('kind' in saved ? undefined : saved.prNumber),
+      fix:
+        checked.success && checked.older
+          ? 'Read the root notes and verify the current target before saving a new checkpoint.'
+          : targetFix('kind' in saved ? undefined : saved.prNumber),
     });
-    if (!ambiguous) return refused;
+    if (!ambiguous) return { ...refused, older: checked.success && checked.older };
     return {
       ...(checked.success ? refused : { ...checked, drifted: undefined }),
       status: 'unconfirmed',
@@ -813,6 +820,13 @@ async function readCheckpointSource(
     });
   const saved = parsed.data.leadHandoff;
   const [lead, queue] = saved.sourceTaskIds;
+  // Every save since T15916 counts the root notes. 2026.12.19 did not, and checked no PR heads (T15980).
+  const older =
+    !!parsed.data.queueDigest &&
+    !parsed.data.rootNotes &&
+    !parsed.data.headsDigest &&
+    !parsed.data.headsUnverified &&
+    !('savedPrQueue' in saved && saved.savedPrQueue);
   if ('kind' in saved) {
     const source = await taskSource(projectRoot, continuation, notes, queue, manifest);
     if (
@@ -822,7 +836,7 @@ async function readCheckpointSource(
       source.identity.taskStatus === saved.taskStatus &&
       source.digest(saved) === parsed.data.queueDigest
     )
-      return engineSuccess(saved);
+      return { ...engineSuccess(saved), older };
     return {
       // @sync-invariant none:local-only Stale evidence is never a current action.
       ...engineError<ResumeLeadCheckpoint>('E_VALIDATION', 'Task checkpoint source changed.', {
@@ -855,6 +869,7 @@ async function readCheckpointSource(
       return {
         ...engineSuccess(saved),
         headsUnverified: parsed.data.headsUnverified,
+        older,
         unboundQueue: source.declaredQueue ? undefined : queue,
       };
     }
@@ -1139,11 +1154,13 @@ async function checkpointPreview(
   const checked = await readCheckpointSource(taskId, sources.notes, projectRoot, sources.manifest);
   const saved = checked.success ? checked.data : checked.drifted;
   if (!saved) return historical;
-  const handoffState = checked.headsUnverified
-    ? undefined
-    : checked.success
-      ? ('current' as const)
-      : ('drifted' as const);
+  const older = checked.success && checked.older;
+  const handoffState =
+    checked.headsUnverified || older
+      ? undefined
+      : checked.success
+        ? ('current' as const)
+        : ('drifted' as const);
   const { blockers } = saved;
   const { action } = checkpointAction(saved);
   const target =
@@ -1152,14 +1169,14 @@ async function checkpointPreview(
       : `PR #${saved.prNumber}`;
   const count = blockers.length;
   const preview = {
-    text: `${held ? 'Drifted, do not follow:' : checked.success ? 'Unverified' : 'Drifted, verify before acting:'} ${target}, ${count} blocker${count === 1 ? '' : 's'}.`,
+    text: `${held ? 'Drifted, do not follow:' : older ? 'Saved by an older version, PR heads not checked:' : checked.success ? 'Unverified' : 'Drifted, verify before acting:'} ${target}, ${count} blocker${count === 1 ? '' : 's'}.`,
     handoffState,
     // Its own field: the cause must never take a blocker's room in the text.
     ...(checked.cause && { driftCause: checked.cause }),
     lead: {
-      cli: 'cleo session board --lead',
+      cli: older ? 'cleo session board --lead --prs' : 'cleo session board --lead',
       mcp: 'cleo_session_board',
-      params: { lead: true },
+      params: { lead: true, ...(older && { prs: true }) },
     },
   } as const;
   // Charge the text and every hold together. The fixed CLI/MCP lookup
@@ -1620,6 +1637,19 @@ const observation = z.object({
     .nullable(),
 });
 
+/** AgentMBX's mark on a seat whose holder it lost sight of, while the lease stands (T16196). */
+const unverifiedSeat = z.object({
+  state: z.literal('stale'),
+  evidence: z.enum(['unknown', 'unverified']),
+  liveness: z.object({
+    state: z.literal('unknown'),
+    unverified: z.object({
+      reason: z.string().regex(/^[a-z-]{1,40}$/),
+      last_confirmed: z.string().datetime().nullable().catch(null),
+    }),
+  }),
+});
+
 /** A lease-bound wait and a private correlation key for an uncertain start. */
 export type WaitSeat = { lease: string; native: string };
 
@@ -1642,6 +1672,11 @@ export async function callerWaitIdentity(
   return own.size === 1 && id ? nativeWaitIdentity(project, id) : null;
 }
 
+/** AgentMBX lets another agent take a lost seat only in these modes, and only with a signed mode (T16193). */
+const claimMode = z.object({
+  mode: z.object({ mode: z.enum(['balanced', 'yolo']), authorized: z.literal(true) }),
+});
+
 /** The harness session behind a live lead. Compared here only: the id never leaves this module. */
 const seatHolder = z.object({
   liveness: z.object({ session: z.object({ session_id: z.string().min(1) }) }),
@@ -1656,7 +1691,9 @@ const seatHolder = z.object({
  * @param root - Project root.
  * @param expected - The declared project id.
  * @param runner - Replaces the AgentMBX CLI (tests).
- * @returns The observation, and `held`, false whenever it cannot be proven.
+ * @returns The observation, `held`, false whenever it cannot be proven, and `missing` when
+ *   AgentMBX is not installed or disabled, which is no failed read. `claimable` when the lead
+ *   mode lets another agent claim a seat that is lost.
  */
 export async function observeLeadSeat(root: string, expected: string | null, runner?: MbxRunner) {
   let raw: unknown;
@@ -1671,7 +1708,13 @@ export async function observeLeadSeat(root: string, expected: string | null, run
     incumbent.liveness.scope !== 'native' ||
     !holder.success
   )
-    return { incumbent, held: false, waitSeat: null };
+    return {
+      incumbent,
+      held: false,
+      waitSeat: null,
+      ...(raw === NOT_INSTALLED && { missing: true as const }),
+      ...(claimMode.safeParse(raw).success && { claimable: true as const }),
+    };
   // Wait evidence follows one native lease, even when the same named lead
   // restarts. Never persist the provider's raw session identifier.
   const lease = hash(
@@ -1689,10 +1732,13 @@ export async function observeLeadSeat(root: string, expected: string | null, run
     native: nativeWaitIdentity(expected, holder.data.liveness.session.session_id),
   };
   if (role === 'worker' || role === 'subagent' || (agent && agent !== incumbent.head?.agent))
-    return { incumbent, held: false, waitSeat };
+    return { incumbent, held: false, waitSeat, claimable: undefined };
   const held = (await callerWaitIdentity(expected)) === waitSeat.native;
-  return { incumbent, held, waitSeat };
+  return { incumbent, held, waitSeat, claimable: undefined };
 }
+
+/** What {@link observeLead} hands on when there is no AgentMBX to ask. */
+const NOT_INSTALLED = 'not-installed';
 
 /** Read a fresh observation only for a matching portable project. No cache or lease. */
 export async function observeLead(
@@ -1709,7 +1755,10 @@ export async function observeLead(
     const run = runnerOf(runner);
     const disabled = !runner && process.env['CLEO_AGENTMBX_DISABLE'] === '1';
     const result = await run(['lead', 'state', '--project', root, '--json'], { timeoutMs: 1500 });
-    if (result.missing) return unknown(disabled ? 'disabled' : 'unavailable');
+    if (result.missing) {
+      onState?.(NOT_INSTALLED);
+      return unknown(disabled ? 'disabled' : 'unavailable');
+    }
     if (result.exitCode !== 0) return unknown(result.exitCode === null ? 'timeout' : 'unavailable');
     const raw = JSON.parse(result.stdout);
     onState?.(raw);
@@ -1717,6 +1766,12 @@ export async function observeLead(
     if (!parsed.success) return unknown('invalid');
     const { key, epoch, state, evidence, head, liveness } = parsed.data;
     if (key !== expected) return unknown('project-mismatch');
+    // Neither proof of life nor a free seat. A lead that is truly stale has no such mark.
+    const lost = unverifiedSeat.safeParse(raw);
+    if (head && lost.success) {
+      const { reason, last_confirmed: lastConfirmed } = lost.data.liveness.unverified;
+      return { state: 'unverified' as const, reason, lastConfirmed, epoch, head };
+    }
     if (evidence === 'unverified' || (state === 'none') !== (head === null))
       return unknown('unverified');
     // A new mailbox after a restore can be empty while the same project

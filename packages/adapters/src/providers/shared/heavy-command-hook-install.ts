@@ -38,6 +38,7 @@
 import { execFileSync } from 'node:child_process';
 import {
   existsSync,
+  lstatSync,
   mkdirSync,
   readdirSync,
   readFileSync,
@@ -47,9 +48,9 @@ import {
   writeFileSync,
 } from 'node:fs';
 import { homedir, tmpdir } from 'node:os';
-import { dirname, isAbsolute, join, resolve } from 'node:path';
+import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
-import { updateJsonConfigFile } from '@cleocode/caamp';
+import { getProviderAskTool, updateJsonConfigFile } from '@cleocode/caamp';
 import type {
   CodexGlobalHookPlan,
   CodexProjectHookMigration,
@@ -173,6 +174,74 @@ export function nonDirectoryAncestor(dir: string): string | null {
     if (parent === cur) return null;
     cur = parent;
   }
+}
+
+/**
+ * A Claude Code settings write CLEO refuses because it would change something
+ * other than the project's own, writable file (T15705). Nothing is written.
+ */
+export class ClaudeSettingsRefusedError extends Error {
+  /** What the user can do about it. */
+  readonly remedy: string;
+
+  /**
+   * @param message - the path and the reason.
+   * @param remedy - what the user can do about it.
+   */
+  constructor(message: string, remedy: string) {
+    super(message);
+    this.name = 'ClaudeSettingsRefusedError';
+    this.remedy = remedy;
+  }
+}
+
+function isSymlink(path: string): boolean {
+  try {
+    return lstatSync(path).isSymbolicLink();
+  } catch {
+    return false; // Not there yet, or a file is in the way: the write reports that itself.
+  }
+}
+
+/**
+ * Refuse a project Claude settings file that a link leads outside the project,
+ * or that is read-only: CAAMP's writer follows links and replaces the file by
+ * a rename, so either would be changed. A link that stays inside the project is
+ * fine. Call it directly before each write.
+ *
+ * @param projectDir - the project root.
+ * @param relPath - the settings file, relative to the project.
+ * @returns the absolute settings path.
+ * @throws {@link ClaudeSettingsRefusedError} when CLEO must not write it.
+ */
+export function assertClaudeSettingsWritable(
+  projectDir: string,
+  relPath: string = CLAUDE_LOCAL_SETTINGS,
+): string {
+  const target = join(resolve(projectDir), relPath);
+  for (const path of [dirname(target), target]) {
+    if (!isSymlink(path)) continue;
+    let real: string | null = null;
+    try {
+      real = realpathSync.native(path);
+    } catch {
+      // A dangling link: a write would create a file wherever it points.
+    }
+    const rel = real === null ? '..' : relative(canonical(projectDir), real);
+    if (rel === '..' || rel.startsWith(`..${sep}`) || isAbsolute(rel)) {
+      throw new ClaudeSettingsRefusedError(
+        `${path} is a link to ${real === null ? 'a missing target' : `${real}, outside the project`}, so CLEO does not write through it`,
+        `replace the link ${path} with a ${path === target ? 'file' : 'directory'} of the project's own`,
+      );
+    }
+  }
+  if (existsSync(target) && (statSync(target).mode & 0o200) === 0) {
+    throw new ClaudeSettingsRefusedError(
+      `${target} is read-only, so CLEO does not replace it`,
+      `make ${target} writable (chmod u+w)`,
+    );
+  }
+  return target;
 }
 
 /** Create `dirname(target)`, or throw {@link HeavyHookPathBlockedError} when a file is in the way. */
@@ -726,6 +795,98 @@ async function syncJsonEventHook(
     return true;
   });
   return result;
+}
+
+/** The question hook written before the missing-CLI warning; recognised so an upgrade replaces it. */
+export const LEGACY_OWNER_PARK_COMMAND =
+  'cleo hook ask-enforce --provider claude-code --park >/dev/null || exit 2 # cleo-owner-park';
+
+/** With no CLI, permit only a main dialog and make the lack of recovery visible. */
+export const MISSING_OWNER_CLI =
+  'case "$CLEO_AGENT_ROLE" in worker|subagent) exit 2 ;; esac; ' +
+  `/usr/bin/grep -Eq '"agent_id"[[:space:]]*:[[:space:]]*"[^"]+' && exit 2; ` +
+  'echo "CLEO warning: cleo unavailable. Opening without saving the owner question." >&2; exit 0';
+
+/** A failed write blocks display. Never pipe a permission decision to the harness. */
+export const NATIVE_OWNER_PARK_COMMAND =
+  `command -v cleo >/dev/null 2>&1 || { ${MISSING_OWNER_CLI}; }; ` + LEGACY_OWNER_PARK_COMMAND;
+
+/** Keep diagnostics visible when an answer could not be recorded. */
+export const NATIVE_OWNER_ANSWER_COMMAND =
+  'command -v cleo >/dev/null 2>&1 && cleo hook ask-enforce --provider claude-code >/dev/null; exit 0 # cleo-owner-answer';
+
+/** Passive lifecycle notifications after the dialog never affect permissions. */
+export const NATIVE_OWNER_WAIT_COMMAND =
+  'command -v cleo >/dev/null 2>&1 && cleo hook ask-enforce --provider claude-code >/dev/null 2>&1; exit 0 # cleo-owner-wait';
+
+/** Skip even the Node launcher on ordinary Claude prompts. A marker only requests a checked read. */
+export const NATIVE_PROMPT_WAIT_COMMAND =
+  'case "$CLAUDE_CODE_SESSION_ID" in "" ) exit 0 ;; *[!a-zA-Z0-9_-]*) ;; *) [ -z "$HOME" ] || [ -f "$HOME/.cache/cleo/owner-wait/$CLAUDE_CODE_SESSION_ID" ] || exit 0 ;; esac; ' +
+  NATIVE_OWNER_WAIT_COMMAND;
+
+/**
+ * Add or refresh Claude Code's owner-question observers in a settings `hooks`
+ * map (T15705). Only CLEO's own commands are replaced.
+ *
+ * @param hooks - the settings `hooks` map, edited in place.
+ * @returns whether anything changed.
+ * @throws when an event the observers need is not an array.
+ */
+export function installQuestionObservers(hooks: Record<string, unknown>): boolean {
+  const tool = getProviderAskTool('claude-code').toolName;
+  if (!tool) return false;
+  let changed = false;
+  for (const event of [
+    'PreToolUse',
+    'PostToolUse',
+    'PostToolUseFailure',
+    'PermissionDenied',
+    'Interrupt',
+    'UserPromptSubmit',
+  ]) {
+    const matcher = event === 'Interrupt' || event === 'UserPromptSubmit' ? undefined : tool;
+    const command =
+      event === 'PreToolUse'
+        ? NATIVE_OWNER_PARK_COMMAND
+        : event === 'PostToolUse'
+          ? NATIVE_OWNER_ANSWER_COMMAND
+          : event === 'UserPromptSubmit'
+            ? NATIVE_PROMPT_WAIT_COMMAND
+            : NATIVE_OWNER_WAIT_COMMAND;
+    const entries = hooks[event];
+    let installed = false;
+    if (Array.isArray(entries)) {
+      for (const entry of entries) {
+        if (!isPlainObject(entry) || entry.matcher !== matcher || !Array.isArray(entry.hooks))
+          continue;
+        for (const item of entry.hooks) {
+          if (!isPlainObject(item)) continue;
+          if (
+            (command !== NATIVE_OWNER_WAIT_COMMAND && item.command === NATIVE_OWNER_WAIT_COMMAND) ||
+            (event === 'PreToolUse' && item.command === LEGACY_OWNER_PARK_COMMAND)
+          ) {
+            item.command = command;
+            if (event === 'PreToolUse' || event === 'PostToolUse') delete item.timeout;
+            changed = true;
+          }
+          if (item.command === command) installed = true;
+        }
+      }
+    }
+    if (installed) continue;
+    appendHookEntry(hooks, event, {
+      ...(matcher && { matcher }),
+      hooks: [
+        {
+          type: 'command',
+          command,
+          ...(event !== 'PreToolUse' && event !== 'PostToolUse' && { timeout: 5 }),
+        },
+      ],
+    });
+    changed = true;
+  }
+  return changed;
 }
 
 /** Claude Code's per-machine settings file, relative to the project. */
@@ -1383,28 +1544,29 @@ export async function syncCodexHeavyCommandHook(
  * @param projectDir - the project root.
  * @param mode - the resolved hook mode.
  * @returns what changed in `settings.local.json`.
+ * @throws {@link ClaudeSettingsRefusedError} before the first write when CLEO must not write the file.
  */
 export async function syncClaudeCodeHeavyCommandHook(
   projectDir: string,
   mode: HeavyCommandHookMode,
 ): Promise<HeavyHookSyncResult> {
   const result = await syncJsonHeavyCommandHook(
-    join(projectDir, CLAUDE_LOCAL_SETTINGS),
+    assertClaudeSettingsWritable(projectDir),
     'claude-code',
     // PreToolUse also supplies subagent identity. The hook reads the heavy mode at runtime.
     mode === 'off' ? 'rewrite' : mode,
   );
   excludeLocalSettingsFromGit(projectDir);
-  await syncJsonSubagentStartHook(join(projectDir, CLAUDE_LOCAL_SETTINGS), true);
+  await syncJsonSubagentStartHook(assertClaudeSettingsWritable(projectDir), true);
   try {
     await syncJsonHeavyCommandHook(
-      join(projectDir, '.claude', 'settings.json'),
+      assertClaudeSettingsWritable(projectDir, '.claude/settings.json'),
       'claude-code',
       'off',
     );
   } catch {
-    // Legacy cleanup only (T13124): a shared settings.json that is not valid
-    // JSON is the user's to fix, and Claude Code cannot load a hook from it
+    // Legacy cleanup only (T13124): a shared settings.json that is linked,
+    // read-only or not valid JSON is the user's to fix, and Claude Code cannot load a hook from it
     // anyway. The local install above already succeeded.
   }
   return result;

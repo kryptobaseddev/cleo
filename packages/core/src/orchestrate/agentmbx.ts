@@ -68,10 +68,18 @@ export type MbxRunner = (args: readonly string[], opts?: MbxRunOptions) => Promi
 /**
  * Outcome of an adapter call: a value, or a warning when it failed closed.
  * `receiptId` names the AgentMBX request behind an unproven release (T15648).
+ * `unverifiedHolder` is who a release read named while AgentMBX could not verify
+ * that process (`unknown`) or saw it `idle`: never proof of a holder, and never a
+ * lease to release (T16186).
  */
 export type MbxOutcome<T> =
   | { ok: true; value: T }
-  | { ok: false; warning: string; receiptId?: string };
+  | {
+      ok: false;
+      warning: string;
+      receiptId?: string;
+      unverifiedHolder?: Required<MbxSession> & { state: 'unknown' | 'idle' };
+    };
 
 /** Message kinds `agentmbx send --kind` accepts. */
 export type MbxKind = 'message' | 'request' | 'reply' | 'status' | 'decision' | 'alert' | 'task';
@@ -224,6 +232,47 @@ export interface AgentMbxClient {
   close?(): Promise<void>;
 }
 
+/** Display fields only. A CLI store snapshot does not establish daemon liveness or authorize writes. */
+export interface MbxMailboxSnapshot {
+  source: 'cli-snapshot';
+  name: string;
+  role: string | null;
+  harnessSessionId: string;
+  cleoSessionId: string | null;
+  /** All unacknowledged deliveries, including those already read. */
+  unread: number;
+  /** Deliveries not yet read. */
+  new: number;
+}
+
+/** Metadata visible to the current caller, without message bodies. */
+export interface MbxTaskThread {
+  id: string;
+  subject: string;
+  last_activity: string;
+  messages: number;
+  unread: number;
+}
+
+/** One bounded page from the AgentMBX task thread index. */
+export interface MbxTaskThreadPage {
+  threads: MbxTaskThread[];
+  next_cursor: string | null;
+}
+
+/** Session-specific reads provided by the CLI and daemon adapter. */
+export interface AgentMbxMailboxClient extends AgentMbxClient {
+  /** Read a verified harness binding without changing its identity or mailbox. */
+  mailboxSnapshot(session: Required<MbxSession>): Promise<MbxOutcome<MbxMailboxSnapshot>>;
+  /** Read only threads associated with this project and visible to this caller. */
+  taskThreads(
+    task: string,
+    project: string,
+    session: Required<MbxSession>,
+    cursor?: string,
+  ): Promise<MbxOutcome<MbxTaskThreadPage>>;
+}
+
 /** Timeout for one agentmbx call; a slow or stuck call fails open (AgentMBX Dev, 2026-12-10). */
 export const AGENTMBX_TIMEOUT_MS = 3_000;
 
@@ -342,6 +391,7 @@ export function resolveAgentMbxBin(
  */
 export const runAgentMbx: MbxRunner = (args, opts) =>
   new Promise((resolve) => {
+    const seatRead = args[0] === 'lead' && args[1] === 'state';
     const child = execFile(
       resolveAgentMbxBin(),
       [...args],
@@ -352,20 +402,21 @@ export const runAgentMbx: MbxRunner = (args, opts) =>
           args[0] === 'search' ||
           args[0] === 'status' ||
           (args[0] === 'inbox' && args[1] === '--backlog') ||
-          (args[0] === 'lead' && args[1] === 'state')
+          seatRead
             ? 'SIGKILL'
             : 'SIGTERM',
         maxBuffer: 4 * 1024 * 1024,
         env: { ...process.env, MBX_BUSY_DEADLINE_MS: String(MBX_BUSY_DEADLINE_MS) },
       },
       (err, stdout, stderr) => {
-        const code = err ? err.code : 0;
+        // A deadline can close stdout just as the child exits zero. Keep the seat retry eligible.
+        const code = err ? err.code : seatRead && child.killed ? null : 0;
         // A spawn error other than a missing binary (EACCES, ENOEXEC...) is an answer, not a
         // timeout: report 126 (cannot execute) so a send is never retried as if it timed out.
         const cannotRun = typeof code === 'string' && code !== 'ENOENT';
         resolve({
           missing: code === 'ENOENT',
-          exitCode: typeof code === 'number' ? code : cannotRun ? 126 : err ? null : 0,
+          exitCode: typeof code === 'number' ? code : cannotRun ? 126 : null,
           stdout: String(stdout),
           stderr: cannotRun && err ? String(stderr) || err.message : String(stderr),
         });
@@ -417,6 +468,94 @@ function parseIdentity(root: Record<string, unknown> | null): MbxIdentityStatus 
     role: str(identity, 'role') || null,
     unread: typeof unread === 'number' ? unread : 0,
   };
+}
+
+function isCount(value: unknown): value is number {
+  return typeof value === 'number' && Number.isSafeInteger(value) && value >= 0;
+}
+
+function mailboxSnapshot(
+  stdout: string,
+  session: Required<MbxSession>,
+): MbxOutcome<MbxMailboxSnapshot> {
+  const row = asRecord(parseJson(stdout));
+  const harness = asRecord(row?.['harness']);
+  const identity = asRecord(row?.['identity']);
+  const lease = asRecord(asRecord(row?.['registration'])?.['lease']);
+  const inbox = asRecord(row?.['inbox']);
+  const name = str(identity, 'name');
+  const unread = inbox?.['unread'];
+  const fresh = inbox?.['new'];
+  if (
+    row?.['schema'] !== 'mbx.status/v2' ||
+    row['resolved_by'] !== 'session_id' ||
+    harness?.['cli'] !== session.cli ||
+    harness['session_id'] !== session.session ||
+    row['harness_session_id'] !== session.session ||
+    identity?.['state'] !== 'bound' ||
+    !MBX_NAME.test(name) ||
+    row['mailbox'] !== name ||
+    lease?.['verified'] !== true ||
+    lease['holder_cli'] !== session.cli ||
+    lease['holder_session'] !== session.session ||
+    !isCount(unread) ||
+    !isCount(fresh) ||
+    fresh > unread
+  ) {
+    return {
+      ok: false,
+      warning: 'AgentMBX status/v2 did not verify this harness session and mailbox',
+    };
+  }
+  return {
+    ok: true,
+    value: {
+      source: 'cli-snapshot',
+      name,
+      role: str(identity, 'role') || null,
+      unread,
+      new: fresh,
+      harnessSessionId: session.session,
+      cleoSessionId: str(row, 'cleo_session_id') || null,
+    },
+  };
+}
+
+const THREAD_PAGE_LIMIT = 20;
+
+function taskThreadPage(data: unknown, task: string): MbxOutcome<MbxTaskThreadPage> {
+  const row = asRecord(data);
+  const records = row?.['threads'];
+  const next = row?.['next_cursor'];
+  const invalid = { ok: false, warning: 'Invalid AgentMBX task thread page' } as const;
+  if (
+    row?.['schema'] !== 'mbx.task-threads/v1' ||
+    row['task'] !== task ||
+    !Array.isArray(records) ||
+    records.length > THREAD_PAGE_LIMIT ||
+    !(next === null || typeof next === 'string')
+  )
+    return invalid;
+  const threads: MbxTaskThread[] = [];
+  for (const entry of records) {
+    const thread = asRecord(entry);
+    const id = str(thread, 'id');
+    const subject = thread?.['subject'];
+    const last_activity = str(thread, 'last_activity');
+    const messages = thread?.['messages'];
+    const unread = thread?.['unread'];
+    if (
+      !id ||
+      !last_activity ||
+      typeof subject !== 'string' ||
+      !isCount(messages) ||
+      !isCount(unread) ||
+      unread > messages
+    )
+      return invalid;
+    threads.push({ id, subject, last_activity, messages, unread });
+  }
+  return { ok: true, value: { threads, next_cursor: next } };
 }
 
 /** Runner used when `CLEO_AGENTMBX_DISABLE=1`: behaves as if agentmbx is absent. */
@@ -527,7 +666,7 @@ function createDuplicateSenderGuard(): () => Promise<MbxOutcome<never> | null> {
 export function createAgentMbxClient(
   runner?: MbxRunner,
   rpcClient?: MbxRpcClient | null,
-): AgentMbxClient {
+): AgentMbxMailboxClient {
   const duplicateSender = createDuplicateSenderGuard();
   const useDefaultRpc =
     rpcClient === undefined && runner === undefined && process.env['CLEO_AGENTMBX_DISABLE'] !== '1';
@@ -995,6 +1134,54 @@ export function createAgentMbxClient(
         return { ok: true, value: 'refused' };
       return { ok: false, warning: `AgentMBX receipt ${receiptId} proves neither outcome` };
     },
+    async mailboxSnapshot(session) {
+      if (!session.cli.trim() || !session.session.trim()) {
+        return { ok: false, warning: 'AgentMBX display requires an explicit harness and session' };
+      }
+      // Revision 5 RPC status returns v1. Only the explicit CLI schema has the lease and both session ids.
+      const r = await call([
+        'status',
+        ...sessionArgs(session),
+        '--json',
+        '--schema',
+        'mbx.status/v2',
+      ]);
+      return r.ok ? mailboxSnapshot(r.value, session) : r;
+    },
+    async taskThreads(task, project, session, cursor) {
+      if (
+        !project.trim() ||
+        !session.cli.trim() ||
+        !session.session.trim() ||
+        !/^T[0-9]{1,10}$/.test(task)
+      ) {
+        return {
+          ok: false,
+          warning: 'AgentMBX task threads require a task, project and harness session',
+        };
+      }
+      const request: MbxRpcCall = {
+        verb: 'task.threads',
+        args: { ...sessionRpcArgs(session), project, task, limit: THREAD_PAGE_LIMIT, cursor },
+      };
+      try {
+        const rpc = await resolveRpc();
+        const { supportsMbxTaskThreads } = await import('./agentmbx-rpc.js');
+        if (!rpc || !(await supportsMbxTaskThreads(rpc))) {
+          return {
+            ok: false,
+            warning: 'AgentMBX task.threads v1 unavailable. Check the daemon and its RPC revision.',
+          };
+        }
+        const result = await rpc.call(request);
+        return result.ok ? taskThreadPage(result.data, task) : rpcWarning(request, result);
+      } catch {
+        return {
+          ok: false,
+          warning: 'AgentMBX task thread read failed. Check the daemon connection.',
+        };
+      }
+    },
     async status(session) {
       const r = await call(
         ['status', ...sessionArgs(session), '--json', '--schema', 'mbx.status/v1'],
@@ -1058,14 +1245,28 @@ export function createAgentMbxClient(
       const holder = asRecord(row['holder']);
       const cli = str(holder, 'cli');
       const session = str(holder, 'session_id');
-      if (
-        row['state'] !== 'held' ||
-        !cli ||
-        !session ||
-        cli !== cli.trim() ||
-        session !== session.trim()
-      )
-        return invalid;
+      if (!cli || !session || cli !== cli.trim() || session !== session.trim()) return invalid;
+      const inProject = (): boolean => {
+        try {
+          return (
+            inventory?.['project'] === project || inventory?.['project'] === realpathSync(project)
+          );
+        } catch {
+          return false;
+        }
+      };
+      if (row['state'] !== 'held') {
+        // A sandbox hides the holder's process (`unknown`), or its shared process was quiet (`idle`).
+        const { state, claimable } = row;
+        return release &&
+          ((state === 'unknown' && claimable === false) ||
+            (state === 'idle' && claimable === true)) &&
+          rows.length === 1 &&
+          inventory?.['release_proof'] === null &&
+          inProject()
+          ? { ...invalid, unverifiedHolder: { cli, session, state } }
+          : invalid;
+      }
       if (release) {
         const issued = asRecord(inventory?.['release_proof']);
         const proof = {
@@ -1079,15 +1280,7 @@ export function createAgentMbxClient(
             warning:
               'AgentMBX could not prove the original mailbox generation and seat epoch. Keep the holder.',
           };
-        try {
-          if (
-            inventory?.['project'] !== project &&
-            inventory?.['project'] !== realpathSync(project)
-          )
-            return invalid;
-        } catch {
-          return invalid;
-        }
+        if (!inProject()) return invalid;
         return { ok: true, value: { cli, session, releaseProof: proof } };
       }
       return { ok: true, value: { cli, session } };
@@ -1129,16 +1322,29 @@ export function harnessOfMbxCli(cli: string): string {
  *
  * @param runner - Process runner (default {@link runAgentMbx}, absent when
  *   `CLEO_AGENTMBX_DISABLE=1`).
- * @returns The mailboxes, or a warning; never throws.
+ * @returns The mailboxes, or a warning with its cause; never throws.
  */
-export async function listLiveMailboxes(runner?: MbxRunner): Promise<MbxOutcome<MbxLiveMailbox[]>> {
-  const r = await runnerOf(runner)(['identity', 'list', '--all', '--json']);
-  if (r.missing) return { ok: false, warning: 'agentmbx is not installed (not on PATH)' };
+export async function listLiveMailboxes(
+  runner?: MbxRunner,
+): Promise<
+  | { ok: true; value: MbxLiveMailbox[] }
+  | { ok: false; warning: string; cause: 'missing' | 'timeout' | 'failed' }
+> {
+  const r = await runnerOf(runner)(['identity', 'list', '--all', '--json'], {
+    timeoutMs: AGENTMBX_LOCAL_READ_TIMEOUT_MS,
+  });
+  if (r.missing)
+    return { ok: false, cause: 'missing', warning: 'agentmbx is not installed (not on PATH)' };
   if (r.exitCode !== 0) {
-    return { ok: false, warning: `agentmbx identity list failed (exit ${r.exitCode ?? 'killed'})` };
+    return {
+      ok: false,
+      cause: r.exitCode === null ? 'timeout' : 'failed',
+      warning: `agentmbx identity list failed (exit ${r.exitCode ?? 'killed'})`,
+    };
   }
   const rows = asRecord(parseJson(r.stdout))?.['identities'];
-  if (!Array.isArray(rows)) return { ok: false, warning: 'agentmbx identity list: no identities' };
+  if (!Array.isArray(rows))
+    return { ok: false, cause: 'failed', warning: 'agentmbx identity list: no identities' };
   const value: MbxLiveMailbox[] = [];
   for (const row of rows.map(asRecord)) {
     const state = row?.['state'];
@@ -1152,6 +1358,45 @@ export async function listLiveMailboxes(runner?: MbxRunner): Promise<MbxOutcome<
       harness: harnessOfMbxCli(cli),
       status: state === 'held' ? 'online' : 'idle',
     });
+  }
+  return { ok: true, value };
+}
+
+/**
+ * The mailboxes of a project that a provider session holds now (T16276). The session ids are for a
+ * comparison only: never print or store them.
+ *
+ * @param projectRoot - The project directory.
+ * @param runner - Process runner (default {@link runAgentMbx}).
+ * @returns Name, harness CLI, provider session and process of each holder; none when AgentMBX is
+ *   absent or disabled. A warning when it is there and its answer failed or is incomplete: a holder
+ *   may be missing from it.
+ */
+export async function listMailboxHolders(
+  projectRoot: string,
+  runner?: MbxRunner,
+): Promise<MbxOutcome<Array<Required<MbxSession> & { name: string; pid?: number }>>> {
+  const args = ['identity', 'list', '--project', resolve(projectRoot), '--json'];
+  const r = await runnerOf(runner)(args);
+  if (r.missing) return { ok: true, value: [] };
+  if (r.exitCode !== 0)
+    return { ok: false, warning: `agentmbx identity list failed (exit ${r.exitCode ?? 'killed'})` };
+  const incomplete = { ok: false, warning: 'agentmbx identity list: incomplete answer' } as const;
+  const rows = asRecord(parseJson(r.stdout))?.['identities'];
+  if (!Array.isArray(rows)) return incomplete;
+  const value: Array<Required<MbxSession> & { name: string; pid?: number }> = [];
+  for (const row of rows.map(asRecord)) {
+    const holder = asRecord(row?.['holder']);
+    const [name, cli, session, pid] = [
+      str(row, 'name'),
+      str(holder, 'cli'),
+      str(holder, 'session_id'),
+      holder?.['pid'],
+    ];
+    if (row?.['registered'] === false || row?.['retired'] === true) continue;
+    if (name && row?.['state'] === 'available') continue;
+    if (!name || !str(row, 'state') || !cli || !session) return incomplete;
+    value.push({ name, cli, session, ...(typeof pid === 'number' && pid > 0 && { pid }) });
   }
   return { ok: true, value };
 }
@@ -1861,7 +2106,7 @@ export const MBX_CLEO_LOGIN_MIN_VERSION = '0.5.66';
 /** Timeout of `agentmbx login --from-cleo`: it calls agentmbx-cloud and enrols the host. */
 export const AGENTMBX_CLEO_LOGIN_TIMEOUT_MS = 30_000;
 
-/** Timeout of the local AgentMBX reads below (host key, fleet cache). */
+/** Timeout of the larger local AgentMBX reads (host key, fleet cache, mailbox list). */
 export const AGENTMBX_LOCAL_READ_TIMEOUT_MS = 10_000;
 
 /** `agentmbx login --from-cleo` exit codes. */

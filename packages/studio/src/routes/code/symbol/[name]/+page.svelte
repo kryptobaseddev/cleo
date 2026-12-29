@@ -12,6 +12,7 @@
 -->
 <script lang="ts">
   import type { PageData } from './$types';
+  import { page } from '$app/state';
   import { goto } from '$app/navigation';
 
   import CosmosRenderer from '$lib/graph/renderers/CosmosRenderer.svelte';
@@ -138,7 +139,7 @@
 
   function onNodeClick(node: GraphNode): void {
     if (node.id !== data.center?.id) {
-      void goto(`/code/symbol/${encodeURIComponent(node.label)}`);
+      void goto(`/code/symbol/${encodeURIComponent(node.id)}`);
     }
   }
 
@@ -177,8 +178,12 @@
     <Breadcrumb items={breadcrumbs} />
     <div class="title-row">
       <div>
-        <span class="eyebrow">NEXUS · Ego</span>
+        <span class="eyebrow">Brain · Code</span>
         <h1 id="symbol-title" class="sym-title">{data.symbolName}</h1>
+        <nav aria-label="Related knowledge">
+          <a href={'/brain/search?q=' + encodeURIComponent(data.symbolName)}>Find memories</a>
+          <a href={'/docs?' + new URLSearchParams({ q: data.symbolName, project: page.data.activeProjectId ?? '' })}>Find Docs and Pages</a>
+        </nav>
         <p class="subtitle">
           {#if data.center}
             <span class="kind-badge">{data.center.kind}</span>
@@ -296,7 +301,7 @@
                 <ul class="chip-list">
                   {#each callerNodes as node (node.id)}
                     <li>
-                      <a href={`/code/symbol/${encodeURIComponent(node.label)}`} class="chip chip-caller">
+                      <a href={`/code/symbol/${encodeURIComponent(node.id)}`} class="chip chip-caller">
                         <span class="chip-label">{node.label}</span>
                         <span class="chip-kind">{node.kind}</span>
                       </a>
@@ -315,7 +320,7 @@
                 <ul class="chip-list">
                   {#each calleeNodes as node (node.id)}
                     <li>
-                      <a href={`/code/symbol/${encodeURIComponent(node.label)}`} class="chip chip-callee">
+                      <a href={`/code/symbol/${encodeURIComponent(node.id)}`} class="chip chip-callee">
                         <span class="chip-label">{node.label}</span>
                         <span class="chip-kind">{node.kind}</span>
                       </a>

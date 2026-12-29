@@ -11,6 +11,7 @@
 
 import type { HeavyCommandHookMode } from '../heavy-command-hook.js';
 import type { LeanConfig } from '../lean.js';
+import type { MemoryBackendName } from '../memory/backend.js';
 import type { ModelTransport } from '../operations/llm.js';
 import type { OrchestrateOrcaConfig } from '../orca-execution.js';
 import type { ProjectWorkerPolicy } from './worker-policy.js';
@@ -49,6 +50,12 @@ export interface BackupConfig {
    * unset or 0: five times the live store's size.
    */
   maxBytes?: number;
+  /**
+   * An automatic copy (session end, after a write) is skipped while a verified
+   * copy younger than this many minutes exists (T16331). Default 60; 0 turns
+   * the rule off. Copies before a risky step or by hand are always made.
+   */
+  autoMinAgeMinutes?: number;
 }
 
 /** Hierarchy enforcement profile preset. */
@@ -427,6 +434,13 @@ export interface BrainConfig {
    * @defaultValue { maxPerRun: 500 }
    */
   sweeper?: BrainSweeperConfig;
+  /**
+   * Second memory backend for the AKB pilot (T16115). Read it with core's
+   * `readMemoryBackendSetting`, which checks the value.
+   *
+   * @defaultValue 'sqlite'
+   */
+  backend?: MemoryBackendName;
 }
 
 /**
@@ -1184,6 +1198,21 @@ export interface CleoConfig {
    * @defaultValue undefined (level `full`)
    */
   lean?: LeanConfig;
+  /**
+   * Worktree settings (T16296).
+   *
+   * @defaultValue undefined (proven-safe worktrees are removed automatically)
+   */
+  worktree?: {
+    /**
+     * Keep every worktree and branch until someone runs `cleo worktree destroy`: the daily
+     * census, the cleanup after a merge, task completion and the daemon only report. Set in
+     * the project or the global config; either one holds.
+     *
+     * @defaultValue false
+     */
+    holdRemoval?: boolean;
+  };
   /** Configuration schema version string. */
   version: string;
   /** Output formatting preferences. */

@@ -9,9 +9,12 @@
 import { constants as fsConstants } from 'node:fs';
 import { access, readFile } from 'node:fs/promises';
 import type { AdminImportParams, Task, TaskPriority, TaskStatus } from '@cleocode/contracts';
+import { TERMINAL_TASK_STATUSES } from '@cleocode/contracts/status-registry.js';
 import { allocateNextTaskId } from '../sequence/index.js';
+import type { TransactionAccessor } from '../store/data-accessor.js';
 import { getTaskAccessor } from '../store/data-accessor.js';
 import { queryTasksIncludingArchived } from '../store/import-remap.js';
+import { runAsReopen } from '../store/sync/write-actor.js';
 
 type DuplicateStrategy = 'skip' | 'overwrite' | 'rename';
 
@@ -157,7 +160,7 @@ export async function importTasks(
   // Only the 'overwrite' duplicate strategy may replace a stored task; every
   // other imported task is new and must not overwrite on an id collision. One
   // transaction: a collision leaves nothing half-imported (T12724).
-  await accessor.transaction(async (tx) => {
+  const writeAll = async (tx: TransactionAccessor): Promise<void> => {
     for (const task of imported) {
       // An overwrite keeps the identity of the same task (same birth) and
       // re-keys a different one, or is refused once shared; a new task's uid
@@ -167,7 +170,13 @@ export async function importTasks(
         await tx.clearTaskIdentity?.(task.id);
       } else await tx.insertNewTask(task, { origin: 'imported' });
     }
-  });
+  };
+  // T16357: sync keeps a reopen only under its own name.
+  const open = new Set(
+    imported.filter((t) => !TERMINAL_TASK_STATUSES.has(t.status)).map((t) => t.id),
+  );
+  const reopened = storedTasks.filter((t) => open.has(t.id)).map((t) => t.status);
+  await runAsReopen(reopened, () => accessor.transaction(writeAll));
 
   return {
     imported: imported.length,

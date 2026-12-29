@@ -177,6 +177,11 @@ const disableCommand = defineCommand({
       required: false,
     },
     scope: { type: 'string', description: "Which store: 'project' (default) or 'global'" },
+    reason: {
+      type: 'string',
+      description:
+        'Why, recorded with who and when; cloud status, cloud verify and doctor sync-journal show it',
+    },
     json: { type: 'boolean', description: 'Output as JSON envelope' },
   },
   async run({ args }) {

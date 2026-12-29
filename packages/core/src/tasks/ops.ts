@@ -332,6 +332,9 @@ export declare const tasksCoreOps: {
   readonly list: TaskCoreOperation<'list'>;
   readonly find: TaskCoreOperation<'find'>;
   readonly tree: TaskCoreOperation<'tree'>;
+  readonly rollup: TaskCoreOperation<'rollup'>;
+  readonly frontier: TaskCoreOperation<'frontier'>;
+  readonly 'completion.evaluate': TaskCoreOperation<'completion.evaluate'>;
   readonly blockers: TaskCoreOperation<'blockers'>;
   readonly depends: TaskCoreOperation<'depends'>;
   readonly slice: TaskCoreOperation<'slice'>;

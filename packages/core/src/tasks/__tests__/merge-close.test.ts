@@ -1062,6 +1062,30 @@ describe('sweep closes the tasks a merged PR names (T14101)', () => {
     expect(existsSync(join(root, '.cleo', 'merge-sweep.json'))).toBe(true);
   });
 
+  it('T15876: closes beside another agent’s active session, and not as that session', async () => {
+    const id = await seedTask(['only criterion']);
+    const { createSession } = await import('../../store/session-store.js');
+    await createSession(
+      {
+        id: 'ses_20260101000000_aaaaaa',
+        name: 'lead',
+        status: 'active',
+        scope: { type: 'global' },
+        taskWork: { taskId: null, setAt: null },
+        startedAt: new Date().toISOString(),
+        agentHandle: 'lead',
+      },
+      root,
+    );
+    const { deps, calls } = fakeDeps([pr(10, `Closes: ${id} AC1`)]);
+    const result = await sweepMergedClosures(root, { force: true }, deps);
+    expect(result.closed).toEqual([id]);
+    expect(calls.complete).toEqual([id]);
+    const rows = await mergeRows(id);
+    expect(rows).toHaveLength(1);
+    expect(JSON.stringify(rows)).not.toContain('ses_20260101000000_aaaaaa');
+  });
+
   it('T14696: a flake stand-in closes through applyDirective, and the closed reason names the proving PR', async () => {
     const id = await seedTask(['first criterion']);
     const merge = 'a'.repeat(40);
@@ -4295,5 +4319,139 @@ describe('the sweep proves a typed test gate from a merged CI results artifact (
     expect(waitingOn(swept)).toBe(
       "typed gate CI-1 not run (typed gates not proven by CI: downloading run 9's test results failed (HTTP 410: artifact expired))",
     );
+  });
+});
+
+describe('a PR that landed inside a joint branch closes on the joint PR (T16335)', () => {
+  const draftOnly: GhPrViewPayload['statusCheckRollup'] = [
+    {
+      name: 'CI (draft, lint only)',
+      workflowName: 'CI',
+      conclusion: 'SUCCESS',
+      status: 'COMPLETED',
+    },
+  ];
+
+  /** Member #50 with its `own` checks (default: only a draft run), landed by joint PR #60 with `rollup`. */
+  async function sweepMember(
+    rollup: GhPrViewPayload['statusCheckRollup'],
+    change: Partial<MergeCloseDeps> = {},
+    own: GhPrViewPayload['statusCheckRollup'] = draftOnly,
+  ) {
+    const id = await seedTask(['only criterion']);
+    const member = pr(50, `Closes: ${id} AC1`, own);
+    const joint = pr(60, 'train of #50', rollup);
+    const { deps, calls } = fakeDeps([member]);
+    const proofShas: string[] = [];
+    writeFileSync(
+      join(root, '.cleo', 'project-context.json'),
+      JSON.stringify({ evidence: { ciSatisfies: true } }),
+    );
+    const result = await sweepMergedClosures(
+      root,
+      { force: true },
+      {
+        ...deps,
+        viewPr: async (_root, n) => (n === 60 ? joint : n === 50 ? member : null),
+        typedGateCiProof: async (_store, _root, _task, sha) => {
+          proofShas.push(sha);
+          return { proven: new Map<string, string>(), problems: [] };
+        },
+        jointLanding: async () => ({
+          ok: true,
+          landing: {
+            number: 60,
+            headRefName: 'train/x',
+            baseRefName: 'main',
+            state: 'MERGED',
+            headRefOid: joint.headRefOid,
+            mergeCommitSha: joint.mergeCommitSha ?? '',
+            body: '',
+          },
+          files: ['a.ts'],
+          deleted: [],
+        }),
+        ...change,
+      },
+    );
+    return { id, member, joint, result, calls, proofShas };
+  }
+
+  it.each([
+    ['only a draft run', draftOnly],
+    ['its own green run', green],
+  ])('a member with %s closes on its verdicts and the green joint run, and the record names both PRs', async (_what, own) => {
+    const { id, joint, result, calls, proofShas } = await sweepMember(green, {}, own);
+    expect(result.closed).toEqual([id]);
+    expect(result.prs[0]?.outcomes[0]?.reason).toMatch(/CI from joint PR #60/);
+    expect(calls.record).toEqual([{ taskId: id, prNumber: 50, acs: ['AC1'], dryRun: false }]);
+    expect(proofShas).toEqual([joint.mergeCommitSha]);
+    const [row] = await mergeRows(id);
+    expect(JSON.parse(row?.detailsJson ?? '{}')).toMatchObject({
+      prNumber: 50,
+      jointPr: 60,
+      jointMergeSha: joint.mergeCommitSha,
+    });
+  });
+
+  it.each([
+    ['red', red],
+    ['a green draft run only', draftOnly],
+  ])('refuses when the joint PR is %s', async (_what, rollup) => {
+    const { result, calls } = await sweepMember(rollup);
+    expect(result.closed).toEqual([]);
+    expect(result.refused[0]?.reason).toMatch(/joint PR #60's required checks were not green/);
+    expect(calls.record).toHaveLength(0);
+  });
+
+  it('refuses a member with its own green run when the joint branch undid part of its change', async () => {
+    const { result, calls } = await sweepMember(
+      green,
+      {
+        jointLanding: async () => ({
+          ok: false,
+          codeName: 'E_EVIDENCE_CONTENT_MISMATCH',
+          reason: 'the merge undid a.ts',
+        }),
+      },
+      green,
+    );
+    expect(result.closed).toEqual([]);
+    expect(result.refused[0]?.reason).toBe('the merge undid a.ts');
+    expect(calls.record).toHaveLength(0);
+  });
+
+  it('a verdict on an older head of the member still closes nothing', async () => {
+    const { result, calls } = await sweepMember(green, {
+      reviewVerdicts: async (_store, taskId) => [verdict(taskId, 50, 'AC1', 'f'.repeat(40), 'met')],
+    });
+    expect(result.closed).toEqual([]);
+    expect(waitingOn(result)).toMatch(/AC1: no verdict on head/);
+    expect(calls.record).toHaveLength(0);
+  });
+
+  it('refuses on a failed git proof, and waits when the proof could not be read', async () => {
+    const mismatch = await sweepMember(green, {
+      jointLanding: async () => ({
+        ok: false,
+        codeName: 'E_EVIDENCE_CONTENT_MISMATCH',
+        reason: 'not a merged parent',
+      }),
+    });
+    expect(mismatch.result.refused[0]?.reason).toMatch(/not a merged parent/);
+    const unread = await sweepMember(green, {
+      jointLanding: async () => ({
+        ok: false,
+        codeName: 'E_EVIDENCE_TOOL_FAILED',
+        reason: 'gh timed out',
+      }),
+    });
+    expect(waitingOn(unread.result)).toMatch(/gh timed out/);
+  });
+
+  it('a PR that landed directly on a green draft run alone is refused', async () => {
+    const { result } = await sweepMember(green, { jointLanding: async () => null });
+    expect(result.closed).toEqual([]);
+    expect(result.refused[0]?.reason).toMatch(/not green/);
   });
 });

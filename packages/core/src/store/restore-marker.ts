@@ -28,12 +28,14 @@ import {
   readSync,
   renameSync,
   rmSync,
+  statSync,
   writeFileSync,
   writeSync,
 } from 'node:fs';
 import { hostname } from 'node:os';
-import { dirname } from 'node:path';
+import { dirname, join } from 'node:path';
 import type {
+  StoreDamageNotice,
   StoreRestoreIntent,
   StoreRestoreIntentMarker,
 } from '@cleocode/contracts/db-recovery.js';
@@ -159,16 +161,42 @@ export function restoreMarkerBlocks(dbPath: string): boolean {
  * @param dbPath - The store file.
  * @param open - Opens it.
  * @returns The open handle.
- * @throws {CleoError} `E_STORE_RESTORING` when the restore outlasts the wait.
+ * @throws {CleoError} `E_STORE_RESTORING` when the restore outlasts the wait; `E_DB_CORRUPT`
+ *   when opening would delete the store's WAL ({@link assertStoreKeepsWal}).
  * @task T13258
  */
 export function openUnlessRestoring<T extends { close(): void }>(dbPath: string, open: () => T): T {
   for (;;) {
     assertStoreNotRestoring(dbPath);
+    assertStoreKeepsWal(dbPath);
     const db = open();
     if (!restoreMarkerBlocks(dbPath)) return db;
     db.close();
   }
+}
+
+/**
+ * Refuse to open a store file emptied to zero bytes beside a WAL with content. SQLite deletes
+ * that WAL when it opens the pair, read-only too, and with it commits no other file holds
+ * (T15933). Raw openers of a live store that bypass {@link openUnlessRestoring} call this first.
+ *
+ * @param dbPath - The store file about to be opened.
+ * @throws {CleoError} `E_DB_CORRUPT` naming the recovery command; nothing is opened.
+ * @task T15933
+ */
+export function assertStoreKeepsWal(dbPath: string): void {
+  if (statSync(dbPath, { throwIfNoEntry: false })?.size !== 0) return;
+  if (!statSync(`${dbPath}-wal`, { throwIfNoEntry: false })?.size) return;
+  // Another process may be creating the store: SQLite fills the main file before its WAL.
+  if (statSync(dbPath, { throwIfNoEntry: false })?.size !== 0) return;
+  // @sync-invariant none:local-only a damaged local store is not opened; nothing is written
+  throw (
+    heldStoreDamage(dbPath) ??
+    storeCorruptError(
+      dbPath,
+      new Error('the store file is empty (0 bytes) but its WAL still holds changes'),
+    )
+  );
 }
 
 /** Block this thread for `ms` (an open is synchronous here). */
@@ -352,12 +380,51 @@ export function writeRestoreMarker(dbPath: string, kind: RestoreMarker['kind']):
 
 /** A corruption error always names the single supported recovery command. */
 export function storeCorruptError(target: string, cause: Error): CleoError {
+  if (cause instanceof CleoError && cause.codeName === 'E_DB_CORRUPT') return cause;
   // @sync-invariant none:local-only refused local file recovery; no replicated row was written
   return new CleoError(ExitCode.FILE_ERROR, `E_DB_CORRUPT: ${target}: ${cause.message}`, {
     codeName: 'E_DB_CORRUPT',
     fix: 'cleo doctor repair-store',
     cause,
   });
+}
+
+/** How long one finding of a held damaged store answers every open in this process. */
+const HELD_DAMAGE_MS = 10_000;
+
+/** Damaged stores another process held open, as this process last found them. */
+const _heldDamage = new Map<string, { error: CleoError; until: number }>();
+
+/**
+ * The error for a damaged store that another process still has open: it cannot be repaired
+ * yet, so it names the holder and what to close before the recovery command (T15933).
+ * Later opens in the same command reuse it ({@link heldStoreDamage}) instead of probing again.
+ *
+ * @param target - Canonical path of the store.
+ * @param damage - What SQLite or the inspection reported.
+ * @param inUse - The E_STORE_IN_USE refusal naming the holder.
+ */
+export function storeHeldDamagedError(target: string, damage: Error, inUse: CleoError): CleoError {
+  // @sync-invariant none:local-only refused local file recovery; no replicated row was written
+  const error = new CleoError(
+    ExitCode.FILE_ERROR,
+    `E_DB_CORRUPT: ${target}: the store is damaged (${damage.message}) and cannot be repaired until no other process has it open. ${inUse.message.replace('E_STORE_IN_USE: ', '')}`,
+    {
+      codeName: 'E_DB_CORRUPT',
+      fix: `${inUse.fix} Then run: cleo doctor repair-store`,
+      cause: inUse,
+    },
+  );
+  _heldDamage.set(target, { error, until: Date.now() + HELD_DAMAGE_MS });
+  return error;
+}
+
+/** The held-and-damaged finding for a store that still answers opens in this process. */
+export function heldStoreDamage(target: string): CleoError | undefined {
+  const held = _heldDamage.get(target);
+  if (held && Date.now() < held.until) return held.error;
+  _heldDamage.delete(target);
+  return;
 }
 
 /** Recognize native corruption and corruption wrapped by a domain opener. */
@@ -367,6 +434,74 @@ export function isStoreCorruption(error: Error): boolean {
     ('errcode' in error && typeof error.errcode === 'number' && (error.errcode & 255) === 11) ||
     (error.cause instanceof Error && isStoreCorruption(error.cause))
   );
+}
+
+/** Identity of a store's data files; changes with any write or replacement. */
+function storeSignature(target: string): string {
+  return ['', '-wal']
+    .map((suffix) => {
+      const stat = statSync(target + suffix, { throwIfNoEntry: false });
+      return stat?.size ? `${stat.ino}:${stat.size}:${stat.mtimeMs}` : '';
+    })
+    .join('|');
+}
+
+/** Replace the damage notice beside a store ({@link StoreDamageNotice}). */
+export function writeStoreDamageNotice(
+  notice: Pick<StoreDamageNotice, 'target' | 'state' | 'message' | 'quarantineDir'>,
+): void {
+  const file = `${notice.target}.damage.json`;
+  const temporary = `${notice.target}.damage.${process.pid}.json`;
+  const full: StoreDamageNotice = {
+    version: 1,
+    ...notice,
+    at: new Date().toISOString(),
+    signature: storeSignature(notice.target),
+  };
+  writeFileSync(temporary, `${JSON.stringify(full, null, 2)}\n`, { mode: 0o600 });
+  renameSync(temporary, file);
+}
+
+/**
+ * The notice that still applies to a store: an unacknowledged possible loss, or a stop
+ * whose damaged files have not changed since. Costs one `existsSync` on a sound store.
+ */
+export function readStoreDamageNotice(target: string): StoreDamageNotice | undefined {
+  const file = `${target}.damage.json`;
+  if (!existsSync(file)) return;
+  try {
+    const notice = JSON.parse(readFileSync(file, 'utf8')) as StoreDamageNotice;
+    if (notice.version !== 1 || notice.target !== target) return;
+    if (notice.state === 'possible-loss') return notice;
+    return notice.state === 'stopped' && notice.signature === storeSignature(target)
+      ? notice
+      : undefined;
+  } catch {
+    return;
+  }
+}
+
+/**
+ * Acknowledge a repair's possible loss: the notice moves beside the damaged original,
+ * naming who acknowledged it and when. The original stays.
+ *
+ * @returns The acknowledged notice, or undefined when the store has none.
+ */
+export function acknowledgeStoreLoss(target: string, by: string): StoreDamageNotice | undefined {
+  const notice = readStoreDamageNotice(target);
+  if (notice?.state !== 'possible-loss') return;
+  const acknowledged = {
+    ...notice,
+    acknowledgedBy: by,
+    acknowledgedAt: new Date().toISOString(),
+  };
+  writeFileSync(
+    join(notice.quarantineDir, 'acknowledged-loss.json'),
+    `${JSON.stringify(acknowledged, null, 2)}\n`,
+    { mode: 0o600 },
+  );
+  rmSync(`${target}.damage.json`, { force: true });
+  return acknowledged;
 }
 
 /** Read a validated rollback marker; malformed metadata grants no recovery authority. */

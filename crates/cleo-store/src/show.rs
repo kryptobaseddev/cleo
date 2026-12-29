@@ -285,7 +285,7 @@ pub fn execute_show_with_all_hooks<FEnv, FAncestor, FAfterRead>(
 ) -> Result<ShowResponse, StoreError>
 where
     FEnv: Fn(&str) -> Option<String>,
-    FAncestor: Fn() -> AncestorKind,
+    FAncestor: Fn(bool) -> AncestorKind,
     FAfterRead: FnOnce(),
 {
     if get_env("CLEO_FORMAT").as_deref() == Some("human") {
@@ -332,6 +332,11 @@ where
         store.verify_unchanged()?;
         return Ok(response);
     };
+
+    // Node warns that another task had this number too (T16060).
+    if has_held_task_insert(conn)? || was_renumbered(conn, &task_id)? {
+        return Err(StoreError::Unsupported("sync-number-collision"));
+    }
 
     let depends = load_dependencies(conn, &task_id)?;
     let relates = load_relations(conn, &task_id)?;
@@ -529,6 +534,28 @@ fn has_held_task_insert(conn: &Connection) -> Result<bool, StoreError> {
         )
         .optional()?;
     Ok(held.is_some())
+}
+
+/// Whether a sync gave a task that was `task_id` a new number (T16060).
+fn was_renumbered(conn: &Connection, task_id: &str) -> Result<bool, StoreError> {
+    let table_exists: Option<i64> = conn
+        .query_row(
+            "SELECT 1 FROM main.sqlite_master WHERE type = 'table' AND name = 'tasks_display_id_aliases' LIMIT 1",
+            [],
+            |r| r.get(0),
+        )
+        .optional()?;
+    if table_exists.is_none() {
+        return Ok(false);
+    }
+    let renumbered: Option<i64> = conn
+        .query_row(
+            "SELECT 1 FROM main.tasks_display_id_aliases WHERE entity_table = 'tasks_tasks' AND reason = 'collision-remint' AND display_id = ?1 LIMIT 1",
+            [task_id],
+            |r| r.get(0),
+        )
+        .optional()?;
+    Ok(renumbered.is_some())
 }
 
 fn load_task_row(conn: &Connection, task_id: &str) -> Result<Option<TaskRow>, StoreError> {

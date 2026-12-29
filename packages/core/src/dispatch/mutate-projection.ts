@@ -314,7 +314,9 @@ export const MUTATE_PROJECTION_PLANS: Readonly<Record<string, MutateProjectionPl
         const status = (task as Record<string, unknown>)['status'];
         if (typeof status === 'string') envelope['status'] = status;
       }
-      return envelope;
+      // T15717: a STOP or HOLD this save retired comes before anything else it reports.
+      const { retiredHolds } = data;
+      return Array.isArray(retiredHolds) ? { retiredHolds, ...envelope } : envelope;
     },
   },
   'tasks.complete': {

@@ -55,6 +55,7 @@ import { truncateString } from '../render/helpers.js';
 import { atomicWrite, safeReadFile } from '../store/atomic.js';
 import type { DataAccessor } from '../store/data-accessor.js';
 import { getTaskAccessor } from '../store/data-accessor.js';
+import { failOnLeaseRefusal } from '../store/writer-lease.js';
 import {
   getReadinessDependencyBlockers,
   loadReadinessDependencyLookup,
@@ -442,7 +443,9 @@ async function recoveryInventory(root: string, accessor: DataAccessor, window?: 
   );
   for (const { handoff, session } of window?.rows ?? []) {
     if (handoff && 'orphan' in handoff && handoff.orphan && session.endedAt) {
-      latest = Math.max(latest, Date.parse(session.endedAt) || 0);
+      // T16277: an orphan with a recovered note ends when the note was given, before it was closed.
+      const { closedAt }: { closedAt?: string } = handoff.orphan;
+      latest = Math.max(latest, Date.parse(session.endedAt) || 0, Date.parse(closedAt ?? '') || 0);
     }
   }
   const current = [];
@@ -479,11 +482,21 @@ async function recoveryInventory(root: string, accessor: DataAccessor, window?: 
  * Compute the complete session briefing.
  * Normalized Core signature: (projectRoot, params) → Result.
  * Aggregates data from all 6+ sources.
+ * @throws {LeaseUnavailableError} When a store lease holder kept a section from
+ *   being read: a briefing without its decisions or owner questions is no briefing (T15932).
  * @task T1450
  */
 export async function computeBriefing(
   projectRoot: string,
   params: SessionBriefingShowParams = {},
+): Promise<SessionBriefing> {
+  return failOnLeaseRefusal(() => composeBriefing(projectRoot, params));
+}
+
+/** Build every briefing section; each reports its own failure as a warning. */
+async function composeBriefing(
+  projectRoot: string,
+  params: SessionBriefingShowParams,
 ): Promise<SessionBriefing> {
   // T15476: these two only wait on subprocesses, so they overlap the store reads
   // below. Each is awaited, and its failure handled, where its section is built.
@@ -572,16 +585,15 @@ export async function computeBriefing(
   try {
     const { getBrainAccessor } = await import('../store/memory-accessor.js');
     const brain = await getBrainAccessor(projectRoot);
-    currentGuidance = (await brain.findDecisions())
-      .filter((decision) => decision.confirmationState === 'accepted')
-      .slice(0, 5)
-      .map((decision) => ({
+    currentGuidance = (await brain.findDecisions({ confirmationState: 'accepted', limit: 5 })).map(
+      (decision) => ({
         id: decision.id,
         type: 'decision',
         title: params.memoryDetail ? decision.decision : truncateString(decision.decision, 240),
         date: decision.createdAt,
         _next: { fetch: `cleo memory fetch ${decision.id}` },
-      }));
+      }),
+    );
   } catch (error) {
     knowledgeWarnings.push(
       `Current guidance unavailable: ${error instanceof Error ? error.message : String(error)}`,
@@ -842,24 +854,13 @@ export async function computeBriefing(
   try {
     const { buildRetrievalBundle } = await import('../memory/brain-retrieval.js');
 
-    // T9975/T11640: Resolve the CALLER's session via explicit param → identity
-    // resolution (connection-handle → CLEO_SESSION_ID → most-recent-active).
-    // `resolveCurrentSession` honours the env-named session in the engine layer
-    // before calling computeBriefing; here we prefer whatever
-    // `params.activeSessionId` was passed down, then fall back to the resolver.
-    let activeSessionObj = params.activeSessionId
+    const activeSessionObj = params.activeSessionId
       ? await (async () => {
           const sessions = await accessor.loadSessions({ id: params.activeSessionId });
           return sessions.find((s) => s.id === params.activeSessionId) ?? null;
         })()
       : await accessor.resolveCurrentSession();
-    // Display fallback (SCAN-meaning): if the resolved/pinned session is
-    // ended/missing, revert to the most-recent ACTIVE row so the briefing still
-    // surfaces *a* live session rather than an ended one.
-    if (!activeSessionObj || activeSessionObj.status !== 'active') {
-      activeSessionObj = await accessor.getActiveSession(); // get-active-session-allowed: read-only display fallback; sessionBriefing labels it `unbound` (T12500)
-    }
-    const activeSessionId = activeSessionObj?.id ?? '';
+    const activeSessionId = activeSessionObj?.status === 'active' ? activeSessionObj.id : '';
     const activePeerId =
       ((activeSessionObj as Record<string, unknown> | null)?.['activePeerId'] as
         | string
@@ -968,7 +969,7 @@ export async function computeBriefing(
   // T14275: one line when the machine's last worktree census kept worktrees.
   try {
     const { censusBriefingLine } = await import('../hygiene/census.js');
-    const census = censusBriefingLine();
+    const census = censusBriefingLine(undefined, projectRoot);
     if (census !== null) warnings.push(census);
   } catch {
     // Advisory only; the census record may not exist yet.
@@ -994,6 +995,28 @@ export async function computeBriefing(
   } catch (error) {
     warnings.push(
       `Maintenance health unavailable: ${error instanceof Error ? error.message : String(error)}`,
+    );
+  }
+  // T16060: numbers two devices both gave out, and rows a sync holds.
+  try {
+    // The file name inline: its module would load for every project, linked or not (gate 39).
+    const { resolveStoreCleoDir } = await import('../paths.js');
+    if (existsSync(join(resolveStoreCleoDir(projectRoot), 'nexus-link.json'))) {
+      const [{ numberReport, numberReportLines, RENUMBERED_DAYS }, store] = await Promise.all([
+        import('../store/sync/number-collisions.js'),
+        import('../store/dual-scope-db.js'),
+      ]);
+      const db = store.getDualScopeNativeDb(await store.openDualScopeDb('project', projectRoot));
+      const since = new Date(Date.now() - RENUMBERED_DAYS * 86_400_000).toISOString();
+      const lines = numberReportLines(numberReport(db, since));
+      for (const line of lines.slice(0, 5)) warnings.push(`W_SYNC_NUMBERS: ${line}`);
+      if (lines.length > 5) {
+        warnings.push(`W_SYNC_NUMBERS: ${lines.length - 5} more. Run cleo cloud conflicts --all`);
+      }
+    }
+  } catch (error) {
+    warnings.push(
+      `Sync number check unavailable: ${error instanceof Error ? error.message : String(error)}`,
     );
   }
   // T14924: agents that show live but have stopped acting, and failed wakes.
@@ -1038,8 +1061,12 @@ export async function computeBriefing(
         ? [`ranking leverage over the first ${taskCap.cap} of ${global.total} open tasks`]
         : []),
     ];
-    // @sync-invariant none:local-only advisory read-path warning; the briefing writes nothing
-    const message = `W_TASKS_CAPPED: the briefing read ${parts.join(' and ')}; tasks past the cap are not listed.`;
+    // A focused task can lie beyond the sample. The project board pages the whole population.
+    const totals = resume?.open ? ' Full project counts in resume.open.' : '';
+    const message =
+      `W_TASKS_CAPPED: briefing used ${parts.join(' and ')}.${totals} Page project tasks (PRs unchecked) with ` +
+      'cleo session board --limit 5 --no-git-page --no-prs --field /data/tasks or ' +
+      'cleo_session_board {"limit":5,"gitPage":false,"prs":false}. Pass the task page’s coverage.nextCursor as --cursor or cursor.';
     warnings.push(message);
     // @sync-invariant none:local-only advisory read-path warning; the briefing writes nothing
     pushWarning({ code: 'W_TASKS_CAPPED', severity: 'warn', message, context: taskCap });

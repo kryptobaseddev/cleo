@@ -22,7 +22,7 @@ export const claimCommand = defineCommand({
   meta: {
     name: 'claim',
     description:
-      "Take, renew (--renew) or override (--take-over expired or closed holder, --force-claim live holder) your session's leased claim on a task",
+      "Take, renew (--renew) or override (--take-over expired lease or ended or dead holder, --force-claim live holder) your session's leased claim on a task",
   },
   args: {
     taskId: {
@@ -50,7 +50,7 @@ export const claimCommand = defineCommand({
     'take-over': {
       type: 'boolean',
       description:
-        'Take over an expired lease or a claim left by an ended or orphaned session (audited)',
+        'Take over a lease that expired, or whose holder session ended or process is proven dead (audited)',
     },
     'force-claim': {
       type: 'boolean',

@@ -23,6 +23,12 @@ export const BRANCH_TASK_CONFIG_KEY = 'cleoTask';
 /** Git config key (under `branch.<name>.`) holding the session that created the branch. */
 export const BRANCH_SESSION_CONFIG_KEY = 'cleoSession';
 
+/** Git config key (under `branch.<name>.`) the post-checkout hook records the creating agent's name in (T16296). */
+export const BRANCH_AGENT_CONFIG_KEY = 'cleoAgent';
+
+/** Git config key (under `branch.<name>.`) for the creating harness conversation, `<harness>:<id>` (T16296). */
+export const BRANCH_CONVERSATION_CONFIG_KEY = 'cleoConversation';
+
 /** A task id as stored in a binding. */
 const TASK_ID = /^T\d+$/;
 
@@ -35,6 +41,10 @@ export interface BranchBindingConfig {
   task: string | null;
   /** The session that created the branch, or null when none is recorded. */
   session: string | null;
+  /** The agent that created the branch, when recorded (T16296). */
+  agent?: string;
+  /** The harness conversation that created the branch, `<harness>:<id>`, when recorded (T16296). */
+  conversation?: string;
 }
 
 /** The outcome of {@link recordBranchBinding}. */
@@ -236,12 +246,20 @@ export function readBranchBindings(gitRoot: string): Map<string, BranchBindingCo
   let out = '';
   try {
     out = String(
-      execGitSync(['config', '--null', '--get-regexp', '^branch\\..*\\.cleo(task|session)$'], {
-        cwd: gitRoot,
-        encoding: 'utf-8',
-        stdio: ['ignore', 'pipe', 'ignore'],
-        timeout: 30_000,
-      }),
+      execGitSync(
+        [
+          'config',
+          '--null',
+          '--get-regexp',
+          '^branch\\..*\\.cleo(task|session|agent|conversation)$',
+        ],
+        {
+          cwd: gitRoot,
+          encoding: 'utf-8',
+          stdio: ['ignore', 'pipe', 'ignore'],
+          timeout: 30_000,
+        },
+      ),
     );
   } catch {
     return new Map(); // exit 1: no binding recorded
@@ -278,6 +296,9 @@ export function parseBranchBindings(out: string): Map<string, BranchBindingConfi
     if (field === BRANCH_TASK_CONFIG_KEY.toLowerCase() && TASK_ID.test(value)) entry.task = value;
     if (field === BRANCH_SESSION_CONFIG_KEY.toLowerCase() && SESSION_ID.test(value))
       entry.session = value;
+    if (field === BRANCH_AGENT_CONFIG_KEY.toLowerCase() && value !== '') entry.agent = value;
+    if (field === BRANCH_CONVERSATION_CONFIG_KEY.toLowerCase() && value !== '')
+      entry.conversation = value;
     bindings.set(branch, entry);
   }
   return bindings;

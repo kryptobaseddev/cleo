@@ -17,17 +17,18 @@
  *   phys_footprint, Linux RSS + swap: compressed and swapped pages count) and
  *   stops it (SIGTERM, then SIGKILL after a grace period) over its memory
  *   ceiling, after repeated unreadable samples, at its maximum lifetime, after
- *   its idle window, when the agent process that started it exits, or when its
- *   worker's claim is no longer live;
+ *   its idle window, when the agent process that started it exits, when its
+ *   session or task is over, or when another session took the task over
+ *   ({@link decideDispatchEnd});
  * - the dispatch's end stops it: `cleo complete`, the merge sweep and
  *   `cleo session end` (`endWorker`) and an ingested Orca worker_done
  *   ({@link stopSupervisedServers}); the janitor stops one whose supervisor died
  *   ({@link reapOrphanedServers}). Every signal checks the recorded pid's start
  *   time, so a reused pid is never signalled.
  *
- * A stop for any reason but the dispatch's end is appended to the server log,
- * noted on the owning task for its lead, and listed by `cleo resume` (also
- * for a server with no task).
+ * Every stop is appended to the server log with its reason. A stop for any
+ * reason but the dispatch's end is also noted on the owning task for its lead,
+ * and listed by `cleo resume` (also for a server with no task).
  *
  * @task T15059
  */
@@ -42,6 +43,8 @@ import type {
   SessionSupervisedServer,
   SupervisedServerStopReason,
 } from '@cleocode/contracts/operations/session.js';
+import type { Session } from '@cleocode/contracts/session.js';
+import type { Task } from '@cleocode/contracts/task.js';
 import { CleoError } from '../errors.js';
 import {
   hostBackgroundJobProbe,
@@ -55,6 +58,7 @@ import {
   PPID_CHAIN_LAUNCHERS,
   resolveOwnerProcess,
 } from '../sessions/terminal-identity.js';
+import { isLiveClaim } from '../store/task-claim.js';
 import {
   defaultSingleProcessHeapMb,
   inheritedHeapMb,
@@ -319,12 +323,16 @@ function numberFlag(raw: string | undefined): number | undefined {
  *
  * @param input - The command, its directory, flags and supervisor command.
  * @returns The registered job, its log file and its limits.
- * @throws CleoError SESSION_UNBOUND when no session is bound: a server belongs to a session.
+ * @throws CleoError SESSION_UNBOUND when no session is bound and none was inherited.
  * @task T15059
  */
-export async function startServerFromCli(
-  input: StartServerFromCliInput,
-): Promise<{ job: SessionBackgroundJob; logPath: string; limits: ServerLimits }> {
+export async function startServerFromCli(input: StartServerFromCliInput): Promise<{
+  job: SessionBackgroundJob;
+  logPath: string;
+  limits: ServerLimits;
+  /** Why no session owns the job, and how to list and stop it (T15876). */
+  notice?: string;
+}> {
   const limits = planServerLimits({
     ceilingMb: numberFlag(input.flags.ceilingMb),
     idleMinutes: numberFlag(input.flags.idleMinutes),
@@ -333,8 +341,12 @@ export async function startServerFromCli(
   const { getProjectRoot } = await import('../paths.js');
   const { getSession, resolveBoundSessionId } = await import('../store/session-store.js');
   const projectRoot = getProjectRoot();
-  const sessionId = input.sessionId ?? (await resolveBoundSessionId().catch(() => null));
-  if (!sessionId) {
+  const bound = input.sessionId ?? (await resolveBoundSessionId().catch(() => null));
+  const { resolveSessionIdFromEnv } = await import('../sessions/session-id.js');
+  // T15876: a caller refused the session it inherited still runs its server, recorded under
+  // no session ('' names none); its limits and its owner process still end it.
+  const sessionId = bound ?? (resolveSessionIdFromEnv() === null ? null : '');
+  if (sessionId === null) {
     // @sync-invariant none:local-only background-jobs.json is machine-local and never replicated
     throw new CleoError(
       ExitCode.SESSION_UNBOUND,
@@ -344,7 +356,7 @@ export async function startServerFromCli(
       },
     );
   }
-  const session = await getSession(sessionId).catch(() => null);
+  const session = sessionId ? await getSession(sessionId).catch(() => null) : null;
   const handle = session?.agentHandle ?? '';
   const taskId =
     session?.taskWork?.taskId ??
@@ -361,7 +373,14 @@ export async function startServerFromCli(
     limits,
     supervisor: input.supervisor,
   });
-  return { job, logPath: job.server?.logPath ?? '', limits };
+  return {
+    job,
+    logPath: job.server?.logPath ?? '',
+    limits,
+    ...(sessionId === '' && {
+      notice: `No session owns this job: ${resolveSessionIdFromEnv()} is another caller's session. The job stops at its limits${job.server?.ownerPid ? ' or when the process that started it exits' : ''}. List it with 'cleo session job list --id ${job.id}'; stop it with 'kill ${job.pid}'.`,
+    }),
+  };
 }
 
 /**
@@ -446,11 +465,10 @@ export interface SupervisorDeps {
   /** Interval between dispatch checks, ms. */
   dispatchCheckMs: number;
   /**
-   * Whether the worker's dispatch is live: its session not ended and, with a
-   * task, the task open and its claim live and held by that session. `null`
-   * when it could not be read (the server runs on).
+   * Why the worker's dispatch is over ({@link decideDispatchEnd}), or `null`
+   * while it runs or could not be read (the server runs on).
    */
-  dispatchLive(projectRoot: string, job: SessionBackgroundJob): Promise<boolean | null>;
+  dispatchEnd(projectRoot: string, job: SessionBackgroundJob): Promise<DispatchEndReason | null>;
   /** Report a stop to the owning lead. */
   notify(job: SessionBackgroundJob, message: string): Promise<void>;
 }
@@ -464,22 +482,50 @@ function groupProbe(pgid: number): boolean {
   }
 }
 
-async function hostDispatchLive(
+/** The stops that end a dispatch, by what happened (T16320). */
+export type DispatchEndReason = Extract<
+  SupervisedServerStopReason,
+  'session-ended' | 'task-closed' | 'task-taken-over'
+>;
+
+/**
+ * Whether the dispatch that started a server is over. A session that moves on
+ * to another task, releases its claim or lets the lease expire keeps its
+ * server (T16320): only the end of the session or the task, or another
+ * session's live claim on the task, ends it.
+ *
+ * @param sessionId - The session that started the server.
+ * @param session - That session, or `null` when it is not recorded.
+ * @param task - The server's task, or `null` when it has none or it was not found.
+ * @param now - ISO-8601 UTC instant for the lease check.
+ * @returns What ended the dispatch, or `null` while it runs.
+ * @task T16320
+ */
+export function decideDispatchEnd(
+  sessionId: string,
+  session: Pick<Session, 'status'> | null,
+  task: Pick<Task, 'status' | 'claim'> | null,
+  now?: string,
+): DispatchEndReason | null {
+  if (session?.status === 'ended' || session?.status === 'orphaned') return 'session-ended';
+  if (task?.status === 'done' || task?.status === 'cancelled') return 'task-closed';
+  if (task?.claim && task.claim.sessionId !== sessionId && isLiveClaim(task.claim, now)) {
+    return 'task-taken-over';
+  }
+  return null;
+}
+
+async function hostDispatchEnd(
   projectRoot: string,
   job: SessionBackgroundJob,
-): Promise<boolean | null> {
+): Promise<DispatchEndReason | null> {
   try {
     const { getSession } = await import('../store/session-store.js');
     const session = await getSession(job.sessionId, projectRoot);
-    if (session && (session.status === 'ended' || session.status === 'orphaned')) return false;
     const taskId = job.server?.taskId;
-    if (!taskId) return true;
     const { getTaskAccessor } = await import('../store/data-accessor.js');
-    const task = await (await getTaskAccessor(projectRoot)).loadSingleTask(taskId);
-    if (!task) return null;
-    if (task.status === 'done' || task.status === 'cancelled') return false;
-    const { isLiveClaim } = await import('../store/task-claim.js');
-    return task.claim?.sessionId === job.sessionId && isLiveClaim(task.claim);
+    const task = taskId ? await (await getTaskAccessor(projectRoot)).loadSingleTask(taskId) : null;
+    return decideDispatchEnd(job.sessionId, session, task);
   } catch {
     return null;
   }
@@ -501,7 +547,7 @@ export const hostSupervisorDeps: SupervisorDeps = {
   now: () => Date.now(),
   sampleMs: SERVER_SAMPLE_MS,
   dispatchCheckMs: SERVER_DISPATCH_CHECK_MS,
-  dispatchLive: hostDispatchLive,
+  dispatchEnd: hostDispatchEnd,
   async notify(job, message) {
     // A server with no task is reported on the resume board instead: cleo
     // resume lists every stopped job (stoppedJobs) with its stopReason.
@@ -562,7 +608,18 @@ export interface SupervisedServerOutcome {
   killed: boolean;
 }
 
+/** Stops that are no news for the owning lead: the dispatch is over, or the server ended by itself. */
+const QUIET_STOPS: ReadonlySet<SupervisedServerStopReason> = new Set([
+  'dispatch-ended',
+  'session-ended',
+  'task-closed',
+  'task-taken-over',
+  'exited',
+]);
+
+/** The stop notice. It becomes a task note, so it names the job and never its command line (T16040). */
 function describeStop(
+  jobId: string,
   server: SessionSupervisedServer,
   reason: SupervisedServerStopReason,
   peak: number,
@@ -574,12 +631,15 @@ function describeStop(
     ttl: `it reached its maximum lifetime of ${Math.round(server.ttlMs / 60_000)} min`,
     idle: `it wrote no output for ${Math.round(server.idleMs / 60_000)} min`,
     'owner-exited': `the agent process that started it (pid ${server.ownerPid}) exited`,
-    'dispatch-ended': "its worker's task or session ended",
+    'dispatch-ended': 'CLEO or a signal told its supervisor to stop it',
+    'session-ended': 'the session that started it ended',
+    'task-closed': `its task ${server.taskId} is done or cancelled`,
+    'task-taken-over': `another session claimed its task ${server.taskId}`,
     unmeasured: `its memory footprint could not be read ${SERVER_UNMEASURED_LIMIT} times in a row`,
     'supervisor-lost': 'its supervisor died, and the janitor stopped it',
     exited: 'it exited by itself',
   };
-  return `Supervised server stopped (${reason}): ${server.argv.join(' ')}: ${why[reason]}; peak footprint ${gib(peak)}${killed ? '; it ignored SIGTERM and was killed with SIGKILL' : ''}. Log: ${server.logPath}`;
+  return `Supervised server ${jobId} stopped (${reason}): ${why[reason]}; peak footprint ${gib(peak)}${killed ? '; it ignored SIGTERM and was killed with SIGKILL' : ''}. Log: ${server.logPath}`;
 }
 
 /** Record a stop on the job, keeping a reason recorded first. */
@@ -706,7 +766,7 @@ export async function superviseServer(
         );
         if (reason === null && nowMs >= nextDispatchCheckMs) {
           nextDispatchCheckMs = nowMs + deps.dispatchCheckMs;
-          if ((await deps.dispatchLive(projectRoot, job)) === false) reason = 'dispatch-ended';
+          reason = await deps.dispatchEnd(projectRoot, job);
         }
         if (reason === null) await wait(deps.sampleMs, options.stop);
       }
@@ -727,14 +787,14 @@ export async function superviseServer(
     guard.stdin?.destroy();
   }
   const final = reason ?? 'exited';
-  const message = describeStop(server, final, peakFootprintBytes, killed);
+  const message = describeStop(jobId, server, final, peakFootprintBytes, killed);
   try {
     writeSync(fd, `\n[cleo supervisor] ${message}\n`);
   } finally {
     closeSync(fd);
   }
   const stored = await recordStop(projectRoot, jobId, final, peakFootprintBytes, deps.now());
-  if (stored !== null && final !== 'dispatch-ended' && final !== 'exited') {
+  if (stored !== null && !QUIET_STOPS.has(final)) {
     await deps.notify(stored, message).catch(() => undefined);
   }
   return { reason: final, peakFootprintBytes, killed };
@@ -849,7 +909,7 @@ export async function reapOrphanedServers(
     reaped.push(job.id);
     await notify(
       stored,
-      describeStop(server, 'supervisor-lost', server.peakFootprintBytes, killed),
+      describeStop(job.id, server, 'supervisor-lost', server.peakFootprintBytes, killed),
     ).catch(() => undefined);
   }
   return reaped;

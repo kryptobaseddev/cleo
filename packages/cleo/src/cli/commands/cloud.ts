@@ -14,7 +14,7 @@
  * - `cleo cloud rotate` — rotate this machine's device credential (E8, T14873).
  * - `cleo cloud fleet` — the AgentMBX fleet view (sync contract 4), read
  *   through the agentmbx adapter; no Nexus request (T14917).
- * - `cleo cloud conflicts [resolve <id>]` — the store's recorded sync
+ * - `cleo cloud conflicts [resolve <id>|retry]` — the store's recorded sync
  *   conflicts (T12344 PR-6) with both sides per field (T12997); local, plus
  *   the device-name lookup unless `--offline`.
  *
@@ -107,6 +107,11 @@ const devicesSubCommand = defineCommand({
     state: {
       type: 'string',
       description: `Filter: ${NEXUS_DEVICE_LIST_STATES.join(', ')} (default: active).`,
+    },
+    'accept-signed-out-devices': {
+      type: 'boolean',
+      description:
+        'Accept the changes and backups your signed-out devices wrote before they were signed out, so this machine can read them. Names each device and asks first; without a terminal the flag is the answer.',
     },
     'api-url': NEXUS_API_URL_ARG,
     json: JSON_ARG,
@@ -256,6 +261,11 @@ const restoreSubCommand = defineCommand({
       description: 'Directory for --project (default: the current directory).',
     },
     force: { type: 'boolean', description: 'Overwrite local changes (after a safety backup).' },
+    'accept-signed-out-devices': {
+      type: 'boolean',
+      description:
+        'Accept a backup written by a device of yours that is signed out by now, without being asked. In a terminal the restore asks instead.',
+    },
     'api-url': NEXUS_API_URL_ARG,
     json: JSON_ARG,
   },
@@ -357,12 +367,12 @@ const conflictsSubCommand = defineCommand({
   meta: {
     name: 'conflicts',
     description:
-      "The sync conflicts this store's apply recorded (typed-rule refusals, edits of deleted rows, deletes over newer edits, divergent edits, dangling references, guard refusals, parent deletes with live children, uid collisions, post-apply invariants), oldest first: open ones by default, --all for every one. Each shows the row's human id, the device that wrote the incoming op and its HLC, the holding rule, and per column the incoming and this store's value (secret columns withheld). `resolve <id> --keep mine|theirs|<column>=<side>,...` settles one (theirs is an ordinary write that syncs, refused when a typed rule would refuse it on a receiver); without --keep it only acknowledges. It never replays the voided op. Local, except the device-name lookup (skip it with --offline); counts follow --stream.",
+      "The sync conflicts this store's apply recorded (typed-rule refusals, edits of deleted rows, deletes over newer edits, divergent edits, dangling references, guard refusals, parent deletes with live children, uid collisions, post-apply invariants), oldest first: open ones by default, --all for every one. Each shows the row's human id, the device that wrote the incoming op and its HLC, the holding rule, and per column the incoming and this store's value (secret columns withheld). `resolve <id> --keep mine|theirs|<column>=<side>,...` settles one (theirs is an ordinary write that syncs, refused when a typed rule would refuse it on a receiver); without --keep it only acknowledges. It never replays the voided op. `retry` applies again the inserts a guard refused, from the op kept in this store: a dry run unless --apply, which writes a backup first and closes a conflict only once its row is read back. Local, except the device-name lookup (skip it with --offline); counts follow --stream.",
   },
   args: {
     action: {
       type: 'positional',
-      description: "'list' (default) or 'resolve'.",
+      description: "'list' (default), 'resolve' or 'retry'.",
       required: false,
     },
     id: {
@@ -374,6 +384,10 @@ const conflictsSubCommand = defineCommand({
       type: 'string',
       description:
         "resolve: which side to keep, 'mine', 'theirs' or per column ('status=theirs,title=mine'; unnamed columns keep mine). Mine writes nothing; theirs is a new local write that syncs, refused when a typed rule (an absorbing status, a frozen field) would refuse it on every device. Without --keep, resolve only acknowledges.",
+    },
+    apply: {
+      type: 'boolean',
+      description: 'retry: restore the rows (after a backup) instead of only showing them.',
     },
     all: { type: 'boolean', description: 'Include resolved conflicts.' },
     stream: { type: 'string', description: 'Only conflicts from this stream.' },

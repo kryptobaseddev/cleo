@@ -52,7 +52,13 @@ import type {
   TaskPlanResult,
   TaskView,
 } from '../tasks/index.js';
-import type { TasksTreeParamsInput, WorkGraphTreeResult } from '../workgraph.js';
+import type {
+  TasksFrontierParamsInput,
+  TasksTreeParamsInput,
+  WorkGraphReadyFrontierResult,
+  WorkGraphSubtreeSummaryResult,
+  WorkGraphTreeResult,
+} from '../workgraph.js';
 import type { DocsType } from './docs.js';
 import type { JsonSchema, OperationInputContract } from './input-contract.js';
 
@@ -2002,7 +2008,7 @@ export interface TasksClaimParams {
   agentId?: string;
   /** Renew the caller's own lease instead of taking one (`--renew`). */
   renew?: boolean;
-  /** Take over an EXPIRED lease held by another session (`--take-over`, audited). */
+  /** Take over a lease that expired, or whose holder session ended or process is proven dead (`--take-over`, audited). */
   takeOver?: boolean;
   /** Take over a LIVE lease held by another session (`--force-claim`, audited). */
   forceClaim?: boolean;
@@ -2105,7 +2111,7 @@ export interface TasksUnclaimResult {
 export interface TasksStartQueryParams {
   /** Task to start. */
   taskId: string;
-  /** Take over an EXPIRED lease held by another session (`--take-over`). */
+  /** Take over a lease that expired, or whose holder session ended or process is proven dead (`--take-over`). */
   takeOver?: boolean;
   /** Take over a LIVE lease held by another session (`--force-claim`). */
   forceClaim?: boolean;
@@ -2509,6 +2515,11 @@ export type TasksOps = {
   readonly list: readonly [TasksListParams, TasksListResult];
   readonly find: readonly [TasksFindParams, TasksFindResult];
   readonly tree: readonly [TasksTreeDispatchParams, TasksTreeDispatchResult];
+  readonly rollup: readonly [
+    { rootId: string; expectedDirectRollup?: string },
+    WorkGraphSubtreeSummaryResult,
+  ];
+  readonly frontier: readonly [TasksFrontierParamsInput, WorkGraphReadyFrontierResult];
   readonly blockers: readonly [TasksBlockersQueryParams, TasksBlockersQueryResult];
   readonly depends: readonly [TasksDependsParams, TasksDependsResult];
   readonly slice: readonly [TasksSliceParams, TasksSliceResult];

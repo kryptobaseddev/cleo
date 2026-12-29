@@ -43,6 +43,7 @@ import type { DatabaseSync } from 'node:sqlite';
 import type {
   CloudStatusGlobalStore,
   CloudStatusHolder,
+  CloudStatusIncoming,
   CloudStatusLocal,
   CloudStatusOfflineDetails,
   CloudStatusResult,
@@ -65,6 +66,7 @@ import {
   nexusCloudStatusSchema,
   nexusCloudWhoamiSchema,
 } from '@cleocode/contracts/nexus-cloud.js';
+import { z } from 'zod';
 import { getCleoHome, resolveCleoDir } from '../paths.js';
 import { NexusAccountError, resolveNexusApiUrl } from './nexus-auth.js';
 import {
@@ -339,6 +341,8 @@ interface StreamJournalFacts {
   readonly unsentOps: CloudStatusSyncStream['unsentOps'];
   readonly lastPushedSeq: CloudStatusSyncStream['lastPushedSeq'];
   readonly lastPulledSeq: CloudStatusSyncStream['lastPulledSeq'];
+  readonly incoming: CloudStatusIncoming;
+  readonly applyError: CloudStatusSyncStream['applyError'];
 }
 
 /**
@@ -372,7 +376,8 @@ function storeStream(
 /**
  * The cut, the outbox and the pull position of a store's stream (T13370):
  * ops sealed by this replica that no pushed segment carries yet (txns not
- * yet packed, plus txns in segments still waiting to upload), the server
+ * yet packed, plus txns in segments still waiting to upload) and the
+ * captures not sealed yet, what the inbox holds unapplied, the server
  * sequence of the last segment the server stored, and the server sequence
  * the pull has staged up to. Unknown only while the journal tables are
  * absent or no stream is known. Read-only.
@@ -381,17 +386,34 @@ async function streamJournalFacts(
   db: DatabaseSync,
   linked: string | null,
   replica: string | null,
+  unsealed: number,
 ): Promise<StreamJournalFacts> {
   const [
     { hasTable, GENESIS_CUT_KEY_PREFIX },
     { genesisCutOf, genesisPending },
-    { readStreamCursor },
+    { lastApplyFailure, readStreamCursor },
+    { inboxCounts },
   ] = await Promise.all([
     import('../store/sync/schema.js'),
     import('../store/sync/genesis.js'),
     import('../store/sync/pull.js'),
+    import('../store/sync/inbox.js'),
   ]);
   const stream = linked ?? storeStream(db, hasTable, GENESIS_CUT_KEY_PREFIX);
+  const inbox = stream !== null && hasTable(db, '_sync_inbox') ? inboxCounts(db, stream) : {};
+  const waiting = {
+    staged: inbox.staged ?? 0,
+    pending: inbox.pending ?? 0,
+    heldSkew: inbox['held-skew'] ?? 0,
+    refusedSchema: inbox['refused-schema'] ?? 0,
+  };
+  const received = {
+    incoming: {
+      waiting: Object.values(waiting).reduce((n, c) => n + c, 0),
+      ...waiting,
+    },
+    applyError: stream === null ? null : lastApplyFailure(db, stream),
+  };
   const outbox = hasTable(db, '_sync_txn') && hasTable(db, '_sync_segment');
   if (stream === null || !outbox) {
     return {
@@ -401,6 +423,7 @@ async function streamJournalFacts(
       unsentOps: UNSENT_UNKNOWN,
       lastPushedSeq: notYet(NOT_JOINED),
       lastPulledSeq: notYet(NOT_JOINED),
+      ...received,
     };
   }
   // A store not yet bound counts every sealed txn (inherited ones never are).
@@ -427,7 +450,7 @@ async function streamJournalFacts(
     stream,
     genesisCut: cut ?? null,
     genesisPending: genesisPending(db, stream),
-    unsentOps: { known: true, value: unsent },
+    unsentOps: { known: true, value: unsent + unsealed },
     lastPushedSeq:
       pushed.seq === null
         ? notYet('nothing has been pushed on this stream from this store yet')
@@ -436,6 +459,7 @@ async function streamJournalFacts(
       cursor === null
         ? notYet('nothing has been pulled on this stream into this store yet')
         : { known: true, value: cursor.after },
+    ...received,
   };
 }
 
@@ -462,27 +486,29 @@ export async function readStoreSyncStream(
   const [
     { killSwitchVar, readSyncFlags },
     { hasTable },
-    { sealBacklog },
+    { localBacklog },
     { suspectTables },
     { holdsReport },
     { undoBudget },
     { seenTxnReport },
     { activeReplica, reconcileDue },
     { conflictCounts },
+    { readSyncDisabled },
   ] = await Promise.all([
     import('../store/sync/flags.js'),
     import('../store/sync/schema.js'),
-    import('../store/sync/seal-backlog.js'),
+    import('../store/sync/apply-intent.js'),
     import('../store/sync/structural.js'),
     import('../store/sync/held.js'),
     import('../store/sync/sequencing.js'),
     import('../store/sync/pull.js'),
     import('../store/sync/replica.js'),
     import('../store/sync/conflicts.js'),
+    import('../store/sync/disable.js'),
   ]);
   const holds = holdsReport(db, Date.now());
   const flags = readSyncFlags(db);
-  const backlog = sealBacklog(db);
+  const backlog = localBacklog(db);
   const replica = activeReplica(db, scope)?.replicaId ?? null;
   let lastSealedSeq: number | null = null;
   if (hasTable(db, '_sync_txn')) {
@@ -500,7 +526,7 @@ export async function readStoreSyncStream(
     ) as { seq: number | null } | undefined;
     lastSealedSeq = row?.seq ?? null;
   }
-  const journal = await streamJournalFacts(db, stream, replica);
+  const journal = await streamJournalFacts(db, stream, replica, backlog.live);
   const quarantined: Record<string, number> = {};
   if (hasTable(db, '_sync_quarantine')) {
     for (const r of db
@@ -526,6 +552,7 @@ export async function readStoreSyncStream(
       pull: flags['sync.pull'],
       strict: flags['sync.strict'],
     },
+    disabled: readSyncDisabled(db),
     unsealedOps: backlog.live,
     oldestUnsealedAtMs: backlog.oldestAtMs,
     lastSealedSeq,
@@ -550,6 +577,8 @@ export async function readStoreSyncStream(
     unsentOps: journal.unsentOps,
     lastPushedSeq: journal.lastPushedSeq,
     lastPulledSeq: journal.lastPulledSeq,
+    incoming: journal.incoming,
+    applyError: journal.applyError,
     serverHeadSeq: needsServer("the server's head for this stream"),
     devices: needsServer('per-device last sync on this stream'),
     // The apply's conflict log is local (T12997): `cleo cloud conflicts` lists them.
@@ -571,6 +600,24 @@ export interface ServerStreamFacts {
   }>;
 }
 
+/**
+ * What keeps a stream from being exchanged although its cursor may stand at
+ * the server's head (T16195): the cursor moves when segments are staged, not
+ * when they are applied, and local changes wait until they are sent.
+ */
+function unexchanged(s: CloudStatusSyncStream): string[] {
+  const quarantined = Object.values(s.quarantined).reduce((n, c) => n + c, 0);
+  return [
+    ...(s.applyError ? [`the last apply failed: ${s.applyError.message}`] : []),
+    ...(s.incoming?.waiting ? [`${s.incoming.waiting} received transaction(s) not applied`] : []),
+    ...(s.unsentOps.known && s.unsentOps.value > 0
+      ? [`${s.unsentOps.value} local change(s) not sent`]
+      : []),
+    ...(s.held.count > 0 ? [`${s.held.count} local write(s) held`] : []),
+    ...(quarantined > 0 ? [`${quarantined} capture(s) quarantined`] : []),
+  ];
+}
+
 /** Narrows {@link withServerFacts}'s argument to its list form (T13717). */
 function isFactList(
   facts: ServerStreamFacts | readonly ServerStreamFacts[],
@@ -581,8 +628,8 @@ function isFactList(
 /**
  * The sync block with the server's facts filled in for the streams the server
  * reported (T13717): the head, the devices with their last sync, and a zero
- * lag when the store has pulled to the head with nothing unsent. Other
- * streams keep their reasons. Pure.
+ * lag when the store has pulled to the head, applied all of it and has
+ * nothing unsent or held (T16195). Other streams keep their reasons. Pure.
  *
  * @param sync - The local block from {@link readCloudSyncStatus}.
  * @param facts - The server's facts for one stream, several, or `null`.
@@ -602,16 +649,20 @@ export function withServerFacts(
       const f = list.find((x) => x.streamId === s.stream);
       if (f === undefined) return s;
       const pulled = s.lastPulledSeq.known ? s.lastPulledSeq.value : 0;
-      const nothingUnsent = s.unsentOps.known && s.unsentOps.value === 0;
+      const open = unexchanged(s);
       // Lag is known only when it is zero: pulled to the head with nothing
-      // waiting to send. A non-zero lag needs the oldest op's age, which this
-      // status does not read, so it keeps its reason.
-      const atHead = pulled >= f.headSeq && nothingUnsent;
+      // waiting on either side. A non-zero lag needs the oldest op's age,
+      // which this status does not read, so it gives the reason instead.
+      const atHead = pulled >= f.headSeq && s.unsentOps.known && open.length === 0;
       return {
         ...s,
         serverHeadSeq: { known: true, value: f.headSeq },
         devices: f.devices ? { known: true, value: f.devices.map((d) => ({ ...d })) } : s.devices,
-        lag: atHead ? { known: true, value: { ops: 0, ms: 0 } } : s.lag,
+        lag: atHead
+          ? { known: true, value: { ops: 0, ms: 0 } }
+          : open.length > 0
+            ? { known: false, needs: 'sync', reason: `not zero: ${open.join('; ')}` }
+            : s.lag,
       };
     }),
   };
@@ -765,6 +816,8 @@ function recoveryState(
     synced > (remote.serverTime ? Date.parse(remote.serverTime) : Date.now())
   )
     return 'unknown';
+  if (store.applyError) return 'apply-failed';
+  if (store.incoming?.waiting) return 'incoming-waiting';
   if (
     store.unsealedOps ||
     store.held.count ||
@@ -898,7 +951,9 @@ function emptySummary(
     lastPresenceAt: null,
     lastSyncAt: null,
     headSeq: null,
-    openConflicts: null,
+    openConflicts: localConflicts(sync),
+    serverOpenConflicts: null,
+    localOpenConflicts: localConflicts(sync),
   };
 }
 
@@ -1074,6 +1129,35 @@ async function remoteStatus(
   return composeNexusStatus(conn, projectId, replicaId, now);
 }
 
+/** `GET /v1/projects/:projectId/relay-link`, the part shown here. */
+const relayLinkSchema = z.object({ relaySlug: z.string().nullable() });
+
+/**
+ * Say which relay project Nexus reads this project's board through (T16090).
+ * Optional: it never changes the verdict, and an older server gets no check.
+ */
+async function addRelayLinkCheck(
+  conn: NexusCloudConnection,
+  status: NexusCloudStatus,
+): Promise<void> {
+  if (!status.project?.registered) return;
+  const path = `/v1/projects/${encodeURIComponent(status.project.projectId)}/relay-link`;
+  const link = await conn.find(path, relayLinkSchema).catch(() => undefined);
+  if (link === null) return;
+  status.checks.push(
+    check(
+      'project.relay-link',
+      Boolean(link?.relaySlug),
+      false,
+      link === undefined
+        ? 'could not be read'
+        : link.relaySlug
+          ? `served as ${link.relaySlug}`
+          : 'no device serves this project yet; run cleo cloud listen in it, or choose it under Goals in Cleo Nexus',
+    ),
+  );
+}
+
 /** Apply the local downgrades (§4.4) to the remote verdict. */
 function localVerdict(
   remote: NexusCloudStatus,
@@ -1115,6 +1199,37 @@ function localVerdict(
   return remote.verdict;
 }
 
+/** The open conflicts of the project store's own log, or `null` when unknown. */
+function localConflicts(sync: CloudStatusSync | undefined): number | null {
+  const fact = sync?.streams.find((s) => s.scope === 'project')?.openConflicts;
+  return fact?.known ? fact.value : null;
+}
+
+/**
+ * The server's status with `conflicts.none` failing while this store's own
+ * log holds an open conflict, which the server does not know (T16195).
+ */
+function withLocalConflicts(remote: NexusCloudStatus, local: number | null): NexusCloudStatus {
+  if (!local) return remote;
+  const server = remote.stream?.openConflicts ?? 0;
+  const checks = [
+    ...remote.checks.filter((c) => c.id !== 'conflicts.none'),
+    check('conflicts.none', false, true, `${server} open on the server, ${local} in this store`),
+  ];
+  return { ...remote, checks, verdict: remote.verdict === 'ok' ? 'attention' : remote.verdict };
+}
+
+/** Whether a store's stream holds something back: never an `ok` status (T16195). */
+function holdsBack(s: CloudStatusSyncStream | undefined): boolean {
+  return (
+    s !== undefined &&
+    (!!s.applyError ||
+      !!s.incoming?.waiting ||
+      s.held.count > 0 ||
+      (s.openConflicts.known && s.openConflicts.value > 0))
+  );
+}
+
 /** The summary of a remote status. */
 function summaryOf(
   remote: NexusCloudStatus,
@@ -1127,6 +1242,8 @@ function summaryOf(
   const ok = (id: NexusCloudStatusCheck['id']): boolean =>
     remote.checks.some((c) => c.id === id && c.ok);
   const registeredRemotely = remote.project?.registered === true;
+  const serverOpenConflicts = remote.stream?.openConflicts ?? null;
+  const localOpenConflicts = localConflicts(sync);
   return {
     signedIn: true,
     registered: ok('device.registered') && ok('device.active'),
@@ -1138,7 +1255,12 @@ function summaryOf(
     lastSyncAt: remote.replica?.lastSyncAt ?? null,
     ...syncSummary(sync, local, remote, global),
     headSeq: remote.stream?.headSeq ?? null,
-    openConflicts: remote.stream?.openConflicts ?? null,
+    openConflicts:
+      serverOpenConflicts === null && localOpenConflicts === null
+        ? null
+        : Math.max(serverOpenConflicts ?? 0, localOpenConflicts ?? 0),
+    serverOpenConflicts,
+    localOpenConflicts,
   };
 }
 
@@ -1180,17 +1302,30 @@ export async function getNexusCloudStatus(
   // T12998: the local sync journal, read on every path (signed in or not,
   // online or offline). The current project's store only when it is the
   // project asked about.
-  const sync = await readCloudSyncStatus(
-    isLocal && project !== null ? project.root : null,
+  const projectStreamId =
     isLocal && project?.link
       ? project.link.streamId || projectStream(project.link.remoteProjectId)
-      : null,
+      : null;
+  const sync = await readCloudSyncStatus(
+    isLocal && project !== null ? project.root : null,
+    projectStreamId,
     warnings,
   );
   const withSync = sync === undefined ? {} : { sync };
   // T13468: a failed automatic sync shows here once, until one succeeds.
   const { autoSyncWarning } = await import('./auto-sync.js');
-  const autoSync = autoSyncWarning();
+  // A replica mismatch still has a link. A disabled store has no current
+  // automatic attempt to report, even if it failed before it was turned off.
+  const active: string[] = [];
+  for (const store of sync?.streams ?? []) {
+    const enabled = (['push', 'pull'] as const).some(
+      (key) => store.flags[key] && !store.suppressed?.includes(key),
+    );
+    if (!enabled) continue;
+    if (store.scope === 'global') active.push('global');
+    else if (projectStreamId) active.push(projectStreamId);
+  }
+  const autoSync = autoSyncWarning(undefined, active, apiUrl);
   if (autoSync) warnings.push(autoSync);
   // T13602: say so when a test runner or CI suppresses the background sync.
   const { autoSyncSuppressedWarning } = await import('./auto-sync-command.js');
@@ -1234,6 +1369,7 @@ export async function getNexusCloudStatus(
       .then((m) => m.readAgentMbxLinkStatus({ apiUrl, signedIn: true }))
       .catch(() => null);
     const remote = await remoteStatus(conn, projectId, replicaId, opts.now, warnings);
+    await addRelayLinkCheck(conn, remote);
     const agentMbxWarning = (await agentMbx)?.warning;
     if (agentMbxWarning) warnings.push(agentMbxWarning);
     const connectionVerdict = localVerdict(remote, project, isLocal, replica, warnings);
@@ -1271,8 +1407,11 @@ export async function getNexusCloudStatus(
       });
     }
     const summary = summaryOf(remote, local, project, isLocal, sync, global);
+    const globalHoldsBack =
+      global.attached && holdsBack(sync?.streams.find((s) => s.scope === 'global'));
     const verdict =
-      isLocal && connectionVerdict === 'ok' && summary.recovery.project.state !== 'ready-to-verify'
+      connectionVerdict === 'ok' &&
+      (globalHoldsBack || (isLocal && summary.recovery.project.state !== 'ready-to-verify'))
         ? 'attention'
         : connectionVerdict;
     if (connectionVerdict === 'ok') {
@@ -1290,7 +1429,7 @@ export async function getNexusCloudStatus(
       connectionVerdict,
       summary,
       local,
-      remote,
+      remote: withLocalConflicts(remote, summary.localOpenConflicts ?? null),
       global,
       ...(sync === undefined ? {} : { sync: withServerFacts(sync, serverFacts) }),
       ...(holders !== undefined ? { holders } : {}),

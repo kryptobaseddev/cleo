@@ -1416,9 +1416,12 @@ describe('review identity hardening (T14852)', () => {
 
   it('AC1: a claimed author cannot review by setting CLEO_AGENT_ID to another name', async () => {
     const id = await claimed();
-    await expect(verdictFrom(id, 'ses_author', 'agent-worker', 'someone-else')).rejects.toThrow(
-      /names a different agent than the bound session/,
-    );
+    await expect(
+      verdictFrom(id, 'ses_author', 'agent-worker', 'someone-else'),
+    ).rejects.toMatchObject({
+      code: ExitCode.SESSION_UNBOUND,
+      fix: expect.stringContaining('cleo session start'),
+    });
     expect(await reviewVerdictsFor(env.tempDir, id, 7)).toEqual([]);
   });
 

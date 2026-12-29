@@ -8,7 +8,8 @@
  * parent delete with live children, a uid collision, a broken post-apply
  * invariant. Nothing is silently dropped; this lists them, and `resolve`
  * acknowledges one once its resolution (an ordinary write) is made or it
- * was reviewed; it never replays the voided op. Each conflict carries the
+ * was reviewed; it never replays the voided op, which `retry` does for
+ * refused inserts (T15944). Each conflict carries the
  * row's human id, both sides' values per column and the device that wrote
  * the op (T12997). Local, except that device names come from the account's
  * device list unless `offline` is set.
@@ -20,17 +21,21 @@
 import type {
   CloudConflictResolveResult,
   CloudConflictsResult,
+  CloudConflictsRetryResult,
   CloudVaultScope,
   CloudWarning,
 } from '@cleocode/contracts';
 import { getDualScopeNativeDb, openDualScopeDb } from '../store/dual-scope-db.js';
+import { vacuumIntoBackup } from '../store/sqlite-backup.js';
 import { type ConflictKeep, resolveConflictKeeping } from '../store/sync/apply/resolve-conflict.js';
+import { retryRefusedInserts } from '../store/sync/apply/retry-refused.js';
 import {
   conflictCounts,
   conflictDetail,
   listConflicts,
   resolveConflict,
 } from '../store/sync/conflicts.js';
+import { activeReplica } from '../store/sync/replica.js';
 import { hasTable } from '../store/sync/schema.js';
 import type { NexusCloudOptions } from './nexus-cloud.js';
 import { deviceNames } from './nexus-cloud-journal-activity.js';
@@ -88,8 +93,8 @@ export async function nexusCloudConflicts(
     ...conflictCounts(db, opts.stream),
     conflicts: rows.map((c) => {
       const d = conflictDetail(db, scope, c);
-      // `local` is shown per field (as mine), not as its own key.
-      const { local: _local, ...record } = c;
+      // Shown per field (as mine and theirs), not as their own keys.
+      const { local: _local, incoming: _incoming, ...record } = c;
       return {
         ...record,
         columns: [...c.columns],
@@ -155,4 +160,63 @@ export async function resolveNexusCloudConflict(opts: {
   }
   const { written } = resolveConflictKeeping(db, scope, opts.id, opts.keep, nowIso);
   return { scope, id: opts.id, resolved: true, written: [...written], warnings: [] };
+}
+
+/**
+ * Apply again every insert a guard or constraint refused, from the op kept in
+ * this store's inbox (T15944). A dry run unless `apply` is set; with it, a
+ * store backup is written first and nothing runs without one. Project store only.
+ *
+ * @param opts - The project directory and `apply`.
+ * @returns What was, or would be, restored, with counts before and after.
+ */
+export async function retryNexusCloudConflicts(opts: {
+  readonly cwd?: string;
+  readonly apply?: boolean;
+}): Promise<CloudConflictsRetryResult> {
+  const dryRun = opts.apply !== true;
+  const db = await storeOf('project', opts.cwd);
+  const replica = hasTable(db, '_sync_conflict') ? activeReplica(db, 'project')?.replicaId : null;
+  const base = { scope: 'project' as const, dryRun };
+  if (!replica) {
+    const none = { restored: 0, present: 0, refused: 0, rows: {}, items: [], backup: false };
+    return { ...base, ...none, open: { before: 0, after: 0 }, warnings: [NOT_SYNCING] };
+  }
+  const run = (dry: boolean) =>
+    retryRefusedInserts(db, {
+      scope: 'project',
+      replica,
+      nowIso: new Date().toISOString(),
+      dryRun: dry,
+    });
+  const before = conflictCounts(db).open;
+  let report = run(true);
+  let backup = false;
+  if (!dryRun && report.items.some((i) => i.outcome !== 'refused')) {
+    const snapshot = await vacuumIntoBackup({
+      mode: 'required',
+      ...(opts.cwd !== undefined ? { cwd: opts.cwd } : {}),
+    });
+    backup = (snapshot?.snapshotted.length ?? 0) > 0;
+    if (!backup) {
+      throw Object.assign(new Error('no store backup could be written; nothing was changed'), {
+        code: 'E_BACKUP_FAILED',
+        fix: 'run `cleo backup add`, fix what it reports, then retry',
+      });
+    }
+    report = run(false);
+  }
+  const of = (outcome: string) => report.items.filter((i) => i.outcome === outcome).length;
+  const closed = of('restored') + of('present');
+  return {
+    ...base,
+    restored: of('restored'),
+    present: of('present'),
+    refused: of('refused'),
+    open: { before, after: dryRun ? before - closed : conflictCounts(db).open },
+    rows: { ...report.rows },
+    items: report.items.map((i) => ({ ...i })),
+    backup,
+    warnings: [],
+  };
 }

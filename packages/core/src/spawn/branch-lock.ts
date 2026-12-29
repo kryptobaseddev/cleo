@@ -42,9 +42,15 @@ import {
   pathEnvKey,
   prependPathEntry,
   resolveWorktreeRootForHash,
+  worktreeRemovalHeld,
 } from '@cleocode/paths';
+import { isLocalOnlyGitRepo } from '../git/work-tree.js';
 import { shellQuoteAlways } from '../lib/shell-quote.js';
-import { type LocalOnlySpawn, publishInstructionLines } from './publish-instruction.js';
+import {
+  type LocalOnlySpawn,
+  localOnlyFor,
+  publishInstructionLines,
+} from './publish-instruction.js';
 
 // ---------------------------------------------------------------------------
 // Re-exports from @cleocode/worktree
@@ -251,7 +257,7 @@ export function buildWorktreeSpawnResult(
     'All your commits must land on YOUR branch only.',
     '',
     // T14775 AC3: the preamble, not the brief, tells the worker to publish.
-    ...publishInstructionLines(opts.localOnly),
+    ...publishInstructionLines(localOnlyFor(opts.localOnly, worktree.path)),
     '',
   ].join('\n');
 
@@ -374,7 +380,8 @@ export function pruneWorktree(
       taskId,
       status: 'skipped',
       worktreeRemoved: false,
-      branchDeleted: deleteBranchWithoutNewCommits(gitRoot, branch),
+      branchDeleted:
+        worktreeRemovalHeld(projectRoot) === null && deleteBranchWithoutNewCommits(gitRoot, branch),
       wasDirty: false,
     };
   }
@@ -396,7 +403,7 @@ export function pruneWorktree(
   if (!disposal.removed) {
     const error = disposal.kept
       ? (disposal.keptReason ?? '')
-      : `Worktree ${worktreePath} kept: ${disposal.keptReason ?? 'not proven preserved'}. Commit and push the work, then run \`cleo worktree destroy ${taskId}\` (or \`--force\` to archive it and remove it).`;
+      : `Worktree ${worktreePath} kept: ${disposal.keptReason ?? 'not proven preserved'}. ${isLocalOnlyGitRepo(gitRoot) ? 'Commit the work and merge it into the local default branch' : 'Commit and push the work'}, then run \`cleo worktree destroy ${taskId}\` (or \`--force\` to archive it and remove it).`;
     try {
       const logPath =
         opts.auditLogPath ?? join(projectRoot, '.cleo', 'audit', 'worktree-prune.jsonl');

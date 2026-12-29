@@ -24,7 +24,9 @@ import {
   NEXUS_DEVICE_LIST_STATES,
   NEXUS_PRESENCE_FRESH_SECONDS,
 } from '@cleocode/contracts/nexus-cloud.js';
+import { describeSyncDisabled } from '@cleocode/core/store/sync/disable.js';
 import { emitNexusResult, failNexus, nexusApiUrlArg } from './nexus-account-cli.js';
+import { confirmSignedOut, tellSignedOutCheck } from './signed-out-cli.js';
 import { terminalSafe } from './terminal-safe.js';
 
 /** Parsed citty args. */
@@ -130,7 +132,11 @@ export function cloudStatusSummary(r: CloudStatusResult): string {
     }
     parts.push(`${s.devices} device(s)`);
     if (s.headSeq !== null) parts.push(`head ${s.headSeq}`);
-    if (s.openConflicts !== null) parts.push(`${s.openConflicts} open conflict(s)`);
+    if (s.serverOpenConflicts != null || s.localOpenConflicts != null) {
+      parts.push(
+        `open conflicts: ${s.serverOpenConflicts ?? 'unknown'} on the server, ${s.localOpenConflicts ?? 'unknown'} in this store`,
+      );
+    } else if (s.openConflicts !== null) parts.push(`${s.openConflicts} open conflict(s)`);
   }
   parts.push(`global recovery ${s.recovery.global.state}`);
   const blocked = (['project', 'global'] as const).filter((scope) => !s.replicationReady[scope]);
@@ -140,7 +146,7 @@ export function cloudStatusSummary(r: CloudStatusResult): string {
 
 /**
  * The local sync journal of each store, one clause per store (T12998), e.g.
- * ` Sync (project): capture on; 3 unsealed; last sealed seq 41; pushed to 40; pulled to 40; server head 40; lag 0 op(s).`
+ * ` Sync (project): capture on; 5 unsent, 3 of them unsealed; last sealed seq 41; pushed to 40; pulled to 40; server head 40; lag 0 op(s).`
  */
 function syncSummary(r: CloudStatusResult): string {
   if (r.sync === undefined) return '';
@@ -168,15 +174,21 @@ export function syncStreamClause(st: CloudStatusSyncStream): string {
       : on.length > 0
         ? `${on.join(', ')} on`
         : 'all flags off',
-    `${st.unsealedOps} unsealed`,
+    ...(st.disabled ? [terminalSafe(describeSyncDisabled(st.disabled))] : []),
+    st.unsentOps.known
+      ? `${st.unsentOps.value} unsent, ${st.unsealedOps} of them unsealed`
+      : `${st.unsealedOps} unsealed`,
     `last sealed seq ${st.lastSealedSeq ?? 'none'}`,
     ...(st.genesisCut === null
       ? []
       : [`cut at ${st.genesisCut}${st.genesisPending ? ' (checkpoint not yet stored)' : ''}`]),
-    ...(st.unsentOps.known ? [`${st.unsentOps.value} unsent`] : []),
     ...(st.lastPushedSeq.known ? [`pushed to ${st.lastPushedSeq.value}`] : []),
     ...(st.lastPulledSeq.known ? [`pulled to ${st.lastPulledSeq.value}`] : []),
     ...(st.serverHeadSeq.known ? [`server head ${st.serverHeadSeq.value}`] : []),
+    ...(st.incoming?.waiting ? [`${st.incoming.waiting} received, not applied`] : []),
+    ...(st.applyError
+      ? [`last apply FAILED at ${st.applyError.at}: ${terminalSafe(st.applyError.message)}`]
+      : []),
     ...(st.lag.known ? [`lag ${st.lag.value.ops} op(s)`] : []),
     ...(st.devices.known ? [`${st.devices.value.length} device(s) synced`] : []),
     ...(quarantined > 0 ? [`${quarantined} quarantined`] : []),
@@ -372,6 +384,22 @@ export async function runCloudDevices(args: Args): Promise<void> {
     'cloud.devices.list',
     async () => {
       const state = deviceStateArg(args);
+      if (args['accept-signed-out-devices'] === true) {
+        const { acceptSignedOutDevices } = await import(
+          /* webpackIgnore: true */ '@cleocode/core/cloud/revoked-history.js'
+        );
+        // A person at a terminal is always asked; elsewhere the flag is the answer.
+        const accepted = await acceptSignedOutDevices({
+          apiUrl: nexusApiUrlArg(args),
+          confirm: confirmSignedOut(false) ?? confirmSignedOut(true),
+          onCheck: tellSignedOutCheck,
+        });
+        process.stderr.write(
+          accepted.length === 0
+            ? 'No signed-out device is waiting to be accepted.\n'
+            : `Accepted: ${accepted.map((d) => terminalSafe(d.name ?? d.deviceId)).join(', ')}. Run \`cleo cloud sync\` next.\n`,
+        );
+      }
       const { listNexusCloudDevices } = await import(
         /* webpackIgnore: true */ '@cleocode/core/cloud/nexus-cloud.js'
       );

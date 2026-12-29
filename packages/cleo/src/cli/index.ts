@@ -80,6 +80,15 @@ enforceNodeVersion();
 // exists, drop it from the environment so no spawned tool inherits it.
 releaseCliThreadpoolEnv();
 
+// T16024: who started this process's launcher, for the identity walk when `ps` fails
+// (LAUNCHER_PARENT_KEY in core terminal-identity.ts). No child inherits it.
+Reflect.set(
+  globalThis,
+  Symbol.for('cleocode.sessions.launcherParent'),
+  process.env['CLEO_LAUNCHER_PARENT'],
+);
+delete process.env['CLEO_LAUNCHER_PARENT'];
+
 // T13126 — answer the module resolutions that dominate CLI startup without
 // Node re-parsing each package's whole `exports` map per import edge
 // (nodejs/node#66485). Every command module and all of CORE arrive through
@@ -335,14 +344,18 @@ async function runCli(argv: string[]): Promise<void> {
 
   // T15084: the binding-only worktree read opens no store, so it skips startup
   // maintenance and the command tree (the Orca launch hook calls it per launch).
+  // T16296: so does the read of the unexplained ones.
   if (
     argv[0] === 'worktree' &&
     argv[1] === 'list' &&
-    argv.includes('--bindings') &&
+    (argv.includes('--bindings') || argv.includes('--unexplained')) &&
     !argv.some((arg) => arg === '--help' || arg === '-h' || arg === '--describe')
   ) {
-    const { bindingsConflicts, emitWorktreeBindings } = await import('./lib/worktree-bindings.js');
-    await emitWorktreeBindings(bindingsConflicts(argv));
+    const { bindingsConflicts, emitUnexplainedWorktrees, emitWorktreeBindings } = await import(
+      './lib/worktree-bindings.js'
+    );
+    const emit = argv.includes('--unexplained') ? emitUnexplainedWorktrees : emitWorktreeBindings;
+    await emit(bindingsConflicts(argv));
     return;
   }
 
@@ -474,6 +487,29 @@ function asCittyCliError(value: unknown): CittyCliError | null {
   if (typeof code !== 'string') return null;
   return value as CittyCliError;
 }
+
+/**
+ * Commands that still run while the damaged global store is stopped (T15933): they inspect or
+ * recover a store, install a fixed CLEO, or (`hook`, `run`) serve a harness or a build and
+ * report no store data.
+ */
+const STOPPED_STORE_COMMANDS = new Set([
+  'doctor',
+  'backup',
+  'restore',
+  'self-update',
+  'upgrade',
+  'hook',
+  'run',
+  'version',
+]);
+
+/**
+ * Commands that still show recovery information while another process holds the damaged global
+ * store, with a `W_DB_DAMAGED` warning (T15933). Closing the holders can take a while, and a
+ * recovering agent needs its own project's records meanwhile.
+ */
+const HELD_STORE_READS = new Set(['briefing', 'resume', 'show', 'session board', 'session status']);
 
 /**
  * Drop-in replacement for citty's `runMain` that ALWAYS emits a LAFS envelope
@@ -703,6 +739,13 @@ async function runMainWithLafsEnvelope(
   await withWarningCollector(collector, async () => {
     await prepareCommand();
     try {
+      // T15933: the startup writes above opened the global store. If it is damaged, stop here,
+      // except for the commands that inspect or recover a store and for harness hooks.
+      const [verb = '', sub = ''] = rawArgs.filter((a) => !a.startsWith('-'));
+      if (!worktreeInventory && !STOPPED_STORE_COMMANDS.has(verb))
+        (await import('@cleocode/core/store/dual-scope-db.js')).assertGlobalStoreNotStopped(
+          HELD_STORE_READS.has(verb) || HELD_STORE_READS.has(`${verb} ${sub}`),
+        );
       await runCommand(cmd, { rawArgs });
     } catch (err) {
       // NOTE: every branch in this catch ends in `settleThenExit`, which exits

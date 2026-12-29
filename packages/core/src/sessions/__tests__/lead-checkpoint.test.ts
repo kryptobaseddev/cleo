@@ -16,8 +16,9 @@ import { resolveGoalStartAuthority } from '../../goal/start-authority.js';
 import { writeLeadRecord } from '../../orchestrate/lead-records.js';
 import { leadRecordsDir } from '../../orchestrate/lead-records-dir.js';
 import { recordWorker } from '../../orchestrate/worker-records.js';
-import { drainWarnings } from '../../output.js';
+import { drainWarnings, takeWarningReceipt } from '../../output.js';
 import { writeProjectResumeAnchors } from '../../project-info.js';
+import { reapOrphanedServers } from '../../resources/supervised-server.js';
 import { sessionStart, sessionStatus } from '../../session/engine-ops.js';
 import {
   bindTestSession,
@@ -25,6 +26,7 @@ import {
   seedTasks,
   type TestDbEnv,
 } from '../../store/__tests__/test-db-helper.js';
+import { awaitBackgroundOps } from '../../store/background-ops.js';
 import { addLeadDirective } from '../../store/lead-directives.js';
 import {
   bindTerminalToSession,
@@ -36,25 +38,36 @@ import {
 } from '../../store/session-store.js';
 import { getNativeTasksDb } from '../../store/sqlite.js';
 import { setClaimClock } from '../../store/task-claim.js';
-import { heartbeatProjectSession } from '../../task-work/claims.js';
+import { heartbeatLeadCheckpoint, heartbeatProjectSession } from '../../task-work/claims.js';
 import { linkTaskPr } from '../../tasks/pr-link.js';
 import { updateTask } from '../../tasks/update.js';
-import { registerBackgroundJob } from '../background-jobs.js';
+import {
+  holdBackgroundJob,
+  listBackgroundJobs,
+  registerBackgroundJob,
+  releaseBackgroundJob,
+  removeBackgroundJob,
+} from '../background-jobs.js';
 import { computeBriefing } from '../briefing.js';
 import {
   isLeadSession,
   LEAD_CHECKPOINT_KEY,
+  LEAD_CHECKPOINT_PREVIOUS_KEY,
   LEAD_CHECKPOINT_THROTTLE_MS,
   type LeadCrashCheckpoint,
+  readDerivedLeadWork,
   readLeadCheckpointItems,
   readLeadCrashCheckpoint,
   refreshLeadCrashCheckpoint,
+  takeLeadActionReminder,
+  warnUnsavedWork,
 } from '../lead-checkpoint.js';
 import { startImplicitSession } from '../orphan-recovery.js';
 import {
   computeLeadContinuity,
   computeResumeBoard,
   computeResumeSummary,
+  readLeadCheckpointRecovery,
   readResumeLead,
 } from '../resume-board.js';
 import { TERMINAL_KEY_SOURCES } from '../terminal-identity.js';
@@ -93,6 +106,11 @@ async function checkpointChildBundle(root: string): Promise<string> {
             },
           });
           process.stdout.write('CHECKPOINT_READY:' + JSON.stringify({ started, externalAt }) + '\\n');
+          setInterval(() => {}, 1000);
+        } else if (mode === 'hold') {
+          await updateTask({ taskId: 'T1', notes: 'STOP: no transfer' }, root);
+          await updateTask({ taskId: 'T1', notes: 'Progress' }, root);
+          process.stdout.write('CHECKPOINT_READY:{}\\n');
           setInterval(() => {}, 1000);
         } else {
           const checkpoint = await readLeadCrashCheckpoint(root, Number(process.argv[4]));
@@ -160,14 +178,14 @@ describe('lead crash checkpoint (T15649)', () => {
   let env: TestDbEnv;
 
   /** A real AgentMBX process answering that harness session `holder` leads this project. */
-  const seat = (holder: string) => {
+  const seat = (holder: string, delay = 0, leadState = 'live') => {
     const { id } = JSON.parse(readFileSync(join(env.cleoDir, 'project.json'), 'utf8')) as {
       id: string;
     };
     const state = {
       key: id,
       epoch: 1,
-      state: 'live',
+      state: leadState,
       evidence: null,
       head: {
         agent: 'the-lead',
@@ -188,7 +206,7 @@ describe('lead crash checkpoint (T15649)', () => {
     const binary = join(env.tempDir, 'agentmbx');
     writeFileSync(
       binary,
-      `#!/bin/sh\ntest "$1 $2" = 'lead state' || exit 9\necho '${JSON.stringify(state)}'\n`,
+      `#!/bin/sh\ntest "$1 $2" = 'lead state' || exit 9\n/bin/sleep ${delay}\necho '${JSON.stringify(state)}'\n`,
       { mode: 0o700 },
     );
     vi.stubEnv('CLEO_AGENTMBX_BIN', binary);
@@ -285,6 +303,41 @@ describe('lead crash checkpoint (T15649)', () => {
     vi.unstubAllEnvs();
     vi.restoreAllMocks();
     await env.cleanup();
+  });
+
+  it('T16200 prioritizes claimed checkouts without reading notes or probing paths twice', async () => {
+    const db = getNativeTasksDb(env.tempDir);
+    if (!db) throw new Error('fixture store is not open');
+    const sql = vi.spyOn(db, 'prepare');
+    // The claimed checkout and main both fall outside the first eight registrations.
+    const checkouts = Array.from({ length: 12 }, (_, i) => ({
+      path: join(env.tempDir, `T${14 - i}`),
+      taskId: `T${14 - i}`,
+      branch: null,
+      head: null,
+    }));
+    const main = { path: env.tempDir, taskId: null, branch: 'main', head: null };
+    vi.spyOn(await import('../resume-git.js'), 'readResumeCheckouts').mockResolvedValue({
+      checkouts: [...checkouts, main],
+      byTask: new Map(),
+    });
+    const probe = vi
+      .spyOn(await import('../../project-scope.js'), 'isGitLinkedCheckout')
+      .mockImplementation((path) => path !== env.tempDir);
+    drainWarnings();
+    await warnUnsavedWork(env.tempDir);
+    const warning = drainWarnings()?.find((w) => w.code === 'W_UNSAVED_WORK')?.message;
+    expect(warning).toContain('13 of 13 checkouts');
+    expect(warning).toContain(`${env.tempDir}, ${join(env.tempDir, 'T3')} (T3)`);
+    const reads = sql.mock.calls
+      .map(([query]) => query)
+      .filter((q) => q.includes('claimed_by_session'));
+    expect(reads).toHaveLength(1);
+    expect(reads[0]).not.toContain('notes_json');
+    // Root resolution has its own probes outside the checkout scan.
+    for (const { path } of checkouts) {
+      expect(probe.mock.calls.filter(([dir]) => dir === path)).toHaveLength(1);
+    }
   });
 
   it('T15778 names every changed PR and counts default-branch merges since the checkpoint', async () => {
@@ -656,6 +709,39 @@ echo '${JSON.stringify({ data: { repository } })}'
     });
   });
 
+  it('T15688 keeps a STOP whose writer was killed, through every automatic checkpoint', async () => {
+    const bundle = await checkpointChildBundle(env.tempDir);
+    const writer = spawn(process.execPath, [bundle, env.tempDir, 'hold'], {
+      cwd: env.tempDir,
+      env: {
+        ...process.env,
+        CLEO_SESSION_ID: LEAD,
+        CLEO_DIR: env.cleoDir,
+        CLEO_HOME: join(env.tempDir, '.cleo-home'),
+      },
+      stdio: ['ignore', 'pipe', 'inherit'],
+    });
+    const exited = new Promise<NodeJS.Signals | null>((done) =>
+      writer.once('exit', (_code, signal) => done(signal)),
+    );
+    await Promise.race([
+      new Promise((ready) => writer.stdout.once('data', ready)),
+      exited.then(() => Promise.reject(new Error('the writer exited before it was ready'))),
+    ]);
+    writer.kill('SIGKILL');
+    expect(await exited).toBe('SIGKILL');
+
+    const shown = async () =>
+      expect(await readResumeLead(env.tempDir, false)).toMatchObject({
+        standingHolds: { total: 1, notes: [{ taskId: 'T1', text: 'STOP: no transfer' }] },
+      });
+    await shown();
+    // The hook and crash copies live beside the notes, so none of them retires a hold.
+    await refreshLeadCrashCheckpoint(env.tempDir, LEAD, { force: true });
+    await heartbeatProjectSession(env.tempDir, LEAD);
+    await shown();
+  });
+
   it('commits intent atomically and a fresh reader recovers every seeded item with its age', async () => {
     const db = getNativeTasksDb(env.tempDir);
     if (!db) throw new Error('fixture store is not open');
@@ -822,6 +908,602 @@ echo '${JSON.stringify({ data: { repository } })}'
     });
   }, 30_000);
 
+  it.each([
+    'never saved',
+    'automatic seed',
+  ])('T15942 recovers attributable work without a saved action (%s)', async (mode) => {
+    if (mode === 'automatic seed') await heartbeatProjectSession(env.tempDir, LEAD);
+    const before = await env.accessor.getMetaValue(LEAD_CHECKPOINT_KEY);
+    await updateTask({ taskId: 'T1', notes: 'Newest lead report' }, env.tempDir, env.accessor);
+    actAs(NEXT_LEAD, 'successor');
+    const lead = await readResumeLead(env.tempDir, false);
+    const briefing = await computeBriefing(env.tempDir);
+    const resume = await computeResumeBoard(env.tempDir, { mbx: false, prs: false });
+    for (const view of [lead, briefing.resume, resume.summary]) {
+      expect(JSON.stringify(view)).toContain('Newest lead report');
+      expect(JSON.stringify(view)).toMatch(/derived.*unconfirmed/i);
+      expect(JSON.stringify(view)).toContain('cleo session board --lead --crash-checkpoint');
+    }
+    expect(lead.leadTransfer.authorized).toBe(false);
+    expect(lead.checkpointAge?.freshness).toBe('unknown');
+    const facts = await readLeadCheckpointRecovery(env.tempDir);
+    expect(facts).toMatchObject({
+      source: 'derived',
+      transferAuthorized: false,
+      intent: null,
+      tasks: [{ id: 'T3', sessionId: 'ses_worker', latestNote: 'worker progress' }],
+      prs: [{ taskId: 'T2', number: 430, headSha: HEAD }],
+      workers: [{ taskId: 'T3', sessionId: 'ses_worker' }],
+      jobs: [{ purpose: 'watch merges' }],
+    });
+    expect(JSON.stringify(facts)).not.toContain('secret');
+    expect(Buffer.byteLength(JSON.stringify(facts))).toBeLessThanOrEqual(8192);
+    expect(await env.accessor.getMetaValue(LEAD_CHECKPOINT_KEY)).toEqual(before);
+  });
+
+  it('T15942 a saved action retains its blockers while recovery shows newer claims', async () => {
+    await saveAction();
+    const stored = await readLeadCrashCheckpoint(env.tempDir);
+    expect(stored?.tasks.map((task) => task.id)).not.toContain('T2');
+    await env.accessor.updateTaskFields('T2', {
+      claimedBySession: WORKER,
+      claimedByAgent: 'another-worker',
+      claimedAt: new Date().toISOString(),
+      leaseExpiresAt: new Date(Date.now() + 3_600_000).toISOString(),
+    });
+    const readAt = Date.now();
+    const view = await readLeadCheckpointRecovery(env.tempDir);
+    // The saved time must not date lists that were read just now.
+    expect(Date.parse('listsReadAt' in view ? view.listsReadAt : '')).toBeGreaterThanOrEqual(
+      readAt,
+    );
+    expect(view).toMatchObject({
+      at: stored?.at,
+      intent: { savedNextAction: 'Merge PR #430', blockers: ['review pending'] },
+      tasks: expect.arrayContaining([expect.objectContaining({ id: 'T2', sessionId: WORKER })]),
+    });
+    expect(Buffer.byteLength(JSON.stringify(view))).toBeLessThanOrEqual(8192);
+    expect((await readLeadCrashCheckpoint(env.tempDir))?.tasks).toEqual(stored?.tasks);
+  });
+
+  it('T16039 every checkpoint read follows the present hold and keeps the stored command', async () => {
+    await saveAction();
+    const stored = await env.accessor.getMetaValue<LeadCrashCheckpoint>(LEAD_CHECKPOINT_KEY);
+    await env.accessor.setMetaValue(LEAD_CHECKPOINT_PREVIOUS_KEY, stored);
+    const id = stored?.jobs[0]?.id ?? '';
+    const jobs = async () => {
+      const now = await readLeadCrashCheckpoint(env.tempDir);
+      const views = [
+        now,
+        await readDerivedLeadWork(env.tempDir, now),
+        await readLeadCheckpointRecovery(env.tempDir),
+        await readLeadCheckpointRecovery(env.tempDir, true),
+      ];
+      return views.map((view) => (view && 'jobs' in view ? view.jobs : undefined));
+    };
+    const plain = await jobs();
+    for (const view of plain)
+      expect(view).toMatchObject([
+        {
+          id,
+          command: expect.any(String),
+          restartHint: expect.stringContaining('restart watcher'),
+        },
+      ]);
+
+    const hold = await holdBackgroundJob(env.tempDir, id, 'Wait for the owner');
+    for (const view of await jobs()) {
+      expect(view).toMatchObject([
+        {
+          id,
+          purpose: 'watch merges',
+          restartHold: hold,
+          releaseCommand: `cleo session job release ${id} --hold-id ${hold.id}`,
+        },
+      ]);
+      expect(JSON.stringify(view)).not.toMatch(/run watcher|restart watcher/);
+    }
+    expect(await env.accessor.getMetaValue(LEAD_CHECKPOINT_KEY)).toEqual(stored);
+
+    await releaseBackgroundJob(env.tempDir, id, hold.id);
+    expect(await jobs()).toEqual(plain);
+
+    const registry = join(env.cleoDir, 'background-jobs.json');
+    const saved = readFileSync(registry, 'utf8');
+    writeFileSync(registry, '{not json');
+    const unreadable = await jobs();
+    writeFileSync(registry, saved);
+    await removeBackgroundJob(env.tempDir, id);
+    const [current, derived, recovery, previous] = await jobs();
+    // The derived lists hold only what the registry has now.
+    expect([derived, recovery]).toEqual([[], []]);
+    for (const view of [...unreadable, current, previous]) {
+      expect(view).toMatchObject([{ id, hold: 'hold unknown, check the job' }]);
+      expect(JSON.stringify(view)).not.toMatch(/run watcher|restart watcher/);
+    }
+  });
+
+  it('T16040 the stop note of a held server names the job, never its command line', async () => {
+    const old = 'Supervised server stopped (ttl): node ./earlier-server: 1 min. Log: old.log';
+    await updateTask({ taskId: 'T1', notes: old }, env.tempDir, env.accessor);
+    // The derived task list holds claimed tasks only.
+    await env.accessor.updateTaskFields('T1', {
+      claimedBySession: LEAD,
+      claimedByAgent: 'lead',
+      claimedAt: '2026-12-24T00:00:00.000Z',
+      leaseExpiresAt: '2099-01-01T00:00:00.000Z',
+    });
+    await saveAction();
+    const logPath = join(env.cleoDir, 'server.log');
+    const { id } = await registerBackgroundJob(env.tempDir, {
+      command: 'node ./held-server --port 1',
+      purpose: 'preview',
+      restartHint: 'cleo run --class server -- node ./held-server --port 1',
+      sessionId: LEAD,
+      server: {
+        argv: ['node', './held-server', '--port', '1'],
+        cwd: env.tempDir,
+        logPath,
+        heapMb: 256,
+        ceilingBytes: 1024 ** 3,
+        idleMs: 60_000,
+        ttlMs: 60_000,
+        graceMs: 1,
+        taskId: 'T1',
+        ownerPid: null,
+        serverPid: null,
+        serverStartedAtMs: null,
+        supervisorStartedAtMs: 1,
+        stoppedAt: null,
+        stopReason: null,
+        peakFootprintBytes: 0,
+      },
+    });
+    await holdBackgroundJob(env.tempDir, id, 'Wait for the owner');
+
+    expect(await reapOrphanedServers(env.tempDir)).toEqual([id]);
+
+    const notes = (await env.accessor.loadSingleTask('T1'))?.notes ?? [];
+    expect(notes.at(-1)).toContain(`Supervised server ${id} stopped (supervisor-lost)`);
+    expect(notes.at(-1)).toContain(`Log: ${logPath}`);
+    expect(notes.some((note) => note.includes(old))).toBe(true);
+    const now = await readLeadCrashCheckpoint(env.tempDir);
+    const derived = await readDerivedLeadWork(env.tempDir, now);
+    expect(derived?.tasks.find((task) => task.id === 'T1')?.latestNote).toContain(id);
+    const reads = [
+      now,
+      derived,
+      await readLeadCheckpointRecovery(env.tempDir),
+      await readResumeLead(env.tempDir, false, true),
+      await computeResumeSummary(env.tempDir, true),
+      await computeBriefing(env.tempDir),
+    ];
+    for (const read of reads) expect(JSON.stringify(read)).not.toContain('held-server');
+  });
+
+  it('T16039 long hold reasons keep the checkpoint read within its budget', async () => {
+    for (let i = 0; i < 30; i++)
+      await registerBackgroundJob(env.tempDir, {
+        command: 'w',
+        purpose: 'p',
+        restartHint: 'w',
+        sessionId: LEAD,
+      });
+    await saveAction();
+    for (const { id } of await listBackgroundJobs(env.tempDir))
+      await holdBackgroundJob(env.tempDir, id, 'r'.repeat(300));
+    const read = await readLeadCrashCheckpoint(env.tempDir);
+    expect(Buffer.byteLength(JSON.stringify(read))).toBeLessThanOrEqual(8192);
+    expect((read?.jobs.length ?? 0) + (read?.omitted.jobs ?? 0)).toBe(31);
+    expect(read?.omitted.jobs).toBeGreaterThan(0);
+  });
+
+  it('T15942 both snapshots give the hold counts of now, the current one beside the newer work', async () => {
+    await saveAction();
+    const taken = await readLeadCrashCheckpoint(env.tempDir);
+    await env.accessor.setMetaValue(LEAD_CHECKPOINT_PREVIOUS_KEY, taken);
+    // Written behind the back of the lead, so neither snapshot knows them. T3 is no root.
+    for (const id of ['T1', 'T3'])
+      await env.accessor.updateTaskFields(id, {
+        notesJson: JSON.stringify(['2026-12-27 08:00:00 UTC: STOP: wait for the owner']),
+        claimedBySession: WORKER,
+        claimedByAgent: 'another-worker',
+        claimedAt: new Date().toISOString(),
+        leaseExpiresAt: new Date(Date.now() + 3_600_000).toISOString(),
+      });
+    const counts = { holdsTotal: 1, outsideHolds: expect.stringMatching(/^1 /) };
+    const previous = await readLeadCheckpointRecovery(env.tempDir, true);
+    expect(previous).toMatchObject({ ...counts, at: taken?.at });
+    expect(previous).not.toHaveProperty('listsReadAt');
+    expect(await readLeadCheckpointRecovery(env.tempDir)).toMatchObject({
+      ...counts,
+      at: taken?.at,
+      listsReadAt: expect.any(String),
+      tasks: expect.arrayContaining([expect.objectContaining({ id: 'T1', sessionId: WORKER })]),
+    });
+  });
+
+  it('T15942 an automatic seed cannot mask a .19 typed continuation and its STOP', async () => {
+    const stop = 'STOP delivery pending review';
+    await updateTask(
+      { taskId: 'T1', notes: 'Review PR #430', checkpointPr: 430, checkpointBlockers: [stop] },
+      env.tempDir,
+      env.accessor,
+    );
+    // A .19 project has a stamped continuation note and no machine snapshot.
+    await env.accessor.setMetaValue(LEAD_CHECKPOINT_KEY, null);
+    const original = await readLeadCheckpointRecovery(env.tempDir);
+    expect(original).toMatchObject({
+      source: 'continuation-note',
+      intent: { savedNextAction: 'Review PR #430', blockers: [stop] },
+    });
+    drainWarnings();
+    await heartbeatProjectSession(env.tempDir, LEAD);
+    const warning = drainWarnings()?.find((entry) => entry.code === 'W_LEAD_ACTION');
+    expect(await readLeadCheckpointRecovery(env.tempDir)).toMatchObject({
+      source: 'continuation-note',
+      intent: { savedNextAction: 'Review PR #430', blockers: [stop] },
+      holds: [{ text: stop }],
+      transferAuthorized: false,
+    });
+    expect(warning).toBeUndefined();
+    expect(await readLeadCrashCheckpoint(env.tempDir)).toMatchObject({ intent: null });
+  });
+
+  it('T15942 warns a lead bound to a worker without seating the worker', async () => {
+    await bindTestSession(env, WORKER);
+    await setSessionSpawnedBy(WORKER, LEAD, env.tempDir);
+    actAs(WORKER, LEAD_HARNESS, 'lead');
+    drainWarnings();
+    await heartbeatProjectSession(env.tempDir, WORKER);
+    const warning = drainWarnings()?.find((entry) => entry.code === 'W_LEAD_NOT_RECORDED');
+    expect(warning?.message).toContain(WORKER);
+    expect(warning?.message).toContain('cleo session board --lead');
+    expect(warning?.message).not.toContain('session start --agent');
+    expect(warning?.message).not.toContain('cleo session end');
+    expect(await readLeadCrashCheckpoint(env.tempDir)).toBeNull();
+    expect(await readLeadCheckpointRecovery(env.tempDir)).toMatchObject({
+      source: 'derived',
+      intent: null,
+      transferAuthorized: false,
+    });
+  });
+
+  it('T15942 warns an unverified caller without trusting a lead role or creating a seat', async () => {
+    vi.stubEnv('CLEO_AGENTMBX_DISABLE', '1');
+    vi.stubEnv('CLEO_AGENT_ID', 'the-lead');
+    drainWarnings();
+    await heartbeatProjectSession(env.tempDir, LEAD);
+    const warning = drainWarnings()?.find((entry) => entry.code === 'W_LEAD_NOT_RECORDED');
+    expect(warning?.message).toContain('cleo session board --lead');
+    expect(warning?.message).not.toContain('session start --agent');
+    expect(warning?.message).not.toContain('cleo session end');
+    expect(await readLeadCrashCheckpoint(env.tempDir)).toBeNull();
+    expect(await readLeadCheckpointRecovery(env.tempDir)).toMatchObject({
+      source: 'derived',
+      transferAuthorized: false,
+      tasks: [{ id: 'T3', sessionId: 'ses_worker' }],
+    });
+  });
+
+  it.each([
+    'CLAUDE_CODE_SESSION_ID',
+    'CODEX_THREAD_ID',
+    'KIMI_CODE_SESSION_ID',
+  ])('T15942 a verified %s lead needs neither a role flag nor a hook', async (provider) => {
+    vi.stubEnv('CLAUDE_CODE_SESSION_ID', undefined);
+    vi.stubEnv(provider, LEAD_HARNESS);
+    vi.stubEnv('CLEO_AGENT_ROLE', undefined);
+    drainWarnings();
+    await heartbeatProjectSession(env.tempDir, LEAD);
+    expect(drainWarnings()).toContainEqual(expect.objectContaining({ code: 'W_LEAD_ACTION' }));
+    expect(await readLeadCrashCheckpoint(env.tempDir)).toMatchObject({
+      sessionId: LEAD,
+      intent: null,
+      tasks: [{ id: 'T3' }],
+    });
+  });
+
+  it('T15942 reminds a verified seat in a shell with no provider or Stop hook', async () => {
+    await refreshLeadCrashCheckpoint(env.tempDir, LEAD);
+    vi.stubEnv('CLAUDE_CODE_SESSION_ID', undefined);
+    vi.stubEnv('CLEO_AGENT_ROLE', undefined);
+    drainWarnings();
+    await heartbeatProjectSession(env.tempDir, LEAD);
+    expect(drainWarnings()).toContainEqual(expect.objectContaining({ code: 'W_LEAD_ACTION' }));
+  });
+
+  /** Whether an ordinary command two minutes after the last save advanced the checkpoint. */
+  const refreshes = async (sessionId = LEAD) => {
+    const before = await readLeadCrashCheckpoint(env.tempDir);
+    if (!before) throw new Error('no checkpoint to refresh');
+    drainWarnings();
+    await heartbeatProjectSession(env.tempDir, sessionId, Date.parse(before.at) + 120_000);
+    return (await readLeadCrashCheckpoint(env.tempDir))?.at !== before.at;
+  };
+  /** The warnings of a command whose output was written, as the CLI confirms them. */
+  const printed = async () => {
+    const warnings = drainWarnings();
+    takeWarningReceipt()?.();
+    await awaitBackgroundOps();
+    return warnings;
+  };
+  const notLead = async () =>
+    (await printed())?.find((entry) => entry.code === 'W_LEAD_NOT_RECORDED');
+
+  it.each([
+    'lead',
+    undefined,
+  ])('T15942 a lead whose AgentMBX answers in 200 ms keeps saving and is not told it is no lead (role %s)', async (role) => {
+    vi.stubEnv('CLEO_AGENT_ROLE', role);
+    seat(LEAD_HARNESS, 0.2);
+    await heartbeatProjectSession(env.tempDir, LEAD);
+    expect(await notLead()).toBeUndefined();
+    expect(await refreshes()).toBe(true);
+    expect(await notLead()).toBeUndefined();
+  });
+
+  it('T15942 a timed-out check is unknown: only the verified owner keeps saving, and nobody is warned', async () => {
+    await heartbeatProjectSession(env.tempDir, LEAD);
+    seat(LEAD_HARNESS, 5);
+    expect(await refreshes()).toBe(true);
+    expect(await notLead()).toBeUndefined();
+    // Another conversation of the same session, and an owner no check ever verified.
+    vi.stubEnv('CLAUDE_CODE_SESSION_ID', 'another-harness');
+    expect(await refreshes()).toBe(false);
+    expect(await notLead()).toBeUndefined();
+    vi.stubEnv('CLAUDE_CODE_SESSION_ID', LEAD_HARNESS);
+    const { seat: _, ...old } =
+      (await env.accessor.getMetaValue<Record<string, unknown>>(LEAD_CHECKPOINT_KEY)) ?? {};
+    await env.accessor.setMetaValue(LEAD_CHECKPOINT_KEY, old);
+    expect(await refreshes()).toBe(false);
+  }, 30_000);
+
+  it('T15942 a stuck AgentMBX gets one full wait a minute, however often the lead saves', async () => {
+    await heartbeatProjectSession(env.tempDir, LEAD);
+    const start = Date.parse((await readLeadCrashCheckpoint(env.tempDir))?.at ?? '');
+    seat(LEAD_HARNESS, 5);
+    const took = async (afterMs: number) => {
+      const from = performance.now();
+      await heartbeatProjectSession(env.tempDir, LEAD, start + afterMs);
+      return performance.now() - from;
+    };
+    expect(await took(30_000)).toBeLessThan(1000);
+    expect(await took(70_000)).toBeGreaterThan(1400);
+    expect(await took(80_000)).toBeLessThan(1000);
+    // Saves between the full checks must not postpone the next one.
+    for (const [afterMs, claimedBySession] of [
+      [90_000, LEAD],
+      [110_000, null],
+    ] as const) {
+      await env.accessor.updateTaskFields('T2', {
+        claimedBySession,
+        claimedByAgent: claimedBySession,
+        claimedAt: claimedBySession && new Date().toISOString(),
+        leaseExpiresAt: claimedBySession && new Date(Date.now() + 3_600_000).toISOString(),
+      });
+      expect(await took(afterMs)).toBeLessThan(1000);
+      const saved = await readLeadCrashCheckpoint(env.tempDir);
+      expect(Date.parse(saved?.at ?? '')).toBe(start + afterMs);
+    }
+    expect(await took(135_000)).toBeGreaterThan(1400);
+  });
+
+  it('T15942 an owner AgentMBX has since replaced cannot save during a later timeout', async () => {
+    await heartbeatProjectSession(env.tempDir, LEAD);
+    seat('new-lead-harness');
+    expect(await refreshes()).toBe(false);
+    seat(LEAD_HARNESS, 5);
+    expect(await refreshes()).toBe(false);
+  }, 30_000);
+
+  it('T15942 a lead in a shell without a provider id still saves, until another lead is live', async () => {
+    await heartbeatProjectSession(env.tempDir, LEAD);
+    vi.stubEnv('CLAUDE_CODE_SESSION_ID', undefined);
+    vi.stubEnv('CLEO_AGENT_ROLE', undefined);
+    expect(await refreshes()).toBe(true);
+    seat('new-lead-harness');
+    expect(await refreshes()).toBe(false);
+  });
+
+  it('T15942 tells a caller that AgentMBX names a live lead in another conversation', async () => {
+    seat('new-lead-harness');
+    vi.stubEnv('CLEO_AGENT_ROLE', undefined);
+    drainWarnings();
+    await heartbeatProjectSession(env.tempDir, LEAD);
+    expect((await notLead())?.message).toContain('the-lead');
+    expect(await readLeadCrashCheckpoint(env.tempDir)).toBeNull();
+    // An agent working under its own name never claimed to lead.
+    const session = await getSession(LEAD, env.tempDir);
+    if (!session) throw new Error('missing session');
+    await env.accessor.upsertSingleSession({ ...session, agentHandle: 'reviewer' });
+    await heartbeatProjectSession(env.tempDir, LEAD, Date.now() + 120_000);
+    expect(await notLead()).toBeUndefined();
+  });
+
+  const nextTo = async (sessionId: string, conversation: string, name: string, parent?: string) => {
+    const lead = await getSession(LEAD, env.tempDir);
+    if (!lead) throw new Error('missing session');
+    await env.accessor.upsertSingleSession({
+      ...lead,
+      id: sessionId,
+      agentHandle: name,
+      agentIdentifier: name,
+      parentSessionId: parent,
+    });
+    actAs(sessionId, conversation);
+  };
+
+  it('T15942 a refusal that comes after the response is shown by the next command, once', async () => {
+    seat('new-lead-harness', 0.3);
+    vi.stubEnv('CLEO_AGENT_ROLE', undefined);
+    const at = Date.now();
+    drainWarnings();
+    const command = async (afterMs: number) => {
+      const response = new AbortController();
+      const beat = heartbeatLeadCheckpoint(env.tempDir, LEAD, at + afterMs, response.signal);
+      setTimeout(() => response.abort(), 250);
+      await beat;
+      return (await notLead())?.message;
+    };
+    expect(await command(0)).toBeUndefined();
+    expect(await command(1000)).toContain('The live lead is the-lead');
+    expect(await command(2000)).toBeUndefined();
+  });
+
+  it('T15942 a refusal found at a turn end is shown by the next command', async () => {
+    seat('new-lead-harness', 0.6);
+    vi.stubEnv('CLEO_AGENT_ROLE', undefined);
+    const at = Date.now();
+    await refreshLeadCrashCheckpoint(env.tempDir, LEAD, { external: true, nowMs: at });
+    await heartbeatProjectSession(env.tempDir, LEAD, at + 1000);
+    expect((await notLead())?.message).toContain('the-lead');
+  });
+
+  it('T15942 two sessions that are both not the lead are each told once', async () => {
+    seat('new-lead-harness');
+    const at = Date.now();
+    const told = [];
+    for (let i = 0; i < 3; i++)
+      for (const [sessionId, conversation] of [
+        [LEAD, 'one'],
+        [NEXT_LEAD, 'two'],
+      ] as const) {
+        await nextTo(sessionId, conversation, 'the-lead');
+        drainWarnings();
+        await heartbeatProjectSession(env.tempDir, sessionId, at + i * 1000);
+        told.push(!!(await notLead()));
+      }
+    expect(told).toEqual([true, true, false, false, false, false]);
+  });
+
+  it('T15942 a named subagent in the conversation of the lead is not told it is no lead', async () => {
+    await heartbeatProjectSession(env.tempDir, LEAD);
+    const lead = await getSession(LEAD, env.tempDir);
+    if (!lead) throw new Error('missing session');
+    await env.accessor.upsertSingleSession({ ...lead, agentHandle: 'the-lead' });
+    await nextTo(NEXT_LEAD, LEAD_HARNESS, 'sub', LEAD);
+    vi.stubEnv('CLEO_AGENT_ID', 'sub');
+    drainWarnings();
+    await heartbeatProjectSession(env.tempDir, NEXT_LEAD);
+    expect(await notLead()).toBeUndefined();
+    // The lead itself, bound to that child, still is.
+    vi.stubEnv('CLEO_AGENT_ID', 'the-lead');
+    await heartbeatProjectSession(env.tempDir, NEXT_LEAD);
+    expect((await notLead())?.message).toContain(NEXT_LEAD);
+  });
+
+  it('T15942 names the command that moves the seat to this conversation, not its provider id', async () => {
+    seat('new-lead-harness');
+    vi.stubEnv('CLEO_AGENT_ROLE', undefined);
+    drainWarnings();
+    await heartbeatProjectSession(env.tempDir, LEAD);
+    const message = (await notLead())?.message;
+    expect(message).toContain(
+      'agentmbx identity claim the-lead --cli claude --session "$CLAUDE_CODE_SESSION_ID"',
+    );
+    expect(message).not.toContain(LEAD_HARNESS);
+  });
+
+  it('T15942 with a stuck AgentMBX only one of several simultaneous commands waits longer', async () => {
+    seat('new-lead-harness', 5);
+    await nextTo(NEXT_LEAD, 'agent', 'worker');
+    const at = Date.now();
+    const took = () =>
+      Promise.all(
+        Array.from({ length: 4 }, async () => {
+          const from = performance.now();
+          await heartbeatLeadCheckpoint(env.tempDir, NEXT_LEAD, at);
+          return performance.now() - from;
+        }),
+      );
+    expect((await took()).filter((ms) => ms >= 450)).toHaveLength(1);
+    expect((await took()).filter((ms) => ms >= 450)).toHaveLength(0);
+  });
+
+  it('T15942 a declared lead AgentMBX cannot confirm is told, and waits in full once a minute', async () => {
+    seat(LEAD_HARNESS, 5);
+    const at = Date.now();
+    const run = async (afterMs: number) => {
+      drainWarnings();
+      const from = performance.now();
+      await heartbeatProjectSession(env.tempDir, LEAD, at + afterMs);
+      return [performance.now() - from > 1400, (await printed())?.map(({ code }) => code) ?? []];
+    };
+    expect(await run(0)).toEqual([true, ['W_LEAD_SEAT_UNVERIFIED']]);
+    expect(await run(1000)).toEqual([false, []]);
+  }, 30_000);
+
+  it('T15942 shows the claims a dead lead lost beside the current ones', async () => {
+    const claim = (id: string, sessionId: string | null) =>
+      env.accessor.updateTaskFields(id, {
+        claimedBySession: sessionId,
+        claimedByAgent: sessionId,
+        claimedAt: sessionId && new Date().toISOString(),
+        leaseExpiresAt: sessionId && new Date(Date.now() + 3_600_000).toISOString(),
+      });
+    await claim('T1', LEAD);
+    await claim('T2', LEAD);
+    await heartbeatProjectSession(env.tempDir, LEAD);
+    const saved = await readLeadCrashCheckpoint(env.tempDir);
+    const session = await getSession(LEAD, env.tempDir);
+    if (!session || !saved) throw new Error('missing lead');
+    await env.accessor.upsertSingleSession({ ...session, status: 'ended' });
+    await claim('T1', null);
+    await claim('T2', NEXT_LEAD);
+    const heldBy = `held by the dead lead at ${saved.at}`;
+    const freed = expect.objectContaining({ id: 'T1', sessionId: LEAD, heldBy });
+    const view = await readLeadCheckpointRecovery(env.tempDir);
+    expect(view).toMatchObject({
+      tasks: expect.arrayContaining([
+        freed,
+        expect.objectContaining({ id: 'T2', sessionId: NEXT_LEAD, heldBy }),
+        expect.not.objectContaining({ heldBy }),
+      ]),
+    });
+    expect((await readLeadCheckpointItems(env.tempDir, 'tasks')).items).toContainEqual(freed);
+    // Finished work was not lost.
+    await env.accessor.updateTaskFields('T1', { status: 'done', pipelineStage: 'contribution' });
+    expect(JSON.stringify(await readLeadCheckpointRecovery(env.tempDir))).not.toContain('"T1"');
+  });
+
+  it('T15942 bounds missing and stale action reminders independently of automatic refreshes', async () => {
+    const start = Date.now();
+    const reminder = async (now: number) => {
+      drainWarnings();
+      await heartbeatProjectSession(env.tempDir, LEAD, now);
+      return drainWarnings()?.find((entry) => entry.code === 'W_LEAD_ACTION')?.message;
+    };
+    const command = 'cleo update T1 --checkpoint-pr 430 --note';
+    expect(await reminder(start)).toContain(command);
+    expect(await reminder(start + 1000)).toBeUndefined();
+    await saveAction();
+    expect(await reminder(start + 60_000)).toBeUndefined();
+    // Refreshing the local facts must not make the saved action young again.
+    await refreshLeadCrashCheckpoint(env.tempDir, LEAD, { nowMs: start + 29 * 60_000 });
+    const stale = await reminder(start + 32 * 60_000);
+    expect(stale).toMatch(/stale/i);
+    expect(stale).toContain(command);
+    expect(await reminder(start + 32 * 60_000 + 1000)).toBeUndefined();
+  });
+
+  it('T15942 forwards only one reminder to the same conversation and bound session', async () => {
+    await heartbeatProjectSession(env.tempDir, LEAD);
+    const read = (id: string, native: string) =>
+      takeLeadActionReminder(env.tempDir, { ...process.env, CLEO_SESSION_ID: id }, native);
+    expect(read(WORKER, LEAD_HARNESS)).toBeUndefined();
+    expect(read(LEAD, 'different')).toBeUndefined();
+    expect(read(LEAD, LEAD_HARNESS)).toContain('cleo update T1 --checkpoint-pr 430');
+    expect(read(LEAD, LEAD_HARNESS)).toBeUndefined();
+  });
+
+  it('T15942 suppresses an outstanding turn reminder when the lead saves the action', async () => {
+    await heartbeatProjectSession(env.tempDir, LEAD);
+    await saveAction();
+    await heartbeatProjectSession(env.tempDir, LEAD);
+    expect(takeLeadActionReminder(env.tempDir, process.env, LEAD_HARNESS)).toBeUndefined();
+  });
+
   it('seeds on the first ordinary lead mutation without inventing intent', async () => {
     await updateTask({ taskId: 'T1', notes: 'ordinary lead mutation' }, env.tempDir, env.accessor);
     expect(await readLeadCrashCheckpoint(env.tempDir)).toBeNull();
@@ -854,7 +1536,7 @@ echo '${JSON.stringify({ data: { repository } })}'
     });
     await bindTestSession(env, WORKER);
     vi.stubEnv('CLEO_AGENT_ROLE', 'worker');
-    await expectUnverified('Worker replacement', 'AgentMBX does not name it');
+    await expectUnverified('Worker replacement', 'AgentMBX does not name it', 'Merge PR #430');
     expect(await readLeadCrashCheckpoint(env.tempDir)).toMatchObject({
       sessionId: LEAD,
       intent: { savedNextAction: 'Merge PR #430' },
@@ -868,8 +1550,11 @@ echo '${JSON.stringify({ data: { repository } })}'
       env.tempDir,
       env.accessor,
     );
-  /** Save as a caller who may not hold the seat: the note is kept and marked, with a warning. */
-  const expectUnverified = async (notes: string, why: string) => {
+  /**
+   * Save as a caller who may not hold the seat: the note is kept and marked, with a warning.
+   * `inForce` is what every reader follows: this save, unless it stays beside the lead's (T16164).
+   */
+  const expectUnverified = async (notes: string, why: string, inForce = notes) => {
     drainWarnings();
     const { task } = await saveAction(notes);
     const saved = task.notes?.at(-1) ?? '';
@@ -883,11 +1568,9 @@ echo '${JSON.stringify({ data: { repository } })}'
         message: expect.stringContaining(why),
       }),
     );
-    // Every reader still takes it as the typed handoff, as on main.
-    expect((await readResumeLead(env.tempDir, false)).handoff).toMatchObject({
-      success: true,
-      data: { savedNextAction: notes },
-    });
+    const board = await readResumeLead(env.tempDir, false);
+    expect(board.handoff).toMatchObject({ success: true, data: { savedNextAction: inForce } });
+    expect('unverifiedSave' in board).toBe(inForce !== notes);
   };
   const bindProcess = (sessionId: string, key: string) =>
     bindTerminalToSession(sessionId, env.tempDir, [{ key, source: 'process', kind: 'harness' }]);
@@ -947,7 +1630,7 @@ echo '${JSON.stringify({ data: { repository } })}'
     await actAsOther(kind);
     await heartbeatProjectSession(env.tempDir, WORKER);
     expect(await refreshLeadCrashCheckpoint(env.tempDir, WORKER, { force: true })).toBe('not-lead');
-    await expectUnverified('Other action', `Session ${WORKER} did not take`);
+    await expectUnverified('Other action', `Session ${WORKER} did not take`, 'Merge PR #430');
     expect(await readLeadCrashCheckpoint(env.tempDir)).toMatchObject({ sessionId: LEAD });
 
     await bindTestSession(env, NEXT_LEAD);
@@ -984,15 +1667,8 @@ echo '${JSON.stringify({ data: { repository } })}'
   });
 
   it('a session started inside the lead harness is its child, never the lead', async () => {
-    vi.spyOn(process, 'ppid', 'get').mockReturnValue(1);
-    await updateSession(LEAD, { status: 'ended', endedAt: new Date().toISOString() }, env.tempDir);
-    vi.stubEnv('CLEO_SESSION_ID', undefined);
+    const start = await inLeadHarness();
     vi.stubEnv('CLEO_AGENT_ROLE', undefined);
-    const start = async (agentHandle?: string) => {
-      const started = await sessionStart(env.tempDir, { agentHandle });
-      if (!started.success || !started.data) throw new Error(JSON.stringify(started));
-      return started.data.id;
-    };
     const expectChild = async (id: string, parent: string) => {
       const session = await getSession(id, env.tempDir);
       expect(session?.parentSessionId).toBe(parent);
@@ -1000,7 +1676,6 @@ echo '${JSON.stringify({ data: { repository } })}'
       expect(await isLeadSession(env.tempDir, session)).toBe(false);
       await heartbeatProjectSession(env.tempDir, id);
       expect(await refreshLeadCrashCheckpoint(env.tempDir, id, { force: true })).toBe('not-lead');
-      // The shared provider key now names the child, so no CLEO_SESSION_ID is needed to act as it.
       await expectUnverified('Worker action', `it is a child of session ${parent}`);
       expect(await readLeadCrashCheckpoint(env.tempDir)).toBeNull();
       expect(await resolveGoalStartAuthority(env.tempDir)).toMatchObject({
@@ -1015,9 +1690,8 @@ echo '${JSON.stringify({ data: { repository } })}'
     // Even one that takes the lead's own name.
     const first = await start('the-lead');
     await expectChild(first, lead);
-    // Ending the first child drops the shared key; the next one still finds the lead.
-    await updateSession(first, { status: 'ended', endedAt: new Date().toISOString() }, env.tempDir);
-    await unbindSessionTerminals(first, env.tempDir);
+    // The next child still finds the lead after the first one ended.
+    await end(first);
     await expectChild(await start('worker-b'), lead);
 
     vi.stubEnv('CLEO_SESSION_ID', lead);
@@ -1038,18 +1712,25 @@ echo '${JSON.stringify({ data: { repository } })}'
     expect(next && (await isLeadSession(env.tempDir, next))).toBe(false);
   });
 
-  /** Start real sessions in the lead's harness, with no parent set by hand. */
+  /**
+   * Start real sessions in the lead's harness, with no parent set by hand, and act as each one.
+   * The conversation stays with its live holder (T15876), so a later session is named explicitly.
+   */
   const inLeadHarness = async () => {
     vi.spyOn(process, 'ppid', 'get').mockReturnValue(1);
     await updateSession(LEAD, { status: 'ended', endedAt: new Date().toISOString() }, env.tempDir);
     vi.stubEnv('CLEO_SESSION_ID', undefined);
     return async (agentHandle?: string) => {
+      vi.stubEnv('CLEO_SESSION_ID', undefined);
       const started = await sessionStart(env.tempDir, { agentHandle });
       if (!started.success || !started.data) throw new Error(JSON.stringify(started));
-      return started.data.id;
+      const { id, boundTo } = started.data;
+      if (boundTo?.includes('agent')) vi.stubEnv('CLEO_SESSION_ID', id);
+      return id;
     };
   };
   const end = async (id: string) => {
+    if (process.env['CLEO_SESSION_ID'] === id) vi.stubEnv('CLEO_SESSION_ID', undefined);
     await updateSession(id, { status: 'ended', endedAt: new Date().toISOString() }, env.tempDir);
     await unbindSessionTerminals(id, env.tempDir);
   };
@@ -1086,9 +1767,12 @@ echo '${JSON.stringify({ data: { repository } })}'
       if (id) await end(id);
       else if (command === 'cleo session end')
         await end((await resolveBoundSessionId(env.tempDir)) ?? 'none');
-      else if (agent) started = await start(agent === '<lead>' ? 'the-lead' : agent);
+      else if (agent) started = await start(agent);
       else expect(command).toMatch(/^cleo session (resume \S+|board --lead)$/);
     }
+    // Without a known name the text says how to find it: the board shows AgentMBX's lead.
+    if (/start a session under the lead's agent name/.test(message))
+      started = await start('the-lead');
     return started;
   };
   /** The recovery the refused save printed. */
@@ -1113,15 +1797,19 @@ echo '${JSON.stringify({ data: { repository } })}'
   it('an implicit session never takes the seat or starts a goal, also after the lead ends', async () => {
     const start = await inLeadHarness();
     const lead = await start('the-lead');
-    // The helper's end frees the shared key, so an unnamed update finds no session.
-    await end(await start('helper'));
+    // As after an older release's helper took the shared key and ended: only the proof row is left.
+    getNativeTasksDb(env.tempDir)
+      ?.prepare(
+        "UPDATE session_terminal_bindings SET binding_key = binding_key || '|session:' || session_id WHERE session_id = ? AND key_kind = 'provider' AND instr(binding_key, '|session:') = 0",
+      )
+      .run(lead);
     const implicit = (await startImplicitSession(env.tempDir))?.sessionId ?? '';
     expect(await resolveBoundSessionId(env.tempDir)).toBe(implicit);
     expect((await sessionOf(implicit)).parentSessionId).toBe(lead);
     const why = 'CLEO started it by itself';
     await expectNoStanding(implicit, why, `'cleo session end --session ${lead}'`);
     await end(lead);
-    await expectNoStanding(implicit, why, "'cleo session start --agent <lead>'");
+    await expectNoStanding(implicit, why, "'cleo session end', then start a session under");
     expect(await resolveGoalStartAuthority(env.tempDir)).toMatchObject({ reason: 'implicit' });
     await expectLeads(await follow(await refusalOf('Uncertain action'), start));
   });
@@ -1196,10 +1884,10 @@ echo '${JSON.stringify({ data: { repository } })}'
     expect(drainWarnings()).toContainEqual(
       expect.objectContaining({
         code: 'W_LEAD_SEAT_UNVERIFIED',
-        message: expect.stringContaining("'cleo session end', then 'cleo session start --agent"),
+        message: expect.stringContaining("'cleo session end', then start a session under"),
       }),
     );
-    const recovery = "run 'cleo session end', then 'cleo session start --agent";
+    const recovery = "run 'cleo session end', then start a session under";
     await expectNoStanding(child, 'could not read which session owns its harness', recovery);
     // The lead it hid stays findable, and its end does not settle the unknown parent.
     await end(child);
@@ -1228,7 +1916,7 @@ echo '${JSON.stringify({ data: { repository } })}'
     const first = await start();
     await saveAction();
     const second = await start('the-lead');
-    await expectUnverified('Too early', `it is a child of session ${first}`);
+    await expectUnverified('Too early', `it is a child of session ${first}`, 'Merge PR #430');
     await saveAction('Too early');
     expect(drainWarnings()).toContainEqual(
       expect.objectContaining({
@@ -1360,6 +2048,65 @@ echo '${JSON.stringify({ data: { repository } })}'
       sessionId: LEAD,
       intent: { savedNextAction: 'Merge PR #430' },
     });
+  });
+
+  it('keeps a save beside the handoff when another session takes the seat first (T16164)', async () => {
+    await saveAction();
+    const stored = await env.accessor.getMetaValue<{ sessionId: string }>('lead_checkpoint');
+    const run = env.accessor.transaction.bind(env.accessor);
+    vi.spyOn(env.accessor, 'transaction').mockImplementationOnce(async (work) => {
+      await env.accessor.setMetaValue('lead_checkpoint', { ...stored, sessionId: NEXT_LEAD });
+      return run(work);
+    });
+    drainWarnings();
+    const { task, handoff, retiredHolds } = await saveAction('Late action');
+    expect(drainWarnings()).toContainEqual(expect.objectContaining({ code: 'W_LEAD_SEAT_TAKEN' }));
+    expect(handoff).toBe('kept');
+    expect(retiredHolds).toBeUndefined();
+    expect(task.notes?.at(-1)).toMatch(/,"seat":"beside","unverified":true\}$/);
+    expect(await readResumeLead(env.tempDir, false)).toMatchObject({
+      handoff: { data: { savedNextAction: 'Merge PR #430' } },
+      unverifiedSave: { author: expect.stringContaining(LEAD), text: 'Late action' },
+    });
+  });
+
+  it.each([
+    ['the stored holder is provably alive', 'beside'],
+    ['the stored holder answers signal 0 with EPERM', 'beside'],
+    ['it calls the lead stale', 'provisional'],
+    ['nobody can be checked', 'provisional'],
+    ['the caller is a worker', 'beside'],
+    ['the caller was spawned', 'beside'],
+    ['the caller is a child of a session that is not the holder', 'provisional'],
+    ['no lead was ever known', 'none'],
+  ] as const)('classes a save once when AgentMBX names no lead and %s: %s (T16164)', async (cause, seatClass) => {
+    if (cause !== 'no lead was ever known') await saveAction();
+    writeFileSync(join(env.tempDir, 'agentmbx'), '#!/bin/sh\nexit 3\n');
+    if (cause === 'no lead was ever known') vi.stubEnv('CLEO_AGENTMBX_DISABLE', '1');
+    if (cause === 'it calls the lead stale') seat(LEAD_HARNESS, 0, 'stale');
+    if (cause.startsWith('the stored holder')) {
+      const { readProcessEntry } = await import('../terminal-identity.js');
+      const startedAt = readProcessEntry(process.pid)?.startedAt;
+      await bindProcess(LEAD, `harness:claude:${process.pid}@${startedAt}`);
+    }
+    // The sandbox of an agent refuses the signal, which proves that the process exists.
+    if (cause.endsWith('EPERM'))
+      vi.spyOn(process, 'kill').mockImplementation(() => {
+        throw Object.assign(new Error('kill EPERM'), { code: 'EPERM' });
+      });
+    await bindTestSession(env, WORKER);
+    actAs(WORKER, 'harness-other');
+    vi.stubEnv('CLEO_AGENT_ROLE', cause === 'the caller is a worker' ? 'worker' : undefined);
+    if (cause === 'the caller was spawned') await setSessionSpawnedBy(WORKER, LEAD, env.tempDir);
+    if (cause.startsWith('the caller is a child')) {
+      await bindTestSession(env, NEXT_LEAD);
+      const session = await getSession(WORKER, env.tempDir);
+      if (!session) throw new Error('worker session was not seeded');
+      await env.accessor.upsertSingleSession({ ...session, parentSessionId: NEXT_LEAD });
+      actAs(WORKER, 'harness-other');
+    }
+    const { task } = await saveAction('Other action');
+    expect(task.notes?.at(-1)).toContain(`"seat":"${seatClass}","unverified":true}`);
   });
 
   it.each([
@@ -1523,6 +2270,12 @@ echo '${JSON.stringify({ data: { repository } })}'
       prs: 120 - saved.prs.length,
       workers: 18 - saved.workers.length,
     });
+    expect(saved.ageText).toContain(`${saved.omitted.tasks} more tasks not listed`);
+    const work = await readDerivedLeadWork(env.tempDir, saved);
+    expect(work.omitted.tasks).toBeGreaterThan(0);
+    expect(work.warnings).toContainEqual(
+      expect.stringContaining(`${work.omitted.tasks} more tasks not listed`),
+    );
     expect(saved.expansion).toMatchObject({
       tasks: 'cleo session board --lead --crash-checkpoint --cursor tasks',
       prs: 'cleo review links',
