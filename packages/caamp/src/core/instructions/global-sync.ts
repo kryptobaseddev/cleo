@@ -35,7 +35,6 @@ import {
   type GlobalInstructionSyncResult,
 } from '@cleocode/contracts/caamp-markers';
 import { writeFileAtomic } from '@cleocode/core/tools/fs.js';
-import { resolveInstructionSource } from '@cleocode/paths';
 import type { Provider } from '../../types.js';
 import { withFileLock } from '../fs/atomic.js';
 import { getInstalledProviders } from '../registry/detection.js';
@@ -331,7 +330,12 @@ export async function checkGlobalInstructionStaleness(
       const encoded = stamp[1];
       const expected = stamp[2];
       if (!encoded || !expected) continue;
-      const source = resolveInstructionSource(encoded);
+      let source: string;
+      try {
+        source = decodeURIComponent(encoded);
+      } catch {
+        source = encoded;
+      }
       let snapshot = sources.get(source);
       if (!snapshot) {
         snapshot = await snapshotSource(source);

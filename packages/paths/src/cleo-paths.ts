@@ -478,33 +478,6 @@ export function getCanonicalTemplatesTildePath(): string {
 }
 
 /**
- * File named by a `CAAMP:SOURCE` stamp in an instruction file (T16622).
- *
- * A stamp in a file that gets committed says `~/.cleo/…`, so it carries no path
- * of one machine. That prefix means the CLEO home here, linked or not.
- *
- * @param encoded - URL-encoded path as stamped.
- * @returns The path to read on this machine.
- *
- * @example
- * ```typescript
- * resolveInstructionSource('~%2F.cleo%2Ftemplates%2FCLEO-INJECTION.md');
- * // "/home/u/.local/share/cleo/templates/CLEO-INJECTION.md"
- * ```
- *
- * @public
- */
-export function resolveInstructionSource(encoded: string): string {
-  let source = encoded;
-  try {
-    source = decodeURIComponent(encoded);
-  } catch {
-    // Not URL-encoded: the stamp holds the path itself.
-  }
-  return source.startsWith('~/.cleo/') ? join(getCleoHome(), source.slice(8)) : source;
-}
-
-/**
  * Resolve the legacy `~/.cleo` directory, with optional explicit override.
  *
  * On a fully-bootstrapped install `~/.cleo` is a symlink to {@link getCleoHome}

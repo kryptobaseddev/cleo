@@ -21,7 +21,6 @@ vi.mock('../../packages/core/dist/resources/spawn-wrapper.js', async () => {
 
 import {
   assertPackedInit,
-  assertProjectInstructions,
   installedDependencyVersion,
   lockedRuntimeVersions,
   packedLockDrift,
@@ -135,21 +134,6 @@ describe('T16481 packed init', () => {
 
   it('rejects an init that did not seed the catalog', () => {
     expect(() => assertPackedInit(init([], ['config.json']))).toThrow('did not seed');
-  });
-});
-
-describe('T16622 packed project instructions', () => {
-  it('wants the text in the project and only the hub in the home folder', () => {
-    const home = join(root, 'home');
-    mkdirSync(join(home, '.agents'), { recursive: true });
-    mkdirSync(join(home, '.codex'));
-    writeFileSync(join(home, '.agents', 'AGENTS.md'), 'hub');
-    writeFileSync(join(root, 'AGENTS.md'), '@~/.agents/AGENTS.md\n');
-    expect(() => assertProjectInstructions(root, home)).toThrow('does not carry');
-    writeFileSync(join(root, 'AGENTS.md'), '# CLEO Protocol\n');
-    assertProjectInstructions(root, home);
-    writeFileSync(join(home, '.codex', 'AGENTS.md'), 'x');
-    expect(() => assertProjectInstructions(root, home)).toThrow('.codex');
   });
 });
 

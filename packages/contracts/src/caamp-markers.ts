@@ -327,8 +327,6 @@ export interface GlobalInstructionRefreshReport {
   status: 'current' | 'missing' | 'refreshed' | 'skipped' | 'failed';
   /** Ids of the installed harnesses that no CLEO instructions reach (T16622). */
   missing?: string[];
-  /** Why a harness may cut the project's instructions short (T16622). */
-  warning?: string;
   /** Files that were stale or unembedded before the refresh. */
   stale: string[];
   /** Files holding a hand-appended copy of managed content outside the block. */

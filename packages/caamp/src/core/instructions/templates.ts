@@ -287,8 +287,9 @@ export async function resolveInstructionDelivery(
       }
       const stamp = !fence ? /^<!-- CAAMP:SOURCE (\S+) ([a-f0-9]{64}) -->$/.exec(line) : null;
       if (stamp?.[1] && stamp[2]) {
-        const sourcePath = resolveInstructionSource(stamp[1]);
+        let sourcePath = stamp[1];
         try {
+          sourcePath = decodeURIComponent(sourcePath);
           const sourceSize = (await stat(sourcePath)).size;
           bytes += sourceSize;
           if (bytes > 524288) {

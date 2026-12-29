@@ -161,7 +161,8 @@ the commit) and `cleo init`, `cleo upgrade` and `cleo session start` warn about 
 
 `cleo init` and `cleo upgrade` no longer seed the CleoOS hub (Pi extensions, CANT
 workflows, justfile) into the global CLEO home (T13994, ADR-098); only the deprecated
-`cleo admin scaffold-hub` still does.
+`cleo admin scaffold-hub` still does. `cleo init` no longer looks for `CLEOOS-IDENTITY.md`, which
+the package stopped shipping; a file of your own is still read (T16623).
 `cleo init` and `cleo upgrade` write the canonical `cleo-lead` and `cleo-worker` agent files
 (`@cleocode/agents` `definitions/`) for every detected provider whose CAAMP registry entry
 declares `agentDefinitions` (Claude Code `.claude/agents/`, OpenCode `.opencode/agents/`); other
@@ -170,12 +171,6 @@ generated marker is never overwritten (T14378). The lead is written only where t
 restrict it: Claude Code gets `Agent(cleo-worker)`, the `cleo_run` runner and its MCP server
 (`cleo orchestrate lead-runner`), with Bash, Edit and Write denied; OpenCode files cannot hold a
 tool allow-list, so its lead is reported as not installed (T14374).
-In a git work tree `cleo init` writes CLEO's protocol text itself into the managed block of the
-project's `AGENTS.md`, without machine paths and without text of the user's hub; text outside the
-block is kept, `injection.delivery: reference` in `.cleo/config.json` opts out, and nothing but
-`~/.agents/AGENTS.md` is written in the home folder. `cleo session start` and `cleo doctor` say when
-an installed harness gets no instructions; `cleo init --update-docs` fixes an existing project and
-exits non-zero when it cannot (T16622).
 `cleo init` installs the packaged agent templates into `.cleo/cant/agents/` and records each
 template's digest in `seed_sha256`. That digest is the only proof `cleo agent doctor --repair`
 accepts before it refreshes an installed seed that no longer parses; an edited file is reported,

@@ -17,12 +17,12 @@
 import { isUtf8 } from 'node:buffer';
 import { execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { existsSync, lstatSync, readFileSync, statSync } from 'node:fs';
+import { existsSync, lstatSync, readFileSync } from 'node:fs';
 import { mkdir, readFile, rm, writeFile } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import { basename, delimiter, join } from 'node:path';
 import type { Provider } from '@cleocode/caamp';
-import { boundedExecOptions, findOnPath, resolveInstructionSource } from '@cleocode/paths';
+import { boundedExecOptions, findOnPath } from '@cleocode/paths';
 import { loadEsmSync } from './lib/load-esm-sync.js';
 import { getAgentsHome, getCleoHome } from './paths.js';
 import {
@@ -33,7 +33,7 @@ import {
 import type { UpgradeFileJournal } from './scaffold/upgrade-file-journal.js';
 import { getPackageRoot, stripCLEOBlocks } from './scaffold.js';
 import { resolveBridgeMode } from './system/bridge-mode.js';
-import { CANONICAL_HUB_TEMPLATE_REF, resolveGlobalHubContent } from './system/cleo-link.js';
+import { resolveGlobalHubContent } from './system/cleo-link.js';
 import type * as InjectionSections from './templates/injection-sections.js';
 
 // ── Types ────────────────────────────────────────────────────────────
@@ -489,22 +489,19 @@ export async function ensureInjection(
       agentsMdPath,
       agentsReference: agentsMdContent,
       agentsEmbedded: delivery.content,
-      agentsProtocol: protocolBody(agentsMdContent),
       journal: options.journal,
       actions,
     });
   }
-  // T13489: in a git checkout the files init writes get committed, so they carry
-  // no absolute path of this machine and no text of the user's own hub. AGENTS.md
-  // holds CLEO's protocol itself, since Codex and others expand no `@path` line
-  // (T16622); `injection.delivery: reference` keeps the references.
+  // T13489: in a git checkout the files init writes get committed, so they keep
+  // `@path` references; an embedded delivery would put this machine's absolute
+  // paths into the repository. `injection.delivery` overrides.
   const optIn = readDeliveryOptIn(projectRoot);
   if (optIn !== null ? optIn === 'reference' : isInsideGitWorkTree(projectRoot)) {
     return injectReferences(projectRoot, providers, caamp, {
       agentsMdPath,
       agentsReference: agentsMdContent,
       agentsEmbedded: delivery.content,
-      agentsProtocol: optIn === 'reference' ? null : protocolBody(agentsMdContent),
       actions,
     });
   }
@@ -611,37 +608,9 @@ function isGitTracked(projectRoot: string, path: string): boolean {
   }
 }
 
-/** The hub line of a project's AGENTS.md block. */
-const HUB_REFERENCE = '@~/.agents/AGENTS.md';
-
-/** Start of the stamp of CLEO's own protocol text in a committed file: the same on every machine. */
-const PROTOCOL_STAMP = `<!-- CAAMP:SOURCE ${encodeURIComponent(CANONICAL_HUB_TEMPLATE_REF.slice(1))} `;
-
 /**
- * AGENTS.md block body that carries CLEO's protocol text itself, for a file that
- * gets committed (T16622). The hub line stays only when the user's hub holds text of
- * its own; that text is never copied. Null when the packaged protocol is missing.
- */
-function protocolBody(reference: string): string | null {
-  const protocol = getInjectionTemplateContent();
-  if (protocol === null) return null;
-  let hub = '';
-  try {
-    hub = readFileSync(join(getAgentsHome(), 'AGENTS.md'), 'utf-8');
-  } catch {
-    // No hub, so no text of the user's own.
-  }
-  const hubHasOwnText =
-    hub.replace(/<!-- CAAMP:START -->[\s\S]*?<!-- CAAMP:END -->/g, '').trim() !== '';
-  const digest = createHash('sha256').update(protocol).digest('hex');
-  const rest = reference.split('\n').filter((line) => hubHasOwnText || line !== HUB_REFERENCE);
-  return [`${PROTOCOL_STAMP}${digest} -->`, protocol.trim(), ...rest].join('\n');
-}
-
-/**
- * Init-mode delivery in a git work tree (T13489): AGENTS.md gets CLEO's protocol
- * text (T16622; references when the project opted out) and every provider file
- * `@AGENTS.md`, so no machine path is committed. A file whose
+ * Init-mode delivery in a git work tree (T13489): AGENTS.md and every provider
+ * file get `@path` references, so no machine path is committed. A file whose
  * existing block is already embedded refuses the downgrade and is re-embedded
  * on its own; the other files keep their references (T13499).
  */
@@ -670,16 +639,7 @@ async function injectReferences(
       actions.push(`${basename(path)} self-contained CLEO content (${await inject(path, body)})`);
     }
   };
-  if (input.agentsProtocol !== null) {
-    const action = await inject(input.agentsMdPath, input.agentsProtocol);
-    actions.push(`AGENTS.md self-contained CLEO content (${action})`);
-  } else {
-    await injectOrEmbed(
-      input.agentsMdPath,
-      input.agentsReference,
-      async () => input.agentsEmbedded,
-    );
-  }
+  await injectOrEmbed(input.agentsMdPath, input.agentsReference, async () => input.agentsEmbedded);
   const embedProjectRules = async (): Promise<string | null> => {
     const rules = readFileSync(input.agentsMdPath, 'utf-8');
     const delivery = await resolveInstructionDelivery(rules, projectRoot);
@@ -704,8 +664,6 @@ interface ManagedRefreshInput {
   agentsReference: string;
   /** AGENTS.md block body with every reference embedded. */
   agentsEmbedded: string;
-  /** AGENTS.md block body with CLEO's own protocol text for a committed file, or null for none. */
-  agentsProtocol: string | null;
   journal?: UpgradeFileJournal;
   actions: string[];
 }
@@ -720,8 +678,6 @@ interface ManagedRefreshInput {
  * are dropped. User text outside the markers, including the user's own `@path`
  * lines, is byte-identical; a file without markers is skipped, an absent
  * provider file is not created, and a changed file is backed up first.
- * An AGENTS.md that carries CLEO's protocol text the way init writes it in a git
- * work tree keeps that form, tracked or not (T16622).
  */
 async function refreshManagedProjectFiles(
   projectRoot: string,
@@ -784,17 +740,10 @@ async function refreshManagedProjectFiles(
     return body;
   };
 
-  const protocol = input.agentsProtocol;
-  const keepsProtocol =
-    protocol !== null &&
-    optIn === null &&
-    (existsSync(input.agentsMdPath)
-      ? readFileSync(input.agentsMdPath, 'utf-8').includes(PROTOCOL_STAMP)
-      : isInsideGitWorkTree(projectRoot));
   await refreshed(
     input.agentsMdPath,
-    keepsProtocol ? protocol : input.agentsReference,
-    async () => (keepsProtocol ? protocol : input.agentsEmbedded),
+    input.agentsReference,
+    async () => input.agentsEmbedded,
     true,
   );
 
@@ -924,7 +873,12 @@ function staleEmbeddedSources(content: string): string[] {
       new RegExp(CAAMP_SOURCE_STAMP_PATTERN_SOURCE, 'gm'),
     )) {
       if (!encoded || !expected) continue;
-      const source = resolveInstructionSource(encoded);
+      let source: string;
+      try {
+        source = decodeURIComponent(encoded);
+      } catch {
+        source = encoded;
+      }
       let digest: string | null = null;
       try {
         digest = createHash('sha256').update(readFileSync(source)).digest('hex');
@@ -1185,25 +1139,6 @@ export interface RefreshStaleGlobalInstructionsOptions {
   force?: boolean;
 }
 
-/** Exact command that gives every installed harness its instructions through the project's files. */
-export const PROJECT_INSTRUCTIONS_REMEDY = 'cleo init --update-docs';
-
-/**
- * Bytes of project instructions Codex reads by default (`project_doc_max_bytes`):
- * https://developers.openai.com/codex/guides/agents-md
- */
-const CODEX_PROJECT_DOC_MAX_BYTES = 32_768;
-
-/** Which installed harnesses get CLEO's instructions in a project (T16622). */
-interface HarnessReach {
-  /** Ids of the harnesses that get none. */
-  missing: string[];
-  /** Sentence naming them, when there are any. */
-  reason?: string;
-  /** Set when Codex would cut the project's AGENTS.md short. */
-  warning?: string;
-}
-
 /**
  * Whether `content`, read by a harness from `instructFile`, gives it the protocol:
  * as text, or for the readers of CLAUDE.md and GEMINI.md, which expand `@path`
@@ -1215,14 +1150,14 @@ function carriesInstructions(content: string, instructFile: string): boolean {
 }
 
 /** Find the installed harnesses that neither their global file nor the project instructs. */
-async function scanHarnessReach(
+async function harnessesWithoutInstructions(
   projectRoot: string,
   scan: GlobalInstructionStalenessReport,
   providers?: Provider[],
-): Promise<HarnessReach> {
+): Promise<string[]> {
   const { getInstalledProviders, isHomeProject } = await import('@cleocode/caamp');
   // A project in the home directory gets no instruction files (T13257).
-  if (isHomeProject(projectRoot)) return { missing: [] };
+  if (isHomeProject(projectRoot)) return [];
   const reads = (path: string, instructFile: string): boolean => {
     try {
       return carriesInstructions(readFileSync(path, 'utf-8'), instructFile);
@@ -1230,8 +1165,7 @@ async function scanHarnessReach(
       return false;
     }
   };
-  const installed = providers ?? getInstalledProviders();
-  const missing = installed
+  return (providers ?? getInstalledProviders())
     .filter(({ id, instructFile }) => {
       const global = scan.files.find((file) => file.providers.includes(id));
       return !(
@@ -1240,34 +1174,25 @@ async function scanHarnessReach(
       );
     })
     .map(({ id }) => id);
-  const reach: HarnessReach = { missing };
-  if (missing.length > 0) {
-    reach.reason = `No CLEO instructions reach ${missing.join(', ')} in this project${
-      readDeliveryOptIn(projectRoot) === 'reference'
-        ? '; it opted out of the text with injection.delivery "reference" in .cleo/config.json, so remove that first'
-        : ''
-    }`;
-  }
-  const agentsMd = join(projectRoot, 'AGENTS.md');
-  const bytes = statSync(agentsMd, { throwIfNoEntry: false })?.size ?? 0;
-  if (bytes > CODEX_PROJECT_DOC_MAX_BYTES && installed.some(({ id }) => id === 'codex')) {
-    reach.warning = `AGENTS.md has ${bytes} bytes; Codex reads ${CODEX_PROJECT_DOC_MAX_BYTES} bytes of project instructions by default and drops the rest. Shorten it or raise project_doc_max_bytes in the Codex config.`;
-  }
-  return reach;
+}
+
+/** Sentence naming the harnesses that get no instructions; names no command, since none helps yet (T16626). */
+function missingReason(missing: string[]): string {
+  return `No CLEO instructions reach ${missing.join(', ')} in this project`;
 }
 
 /**
  * Doctor check: does every installed harness get CLEO's instructions in this
- * project, and does Codex read all of them? Read-only (T16622).
+ * project? Read-only (T16622).
  *
  * @param projectRoot - Project to check.
  * @param providers - Harnesses to check. @defaultValue every installed one
- * @returns A warning naming the harnesses that get none, or that the text is too long.
+ * @returns A warning naming the harnesses that get none.
  *
  * @example
  * ```typescript
  * const check = await checkHarnessInstructions('/path/to/project');
- * if (check.fix) process.stderr.write(`${check.message}: ${check.fix}\n`);
+ * process.stderr.write(`${check.message}\n`);
  * ```
  *
  * @task T16622
@@ -1277,29 +1202,29 @@ export async function checkHarnessInstructions(
   providers?: Provider[],
 ): Promise<InjectionCheckResult> {
   const base = { id: 'harness_instructions', category: 'configuration' };
-  let reach: HarnessReach;
+  let missing: string[];
   try {
     const { checkGlobalInstructionStaleness } = await import('@cleocode/caamp');
     const scan = await checkGlobalInstructionStaleness({ providers });
-    reach = await scanHarnessReach(projectRoot, scan, providers);
+    missing = await harnessesWithoutInstructions(projectRoot, scan, providers);
   } catch (err) {
     return {
       ...base,
       status: 'warning',
       message: `Could not check which harnesses get CLEO's instructions: ${err instanceof Error ? err.message : String(err)}`,
       details: {},
-      fix: PROJECT_INSTRUCTIONS_REMEDY,
+      fix: null,
     };
   }
-  const { missing, reason, warning } = reach;
   return {
     ...base,
-    status: reason || warning ? 'warning' : 'passed',
+    status: missing.length > 0 ? 'warning' : 'passed',
     message:
-      [reason, warning].filter(Boolean).join('. ') ||
-      'CLEO instructions reach every installed harness in this project',
+      missing.length > 0
+        ? missingReason(missing)
+        : 'CLEO instructions reach every installed harness in this project',
     details: { missing },
-    fix: reason ? PROJECT_INSTRUCTIONS_REMEDY : null,
+    fix: null,
   };
 }
 
@@ -1332,29 +1257,28 @@ async function runGlobalRefresh(
 ): Promise<GlobalInstructionRefreshReport> {
   const { checkGlobalInstructionStaleness } = await import('@cleocode/caamp');
   const scan = await checkGlobalInstructionStaleness({ providers });
-  const reach = projectRoot ? await scanHarnessReach(projectRoot, scan, providers) : null;
+  const missing = projectRoot
+    ? await harnessesWithoutInstructions(projectRoot, scan, providers)
+    : [];
   const report: GlobalInstructionRefreshReport = {
     status: 'current',
     stale: scan.needsSync,
     duplicates: scan.duplicates,
     updated: [],
     ...(scan.duplicates.length > 0 ? { remedy: duplicateRemedy(scan.duplicates) } : {}),
-    ...(reach?.warning ? { warning: reach.warning } : {}),
   };
-  if (reach && reach.missing.length > 0) {
-    return {
-      ...report,
-      status: 'missing',
-      missing: reach.missing,
-      reason: reach.reason,
-      remedy: PROJECT_INSTRUCTIONS_REMEDY,
-    };
+  if (scan.needsSync.length > 0) {
+    report.status = 'skipped';
+    report.reason =
+      'CLEO does not write user-global instruction files; refresh the stale ones yourself';
+    report.remedy = GLOBAL_INSTRUCTION_REMEDY;
   }
-  if (scan.needsSync.length === 0) return report;
-  report.status = 'skipped';
-  report.reason =
-    'CLEO does not write user-global instruction files; refresh the stale ones yourself';
-  report.remedy = GLOBAL_INSTRUCTION_REMEDY;
+  if (missing.length > 0) {
+    // A stale file stays reported beside it, with the command that refreshes that file.
+    report.status = 'missing';
+    report.missing = missing;
+    report.reason = [missingReason(missing), report.reason].filter(Boolean).join('. ');
+  }
   return report;
 }
 
