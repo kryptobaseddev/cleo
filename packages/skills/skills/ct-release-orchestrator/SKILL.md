@@ -7,7 +7,7 @@ adrRefs:
   - ADR-063
   - ADR-065
 metadata:
-  version: 3.19.0
+  version: 3.20.0
   tier: on-demand
   install: harness
   covers:
@@ -70,7 +70,7 @@ cleo release cut v2026.10.28 --sha <sha> --lead lead.md --yes   # the printed co
 
 **Release in flight (T14184).** The cut lists `release.yml` runs not yet completed for a lower release tag (`inFlight`, plus a warning in the dry run). Until such a run creates its GitHub Release, the previous-tag pick skips that tag, so a real cut refuses with `E_RELEASE_IN_FLIGHT` naming each run; wait for them, or pass `--allow-in-flight` to cut now and repeat their entries in these notes. A running prerelease never blocks a stable cut; `release.yml` runs one release at a time, so the stable run waits for it.
 
-**Full macOS suite (T16450).** A stable `release.yml` run publishes only when `macos-main.yml` was green in the last 24 hours with no Mac-relevant change after it; it starts one and waits when there is none. Start it right after the last merge to save the wait: `gh workflow run macos-main.yml --ref main`.
+**Full macOS suite (T16450).** A stable `release.yml` run publishes only when `macos-main.yml` was green in the last 24 hours with no Mac-relevant change after it; it starts one and waits when there is none. Start it right after the last merge to save the wait: `gh workflow run macos-main.yml --ref main`. A release that needs a Mac stops that run and continues it after its builds; do not cancel or rerun it by hand.
 
 **Automatic canaries (T16071).** `auto-canary.yml` tags the newest fully tested main commit as `v<next>-canary.<n>` and starts `release.yml`, at most once an hour and never while the CI run of a joint pull request is active; do not cut canaries of main by hand. The repository variable `AUTO_CANARY=off` stops it. Rollback: `docs/guide/merge-runbook.md`, "Automatic canaries".
 
