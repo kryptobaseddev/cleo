@@ -1,5 +1,6 @@
-# T15791: sample main every six hours so a merge burst cannot occupy all
-# five shared macOS runners. Manual dispatch remains available between runs.
+# T16445: the full macOS suite, on main once a night. Pull requests run only
+# their Mac-specific tests on macOS. Release preparation starts this workflow
+# when its last finished run is red or older than 24 hours.
 # T13187: let an active run finish even if another run is requested.
 #
 # ci.yml handles macOS for merge groups and labelled pull requests.
@@ -13,7 +14,7 @@ name: macOS (main)
 
 on:
   schedule:
-    - cron: '41 1,7,13,19 * * *'
+    - cron: '41 7 * * *'
   workflow_dispatch:
 
 concurrency:

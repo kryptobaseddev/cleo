@@ -18,8 +18,10 @@ import {
   hasMacosLabel,
   LINUX_SHARDS,
   MACOS_LABEL,
+  MACOS_PR_SHARDS,
   MACOS_SHARDS,
   macosDecision,
+  macosTestFiles,
   NODE_FLOOR,
   NODE_VERSIONS,
   nodeVersions,
@@ -56,11 +58,53 @@ describe('platformMatrix', () => {
     }
   });
 
-  it('splits labelled PRs like main (T12768)', () => {
+  it('gives a pull request two macOS shards, since it runs only a selection there (T16445)', () => {
     const macos = (event) => platformMatrix(event, true).macosTestMatrix;
     expect(MACOS_SHARDS).toBe(10);
-    expect(macos('pull_request')).toEqual(macos('merge_group'));
+    expect(MACOS_PR_SHARDS).toBe(2);
+    expect(macos('pull_request').map((j) => [j.shard, j.total])).toEqual([
+      [1, 2],
+      [2, 2],
+    ]);
+    expect(macos('merge_group')).toHaveLength(MACOS_SHARDS);
     expect(macos('schedule')).toHaveLength(0);
+  });
+});
+
+describe('macosTestFiles (T16445)', () => {
+  const files = {
+    'src/lock.ts': "if (process.platform === 'darwin') a();\n",
+    'src/plain.ts': 'export const a = 1;\n',
+    'src/darwin-backend.ts': 'export const b = 1;\n',
+    'src/__tests__/mac.test.ts': "it.runIf(process.platform === 'darwin')('x', f);\n",
+    'src/__tests__/lock.test.ts': "import { a } from '../lock.js';\n",
+    'src/__tests__/backend.test.ts': "import { b } from '../darwin-backend.js';\n",
+    'src/__tests__/plain.test.ts': "import { a } from '../plain.js';\n",
+    'src/__tests__/win.test.ts': "if (process.platform === 'win32') a();\n",
+  };
+  const base = { ...files, 'src/plain.ts': "export const a = process.platform === 'darwin';\n" };
+  const selectFrom = (before, ...changed) =>
+    macosTestFiles(
+      Object.keys(files),
+      changed,
+      (f) => files[f],
+      (f) => before[f],
+    ).map((f) => path.basename(f));
+  const select = (...changed) => selectFrom(files, ...changed);
+
+  it('always takes the tests with Mac-specific code, not those that only split off Windows', () => {
+    expect(select()).toEqual(['mac.test.ts']);
+  });
+
+  it('adds changed tests and the tests that import a changed Mac-specific module', () => {
+    expect(select('src/__tests__/plain.test.ts')).toEqual(['mac.test.ts', 'plain.test.ts']);
+    expect(select('src/lock.ts')).toEqual(['lock.test.ts', 'mac.test.ts']);
+    expect(select('src/darwin-backend.ts')).toEqual(['backend.test.ts', 'mac.test.ts']);
+    expect(select('src/plain.ts')).toEqual(['mac.test.ts']);
+  });
+
+  it('adds the tests of a module whose last Mac check is removed', () => {
+    expect(selectFrom(base, 'src/plain.ts')).toEqual(['mac.test.ts', 'plain.test.ts']);
   });
 });
 
@@ -288,7 +332,7 @@ describe('the script on a real diff', () => {
     expect(out.add_macos_label).toBe('true');
     expect(JSON.parse(out.build_os)).toEqual(['ubuntu-latest', 'macos-latest']);
     expect(JSON.parse(out.test_matrix)).toHaveLength(LINUX_SHARDS);
-    expect(JSON.parse(out.macos_test_matrix)).toHaveLength(MACOS_SHARDS);
+    expect(JSON.parse(out.macos_test_matrix)).toHaveLength(MACOS_PR_SHARDS);
     expect(JSON.parse(out.node_versions)).toEqual([NODE_FLOOR]);
     expect(out.stdout).toContain(`CI adds the '${MACOS_LABEL}' label`);
     // Already labelled: macOS runs, nothing is added.
@@ -314,7 +358,7 @@ describe('the script on a real diff', () => {
     expect(out.darwin).toBe('false');
     expect(JSON.parse(out.build_os)).toEqual(['ubuntu-latest', 'macos-latest']);
     expect(JSON.parse(out.test_matrix)).toHaveLength(LINUX_SHARDS);
-    expect(JSON.parse(out.macos_test_matrix)).toHaveLength(MACOS_SHARDS);
+    expect(JSON.parse(out.macos_test_matrix)).toHaveLength(MACOS_PR_SHARDS);
     expect(out.add_macos_label).toBe('false');
     expect(out.stdout).not.toContain('::notice');
     // A label on a push event means nothing.
@@ -477,9 +521,9 @@ describe('macos-main.yml scheduled validation (T15791)', () => {
   const wf = parseYaml(read('.github/workflows/macos-main.yml'));
   const ci = parseYaml(read('.github/workflows/ci.yml'));
 
-  it('runs only every six hours and on demand, preserving the 07:41 UTC run', () => {
+  it('runs only once a night and on demand (T16445)', () => {
     expect(wf.on).toEqual({
-      schedule: [{ cron: '41 1,7,13,19 * * *' }],
+      schedule: [{ cron: '41 7 * * *' }],
       workflow_dispatch: null,
     });
     expect(wf.concurrency).toEqual({ group: 'macos-main', 'cancel-in-progress': false });
