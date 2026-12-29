@@ -26,7 +26,7 @@ import {
   type TravellingConflictValues,
   type UploadPageItems,
 } from '@cleocode/contracts/readable-sync';
-import { highestDeletedNumber, pruneCutoffOf } from '../gone-rows.js';
+import { highestDeletedNumber, pruneCutoffsOf } from '../gone-rows.js';
 import {
   BIRTH_FP_COLUMN,
   rowIdentitySpec,
@@ -409,13 +409,17 @@ function read(db: DatabaseSync, opts: UploadReadOptions): UploadReading {
     if (pages && highest > (before?.highest(pages.stream, name) ?? 0)) {
       pages.highest[name] = highest;
     }
-    const cutoff = pages && table.appendOnly ? pruneCutoffOf(db, name) : undefined;
-    if (!pages || !cutoff) continue;
-    // Its clock is the insert of the newest pruned row, so it has that row's author.
-    const reason =
-      table.class === 'portable-personal' ? notMine(parseHlc(cutoff.cutoffHlc).replica) : null;
-    if (reason) leave(name, reason);
-    else pages.addCutoff(cutoff, before?.cutoff(pages.stream, name));
+    if (!pages || !table.appendOnly) continue;
+    let own: PruneCutoff | undefined;
+    for (const cutoff of pruneCutoffsOf(db, name)) {
+      // Its clock is the insert of a pruned row, so it has that row's author.
+      const reason =
+        table.class === 'portable-personal' ? notMine(parseHlc(cutoff.cutoffHlc).replica) : null;
+      if (reason) leave(name, reason);
+      else own = cutoff;
+    }
+    // The latest one: a stream has one cutoff for each table.
+    if (own) pages.addCutoff(own, before?.cutoff(pages.stream, name));
   }
 
   /** The rows that are in the report, by table. */

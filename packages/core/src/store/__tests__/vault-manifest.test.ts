@@ -18,7 +18,7 @@ import { VAULT_REMOTE_PATH_PREFIX } from '@cleocode/paths';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
   highestDeletedNumber,
-  pruneCutoffOf,
+  pruneCutoffsOf,
   rememberDeletedNumbers,
   rememberPruneCutoff,
 } from '../gone-rows.js';
@@ -30,6 +30,7 @@ import {
   legacyStrands,
   recordBareAccounts,
 } from '../sync/flags.js';
+import { encodeHlc } from '../sync/hlc.js';
 import { AUDIT_SCRUB_MARKER } from '../sync/schema.js';
 import { TRIGGER_SUSPEND_TABLE_DDL } from '../sync/trigger-classes.js';
 import {
@@ -1503,24 +1504,27 @@ describe('carry takes file-state keys from the snapshot, machine keys from the l
     'project',
     'global',
   ] as const)('what a %s file remembers of rows that are gone comes from the snapshot (T16505)', (scope) => {
-    const cutoff = { tbl: 'brain_weight_history', cutoffHlc: 'clock-of-the-file' };
-    const remember = (name: string, id: string, cutoffHlc: string) => {
+    const tbl = 'brain_weight_history';
+    const clock = (phys: number, n: number) =>
+      encodeHlc({ phys, ctr: 0, replica: `0192ffff-7f00-7000-8000-00000000000${n}` });
+    const ofTheFile = [clock(1, 1), clock(2, 2)];
+    const remember = (name: string, id: string, clocks: string[]) => {
       const f = make(name, null, { 'schema:x': 'h', 'sync.capture': name });
       const db = new DatabaseSync(f);
       db.exec('CREATE TABLE brain_schema_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)');
       rememberDeletedNumbers(db, 'brain_decisions', [id]);
-      rememberPruneCutoff(db, { ...cutoff, cutoffHlc });
+      for (const cutoffHlc of clocks) rememberPruneCutoff(db, { tbl, cutoffHlc });
       db.close();
       return f;
     };
-    const staged = remember('staged', 'D041', cutoff.cutoffHlc);
-    const live = remember('live', 'D007', 'clock-of-this-machine');
+    const staged = remember('staged', 'D041', ofTheFile);
+    const live = remember('live', 'D007', [clock(3, 2), clock(4, 3)]);
     for (const from of [live, null]) {
       carryMachineState(staged, from, scope);
       const db = new DatabaseSync(staged, { readOnly: true });
       try {
         expect(highestDeletedNumber(db, 'brain_decisions')).toBe(41);
-        expect(pruneCutoffOf(db, cutoff.tbl)).toEqual(cutoff);
+        expect(pruneCutoffsOf(db, tbl).map((c) => c.cutoffHlc)).toEqual(ofTheFile);
       } finally {
         db.close();
       }
