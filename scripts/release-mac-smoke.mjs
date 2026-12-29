@@ -75,19 +75,44 @@ const STORE_FAILURE =
 /**
  * A smoke step. `argv` may name `{var}` placeholders filled from earlier
  * steps' `save` pointers (dot paths into the stdout envelope); `check`
- * returns a failure message or null. A step that exits with `deferExit` was not
+ * returns a failure message or null. A non-zero exit in `okExits` is an answer
+ * when the envelope says success:true; `check` then judges it, given the exit
+ * code. A step that exits with `deferExit` was not
  * admitted: it passes, recorded as deferred, not as ok. A step that
  * succeeds but takes longer than `budgetMs` fails, with its real time recorded.
  *
  * @typedef {{
  *   argv: string[],
  *   save?: Record<string, string>,
- *   check?: (envelope: {data?: object}) => string|null,
+ *   check?: (envelope: {data?: object}, exit: number) => string|null,
+ *   okExits?: readonly number[],
  *   deferExit?: number,
  *   timeoutMs?: number,
  *   budgetMs?: number,
  * }} SmokeStep
  */
+
+/** Doctor checks about task data. Any other failing check, known or not, fails the smoke. */
+const TASK_DATA_CHECKS = new Set(['dependency_cycles']);
+
+/**
+ * Judge a doctor report that came with exit 2. Cycles and sagas in the copied
+ * tasks may pass (doctor can raise 2 for them with no failing check in the
+ * report); a store it did not confirm may not.
+ *
+ * @param {{data?: {checks?: Array<{name?: string, status?: string}>}}} envelope
+ * @param {number} exit
+ * @returns {string|null}
+ */
+function doctorProblem(envelope, exit) {
+  if (exit === 0) return null;
+  const checks = Array.isArray(envelope.data?.checks) ? envelope.data.checks : [];
+  const failed = checks.filter((c) => c?.status === 'fail' && !TASK_DATA_CHECKS.has(c.name));
+  if (failed.length > 0) return `doctor failed: ${failed.map((c) => c.name).join(', ')}`;
+  if (!checks.some((c) => c?.name === 'tasks_db' && c.status === 'pass'))
+    return `exit ${exit}, and doctor did not confirm the store (no passing tasks_db check)`;
+  return null;
+}
 
 /**
  * Steps the smoke runs, in order: reads across every domain, then a session
@@ -120,7 +145,7 @@ export const SMOKE_STEPS = Object.freeze([
   { argv: ['memory', 'find', 'release'] },
   { argv: ['nexus', 'status'] },
   // 2 is doctor's verdict on the copied store (T16481), not a failed command.
-  { argv: ['doctor'], okExits: [0, 2] },
+  { argv: ['doctor'], okExits: [2], check: doctorProblem },
   // The copy holds other agents' active sessions, hence --agent; the session
   // id it prints binds every later call (CLEO_SESSION_ID).
   {
@@ -389,15 +414,16 @@ export function runSteps({ cli, env, cwd, out, steps = SMOKE_STEPS }) {
     const envelope = parseEnvelope(r.stdout ?? '');
     let error = null;
     const deferred = step.deferExit !== undefined && !r.error && exit === step.deferExit;
+    const answered = !r.error && step.okExits?.includes(exit) && envelope?.success === true;
     // A signal handler can turn the timeout's SIGTERM into an ordinary exit code (T15548).
     if (r.error?.code === 'ETIMEDOUT') {
       error = `timed out after ${(step.timeoutMs ?? 120_000) / 1000}s, exit ${exit}`;
-    } else if (exit !== 0 && !deferred) error = `exit ${exit}`;
+    } else if (exit !== 0 && !deferred && !answered) error = `exit ${exit}`;
     else if (STORE_FAILURE.test(r.stderr ?? '')) error = (r.stderr.match(STORE_FAILURE) ?? [])[0];
     else if (deferred) error = null;
     else if (envelope?.success === false)
       error = envelope.error?.message ?? 'envelope success:false';
-    else if (step.check) error = step.check(envelope ?? {});
+    else if (step.check) error = step.check(envelope ?? {}, exit);
     if (error === null && ms > (step.budgetMs ?? Number.POSITIVE_INFINITY)) {
       error = `took ${(ms / 1000).toFixed(1)}s, over its ${step.budgetMs / 1000}s budget`;
     }
