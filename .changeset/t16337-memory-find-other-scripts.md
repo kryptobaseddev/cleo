@@ -9,7 +9,9 @@ A search of the project memory dropped every word without a letter from A to Z, 
 
 English questions are searched for exactly as before.
 
-Two limits remain:
+These limits remain:
 
 - A script without spaces, such as Chinese or Japanese, is one word to the index up to the next punctuation mark. A search finds what such a run starts with: `部署决定` is found by `部署` and not by `决定`.
+- A word of one character, such as `茶`, is not searched for and finds nothing.
+- The index splits Hindi at its vowel signs and keeps only the letters between them, so `पानी` also finds `पुनः`.
 - The main brain and lessons are searched without an index, by parts of words. The main brain tells capitals from small letters outside A to Z, so `йога` does not find `Йога` there.

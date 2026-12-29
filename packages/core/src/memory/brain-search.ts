@@ -1104,9 +1104,11 @@ export function buildFts5Queries(
   const question = options?.questionFallback && isMemoryQuestion(query);
 
   for (const t of rawTokens) {
-    // Strip what surrounds a word (e.g. "EPIC:" → "EPIC", "—" → ""), in any script.
+    // From the first letter or digit to the last (e.g. "EPIC:" → "EPIC", "—" → ""), in any
+    // script. Only a letter keeps the marks after it (पानी): "1️⃣" stays the digit 1.
     // The index's tokenizer decides about the rest.
-    const stripped = t.replace(/^[^\p{L}\p{N}_]+|[^\p{L}\p{M}\p{N}_]+$/gu, '');
+    const [stripped = ''] =
+      t.match(/(?=[\p{L}\p{Nd}_]).*(?:\p{L}[^\P{M}\p{VS}]*|[\p{Nd}_])/su) ?? [];
     if (stripped.length < 2) continue; // skip very short or empty tokens
     const lower = stripped.toLowerCase();
     if (seen.has(lower)) continue; // deduplicate

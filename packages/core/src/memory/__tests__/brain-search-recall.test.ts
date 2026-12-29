@@ -49,6 +49,12 @@ describe('buildFts5Queries (T12073)', () => {
     expect(buildFts5Queries('पानी').and).toBe('"पानी"*');
   });
 
+  it('requires no new word for a sign after a digit or an emoji (T16337)', () => {
+    expect(buildFts5Queries('step 1️⃣ deploy').and).toBe('"step"* AND "deploy"*');
+    expect(buildFts5Queries('ℹ️ deploy ❤️').and).toBe('"deploy"*');
+    expect(buildFts5Queries('10²').and).toBe('"10"*');
+  });
+
   it('asks the frozen English questions exactly as before T16337', () => {
     const set = new URL('../../../../../scripts/bench/memory-evidence.json', import.meta.url);
     const { questions }: { questions: { query: string }[] } = JSON.parse(readFileSync(set, 'utf8'));

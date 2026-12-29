@@ -350,6 +350,7 @@ describe('explicit memory-use front door (T15117)', () => {
       ['O-hebrew', 'החלטה על פריסה'],
       ['O-chinese', '部署决定，今天生效'],
       ['O-japanese', 'デプロイの決定'],
+      ['O-tea', '茶 と 水'],
     ] as const)
       await memory.addObservation({ id, type: 'discovery', title, sourceType: 'manual' });
     const found = async (query: string) => {
@@ -368,6 +369,8 @@ describe('explicit memory-use front door (T15117)', () => {
     expect(await found('决定')).toEqual([]);
     expect(await found('デプロイ')).toEqual(['O-japanese']);
     expect(await found('決定')).toEqual([]);
+    // A word of one character is not searched for.
+    expect(await found('茶')).toEqual([]);
   });
 
   it('exposes the same partial search switch through CLI and memory dispatch (T15269)', async () => {

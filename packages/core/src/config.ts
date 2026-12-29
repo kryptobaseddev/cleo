@@ -642,8 +642,10 @@ export async function setConfigValue(
       await refuseReviewWorkersCountedWrite(cwd ?? getProjectRoot(), parseConfigValue(value)),
     );
   }
-  if (key === 'brain.backend') {
-    const { backend, names } = await memoryBackendOf(parseConfigValue(value));
+  const parsed = parseConfigValue(value);
+  const brain = key === 'brain.backend' ? { backend: parsed } : key === 'brain' ? parsed : null;
+  if (typeof brain === 'object' && brain !== null && 'backend' in brain) {
+    const { backend, names } = await memoryBackendOf(brain.backend);
     if (!backend)
       // @sync-invariant none:input-shape an unknown backend is refused before any write
       throw new CleoError(
@@ -669,13 +671,11 @@ export async function setConfigValue(
   migrateLegacyConfigKeys(config);
   const targetKey = resolveLegacyConfigKey(key);
 
-  const parsedValue = parseConfigValue(value);
-
-  setNestedValue(config, targetKey, parsedValue);
+  setNestedValue(config, targetKey, parsed);
 
   await saveJson(configPath, config, { mode });
 
-  return { key: targetKey, value: parsedValue, scope: opts?.global ? 'global' : 'project' };
+  return { key: targetKey, value: parsed, scope: opts?.global ? 'global' : 'project' };
 }
 
 // ---------------------------------------------------------------------------

@@ -284,8 +284,8 @@ describe('cleo config set — integration', () => {
   });
 
   it('refuses an unknown brain.backend, names the allowed ones and changes nothing (T16341)', async () => {
-    const set = (value: string, scope: string) =>
-      invokeCli(configSetCommand as CommandDef, { key: 'brain.backend', value, scope });
+    const set = (value: string, scope: string, key = 'brain.backend') =>
+      invokeCli(configSetCommand as CommandDef, { key, value, scope });
     const files = {
       project: join(projectRoot, '.cleo', 'config.json'),
       global: getGlobalConfigPath(),
@@ -309,6 +309,10 @@ describe('cleo config set — integration', () => {
       expect((await set(value, 'project')).envelope['success']).toBe(false);
       expect(readFileSync(files.project, 'utf8')).toBe(before);
     }
+    // Nor through the object around it.
+    expect((await set('{"backend":"banana"}', 'project', 'brain')).envelope['success']).toBe(false);
+    expect(readFileSync(files.project, 'utf8')).toBe(before);
+    expect((await set('{"backend":"akb"}', 'project', 'brain')).envelope['success']).toBe(true);
   });
 });
 
