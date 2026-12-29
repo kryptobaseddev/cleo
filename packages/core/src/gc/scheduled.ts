@@ -20,7 +20,9 @@
  *   owner answer choosing {@link GC_APPROVE_OPTION} lets a later run apply
  *   them, and then through the worktree disposal engine with `force`, which
  *   archives the work (a `refs/cleo/archive/` ref plus a patch) before it
- *   removes anything.
+ *   removes anything. Each run, and each reader of the open question, looks
+ *   at the worktrees again: one that is gone, or was made after the question,
+ *   leaves it, and a question with none left is withdrawn (T16299).
  *
  * Bounded: the run stops starting work at its deadline and at
  * {@link SCHEDULED_GC_MAX_ITEMS} items per class, and marks itself `partial`
@@ -50,11 +52,17 @@ import {
 import { hostname } from 'node:os';
 import { basename, join, resolve } from 'node:path';
 import type { DisposeWorktreeOptions, DisposeWorktreeResult } from '@cleocode/contracts';
-import { computeProjectHash, getCleoHome, getCleoScratchRoot } from '@cleocode/paths';
+import {
+  computeProjectHash,
+  getCleoHome,
+  getCleoScratchRoot,
+  resolveTaskWorktreePath,
+} from '@cleocode/paths';
 import type { CensusRecord, CensusRow } from '../hygiene/census.js';
 import { readScratchRecord } from '../paths.js';
 import { atomicWriteJson } from '../store/atomic.js';
 import { claimAtMostEvery } from '../tasks/merge-close.js';
+import type { OpenSubjectQuestion } from '../tasks/owner-ask.js';
 import { DEFAULT_TEMP_MAX_AGE_MS, gcTempAllowedRoots, listOrphanTempDirs } from './cleanup.js';
 
 /** The scheduled run happens at most this often per machine. */
@@ -224,8 +232,13 @@ export interface ScheduledGcState {
   readonly lastRun: ScheduledGcRun | null;
   /** Open owner questions, by project root. */
   readonly approvals: Readonly<Record<string, GcPendingApproval>>;
-  /** Worktree paths the owner chose to keep, by project root: never asked about again. */
+  /** Worktree paths the owner chose to keep, by project root: not asked about again. */
   readonly kept: Readonly<Record<string, readonly string[]>>;
+  /**
+   * When the question behind each kept path was asked, by project root (T16299): a worktree
+   * made at that path later is not kept. A path without a time was kept by an older version.
+   */
+  readonly keptAt?: Readonly<Record<string, Readonly<Record<string, string>>>>;
 }
 
 /** Options of {@link runScheduledGc}. */
@@ -254,6 +267,8 @@ export interface ScheduledGcOptions {
   readonly rename?: (from: string, to: string) => void;
   /** Worktree disposal (tests); default the worktree package's `disposeWorktree`. */
   readonly dispose?: (opts: DisposeWorktreeOptions) => DisposeWorktreeResult;
+  /** Creation and change time of a worktree (tests); default `fs.statSync`. */
+  readonly stat?: StatTimes;
 }
 
 const EMPTY_STATE: ScheduledGcState = { schemaVersion: 1, lastRun: null, approvals: {}, kept: {} };
@@ -314,6 +329,107 @@ function canonical(path: string): string {
   } catch {
     return resolve(path);
   }
+}
+
+/** Whether the worktree a question of `askedAt` named is still at `path`, not one made there later. */
+function stillThere(path: string, askedAt: string): boolean {
+  try {
+    return statSync(path).birthtimeMs <= Date.parse(askedAt);
+  } catch {
+    return false;
+  }
+}
+
+/** The times {@link provenThere} reads. */
+type StatTimes = (path: string) => { readonly birthtimeMs: number; readonly ctimeMs: number };
+
+/**
+ * {@link stillThere} for a removal: the creation time must be known. A birthtime of 0 or equal
+ * to the ctime is the filesystem saying "unknown", and proves nothing.
+ */
+function provenThere(path: string, askedAt: string, stat: StatTimes = statSync): boolean {
+  try {
+    const { birthtimeMs, ctimeMs } = stat(path);
+    return birthtimeMs > 0 && birthtimeMs !== ctimeMs && birthtimeMs <= Date.parse(askedAt);
+  } catch {
+    return false;
+  }
+}
+
+/** Subject of the owner questions this module asks. */
+const GC_SUBJECT = 'gc';
+
+/** The task ids a GC question lists, without those inside a keep reason. */
+function questionTasks(question: string): string[] {
+  let text = question;
+  for (let before = ''; before !== text; ) {
+    before = text;
+    text = text.replace(/\([^()]*\)/g, '');
+  }
+  return text.split(' Measured ')[0]?.match(/\bT\d+\b/g) ?? [];
+}
+
+/** Whether a GC question names another device, whose worktrees cannot be checked here. */
+function askedElsewhere(question: string): boolean {
+  const host = question.match(/ Measured \S+ on (.+)\. Remove them\?$/)?.[1];
+  return host !== undefined && host !== hostname();
+}
+
+/** The worktrees a GC question names, split into those still there and those gone or replaced. */
+function lookAgain(
+  projectRoot: string,
+  q: OpenSubjectQuestion,
+  items: GcPendingApproval['items'],
+): { left: string[]; gone: string[] } {
+  const paths = new Map(items.map((i) => [i.taskId, i.path]));
+  const hash = computeProjectHash(canonical(projectRoot));
+  const left: string[] = [];
+  const gone: string[] = [];
+  for (const taskId of new Set([...questionTasks(q.question), ...paths.keys()])) {
+    const path = paths.get(taskId) ?? resolveTaskWorktreePath(hash, taskId);
+    (stillThere(path, q.askedAt) ? left : gone).push(taskId);
+  }
+  return { left, gone };
+}
+
+/**
+ * Look at the worktrees of an open GC question again before it is shown (T16299).
+ * Reads only; the next scheduled run withdraws a question with none left.
+ *
+ * @param projectRoot - Project root whose decision store holds the question.
+ * @param q - The question as stored.
+ * @returns A sentence on what is still there, or null when no worktree it names is.
+ */
+export function recheckGcQuestion(projectRoot: string, q: OpenSubjectQuestion): string | null {
+  const open = readScheduledGcState().approvals[canonical(projectRoot)];
+  const mine = open?.decisionId === q.decisionId;
+  if (!mine && askedElsewhere(q.question))
+    return ' Asked on another device, so not checked again here.';
+  const { left, gone } = lookAgain(projectRoot, q, mine ? open.items : []);
+  if (left.length === 0) return gone.length === 0 ? '' : null;
+  if (gone.length === 0) return ' Checked now: all of them are still there.';
+  return ` Checked now: ${left.join(', ')} still there; ${gone.join(', ')} gone, no answer needed.`;
+}
+
+/**
+ * The approvals of the state as they stand now, for a status report (T16299): an unanswered
+ * question without the worktrees that are gone, and none with nothing left.
+ *
+ * @param approvals - The approvals read by {@link readScheduledGcState}.
+ * @returns The approvals, by project root.
+ */
+export function currentGcApprovals(
+  approvals: ScheduledGcState['approvals'],
+): ScheduledGcState['approvals'] {
+  const current: Record<string, GcPendingApproval> = {};
+  for (const [root, open] of Object.entries(approvals)) {
+    const items =
+      open.approved === true
+        ? open.items
+        : open.items.filter((i) => stillThere(i.path, open.askedAt));
+    if (items.length > 0) current[root] = { ...open, items };
+  }
+  return current;
 }
 
 /** One temp directory the safe-auto class may archive, with why its owner is proven gone. */
@@ -474,13 +590,24 @@ export async function runScheduledGc(
   const state = readScheduledGcState(home);
   const approvals: Record<string, GcPendingApproval> = { ...state.approvals };
   const kept: Record<string, readonly string[]> = { ...state.kept };
+  const keptAt: Record<string, Readonly<Record<string, string>>> = { ...state.keptAt };
   const saveState = async (lastRun: ScheduledGcRun | null): Promise<void> => {
     try {
+      // Another project's run may have saved since this one read the file: write
+      // only this project's entries, or its open question is lost and asked twice.
+      const latest = readScheduledGcState(home);
+      const own = <T>(all: Readonly<Record<string, T>>, mine: Record<string, T>) => {
+        if (opts.projectRoot === undefined) return all;
+        const { [canonical(opts.projectRoot)]: _old, ...others } = all;
+        const value = mine[canonical(opts.projectRoot)];
+        return value === undefined ? others : { ...others, [canonical(opts.projectRoot)]: value };
+      };
       await atomicWriteJson(join(dir, 'scheduled.json'), {
         schemaVersion: 1,
         lastRun,
-        approvals,
-        kept,
+        approvals: own(latest.approvals, approvals),
+        kept: own(latest.kept, kept),
+        keptAt: own(latest.keptAt ?? {}, keptAt),
       } satisfies ScheduledGcState);
     } catch (err) {
       errors.push({ path: join(dir, 'scheduled.json'), reason: String(err) });
@@ -585,7 +712,7 @@ export async function runScheduledGc(
       census = readLatestCensus();
     }
     try {
-      approval = await handleApproval(opts.projectRoot, census ?? null, approvals, kept, {
+      approval = await handleApproval(opts.projectRoot, census ?? null, approvals, kept, keptAt, {
         deadline,
         maxItems,
         intent,
@@ -599,6 +726,7 @@ export async function runScheduledGc(
         },
         persist: () => saveState(state.lastRun),
         dispose: opts.dispose,
+        stat: opts.stat,
       });
     } catch (err) {
       approval = { state: 'skipped', decisionId: null, items: 0, reason: String(err) };
@@ -657,6 +785,7 @@ async function handleApproval(
   census: CensusRecord | null,
   approvals: Record<string, GcPendingApproval>,
   kept: Record<string, readonly string[]>,
+  keptAt: Record<string, Readonly<Record<string, string>>>,
   ctx: {
     deadline: number;
     maxItems: number;
@@ -667,25 +796,66 @@ async function handleApproval(
     addFreed: (bytes: number) => void;
     persist: () => Promise<void>;
     dispose: ScheduledGcOptions['dispose'];
+    stat: ScheduledGcOptions['stat'];
   },
 ): Promise<ScheduledGcRun['approval']> {
   const key = canonical(projectRoot);
-  let open = approvals[key];
+  const { askOwnerUnparked, openQuestionsOn, ownerAnswerOption, withdrawOwnerQuestion } =
+    await import('../tasks/owner-ask.js');
+  // Read before the answer: one that lands in between is then seen as answered.
+  const listed = await openQuestionsOn(projectRoot, GC_SUBJECT);
+  let open: GcPendingApproval | undefined = approvals[key];
+  // Open questions of this device that the state does not track (a lost or another state file).
+  let untracked = listed.filter(
+    (q) => q.decisionId !== open?.decisionId && !askedElsewhere(q.question),
+  );
+  const withdrawUntracked = async (reason: string): Promise<void> => {
+    for (const q of untracked) await withdrawOwnerQuestion(projectRoot, q.decisionId, reason);
+    untracked = [];
+  };
   if (open !== undefined && open.approved !== true) {
-    const { ownerAnswerOption } = await import('../tasks/owner-ask.js');
-    const answer = await ownerAnswerOption(projectRoot, open.decisionId);
-    if (answer === null) {
-      return { state: 'pending', decisionId: open.decisionId, items: open.items.length };
+    const { decisionId, askedAt } = open;
+    if (listed.some((q) => q.decisionId === decisionId)) {
+      const items = open.items.filter((i) => stillThere(i.path, askedAt));
+      if (items.length > 0) {
+        approvals[key] = { ...open, items };
+        await ctx.persist();
+        await withdrawUntracked(`${decisionId} asks the same`);
+        return { state: 'pending', decisionId, items: items.length };
+      }
+      await withdrawOwnerQuestion(projectRoot, decisionId, 'every worktree it named is gone');
+      open = undefined;
+    } else {
+      const answer = await ownerAnswerOption(projectRoot, decisionId);
+      if (answer !== null && answer.toLowerCase() !== GC_APPROVE_OPTION.toLowerCase()) {
+        const paths = open.items.map((i) => i.path);
+        kept[key] = [...new Set([...(kept[key] ?? []), ...paths])];
+        keptAt[key] = { ...keptAt[key], ...Object.fromEntries(paths.map((p) => [p, askedAt])) };
+        delete approvals[key];
+        await ctx.persist();
+        return { state: 'kept', decisionId, items: paths.length };
+      }
+      // Without an answer it was withdrawn elsewhere, and what is left is asked again below.
+      open = answer === null ? undefined : { ...open, approved: true };
     }
-    if (answer.toLowerCase() !== GC_APPROVE_OPTION.toLowerCase()) {
-      kept[key] = [...new Set([...(kept[key] ?? []), ...open.items.map((i) => i.path)])];
-      delete approvals[key];
-      await ctx.persist();
-      return { state: 'kept', decisionId: open.decisionId, items: open.items.length };
-    }
-    open = { ...open, approved: true };
-    approvals[key] = open;
+    if (open === undefined) delete approvals[key];
+    else approvals[key] = open;
     await ctx.persist();
+  }
+  if (open !== undefined) {
+    // The approval covers the worktrees that existed when asked, not later ones at their paths.
+    const { decisionId, askedAt } = open;
+    const items = open.items.filter(
+      (i) => !existsSync(i.path) || provenThere(i.path, askedAt, ctx.stat),
+    );
+    for (const { path } of open.items.filter((i) => !items.includes(i)))
+      ctx.errors.push({ path, reason: `not proven older than ${decisionId}; kept` });
+    if (items.length < open.items.length) {
+      open = items.length === 0 ? undefined : { ...open, items };
+      if (open === undefined) delete approvals[key];
+      else approvals[key] = open;
+      await ctx.persist();
+    }
   }
   if (open !== undefined) {
     const dispose = ctx.dispose ?? (await import('@cleocode/worktree')).disposeWorktree;
@@ -718,16 +888,26 @@ async function handleApproval(
       } else {
         // force archives unpreserved work (ref + patch + receipt) before removing;
         // the in-use probe and the dependents/evidence guard still keep it.
-        const disposal = dispose({
-          worktreePath: item.path,
-          projectRoot,
-          taskId: item.taskId,
-          reason: `gc: owner approved ${open.decisionId}`,
-          force: true,
-          evidence: await loadTaskEvidence(projectRoot, item.taskId),
-          inUse: await worktreeReaperInUseProbe(projectRoot, item.taskId, item.path),
-        });
-        if (disposal.removed) {
+        const evidence = await loadTaskEvidence(projectRoot, item.taskId);
+        const inUse = await worktreeReaperInUseProbe(projectRoot, item.taskId, item.path);
+        // Looked at again right before the removal: another may have been made here meanwhile.
+        const disposal = provenThere(item.path, open.askedAt, ctx.stat)
+          ? dispose({
+              worktreePath: item.path,
+              projectRoot,
+              taskId: item.taskId,
+              reason: `gc: owner approved ${open.decisionId}`,
+              force: true,
+              evidence,
+              inUse,
+            })
+          : null;
+        if (disposal === null) {
+          ctx.errors.push({
+            path: item.path,
+            reason: `not proven older than ${open.decisionId}; kept`,
+          });
+        } else if (disposal.removed) {
           ctx.addFreed(item.bytes);
           ctx.done(id, {
             class: 'unproven-terminal-worktree',
@@ -757,23 +937,52 @@ async function handleApproval(
     };
   }
 
-  const skip = new Set(kept[key] ?? []);
-  const fresh = unprovenTerminalRows(projectRoot, census).filter((r) => !skip.has(r.path));
-  if (fresh.length === 0) return { state: 'none', decisionId: null, items: 0 };
+  const skip = new Set(
+    (kept[key] ?? []).filter((path) => {
+      const askedAt = keptAt[key]?.[path];
+      return askedAt === undefined || stillThere(path, askedAt);
+    }),
+  );
+  // Before the look: a worktree made from here on is later than the question.
+  const askedAt = new Date().toISOString();
+  const fresh = unprovenTerminalRows(projectRoot, census).filter((r) => {
+    if (skip.has(r.path) || !existsSync(r.path)) return false;
+    if (provenThere(r.path, askedAt, ctx.stat)) return true;
+    // An approval could not be applied to it, so it is not asked about.
+    ctx.errors.push({ path: r.path, reason: 'creation time unknown; kept' });
+    return false;
+  });
+  if (fresh.length === 0) {
+    for (const q of untracked)
+      if (recheckGcQuestion(projectRoot, q) === null)
+        await withdrawOwnerQuestion(projectRoot, q.decisionId, 'every worktree it named is gone');
+    return { state: 'none', decisionId: null, items: 0 };
+  }
   const items = fresh.map((r) => ({
     path: r.path,
     taskId: r.taskId as string,
     bytes: r.apparentBytes,
     keepReason: r.keepReason ?? 'not proven preserved',
   }));
+  // A question already open for all of these is taken over instead of asked again.
+  const same = untracked.find((q) => {
+    const tasks = questionTasks(q.question);
+    return items.every((i) => tasks.includes(i.taskId) && stillThere(i.path, q.askedAt));
+  });
+  if (same !== undefined) {
+    const { decisionId, askedAt } = same;
+    approvals[key] = { decisionId, askedAt, items };
+    await ctx.persist();
+    untracked = untracked.filter((q) => q !== same);
+    await withdrawUntracked(`${decisionId} asks the same`);
+    return { state: 'pending', decisionId, items: items.length };
+  }
   const total = items.reduce((n, i) => n + i.bytes, 0);
-  const listed = items
-    .slice(0, 10)
-    .map((i) => `${i.taskId} (${i.keepReason})`)
+  const named = items
+    .map((i, n) => (n < 10 ? `${i.taskId} (${i.keepReason})` : i.taskId))
     .join('; ');
-  const { askOwnerUnparked } = await import('../tasks/owner-ask.js');
-  const asked = await askOwnerUnparked(projectRoot, 'gc', {
-    question: `Scheduled GC found ${items.length} worktree(s) of finished tasks holding work that is not proven preserved (${Math.round(total / 1024 / 1024)} MiB): ${listed}${items.length > 10 ? '; ...' : ''}. Remove them?`,
+  const asked = await askOwnerUnparked(projectRoot, GC_SUBJECT, {
+    question: `Scheduled GC found ${items.length} worktree(s) of finished tasks holding work that is not proven preserved (${Math.round(total / 1024 / 1024)} MiB): ${named}. Measured ${census?.finishedAt ?? 'at an unknown time'} on ${hostname()}. Remove them?`,
     options: [
       {
         label: GC_APPROVE_OPTION,
@@ -788,8 +997,9 @@ async function handleApproval(
     ],
     recommended: GC_APPROVE_OPTION,
   });
-  approvals[key] = { decisionId: asked.decisionId, askedAt: new Date().toISOString(), items };
+  approvals[key] = { decisionId: asked.decisionId, askedAt, items };
   await ctx.persist();
+  await withdrawUntracked(`${asked.decisionId} asks again from a newer check`);
   return { state: 'asked', decisionId: asked.decisionId, items: items.length };
 }
 

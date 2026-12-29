@@ -19,14 +19,17 @@ import type {
   Session,
   SessionContinuation,
   SessionCountFilter,
+  SessionEndInputs,
   SessionEndMailbox,
   SessionEndParams,
   SessionEndRearmJob,
   SessionEndResult,
+  SessionEndSaved,
   SessionEndStaleResult,
   SessionEndStep,
   SessionGcParams,
   SessionGcResult,
+  SessionJournalMemorySummary,
   SessionResumeResult,
   SessionStartWarnings,
   SessionSummaryInput,
@@ -39,9 +42,9 @@ import type { LAFSPage } from '@cleocode/lafs';
 import { type EngineResult, engineError, engineSuccess } from '../engine-result.js';
 import { CleoError } from '../errors.js';
 import { cleoErrorToEngineResult, exodusRefusalToEngineResult } from '../errors-to-engine.js';
+import type { SessionMemoryResult } from '../memory/session-memory.js';
 import { pushWarning } from '../output.js';
 import { createPage } from '../pagination.js';
-import { readAutoEnd } from '../sessions/auto-end.js';
 import { type ContextInjectionData, injectContext } from '../sessions/context-inject.js';
 import {
   readFocusState,
@@ -97,6 +100,7 @@ import {
   findNewestEndedSession,
   findSessionStartConflicts,
   hasActiveSession,
+  hasEndInputs,
   leadSessionFix,
   linkSessionSuccessor,
   readSessionEnd,
@@ -107,6 +111,7 @@ import {
   type SessionBindingSource,
   type SessionEndCommitted,
   type SessionStartConflicts,
+  savedSessionEndKey,
   sessionAdoptedEndMessage,
   sessionUnboundFix,
   sessionUnboundMessage,
@@ -1137,29 +1142,13 @@ export async function sessionEnd(
 }
 
 /** What {@link endResolvedSession} saves before it releases anything. */
-interface SavedSessionEnd {
-  /** The instructions as given, so a rerun with none keeps them. */
-  inputs: SessionEndInputs;
+interface SavedSessionEnd extends SessionEndSaved {
   /** Absent when the end was interrupted before the debrief was computed. */
   debrief?: DebriefData;
   /** Mailboxes whose release was started, for a rerun to prove free. */
   mailboxes?: readonly SessionMailboxClaim[];
   /** Epoch of the project office seat when the end began; a later claim is not this session's. */
   seatEpoch?: number;
-}
-
-/** The instructions one end carries to the next session. */
-type SessionEndInputs = Pick<SessionEndParams, 'note' | 'nextAction' | 'continuation'>;
-
-/** Whether an end was given any instructions (the CLI passes empty lists for none). */
-function hasEndInputs(inputs: SessionEndInputs): boolean {
-  return Boolean(
-    inputs.note?.trim() ||
-      inputs.nextAction?.trim() ||
-      Object.values(inputs.continuation ?? {}).some(
-        (values) => Array.isArray(values) && values.some((v) => typeof v === 'string' && v.trim()),
-      ),
-  );
 }
 
 /** The cause of a failed step, without the statement and values a store error echoes. */
@@ -1187,7 +1176,7 @@ async function endResolvedSession(
   params: SessionEndOptions | undefined,
 ): Promise<EngineResult<SessionEndResult>> {
   const sessionId = session.id;
-  const savedKey = `session_end:${sessionId}`;
+  const savedKey = savedSessionEndKey(sessionId);
   const warnings: string[] = [];
   const endedAt = new Date().toISOString();
   let step: SessionEndStep = 'save';
@@ -1208,9 +1197,11 @@ async function endResolvedSession(
     // An end given no instructions keeps the ones this session already saved:
     // in an end that was interrupted, or before it was resumed.
     let kept: HandoffData | null = null;
+    let savedAt = endedAt;
     const interrupted = await accessor.getMetaValue<SavedSessionEnd>(savedKey);
     if (!hasEndInputs(inputs)) {
       kept = interrupted ? null : readSessionHandoff(session);
+      savedAt = interrupted?.savedAt ?? endedAt;
       inputs = interrupted?.inputs ?? {
         note: kept?.note ?? undefined,
         nextAction: kept?.nextAction ?? undefined,
@@ -1235,7 +1226,7 @@ async function endResolvedSession(
       ...(mailboxes && { mailboxes }),
       ...(seatEpoch !== null && { seatEpoch }),
     });
-    await save({ inputs, ...releases() });
+    await save({ inputs, savedAt, ...releases() });
     saved = true;
     step = 'prepare';
     debrief = await computeDebrief(projectRoot, {
@@ -1272,7 +1263,7 @@ async function endResolvedSession(
     seatEpoch ??= await readSessionSeat(projectRoot, seatAgent);
 
     step = 'save';
-    const content = { inputs, debrief };
+    const content = { inputs, savedAt, debrief };
     const complete: SavedSessionEnd = { ...content, ...releases() };
     await save(complete);
     step = 'save.verify';
@@ -1311,6 +1302,8 @@ async function endResolvedSession(
         {
           endedAt,
           savedKey,
+          // Set by the hook a lead's harness runs when the lead exits (T16284).
+          ...(process.env['CLEO_AUTO_END'] === '1' && { autoReason: notes ?? 'program exited' }),
           serialize: (claimedTaskIds) => {
             if (claimedTaskIds.length > 0) debrief.handoff.claimedTaskIdsAtEnd = claimedTaskIds;
             return {
@@ -1370,7 +1363,7 @@ async function endResolvedSession(
       `A STOP or HOLD in this note is not a standing directive yet: ${endFailureCause(new Error(committed.captureFailure))}. The handoff has it; record it with 'cleo session directive add'.`,
     );
 
-  const memoryPrompt = await afterSessionEnd(projectRoot, session, debrief, {
+  const { memoryPrompt, memory } = await afterSessionEnd(projectRoot, session, debrief, {
     accessor,
     notes,
     sessionSummary: params?.sessionSummary,
@@ -1387,6 +1380,7 @@ async function endResolvedSession(
     ...(debrief.handoff.nextActionTruncation && {
       nextActionTruncation: debrief.handoff.nextActionTruncation,
     }),
+    ...(memory && { memory }),
     ...(memoryPrompt && { memoryPrompt }),
     ...(warnings.length > 0 && { warnings }),
   });
@@ -1396,7 +1390,8 @@ async function endResolvedSession(
  * Follow-up work of a committed session end. The session is already ended and
  * verified, so nothing here can fail the command: a failure becomes a warning.
  *
- * @returns The summarization prompt, when the project asks for one.
+ * @returns The summarization prompt, when the project asks for one, and what
+ *   became of the session's memory items, when it had any.
  */
 async function afterSessionEnd(
   projectRoot: string,
@@ -1408,7 +1403,7 @@ async function afterSessionEnd(
     sessionSummary?: SessionSummaryInput;
     warnings: string[];
   },
-): Promise<string | undefined> {
+): Promise<{ memoryPrompt?: string; memory?: SessionJournalMemorySummary }> {
   const { accessor, notes, sessionSummary, warnings } = ctx;
   const sessionId = session.id;
   const attempt = async (what: string, run: () => unknown): Promise<void> => {
@@ -1457,8 +1452,20 @@ async function afterSessionEnd(
     ),
   );
 
+  // T15626: neither memory step throws for an item, so read what each reports.
+  const counts = { created: 0, merged: 0, pending: 0, rejected: 0, linksCreated: 0, errors: 0 };
+  const countMemory = (result: SessionMemoryResult): void => {
+    counts.created += result.observationsCreated;
+    counts.merged += result.observationsMerged;
+    counts.pending += result.observationsPending;
+    counts.rejected += result.observationsRejected;
+    counts.linksCreated += result.linksCreated;
+    counts.errors += result.errors.length;
+    warnings.push(...result.errors.map((error) => `session memory incomplete: ${error}`));
+  };
   // T140: build the summarization prompt and ingest a structured summary.
   let memoryPrompt: string | undefined;
+  let storeOut = false;
   await attempt('session summary not recorded', async () => {
     const { loadConfig } = await import('../config.js');
     if ((await loadConfig(projectRoot)).brain?.summarization?.enabled) {
@@ -1467,14 +1474,17 @@ async function afterSessionEnd(
     }
     if (sessionSummary) {
       const { ingestStructuredSummary } = await import('../memory/session-memory.js');
-      await ingestStructuredSummary(projectRoot, sessionId, sessionSummary);
+      const ingested = await ingestStructuredSummary(projectRoot, sessionId, sessionSummary);
+      storeOut = ingested.storeOut === true;
+      countMemory(ingested);
     }
   });
   // T13834: from its defining module — the CORE barrel cost every end ~1 s.
   await attempt('session memory not recorded', async () => {
     const { persistSessionMemory } = await import('../memory/session-memory.js');
-    await persistSessionMemory(projectRoot, sessionId, debrief);
+    countMemory(await persistSessionMemory(projectRoot, sessionId, debrief, storeOut));
   });
+  const memory = Object.values(counts).some((count) => count > 0) ? counts : undefined;
   // T1263. T14120: no brain noise scan here; it held the end for ~120 s on a
   // 1.4 GB store to fill a journal field nothing reads.
   await attempt('journal entry not written', () =>
@@ -1488,6 +1498,7 @@ async function afterSessionEnd(
       providerId: session.providerId ?? undefined,
       duration: Math.floor((Date.now() - new Date(session.startedAt).getTime()) / 1000),
       tasksCompleted: session.tasksCompleted ?? [],
+      ...(memory && { memory }),
     }),
   );
   // T12508: request the snapshot LAST, so it holds the ended row and the
@@ -1496,7 +1507,7 @@ async function afterSessionEnd(
     const { requestSessionEndSnapshot } = await import('../sessions/session-end-snapshot.js');
     await requestSessionEndSnapshot(projectRoot);
   });
-  return memoryPrompt;
+  return { memoryPrompt, memory };
 }
 
 /**
@@ -1548,7 +1559,7 @@ export async function sessionResume(
     }
 
     // T16284: only the end this resume undoes counts, not an older one.
-    const autoEnd = readAutoEnd(session);
+    const autoEnd = (await import('../sessions/auto-end.js')).readAutoEnd(session);
     const held = session.stats?.claimsAtEnd;
     const lost =
       autoEnd?.at === session.endedAt && held?.endedAt === autoEnd?.at ? (held?.taskIds ?? []) : [];

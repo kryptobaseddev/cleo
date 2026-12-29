@@ -61,6 +61,7 @@ import {
   WORKER_MCP_CODEX_IGNORE,
   WORKER_MCP_CODEX_MARKER,
   WORKER_MCP_PROFILE_FILES,
+  worktreeRemovalHeld,
 } from '@cleocode/paths';
 import {
   destroyWorktree as napiDestroyWorktree,
@@ -941,6 +942,13 @@ function disposeChecked(opts: DisposeWorktreeOptions, releaseLock: boolean): Dis
   if (opts.dryRun === true || opts.probe === true) {
     return { worktreePath, removed: false, ...(unpreserved !== null ? { unpreserved } : {}) };
   }
+  if (opts.requested !== true) {
+    // The caller's root can be a linked worktree without the config, so both are asked.
+    const held =
+      worktreeRemovalHeld(projectRoot) ??
+      (repo === null ? null : worktreeRemovalHeld(repo.mainCheckout));
+    if (held !== null) return keep(`held: ${held}`);
+  }
 
   let archive: WorktreeArchiveReceipt | undefined;
   if (unpreserved !== null) {
@@ -1075,6 +1083,7 @@ export function disposeOwnedWorktree(
             ...(opts.projectRoot !== undefined ? { projectRoot: opts.projectRoot } : {}),
             taskId: opts.taskId,
             reason: opts.reason,
+            requested: true,
             ...(opts.force !== undefined ? { force: opts.force } : {}),
             ...(opts.inUse ? { inUse: opts.inUse } : {}),
           },

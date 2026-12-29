@@ -634,7 +634,11 @@ describe('leased task claims (T12502)', () => {
     });
     const again = await endLeadSession(SES_A, 'lead died; reaped', env.tempDir);
     expect(again?.endedAt).toEqual(ended?.endedAt);
-    expect(again?.notes).toEqual(['lead exited']);
+    // T16284: the note, then the record of that one automatic end; the reaper adds nothing.
+    expect(again?.notes).toEqual([
+      'lead exited',
+      expect.stringContaining('"reason":"lead exited"'),
+    ]);
   });
 
   it('T15617 preserves every claim released by the end trigger, even without a note', async () => {

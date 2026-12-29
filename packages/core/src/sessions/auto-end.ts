@@ -11,7 +11,7 @@ import type { Session, SessionAutoEnd } from '@cleocode/contracts';
 import { currentWriteActorJson } from '../store/sync/write-actor.js';
 
 /** Starts the note that carries a {@link SessionAutoEnd}. */
-const AUTO_END_NOTE = '[auto-ended] ';
+const AUTO_END_NOTE = '[Auto-ended] ';
 
 /**
  * The running command by its verbs and flag names. Values are left out: they can hold private text.

@@ -15,9 +15,15 @@
 import { join } from 'node:path';
 import type { Session } from '@cleocode/contracts';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { sessionResume, sessionShow } from '../../session/engine-ops.js';
+import { endLeadSession } from '../../orchestrate/lead-records.js';
+import { sessionEnd, sessionResume, sessionShow } from '../../session/engine-ops.js';
 import { createTestDb, seedTasks, type TestDbEnv } from '../../store/__tests__/test-db-helper.js';
-import { bindTerminalToSession, getSession } from '../../store/session-store.js';
+import {
+  bindTerminalToSession,
+  getSession,
+  setSessionSpawnedBy,
+} from '../../store/session-store.js';
+import { defaultMergeCloseDeps } from '../../tasks/merge-close.js';
 import { endingCommand } from '../auto-end.js';
 import { cleanupSessions, endStaleSessions, gcSessions } from '../index.js';
 import { supersedeImplicitSession } from '../orphan-recovery.js';
@@ -123,6 +129,61 @@ describe('automatic session ends (T16284)', () => {
     expect((await shownEnd(GONE))?.reason).toBe('its worker exited');
     expect((await shownEnd(OTHER))?.reason).toContain('replaced by an explicit session start');
     expect((await getSession(OTHER, env.tempDir))?.notes?.[0]).toBe('kept');
+  });
+
+  it('AC1+AC2: the merge sweep keeps a running worker for a retry and records the other end', async () => {
+    await seedBoth(HOUR_MS);
+    for (const id of [RUNNING, GONE]) {
+      const row = await getSession(id, env.tempDir);
+      if (!row) throw new Error('not seeded');
+      await env.accessor.upsertSingleSession({
+        ...row,
+        agentHandle: 'agent-t001',
+        taskWork: { taskId: 'T001', setAt: row.startedAt },
+      });
+      expect(await setSessionSpawnedBy(id, OTHER, env.tempDir)).toBe(true);
+    }
+    const sweep = async (dryRun: boolean) =>
+      defaultMergeCloseDeps.endTaskSessions?.(env.tempDir, ['T001'], dryRun);
+
+    expect(await sweep(true)).toEqual([GONE]);
+    await expect(sweep(false)).rejects.toThrow(`${RUNNING}: its program still runs`);
+
+    expect(await status(RUNNING)).toBe('active');
+    expect((await shownEnd(GONE))?.reason).toContain('T001 merged');
+  });
+
+  it.each([
+    ['the runner or the reaper', () => endLeadSession(GONE, 'lead exited', env.tempDir)],
+    [
+      'the hook of its harness',
+      async () => {
+        vi.stubEnv('CLEO_AUTO_END', '1');
+        const ended = await sessionEnd(env.tempDir, 'lead exited', { sessionId: GONE });
+        vi.stubEnv('CLEO_AUTO_END', undefined);
+        expect(ended).toMatchObject({ success: true });
+      },
+    ],
+  ])('AC2+AC3: a lead exit seen by %s is recorded and its claims are offered back', async (_by, end) => {
+    await env.accessor.upsertSingleSession(session(GONE, now));
+    await env.accessor.claimTask('T001', { sessionId: GONE, agentId: null, mode: 'acquire' });
+
+    await end();
+
+    const gone = await getSession(GONE, env.tempDir);
+    expect(await shownEnd(GONE)).toMatchObject({ reason: 'lead exited', at: gone?.endedAt });
+    expect(await sessionResume(env.tempDir, GONE)).toMatchObject({
+      success: true,
+      data: { formerClaims: [{ taskId: 'T001', claim: 'cleo claim T001' }] },
+    });
+  });
+
+  it('AC2: an end the agent asked for is not recorded as automatic', async () => {
+    await env.accessor.upsertSingleSession(session(GONE, now));
+    expect(await sessionEnd(env.tempDir, 'done', { sessionId: GONE })).toMatchObject({
+      success: true,
+    });
+    expect(await shownEnd(GONE)).toBeUndefined();
   });
 
   it('AC2: the command names verbs and flags, never values', () => {

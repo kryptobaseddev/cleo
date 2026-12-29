@@ -274,7 +274,7 @@ export interface MergeCloseDeps {
   /**
    * End the spawned worker sessions of tasks a merged PR closed (T14803): only a
    * session the spawn created whose `taskWork` names the task, never a lead's, a
-   * human's or the caller's own (T15063); throws when one could not end. Returns
+   * human's, the caller's own (T15063) or one whose program still runs (T16284); throws when one could not end. Returns
    * the ended session ids (under `dryRun`, T15063: those that would end). Idempotent:
    * an ended session is skipped.
    */
@@ -3461,15 +3461,24 @@ export const defaultMergeCloseDeps: MergeCloseDeps = {
     const { getTaskAccessor } = await import('../store/data-accessor.js');
     const all = await (await getTaskAccessor(storeRoot)).loadSessions();
     const workers = await excludeLeadSessions(storeRoot, candidates, all);
-    if (dryRun) return workers.map((s) => s.id);
+    // T16284: the worker stop ran before this; a program that still runs keeps its session.
+    const { sessionsWithRunningProgram } = await import('../sessions/auto-end.js');
+    const running = await sessionsWithRunningProgram(
+      storeRoot,
+      workers.map((s) => s.id),
+      Date.now(),
+    );
+    if (dryRun) return workers.map((s) => s.id).filter((id) => !running.has(id));
     const ended: string[] = [];
     const failed: string[] = [];
     for (const session of workers) {
+      if (running.has(session.id)) {
+        failed.push(session.id + ': its program still runs');
+        continue;
+      }
+      const note = 'task ' + session.taskWork?.taskId + ' merged (T14803)';
       await sessions
-        .endSession(storeRoot, {
-          sessionId: session.id,
-          note: 'task ' + session.taskWork?.taskId + ' merged (T14803)',
-        })
+        .endSession(storeRoot, { sessionId: session.id, note }, note)
         .then(() => ended.push(session.id))
         .catch((err: Error) => failed.push(session.id + ': ' + err.message));
     }

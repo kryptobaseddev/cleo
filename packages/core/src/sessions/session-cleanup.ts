@@ -9,7 +9,6 @@
 import { getRawConfigValue } from '../config.js';
 import { getTaskAccessor } from '../store/data-accessor.js';
 import { sessionLastSeenMs } from '../store/session-store.js';
-import { autoEndNote, sessionsWithRunningProgram } from './auto-end.js';
 
 /** Default auto-end threshold when no config is set (7 days). */
 const DEFAULT_AUTO_END_DAYS = 7;
@@ -48,6 +47,7 @@ export async function cleanupSessions(
   const idle = sessions.filter(
     (s) => s.status === 'active' && now - sessionLastSeenMs(s) > autoEndMs,
   );
+  const { autoEndNote, sessionsWithRunningProgram } = await import('./auto-end.js');
   const running = await sessionsWithRunningProgram(
     projectRoot,
     idle.map((s) => s.id),
@@ -61,11 +61,7 @@ export async function cleanupSessions(
     const at = new Date().toISOString();
     session.status = 'ended';
     session.endedAt = at;
-    session.notes = [
-      ...(session.notes ?? []),
-      `Auto-ended: ${reason}`,
-      autoEndNote({ reason, at }),
-    ];
+    session.notes = [...(session.notes ?? []), autoEndNote({ reason, at })];
     autoEnded.push(session.id);
     await accessor.upsertSingleSession(session);
   }

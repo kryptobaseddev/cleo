@@ -127,7 +127,8 @@ export function leadSessionSettings(input: {
     start.push(
       `CLEO_AGENT_ROLE=lead ${shellQuote(input.binaries.cleo)} hook run --source agent --provider claude-code --event SessionStart`,
     );
-    end.push(`${shellQuote(input.binaries.cleo)} session end --note 'lead exited'`);
+    // CLEO_AUTO_END: the session record says the exit ended it, not the lead (T16284).
+    end.push(`CLEO_AUTO_END=1 ${shellQuote(input.binaries.cleo)} session end --note 'lead exited'`);
   }
   if (input.binaries.agentmbx && input.sessionId !== undefined) {
     end.push(

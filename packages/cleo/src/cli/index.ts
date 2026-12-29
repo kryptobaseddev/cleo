@@ -344,14 +344,18 @@ async function runCli(argv: string[]): Promise<void> {
 
   // T15084: the binding-only worktree read opens no store, so it skips startup
   // maintenance and the command tree (the Orca launch hook calls it per launch).
+  // T16296: so does the read of the unexplained ones.
   if (
     argv[0] === 'worktree' &&
     argv[1] === 'list' &&
-    argv.includes('--bindings') &&
+    (argv.includes('--bindings') || argv.includes('--unexplained')) &&
     !argv.some((arg) => arg === '--help' || arg === '-h' || arg === '--describe')
   ) {
-    const { bindingsConflicts, emitWorktreeBindings } = await import('./lib/worktree-bindings.js');
-    await emitWorktreeBindings(bindingsConflicts(argv));
+    const { bindingsConflicts, emitUnexplainedWorktrees, emitWorktreeBindings } = await import(
+      './lib/worktree-bindings.js'
+    );
+    const emit = argv.includes('--unexplained') ? emitUnexplainedWorktrees : emitWorktreeBindings;
+    await emit(bindingsConflicts(argv));
     return;
   }
 

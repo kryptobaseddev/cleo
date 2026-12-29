@@ -418,7 +418,7 @@ export interface ReapDeps {
 
 /** Make the runner and reaper's released assignments visible in a cold briefing. */
 export async function endLeadSession(id: string, note: string, root: string) {
-  const ended = await endSession(id, note, root);
+  const ended = await endSession(id, note, root, true);
   if (
     ended?.stats?.claimsAtEnd?.taskIds.length &&
     !ended.handoffJson &&

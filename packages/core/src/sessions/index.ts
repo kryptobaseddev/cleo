@@ -44,7 +44,6 @@ import { resolveAuditActor } from '../store/sync/write-actor.js';
 import { sessionsHoldingLiveClaims } from '../task-work/claims.js';
 import type { AgentSessionHandle } from './agent-session-adapter.js';
 import { closeAgentSession, openAgentSession } from './agent-session-adapter.js';
-import { autoEndNote, sessionsWithRunningProgram } from './auto-end.js';
 import { writeFocusState } from './focus-state-store.js';
 import { isValidSessionId, resolveParentSessionIdFromEnv } from './session-id.js';
 
@@ -360,9 +359,14 @@ export async function startSession(
 /**
  * End a session.
  * Normalized Core signature: (projectRoot, params) → Result.
+ * @param autoReason - Set when CLEO ends it by itself: stored as an automatic end (T16284).
  * @task T1450
  */
-export async function endSession(projectRoot: string, params: SessionEndParams): Promise<Session> {
+export async function endSession(
+  projectRoot: string,
+  params: SessionEndParams,
+  autoReason?: string,
+): Promise<Session> {
   const accessor = await getTaskAccessor(projectRoot);
   // T14853: read only the target row. A whole-table read materialises every
   // session's debrief and handoff blob and exhausted the heap on large stores.
@@ -482,6 +486,11 @@ export async function endSession(projectRoot: string, params: SessionEndParams):
   if (params.note) {
     if (!session.notes) session.notes = [];
     session.notes.push(params.note);
+  }
+  if (autoReason) {
+    const { autoEndNote } = await import('./auto-end.js');
+    const record = autoEndNote({ reason: autoReason, at: session.endedAt });
+    session.notes = [...(session.notes ?? []), record];
   }
 
   // T14805: an explicit end stops the session's own worker process group, by the same
@@ -799,6 +808,7 @@ export async function gcSessions(
     stale = stale.filter((s) => !held.has(s.id));
   }
   // T16284: a quiet program that still runs keeps its session, whatever the idle age.
+  const { sessionsWithRunningProgram } = await import('./auto-end.js');
   const running = await sessionsWithRunningProgram(
     projectRoot,
     stale.map((s) => s.id),
@@ -925,6 +935,7 @@ export async function endStaleSessions(
   };
   if (!params.apply || stale.length === 0) return result;
 
+  const { autoEndNote } = await import('./auto-end.js');
   const { releaseSessionWorktreeLocks } = await import('../spawn/worktree-lock-holder.js');
   // T14776 AC3: stale (lease-expired) sessions keep the locks of worktrees with unsaved work.
   const { findUnsavedTaskWork } = await import('../worktree/unsaved-gate.js');

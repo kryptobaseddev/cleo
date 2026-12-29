@@ -1,12 +1,6 @@
 /**
  * Memory decision-store write endpoint (T990 Wave 1D).
  *
- * @remarks T9616 follow-up: `storeDecision` from
- * `packages/core/src/memory/decisions.ts` is not yet promoted to the CORE
- * public API (`packages/core/src/memory/public-api.ts`). Once promoted, this
- * handler should be migrated to call `storeDecision` rather than issuing raw
- * SQL. See `cleo docs fetch e-core-first-arch` Task 2.
- *
  * POST /api/memory/decision-store
  *   body: {
  *     decision: string,
@@ -16,18 +10,27 @@
  *     contextEpicId?: string,
  *     contextPhase?: string
  *   }
- *   → LAFS envelope { success, data: { id, createdAt } }
+ *   → LAFS envelope { success, data: { id, createdAt, originLinks? } }
  *
- * Inserts a new row into `brain_decisions`. Alternatives are stored as
- * a JSON-encoded TEXT column when the column is present; if the schema
- * pre-dates that addition the field is silently ignored.
+ * Stores through core's `storeDecision`, as `cleo memory decision-store` does, in
+ * the selected project's store. Core opens it, and so migrates it when it is behind; a
+ * project without a store answers 503 and none is created.
+ * A repeated decision updates the existing one and links it to the task and epic named
+ * now. One that does not exist is refused before anything is stored.
  *
  * @task T990
  * @wave 1D
  */
 
+import { engineSuccess } from '@cleocode/contracts/engine-result.js';
+import { getErrorDefinition } from '@cleocode/core/error-catalog';
+import { cleoErrorToEngineResult } from '@cleocode/core/errors-to-engine';
+import { toIsoUtc } from '@cleocode/core/memory/brain-dates.js';
+import { storeDecision } from '@cleocode/core/memory/decisions.js';
+import { type MemoryOriginReport, requireOriginTask } from '@cleocode/core/memory/origin-links.js';
+import { runWithConnectionHandle } from '@cleocode/core/sessions/connection-session-handle.js';
 import { json } from '@sveltejs/kit';
-import { getBrainDb } from '$lib/server/db/connections.js';
+import { dbExists, withStudioProjectScope } from '$lib/server/cleo-home.js';
 import {
   err,
   isParseError,
@@ -36,7 +39,6 @@ import {
   optionalStringArray,
   parseJsonBody,
   requireString,
-  shortId,
 } from '../_lafs.js';
 import type { RequestHandler } from './$types';
 
@@ -44,12 +46,8 @@ import type { RequestHandler } from './$types';
 export interface DecisionStoreData {
   id: string;
   createdAt: string;
-}
-
-/** Columns `brain_decisions` has in this store; Studio opens it without migrating. */
-function decisionColumns(db: NonNullable<ReturnType<typeof getBrainDb>>): Set<string> {
-  const rows = db.prepare('PRAGMA table_info(brain_decisions)').all() as Array<{ name: string }>;
-  return new Set(rows.map((r) => r.name));
+  /** What a named task or epic was linked to; absent when none was named. */
+  originLinks?: MemoryOriginReport;
 }
 
 export const POST: RequestHandler = async ({ locals, request }) => {
@@ -72,50 +70,49 @@ export const POST: RequestHandler = async ({ locals, request }) => {
   const contextEpicId = optionalString(body, 'contextEpicId');
   const contextPhase = optionalString(body, 'contextPhase');
 
-  const db = getBrainDb(locals.projectCtx);
-  if (!db) {
-    return json(err('E_BRAIN_UNAVAILABLE', 'brain.db is unavailable for this project'), {
+  const { projectPath, brainDbPath } = locals.projectCtx;
+  if (!dbExists(brainDbPath)) {
+    return json(err('E_BRAIN_UNAVAILABLE', 'The memory store is unavailable for this project'), {
       status: 503,
     });
   }
 
-  try {
-    const id = `D-${shortId()}`;
-    const createdAt = new Date().toISOString();
-    const confidence = 'medium';
-    const columns = decisionColumns(db);
-    // An HTTP request names no caller, and this process belongs to whoever
-    // started Studio, so the recorder is always unknown (T15597).
-    const optional: Array<[column: string, value: string | null]> = [
-      ['alternatives', alternatives ? JSON.stringify(alternatives) : null],
-      ['recorder_session_id', null],
-      ['recorder_agent_id', null],
-    ];
-    const present = optional.filter(([column]) => columns.has(column));
-
-    db.prepare(
-      `INSERT INTO brain_decisions
-         (id, type, decision, rationale, confidence,
-          context_epic_id, context_task_id, context_phase,
-          memory_tier, verified, prune_candidate, created_at${present.map(([c]) => `, ${c}`).join('')})
-       VALUES (?, 'owner', ?, ?, ?,
-               ?, ?, ?,
-               'short', 0, 0, ?${', ?'.repeat(present.length)})`,
-    ).run(
-      id,
-      decisionR.value,
-      rationaleR.value,
-      confidence,
-      contextEpicId ?? null,
-      taskId ?? null,
-      contextPhase ?? null,
-      createdAt,
-      ...present.map(([, value]) => value),
-    );
-
-    return json(ok<DecisionStoreData>({ id, createdAt }));
-  } catch (e) {
-    const msg = e instanceof Error ? e.message : 'Insert failed';
-    return json(err('E_BRAIN_WRITE', msg), { status: 500 });
+  // The caller is a person in a browser, not the session or agent this server was started from.
+  // The scope keeps an ambient CLEO_DIR from redirecting the write to another project.
+  const result = await runWithConnectionHandle('studio', () =>
+    withStudioProjectScope(projectPath, async () => {
+      try {
+        for (const id of [taskId, contextEpicId]) {
+          if (id) await requireOriginTask(projectPath, id);
+        }
+        // The same defaults as memoryDecisionStore, which takes no epic or phase.
+        const row = await storeDecision(projectPath, {
+          type: 'technical',
+          decision: decisionR.value,
+          rationale: rationaleR.value,
+          confidence: 'medium',
+          outcome: 'pending',
+          alternatives,
+          contextTaskId: taskId,
+          contextEpicId,
+          contextPhase,
+        });
+        return engineSuccess<DecisionStoreData>({
+          id: row.id,
+          createdAt: toIsoUtc(row.createdAt),
+          originLinks: row.originLinks,
+        });
+      } catch (e) {
+        return cleoErrorToEngineResult<DecisionStoreData>(e, 'E_DECISION_STORE');
+      }
+    }),
+  );
+  if (!result.success) {
+    const { code, message, exitCode } = result.error;
+    return json(err(code, message), {
+      status: getErrorDefinition(exitCode ?? 1)?.httpStatus ?? 500,
+    });
   }
+
+  return json(ok<DecisionStoreData>(result.data));
 };

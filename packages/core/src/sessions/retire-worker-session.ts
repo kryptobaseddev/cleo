@@ -22,7 +22,6 @@ import type { Session } from '@cleocode/contracts';
 import type { WorkerRecord } from '../orchestrate/worker-records.js';
 import { getTaskAccessor } from '../store/data-accessor.js';
 import { getSession } from '../store/session-store.js';
-import { autoEndNote } from './auto-end.js';
 
 /** Prefix of a spawned session's agent handle (`deriveAgentHandle`). */
 const SPAWN_HANDLE_PREFIX = 'agent-';
@@ -135,6 +134,7 @@ export async function orphanSessionsAndReleaseLocks(
 ): Promise<string[]> {
   if (sessions.length === 0) return [];
   const accessor = await getTaskAccessor(projectRoot);
+  const { autoEndNote } = await import('./auto-end.js');
   const { releaseSessionWorktreeLocks } = await import('../spawn/worktree-lock-holder.js');
   // T14776 AC3: a lease that expired must not free a worktree that holds unsaved work.
   const { findUnsavedTaskWork } = await import('../worktree/unsaved-gate.js');

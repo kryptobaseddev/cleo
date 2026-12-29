@@ -2134,6 +2134,12 @@ jobs:
         if: *verify-linux
         shell: bash
         run: node scripts/check-cli-startup-graph.mjs
+      - name: Cost of the vendored AKB engine (T16148, timing is advisory)
+        if: *verify-linux
+        timeout-minutes: 1
+        continue-on-error: true
+        shell: bash
+        run: node scripts/bench/akb-engine.mjs
       # T13686: the generated gateway client is derived from the OPERATIONS
       # registry; an op added without `pnpm --filter @cleocode/core run gen:sdk`
       # fails here. It reads the core dist the step above just built.
@@ -2194,7 +2200,10 @@ jobs:
         # scripts/ci-platform-matrix.mjs selects the Node version and shard
         # count. macos-main.yml runs the scheduled macOS suite.
         include: ${{ fromJson(needs.changes.outputs.test_matrix) }}
-      fail-fast: false
+      # T16270: on main the first failed shard stops the others; their result
+      # cannot make the run green, and the next main run waits for this one.
+      # PR, nightly and rerun shards all finish, so each names every failure.
+      fail-fast: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' && github.run_attempt == '1' }}
     steps: &unit-test-steps
       - uses: actions/checkout@v4
         with:
@@ -2354,7 +2363,8 @@ jobs:
   # quarantine the shards read), and on the nightly run closes the issues with
   # no new observation for 14 days, so a test leaves quarantine on its own.
   # Main only: a PR run reports its flakes in the summary without filing.
-  # Never fails: a `gh` error is a warning.
+  # Never fails: a `gh` error is a warning. So `ci` does not need it: both wait
+  # for a runner at the same time instead of one after the other (T16270).
   flaky-quarantine:
     name: Flaky Test Quarantine (T13145)
     needs: [ unit-tests ]
@@ -3010,6 +3020,45 @@ jobs:
   # skip the code jobs still satisfy the gate. The Continuity Gate is stricter:
   # its skip passes only for the reasons its own `if` names (T15656).
   # ──────────────────────────────────────────────────────────────────────────
+  # T16270: main runs one CI run at a time, so a run that cannot turn green any
+  # more keeps the next commit waiting. These two jobs end it. They are skipped
+  # (and take no runner) unless a job they need failed. A job starts only when
+  # everything it needs has finished, hence two: quick jobs, then slow ones.
+  # Failed unit shards stop each other (`fail-fast` above).
+  # force-cancel, not cancel: a plain cancel still queues the `always()` jobs
+  # for a runner (run 52382751687 held main for 19 more minutes that way).
+  stop-failed-main:
+    name: Stop a failed main run
+    needs: [ biome, repo-lints, contracts-dep-lint, typecheck, build, post-build-checks, changeset-lint, scripts-tests, build-verify, packed-artifact, packed-install-arm64, worktree-napi-gate, cant-napi-gate, skills-depth-gate ]
+    if: failure() && github.event_name == 'push' && github.ref == 'refs/heads/main' && github.run_attempt == '1'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      actions: write
+    steps:
+      - name: End this run
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          echo "::error title=Main run stopped::A required job failed; the remaining jobs were stopped so the next main run can start (T16270)."
+          gh api -X POST "repos/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}/force-cancel"
+
+  stop-failed-main-late:
+    name: Stop a failed main run (slow jobs)
+    needs: [ continuity-gate, warm-prebuild, warm-pack, warm-benchmark, cleo-supervisor-smoke-gate, release-pipeline-matrix-gate, build-macos, unit-tests-macos ]
+    if: failure() && github.event_name == 'push' && github.ref == 'refs/heads/main' && github.run_attempt == '1'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      actions: write
+    steps:
+      - name: End this run
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          echo "::error title=Main run stopped::A required job failed; the remaining jobs were stopped so the next main run can start (T16270)."
+          gh api -X POST "repos/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}/force-cancel"
+
   ci:
     # T14385: on a draft PR this aggregate checks the lint jobs under another
     # name, so the required `CI` context is never reported for a draft and
@@ -3033,7 +3082,6 @@ jobs:
       - build-macos
       - unit-tests
       - unit-tests-macos
-      - flaky-quarantine
       - flaky-quarantine-budget
       - core-bundle-budget
       - scripts-tests
@@ -3049,6 +3097,8 @@ jobs:
       - cleo-supervisor-smoke-gate
       - skills-depth-gate
       - release-pipeline-matrix-gate
+      - stop-failed-main
+      - stop-failed-main-late
     steps:
       - name: Verify every required job passed (or was skipped)
         env:
