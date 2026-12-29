@@ -100,7 +100,11 @@ describe('CLEO-INJECTION CLI-only template', () => {
         '## Ask or decide',
         ['cleo ask <id> --request', '--take-over', '--force-claim'],
       ],
-      ['never', '## Never', ['.cleo/*.db', 'lifecycle.stageGate', 'may have moved']],
+      [
+        'never',
+        '## Never',
+        ['.cleo/*.db', 'lifecycle.stageGate', '`cleo init` in a known project', 'may have moved'],
+      ],
       ['output', '## Output and replies', ['--field /data/', '`fix`']],
     ])('includes %s', (_name, heading, parts) => {
       const from = content.indexOf(heading);
@@ -322,6 +326,11 @@ describe('CLEO-INJECTION CLI-only template', () => {
         expect.arrayContaining(['task-creation', 'card-worker', 'data-location']),
       );
       for (const name of named) expect(referenceSections, name).toContain(name);
+      // The error for a moved project names `cleo init`, which would make an empty store.
+      expect(content).toMatch(/no `--force`\. Known project not found, .*--section data-location/);
+      expect(reference).toMatch(
+        /In a known project never run `cleo init`, even when the error names it/,
+      );
       // The table stands above the first section: first column names, second says when.
       const table = reference
         .slice(0, reference.indexOf('<!-- CLEO-INJECTION:section='))

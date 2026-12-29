@@ -284,7 +284,7 @@ Small legacy DBs beside large snapshots do not prove corruption. `cleo doctor su
 
 ### New, restored or migrated computer
 
-Also when a known repo says "Not inside a CLEO project", a registry path is unreachable, nexus reports `ENOENT`, or an error names no fix. Run these and report:
+Also when a known repo says "Not inside a CLEO project", a registry path is unreachable, nexus reports `ENOENT`, or an error names no fix. In a known project never run `cleo init`, even when the error names it: it makes an empty store beside the moved one. Run these and report:
 
 1. `cleo doctor global-delivery`: hub, instruction files and skills resolve; `--repair` relinks.
 2. `cleo doctor projects`: dry run; `--apply` rebinds only on nonce proof and writes a receipt; `--rollback <id>`.
