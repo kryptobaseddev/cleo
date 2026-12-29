@@ -86,7 +86,8 @@ export function getPlatformLocations(): PlatformLocations {
       home,
       config,
       vscodeConfig: join(home, 'Library', 'Application Support', 'Code', 'User'),
-      zedConfig: join(home, 'Library', 'Application Support', 'Zed'),
+      // Zed reads ~/.config/zed on macOS too (https://zed.dev/docs/ai/instructions).
+      zedConfig: join(home, '.config', 'zed'),
       claudeDesktopConfig: join(home, 'Library', 'Application Support', 'Claude'),
       applications: ['/Applications', join(home, 'Applications')],
     };

@@ -727,8 +727,8 @@ export function providerFileReference(agentsMd: string, reference: string): stri
 }
 
 /**
- * Whether no installed harness needs a copy of its own in a project (T16507):
- * each is proven to need links only, and each that cannot follow `@path` links
+ * Whether no harness on this computer needs a copy of its own in a project
+ * (T16507); a folder left by an uninstalled one does not count. Each is proven to need links only, and each that cannot follow `@path` links
  * holds the current protocol in its global file. False when that cannot be
  * checked.
  *
@@ -738,23 +738,25 @@ export async function globalFilesDeliver(
   planned: GlobalInstructionSyncResult | null = null,
 ): Promise<boolean> {
   try {
-    const { checkGlobalInstructionStaleness, getInstalledProviders } = await import(
+    const { checkGlobalInstructionStaleness, getPresentProviders } = await import(
       '@cleocode/caamp'
     );
-    const installed = getInstalledProviders();
-    if (
-      installed.length === 0 ||
-      installed.some((provider) => provider.projectLinksSuffice !== true)
-    ) {
+    const present = getPresentProviders();
+    if (present.length === 0 || present.some((provider) => provider.projectLinksSuffice !== true)) {
       return false;
     }
     if (planned !== null) {
       return (
         planned.findings.length === 0 &&
-        planned.files.every((file) => file.action === 'planned' || file.action === 'intact')
+        planned.files.every(
+          (file) =>
+            file.action === 'planned' ||
+            file.action === 'intact' ||
+            !present.some(({ id }) => file.providers.includes(id)),
+        )
       );
     }
-    const providers = installed.filter((provider) => provider.instructionDelivery !== 'link');
+    const providers = present.filter((provider) => provider.instructionDelivery !== 'link');
     const { files } = await checkGlobalInstructionStaleness({ providers });
     return files.every((file) => file.state === 'current');
   } catch {
@@ -1338,7 +1340,8 @@ export function describeInstructionRefresh(result: GlobalInstructionSyncResult):
       attention.push(`${short(file.path)}: ${file.error ?? file.reason ?? file.action}`);
     } else if (file.action !== 'intact') {
       const moved = file.movedOut ? ', text of yours moved below the block' : '';
-      changed.push(`${short(file.path)} (${file.action}${moved})`);
+      const note = file.reason ? `; ${file.reason}` : '';
+      changed.push(`${short(file.path)} (${file.action}${moved}${note})`);
     }
   }
   if (result.receiptId) {
@@ -1348,9 +1351,47 @@ export function describeInstructionRefresh(result: GlobalInstructionSyncResult):
 }
 
 /**
+ * After an install or upgrade: refresh CLEO's block in the global files, then in
+ * every registered project, when the user consented to it. A project copy becomes
+ * links, or a current copy where a harness needs one. Each part has its receipt.
+ *
+ * @returns Changed files and the ones left for the user, or null without a consent.
+ * @task T16507
+ */
+export async function keepInstructionsCurrent(): Promise<{
+  changed: string[];
+  attention: string[];
+} | null> {
+  const refreshed = await refreshInstructionsWithConsent();
+  if (refreshed === null) return null;
+  const { changed, attention } = describeInstructionRefresh(refreshed);
+  await keepProjectsCurrent(changed, attention);
+  return { changed, attention };
+}
+
+/** The project part of {@link keepInstructionsCurrent}; its failure hides no global result. */
+async function keepProjectsCurrent(changed: string[], attention: string[]): Promise<void> {
+  const consentAt = readInstructionConsent();
+  if (consentAt === null) return;
+  try {
+    const { repairProjectInstructions } = await import('./system/project-instructions.js');
+    const { repair } = await repairProjectInstructions({ consentAt });
+    if (repair === null) return;
+    const projects = describeInstructionRefresh(repair);
+    changed.push(...projects.changed);
+    attention.push(...projects.attention);
+  } catch (err) {
+    attention.push(
+      `registered projects: ${err instanceof Error ? err.message : String(err)}; run: cleo doctor global-delivery --projects --repair`,
+    );
+  }
+}
+
+/**
  * Give every harness found on this computer CLEO's instructions and skills, for
- * the setup step the user just agreed to. A harness without an instruction file
- * gets one; text of the user's own stays as it is.
+ * the setup step the user just agreed to, then refresh the registered projects.
+ * A harness without an instruction file gets one; text of the user's own stays
+ * as it is.
  *
  * @returns Changed files, and the ones left for the user with the reason.
  * @task T16507
@@ -1362,6 +1403,7 @@ export async function setUpEveryHarness(): Promise<{ changed: string[]; attentio
   );
   const { initCoreSkills } = await import('./init.js');
   await initCoreSkills(changed, attention);
+  await keepProjectsCurrent(changed, attention);
   return { changed, attention };
 }
 

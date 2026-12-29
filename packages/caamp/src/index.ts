@@ -260,6 +260,7 @@ export {
   detectProjectProviders,
   detectProvider,
   getInstalledProviders,
+  getPresentProviders,
   resetDetectionCache,
 } from './core/registry/detection.js';
 // Registry

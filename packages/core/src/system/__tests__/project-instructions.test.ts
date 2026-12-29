@@ -11,6 +11,7 @@ import {
   existsSync,
   mkdirSync,
   mkdtempSync,
+  readdirSync,
   readFileSync,
   rmSync,
   symlinkSync,
@@ -230,7 +231,40 @@ describe('repairProjectInstructions (T16507 AC2)', () => {
       'kimi',
       'opencode',
       'pi',
+      'zed',
     ]);
+  });
+
+  it('under the consent refreshes every registered project after an install, and says so in the receipt', async () => {
+    const { keepInstructionsCurrent, setInstructionConsent } = await import('../../injection.js');
+    const { nexusRegister, resetNexusDbState } = await import('../../nexus/registry.js');
+    resetNexusDbState();
+    put(join(project, '.cleo', 'project.json'), '{"schemaVersion":1,"id":"p1","name":"fixture"}');
+    put(join(project, 'AGENTS.md'), oldCopy() + MINE);
+    await nexusRegister(project, 'fixture');
+
+    expect(await keepInstructionsCurrent()).toBeNull();
+    expect(read('AGENTS.md')).toBe(oldCopy() + MINE);
+
+    await setInstructionConsent(true);
+    const result = await keepInstructionsCurrent();
+    expect(result?.attention).toEqual([]);
+    expect(result?.changed.some((line) => /project.AGENTS\.md \(updated\)/.test(line))).toBe(true);
+    expect(read('AGENTS.md')).not.toContain('2.40.0');
+    expect(read('AGENTS.md').endsWith(MINE)).toBe(true);
+    const id = /--undo (\S+)$/.exec(result?.changed.at(-1) ?? '')?.[1] ?? '';
+    const receipts = readdirSync(join(base, '.cleo'), { recursive: true }).filter(
+      (name) => String(name).includes(id) && String(name).endsWith('.json'),
+    );
+    expect(receipts).toHaveLength(1);
+    expect(JSON.parse(readFileSync(join(base, '.cleo', String(receipts[0])), 'utf-8'))).toEqual(
+      expect.objectContaining({ authority: 'setup-consent', consentAt: expect.any(String) }),
+    );
+    expect((await keepInstructionsCurrent())?.changed).toEqual([]);
+
+    await undoGlobalInstructions(id);
+    expect(read('AGENTS.md')).toBe(oldCopy() + MINE);
+    resetNexusDbState();
   });
 
   it('refreshes an untracked copy while a harness may need it, but links a tracked one', async () => {

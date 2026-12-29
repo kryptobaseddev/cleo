@@ -527,18 +527,15 @@ async function injectAgentsHub(ctx: BootstrapContext): Promise<void> {
     }
 
     // T13409, narrowed by D11314: CLEO refreshes its own block in the
-    // user-global provider files only with the consent given at setup;
-    // otherwise it reports the stale ones and names the command.
-    const { describeInstructionRefresh, refreshInstructionsWithConsent } = await import(
-      './injection.js'
-    );
-    const refreshed = ctx.isDryRun ? null : await refreshInstructionsWithConsent();
+    // user-global provider files, and in the registered projects, only with
+    // the consent given at setup; otherwise it reports the stale ones and names the command.
+    const { keepInstructionsCurrent } = await import('./injection.js');
+    const refreshed = ctx.isDryRun ? null : await keepInstructionsCurrent();
     if (refreshed === null) {
       reportGlobalInstructionStaleness(ctx, await checkGlobalInstructionStaleness());
     } else {
-      const { changed, attention } = describeInstructionRefresh(refreshed);
-      ctx.created.push(...changed);
-      ctx.warnings.push(...attention);
+      ctx.created.push(...refreshed.changed);
+      ctx.warnings.push(...refreshed.attention);
     }
   } catch (err) {
     ctx.warnings.push(`CAAMP injection: ${err instanceof Error ? err.message : String(err)}`);

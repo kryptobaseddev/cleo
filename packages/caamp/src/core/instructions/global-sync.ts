@@ -577,13 +577,14 @@ export interface InstructionFileTarget {
 
 /**
  * Replace the managed block of project instruction files, for a command the
- * user ran. The rules are those of {@link syncGlobalInstructions}: text that is
+ * user ran or under the consent given at setup. The rules are those of {@link syncGlobalInstructions}: text that is
  * not CLEO's moves below the block, a doubt leaves the file alone, all other
  * bytes stay, one receipt covers the run and {@link undoGlobalInstructions}
  * takes it back. No file and no block is created.
  *
  * @param targets - Files and their new block body.
- * @param options - `dryRun` reports without writing.
+ * @param options - `dryRun` reports without writing; `consentAt` names the
+ *   consent in the receipt when no command asked for the run.
  * @returns One entry per file, and the receipt id when something was written.
  * @example
  * ```typescript
@@ -593,7 +594,7 @@ export interface InstructionFileTarget {
  */
 export async function syncInstructionFiles(
   targets: InstructionFileTarget[],
-  options: { dryRun?: boolean } = {},
+  options: { dryRun?: boolean; consentAt?: string } = {},
 ): Promise<GlobalInstructionSyncResult> {
   const plan = async (target: InstructionFileTarget): Promise<FilePlan> => {
     const { path, text } = await readTarget(target.path);
@@ -617,7 +618,7 @@ export async function syncInstructionFiles(
       targets.map((target) => ({ ...target, providers: [] })),
       plan,
     ),
-    { ...options, userRequested: true, keepLegacyBlocks: true },
+    { ...options, userRequested: options.consentAt === undefined, keepLegacyBlocks: true },
   );
 }
 

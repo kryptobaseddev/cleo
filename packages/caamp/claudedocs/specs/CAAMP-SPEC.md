@@ -173,7 +173,7 @@ Registry path values MAY contain template variables that MUST be resolved at run
 |----------|-------|-------|---------|
 | `$CONFIG` | `$XDG_CONFIG_HOME` or `$HOME/.config` | `$XDG_CONFIG_HOME` or `$HOME/.config` | `%APPDATA%` |
 | `$VSCODE_CONFIG` | `$HOME/Library/Application Support/Code/User` | `$CONFIG/Code/User` | `%APPDATA%/Code/User` |
-| `$ZED_CONFIG` | `$HOME/Library/Application Support/Zed` | `$CONFIG/zed` | `%APPDATA%/Zed` |
+| `$ZED_CONFIG` | `$HOME/.config/zed` | `$CONFIG/zed` | `%APPDATA%/Zed` |
 | `$CLAUDE_DESKTOP_CONFIG` | `$HOME/Library/Application Support/Claude` | `$CONFIG/Claude` | `%APPDATA%/Claude` |
 
 ### 3.5 Provider Status Lifecycle

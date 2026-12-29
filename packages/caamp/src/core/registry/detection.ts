@@ -6,8 +6,8 @@
  */
 
 import { execFileSync } from 'node:child_process';
-import { existsSync } from 'node:fs';
-import { join } from 'node:path';
+import { existsSync, readdirSync } from 'node:fs';
+import { basename, join } from 'node:path';
 import { findOnPath } from '@cleocode/paths';
 import type { Provider } from '../../types.js';
 import { debug } from '../logger.js';
@@ -295,6 +295,64 @@ export function getInstalledProviders(options: DetectionCacheOptions = {}): Prov
   return detectAllProviders(options)
     .filter((r) => r.installed)
     .map((r) => r.provider);
+}
+
+/**
+ * Whether a harness folder holds a file that CLEO or a skill installer did not
+ * put there. Skill folders and the instruction file prove no harness.
+ */
+function hasOwnFiles(dir: string, provider: Provider): boolean {
+  const written = new Set([
+    provider.instructFile,
+    'skills',
+    basename(provider.pathSkills),
+    '.DS_Store',
+  ]);
+  try {
+    return readdirSync(dir, { withFileTypes: true }).some(
+      (entry) =>
+        !written.has(entry.name) &&
+        (entry.isDirectory() ? hasOwnFiles(join(dir, entry.name), provider) : entry.isFile()),
+    );
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Get the providers whose harness is really on this system (T16507).
+ *
+ * @remarks
+ * {@link getInstalledProviders} also counts a folder that an uninstalled harness
+ * left behind, or that only skill installers filled. Here the program or the app
+ * must be there. A harness known by its folder alone counts when that folder is
+ * its own and holds more than an instruction file and skills.
+ *
+ * @param options - Cache control options passed through to detection
+ * @returns Array of provider definitions
+ *
+ * @example
+ * ```typescript
+ * const present = getPresentProviders();
+ * ```
+ *
+ * @public
+ */
+export function getPresentProviders(options: DetectionCacheOptions = {}): Provider[] {
+  const results = detectAllProviders(options);
+  const present = ({ provider, methods }: DetectionResult): boolean => {
+    if (methods.some((method) => method !== 'directory')) return true;
+    if (provider.detection.methods.some((method) => method !== 'directory')) return false;
+    return (provider.detection.directories ?? []).some(
+      (dir) =>
+        !results.some(
+          (other) =>
+            other.provider.id !== provider.id &&
+            other.provider.detection.directories?.includes(dir),
+        ) && hasOwnFiles(dir, provider),
+    );
+  };
+  return results.filter(present).map((result) => result.provider);
 }
 
 /**

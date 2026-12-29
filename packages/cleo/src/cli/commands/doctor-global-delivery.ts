@@ -15,7 +15,8 @@
  * appended to `<cleoHome>/audit/global-delivery.jsonl`. `--dry-run` shows the
  * receipt without writing. `--undo` puts the instruction files of one receipt
  * back; `--keep-current` records or withdraws the consent that lets an install
- * and `cleo upgrade` refresh CLEO's own block (T16507).
+ * and `cleo upgrade` refresh CLEO's own block, global and in the registered
+ * projects (T16507).
  *
  * @task T12596
  * @task T12598
@@ -92,7 +93,8 @@ export const doctorGlobalDeliveryCommand = defineCommand({
       type: 'string',
       description:
         'on: every install and cleo upgrade refreshes the block CLEO owns in your global ' +
-        'instruction files (for OpenCode its entries in the config list), with a backup and a ' +
+        'instruction files (for OpenCode its entries in the config list) and in the files of every ' +
+        'registered project (links, or a copy where a harness needs one), with a backup and a ' +
         'receipt; it creates no file and never touches text outside the block. off: stop that',
     },
     json: { type: 'boolean', description: 'Output as JSON' },

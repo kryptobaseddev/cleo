@@ -234,9 +234,11 @@
       "detection": {
         "methods": [
           "binary",
-          "directory"
+          "directory",
+          "appBundle"
         ],
         "binary": "cursor",
+        "appBundle": "Cursor.app",
         "directories": [
           "$HOME/.cursor"
         ]
@@ -306,9 +308,11 @@
       "detection": {
         "methods": [
           "binary",
-          "directory"
+          "directory",
+          "appBundle"
         ],
         "binary": "windsurf",
+        "appBundle": "Windsurf.app",
         "directories": [
           "$HOME/.codeium/windsurf"
         ]
@@ -706,9 +710,11 @@
       "detection": {
         "methods": [
           "binary",
-          "directory"
+          "directory",
+          "appBundle"
         ],
         "binary": "code",
+        "appBundle": "Visual Studio Code.app",
         "directories": [
           "$HOME/.vscode"
         ]
@@ -740,6 +746,7 @@
       "pathGlobal": "$ZED_CONFIG",
       "pathProject": ".zed",
       "instructFile": "AGENTS.md",
+      "projectLinksSuffice": true,
       "pathSkills": "$ZED_CONFIG/skills",
       "pathProjectSkills": ".zed/skills",
       "detection": {
@@ -978,9 +985,11 @@
       "detection": {
         "methods": [
           "binary",
-          "directory"
+          "directory",
+          "appBundle"
         ],
         "binary": "kiro",
+        "appBundle": "Kiro.app",
         "directories": [
           "$HOME/.kiro"
         ]
@@ -1052,9 +1061,11 @@
       "detection": {
         "methods": [
           "binary",
-          "directory"
+          "directory",
+          "appBundle"
         ],
         "binary": "trae",
+        "appBundle": "Trae.app",
         "directories": [
           "$HOME/.trae"
         ]

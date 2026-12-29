@@ -302,13 +302,13 @@ export async function projectInstructionCheck(): Promise<InjectionCheckResult> {
 
 /**
  * Turn every embedded copy in the registered projects into links, for a command
- * the user ran. Where an installed harness needs a copy, an old one becomes a
+ * the user ran or, with `consentAt`, after an install. Where an installed harness needs a copy, an old one becomes a
  * current one. Text that is not CLEO's moves below the block, a doubt or a link
  * that leads nowhere leaves the file alone, no file is created, and one receipt
  * undoes the run (`cleo doctor global-delivery --undo`).
  *
- * @param options - Projects, whether links suffice, dry run, and the dry run of
- *   the global refresh that would come first.
+ * @param options - Projects, whether links suffice, dry run, the dry run of the
+ *   global refresh that would come first, and the consent when no command asked.
  * @returns The state after the run (before it, for a dry run) and the outcome per file.
  * @example
  * ```typescript
@@ -319,6 +319,7 @@ export async function repairProjectInstructions(
   options: ProjectInstructionOptions & {
     dryRun?: boolean;
     planned?: GlobalInstructionSyncResult | null;
+    consentAt?: string;
   } = {},
 ): Promise<ProjectInstructionReport> {
   const caamp = await import('@cleocode/caamp');
@@ -375,6 +376,7 @@ export async function repairProjectInstructions(
   }
   const repair: GlobalInstructionSyncResult = await caamp.syncInstructionFiles(targets, {
     dryRun: options.dryRun === true,
+    consentAt: options.consentAt,
   });
   const linkedPaths = new Set(
     targets.filter(({ body }) => !caamp.isEmbeddedDelivery(body)).map(({ path }) => path),

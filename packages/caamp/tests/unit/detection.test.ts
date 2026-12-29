@@ -3,12 +3,14 @@ import type { Provider } from "../../src/types.js";
 
 const mocks = vi.hoisted(() => ({
   existsSync: vi.fn(),
+  readdirSync: vi.fn(),
   findOnPath: vi.fn(),
   getAllProviders: vi.fn(),
 }));
 
 vi.mock("node:fs", () => ({
   existsSync: mocks.existsSync,
+  readdirSync: mocks.readdirSync,
 }));
 
 vi.mock("@cleocode/paths", async (importOriginal) => ({
@@ -26,6 +28,7 @@ import {
   detectProjectProviders,
   detectProvider,
   getInstalledProviders,
+  getPresentProviders,
   resetDetectionCache,
 } from "../../src/core/registry/detection.js";
 
@@ -133,6 +136,39 @@ describe("detection engine", () => {
     const onlyInstalled = getInstalledProviders();
     expect(onlyInstalled).toHaveLength(1);
     expect(onlyInstalled[0]?.id).toBe("installed");
+  });
+
+  it("counts only harnesses that are really there, not a folder left behind (T16507)", () => {
+    const entry = (name: string, isDir = false) => ({
+      name,
+      isDirectory: () => isDir,
+      isFile: () => !isDir,
+    });
+    const folders: Record<string, ReturnType<typeof entry>[]> = {
+      "/leftover": [entry("state.json")],
+      "/filled": [entry("AGENTS.md"), entry("skills", true), entry("agent", true)],
+      "/filled/agent": [entry("skills", true)],
+      "/used": [entry("AGENTS.md"), entry("sessions", true)],
+      "/used/sessions": [entry("one.json")],
+      "/shared": [entry("settings.json")],
+    };
+    mocks.existsSync.mockReturnValue(true);
+    mocks.readdirSync.mockImplementation((dir: string) => folders[dir] ?? []);
+    mocks.findOnPath.mockImplementation((name: string) => (name === "there" ? "/bin/there" : null));
+    const both = (id: string, binary: string, dir: string) =>
+      provider({ id, detection: { methods: ["binary", "directory"], binary, directories: [dir] } });
+    const folderOnly = (id: string, dir: string) =>
+      provider({ id, detection: { methods: ["directory"], directories: [dir] } });
+    mocks.getAllProviders.mockReturnValue([
+      both("program", "there", "/program"),
+      both("uninstalled", "gone", "/leftover"),
+      folderOnly("only-skills", "/filled"),
+      folderOnly("extension", "/used"),
+      both("owner", "gone", "/shared"),
+      folderOnly("guest", "/shared"),
+    ]);
+    expect(getInstalledProviders()).toHaveLength(6);
+    expect(getPresentProviders().map((p) => p.id)).toEqual(["program", "extension"]);
   });
 
   it("adds projectDetected in detectProjectProviders", () => {

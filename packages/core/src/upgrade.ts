@@ -1528,15 +1528,13 @@ export async function runUpgrade(
       });
     }
 
-    // Refresh CLEO's own block in the user-global instruction files, only
-    // with the consent given at setup (T13409, D11314).
+    // Refresh CLEO's own block in the user-global instruction files and in
+    // every registered project, only with the consent given at setup (T13409, D11314).
     try {
-      const { describeInstructionRefresh, refreshInstructionsWithConsent } = await import(
-        './injection.js'
-      );
-      const refreshed = await refreshInstructionsWithConsent();
+      const { keepInstructionsCurrent } = await import('./injection.js');
+      const refreshed = await keepInstructionsCurrent();
       if (refreshed !== null) {
-        const { changed, attention } = describeInstructionRefresh(refreshed);
+        const { changed, attention } = refreshed;
         actions.push({
           action: 'global_instructions',
           status: changed.length > 0 ? 'applied' : 'skipped',
