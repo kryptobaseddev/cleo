@@ -525,6 +525,7 @@ export const SYNC_CATALOG: SyncCatalog = {
     "brain_retrieval_log": {
       "sync": "rows",
       "class": "portable-personal",
+      "provisional": true,
       "identity": {
         "kind": "minted",
         "key": ["id"]
@@ -673,6 +674,7 @@ export const SYNC_CATALOG: SyncCatalog = {
     "brain_usage_log": {
       "sync": "rows",
       "class": "portable-personal",
+      "provisional": true,
       "identity": {
         "kind": "minted",
         "key": ["id"]
@@ -854,6 +856,7 @@ export const SYNC_CATALOG: SyncCatalog = {
     "conduit_conversations": {
       "sync": "not-sent",
       "class": "portable-project",
+      "provisional": true,
       "task": "T12913"
     },
     "conduit_doc_heads": {
@@ -930,16 +933,19 @@ export const SYNC_CATALOG: SyncCatalog = {
     "conduit_message_pins": {
       "sync": "not-sent",
       "class": "portable-project",
+      "provisional": true,
       "task": "T12913"
     },
     "conduit_messages": {
       "sync": "not-sent",
       "class": "portable-project",
+      "provisional": true,
       "task": "T12913"
     },
     "conduit_project_agent_refs": {
       "sync": "not-sent",
       "class": "portable-project",
+      "provisional": true,
       "task": "T12913"
     },
     "conduit_topic_message_acks": {
@@ -950,16 +956,19 @@ export const SYNC_CATALOG: SyncCatalog = {
     "conduit_topic_messages": {
       "sync": "not-sent",
       "class": "portable-project",
+      "provisional": true,
       "task": "T12913"
     },
     "conduit_topic_subscriptions": {
       "sync": "not-sent",
       "class": "portable-project",
+      "provisional": true,
       "task": "T12913"
     },
     "conduit_topics": {
       "sync": "not-sent",
       "class": "portable-project",
+      "provisional": true,
       "task": "T12913"
     },
     "decision_adr_links": {
@@ -1053,6 +1062,10 @@ export const SYNC_CATALOG: SyncCatalog = {
     "docs_manifest_entries": {
       "sync": "not-sent",
       "class": "portable-project",
+      "provisional": true,
+      "columnClasses": [
+        {"column":"output_file","class":"local-only"}
+      ],
       "task": "T12535"
     },
     "docs_pipeline_manifest": {
@@ -1089,11 +1102,16 @@ export const SYNC_CATALOG: SyncCatalog = {
     "manifest_entries": {
       "sync": "not-sent",
       "class": "portable-project",
+      "provisional": true,
+      "columnClasses": [
+        {"column":"output_file","class":"local-only"}
+      ],
       "task": "T12535"
     },
     "nexus_relation_weights": {
       "sync": "not-sent",
       "class": "portable-personal",
+      "provisional": true,
       "task": "T12920"
     },
     "pi_session_entries": {
@@ -1149,6 +1167,9 @@ export const SYNC_CATALOG: SyncCatalog = {
     "tasks_agent_credentials": {
       "sync": "not-sent",
       "class": "portable-secret",
+      "columnClasses": [
+        {"column":"api_key_encrypted","class":"portable-secret"}
+      ],
       "task": "T12920"
     },
     "tasks_agent_error_log": {
@@ -2369,7 +2390,11 @@ export const SYNC_CATALOG: SyncCatalog = {
   "global": {
     "accounts": {
       "sync": "sealed",
-      "class": "portable-secret"
+      "class": "portable-secret",
+      "columnClasses": [
+        {"column":"secret_enc","class":"portable-secret"},
+        {"column":"refresh_enc","class":"portable-secret"}
+      ]
     },
     "agent_registry_agents": {
       "sync": "rows",
@@ -2916,6 +2941,7 @@ export const SYNC_CATALOG: SyncCatalog = {
     "brain_retrieval_log": {
       "sync": "rows",
       "class": "portable-personal",
+      "provisional": true,
       "identity": {
         "kind": "minted",
         "key": ["id"]
@@ -3040,6 +3066,7 @@ export const SYNC_CATALOG: SyncCatalog = {
     "brain_usage_log": {
       "sync": "rows",
       "class": "portable-personal",
+      "provisional": true,
       "identity": {
         "kind": "minted",
         "key": ["id"]
@@ -3129,6 +3156,10 @@ export const SYNC_CATALOG: SyncCatalog = {
     "nexus_project_git_state": {
       "sync": "not-sent",
       "class": "portable-personal",
+      "columnClasses": [
+        {"column":"remote_url","class":"strip"},
+        {"column":"head_committed_at","class":"local-only"}
+      ],
       "task": "T12916"
     },
     "nexus_project_id_aliases": {
@@ -3144,6 +3175,19 @@ export const SYNC_CATALOG: SyncCatalog = {
     "nexus_project_registry": {
       "sync": "not-sent",
       "class": "portable-personal",
+      "columnClasses": [
+        {"column":"project_path","class":"local-only"},
+        {"column":"brain_db_path","class":"local-only"},
+        {"column":"tasks_db_path","class":"local-only"},
+        {"column":"project_hash","class":"local-only"},
+        {"column":"stats_json","class":"local-only"},
+        {"column":"last_indexed","class":"local-only"},
+        {"column":"last_seen","class":"local-only"},
+        {"column":"last_sync","class":"local-only"},
+        {"column":"task_count","class":"local-only"},
+        {"column":"last_probed_at","class":"local-only"},
+        {"column":"last_opened_at","class":"local-only"}
+      ],
       "task": "T12916"
     },
     "nexus_sigils": {
@@ -3158,11 +3202,17 @@ export const SYNC_CATALOG: SyncCatalog = {
     },
     "service_configs": {
       "sync": "sealed",
-      "class": "portable-secret"
+      "class": "portable-secret",
+      "columnClasses": [
+        {"column":"client_secret_enc","class":"portable-secret"}
+      ]
     },
     "service_connections": {
       "sync": "sealed",
-      "class": "portable-secret"
+      "class": "portable-secret",
+      "columnClasses": [
+        {"column":"credentials_enc","class":"portable-secret"}
+      ]
     },
     "skills_skill_patches": {
       "sync": "not-sent",
@@ -3172,16 +3222,23 @@ export const SYNC_CATALOG: SyncCatalog = {
     "skills_skill_reviews": {
       "sync": "not-sent",
       "class": "portable-personal",
+      "provisional": true,
       "task": "T12917"
     },
     "skills_skill_usage": {
       "sync": "not-sent",
       "class": "portable-personal",
+      "provisional": true,
       "task": "T12917"
     },
     "skills_skills": {
       "sync": "not-sent",
       "class": "portable-personal",
+      "columnClasses": [
+        {"column":"install_path","class":"local-only"},
+        {"column":"canonical_path","class":"local-only"},
+        {"column":"archived_from_path","class":"local-only"}
+      ],
       "task": "T12917"
     }
   }
