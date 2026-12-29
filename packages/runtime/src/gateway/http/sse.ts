@@ -114,6 +114,8 @@ export interface SseEmitter {
   sendRaw(record: string): void;
   /** Whether the stream has been closed (client disconnect or `close()`). */
   readonly closed: boolean;
+  /** Frames still waiting for a reader, excluding the frame on the wire. */
+  readonly buffered?: number;
   /** Close the stream; idempotent. */
   close(): void;
 }
@@ -159,8 +161,10 @@ export function createSseStream(
   signal?: AbortSignal,
 ): ReadableStream<Uint8Array> {
   const encoder = new TextEncoder();
+  let cancel: () => void;
 
   return new ReadableStream<Uint8Array>({
+    cancel: () => cancel(),
     start(controller): void {
       let closed = false;
       /** Set once the source returns; invoked exactly once when the stream ends. */
@@ -171,6 +175,7 @@ export function createSseStream(
       let sourceRunning = false;
 
       const onAbort = (): void => emitter.close();
+      cancel = onAbort;
 
       /** Invoke the source teardown at most once (no-op until the source returns). */
       const runTeardown = (): void => {
@@ -182,6 +187,9 @@ export function createSseStream(
       const emitter: SseEmitter = {
         get closed(): boolean {
           return closed;
+        },
+        get buffered(): number {
+          return 1 - (controller.desiredSize ?? 1);
         },
         send(frame: SseFrame): void {
           if (closed) return;

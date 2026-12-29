@@ -653,7 +653,9 @@ const serveCommand = defineCommand({
       // gateway serves it at /studio; when absent, /studio returns a clean 503.
       const studioStaticDir = resolveStudioStaticDir();
 
+      const { createProjectEvents } = await import('@cleocode/core/store/project-events');
       const handle = await serveGateway({
+        projectEvents: createProjectEvents(),
         handler: createCliGatewayHandler(),
         port,
         host,

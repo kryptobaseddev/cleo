@@ -11,11 +11,8 @@
  * ## Source (gateway-ready, Studio-local today)
  *
  * The ratified realtime transport is the `/v1` gateway SSE
- * (`GET /v1/orchestrate/events`, T11921). That stream currently carries a
- * generic tick source until the daemon injects the real agent/worker/board
- * origin-tailing source. Until then — and so the board is useful in Studio dev
- * without a running daemon — this route derives the worker view from the
- * EXISTING Studio data layer the read-only board already reads: the active
+ * (`GET /v1/orchestrate/events?taskId=…`, T15007). It reports worker
+ * lifecycle changes. This card also needs usage and output, so it reads the active
  * session claiming this task (`listSessions`) plus its token usage
  * (`metrics.summarizeTokenUsage` scoped by `taskId`).
  *

@@ -885,6 +885,10 @@ export type QueryTasksWorkgraphAuditResponse = QueryTasksWorkgraphAuditResponses
 export type QueryTasksSubscribeData = {
     body?: {
         /**
+         * Expected gateway project ID
+         */
+        projectId?: string;
+        /**
          * Optional saga/parent task ID to scope the event stream to (omit for the whole board)
          */
         root?: string;
@@ -2302,6 +2306,18 @@ export type QueryOrchestrateStatusResponse = QueryOrchestrateStatusResponses[key
 
 export type QueryOrchestrateEventsData = {
     body?: {
+        /**
+         * Expected gateway project ID
+         */
+        projectId?: string;
+        /**
+         * Include this root and its descendants
+         */
+        root?: string;
+        /**
+         * Only workers for this exact task within the selected scope
+         */
+        taskId?: string;
         /**
          * Maximum number of event frames to emit before the terminal `done` frame (default: open-ended until client disconnect)
          */
