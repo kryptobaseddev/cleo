@@ -224,6 +224,47 @@ export interface AgentMbxClient {
   close?(): Promise<void>;
 }
 
+/** Display fields only. A CLI store snapshot does not establish daemon liveness or authorize writes. */
+export interface MbxMailboxSnapshot {
+  source: 'cli-snapshot';
+  name: string;
+  role: string | null;
+  harnessSessionId: string;
+  cleoSessionId: string | null;
+  /** All unacknowledged deliveries, including those already read. */
+  unread: number;
+  /** Deliveries not yet read. */
+  new: number;
+}
+
+/** Metadata visible to the current caller, without message bodies. */
+export interface MbxTaskThread {
+  id: string;
+  subject: string;
+  last_activity: string;
+  messages: number;
+  unread: number;
+}
+
+/** One bounded page from the AgentMBX task thread index. */
+export interface MbxTaskThreadPage {
+  threads: MbxTaskThread[];
+  next_cursor: string | null;
+}
+
+/** Session-specific reads provided by the CLI and daemon adapter. */
+export interface AgentMbxMailboxClient extends AgentMbxClient {
+  /** Read a verified harness binding without changing its identity or mailbox. */
+  mailboxSnapshot(session: Required<MbxSession>): Promise<MbxOutcome<MbxMailboxSnapshot>>;
+  /** Read only threads associated with this project and visible to this caller. */
+  taskThreads(
+    task: string,
+    project: string,
+    session: Required<MbxSession>,
+    cursor?: string,
+  ): Promise<MbxOutcome<MbxTaskThreadPage>>;
+}
+
 /** Timeout for one agentmbx call; a slow or stuck call fails open (AgentMBX Dev, 2026-12-10). */
 export const AGENTMBX_TIMEOUT_MS = 3_000;
 
@@ -419,6 +460,94 @@ function parseIdentity(root: Record<string, unknown> | null): MbxIdentityStatus 
   };
 }
 
+function isCount(value: unknown): value is number {
+  return typeof value === 'number' && Number.isSafeInteger(value) && value >= 0;
+}
+
+function mailboxSnapshot(
+  stdout: string,
+  session: Required<MbxSession>,
+): MbxOutcome<MbxMailboxSnapshot> {
+  const row = asRecord(parseJson(stdout));
+  const harness = asRecord(row?.['harness']);
+  const identity = asRecord(row?.['identity']);
+  const lease = asRecord(asRecord(row?.['registration'])?.['lease']);
+  const inbox = asRecord(row?.['inbox']);
+  const name = str(identity, 'name');
+  const unread = inbox?.['unread'];
+  const fresh = inbox?.['new'];
+  if (
+    row?.['schema'] !== 'mbx.status/v2' ||
+    row['resolved_by'] !== 'session_id' ||
+    harness?.['cli'] !== session.cli ||
+    harness['session_id'] !== session.session ||
+    row['harness_session_id'] !== session.session ||
+    identity?.['state'] !== 'bound' ||
+    !MBX_NAME.test(name) ||
+    row['mailbox'] !== name ||
+    lease?.['verified'] !== true ||
+    lease['holder_cli'] !== session.cli ||
+    lease['holder_session'] !== session.session ||
+    !isCount(unread) ||
+    !isCount(fresh) ||
+    fresh > unread
+  ) {
+    return {
+      ok: false,
+      warning: 'AgentMBX status/v2 did not verify this harness session and mailbox',
+    };
+  }
+  return {
+    ok: true,
+    value: {
+      source: 'cli-snapshot',
+      name,
+      role: str(identity, 'role') || null,
+      unread,
+      new: fresh,
+      harnessSessionId: session.session,
+      cleoSessionId: str(row, 'cleo_session_id') || null,
+    },
+  };
+}
+
+const THREAD_PAGE_LIMIT = 20;
+
+function taskThreadPage(data: unknown, task: string): MbxOutcome<MbxTaskThreadPage> {
+  const row = asRecord(data);
+  const records = row?.['threads'];
+  const next = row?.['next_cursor'];
+  const invalid = { ok: false, warning: 'Invalid AgentMBX task thread page' } as const;
+  if (
+    row?.['schema'] !== 'mbx.task-threads/v1' ||
+    row['task'] !== task ||
+    !Array.isArray(records) ||
+    records.length > THREAD_PAGE_LIMIT ||
+    !(next === null || typeof next === 'string')
+  )
+    return invalid;
+  const threads: MbxTaskThread[] = [];
+  for (const entry of records) {
+    const thread = asRecord(entry);
+    const id = str(thread, 'id');
+    const subject = thread?.['subject'];
+    const last_activity = str(thread, 'last_activity');
+    const messages = thread?.['messages'];
+    const unread = thread?.['unread'];
+    if (
+      !id ||
+      !last_activity ||
+      typeof subject !== 'string' ||
+      !isCount(messages) ||
+      !isCount(unread) ||
+      unread > messages
+    )
+      return invalid;
+    threads.push({ id, subject, last_activity, messages, unread });
+  }
+  return { ok: true, value: { threads, next_cursor: next } };
+}
+
 /** Runner used when `CLEO_AGENTMBX_DISABLE=1`: behaves as if agentmbx is absent. */
 const disabledRunner: MbxRunner = async () => ({
   missing: true,
@@ -527,7 +656,7 @@ function createDuplicateSenderGuard(): () => Promise<MbxOutcome<never> | null> {
 export function createAgentMbxClient(
   runner?: MbxRunner,
   rpcClient?: MbxRpcClient | null,
-): AgentMbxClient {
+): AgentMbxMailboxClient {
   const duplicateSender = createDuplicateSenderGuard();
   const useDefaultRpc =
     rpcClient === undefined && runner === undefined && process.env['CLEO_AGENTMBX_DISABLE'] !== '1';
@@ -994,6 +1123,54 @@ export function createAgentMbxClient(
       )
         return { ok: true, value: 'refused' };
       return { ok: false, warning: `AgentMBX receipt ${receiptId} proves neither outcome` };
+    },
+    async mailboxSnapshot(session) {
+      if (!session.cli.trim() || !session.session.trim()) {
+        return { ok: false, warning: 'AgentMBX display requires an explicit harness and session' };
+      }
+      // Revision 5 RPC status returns v1. Only the explicit CLI schema has the lease and both session ids.
+      const r = await call([
+        'status',
+        ...sessionArgs(session),
+        '--json',
+        '--schema',
+        'mbx.status/v2',
+      ]);
+      return r.ok ? mailboxSnapshot(r.value, session) : r;
+    },
+    async taskThreads(task, project, session, cursor) {
+      if (
+        !project.trim() ||
+        !session.cli.trim() ||
+        !session.session.trim() ||
+        !/^T[0-9]{1,10}$/.test(task)
+      ) {
+        return {
+          ok: false,
+          warning: 'AgentMBX task threads require a task, project and harness session',
+        };
+      }
+      const request: MbxRpcCall = {
+        verb: 'task.threads',
+        args: { ...sessionRpcArgs(session), project, task, limit: THREAD_PAGE_LIMIT, cursor },
+      };
+      try {
+        const rpc = await resolveRpc();
+        const { supportsMbxTaskThreads } = await import('./agentmbx-rpc.js');
+        if (!rpc || !(await supportsMbxTaskThreads(rpc))) {
+          return {
+            ok: false,
+            warning: 'AgentMBX task.threads v1 unavailable. Check the daemon and its RPC revision.',
+          };
+        }
+        const result = await rpc.call(request);
+        return result.ok ? taskThreadPage(result.data, task) : rpcWarning(request, result);
+      } catch {
+        return {
+          ok: false,
+          warning: 'AgentMBX task thread read failed. Check the daemon connection.',
+        };
+      }
     },
     async status(session) {
       const r = await call(

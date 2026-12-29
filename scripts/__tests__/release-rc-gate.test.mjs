@@ -76,6 +76,7 @@ afterEach(() => {
  * @param {string} [opts.payloadVerdict] - Verdict the check writes to its deploy summary (T14192).
  * @param {number} [opts.soakExit] - Exit code of the soak.
  * @param {string[]} [opts.published] - `pkg@version` already on npm.
+ * @param {string} [opts.provenCanary] - PROVEN_CANARY, a canary that proved this commit (T16253).
  * @param {string} [opts.step] - Step text to run instead of the workflow's.
  * @returns {{ status: number, stdout: string, log: string[] }}
  */
@@ -88,6 +89,7 @@ function runPublish({
   payloadVerdict,
   soakExit = 0,
   published = [],
+  provenCanary = '',
   step = publishStep.run,
 }) {
   const log = path.join(dir, 'log');
@@ -150,6 +152,7 @@ function runPublish({
       VERSION,
       TAG: tag,
       RC_VERSION: rc,
+      PROVEN_CANARY: provenCanary,
       GITHUB_STEP_SUMMARY: summary,
       GITHUB_WORKSPACE: dir,
     },
@@ -209,6 +212,29 @@ describe('the Publish step runs the release candidate gate (T13181)', () => {
     expect(status).not.toBe(0);
     expect(publishes(log, 'latest')).toHaveLength(0);
     expect(log).not.toContain(`sync ${VERSION}`);
+  });
+
+  it('a proven canary of the same commit replaces the candidate, not the stable gate (T16253)', () => {
+    const { status, stdout, log } = runPublish({ rc: RC, provenCanary: '2026.10.5-canary.2' });
+    expect(status, log.join('\n')).toBe(0);
+    expect(stdout).toContain('Release candidate skipped: 2026.10.5-canary.2 is this commit');
+    expect(publishes(log, 'candidate')).toHaveLength(0);
+    expect(log.some((l) => l.startsWith('soak '))).toBe(false);
+    expect(publishes(log, 'latest')).toHaveLength(18);
+    expect(log.filter((l) => l.startsWith('payload '))).toEqual([
+      `payload --version ${VERSION} --dist-tag latest --before-package cleo --output-dir /tmp/stable-dependencies`,
+    ]);
+  });
+
+  it('a canary keeps the soak receipt a stable release looks for (T16253)', () => {
+    const step = (name) => releaseYaml.jobs.publish.steps.find((s) => s.name === name);
+    const { log } = runPublish({ rc: '', tag: 'canary' });
+    const receipt = step('Upload canary soak receipt');
+    expect(log.find((l) => l.startsWith('soak '))).toContain(`--out ${receipt.with.path}`);
+    expect(receipt.with.name).toBe(`canary-soak-\${{ needs.build-verify.outputs.version }}`);
+    expect(receipt.if).toBe("needs.build-verify.outputs.dist_tag == 'canary'");
+    expect(publishStep.env.PROVEN_CANARY).toBe(`\${{ steps.canary_proof.outputs.version }}`);
+    expect(step('Look for a proven canary of this commit').id).toBe('canary_proof');
   });
 
   it('a re-run after the release published skips the candidate (and every publish)', () => {

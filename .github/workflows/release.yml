@@ -970,6 +970,15 @@ jobs:
       # waves run in order. Before the stable CLI reaches latest, its earlier
       # waves must be installable, not merely accepted by npm.
 
+      # T16253: a canary of this very commit that installed from npm and passed
+      # the soak already proved what the candidate round would prove again.
+      - name: Look for a proven canary of this commit
+        id: canary_proof
+        if: needs.build-verify.outputs.rc_version != ''
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: echo "version=$(node scripts/canary-proof.mjs "$(git rev-parse HEAD)")" >> "$GITHUB_OUTPUT"
+
       # npm Trusted Publishing via OIDC — no NPM_TOKEN secret needed.
       # Requires: each @cleocode/* package on npmjs.com configured with
       # GitHub Actions trusted publishing (Settings → Publishing access).
@@ -977,6 +986,7 @@ jobs:
         env:
           TAG: ${{ needs.build-verify.outputs.dist_tag }}
           RC_VERSION: ${{ needs.build-verify.outputs.rc_version }}
+          PROVEN_CANARY: ${{ steps.canary_proof.outputs.version }}
         run: |
           # `publish_release <version> <dist-tag>` publishes every package at
           # that version under that tag through OIDC, in dependency waves. It
@@ -1295,7 +1305,10 @@ jobs:
           # A re-run after the release itself published skips the candidate:
           # `latest` already carries this version.
           FINAL_ON_NPM=$(timeout -k 10 "$NPM_VIEW_TIMEOUT_S" npm view "@cleocode/cleo@$VERSION" version 2>/dev/null || true)
-          if [[ -n "$RC_VERSION" && "$FINAL_ON_NPM" != "$VERSION" ]]; then
+          if [[ -n "$RC_VERSION" && -n "${PROVEN_CANARY:-}" ]]; then
+            echo "=== Release candidate skipped: $PROVEN_CANARY is this commit, installed from npm and passed the soak (T16253) ===" \
+              | tee -a "$GITHUB_STEP_SUMMARY"
+          elif [[ -n "$RC_VERSION" && "$FINAL_ON_NPM" != "$VERSION" ]]; then
             echo "=== Release candidate $RC_VERSION -> candidate ==="
             scripts/release-sync-versions.sh "$RC_VERSION"
             publish_release "$RC_VERSION" candidate
@@ -1335,6 +1348,18 @@ jobs:
               echo "::warning::canary ${VERSION}: npm accepted every package but some were not installable within 900s (registry propagation). The soak is skipped; the Post-Deploy Execution Payload job and release-installability-watch.yml take over."
             fi
           fi
+
+      # T16253: read by canary-proof.mjs when a stable release tags this commit.
+      # Absent when the soak was skipped, which is then no proof.
+      - name: Upload canary soak receipt
+        if: needs.build-verify.outputs.dist_tag == 'canary'
+        uses: actions/upload-artifact@v4
+        with:
+          name: canary-soak-${{ needs.build-verify.outputs.version }}
+          path: /tmp/canary-postdeploy/canary-soak.json
+          if-no-files-found: ignore
+          overwrite: true
+          retention-days: 30
 
       # Consumed by release-verdict to render the call -> created -> delay table
       # alongside the registry's own creation timestamps (gh#1479).
