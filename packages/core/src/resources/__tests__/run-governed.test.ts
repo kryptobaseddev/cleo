@@ -18,7 +18,7 @@
  * @task T12981
  */
 
-import { execFileSync } from 'node:child_process';
+import { type ChildProcess, execFileSync, spawn } from 'node:child_process';
 import { EventEmitter } from 'node:events';
 import {
   chmodSync,
@@ -48,13 +48,25 @@ import type { ResourceSample } from '../backend.js';
 import { _resetGovernorStateForTest, governorSlotDir, ResourceGovernor } from '../governor.js';
 import { MEASURED_MIN_RUNS, readCountedPeak, readMeasuredPeak } from '../hook-footprint.js';
 import * as footprint from '../process-footprint.js';
-import { listRunJobs, type RunJob, runAdmissionEntries, writeRunJob } from '../run-admission.js';
+import {
+  listRunJobs,
+  type ProcessRow,
+  processStart,
+  processTable,
+  type RunJob,
+  runAdmissionEntries,
+  STOP_GRACE_MS,
+  signalGroup,
+  signalPid,
+  writeRunJob,
+} from '../run-admission.js';
 import {
   type GovernedChild,
   governedStdio,
   LIGHT_CEILING_KILL_GRACE_MS,
   type RunGovernedDeps,
   runGoverned,
+  spawnGovernedChild,
 } from '../run-governed.js';
 import {
   assessGovernorHolder,
@@ -320,6 +332,7 @@ function harness(opts: {
     groupOf: opts.groupOf ?? (() => null),
     ancestorsOf: opts.ancestorsOf ?? (() => []),
     treeUsage: opts.treeUsage ?? (() => null),
+    processTable: () => [],
     treeFootprint: opts.treeFootprint ?? (() => null),
     chargesDir: join(dir, 'hooks'),
   };
@@ -2321,5 +2334,183 @@ describe("cleo run's child lifecycle (T14080, T13002, T12994)", () => {
         ceilingBytes: 1536 * 1024 ** 2,
       },
     });
+  });
+});
+
+describe('a stopped run leaves no process of its tree (T16534)', () => {
+  /** Ignores SIGTERM and says when it is ready to. */
+  const STUBBORN = `
+    process.on('SIGTERM', () => {});
+    require('node:fs').writeFileSync(process.argv[1], String(process.pid));
+    setInterval(() => {}, 1000);
+  `;
+  /** Starts one such process in its own group and one outside it, and exits on SIGTERM. */
+  const COMMAND = `
+    const { spawn } = require('node:child_process');
+    const [stubborn, inside, outside] = process.argv.slice(1);
+    process.on('SIGTERM', () => process.exit(0));
+    spawn(process.execPath, ['-e', stubborn, inside], { stdio: 'ignore' });
+    spawn(process.execPath, ['-e', stubborn, outside], { stdio: 'ignore', detached: true });
+    setInterval(() => {}, 1000);
+  `;
+  let bystander: ChildProcess | undefined;
+  let started: number[] = [];
+  afterEach(() => {
+    bystander?.kill('SIGKILL');
+    for (const pid of started) signalPid(pid, 'SIGKILL');
+    started = [];
+  });
+
+  it.each([
+    'its memory ceiling',
+    'the death of its parent',
+    'a SIGTERM to the runner',
+  ])('stopped by %s: what ignores SIGTERM is gone before the slot is freed', async (cause) => {
+    const files = [join(dir, 'inside.pid'), join(dir, 'outside.pid')];
+    const ready = (): boolean => {
+      const texts = files.map((f) => (existsSync(f) ? readFileSync(f, 'utf-8') : ''));
+      if (texts.includes('')) return false;
+      started = texts.map(Number);
+      return true;
+    };
+    bystander = spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)'], {
+      stdio: 'ignore',
+    });
+    let sent = false;
+    const h = harness({
+      onSample: (_n, hh) => {
+        if (cause !== 'a SIGTERM to the runner' || sent || !ready()) return;
+        sent = true;
+        hh.forward('SIGTERM');
+      },
+      treeFootprint: () => (cause === 'its memory ceiling' && ready() ? 2 * 1024 ** 3 : null),
+    });
+    const killed: number[] = [];
+    let aliveAtRelease: number[] | null = null;
+    const running = (): number[] =>
+      (processTable() ?? []).map((r) => r.pid).filter((pid) => started.includes(pid));
+    const t0 = Date.now();
+    h.deps = {
+      ...h.deps,
+      admit: async () => ({
+        admitted: true,
+        grant: {
+          id: 'g1',
+          token: 't',
+          nested: false,
+          ungoverned: null,
+          waitedMs: 0,
+          footprintBytes: 1,
+          release: async () => {
+            aliveAtRelease = running();
+          },
+        },
+      }),
+      ppid: 4242,
+      currentPpid: () => (cause === 'the death of its parent' && ready() ? 1 : 4242),
+      spawn: spawnGovernedChild,
+      start: processStart,
+      signal: signalGroup,
+      signalPid: (pid, sig) => {
+        if (sig === 'SIGKILL') killed.push(pid);
+        return signalPid(pid, sig);
+      },
+      processTable,
+      // Five times as fast as the wall clock: a grace of one second.
+      now: () => t0 + (Date.now() - t0) * 5,
+      sleep: (ms) => new Promise((resolve) => setTimeout(resolve, ms / 5)),
+    };
+    const r = await runGoverned(
+      base(h, {
+        cls: 'light',
+        argv: [process.execPath, '-e', COMMAND, STUBBORN, ...files],
+        env: process.env,
+        pollMs: 500,
+      }),
+    );
+    expect(r).toMatchObject({ kind: 'exited', exitCode: 0 });
+    expect(started).toHaveLength(2);
+    expect(aliveAtRelease).toEqual([]);
+    expect(new Set(killed)).toEqual(new Set(started));
+    expect(processTable()?.some((p) => p.pid === bystander?.pid)).toBe(true);
+    expect(readdirSync(join(dir, 'jobs'))).toEqual([]);
+  }, 30_000);
+
+  it('sends no SIGKILL to a pid that another process took over during the grace', async () => {
+    const worker: ProcessRow = { pid: 501, ppid: 500, pgid: 501, start: 'worker' };
+    let table: ProcessRow[] = [
+      { pid: 500, ppid: 1, pgid: 500, start: 'start-500' },
+      worker,
+      { pid: 900, ppid: 1, pgid: 900, start: 'stranger' },
+    ];
+    const h = harness({
+      onSample: (n, hh) => {
+        if (n !== 2) return;
+        hh.forward('SIGTERM');
+        table = [{ ...worker, ppid: 1 }];
+        hh.exit(0);
+      },
+      onSleep: () => {
+        // The worker ended after its SIGTERM; its pid went to someone else.
+        if (h.signals.some(([pid]) => pid === 501)) table = [{ ...worker, start: 'someone-else' }];
+      },
+    });
+    h.deps = { ...h.deps, processTable: () => table };
+    await runGoverned(base(h));
+    expect(h.signals).toEqual([
+      [500, 'SIGCONT'],
+      [500, 'SIGTERM'],
+      [501, 'pid:SIGCONT'],
+      [501, 'pid:SIGTERM'],
+    ]);
+  });
+
+  it('keeps its record for the next reap when it cannot see whether the tree ended', async () => {
+    const h = harness({
+      onSample: (n, hh) => {
+        if (n !== 2) return;
+        hh.forward('SIGTERM');
+        hh.exit(0);
+      },
+    });
+    h.deps = { ...h.deps, processTable: () => null };
+    const notices: string[] = [];
+    await runGoverned(base(h, { notice: (m: string) => notices.push(m) }));
+    expect(notices).toContainEqual(expect.stringContaining('unknown (ps failed)'));
+    expect(h.released).toBe(1);
+    expect(readdirSync(join(dir, 'jobs'))).toHaveLength(1);
+  });
+
+  it('a run that ends on its own keeps what it started on purpose', async () => {
+    const h = harness({ onSample: (n, hh) => n === 2 && hh.exit(0) });
+    h.deps = {
+      ...h.deps,
+      processTable: () => [{ pid: 501, ppid: 1, pgid: 500, start: 'daemon' }],
+    };
+    await runGoverned(base(h));
+    expect(h.signals).toEqual([]);
+  });
+
+  it('goes on with the stop that a killed runner left behind', async () => {
+    writeRunJob(
+      {
+        ...olderJob(),
+        id: 'killed',
+        pid: 2 ** 30, // no such process
+        childPid: 777,
+        childStart: 'start-777',
+        stopping: { atMs: 1_000_000 - STOP_GRACE_MS, processes: [{ pid: 778, start: 'worker' }] },
+      },
+      join(dir, 'jobs'),
+    );
+    const h = harness({ onSample: (n, hh) => n === 2 && hh.exit(0) });
+    h.deps = {
+      ...h.deps,
+      processTable: () =>
+        h.signals.length === 0 ? [{ pid: 778, ppid: 1, pgid: 778, start: 'worker' }] : [],
+    };
+    await runGoverned(base(h));
+    expect(h.signals).toEqual([[778, 'pid:SIGKILL']]);
+    expect(readdirSync(join(dir, 'jobs'))).toEqual([]);
   });
 });

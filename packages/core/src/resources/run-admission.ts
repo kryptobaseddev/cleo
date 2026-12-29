@@ -16,7 +16,8 @@
  * - orphan recovery ({@link reapOrphans}): a runner killed outright
  *   (SIGKILL, jetsam) leaves its detached child group behind; the next reap
  *   resumes and terminates it after checking it is the same process (start
- *   time). A failed `ps` is "unknown" and never acted on.
+ *   time), and a later reap kills what outlived the grace (T16534). A failed
+ *   `ps` is "unknown" and never acted on.
  * - {@link decidePause}: under `backoff` only the oldest job runs; a job
  *   resumed by the starvation cap gets a guaranteed run window
  * - {@link buildRunDeferral}: the `E_RESOURCE_DEFERRED` details and the ways
@@ -181,6 +182,125 @@ function pidAlive(pid: number): boolean {
   }
 }
 
+/** How long a stopped run's processes get after SIGTERM before SIGKILL (T16534). */
+export const STOP_GRACE_MS = 5_000;
+
+/** One process, told apart from a later one with the same pid by its start time. */
+export interface ProcessIdentity {
+  readonly pid: number;
+  /** `ps -o lstart=` under UTC and the C locale. */
+  readonly start: string;
+}
+
+/** One row of the process table (T16534). */
+export interface ProcessRow extends ProcessIdentity {
+  readonly ppid: number;
+  readonly pgid: number;
+}
+
+/**
+ * The rows of a `ps -A -o pid=,ppid=,pgid=,stat=,lstart=` table. Zombies are
+ * left out: they have ended and hold no memory.
+ *
+ * @param table - The `ps` output.
+ * @returns One row per running process.
+ * @task T16534
+ */
+export function parseProcessTable(table: string): ProcessRow[] {
+  return table.split('\n').flatMap((line) => {
+    const [pid, ppid, pgid, stat, ...start] = line.trim().split(/\s+/);
+    if (start.length === 0 || stat?.startsWith('Z')) return [];
+    return [{ pid: Number(pid), ppid: Number(ppid), pgid: Number(pgid), start: start.join(' ') }];
+  });
+}
+
+/**
+ * Every running process, from ONE `ps`.
+ *
+ * @returns The table, `null` when `ps` failed (unknown), or an empty one where
+ *   the machine has no `ps`.
+ * @task T16534
+ */
+export function processTable(): ProcessRow[] | null {
+  try {
+    return parseProcessTable(
+      execFileSync(
+        '/bin/ps',
+        ['-A', '-o', 'pid=,ppid=,pgid=,stat=,lstart='],
+        boundedExecOptions({
+          encoding: 'utf-8',
+          timeout: 2000,
+          stdio: ['ignore', 'pipe', 'ignore'],
+          env: PS_ENV,
+          maxBuffer: 32 * 1024 * 1024,
+        }),
+      ),
+    );
+  } catch (err) {
+    return (err as NodeJS.ErrnoException).code === 'ENOENT' ? [] : null;
+  }
+}
+
+/** Linux `ps` derives `lstart` from the uptime, so one process can print two adjacent seconds. */
+function sameStart(a: string, b: string): boolean {
+  return a === b || Math.abs(Date.parse(`${a} UTC`) - Date.parse(`${b} UTC`)) <= 1000;
+}
+
+/**
+ * The processes of a run that still run (T16534): its child, the child's
+ * process group, the processes already known as part of its tree (also when
+ * their parent has ended), and every descendant of these.
+ *
+ * The group counts only while no other process holds the child's pid: a group
+ * id is not given out again while the group has a member.
+ *
+ * @param table - The process table now.
+ * @param job - The run. A `childStart` of `null` means the caller knows that
+ *   `childPid` is still its child.
+ * @param known - Processes seen in the tree before.
+ * @returns The rows to signal; never a pid that now belongs to another process.
+ * @task T16534
+ */
+export function runSurvivors(
+  table: readonly ProcessRow[],
+  job: Pick<RunJob, 'childPid' | 'childStart' | 'leadsGroup' | 'parentJob'>,
+  known: readonly ProcessIdentity[] = [],
+): ProcessRow[] {
+  const isChild = (r: ProcessRow): boolean =>
+    r.pid === job.childPid && (job.childStart === null || sameStart(r.start, job.childStart));
+  const groupIsOurs =
+    leadsOwnGroup(job) && !table.some((r) => r.pid === job.childPid && !isChild(r));
+  const found = new Set(
+    table.filter(
+      (r) =>
+        isChild(r) ||
+        (groupIsOurs && r.pgid === job.childPid) ||
+        known.some((k) => k.pid === r.pid && sameStart(k.start, r.start)),
+    ),
+  );
+  // A Set also visits what is added while it is walked: the whole subtree.
+  for (const parent of found) {
+    for (const r of table) if (r.ppid === parent.pid) found.add(r);
+  }
+  return [...found].filter((r) => isSignalablePid(r.pid));
+}
+
+/**
+ * Whether a signal to the run's child does not reach `row` (T16534): another
+ * group, or any other process when the child leads no group.
+ *
+ * @param row - A process of the run.
+ * @param job - The run.
+ * @returns `true` when the process needs a signal of its own.
+ * @task T16534
+ */
+export function outsideRunGroup(
+  row: ProcessRow,
+  job: Pick<RunJob, 'childPid' | 'leadsGroup' | 'parentJob'>,
+): boolean {
+  return (leadsOwnGroup(job) ? row.pgid : row.pid) !== job.childPid;
+}
+
 /** Signal one process (a nested job's non-detached child). Refuses pid ≤ 1. */
 export function signalPid(pid: number, signal: NodeJS.Signals): boolean {
   if (!isSignalablePid(pid)) return false;
@@ -272,6 +392,13 @@ export interface RunJob {
    * it (T14080).
    */
   readonly detached?: boolean;
+  /**
+   * Set once the run is being stopped (T16534): since when, and the processes
+   * of its tree at the last look, so that whoever finishes the stop (this
+   * runner, or the next reap when it was killed) also finds those whose parent
+   * has ended.
+   */
+  readonly stopping?: { readonly atMs: number; readonly processes: readonly ProcessIdentity[] };
 }
 
 /**
@@ -322,6 +449,8 @@ export interface RegistryProbes {
   readonly signal: (pid: number, signal: NodeJS.Signals) => boolean;
   /** Signal one process (a nested job's child, which leads no group). */
   readonly signalPid: (pid: number, signal: NodeJS.Signals) => boolean;
+  /** The process table, or `null` when it could not be read (T16534). */
+  readonly table: () => readonly ProcessRow[] | null;
   readonly now: () => number;
 }
 
@@ -330,6 +459,7 @@ const DEFAULT_PROBES: RegistryProbes = {
   start: processStart,
   signal: signalGroup,
   signalPid,
+  table: processTable,
   now: Date.now,
 };
 
@@ -368,24 +498,44 @@ function heartbeatStale(at: number, now: number): boolean {
  *   the pid is free, so the group signal reaches only what is left of ours
  *   (or fails with ESRCH).
  *
- * @returns `done` when the record may be removed, `retry` to keep it.
+ * What still runs after the SIGTERM keeps the record, and a reap after
+ * {@link STOP_GRACE_MS} sends it SIGKILL (T16534): a busy worker never handles
+ * SIGTERM.
+ *
+ * @returns `null` when the record may be removed, else the record to keep.
  */
-function recoverOrphan(job: RunJob, probes: RegistryProbes): 'done' | 'retry' {
-  if (!isSignalablePid(job.childPid) || job.childStart === null) return 'done';
+function recoverOrphan(job: RunJob, probes: RegistryProbes): RunJob | null {
+  if (!isSignalablePid(job.childPid) || job.childStart === null) return null;
+  if (job.stopping !== undefined) {
+    const table = probes.table();
+    if (table === null) return job;
+    const processes = runSurvivors(table, job, job.stopping.processes);
+    if (probes.now() - job.stopping.atMs >= STOP_GRACE_MS) {
+      for (const p of processes) probes.signalPid(p.pid, 'SIGKILL');
+    }
+    return processes.length === 0 ? null : { ...job, stopping: { ...job.stopping, processes } };
+  }
   // A nested or foreground job's child leads no group: signal the process
   // itself, and only while it is provably the same process (T13001).
   const byPid = !leadsOwnGroup(job);
   if (probes.alive(job.childPid)) {
     const start = probes.start(job.childPid);
-    if (start === null) return 'retry';
-    if (start !== job.childStart) return 'done';
+    if (start === null) return job;
+    if (start !== job.childStart) return null;
   } else if (byPid) {
-    return 'done';
+    return null;
   }
+  const table = probes.table();
+  const processes = table === null ? [] : runSurvivors(table, job);
   const signal = byPid ? probes.signalPid : probes.signal;
   signal(job.childPid, 'SIGCONT');
   signal(job.childPid, 'SIGTERM');
-  return 'done';
+  for (const p of processes.filter((r) => outsideRunGroup(r, job))) {
+    probes.signalPid(p.pid, 'SIGCONT');
+    probes.signalPid(p.pid, 'SIGTERM');
+  }
+  if (table !== null && processes.length === 0) return null;
+  return { ...job, stopping: { atMs: probes.now(), processes } };
 }
 
 function isJob(v: unknown): v is RunJob {
@@ -521,7 +671,8 @@ function removeRecord(path: string): boolean {
 /**
  * Reap the records of dead runners: resume and stop their orphaned child
  * groups ({@link recoverOrphan}) and delete the record, unless the child's
- * identity could not be read (kept for the next reap). Records whose runner
+ * identity could not be read or a process of the run still lives (kept for the
+ * next reap). Records whose runner
  * is `unknown` are never touched. Unreadable files older than the stale
  * window are removed.
  *
@@ -543,7 +694,12 @@ export function reapOrphans(
       continue;
     }
     if (runnerState(job, p) !== 'dead') continue;
-    if (recoverOrphan(job, p) === 'done' && removeRecord(path)) removed++;
+    const kept = recoverOrphan(job, p);
+    if (kept === null) {
+      if (removeRecord(path)) removed++;
+    } else if (kept !== job) {
+      writeRunJob(kept, dir);
+    }
   }
   return removed;
 }

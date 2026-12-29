@@ -30,8 +30,11 @@
  * 4. **Exit.** If the job was ever paused, the group gets a SIGCONT (workers
  *    of a killed leader must not stay stopped); the record is removed and the
  *    slot released. SIGINT, SIGTERM and SIGHUP to the runner are forwarded to
- *    the group (after a SIGCONT). A runner killed outright is recovered by the
- *    next {@link reapOrphans}, which never acts on an unreadable `ps`.
+ *    the group (after a SIGCONT). A run that was stopped (by such a signal, at
+ *    its memory ceiling, or because its parent died) first waits until every
+ *    process of its tree has ended, with SIGKILL after a grace, also when the
+ *    command itself has exited (T16534). A runner killed outright is recovered
+ *    by the next {@link reapOrphans}, which never acts on an unreadable `ps`.
  *
  * @module resources/run-governed
  * @task T12979
@@ -86,11 +89,14 @@ import {
   decidePause,
   isPausable,
   listRunJobs,
+  outsideRunGroup,
+  type ProcessRow,
   type ProcessTreeUsage,
   parentRunJob,
   processAncestors,
   processGroupOf,
   processStart,
+  processTable,
   processTreeUsage,
   RUN_WATCH_START,
   type RunAlternative,
@@ -102,7 +108,9 @@ import {
   removeRunJob,
   runJobsDir,
   runningEntries,
+  runSurvivors,
   runWatchLimits,
+  STOP_GRACE_MS,
   signalGroup,
   signalPid,
   watchRun,
@@ -176,6 +184,8 @@ export interface RunGovernedDeps {
   readonly ancestorsOf: (pid: number) => readonly number[] | null;
   /** CPU time and resident memory of a pid's process tree (one `ps`), or null when unknown (T13563). */
   readonly treeUsage: (pid: number, withCommands?: boolean) => ProcessTreeUsage | null;
+  /** The process table (one `ps`), or null when it could not be read (T16534). */
+  readonly processTable: () => readonly ProcessRow[] | null;
   /**
    * Physical memory footprint (`phys_footprint` on macOS, `VmRSS+VmSwap` on
    * Linux) of the child's process tree, or `null` when unknown (T15243).
@@ -212,7 +222,10 @@ export const PARENT_GONE_KILL_MS = 10_000;
 export const LIGHT_FOOTPRINT_SAMPLE_MS = 2_000;
 
 /** Grace period after SIGTERM before SIGKILL when a bounded run exceeds its tree memory ceiling (T15243). */
-export const LIGHT_CEILING_KILL_GRACE_MS = 5_000;
+export const LIGHT_CEILING_KILL_GRACE_MS = STOP_GRACE_MS;
+
+/** How long a stopped run waits for its last processes to end before it leaves them to the next reap (T16534). */
+export const STOP_GIVE_UP_MS = 30_000;
 
 /** Options for {@link runGoverned}. */
 export interface RunGovernedOptions {
@@ -487,6 +500,7 @@ function defaultDeps(): RunGovernedDeps {
     groupOf: processGroupOf,
     ancestorsOf: processAncestors,
     treeUsage: processTreeUsage,
+    processTable,
     ...(process.platform === 'darwin' || process.platform === 'linux'
       ? { treeFootprint: processTreeFootprint }
       : {}),
@@ -496,7 +510,13 @@ function defaultDeps(): RunGovernedDeps {
 
 /** Registry probes bound to the injected clock, start-time probe and signaller. */
 function probesOf(d: RunGovernedDeps) {
-  return { now: d.now, start: d.start, signal: d.signal, signalPid: d.signalPid };
+  return {
+    now: d.now,
+    start: d.start,
+    signal: d.signal,
+    signalPid: d.signalPid,
+    table: d.processTable,
+  };
 }
 
 async function deferral(
@@ -1079,6 +1099,20 @@ export async function runGoverned(opts: RunGovernedOptions): Promise<RunGoverned
   // kill(-pid) would hit ESRCH and the child would keep running (#1777 round
   // 4, L-A).
   const forwardTo = leadsGroup ? d.signal : d.signalPid;
+  // T16534: once the run is being stopped, note its processes before a signal
+  // ends a parent: afterwards nothing links an orphan outside the group to it.
+  const rememberTree = (): void => {
+    const table = d.processTable();
+    const known = job.stopping?.processes ?? [];
+    job = {
+      ...job,
+      stopping: {
+        atMs: job.stopping?.atMs ?? d.now(),
+        processes: table === null ? known : runSurvivors(table, job, known),
+      },
+    };
+    if (!exited) writeRunJob(job, d.jobsDir);
+  };
   const uninstall = d.onRunnerSignal((signal) => {
     runnerSignal ??= { signal, atMs: d.now(), ppid: d.ppid };
     if (childPid === undefined || exited) return;
@@ -1086,6 +1120,7 @@ export async function runGoverned(opts: RunGovernedOptions): Promise<RunGoverned
     // included: forwarding it would deliver a second SIGINT, which some
     // runners treat as force-quit (#1777 R8). SIGTERM and SIGHUP still go.
     if (opts.foreground === true && signal === 'SIGINT') return;
+    rememberTree();
     // T13002: a nested child shares this runner's group. When the enclosing
     // runner just forwarded this signal to that whole group, or the enclosing
     // job runs in a terminal's foreground group that a Ctrl-C reached, the
@@ -1204,6 +1239,7 @@ export async function runGoverned(opts: RunGovernedOptions): Promise<RunGoverned
         `its parent process (pid ${d.ppid}) is gone; stopping the command (pid ${childPid}) and releasing its reservation`,
         'warn',
       );
+      rememberTree();
       forwardTo(childPid, 'SIGCONT');
       forwardTo(childPid, 'SIGTERM');
     } else if (now - parentGoneAtMs >= PARENT_GONE_KILL_MS) {
@@ -1243,8 +1279,48 @@ export async function runGoverned(opts: RunGovernedOptions): Promise<RunGoverned
           `(pid ${childPid}); stopping the command`,
         'warn',
       );
+      rememberTree();
       forwardTo(childPid, 'SIGCONT');
       forwardTo(childPid, 'SIGTERM');
+    }
+  };
+
+  /**
+   * T16534: after the command of a stopped run has exited, end what is left of
+   * its tree. A worker busy in one synchronous call never handles SIGTERM, and
+   * the command's own exit used to end the supervision before any SIGKILL.
+   * Every signal goes to one pid whose start time was read just before.
+   *
+   * @returns `false` when processes are still there after STOP_GIVE_UP_MS.
+   */
+  const endTree = async (stoppedAtMs: number): Promise<boolean> => {
+    const giveUpAtMs = d.now() + STOP_GIVE_UP_MS;
+    // The child is gone: a process that holds its pid now is not ours.
+    job = { ...job, childStart: job.childStart ?? '' };
+    let askedAtMs: number | null = null;
+    while (true) {
+      const table = d.processTable();
+      if (table !== null) {
+        const left = runSurvivors(table, job, job.stopping?.processes);
+        if (left.length === 0) return true;
+        job = { ...job, stopping: { atMs: stoppedAtMs, processes: left } };
+        const now = d.now();
+        // The group already got the signal; a process outside it did not.
+        const outside = new Set(left.filter((r) => outsideRunGroup(r, job)));
+        if (askedAtMs === null) {
+          askedAtMs = now;
+          for (const p of outside) {
+            d.signalPid(p.pid, 'SIGCONT');
+            d.signalPid(p.pid, 'SIGTERM');
+          }
+        }
+        for (const p of left) {
+          const since = outside.has(p) ? askedAtMs : stoppedAtMs;
+          if (now - since >= STOP_GRACE_MS) d.signalPid(p.pid, 'SIGKILL');
+        }
+      }
+      if (d.now() >= giveUpAtMs) return false;
+      await d.sleep(200);
     }
   };
 
@@ -1261,9 +1337,12 @@ export async function runGoverned(opts: RunGovernedOptions): Promise<RunGoverned
         exit.then(() => 'exit' as const),
       ]);
       if (woke === 'exit' || exited || childPid === undefined) return;
+      if (job.stopping !== undefined) rememberTree();
       checkParent(d.now());
       checkTreeCeiling(d.now());
       if (exited) return;
+      // A dead runner's processes get their SIGKILL on a later pass (T16534).
+      reapOrphans(d.jobsDir, probesOf(d));
       // Before the pressure sample: a failed sample must not hide a hung run.
       watchdog(d.now());
       let s: ResourceSample;
@@ -1307,13 +1386,22 @@ export async function runGoverned(opts: RunGovernedOptions): Promise<RunGoverned
 
   const result = await exit;
   exited = true;
-  untrackGroup();
   await supervisor;
-  uninstall();
   // Workers of a killed (or paused) leader must never stay stopped.
   if (childPid !== undefined && pauses > 0) d.signal(childPid, 'SIGCONT');
   if (pausedAtMs !== null) pausedTotalMs += d.now() - pausedAtMs;
-  removeRunJob(job.id, d.jobsDir);
+  if (job.stopping === undefined || (await endTree(job.stopping.atMs))) {
+    removeRunJob(job.id, d.jobsDir);
+  } else {
+    // Keep the record: the next reap goes on once this runner is gone.
+    writeRunJob(job, d.jobsDir);
+    notice(
+      `still running ${STOP_GIVE_UP_MS / 1000} s after the stop: pid ${job.stopping.processes.map((p) => p.pid).join(', ') || 'unknown (ps failed)'}; the next cleo run tries again`,
+      'warn',
+    );
+  }
+  untrackGroup();
+  uninstall();
   await grant.release();
   // T13921/T13972: only a hooked run that exited 0, with its hook seen in the
   // tree at MEASURED_MIN_SAMPLES samples, is a measurement (recordRunPeak decides).

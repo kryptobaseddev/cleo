@@ -30,7 +30,9 @@ import {
   listRunJobs,
   looksHeavy,
   MAX_PAUSE_MS,
+  type ProcessRow,
   parentRunJob,
+  parseProcessTable,
   parsePsTime,
   processAncestors,
   processGroupsOf,
@@ -42,7 +44,9 @@ import {
   resolveRunClass,
   runnerState,
   runningEntries,
+  runSurvivors,
   runWatchLimits,
+  STOP_GRACE_MS,
   signalGroup,
   signalPid,
   treeUsageFromTable,
@@ -186,6 +190,53 @@ function job(over: Partial<RunJob> & { id: string; startedAtMs: number }): RunJo
   };
 }
 
+describe('runSurvivors (T16534)', () => {
+  const START = 'Tue Dec 29 15:35:06 2026';
+  const row = (pid: number, ppid: number, pgid: number, start = START): ProcessRow => ({
+    pid,
+    ppid,
+    pgid,
+    start,
+  });
+  const run = { childPid: 77, childStart: START, leadsGroup: true };
+  const pids = (rows: readonly ProcessRow[]) => rows.map((r) => r.pid).sort((a, b) => a - b);
+
+  it('reads the table without zombies', () => {
+    expect(
+      parseProcessTable(`   77     1    77 Ss   ${START}\n   78    77    77 Z    ${START}\n`),
+    ).toEqual([row(77, 1, 77)]);
+  });
+
+  it('finds the group, known processes with a new parent, and descendants of both', () => {
+    const table = [
+      row(80, 1, 77), // in the group, its parent ended
+      row(81, 80, 81), // its child, in a group of its own
+      row(82, 1, 82), // known, with a new parent
+      row(83, 82, 82),
+      row(90, 1, 90), // a stranger
+    ];
+    expect(pids(runSurvivors(table, run, [{ pid: 82, start: START }]))).toEqual([80, 81, 82, 83]);
+  });
+
+  it('takes a start time one second off for the same process, and any other for a new one', () => {
+    const known = [{ pid: 82, start: START }];
+    expect(pids(runSurvivors([row(82, 1, 82, 'Tue Dec 29 15:35:07 2026')], run, known))).toEqual([
+      82,
+    ]);
+    expect(runSurvivors([row(82, 1, 82, 'Tue Dec 29 15:35:09 2026')], run, known)).toEqual([]);
+  });
+
+  it('leaves the group alone once another process holds the child pid', () => {
+    const other = 'Tue Dec 29 16:00:00 2026';
+    expect(runSurvivors([row(77, 1, 77, other), row(80, 77, 77, other)], run)).toEqual([]);
+  });
+
+  it('never takes the shared group of a child that leads none', () => {
+    const table = [row(77, 60, 60), row(78, 77, 60), row(61, 60, 60)];
+    expect(pids(runSurvivors(table, { ...run, leadsGroup: false }))).toEqual([77, 78]);
+  });
+});
+
 describe('job registry', () => {
   const NOW = 10_000_000;
   // Every signal probe is stubbed: a fixture pid must never reach kill(2).
@@ -194,6 +245,7 @@ describe('job registry', () => {
     start: () => 'start-runner',
     signal: () => true,
     signalPid: () => true,
+    table: (): ProcessRow[] => [],
     now: () => NOW,
   };
   const recorder = () => {
@@ -251,6 +303,44 @@ describe('job registry', () => {
       [77, 'SIGCONT'],
       [77, 'SIGTERM'],
     ]);
+    expect(readdirSync(dir)).toEqual([]);
+  });
+
+  it('a worker that ignores SIGTERM keeps the record and gets SIGKILL after the grace (T16534)', () => {
+    deadRunner();
+    const r = recorder();
+    const leader: ProcessRow = { pid: 77, ppid: 1, pgid: 77, start: 'child-t0' };
+    const inside: ProcessRow = { pid: 80, ppid: 77, pgid: 77, start: 'w1' };
+    const outside: ProcessRow = { pid: 81, ppid: 77, pgid: 81, start: 'w2' };
+    const reap = (now: number, table: ProcessRow[] | null) =>
+      reapOrphans(dir, {
+        ...base,
+        alive: (pid) => pid === 77 && (table ?? []).includes(leader),
+        start: () => 'child-t0',
+        signal: r.signal,
+        signalPid: r.signalPid,
+        table: () => table,
+        now: () => now,
+      });
+    expect(reap(NOW, [leader, inside, outside])).toBe(0);
+    const asked = [
+      [77, 'SIGCONT'],
+      [77, 'SIGTERM'],
+      [81, 'pid:SIGCONT'],
+      [81, 'pid:SIGTERM'],
+    ];
+    expect(r.signals).toEqual(asked);
+    // The leader is gone and both workers have a new parent.
+    const orphans = [inside, outside].map((p) => ({ ...p, ppid: 1 }));
+    expect(reap(NOW + STOP_GRACE_MS - 1, orphans)).toBe(0);
+    expect(reap(NOW + STOP_GRACE_MS, null)).toBe(0); // unreadable: nothing is signalled
+    expect(r.signals).toEqual(asked);
+    expect(reap(NOW + STOP_GRACE_MS, orphans)).toBe(0);
+    expect(r.signals.slice(asked.length)).toEqual([
+      [80, 'pid:SIGKILL'],
+      [81, 'pid:SIGKILL'],
+    ]);
+    expect(reap(NOW + STOP_GRACE_MS + 1, [])).toBe(1);
     expect(readdirSync(dir)).toEqual([]);
   });
 
