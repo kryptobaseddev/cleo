@@ -251,12 +251,31 @@ const subagentStartSubcommand = defineCommand({
   },
 });
 
+const statusFileSubcommand = defineCommand({
+  meta: {
+    name: 'status-file',
+    description:
+      'PostToolUse hook (T16511): on the second write to a status-like file outside CLEO, name the CLEO command that fits. Never blocks; CLEO_STATUS_FILE_HINT=off turns it off. Reads the hook JSON on stdin; prints the harness answer.',
+  },
+  args: {
+    provider: {
+      type: 'string',
+      description: 'Harness protocol to answer in: claude-code (default)',
+    },
+  },
+  async run({ args }) {
+    const { runHookCli } = await import('../hook-entry.js');
+    const provider = typeof args.provider === 'string' ? args.provider : 'claude-code';
+    process.exitCode = await runHookCli(['status-file', '--provider', provider]);
+  },
+});
+
 /** cleo hook — agent-harness hooks (stdout is the harness protocol). */
 export const hookCommand = defineCommand({
   meta: {
     name: 'hook',
     description:
-      'Agent-harness hooks installed by cleo init/upgrade; stdout is the harness hook protocol, not LAFS: cleo hook heavy-command|ask-enforce|stop|session-end|subagent-start --provider <harness>',
+      'Agent-harness hooks installed by cleo init/upgrade; stdout is the harness hook protocol, not LAFS: cleo hook heavy-command|ask-enforce|stop|session-end|subagent-start|status-file --provider <harness>',
   },
   subCommands: {
     'heavy-command': heavyCommandSubcommand,
@@ -264,6 +283,7 @@ export const hookCommand = defineCommand({
     stop: stopSubcommand,
     'session-end': sessionEndSubcommand,
     'subagent-start': subagentStartSubcommand,
+    'status-file': statusFileSubcommand,
     sync: syncSubcommand,
     run: runSubcommand,
     check: checkSubcommand,

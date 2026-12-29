@@ -1,7 +1,7 @@
 ---
 name: ct-dev-workflow
 description: Development workflow orchestration for task-driven development with atomic commits, conventional commit messages, and systematic release processes. Enforces task traceability, branch discipline, smart test scope selection, and GitHub Actions integration. Use when committing code, creating releases, managing branches, or following contribution protocols. Triggers on commit operations, release preparation, or workflow compliance needs.
-version: 3.36.0
+version: 3.38.0
 protocol: contribution
 dependencies: []
 sharedResources:
@@ -14,7 +14,7 @@ compatibility:
   - gemini-cli
 license: MIT
 metadata:
-  version: 3.36.0
+  version: 3.38.0
   tier: core
   install: harness
   covers:
@@ -698,7 +698,9 @@ Adapters do not acquire a runtime dependency on core for these utilities.
 
 CLEO's own harness hooks are separate from project hooks: `cleo hook heavy-command`
 (PreToolUse), `cleo hook stop` (Stop; it runs ask-enforce) and, for Claude Code, `cleo hook session-end`
-(SessionEnd) and `cleo hook subagent-start` (SubagentStart, the ct-lean rules for Agent-tool subagents) are installed together by
+(SessionEnd), `cleo hook subagent-start` (SubagentStart, the ct-lean rules for Agent-tool subagents) and `cleo hook status-file`
+(PostToolUse, one line on the second write to a status, todo, handoff or waiting file kept outside CLEO; it never blocks and
+`CLEO_STATUS_FILE_HINT=off` turns it off) are installed together by
 `cleo init`/`cleo upgrade` or `cleo doctor heavy-command-hook --fix`, and fail open.
 Claude Code's `AskUserQuestion` has a separate PreToolUse guard. `cleo hook ask-enforce --provider claude-code --park`
 saves the question or finds its existing decision before display. A failed write or a subagent

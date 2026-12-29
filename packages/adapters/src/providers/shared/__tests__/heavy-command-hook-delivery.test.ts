@@ -328,6 +328,24 @@ describe('Claude question hooks reach new and upgraded projects (T15705)', () =>
     expect(readFileSync(global, 'utf-8')).toBe('{ "hooks": {} }');
   });
 
+  it('adds the status-file hint to a project that lacks only that (T16511)', async () => {
+    released();
+    await deliver();
+    const text = readFileSync(local(), 'utf-8');
+    const old = JSON.parse(text);
+    old.hooks.PostToolUse = old.hooks.PostToolUse.filter(
+      (group: { matcher?: string }) => group.matcher !== 'Write|Edit|MultiEdit',
+    );
+    writeFileSync(local(), JSON.stringify(old));
+    expect(inspect()).toMatchObject({
+      state: 'outdated',
+      detail: expect.stringContaining('its status-file hint is missing'),
+    });
+    expect(await deliver()).toMatchObject({ status: 'updated' });
+    expect(JSON.parse(readFileSync(local(), 'utf-8'))).toEqual(JSON.parse(text));
+    expect(inspect()?.state).toBe('installed');
+  });
+
   it('installs them in a fresh project', async () => {
     mkdirSync(join(project, '.claude'));
     expect(await deliver()).toMatchObject({ status: 'installed' });
