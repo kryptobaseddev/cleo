@@ -116,6 +116,8 @@ export interface ResolvedDoc {
   readonly identity?: 'uid' | 'legacy';
   /** The immutable doc uid when {@link identity} is `uid`. */
   readonly docUid?: string;
+  /** Head observed during slug resolution. A later save must not change the base of these bytes. */
+  readonly resolvedHeadVersionUid?: string;
 }
 
 /**
@@ -264,6 +266,7 @@ export class DocsReadModel {
       slug: ref.slug,
       identity: ref.identity,
       ...(ref.docUid !== null ? { docUid: ref.docUid } : {}),
+      ...(ref.headVersionUid ? { resolvedHeadVersionUid: ref.headVersionUid } : {}),
     };
   }
 
