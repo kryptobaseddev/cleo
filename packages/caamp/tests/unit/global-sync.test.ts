@@ -500,4 +500,25 @@ describe('refresh of an old embedded copy (T16507)', () => {
     expect(existsSync(join(home, '.codex', 'AGENTS.md'))).toBe(false);
     expect(await readFile(config, 'utf8')).toBe('{}\n');
   });
+
+  it('under a consent names a missing OpenCode config and keeps the block; the command moves it', async () => {
+    await installHub('2.46.0', OLD_RULE);
+    const agents = join(home, '.config', 'opencode', 'AGENTS.md');
+    const config = join(home, '.config', 'opencode', 'opencode.json');
+    await mkdir(join(home, '.config', 'opencode'), { recursive: true });
+    const before = `${await oldBlock()}\n`;
+    await writeFile(agents, before);
+    const targets = providers('opencode');
+
+    const kept = await syncGlobalInstructions({ providers: targets, consentAt: CONSENT });
+    expect(kept.files[0]?.action).toBe('needs-review');
+    expect(kept.files[0]?.reason).toContain(config);
+    expect(kept.receiptId).toBeUndefined();
+    expect(existsSync(config)).toBe(false);
+    expect(await readFile(agents, 'utf8')).toBe(before);
+
+    await syncGlobalInstructions({ providers: targets, userRequested: true });
+    expect(await readFile(config, 'utf8')).toContain('~/.agents/AGENTS.md');
+    expect(existsSync(agents)).toBe(false);
+  });
 });
