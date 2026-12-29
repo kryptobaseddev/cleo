@@ -16,6 +16,8 @@ import { existsSync } from 'node:fs';
 import type {
   DataAccessor,
   Session,
+  SessionEndInputs,
+  SessionEndSaved,
   SessionLoadFilter,
   SessionStatusResult,
 } from '@cleocode/contracts';
@@ -47,6 +49,7 @@ import {
   getCurrentConnectionSessionId,
   isServingConnection,
 } from '../sessions/connection-session-handle.js';
+import type { HandoffData } from '../sessions/handoff.js';
 import {
   generateSessionId,
   noteCallerSession,
@@ -554,6 +557,130 @@ export async function insertHandoffEntry(
   });
 }
 
+/** `tasks_schema_meta` key of what a session end saves before it commits (T15648). */
+export function savedSessionEndKey(sessionId: string): string {
+  return `session_end:${sessionId}`;
+}
+
+/** Whether an end was given any instructions (the CLI passes empty lists for none). */
+export function hasEndInputs(inputs: SessionEndInputs): boolean {
+  return Boolean(
+    inputs.note?.trim() ||
+      inputs.nextAction?.trim() ||
+      Object.values(inputs.continuation ?? {}).some(
+        (values) => Array.isArray(values) && values.some((v) => typeof v === 'string' && v.trim()),
+      ),
+  );
+}
+
+/** The instructions of an end that was killed before it committed (T16277). */
+export interface UncommittedSessionEnd {
+  inputs: SessionEndInputs;
+  /** When they were given; for an older record, the session's last sign of life. */
+  savedAt: string;
+  /** The saved row as stored, to notice that another end replaced it. */
+  json: string;
+}
+
+/**
+ * Read the instructions a session saved in an end that never committed (T16277).
+ *
+ * @param session - The session, still active.
+ * @param cwd - Project root.
+ * @returns The instructions, or `null` when it saved none or logged a newer handoff
+ *   that carries instructions of its own.
+ * @task T16277
+ */
+export async function readUncommittedEnd(
+  session: Pick<Session, 'id' | 'startedAt' | 'lastActivity'>,
+  cwd?: string,
+): Promise<UncommittedSessionEnd | null> {
+  const scope = captureProjectScope(cwd ?? getProjectRoot(), worktreeScope.getStore());
+  return worktreeScope.run(scope, async () => {
+    const db = await getDb(scope.worktreeRoot);
+    const row = db
+      .select({ json: schema.schemaMeta.value })
+      .from(schema.schemaMeta)
+      .where(eq(schema.schemaMeta.key, savedSessionEndKey(session.id)))
+      .get();
+    if (!row) return null;
+    const saved: SessionEndSaved & { debrief?: { endedAt?: string } } = JSON.parse(row.json);
+    if (!hasEndInputs(saved.inputs)) return null;
+    const savedAt =
+      saved.savedAt ?? saved.debrief?.endedAt ?? session.lastActivity ?? session.startedAt;
+    const entries = schema.sessionHandoffEntries;
+    const newer = db
+      .select({ handoffJson: entries.handoffJson })
+      .from(entries)
+      .where(
+        and(
+          eq(entries.sessionId, session.id),
+          sql`julianday(${entries.createdAt}) > julianday(${savedAt})`,
+        ),
+      )
+      .get();
+    if (newer) {
+      const { generatedContinuation, note, nextAction, continuation }: Partial<HandoffData> =
+        JSON.parse(newer.handoffJson);
+      const own = generatedContinuation
+        ? {}
+        : { nextAction: nextAction ?? undefined, continuation: continuation ?? undefined };
+      if (hasEndInputs({ note: note ?? undefined, ...own })) return null;
+    }
+    return { inputs: saved.inputs, savedAt, json: row.json };
+  });
+}
+
+type SessionDb = Awaited<ReturnType<typeof getDb>>;
+
+/** Log a session's handoff unless it has one: the log is write-once per session (T1609). */
+function logFirstHandoff(db: SessionDb, sessionId: string, handoffJson: string): void {
+  const entries = schema.sessionHandoffEntries;
+  const logged = db
+    .select({ id: entries.id })
+    .from(entries)
+    .where(eq(entries.sessionId, sessionId))
+    .get();
+  if (!logged) db.insert(entries).values({ sessionId, handoffJson }).run();
+}
+
+/**
+ * Store the handoff of an end that was killed before it committed, in the
+ * caller's open write transaction (T16277). As in {@link commitSessionEnd} its
+ * holds become standing directives and the saved copy goes, so it is used once.
+ *
+ * @param sessionId - The session being closed.
+ * @param inputs - The instructions the end was given, marked by `markRecoveredEnd`.
+ * @param handoffJson - The handoff that carries them.
+ * @param cwd - Project root.
+ * @task T16277
+ */
+export async function commitUncommittedEnd(
+  sessionId: string,
+  inputs: SessionEndInputs,
+  handoffJson: string,
+  cwd?: string,
+): Promise<void> {
+  const scope = captureProjectScope(cwd ?? getProjectRoot(), worktreeScope.getStore());
+  return inSessionTurn(scope, async () => {
+    const db = await getDb(scope.worktreeRoot);
+    if (!getNativeTasksDb(scope.worktreeRoot)?.isTransaction)
+      // @sync-invariant none:input-shape a commit outside a transaction is a caller error
+      throw new Error('An uncommitted end requires the caller’s write transaction');
+    logFirstHandoff(db, sessionId, handoffJson);
+    db.update(schema.sessions).set({ handoffJson }).where(eq(schema.sessions.id, sessionId)).run();
+    try {
+      const { captureSessionHolds } = await import('./lead-directives.js');
+      await captureSessionHolds(scope.worktreeRoot, sessionId, inputs, db);
+    } catch {
+      // The handoff carries the same text, and a lead read scans it for holds no directive has.
+    }
+    db.delete(schema.schemaMeta)
+      .where(eq(schema.schemaMeta.key, savedSessionEndKey(sessionId)))
+      .run();
+  });
+}
+
 /** What {@link commitSessionEnd} writes. */
 export interface SessionEndCommit {
   /** End time, ISO-8601. */
@@ -622,13 +749,7 @@ export async function commitSessionEnd(
     const claimedTaskIds = claimed();
     const stats = sessionStatsAtEnd(db, { ...session, status: 'ended', endedAt: end.endedAt });
     const json = end.serialize(claimedTaskIds);
-    const entries = schema.sessionHandoffEntries;
-    const logged = db
-      .select({ id: entries.id })
-      .from(entries)
-      .where(eq(entries.sessionId, sessionId))
-      .get();
-    if (!logged) db.insert(entries).values({ sessionId, handoffJson: json.handoffJson }).run();
+    logFirstHandoff(db, sessionId, json.handoffJson);
     db.update(schema.sessions)
       .set({
         ...json,

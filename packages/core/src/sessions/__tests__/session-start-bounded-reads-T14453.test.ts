@@ -424,7 +424,10 @@ describe('a capped briefing keeps its scope and focus, and says it was capped (T
       scopeTotal: 3,
       globalTotal: OPEN_FILLER + 3,
     });
-    expect(scopedBriefing.warnings?.some((w) => w.startsWith('W_TASKS_CAPPED'))).toBe(true);
+    const ranking = scopedBriefing.warnings?.find((w) => w.startsWith('W_TASKS_CAPPED'));
+    expect(ranking).toContain('ranking leverage');
+    expect(ranking).toContain('project');
+    expect(ranking).not.toContain('tasks past the cap are not listed');
 
     const globalBriefing = await computeBriefing(tempDir, { scope: 'global' });
     expect(globalBriefing.taskCap).toEqual({
@@ -433,6 +436,15 @@ describe('a capped briefing keeps its scope and focus, and says it was capped (T
     });
     const capped = globalBriefing.warnings?.find((w) => w.startsWith('W_TASKS_CAPPED'));
     expect(capped).toContain(`the first ${OPEN_SCOPE_TASK_CAP} of ${OPEN_FILLER + 3} open tasks`);
+    expect(capped).toContain('resume.open');
+    expect(capped).toContain(
+      'cleo session board --limit 5 --no-git-page --no-prs --field /data/tasks',
+    );
+    expect(capped).toContain('cleo_session_board {"limit":5,"gitPage":false,"prs":false}');
+    expect(capped).toContain('coverage.nextCursor');
+    expect(Object.values(globalBriefing.resume!.open).reduce((n, count) => n + count, 0)).toBe(
+      OPEN_FILLER + 3,
+    );
   });
 
   it('keeps a focused task that lies past the cap as the current task', async () => {

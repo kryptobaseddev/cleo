@@ -24,9 +24,11 @@ import type {
   MemorySearchHit,
   PatternRecord,
 } from '@cleocode/contracts';
+import { ExitCode } from '@cleocode/contracts/exit-codes.js';
+import { type EngineResult, engineError, engineSuccess } from '../engine-result.js';
 import { getProjectRoot } from '../paths.js';
 import { truncateString } from '../render/helpers.js';
-import { getBrainNativeDb } from '../store/memory-sqlite.js';
+import { getBrainDb, getBrainNativeDb } from '../store/memory-sqlite.js';
 import { listDecisions, searchDecisions } from './decisions.js';
 import { autoRowExclusionClause } from './eligibility.js';
 import { graphStats } from './graph-queries.js';
@@ -1083,6 +1085,102 @@ export async function setEntryTier(
   }
 
   throw new Error(`Entry '${id}' not found in any brain table (or is invalidated)`);
+}
+
+// ---------------------------------------------------------------------------
+// verifyMemoryEntry  (T16184 — one verify for the CLI and Studio)
+// ---------------------------------------------------------------------------
+
+/** Data of {@link verifyMemoryEntry}. */
+export interface VerifyMemoryEntryResult {
+  /** Entry identifier. */
+  id: string;
+  /** Brain table where the entry was found. */
+  table: (typeof BRAIN_TABLES)[number];
+  /** True when the entry was verified before this call, which then changed nothing. */
+  alreadyVerified: boolean;
+  /** Time of the update (UTC, `YYYY-MM-DD HH:MM:SS`), or null when nothing changed. */
+  verifiedAt: string | null;
+  /** Narrative of an observation, which may name an attached document. */
+  narrative: string | null;
+}
+
+/**
+ * Mark a brain entry of any kind as verified. The table is found by lookup, not
+ * by the form of the id: decisions are `D001`, and `D-…` in older stores.
+ *
+ * Who may verify is for the caller to check first.
+ *
+ * @param projectRoot - Project holding the entry.
+ * @param id - Entry id.
+ * @returns What was verified, `E_NOT_FOUND` for an unknown or invalidated entry,
+ *   or `E_DB_UNAVAILABLE`.
+ * @throws Error when the store refuses the read or the update, for example when it is locked.
+ * @example
+ * ```ts
+ * const result = await verifyMemoryEntry(root, 'D001');
+ * ```
+ * @task T16184
+ */
+export async function verifyMemoryEntry(
+  projectRoot: string,
+  id: string,
+): Promise<EngineResult<VerifyMemoryEntryResult>> {
+  await getBrainDb(projectRoot);
+  const db = getBrainNativeDb(projectRoot);
+  // @sync-invariant none:local-only an unopened local store refuses the write
+  if (!db) return engineError('E_DB_UNAVAILABLE', 'brain.db is unavailable');
+
+  const now = new Date().toISOString().replace('T', ' ').slice(0, 19);
+  for (const table of BRAIN_TABLES) {
+    try {
+      const observation = table === 'brain_observations';
+      const row = db
+        .prepare(
+          `SELECT id, verified${observation ? ', narrative' : ''} FROM ${table} WHERE id = ? AND invalid_at IS NULL LIMIT 1`,
+        )
+        .get(id) as { id: string; verified: number; narrative?: string | null } | undefined;
+      if (!row) continue;
+
+      const alreadyVerified = row.verified === 1;
+      if (!alreadyVerified) {
+        const markVerified = () =>
+          db.prepare(`UPDATE ${table} SET verified = 1, updated_at = ? WHERE id = ?`).run(now, id);
+        if (observation) {
+          try {
+            // T1897: validated_at is the ground-truth promotion time.
+            db.prepare(
+              `UPDATE ${table} SET verified = 1, updated_at = ?, validated_at = ? WHERE id = ?`,
+            ).run(now, now, id);
+          } catch (err) {
+            // validated_at may not exist on older stores.
+            // @sync-invariant none:local-only a failed local write is passed on as it is
+            if (!(err instanceof Error && err.message.includes('no such column'))) throw err;
+            markVerified();
+          }
+        } else {
+          markVerified();
+        }
+      }
+      return engineSuccess({
+        id,
+        table,
+        alreadyVerified,
+        verifiedAt: alreadyVerified ? null : now,
+        narrative: row.narrative ?? null,
+      });
+    } catch (err) {
+      // Only a missing table is skipped: a failed write is not an unknown entry.
+      // @sync-invariant none:local-only a failed local write is passed on as it is
+      if (!(err instanceof Error && err.message.includes('no such table'))) throw err;
+    }
+  }
+  // @sync-invariant none:input-shape an unknown entry is refused; nothing is written
+  return engineError(
+    'E_NOT_FOUND',
+    `Entry '${id}' not found in any brain table (or is invalidated)`,
+    { exitCode: ExitCode.NOT_FOUND },
+  );
 }
 
 // ---------------------------------------------------------------------------

@@ -96,6 +96,10 @@ describe('native shared hook entry', () => {
     const held = await read({ board: null, resume: { ...resume, notice: 'incumbent live' } });
     expect(held).toContain('incumbent live. No transfer. Work is on hold.');
     expect(held).toContain('Do not act.');
+    expect(held).toContain('Incumbent unknown.');
+    // T16196: a holder AgentMBX lost sight of is named as such.
+    const lost = { prs: { heads: [] }, incumbent: { state: 'unverified' } };
+    expect(await read({ board: null, resume: lost })).toContain('Incumbent unverified.');
   });
 
   it.each([
