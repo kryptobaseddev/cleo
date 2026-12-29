@@ -60,7 +60,7 @@ import {
 import { decodeEnc, type WireValue } from './sealer-values.js';
 import { suspectTables } from './structural.js';
 import { canonicalStoreTimestamp, timestampColumns } from './timestamps.js';
-import { CAPTURE_TRIGGER_PREFIX } from './trigger-classes.js';
+import { CAPTURE_TRIGGER_PREFIX, syncTriggersRepairCommand } from './trigger-classes.js';
 
 /** `_sync_meta` key prefix of a table whose row meta covers every live row. */
 export const BASELINE_KEY_PREFIX = 'baseline:';
@@ -73,15 +73,6 @@ export const BASELINE_KEY_PREFIX = 'baseline:';
  */
 export function syncJournalRepairCommand(scope: TableScope): string {
   return `cleo doctor sync-journal --repair${scope === 'global' ? ' --scope global' : ''}`;
-}
-
-/**
- * `cleo doctor sync-triggers --repair` for a scope's store (T15146).
- *
- * @param scope - The store's scope.
- */
-export function syncTriggersRepairCommand(scope: TableScope): string {
-  return `cleo doctor sync-triggers --repair${scope === 'global' ? ' --scope global' : ''}`;
 }
 
 /**

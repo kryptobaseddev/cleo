@@ -2561,3 +2561,147 @@ describe('values that never leave the device (T16407)', () => {
     expect(listConflicts(b.db, { open: true })).toEqual([]);
   });
 });
+
+describe('home directories in free text (T16413)', () => {
+  const HOME = '/Users/somebody';
+  /** What one device wrote, by `table.column`. */
+  const written = (gate = 'implemented'): Record<string, string> => ({
+    'tasks_tasks.description': `Build it in ${HOME}/shop.`,
+    'tasks_tasks.notes_json': JSON.stringify([`saw ${HOME}/shop/a.ts`, 'plain']),
+    'tasks_tasks.verification_json': JSON.stringify({
+      passed: true,
+      evidence: {
+        [gate]: {
+          atoms: [
+            {
+              kind: 'tool',
+              stdout: `ok\n${HOME}/shop/a.ts:1`,
+              stdoutTail: `${HOME}/shop done`,
+              stderr: `warn ${HOME}/.npmrc`,
+              evidence: `file ${HOME}/shop/a.ts`,
+              note: `run in ${HOME}/shop`,
+            },
+          ],
+        },
+      },
+    }),
+    'tasks_audit_log.details_json': JSON.stringify({ note: `wrote ${HOME}/shop/x.ts` }),
+    'tasks_audit_log.error_message': `ENOENT ${HOME}/shop/y.ts`,
+  });
+  const quoted = (text: string | undefined): string => `'${(text ?? '').replaceAll("'", "''")}'`;
+  const held = (r: Replica): Record<string, string> =>
+    Object.fromEntries(
+      Object.keys(written()).map((name) => {
+        const [table, column] = name.split('.');
+        const row = r.db
+          .prepare(`SELECT ${column} AS v FROM ${table} ORDER BY rowid LIMIT 1`)
+          .get();
+        return [name, (row as { v: string }).v];
+      }),
+    );
+  const sentText = (stream: Stream): string =>
+    stream.segments.map((s) => inflateRawSync(s.plaintext).toString('utf8')).join('\n');
+
+  async function shared(done: boolean) {
+    const { a, b } = await twoDevices();
+    await establishLazySchemas(a.db, 'project');
+    const stream = fakeStream();
+    const w = written();
+    write(
+      a.db,
+      `INSERT INTO tasks_tasks (id, title, description, notes_json, type, status, priority, uid, birth_fp)
+         VALUES ('T1', 'with text', ${quoted(w['tasks_tasks.description'])},
+           ${quoted(w['tasks_tasks.notes_json'])}, 'task', 'pending', 'medium', 'uid-T1', 'fp-T1');
+       INSERT INTO tasks_audit_log (id, timestamp, action, task_id, details_json, error_message)
+         VALUES ('L1', '2026-10-17T15:00:00.000Z', 'update', 'T1',
+           ${quoted(w['tasks_audit_log.details_json'])}, ${quoted(w['tasks_audit_log.error_message'])});`,
+    );
+    write(
+      a.db,
+      `UPDATE tasks_tasks SET verification_json = ${quoted(w['tasks_tasks.verification_json'])}${
+        done
+          ? `, status = 'done', completed_at = '${new Date(nextClock()).toISOString()}', pipeline_stage = 'contribution'`
+          : ''
+      } WHERE id = 'T1'`,
+    );
+    await push(a, stream);
+    await pull(b, stream);
+    return { a, b, stream };
+  }
+
+  const settled = (replicas: readonly Replica[]): void => {
+    for (const r of replicas) {
+      expect(listConflicts(r.db, { open: true })).toEqual([]);
+      settle(r);
+      for (const table of ['tasks_tasks', 'tasks_audit_log']) {
+        const plan = planRepair(r.db, 'project', table);
+        expect(plan.skipped).toBeNull();
+        expect([...plan.inserts, ...plan.updates, ...plan.deletes], table).toEqual([]);
+      }
+    }
+  };
+
+  for (const done of [false, true]) {
+    it(`are not sent, and the writer keeps its text (${done ? 'done' : 'open'} task)`, async () => {
+      const { a, b, stream } = await shared(done);
+      expect(sentText(stream)).toContain('~/shop');
+      expect(sentText(stream)).not.toContain('somebody');
+      const theirs = held(b);
+      for (const [name, text] of Object.entries(written())) {
+        expect(theirs[name], name).toBe(text.replaceAll(HOME, '~'));
+      }
+
+      write(b.db, "UPDATE tasks_tasks SET priority = 'high' WHERE id = 'T1'");
+      await push(b, stream);
+      write(a.db, "UPDATE tasks_tasks SET title = 'renamed here' WHERE id = 'T1'");
+      await pull(a, stream);
+      await push(a, stream);
+      await pull(a, stream);
+      await pull(b, stream);
+
+      expect(task(a.db, 'T1')).toMatchObject({ title: 'renamed here', priority: 'high' });
+      expect(held(a)).toEqual(written());
+      expect(held(b)).toEqual(theirs);
+      expect(contentChecksums(a.db)).toEqual(contentChecksums(b.db));
+      settled([a, b]);
+    });
+  }
+
+  it('the writer keeps its own notes when both devices add one', async () => {
+    const { a, b, stream } = await shared(false);
+    await pull(a, stream);
+    const add = (r: Replica, note: string): void => {
+      const notes = JSON.parse(held(r)['tasks_tasks.notes_json'] ?? '[]') as string[];
+      write(
+        r.db,
+        `UPDATE tasks_tasks SET notes_json = ${quoted(JSON.stringify([...notes, note]))} WHERE id = 'T1'`,
+      );
+    };
+    add(b, 'from b, in /home/other/shop');
+    await push(b, stream);
+    await pull(a, stream);
+    expect(JSON.parse(held(a)['tasks_tasks.notes_json'] ?? '')).toEqual([
+      `saw ${HOME}/shop/a.ts`,
+      'plain',
+      'from b, in ~/shop',
+    ]);
+    settled([a, b]);
+    // At the same time: the later list wins, as for any text, and A's own notes in it stay.
+    add(a, `second of a in ${HOME}`);
+    add(b, 'second of b');
+    await push(a, stream);
+    await push(b, stream);
+    await pull(a, stream);
+    await pull(b, stream);
+    await pull(a, stream);
+    expect(sentText(stream)).not.toContain('somebody');
+    expect(sentText(stream)).not.toContain('/home/other');
+    expect(contentChecksums(a.db)).toEqual(contentChecksums(b.db));
+    expect(JSON.parse(held(a)['tasks_tasks.notes_json'] ?? '')).toEqual([
+      `saw ${HOME}/shop/a.ts`,
+      'plain',
+      'from b, in ~/shop',
+      'second of b',
+    ]);
+  });
+});

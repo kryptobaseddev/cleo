@@ -637,9 +637,9 @@ export const EXEMPT = {
   },
   'packages/core/src/store/sync/trigger-classes.ts': {
     cleo_trigger_suspend: {
-      count: 3,
+      count: 5,
       reason:
-        'trigger-suspension flag rows (local-only): inserted and deleted inside one frame transaction; step 0 clears a committed row (T12819)',
+        'trigger-suspension flag rows (local-only): inserted and deleted inside one frame transaction, also for the text of a staged copy (T16413); step 0 clears a committed row (T12819)',
     },
   },
   'packages/core/src/tasks/backfill-child-projections.ts': {

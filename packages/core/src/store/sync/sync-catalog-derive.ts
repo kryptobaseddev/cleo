@@ -18,7 +18,7 @@ import {
   rowIdentitySpec,
   UID_COLUMN,
 } from '../row-identity-registry.js';
-import { classifyTable, isPortableTableClass } from '../table-classification.js';
+import { classifyTable, HOME_PATH_KEPT, isPortableTableClass } from '../table-classification.js';
 import { syncSetChildKeys } from './apply/fk.js';
 import { ON_REMOTE_PARENT_DELETE } from './apply/parent-delete.js';
 import { type CaptureTableDef, captureTableDef, syncSetTables } from './capture.js';
@@ -32,6 +32,7 @@ import type {
   SyncKeyClash,
   SyncReference,
   SyncRowsTable,
+  SyncStripPart,
   SyncUniqueKey,
 } from './merge/sync-catalog.js';
 import { SEALED_SECRET_TABLES } from './sealer.js';
@@ -122,12 +123,23 @@ function columnsOf(
     info.map((c) => {
       const own = overrides.filter((o) => o.column === c.name);
       const whole = own.find((o) => o.jsonPath === undefined);
-      const strip = own.flatMap(({ class: partClass, jsonPath: path, absoluteOnly }) => {
-        if (path === undefined) return [];
-        if (partClass !== 'strip')
-          report(`${c.name} ${path}: only a strip part has a catalog form`);
-        return [{ path, ...(absoluteOnly ? { absoluteOnly } : {}) }];
-      });
+      const strip: SyncStripPart[] = own.flatMap(
+        ({ class: partClass, jsonPath: path, absoluteOnly, homePaths }) => {
+          if (path === undefined) return [];
+          if (partClass !== 'strip')
+            report(`${c.name} ${path}: only a strip part has a catalog form`);
+          return [
+            {
+              path,
+              ...(absoluteOnly ? { absoluteOnly } : {}),
+              ...(homePaths ? { homePaths } : {}),
+            },
+          ];
+        },
+      );
+      if (scope === 'project' && HOME_PATH_KEPT[def.table]?.includes(c.name)) {
+        strip.push({ path: '$', homePaths: 'kept' });
+      }
       const column: SyncColumn = {
         type: c.type,
         ...(c.notnull ? { notNull: true } : {}),

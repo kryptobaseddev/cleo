@@ -37,13 +37,13 @@ import {
 import { openCleoDbSnapshot } from '../store/open-cleo-db.js';
 import { captureTriggerDrift, syncCaptureOpenPass } from '../store/sync/capture.js';
 import { readSyncFlags } from '../store/sync/flags.js';
-import { syncTriggersRepairCommand } from '../store/sync/repair.js';
 import {
   CAPTURE_TRIGGER_PREFIX,
   classifyStoreTriggers,
   ensureTriggerSuspendTable,
   hasTriggerSuspendTable,
   type OwnedTriggerFinding,
+  syncTriggersRepairCommand,
   TRIGGER_CLAUSE_MIGRATION,
   verifyOwnedTriggers,
 } from '../store/sync/trigger-classes.js';
