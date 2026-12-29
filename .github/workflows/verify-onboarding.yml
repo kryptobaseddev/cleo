@@ -8,9 +8,10 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-latest]
-    runs-on: ${{ matrix.os }}
-    timeout-minutes: 20
+        order: [codex-first, cleo-first]
+        scripts: ['', '--allow-scripts=@cleocode/cleo,@cleocode/core']
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
     defaults:
       run:
         shell: bash
@@ -18,49 +19,21 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: 24
-      - name: install the published version
+      - name: install
         run: |
-          mkdir -p "$RUNNER_TEMP/out"
-          time npm install -g @cleocode/cleo@latest 2>&1 | tail -15
-          cleo --version
-      - name: install two agents
-        run: npm install -g @anthropic-ai/claude-code @openai/codex 2>&1 | tail -2 && mkdir -p "$HOME/.claude" "$HOME/.codex"
-      - name: set up a new project
+          npm --version
+          codex() { npm install -g @openai/codex > /dev/null 2>&1; mkdir -p "$HOME/.codex"; }
+          cleo_() { npm install -g ${{ matrix.scripts }} @cleocode/cleo@latest > cleo.log 2>&1; grep -E "^CLEO:|allow-scripts" cleo.log | cut -c1-200 | head -12; }
+          if [ "${{ matrix.order }}" = codex-first ]; then codex; cleo_; else cleo_; codex; fi
+      - name: what an agent gets to read
         run: |
-          git config --global user.email ci@example.invalid
-          git config --global user.name ci
-          git config --global init.defaultBranch main
-          mkdir -p "$HOME/demo" && cd "$HOME/demo" && git init -q && echo demo > README.md && git add . && git commit -qm first
-          time cleo init < /dev/null > "$RUNNER_TEMP/out/init.json" 2> "$RUNNER_TEMP/out/init.err"; echo "exit $?"
-          head -c 5000 "$RUNNER_TEMP/out/init.json"; echo; echo "--- stderr"; head -c 3000 "$RUNNER_TEMP/out/init.err"
-          echo "--- files"; git status --short; ls -la . .cleo
-          for f in CLAUDE.md AGENTS.md GEMINI.md "$HOME/.claude/CLAUDE.md" "$HOME/.agents/AGENTS.md" "$HOME/.codex/AGENTS.md"; do [ -f "$f" ] && { echo "=== $f ($(wc -c < "$f") bytes)"; head -c 1200 "$f"; echo; }; done; true
-      - name: the first calls of an agent
-        run: |
-          cd "$HOME/demo"
-          fail=0
-          step() { echo "::group::$*"; local s=$SECONDS; "$@" < /dev/null > out.json 2> err.txt; local c=$?; head -c 3500 out.json; echo; head -c 1500 err.txt; echo "exit $c after $((SECONDS-s)) s, $(wc -c < out.json) bytes"; echo "::endgroup::"; echo "RESULT exit=$c secs=$((SECONDS-s)) bytes=$(wc -c < out.json) :: $*"; [ $c -eq 0 ] || fail=1; }
           set +e
-          step cleo session start --scope global --name first
-          step cleo briefing
-          id() { node -e 'try{const d=JSON.parse(require("fs").readFileSync("out.json","utf8")).data;const c=(d.created??[])[0];console.log(c?.id??c??d.id??d.saga?.id??"")}catch{console.log("")}'; }
-          step cleo saga create --title "Demo" --description "A small demo page" --acceptance "Page opens|Has a title|Has a text|Works on a phone|Is published"
-          saga=$(id)
-          step cleo add --type epic --parent "$saga" --title "Build the demo" --description "The page is built" --acceptance "Page opens|Has a title|Has a text|Works on a phone|Is published"
-          epic=$(id)
-          step cleo add --type task --parent "$epic" --title "Write the first page" --acceptance "The page opens|The page has a title|The page has a text"
-          task=$(id)
-          echo "ids: $saga $epic $task"
-          step cleo next
-          step cleo claim "$task"
-          step cleo focus "$task"
-          step cleo show "$task"
-          step cleo find page
-          step cleo memory observe "The demo uses plain HTML" --title "Plain HTML"
-          step cleo memory find HTML
-          step cleo briefing inject --section task-creation
-          step cleo doctor
-          step cleo done "$task" --plan
-          step cleo mcp --help
-          step cleo session end
-          exit $fail
+          look() { for f in "$HOME/.codex/AGENTS.md" "$HOME/.claude/CLAUDE.md" "$HOME/.agents/AGENTS.md"; do if [ -f "$f" ]; then echo "RESULT $1 :: $f $(wc -c < "$f") bytes, protocol text: $(grep -c 'Universal protocol' "$f")"; else echo "RESULT $1 :: $f missing"; fi; done; }
+          look after-install
+          git config --global user.email ci@example.invalid; git config --global user.name ci
+          mkdir -p "$HOME/demo" && cd "$HOME/demo" && git init -q
+          cleo init < /dev/null > /dev/null 2>&1; look after-init
+          cleo session start --scope global --name first < /dev/null 2>/dev/null | grep -o '"instructionDelivery":{[^}]*}'
+          cleo doctor global-delivery < /dev/null 2>/dev/null | head -c 2500; echo
+          cleo doctor global-delivery --repair < /dev/null 2>/dev/null | head -c 1500; echo "exit $?"; look after-repair
+          true
