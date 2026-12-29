@@ -34,6 +34,7 @@ const HEAVY = [
   // T16428: `build` runs on a session draft, so its other users skip by themselves.
   'unit-tests',
   'core-bundle-budget',
+  'cli-budgets',
 ];
 
 /**
