@@ -2695,6 +2695,7 @@ async function dispatchDocsLegacyMutate(
       const result = await publishDocs({
         ownerId: String(params['ownerId']),
         toPath: String(params['toPath']),
+        ...(typeof params['slugOrId'] === 'string' ? { slugOrId: params['slugOrId'] } : {}),
         attachmentId:
           typeof params['attachmentId'] === 'string' ? params['attachmentId'] : undefined,
         projectRoot,
@@ -2712,16 +2713,18 @@ async function dispatchDocsLegacyMutate(
           lastBlobSha: result.blobSha256,
           projectRoot,
         });
-      } catch {
-        /* Ledger write is best-effort. */
+      } catch (error) {
+        // @sync-invariant none:local-only a generated export needs a verifiable publication receipt
+        if (result.slug) throw error;
       }
+      if (result.unchanged) return result;
       // T11139 — audit trail
       try {
         writeAuditEntry(projectRoot, {
           op: 'docs.publish',
-          slug: result.blobName,
+          slug: result.slug ?? result.blobName,
           attachmentId: result.blobSha256,
-          summary: `Published doc '${result.blobName}' to ${result.relativePath}`,
+          summary: `Published doc '${result.slug ?? result.blobName}' to ${result.relativePath}`,
         });
       } catch {
         /* best-effort */

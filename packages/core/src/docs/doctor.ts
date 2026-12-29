@@ -995,7 +995,9 @@ async function scanPublicationLedger(
 ): Promise<LedgerFinding[]> {
   const ledger = await readDocsPublications(projectRoot);
   if (ledger.length === 0) return [];
-  const { resolvePublishedMirror, statusDocs } = await import('./docs-ops.js');
+  const { DOC_EXPORT_PREFIX, ledgerHead, resolvePublishedMirror, statusDocs } = await import(
+    './docs-ops.js'
+  );
   const status = await statusDocs({ projectRoot, checkoutRoot });
   const key = (r: Pick<DocsPublicationRecord, 'ownerId' | 'blobName' | 'publishedPath'>): string =>
     `${r.ownerId}\u0000${r.blobName}\u0000${r.publishedPath}`;
@@ -1014,7 +1016,11 @@ async function scanPublicationLedger(
   // without it), so it is never trusted here; a head that does not resolve
   // keeps the row (fail closed).
   const { resolveDocRef, supersessionSlugs } = await import('./slug-rename.js');
-  const headByName = async (blobName: string): Promise<string | null> => {
+  const headByName = async (record: DocsPublicationRecord): Promise<string | null> => {
+    const { blobName } = record;
+    if (blobName.startsWith(DOC_EXPORT_PREFIX)) {
+      return (await ledgerHead(projectRoot, record.ownerId, blobName))?.sha256 ?? null;
+    }
     for (const name of new Set([blobName, blobName.replace(/\.md$/, '')])) {
       const ref = await resolveDocRef(projectRoot, name, { quiet: true }).catch(() => null);
       if (ref) return ref.sha256;
@@ -1033,7 +1039,8 @@ async function scanPublicationLedger(
     readonly sameOwnerOnly: boolean;
   };
   const canonicalHead = async (record: DocsPublicationRecord): Promise<Resolved | null> => {
-    const named = await headByName(record.blobName);
+    const named = await headByName(record);
+    if (named === null && record.blobName.startsWith(DOC_EXPORT_PREFIX)) return null;
     if (named !== null) return { head: named, byBlob: false, sameOwnerOnly: false };
     const holder = holderBySha.get(record.lastBlobSha);
     if (!holder) return null;
@@ -1065,7 +1072,7 @@ async function scanPublicationLedger(
     if (head !== record.lastBlobSha) return false;
     for (const newer of newerRows) {
       if (sameOwnerOnly && newer.ownerId !== record.ownerId) continue;
-      if ((await headByName(newer.blobName)) === newer.lastBlobSha) return true;
+      if ((await headByName(newer)) === newer.lastBlobSha) return true;
     }
     return false;
   };
