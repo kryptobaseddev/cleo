@@ -74,6 +74,14 @@ describe('withoutHomePaths', () => {
     expect(withoutHomePaths('/Users/John Smith')).toBe('~');
     expect(withoutHomePaths('in /Users/me yesterday')).toBe('in ~ yesterday');
     expect(withoutHomePaths('/Users/me and /Users/you')).toBe('~ and ~');
+    expect(withoutHomePaths('copied from /Users/me to packages/core/src')).toBe(
+      'copied from ~ to packages/core/src',
+    );
+    expect(withoutHomePaths('/Users/me has no node_modules/ folder')).toBe(
+      '~ has no node_modules/ folder',
+    );
+    expect(withoutHomePaths('cp /home/user file.txt dir/')).toBe('cp ~ file.txt dir/');
+    expect(withoutHomePaths(String.raw`cd /Users/john\ smith/a`)).toBe('cd ~/a');
   });
 
   it('reads escaped accents in JSON', () => {

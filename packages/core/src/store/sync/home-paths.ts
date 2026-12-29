@@ -18,8 +18,11 @@ const REST = `(?:[.@+]*(?:${CHAR}|-))*`;
 const NAME = String.raw`(?!Shared(?![\p{L}\p{N}\p{M}_.-]))${CHAR}${REST}`;
 /** A space inside a path: as it is, escaped for a shell, or in an address. */
 const SPACE = String.raw`(?:\\* |%20)`;
-/** More words of the name: only a separator after them tells them from a sentence. */
-const MORE = `(?:${SPACE}${CHAR}${REST}){1,3}`;
+/**
+ * More words of the name, with a separator after them. After a plain space only a
+ * capital tells them from a sentence: text that stays readable goes first.
+ */
+const MORE = String.raw`(?:(?: \p{Lu}|(?:\\+ |%20)${CHAR})${REST}){1,3}`;
 /** The same at the end of a text or quotation that is one path: capitals tell them. */
 const MORE_AT_END = String.raw`(?:${SPACE}\p{Lu}${REST}){1,3}(?=\\*["'\x60]|$)`;
 /** A slash, escaped or not. */
