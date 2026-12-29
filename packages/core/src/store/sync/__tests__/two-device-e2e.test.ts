@@ -847,9 +847,12 @@ describe('unsent work survives a replica change as it was written (T16418)', () 
     for (const r of [a, b]) {
       expect([titleOf(r, 'T2'), titleOf(r, 'T5')]).toEqual([undefined, undefined]);
       const shown = listConflicts(r.db, { stream: STREAM })
-        .filter((c) => c.kind === 'delete-vs-edit')
-        .map((c) => c.uid);
-      expect([...new Set(shown)], 'only the reopened task was changed since').toEqual(['uid-T2']);
+        .filter((c) => c.table === 'tasks_tasks')
+        .map((c) => `${c.kind} ${c.uid}`);
+      // A had no row left when the reopen came; B had the reopened row when the delete came.
+      expect([...new Set(shown)], 'only the reopened task was changed since').toEqual([
+        r === a ? 'edit-vs-delete uid-T2' : 'delete-vs-edit uid-T2',
+      ]);
       expect(r.db.prepare('SELECT id, status FROM tasks_lifecycle_pipelines').all()).toEqual([
         { id: 'pipeline-T1', status: 'completed' },
       ]);
