@@ -19,6 +19,7 @@ import {
   root,
   session,
   shell,
+  until,
   useSharedConversation,
   WORKER,
   workerIsIntact,
@@ -179,7 +180,7 @@ describe('a worker that starts by name only in the lead’s conversation', () =>
     const lead = holder('T7001');
     const dead = query('SELECT * FROM session_terminal_bindings ORDER BY rowid DESC');
     const running = shell(
-      `cleo session resume ${lead} >&2 && touch up; while [ ! -e go ]; do sleep 0.1; done; cleo update T7001 --note upgraded >&2 && cleo session resume ${lead} >&2 && touch back; while [ ! -e done ]; do sleep 0.1; done; cleo update T7001 --note still`,
+      `cleo session resume ${lead} >&2 && touch up; ${until('go')}; cleo update T7001 --note upgraded >&2 && cleo session resume ${lead} >&2 && touch back; ${until('done')}; cleo update T7001 --note still`,
       { ...named, CLAUDE_CODE_SESSION_ID: 'race-second' },
     );
     try {
@@ -241,7 +242,7 @@ describe('a worker that starts by name only in the lead’s conversation', () =>
     ];
     expect(left.length).toBe(crashed.length + 1);
     const running = shell(
-      `${there} && cleo session resume ${lead} >&2 && echo $$ > '${root}/up'; while [ ! -e '${root}/go' ]; do sleep 0.1; done; cleo update T7001 --note still`,
+      `${there} && cleo session resume ${lead} >&2 && echo $$ > '${root}/up'; ${until(`'${root}/go'`)}; cleo update T7001 --note still`,
       { ...named, CLAUDE_CODE_SESSION_ID: 'race-second' },
     );
     const take = (command: string) => shell(`${there} && cleo ${command}`, byName, 'plainsh');

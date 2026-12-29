@@ -9,6 +9,7 @@ import type { AdminSafestopResult, Task } from '@cleocode/contracts';
 import { ExitCode } from '@cleocode/contracts/exit-codes.js';
 import { CleoError } from '../errors.js';
 import { getTaskAccessor } from '../store/data-accessor.js';
+import { runWithWriteActorOp } from '../store/sync/write-actor.js';
 
 /** What {@link safestop} did. */
 export type SafestopResult = AdminSafestopResult;
@@ -117,19 +118,22 @@ export async function uncancelTask(
     if (params.notes) {
       notes.push(`[${new Date().toISOString()}] ${params.notes}`);
     }
-    await accessor.updateTaskFields(params.taskId, {
-      status: 'pending',
-      notesJson: JSON.stringify(notes),
-    });
-    if (params.cascade) {
-      const children = await accessor.getChildren(params.taskId);
-      for (const child of children) {
-        if (child.status === 'cancelled') {
-          await accessor.updateTaskFields(child.id, { status: 'pending' });
-          cascadeCount++;
+    // T16357: sync keeps an uncancel only under a restore's name.
+    await runWithWriteActorOp('tasks.restore', async () => {
+      await accessor.updateTaskFields(params.taskId, {
+        status: 'pending',
+        notesJson: JSON.stringify(notes),
+      });
+      if (params.cascade) {
+        const children = await accessor.getChildren(params.taskId);
+        for (const child of children) {
+          if (child.status === 'cancelled') {
+            await accessor.updateTaskFields(child.id, { status: 'pending' });
+            cascadeCount++;
+          }
         }
       }
-    }
+    });
   } else if (params.cascade) {
     const children = await accessor.getChildren(params.taskId);
     cascadeCount = children.filter((t) => t.status === 'cancelled').length;

@@ -16,6 +16,7 @@ import {
   session,
   shell,
   unattended,
+  until,
   useSharedConversation,
 } from './helpers/start-race.js';
 
@@ -54,7 +55,7 @@ describe('who may act beside a live or crashed lead', () => {
 
   it('lets a job that no agent runs write beside a live lead, and end no session that runs', async () => {
     const lead = shell(
-      'cleo session start --agent lead --field /data/id >lead.id && cleo claim T7001 >&2 && touch up; while [ ! -e stop ]; do sleep 0.1; done; cleo update T7000 --note still',
+      `cleo session start --agent lead --field /data/id >lead.id && cleo claim T7001 >&2 && touch up; ${until('stop')}; cleo update T7000 --note still`,
       { CLEO_AGENT_ID: 'lead' },
     );
     try {
@@ -131,7 +132,7 @@ describe('who may act beside a live or crashed lead', () => {
     await bindTerminalToSession(LEAD, root, [provider, deadHarness]);
     const resume = (name: string, other: string) =>
       shell(
-        `cleo session resume ${LEAD} >${name}.json; echo $? >${name}.code; while [ ! -s ${other}.code ]; do sleep 0.1; done; cat ${name}.json; exit $(cat ${name}.code)`,
+        `cleo session resume ${LEAD} >${name}.json; echo $? >${name}.code; ${until(`${other}.code`, '-s')}; cat ${name}.json; exit $(cat ${name}.code)`,
         { CLAUDE_CODE_SESSION_ID: name },
       );
     const both = await Promise.all([
@@ -154,7 +155,7 @@ describe('who may act beside a live or crashed lead', () => {
       [
         'export CLEO_AGENT_ID=lead',
         'cleo session start --agent lead >&2; cleo claim T7001 >&2; touch started',
-        'while [ ! -e go ]; do sleep 0.1; done; export CLAUDE_CODE_SESSION_ID=race-cleared',
+        `${until('go')}; export CLAUDE_CODE_SESSION_ID=race-cleared`,
         'cleo update T7001 --note cleared',
       ].join('\n'),
     );

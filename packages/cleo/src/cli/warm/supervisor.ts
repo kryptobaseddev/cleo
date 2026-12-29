@@ -118,7 +118,7 @@ export async function superviseWarmDaemon(
   try {
     return await superviseServer(root, job.id, {
       // No dispatch owns the daemon and no task takes its notes.
-      deps: { dispatchLive: async () => true, notify: async () => undefined, ...opts.deps },
+      deps: { dispatchEnd: async () => null, notify: async () => undefined, ...opts.deps },
     });
   } finally {
     await removeBackgroundJob(root, job.id).catch(() => undefined);
