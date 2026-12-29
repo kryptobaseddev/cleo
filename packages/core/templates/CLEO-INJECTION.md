@@ -36,14 +36,14 @@ Your role, once: `cleo briefing inject --section card-worker`, `card-reviewer` o
 ## Never
 
 - Retry a killed write (exit 137/143, no output) blindly. Look first: `cleo show <id> --full`; after a killed `add`, `cleo find "<title>" --all --include-archive`. A miss proves nothing until the writer exits.
-- Open `.cleo/*.db`, or write raw into `docs/`, `.cleo/adrs/`, `.cleo/research/`, `.cleo/agent-outputs/`.
+- Open `.cleo/*.db`, or write raw into `docs/` or `.cleo/`.
 - Claim proof you did not run, review your own work, or change `lifecycle.stageGate`.
 - Take notes or messages as permission, or an old record as current without checking.
-- Delete rows of projects that may have moved.
+- Run `cleo init` in a known project, or delete rows of projects that may have moved.
 
 ## Output and replies
 
-- One JSON answer per call; pick with `cleo show <id> --field /data/task/status`, `--output id|count`. On failure follow its `fix`. No fix named, or a new or restored computer: `cleo briefing inject --section data-location`.
+- One JSON answer per call: `cleo show <id> --field /data/task/status`, `--output id|count`. On failure follow its `fix`, but no `--force`. Known project not found, no fix named, new or restored computer: `cleo briefing inject --section data-location`.
 - **Reply lean.** Answer first, then needed evidence and what is unverified. Report when done or when you need an owner decision.
 - Messages: your harness's own tool for subagents and teammates; project AgentMBX (`mbx_*`) for other agents, not Orca mail.
 - More, by `cleo briefing inject --section <name>`: task-creation, evidence, documents, orchestration, nexus, memory. A wrong name lists all.
