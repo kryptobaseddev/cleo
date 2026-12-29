@@ -120,6 +120,11 @@ export function isWorkspace(path: string, folders: readonly (string | null)[], e
   return false;
 }
 
+/** Kind of the stored record. The harness's own files are not what `cleo resume` starts from. */
+export function recordKind(verdict: SideFileVerdict): string {
+  return verdict.reason === 'harness' ? 'harness' : (verdict.kind ?? 'notes');
+}
+
 /** Whether git tracks the file. No answer counts as yes: it must not lead to a refusal. */
 function isTracked(repo: string, path: string): boolean {
   try {
@@ -166,12 +171,13 @@ export function judge(
     ...(text !== undefined && { text }),
   };
   const first = classifySideFile(facts, env);
-  if (first.action !== 'refuse' && first.action !== 'count') return first;
+  const ours = first.action === 'refuse' || first.reason === 'agent-notes';
+  if (!ours && first.action !== 'count') return first;
   return classifySideFile(
     {
       ...facts,
       tracked: !staged && repo !== null && isTracked(repo, path),
-      named: first.action === 'refuse' && isAskedFor(call, path, env),
+      named: ours && isAskedFor(call, path, env),
     },
     env,
   );
@@ -210,8 +216,7 @@ export function storeSideFile(
     text,
     agent: env.CLEO_AGENT_ID?.trim() || `${call.provider}:${call.sessionId}`,
     source: `file:${path}`,
-    // The harness's own files are not what `cleo resume` starts from.
-    kind: verdict.action === 'mirror' ? 'harness' : (verdict.kind ?? 'notes'),
+    kind: recordKind(verdict),
     origin: { harness: call.provider, path },
     timeoutMs: SIDE_FILE_SAVE_MS,
   });
