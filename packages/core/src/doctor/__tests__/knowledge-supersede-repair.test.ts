@@ -20,8 +20,13 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { removeTempDirSync } from '../../__tests__/test-cleanup.js';
 import { memoryDecisionStore } from '../../memory/engine-compat.js';
 import {
+  repairObservationLinks,
+  rollbackObservationSupersede,
+} from '../../memory/observation-supersede.js';
+import {
   decodeObservationMergeLinks,
   encodeObservationMergeLinks,
+  parseObservationLinkChoices,
   scanBrokenDecisionLinks,
   scanDeclaredDecisionReplacements,
   scanObservationSupersedeEdges,
@@ -608,6 +613,98 @@ describe('memory supersede-repair job via cleo doctor knowledge (T15660)', () =>
     });
     expect(finding?.description).toContain('O-lost -> O-gone, O-self -> O-self');
     expect(proposals).toEqual([]);
+  });
+
+  it.each([
+    'project',
+    'global',
+  ] as const)('repairs broken links of the %s store as chosen, and takes it back (T16390)', async (store) => {
+    const db =
+      store === 'project'
+        ? getBrainNativeDb(root)!
+        : getDualScopeNativeDb(await openDualScopeDb('global'));
+    const add = db.prepare(
+      `INSERT INTO main.brain_observations (id, type, title, narrative, superseded_by, invalid_at)
+       VALUES (?, 'discovery', ?, 'Content', ?, ?)`,
+    );
+    const ended = '2026-12-01 00:00:00';
+    for (const [id, next, end] of [
+      ['O-now', null, null],
+      ['O-valid', 'O-now', ended],
+      ['O-self', 'O-self', null],
+      ['O-lost', 'O-gone', ended],
+      ['O-behind', 'O-lost', ended],
+      ['O-ring-a', 'O-ring-b', null],
+      ['O-ring-b', 'O-ring-a', ended],
+    ] as const)
+      add.run(id, id, next, end);
+    const rows = () => db.prepare('SELECT * FROM main.brain_observations ORDER BY id').all();
+    const linksNow = () =>
+      Object.fromEntries(rows().map((row) => [row.id, [row.superseded_by, row.invalid_at]]));
+    const before = rows();
+    const choose = (text: string, actor?: string) => {
+      const parsed = parseObservationLinkChoices(text);
+      if (!parsed.ok) throw new Error(parsed.reason);
+      return repairObservationLinks(root, { store, choices: parsed.choices, actor });
+    };
+
+    // A valid replacement is never undone, not even behind a broken one or beside a good choice.
+    for (const [text, reason] of [
+      ['O-self=restore,O-valid=restore', 'O-valid was replaced by O-now, which exists'],
+      ['O-self=restore,O-behind=end', 'O-behind was replaced by O-lost, which exists'],
+      ['O-now=end', 'O-now names no successor'],
+      ['O-none=restore', 'O-none is not an observation'],
+      ['O-self=O-self', 'O-self cannot replace O-self'],
+      ['O-self=O-valid', 'O-valid cannot replace O-self'],
+      ['O-self=O-gone', 'O-gone cannot replace O-self'],
+    ] as const)
+      await expect(choose(text, 'tester'), text).rejects.toThrow(reason);
+    expect(rows()).toEqual(before);
+
+    const text = 'O-self=restore,O-lost=end,O-ring-a=end,O-ring-b=O-now';
+    const preview = await choose(text);
+    expect(preview).toMatchObject({ dryRun: true, store });
+    expect(preview.receipt).toBeUndefined();
+    expect(rows()).toEqual(before);
+
+    const applied = await choose(text, 'tester');
+    expect(applied.changes.map(({ id }) => id)).toEqual([
+      'O-self',
+      'O-lost',
+      'O-ring-a',
+      'O-ring-b',
+    ]);
+    expect(linksNow()).toEqual({
+      'O-now': [null, null],
+      'O-valid': ['O-now', ended],
+      'O-self': [null, null],
+      'O-lost': [null, ended],
+      'O-behind': ['O-lost', ended],
+      'O-ring-a': [null, expect.any(String)],
+      'O-ring-b': ['O-now', ended],
+    });
+    // Nothing but the two columns changed, on the rows it names alone.
+    const rest = (all: typeof before) =>
+      all.map((row) => ({ ...row, superseded_by: null, invalid_at: null }));
+    expect(rest(rows())).toEqual(rest(before));
+    const { health } = await assess();
+    expect(health.findings.filter((f) => f.id.includes('broken-observation-links'))).toEqual([]);
+
+    // Undo leaves a row alone that was replaced since, and names it.
+    const replace = db.prepare('UPDATE main.brain_observations SET superseded_by = ? WHERE id = ?');
+    replace.run('O-now', 'O-self');
+    expect(await rollbackObservationSupersede(root, applied.receipt!)).toEqual({
+      restored: 3,
+      deleted: 0,
+      skipped: ['O-self'],
+    });
+    replace.run('O-self', 'O-self');
+    expect(rows()).toEqual(before);
+  });
+
+  it('refuses choices it cannot read (T16390)', () => {
+    for (const text of ['', 'O-1', 'O-1=', '=end', 'O-1=end=O-2', 'O-1=end,O-1=restore'])
+      expect(parseObservationLinkChoices(text), text).toMatchObject({ ok: false });
   });
 
   it('lists broken replacements of the global store and leaves the store unchanged (T14732)', async () => {

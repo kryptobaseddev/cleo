@@ -1605,7 +1605,7 @@ const supersedeRollbackCommand = defineCommand({
   meta: {
     name: 'supersede-rollback',
     description:
-      'Reverse a consolidation dedup or summary run from its receipt (.cleo/backups/brain-supersede/*.json): ' +
+      'Reverse a consolidation dedup or summary run, or a doctor --links repair, from its receipt (.cleo/backups/brain-supersede/*.json): ' +
       'superseded observations get their pre-run state back and created summaries are deleted. Idempotent.',
   },
   args: {

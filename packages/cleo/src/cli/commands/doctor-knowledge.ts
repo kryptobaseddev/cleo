@@ -66,6 +66,14 @@ export const doctorKnowledgeSubcommand = defineCommand({
       type: 'string',
       description: 'Explicit stable repair actor; must match prepared work',
     },
+    links: {
+      type: 'string',
+      description:
+        'Preview your choice for each observation whose successor is missing or loops: ' +
+        '<id>=restore (bring back), <id>=end (keep hidden with an end date) or <id>=<successor id>, ' +
+        'separated by commas. --fix applies all or none; cleo memory supersede-rollback undoes it',
+    },
+    scope: { type: 'string', description: 'Store of --links: project (default) or global' },
     'proposal-id': {
       type: 'string',
       description: 'Immutable proposal identity for job operations or new rollback',
@@ -154,6 +162,35 @@ export const doctorKnowledgeSubcommand = defineCommand({
           'E_REPAIR_INPUT',
           '--proposal-id must identify the immutable prepared input or new rollback.',
         );
+      if (args.scope !== undefined && args.links === undefined)
+        throw new KnowledgeRepairError('E_REPAIR_INPUT', '--scope requires --links.');
+      if (args.links !== undefined) {
+        const store = args.scope ?? 'project';
+        if (store !== 'project' && store !== 'global')
+          throw new KnowledgeRepairError('E_REPAIR_INPUT', '--scope is project or global.');
+        if (actions.filter(Boolean).length > (args.fix ? 1 : 0) || args.task || args.decision)
+          throw new KnowledgeRepairError(
+            'E_REPAIR_INPUT',
+            '--links combines only with --scope, --fix, --actor and --dry-run.',
+          );
+        const { parseObservationLinkChoices } = await import(
+          '@cleocode/core/memory/supersede-repair'
+        );
+        const parsed = parseObservationLinkChoices(args.links);
+        if (!parsed.ok) throw new KnowledgeRepairError('E_REPAIR_INPUT', parsed.reason);
+        const { repairObservationLinks } = await import(
+          '@cleocode/core/memory/observation-supersede'
+        );
+        cliOutput(
+          await repairObservationLinks(root, {
+            store,
+            choices: parsed.choices,
+            actor: lifecycle ? args.actor : undefined,
+          }),
+          { command: 'doctor', operation: 'doctor.knowledge' },
+        );
+        return;
+      }
       if (args.cursor && !args.jobs)
         throw new KnowledgeRepairError('E_REPAIR_INPUT', '--cursor requires --jobs.');
       if (args.jobs) {

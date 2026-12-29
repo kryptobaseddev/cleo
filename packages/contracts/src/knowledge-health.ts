@@ -767,6 +767,45 @@ export interface DecisionCodeEvidenceResult {
 }
 
 /**
+ * What the caller decided for one observation hidden behind a broken successor (T16390).
+ * CLEO never picks one: `restore` brings the row back, `end` keeps it hidden with an end
+ * date and no successor, `replace` names the current observation that replaces it.
+ */
+export type ObservationLinkChoice =
+  | { id: string; choice: 'restore' | 'end' }
+  | { id: string; choice: 'replace'; successorId: string };
+
+/** The two columns that hide an observation. */
+export interface ObservationLinkState {
+  /** The successor it names. */
+  supersededBy: string | null;
+  /** When it ended. */
+  invalidAt: string | null;
+}
+
+/** One observation a link repair changes, before and after (T16390). */
+export interface ObservationLinkChange {
+  /** Observation id. */
+  id: string;
+  /** Its columns before the repair; undo puts them back. */
+  before: ObservationLinkState;
+  /** Its columns after the repair. */
+  after: ObservationLinkState;
+}
+
+/** Outcome of a preview or an applied repair of broken observation links (T16390). */
+export interface ObservationLinkRepairResult {
+  /** True when nothing was written. */
+  dryRun: boolean;
+  /** The store that holds the observations. */
+  store: 'project' | 'global';
+  /** Every row the repair changes, and no other. */
+  changes: ObservationLinkChange[];
+  /** Receipt that `cleo memory supersede-rollback` undoes the repair from; absent in a preview. */
+  receipt?: string;
+}
+
+/**
  * Selection and provenance for staging a reversible derived graph-node repair.
  * @remarks An explicit selection must resolve completely to missing, eligible source-backed nodes.
  * @example

@@ -1049,6 +1049,10 @@ export type {
   KnowledgeReplacement,
   KnowledgeSymbolCandidate,
   KnowledgeWithheldRepair,
+  ObservationLinkChange,
+  ObservationLinkChoice,
+  ObservationLinkRepairResult,
+  ObservationLinkState,
   TaskKnowledgeEvidence,
 } from './knowledge-health.js';
 export type {

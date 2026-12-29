@@ -87,6 +87,12 @@ describe('doctor knowledge executable dispatch', () => {
       ['--fix', '--inspect', 'job', '--actor', 'cli-test'],
       ['--fix', '--actor', 'cli-test', '--proposal-id', 'unrelated-input'],
       ['--fix', '--actor', 'cli-test', '--budget-ms', '0'],
+      ['--links', 'O-stub=end'],
+      ['--links', 'O-stub=end', '--fix'],
+      ['--links', 'O-stub=end', '--fix', '--actor', 'cli-test'],
+      ['--links', 'O-stub=end', '--jobs', '--actor', 'cli-test'],
+      ['--links', 'O-stub=end', '--scope', 'all'],
+      ['--dry-run', '--scope', 'global'],
     ]) {
       const result = invoke(flags);
       expect(result.status, result.stderr + result.stdout).toBe(6);

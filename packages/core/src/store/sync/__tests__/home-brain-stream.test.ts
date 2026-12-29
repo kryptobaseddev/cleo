@@ -30,6 +30,10 @@ import {
 } from '../../../memory/engine-compat.js';
 import { fetchGlobalBrain, findGlobalBrain } from '../../../memory/global-brain.js';
 import {
+  repairObservationLinks,
+  rollbackObservationSupersede,
+} from '../../../memory/observation-supersede.js';
+import {
   _resetDualScopeDbCache,
   getDualScopeNativeDb,
   openDualScopeDbAtPath,
@@ -539,6 +543,36 @@ describe('the main brain stream (home:<user>) end to end (T13370)', () => {
       expect(await find(false), name).toEqual(['O-home0002']);
       expect(await find(true), name).toEqual(['O-home0001', 'O-home0002']);
     }
+  });
+
+  it('a repaired link and its undo reach the other device (T16390)', async () => {
+    const { a, b } = await twoDevices();
+    const stream = fakeStream();
+    writeBrain(a.db);
+    write(a.db, "UPDATE brain_observations SET superseded_by = 'O-gone' WHERE id = 'O-home0001'");
+    await push(a, stream);
+    await pull(b, stream);
+    await pull(a, stream); // own echo
+    const successorOnB = () =>
+      b.db.prepare("SELECT superseded_by FROM brain_observations WHERE id = 'O-home0001'").get()
+        ?.superseded_by;
+    expect(successorOnB()).toBe('O-gone');
+
+    vi.stubEnv('CLEO_HOME', join(dir, 'a'));
+    const { receipt } = await repairObservationLinks(dir, {
+      store: 'global',
+      choices: [{ id: 'O-home0001', choice: 'restore' }],
+      actor: 'tester',
+    });
+    await push(a, stream);
+    await pull(b, stream);
+    expect(successorOnB()).toBeNull();
+
+    await rollbackObservationSupersede(dir, receipt!);
+    await push(a, stream);
+    await pull(b, stream);
+    expect(successorOnB()).toBe('O-gone');
+    expect(rowHashes(b.db, 'brain_observations')).toEqual(rowHashes(a.db, 'brain_observations'));
   });
 
   it('a concurrent edit to one observation resolves to the same row on both, with the same conflicts', async () => {

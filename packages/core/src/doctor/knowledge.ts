@@ -3115,7 +3115,7 @@ async function assessKnowledge(
         state: 'unresolved',
         proposedAction: null,
         verification: [
-          `Read each row with cleo memory fetch <id>; if it still holds, record it again with cleo memory observe --scope ${store}.`,
+          `Read each row with cleo memory fetch <id>, choose for each, and preview: cleo doctor knowledge --scope ${store} --links "<id>=restore,<id>=end,<id>=<successor id>". Add --fix --actor <name> to apply.`,
         ],
         recovery: null,
       });
