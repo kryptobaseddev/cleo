@@ -12,7 +12,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { computeBriefing } from '../../sessions/briefing.js';
 import { createTestDb, type TestDbEnv } from '../../store/__tests__/test-db-helper.js';
 import { _resetDualScopeDbCache } from '../../store/dual-scope-db.js';
-import { getBrainAccessor } from '../../store/memory-accessor.js';
+import { BrainDataAccessor, getBrainAccessor } from '../../store/memory-accessor.js';
 import { getBrainNativeDb } from '../../store/memory-sqlite.js';
 import {
   memoryDecisionGet,
@@ -166,6 +166,32 @@ describe.each<Scope>(['project', 'global'])('decision supersede, %s store (T1565
     expect(withdrawn.error).toMatchObject({ code: 'E_SUPERSEDE_UNACCEPTED' });
     expect(await guidance()).toEqual([next.id]);
   });
+});
+
+it('reads only the latest five eligible project decisions for briefing (T16319)', async () => {
+  const brain = await getBrainAccessor(env.tempDir);
+  const row = {
+    type: 'technical',
+    decision: 'Use the signed manifest',
+    rationale: 'Preserve provenance',
+    confidence: 'high',
+    confirmationState: 'accepted',
+    createdAt: '2026-01-01T00:00:00Z',
+  } as const;
+  for (let i = 1; i <= 6; i++) await brain.addDecision({ ...row, id: `D00${i}` });
+  await brain.addDecision({ ...row, id: 'D007', supersededBy: 'D006' });
+  await brain.addDecision({ ...row, id: 'D008', invalidAt: '2026-01-02T00:00:00Z' });
+  await brain.addDecision({ ...row, id: 'D009', decisionCategory: 'agent_dispatch' });
+  await brain.addDecision({ ...row, id: 'D010', confirmationState: 'proposed' });
+  const expected = ['D006', 'D005', 'D004', 'D003', 'D002'];
+  const find = vi.spyOn(BrainDataAccessor.prototype, 'findDecisions');
+  try {
+    expect(await guidance()).toEqual(expected);
+    expect(await find.mock.results[0]?.value).toMatchObject(expected.map((id) => ({ id })));
+  } finally {
+    find.mockRestore();
+  }
+  expect((await brain.findDecisions()).map((d) => d.id)).toEqual(['D010', ...expected, 'D001']);
 });
 
 it('refuses both supersede links in one call', async () => {

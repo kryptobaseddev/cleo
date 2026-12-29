@@ -515,7 +515,7 @@ describe('T14646 — every wait in the Publish job is bounded below the job time
     const stable = 2 * publishMin + 2 * gateMin + soakMin + boundedMin + otherStepsMin;
     const canary = publishMin + 900_000 / 60_000 + soakMin + boundedMin + otherStepsMin;
     const cap = releaseYaml.jobs.publish['timeout-minutes'];
-    expect(Math.ceil(stable)).toBe(346);
+    expect(Math.ceil(stable)).toBe(347);
     expect(stable).toBeLessThan(cap);
     expect(canary).toBeLessThan(cap);
     expect(cap).toBeLessThanOrEqual(360);

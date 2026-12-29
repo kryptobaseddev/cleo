@@ -764,7 +764,7 @@ jobs:
     #                           deadline, two npm views and their kill grace
     #   candidate registry  30  BLOCKING_GATE_BUDGET (a hard deadline;
     #                           each fetch is bounded too, execute-payload.mjs)
-    #   candidate soak      45  soakWorstCaseMs() in release-canary-soak.mjs
+    #   candidate soak      46  soakWorstCaseMs() in release-canary-soak.mjs
     #   release publish     98  as above
     #   dependency gate     30  between waves 5 and 6; the CLI wave's budget
     #                           starts after it
@@ -772,7 +772,7 @@ jobs:
     #   downloads           25  timeout-minutes (5) on each of the 5 downloads
     #   other steps         10  checkout, setup, verify, stage, GitHub Release:
     #                           no bound of their own, covered by this reserve
-    #   total              346  < 355 (GitHub's cap is 360).
+    #   total              347  < 355 (GitHub's cap is 360).
     #                           release-rc-gate.test.mjs recomputes it.
     # A healthy release finishes in minutes.
     timeout-minutes: 355
@@ -1784,18 +1784,4 @@ jobs:
 
       - name: Open the auto-merging PR
         if: steps.apply.outputs.changed == 'true'
-        run: |
-          set -euo pipefail
-          BRANCH="release/v${VERSION}"
-          git config user.email "actions@github.com"
-          git config user.name "GitHub Actions"
-          git checkout -b "$BRANCH"
-          git commit -am "release: CHANGELOG and versions for v${VERSION}"
-          git push origin "$BRANCH"
-          gh pr create --base main --head "$BRANCH" --label release \
-            --title "release: CHANGELOG and versions for v${VERSION}" \
-            --body "v${VERSION} is published. This PR records its CHANGELOG section and package versions on main (T14102). It merges itself once CI is green."
-          gh pr merge "$BRANCH" --auto --merge
-          # A GITHUB_TOKEN push starts no workflow; dispatch the checks the PR needs.
-          gh workflow run worktree-napi-prebuild.yml --ref "$BRANCH" || echo "::warning::Could not dispatch worktree-napi-prebuild.yml for $BRANCH."
-          gh workflow run ci.yml --ref "$BRANCH" || echo "::warning::Could not dispatch ci.yml for $BRANCH; run: gh workflow run ci.yml --ref $BRANCH"
+        run: bash scripts/open-version-pr.sh

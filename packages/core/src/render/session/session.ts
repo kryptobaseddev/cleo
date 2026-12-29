@@ -16,14 +16,17 @@ import { formatLabel } from '../format-label.js';
 import { renderGeneric } from './generic.js';
 
 /**
- * Render `cleo session job list`: the job ids, then why each held job waits and how to lift its hold.
+ * Render `cleo session job list` and `cleo session board` (a crash checkpoint lists its jobs):
+ * the generic view, then why each held job waits and how to lift its hold.
  *
  * @task T16039
+ * @task T16040
  */
 export function renderJobList(data: Record<string, unknown>, quiet: boolean): string {
   const lines = [renderGeneric(data, quiet)];
   if (quiet) return lines.join('');
-  for (const job of (data['jobs'] as SessionJobInspection[] | undefined) ?? []) {
+  const jobs = Array.isArray(data['jobs']) ? (data['jobs'] as SessionJobInspection[]) : [];
+  for (const job of jobs) {
     if (!job.restartHold) continue;
     lines.push(`${BOLD}${job.id} on hold:${NC} ${job.restartHold.reason}`);
     lines.push(`  ${DIM}Lift the hold:${NC} ${job.releaseCommand}`);
