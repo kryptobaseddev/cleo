@@ -569,7 +569,12 @@ export async function updateTask(
     }
     notes[0] = action;
     const { prepareLeadCrashCheckpoint } = await import('../sessions/lead-checkpoint.js');
-    const prepared = await prepareLeadCrashCheckpoint(resolveOrCwd(cwd), options.taskId, action);
+    const prepared = await prepareLeadCrashCheckpoint(
+      resolveOrCwd(cwd),
+      options.taskId,
+      action,
+      history.length + 1,
+    );
     if (typeof prepared === 'string') await markSave(prepared);
     else durableCheckpoint = prepared;
     options = {
