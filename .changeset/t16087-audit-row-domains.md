@@ -10,6 +10,7 @@ summary: "the sync catalog names the class of an audit row by the domain of its 
   settings of a person or a computer, are `portable-personal`. Audit rows of
   tasks, checks, docs, playbooks and releases stay `portable-project`. Rows
   without a domain are task history and stay `portable-project`.
-- A new command domain fails the table gate until it has a class.
+- A new command domain fails the table gate until it has a class. Audit rows of a
+  removed domain, such as `conduit`, and of an unknown one are `portable-personal`.
 - A session that is resumed after a crash or in a new conversation is recorded
   with the domain `session`.
