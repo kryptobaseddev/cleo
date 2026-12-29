@@ -46,6 +46,10 @@
       "types": "./dist/ledger/index.d.ts",
       "import": "./dist/ledger/index.js"
     },
+    "./readable-sync": {
+      "types": "./dist/readable-sync/index.d.ts",
+      "import": "./dist/readable-sync/index.js"
+    },
     "./config.js": {
       "types": "./dist/config/index.d.ts",
       "import": "./dist/config/index.js"
