@@ -46,6 +46,7 @@
       "import": "./dist/store/sync/merge/shared.js",
       "require": "./dist/store/sync/merge/shared.js"
     },
+    "./sync/merge/vectors.json": "./schemas/sync-merge-vectors.json",
     "./tasks": {
       "types": "./dist/tasks/index.d.ts",
       "import": "./dist/tasks/index.js",

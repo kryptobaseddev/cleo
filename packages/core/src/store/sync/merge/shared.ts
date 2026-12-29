@@ -13,6 +13,11 @@
  * To check an op against its table's schema, look the table up with
  * {@link syncCatalogTable} (T16180).
  *
+ * To send or compare rows, build them with {@link syncRowOf} and hash the texts
+ * of {@link syncRowValuesText}, {@link syncRowMergeText} and
+ * {@link checksumText}. The golden cases a consumer can run ship beside this as
+ * `@cleocode/core/sync/merge/vectors.json`.
+ *
  * @module store/sync/merge/shared
  * @task T15187
  * @task T16180
@@ -29,6 +34,14 @@ export {
   rowDigestText,
 } from '../row-digest.js';
 export { canonicalJson, decodeEnc, type WireValue } from '../sealer-values.js';
+export {
+  checksumText,
+  type SyncFieldMerge,
+  type SyncRow,
+  syncRowMergeText,
+  syncRowOf,
+  syncRowValuesText,
+} from '../sync-row.js';
 export * from './index.js';
 export {
   SYNC_CATALOG,

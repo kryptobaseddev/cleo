@@ -5,14 +5,17 @@
  * @task T15187
  */
 
+import { createHash } from 'node:crypto';
 import { existsSync, readFileSync } from 'node:fs';
 import { dirname, join, relative, resolve } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { fileURLToPath } from 'node:url';
 import { describe, expect, it } from 'vitest';
 import { enc } from '../../capture.js';
+import { fieldHlcsOf } from '../../row-meta.js';
 import {
   applyOp,
+  checksumText,
   decodeEnc,
   digestCell,
   digestCellOfWire,
@@ -25,6 +28,10 @@ import {
   type RowState,
   rowDigestText,
   SYNC_MERGE_RULES,
+  type SyncRow,
+  syncRowMergeText,
+  syncRowOf,
+  syncRowValuesText,
   UNSEEN_ROW,
 } from '../shared.js';
 
@@ -43,11 +50,34 @@ interface GoldenCase {
   }>;
   readonly row: RowState;
 }
-const golden = JSON.parse(readFileSync(join(HERE, 'golden/merge-vectors.json'), 'utf8')) as {
+/** A digest's text and the SHA-256 both sides store. */
+interface GoldenText {
+  readonly text: string;
+  readonly sha256: string;
+}
+const VECTORS = join(SRC, '../schemas/sync-merge-vectors.json');
+const golden = JSON.parse(readFileSync(VECTORS, 'utf8')) as {
   readonly ledgerVersion: number;
   readonly merge: readonly GoldenCase[];
   readonly digest: { readonly wire: readonly unknown[]; readonly text: string };
+  readonly rows: ReadonlyArray<{
+    readonly name: string;
+    readonly state: RowState;
+    readonly row: SyncRow;
+    readonly values: GoldenText;
+    readonly merge: GoldenText;
+  }>;
+  readonly checksums: ReadonlyArray<
+    GoldenText & {
+      readonly name: string;
+      readonly entries: ReadonlyArray<{ readonly key: string; readonly value: string }>;
+    }
+  >;
 };
+const hashed = (text: string): GoldenText => ({
+  text,
+  sha256: createHash('sha256').update(text, 'utf8').digest('hex'),
+});
 
 /** The source file of a workspace module the build inlines, or null for another package. */
 function workspaceSource(spec: string): string | null {
@@ -99,6 +129,7 @@ describe('@cleocode/core/sync/merge', () => {
       'store/sync/merge/types.ts',
       'store/sync/row-digest.ts',
       'store/sync/sealer-values.ts',
+      'store/sync/sync-row.ts',
     ]);
     // utils is private: the core build inlines it.
     expect([...packages].sort()).toEqual([
@@ -120,11 +151,15 @@ describe('@cleocode/core/sync/merge', () => {
 
   it('is exported by package.json from a file the build emits', () => {
     const pkg = JSON.parse(readFileSync(join(SRC, '../package.json'), 'utf8')) as {
-      exports: Record<string, { import?: string }>;
+      exports: Record<string, string | { import?: string }>;
     };
-    const target = pkg.exports['./sync/merge']?.import ?? '';
+    const merge = pkg.exports['./sync/merge'];
+    const target = typeof merge === 'object' ? (merge.import ?? '') : '';
     expect(target).toBe('./dist/store/sync/merge/shared.js');
     expect(existsSync(join(SRC, target.replace('./dist/', '').replace(/\.js$/, '.ts')))).toBe(true);
+    const vectors = pkg.exports['./sync/merge/vectors.json'];
+    expect(vectors).toBe('./schemas/sync-merge-vectors.json');
+    expect(join(SRC, '..', String(vectors))).toBe(VECTORS);
   });
 
   it('has golden cases for every row op kind and every typed rule', () => {
@@ -154,6 +189,40 @@ describe('@cleocode/core/sync/merge', () => {
     });
     expect(outcomes).toEqual(c.outcomes);
     expect(row).toEqual(c.row);
+  });
+
+  it.each(golden.rows.map((c) => [c.name, c] as const))('digests: %s', (_name, c) => {
+    const row = syncRowOf(c.state, c.row);
+    expect(row).toEqual(c.row);
+    expect(hashed(syncRowValuesText(row.data))).toEqual(c.values);
+    expect(hashed(syncRowMergeText(row))).toEqual(c.merge);
+  });
+
+  it.each(golden.checksums.map((c) => [c.name, c] as const))('checksum: %s', (_name, c) => {
+    expect(hashed(checksumText(c.entries))).toEqual({ text: c.text, sha256: c.sha256 });
+  });
+
+  it('takes the row clock from the fields, not from the stored row', () => {
+    // The store after a held edit went out with its old clock: the row clock is newer than every field.
+    const at = (n: number) => `170000000000${n}-000000-11111111-1111-4111-8111-111111111111`;
+    const clocks = fieldHlcsOf(
+      { columns: ['uid', 'title', 'status'], identity: ['uid'] },
+      {
+        hlc: at(9),
+        fhlc: JSON.stringify({ title: at(1), status: at(2) }),
+        version: 1,
+        deleted: 0,
+        key_json: null,
+        chash: null,
+        bfp: null,
+      },
+    );
+    const fields = Object.fromEntries(
+      Object.entries(clocks).map(([c, hlc]) => [c, { value: 'x', hlc }]),
+    );
+    const id = { birthFp: null, movedTo: null };
+    expect(syncRowOf({ live: true, tombstone: null, fields }, id).hlc).toBe(at(2));
+    expect(() => syncRowOf(UNSEEN_ROW, id)).toThrow(/no clock/);
   });
 
   it('decodes a re-key op, which the field merge refuses', () => {
