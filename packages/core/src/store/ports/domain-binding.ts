@@ -664,9 +664,13 @@ export function peekProjectDomain<TDb>(
  *
  * @typeParam TDb - The domain's Drizzle handle type.
  * @param domain - Stable domain id.
+ * @param dbPathOverride - Optional explicit global store path; defaults to the ambient global path.
  */
-export function peekGlobalDomain<TDb>(domain: string): DomainBinding<TDb, GlobalStore> | null {
-  const dbPath = resolve(resolveDualScopeDbPath('global'));
+export function peekGlobalDomain<TDb>(
+  domain: string,
+  dbPathOverride?: string,
+): DomainBinding<TDb, GlobalStore> | null {
+  const dbPath = resolve(dbPathOverride ?? resolveDualScopeDbPath('global'));
   const row = _bindings.get(bindingKey('global', dbPath, domain));
   if (!row || !row.native.isOpen) return null;
   return row as DomainBinding<TDb, GlobalStore>;

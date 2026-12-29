@@ -18,13 +18,14 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { syncTriggersDoctorCheck } from '../../../doctor/sync-triggers.js';
 import { _resetDualScopeDbCache, openDualScopeDbAtPath } from '../../dual-scope-db.js';
 import { runBracketedMigrations } from '../../migration-runner.js';
-import { setCaptureEnabled } from '../capture.js';
+import { captureTriggerDrift, installCaptureTriggers, setCaptureEnabled } from '../capture.js';
 import { dropSyncMachinery } from '../machinery.js';
 import { ensureSyncSchema } from '../schema.js';
 import {
   assertTriggerSuspendEmpty,
   classifyStoreTriggers,
   ensureTriggerSuspendTable,
+  getNormalizeSqlCallCount,
   normalizeSql,
   OWNED_TRIGGERS,
   ownedTriggerDdl,
@@ -433,6 +434,197 @@ describe('doctor sync_triggers and placed stores', () => {
     const other = join(dir, 'other.db');
     new DatabaseSync(other).close();
     expect(ensureTriggerSuspendTableAtPath(other)).toBeNull();
+  });
+});
+
+describe('T15804: skip redundant SQL normalization on unchanged sync triggers', () => {
+  it('AC1: skips normalizeSql on exact-text unchanged owned and capture triggers across cold reopen', async () => {
+    const db = await openStore();
+    setCaptureEnabled(db, 'project', true, { schemaRoot: SYNC_SCHEMA });
+
+    // Cold reopen on the same copy runs openSchemaAtHead + migrateScopeSchema
+    // (owned triggers + capture triggers). Exact-text matches skip normalizeSql.
+    const beforeReopen = getNormalizeSqlCallCount();
+    const reopened = await reopen();
+    const reopenNormCalls = getNormalizeSqlCallCount() - beforeReopen;
+    expect(reopenNormCalls).toBe(0);
+
+    // Subsequent verifications on the unchanged handle reuse the schema_version verdict.
+    const beforeRepeat = getNormalizeSqlCallCount();
+    expect(verifyOwnedTriggers(reopened)).toEqual([]);
+    expect(verifyOwnedTriggers(reopened, { repair: true })).toEqual([]);
+    expect(captureTriggerDrift(reopened, 'project')).toEqual({
+      missing: [],
+      differing: [],
+      extra: [],
+    });
+    expect(installCaptureTriggers(reopened, 'project')).toEqual({
+      installed: [],
+      replaced: [],
+      dropped: [],
+    });
+    expect(getNormalizeSqlCallCount() - beforeRepeat).toBe(0);
+  });
+
+  it('AC2: preserves whitespace/comment equivalence, missing/drifted classification, and atomic failed repair rollback', async () => {
+    const db = await openStore();
+    setCaptureEnabled(db, 'project', true, { schemaRoot: SYNC_SCHEMA });
+
+    // 1. Whitespace + SQL comment differences on both an owned and a capture trigger
+    //    fall back to normalization and still verify clean with no spurious repair.
+    const ownedName = 'tasks_tasks_release_claim_on_terminal';
+    const ownedSql = liveSql(db, ownedName) as string;
+    db.exec(`DROP TRIGGER \`${ownedName}\``);
+    db.exec(ownedSql.replace('\nBEGIN\n', '\n-- layout comment\n\n  BEGIN  \n'));
+
+    const capRow = db
+      .prepare(
+        "SELECT name, sql FROM main.sqlite_master WHERE type = 'trigger' AND name LIKE '_sync_cap_%' LIMIT 1",
+      )
+      .get() as { name: string; sql: string };
+    db.exec(`DROP TRIGGER \`${capRow.name}\``);
+    db.exec(capRow.sql.replace(' BEGIN ', '\n-- capture layout comment\n  BEGIN  '));
+
+    const beforeWs = getNormalizeSqlCallCount();
+    expect(verifyOwnedTriggers(db)).toEqual([]);
+    expect(captureTriggerDrift(db, 'project')).toEqual({
+      missing: [],
+      differing: [],
+      extra: [],
+    });
+    // Only the 2 layout-modified triggers (live + want = 4 calls total) needed normalization.
+    expect(getNormalizeSqlCallCount() - beforeWs).toBe(4);
+    expect(installCaptureTriggers(db, 'project')).toEqual({
+      installed: [],
+      replaced: [],
+      dropped: [],
+    });
+
+    // 2. Missing trigger, changed clause without suspend clause ('no-clause'), and
+    //    changed body with suspend clause ('text-differs') retain exact findings & repair.
+    db.exec(`DROP TRIGGER \`${ownedName}\``);
+    expect(verifyOwnedTriggers(db)).toContainEqual({
+      name: ownedName,
+      problem: 'missing',
+      repaired: false,
+    });
+    expect(verifyOwnedTriggers(db, { repair: true })).toContainEqual({
+      name: ownedName,
+      problem: 'missing',
+      repaired: true,
+    });
+
+    db.exec(`DROP TRIGGER \`${ownedName}\``);
+    db.exec(
+      `CREATE TRIGGER \`${ownedName}\` AFTER UPDATE OF status ON \`tasks_tasks\` BEGIN SELECT 1; END`,
+    );
+    expect(verifyOwnedTriggers(db)).toContainEqual({
+      name: ownedName,
+      problem: 'no-clause',
+      repaired: false,
+    });
+
+    db.exec(`DROP TRIGGER \`${ownedName}\``);
+    db.exec(
+      `CREATE TRIGGER \`${ownedName}\` AFTER UPDATE OF status ON \`tasks_tasks\` WHEN ${suspendClause('side-effect')} BEGIN SELECT 1; END`,
+    );
+    expect(verifyOwnedTriggers(db)).toContainEqual({
+      name: ownedName,
+      problem: 'text-differs',
+      repaired: false,
+    });
+
+    // 3. Failed repair rolls back atomically and does not poison the cache.
+    const brokenDdl = new Map(ownedTriggerDdl(PROJECT_FOLDER));
+    brokenDdl.set(
+      ownedName,
+      `CREATE TRIGGER \`${ownedName}\` AFTER UPDATE OF status ON \`tasks_tasks\` BEGIN INVALID SYNTAX; END`,
+    );
+    expect(() => verifyOwnedTriggers(db, { repair: true, ddl: brokenDdl })).toThrow();
+    expect(verifyOwnedTriggers(db)).toContainEqual({
+      name: ownedName,
+      problem: 'text-differs',
+      repaired: false,
+    });
+    expect(verifyOwnedTriggers(db, { repair: true })).toContainEqual({
+      name: ownedName,
+      problem: 'text-differs',
+      repaired: true,
+    });
+    expect(verifyOwnedTriggers(db)).toEqual([]);
+  });
+
+  it('AC3: detects same-connection and cross-connection DDL changes before reusing cached verification results', async () => {
+    const db = await openStore();
+    setCaptureEnabled(db, 'project', true, { schemaRoot: SYNC_SCHEMA });
+
+    // Populate clean verification caches on `db`.
+    expect(verifyOwnedTriggers(db)).toEqual([]);
+    expect(captureTriggerDrift(db, 'project')).toEqual({
+      missing: [],
+      differing: [],
+      extra: [],
+    });
+
+    const ownedName = 'tasks_tasks_release_claim_on_terminal';
+    const capName = (
+      db
+        .prepare(
+          "SELECT name FROM main.sqlite_master WHERE type = 'trigger' AND name LIKE '_sync_cap_%' LIMIT 1",
+        )
+        .get() as { name: string }
+    ).name;
+
+    // External connection mutates DDL (drops an owned trigger and a capture trigger).
+    // db-open-allowed: test simulates an independent process changing DDL on the same store
+    const external = new DatabaseSync(dbPath);
+    try {
+      external.exec(`DROP TRIGGER \`${ownedName}\`; DROP TRIGGER \`${capName}\`;`);
+    } finally {
+      external.close();
+    }
+
+    // `db` detects the schema_version change immediately instead of reusing stale clean results.
+    expect(verifyOwnedTriggers(db)).toContainEqual({
+      name: ownedName,
+      problem: 'missing',
+      repaired: false,
+    });
+    expect(captureTriggerDrift(db, 'project').missing).toContain(capName);
+
+    // Repair both and verify caches work again, then test rolled-back transaction DDL.
+    expect(verifyOwnedTriggers(db, { repair: true })).toContainEqual({
+      name: ownedName,
+      problem: 'missing',
+      repaired: true,
+    });
+    expect(installCaptureTriggers(db, 'project').installed).toContain(capName);
+    expect(verifyOwnedTriggers(db)).toEqual([]);
+    expect(captureTriggerDrift(db, 'project')).toEqual({
+      missing: [],
+      differing: [],
+      extra: [],
+    });
+
+    // Uncommitted DDL inside a transaction never reads or writes the clean cache.
+    db.exec('BEGIN IMMEDIATE');
+    try {
+      db.exec(`DROP TRIGGER \`${ownedName}\`; DROP TRIGGER \`${capName}\`;`);
+      expect(verifyOwnedTriggers(db)).toContainEqual({
+        name: ownedName,
+        problem: 'missing',
+        repaired: false,
+      });
+      expect(captureTriggerDrift(db, 'project').missing).toContain(capName);
+    } finally {
+      db.exec('ROLLBACK');
+    }
+    expect(verifyOwnedTriggers(db)).toEqual([]);
+    expect(captureTriggerDrift(db, 'project')).toEqual({
+      missing: [],
+      differing: [],
+      extra: [],
+    });
   });
 });
 

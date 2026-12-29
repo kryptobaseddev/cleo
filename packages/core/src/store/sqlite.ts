@@ -1120,6 +1120,13 @@ export async function closeAllDatabases(): Promise<void> {
     );
   }
 
+  // T15803: capture whether any pending project-encounter stamp stayed clean
+  // (zero writes on the global store since recordProjectEncounter) BEFORE
+  // closing the handles, then re-stamp with post-checkpoint file stats AFTER
+  // resetCleoRuntime() closes and unlinks the empty WAL.
+  const { commitEncounterStampRefresh, prepareEncounterStampRefresh } = await import('../paths.js');
+  const pendingEncounterStamps = prepareEncounterStampRefresh();
+
   // Close tasks.db
   closeDb();
 
@@ -1148,4 +1155,5 @@ export async function closeAllDatabases(): Promise<void> {
   resetCleoRuntime();
   // T15093: the registry lookup's read-only global `cleo.db` handle too.
   releaseCanonicalCleoDirLookup();
+  commitEncounterStampRefresh(pendingEncounterStamps);
 }

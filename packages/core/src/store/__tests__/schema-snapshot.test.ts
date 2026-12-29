@@ -6,6 +6,7 @@
 
 import { DatabaseSync } from 'node:sqlite';
 import { afterEach, describe, expect, it } from 'vitest';
+import { armRowUidTriggers } from '../row-identity.js';
 import {
   prefetchTableColumns,
   schemaObjectExists,
@@ -254,5 +255,36 @@ describe('withSchemaSnapshot (T15076)', () => {
       expect(tableColumns(db, 'a').map((c) => c.name)).toEqual(['id', 'x']);
     });
     expect(joinAttempts).toBe(1);
+  });
+
+  it('T15131 AC1: DDL after armRowUidTriggers inside the same scope still invalidates the snapshot', () => {
+    const { db } = store();
+    withSchemaSnapshot(db, () => {
+      expect(schemaObjectExists(db, 'table', 'late_table')).toBe(false);
+      expect(tableColumns(db, 'a').map((c) => c.name)).toEqual(['id', 'x']);
+
+      // Arming during an open pass wraps db.exec/db.prepare; it must chain
+      // into the snapshot observer instead of calling DatabaseSync.prototype directly.
+      armRowUidTriggers(db, 'project');
+
+      db.exec('CREATE TABLE late_table (id TEXT PRIMARY KEY)');
+      expect(schemaObjectExists(db, 'table', 'late_table')).toBe(true);
+
+      db.exec('ALTER TABLE a ADD COLUMN added_after_arm TEXT');
+      expect(tableColumns(db, 'a').map((c) => c.name)).toEqual(['id', 'x', 'added_after_arm']);
+
+      db.exec('CREATE TRIGGER trg_late AFTER INSERT ON a BEGIN SELECT 1; END');
+      expect(schemaObjectExists(db, 'trigger', 'trg_late')).toBe(true);
+
+      db.prepare('ALTER TABLE a ADD COLUMN prepared_after_arm TEXT').run();
+      expect(tableColumns(db, 'a').map((c) => c.name)).toEqual([
+        'id',
+        'x',
+        'added_after_arm',
+        'prepared_after_arm',
+      ]);
+    });
+    // Outside the scope, the handle stays usable and the uid-trigger arm remains attached.
+    expect(schemaObjectExists(db, 'table', 'late_table')).toBe(true);
   });
 });

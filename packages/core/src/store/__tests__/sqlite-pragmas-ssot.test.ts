@@ -110,4 +110,47 @@ describe('applyPerfPragmas journal_mode (T15080)', () => {
       rmSync(dir, { recursive: true, force: true });
     }
   });
+
+  it('initializes a cold non-WAL store, keeps read-only and contended semantics, and never caches mode across connections (T15803)', () => {
+    const dir = mkdtempSync(join(tmpdir(), 't15803-'));
+    try {
+      const path = join(dir, 'store.db');
+      // Seed an explicit rollback-journal (DELETE) database.
+      const seed = new DatabaseSync(path);
+      seed.exec('PRAGMA journal_mode = DELETE; CREATE TABLE t (id INTEGER PRIMARY KEY);');
+      expect(readJournalMode(seed)).toBe('delete');
+      seed.close();
+
+      // Cold non-WAL open transitions cleanly to WAL.
+      const writer = new DatabaseSync(path);
+      applyPerfPragmas(writer);
+      expect(readJournalMode(writer)).toBe('wal');
+
+      // Independent read-only handle retains read-only safety without mutating mode.
+      const reader = new DatabaseSync(path, { readOnly: true });
+      applyPerfPragmas(reader, { enableWal: false });
+      expect(readJournalMode(reader)).toBe('wal');
+      expect(() => reader.exec('INSERT INTO t VALUES (1)')).toThrow(/readonly/i);
+      reader.close();
+
+      // Contended write surfaces SQLITE_BUSY under busyTimeoutMs rather than hanging or swallowing.
+      writer.exec('BEGIN IMMEDIATE');
+      const contender = new DatabaseSync(path);
+      applyPerfPragmas(contender, { busyTimeoutMs: 50 });
+      expect(() => contender.exec('BEGIN IMMEDIATE')).toThrow(/locked|busy/i);
+      contender.close();
+      writer.exec('ROLLBACK');
+
+      // Mode is never cached across independent connections: flipping back to DELETE
+      // on connection A is observed fresh by connection B, which re-applies WAL.
+      writer.exec('PRAGMA journal_mode = DELETE');
+      expect(readJournalMode(writer)).toBe('delete');
+      writer.close();
+
+      const isJournalWrite = (sql: string): boolean => /journal_mode\s*=/i.test(sql);
+      expect(applyAndRecord(path).filter(isJournalWrite)).toHaveLength(1);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
 });

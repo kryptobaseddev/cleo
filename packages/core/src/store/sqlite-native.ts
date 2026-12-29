@@ -474,12 +474,18 @@ function readColumns(db: DatabaseSync, table: string): SchemaColumn[] {
  * scope is active. Returns the function that removes the observers.
  */
 function observe(db: DatabaseSync, scope: Scope): () => void {
+  const proto: DatabaseSync = Object.getPrototypeOf(db);
   const exec = db.exec;
   const prepare = db.prepare;
   // Put back whatever own properties the handle had (another observer's).
   const ownExec = Object.getOwnPropertyDescriptor(db, 'exec');
   const ownPrepare = Object.getOwnPropertyDescriptor(db, 'prepare');
+  let active = true;
   const observedExec = (sql: string): void => {
+    if (!active) {
+      (ownExec ? exec : proto.exec).call(db, sql);
+      return;
+    }
     const change = schemaChangeOf(sql, scope.snapshot);
     if (change === 'all') scope.snapshot = undefined;
     else if (change === 'triggers' && scope.snapshot) {
@@ -496,6 +502,7 @@ function observe(db: DatabaseSync, scope: Scope): () => void {
     }
   };
   const observedPrepare = (sql: string) => {
+    if (!active) return (ownPrepare ? prepare : proto.prepare).call(db, sql);
     if (statementMayChangeSchema(sql)) {
       scope.snapshot = undefined;
       scope.bypass = true;
@@ -506,7 +513,9 @@ function observe(db: DatabaseSync, scope: Scope): () => void {
   db.prepare = observedPrepare;
   // Put back only what is still ours: a wrapper installed during the scope
   // (the uid-trigger arm, T15073) stays, or the scope's end would disarm it.
+  // Marking `active = false` turns the chained observer into a pass-through (T15131).
   return () => {
+    active = false;
     if (db.exec === observedExec) {
       if (ownExec) Object.defineProperty(db, 'exec', ownExec);
       else Reflect.deleteProperty(db, 'exec');

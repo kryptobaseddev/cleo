@@ -192,11 +192,13 @@ function remedyFor(scope: DualScope): string {
  * called once the consolidated store is known to be empty.
  */
 async function strandedLegacySources(scope: DualScope, cwd: string | undefined): Promise<string[]> {
-  const { buildExodusPlan, legacySourcesHoldRows } = await import('./index.js');
-  return buildExodusPlan(cwd)
-    .sources.filter((s) => s.targetScope === scope && existsSync(s.path))
-    .filter((s) => legacySourcesHoldRows([s]))
-    .map((s) => s.name);
+  const { buildExodusPlan } = await import('./plan.js');
+  const present = buildExodusPlan(cwd).sources.filter(
+    (s) => s.targetScope === scope && existsSync(s.path),
+  );
+  if (present.length === 0) return [];
+  const { legacySourcesHoldRows } = await import('./index.js');
+  return present.filter((s) => legacySourcesHoldRows([s])).map((s) => s.name);
 }
 
 /**
@@ -654,9 +656,9 @@ export async function assessLegacyMigrationGate(
     return { kind: 'sealed', stranded: await strandedLegacySources(scope, cwd) };
   }
 
-  // Lazy-load the exodus engine via dynamic import to break the import cycle
-  // (exodus/migrate.ts imports openDualScopeDb from dual-scope-db.ts).
-  const { buildExodusPlan, legacySourcesHoldRows } = await import('./index.js');
+  // Lazy-load the plan leaf first so a modern store with no legacy files on
+  // disk never loads the full exodus migration barrel (T15131).
+  const { buildExodusPlan } = await import('./plan.js');
 
   const plan = buildExodusPlan(cwd);
   const plannedTarget = scope === 'project' ? plan.projectDbPath : plan.globalDbPath;
@@ -679,6 +681,7 @@ export async function assessLegacyMigrationGate(
   // T13158: legacy files that exist but hold no copyable rows owe this store
   // nothing. Deciding here keeps the open from waiting for `db-heavy` (up to the
   // admission bound) to migrate nothing.
+  const { legacySourcesHoldRows } = await import('./index.js');
   if (!legacySourcesHoldRows(scopeSources)) {
     return { kind: 'no-rows' };
   }

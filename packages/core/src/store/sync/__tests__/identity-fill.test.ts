@@ -217,7 +217,7 @@ describe('the fill keys on the capture flag and never throws (T13025)', () => {
     ).toBeTruthy();
   });
 
-  it('with capture on, a bracket that cannot run is logged, not thrown', async () => {
+  it('with capture on, a bracket that cannot run is logged, not thrown, and still arms uid triggers (T15131)', async () => {
     const db = await captureStoreWithTask();
     db.exec('BEGIN'); // the bracket must open the only transaction: it refuses here
     try {
@@ -229,5 +229,14 @@ describe('the fill keys on the capture flag and never throws (T13025)', () => {
     } finally {
       db.exec('ROLLBACK');
     }
+    // After the failed open-time bracket, a later insert still creates triggers
+    // and writes a non-NULL uid instead of silently writing NULL.
+    db.prepare(
+      "INSERT INTO tasks_tasks (id, title, type, status) VALUES ('T2', 'after-failed-bracket', 'task', 'pending')",
+    ).run();
+    const row = db.prepare("SELECT uid FROM tasks_tasks WHERE id = 'T2'").get() as {
+      uid: string | null;
+    };
+    expect(row.uid).toBeTruthy();
   });
 });

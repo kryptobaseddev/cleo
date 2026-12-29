@@ -23,9 +23,11 @@ import type { DatabaseSync } from 'node:sqlite';
 import type { TableScope } from '@cleocode/contracts';
 import { getLogger } from '../../logger.js';
 import {
+  armRowUidTriggers,
   prepareRowIdentity,
   ROW_IDENTITY,
   type RowUidFillReport,
+  registerRowUidFunction,
   snapshotIfFullRefillDue,
 } from '../row-identity.js';
 import {
@@ -99,8 +101,16 @@ export function prepareRowIdentityUnderCapture(
   } catch (err) {
     getLogger('row-identity').warn(
       { scope, err: err instanceof Error ? err.message : String(err) },
-      'identity fill under capture failed; the store opens without it (T13025)',
+      'identity fill under capture failed; arming per-connection uid triggers before opening (T13025, T15131)',
     );
+    if (options.triggers !== false) {
+      try {
+        registerRowUidFunction(db, scope);
+      } catch {
+        // Keep going: armRowUidTriggers still refuses identity writes loudly if trigger creation fails.
+      }
+      armRowUidTriggers(db, scope);
+    }
     return { report: null, suspect: [], remints: {} };
   }
 }
