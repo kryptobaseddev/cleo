@@ -24,7 +24,7 @@
  * @module memory/pilot/akb-compare
  */
 
-import { readFileSync } from 'node:fs';
+import { existsSync, readFileSync } from 'node:fs';
 import { dirname } from 'node:path';
 import type { DatabaseSync } from 'node:sqlite';
 import { isDeepStrictEqual } from 'node:util';
@@ -281,49 +281,19 @@ function compareAnswer(
   }
 }
 
-/** The index an export saved beside its file. One that cannot be read is one that AKB refuses. */
-function savedIndex(file: string): AkbSearchIndex {
+/** The index an export saved beside its file; none when the file is missing. */
+function savedIndex(file: string): AkbSearchIndex | null {
+  const path = `${file}.index.json`;
+  if (!existsSync(path)) return null;
   try {
-    const saved: unknown = JSON.parse(readFileSync(`${file}.index.json`, 'utf8'));
+    const saved: unknown = JSON.parse(readFileSync(path, 'utf8'));
     if (typeof saved === 'object' && saved && 'digest' in saved && 'content' in saved) {
       return { digest: String(saved.digest), content: String(saved.content) };
     }
   } catch {
-    // Reported as a refusal of every search.
+    // One that cannot be read is one that AKB rejects.
   }
   return { digest: '', content: '' };
-}
-
-/**
- * Search with an index, and infer whether AKB used it, which it does not say. It
- * reads the content only when it looks into the index. It reads `spaceFirst` once
- * then, and again only when it goes on to search the whole store. The engine is
- * pinned by its hash, and tests show all three cases.
- */
-async function searchIndexed(
-  reader: AkbReader,
-  actor: AkbActor,
-  query: string,
-  index: AkbSearchIndex,
-): Promise<{ hits: AkbSearchHit[]; use: 'hits' | 'refusals' | 'bypassed' }> {
-  let consulted = false;
-  let reads = 0;
-  const hits = await reader.search(actor, query, {
-    index: {
-      digest: index.digest,
-      get content() {
-        consulted = true;
-        return index.content;
-      },
-    },
-    limit: ASKED,
-    get spaceFirst() {
-      reads++;
-      return false;
-    },
-  });
-  if (!consulted) return { hits, use: 'bypassed' };
-  return { hits, use: reads === 1 ? 'hits' : 'refusals' };
 }
 
 /** What a comparison needs. */
@@ -480,9 +450,10 @@ export async function compareMemoryAkb({
           .slice(0, FIRST);
       const saved = savedIndex(file);
       const index = {
-        hits: 0,
-        refusals: 0,
+        used: 0,
         bypassed: 0,
+        rejected: 0,
+        missing: 0,
         differing: [] as number[],
         rescored: [] as number[],
       } satisfies MemoryIndexUse;
@@ -513,14 +484,17 @@ export async function compareMemoryAkb({
           reader.search(ordinary, query, { limit: ASKED }),
         );
         const indexed = await timed(timing.find, 'indexed', () =>
-          searchIndexed(reader, ordinary, query, saved),
+          reader.search(ordinary, query, { index: saved, limit: ASKED }, (status) => {
+            // Without a file there was nothing for AKB to bypass.
+            if (saved) index[status]++;
+          }),
         );
-        index[indexed.use]++;
+        if (!saved) index.missing++;
         // The raw answers: a node, a tie or the eleventh hit counts as much as the first.
-        const raw = [...without, ...indexed.hits];
+        const raw = [...without, ...indexed];
         const forbidden = raw.filter((hit) => !mayFind(hit));
         const old = raw.filter((hit) => mayFind(hit) && !applies(hit));
-        const [plain, byIndex] = [without, indexed.hits].map((hits) => ({
+        const [plain, byIndex] = [without, indexed].map((hits) => ({
           order: hits.map((hit) => [hit.space, hit.key]),
           scores: hits.map(({ score }) => score),
         }));
