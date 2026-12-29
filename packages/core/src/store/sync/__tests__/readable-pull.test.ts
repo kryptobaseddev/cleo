@@ -796,6 +796,18 @@ describe('a row this version cannot write whole', () => {
     expect(apply(a, { retryAside: true })).toMatchObject({ status: 'applied', aside: [] });
     expect(task(a, 'T1')?.title).toBe('was aside');
   });
+
+  it('settles nothing of its own when it is tried again without a pull', async () => {
+    const server = new Server();
+    const a = await device('a');
+    write(a, addTask('T1'));
+    pull(a, server);
+    server.push(a);
+    expect(apply(a, { retryAside: true })).toMatchObject({ status: 'applied', settled: 0 });
+    expect(unsettled(a)).toBe(1);
+    expect(pull(a, server).settled).toBe(1);
+    expect(unsettled(a)).toBe(0);
+  });
 });
 
 describe('server rows', () => {
