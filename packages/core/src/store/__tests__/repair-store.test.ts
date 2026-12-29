@@ -13,12 +13,12 @@ import {
   writeFileSync,
   writeSync,
 } from 'node:fs';
-import { createRequire } from 'node:module';
 import { tmpdir } from 'node:os';
 import { basename, join, parse } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { WarningCollector, withWarningCollector } from '@cleocode/lafs';
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
+import { writeSourceLoader } from '../../__tests__/source-loader.js';
 import { drainWarnings } from '../../output.js';
 import { resolveProjectByCwd } from '../../paths.js';
 import { snapshotAfterSessionEnd } from '../../sessions/session-end-snapshot.js';
@@ -128,35 +128,7 @@ let loaderRoot: string;
 let loader: string;
 beforeAll(() => {
   loaderRoot = mkdtempSync(join(tmpdir(), 'cleo-repair-child-'));
-  loader = join(loaderRoot, 'loader.mjs');
-  // The installed compiler loads current source in the killed child without a build.
-  writeFileSync(
-    loader,
-    `
-    import { registerHooks } from 'node:module';
-    import { pathToFileURL } from 'node:url';
-    import ts from ${JSON.stringify(createRequire(import.meta.url).resolve('typescript'))};
-    import { readFileSync } from 'node:fs';
-    let workspaceResolve = () => null;
-    registerHooks({
-      resolve(specifier, context, next) {
-        const mapped = workspaceResolve(specifier);
-        if (mapped) return next(pathToFileURL(mapped).href, context);
-        try { return next(specifier, context); }
-        catch (error) {
-          if ((specifier.startsWith('.') || specifier.startsWith('file:')) && specifier.endsWith('.js')) return next(specifier.slice(0,-3)+'.ts', context);
-          throw error;
-        }
-      },
-      load(url, context, next) {
-        if (url.endsWith('.ts')) return {format:'module', shortCircuit:true, source:ts.transpileModule(readFileSync(new URL(url),'utf8'),{compilerOptions:{module:ts.ModuleKind.ESNext,target:ts.ScriptTarget.ES2022}}).outputText};
-        return next(url, context);
-      }
-    });
-    const {cleoWorkspaceSubpathAliases} = await import(${JSON.stringify(new URL('../../../../../vitest-workspace-resolver.ts', import.meta.url).href)});
-    workspaceResolve = cleoWorkspaceSubpathAliases()[0].customResolver;
-  `,
-  );
+  loader = writeSourceLoader(loaderRoot);
 });
 afterAll(() => {
   rmSync(loaderRoot, { recursive: true, force: true });

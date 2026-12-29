@@ -1550,6 +1550,7 @@ export type {
   AdminRuntimeParams,
   AdminRuntimeResult,
   AdminSafestopParams,
+  AdminSafestopResult,
   AdminScaffoldHubParams,
   AdminSequenceParams,
   AdminSmokeParams,
@@ -2041,10 +2042,12 @@ export type {
   SessionContextDriftResult,
   SessionDecisionLogParams,
   SessionDecisionLogResult,
+  SessionEndInputs,
   SessionEndMailbox,
   SessionEndParams,
   SessionEndRearmJob,
   SessionEndResult,
+  SessionEndSaved,
   SessionEndStaleExclusion,
   SessionEndStaleResult,
   SessionEndStep,
@@ -2739,6 +2742,7 @@ export type {
   SessionJournalDebriefSummary,
   SessionJournalDoctorSummary,
   SessionJournalEntry,
+  SessionJournalMemorySummary,
 } from './session-journal.js';
 // === Session Journal Types (T1263 PSYCHE E6) ===
 export {
@@ -2746,6 +2750,7 @@ export {
   sessionJournalDebriefSummarySchema,
   sessionJournalDoctorSummarySchema,
   sessionJournalEntrySchema,
+  sessionJournalMemorySummarySchema,
 } from './session-journal.js';
 // === Skills Hermes Import (T9691 — SG-CLEO-SKILLS Sphere B) ===
 export type {

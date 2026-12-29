@@ -13,7 +13,7 @@ import type {
 } from '@cleocode/contracts/resume.js';
 import { holdsWarning } from '../dispatch/mvi-projection.js';
 import { cutChanges } from '../tasks/owner-ask.js';
-import { DIRECTIVE_BUDGET_BYTES, holdExcerpts } from './handoff.js';
+import { DIRECTIVE_BUDGET_BYTES, holdExcerpts, recoveredMark } from './handoff.js';
 import { unshownHolds } from './task-holds.js';
 
 /** Ceiling for the lead view, in UTF-8 bytes of JSON. */
@@ -129,9 +129,14 @@ export function firstLine(text: string, bytes: number): string {
   return kept === line && line !== whole ? `${line}…` : kept;
 }
 
-/** Every STOP or HOLD of a text, each from its own marker and cut to `bytes`. */
+/**
+ * Every STOP or HOLD of a text, each from its own marker and cut to `bytes`. One that does not
+ * fit shortens its recovery mark first, so the order itself is seen (T16277).
+ */
 export function holdLines(text: string, bytes: number): string[] {
-  return holdExcerpts(text).map((hold) => cut(hold, bytes));
+  return holdExcerpts(text).map((hold) =>
+    cut(size(hold) - 2 <= bytes ? hold : hold.replace(recoveredMark, '[recovered]'), bytes),
+  );
 }
 
 /** The first hold of a text on one page, with a count of the others. */

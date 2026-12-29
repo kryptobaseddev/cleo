@@ -443,7 +443,9 @@ async function recoveryInventory(root: string, accessor: DataAccessor, window?: 
   );
   for (const { handoff, session } of window?.rows ?? []) {
     if (handoff && 'orphan' in handoff && handoff.orphan && session.endedAt) {
-      latest = Math.max(latest, Date.parse(session.endedAt) || 0);
+      // T16277: an orphan with a recovered note ends when the note was given, before it was closed.
+      const { closedAt }: { closedAt?: string } = handoff.orphan;
+      latest = Math.max(latest, Date.parse(session.endedAt) || 0, Date.parse(closedAt ?? '') || 0);
     }
   }
   const current = [];

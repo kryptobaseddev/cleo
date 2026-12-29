@@ -11,27 +11,41 @@
  */
 
 import type { BrainObservationType } from '@cleocode/contracts';
+import { ExitCode } from '@cleocode/contracts/exit-codes.js';
+import { boundedErrorMessage } from '../lib/error-message.js';
 import type { DebriefData, DebriefDecision } from '../sessions/handoff.js';
-import type {
-  BrainCompactHit,
-  ObserveBrainResult,
-  SearchBrainCompactResult,
-} from './brain-retrieval.js';
+import type { BrainCompactHit, SearchBrainCompactResult } from './brain-retrieval.js';
 
 // ============================================================================
 // Types
 // ============================================================================
 
-/** Result of persisting session memory to brain.db. */
+/**
+ * What the extraction gate and the store did with a session's memory items.
+ * Every item is counted once, or named in `errors`.
+ */
 export interface SessionMemoryResult {
-  /** Number of observations created */
+  /** Items stored as a new observation. */
   observationsCreated: number;
-  /** Number of links created */
+  /** Items the gate merged into an entry that already existed. */
+  observationsMerged: number;
+  /** Items the gate deferred; nothing was stored. */
+  observationsPending: number;
+  /** Items the gate declined (known noise); nothing was stored. */
+  observationsRejected: number;
+  /** Number of new links created */
   linksCreated: number;
   /** IDs of created observations */
   observationIds: string[];
-  /** Whether any errors occurred (best-effort -- errors don't fail the operation) */
+  /** IDs of the existing entries that items were merged into. */
+  mergedIds: string[];
+  /**
+   * Items and links that failed, and items not tried because the store was busy
+   * or could not be opened, one line each (best-effort -- they never fail the operation)
+   */
   errors: string[];
+  /** Set when the store was busy or could not be opened, so the rest was not tried. */
+  storeOut?: true;
 }
 
 /** A memory item to be persisted to brain.db. */
@@ -40,7 +54,7 @@ export interface MemoryItem {
   title: string;
   type: BrainObservationType;
   sourceSessionId: string;
-  sourceType: 'session-debrief';
+  sourceType: 'session-debrief' | 'agent';
   /** Optional task ID to link this observation to */
   linkTaskId?: string;
 }
@@ -70,7 +84,13 @@ export interface SessionMemoryContext {
  * Items extracted:
  * - Decisions (from debrief.decisions[]) -> observations with type='decision'
  * - Tasks completed summary -> observation with type='change'
- * - Session-level note (if present) -> observation with type='discovery'
+ *
+ * The session note is deliberately not extracted (T14619). The end keeps it in
+ * the debrief and the handoff, where the next session's briefing reads it; the
+ * note of an end killed before it committed reaches the handoff when the orphan
+ * is closed (T16277). As an observation it would only repeat the handoff among
+ * the recent observations of that same briefing; the gate refuses
+ * "Session note:" titles for that reason, and `brain-purge` deletes them.
  */
 export function extractMemoryItems(
   sessionId: string,
@@ -117,24 +137,114 @@ export function extractMemoryItems(
     });
   }
 
-  // 3. Session note
-  const note = debrief.handoff?.note;
-  if (typeof note === 'string' && note.trim()) {
-    items.push({
-      text: note,
-      title: `Session note: ${note.slice(0, 100)}`.slice(0, 120),
-      type: 'discovery',
-      sourceSessionId: sessionId,
-      sourceType: 'session-debrief',
-    });
-  }
-
   return items;
 }
 
 // ============================================================================
 // persistSessionMemory
 // ============================================================================
+
+function emptyResult(): SessionMemoryResult {
+  return {
+    observationsCreated: 0,
+    observationsMerged: 0,
+    observationsPending: 0,
+    observationsRejected: 0,
+    linksCreated: 0,
+    observationIds: [],
+    mergedIds: [],
+    errors: [],
+  };
+}
+
+/** Primary SQLite result codes of a store that is out: BUSY, CORRUPT, CANTOPEN, NOTADB. */
+const STORE_OUT_CODES: readonly number[] = [5, 11, 14, 26];
+
+/**
+ * Whether a failure means the store itself is out: busy (a SQLite lock, the
+ * writer lease, a restore in progress), impossible to open, or corrupt. The
+ * next item would fail the same way, after waiting up to 30 s for a lock.
+ *
+ * A code decides when there is one. The gate and the writer thread hand over
+ * only a message, so text is the fallback, read without the `params:` a failed
+ * query appends: those are the item's own words, not the store's.
+ */
+async function isStoreOut(err: unknown): Promise<boolean> {
+  let current = err;
+  for (let depth = 0; depth < 5 && current instanceof Error; depth++) {
+    if ('code' in current && current.code === ExitCode.LOCK_TIMEOUT) return true;
+    if ('errcode' in current && typeof current.errcode === 'number') {
+      // Extended codes keep the primary one in the low byte.
+      return STORE_OUT_CODES.includes(current.errcode & 0xff);
+    }
+    current = current.cause;
+  }
+  const { isSqliteBusy } = await import('../store/with-retry.js');
+  const { isStoreCorruption } = await import('../store/restore-marker.js');
+  const text = new Error(boundedErrorMessage(err));
+  return (
+    isSqliteBusy(text) ||
+    isStoreCorruption(text) ||
+    /E_LEASE_UNAVAILABLE|SQLITE_CANTOPEN|unable to open database/i.test(text.message)
+  );
+}
+
+/** Name each item left behind by a store that is out ({@link isStoreOut}). */
+function reportNotTried(items: MemoryItem[], result: SessionMemoryResult): void {
+  result.storeOut = true;
+  for (const item of items) {
+    result.errors.push(`Not tried, the store is busy or cannot be opened: ${item.title}`);
+  }
+}
+
+/**
+ * Offer one item to the brain and count what became of it. Never throws.
+ *
+ * @returns The entry that now holds the item, or null when none does: the id
+ *   `observeBrain` answers for a deferred or rejected item is a placeholder.
+ *   `'store-out'` when no further item should be tried.
+ */
+async function recordItem(
+  observeBrain: typeof import('./brain-retrieval.js').observeBrain,
+  projectRoot: string,
+  item: MemoryItem,
+  result: SessionMemoryResult,
+): Promise<{ id: string; merged: boolean } | 'store-out' | null> {
+  try {
+    const observed = await observeBrain(projectRoot, {
+      text: item.text,
+      title: item.title,
+      type: item.type,
+      sourceSessionId: item.sourceSessionId,
+      sourceType: item.sourceType,
+    });
+    if (observed.stored !== false) {
+      result.observationsCreated++;
+      result.observationIds.push(observed.id);
+      return { id: observed.id, merged: false };
+    }
+    if (observed.gateAction === 'merged') {
+      result.observationsMerged++;
+      result.mergedIds.push(observed.id);
+      return { id: observed.id, merged: true };
+    }
+    if (observed.gateAction === 'pending') {
+      result.observationsPending++;
+    } else if (observed.gateReason?.startsWith('gate-error:')) {
+      // The gate could not read the store: a failure, not a verdict on the item.
+      result.errors.push(
+        `Failed to create observation: ${boundedErrorMessage(observed.gateReason)}`,
+      );
+      if (await isStoreOut(new Error(observed.gateReason))) return 'store-out';
+    } else {
+      result.observationsRejected++;
+    }
+  } catch (err) {
+    result.errors.push(`Failed to create observation: ${boundedErrorMessage(err)}`);
+    if (await isStoreOut(err)) return 'store-out';
+  }
+  return null;
+}
 
 /**
  * Main entry point -- called from session.end handler.
@@ -145,29 +255,31 @@ export function extractMemoryItems(
  * @param projectRoot - Project root directory
  * @param sessionId - The session that just ended
  * @param debrief - Rich debrief data from sessionComputeDebrief()
- * @returns Summary of what was persisted
+ * @param storeOut - An earlier step just found the store out: try nothing, report every item
+ * @returns What was stored, merged, deferred, rejected and linked, and what failed
  */
 export async function persistSessionMemory(
   projectRoot: string,
   sessionId: string,
   debrief: DebriefData | null | undefined,
+  storeOut = false,
 ): Promise<SessionMemoryResult> {
-  const result: SessionMemoryResult = {
-    observationsCreated: 0,
-    linksCreated: 0,
-    observationIds: [],
-    errors: [],
-  };
+  const result = emptyResult();
 
   if (!debrief) return result;
 
   const items = extractMemoryItems(sessionId, debrief);
   if (items.length === 0) return result;
+  if (storeOut) {
+    reportNotTried(items, result);
+    return result;
+  }
 
   // Dynamic imports to avoid circular dependencies and loading brain.db
   // unless actually needed
   let observeBrain: typeof import('./brain-retrieval.js').observeBrain;
   let linkMemoryToTask: typeof import('./brain-links.js').linkMemoryToTask;
+  let getMemoryLinks: typeof import('./brain-links.js').getMemoryLinks;
   let linkPrevalidatedMemoryToTask: typeof import('./brain-links.js').linkPrevalidatedMemoryToTask;
   let tasksDb: Awaited<ReturnType<typeof import('../store/sqlite.js').getDb>> | undefined;
 
@@ -176,11 +288,10 @@ export async function persistSessionMemory(
     observeBrain = retrieval.observeBrain;
     const links = await import('./brain-links.js');
     linkMemoryToTask = links.linkMemoryToTask;
+    getMemoryLinks = links.getMemoryLinks;
     linkPrevalidatedMemoryToTask = links.linkPrevalidatedMemoryToTask;
   } catch (err) {
-    result.errors.push(
-      `Failed to load brain modules: ${err instanceof Error ? err.message : String(err)}`,
-    );
+    result.errors.push(`Failed to load brain modules: ${boundedErrorMessage(err)}`);
     return result;
   }
 
@@ -213,52 +324,51 @@ export async function persistSessionMemory(
     }
   }
 
-  for (const item of items) {
-    // Create observation
-    let obsResult: ObserveBrainResult | null = null;
+  for (const [index, item] of items.entries()) {
+    const entry = await recordItem(observeBrain, projectRoot, item, result);
+    if (entry === 'store-out') {
+      reportNotTried(items.slice(index + 1), result);
+      break;
+    }
+    const taskId = item.linkTaskId;
+    if (!entry || !taskId) continue;
+
     try {
-      obsResult = await observeBrain(projectRoot, {
-        text: item.text,
-        title: item.title,
-        type: item.type,
-        sourceSessionId: item.sourceSessionId,
-        sourceType: item.sourceType,
-      });
-      result.observationsCreated++;
-      result.observationIds.push(obsResult.id);
+      // An entry that already existed can already carry this link.
+      if (
+        entry.merged &&
+        (await getMemoryLinks(projectRoot, 'observation', entry.id)).some(
+          (link) => link.taskId === taskId && link.linkType === 'produced_by',
+        )
+      ) {
+        continue;
+      }
+      if (prevalidatedTaskIds.has(taskId)) {
+        await linkPrevalidatedMemoryToTask(
+          projectRoot,
+          'observation',
+          entry.id,
+          taskId,
+          'produced_by',
+        );
+      } else {
+        await linkMemoryToTask(
+          projectRoot,
+          'observation',
+          entry.id,
+          taskId,
+          'produced_by',
+          tasksDb,
+        );
+      }
+      result.linksCreated++;
     } catch (err) {
       result.errors.push(
-        `Failed to create observation: ${err instanceof Error ? err.message : String(err)}`,
+        `Failed to link observation ${entry.id} to task ${taskId}: ${boundedErrorMessage(err)}`,
       );
-      continue; // Skip linking if observation creation failed
-    }
-
-    // Create cross-link if there's a task ID
-    if (item.linkTaskId && obsResult) {
-      try {
-        if (prevalidatedTaskIds.has(item.linkTaskId)) {
-          await linkPrevalidatedMemoryToTask(
-            projectRoot,
-            'observation',
-            obsResult.id,
-            item.linkTaskId,
-            'produced_by',
-          );
-        } else {
-          await linkMemoryToTask(
-            projectRoot,
-            'observation',
-            obsResult.id,
-            item.linkTaskId,
-            'produced_by',
-            tasksDb,
-          );
-        }
-        result.linksCreated++;
-      } catch (err) {
-        result.errors.push(
-          `Failed to link observation ${obsResult.id} to task ${item.linkTaskId}: ${err instanceof Error ? err.message : String(err)}`,
-        );
+      if (await isStoreOut(err)) {
+        reportNotTried(items.slice(index + 1), result);
+        break;
       }
     }
   }
@@ -334,59 +444,57 @@ export function buildSummarizationPrompt(
 /**
  * Ingest a structured session summary directly into brain.db.
  *
- * Stores each field as a typed brain observation. Best-effort — never throws.
+ * Stores each field as a typed brain observation. Best-effort — never throws,
+ * and one item that fails does not stop the ones after it, unless the store is
+ * busy or cannot be opened: then the rest are reported as not tried.
  *
  * @param projectRoot - Absolute path to project root.
  * @param sessionId - The session ID the summary belongs to.
  * @param summary - Structured summary with key learnings, decisions, patterns, next actions.
+ * @returns What was stored, merged, deferred and rejected, and what failed
  * @task T140 @epic T134
  */
 export async function ingestStructuredSummary(
   projectRoot: string,
   sessionId: string,
   summary: import('@cleocode/contracts').SessionSummaryInput,
-): Promise<void> {
+): Promise<SessionMemoryResult> {
+  const result = emptyResult();
+  const items: MemoryItem[] = [];
+  try {
+    const groups: [texts: string[], type: BrainObservationType][] = [
+      [summary.keyLearnings, 'discovery'],
+      [summary.decisions, 'decision'],
+      [summary.patterns, 'discovery'],
+    ];
+    for (const [texts, type] of groups) {
+      for (const text of texts) {
+        if (!text.trim()) continue;
+        items.push({
+          text,
+          title: text.slice(0, 120),
+          type,
+          sourceSessionId: sessionId,
+          sourceType: 'agent',
+        });
+      }
+    }
+  } catch (err) {
+    // A malformed summary: what was read before the fault is still stored.
+    result.errors.push(`Failed to read the session summary: ${boundedErrorMessage(err)}`);
+  }
   try {
     const { observeBrain } = await import('./brain-retrieval.js');
-
-    // Ingest key learnings
-    for (const learning of summary.keyLearnings) {
-      if (!learning.trim()) continue;
-      await observeBrain(projectRoot, {
-        text: learning,
-        title: learning.slice(0, 120),
-        type: 'discovery',
-        sourceSessionId: sessionId,
-        sourceType: 'agent',
-      });
+    for (const [index, item] of items.entries()) {
+      if ((await recordItem(observeBrain, projectRoot, item, result)) === 'store-out') {
+        reportNotTried(items.slice(index + 1), result);
+        break;
+      }
     }
-
-    // Ingest decisions
-    for (const decision of summary.decisions) {
-      if (!decision.trim()) continue;
-      await observeBrain(projectRoot, {
-        text: decision,
-        title: decision.slice(0, 120),
-        type: 'decision',
-        sourceSessionId: sessionId,
-        sourceType: 'agent',
-      });
-    }
-
-    // Ingest patterns
-    for (const pattern of summary.patterns) {
-      if (!pattern.trim()) continue;
-      await observeBrain(projectRoot, {
-        text: pattern,
-        title: pattern.slice(0, 120),
-        type: 'discovery',
-        sourceSessionId: sessionId,
-        sourceType: 'agent',
-      });
-    }
-  } catch {
-    // Best-effort: must never throw
+  } catch (err) {
+    result.errors.push(`Failed to load brain modules: ${boundedErrorMessage(err)}`);
   }
+  return result;
 }
 
 // ============================================================================
