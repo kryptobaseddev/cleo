@@ -86,6 +86,7 @@ import { ExodusRunInProgressError } from '../../store/exodus/abort-events.js';
 import { listLeadDirectives } from '../../store/lead-directives.js';
 import { readSessionEnd } from '../../store/session-store.js';
 import { closeAllDatabases, getNativeTasksDb } from '../../store/sqlite.js';
+import { safestop } from '../../system/safestop.js';
 import { sessionEnd, sessionResume, sessionStatus } from '../engine-ops.js';
 
 const SID = 'ses_20261224000000_abcdef';
@@ -483,6 +484,24 @@ describe('session end (T15648)', () => {
       data: { ended: true, claimsReleased: ['T001'] },
     });
     expect(freshProcess()).toMatchObject({ status: 'ended', handoff: { note: NOTE }, claims: 0 });
+  });
+
+  it.each([
+    ['mail.release', true, 'is stored; the session did not end'],
+    ['save', false, 'was not stored; the session did not end'],
+  ])('T16408: a safestop whose end fails at %s says what became of the note', async (step, saved, text) => {
+    const [, inject, clear] = faults.find(([name]) => name === step) ?? [];
+    if (!inject || !clear) throw new Error(`no fault for ${step}`);
+    inject();
+    await expect(safestop(root, { handoff: NOTE })).rejects.toMatchObject({
+      message: expect.stringContaining(text),
+      fix: expect.stringContaining('cleo session end'),
+      details: { saved, ended: false, failedStep: step },
+    });
+    clear();
+    if (!saved) return;
+    expect(await sessionEnd(root)).toMatchObject({ success: true });
+    expect(freshProcess()).toMatchObject({ status: 'ended', handoff: { note: NOTE } });
   });
 
   it('names the step on a typed store refusal, keeping its code and fix', async () => {

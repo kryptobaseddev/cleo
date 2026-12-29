@@ -17,7 +17,15 @@
  */
 
 import { type ChildProcess, spawn, spawnSync } from 'node:child_process';
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync } from 'node:fs';
+import {
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readdirSync,
+  readFileSync,
+  rmSync,
+  writeFileSync,
+} from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -259,34 +267,45 @@ describe.skipIf(!CLI_DIST_AVAILABLE)('cleo session end — detached snapshot (T1
     });
   }, 60_000);
 
-  // Every form of the call that the help, the hook templates and their READMEs show.
-  it.each([
-    ['the note alone', ['--handoff', 'SAFESTOP NOTE'], 'SAFESTOP NOTE'],
-    [
-      'the call of the precompact hook',
-      ['--reason', 'precompact-emergency', '--commit', '--handoff', 'SAFESTOP NOTE'],
-      'SAFESTOP NOTE',
-    ],
-    ['the handoff document', ['--handoff', '-'], null],
-  ])(
-    'T16408: safestop with %s ends the session',
-    (_, args, note) => {
-      const id = startSession('safestop');
-      const stopped = cli(['safestop', ...args], {
-        CLEO_SESSION_ID: id,
-        CLEO_SESSION_END_SNAPSHOT: 'inline',
-      });
-      expect(stopped.status).toBe(0);
-      expect(stopped.json).toMatchObject({ success: true, data: { sessionEnded: true } });
-      expect(cli(['session', 'handoff']).json.data).toMatchObject({
-        handoff: { sessionId: id, note },
-      });
-    },
-    60_000,
-  );
+  it('T16408: the note of a safestop without --reason is read back from the handoff', () => {
+    const id = startSession('safestop');
+    const stopped = cli(['safestop', '--handoff', 'SAFESTOP NOTE'], {
+      CLEO_SESSION_ID: id,
+      CLEO_SESSION_END_SNAPSHOT: 'inline',
+    });
+    expect(stopped.status).toBe(0);
+    expect(stopped.json).toMatchObject({ success: true, data: { sessionEnded: true } });
+    expect(cli(['session', 'handoff']).json.data).toMatchObject({
+      handoff: { sessionId: id, note: 'SAFESTOP NOTE' },
+    });
+  }, 60_000);
 
-  it('T16408: safestop refuses a note it cannot store', () => {
-    const refused = cli(['safestop', '--handoff', 'SAFESTOP NOTE']);
+  it('T16408: --no-session-end keeps the note on the open session, and a blank note is refused', () => {
+    const id = startSession('safestop');
+    const session = { CLEO_SESSION_ID: id };
+    for (const blank of [['--handoff', '  '], ['--handoff']]) {
+      const refused = cli(['safestop', ...blank], session);
+      expect(refused.status).not.toBe(0);
+      expect(refused.json).toMatchObject({
+        success: false,
+        error: { message: expect.stringContaining('note is empty') },
+      });
+    }
+    expect(cli(['safestop', '--handoff', 'KEPT OPEN', '--no-session-end'], session)).toMatchObject({
+      status: 0,
+      json: { success: true, data: { sessionEnded: false } },
+    });
+    expect(cli(['session', 'show', id, '--full']).json.data).toMatchObject({
+      status: 'active',
+      notes: [expect.stringContaining('KEPT OPEN')],
+    });
+  }, 60_000);
+
+  it.each([
+    [[]],
+    [['--no-session-end']],
+  ])('T16408: safestop without a session refuses the note (%j)', (flags) => {
+    const refused = cli(['safestop', '--handoff', 'SAFESTOP NOTE', ...flags]);
     expect(refused.status).not.toBe(0);
     expect(refused.json).toMatchObject({
       success: false,
@@ -296,6 +315,44 @@ describe.skipIf(!CLI_DIST_AVAILABLE)('cleo session end — detached snapshot (T1
       },
     });
   }, 60_000);
+
+  // It passed a file name as the note, so the next session read a path to a file nobody wrote.
+  it('T16408: the precompact hook saves the handoff document in the file it names', () => {
+    const id = startSession('precompact');
+    writeFileSync(join(project, '.cleo', '.current-session'), id);
+    const bin = join(sandbox, 'home', 'bin');
+    mkdirSync(bin, { recursive: true });
+    writeFileSync(join(bin, 'cleo'), `#!/bin/sh\nexec '${process.execPath}' '${CLI_DIST}' "$@"\n`, {
+      mode: 0o755,
+    });
+    const hook = resolve(
+      PKG_ROOT,
+      '../adapters/src/providers/shared/templates/hooks/cleo-precompact-core.sh',
+    );
+    const run = spawnSync(
+      'bash',
+      [
+        '-c',
+        'source "$1"; cleo_core_run_precompact precompact-emergency >&2; printf %s "$CLEO_PRECOMPACT_HANDOFF"',
+        'hook',
+        hook,
+      ],
+      {
+        cwd: project,
+        env: { ...env, CLEO_SESSION_ID: id, CLEO_SESSION_END_SNAPSHOT: 'inline' },
+        encoding: 'utf-8',
+        timeout: 60_000,
+      },
+    );
+    expect(run.stdout, run.stderr).toContain('handoff-emergency-');
+    expect(JSON.parse(readFileSync(run.stdout, 'utf-8'))).toMatchObject({
+      success: true,
+      data: { sessionEnded: true, handoff: expect.stringContaining(id) },
+    });
+    expect(cli(['session', 'handoff']).json.data).toMatchObject({
+      handoff: { sessionId: id, note: null },
+    });
+  }, 90_000);
 
   it('returns at CLI speed and the snapshot appears afterwards', async () => {
     const id = startSession('fast-return');

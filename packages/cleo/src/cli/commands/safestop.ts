@@ -36,11 +36,11 @@ export const safestopCommand = defineCommand({
     handoff: {
       type: 'string',
       description:
-        'Note for the next session, stored as cleo session end --note stores it (use - to print the handoff document instead)',
+        'Note for the next session, stored as cleo session end --note stores it; with --no-session-end, added to the notes of the open session (use - to print the handoff document instead)',
     },
     'no-session-end': {
       type: 'boolean',
-      description: 'Update notes but do not end session',
+      description: 'Do not end the session; read a --handoff note with cleo session show <id>',
       default: false,
     },
     'dry-run': {
@@ -69,7 +69,8 @@ export const safestopCommand = defineCommand({
       {
         reason: args.reason,
         commit: args.commit,
-        handoff: args.handoff as string | undefined,
+        // The parser gives `true` for --handoff without a value: a blank note, which is refused.
+        handoff: args.handoff && typeof args.handoff !== 'string' ? '' : args.handoff,
         noSessionEnd,
         dryRun: args['dry-run'],
       },

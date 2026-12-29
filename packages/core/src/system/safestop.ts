@@ -22,11 +22,41 @@ export interface UncancelResult {
   dryRun: boolean;
 }
 
+/**
+ * Append a note to the caller's open session, where `cleo session show <id>` reads it (T16408).
+ *
+ * @throws {CleoError} When no session is bound to the caller; nothing is stored then.
+ */
+async function addSessionNote(projectRoot: string, note: string): Promise<void> {
+  // Loaded on use, as the session engine below.
+  const { getSession, requireBoundSession, updateSession } = await import(
+    '../store/session-store.js'
+  );
+  const session = await requireBoundSession('store the handoff note', projectRoot);
+  const accessor = await getTaskAccessor(projectRoot);
+  const updated =
+    session &&
+    (await accessor.transaction(async () => {
+      const notes = (await getSession(session.id, projectRoot))?.notes ?? [];
+      const entry = `[${new Date().toISOString()}] ${note}`;
+      return updateSession(session.id, { notes: [...notes, entry] }, projectRoot);
+    }));
+  if (!updated) {
+    // @sync-invariant none:local-only without a session there is no row to write
+    throw new CleoError(
+      ExitCode.SESSION_NOT_FOUND,
+      'The handoff note was not stored: no session is active.',
+      { fix: 'cleo session start' },
+    );
+  }
+}
+
 // SSoT-EXEMPT:engine-migration-T1571
 /**
  * Safe stop: signal clean shutdown for agents. It ends the caller's bound
  * session (T12500) as `cleo session end --note` does, with `handoff` as the note (T16277).
- * When that end fails, a note given is refused with the reason and the fix, never dropped (T16408).
+ * A note is stored, or refused with what became of it and of the session (T16408): with
+ * `noSessionEnd` it goes onto the open session's own notes, and a blank one stops nothing.
  * `-` is no note: it asks for the handoff document of the ended session in the output.
  */
 export async function safestop(
@@ -46,9 +76,15 @@ export async function safestop(
   const show = opts?.handoff === '-';
   const note = show ? undefined : opts?.handoff;
   let handoff = note;
+  if (note !== undefined && !note.trim()) {
+    // @sync-invariant none:input-shape a blank note is refused before anything is written
+    throw new CleoError(ExitCode.INVALID_INPUT, 'The handoff note is empty. Nothing was done.', {
+      fix: 'cleo safestop --handoff "<note for the next session>"',
+    });
+  }
 
   if (!dryRun && opts?.noSessionEnd) {
-    if (note) warnings.push('The session stays open, so the handoff note was not stored.');
+    if (note) await addSessionNote(projectRoot, note);
     if (show) warnings.push('The session stays open, so there is no handoff to show.');
   } else if (!dryRun) {
     // Loaded on use, so the barrels that export this module do not load the session engine.
@@ -56,11 +92,17 @@ export async function safestop(
     const ended = await sessionEnd(projectRoot, note);
     if (!ended.success && note) {
       const { code: codeName, message, exitCode, fix, alternatives } = ended.error;
+      const details: Record<string, unknown> = { ...(ended.error.details ?? {}) };
+      const stored = details['saved'] === true ? 'is stored' : 'was not stored';
+      const state =
+        details['ended'] === 'unknown'
+          ? 'it is unknown whether the session ended'
+          : 'the session did not end';
       // @sync-invariant none:local-only passes the refusal of the session end through
       throw new CleoError(
         exitCode ?? ExitCode.GENERAL_ERROR,
-        `The handoff note was not stored: ${message}`,
-        { codeName, fix, alternatives },
+        `The handoff note ${stored}; ${state}: ${message}`,
+        { codeName, fix, alternatives, details: { field: 'handoff', ...details } },
       );
     }
     sessionEnded = ended.success;
