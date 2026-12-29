@@ -1,5 +1,6 @@
 ---
-'@cleocode/cleo': patch
+id: studio-update-guard
+tasks: [T16475]
+kind: fix
+summary: Keep Studio running if an update removes its assets. Show restart instructions and identify the managed Studio server on self-update.
 ---
-
-Keep the Studio server alive when an update removes files it was serving. Affected requests return restart guidance, and self-update reports the running Studio process and restart command.
