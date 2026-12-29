@@ -945,6 +945,44 @@ type LeadHeads = NonNullable<
   Awaited<ReturnType<typeof import('./resume-lead.js').readLeadPrHeads>>
 >;
 
+// linkedCheckpointNote appends this blocker. Keep it verbatim even when the same head turns green.
+function checkpointCi(
+  saved: ResumeLeadCheckpoint | undefined,
+  heads: LeadHeads | null | undefined,
+): ResumeLeadView['prs']['targetCi'] {
+  if (!saved || 'kind' in saved) return;
+  const number = saved.prNumber;
+  const blocker = saved.blockers.at(-1);
+  const prior = (['pending', 'failure', 'none'] as const).find(
+    (s) => blocker === `PR #${number} CI: ${s}`,
+  );
+  if (!prior) return;
+  if (
+    !heads?.ci ||
+    heads.ci.unknown.includes(number) ||
+    !heads.nodes.some((row) => row.number === number && row.headRefOid === saved.revisionSha)
+  ) {
+    return {
+      number,
+      saved: prior,
+      live: 'unknown',
+      read: `gh pr view ${number} --json headRefOid,statusCheckRollup --jq '[.headRefOid, (.statusCheckRollup | length), (.statusCheckRollup | map([.name // .context, (if (.conclusion // "") != "" then .conclusion else .state // .status end)])[:100])]'`,
+    };
+  }
+  // latestChecks puts every observed head in exactly one bucket.
+  const { ci } = heads;
+  return {
+    number,
+    saved: prior,
+    live: ci.failed.includes(number)
+      ? 'failure'
+      : ci.pending.includes(number)
+        ? 'pending'
+        : 'success',
+    mergeClose: ci.mergeClose?.[number],
+  };
+}
+
 // Bind every page to the same checkout, repository and complete ordered listing.
 function headCursor(root: string, live: LeadHeads, offset: number) {
   const stamp = hash('sha256', JSON.stringify([root, live.id, live.nodes, offset]), 'base64url');
@@ -2746,6 +2784,7 @@ async function leadInputs(
         .all(),
     ),
     taskHolds: found.holds,
+    workNoteCheck: bindings.checkpoint?.workNoteCheck,
     newerRootRead: found.newerRootRead,
     labels: found.labels,
     provisional: found.provisional,
@@ -2786,13 +2825,15 @@ async function projectLeadSnapshot(
     unchecked || (observation.state === 'unknown' && observation.reason === 'unavailable')
       ? { check: 'AgentMBX' as const, ...observation }
       : observation;
+  const targetCi = checkpointCi(input.saved || undefined, live);
   const prCheck =
     live === undefined
-      ? { state: 'unchecked' as const, check: '--prs / prs=true' }
+      ? { state: 'unchecked' as const, check: '--prs / prs=true', targetCi }
       : live === null
-        ? { state: 'unavailable' as const }
+        ? { state: 'unavailable' as const, targetCi }
         : {
             state: 'live' as const,
+            targetCi,
             open: live.nodes.length,
             savedQueue: 'unknown' as ReturnType<typeof compareLeadQueue>,
             headsOmitted: true as true | undefined,
@@ -2875,6 +2916,7 @@ async function projectLeadSnapshot(
     // A HOLD or STOP outranks the saved action, whatever its evidence says.
     ...(holds && { holds: { ...holds } }),
     ...(taskHolds && holdFields(taskHolds, HOLD_CHECK_BRIEF)),
+    ...(input.workNoteCheck && { workNoteCheck: input.workNoteCheck }),
     // The saved action still shows when its evidence changed. Verify it before acting.
     // `partial`: a STOP or HOLD is out of sight, so the action cannot be current.
     handoffState: (holds ? 'held' : unseen || taskHolds?.unreadable ? 'partial' : undefined) as
@@ -3195,7 +3237,14 @@ async function projectLeadSnapshot(
     const verified = typed.success && !('kind' in typed.data);
     prCheck.savedQueue = compareLeadQueue(notes, live, verified ? continuation : undefined);
   }
-  const outdated = input.changes?.outdated;
+  const outdated =
+    input.changes?.outdated ??
+    (input.workNoteCheck?.readFirst && {
+      message: input.workNoteCheck.newer
+        ? 'A work note is newer than the saved action.'
+        : 'A work note may have changed in the same second as the saved action.',
+      fix: 'Review workNoteCheck and verify the saved action before acting.',
+    });
   if (outdated && typed.success && !holds) {
     result.handoffState = 'drifted';
     refuse({
@@ -3969,13 +4018,15 @@ async function fitHeldWork(
   if (liveLead) markLiveLead(all, leadDecidesLine(liveLead));
   const { crashedSessions, unknownHolders } = all;
   const fit = (source: LeadViewSource) => ({ source, floor: fitLeadView(source) });
-  const crashed = (rows: number) =>
-    fit({ ...uncut, ...previewHeldWork({ crashedSessions }, rows) });
+  const crashed = (rows: number, noteChars?: number) =>
+    fit({ ...uncut, ...previewHeldWork({ crashedSessions }, rows, noteChars) });
   let best = crashed(0);
   if (crashedSessions) {
     const bare = best.floor;
-    for (const rows of [5, 3, 1]) {
-      const page = crashed(rows);
+    // A long note gives way before the row that names its session (T16480).
+    const sizes: [rows: number, noteChars?: number][] = [[5], [3], [1], [1, 120], [1, 0]];
+    for (const [rows, noteChars] of sizes) {
+      const page = crashed(rows, noteChars);
       if (
         page.floor.savedNextAction === bare.savedNextAction &&
         page.floor.holds.length === bare.holds.length &&
@@ -4312,6 +4363,7 @@ async function leadResumeView(
               : saved.savedNextAction,
         }),
     ...read.labels,
+    ...(board.workNoteCheck && { workNoteCheck: board.workNoteCheck }),
     ...(board.newCheckpoint && { newCheckpoint: board.newCheckpoint }),
     ...(board.pendingQuestions && { pendingQuestions: board.pendingQuestions }),
     ...(read.reviewChildTasks && { reviewChildTasks: 'incomplete' as const }),
@@ -4399,6 +4451,7 @@ async function leadResumeView(
     ...(rootsWithoutNote.length > 0 && { rootsWithoutNote }),
     prs: {
       state: prCheck.state,
+      targetCi: checkpointCi(saved, live),
       ...(prCheck.state === 'live' && { open: prCheck.open, savedQueue: prCheck.savedQueue }),
       ...(!('kind' in saved) && saved.savedPrQueue && { savedPrQueue: saved.savedPrQueue }),
       ...(live && {
@@ -4508,6 +4561,17 @@ async function leadResumeView(
         ? expanded
         : undefined;
     };
+    const target = uncut.prs.targetCi;
+    if (target && !view.prs.targetCi && view.omitted?.some((row) => row.section === 'holds')) {
+      // The omission warning already says how to read the holds. Retire advice stays on the board.
+      const { budget: _, ...body } = view;
+      const { read: _lookup, ...targetCi } = target;
+      const statusReason = body.statusReason?.replace(
+        `Held by a STOP or HOLD note. ${resolveLeadHolds}`,
+        'Held.',
+      );
+      view = fit({ ...body, statusReason, prs: { ...body.prs, targetCi } }) ?? view;
+    }
     if (!handoff.success && read.headChanges && !superseded) {
       const { budget: _, ...body } = view;
       view = fit({ ...body, prs: { ...body.prs, headChanges: read.headChanges } }) ?? view;
@@ -5397,8 +5461,9 @@ function checkpointEvidence(
 }
 
 /**
- * Whether any session could have left work behind: a claim is held, or
- * one was closed as an orphan. When neither exists, recovery is never loaded (T15912).
+ * Whether any session could have left work behind: a claim is held, one was closed as
+ * an orphan, or an open one saved a note in an end it never finished (T16480). When none
+ * exists, recovery is never loaded (T15912).
  */
 function mayHoldWork(db: DatabaseSync): boolean {
   try {
@@ -5406,7 +5471,9 @@ function mayHoldWork(db: DatabaseSync): boolean {
       .prepare(
         `SELECT EXISTS (SELECT 1 FROM tasks_tasks WHERE claimed_by_session IS NOT NULL)
          OR EXISTS (SELECT 1 FROM tasks_sessions
-           WHERE status = 'ended' AND handoff_json GLOB '*"[oO][rR][pP][hH][aA][nN]":{*') AS found`,
+           WHERE status = 'ended' AND handoff_json GLOB '*"[oO][rR][pP][hH][aA][nN]":{*')
+         OR EXISTS (SELECT 1 FROM tasks_sessions s JOIN tasks_schema_meta m
+           ON m.key = 'session_end:' || s.id WHERE s.status = 'active') AS found`,
       )
       .get();
     return row?.['found'] !== 0;

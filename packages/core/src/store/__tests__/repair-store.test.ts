@@ -28,7 +28,7 @@ import { acquireLock } from '../lock.js';
 import { assertDoctorStoreIntegrity } from '../open-cleo-db.js';
 import { advanceStoreGeneration, readStoreGeneration } from '../recover-malformed-db.js';
 import { inspectStoreIntegrity, repairStore } from '../repair-store.js';
-import { assertRepairQuiescent, repairFileHash } from '../repair-store-files.js';
+import { assertRepairQuiescent, probeStoreHolders, repairFileHash } from '../repair-store-files.js';
 import { getNativeTasksDb, resetDbState } from '../sqlite.js';
 import { loadSqliteVecExtension } from '../sqlite-native.js';
 import {
@@ -327,6 +327,44 @@ it.each([
   } finally {
     pause.mockRestore();
     clock.mockRestore();
+    probe.mockRestore();
+  }
+});
+
+it('a possible Linux holder that cannot be inspected is a failed check, not an unseen writer (T16479)', async () => {
+  proc.enabled = true;
+  proc.comm = 'node';
+  proc.code = 'EACCES';
+  proc.stage = 'directory';
+  proc.statPath = env.tempDir;
+  Object.defineProperty(process, 'platform', { value: 'linux' });
+  const clock = vi.spyOn(Date, 'now').mockReturnValueOnce(0).mockReturnValue(15_000);
+  try {
+    expect(await probeStoreHolders(live)).toMatchObject({
+      state: 'unknown',
+      reason: expect.stringContaining('possible store holder pid 424242 (node)'),
+    });
+  } finally {
+    clock.mockRestore();
+  }
+});
+
+it('a failed exclusive open on Windows is a failed check, not an unseen writer (T16479)', async () => {
+  Object.defineProperty(process, 'platform', { value: 'win32' });
+  const probe = vi.spyOn(await import('node:child_process'), 'spawnSync').mockReturnValue({
+    pid: 424243,
+    output: [null, '', 'in use'],
+    stdout: '',
+    stderr: 'in use',
+    status: 1,
+    signal: null,
+  });
+  try {
+    expect(await probeStoreHolders(live)).toEqual({
+      state: 'unknown',
+      reason: 'Cannot exclusively open the store: in use',
+    });
+  } finally {
     probe.mockRestore();
   }
 });

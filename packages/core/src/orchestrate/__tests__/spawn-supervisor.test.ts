@@ -620,6 +620,47 @@ describe('orchestrateSpawn — worktree lock safety (T12506 review)', () => {
     expect(releaseWorktreeTaskLockMock).not.toHaveBeenCalled();
   });
 
+  it('writes the MCP profile into the worktree for both harnesses, whoever starts the worker (T15081)', async () => {
+    reset();
+    spawnWorktreeMock.mockResolvedValue(wtResult());
+    const accessor = stubAccessor() as { loadSingleTask: ReturnType<typeof vi.fn> };
+    const task = await accessor.loadSingleTask();
+    accessor.loadSingleTask.mockResolvedValue({ ...task, labels: ['mcp:playwright'] });
+    getTaskAccessorMock.mockResolvedValue(accessor);
+    const applied = { servers: ['mbx', 'playwright'], missing: [], applied: true };
+    const prepare = vi.fn(async (harness: string) => {
+      if (harness === 'codex') throw new Error('disk full');
+      return applied;
+    });
+    const spawn = (noWorktree: boolean) =>
+      orchestrateSpawn(
+        'T9999',
+        ...([undefined, undefined, undefined, noWorktree] as const),
+        ...([undefined, undefined, undefined, undefined, undefined] as const),
+        ...([undefined, undefined, undefined, undefined, undefined] as const),
+        prepare,
+      );
+    const result = await spawn(false);
+    const servers = ['mbx', 'playwright'];
+    expect(prepare.mock.calls).toEqual([
+      ['claude-code', '/tmp/wt/T9999', servers],
+      ['codex', '/tmp/wt/T9999', servers],
+    ]);
+    // A profile that cannot be written is said, and the worker still starts.
+    expect(result).toMatchObject({
+      success: true,
+      data: {
+        worktreeMcp: {
+          'claude-code': applied,
+          codex: { applied: false, warning: expect.stringContaining('disk full') },
+        },
+      },
+    });
+    prepare.mockClear();
+    expect((await spawn(true)).success).toBe(true);
+    expect(prepare).not.toHaveBeenCalled();
+  });
+
   it('--resume takes the lock, never unlocks git, never destroys on timeout (item 2c)', async () => {
     reset();
     existsSyncMock.mockReturnValue(true);

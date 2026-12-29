@@ -322,6 +322,7 @@ jobs:
               # when a package test starts depending on a script not listed here.
               - 'scripts/__tests__/release-run.test.mjs'
               - 'scripts/bench/hot-commands.mjs'
+              - 'scripts/bench/memory-evidence.json'
               - 'scripts/ci-affected-test-projects.mjs'
               - 'scripts/compare-fingerprints.mjs'
               - 'scripts/fingerprint-store.mjs'
@@ -2498,6 +2499,31 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: node scripts/ci-flaky-quarantine.mjs budget
 
+  # T16537: the full macOS suite a release needs starts here, on the joint
+  # branch, so that it is done before the tag. Nothing waits for it, and none
+  # starts while a run already speaks for this commit: a green one of the last
+  # 24 hours, one that still runs, or a red one on this very commit. Advisory in
+  # the `ci` job: a lost start must not turn the merge bar red.
+  macos-suite-start:
+    name: Start the full macOS suite of a joint branch
+    needs: [ unit-tests ]
+    if: github.event_name == 'pull_request' && startsWith(github.head_ref, 'train/') && github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      actions: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+      - name: Find or start the run
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ github.token }}
+          HEAD_REF: ${{ github.head_ref }}
+        run: node scripts/macos-main-fresh.mjs --ref "$HEAD_REF"
+
   # T14257 (D11225): the core bundle budget (T11582 · R10-L3), moved out of
   # Build & Verify so a budget breach never reads as a failed build. Build-time
   # companion to check-core-tarball-size.mjs (release-tag time): asserts the
@@ -3166,6 +3192,7 @@ jobs:
       - build-macos
       - unit-tests
       - unit-tests-macos
+      - macos-suite-start
       - flaky-quarantine-budget
       - core-bundle-budget
       - scripts-tests
@@ -3217,6 +3244,7 @@ jobs:
           # T14257 (D11225): the two budget jobs are main health, never a
           # required result: a breach warns here and stays red on its own job.
           ADVISORY_JOBS='forge-ts-check
+          macos-suite-start
           flaky-quarantine-budget
           core-bundle-budget'
           names_with() {   # names_with <result>

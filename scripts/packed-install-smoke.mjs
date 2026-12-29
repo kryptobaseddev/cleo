@@ -951,6 +951,44 @@ export async function verifyPackedSchemas(app, env, options = {}) {
 }
 
 /**
+ * Require that an installed `cleo init` found every packaged file it read (T16481).
+ * Init reports such a miss only as a warning and exits 0.
+ * @param {string} output - The init envelope.
+ * @returns {{created: number, warnings: string[]}} What init reported.
+ */
+export function assertPackedInit(output) {
+  const { success, data } = JSON.parse(output);
+  const warnings = data?.warnings ?? [];
+  const missing = warnings.filter((warning) =>
+    /ENOENT.*node_modules|\b(?:package|templates) not found\b/s.test(warning),
+  );
+  if (missing.length > 0)
+    throw new Error(`Installed cleo init misses packaged files: ${missing.join('; ')}`);
+  // On a fresh home the seed runs, so its line proves that the check saw it.
+  if (!success || !data?.created?.some((line) => line.startsWith('models-catalog: seeded')))
+    throw new Error('Installed cleo init did not seed the models catalog.');
+  return { created: data.created.length, warnings };
+}
+
+/**
+ * Run the installed `cleo init` in a project and home of its own.
+ * @param {string} app - Fresh npm installation containing the CLI.
+ * @param {string} root - Owned evidence directory.
+ * @param {object} [options] - Bounded process capture options.
+ * @returns {Promise<{created: number, warnings: string[]}>} What init reported.
+ */
+export async function verifyPackedInit(app, root, options = {}) {
+  const env = packedEnvironment(join(root, 'init'));
+  const output = await runPackedCommand(
+    process.execPath,
+    [join(app, 'node_modules', '.bin', 'cleo'), 'init', '--name', 'packed-init'],
+    { cwd: env.CLEO_ROOT, env, timeout: 120_000, ...options },
+  );
+  writeFileSync(join(root, 'init.json'), output);
+  return assertPackedInit(output);
+}
+
+/**
  * Select Claude Code through the installed CLI dependency graph in a plain project.
  * The executable fixture is only an availability marker; no provider is launched.
  * @param {string} app - Fresh npm installation containing the CLI.
@@ -1760,6 +1798,7 @@ async function main({
     coverage: {
       cliVersion: 'not-assessed',
       git: 'not-assessed',
+      init: 'not-assessed',
       studio: 'not-assessed',
       embedding: 'not-assessed',
       providers: 'not-assessed',
@@ -1910,6 +1949,9 @@ async function main({
       save();
       manifest.git = await verifyPackedGit(app, root, env, { systemdControl });
       manifest.coverage.git = 'verified-installed-version-and-initialization';
+      save();
+      manifest.init = await verifyPackedInit(app, root, { systemdControl });
+      manifest.coverage.init = 'verified-packaged-files-read';
       save();
     }
     const binary = join(app, 'node_modules', '.bin', 'cleo');

@@ -126,6 +126,15 @@ export const RETIRED_FLAG_GUIDANCE: ReadonlyMap<string, ReadonlyMap<string, stri
       ],
     ]),
   ],
+  [
+    'safestop',
+    new Map([
+      [
+        '--commit',
+        '--commit was removed: it did nothing. Commit the files you changed with git first, then run `cleo safestop` without it.',
+      ],
+    ]),
+  ],
 ]);
 
 /**
@@ -679,6 +688,45 @@ function isBooleanAlias(schema: Record<string, ArgDef>, letter: string | undefin
     if (Array.isArray(alias) && alias.includes(letter)) return true;
   }
   return false;
+}
+
+/**
+ * A required positional argument is missing (T16410). Carries citty's own error
+ * identity (`CLIError` / `EARG`) and wording, so the CLI runner answers it with
+ * the same envelope as an argument citty checks itself.
+ *
+ * @task T16410
+ */
+export class MissingArgumentError extends Error {
+  /** citty's code for an argument error. */
+  readonly code = 'EARG';
+
+  /** @param argument - The argument's name in the command's `args:` schema. */
+  constructor(argument: string) {
+    super(`Missing required positional argument: ${argument.toUpperCase()}`);
+    this.name = 'CLIError';
+  }
+}
+
+/**
+ * Refuse a call that leaves out a positional the command cannot run without.
+ *
+ * Declare such an argument `required: true` where possible: citty then refuses
+ * the call. Use this guard only where citty's check comes too early: the
+ * argument is not needed in every mode (`add --params`, `schema --list`), or it
+ * may arrive in flag form (`verify --taskId=T1`), which is bound after citty's
+ * check. Never print the help and return: that exits 0, and the caller takes it
+ * for success.
+ *
+ * @param value - The parsed argument.
+ * @param argument - Its name in the command's `args:` schema.
+ *
+ * @throws {MissingArgumentError} when the value is absent or empty.
+ *
+ * @task T16410
+ */
+export function assertArgument(value: unknown, argument: string): asserts value {
+  if (!value) throw new MissingArgumentError(argument);
 }
 
 /**

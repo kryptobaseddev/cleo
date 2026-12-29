@@ -68,6 +68,7 @@ import type {
   LeadMode,
   SpawnResult,
   SpawnWorkerSession,
+  WorkerMcpReport,
   WorktreeHook,
 } from '@cleocode/contracts';
 import {
@@ -641,6 +642,35 @@ export function workerMcpServers(labels: readonly string[] | undefined): string[
     .map((label) => label.slice(WORKER_MCP_LABEL_PREFIX.length).trim())
     .filter((name) => name.length > 0);
   return [...new Set([...DEFAULT_WORKER_MCP_SERVERS, ...extra])];
+}
+
+/** Harnesses that read a server selection from the worktree they run in (T15081). */
+const WORKTREE_MCP_HARNESSES = ['claude-code', 'codex'] as const;
+
+/**
+ * Write the task's MCP profile into a worktree `cleo orchestrate spawn` made (T15081). That
+ * verb starts nothing itself: Orca, a harness or a person starts the worker there, so the
+ * profile is written for each harness that reads one. A failure is reported, never thrown.
+ */
+async function writeWorktreeMcp(
+  prepare: NonNullable<OrcaRoutingAdapter['prepareWorkerMcp']>,
+  worktreePath: string,
+  labels: readonly string[] | undefined,
+): Promise<Record<string, WorkerMcpReport>> {
+  const reports: Record<string, WorkerMcpReport> = {};
+  for (const harness of WORKTREE_MCP_HARNESSES) {
+    try {
+      reports[harness] = await prepare(harness, worktreePath, workerMcpServers(labels));
+    } catch (err) {
+      reports[harness] = {
+        servers: [],
+        missing: [],
+        applied: false,
+        warning: `MCP profile not written, the worker loads every configured server: ${err instanceof Error ? err.message : String(err)}`,
+      };
+    }
+  }
+  return reports;
 }
 
 /**
@@ -2144,6 +2174,8 @@ export async function orchestrateSpawn(
   localOnly?: boolean,
   /** T14775 AC3 — why the worker stays local (at least 10 characters). */
   localOnlyReason?: string,
+  /** T15081 — writes the task's MCP profile into the worktree; injected, as only adapters know the formats. */
+  prepareWorkerMcp?: OrcaRoutingAdapter['prepareWorkerMcp'],
 ): Promise<EngineResult> {
   if (!taskId) {
     return engineError('E_INVALID_INPUT', 'taskId is required');
@@ -2702,6 +2734,14 @@ export async function orchestrateSpawn(
     spawnLogger.info({ taskId, step: 'compose-prompt' }, 'generating spawn prompt');
     // T14869: the worker's calls from its worktree resolve its own session.
     if (worktreePath) await bindSpawnWorktree(worktreePath, activeSessionId, root);
+    const worktreeMcp =
+      worktreePath && prepareWorkerMcp
+        ? await writeWorktreeMcp(
+            prepareWorkerMcp,
+            worktreePath,
+            (await accessor.loadSingleTask(taskId))?.labels,
+          )
+        : undefined;
     // T14775 AC3: the opt-out from publishing is audited, never silent.
     if (localOnlyCheck.localOnly)
       recordLocalOnlySpawn(root, {
@@ -2841,6 +2881,7 @@ export async function orchestrateSpawn(
         worktreeCwd: worktreeAdapterResult?.cwd ?? null,
         // T13524 — whether dependencies were installed, and what to run if not.
         install: sdkWorktreeResult?.install ?? null,
+        ...(worktreeMcp ? { worktreeMcp } : {}),
         spawnContext: {
           taskId: payload.taskId,
           protocol: payload.meta.protocol,

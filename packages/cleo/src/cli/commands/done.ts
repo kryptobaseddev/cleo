@@ -141,6 +141,9 @@ async function fromMergeCommand(args: Record<string, unknown>, projectRoot: stri
     force: true,
     ...(prNumber !== null ? { prNumbers: [prNumber] } : {}),
     ...(refreshChild ? { waitForLockMs: mergeClose.MERGE_REFRESH_LOCK_WAIT_MS } : {}),
+    ...(refreshChild && process.env['CLEO_MERGE_REFRESH_TOKEN']
+      ? { refreshToken: process.env['CLEO_MERGE_REFRESH_TOKEN'] }
+      : {}),
     ...(typeof args.since === 'string' ? { since: args.since } : {}),
     ...(args['dry-run'] === true ? { dryRun: true } : {}),
   });

@@ -25,12 +25,14 @@ import {
   useResumeProject,
 } from './helpers/resume-board.js';
 import {
+  ambiguousTargets,
   continuation,
   expectDrifted,
   head,
   liveMailbox,
   note,
   pr,
+  prDirections,
   previews,
   queue,
   read,
@@ -38,6 +40,7 @@ import {
   saved,
   shortened,
   stamp,
+  taskDirections,
 } from './helpers/resume-lead-evidence.js';
 
 useResumeProject();
@@ -1064,11 +1067,25 @@ describe('project anchors beyond recent sessions', () => {
         expect((await read()).roots[0]).toMatchObject({ total: 1, note: 'Historical' });
       });
 
+      it('T16453 recovers task identifiers unchanged on task-only checkpoints', async () => {
+        const { updateTask } = await import('../../tasks/update.js');
+        for (const notes of taskDirections) {
+          await updateTask({ taskId: 'T9001', checkpointTask: 'T9005', notes }, root);
+          expect((await read()).handoff).toMatchObject({
+            success: true,
+            data: { savedNextAction: notes },
+          });
+        }
+      });
+
       it('T15589 refuses an explicit PR action on a task-only checkpoint', async () => {
         const { updateTask } = await import('../../tasks/update.js');
         for (const notes of [
+          ...ambiguousTargets,
+          ...prDirections,
           'Ship #430',
           'gh pr close 43',
+          'gh pr merge --squash 431 checks on host1',
           'merge PR431',
           'merge 431',
           'view 431',
@@ -1329,14 +1346,17 @@ describe('project anchors beyond recent sessions', () => {
         expect(Buffer.byteLength(JSON.stringify(page))).toBeLessThanOrEqual(8192);
     });
 
-    it('T15799 separates legacy version and path context from a local PR action', async () => {
+    it('T15799 isolates a legacy version path and preserves valid instructions intact', async () => {
       queue(pr);
       const action = 'Review PR #430.';
       for (const context of ['Watch v1/example.', 'Watch v1.', '5 open items on T4009.']) {
         continuation({ savedNextAction: context + ' ' + action });
         expect((await read()).handoff).toMatchObject({
           success: true,
-          data: { ...saved, savedNextAction: action, historicalContext: context },
+          data:
+            context !== 'Watch v1.'
+              ? { ...saved, savedNextAction: action, historicalContext: context }
+              : { ...saved, savedNextAction: context + ' ' + action },
         });
       }
       continuation({ savedNextAction: action });
@@ -1345,6 +1365,7 @@ describe('project anchors beyond recent sessions', () => {
         data: { ...saved, savedNextAction: action },
       });
       for (const text of [
+        ...ambiguousTargets,
         'Review PR #431.',
         'Watch v1/example. Review PR #431.',
         'Watch v1/example. Review PR #430. Merge #431.',
@@ -1362,7 +1383,7 @@ describe('project anchors beyond recent sessions', () => {
         'Watch v1/example. Review PR #430 and 431.',
       ]) {
         continuation({ savedNextAction: text });
-        expect((await refused()).roots[0]?.note).toContain(text);
+        expect((await refused()).roots[0]?.note).toContain(JSON.stringify(text));
       }
     });
 
@@ -1395,13 +1416,26 @@ describe('project anchors beyond recent sessions', () => {
       expect(budget.limitBytes).toBeLessThanOrEqual(8192);
     });
 
-    it('T15589 keeps exact historical context when unrelated numbers disqualify the action', async () => {
-      const action = 'Review PR #430 at 320 and 390 pixels per T4009';
+    it('T16453 recovers the full instruction with task, host and job identifiers', async () => {
+      queue(pr);
+      for (const action of [...taskDirections, ...prDirections]) {
+        continuation({ savedNextAction: action });
+        const board = await read();
+        expect(board.handoff).toMatchObject({
+          success: true,
+          data: { savedNextAction: action, blockers: saved.blockers },
+        });
+        expect(board.leadTransfer.authorized).toBe(false);
+      }
+    });
+
+    it('T15589 keeps the historical text and identifies a conflicting reference beside counts', async () => {
+      const action = 'Review PR #430 and #320 at 390 pixels per T4009';
       continuation({ savedNextAction: action });
       const board = await refused();
       expect(board.handoff).toMatchObject({
         error: {
-          message: expect.stringContaining('Unexpected number 320'),
+          message: expect.stringContaining('#320'),
           fix: expect.stringContaining('Name only PR #430'),
         },
       });
