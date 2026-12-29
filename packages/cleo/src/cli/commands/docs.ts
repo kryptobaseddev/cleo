@@ -1578,7 +1578,7 @@ const publishCommand = defineCommand({
     'slug-or-id': {
       type: 'positional',
       description:
-        'Slug, attachment id, or full sha256 hex of the doc to publish. Required for --target pr.',
+        'Slug for a generated file with revision and checksum, or attachment ID or SHA-256 for exact bytes. Required for --target pr.',
     },
     target: {
       type: 'string',
@@ -1713,6 +1713,7 @@ const publishCommand = defineCommand({
         ownerId: String(args.for),
         toPath: String(args.to),
         attachmentId: args.attachment ?? undefined,
+        ...(args['slug-or-id'] ? { slugOrId: String(args['slug-or-id']) } : {}),
         target: 'file',
         ...(dryRun ? { dryRun: true } : {}),
       });
