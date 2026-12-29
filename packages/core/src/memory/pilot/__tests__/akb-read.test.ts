@@ -3,12 +3,14 @@
  * (T16300). Synthetic stores in temporary folders only.
  *
  * @task T16300
+ * @task T16562
  * @epic T14723
  */
 
 import { spawnSync } from 'node:child_process';
 import {
   copyFileSync,
+  cpSync,
   existsSync,
   mkdirSync,
   mkdtempSync,
@@ -32,7 +34,10 @@ import type {
   MemoryCaller,
   MemoryRefusalCounts,
 } from '@cleocode/contracts/memory/akb-read.js';
-import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from 'vitest';
+import type { MemoryStoreScope } from '@cleocode/contracts/memory/backend.js';
+import { getDefaultCleoHome } from '@cleocode/paths';
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
+import { _resetDeviceIdCacheForTests } from '../../../llm/stable-device-id.js';
 import { _resetDualScopeDbCache } from '../../../store/dual-scope-db.js';
 import { exportMemoryToAkb } from '../akb-export.js';
 import { planAkbEntries } from '../akb-plan.js';
@@ -47,7 +52,14 @@ const during = vi.hoisted(() => ({
   digest: (): void => {},
   /** The origin that an export writes. */
   origin: (origin: MemoryExportOrigin): MemoryExportOrigin => origin,
+  /** The id that the machine gives. */
+  machine: (id: string | undefined): string | undefined => id,
 }));
+
+vi.mock('../../../sessions/background-jobs.js', async (importOriginal) => {
+  const original = await importOriginal<typeof import('../../../sessions/background-jobs.js')>();
+  return { ...original, localMachineId: () => during.machine('this-machine') };
+});
 
 vi.mock('../akb-proof.js', async (importOriginal) => {
   const original = await importOriginal<typeof import('../akb-proof.js')>();
@@ -260,6 +272,7 @@ afterEach(async () => {
   during.read = () => {};
   during.digest = () => {};
   during.origin = (origin) => origin;
+  during.machine = (id) => id;
   for (const memory of opened.splice(0)) await memory.close();
 });
 
@@ -710,5 +723,170 @@ describe('why there was no answer is counted for the host (T16557)', () => {
       'not current': 5,
       'unusable store': 1,
     });
+  }, 120_000);
+});
+
+describe('an export of the global store (T16562)', () => {
+  const GLOBAL: MemoryStoreScope = { scope: 'global' };
+  let home: string;
+  let store: string;
+  let file: string;
+  let refusals: MemoryRefusalCounts;
+
+  /** Go on in another CLEO home, as a process that starts there does. */
+  const moveTo = (folder: string): void => {
+    home = folder;
+    store = join(home, 'cleo.db');
+    file = join(home, 'akb-pilot', 'global.akb');
+    vi.stubEnv('CLEO_HOME', home);
+    _resetDeviceIdCacheForTests();
+  };
+  const newHome = (): void => {
+    moveTo(mkdtempSync(join(root, 'global-')));
+    cpSync(stores.paths.global, store);
+    for (const suffix of ['-wal', '-shm']) {
+      if (existsSync(stores.paths.global + suffix)) {
+        cpSync(stores.paths.global + suffix, store + suffix);
+      }
+    }
+  };
+  const put = (storePath = store) =>
+    exportMemoryToAkb({ backend: 'akb', storePath, scope: GLOBAL, file, device: DEVICE });
+  const ask = async (other: { storePath?: string; file?: string; device?: string } = {}) => {
+    const memory = await openCurrentMemoryExport({
+      backend: 'akb',
+      storePath: store,
+      scope: GLOBAL,
+      file,
+      device: DEVICE,
+      caller: () => PERSONAL,
+      refusals,
+      ...other,
+    });
+    opened.push(memory);
+    return memory;
+  };
+
+  beforeEach(() => {
+    refusals = {};
+    newHome();
+  });
+  afterEach(() => {
+    vi.stubEnv('CLEO_HOME', dirname(pilot));
+    _resetDeviceIdCacheForTests();
+  });
+
+  it('answers while it is current, not once it is stale, and again from a new export', async () => {
+    const { origin } = await put();
+    const id = readFileSync(join(home, 'device-id'), 'utf8');
+    expect(JSON.stringify(origin)).not.toContain(id);
+    const mine = String(stores.named.global.get('brain_decisions:current')?.key['id']);
+    const rows: MemoryCarriedRow[] = [];
+    exportMemoryTables(store, 'global', (row) => rows.push(row));
+    const { key } = entryOf(planAkbEntries(rows, GLOBAL).entries, 'brain_decisions', mine);
+    const memory = await ask();
+    expect((await memory.get(key))?.key).toBe(key);
+    expect(refusals).toEqual({});
+
+    change(store, `UPDATE brain_decisions SET decision = '${WORD} newer' WHERE id = '${mine}'`);
+    await isWithheld(memory.get(key));
+    await isWithheld(ask());
+    expect(refusals).toEqual({ 'not current': 2 });
+
+    expect((await put()).origin).toMatchObject({ store: origin.store, replaces: origin.source });
+    expect(readFileSync(join(home, 'device-id'), 'utf8')).toBe(id);
+    expect((await (await ask()).search(WORD)).map((hit) => hit.key)).toEqual([key]);
+    expect(refusals).toEqual({ 'not current': 2 });
+  }, 120_000);
+
+  it('gives nothing in another home or on another machine, though every file was copied', async () => {
+    await put();
+    const [first, theirs] = [home, file];
+    const memory = await ask();
+
+    const copy = join(root, 'copied-home');
+    cpSync(first, copy, { recursive: true, preserveTimestamps: true });
+    moveTo(copy);
+    await isWithheld(ask());
+    // Nor is the copied file replaced: it is the export of another store.
+    await expect(put()).rejects.toThrow('it is from another project or store');
+
+    newHome();
+    await put();
+    await isWithheld(ask({ file: theirs }));
+    await isWithheld(ask({ storePath: join(first, 'cleo.db') }));
+    // Theirs is not in the pilot's folder of this home, so it is copied to where it may be read.
+    copyFileSync(theirs, join(dirname(file), 'theirs.akb'));
+    await isWithheld(ask({ file: join(dirname(file), 'theirs.akb') }));
+
+    expect(refusals).toEqual({
+      'store of another home': 2,
+      'unusable file': 1,
+      'store not named': 1,
+    });
+
+    moveTo(first);
+    refusals = {};
+    during.machine = () => 'another-machine';
+    await isWithheld(ask());
+    await isWithheld(memory.search(WORD));
+    expect(refusals).toEqual({ 'store of another home': 1 });
+    during.machine = (id) => id;
+    expect(await ask()).toBeDefined();
+  }, 120_000);
+
+  it('gives nothing when the file or the home does not say which store it is, and makes no id', async () => {
+    // Not the global store of the home in use, so the export cannot name it.
+    const elsewhere = copyOf(stores.paths.global, PROJECTS.east);
+    expect((await put(elsewhere)).origin.store).toBeNull();
+    expect(existsSync(join(home, 'device-id'))).toBe(false);
+    await isWithheld(ask());
+    expect(existsSync(join(home, 'device-id'))).toBe(false);
+
+    // A file from before stores were named makes way for one that names it.
+    expect((await put()).origin.store).toMatch(/^[0-9a-f]{64}$/);
+    await isWithheld(ask({ storePath: elsewhere }));
+    const memory = await ask();
+    rmSync(join(home, 'device-id'));
+    await isWithheld(memory.search(WORD));
+    during.machine = () => undefined;
+    await isWithheld(ask());
+    expect(refusals).toEqual({ 'store not named': 4 });
+    expect(existsSync(join(home, 'device-id'))).toBe(false);
+  }, 120_000);
+
+  it('is checked like that of a project, and neither answers for the other', async () => {
+    await put();
+    await isWithheld(ask({ device: OTHER_DEVICE }));
+    const both = { backend: 'akb', device: DEVICE, refusals } as const;
+    const project = join(dirname(file), 'project.akb');
+    copyFileSync(sides.east.file, project);
+    await isWithheld(ask({ file: project }));
+    await isWithheld(ask({ file: project, storePath: sides.east.store }));
+    const caller = () => PERSONAL;
+    await isWithheld(
+      openCurrentMemoryExport({ ...both, storePath: store, scope: scopeOf('east'), file, caller }),
+    );
+    expect(refusals).toEqual({ 'file from elsewhere': 4 });
+    const outsider = await openCurrentMemoryExport({
+      ...both,
+      storePath: store,
+      scope: GLOBAL,
+      file,
+      caller: () => ({ audience: 'internal', history: false }),
+    });
+    opened.push(outsider);
+    const rows: MemoryCarriedRow[] = [];
+    exportMemoryTables(store, 'global', (row) => rows.push(row));
+    const closed = planAkbEntries(rows, GLOBAL).entries.find(({ audience, to }) => {
+      return audience === 'personal' && to === null;
+    });
+    if (!closed) throw new Error('the synthetic store lacks such a row');
+    expect(await outsider.get(closed.key)).toBeNull();
+    expect((await (await ask()).get(closed.key))?.key).toBe(closed.key);
+    await expect(ask({ storePath: join(getDefaultCleoHome(), 'cleo.db') })).rejects.toThrow(
+      'is in the default CLEO home',
+    );
+    expect(refusals).toEqual({ 'file from elsewhere': 4, 'not allowed here': 1 });
   }, 120_000);
 });

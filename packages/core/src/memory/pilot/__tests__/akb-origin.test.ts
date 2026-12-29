@@ -331,6 +331,7 @@ describe('a file that is there', () => {
       device,
       source: 'a'.repeat(64),
       rules,
+      store: null,
       replaces: null,
     });
   it.each([
@@ -741,12 +742,9 @@ describe('in a fresh process', () => {
         return [name, ino, mtimeNs, ctimeNs];
       });
 
-    // Until T16562 the reader refuses every global export as of another project, before it looks
-    // at the digest. So a global refusal is unspecific here: only `state` tells old from current.
-    const read = isProject ? 'answers' : 'E_MEMORY_EXPORT_WITHHELD';
-    const refusals = isProject ? {} : { 'store of another project': 1 };
     const on = { backend: 'akb', written: true, looked };
-    expect(askWith('akb')).toEqual({ ...on, read, refusals, state: 'current' });
+    const current = { ...on, read: 'answers', refusals: {}, state: 'current' };
+    expect(askWith('akb')).toEqual(current);
 
     const before = { files: contents(), stamps: stamps() };
     const off = 'The AKB memory pilot is off: brain.backend is sqlite.';
@@ -809,7 +807,7 @@ describe('in a fresh process', () => {
     expect(askWith('akb')).toEqual({
       ...on,
       read: 'E_MEMORY_EXPORT_WITHHELD',
-      refusals: isProject ? { 'not current': 1 } : refusals,
+      refusals: { 'not current': 1 },
       state: 'not current',
     });
 
@@ -842,7 +840,7 @@ describe('in a fresh process', () => {
 
     const second = await exportFrom(live, { scope });
     expect(second.origin.replaces).toBe(first.origin.source);
-    expect(askWith('akb')).toEqual({ ...on, read, refusals, state: 'current' });
+    expect(askWith('akb')).toEqual(current);
     const { plan } = sourceOf(live, scope);
     const entryOf = (table: string, id: string) =>
       plan.entries.find(({ row, id: key, kind }) => {

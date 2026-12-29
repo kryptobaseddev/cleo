@@ -84,7 +84,7 @@ const LABEL = '[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{1
 const DEVICE = new RegExp(`^${LABEL}$`);
 const ORIGIN = new RegExp(
   `^cleo:memory-export\\?scope=(shared:host|project:[a-p]{40})&device=(${LABEL})` +
-    '&source=([0-9a-f]{64})(?:&rules=([0-9a-f]{64}))?&replaces=([0-9a-f]{64}|none)$',
+    '&source=([0-9a-f]{64})(?:&rules=([0-9a-f]{64}))?(?:&store=([0-9a-f]{64}))?&replaces=([0-9a-f]{64}|none)$',
 );
 
 /**
@@ -114,6 +114,7 @@ export const isDeviceLabel = (label: string): boolean => DEVICE.test(label);
  * @param device - The caller's label for the device.
  * @param report - The snapshot.
  * @param replaces - The `source` of the export it replaces.
+ * @param store - Which global store it is, when that is known.
  * @returns The origin. Digests and the label only, nothing that a row says.
  * @task T16246
  */
@@ -122,6 +123,7 @@ export const memoryOrigin = (
   device: string,
   report: MemoryExportReport,
   replaces: string | null = null,
+  store: string | null = null,
 ): MemoryExportOrigin => ({
   scope: memorySpace(scope),
   device,
@@ -131,6 +133,7 @@ export const memoryOrigin = (
     ),
   ),
   rules: MEMORY_PLAN_RULES,
+  store,
   replaces,
 });
 
@@ -141,18 +144,25 @@ export const memoryOrigin = (
  * @returns The `ref` of the evidence.
  * @task T16246
  */
-export const originRef = ({ scope, device, source, rules, replaces }: MemoryExportOrigin): string =>
+export const originRef = ({
+  scope,
+  device,
+  source,
+  rules,
+  store,
+  replaces,
+}: MemoryExportOrigin): string =>
   `cleo:memory-export?scope=${scope}&device=${device}&source=${source}` +
-  `${rules === null ? '' : `&rules=${rules}`}&replaces=${replaces ?? 'none'}`;
+  `${rules === null ? '' : `&rules=${rules}`}${store === null ? '' : `&store=${store}`}&replaces=${replaces ?? 'none'}`;
 
 /** The origin that the stored evidence of a change names, if it names one and nothing else. */
 function originIn(evidence: string): MemoryExportOrigin | undefined {
   const items: Array<{ ref?: unknown }> = JSON.parse(evidence);
   const ref = String(items[0]?.ref);
-  const [, scope, device, source, rules = null, replaces] = ORIGIN.exec(ref) ?? [];
+  const [, scope, device, source, rules = null, store = null, replaces] = ORIGIN.exec(ref) ?? [];
   if (!scope || !device || !source || !replaces) return undefined;
   if (!isDeepStrictEqual(items, [{ type: 'system', ref }])) return undefined;
-  return { scope, device, source, rules, replaces: replaces === 'none' ? null : replaces };
+  return { scope, device, source, rules, store, replaces: replaces === 'none' ? null : replaces };
 }
 
 /**
@@ -176,7 +186,8 @@ export async function readMemoryOrigin(reader: AkbReader): Promise<MemoryExportO
 /**
  * Say how a file stands to a source, from what both hold and never from a path or a date.
  *
- * A check of content only. The device is taken from the file, so it is not compared, and
+ * A check of content only. The device and the global store are taken from the file, so they
+ * are not compared, but a file that names a store has no successor from another. And
  * who may be trusted with which store is for the one who reads for an answer to settle.
  *
  * @param file - The file's origin, from {@link readMemoryOrigin}.
@@ -194,7 +205,8 @@ export function memoryFileState(
   report: MemoryExportReport,
   latest?: MemoryExportOrigin,
 ): MemoryFileState {
-  const now = memoryOrigin(scope, file.device, report, file.source);
+  const store = file.store ?? latest?.store;
+  const now = memoryOrigin(scope, file.device, report, file.source, store);
   if (file.scope !== now.scope) return 'not current';
   if (file.source === now.source && file.rules === now.rules) return 'current';
   return latest && originRef(latest) === originRef(now) ? 'direct predecessor' : 'not current';
@@ -588,7 +600,8 @@ export async function proveMemoryAkb(
   } = await readHoldings(reader, (name, data) => judgeData(byName.get(name), data));
   const [firstEvidence = '[]'] = evidence.keys();
   const named = originIn(firstEvidence);
-  const wanted = origin ?? (named && memoryOrigin(scope, named.device, report, named.replaces));
+  const wanted =
+    origin ?? (named && memoryOrigin(scope, named.device, report, named.replaces, named.store));
   const ref = wanted && originRef(wanted);
   let strangers = 0;
   for (const [text, count] of evidence) {
