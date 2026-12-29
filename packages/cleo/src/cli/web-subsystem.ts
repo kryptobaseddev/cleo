@@ -26,6 +26,7 @@
  */
 
 import { execFileSync, spawn } from 'node:child_process';
+import { randomUUID } from 'node:crypto';
 import { existsSync, statSync } from 'node:fs';
 import { mkdir, open, readFile, rm, stat, writeFile } from 'node:fs/promises';
 import { dirname, join, resolve } from 'node:path';
@@ -33,6 +34,7 @@ import { fileURLToPath } from 'node:url';
 import type { SubsystemHealth, SubsystemState } from '@cleocode/contracts';
 import { ExitCode } from '@cleocode/contracts/exit-codes.js';
 import { CleoError, getCleoHome } from '@cleocode/core';
+import { pushWarning } from '@cleocode/core/output';
 import { defineSubsystem } from '@cleocode/runtime/daemon';
 
 // ---------------------------------------------------------------------------
@@ -53,6 +55,9 @@ const SIGTERM_GRACE_ITERATIONS = 60;
 
 /** Startup poll iterations at 500 ms each (15 s total). */
 const STARTUP_POLL_ITERATIONS = 30;
+
+/** How often a Studio that gives no answer is asked before it counts as unknown. */
+const HEALTH_ASKS = 3;
 
 // ---------------------------------------------------------------------------
 // Path helpers
@@ -178,6 +183,54 @@ export function getWebPaths(): {
 // ---------------------------------------------------------------------------
 
 /**
+ * The one origin Studio answers under. It refuses a request for any other host,
+ * and takes this for its own address when it checks where a write came from.
+ *
+ * @param host - Bind host.
+ * @param port - TCP port.
+ * @returns The origin, with an IPv6 address in brackets.
+ * @task T16144
+ */
+export function webOrigin(host: string, port: number): string {
+  return `http://${host.includes(':') ? `[${host}]` : host}:${port}`;
+}
+
+/**
+ * Refuses a bind host that stands for every address of this machine: Studio
+ * answers only under the address it was started with, and nobody opens that one.
+ *
+ * @param host - Bind host.
+ * @throws {CleoError} For `0.0.0.0`, `::` and their other spellings.
+ * @task T16144
+ */
+export function refuseWildcardHost(host: string): void {
+  const origin = webOrigin(host, WEB_DEFAULT_PORT);
+  const name = URL.canParse(origin) ? new URL(origin).hostname : host;
+  if (!['', '0.0.0.0', '[::]', '[::ffff:0:0]'].includes(name)) return;
+  throw new CleoError(
+    ExitCode.INVALID_INPUT,
+    `Studio cannot use the host "${host}": it stands for every address of this machine, and Studio answers under one only. Give the address you will open, such as --host 192.168.1.20.`,
+  );
+}
+
+/**
+ * The run value of the Studio that answers at `origin`. Only a started process
+ * knows the value it was given, so it tells our Studio from any other server.
+ *
+ * @param origin - Origin to ask.
+ * @returns The value, or undefined when no Studio answers.
+ */
+async function studioRun(origin: string): Promise<string | undefined> {
+  try {
+    const response = await fetch(`${origin}/api/health`, { signal: AbortSignal.timeout(2_000) });
+    const health = (await response.json()) as { run?: string } | null;
+    return response.ok ? health?.run : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+/**
  * Check whether a process is alive by sending signal 0.
  *
  * Returns `true` if the process exists and is not a zombie; `false` otherwise.
@@ -229,10 +282,59 @@ export async function getWebStatus(): Promise<{
       // Defaults are fine.
     }
 
-    return { running: true, pid, port, host, url: `http://${host}:${port}` };
+    return { running: true, pid, port, host, url: webOrigin(host, port) };
   } catch {
     return { running: false, pid: null, port: null, host: null, url: null };
   }
+}
+
+/**
+ * The Studio that this CLEO started and that still answers. A live PID alone
+ * does not show that: another program may have it by now (T16144).
+ *
+ * @returns Its status, or undefined.
+ * @task T16144
+ */
+export async function findRunningStudio(): Promise<
+  { pid: number; port: number; host: string; url: string } | undefined
+> {
+  for (let ask = 1; ; ask++) {
+    const { pid, port, host, url } = await getWebStatus();
+    if (pid === null || port === null || host === null || url === null) return undefined;
+    try {
+      const { run } = JSON.parse(await readFile(getWebPaths().configFile, 'utf-8')) as {
+        run?: string;
+      };
+      if (run === undefined) return undefined;
+      const answer = await studioRun(url);
+      if (answer === run) return { pid, port, host, url };
+      // Another value is another Studio. No value may be ours, busy or shutting down.
+      if (answer !== undefined || ask === HEALTH_ASKS) return undefined;
+    } catch {
+      return undefined;
+    }
+    await new Promise<void>((resolve) => setTimeout(resolve, 500));
+  }
+}
+
+/** How to look at a process and, when it is Studio, end it. A hanging Studio ignores SIGTERM. */
+function endByHandText(pid: number): string {
+  const [look, end] =
+    process.platform === 'win32'
+      ? [`tasklist /FI "PID eq ${pid}"`, `taskkill /PID ${pid} /F`]
+      : [`ps -p ${pid} -o args=`, `kill -9 ${pid}`];
+  return `To see what it is, run: ${look}. Only if it is Studio (it hangs, or is from before the last update), end it with: ${end}`;
+}
+
+/**
+ * What to do about a live PID that is not known to be Studio.
+ *
+ * @param pid - The PID in the PID file.
+ * @returns The text for the user.
+ * @task T16144
+ */
+export function unknownProcessText(pid: number): string {
+  return `Process ${pid} from web-server.pid is alive but does not answer as the Studio that CLEO started, so it was left alone. ${endByHandText(pid)}. Then, or if it is another program, run: cleo web start`;
 }
 
 // ---------------------------------------------------------------------------
@@ -300,7 +402,9 @@ export function createWebSubsystem(
   moduleUrl = import.meta.url,
 ): ReturnType<typeof defineSubsystem<WebSubsystemContext>> {
   const port = opts.port ?? WEB_DEFAULT_PORT;
-  const host = opts.host ?? WEB_DEFAULT_HOST;
+  const asked = opts.host ?? WEB_DEFAULT_HOST;
+  // One literal address: `localhost` may bind ::1 while a client tries 127.0.0.1 first.
+  const host = asked.toLowerCase() === 'localhost' ? WEB_DEFAULT_HOST : asked;
 
   // Closure-captured live context so healthProbe() can report state without
   // arguments (the Subsystem contract passes no args to healthProbe).
@@ -313,19 +417,20 @@ export function createWebSubsystem(
       const { pidFile, configFile, logFile, logDir } = getWebPaths();
 
       // Guard: do not start if already running.
-      const existing = await getWebStatus();
-      if (existing.running && existing.pid !== null) {
+      const existing = await findRunningStudio();
+      if (existing !== undefined) {
         // Reuse the live context — the server is already up.
         const ctx: WebSubsystemContext = {
           pid: existing.pid,
           pidFile,
           logFile,
-          port: existing.port ?? port,
-          host: existing.host ?? host,
+          port: existing.port,
+          host: existing.host,
         };
         live = ctx;
         return ctx;
       }
+      refuseWildcardHost(host);
 
       const resolvedStudioDir = resolveStudioDir(moduleUrl);
       const checkout = resolveStudioCheckout(moduleUrl);
@@ -339,12 +444,16 @@ export function createWebSubsystem(
       }
       const webIndexPath = join(studioDir, 'index.js');
 
-      // Ensure log directory and config file exist.
+      // A server that is alive but gives no sign (it hangs, or is from before the run value)
+      // may hold the port. Its files come back when this start fails, so its PID is not lost.
+      const { pid: silentPid } = await getWebStatus();
+      const silent =
+        silentPid !== null
+          ? await Promise.all([pidFile, configFile].map((file) => readFile(file).catch(() => '')))
+          : undefined;
+
+      const run = randomUUID();
       await mkdir(logDir, { recursive: true });
-      await writeFile(
-        configFile,
-        JSON.stringify({ port, host, startedAt: new Date().toISOString() }),
-      );
 
       // Build Studio if needed (dev-checkout only — the bundled path already has index.js).
       try {
@@ -377,10 +486,8 @@ export function createWebSubsystem(
           ...process.env,
           HOST: host,
           PORT: String(port),
-          // adapter-node otherwise assumes HTTPS and rejects local HTTP saves as cross-origin.
-          ...(!process.env['ORIGIN'] && ['127.0.0.1', 'localhost', '::1'].includes(host)
-            ? { ORIGIN: `http://${host === '::1' ? '[::1]' : host}:${port}` }
-            : {}),
+          ORIGIN: webOrigin(host, port),
+          CLEO_STUDIO_RUN: run,
           CLEO_ROOT: process.env['CLEO_ROOT'] ?? process.cwd(),
         },
         detached: true,
@@ -389,6 +496,12 @@ export function createWebSubsystem(
 
       // Detach from the parent process so the server survives terminal close.
       serverProcess.unref();
+
+      // Only now: until a new process runs, the config describes the old one (T16144).
+      await writeFile(
+        configFile,
+        JSON.stringify({ port, host, run, startedAt: new Date().toISOString() }),
+      );
 
       // Atomically write PID file.
       const pidFileTmp = `${pidFile}.tmp`;
@@ -399,31 +512,39 @@ export function createWebSubsystem(
 
       await logFileHandle.close();
 
-      // Poll for server readiness (up to 15 s).
+      const alive = (): boolean =>
+        serverProcess.exitCode === null && serverProcess.signalCode === null;
+
+      // Poll for server readiness (up to 15 s). Another server may hold the port and answer, so
+      // only the value given to this process counts (T16144).
       let started = false;
-      for (let i = 0; i < STARTUP_POLL_ITERATIONS; i++) {
-        try {
-          const response = await fetch(`http://${host}:${port}/api/health`);
-          if (response.ok) {
-            started = true;
-            break;
-          }
-        } catch {
-          // Not ready yet.
+      for (let i = 0; i < STARTUP_POLL_ITERATIONS && alive(); i++) {
+        if ((await studioRun(webOrigin(host, port))) === run && alive()) {
+          started = true;
+          break;
         }
         await new Promise<void>((resolve) => setTimeout(resolve, 500));
       }
 
       if (!started) {
+        const exited = !alive();
         // Best-effort kill the child so it doesn't become an orphan.
-        try {
-          process.kill(serverProcess.pid!, 'SIGTERM');
-        } catch {
-          /* ignore */
-        }
-        await rm(pidFile, { force: true });
-        throw new Error('Studio web server failed to start within 15 seconds');
+        serverProcess.kill('SIGTERM');
+        if (silent === undefined) await rm(pidFile, { force: true });
+        else await Promise.all([pidFile, configFile].map((f, i) => writeFile(f, silent[i] ?? '')));
+        throw new Error(
+          exited
+            ? `Studio stopped while it was starting. Another program may use port ${port}. Logs: ${logFile}`
+            : `Studio web server failed to start within 15 seconds. Logs: ${logFile}`,
+        );
       }
+
+      if (silentPid !== null)
+        pushWarning({
+          code: 'W_STUDIO_REPLACED',
+          message: `Process ${silentPid} was in web-server.pid, is alive and did not answer as the Studio that CLEO started. The file now names the new Studio, so cleo web stop does not reach process ${silentPid}. ${endByHandText(silentPid)}`,
+          severity: 'warn',
+        });
 
       const ctx: WebSubsystemContext = {
         pid: serverProcess.pid!,
@@ -456,7 +577,7 @@ export function createWebSubsystem(
         state,
         restart_count: 0,
         detail: alive
-          ? `url=http://${live.host}:${live.port} pid=${live.pid}`
+          ? `url=${webOrigin(live.host, live.port)} pid=${live.pid}`
           : `pid=${live.pid} exited`,
       };
     },
@@ -464,11 +585,16 @@ export function createWebSubsystem(
     async shutdown(context: WebSubsystemContext): Promise<void> {
       const { pidFile } = context;
 
+      const own = (await findRunningStudio())?.pid === context.pid;
+      // Asked after that: a Studio that was shutting down may be gone by now.
       if (!isWebProcessRunning(context.pid)) {
         await rm(pidFile, { force: true });
         live = undefined;
         return;
       }
+
+      // Never signal a process on the word of a PID file: another program may have the PID (T16144).
+      if (!own) throw new CleoError(ExitCode.GENERAL_ERROR, unknownProcessText(context.pid));
 
       // SIGTERM with grace period.
       try {
