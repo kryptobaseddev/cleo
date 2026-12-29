@@ -1,5 +1,48 @@
 # Changelog
 
+## [2026.12.25] (2026-12-29)
+
+### What is new
+
+- **A reopened task stays open on every computer.** A finished task that you opened again with `cleo update <id> --status pending` went back to done at the next sync, and proof recorded before the second completion was lost. The same happened to a finished epic that got a new or moved subtask, or was repaired by `cleo doctor type-matrix`. Now every computer takes the reopening.
+- **A sync conflict keeps the value that was not taken.** You can still choose it later, also after a cloud restore.
+- **A backup says what is missing.** When a database or a settings file could not be copied, the backup keeps the original error. `cleo restore backup --id <id>` and its `--dry-run` name each missing part and end with `E_RESTORE_PARTIAL`. A missing database stops the restore before anything changes. When only a settings file is missing, the database is restored and your present settings file stays.
+- **A busy computer no longer makes its agents look stale in Cleo Nexus.** The listener waits up to 10 seconds for the local mailbox list, tries again after a minute, and logs the real cause.
+- **A server started with `cleo run --class server` keeps running** when its agent moves on to another task or its claim runs out. It ends when its session ends, its task is closed, or another session takes the task, and the note says which.
+- **Tasks of a change that lands inside a joint branch close by themselves,** with their own verdicts and the green tests of the joint pull request. A green draft run no longer counts as the required test.
+
+### Before you install
+
+- **Update every computer of a project before you go on syncing it.** Until all of them run this release, reopen a finished task with `cleo restore task <id>`, not with `cleo update <id> --status pending`. Do the same for a finished parent before you add or move a task under it.
+- Run `cleo backup add` in each project. The backup is your way back.
+- Stop running agents on every computer.
+
+### Everyone
+
+- Install with `npm install -g @cleocode/cleo`, then run `cleo upgrade` once in every project. Then start your agents again, and restart a Cleo Nexus listener if you run one.
+- To bring back proof that a sync removed, on one computer: `cleo restore task <id>`, then `cleo cloud conflicts resolve <conflict> --keep theirs` for the newest conflict about the proof of that task, then complete it again, with every parent the restore reopened.
+- The earlier advice still applies: do not link a second computer to the same Cleo Nexus project yet, do not restore a project on a second computer while it has unsent changes, and do not sync a project with a very large backlog yet.
+
+### Known
+
+- `cleo safestop --handoff "<text>"` without `--reason` ends without an error but stores nothing. Write `cleo safestop --reason "<why>" --handoff "<text>"`. The next release corrects this.
+- A full resume overview of a lead with many instructions can be slightly larger than its limit of 8192 bytes. The next release corrects this too.
+- A backup does not yet hold the two history logs of the documents and the folder `.cleo/modernize`. Do not delete them.
+
+### Added
+
+- A remote run that fits into the time left starts before one that does not, and can state its time limit _(provenance: [T16321](https://github.com/kryptobaseddev/cleo/search?q=T16321&type=commits))_
+- A PR that lands inside a joint branch closes its tasks with its own verdicts and the joint PR's green CI, and a green draft run no longer counts as the required CI check. _(provenance: [T16335](https://github.com/kryptobaseddev/cleo/search?q=T16335&type=commits), [T16362](https://github.com/kryptobaseddev/cleo/search?q=T16362&type=commits))_
+
+### Fixed
+
+- Refuse incomplete store backups before changing the live store, Docs or configuration _(provenance: [T13755](https://github.com/kryptobaseddev/cleo/search?q=T13755&type=commits))_
+- A supervised server keeps running when its session claims another task or its claim lease expires, and a stop names what happened _(provenance: [T16320](https://github.com/kryptobaseddev/cleo/search?q=T16320&type=commits))_
+- A reopened task stays open after a sync, and its new evidence is kept _(provenance: [T16357](https://github.com/kryptobaseddev/cleo/search?q=T16357&type=commits))_
+- A killed test run no longer leaves start-race fixture processes running for hours, and the next run removes its sandbox. _(provenance: [T16384](https://github.com/kryptobaseddev/cleo/search?q=T16384&type=commits))_
+- The lead notice test accepts a notice that comes one command later, as on a busy runner. _(provenance: [T16393](https://github.com/kryptobaseddev/cleo/search?q=T16393&type=commits))_
+- The cloud listener waits up to 10 seconds for the local AgentMBX mailbox list instead of 3, tries again after a minute when that read fails, and logs the real cause (list-agents-timeout, list-agents-missing or list-agents-failed), so a busy computer no longer makes its agents look stale in Cleo Nexus. _(provenance: [T16395](https://github.com/kryptobaseddev/cleo/search?q=T16395&type=commits))_
+
 ## [2026.12.24] (2026-12-29)
 
 ### What is new
