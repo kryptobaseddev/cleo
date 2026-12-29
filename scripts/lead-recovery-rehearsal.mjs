@@ -3580,13 +3580,16 @@ const lanes = {
     ),
 };
 
-/** The scenarios each parallel CI job runs (T16424). `clean` and `crash` are scored together. */
+/**
+ * The scenarios each parallel CI job runs (T16424). `clean` and `crash` are scored together.
+ * Part 2 only reads what a lead is shown; a draft that changes such a read runs it (T16428).
+ */
 export const gateParts = [
-  ['clean', 'crash', 'restart', 'newcomer', 'crew', 'contention', 'takeover', 'cleared', 'quoted'],
-  ['moved', 'landed', 'dense', 'buried', 'outlived', 'upgraded', 'race', 'helper', 'controls'],
+  ['clean', 'crash', 'restart', 'newcomer', 'crew', 'contention', 'takeover', 'cleared', 'race'],
+  ['moved', 'landed', 'dense', 'buried', 'outlived', 'quoted', 'upgraded', 'crowd'],
   [
-    ...['unsaved', 'unsaved-bound', 'left-unsaved', 'left-saved', 'crowd', 'slots'],
-    ...['taken-new', 'taken-free', 'taken-old'],
+    ...['unsaved', 'unsaved-bound', 'left-unsaved', 'left-saved', 'slots', 'helper'],
+    ...['taken-new', 'taken-free', 'taken-old', 'controls'],
   ],
 ];
 const everyLane = Object.keys(lanes);

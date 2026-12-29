@@ -388,22 +388,28 @@ describe('T15656 — a red, skipped or missing Continuity Gate blocks the requir
   it('is a job of its own on the shared build', () => {
     expect(gate.if).toContain("needs.changes.outputs.code == 'true'");
     expect(gate.needs).toEqual(['changes', 'build']);
-    expect(gate['timeout-minutes']).toBe(20);
+    expect(gate['timeout-minutes']).toBe(30);
     expect(gate['continue-on-error']).toBeUndefined();
     const at = (text) => gate.steps.findIndex((step) => step.run?.includes(text));
     expect(at('build-output.tgz')).toBeGreaterThan(-1);
     expect(at('pnpm install --frozen-lockfile')).toBeGreaterThan(at('build-output.tgz'));
-    expect(gate.steps.at(-1).run).toBe(command + ' --part ${{ matrix.part }}');
-    expect(gate.steps.at(-1).if).toBeUndefined();
-    expect(gate.steps.at(-1)['continue-on-error']).toBeUndefined();
+    const run = gate.steps.find((step) => step.run?.startsWith(command));
+    expect(run.run).toBe(command + ' --part ${{ matrix.part }}');
+    expect(run.if).toBeUndefined();
+    expect(run['continue-on-error']).toBeUndefined();
     expect(ci.split(command)).toHaveLength(2);
   });
 
   it('runs every part, and is green only when all of them are (T16424)', () => {
+    const parts = JSON.stringify(gateParts.map((_, index) => index + 1)).replaceAll(',', ', ');
     expect(gate.strategy).toEqual({
       'fail-fast': false,
-      matrix: { part: gateParts.map((_, index) => index + 1) },
+      matrix: {
+        part: `\${{ fromJson(needs.changes.outputs.draft == 'true' && '[2]' || '${parts}') }}`,
+      },
     });
+    // What a draft that changes a read has to show (T16428).
+    for (const name of ['buried', 'dense', 'quoted']) expect(gateParts[1]).toContain(name);
     expect(verdict.name).toBe('Continuity Gate');
     expect(verdict.needs).toEqual(['changes', 'continuity-parts']);
     // The same reasons to skip as the parts, and no others: a part that never ran turns it red.
@@ -434,7 +440,9 @@ describe('T15656 — a red, skipped or missing Continuity Gate blocks the requir
     ['missing', undefined, code, 1],
     ['skipped on docs only', 'skipped', docs, 0],
     ['skipped on a version bump', 'skipped', { ...code, version_only: 'true' }, 0],
-    ['skipped on a draft', 'skipped', { ...code, draft: 'true' }, 0],
+    ['skipped on a draft', 'skipped', { ...code, draft: 'true', session_draft: 'false' }, 0],
+    ['skipped on a session draft', 'skipped', { ...code, draft: 'true', session_draft: 'true' }, 1],
+    ['failure on a session draft', 'failure', { ...code, draft: 'true', session_draft: 'true' }, 1],
   ])('aggregate: %s', (_what, result, outputs, expected) => {
     const root = mkdtempSync(path.join(tmpdir(), 'continuity-aggregate-'));
     try {
