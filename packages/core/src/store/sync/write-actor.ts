@@ -24,6 +24,7 @@
  */
 
 import { AsyncLocalStorage } from 'node:async_hooks';
+import type { TaskStatus } from '@cleocode/contracts';
 import type { LedgerActor } from '@cleocode/contracts/ledger';
 import { canonicalJson } from './sealer-values.js';
 
@@ -58,6 +59,32 @@ export function runWithWriteActor<T>(actor: LedgerActor, fn: () => T): T {
  */
 export function runWithWriteActorOp<T>(op: string, fn: () => T): T {
   return actorScope.run({ ...(actorScope.getStore() ?? {}), op }, fn);
+}
+
+/**
+ * Run `fn`, a write that takes tasks back to open work, under the name of the
+ * command that does that. A merge lets a task leave a terminal status only by
+ * such a name: under any other, every device puts the task back (T16357).
+ *
+ * Call it around the outermost transaction, since a frame's actor is read when
+ * that opens, and pass only tasks the write really reopens: naming a write that
+ * reopens nothing would let a stale `pending` pass as a reopen.
+ *
+ * @param from - The status each reopened task has now; when none is terminal,
+ *   the write keeps its own name.
+ * @param fn - The write.
+ * @returns What `fn` returned.
+ *
+ * @example
+ * ```ts
+ * await runAsReopen(doneAncestors.map((t) => t.status), () => accessor.transaction(write));
+ * ```
+ */
+export function runAsReopen<T>(from: readonly TaskStatus[], fn: () => T): T {
+  if (from.includes('done')) return runWithWriteActorOp('tasks.reopen', fn);
+  if (from.includes('cancelled')) return runWithWriteActorOp('tasks.restore', fn);
+  if (from.includes('archived')) return runWithWriteActorOp('tasks.unarchive', fn);
+  return fn();
 }
 
 /**

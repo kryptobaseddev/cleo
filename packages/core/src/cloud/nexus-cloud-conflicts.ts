@@ -93,8 +93,8 @@ export async function nexusCloudConflicts(
     ...conflictCounts(db, opts.stream),
     conflicts: rows.map((c) => {
       const d = conflictDetail(db, scope, c);
-      // `local` is shown per field (as mine), not as its own key.
-      const { local: _local, ...record } = c;
+      // Shown per field (as mine and theirs), not as their own keys.
+      const { local: _local, incoming: _incoming, ...record } = c;
       return {
         ...record,
         columns: [...c.columns],
