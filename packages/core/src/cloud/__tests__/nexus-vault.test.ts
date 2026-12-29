@@ -8385,12 +8385,16 @@ describe('sync enable push: the genesis checkpoint (T12343 S4-1b)', () => {
     });
 
     it('cleo sync disable on the first computer rules only there, not on the second (T16381)', async () => {
-      const { m: a, dbPath: aDb } = await journalMachine('a', { bare: true });
-      const { isSyncDisabledByOperator, markSyncDisabled } = await import(
+      const a = await syncingA();
+      const aDb = path.join(a.root, '.cleo', 'cleo.db');
+      const { disableSyncFlags, isSyncDisabledByOperator, markSyncDisabled } = await import(
         '../../store/sync/disable.js'
       );
-      await on(a, async () => markSyncDisabled(await storeOf(aDb), { reason: 'large backlog' }));
-      await on(a, () => pushNexusVault(vopts(a)));
+      await on(a, async () => {
+        const db = await storeOf(aDb);
+        markSyncDisabled(db, { reason: 'large backlog' });
+        disableSyncFlags(db);
+      });
       const { b, bDb, warnings } = await restoreJoin();
       expect(warnings.map((w) => w.code)).not.toContain('W_SYNC_HELD');
       expect(await on(b, async () => isSyncDisabledByOperator(await storeOf(bDb)))).toBe(false);
