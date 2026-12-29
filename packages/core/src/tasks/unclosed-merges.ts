@@ -19,7 +19,7 @@ export const MERGE_UNCLOSED_AFTER_MS = 15 * 60_000;
 /** PRs, and open tasks per PR, named in full. */
 const SHOWN = 3;
 
-/** The notice in full, and with only the newest PR for a crowded board. */
+/** The notice in full, and with only the first PR for a crowded board. */
 export interface UnclosedMerges {
   full: string;
   brief: string;
@@ -27,8 +27,9 @@ export interface UnclosedMerges {
 
 /**
  * Name the merged PRs that still have open tasks 15 minutes after the sweep first saw them.
- * A PR whose tasks were closed another way is left out; one the sweep never got to is named as
- * not judged, because nothing local says what became of its tasks.
+ * Only a PR with a task known to be open is named, newest first. One the sweep never judged is
+ * counted after them, because nothing local says what became of its tasks; the newest of those
+ * is named when no PR with an open task is known.
  *
  * @param projectRoot - Project root, or a linked worktree of it.
  * @param now - Current time in ms (tests).
@@ -69,19 +70,23 @@ export async function unclosedMerges(
       .filter((task) => !TERMINAL_TASK_STATUSES.has(task.status))
       .map((task) => task.id),
   );
+  const unjudged = due.filter((pr) => pr.tasks.length === 0);
   const named = due.flatMap(({ number, tasks }) => {
-    if (tasks.length === 0) return [{ number, text: `#${number} (not judged yet)` }];
     const left = tasks.filter((id) => open.has(id));
     if (left.length === 0) return [];
     const more = left.length > SHOWN ? ` and ${left.length - SHOWN} more` : '';
     return [{ number, text: `#${number} (${left.slice(0, SHOWN).join(', ')}${more})` }];
   });
-  const [newest] = named;
-  if (!newest) return null;
+  const first = named[0] ?? unjudged[0];
+  if (!first) return null;
   const say = (shown: number): string => {
-    const rest = named.length > shown ? ` and ${named.length - shown} more` : '';
     const list = named.slice(0, shown).map((pr) => pr.text);
-    return `W_MERGES_UNCLOSED: not closed 15 min after the merge: ${list.join(', ')}${rest}. Run cleo done --from-merge ${newest.number}`;
+    if (named.length > shown) list.push(`${named.length - shown} more`);
+    if (named.length === 0) {
+      list.push(`#${first.number} (not judged yet)`);
+      if (unjudged.length > 1) list.push(`${unjudged.length - 1} more not judged yet`);
+    } else if (unjudged.length > 0) list.push(`${unjudged.length} not judged yet`);
+    return `W_MERGES_UNCLOSED: not closed 15 min after the merge: ${list.join(', ')}. Run cleo done --from-merge ${first.number}`;
   };
   return { full: say(SHOWN), brief: say(1) };
 }

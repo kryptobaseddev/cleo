@@ -65,18 +65,33 @@ describe('unclosedMerges (T16543)', () => {
     expect(await unclosedMerges(env.tempDir, NOW)).toBeNull();
   });
 
-  it('names the newest first, says which was never judged, and counts the rest', async () => {
+  it('names the newest first and counts the rest', async () => {
     waiting({
+      8: { minutes: 95, tasks: ['T3'] },
       9: { minutes: 90, tasks: ['T1'] },
       10: { minutes: 80, tasks: ['T2'] },
       11: { minutes: 70, tasks: ['T1', 'T2', 'T3', 'T4'] },
-      12: { minutes: 60, tasks: [] },
     });
     const merges = await unclosedMerges(env.tempDir, NOW);
     expect(merges?.full).toContain(
-      '#12 (not judged yet), #11 (T1, T2, T3 and 1 more), #10 (T2) and 1 more. Run cleo done --from-merge 12',
+      ': #11 (T1, T2, T3 and 1 more), #10 (T2), #9 (T1), 1 more. Run cleo done --from-merge 11',
     );
-    expect(merges?.brief).toContain('#12 (not judged yet) and 3 more. Run');
+    expect(merges?.brief).toContain(': #11 (T1, T2, T3 and 1 more), 3 more. Run');
+  });
+
+  it('puts an old PR with an open task before newer ones no sweep judged', async () => {
+    const unjudged = { minutes: 60, tasks: [] };
+    waiting({ 9: { minutes: 90, tasks: ['T1'] }, 20: unjudged, 21: unjudged, 22: unjudged });
+    const line = ': #9 (T1), 3 not judged yet. Run cleo done --from-merge 9';
+    const merges = await unclosedMerges(env.tempDir, NOW);
+    expect(merges?.full).toContain(line);
+    expect(merges?.brief).toContain(line);
+
+    // With no open task known, the newest unjudged PR is the one to look at.
+    waiting({ 9: { minutes: 90, tasks: ['T9'] }, 20: unjudged, 21: unjudged, 22: unjudged });
+    expect((await unclosedMerges(env.tempDir, NOW))?.brief).toContain(
+      ': #22 (not judged yet), 2 more not judged yet. Run cleo done --from-merge 22',
+    );
   });
 
   it('is silent without a sweep, with a damaged file and with the old number list', async () => {

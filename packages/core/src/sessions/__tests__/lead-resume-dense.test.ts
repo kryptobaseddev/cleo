@@ -614,7 +614,20 @@ it('counts the worktrees CLEO removed, however full the board is, and displaces 
   }
 });
 
-it('names a merged PR whose tasks are still open and displaces no hold (T16543)', async () => {
+it('names a merged PR whose tasks are still open and displaces no hold and no goal (T16543)', async () => {
+  const goal = {
+    goal: 'release',
+    runId: 'dense',
+    status: 'running',
+    proven: 1,
+    total: 2,
+    counts: { pass: 1, fail: 1 },
+    updatedAt: 123,
+    read: 'cleo goal status',
+  } as const;
+  const runtime = await import('../../goal/runtime.js');
+  vi.spyOn(runtime, 'readResumeGoal').mockResolvedValue(goal);
+  await mkdir(join(root, '.cleo', 'goals'), { recursive: true });
   const file = join(root, '.cleo', 'merge-sweep.json');
   const firstAt = new Date(Date.now() - 20 * 60_000).toISOString();
   for (const size of [40, 12_000]) {
@@ -628,8 +641,11 @@ it('names a merged PR whose tasks are still open and displaces no hold (T16543)'
       JSON.stringify({ waiting: { 330: { firstAt, lines: [{ taskId: 'T8', acs: ['AC1'] }] } } }),
     );
     const page = await board();
-    if (size === 40)
+    if (size === 40) {
       expect(page.unclosedMerges).toContain('#330 (T8). Run cleo done --from-merge 330');
+      expect(page.goal).toEqual(goal);
+    }
+    expect(page.goal).toEqual(before.goal);
     expect(page.handoff).toEqual(before.handoff);
     expect(page.standingHolds).toEqual(before.standingHolds);
     expect(bytes(page)).toBeLessThanOrEqual(8192);
