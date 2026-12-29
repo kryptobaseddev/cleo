@@ -98,8 +98,9 @@ import { encText, remapCapture, remapPending } from './remap.js';
 import { activeReplica } from './replica.js';
 import { compressFieldHlcs, nextFhlc, type RowMetaRow, upsertRowMeta } from './row-meta.js';
 import { hasTable, isAnnouncedOldUid, isAnnouncedRekey } from './schema.js';
-import { canonicalJson, decodeEnc, sharedValue, type WireValue } from './sealer-values.js';
+import { canonicalJson, decodeEnc, type WireValue } from './sealer-values.js';
 import { snapshotRowUndo, undoEnabled } from './sequencing.js';
+import { sharedValue } from './strip-values.js';
 import { markSuspect } from './structural.js';
 import { canonicalStoreTimestamp, timestampColumns } from './timestamps.js';
 

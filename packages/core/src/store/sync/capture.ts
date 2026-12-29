@@ -65,7 +65,7 @@ import {
   streamStarted,
   syncSchemaPending,
 } from './schema.js';
-import { type StripRules, stripRulesOf } from './sealer-values.js';
+import { type StripRules, stripRulesOf } from './strip-values.js';
 import {
   canonicalizeStoreTimestamps,
   settledTimestampCanon,

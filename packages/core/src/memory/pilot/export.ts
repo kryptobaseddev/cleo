@@ -38,7 +38,7 @@ import type {
 import { CleoError } from '../../errors.js';
 import { combineDigests, rowDigest } from '../../store/migration-safety.js';
 import { openCleoDbSnapshot } from '../../store/open-cleo-db.js';
-import { sharedValue, stripRulesOf } from '../../store/sync/sealer-values.js';
+import { sharedValue, stripRulesOf } from '../../store/sync/strip-values.js';
 import { classifyTable, getTableRegistry } from '../../store/table-classification.js';
 import { memoryRowStays, memoryTablePlan } from './table-plan.js';
 

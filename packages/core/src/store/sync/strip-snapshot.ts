@@ -15,7 +15,7 @@ import { openNativeDatabase } from '../sqlite-native.js';
 import { getTableRegistry } from '../table-classification.js';
 import { hasTable } from './schema.js';
 import { chashBaselineSnapshot, rebaselineChash } from './sealer.js';
-import { sharedOp, sharedValue, stripRulesOf } from './sealer-values.js';
+import { sharedOp, sharedValue, stripRulesOf } from './strip-values.js';
 
 const q = (name: string): string => `"${name.replaceAll('"', '""')}"`;
 
@@ -34,9 +34,13 @@ function rewriteColumn(
   const where = at.key.map((k) => `${q(k)} = ?`).join(' AND ');
   // Only the keys are held: the rows change while they are walked.
   const keys = db
-    .prepare(`SELECT ${at.key.map((k) => `${q(k)} AS ${q(k)}`).join(', ')} FROM ${t} WHERE ${c} IS NOT NULL`)
+    .prepare(
+      `SELECT ${at.key.map((k) => `${q(k)} AS ${q(k)}`).join(', ')} FROM ${t} WHERE ${c} IS NOT NULL`,
+    )
     .all() as Array<Record<string, SQLInputValue>>;
-  const read = db.prepare(`SELECT ${c} AS v${by ? `, ${q(by)} AS t` : ''} FROM ${t} WHERE ${where}`);
+  const read = db.prepare(
+    `SELECT ${c} AS v${by ? `, ${q(by)} AS t` : ''} FROM ${t} WHERE ${where}`,
+  );
   const put = db.prepare(`UPDATE ${t} SET ${c} = ? WHERE ${where}`);
   let changed = 0;
   for (const row of keys) {

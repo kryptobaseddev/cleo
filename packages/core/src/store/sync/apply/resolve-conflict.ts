@@ -36,7 +36,7 @@ import { encodeHlc, genesisHlc, maxHlc, parseHlc, tick } from '../hlc.js';
 import { applyOp } from '../merge/engine.js';
 import { mergeGroupsOf, mergeSpecFor } from '../merge/rules.js';
 import { activeReplica } from '../replica.js';
-import { localizedValue, sharedValue } from '../sealer-values.js';
+import { localizedValue, sharedValue } from '../strip-values.js';
 import { loadRowState } from './applier.js';
 import { resolveRef } from './refs.js';
 import { createApplyWriteApi } from './write-api.js';

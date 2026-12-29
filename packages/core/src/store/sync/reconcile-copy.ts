@@ -72,7 +72,8 @@ import { genesisColumn, genesisPhys } from './repair.js';
 import { activeReplica, RECONCILE_DUE_KEY, reconcileDue } from './replica.js';
 import { fieldHlcsOf, type RowMetaFull, type RowMetaRow, readRowMetaFull } from './row-meta.js';
 import { hasTable } from './schema.js';
-import { canonicalJson, localizedValue, sharedValue } from './sealer-values.js';
+import { canonicalJson } from './sealer-values.js';
+import { localizedValue, sharedValue } from './strip-values.js';
 
 /** Options for {@link reconcileCopy}. */
 export interface ReconcileCopyOptions {

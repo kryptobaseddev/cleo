@@ -49,7 +49,7 @@ import { ROW_IDENTITY, syncedRowsWhere, UID_COLUMN } from './row-identity-regist
 import { applyPerfPragmas } from './sqlite-pragmas.js';
 import { readBareAccounts, settleRestoredBareAccounts } from './sync/flags.js';
 import { digestCell, rowDigestText } from './sync/row-digest.js';
-import { localizedValue, sharedValue, stripRulesOf } from './sync/sealer-values.js';
+import { localizedValue, sharedValue, stripRulesOf } from './sync/strip-values.js';
 import {
   hasTriggerSuspendTable,
   TRIGGER_SUSPEND_TABLE,
@@ -350,8 +350,7 @@ export function buildVaultManifest(
         select.setReadBigInts(true);
         const readSide = new Set(READ_SIDE_COLUMNS[name] ?? []);
         const authoredDigests: Buffer[] = [];
-        const strip =
-          opts.liveAgainst === undefined ? undefined : stripRulesOf(opts.scope, name);
+        const strip = opts.liveAgainst === undefined ? undefined : stripRulesOf(opts.scope, name);
         const parts = new Map([...(strip ?? [])].filter(([, rules]) => rules !== null));
         const sharedDigests: Buffer[] = [];
         for (const row of select.iterate()) {

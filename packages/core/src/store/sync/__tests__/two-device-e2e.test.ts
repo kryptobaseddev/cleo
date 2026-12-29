@@ -2387,7 +2387,11 @@ describe('values that never leave the device (T16407)', () => {
       evidence: {
         [gate]: {
           atoms: [
-            { kind: 'test-run', path: `${home}/out/run.json`, resolvedPath: `${home}/out/run.json` },
+            {
+              kind: 'test-run',
+              path: `${home}/out/run.json`,
+              resolvedPath: `${home}/out/run.json`,
+            },
             {
               kind: 'files',
               files: [
@@ -2431,8 +2435,13 @@ describe('values that never leave the device (T16407)', () => {
        INSERT INTO brain_observations (id, type, title, created_at)
          VALUES ('O-1', 'discovery', 'one', '2026-10-17T15:00:00.000Z');`,
     );
-    a.db.exec("PRAGMA foreign_keys = OFF; UPDATE brain_observations SET tree_id = 77 WHERE id = 'O-1'; PRAGMA foreign_keys = ON");
-    write(a.db, `UPDATE tasks_tasks SET verification_json = '${evidence('implemented')}' WHERE id = 'T1'`);
+    a.db.exec(
+      "PRAGMA foreign_keys = OFF; UPDATE brain_observations SET tree_id = 77 WHERE id = 'O-1'; PRAGMA foreign_keys = ON",
+    );
+    write(
+      a.db,
+      `UPDATE tasks_tasks SET verification_json = '${evidence('implemented')}' WHERE id = 'T1'`,
+    );
     if (done) {
       write(
         a.db,
@@ -2481,7 +2490,7 @@ describe('values that never leave the device (T16407)', () => {
         for (const table of ['tasks_tasks', 'brain_observations']) {
           const plan = planRepair(r.db, 'project', table);
           expect(plan.skipped).toBeNull();
-          expect([...plan.inserts, ...plan.updates, ...plan.deletes]).toEqual([]);
+          expect([...plan.inserts, ...plan.updates, ...plan.deletes], table).toEqual([]);
         }
       }
     });
@@ -2492,11 +2501,16 @@ describe('values that never leave the device (T16407)', () => {
     await pull(a, stream);
     const both = JSON.parse(stored(b));
     both.evidence.testsPassed = JSON.parse(evidence('t', '/home/other/shop')).evidence.t;
-    write(b.db, `UPDATE tasks_tasks SET verification_json = '${JSON.stringify(both)}' WHERE id = 'T1'`);
+    write(
+      b.db,
+      `UPDATE tasks_tasks SET verification_json = '${JSON.stringify(both)}' WHERE id = 'T1'`,
+    );
     await push(b, stream);
     await pull(a, stream);
     const mine = JSON.parse(stored(a));
-    expect(mine.evidence.implemented).toEqual(JSON.parse(evidence('implemented')).evidence.implemented);
+    expect(mine.evidence.implemented).toEqual(
+      JSON.parse(evidence('implemented')).evidence.implemented,
+    );
     expect(mine.gateResults).toEqual(JSON.parse(evidence('implemented')).gateResults);
     expect(JSON.stringify(mine.evidence.testsPassed)).not.toContain('/home/other');
     expect(contentChecksums(a.db)).toEqual(contentChecksums(b.db));
@@ -2516,15 +2530,22 @@ describe('values that never leave the device (T16407)', () => {
     const before = stored(b);
     const last = stream.segments.at(-1);
     if (!last) throw new Error('nothing was sent');
-    const [txn] = JSON.parse(inflateRawSync(last.plaintext).toString('utf8')) as LedgerTxn[];
-    const op = txn?.ops.find((o) => o.t === 'tasks_tasks');
-    if (!txn || !op) throw new Error('no task was sent');
+    const txn = (JSON.parse(inflateRawSync(last.plaintext).toString('utf8')) as LedgerTxn[]).at(-1);
+    if (!txn) throw new Error('no transaction was sent');
     const hlc = encodeHlc({ phys: nextClock(), ctr: 0, replica: replicaOf(a) });
     const oldTxn = signTxn(KEYS['dev-a'], STREAM, {
       ...txn,
-      txn: randomUUID(),
+      txn: `${replicaOf(a)}:${Number(txn.txn.split(':').at(-1)) + 1}`,
       hlc,
-      ops: [{ t: 'tasks_tasks', u: 'uid-T1', o: 'U', h: hlc, a: { verification_json: evidence('implemented') } }],
+      ops: [
+        {
+          t: 'tasks_tasks',
+          u: 'uid-T1',
+          o: 'U',
+          h: hlc,
+          a: { verification_json: evidence('implemented') },
+        },
+      ],
     });
     stream.append(
       deflateRawSync(Buffer.from(JSON.stringify([oldTxn]))),

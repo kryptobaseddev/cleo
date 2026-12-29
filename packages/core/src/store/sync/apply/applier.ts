@@ -140,7 +140,7 @@ import { remapPending } from '../remap.js';
 import { isInheritedHistory } from '../retire.js';
 import { fieldHlcsOf, type RowMetaFull, readRowMetaFull, restoreRowMeta } from '../row-meta.js';
 import { hasTable } from '../schema.js';
-import { canonicalJson, localizedOp, ownOp, sharedOp, sharedValue } from '../sealer-values.js';
+import { canonicalJson } from '../sealer-values.js';
 import {
   capturePosition,
   echoUnchanged,
@@ -162,6 +162,7 @@ import {
   unsequencedFrame,
   unsequencedLocalTxns,
 } from '../sequencing.js';
+import { localizedOp, ownOp, sharedOp, sharedValue } from '../strip-values.js';
 import { canonicalStoreTimestamp } from '../timestamp-canon.js';
 import { withTriggersSuspended } from '../trigger-classes.js';
 import {
@@ -857,7 +858,14 @@ function effect(
                 canonicalJson(out.next.fields[c]?.value ?? null),
           );
       api.writeFields(op.t, op.u, localValues(db, def, out.next, changed, d.refKeys));
-      api.setMergedRowMeta(op.t, op.u, { ...meta, fieldHlc: liveHlcs(), tombstone: null });
+      // The hash stays until the sealer hashes what was written: an update that
+      // changes no value here fires no capture, so none would follow (T16407).
+      api.setMergedRowMeta(op.t, op.u, {
+        ...meta,
+        fieldHlc: liveHlcs(),
+        tombstone: null,
+        chash: api.rowMeta(op.t, op.u)?.chash ?? null,
+      });
       break;
     }
     case 'delete':

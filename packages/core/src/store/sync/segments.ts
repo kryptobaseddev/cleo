@@ -39,7 +39,8 @@ import { ROW_IDENTITY_META_TABLE, ROW_IDENTITY_SYNCED_KEY } from '../row-identit
 import { persistStoreSeq, storeHwm } from './replica.js';
 import { hasTable } from './schema.js';
 import { completeLegacyGroupsBeforePack } from './sealer.js';
-import { canonicalJson, sharedOp, stripRulesOf } from './sealer-values.js';
+import { canonicalJson } from './sealer-values.js';
+import { sharedOp, stripRulesOf } from './strip-values.js';
 
 /** Encrypts a segment for one stream (the journal client's `sealSegment`). */
 export type SegmentSealer = (

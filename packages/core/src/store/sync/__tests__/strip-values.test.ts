@@ -6,7 +6,7 @@
 
 import { describe, expect, it } from 'vitest';
 import { getTableRegistry } from '../../table-classification.js';
-import { localizedValue, sharedValue, stripRulesOf } from '../sealer-values.js';
+import { localizedValue, sharedValue, stripRulesOf } from '../strip-values.js';
 
 const rules = stripRulesOf('project', 'tasks_tasks')?.get('verification_json');
 const atoms = (...list: object[]): string => JSON.stringify({ evidence: { g: { atoms: list } } });
