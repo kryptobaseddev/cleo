@@ -543,7 +543,11 @@ export function importGoal(
     env: { ...env },
   });
   if (r.status === 0) return engineSuccess(null);
-  const said = (r.stderr || r.stdout || r.error?.message || 'no answer').trim().slice(0, 2000);
+  // Exit 2 is the runtime's usage page: it has no import yet.
+  const said =
+    r.status === 2
+      ? `${bin} cannot import a goal yet`
+      : (r.stderr || r.stdout || r.error?.message || 'no answer').trim().slice(0, 2000);
   // @sync-invariant none:local-only the runtime refused to write goal files; no cleo.db write
   return engineError('E_GOAL_IMPORT_REFUSED', said, {
     exitCode: ExitCode.GENERAL_ERROR,

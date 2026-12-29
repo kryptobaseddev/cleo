@@ -242,6 +242,18 @@ describe('goal copy (T16589)', () => {
     expect(JSON.parse(readFileSync(join(goal, 'run.json'), 'utf8')).turn).toBe(8);
   });
 
+  it('says plainly when the runtime cannot import yet', async () => {
+    await copyGoals(root);
+    writeFileSync(join(bin, 'cleo-goal'), '#!/bin/sh\necho usage: a long page >&2\nexit 2\n');
+    expect(await restoreGoal(ID, root)).toMatchObject({
+      success: false,
+      error: {
+        code: 'E_GOAL_IMPORT_REFUSED',
+        message: expect.stringContaining('cannot import a goal yet'),
+      },
+    });
+  });
+
   it('keeps every run of a goal, and a file that is gone from the folder', async () => {
     await copyGoals(root);
     rmSync(join(goal, 'evidence'), { recursive: true });
