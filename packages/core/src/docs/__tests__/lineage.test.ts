@@ -175,6 +175,54 @@ describe('T14110 — doc lineage', () => {
     expect(lineage).not.toHaveProperty('noCurrentDoc');
   });
 
+  it.each([
+    'with',
+    'without',
+  ])('with foreign keys on, a successor %s version history is removed whole or not at all (T16409)', async (history) => {
+    await seed('old-guide', '# Old guide\n', 'T300');
+    await seed('guide', '# Guide\n', 'T300');
+    await supersedeDoc(projectRoot, { oldSlug: 'old-guide', newSlug: 'guide' });
+    const native = getNativeDb(projectRoot);
+    if (!native) throw new Error('expected a native handle');
+    if (history === 'with')
+      await runLegacyDocMigration({ projectRoot, db: native, cwd: projectRoot });
+    expect(native.prepare('PRAGMA foreign_keys').get()).toEqual({ foreign_keys: 1 });
+    const store = createAttachmentStore();
+    const guide = (await store.findBySlug('guide', projectRoot))?.metadata.id ?? '';
+    const state = () =>
+      ['docs_attachments', 'docs_attachment_refs', 'conduit_attachments', 'docs_wikilinks'].map(
+        (table) => native.prepare(`SELECT * FROM ${table} ORDER BY rowid`).all(),
+      );
+    const unnamed = () =>
+      (drainWarnings() ?? []).filter((w) => w.code === 'W_DOC_SUCCESSOR_UNNAMED');
+
+    // The delete is the last write of the transaction: everything before it is undone.
+    const before = state();
+    unnamed();
+    native.exec(`CREATE TRIGGER refuse_delete BEFORE DELETE ON docs_attachments
+      BEGIN SELECT RAISE(ABORT, 'delete fault'); END`);
+    await expect(store.deref(guide, 'task', 'T300', projectRoot)).rejects.toThrow();
+    expect(state()).toEqual(before);
+    expect(unnamed()).toEqual([]);
+    native.exec('DROP TRIGGER refuse_delete');
+
+    expect(await store.deref(guide, 'task', 'T300', projectRoot)).toEqual({ status: 'removed' });
+    expect(native.prepare('PRAGMA foreign_key_check').all()).toEqual([]);
+    const messages = unnamed().map((w) => w.message);
+    if (history === 'with') expect(messages).toEqual([]);
+    else
+      expect(messages).toEqual([
+        expect.stringMatching(
+          /^'old-guide' stays superseded by the removed 'guide'.*link.*is lost/,
+        ),
+      ]);
+    const doc = await createDocsReadModel(projectRoot).resolveLatest('old-guide');
+    if (!doc) throw new Error('expected the replaced doc');
+    const fetched = await buildDocsFetchResult({ doc, content: '# Old guide\n', projectRoot });
+    expect(fetched.lineage).toMatchObject({ lifecycleStatus: 'superseded', noCurrentDoc: true });
+    expect(await currentDocsForTask(projectRoot, 'T300')).toEqual([]);
+  });
+
   it('the janitor reports a superseded doc without its file and never makes it current (T16409)', async () => {
     await seed('old-guide', '# Old guide\n', 'T300');
     await seed('guide', '# Guide\n', 'T300');
