@@ -31,6 +31,7 @@ import { chooseGoal } from './resume.js';
 export type GoalEnd = NonNullable<GoalRunCopy['ended']>;
 
 /** Write a changed run into its row. */
+// @sync-invariant none:local-only a goal's rows, and their count of changes, stay on this device
 function saveRun(
   tx: Pick<NodeSQLiteDatabase, 'update'>,
   id: string,
