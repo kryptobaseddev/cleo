@@ -21,8 +21,27 @@ export interface SaveStateInput {
    * took in. A save replaces the last one of the same agent and source only.
    */
   source?: string;
+  /** What kind of record it is. Default: `state`. Each kind has its own revisions. */
+  kind?: string;
+  /** Where the text was caught, for a hook. */
+  origin?: SavedStateOrigin;
+  /**
+   * Longest wait for another writer, in milliseconds. When it runs out nothing is reported as
+   * saved. Opening the store counts, but cannot be interrupted.
+   */
+  timeoutMs?: number;
   /** Parts that belong to other projects. Each is stored there, and this save points at it. */
   parts?: readonly SaveStatePart[];
+}
+
+/** Where a saved text came from. */
+export interface SavedStateOrigin {
+  /** Harness the agent runs in. */
+  harness?: string;
+  /** Tool whose call was caught. */
+  tool?: string;
+  /** File the text was meant for. */
+  path?: string;
 }
 
 /** The part of a save that belongs to another project. */
@@ -63,6 +82,18 @@ export interface SavedStateLinks {
 export interface SavedState {
   /** Record id. */
   id: string;
+  /** `state`, unless the caller saved another kind. */
+  kind: string;
+  /** 1 for the first save of this kind, agent and source, then one more each time. */
+  revision: number;
+  /** SHA-256 of `text`. */
+  digest: string;
+  /** Where the text was caught. */
+  origin: SavedStateOrigin;
+  /** Who may read it once records are shared between devices. */
+  visibility: string;
+  /** Identity of the project it was saved in. */
+  projectId: string | null;
   /** Who saved it. */
   agent: string;
   /** What it replaces when saved again, see {@link SaveStateInput.source}. */
@@ -117,6 +148,14 @@ export interface SaveStateResult {
   agent: string;
   /** Command that prints it whole. */
   read: string;
+  /** Which save of this agent and source it is. */
+  revision: number;
+  /** SHA-256 of the stored text. */
+  digest: string;
+  /** False when the last save already said the same: `id` is then that one. */
+  changed: boolean;
+  /** True when a credential was masked, so the stored text is not the whole one. */
+  masked: boolean;
   /** The save it took the place of, still readable by id. */
   replaced?: string;
   /** Where the parts for other projects went. */

@@ -1357,6 +1357,12 @@ const PROJECT_TABLES: Readonly<Record<string, TableRegistryEntry>> = {
     source: 'T12341 (row uids; spec t12341-uid-scheme §12.1)',
     note: 'the identity recipe version this store derived its uids with, and the sync layer marker; per-store state',
   },
+  tasks_saved_records: {
+    class: 'local-only',
+    status: 'resolved',
+    source: 'T16577 saved agent state; lead ruling 2026-12-29',
+    note: 'nothing an agent saves or a hook captures leaves the device before readable sync is released; it then becomes portable-personal, like sessions',
+  },
   tasks_session_handoff_entries: {
     class: 'portable-personal',
     status: 'draft',
@@ -1423,12 +1429,6 @@ const PROJECT_TABLES: Readonly<Record<string, TableRegistryEntry>> = {
     status: 'resolved',
     source: 'T15642 standing directives (design lead-continuity-crash-proof-design §3.2)',
     note: 'append-only lead intent; rows merge as a union, so a directive written on one device is never lost to another',
-    rowRouting: {
-      column: 'kind',
-      routes: { state: 'portable-personal' },
-      reason:
-        'T16577: a saved agent state is session text, so it goes with sessions and handoffs. Directives and their retirements stay shared',
-    },
   },
   tasks_rpc_grant_usage: {
     class: 'portable-project',
