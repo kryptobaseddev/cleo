@@ -1727,6 +1727,9 @@ export interface ResumeLeadCheckpointAge extends ResumeCheckpointFreshness {
   recovery: ResumeLeadCheckpointRecovery | Pick<ResumeLeadCheckpointRecovery, 'read'>;
 }
 
+/** The command that shows a goal in full. The list also has the goals set in a harness itself. */
+export type ResumeGoalRead = 'cleo goal status' | 'cleo goal status --open';
+
 /**
  * The project's current goal, whichever harness set it: the open one with the newest activity,
  * else the last finished run. A goal stays current until it is met, ended or replaced, also when
@@ -1734,7 +1737,7 @@ export interface ResumeLeadCheckpointAge extends ResumeCheckpointFreshness {
  */
 export type ResumeGoal =
   | { status: 'none' }
-  | { status: 'unknown' | 'withheld'; state?: string; read: 'cleo goal status' }
+  | { status: 'unknown' | 'withheld'; state?: string; read: ResumeGoalRead }
   | {
       /**
        * `files-missing`: only the stored copy is left, so no state of the run is live.
@@ -1767,7 +1770,7 @@ export type ResumeGoal =
       stalledSince?: number;
       /** First unproven criterion to inspect. Read the full status for long statements and holds. */
       next?: Pick<GoalRuntimeCriterion, 'id' | 'status'> & { statement?: string };
-      read: 'cleo goal status';
+      read: ResumeGoalRead;
     };
 
 /**

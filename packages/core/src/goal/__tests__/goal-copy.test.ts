@@ -30,6 +30,7 @@ import { createBackup } from '../../system/backup.js';
 import { copyGoals, isGoalStored, restoreGoal } from '../copy.js';
 import { copyGoalsNow, goalCopyLock } from '../copy-stamp.js';
 import { currentGoal, listOpenGoals } from '../current.js';
+import { noteSession } from '../harness-goal.js';
 import { resumeGoal } from '../resume.js';
 import { readResumeGoal } from '../runtime.js';
 import { getActiveGoal, getGoalById, listGoals } from '../store.js';
@@ -809,6 +810,122 @@ describe('the current goal on resume and briefing (T16589)', () => {
       closeDb();
       rmSync(linked, { recursive: true, force: true });
     }
+  });
+});
+
+describe('a goal set in Claude Code itself (T16589)', () => {
+  const SESSION = '11111111-2222-4333-8444-555555555555';
+  const NEWER = 'Ship the café by "Friday"\nand no later.';
+  let config: string;
+  let session: string;
+  let clock: number;
+
+  const say = (attachment: object): void =>
+    appendFileSync(
+      session,
+      `${JSON.stringify({ type: 'attachment', sessionId: SESSION, timestamp: new Date(clock++).toISOString(), attachment })}\n`,
+    );
+  const set = (condition: string): void =>
+    say({ type: 'goal_status', met: false, sentinel: true, condition });
+  const judged = (met: boolean, reason: string, more: object = {}): void =>
+    say({ type: 'goal_status', met, condition: OWNER_TEXT, reason, ...more });
+  const rows = async () =>
+    (await listGoals(root, NOBODY)).filter((row) => row.goalKind.kind === 'harness');
+
+  beforeEach(() => {
+    rmSync(goal, { recursive: true });
+    clock = Date.now();
+    config = realpathSync(mkdtempSync(join(tmpdir(), 'cleo-claude-')));
+    vi.stubEnv('CLAUDE_CONFIG_DIR', config);
+    const files = join(config, 'projects', root.replace(/[^a-zA-Z0-9]/g, '-'));
+    mkdirSync(files, { recursive: true });
+    session = join(files, `${SESSION}.jsonl`);
+    // Text of the session that only quotes such a record is no goal.
+    const quoted = JSON.stringify({ type: 'attachment', attachment: { type: 'goal_status' } });
+    writeFileSync(
+      session,
+      `${JSON.stringify({ type: 'user', message: { content: quoted, secret: 'not for the store' } })}\n`,
+    );
+  });
+
+  afterEach(() => rmSync(config, { recursive: true, force: true }));
+
+  it('takes the full text and the last judgement into the store, and nothing else', async () => {
+    expect(await copyGoals(root)).toEqual([]);
+    set(OWNER_TEXT);
+    judged(false, 'The cart is still slow');
+    expect(await copyGoals(root)).toMatchObject([{ state: 'stored' }]);
+    const [row] = await rows();
+    expect(row).toMatchObject({
+      intent: OWNER_TEXT,
+      status: 'active',
+      goalKind: { kind: 'harness', harness: 'claude', harnessSessionId: SESSION },
+      run: { status: 'running', next: 'The cart is still slow', harnessSessionId: SESSION },
+    });
+    expect(JSON.stringify(row)).not.toContain('not for the store');
+    // Read to the end: nothing new, and no second row after a lost read mark.
+    expect(await copyGoals(root)).toEqual([]);
+    rmSync(join(root, '.cleo', 'cache', 'harness-goals.json'));
+    expect(await copyGoals(root)).toEqual([]);
+    expect(await rows()).toHaveLength(1);
+  });
+
+  it('ends it when it is met or cleared, and keeps the one a newer goal replaced', async () => {
+    set(OWNER_TEXT);
+    await copyGoals(root);
+    set(NEWER);
+    await copyGoals(root);
+    const byText = async () => Object.fromEntries((await rows()).map((r) => [r.intent, r.status]));
+    expect(await byText()).toEqual({ [OWNER_TEXT]: 'abandoned', [NEWER]: 'active' });
+    say({ type: 'goal_status', met: true, sentinel: true, condition: NEWER });
+    expect(await currentGoal(root)).toBeNull();
+    await copyGoals(root);
+    expect(await byText()).toEqual({ [OWNER_TEXT]: 'abandoned', [NEWER]: 'abandoned' });
+    set(OWNER_TEXT);
+    judged(true, 'It is fast', { iterations: 3, tokens: 10, durationMs: 5 });
+    await copyGoals(root);
+    expect(await byText()).toEqual({ [OWNER_TEXT]: 'satisfied', [NEWER]: 'abandoned' });
+    expect((await rows()).find((r) => r.intent === OWNER_TEXT)?.turnsUsed).toBe(3);
+  });
+
+  it('shows it on resume, says when it is not stored, and gives the full text in the list', async () => {
+    await getDb(root);
+    set(OWNER_TEXT);
+    judged(false, 'The cart is still slow');
+    expect(await currentGoal(root)).toMatchObject({
+      status: 'running',
+      goal: 'claude:11111111',
+      title: OWNER_TEXT,
+      state: 'judged by claude itself; not stored: cleo goal store',
+      continue: `claude --resume ${SESSION}`,
+      read: 'cleo goal status --open',
+    });
+    await copyGoals(root);
+    expect(await currentGoal(root)).toMatchObject({
+      state: 'judged by claude itself',
+    });
+    expect(await listOpenGoals(root)).toMatchObject([{ title: OWNER_TEXT }]);
+    // cleo-goal cannot take it over.
+    expect(await resumeGoal(root)).toMatchObject({ error: { code: 'E_NOT_FOUND' } });
+  });
+
+  it('reads at a turn end only what the session added, wherever the harness keeps it', async () => {
+    const elsewhere = join(bin, `${SESSION}.jsonl`);
+    renameSync(session, elsewhere);
+    session = elsewhere;
+    expect(noteSession(root, session)).toBe(false);
+    // Half a line is no record yet.
+    const line = JSON.stringify({
+      type: 'attachment',
+      attachment: { type: 'goal_status', met: false, sentinel: true, condition: OWNER_TEXT },
+    });
+    appendFileSync(session, line);
+    expect(noteSession(root, session)).toBe(false);
+    appendFileSync(session, '\n');
+    expect(noteSession(root, session)).toBe(true);
+    await copyGoals(root);
+    expect(await rows()).toMatchObject([{ intent: OWNER_TEXT }]);
+    expect(noteSession(root, session)).toBe(false);
   });
 });
 

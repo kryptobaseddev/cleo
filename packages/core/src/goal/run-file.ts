@@ -7,7 +7,7 @@
 
 import { existsSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
-import type { GoalContract, GoalRunCopy } from '@cleocode/contracts';
+import type { GoalContract, GoalRunCopy, GoalStatus } from '@cleocode/contracts';
 import { z } from 'zod';
 import { parseContract } from './contract/parse.js';
 
@@ -77,6 +77,17 @@ export function holdsGoal(folder: string, runId: string | null): boolean {
 export function endsGoal(run: Pick<GoalRunCopy, 'status' | 'endedBy'>): boolean {
   if (run.status === 'aborted') return run.endedBy === 'owner';
   return run.status === 'complete' || run.status === 'superseded';
+}
+
+/**
+ * CLEO's own state for a runtime state. A run that stopped short of the goal leaves it open.
+ *
+ * @param run - The run.
+ * @returns The state of the goal's row.
+ */
+export function goalStatusOf(run: Pick<GoalRunCopy, 'status' | 'endedBy'>): GoalStatus {
+  if (endsGoal(run)) return run.status === 'complete' ? 'satisfied' : 'abandoned';
+  return ['running', 'waiting', 'verifying'].includes(run.status) ? 'active' : 'paused';
 }
 
 /**

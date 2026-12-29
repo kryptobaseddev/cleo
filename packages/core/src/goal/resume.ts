@@ -49,7 +49,10 @@ export async function resumeGoal(
 ): Promise<EngineResult<GoalResumeResult>> {
   const root = realpathSync(projectRoot);
   const { slug, from } = options;
-  const named = (await openGoals(root)).filter((goal) => !slug || goal.slug === slug);
+  // A goal of the harness itself goes on in its own session only.
+  const named = (await openGoals(root)).filter(
+    (goal) => !goal.inHarness && (!slug || goal.slug === slug),
+  );
   // Two checkouts can each drive a run of the same goal: the caller's own one is meant.
   const own = slug ? named.filter((goal) => goal.root === root) : [];
   const open = own.length > 0 ? own : named;

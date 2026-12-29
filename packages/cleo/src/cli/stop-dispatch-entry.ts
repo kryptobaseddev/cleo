@@ -924,7 +924,10 @@ export function processStopDispatchDeps(
     },
     hasGoalWorkspace: (input) => !outside(input) && hasGoalWorkspace(input, env),
     copyGoals: async (input) => {
-      const root = outside(input) ? null : goalWorkspaceRoot(input, env);
+      if (outside(input)) return false;
+      const root = goalWorkspaceRoot(input, env);
+      if (provider === 'claude-code' && (await notedHarnessGoal(input, env).catch(() => false)))
+        return true;
       if (root === null) return false;
       const { copyChangedGoalsInBackground } = await import('@cleocode/core/goal/copy-stamp.js');
       return copyChangedGoalsInBackground(root);
@@ -1099,6 +1102,21 @@ export function goalWorkspaceRoot(
     if (existsSync(join(dir, '.git'))) return null;
   }
   return null;
+}
+
+/** Start the copy of a goal the owner set with `/goal`, when this session recorded one (T16589). */
+async function notedHarnessGoal(
+  input: string,
+  env: Readonly<Record<string, string | undefined>>,
+): Promise<boolean> {
+  const payload: HookJsonValue = JSON.parse(input);
+  if (!isRecord(payload) || typeof payload.transcript_path !== 'string') return false;
+  const root = [...stopDirectories(input, env)].find((dir) => existsSync(join(dir, '.cleo')));
+  if (!root) return false;
+  const { noteSession } = await import('@cleocode/core/goal/harness-goal.js');
+  if (!noteSession(realpathSync(root), payload.transcript_path)) return false;
+  const { startGoalCopy } = await import('@cleocode/core/goal/copy-stamp.js');
+  return startGoalCopy(root);
 }
 
 /**
