@@ -1667,7 +1667,16 @@ async function remindLead(
     savedAt !== null &&
     !moved &&
     !work?.readFirst &&
-    Math.floor((now - savedAt) / 60_000) <= CHECKPOINT_AGING_MINUTES
+    (Math.floor((now - savedAt) / 60_000) <= CHECKPOINT_AGING_MINUTES ||
+      (action &&
+        'prNumber' in action &&
+        checkpoint.prs.some(
+          (pr) =>
+            pr.number === action.prNumber &&
+            pr.state === 'OPEN' &&
+            pr.headSha === action.revisionSha,
+        ) &&
+        (await import('./resume-lead.js')).isLeadWait(action.savedNextAction)))
   ) {
     if (command && address) {
       try {

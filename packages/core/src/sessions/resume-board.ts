@@ -2601,6 +2601,7 @@ async function leadInputs(
   const {
     observeLeadSeat,
     readLeadPrHeads,
+    matchesListing,
     leadActionNumber,
     parseLeadCheckpointNote,
     ambiguousDirection,
@@ -2612,7 +2613,8 @@ async function leadInputs(
   const lead = continuation ? pages.get(continuation) : undefined;
   const note = lead?.checkpoint ?? lead?.note ?? '';
   const target = prs ? leadActionNumber(note) : undefined;
-  const saved = note && parseLeadCheckpointNote(note)?.leadHandoff;
+  const parsed = parseLeadCheckpointNote(note);
+  const saved = parsed?.leadHandoff;
   const handoffRead =
     lead && continuation
       ? readNote(continuation, lead.checkpointBeforeNote ?? lead.beforeNote)
@@ -2644,6 +2646,11 @@ async function leadInputs(
       .catch((): ProjectSyncHint => ({ text: 'Project sync unknown. Check cleo cloud status.' })),
     projectGoal(projectRoot),
   ]);
+  // An identical set of PR numbers in a different repository cannot establish continuity.
+  if (live && bindings.relevant && !matchesListing(parsed, live)) {
+    bindings.relevant = undefined;
+    bindings.waiting = false;
+  }
   const unmet = live?.nodes.length
     ? await import('../tasks/review-verdict.js')
         .then(({ unmetVerdictsOn }) => unmetVerdictsOn(projectRoot, db, live.nodes))
@@ -2761,6 +2768,8 @@ async function projectLeadSnapshot(
             state: 'live' as const,
             open: live.nodes.length,
             savedQueue: 'unknown' as ReturnType<typeof compareLeadQueue>,
+            unrelatedHeads: undefined as number[] | undefined,
+            waiting: undefined as true | undefined,
             headsOmitted: true as true | undefined,
           };
   const items =
@@ -3161,6 +3170,14 @@ async function projectLeadSnapshot(
   if (live && prCheck.state === 'live') {
     const verified = typed.success && !('kind' in typed.data);
     prCheck.savedQueue = compareLeadQueue(notes, live, verified ? continuation : undefined);
+    if (verified && prCheck.savedQueue === 'matches' && input.check?.actionState === 'waiting')
+      prCheck.waiting = true;
+    if (
+      verified &&
+      prCheck.savedQueue === 'differs' &&
+      input.check?.actionState === 'unrelated-head-moved'
+    )
+      prCheck.unrelatedHeads = input.check.prChanges?.headMoved;
   }
   const outdated =
     input.changes?.outdated ??
@@ -3341,7 +3358,8 @@ async function projectLeadSnapshot(
       !task &&
       !history &&
       saved.savedPrQueue &&
-      (moved || (prCheck.state === 'live' && prCheck.savedQueue === 'differs'))
+      (moved ||
+        (prCheck.state === 'live' && prCheck.savedQueue === 'differs' && !prCheck.unrelatedHeads))
     ) {
       const first = roots[0];
       const note = notes.get(continuation);
@@ -3438,7 +3456,7 @@ async function projectLeadSnapshot(
     }
     // The target can still be open after another PR merged or changed.
     // Preserve the live heads and pinned sources for reconciliation.
-    if (prCheck.state === 'live' && prCheck.savedQueue === 'differs') {
+    if (prCheck.state === 'live' && prCheck.savedQueue === 'differs' && !prCheck.unrelatedHeads) {
       // @sync-invariant none:local-only A passive comparison leaves the saved notes intact.
       const conflict = engineError<ResumeLeadCheckpoint>(
         'E_VALIDATION',
@@ -4454,7 +4472,9 @@ async function leadResumeView(
       checkpoint,
       statusReason: [
         moved,
-        'Recheck with cleo session board --lead --prs before acting.',
+        handoff.success && prCheck.state === 'live' && prCheck.unrelatedHeads
+          ? 'Saved action unaffected.'
+          : 'Recheck with cleo session board --lead --prs before acting.',
         body.statusReason,
       ]
         .filter(Boolean)
@@ -5193,9 +5213,28 @@ async function readCheckpointBindings(
       ? (await import('./handoff-note.js')).parseLeadCheckpointNote(note)?.leadHandoff
       : undefined);
   const heads = new Map<number, string | null>();
+  let relevant: Set<number> | undefined;
+  let waiting = false;
   if (saved && 'prNumber' in saved) {
     for (const [number, head] of saved.savedPrQueue?.entries ?? []) heads.set(number, head);
     heads.set(saved.prNumber, saved.revisionSha);
+    const { actionReferences, isLeadWait } = await import('./resume-lead.js');
+    waiting = isLeadWait(saved.savedNextAction);
+    if (saved.savedPrQueue?.source === 'listing') {
+      relevant = new Set([saved.prNumber]);
+      for (const text of [
+        saved.savedNextAction,
+        ...saved.blockers,
+        ...(saved.nextQueue ?? []).map((row) => row.text),
+      ]) {
+        const refs = actionReferences(text);
+        if (!refs || /\b(?:queue|stack|PRs|pull requests)\b/i.test(text)) {
+          relevant = undefined;
+          break;
+        }
+        for (const id of refs) relevant.add(id);
+      }
+    }
   }
   const blockers = saved?.blockers ?? checkpoint?.intent?.blockers;
   if (blockers?.length) {
@@ -5228,7 +5267,7 @@ async function readCheckpointBindings(
     !checkpoint && !found.handoff && waitSeat !== undefined
       ? await (await import('./owner-wait.js')).readCurrentOwnerWait(projectRoot, waitSeat)
       : undefined;
-  return { checkpoint, heads, found, ownerWait };
+  return { checkpoint, heads, found, ownerWait, relevant, waiting };
 }
 
 type CheckpointRead = Pick<
@@ -5257,7 +5296,14 @@ async function addNewCheckpoint(
 
 /** Compare before the recovery preview drops all but three rows. */
 function checkpointEvidence(
-  { checkpoint, heads, found, ownerWait }: Awaited<ReturnType<typeof readCheckpointBindings>>,
+  {
+    checkpoint,
+    heads,
+    found,
+    ownerWait,
+    relevant,
+    waiting,
+  }: Awaited<ReturnType<typeof readCheckpointBindings>>,
   live: CheckpointRead | null | undefined,
   summary?: ResumeSummary,
   briefing = false,
@@ -5283,9 +5329,20 @@ function checkpointEvidence(
       moved.push({ number, recorded: head, live: liveHead });
   }
   const incomplete = live?.checksTimedOut || (!found.handoff && checkpoint?.intent?.noteOmitted);
+  const complete = !incomplete && !changes.unknown && !changes.merged && !changes.closed;
+  const unrelated =
+    complete &&
+    relevant &&
+    current.size === heads.size &&
+    changes.headMoved?.every((number) => !relevant.has(number));
   const check: ResumeCheckpointFreshness = {
+    ...(unrelated
+      ? { actionState: 'unrelated-head-moved' as const }
+      : complete && waiting && !changes.headMoved
+        ? { actionState: 'waiting' as const }
+        : {}),
     freshness:
-      changes.merged || changes.closed || changes.headMoved
+      changes.merged || changes.closed || (changes.headMoved && !unrelated)
         ? 'stale'
         : changes.unknown || incomplete
           ? 'unknown'

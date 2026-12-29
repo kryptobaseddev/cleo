@@ -1662,6 +1662,8 @@ export interface ResumeLeadCheckpointRecovery {
 
 /** Live drift from the saved PR revisions. A skipped or incomplete check cannot prove freshness. */
 export interface ResumeCheckpointFreshness {
+  /** A waiting instruction or changes confined to incidental listing rows. Never transfer authority. */
+  actionState?: 'waiting' | 'unrelated-head-moved';
   /** Confirmed changes take precedence over gaps in the remaining evidence. */
   freshness: 'fresh' | 'aging' | 'stale' | 'unknown';
   /** PR numbers grouped by the change since the checkpoint, without the recovery preview cap. */

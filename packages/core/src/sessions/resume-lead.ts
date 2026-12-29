@@ -1054,6 +1054,13 @@ const liveRepository = z.object({
   }),
 });
 
+/** An explicit wait can suppress a reminder, never attest a head or authorize work. */
+export function isLeadWait(action: string) {
+  return /^\s*(?:next action:\s*)?(?:wait(?:ing)? (?:for|on|until)|await(?:ing)?)\s+\S/i.test(
+    action,
+  );
+}
+
 /** Local PR references only. Never look up a qualified or clipped reference here. */
 export function actionReferences(text?: string | null) {
   if (!text || typeof text !== 'string' || text.endsWith('…') || /[^\s(]#\d|\/pull\/\d/i.test(text))
@@ -1464,6 +1471,24 @@ export async function readLeadPrHeads(
 }
 
 type LiveHeads = NonNullable<Awaited<ReturnType<typeof readLeadPrHeads>>>;
+
+/** Restore listing revisions only. Membership, order and the repository must still match. */
+export function matchesListing(
+  parsed: ReturnType<typeof parseLeadCheckpointNote>,
+  live: LiveHeads,
+) {
+  if (!parsed?.queueDigest || !parsed.headsDigest || !('prNumber' in parsed.leadHandoff))
+    return false;
+  const queue = parsed.leadHandoff.savedPrQueue;
+  if (
+    queue?.source !== 'listing' ||
+    queue.entries.length !== live.nodes.length ||
+    queue.entries.some(([number], i) => live.nodes[i]?.number !== number)
+  )
+    return false;
+  const nodes = queue.entries.map(([number, headRefOid]) => ({ number, headRefOid }));
+  return headsDigest(parsed.queueDigest, { ...live, nodes }) === parsed.headsDigest;
+}
 
 /** Bind the sorted complete listing to this repository and this exact checkpoint. */
 function headsDigest(checkpoint: string, live: LiveHeads) {

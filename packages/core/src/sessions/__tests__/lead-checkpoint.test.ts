@@ -1487,6 +1487,23 @@ echo '${JSON.stringify({ data: { repository } })}'
     expect(await reminder(start + 32 * 60_000 + 1000)).toBeUndefined();
   });
 
+  it('T16531 keeps an explicit wait quiet past an hour until its linked head moves', async () => {
+    const start = Date.now();
+    await saveAction('Wait for CI on PR #430 before merging.');
+    const reminder = async (minutes: number) => {
+      drainWarnings();
+      await heartbeatProjectSession(env.tempDir, LEAD, start + minutes * 60_000);
+      return drainWarnings()?.find((entry) => entry.code === 'W_LEAD_ACTION');
+    };
+    expect(await reminder(65)).toBeUndefined();
+    await linkTaskPr(
+      env.tempDir,
+      { taskId: 'T2', prNumber: 430 },
+      { readPr: async () => ({ headSha: 'b'.repeat(40), state: 'OPEN', ciState: 'pending' }) },
+    );
+    expect(await reminder(66)).toBeDefined();
+  });
+
   it('T15942 forwards only one reminder to the same conversation and bound session', async () => {
     await heartbeatProjectSession(env.tempDir, LEAD);
     const read = (id: string, native: string) =>
