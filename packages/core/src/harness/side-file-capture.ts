@@ -115,7 +115,7 @@ function isTracked(repo: string, path: string): boolean {
 }
 
 /** Decide one write; git and the person's messages are asked only when it matters. */
-function decide(write: ToolWrite, path: string, call: SideFileCall, env: Env): SideFileVerdict {
+function judge(write: ToolWrite, path: string, call: SideFileCall, env: Env): SideFileVerdict {
   const repo = repositoryOf(path);
   const facts = {
     path,
@@ -259,7 +259,7 @@ export async function captureSideFiles(
     let why = 'stored';
     try {
       path = isHarnessFile(path, env) ? path : realPath(path);
-      verdict = decide(write, path, call, env);
+      verdict = judge(write, path, call, env);
       if (verdict.action === 'pass') continue;
       set ??= await resolveSideFileMode(env, call.project);
       if (set.mode === 'off') {
