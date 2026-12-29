@@ -137,7 +137,8 @@ larger plan or larger runners (both paid) help.
 ## How a merged PR closes its tasks (merge sweep, T14101)
 
 - On merge, `merge-close.yml` runs `cleo done --from-merge <pr> --receipt
-  --comment`: it judges the PR without a task store and posts a receipt comment
+  --comment` (not for a draft, which merged as a member of a joint pull request):
+  it judges the PR without a task store and posts a receipt comment
   (the tasks named, and whether the required checks were green on the exact
   head). CI never writes to a task store.
 - The store owner's machine applies the receipt (`sweepMergedClosures` in
@@ -525,8 +526,7 @@ before the sweep existed is closed with `cleo done <id> --plan`, then
 
 ### Worktree not removed after merge
 
-`worktree-cleanup.yml` runs on `pull_request: closed` with `merged == true` and
-on pushes to `main`, and runs `cleo worktree destroy <taskId>` for each task id it finds. Check its run log. Every removal goes through `disposeWorktree`, which keeps a worktree that holds anything not proven safe to delete.
+No workflow removes worktrees: a runner has none. Run `cleo worktree destroy <taskId>` on the machine that holds it. Every removal goes through `disposeWorktree`, which keeps a worktree that holds anything not proven safe to delete.
 
 ---
 

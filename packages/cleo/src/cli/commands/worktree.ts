@@ -360,10 +360,7 @@ const pruneCommand = defineCommand({
  * for a checkout no task id names, such as a detached HEAD (T14627). Both
  * routes dispose through the one disposal engine.
  *
- * Designed for use by the worktree-cleanup GitHub Actions workflow (T9805 AC1):
- *   cleo worktree destroy T9805 --reason pr-merged --json
- *
- * Also available for manual cleanup after task completion.
+ * For manual cleanup after task completion.
  *
  * @example
  * ```sh

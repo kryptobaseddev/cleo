@@ -1,7 +1,7 @@
 ---
 name: ct-documentor
 description: Documentation coordinator with CLEO style guide compliance. Routes every canonical-doc write (spec, adr, research, handoff, note, llm-readme) through the docs SSoT via `cleo docs add` / `cleo docs publish` / `cleo docs fetch` — never raw filesystem writes. Carries the CLEO writing and review guides as references and coordinates ct-spec-writer and ct-adr-recorder. Use when creating or updating documentation files, consolidating scattered documentation, or validating documentation against style standards. Triggers on documentation tasks, doc update requests, or style guide compliance checks.
-version: 3.52.0
+version: 3.54.0
 protocol: null
 dependencies:
   - ct-spec-writer
@@ -16,7 +16,7 @@ compatibility:
   - gemini-cli
 license: MIT
 metadata:
-  version: 3.52.0
+  version: 3.54.0
   tier: core
   install: harness
   covers:
@@ -56,7 +56,7 @@ surfaces** — do not present them as the default path to agents.
 
 T13361 retired the legacy verbs `search`, `find`, `rank` (use `query`),
 `generate`, `export` (use `llm-output`), `gap-check` (use `check`), and
-`import`; `sync` stays until the T9645 reingest workflow migrates, and
+`import`; `sync` stays: the CI docs drift gate names it as the fix, and
 `status` stays agent-facing per `cleodocs-rearch-design` §6.
 
 `cleo docs stats` (T13363) is a read-only adoption-metrics probe: add:update

@@ -1,8 +1,8 @@
 /**
  * T9645 — End-to-end round-trip test for the post-merge docs re-ingest flow.
  *
- * This test simulates the exact sequence the
- * `.github/workflows/docs-reingest.yml` workflow performs after a PR merges:
+ * This test runs the sequence that re-ingests a published doc after an edit on
+ * disk (the workflow that ran it after a merge found no ledger and is gone, T16244):
  *
  *   1. Seed a blob and `cleo docs publish` it to a git-tracked path (RT-A).
  *   2. Edit the on-disk file (simulates a PR that touched the published doc).

@@ -292,7 +292,7 @@ describe('the shipped surfaces are clean', () => {
 
   it('every workflow run: block declares every flag it passes', () => {
     const files = [
-      '.github/workflows/worktree-cleanup.yml',
+      '.github/workflows/merge-close.yml',
       '.github/workflows/release-prepare.yml',
       'packages/core/templates/workflows/release-rollback.yml.tmpl',
       'packages/core/templates/workflows/release-publish.yml.tmpl',

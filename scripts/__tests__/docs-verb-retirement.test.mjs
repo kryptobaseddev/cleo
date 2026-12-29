@@ -12,10 +12,8 @@
  *   - `docs status` stays — the spec §6 tension resolution keeps it
  *     agent-facing (the Council had listed it as legacy; cleo-dev-mac's
  *     correction is incorporated in the spec);
- *   - `docs sync` is RETAINED for now: the T9645 docs-reingest workflow
- *     invokes `docs sync --from/--for/--name` in CI and no replacement verb
- *     exists — the AC3 production-caller check blocks its removal until that
- *     workflow migrates (see the T13361 report).
+ *   - `docs sync` stays: the CI docs drift gate names
+ *     `docs sync --from/--for/--name` as the fix, and no other verb does it.
  *
  * @task T13361
  */
@@ -57,7 +55,7 @@ describe('T13361 — legacy docs verbs are retired from the command registry', (
     expect(docsSubs.has('status')).toBe(true);
   });
 
-  it('docs sync is retained until the T9645 reingest workflow migrates (AC3 caller check)', () => {
+  it('docs sync is retained: the CI docs drift gate names it as the fix', () => {
     expect(docsSubs.has('sync')).toBe(true);
   });
 });

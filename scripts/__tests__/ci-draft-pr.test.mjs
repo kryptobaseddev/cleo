@@ -27,6 +27,8 @@ const HEAVY = [
   'post-build-checks',
   'continuity-parts',
   'continuity-gate',
+  // T16244: without the shared build it builds the repository itself.
+  'changeset-lint',
   'worktree-napi-gate',
   'cant-napi-gate',
   'cleo-supervisor-smoke-gate',

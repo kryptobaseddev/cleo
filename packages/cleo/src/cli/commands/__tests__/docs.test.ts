@@ -237,7 +237,7 @@ describe('docsCommand (native citty)', () => {
 
   it('has sync and check subcommands', () => {
     // T13361: gap-check retired (replaced by docs check); sync retained until
-    // the T9645 reingest workflow migrates off it.
+    // the CI docs drift gate stops naming it as the fix.
     const subs = docsCommand.subCommands as Record<string, unknown> | undefined;
     expect(subs).toBeDefined();
     expect(subs?.['sync']).toBeDefined();

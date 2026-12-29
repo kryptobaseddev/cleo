@@ -1788,7 +1788,7 @@ jobs:
           fi
           if [ $rc -eq 2 ]; then
             echo "::error::docs SSoT drift detected — published files have diverged from the blob store."
-            echo "::error::Run \`cleo docs sync --from <path> --for <ownerId> --name <blobName>\` for each drifted entry, or wait for the docs-reingest workflow after merge."
+            echo "::error::Run \`cleo docs sync --from <path> --for <ownerId> --name <blobName>\` for each drifted entry."
             exit 2
           fi
           echo "::error::cleo docs status failed with exit $rc"
@@ -1982,7 +1982,9 @@ jobs:
     # build and the release readiness preflight.
     name: Changeset Lint (T13281)
     needs: [ changes, build ]
-    if: always() && needs.changes.result == 'success' && (needs.build.result == 'success' || needs.build.result == 'skipped')
+    # T16244: not on a draft, where the shared build is skipped and this job
+    # built the whole repository for a parse of under a second.
+    if: always() && needs.changes.result == 'success' && needs.changes.outputs.draft != 'true' && (needs.build.result == 'success' || needs.build.result == 'skipped')
     runs-on: ubuntu-latest
     timeout-minutes: 25
     steps:
