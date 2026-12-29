@@ -23,6 +23,8 @@ import {
   controlRow,
   countedHolds,
   describeResults,
+  gateParts,
+  gateRows,
   keepsHold,
   listsLeftFiles,
   namedReads,
@@ -421,6 +423,23 @@ it('fails the gate on any missing scenario, missing or false check, or unnoticed
   }
   const failed = rows.map((row) => (row.mode === 'dense' ? { mode: 'dense', checks: {} } : row));
   expect(continuityVerdict(failed).passed).toBe(false);
+});
+
+it('scores every row of the gate in exactly one of its parts (T16424)', () => {
+  const rows = completeGate();
+  expect(gateParts.flatMap((part) => gateRows(part)).sort()).toEqual(
+    rows.map((row) => row.mode).sort(),
+  );
+  for (const part of gateParts) {
+    const own = rows.filter((row) => gateRows(part).includes(row.mode));
+    expect(continuityVerdict(own, part)).toEqual({ passed: true, recovered: true });
+    expect(continuityVerdict(rows, part).passed).toBe(false);
+    for (const [index, row] of own.entries()) {
+      expect(continuityVerdict(own.toSpliced(index, 1), part).passed, row.mode).toBe(false);
+      const broken = 'red' in row ? { ...row, red: false } : { ...row, checks: {} };
+      expect(continuityVerdict(own.with(index, broken), part).passed, row.mode).toBe(false);
+    }
+  }
 });
 
 it('requires evidence for worker ownership, actor binding and a partial board', () => {
