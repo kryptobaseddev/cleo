@@ -324,9 +324,9 @@ export const EXEMPT = {
   },
   'packages/core/src/store/sync/conflicts.ts': {
     _sync_conflict: {
-      count: 4,
+      count: 5,
       reason:
-        "conflict log (local-only): one row per conflict an apply recorded, written in the apply frame's transaction, and marked resolved by `cleo cloud conflicts resolve` (T12344) or when the held collision it records settles (T13397), or held again so a write an older release refused gets one more turn (T16168)",
+        "conflict log (local-only): one row per conflict an apply recorded, written in the apply frame's transaction, and marked resolved by `cleo cloud conflicts resolve` (T12344) or when the held collision it records settles (T13397), or held again so a write an older release refused gets one more turn (T16168); a readable stream's conflicts as the server has them (T16536)",
     },
   },
   'packages/core/src/store/sync/field-leave.ts': {
@@ -391,42 +391,32 @@ export const EXEMPT = {
   'packages/core/src/store/sync/inherit.ts': {
     _sync_capture: { count: 1, reason: SEALER },
     _sync_txn: {
-      count: 3,
-      reason: `${SEALER}; a rebind also inherits the transactions of segments it never pushed (T13278), and the apply inherits a retired replica's unsequenced transactions (T15148)`,
+      count: 4,
+      reason: `${SEALER}; a rebind also inherits the transactions of segments it never pushed (T13278), the apply inherits a retired replica's unsequenced transactions (T15148), and the copy reconcile takes the unsent ones over (T16418)`,
     },
     _sync_segment: {
       count: 1,
       reason:
         'segment outbox (local-only): a rebind marks the segments the old replica never pushed inherited (§1.5 H3, T13278)',
     },
+    _sync_segment_txn: {
+      count: 1,
+      reason:
+        'segment membership (local-only): an unsent transaction the copy reconcile takes over leaves its old segment (T16418)',
+    },
+    _sync_authored: {
+      count: 1,
+      reason: `${SEALER}; an unsent transaction the copy reconcile takes over is authored under its new id (T16418)`,
+    },
+    _sync_meta: {
+      count: 1,
+      reason: `${SYNC_BOOKKEEPING}; the copy reconcile marks up to where unsent transactions were taken over (T16418)`,
+    },
   },
   'packages/core/src/store/sync/rebind.ts': {
     _sync_meta: {
-      count: 5,
-      reason: `${SYNC_BOOKKEEPING}; the rebind at head clears sync.undo_budget_exceeded, records and clears its pending server half, and resets the foreign-touch keys (§3.5 D5, T13278); settleRetireDue consumes the open pass's sync.retire_due (§1.5, T13337)`,
-    },
-    _sync_segment: {
-      count: 1,
-      reason:
-        'segment outbox (local-only): segments the server holds (per the pull cursor) are marked pushed before a rebind, never inherited (T13278)',
-    },
-    _sync_txn: {
-      count: 1,
-      reason: `${SEALER}; a rebind inherits every transaction of the old replica the stream has not sequenced (T13278)`,
-    },
-    _sync_undo: {
-      count: 1,
-      reason:
-        'capture undo (local-only): the rebind at head empties the undo log (§3.5 D5, T13278)',
-    },
-    _sync_row_undo: {
-      count: 1,
-      reason: 'row undo (local-only): the rebind at head empties the undo log (§3.5 D5, T13278)',
-    },
-    _sync_foreign_touch: {
-      count: 1,
-      reason:
-        'foreign-touch index (local-only): reset once the rebind left nothing to rewind (§3.5 Rule 3, T13278)',
+      count: 3,
+      reason: `${SYNC_BOOKKEEPING}; a rebind records and clears its pending server half (T13278); settleRetireDue consumes the open pass's sync.retire_due (§1.5, T13337)`,
     },
   },
   'packages/core/src/store/sync/reconcile.ts': {
@@ -459,6 +449,47 @@ export const EXEMPT = {
       reason: `${SYNC_BOOKKEEPING}; the copy reconcile clears sync.reconcile_due once it commits, which lets push resume (§1.5 N7, T13335)`,
     },
   },
+  'packages/core/src/store/sync/readable-pull.ts': {
+    _sync_readable_page: {
+      count: 1,
+      reason: 'staged pages (local-only): the one place a pulled page is stored (T16536)',
+    },
+    _sync_readable_outbox: {
+      count: 1,
+      reason: 'upload outbox (local-only): the outcome the server gave an own transaction (T16536)',
+    },
+    _sync_readable_aside: {
+      count: 2,
+      reason:
+        'rows kept aside (local-only): put when not written whole, dropped when they are (T16536)',
+    },
+  },
+  'packages/core/src/store/sync/readable-stream.ts': {
+    _sync_readable_store: {
+      count: 1,
+      reason: 'readable sync state (local-only): the one writer of the store record (T15185)',
+    },
+    _sync_readable_stream: {
+      count: 1,
+      reason: "readable sync state (local-only): the one writer of a stream's state (T15185)",
+    },
+    _sync_readable_page: {
+      count: 1,
+      reason: 'staged pages (local-only): those of an earlier server epoch go (T15185)',
+    },
+    _sync_readable_upload: {
+      count: 1,
+      reason: 'upload progress (local-only): that of a finished handshake goes (T15185)',
+    },
+    _sync_readable_upload_item: {
+      count: 1,
+      reason: 'upload progress (local-only): that of a finished handshake goes (T15185)',
+    },
+    _sync_readable_numbers: {
+      count: 1,
+      reason: 'number blocks (local-only): those of an earlier replica id go (T15185)',
+    },
+  },
   'packages/core/src/store/sync/retire.ts': {
     _sync_txn: {
       count: 1,
@@ -488,9 +519,9 @@ export const EXEMPT = {
   'packages/core/src/store/sync/schema.ts': { _sync_meta: { count: 1, reason: SYNC_BOOKKEEPING } },
   'packages/core/src/store/sync/repair.ts': {
     _sync_capture: {
-      count: 2,
+      count: 3,
       reason:
-        "repair diff (local-only): writes THIS store's repair captures (I/U from the live row, D for an orphan) for the sealer to seal (§4.4, T12987)",
+        "repair diff (local-only): writes THIS store's repair captures (I/U from the live row, D for an orphan) and their clocks (T16418) for the sealer to seal (§4.4, T12987)",
     },
     _sync_frame: {
       count: 1,
@@ -609,7 +640,7 @@ export const EXEMPT = {
       reason:
         'foreign-touch index (local-only): rows applied foreign txns touched, for the own-echo fast path; pruned past the oldest unsequenced local txn (T13193)',
     },
-    _sync_meta: { count: 4, reason: SYNC_BOOKKEEPING },
+    _sync_meta: { count: 5, reason: SYNC_BOOKKEEPING },
     _sync_row_undo: {
       count: 3,
       reason:

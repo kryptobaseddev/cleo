@@ -1096,7 +1096,10 @@ describe('undo budget (§3.5 Rule 2, D5)', () => {
     const over = sync(a, published.length, { undoBudgetBytes: held });
     expect(over.undoBudget).toMatchObject({ state: 'exceeded' });
     expect(over.undoBudget?.exceededAt).not.toBeNull();
-    expect(sync(a).undoBudget, 'the warning is persistent until a rebind').toMatchObject({
+    expect(
+      sync(a, published.length, { undoBudgetBytes: held }).undoBudget,
+      'the warning is persistent until the undo drains',
+    ).toMatchObject({
       state: 'exceeded',
       exceededAt: over.undoBudget?.exceededAt,
     });
@@ -1120,7 +1123,9 @@ describe('undo budget (§3.5 Rule 2, D5)', () => {
     expect((await readStoreSyncStream(a.db, 'project', null, 'cleo.db')).undo.state).toBe(
       'exceeded',
     );
-    expect((await runSyncRepair(join(dir, 'aaaa'))).undo.state).toBe('exceeded');
+    const plan = await runSyncRepair(join(dir, 'aaaa'));
+    expect(plan.undo.state).toBe('exceeded');
+    expect(plan.undoWarning).toContain('Nothing is dropped');
     expect((await runSyncRepair(join(dir, 'aaaa'), { repair: true })).undo.state).toBe('exceeded');
   });
 });

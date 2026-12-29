@@ -3502,10 +3502,13 @@ export type {
   CloudStatusIncoming,
   CloudStatusLocal,
   CloudStatusOfflineDetails,
+  CloudStatusReadableStream,
   CloudStatusResult,
   CloudStatusSummary,
   CloudStatusSync,
   CloudStatusSyncStream,
+  CloudStatusUndoBudget,
+  CloudStatusUndoWaiting,
   CloudStatusVerdict,
   CloudSyncDisabled,
   CloudSyncFact,
@@ -3527,6 +3530,8 @@ export type {
   NexusDeviceListState,
   NexusErrorMapping,
   NexusStatusCheckId,
+  ReadableSyncComparison,
+  ReadableSyncState,
 } from './nexus-cloud.js';
 export {
   CLOUD_STATUS_VERDICTS,
