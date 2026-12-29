@@ -382,10 +382,7 @@ describe('a store that moved sends its work under the new id and retires the old
       ['write', ['I', 'uid-T2', expect.arrayContaining(['title', 'status'])]],
       ['write', ['U', 'uid-T1', ['title']]],
       // The status group travels whole.
-      [
-        'write',
-        ['U', 'uid-T2', ['cancellation_reason', 'cancelled_at', 'completed_at', 'status']],
-      ],
+      ['write', ['U', 'uid-T2', ['cancellation_reason', 'cancelled_at', 'completed_at', 'status']]],
     ]);
     // A late segment of the retired replica lands after the retire.
     stream.append(late.sealed, late.rs, old, DEV_A);

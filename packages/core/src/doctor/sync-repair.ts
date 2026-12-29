@@ -25,7 +25,7 @@ import {
 } from '../store/dual-scope-db.js';
 import { openCleoDbSnapshot } from '../store/open-cleo-db.js';
 import { HELD_WARN_DAYS, type HoldsReport, holdsReport } from '../store/sync/held.js';
-import { type UnsentRebindRow, unsentRebindRows } from '../store/sync/reconcile.js';
+import type { UnsentRebindRow } from '../store/sync/reconcile.js';
 import { type RepairReport, repairSuspectTables } from '../store/sync/repair.js';
 import { listReplicas } from '../store/sync/replica.js';
 import { readDeviceRegistry } from '../store/sync/replica-registry.js';
@@ -101,10 +101,10 @@ export async function runSyncRepair(
       undoBudgetRebinds: [],
     };
   }
-  const [{ readStoreSyncStream }, { describeUndoBudget }] = await Promise.all([
-    import('../cloud/nexus-cloud-status.js'),
-    import('../store/sync/undo-waiting.js'),
-  ]);
+  // Loaded here: `cleo doctor` loads this module without running it.
+  const { readStoreSyncStream } = await import('../cloud/nexus-cloud-status.js');
+  const { unsentRebindRows } = await import('../store/sync/reconcile.js');
+  const { describeUndoBudget } = await import('../store/sync/undo-waiting.js');
   const read = async (db: DatabaseSync, report: RepairReport): Promise<SyncRepairResult> => {
     const { undo, disabled } = await readStoreSyncStream(db, scope, null, dbPath);
     return {
