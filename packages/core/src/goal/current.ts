@@ -198,8 +198,8 @@ async function goalsToShow(
 ): Promise<{ readonly open: OpenGoal[]; readonly ended: OpenGoal[] }> {
   const stored = await storedRuns(root);
   const home = realpathSync(resolveStoreOwnerRoot(root));
-  const found: (OpenGoal & { readonly over: boolean; readonly ledger?: number })[] =
-    await openInHarness(root);
+  type Shown = OpenGoal & { readonly over: boolean; readonly ledger?: number };
+  const found: Shown[] = await openInHarness(root);
   const seen = new Set<string>();
   for (const at of new Set([root, home, ...[...stored.values()].map((row) => row.root)])) {
     if (!existsSync(at)) continue;
@@ -253,7 +253,7 @@ async function goalsToShow(
     });
   }
   /** Whether all the work in the stored ledger of `goal` is also in that of `other`. */
-  const isInside = (goal: OpenGoal, other: (typeof found)[number]): boolean => {
+  const isInside = (goal: Shown, other: Shown): boolean => {
     const mine = stored.get(goal.id)?.ledger;
     if (!mine?.bytes) return true;
     const its = isGone(other) ? stored.get(other.id)?.ledger : undefined;
@@ -264,7 +264,7 @@ async function goalsToShow(
     return start === mine.sha256;
   };
   /** Of a goal without files: whether a later run, or the same run elsewhere, speaks for it. */
-  const replaced = (goal: OpenGoal, index: number): boolean =>
+  const replaced = (goal: Shown, index: number): boolean =>
     isGone(goal) &&
     found.some((other, i) => {
       if (other.slug !== goal.slug) return false;
@@ -287,8 +287,7 @@ async function goalsToShow(
         (b.ledger ?? 0) - (a.ledger ?? 0) ||
         b.run.updatedAt - a.run.updatedAt,
     );
-  const plain = ({ over: _over, ledger: _ledger, ...goal }: (typeof goals)[number]): OpenGoal =>
-    goal;
+  const plain = ({ over: _over, ledger: _ledger, ...goal }: Shown): OpenGoal => goal;
   return {
     open: goals.filter((goal) => !goal.over).map(plain),
     ended: goals

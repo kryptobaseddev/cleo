@@ -254,6 +254,6 @@ export const resumeCommand = defineCommand({
         },
       },
     });
-    await endsWereShown(board.summary.goal, startedAt);
+    await endsWereShown(result.board.summary.goal, startedAt);
   },
 });
