@@ -18,6 +18,7 @@ import { type ChildProcess, spawn } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { once } from 'node:events';
 import {
+  chmodSync,
   existsSync,
   mkdirSync,
   readdirSync,
@@ -630,6 +631,28 @@ describe('a damaged live docs database (T16488)', () => {
     expect(live()).toEqual(before);
     expect(keptFiles()).toEqual([]);
   });
+
+  it.skipIf(process.platform === 'win32' || process.getuid?.() === 0)(
+    'a byte file that the disk does not take is named, and nothing is replaced (T16490)',
+    async () => {
+      addBlob('# only live\n');
+      const before = live();
+      const store = readFileSync(join(cleoDir, 'cleo.db'));
+      chmodSync(pool, 0o555);
+      try {
+        await expect(restore()).rejects.toThrow(
+          new RegExp(
+            `E_STORE_COPY_FAILED: a copy of 1 MiB could not be written to ${pool}: EACCES`,
+          ),
+        );
+      } finally {
+        chmodSync(pool, 0o755);
+      }
+      expect(live()).toEqual(before);
+      expect(readFileSync(join(cleoDir, 'cleo.db')).equals(store)).toBe(true);
+      expect(keptFiles()).toEqual([]);
+    },
+  );
 
   it('when its files cannot be copied, nothing is replaced and no partial copy stays', async () => {
     damage('header');

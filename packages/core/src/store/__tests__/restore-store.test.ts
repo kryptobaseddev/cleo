@@ -27,7 +27,9 @@ import {
 } from 'node:fs';
 import { basename, join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
+import { getCleoScratchRoot } from '@cleocode/paths';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import * as paths from '../../paths.js';
 import { listSystemBackups, restoreBackup } from '../../system/backup.js';
 import * as lock from '../lock.js';
 import * as openDb from '../open-cleo-db.js';
@@ -80,6 +82,17 @@ const restore = (o: {
   assumeStoppedIfUnverifiable?: boolean;
   now?: Date;
 }) => restoreStoreSnapshot({ projectRoot: env.tempDir, cwd: env.tempDir, ...o });
+
+/** What the file system answers when it takes no write. */
+const diskError = (code: string, path: string) =>
+  Object.assign(new Error(`${code}: write refused, copyfile '${path}'`), {
+    code,
+    syscall: 'copyfile',
+  });
+
+/** The refusal names the space needed, the folder and the error. */
+const copyRefused = (folder: string, code: string) =>
+  new RegExp(`E_STORE_COPY_FAILED: a copy of \\d+ MiB could not be written to ${folder}: ${code}`);
 
 async function setUp(): Promise<void> {
   env = await createTestDb();
@@ -692,10 +705,10 @@ describe('restoreStoreSnapshot (T13240)', () => {
       vi.spyOn(openDb, 'copyRepairOriginals').mockImplementation((from, to, sidecars) => {
         if (!to.includes('pre-restore')) return copyOriginals(from, to, sidecars);
         writeFileSync(to, 'half');
-        throw new Error('ENOSPC: no space left on device');
+        throw diskError('ENOSPC', to);
       });
       await expect(restore({ snapshot: snap, now })).rejects.toThrow(
-        /E_RESTORE_KEEP_FAILED.*ENOSPC/,
+        copyRefused(backups, 'ENOSPC'),
       );
       expect(liveBytes()).toEqual(before);
       expect(keptBytes(earlier)).toEqual(earlierBytes);
@@ -706,6 +719,60 @@ describe('restoreStoreSnapshot (T13240)', () => {
       ).toEqual([]);
       expect(staged()).toEqual([]);
     });
+
+    describe.each(['sound', 'damaged'])('no private copy of a %s store (T16490)', (state) => {
+      let before: ReturnType<typeof liveBytes>;
+      const folder = getCleoScratchRoot();
+      beforeEach(() => {
+        if (state === 'damaged') writeFileSync(live, readFileSync(live).fill(0x42, 0, 100));
+        before = liveBytes();
+      });
+
+      /** Dry run and real run name the disk, not a holder, and replace nothing. */
+      async function expectNamed(code: string): Promise<void> {
+        const message = copyRefused(folder, code);
+        const fix = expect.stringMatching(/^Nothing was replaced\..* has \d+ MiB free/);
+        const plan = await restore({ snapshot: snap, dryRun: true });
+        expect(plan.blocked).toEqual({ reason: expect.stringMatching(message), fix });
+        for (const assumeStoppedIfUnverifiable of [false, true]) {
+          await expect(
+            restore({ snapshot: snap, assumeStoppedIfUnverifiable }),
+          ).rejects.toMatchObject({ message: expect.stringMatching(message), fix });
+        }
+        expect(liveBytes()).toEqual(before);
+        expect(readdirSync(backups).filter((f) => f.includes('pre-restore'))).toEqual([]);
+        expect(staged()).toEqual([]);
+      }
+
+      it.each(['ENOSPC', 'EDQUOT', 'EROFS', 'EIO'])('the copy fails with %s', async (code) => {
+        vi.spyOn(openDb, 'copyRepairOriginals').mockImplementation((_from, to) => {
+          throw diskError(code, to);
+        });
+        await expectNamed(code);
+      });
+
+      it('the folder for it cannot be made', async () => {
+        vi.spyOn(paths, 'allocateScratch').mockImplementation(() => {
+          throw diskError('ENOSPC', folder);
+        });
+        await expectNamed('ENOSPC');
+      });
+    });
+
+    it.skipIf(process.platform === 'win32' || process.getuid?.() === 0)(
+      'a folder that takes no copy of the backup is named (T16490)',
+      async () => {
+        const before = liveBytes();
+        const folder = join(env.tempDir, '.cleo');
+        chmodSync(folder, 0o555);
+        try {
+          await expect(restore({ snapshot: snap })).rejects.toThrow(copyRefused(folder, 'EACCES'));
+        } finally {
+          chmodSync(folder, 0o755);
+        }
+        expect(liveBytes()).toEqual(before);
+      },
+    );
 
     it('a holder that appears after the keep refuses, and the refusal names the kept files', async () => {
       const before = liveBytes();

@@ -80,6 +80,7 @@ import { formatBackupTimestamp } from './backup-sidecar.js';
 import {
   backupDocsBytes,
   DOCS_BYTES_SIDECAR_LABEL,
+  docsBytePoolDir,
   docsBytesMetaWarnings,
   docsDbPaths,
   hasDocsBytes,
@@ -91,6 +92,7 @@ import { resolveDualScopeDbPath } from './dual-scope-db.js';
 import { withLock } from './lock.js';
 import {
   captureStoreRestoreIntent,
+  copyingInto,
   copyRepairOriginals,
   openCleoDbSnapshot,
   prepareStoreRestoreIntent,
@@ -350,11 +352,16 @@ async function onPrivateCopy<T>(
   use: (copy: string) => T,
 ): Promise<T> {
   const { allocateScratch, releaseScratch } = await import('../paths.js');
-  const scratch = allocateScratch({ owner: 'store/restore-store', purpose: 'private-copy' });
+  const suffixes = ['', '-wal', '-journal'].filter((s) => existsSync(fileOf(s)));
+  const sources = suffixes.map(fileOf);
+  const scratch = copyingInto(sources, () =>
+    allocateScratch({ owner: 'store/restore-store', purpose: 'private-copy' }),
+  );
   try {
     const copy = join(scratch, 'copy.db');
-    for (const s of ['', '-wal', '-journal'])
-      if (existsSync(fileOf(s))) copyFileSync(fileOf(s), copy + s);
+    copyingInto(sources, () => {
+      for (const s of suffixes) copyFileSync(fileOf(s), copy + s);
+    });
     return use(copy);
   } finally {
     releaseScratch(scratch);
@@ -476,7 +483,11 @@ function keepRaw(
   target: string,
   kept: string,
 ): { files: readonly StoreRepairFile[]; sidecars: readonly string[] } {
-  const files = copyRepairOriginals(target, kept);
+  const files = copyingInto(
+    ['', ...SIDECARS].map((s) => target + s),
+    () => copyRepairOriginals(target, kept),
+    dirname(kept),
+  );
   const sidecars: string[] = [];
   for (const s of SIDECARS) {
     if (!existsSync(kept + s)) continue;
@@ -502,10 +513,16 @@ function keptCommits(kept: string): string[] {
  * a WAL beside it would be lost.
  */
 function stageSource(source: string, to: string): void {
-  copyDurable(source, to);
   const commits = keptCommits(source);
+  copyingInto(
+    [source, ...commits.map((suffix) => keptSidecar(source, suffix))],
+    () => {
+      copyDurable(source, to);
+      for (const suffix of commits) copyDurable(keptSidecar(source, suffix), to + suffix);
+    },
+    dirname(to),
+  );
   if (commits.length === 0) return;
-  for (const suffix of commits) copyDurable(keptSidecar(source, suffix), to + suffix);
   let failure: string | undefined;
   let db: DatabaseSync | undefined;
   try {
@@ -525,7 +542,7 @@ function stageSource(source: string, to: string): void {
     ExitCode.FILE_ERROR,
     'E_RESTORE_SNAPSHOT_INCOMPLETE',
     `the commits in ${commits.map((s) => keptSidecar(source, s)).join(', ')} could not be folded into a copy of ${source}, so nothing was replaced: ${failure ?? `${basename(String(pending))} still has content`}`,
-    'check the free disk space and run the restore again; if the kept store itself is damaged, choose another backup with `cleo backup list`',
+    `check the free disk space of ${dirname(to)} and run the restore again; if the kept store itself is damaged, choose another backup with \`cleo backup list\``,
   );
 }
 
@@ -540,7 +557,9 @@ async function verifySource(
   if (keptCommits(source).length === 0 && !basename(source).includes('.pre-restore-'))
     return verifySnapshot(source, scope);
   const { allocateScratch, releaseScratch } = await import('../paths.js');
-  const scratch = allocateScratch({ owner: 'store/restore-store', purpose: 'verify-copy' });
+  const scratch = copyingInto([source], () =>
+    allocateScratch({ owner: 'store/restore-store', purpose: 'verify-copy' }),
+  );
   try {
     const copy = join(scratch, 'cleo.db');
     stageSource(source, copy);
@@ -584,6 +603,7 @@ function keepLiveStore(target: string, sqliteDir: string, backupId: string, now:
     if (process.platform !== 'win32') repairFsync(sqliteDir);
   } catch (err) {
     for (const file of own) rmSync(file, { force: true });
+    if (err instanceof CleoError) throw err;
     // @sync-invariant none:local-only the safety copy of the local store failed; nothing is replaced
     throw restoreError(
       ExitCode.FILE_ERROR,
@@ -621,7 +641,10 @@ async function assertUnchangedSinceKept(
   } catch (err) {
     if (!(err instanceof CleoError)) throw err;
     // @sync-invariant none:local-only a holder appeared after the keep; nothing is replaced
-    throw new CleoError(err.code, `${err.message}${where}`, err.fix ? { fix: err.fix } : undefined);
+    throw new CleoError(err.code, `${err.message}${where}`, {
+      ...(err.fix ? { fix: err.fix } : {}),
+      ...(err.codeName ? { codeName: err.codeName } : {}),
+    });
   }
   const { assertRepairOriginals } = await import('./repair-store-files.js');
   try {
@@ -716,6 +739,16 @@ async function keepLiveDocs(
     const raw = live.map(({ file, kept }) => keepRaw(file, kept));
     for (const { file } of live) await assertDocsDbFree(file, vouched);
     const captured = backupDocsBytes(cleoDir, sqliteDir, keepId);
+    const unpooled = captured?.unpooled;
+    if (unpooled)
+      copyingInto(
+        [unpooled.file],
+        () => {
+          // @sync-invariant none:local-only a live docs file was not kept; nothing is replaced
+          throw unpooled.error;
+        },
+        docsBytePoolDir(sqliteDir),
+      );
     for (const [i, { label, kept }] of live.entries()) {
       const sidecars = raw[i]?.sidecars ?? [];
       if (captured?.dbs.includes(label)) {

@@ -94,6 +94,8 @@ export interface DocsBytesBackupSummary {
   readonly pooled: number;
   /** What could not be captured. */
   readonly skipped: readonly string[];
+  /** The first byte file that could not be written to the pool, and why (T16490). */
+  readonly unpooled?: { readonly file: string; readonly error: unknown };
 }
 
 /** The shared byte pool of a backup directory (`.cleo/backups/sqlite` -> `.cleo/backups/blobs`). */
@@ -213,6 +215,7 @@ export function backupDocsBytes(
     const files: string[] = [];
     for (const tree of DOCS_BYTE_TREES) walkFiles(cleoDir, join(cleoDir, tree), files);
     let pooled = 0;
+    let unpooled: DocsBytesBackupSummary['unpooled'];
     for (const rel of files) {
       if (isDocsDbFile(rel)) continue;
       try {
@@ -226,7 +229,12 @@ export function backupDocsBytes(
         const abs = join(cleoDir, rel);
         const sha256 = sha256OfFile(abs);
         if (!existsSync(join(pool, sha256))) {
-          copyAtomic(abs, join(pool, sha256));
+          try {
+            copyAtomic(abs, join(pool, sha256));
+          } catch (error) {
+            unpooled ??= { file: abs, error };
+            throw error;
+          }
           pooled++;
         }
         sidecar.files.push({ path: rel, sha256 });
@@ -248,6 +256,7 @@ export function backupDocsBytes(
       files: sidecar.files.length,
       pooled,
       skipped,
+      ...(unpooled ? { unpooled } : {}),
     };
   });
 }

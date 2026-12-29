@@ -1,0 +1,17 @@
+---
+id: t16490-restore-names-a-full-disk
+tasks: [T16490]
+kind: fix
+summary: "restore backup says when the disk does not take a copy, with the folder and the space needed, instead of asking to stop every process"
+---
+
+When the private copy for the check could not be written, for example on a full
+disk, `cleo restore backup` answered that it cannot tell who uses the store and
+advised to stop every process.
+
+- A copy that the disk or the folder refuses is now `E_STORE_COPY_FAILED`, with
+  the folder, the space needed and the error of the system. This covers the
+  private copies, the copy of the backup, the raw copies of the replaced files and
+  the pool of docs bytes. The dry run reports it in `blocked`.
+- Nothing is replaced then. A live docs byte file that could not be written to
+  the pool used to be left out of the kept backup without a word.

@@ -55,6 +55,7 @@
  */
 
 import {
+  accessSync,
   closeSync,
   constants,
   copyFileSync,
@@ -78,6 +79,7 @@ import type {
 } from '@cleocode/contracts/db-recovery.js';
 import { ExitCode } from '@cleocode/contracts/exit-codes.js';
 import { pushWarning } from '@cleocode/lafs/envelope';
+import { getCleoScratchRoot } from '@cleocode/paths';
 import { CleoError } from '../errors.js';
 import { allocateScratch, releaseScratch, resolveOrCwd } from '../paths.js';
 import { getProjectInfoSync } from '../project-info.js';
@@ -601,6 +603,60 @@ export function repairFsync(file: string): void {
     fsyncSync(fd);
   } finally {
     closeSync(fd);
+  }
+}
+
+/** The answers of a disk or folder that does not take a copy. */
+const WRITE_REFUSALS = new Set(['ENOSPC', 'EDQUOT', 'EFBIG', 'EROFS', 'EIO', 'EACCES', 'EPERM']);
+
+/** Whether this user may read `file`; one that is not there stands in nobody's way. */
+function isReadable(file: string): boolean {
+  if (!existsSync(file)) return true;
+  try {
+    accessSync(file, constants.R_OK);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Run a step that copies `sources` into `folder` (default: the scratch root).
+ * When the disk or the folder does not take the copy, say so, with the folder
+ * and the space needed (T16490): it says nothing about who uses the store.
+ */
+export function copyingInto<T>(
+  sources: readonly string[],
+  copy: () => T,
+  folder = getCleoScratchRoot(),
+): T {
+  try {
+    return copy();
+  } catch (error) {
+    if (
+      !(error instanceof Error) ||
+      !('code' in error) ||
+      !WRITE_REFUSALS.has(String(error.code)) ||
+      // Not the copy but the original could not be read.
+      ('syscall' in error && error.syscall === 'read') ||
+      !sources.every(isReadable)
+    )
+      throw error;
+    const bytes = sources.reduce(
+      (sum, file) => sum + (statSync(file, { throwIfNoEntry: false })?.size ?? 0),
+      0,
+    );
+    const space = `${Math.max(1, Math.ceil(bytes / 1024 ** 2))} MiB`;
+    // @sync-invariant none:local-only a local copy of store files failed; no synced row is written
+    throw new CleoError(
+      ExitCode.FILE_ERROR,
+      `E_STORE_COPY_FAILED: a copy of ${space} could not be written to ${folder}: ${error.message}`,
+      {
+        codeName: 'E_STORE_COPY_FAILED',
+        fix: `Nothing was replaced. Make sure that ${folder} has ${space} free and can be written, then run the same command again.`,
+        cause: error,
+      },
+    );
   }
 }
 
