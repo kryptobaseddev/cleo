@@ -276,6 +276,12 @@ export const EXEMPT = {
       reason: 'exodus recovery identity (local-only): names this store file during a migration',
     },
   },
+  'packages/core/src/store/gone-rows.ts': {
+    brain_schema_meta: {
+      count: 1,
+      reason: 'highest deleted number of a table with counted ids (local-only); never synced',
+    },
+  },
   'packages/core/src/store/legacy-tasks-lineage.ts': {
     __drizzle_migrations: { count: 2, reason: MIGRATION_JOURNAL },
   },

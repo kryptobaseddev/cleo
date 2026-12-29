@@ -19,12 +19,14 @@ import type { DatabaseSync } from 'node:sqlite';
 import type { TableClass, TableScope } from '@cleocode/contracts';
 import type { LedgerValue, LedgerWireValue } from '@cleocode/contracts/ledger';
 import {
+  type PruneCutoff,
   READABLE_SYNC_LIMITS,
   type SyncListSum,
   type SyncReport,
   type TravellingConflictValues,
   type UploadPageItems,
 } from '@cleocode/contracts/readable-sync';
+import { highestDeletedNumber, pruneCutoffOf } from '../gone-rows.js';
 import {
   BIRTH_FP_COLUMN,
   rowIdentitySpec,
@@ -131,8 +133,11 @@ class StreamPages {
     { rows: { key: string; value: string }[]; merge: { key: string; value: string }[] }
   >();
   readonly conflicts: { key: string; value: string }[] = [];
+  readonly pruned: { key: string; value: string }[] = [];
   /** Goes with the first page. */
   highest: Record<string, number> = {};
+  /** Go with the first page too. */
+  cutoffs: PruneCutoff[] = [];
   pages = 0;
   private rows: UploadPageItems['rows'][number][] = [];
   private rowDigests: RowDigests[] = [];
@@ -157,8 +162,8 @@ class StreamPages {
   }
 
   private frame(): number {
-    const { highest } = this;
-    return Buffer.byteLength(canonicalJson({ rows: [], conflicts: [], cutoffs: [], highest }));
+    const { cutoffs, highest } = this;
+    return Buffer.byteLength(canonicalJson({ rows: [], conflicts: [], cutoffs, highest }));
   }
 
   addRow(tbl: string, uid: string, row: SyncRow, digests: RowDigests): void {
@@ -168,6 +173,11 @@ class StreamPages {
     this.rowDigests.push(digests);
   }
 
+  addCutoff(cutoff: PruneCutoff): void {
+    this.cutoffs.push(cutoff);
+    this.pruned.push({ key: cutoff.tbl, value: cutoff.cutoffHlc });
+  }
+
   addConflict(conflict: UploadConflict, digest: string): void {
     this.makeRoom(conflict);
     this.open.push(conflict);
@@ -175,17 +185,17 @@ class StreamPages {
   }
 
   flush(): void {
-    const { rows, open: conflicts, highest, rowDigests, conflictDigests } = this;
-    if (rows.length + conflicts.length + Object.keys(highest).length === 0) return;
+    const { rows, open: conflicts, cutoffs, highest, rowDigests, conflictDigests } = this;
+    if (rows.length + conflicts.length + cutoffs.length + Object.keys(highest).length === 0) return;
     this.rows = [];
     this.open = [];
     this.rowDigests = [];
     this.conflictDigests = [];
+    this.cutoffs = [];
     this.highest = {};
     this.bytes = 0;
     this.pages += 1;
-    // A store records no prune cutoffs yet.
-    const items = { rows, conflicts, cutoffs: [], highest };
+    const items = { rows, conflicts, cutoffs, highest };
     this.onPage({ stream: this.stream, items, rowDigests, conflictDigests });
   }
 
@@ -197,7 +207,7 @@ class StreamPages {
           { ...listSum(rows), merge: sha256(checksumText(merge)) },
         ]),
       ),
-      cutoffs: listSum([]),
+      cutoffs: listSum(this.pruned),
       conflicts: listSum(this.conflicts),
     };
   }
@@ -259,7 +269,7 @@ function writersOf(row: SyncRow, origin: string): Set<string> {
 function highestNumber(db: DatabaseSync, name: string, table: SyncRowsTable): number {
   const id = table.identity.displayId;
   if (!id) return 0;
-  let highest = 0;
+  let highest = highestDeletedNumber(db, name);
   const ids = db.prepare(`SELECT ${q(id.column)} AS id FROM main.${q(name)}`).iterate();
   for (const row of ids) {
     if (typeof row.id !== 'string' || !row.id.startsWith(id.prefix)) continue;
@@ -378,6 +388,8 @@ function read(db: DatabaseSync, opts: UploadReadOptions): UploadReading {
     const pages = pagesOf(table.class);
     const highest = pages ? highestNumber(db, name, table) : 0;
     if (pages && highest > 0) pages.highest[name] = highest;
+    const cutoff = pages && table.appendOnly ? pruneCutoffOf(db, name) : undefined;
+    if (cutoff) pages?.addCutoff(cutoff);
   }
 
   /** The rows that are in the report, by table: whether each is live. */

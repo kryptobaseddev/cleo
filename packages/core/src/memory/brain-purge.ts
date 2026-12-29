@@ -14,6 +14,8 @@
  */
 
 import { inArray, ne, sql } from 'drizzle-orm';
+import { rememberDeletedNumbers } from '../store/gone-rows.js';
+import { inSavepoint } from '../store/memory-accessor.js';
 import { getBrainDb, getBrainNativeDb } from '../store/memory-sqlite.js';
 import {
   brainDecisions,
@@ -182,7 +184,13 @@ export async function purgeBrainNoise(projectRoot: string): Promise<PurgeResult>
   const decisionsDeleted = decisionsToDelete.length;
   if (decisionsDeleted > 0) {
     const ids = decisionsToDelete.map((r) => r.id);
-    await db.delete(brainDecisions).where(inArray(brainDecisions.id, ids));
+    // In one transaction: a deleted number is never given out again (T16505).
+    const nativeDb = getBrainNativeDb(projectRoot);
+    if (!nativeDb) throw new Error('purgeBrainNoise: the brain store is not open');
+    inSavepoint(nativeDb, 'decision_purge', () => {
+      rememberDeletedNumbers(nativeDb, 'brain_decisions', ids);
+      db.delete(brainDecisions).where(inArray(brainDecisions.id, ids)).run();
+    });
   }
 
   console.log(`Decisions deleted (all except D-mntpeeer): ${decisionsDeleted}`);

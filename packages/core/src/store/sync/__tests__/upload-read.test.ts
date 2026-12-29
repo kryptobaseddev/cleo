@@ -11,17 +11,20 @@ import { join, resolve } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { READABLE_SYNC_LIMITS } from '@cleocode/contracts/readable-sync';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { pruneStaleHistory } from '../../../memory/brain-stdp.js';
 import { createMigratedStore } from '../../__tests__/migrated-store.js';
 import {
   _resetDualScopeDbCache,
   getDualScopeNativeDb,
   openDualScopeDbAtPath,
 } from '../../dual-scope-db.js';
+import { getBrainAccessor } from '../../memory-accessor.js';
 import {
   ROW_IDENTITY_META_TABLE,
   ROW_IDENTITY_RECIPE,
   ROW_IDENTITY_RECIPE_KEY,
 } from '../../row-identity.js';
+import { withApplyFrame } from '../apply/frame.js';
 import { finishCaptureFrame, openCaptureFrame, setCaptureEnabled } from '../capture.js';
 import { recordConflicts, resolveConflict } from '../conflicts.js';
 import { setSyncFlag } from '../flags.js';
@@ -277,6 +280,75 @@ describe('what a row carries', () => {
     expect(read().rows.find((r) => r.uid === 'u-old')).toMatchObject({
       ...{ deleted: true, data: {}, hlc, birthFp: 'fp-old', movedTo: 'u-new' },
     });
+  });
+
+  it('gives the number of a decision another device deleted, and never again to another one (T16505)', async () => {
+    const highest = () =>
+      Object.assign({}, ...read().pages.map((p) => p.items.highest)) as Record<string, number>;
+    write(
+      `INSERT INTO brain_decisions (id, type, decision, rationale, confidence, uid, birth_fp)
+       VALUES ('D041', 'technical', 'synthetic', 'synthetic', 'low', 'd-41', 'fp-d-41');`,
+    );
+    seal();
+    expect(highest().brain_decisions).toBe(41);
+    withApplyFrame(db, 'project', null, (api) => api.deleteRow('brain_decisions', 'd-41'));
+    expect(highest().brain_decisions).toBe(41);
+    const next = await (await getBrainAccessor(join(dir, 'a'))).addDecisionWithSequentialId({
+      ...{ id: '', type: 'technical', decision: 'next', rationale: 'synthetic' },
+      confidence: 'low',
+    });
+    expect(next.id).toBe('D042');
+  });
+
+  it('says how far an append-only table was pruned, and only then (T16505)', async () => {
+    const cutoffs = () => read().pages.flatMap((p) => p.items.cutoffs);
+    const none = { count: 0, rows: sha('') };
+    const event = (uid: string, kind: string, at: string): string =>
+      `INSERT INTO brain_weight_history (edge_from_id, edge_to_id, edge_type, weight_after,
+         delta_weight, event_kind, changed_at, uid)
+       VALUES ('a', 'b', 'co_retrieved', 1, 1, '${kind}', '${at}', '${uid}');`;
+    const clockOf = (uid: string) => readRowMeta(db, 'brain_weight_history', uid)?.hlc ?? '';
+    const prune = (retentionDays: number) => pruneStaleHistory(join(dir, 'a'), { retentionDays });
+    const daysAgo = (days: number): string =>
+      new Date(Date.now() - days * 86_400_000).toISOString().replace('T', ' ').slice(0, 19);
+    // The receipt is the newest of the old rows, and stays.
+    for (const [uid, kind, days] of [
+      ['w-1', 'ltp', 50],
+      ['w-2', 'ltp', 60],
+      ['w-kept', 'prune', 55],
+      ['w-3', 'ltp', 5],
+    ] as const) {
+      write(event(uid, kind, daysAgo(days)));
+      seal();
+    }
+    write(task('T001', 'u1'));
+    seal();
+    expect(cutoffs()).toEqual([]);
+    expect(read().report.streams[PERSONAL]?.cutoffs).toEqual(none);
+
+    const newest = clockOf('w-2');
+    expect(newest > clockOf('w-1') && newest < clockOf('w-kept')).toBe(true);
+    expect((await prune(30)).weightHistoryDeleted).toBe(2);
+    seal();
+    const cutoff = { tbl: 'brain_weight_history', cutoffHlc: newest };
+    expect(cutoffs()).toEqual([cutoff]);
+    expect(read().report.streams[PERSONAL]?.cutoffs).toEqual({
+      count: 1,
+      rows: sha(checksumText([{ key: cutoff.tbl, value: cutoff.cutoffHlc }])),
+    });
+    expect(read().rows.map((r) => r.uid)).toEqual(expect.arrayContaining(['w-kept', 'w-3']));
+
+    // A row with an older clock that is pruned later does not lower it.
+    write(event('w-4', 'ltp', daysAgo(40)));
+    seal();
+    const old = encodeHlc({ phys: 1, ctr: 0, replica });
+    upsertRowMeta(db, {
+      ...{ tbl: cutoff.tbl, uid: 'w-4', hlc: old, fhlc: null, origin: replica, actor: null },
+      ...{ version: 1, deleted: false },
+    });
+    expect((await prune(30)).weightHistoryDeleted).toBe(1);
+    seal();
+    expect(cutoffs()).toEqual([cutoff]);
   });
 
   it('gives the highest number, also of a task that is gone', () => {
