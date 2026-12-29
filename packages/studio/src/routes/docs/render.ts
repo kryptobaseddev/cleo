@@ -1,3 +1,4 @@
+import type { DocChanges } from '@cleocode/contracts/docs-library.js';
 import { pageFrame } from '@cleocode/core/docs/page-frame';
 import { Marked, type Token } from 'marked';
 import { noteParts } from './links.js';
@@ -7,6 +8,11 @@ interface NoteBlock {
   start: number;
   end: number;
   token: Token;
+}
+
+/** The first successful baseline can follow a hidden tab or a busy store. */
+export function refreshDocsList(batch: DocChanges) {
+  return batch.state === 'baseline' || (batch.state === 'delta' && batch.changes.length > 0);
 }
 
 const markdown = new Marked({
