@@ -30,6 +30,14 @@ describe('withoutHomePaths', () => {
       '~/.claude/projects/-Users-me-shop/x',
       '~/.claude/projects/-~-shop/x',
     ],
+    ['such a name at a line start', '-Users-me-shop', '-~-shop'],
+    ['a name with a space', 'open /Users/John Smith/a', 'open ~/a'],
+    ['an escaped space', 'open /Users/John\\ Smith/a', 'open ~/a'],
+    ['a name in an address', 'file:///Users/Zo%C3%A9%20Smith/a', 'file://~/a'],
+    ['Windows with a space', 'C:\\Users\\John Smith\\a.txt', '~\\a.txt'],
+    ['a decomposed accent', '/Users/zoe\u0301.b/x', '~/x'],
+    ['a removed line of a patch', '-/Users/me/a\n+/Users/me/b', '-~/a\n+~/b'],
+    ['a flag at a line start', '-I/Users/me/inc', '-I~/inc'],
   ])('%s', (_what, text, sent) => {
     expect(withoutHomePaths(text)).toBe(sent);
     expect(withoutHomePaths(sent)).toBe(sent);
@@ -54,9 +62,22 @@ describe('withoutHomePaths', () => {
     '/usr/local/bin',
     '~/shop',
     'the user goes home',
+    'cafe\u0301/Users/List.php',
+    'a-/Users/List.php',
     '',
   ])('leaves alone: %s', (text) => {
     expect(withoutHomePaths(text)).toBe(text);
+  });
+
+  it('takes more words only where a path goes on or is the whole text', () => {
+    expect(withoutHomePaths('{"cwd":"/Users/John Smith"}')).toBe('{"cwd":"~"}');
+    expect(withoutHomePaths('/Users/John Smith')).toBe('~');
+    expect(withoutHomePaths('in /Users/me yesterday')).toBe('in ~ yesterday');
+    expect(withoutHomePaths('/Users/me and /Users/you')).toBe('~ and ~');
+  });
+
+  it('reads escaped accents in JSON', () => {
+    expect(withoutHomePaths(String.raw`"/Users/zo\u00e9/x"`)).toBe('"~/x"');
   });
 
   it('reads escaped slashes in JSON', () => {
