@@ -14,6 +14,7 @@ import type {
   TaskSize,
   TaskStatus,
   TasksUpdateQueryParams,
+  TasksUpdateQueryResult,
   TaskType,
   TaskWaitingOn,
 } from '@cleocode/contracts';
@@ -370,6 +371,7 @@ export interface RetiredHoldReceipt {
 export interface UpdateTaskResult {
   /** Holds this update retired. Listed before anything else in the reply. */
   retiredHolds?: RetiredHoldReceipt[];
+  noteHolds?: TasksUpdateQueryResult['noteHolds'];
   task: Task;
   changes: string[];
   /**
@@ -477,6 +479,7 @@ export async function updateTask(
       task,
       changes: [...(written?.changes ?? []), 'status'],
       ...(written?.retiredHolds && { retiredHolds: written.retiredHolds }),
+      ...(written?.noteHolds && { noteHolds: written.noteHolds }),
       ...(written?.handoff && { handoff: written.handoff }),
     };
   }
@@ -501,8 +504,12 @@ export async function updateTask(
   let handoff: UpdateTaskResult['handoff'];
   const history = task.notes ?? [];
   let saved: ReturnType<typeof newestLeadHandoff> = null;
-  if (!checkpoint && !options.retireHandoff && notes.length)
+  let holds: boolean[] | undefined;
+  if (!checkpoint && !options.retireHandoff && notes.length) {
     (await import('./handoff-guard.js')).refuseHandoffText(...notes);
+    const { isSessionHold } = await import('../sessions/handoff.js');
+    holds = notes.map(isSessionHold);
+  }
   if (
     checkpoint ||
     options.retireHandoff ||
@@ -1276,8 +1283,20 @@ export async function updateTask(
     if (agentTitle) pushWarning({ code: 'W_AGENT_NAME_IN_TITLE', message: agentTitle });
   }
 
+  let noteHolds: UpdateTaskResult['noteHolds'];
+  if (holds) {
+    // A racing append can change the note numbers before the transaction rebases.
+    const first = (written.notes?.length ?? 0) - holds.length + 1;
+    const recognized: number[] = [];
+    const notesOnly: number[] = [];
+    for (const [i, hold] of holds.entries()) (hold ? recognized : notesOnly).push(first + i);
+    noteHolds = { recognized, notesOnly };
+    if (notesOnly.length)
+      noteHolds.ifHold = `cleo session directive add 'HOLD: <restriction and expiry>' --task ${written.id}`;
+  }
   return {
     ...(retiredHolds.length && { retiredHolds }),
+    ...(noteHolds && { noteHolds }),
     task: written,
     changes,
     ...(handoff && { handoff }),
@@ -1383,7 +1402,10 @@ export async function taskUpdate(
   updates: Omit<TasksUpdateQueryParams, 'taskId'>,
 ): Promise<
   EngineResult<
-    Pick<UpdateTaskResult, 'retiredHolds' | 'handoff'> & { task: TaskRecord; changes?: string[] }
+    Pick<UpdateTaskResult, 'retiredHolds' | 'noteHolds' | 'handoff'> & {
+      task: TaskRecord;
+      changes?: string[];
+    }
   >
 > {
   try {
@@ -1400,6 +1422,7 @@ export async function taskUpdate(
     const result = await updateTask(options, projectRoot, accessor);
     return engineSuccess({
       ...(result.retiredHolds && { retiredHolds: result.retiredHolds }),
+      ...(result.noteHolds && { noteHolds: result.noteHolds }),
       task: taskToRecord(result.task),
       changes: result.changes,
       ...(result.handoff && { handoff: result.handoff }),
