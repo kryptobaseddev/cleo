@@ -23,6 +23,8 @@ jobs:
           mkdir -p "$RUNNER_TEMP/out"
           time npm install -g @cleocode/cleo@latest 2>&1 | tail -15
           cleo --version
+      - name: install two agents
+        run: npm install -g @anthropic-ai/claude-code @openai/codex 2>&1 | tail -2 && mkdir -p "$HOME/.claude" "$HOME/.codex"
       - name: set up a new project
         run: |
           git config --global user.email ci@example.invalid
@@ -41,11 +43,16 @@ jobs:
           set +e
           step cleo session start --scope global --name first
           step cleo briefing
-          step cleo add "Build the demo" --type epic --acceptance "The demo runs" --size medium
-          epic=$(node -e 'try{const d=JSON.parse(require("fs").readFileSync("out.json","utf8"));console.log(d.data.created[0]?.id??d.data.created[0])}catch{console.log("")}')
-          step cleo add "Write the first page" --type task --parent "$epic" --acceptance "The page opens"
-          task=$(node -e 'try{const d=JSON.parse(require("fs").readFileSync("out.json","utf8"));console.log(d.data.created[0]?.id??d.data.created[0])}catch{console.log("")}')
+          id() { node -e 'try{const d=JSON.parse(require("fs").readFileSync("out.json","utf8")).data;const c=(d.created??[])[0];console.log(c?.id??c??d.id??d.saga?.id??"")}catch{console.log("")}'; }
+          step cleo saga create --title "Demo" --description "A small demo page" --acceptance "Page opens|Has a title|Has a text|Works on a phone|Is published"
+          saga=$(id)
+          step cleo add --type epic --parent "$saga" --title "Build the demo" --description "The page is built" --acceptance "Page opens|Has a title|Has a text|Works on a phone|Is published"
+          epic=$(id)
+          step cleo add --type task --parent "$epic" --title "Write the first page" --acceptance "The page opens|The page has a title|The page has a text"
+          task=$(id)
+          echo "ids: $saga $epic $task"
           step cleo next
+          step cleo claim "$task"
           step cleo focus "$task"
           step cleo show "$task"
           step cleo find page
@@ -53,5 +60,7 @@ jobs:
           step cleo memory find HTML
           step cleo briefing inject --section task-creation
           step cleo doctor
+          step cleo done "$task" --plan
+          step cleo mcp --help
           step cleo session end
           exit $fail
