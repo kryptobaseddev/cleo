@@ -117,10 +117,12 @@ it('refuses stray words and flags on every argument-free command before dispatch
   expect(paths.some((path) => path.includes(' '))).toBe(true);
 
   const error = vi.spyOn(renderers, 'cliError').mockReturnValue(undefined);
+  const refused = new Error('validation stopped dispatch');
   const exit = vi.spyOn(process, 'exit').mockImplementation(() => {
-    throw new Error('__exit__');
+    throw refused;
   });
   try {
+    const missed: string[] = [];
     for (const path of [...paths, 'version']) {
       const argv = path.split(' ');
       await preflightCommand(commands, argv);
@@ -130,9 +132,13 @@ it('refuses stray words and flags on every argument-free command before dispatch
         ['--bogus', 'E_UNKNOWN_FLAG'],
       ] as const) {
         error.mockClear();
-        await expect(preflightCommand(commands, [...argv, token]), path).rejects.toThrow(
-          '__exit__',
-        );
+        try {
+          await preflightCommand(commands, [...argv, token]);
+          missed.push(`${path} ${token}`);
+          continue;
+        } catch (cause) {
+          if (cause !== refused) throw cause;
+        }
         expect(exit).toHaveBeenLastCalledWith(6);
         expect(error.mock.lastCall?.[2], path).toMatchObject({
           name,
@@ -140,8 +146,9 @@ it('refuses stray words and flags on every argument-free command before dispatch
         });
       }
     }
+    expect(missed).toEqual([]);
     for (const args of [['show', 'T4873'], ['--', 'stray'], ['-z'], ['nonsense', '--bogus']]) {
-      await expect(preflightCommand(commands, ['plan', ...args])).rejects.toThrow('__exit__');
+      await expect(preflightCommand(commands, ['plan', ...args])).rejects.toBe(refused);
       expect(error.mock.lastCall?.[2]?.fix).toBe('cleo plan --help');
     }
   } finally {
