@@ -99,8 +99,10 @@ describe('worker MCP profile (T15065)', () => {
         '[mcp_servers.mbx]',
         'command = "agentmbx"',
         '[mcp_servers.playwright]',
+        'command = "npx"',
         '[mcp_servers.playwright.tools.browser_navigate]',
         '[mcp_servers.robloxstudio] # comment',
+        'command = "npx"',
       ].join('\n'),
     );
     const profile = codexWorkerMcp(['mbx', 'figma'], { CODEX_HOME: root });
@@ -188,7 +190,10 @@ describe('worker MCP profile (T15065)', () => {
         'args = ["mcp"]',
         '[mcp_servers.playwright]',
         'command = "npx"',
-        '[mcp_servers.robloxstudio]',
+        '[mcp_servers.docs]',
+        'url = "https://example.invalid/mcp"',
+        '[mcp_servers.no-transport]',
+        'enabled = false',
       ].join('\n'),
     );
     const report = await writeCodexWorktreeMcp(project, ['mbx'], { CODEX_HOME: root });
@@ -196,8 +201,8 @@ describe('worker MCP profile (T15065)', () => {
     expect(readFileSync(join(project, '.codex', 'config.toml'), 'utf8')).toBe(
       [
         '# CLEO worker MCP profile (generated; T15081)\n',
-        '[mcp_servers.playwright]\nenabled = false\n',
-        '[mcp_servers.robloxstudio]\nenabled = false\n',
+        '[mcp_servers.playwright]\ncommand = "false"\nenabled = false\n',
+        '[mcp_servers.docs]\nurl = "http://127.0.0.1:9/"\nenabled = false\n',
       ].join('\n'),
     );
     expect(readFileSync(join(project, '.codex', '.gitignore'), 'utf8')).toBe('*\n');
@@ -205,5 +210,50 @@ describe('worker MCP profile (T15065)', () => {
     const own = await writeCodexWorktreeMcp(project, ['mbx'], { CODEX_HOME: root });
     expect(own).toMatchObject({ applied: false });
     expect(readFileSync(join(project, '.codex', 'config.toml'), 'utf8')).toBe('model = "x"\n');
+  });
+
+  it.each([
+    ['with the server', '[mcp_servers.docs]\nurl = "https://example.invalid/mcp"\n'],
+    ['without the server', 'model = "x"\n'],
+  ])('orca codex: every table in the written file is valid on its own, user config %s (T16432)', async (_case, config) => {
+    writeFileSync(join(root, 'config.toml'), config);
+    await writeCodexWorktreeMcp(project, ['mbx'], { CODEX_HOME: root });
+    const [, ...tables] = readFileSync(join(project, '.codex', 'config.toml'), 'utf8').split(
+      /^(?=\[)/m,
+    );
+    expect(tables).toHaveLength(config.includes('docs') ? 1 : 0);
+    // Codex: "invalid transport in mcp_servers.<name>" for a table without one.
+    for (const table of tables) expect(table).toMatch(/^(command|url) = ".+"$/m);
+    expect(readFileSync(join(root, 'config.toml'), 'utf8')).toBe(config);
+  });
+
+  it('orca codex: repairs its old tables and keeps other content byte for byte (T16432)', async () => {
+    writeFileSync(join(root, 'config.toml'), '[mcp_servers.docs]\nurl = "https://a.invalid"\n');
+    mkdirSync(join(project, '.codex'));
+    const file = join(project, '.codex', 'config.toml');
+    const marker = '# CLEO worker MCP profile (generated; T15081)\n';
+    const other = 'model = "x"  # mine\n\n[tui]\ntheme = "dark"\n';
+    const edited = '\n[mcp_servers.edited]\nenabled = false\ncommand = "npx"\n';
+    const old = (name: string) => `\n[mcp_servers.${name}]\nenabled = false\n`;
+    writeFileSync(file, `${marker}${other}${old('gone')}${old('docs')}${edited}`);
+    await writeCodexWorktreeMcp(project, ['mbx'], { CODEX_HOME: root });
+    const repaired = `${marker}${other}${edited}\n[mcp_servers.docs]\nurl = "http://127.0.0.1:9/"\nenabled = false\n`;
+    expect(readFileSync(file, 'utf8')).toBe(repaired);
+    await writeCodexWorktreeMcp(project, ['mbx'], { CODEX_HOME: root });
+    expect(readFileSync(file, 'utf8')).toBe(repaired);
+  });
+
+  it('orca codex: an unreadable user config writes no entry and says what stays on (T16432)', async () => {
+    const env = { CODEX_HOME: join(root, 'nowhere') };
+    const report = await writeCodexWorktreeMcp(project, ['mbx'], env);
+    expect(report).toMatchObject({ applied: false });
+    expect(report.warning).toMatch(/every server the worker's Codex config enables stays on/);
+    expect(existsSync(join(project, '.codex'))).toBe(false);
+    const marker = '# CLEO worker MCP profile (generated; T15081)\n';
+    mkdirSync(join(project, '.codex'));
+    const file = join(project, '.codex', 'config.toml');
+    writeFileSync(file, `${marker}\n[mcp_servers.gone]\nenabled = false\n`);
+    await writeCodexWorktreeMcp(project, ['mbx'], env);
+    expect(readFileSync(file, 'utf8')).toBe(marker);
   });
 });
