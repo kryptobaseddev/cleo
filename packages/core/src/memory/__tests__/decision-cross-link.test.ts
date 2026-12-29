@@ -289,16 +289,38 @@ describe('autoCrossLinkDecision', () => {
       ]);
     });
 
-    it('leaves the links of an earlier release in place', async () => {
-      const targets = await openIndexed();
+    // A guard, not a proof of the fix: it passes on the old code too. It fails when storing
+    // decisions starts to remove links that an earlier release made (T16328 is that repair).
+    it('guard: keeps the 30 links an earlier release made for ten plain decisions', async () => {
+      await openIndexed();
+      const { getBrainNativeDb } = await import('../../store/memory-sqlite.js');
       const { autoCrossLinkDecision, extractReferencedSymbols, linkDecisionToTargets } =
         await import('../decision-cross-link.js');
-      const text = 'Compare the project index. Postpone the rest';
-      // What an earlier release stored: every capitalised word.
-      await linkDecisionToTargets(tempDir, 'D003', extractReferencedSymbols(text));
-      expect(targets('D003')).toEqual(['symbol:Compare', 'symbol:Postpone']);
-      await autoCrossLinkDecision(tempDir, 'D003', text, '');
-      expect(targets('D003')).toEqual(['symbol:Compare', 'symbol:Postpone']);
+      const decisions = [
+        'Compare the project index with the store before each release. Nobody noticed the drift for weeks. Checking it early is cheap',
+        'Keep one writer at a time. Two writers corrupted a table. Recovery took a day',
+        'Postpone the new dashboard until spring. Customers asked for exports first. Designers are busy',
+        'Send invoices on Monday morning. Payments arrive faster then. Accounting agrees',
+        'Store photos outside the database. Backups grew too large. Restores were slow',
+        'Review every change by a second person. Mistakes were found late. Reviews take minutes',
+        'Drop support for old browsers. Fewer than one percent use them. Testing costs time',
+        'Rename the lobby screen. Visitors confused it with the entrance. Signs already use the new name',
+        'Answer support mail within a day. Slow answers lose customers. Volume is low',
+        'Print labels in the warehouse. Couriers wait less. Printers are already there',
+      ];
+      const count = () =>
+        getBrainNativeDb(tempDir)
+          ?.prepare(
+            "SELECT (SELECT count(*) FROM main.brain_page_nodes WHERE id LIKE 'symbol:%') AS nodes, (SELECT count(*) FROM main.brain_page_edges WHERE provenance = 'auto:decision-cross-link') AS links",
+          )
+          .get();
+      // What an earlier release stored: every capitalised word of four or more letters.
+      for (const [i, text] of decisions.entries())
+        await linkDecisionToTargets(tempDir, `D${i}`, extractReferencedSymbols(text));
+      expect(count()).toMatchObject({ nodes: 30, links: 30 });
+      for (const [i, text] of decisions.entries())
+        await autoCrossLinkDecision(tempDir, `D${i}`, text, '');
+      expect(count()).toMatchObject({ nodes: 30, links: 30 });
     });
   });
 });
