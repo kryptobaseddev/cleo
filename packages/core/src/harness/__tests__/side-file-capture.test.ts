@@ -81,12 +81,14 @@ const capture = (
 
 const lines = (): Record<string, string>[] => {
   const dir = join(home, '.cache', 'cleo', 'side-files');
-  return readdirSync(dir).flatMap((name) =>
-    readFileSync(join(dir, name), 'utf-8')
-      .trim()
-      .split('\n')
-      .map((line) => JSON.parse(line)),
-  );
+  return readdirSync(dir)
+    .filter((name) => name.endsWith('.jsonl'))
+    .flatMap((name) =>
+      readFileSync(join(dir, name), 'utf-8')
+        .trim()
+        .split('\n')
+        .map((line) => JSON.parse(line)),
+    );
 };
 
 const resume = (content = 'where I am') => ({ file_path: join(repo, 'RESUME.md'), content });

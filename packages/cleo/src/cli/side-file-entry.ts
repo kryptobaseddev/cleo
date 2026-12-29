@@ -13,15 +13,18 @@
  * @task T16621
  */
 
-import { existsSync } from 'node:fs';
+import { existsSync, statSync } from 'node:fs';
 import { join } from 'node:path';
 import type { HookJsonValue } from '@cleocode/contracts';
+import type { SideFileTurn } from '@cleocode/core/harness/side-file-take-in.js';
 
 /** Harnesses `cleo hook side-file` answers for. */
 export const SIDE_FILE_PROVIDERS = ['claude-code', 'codex', 'kimi', 'opencode'] as const;
 
 /** One of {@link SIDE_FILE_PROVIDERS}. */
 export type SideFileProvider = (typeof SIDE_FILE_PROVIDERS)[number];
+
+type Env = Readonly<Record<string, string | undefined>>;
 
 type JsonObject = { readonly [key: string]: HookJsonValue };
 
@@ -75,6 +78,98 @@ export function personNamed(transcript: string, file: string): boolean {
   });
 }
 
+/** The session of an event, its directory and project, and what the person said in it. */
+async function callerOf(
+  provider: SideFileProvider,
+  sessionId: string,
+  event: JsonObject,
+  env: Env,
+  cwd: string,
+): Promise<SideFileTurn> {
+  const [{ isNamedFile }, { heavyHookProjectRoot }, { readTranscriptTail }] = await Promise.all([
+    import('@cleocode/core/harness/side-file-capture.js'),
+    import('@cleocode/core/resources/heavy-command.js'),
+    import('./ask-enforce-entry.js'),
+  ]);
+  const dir = typeof event.cwd === 'string' ? event.cwd : cwd;
+  const root = heavyHookProjectRoot((provider === 'claude-code' && env.CLAUDE_PROJECT_DIR) || dir);
+  const transcript = event.transcript_path;
+  const session = { provider, sessionId };
+  return {
+    ...session,
+    cwd: dir,
+    project: existsSync(join(root, '.cleo')) ? root : null,
+    named: (file) =>
+      typeof transcript === 'string'
+        ? personNamed(readTranscriptTail(transcript, TRANSCRIPT_BYTES), file)
+        : isNamedFile(session, file, env),
+    ...(typeof transcript === 'string' && {
+      started: statSync(transcript, { throwIfNoEntry: false })?.birthtimeMs,
+    }),
+  };
+}
+
+/**
+ * Take in the side files a session leaves behind when a turn or the session ends.
+ *
+ * @param provider - the harness; one without a side-file hook has nothing here.
+ * @param stdin - its `Stop` or `SessionEnd` event.
+ * @param env - environment, as for {@link sideFileHook}.
+ * @param cwd - the hook's working directory.
+ * @returns what the agent is to be told, or `''`. Silent when it was already sent on once.
+ */
+export async function sideFilesLeft(
+  provider: string,
+  stdin: string,
+  env: Env,
+  cwd: string,
+): Promise<string> {
+  const harness = SIDE_FILE_PROVIDERS.find((known) => known === provider);
+  const raw = JSON.parse(stdin) as HookJsonValue;
+  if (harness === undefined || !isRecord(raw) || typeof raw.session_id !== 'string') return '';
+  if (raw.stop_hook_active === true) return '';
+  const { leftText, takeInSideFiles } = await import('@cleocode/core/harness/side-file-take-in.js');
+  const files = await takeInSideFiles(await callerOf(harness, raw.session_id, raw, env, cwd), env);
+  return files.length === 0 ? '' : leftText(files);
+}
+
+/** Exit code that tells the `pre-commit` hook to stop the commit; every other one lets it pass. */
+export const COMMIT_REFUSED = 3;
+
+/** The variable each harness gives the commands of its agent. */
+const AGENT_SESSION: ReadonlyArray<readonly [SideFileProvider, string]> = [
+  ['claude-code', 'CLAUDE_CODE_SESSION_ID'],
+  ['codex', 'CODEX_THREAD_ID'],
+  ['kimi', 'KIMI_CODE_SESSION_ID'],
+  ['opencode', 'OPENCODE_SESSION_ID'],
+];
+
+/**
+ * Check the files an agent's commit adds, for the `pre-commit` hook.
+ *
+ * @param stdin - paths of the added files, one per line, relative to `cwd`.
+ * @param env - environment; without a harness's session id the commit is a person's.
+ * @param cwd - root of the checkout.
+ * @returns why the commit must not happen, or `''`.
+ */
+export async function sideFilesCommitted(stdin: string, env: Env, cwd: string): Promise<string> {
+  const agent = AGENT_SESSION.find(([, variable]) => env[variable]);
+  if (agent === undefined) return '';
+  const [provider, variable] = agent;
+  const { commitText, sideFilesInCommit } = await import(
+    '@cleocode/core/harness/side-file-take-in.js'
+  );
+  const files = await sideFilesInCommit(
+    await callerOf(provider, env[variable] ?? '', { cwd }, env, cwd),
+    stdin
+      .split('\n')
+      .filter(Boolean)
+      .map((path) => join(cwd, path)),
+    env,
+  );
+  return files.length === 0 ? '' : commitText(files);
+}
+
 /**
  * Answer one event of a harness.
  *
@@ -87,39 +182,22 @@ export function personNamed(transcript: string, file: string): boolean {
 export async function sideFileHook(
   provider: SideFileProvider,
   stdin: string,
-  env: Readonly<Record<string, string | undefined>>,
+  env: Env,
   cwd: string,
 ): Promise<string> {
   const raw = JSON.parse(stdin) as HookJsonValue;
   if (!isRecord(raw) || typeof raw.session_id !== 'string') return '';
   // Codex: nothing will be written, or it is written on another machine.
   if (raw.review_only === true || raw.tool_target_is_remote === true) return '';
-  const { captureSideFiles, isNamedFile, refusalText, rememberNamedFiles } = await import(
+  const { captureSideFiles, refusalText, rememberNamedFiles } = await import(
     '@cleocode/core/harness/side-file-capture.js'
   );
-  const session = { provider, sessionId: raw.session_id };
   if (raw.hook_event_name === 'UserPromptSubmit') {
-    rememberNamedFiles(session, wordsOf(raw.prompt), env);
+    rememberNamedFiles({ provider, sessionId: raw.session_id }, wordsOf(raw.prompt), env);
     return '';
   }
-  const { heavyHookProjectRoot } = await import('@cleocode/core/resources/heavy-command.js');
-  const dir = typeof raw.cwd === 'string' ? raw.cwd : cwd;
-  const root = heavyHookProjectRoot((provider === 'claude-code' && env.CLAUDE_PROJECT_DIR) || dir);
-  const transcript = raw.transcript_path;
-  const { readTranscriptTail } = await import('./ask-enforce-entry.js');
-  const refused = await captureSideFiles(
-    {
-      ...session,
-      input: raw.tool_input,
-      cwd: dir,
-      project: existsSync(join(root, '.cleo')) ? root : null,
-      named: (file) =>
-        typeof transcript === 'string'
-          ? personNamed(readTranscriptTail(transcript, TRANSCRIPT_BYTES), file)
-          : isNamedFile(session, file, env),
-    },
-    env,
-  );
+  const caller = await callerOf(provider, raw.session_id, raw, env, cwd);
+  const refused = await captureSideFiles({ ...caller, input: raw.tool_input }, env);
   if (refused.length === 0) return '';
   const reason = refusalText(refused);
   const answer: HookJsonValue =

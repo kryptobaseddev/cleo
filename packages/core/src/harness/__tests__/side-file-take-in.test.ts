@@ -1,0 +1,157 @@
+/** Side files no tool call showed: taken in at the end of a turn, stopped at a commit (T16578). */
+
+import { execFileSync } from 'node:child_process';
+import {
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  realpathSync,
+  rmSync,
+  utimesSync,
+  writeFileSync,
+} from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import type { SaveStateInput, SaveStateResult } from '@cleocode/contracts';
+import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { captureSideFiles } from '../side-file-capture.js';
+import { sideFilesInCommit, takeInSideFiles } from '../side-file-take-in.js';
+
+let root: string;
+let home: string;
+let repo: string;
+let saved: SaveStateInput[];
+let broken: boolean;
+
+beforeEach(() => {
+  root = realpathSync(mkdtempSync(join(tmpdir(), 'cleo-take-in-')));
+  home = join(root, 'home');
+  repo = join(root, 'repo');
+  mkdirSync(home);
+  mkdirSync(repo);
+  execFileSync('git', ['init', '-q', repo]);
+  saved = [];
+  broken = false;
+});
+afterEach(() => {
+  rmSync(root, { recursive: true, force: true });
+});
+
+const save = async (input: SaveStateInput): Promise<SaveStateResult> => {
+  if (broken) throw new Error('store is busy');
+  saved.push(input);
+  return {
+    id: `id${saved.length}`,
+    agent: input.agent ?? '',
+    read: 'cleo save --show',
+    revision: 1,
+    digest: '',
+    changed: true,
+    masked: input.text.includes('sk-ant-'),
+    notes: [],
+  };
+};
+
+const session = (named: readonly string[] = []) => ({
+  provider: 'claude-code',
+  sessionId: 's1',
+  cwd: repo,
+  project: repo,
+  started: Date.now() - 60_000,
+  named: (file: string) => named.includes(file),
+});
+const env = (mode = 'enforce') => ({ HOME: home, CLEO_SIDE_FILES: mode });
+const turn = (mode?: string, named?: readonly string[]) =>
+  takeInSideFiles(session(named), env(mode), save);
+const put = (name: string, text = 'where I am') => {
+  const path = join(repo, name);
+  writeFileSync(path, text);
+  const before = new Date(Date.now() - 1_000);
+  utimesSync(path, before, before);
+  return path;
+};
+
+describe('takeInSideFiles', () => {
+  it('stores a new side file a script wrote, tells once, and leaves the file', async () => {
+    const path = put('RESUME.md');
+    put('findings.md');
+    put('a.ts');
+    expect(await turn()).toEqual([{ path, kind: 'resume', id: 'id1', read: 'cleo save --show' }]);
+    expect(saved).toMatchObject([{ text: 'where I am', source: `file:${path}` }]);
+    expect(await turn()).toEqual([]);
+    expect(saved).toHaveLength(1);
+    // Written again: the next version is stored without another word.
+    put('RESUME.md', 'further');
+    utimesSync(path, new Date(), new Date(Date.now() + 5_000));
+    expect(await turn()).toEqual([]);
+    expect(saved[1]?.text).toBe('further');
+    expect(existsSync(path)).toBe(true);
+  });
+
+  it('leaves files alone that were there before the session, that git tracks, or a person asked for', async () => {
+    const old = put('TODO.md');
+    utimesSync(old, new Date(0), new Date(0));
+    put('RESUME.md');
+    execFileSync('git', ['-C', repo, 'add', 'RESUME.md']);
+    put('handoff.md');
+    expect(await turn('enforce', ['handoff.md'])).toEqual([]);
+    expect(saved).toEqual([]);
+  });
+
+  it('takes in a file the write could not store, and tries again until it can', async () => {
+    broken = true;
+    const input = { file_path: put('RESUME.md'), content: 'where I am' };
+    expect(await captureSideFiles({ ...session(), input }, env(), save)).toEqual([]);
+    expect(await turn()).toEqual([]);
+    expect(saved).toEqual([]);
+    broken = false;
+    expect(await turn()).toHaveLength(1);
+    expect(saved).toHaveLength(1);
+  });
+
+  it('finds every new file again after CLEO could not store the first', async () => {
+    put('RESUME.md');
+    put('TODO.md');
+    broken = true;
+    expect(await turn()).toEqual([]);
+    broken = false;
+    expect(await turn()).toHaveLength(2);
+  });
+
+  it('says nothing when only observing, and does nothing when off', async () => {
+    put('RESUME.md');
+    expect(await turn('off')).toEqual([]);
+    expect(saved).toEqual([]);
+    expect(await turn('observe')).toEqual([]);
+    expect(saved).toHaveLength(1);
+  });
+
+  it('does not tell the agent to drop a file whose copy has a masked secret', async () => {
+    put('RESUME.md', 'key sk-ant-xxxx');
+    expect(await turn()).toEqual([]);
+    expect(saved).toHaveLength(1);
+  });
+});
+
+describe('sideFilesInCommit', () => {
+  const commit = (paths: readonly string[], mode?: string, named?: readonly string[]) =>
+    sideFilesInCommit(session(named), paths, env(mode), save);
+
+  it('stores and holds back a staged side file, and lets the others through', async () => {
+    const path = put('RESUME.md');
+    const others = [put('README.md'), put('findings.md'), put('.env'), join(repo, 'gone.md')];
+    execFileSync('git', ['-C', repo, 'add', 'RESUME.md']);
+    expect(await commit([...others, path])).toMatchObject([{ path, id: 'id1' }]);
+    expect(saved).toHaveLength(1);
+  });
+
+  it('lets it through when the person named it, when observing, off, masked or broken', async () => {
+    const path = put('RESUME.md');
+    expect(await commit([path], 'enforce', ['RESUME.md'])).toEqual([]);
+    expect(await commit([path], 'observe')).toEqual([]);
+    expect(await commit([path], 'off')).toEqual([]);
+    expect(await commit([put('TODO.md', 'sk-ant-xxxx')])).toEqual([]);
+    broken = true;
+    expect(await commit([path])).toEqual([]);
+  });
+});

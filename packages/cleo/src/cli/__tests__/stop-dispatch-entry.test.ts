@@ -689,6 +689,35 @@ describe('long goal continuations (T15711)', () => {
   });
 });
 
+describe('side files at the end of a turn (T16578)', () => {
+  const stop = async (left: () => Promise<string>, ask?: () => Promise<string>) => {
+    const sideFiles = vi.fn(left);
+    const base = deps({ started: false, status: null, stdout: '' }, ask, false).deps;
+    const { stdout } = await stopDispatch(STOP, {}, { ...base, provider: 'codex', sideFiles });
+    return { stdout, asked: sideFiles.mock.calls.length };
+  };
+
+  it('tells the agent what was left, and nothing when nothing was or it failed', async () => {
+    const told = await stop(async () => 'RESUME.md is in CLEO');
+    expect(JSON.parse(told.stdout)).toEqual({ decision: 'block', reason: 'RESUME.md is in CLEO' });
+    expect((await stop(async () => '')).stdout).toBe('');
+    expect((await stop(async () => Promise.reject(new Error('x')))).stdout).toBe('');
+  });
+
+  it('waits for the next turn when ask-enforce already answers', async () => {
+    const answer = '{"decision":"block","reason":"ask"}\n';
+    expect(
+      await stop(
+        async () => 'left',
+        async () => answer,
+      ),
+    ).toEqual({
+      stdout: answer,
+      asked: 0,
+    });
+  });
+});
+
 describe('stopDispatch (T13796)', () => {
   it('a live goal blocks with its continuation; ask-enforce is skipped', async () => {
     vi.useFakeTimers({ toFake: ['Date'] });

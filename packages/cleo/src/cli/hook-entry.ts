@@ -1251,7 +1251,8 @@ const USAGE =
   '       cleo hook stop [--provider claude-code|codex|kimi|antigravity] < stop-input.json\n' +
   '       cleo hook session-end [--provider claude-code]\n' +
   '       cleo hook subagent-start [--provider claude-code] < subagent-start-input.json\n' +
-  '       cleo hook side-file [--provider claude-code|codex|kimi|opencode] < pre-tool-use-input.json\n';
+  '       cleo hook side-file [--provider claude-code|codex|kimi|opencode] < pre-tool-use-input.json\n' +
+  '       cleo hook side-file --commit < added-files.txt\n';
 
 /**
  * `cleo hook subagent-start` (T13667): the lean rules for harness-spawned
@@ -1281,6 +1282,16 @@ async function runSubagentStart(rest: readonly string[], io: HookIo): Promise<nu
  */
 async function runSideFile(rest: readonly string[], io: HookIo): Promise<number> {
   const entry = await import('./side-file-entry.js');
+  if (rest.includes('--commit')) {
+    try {
+      const reason = await entry.sideFilesCommitted(await io.readStdin(), io.env, io.cwd);
+      if (reason === '') return 0;
+      io.writeStderr(`${reason}\n`);
+      return entry.COMMIT_REFUSED;
+    } catch {
+      return 0; // Fail open.
+    }
+  }
   const value = providerArg(rest);
   const provider = entry.SIDE_FILE_PROVIDERS.find((p) => p === value);
   if (provider === undefined) {
@@ -1505,7 +1516,15 @@ async function runSessionEnd(rest: readonly string[], io: HookIo): Promise<numbe
     io.writeStderr(USAGE);
     return 1;
   }
-  return (await entry.sessionEndHook((line) => io.writeStderr(line))) ? 0 : 2;
+  // T16578: beside the session end, which may take all the time the harness allows.
+  const taken = import('./side-file-entry.js')
+    .then(async ({ sideFilesLeft }) =>
+      sideFilesLeft('claude-code', await io.readStdin(), io.env, io.cwd),
+    )
+    .catch(() => '');
+  const ended = await entry.sessionEndHook((line) => io.writeStderr(line));
+  await taken;
+  return ended ? 0 : 2;
 }
 
 /**

@@ -2,7 +2,7 @@
 
 import { describe, expect, it } from 'vitest';
 import { type HookIo, runHookCli } from '../hook-entry.js';
-import { personNamed } from '../side-file-entry.js';
+import { personNamed, sideFilesCommitted } from '../side-file-entry.js';
 
 async function hook(stdin: string, args: readonly string[] = []) {
   let stdout = '';
@@ -39,6 +39,13 @@ describe('cleo hook side-file', () => {
       code: 0,
       stdout: '',
     });
+  });
+});
+
+describe('cleo hook side-file --commit', () => {
+  it("lets a person's commit pass, and an agent's outside a project", async () => {
+    expect(await hook('RESUME.md\n', ['--commit'])).toEqual({ code: 0, stdout: '' });
+    expect(await sideFilesCommitted('RESUME.md\n', { CODEX_THREAD_ID: 't1' }, '/')).toBe('');
   });
 });
 

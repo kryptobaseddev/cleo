@@ -262,11 +262,21 @@ const sideFileSubcommand = defineCommand({
       type: 'string',
       description: 'Harness protocol to answer in: claude-code (default) | codex | kimi | opencode',
     },
+    commit: {
+      type: 'boolean',
+      description:
+        'For the pre-commit hook: check the added files named on stdin. Exits 3 when an agent must not commit one',
+    },
   },
   async run({ args }) {
     const { runHookCli } = await import('../hook-entry.js');
     const provider = typeof args.provider === 'string' ? args.provider : 'claude-code';
-    process.exitCode = await runHookCli(['side-file', '--provider', provider]);
+    process.exitCode = await runHookCli([
+      'side-file',
+      '--provider',
+      provider,
+      ...(args.commit === true ? ['--commit'] : []),
+    ]);
   },
 });
 
