@@ -2204,10 +2204,15 @@ jobs:
         # scripts/ci-platform-matrix.mjs selects the Node version and shard
         # count. macos-main.yml runs the scheduled macOS suite.
         include: ${{ fromJson(needs.changes.outputs.test_matrix) }}
-      # T16270: on main the first failed shard stops the others; their result
-      # cannot make the run green, and the next main run waits for this one.
-      # PR, nightly and rerun shards all finish, so each names every failure.
-      fail-fast: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' && github.run_attempt == '1' }}
+      # T16399: GitHub has no job priority, so a pull request on its own takes
+      # half its shards at a time and leaves runners to main, releases and
+      # joint branches (release/, train/), which have no limit (256 is GitHub's own).
+      max-parallel: ${{ github.event_name == 'pull_request' && !startsWith(github.head_ref, 'train/') && !startsWith(github.head_ref, 'release/') && 4 || 256 }}
+      # T16270, T16399: on main, and on a pull request that is not a joint or
+      # release branch, the first failed shard stops the others; their result
+      # cannot make the run green. Joint, release, nightly and rerun shards all
+      # finish, so each names every failure.
+      fail-fast: ${{ (github.event_name == 'push' && github.ref == 'refs/heads/main' && github.run_attempt == '1') || (github.event_name == 'pull_request' && !startsWith(github.head_ref, 'train/') && !startsWith(github.head_ref, 'release/') && github.run_attempt == '1') }}
     steps: &unit-test-steps
       - uses: actions/checkout@v4
         with:
@@ -2266,7 +2271,8 @@ jobs:
         id: affected
         if: github.event_name == 'pull_request'
         shell: bash
-        run: node scripts/ci-affected-test-projects.mjs HEAD^1 HEAD
+        # T16445: macOS runs its own selection, the Mac-specific and changed tests.
+        run: node scripts/${{ matrix.os == 'macos-latest' && 'ci-platform-matrix.mjs macos-tests' || 'ci-affected-test-projects.mjs' }} HEAD^1 HEAD
       # T14369: the timings the `changes` job fetched; read by the vitest
       # sequencer (scripts/ci-duration-sequencer.mjs) to split by duration.
       - uses: actions/download-artifact@v4
@@ -2535,6 +2541,7 @@ jobs:
     timeout-minutes: 25
     env:
       CARGO_BUILD_JOBS: '2'
+      CLEO_BUILD_AKB_REFERENCE: '1'
       NODE_OPTIONS: --max-old-space-size=4096
     steps:
       - uses: actions/checkout@v4

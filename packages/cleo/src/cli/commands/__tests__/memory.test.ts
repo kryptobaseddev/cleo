@@ -298,6 +298,7 @@ describe('explicit memory-use front door (T15117)', () => {
     expect(strict.data).toMatchObject({ results: [], partialMatches: { included: false } });
     const expanded = JSON.parse(await runMemory(args));
     expect(expanded.data.results).toMatchObject([{ id, scope: 'global', partial: true }]);
+    expect(expanded.data).toMatchObject({ wordsCovered: { best: 2, of: 6 }, weakMatch: true });
     const adapter = await new MemoryHandler().query('find', {
       query,
       lessons: true,

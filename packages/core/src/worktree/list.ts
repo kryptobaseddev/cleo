@@ -322,10 +322,15 @@ export async function listWorktrees(
     // T9804: look up source from sentinel index. A git-native entry whose path
     // is present in the sentinel index was adopted (or registered externally);
     // T16296: one absent from it is CLEO's only when the log says CLEO made it.
+    // T15823: Claude Code makes its agents' worktrees in one folder of its own.
     const made = isPrimary ? {} : explain(entry.path, taskId);
     const source: WorktreeSource =
       sentinelByPath.get(entry.path)?.source ??
-      (made.record?.via === 'create' ? 'cleo-spawn' : 'manual');
+      (made.record?.via === 'create'
+        ? 'cleo-spawn'
+        : entry.path.includes('/.claude/worktrees/')
+          ? 'claude-agent'
+          : 'manual');
 
     // T9546 AC4: createdAt — resolved from the per-worktree git admin file
     // when available, then sentinel adoptedAt, then dir mtime. The git admin

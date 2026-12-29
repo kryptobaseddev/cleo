@@ -63,6 +63,7 @@ import {
   WORKER_MCP_PROFILE_FILES,
   worktreeRemovalHeld,
 } from '@cleocode/paths';
+import { unregisterMissingWorktree } from './git.js';
 import {
   destroyWorktree as napiDestroyWorktree,
   removeDir as napiRemoveDir,
@@ -851,7 +852,7 @@ function removeCheckout(gitRoot: string, worktreePath: string): boolean {
       rmSync(worktreePath, { recursive: true, force: true });
     }
   }
-  git(gitRoot, ['worktree', 'prune']);
+  unregisterMissingWorktree(gitRoot, worktreePath);
   return !existsSync(worktreePath);
 }
 

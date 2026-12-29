@@ -987,6 +987,53 @@ describe('pages (§3.5 Rule 3)', () => {
     expect(new Set(last3.map((x) => x.f)).size, 'the rewind used up the page budget').toBe(1);
   });
 
+  it('without a set bound, a page applies for as long as its rewind took (T15193)', async () => {
+    const [a, b] = await threeReplicas();
+    write(a, "UPDATE tasks_tasks SET priority = 'high' WHERE uid = 'x'");
+    for (const t of ['t1', 't2', 't3', 't4']) {
+      publish(b, write(b, `UPDATE tasks_tasks SET title = '${t}' WHERE uid = 'x'`));
+    }
+    // Every look at the clock inside a page costs 40 ms: past 50 ms after two transactions.
+    let t = Date.now();
+    const clock = () => {
+      if (a.db.isTransaction) t += 40;
+      return t;
+    };
+    expect(sync(a, published.length, { now: clock })).toMatchObject({ applied: 4, rebased: 4 });
+    const page = () =>
+      new Set(
+        frames(a)
+          .slice(-4)
+          .map((x) => x.f),
+      ).size;
+    const shared = page();
+    write(a, "UPDATE tasks_tasks SET priority = 'low' WHERE uid = 'x'");
+    for (const u of ['u1', 'u2', 'u3', 'u4']) {
+      publish(b, write(b, `UPDATE tasks_tasks SET title = '${u}' WHERE uid = 'x'`));
+    }
+    expect(sync(a, published.length, { now: clock, pageMs: 50 })).toMatchObject({ applied: 4 });
+    expect(page(), 'the rewind bought the page no more time').toBeGreaterThan(shared);
+  });
+
+  it('a page of own echoes drops the undo of each, once the page is done (T15193)', async () => {
+    const [a] = await threeReplicas();
+    const own = ['one', 'two', 'three'].map((title) =>
+      write(a, `UPDATE tasks_tasks SET title = '${title}' WHERE uid = 'x'`),
+    );
+    const left = write(a, "UPDATE tasks_tasks SET title = 'mine' WHERE uid = 'y'");
+    // Without a foreign touch they would be skipped on proof (T15958).
+    recordForeignTouches(a.db, [{ table: 'tasks_tasks', uid: 'x' }], capturePosition(a.db));
+    publish(a, ...own);
+    expect(sync(a, published.length, { pageMs: Infinity })).toMatchObject({ applied: 3 });
+    const undo = a.db.prepare('SELECT count(DISTINCT txn_local) AS n FROM _sync_undo').get();
+    expect(undo, 'only the transaction still waiting keeps its undo').toEqual({ n: 1 });
+    publish(a, left);
+    sync(a);
+    expect(a.db.prepare('SELECT count(*) AS n FROM _sync_undo').get()).toEqual({ n: 0 });
+    expect(a.db.prepare('SELECT count(*) AS n FROM _sync_foreign_touch').get()).toEqual({ n: 0 });
+    expect(row(a, 'x')).toMatchObject({ title: 'three' });
+  });
+
   it('shares an own-echo rewind across actors and keeps distinct capture frames', async () => {
     const [a, b, c] = await threeReplicas();
     const first = write(

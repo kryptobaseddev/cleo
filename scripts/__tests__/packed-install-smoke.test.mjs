@@ -23,6 +23,7 @@ import {
   installedDependencyVersion,
   lockedRuntimeVersions,
   packedLockDrift,
+  packedReferenceSize,
   runPackedEmbedding,
   verifyPackedSchemas,
   verifyPackedSpawnAdapter,
@@ -60,6 +61,51 @@ importers:
         specifier: ^3.25.2
         version: 3.25.2(zod@4.3.6)
 `;
+
+describe('T15831 packed reference footprint', () => {
+  const stamp =
+    JSON.stringify(
+      { schema: 1, reference: { digest: 'payload', readerDigest: 'reader' } },
+      null,
+      2,
+    ) + '\n';
+  const files = [
+    { path: 'dist/akb-reference-LICENSE', bytes: 10 },
+    { path: 'dist/akb-reference-reader.mjs', bytes: 20 },
+    { path: 'dist/cleo-reference.akb', bytes: 30 },
+  ];
+
+  it('charges the pin and artifact bytes and enforces the unpacked limit', () => {
+    const { stampBytes, addedBytes } = packedReferenceSize(
+      [...files, { path: 'templates/CLEO-REFERENCE.md', bytes: 1000 }],
+      stamp,
+    );
+    expect(stampBytes).toBeGreaterThan(0);
+    expect(addedBytes).toBe(stampBytes + 60);
+    const at = (delta) => [
+      ...files.slice(0, 2),
+      { ...files[2], bytes: 1_000_000 - stampBytes - 30 + delta },
+    ];
+    expect(packedReferenceSize(at(0), stamp).addedBytes).toBe(1_000_000);
+    expect(() => packedReferenceSize(at(1), stamp)).toThrow(/budget/);
+  });
+
+  it('rejects missing or duplicate payloads, build inputs and extra stores', () => {
+    expect(() => packedReferenceSize(files.slice(1), stamp)).toThrow(/Missing/);
+    expect(() => packedReferenceSize([...files, files[0]], stamp)).toThrow(/Duplicate/);
+    for (const path of [
+      'vendor/akb/LICENSE',
+      'dist/engine-file.mjs',
+      'dist/build-reference.js',
+      'dist/akb-engine.mjs',
+      'dist/other.akb',
+    ]) {
+      expect(() => packedReferenceSize([...files, { path, bytes: 1 }], stamp)).toThrow(
+        /Unexpected/,
+      );
+    }
+  });
+});
 
 describe('T15591 packed embedding deadline', () => {
   const timeout = {

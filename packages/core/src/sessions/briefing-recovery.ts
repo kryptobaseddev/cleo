@@ -20,17 +20,9 @@ import {
   displayedSteps,
   type EnvelopeCapMarker,
 } from '../dispatch/mvi-projection.js';
+import { BRIEFING_RECOVERY_SECTIONS, type BriefingRecoverySection } from './types.js';
 
-/** Briefing fields that `cleo briefing inject --section` prints on its own. */
-export const BRIEFING_RECOVERY_SECTIONS = [
-  'projectHandoff',
-  'lastSession',
-  'resume',
-  'memoryContext',
-] as const;
-
-/** One of {@link BRIEFING_RECOVERY_SECTIONS}. */
-export type BriefingRecoverySection = (typeof BRIEFING_RECOVERY_SECTIONS)[number];
+export { BRIEFING_RECOVERY_SECTIONS, type BriefingRecoverySection };
 
 /** Default token bound for one recovery section (~4 characters per token). */
 export const BRIEFING_RECOVERY_TOKEN_BOUND = 2000;

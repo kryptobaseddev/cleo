@@ -16,6 +16,7 @@
  */
 
 import { execFile } from 'node:child_process';
+import { existsSync } from 'node:fs';
 import { promisify } from 'node:util';
 import { execGitSync } from '@cleocode/paths';
 
@@ -243,6 +244,22 @@ export async function removeTransientWorktree(
  */
 export function unlockWorktree(gitRoot: string, worktreePath: string): boolean {
   return gitSilent(['worktree', 'unlock', worktreePath], gitRoot);
+}
+
+/**
+ * Drop git's administrative entry of one worktree whose directory is gone (T16400).
+ * Unlike {@link pruneWorktreeRegistry} it leaves every other entry alone: a folder on
+ * a disconnected drive looks gone too, and its entry holds the staged changes and,
+ * for a detached checkout, the only pointer to its commits. Best-effort; not forced,
+ * so git refuses a checkout that is there after all and has changes.
+ *
+ * @param gitRoot - Repository root the worktree belongs to.
+ * @param worktreePath - Absolute path of the missing worktree.
+ * @returns True when git dropped the entry; false when there was none or git failed.
+ */
+export function unregisterMissingWorktree(gitRoot: string, worktreePath: string): boolean {
+  if (existsSync(worktreePath)) return false;
+  return gitSilent(['worktree', 'remove', worktreePath], gitRoot);
 }
 
 /**
