@@ -302,6 +302,22 @@ describe.runIf(CLI_DIST_AVAILABLE)('docs canonical six-verb CLI integration', ()
   // docs publish
   // ═════════════════════════════════════════════════════════════════════════
 
+  it('uses a conditional CLI replacement and reports the stored head on a stale digest', async () => {
+    const slug = 'conditional-note';
+    const seed = await addDocFile(projectRoot, 'T99999', '# First', { slug });
+    const edit = (body: string) =>
+      runCli(
+        ['docs', 'update', slug, '--content', body, '--if-match', seed.sha256, '--json'],
+        projectRoot,
+      );
+    expect(edit('# Second').status).toBe(0);
+    const rejected = edit('# Late');
+    expect(rejected.status).not.toBe(0);
+    expect(rejected.stdout).toContain('E_DOC_CHANGED');
+    const current = runCli(['docs', 'fetch', slug, '--json'], projectRoot);
+    expect(parseEnvelope(current.stdout).data).toMatchObject({ content: '# Second' });
+  });
+
   describe('docs publish', () => {
     it('exports the positional slug even when the owner uploaded another document later', async () => {
       const body = '# Selected\n\nOriginal note.\n';
