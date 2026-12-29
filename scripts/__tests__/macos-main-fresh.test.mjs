@@ -110,7 +110,8 @@ describe('find', () => {
           branches = { ...branches, [args.at(-1)]: [started, ...(branches[args.at(-1)] ?? [])] };
           return '';
         }
-        return JSON.stringify(branches[args[args.indexOf('--branch') + 1]] ?? []);
+        const at = args.indexOf('--branch');
+        return JSON.stringify(at < 0 ? Object.values(branches).flat() : branches[args[at + 1]]);
       },
       speaksFor,
       async () => {},
@@ -131,8 +132,9 @@ describe('find', () => {
     expect(await found(tag, { main }, at(null, 'release', 2))).toEqual({ code: 0, starts: [tag] });
   });
 
-  it('accepts a run on main or on that tag', async () => {
+  it('accepts a run on main, on that tag or on a joint branch', async () => {
     const run = at('success', 'release', 1, 1);
+    expect(await found(tag, { 'train/a': [run] })).toEqual({ code: 0, starts: [] });
     expect(await found(tag, { main: [run] })).toEqual({ code: 0, starts: [] });
     expect(await found(tag, { [tag]: [run] })).toEqual({ code: 0, starts: [] });
   });
@@ -156,19 +158,13 @@ describe('find', () => {
   it('names a run that was stopped for the release and stays stopped', async () => {
     const running = at(null, 'release', 1);
     const stopped = { ...at('cancelled', 'newer', 2), updatedAt: new Date().toISOString() };
-    const answer = (...args) => JSON.stringify(args.includes('--branch') ? [running] : [stopped]);
+    const answer = () => JSON.stringify([running, stopped]);
     const log = vi.spyOn(console, 'log').mockImplementation(() => {});
     const look = (gh) =>
       find(tag, 'release', gh, (sha) => sha === 'release', undefined, Date.now() - 60_000);
     try {
       expect(await look(answer)).toBe(0);
       expect(log.mock.calls.flat().join('\n')).toContain('gh run rerun 2 --failed');
-      // Only a hint: a failed read does not fail the release.
-      const offline = (...args) => {
-        if (!args.includes('--branch')) throw new Error('HTTP 502');
-        return answer(...args);
-      };
-      expect(await look(offline)).toBe(0);
     } finally {
       log.mockRestore();
     }
@@ -364,6 +360,23 @@ describe('the workflows', () => {
     for (const job of Object.values(release))
       expect([job.needs ?? []].flat()).not.toContain('macos-give-way');
     expect(load('macos-main.yml').jobs.build.needs).toEqual(['after-release']);
+  });
+
+  it('ci.yml starts the run of a joint branch once its Linux tests are green (T16537)', () => {
+    const { 'macos-suite-start': job, ci } = load('ci.yml').jobs;
+    // No status function: a failed or skipped unit-tests job skips this one.
+    expect(job.needs).toEqual(['unit-tests']);
+    expect(job.if).toMatch(
+      /^github\.event_name == 'pull_request' && startsWith\(github\.head_ref, 'train\/'\) && /,
+    );
+    expect(job.if).not.toMatch(/always\(|cancelled\(|failure\(/);
+    expect(job.permissions.actions).toBe('write');
+    const start = job.steps.at(-1);
+    expect(start.run).toBe('node scripts/macos-main-fresh.mjs --ref "$HEAD_REF"');
+    expect(start['continue-on-error']).toBe(true);
+    // The branch's own commit, not GitHub's merge of it with main.
+    expect(job.steps[0].with.ref).toContain('github.event.pull_request.head.sha');
+    expect(ci.needs).toContain('macos-suite-start');
   });
 
   it('release-prepare.yml starts the run early and does not wait for it', () => {

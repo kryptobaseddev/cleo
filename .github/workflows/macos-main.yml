@@ -17,9 +17,10 @@ on:
     - cron: '41 7 * * *'
   workflow_dispatch:
 
+# A joint branch has a group of its own: a newer push replaces its run (T16537).
 concurrency:
-  group: macos-main
-  cancel-in-progress: false
+  group: macos-main${{ startsWith(github.ref, 'refs/heads/train/') && format('-{0}', github.ref) || '' }}
+  cancel-in-progress: ${{ startsWith(github.ref, 'refs/heads/train/') }}
 
 permissions:
   contents: read

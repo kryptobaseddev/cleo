@@ -10,7 +10,7 @@ import { execFileSync, spawnSync } from 'node:child_process';
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
-import { fileURLToPath } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { parse as parseYaml } from 'yaml';
 import {
@@ -365,6 +365,28 @@ describe('the script on a real diff', () => {
     expect(JSON.parse(run('push', '["macos"]').build_os)).toEqual(['ubuntu-latest']);
   });
 
+  it('looks only inside the given directories (T16537)', () => {
+    const inside = (...roots) => {
+      const code = `import { darwinChange } from ${JSON.stringify(pathToFileURL(SCRIPT).href)};
+        console.log(darwinChange('HEAD^1', 'HEAD', ${JSON.stringify(roots)}).darwin);`;
+      const args = ['--input-type=module', '-e', code];
+      return execFileSync(process.execPath, args, { cwd: dir, encoding: 'utf8' }).trim();
+    };
+    const commit = (file, text) => {
+      mkdirSync(path.dirname(path.join(dir, file)), { recursive: true });
+      writeFileSync(path.join(dir, file), text);
+      git('add', '.');
+      git('commit', '-q', '-m', file);
+    };
+    commit('scripts/__tests__/macos-main-fresh.test.mjs', "it('darwin');\n");
+    expect(inside()).toBe('true');
+    expect(inside('packages', 'crates')).toBe('false');
+    commit('packages/core/src/deep/a.ts', "export const a = process.platform === 'darwin';\n");
+    expect(inside('packages', 'crates')).toBe('true');
+    commit('crates/x/src/macos.rs', 'fn a() {}\n');
+    expect(inside('packages', 'crates')).toBe('true');
+  });
+
   it('a diff that cannot be read counts as darwin-specific, so macOS runs (the safe direction)', () => {
     const out = path.join(dir, 'out');
     writeFileSync(out, '');
@@ -526,7 +548,12 @@ describe('macos-main.yml scheduled validation (T15791)', () => {
       schedule: [{ cron: '41 7 * * *' }],
       workflow_dispatch: null,
     });
-    expect(wf.concurrency).toEqual({ group: 'macos-main', 'cancel-in-progress': false });
+    // T16537: main and tags share one group and are never cancelled; a joint branch replaces its own run.
+    const joint = "startsWith(github.ref, 'refs/heads/train/')";
+    expect(wf.concurrency).toEqual({
+      group: `macos-main\${{ ${joint} && format('-{0}', github.ref) || '' }}`,
+      'cancel-in-progress': `\${{ ${joint} }}`,
+    });
     expect(platformMatrix('schedule', true).buildOs).toEqual(['ubuntu-latest']);
   });
 
