@@ -678,6 +678,27 @@ describe('recording a verdict (T14122)', () => {
       expect(accepted.authors.sessionIds).toEqual(['ses_author', 'ses_changer']);
     });
 
+    it('counts who made the same change on another branch, not who only merged main', async () => {
+      await claim();
+      git('switch', '--quiet', '-c', 'side');
+      change('new', 'Cleo-Agent: agent-same');
+      git('switch', '--quiet', 'main');
+      change('new', 'Cleo-Agent: agent-changer');
+      git('merge', '--quiet', '--no-ff', '-m', 'Merge side', 'side');
+      git('switch', '--quiet', '-c', 'late', base);
+      git('commit', '--quiet', '--allow-empty', '-m', 'other work');
+      git('merge', '--quiet', '--no-ff', '-m', 'Merge main\n\nCleo-Agent: agent-merger', 'main');
+      git('switch', '--quiet', 'main');
+      git('merge', '--quiet', '--no-ff', '-m', 'Merge late', 'late');
+      const accepted = await later(git('rev-parse', 'HEAD'));
+      expect([...accepted.authors.agentIds].sort()).toEqual([
+        'agent-author',
+        'agent-changer',
+        'agent-same',
+      ]);
+      expect(accepted.laterTest?.commitsWithoutAuthor).toBeUndefined();
+    });
+
     it('does not take who changed it for the proven author of the task', async () => {
       const { commit } = land('new', 'Cleo-Agent: agent-changer');
       await expect(later(commit)).rejects.toMatchObject({ codeName: 'E_AUTHOR_UNPROVEN' });

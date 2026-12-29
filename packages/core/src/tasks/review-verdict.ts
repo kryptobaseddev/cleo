@@ -1586,11 +1586,14 @@ async function readLaterTest(
     ]);
     for (const file of files) reviewGit(cwd, ['cat-file', '-e', `${sha}:${file}`]);
   } catch {
+    // @sync-invariant none:input-shape an unknown commit or a file it lacks names no later test
     throw refuse(`Commit ${commit} does not have ${files.join(', ')} here`);
   }
+  // @sync-invariant none:input-shape a later test needs at least one file
   if (files.length === 0) throw refuse('--files names no test file');
   const { isDefaultBranchCommit } = await import('../release/ci-evidence.js');
   if (!isDefaultBranchCommit(sha, cwd))
+    // @sync-invariant none:input-shape a commit that is not on main has no main run to speak for it
     throw refuse(
       `Commit ${sha.slice(0, 12)} is not a commit of main, so no run on main can speak for its tests`,
     );
@@ -1600,6 +1603,8 @@ async function readLaterTest(
 /**
  * Who changed the files of a `laterTest` since the PR's base (T15622), from the trailers of every
  * commit that touched them, merged branches included, and the commits without such a trailer.
+ * `--full-history` keeps a change that also landed on another branch; `-c --name-only` names no
+ * file for a merge that only took one side, so merging main into a branch makes nobody an author.
  */
 function laterTestAuthors(
   cwd: string,
@@ -1608,19 +1613,22 @@ function laterTestAuthors(
   { commit, files }: { commit: string; files: readonly string[] },
 ): ReviewAuthors & { commitsWithoutAuthor: string[] } {
   try {
+    // @sync-invariant none:input-shape an unknown base is refused below like any unreadable history
     if (!base) throw new Error('no base');
     const log = reviewGit(cwd, [
       '--literal-pathspecs',
       'log',
-      '--format=%H%n%B%x00',
+      '--full-history',
+      '-c',
+      '--name-only',
+      '--format=%x00%H%n%B%x00',
       `${base}..${commit}`,
       '--',
       ...files,
     ]);
-    const messages = log
-      .split('\0')
-      .map((message) => message.trim())
-      .filter((message) => message !== '');
+    // Message and file names alternate after the leading NUL.
+    const parts = log.split('\0').map((part) => part.trim());
+    const messages = parts.filter((_, i) => i % 2 === 1 && parts[i + 1] !== '');
     return {
       sessionIds: trailerValues(messages, COMMIT_SESSION_TRAILER),
       agentIds: trailerValues(messages, COMMIT_AGENT_TRAILER),
