@@ -338,20 +338,17 @@ export const selfUpdateCommand = defineCommand({
 
       progress.step(4, `Installing ${spec}`);
       // Capture the managed server before npm can replace the running CLI's modules.
-      const { getWebStatus } = await import('../web-subsystem.js');
-      const studio = await getWebStatus();
+      const { findRunningStudio } = await import('../web-subsystem.js');
+      const studio = await findRunningStudio();
       await execAsync('npm', ['install', '-g', spec], { maxBuffer: 10 * 1024 * 1024 });
       await writeRuntimeVersionMetadata('prod-npm', 'npm', latest);
 
       progress.step(5, 'Finalizing');
       const restart =
-        studio.running &&
-        studio.host &&
-        /^[a-z0-9_.:-]+$/i.test(studio.host) &&
-        Number.isInteger(studio.port)
+        studio?.host && /^[a-z0-9_.:-]+$/i.test(studio.host) && Number.isInteger(studio.port)
           ? `cleo web restart --host ${studio.host} --port ${studio.port}`
           : 'cleo web restart';
-      if (studio.running && isHuman)
+      if (studio && isHuman)
         humanWarn(`Studio (PID ${studio.pid}) needs a restart. Run ${restart}`);
       cliOutput(
         {
@@ -359,7 +356,7 @@ export const selfUpdateCommand = defineCommand({
           targetVersion: latest,
           channel: requestedChannel,
           updated: true,
-          ...(studio.running ? { studio: { pid: studio.pid, restart } } : {}),
+          ...(studio ? { studio: { pid: studio.pid, restart } } : {}),
           command: `npm install -g ${spec}`,
         },
         { command: 'self-update', message: `Updated to ${latest}` },

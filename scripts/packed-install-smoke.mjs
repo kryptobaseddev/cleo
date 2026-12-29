@@ -1290,6 +1290,80 @@ export async function runPackedEmbedding(probe, deadlineAt) {
   }
 }
 
+/**
+ * Reproduce a package update against a disposable Studio installation.
+ * @param {string} bundle - Installed studio-dist folder.
+ * @param {number} port - Port of the running loopback Studio.
+ * @param {(name: string, args: string[]) => string} runCli - Installed CLI in the same sandbox.
+ */
+export async function verifyStudioUpdate(bundle, port, runCli) {
+  const origin = `http://127.0.0.1:${port}`;
+  const request = (path, headers) =>
+    fetch(origin + path, { headers, signal: AbortSignal.timeout(5000) });
+  const probe = async () => {
+    const response = await request('/api/health');
+    assert.equal(response.status, 200);
+    const health = await response.json();
+    if (health.state === 'outdated')
+      assert.equal(response.headers.get('cache-control'), 'no-store');
+    return health;
+  };
+  const unavailable = async (path, headers) => {
+    const response = await request(path, headers);
+    assert.equal(response.status, 503);
+    assert.equal(response.headers.get('cache-control'), 'no-store');
+    assert.equal(await response.text(), 'CLEO was updated, restart Studio');
+  };
+  for (const [folder, extension] of [
+    ['entry', '.js'],
+    ['assets', '.css'],
+    ['chunks', '.js'],
+  ]) {
+    const prefix = '/_app/immutable/' + folder + '/';
+    const name = readdirSync(join(bundle, 'client', prefix)).find((f) => f.endsWith(extension));
+    assert.ok(name);
+    const path = prefix + name;
+    const file = join(bundle, 'client', path);
+    const parked = file + '.' + randomUUID();
+    const range = { Range: 'bytes=0-8' };
+    renameSync(file, parked);
+    try {
+      await unavailable(path);
+      await unavailable(path, range);
+    } finally {
+      renameSync(parked, file);
+    }
+    const bytes = readFileSync(file);
+    const part = await request(path, range);
+    assert.equal(part.status, 206);
+    assert.deepEqual(Buffer.from(await part.arrayBuffer()), bytes.subarray(0, 9));
+    const restored = await request(path);
+    assert.equal(restored.status, 200);
+    assert.deepEqual(Buffer.from(await restored.arrayBuffer()), bytes);
+  }
+
+  const before = await probe();
+  assert.ok(before.ok && before.run);
+  const handler = join(bundle, 'handler.js');
+  const parked = handler + '.' + randomUUID();
+  renameSync(handler, parked);
+  try {
+    const outdated = { ok: false, run: before.run, state: 'outdated' };
+    await unavailable('/docs');
+    assert.deepEqual(await probe(), outdated);
+    // A new inode at the same path must still retire the old handler.
+    writeFileSync(handler, readFileSync(parked), { flag: 'wx' });
+    await unavailable('/docs');
+    assert.deepEqual(await probe(), outdated);
+    assert.equal(runCli('web-restart', ['web', 'restart', '--field', '/data/url']).trim(), origin);
+    const after = await probe();
+    assert.ok(after.ok && after.run && after.run !== before.run);
+    assert.equal((await request('/api/tasks')).status, 401);
+  } finally {
+    renameSync(parked, handler);
+  }
+}
+
 /** Keep deliberate Studio descendants alive until the entire observed scope ends. */
 async function verifyPackedRuntimeInScope(app, root, env, deadlineAt) {
   const scope = observePackedScope();
@@ -1479,37 +1553,7 @@ async function verifyPackedRuntimeInScope(app, root, env, deadlineAt) {
         receipt.health = 'verified-scoped-counts-partial-realms';
       }
     }
-    // Simulate npm replacing this disposable installation while sirv has the old paths.
-    const bundle = dirname(entry);
-    const request = (path) =>
-      fetch(`http://127.0.0.1:${port}${path}`, { signal: AbortSignal.timeout(5000) });
-    async function whileMissing(file, path) {
-      const parked = file + '.' + randomUUID();
-      renameSync(file, parked);
-      try {
-        const response = await request(path);
-        assert.equal(response.status, 503);
-        assert.equal(response.headers.get('cache-control'), 'no-store');
-        assert.equal(await response.text(), 'CLEO was updated, restart Studio');
-      } finally {
-        renameSync(parked, file);
-      }
-    }
-    for (const [folder, extension] of [
-      ['entry', '.js'],
-      ['assets', '.css'],
-    ]) {
-      const prefix = '/_app/immutable/' + folder + '/';
-      const name = readdirSync(join(bundle, 'client', prefix)).find((f) => f.endsWith(extension));
-      assert.ok(name);
-      const url = prefix + name;
-      const file = join(bundle, 'client', url);
-      await whileMissing(file, url);
-      const restored = await request(url);
-      assert.equal(restored.status, 200);
-      assert.deepEqual(Buffer.from(await restored.arrayBuffer()), readFileSync(file));
-    }
-    await whileMissing(join(bundle, 'handler.js'), '/api/health');
+    await verifyStudioUpdate(dirname(entry), port, runCli);
     receipt.studio = 'verified-canonical-task-readback';
   } catch (error) {
     receipt.studio = 'failed';
