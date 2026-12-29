@@ -2060,7 +2060,7 @@ describe('project anchors beyond recent sessions', () => {
       expect(await refused()).toMatchObject({ recentSessionHolds: expected });
     });
 
-    it('T15637 binds the page boundary and keeps an older STOP discoverable after fifty ends', async () => {
+    it('T15637 T16435 finds an older STOP without an empty page and accepts the old boundary', async () => {
       const accessor = await getTaskAccessor(root);
       await accessor.upsertSingleSession({
         ...session('ses_old_stop', 'ended'),
@@ -2083,14 +2083,13 @@ describe('project anchors beyond recent sessions', () => {
       expect(first).toMatchObject({ recentSessionHolds: [expected] });
       expect(first).not.toHaveProperty('sessionHoldsIncomplete');
       const history = await readSessionHoldPage(root);
-      expect(history?.holds).toEqual([]);
-      expect(history?.nextCursor).toMatch(/^holds\./);
-      const next = await readSessionHoldPage(root, history?.nextCursor ?? '');
-      expect(next?.holds).toContainEqual(expected);
-      expect(next?.nextCursor).toBeNull();
+      expect(history).toEqual({ holds: [expected], nextCursor: null, authority: 'evidence-only' });
+      // Older clients can resume after an ordinary session, not just a matching one.
+      const oldCursor = 'holds.' + Buffer.from('ses_later_0').toString('base64url');
+      expect(await readSessionHoldPage(root, oldCursor)).toEqual(history);
       expect(await readSessionHoldPage(root, 'holds.invented')).toBeNull();
       await accessor.upsertSingleSession(session('ses_later_zzz', 'ended'));
-      expect((await readSessionHoldPage(root))?.nextCursor).not.toBe(history?.nextCursor);
+      expect(await readSessionHoldPage(root)).toEqual(history);
       expect(await read()).toMatchObject({ recentSessionHolds: [expected] });
 
       // An older correction preserving both the id and time must invalidate the digest.
@@ -2233,11 +2232,14 @@ describe('project anchors beyond recent sessions', () => {
         recheckCursor: null,
       });
       const cmd = 'sessionHoldsIncomplete' in board ? board.sessionHoldsIncomplete : undefined;
-      expect((await readSessionHoldPage(root, cmd?.split(' ').at(-1)))?.holds).toContainEqual({
-        sessionId: 'ses_over_0',
-        endedAt: PAST,
-        note: 'STOP: oldest',
-      });
+      const history = await readSessionHoldPage(root);
+      expect(history?.holds).toHaveLength(50);
+      expect(history?.next).toBe(cmd);
+      const last = await readSessionHoldPage(root, cmd?.split(' ').at(-1));
+      expect(last?.nextCursor).toBeNull();
+      expect(last?.holds).toEqual([
+        { sessionId: 'ses_over_0', endedAt: PAST, note: 'STOP: oldest' },
+      ]);
       const db = getNativeTasksDb(root)!;
       // An outer transaction would itself break the read snapshot, so a
       // missing index could appear to be handled even without the DROP.
@@ -2255,15 +2257,22 @@ describe('project anchors beyond recent sessions', () => {
           recheckCursor: null,
         };
         expect(await read()).toMatchObject(incomplete);
+        expect((await readSessionHoldPage(root))?.holds).toEqual(history?.holds);
         db.exec(
           "CREATE INDEX idx_tasks_sessions_hold_candidates ON tasks_sessions(id) WHERE status = 'active'",
         );
         expect(await read()).toMatchObject(incomplete);
+        expect((await readSessionHoldPage(root))?.holds).toEqual(history?.holds);
       } finally {
         db.exec('DROP INDEX IF EXISTS idx_tasks_sessions_hold_candidates');
         db.exec(create);
       }
       expect(await read()).toMatchObject({ recheckCursor: null, sessionHoldsIncomplete: cmd });
+      await accessor.upsertSingleSession({
+        ...session('ses_over_zzz', 'ended'),
+        handoffJson: JSON.stringify({ note: 'STOP: newest' }),
+      });
+      expect((await readSessionHoldPage(root))?.nextCursor).not.toBe(history?.nextCursor);
     });
 
     it.each([
