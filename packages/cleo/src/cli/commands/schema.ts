@@ -20,10 +20,11 @@
 
 import { getInputContract } from '@cleocode/core';
 import { describeOperation, type OperationSchema } from '@cleocode/lafs';
-import { defineCommand, showUsage } from 'citty';
+import { defineCommand } from 'citty';
 import type { OperationDef } from '../../dispatch/registry.js';
 import { OPERATIONS } from '../../dispatch/registry.js';
 import { setFormatContext } from '../format-context.js';
+import { assertArgument } from '../lib/strict-args.js';
 import { cliError, cliOutput } from '../renderers/index.js';
 
 // ---------------------------------------------------------------------------
@@ -117,7 +118,7 @@ export const schemaCommand = defineCommand({
       default: false,
     },
   },
-  async run({ args, cmd }) {
+  async run({ args }) {
     // T12308: this command's own "unknown operation" error has been telling
     // callers to `cleo schema --list` — a flag that did not exist, so the
     // remediation for not knowing an operation key was itself rejected with
@@ -140,10 +141,7 @@ export const schemaCommand = defineCommand({
       return;
     }
 
-    if (!args.operation) {
-      await showUsage(cmd);
-      return;
-    }
+    assertArgument(args.operation, 'operation');
     const format = args.format ?? 'json';
     const includeGates = args['include-gates'] !== false;
     const includeExamples = args['include-examples'] === true;

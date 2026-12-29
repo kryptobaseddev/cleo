@@ -310,6 +310,7 @@ export const MUTATE_PROJECTION_PLANS: Readonly<Record<string, MutateProjectionPl
       // T15639: say whether the saved lead handoff was kept, replaced or retired.
       const handoff = readString(data, 'handoff');
       if (handoff) envelope['handoff'] = handoff;
+      if (data['noteHolds']) envelope['noteHolds'] = data['noteHolds'];
       if (task && typeof task === 'object') {
         const status = (task as Record<string, unknown>)['status'];
         if (typeof status === 'string') envelope['status'] = status;

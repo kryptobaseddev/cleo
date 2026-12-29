@@ -17,21 +17,41 @@ on:
     - cron: '41 7 * * *'
   workflow_dispatch:
 
+# A joint branch and a candidate tag have a group of their own, so that they wait for
+# no other run; a newer push to the branch replaces its run (T16537).
 concurrency:
-  group: macos-main
-  cancel-in-progress: false
+  group: macos-main${{ (startsWith(github.ref, 'refs/heads/train/') || contains(github.ref, '-rc.candidate.')) && format('-{0}', github.ref) || '' }}
+  cancel-in-progress: ${{ startsWith(github.ref, 'refs/heads/train/') }}
 
 permissions:
   contents: read
 
 jobs:
+  # T16450: a release needs the Mac machines first. release.yml stops a run that
+  # is already here (scripts/macos-main-fresh.mjs --give-way) and continues it.
+  after-release:
+    name: Wait for the Mac builds of a release
+    runs-on: ubuntu-latest
+    timeout-minutes: 100
+    permissions:
+      contents: read
+      actions: read
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@v4
+      - run: node scripts/macos-main-fresh.mjs --after-release
+
   build:
     name: Build (macos-latest)
+    needs: [after-release]
     runs-on: macos-latest
     permissions:
       contents: read
       actions: read
     timeout-minutes: 25
+    outputs:
+      machines: ${{ steps.machines.outputs.machines }}
     env:
       # Node's default limit on the Mac runner is 2 GB; tsc for playbooks reached it (T16386).
       NODE_OPTIONS: --max-old-space-size=4096
@@ -95,6 +115,12 @@ jobs:
           compression-level: 0
           retention-days: 1
           if-no-files-found: error
+      # Last, so that the answer is fresh when the shards start.
+      - name: Count the Mac machines the shards may use (T16537)
+        id: machines
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: node scripts/macos-main-fresh.mjs --machines
 
   unit-tests:
     name: Unit Tests (macos-latest, shard ${{ matrix.shard }})
@@ -102,8 +128,8 @@ jobs:
     runs-on: macos-latest
     timeout-minutes: 55
     strategy:
-      # T16231: leave two of the five macOS runners free for a release.
-      max-parallel: 3
+      # T16537: all five macOS runners, or three when another job waits for one (T16231).
+      max-parallel: ${{ fromJSON(needs.build.outputs.machines || '3') }}
       matrix:
         # Keep in step with MACOS_SHARDS in scripts/ci-platform-matrix.mjs.
         shard: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10]

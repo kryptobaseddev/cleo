@@ -1,7 +1,7 @@
 ---
 name: ct-task-executor
 description: General implementation task execution for completing assigned CLEO tasks by following instructions and producing concrete deliverables. Handles coding, configuration, documentation work with quality verification against acceptance criteria and progress reporting. Use when executing implementation tasks, completing assigned work, or producing task deliverables. Triggers on implementation tasks, general execution needs, or task completion work.
-version: 2.31.0
+version: 2.32.0
 protocol: implementation
 adrRefs:
   - ADR-070
@@ -17,7 +17,7 @@ compatibility:
   - gemini-cli
 license: MIT
 metadata:
-  version: 2.31.0
+  version: 2.32.0
   tier: core
   install: harness
   covers:
@@ -30,7 +30,7 @@ metadata:
     - packages/core/src/validation/protocols/cant/implementation.cant
     - packages/core/src/validation/protocols/protocols-markdown/implementation.md
   loomStage: implementation
-  lastReviewed: 2026-12-28
+  lastReviewed: 2026-12-29
   stability: stable
 ---
 
@@ -149,7 +149,8 @@ Start a dev server, watcher or browser only with `cleo run --class server -- <co
 ### Post-Execution
 
 1. **Verify against criteria** - Check each acceptance criterion. `cleo verify <id> --run`
-   returns `E_GATE_RUN_FAILED` (exit 6) for error/fail results, with captured evidence
+   fails without a task id (`E_VALIDATION`, nothing is recorded; it no longer prints its help and exits 0)
+   and returns `E_GATE_RUN_FAILED` (exit 6) for error/fail results, with captured evidence
    and per-failure recovery hints in `error.details`; advisory warn and manual skipped
    results remain successful. Resolve the reported cause before retrying. This
    is the only command that executes the typed gates; evidence writes, `cleo done` and

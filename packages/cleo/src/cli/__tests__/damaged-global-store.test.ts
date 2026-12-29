@@ -172,6 +172,19 @@ describe.skipIf(!existsSync(CLI_DIST))('a damaged store', () => {
     );
   }, 180_000);
 
+  it('memory find exits with the code it reports for a damaged project store (T16481)', () => {
+    initProjects();
+    destroy(projectStore());
+    for (const command of ['find anything', 'memory find anything']) {
+      const { status, envelope } = cli(command);
+      expect(envelope, command).toMatchObject({
+        success: false,
+        error: { code: 3, codeName: 'E_DB_CORRUPT' },
+      });
+      expect(status, command).toBe(3);
+    }
+  }, 180_000);
+
   it('names the process that holds the damaged store and what to close, on every command', async () => {
     initProjects();
     const script = join(sandbox, 'cleo.js');

@@ -57,6 +57,7 @@ const BRAIN_DDL = `
     verified INTEGER DEFAULT 0,
     valid_at TEXT,
     invalid_at TEXT,
+    superseded_by TEXT,
     prune_candidate INTEGER DEFAULT 0,
     citation_count INTEGER DEFAULT 0,
     created_at TEXT
@@ -77,6 +78,8 @@ const BRAIN_DDL = `
     verified INTEGER DEFAULT 0,
     valid_at TEXT,
     invalid_at TEXT,
+    superseded_by TEXT,
+    confirmation_state TEXT NOT NULL DEFAULT 'accepted',
     prune_candidate INTEGER DEFAULT 0,
     citation_count INTEGER DEFAULT 0,
     created_at TEXT,
@@ -464,6 +467,40 @@ describe('GET /api/memory/pending-verify', () => {
 });
 
 describe('GET /api/memory/reason-why', () => {
+  it('leaves replaced decisions out of a blocker (T14732)', async () => {
+    const { ctx, dir } = makeTmpCtx();
+    try {
+      const tasksDb = new SqliteCtor(ctx.tasksDbPath);
+      tasksDb.exec(`
+        CREATE TABLE tasks_tasks (id TEXT PRIMARY KEY, title TEXT, status TEXT,
+          claimed_by_session TEXT, lease_expires_at TEXT);
+        CREATE TABLE tasks_task_dependencies (task_id TEXT, depends_on TEXT);
+        INSERT INTO tasks_tasks (id, title, status) VALUES
+          ('T1', 'Blocked', 'pending'), ('T2', 'Blocker', 'pending');
+        INSERT INTO tasks_task_dependencies VALUES ('T1', 'T2');
+      `);
+      tasksDb.close();
+      const brainDb = new SqliteCtor(ctx.brainDbPath);
+      brainDb.exec(`
+        INSERT INTO brain_decisions
+          (id, decision, rationale, context_task_id, superseded_by, confirmation_state) VALUES
+          ('D-new', 'New', 'why', 'T2', NULL, 'accepted'),
+          ('D-old', 'Old', 'why', 'T2', 'D-new', 'accepted'),
+          ('D-state', 'State', 'why', 'T2', NULL, 'superseded');
+      `);
+      brainDb.close();
+      const res = await reasonWhyGET(
+        asEv<typeof reasonWhyGET>(event(ctx, 'http://localhost/api/memory/reason-why?taskId=T1')),
+      );
+      const body = (await res.json()) as {
+        blockers: Array<{ taskId: string; decisions: Array<{ id: string }> }>;
+      };
+      expect(body.blockers.flatMap((b) => b.decisions.map((d) => d.id))).toEqual(['D-new']);
+    } finally {
+      cleanupCtx(dir);
+    }
+  });
+
   it('returns an empty trace when the task does not exist', async () => {
     const { ctx, dir } = makeTmpCtx();
     try {

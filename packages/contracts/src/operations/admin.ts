@@ -1850,8 +1850,6 @@ export interface AdminJobCancelResult {
 export interface AdminSafestopParams {
   /** Human-readable reason for the stop. */
   reason?: string;
-  /** Commit any staged changes before stopping. */
-  commit?: boolean;
   /**
    * Note for the next session, stored as `session.end` stores its `note` (T16277).
    * `-` stores no note and returns the handoff document of the ended session.

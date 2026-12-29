@@ -368,6 +368,7 @@ async function defaultCollectObservations(
 ): Promise<CollectedObservation[]> {
   try {
     const { getBrainDb, getBrainNativeDb } = await import('../store/memory-sqlite.js');
+    const { memoryEligibilityClause } = await import('../memory/eligibility.js');
     await getBrainDb(projectRoot);
     const db = getBrainNativeDb(projectRoot);
     if (!db) return [];
@@ -378,8 +379,7 @@ async function defaultCollectObservations(
       .prepare(
         `SELECT id, title, narrative, created_at, type
          FROM brain_observations
-         WHERE created_at >= ?
-           AND invalid_at IS NULL
+         WHERE created_at >= ?${memoryEligibilityClause('observations')}
          ORDER BY created_at ASC
          LIMIT 2000`,
       )

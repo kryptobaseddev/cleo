@@ -7,7 +7,13 @@ import { spawnSync } from 'node:child_process';
 import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import type { ResumeCrashedSessions, ResumeLeadView, Session, Task } from '@cleocode/contracts';
+import type {
+  ResumeCrashedSessions,
+  ResumeLeadView,
+  Session,
+  SessionEndInputs,
+  Task,
+} from '@cleocode/contracts';
 import { capEnvelopeData } from '@cleocode/core/dispatch/mvi-projection';
 import { recordWorker } from '@cleocode/core/orchestrate/worker-records';
 import { writeAgentLease } from '@cleocode/core/resources/agent-lease';
@@ -25,7 +31,11 @@ import {
 import { awaitBackgroundOps } from '@cleocode/core/store/background-ops';
 import { getTaskAccessor } from '@cleocode/core/store/data-accessor';
 import { captureSessionHolds } from '@cleocode/core/store/lead-directives';
-import { bindTerminalToSession, resolveBoundSession } from '@cleocode/core/store/session-store';
+import {
+  bindTerminalToSession,
+  resolveBoundSession,
+  savedSessionEndKey,
+} from '@cleocode/core/store/session-store';
 import { closeAllDatabases, getNativeTasksDb } from '@cleocode/core/store/sqlite';
 import { taskClaim } from '@cleocode/core/tasks/engine-wrap-ops';
 import { linkTaskPr } from '@cleocode/core/tasks/pr-link';
@@ -155,6 +165,14 @@ async function freshCaller() {
   vi.stubEnv('CLEO_SESSION_ID', 'ses_20261226100009_fresh1');
 }
 
+/** What an end of `id` killed before its commit leaves, given ten minutes ago. */
+async function interruptEnd(id: string, inputs: SessionEndInputs) {
+  await (await getTaskAccessor(root)).setMetaValue(savedSessionEndKey(id), {
+    inputs,
+    savedAt: new Date(Date.now() - 10 * 60_000).toISOString(),
+  });
+}
+
 function manifest(anchored: boolean) {
   writeFileSync(
     join(root, '.cleo', 'project.json'),
@@ -195,6 +213,7 @@ function ownership() {
     'SELECT id, status, ended_at, handoff_json, notes_json, previous_session_id FROM tasks_sessions ORDER BY id',
     'SELECT id, status, claimed_by_session, claimed_by_agent, claimed_at, lease_expires_at FROM tasks_tasks ORDER BY id',
     'SELECT binding_key, session_id FROM session_terminal_bindings ORDER BY binding_key',
+    "SELECT key, value FROM tasks_schema_meta WHERE key LIKE 'session_end:%' ORDER BY key",
   ].map((sql) => db.prepare(sql).all());
 }
 
@@ -631,6 +650,80 @@ it('keeps the count and one read of the rest when the budget cuts rows', async (
   expect(full.crashedSessions).toMatchObject({ count: 31, read });
   expect(full.holds.length).toBeGreaterThan(20);
   expect(bytes(full)).toBeLessThanOrEqual(8192);
+});
+
+it('T16480: shows the note of an interrupted end until a handoff carries it, and writes nothing', async () => {
+  const idle = 'ses_20261226100041_idle01';
+  await crash(idle, []);
+  await interruptEnd(idle, { note: 'Only a note.' });
+  await interruptEnd(CRASHED, {
+    note: 'Built it. STOP merging #334.',
+    nextAction: 'Ship it.',
+    continuation: { nextActions: ['Ship it.'], blockers: ['Waits for review.'] },
+  });
+  const before = ownership();
+  const mark = (id: string) => `[recovered from ${id}, end interrupted `;
+  for (const crashed of [
+    ((await resume()) as ResumeLeadView).crashedSessions,
+    (await briefing()).resume?.crashedSessions,
+  ]) {
+    expect(crashed?.count).toBe(2);
+    const shown = new Map(crashed?.sessions.map((s) => [s.sessionId, s]));
+    expect(shown.get(idle)).toMatchObject({ tasks: [], adopt: `cleo claim adopt ${idle}` });
+    expect(shown.get(idle)?.note).toMatch(/Z\] Only a note\.$/);
+    expect(shown.get(idle)?.note?.startsWith(mark(idle))).toBe(true);
+    expect(shown.get(CRASHED)).toMatchObject({ ...row, noteHolds: 1 });
+    const note = shown.get(CRASHED)?.note ?? '';
+    expect(note.startsWith(mark(CRASHED))).toBe(true);
+    expect(note).toMatch(/STOP merging #334\.\nNext: Ship it\.\nBlocker: Waits for review\.$/);
+  }
+  expect(ownership()).toEqual(before);
+
+  // The recovery moves both into handoffs: they are read there, and only there.
+  await recovery.closeOrphanedSessions(root);
+  expect((await resume()).crashedSessions).toMatchObject({ count: 1, sessions: [row] });
+  const after = await briefing();
+  expect(JSON.stringify(after.resume?.crashedSessions)).not.toContain('recovered from');
+  const notes = after.projectHandoff?.workstreams.map((w) => w.note) ?? [];
+  expect(notes.filter((note) => note?.includes('Only a note.'))).toHaveLength(1);
+});
+
+it('T16480: shows no note of a session that is live, may be live, or is the caller itself', async () => {
+  for (const id of [LIVE, UNKNOWN, SILENT, CRASHED]) await interruptEnd(id, { note: 'Not over.' });
+  const views = async () =>
+    JSON.stringify([(await resume()).crashedSessions, (await briefing()).resume?.crashedSessions]);
+  expect((await views()).match(/recovered from ses_\w+/g)).toEqual(
+    Array(2).fill(`recovered from ${CRASHED}`),
+  );
+  // Active a minute ago: its work may still run.
+  await lastSeen(CRASHED, 1);
+  expect(await views()).not.toContain('Not over.');
+  await lastSeen(CRASHED, 10);
+  // A caller that names the session works in it.
+  vi.stubEnv('CLEO_SESSION_ID', CRASHED);
+  const bound = await resolveBoundSession(root, undefined, { readOnly: true, skipRestart: true });
+  expect(bound).toMatchObject({ session: { id: CRASHED }, via: 'env' });
+  expect(await views()).not.toContain('Not over.');
+});
+
+it('T16480: cuts a long note, never the lead action, and the named read prints it whole', async () => {
+  const text = `${'Long note. '.repeat(400)}STOP the release.`;
+  await interruptEnd(CRASHED, { note: text });
+  const view = (await resume()) as ResumeLeadView;
+  const [first] = view.crashedSessions?.sessions ?? [];
+  expect(first).toMatchObject({ ...row, noteHolds: 1, note: expect.stringMatching(/…$/) });
+  expect(first?.note?.length).toBeLessThan(500);
+  expect(view.savedNextAction).toBe(ACTION);
+  expect(bytes(view)).toBeLessThanOrEqual(8192);
+  const whole = await computeBriefingRecoverySection(root, 'resume');
+  expect(JSON.stringify(whole)).toContain('STOP the release.');
+});
+
+it('T16480: still names the crash when the saved note cannot be read', async () => {
+  getNativeTasksDb(root)!
+    .prepare('INSERT INTO tasks_schema_meta (key, value) VALUES (?, ?)')
+    .run(savedSessionEndKey(CRASHED), '{broken');
+  expect((await resume()).crashedSessions).toMatchObject({ count: 1, sessions: [row] });
 });
 
 it('reports an unknown count, never none, when the check fails', async () => {

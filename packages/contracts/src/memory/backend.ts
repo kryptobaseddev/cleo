@@ -6,7 +6,7 @@
  * with a reason. After a refusal SQLite answers the whole query and the host
  * records the reason. Nothing in between can be expressed.
  *
- * Types only (arch gate 10): no runtime values are exported from here.
+ * Types and const data only (arch gate 10).
  *
  * @task T16115
  * @epic T14723
@@ -18,11 +18,15 @@ import type { FetchedBrainEntry } from './fetch.js';
 import type { BrainCompactHit, SearchBrainCompactParams } from './search.js';
 
 /**
- * The values of the `brain.backend` setting. SQLite when it is not set.
+ * The values of the `brain.backend` setting. SQLite when it is not set. The
+ * reader and `cleo config set` both take them from here (T16341).
  *
  * @task T16115
  */
-export type MemoryBackendName = 'sqlite' | 'akb';
+export const MEMORY_BACKEND_NAMES = ['sqlite', 'akb'] as const;
+
+/** One of {@link MEMORY_BACKEND_NAMES}. */
+export type MemoryBackendName = (typeof MEMORY_BACKEND_NAMES)[number];
 
 /**
  * The `brain.backend` setting as read from the config files.

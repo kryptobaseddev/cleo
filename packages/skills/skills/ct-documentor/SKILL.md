@@ -1,7 +1,7 @@
 ---
 name: ct-documentor
 description: Documentation coordinator with CLEO style guide compliance. Routes every canonical-doc write (spec, adr, research, handoff, note, llm-readme) through the docs SSoT via `cleo docs add` / `cleo docs publish` / `cleo docs fetch` — never raw filesystem writes. Carries the CLEO writing and review guides as references and coordinates ct-spec-writer and ct-adr-recorder. Use when creating or updating documentation files, consolidating scattered documentation, or validating documentation against style standards. Triggers on documentation tasks, doc update requests, or style guide compliance checks.
-version: 3.52.0
+version: 3.53.0
 protocol: null
 dependencies:
   - ct-spec-writer
@@ -16,13 +16,13 @@ compatibility:
   - gemini-cli
 license: MIT
 metadata:
-  version: 3.52.0
+  version: 3.53.0
   tier: core
   install: harness
   covers:
     - packages/cleo/src/cli/commands/docs.ts
     - packages/contracts/src/docs-taxonomy.ts
-  lastReviewed: 2026-12-28
+  lastReviewed: 2026-12-29
   stability: stable
 ---
 
@@ -46,7 +46,7 @@ surfaces** — do not present them as the default path to agents.
 | `update` | Patch/replace an existing doc's content | Fixes, extensions, refreshes |
 | `fetch` | Retrieve a doc by slug | Reading, reviewing, verifying |
 | `list` | Browse docs by owner, type, or project | Discovery, checking what exists |
-| `remove` | Detach a doc from an owner | Cleanup, de-duplication |
+| `remove` | Detach a doc from an owner; the last owner deletes it. A doc it had replaced stays superseded; when no later doc replaced it, `docs fetch` shows `lineage.noCurrentDoc` until you name a new successor (T16409) | Cleanup, de-duplication |
 | `publish` | Mirror an SSoT blob to a git-tracked path | When a doc must live on disk |
 
 **Advanced verbs** (beyond the canonical six):
