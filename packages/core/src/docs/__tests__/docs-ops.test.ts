@@ -384,6 +384,7 @@ describe('listDocVersions', () => {
     const conduitRows = [
       {
         uid: 'v-3',
+        parentVersionUid: 'v-2',
         contentHash: 'hash-v3',
         versionNumber: 1,
         originalSize: 30,
@@ -392,6 +393,7 @@ describe('listDocVersions', () => {
       },
       {
         uid: 'v-2',
+        parentVersionUid: 'v-1',
         contentHash: 'hash-v2',
         versionNumber: 2,
         originalSize: 20,
@@ -428,6 +430,11 @@ describe('listDocVersions', () => {
     // stored ordinals repeat across the seam (1,2,1) but the display cannot.
     expect(result.versions.map((v) => v.version)).toEqual([3, 2, 1]);
     expect(result.versions.map((v) => v.storedVersionNumber)).toEqual([1, 2, 1]);
+    expect(result.versions.map((v) => [v.docUid, v.versionUid, v.parentVersionUid])).toEqual([
+      ['doc-uid-1', 'v-3', 'v-2'],
+      ['doc-uid-1', 'v-2', 'v-1'],
+      ['doc-uid-1', 'v-1', null],
+    ]);
     for (const entry of result.versions) {
       expect(entry.name).toBe(SLUG_FOR_CONDUIT_TEST);
       expect(entry.attachmentId).toBe(entry.sha256);
