@@ -832,7 +832,11 @@ When the merge sweep closes a task from a merged PR, it does three things:
 2. It **rescues unsaved work** first (`rescueUnsavedWork`). Uncommitted tracked changes get a commit that runs the project's pre-commit hooks (never --no-verify), bounded by CLEO_RESCUE_HOOK_TIMEOUT. Every commit that's on no remote is pushed to `rescue/<lane>/<task>`, and `<lane>` defaults to the project folder name. It never force-pushes. A diverged earlier rescue gets a sha-suffixed branch. If the push fails, the worktree is **kept**.
 3. Only then does it run `git worktree remove` and delete the merged local branch. A squash-merged branch whose commits are all on a remote counts as merged.
 
-Cleanup is now **on by default**. Set `CLEO_MERGE_SWEEP_CLEANUP=0` to opt out. It never runs in CI.
+Cleanup is now **on by default**. Set `CLEO_MERGE_SWEEP_CLEANUP=0` to opt out of this merge-sweep step. It never runs in CI.
+
+The variable covers the merge sweep only. Closing or cancelling a task (`cleo complete`, `cleo cancel`), the scheduled census and garbage collection still remove worktrees with it set. To stop every automatic removal, set `worktree.holdRemoval` to `true` in the project or global config.
+
+Every worktree CLEO removes without being asked for it is recorded in `.cleo/audit/worktree-auto-removed.jsonl` with its task, path, branch, head commit, time and reason. `cleo session board --lead` shows the count and the newest ones under `removedWorktrees`, for the last 24 hours or since the last lead checkpoint, whichever reaches further back (T16412).
 
 ### Daily sweep
 

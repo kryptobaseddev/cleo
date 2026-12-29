@@ -1049,6 +1049,11 @@ export type {
   KnowledgeReplacement,
   KnowledgeSymbolCandidate,
   KnowledgeWithheldRepair,
+  ObservationLinkChange,
+  ObservationLinkChoice,
+  ObservationLinkChoices,
+  ObservationLinkRepairResult,
+  ObservationLinkState,
   TaskKnowledgeEvidence,
 } from './knowledge-health.js';
 export type {
@@ -1939,6 +1944,7 @@ export type {
 export { USER_PROFILE_SCOPES } from './operations/nexus-user-profile.js';
 // Commonly used ops types re-exported at top level for convenience
 export type {
+  AgentLifetime,
   BrainState,
   LeadCommandBinary,
   LeadCommandRule,
@@ -2311,6 +2317,8 @@ export type {
   UnexplainedBranch,
   UnexplainedWorktreesResult,
   WorktreeArchiveReceipt,
+  WorktreeAutoRemoval,
+  WorktreeAutoRemovals,
   WorktreeBinding,
   WorktreeDependentsScan,
   WorktreeDisposalBlockers,

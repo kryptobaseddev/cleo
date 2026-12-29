@@ -474,14 +474,13 @@ describe('a STOP written only at session end (T15642 AC3)', () => {
     expect(board).toMatchObject({ recentSessionHolds: legacy });
     expect(board).not.toHaveProperty('unscannedSessions');
     const first = await readSessionHoldPage(root);
-    expect(first?.unscannedSessions).toBe(4);
-    const older = await readSessionHoldPage(root, first?.nextCursor ?? '');
-    expect(older?.holds.map((row) => row.sessionId)).toEqual([
+    expect(first?.holds.map((row) => row.sessionId)).toEqual([
       'ses_forms',
       'ses_legacy_b',
       'ses_legacy_a',
     ]);
-    expect(older).not.toHaveProperty('unscannedSessions');
+    expect(first?.nextCursor).toBeNull();
+    expect(first).not.toHaveProperty('unscannedSessions');
     const hook = await createLeadStartup(async () => ({ success: true, data: board }))({
       projectRoot: root,
       projectId: PROJECT,

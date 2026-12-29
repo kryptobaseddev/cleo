@@ -736,7 +736,22 @@ describe('worker start receipt and full lead address (T16360)', () => {
   const plan = (runner: MbxRunner) =>
     planWorkerMailbox('T454', { root, id: 'ab12cd34ef56' }, runner);
 
-  it('names a worker by project and task, and never gives a name twice', async () => {
+  it('gives a follow-up the name of the ended worker, and counts up past any other (T16374)', async () => {
+    const follow = (row: object, ended: string[]) =>
+      planWorkerMailbox(
+        'T454',
+        { root, id: 'ab12cd34ef56', ended: new Set(ended) },
+        names({ name: 'fixture-app-t454', projects: [root], ...row }),
+      );
+    const again = { name: 'fixture-app-t454', host: 'macbook' };
+    expect(await follow({ claimable: true }, ['fixture-app-t454'])).toEqual(again);
+    const next = { name: 'fixture-app-t454-2', host: 'macbook' };
+    expect(await follow({ claimable: false }, ['fixture-app-t454'])).toEqual(next);
+    expect(await follow({ claimable: true, retired: true }, ['fixture-app-t454'])).toEqual(next);
+    expect(await follow({ claimable: true }, [])).toEqual(next);
+  });
+
+  it('names a worker by project and task, and counts up while the name is in use', async () => {
     expect(await plan(names())).toEqual({ name: 'fixture-app-t454', host: 'macbook' });
     const started = { name: 'fixture-app-t454', projects: [], repo: null };
     expect((await plan(names(started)))?.name).toBe('fixture-app-t454-2');
@@ -757,6 +772,27 @@ describe('worker start receipt and full lead address (T16360)', () => {
     expect(long?.name).toMatch(/-t454$/);
     expect(await plan(absent)).toBeNull();
     expect(await plan(names({ state: 'held' }))).toBeNull();
+  });
+
+  it('keeps the mailbox of a persistent role, unless it is held or a lead has it (T16374)', async () => {
+    const role = (...rows: object[]) =>
+      planWorkerMailbox('T454', { root, id: 'ab12cd34ef56', role: 'docs' }, names(...rows));
+    const name = 'fixture-app-docs';
+    expect(await role()).toEqual({ name, host: 'macbook' });
+    expect(await role({ name, projects: [root], claimable: true })).toEqual({
+      name,
+      host: 'macbook',
+    });
+    expect(await role({ name, projects: [root], claimable: false })).toMatchObject({
+      name,
+      taken: 'another session holds it',
+    });
+    expect(await role({ name, projects: [root], claimable: true, role: 'lead' })).toMatchObject({
+      taken: 'it is a lead mailbox',
+    });
+    expect((await role({ name, projects: ['/elsewhere/fixture-app'] }))?.name).toBe(
+      'fixture-app-ab12cd-docs',
+    );
   });
 
   const start = {
@@ -787,6 +823,60 @@ describe('worker start receipt and full lead address (T16360)', () => {
     ]);
     expect(sends[0]).toContain('--new-mailbox');
     expect(cli.calls.some((args) => args.includes('claim'))).toBe(false);
+  });
+
+  it('passes lifetime, role and task to an AgentMBX that stores them, and names an older one (T16374)', async () => {
+    const list: MbxRunner = async () => ({
+      missing: false,
+      exitCode: 0,
+      stderr: '',
+      stdout: JSON.stringify({
+        host: 'macbook',
+        identities: [],
+        mailbox_lifetimes: ['persistent', 'ephemeral'],
+      }),
+    });
+    const mailbox = await plan(list);
+    expect(mailbox?.storesLifetime).toBe(true);
+    const sent = async (over: object) => {
+      const cli = fakeCli();
+      const report = await workerMailReport(
+        'T454',
+        { ...start, ...over },
+        createAgentMbxClient(cli.runner),
+      );
+      const args = cli.calls.find(([verb]) => verb === 'send') ?? [];
+      const at = args.indexOf('--mailbox-lifetime');
+      return { report, flags: at < 0 ? null : args.slice(at, at + 6) };
+    };
+    const current = await sent({ mailbox });
+    expect(current.flags).toEqual([
+      '--mailbox-lifetime',
+      'ephemeral',
+      '--mailbox-role',
+      'worker',
+      '--mailbox-task',
+      'T454',
+    ]);
+    expect(current.report.lifetimeNote).toBeUndefined();
+    expect((await sent({ mailbox, role: 'docs' })).flags).toEqual([
+      '--mailbox-lifetime',
+      'persistent',
+      '--mailbox-role',
+      'docs',
+      '--mailbox-task',
+      'T454',
+    ]);
+    const longId = createAgentMbxClient(fakeCli().runner);
+    const other = vi.spyOn(longId, 'send');
+    await workerMailReport('T12345678', { ...start, mailbox }, longId);
+    expect(other.mock.calls[0]?.[0].mailbox).toEqual({ lifetime: 'ephemeral', role: 'worker' });
+    const older = await sent({});
+    expect(older.flags).toBeNull();
+    expect(older.report).toMatchObject({
+      state: 'registered_unclaimed',
+      lifetimeNote: expect.stringContaining('does not store'),
+    });
   });
 
   it('opens a new mailbox through the CLI, never through the daemon', async () => {

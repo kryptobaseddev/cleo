@@ -627,6 +627,18 @@ describe('buildSpawnPrompt — tier-0 lead report line under leadWorker.v1 (T144
     expect(prompt).not.toContain('## Agent Coordination (AgentMBX)');
   });
 
+  it.each([
+    0, 1, 2,
+  ] as const)('tier %i asks a worker for a mailed report only when CLEO keeps no record of it (T16372)', (tier) => {
+    const mailed = /\*\*Report to your lead:\*\*|Native workers send reports/;
+    const input = { ...base, tier, leadWorkerV1: true };
+    expect(build(input)).toMatch(mailed);
+    const recorded = build({ ...input, workerRecorded: true });
+    expect(recorded).not.toMatch(mailed);
+    expect(recorded).toContain("Your lead's mailbox: `lead-t9000`.");
+    expect(recorded).toContain('Send them with `mbx_send` to `lead-t9000`.');
+  });
+
   it('tier 0 with the flag off is byte-identical to a prompt without the flag', () => {
     const off = build({ ...base, tier: 0, leadWorkerV1: false });
     const absent = build({ ...base, tier: 0 });

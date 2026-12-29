@@ -1,6 +1,6 @@
 {
   "name": "@cleocode/studio",
-  "version": "2026.12.25",
+  "version": "2026.12.27",
   "description": "CLEO Studio — unified web portal for Nexus, Brain, and Tasks visualization",
   "type": "module",
   "private": false,
@@ -15,7 +15,7 @@
     "dev": "vite dev --port 3456",
     "build": "vite build",
     "preview": "vite preview",
-    "start": "HOST=127.0.0.1 PORT=3456 node build/index.js",
+    "start": "HOST=127.0.0.1 PORT=3456 ORIGIN=http://127.0.0.1:3456 node build/index.js",
     "check": "svelte-kit sync && svelte-check --tsconfig ./tsconfig.json",
     "check:watch": "svelte-kit sync && svelte-check --tsconfig ./tsconfig.json --watch",
     "lint:style": "stylelint \"src/**/*.{svelte,css}\"",

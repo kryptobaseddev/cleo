@@ -670,6 +670,12 @@ export interface OrchestrateSpawnResult {
    */
   install?: import('./worktree.js').WorktreeInstallOutcome | null;
   /**
+   * Per harness, the MCP servers a worker started in the worktree loads: the
+   * profile written there before anyone starts it. Absent without a worktree.
+   * @task T15081
+   */
+  worktreeMcp?: Record<string, WorkerMcpReport>;
+  /**
    * Legacy mirror of the prompt/protocolType/tier bundle for readers that
    * still consume `spawnContext.*`.
    * @task T963
@@ -1035,7 +1041,18 @@ export interface WorkerMailReport {
   readonly reason: string;
   /** How to reach the worker now. */
   readonly reach: string;
+  /** Set when this machine's AgentMBX is too old to keep the lifetime, role and task (T16374). */
+  readonly lifetimeNote?: string;
 }
+
+/**
+ * How long an agent is meant to live. `persistent`: a lead or a named role that is started again
+ * under the same name. `ephemeral`: a worker started for one task, gone from the current lists
+ * once it has ended. It says nothing about what the agent may do.
+ *
+ * @task T16374
+ */
+export type AgentLifetime = 'persistent' | 'ephemeral';
 
 /**
  * Tool policy applied to a lead spawn under the lead/worker split.
@@ -1221,6 +1238,7 @@ export const LEAD_COMMAND_ALLOWLIST: Readonly<
       flags: {
         '--base': 'value',
         '--lead-mbx': 'value',
+        '--role': 'value',
         '--adapter': 'value',
         '--override': 'boolean',
         '--override-reason': 'value',

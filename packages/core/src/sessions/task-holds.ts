@@ -313,7 +313,7 @@ export function outsideHoldsLine(
 ): { text: string; brief: string } | undefined {
   if (!count && !unreadable) return undefined;
   const unread = unreadable ? `, notes of ${unreadable} task(s) unreadable` : '';
-  const read = 'cleo session directive list';
+  const read = unreadable ? 'cleo session directive list' : 'cleo session board --cursor rules.all';
   return {
     text: `${count} STOP or HOLD outside the lead's roots${unread}. All: ${read}`,
     brief: `${count} outside${unreadable ? `, ${unreadable} unreadable` : ''}: ${read}`,

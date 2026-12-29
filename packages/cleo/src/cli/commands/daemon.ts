@@ -35,6 +35,7 @@ import { existsSync } from 'node:fs';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { DEFAULT_GATEWAY_PORT } from '@cleocode/contracts/gateway/defaults.js';
+import { readGatewayToken, renewGatewayToken } from '@cleocode/core/gateway-client/token';
 import { getGCDaemonStatus, spawnGCDaemon, stopGCDaemon } from '@cleocode/core/gc/daemon.js';
 import {
   bootstrapDaemon as bootstrapSentientDaemon,
@@ -45,6 +46,7 @@ import { type ServeGatewayHandle, serveGateway } from '@cleocode/runtime/gateway
 import { defineCommand } from 'citty';
 import { createCliGatewayHandler } from '../../dispatch/adapters/cli.js';
 import { isSubCommandDispatch } from '../lib/subcommand-guard.js';
+import { warnUnencryptedHost } from '../lib/unencrypted-host.js';
 import { cliError, cliOutput } from '../renderers/index.js';
 import {
   spawnWarmDaemon,
@@ -63,6 +65,10 @@ import { resolveStudioStaticDir } from '../web-subsystem.js';
  * interface is an explicit `--host` decision.
  */
 const DEFAULT_GATEWAY_HTTP_PORT = DEFAULT_GATEWAY_PORT;
+
+/** Printed at every start: an older client sends no token and may not show the refusal (T16144). */
+const OLD_CLIENT_NOTE =
+  'Studio or cleo tui from an older version? Restart it: its saves are refused and it may not say so.';
 
 /**
  * Block until the process receives a termination signal, then close the gateway
@@ -589,6 +595,9 @@ const uninstallCommand = defineCommand({
  * starts the HTTP transport over it, serving the versioned `/v1/<domain>/<op>`
  * REST facade plus `GET /v1/health`.
  *
+ * Every request but the health probe needs the token in `gateway.token` of CLEO
+ * home. This command writes a new one at every start (T16144).
+ *
  * Loopback-only by default (`127.0.0.1:7777`) — secrets are never serialized
  * onto the wire (sealed-handle resolution stays server-side). Per North-Star the
  * daemon stays OFF by default; this only provides the serve call-site so it CAN
@@ -637,6 +646,7 @@ const serveCommand = defineCommand({
         process.exit(2);
       }
       const host = (args.host as string | undefined) ?? '127.0.0.1';
+      warnUnencryptedHost(host, 'the gateway token');
 
       // Resolve the bundled Studio static assets (T11979). When the Studio build
       // is present (bundled in the npm tarball or built in a dev checkout), the
@@ -647,8 +657,11 @@ const serveCommand = defineCommand({
         handler: createCliGatewayHandler(),
         port,
         host,
+        token: renewGatewayToken(),
+        rereadToken: readGatewayToken,
         studioStaticDir,
       });
+      process.stderr.write(`${OLD_CLIENT_NOTE}\n`); // json-stream-hygiene-allowed: fixed note of a foreground server, in gateway.err when started in the background (T16144)
       cliOutput(
         {
           pid: process.pid,

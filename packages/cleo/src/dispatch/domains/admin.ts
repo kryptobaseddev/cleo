@@ -1272,7 +1272,6 @@ const _adminTypedHandler = defineTypedHandler<AdminOps>('admin', {
     // No catch here: mutate() keeps the code and fix of a typed refusal (T16408).
     const data = await safestop(projectRoot, {
       reason: params.reason,
-      commit: params.commit,
       handoff: params.handoff,
       noSessionEnd: params.noSessionEnd,
       dryRun: params.dryRun,

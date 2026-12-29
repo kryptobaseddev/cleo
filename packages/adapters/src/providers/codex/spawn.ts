@@ -62,12 +62,38 @@ const CODEX_MCP_TABLE = /^[ \t]*\[[ \t]*mcp_servers\.([A-Za-z0-9_-]+)[ \t]*\][ \
 /** A `command = "..."` line inside a TOML table. */
 const CODEX_COMMAND_LINE = /^[ \t]*command[ \t]*=[ \t]*["']([^"'\n]+)["']/m;
 
+/** The key that gives a server its transport, inside a TOML table. */
+const CODEX_TRANSPORT_KEY = /^[ \t]*(command|url)[ \t]*=/m;
+
+/**
+ * The transport line of a server CLEO switches off in a worktree (T16432).
+ * Codex refuses a server table without a transport, and the worker may run
+ * under another `CODEX_HOME` that lacks the server, so the table carries its
+ * own. A disabled server is never started; the user's value is never copied.
+ */
+const CODEX_OFF_TRANSPORT = {
+  command: 'command = "false"',
+  url: 'url = "http://127.0.0.1:9/"',
+} as const;
+
+/**
+ * A run of server tables CLEO wrote into a worktree config, with or without the
+ * transport line, plus the blank line before each and the line break that ends
+ * the line above. A table someone added a key to does not match.
+ */
+const CODEX_GENERATED_TABLES =
+  /\n(?:\n?\[mcp_servers\.[A-Za-z0-9_-]+\]\n(?:command = "false"\n|url = "http:\/\/127\.0\.0\.1:9\/"\n)?enabled = false\n)+(?=(?:[ \t]*(?:#.*)?\n)*[ \t]*(?:\[|$))/g;
+
+/** The mailbox run as node with its installed script, first in `args = [...]` (T15081). */
+const CODEX_MAILBOX_SCRIPT =
+  /^[ \t]*args[ \t]*=[ \t]*\[\s*["'][^"'\n]*[\\/]agentmbx[\\/]+bin[\\/]+agentmbx\.js["']/m;
+
 /** A worker's Codex MCP profile: the `-c` overrides and the report of what loads. */
 export interface CodexWorkerMcp {
   /** `-c mcp_servers.<name>.enabled=false` for each configured server outside the profile. */
   readonly args: string[];
-  /** Configured servers outside the profile, disabled for this worker (T15081). */
-  readonly disabled: string[];
+  /** Configured servers outside the profile, disabled for this worker (T15081), by transport key. */
+  readonly disabled: ReadonlyMap<string, keyof typeof CODEX_OFF_TRANSPORT>;
   /** What the worker loads. */
   readonly report: WorkerMcpReport;
 }
@@ -78,7 +104,8 @@ export interface CodexWorkerMcp {
  * not in `servers` is disabled for this run with a `-c` override. A server
  * whose command is the `agentmbx` binary is the mailbox, whatever its name,
  * and is never disabled (T15081). Servers a Codex plugin provides are not in
- * that file and stay on, as do servers declared with a quoted table name.
+ * that file and stay on, as do servers declared with a quoted table name. When
+ * the config cannot be read nothing is disabled and the report says so (T16432).
  *
  * @param servers - Server names the worker loads.
  * @param env - The worker's environment (spawn overrides included), read for `CODEX_HOME`.
@@ -90,27 +117,47 @@ export function codexWorkerMcp(
   env: NodeJS.ProcessEnv = process.env,
 ): CodexWorkerMcp {
   const configPath = join(env.CODEX_HOME || join(homedir(), '.codex'), 'config.toml');
-  let text = '';
+  let text: string;
   try {
     text = readFileSync(configPath, 'utf-8');
-  } catch {
-    // No readable config: no user-declared server to disable.
+  } catch (error) {
+    return {
+      args: [],
+      disabled: new Map(),
+      report: {
+        servers: [],
+        missing: [],
+        applied: false,
+        warning: `MCP profile not applied, the Codex config cannot be read (${getErrorMessage(error)}): every server the worker's Codex config enables stays on`,
+      },
+    };
   }
   const tables = [...text.matchAll(CODEX_MCP_TABLE)];
-  const declared = new Set(tables.map((match) => match[1] ?? ''));
+  const declared = new Map<string, keyof typeof CODEX_OFF_TRANSPORT>();
   // The mailbox is found by its command, never by its name (T15081).
   const mailboxes = new Set<string>();
   tables.forEach((match, i) => {
-    const body = text.slice((match.index ?? 0) + match[0].length, tables[i + 1]?.index);
-    const command = CODEX_COMMAND_LINE.exec(body.split(/^[ \t]*\[/m)[0] ?? '')?.[1];
-    if (command && basename(command) === 'agentmbx') mailboxes.add(match[1] ?? '');
+    const name = match[1] ?? '';
+    const section = text.slice((match.index ?? 0) + match[0].length, tables[i + 1]?.index);
+    const body = section.split(/^[ \t]*\[/m)[0] ?? '';
+    const transport = CODEX_TRANSPORT_KEY.exec(body)?.[1];
+    // A table without a transport defines no server (T16432).
+    if (transport === 'command' || transport === 'url') declared.set(name, transport);
+    const command = CODEX_COMMAND_LINE.exec(body)?.[1];
+    if (!command) return;
+    if (
+      basename(command) === 'agentmbx' ||
+      (basename(command) === 'node' && CODEX_MAILBOX_SCRIPT.test(body))
+    ) {
+      mailboxes.add(name);
+    }
   });
   const keep = new Set([...servers, ...mailboxes]);
-  const disabled = [...declared].filter((name) => !keep.has(name));
+  const disabled = new Map([...declared].filter(([name]) => !keep.has(name)));
   const found = (name: string): boolean =>
     declared.has(name) || (name === LEAD_MAILBOX_MCP_SERVER && mailboxes.size > 0);
   return {
-    args: disabled.flatMap((name) => ['-c', `mcp_servers.${name}.enabled=false`]),
+    args: [...disabled.keys()].flatMap((name) => ['-c', `mcp_servers.${name}.enabled=false`]),
     disabled,
     report: {
       servers: [...new Set([...servers.filter((name) => declared.has(name)), ...mailboxes])],
@@ -125,9 +172,12 @@ export function codexWorkerMcp(
  * Orca launches: Orca's worker-start carries no `-c` overrides, so each server
  * {@link codexWorkerMcp} disables goes into the worktree's project config
  * `.codex/config.toml` as `enabled = false`, which Codex layers over the
- * user's config in a trusted project. A worktree that already has its own
- * `.codex/config.toml` keeps it, and the profile is not applied. A `.codex/`
- * created here ignores itself, so the worker never commits the profile.
+ * user's config in a trusted project. Each table carries a placeholder
+ * transport, so the file is valid under any `CODEX_HOME` the worker is started
+ * or resumed with (T16432). A worktree that already has its own
+ * `.codex/config.toml` keeps it, and the profile is not applied. In a file CLEO
+ * wrote, only CLEO's own tables are replaced. A `.codex/` created here ignores
+ * itself, so the worker never commits the profile.
  *
  * @param worktreePath - The worker's worktree.
  * @param servers - Server names the worker loads.
@@ -142,7 +192,8 @@ export async function writeCodexWorktreeMcp(
 ): Promise<WorkerMcpReport> {
   const profile = codexWorkerMcp(servers, env);
   const file = join(worktreePath, WORKER_MCP_PROFILE_FILES.codex);
-  if (existsSync(file) && !readFileSync(file, 'utf-8').startsWith(WORKER_MCP_CODEX_MARKER)) {
+  const existing = existsSync(file) ? readFileSync(file, 'utf-8') : undefined;
+  if (existing !== undefined && !existing.startsWith(`${WORKER_MCP_CODEX_MARKER}\n`)) {
     return {
       servers: [],
       missing: [],
@@ -150,6 +201,7 @@ export async function writeCodexWorktreeMcp(
       warning: `MCP profile not applied, the worktree has its own ${WORKER_MCP_PROFILE_FILES.codex}: the worker loads every configured server`,
     };
   }
+  if (existing === undefined && !profile.report.applied) return profile.report;
   const dir = join(worktreePath, '.codex');
   if (!existsSync(dir)) {
     await mkdir(dir, { recursive: true });
@@ -158,8 +210,17 @@ export async function writeCodexWorktreeMcp(
       WORKER_MCP_CODEX_IGNORE,
     );
   }
-  const tables = profile.disabled.map((name) => `[mcp_servers.${name}]\nenabled = false\n`);
-  await writeFile(file, [`${WORKER_MCP_CODEX_MARKER}\n`, ...tables].join('\n'));
+  const kept = (existing ?? `${WORKER_MCP_CODEX_MARKER}\n`).replace(CODEX_GENERATED_TABLES, '\n');
+  // TOML refuses a table defined twice: one the kept content defines stays as it is.
+  const own = new Set([...kept.matchAll(CODEX_MCP_TABLE)].map((match) => match[1]));
+  const tables = [...profile.disabled]
+    .filter(([name]) => !own.has(name))
+    .map(
+      ([name, transport]) =>
+        `\n[mcp_servers.${name}]\n${CODEX_OFF_TRANSPORT[transport]}\nenabled = false\n`,
+    );
+  const lineEnd = tables.length > 0 && !kept.endsWith('\n') ? '\n' : '';
+  await writeFile(file, [kept, lineEnd, ...tables].join(''));
   return profile.report;
 }
 

@@ -21,7 +21,7 @@
  * @saga T11243
  */
 
-import { mkdtempSync, rmSync } from 'node:fs';
+import { mkdtempSync, rmSync, statSync } from 'node:fs';
 import { connect } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -306,6 +306,18 @@ describe('R3-T5 RPC server — full unix-socket round-trip', () => {
   afterAll(() => {
     rmSync(dir, { recursive: true, force: true });
   });
+
+  it.skipIf(process.platform === 'win32')(
+    'is never open to others, not even for a moment (T16144)',
+    async () => {
+      const before = process.umask();
+      const starting = startRpcServer(fakeHandler().handler, { socketPath });
+      // The socket exists already, and its listening callback has not run yet.
+      expect(statSync(socketPath).mode & 0o777).toBe(0o600);
+      expect(process.umask()).toBe(before);
+      await (await starting).close();
+    },
+  );
 
   it('encode → socket → decode → dispatch → response frame', async () => {
     const { handler, calls } = fakeHandler();

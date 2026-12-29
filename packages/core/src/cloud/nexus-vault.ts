@@ -2977,7 +2977,8 @@ async function withMergedScratch<T>(
         initialCursor: cursorFromCheckpoint(latest),
         pull: journalPuller(conn, journal, key),
         verify: txnVerifier(key, t.streamId),
-        seal: () => {},
+        // Its own captures are never sealed, so no page may wait for them (T16452).
+        seal: undefined,
         // Sealed secrets written after the cut open as the live pull opens them, so the
         // merged state holds their newest values, not the checkpoint's (T13592). One this
         // machine cannot open stays pending, as on the live pull.
@@ -2997,10 +2998,11 @@ async function withMergedScratch<T>(
           : {}),
         ...(serverRetirements !== undefined ? { serverRetirements } : {}),
       });
-      if (merged.refused !== null) {
+      const left = merged.apply?.deferred ?? 0;
+      if (merged.refused !== null || left > 0) {
         throw vaultError(
           'E_NEXUS_SYNC_REFUSED',
-          `the merged state this store reconciles against stopped short of ${t.streamId}'s head: ${merged.refused}`,
+          `the merged state this store reconciles against stopped short of ${t.streamId}'s head: ${merged.refused ?? `${left} received change(s) were not applied`}`,
           'nothing was pushed or pulled; run `cleo cloud sync` again',
         );
       }

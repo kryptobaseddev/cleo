@@ -179,6 +179,13 @@ export interface SessionFindResult {
   sessions: Array<{
     id: string;
     name: string;
+    /** First match only, when an active parent and child both match. Check live authority separately. */
+    leadCheckpoint?: {
+      /** Present only when a matching parent wrote the saved checkpoint. */
+      sessionId?: string;
+      state: 'recorded' | 'unconfirmed';
+      transferAuthorized: false;
+    };
     parentSessionId?: string;
     agentHandle?: string;
     /** Omitted when identical to agentHandle. */
