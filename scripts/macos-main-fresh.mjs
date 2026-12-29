@@ -5,13 +5,14 @@
  * Pull requests run only their Mac-specific tests on macOS; macos-main.yml runs
  * the full suite on main once a night. A release needs such a run that is green,
  * not older than 24 hours, and followed by no Mac-relevant change up to the
- * release commit. Release preparation calls this script twice:
+ * release commit. release.yml calls this script twice (release-prepare.yml makes
+ * the first call too, so that the run starts early):
  *
  * - without an argument, first: it finds that run, or one that still waits or
  *   runs, or starts one, and writes `run=<id>` for the caller to wait for
  *   (empty when the suite is already green). It fails when the run that speaks
  *   for this commit is red.
- * - `--wait <id>`, beside the preflight: exits 0 when that run ends green.
+ * - `--wait <id>`: exits 0 when that run ends green.
  *
  * Usage: node scripts/macos-main-fresh.mjs [--wait <id>]   (`gh` with actions: write)
  *
@@ -88,7 +89,7 @@ async function find() {
   let id = run?.databaseId;
   if (state === 'red') {
     console.log(
-      `::error::The full macOS suite is red for this commit (run ${id}). Fix it, or run its failed jobs again (gh run rerun ${id} --failed), then prepare the release again.`,
+      `::error::The full macOS suite is red for this commit (run ${id}). Fix it, or run its failed jobs again (gh run rerun ${id} --failed), then the failed jobs of this one.`,
     );
     return 1;
   }

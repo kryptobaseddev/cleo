@@ -47,48 +47,31 @@ describe('macosEvidence', () => {
   });
 });
 
-describe('release-prepare.yml', () => {
-  const { jobs, permissions } = parseYaml(
-    readFileSync(path.join(REPO_ROOT, '.github/workflows/release-prepare.yml'), 'utf8'),
-  );
+describe('the workflows', () => {
+  const load = (name) =>
+    parseYaml(readFileSync(path.join(REPO_ROOT, '.github/workflows', name), 'utf8'));
+  const find = (job) => job.steps.find((s) => s.run === 'node scripts/macos-main-fresh.mjs');
 
-  it('asks first, with a token that may start a workflow, and stops when it cannot tell', () => {
-    const step = jobs['dispatch-preconditions'].steps.find(
-      (s) => s.run === 'node scripts/macos-main-fresh.mjs',
-    );
-    expect(step.env.GH_TOKEN).toContain('github.token');
-    expect(step['continue-on-error']).toBeUndefined();
-    expect(permissions.actions).toBe('write');
-    expect(jobs['dispatch-preconditions'].outputs['macos-run']).toContain(
-      `steps.${step.id}.outputs.run`,
-    );
+  it('release.yml publishes only after the run it found or started is green', () => {
+    const { publish, 'macos-main': job } = load('release.yml').jobs;
+    expect(publish.needs).toContain('macos-main');
+    // The default condition: a failed or cancelled job before it stops the publish.
+    expect(publish.if).toBeUndefined();
+    // A skipped job would skip the jobs after `publish`, so a canary skips the steps.
+    expect(job.if).toBeUndefined();
+    expect(job.permissions.actions).toBe('write');
+    const first = find(job);
+    expect(first.if).toBe("!contains(inputs.version || github.ref_name, '-')");
+    const wait = job.steps.find((s) => s.run?.includes('--wait'));
+    expect(wait.if).toBe(`steps.${first.id}.outputs.run != ''`);
+    for (const step of job.steps) expect(step['continue-on-error']).toBeUndefined();
   });
 
-  it('opens no release pull request before the run it waits for is green', () => {
-    expect(jobs['macos-main'].if).toBe("needs.dispatch-preconditions.outputs.macos-run != ''");
-    expect(jobs.prepare.needs).toContain('macos-main');
-    const holds = (result, waited) =>
-      new Function(
-        'needs',
-        'always',
-        `return (${jobs.prepare.if.replace(/\.(dispatch-preconditions|preflight-[a-z-]+|macos-main|macos-run|test-nodes)/g, "['$1']")});`,
-      )(
-        {
-          'dispatch-preconditions': {
-            result: 'success',
-            outputs: { 'macos-run': waited, 'test-nodes': '[]' },
-          },
-          'preflight-lint-typecheck': { result: 'success' },
-          'preflight-test': { result: 'skipped' },
-          'preflight-build': { result: 'success' },
-          'macos-main': { result },
-        },
-        () => true,
-      );
-    expect(holds('success', '7')).toBe(true);
-    expect(holds('skipped', '')).toBe(true);
-    expect(holds('failure', '7')).toBe(false);
-    expect(holds('cancelled', '7')).toBe(false);
-    expect(holds('skipped', '7')).toBe(false);
+  it('release-prepare.yml starts the run early and does not wait for it', () => {
+    const { jobs, permissions } = load('release-prepare.yml');
+    const step = find(jobs['dispatch-preconditions']);
+    expect(step.env.GH_TOKEN).toContain('github.token');
+    expect(step['continue-on-error']).toBe(true);
+    expect(permissions.actions).toBe('write');
   });
 });

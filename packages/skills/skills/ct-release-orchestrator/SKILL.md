@@ -7,7 +7,7 @@ adrRefs:
   - ADR-063
   - ADR-065
 metadata:
-  version: 3.17.0
+  version: 3.18.0
   tier: on-demand
   install: harness
   covers:
@@ -70,7 +70,9 @@ cleo release cut v2026.10.28 --sha <sha> --lead lead.md --yes   # the printed co
 
 **Release in flight (T14184).** The cut lists `release.yml` runs not yet completed for a lower release tag (`inFlight`, plus a warning in the dry run). Until such a run creates its GitHub Release, the previous-tag pick skips that tag, so a real cut refuses with `E_RELEASE_IN_FLIGHT` naming each run; wait for them, or pass `--allow-in-flight` to cut now and repeat their entries in these notes. A running prerelease never blocks a stable cut; `release.yml` runs one release at a time, so the stable run waits for it.
 
-**Automatic canaries (T16071).** `auto-canary.yml` tags the newest fully tested main commit as `v<next>-canary.<n>` and starts `release.yml`, at most once an hour; do not cut canaries of main by hand. The repository variable `AUTO_CANARY=off` stops it. Rollback: `docs/guide/merge-runbook.md`, "Automatic canaries".
+**Full macOS suite (T16450).** A stable `release.yml` run publishes only when `macos-main.yml` was green in the last 24 hours with no Mac-relevant change after it; it starts one and waits when there is none. Start it right after the last merge to save the wait: `gh workflow run macos-main.yml --ref main`.
+
+**Automatic canaries (T16071).** `auto-canary.yml` tags the newest fully tested main commit as `v<next>-canary.<n>` and starts `release.yml`, at most once an hour and never while the CI run of a joint pull request is active; do not cut canaries of main by hand. The repository variable `AUTO_CANARY=off` stops it. Rollback: `docs/guide/merge-runbook.md`, "Automatic canaries".
 
 **Agent cut setting (T14170, D11221).** `release.agentCut` is `off` (default), `canary`, `prerelease` or `stable`; an agent sets it with `cleo config set release.agentCut canary --scope global`, with no terminal or owner password. Each level covers its own scope and every narrower one: `canary` covers `-canary.N`, `prerelease` any prerelease, `stable` everything. A project value (even `off`) shadows the global one. A cut it allows reports `allowedBy`, a warning naming the setting, and an audit row with `scope` and `settingSource`; when it does not cover the version and there is no terminal, the refusal names the exact `cleo config set` command.
 
