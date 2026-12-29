@@ -135,59 +135,48 @@ larger plan or larger runners (both paid) help.
 
 ### Let CI prove typed test gates
 
-With `evidence.ciSatisfies` on, the sweep accepts a typed `test` gate when the
-merge commit's own CI recorded its test files as passed, so nobody runs them
-again. This works in any project whose CI uploads per-file results. In this
-repository `ci.yml` does it. Elsewhere add three things:
+With `evidence.ciSatisfies` on, the sweep accepts a typed `test` gate when CI
+on `main` recorded its test files as passed, so nobody runs them again. This
+works in any project whose CI uploads per-file results; here `ci.yml` does it.
+Elsewhere, add one step to the job that runs the tests:
 
-1. In the test job, write vitest's JSON report, convert it and upload it. The
-   artifact is named `test-timings-<os>-<node>-<shard>` and holds
-   `test-timings.json`: `{"results": {"<path from the repository root>":
-   {"status": "passed", "passed": 3, "failed": 0}}}`.
+```yaml
+- run: pnpm -r exec vitest run --reporter=default --reporter=json --outputFile.json=vitest-results.json
+- name: Per-file test results
+  shell: node {0}
+  run: |
+    const fs = require('node:fs'), path = require('node:path'), results = {};
+    for (const f of fs.globSync('{apps,packages}/*/vitest-results.json'))
+      for (const t of JSON.parse(fs.readFileSync(f, 'utf8')).testResults) {
+        const n = (s) => t.assertionResults.filter((a) => a.status === s).length;
+        results[path.relative('', t.name)] = { status: t.status, passed: n('passed'), failed: n('failed') };
+      }
+    fs.writeFileSync('test-timings.json', JSON.stringify({ job: 'Tests', results }));
+- uses: actions/upload-artifact@v4
+  with:
+    name: test-timings-unit
+    path: test-timings.json
+    retention-days: 30
+```
 
-   ```yaml
-   - run: pnpm -r exec vitest run --reporter=default --reporter=json --outputFile.json=vitest-results.json
-   - name: Per-file test results
-     shell: node {0}
-     run: |
-       const fs = require('node:fs'), path = require('node:path'), results = {};
-       for (const f of fs.globSync('{apps,packages}/*/vitest-results.json'))
-         for (const t of JSON.parse(fs.readFileSync(f, 'utf8')).testResults) {
-           const n = (s) => t.assertionResults.filter((a) => a.status === s).length;
-           results[path.relative('', t.name)] = { status: t.status, passed: n('passed'), failed: n('failed') };
-         }
-       fs.writeFileSync('test-timings.json', JSON.stringify({ results }));
-   - uses: actions/upload-artifact@v4
-     with:
-       name: test-timings-ubuntu-latest-24-1
-       path: test-timings.json
-       retention-days: 30
-   ```
-
-   The workflow must run on every push to `main`, because only the run on the
-   merge commit counts.
-2. End the job's name in `(<os>, shard <n>)`, for example
-   `Tests (ubuntu-latest, shard 1)`: that is how the sweep knows which job
-   uploaded the artifact, and that it was green. If the test job is a required
-   check whose name must stay, add a job that only passes after it:
-
-   ```yaml
-   test-results:
-     name: "Tests: results (ubuntu-latest, shard 1)"
-     needs: test
-     runs-on: ubuntu-latest
-     steps:
-       - run: echo "tests passed"
-   ```
-3. Name the jobs in `.cleo/project-context.json`. A pattern such as `Tests*`
-   covers both jobs and still matches commits from before the change:
-   `{"evidence": {"ciSatisfies": true, "ciChecks": {"jobs": {"tests": ["Tests*"]}}}}`.
+- `job` is the job's exact name as the PR shows it. The artifact name starts
+  with `test-timings-`; paths in `results` start at the repository root.
+- The same job must be named in `.cleo/project-context.json`:
+  `{"evidence": {"ciSatisfies": true, "ciChecks": {"jobs": {"tests": ["Tests"]}}}}`.
+- The workflow must run on every push to `main`.
+- Without `job`, the artifact name `test-timings-<os>-<node>-<shard>` stands
+  for the job whose name ends in `(<os>, shard <n>)`, as in this repository.
 
 The gate must run whole files: `pnpm [--filter <package> | --dir <dir>] exec
 vitest run <test files>`. CI cannot prove a gate with `-t`, `--config`,
 `--project`, a line filter (`a.test.ts:12`) or `env`; `cleo req add` and
-`cleo req replace` warn about one. A commit merged before the step existed has
-no results, so its gates need one run with the command the sweep prints. When a
+`cleo req replace` warn about one.
+
+A merge commit whose run kept no results, for example one from before the step
+existed, is judged by the newest of the last three `main` commits that kept
+some. That commit contains the merge, and the receipt names it. A test file that
+is missing, skipped or failed there, or that changed since the merge, proves
+nothing; then run the gate once with the command the sweep prints. When a
 gate is not proven, the waiting reason names what is missing.
 
 ---

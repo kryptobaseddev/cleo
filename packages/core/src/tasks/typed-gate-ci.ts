@@ -14,6 +14,10 @@
  * files proves nothing, and the gate keeps needing a run on the merged tree;
  * the waiting reason then says what was missing (T16394).
  *
+ * A merge commit whose run kept no per-file results is judged by the newest
+ * later main commit that did (T16394): it contains the merge, and the proof
+ * names it. A gate whose test file changed in between is not proven that way.
+ *
  * @task T14484
  */
 
@@ -27,7 +31,9 @@ import { allocateScratch, releaseScratch } from '../paths.js';
 import {
   type CommitCheck,
   defaultFetchChecks,
+  listPathTouchingMainCommits,
   matchingJobRuns,
+  newestMainDescendants,
   readCiChecks,
 } from '../release/ci-evidence.js';
 import { ghQueryTimeoutMs, isGhCliAvailable } from '../release/github-pr.js';
@@ -51,6 +57,9 @@ const PROVABLE_FORM = '"pnpm [--filter <package> | --dir <dir>] exec vitest run 
 /** Where a project's CI setup for typed gates is written down. */
 const CI_RESULTS_GUIDE =
   'https://github.com/kryptobaseddev/cleo/blob/main/docs/guide/merge-runbook.md#let-ci-prove-typed-test-gates';
+
+/** Newest later main commits looked at for a merge commit without results; each costs a few GitHub calls. */
+const LATER_COMMIT_LIMIT = 3;
 
 /** What `gh run download` prints when the run holds no artifact of that name (never uploaded, or expired). */
 const NO_ARTIFACT = /no artifact matches|no valid artifacts found/i;
@@ -153,10 +162,12 @@ export interface CiTestFileResult {
 /** Per-file results by repo-relative path. */
 export type CiTestResults = Record<string, CiTestFileResult>;
 
-/** One shard's results artifact: its name (`test-timings-<os>-<node>-<shard>`) and results. */
+/** One test job's results artifact. */
 export interface CiTestResultsArtifact {
-  /** The artifact name, which names the shard job that uploaded it. */
+  /** The artifact name; `test-timings-<os>-<node>-<shard>` names the shard job that uploaded it. */
   name: string;
+  /** The check name of the job that ran the tests, when the file says so (T16394). */
+  job?: string;
   /** Per-file results read from that shard's vitest JSON report. */
   results: CiTestResults;
 }
@@ -173,9 +184,16 @@ export function readTestResultsArtifacts(dir: string): CiTestResultsArtifact[] {
   for (const name of readdirSync(dir)) {
     const file = join(dir, name, 'test-timings.json');
     if (!existsSync(file)) continue;
-    const results = (JSON.parse(readFileSync(file, 'utf-8')) as { results?: unknown }).results;
+    const { job, results } = JSON.parse(readFileSync(file, 'utf-8')) as {
+      job?: unknown;
+      results?: unknown;
+    };
     if (typeof results === 'object' && results !== null)
-      artifacts.push({ name, results: results as CiTestResults });
+      artifacts.push({
+        name,
+        ...(typeof job === 'string' ? { job } : {}),
+        results: results as CiTestResults,
+      });
   }
   return artifacts;
 }
@@ -217,11 +235,13 @@ export async function defaultFetchTestResults(
 const ARTIFACT_NAME = /^test-timings-(.+)-(\d+(?:\.\d+)*)-(\d+)$/;
 
 /**
- * Whether `job` is the unit shard that uploaded artifact `name`. ci.yml names
- * the job `Unit Tests (<os>, [node <node>, ]shard <n>)`, leaving out the default node.
+ * Whether `job` ran the tests an artifact records: the job its file names, else
+ * the shard its name says. ci.yml names that job `Unit Tests (<os>, [node <node>,
+ * ]shard <n>)`, leaving out the default node.
  */
-function uploadedBy(name: string, job: CommitCheck): boolean {
-  const m = ARTIFACT_NAME.exec(name);
+function uploadedBy(artifact: CiTestResultsArtifact, job: CommitCheck): boolean {
+  if (artifact.job !== undefined) return job.name === artifact.job;
+  const m = ARTIFACT_NAME.exec(artifact.name);
   if (!m) return false;
   const [, os, node, shard] = m;
   return (
@@ -251,12 +271,78 @@ function packageDir(repoRoot: string, name: string): string | null {
   return null;
 }
 
+/** The per-file results the green test jobs of one commit uploaded, and why there are none. */
+async function readCommitResults(
+  sha: string,
+  globs: readonly string[],
+  repoRoot: string,
+  deps: TypedGateCiDeps,
+  event?: string,
+): Promise<{
+  results: { job: string; files: CiTestResults }[];
+  /** A green test job ran, and no run kept per-file results. */
+  noResults: boolean;
+  problems: string[];
+}> {
+  const results: { job: string; files: CiTestResults }[] = [];
+  const problems: string[] = [];
+  const fetched = await (deps.fetchChecks ?? defaultFetchChecks)(sha, repoRoot);
+  if (!fetched.ok) return { results, noResults: false, problems: [fetched.reason] };
+  const green = globs
+    .flatMap((glob) => matchingJobRuns(glob, fetched.checks))
+    .filter(
+      (c) =>
+        c.headSha === sha &&
+        c.conclusion === 'success' &&
+        c.runId !== undefined &&
+        (event === undefined || c.event === event),
+    );
+  if (green.length === 0)
+    problems.push(`no green job matches ${globs.join(', ')} on ${sha.slice(0, 12)}`);
+  let noResults = green.length > 0;
+  for (const runId of [...new Set(green.map((c) => c.runId!))]) {
+    const got = await (deps.fetchTestResults ?? defaultFetchTestResults)(runId, repoRoot);
+    if (!got.ok && !NO_ARTIFACT.test(got.reason)) {
+      noResults = false;
+      problems.push(`downloading run ${runId}'s test results failed (${got.reason})`);
+      continue;
+    }
+    const artifacts = got.ok ? got.artifacts : [];
+    if (artifacts.length === 0) {
+      problems.push(
+        `run ${runId} has no per-file test results; add the CI step that uploads them to the ` +
+          `test job (${CI_RESULTS_GUIDE})`,
+      );
+      continue;
+    }
+    noResults = false;
+    let owned = false;
+    for (const artifact of artifacts) {
+      // Only the artifact of a job that itself succeeded counts.
+      const job = green.find((c) => c.runId === runId && uploadedBy(artifact, c));
+      if (!job) continue;
+      owned = true;
+      results.push({ job: job.name, files: artifact.results });
+    }
+    if (!owned)
+      problems.push(
+        `artifact ${artifacts[0]!.name} of run ${runId} belongs to no green test job; set "job" in ` +
+          `its test-timings.json to the exact name of the job that ran the tests (${CI_RESULTS_GUIDE})`,
+      );
+  }
+  return { results, noResults, problems };
+}
+
 /** Collaborators for {@link proveTypedGatesByCi}; defaults read GitHub through `gh`. */
 export interface TypedGateCiDeps {
   /** Checks on a commit. */
   fetchChecks?: typeof defaultFetchChecks;
   /** A run's per-shard results artifacts. */
   fetchTestResults?: typeof defaultFetchTestResults;
+  /** The newest main commits that contain the merge commit, newest first. */
+  laterCommits?: typeof newestMainDescendants;
+  /** Main commits in a range that touched some paths. */
+  touchingCommits?: typeof listPathTouchingMainCommits;
 }
 
 /** What {@link proveTypedGatesByCi} proved, and why it could not look. */
@@ -275,7 +361,9 @@ export interface TypedGateCiResult {
  * every file it names is recorded `passed`, with no failed test and at least
  * `minCount` (default 1) passing, in the results artifact of a unit shard whose
  * own job (`evidence.ciChecks.jobs.tests`, the push list) completed with
- * success on the merge commit. A failed shard's artifact proves nothing.
+ * success on the merge commit. A failed shard's artifact proves nothing. When the
+ * merge commit's run kept no results at all, the newest of the last few main
+ * commits that kept some decides instead, for test files unchanged since the merge.
  *
  * @param task - The task as stored.
  * @param storeRoot - CLEO store root (reads `.cleo/project-context.json`).
@@ -323,56 +411,55 @@ export async function proveTypedGatesByCi(
     );
     return { proven, problems };
   }
-  const fetched = await (deps.fetchChecks ?? defaultFetchChecks)(mergeSha, repoRoot);
-  if (!fetched.ok) {
-    unproven(fetched.reason);
-    return { proven, problems };
-  }
-  const green: CommitCheck[] = globs
-    .flatMap((glob) => matchingJobRuns(glob, fetched.checks))
-    .filter((c) => c.headSha === mergeSha && c.conclusion === 'success' && c.runId !== undefined);
-  if (green.length === 0)
-    unproven(`no green job matches ${globs.join(', ')} on ${mergeSha.slice(0, 12)}`);
-  const results: { job: string; files: CiTestResults }[] = [];
-  for (const runId of [...new Set(green.map((c) => c.runId!))]) {
-    const got = await (deps.fetchTestResults ?? defaultFetchTestResults)(runId, repoRoot);
-    if (!got.ok && !NO_ARTIFACT.test(got.reason)) {
-      unproven(`downloading run ${runId}'s test results failed (${got.reason})`);
-      continue;
+  const own = await readCommitResults(mergeSha, globs, repoRoot, deps);
+  let judged = { sha: mergeSha, results: own.results };
+  // Only a run that kept no results is looked past: what it did record decides.
+  if (own.noResults)
+    for (const sha of (deps.laterCommits ?? newestMainDescendants)(
+      mergeSha,
+      LATER_COMMIT_LIMIT,
+      repoRoot,
+    )) {
+      const { results } = await readCommitResults(sha, globs, repoRoot, deps, 'push');
+      if (results.length === 0) continue;
+      judged = { sha, results };
+      break;
     }
-    const artifacts = got.ok ? got.artifacts : [];
-    if (artifacts.length === 0)
-      unproven(
-        `run ${runId} has no per-file test results; add the CI step that uploads test-timings.json ` +
-          `as artifact test-timings-<os>-<node>-<shard> (${CI_RESULTS_GUIDE})`,
-      );
-    else if (!artifacts.some((a) => green.some((c) => c.runId === runId && uploadedBy(a.name, c))))
-      unproven(
-        `no green test job of run ${runId} is named for artifact ${artifacts[0]!.name}; the job name ` +
-          `must end in "(<os>, shard <n>)" (${CI_RESULTS_GUIDE})`,
-      );
-    for (const artifact of artifacts) {
-      // Only the artifact of a shard whose own job succeeded counts.
-      const job = green.find((c) => c.runId === runId && uploadedBy(artifact.name, c));
-      if (job) results.push({ job: job.name, files: artifact.results });
-    }
-  }
+  const later = judged.sha !== mergeSha;
+  if (!later) for (const why of own.problems) unproven(why);
+  const at = later
+    ? `${judged.sha.slice(0, 12)}, a later main commit that contains merge ${mergeSha.slice(0, 12)}`
+    : mergeSha.slice(0, 12);
   for (const { index, gate, files } of open) {
+    if (later) {
+      // The later run speaks for the gate only while it ran the same test.
+      const touched = (deps.touchingCommits ?? listPathTouchingMainCommits)(
+        mergeSha,
+        judged.sha,
+        files,
+        repoRoot,
+      );
+      if (touched === null || touched.length > 0) {
+        unproven(
+          `merge ${mergeSha.slice(0, 12)} has no per-file test results, and ${files.join(', ')} ` +
+            `${touched === null ? 'could not be compared with' : 'changed before'} the later run on ${judged.sha.slice(0, 12)}`,
+        );
+        continue;
+      }
+    }
     const min = gate.kind === 'test' && gate.minCount ? gate.minCount : 1;
     const hits = files.map((file) => {
-      const hit = results
+      const hit = judged.results
         .map(({ job, files: map }) => ({ job, r: map[file] }))
         .find(({ r }) => r?.status === 'passed' && r.failed === 0 && r.passed >= min);
-      return hit
-        ? `${file}: ${hit.r!.passed} passing in "${hit.job}" on ${mergeSha.slice(0, 12)}`
-        : null;
+      return hit ? `${file}: ${hit.r!.passed} passing in "${hit.job}" on ${at}` : null;
     });
     if (hits.every((h) => h !== null))
       proven.set(typedGateProofKey(task.id, gate, index), hits.join('; '));
-    else if (results.length > 0)
+    else if (judged.results.length > 0)
       unproven(
         `no green test job recorded ${files.filter((_, i) => hits[i] === null).join(', ')} as passed ` +
-          `with at least ${min} passing test${min === 1 ? '' : 's'}`,
+          `with at least ${min} passing test${min === 1 ? '' : 's'}${later ? ` on ${at}` : ''}`,
       );
   }
   return { proven, problems };
