@@ -1012,6 +1012,16 @@ async function build() {
   );
   console.log('  -> packages/core/dist/selfimprove/scenarios/** (fixtures)');
 
+  // The model tables core reads beside its own module (T16481): `cleo init`
+  // seeds models_catalog from the first. Not emitted by esbuild or tsc either.
+  for (const name of ['curated-catalog.json', 'curated-models.json']) {
+    await cp(
+      resolve(__dirname, 'packages/core/src/llm', name),
+      resolve(__dirname, 'packages/core/dist/llm', name),
+    );
+    console.log(`  -> packages/core/dist/llm/${name}`);
+  }
+
   // Stamp where this build came from (T12687). A build made in a linked git
   // worktree is refused schema writes on stores outside that worktree; the
   // stamp travels with the dist (npm pack, copies), unlike the build's path.

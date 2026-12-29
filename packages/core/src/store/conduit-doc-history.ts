@@ -637,7 +637,20 @@ export async function mirrorConduitDocMeta(
   if (!row?.slug) return false;
   const uid = await resolveConduitDocUid(projectRoot, row.slug);
   if (uid === null) return false;
-  return setConduitDocMeta(projectRoot, uid, await conduitDocMetaOfRow(projectRoot, row));
+  const meta = await conduitDocMetaOfRow(projectRoot, row);
+  if (row.lifecycleStatus === 'superseded' && row.supersededBy === null) {
+    // T16409: its successor's row was removed; the identity row still names that doc.
+    const held = await db
+      .select({ supersededByUid: conduitAttachments.supersededByUid })
+      .from(conduitAttachments)
+      .where(eq(conduitAttachments.uid, uid))
+      .get();
+    return setConduitDocMeta(projectRoot, uid, {
+      ...meta,
+      supersededByUid: held?.supersededByUid ?? null,
+    });
+  }
+  return setConduitDocMeta(projectRoot, uid, meta);
 }
 
 /**

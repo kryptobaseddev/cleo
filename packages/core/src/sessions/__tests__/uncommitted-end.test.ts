@@ -17,12 +17,15 @@ import {
   getSession,
   insertHandoffEntry,
   savedSessionEndKey,
+  unbindSessionTerminals,
   updateSession,
 } from '../../store/session-store.js';
+import { getNativeTasksDb } from '../../store/sqlite.js';
 import { computeBriefing } from '../briefing.js';
 import { type HandoffData, holdExcerpts } from '../handoff.js';
 import { closeOrphanedSessions } from '../orphan-recovery.js';
-import { TERMINAL_KEY_SOURCES } from '../terminal-identity.js';
+import { computeResumeBoard } from '../resume-board.js';
+import { TERMINAL_KEY_SOURCES, type TerminalKey } from '../terminal-identity.js';
 
 const KILLED = 'ses_20261216100000_killed';
 const NEWER = 'ses_20261216110000_newer1';
@@ -67,15 +70,26 @@ async function savedOnly(saved: SessionEndSaved): Promise<void> {
   await env.accessor.setMetaValue(savedSessionEndKey(KILLED), saved);
 }
 
+const DEAD_HARNESS: TerminalKey = {
+  key: 'harness:claude:900001@Thu Jan 1 00:00:00 1970',
+  source: 'process',
+  kind: 'harness',
+};
+
+/** Every row a recovery would change. */
+function stored() {
+  const db = getNativeTasksDb(env.tempDir)!;
+  return [
+    'SELECT * FROM tasks_sessions ORDER BY id',
+    'SELECT * FROM tasks_session_handoff_entries ORDER BY id',
+    "SELECT * FROM tasks_schema_meta WHERE key LIKE 'session_end:%' ORDER BY key",
+    'SELECT * FROM session_terminal_bindings ORDER BY binding_key',
+  ].map((sql) => db.prepare(sql).all());
+}
+
 /** Close {@link KILLED}, whose harness process is gone. */
 async function closeOrphan() {
-  await bindTerminalToSession(KILLED, env.tempDir, [
-    {
-      key: 'harness:claude:900001@Thu Jan 1 00:00:00 1970',
-      source: 'process',
-      kind: 'harness',
-    },
-  ]);
+  await bindTerminalToSession(KILLED, env.tempDir, [DEAD_HARNESS]);
   return closeOrphanedSessions(env.tempDir, {
     now: Date.now() + 10 * MINUTE,
     isHarnessLive: () => false,
@@ -91,6 +105,7 @@ describe('an end killed before it committed (T16277)', () => {
   it.skipIf(process.platform === 'win32')(
     'a real kill between save and commit still brings the note to the next briefing, once',
     async () => {
+      vi.stubEnv('CLEO_AGENTMBX_DISABLE', '1');
       // The debrief asks git for the branch after the save, so this git kills the end there.
       const bin = join(env.tempDir, 'bin');
       mkdirSync(bin);
@@ -126,6 +141,35 @@ describe('an end killed before it committed (T16277)', () => {
       );
       expect((await getSession(KILLED, env.tempDir))?.status).toBe('active');
 
+      // T16480: five minutes later the briefing and a bare resume show it, by reading only.
+      await unbindSessionTerminals(KILLED, env.tempDir);
+      await bindTerminalToSession(KILLED, env.tempDir, [DEAD_HARNESS]);
+      const killed = await getSession(KILLED, env.tempDir);
+      const lastActivity = new Date(Date.now() - 10 * MINUTE).toISOString();
+      await env.accessor.upsertSingleSession({ ...killed!, lastActivity });
+      // Long idle, but the note was saved just now: that end could still be running.
+      expect((await computeBriefing(env.tempDir)).resume).not.toHaveProperty('crashedSessions');
+      const saved = await env.accessor.getMetaValue<SessionEndSaved>(key);
+      await savedOnly({ ...saved!, savedAt: lastActivity });
+      const before = stored();
+      const shown = {
+        count: 1,
+        sessions: [
+          {
+            sessionId: KILLED,
+            note: expect.stringMatching(
+              new RegExp(`^\\[recovered from ${KILLED}, end interrupted \\S+Z\\] KILLED NOTE$`),
+            ),
+            tasks: [],
+            adopt: `cleo claim adopt ${KILLED}`,
+          },
+        ],
+      };
+      expect((await computeBriefing(env.tempDir)).resume?.crashedSessions).toMatchObject(shown);
+      const board = () => computeResumeBoard(env.tempDir, { prs: false, mbx: false });
+      expect((await board()).summary.crashedSessions).toMatchObject(shown);
+      expect(stored()).toEqual(before);
+
       const { closed, failed } = await closeOrphan();
 
       expect(failed).toEqual([]);
@@ -134,6 +178,9 @@ describe('an end killed before it committed (T16277)', () => {
       expect(briefing.lastSession?.handoff.note).toMatch(
         new RegExp(`^\\[recovered from ${KILLED}, end interrupted \\S+Z\\] KILLED NOTE$`),
       );
+      // The handoff carries it now, so it is not shown a second time.
+      expect(briefing.resume).not.toHaveProperty('crashedSessions');
+      expect((await board()).summary).not.toHaveProperty('crashedSessions');
       expect(await env.accessor.getMetaValue(key)).toBeNull();
       expect((await closeOrphan()).closed).toEqual([]);
     },

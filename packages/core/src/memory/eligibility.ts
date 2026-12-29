@@ -13,6 +13,9 @@ import type {
 import { stubObservationClause } from './brain-stub-prune.js';
 import { DISPATCH_TRACE_TEXT_PREFIX } from './dispatch-trace-format.js';
 
+/** A memory table by its short name. */
+type MemoryTable = NonNullable<SearchBrainCompactParams['tables']>[number];
+
 /** Exclude automatic session grades before limiting learning previews. */
 export const EXCLUDE_SESSION_GRADES = "source NOT GLOB 'grade:*'";
 
@@ -20,7 +23,12 @@ export const EXCLUDE_SESSION_GRADES = "source NOT GLOB 'grade:*'";
  * SQL eligibility shared by current-memory retrieval strategies.
  * Historical retrieval explicitly opts out; no source records are modified.
  *
- * @param table - Memory table whose lifecycle fields must be checked.
+ * A row with `superseded_by` is replaced whether or not `invalid_at` is set too:
+ * sync merges the two columns separately, so one device's supersede and another's
+ * restore can leave the pointer alone (T14732). A pointer to itself or to a missing
+ * row hides the row as well; `cleo doctor knowledge` lists those rows.
+ *
+ * @param table - Memory table whose lifecycle fields must be checked, with or without `brain_`.
  * @param alias - Trusted SQL alias used by the caller, never user input.
  * @param includeHistory - Include invalidated and superseded historical records.
  * @returns A conjunctive SQL fragment with no bind parameters.
@@ -32,15 +40,18 @@ export const EXCLUDE_SESSION_GRADES = "source NOT GLOB 'grade:*'";
  * ```
  */
 export function memoryEligibilityClause(
-  table: NonNullable<SearchBrainCompactParams['tables']>[number],
-  alias = `brain_${table}`,
+  table: MemoryTable | `brain_${MemoryTable}`,
+  alias = `brain_${table.replace(/^brain_/, '')}`,
   includeHistory = false,
 ): string {
   if (includeHistory) return '';
   const current = ` AND ${alias}.invalid_at IS NULL`;
-  return table === 'decisions'
-    ? `${current} AND ${alias}.superseded_by IS NULL AND ${alias}.confirmation_state != 'superseded'`
-    : current;
+  const kind = table.replace(/^brain_/, '');
+  if (kind !== 'decisions' && kind !== 'observations') return current;
+  const unreplaced = `${current} AND ${alias}.superseded_by IS NULL`;
+  return kind === 'decisions'
+    ? `${unreplaced} AND ${alias}.confirmation_state != 'superseded'`
+    : unreplaced;
 }
 
 /**
@@ -64,10 +75,7 @@ export function memoryEligibilityClause(
  * const sql = `SELECT * FROM brain_patterns p WHERE 1=1${autoRowExclusionClause('patterns', 'p')}`;
  * ```
  */
-export function autoRowExclusionClause(
-  table: NonNullable<SearchBrainCompactParams['tables']>[number],
-  alias = `brain_${table}`,
-): string {
+export function autoRowExclusionClause(table: MemoryTable, alias = `brain_${table}`): string {
   if (table === 'patterns') {
     return ` AND ${alias}.pattern NOT LIKE '${DISPATCH_TRACE_TEXT_PREFIX}%'`;
   }
@@ -91,7 +99,7 @@ export function autoRowExclusionClause(
  * Direct ID fetch and timeline remain available for historical inspection.
  *
  * @param entry - Canonical source record returned by a memory accessor.
- * @returns False when invalidation or explicit decision supersession retires the record.
+ * @returns False when invalidation or explicit supersession retires the record.
  * @remarks Eligibility follows recorded lifecycle state. It does not establish
  * factual correctness or independently authorize a supersession.
  * @example

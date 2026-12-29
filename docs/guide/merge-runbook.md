@@ -110,6 +110,10 @@ needs a fix, that version cannot be released: merge the fix and cut the next
 one. A failure on `main` opens or updates the `macos-regression` issue.
 PR merges do not wait for this check.
 
+A release comes before this run. While its builds wait for a Mac, `release.yml`
+stops a full run and continues it after the builds; the green shards stay. A
+full run that starts during those builds waits for them.
+
 **macOS at release.** After opening the bump PR, `release-prepare.yml`
 dispatches `worktree-napi-prebuild.yml` on the release branch alongside CI.
 A cache miss builds the native addon for Darwin ARM64 on macOS. Before
@@ -150,6 +154,11 @@ larger plan or larger runners (both paid) help.
   commit and task, so a rerun records nothing twice. A PR merged with red `CI`,
   no task lines, malformed lines or missing verdicts closes nothing, and its
   receipt says why.
+- Each recorded verdict asks for a refresh of its PR's status. One refresh per PR waits
+  for a running sweep, at most 5 minutes, and covers every verdict recorded until it gets
+  its turn. When GitHub's request limit is used up, a sweep ends at once and names the
+  reset time in `.cleo/logs/merge-close-refresh.jsonl`; the next sweep after it refreshes
+  the status.
 
 ### Let CI prove typed test gates
 

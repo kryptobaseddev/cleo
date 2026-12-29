@@ -1981,6 +1981,42 @@ describe('fitLeadView', () => {
     ...over,
   });
 
+  it('T16464 fits live CI on a crowded unheld page and never spends a hold on the lookup', () => {
+    const dense = source();
+    const targetCi = {
+      number: 334,
+      saved: 'pending' as const,
+      live: 'unknown' as const,
+      read: 'gh pr view 334 '.repeat(16),
+    };
+    const view = fitLeadView({ ...dense, prs: { ...dense.prs, targetCi } });
+    expect(view.prs.targetCi).toEqual(targetCi);
+    expect(view.holds).toEqual([]);
+    expect(view.transferAuthorized).toBe(false);
+    expect(view.omitted?.length).toBeGreaterThan(0);
+    expect(Buffer.byteLength(JSON.stringify(view))).toBeLessThanOrEqual(8192);
+
+    const base = source({
+      blockers: [],
+      directives: [],
+      inFlight: [],
+      prs: { state: 'live', heads: [] },
+    });
+    const held = (size: number) => ({
+      ...base,
+      holds: [{ taskId: 'T4010', noteNumber: 3, at: AT, text: 'STOP. ' + 'x'.repeat(size) }],
+    });
+    const room = 8192 - 48 - fitLeadView(held(0)).budget.bytes;
+    for (const spare of [0, 120]) {
+      const full = held(room - spare);
+      const withCi = fitLeadView({ ...full, prs: { ...full.prs, targetCi } });
+      expect(withCi.holds).toEqual(fitLeadView(full).holds);
+      expect(withCi.prs.targetCi?.read).toBeUndefined();
+      if (spare) expect(withCi.prs.targetCi?.live).toBe('unknown');
+      expect(Buffer.byteLength(JSON.stringify(withCi))).toBeLessThanOrEqual(8192);
+    }
+  });
+
   it('T15878 previews the actual stop instruction and keeps a short standing rule', () => {
     const stop = 'STOP: do not merge #900 until the owner answers.';
     const rule = { directiveId: 'D1', text: 'Review each change with its owner.' };

@@ -11,7 +11,10 @@
 import { existsSync, lstatSync } from 'node:fs';
 import type { CleoConfig, ConfigSource, ResolvedValue } from '@cleocode/contracts';
 import { ExitCode } from '@cleocode/contracts/exit-codes.js';
-import type { MemoryBackendSetting } from '@cleocode/contracts/memory/backend.js';
+import type {
+  MemoryBackendName,
+  MemoryBackendSetting,
+} from '@cleocode/contracts/memory/backend.js';
 import { DEFAULT_ORCA_AGENTS } from '@cleocode/contracts/orca-execution.js';
 import type { ProjectResumeAnchors } from '@cleocode/paths';
 import { migrateLegacyConfigKeys, resolveLegacyConfigKey } from './config/legacy-keys.js';
@@ -414,9 +417,31 @@ export async function getRawConfig(cwd?: string): Promise<Record<string, unknown
   return readJson<Record<string, unknown>>(getConfigPath(cwd));
 }
 
+/**
+ * The value in effect for a key that no config file sets and {@link DEFAULTS}
+ * leaves out, so that `cleo config get` can show it (T16481).
+ *
+ * @param key - Dot-separated config key.
+ * @returns The value, or `undefined` when unset means there is none.
+ */
+export function unsetConfigValueInEffect(key: string): unknown {
+  return key === 'brain.backend' ? 'sqlite' : undefined;
+}
+
 /** Whether a path names anything at all, a link to nowhere included. */
 function isPathTaken(path: string): boolean {
   return lstatSync(path, { throwIfNoEntry: false }) !== undefined;
+}
+
+/** The backend a value names, if any, and every name there is. Loaded only when the setting is used. */
+async function memoryBackendOf(
+  value: unknown,
+): Promise<{ backend: MemoryBackendName | undefined; names: string }> {
+  const { MEMORY_BACKEND_NAMES } = await import('@cleocode/contracts/memory/backend.js');
+  return {
+    backend: MEMORY_BACKEND_NAMES.find((name) => name === value),
+    names: MEMORY_BACKEND_NAMES.map((name) => `"${name}"`).join(', '),
+  };
 }
 
 /**
@@ -468,10 +493,11 @@ export async function readMemoryBackendSetting(projectRoot: string): Promise<Mem
           : null;
     }
     if (value === undefined) continue;
-    if (value === 'sqlite' || value === 'akb') return { backend: value };
+    const { backend, names } = await memoryBackendOf(value);
+    if (backend) return { backend };
     return {
       backend: 'sqlite',
-      problem: `brain.backend in the ${scope} config is neither "sqlite" nor "akb", so it counts as "sqlite".`,
+      problem: `brain.backend in the ${scope} config is none of ${names}, so it counts as "sqlite".`,
     };
   }
   return { backend: 'sqlite' };
@@ -627,6 +653,23 @@ export async function setConfigValue(
       await refuseReviewWorkersCountedWrite(cwd ?? getProjectRoot(), parseConfigValue(value)),
     );
   }
+  const parsed = parseConfigValue(value);
+  // A key below `brain.backend` would make the name an object, never a name (T16481).
+  const brain = /^brain\.backend(\.|$)/.test(key)
+    ? { backend: key === 'brain.backend' ? parsed : undefined }
+    : key === 'brain'
+      ? parsed
+      : null;
+  if (typeof brain === 'object' && brain !== null && 'backend' in brain) {
+    const { backend, names } = await memoryBackendOf(brain.backend);
+    if (!backend)
+      // @sync-invariant none:input-shape an unknown backend is refused before any write
+      throw new CleoError(
+        ExitCode.VALIDATION_ERROR,
+        `brain.backend must be one of ${names}. Nothing was changed.`,
+        { fix: 'cleo config set brain.backend sqlite' },
+      );
+  }
   if (opts?.global) ensureGlobalConfigMigrated();
   const configPath = opts?.global ? getGlobalConfigPath() : getConfigPath(cwd);
 
@@ -644,13 +687,11 @@ export async function setConfigValue(
   migrateLegacyConfigKeys(config);
   const targetKey = resolveLegacyConfigKey(key);
 
-  const parsedValue = parseConfigValue(value);
-
-  setNestedValue(config, targetKey, parsedValue);
+  setNestedValue(config, targetKey, parsed);
 
   await saveJson(configPath, config, { mode });
 
-  return { key: targetKey, value: parsedValue, scope: opts?.global ? 'global' : 'project' };
+  return { key: targetKey, value: parsed, scope: opts?.global ? 'global' : 'project' };
 }
 
 // ---------------------------------------------------------------------------

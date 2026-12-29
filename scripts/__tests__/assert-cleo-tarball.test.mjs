@@ -1,4 +1,5 @@
 /** Independent npm-produced fixtures exercise both operational packaging wrappers. */
+import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import {
@@ -11,10 +12,15 @@ import {
   symlinkSync,
   writeFileSync,
 } from 'node:fs';
+import { IncomingMessage, ServerResponse } from 'node:http';
+import { Socket } from 'node:net';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
-import { fileURLToPath } from 'node:url';
+import { PassThrough } from 'node:stream';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+
+import { guardStudio, sendStudioFile } from '../../packages/cleo/scripts/studio-update-guard.mjs';
 
 // Source tests exercise the real CAAMP leaf. Built export/install checks remain separate.
 vi.mock('@cleocode/caamp', () => import('../../packages/caamp/src/core/artifacts/validation.ts'));
@@ -120,6 +126,59 @@ function linuxOwnedRunning(identity, readStat = (path) => readFileSync(path, 'ut
     throw error;
   }
 }
+
+describe('installed Studio update guard (T16475)', () => {
+  it('accepts the file URL string supplied by the packaged adapter', () => {
+    const handle = guardStudio(() => 'loaded', import.meta.url);
+    expect(handle()).toBe('loaded');
+  });
+
+  it('keeps the launch identity off unmatched hosts, paths and methods after replacement', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'studio-replaced-'));
+    try {
+      vi.stubEnv('ORIGIN', 'http://127.0.0.1:59139');
+      vi.stubEnv('CLEO_STUDIO_RUN', 'sample-run');
+      const file = join(dir, 'handler.js');
+      writeFileSync(file, '');
+      const handle = guardStudio(() => assert.fail('old handler ran'), pathToFileURL(file));
+      rmSync(file);
+      for (const [method, url, host, status] of [
+        ['GET', '/api/health', '127.0.0.1:59139', 200],
+        ['GET', '/api/health', 'foreign.invalid:59139', 503],
+        ['GET', '/docs', '127.0.0.1:59139', 503],
+        ['POST', '/api/health', '127.0.0.1:59139', 503],
+      ]) {
+        const request = new IncomingMessage(new Socket());
+        Object.assign(request, { method, url, headers: { host } });
+        const response = new ServerResponse(request);
+        const end = vi.spyOn(response, 'end');
+        handle(request, response);
+        expect(response.statusCode).toBe(status);
+        expect(end).toHaveBeenCalledWith(
+          status === 200
+            ? JSON.stringify({ ok: false, run: 'sample-run', state: 'outdated' })
+            : 'CLEO was updated, restart Studio',
+        );
+      }
+    } finally {
+      vi.unstubAllEnvs();
+      rmSync(dir, { force: true, recursive: true });
+    }
+  });
+
+  it.each([
+    ['ENOENT', 503],
+    ['EACCES', 500],
+  ])('handles a file open failure %s', (code, status) => {
+    const stream = new PassThrough();
+    const response = new ServerResponse(new IncomingMessage(new Socket()));
+    sendStudioFile(stream, response, 200, {});
+    stream.emit('error', Object.assign(new Error('open failed'), { code }));
+    expect(response.statusCode).toBe(status);
+    expect(response.writableEnded).toBe(true);
+    stream.destroy();
+  });
+});
 
 describe('owned-process probe (T13130)', () => {
   const identity = { pid: 4242, start: '987654' };

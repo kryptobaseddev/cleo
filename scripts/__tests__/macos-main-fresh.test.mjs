@@ -5,7 +5,17 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { describe, expect, it, vi } from 'vitest';
 import { parse as parseYaml } from 'yaml';
-import { find, machineFailure, macosEvidence, sameOrOlder, wait } from '../macos-main-fresh.mjs';
+import {
+  afterRelease,
+  find,
+  giveWay,
+  machineFailure,
+  macosEvidence,
+  resume,
+  SUITE_JOB,
+  sameOrOlder,
+  wait,
+} from '../macos-main-fresh.mjs';
 
 const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../..');
 const NOW = Date.parse('2026-12-29T12:00:00Z');
@@ -51,6 +61,20 @@ describe('macosEvidence', () => {
 
   it('waits for a run on this source that waits or runs', () => {
     expect(evidence(run(null, 0), run('failure', 9))).toEqual(['wait', 0]);
+  });
+
+  it('goes on with a run that gave way to this release when nothing else speaks for it', () => {
+    const since = NOW - 3_600_000;
+    const stopped = (minutesAgo, headSha = 'same') => ({
+      ...run('cancelled', 2, headSha),
+      updatedAt: new Date(NOW - minutesAgo * 60_000).toISOString(),
+    });
+    const state = (...runs) => macosEvidence(runs, NOW, 'release', (sha) => sha === 'same', since);
+    expect(state(stopped(30))).toEqual({ state: 'wait', run: stopped(30) });
+    expect(state(stopped(30), run('success', 8)).state).toBe('green');
+    // Cancelled before this release, or on a commit that does not count for it.
+    expect(state(stopped(90)).state).toBe('start');
+    expect(state(stopped(30, 'newer')).state).toBe('start');
   });
 });
 
@@ -129,6 +153,27 @@ describe('find', () => {
     }
   });
 
+  it('names a run that was stopped for the release and stays stopped', async () => {
+    const running = at(null, 'release', 1);
+    const stopped = { ...at('cancelled', 'newer', 2), updatedAt: new Date().toISOString() };
+    const answer = (...args) => JSON.stringify(args.includes('--branch') ? [running] : [stopped]);
+    const log = vi.spyOn(console, 'log').mockImplementation(() => {});
+    const look = (gh) =>
+      find(tag, 'release', gh, (sha) => sha === 'release', undefined, Date.now() - 60_000);
+    try {
+      expect(await look(answer)).toBe(0);
+      expect(log.mock.calls.flat().join('\n')).toContain('gh run rerun 2 --failed');
+      // Only a hint: a failed read does not fail the release.
+      const offline = (...args) => {
+        if (!args.includes('--branch')) throw new Error('HTTP 502');
+        return answer(...args);
+      };
+      expect(await look(offline)).toBe(0);
+    } finally {
+      log.mockRestore();
+    }
+  });
+
   it('stops when the run it started tests another source', async () => {
     expect(await found('main', {}, at(null, 'newer', 2))).toEqual({ code: 1, starts: ['main'] });
   });
@@ -196,11 +241,20 @@ describe('wait', () => {
     expect(await waited([red(1), red(2)], { b: [lost] })).toEqual({ code: 1, reruns: 1 });
   });
 
-  it('stops at once when one job failed on the code, or when the run was cancelled', async () => {
+  it('continues a run that gave way, once, and still repairs a lost machine after it', async () => {
+    const stopped = (attempt) => view('cancelled', attempt, job('a', 'cancelled'));
+    const red = view('failure', 2, job('b', 'failure'));
+    // GitHub may show the old attempt for a while after each rerun.
+    const looks = [view(null, 1), stopped(1), stopped(1), view(null, 2), red, red];
+    looks.push(view('success', 3, job('b', 'success')));
+    expect(await waited(looks, { b: [lost] })).toEqual({ code: 0, reruns: 2 });
+    expect(await waited([stopped(1), stopped(2)])).toEqual({ code: 1, reruns: 1 });
+  });
+
+  it('stops at once when one job failed on the code', async () => {
     const tests = job('a', 'failure', 'Run unit tests (shard 1/10)');
     const mixed = view('failure', 1, tests, job('b', 'failure'));
     expect(await waited([mixed], { b: [lost] })).toEqual({ code: 1, reruns: 0 });
-    expect(await waited([view('cancelled', 1)])).toEqual({ code: 1, reruns: 0 });
   });
 
   it('knows a step that only fetches from one that tests or builds', () => {
@@ -216,6 +270,66 @@ describe('wait', () => {
   });
 });
 
+describe('a release and the full suite', () => {
+  const mac = (status) => ({ name: 'warm-prebuild / darwin-arm64', status, labels: ['macos-15'] });
+  const linux = { name: 'Build & Verify', status: 'queued', labels: ['ubuntu-latest'] };
+  const suite = { name: SUITE_JOB, status: 'in_progress', labels: ['ubuntu-latest'] };
+
+  /** gh whose jobs answer changes at every look at the release; writes are recorded. */
+  const answers = (looks, macRuns = [], releases = [], macJobs = [mac('in_progress')]) => {
+    const calls = [];
+    const run = (...args) => {
+      if (args[0] === 'api')
+        return JSON.stringify({ jobs: args[1].includes('/runs/7/') ? macJobs : looks.shift() });
+      if (args[1] === 'list')
+        return JSON.stringify(args.includes('release.yml') ? releases : macRuns);
+      calls.push(args.join(' '));
+      return '';
+    };
+    return { run, calls };
+  };
+
+  it('stops the suite only when a Mac job of the release goes on waiting for a machine', async () => {
+    const running = { databaseId: 7, status: 'in_progress', conclusion: '' };
+    const cancels = async (looks, macJobs) => {
+      const { run, calls } = answers([...looks, [suite]], [running], [], macJobs);
+      expect(await giveWay('1', run, async () => {})).toBe(0);
+      return calls;
+    };
+    const queued = [mac('queued'), linux];
+    expect(await cancels([[], [mac('in_progress'), linux], [linux]])).toEqual([]);
+    // Every job is queued for a moment.
+    expect(await cancels([queued, [mac('in_progress')], queued])).toEqual([]);
+    expect(await cancels([queued, queued, queued])).toEqual(['run cancel 7']);
+    // A suite that holds no Mac is not in the way.
+    expect(await cancels([queued, queued], [linux])).toEqual([]);
+  });
+
+  it('continues the run that gave way, and no other cancelled run', () => {
+    const since = Date.parse('2026-12-29T13:00:00Z');
+    const resumed = (updatedAt) => {
+      const { run, calls } = answers([], [{ databaseId: 7, conclusion: 'cancelled', updatedAt }]);
+      expect(resume(since, run)).toBe(0);
+      return calls;
+    };
+    expect(resumed('2026-12-29T13:05:00Z')).toEqual(['run rerun 7 --failed']);
+    expect(resumed('2026-12-29T12:00:00Z')).toEqual([]);
+  });
+
+  it('holds a new run back while a release builds, not while the release waits for it', async () => {
+    const releases = [{ databaseId: 1, status: 'queued' }];
+    const looks = async (...jobs) => {
+      let pauses = 0;
+      await afterRelease(answers(jobs, [], releases).run, async () => pauses++);
+      return pauses;
+    };
+    expect(await looks([mac('queued')], [mac('in_progress')], [suite])).toBe(2);
+    expect(await looks([suite])).toBe(0);
+    // A release behind another one has no job yet; waiting for it could last for ever.
+    expect(await looks([])).toBe(0);
+  });
+});
+
 describe('the workflows', () => {
   const load = (name) =>
     parseYaml(readFileSync(path.join(REPO_ROOT, '.github/workflows', name), 'utf8'));
@@ -226,14 +340,30 @@ describe('the workflows', () => {
     expect(publish.needs).toContain('macos-main');
     // The default condition: a failed or cancelled job before it stops the publish.
     expect(publish.if).toBeUndefined();
-    // A skipped job would skip the jobs after `publish`, so a canary skips the steps.
-    expect(job.if).toBeUndefined();
+    // A skipped job would skip the jobs after `publish`, so a canary skips the steps, and a
+    // failed build does not skip the job: it continues the suite that gave way.
+    expect(job.if).toBe('!cancelled()');
     expect(job.permissions.actions).toBe('write');
     const first = find(job);
-    expect(first.if).toBe("!contains(inputs.version || github.ref_name, '-')");
+    expect(first.if).toBe(
+      "!contains(inputs.version || github.ref_name, '-') && !contains(needs.*.result, 'failure') && !contains(needs.*.result, 'cancelled')",
+    );
     const wait = job.steps.find((s) => s.run?.includes('--wait'));
     expect(wait.if).toBe(`steps.${first.id}.outputs.run != ''`);
-    for (const step of job.steps) expect(step['continue-on-error']).toBeUndefined();
+    for (const step of [first, wait]) expect(step['continue-on-error']).toBeUndefined();
+    expect(job.steps.at(-1).if).toBe(`steps.${first.id}.outputs.run == ''`);
+  });
+
+  it('a release comes before the full suite', () => {
+    const release = load('release.yml').jobs;
+    // Its name and its needs tell the script that the Mac builds are over.
+    expect(release['macos-main'].name).toBe(SUITE_JOB);
+    expect(release['macos-main'].needs).toEqual(['prebuild', 'cant-napi', 'warm-prebuild']);
+    expect(release['macos-give-way'].permissions.actions).toBe('write');
+    expect(release['macos-give-way']['continue-on-error']).toBe(true);
+    for (const job of Object.values(release))
+      expect([job.needs ?? []].flat()).not.toContain('macos-give-way');
+    expect(load('macos-main.yml').jobs.build.needs).toEqual(['after-release']);
   });
 
   it('release-prepare.yml starts the run early and does not wait for it', () => {

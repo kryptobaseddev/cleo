@@ -1,9 +1,15 @@
 import { OPERATIONS } from '@cleocode/contracts';
-import { completionEvaluationSchema } from '@cleocode/contracts/tasks';
+import {
+  completionEvaluationSchema,
+  completionExplanationSchema,
+  completionListResultSchema,
+} from '@cleocode/contracts/tasks';
 import {
   tasksFrontierResultSchema,
   tasksRollupResultSchema,
+  tasksTraverseResultSchema,
   tasksTreeResultSchema,
+  tasksWorkGraphAuditResultSchema,
 } from '@cleocode/contracts/workgraph.js';
 import { trackTaskMemoryOutcome } from '@cleocode/core/memory/quality-feedback';
 import { getProjectRoot } from '@cleocode/core/project-scope';
@@ -12,6 +18,7 @@ import { awaitBackgroundOps } from '@cleocode/core/store/background-ops';
 import { getTaskAccessor } from '@cleocode/core/store/data-accessor';
 import { parseGateJson, reqAdd, reqList, reqMigrate } from '@cleocode/core/tasks/req';
 import { createGatewayHandler } from '@cleocode/runtime/gateway/dispatch';
+import { startHttpServer } from '@cleocode/runtime/gateway/http';
 import { callTool, stdioOperations } from '@cleocode/runtime/gateway/mcp';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { withContainmentFixture } from './helpers/containment-fixture.js';
@@ -205,10 +212,14 @@ describe('TasksHandler', () => {
         'show',
         'list',
         'find',
+        'traverse',
         'tree',
         'rollup',
         'frontier',
+        'workgraph.audit',
+        'completion.list',
         'completion.evaluate',
+        'completion.explain',
         'blockers',
         'claim.show',
         'depends',
@@ -622,6 +633,181 @@ describe('TasksHandler', () => {
           }
         } finally {
           vi.mocked(getProjectRoot).mockReturnValue('/mock/project');
+        }
+      });
+    });
+
+    it('T16465 serves registered scoped graph and completion queries over HTTP', async () => {
+      await withContainmentFixture(async (root) => {
+        const store = await getTaskAccessor(root);
+        const child = await store.loadSingleTask('T102');
+        if (!child) throw new Error('Fixture missing T102');
+        await store.upsertSingleTask({ ...child, depends: ['T101'] });
+        await store.transaction(async (tx) => {
+          await tx.insertAcRows([
+            { id: 'T101AC1', taskId: 'T101', ordinal: 1, text: 'Check evidence' },
+          ]);
+        });
+        const gateway = createGatewayHandler({ handlers: new Map([['tasks', handler]]) });
+        const http = await startHttpServer(gateway, { port: 0 });
+        vi.mocked(getProjectRoot).mockReturnValue(root);
+        try {
+          const read = async (op: string, params: Record<string, unknown>, error?: string) => {
+            const response = await fetch('http://127.0.0.1:' + http.port + '/query/tasks/' + op, {
+              method: 'POST',
+              body: JSON.stringify(params),
+            });
+            const body = JSON.parse(await response.text());
+            expect(body, op).toMatchObject(
+              error ? { success: false, error: { code: error } } : { success: true },
+            );
+            expect(response.status).toBe(!error ? 200 : error === 'E_NOT_FOUND' ? 404 : 400);
+            return body.data;
+          };
+          const scope = { rootId: 'T100', limit: 1 };
+          const traversal = (params: Record<string, unknown>) =>
+            read('traverse', params).then((data) => tasksTraverseResultSchema.parse(data));
+          const initial = await traversal({ rootId: 'T103', direction: 'ancestors', limit: 1 });
+          expect(initial.nodes.map((n) => n.id)).toEqual(['T101']);
+          expect(
+            (
+              await traversal({
+                rootId: 'T103',
+                direction: 'ancestors',
+                cursor: initial.pageInfo.nextCursor,
+              })
+            ).nodes.map((n) => n.id),
+          ).toEqual(['T100']);
+          expect(
+            (await traversal({ rootId: 'T100', direction: 'descendants', maxDepth: 1 })).nodes.map(
+              (n) => n.id,
+            ),
+          ).toEqual(['T101', 'T102']);
+          for (const [direction, rootId, id] of [
+            ['upstream', 'T102', 'T101'],
+            ['downstream', 'T101', 'T102'],
+          ]) {
+            expect(await traversal({ rootId, direction })).toMatchObject({
+              nodes: [{ id }],
+              edges: [{ fromId: 'T102', toId: 'T101', kind: 'depends_on' }],
+            });
+          }
+          const audit = tasksWorkGraphAuditResultSchema.parse(await read('workgraph.audit', scope));
+          expect(audit).toMatchObject({
+            hierarchy: { valid: true },
+            traversal: { nodes: [{ id: 'T101' }] },
+            rollup: { subtree: { total: 3 } },
+            frontier: { pageInfo: { total: 3 } },
+          });
+          const next = await read('workgraph.audit', {
+            ...scope,
+            cursor: audit.traversal.pageInfo.nextCursor,
+          });
+          const last = await read('workgraph.audit', {
+            ...scope,
+            cursor: next.traversal.pageInfo.nextCursor,
+          });
+          expect(last).toMatchObject({
+            hierarchy: { valid: true },
+            traversal: { nodes: [{ id: 'T103' }] },
+          });
+          const moreReady = await read('frontier', {
+            ...scope,
+            cursor: audit.frontier.pageInfo.nextCursor,
+          });
+          expect(moreReady.pageInfo.total).toBe(3);
+          expect(moreReady.groups).not.toEqual(audit.frontier.groups);
+          expect(
+            await read('workgraph.audit', { rootId: 'T102', includeRelations: true }),
+          ).toMatchObject({
+            relationEdges: { edges: [{ kind: 'depends_on', toId: 'T101' }] },
+          });
+          const task = { taskId: 'T101' };
+          const list = completionListResultSchema.parse(
+            await read('completion.list', { ...task, kind: 'text' }),
+          );
+          expect(list.criteria.map((row) => row.acId)).toEqual(['T101AC1']);
+          expect(
+            (await read('completion.list', { ...task, status: 'satisfied' })).criteria,
+          ).toEqual([]);
+          const explanation = completionExplanationSchema.parse(
+            await read('completion.explain', task),
+          );
+          expect(explanation.blockers).toEqual(list.criteria);
+          expect(explanation.contextPack).toBeUndefined();
+          await store.addRelation('T100', 'T200', 'related', 'not a dependency');
+          const related = await read('traverse', {
+            rootId: 'T100',
+            direction: 'descendants',
+            includeRelations: true,
+          });
+          expect(related.edges).toContainEqual({
+            fromId: 'T100',
+            toId: 'T200',
+            kind: 'relates_to',
+          });
+          expect(related.nodes).toHaveLength(3);
+          await store.addRelation('T100', 'T201', 'related', 'another out-of-scope reference');
+          const linked = { ...scope, includeRelations: true };
+          const clipped = await traversal({ ...linked, direction: 'descendants' });
+          expect(clipped.truncated).toBe(true);
+          expect(clipped.edges.filter((edge) => edge.kind === 'relates_to')).toHaveLength(1);
+          const edges = tasksWorkGraphAuditResultSchema.parse(
+            await read('workgraph.audit', linked),
+          ).relationEdges;
+          expect(edges?.truncated).toBe(true);
+          expect(edges?.edges).toHaveLength(1);
+          expect((await traversal({ rootId: 'T100', direction: 'upstream' })).nodes).toEqual([]);
+          // A shared prerequisite appears once on the next page with both discovery edges.
+          await store.upsertSingleTask({ ...child, depends: ['T101', 'T103'] });
+          for (const id of ['T101', 'T103']) {
+            const row = await store.loadSingleTask(id);
+            if (!row) throw new Error('Fixture missing ' + id);
+            await store.upsertSingleTask({ ...row, depends: ['T201'] });
+          }
+          const walk = { rootId: 'T102', direction: 'upstream' };
+          const first = await traversal({ ...walk, limit: 2 });
+          expect(first.nodes.map((n) => n.id)).toEqual(['T101', 'T103']);
+          const rest = await traversal({ ...walk, cursor: first.pageInfo.nextCursor });
+          expect(rest.nodes.map((n) => n.id)).toEqual(['T201']);
+          expect(rest.edges.map((edge) => edge.fromId)).toEqual(['T101', 'T103']);
+          const bounded = await traversal({ ...walk, cursor: first.pageInfo.nextCursor, limit: 1 });
+          expect(bounded.truncated).toBe(true);
+          expect(bounded.edges).toHaveLength(1);
+          expect(rest.pageInfo.hasMore).toBe(false);
+          expect((await traversal({ ...walk, maxDepth: 0 })).nodes).toEqual([]);
+          await store.upsertSingleTask({ ...child, type: 'subtask' });
+          expect((await read('workgraph.audit', scope)).hierarchy).toMatchObject({
+            valid: false,
+            violations: [{ taskId: 'T102', parentId: 'T100' }],
+          });
+          const otherChild = await store.loadSingleTask('T101');
+          if (!otherChild) throw new Error('Fixture missing T101');
+          await store.upsertSingleTask({ ...otherChild, type: 'subtask' });
+          const invalid = tasksWorkGraphAuditResultSchema.parse(
+            await read('workgraph.audit', scope),
+          ).hierarchy;
+          expect(invalid).toMatchObject({ valid: false, truncated: true });
+          expect(invalid.violations).toHaveLength(1);
+          await read('workgraph.audit', { ...scope, cursor: 'bad' }, 'E_INVALID_INPUT');
+          await read('traverse', { ...scope, direction: 'none' }, 'E_INVALID_INPUT');
+          await read('completion.list', { ...task, kind: 'bogus' }, 'E_INVALID_INPUT');
+          await read('completion.explain', { ...task, since: 'bogus' }, 'E_INVALID_INPUT');
+          for (const op of [
+            'completion.list',
+            'completion.explain',
+            'traverse',
+            'workgraph.audit',
+          ]) {
+            const params = op.startsWith('completion.')
+              ? { taskId: 'T999' }
+              : { rootId: 'T999', ...(op === 'traverse' && { direction: 'descendants' }) };
+            await read(op, params, 'E_NOT_FOUND');
+            await read(op, { ...params, limit: -1 }, 'E_INVALID_INPUT');
+          }
+        } finally {
+          vi.mocked(getProjectRoot).mockReturnValue('/mock/project');
+          await http.close();
         }
       });
     });
