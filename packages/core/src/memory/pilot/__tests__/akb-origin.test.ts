@@ -741,7 +741,8 @@ describe('in a fresh process', () => {
         return [name, ino, mtimeNs, ctimeNs];
       });
 
-    // The global store holds nothing that says which one it is, so it never answers (T16300).
+    // Until T16562 the reader refuses every global export as of another project, before it looks
+    // at the digest. So a global refusal is unspecific here: only `state` tells old from current.
     const read = isProject ? 'answers' : 'E_MEMORY_EXPORT_WITHHELD';
     const refusals = isProject ? {} : { 'store of another project': 1 };
     const on = { backend: 'akb', written: true, looked };

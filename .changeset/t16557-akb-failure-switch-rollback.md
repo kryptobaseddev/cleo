@@ -11,3 +11,4 @@ as for the project store. The switch goes the whole way back: with `sqlite` new 
 written through the product, the old file is refused, SQLite answers with every write, and a
 new export carries them. A host may give `openCurrentMemoryExport` an object in which it counts
 each refusal by its reason. What the caller is told stays the same.
+The checked reader still refuses every global export for one unspecific reason (T16562).
