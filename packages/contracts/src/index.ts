@@ -819,12 +819,16 @@ export {
 } from './facade.js';
 // === CLEO-native Goal System (T11376 · Epic T11290 · Saga T11283) ===
 export type {
+  ContractGoal,
   FuzzyGoal,
+  GoalFileCopy,
   GoalJudgeVerdict,
   GoalKind,
   GoalKindTag,
   GoalRecord,
+  GoalRunCopy,
   GoalStatus,
+  HarnessSetGoal,
   TaskCompletionGoal,
 } from './goal.js';
 export {

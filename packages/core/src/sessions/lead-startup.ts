@@ -83,11 +83,21 @@ const goalRead = z.literal('cleo goal status');
 const goal: z.ZodType<ResumeGoal> = z
   .discriminatedUnion('status', [
     z.object({ status: z.literal('none') }),
-    z.object({ status: z.enum(['unknown', 'withheld']), read: goalRead }),
     z.object({
-      status: z.enum(GOAL_RUN_STATES),
-      selection: z.enum(['latest-live', 'latest-finished']).optional(),
+      status: z.enum(['unknown', 'withheld']),
+      state: z.string().optional(),
+      read: goalRead,
+    }),
+    z.object({
+      status: z.enum([...GOAL_RUN_STATES, 'files-missing', 'unrecognized']),
+      selection: z.enum(['latest-live', 'latest-open', 'latest-finished']).optional(),
       goal: z.string().min(1),
+      title: z.string().optional(),
+      state: z.string().optional(),
+      continue: z.string().optional(),
+      harness: z.string().optional(),
+      step: z.string().optional(),
+      others: z.string().optional(),
       runId: z.string().min(1),
       proven: count,
       total: count,

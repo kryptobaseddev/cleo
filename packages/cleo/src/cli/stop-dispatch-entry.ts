@@ -132,6 +132,8 @@ export interface StopDispatchDeps {
   readonly goalTick: () => Promise<string | null>;
   /** Whether a goal workspace exists for this Stop (no workspace, no tick). */
   readonly hasGoalWorkspace: (input: string) => boolean;
+  /** Start copying changed goals into the store, in a process of its own (T16589). */
+  readonly copyGoals?: (input: string) => Promise<boolean>;
   /** Run the tick in this process; null when the installed runtime must be spawned (T15563). */
   readonly tickInProcess?: (input: string, timeoutMs: number) => Promise<GoalTickRun | null>;
   /** Run the tick command with the Stop JSON on stdin, killed at the deadline. */
@@ -644,6 +646,10 @@ export async function stopDispatch(
       deps.warn?.(`[cleo hook] goal tick failed: ${code}${message}\n`);
     }
   }
+  // After the tick, so that the copy holds what this turn recorded.
+  await withDeadline(deps.copyGoals?.(stdin) ?? Promise.resolve(false), 250, false).catch(
+    () => false,
+  );
   const abandoned = run?.abandoned ? { tickAbandoned: true as const } : {};
   let notice = '';
   if (run !== null) {
@@ -917,6 +923,12 @@ export function processStopDispatchDeps(
       });
     },
     hasGoalWorkspace: (input) => !outside(input) && hasGoalWorkspace(input, env),
+    copyGoals: async (input) => {
+      const root = outside(input) ? null : goalWorkspaceRoot(input, env);
+      if (root === null) return false;
+      const { copyChangedGoalsInBackground } = await import('@cleocode/core/goal/copy-stamp.js');
+      return copyChangedGoalsInBackground(root);
+    },
     runTick: (command, input, timeoutMs) =>
       runTickKillable(
         command,

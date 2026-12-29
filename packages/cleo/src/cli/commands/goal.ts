@@ -16,6 +16,7 @@
  *     `cleo goal start` makes by itself (T13820, T15908).
  *   - `cleo goal status [--task T123]` — the drafted goals and the live run
  *     from `cleo-goal status --json`, read-only (T13821).
+ *   - `cleo goal store [<slug>]` — copy changed goals into the CLEO store (T16589).
  *   - `cleo goal wait record|show|due|outcome|resume|cancel` — durable external waits
  *     evaluated by OpenGoal without model-turn polling (T15869).
  *
@@ -63,6 +64,13 @@ function failGoalWait(error: unknown): void {
       : 'Run `cleo goal wait --help`, correct the input, and retry.';
   cliError(message, code, { fix });
   process.exitCode = 1;
+}
+
+/** Store the goal a command just changed. The command did its work, so a failure only warns. */
+async function storeChangedGoals(projectRoot: string): Promise<void> {
+  const { copyGoalsNow } = await import('@cleocode/core/goal/copy-stamp.js');
+  const missing = await copyGoalsNow(projectRoot);
+  if (missing) humanWarn(`The CLEO store does not hold every goal in full: ${missing}`);
 }
 
 /**
@@ -136,6 +144,7 @@ const startCommand = defineCommand({
       process.exitCode = exitCode ?? 1;
       return;
     }
+    await storeChangedGoals(getProjectRoot());
     cliOutput(result.data, { command: 'goal start', operation: 'goal.start' });
   },
 });
@@ -178,6 +187,7 @@ const closeCommand = defineCommand({
       process.exitCode = closed.error.exitCode ?? 1;
       return;
     }
+    await storeChangedGoals(projectRoot);
     const ready = closed.data.tasks.filter((t) => t.ready);
     const completions: Array<Record<string, unknown>> = [];
     if (ready.length > 0) {
@@ -264,10 +274,116 @@ const statusCommand = defineCommand({
   },
   args: {
     task: { type: 'string', description: 'Only goals serving this task (T123)' },
+    open: {
+      type: 'boolean',
+      description:
+        'List every open goal with its state, holder and criteria counts, also when its run is used up or its folder is gone',
+    },
   },
   async run({ args }) {
+    if (args.open === true) {
+      const { listOpenGoals } = await import('@cleocode/core/goal/current.js');
+      cliOutput(
+        { goals: await listOpenGoals(getProjectRoot()) },
+        { command: 'goal status', operation: 'goal.status' },
+      );
+      return;
+    }
     // bin/cleo.js answers the plain form through goal-status-entry.ts, without this CLI (T15623).
     await emitGoalStatus(typeof args.task === 'string' ? args.task : undefined);
+  },
+});
+
+/**
+ * `cleo goal store [<slug>] [--run <id> --revision <n>]` — copy goals into the
+ * CLEO store. The goal runtime calls it in the background after each write; the
+ * arguments are a hint, and the state comes from the runtime's export.
+ *
+ * @task T16589
+ */
+const storeCommand = defineCommand({
+  meta: {
+    name: 'store',
+    description:
+      'Copy goals into the CLEO store, so a deleted goal folder loses nothing and backups carry it. Without a slug: every goal that changed.',
+  },
+  args: {
+    slug: { type: 'positional', description: 'Only this goal', required: false },
+    run: { type: 'string', description: 'Run that changed; with --revision, a hint' },
+    revision: {
+      type: 'string',
+      description: 'Revision of that run; nothing is done when the store already holds it',
+    },
+  },
+  async run({ args }) {
+    const projectRoot = getProjectRoot();
+    const slug = typeof args.slug === 'string' && args.slug ? args.slug : undefined;
+    const revision = Number(args.revision);
+    const { copyGoals, isGoalStored } = await import('@cleocode/core/goal/copy.js');
+    const meta = { command: 'goal store', operation: 'goal.store' };
+    if (
+      slug &&
+      typeof args.run === 'string' &&
+      args.revision !== undefined &&
+      Number.isSafeInteger(revision) &&
+      (await isGoalStored(projectRoot, slug, args.run, revision))
+    ) {
+      cliOutput({ goals: [], alreadyStored: true }, meta);
+      return;
+    }
+    const goals = await copyGoals(projectRoot, { ...(slug && { slug }), wait: true });
+    const failed = goals?.filter((goal) => goal.state === 'failed') ?? [];
+    if (goals === null || failed.length > 0 || (slug && goals.length === 0)) {
+      const message =
+        goals === null
+          ? 'Another process is still copying the goals of this project'
+          : failed.map((goal) => `${goal.slug}: ${goal.problem}`).join('; ') ||
+            `This project has no goal ${slug}`;
+      cliError(message, 'E_GOAL_NOT_STORED', {
+        fix: 'Run cleo goal status, then cleo goal store again. The goal files are unchanged.',
+        details: { goals },
+      });
+      process.exitCode = 1;
+      return;
+    }
+    cliOutput({ goals }, meta);
+  },
+});
+
+/**
+ * `cleo goal resume [<slug>] [--from <session>]` — continue an open goal in this
+ * harness session. The runtime decides about the take-over, and its refusal is
+ * passed on unchanged.
+ *
+ * @task T16589
+ */
+const resumeCommand = defineCommand({
+  meta: {
+    name: 'resume',
+    description:
+      'Continue an open goal in this harness session: take it over from the session that held it, and bring its files back from the CLEO store when the goal folder is gone.',
+  },
+  args: {
+    slug: { type: 'positional', description: 'Goal (default: the only open one)', required: false },
+    from: {
+      type: 'string',
+      description:
+        'Session it is taken from; needed when that session was seen in the last 30 minutes',
+    },
+  },
+  async run({ args }) {
+    const { resumeGoal } = await import('@cleocode/core/goal/resume.js');
+    const result = await resumeGoal(getProjectRoot(), {
+      ...(typeof args.slug === 'string' && args.slug && { slug: args.slug }),
+      ...(typeof args.from === 'string' && args.from && { from: args.from }),
+    });
+    if (!result.success) {
+      const { message, code, fix, details, exitCode } = result.error;
+      cliError(message, code, { fix, details });
+      process.exitCode = exitCode ?? 1;
+      return;
+    }
+    cliOutput(result.data, { command: 'goal resume', operation: 'goal.resume' });
   },
 });
 
@@ -538,7 +654,7 @@ const waitCommand = defineCommand({
 
 /**
  * Parent `cleo goal` command — routes to the protocol verbs `draft`, `start`, `close`,
- * `install`, `status` and `wait`; prints usage when invoked bare.
+ * `install`, `resume`, `status`, `store` and `wait`; prints usage when invoked bare.
  *
  * @task T13797
  */
@@ -553,7 +669,9 @@ export const goalCommand = defineCommand({
     start: startCommand,
     close: closeCommand,
     install: installCommand,
+    resume: resumeCommand,
     status: statusCommand,
+    store: storeCommand,
     wait: waitCommand,
   },
   async run({ cmd, rawArgs }) {

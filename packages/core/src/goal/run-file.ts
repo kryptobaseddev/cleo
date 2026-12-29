@@ -1,0 +1,149 @@
+/**
+ * What CLEO reads of a run: its run.json and the contract it locked (T16589).
+ *
+ * @module @cleocode/core/goal/run-file
+ * @task T16589
+ */
+
+import { existsSync, readFileSync } from 'node:fs';
+import { join } from 'node:path';
+import type { GoalContract, GoalRunCopy } from '@cleocode/contracts';
+import { z } from 'zod';
+import { parseContract } from './contract/parse.js';
+
+/** The part of the runtime's run.json that CLEO reads. Other fields are ignored. */
+const runFile = z.object({
+  title: z.string().optional(),
+  runId: z.string().min(1),
+  lock: z.string().optional(),
+  status: z.string().min(1),
+  revision: z.number().int().nonnegative().optional(),
+  updatedAt: z.number(),
+  createdAt: z.number().optional(),
+  turn: z.number().int().nonnegative(),
+  sessionID: z.string().optional(),
+  harness: z.object({ name: z.string() }).optional(),
+  bound: z.object({ harness: z.string(), sessionID: z.string() }).optional(),
+  criteria: z.record(z.string(), z.object({ status: z.string() })),
+  progress: z.object({ next: z.string().optional() }).optional(),
+});
+/** One run as its run.json records it. */
+export type RunFile = z.infer<typeof runFile>;
+
+/**
+ * Read a run.json.
+ *
+ * @param text - Its text.
+ * @returns The run. Throws when it is not one.
+ */
+export function parseRun(text: string): RunFile {
+  return runFile.parse(JSON.parse(text));
+}
+
+/**
+ * The run in a goal folder.
+ *
+ * @param folder - The goal folder.
+ * @returns The run, or `null` when there is none or it cannot be read.
+ */
+export function readRun(folder: string): RunFile | null {
+  try {
+    return parseRun(readFileSync(join(folder, 'run.json'), 'utf8'));
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Whether a folder holds the files of a goal.
+ *
+ * @param folder - The goal folder.
+ * @param runId - The run, or `null` for a draft.
+ * @returns `true` when that run, or a draft that never ran, is there.
+ */
+export function holdsGoal(folder: string, runId: string | null): boolean {
+  if (runId !== null) return readRun(folder)?.runId === runId;
+  return existsSync(join(folder, 'goal.yaml')) && !existsSync(join(folder, 'run.json'));
+}
+
+/**
+ * Whether a run ended its goal: met, given up by the owner or replaced. An aborted
+ * run whose end is not known to be the owner's leaves the goal open, as does every
+ * state CLEO does not know.
+ *
+ * @param run - The run.
+ * @returns `true` when the goal is history.
+ */
+export function endsGoal(run: Pick<GoalRunCopy, 'status' | 'endedBy'>): boolean {
+  if (run.status === 'aborted') return run.endedBy === 'owner';
+  return run.status === 'complete' || run.status === 'superseded';
+}
+
+/**
+ * The facts of a run. Statements the contract does not give come from the stored copy.
+ *
+ * @param run - The run, or `null` for a draft.
+ * @param contract - Its contract, when it can be read.
+ * @param stored - The stored copy of the same run.
+ * @param endedBy - Who ended the run, when the runtime says.
+ * @returns The facts as the store keeps them.
+ */
+export function runCopy(
+  run: RunFile | null,
+  contract: GoalContract | undefined,
+  stored: GoalRunCopy | null,
+  endedBy: string | null,
+): GoalRunCopy {
+  const listed = contract
+    ? [...contract.criteria, ...contract.invariants]
+    : (stored?.criteria ?? []);
+  const statements = new Map(listed.map((c) => [c.id, c.statement]));
+  const ids = new Set([...statements.keys(), ...Object.keys(run?.criteria ?? {})]);
+  return {
+    status: run?.status ?? 'draft',
+    engineRevision: run?.revision ?? 0,
+    turn: run?.turn ?? 0,
+    harness: run?.bound?.harness ?? run?.harness?.name ?? null,
+    harnessSessionId: run?.bound?.sessionID ?? run?.sessionID ?? null,
+    criteria: [...ids].map((id) => ({
+      id,
+      statement: statements.get(id) ?? '',
+      status: run?.criteria[id]?.status ?? 'unknown',
+    })),
+    next: run?.progress?.next ?? null,
+    endedBy,
+    startedAt: run?.createdAt ?? 0,
+    updatedAt: run?.updatedAt ?? 0,
+  };
+}
+
+/**
+ * The contract a goal is judged by. A run has the one it locked, first the
+ * snapshot named after its lock (an approved amendment writes a new one), as the
+ * runtime reads it. An edited goal.yaml never stands in for it.
+ *
+ * @param root - Project root.
+ * @param slug - The goal.
+ * @param run - The run, or `null` for a draft.
+ * @param text - The text of a file of the goal, `undefined` when there is none.
+ * @returns The contract, or `undefined` when none can be read.
+ */
+export function contractOf(
+  root: string,
+  slug: string,
+  run: RunFile | null,
+  text: (path: string) => string | undefined,
+): GoalContract | undefined {
+  const paths = run
+    ? [
+        `evidence/${run.runId}/contract-${run.lock}.yaml`,
+        `evidence/${run.runId}/contract.yaml`,
+        'goal.yaml',
+      ]
+    : ['goal.yaml'];
+  for (const path of paths) {
+    const parsed = parseContract(text(path) ?? '', { slug, projectRoot: root });
+    if (parsed.contract && (!run?.lock || parsed.lock === run.lock)) return parsed.contract;
+  }
+  return undefined;
+}

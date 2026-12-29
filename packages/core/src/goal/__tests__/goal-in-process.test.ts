@@ -270,11 +270,21 @@ describe('goal status in-process (T15534)', () => {
     }
   });
 
-  it('distinguishes no project goal from a runtime with no in-process read', async () => {
+  // T16589: an open goal is read from its own files, so an older runtime no longer hides it.
+  it('distinguishes no project goal from an open one under a runtime with no in-process read', async () => {
     const { computeResumeSummary } = await import('../../sessions/resume-board.js');
     expect((await computeResumeSummary(root, false)).goal).toEqual({ status: 'none' });
     liveGoal();
     vi.stubEnv('PATH', runtime('older').PATH);
+    expect((await computeResumeSummary(root, false)).goal).toMatchObject({
+      status: 'running',
+      goal: 'ship-a',
+      title: 'Ship A',
+      proven: 0,
+      total: 1,
+    });
+    const path = join(root, '.opencode', 'goals', 'ship-a', 'run.json');
+    writeFileSync(path, readFileSync(path, 'utf8').replace('"running"', '"complete"'));
     expect((await computeResumeSummary(root, false)).goal).toEqual({
       status: 'unknown',
       read: 'cleo goal status',
