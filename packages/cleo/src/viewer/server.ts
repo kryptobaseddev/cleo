@@ -22,7 +22,7 @@
  * @task T9722 — graceful port allocation
  */
 
-import { createReadStream } from 'node:fs';
+import { createReadStream, existsSync } from 'node:fs';
 import { stat } from 'node:fs/promises';
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import { dirname, join, normalize, resolve } from 'node:path';
@@ -161,6 +161,29 @@ export function buildViewerHandler(
     try {
       const method = (req.method ?? 'GET').toUpperCase();
       const pathname = (req.url ?? '/').split('?')[0] ?? '/';
+      res.setHeader('X-Content-Type-Options', 'nosniff');
+      res.setHeader('Referrer-Policy', 'no-referrer');
+      res.setHeader('Cross-Origin-Resource-Policy', 'same-origin');
+      res.setHeader(
+        'Content-Security-Policy',
+        "frame-ancestors 'none'; object-src 'none'; base-uri 'none'; frame-src 'self'",
+      );
+      const site = req.headers['sec-fetch-site'];
+      const origin = req.headers.origin;
+      if (
+        pathname.startsWith('/api/') &&
+        ((site && site !== 'same-origin' && site !== 'none') ||
+          (origin && origin !== `http://${req.headers.host}`) ||
+          req.headers['sec-fetch-dest'] === 'iframe')
+      ) {
+        send(
+          res,
+          403,
+          'application/json',
+          lafsErrorJson('E_FORBIDDEN', 'Viewer API requests must come from this viewer.'),
+        );
+        return;
+      }
 
       // Health probe — useful for tests + CLI status command.
       if (method === 'GET' && pathname === '/api/health') {
@@ -185,6 +208,22 @@ export function buildViewerHandler(
         return;
       }
 
+      if (pathname === '/viewer/symbol-dark.svg') {
+        const installed = resolve(assetsDir, '../../studio-dist/client');
+        const shared = existsSync(join(installed, 'symbol-dark.svg'))
+          ? installed
+          : resolve(assetsDir, '../../../studio/static');
+        await serveStatic(res, shared, 'symbol-dark.svg');
+        return;
+      }
+
+      // Serve the same dependency-free browser module that Studio imports.
+      if (pathname === '/viewer/page-frame.js') {
+        const frame = fileURLToPath(import.meta.resolve('@cleocode/core/docs/page-frame'));
+        await serveStatic(res, dirname(frame), 'page-frame.js');
+        return;
+      }
+
       // GET /viewer/* — static assets
       if (pathname.startsWith('/viewer/')) {
         const rel = pathname.slice('/viewer/'.length);
@@ -205,7 +244,7 @@ export function buildViewerHandler(
           slug: r.slug,
           type: r.type,
           sha256: r.metadata.sha256,
-          mime: r.metadata.attachment.kind === 'blob' ? r.metadata.attachment.mime : null,
+          mime: 'mime' in r.metadata.attachment ? (r.metadata.attachment.mime ?? null) : null,
           ownerType: r.ownerType,
           ownerId: r.ownerId,
           title: r.slug ?? r.metadata.id,
@@ -266,7 +305,7 @@ export function buildViewerHandler(
             res,
             404,
             'application/json',
-            lafsErrorJson('E_NOT_FOUND', `no published doc with slug '${slug}'`),
+            lafsErrorJson('E_NOT_FOUND', `no document with slug '${slug}'`),
           );
           return;
         }
@@ -291,7 +330,7 @@ export function buildViewerHandler(
               : 'application/octet-stream';
         const isText = mime.startsWith('text/') || mime === 'application/json';
         const content = isText ? fetched.bytes.toString('utf8') : null;
-        const title = content ? inferTitle(content, slug) : slug;
+        const title = content && !mime.startsWith('text/html') ? inferTitle(content, slug) : slug;
         send(
           res,
           200,
