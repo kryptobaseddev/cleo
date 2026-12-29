@@ -38,7 +38,7 @@ try:
 except (ValueError, KeyError):
     counts = None
 requested = (["test"] if tests else []) + (["cmd"] if (job / "cmd.sh").exists() else [])
-requested += [name for name, key in (("typecheck", "TYPECHECK"), ("build", "BUILD")) if spec.get(key) == "1"]
+requested += [name for name, key in (("typecheck", "TYPECHECK"), ("build", "BUILD"), ("studio", "STUDIO")) if spec.get(key) == "1"]
 # Exit 0 counts only when every requested step really left a result.
 if code == 0 and not all(steps.get(name, {}).get("exit") == 0 for name in requested):
     code = 98
