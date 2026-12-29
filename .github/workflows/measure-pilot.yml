@@ -164,6 +164,3 @@ jobs:
           name: pilot-results-2
           path: ${{ runner.temp }}/results
           retention-days: 7
-[stderr]
-
-Shell cwd was reset to /Users/keatonhoskins/projects/akb-core
