@@ -69,6 +69,7 @@ import type { DocsMigrateRekeySkip } from '@cleocode/contracts/operations/docs.j
 import { getCleoWorktreesRoot } from '@cleocode/paths';
 import { and, asc, count, eq, isNotNull, isNull } from 'drizzle-orm';
 import { getCleoDir } from '../paths.js';
+import { atomicWrite, safeReadFile } from '../store/atomic.js';
 import { readVerifiedBlobBytes } from '../store/blob-keep.js';
 import {
   findConduitDocMigration,
@@ -97,7 +98,7 @@ import {
   conduitDocHeads,
 } from '../store/schema/cleo-project/conduit.js';
 import { getDb, getNativeDb } from '../store/sqlite.js';
-import { finishCaptureFrame, openCaptureFrame } from '../store/sync/capture.js';
+import { finishCaptureFrame, hasCaptureStamp, openCaptureFrame } from '../store/sync/capture.js';
 import { encodeHlc, PRE_HLC_REPLICA } from '../store/sync/hlc.js';
 import { docsAttachments } from '../store/tasks-schema.js';
 import { readAuditLog } from './docs-audit.js';
@@ -576,6 +577,9 @@ export async function planLegacyDocMigration(opts: {
   // T14336: only docs that can move make work; a stuck doc is reported, not retried.
   const { movable: rekeys, skipped: rekeySkipped } = await planOldMigrateRekeys(opts.projectRoot);
   // A re-key moves rows without adding any: the counts hold, the bytes do not.
+  const native = getNativeDb(opts.projectRoot);
+  // One frame covers every re-key. Keep the normal count check on the frame table.
+  if (rekeys.length && native && hasCaptureStamp(native)) derived.expectedDelta['_sync_frame'] = 1;
   const verify: MigrationStepVerificationSpec = {
     expectedDelta: derived.expectedDelta,
     ...(rekeys.length > 0 ? { skipHash: REKEYED_TABLES } : {}),
@@ -886,15 +890,26 @@ export async function ensureDocIdentities(
       prior.counts === (await docTableCounts(projectRoot))
     )
       return null;
+    // The same failed automatic step must not rotate out good snapshots on each CLI invocation.
+    const receipt = resolve(getCleoDir(projectRoot), 'logs', 'doc-identity.retry');
+    const retry = Number(await safeReadFile(receipt));
+    if (Number.isFinite(retry) && Date.now() < retry) {
+      ensuredOutcome.set(native, {
+        counts: await docTableCounts(projectRoot),
+        retryAt: retry,
+        failure:
+          'a previous automatic migration failed. Use `cleo docs migrate` to retry explicitly',
+      });
+      return null;
+    }
     const run = await runLegacyDocMigration({ projectRoot, db: native, cwd: projectRoot });
-    ensuredOutcome.set(native, {
-      retryAt: Date.now() + 30_000,
-      counts: await docTableCounts(projectRoot),
-      failure:
-        run.report.status === 'completed'
-          ? null
-          : (run.report.failure ?? `the migration ${run.report.status}`),
-    });
+    const failure =
+      run.report.status === 'completed'
+        ? null
+        : (run.report.failure ?? `the migration ${run.report.status}`);
+    const retryAt = Date.now() + (run.report.steps[0]?.backup ? 3_600_000 : 30_000);
+    ensuredOutcome.set(native, { retryAt, counts: await docTableCounts(projectRoot), failure });
+    if (failure !== null) await atomicWrite(receipt, String(retryAt), { mode: 0o600 });
     return run;
   } finally {
     ensuringRoots.delete(projectRoot);

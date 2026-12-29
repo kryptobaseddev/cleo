@@ -49,6 +49,7 @@ import {
   conduitDocHeads,
 } from '../../store/schema/cleo-project/conduit.js';
 import { getDb, getNativeDb } from '../../store/sqlite.js';
+import { setCaptureEnabled } from '../../store/sync/capture.js';
 import { docsAttachments } from '../../store/tasks-schema.js';
 import { DOCS_AUDIT_FILE, writeAuditEntry } from '../docs-audit.js';
 import { updateDocBySlug } from '../docs-update.js';
@@ -1023,7 +1024,10 @@ describe('docs migrate moves pre-T14332 docs onto the shared identity (T14336)',
     return oldUid;
   }
 
-  it('re-keys every old-recipe doc with its children in the backed-up step, with a receipt; a re-run writes nothing', async () => {
+  it.each([
+    false,
+    true,
+  ])('re-keys an old doc and its children once with a receipt (capture %s)', async (capture) => {
     const oldUid = await seedOldRecipeDoc('old-recipe-doc', Buffer.from('# old\nbody'));
     const hash = sha(Buffer.from('# old\nbody'));
     const shared = legacyDocIdentity('old-recipe-doc', BIRTH, hash);
@@ -1048,10 +1052,16 @@ describe('docs migrate moves pre-T14332 docs onto the shared identity (T14336)',
     });
     expect(dry).toMatchObject({ skippedStep: true, counts: { toRekey: 1 }, rekeyed: [] });
     expect(await resolveConduitDocUid(env.tempDir, 'old-recipe-doc')).toBe(oldUid);
+    if (capture) setCaptureEnabled(db, 'project', true);
 
     const run = await runLegacyDocMigration({ projectRoot: env.tempDir, db, cwd: env.tempDir });
     expect(run.report.status).toBe('completed');
     expect(run.report.steps[0]?.backup).not.toBeNull();
+    if (capture) {
+      expect(
+        db.prepare("SELECT count(*) AS n FROM _sync_frame WHERE kind = 'rekey'").get(),
+      ).toMatchObject({ n: 1 });
+    }
     expect(run.rekeyed).toEqual([
       {
         slug: 'old-recipe-doc',

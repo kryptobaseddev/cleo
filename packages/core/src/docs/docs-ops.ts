@@ -1446,9 +1446,21 @@ export async function publishDocs(opts: {
   const slugHit = opts.attachmentId
     ? await (async () => {
         const { resolveDocRef } = await import('./slug-rename.js');
-        const ref = await resolveDocRef(root, opts.attachmentId ?? '').catch(() => null);
-        const meta = ref ? await store.getMetadata(ref.ownRow.id, root).catch(() => null) : null;
-        return ref && meta ? { ...meta, sha256: ref.sha256 } : undefined;
+        const ref = await resolveDocRef(root, opts.attachmentId ?? '');
+        if (!ref) return undefined;
+        const meta = await store.getMetadata(ref.ownRow.id, root);
+        if (!meta || meta.id !== ref.ownRow.id) {
+          // @sync-invariant none:local-only stop before publication when the resolved slug loses its row
+          throw new CleoError(
+            ExitCode.NOT_FOUND,
+            'publishDocs: the resolved document row is missing',
+            {
+              codeName: 'E_NOT_FOUND',
+              fix: 'Check the document with `cleo docs doctor` before retrying publication.',
+            },
+          );
+        }
+        return { ...meta, sha256: ref.sha256 };
       })()
     : undefined;
 
@@ -1471,7 +1483,7 @@ export async function publishDocs(opts: {
     // whose bytes were never mirrored/consolidated fails loudly instead of
     // silently publishing stale legacy bytes.
     const metadata = opts.attachmentId
-      ? (slugHit ?? (await store.getMetadata(opts.attachmentId, root).catch(() => null)))
+      ? (slugHit ?? (await store.getMetadata(opts.attachmentId, root)))
       : (await store.listByOwner('task', opts.ownerId, root).catch(() => [])).sort((a, b) =>
           b.createdAt.localeCompare(a.createdAt),
         )[0];

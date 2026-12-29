@@ -20,12 +20,14 @@ vi.mock('../../store/blob-ops.js', async () => ({
 }));
 
 import { createTestDb, type TestDbEnv } from '../../store/__tests__/test-db-helper.js';
+import * as attachmentStore from '../../store/attachment-store.js';
 import * as blobOps from '../../store/blob-ops.js';
 import { getDb, getNativeDb } from '../../store/sqlite.js';
 import { docsAttachments } from '../../store/tasks-schema.js';
 import { publishDocs } from '../docs-ops.js';
 import { updateDocBySlug } from '../docs-update.js';
 import { runLegacyDocMigration } from '../legacy-doc-migration.js';
+import * as resolver from '../slug-rename.js';
 import { renameDocSlug } from '../slug-rename.js';
 
 let env: TestDbEnv;
@@ -103,6 +105,34 @@ describe('publish resolves a slug through the doc identity (T14288 AC1)', () => 
       name === 'pub-doc' ? new Uint8Array(v1) : new Uint8Array(Buffer.from(v2)),
     );
 
+    const publishOldName = () =>
+      publishDocs({
+        ownerId: 'T1',
+        attachmentId: 'pub-doc',
+        toPath: 'out.md',
+        projectRoot: env.tempDir,
+        dryRun: true,
+      });
+    const lookup = vi
+      .spyOn(resolver, 'resolveDocRef')
+      .mockRejectedValueOnce(new Error('failed lookup'));
+    try {
+      await expect(publishOldName()).rejects.toThrow('failed lookup');
+    } finally {
+      lookup.mockRestore();
+    }
+    const store = attachmentStore.createAttachmentStore();
+    const factory = vi.spyOn(attachmentStore, 'createAttachmentStore').mockReturnValue(store);
+    try {
+      vi.spyOn(store, 'getMetadata')
+        .mockRejectedValueOnce(new Error('failed metadata'))
+        .mockResolvedValueOnce(null);
+      await expect(publishOldName()).rejects.toThrow('failed metadata');
+      await expect(publishOldName()).rejects.toThrow('resolved document row is missing');
+    } finally {
+      factory.mockRestore();
+    }
+    expect(blobOps.blobRead).not.toHaveBeenCalled();
     for (const slug of ['pub-doc', 'pub-doc-renamed']) {
       const out = await publishDocs({
         ownerId: 'T1',

@@ -33,9 +33,10 @@ import {
   listConduitAttachmentVersions,
 } from '../../store/conduit-doc-history.js';
 import { conduitAttachments } from '../../store/schema/cleo-project/conduit.js';
-import { getDb } from '../../store/sqlite.js';
+import { closeDb, getDb, getNativeDb } from '../../store/sqlite.js';
 import { docsAttachments } from '../../store/tasks-schema.js';
 import { updateDocBySlug } from '../docs-update.js';
+import { ensureDocIdentities } from '../legacy-doc-migration.js';
 import { resolveDocRef } from '../slug-rename.js';
 
 let env: TestDbEnv | undefined;
@@ -134,6 +135,31 @@ describe('automatic doc-identity migration (D11279)', () => {
     expect(b).toEqual(a);
   });
 
+  it('does not rotate more snapshots when the CLI reopens after a rolled-back step', async () => {
+    env = await createTestDb();
+    const body = Buffer.from('retrying the same migration');
+    await seedRow(env, 'retry-doc', sha(body), body);
+    const db = getNativeDb(env.tempDir);
+    if (!db) throw Error('expected a native handle');
+    db.exec(
+      "CREATE TEMP TRIGGER refuse_identity BEFORE INSERT ON conduit_attachments BEGIN SELECT RAISE(ABORT,'injected failure'); END",
+    );
+    const run = await ensureDocIdentities(env.tempDir);
+    expect(run?.report.steps[0]?.backup).toBeTruthy();
+    expect(run?.report.status).not.toBe('completed');
+    const scans = planScans.count;
+    closeDb();
+    const clock = vi.spyOn(Date, 'now').mockReturnValue(Date.now() + 60_000);
+    try {
+      expect((await resolveDocRef(env.tempDir, 'retry-doc', { quiet: true }))?.identity).toBe(
+        'legacy',
+      );
+      expect(planScans.count).toBe(scans);
+    } finally {
+      clock.mockRestore();
+    }
+  });
+
   it('serves a doc read-only only when the migration fails, and refuses every write to it', async () => {
     env = await createTestDb();
     const body = Buffer.from('# Held\n\nthe text.\n');
@@ -156,6 +182,8 @@ describe('automatic doc-identity migration (D11279)', () => {
     expect(await (await getDb(env.tempDir)).select().from(conduitAttachments).all()).toEqual([]);
 
     renameSync(join(env.cleoDir, 'backups'), join(env.cleoDir, 'old-blocker'));
+    // A new CLI process has no in-memory outcome for this handle.
+    closeDb();
     expect((await resolveDocRef(env.tempDir, 'held-doc', { quiet: true }))?.identity).toBe(
       'legacy',
     );
