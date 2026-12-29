@@ -617,7 +617,9 @@ const QUIET_STOPS: ReadonlySet<SupervisedServerStopReason> = new Set([
   'exited',
 ]);
 
+/** The stop notice. It becomes a task note, so it names the job and never its command line (T16040). */
 function describeStop(
+  jobId: string,
   server: SessionSupervisedServer,
   reason: SupervisedServerStopReason,
   peak: number,
@@ -637,7 +639,7 @@ function describeStop(
     'supervisor-lost': 'its supervisor died, and the janitor stopped it',
     exited: 'it exited by itself',
   };
-  return `Supervised server stopped (${reason}): ${server.argv.join(' ')}: ${why[reason]}; peak footprint ${gib(peak)}${killed ? '; it ignored SIGTERM and was killed with SIGKILL' : ''}. Log: ${server.logPath}`;
+  return `Supervised server ${jobId} stopped (${reason}): ${why[reason]}; peak footprint ${gib(peak)}${killed ? '; it ignored SIGTERM and was killed with SIGKILL' : ''}. Log: ${server.logPath}`;
 }
 
 /** Record a stop on the job, keeping a reason recorded first. */
@@ -785,7 +787,7 @@ export async function superviseServer(
     guard.stdin?.destroy();
   }
   const final = reason ?? 'exited';
-  const message = describeStop(server, final, peakFootprintBytes, killed);
+  const message = describeStop(jobId, server, final, peakFootprintBytes, killed);
   try {
     writeSync(fd, `\n[cleo supervisor] ${message}\n`);
   } finally {
@@ -907,7 +909,7 @@ export async function reapOrphanedServers(
     reaped.push(job.id);
     await notify(
       stored,
-      describeStop(server, 'supervisor-lost', server.peakFootprintBytes, killed),
+      describeStop(job.id, server, 'supervisor-lost', server.peakFootprintBytes, killed),
     ).catch(() => undefined);
   }
   return reaped;

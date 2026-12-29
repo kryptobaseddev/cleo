@@ -267,7 +267,14 @@ describe('superviseServer (T15059)', () => {
     expect(groupAlive(job?.server?.serverPid ?? 0)).toBe(false);
     expect(notify).toHaveBeenCalledWith(
       expect.objectContaining({ id }),
-      expect.stringContaining('memory ceiling'),
+      expect.stringMatching(
+        new RegExp(
+          `^Supervised server ${id} stopped \\(ceiling\\): .*memory ceiling.*Log: .*server\\.log$`,
+        ),
+      ),
+    );
+    expect(JSON.stringify(notify.mock.calls.map((call: unknown[]) => call[1]))).not.toContain(
+      'setInterval',
     );
   });
 
@@ -299,7 +306,7 @@ describe('superviseServer (T15059)', () => {
     });
     expect(outcome.reason).toBe('task-taken-over');
     expect(readFileSync(join(root, 'server.log'), 'utf8')).toContain(
-      '(task-taken-over): ' + STUBBORN.join(' ') + ': another session claimed its task T1',
+      `Supervised server ${id} stopped (task-taken-over): another session claimed its task T1;`,
     );
     const [job] = await listBackgroundJobs(root);
     expect(job?.server?.stopReason).toBe('task-taken-over');
