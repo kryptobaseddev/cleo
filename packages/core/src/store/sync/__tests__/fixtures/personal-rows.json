@@ -113,6 +113,18 @@
       "insertedBy": "b"
     },
     {
+      "table": "tasks_audit_log",
+      "id": "audit-unlisted",
+      "values": {
+        "action": "send",
+        "domain": "a-domain-nobody-lists",
+        "operation": "send",
+        "task_id": "system",
+        "details_json": "{\"text\":\"private audit-unlisted\"}"
+      },
+      "insertedBy": "a"
+    },
+    {
       "table": "brain_attention",
       "id": "note-ann-gone",
       "values": {
@@ -163,7 +175,8 @@
         "personal": [
           "ses-ann",
           "event-ann",
-          "audit-ann"
+          "audit-ann",
+          "audit-unlisted"
         ]
       },
       "deleted": [
@@ -206,7 +219,7 @@
           "other-person": 1
         },
         "tasks_audit_log": {
-          "other-person": 1
+          "other-person": 2
         },
         "brain_attention": {
           "other-person": 1,
