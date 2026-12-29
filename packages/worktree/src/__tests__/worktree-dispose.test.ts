@@ -841,6 +841,42 @@ describe('destroyWorktree goes through the engine (T13924 AC4)', () => {
   });
 });
 
+describe('entries of missing worktree folders (T16400)', () => {
+  /** A worktree whose folder is gone for now, as on a disconnected drive. */
+  const away = (taskId: string): string => {
+    const path = worktree(taskId);
+    renameSync(path, join(base, `away-${taskId}`));
+    return path;
+  };
+  const entries = (): string => git(repo, 'worktree', 'list', '--porcelain');
+
+  it('removing one worktree keeps the entry of another whose folder is missing', async () => {
+    const other = away('T80');
+    const removed = disposeWorktree({
+      worktreePath: worktree('T81'),
+      taskId: 'T81',
+      reason: 'census',
+    });
+    expect(removed.removed).toBe(true);
+    const missing = away('T82');
+    expect((await destroyWorktree(repo, { taskId: 'T82' })).worktreeRemoved).toBe(true);
+    expect(entries()).not.toContain(missing);
+    expect(entries()).toContain(other);
+  });
+
+  it('a held project keeps every entry; without the hold git prunes them', () => {
+    const missing = away('T83');
+    const config = join(repo, '.cleo', 'config.json');
+    mkdirSync(join(repo, '.cleo'), { recursive: true });
+    writeFileSync(config, JSON.stringify({ worktree: { holdRemoval: true } }));
+    expect(pruneWorktrees({ projectRoot: repo }).gitPruneRan).toBe(false);
+    expect(entries()).toContain(missing);
+    rmSync(config);
+    expect(pruneWorktrees({ projectRoot: repo }).gitPruneRan).toBe(true);
+    expect(entries()).not.toContain(missing);
+  });
+});
+
 describe('pruneWorktrees goes through the engine (T13924)', () => {
   it('removes only the clean merged worktree of a dirty, an unpushed and a clean one', () => {
     const dirty = worktree('T12');
