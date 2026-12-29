@@ -410,6 +410,7 @@ jobs:
               - 'packages/core/src/tasks/engine-converters.ts'
               - 'packages/core/src/store/converters.ts'
               - 'packages/core/src/store/restore-marker.ts'
+              - 'packages/core/src/store/session-store.ts'
               - 'packages/core/src/project-scope.ts'
               - 'packages/core/src/project-tombstone.ts'
               - 'packages/core/src/sessions/terminal-identity.ts'
@@ -2185,6 +2186,9 @@ jobs:
       matrix:
         os: [macos-latest]
       fail-fast: false
+    env:
+      # Node's default limit on the Mac runner is 2 GB; tsc for playbooks reached it.
+      NODE_OPTIONS: --max-old-space-size=4096
     steps: *build-steps
 
   unit-tests:
@@ -2471,6 +2475,8 @@ jobs:
     runs-on: macos-latest
     # T13205: the cold macOS build exceeded ten minutes in 6 of 20 runs.
     timeout-minutes: 20
+    env:
+      NODE_OPTIONS: --max-old-space-size=4096
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4

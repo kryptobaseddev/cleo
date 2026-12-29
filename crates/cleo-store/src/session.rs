@@ -34,8 +34,9 @@
 //! process-anchored bindings, `process`/`ppid` binding rows, unknown env
 //! session ID, grade mode) falls back to Node cleanly before any stdout bytes
 //! are emitted. So does every caller Node may refuse (T15876): another agent
-//! name or conversation, an indirect binding to an idle session, and a provider
-//! ID that may belong to an outer harness.
+//! name or conversation, an exported id that may need an explicit resume
+//! (T16276), an indirect binding to an idle session, and a provider ID that may
+//! belong to an outer harness.
 
 use crate::{StoreError, utc_rfc3339_millis};
 use rusqlite::{Connection, OptionalExtension};
@@ -808,6 +809,13 @@ fn caller_matches(
     if provider_keys.is_empty() {
         return Ok(true);
     }
+    Ok(bound_conversations(conn, session_id)?
+        .iter()
+        .all(|key| provider_keys == [key]))
+}
+
+/// The provider conversations bound to a session (`boundConversations` in `session-store.ts`).
+fn bound_conversations(conn: &Connection, session_id: &str) -> Result<Vec<String>, StoreError> {
     let mut stmt = conn.prepare(
         "SELECT binding_key
          FROM main.session_terminal_bindings
@@ -820,7 +828,46 @@ fn caller_matches(
         .iter()
         .flat_map(|key| key.split('|'))
         .filter(|part| is_conversation(part))
-        .all(|part| provider_keys == [part]))
+        .map(str::to_owned)
+        .collect())
+}
+
+/// Whether Node may refuse the exported id until an explicit resume (`needsHandover`, T16276).
+/// Call it for a caller that `caller_matches` accepts; `true` means "let Node decide".
+fn handover_possible<FAncestor>(
+    conn: &Connection,
+    session_id: &str,
+    meta: &SessionMetaRow,
+    agent_id: Option<&str>,
+    provider_keys: &[&str],
+    detect_ancestor: &FAncestor,
+) -> Result<bool, StoreError>
+where
+    FAncestor: Fn(bool) -> AncestorKind,
+{
+    let named = [&meta.agent_identifier, &meta.agent_handle]
+        .into_iter()
+        .flatten()
+        .any(|name| !name.is_empty());
+    if meta.status != "active" || (!named && agent_id.is_none()) {
+        return Ok(false);
+    }
+    let conversation = !bound_conversations(conn, session_id)?.is_empty();
+    let process = session_has_process_binding(conn, session_id)?;
+    // Nobody ran the session yet, or the caller's own conversation is on record beside a program.
+    if (!conversation && !process) || (conversation && process && !provider_keys.is_empty()) {
+        return Ok(false);
+    }
+    // A recorded program may be gone. With an agent name, any host program counts as the caller's
+    // own, which the probe below does not report.
+    if (process && !provider_keys.is_empty()) || agent_id.is_some() {
+        return Ok(true);
+    }
+    // What is left concerns a caller that an agent program runs.
+    Ok(!matches!(
+        detect_ancestor(true),
+        AncestorKind::None | AncestorKind::Shell
+    ))
 }
 
 /// Whether one `|`-separated part of a binding key names a provider conversation.
@@ -1086,6 +1133,10 @@ where
         let providers = provider_keys(&env_keys);
         if !caller_matches(conn, env_id, &meta, agent_id.as_deref(), &providers)? {
             return Err(StoreError::Unsupported("caller-identity-check"));
+        }
+        let agent = agent_id.as_deref();
+        if handover_possible(conn, env_id, &meta, agent, &providers, detect_ancestor)? {
+            return Err(StoreError::Unsupported("session-handover-check"));
         }
         (Some(env_id.clone()), meta.grade_mode)
     } else {
