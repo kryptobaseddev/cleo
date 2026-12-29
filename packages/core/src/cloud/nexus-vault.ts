@@ -4735,11 +4735,12 @@ async function verifyNexusVaultImpl(
   if (headUntrusted) verdict = 'untrusted';
   else if (!headCp) verdict = 'empty';
   else if (unread > 0) verdict = 'behind';
-  else if (tables.filter(decides).every((x) => x.match)) verdict = 'match';
-  else if (journalSide !== null) {
-    const { localChanged, cloudAdvanced } = journalSide;
-    verdict = localChanged && cloudAdvanced ? 'diverged' : cloudAdvanced ? 'behind' : 'ahead';
-  } else {
+  else if (journalSide?.localChanged && journalSide.cloudAdvanced) {
+    // The journal compares row counts: one row added on each side counts equal (T16346).
+    verdict = 'diverged';
+  } else if (tables.filter(decides).every((x) => x.match)) verdict = 'match';
+  else if (journalSide !== null) verdict = journalSide.cloudAdvanced ? 'behind' : 'ahead';
+  else {
     const localChanged = last
       ? compareWithSynced(local, last.manifest, git, fileChanges).some(
           (d) => !d.match && decides(d),
