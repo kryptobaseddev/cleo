@@ -1,14 +1,15 @@
 /**
  * What a user is told about numbers two devices both gave out (T16060): the
  * rows that took a new number, and the rows that wait for one. Read by
- * `cleo cloud sync` (through the apply report) and by the briefing.
+ * `cleo cloud sync` (through the apply report) and by the briefing. Also the
+ * tasks whose evidence an update of CLEO put right, or could not (T16357).
  *
  * @module store/sync/number-collisions
  * @task T16060
  */
 
 import type { DatabaseSync } from 'node:sqlite';
-import type { CloudNumberReport } from '@cleocode/contracts';
+import type { CloudEvidenceReport, CloudNumberReport } from '@cleocode/contracts';
 import type { LedgerOp } from '@cleocode/contracts/ledger';
 import {
   BIRTH_FP_COLUMN,
@@ -17,6 +18,7 @@ import {
   HELD_KEY_SUFFIX,
   UID_COLUMN,
 } from '../row-identity-registry.js';
+import { EVIDENCE_REDONE_KEY_PREFIX, lostEvidence } from './conflicts.js';
 import { listHeldOps } from './held.js';
 import { type StagedTxn, stagedTxns } from './inbox.js';
 import { hasTable } from './schema.js';
@@ -161,5 +163,56 @@ export function numberReportLines(report: CloudNumberReport): string[] {
               : 'Run cleo cloud sync here; if it stays, update CLEO on every device and sync each.'
           }`,
     ),
+  ];
+}
+
+/**
+ * The tasks that got back evidence an earlier release dropped, and those whose
+ * dropped evidence this store holds nowhere any more (T16357).
+ *
+ * @param db - The store.
+ * @param since - Only tasks put right at or after this time (ISO).
+ * @returns Their numbers, or null when there are none.
+ */
+export function evidenceReport(db: DatabaseSync, since: string): CloudEvidenceReport | null {
+  if (!hasTable(db, '_sync_meta') || !hasTable(db, '_sync_conflict')) return null;
+  const idOf = db.prepare(`SELECT id FROM main.tasks_tasks WHERE "${UID_COLUMN}" = ?`);
+  const ids = (uids: readonly string[]): string[] =>
+    [...new Set(uids)].flatMap((uid) => {
+      const row = idOf.get(uid) as { id: string } | undefined;
+      return row ? [row.id] : [];
+    });
+  const redone = db
+    .prepare(
+      'SELECT value FROM _sync_meta WHERE substr(key, 1, length(?)) = ? AND julianday(updated_at) >= julianday(?)',
+    )
+    .all(EVIDENCE_REDONE_KEY_PREFIX, EVIDENCE_REDONE_KEY_PREFIX, since) as Array<{
+    value: string;
+  }>;
+  const restored = ids(redone.flatMap((r) => JSON.parse(r.value) as string[]));
+  const lost = ids(lostEvidence(db).map((c) => c.uid));
+  return restored.length + lost.length > 0 ? { restored, lost } : null;
+}
+
+/**
+ * The evidence report as lines for a person.
+ *
+ * @param report - What {@link evidenceReport} found.
+ * @returns The lines, none when there is nothing to say.
+ */
+export function evidenceReportLines(report: CloudEvidenceReport | null): string[] {
+  if (!report) return [];
+  const { restored, lost } = report;
+  return [
+    ...(restored.length > 0
+      ? [
+          `${restored.join(', ')}: newer evidence is back. An earlier CLEO release had dropped it during a sync.`,
+        ]
+      : []),
+    ...(lost.length > 0
+      ? [
+          `${lost.join(', ')}: an earlier CLEO release dropped newer evidence during a sync, and this device no longer has it. Another device may still show it; compare with cleo show <id> --full, then record it again if needed. Run cleo cloud conflicts to see and close the records.`,
+        ]
+      : []),
   ];
 }

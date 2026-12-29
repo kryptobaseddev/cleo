@@ -324,9 +324,9 @@ export const EXEMPT = {
   },
   'packages/core/src/store/sync/conflicts.ts': {
     _sync_conflict: {
-      count: 4,
+      count: 7,
       reason:
-        "conflict log (local-only): one row per conflict an apply recorded, written in the apply frame's transaction, and marked resolved by `cleo cloud conflicts resolve` (T12344) or when the held collision it records settles (T13397), or held again so a write an older release refused gets one more turn (T16168)",
+        "conflict log (local-only): one row per conflict an apply recorded, written in the apply frame's transaction, and marked resolved by `cleo cloud conflicts resolve` (T12344) or when the held collision it records settles (T13397), or held again so a write an older release refused gets one more turn (T16168); evidence an older release dropped is decided again: held for its turn, given its kept value, or removed once taken (T16357)",
     },
   },
   'packages/core/src/store/sync/field-leave.ts': {

@@ -3513,6 +3513,7 @@ async function syncOneStream(
     after: legs.pullSkipped ? null : pull.after,
     head: legs.pullSkipped ? null : pull.head,
     ...(apply?.numbers ? { numbers: apply.numbers } : {}),
+    ...(pull.evidence ? { evidence: pull.evidence } : {}),
   });
   if (scope === 'project' && mode === 'sync') {
     const replica = pull.rebind?.replicaId ?? session.t.replicaId;

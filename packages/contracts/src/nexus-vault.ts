@@ -281,6 +281,14 @@ export interface CloudNumberReport {
   }>;
 }
 
+/** Done tasks whose newer evidence an earlier release dropped during a sync, by number (T16357). */
+export interface CloudEvidenceReport {
+  /** Tasks this device gave their newer evidence back. */
+  restored: string[];
+  /** Tasks whose dropped evidence this device no longer has. */
+  lost: string[];
+}
+
 /** One stream of `cleo cloud sync` (T12996). */
 export interface CloudSyncStreamResult {
   scope: CloudVaultScope;
@@ -320,6 +328,8 @@ export interface CloudSyncStreamResult {
   head: number | null;
   /** New numbers this sync gave or received, and rows that wait for one; absent when none (T16060). */
   numbers?: CloudNumberReport;
+  /** Evidence this sync put right, or cannot; absent when none (T16357). */
+  evidence?: CloudEvidenceReport;
 }
 
 /** `cleo cloud sync` (T12996): seal, push, pull and apply each attached stream. */

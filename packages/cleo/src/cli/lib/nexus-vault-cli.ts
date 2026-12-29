@@ -18,6 +18,7 @@ import type {
   CloudConflictsResult,
   CloudConflictsRetryResult,
   CloudDeviceOverviewResult,
+  CloudEvidenceReport,
   CloudJournalActivityResult,
   CloudLeaseReleaseResult,
   CloudNumberReport,
@@ -159,6 +160,7 @@ export async function runSyncDisable(args: Args): Promise<void> {
 export async function runCloudSync(args: Args): Promise<void> {
   const scope = stringArg(args, 'scope') === undefined ? undefined : scopeArg(args, 'cloud.sync');
   let numberLines: (report: CloudNumberReport) => string[] = () => [];
+  let evidenceLines: (report: CloudEvidenceReport) => string[] = () => [];
   await runCloudRead<CloudSyncResult>(
     'cloud.sync',
     async () => {
@@ -180,8 +182,8 @@ export async function runCloudSync(args: Args): Promise<void> {
           },
         );
       }
-      if (result.streams.some((st) => st.numbers)) {
-        ({ numberReportLines: numberLines } = await import(
+      if (result.streams.some((st) => st.numbers || st.evidence)) {
+        ({ numberReportLines: numberLines, evidenceReportLines: evidenceLines } = await import(
           /* webpackIgnore: true */ '@cleocode/core/store/sync/number-collisions.js'
         ));
       }
@@ -194,6 +196,7 @@ export async function runCloudSync(args: Args): Promise<void> {
             ? `${st.streamId}: sent ${st.sent} segment(s), received ${st.received}, applied ${st.applied}${st.held > 0 ? `, ${st.held} held` : ''}${st.conflicts > 0 ? `, ${st.conflicts} in conflict` : ''} (at ${st.after} of ${st.head}).`
             : `${st.streamId ?? st.scope}: ${st.status}${st.refused ? ` (${st.refused})` : ''}.`,
           ...(st.numbers ? numberLines(st.numbers).map(terminalSafe) : []),
+          ...(st.evidence ? evidenceLines(st.evidence).map(terminalSafe) : []),
         ])
         .join('\n'),
   );
