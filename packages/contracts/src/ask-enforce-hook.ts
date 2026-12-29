@@ -1,7 +1,7 @@
 /**
  * Ask-enforce Stop hook — shared types (T13420).
  *
- * The owner rule (CLEO-INJECTION.md universal protocol step 7) routes every
+ * The owner rule (CLEO-INJECTION.md "Ask or decide") routes every
  * owner question or decision through the harness ask tool. The ask-enforce
  * hook runs when an agent's turn ends: if the final reply asks the owner
  * something in prose and the turn made no ask-tool call, the hook blocks the

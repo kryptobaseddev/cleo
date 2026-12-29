@@ -127,8 +127,10 @@ describe('ct-cleo SKILL.md — phase coverage via emittable sections', () => {
     expect(skillContent).toContain('pre-complete-gate');
   });
 
-  it('mentions session-start section (research phase entry point)', () => {
-    expect(skillContent).toContain('session-start');
+  it('mentions the role cards (entry point per role, T16506)', () => {
+    for (const card of ['card-worker', 'card-reviewer', 'card-lead']) {
+      expect(skillContent).toContain(card);
+    }
   });
 
   it('mentions orchestration section (orchestrate commands)', () => {
@@ -139,8 +141,8 @@ describe('ct-cleo SKILL.md — phase coverage via emittable sections', () => {
     expect(skillContent).toContain('task-creation');
   });
 
-  it('mentions work-loop section (core workflow loop)', () => {
-    expect(skillContent).toContain('work-loop');
+  it('mentions session-commands section (how a session binds)', () => {
+    expect(skillContent).toContain('session-commands');
   });
 
   it('mentions task-relationships section (PM-Core V2 relationship systems)', () => {

@@ -83,13 +83,13 @@ const briefingInjectCommand = defineCommand({
   meta: {
     name: 'inject',
     description:
-      'Print one CLEO protocol section (core or on-demand reference) by name, e.g. --section task-creation',
+      'Print one CLEO protocol section by name, e.g. --section task-creation; a wrong name lists them all',
   },
   args: {
     section: {
       type: 'string',
       description:
-        "Section name: the On-demand reference table in CLEO-INJECTION.md, or the project's AGENTS-REFERENCE.md",
+        "Section name from CLEO-REFERENCE.md, e.g. card-worker or evidence, or from the project's AGENTS-REFERENCE.md",
       required: true,
     },
     format: {

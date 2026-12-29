@@ -10,7 +10,7 @@ description: >-
   gates, package boundaries, validation, data safety or anything the task asked for.
 license: MIT
 metadata:
-  version: 1.8.0
+  version: 1.9.0
   tier: core
   install: harness
   covers:
@@ -19,7 +19,7 @@ metadata:
     - packages/core/src/orchestration/lean-debt.ts
     - packages/core/src/orchestration/lean-gain.ts
     - packages/core/src/nexus/brief-map.ts
-  lastReviewed: 2026-11-27
+  lastReviewed: 2026-12-29
   stability: stable
   attribution: Adapted from Ponytail 5.1.0 by DietrichGebert (MIT) — https://github.com/DietrichGebert/ponytail
 ---
@@ -112,7 +112,7 @@ callers that stop working, stores it would migrate. That is scope. Extra feature
 Answer first: the first line is the result, answer or decision. Then only the evidence the
 reader needs (bullets or a small table), then the skipped/unchecked line. No preamble,
 recap or restated request. Owner questions go through the ask tool with populated options,
-never in the reply (CLEO-INJECTION.md universal protocol step 7).
+never in the reply (CLEO-INJECTION.md, "Ask or decide").
 
 ## References
 

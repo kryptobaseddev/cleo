@@ -9,8 +9,8 @@
  * - Contains `cleo memory observe` (not bare `cleo observe`)
  * - Sends agents to no RCASD/IVTR verb (`cleo orchestrate start`,
  *   `cleo lifecycle complete`, `cleo orchestrate ivtr`) (T13942)
- * - Contains "Memory Protocol (JIT)" H2 section
- * - Contains "Escalation" H2 section
+ * - Delivers moved detail (T12580, T16506) on demand, by a section the reference declares
+ * - Holds the five blocks of the short text
  * - At least 6 distinct `cleo <verb>` command patterns
  *
  * @task T778
@@ -47,7 +47,8 @@ const injectionContent = readFileSync(injectionPath, 'utf-8');
  * moved to CLEO-REFERENCE.md and are printed on demand with
  * `cleo briefing inject --section <name>`. Content that moved is asserted
  * where it now lives AND through the core's pointer table, so the test still
- * proves an agent can reach it.
+ * proves an agent can reach it. T16506 moved the pointer table itself above the
+ * first section of the reference; a wrong section name lists every section.
  */
 const referenceContent = readFileSync(
   resolve(thisDir, '../../../../core/templates/CLEO-REFERENCE.md'),
@@ -63,22 +64,22 @@ function referenceSection(name: string): string {
   return end === -1 ? '' : referenceContent.slice(start + open.length, end);
 }
 
-/** Section names the core's "On-demand reference" table points at (first column). */
-function corePointers(): Set<string> {
-  const table = injectionContent.slice(injectionContent.indexOf('## On-demand reference'));
-  const rows = table.slice(0, table.indexOf('\n## ', 5)).split('\n');
+/** Section names the routing table above the first reference section lists (first column). */
+function pointers(): Set<string> {
+  const table = referenceContent.slice(0, referenceContent.indexOf('<!-- CLEO-INJECTION:section='));
   return new Set(
-    rows
+    table
+      .split('\n')
       .filter((line) => line.startsWith('| `'))
       .flatMap((line) => [...(line.split('|')[1] ?? '').matchAll(/`([a-z][a-z0-9-]+)`/g)])
       .map((m) => m[1] as string),
   );
 }
 
-/** Assert `name` is pointed at by the core AND declared in the reference; return its body. */
+/** Assert `name` is listed in the routing table AND declared in the reference; return its body. */
 function onDemand(name: string): string {
   expect(injectionContent).toContain('cleo briefing inject --section <name>');
-  expect(corePointers()).toContain(name);
+  expect(pointers()).toContain(name);
   const body = referenceSection(name);
   expect(body, `reference section ${name}`).not.toBe('');
   return body;
@@ -93,23 +94,22 @@ describe('CLEO-INJECTION.md — required section markers', () => {
     expect(onDemand('memory-jit')).toMatch(/^## Memory Protocol \(JIT\)/m);
   });
 
-  it('contains "Escalation" H2 section', () => {
-    expect(injectionContent).toMatch(/^## Escalation/m);
+  it('contains the five blocks of the short text (T16506)', () => {
+    for (const heading of ['Work loop', 'Record it in CLEO, not in a side file', 'Ask or decide', 'Never', 'Output and replies']) {
+      expect(injectionContent).toContain(`\n## ${heading}\n`);
+    }
   });
 
-  it('contains the universal evidence and repair protocol', () => {
-    expect(injectionContent).toMatch(/^## Universal protocol/m);
-    for (const rule of ['**Orient.**', '**Check authority and coverage.**', '**Inspect evidence.**', '**Act.**', '**Verify.**', '**Learn.**']) expect(injectionContent).toContain(rule);
-  });
-
-  it('contains "Work Loop" H2 section', () => {
-    expect(injectionContent).toMatch(/^## Work Loop/m);
+  it('delivers the evidence and repair rules on demand', () => {
+    expect(onDemand('knowledge-repair')).toContain('Automatic repairs must be bounded and reversible');
+    expect(onDemand('memory')).toContain('does not establish authority');
+    expect(onDemand('nexus')).toContain('`UNKNOWN` means assessment is incomplete');
   });
 
   it('delivers "Task Discovery" on demand, with the discovery quick form in the core', () => {
     expect(onDemand('task-discovery')).toMatch(/^## Task Discovery/m);
-    expect(injectionContent).toContain('cleo find "query"');
-    expect(injectionContent).toContain('cleo list --parent <id>');
+    expect(injectionContent).toContain('cleo find "words"');
+    expect(onDemand('task-discovery')).toContain('cleo list --parent <id>');
   });
 });
 
@@ -146,8 +146,8 @@ describe('CLEO-INJECTION.md — command correctness', () => {
     expect(injectionContent).not.toMatch(/cleo orchestrate ivtr/);
   });
 
-  it('contains "cleo session status" command', () => {
-    expect(injectionContent).toContain('cleo session status');
+  it('delivers the session commands on demand', () => {
+    expect(onDemand('session-commands')).toContain('cleo session status');
   });
 
   it('contains "cleo show" command', () => {
@@ -172,14 +172,16 @@ describe('CLEO-INJECTION.md — command correctness', () => {
     expect(section).toContain('cleo docs list-types');
     expect(section).toContain('DocKindRegistry');
     // The canonical-doc write/read triggers stay in the core.
-    expect(injectionContent).toContain('cleo docs add --type <kind> --slug <kebab-handle>');
+    expect(injectionContent).toContain('cleo docs add <id> <file> --type <kind> --slug <name>');
     expect(injectionContent).toContain('cleo docs fetch <slug>');
   });
 
   it('uses contract-backed mutate field paths', () => {
-    expect(injectionContent).toContain('/data/created/0');
-    expect(injectionContent).toContain('/data/updated/0');
-    expect(injectionContent).toContain('/data/deleted/0');
+    const contract = onDemand('output-contract');
+    expect(contract).toContain('/data/created/0');
+    expect(contract).toContain('/data/updated/0');
+    expect(contract).toContain('/data/deleted/0');
+    expect(contract).not.toContain('--field /data/task/id');
     expect(injectionContent).not.toContain('--field /data/task/id');
   });
 });
@@ -203,7 +205,6 @@ describe('CLEO-INJECTION.md — command diversity', () => {
     // List them for debugging if needed
     const verbsArray = Array.from(verbs).sort();
     expect(verbs.size).toBeGreaterThanOrEqual(6);
-    expect(verbsArray).toContain('session');
     expect(verbsArray).toContain('show');
     expect(verbsArray).toContain('find');
     expect(verbsArray).toContain('memory');
@@ -219,18 +220,12 @@ describe('CLEO-INJECTION.md — content completeness', () => {
     expect(injectionContent).toMatch(/Version:\s*[\d.]+/);
   });
 
-  it('contains error handling section', () => {
-    expect(injectionContent).toMatch(/## Error Handling/);
-  });
-
-  it('contains Rules section', () => {
-    expect(injectionContent).toMatch(/## Rules/);
+  it('delivers the error table on demand', () => {
+    expect(onDemand('error-handling')).toMatch(/^## Error Handling/m);
   });
 
   it('mentions worktree or isolation pattern', () => {
-    // The protocol should reference some form of process isolation
-    expect(injectionContent).toMatch(
-      /worktree|isolation|scope|namespace|context|dedicated/i
-    );
+    // T16506: the worker card carries it; a worker is the one who edits.
+    expect(onDemand('card-worker')).toContain("the task's own worktree and branch");
   });
 });

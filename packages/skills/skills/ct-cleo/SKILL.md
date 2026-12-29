@@ -2,14 +2,14 @@
 name: ct-cleo
 description: CLEO task management protocol - session, task, and workflow guidance. Use when managing tasks, sessions, or multi-agent workflows with the CLEO CLI protocol, and when asked to ask, tell, message, notify or reply to another agent in a CLEO project (project AgentMBX first, not Orca mail).
 metadata:
-  version: 2.75.0
+  version: 2.76.0
   tier: core
   install: harness
   covers:
     - packages/cleo/src/cli/commands/session.ts
     - packages/cleo/src/cli/commands/focus.ts
     - packages/cleo/src/cli/commands/sticky.ts
-  lastReviewed: 2026-12-28
+  lastReviewed: 2026-12-29
   stability: stable
 ---
 
@@ -102,11 +102,11 @@ applies reviewed input through the same lifecycle; `--fix --actor AGENT` applies
 Briefing and focus never repair; they report `pendingRepairs` with that command. `cleo doctor repair` retains its separate database-recovery semantics.
 
 <!-- thin-pointer: full protocol is in CLEO-INJECTION.md (T9148) -->
-The always-loaded core is `~/.cleo/templates/CLEO-INJECTION.md`; reference sections ship in the
+The always-loaded text is `~/.cleo/templates/CLEO-INJECTION.md` (at most 1,100 tokens, no sections); reference sections ship in the
 package's `CLEO-REFERENCE.md` (T12580), a project's own in its root `AGENTS-REFERENCE.md` (T15669). Emit any section with: `cleo briefing inject --section <name>`
 
-Core: `session-start` · `work-loop` · `triggers` · `session-commands` · `output-contract`
-· `error-handling` · `pre-complete-gate` · `rules` · `escalation`. On demand: `task-creation`
+Role cards: `card-worker` · `card-reviewer` · `card-lead`. On demand: `session-commands`
+· `output-contract` · `error-handling` · `pre-complete-gate` · `task-creation`
 · `task-discovery` · `task-relationships` · `memory` · `memory-jit` · `data-location` · `nexus`
 · `orchestration` · `playbooks` · `documents` · `human-render` · `spawn-tiers` · `evidence`
 · `projection` · `knowledge-repair`

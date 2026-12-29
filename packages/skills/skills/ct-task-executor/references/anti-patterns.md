@@ -212,7 +212,7 @@ knowledge does not accumulate.
 cleo memory observe "<learning, 1-2 sentences>" --title "<short title>"
 ```
 
-The CLEO-INJECTION.md trigger row says this explicitly. Honor it.
+CLEO-INJECTION.md names this command under "Record it in CLEO, not in a side file".
 
 ## 12. Premature `cleo complete`
 

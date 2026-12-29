@@ -15,7 +15,7 @@
  * ## Surfaces
  *
  *   1. `packages/core/templates/CLEO-INJECTION.md` — injected into every
- *      session in every project (universal protocol step 7).
+ *      session in every project ("Ask or decide").
  *   2. `ct-cleo` and `ct-orchestrator` SKILL.md — the tier-0 skills embedded in
  *      spawn tier 2 and loaded on demand.
  *   3. `packages/core/src/orchestration/spawn-prompt.ts` — the Return Format
@@ -148,7 +148,7 @@ export function runGate(root) {
     );
   }
   process.stderr.write(
-    'Restore the owner ask-tool rule on every surface (see CLEO-INJECTION.md universal protocol step 7).\n',
+    'Restore the owner ask-tool rule on every surface (see "Ask or decide" in CLEO-INJECTION.md).\n',
   );
   return 1;
 }

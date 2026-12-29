@@ -105,6 +105,9 @@ export const PROJECT_REFERENCE_FILE = 'AGENTS-REFERENCE.md';
  * @internal
  */
 export const BUNDLED_REFERENCE_IDS = Object.freeze([
+  'card-worker',
+  'card-reviewer',
+  'card-lead',
   'knowledge-repair',
   'projection',
   'task-creation',
@@ -119,6 +122,10 @@ export const BUNDLED_REFERENCE_IDS = Object.freeze([
   'documents',
   'human-render',
   'spawn-tiers',
+  'session-commands',
+  'output-contract',
+  'error-handling',
+  'pre-complete-gate',
   'evidence',
 ]);
 
