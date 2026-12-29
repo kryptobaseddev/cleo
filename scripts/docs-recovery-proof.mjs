@@ -379,6 +379,38 @@ function rejectLinks(dir) {
   }
 }
 
+// In place, a later log can even rewrite a line that was present at capture.
+function verifyRollback(env, backupId, source) {
+  const fetch = () => invoke(env, 'docs', 'fetch', 'field-guide').content;
+  const old = fetch();
+  for (let revision = 1; revision <= 3; revision++) {
+    invoke(
+      env,
+      'docs',
+      'update',
+      'field-guide',
+      '--content',
+      old + '\n\nObservation ' + revision + '.',
+    );
+  }
+  const current = fetch();
+  assert.match(current, /Observation 3/);
+  const latest = historyEvidence(env.CLEO_DIR, () => {});
+  const restored = invoke(env, 'restore', 'backup', '--id', backupId);
+  assert(restored.restored && !restored.partial && restored.kept?.backupId);
+  assert.equal(fetch(), old);
+  for (const name of logs.slice(0, 2)) {
+    const local = 'audit/' + name;
+    const copy = restored.docsBytes.historyCopies[local];
+    assert.equal(copy, local + '.restored-' + backupId);
+    assert.equal(digest(readFileSync(join(env.CLEO_DIR, copy))), source.history[name].sha256);
+    assert.equal(digest(readFileSync(join(env.CLEO_DIR, local))), latest[name].sha256);
+  }
+  const undo = invoke(env, 'restore', 'backup', '--id', restored.kept.backupId);
+  assert(undo.restored && !undo.partial);
+  assert.equal(fetch(), current);
+}
+
 // Synthetic only. Pair two destination pools on the same project, keeping its database fixed.
 function backupCost(env, root) {
   const undo = join(env.CLEO_DIR, 'modernize');
@@ -572,6 +604,10 @@ async function run(action, root, media, receipt) {
     }
     assert.equal(digest(readFileSync(projectFile)), project);
     compareEvidence(actual, source);
+    if (synthetic && action === 'rollback') {
+      verifyRollback(env, backupId, source);
+      return;
+    }
     if (synthetic && action === 'first') {
       for (const name of logs.slice(0, 2)) {
         const file = join(env.CLEO_DIR, 'audit', name);
@@ -622,7 +658,16 @@ if (mode === '--fixture') {
   const media = join(dir, 'media');
   const receipt = join(dir, 'receipt.json');
   try {
-    for (const step of ['capture', 'first', 'offline', 'negative', 'bad-body', 'bad-row', 'cost']) {
+    for (const step of [
+      'capture',
+      'first',
+      'offline',
+      'negative',
+      'bad-body',
+      'bad-row',
+      'rollback',
+      'cost',
+    ]) {
       const root = join(dir, step);
       const test = spawnSync(
         process.execPath,
