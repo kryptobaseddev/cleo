@@ -90,11 +90,7 @@ const REOPENS: ReadonlyArray<{
   {
     name: 'the type-matrix repair',
     id: 'T160',
-    rows:
-      insert('T160', 'epic') +
-      insert('T161', 'epic') +
-      insert('T162', 'task', 'T161') +
-      "UPDATE tasks_tasks SET type = 'task' WHERE id = 'T161';",
+    rows: insert('T160', 'epic') + insert('T161', 'epic') + insert('T162', 'task', 'T161'),
     run: (root) =>
       applyTypeMatrixRepair(root, [{ kind: 'reparent', taskId: 'T162', toParentId: 'T160' }]),
   },
