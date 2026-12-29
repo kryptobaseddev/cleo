@@ -2330,12 +2330,12 @@ async function needsHandover(
   if (stored.some((k) => bindingProcess(k.key))) {
     if (provider && conversations.includes(provider)) return false;
     if (!(await isLeftBehind(session.id, root, keys))) return false;
-    if (conversations.length > 0 || !provider) return true;
-    // Only a process is on record: the conversation of another session here may have started it.
-    return !(
-      (await ownBesideNamed(session, root, keys)) ||
-      (await isDetachedScript(session.id, root, keys))
-    );
+    if (!provider) return true;
+    // A lead with a session of its own here also goes on in its second one, by the id alone. A
+    // helper's own session is a child of the one whose id it inherited.
+    const own = await ownBesideNamed(session, root, keys);
+    if (own) return own.parentSessionId === session.id || own.spawnedBySessionId === session.id;
+    return !(await isDetachedScript(session.id, root, keys));
   }
   if (conversations.length === 0 || !process) return false;
   if (!provider) return true;
@@ -2347,6 +2347,47 @@ async function needsHandover(
     conversations.every((key) => key === provider) &&
     (await startingConversation(session, root)) !== provider
   );
+}
+
+/**
+ * Whether the caller is the live lead of the project and the session is the lead's: AgentMBX names
+ * the caller's own conversation as the holder of the seat, which an inherited id cannot give a
+ * worker. The write then records it, as a resume does (T16276).
+ *
+ * Releases that stored the lead without a name left other ties: its checkpoint, or the child session
+ * that its own name started from it. No answer from AgentMBX proves nothing.
+ */
+async function continuesAsLead(
+  session: Session,
+  root: string,
+  keys: readonly TerminalKey[],
+  options: SessionResolveOptions,
+): Promise<boolean> {
+  const agent = process.env['CLEO_AGENT_ID']?.trim();
+  if (!agent || !options.writeOperation || options.readOnly || options.skipRestart) return false;
+  if (session.status !== 'active' || isChildSession(session)) return false;
+  if (!keys.some((k) => k.kind === 'provider')) return false;
+  if (!(await hasNoProcess(session.id, root)) && !(await isLeftBehind(session.id, root, keys)))
+    return false;
+  const name = session.agentIdentifier || session.agentHandle;
+  if (name) {
+    if (!(await sameAgent(name, agent))) return false;
+  } else if (
+    (await (await import('../sessions/role-guard.js')).leadSeatAgent(root, session.id)) !== agent
+  ) {
+    const t = schema.sessions;
+    const child = and(eq(t.parentSessionId, session.id), eq(t.agentHandle, agent));
+    if (!(await getDb(root)).select({ id: t.id }).from(t).where(child).limit(1).get()) return false;
+  }
+  const { readDeclaredProjectIdentity } = await import('@cleocode/paths');
+  const projectId = readDeclaredProjectIdentity(root)?.projectId;
+  if (!projectId) return false;
+  const { observeLeadSeat } = await import('../sessions/resume-lead.js');
+  if (!(await observeLeadSeat(root, projectId)).held) return false;
+  const { getTaskAccessor } = await import('./data-accessor.js');
+  const { resumeAsHolder } = await import('../sessions/role-guard.js');
+  await resumeAsHolder(root, await getTaskAccessor(root), session.id, undefined, true);
+  return true;
 }
 
 /**
@@ -4446,6 +4487,11 @@ export async function resolveBoundSession(
             await recordActingProcess(envId, scope.worktreeRoot, keys);
           return { session: byEnv, via: 'env' as const };
         }
+        if (
+          (env ?? process.env) === process.env &&
+          (await continuesAsLead(byEnv, scope.worktreeRoot, keys, options))
+        )
+          return { session: byEnv, via: 'env' as const };
         if (
           !handover &&
           (env ?? process.env) === process.env &&

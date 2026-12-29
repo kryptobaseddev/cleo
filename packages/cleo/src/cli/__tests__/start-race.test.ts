@@ -1333,6 +1333,93 @@ describe('a worker that starts by name only in the lead’s conversation', () =>
       expect(again.code, again.label).toBe(0);
     }, 180_000);
 
+    it.each([
+      ['the live lead, by a child with its name', 'race-second', 'lead', true, true],
+      ['the live lead, without a tie to the session', 'race-second', 'lead', false, false],
+      ['a caller while another conversation is the lead', 'race-other', 'lead', true, false],
+      ['a worker in the conversation of the lead', 'race-second', 'worker', true, false],
+      ['the lead while AgentMBX does not answer', null, 'lead', true, false],
+    ])(
+      'T16276: an unnamed session that an earlier conversation started, written to by %s',
+      async (_, seat, agent, child, accepts) => {
+        const lead = await startUnder19({});
+        // An older release stored the lead without its name, and its own name as a child later.
+        query(
+          `UPDATE tasks_sessions SET agent_handle = NULL, agent_identifier = NULL WHERE id = '${lead}' RETURNING id`,
+        );
+        if (child) {
+          await insert('ses_20260101000200_cccccc', 'lead', Date.now() - 60_000);
+          query(
+            `UPDATE tasks_sessions SET parent_session_id = '${lead}' WHERE id = 'ses_20260101000200_cccccc' RETURNING id`,
+          );
+        }
+        const state = {
+          ...{ key: PROJECT, epoch: 5, state: 'live', evidence: null },
+          head: {
+            ...{ agent: 'lead', host: 'here', kind: 'appointment', authority: 'mode' },
+            exp: new Date(Date.now() + 3_600_000).toISOString(),
+          },
+          liveness: {
+            ...{ state: 'active', authoritative: true, scope: 'native' },
+            ...{ heartbeat_age_s: 1, stale_after_s: 600, session: { session_id: seat } },
+          },
+        };
+        writeFileSync(
+          join(root, 'bin/agentmbx'),
+          `#!/bin/sh\ntest "$1 $2" = 'lead state' || exit 1\n${seat ? `echo '${JSON.stringify(state)}'` : 'exit 75'}\n`,
+          { mode: 0o755 },
+        );
+        const caller = {
+          CLAUDE_CODE_SESSION_ID: 'race-second',
+          ...{ CLEO_AGENT_ID: agent, CLEO_SESSION_ID: lead },
+          CLEO_AGENTMBX_DISABLE: undefined,
+          CLEO_AGENTMBX_BIN: join(root, 'bin/agentmbx'),
+          MBX_HOME: join(root, 'mbx'),
+        };
+        const before = kept();
+        const wrote = await shell('cleo update T7000 --note mine', caller);
+        if (!accepts) {
+          expect(wrote.body.error?.codeName, wrote.label).toBe('E_SESSION_UNBOUND');
+          expect(kept()).toEqual(before);
+          return;
+        }
+        expect(wrote.code, wrote.label).toBe(0);
+        expect(wrote.body.meta.sessionId, wrote.label).toBe(lead);
+        expect(holder('T7001')).toBe(lead);
+        // Recorded: the same conversation goes on, in a new program and without AgentMBX.
+        const again = await shell('cleo update T7000 --note again', {
+          ...caller,
+          CLEO_AGENTMBX_DISABLE: '1',
+        });
+        expect(again.code, again.label).toBe(0);
+        expect(again.body.meta.sessionId, again.label).toBe(lead);
+      },
+      180_000,
+    );
+
+    it('T16276: a helper with its own child session does not get its crashed lead’s by the inherited id', async () => {
+      const lead = await startUnder19();
+      const wrote = await shell('cleo update T7000 --note lead', {
+        ...named,
+        CLEO_SESSION_ID: lead,
+      });
+      expect(wrote.code, wrote.label).toBe(0);
+      const helper = 'ses_20260101000200_cccccc';
+      await insert(helper, 'helper', Date.now() - 60_000);
+      query(
+        `UPDATE tasks_sessions SET parent_session_id = '${lead}' WHERE id = '${helper}' RETURNING id`,
+      );
+      const own = { ...provider, key: 'env:CLAUDE_CODE_SESSION_ID=race-helper' };
+      await bindTerminalToSession(helper, root, [own]);
+      const before = kept();
+      const refused = await shell('cleo update T7000 --note foreign', {
+        CLAUDE_CODE_SESSION_ID: 'race-helper',
+        CLEO_SESSION_ID: lead,
+      });
+      expect(refused.body.error?.codeName, refused.label).toBe('E_SESSION_UNBOUND');
+      expect(kept()).toEqual(before);
+    }, 180_000);
+
     it('T16276: a harness without a conversation id does not get a named session by its id, a plain script does', async () => {
       const lead = await startUnder19();
       const nobody = { CLAUDE_CODE_SESSION_ID: undefined, CLEO_SESSION_ID: lead };
@@ -2334,15 +2421,22 @@ console.log(JSON.stringify(tables.map((name) => db.prepare('SELECT * FROM ' + na
       );
       expect(wrote.code, wrote.label).toBe(0);
       expect(wrote.body.meta.sessionId, wrote.label).toBe(holder('T7001'));
-      // Its process is gone: the exported id continues it from another conversation, and says so.
+      // Its process is gone. Changed by T16276: a helper inherits the exported id too, so another
+      // conversation continues the session only after the resume that its refusal names.
+      const id = String(holder('T7001'));
+      const later = { ...caller, [conversation]: 'race-other', CLEO_SESSION_ID: id };
+      const refused = await shell('cleo update T7000 --note other', later, program);
+      expect(refused.body.error?.codeName, refused.label).toBe('E_SESSION_UNBOUND');
+      expect(refused.body.error.fix, refused.label).toContain(`'cleo session resume ${id}'`);
+      expect(notes()).not.toContain('other');
       const other = await shell(
-        'cleo update T7000 --note other',
-        { ...caller, [conversation]: 'race-other', CLEO_SESSION_ID: String(holder('T7001')) },
+        `cleo session resume ${id} >&2 && cleo update T7000 --note other`,
+        later,
         program,
       );
       expect(other.code, other.label).toBe(0);
-      expect(other.body.meta.sessionId, other.label).toBe(holder('T7001'));
-      expect(line(other, 'W_SESSION_ACTING'), other.label).toContain("agent 'lead', holds T7001");
+      expect(other.body.meta.sessionId, other.label).toBe(id);
+      expect(holder('T7001')).toBe(id);
     },
     180_000,
   );
