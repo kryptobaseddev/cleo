@@ -43,9 +43,9 @@ export interface SyncColumn {
    * device's own row number, a secret the seal drops, or the local key behind
    * a stored uid. `uid` and `birth_fp` travel as the op's `u` and `bfp`.
    *
-   * A `portable-secret` column without this must arrive sealed: a server
-   * refuses a readable value in it. With it, a server drops a value an older
-   * client still sends and never stores it (T16407).
+   * A `portable-secret` column never travels on a readable stream either,
+   * sealed or not. For both a server stores nothing and answers
+   * `forbidden-column`; the client leaves the value out and signs again (T16407).
    */
   readonly onWire?: boolean;
 }
@@ -180,7 +180,7 @@ export interface SyncRowsTable extends SyncTableClass {
   readonly uniqueKeys: readonly SyncUniqueKey[];
 }
 
-/** A table of credentials: its rows travel sealed. A server refuses a readable row. */
+/** A table of credentials: its rows travel sealed on the encrypted path only. A readable stream refuses them. */
 export interface SyncSecretTable extends SyncTableClass {
   readonly sync: 'sealed';
   readonly class: 'portable-secret';
