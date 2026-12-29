@@ -814,6 +814,46 @@ export interface CloudSyncDisabled {
   readonly reason: string | null;
 }
 
+/** Where a stream stands in readable sync (T15185). The server decides only in `open` and `rejoining`. */
+export type ReadableSyncState = 'old' | 'trial' | 'closing' | 'open' | 'rejoining';
+
+/** What the server stopped on a readable stream: pushes, or everything. Local work goes on. */
+export type ReadableSyncStop = 'push-stopped' | 'stopped';
+
+/** The last comparison of a readable upload with the cloud (T15185). */
+export interface ReadableSyncComparison {
+  /** `incomplete`: nothing differs, but not everything could be compared. */
+  readonly status: 'verified' | 'mismatch' | 'incomplete';
+  /** The server lets the stream switch after this comparison. */
+  readonly maySwitch: boolean;
+  /** The closing point it was made for, or `null` during a trial. */
+  readonly closedAt: number | null;
+  /** The tables that differ, and in what. */
+  readonly differences: ReadonlyArray<{
+    readonly stream: string;
+    readonly table: string;
+    readonly what: string;
+  }>;
+  /** The tables that name files the cloud does not have. */
+  readonly missingFiles: ReadonlyArray<{
+    readonly stream: string;
+    readonly table: string;
+    readonly count: number;
+  }>;
+}
+
+/** `CloudStatusSyncStream.readable`: one stream that started readable sync (T15185). */
+export interface CloudStatusReadableStream {
+  readonly stream: string;
+  readonly state: ReadableSyncState;
+  /** What the server stopped, or `null`. */
+  readonly stop: ReadableSyncStop | null;
+  /** Why this device cannot go on, or `null`. */
+  readonly blocked: string | null;
+  /** The last comparison, or `null` before the first. */
+  readonly comparison: ReadableSyncComparison | null;
+}
+
 export interface CloudStatusSyncStream {
   /** Which store. */
   readonly scope: 'project' | 'global';
@@ -867,6 +907,8 @@ export interface CloudStatusSyncStream {
   readonly incoming?: CloudStatusIncoming;
   /** Why the last apply of received changes failed, `null` when it did not (T16195). */
   readonly applyError?: { readonly at: string; readonly message: string } | null;
+  /** The streams of this store that started readable sync (T15185); absent when none did. */
+  readonly readable?: readonly CloudStatusReadableStream[];
   /** The server's head sequence for this stream. */
   readonly serverHeadSeq: CloudSyncFact<number>;
   /** Devices attached to this stream and when each last synced. */

@@ -216,6 +216,8 @@ const SYNC_UID_ALIAS_DDL =
   'packages/core/migrations/sync-journal/20261010150000_t13397-uid-alias/migration.sql';
 const SYNC_REKEY_FOLLOW_DDL =
   'packages/core/migrations/sync-journal/20261010160000_t13399-rekey-follow/migration.sql';
+const SYNC_READABLE_DDL =
+  'packages/core/migrations/sync-journal/20261229150000_t15185-readable-stream/migration.sql';
 const SYNC_JOURNAL_TABLES = {
   _sync_capture: { class: 'local-only', ddl: SYNC_CAPTURE_DDL },
   _sync_frame: { class: 'local-only', ddl: SYNC_CAPTURE_DDL },
@@ -241,6 +243,13 @@ const SYNC_JOURNAL_TABLES = {
   _sync_uid_alias: { class: 'local-only', ddl: SYNC_UID_ALIAS_DDL },
   _sync_uid_ref_alias: { class: 'local-only', ddl: SYNC_REKEY_FOLLOW_DDL },
   _sync_authored: { class: 'local-only', ddl: SYNC_REKEY_FOLLOW_DDL },
+  _sync_readable_stream: { class: 'local-only', ddl: SYNC_READABLE_DDL },
+  _sync_readable_outbox: { class: 'local-only', ddl: SYNC_READABLE_DDL },
+  _sync_readable_page: { class: 'local-only', ddl: SYNC_READABLE_DDL },
+  _sync_readable_aside: { class: 'local-only', ddl: SYNC_READABLE_DDL },
+  _sync_readable_upload: { class: 'local-only', ddl: SYNC_READABLE_DDL },
+  _sync_readable_upload_row: { class: 'local-only', ddl: SYNC_READABLE_DDL },
+  _sync_readable_numbers: { class: 'local-only', ddl: SYNC_READABLE_DDL },
   _sync_clock: { class: 'local-only', ddl: SYNC_JOURNAL_DDL },
   _sync_meta: { class: 'local-only', ddl: SYNC_JOURNAL_DDL },
   _sync_replica: { class: 'local-only', ddl: SYNC_JOURNAL_DDL },

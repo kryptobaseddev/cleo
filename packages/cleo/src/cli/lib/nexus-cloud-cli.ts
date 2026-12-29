@@ -14,6 +14,7 @@ import type {
   CloudProjectShowResult,
   CloudProjectsResult,
   CloudRetiredReplica,
+  CloudStatusReadableStream,
   CloudStatusResult,
   CloudStatusSyncStream,
   CloudWarning,
@@ -189,6 +190,7 @@ export function syncStreamClause(st: CloudStatusSyncStream): string {
     ...(st.applyError
       ? [`last apply FAILED at ${st.applyError.at}: ${terminalSafe(st.applyError.message)}`]
       : []),
+    ...(st.readable ?? []).map(readableStreamClause),
     ...(st.lag.known ? [`lag ${st.lag.value.ops} op(s)`] : []),
     ...(st.devices.known ? [`${st.devices.value.length} device(s) synced`] : []),
     ...(quarantined > 0 ? [`${quarantined} quarantined`] : []),
@@ -217,6 +219,24 @@ export function syncStreamClause(st: CloudStatusSyncStream): string {
       : []),
   ];
   return ` Sync (${st.scope}${st.stream ? ` ${st.stream}` : ''}): ${parts.join('; ')}.`;
+}
+
+/** One stream's readable-sync state, its marks and the tables its last comparison found different (T15185). */
+function readableStreamClause(r: CloudStatusReadableStream): string {
+  const c = r.comparison;
+  const tables = new Set(
+    [...(c?.differences ?? []), ...(c?.missingFiles ?? [])].map((d) => d.table),
+  );
+  const notes = [
+    ...(r.stop === null ? [] : [r.stop]),
+    ...(r.blocked === null ? [] : [`blocked: ${r.blocked}`]),
+    ...(c === null
+      ? []
+      : [`last comparison ${c.status}${tables.size > 0 ? ` in ${[...tables].join(', ')}` : ''}`]),
+  ];
+  return terminalSafe(
+    `readable sync of ${r.stream}: ${r.state}${notes.length > 0 ? ` (${notes.join(', ')})` : ''}`,
+  );
 }
 
 /** Bytes as KiB, one decimal under 10 KiB. */

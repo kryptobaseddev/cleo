@@ -1014,6 +1014,14 @@ const VAULT_CLEARED_JOURNAL_TABLES = [
   // Its floor goes with it: a floor without its seen rows would refuse
   // every transaction below it (T13318).
   '_sync_seen_floor',
+  // Readable sync (T15185): this device's own position and unsent texts.
+  '_sync_readable_stream',
+  '_sync_readable_outbox',
+  '_sync_readable_page',
+  '_sync_readable_aside',
+  '_sync_readable_upload',
+  '_sync_readable_upload_row',
+  '_sync_readable_numbers',
 ];
 
 /** The account key a global snapshot seals its credential cells under (T13530). */

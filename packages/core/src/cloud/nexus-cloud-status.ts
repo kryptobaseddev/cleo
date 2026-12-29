@@ -494,6 +494,7 @@ export async function readStoreSyncStream(
     { activeReplica, reconcileDue },
     { conflictCounts },
     { readSyncDisabled },
+    { readReadableStreams },
   ] = await Promise.all([
     import('../store/sync/flags.js'),
     import('../store/sync/schema.js'),
@@ -505,7 +506,17 @@ export async function readStoreSyncStream(
     import('../store/sync/replica.js'),
     import('../store/sync/conflicts.js'),
     import('../store/sync/disable.js'),
+    import('../store/sync/readable-stream.js'),
   ]);
+  const readable = readReadableStreams(db).map(
+    ({ stream: name, state, stop, blocked, comparison }) => ({
+      stream: name,
+      state,
+      stop,
+      blocked,
+      comparison,
+    }),
+  );
   const holds = holdsReport(db, Date.now());
   const flags = readSyncFlags(db);
   const backlog = localBacklog(db);
@@ -579,6 +590,7 @@ export async function readStoreSyncStream(
     lastPulledSeq: journal.lastPulledSeq,
     incoming: journal.incoming,
     applyError: journal.applyError,
+    ...(readable.length > 0 ? { readable } : {}),
     serverHeadSeq: needsServer("the server's head for this stream"),
     devices: needsServer('per-device last sync on this stream'),
     // The apply's conflict log is local (T12997): `cleo cloud conflicts` lists them.

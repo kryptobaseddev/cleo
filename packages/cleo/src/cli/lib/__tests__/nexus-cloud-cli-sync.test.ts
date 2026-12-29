@@ -177,6 +177,31 @@ describe('cloud status sync clause: live server facts (T13717)', () => {
     expect(line).toContain('last apply FAILED at 2026-12-28T00:00:00.000Z: boom');
   });
 
+  it('names the readable state, why it is blocked and the tables that differ (T15185)', () => {
+    expect(syncStreamClause(stream(none))).not.toContain('readable');
+    const line = syncStreamClause({
+      ...stream(none),
+      readable: [
+        {
+          stream: 'project:p1',
+          state: 'trial',
+          stop: null,
+          blocked: 'server update needed',
+          comparison: {
+            status: 'mismatch',
+            maySwitch: false,
+            closedAt: null,
+            differences: [{ stream: 'project:p1', table: 'tasks_tasks', what: 'rows' }],
+            missingFiles: [{ stream: 'project:p1', table: 'docs_attachments', count: 1 }],
+          },
+        },
+      ],
+    });
+    expect(line).toContain(
+      'readable sync of project:p1: trial (blocked: server update needed, last comparison mismatch in tasks_tasks, docs_attachments)',
+    );
+  });
+
   it('says the server head was not read when the journal is live but the server was not asked', () => {
     const line = syncStreamClause({ ...stream(none), unsentOps: { known: true, value: 2 } });
     expect(line).toContain('server head not read');
