@@ -107,10 +107,11 @@ check the release commit against copies of real stores.
 fails, the run stops, so the next commit starts. The first failed unit shard stops the other shards;
 any other required job is handled by `Stop a failed main run`, which starts when its group of jobs has
 finished and force-cancels the run. Such a run ends as `cancelled` with the failed job visible in it.
-Joint (`train/`), nightly and rerun runs finish in full, so rerun it (`gh run rerun <id>`) to see every failure.
+Joint (`train/`), release (`release/`), nightly and rerun runs finish in full, so rerun it (`gh run rerun <id>`) to see every failure.
 
 **A pull request on its own takes fewer runners (T16399).** Its Linux unit shards run four at a time, and
-the first failed one stops the others. Joint branches, main and releases have no such limit. Keep a PR
+the first failed one stops the others. Joint branches, main and releases have no such limit. CI knows a joint
+branch only by its name, so name it `train/…`; under any other name it runs as a single PR. Keep a PR
 that will land in a joint branch a draft: marking it ready runs the full suite a second time.
 
 **Main and release jobs wait in the same line as PR jobs.** GitHub has no job priority: every

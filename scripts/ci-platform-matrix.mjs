@@ -22,8 +22,9 @@
  *   case-insensitive filesystem, BSD userland flags). A change is
  *   darwin-specific when:
  *   - a changed path names darwin or macOS (`resources/darwin-backend.ts`),
- *     outside `.changeset/`, `docs/` and `macos-main.yml`; or
- *   - a changed, non-comment line of a code or workflow file names macOS (a
+ *     outside `.changeset/`, `docs/`, `macos-main.yml`, `scripts/bench/` and
+ *     the benchmark tests; or
+ *   - a changed, non-comment line of any other code or workflow file names macOS (a
  *     `'darwin'` / `'macos'` literal, `Darwin`, `target_os`, `uname`,
  *     `macos-latest`), or adds or removes a platform check that is not only a
  *     `'win32'` comparison (see {@link touchesMacos}).
@@ -139,8 +140,10 @@ const DARWIN_PATH = /(^|[/._-])(darwin|macos)([/._-]|$)/i;
 /**
  * Paths never treated as darwin-specific: prose, and macos-main.yml, which a
  * pull request's CI does not run. The workflow checks main on its own schedule.
+ * T16399: nor the benchmarks and their tests, which no user runs.
  */
-const NOT_DARWIN_PATH = /^(\.changeset\/|docs\/|\.github\/workflows\/macos-main\.yml$)/;
+const NOT_DARWIN_PATH =
+  /^(\.changeset\/|docs\/|\.github\/workflows\/macos-main\.yml$|scripts\/bench\/|scripts\/__tests__\/(agentmbx-|akb-|scorecard\.|[\w-]+-bench\.))/;
 
 /** The files whose changed lines are scanned for platform checks. */
 export const CODE_PATHSPECS = [

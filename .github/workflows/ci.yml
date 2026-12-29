@@ -2206,13 +2206,13 @@ jobs:
         include: ${{ fromJson(needs.changes.outputs.test_matrix) }}
       # T16399: GitHub has no job priority, so a pull request on its own takes
       # half its shards at a time and leaves runners to main, releases and
-      # joint branches (train/), which have no limit (256 is GitHub's own).
-      max-parallel: ${{ github.event_name == 'pull_request' && !startsWith(github.head_ref, 'train/') && 4 || 256 }}
-      # T16270, T16399: on main, and on a pull request that is not a joint
-      # branch, the first failed shard stops the others; their result cannot
-      # make the run green. Joint, nightly and rerun shards all finish, so each
-      # names every failure.
-      fail-fast: ${{ (github.event_name == 'push' && github.ref == 'refs/heads/main' && github.run_attempt == '1') || (github.event_name == 'pull_request' && !startsWith(github.head_ref, 'train/') && github.run_attempt == '1') }}
+      # joint branches (release/, train/), which have no limit (256 is GitHub's own).
+      max-parallel: ${{ github.event_name == 'pull_request' && !startsWith(github.head_ref, 'train/') && !startsWith(github.head_ref, 'release/') && 4 || 256 }}
+      # T16270, T16399: on main, and on a pull request that is not a joint or
+      # release branch, the first failed shard stops the others; their result
+      # cannot make the run green. Joint, release, nightly and rerun shards all
+      # finish, so each names every failure.
+      fail-fast: ${{ (github.event_name == 'push' && github.ref == 'refs/heads/main' && github.run_attempt == '1') || (github.event_name == 'pull_request' && !startsWith(github.head_ref, 'train/') && !startsWith(github.head_ref, 'release/') && github.run_attempt == '1') }}
     steps: &unit-test-steps
       - uses: actions/checkout@v4
         with:
