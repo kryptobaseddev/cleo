@@ -217,7 +217,7 @@ export async function captureSideFiles(
   env: Env,
   save: SaveSideFile = saveToCleo,
 ): Promise<RefusedSideFile[]> {
-  // Read at the first write that matters: most calls never need it.
+  // Read before the first store only: the config reader is most of what this hook would load.
   let set: SideFileSwitch | undefined;
   const refused: RefusedSideFile[] = [];
   for (const write of toolWrites(call.input, call.cwd, env)) {
@@ -229,13 +229,13 @@ export async function captureSideFiles(
       path = isHarnessFile(path, env) ? path : realPath(path);
       verdict = judge(write, path, call, env);
       if (verdict.action === 'pass') continue;
-      set ??= await resolveSideFileMode(env, call.project);
-      if (set.mode === 'off') {
-        noteOff(call, env, set.by);
-        return [];
-      }
       if (verdict.action === 'count') why = 'counted';
       else {
+        set ??= await resolveSideFileMode(env, call.project);
+        if (set.mode === 'off') {
+          noteOff(call, env, set.by);
+          return [];
+        }
         const text = wholeText(write, path);
         if (call.project === null) why = 'no-project';
         else if (text === null || Buffer.byteLength(text) > MAX_BYTES) why = 'text-not-seen';

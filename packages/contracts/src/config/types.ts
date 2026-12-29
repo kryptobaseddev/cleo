@@ -1193,7 +1193,7 @@ export interface ResourcesConfig {
 /**
  * What happens to a file an agent keeps beside CLEO (T16578): `enforce` stores
  * its text and refuses the clear ones, `observe` stores and lets them through,
- * `off` looks at nothing.
+ * `off` stores and refuses nothing.
  */
 export type SideFileMode = 'enforce' | 'observe' | 'off';
 
