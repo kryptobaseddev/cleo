@@ -22,7 +22,7 @@ import type {
 } from '@cleocode/contracts';
 import { ExitCode } from '@cleocode/contracts/exit-codes.js';
 import { readDeclaredProjectIdentity } from '@cleocode/paths';
-import { containsSecret, redactJsonText } from '@cleocode/utils';
+import { containsSecret, redactWrittenText } from '@cleocode/utils';
 import { and, desc, eq, inArray, isNotNull, like, notInArray } from 'drizzle-orm';
 import { uuidv7 } from '../cloud/uuidv7.js';
 import { CleoError } from '../errors.js';
@@ -213,7 +213,7 @@ function timeLeft(deadline: number): number {
 /** Write one row and wait until it is on disk. */
 async function writeState(root: string, entry: Entry) {
   const { db, native } = await bindTasksDomain(root);
-  const text = redactJsonText(entry.text);
+  const text = redactWrittenText(entry.text);
   const digest = createHash('sha256').update(text).digest('hex');
   const links = savedStateLinks(text);
   const wanted = unique([...(entry.task ? [entry.task] : []), ...links.tasks]);
@@ -322,15 +322,17 @@ async function writePart(
   entry: Entry,
 ): Promise<SavedStatePart> {
   try {
-    const { id } = await writeState(await otherRoot(part.project), {
+    const { id, masked } = await writeState(await otherRoot(part.project), {
       ...entry,
       source: `from:${from}:${entry.source}`,
       text: part.text,
       task: part.task,
     });
-    return { project: part.project, id, read: savedStateRead(id) };
+    return { project: part.project, id, read: savedStateRead(id), ...(masked && { masked }) };
   } catch (error) {
-    return { project: part.project, text: redactJsonText(part.text), error: messageOf(error) };
+    const text = redactWrittenText(part.text);
+    const masked = text !== part.text;
+    return { project: part.project, text, error: messageOf(error), ...(masked && { masked }) };
   }
 }
 
@@ -384,6 +386,7 @@ export async function saveState(input: SaveStateInput): Promise<SaveStateResult>
     ...written,
     project,
     agent: who.agent,
+    masked: written.masked || placed.some((part) => part.masked),
     read: savedStateRead(written.id),
     ...(replaced && { replaced }),
     ...(placed.length && { parts: placed }),
@@ -393,6 +396,9 @@ export async function saveState(input: SaveStateInput): Promise<SaveStateResult>
         : []),
       ...(written.masked ? ['A credential in the text was masked.'] : []),
       ...(unknown.length ? [`Not tasks of this project: ${unknown.join(', ')}.`] : []),
+      ...placed
+        .filter((part) => part.masked)
+        .map((part) => `A credential in the part for ${part.project} was masked.`),
       ...placed
         .filter((part) => part.error)
         .map((part) => `Kept here instead of in ${part.project}: ${part.error}`),

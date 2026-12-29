@@ -279,6 +279,33 @@ describe('saveState', () => {
     expect((await readSavedState(root, saved.id))?.text).toBe('token [REDACTED] in .env');
   });
 
+  it('masks keys and written passwords in the text and in every part, and says where', async () => {
+    const block = (end: string) => `-----${end} RSA PRIVATE KEY-----`;
+    const key = [block('BEGIN'), 'MIIabcdefghijklmnop+/==', block('END')].join('\n');
+    const aws = `AKIA${'A1'.repeat(8)}`;
+    const saved = await saveState({
+      project: root,
+      agent: 'a',
+      text: 'nothing secret',
+      parts: [
+        { project: other, text: `key:\n${key}\nthen ${aws}` },
+        { project: join(base, 'gone'), text: 'password: hunter2, then go on' },
+        { project: other, text: 'nothing secret either' },
+      ],
+    });
+    const [there, kept, clean] = saved.parts ?? [];
+    expect(saved.masked).toBe(true);
+    expect(saved.notes.slice(0, 2)).toEqual([
+      `A credential in the part for ${other} was masked.`,
+      `A credential in the part for ${join(base, 'gone')} was masked.`,
+    ]);
+    expect((await readSavedState(other, there?.id ?? ''))?.text).toBe(
+      'key:\n[REDACTED]\nthen [REDACTED]',
+    );
+    expect(kept?.text).toBe('password: [REDACTED] then go on');
+    expect(clean?.masked).toBeUndefined();
+  });
+
   it('refuses an empty text and a directory without a project', async () => {
     await expect(saveState({ project: root, text: ' \n' })).rejects.toThrow('no text');
     await expect(saveState({ project: base, text: 'x' })).rejects.toThrow();

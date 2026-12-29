@@ -66,6 +66,8 @@ export interface SavedStatePart {
   text?: string;
   /** Why it could not. */
   error?: string;
+  /** True when a credential in it was masked. */
+  masked?: boolean;
 }
 
 /** Tasks, pull requests and runs a saved text names. */
@@ -132,7 +134,7 @@ export interface SaveStateResult {
   digest: string;
   /** False when the last save already said the same: `id` is then that one. */
   changed: boolean;
-  /** True when a credential was masked, so the stored text is not the whole one. */
+  /** True when a credential was masked, in the text or in a part: `notes` says where. */
   masked: boolean;
   /** The save it took the place of, still readable by id. */
   replaced?: string;
