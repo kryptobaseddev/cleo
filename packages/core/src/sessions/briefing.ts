@@ -190,8 +190,6 @@ export interface BriefingDocRef {
    * supersession chain instead (T14110).
    */
   replaces?: string;
-  /** Slug of the removed doc that had replaced this one, so no doc is current (T16409). */
-  successorRemoved?: string;
 }
 
 /**
@@ -2203,7 +2201,6 @@ async function computeDocsContext(
           base.replaces = base.slug;
           base.slug = lineage.currentSlug;
         }
-        if (lineage?.successorRemoved) base.successorRemoved = lineage.successorRemoved;
       } catch {
         // lineage unavailable — keep the doc as attached
       }

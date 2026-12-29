@@ -769,8 +769,6 @@ const removeCommand = defineCommand({
     description:
       'Remove an attachment ref from an owner entity. ' +
       'When refCount reaches zero the blob file is purged from disk. ' +
-      'A doc it had replaced stays superseded and never comes back into force by itself: it is then ' +
-      'replaced by the next doc in the chain, or docs fetch names the removed one in lineage.successorRemoved. ' +
       'Output flags: --json and --output envelope|id|table|count|silent are accepted consistently.',
   },
   args: {

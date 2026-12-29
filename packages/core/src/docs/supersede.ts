@@ -30,13 +30,7 @@ import { ExitCode } from '@cleocode/contracts/exit-codes.js';
 import { and, eq, ne, or } from 'drizzle-orm';
 import type { NodeSQLiteDatabase } from 'drizzle-orm/node-sqlite';
 import { CleoError } from '../errors.js';
-import { shellQuote } from '../lib/shell-quote.js';
-import {
-  findConduitDocMigration,
-  mirrorConduitDocMeta,
-  resolveConduitDocUid,
-  resolveRegistryRowDocSlug,
-} from '../store/conduit-doc-history.js';
+import { mirrorConduitDocMeta, resolveRegistryRowDocSlug } from '../store/conduit-doc-history.js';
 import { docsAttachments } from '../store/tasks-schema.js';
 import { assertTwinCollapseWritable } from '../store/twin-collapse.js';
 
@@ -200,89 +194,6 @@ export async function preserveIncomingSupersessionOnReuse(
   for (const id of repointIncomingSupersessionEdges(db, rowId, prior.id)) {
     await mirrorConduitDocMeta(projectRoot, { rowId: id });
   }
-}
-
-/**
- * Take a registry row that is about to be deleted out of every supersession chain (T16409).
- *
- * A row naming it names its neighbour on that side instead: with A replaced by B replaced by
- * C, removing B leaves A replaced by C. A doc whose successor was the last of the chain stays
- * superseded with no successor row; its identity row keeps naming the removed doc. When the
- * removed row is only a version of a doc that lives on, the pointers move to that doc's row.
- *
- * Call inside the caller's transaction, before the delete; a throw must roll it back.
- *
- * @param db - The caller's transaction handle.
- * @param projectRoot - Absolute project root.
- * @param rowId - The row being deleted.
- * @returns Whether any pointer changed.
- * @throws {CleoError} `E_DOC_LINEAGE_UNRECORDED` when a replaced doc could not say which doc
- *   replaced it, because one of the two has no identity yet.
- * @task T16409
- */
-// @sync-side-effect docs.supersession.follows-slug the rows naming a deleted row name its neighbour in the chain, and a superseded doc stays superseded, in the transaction that deletes it (T16409)
-export async function releaseSupersessionOfRemovedRow(
-  db: NodeSQLiteDatabase,
-  projectRoot: string,
-  rowId: string,
-): Promise<boolean> {
-  const incoming = db
-    .select()
-    .from(docsAttachments)
-    .where(
-      and(
-        ne(docsAttachments.id, rowId),
-        or(eq(docsAttachments.supersedes, rowId), eq(docsAttachments.supersededBy, rowId)),
-      ),
-    )
-    .all();
-  if (incoming.length === 0) return false;
-  const removed = db.select().from(docsAttachments).where(eq(docsAttachments.id, rowId)).get();
-  const slug = await resolveRegistryRowDocSlug(projectRoot, rowId);
-  const live = slug
-    ? db.select().from(docsAttachments).where(eq(docsAttachments.slug, slug)).get()
-    : undefined;
-  const survivor = live && live.id !== rowId ? live.id : null;
-  // The identity rows name the removed doc before its row goes.
-  for (const { id } of incoming) await mirrorConduitDocMeta(projectRoot, { rowId: id });
-  for (const row of incoming) {
-    const next = (pointer: string | null, neighbour: string | null): string | null => {
-      if (pointer !== rowId) return pointer;
-      const target = survivor ?? neighbour;
-      return target === row.id ? null : target;
-    };
-    const supersededBy = next(row.supersededBy, removed?.supersededBy ?? null);
-    db.update(docsAttachments)
-      .set({ supersedes: next(row.supersedes, removed?.supersedes ?? null), supersededBy })
-      .where(eq(docsAttachments.id, row.id))
-      .run();
-    await mirrorConduitDocMeta(projectRoot, { rowId: row.id });
-    if (row.lifecycleStatus !== 'superseded' || supersededBy !== null || !row.slug) continue;
-    const { resolveDocRef } = await import('./slug-rename.js');
-    const ref = await resolveDocRef(projectRoot, row.slug, { quiet: true });
-    if (ref?.meta.supersededByUid) continue;
-    // `docs migrate` runs once per doc: a doc with a receipt and still no identity (no
-    // readable bytes) never gets one.
-    let migratable = slug !== null;
-    let unrecorded = 0;
-    for (const name of [row.slug, slug]) {
-      if (name === null || (await resolveConduitDocUid(projectRoot, name)) !== null) continue;
-      unrecorded += 1;
-      if ((await findConduitDocMigration(projectRoot, name)) !== null) migratable = false;
-    }
-    const recordable = migratable && unrecorded > 0;
-    const rename = `cleo docs update ${shellQuote(row.slug)} --status superseded --superseded-by NEW_SLUG`;
-    // @sync-invariant docs.supersession.follows-slug a removal that would leave a superseded doc unable to name its successor is refused and rolled back
-    throw new CleoError(
-      ExitCode.VALIDATION_ERROR,
-      `Nothing removed: this document replaced '${row.slug}', and without a version history for both, '${row.slug}' could not say afterwards what replaced it.` +
-        (recordable
-          ? ''
-          : ` \`cleo docs migrate\` cannot record that history, for instance because the content is no longer stored. Name another document as the replacement of '${row.slug}' (\`${rename}\`), or remove '${row.slug}' first; then repeat this removal.`),
-      { codeName: 'E_DOC_LINEAGE_UNRECORDED', fix: recordable ? 'cleo docs migrate' : rename },
-    );
-  }
-  return true;
 }
 
 /** Row shape projected from `docs_attachments` during the supersede transaction. */

@@ -406,10 +406,7 @@ export interface AttachmentStore {
    *     `linksCleared: true` when graph links an earlier removal left to this owner were
    *     removed now (T16080)
    *   - `{ status: 'derefd', refCountAfter: N }` when refCount decreased but blob remains
-   *   - `{ status: 'removed' }` when the blob was purged (refCount → 0); a doc it replaced
-   *     stays superseded (T16409)
-   * @throws {CleoError} `E_DOC_LINEAGE_UNRECORDED` when a doc it replaced could not name it
-   *   afterwards; nothing is removed (T16409)
+   *   - `{ status: 'removed' }` when the blob was purged (refCount → 0)
    */
   deref(
     attachmentId: string,
@@ -1218,14 +1215,6 @@ export function createAttachmentStore(): AttachmentStore {
             )?.n ?? 0;
 
           if (newCount === 0) {
-            // T16409: other docs' supersession pointers reference this row (a foreign key).
-            const { releaseSupersessionOfRemovedRow } = await import('../docs/supersede.js');
-            const { getProjectRoot } = await import('../paths.js');
-            const relinked = await releaseSupersessionOfRemovedRow(
-              db,
-              cwd ?? getProjectRoot(),
-              attachmentId,
-            );
             // No refs remain — delete the registry row.
             await db.delete(attachments).where(eq(attachments.id, attachmentId)).run();
 
@@ -1235,11 +1224,8 @@ export function createAttachmentStore(): AttachmentStore {
             // (post-commit and best-effort, like the put-path graph refresh).
             if (existing.slug) {
               try {
-                const { rebuildDocsWikilinks, syncDocBodyWikilinks } = await import(
-                  '../docs/wikilinks.js'
-                );
+                const { syncDocBodyWikilinks } = await import('../docs/wikilinks.js');
                 await syncDocBodyWikilinks(existing.slug, [], { projectRoot: cwd });
-                if (relinked) await rebuildDocsWikilinks({ projectRoot: cwd });
               } catch {
                 // `cleo docs doctor` can re-derive the graph.
               }

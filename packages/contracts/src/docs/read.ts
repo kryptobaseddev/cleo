@@ -43,8 +43,6 @@ export interface DocFrontmatter {
   readonly supersedes: string | null;
   /** Slug of the doc that supersedes this one, or null. */
   readonly supersededBy: string | null;
-  /** Slug of the removed doc the supersession chain ends in, so no doc is current (T16409). */
-  readonly successorRemoved?: string;
   /** Canonical topic slugs this doc carries (`attachments.topics`). */
   readonly topics: readonly string[];
   /** `T####` task ids this doc relates to (`attachments.related_tasks`). */
@@ -100,7 +98,6 @@ export const docFrontmatterSchema = z.object({
   ownerVersion: z.string().nullable(),
   supersedes: z.string().nullable(),
   supersededBy: z.string().nullable(),
-  successorRemoved: z.string().optional(),
   topics: z.array(z.string()).readonly(),
   relatedTasks: z.array(z.string()).readonly(),
   sha256: z.string(),
