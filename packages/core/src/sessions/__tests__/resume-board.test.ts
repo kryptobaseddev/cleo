@@ -1425,13 +1425,43 @@ describe('project anchors beyond recent sessions', () => {
     const queue = (...entries: object[]) =>
       note('T9002', stamp + JSON.stringify({ openPRs: entries }));
     const read = () => readResumeLead(root, false);
-    const conflictingLists = [
+    const ambiguousTargets = [
       'PRs 430 and 431 checks',
       'Merge PRs #430, 431 reviews',
       'Review 430 and 431 comments',
       'Merge PR (431 checks)',
       'PRs 430, 430 and 431',
       'PRs 430 and 1234567 checks',
+      'Land 431',
+      'Ship 431',
+      'Review 431 when green',
+      'Merge #430 then rebase 431',
+      'Merge PR "431"',
+      'Merge PR **431**',
+      'Merge PR number 431',
+      'Merge the 431',
+      'Merge: 431',
+      'Merge both 430 and 431',
+      'Merge PRs 430 as well as 431',
+      'PRs #430 through 431',
+      'gh pr merge feature-431',
+      'gh pr merge -t "if ready" 431',
+      'Merge "431"',
+      'Merge #430. Wait for 28 checks on host1 first.',
+      'Wait for 28 checks on host1 first. Merge #430.',
+    ];
+    const taskDirections = [
+      'Close T9005 after review',
+      'Recheck AC2 and AC3',
+      'Merge fe3ed439 into main',
+      'Wait for job-4 on host1',
+    ];
+    const prDirections = [
+      'Merge #430, then close T4333',
+      'gh pr merge 430, then record AC1 and AC2',
+      'Close host1 tunnel, then review #430',
+      'Merge #430. Wait for twenty-eight checks on host1 first.',
+      'Wait for job-4 on host1 first. Merge #430.',
     ];
     const refused = async () => {
       const board = await read();
@@ -3238,21 +3268,11 @@ describe('project anchors beyond recent sessions', () => {
         const original = await read();
         expect(original.handoff.success).toBe(true);
         const cases: [boolean, string][] = [
-          ...conflictingLists.map((text): [boolean, string] => [false, text]),
-          [true, 'Merge #430, then close T4333'],
-          [true, 'gh pr merge 430, then record AC1 and AC2'],
-          [true, 'gh pr merge 430. Record 28 checks on host1.'],
-          [true, 'Close T9005 after review'],
-          [true, 'Recheck AC2 and AC3'],
-          [true, 'Merge fe3ed439 into main'],
-          [true, 'Close host1 tunnel, then review #430'],
-          [true, 'Merge #430. Wait for 28 checks on host1 first.'],
-          [true, 'Wait for 28 checks on host1 first. Merge #430.'],
-          [true, 'Wait for 47 containers and 8 replicas before merging #430'],
+          ...ambiguousTargets.map((text): [boolean, string] => [false, text]),
+          ...[...taskDirections, ...prDirections].map((text): [boolean, string] => [true, text]),
           [true, 'Next action: PR #430 waits for the job on host1; then merge.'],
-          [true, 'Wait for ci-us-4 on host1.example.net at epoch 5 before merging #430'],
-          [true, 'Wait for 3 jobs and 28 cases on job-4 before reviewing #430'],
-          [true, 'Review PR #430 at 320 and 390 pixels per T4009'],
+          [true, 'Wait for ci-us-4 on host1.example.net before merging #430'],
+          [false, 'Review PR #430 at 320 and 390 pixels per T4009'],
           [false, 'Wait for ci-us-4 on host1 then merge PR431'],
           [false, 'Review PR 431 comments on host1'],
           [false, 'Review #431 checks on host1'],
@@ -3334,7 +3354,7 @@ describe('project anchors beyond recent sessions', () => {
           [false, 'Check /api/ready. Then run gh pr view -R other/repo 430'],
           [false, 'Read https://example.org/repo/pull/430'],
           [false, 'Review #430 and 3 test shards'],
-          [true, 'Review #430 with 3 test shards'],
+          [false, 'Review #430 with 3 test shards'],
           [true, 'Run gh pr list and triage'],
           [true, 'gh pr status'],
           [true, 'gh pr create --fill'],
@@ -3344,17 +3364,17 @@ describe('project anchors beyond recent sessions', () => {
           [true, 'gh pr merge #430 if green'],
           [true, 'Check 430 at 2026-12-23T08:04:33.123Z for a431aaa or 1111111'],
           [false, 'Merge #430, 3 approvals recorded'],
-          [true, 'Merge #430 after 3 approvals'],
+          [false, 'Merge #430 after 3 approvals'],
           [true, 'gh pr merge 430 -r'],
-          [true, 'gh pr merge 430 after 3 approvals'],
-          [true, 'gh pr checks 430 then wait 5 minutes'],
+          [false, 'gh pr merge 430 after 3 approvals'],
+          [false, 'gh pr checks 430 then wait 5 minutes'],
           [true, 'gh pr review --approve 430 and then gh pr checks 430'],
           [true, 'gh pr merge -s 430'],
           [true, '(gh pr merge 430)'],
           [true, 'Run "gh pr merge 430"'],
           [true, 'gh pr merge --match-head-commit abc 430'],
           [false, 'Review 430, 431 then 432'],
-          [true, 'Recheck #430, main has 3444 open items'],
+          [false, 'Recheck #430, main has 3444 open items'],
           [false, '#430 then 431'],
           [false, 'Merge 431'],
           [false, 'gh pr view 430, 431'],
@@ -3378,7 +3398,7 @@ describe('project anchors beyond recent sessions', () => {
           [false, 'merge #430 and then 431'],
           [false, 'PRs 430/431'],
           [false, 'Recheck 431'],
-          [true, 'Review 3 comments'],
+          [false, 'Review 3 comments'],
           [true, 'Review three comments on #430 every thirty seconds'],
           [true, 'Review T4009 PR #430 on 2026.12.19 or v0.14.3-rc1 at 18:41:24Z'],
           [true, 'T32 and T77 at 18:41, check PR #430'],
@@ -6298,9 +6318,22 @@ describe('project anchors beyond recent sessions', () => {
         expect((await read()).roots[0]).toMatchObject({ total: 1, note: 'Historical' });
       });
 
+      it('T16453 recovers task identifiers unchanged on task-only checkpoints', async () => {
+        const { updateTask } = await import('../../tasks/update.js');
+        for (const notes of taskDirections) {
+          await updateTask({ taskId: 'T9001', checkpointTask: 'T9005', notes }, root);
+          expect((await read()).handoff).toMatchObject({
+            success: true,
+            data: { savedNextAction: notes },
+          });
+        }
+      });
+
       it('T15589 refuses an explicit PR action on a task-only checkpoint', async () => {
         const { updateTask } = await import('../../tasks/update.js');
         for (const notes of [
+          ...ambiguousTargets,
+          ...prDirections,
           'Ship #430',
           'gh pr close 43',
           'gh pr merge --squash 431 checks on host1',
@@ -6571,9 +6604,10 @@ describe('project anchors beyond recent sessions', () => {
         continuation({ savedNextAction: context + ' ' + action });
         expect((await read()).handoff).toMatchObject({
           success: true,
-          data: context.includes('/')
-            ? { ...saved, savedNextAction: action, historicalContext: context }
-            : { ...saved, savedNextAction: context + ' ' + action },
+          data:
+            context !== 'Watch v1.'
+              ? { ...saved, savedNextAction: action, historicalContext: context }
+              : { ...saved, savedNextAction: context + ' ' + action },
         });
       }
       continuation({ savedNextAction: action });
@@ -6582,7 +6616,7 @@ describe('project anchors beyond recent sessions', () => {
         data: { ...saved, savedNextAction: action },
       });
       for (const text of [
-        ...conflictingLists,
+        ...ambiguousTargets,
         'Review PR #431.',
         'Watch v1/example. Review PR #431.',
         'Watch v1/example. Review PR #430. Merge #431.',
@@ -6600,7 +6634,7 @@ describe('project anchors beyond recent sessions', () => {
         'Watch v1/example. Review PR #430 and 431.',
       ]) {
         continuation({ savedNextAction: text });
-        expect((await refused()).roots[0]?.note).toContain(text);
+        expect((await refused()).roots[0]?.note).toContain(JSON.stringify(text));
       }
     });
 
@@ -6633,16 +6667,17 @@ describe('project anchors beyond recent sessions', () => {
       expect(budget.limitBytes).toBeLessThanOrEqual(8192);
     });
 
-    it('T16453 reads hostnames and counts intact without making them PRs', async () => {
+    it('T16453 recovers the full instruction with task, host and job identifiers', async () => {
       queue(pr);
-      const action = 'Review PR #430 at 320 and 390 pixels on host1 per T4009';
-      continuation({ savedNextAction: action });
-      const board = await read();
-      expect(board.handoff).toMatchObject({
-        success: true,
-        data: { savedNextAction: action, blockers: saved.blockers },
-      });
-      expect(board.leadTransfer.authorized).toBe(false);
+      for (const action of [...taskDirections, ...prDirections]) {
+        continuation({ savedNextAction: action });
+        const board = await read();
+        expect(board.handoff).toMatchObject({
+          success: true,
+          data: { savedNextAction: action, blockers: saved.blockers },
+        });
+        expect(board.leadTransfer.authorized).toBe(false);
+      }
     });
 
     it('T15589 keeps the historical text and identifies a conflicting reference beside counts', async () => {

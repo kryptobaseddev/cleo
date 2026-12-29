@@ -335,11 +335,11 @@ export async function remainingLeadHeads(
 /** Checkpoint repair guidance. The short form drops examples after holds have been selected. @internal */
 export function targetFix(pr?: number, short = false) {
   if (pr === undefined)
-    return 'Keep PR references out of a task checkpoint. Use --checkpoint-pr for a pull request.';
+    return 'Keep PR references out of a task checkpoint. Write counts in words or put them in the notes.';
   const target = `Name only PR #${pr}.`;
   return short
     ? target
-    : `${target} Put later PRs after "Queue after it: #..." and conditions in --blocker. Separate counts from the PR list, for example "Wait for 3 checks."`;
+    : `${target} Put later PRs after "Queue after it: #..." and conditions in --blocker. Write counts in words or put them in the notes.`;
 }
 
 // These references are for display only. Never use them for a lookup, receipt or target choice.
@@ -416,43 +416,37 @@ export function ambiguousDirection(
   };
 }
 
-// A unit never cancels a target in a PR list. Outside a target, quantities and identifiers are prose.
+// Keep ambiguous numbers out of the action. Only ordinary prose can contain unbound identifiers.
 function checkpointConflict(action: string, pr?: number): string | undefined {
   const prefix = 'Checkpoint action conflicts with its target.';
   const named = /(?:#|\b(?:prs?|pulls?(?: requests?)?)(?: no\.?)?)[\s:/(_-]*$/i;
-  const verb = /\b(?:merge|close|view|recheck)\s+$/i;
-  const command = /\bgh\s+pr\b(?:(?!\.\s|\b(?:after|before|then|until|when|if)\b)[^;\n|&])*$/i;
+  const command = /\bgh\s+pr\b[^;\n|&]*$/i;
   const text = action.replace(
     /\b[TD]\d+\b|\bAC[1-9]\d*\b|\bv?\d+(?:\.\d+){1,3}(?:-[a-z][\w.-]*)?\b|\b\d{4}-\d{2}-\d{2}(?:T\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?(?:Z|[+-]\d{2}:\d{2})?)?\b|\b\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?Z?\b|\b[a-f0-9]{7,}\b/gi,
     (token, index: number) => {
       const before = action.slice(0, index);
-      // A long numeric PR can look like a short SHA.
-      return named.test(before) || (/^\d+$/.test(token) && !/--match-head-commit\s+$/i.test(before))
-        ? token
-        : '_';
+      // A numeric PR in a command or list can also look like a short SHA.
+      const number =
+        /^\d+$/.test(token) && (command.test(before) || /\d(?:,|\s+(?:and|or))\s*$/i.test(before));
+      return named.test(before) || number ? token : ' ';
     },
   );
-  let end: number | undefined;
-  for (const word of text.matchAll(/[#\w-]+(?:\.\d+)*/g)) {
+  for (const word of text.matchAll(/[#\w-]+/g)) {
     const token = word[0];
     if (!/\d/.test(token)) continue;
     const before = text.slice(0, word.index);
-    const after = text.slice(word.index + token.length);
-    const explicit =
-      token.includes('#') || /^(?:prs?|pulls?)[-_]?\d/i.test(token) || named.test(before);
-    if (!explicit) {
-      if (!/^\d/.test(token)) continue;
-      const list =
-        end !== undefined &&
-        /^(?:[\s,;&/+.()-]|\b(?:and|or|then|plus|once)\b)+$/i.test(before.slice(end));
-      const review =
-        /\breview\s+$/i.test(before) && /^\s*(?:$|[,;&/+.-]|(?:and|or|then|plus)\b)/i.test(after);
-      if (!list && !command.test(before) && !review && !verb.test(before)) continue;
+    const identifier =
+      /^[a-z]/i.test(token) &&
+      !token.includes('#') &&
+      !/^(?:prs?|pulls?)[-_]?\d/i.test(token) &&
+      !named.test(before);
+    if (identifier) {
+      if (command.test(before)) return `${prefix} Ambiguous command argument "${token}".`;
+      continue;
     }
     for (const [digits] of token.matchAll(/\d+/g)) {
       if (digits !== pr?.toString()) return `${prefix} Unexpected number ${digits} in "${token}".`;
     }
-    end = word.index + token.length;
   }
   // No authenticated repository binding is available in a historical preview.
   // Treat repository overrides and qualified targets as unverifiable.
@@ -681,9 +675,7 @@ function checkpointAction(saved: ResumeLeadCheckpoint) {
   const pr = 'kind' in saved ? undefined : saved.prNumber;
   const conflict = checkpointConflict(text, pr);
   if (!conflict) return { action: text };
-  // Only a legacy version path may be isolated. Check all other text together, including lists.
-  if (pr === undefined || checkpointConflict(text.replace(/\bv\d+(?:\/[\w.-]+)+/gi, ' '), pr))
-    return { conflict };
+  if (pr === undefined) return { conflict };
   const sentences = text.split(/(?<=[.!?])\s+|[\r\n]+/u);
   const targets = sentences.filter((sentence) => actionNumber(sentence) !== undefined);
   const [action] = targets;
@@ -701,7 +693,13 @@ function checkpointAction(saved: ResumeLeadCheckpoint) {
     )
   )
     return { conflict };
-  return { action, context };
+  const rest = context
+    .replace(/\bv\d+\b(?:\/[\w.-]+)*/gi, ' ')
+    .replace(
+      /(?:^|\blane \d+ has )\d+ (?:(?:open|outstanding|pending) )?(?:items?|reviews?|heads?|checks?|comments?|approvals?|workers?|jobs?|tests?)\b/gi,
+      ' ',
+    );
+  return checkpointConflict(rest) ? { conflict } : { action, context };
 }
 
 /**
