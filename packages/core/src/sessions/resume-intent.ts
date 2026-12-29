@@ -682,10 +682,12 @@ async function searchTaskMail(tasks: readonly string[], projectRoot: string, dea
     const runner = runnerOf();
     const isRealRunner = runner === runAgentMbx;
     // The board's outer timeout cannot stop a child process or a late legacy fallback.
-    const run = (args: string[]) => {
+    const run = (args: string[]): Promise<MbxRunResult> => {
       if (deadline === undefined) return runner(args);
       const timeoutMs = deadline - Date.now();
-      if (timeoutMs <= 0) throw new Error('mail search deadline exceeded');
+      if (timeoutMs <= 0) {
+        return Promise.resolve({ missing: false, exitCode: null, stdout: '', stderr: '' });
+      }
       return runner(args, { timeoutMs });
     };
     const root = resolve(projectRoot);

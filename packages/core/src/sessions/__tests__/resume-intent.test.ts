@@ -430,7 +430,7 @@ describe('project task search on resume (T15267)', () => {
     expect(run).toHaveBeenCalledTimes(1);
     expect(run.mock.calls[0]?.[1]).toEqual({ timeoutMs: 200 });
     expect(page.unavailable).toBe(true);
-    expect(page.warning).toMatch(/not read/);
+    expect(page.warning).toMatch(/agentmbx search timed out/);
   });
 
   it('uses one scoped call, pairs only matching tasks and rechecks every lease', async () => {
