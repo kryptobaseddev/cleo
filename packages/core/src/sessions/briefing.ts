@@ -292,6 +292,8 @@ export interface SessionBriefing {
   knowledgeHealth?: KnowledgeHealthSummary;
   /** Accepted, currently eligible decisions, separate from historical handoffs. */
   currentGuidance?: BrainCompactHit[];
+  /** The newest routine choices agents made themselves (`cleo ask --decide`, T16550), never the owner's. */
+  agentDecisions?: BrainCompactHit[];
   /**
    * The curated lessons index (T13949, D11181): current one-line rules from the
    * project and main brains, newest first. The why is one `fetch` away.
@@ -599,19 +601,27 @@ async function composeBriefing(
   const knowledgeCoverage = knowledgeHealth.coverage;
   const knowledgeWarnings: string[] = [];
   let currentGuidance: BrainCompactHit[] = [];
+  let agentDecisions: BrainCompactHit[] = [];
   const corrections: KnowledgeReplacement[] = [];
   try {
     const { getBrainAccessor } = await import('../store/memory-accessor.js');
     const brain = await getBrainAccessor(projectRoot);
-    currentGuidance = (await brain.findDecisions({ confirmationState: 'accepted', limit: 5 })).map(
-      (decision) => ({
-        id: decision.id,
-        type: 'decision',
-        title: params.memoryDetail ? decision.decision : truncateString(decision.decision, 240),
-        date: decision.createdAt,
-        _next: { fetch: `cleo memory fetch ${decision.id}` },
-      }),
-    );
+    const { AGENT_DECISION_PHASE } = await import('../tasks/owner-ask.js');
+    const accepted = await brain.findDecisions({ confirmationState: 'accepted' });
+    const hits = (routine: boolean, limit: number): BrainCompactHit[] =>
+      accepted
+        .filter((decision) => (decision.contextPhase === AGENT_DECISION_PHASE) === routine)
+        .slice(0, limit)
+        .map((decision) => ({
+          id: decision.id,
+          type: 'decision',
+          title: params.memoryDetail ? decision.decision : truncateString(decision.decision, 240),
+          date: decision.createdAt,
+          _next: { fetch: `cleo memory fetch ${decision.id}` },
+        }));
+    currentGuidance = hits(false, 5);
+    // T16550: apart, so that routine choices never push guidance out.
+    agentDecisions = hits(true, 3);
   } catch (error) {
     knowledgeWarnings.push(
       `Current guidance unavailable: ${error instanceof Error ? error.message : String(error)}`,
@@ -1178,6 +1188,7 @@ async function composeBriefing(
     ...(sessionNotes && { sessionNotes }),
     knowledgeCoverage: compactKnowledgeCoverage(knowledgeCoverage),
     currentGuidance,
+    ...(agentDecisions.length > 0 && { agentDecisions }),
     ...(lessons.length > 0 && { lessons }),
     corrections: compactKnowledgeCorrections(corrections),
     nextTasks,

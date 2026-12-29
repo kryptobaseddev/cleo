@@ -5,6 +5,9 @@
  *   (`{question, options[{label,description}], recommended}`, the
  *   `hitl.request` shape) as a proposed D-record and block the task with the
  *   `owner-decision` label; `cleo next` then skips it.
+ * - `cleo ask <taskId> --request '<json>' --decide <label> --reason "<why>"`:
+ *   record a routine choice you made yourself (T16550). The task is not parked
+ *   and nobody is asked; the record says an agent decided.
  * - `cleo ask answer <decisionId> --option <label>`: store the owner's answer
  *   and return the task to pending. From an agent that relayed the answer, add
  *   `--via ask-tool`, or `--via mbx-owner --source <message id>` (D11232).
@@ -21,6 +24,7 @@ import { getProjectRoot } from '@cleocode/core/paths.js';
 import {
   answerOwner,
   askOwner,
+  decideRoutine,
   type OwnerAnswerVia,
   type OwnerQuestionRequest,
   showOwnerQuestion,
@@ -61,12 +65,13 @@ export const askCommand = defineCommand({
     description:
       'Park a task on an owner question and continue with other work (ask <taskId> --request), ' +
       'record the owner answer and resume it (ask answer <decisionId> --option), ' +
-      'or read a question and its answer (ask show <decisionId>)',
+      'read a question and its answer (ask show <decisionId>), ' +
+      'or record a routine choice of your own without asking (ask <taskId> --request --decide --reason)',
   },
   args: {
     target: {
       type: 'positional',
-      description: 'Task id to park, or `answer` or `show`',
+      description: 'Task id to park or decide on, or `answer` or `show`',
       required: true,
     },
     decision: {
@@ -79,6 +84,12 @@ export const askCommand = defineCommand({
       description:
         'The question as JSON: {"question","options":[{"label","description"}],"recommended"} (2-4 options)',
     },
+    decide: {
+      type: 'string',
+      description:
+        'With --request: the label you chose yourself. Records an agent decision, asks nobody and parks nothing',
+    },
+    reason: { type: 'string', description: 'With --decide: why you chose it (required)' },
     option: { type: 'string', description: 'With `answer`: the chosen option label' },
     note: { type: 'string', description: 'With `answer`: an owner note kept with the answer' },
     via: {
@@ -98,9 +109,31 @@ export const askCommand = defineCommand({
       });
       return;
     }
+    const decide = args.decide ?? args.reason;
+    if (target === 'answer' && decide !== undefined) {
+      return invalid(
+        '--decide records your own choice; cleo ask answer relays an owner answer with --option',
+      );
+    }
     if (target !== 'answer') {
       const request = parseRequest(String(args.request ?? ''));
       if (request === null) return invalid('cleo ask <taskId> needs --request <json question>');
+      if (decide !== undefined) {
+        if (typeof args.decide !== 'string' || typeof args.reason !== 'string') {
+          return invalid('--decide <label> and --reason <why> go together');
+        }
+        const { question, options } = request;
+        cliOutput(
+          await decideRoutine(getProjectRoot(), target, {
+            question,
+            options,
+            option: args.decide,
+            reason: args.reason,
+          }),
+          { command: 'ask', operation: 'ask.decide' },
+        );
+        return;
+      }
       cliOutput(await askOwner(getProjectRoot(), target, request), {
         command: 'ask',
         operation: 'ask.request',

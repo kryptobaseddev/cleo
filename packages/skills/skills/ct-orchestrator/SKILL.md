@@ -2,7 +2,7 @@
 name: ct-orchestrator
 description: "Pipeline-aware orchestration skill for managing complex workflows through subagent delegation. Use when the user asks to \"orchestrate\", \"orchestrator mode\", \"run as orchestrator\", \"delegate to subagents\", \"coordinate agents\", \"spawn subagents\", \"multi-agent workflow\", \"context-protected workflow\", \"agent farm\", \"HITL orchestration\", \"pipeline management\", or needs to manage complex workflows by delegating work to subagents while protecting the main context window. Enforces ORC-001 through ORC-009 constraints. Provider-neutral — works with any AI agent runtime."
 metadata:
-  version: 4.59.0
+  version: 4.60.0
   tier: core
   install: harness
   covers:
@@ -679,6 +679,9 @@ subagent question with thin options gets filled in before you ask, never passed 
   When the owner answers through your ask tool, record it with
   `cleo ask answer <decisionId> --option <label> --via ask-tool`; the task returns
   to pending.
+- **Routine choices you make yourself.** Record them in one command: `cleo ask <taskId> --request
+  '{question, options[{label, description}]}' --decide <label> --reason "<why>"`. Nobody is asked, the
+  task is not parked, and the record says an agent decided. Never use it for the closed list above.
 
 ## Handoff Chain Protocol
 

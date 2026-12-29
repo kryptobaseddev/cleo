@@ -6,7 +6,9 @@
  */
 
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { searchBrainCompact } from '../../memory/brain-retrieval.js';
 import { OWNER_SESSION_MARK } from '../../security/owner-override-auth.js';
+import { computeBriefing } from '../../sessions/briefing.js';
 import {
   bindTestSession,
   createTestDb,
@@ -15,10 +17,13 @@ import {
 } from '../../store/__tests__/test-db-helper.js';
 import { getBrainAccessor } from '../../store/memory-accessor.js';
 import { setSessionOwnerAuthToken } from '../../store/session-store.js';
+import { getNativeDb } from '../../store/sqlite.js';
 import {
   answerOwner,
   askOwner,
   askOwnerUnparked,
+  decideRoutine,
+  leadDecisionRows,
   listOpenOwnerQuestions,
   listOwnerAnswersSince,
   type OwnerQuestionRequest,
@@ -203,6 +208,112 @@ describe('cleo ask', () => {
     );
     expect((await env.accessor.loadSingleTask('T001'))?.status).toBe('pending');
     expect(await listOpenOwnerQuestions(env.tempDir)).toEqual([]);
+  });
+});
+
+describe('cleo ask --decide (T16550)', () => {
+  const choice = {
+    question: 'Which PR goes first?',
+    options: [
+      { label: 'Cache', description: 'Unblocks two tasks; larger diff' },
+      { label: 'Importer', description: 'Small; blocks nobody' },
+    ],
+    option: 'cache',
+    reason: 'Two tasks wait for it.',
+  };
+
+  it('stores question, options, choice and reason as an agent decision and parks nothing', async () => {
+    const made = await decideRoutine(env.tempDir, 'T001', choice, headless(ASKER));
+    expect(made).toEqual({
+      decisionId: made.decisionId,
+      taskId: 'T001',
+      option: 'Cache',
+      decidedBy: 'agent',
+    });
+    const row = await (await getBrainAccessor(env.tempDir)).getDecision(made.decisionId);
+    expect(row).toMatchObject({
+      decision: 'Agent decision on T001: Cache. Question: Which PR goes first?',
+      rationale: choice.reason,
+      decidedBy: 'agent',
+      sourceConfidence: 'agent',
+      verified: false,
+      confirmationState: 'accepted',
+      contextTaskId: 'T001',
+      recorderSessionId: ASKER,
+    });
+    expect(row?.alternativesJson).toContain('Small; blocks nobody');
+    const task = await env.accessor.loadSingleTask('T001');
+    expect(task?.status).toBe('pending');
+    expect(task?.labels ?? []).not.toContain('owner-decision');
+    expect(await listOpenOwnerQuestions(env.tempDir)).toEqual([]);
+    expect(await listOwnerAnswersSince(env.tempDir, '2000-01-01T00:00:00.000Z')).toEqual([]);
+    await expect(showOwnerQuestion(env.tempDir, made.decisionId)).rejects.toThrow(
+      /not an owner question/,
+    );
+  });
+
+  it('replaces the earlier choice on the same question, and only updates the reason of the same one', async () => {
+    const first = await decideRoutine(env.tempDir, 'T001', choice, headless(ASKER));
+    const again = await decideRoutine(
+      env.tempDir,
+      'T001',
+      { ...choice, reason: 'Three tasks wait for it.' },
+      headless(ASKER),
+    );
+    expect(again.decisionId).toBe(first.decisionId);
+    const other = await decideRoutine(
+      env.tempDir,
+      'T001',
+      { ...choice, option: 'Importer', reason: 'The cache PR is red.' },
+      headless(ASKER),
+    );
+    expect(other.replaces).toBe(first.decisionId);
+    expect(await (await getBrainAccessor(env.tempDir)).getDecision(first.decisionId)).toMatchObject(
+      { supersededBy: other.decisionId },
+    );
+  });
+
+  it('refuses an unknown option, a missing reason, a thin question or a missing task', async () => {
+    const decide = (taskId: string, change: Partial<typeof choice>) =>
+      decideRoutine(env.tempDir, taskId, { ...choice, ...change }, headless(ASKER));
+    await expect(decide('T001', { option: 'Neither' })).rejects.toThrow(/not one of the options/);
+    await expect(decide('T001', { reason: ' ' })).rejects.toThrow(/needs the reason/);
+    await expect(decide('T001', { options: choice.options.slice(0, 1) })).rejects.toThrow(
+      /give 2-4/,
+    );
+    await expect(decide('T999', {})).rejects.toThrow(/T999 not found/);
+    expect(await (await getBrainAccessor(env.tempDir)).findDecisions({})).toEqual([]);
+  });
+
+  it('is listed apart in the briefing, found by task id, and never hides an owner decision', async () => {
+    const { decisionId } = await askOwner(env.tempDir, 'T001', request, headless(ASKER));
+    const owner = await answerOwner(env.tempDir, { decisionId, option: 'Redis' }, headless(OWNER));
+    const agent: string[] = [];
+    for (let i = 0; i < 6; i++) {
+      const question = `Routine question ${i}?`;
+      agent.push(
+        (await decideRoutine(env.tempDir, 'T001', { ...choice, question }, headless(ASKER)))
+          .decisionId,
+      );
+    }
+
+    const briefing = await computeBriefing(env.tempDir, { scope: 'global' });
+    expect(briefing.currentGuidance?.map((hit) => hit.id)).toContain(owner.decisionId);
+    expect(briefing.currentGuidance?.map((hit) => hit.id)).not.toContain(agent[5]);
+    expect(briefing.agentDecisions?.map((hit) => hit.id)).toEqual(agent.slice(3).reverse());
+    expect(briefing.agentDecisions?.[0]?.title).toMatch(/^Agent decision on T001: Cache\./);
+
+    // `cleo focus` searches decisions by the task id.
+    const { results } = await searchBrainCompact(env.tempDir, {
+      query: 'T001',
+      tables: ['decisions'],
+      limit: 3,
+    });
+    expect(results.some((hit) => hit.title.startsWith('Agent decision on T001'))).toBe(true);
+
+    const db = getNativeDb(env.tempDir);
+    if (!db) throw new Error('no open store');
+    expect(leadDecisionRows(db, ['T001'], [])[0]?.id).toBe(owner.decisionId);
   });
 });
 
