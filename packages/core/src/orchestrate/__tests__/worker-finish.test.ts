@@ -97,7 +97,26 @@ describe('endTaskWorker (T14805)', () => {
     const res = await endTaskWorker('T1', '/proj', deps);
     expect(signals).toEqual([]);
     expect(res.leftRunning).toEqual([4001]);
-    expect(exited).toEqual(['i1']);
+    // Its record stays open: it still has its report to store, and its exit closes it.
+    expect(exited).toEqual([]);
+    expect(res.workersEnded).toEqual([]);
+  });
+
+  it('knows a worker that completes its own task by its session, outside its process tree', async () => {
+    const own = { pid: 4001, pgid: 4001, sessionId: 'ses_worker' };
+    const over = {
+      runningWorkers: async () => [{ ...own, instanceId: 'i1', startedAt: STARTED }],
+      leaseProcesses: () => [{ ...own, procStartedAtMs: STARTED_MS }],
+    };
+    const self = fakes({ ...over, callerSession: () => 'ses_worker' });
+    expect((await endTaskWorker('T1', '/proj', self.deps)).leftRunning).toEqual([4001]);
+    expect(self.signals).toEqual([]);
+    expect(self.exited).toEqual([]);
+
+    const lead = fakes({ ...over, callerSession: () => 'ses_lead' });
+    await endTaskWorker('T1', '/proj', lead.deps);
+    expect(lead.signals).toEqual([[-4001, 'SIGTERM']]);
+    expect(lead.exited).toEqual(['i1']);
   });
 
   it('never signals a reused pid whose start time differs from the worker record', async () => {
@@ -314,7 +333,7 @@ describe('findSessionHarnessRoot (T14805)', () => {
   });
 });
 
-describe('a group whose leader exited (T14805)', () => {
+describe('a group whose leader exited (T14805, T16366)', () => {
   const base = {
     runningWorkers: async () => [],
     markExited: async () => undefined,
@@ -327,7 +346,7 @@ describe('a group whose leader exited (T14805)', () => {
     leaseProcesses: () => [{ pid: 7001, pgid: 7001, procStartedAtMs: STARTED_MS }],
   } satisfies Partial<EndWorkerDeps>;
 
-  it('still signals the group while it has live members', async () => {
+  it('reports the group but never signals it: no start time proves whose it is', async () => {
     const signals: Array<[number, string]> = [];
     const res = await endTaskWorker('T1', '/proj', {
       ...base,
@@ -337,13 +356,14 @@ describe('a group whose leader exited (T14805)', () => {
         return true;
       },
     });
-    expect(signals).toEqual([[-7001, 'SIGTERM']]);
-    expect(res.signalled).toEqual([7001]);
+    expect(signals).toEqual([]);
+    expect(res.signalled).toEqual([]);
+    expect(res.leftRunning).toEqual([7001]);
   });
 
-  it('signals nothing once the group is empty', async () => {
+  it('reports nothing once the group is empty', async () => {
     const signals: Array<[number, string]> = [];
-    await endTaskWorker('T1', '/proj', {
+    const res = await endTaskWorker('T1', '/proj', {
       ...base,
       groupAlive: () => false,
       signal: (t, s) => {
@@ -352,6 +372,7 @@ describe('a group whose leader exited (T14805)', () => {
       },
     });
     expect(signals).toEqual([]);
+    expect(res.leftRunning).toEqual([]);
   });
 
   it("never signals the caller's own group, or one another task's lease records", async () => {
@@ -378,7 +399,7 @@ describe('a group whose leader exited (T14805)', () => {
   });
 
   it.skipIf(process.platform === 'win32')(
-    'ends the surviving child of a real worker whose leader already exited',
+    'leaves the surviving child of a real worker whose leader already exited',
     async () => {
       const home = mkdtempSync(join(tmpdir(), 'cleo-home-'));
       const proj = mkdtempSync(join(tmpdir(), 'lane-proj-'));
@@ -436,10 +457,9 @@ describe('a group whose leader exited (T14805)', () => {
           runningWorkers: async () => [],
           markExited: async () => undefined,
         });
-        expect(res.signalled).toEqual([leader.pid]);
-        for (let i = 0; i < 100 && alive(childPid); i++)
-          await new Promise((r) => setTimeout(r, 50));
-        expect(alive(childPid)).toBe(false);
+        expect(res.signalled).toEqual([]);
+        expect(res.leftRunning).toEqual([leader.pid]);
+        expect(alive(childPid)).toBe(true);
       } finally {
         try {
           if (Number.isInteger(childPid) && childPid > 1) process.kill(childPid, 'SIGKILL');

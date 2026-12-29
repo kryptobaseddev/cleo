@@ -20,6 +20,7 @@ import { join } from 'node:path';
 import type { CLEOSpawnAdapter, CLEOSpawnContext, SpawnResult } from '@cleocode/contracts';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { createTestDb, seedTasks, type TestDbEnv } from '../../store/__tests__/test-db-helper.js';
+import { checkedEnvSessionId, setSessionSpawnedBy } from '../../store/session-store.js';
 
 vi.mock('../agentmbx.js', async (importOriginal) => {
   const actual = await importOriginal<typeof import('../agentmbx.js')>();
@@ -457,6 +458,41 @@ describe('worker exit paths fire SubagentStop exactly once (T14359)', () => {
     );
     return { spy, mod, dead: () => false };
   }
+
+  it('a worker that closes its own task can still store its report, and its exit keeps it (T16366)', async () => {
+    const { spy, mod, dead } = await setup();
+    const session = 'ses_20261109000002_bbbbbb';
+    await env.accessor.upsertSingleSession({
+      id: session,
+      name: 'worker',
+      status: 'active',
+      scope: { type: 'global' },
+      taskWork: { taskId: null, setAt: null },
+      startedAt: new Date().toISOString(),
+    });
+    expect(await setSessionSpawnedBy(session, SES_A, env.tempDir)).toBe(true);
+    vi.stubEnv('CLEO_SESSION_ID', session);
+    await env.accessor.updateTaskFields('T001', { status: 'done', pipelineStage: 'contribution' });
+    const { endTaskWorker } = await import('../worker-finish.js');
+    await endTaskWorker('T001', env.tempDir, { leaseProcesses: () => [] });
+    expect(stopCalls(spy)).toHaveLength(0);
+    expect(await checkedEnvSessionId(env.tempDir)).toBe(session);
+
+    const report = { conclusion: 'done', blocker: null, proof: [{ artifact: 'abc1234' }] };
+    const recordedAt = new Date().toISOString();
+    expect(
+      await mod.saveWorkerResult(
+        session,
+        { status: 'complete', source: 'report', recordedAt, report },
+        env.tempDir,
+        ['T001'],
+      ),
+    ).toMatchObject({ kind: 'saved', stored: true });
+    expect(await mod.reconcileWorkerExits(env.tempDir, dead)).toMatchObject([
+      { exitStatus: 'complete', result: { source: 'report', report } },
+    ]);
+    expect(stopCalls(spy)).toHaveLength(1);
+  });
 
   it('hook then sweep: the worker-exit hook emits, the sweep emits nothing', async () => {
     const { spy, mod, dead } = await setup();
