@@ -28,11 +28,13 @@
  *    can be probed; a refusal here names the kept files. Then remove the live `-wal`/`-shm`/`-journal` (they belong to the replaced
  *    file), rename the verified copy over `cleo.db`, and check the result.
  * 6. For a backup id that captured the docs byte surfaces (T13708): before
- *    step 4's lock, refuse while a docs database is open elsewhere and keep
- *    the live docs bytes under the same `pre-restore-*` backup; after the
- *    swap, place every verified docs byte. Anything that fails verification
- *    makes the result `partial`, with `warnings` (T13709). If a live docs
- *    database cannot be kept, the restore aborts before any swap. A backup
+ *    step 4's lock, refuse while a docs database is open elsewhere (asked as
+ *    in steps 3 and 5) and keep the live docs bytes under the same
+ *    `pre-restore-*` backup; after the swap, place every verified docs byte.
+ *    Anything that fails verification makes the result `partial`, with
+ *    `warnings` (T13709). A damaged docs database is kept as raw files, named
+ *    in `damaged` (T16488). If one cannot be kept, the restore aborts before
+ *    any swap. A backup
  *    holding only docs bytes (the docs-only undo of a restore onto a project
  *    with no live store) restores them alone.
  *
@@ -80,9 +82,8 @@ import {
   DOCS_BYTES_SIDECAR_LABEL,
   docsBytesMetaWarnings,
   docsDbPaths,
-  docsDbsOpenElsewhere,
   hasDocsBytes,
-  liveDocsDbLabels,
+  liveDocsDbs,
   readRestoreMetadata,
   restoreDocsBytes,
 } from './docs-bytes-backup.js';
@@ -96,6 +97,7 @@ import {
   repairFileHash,
   repairFsync,
 } from './open-cleo-db.js';
+import { integrityCheck } from './portable-bundle-scan.js';
 import { writeRestoreMarker, writeStoreRestoreIntentMarker } from './restore-marker.js';
 import {
   assertRestoreTargetConfirmed,
@@ -340,26 +342,36 @@ async function closeOwnHandles(): Promise<void> {
   _resetDualScopeDbCache();
 }
 
+/** Run `use` on a private copy of a database with its WAL and journal; the original is only read. */
+async function onPrivateCopy<T>(
+  fileOf: (suffix: string) => string,
+  use: (copy: string) => T,
+): Promise<T> {
+  const { allocateScratch, releaseScratch } = await import('../paths.js');
+  const scratch = allocateScratch({ owner: 'store/restore-store', purpose: 'private-copy' });
+  try {
+    const copy = join(scratch, 'copy.db');
+    for (const s of ['', '-wal', '-journal'])
+      if (existsSync(fileOf(s))) copyFileSync(fileOf(s), copy + s);
+    return use(copy);
+  } finally {
+    releaseScratch(scratch);
+  }
+}
+
 /**
  * Whether SQLite can take its locks on these bytes, tried on a private copy:
  * when it can, a failure to lock the live store means that somebody holds it.
  */
 async function lockProbeWorks(fileOf: (suffix: string) => string): Promise<boolean> {
-  const { allocateScratch, releaseScratch } = await import('../paths.js');
-  const scratch = allocateScratch({ owner: 'store/restore-store', purpose: 'lock-probe-copy' });
-  try {
-    const copy = join(scratch, 'cleo.db');
-    for (const s of ['', '-wal', '-journal'])
-      if (existsSync(fileOf(s))) copyFileSync(fileOf(s), copy + s);
+  return onPrivateCopy(fileOf, (copy) => {
     try {
       foreignWriterLeases(copy);
     } catch {
       return false;
     }
     return !storeOpenElsewhere(copy);
-  } finally {
-    releaseScratch(scratch);
-  }
+  });
 }
 
 /**
@@ -432,12 +444,8 @@ async function dryRunRefusal(
     await closeOwnHandles();
     if (store !== null)
       await assertQuiescent(store, opts.assumeStoppedIfUnverifiable === true, scope, 0);
-    // The real run asks SQLite about the docs databases: only a seen holder counts there.
-    const { probeStoreHolders } = await import('./repair-store-files.js');
-    for (const file of docs.filter((f) => existsSync(f))) {
-      const answer = await probeStoreHolders(file, 0);
-      if (answer.state === 'held') refuseBusyDocs(`${file} (${answer.reason})`);
-    }
+    for (const file of docs)
+      await assertQuiescent(file, opts.assumeStoppedIfUnverifiable === true, scope, 0);
     return {};
   } catch (err) {
     if (!(err instanceof CleoError)) throw err;
@@ -456,9 +464,24 @@ function copyDurable(from: string, to: string): void {
   }
 }
 
-/** Where a kept store file has its sidecar `suffix`: named so the backup list reads it as part of that backup. */
+/** Where a kept database has its sidecar `suffix`: named so the backup list reads it as part of that backup. */
 function keptSidecar(kept: string, suffix: string): string {
-  return join(dirname(kept), basename(kept).replace(/^cleo\.db/, `cleo.db${suffix}`));
+  return join(dirname(kept), basename(kept).replace('.db', `.db${suffix}`));
+}
+
+/** Copy `target` and its sidecars to `kept`, byte for byte, checked and flushed. */
+function keepRaw(
+  target: string,
+  kept: string,
+): { files: readonly StoreRepairFile[]; sidecars: readonly string[] } {
+  const files = copyRepairOriginals(target, kept);
+  const sidecars: string[] = [];
+  for (const s of SIDECARS) {
+    if (!existsSync(kept + s)) continue;
+    renameSync(kept + s, keptSidecar(kept, s));
+    sidecars.push(keptSidecar(kept, s));
+  }
+  return { files, sidecars };
 }
 
 /** The sidecars of a kept store that hold commits its main file lacks. */
@@ -541,16 +564,10 @@ function keepLiveStore(target: string, sqliteDir: string, backupId: string, now:
     ...['', ...SIDECARS].flatMap((s) => [kept + s, keptSidecar(kept, s)]),
     join(sqliteDir, `${backupId}.meta.json`),
   ].filter((file) => !existsSync(file));
-  let files: StoreRepairFile[];
-  const sidecars: string[] = [];
+  let raw: ReturnType<typeof keepRaw>;
   try {
     mkdirSync(sqliteDir, { recursive: true });
-    files = copyRepairOriginals(target, kept);
-    for (const s of SIDECARS) {
-      if (!existsSync(kept + s)) continue;
-      renameSync(kept + s, keptSidecar(kept, s));
-      sidecars.push(keptSidecar(kept, s));
-    }
+    raw = keepRaw(target, kept);
     writePreRestoreMeta(
       sqliteDir,
       backupId,
@@ -570,8 +587,13 @@ function keepLiveStore(target: string, sqliteDir: string, backupId: string, now:
     );
   }
   return {
-    kept: { backupId, path: kept, checkpointed: keptCommits(kept).length === 0, sidecars },
-    files,
+    kept: {
+      backupId,
+      path: kept,
+      checkpointed: keptCommits(kept).length === 0,
+      sidecars: raw.sidecars,
+    },
+    files: raw.files,
   };
 }
 
@@ -653,27 +675,94 @@ function writePreRestoreMeta(
   );
 }
 
+/** The live docs bytes as they were kept. */
+interface KeptDocs {
+  /** Whether `--id` of the kept backup brings anything back. */
+  readonly undoable: boolean;
+  /** Raw files of the damaged docs databases: no `--id` places them. */
+  readonly damaged: readonly string[];
+}
+
 /**
  * Keep the live docs bytes and databases under the undo backup `keepId`
- * before a restore replaces them. A live docs database the keep did not
- * capture aborts the restore, as a failed store keep does.
+ * before a restore replaces them. The databases are first copied raw, before
+ * anything opens them with SQLite. The verified capture then takes the place of
+ * those copies, except for a damaged database, which cannot be captured: its raw
+ * files stay (T16488). When a sound one is not captured, or a copy fails, the
+ * restore aborts, as after a failed store keep.
  *
- * @returns Whether anything was kept.
+ * @returns What was kept, or `null` when there is nothing.
  */
-function keepLiveDocs(cleoDir: string, sqliteDir: string, keepId: string): boolean {
-  const live = liveDocsDbLabels(cleoDir);
-  const kept = backupDocsBytes(cleoDir, sqliteDir, keepId);
-  const missing = live.filter((label) => !(kept?.dbs ?? []).includes(label));
-  if (missing.length > 0) {
+async function keepLiveDocs(
+  cleoDir: string,
+  sqliteDir: string,
+  keepId: string,
+  vouched: boolean,
+): Promise<KeptDocs | null> {
+  const live = liveDocsDbs(cleoDir).map((db) => ({
+    ...db,
+    kept: join(sqliteDir, `${db.label}.${keepId}`),
+  }));
+  for (const { file } of live) await assertQuiescent(file, vouched, 'project');
+  const damaged: string[] = [];
+  try {
+    mkdirSync(sqliteDir, { recursive: true });
+    const raw = live.map(({ file, kept }) => keepRaw(file, kept));
+    for (const { file } of live) await assertDocsDbFree(file, vouched);
+    const captured = backupDocsBytes(cleoDir, sqliteDir, keepId);
+    for (const [i, { label, kept }] of live.entries()) {
+      const sidecars = raw[i]?.sidecars ?? [];
+      if (captured?.dbs.includes(label)) {
+        for (const file of sidecars) rmSync(file, { force: true });
+      } else if (await isDamaged(kept)) {
+        damaged.push(kept, ...sidecars);
+      } else {
+        // @sync-invariant none:local-only caught below; nothing is replaced
+        throw new Error(`${label}: ${(captured?.skipped ?? []).join('; ') || 'not captured'}`);
+      }
+    }
+    if (process.platform !== 'win32') repairFsync(sqliteDir);
+    if (captured === null) return null;
+    return { undoable: captured.dbs.length > 0 || captured.files > 0, damaged };
+  } catch (err) {
+    for (const { kept } of live)
+      for (const s of ['', ...SIDECARS])
+        for (const file of [kept + s, keptSidecar(kept, s)]) rmSync(file, { force: true });
+    rmSync(join(sqliteDir, `${DOCS_BYTES_SIDECAR_LABEL}.${keepId}`), { force: true });
+    if (err instanceof CleoError) throw err;
     // @sync-invariant none:local-only the safety copy of a local docs database failed; nothing is replaced
     throw restoreError(
       ExitCode.FILE_ERROR,
       'E_RESTORE_KEEP_FAILED',
-      `the live ${missing.join(', ')} could not be kept before the restore: ${(kept?.skipped ?? []).join('; ') || 'not captured'}`,
-      'check the database with `cleo doctor`, then run the restore again',
+      `the live docs databases could not be kept before the restore, so nothing was replaced: ${err instanceof Error ? err.message : String(err)}`,
+      `make room for a copy of them in ${sqliteDir} and stop what may write to them, then run the restore again`,
     );
   }
-  return kept !== null;
+}
+
+/** Whether a database kept as raw files is damaged, asked on a private copy. */
+async function isDamaged(kept: string): Promise<boolean> {
+  return onPrivateCopy(
+    (s) => keptSidecar(kept, s),
+    (copy) => {
+      try {
+        return integrityCheck(copy) !== 'ok';
+      } catch {
+        return true;
+      }
+    },
+  );
+}
+
+/** What the answer says about replaced files that no `--id` brings back. */
+function damagedNote(files: readonly string[]): Pick<StoreRestoreResult, 'damaged'> {
+  if (files.length === 0) return {};
+  return {
+    damaged: {
+      files,
+      next: 'These replaced files were damaged and are kept byte for byte; no backup id brings them back. To read what is left in one, copy it to another folder, with its -wal beside the copy as <copy>-wal, and run `sqlite3 <copy> .recover`.',
+    },
+  };
 }
 
 /** Placeholder verification of a docs-only backup: there is no store file to check. */
@@ -687,13 +776,13 @@ const DOCS_ONLY_VERIFICATION: StoreRestoreVerification = {
  * Restore a docs-only backup (T13704 LOW c): the docs bytes alone, with the
  * same busy refusal, safety copy and verification as a store restore.
  */
-function restoreDocsOnly(
+async function restoreDocsOnly(
   opts: StoreRestoreOptions,
   source: StoreRestoreSource,
   target: string,
   backupId: string,
   captureWarnings: string[],
-): StoreRestoreResult {
+): Promise<StoreRestoreResult> {
   const base = {
     scope: 'project' as const,
     target,
@@ -717,9 +806,9 @@ function restoreDocsOnly(
   const cleoDir = dirname(target);
   const sqliteDir = join(cleoDir, 'backups', 'sqlite');
   const now = opts.now ?? new Date();
-  assertDocsDbsQuiescent(cleoDir);
+  const vouched = opts.assumeStoppedIfUnverifiable === true;
   const keepId = preRestoreId(now);
-  const docsKept = keepLiveDocs(cleoDir, sqliteDir, keepId);
+  const docsKept = await keepLiveDocs(cleoDir, sqliteDir, keepId, vouched);
   if (docsKept) {
     writePreRestoreMeta(
       sqliteDir,
@@ -729,7 +818,9 @@ function restoreDocsOnly(
       'the live docs bytes replaced by a restore (T13708)',
     );
   }
-  const docsBytes = restoreDocsBytes(cleoDir, sqliteDir, backupId);
+  const docsBytes = await restoreDocsBytes(cleoDir, sqliteDir, backupId, (file) =>
+    assertDocsDbFree(file, vouched),
+  );
   const warnings = [
     ...captureWarnings,
     ...(docsBytes?.failed.map((f) => `docs bytes not restored: ${f}`) ?? []),
@@ -739,29 +830,28 @@ function restoreDocsOnly(
     dryRun: false,
     restored:
       docsBytes !== null && (docsBytes.dbsRestored.length > 0 || docsBytes.filesRestored > 0),
-    undo: docsKept ? `cleo restore backup --id ${keepId}` : null,
+    undo: docsKept?.undoable ? `cleo restore backup --id ${keepId}` : null,
+    ...damagedNote(docsKept?.damaged ?? []),
     ...(docsBytes !== null ? { docsBytes } : {}),
     ...(warnings.length > 0 ? { partial: true, warnings } : {}),
   };
 }
 
 /**
- * Refuse while another connection holds a live docs database open: the
+ * Refuse while another connection holds the live docs database `file`: the
  * restore replaces it, and that connection would keep writing to the old one.
+ * The same questions as for the store: the operating system, then SQLite's
+ * locks when a copy of the file can take them, so damage is not read as use.
  */
-function assertDocsDbsQuiescent(cleoDir: string): void {
-  const busy = docsDbsOpenElsewhere(cleoDir);
-  if (busy.length > 0) refuseBusyDocs(busy.join(', '));
-}
-
-/** The refusal for docs databases that another process holds. */
-function refuseBusyDocs(busy: string): never {
-  // @sync-invariant none:local-only another connection holds a docs database open; nothing is written
+async function assertDocsDbFree(file: string, vouched: boolean): Promise<void> {
+  await assertQuiescent(file, vouched, 'project');
+  if (!(await lockProbeWorks((s) => file + s)) || !storeOpenElsewhere(file)) return;
+  // @sync-invariant none:local-only another connection holds a docs database open; it is not replaced
   throw restoreError(
     ExitCode.LOCK_TIMEOUT,
     'E_RESTORE_STORE_BUSY',
-    `another process has ${busy} open; it would keep writing to the replaced file`,
-    'stop every cleo process (sessions, daemons, Studio), then run it again',
+    `another process that is not visible to this user holds a lock on ${file}`,
+    'stop the program of the other user or container that has it open, then run it again.',
   );
 }
 
@@ -827,7 +917,7 @@ export async function restoreStoreSnapshot(opts: StoreRestoreOptions): Promise<S
       };
     }
     if (undo) {
-      const result = restoreDocsOnly(opts, source, target, id, captureWarnings);
+      const result = await restoreDocsOnly(opts, source, target, id, captureWarnings);
       return opts.dryRun === true
         ? { ...result, ...(await dryRunRefusal(opts, scope, null, docsDbPaths(cleoDir))) }
         : result;
@@ -886,11 +976,8 @@ export async function restoreStoreSnapshot(opts: StoreRestoreOptions): Promise<S
       scope === 'project' && source.backupId !== null && hasDocsBytes(sqliteDir, source.backupId)
         ? source.backupId
         : null;
-    let docsKept = false;
-    if (docsFrom !== null) {
-      assertDocsDbsQuiescent(cleoDir);
-      docsKept = keepLiveDocs(cleoDir, sqliteDir, keepId);
-    }
+    const docsKept =
+      docsFrom !== null ? await keepLiveDocs(cleoDir, sqliteDir, keepId, vouched) : null;
     const { FIRST_OPEN_LOCK_SUFFIX } = await import('./sqlite.js');
     const placed = await withLock(
       `${target}${FIRST_OPEN_LOCK_SUFFIX}`,
@@ -936,7 +1023,12 @@ export async function restoreStoreSnapshot(opts: StoreRestoreOptions): Promise<S
       { target, source: source.path, kept: placed.kept?.path ?? null, tasks: after.tasks },
       `${scope} store restored from a snapshot (T13240)`,
     );
-    const docsBytes = docsFrom !== null ? restoreDocsBytes(cleoDir, sqliteDir, docsFrom) : null;
+    const docsBytes =
+      docsFrom !== null
+        ? await restoreDocsBytes(cleoDir, sqliteDir, docsFrom, (file) =>
+            assertDocsDbFree(file, vouched),
+          )
+        : null;
     const warnings = [
       ...captureWarnings,
       ...(docsBytes?.failed.map((f) => `docs bytes not restored: ${f}`) ?? []),
@@ -955,9 +1047,10 @@ export async function restoreStoreSnapshot(opts: StoreRestoreOptions): Promise<S
       removedSidecars: placed.removed,
       undo: placed.kept
         ? `cleo restore backup${scope === 'global' ? ' --scope global' : ''} --id ${placed.kept.backupId}`
-        : docsKept
+        : docsKept?.undoable
           ? `cleo restore backup --id ${keepId}`
           : null,
+      ...damagedNote(docsKept?.damaged ?? []),
       ...(docsBytes !== null ? { docsBytes } : {}),
       ...(warnings.length > 0 ? { partial: true, warnings } : {}),
     };

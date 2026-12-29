@@ -52,7 +52,6 @@ import { getLogger } from '../logger.js';
 import { type BackupSidecar, isBackupSidecar } from './backup-sidecar.js';
 import { withLockSync } from './lock.js';
 import { integrityCheck, vacuumSnapshot } from './portable-bundle-scan.js';
-import { storeOpenElsewhere } from './writer-lease.js';
 
 /** Label of the per-backup sidecar listing the docs bytes it references (`<label>.<backupId>`). */
 export const DOCS_BYTES_SIDECAR_LABEL = 'docs-bytes.json';
@@ -309,34 +308,25 @@ export function hasDocsBytes(backupDir: string, backupId: string): boolean {
 }
 
 /**
- * The live docs databases another connection holds open (a restore over
- * them would be lost to that connection's writes).
- *
- * @param cleoDir - The project's `.cleo/` directory.
- * @returns Absolute paths of the busy databases.
- */
-export function docsDbsOpenElsewhere(cleoDir: string): string[] {
-  return docsDbPaths(cleoDir).filter((p) => storeOpenElsewhere(p));
-}
-
-/**
  * Restore the docs byte surfaces of backup `backupId` into `cleoDir`, placing
  * only verified bytes (T13708, T13709). Each database snapshot must match its
  * recorded sha256 and pass `integrity_check` on the staged copy, and its live
- * file must not be open elsewhere; each pool file must hash to its recorded
+ * file must pass `assertFree`; each pool file must hash to its recorded
  * sha256. Failures are listed in `failed`, and `complete` is `false` when
  * there are any.
  *
  * @param cleoDir - The project's `.cleo/` directory.
  * @param backupDir - `.cleo/backups/sqlite`.
  * @param backupId - The backup to restore from.
+ * @param assertFree - Throws when a live database must not be replaced now.
  * @returns What was placed and what failed, or `null` when the backup holds no docs bytes.
  */
-export function restoreDocsBytes(
+export async function restoreDocsBytes(
   cleoDir: string,
   backupDir: string,
   backupId: string,
-): StoreRestoreDocsBytes | null {
+  assertFree: (file: string) => Promise<void>,
+): Promise<StoreRestoreDocsBytes | null> {
   const sidecarPath = join(backupDir, `${DOCS_BYTES_SIDECAR_LABEL}.${backupId}`);
   if (!existsSync(sidecarPath)) return null;
   const sidecar = readSidecarFile(sidecarPath);
@@ -371,8 +361,7 @@ export function restoreDocsBytes(
       const integrity = integrityCheck(staged);
       // @sync-invariant none:local-only caught below and listed; a local backup/restore file, no synced row
       if (integrity !== 'ok') throw new Error(`integrity_check: ${integrity}`);
-      // @sync-invariant none:local-only caught below and listed; a local backup/restore file, no synced row
-      if (storeOpenElsewhere(dest)) throw new Error('open in another process');
+      await assertFree(dest);
       for (const suffix of DB_SIDECARS) rmSync(`${dest}${suffix}`, { force: true });
       renameSync(staged, dest);
       dbsRestored.push(db.path);
@@ -422,14 +411,16 @@ export function restoreDocsBytes(
 }
 
 /**
- * Labels of the docs databases that exist live under `cleoDir`: a safety
- * copy of them must hold each of these before anything replaces them.
+ * The docs databases that exist live under `cleoDir`: a safety copy must
+ * hold each of these before anything replaces them.
  *
  * @param cleoDir - The project's `.cleo/` directory.
- * @returns The live database labels (`blobs.manifest.db`, `attachments.index.db`).
+ * @returns Their labels (`blobs.manifest.db`, `attachments.index.db`) and absolute paths.
  */
-export function liveDocsDbLabels(cleoDir: string): string[] {
-  return DOCS_DBS.filter((db) => existsSync(join(cleoDir, db.path))).map((db) => db.label);
+export function liveDocsDbs(cleoDir: string): { label: string; file: string }[] {
+  return DOCS_DBS.map((db) => ({ label: db.label, file: join(cleoDir, db.path) })).filter((db) =>
+    existsSync(db.file),
+  );
 }
 
 /**

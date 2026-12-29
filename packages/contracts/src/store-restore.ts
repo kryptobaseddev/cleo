@@ -72,6 +72,11 @@ export interface StoreRestoreResult {
   /** How to undo the restore (`null` on a dry run, or when nothing was replaced). */
   readonly undo: string | null;
   /**
+   * Replaced files that were damaged, kept byte for byte, and what can be done
+   * with them: `undo` does not bring them back (T16488). Absent when none was.
+   */
+  readonly damaged?: { readonly files: readonly string[]; readonly next: string };
+  /**
    * The docs byte surfaces restored with the store (`--id` of a backup that
    * captured them, T13708). Absent otherwise.
    */

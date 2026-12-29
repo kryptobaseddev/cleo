@@ -11,9 +11,12 @@
  * @task T13708
  * @task T13709
  * @task T13710
+ * @task T16488
  */
 
+import { type ChildProcess, spawn } from 'node:child_process';
 import { createHash } from 'node:crypto';
+import { once } from 'node:events';
 import {
   existsSync,
   mkdirSync,
@@ -29,6 +32,7 @@ import { DatabaseSync } from 'node:sqlite';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { createBackup, restoreBackupById } from '../../system/backup.js';
 import { docsBytePoolDir } from '../docs-bytes-backup.js';
+import * as openDb from '../open-cleo-db.js';
 import { restoreStoreSnapshot } from '../restore-store.js';
 import { resetDbState } from '../sqlite.js';
 import { createTestDb, type TestDbEnv } from './test-db-helper.js';
@@ -400,28 +404,6 @@ describe('review hardening (#2253)', () => {
     );
   });
 
-  it('aborts before any swap when a live docs database cannot be kept', async () => {
-    seedDocs('# keep\n');
-    const id = await backupAt(1);
-    // A live index.db whose b-tree pages are corrupt: it opens and locks,
-    // but its snapshot fails (VACUUM INTO or integrity_check).
-    const index = join(cleoDir, 'attachments', 'index.db');
-    for (const suffix of ['', '-wal', '-shm']) rmSync(`${index}${suffix}`, { force: true });
-    const db = new DatabaseSync(index);
-    db.exec('PRAGMA journal_mode = DELETE; CREATE TABLE t (v TEXT);');
-    const insert = db.prepare('INSERT INTO t (v) VALUES (?)');
-    for (let i = 0; i < 200; i++) insert.run(`row ${i} ${'x'.repeat(100)}`);
-    db.close();
-    const bytes = readFileSync(index);
-    for (let off = 4096; off < bytes.length; off += 4096) bytes.fill(0xa5, off + 8, off + 200);
-    writeFileSync(index, bytes);
-    const liveStore = readFileSync(join(cleoDir, 'cleo.db'));
-
-    await expect(restoreId(id)).rejects.toThrow(/E_RESTORE_KEEP_FAILED/);
-    expect(readFileSync(index).equals(bytes)).toBe(true);
-    expect(readFileSync(join(cleoDir, 'cleo.db')).equals(liveStore)).toBe(true);
-  });
-
   it('a backup whose meta records docs bytes but whose sidecar is gone restores as partial', async () => {
     seedDocs('# meta\n');
     const id = await backupAt(1);
@@ -550,5 +532,116 @@ describe('review hardening (#2253)', () => {
     expect(undone.store?.docsBytes?.complete).toBe(true);
     expect(existsSync(join(cleoDir, 'blobs', 'blobs', liveOnly))).toBe(true);
     expect(dbValues('blobs/manifest.db')).toEqual(['manifest:# in the backup\n', 'live row']);
+  });
+});
+
+describe('a damaged live docs database (T16488)', () => {
+  let index: string;
+  let id: string;
+  let holder: ChildProcess | undefined;
+
+  const filesOf = (name: (suffix: string) => string) =>
+    ['', '-wal', '-shm', '-journal'].map((s) =>
+      existsSync(name(s)) ? readFileSync(name(s)).toString('base64') : null,
+    );
+  const live = () => filesOf((s) => `${index}${s}`);
+  const keptFiles = () => readdirSync(backupDir).filter((f) => f.includes('.pre-restore-'));
+  const restore = (dryRun = false) =>
+    restoreStoreSnapshot({ projectRoot: env.tempDir, cwd: env.tempDir, backupId: id, dryRun });
+
+  beforeEach(async () => {
+    seedDocs('# in the backup\n');
+    id = await backupAt(1);
+    resetDbState();
+    index = join(cleoDir, 'attachments', 'index.db');
+    for (const suffix of ['', '-wal', '-shm']) rmSync(`${index}${suffix}`, { force: true });
+    const db = new DatabaseSync(index);
+    db.exec('PRAGMA journal_mode = DELETE; CREATE TABLE t (v TEXT);');
+    const insert = db.prepare('INSERT INTO t (v) VALUES (?)');
+    for (let i = 0; i < 200; i++) insert.run(`row ${i} ${'x'.repeat(100)}`);
+    db.close();
+  });
+  afterEach(async () => {
+    vi.restoreAllMocks();
+    if (holder) {
+      const exited = once(holder, 'exit');
+      holder.kill('SIGKILL');
+      await exited;
+      holder = undefined;
+    }
+  });
+
+  /** With its header destroyed it opens for nobody; with its pages destroyed it still locks. */
+  function damage(part: 'header' | 'pages'): void {
+    const bytes = readFileSync(index);
+    if (part === 'header') bytes.fill(0x42, 0, 100);
+    else for (let off = 4096; off < bytes.length; off += 4096) bytes.fill(0xa5, off + 8, off + 200);
+    writeFileSync(index, bytes);
+    // SQLite removes this file when it closes the database: the keep must come first.
+    writeFileSync(`${index}-wal`, 'left over');
+  }
+
+  it.each([
+    'header',
+    'pages',
+  ] as const)('its %s destroyed, held by nobody: restored, and its files are kept byte for byte and named', async (part) => {
+    damage(part);
+    const before = live();
+    expect((await restore(true)).blocked).toBeUndefined();
+    expect(live()).toEqual(before);
+
+    const result = await restore();
+    expect(result.restored).toBe(true);
+    expect(result.partial).toBeUndefined();
+    expect(dbValues('attachments/index.db')).toEqual(['index:# in the backup\n']);
+    const keepId = String(result.kept?.backupId);
+    expect(filesOf((s) => join(backupDir, `attachments.index.db${s}.${keepId}`))).toEqual(before);
+    expect(result.damaged?.files).toEqual(
+      ['', '-wal'].map((s) => join(backupDir, `attachments.index.db${s}.${keepId}`)),
+    );
+    // The sound one is a verified capture, and only that is brought back by --id.
+    expect(sidecarOf(keepId).dbs.map((d) => d.label)).toEqual(['blobs.manifest.db']);
+  });
+
+  it.each([
+    'header',
+    'pages',
+  ] as const)('its %s destroyed, held by a process: refused with its program and pid, nothing changed', async (part) => {
+    const child = spawn(
+      process.execPath,
+      [
+        '-e',
+        `require('node:fs').openSync(process.argv[1], 'r+');
+           process.stdout.write('ready\\n');
+           setInterval(() => {}, 1000);`,
+        index,
+      ],
+      { stdio: ['ignore', 'pipe', 'inherit'] },
+    );
+    holder = child;
+    await once(child.stdout, 'data');
+    damage(part);
+    const before = live();
+    const named = new RegExp(`E_RESTORE_STORE_BUSY.*index\\.db.*pid ${child.pid} \\(.*node`);
+    expect((await restore(true)).blocked?.reason).toMatch(named);
+    await expect(restore()).rejects.toThrow(named);
+    expect(live()).toEqual(before);
+    expect(keptFiles()).toEqual([]);
+  });
+
+  it('when its files cannot be copied, nothing is replaced and no partial copy stays', async () => {
+    damage('header');
+    const before = live();
+    const store = readFileSync(join(cleoDir, 'cleo.db'));
+    const copy = openDb.copyRepairOriginals;
+    vi.spyOn(openDb, 'copyRepairOriginals').mockImplementation((from, to, sidecars) => {
+      if (!to.includes('attachments.index.db.pre-restore-')) return copy(from, to, sidecars);
+      writeFileSync(to, 'half');
+      throw new Error('copy failed');
+    });
+    await expect(restore()).rejects.toThrow(/E_RESTORE_KEEP_FAILED.*copy failed/);
+    expect(live()).toEqual(before);
+    expect(readFileSync(join(cleoDir, 'cleo.db')).equals(store)).toBe(true);
+    expect(keptFiles()).toEqual([]);
   });
 });
