@@ -22,6 +22,7 @@ import {
   readdirSync,
   readFileSync,
   realpathSync,
+  renameSync,
   statSync,
   writeFileSync,
 } from 'node:fs';
@@ -1459,6 +1460,37 @@ async function verifyPackedRuntimeInScope(app, root, env, deadlineAt) {
         receipt.health = 'verified-scoped-counts-partial-realms';
       }
     }
+    // Simulate npm replacing this disposable installation while sirv has the old paths.
+    const bundle = dirname(entry);
+    const request = (path) =>
+      fetch(`http://127.0.0.1:${port}${path}`, { signal: AbortSignal.timeout(5000) });
+    async function whileMissing(file, path) {
+      const parked = file + '.' + randomUUID();
+      renameSync(file, parked);
+      try {
+        const response = await request(path);
+        assert.equal(response.status, 503);
+        assert.equal(response.headers.get('cache-control'), 'no-store');
+        assert.equal(await response.text(), 'CLEO was updated, restart Studio');
+      } finally {
+        renameSync(parked, file);
+      }
+    }
+    for (const [folder, extension] of [
+      ['entry', '.js'],
+      ['assets', '.css'],
+    ]) {
+      const prefix = '/_app/immutable/' + folder + '/';
+      const name = readdirSync(join(bundle, 'client', prefix)).find((f) => f.endsWith(extension));
+      assert.ok(name);
+      const url = prefix + name;
+      const file = join(bundle, 'client', url);
+      await whileMissing(file, url);
+      const restored = await request(url);
+      assert.equal(restored.status, 200);
+      assert.deepEqual(Buffer.from(await restored.arrayBuffer()), readFileSync(file));
+    }
+    await whileMissing(join(bundle, 'handler.js'), '/api/health');
     receipt.studio = 'verified-canonical-task-readback';
   } catch (error) {
     receipt.studio = 'failed';

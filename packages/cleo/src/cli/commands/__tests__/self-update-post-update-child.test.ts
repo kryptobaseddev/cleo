@@ -21,6 +21,8 @@ import { beforeEach, describe, expect, it, vi } from 'vitest';
 const mockRunUpgrade = vi.fn();
 const mockCheckStorageMigration = vi.fn();
 const mockSpawn = vi.fn();
+const mockWebStatus = vi.hoisted(() => vi.fn());
+vi.mock('../../web-subsystem.js', () => ({ getWebStatus: mockWebStatus }));
 const npmCalls: string[][] = [];
 const cleoHome = mkdtempSync(join(tmpdir(), 'self-update-child-'));
 
@@ -73,6 +75,7 @@ async function run(argv: string[]): Promise<void> {
 }
 
 beforeEach(() => {
+  mockWebStatus.mockReset().mockResolvedValue({ running: false });
   mockRunUpgrade.mockReset();
   mockCheckStorageMigration.mockReset();
   mockCheckStorageMigration.mockReturnValue({
@@ -118,6 +121,18 @@ describe('cleo self-update after installing a new version (T13489)', () => {
       '--no-check-projects',
       '--json',
     ]);
+  });
+
+  it('names the managed Studio and preserves its bind address in restart instructions', async () => {
+    mockWebStatus.mockResolvedValue({ running: true, pid: 123, host: '127.0.0.1', port: 59139 });
+    await run(['--version', '2026.10.7', '--json']);
+    expect(cliOutput).toHaveBeenCalledWith(
+      expect.objectContaining({
+        updated: true,
+        studio: { pid: 123, restart: 'cleo web restart --host 127.0.0.1 --port 59139' },
+      }),
+      expect.objectContaining({ command: 'self-update' }),
+    );
   });
 
   it('forwards --no-auto-upgrade to the installed CLI', async () => {
