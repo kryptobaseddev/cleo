@@ -378,6 +378,68 @@ describe('T14367 — folded sub-minute gates still fail the required CI aggregat
   });
 });
 
+describe('T15656 — a red, skipped or missing Continuity Gate blocks the required CI aggregate', () => {
+  const { jobs } = parseYaml(ci);
+  const gate = jobs['continuity-gate'];
+  const command = 'node scripts/lead-recovery-rehearsal.mjs --synthetic';
+
+  it('is a job of its own on the shared build', () => {
+    expect(gate.name).toBe('Continuity Gate');
+    expect(gate.needs).toEqual(['changes', 'build']);
+    expect(gate['timeout-minutes']).toBe(20);
+    expect(gate['continue-on-error']).toBeUndefined();
+    const at = (text) => gate.steps.findIndex((step) => step.run?.includes(text));
+    expect(at('build-output.tgz')).toBeGreaterThan(-1);
+    expect(at('pnpm install --frozen-lockfile')).toBeGreaterThan(at('build-output.tgz'));
+    expect(gate.steps.at(-1).run).toBe(command);
+    expect(gate.steps.at(-1).if).toBeUndefined();
+    expect(gate.steps.at(-1)['continue-on-error']).toBeUndefined();
+    expect(ci.split(command)).toHaveLength(2);
+  });
+
+  const code = { code: 'true', scripts: 'false', version_only: 'false', draft: 'false' };
+  const docs = { ...code, code: 'false' };
+  it.each([
+    ['success on code', 'success', code, 0],
+    ['failure', 'failure', code, 1],
+    ['cancelled', 'cancelled', code, 1],
+    ['skipped on code', 'skipped', code, 1],
+    ['skipped on scripts', 'skipped', { ...docs, scripts: 'true' }, 1],
+    ['skipped without a reason', 'skipped', {}, 1],
+    ['missing', undefined, code, 1],
+    ['skipped on docs only', 'skipped', docs, 0],
+    ['skipped on a version bump', 'skipped', { ...code, version_only: 'true' }, 0],
+    ['skipped on a draft', 'skipped', { ...code, draft: 'true' }, 0],
+  ])('aggregate: %s', (_what, result, outputs, expected) => {
+    const root = mkdtempSync(path.join(tmpdir(), 'continuity-aggregate-'));
+    try {
+      const needs = Object.fromEntries(jobs.ci.needs.map((name) => [name, { result: 'success' }]));
+      expect(needs).toHaveProperty('continuity-gate');
+      needs.changes.outputs = outputs;
+      if (result) needs['continuity-gate'].result = result;
+      else delete needs['continuity-gate'];
+      const aggregate = jobs.ci.steps.find((step) => step.env?.NEEDS_JSON);
+      const run = spawnSync('bash', ['-e', '-o', 'pipefail', '-c', aggregate.run], {
+        encoding: 'utf8',
+        timeout: 10_000,
+        env: {
+          PATH: process.env.PATH,
+          RESULTS: Object.values(needs)
+            .map((entry) => entry.result)
+            .join(','),
+          NEEDS_JSON: JSON.stringify(needs),
+          ADVISORY_RESULT: 'success',
+          GITHUB_STEP_SUMMARY: path.join(root, 'summary'),
+        },
+      });
+      expect(run.status, run.stdout + run.stderr).toBe(expected);
+      if (expected !== 0) expect(run.stdout).toContain('continuity-gate');
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+});
+
 describe('gh#1403 — the helper reads blocks, not the whole file', () => {
   it('returns empty for a job that does not exist', () => {
     // A block reader that silently returns the whole file would make every

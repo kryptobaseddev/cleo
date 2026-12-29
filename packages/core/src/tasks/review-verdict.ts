@@ -34,6 +34,7 @@
 import { execFileSync } from 'node:child_process';
 import { createHash, randomUUID, timingSafeEqual } from 'node:crypto';
 import { readFileSync } from 'node:fs';
+import type { DatabaseSync } from 'node:sqlite';
 import type {
   AcRow,
   DataAccessor,
@@ -1155,7 +1156,14 @@ export async function resolveReviewer(
   const { ensureAgentSession, resolveBoundSession } = await import('../store/session-store.js');
   // T14269: an agent in a shared harness session reviews as its own session.
   const { resolveTerminalKeys } = await import('../sessions/terminal-identity.js');
-  await ensureAgentSession(projectRoot, resolveTerminalKeys({ env }), env);
+  await ensureAgentSession(
+    projectRoot,
+    resolveTerminalKeys({ env }),
+    env,
+    undefined,
+    'record a verdict without the reviewer’s own CLEO session',
+    true,
+  );
   const bound = await resolveBoundSession(projectRoot, env);
   if (bound === null) {
     // @sync-invariant none:local-only the reviewer's own session binding is local; nothing is written without it
@@ -1836,6 +1844,48 @@ export function judgeReviewVerdicts(
     }
   }
   return { headSha, met, gaps, ...(carried.length > 0 ? { carried } : {}) };
+}
+
+/**
+ * The unanswered unmet verdicts on these PR heads, one row per PR and task (T16207). Local
+ * reads only, so a verdict that a push of main carried over is not among them.
+ *
+ * @param projectRoot - Project root.
+ * @param db - The same project's connection.
+ * @param heads - Open PRs with their live head.
+ * @returns The rows by PR and task, each with its criteria.
+ * @task T16207
+ */
+export async function unmetVerdictsOn(
+  projectRoot: string,
+  db: Pick<DatabaseSync, 'prepare'>,
+  heads: readonly { number: number; headRefOid: string }[],
+): Promise<{ pr: number; task: string; acs: string[] }[]> {
+  // Few tasks have an unmet verdict on a live head, so only those are judged.
+  const found = db
+    .prepare(
+      `WITH verdicts AS MATERIALIZED (
+          SELECT task_id, CASE WHEN json_valid(details_json) THEN details_json END AS detail
+          FROM tasks_audit_log WHERE action = ?)
+        SELECT DISTINCT task_id AS task, json_extract(open.value, '$.number') AS pr,
+          json_extract(open.value, '$.headRefOid') AS head
+        FROM verdicts JOIN json_each(?) AS open
+          ON json_extract(detail, '$.prNumber') = json_extract(open.value, '$.number')
+          AND json_extract(detail, '$.headSha') = json_extract(open.value, '$.headRefOid')
+        WHERE json_extract(detail, '$.verdict') = 'unmet' ORDER BY 2, 1`,
+    )
+    .all(REVIEW_VERDICT_ACTION, JSON.stringify(heads));
+  const rows: { pr: number; task: string; acs: string[] }[] = [];
+  for (const { task, pr, head } of found) {
+    if (typeof task !== 'string' || typeof pr !== 'number' || typeof head !== 'string') continue;
+    const texts = await currentAcTexts(projectRoot, task);
+    const verdicts = await reviewVerdictsFor(projectRoot, task, pr);
+    const acs = judgeReviewVerdicts(verdicts, [...texts.keys()], head, texts).gaps.flatMap(
+      ({ ac, kind }) => (kind === 'unmet' ? [ac] : []),
+    );
+    if (acs.length) rows.push({ pr, task, acs });
+  }
+  return rows;
 }
 
 /**

@@ -537,7 +537,8 @@ function _resolveProjectByCwdFromNexus(cwd?: string): string | null {
   try {
     const cleoHome = getCleoHome();
     const globalDbPath = join(cleoHome, 'cleo.db');
-    if (!existsSync(globalDbPath)) return null;
+    // SQLite would delete the WAL beside an emptied store on opening it (T15933).
+    if (!statSync(globalDbPath, { throwIfNoEntry: false })?.size) return null;
 
     const start = resolve(cwd ?? process.cwd());
     let current = start;

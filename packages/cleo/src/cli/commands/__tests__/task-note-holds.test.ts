@@ -1,0 +1,1285 @@
+/**
+ * A STOP or HOLD in a task note stays in the next lead's view until it is retired
+ * (T15688, T15717). Real commands, dispatcher, store and readers with a stubbed GitHub runner
+ * and a real AgentMBX process.
+ *
+ * @task T15688
+ * @task T15717
+ */
+import { readFileSync, writeFileSync } from 'node:fs';
+import { join } from 'node:path';
+import type { SessionOps } from '@cleocode/contracts/operations/session.js';
+import type { ResumeLeadView, ResumeProjectAnchors } from '@cleocode/contracts/resume.js';
+import * as mergeTrain from '@cleocode/core/tasks/merge-train.js';
+import { formatProjectManifest } from '@cleocode/paths';
+import { createGatewayHandler } from '@cleocode/runtime/gateway/dispatch';
+import { callTool } from '@cleocode/runtime/gateway/mcp';
+import { runCommand } from 'citty';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import {
+  bindTestSession,
+  createTestDb,
+  seedTasks,
+  type TestDbEnv,
+} from '../../../../../core/src/store/__tests__/test-db-helper.js';
+import { captureSessionHolds } from '../../../../../core/src/store/lead-directives.js';
+import { linkTaskPr } from '../../../../../core/src/tasks/pr-link.js';
+import { resetCliDispatcher } from '../../../dispatch/adapters/cli.js';
+import { SessionHandler } from '../../../dispatch/domains/session.js';
+import { cliOutput } from '../../renderers/index.js';
+import { briefingCommand } from '../briefing.js';
+import { resumeCommand } from '../resume.js';
+import { sessionCommand } from '../session.js';
+import { updateCommand } from '../update.js';
+
+vi.mock('../../renderers/index.js', async (original) => ({
+  ...(await original<typeof import('../../renderers/index.js')>()),
+  cliOutput: vi.fn(),
+  cliError: vi.fn(),
+  humanInfo: vi.fn(),
+  humanWarn: vi.fn(),
+}));
+
+const LEAD = 'ses_20261226000000_lead00';
+const WORKERS = ['ses_20261226000001_worka0', 'ses_20261226000002_workb0'] as const;
+const STOP = 'STOP: no transfer until the owner has checked the export';
+const HOLD = 'HOLD: do not merge before the schema review';
+const ACTION = 'Write the release notes';
+const projectId = 'task-note-holds';
+const HEAD = 'a3'.repeat(20);
+let env: TestDbEnv;
+
+async function cli(command: Parameters<typeof runCommand>[0], ...rawArgs: string[]) {
+  vi.mocked(cliOutput).mockClear();
+  await runCommand(command, { rawArgs });
+  return vi.mocked(cliOutput).mock.calls.at(-1)?.[0];
+}
+const note = (task: string, text: string) => cli(updateCommand, task, '--note', text);
+const save = (task: string, text = ACTION, ...more: string[]) =>
+  cli(updateCommand, task, '--checkpoint-pr', '317', '--note', text, ...more);
+const retire = (id: string, reason = 'The review is done') =>
+  cli(sessionCommand, 'directive', 'retire', id, '--reason', reason);
+type Anchors = { resume: { projectAnchors: ResumeProjectAnchors } };
+const surfaces = {
+  board: () => cli(sessionCommand, 'board', '--lead', '--no-mbx'),
+  briefing: async () => ((await cli(briefingCommand)) as Anchors).resume.projectAnchors,
+  resume: () => cli(resumeCommand, '--no-mbx', '--no-prs'),
+};
+const names = ['board', 'briefing', 'resume'] as const;
+
+/** Every surface shows these texts in full and calls nothing verified. */
+const expectShown = (...texts: string[]) => expectShownOn(names, ...texts);
+async function expectShownOn(on: readonly (typeof names)[number][], ...texts: string[]) {
+  for (const name of on) {
+    const view = JSON.stringify(await surfaces[name]());
+    for (const text of texts) expect(view, name).toContain(text);
+    expect(view, name).not.toContain('"handoffState":"current"');
+    expect(view, name).not.toContain('"status":"checked"');
+  }
+}
+const actAs = (session: string, harness: string) => {
+  vi.stubEnv('CLEO_SESSION_ID', session);
+  vi.stubEnv('CLAUDE_CODE_SESSION_ID', harness);
+};
+const asLead = () => actAs(LEAD, 'harness-lead');
+const asWorker = (index: 0 | 1) => actAs(WORKERS[index], `harness-worker-${index}`);
+
+/** Declare the roots. Only the continuation takes a checkpoint. */
+const declareContinuation = (id: string, source = 'T002', rootTaskIds = ['T001', 'T002', 'T005']) =>
+  writeFileSync(
+    join(env.cleoDir, 'project.json'),
+    formatProjectManifest({
+      schemaVersion: 1,
+      id: projectId,
+      name: 'Holds fixture',
+      resumeAnchors: {
+        schemaVersion: 1,
+        projectId,
+        rootTaskIds,
+        continuation: { kind: 'task', id },
+        source: { kind: 'task', id: source },
+      },
+    }),
+  );
+
+beforeEach(async () => {
+  vi.clearAllMocks();
+  env = await createTestDb();
+  vi.stubEnv('CLEO_DIR', env.cleoDir);
+  vi.stubEnv('CLEO_PROJECT_ROOT', env.tempDir);
+  vi.stubEnv('CLEO_ROOT', env.tempDir);
+  vi.stubEnv('CLEO_IDENTITY_SEED', 'ab'.repeat(32));
+  vi.stubEnv('CLEO_AGENT_ID', undefined);
+  vi.stubEnv('CLEO_AGENT_ROLE', undefined);
+  const nodes = [{ number: 317, headRefOid: HEAD }];
+  const pullRequests = { totalCount: 1, pageInfo: { hasNextPage: false }, nodes };
+  vi.spyOn(mergeTrain, 'runMergeTrainGh').mockResolvedValue(
+    JSON.stringify({ data: { repository: { id: 'repo', pullRequests } } }),
+  );
+  resetCliDispatcher();
+  vi.spyOn(process, 'exit').mockImplementation((code) => {
+    throw new Error(`process.exit(${code})`);
+  });
+  declareContinuation('T001');
+  writeFileSync(join(env.cleoDir, 'project-info.json'), JSON.stringify({ projectId }));
+  // AgentMBX names the lead's harness session.
+  const state = {
+    key: projectId,
+    epoch: 1,
+    state: 'live',
+    evidence: null,
+    head: {
+      agent: 'the-lead',
+      host: 'box',
+      kind: 'owner',
+      authority: 'owner',
+      exp: '2099-01-01T00:00:00.000Z',
+    },
+    liveness: {
+      scope: 'native',
+      state: 'active',
+      authoritative: true,
+      heartbeat_age_s: 1,
+      stale_after_s: 600,
+      session: { cli: 'claude', session_id: 'harness-lead' },
+    },
+  };
+  const binary = join(env.tempDir, 'agentmbx');
+  writeFileSync(
+    binary,
+    `#!/bin/sh\ntest "$1 $2" = 'lead state' || exit 9\necho '${JSON.stringify(state)}'\n`,
+    { mode: 0o700 },
+  );
+  vi.stubEnv('CLEO_AGENTMBX_BIN', binary);
+  vi.stubEnv('CLEO_AGENTMBX_DISABLE', '0');
+  for (const id of [...WORKERS, LEAD]) await bindTestSession(env, id);
+  asLead();
+  await seedTasks(env.accessor, [
+    { id: 'T001', title: 'Continuation' },
+    { id: 'T002', title: 'Queue root' },
+    { id: 'T005', title: 'Third root' },
+    { id: 'T009', title: 'Child task of the PR' },
+  ]);
+  await linkTaskPr(
+    env.tempDir,
+    { taskId: 'T002', prNumber: 317 },
+    { readPr: async () => ({ headSha: HEAD, state: 'OPEN', ciState: 'success' }) },
+  );
+});
+afterEach(async () => {
+  resetCliDispatcher();
+  vi.restoreAllMocks();
+  vi.unstubAllEnvs();
+  await env.cleanup();
+});
+
+// Each command lost these after a different number of notes, so each is its own case.
+describe('without any saved checkpoint', () => {
+  const cases = [
+    ['a HOLD on another root', 'T005', HOLD],
+    ['a STOP on the lead task', 'T001', STOP],
+  ].flatMap(([what, task, text]) =>
+    [0, 1, 5].flatMap((count) => names.map((name) => ({ what, task, text, count, name }))),
+  );
+  it.each(cases)('$name shows $what after $count later notes', async (row) => {
+    const { task = '', text = '', count, name } = row;
+    await note(task, text);
+    for (let i = 0; i < count; i++) await note(task, `Progress ${i}`);
+    await expectShownOn([name], text);
+  });
+});
+
+describe('with a saved checkpoint', () => {
+  it('one on the lead task never hides a HOLD on another root', async () => {
+    await note('T005', HOLD);
+    await note('T005', 'Progress');
+    expect(await save('T001')).not.toHaveProperty('retiredHolds');
+    await expectShown(HOLD);
+    expect(await surfaces.board()).toMatchObject({
+      handoffState: 'partial',
+      standingHolds: { total: 1, check: expect.stringContaining('Not retired') },
+      leadTransfer: { next: expect.stringMatching(/^Check standingHolds first/) },
+    });
+    // The hold is read before the action it may cover.
+    const view = (await surfaces.resume()) as object;
+    expect(view).toMatchObject({ status: 'partial', savedNextAction: ACTION });
+    const keys = Object.keys(view);
+    expect(keys.indexOf('holdsCheck')).toBeLessThan(keys.indexOf('savedNextAction'));
+    expect(keys.indexOf('holds')).toBeLessThan(keys.indexOf('savedNextAction'));
+  });
+
+  it('one on another root retires nothing on the lead task', async () => {
+    await save('T001');
+    await note('T001', STOP);
+    declareContinuation('T005');
+    expect(await save('T005')).not.toHaveProperty('retiredHolds');
+    await expectShown(STOP);
+  });
+
+  it('30 later notes from two workers leave a STOP on every surface', async () => {
+    await save('T001');
+    await note('T002', STOP);
+    for (let i = 0; i < 30; i++) {
+      asWorker(i % 2 ? 1 : 0);
+      await note('T002', `Progress ${i}`);
+    }
+    asLead();
+    await expectShown(STOP);
+  }, 120_000);
+
+  it('thousands of later notes leave a STOP on every surface', async () => {
+    const stamp = '2026-12-26 10:00:00 UTC: ';
+    const later = Array.from(
+      { length: 5000 },
+      (_, i) => `${stamp}Progress ${i} ${'x'.repeat(200)}`,
+    );
+    await seedTasks(env.accessor, [
+      { id: 'T002', title: 'Queue root', notes: later },
+      { id: 'T005', title: 'Third root', notes: [stamp + STOP, ...later] },
+    ]);
+    await save('T001');
+    for (const name of names) {
+      const view = JSON.stringify(await surfaces[name]());
+      expect(Buffer.byteLength(view), name).toBeLessThanOrEqual(
+        name === 'briefing' ? 65_536 : 8192,
+      );
+    }
+    await expectShown(STOP);
+  }, 60_000);
+
+  it("a STOP on the PR's own child task refuses the action", async () => {
+    await linkTaskPr(
+      env.tempDir,
+      { taskId: 'T009', prNumber: 317 },
+      { readPr: async () => ({ headSha: HEAD, state: 'OPEN', ciState: 'success' }) },
+    );
+    await note('T009', STOP);
+    await note('T009', 'Progress');
+    await save('T001', 'Merge PR #317');
+    await expectShown(STOP);
+    expect(await surfaces.board()).toMatchObject({
+      handoffState: 'held',
+      holds: { total: 1, notes: [{ taskId: 'T009', text: STOP }] },
+      handoff: { success: false },
+    });
+  });
+
+  it('a STOP on a task the action names refuses it', async () => {
+    await note('T009', STOP);
+    await save('T001', 'Finish T009');
+    expect(await surfaces.board()).toMatchObject({ handoffState: 'held' });
+    await expectShown(STOP);
+  });
+
+  it('notes that cannot be read make every surface partial and name the task', async () => {
+    await save('T001');
+    const { getNativeTasksDb } = await import('../../../../../core/src/store/sqlite.js');
+    getNativeTasksDb()
+      ?.prepare(`UPDATE tasks_tasks SET notes_json = '["ok", 7]' WHERE id = 'T005'`)
+      .run();
+    expect(await surfaces.board()).toMatchObject({
+      handoffState: 'partial',
+      unreadableNotes: ['T005'],
+    });
+    expect(await surfaces.briefing()).toMatchObject({
+      unreadableNotes: ['T005'],
+      // The briefing withholds the action itself.
+      continuation: {
+        latestNote: { text: expect.stringMatching(/^Saved checkpoint unavailable/) },
+      },
+    });
+    expect(await surfaces.resume()).toMatchObject({
+      // An unreadable root refuses the match altogether.
+      status: 'unconfirmed',
+      statusReason: expect.stringContaining('T005'),
+    });
+  });
+});
+
+describe('a crowded plain briefing (T16129)', () => {
+  const long = (start: string) =>
+    `${start} ${'until the count of the storage room is written down '.repeat(12)}`.slice(0, 480);
+  const LEAD_HOLD = long('STOP: do not merge PR #317 before the owner says so,');
+  const RULE = long('Never merge with --admin,');
+  const READ = 'cleo session directive list';
+
+  it.each(
+    [3, 6, 12, 20, 40].flatMap((others) =>
+      (
+        [
+          [LEAD_HOLD],
+          [LEAD_HOLD, RULE],
+          Array.from({ length: 3 }, (_, i) => long(`STOP: lead ${i},`)),
+        ] as const
+      ).map((own) => ({ others, own, count: own.length })),
+    ),
+  )('keeps $count of the lead before $others long holds of others', async ({ others, own }) => {
+    const roots = Array.from({ length: 6 }, (_, i) => `T10${i}`);
+    await seedTasks(
+      env.accessor,
+      roots.map((id) => ({ id, title: `Root ${id} ${'of the release '.repeat(12)}` })),
+    );
+    declareContinuation('T001', 'T002', ['T001', 'T002', ...roots]);
+    await save('T001');
+    for (const id of roots) await note(id, long('Progress'));
+    for (const id of roots.slice(0, 2)) await note(id, long('HOLD: no transfer,'));
+    // The next action is held.
+    const next = `STOP: ${'wait for the count, '.repeat(8)}then write.`;
+    await note('T001', next);
+    // An ended session with a full handoff, and two offline ones that still hold claims.
+    const at = new Date(Date.now() - 3 * 3_600_000).toISOString();
+    const session = { scope: { type: 'global' as const }, startedAt: at, lastActivity: at };
+    const taskWork = { taskId: null, setAt: null };
+    const steps = ['棚を数える。'.repeat(60), '一覧を書く。'.repeat(60)];
+    await env.accessor.upsertSingleSession({
+      ...session,
+      id: 'ses_20261226000003_ended0',
+      name: 'ended',
+      status: 'ended',
+      endedAt: at,
+      taskWork,
+      handoffJson: JSON.stringify({
+        lastTask: 'T100',
+        tasksCompleted: [],
+        tasksCreated: [],
+        decisionsRecorded: 0,
+        nextSuggested: roots,
+        openBlockers: roots,
+        openBugs: [],
+        note: '倉庫を確認した。'.repeat(60),
+        nextAction: steps[0],
+        continuation: { nextActions: steps, blockers: steps },
+      }),
+    });
+    for (const [i, id] of ['ses_20261226000004_gone00', 'ses_20261226000005_gone10'].entries()) {
+      const offline = { ...session, id, name: id, status: 'active' as const, taskWork };
+      await env.accessor.upsertSingleSession(offline);
+      await env.accessor.claimTask(`T10${i}`, {
+        sessionId: id,
+        agentId: `agent-${i}`,
+        mode: 'acquire',
+      });
+      // A claim counts as activity.
+      await env.accessor.upsertSingleSession(offline);
+    }
+    for (const text of own) await cli(sessionCommand, 'directive', 'add', text, '--task', 'T001');
+    for (let i = 0; i < others; i++)
+      await captureSessionHolds(env.tempDir, `ses_other_${i}`, {
+        note: long(`STOP: worker hold ${i}, leave the labels alone`),
+      });
+    const view = (await cli(briefingCommand)) as Anchors & { _withheldFetch?: object };
+    expect(Buffer.byteLength(JSON.stringify(view))).toBeLessThanOrEqual(8192);
+    expect(view._withheldFetch).toBeDefined();
+    const { directives, continuation } = view.resume.projectAnchors;
+    const shown = directives?.current.map((row) => row.text) ?? [];
+    expect(shown.slice(0, own.length)).toEqual([...own]);
+    const left = others + own.length - shown.length;
+    expect(directives?.omitted).toEqual({
+      holds: left,
+      others: 0,
+      foreign: left,
+      read: READ,
+      warning: `${left} STOP or HOLD did not fit (${left} from other sessions). Run ${READ} before acting.`,
+    });
+    expect(continuation?.latestNote?.text).toContain(next);
+    expect(view.resume).toMatchObject({ next: 'cleo resume' });
+  }, 60_000);
+});
+
+/** T002 has an open child T010 with a child T011, and a closed child T012 with an open child T013. */
+const seedTree = () =>
+  seedTasks(env.accessor, [
+    { id: 'T010', title: 'Open child', parentId: 'T002' },
+    { id: 'T011', title: 'Grandchild', parentId: 'T010' },
+    { id: 'T012', title: 'Closed child', parentId: 'T002', status: 'done' },
+    { id: 'T013', title: 'Open below a closed one', parentId: 'T012' },
+  ]);
+
+describe('below the roots', () => {
+  it.each(['T010', 'T011', 'T013'])('a STOP on %s stands on every surface', async (task) => {
+    await seedTree();
+    asWorker(0);
+    await note(task, STOP);
+    await note(task, 'Progress');
+    asLead();
+    await expectShown(STOP);
+    await save('T001');
+    await note(task, 'More progress');
+    await expectShown(STOP);
+    expect(await surfaces.board()).toMatchObject({
+      handoffState: 'partial',
+      standingHolds: { total: 1, notes: [{ taskId: task, text: STOP }] },
+    });
+    const listed = await cli(sessionCommand, 'directive', 'list');
+    expect(listed).toMatchObject({ directives: [{ id: `${task}#1`, state: 'current' }] });
+    await retire(`${task}#1`);
+    expect(await surfaces.board()).toMatchObject({ handoffState: 'current' });
+  });
+
+  it('a closed task is only counted, until the action names it', async () => {
+    await seedTree();
+    await note('T012', STOP);
+    await save('T001');
+    expect(await surfaces.board()).toMatchObject({
+      handoffState: 'current',
+      outsideHolds: expect.stringMatching(/^1 STOP or HOLD outside/),
+    });
+    await save('T001', 'Follow up on T012');
+    await expectShown(STOP);
+    expect(await surfaces.board()).toMatchObject({ handoffState: 'partial' });
+  });
+
+  it("reads the source task but not the tasks below it, which are nobody's root", async () => {
+    declareContinuation('T001', 'T009');
+    await seedTasks(env.accessor, [{ id: 'T014', title: 'Other work', parentId: 'T009' }]);
+    await save('T001');
+    await note('T014', HOLD);
+    expect(await surfaces.board()).toMatchObject({ handoffState: 'current' });
+    expect(await cli(sessionCommand, 'directive', 'list')).toMatchObject({
+      directives: [],
+      outside: { total: 1, holds: [{ id: 'T014#1' }] },
+    });
+    await note('T009', STOP);
+    expect(await surfaces.board()).toMatchObject({ handoffState: 'held', holds: { total: 1 } });
+  });
+
+  it('counts tasks whose notes cannot be read and names the command', async () => {
+    const ids = Array.from({ length: 9 }, (_, i) => `T02${i}`);
+    await seedTasks(
+      env.accessor,
+      ids.map((id) => ({ id, title: `Child ${id}`, parentId: 'T002' })),
+    );
+    await save('T001');
+    const { getNativeTasksDb } = await import('../../../../../core/src/store/sqlite.js');
+    for (const [i, id] of ids.entries())
+      getNativeTasksDb()
+        ?.prepare('UPDATE tasks_tasks SET notes_json = ? WHERE id = ?')
+        .run(['["ok", 7]', '{"a":1}', 'broken'][i % 3] ?? '', id);
+    const said = 'Notes of 9 task(s) cannot be read: T020, T021, T022, +6 more.';
+    expect(await surfaces.board()).toMatchObject({
+      handoffState: 'partial',
+      unreadableNotes: ['T020', 'T021', 'T022', '+6 more'],
+      leadTransfer: { next: expect.stringContaining(said) },
+    });
+    expect(await surfaces.resume()).toMatchObject({
+      status: 'partial',
+      statusReason: expect.stringContaining(
+        `${said} Holds unknown. All: cleo session directive list`,
+      ),
+    });
+    expect(await surfaces.briefing()).toMatchObject({
+      continuation: { latestNote: { handoffState: 'partial' } },
+    });
+    expect(await cli(sessionCommand, 'directive', 'list')).toMatchObject({ unreadableTasks: ids });
+  });
+
+  it('counts 300 holds on 300 tasks in one entry with one command', async () => {
+    await seedTasks(
+      env.accessor,
+      Array.from({ length: 300 }, (_, i) => ({
+        id: `T${1000 + i}`,
+        title: `Child ${i}`,
+        parentId: 'T002',
+        notes: [`2026-12-26 10:00:00 UTC: STOP: rule ${i}`],
+      })),
+    );
+    await save('T001', ACTION, '--blocker', STOP);
+    for (const name of names) {
+      const view = JSON.stringify(await surfaces[name]());
+      if (name !== 'briefing') expect(Buffer.byteLength(view), name).toBeLessThanOrEqual(8192);
+      expect(view, name).toMatch(name === 'resume' ? /"holdsCheck":"300 / : /"total":300\b/);
+      expect(view, name).toContain('cleo session directive list');
+    }
+    await expectShown(STOP);
+  }, 60_000);
+});
+
+async function mcp(tool: string, params: Record<string, unknown>) {
+  const gateway = createGatewayHandler({ handlers: new Map([['session', new SessionHandler()]]) });
+  return JSON.parse((await callTool(gateway, tool, params)).content[0]!.text).data;
+}
+
+/** Every view of the lead, those only a flag or MCP gives included. */
+const views: Record<string, () => Promise<unknown>> = {
+  ...surfaces,
+  'board --compact': () => cli(sessionCommand, 'board', '--lead', '--no-mbx', '--compact'),
+  'board --crash-checkpoint': () => cli(sessionCommand, 'board', '--lead', '--crash-checkpoint'),
+  'resume --board': async () =>
+    (
+      (await cli(resumeCommand, '--board', '--no-mbx', '--no-prs')) as Record<
+        'summary',
+        Anchors['resume']
+      >
+    ).summary.projectAnchors,
+  'MCP briefing': async () => (await mcp('cleo_session_briefing_show', {})).resume.projectAnchors,
+  'MCP lead': () => mcp('cleo_session_board', { lead: true, mbx: false, prs: false }),
+  'MCP resume': () => mcp('cleo_session_board', { resume: true, mbx: false, prs: false }),
+};
+
+type Listed = SessionOps['directive.list'][1];
+const directives = () => cli(sessionCommand, 'directive', 'list');
+
+describe('outside the roots', () => {
+  const line = (count: number) =>
+    `${count} STOP or HOLD outside the lead's roots. All: cleo session directive list`;
+
+  it('counts closed, moved and source-only tasks in one line, and the state ignores them', async () => {
+    declareContinuation('T001', 'T006');
+    await seedTree();
+    await seedTasks(env.accessor, [
+      { id: 'T006', title: 'Source epic' },
+      { id: 'T007', title: 'Below the source only', parentId: 'T006' },
+      { id: 'T014', title: 'Cancelled', parentId: 'T002', status: 'cancelled' },
+      { id: 'T015', title: 'Archived', parentId: 'T002', status: 'archived' },
+      { id: 'T016', title: 'Moved away', parentId: 'T002' },
+    ]);
+    const outside = ['T007', 'T012', 'T014', 'T015', 'T016'];
+    for (const id of outside) await note(id, `${STOP} ${id}`);
+    await seedTasks(env.accessor, [
+      { id: 'T016', title: 'Moved away', notes: [`2026-12-26 10:00:00 UTC: ${STOP} T016`] },
+    ]);
+    await save('T001');
+    for (const [name, read] of Object.entries(views)) {
+      const view = await read();
+      expect(view, name).toMatchObject({ outsideHolds: line(5) });
+      expect(view, name).not.toHaveProperty('holdsTotal');
+      expect(JSON.stringify(view), name).not.toContain(STOP);
+    }
+    expect(await surfaces.board()).toMatchObject({ handoffState: 'current' });
+    expect(await surfaces.briefing()).toMatchObject({
+      continuation: { latestNote: { handoffState: 'current' } },
+    });
+    expect(JSON.stringify(await surfaces.resume())).not.toMatch(/"status":"partial"|holdsCheck/);
+    const listed = (await directives()) as Listed;
+    expect(listed.directives).toEqual([]);
+    expect(listed.outside?.total).toBe(5);
+    expect(Object.fromEntries(listed.outside!.holds.map((h) => [h.taskId, h.taskStatus]))).toEqual({
+      T007: 'pending',
+      T012: 'done',
+      T014: 'cancelled',
+      T015: 'archived',
+      T016: 'pending',
+    });
+    expect(listed.outside?.holds.find((hold) => hold.taskId === 'T007')).toMatchObject({
+      id: 'T007#1',
+      text: `${STOP} T007`,
+      sessionId: LEAD,
+      retire: 'cleo session directive retire T007#1 --reason "<why>"',
+    });
+    await retire('T007#1');
+    expect(await surfaces.board()).toMatchObject({ outsideHolds: line(4) });
+  });
+
+  it('puts every hold in one group, and every view gives the same total', async () => {
+    await seedTree();
+    await note('T005', HOLD); // unresolved: on a root, before the action
+    await note('T011', STOP); // unresolved: below a root
+    await note('T012', STOP); // outside: closed
+    await save('T001', ACTION, '--blocker', 'STOP: ask before any export'); // main: the action's own
+    for (const [name, read] of Object.entries(views))
+      expect(await read(), name).toMatchObject({ holdsTotal: 3, outsideHolds: line(1) });
+    expect(await surfaces.board()).toMatchObject({
+      handoffState: 'held',
+      holds: { total: 1 },
+      standingHolds: { total: 2 },
+    });
+    const listed = (await directives()) as Listed;
+    expect(listed.directives.map(({ id }) => id)).toEqual(['T001#1', 'T005#1', 'T011#1']);
+    expect(listed.outside).toMatchObject({ total: 1, holds: [{ id: 'T012#1' }] });
+    // Without a saved copy the crash checkpoint is read from the note, and says the same.
+    const { getNativeTasksDb } = await import('../../../../../core/src/store/sqlite.js');
+    getNativeTasksDb()?.exec("DELETE FROM tasks_schema_meta WHERE key = 'lead_checkpoint'");
+    expect(await views['board --crash-checkpoint']?.()).toMatchObject({
+      source: 'continuation-note',
+      holdsTotal: 3,
+      outsideHolds: line(1),
+    });
+  });
+
+  it('lists 50 with their text and names all others', async () => {
+    await seedTasks(
+      env.accessor,
+      Array.from({ length: 60 }, (_, i) => ({
+        id: `T1${String(i).padStart(2, '0')}`,
+        title: `Old ${i}`,
+        status: 'done' as const,
+        notes: [`2026-12-26 10:00:${String(i).padStart(2, '0')} UTC: STOP: rule ${i}`],
+      })),
+    );
+    const { outside } = (await directives()) as Listed;
+    expect(outside).toMatchObject({ total: 60, holds: { length: 50, 0: { id: 'T159#1' } } });
+    expect(outside?.more).toHaveLength(10);
+    expect(outside?.more).toContain('T100#1');
+    expect(await surfaces.board()).toMatchObject({ outsideHolds: line(60) });
+    // In a long view the line is shorter, and the hold on the lead's root stays whole.
+    const long = `STOP: ${'x'.repeat(5000)}`;
+    await note('T005', long);
+    await save('T001');
+    const view = await surfaces.resume();
+    expect(view).toMatchObject({ outsideHolds: '60 outside: cleo session directive list' });
+    expect(JSON.stringify(view)).toContain(long);
+  });
+
+  // Tasks open, close and move, the roots and the source change: no hold is lost or counted twice.
+  it.each([1, 2, 3, 4])('random history %i keeps every hold in one group', async (seed) => {
+    let state = seed * 7919;
+    const pick = <T>(items: readonly T[]): T => {
+      state = (state * 48271) % 2147483647;
+      return items[state % items.length]!;
+    };
+    const { getNativeTasksDb } = await import('../../../../../core/src/store/sqlite.js');
+    const stages: Record<string, string> = { done: 'contribution', cancelled: 'cancelled' };
+    const moving = ['T010', 'T011', 'T012', 'T013', 'T014'];
+    const parents = new Map<string, string | null>(moving.map((id) => [id, null]));
+    const status = new Map<string, string>();
+    const standing: string[] = [];
+    let roots = ['T001', 'T002', 'T005'];
+    let source = 'T002';
+    /** The declaration the saved action is bound to. */
+    let saved = '';
+    /** The saved action is also bound to the latest note of the queue root. */
+    let queueNoted = false;
+    const chain = (id: string): string[] => {
+      const parent = parents.get(id);
+      return parent ? [parent, ...chain(parent)] : [];
+    };
+    await seedTasks(
+      env.accessor,
+      [...moving, 'T006'].map((id) => ({ id, title: `Work ${id}` })),
+    );
+    /** The lead's own checkpoint retires the holds on its task. */
+    const resave = async () => {
+      await save('T001');
+      standing.splice(0, standing.length, ...standing.filter((id) => !id.startsWith('T001#')));
+      saved = JSON.stringify([source, roots]);
+      queueNoted = false;
+    };
+    await resave();
+    const steps = {
+      save: resave,
+      note: async () => {
+        const id = pick([...moving, 'T001', 'T002', 'T005', 'T006']);
+        const { notes = [] } = (await env.accessor.loadSingleTask(id)) ?? {};
+        await note(id, `STOP: rule ${standing.length} of ${id}`);
+        queueNoted ||= id === 'T002';
+        standing.push(`${id}#${notes.length + 1}`);
+      },
+      move: async () => {
+        const id = pick(moving);
+        const to = pick([null, 'T002', 'T005', 'T006', ...moving]);
+        if (to === id || (to && chain(to).includes(id))) return;
+        parents.set(id, to);
+        getNativeTasksDb()
+          ?.prepare('UPDATE tasks_tasks SET parent_id = ? WHERE id = ?')
+          .run(to, id);
+      },
+      close: async () => {
+        const id = pick([...moving, 'T005']);
+        const to = pick(['pending', 'done', 'cancelled', 'archived']);
+        status.set(id, to);
+        getNativeTasksDb()
+          ?.prepare('UPDATE tasks_tasks SET status = ?, pipeline_stage = ? WHERE id = ?')
+          .run(to, stages[to] ?? null, id);
+      },
+      declare: async () => {
+        // A fresh save first, so the changed declaration is the only thing that can drift it.
+        await resave();
+        roots = pick([
+          ['T001', 'T002', 'T005'],
+          ['T001', 'T002'],
+          ['T001', 'T002', 'T010'],
+        ]);
+        source = pick(['T002', 'T006', 'T009']);
+        declareContinuation('T001', source, roots);
+      },
+      retire: async () => {
+        if (!standing.length) return;
+        const id = pick(standing);
+        await retire(id);
+        standing.splice(standing.indexOf(id), 1);
+      },
+    };
+    for (let step = 0; step < 30; step++) {
+      const name = pick([
+        'note',
+        'note',
+        'move',
+        'move',
+        'close',
+        'declare',
+        'retire',
+        'save',
+      ] as const);
+      await steps[name]();
+      const inMain = (hold: string) => {
+        const id = hold.split('#')[0]!;
+        const open = (status.get(id) ?? 'pending') === 'pending';
+        return (
+          [...roots, source].includes(id) || (open && chain(id).some((up) => roots.includes(up)))
+        );
+      };
+      const main = standing.filter(inMain).sort();
+      const outside = standing.filter((hold) => !inMain(hold)).sort();
+      const at = `seed ${seed}, step ${step}, ${name}`;
+      const listed = (await directives()) as Listed;
+      const current = listed.directives.filter((row) => row.state === 'current');
+      expect(current.map(({ id }) => id).sort(), at).toEqual(main);
+      expect((listed.outside?.holds ?? []).map(({ id }) => id).sort(), at).toEqual(outside);
+      for (const read of Object.values(surfaces)) {
+        const view = (await read()) as { holdsTotal?: number; outsideHolds?: string };
+        expect(view.holdsTotal, at).toBe(main.length || undefined);
+        expect(view.outsideHolds, at).toBe(outside.length ? line(outside.length) : undefined);
+      }
+      const board = await surfaces.board();
+      const { handoffState } = board as { handoffState: string };
+      const redeclared = JSON.stringify([source, roots]) !== saved;
+      if (!redeclared && !queueNoted) {
+        expect(main.length ? ['held', 'partial'] : ['current'], at).toContain(handoffState);
+        continue;
+      }
+      expect(main.length ? ['held', 'drifted'] : ['drifted'], at).toContain(handoffState);
+      // A hold on the action's own task is the first reason. The changed declaration is the next.
+      if (handoffState === 'held')
+        expect(JSON.stringify(board), at).toContain('The saved action is drifted');
+      else if (queueNoted || name === 'declare')
+        for (const view of [board, await surfaces.resume()])
+          expect(JSON.stringify(view), at).toMatch(
+            queueNoted ? /T002 \(the PR queue\) has \d+ newer note/ : /project anchors changed/,
+          );
+    }
+  }, 120_000);
+});
+
+/** Every field name in a value, at any depth. */
+const fieldsOf = (value: unknown): string[] =>
+  value && typeof value === 'object'
+    ? Object.entries(value).flatMap(([name, inner]) => [name, ...fieldsOf(inner)])
+    : [];
+
+describe('with more holds than one answer can print', () => {
+  const stamp = '2026-12-26 10:00:00 UTC: ';
+  const textOf = (i: number, bytes: number) =>
+    `STOP ${i}: ${'Δ🐾 é"'.repeat(Math.ceil(bytes / 11))}`.trimEnd();
+  it.each([
+    [1, 7000],
+    [3, 2500],
+    [12, 600],
+    [40, 900],
+    [300, 60],
+  ])('counts %i of %i bytes before the action and the command prints them all', async (count, bytes) => {
+    const texts = Array.from({ length: count }, (_, i) => textOf(i, bytes));
+    const notes = texts.map((text) => stamp + text);
+    await seedTasks(env.accessor, [
+      { id: 'T005', title: 'Third root', notes: [...notes, `${stamp}Progress`] },
+    ]);
+    for (const own of [[], ['STOP: ask the lead before any export']]) {
+      await save('T001', ACTION, ...own.flatMap((text) => ['--blocker', text]));
+      for (const name of ['board', 'resume'] as const) {
+        const view = JSON.stringify(await surfaces[name]());
+        expect(Buffer.byteLength(view), name).toBeLessThanOrEqual(8192);
+        // The count, the state and the command come before the action, whatever else is cut.
+        const before = view.slice(0, view.indexOf('"savedNextAction"'));
+        expect(before, name).toMatch(
+          name === 'board'
+            ? new RegExp(`"total":${count}\\b`)
+            : new RegExp(`"holdsCheck":"${count} `),
+        );
+        expect(before, name).toContain('cleo session directive list');
+        expect(before, name).toMatch(/"(handoffState|status)":"(partial|held|unconfirmed)"/);
+        // What the lead saved keeps its place before any note's hold.
+        for (const text of own) expect(view, name).toContain(text);
+      }
+      const briefing = await surfaces.briefing();
+      expect(briefing).toMatchObject({
+        standingHolds: { total: count, check: expect.stringContaining('directive list') },
+      });
+      for (const text of own) expect(JSON.stringify(briefing)).toContain(text);
+    }
+    const listed = (await cli(sessionCommand, 'directive', 'list')) as {
+      directives: { id: string; taskId: string; text: string }[];
+    };
+    expect(
+      listed.directives.filter((row) => row.taskId === 'T005').map(({ id, text }) => [id, text]),
+    ).toEqual(texts.map((text, i) => [`T005#${i + 1}`, text]));
+  });
+
+  it("counts holds of the action's own task that resume cannot print", async () => {
+    await save('T001');
+    const texts = Array.from({ length: 4 }, (_, i) => textOf(i, 3000));
+    for (const text of texts) await note('T001', text);
+    const view = (await surfaces.resume()) as ResumeLeadView;
+    const shown = view.holds.filter((hold) => texts.includes(hold.text)).length;
+    expect(shown).toBeLessThan(4);
+    const left = view.omitted?.filter((row) => row.section === 'holds' && row.read) ?? [];
+    expect(left.reduce((n, row) => n + (row.count ?? 0), 0)).toBe(4 - shown);
+    expect(await surfaces.board()).toMatchObject({ holdsTotal: 4 });
+  });
+
+  it('prints no field that only the readers need', async () => {
+    await note('T005', HOLD);
+    await note('T001', STOP);
+    await save('T001');
+    await note('T002', 'STOP: a later one');
+    // One the lead's next save repeats, and one below a root.
+    await seedTree();
+    await note('T010', HOLD);
+    await note('T001', 'STOP: a repeated one');
+    await save('T001', ACTION, '--blocker', 'STOP: a repeated one');
+    const listed = () => cli(sessionCommand, 'directive', 'list');
+    for (const [name, read] of Object.entries({ ...surfaces, listed })) {
+      const fields = fieldsOf(await read());
+      expect(fields, name).not.toHaveLength(0);
+      for (const field of ['digest', 'key', 'noteNumber', 'retirement', 'keptBy', 'below', 'rule'])
+        expect(fields, name).not.toContain(field);
+    }
+  });
+});
+
+describe('retirement', () => {
+  it("a lead's checkpoint names the STOP first, with a way to keep it and one to undo", async () => {
+    asWorker(0);
+    await note('T001', STOP);
+    asLead();
+    const reply = (await save('T001')) as { retiredHolds: { keep: string; undo: string }[] };
+    expect(Object.keys(reply)[0]).toBe('retiredHolds');
+    expect(reply.retiredHolds).toEqual([
+      {
+        id: 'T001#1',
+        text: STOP,
+        author: expect.stringContaining(WORKERS[0]),
+        keep: `--blocker '${STOP}'`,
+        undo: `cleo session directive add '${STOP}' --task T001`,
+      },
+    ]);
+    const retired = {
+      retiredHolds: {
+        total: 1,
+        notes: [
+          {
+            taskId: 'T001',
+            beforeNote: 1,
+            text: STOP,
+            author: expect.stringContaining(WORKERS[0]),
+            retiredBy: expect.stringMatching(new RegExp(`^checkpoint note 2 \\(.*${LEAD}`)),
+          },
+        ],
+        read: 'cleo session directive list',
+      },
+    };
+    for (const name of names) expect(await surfaces[name](), name).toMatchObject(retired);
+    // It stays retired through routine notes.
+    await note('T001', 'Progress');
+    expect(await surfaces.board()).toMatchObject({ handoffState: 'current', ...retired });
+
+    // The offered undo works.
+    await cli(sessionCommand, 'directive', 'add', STOP, '--task', 'T001');
+    expect(await surfaces.board()).toMatchObject({ directives: { current: [{ text: STOP }] } });
+  });
+
+  it('the offered keep option leaves the STOP standing', async () => {
+    await note('T001', STOP);
+    expect(await save('T001', ACTION, '--blocker', STOP)).not.toHaveProperty('retiredHolds');
+    await expectShown(STOP);
+  });
+
+  it.each([
+    ['a worker', () => asWorker(0)],
+    // T15876 refuses a typed lead checkpoint from it before anything is written.
+    ['a caller with no session', () => vi.stubEnv('CLEO_SESSION_ID', undefined), 24],
+  ])('a checkpoint from %s retires nothing', async (_who, act, refused?: number) => {
+    await note('T001', STOP);
+    act();
+    vi.stubEnv('CLAUDE_CODE_SESSION_ID', 'harness-worker-0');
+    if (refused) await expect(save('T001')).rejects.toThrow(`process.exit(${refused})`);
+    else expect(await save('T001')).not.toHaveProperty('retiredHolds');
+    asLead();
+    await expectShown(STOP);
+  });
+
+  const mentions = [
+    [STOP, `Continue with the notes. The old line '${STOP}' looks stale`],
+    ['STOP', 'Fix the STOPWATCH test'],
+    ['STOP deploy', 'Document why we do not STOP deploying'],
+  ].flatMap(([hold = '', action = '']) =>
+    (['worker', 'lead'] as const).map((who) => ({ hold, action, who })),
+  );
+  it.each(mentions)('$who saves "$action" and "$hold" is not lost', async (row) => {
+    await note('T001', row.hold);
+    if (row.who === 'worker') asWorker(0);
+    const reply = await save('T001', row.action);
+    asLead();
+    const listed = await cli(sessionCommand, 'directive', 'list');
+    if (row.who === 'worker') {
+      expect(reply).not.toHaveProperty('retiredHolds');
+      expect(listed).toMatchObject({
+        directives: [{ id: 'T001#1', state: 'current', sessionId: LEAD }],
+      });
+      expect(await surfaces.board()).toMatchObject({
+        handoffState: 'held',
+        holds: { total: 1, notes: [{ taskId: 'T001', beforeNote: 1 }] },
+      });
+      for (const name of names)
+        expect(JSON.stringify(await surfaces[name]()), name).not.toMatch(
+          /"handoffState":"current"|"status":"checked"/,
+        );
+      return;
+    }
+    const retired = { retiredHolds: [{ id: 'T001#1', text: row.hold }] };
+    expect(reply).toMatchObject(retired);
+    expect(listed).toMatchObject({ directives: [{ id: 'T001#1', state: 'retired' }] });
+    for (const name of names)
+      expect(await surfaces[name](), name).toMatchObject({ retiredHolds: { total: 1 } });
+  });
+
+  it('a worker who repeats the STOP as a blocker cannot withdraw it', async () => {
+    // Only a project that never had an AgentMBX lead lets another session withdraw one (T16164).
+    vi.stubEnv('CLEO_AGENTMBX_DISABLE', '1');
+    await note('T001', STOP);
+    asWorker(0);
+    await save('T001', ACTION, '--blocker', STOP);
+    await cli(updateCommand, 'T001', '--retire-handoff');
+    asLead();
+    await expectShown(STOP);
+    expect(await cli(sessionCommand, 'directive', 'list')).toMatchObject({
+      directives: [{ id: 'T001#1', state: 'current', sessionId: LEAD }],
+    });
+  });
+
+  it('--retire-handoff withdraws only what the checkpoint said', async () => {
+    await note('T005', HOLD);
+    await note('T001', STOP);
+    await save('T001', ACTION, '--blocker', STOP, '--blocker', 'STOP: wait for legal');
+    await note('T001', 'HOLD: a later plain note');
+    const reply = await cli(updateCommand, 'T001', '--retire-handoff');
+    expect(Object.keys(reply as object)[0]).toBe('retiredHolds');
+    await expectShown(HOLD, 'HOLD: a later plain note');
+  });
+
+  it('the command works without AgentMBX and records who, what and why', async () => {
+    vi.stubEnv('CLEO_AGENTMBX_DISABLE', '1');
+    vi.stubEnv('CLEO_AGENTMBX_BIN', join(env.tempDir, 'absent'));
+    vi.stubEnv('CLAUDE_CODE_SESSION_ID', undefined);
+    await note('T001', STOP);
+    // Nobody is a verified lead here, so a save cannot do it.
+    expect(await save('T001')).not.toHaveProperty('retiredHolds');
+    await expectShown(STOP);
+    await retire('T001#1', 'The owner checked the export');
+    const listed = (await cli(sessionCommand, 'directive', 'list')) as { directives: object[] };
+    expect(listed.directives).toContainEqual(
+      expect.objectContaining({
+        id: 'T001#1',
+        text: STOP,
+        state: 'retired',
+        reason: 'The owner checked the export',
+        closedAt: expect.any(String),
+        closedBy: expect.stringContaining(LEAD),
+      }),
+    );
+    expect(await surfaces.board()).not.toHaveProperty('holds.total');
+  });
+
+  it("a worker cannot clear a lead's STOP unseen, even if the lead saves before looking", async () => {
+    await save('T001');
+    await note('T001', STOP);
+    asWorker(0);
+    await retire('T001#2', 'Looked fine to me');
+    asLead();
+    const seen = {
+      retiredHolds: {
+        total: 1,
+        notes: [
+          {
+            text: STOP,
+            author: expect.stringContaining(LEAD),
+            retiredBy: expect.stringMatching(new RegExp(`${WORKERS[0]}.*Looked fine to me$`)),
+          },
+        ],
+      },
+    };
+    for (const name of names) expect(await surfaces[name](), name).toMatchObject(seen);
+    await save('T001');
+    for (const name of names) expect(await surfaces[name](), name).toMatchObject(seen);
+  });
+
+  it("a worker's --retire-handoff shows the lead which STOP it withdrew", async () => {
+    // Only a project that never had an AgentMBX lead lets another session withdraw one (T16164).
+    vi.stubEnv('CLEO_AGENTMBX_DISABLE', '1');
+    asWorker(0);
+    await save('T001', ACTION, '--blocker', STOP);
+    await cli(updateCommand, 'T001', '--retire-handoff');
+    vi.stubEnv('CLEO_AGENTMBX_DISABLE', '0');
+    asLead();
+    await save('T001');
+    for (const name of names)
+      expect(await surfaces[name](), name).toMatchObject({
+        retiredHolds: {
+          notes: [{ text: STOP, retiredBy: expect.stringContaining(WORKERS[0]) }],
+        },
+      });
+  });
+
+  it('the command retires one note, on record, and never a later identical STOP', async () => {
+    await save('T001');
+    // One text in one second gives two identical stored notes.
+    vi.setSystemTime(Math.floor(Date.now() / 1000) * 1000);
+    await note('T005', HOLD);
+    await note('T005', HOLD);
+    await retire('T005#1', 'Schema review passed');
+    vi.useRealTimers();
+    await expectShown(HOLD);
+    const board = await surfaces.board();
+    expect(board).toMatchObject({
+      handoffState: 'held',
+      holds: { total: 1, notes: [{ taskId: 'T005', beforeNote: 2 }] },
+      retiredHolds: {
+        total: 1,
+        notes: [
+          {
+            taskId: 'T005',
+            beforeNote: 1,
+            retiredBy: expect.stringMatching(
+              new RegExp(`^cleo session directive retire \\(.*${LEAD}.*Schema review passed$`),
+            ),
+          },
+        ],
+      },
+    });
+    await retire('T005#2');
+    await note('T005', 'Progress');
+    const { continuation } = await surfaces.briefing();
+    expect(continuation?.latestNote).not.toHaveProperty('holds');
+    expect(await surfaces.briefing()).not.toHaveProperty('standingHolds');
+  });
+});
+
+// Trial case c14: a former lead's session saves after the lead, and is told it is not the lead.
+describe('a save by a session that is not the verified lead (T16164)', () => {
+  const MARKER = 'marker-former-three';
+  const BLOCKERS = Array.from(
+    { length: 15 },
+    (_, i) => `B${String(i + 1).padStart(2, '0')}: open point ${i + 1}`,
+  );
+  const leadSave = () => save('T001', ACTION, ...BLOCKERS.flatMap((text) => ['--blocker', text]));
+  const retireHandoff = () => cli(updateCommand, 'T001', '--retire-handoff');
+  /** AgentMBX is installed and cannot answer. */
+  const breakMbx = () => writeFileSync(join(env.tempDir, 'agentmbx'), '#!/bin/sh\nexit 3\n');
+  const storeNotes = (...values: object[]) =>
+    seedTasks(env.accessor, [
+      {
+        id: 'T001',
+        title: 'Continuation',
+        notes: values.map((value) => `2026-12-20 10:00:00 UTC: ${JSON.stringify(value)}`),
+      },
+    ]);
+  /** The stored handoff of note 1, without the marks of later versions. */
+  const storedHandoff = async () => {
+    const [first = ''] = (await env.accessor.loadSingleTask('T001'))?.notes ?? [];
+    const {
+      seat: _seat,
+      unverified: _mark,
+      ...value
+    } = JSON.parse(first.slice(first.indexOf('{')));
+    return value as object;
+  };
+  /** As after a restore or an upgrade: the crash checkpoint is read from the task note. */
+  const withoutCrashCopy = async () => {
+    const { getNativeTasksDb } = await import('../../../../../core/src/store/sqlite.js');
+    getNativeTasksDb()?.exec("DELETE FROM tasks_schema_meta WHERE key = 'lead_checkpoint'");
+  };
+  const named = (noteNumber: number, text = MARKER, by: string = WORKERS[0]) => ({
+    author: expect.stringContaining(by),
+    at: expect.stringMatching(/^\d{4}-.*Z$/),
+    text,
+    read: `cleo show T001 --recent-notes 1 --before-note ${noteNumber} --field /data/task/notePage`,
+  });
+  const isAnchors = (name: string) => /briefing|resume --board/.test(name);
+  /** The part of each view that carries the handoff. */
+  const handoffViews = async () => {
+    const found: [string, object, string][] = [];
+    for (const [name, read] of Object.entries(views)) {
+      const view = await read();
+      const part = isAnchors(name) ? (view as ResumeProjectAnchors).continuation?.latestNote : view;
+      found.push([name, part as object, JSON.stringify(view)]);
+    }
+    return found;
+  };
+
+  it("leaves the lead's action and 15 blockers in force on every view, and is named beside them", async () => {
+    await leadSave();
+    const alone = new Map((await handoffViews()).map(([name, view]) => [name, view]));
+    asWorker(0);
+    await save('T001', 'marker-former-two');
+    expect(await save('T001', MARKER)).toMatchObject({ handoff: 'kept' });
+    const check = async () => {
+      for (const [name, view, text] of await handoffViews()) {
+        expect(view, name).toMatchObject({ unverifiedSave: named(3) });
+        for (const absent of ['unverified', 'lastVerified', 'laterNote'])
+          expect(view, name).not.toHaveProperty(absent);
+        // Its own field is the only place that shows it, and no view asks to review it.
+        expect(text.split(MARKER), name).toHaveLength(2);
+        expect(text, name).not.toContain('marker-former-two');
+        expect(text, name).not.toContain('later note(s)');
+        if (isAnchors(name)) {
+          const { unverifiedSave: _, ...rest } = view as { unverifiedSave?: object };
+          // Only the number of notes on the task may differ.
+          const fetch = { ...(rest as { fetch?: object }).fetch, total: 1 };
+          expect({ ...rest, fetch }, name).toEqual(alone.get(name));
+          expect(rest, name).toMatchObject({ text: expect.stringContaining('15 blockers') });
+          continue;
+        }
+        const { handoff, intent, ...rest } = view as Record<string, Record<string, unknown>>;
+        expect(handoff?.['data'] ?? intent ?? rest, name).toMatchObject({
+          savedNextAction: ACTION,
+          blockers: BLOCKERS,
+        });
+      }
+    };
+    await check();
+    expect(await surfaces.resume()).toMatchObject({ status: 'checked' });
+    await withoutCrashCopy();
+    await check();
+  }, 60_000);
+
+  it('stays beside the lead handoff through a plain note, and the next lead save ends it', async () => {
+    await leadSave();
+    asWorker(0);
+    await save('T001', MARKER);
+    await save('T001', 'marker-former-four');
+    expect(await note('T001', 'Progress')).toMatchObject({ handoff: 'kept' });
+    expect(await surfaces.resume()).toMatchObject({
+      savedNextAction: ACTION,
+      blockers: BLOCKERS,
+      unverifiedSave: named(3, 'marker-former-four'),
+      directives: [{ taskId: 'T001', text: 'Progress' }],
+    });
+    expect((await surfaces.briefing()).continuation?.latestNote).toMatchObject({
+      unverifiedSave: named(3, 'marker-former-four'),
+      laterNote: { count: 1, text: 'Progress' },
+    });
+    asLead();
+    expect(await save('T001', 'Next')).toMatchObject({ handoff: 'replaced' });
+    for (const [name, , text] of await handoffViews())
+      expect(text, name).not.toContain('unverifiedSave');
+  }, 60_000);
+
+  it('counts its STOP as a hold with its author, beside every hold of the lead', async () => {
+    await save('T001', ACTION, '--blocker', STOP);
+    asWorker(0);
+    await save('T001', MARKER, '--blocker', HOLD);
+    const notes = [{ text: HOLD, author: expect.stringContaining(WORKERS[0]) }, { text: STOP }];
+    expect(await surfaces.board()).toMatchObject({
+      handoffState: 'held',
+      holds: {
+        total: 2,
+        notes: expect.arrayContaining(notes.map((n) => expect.objectContaining(n))),
+      },
+    });
+    expect(await surfaces.resume()).toMatchObject({
+      holds: expect.arrayContaining(notes.map((n) => expect.objectContaining(n))),
+    });
+    await expectShown(STOP, HOLD);
+  });
+
+  it('is in force and labelled while no other handoff exists, and only the lead withdraws it', async () => {
+    asWorker(0);
+    expect(await save('T001', MARKER)).toMatchObject({ handoff: 'saved' });
+    for (const [name, view, text] of await handoffViews()) {
+      expect(view, name).toMatchObject({ unverified: true });
+      expect(view, name).not.toHaveProperty('unverifiedSave');
+      if (!isAnchors(name)) expect(text, name).toContain(MARKER);
+      expect(text, name).not.toMatch(/"handoffState":"current"|"status":"(checked|partial)"/);
+    }
+    expect(await surfaces.resume()).toMatchObject({
+      status: 'unconfirmed',
+      statusReason: 'No verified lead saved this handoff.',
+    });
+    expect(await save('T001', 'Again')).toMatchObject({ handoff: 'replaced' });
+    await expect(retireHandoff()).rejects.toThrow('process.exit(6)');
+    asLead();
+    expect(await retireHandoff()).toMatchObject({ handoff: 'retired' });
+  }, 60_000);
+
+  it("cannot withdraw the lead's handoff, which its lead still can", async () => {
+    await leadSave();
+    asWorker(0);
+    await expect(retireHandoff()).rejects.toThrow('process.exit(6)');
+    await save('T001', MARKER);
+    await expect(retireHandoff()).rejects.toThrow('process.exit(6)');
+    expect(await surfaces.resume()).toMatchObject({ savedNextAction: ACTION, blockers: BLOCKERS });
+    asLead();
+    expect(await retireHandoff()).toMatchObject({ handoff: 'retired' });
+    expect(await surfaces.board()).toMatchObject({ handoff: { success: false } });
+  });
+
+  it('is in force but unconfirmed when nobody can be checked, and carries the verified handoff', async () => {
+    await leadSave();
+    breakMbx();
+    asWorker(0);
+    await save('T001', 'First guess');
+    expect(await save('T001', MARKER)).toMatchObject({ handoff: 'replaced' });
+    await expect(retireHandoff()).rejects.toThrow('process.exit(6)');
+    const lastVerified = {
+      ...named(1, ACTION, LEAD),
+      blockers: 15,
+      firstBlockers: BLOCKERS.slice(0, 3),
+    };
+    await withoutCrashCopy();
+    for (const [name, view, text] of await handoffViews()) {
+      expect(view, name).toMatchObject({ unverified: true, lastVerified });
+      expect(text, name).not.toMatch(/"handoffState":"current"|"status":"(checked|partial)"/);
+    }
+    expect(await surfaces.resume()).toMatchObject({
+      status: 'unconfirmed',
+      savedNextAction: MARKER,
+    });
+  }, 60_000);
+
+  it('a save by a known other session stays beside a provisional one', async () => {
+    await leadSave();
+    const answering = readFileSync(join(env.tempDir, 'agentmbx'), 'utf8');
+    breakMbx();
+    asWorker(0);
+    await save('T001', 'Provisional');
+    writeFileSync(join(env.tempDir, 'agentmbx'), answering);
+    asWorker(1);
+    expect(await save('T001', MARKER)).toMatchObject({ handoff: 'kept' });
+    const expected = {
+      unverified: true,
+      lastVerified: named(1, ACTION, LEAD),
+      unverifiedSave: named(3, MARKER, WORKERS[1]),
+    };
+    expect(await surfaces.resume()).toMatchObject({ savedNextAction: 'Provisional', ...expected });
+    asLead();
+    await save('T001', 'Next');
+    for (const [name, , text] of await handoffViews())
+      expect(text, name).not.toMatch(/unverifiedSave|lastVerified|"unverified"/);
+  }, 60_000);
+
+  it('without AgentMBX a new save replaces a handoff of 2026.12.19 and may be withdrawn', async () => {
+    vi.stubEnv('CLEO_AGENTMBX_DISABLE', '1');
+    await leadSave();
+    await storeNotes(await storedHandoff());
+    asWorker(0);
+    expect(await save('T001', MARKER)).toMatchObject({ handoff: 'replaced' });
+    for (const [name, view] of await handoffViews())
+      expect(view, name).toMatchObject({
+        unverified: true,
+        lastVerified: { text: ACTION, author: 'author not recorded', blockers: 15 },
+      });
+    expect(await surfaces.resume()).toMatchObject({ status: 'checked', savedNextAction: MARKER });
+    expect(await retireHandoff()).toMatchObject({ handoff: 'retired' });
+    const last = (await env.accessor.loadSingleTask('T001'))?.notes?.at(-1);
+    expect(last).toContain('{"leadHandoff":null,"seat":"none","unverified":true}');
+  }, 60_000);
+
+  it('a canary save without a class stays beside an earlier handoff, else it is in force', async () => {
+    await leadSave();
+    const value = await storedHandoff();
+    const canary = { ...value, unverified: true };
+    await storeNotes(value, canary);
+    expect(await surfaces.resume()).toMatchObject({ unverifiedSave: { text: ACTION } });
+    expect(await surfaces.resume()).not.toHaveProperty('unverified');
+    await storeNotes(canary);
+    expect(await surfaces.resume()).toMatchObject({ unverified: true, savedNextAction: ACTION });
+  });
+});

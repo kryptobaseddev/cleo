@@ -11,12 +11,15 @@ import type {
   ResumeLeadOmission,
   ResumeLeadView,
 } from '@cleocode/contracts/resume.js';
-import { isSessionHold } from './handoff.js';
+import { holdsWarning } from '../dispatch/mvi-projection.js';
+import { cutChanges } from '../tasks/owner-ask.js';
+import { DIRECTIVE_BUDGET_BYTES, holdExcerpts, recoveredMark } from './handoff.js';
+import { unshownHolds } from './task-holds.js';
 
 /** Ceiling for the lead view, in UTF-8 bytes of JSON. */
 export const RESUME_LEAD_BYTES = 4096;
 
-/** Ceiling when the action, holds and blockers leave no room under {@link RESUME_LEAD_BYTES}. */
+/** Ceiling when the action, holds and blockers leave no room under {@link RESUME_LEAD_BYTES}, for a root note included. */
 export const RESUME_LEAD_MAX_BYTES = 8192;
 
 /** A source note before it is cut: its text and the command that prints it whole. */
@@ -31,6 +34,10 @@ export type LeadHoldSource = ResumeLeadHold & {
   noteNumber?: number;
   /** A standing directive that is not a STOP or HOLD: left out before any hold or blocker is. */
   rule?: true;
+  /** Left at the end of a session that is not the lead's: gives way to any other (T16129). */
+  foreign?: true;
+  /** On a task below the roots. There may be hundreds, so one read lists all that do not fit. */
+  below?: true;
 };
 
 /** Everything the view shows, uncut. */
@@ -47,6 +54,8 @@ export interface LeadViewSource
     | 'budget'
   > {
   more: { lead: string; board: string };
+  /** What a view past {@link RESUME_LEAD_BYTES} says instead, so that no hold pays for a check line. */
+  brief?: Pick<ResumeLeadView, 'holdsCheck' | 'outsideHolds' | 'workers'>;
   /** The command that prints the handoff note whole. */
   handoffRead: string;
   /** Re-read the same open revisions when only a prefix fits. */
@@ -113,11 +122,27 @@ const JOB_TEXT_BYTES = 240;
 const JOB_FIELD_BYTES = 80;
 
 /** The first line of a text, cut to `bytes` and marked with an ellipsis when anything is missing. */
-function firstLine(text: string, bytes: number): string {
+export function firstLine(text: string, bytes: number): string {
   const whole = text.trim();
   const line = whole.split(/[\r\n\u2028\u2029]/, 1)[0] ?? '';
   const kept = cut(line, bytes);
   return kept === line && line !== whole ? `${line}…` : kept;
+}
+
+/**
+ * Every STOP or HOLD of a text, each from its own marker and cut to `bytes`. One that does not
+ * fit shortens its recovery mark first, so the order itself is seen (T16277).
+ */
+export function holdLines(text: string, bytes: number): string[] {
+  return holdExcerpts(text).map((hold) =>
+    cut(size(hold) - 2 <= bytes ? hold : hold.replace(recoveredMark, '[recovered]'), bytes),
+  );
+}
+
+/** The first hold of a text on one page, with a count of the others. */
+function firstHold(text: string, bytes: number): string {
+  const [first = cut(text, bytes), ...others] = holdLines(text, bytes);
+  return others.length ? `${first} (+${others.length} more STOP or HOLD)` : first;
 }
 
 /** A job as one bounded line. A live one needs no command; a `notice` view names only reads. */
@@ -194,10 +219,10 @@ export function compactNoteRead(item: ResumeLeadOmission): ResumeLeadOmission {
 function heldBack(holds: readonly LeadHoldSource[]): ResumeLeadOmission[] {
   const read = 'cleo session directive list';
   const rules = holds.filter((hold) => hold.rule).length;
-  const standing = holds.filter((hold) => hold.directiveId).length - rules;
+  const standing = holds.filter((hold) => hold.directiveId || hold.below).length - rules;
   const groups = new Map<string | undefined, number[]>();
-  for (const { taskId, noteNumber = 0, directiveId } of holds)
-    if (!directiveId) groups.set(taskId, [...(groups.get(taskId) ?? []), noteNumber]);
+  for (const { taskId, noteNumber = 0, directiveId, below } of holds)
+    if (!directiveId && !below) groups.set(taskId, [...(groups.get(taskId) ?? []), noteNumber]);
   return [
     ...(standing ? [{ section: 'holds' as const, count: standing, read }] : []),
     ...(rules ? [{ section: 'directives' as const, count: rules, read }] : []),
@@ -243,15 +268,29 @@ function build(
   const [noteBytes, taskBytes, rows] = step;
   const { heads = [], ...prs } = source.prs;
   const { recovery } = source;
-  const omitted = [...source.omitted, ...heldBack(source.holds.filter((h) => !holds.includes(h)))];
+  const left = source.holds.filter((hold) => !holds.includes(hold));
+  const omitted = [...source.omitted, ...heldBack(left)];
+  // One note can carry several holds. Its row counts once, so add the others.
+  const extra = (from: readonly LeadHoldSource[]) =>
+    from.reduce(
+      (n, { rule, text }) =>
+        n +
+        (rule || holdExcerpts(text).length < 2
+          ? 0
+          : Math.max(0, unshownHolds([{ text }], holds) - 1)),
+      0,
+    );
+  let several = extra(left);
+  const others = left.filter((hold) => hold.foreign);
+  const foreign = others.length + extra(others);
   if (kept.pageHistory && source.checkpoint.savedAt) {
     const saved = Date.parse(source.checkpoint.savedAt);
-    holds = holds.filter(({ taskId, noteNumber, at, text }) => {
-      if (!taskId || !noteNumber || !at || !(Date.parse(at) < saved)) return true;
-      const line = text.split(/[\r\n\u2028\u2029]/).find(isSessionHold);
+    holds = holds.filter(({ taskId, noteNumber, at, text, below }) => {
+      if (below || !taskId || !noteNumber || !at || !(Date.parse(at) < saved)) return true;
+      several += Math.max(0, holdExcerpts(text).length - 1);
       omitted.push({
         ...noteOmission('holds', taskId, [noteNumber]),
-        warning: firstLine(line ?? text, 120),
+        warning: firstHold(text, 120),
       });
       return false;
     });
@@ -265,13 +304,20 @@ function build(
   }
   const unseen = omitted.reduce(
     (n, row) => n + (row.section === 'holds' ? (row.count ?? 0) : 0),
-    0,
+    several,
   );
-  // A saved action never reads as checked while a STOP or HOLD is out of sight (T15642).
+  // A saved action never stands alone while a STOP or HOLD is out of sight (T15642, T15916).
+  // Any note may carry a rule, so a cut one leaves the view partial, as on the board.
+  const cutNotes = kept.directives
+    ? source.directives.filter((note) => noteOf(note, noteBytes).read).length
+    : source.directives.length;
   const reason = [
-    unseen > 0 &&
+    unseen > 0 && holdsWarning(unseen, 'omitted[].read', foreign),
+    // Notes left out whole are already counted in `omitted`.
+    cutNotes > 0 &&
+      kept.directives &&
       source.status === 'checked' &&
-      `${unseen} STOP or HOLD did not fit. Run omitted[].read before acting.`,
+      `${cutNotes} note(s) cut: run directives[].read.`,
     kept.reason,
   ]
     .filter(Boolean)
@@ -301,17 +347,52 @@ function build(
   const [adopted, released] = [recovery?.adopted ?? [], recovery?.released ?? []];
   omit('adoptedClaims', adopted.length - rows, log('task_claim_adopted', adopted.length));
   omit('releasedClaims', released.length - rows, log('task_claim_force_release', released.length));
-  const partial = omitted.some(
-    ({ section }) => section === 'holds' || section === 'blockers' || section === 'sessionBlockers',
+  const partial =
+    cutNotes > 0 ||
+    omitted.some(
+      ({ section }) =>
+        section === 'holds' || section === 'blockers' || section === 'sessionBlockers',
+    );
+  // Those of other sessions stand last, after the rules of the lead too (T16129).
+  const ordered = [
+    ...holds.filter((hold) => !hold.foreign),
+    ...holds.filter((hold) => hold.foreign),
+  ];
+  const shown = ordered.map(
+    ({ noteNumber: _, rule: _rule, foreign: _foreign, below: _below, ...hold }) => {
+      const { directiveId, text } = hold;
+      if (!kept.brief) return hold;
+      if (!directiveId) {
+        if (!kept.compactReads) return hold;
+        const { at: _at, ...identified } = hold;
+        return kept.brief === 'id' ? identified : { text };
+      }
+      return kept.brief === 'id' ? { directiveId, text } : { text };
+    },
   );
   return {
     ...(source.notice && { notice: source.notice }),
+    // An unretired hold may cover the action, so it is read before it (T15717).
+    // Neither the count nor the state makes way for anything.
+    ...(source.holdsCheck && { holdsCheck: source.holdsCheck }),
+    // Paging a hold must never turn stale evidence into a check that can be cleared by reading it.
+    status: partial && source.status === 'checked' ? 'partial' : source.status,
+    ...(partial && !/^(checked|partial)$/.test(source.status) && { partial: true as const }),
+    ...(reason && { statusReason: reason }),
+    ...(source.holdsCheck && { holds: shown }),
+    ...(source.holdsTotal && { holdsTotal: source.holdsTotal }),
+    ...(source.outsideHolds && { outsideHolds: source.outsideHolds }),
     ...(source.duplicateSessions && {
       duplicateSessions: source.duplicateSessions,
       moreDuplicates: source.moreDuplicates,
     }),
     ...(source.crashedSessions && { crashedSessions: source.crashedSessions }),
+    ...(source.unverified && { unverified: source.unverified }),
     ...(kept.action && { savedNextAction: kept.action }),
+    ...(source.changedSinceSave && { changedSinceSave: source.changedSinceSave }),
+    ...(source.lastVerified && { lastVerified: source.lastVerified }),
+    ...(source.unverifiedSave && { unverifiedSave: source.unverifiedSave }),
+    ...(source.newCheckpoint && { newCheckpoint: source.newCheckpoint }),
     ...(source.pendingQuestions && { pendingQuestions: source.pendingQuestions }),
     ...(source.historicalContext && {
       historicalContext: {
@@ -321,20 +402,7 @@ function build(
     }),
     ...(source.ambiguousDirection && { ambiguousDirection: source.ambiguousDirection }),
     ...(source.nextQueue && { nextQueue: source.nextQueue }),
-    // Paging a hold must never turn stale evidence into a check that can be cleared by reading it.
-    status: partial && source.status === 'checked' ? 'partial' : source.status,
-    ...(partial && source.status !== 'checked' && { partial: true as const }),
-    ...(reason && { statusReason: reason }),
-    holds: holds.map(({ noteNumber: _, rule: _rule, ...hold }) => {
-      const { directiveId, text } = hold;
-      if (!kept.brief) return hold;
-      if (!directiveId) {
-        if (!kept.compactReads) return hold;
-        const { at: _at, ...identified } = hold;
-        return kept.brief === 'id' ? identified : { text };
-      }
-      return kept.brief === 'id' ? { directiveId, text } : { text };
-    }),
+    holds: shown,
     blockers,
     ...(source.savedNextAction &&
       kept.action !== source.savedNextAction && { clipped: source.handoffRead }),
@@ -369,7 +437,13 @@ function build(
       omitted: kept.compactReads || kept.compactOmissions ? omitted.map(compactNoteRead) : omitted,
     }),
     cursor: kept.compactReads || unseen > 0 ? null : source.cursor,
-    more: source.more,
+    // Without a cursor the recheck link is one more board read. Its bytes go to the holds check.
+    more:
+      source.holdsCheck &&
+      source.holdsCheck === source.brief?.holdsCheck &&
+      (kept.compactReads || unseen > 0 || !source.cursor)
+        ? { board: source.more.board }
+        : source.more,
   };
 }
 
@@ -389,9 +463,39 @@ function build(
  * @returns The view, never above the ceiling in its `budget`.
  */
 export function fitLeadView(source: LeadViewSource): ResumeLeadView {
+  const { changedSinceSave: changed } = source;
+  if (!changed?.items.length) return fitTotal(source);
+  const listed = (rows: number) =>
+    fitTotal({
+      ...source,
+      changedSinceSave: cutChanges(changed, rows),
+    });
+  // The count always stays. A row never costs a hold, a blocker or the status.
+  const bare = listed(0);
+  const firm = ({ status, savedNextAction, holds, blockers }: ResumeLeadView) =>
+    JSON.stringify([status, savedNextAction, holds, blockers]);
+  for (const rows of [changed.items.length, 1]) {
+    const view = listed(rows);
+    if (firm(view) === firm(bare)) return view;
+  }
+  return bare;
+}
+
+function fitTotal(source: LeadViewSource): ResumeLeadView {
+  const view = fitSource(source);
+  if (!source.holdsTotal || view.budget.limitBytes === RESUME_LEAD_BYTES) return view;
+  // The board gives the total too. It never costs a text, a note or a PR head here.
+  const without = fitSource({ ...source, holdsTotal: undefined });
+  const { holdsTotal: _total, budget: _budget, ...rest } = view;
+  const { budget: _other, ...same } = without;
+  return JSON.stringify(rest) === JSON.stringify(same) ? view : without;
+}
+
+function fitSource(source: LeadViewSource): ResumeLeadView {
   const heads = source.prs.heads?.length ?? 0;
-  // Room for the budget object itself.
-  const fits = (kept: Kept, limit: number) => size(build(source, kept)) + 48 <= limit;
+  // Room for the budget object itself: exactly its bytes when a hold's check line needs the rest.
+  const budgetBytes = source.brief ? 42 : 48;
+  const fits = (kept: Kept, limit: number) => size(build(source, kept)) + budgetBytes <= limit;
   // The longest prefix of PR heads that fits. All of them need no marker.
   const headsWithin = (kept: Kept, limitBytes: number): number => {
     if (fits({ ...kept, heads }, limitBytes)) return heads;
@@ -457,8 +561,21 @@ export function fitLeadView(source: LeadViewSource): ResumeLeadView {
   for (const limit of source.ambiguousDirection
     ? [RESUME_LEAD_MAX_BYTES]
     : [RESUME_LEAD_BYTES, RESUME_LEAD_MAX_BYTES]) {
+    if (limit === RESUME_LEAD_MAX_BYTES) source = { ...source, ...source.brief };
     for (const step of [...STEPS, BARE])
-      if (fits({ ...whole, step, heads }, limit)) return withJobs({ ...whole, step, heads }, limit);
+      if (fits({ ...whole, step, heads }, limit)) {
+        // A bare "…" says nothing. Print text past the first ceiling, with 1 KB left for what is added later.
+        const text =
+          limit === RESUME_LEAD_BYTES &&
+          source.directives.some((note) => noteOf(note, step[0]).text === '…') &&
+          STEPS.find(
+            (roomy) =>
+              roomy[0] && fits({ ...whole, step: roomy, heads }, RESUME_LEAD_MAX_BYTES - 1024),
+          );
+        return text
+          ? withJobs({ ...whole, step: text, heads }, RESUME_LEAD_MAX_BYTES)
+          : withJobs({ ...whole, step, heads }, limit);
+      }
     if (fits({ ...whole, step: BARE }, limit)) return withJobs({ ...whole, step: BARE }, limit);
   }
 
@@ -466,7 +583,10 @@ export function fitLeadView(source: LeadViewSource): ResumeLeadView {
   // Give up the recheck cursor and field projections before queue evidence
   // or an outage diagnostic displaces a STOP. Keep every exact note selector.
   const compactReads =
-    !!source.prs.savedPrQueue || !!source.ambiguousDirection || source.prs.state === 'unavailable';
+    !!source.holdsCheck ||
+    !!source.prs.savedPrQueue ||
+    !!source.ambiguousDirection ||
+    source.prs.state === 'unavailable';
   const guarded = { ...whole, step: BARE, compactReads, directives: false };
   if (fits(guarded, limit)) return withJobs(guarded, limit);
 
@@ -491,6 +611,10 @@ export function fitLeadView(source: LeadViewSource): ResumeLeadView {
       if (fits(small, limit)) return withJobs(small, limit);
     }
   }
+
+  // The command for a new checkpoint never costs a hold its text. It returns below.
+  const { newCheckpoint } = source;
+  source = { ...source, newCheckpoint: undefined };
 
   // Settle the action first, then add what fits: holds, blockers, other directives.
   const bare: Kept = {
@@ -519,7 +643,7 @@ export function fitLeadView(source: LeadViewSource): ResumeLeadView {
   }
   const addHolds = (rule: boolean) => {
     for (const hold of source.holds) {
-      if (Boolean(hold.rule) !== rule || size(hold) > limit) continue;
+      if (Boolean(hold.rule) !== rule || kept.holds.includes(hold) || size(hold) > limit) continue;
       const next = { ...kept, holds: [...kept.holds, hold] };
       if (fits(next, limit)) kept = next;
       else if (!rule && compactReads) {
@@ -531,6 +655,7 @@ export function fitLeadView(source: LeadViewSource): ResumeLeadView {
       }
     }
   };
+  const settled = kept;
   addHolds(false);
   // The last blocker removes its omission marker, so try the complete set first.
   // Root previews and optional field selectors give way before a parked decision.
@@ -556,6 +681,86 @@ export function fitLeadView(source: LeadViewSource): ResumeLeadView {
       }
     }
   }
+  // One long hold must not push another out of sight (T15916): give each a line, keeping the
+  // texts and blockers above when they fit beside it, then restore whole texts. A cut hold is
+  // not in `source.holds`, so `omitted` counts it.
+  // A line does for other sessions' holds too when rules of the lead need the room (T16129), as
+  // on the board within DIRECTIVE_BUDGET_BYTES.
+  const holds = source.holds.filter((hold) => !hold.rule);
+  let room = DIRECTIVE_BUDGET_BYTES;
+  const rules = source.holds.filter((hold) => {
+    if (!hold.rule || size(hold.text) > room) return false;
+    room -= size(hold.text);
+    return true;
+  });
+  const crowded =
+    rules.length > 0 &&
+    holds.some((hold) => hold.foreign) &&
+    !fits({ ...kept, holds: [...kept.holds, ...rules] }, limit);
+  const short = kept.holds.length < holds.length;
+  if (crowded || short) {
+    const before = crowded ? { ...kept, holds: kept.holds.filter((hold) => !hold.foreign) } : kept;
+    const quote = (hold: LeadHoldSource, bytes: number, each: boolean): LeadHoldSource => {
+      const text = each
+        ? holdLines(hold.text, bytes).join('\n') || cut(hold.text, bytes)
+        : firstHold(hold.text, bytes);
+      return size(text) < size(hold.text) ? { ...hold, text } : hold;
+    };
+    const tries: [blockers: readonly string[], whole: readonly LeadHoldSource[]][] = [
+      [source.blockers, before.holds],
+      [source.blockers, []],
+      [before.blockers, before.holds],
+      [[], []],
+    ];
+    const pages = tries.map(([blockers, whole]) =>
+      (
+        [
+          [240, true],
+          [120, true],
+          [60, true],
+          [30, true],
+          [60, false],
+          [30, false],
+        ] as const
+      ).map(([bytes, each]) => ({
+        ...settled,
+        directives: false,
+        compactOmissions: true,
+        reason: refusal,
+        blockers,
+        holds: holds.map((hold) => (whole.includes(hold) ? hold : quote(hold, bytes, each))),
+      })),
+    );
+    // A shorter line before a dropped PR head, and a dropped head before a cut text.
+    const sets = pages.flatMap((set) => [...set.map((page) => ({ ...page, heads })), ...set]);
+    const linesWith = (extra: readonly LeadHoldSource[]) =>
+      sets
+        .filter((page) => !extra.length || page.blockers.length >= kept.blockers.length)
+        .map((page) => ({ ...page, holds: [...page.holds, ...extra] }))
+        .find((page) => fits(page, limit));
+    // As many rules as fit beside those lines, newest first. Never at the cost of a blocker.
+    let count = crowded ? rules.length : 0;
+    let lines = linesWith(rules.slice(0, count));
+    while (!lines && count > 0) lines = linesWith(rules.slice(0, --count));
+    if (lines && (short || count > 0)) {
+      kept = { ...lines, heads: settled.heads };
+      for (const [i, hold] of holds.entries()) {
+        const next = { ...kept, holds: kept.holds.with(i, hold) };
+        if (fits(next, limit)) kept = next;
+      }
+      for (const blocker of kept.blockers.length ? [] : source.blockers) {
+        const next = { ...kept, blockers: [...kept.blockers, blocker] };
+        if (fits(next, limit)) kept = next;
+      }
+    }
+  }
+  const said = newCheckpoint
+    ? [newCheckpoint, `${newCheckpoint.split('. ', 1)[0]}. New checkpoint: ${source.more.lead}`]
+    : [];
+  const named = said
+    .map((line) => ({ ...source, newCheckpoint: line }))
+    .find((item) => size(build(item, kept)) + 48 <= limit);
+  if (named) source = named;
   addHolds(true);
   return withJobs(kept, limit);
 }
@@ -575,6 +780,9 @@ export function leadViewIncomplete(view: ResumeLeadView): string[] {
   if (view.incumbent.state !== 'live') gaps.add('incumbent');
   if (!view.cursor) gaps.add('cursor');
   if (view.pendingQuestions?.count === null) gaps.add('owner questions');
+  if (view.decisions?.count === null) gaps.add('decisions');
+  if (view.unmetVerdicts?.count === null) gaps.add('review verdicts');
+  if (view.changedSinceSave?.count === null) gaps.add('decision changes');
   if (view.reviewChildTasks === 'incomplete' || view.reviewChildTasks?.more)
     gaps.add('child task updates');
   const governed = view.workers?.governed;

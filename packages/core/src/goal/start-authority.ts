@@ -41,7 +41,7 @@ export type GoalStartDecision =
     }
   | {
       readonly allowed: false;
-      readonly reason: 'worker' | 'unbound' | 'adopted' | 'implicit' | 'unknown';
+      readonly reason: 'worker' | 'unbound' | 'adopted' | 'implicit' | 'undeclared' | 'unknown';
       readonly sessionId: string | null;
       readonly taskId: string | null;
       readonly harnessSessionId: string | null;
@@ -156,6 +156,71 @@ async function holdsProjectOffice(root: string, session: Session): Promise<boole
   return !copies.some((c) => c.role === `agent:${agent}`);
 }
 
+/**
+ * Whether the caller is the agent of a harness conversation no spawn recorded, acting in a
+ * session of that conversation (T16228). The harness itself tells its native subagents apart,
+ * so neither an implicit start nor a parent session leaves doubt. A harness without that
+ * evidence, such as Claude Code, never passes.
+ */
+async function ownsConversation(root: string, session: Session): Promise<boolean> {
+  const key = resolveTerminalKeys().find((k) => k.kind === 'provider');
+  const source = TERMINAL_KEY_SOURCES.find((s) => s.envVar === key?.source);
+  if (!key || !source?.rootEnvVar) return false;
+  if (process.env[source.rootEnvVar]?.trim() !== key.key.slice(`env:${key.source}=`.length))
+    return false;
+  const ids = new Set(await listProviderSessions(key.key, root));
+  if (!ids.has(session.id)) return false;
+  // A worker's conversation stays a worker's, whatever session it opens next.
+  for (const id of ids) {
+    const other = await getSession(id, root);
+    if (other && isSpawnedWorkerSession(other)) return false;
+  }
+  return !isSpawnedWorkerSession(session) && !(await hasSpawnedAncestor(root, session));
+}
+
+/** Where a refused worker sends its request (T16228). */
+export interface GoalRequestRoute {
+  /** A task that exists: the worker's own, else the goal's, else that of a session above it. */
+  readonly taskId: string | null;
+  /** The live session that may start the goal or delegate it. */
+  readonly lead: { readonly sessionId: string; readonly agent: string | null } | null;
+}
+
+/**
+ * The task and the lead for a worker's goal request.
+ *
+ * @param root - Project whose sessions and tasks are read.
+ * @param sessionId - The refused session.
+ * @param goalTasks - Tasks the goal links.
+ * @returns The first real task and the nearest live session above it with authority.
+ */
+export async function goalRequestRoute(
+  root: string,
+  sessionId: string,
+  goalTasks: readonly string[],
+): Promise<GoalRequestRoute> {
+  const own = await getSession(sessionId, root);
+  const seen = new Set<string>();
+  const tasks: (string | null | undefined)[] = [];
+  let lead: Session | null = null;
+  for (let at = own; at && !seen.has(at.id) && !lead; ) {
+    seen.add(at.id);
+    tasks.push(at.taskWork?.taskId, spawnHandleTaskId(at));
+    if (at === own) tasks.push(...goalTasks);
+    const above = at.spawnedBySessionId || at.parentSessionId;
+    if (at.status === 'active' && ((await recordedAuthority(root, at)) || (at !== own && !above)))
+      lead = at;
+    at = above ? await getSession(above, root) : null;
+  }
+  const accessor = await getTaskAccessor(root);
+  let taskId: string | null = null;
+  for (const id of tasks) if (id && !taskId && (await accessor.loadSingleTask(id))) taskId = id;
+  return {
+    taskId,
+    lead: lead && { sessionId: lead.id, agent: lead.agentHandle || lead.agentIdentifier || null },
+  };
+}
+
 /** Take the session id and its provider from the same lead record or terminal key. */
 function harnessSessionOf(root: string, sessionId: string | null) {
   const record = listLeadRecords(root).find((r) => r.cleoSessionId === sessionId);
@@ -212,9 +277,13 @@ export function recordHarnessCommand(target: string): string {
  * Decide whether the calling session may start a goal, and under whose delegation.
  *
  * @param projectRoot - Project whose session store and lead records are read.
+ * @param target - Harness session the goal is meant for; the caller's own when omitted.
  * @returns The authority to record, or why there is none.
  */
-export async function resolveGoalStartAuthority(projectRoot: string): Promise<GoalStartDecision> {
+export async function resolveGoalStartAuthority(
+  projectRoot: string,
+  target?: string,
+): Promise<GoalStartDecision> {
   const bound = await resolveBoundSession(projectRoot, undefined, { readOnly: true });
   // An adopted session's lead record names someone else's harness session.
   const { harnessSessionId, provider } = harnessSessionOf(
@@ -243,19 +312,24 @@ export async function resolveGoalStartAuthority(projectRoot: string): Promise<Go
   // An agent that only adopted a human's tab has none of that session's standing.
   if (bound.adopted) return { allowed: false, reason: 'adopted', ...refused };
 
+  const child = isChildSession(session);
+  // T16228: such a session counts as a root one, but only for its own conversation.
+  const owns =
+    (child || isImplicitSession(session)) &&
+    (target === undefined || target === harnessSessionId) &&
+    (await ownsConversation(projectRoot, session));
   // T15649: any process in the harness may have made CLEO start it, so it proves no role.
-  if (isImplicitSession(session)) return { allowed: false, reason: 'implicit', ...refused };
+  if (isImplicitSession(session) && !owns)
+    return { allowed: false, reason: 'implicit', ...refused };
 
   const authority = await recordedAuthority(projectRoot, session);
   if (authority) return { allowed: true, authority, harnessSessionId, provider };
   const { harnessDoubt, isLeadSession } = await import('../sessions/lead-checkpoint.js');
-  const child = isChildSession(session);
   // A declared role is inherited by every child process, so it counts only in a harness no
   // other live session shares.
   if (
     (role === 'lead' || role === 'orchestrator') &&
-    !child &&
-    !(await harnessDoubt(projectRoot, session))
+    (owns || (!child && !(await harnessDoubt(projectRoot, session))))
   )
     return {
       allowed: true,
@@ -282,5 +356,9 @@ export async function resolveGoalStartAuthority(projectRoot: string): Promise<Go
         delegation: { kind: 'project-lead', epicId: null },
       },
     };
-  return { allowed: false, reason: child ? 'worker' : 'unknown', ...refused };
+  return {
+    allowed: false,
+    reason: owns ? 'undeclared' : child ? 'worker' : 'unknown',
+    ...refused,
+  };
 }

@@ -37,7 +37,7 @@ import {
   judgeGrammarOutline,
   TOOLCHAIN_EXECUTABLES,
 } from './lib/packed-grammars.mjs';
-import { sandboxEnvironment } from './lib/sandbox-env.mjs';
+import { allowSandboxStores, sandboxEnvironment } from './lib/sandbox-env.mjs';
 
 const REPO_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 const PUBLISHED_PKGS = [
@@ -988,6 +988,7 @@ process.stdout.write(JSON.stringify(result.data));
         CLEO_ROOT: project,
         CLEO_PROJECT_ROOT: project,
         CLEO_DIR: join(project, '.cleo'),
+        ...allowSandboxStores({ ...env, CLEO_DIR: join(project, '.cleo') }),
         PATH: `${bin}${process.platform === 'win32' ? ';' : ':'}${env.PATH ?? ''}`,
       },
       timeout: 30_000,
@@ -1383,14 +1384,17 @@ async function verifyPackedRuntimeInScope(app, root, env, deadlineAt) {
   process.once('SIGTERM', interrupted);
   process.once('SIGINT', interrupted);
   try {
-    runCli('session-start', [
+    // A node host identifies no agent: each later call names its session (T15876).
+    runtimeEnv.CLEO_SESSION_ID = runCli('session-start', [
       'session',
       'start',
       '--scope',
       'global',
       '--name',
       'Packed artifact fixture',
-    ]);
+      '--field',
+      '/data/id',
+    ]).trim();
     const saga = runCli('saga-create', [
       'saga',
       'create',
@@ -1510,6 +1514,7 @@ async function verifyPackedRuntimeInScope(app, root, env, deadlineAt) {
     const modelEnv = {
       ...env,
       CLEO_HOME: modelHome,
+      ...allowSandboxStores({ ...env, CLEO_HOME: modelHome }),
       NODE_OPTIONS: `--max-old-space-size=2048 --import=${modelGuard}`,
       CLEO_TEST_MODEL_RECEIPT: join(root, 'model-network.jsonl'),
       OMP_NUM_THREADS: '2',

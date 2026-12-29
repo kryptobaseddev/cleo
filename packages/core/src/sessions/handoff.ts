@@ -22,6 +22,7 @@ import type {
   ScoreTaskContext,
   Session,
   SessionContinuation,
+  SessionEndInputs,
   SessionEndResult,
   SessionHandoffShowParams,
   Task,
@@ -569,34 +570,148 @@ const holdNoun = /^[\t\p{Zs}-]+music\b/iu;
 const sentenceEnd = /[.!?](?=\s|$)|[\r\n\u2028\u2029]/u;
 const releaseCondition = /\b(?:until|pending|awaiting|unless)\b/iu;
 
+/** What {@link markRecoveredEnd} writes before a text, or its short form in a cut line. @internal */
+export const recoveredMark = /^\s*\[recovered(?: from \S+, end interrupted \S+)?\]/u;
+
+function isHoldSentence(marked: string): boolean {
+  const sentence = marked.replace(recoveredMark, '');
+  const match = directive.exec(sentence);
+  if (!match) return false;
+  const prefix = match[1]!;
+  const word = match[2]!;
+  const rest = sentence.slice(match[0].length);
+  // List markers are decoration, never a reason to classify the line.
+  // Only punctuation paired with the keyword makes it explicit.
+  if (
+    /^(?:\*\*)?[\t\p{Zs}]*:/u.test(rest) ||
+    (prefix.endsWith('[') && rest.startsWith(']')) ||
+    (prefix.endsWith('(') && rest.startsWith(')')) ||
+    (/["'“‘]$/u.test(prefix) && /^["'”’]/u.test(rest))
+  )
+    return true;
+
+  // Stop-gap, stop-loss and hold music are nouns even in uppercase.
+  if ((word.toUpperCase() === 'HOLD' ? holdNoun : stopNoun).test(rest)) return false;
+  if (word === word.toUpperCase()) return true;
+  return (
+    (word === 'Stop' || word === 'Hold') &&
+    (/^[\t\p{Zs}]+all\b/iu.test(rest) || releaseCondition.test(rest))
+  );
+}
+
+const noteStamp = /^\d{4}-\d\d-\d\d \d\d:\d\d:\d\d UTC: /;
+
+/**
+ * A stored task note split from the stamp `tasks.update` wrote.
+ *
+ * @param note - The whole stored note.
+ * @param isoOf - Reads the stamp; pass one that returns null when the time is not needed.
+ * @returns The time and the text after it.
+ */
+export function splitNote(
+  note: string,
+  isoOf: (stamp?: string) => string | null,
+): { at: string | null; text: string } {
+  const stamp = noteStamp.exec(note)?.[0] ?? '';
+  return { at: isoOf(stamp.slice(0, 19) || undefined), text: note.slice(stamp.length) };
+}
+
+/**
+ * Bytes the current directives may take in a lead read. It decides what that read shows,
+ * never what may be recorded: an add is not refused for size.
+ */
+export const DIRECTIVE_BUDGET_BYTES = 2048;
+
 /** Recognize explicit markers, capitalized commands and conditional instructions. @internal */
 export function isSessionHold(text: string): boolean {
-  for (const sentence of text.split(sentenceEnd)) {
-    const match = directive.exec(sentence);
-    if (!match) continue;
-    const prefix = match[1]!;
-    const word = match[2]!;
-    const rest = sentence.slice(match[0].length);
-    // List markers are decoration, never a reason to classify the line.
-    // Only punctuation paired with the keyword makes it explicit.
-    if (
-      /^(?:\*\*)?[\t\p{Zs}]*:/u.test(rest) ||
-      (prefix.endsWith('[') && rest.startsWith(']')) ||
-      (prefix.endsWith('(') && rest.startsWith(')')) ||
-      (/["'“‘]$/u.test(prefix) && /^["'”’]/u.test(rest))
-    )
-      return true;
+  return text.split(sentenceEnd).some(isHoldSentence);
+}
 
-    // Stop-gap, stop-loss and hold music are nouns even in uppercase.
-    if ((word.toUpperCase() === 'HOLD' ? holdNoun : stopNoun).test(rest)) continue;
-    if (word === word.toUpperCase()) return true;
-    if (
-      (word === 'Stop' || word === 'Hold') &&
-      (/^[\t\p{Zs}]+all\b/iu.test(rest) || releaseCondition.test(rest))
-    )
-      return true;
+const lineEnd = /\r\n|[\r\n\u2028\u2029]/u;
+const bareMarker = /^[^\p{L}\p{N}]*(?:STOP|HOLD)[^\p{L}\p{N}]*$/iu;
+const listItem = /^\s*(?:[-*+•☐]|\d+[.)])\s|^\s+\S/u;
+
+/**
+ * Every STOP or HOLD of a text, each from the sentence {@link isSessionHold} accepts (T15916).
+ * It runs to the end of its line or the next hold. The next line belongs to it too when the
+ * marker stands alone, the line is unfinished, or a list follows.
+ * @internal
+ */
+export function holdExcerpts(text: string): string[] {
+  const starts: number[] = [];
+  let from = 0;
+  for (const sentence of text.split(sentenceEnd)) {
+    if (isHoldSentence(sentence)) starts.push(from);
+    // Every separator is one code unit.
+    from += sentence.length + 1;
   }
-  return false;
+  return starts.map((start, i) => {
+    const [first = '', ...rest] = text
+      .slice(start, starts[i + 1])
+      .trim()
+      .split(lineEnd);
+    const kept = [first];
+    let last = first;
+    for (const line of rest) {
+      const open = bareMarker.test(last.replace(recoveredMark, '')) || /:[*_]*\s*$/u.test(last);
+      if (!line.trim()) {
+        if (!open) break;
+        continue;
+      }
+      if (!open && /[.!?][^\p{L}\p{N}]*$/u.test(last) && !listItem.test(line)) break;
+      kept.push(line);
+      last = line;
+    }
+    return kept.join('\n').trimEnd();
+  });
+}
+
+/**
+ * Say in the instructions of an interrupted end which session gave them and when, so that
+ * nobody takes them for a newer order (T16277). The note starts with it, and each STOP or
+ * HOLD carries it, so a directive or an excerpt taken from the text keeps it. A text that
+ * already has a mark keeps that one: a resumed session may end again with a recovered note.
+ *
+ * @param inputs - The instructions as given.
+ * @param sessionId - The session that gave them.
+ * @param savedAt - When, ISO-8601.
+ * @returns The marked instructions, always with a note.
+ * @task T16277
+ */
+export function markRecoveredEnd(
+  inputs: SessionEndInputs,
+  sessionId: string,
+  savedAt: string,
+): SessionEndInputs {
+  // To the minute: short lead reads cut each hold.
+  const mark = `[recovered from ${sessionId}, end interrupted ${savedAt.slice(0, 16)}Z]`;
+  const markHolds = (text: string): string => {
+    let out = '';
+    let from = 0;
+    for (const sentence of text.split(sentenceEnd)) {
+      out +=
+        isHoldSentence(sentence) && !recoveredMark.test(sentence)
+          ? sentence.replace(/^\s*/u, (space) => `${space}${mark} `)
+          : sentence;
+      // Every separator is one code unit.
+      out += text.charAt(from + sentence.length);
+      from += sentence.length + 1;
+    }
+    return out;
+  };
+  const note = markHolds((inputs.note ?? '').trim());
+  const { nextAction, continuation } = inputs;
+  return {
+    note: recoveredMark.test(note) ? note : `${mark} ${note}`.trim(),
+    ...(nextAction && { nextAction: markHolds(nextAction) }),
+    ...(continuation && {
+      continuation: {
+        ...continuation,
+        ...(continuation.nextActions && { nextActions: continuation.nextActions.map(markHolds) }),
+        ...(continuation.blockers && { blockers: continuation.blockers.map(markHolds) }),
+      },
+    }),
+  };
 }
 
 function evidenceClass(row: HandoffEvidence) {

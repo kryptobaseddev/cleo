@@ -603,6 +603,12 @@
           "default": 0,
           "description": "Byte cap on .cleo/backups/sqlite (T14278). After every snapshot the oldest provably redundant snapshot sets (each covered by a newer snapshot that opens) are removed until the directory fits. 0 means five times the live store's size."
         },
+        "autoMinAgeMinutes": {
+          "type": "number",
+          "minimum": 0,
+          "default": 60,
+          "description": "An automatic copy (session end, after a write) is skipped while a verified copy younger than this many minutes exists (T16331). 0 turns the rule off. Copies before a repair, migration or upgrade, and copies made by hand, are always made."
+        },
         "maxSnapshots": {
           "type": "integer",
           "minimum": 0,
@@ -1390,6 +1396,18 @@
       },
       "default": {
         "mode": "strict"
+      }
+    },
+    "worktree": {
+      "type": "object",
+      "description": "Worktree settings (T16296).",
+      "additionalProperties": false,
+      "properties": {
+        "holdRemoval": {
+          "type": "boolean",
+          "default": false,
+          "description": "Keep every worktree and branch until someone runs cleo worktree destroy. The daily census, the cleanup after a merge, task completion and the daemon then only report. The project or the global config can set it; either one holds."
+        }
       }
     },
     "contributor": {

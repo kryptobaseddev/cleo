@@ -602,9 +602,17 @@ export type QueryTasksFrontierData = {
          */
         rootId: string;
         /**
-         * Optional assignee/role lane filter
+         * Optional task kind filter (stored role, e.g. work or bug)
          */
         role?: string;
+        /**
+         * Tasks per page (default 20, maximum 500)
+         */
+        limit?: number;
+        /**
+         * Use pageInfo.nextCursor with the same root and role
+         */
+        cursor?: string;
     };
     path?: never;
     query?: never;
@@ -613,13 +621,20 @@ export type QueryTasksFrontierData = {
 
 export type QueryTasksFrontierResponses = {
     /**
-     * Workgraph result — top-level keys: rootId, role, groups. Pointers are rooted at /data/<key>.
+     * Workgraph result — top-level keys: rootId, role, pageInfo, groups. Pointers are rooted at /data/<key>.
      */
     200: {
         success: true;
         data: {
             rootId: string;
             role?: string;
+            pageInfo: {
+                nextCursor?: string;
+                hasMore: boolean;
+                total: number;
+                ready: number;
+                blocked: number;
+            };
             groups: {
                 ready: Array<{
                     id: string;
@@ -631,7 +646,7 @@ export type QueryTasksFrontierResponses = {
                     role?: string;
                     dependencyBlockers: Array<{
                         taskId: string;
-                        status: 'pending' | 'active' | 'blocked' | 'done' | 'cancelled' | 'archived' | 'proposed';
+                        status: 'pending' | 'active' | 'blocked' | 'done' | 'cancelled' | 'archived' | 'proposed' | 'unknown';
                     }>;
                     gateBlockers: Array<{
                         gate: 'implemented' | 'testsPassed' | 'qaPassed' | 'cleanupDone' | 'securityPassed' | 'documented' | 'nexusImpact';
@@ -647,7 +662,7 @@ export type QueryTasksFrontierResponses = {
                     role?: string;
                     dependencyBlockers: Array<{
                         taskId: string;
-                        status: 'pending' | 'active' | 'blocked' | 'done' | 'cancelled' | 'archived' | 'proposed';
+                        status: 'pending' | 'active' | 'blocked' | 'done' | 'cancelled' | 'archived' | 'proposed' | 'unknown';
                     }>;
                     gateBlockers: Array<{
                         gate: 'implemented' | 'testsPassed' | 'qaPassed' | 'cleanupDone' | 'securityPassed' | 'documented' | 'nexusImpact';
@@ -747,6 +762,13 @@ export type QueryTasksWorkgraphAuditResponses = {
             frontier: {
                 rootId: string;
                 role?: string;
+                pageInfo: {
+                    nextCursor?: string;
+                    hasMore: boolean;
+                    total: number;
+                    ready: number;
+                    blocked: number;
+                };
                 groups: {
                     ready: Array<{
                         id: string;
@@ -758,7 +780,7 @@ export type QueryTasksWorkgraphAuditResponses = {
                         role?: string;
                         dependencyBlockers: Array<{
                             taskId: string;
-                            status: 'pending' | 'active' | 'blocked' | 'done' | 'cancelled' | 'archived' | 'proposed';
+                            status: 'pending' | 'active' | 'blocked' | 'done' | 'cancelled' | 'archived' | 'proposed' | 'unknown';
                         }>;
                         gateBlockers: Array<{
                             gate: 'implemented' | 'testsPassed' | 'qaPassed' | 'cleanupDone' | 'securityPassed' | 'documented' | 'nexusImpact';
@@ -774,7 +796,7 @@ export type QueryTasksWorkgraphAuditResponses = {
                         role?: string;
                         dependencyBlockers: Array<{
                             taskId: string;
-                            status: 'pending' | 'active' | 'blocked' | 'done' | 'cancelled' | 'archived' | 'proposed';
+                            status: 'pending' | 'active' | 'blocked' | 'done' | 'cancelled' | 'archived' | 'proposed' | 'unknown';
                         }>;
                         gateBlockers: Array<{
                             gate: 'implemented' | 'testsPassed' | 'qaPassed' | 'cleanupDone' | 'securityPassed' | 'documented' | 'nexusImpact';
@@ -6942,7 +6964,7 @@ export type MutateTasksStartData = {
          */
         taskId: string;
         /**
-         * Take over another session's EXPIRED claim lease (audited)
+         * Take over a lease that expired, or whose holder session ended or process is proven dead (audited)
          */
         takeOver?: boolean;
         /**
@@ -7171,7 +7193,7 @@ export type MutateTasksClaimData = {
          */
         renew?: boolean;
         /**
-         * Take over another session's EXPIRED lease (audited)
+         * Take over a lease that expired, or whose holder session ended or process is proven dead (audited)
          */
         takeOver?: boolean;
         /**
@@ -7194,7 +7216,7 @@ export type MutateTasksClaimData = {
 
 export type MutateTasksClaimResponses = {
     /**
-     * The lease now held by your session is at /data/claim; renew it with --renew. Another holder fails with E_TASK_CLAIMED (exit 35): --take-over (expired) or --force-claim (live).
+     * The lease now held by your session is at /data/claim; renew it with --renew. Another holder fails with E_TASK_CLAIMED (exit 35): --take-over (expired lease, or ended or dead holder) or --force-claim (live holder, owner decision).
      */
     200: {
         success: true;
@@ -7687,7 +7709,7 @@ export type MutateSessionDirectiveReplaceResponse = MutateSessionDirectiveReplac
 export type MutateSessionDirectiveRetireData = {
     body: {
         /**
-         * Current directive id
+         * Current directive id, or <taskId>#<note number> for a hold in a task note
          */
         id: string;
         /**
@@ -7975,7 +7997,7 @@ export type MutateOrchestratePivotData = {
          */
         blocksFrom?: boolean;
         /**
-         * Take over another session's EXPIRED claim on toTaskId (audited)
+         * Take over a lease that expired, or whose holder session ended or process is proven dead, on toTaskId (audited)
          */
         takeOver?: boolean;
         /**
@@ -8183,6 +8205,10 @@ export type MutateMemoryPatternStoreData = {
          * context parameter
          */
         context: string;
+        /**
+         * Source document by slug, id or SHA-256; an unknown one is refused and nothing is stored
+         */
+        linkedDoc?: string;
     };
     path?: never;
     query?: never;
@@ -8220,6 +8246,10 @@ export type MutateMemoryLearningStoreData = {
          * source parameter
          */
         source: string;
+        /**
+         * Source document by slug, id or SHA-256; an unknown one is refused and nothing is stored
+         */
+        linkedDoc?: string;
     };
     path?: never;
     query?: never;
@@ -14848,6 +14878,10 @@ export type QueryDocsSearchData = {
          * Optional owner scope
          */
         ownerId?: string;
+        /**
+         * Registered local project name or ID for read-only CLI search
+         */
+        project?: string;
         /**
          * Maximum matches
          */

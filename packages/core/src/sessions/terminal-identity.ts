@@ -126,6 +126,12 @@ export interface TerminalKeySource {
    * for a name it does not know, so that answer would prove nothing.
    */
   readonly mailboxCli?: string;
+  /**
+   * The variable that names the ROOT conversation (T16228). A native subagent has its own
+   * {@link envVar} and shares this one, so equal values mark the conversation's own agent.
+   * Absent when the harness exports nothing that tells the two apart.
+   */
+  readonly rootEnvVar?: string;
 }
 
 /**
@@ -157,6 +163,8 @@ export const TERMINAL_KEY_SOURCES: readonly TerminalKeySource[] = [
     resumable: true,
     programs: ['codex'],
     mailboxCli: 'codex',
+    // "The shared root-session identity": codex-rs/core/src/exec_env.rs, inject_session_env.
+    rootEnvVar: 'CODEX_SESSION_ID',
   },
   {
     envVar: 'GEMINI_SESSION_ID',
@@ -588,6 +596,21 @@ export type ProcessRowLookup = (pid: number) => ProcessRow | null;
  * @returns The row, or `null`.
  */
 export function readProcessRow(pid: number): ProcessRow | null {
+  return queryProcessRow(pid) ?? null;
+}
+
+/** How long `ps` may take to read a row. A loaded machine exceeds it (T15970). */
+let rowTimeoutMs = 1000;
+
+/** The one longer wait after a timeout. Later rows start with it. */
+const SLOW_ROW_TIMEOUT_MS = 5000;
+
+/**
+ * {@link readProcessRow}, with `undefined` for a `ps` that ran and named no process, failed or
+ * never answered in time. Whether the pid runs is then for {@link isPidAlive} to say. A `ps` that
+ * did not start or was killed gets one more try. `patient`: wait once longer after a timeout.
+ */
+function queryProcessRow(pid: number, retry = true, patient = true): ProcessRow | null | undefined {
   if (process.platform === 'win32' || !Number.isInteger(pid) || pid <= 1) return null;
   try {
     const out = execFileSync(
@@ -595,13 +618,13 @@ export function readProcessRow(pid: number): ProcessRow | null {
       ['-o', 'ppid=', '-o', 'lstart=', '-o', 'args=', '-p', String(pid)],
       boundedExecOptions({
         encoding: 'utf8',
-        timeout: 1000,
+        timeout: rowTimeoutMs,
         stdio: ['ignore', 'pipe', 'ignore'],
         env: { ...process.env, ...PS_STABLE_ENV },
       }),
     ).trim();
     const match = /^(\d+)\s+(\S+\s+\S+\s+\S+\s+\S+\s+\S+)\s*(.*)$/.exec(out);
-    if (!match) return null;
+    if (!match) return undefined;
     const args = (match[3] ?? '').trim();
     return {
       entry: {
@@ -612,8 +635,16 @@ export function readProcessRow(pid: number): ProcessRow | null {
       },
       args: args === '' ? null : args,
     };
-  } catch {
-    return null;
+  } catch (error) {
+    const code = error instanceof Error && 'code' in error ? error.code : undefined;
+    if (code === 'ENOENT' || code === 'EACCES' || code === 'EPERM') return null;
+    if (code !== 'ETIMEDOUT') {
+      const exited = error instanceof Error && 'status' in error && error.status !== null;
+      return retry && !exited ? queryProcessRow(pid, false, patient) : undefined;
+    }
+    if (!patient || rowTimeoutMs >= SLOW_ROW_TIMEOUT_MS) return undefined;
+    rowTimeoutMs = SLOW_ROW_TIMEOUT_MS;
+    return queryProcessRow(pid);
   }
 }
 
@@ -668,8 +699,52 @@ const HARNESS_HINTS_FILE = 'harness-anchor-hints.json';
 /** Slack for the boot-time estimate (`os.uptime()` against the wall clock). */
 const BOOT_SLACK_MS = 5000;
 
+/** The agent name on a qualified provider or process key. */
+export function callerAgent(
+  keys: readonly Pick<TerminalKey, 'key' | 'kind'>[],
+): string | undefined {
+  const agent = keys.find((k) => k.kind === 'agent');
+  const harness = keys.find((k) => k.kind === 'harness');
+  return agent?.key.match(/\|agent:([^|]+)$/)?.[1] ?? harness?.key.match(/#agent=([^|]+)/)?.[1];
+}
+
+/** Conversation recorded directly, on a qualified agent key, or under its harness process. */
+export function conversationKey(keys: readonly Pick<TerminalKey, 'key'>[]): string | undefined {
+  for (const { key } of keys) {
+    const match = /(?:^|\|)(env:([A-Z0-9_]+)=[^|]+)/.exec(key);
+    if (match && TERMINAL_KEY_SOURCES.some((s) => s.kind === 'provider' && s.envVar === match[2]))
+      return match[1];
+  }
+  return undefined;
+}
+
+/**
+ * Whether the caller's own process recorded this key for an earlier conversation. `/clear` gives a
+ * running Claude Code a new conversation id, and it runs one at a time, so the old one is over
+ * (T15876). Other harnesses may run several in one process: there a live process stays a holder.
+ *
+ * @param key - A recorded binding key.
+ * @param keys - The caller's identity keys.
+ * @returns `true` when only the caller's process, before its `/clear`, held the key.
+ * @task T15876
+ */
+export function movedOn(key: string, keys: readonly TerminalKey[]): boolean {
+  const provider = keys.find((k) => k.kind === 'provider');
+  const own = keys.find((k) => k.key.startsWith('harness:claude:'))?.key.split(/[#|]/)[0];
+  const [process, conversation, more] = key.split('|');
+  // Another agent name in this process may be a subagent that still runs.
+  const agent = callerAgent(keys);
+  return (
+    !!provider &&
+    process?.split('#')[0] === own &&
+    !!conversation?.startsWith(`env:${provider.source}=`) &&
+    conversation !== provider.key &&
+    (more === undefined || (!!agent && more === `agent:${agent}`))
+  );
+}
+
 /** Hash of a provider key; the file never stores the key itself. */
-function hintId(providerKey: string): string {
+export function hintId(providerKey: string): string {
   return createHash('sha256').update(providerKey).digest('hex').slice(0, 32);
 }
 
@@ -1345,7 +1420,13 @@ const liveAnchors: LiveMemo<AncestorAnchor | null> = new Map();
 const liveProviderChoices: LiveMemo<ProviderChoice> = new Map();
 
 /** Process rows read for the live caller, shared by the provider and the anchor walk. */
-const liveRows: LiveMemo<ProcessRow | null> = new Map();
+const liveRows: LiveMemo<ProcessRow | null | undefined> = new Map();
+
+/** The live caller's part of a memo key: its parent pid and its own start time. */
+function liveCallerPrefix(): string {
+  const callerStart = Reflect.get(globalThis, CALLER_START_KEY);
+  return `${process.ppid}:${typeof callerStart === 'string' ? callerStart : ''}:`;
+}
 
 /**
  * `compute()` memoised for the live caller. Keyed by the parent pid and its
@@ -1354,8 +1435,7 @@ const liveRows: LiveMemo<ProcessRow | null> = new Map();
  * pid must not reuse an earlier caller's value.
  */
 function memoLive<T>(memo: LiveMemo<T>, key: string, compute: () => T): T {
-  const callerStart = Reflect.get(globalThis, CALLER_START_KEY);
-  const memoKey = `${process.ppid}:${typeof callerStart === 'string' ? callerStart : ''}:${key}`;
+  const memoKey = liveCallerPrefix() + key;
   const known = memo.get(memoKey);
   if (known) return known.value;
   const value = compute();
@@ -1367,9 +1447,91 @@ function memoLive<T>(memo: LiveMemo<T>, key: string, compute: () => T): T {
   return value;
 }
 
-/** {@link readProcessRow}, at most once per pid for the live caller. */
+/**
+ * Set on `globalThis` by the CLI entry to what its launcher passed in `CLEO_LAUNCHER_PARENT`:
+ * `<launcher pid>:<pid of the launcher's parent>` (T16024).
+ */
+export const LAUNCHER_PARENT_KEY: unique symbol = Symbol.for('cleocode.sessions.launcherParent');
+
+/**
+ * The parent of the launcher that started this process. An inherited value names another launcher,
+ * and one that leads back to the launcher or to this process is no parent.
+ */
+function launcherParent(): number | null {
+  const passed = Reflect.get(globalThis, LAUNCHER_PARENT_KEY);
+  const match = typeof passed === 'string' ? /^(\d+):(\d+)$/.exec(passed) : null;
+  if (!match || match[1] === match[2]) return null;
+  const parent = Number(match[2]);
+  return Number(match[1]) === process.ppid && parent !== process.pid ? parent : null;
+}
+
+/**
+ * {@link readProcessRow}, at most once per pid for the live caller. CLEO's launcher stands between
+ * the CLI and its caller: when `ps` cannot read it, the walk goes on at the parent it passed.
+ */
 function readLiveRow(pid: number): ProcessRow | null {
-  return memoLive(liveRows, String(pid), () => readProcessRow(pid));
+  const read = (): ProcessRow | null | undefined => {
+    const parent = pid === process.ppid ? launcherParent() : null;
+    if (parent === null) return queryProcessRow(pid);
+    const launcher = { pid, ppid: parent, startedAt: '', command: 'cleo' };
+    return queryProcessRow(pid, true, false) ?? { entry: launcher, args: null };
+  };
+  return memoLive(liveRows, String(pid), read) ?? null;
+}
+
+/**
+ * The running ancestor that `ps` could not read for the live caller, or `null` (T15970).
+ * {@link resolveTerminalKeys} then names no harness although there may be one. A `ps` that is
+ * missing or that a sandbox does not let run is not reported: no harness is ever known there.
+ */
+export function unreadAncestor(): number | null {
+  const prefix = liveCallerPrefix();
+  for (const [key, { value }] of liveRows) {
+    if (value !== undefined || !key.startsWith(prefix)) continue;
+    const pid = Number(key.slice(prefix.length));
+    if (isPidAlive(pid)) return pid;
+  }
+  return null;
+}
+
+/** Whether this host has a `ps` that CLEO may start, whatever it answers. */
+function canRunPs(): boolean {
+  if (process.platform === 'win32') return false;
+  try {
+    execFileSync(
+      'ps',
+      ['-p', String(process.pid)],
+      boundedExecOptions({ timeout: 1000, stdio: 'ignore' }),
+    );
+    return true;
+  } catch (error) {
+    const code = error instanceof Error && 'code' in error ? error.code : undefined;
+    return code !== 'ENOENT' && code !== 'EACCES' && code !== 'EPERM';
+  }
+}
+
+/**
+ * Whether an agent harness runs above the caller, read up to init (T15876). `unread` proves
+ * neither: `ps` ran and failed for an ancestor, twice. `no-ps`: this host has no `ps` CLEO may run.
+ *
+ * @param ppid - Parent pid to start from. @defaultValue `process.ppid`
+ * @param readRow - Process-table reader. @defaultValue the live table
+ * @returns `none` only when every ancestor was read and none is a harness.
+ * @task T15876
+ */
+export function harnessAbove(
+  ppid: number = process.ppid,
+  readRow: ProcessRowLookup = (pid) => readLiveRow(pid) ?? readProcessRow(pid),
+): 'none' | 'harness' | 'unread' | 'no-ps' {
+  let pid = ppid;
+  for (let depth = 0; depth < 64; depth++) {
+    if (pid <= 1) return 'none';
+    const row = readRow(pid);
+    if (!row) return canRunPs() ? 'unread' : 'no-ps';
+    if (KNOWN_HARNESSES.has(programName(row.args ?? row.entry.command))) return 'harness';
+    pid = row.entry.ppid;
+  }
+  return 'unread';
 }
 
 /** Whether `options` inject no process reader, so the live process table is read. */

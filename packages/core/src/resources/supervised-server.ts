@@ -319,12 +319,16 @@ function numberFlag(raw: string | undefined): number | undefined {
  *
  * @param input - The command, its directory, flags and supervisor command.
  * @returns The registered job, its log file and its limits.
- * @throws CleoError SESSION_UNBOUND when no session is bound: a server belongs to a session.
+ * @throws CleoError SESSION_UNBOUND when no session is bound and none was inherited.
  * @task T15059
  */
-export async function startServerFromCli(
-  input: StartServerFromCliInput,
-): Promise<{ job: SessionBackgroundJob; logPath: string; limits: ServerLimits }> {
+export async function startServerFromCli(input: StartServerFromCliInput): Promise<{
+  job: SessionBackgroundJob;
+  logPath: string;
+  limits: ServerLimits;
+  /** Why no session owns the job, and how to list and stop it (T15876). */
+  notice?: string;
+}> {
   const limits = planServerLimits({
     ceilingMb: numberFlag(input.flags.ceilingMb),
     idleMinutes: numberFlag(input.flags.idleMinutes),
@@ -333,8 +337,12 @@ export async function startServerFromCli(
   const { getProjectRoot } = await import('../paths.js');
   const { getSession, resolveBoundSessionId } = await import('../store/session-store.js');
   const projectRoot = getProjectRoot();
-  const sessionId = input.sessionId ?? (await resolveBoundSessionId().catch(() => null));
-  if (!sessionId) {
+  const bound = input.sessionId ?? (await resolveBoundSessionId().catch(() => null));
+  const { resolveSessionIdFromEnv } = await import('../sessions/session-id.js');
+  // T15876: a caller refused the session it inherited still runs its server, recorded under
+  // no session ('' names none); its limits and its owner process still end it.
+  const sessionId = bound ?? (resolveSessionIdFromEnv() === null ? null : '');
+  if (sessionId === null) {
     // @sync-invariant none:local-only background-jobs.json is machine-local and never replicated
     throw new CleoError(
       ExitCode.SESSION_UNBOUND,
@@ -344,7 +352,7 @@ export async function startServerFromCli(
       },
     );
   }
-  const session = await getSession(sessionId).catch(() => null);
+  const session = sessionId ? await getSession(sessionId).catch(() => null) : null;
   const handle = session?.agentHandle ?? '';
   const taskId =
     session?.taskWork?.taskId ??
@@ -361,7 +369,14 @@ export async function startServerFromCli(
     limits,
     supervisor: input.supervisor,
   });
-  return { job, logPath: job.server?.logPath ?? '', limits };
+  return {
+    job,
+    logPath: job.server?.logPath ?? '',
+    limits,
+    ...(sessionId === '' && {
+      notice: `No session owns this job: ${resolveSessionIdFromEnv()} is another caller's session. The job stops at its limits${job.server?.ownerPid ? ' or when the process that started it exits' : ''}. List it with 'cleo session job list --id ${job.id}'; stop it with 'kill ${job.pid}'.`,
+    }),
+  };
 }
 
 /**
@@ -562,7 +577,9 @@ export interface SupervisedServerOutcome {
   killed: boolean;
 }
 
+/** The stop notice. It becomes a task note, so it names the job and never its command line (T16040). */
 function describeStop(
+  jobId: string,
   server: SessionSupervisedServer,
   reason: SupervisedServerStopReason,
   peak: number,
@@ -579,7 +596,7 @@ function describeStop(
     'supervisor-lost': 'its supervisor died, and the janitor stopped it',
     exited: 'it exited by itself',
   };
-  return `Supervised server stopped (${reason}): ${server.argv.join(' ')}: ${why[reason]}; peak footprint ${gib(peak)}${killed ? '; it ignored SIGTERM and was killed with SIGKILL' : ''}. Log: ${server.logPath}`;
+  return `Supervised server ${jobId} stopped (${reason}): ${why[reason]}; peak footprint ${gib(peak)}${killed ? '; it ignored SIGTERM and was killed with SIGKILL' : ''}. Log: ${server.logPath}`;
 }
 
 /** Record a stop on the job, keeping a reason recorded first. */
@@ -727,7 +744,7 @@ export async function superviseServer(
     guard.stdin?.destroy();
   }
   const final = reason ?? 'exited';
-  const message = describeStop(server, final, peakFootprintBytes, killed);
+  const message = describeStop(jobId, server, final, peakFootprintBytes, killed);
   try {
     writeSync(fd, `\n[cleo supervisor] ${message}\n`);
   } finally {
@@ -849,7 +866,7 @@ export async function reapOrphanedServers(
     reaped.push(job.id);
     await notify(
       stored,
-      describeStop(server, 'supervisor-lost', server.peakFootprintBytes, killed),
+      describeStop(job.id, server, 'supervisor-lost', server.peakFootprintBytes, killed),
     ).catch(() => undefined);
   }
   return reaped;

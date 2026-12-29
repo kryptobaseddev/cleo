@@ -54,7 +54,7 @@
 import type { LedgerOp, LedgerValue, LedgerWireValue } from '@cleocode/contracts/ledger';
 import { LEDGER_TXN_VERSION } from '@cleocode/contracts/ledger/version.js';
 import { SYNC_SCHEMA_VERSION } from '@cleocode/contracts/sync-schema.js';
-import { transformColumnValue } from '../../schema/schema-utils.js';
+import { transformColumnValue } from '../../schema/column-transforms.js';
 import { compareHlc, parseHlc } from '../hlc.js';
 import { canonicalJson } from '../sealer-values.js';
 import type {

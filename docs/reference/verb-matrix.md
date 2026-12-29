@@ -34,7 +34,9 @@ A real cut requires the invoking checkout to be at `origin/main`. Stable cuts
 also require `cleo docs rot --strict` to be clean and a passing real-store smoke
 receipt for the exact selected commit; prereleases report those two findings as
 warnings. A lower release still running blocks the cut unless explicitly allowed
-with `--allow-in-flight`.
+with `--allow-in-flight`; for a stable cut only a running stable release counts,
+so an automatic canary does not block it (T16071). The stable `release.yml` run
+then waits until the canary run has finished; a waiting run is never dropped.
 
 The required checks come from `CLEO_PR_REQUIRED_WORKFLOWS` when set, else
 `release.prRequiredWorkflows` in `.cleo/project-context.json`, else the built-in
@@ -170,7 +172,7 @@ stable `cut` requires it before tagging.
 | `X.Y.Z-canary.N` | `canary` | A `-canary` suffix without a number is refused. |
 | `X.Y.Z-alpha…`, `X.Y.Z-dev…` | `dev` | |
 | `X.Y.Z-beta…`, `X.Y.Z-rc…` | `beta` | |
-| `X.Y.Z` (stable) | `latest` | First publishes `X.Y.Z-rc.ci.<run number>` to `canary`, proves it installs from npm and runs the sandbox soak, then publishes `X.Y.Z` to `latest` from the same commit (T13181). Both go through OIDC; no npm token. |
+| `X.Y.Z` (stable) | `latest` | First publishes `X.Y.Z-rc.ci.<run number>` to `candidate`, proves it installs from npm and runs the sandbox soak, then publishes `X.Y.Z` to `latest` from the same commit (T13181). Both go through OIDC; no npm token. |
 
 Before the GitHub Release is built, `release.yml` runs two CHANGELOG steps in
 order: `cleo release write-changelog <ver>` writes the version section from the

@@ -1062,6 +1062,30 @@ describe('sweep closes the tasks a merged PR names (T14101)', () => {
     expect(existsSync(join(root, '.cleo', 'merge-sweep.json'))).toBe(true);
   });
 
+  it('T15876: closes beside another agent’s active session, and not as that session', async () => {
+    const id = await seedTask(['only criterion']);
+    const { createSession } = await import('../../store/session-store.js');
+    await createSession(
+      {
+        id: 'ses_20260101000000_aaaaaa',
+        name: 'lead',
+        status: 'active',
+        scope: { type: 'global' },
+        taskWork: { taskId: null, setAt: null },
+        startedAt: new Date().toISOString(),
+        agentHandle: 'lead',
+      },
+      root,
+    );
+    const { deps, calls } = fakeDeps([pr(10, `Closes: ${id} AC1`)]);
+    const result = await sweepMergedClosures(root, { force: true }, deps);
+    expect(result.closed).toEqual([id]);
+    expect(calls.complete).toEqual([id]);
+    const rows = await mergeRows(id);
+    expect(rows).toHaveLength(1);
+    expect(JSON.stringify(rows)).not.toContain('ses_20260101000000_aaaaaa');
+  });
+
   it('T14696: a flake stand-in closes through applyDirective, and the closed reason names the proving PR', async () => {
     const id = await seedTask(['first criterion']);
     const merge = 'a'.repeat(40);

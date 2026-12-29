@@ -14,6 +14,7 @@
 
 import { execFileSync } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
+import type { DatabaseSync } from 'node:sqlite';
 import type {
   GhPrViewPayload,
   LinkedPr,
@@ -187,15 +188,38 @@ export async function latestPrLinks(
   );
 }
 
+/**
+ * The tasks linked to these PRs.
+ *
+ * @param db - The project store.
+ * @param prs - PR numbers.
+ * @returns Their task ids.
+ */
+export function tasksLinkedToPrs(
+  db: Pick<DatabaseSync, 'prepare'>,
+  prs: readonly number[],
+): string[] {
+  return db
+    .prepare(
+      `SELECT DISTINCT task_id AS id FROM tasks_audit_log
+        WHERE action = ? AND CASE WHEN json_valid(details_json)
+          THEN json_extract(details_json, '$.prNumber') END IN (SELECT value FROM json_each(?))`,
+    )
+    .all(PR_LINK_ACTION, JSON.stringify(prs))
+    .flatMap(({ id }) => (typeof id === 'string' ? [id] : []));
+}
+
 async function appendLink(
   projectRoot: string,
   link: Omit<TaskPrLink, 'id' | 'by' | 'recordedAt'>,
   env: NodeJS.ProcessEnv,
 ): Promise<TaskPrLink> {
+  const { checkedEnvSessionId } = await import('../store/session-store.js');
+  const sessionId = await checkedEnvSessionId(projectRoot, env);
   const row: TaskPrLink = {
     id: randomUUID(),
     ...link,
-    by: env['CLEO_AGENT_ID'] || env['CLEO_SESSION_ID'] || 'unknown',
+    by: env['CLEO_AGENT_ID'] || sessionId || 'unknown',
     recordedAt: new Date().toISOString(),
   };
   const { getTaskAccessor } = await import('../store/data-accessor.js');
@@ -203,7 +227,7 @@ async function appendLink(
     action: PR_LINK_ACTION,
     taskId: row.taskId,
     actor: row.by,
-    sessionId: env['CLEO_SESSION_ID'] ?? null,
+    sessionId,
     timestamp: row.recordedAt,
     details: row,
   });

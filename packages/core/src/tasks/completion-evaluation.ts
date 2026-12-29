@@ -189,6 +189,7 @@ export async function evaluateCompletion(
 ): Promise<CompletionEvaluation> {
   const task = await accessor.loadSingleTask(taskId);
   if (!task) {
+    // @sync-invariant none:local-only no task to evaluate in this read-only project query
     throw new Error(`Task ${taskId} not found`);
   }
 

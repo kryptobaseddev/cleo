@@ -390,6 +390,10 @@ export async function supersedeDoc(
       );
     }
 
+    // T16080: the successor's node, owner links and `supersedes` edge; it never throws.
+    const { projectDocumentVersion } = await import('./projection.js');
+    await projectDocumentVersion(cwd, newSlug, 'cleo-docs-supersede');
+
     const edgeId = makeEdgeId(newRow.id, oldRow.id);
 
     const result: SupersedeDocResult = {

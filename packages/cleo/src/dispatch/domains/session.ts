@@ -44,7 +44,7 @@ import {
   wrapCoreResult,
 } from '../adapters/typed.js';
 import { bindSession, unbindSession } from '../context/session-context.js';
-import type { DispatchResponse, DomainHandler } from '../types.js';
+import type { DispatchResponse, DomainHandler, GatewaySource } from '../types.js';
 import { envelopeToEngineResult, handleErrorResult, unsupportedOp, wrapResult } from './_base.js';
 import { lazyOperation } from './lazy.js';
 
@@ -163,6 +163,7 @@ async function sessionBoardOp(
   const {
     computeFittedResumeBoard,
     computeLeadContinuity,
+    readLeadDecisionPage,
     readLeadHeadPage,
     readLeadCheckpointRecovery,
     readResumeEpicPage,
@@ -283,10 +284,8 @@ async function sessionBoardOp(
           data: await readLeadCheckpointItems(getProjectRoot(), cursor),
         };
       }
-      return {
-        success: true as const,
-        data: await readLeadCheckpointRecovery(getProjectRoot(), cursor === 'previous'),
-      };
+      const data = await readLeadCheckpointRecovery(getProjectRoot(), cursor === 'previous');
+      return { success: true as const, data };
     }
     if (
       params.jobs ||
@@ -298,6 +297,12 @@ async function sessionBoardOp(
       return invalid(
         'Use lead with only an optional recheck cursor, compact, prs and mbx settings',
       );
+    if (cursor?.startsWith('decisions.')) {
+      const page = await readLeadDecisionPage(getProjectRoot(), cursor);
+      return page
+        ? { success: true as const, data: page }
+        : invalid('Decision scope or listing changed. Restart with --cursor decisions.focus');
+    }
     if (cursor?.startsWith('heads.')) {
       if (prs === false) return invalid('A PR head cursor requires a live PR read');
       const page = await readLeadHeadPage(getProjectRoot(), cursor);
@@ -557,7 +562,9 @@ async function sessionLintOp(params: SessionLintParams) {
 async function sessionJobListOp(
   params: SessionContracts['job.list'][0],
 ): Promise<SessionContracts['job.list'][1]> {
-  const { listBackgroundJobs } = await import('@cleocode/core/sessions/background-jobs.js');
+  const { inspectBackgroundJob, listBackgroundJobs } = await import(
+    '@cleocode/core/sessions/background-jobs.js'
+  );
   const jobs = await listBackgroundJobs(getProjectRoot());
   // Agent inspection omits launch arguments and log paths. The board provides
   // recovery instructions for unheld jobs whose processes have exited.
@@ -568,16 +575,7 @@ async function sessionJobListOp(
           (params.id === undefined || params.id === job.id) &&
           (!params.gone || job.state === 'gone'),
       )
-      .map(({ id, purpose, pid, sessionId, state, goneReason, nonDurable, restartHold }) => ({
-        id,
-        purpose,
-        pid,
-        sessionId,
-        state,
-        goneReason,
-        nonDurable,
-        restartHold,
-      })),
+      .map(inspectBackgroundJob),
   };
 }
 
@@ -601,8 +599,8 @@ async function sessionJobReleaseOp(
 async function sessionDirectiveListOp(
   params: SessionContracts['directive.list'][0],
 ): Promise<SessionContracts['directive.list'][1]> {
-  const { listLeadDirectives } = await import('@cleocode/core/store/lead-directives.js');
-  return { directives: await listLeadDirectives(getProjectRoot(), params.taskId) };
+  const { listStandingInstructions } = await import('@cleocode/core/store/lead-directives.js');
+  return listStandingInstructions(getProjectRoot(), params.taskId);
 }
 
 async function sessionDirectiveAddOp(
@@ -1019,8 +1017,13 @@ export class SessionHandler implements DomainHandler {
    *
    * @param operation - The session query op name (e.g. 'status', 'list').
    * @param params - Raw params from the dispatcher (narrowed internally).
+   * @param source - Caller transport supplied by the dispatcher.
    */
-  async query(operation: string, params?: Record<string, unknown>): Promise<DispatchResponse> {
+  async query(
+    operation: string,
+    params?: Record<string, unknown>,
+    source?: GatewaySource,
+  ): Promise<DispatchResponse> {
     const startTime = Date.now();
 
     if (!QUERY_OPS.has(operation)) {
@@ -1036,7 +1039,30 @@ export class SessionHandler implements DomainHandler {
         operation as keyof SessionOps & string,
         params ?? {},
       );
-      return wrapResult(envelopeToEngineResult(envelope), 'query', 'session', operation, startTime);
+      const response = wrapResult(
+        envelopeToEngineResult(envelope),
+        'query',
+        'session',
+        operation,
+        startTime,
+      );
+      if (response.success && operation === 'board' && (params?.lead || params?.resume)) {
+        const cursor = params.cursor;
+        // Detail pages add no new recovery decision. Rechecks still need fresh Git evidence.
+        if (
+          typeof cursor === 'string' &&
+          /^(tasks$|workers$|heads\.|holds\.|decisions\.)/.test(cursor)
+        )
+          return response;
+        // Scan after the board. A large synchronous read can exhaust Git's deadline (T16024).
+        const { warnUnsavedWork } = await import('@cleocode/core/sessions/lead-checkpoint.js');
+        if (source === 'cli') await warnUnsavedWork(getProjectRoot());
+        else
+          await warnUnsavedWork(getProjectRoot(), (warning) => {
+            response.meta.warnings = [warning];
+          });
+      }
+      return response;
     } catch (error) {
       getLogger('domain:session').error(
         { gateway: 'query', domain: 'session', operation, err: error },

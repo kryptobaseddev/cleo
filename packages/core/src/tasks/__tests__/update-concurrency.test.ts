@@ -20,10 +20,17 @@
 import { writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { ExitCode, type Task, type TaskConflictDetails } from '@cleocode/contracts';
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { CleoError } from '../../errors.js';
-import { createTestDb, seedTasks, type TestDbEnv } from '../../store/__tests__/test-db-helper.js';
+import { listWorkerRecords, recordWorker } from '../../orchestrate/worker-records.js';
+import {
+  bindTestSession,
+  createTestDb,
+  seedTasks,
+  type TestDbEnv,
+} from '../../store/__tests__/test-db-helper.js';
 import type { DataAccessor } from '../../store/data-accessor.js';
+import { getSession, updateSession } from '../../store/session-store.js';
 import { resetDbState } from '../../store/sqlite.js';
 import { nextTaskVersion, taskConflictError, taskVersion } from '../../store/task-version.js';
 import { type CompleteTaskOptions, completeTask, taskComplete } from '../complete.js';
@@ -97,6 +104,85 @@ describe('updateTask optimistic concurrency (T12503)', () => {
     );
     await updateTask(a, env.tempDir, racing);
   }
+
+  it.each([
+    'ended',
+    'orphaned',
+  ] as const)('rejects a late progress note from a worker that %s', async (status) => {
+    const id = await bindTestSession(env);
+    await accessor.claimTask('T001', { sessionId: id, agentId: null, mode: 'acquire' });
+    const stale = withInterleavedWriter(accessor, 'T001', async () => {
+      await updateSession(id, { status, endedAt: new Date().toISOString() }, env.tempDir);
+    });
+    await expect(
+      updateTask(
+        { taskId: 'T001', notes: 'late result', addLabels: ['late'], progressSession: id },
+        env.tempDir,
+        stale,
+      ),
+    ).rejects.toMatchObject({ code: ExitCode.SESSION_NOT_FOUND });
+    const saved = await accessor.loadSingleTask('T001');
+    expect(saved?.notes ?? []).toEqual([]);
+    expect(saved?.labels ?? []).toEqual([]);
+    expect((await getSession(id, env.tempDir))?.status).toBe(status);
+    // The agent's own command is refused too, but a notice CLEO writes is saved: a stopped
+    // server reports it on the task because its session ended.
+    expect(await taskUpdate(env.tempDir, 'T001', { notes: 'late command' })).toMatchObject({
+      success: false,
+      error: { code: 'E_CLEO_SESSION_NOT_FOUND' },
+    });
+    await updateTask({ taskId: 'T001', notes: 'server stopped' }, env.tempDir, accessor);
+    expect((await accessor.loadSingleTask('T001'))?.notes).toEqual([
+      expect.stringMatching(/server stopped$/),
+    ]);
+  });
+
+  it('commits the progress note, session activity and worker heartbeat together', async () => {
+    const old = new Date(Date.now() - 120_000);
+    vi.useFakeTimers({ toFake: ['Date'], now: old });
+    let id: string;
+    try {
+      id = await bindTestSession(env);
+      await accessor.claimTask('T001', { sessionId: id, agentId: null, mode: 'acquire' });
+      await recordWorker(
+        {
+          taskId: 'T001',
+          sessionId: id,
+          instanceId: 'inst-T001',
+          agentId: 'agent-T001',
+          provider: 'claude-code',
+          pid: 424242,
+          pgid: 424242,
+          worktree: env.tempDir,
+          leadMailbox: null,
+        },
+        env.tempDir,
+      );
+    } finally {
+      vi.useRealTimers();
+    }
+    const activity = async () => [
+      (await getSession(id, env.tempDir))?.lastActivity,
+      (await listWorkerRecords(env.tempDir))[0]?.lastHeartbeat,
+    ];
+    const progress = { taskId: 'T001', notes: 'worker progress', progressSession: id };
+    await expect(
+      updateTask(
+        { ...progress, expectedUpdatedAt: '2000-01-01T00:00:00.000Z' },
+        env.tempDir,
+        accessor,
+      ),
+    ).rejects.toMatchObject({ code: ExitCode.VERSION_CONFLICT });
+    expect(await activity()).toEqual([old.toISOString(), old.toISOString()]);
+    expect((await accessor.loadSingleTask('T001'))?.notes ?? []).toEqual([]);
+    await updateTask(progress, env.tempDir, accessor);
+    const [session, worker] = await activity();
+    expect(Date.parse(session ?? '')).toBeGreaterThan(old.getTime());
+    expect(worker).toBe(session);
+    expect((await accessor.loadSingleTask('T001'))?.notes).toEqual([
+      expect.stringMatching(/worker progress$/),
+    ]);
+  });
 
   it('two interleaved --add-labels writers both survive', async () => {
     await raceTwoWriters(

@@ -2,7 +2,7 @@
 name: ct-orchestrator
 description: "Pipeline-aware orchestration skill for managing complex workflows through subagent delegation. Use when the user asks to \"orchestrate\", \"orchestrator mode\", \"run as orchestrator\", \"delegate to subagents\", \"coordinate agents\", \"spawn subagents\", \"multi-agent workflow\", \"context-protected workflow\", \"agent farm\", \"HITL orchestration\", \"pipeline management\", or needs to manage complex workflows by delegating work to subagents while protecting the main context window. Enforces ORC-001 through ORC-009 constraints. Provider-neutral — works with any AI agent runtime."
 metadata:
-  version: 4.46.0
+  version: 4.50.0
   tier: core
   install: harness
   covers:
@@ -10,7 +10,7 @@ metadata:
     - packages/core/src/orchestration/spawn-prompt.ts
     - packages/core/src/orchestrate/orca-routing.ts
     - packages/core/src/orchestrate/spawn-ops.ts
-  lastReviewed: 2026-12-26
+  lastReviewed: 2026-12-27
   stability: stable
 ---
 
@@ -305,7 +305,7 @@ To start a worker from its dependencies' work, `cleo orchestrate spawn T1586 --b
 
 A lane (project) runs at most 2 live agent sessions (`orchestrate.maxPerLane`), and every spawn queues while the 1-minute load average is above 36 (`orchestrate.loadQueueThreshold`) (T14805). A spawn that cannot start provisions nothing and exits 75 with `E_SPAWN_QUEUED`: the envelope names the sessions holding the lane, its place in the first-in-first-out queue and `retryAfterMs`; retry the same command and queued spawns start in the order they asked (a place unclaimed for 15 minutes drops out). If the lane queue itself cannot be locked within 5s (or read or written), the spawn is refused, never let through: exit 75 with `E_SPAWN_LANE_UNAVAILABLE`, `details.retryable: true`, `retryAfterMs` and the lock file; retry once the lock or file is readable again. `--override` does not help: it takes the same lane lock and queue file. A spawn that starts reports its lane under `data.lane` (holders, queue, load1, maxPerLane, loadQueueThreshold, overridden). `cleo orchestrate spawn T1586 --override --override-reason "<why, 10+ characters>"` bypasses both limits and writes the reason to `.cleo/audit/spawn-override.jsonl`. When a task completes (`cleo done`, a merge close or the merge train) its worker record, agent-session leases, queue place and worker process group are ended, once; a worker that completes its own task is never signalled.
 
-Every spawned worker is told, in its worktree preamble and spawn prompt, to run `cleo worktree publish` right after its first commit and after later ones, so its work reaches the remote; a task brief cannot turn that off. Only `cleo orchestrate spawn <taskId> --local-only --reason "<10+ characters>"` does, for a worker whose commits must stay local; it is refused without the reason and appends `.cleo/audit/spawn-local-only.jsonl`.
+Every spawned worker is told, in its worktree preamble and spawn prompt, to run `cleo worktree publish` right after its first commit and after later ones, so its work reaches the remote; a task brief cannot turn that off. Only `cleo orchestrate spawn <taskId> --local-only --reason "<10+ characters>"` does, for a worker whose commits must stay local; it is refused without the reason and appends `.cleo/audit/spawn-local-only.jsonl`. In a repository without a git remote the worker gets the local-only text by itself, with no flag.
 
 Use `cleo orchestrate spawn-execute T1586 --lead-mbx cleocode-lead` to name the live lead mailbox in the worker prompt and Orca record, including tier 0 with `leadWorker.v1` off. Use a bare mailbox name held in this project. Both `spawn` and `spawn-execute` check `--lead-mbx` before reserving a worker or worktree. On `E_LEAD_MAILBOX_INVALID` or `E_LEAD_MAILBOX_UNHELD`, verify the name and holder. A refused `--resume` leaves the existing worker bound. If a later check fails after setup, inspect `cleo claim show T1586` and `git worktree list --porcelain` before retrying. Omit the flag for configured routing.
 
@@ -371,7 +371,9 @@ The worker reports its own exit with `cleo orchestrate worker-exit --instance <i
 `partial`, never `complete`. For a worker that crashed first, `cleo orchestrate
 status` probes each open record's pid. A worker with neither a hook nor a pid gets
 `SubagentStop` at spawn. It fires exactly once whichever path closes the record, and
-`cleo orchestrate status` lists the records under `workers`. Flag off: the old
+`cleo orchestrate status` lists the records under `workers`. Without `--instance`,
+`worker-exit` closes only the caller's own record: an inherited `CLEO_SESSION_ID` that
+names another caller's session closes nothing. Flag off: the old
 behaviour (stop event at spawn).
 
 **Other harnesses**: Pass the resolved prompt to whatever "give this prompt to an agent" mechanism the runtime provides. Results flow back through pipeline_manifest (via `cleo manifest append`) — the universal handoff medium.
@@ -570,7 +572,11 @@ document it left out. A worker reads one with that command when its task needs i
 - If a `cleo orchestrate spawn` returns `E_RESOURCE_DEFERRED` (the hard gate
   denied an `agent-session` slot under pressure), treat it as a retryable deferral:
   wait `details.retryAfterMs` and re-spawn. No worktree/process was provisioned,
-  so there is nothing to clean up.
+  so there is nothing to clean up. When spawned sessions hold every slot, the message names
+  them, their age and when the next slot is freed. A killed worker needs no manual release:
+  once its recorded process is proven gone and five minutes pass without a renewal, its slot
+  is free, and the next `cleo resume` closes its session and releases its claims. A running,
+  starting, foreign-host or unreadable worker keeps its slot until its lease expires (T15947).
 
 On an idle host every ready task is `admitted` and behaviour is unchanged.
 
@@ -744,7 +750,8 @@ worker's task or session ends.
 
 A spawn prompt names the spawned project's own commands, read from its
 `.cleo/project-context.json` (`build.command`, `testing.command`), never
-another project's. `orchestrate.workerPolicy` in the project's `.cleo/config.json`
+another project's. When it declares `testing.remoteCommand`, workers run heavy
+work there first and use `cleo run` only when it cannot do the job (T16289). `orchestrate.workerPolicy` in the project's `.cleo/config.json`
 places full verification locally or in required CI and scopes local iteration
 checks; the composer includes the same resolved policy and project instructions
 at every tier and for every harness/backend. For example,

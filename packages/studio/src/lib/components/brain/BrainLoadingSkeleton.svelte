@@ -13,6 +13,7 @@
   @wave 1A
 -->
 <script lang="ts">
+  import { SUBSTRATE_LABELS } from '$lib/graph/cluster-label-layer.svelte';
   import type { SubstrateId } from '$lib/graph/types.js';
 
   /**
@@ -34,7 +35,6 @@
    */
   interface GhostCluster {
     id: SubstrateId;
-    label: string;
     cssVar: string;
     top: string;
     left: string;
@@ -43,11 +43,11 @@
   }
 
   const GHOST_CLUSTERS: GhostCluster[] = [
-    { id: 'brain', label: 'BRAIN', cssVar: 'var(--info)', top: '18%', left: '22%', width: '22%', height: '14%' },
-    { id: 'nexus', label: 'NEXUS', cssVar: 'var(--success)', top: '42%', left: '52%', width: '26%', height: '16%' },
-    { id: 'tasks', label: 'TASKS', cssVar: 'var(--warning)', top: '62%', left: '20%', width: '20%', height: '12%' },
-    { id: 'conduit', label: 'CONDUIT', cssVar: 'var(--accent)', top: '28%', left: '58%', width: '16%', height: '10%' },
-    { id: 'agent-registry', label: 'SIGNALDOCK', cssVar: 'var(--danger)', top: '70%', left: '55%', width: '18%', height: '10%' },
+    { id: 'brain', cssVar: 'var(--info)', top: '18%', left: '22%', width: '22%', height: '14%' },
+    { id: 'nexus', cssVar: 'var(--success)', top: '42%', left: '52%', width: '26%', height: '16%' },
+    { id: 'tasks', cssVar: 'var(--warning)', top: '62%', left: '20%', width: '20%', height: '12%' },
+    { id: 'conduit', cssVar: 'var(--accent)', top: '28%', left: '58%', width: '16%', height: '10%' },
+    { id: 'agent-registry', cssVar: 'var(--danger)', top: '70%', left: '55%', width: '18%', height: '10%' },
   ];
 </script>
 
@@ -69,7 +69,7 @@
         "
       >
         <div class="ghost-label">
-          <span class="ghost-substrate">{cluster.label}</span>
+          <span class="ghost-substrate">{SUBSTRATE_LABELS[cluster.id]}</span>
           <span class="ghost-dash">·</span>
           <span class="ghost-count">—</span>
           <span class="ghost-dash">·</span>

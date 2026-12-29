@@ -447,7 +447,19 @@ export const OPERATIONS: OperationDef[] = [
         name: 'role',
         type: 'string',
         required: false,
-        description: 'Optional assignee/role lane filter',
+        description: 'Optional task kind filter (stored role, e.g. work or bug)',
+      },
+      {
+        name: 'limit',
+        type: 'number',
+        required: false,
+        description: 'Tasks per page (default 20, maximum 500)',
+      },
+      {
+        name: 'cursor',
+        type: 'string',
+        required: false,
+        description: 'Use pageInfo.nextCursor with the same root and role',
       },
     ] satisfies ParamDef[],
     mcpExposed: true,
@@ -1231,7 +1243,7 @@ export const OPERATIONS: OperationDef[] = [
     domain: 'session',
     operation: 'directive.list',
     description:
-      'List standing lead directives with their state: current, superseded or retired. Read only.',
+      'List standing lead directives and the STOPs and HOLDs in task notes with their state: current, superseded or retired. Read only.',
     tier: 1,
     idempotent: true,
     sessionRequired: false,
@@ -1641,7 +1653,7 @@ export const OPERATIONS: OperationDef[] = [
         required: false,
         description:
           'Filter results to observations produced by the named agent (T418 mental models)',
-        cli: { flag: '--agent <name>' },
+        cli: { flag: 'agent' },
       },
       { name: 'lessons', type: 'boolean', required: false, description: 'Lessons only' },
       {
@@ -1650,7 +1662,7 @@ export const OPERATIONS: OperationDef[] = [
         required: false,
         description:
           'Include partial full-text matches and current project or owner lesson suggestions after stronger hits. Each fallback is marked partial.',
-        cli: { flag: '--include-partial' },
+        cli: { flag: 'include-partial' },
       },
       {
         name: 'allowIncomplete',
@@ -4521,7 +4533,8 @@ export const OPERATIONS: OperationDef[] = [
         name: 'takeOver',
         type: 'boolean',
         required: false,
-        description: "Take over another session's EXPIRED claim lease (audited)",
+        description:
+          'Take over a lease that expired, or whose holder session ended or process is proven dead (audited)',
         cli: { flag: 'take-over' },
       },
       {
@@ -4671,7 +4684,8 @@ export const OPERATIONS: OperationDef[] = [
         name: 'takeOver',
         type: 'boolean',
         required: false,
-        description: "Take over another session's EXPIRED lease (audited)",
+        description:
+          'Take over a lease that expired, or whose holder session ended or process is proven dead (audited)',
       },
       {
         name: 'forceClaim',
@@ -4928,13 +4942,19 @@ export const OPERATIONS: OperationDef[] = [
     gateway: 'mutate',
     domain: 'session',
     operation: 'directive.retire',
-    description: 'Withdraw a current standing directive. It stays listed as retired.',
+    description:
+      'Withdraw a current standing directive, or the STOP or HOLD of one task note. It stays listed as retired.',
     tier: 1,
     idempotent: false,
     sessionRequired: false,
     requiredParams: ['id', 'reason'],
     params: [
-      { name: 'id', type: 'string', required: true, description: 'Current directive id' },
+      {
+        name: 'id',
+        type: 'string',
+        required: true,
+        description: 'Current directive id, or <taskId>#<note number> for a hold in a task note',
+      },
       { name: 'reason', type: 'string', required: true, description: 'Why it no longer applies' },
     ] satisfies ParamDef[],
     mcpExposed: true,
@@ -5149,7 +5169,8 @@ export const OPERATIONS: OperationDef[] = [
         name: 'takeOver',
         type: 'boolean',
         required: false,
-        description: "Take over another session's EXPIRED claim on toTaskId (audited)",
+        description:
+          'Take over a lease that expired, or whose holder session ended or process is proven dead, on toTaskId (audited)',
         cli: { flag: 'take-over' },
       },
       {
@@ -5302,6 +5323,14 @@ export const OPERATIONS: OperationDef[] = [
         required: true,
         description: 'context parameter',
       },
+      {
+        name: 'linkedDoc',
+        type: 'string',
+        required: false,
+        description:
+          'Source document by slug, id or SHA-256; an unknown one is refused and nothing is stored',
+        cli: { flag: 'doc' },
+      },
     ] satisfies ParamDef[],
   },
   {
@@ -5327,6 +5356,14 @@ export const OPERATIONS: OperationDef[] = [
         type: 'string',
         required: true,
         description: 'source parameter',
+      },
+      {
+        name: 'linkedDoc',
+        type: 'string',
+        required: false,
+        description:
+          'Source document by slug, id or SHA-256; an unknown one is refused and nothing is stored',
+        cli: { flag: 'doc' },
       },
     ] satisfies ParamDef[],
   },
@@ -9420,6 +9457,12 @@ export const OPERATIONS: OperationDef[] = [
         type: 'string' as const,
         required: false,
         description: 'Optional owner scope',
+      },
+      {
+        name: 'project',
+        type: 'string' as const,
+        required: false,
+        description: 'Registered local project name or ID for read-only CLI search',
       },
       { name: 'limit', type: 'number' as const, required: false, description: 'Maximum matches' },
       {
