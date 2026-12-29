@@ -8,7 +8,7 @@
  * cache, and one that moved on nothing would publish stale binaries.
  */
 
-import { execFileSync } from 'node:child_process';
+import { execFileSync, spawnSync } from 'node:child_process';
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
@@ -146,6 +146,51 @@ describe('computeNativeSourceHash', () => {
     expect(computeNativeSourceHash('worktree', root)).toBe(worktree);
   });
 
+  it('covers both client crates and every migration lineage cleo-store/build.rs reads (warm)', () => {
+    for (const rel of [
+      'crates/cleo-warm-client/src/main.rs',
+      'crates/cleo-store/build.rs',
+      'packages/core/migrations/drizzle-cleo-project/1_a/migration.sql',
+      'packages/core/migrations/drizzle-brain/1_a/migration.sql',
+      '.github/workflows/cleo-warm-prebuild.yml',
+      'Cargo.lock',
+      'rust-toolchain.toml',
+    ]) {
+      write(rel, 'a');
+      commitAll();
+      const before = computeNativeSourceHash('warm', root);
+      write(rel, 'b');
+      commitAll();
+      expect(computeNativeSourceHash('warm', root), rel).not.toBe(before);
+    }
+    const before = computeNativeSourceHash('warm', root);
+    write('packages/core/src/a.ts', 'x');
+    commitAll();
+    expect(computeNativeSourceHash('warm', root)).toBe(before);
+  });
+
+  it('refuses a client bundle with a foreign, unstamped or missing client (warm)', () => {
+    const script = join(dirname(fileURLToPath(import.meta.url)), '..', 'verify-warm-clients.sh');
+    const hash = 'a'.repeat(64);
+    const client = (platform) =>
+      `bundle/warm-${platform}/cleo-warm${platform.startsWith('win32') ? '.exe' : ''}`;
+    const verify = (h = hash) =>
+      spawnSync('bash', [script, join(root, 'bundle'), h], { encoding: 'utf8' });
+    for (const p of ['darwin-arm64', 'darwin-x64', 'linux-arm64', 'linux-x64', 'win32-x64']) {
+      write(client(p), `\0${hash}\0`);
+    }
+    expect(verify().status).toBe(0);
+    expect(verify('').status).toBe(1);
+
+    write(client('win32-x64'), `\0${'b'.repeat(64)}\0`);
+    const foreign = verify();
+    expect(foreign.status).toBe(1);
+    expect(foreign.stdout).toContain('warm-win32-x64');
+
+    rmSync(join(root, client('win32-x64')));
+    expect(verify().status).toBe(1);
+  });
+
   it('moves when the pinned @napi-rs/cli version changes', () => {
     const worktree = computeNativeSourceHash('worktree', root);
     write('.github/workflows/worktree-napi-prebuild.yml', workflowWithCli('3.10.6'));
@@ -168,6 +213,7 @@ describe('computeNativeSourceHash', () => {
   it('pins the real build to an exact @napi-rs/cli version', () => {
     const repo = join(dirname(fileURLToPath(import.meta.url)), '..', '..');
     for (const set of Object.values(NATIVE_SOURCE_SETS)) {
+      if (set.napiCli === null) continue;
       const text = readFileSync(join(repo, set.napiCli), 'utf8');
       expect(pinnedNapiCliVersion(text, set.napiCli)).toMatch(/^\d+\.\d+\.\d+$/);
     }
