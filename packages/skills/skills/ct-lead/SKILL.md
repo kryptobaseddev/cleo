@@ -217,6 +217,8 @@ with a hash of the full inputs retained through truncation. Unheld defaults
 are omitted with a warning; the CLI never claims before the provider starts.
 Without a lead address, the tier 1 and 2 prompts direct workers to check the
 three latest task notes and report a missing address in their return.
+A worker without a mailbox or lead address writes its questions as task notes,
+and no worker uses Orca's messages for them (T16351).
 These coordinator identities do not designate, replace or claim AgentMBX's
 owner-designated project lead; that owner-controlled identity stays separate.
 Claude Code

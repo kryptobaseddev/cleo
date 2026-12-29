@@ -457,6 +457,9 @@ session's MCP lease). Spawn prompts carry an `## Agent Coordination (AgentMBX)` 
 no CONDUIT subscription; `cleo orchestrate spawn <taskId> --lead-mbx <you>` names your
 mailbox in it. Without an address, tier 1 and 2 workers check
 `cleo show <taskId> --recent-notes 3 --field /data/task/notePage` and report the gap if it remains.
+Every tier tells every worker, Orca's included, that questions and blockers during the work go
+through AgentMBX, never through Orca's messages; without a mailbox or lead address they become a
+task note and part of the final report (T16351), so read the notes of such a worker.
 Tier-0 prompts stay minimal and have no such section; with
 `orchestrate.leadWorker.v1` on and `--lead-mbx` given, they carry one line naming your mailbox
 and asking for a report of at most 100 words (conclusion, blocker, proof) (T14429). The conduit messaging verbs, including the `conduit-*` sub-commands of
