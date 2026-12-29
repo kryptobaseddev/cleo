@@ -52,6 +52,10 @@ prepare() {
 # Node sizes its heap by the machine: give tsc and the builds what they get on CI's 16 GiB runner.
 HEAP=--max-old-space-size=4096
 id runner >/dev/null 2>&1 || useradd -m -s /bin/bash runner
+# CI's runner has /tmp on disk. In memory, every file there counts against the memory limit of the scope that writes it.
+if [ "$(stat -f -c %T /tmp)" = tmpfs ]; then
+  umount -l /tmp && chmod 1777 /tmp && echo "/tmp was in memory, now on disk" | tee -a "$OUT/phases.txt"
+fi
 if [ -d /cache-ro ]; then
   mkdir -p /cache /var/cache-layer/new /var/cache-layer/work
   mount -t overlay overlay -o lowerdir=/cache-ro,upperdir=/var/cache-layer/new,workdir=/var/cache-layer/work /cache || fatal "no cache layer"
