@@ -171,7 +171,7 @@ export function readObservationSupersedeImages(
 }
 
 /** Run `body` inside a savepoint: all of it commits, or none of it. */
-function inSavepoint<T>(nativeDb: DatabaseSync, name: string, body: () => T): T {
+export function inSavepoint<T>(nativeDb: DatabaseSync, name: string, body: () => T): T {
   nativeDb.prepare(`SAVEPOINT ${name}`).run();
   try {
     const result = body();
@@ -894,7 +894,8 @@ export function writeDerivedQualitiesNative(
 }
 
 export class BrainDataAccessor {
-  constructor(private db: NodeSQLiteDatabase) {}
+  /** Drizzle keeps the handle it was made with as `$client`; its plain type does not say so. */
+  constructor(private db: NodeSQLiteDatabase & { readonly $client?: DatabaseSync }) {}
 
   // =========================================================================
   // Decisions CRUD
@@ -944,7 +945,8 @@ export class BrainDataAccessor {
     row: NewBrainDecisionRow,
     step?: DecisionWriteStep,
   ): Promise<BrainDecisionRow> {
-    const nextId = sql`'D' || printf('%03d', COALESCE((SELECT MAX(CAST(substr(${brainSchema.brainDecisions.id}, 2) AS INTEGER)) FROM ${brainSchema.brainDecisions} WHERE ${brainSchema.brainDecisions.id} GLOB 'D[0-9]*'), 0) + 1)`;
+    const { NEXT_DECISION_ID_SQL } = await import('./gone-rows.js');
+    const nextId = sql.raw(NEXT_DECISION_ID_SQL);
     const insert = this.db
       .insert(brainSchema.brainDecisions)
       .values({ ...row, id: nextId })
@@ -1621,10 +1623,18 @@ export class BrainDataAccessor {
     this.assertStickyWritable();
     // ON DELETE CASCADE removes junction rows, but PRAGMA foreign_keys may be
     // off on some handles — delete explicitly to guarantee no orphans.
-    await this.db.delete(brainStickyTags).where(eq(brainStickyTags.stickyId, id));
-    await this.db
-      .delete(brainSchema.brainStickyNotes)
-      .where(eq(brainSchema.brainStickyNotes.id, id));
+    const nativeDb = this.db.$client;
+    // @sync-invariant none:local-only a handle without its connection cannot write at all
+    if (!nativeDb) throw new Error('deleteStickyNote: the brain handle has no connection');
+    const { rememberDeletedNumbers } = await import('./gone-rows.js');
+    inSavepoint(nativeDb, 'sticky_delete', () => {
+      rememberDeletedNumbers(nativeDb, 'brain_sticky_notes', [id]);
+      this.db.delete(brainStickyTags).where(eq(brainStickyTags.stickyId, id)).run();
+      this.db
+        .delete(brainSchema.brainStickyNotes)
+        .where(eq(brainSchema.brainStickyNotes.id, id))
+        .run();
+    });
   }
 
   // =========================================================================
@@ -2267,6 +2277,7 @@ export async function addGlobalDecision(
   links: DecisionLinks = {},
   restate = false,
 ): Promise<string> {
+  const { NEXT_DECISION_ID_SQL } = await import('./gone-rows.js');
   // @sync-side-effect supersession.graph the decision and its supersession links commit in one capture frame
   return inGlobalCaptureFrame((db) => {
     // Before the insert, which could otherwise allocate the missing id.
@@ -2311,8 +2322,7 @@ export async function addGlobalDecision(
            (id, type, decision, rationale, confidence, outcome, alternatives_json,
             adr_path, confirmation_state, decided_by, created_at,
             recorder_session_id, recorder_agent_id)
-         VALUES ('D' || printf('%03d', COALESCE((SELECT MAX(CAST(substr(id, 2) AS INTEGER))
-                   FROM main.brain_decisions WHERE id GLOB 'D[0-9]*'), 0) + 1),
+         VALUES (${NEXT_DECISION_ID_SQL},
                  ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
          RETURNING id`,
       )

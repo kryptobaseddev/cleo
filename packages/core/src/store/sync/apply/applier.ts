@@ -65,6 +65,8 @@
 import type { DatabaseSync } from 'node:sqlite';
 import type { CloudNumberReport, TableScope } from '@cleocode/contracts';
 import type { LedgerActor, LedgerOp, LedgerWireValue } from '@cleocode/contracts/ledger';
+import { LEDGER_TXN_VERSION } from '@cleocode/contracts/ledger/version.js';
+import { SYNC_SCHEMA_VERSION } from '@cleocode/contracts/sync-schema.js';
 import { buildAcRowId } from '../../../tasks/ac-identity.js';
 import { yieldedDocSlug } from '../../row-identity.js';
 import {
@@ -162,6 +164,7 @@ import {
   unsequencedFrame,
   unsequencedLocalTxns,
 } from '../sequencing.js';
+import { localizedOp, ownOp, sharedOp, sharedValue } from '../strip-values.js';
 import { canonicalStoreTimestamp } from '../timestamp-canon.js';
 import { withTriggersSuspended } from '../trigger-classes.js';
 import {
@@ -340,7 +343,7 @@ type TxnPlan =
     }
   | { readonly kind: 'refused-schema'; readonly reason: string };
 
-const rowKey = (t: string, u: string): string => `${t}\u0000${u}`;
+export const rowKey = (t: string, u: string): string => `${t}\u0000${u}`;
 const keyText = (k: InboxKey): string => `${k.stream}:${k.seq}:${k.txnIdx}`;
 
 /**
@@ -442,6 +445,37 @@ function journalGroups(
   return a === null ? op : { ...op, a };
 }
 
+/**
+ * A received op whose JSON values hold the parts this device keeps to itself
+ * (T16407), so the merge sees no change where only those are missing: a done
+ * task's evidence stays as it is.
+ */
+function withLocalParts(op: LedgerOp, before: RowState, def: CaptureTableDef): LedgerOp {
+  return localizedOp(op, def.strip, (col) => before.fields[col]?.value);
+}
+
+/**
+ * An own echo's ops with the values that never travelled (T16407), from the
+ * ops this device sealed.
+ */
+function asSealed(
+  db: DatabaseSync,
+  st: StagedTxn,
+  ops: readonly LedgerOp[],
+  defs: (table: string) => CaptureTableDef | null,
+): LedgerOp[] {
+  return ops.map((op, i) => {
+    const strip = defs(op.t)?.strip;
+    if (!strip) return op;
+    const row = db
+      .prepare('SELECT body FROM _sync_op WHERE txn = ? AND idx = ?')
+      .get(st.txn.txn, st.opIdx?.[i] ?? i) as { body: string } | undefined;
+    const sealed = row ? (JSON.parse(row.body) as LedgerOp) : null;
+    if (sealed?.t !== op.t || sealed.u !== op.u || sealed.o !== op.o) return op;
+    return ownOp(op, strip, sealed);
+  });
+}
+
 /** Why this slice cannot apply `op` yet, or null. */
 function notYet(op: LedgerOp, def: CaptureTableDef): string | null {
   if (OPENED_SECRETS.has(op)) return null;
@@ -453,7 +487,7 @@ function notYet(op: LedgerOp, def: CaptureTableDef): string | null {
 }
 
 /** Whether a row with `uid` exists in `table`. */
-function rowExists(api: ApplyApi, table: string, uid: string): boolean {
+export function rowExists(api: ApplyApi, table: string, uid: string): boolean {
   return api.readRow(table, uid) !== null;
 }
 
@@ -714,7 +748,11 @@ function planTxn(
     }
     const out = applyOp(
       before,
-      journalGroups(ownEcho(op, st, localReplica), st, before, def.columns),
+      withLocalParts(
+        journalGroups(ownEcho(op, st, localReplica), st, before, def.columns),
+        before,
+        def,
+      ),
       {
         table: spec,
         actorOp: st.txn.actor?.op ?? null,
@@ -749,7 +787,7 @@ function valuesOf(next: RowState, cols: readonly string[]): Record<string, Ledge
  * and the local keys the op left out derived from their stored uids (T15944).
  * One whose row is not here stays out, so the table's own guard decides.
  */
-function localValues(
+export function localValues(
   db: DatabaseSync,
   def: CaptureTableDef,
   next: RowState,
@@ -818,17 +856,25 @@ function effect(
       // column it writes with the value the row already holds is not written
       // again: an UPDATE fires the table's guards even when nothing changes,
       // and a write-once table refuses it. Its field HLC still moves with the
-      // row meta below.
+      // row meta below. A merge group is written whole: its capture holds every
+      // member, and one without an intent would be sent as this device's own
+      // new edit (T16418).
+      const differs = (c: string): boolean =>
+        before.fields[c] === undefined ||
+        canonicalJson(before.fields[c].value) !== canonicalJson(out.next.fields[c]?.value ?? null);
+      const groups = mergeGroupsOf(op.t, out.written);
       const changed = !isJournalVia(st.txn.via)
         ? out.written
-        : out.written.filter(
-            (c) =>
-              before.fields[c] === undefined ||
-              canonicalJson(before.fields[c].value) !==
-                canonicalJson(out.next.fields[c]?.value ?? null),
-          );
+        : out.written.filter((c) => (groups.find((g) => g.includes(c)) ?? [c]).some(differs));
       api.writeFields(op.t, op.u, localValues(db, def, out.next, changed, d.refKeys));
-      api.setMergedRowMeta(op.t, op.u, { ...meta, fieldHlc: liveHlcs(), tombstone: null });
+      // The hash stays until the sealer hashes what was written: an update that
+      // changes no value here fires no capture, so none would follow (T16407).
+      api.setMergedRowMeta(op.t, op.u, {
+        ...meta,
+        fieldHlc: liveHlcs(),
+        tombstone: null,
+        chash: api.rowMeta(op.t, op.u)?.chash ?? null,
+      });
       break;
     }
     case 'delete':
@@ -924,7 +970,7 @@ const SQLITE_CONSTRAINT = 19;
  * corruption, read-only, a schema error) is not the op's fault: it fails the
  * pass, to be retried, and never voids a remote op (T13239).
  */
-function isGuardRefusal(err: unknown): err is Error {
+export function isGuardRefusal(err: unknown): err is Error {
   return (
     err instanceof Error &&
     'errcode' in err &&
@@ -1015,7 +1061,7 @@ interface KeyTrade {
 class KeyTradeRefused extends Error {}
 
 /** The trade of these ops; `removes` is the op kind that takes its row away (I when rewinding). */
-function tradeOf(ops: readonly LedgerOp[], removes: 'D' | 'I'): KeyTrade {
+export function tradeOf(ops: readonly LedgerOp[], removes: 'D' | 'I'): KeyTrade {
   const owed = new Map<string, OwedWrite>();
   for (const op of ops) {
     const key = rowKey(op.t, op.u);
@@ -1029,7 +1075,7 @@ function tradeOf(ops: readonly LedgerOp[], removes: 'D' | 'I'): KeyTrade {
 }
 
 /** Park the siblings holding a UNIQUE key `values` gives the row `uid`; returns the rows parked. */
-function parkKeyHolders(
+export function parkKeyHolders(
   c: OpContext,
   trade: KeyTrade | undefined,
   def: CaptureTableDef,
@@ -1076,7 +1122,7 @@ function rowStateIn(c: OpContext, def: CaptureTableDef, uid: string): RowState {
 }
 
 /** Close one op's part of the trade: its row is parked no more once it moved or went. */
-function settleTrade(c: OpContext, trade: KeyTrade | undefined, op: LedgerOp): void {
+export function settleTrade(c: OpContext, trade: KeyTrade | undefined, op: LedgerOp): void {
   if (!trade) return;
   const key = rowKey(op.t, op.u);
   const owed = trade.owed.get(key);
@@ -1332,7 +1378,13 @@ export function applyOne(
     op,
     applyOp(
       before,
-      c.replay ? op : journalGroups(ownEcho(op, c.st, c.replica), c.st, before, def.columns),
+      c.replay
+        ? op
+        : withLocalParts(
+            journalGroups(ownEcho(op, c.st, c.replica), c.st, before, def.columns),
+            before,
+            def,
+          ),
       {
         table: mergeSpecFor(op.t, def.columns),
         actorOp: (c.replay ? c.replay.actor?.op : c.st.txn.actor?.op) ?? null,
@@ -1491,7 +1543,7 @@ function displayKeyMove(
  * children on it, never on the winner that takes the old key. Writes go
  * through the write API, so each is an apply intent, not a local change.
  */
-function followDisplayKey(
+export function followDisplayKey(
   c: OpContext,
   table: string,
   uid: string,
@@ -1629,6 +1681,9 @@ function adoptNaturalRows(
  * longer has are dropped the same way, from I, U and D images alike: a store
  * that dropped a column never gains it back, so refusing an older peer's op
  * would hold the stream forever. Any other unknown column is still refused.
+ *
+ * Values an older build still sent although they belong to one device (T16407,
+ * `strip`) are dropped too, a JSON part from inside its column.
  */
 function withoutLocalColumns(
   st: StagedTxn,
@@ -1643,8 +1698,9 @@ function withoutLocalValues(
   all: readonly LedgerOp[],
   defs: (table: string) => CaptureTableDef | null,
 ): LedgerOp[] {
-  return all.map((op): LedgerOp => {
-    const def = defs(op.t);
+  return all.map((received): LedgerOp => {
+    const def = defs(received.t);
+    const op = sharedOp(received, def?.strip);
     const local = new Set([
       ...(def?.localOnly ?? (def?.localRowid ? [def.localRowid] : [])),
       ...(def?.retired ?? []),
@@ -2139,6 +2195,227 @@ function replayTxns(c: OpContext, plan: RebasePlan, rw: Rewound): string[] {
   return heldTxns;
 }
 
+/** This replica's unsent transactions, rewound ({@link rewindUnsent}). */
+export interface RewoundUnsent {
+  /**
+   * What the unsent transactions that were not rewound write of this row: the
+   * columns, null for the whole row (an insert or delete), undefined for none.
+   */
+  readonly keptFields: (table: string, uid: string) => ReadonlySet<string> | null | undefined;
+  /** Whether a rewound insert keeps its number: the row's key is taken, though no row holds it now. */
+  readonly keyTaken: (
+    table: string,
+    uid: string,
+    row: Readonly<Record<string, unknown>>,
+  ) => boolean;
+  /** The uid the stream still knows a locally re-keyed row by, else `uid` itself. */
+  readonly streamUid: (table: string, uid: string) => string;
+  /** The uid a row the stream knows by `uid` has here: another one once it was re-keyed. */
+  readonly localUid: (table: string, uid: string) => string;
+  /** Whether a transaction that is not decided writes the row. */
+  readonly touches: (table: string, uid: string) => boolean;
+  /** The ops of every transaction that was rewound. */
+  readonly ops: readonly LedgerOp[];
+  /** What the caller's own writes run with. */
+  readonly context: OpContext;
+  /**
+   * Close the decided transactions, once the caller wrote the rows: an insert
+   * gets back what only this device knows of its row, and a refused op is held.
+   * Returns those with a refused op that could not be rewound: their value stands.
+   */
+  readonly settle: () => string[];
+  /**
+   * Replay the others, once the caller brought the rows to the merged state;
+   * `wrote` names the rows it changed. Returns the transactions left held.
+   */
+  readonly replay: (wrote: readonly TouchedRow[]) => string[];
+}
+
+/** What a server decided on an own transaction (T16536). */
+export interface DecidedTxn {
+  readonly seq: number;
+  /** Why an op was refused, by its index. */
+  readonly refused: ReadonlyMap<number, string>;
+}
+
+/**
+ * Rewind this replica's unsent transactions, so the caller can bring the rows
+ * to the merged state under them (T16418). Each is then replayed as it was
+ * written, with its own clocks, actor and before-image: the store ends where
+ * every receiver will, and the echoes decide as after any pull.
+ *
+ * A transaction without row undo or on a row `o.stays` names is not rewound,
+ * and neither is any earlier one that meets its rows. One in `o.decided` is
+ * rewound too but not replayed: the rows the caller writes hold its result.
+ *
+ * @param db - The store, inside the apply frame.
+ * @param api - The frame's API.
+ * @param o - Scope, stream, this replica, the time, and the rows left as they are.
+ * @returns What the caller needs, and the replay it must run in the same frame.
+ * @task T16418
+ */
+export function rewindUnsent(
+  db: DatabaseSync,
+  api: ApplyApi,
+  o: {
+    readonly scope: TableScope;
+    readonly stream: string;
+    readonly replica: string;
+    readonly nowIso: string;
+    readonly stays: (table: string, uid: string) => boolean;
+    readonly decided?: ReadonlyMap<string, DecidedTxn>;
+  },
+): RewoundUnsent {
+  const decided = o.decided ?? new Map<string, DecidedTxn>();
+  const defCache = new Map<string, CaptureTableDef | null>();
+  const defs = (table: string): CaptureTableDef | null => {
+    if (!defCache.has(table)) defCache.set(table, captureTableDef(db, o.scope, table) ?? null);
+    return defCache.get(table) ?? null;
+  };
+  const locals = hasTable(db, '_sync_sequenced')
+    ? followOwnRekeys(db, unsequencedLocalTxns(db))
+    : [];
+  const kept = new Set<string>();
+  const keptCols = new Map<string, Set<string> | null>();
+  const streamUids = new Map<string, string>();
+  const rewind: UnsequencedTxn[] = [];
+  for (const l of [...locals].reverse()) {
+    const rows = [...footprintOf(db, l.ops, defs).keys()];
+    const stays =
+      rows.some((k) => kept.has(k)) ||
+      l.ops.some((op, i) => o.stays(op.t, op.u) || !readRowUndo(db, l.txn, i));
+    if (stays) {
+      for (const k of rows) kept.add(k);
+      for (const op of l.ops) {
+        if (op.o === 'K' || decided.has(l.txn)) continue;
+        const k = rowKey(op.t, op.u);
+        const cols = keptCols.get(k);
+        if (op.o !== 'U') keptCols.set(k, null);
+        else if (cols !== null) {
+          keptCols.set(k, new Set([...(cols ?? []), ...Object.keys(op.a ?? {})]));
+        }
+      }
+    } else rewind.unshift(l);
+    // A re-key stands even when it is rewound.
+    if (stays || l.rekey) {
+      for (const op of l.ops) {
+        if (op.o !== 'K' || !op.nu || op.nu === op.u) continue;
+        const now = rowKey(op.t, op.nu);
+        streamUids.set(rowKey(op.t, op.u), streamUids.get(now) ?? op.nu);
+      }
+    }
+  }
+  const known = new Map(
+    [...streamUids].map(([was, now]) => {
+      const [table = '', uid = ''] = was.split('\u0000');
+      return [rowKey(table, now), uid] as const;
+    }),
+  );
+  const replay = rewind.filter((l) => !decided.has(l.txn));
+  const plan: RebasePlan = { rewind, replay, own: null, locals };
+  const undecided = new Set(
+    locals.flatMap((l) =>
+      decided.has(l.txn) ? [] : touchedRows(l.ops).map((r) => rowKey(r.table, r.uid)),
+    ),
+  );
+  const c: OpContext = {
+    db,
+    api,
+    // A replay reads no more of the incoming transaction than the stream and the replica.
+    st: {
+      key: { stream: o.stream, seq: 0, txnIdx: 0 },
+      parts: [],
+      replicaId: o.replica,
+      replicaSeq: 0,
+      deviceId: '',
+      schemaVersion: SYNC_SCHEMA_VERSION,
+      status: 'staged',
+      txn: {
+        v: LEDGER_TXN_VERSION,
+        txn: `${o.replica}:0`,
+        hlc: encodeHlc(genesisHlc(o.replica)),
+        scope: o.scope,
+        project: null,
+        via: 'rebind',
+        kind: 'repair',
+        actor: null,
+        ops: [],
+        sig: '',
+      },
+    },
+    defs,
+    replica: o.replica,
+    nowIso: o.nowIso,
+  };
+  const rw = rewindTxns(c, plan);
+  return {
+    keptFields: (table, uid) => keptCols.get(rowKey(table, uid)),
+    keyTaken: (table, uid, row) => {
+      const col = foldKeyColumn(table);
+      const key = col ? row[col] : undefined;
+      const holder = typeof key === 'string' ? rw.claims.get(keyClaim(table, key)) : undefined;
+      return holder !== undefined && holder !== uid;
+    },
+    streamUid: (table, uid) => known.get(rowKey(table, uid)) ?? uid,
+    localUid: (table, uid) => streamUids.get(rowKey(table, uid)) ?? uid,
+    touches: (table, uid) => undecided.has(rowKey(table, uid)),
+    ops: rewind.flatMap((l) => l.ops),
+    context: c,
+    settle: () => {
+      const done = locals.flatMap((l) => {
+        const at = decided.get(l.txn);
+        return at ? [{ l, ...at }] : [];
+      });
+      if (done.length === 0) return [];
+      const rewound = new Set(rewind);
+      withTriggersSuspended(db, ['capture', 'side-effect'], 'forward', () => {
+        for (const { l, refused } of done) {
+          if (!rewound.has(l)) continue;
+          l.ops.forEach((op, i) => {
+            const exists = rowExists(api, op.t, op.u);
+            const reason = refused.get(i);
+            if (reason === undefined) {
+              restoreKept(c, op, exists ? 'applied' : 'skipped', rw.kept);
+              return;
+            }
+            holdOp(db, {
+              txn: l.txn,
+              idx: i,
+              op,
+              exists,
+              reason,
+              afterMeta: rw.after.get(opKey(l.txn, i)) ?? null,
+              kept: rw.kept.get(rowKey(op.t, op.u)) ?? null,
+              nowIso: o.nowIso,
+            });
+          });
+        }
+      });
+      settleSequenced(
+        db,
+        recordSequenced(
+          db,
+          done.map(({ l, seq, refused }) => ({
+            local: l,
+            at: {
+              stream: o.stream,
+              seq,
+              nowIso: o.nowIso,
+              outcome: refused.size > 0 ? ('void' as const) : ('applied' as const),
+            },
+          })),
+        ),
+      );
+      return done.filter((d) => d.refused.size > 0 && !rewound.has(d.l)).map((d) => d.l.txn);
+    },
+    replay: (wrote) => {
+      // The echo of an unsent transaction on one of these rows is decided at its stream position.
+      recordForeignTouches(db, wrote, capturePosition(db));
+      return replayTxns(c, plan, rw);
+    },
+  };
+}
+
 /** A page holds at most this many ops (§3.5 Rule 3), unless one transaction is larger. */
 export const REBASE_PAGE_OPS = 2_000;
 /** A page stops taking transactions after this long (§3.5 Rule 3). */
@@ -2243,9 +2520,10 @@ function mergeTakesWhole(
   st: StagedTxn,
   next: { readonly txn: string; readonly localSeq: number },
   idx: number,
-  op: LedgerOp,
+  own: LedgerOp,
 ): boolean {
-  const def = at.defs(op.t);
+  const def = at.defs(own.t);
+  const op = sharedOp(own, def?.strip);
   const undo = readRowUndo(db, next.txn, idx);
   if (!def || op.o === 'K' || (!undo && op.o !== 'I')) return false;
   const spec = mergeSpecFor(op.t, def.columns);
@@ -2285,7 +2563,8 @@ function mergeTakesWhole(
       const leave = undo?.state?.leaves[col];
       const frontier = undo?.state?.frontiers[col];
       fields[col] = {
-        value: was[col] ?? null, // read by no rule unless it is in `was`
+        // Read by no rule unless it is in `was`; as a receiver holds it (T16407).
+        value: sharedValue(def.strip?.get(col), was[col] ?? null),
         hlc,
         ...(leave !== undefined ? { leave } : {}),
         ...(frontier !== undefined ? { frontier } : {}),
@@ -2498,7 +2777,10 @@ function applyInPage(x: PageContext, staged: StagedTxn): InPageResult {
     staged.replicaId === opts.replica
       ? {
           ...staged,
-          txn: { ...staged.txn, ops: [...x.rw.ownOps(staged.txn.txn, staged.txn.ops)] },
+          txn: {
+            ...staged.txn,
+            ops: asSealed(db, staged, x.rw.ownOps(staged.txn.txn, staged.txn.ops), defs),
+          },
         }
       : staged;
   const stop = (status: InboxStatus, reason: string | null, holds: readonly string[] = []) => {

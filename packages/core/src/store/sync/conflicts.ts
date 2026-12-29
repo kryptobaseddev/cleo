@@ -20,7 +20,9 @@ import {
   type LedgerValue,
   type LedgerWireValue,
 } from '@cleocode/contracts/ledger';
+import type { PulledConflict } from '@cleocode/contracts/readable-sync';
 import { type CaptureTableDef, captureTableDef, enc } from './capture.js';
+import { parseHlc } from './hlc.js';
 import type { InboxKey } from './inbox.js';
 import type { MergeConflict } from './merge/types.js';
 import { hasTable } from './schema.js';
@@ -166,6 +168,56 @@ export function recordConflictOnce(
   if (seen) return false;
   recordConflicts(db, site, [conflict], origin, nowIso);
   return true;
+}
+
+/**
+ * Store a conflict as the server of a readable stream has it now (T16536).
+ * One that was resolved here stays resolved.
+ *
+ * @param db - The store, inside the apply frame's transaction.
+ * @param stream - The stream.
+ * @param c - The conflict.
+ * @param nowIso - The time.
+ */
+export function savePulledConflict(
+  db: DatabaseSync,
+  stream: string,
+  c: PulledConflict,
+  nowIso: string,
+): void {
+  const { columns, incoming, present, rule, resolution, incomingHlc, presentHlc } = c.values;
+  const text = (values: Readonly<Record<string, LedgerValue>>): string | null =>
+    Object.keys(values).length > 0 ? canonicalJson(values) : null;
+  const hlc = incomingHlc ?? '';
+  const at = hlc === '' ? null : parseHlc(hlc);
+  db.prepare(
+    `INSERT INTO _sync_conflict (stream, seq, txn_idx, op_idx, kind, tbl, uid, columns_json,
+       rule, resolution, op_hlc, local_hlc, origin, created_at, resolved_at, local_json,
+       incoming_json, cloud_id)
+     VALUES (?, ?, 0, 0, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+     ON CONFLICT (stream, cloud_id) WHERE cloud_id IS NOT NULL DO UPDATE SET
+       columns_json = excluded.columns_json, rule = excluded.rule,
+       resolution = excluded.resolution, local_json = excluded.local_json,
+       incoming_json = excluded.incoming_json,
+       resolved_at = coalesce(resolved_at, excluded.resolved_at)`,
+  ).run(
+    stream,
+    c.openedSeq,
+    c.type,
+    c.tbl,
+    c.uid,
+    JSON.stringify(columns),
+    rule ?? null,
+    resolution ?? 'unknown',
+    hlc,
+    presentHlc ?? null,
+    at?.replica ?? '',
+    nowIso,
+    c.resolvedSeq === null ? null : nowIso,
+    text(present),
+    text(incoming),
+    c.conflictId,
+  );
 }
 
 /**

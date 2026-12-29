@@ -54,7 +54,12 @@ import {
   UID_COLUMN,
 } from '../row-identity-registry.js';
 import { prefetchTableColumns, tableColumns } from '../sqlite-native.js';
-import { classifyTable, retiredSyncColumns } from '../table-classification.js';
+import {
+  classifyTable,
+  retiredSyncColumns,
+  type StripRules,
+  stripRulesOf,
+} from '../table-classification.js';
 import { readSyncFlags, setSyncFlag, syncSetTables } from './flags.js';
 import { mergeGroupsOf } from './merge/rules.js';
 import {
@@ -131,6 +136,11 @@ export interface CaptureTableDef {
    */
   readonly localOnly?: ReadonlySet<string>;
   /**
+   * Columns and JSON parts captured here that never leave the device (T16407):
+   * left out of what is sent and of the row hash, never of this store.
+   */
+  readonly strip?: StripRules;
+  /**
    * Retired columns this store's table no longer has
    * (`RETIRED_SYNC_COLUMNS`, T14311). A received op's values for them are
    * dropped before planning, so an op from a peer that has not dropped the
@@ -201,6 +211,7 @@ export function captureTableDef(
   const retired = new Set(
     retiredSyncColumns(scope, table).filter((c) => !info.some((i) => i.name === c)),
   );
+  const strip = stripRulesOf(scope, table);
   const wholeSecret = cls.class === 'portable-secret';
   const secret = new Set(
     wholeSecret
@@ -237,6 +248,7 @@ export function captureTableDef(
     timestamps: timestampColumns(scope, table),
     appendOnly: (spec.content?.length ?? 0) > 0,
     localOnly,
+    ...(strip ? { strip } : {}),
     ...(retired.size > 0 ? { retired } : {}),
     ...(localRowid ? { localRowid } : {}),
     ...(localRowid && spec.localKey === localRowid && !isIntegerColumn(info, localRowid)

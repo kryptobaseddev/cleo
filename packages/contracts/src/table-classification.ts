@@ -82,7 +82,8 @@ export type TableClassificationStatus =
  *   sealed or blanked before the row leaves the device.
  * - `local-only` — a device-specific value (an absolute path, a pid, a
  *   heartbeat counter); kept on the device, never overwritten by a peer.
- * - `strip` — dropped from outgoing ops and recomputed on the receiver.
+ * - `strip` — dropped from every copy that leaves the device (sync, vault
+ *   backup, export) and from the row hash. The device keeps its own value.
  *
  * @task T12332
  */
@@ -104,6 +105,17 @@ export interface ColumnOverride {
    * Absent when the whole column is affected.
    */
   readonly jsonPath?: string;
+  /**
+   * With a {@link jsonPath}: only an absolute path found there is affected, and
+   * a copy that leaves the device carries its last segment instead (`~` for a
+   * home directory). A relative value travels unchanged (T16407).
+   */
+  readonly absoluteOnly?: true;
+  /**
+   * With the {@link jsonPath} `$`: the whole text, JSON or not, travels, but
+   * every home directory in it as `~` (T16413).
+   */
+  readonly homePaths?: true;
   /** Why the column differs from its table. */
   readonly reason: string;
 }

@@ -14,6 +14,7 @@ import type { StagedTxn } from '../inbox.js';
 import type { RowState } from '../merge/types.js';
 import { canonicalJson } from '../sealer-values.js';
 import { capturePosition, recordForeignTouches } from '../sequencing.js';
+import { type StripRules, sharedOp, sharedValue } from '../strip-values.js';
 import { applyOne, loadRowState, touchedRows, treeShapePage } from './applier.js';
 import { withApplyFrame } from './frame.js';
 import { checkApplyPreconditions, checkTaskTreeShape } from './post-apply.js';
@@ -47,14 +48,15 @@ class RetryDryRun extends Error {
 }
 
 /** Whether the row holds what `op` wrote, or a newer write per column. */
-function holdsInsert(state: RowState, op: LedgerOp): boolean {
+function holdsInsert(state: RowState, op: LedgerOp, strip: StripRules | undefined): boolean {
   return (
     state.live &&
     Object.entries(op.a ?? {}).every(([col, value]) => {
       const f = state.fields[col];
       return f === undefined
         ? value === null
-        : canonicalJson(f.value) === canonicalJson(value) || f.hlc > op.h;
+        : canonicalJson(sharedValue(strip?.get(col), f.value)) === canonicalJson(value) ||
+            f.hlc > op.h;
     })
   );
 }
@@ -102,9 +104,10 @@ export function retryRefusedInserts(
         );
       for (const conflict of listConflicts(db, { open: true })) {
         if (conflict.kind !== 'guard' || conflict.resolution !== 'op-voided') continue;
-        const { op, txn, deviceId } = conflictIncomingOp(db, conflict);
+        const { op: received, txn, deviceId } = conflictIncomingOp(db, conflict);
         const def = captureTableDef(db, opts.scope, conflict.table);
-        if (!op || !txn || !def || op.o !== 'I') continue;
+        if (!received || !txn || !def || received.o !== 'I') continue;
+        const op = sharedOp(received, def.strip);
         const { id, table, uid, stream, seq, txnIdx } = conflict;
         rows[table] ??= { before: count(table), after: 0 };
         const state = (): RowState => loadRowState(db, api, def, uid, opts.replica);
@@ -156,7 +159,7 @@ export function retryRefusedInserts(
           db.exec('RELEASE retry_insert');
         }
         if (outcome !== 'refused') {
-          if (holdsInsert(state(), op)) resolveConflict(db, id, opts.nowIso);
+          if (holdsInsert(state(), op, def.strip)) resolveConflict(db, id, opts.nowIso);
           else {
             outcome = 'refused';
             reason = 'the row read back differs from the insert';

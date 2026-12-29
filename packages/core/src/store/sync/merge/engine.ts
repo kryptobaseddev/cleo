@@ -578,8 +578,19 @@ function mergeFields(d: Draft, base: RowState, op: LedgerOp, ctx: MergeContext):
     } else {
       for (const c of unit) d.skipped.push({ column: c, reason: 'older' });
       d.older++;
-      if (divergent.length > 0) {
-        d.conflicts.push(conflict(op, 'field', divergent, 'incoming-dropped', { localHlc: hl }));
+      // An edit of an unknown old value may be the one the winner never saw (T16418).
+      const undecided =
+        op.o === 'U' && op.b === undefined
+          ? unit.filter((c) => {
+              const inc = after[c];
+              if (inc === undefined || isIncrement(inc)) return false;
+              if (ctx.table.bookkeeping?.includes(c)) return false;
+              return !same(plain(inc), d.fields[c]?.value);
+            })
+          : [];
+      const dropped = [...divergent, ...undecided];
+      if (dropped.length > 0) {
+        d.conflicts.push(conflict(op, 'field', dropped, 'incoming-dropped', { localHlc: hl }));
       }
     }
   }

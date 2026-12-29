@@ -1,0 +1,218 @@
+{
+  "about": "Whose a personal row is, for both sides of the readable sync (cleocode T16087, cleo-nexus T312). Invented data. Each row was inserted by one replica and signed there; the newest change may come from another one. After both people uploaded their part, a reader sees exactly the ids under \"sees\". \"leftOut\" is what the store of that person counts instead of uploading.",
+  "replicas": {
+    "a": "0192aaaa-7f00-7000-8000-00000000000a",
+    "b": "0192bbbb-7f00-7000-8000-00000000000b",
+    "c": "0192cccc-7f00-7000-8000-00000000000c"
+  },
+  "personOf": {
+    "a": "ann",
+    "b": "ben",
+    "c": null
+  },
+  "rows": [
+    {
+      "table": "tasks_tasks",
+      "id": "T900",
+      "values": {
+        "title": "shared task",
+        "type": "task",
+        "status": "pending",
+        "priority": "medium"
+      },
+      "insertedBy": "a",
+      "changedBy": "b",
+      "change": {
+        "title": "shared task, edited"
+      }
+    },
+    {
+      "table": "tasks_audit_log",
+      "id": "audit-task",
+      "values": {
+        "action": "task_updated",
+        "task_id": "T900",
+        "details_json": "{}"
+      },
+      "insertedBy": "b"
+    },
+    {
+      "table": "tasks_sessions",
+      "id": "ses-ann",
+      "values": {
+        "name": "private ses-ann",
+        "status": "active"
+      },
+      "insertedBy": "a",
+      "changedBy": "b",
+      "change": {
+        "status": "ended"
+      }
+    },
+    {
+      "table": "tasks_sessions",
+      "id": "ses-ben",
+      "values": {
+        "name": "private ses-ben",
+        "status": "active"
+      },
+      "insertedBy": "b"
+    },
+    {
+      "table": "brain_transcript_events",
+      "id": "event-ann",
+      "values": {
+        "session_id": "ses-ann",
+        "seq": 1,
+        "role": "user",
+        "block_type": "text",
+        "content": "private event-ann",
+        "created_at": "2026-12-29 10:00:00"
+      },
+      "insertedBy": "a"
+    },
+    {
+      "table": "brain_transcript_events",
+      "id": "event-ben",
+      "values": {
+        "session_id": "ses-ben",
+        "seq": 1,
+        "role": "user",
+        "block_type": "text",
+        "content": "private event-ben",
+        "created_at": "2026-12-29 10:00:01"
+      },
+      "insertedBy": "b",
+      "changedBy": "a",
+      "change": {
+        "tokens": 7
+      }
+    },
+    {
+      "table": "tasks_audit_log",
+      "id": "audit-ann",
+      "values": {
+        "action": "observe",
+        "domain": "memory",
+        "operation": "observe",
+        "task_id": "system",
+        "details_json": "{\"text\":\"private audit-ann\"}"
+      },
+      "insertedBy": "a"
+    },
+    {
+      "table": "tasks_audit_log",
+      "id": "audit-ben",
+      "values": {
+        "action": "observe",
+        "domain": "memory",
+        "operation": "observe",
+        "task_id": "system",
+        "details_json": "{\"text\":\"private audit-ben\"}"
+      },
+      "insertedBy": "b"
+    },
+    {
+      "table": "brain_attention",
+      "id": "note-ann-gone",
+      "values": {
+        "content": "private note-ann-gone",
+        "scope_kind": "global",
+        "scope_id": "x",
+        "created_at": 1
+      },
+      "insertedBy": "a",
+      "deletedBy": "b"
+    },
+    {
+      "table": "brain_attention",
+      "id": "note-of-nobody",
+      "values": {
+        "content": "private note-of-nobody",
+        "scope_kind": "global",
+        "scope_id": "x",
+        "created_at": 2
+      },
+      "insertedBy": "c"
+    },
+    {
+      "table": "brain_attention",
+      "id": "note-lost-insert",
+      "values": {
+        "content": "private note-lost-insert",
+        "scope_kind": "global",
+        "scope_id": "x",
+        "created_at": 3
+      },
+      "insertedBy": "c",
+      "changedBy": "a",
+      "change": {
+        "status": "consolidated"
+      },
+      "insertLost": true
+    }
+  ],
+  "people": {
+    "ann": {
+      "replica": "a",
+      "sees": {
+        "shared": [
+          "T900",
+          "audit-task"
+        ],
+        "personal": [
+          "ses-ann",
+          "event-ann",
+          "audit-ann"
+        ]
+      },
+      "deleted": [
+        "note-ann-gone"
+      ],
+      "leftOut": {
+        "tasks_sessions": {
+          "other-person": 1
+        },
+        "brain_transcript_events": {
+          "other-person": 1
+        },
+        "tasks_audit_log": {
+          "other-person": 1
+        },
+        "brain_attention": {
+          "unknown-author": 2
+        }
+      }
+    },
+    "ben": {
+      "replica": "b",
+      "sees": {
+        "shared": [
+          "T900",
+          "audit-task"
+        ],
+        "personal": [
+          "ses-ben",
+          "event-ben",
+          "audit-ben"
+        ]
+      },
+      "deleted": [],
+      "leftOut": {
+        "tasks_sessions": {
+          "other-person": 1
+        },
+        "brain_transcript_events": {
+          "other-person": 1
+        },
+        "tasks_audit_log": {
+          "other-person": 1
+        },
+        "brain_attention": {
+          "other-person": 1,
+          "unknown-author": 2
+        }
+      }
+    }
+  }
+}

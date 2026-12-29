@@ -26,6 +26,7 @@ import {
 } from '../../store/sync/capture.js';
 import { markSyncDisabled } from '../../store/sync/disable.js';
 import { setSyncFlag } from '../../store/sync/flags.js';
+import { intendHandshake } from '../../store/sync/readable-stream.js';
 import { sealPending } from '../../store/sync/sealer.js';
 import { readCloudSyncStatus, withServerFacts } from '../nexus-cloud-status.js';
 
@@ -162,6 +163,16 @@ describe('cloud status sync block (T12998)', () => {
     expect(project?.unsentOps).toEqual({ known: true, value: project?.unsealedOps });
     expect(project?.oldestUnsealedAtMs).not.toBeNull();
     expect(project?.lastSealedSeq).toBeNull();
+  });
+
+  it('readable sync: state, marks and last comparison of a stream that has one; absent otherwise (T15185)', async () => {
+    await store(true);
+    expect((await projectBlock()).project).not.toHaveProperty('readable');
+    const db = await store(true);
+    intendHandshake(db, ['project:p1'], 'trial', { dbPath, scope: 'project', mode: 'live' });
+    expect((await projectBlock()).project?.readable).toEqual([
+      { stream: 'project:p1', state: 'old', blocked: null, comparison: null },
+    ]);
   });
 
   it('ahead: sealed ops report the last sealed seq and count as unsent; nothing pushed or pulled yet (T13370)', async () => {

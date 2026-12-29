@@ -1,5 +1,5 @@
 /**
- * The server half of a rebind at head (journal spec §3.5 D5, §1.5
+ * The server half of a rebind (journal spec §3.5 D5, §1.5
  * "Retirement"; cleo-nexus contract v2.28 E31; T13278).
  *
  * The store commits the rebind locally (`store/sync/rebind.ts`) and records

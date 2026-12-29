@@ -762,16 +762,28 @@ export interface CloudStatusHeld {
   readonly warnDays: number;
 }
 
+/** What waits while undo is near or over its budget, and what to do (T16418). */
+export interface CloudStatusUndoWaiting {
+  /** Local changes not sent yet, or `null` when unknown. */
+  readonly changes: number | null;
+  /** Why they wait: push off or held, offline, refused. */
+  readonly reason: string;
+  /** The one command that helps, or `null` while sync is off on purpose. */
+  readonly command: string | null;
+}
+
 /** `CloudStatusSyncStream.undo`: the store's undo against its budget (journal spec §3.5 Rule 2, D5). */
 export interface CloudStatusUndoBudget {
   /** Undo payload bytes held for unsequenced local transactions. */
   readonly bytes: number;
   /** The budget in bytes (256 MiB by default). */
   readonly budget: number;
-  /** `warn` from 80% (pull to drain it); `exceeded` at 100%, which persists until a rebind. */
+  /** `warn` from 80%; `exceeded` at 100%, until a pull finds it below 80% again. Undo is kept either way. */
   readonly state: 'ok' | 'warn' | 'exceeded';
-  /** When undo first reached the budget (a rebind is scheduled for the next pull), or `null`. */
+  /** When undo first reached the budget, or `null`. */
   readonly exceededAt: string | null;
+  /** What waits and why, from `warn` on (T16418); absent from older results. */
+  readonly waiting?: CloudStatusUndoWaiting;
 }
 
 /**
@@ -812,6 +824,56 @@ export interface CloudSyncDisabled {
   readonly sessionId: string | null;
   /** The reason given with `--reason`, or `null`. */
   readonly reason: string | null;
+}
+
+/**
+ * Where a stream stands in readable sync on this device (T15185). `old`,
+ * `trial`, `closing`: the encrypted path is in charge. `open`, `push-stopped`,
+ * `stopped`: the server is. `rejoining`: pushes wait for a new replica id.
+ * `before-switch`: the server was restored to before the switch; the device waits.
+ */
+export type ReadableSyncState =
+  | 'old'
+  | 'trial'
+  | 'closing'
+  | 'open'
+  | 'push-stopped'
+  | 'stopped'
+  | 'rejoining'
+  | 'before-switch';
+
+/** The last comparison of a readable upload with the cloud (T15185). */
+export interface ReadableSyncComparison {
+  /** `incomplete`: nothing differs, but not everything could be compared. */
+  readonly status: 'verified' | 'mismatch' | 'incomplete';
+  /** Everything is equal at the closing point. A server without bases leaves it out. */
+  readonly proven?: boolean;
+  /** The server would switch now. False with `proven` while it still stores the base. */
+  readonly maySwitch: boolean;
+  /** The closing point it was made for, or `null` during a trial. */
+  readonly closedAt: number | null;
+  /** The tables that differ, and in what. */
+  readonly differences: ReadonlyArray<{
+    readonly stream: string;
+    readonly table: string;
+    readonly what: string;
+  }>;
+  /** The tables that name files the cloud does not have. */
+  readonly missingFiles: ReadonlyArray<{
+    readonly stream: string;
+    readonly table: string;
+    readonly count: number;
+  }>;
+}
+
+/** `CloudStatusSyncStream.readable`: one stream that started readable sync (T15185). */
+export interface CloudStatusReadableStream {
+  readonly stream: string;
+  readonly state: ReadableSyncState;
+  /** Why this device cannot go on, or `null`. */
+  readonly blocked: string | null;
+  /** The last comparison, or `null` before the first. */
+  readonly comparison: ReadableSyncComparison | null;
 }
 
 export interface CloudStatusSyncStream {
@@ -867,6 +929,8 @@ export interface CloudStatusSyncStream {
   readonly incoming?: CloudStatusIncoming;
   /** Why the last apply of received changes failed, `null` when it did not (T16195). */
   readonly applyError?: { readonly at: string; readonly message: string } | null;
+  /** The streams of this store that started readable sync (T15185); absent when none did. */
+  readonly readable?: readonly CloudStatusReadableStream[];
   /** The server's head sequence for this stream. */
   readonly serverHeadSeq: CloudSyncFact<number>;
   /** Devices attached to this stream and when each last synced. */
