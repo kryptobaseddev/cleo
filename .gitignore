@@ -235,3 +235,6 @@ packages/cleo/studio-dist/
 
 # T12687: vitest fork-sandbox marker; never commit one into a checkout
 .cleo-test-sandbox
+
+# Results of scripts/remote/run
+.cleo-remote/

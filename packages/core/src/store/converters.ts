@@ -7,6 +7,8 @@
 
 import type {
   AcceptanceGate,
+  AcceptanceItem,
+  AcRow,
   Session,
   SessionScope,
   SessionStats,
@@ -20,6 +22,7 @@ import type {
   TaskText,
   TaskType,
 } from '@cleocode/contracts';
+import { acItemToText } from '../tasks/ac-identity.js';
 import { safeParseJson, safeParseJsonArray } from './parsers.js';
 import type { SessionStatus } from './status-registry.js';
 import { claimFromColumns, isLiveClaim } from './task-claim.js';
@@ -206,7 +209,7 @@ export function isStoredAcceptanceGate(value: unknown): value is AcceptanceGate 
  * union, checked without zod (T15077): a string is valid when it is non-blank
  * after trimming, a gate object when {@link isStoredAcceptanceGate} accepts it.
  */
-function isStoredAcceptanceItem(item: unknown): boolean {
+function isStoredAcceptanceItem(item: unknown): item is AcceptanceItem {
   if (typeof item === 'string') return item.trim().length > 0;
   return isStoredAcceptanceGate(item);
 }
@@ -234,6 +237,62 @@ export type SummaryTaskRow = Omit<
   Partial<
     Pick<TaskRow, 'description' | 'notesJson' | 'acceptanceJson' | 'filesJson' | 'verificationJson'>
   >;
+
+/** The child a parent's "Complete child T1: title" criterion stands for, or undefined. */
+export function childOfText(text: string): string | undefined {
+  return /^Complete child (\S+): /.exec(text)?.[1];
+}
+
+/**
+ * A task's acceptance text as its criterion rows say it (T16188): the rows in
+ * order, then what the text names and no row holds, unless `gone` says that
+ * criterion was removed. The text is one field, so after a sync it can name
+ * fewer criteria than there are rows.
+ *
+ * @param stored - The acceptance text as stored.
+ * @param rows - The task's criterion rows, by ordinal.
+ * @param gone - Whether a criterion the text names was removed; none by default.
+ * @returns The items; `stored` itself when it already says so, or when a row cannot be read.
+ */
+export function acceptanceOfRows(
+  stored: readonly AcceptanceItem[],
+  rows: ReadonlyArray<Pick<AcRow, 'text' | 'kind' | 'sourceKey'>>,
+  gone: (item: AcceptanceItem) => boolean = () => false,
+): readonly AcceptanceItem[] {
+  const texts = stored.map(acItemToText);
+  const items: AcceptanceItem[] = [];
+  for (const row of rows) {
+    const isGate = row.kind === 'evidence_bound';
+    const named = stored.find(
+      (x, i) => texts[i] === row.text && (typeof x === 'object') === isGate,
+    );
+    const item: unknown = named ?? (isGate ? safeParseJson(row.text) : row.text);
+    if (!isStoredAcceptanceItem(item)) return stored;
+    items.push(item);
+  }
+  const held = new Set(rows.map((row) => row.text));
+  const keys = new Set(rows.map((row) => row.sourceKey));
+  for (const item of stored) {
+    const text = acItemToText(item);
+    // A child's line is held by its row under any title.
+    if (held.has(text) || keys.has(`child:${childOfText(text)}`) || gone(item)) continue;
+    items.push(item);
+  }
+  const same =
+    items.length === stored.length && items.every((x, i) => acItemToText(x) === texts[i]);
+  return same ? stored : items;
+}
+
+/**
+ * A stored acceptance text as its items.
+ *
+ * @param text - The `acceptance_json` value; null reads as no criteria.
+ * @returns The items, or undefined when the text is not valid acceptance.
+ */
+export function storedAcceptance(text: string | null): AcceptanceItem[] | undefined {
+  const items: unknown = text === null ? [] : safeParseJson(text);
+  return isStoredAcceptance(items) ? items : undefined;
+}
 
 /** Read stored acceptance without repairing or normalizing historical evidence. */
 function readStoredAcceptance(row: TaskTextRow): Task['acceptance'] {
