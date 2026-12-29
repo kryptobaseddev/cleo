@@ -10,7 +10,6 @@ import { existsSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import type { GoalContract, GoalRunCopy, GoalStatus } from '@cleocode/contracts';
 import { z } from 'zod';
-import { parseContract } from './contract/parse.js';
 
 /** The part of the runtime's run.json that CLEO reads. Other fields are ignored. */
 const runFile = z.object({
@@ -160,12 +159,13 @@ export function runCopy(
  * @param text - The text of a file of the goal, `undefined` when there is none.
  * @returns The contract, or `undefined` when none can be read.
  */
-export function contractOf(
+export async function contractOf(
   root: string,
   slug: string,
   run: RunFile | null,
   text: (path: string) => string | undefined,
-): GoalContract | undefined {
+): Promise<GoalContract | undefined> {
+  const { parseContract } = await import('./contract/parse.js');
   const paths = run
     ? [
         `evidence/${run.runId}/contract-${run.lock}.yaml`,

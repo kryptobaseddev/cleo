@@ -39,7 +39,6 @@ import { type AbandonableLock, acquireAbandonableLock } from '../store/lock.js';
 import { tasksGoal, tasksGoalFile } from '../store/schema/goal.js';
 import { jsonbText } from '../store/schema/jsonb.js';
 import { getDb } from '../store/sqlite.js';
-import { parseContract } from './contract/parse.js';
 import { mergeFiles, type ReadFile } from './copy-merge.js';
 import {
   type CopiedGoal,
@@ -49,11 +48,11 @@ import {
   goalFolders,
   saveCopiedStamps,
   storeMark,
+  unreadGoals,
 } from './copy-stamp.js';
 import { storedBody } from './current.js';
 import { archiveDirectories } from './draft-paths.js';
 import { storeHarnessGoals } from './harness-copy.js';
-import { unreadGoals } from './harness-goal.js';
 import {
   contractOf,
   goalRowId,
@@ -273,7 +272,8 @@ async function copyExported(root: string, goal: ExportedGoal): Promise<GoalCopyR
   const run = runIn(goal, runText);
   const damage = goal.head?.damage ?? null;
   const folder = join(root, dir);
-  const contract = contractOf(root, slug, run, text);
+  const contract = await contractOf(root, slug, run, text);
+  const { parseContract } = await import('./contract/parse.js');
   const readable =
     parseContract(text('goal.yaml') ?? '', { slug, projectRoot: root }).contract !== undefined;
   const runId = run?.runId ?? null;

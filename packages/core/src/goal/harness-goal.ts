@@ -3,7 +3,7 @@
  *
  * Claude Code records each goal with its full text when it is set, judged, cleared or
  * met. Only those records are read, and nothing else of a session. The end-of-turn hook
- * asks this on every turn, so it loads neither store nor runtime.
+ * loads this module on every turn, so it imports nothing but Node.
  *
  * @module @cleocode/core/goal/harness-goal
  * @task T16589
@@ -16,24 +16,18 @@ import {
   fstatSync,
   mkdirSync,
   openSync,
-  readdirSync,
   readFileSync,
   readSync,
   renameSync,
   statSync,
   writeFileSync,
 } from 'node:fs';
-import { basename, dirname, join } from 'node:path';
+import { dirname, join } from 'node:path';
 import type { GoalRunCopy } from '@cleocode/contracts';
-import { claudeSessionFolder } from '../paths.js';
-
-type Env = Readonly<Record<string, string | undefined>>;
 
 const CHUNK_BYTES = 4 * 1024 * 1024;
 /** Most of one session file that a hook or a read looks at. Every judged turn repeats the goal. */
-const TAIL_BYTES = 4 * CHUNK_BYTES;
-/** shortcut: a session file the end-of-turn hook never saw counts for a week; raise it when one is missed. */
-const RECENT_MS = 7 * 24 * 60 * 60 * 1000;
+export const TAIL_BYTES = 4 * CHUNK_BYTES;
 
 /** What Claude Code recorded about a goal at one moment. */
 export interface GoalRecordLine {
@@ -61,16 +55,6 @@ export interface HarnessGoal {
   readonly run: GoalRunCopy;
 }
 
-/** One session file with goal records the store has not seen, or with more unread than was looked at. */
-export interface UnreadGoals {
-  /** The session file. */
-  readonly path: string;
-  /** The harness session. */
-  readonly sessionId: string;
-  /** Its unread goal records, oldest first. Empty when only the end of the file was read. */
-  readonly records: readonly GoalRecordLine[];
-}
-
 /** How far each session file was read, for one store file. */
 interface ReadMarks {
   readonly store: string;
@@ -79,7 +63,8 @@ interface ReadMarks {
 
 const marksFile = (root: string): string => join(root, '.cleo', 'cache', 'harness-goals.json');
 
-function loadMarks(root: string): ReadMarks {
+/** How far the session files of a project were read. Empty when nothing was. */
+export function loadMarks(root: string): ReadMarks {
   try {
     const saved: Partial<ReadMarks> = JSON.parse(readFileSync(marksFile(root), 'utf8'));
     return { store: saved.store ?? '', read: saved.read ?? {} };
@@ -178,7 +163,7 @@ export function readGoalRecords(
  * The last records a session file has after an offset, from a bounded part of it.
  * `skipped` when none is in that part and unread lines stand before it.
  */
-function readTail(
+export function readTail(
   path: string,
   offset: number,
   limit: number,
@@ -209,70 +194,6 @@ export function noteSession(root: string, path: string, limit = TAIL_BYTES): boo
   // The copy finds the file by its entry here, wherever the harness keeps it.
   if (known === undefined) markRead(root, path, 0);
   return true;
-}
-
-/** The session files of a project: those a turn end named, and the recent ones in Claude Code's folder. */
-function sessionFiles(root: string, env: Env): string[] {
-  const folder = claudeSessionFolder(root, env);
-  const recent = existsSync(folder)
-    ? readdirSync(folder)
-        .filter((name) => name.endsWith('.jsonl'))
-        .map((name) => join(folder, name))
-        .filter((path) => statSync(path).mtimeMs > Date.now() - RECENT_MS)
-    : [];
-  return [...new Set([...Object.keys(loadMarks(root).read), ...recent])].filter((path) =>
-    existsSync(path),
-  );
-}
-
-/**
- * The session files with goal records the store has not seen. A file without any is
- * marked as read, but never past lines nobody looked at.
- *
- * @param root - Project root.
- * @param store - The store file; what another one holds counts as unread.
- * @param whole - Read all that is unread, not only the end of each file.
- * @param env - Environment that says where Claude Code keeps its files.
- * @param limit - Most of the end of a file that is read when `whole` is not set.
- * @returns One entry per session file with such records, or that must be read whole, with the offset read up to.
- */
-export function unreadGoals(
-  root: string,
-  store: string,
-  whole = false,
-  env: Env = process.env,
-  limit = TAIL_BYTES,
-): (UnreadGoals & { readonly end: number })[] {
-  const marks = loadMarks(root);
-  return sessionFiles(root, env).flatMap((path) => {
-    const offset = marks.store === store ? (marks.read[path] ?? 0) : 0;
-    const tail = readTail(path, offset, limit);
-    if (tail.records.length === 0 && !tail.skipped) {
-      if (tail.end !== offset) markRead(root, path, tail.end, store);
-      return [];
-    }
-    const { records, end } = whole ? readGoalRecords(path, offset) : tail;
-    return [{ path, sessionId: basename(path, '.jsonl'), records, end }];
-  });
-}
-
-/**
- * When a session last wrote anything. A long turn writes no goal record, but its file grows.
- *
- * @param root - Project root.
- * @param sessionId - The harness session.
- * @param env - Environment that says where Claude Code keeps its files.
- * @returns Epoch milliseconds, 0 when its file is not found.
- */
-export function sessionActiveAt(root: string, sessionId: string, env: Env = process.env): number {
-  const name = `${sessionId}.jsonl`;
-  const paths = Object.keys(loadMarks(root).read).filter((path) => basename(path) === name);
-  return Math.max(
-    0,
-    ...[...paths, join(claudeSessionFolder(root, env), name)].map(
-      (path) => statSync(path, { throwIfNoEntry: false })?.mtimeMs ?? 0,
-    ),
-  );
 }
 
 /**

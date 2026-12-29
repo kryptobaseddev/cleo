@@ -11,14 +11,8 @@ import type { NodeSQLiteDatabase } from 'drizzle-orm/node-sqlite';
 import { tasksGoal } from '../store/schema/goal.js';
 import { jsonbText } from '../store/schema/jsonb.js';
 import { getDb } from '../store/sqlite.js';
-import { storeMark } from './copy-stamp.js';
-import {
-  goalsAfter,
-  type HarnessGoal,
-  markRead,
-  sessionActiveAt,
-  unreadGoals,
-} from './harness-goal.js';
+import { sessionActiveAt, storeMark, unreadGoals } from './copy-stamp.js';
+import { goalsAfter, type HarnessGoal, markRead } from './harness-goal.js';
 import { goalStatusOf } from './run-file.js';
 
 /** Every harness goal the store holds. */
