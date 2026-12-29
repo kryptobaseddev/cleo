@@ -91,11 +91,16 @@ runs `cleo doctor release-readiness`. The required `CI` check includes
 `Changeset Lint` independently. A push to `main` or a release dispatch does
 not trigger Release Readiness.
 
-**macOS on main.** `macos-main.yml` builds and runs eight unit shards every
-six hours at 01:41, 07:41, 13:41 and 19:41 UTC. A push does not start this
-workflow. To check between runs, use `gh workflow run macos-main.yml --ref main`.
+**macOS on a PR.** A PR that runs macOS runs there the build, the cold build
+and, in two shards, the test files with Mac-specific code, the test files it
+changes and those that import a changed Mac-specific module. For the full suite
+on a branch, use `gh workflow run macos-main.yml --ref <branch>`.
+
+**macOS on main.** `macos-main.yml` builds and runs the full suite in ten
+shards once a night at 07:41 UTC. A push does not start this workflow. Release
+preparation starts it when its last finished run is red or older than 24 hours.
 A failure on `main` opens or updates the `macos-regression` issue. Neither PR
-merges nor release preparation wait for this scheduled check.
+merges nor release preparation wait for this check.
 
 **macOS at release.** After opening the bump PR, `release-prepare.yml`
 dispatches `worktree-napi-prebuild.yml` on the release branch alongside CI.
