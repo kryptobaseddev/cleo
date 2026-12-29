@@ -131,6 +131,8 @@ function agentmbx({
     /** What `identity result` finds for a release; null when it has no such receipt. */
     callerIds: false,
     proof: PROOF as typeof PROOF | null,
+    /** Overrides of the listed row. */
+    row: {} as Record<string, unknown>,
     receipt: answer,
     runner: null as MbxRunner | null,
   };
@@ -158,7 +160,7 @@ function agentmbx({
           release_proof: box.proof,
           release_request_id: box.callerIds,
         }),
-        identities: [{ name, registered: true, retired: false, ...state }],
+        identities: [{ name, registered: true, retired: false, ...state, ...box.row }],
       });
     }
     if (args[1] === 'result') {
@@ -1214,6 +1216,100 @@ describe('session end mailbox (T15648)', () => {
       expect(await sessionEnd(root)).toMatchObject(refused);
       expect(await status()).toBe('active');
     });
+  });
+
+  // What AgentMBX 0.5.123 answers when it may not signal the holder, as from a sandbox (T16186).
+  const UNVERIFIED = {
+    state: 'unknown',
+    claimable: false,
+    reason: `held by claude session ${HARNESS}, whose process could not be verified right now; retry shortly`,
+  };
+  const unverified = (row: Record<string, unknown> = {}) => {
+    const box = agentmbx();
+    box.proof = null;
+    box.row = { ...UNVERIFIED, ...row };
+    return box;
+  };
+  const openMailboxes = async () =>
+    (await getTaskAccessor(root)).getMetaValue('session_end_open_mailboxes');
+  const OPEN = { sessionId: SID, name: MAILBOX, cli: 'claude', session: HARNESS };
+
+  it.each<[row: string, row: Record<string, unknown>, why: string]>([
+    ['unverifiable', {}, 'cannot verify it from here'],
+    ['quiet in a shared process', { state: 'idle', claimable: true }, 'no mailbox activity'],
+  ])('T16186: ends, and leaves its own mailbox held, when AgentMBX calls it %s', async (_, row, why) => {
+    const box = unverified(row);
+    const ended = await sessionEnd(root, NOTE);
+    expect(ended).toMatchObject({
+      success: true,
+      data: { ended: true, mailbox: { state: 'open', name: MAILBOX } },
+    });
+    const warnings = ended.success ? (ended.data.warnings ?? []) : [];
+    expect(warnings.filter((text) => text.includes(MAILBOX))).toEqual([
+      expect.stringMatching(new RegExp(`${why}.*mbx_identity \\{"action":"release"\\}`)),
+    ]);
+    expect(await status()).toBe('ended');
+    expect(box.released).toEqual([]);
+    expect(await openMailboxes()).toEqual([OPEN]);
+  });
+
+  it.each<[why: string, change: (box: ReturnType<typeof agentmbx>) => void]>([
+    ['another conversation holds it', (box) => (box.holder = { cli: 'claude', session_id: 'x' })],
+    ['another harness holds it', (box) => (box.holder = { cli: 'codex', session_id: HARNESS })],
+    ['the name is in conflict', (box) => (box.row['state'] = 'conflict')],
+    ['the row contradicts itself', (box) => (box.row['claimable'] = true)],
+    ['a lease proof comes with it', (box) => (box.proof = PROOF)],
+    ['the holder has no session', (box) => (box.row['holder'] = { cli: 'claude' })],
+    // The bound harness still names the mailbox; the caller is no conversation at all.
+    ['nobody calls from it', () => vi.stubEnv('CLAUDE_CODE_SESSION_ID', undefined)],
+  ])('T16186: still refuses when %s', async (_, change) => {
+    const box = unverified();
+    change(box);
+    expect(await sessionEnd(root, NOTE)).toMatchObject(refused);
+    expect(await status()).toBe('active');
+    expect(box.released).toEqual([]);
+    expect(await openMailboxes()).toBeNull();
+  });
+
+  it('T16186: still refuses when a release was started before the row became unverifiable', async () => {
+    const box = agentmbx({ answer: PENDING_RELEASE, frees: false });
+    expect(await sessionEnd(root, NOTE)).toMatchObject(refused);
+    expect(box.released).toHaveLength(1);
+    box.proof = null;
+    box.row = { ...UNVERIFIED };
+    expect(await sessionEnd(root)).toMatchObject(refused);
+    expect(await status()).toBe('active');
+    expect(box.released).toHaveLength(1);
+    expect(await openMailboxes()).toBeNull();
+  });
+
+  it.each<[now: string, change: (box: ReturnType<typeof agentmbx>) => void, open: object[]]>([
+    ['is still held as recorded', () => {}, [OPEN]],
+    ['cannot be read', (box) => (box.row['state'] = 'conflict'), [OPEN]],
+    ['is free', (box) => Object.assign(box, { held: false, row: {} }), []],
+    [
+      'has a new holder',
+      (box) =>
+        Object.assign(box, {
+          row: {},
+          proof: PROOF,
+          holder: { cli: 'codex', session_id: 'successor' },
+        }),
+      [],
+    ],
+  ])('T16186: a later end checks a mailbox left open that %s, and never releases it', async (_, change, open) => {
+    const box = unverified();
+    expect(await sessionEnd(root, NOTE)).toMatchObject({ success: true });
+    change(box);
+    const next = 'ses_20261224000002_abcdef';
+    await setAgent(next, 'successor');
+    bind('env:CODEX_THREAD_ID=codex-1', next, 'provider');
+    vi.stubEnv('CLAUDE_CODE_SESSION_ID', undefined);
+    vi.stubEnv('CODEX_THREAD_ID', 'codex-1');
+    vi.stubEnv('CLEO_SESSION_ID', next);
+    expect(await sessionEnd(root, NOTE)).toMatchObject({ success: true, data: { ended: true } });
+    expect(await openMailboxes()).toEqual(open);
+    expect(box.released).toEqual([]);
   });
 
   it("releases the mailbox of the session's lead record", async () => {

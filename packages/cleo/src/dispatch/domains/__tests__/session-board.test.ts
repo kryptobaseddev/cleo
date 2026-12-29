@@ -20,6 +20,7 @@ vi.mock('../../../cli/renderers/index.js', () => ({ cliOutput: output, cliError 
 
 const read = vi.hoisted(() => vi.fn());
 const leadRead = vi.hoisted(() => vi.fn());
+const decisionPage = vi.hoisted(() => vi.fn());
 const headPage = vi.hoisted(() => vi.fn());
 const crashRead = vi.hoisted(() => vi.fn());
 const itemsRead = vi.hoisted(() => vi.fn());
@@ -39,6 +40,7 @@ vi.mock('@cleocode/core/sessions/resume-board.js', async (original) => ({
   ...(await original<typeof import('@cleocode/core/sessions/resume-board.js')>()),
   computeFittedResumeBoard: read,
   readResumeLead: leadRead,
+  readLeadDecisionPage: decisionPage,
   readLeadHeadPage: headPage,
   readLeadCheckpointRecovery: crashRead,
   computeLeadContinuity: leadResume,
@@ -66,6 +68,7 @@ describe('session.board is a read-only project query (T15277)', () => {
     leadRead.mockReset().mockResolvedValue({ authority: 'evidence-only' });
     crashRead.mockReset().mockResolvedValue({ intent: { savedNextAction: 'Recover' }, mail: [] });
     leadResume.mockReset().mockResolvedValue(null);
+    decisionPage.mockReset();
   });
 
   it('T15646 leads with the typed handoff on CLI and MCP and keeps the board behind a flag', async () => {
@@ -226,6 +229,28 @@ describe('session.board is a read-only project query (T15277)', () => {
         error: { code: 'E_CURSOR_STALE' },
       });
       expect(activeWorkers).toHaveBeenCalledTimes(2);
+    } finally {
+      dispatch.mockRestore();
+    }
+  });
+
+  it.each([
+    'focus',
+    'T4009',
+    'D001,D002',
+  ])('T16210 routes decisions.%s identically', async (scope) => {
+    const dispatch = vi.spyOn(cli, 'dispatchFromCli').mockResolvedValue(undefined);
+    const cursor = `decisions.${scope}`;
+    const page = { authority: 'evidence-only', count: 0, omitted: 0, items: [], nextCursor: null };
+    try {
+      await runCommand(sessionCommand, { rawArgs: ['board', '--lead', '--cursor', cursor] });
+      const params = dispatch.mock.calls[0]![3];
+      expect(params).toEqual({ lead: true, cursor });
+      decisionPage.mockResolvedValueOnce(page).mockResolvedValueOnce(null);
+      expect((await handler.query('board', params)).data).toEqual(page);
+      expect(decisionPage).toHaveBeenCalledExactlyOnceWith('/local-project', cursor);
+      expect((await handler.query('board', params)).success).toBe(false);
+      expect(leadRead).not.toHaveBeenCalled();
     } finally {
       dispatch.mockRestore();
     }
