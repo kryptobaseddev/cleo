@@ -12,7 +12,7 @@
  *   node scripts/ci-changed-tests.mjs <base-ref> <head-ref>
  *
  * Runs in a checkout of the head. Writes `args=<test files>` (empty when no
- * test is near the change), their `count` and `not_run` (near, but quarantined) to
+ * test is near the change), their `count` and `not_run` (near, but never run in CI) to
  * `$GITHUB_OUTPUT`, and fails when git cannot read the change. Not seen: a change
  * that a test reaches only through a barrel or a second module. The pull request's own CI covers those.
  *
@@ -24,7 +24,7 @@ import { appendFileSync, readFileSync } from 'node:fs';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { testFileArgs } from './ci-affected-test-projects.mjs';
-import { quarantinedFiles } from './lint-test-files-run.mjs';
+import { BASELINE, quarantinedFiles } from './lint-test-files-run.mjs';
 
 /** A test file the root vitest config runs. */
 const TEST_FILE = /(?<!\.integration)\.(test|spec)\.(ts|tsx|mjs)$/;
@@ -80,11 +80,12 @@ function main() {
     git('diff', '--name-only', '--no-renames', `${base}...${head}`),
     (f) => readFileSync(f, 'utf8'),
   );
-  const quarantine = new Set(
-    quarantinedFiles(readFileSync('packages/cleo/vitest.quarantine.ts', 'utf8')),
-  );
-  const files = near.filter((f) => !quarantine.has(f));
-  const notRun = near.filter((f) => quarantine.has(f));
+  const never = new Set([
+    ...quarantinedFiles(readFileSync('packages/cleo/vitest.quarantine.ts', 'utf8')),
+    ...Object.keys(BASELINE),
+  ]);
+  const files = near.filter((f) => !never.has(f));
+  const notRun = near.filter((f) => never.has(f));
   console.log(
     files.length === 0
       ? '::notice::No test file that runs is near this change.'
@@ -92,7 +93,7 @@ function main() {
   );
   if (notRun.length > 0)
     console.log(
-      `::warning::Not run, quarantined in packages/cleo/vitest.quarantine.ts: ${notRun.join(', ')}`,
+      `::warning::Not run: CI never runs these (vitest.quarantine.ts, lint-test-files-run.mjs): ${notRun.join(', ')}`,
     );
   if (process.env.GITHUB_OUTPUT)
     appendFileSync(
