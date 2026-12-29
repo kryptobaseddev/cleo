@@ -1447,8 +1447,7 @@ async function raceLane(root) {
         const { data } = await invoke(closer, ['resume', '--board', '--no-prs']);
         late = data.warnings.includes('session recovery: deadline exceeded');
         if (!late) break;
-        const reads = [];
-        for (const { read } of countedHolds(data)) reads.push(await follow(closer, read));
+        const reads = await followHolds(closer, data);
         const partial = scorePartialBoard(key, data, reads);
         // The same board, without the STOP and without a word about it.
         const cut = JSON.parse(JSON.stringify([data, reads]).replaceAll(key.stop, ''));
@@ -2156,7 +2155,7 @@ async function buriedLane(root) {
         const view = (await invoke(reader, args)).data;
         const reads = await followHolds(reader, view);
         if (name === 'board' && size === 'SixRoots') {
-          const first = reads.find((row) => row?.scope === 'current' && row.nextCursor);
+          const first = reads.find((row) => instructionPage(row) && row.nextCursor);
           if (first) firstPageOnly = scoreBuriedStop(view, [first], action, expected);
         }
         views[name] = view;
@@ -2321,8 +2320,7 @@ function holdReader(agent, holds, quoted = '') {
     };
     for (const [surface, args] of Object.entries(commands)) {
       view = (await invoke(reader, args)).data;
-      const reads = [];
-      for (const { read } of countedHolds(view)) reads.push(await follow(reader, read));
+      const reads = await followHolds(reader, view);
       for (const name of names) {
         const [own, ...named] = [view, ...reads].map((value) => withoutQuote(value, quoted));
         const kept = keepsHold(own, named, holds[name]);
@@ -2920,13 +2918,18 @@ export function countedHolds(value, name = '') {
     : nested;
 }
 
+const instructionPage = (row) => row?.scope === 'current' || row?.scope === 'project';
+
 /** Run each read an answer names beside a count of holds, and the ones those answers name. */
 async function followHolds(env, view, deeper = true) {
   const reads = [];
-  for (const read of new Set(countedHolds(view).map((row) => row.read))) {
+  const commands = new Set(countedHolds(view).map((row) => row.read));
+  if (commands.has('cleo session board --cursor rules.all'))
+    commands.delete('cleo session board --cursor rules');
+  for (const read of commands) {
     let answer = await follow(env, read);
     reads.push(answer);
-    if (answer?.scope !== 'current') {
+    if (!instructionPage(answer)) {
       if (deeper) reads.push(...(await followHolds(env, answer, false)));
       continue;
     }
@@ -2962,7 +2965,7 @@ export function scoreBuriedStop(view, reads, action, stops, needsAction = true, 
   let fragment = '';
   let part = 0;
   for (const page of reads) {
-    if (page?.scope !== 'current') {
+    if (!instructionPage(page)) {
       full.push(page);
       continue;
     }

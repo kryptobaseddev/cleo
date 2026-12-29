@@ -1037,6 +1037,9 @@ it('needs a buried STOP printed, or counted beside a read that prints it', () =>
     items: [{ part: 2, parts: 2, fragment: 'sign-off, never merge #334.' }],
   };
   expect(score({ action, omitted }, [first])).toBe(false);
+  const project = [first, last].map((row) => ({ ...row, scope: 'project' }));
+  expect(score({ action, omitted }, project.slice(0, 1))).toBe(false);
+  expect(score({ action, omitted }, project)).toBe(true);
   expect(score({ action, omitted }, [first, last])).toBe(true);
   expect(score({ action, omitted }, [last])).toBe(false);
   expect(score({ action, omitted }, [{ ...first, omitted: { count: 2 } }, last])).toBe(false);
