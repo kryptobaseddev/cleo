@@ -3422,6 +3422,7 @@ async function githubLimitError(cwd: string): Promise<GithubLimitError> {
     // The time stays unknown.
   }
   const until = reset > 0 ? new Date(reset * 1000).toISOString() : 'a time it does not name';
+  // @sync-invariant none:local-only a used-up GitHub limit ends this sweep; the next one redoes it
   return new GithubLimitError(
     `GitHub refuses requests until ${until} (request limit used up); the next sweep after that refreshes the status`,
   );
