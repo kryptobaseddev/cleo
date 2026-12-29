@@ -298,7 +298,8 @@ function applyRun(
   // A row that changed while the device paged comes again: the last one counts.
   for (const p of pages) for (const r of p.rows) keep(r);
 
-  const decided = decidedTxns(db, own, last?.headSeq ?? Number.POSITIVE_INFINITY);
+  // Only a page says how far the server's outcomes are covered by what was pulled.
+  const decided = last ? decidedTxns(db, own, last.headSeq) : new Map<string, DecidedTxn>();
   const cursor = last?.next ?? s.pullCursor;
   const finish = (): void => {
     if (cursor === null) return;
