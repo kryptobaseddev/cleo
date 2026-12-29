@@ -365,6 +365,8 @@ jobs:
               - 'packages/core/src/store/lead-directives.ts'
               - 'packages/core/src/store/session-store.ts'
               - 'packages/core/src/dispatch/mvi-projection.ts'
+              - 'packages/core/src/goal/runtime.ts'
+              - 'packages/contracts/src/resume.ts'
               - 'packages/cleo/src/dispatch/domains/session.ts'
               - 'packages/cleo/src/cli/commands/briefing.ts'
               - 'packages/cleo/src/cli/commands/resume.ts'
