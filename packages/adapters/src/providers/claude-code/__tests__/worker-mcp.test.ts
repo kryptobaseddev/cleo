@@ -241,6 +241,17 @@ describe('worker MCP profile (T15065)', () => {
     expect(readFileSync(file, 'utf8')).toBe(repaired);
     await writeCodexWorktreeMcp(project, ['mbx'], { CODEX_HOME: root });
     expect(readFileSync(file, 'utf8')).toBe(repaired);
+    // No blank lines around the old tables, and no line break at the end.
+    const bare = (name: string) => `[mcp_servers.${name}]\nenabled = false\n`;
+    writeFileSync(
+      file,
+      `${marker}${bare('gone')}${bare('docs')}# mine\n[a]\nb = 1\n${bare('gone')}[tui]\ntheme = "dark"`,
+    );
+    await writeCodexWorktreeMcp(project, ['mbx'], { CODEX_HOME: root });
+    const joined = `${marker}# mine\n[a]\nb = 1\n[tui]\ntheme = "dark"\n\n[mcp_servers.docs]\nurl = "http://127.0.0.1:9/"\nenabled = false\n`;
+    expect(readFileSync(file, 'utf8')).toBe(joined);
+    await writeCodexWorktreeMcp(project, ['mbx'], { CODEX_HOME: root });
+    expect(readFileSync(file, 'utf8')).toBe(joined);
   });
 
   it('orca codex: an unreadable user config writes no entry and says what stays on (T16432)', async () => {
