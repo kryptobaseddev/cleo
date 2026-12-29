@@ -28,6 +28,9 @@ import { sandboxEnvironment } from '../lib/sandbox-env.mjs';
 
 // Freeze prompts before running. Never generate queries from the ranked answers.
 const prompts = {
+  'card-worker': 'I was given one task. Which steps take me to a recorded result?',
+  'card-reviewer': 'How do I judge one exact head and record my verdict?',
+  'card-lead': 'I steer several agents. What do I check before a merge?',
   'knowledge-repair': 'How can I undo a repair using its receipt?',
   projection: 'Why has part of a response been withheld and how do I see the rest?',
   'task-creation': 'Can I turn a leaf with acceptance criteria into a parent?',
@@ -42,6 +45,10 @@ const prompts = {
   documents: 'How do I attach a file to a task and verify the bytes?',
   'human-render': 'How does a renderer choose between a tree and a table?',
   'spawn-tiers': 'What extra instructions does a tier 2 worker receive?',
+  'session-commands': 'Why does a shell call not know which session it belongs to?',
+  'output-contract': 'Which path reads the id of a record I just created?',
+  'error-handling': 'What does exit code 80 mean?',
+  'pre-complete-gate': 'How do I close a task that has no pull request?',
   evidence: 'Which checks can prove a merged change passed CI?',
 };
 
@@ -80,12 +87,12 @@ function inventory(root) {
 }
 
 /** Existing public routing guidance, held out of the reference artifact. Right column only as input. */
-export function routingProbes(injection, sections) {
-  const table = injection.match(/^\| Section \| Load it when you \|\r?\n(?:^\|[^\n]*\n)+/m)?.[0];
+export function routingProbes(reference, sections) {
+  const table = reference.match(/^\| Section \| Load it when you \|\r?\n(?:^\|[^\n]*\n)+/m)?.[0];
   if (
     !table ||
     digest(table.replaceAll('\r\n', '\n')) !==
-      '1b83a6dd694ed926cedd51919c02b5ac89a1f8df2255da44c9a4d8baa4b3dfd1'
+      '2108a7da55e39ae1ef933211e541bea4cc2cf80f63c3616334cf6e7ba5a38afa'
   )
     throw new Error();
   const probes = table
@@ -342,8 +349,7 @@ export async function scorePackage(corePath, fixtureDir) {
   } catch {
     // Preserve explicit fallback evidence and fail the search checks below.
   }
-  const injection = readFileSync(join(root, 'templates', 'CLEO-INJECTION.md'), 'utf8');
-  const heldOut = routingProbes(injection, sections);
+  const heldOut = routingProbes(readFileSync(template, 'utf8'), sections);
   // A symbol graph request cannot be answered by a renderer contract.
   heldOut.find((p) => p.expected.includes('nexus')).forbidden = ['human-render'];
   const negatives = [
@@ -374,7 +380,7 @@ export async function scorePackage(corePath, fixtureDir) {
       names.map((id) => ({ query: prompts[id], expected: [id] })),
     ),
     routingSource:
-      'CLEO-INJECTION.md, on-demand routing descriptions outside the indexed reference. Multi-section rows are sets. Negative prompts are synthetic.',
+      'CLEO-REFERENCE.md, routing table above the first section, which the index leaves out. Multi-section rows are sets. Negative prompts are synthetic.',
     heldOut: scoreSuite(reader, sections, source, [...heldOut, ...negatives]),
     t15634: fixtureDir === undefined ? undefined : t15634(fixtureDir, source, sections, reader),
   };

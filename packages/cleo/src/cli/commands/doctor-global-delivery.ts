@@ -13,12 +13,15 @@
  * `~/.cleo`-routed skill entry to the physical skills dir, as a verified
  * symlink or, where links are unsupported, a copy. One receipt per run is
  * appended to `<cleoHome>/audit/global-delivery.jsonl`. `--dry-run` shows the
- * receipt without writing.
+ * receipt without writing. `--undo` puts the instruction files of one receipt
+ * back; `--keep-current` records or withdraws the consent that lets an install
+ * and `cleo upgrade` refresh CLEO's own block (T16507).
  *
  * @task T12596
  * @task T12598
  */
 
+import { readInstructionConsent, setInstructionConsent } from '@cleocode/core/injection';
 import {
   auditGlobalDelivery,
   repairGlobalDelivery,
@@ -52,12 +55,68 @@ export const doctorGlobalDeliveryCommand = defineCommand({
       type: 'boolean',
       description: 'With --repair: report the receipt without touching disk',
     },
+    undo: {
+      type: 'string',
+      description:
+        'Put the instruction files of one refresh back as they were: its receipt id, or "last". ' +
+        'A file changed since then is kept',
+    },
+    'keep-current': {
+      type: 'string',
+      description:
+        'on: every install and cleo upgrade refreshes the block CLEO owns in your global ' +
+        'instruction files (for OpenCode its entries in the config list), with a backup and a ' +
+        'receipt; it creates no file and never touches text outside the block. off: stop that',
+    },
     json: { type: 'boolean', description: 'Output as JSON' },
     human: { type: 'boolean', description: 'Force human-readable output' },
     quiet: { type: 'boolean', description: 'Suppress non-essential output' },
   },
   async run({ args }) {
     const dryRun = args['dry-run'] === true;
+    const keepCurrent = args['keep-current'];
+    if (keepCurrent !== undefined && keepCurrent !== 'on' && keepCurrent !== 'off') {
+      cliError(
+        `--keep-current takes on or off, not "${keepCurrent}"`,
+        6,
+        {
+          name: 'E_VALIDATION',
+          fix: 'cleo doctor global-delivery --keep-current on',
+        },
+        { operation: 'doctor.global-delivery.run' },
+      );
+      process.exitCode = 6;
+      return;
+    }
+    if (typeof args.undo === 'string') {
+      try {
+        const { undoGlobalInstructions } = await import('@cleocode/caamp');
+        const undone = await undoGlobalInstructions(args.undo);
+        const keepCurrentSince = readInstructionConsent();
+        const note =
+          keepCurrentSince === null
+            ? {}
+            : {
+                note:
+                  'The next install refreshes these files again. To stop that: ' +
+                  'cleo doctor global-delivery --keep-current off',
+              };
+        cliOutput(
+          { ...undone, keepCurrentSince, ...note },
+          { command: 'doctor', operation: 'doctor.global-delivery.run' },
+        );
+      } catch (err) {
+        cliError(
+          err instanceof Error ? err.message : String(err),
+          4,
+          { name: 'E_NOT_FOUND', fix: 'cleo doctor global-delivery --undo last' },
+          { operation: 'doctor.global-delivery.run' },
+        );
+        process.exitCode = 4;
+      }
+      return;
+    }
+    if (keepCurrent !== undefined && !dryRun) await setInstructionConsent(keepCurrent === 'on');
     let result: Awaited<ReturnType<typeof repairGlobalDelivery>> | null = null;
     if (args.repair === true) {
       try {
@@ -86,7 +145,7 @@ export const doctorGlobalDeliveryCommand = defineCommand({
     const audit = result?.audit ?? (await auditGlobalDelivery());
 
     cliOutput(
-      { ...audit, receipt: result?.receipt ?? null },
+      { ...audit, receipt: result?.receipt ?? null, keepCurrentSince: readInstructionConsent() },
       { command: 'doctor', operation: 'doctor.global-delivery.run' },
     );
 

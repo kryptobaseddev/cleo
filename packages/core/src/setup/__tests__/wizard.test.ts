@@ -871,6 +871,24 @@ describe('harness section', () => {
     expect(cfg.harness?.piUrl).toBe('http://localhost:7800');
   });
 
+  it('interactive: records the instruction consent only on a yes, and asks once (T16507)', async () => {
+    const { root, projectRoot } = makeTempRoot();
+    const configPath = join(root, 'config', 'cleo', 'config.json');
+    const run = async (confirms: boolean[]): Promise<StubWizardIO> => {
+      const io = new StubWizardIO({ selects: ['claude-code'], confirms });
+      await new WizardRunner([createHarnessSection()]).runSection('harness', io, { projectRoot });
+      return io;
+    };
+    await run([false]);
+    expect(readFileSync(configPath, 'utf-8')).not.toContain('keepCurrentSince');
+    await run([true]);
+    expect(readFileSync(configPath, 'utf-8')).toContain('keepCurrentSince');
+    const third = await run([]);
+    expect(third.promptHistory.some((entry) => entry.question.includes('May CLEO keep'))).toBe(
+      false,
+    );
+  });
+
   it('interactive: claude-code selection emits harness doctor note (HARN-4)', async () => {
     const { projectRoot } = makeTempRoot();
     delete process.env['CLEO_HARNESS'];

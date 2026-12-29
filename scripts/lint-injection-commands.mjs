@@ -692,6 +692,36 @@ const REGISTRY_ARGS_CALL =
   /paramsToCittyArgs\(\s*getOperationParams\(\s*'(query|mutate)',\s*'([\w.-]+)',\s*'([\w.-]+)'\s*\)\s*\)/;
 
 /**
+ * Args bound to a shared constant (`task: taskArg`), written out as inline
+ * definitions. The key is a declared flag even when the constant is imported;
+ * its alias and type are known only when the constant is in this module.
+ *
+ * @param source - the command module source.
+ * @param body - the text inside the args object's braces, without comments.
+ * @returns `key: {…}` lines, one per such key.
+ * @task T16530
+ */
+function sharedArgBodies(source, body) {
+  // Only this object's own keys: `default: LIMIT` inside an argument is none.
+  let depth = 0;
+  let top = '';
+  for (const c of body) {
+    if (c === '}' || c === ']' || c === ')') depth--;
+    if (depth === 0) top += c;
+    if (c === '{' || c === '[' || c === '(') depth++;
+  }
+  const lines = [];
+  for (const [, key, ident] of top.matchAll(
+    /(?:^|,)\s*'?([a-z][\w-]*)'?\s*:\s*([A-Za-z_$][\w$]*)\s*(?=,|$)/g,
+  )) {
+    const decl = source.match(new RegExp(`\\bconst ${ident}(?:\\s*:[^=]+)?\\s*=\\s*\\{`));
+    const definition = decl ? balancedBody(source, decl.index + decl[0].length) : '';
+    lines.push(`${key}: {${definition}}`);
+  }
+  return lines.join('\n');
+}
+
+/**
  * Flags an args object body declares: its own keys, registry spreads, and
  * spreads of other consts in the same module (T14667).
  *
@@ -702,7 +732,8 @@ const REGISTRY_ARGS_CALL =
  * @returns accepted flag tokens.
  */
 function argsBodyFlags(source, rawBody, registrySource, seen) {
-  const body = rawBody.replace(/\/\/[^\n]*/g, '');
+  const own = rawBody.replace(/\/\/[^\n]*/g, '');
+  const body = `${own}\n${sharedArgBodies(source, own)}`;
 
   const flags = new Set();
   for (const m of body.matchAll(/(?:^|[,{])\s*'?([a-z][\w-]*)'?\s*:\s*\{/gm)) {

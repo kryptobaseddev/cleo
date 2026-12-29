@@ -2,15 +2,16 @@
  * Test CLEO-INJECTION.md template structure and size budgets.
  *
  * Validates the template:
- * 1. Has the current major-minor version with CLI-only dispatch
- * 2. Contains all essential sections (session start, work loop, discovery, memory, errors)
+ * 1. Has the current version, equal to the ct-cleo skill and the reference
+ * 2. Carries every rule an agent needs on every turn, once
  * 3. Uses `cleo` prefix exclusively (no `ct` prefix, no MCP syntax)
- * 4. Contains escalation section with skill pointers
- * 5. Stays within the token-efficient size envelope
+ * 4. Points at a role card for worker, reviewer and lead
+ * 5. Stays within 1,100 tokens, each card within 350 (T16506)
  * 6. Splits into an always-loaded core (CLEO-INJECTION.md) and an on-demand
  *    reference (CLEO-REFERENCE.md) whose sections every core pointer resolves
  *
  * @task T5096
+ * @task T16506 (short text and role cards)
  * @task T12580 (core/on-demand split; retention clauses judged over core + reference)
  * @task T882 (v2.6.0 bumped cap to 250 lines to accommodate the "Spawn Prompt Contents" section)
  */
@@ -18,6 +19,7 @@
 import { existsSync, readFileSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { getEncoding } from 'js-tiktoken';
 import { describe, expect, it } from 'vitest';
 
 const thisFile = fileURLToPath(import.meta.url);
@@ -60,36 +62,69 @@ describe('CLEO-INJECTION CLI-only template', () => {
       expect(/^Version: (\S+) \|/m.exec(reference)?.[1]).toBe(version);
     });
 
-    it('declares CLI-only dispatch', () => {
-      expect(content).toContain('CLI-only dispatch');
-      expect(content).toContain('cleo <command>');
+    it('shows the command form and where the flags are', () => {
+      expect(content).toContain('cleo <command> [args]');
+      expect(content).toContain('cleo <command> --help');
     });
   });
 
   describe('Contains essential sections', () => {
-    it('includes Session Start sequence', () => {
-      expect(content).toContain('## Universal protocol');
-      expect(content).toContain('cleo briefing');
-      expect(content).toContain('cleo session status');
-      expect(content).toContain('cleo current');
-      expect(content).toContain('cleo next');
-      expect(content).toContain('cleo show');
+    it.each([
+      [
+        'work loop',
+        '## Work loop',
+        [
+          'cleo briefing',
+          'cleo resume',
+          'cleo next',
+          'cleo show <id> --full',
+          'cleo claim <id>',
+          'cleo find',
+          'cleo complete <id>',
+        ],
+      ],
+      [
+        'where a record goes',
+        '## Record it in CLEO',
+        [
+          '--note',
+          '--waiting-on',
+          'cleo review add',
+          'cleo memory observe',
+          'cleo docs update <slug>',
+          'cleo docs fetch <slug>',
+        ],
+      ],
+      [
+        'ask or decide',
+        '## Ask or decide',
+        ['cleo ask <id> --request', '--take-over', '--force-claim'],
+      ],
+      [
+        'never',
+        '## Never',
+        ['.cleo/*.db', 'lifecycle.stageGate', '`cleo init` in a known project', 'may have moved'],
+      ],
+      ['output', '## Output and replies', ['--field /data/', '`fix`']],
+    ])('includes %s', (_name, heading, parts) => {
+      const from = content.indexOf(heading);
+      expect(from).toBeGreaterThan(-1);
+      const end = content.indexOf('\n## ', from + 1);
+      const body = content.slice(from, end === -1 ? undefined : end);
+      for (const part of parts) expect(body).toContain(part);
     });
 
-    it('includes Work Loop', () => {
-      expect(content).toContain('## Work Loop');
-      expect(content).toContain('cleo complete');
-    });
-
-    it('includes Task Discovery (quick form in core, detail on demand)', () => {
-      expect(content).toContain('cleo find');
-      expect(content).toContain('cleo list');
-      expect(reference).toContain('## Task Discovery');
-    });
-
-    it('includes Session Commands', () => {
-      expect(content).toContain('## Session Commands');
-      expect(content).toContain('cleo briefing');
+    it('keeps the moved detail on demand', () => {
+      for (const heading of [
+        '## Task Discovery',
+        '## Session Commands',
+        '## CLI Output Contract',
+        '## Error Handling',
+        '## Pre-Complete Gate Ritual',
+        '### New, restored or migrated computer',
+      ]) {
+        expect(reference).toContain(heading);
+      }
     });
 
     it('includes Memory (BRAIN)', () => {
@@ -101,17 +136,8 @@ describe('CLEO-INJECTION CLI-only template', () => {
       expect(content).toContain('cleo memory observe');
     });
 
-    it('includes Error Handling', () => {
-      expect(content).toContain('## Error Handling');
-      expect(content).toContain('exit code');
-      expect(content).toContain('E_NOT_FOUND');
-    });
-
-    it('includes Rules', () => {
-      expect(content).toContain('## Rules');
-      expect(content).toContain('small');
-      expect(content).toContain('medium');
-      expect(content).toContain('large');
+    it('sizes work without time estimates', () => {
+      expect(content).toContain('Size small, medium or large; no time estimates');
     });
   });
 
@@ -137,17 +163,14 @@ describe('CLEO-INJECTION CLI-only template', () => {
     });
   });
 
-  describe('Contains escalation section', () => {
-    it('has Escalation section', () => {
-      expect(content).toContain('## Escalation');
-    });
-
-    it('points to ct-cleo skill', () => {
-      expect(content).toContain('ct-cleo');
-    });
-
-    it('points to ct-orchestrator skill', () => {
-      expect(content).toContain('ct-orchestrator');
+  describe('Role cards (T16506)', () => {
+    it.each([
+      'card-worker',
+      'card-reviewer',
+      'card-lead',
+    ])('names %s, which the reference holds', (card) => {
+      expect(content).toContain(card);
+      expect(sectionNames(reference)).toContain(card);
     });
   });
 
@@ -232,14 +255,13 @@ describe('CLEO-INJECTION CLI-only template', () => {
       {
         rule: 'agents decide routine choices; closed-list owner questions use the ask tool (T12481, T15553)',
         clauses: [
-          /Decide routine choices yourself with a decision tool .*record why and proceed/,
+          /Decide routine choices yourself \(non-author review, `ct-council`\), record why and proceed/,
           /Ask ONLY for: money or spend; irreversible harm or data loss on ANY data, the owner's own included \(force or destructive operations, [^)]*\); secrets or credentials; owner-reserved items: branch-protection or deploy bypasses/,
-          /goes through the ask tool \(`AskUserQuestion` or the provider equivalent\) with concrete selectable options, recommended first/,
-          /Never ask in prose or bury a question in a response/,
-          /Subagents never ask the human; they return the question and options to their orchestrator, which asks/,
-          /First park it with `cleo ask <taskId> --request '<question JSON>'`/,
-          /Await its ID before display/,
-          /No reply\? `cleo next`/,
+          /then the ask tool with 2-4 options, recommended first, each with its trade-off/,
+          /Never ask in prose/,
+          /Subagents never ask the human; they return the question and options to their orchestrator/,
+          /park it with `cleo ask <id> --request '<question JSON>'`, then the ask tool/,
+          /No reply: `cleo next`/,
           /cleo ask answer <decisionId> --option <label> --via ask-tool/,
         ],
       },
@@ -251,22 +273,28 @@ describe('CLEO-INJECTION CLI-only template', () => {
     // Rules an agent needs on EVERY turn must not be one command away.
     it.each([
       /\*\*Ask the owner\.\*\*/,
-      /Never ask in prose or bury a question in a response/,
+      /ANY data, the owner's own included/,
+      /Never ask in prose/,
       // T13421: the answer-first reply rule governs every reply.
-      /\*\*Reply lean\.\*\* Answer first: line one is the result, answer or decision/,
-      /No preamble, recap or routine status chatter/,
-      /Recency or similarity alone does not establish authority/,
-      /Automatic repairs must be bounded and reversible/,
-      /Never retry a killed mutation blindly/,
-      /Deletion is a soft archive/,
-      /Record `testsPassed` and `qaPassed` separately/,
-      /--limit 0` means EVERY match/,
-      // T16351: which mail reaches another agent, and the one report that takes another way.
-      /Subagents and teammates of one harness: built-in tool or return the result\. Other agents: project AgentMBX \(`mbx_\*`\) first; no mailbox: read the task result, then assign a newly named agent/,
-      /Running in Orca is no request for Orca mail\. Orca workers' final report: CLEO bridge only/,
+      /\*\*Reply lean\.\*\* Answer first, then needed evidence and what is unverified/,
+      /Report when done or when you need an owner decision/,
+      /an old record as current without checking/,
+      /Retry a killed write .* blindly/,
+      /A miss proves nothing until the writer exits/,
+      /Claim proof you did not run, review your own work/,
+      /`UNKNOWN` or empty is not "no impact"/,
+      // T16351: which mail reaches another agent; the full rule is in `orchestration`.
+      /your harness's own tool for subagents and teammates; project AgentMBX \(`mbx_\*`\) for other agents, not Orca mail/,
     ])('keeps %s in the always-loaded core', (clause) => {
       expect(content.replace(/\s+/g, ' ')).toMatch(clause);
     });
+  });
+
+  it('the reference keeps the full message rule (T16351)', () => {
+    expect(reference).toMatch(
+      /Subagents and teammates of one harness: built-in tool or return the result\. Other agents: project AgentMBX \(`mbx_\*`\) first; no mailbox: read the task result, then assign a newly named agent/,
+    );
+    expect(reference).toContain("Orca workers' final report: CLEO bridge only");
   });
 
   it('the ct-cleo description matches a request to message another agent (T16351)', () => {
@@ -287,21 +315,33 @@ describe('CLEO-INJECTION CLI-only template', () => {
       expect(reference.length).toBeGreaterThan(0);
     });
 
-    it('every section the core points at resolves in the reference', () => {
-      const table = content.slice(content.indexOf('## On-demand reference'));
-      // First column of each table row names the sections; later columns are prose.
-      const pointed = table
-        .slice(0, table.indexOf('\n## ', 5))
+    it('every section the core names and every row of the routing table resolves', () => {
+      const referenceSections = new Set(sectionNames(reference));
+      const line = /^- More, by .*: ([a-z, -]+)\./m.exec(content)?.[1] ?? '';
+      const named = [
+        ...line.split(', '),
+        ...[...content.matchAll(/--section ([a-z][a-z-]+)/g)].map((m) => m[1] as string),
+      ];
+      expect(named).toEqual(
+        expect.arrayContaining(['task-creation', 'card-worker', 'data-location']),
+      );
+      for (const name of named) expect(referenceSections, name).toContain(name);
+      // The error for a moved project names `cleo init`, which would make an empty store.
+      expect(content).toMatch(/no `--force`\. Known project not found, .*--section data-location/);
+      expect(reference).toMatch(
+        /In a known project never run `cleo init`, even when the error names it/,
+      );
+      // The table stands above the first section: first column names, second says when.
+      const table = reference
+        .slice(0, reference.indexOf('<!-- CLEO-INJECTION:section='))
         .split('\n')
-        .filter((line) => line.startsWith('| `'))
-        .flatMap((line) =>
-          [...(line.split('|')[1] ?? '').matchAll(/`([a-z][a-z0-9-]+)`/g)].map(
+        .filter((row) => row.startsWith('| `'))
+        .flatMap((row) =>
+          [...(row.split('|')[1] ?? '').matchAll(/`([a-z][a-z0-9-]+)`/g)].map(
             (m) => m[1] as string,
           ),
         );
-      expect(pointed.length).toBeGreaterThanOrEqual(10);
-      const referenceSections = new Set(sectionNames(reference));
-      for (const name of pointed) expect(referenceSections, name).toContain(name);
+      expect(table.sort()).toEqual([...referenceSections].sort());
     });
 
     it('no section name is declared in both files', () => {
@@ -319,24 +359,29 @@ describe('CLEO-INJECTION CLI-only template', () => {
   });
 
   describe('Template size', () => {
-    it('core stays under 14,850 characters (~3,800 cl100k tokens — T12580, T13421, T15553)', () => {
+    const tokens = (text: string): number => getEncoding('cl100k_base').encode(text).length;
+
+    it('the always-loaded text stays within 1,100 cl100k tokens (T16506)', () => {
+      const count = tokens(content);
       expect(
-        content.length,
-        `CLEO-INJECTION.md is ${content.length} characters against a cap of 14,850. It is ` +
-          'loaded into EVERY session and embedded into every tier-1 spawn prompt; T12580 cut it ' +
-          'from 9,045 to ~3,360 cl100k tokens by moving reference material to ' +
-          'CLEO-REFERENCE.md. New reference material belongs there, behind a section in the ' +
-          "core's On-demand reference table — not here. If you raise the cap, say so " +
-          'explicitly in the commit message. T13421 raised it from 14,000 for the always-loaded ' +
-          'answer-first reply rule and the ct-lean pointer (T13422): both govern every reply, so ' +
-          'neither can be an on-demand section. T15553 raised it from 14,600 for the closed ' +
-          'owner-escalation list, which governs every decision an agent makes.',
-      ).toBeLessThanOrEqual(14850);
+        count,
+        `CLEO-INJECTION.md has ${count} tokens against a cap of 1,100. Every session and every ` +
+          'tier-1 spawn prompt pays for it. It holds only what an agent needs on every turn; ' +
+          'steps of one role belong in a card, detail in a section of CLEO-REFERENCE.md, and a ' +
+          'rule the tool can state in its error belongs in that error. Shorten something before ' +
+          'you add a line.',
+      ).toBeLessThanOrEqual(1100);
+      expect(count).toBeGreaterThan(500);
     });
 
-    it('is at least 50 lines (not accidentally empty)', () => {
-      const lines = content.split('\n').length;
-      expect(lines).toBeGreaterThan(50);
+    it.each(['card-worker', 'card-reviewer', 'card-lead'])('%s stays within 350 tokens', (card) => {
+      const open = `<!-- CLEO-INJECTION:section=${card} -->`;
+      const body = reference.slice(
+        reference.indexOf(open) + open.length,
+        reference.indexOf(`<!-- /CLEO-INJECTION:section=${card} -->`),
+      );
+      expect(tokens(body)).toBeGreaterThan(100);
+      expect(tokens(body)).toBeLessThanOrEqual(350);
     });
   });
 

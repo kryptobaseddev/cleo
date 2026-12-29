@@ -45,12 +45,15 @@ async function updateGlobal(format: 'json' | 'human'): Promise<void> {
   const result = await syncGlobalInstructions({ userRequested: true });
 
   const updated = result.files
-    .filter((file) => file.action !== 'intact' && file.action !== 'failed')
+    .filter((file) => !['intact', 'failed', 'needs-review'].includes(file.action))
     .map((file) => file.path);
   const failed: UpdateFailure[] = [
     ...result.files
-      .filter((file) => file.action === 'failed')
-      .map((file) => ({ provider: file.providers.join(','), error: file.error ?? 'unknown' })),
+      .filter((file) => file.action === 'failed' || file.action === 'needs-review')
+      .map((file) => ({
+        provider: file.providers.join(','),
+        error: file.error ?? file.reason ?? 'unknown',
+      })),
     ...result.findings.map((finding) => ({
       provider: 'hub',
       error: `${finding.kind}: ${finding.path} (${finding.reason})`,
@@ -75,8 +78,9 @@ async function updateGlobal(format: 'json' | 'human'): Promise<void> {
     return;
   }
   for (const file of result.files) {
-    const icon = file.action === 'failed' ? pc.red('x') : pc.green('✓');
-    console.log(`  ${icon} ${file.path} (${file.action}${file.error ? `: ${file.error}` : ''})`);
+    const why = file.error ?? file.reason;
+    const icon = ['failed', 'needs-review'].includes(file.action) ? pc.red('x') : pc.green('✓');
+    console.log(`  ${icon} ${file.path} (${file.action}${why ? `: ${why}` : ''})`);
   }
   for (const finding of result.findings) {
     console.log(`  ${pc.red('x')} ${finding.kind}: ${finding.path} — ${finding.reason}`);

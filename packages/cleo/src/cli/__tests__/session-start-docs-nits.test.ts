@@ -14,8 +14,8 @@ const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../../.
 const read = (rel: string) => readFileSync(path.join(ROOT, rel), 'utf8');
 
 describe('session start docs say the flags are optional (#3150 nits)', () => {
-  it('CLEO-INJECTION.md no longer says both flags are REQUIRED, and names the defaults', () => {
-    const doc = read('packages/core/templates/CLEO-INJECTION.md');
+  it('CLEO-REFERENCE.md no longer says both flags are REQUIRED, and names the defaults', () => {
+    const doc = read('packages/core/templates/CLEO-REFERENCE.md');
     expect(doc).not.toContain('both flags are REQUIRED');
     const row = doc.split('\n').find((l) => l.startsWith('| Start session |'));
     expect(row).toBeDefined();
