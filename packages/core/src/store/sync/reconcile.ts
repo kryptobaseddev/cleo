@@ -44,6 +44,7 @@ import { BIRTH_FP_COLUMN, UID_COLUMN } from '../row-identity-registry.js';
 import { type CaptureTableDef, captureTableDef, repairImageSql } from './capture.js';
 import { parseHlc } from './hlc.js';
 import { forgetUnjournaledOrphan, keyValues, keyWhere } from './repair.js';
+import { readRowMetaFull } from './row-meta.js';
 import { hasTable } from './schema.js';
 import { canonicalJson } from './sealer-values.js';
 import { undoEnabled } from './sequencing.js';
@@ -446,6 +447,8 @@ export function emitRebindFrame(
       // Gone here. An insert never sealed left no trace. A sealed one may still
       // land in a late segment, so its D travels and tombstones its meta (T15709).
       if (r.inserted && !r.sealedInsert) continue;
+      // A held insert is gone because a rebase could not replay it, not because it was deleted.
+      if (r.sealedInsert && !r.deleted && readRowMetaFull(db, r.tbl, r.uid)?.held) continue;
       // Step 3 forgot that insert already; the D's seal takes one off again.
       if (r.sealedInsert) forget?.run(-1, r.tbl);
       // A D with its real before-image (T15089): the inherited delete's own

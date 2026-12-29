@@ -18,7 +18,7 @@ import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import type { DatabaseSync } from 'node:sqlite';
 import { inflateRawSync } from 'node:zlib';
-import type { LedgerTxn } from '@cleocode/contracts/ledger';
+import { LedgerOp, type LedgerTxn } from '@cleocode/contracts/ledger';
 import { SYNC_SCHEMA_VERSION } from '@cleocode/contracts/sync-schema.js';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { generateEd25519 } from '../../../cloud/crypto.js';
@@ -37,6 +37,7 @@ import {
 import { finishCaptureFrame, openCaptureFrame, setCaptureEnabled } from '../capture.js';
 import { setSyncFlag } from '../flags.js';
 import { completeGenesis, cutGenesis } from '../genesis.js';
+import { accountRebaseRows, holdOp } from '../held.js';
 import { encodeHlc } from '../hlc.js';
 import {
   type PulledStreamSegment,
@@ -56,8 +57,10 @@ import {
   retiredReplicas,
   withRetirements,
 } from '../retire.js';
+import { readRowMetaFull } from '../row-meta.js';
 import { sealPending } from '../sealer.js';
 import { recordUndoBudget, UNDO_BUDGET_EXCEEDED_KEY, undoBudget } from '../sequencing.js';
+import { withTriggersSuspended } from '../trigger-classes.js';
 import { firstBadTxnSignature, signTxn } from '../txn-signing.js';
 
 const SYNC_SCHEMA = resolve(import.meta.dirname, '../../../../migrations/sync-journal');
@@ -432,6 +435,53 @@ describe('the undo-budget rebind at the next pull to head (T13278, D5)', () => {
         atHlc: retireHlc,
       }).authority,
     ).toBe(successor);
+  });
+
+  it('a held insert is not sent as deleted at the rebind, so it still lands late (T15709)', async () => {
+    const a = await author();
+    const b = await open('b', DEV_B);
+    const stream = fakeStream();
+    write(a.db, addTask('T1'));
+    await push(a, stream);
+    await pullStream(a.db, pullOpts(a, stream)); // own echo: sequenced
+    const old = replicaOf(a);
+    write(a.db, addTask('T2'));
+    await expect(push(a, stream, true)).rejects.toThrow('offline');
+    const late = a.db
+      .prepare("SELECT sealed, replica_seq AS rs FROM _sync_segment WHERE state = 'sealed'")
+      .get() as { sealed: Uint8Array; rs: number };
+    // As a rebase leaves an insert it could not replay: rewound and held.
+    const { txn, idx, body } = a.db
+      .prepare(
+        "SELECT txn, idx, body FROM _sync_op WHERE json_extract(body, '$.u') = 'uid-T2' AND json_extract(body, '$.o') = 'I'",
+      )
+      .get() as { txn: string; idx: number; body: string };
+    a.db.exec('BEGIN IMMEDIATE');
+    withTriggersSuspended(a.db, ['capture', 'guard', 'side-effect'], 'rewind', () => {
+      const afterMeta = readRowMetaFull(a.db, 'tasks_tasks', 'uid-T2') ?? null;
+      a.db.exec("DELETE FROM tasks_tasks WHERE id = 'T2'");
+      accountRebaseRows(a.db, 'tasks_tasks', -1);
+      holdOp(a.db, {
+        txn,
+        idx,
+        op: LedgerOp.parse(JSON.parse(body)),
+        exists: false,
+        reason: 'refused',
+        afterMeta,
+        kept: null,
+        nowIso: new Date(++clock).toISOString(),
+      });
+    });
+    a.db.exec('COMMIT');
+    recordUndoBudget(a.db, new Date(++clock).toISOString(), 1);
+    const r = await pullStream(a.db, pullOpts(a, stream));
+    expect(r.rebind?.reconcile).toMatchObject({ inserts: 0, deletes: 0 });
+    await push(a, stream);
+    stream.append(late.sealed, late.rs, old, DEV_A);
+    await pullStream(a.db, pullOpts(a, stream));
+    await pullStream(b.db, pullOpts(b, stream, { rebind: undefined }));
+    expect(title(b.db, 'T2')).toBe('title T2');
+    expect(title(a.db, 'T2')).toBe('title T2');
   });
 
   it('a row whose unsent insert was sealed, removed before the rebind, is gone everywhere, also when that insert lands late (T15709)', async () => {
