@@ -2381,10 +2381,14 @@ async function enableSyncPushImpl(
     const answer = await askSyncHold(conn, t.projectId);
     if (answer === undefined || answer === 'unanswered') {
       holdUnknown = true;
-      // Any automatic path needs an answer; a restore also a server that knows holds.
-      const stayOff =
-        opts.keepDisabled === true && (answer === 'unanswered' || opts.afterRestore === true);
-      if (stayOff && readSyncHold(db) === null) setSyncHold(db, unconfirmedHold());
+      if (opts.keepDisabled === true && readSyncHold(db) === null) {
+        if (opts.afterRestore === true) {
+          setSyncHold(db, unconfirmedHold());
+        } else if (answer === 'unanswered') {
+          // Not remembered: the next sign-in asks again, also a server that does not know holds.
+          return keptOff({ code: W_SYNC_HELD, message: syncHoldLine(unconfirmedHold()) });
+        }
+      }
     } else if (answer?.held === true) {
       setSyncHold(db, serverHold(answer));
     } else {

@@ -6329,6 +6329,17 @@ describe('sync enable push: the genesis checkpoint (T12343 S4-1b)', () => {
     });
   });
 
+  it('a sign-in without an answer about a hold is not remembered: the next one starts sync (T16381)', async () => {
+    const { m } = await journalMachine('a', { bare: true });
+    const signIn = () =>
+      on(m, () => enableSyncPush(vopts(m, { allowUnreleased: true, keepDisabled: true })));
+    fake.statusFailure = 503;
+    expect((await signIn()).status).toBe('kept-off');
+    expect(fake.stream(STREAM).checkpoints).toHaveLength(0);
+    fake.statusFailure = null;
+    expect((await signIn()).status).toBe('enabled');
+  });
+
   it('T14911: a store disabled with a pending cut is kept off: no resumed push, pull stays off', async () => {
     const { m, dbPath } = await journalMachine();
     fake.beforeCheckpoint = {
@@ -8434,7 +8445,10 @@ describe('sync enable push: the genesis checkpoint (T12343 S4-1b)', () => {
       expect((await autoEnable(b)).status).toBe('kept-off');
       expect(await flagsOf(b, bDb)).toEqual([false, false]);
       expect(uploads()).toBe(sent);
+      // Nor does a server that answers but does not know holds.
       fake.statusFailure = null;
+      fake.syncHold = undefined;
+      expect((await autoEnable(b)).status).toBe('kept-off');
       fake.syncHold = { held: false };
       expect((await autoEnable(b)).status).toBe('joined');
       expect(await flagsOf(b, bDb)).toEqual([true, true]);
