@@ -15,6 +15,7 @@ import {
   realpathSync,
   rmSync,
   statSync,
+  utimesSync,
   writeFileSync,
 } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -22,13 +23,14 @@ import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import {
   collectScratch,
+  folderTaskId,
   openFolders,
   parseSnapshots,
   SCRATCH_DEAD_AFTER_MS,
   scratchpads,
   scratchState,
-  scratchTaskId,
   unsavedWork,
+  vouchingCheckout,
   walkScratch,
 } from '../scratch.js';
 
@@ -79,7 +81,7 @@ describe('scratchState', () => {
     processesKnown: true,
     task: done,
     newestMs: old,
-    partial: false,
+    incomplete: false,
     now: NOW,
   };
 
@@ -99,7 +101,7 @@ describe('scratchState', () => {
       { task: { ...done, status: 'active' } },
       { newestMs: NOW - 1000 },
       { newestMs: 0 },
-      { partial: true },
+      { incomplete: true },
     ])
       expect(scratchState({ ...quiet, ...gap })).toMatchObject({
         state: 'unknown',
@@ -110,10 +112,22 @@ describe('scratchState', () => {
 
 describe('reading what other tools say', () => {
   it('takes a task id only from a t-number, never from a bare number that may be a PR', () => {
-    expect(scratchTaskId('t15236')).toBe('T15236');
-    expect(scratchTaskId('author-T15967')).toBe('T15967');
-    expect(scratchTaskId('r3670')).toBeNull();
-    expect(scratchTaskId('test1234')).toBeNull();
+    const task = (name: string) =>
+      folderTaskId(`/tmp/claude-5/-home-me-app/1/scratchpad/${name}`, '/home/me/app');
+    expect(task('t15236')).toBe('T15236');
+    expect(task('author-T15967')).toBe('T15967');
+    expect(task('r3670')).toBeNull();
+    expect(task('test1234')).toBeNull();
+    // Two tasks: neither alone says whose folder it is.
+    expect(task('t15236-t15967')).toBeNull();
+  });
+
+  it('takes no task id from a folder not shown to belong to this project', () => {
+    const task = (project: string, root: string | null) =>
+      folderTaskId(`/tmp/claude-5/${project}/1/scratchpad/t15236`, root);
+    expect(task('-home-me-other', '/home/me/app')).toBeNull();
+    expect(task('s', '/home/me/app')).toBeNull();
+    expect(task('-home-me-app', null)).toBeNull();
   });
 
   it('leaves out snapshots that hold no data', () => {
@@ -170,6 +184,34 @@ describe('unsavedWork', () => {
     expect(await unsavedWork(join(base, 'copy'), null, soon())).toMatchObject({ commits: 1 });
   });
 
+  it('reports a commit only a linked worktree holds, though it shares the store', async () => {
+    const main = repo('main');
+    const linked = join(base, 'linked');
+    git(main, 'worktree', 'add', '-q', '--detach', linked);
+    expect(await unsavedWork(linked, main, soon())).toBeNull();
+    git(linked, 'commit', '-q', '--allow-empty', '-m', 'two');
+    expect(await unsavedWork(linked, main, soon())).toMatchObject({ commits: 1 });
+    git(linked, 'branch', 'kept');
+    expect(await unsavedWork(linked, main, soon())).toBeNull();
+  });
+
+  it('does not let a project inside a scratchpad vouch for itself', async () => {
+    const main = repo('main');
+    const pad = join(base, 'pad');
+    const linked = join(pad, 'linked');
+    git(main, 'worktree', 'add', '-q', '--detach', linked);
+    expect(await vouchingCheckout(main, [pad], soon())).toBe(main);
+    expect(await vouchingCheckout(linked, [pad], soon())).toBeNull();
+    expect(await vouchingCheckout(linked, [main], soon())).toBeNull();
+  });
+
+  it('sees untracked files when the git config hides them', async () => {
+    const main = repo('main');
+    git(main, 'config', 'status.showUntrackedFiles', 'no');
+    writeFileSync(join(main, 'new.txt'), 'x');
+    expect(await unsavedWork(main, main, soon())).toMatchObject({ files: 1 });
+  });
+
   it('calls a checkout it cannot read, or did not reach, unchecked', async () => {
     repo('.');
     const broken = join(base, 'broken');
@@ -191,7 +233,7 @@ describe('walkScratch', () => {
     writeFileSync(join(dir, 'cleo.db'), Buffer.alloc(2 * MIB, 1));
     writeFileSync(join(dir, 'home', 'nexus-vault.json'), '{"key":"do-not-show"}');
     writeFileSync(join(dir, 'repo', 'secret-scan.test.ts'), 'code');
-    const walk = await walkScratch([dir], soon());
+    const walk = await walkScratch([dir], soon(), soon());
     expect(walk?.folders[0]).toMatchObject({
       path: dir,
       partial: false,
@@ -203,15 +245,35 @@ describe('walkScratch', () => {
     expect(JSON.stringify(walk)).not.toContain('do-not-show');
   });
 
+  it('names common key files, whatever their extension', async () => {
+    const keys = ['.netrc', '.npmrc', 'global-salt', 'id_ecdsa', 'secrets.yaml'];
+    for (const name of [...keys, 'secret-notes.md']) writeFileSync(join(base, name), 'x');
+    const found = (await walkScratch([base], soon(), soon()))?.folders[0]?.keyFiles;
+    expect([...(found?.names ?? [])].sort()).toEqual(keys);
+  });
+
+  it('counts a copy that kept its old times as changed now', async () => {
+    const file = join(base, 'copy');
+    writeFileSync(file, 'x');
+    utimesSync(file, 1, 1);
+    utimesSync(base, 1, 1);
+    const newest = (await walkScratch([base], soon(), soon()))?.folders[0]?.newestMs;
+    expect(newest).toBeGreaterThan(Date.now() - 60_000);
+  });
+
   it('marks what the time did not reach', async () => {
-    const walk = await walkScratch([base], Date.now() - 1_500);
+    const walk = await walkScratch([base], Date.now() - 1_500, soon());
     expect(walk?.partial).toBe(true);
     expect(walk?.folders[0]?.partial).toBe(true);
+    expect(await walkScratch([base], soon(), Date.now() - 1)).toMatchObject({
+      folders: [],
+      partial: true,
+    });
   });
 
   it.skipIf(process.platform === 'darwin')('says unknown, not zero, off macOS', async () => {
     writeFileSync(join(base, 'f'), Buffer.alloc(MIB, 1));
-    expect((await walkScratch([base], soon()))?.total).toMatchObject({
+    expect((await walkScratch([base], soon(), soon()))?.total).toMatchObject({
       freesNow: null,
       sharedHere: null,
       heldElsewhere: null,
@@ -227,7 +289,7 @@ describe('walkScratch', () => {
     copyFileSync(join(one, 'a'), join(one, 'b'), constants.COPYFILE_FICLONE_FORCE);
     writeFileSync(join(two, 'c'), Buffer.alloc(4 * MIB, 9));
     execFileSync('sync');
-    const [pair, single] = (await walkScratch([one, two], soon()))?.folders ?? [];
+    const [pair, single] = (await walkScratch([one, two], soon(), soon()))?.folders ?? [];
     expect(pair?.duBytes).toBeGreaterThanOrEqual(16 * MIB);
     expect(pair?.sharedHere).toBe(8 * MIB);
     expect(pair?.freesNow).toBeLessThan(MIB);

@@ -50,7 +50,10 @@ export interface ScratchFiles {
 export interface ScratchFolder extends ScratchSizes {
   readonly path: string;
   readonly files: number;
-  /** Newest file change, epoch ms; 0 when no file was seen. */
+  /**
+   * Newest change of any file or folder, epoch ms: content or status, whichever is
+   * later, since a copy that keeps its old content time still gets a new status time.
+   */
   readonly newestMs: number;
   /** True when the time ran out: every size is a lower bound. */
   readonly partial: boolean;
@@ -64,9 +67,6 @@ export interface ScratchFolder extends ScratchSizes {
   readonly keyFiles: ScratchFiles;
 }
 
-/** Unsaved checkouts listed per folder; the rest are counted. */
-const SHOWN_UNSAVED = 10;
-
 /** Whether anyone still uses a folder, and why the report says so. */
 export interface ScratchState {
   readonly state: 'live' | 'dead' | 'unknown';
@@ -76,7 +76,7 @@ export interface ScratchState {
 /** Work that exists only in one checkout. */
 export interface ScratchUnsaved {
   readonly checkout: string;
-  /** Commits on no remote and not in the project's main checkout. */
+  /** Commits of HEAD and the branches on no remote and on no ref of the project's main checkout. */
   readonly commits: number;
   readonly stashes: number;
   /** Uncommitted and untracked paths. */
@@ -93,11 +93,11 @@ export interface ScratchEntry extends Omit<ScratchFolder, 'checkouts'>, ScratchS
   readonly helper: string;
   /** Git checkouts inside. */
   readonly checkouts: number;
-  /** Checkouts with work found nowhere else; `shown` lists the first of them and of the unchecked. */
+  /** Checkouts with work found nowhere else, and those not checked; `list` names every one. */
   readonly unsaved: {
     readonly count: number;
     readonly unchecked: number;
-    readonly shown: readonly ScratchUnsaved[];
+    readonly list: readonly ScratchUnsaved[];
   };
 }
 
@@ -107,8 +107,8 @@ export interface ScratchReport {
   readonly folders: readonly ScratchEntry[];
   /** Every folder reached, small ones included; shared blocks counted once. */
   readonly total: ScratchSizes;
-  /** Local Time Machine snapshots that still hold data. */
-  readonly snapshots: readonly string[];
+  /** Local Time Machine snapshots that still hold data; `null` when they could not be read. */
+  readonly snapshots: readonly string[] | null;
   readonly partial: boolean;
   /** Folders the time did not reach. */
   readonly notReached: number;
@@ -142,7 +142,8 @@ export function scratchpads(tempRoot: string, uid: number): string[] {
 /**
  * Whether a folder is in use. Only proof changes `unknown`: an open file or a
  * live claim means live; dead needs a complete listing with no process in the
- * folder, a closed task in its name with no live claim, and a day without change.
+ * folder, a complete read, a closed task of this project in its name with no live
+ * claim, and a day without change.
  *
  * @param f - The evidence.
  * @returns The state and its reason.
@@ -152,10 +153,11 @@ export function scratchState(f: {
   readonly openBy: string | null;
   /** False when the process listing failed or was incomplete. */
   readonly processesKnown: boolean;
-  /** The task named by the folder, when the store has it. */
+  /** The task the folder is named after ({@link folderTaskId}), when the store has it. */
   readonly task: { readonly id: string; readonly status: string; readonly claimed: boolean } | null;
   readonly newestMs: number;
-  readonly partial: boolean;
+  /** True when the time ran out or an entry could not be read. */
+  readonly incomplete: boolean;
   readonly now: number;
 }): ScratchState {
   if (f.openBy !== null) return { state: 'live', reason: `${f.openBy} has a file open here` };
@@ -163,10 +165,10 @@ export function scratchState(f: {
   if (!f.processesKnown)
     return { state: 'unknown', reason: 'the list of open files could not be read' };
   if (f.task === null)
-    return { state: 'unknown', reason: 'no open file; its maker is not recorded' };
+    return { state: 'unknown', reason: 'no open file; its maker or project is not recorded' };
   if (f.task.status !== 'done' && f.task.status !== 'cancelled')
     return { state: 'unknown', reason: `no open file, but ${f.task.id} is ${f.task.status}` };
-  if (f.partial || f.newestMs === 0 || f.now - f.newestMs < SCRATCH_DEAD_AFTER_MS)
+  if (f.incomplete || f.newestMs === 0 || f.now - f.newestMs < SCRATCH_DEAD_AFTER_MS)
     return {
       state: 'unknown',
       reason: `no open file and ${f.task.id} is ${f.task.status}, but it changed in the last day or was not read in full`,
@@ -177,10 +179,24 @@ export function scratchState(f: {
   };
 }
 
-/** The task id a folder name carries (`t15236`, `author-T15967`), or `null`. A bare number may be a PR. */
-export function scratchTaskId(name: string): string | null {
-  const id = /(?:^|[^a-z0-9])t(\d{4,6})(?!\d)/i.exec(name)?.[1];
-  return id === undefined ? null : `T${id}`;
+/**
+ * The task of this project a scratch folder is named after (`t15236`,
+ * `author-T15967`), or `null`. Another project has its own T1234, so the name counts
+ * only where the path names this project: `claude-<uid>/<project>/<session>/scratchpad`,
+ * not `claude-<uid>/s/<session>/scratchpad`. A bare number may be a PR, and a name with
+ * two tasks proves nothing about either.
+ *
+ * @param path - The folder, directly below a scratchpad.
+ * @param projectRoot - The current project, or `null` outside one.
+ */
+export function folderTaskId(path: string, projectRoot: string | null): string | null {
+  if (projectRoot === null) return null;
+  const project = basename(dirname(dirname(dirname(path))));
+  if (project !== projectRoot.replace(/[^A-Za-z0-9]/g, '-')) return null;
+  const ids = new Set(
+    [...basename(path).matchAll(/(?<![a-z0-9])t(\d{4,6})(?!\d)/gi)].map((m) => `T${m[1]}`),
+  );
+  return ids.size === 1 ? ([...ids][0] ?? null) : null;
 }
 
 /**
@@ -248,12 +264,36 @@ function read(
 }
 
 /**
- * What exists only in this checkout. Reads with downloads off (a lookup in a
- * partial clone would otherwise fetch), without the index lock and without the
- * checkout's own fsmonitor program.
+ * Read from git with downloads off (a lookup in a partial clone would otherwise
+ * fetch), without the index lock and without the checkout's own fsmonitor program.
+ */
+function readGit(
+  dir: string,
+  args: readonly string[],
+  deadline: number,
+  input?: string,
+): Promise<{ ok: boolean; stdout: string }> {
+  return read('git', ['-C', dir, '-c', 'core.fsmonitor=false', ...args], {
+    timeout: deadline - Date.now(),
+    input,
+    env: {
+      ...process.env,
+      GIT_OPTIONAL_LOCKS: '0',
+      GIT_NO_LAZY_FETCH: '1',
+      // A caller inside a git hook has these set; they would point every probe at its repository.
+      GIT_DIR: undefined,
+      GIT_WORK_TREE: undefined,
+      GIT_INDEX_FILE: undefined,
+      GIT_COMMON_DIR: undefined,
+    },
+  });
+}
+
+/**
+ * What exists only in this checkout.
  *
  * @param checkout - The checkout.
- * @param mainCheckout - The project's main checkout, or `null` outside a project.
+ * @param mainCheckout - The checkout whose refs count as saved ({@link vouchingCheckout}), or `null`.
  * @param deadline - Epoch ms.
  * @returns The unsaved work, or `null` when everything is saved elsewhere.
  */
@@ -262,22 +302,8 @@ export async function unsavedWork(
   mainCheckout: string | null,
   deadline: number,
 ): Promise<ScratchUnsaved | null> {
-  const env = {
-    ...process.env,
-    GIT_OPTIONAL_LOCKS: '0',
-    GIT_NO_LAZY_FETCH: '1',
-    // A caller inside a git hook has these set; they would point every probe at its repository.
-    GIT_DIR: undefined,
-    GIT_WORK_TREE: undefined,
-    GIT_INDEX_FILE: undefined,
-    GIT_COMMON_DIR: undefined,
-  };
   const git = (dir: string, args: readonly string[], input?: string) =>
-    read('git', ['-C', dir, '-c', 'core.fsmonitor=false', ...args], {
-      timeout: deadline - Date.now(),
-      input,
-      env,
-    });
+    readGit(dir, args, deadline, input);
   const unchecked = (why: string): ScratchUnsaved => ({
     checkout,
     commits: 0,
@@ -287,7 +313,8 @@ export async function unsavedWork(
   });
   if (Date.now() >= deadline) return unchecked('not reached in time');
   const [status, stash, urls, top] = await Promise.all([
-    git(checkout, ['status', '--porcelain=v1', '-z', '--no-renames']),
+    // Spelled out: the user's git config may hide untracked files.
+    git(checkout, ['status', '--porcelain=v1', '-z', '--no-renames', '--untracked-files=normal']),
     git(checkout, ['stash', 'list', '--format=%H']),
     git(checkout, ['config', '--get-regexp', '^remote\\..*\\.url$']),
     git(checkout, ['rev-parse', '--show-toplevel']),
@@ -312,8 +339,22 @@ export async function unsavedWork(
   if (born && !log.ok) return unchecked('git could not list its commits');
   let commits = log.stdout.split('\n').filter(Boolean);
   if (commits.length > 0 && mainCheckout !== null) {
-    const known = await git(mainCheckout, ['cat-file', '--batch-check'], `${commits.join('\n')}\n`);
-    if (known.ok) commits = known.stdout.split('\n').filter((l) => l.endsWith(' missing'));
+    const found = await git(mainCheckout, ['cat-file', '--batch-check'], `${commits.join('\n')}\n`);
+    const present = found.stdout.split('\n').flatMap((l) => /^(\S+) commit /.exec(l)?.[1] ?? []);
+    if (found.ok && present.length > 0) {
+      // Being in the store is not enough: a linked worktree shares it, and git prunes a
+      // commit no ref holds. `--all` would count the worktree's own HEAD; a glob does not.
+      const loose = await git(
+        mainCheckout,
+        ['rev-list', '--stdin', '--not', '--glob=refs/*'],
+        `${present.join('\n')}\n`,
+      );
+      if (loose.ok) {
+        const unheld = new Set(loose.stdout.split('\n'));
+        const held = new Set(present.filter((id) => !unheld.has(id)));
+        commits = commits.filter((id) => !held.has(id));
+      }
+    }
   }
   const work: ScratchUnsaved = {
     checkout,
@@ -322,6 +363,31 @@ export async function unsavedWork(
     files: status.stdout.split('\0').filter(Boolean).length,
   };
   return work.commits + work.stashes + work.files > 0 ? work : null;
+}
+
+/**
+ * The checkout whose refs prove a commit is saved: the project's own, unless it or its
+ * repository lies in a scratchpad itself. A scratch clone cannot vouch for its own work.
+ *
+ * @param projectRoot - The current project, or `null` outside one.
+ * @param pads - Canonical scratchpad paths.
+ * @param deadline - Epoch ms.
+ */
+export async function vouchingCheckout(
+  projectRoot: string | null,
+  pads: readonly string[],
+  deadline: number,
+): Promise<string | null> {
+  if (projectRoot === null) return null;
+  const common = await readGit(
+    projectRoot,
+    ['rev-parse', '--path-format=absolute', '--git-common-dir'],
+    deadline,
+  );
+  if (!common.ok) return null;
+  const inPad = (p: string) => pads.some((pad) => p === pad || p.startsWith(`${pad}${sep}`));
+  const own = [projectRoot, common.stdout.trim()].map(canonical);
+  return own.some(inPad) ? null : projectRoot;
 }
 
 function canonical(path: string): string {
@@ -344,52 +410,72 @@ export interface ScratchWalk {
   readonly partial: boolean;
 }
 
+const NO_SIZES: ScratchSizes = { duBytes: 0, freesNow: 0, sharedHere: 0, heldElsewhere: 0 };
+
+/** The folders added up, for a walk stopped before its total: shared blocks may count twice. */
+function addUp(folders: readonly ScratchFolder[]): ScratchSizes {
+  const add = (a: number | null, b: number | null) => (a === null || b === null ? null : a + b);
+  return folders.reduce<ScratchSizes>(
+    (sum, f) => ({
+      duBytes: sum.duBytes + f.duBytes,
+      freesNow: add(sum.freesNow, f.freesNow),
+      sharedHere: add(sum.sharedHere, f.sharedHere),
+      heldElsewhere: add(sum.heldElsewhere, f.heldElsewhere),
+    }),
+    NO_SIZES,
+  );
+}
+
 /**
  * Size folders with the system `perl`: Node can read neither a file's private
  * size nor where its blocks lie. Only macOS answers both; elsewhere the three
  * finer figures are `null`.
  *
  * @param folders - Absolute folder paths.
- * @param deadline - Epoch ms; what was not finished is marked partial.
+ * @param walkUntil - Epoch ms; what was not finished by then is marked partial.
+ * @param stopAt - Epoch ms at which the program is stopped; folders it printed are kept.
  * @returns The walk, or `null` when perl is missing or failed.
  */
 export async function walkScratch(
   folders: readonly string[],
-  deadline: number,
+  walkUntil: number,
+  stopAt: number,
 ): Promise<ScratchWalk | null> {
+  if (stopAt <= Date.now()) return { folders: [], total: NO_SIZES, partial: true };
   const perl = process.platform === 'darwin' ? '/usr/bin/perl' : 'perl';
   const stdout = await new Promise<string | null>((done) => {
     const child = spawn(
       perl,
-      [
-        '-',
-        String(Math.floor(deadline / 1000)),
-        process.platform === 'darwin' ? '1' : '0',
-        ...folders,
-      ],
+      ['-', String(walkUntil / 1000), process.platform === 'darwin' ? '1' : '0', ...folders],
       {
         stdio: ['pipe', 'pipe', 'ignore'],
-        timeout: Math.max(1, Math.ceil(deadline - Date.now() + 5_000)),
+        timeout: Math.max(1, Math.ceil(stopAt - Date.now())),
+        killSignal: 'SIGKILL',
       },
     );
     const chunks: Buffer[] = [];
     child.stdout.on('data', (c: Buffer) => chunks.push(c));
     child.stdin.on('error', () => undefined);
     child.on('error', () => done(null));
-    child.on('close', (code) => done(code === 0 ? Buffer.concat(chunks).toString('utf8') : null));
+    child.on('close', (code) =>
+      done(code === 0 || child.killed ? Buffer.concat(chunks).toString('utf8') : null),
+    );
     child.stdin.end(WALK_PROGRAM);
   });
   if (stdout === null) return null;
   const found: ScratchFolder[] = [];
   let sum: { sizes: ScratchSizes; partial: boolean } | null = null;
-  for (const line of stdout.split('\n').filter(Boolean)) {
+  // A stopped walk may end in half a line.
+  for (const line of stdout.split('\n').slice(0, -1)) {
     const row = JSON.parse(line) as WalkLine;
     if ('total' in row) {
       const { duBytes, freesNow, sharedHere, heldElsewhere, partial } = row;
       sum = { sizes: { duBytes, freesNow, sharedHere, heldElsewhere }, partial };
     } else found.push(row);
   }
-  return sum === null ? null : { folders: found, total: sum.sizes, partial: sum.partial };
+  return sum === null
+    ? { folders: found, total: addUp(found), partial: true }
+    : { folders: found, total: sum.sizes, partial: sum.partial };
 }
 
 /** Options of {@link collectScratch}. */
@@ -405,8 +491,8 @@ export interface CollectScratchOptions {
 }
 
 /**
- * Read the scratch folders of agent sessions. Bounded: about two thirds of the
- * remaining time goes to the walk, the rest to the git probes.
+ * Read the scratch folders of agent sessions. Everything it starts ends by the
+ * deadline: about two thirds of the time goes to the walk, the rest to the git probes.
  *
  * @param opts - See {@link CollectScratchOptions}.
  * @returns The report, or `null` when the folders could not be sized.
@@ -436,26 +522,31 @@ export async function collectScratch(opts: CollectScratchOptions): Promise<Scrat
       }
     }
   }
-  const none: ScratchSizes = { duBytes: 0, freesNow: 0, sharedHere: 0, heldElsewhere: 0 };
   if (candidates.length === 0)
-    return { folders: [], total: none, snapshots: [], partial: false, notReached: 0 };
+    return { folders: [], total: NO_SIZES, snapshots: [], partial: false, notReached: 0 };
   const paths = candidates.sort((a, b) => b.mtimeMs - a.mtimeMs).map((c) => c.path);
-  const left = Math.max(0, opts.deadline - Date.now());
-  const walk = await walkScratch(paths, Date.now() + (left * 2) / 3);
+  const started = Date.now();
+  const left = Math.max(0, opts.deadline - started);
+  // The last sixth is for git: a probe that hangs must not use it up.
+  const stopAt = started + (left * 5) / 6;
+  const timeout = stopAt - started;
+  const [walk, lsof, snapshots, vouching] = await Promise.all([
+    walkScratch(paths, started + (left * 2) / 3, stopAt),
+    read('lsof', ['-nP', '-w', '-Fpcn', ...(uid === undefined ? [] : ['-u', String(uid)])], {
+      timeout,
+    }),
+    process.platform === 'darwin'
+      ? read('tmutil', ['listlocalsnapshots', '/System/Volumes/Data'], { timeout })
+      : { ok: true, stdout: '' },
+    vouchingCheckout(opts.projectRoot, pads, stopAt),
+  ]);
   if (walk === null) return null;
   const large = walk.folders
     .filter((f) => f.duBytes >= (opts.minBytes ?? SCRATCH_REPORT_MIN_BYTES))
     .sort((a, b) => b.duBytes - a.duBytes);
-
-  const [lsof, snapshots, tasks] = await Promise.all([
-    read('lsof', ['-nP', '-w', '-Fpcn', ...(uid === undefined ? [] : ['-u', String(uid)])], {
-      timeout: 10_000,
-    }),
-    process.platform === 'darwin'
-      ? read('tmutil', ['listlocalsnapshots', '/System/Volumes/Data'], { timeout: 5_000 })
-      : { ok: true, stdout: '' },
-    folderTasks(opts.projectRoot, large, opts.now),
-  ]);
+  // The path in a scratchpad's name is the resolved one.
+  const projectRoot = opts.projectRoot === null ? null : canonical(opts.projectRoot);
+  const tasks = await folderTasks(projectRoot, large, opts.now);
   const open = openFolders(
     lsof.stdout,
     large.map((f) => f.path),
@@ -464,14 +555,14 @@ export async function collectScratch(opts: CollectScratchOptions): Promise<Scrat
   const unsaved = new Map<string, ScratchUnsaved>();
   const worker = async (): Promise<void> => {
     for (let next = queue.shift(); next !== undefined; next = queue.shift()) {
-      const work = await unsavedWork(next, opts.projectRoot, opts.deadline);
+      const work = await unsavedWork(next, vouching, opts.deadline);
       if (work !== null) unsaved.set(next, work);
     }
   };
   await Promise.all([worker(), worker(), worker(), worker()]);
   return {
     folders: large.map((f) => {
-      const id = scratchTaskId(basename(f.path));
+      const id = folderTaskId(f.path, projectRoot);
       const work = f.checkouts
         .flatMap((c) => unsaved.get(c) ?? [])
         .sort((a, b) => b.commits - a.commits);
@@ -483,19 +574,19 @@ export async function collectScratch(opts: CollectScratchOptions): Promise<Scrat
           processesKnown: lsof.ok,
           task: (id === null ? undefined : tasks.get(id)) ?? null,
           newestMs: f.newestMs,
-          partial: f.partial,
+          incomplete: f.partial || f.unreadable > 0,
           now: opts.now,
         }),
         session: sessionOf(f.path),
         helper: basename(f.path),
         checkouts: f.checkouts.length,
-        unsaved: { count: work.length - unchecked, unchecked, shown: work.slice(0, SHOWN_UNSAVED) },
+        unsaved: { count: work.length - unchecked, unchecked, list: work },
       };
     }),
     total: walk.total,
-    snapshots: parseSnapshots(snapshots.stdout),
+    snapshots: snapshots.ok ? parseSnapshots(snapshots.stdout) : null,
     partial: walk.partial,
-    notReached: walk.folders.filter((f) => f.partial && f.duBytes === 0).length,
+    notReached: paths.length - walk.folders.filter((f) => !f.partial || f.duBytes > 0).length,
   };
 }
 
@@ -510,7 +601,7 @@ async function folderTasks(
   folders: readonly ScratchFolder[],
   now: number,
 ): Promise<Map<string, { id: string; status: string; claimed: boolean }>> {
-  const ids = [...new Set(folders.flatMap((f) => scratchTaskId(basename(f.path)) ?? []))];
+  const ids = [...new Set(folders.flatMap((f) => folderTaskId(f.path, projectRoot) ?? []))];
   const found = new Map<string, { id: string; status: string; claimed: boolean }>();
   if (projectRoot === null || ids.length === 0) return found;
   try {
@@ -531,10 +622,12 @@ async function folderTasks(
 
 /** The walk (see {@link walkScratch}): prints one JSON line per folder, then the total. */
 const WALK_PROGRAM = String.raw`
-use strict; use warnings; use JSON::PP; use Fcntl;
+use strict; use warnings; use JSON::PP; use Fcntl; use Time::HiRes 'time';
+$| = 1;
 my ($end, $apfs, @roots) = @ARGV;
 my $sources = qr/\.(?:[cm]?[jt]sx?|md|rs|map|py|go|sql|css|svelte|html|snap|tmpl|ya?ml|cant|sh|txt|log|patch|diff|tgz|gz|br|node|jsonl)$/i;
-my $keys = qr/credential|secret|oauth|password|\.pem$|\.key$|^id_(?:rsa|ed25519)|^\.env(?:$|\.)|^(?:login|auth)\.json$|vault.*\.json$|^nexus-device\.json$|tokens?(?:\.json)?$|-key$/i;
+my $keys = qr/credential|secret|oauth|password|\.(?:pem|key|p12|pfx)$|^id_(?:rsa|dsa|ecdsa|ed25519)|^\.(?:npmrc|netrc|pgpass)$|^global-salt$|^\.env(?:$|\.)|^(?:login|auth)\.json$|vault.*\.json$|^nexus-device\.json$|tokens?(?:\.json)?$|-key$/i;
+my $sure = qr/^(?:secrets?|credentials?|tokens?)\.(?:ya?ml|txt|json|toml)$|^hosts\.yml$/i;
 my $attrs = pack('SSLLLLL', 5, 0, 0, 0, 0, 0, 8);
 my $json = JSON::PP->new->ascii;
 sub text { my $t = shift; utf8::decode($t); return $t; }
@@ -587,6 +680,7 @@ for my $root (@roots) {
     if (time > $end) { $partial = 1; last; }
     my ($path, $look) = @$next;
     my @s = lstat($path); if (!@s) { $r{unread}++; next; }
+    for my $t (@s[9, 10]) { $r{newest} = $t if $t > $r{newest}; }
     my $bytes = $s[12] * 512; my ($name) = $path =~ m{([^/]*)$};
     if (-d _) {
       $r{du} += $bytes; $r{now} += $bytes;
@@ -604,11 +698,11 @@ for my $root (@roots) {
       my $id = "$s[0]:$s[1]"; $every{$id} ||= [0, $s[3], $bytes]; $every{$id}[0]++;
       $links{$id} ||= [0, $s[3], $bytes]; next if $links{$id}[0]++;
     }
-    $files++; $r{du} += $bytes; $r{newest} = $s[9] if $s[9] > $r{newest};
+    $files++; $r{du} += $bytes;
     if ($look && $name =~ /^(?:cleo|tasks|brain)[^\/]*\.db/ && $name !~ /-(?:wal|shm|journal)$/ && $s[7] >= 1 << 20) {
       $storeCount++; $storeBytes += $bytes; push @store, text(substr($path, length($root) + 1) || $name) if @store < 5;
     }
-    if ($look && $name =~ $keys && $name !~ $sources && $name !~ /\.example$/) {
+    if ($look && ($name =~ $sure || ($name =~ $keys && $name !~ $sources && $name !~ /\.example$/))) {
       $keyCount++; push @key, text(substr($path, length($root) + 1) || $name) if @key < 5;
     }
     next if !$apfs || $bytes == 0 || $s[3] > 1;
@@ -619,7 +713,7 @@ for my $root (@roots) {
   }
   $total{$_} += $r{$_} for qw(now part); push @{$total{ext}}, @{$r{ext}};
   linked(\%r, \%links);
-  print $json->encode({ path => text($root), duBytes => $r{du}, sums(\%r), files => $files, newestMs => $r{newest} * 1000,
+  print $json->encode({ path => text($root), duBytes => $r{du}, sums(\%r), files => $files, newestMs => int($r{newest} * 1000),
     partial => $partial ? JSON::PP::true : JSON::PP::false, unreadable => $r{unread}, checkouts => [map { text($_) } @git],
     stores => { count => $storeCount, bytes => $storeBytes, names => \@store }, keyFiles => { count => $keyCount, names => \@key } }), "\n";
   $du += $r{du}; $cut ||= $partial;

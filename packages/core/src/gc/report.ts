@@ -133,8 +133,11 @@ export interface GcReport {
 
 /** All agent scratch folders together: shared blocks count once. */
 export interface GcScratchSummary extends ScratchSizes {
-  /** Local snapshots that hold data; deleted files they hold free only when they expire. */
-  readonly snapshots: readonly string[];
+  /**
+   * Local snapshots that hold data; deleted files they hold free only when they expire.
+   * `null` when they could not be read.
+   */
+  readonly snapshots: readonly string[] | null;
 }
 
 /** One CLEO temp directory found under a temp root. */
@@ -246,11 +249,12 @@ export function taskOfCwd(cwd: string | null, worktreesRoot: string): string | n
 }
 
 /** One line on a scratch folder: what deleting it frees first, the `du` size last. */
-function scratchDetail(f: ScratchEntry, snapshots: readonly string[]): string {
-  const held =
-    snapshots.length > 0
-      ? `held by a local snapshot (${snapshots.join(', ')}) or by a file elsewhere`
-      : 'shared with a file elsewhere';
+function scratchDetail(f: ScratchEntry, snapshots: readonly string[] | null): string {
+  let held = 'shared with a file elsewhere';
+  if (snapshots === null)
+    held = 'held by a file elsewhere or by a local snapshot (the snapshots could not be read)';
+  else if (snapshots.length > 0)
+    held = `held by a local snapshot (${snapshots.join(', ')}) or by a file elsewhere`;
   const parts = [
     f.freesNow === null
       ? 'what deleting it frees is unknown on this system'
@@ -366,7 +370,7 @@ function diskItems(s: GcMachineState): GcReportItem[] {
       partial: f.partial,
       sizeAgeSec: 0,
       count: 1,
-      detail: `${f.path}, last change ${f.newestMs === 0 ? 'unknown' : `${hours(s.now - f.newestMs)} ago`}: ${scratchDetail(f, s.scratch?.snapshots ?? [])}`,
+      detail: `${f.path}, last change ${f.newestMs === 0 ? 'unknown' : `${hours(s.now - f.newestMs)} ago`}: ${scratchDetail(f, s.scratch?.snapshots ?? null)}`,
       remedy: {
         dryRun: 'cleo gc --report --budget-ms 300000',
         apply: null,

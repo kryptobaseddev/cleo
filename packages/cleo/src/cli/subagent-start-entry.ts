@@ -115,7 +115,7 @@ export async function subagentStartHook(
     const block = lean.buildLeanChangeBlock(level);
     if (block) context.push(block);
   }
-  if (!context.length) return '';
+  if (!context.length && !agentId) return '';
   const { AGENT_SCRATCH_RULE } = await import('@cleocode/core/orchestration/lean-change.js');
   context.push(AGENT_SCRATCH_RULE);
   const answer: HookJsonValue = {

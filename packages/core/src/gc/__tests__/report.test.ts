@@ -288,7 +288,7 @@ describe('agent scratch folders (T16368)', () => {
     keyFiles: { count: 1, names: ['home/nexus-vault.json'] },
     state: 'unknown',
     reason: 'no open file; its maker is not recorded',
-    unsaved: { count: 1, unchecked: 1, shown: [] },
+    unsaved: { count: 1, unchecked: 1, list: [] },
   };
   const { freesNow, sharedHere, heldElsewhere, duBytes } = folder;
   const scratch = {
@@ -326,6 +326,11 @@ describe('agent scratch folders (T16368)', () => {
     });
     expect(item?.bytes).toBeNull();
     expect(item?.detail).toContain('unknown on this system');
+  });
+
+  it('says when the snapshots could not be read', () => {
+    const item = itemOf({ ...fixture, scratch: { ...scratch, snapshots: null } });
+    expect(item?.detail).toContain('the snapshots could not be read');
   });
 
   it('says how to allow more time when it ran out', () => {
