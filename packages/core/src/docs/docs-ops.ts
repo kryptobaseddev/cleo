@@ -30,6 +30,7 @@ import {
 } from 'node:path';
 import type { LocalFileAttachment } from '@cleocode/contracts';
 import { ExitCode } from '@cleocode/contracts/exit-codes.js';
+import type { DocsRevisionIdentity } from '@cleocode/contracts/operations/docs.js';
 import {
   boundedExecOptions,
   computeProjectHash,
@@ -175,8 +176,8 @@ export interface DocsRankResult {
 /**
  * A single version entry from {@link listDocVersions}.
  */
-export interface DocsVersionEntry {
-  /** Attachment ID (sha256 content address). */
+export interface DocsVersionEntry extends DocsRevisionIdentity {
+  /** @deprecated One-release compatibility alias for sha256. Use versionUid for revision identity. */
   readonly attachmentId: string;
   /** File name as stored. */
   readonly name: string;
@@ -1107,6 +1108,8 @@ async function listConduitDocVersions(
       .map((row, index) => ({ row, display: index + 1 }))
       .reverse()
       .map(({ row, display }) => ({
+        docUid,
+        ...(row.uid ? { versionUid: row.uid, parentVersionUid: row.parentVersionUid ?? null } : {}),
         attachmentId: row.contentHash,
         name: entryName,
         sha256: row.contentHash,

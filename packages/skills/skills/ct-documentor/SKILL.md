@@ -1,7 +1,7 @@
 ---
 name: ct-documentor
 description: Documentation coordinator with CLEO style guide compliance. Routes every canonical-doc write (spec, adr, research, handoff, note, llm-readme) through the docs SSoT via `cleo docs add` / `cleo docs publish` / `cleo docs fetch` — never raw filesystem writes. Carries the CLEO writing and review guides as references and coordinates ct-spec-writer and ct-adr-recorder. Use when creating or updating documentation files, consolidating scattered documentation, or validating documentation against style standards. Triggers on documentation tasks, doc update requests, or style guide compliance checks.
-version: 3.52.0
+version: 3.53.0
 protocol: null
 dependencies:
   - ct-spec-writer
@@ -16,7 +16,7 @@ compatibility:
   - gemini-cli
 license: MIT
 metadata:
-  version: 3.52.0
+  version: 3.53.0
   tier: core
   install: harness
   covers:
@@ -53,6 +53,31 @@ surfaces** — do not present them as the default path to agents.
 `supersede`, `query --similar`, `graph`, `versions`, `sync`, `merge`,
 `schema`, `list-types`, `serve`/`open`/`stop`/`viewer-status`, `status`,
 `publish-pr`, `doctor`.
+
+Agents author interactive Pages in the same library as Markdown Docs. First run
+`cleo docs query "harvest"` and fetch a matching slug before creating a copy.
+For a new Page, pipe a complete UTF-8 document beginning with `<!doctype html>`
+into `cleo docs add T123 --type note --slug harvest-page --content -`. Use a
+`-page` slug, inline CSS and self-contained JavaScript. Leave secrets out.
+In Studio, choose Docs → Browse Pages, open the Page and select **Run page** to enable sandboxed scripts.
+For a refresh, read `cleo docs fetch harvest-page` and pipe the revised HTML into
+`cleo docs update harvest-page --content - --base-version-uid <headVersionUid>`
+using the fetched head. Check for conflicts and fetch again to verify the stored body.
+
+Link the Page from an editable Markdown note with `[[harvest-page|Bin calculator]]`.
+Use `[[field-guide#Packing]]` for a heading, `#harvest` and `@picker` for searchable
+references, or `<CleoQuery q="harvest" />` on its own line between blank lines for
+live project results. Studio renders those results outside the HTML sandbox.
+Regenerate the Page when its input data changes. A pack captures the stored text
+at export time and does not embed the results of a live query.
+
+For offline agent handoff, `cleo docs llm-output --for T123 --mode pack --out notes.zst`
+creates a private new file containing that task's current named text, including Pages.
+Keep packs private. They are unencrypted and may contain sensitive content written into a document. The limits are 4096 documents, 16 MiB each and 512 MiB total.
+List it with `cleo docs llm-output --for T123 --mode pack --in notes.zst`.
+Append `--query "harvest"` for exact case-sensitive body search or `--slug field-guide`
+for one verified UTF-8 body with its version and SHA-256. Read the JSON content field
+without normalizing line endings. Retrieve referenced slugs independently.
 
 T13361 retired the legacy verbs `search`, `find`, `rank` (use `query`),
 `generate`, `export` (use `llm-output`), `gap-check` (use `check`), and
@@ -259,6 +284,7 @@ for the full command list, including commands loaded on demand.
 - **"Fix a typo in ADR-076 saga-first-class"** - `cleo docs update adr-076-saga-first-class --file /tmp/fixed.md --message "fix typo in §2"` (canonical - T10161). NOT a new doc. NOT a supersession. Just patch in place; T10161 squashes patches within a 5-minute window so consecutive typo fixes don't bloat the audit log.
 - **"Accept a spec that review signed off"** - `cleo docs update <slug> --status accepted` (T12654). `--status` alone changes only the lifecycle status (draft, proposed, accepted, superseded, archived, deprecated); the stored bytes are kept, so there is no need to re-supply `--file` or `--content`. Any content edit without `--status` resets the doc to `draft`.
 - **"Replace a doc's body from a pipe"** - `cat new.md | cleo docs update <slug> --content -` (T13564). As in `docs add`, `-` reads stdin; an empty or bare `-` body is refused, never stored.
+- **Replace only the revision you read.** Use `cleo docs update <slug> --file new.md --if-match <headVersionUid>` with the fetched version UID or SHA-256. On `E_DOC_CHANGED` keep your draft, fetch the current document, and review the differences. For ordinary collaborative edits, use the merge behavior below.
 - **"Editing a doc another agent may touch"** - `cleo docs fetch <slug>` first, note `metadata.headVersionUid`, then `cleo docs update <slug> --file new.md --base-version-uid <headVersionUid>` (T13674). A stale base merges append edits into the head (`staleBaseMerged: true`) or records `sectionConflicts` — a concurrent writer's edit is never silently dropped; a base that no longer resolves is refused with `E_DOC_BASE_UNKNOWN`. `--file` must be UTF-8 text when a base is given (`E_DOC_BASE_UNSUPPORTED` otherwise). The update result's `headVersionUid` is the base for your next edit, so chained edits need no re-fetch.
 - **"`docs fetch` says doc not found"** - every slug `cleo docs list` shows resolves on `docs fetch` (envelope and `--content`) and `docs view`, including blob-store-only entries with no registry row (T14872). A miss is `E_NOT_FOUND` naming up to 5 nearest slugs (`error.details.candidates`) with `fix: cleo docs fetch <best>`; run that fix instead of guessing. A unique case-insensitive slug match resolves directly. A file path is not a doc ref: read the file, or import it with `cleo docs add <OWNER-ID> <file> --slug <kebab>`.
 - **"`docs fetch --content` says content not retrievable"** - the doc row exists but its bytes are not in the blob store. A doc synced from another device gets its bytes on the next `cleo cloud sync` (T13721): they travel encrypted on the stream, and the sync's `W_SYNC_DOC_BYTES_UNAVAILABLE` / `W_SYNC_DOC_BYTES_REFUSED` warnings say why when they cannot. Otherwise run `cleo docs doctor --repair`.

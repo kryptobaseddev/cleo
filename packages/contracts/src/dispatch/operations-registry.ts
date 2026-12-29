@@ -1402,7 +1402,8 @@ export const OPERATIONS: OperationDef[] = [
         name: 'query',
         type: 'string',
         required: false,
-        description: 'Match against the session name',
+        description:
+          'Part of a session name or ID, or an exact agent handle or identifier. Check parentSessionId before resuming.',
       },
       { name: 'limit', type: 'number', required: false, description: 'Maximum sessions to return' },
     ] satisfies ParamDef[],
@@ -10198,6 +10199,14 @@ export const OPERATIONS: OperationDef[] = [
           'The update result carries the new headVersionUid, so edits can chain without a re-fetch. ' +
           'Omit only when the edit was not based on an earlier fetch (the current head is then assumed).',
         cli: { flag: 'base-version-uid' },
+      },
+      {
+        name: 'ifMatch',
+        type: 'string' as const,
+        required: false,
+        description:
+          'Only replace a document if the current version UID or SHA-256 matches. A stale edit returns E_DOC_CHANGED with the current head and digest.',
+        cli: { flag: 'if-match' },
       },
       {
         name: 'message',

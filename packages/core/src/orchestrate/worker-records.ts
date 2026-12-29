@@ -10,15 +10,16 @@
  * device) and is written only through this module, on the `getDb` chokepoint
  * handle.
  *
- * Gated by `orchestrate.leadWorker.v1` (`isLeadWorkerV1Enabled`); with
- * the flag off, spawn keeps its old behaviour (SubagentStop at spawn).
+ * Every worker CLEO or Orca starts gets a record, whatever
+ * `orchestrate.leadWorker.v1` says (T16366). A lead gets none.
  *
  * The record is written BEFORE the adapter spawns, under a pre-assigned
  * instance id, so a worker that dies at once still finds its record when its
  * exit hook runs. Completion is an event, never emitted at spawn. Primary
  * path: the worker runs `cleo orchestrate worker-exit` as its session ends
  * ({@link markWorkerExited}; the claude-code adapter installs it as a
- * `SessionEnd` hook).
+ * `SessionEnd` hook, the other detached adapters run it from the shell around
+ * the CLI).
  * Fallback for a worker that crashed before its hook ran:
  * {@link reconcileWorkerExits} probes each open record's pid (`cleo
  * orchestrate status` runs it). Both close the record with a compare-and-set
@@ -32,7 +33,7 @@
 
 import { createHash } from 'node:crypto';
 import { isAbsolute } from 'node:path';
-import type { AgentSuiteOwnership, TaskClaim, TaskStatus } from '@cleocode/contracts';
+import type { AgentSuiteOwnership, TaskClaim, TaskStatus, WorkerReport } from '@cleocode/contracts';
 import { ExitCode } from '@cleocode/contracts/exit-codes.js';
 import {
   type OrcaAttempt,
@@ -44,19 +45,19 @@ import {
   orcaWorkerReportSchema,
   orcaWorkerSettlementSchema,
 } from '@cleocode/contracts/orca-execution.js';
-import { and, eq, isNull, sql } from 'drizzle-orm';
+import { and, desc, eq, isNull, sql } from 'drizzle-orm';
 import { generateAgentId } from '../agents/registry.js';
 import { CleoError } from '../errors.js';
 import { hooks } from '../hooks/registry.js';
 import { getLogger } from '../logger.js';
 import { getTaskAccessor } from '../store/data-accessor.js';
-import { loadNodeSqliteDrizzle } from '../store/drizzle-node-sqlite.js';
-import { type CleoDbSnapshotHandle, openCleoDbSnapshot } from '../store/open-cleo-db.js';
 import { tasksAgentInstances } from '../store/schema/cleo-project/runtime.js';
 import { tasksTasks } from '../store/schema/cleo-project/tasks-core.js';
-import { getDb, getDbPath } from '../store/sqlite.js';
+import { readExecutorSnapshot } from '../store/session-store.js';
+import { getDb } from '../store/sqlite.js';
 import { claimFromColumns, isLiveClaim } from '../store/task-claim.js';
-import { assertStorePathIsNotWorktreeResident } from '../store/worktree-isolation-guard.js';
+import type { MbxReleaseProof } from './agentmbx.js';
+import type { MailboxAttempt } from './lead-records.js';
 
 /**
  * A fresh adapter instance id, assigned before spawn so the record and the
@@ -73,6 +74,41 @@ export function newWorkerInstanceId(providerId: string): string {
 
 /** A `tasks_agent_instances` row. */
 type AgentInstanceRow = typeof tasksAgentInstances.$inferSelect;
+
+/** What became of a stopped worker's mailbox (T16364). */
+export interface WorkerMailboxEnd {
+  /**
+   * `released`: AgentMBX proved the release. `free`: nobody holds it. `held`: another session
+   * holds it and it was left alone. `unconfirmed`: not known yet.
+   */
+  state: 'released' | 'free' | 'held' | 'unconfirmed';
+  /** Why it is held or unconfirmed, or why the lead was not told. */
+  reason?: string;
+  /** Messages still in it; they stay there until the lead moves them. */
+  unread?: number;
+  /** Message that told the lead about them. */
+  noticeId?: string;
+  /** The claim being released, saved before the release is sent. */
+  claim?: { cli: string; session: string; proof: MbxReleaseProof; attempt?: MailboxAttempt };
+  /** How often it was checked; see {@link isWorkerMailboxOpen}. */
+  checks: number;
+  /** ISO time of the last check. */
+  checkedAt: string;
+}
+
+/** The one final result of a worker (T16367); it stays on the record when the worker is gone. */
+export interface WorkerResult {
+  /** How the work ended. */
+  status: WorkerExitStatus;
+  /** `report`: the worker reported it itself. `derived`: it ended without a report. */
+  source: 'report' | 'derived';
+  /** ISO time it was stored. */
+  recordedAt: string;
+  /** What the worker reported; the text of an ingested Orca report is in {@link WorkerRecord.report}. */
+  report?: WorkerReport;
+  /** Manifest entry the report names. */
+  manifestId?: string;
+}
 
 /** A persisted record of one spawned worker process. */
 export interface WorkerRecord extends OrcaWorkerSettlement {
@@ -94,6 +130,10 @@ export interface WorkerRecord extends OrcaWorkerSettlement {
   worktree: string;
   /** AgentMBX mailbox of the spawning lead, when known. */
   leadMailbox: string | null;
+  /** The worker's own AgentMBX mailbox, when its spawn named one (T16364). */
+  mailbox?: string | null;
+  /** What became of that mailbox after the worker stopped. */
+  mailboxEnd?: WorkerMailboxEnd;
   /** CLEO session the worker was spawned under. */
   sessionId: string | null;
   /** ISO time the worker was spawned. */
@@ -102,8 +142,12 @@ export interface WorkerRecord extends OrcaWorkerSettlement {
   lastHeartbeat?: string;
   /** ISO time of observed exit or atomic retirement of a resource-free Orca predecessor. */
   stoppedAt: string | null;
+  /** Its task was closed while it ran: it has until then to store its report (T16366). */
+  endDueAt?: string;
   /** Recorded exit status when a local worker closed via `markWorkerExited` or sweep. */
   exitStatus?: WorkerExitStatus;
+  /** The worker's final result: stored before it exits, else derived at its observed end. */
+  result?: WorkerResult;
   /** External execution custody; a nullable PID never settles this attempt. */
   execution?: OrcaAttempt;
   /** Canonical report settlement, independent of acceptance and resource release. */
@@ -118,7 +162,10 @@ export type NewWorkerRecord = Omit<
   | 'lastHeartbeat'
   | 'stoppedAt'
   | 'report'
+  | 'endDueAt'
   | 'exitStatus'
+  | 'result'
+  | 'mailboxEnd'
   | keyof OrcaWorkerSettlement
 >;
 
@@ -132,7 +179,11 @@ interface WorkerMetadata extends OrcaWorkerSettlement {
   pgid: number | null;
   worktree: string;
   leadMailbox?: string | null;
+  mailbox?: string | null;
+  mailboxEnd?: WorkerMailboxEnd;
+  endDueAt?: string;
   exitStatus?: WorkerExitStatus;
+  result?: WorkerResult;
   execution?: OrcaAttempt;
   /** Grant this exact dispatch may release. Absent on legacy records and leads. */
   dispatchClaimEpoch?: number;
@@ -237,11 +288,15 @@ function toWorkerRecord(row: AgentInstanceRow, meta: WorkerMetadata): WorkerReco
     pgid: meta.pgid ?? null,
     worktree: meta.worktree,
     leadMailbox: meta.leadMailbox ?? null,
+    ...(meta.mailbox ? { mailbox: meta.mailbox } : {}),
+    ...(meta.mailboxEnd ? { mailboxEnd: meta.mailboxEnd } : {}),
     sessionId: row.sessionId,
     startedAt: row.startedAt,
     lastHeartbeat: row.lastHeartbeat,
     stoppedAt: row.stoppedAt,
+    ...(meta.endDueAt ? { endDueAt: meta.endDueAt } : {}),
     ...(meta.exitStatus !== undefined ? { exitStatus: meta.exitStatus } : {}),
+    ...(meta.result ? { result: meta.result } : {}),
     ...(meta.execution ? { execution: meta.execution } : {}),
     ...(meta.report ? { report: meta.report } : {}),
     ...orcaWorkerSettlementSchema.parse(meta),
@@ -290,6 +345,7 @@ export async function recordWorker(
     pgid: worker.pgid,
     worktree: worker.worktree,
     leadMailbox: worker.leadMailbox,
+    ...(worker.mailbox ? { mailbox: worker.mailbox } : {}),
     ...(worker.execution ? { execution: orcaAttemptSchema.parse(worker.execution) } : {}),
   };
   if (
@@ -786,6 +842,12 @@ export async function recordWorkerReport(
     const metadata: WorkerMetadata = {
       ...meta,
       report: canonical,
+      result: finalResult(
+        { ...meta, report: canonical },
+        undefined,
+        undefined,
+        canonical.ingestedAt,
+      ),
       reportDelivery: {
         key: `cleo-orca-report:${createHash('sha256')
           .update(JSON.stringify([event.runtimeId, event.runId, event.dispatchId, event.messageId]))
@@ -1029,6 +1091,16 @@ export async function settleOrcaWorkerResource(
     if (meta.resourceRelease) return null;
     const metadata = {
       ...meta,
+      result: finalResult(
+        meta,
+        undefined,
+        tx
+          .select({ status: tasksTasks.status })
+          .from(tasksTasks)
+          .where(eq(tasksTasks.id, row.taskId ?? ''))
+          .get()?.status,
+        releasedAt,
+      ),
       resourceRelease: {
         dispatchId,
         releasedAt,
@@ -1075,24 +1147,23 @@ export async function listWorkerRecords(
   strict: boolean | ((recordId: string) => void) = false,
   concerns?: (row: Pick<AgentInstanceRow, 'taskId' | 'metadataJson'>) => boolean,
 ): Promise<WorkerRecord[]> {
-  // A passive board must see committed WAL rows without starting migrations or recovery.
-  let snapshot: CleoDbSnapshotHandle | undefined;
-  if (typeof strict === 'function') {
-    const path = getDbPath(cwd);
-    assertStorePathIsNotWorktreeResident('tasks', path);
-    snapshot = openCleoDbSnapshot(path, { readOnly: true, applyPragmas: false });
-  }
-  let rows: AgentInstanceRow[];
-  try {
-    const db = snapshot ? loadNodeSqliteDrizzle()({ client: snapshot.db }) : await getDb(cwd);
-    rows = db
-      .select()
-      .from(tasksAgentInstances)
-      .where(eq(tasksAgentInstances.agentType, 'executor'))
-      .all();
-  } finally {
-    snapshot?.close();
-  }
+  const rows =
+    typeof strict === 'function'
+      ? await readExecutorSnapshot(cwd)
+      : (await getDb(cwd))
+          .select()
+          .from(tasksAgentInstances)
+          .where(eq(tasksAgentInstances.agentType, 'executor'))
+          .all();
+  return workerRecordsFromRows(rows, strict, concerns);
+}
+
+/** Apply the same custody and metadata checks to a full census or one session's workers. */
+export function workerRecordsFromRows(
+  rows: AgentInstanceRow[],
+  strict: boolean | ((recordId: string) => void),
+  concerns?: (row: Pick<AgentInstanceRow, 'taskId' | 'metadataJson'>) => boolean,
+): WorkerRecord[] {
   const records: WorkerRecord[] = [];
   for (const row of rows) {
     let meta: WorkerMetadata | null;
@@ -1127,13 +1198,47 @@ export async function listWorkerRecords(
 }
 
 /**
+ * The final result of a worker whose end is observed: what it reported, else what its task says.
+ *
+ * @param meta - The record's stored metadata.
+ * @param explicitStatus - Status the caller names; it never overrides a report.
+ * @param taskStatus - Status of the worker's task.
+ * @param at - ISO time of the end.
+ */
+function finalResult(
+  meta: WorkerMetadata,
+  explicitStatus: WorkerExitStatus | undefined,
+  taskStatus: TaskStatus | undefined,
+  at: string,
+): WorkerResult {
+  if (meta.result?.source === 'report') return meta.result;
+  // Only a complete, manifest-backed Orca report is ever ingested.
+  if (meta.report)
+    return {
+      status: 'complete',
+      source: 'report',
+      recordedAt: meta.report.ingestedAt,
+      manifestId: meta.report.manifestId,
+    };
+  if (meta.result) return meta.result;
+  return {
+    status: explicitStatus ?? exitStatusForTask(taskStatus),
+    source: 'derived',
+    recordedAt: at,
+  };
+}
+
+/**
  * Take the writer lock before checking for an open record. Only the winner
- * reads task status and stores the exit alongside the stop in one update.
+ * reads task status and stores the exit and the final result alongside the
+ * stop in one update. A worker that still runs (`workerGone` false: it is
+ * closed only because nothing can watch it) gets no derived result.
  */
 async function claimWorkerStop(
   recordId: string,
   explicitStatus: WorkerExitStatus | undefined,
   cwd: string,
+  workerGone: boolean,
 ): Promise<WorkerRecord | null> {
   const db = await getDb(cwd);
   return db.transaction(
@@ -1143,23 +1248,28 @@ async function claimWorkerStop(
       const meta = row && parseWorkerMetadata(row);
       if (!row || !meta || meta.execution) return null;
 
-      const exitStatus =
-        explicitStatus ??
-        exitStatusForTask(
-          tx
-            .select({ status: tasksTasks.status })
-            .from(tasksTasks)
-            .where(eq(tasksTasks.id, row.taskId ?? ''))
-            .get()?.status,
-        );
-      const metadata = { ...meta, exitStatus };
       const stoppedAt = new Date().toISOString();
-      const result = tx
+      const result = finalResult(
+        meta,
+        explicitStatus,
+        tx
+          .select({ status: tasksTasks.status })
+          .from(tasksTasks)
+          .where(eq(tasksTasks.id, row.taskId ?? ''))
+          .get()?.status,
+        stoppedAt,
+      );
+      const metadata = {
+        ...meta,
+        exitStatus: result.status,
+        ...(workerGone || result.source === 'report' ? { result } : {}),
+      };
+      const updated = tx
         .update(tasksAgentInstances)
         .set({ status: 'stopped', stoppedAt, metadataJson: JSON.stringify(metadata) })
         .where(and(open, eq(tasksAgentInstances.metadataJson, row.metadataJson ?? '{}')))
         .run();
-      return Number(result.changes) === 1 ? toWorkerRecord({ ...row, stoppedAt }, metadata) : null;
+      return Number(updated.changes) === 1 ? toWorkerRecord({ ...row, stoppedAt }, metadata) : null;
     },
     { behavior: 'immediate' },
   );
@@ -1174,24 +1284,126 @@ async function updateWorkerSpawn(
   spawned: { instanceId: string; pid: number | null; pgid: number | null },
   cwd: string,
 ): Promise<WorkerRecord> {
-  const metadata: WorkerMetadata = {
-    kind: 'worker',
-    instanceId: spawned.instanceId,
-    agentId: record.agentId,
-    provider: record.provider,
-    pid: spawned.pid,
-    pgid: spawned.pgid,
-    worktree: record.worktree,
-    leadMailbox: record.leadMailbox,
-  };
   const db = await getDb(cwd);
-  await db
-    .update(tasksAgentInstances)
-    .set({ metadataJson: JSON.stringify(metadata) })
-    // A fast exit hook may have already recorded the final metadata.
-    .where(and(eq(tasksAgentInstances.id, record.recordId), isNull(tasksAgentInstances.stoppedAt)))
-    .run();
+  db.transaction(
+    (tx) => {
+      // A fast exit hook may have already recorded the final metadata.
+      const open = and(
+        eq(tasksAgentInstances.id, record.recordId),
+        isNull(tasksAgentInstances.stoppedAt),
+      );
+      const row = tx.select().from(tasksAgentInstances).where(open).get();
+      const meta = row && parseWorkerMetadata(row);
+      if (!meta) return;
+      // A fast worker may have stored its result already; keep it.
+      const metadataJson = JSON.stringify({ ...meta, ...spawned });
+      tx.update(tasksAgentInstances).set({ metadataJson }).where(open).run();
+    },
+    { behavior: 'immediate' },
+  );
   return { ...record, ...spawned };
+}
+
+/**
+ * Set when a running worker is ended although it stored no report, or take that time back.
+ *
+ * @param recordId - The worker record.
+ * @param dueAt - ISO time, or `null` to let the worker run on.
+ * @param cwd - Project root.
+ * @returns `false` when a time is already set, or the record is closed; nothing is written then.
+ * @task T16366
+ */
+export async function saveWorkerEndDue(
+  recordId: string,
+  dueAt: string | null,
+  cwd: string,
+): Promise<boolean> {
+  const db = await getDb(cwd);
+  return db.transaction(
+    (tx) => {
+      const open = and(eq(tasksAgentInstances.id, recordId), isNull(tasksAgentInstances.stoppedAt));
+      const row = tx.select().from(tasksAgentInstances).where(open).get();
+      const meta = row && parseWorkerMetadata(row);
+      if (!meta || (dueAt !== null && meta.endDueAt)) return false;
+      const metadataJson = JSON.stringify({ ...meta, endDueAt: dueAt ?? undefined });
+      tx.update(tasksAgentInstances).set({ metadataJson }).where(open).run();
+      return true;
+    },
+    { behavior: 'immediate' },
+  );
+}
+
+/** Line of a worker's start text that names the command. Only a worker with a record gets it. */
+export const WORKER_RESULT_LINE =
+  '**Store your result:** as your very last step, when you will do no more work, run `cleo orchestrate worker-exit --report "<Return Format Contract block>"` once, also when partial or blocked. The first report is final: nothing you do after it is recorded.';
+
+/** What {@link saveWorkerResult} did. */
+export type SaveWorkerResultOutcome =
+  /** `stored` is false when the same report was already there. */
+  | { kind: 'saved'; record: WorkerRecord; stored: boolean }
+  /** A complete report whose manifest entry does not cover the worker's task. */
+  | { kind: 'unbacked'; taskId: string }
+  /** Another report is final; it stays. */
+  | { kind: 'conflict'; record: WorkerRecord }
+  /** The session has no worker record. */
+  | { kind: 'unknown' };
+
+/**
+ * Store a worker's own report as its final result (T16367): on its open record, or on the last one
+ * when the record closed before the report came. It replaces a derived result, never a report.
+ *
+ * @param sessionId - The worker's own CLEO session.
+ * @param result - The checked report.
+ * @param cwd - Project root.
+ * @param backedTasks - Tasks the report's manifest entry covers; `null` when it needs none.
+ * @returns What was stored.
+ * @task T16367
+ */
+export async function saveWorkerResult(
+  sessionId: string,
+  result: WorkerResult & { source: 'report' },
+  cwd: string,
+  backedTasks: readonly string[] | null,
+): Promise<SaveWorkerResultOutcome> {
+  const db = await getDb(cwd);
+  return db.transaction(
+    (tx): SaveWorkerResultOutcome => {
+      const own = tx
+        .select()
+        .from(tasksAgentInstances)
+        .where(eq(tasksAgentInstances.sessionId, sessionId))
+        .orderBy(desc(tasksAgentInstances.startedAt))
+        .all()
+        .flatMap((row) => {
+          const meta = parseWorkerMetadata(row);
+          return meta && !meta.retiredAt ? [{ row, meta }] : [];
+        });
+      const mine = own.find(({ row }) => row.stoppedAt === null) ?? own[0];
+      if (!mine) return { kind: 'unknown' };
+      const { row, meta } = mine;
+      if (backedTasks && !backedTasks.includes(row.taskId ?? ''))
+        return { kind: 'unbacked', taskId: row.taskId ?? '' };
+      if (meta.result?.source === 'report') {
+        const same =
+          meta.result.status === result.status &&
+          meta.result.manifestId === result.manifestId &&
+          JSON.stringify(meta.result.report) === JSON.stringify(result.report);
+        const record = toWorkerRecord(row, meta);
+        return same ? { kind: 'saved', record, stored: false } : { kind: 'conflict', record };
+      }
+      const metadata: WorkerMetadata = {
+        ...meta,
+        result,
+        ...(meta.exitStatus === undefined ? {} : { exitStatus: result.status }),
+      };
+      tx.update(tasksAgentInstances)
+        .set({ metadataJson: JSON.stringify(metadata) })
+        .where(eq(tasksAgentInstances.id, row.id))
+        .run();
+      return { kind: 'saved', record: toWorkerRecord(row, metadata), stored: true };
+    },
+    { behavior: 'immediate' },
+  );
 }
 
 /** What {@link settleWorkerAtSpawn} needs from the adapter's spawn result. */
@@ -1235,20 +1447,23 @@ export async function settleWorkerAtSpawn(
     cwd,
   );
   if (spawned.running && (hasExitHook || pid !== null)) return true;
-  // A still-running worker closed only for lack of tracking keeps its session.
-  await closeWorker(updated, spawned.stopStatus, cwd, !spawned.running);
+  // A still-running worker closed only for lack of tracking keeps its session. A failed spawn
+  // ends its own session, after it gave the task claim back (T12502).
+  const ran = spawned.stopStatus !== 'failed';
+  await closeWorker(updated, spawned.stopStatus, cwd, !spawned.running, !spawned.running && ran);
   return false;
 }
 
 /**
- * Close a pre-spawn record whose spawn threw: the worker never ran.
+ * Close a pre-spawn record whose spawn threw: the worker never ran. Its session is left to
+ * the spawn, which first gives the task claim back (T12502).
  *
  * @param record - The record written before spawn.
  * @param cwd - Project root.
  */
 export async function abandonWorkerRecord(record: WorkerRecord, cwd: string): Promise<void> {
   if (record.execution) return;
-  await closeWorker(record, 'failed', cwd, true);
+  await closeWorker(record, 'failed', cwd, true, false);
 }
 
 /** SubagentStop completion status a worker exit reports. */
@@ -1302,6 +1517,7 @@ export async function deriveWorkerExitStatus(
  * exit ({@link settleOrcaWorkerResource}).
  *
  * @param workerGone - True when the worker process has exited or never ran.
+ * @param retireSession - Whether to retire the worker's session too.
  * @returns The closed record, or null when another caller closed it first.
  */
 async function closeWorker(
@@ -1309,15 +1525,96 @@ async function closeWorker(
   explicitStatus: WorkerExitStatus | undefined,
   cwd: string,
   workerGone: boolean,
+  retireSession: boolean = workerGone,
 ): Promise<WorkerRecord | null> {
-  const closed = await claimWorkerStop(record.recordId, explicitStatus, cwd);
+  const closed = await claimWorkerStop(record.recordId, explicitStatus, cwd, workerGone);
   if (!closed?.stoppedAt) return null;
   await dispatchWorkerStop(closed, closed.stoppedAt, closed.exitStatus, cwd);
-  if (workerGone) {
+  if (retireSession) {
     const { retireSpawnedWorkerSession } = await import('../sessions/retire-worker-session.js');
     await retireSpawnedWorkerSession(cwd, closed.sessionId);
   }
+  if (workerGone) await settleWorkerMailbox(closed, cwd);
   return closed;
+}
+
+/**
+ * Checks after which an open mailbox end is left as it is. The wait doubles from two minutes, so
+ * the last one runs half an hour later: AgentMBX frees an idle conversation after ten minutes.
+ */
+const MAILBOX_END_CHECKS = 5;
+
+/**
+ * Whether a stopped worker's mailbox still needs work: it is not settled, or its lead was not told
+ * about the mail in it. An Orca worker counts once its resources are released and no retry took
+ * over its mailbox.
+ *
+ * @param record - The worker.
+ * @returns `true` when another check may settle it.
+ * @task T16364
+ */
+export function isWorkerMailboxOpen(record: WorkerRecord): boolean {
+  const end = record.mailboxEnd;
+  if (!record.mailbox || record.stoppedAt === null || record.retiredAt) return false;
+  if (record.execution && !record.resourceRelease) return false;
+  if (!end) return true;
+  if (end.checks >= MAILBOX_END_CHECKS) return false;
+  const settled = end.state === 'released' || end.state === 'free';
+  return !settled || Boolean(end.unread && !end.noticeId && record.leadMailbox);
+}
+
+/**
+ * Store a step of a stopped worker's mailbox cleanup when nobody else stored one since.
+ *
+ * @param recordId - The worker record.
+ * @param expected - The end as last read.
+ * @param next - The end to store.
+ * @param cwd - Project root.
+ * @returns `false` when the stored end is no longer `expected`; nothing is written then.
+ * @task T16364
+ */
+export async function saveWorkerMailboxEnd(
+  recordId: string,
+  expected: WorkerMailboxEnd | undefined,
+  next: WorkerMailboxEnd,
+  cwd: string,
+): Promise<boolean> {
+  const db = await getDb(cwd);
+  return db.transaction(
+    (tx) => {
+      const mine = eq(tasksAgentInstances.id, recordId);
+      const row = tx.select().from(tasksAgentInstances).where(mine).get();
+      const meta = row && parseWorkerMetadata(row);
+      if (!meta || JSON.stringify(meta.mailboxEnd) !== JSON.stringify(expected)) return false;
+      const metadataJson = JSON.stringify({ ...meta, mailboxEnd: next });
+      tx.update(tasksAgentInstances).set({ metadataJson }).where(mine).run();
+      return true;
+    },
+    { behavior: 'immediate' },
+  );
+}
+
+/**
+ * Settle the mailbox of a stopped worker (T16364). Never throws: mail must not fail an exit or a
+ * status read, and the next check continues where this one stopped.
+ *
+ * @param record - The stopped worker.
+ * @param cwd - Project root.
+ * @task T16364
+ */
+export async function settleWorkerMailbox(record: WorkerRecord, cwd: string): Promise<void> {
+  if (!isWorkerMailboxOpen(record)) return;
+  const end = record.mailboxEnd;
+  if (end && Date.now() < Date.parse(end.checkedAt) + 2 ** end.checks * 60_000) return;
+  try {
+    const { endWorkerMailbox } = await import('./worker-mailbox.js');
+    await endWorkerMailbox(record, cwd);
+  } catch (err) {
+    getLogger('engine:orchestrate').warn(
+      { taskId: record.taskId, mailbox: record.mailbox, err: String(err) },
+      'mailbox of a finished worker not settled',
+    );
+  }
 }
 
 /** Send the existing lifecycle hook after the relevant durable exit CAS wins. */
@@ -1424,7 +1721,8 @@ function isProcessAlive(pid: number): boolean {
  * A record with no pid waits for its exit hook ({@link settleWorkerAtSpawn}
  * closes at spawn any record that has neither). The status is derived from
  * the task ({@link deriveWorkerExitStatus}): a crashed worker whose task is
- * still active reports `partial`.
+ * still active reports `partial`. A stopped worker whose mailbox is not settled
+ * yet is checked again here ({@link settleWorkerMailbox}).
  *
  * @param cwd - Project root.
  * @param isAlive - Liveness probe (injectable for tests).
@@ -1435,7 +1733,15 @@ export async function reconcileWorkerExits(
   isAlive: (pid: number) => boolean = isProcessAlive,
 ): Promise<WorkerRecord[]> {
   const closed: WorkerRecord[] = [];
-  for (const record of await listWorkerRecords(cwd)) {
+  const records = await listWorkerRecords(cwd);
+  if (records.some((r) => r.endDueAt && r.stoppedAt === null && r.pid && isAlive(r.pid))) {
+    const { endDueWorkers } = await import('./worker-finish.js');
+    await endDueWorkers(cwd).catch((err) => {
+      getLogger('engine:orchestrate').warn({ err: String(err) }, 'due worker end failed');
+    });
+  }
+  for (const record of records) {
+    await settleWorkerMailbox(record, cwd);
     if (record.execution || record.stoppedAt !== null || record.pid === null || isAlive(record.pid))
       continue;
     const done = await closeWorker(record, undefined, cwd, true);

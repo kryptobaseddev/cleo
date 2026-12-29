@@ -884,7 +884,7 @@ const supersedeCommand = defineCommand({
 
 // ── cleo docs generate ───────────────────────────────────────────────────────
 
-/** cleo docs generate --for <id> [--attach] — generate llms.txt document. */
+/** Shared llm-output for task Markdown, attachment summaries and offline agent packs. */
 export const _llmOutputCommand = defineCommand({
   meta: {
     name: 'llm-output',
@@ -900,9 +900,16 @@ export const _llmOutputCommand = defineCommand({
     },
     mode: {
       type: 'string',
-      description: "Output mode: 'task-export' or 'attachment-bundle' (auto-detected)",
+      description:
+        "Output mode: 'task-export', 'attachment-bundle', or explicit 'pack' for lossless task text",
     },
-    out: { type: 'string', description: 'Output file path. Omit for stdout.' },
+    out: { type: 'string', description: 'Output file path. Pack mode requires a new file.' },
+    in: {
+      type: 'string',
+      description: 'List or read a saved pack without opening the project store',
+    },
+    slug: { type: 'string', description: 'Retrieve one verified text head from --in' },
+    query: { type: 'string', description: 'Find an exact case-sensitive substring in --in' },
     'include-attachments': {
       type: 'boolean',
       default: true,
@@ -921,100 +928,27 @@ export const _llmOutputCommand = defineCommand({
   },
   async run({ args }) {
     const forId = String(args.for);
-    const projectRoot = getProjectRoot();
     try {
-      const result = (await dispatchDocsRaw('query', 'llm-output', {
-        for: forId,
-        ...(typeof args.mode === 'string' ? { mode: args.mode } : {}),
-        includeAttachments: args['include-attachments'] !== false,
-        includeMemoryRefs: args['include-memory-refs'] === true,
-        ...(args.attach ? { attach: true } : {}),
-      })) as {
-        forId: string;
-        mode: string;
-        content: string;
-        sectionCount: number;
-        usedLlmtxtPackage: boolean;
-        attached?: boolean;
-        attachmentId?: string;
-        attachmentSha256?: string;
-      };
-
-      let writtenPath: string | undefined;
-      if (typeof args.out === 'string' && args.out.length > 0) {
-        const outPath = isAbsolute(args.out) ? args.out : resolve(projectRoot, args.out);
-        await mkdir(dirname(outPath), { recursive: true });
-        await writeFile(outPath, result.content, 'utf8');
-        writtenPath = outPath;
-      }
-      if (args.json) {
-        cliOutput(
-          {
-            forId: result.forId,
-            mode: result.mode,
-            content: result.content,
-            sectionCount: result.sectionCount,
-            usedLlmtxtPackage: result.usedLlmtxtPackage,
-            attached: result.attached,
-            attachmentId: result.attachmentId,
-            attachmentSha256: result.attachmentSha256,
-            path: writtenPath ?? null,
-          },
-          { command: 'docs llm-output', operation: 'docs.llm-output' },
-        );
-      } else {
-        if (writtenPath) {
-          humanInfo(
-            `Wrote ${result.sectionCount} ${result.mode === 'task-export' ? 'page(s)' : 'section(s)'} to ${writtenPath}`,
-          );
-        } else {
-          process.stdout.write(result.content); // stdout-discipline-allowed: raw markdown payload passthrough // stdout-write-allowed: raw markdown payload passthrough
-          if (!result.content.endsWith('\n')) process.stdout.write('\n'); // stdout-discipline-allowed: preserve trailing newline for raw payload // stdout-write-allowed: preserve trailing newline for raw payload
+      // An offline pack travels without a project registry or checkout.
+      const projectRoot = args.mode === 'pack' && args.in ? process.cwd() : getProjectRoot();
+      if (args.mode === 'pack') {
+        if (
+          !!args.in === !!args.out ||
+          args.attach ||
+          args['include-memory-refs'] ||
+          (args.out && (args.slug !== undefined || args.query !== undefined))
+        ) {
+          throw new Error('Use --out <new-file> or --in <pack> [--slug <name> | --query <text>]');
         }
+        const { writeTaskPack, readTaskPack } = await import('@cleocode/core/docs/task-pack');
+        const result = args.in
+          ? await readTaskPack(resolve(projectRoot, args.in), forId, args.slug, args.query)
+          : await writeTaskPack(projectRoot, forId, resolve(projectRoot, String(args.out)));
+        cliOutput(result, { command: 'docs llm-output', operation: 'docs.llm-output' });
+        return;
       }
-    } catch (err) {
-      const message = err instanceof Error ? err.message : String(err);
-      cliError(`docs llm-output failed: ${message}`, ExitCode.GENERAL_ERROR, {
-        name: 'E_DOCS_LLM_OUTPUT_FAILED',
-      });
-      process.exit(ExitCode.GENERAL_ERROR);
-    }
-  },
-});
-
-// ── cleo docs llm-output (T11137) — unified LLM output surface ──────────────
-
-/** cleo docs llm-output — unified LLM output: task export + attachment bundle. @task T11137 */
-const llmOutputCommand = defineCommand({
-  meta: {
-    name: 'llm-output',
-    description:
-      'Unified LLM output: task export (rich Markdown) or attachment-bundle (llms.txt). Replaces `docs export` and `docs generate`.',
-  },
-  args: {
-    for: { type: 'string', description: 'Target entity ID', required: true },
-    mode: {
-      type: 'string',
-      description: 'Output mode: task-export|attachment-bundle (auto-detected)',
-    },
-    out: { type: 'string', description: 'Output file path' },
-    'include-attachments': {
-      type: 'boolean',
-      default: true,
-      description: 'Include attachment manifest (task-export)',
-    },
-    'include-memory-refs': {
-      type: 'boolean',
-      default: false,
-      description: 'Include memory refs (task-export)',
-    },
-    attach: { type: 'boolean', description: 'Save as llms-txt attachment (attachment-bundle)' },
-    ...docsOutputArgs,
-  },
-  async run({ args }) {
-    const forId = String(args.for);
-    const projectRoot = getProjectRoot();
-    try {
+      if (args.in !== undefined || args.slug !== undefined || args.query !== undefined)
+        throw new Error('Reading saved documents requires --mode pack');
       const result = (await dispatchDocsRaw('query', 'llm-output', {
         for: forId,
         ...(typeof args.mode === 'string' ? { mode: args.mode } : {}),
@@ -1031,6 +965,7 @@ const llmOutputCommand = defineCommand({
         attachmentId?: string;
         attachmentSha256?: string;
       };
+
       let writtenPath: string | undefined;
       if (typeof args.out === 'string' && args.out.length > 0) {
         const outPath = isAbsolute(args.out) ? args.out : resolve(projectRoot, args.out);
@@ -1496,6 +1431,7 @@ const updateCommand = defineCommand({
         ...(typeof args['base-version-uid'] === 'string'
           ? { baseVersionUid: args['base-version-uid'] }
           : {}),
+        ...(typeof args['if-match'] === 'string' ? { ifMatch: args['if-match'] } : {}),
       },
       { command: 'docs update' },
     );
@@ -2433,7 +2369,7 @@ export const docsCommand = defineCommand({
     query: queryCommand,
     // Advanced primitives
     supersede: supersedeCommand,
-    'llm-output': llmOutputCommand,
+    'llm-output': _llmOutputCommand,
     merge: mergeCommand,
     // T10164 — DocProvenanceResponse-typed graph (`--root <slug>|<taskId>`).
     graph: async () => (await import('./docs/graph.js')).graphCommand,

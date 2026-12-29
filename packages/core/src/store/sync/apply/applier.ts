@@ -145,18 +145,21 @@ import {
   capturePosition,
   echoUnchanged,
   isJournalVia,
+  type LocalTxn,
   markAllSequenced,
-  markSequenced,
   nextUnsequenced,
   ownEchoFastPath,
   readRowUndo,
   recordForeignTouches,
+  recordSequenced,
   recordUndoBudget,
   resnapshotRowUndo,
+  type SequencedAt,
+  settleSequenced,
   type TouchedRow,
   type UndoBudget,
   type UnsequencedTxn,
-  unsequencedLocalTxn,
+  unsequencedFrame,
   unsequencedLocalTxns,
 } from '../sequencing.js';
 import { canonicalStoreTimestamp } from '../timestamp-canon.js';
@@ -195,7 +198,10 @@ export interface ApplyStagedOptions {
   readonly maxPasses?: number;
   /** Ops per page; defaults to {@link REBASE_PAGE_OPS}. */
   readonly pageOps?: number;
-  /** A page stops taking transactions after this many ms; defaults to {@link REBASE_PAGE_MS}. */
+  /**
+   * A page stops taking transactions after this many ms; defaults to {@link REBASE_PAGE_MS}, or to
+   * what planning and rewinding the page took, when that was longer.
+   */
   readonly pageMs?: number;
   /** The undo budget in bytes; defaults to 256 MiB (`UNDO_BUDGET_BYTES`). */
   readonly undoBudgetBytes?: number;
@@ -1931,11 +1937,15 @@ function rewindTxns(c: OpContext, plan: RebasePlan): Rewound {
     if (typeof key === 'string') claims.set(keyClaim(op.t, key), op.u);
   }
   // A re-mint need not be rewound itself: its rows may be out of the plan's reach.
-  const renamesAfter = (l: UnsequencedTxn): Array<readonly LedgerOp[]> =>
-    plan.locals
-      .slice(plan.locals.findIndex((r) => r.txn === l.txn) + 1)
-      .map((r) => r.ops)
-      .filter(isDisplayRename);
+  // Found once: every rewound and replayed transaction asks, over the whole backlog (T15193).
+  const positions = new Map(plan.locals.map((r, i) => [r.txn, i] as const));
+  const renames = plan.locals.flatMap((r, i) =>
+    isDisplayRename(r.ops) ? [{ at: i, ops: r.ops }] : [],
+  );
+  const renamesAfter = (l: UnsequencedTxn): Array<readonly LedgerOp[]> => {
+    const from = positions.get(l.txn) ?? -1;
+    return renames.filter((r) => r.at > from).map((r) => r.ops);
+  };
   // T13868: rewind skips append-only children, so undoing a parent's INSERT
   // leaves them pointing at it until the stream or the replay puts it back.
   // Rewind, apply and replay share this frame's transaction: check FKs at COMMIT.
@@ -2388,6 +2398,8 @@ interface PageContext {
   readonly rewound: ReadonlySet<string>;
   /** Local transactions whose echo in this page takes the fast path. */
   readonly inPlace: ReadonlySet<string>;
+  /** Mark an own echo sequenced; the page drops its undo at the end (T15193). */
+  readonly mark: (local: Pick<LocalTxn, 'txn' | 'frame'>, at: SequencedAt) => void;
   readonly rw: Rewound;
   readonly nowMs: number;
   readonly nowIso: string;
@@ -2538,7 +2550,7 @@ function applyInPage(x: PageContext, staged: StagedTxn): InPageResult {
   // §3.5 Rule 3 (T13193): where this txn sits in the capture order.
   const touchPos = x.sequencingOn ? capturePosition(db) : 0;
   const local =
-    x.sequencingOn && st.replicaId === opts.replica ? unsequencedLocalTxn(db, st.txn.txn) : null;
+    x.sequencingOn && st.replicaId === opts.replica ? unsequencedFrame(db, st.txn.txn) : null;
   // An own echo whose transaction the page rewound applies it at its stream position.
   const rewoundEcho = local !== null && x.rewound.has(local.txn);
   const c: OpContext = {
@@ -2595,7 +2607,7 @@ function applyInPage(x: PageContext, staged: StagedTxn): InPageResult {
     const own = local && !rewoundEcho ? planOwnRebase(db, st, defs, x.rewound) : null;
     const heldTxns = own ? replayTxns(c, own, rewindTxns(c, own)) : [];
     if (local && (rewoundEcho || own)) {
-      markSequenced(db, local, { stream: st.key.stream, seq: st.key.seq, nowIso, outcome: 'void' });
+      x.mark(local, { stream: st.key.stream, seq: st.key.seq, nowIso, outcome: 'void' });
     }
     markTxns(db, st.parts, 'void', {
       frame: api.frame,
@@ -2621,7 +2633,7 @@ function applyInPage(x: PageContext, staged: StagedTxn): InPageResult {
     } else if (local && rewoundEcho) {
       // Rebased at its stream position: the stream decided it. A voided
       // echo stays rewound and keeps its undo (Rule 6).
-      markSequenced(db, local, {
+      x.mark(local, {
         stream: st.key.stream,
         seq: st.key.seq,
         nowIso,
@@ -2629,7 +2641,7 @@ function applyInPage(x: PageContext, staged: StagedTxn): InPageResult {
       });
     } else if (local && !results.includes('void') && x.inPlace.has(local.txn)) {
       // Own echo in place: the stream order agrees with ours.
-      markSequenced(db, local, { stream: st.key.stream, seq: st.key.seq, nowIso });
+      x.mark(local, { stream: st.key.stream, seq: st.key.seq, nowIso });
     }
   }
   markTxns(db, st.parts, status, {
@@ -2798,12 +2810,18 @@ export function applyStagedTxns(db: DatabaseSync, opts: ApplyStagedOptions): App
           const rewound = new Set(rebase?.rewind.map((l) => l.txn) ?? []);
           const decided = new Set<string>(); // rewound locals whose echo this page applied
           // The time bound covers applying, not the rewind: a large scope must
-          // not shrink every page to one transaction that rewinds it again.
+          // not shrink every page to one transaction that rewinds it again. A page
+          // that rewound may apply for as long as planning and rewinding took, since
+          // each further page pays that again (T15193).
           const applyStart = now();
+          const pageMs =
+            opts.pageMs ?? Math.max(REBASE_PAGE_MS, rebase ? applyStart - pageStart : 0);
+          const marked: string[] = [];
+          let sequenced = false;
           let taken = 0;
           for (const { st, actor } of page) {
             // The time bound cuts a page between transactions (never inside one).
-            if (taken > 0 && now() - applyStart > (opts.pageMs ?? REBASE_PAGE_MS)) break;
+            if (taken > 0 && now() - applyStart > pageMs) break;
             selectActor(actor);
             taken += 1;
             const nowMs = now();
@@ -2818,6 +2836,10 @@ export function applyStagedTxns(db: DatabaseSync, opts: ApplyStagedOptions): App
                 sequencingOn,
                 rewound,
                 inPlace: planned.inPlace,
+                mark: (local, at) => {
+                  sequenced = true;
+                  marked.push(...recordSequenced(db, [{ local, at }]));
+                },
                 rw,
                 nowMs,
                 nowIso,
@@ -2843,6 +2865,7 @@ export function applyStagedTxns(db: DatabaseSync, opts: ApplyStagedOptions): App
               progress = true;
             }
           }
+          if (sequenced) settleSequenced(db, marked);
           // Replay what the page rewound and did not decide by its echo.
           if (rebase) {
             const replay = rebase.rewind.filter((l) => !decided.has(l.txn));

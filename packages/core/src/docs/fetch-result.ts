@@ -37,9 +37,11 @@ import type {
   DocsFetchResult,
   DocsHeadConflictEntry,
   DocsLineage,
+  DocsRevisionIdentity,
   DocsType,
 } from '@cleocode/contracts/operations/docs.js';
 import { resolveCleoDir } from '../paths.js';
+import type { ConduitDocHeadRow } from '../store/conduit-doc-history.js';
 import type { ResolvedDoc } from './docs-read-model.js';
 
 /** Largest body inlined into the envelope (matches the historical cap). */
@@ -151,12 +153,12 @@ export async function buildDocsFetchResult(opts: {
 
   const contentField = inline && text ? content : undefined;
   const bytesBase64 = inline && !text ? contentBytes.toString('base64') : undefined;
-  const headConflict = await readDocHeadConflict(projectRoot, doc.slug);
-  // T13674: expose the conduit head version the fetched body was projected
-  // from, so a writer can pass it back as docs.update baseVersionUid and a
-  // stale base is merged/conflicted instead of silently overwriting a
-  // concurrent edit. Absent for docs outside the conduit family.
-  const headVersionUid = await readDocHeadVersionUid(projectRoot, doc.slug);
+  const head = await readDocHead(projectRoot, doc.slug, doc.docUid);
+  const revision = await readFetchedRevision(projectRoot, doc, head);
+  const headConflict =
+    head && (!doc.resolvedHeadVersionUid || doc.resolvedHeadVersionUid === head.headVersionUid)
+      ? readDocHeadConflict(head)
+      : undefined;
   // T14110: the supersession chain, so a replaced doc points at the current one.
   let lineage = doc.slug ? await readDocLineageSafe(projectRoot, doc.slug) : null;
   if (lineage && linkedDecisions && linkedDecisions.length > 0) {
@@ -184,7 +186,8 @@ export async function buildDocsFetchResult(opts: {
       ...(doc.displayNumber !== null ? { displayNumber: doc.displayNumber } : {}),
       ...(doc.title ? { title: doc.title } : {}),
       ...(doc.blobName ? { blobName: doc.blobName } : {}),
-      ...(headVersionUid !== undefined ? { headVersionUid } : {}),
+      ...revision,
+      ...(revision.versionUid ? { headVersionUid: revision.versionUid } : {}),
     },
     path: docsStoragePath(doc, cleoDir),
     sizeBytes: contentBytes.length,
@@ -226,62 +229,62 @@ export async function readDocHeadVersionUid(
   projectRoot: string,
   slug: string | null,
 ): Promise<string | undefined> {
-  if (slug === null) return undefined;
+  return (await readDocHead(projectRoot, slug))?.headVersionUid;
+}
+
+/** Read conflicts and the version pointer from a single head lookup. */
+async function readDocHead(
+  projectRoot: string,
+  slug: string | null,
+  resolvedUid?: string,
+): Promise<ConduitDocHeadRow | null> {
+  if (slug === null) return null;
   try {
     const { dbExists } = await import('../store/sqlite.js');
-    if (!dbExists(projectRoot)) return undefined;
+    if (!dbExists(projectRoot)) return null;
     const { resolveConduitDocUid, getConduitDocHead } = await import(
       '../store/conduit-doc-history.js'
     );
-    const docUid = await resolveConduitDocUid(projectRoot, slug);
-    if (docUid === null) return undefined;
-    const head = await getConduitDocHead(projectRoot, docUid);
-    return head?.headVersionUid ?? undefined;
+    const docUid = resolvedUid ?? (await resolveConduitDocUid(projectRoot, slug));
+    return docUid ? await getConduitDocHead(projectRoot, docUid) : null;
   } catch {
-    return undefined;
+    return null;
   }
 }
 
-/**
- * Surface a doc's recorded CRDT head conflicts on the fetch envelope
- * (T13604): when the conduit's current-version projection carries recorded
- * conflicts, the fetched content is the winning projection and the losing
- * edits survive in the append-only version history. Absent for slug-less
- * docs, docs outside the conduit family, and docs with a clean head — the
- * no-conflict envelope is byte-identical to before.
- *
- * @param projectRoot - Project root.
- * @param slug - The doc's slug (`ResolvedDoc.slug`), or null.
- * @returns The head-conflict summary, or undefined when nothing to surface.
- */
-async function readDocHeadConflict(
+/** Never stamp unprojected bytes with a different revision's edit token. */
+async function readFetchedRevision(
   projectRoot: string,
-  slug: string | null,
-): Promise<DocsFetchResult['headConflict']> {
-  if (slug === null) return undefined;
+  doc: ResolvedDoc,
+  head: ConduitDocHeadRow | null,
+): Promise<DocsRevisionIdentity> {
+  const docUid = doc.docUid ?? head?.attachmentUid;
+  const versionUid = doc.resolvedHeadVersionUid ?? head?.headVersionUid;
+  if (!docUid || !versionUid || doc.identity === 'legacy') return {};
   try {
-    const { dbExists } = await import('../store/sqlite.js');
-    if (!dbExists(projectRoot)) return undefined;
-    const { resolveConduitDocUid, getConduitDocHead } = await import(
-      '../store/conduit-doc-history.js'
-    );
-    const docUid = await resolveConduitDocUid(projectRoot, slug);
-    if (docUid === null) return undefined;
-    const head = await getConduitDocHead(projectRoot, docUid);
-    if (!head || head.conflictCount === 0) return undefined;
-    let lastConflict: DocsHeadConflictEntry | undefined;
-    if (head.lastConflictJson) {
-      try {
-        lastConflict = JSON.parse(head.lastConflictJson) as DocsHeadConflictEntry;
-      } catch {
-        lastConflict = undefined;
-      }
+    const { getConduitAttachmentVersion } = await import('../store/conduit-doc-history.js');
+    const version = await getConduitAttachmentVersion(projectRoot, versionUid);
+    if (version?.attachmentUid === docUid && version.contentHash === doc.sha256) {
+      return { docUid, versionUid, parentVersionUid: version.parentVersionUid };
     }
-    return {
-      conflictCount: head.conflictCount,
-      ...(lastConflict !== undefined ? { lastConflict } : {}),
-    };
   } catch {
-    return undefined;
+    // A degraded store still serves verified bytes without a revision claim.
   }
+  return doc.docUid ? { docUid } : {};
+}
+
+function readDocHeadConflict(head: ConduitDocHeadRow): DocsFetchResult['headConflict'] {
+  if (!head.conflictCount) return undefined;
+  let lastConflict: DocsHeadConflictEntry | undefined;
+  if (head.lastConflictJson) {
+    try {
+      lastConflict = JSON.parse(head.lastConflictJson) as DocsHeadConflictEntry;
+    } catch {
+      lastConflict = undefined;
+    }
+  }
+  return {
+    conflictCount: head.conflictCount,
+    ...(lastConflict !== undefined ? { lastConflict } : {}),
+  };
 }

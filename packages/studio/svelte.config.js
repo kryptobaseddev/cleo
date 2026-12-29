@@ -3,6 +3,8 @@ import adapter from '@sveltejs/adapter-node';
 /** @type {import('@sveltejs/kit').Config} */
 const config = {
   kit: {
+    // Keep the parent policy on every entry route, including client navigation into Docs.
+    csp: { directives: { 'frame-src': ['self'] } },
     adapter: adapter({
       out: 'build',
       precompress: false,

@@ -139,7 +139,9 @@ workspaces, `.d.ts`-only packages, and validation tooling.
 
 The merge rules, op decoding and row digest text of the change journal, for
 Cleo Nexus, which folds the same ops as a device. It opens no store and imports
-no Drizzle or `node:` module; a test checks that. It may change with a PATCH
+no Drizzle or `node:` module; a test checks that. It also carries the catalog of
+synced tables (`SYNC_CATALOG`, `syncCatalogTable`): columns, identity,
+references and unique keys, generated from the migrated schema. It may change with a PATCH
 bump, so Nexus pins the exact version.
 
 ---
