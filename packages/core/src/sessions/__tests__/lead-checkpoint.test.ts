@@ -1428,9 +1428,17 @@ echo '${JSON.stringify({ data: { repository } })}'
       drainWarnings();
       const from = performance.now();
       await heartbeatProjectSession(env.tempDir, LEAD, at + afterMs);
-      return [performance.now() - from > 1400, (await printed())?.map(({ code }) => code) ?? []];
+      return [performance.now() - from > 1400, (await printed()) ?? []];
     };
-    expect(await run(0)).toEqual([true, ['W_LEAD_SEAT_UNVERIFIED']]);
+    expect(await run(0)).toEqual([
+      true,
+      [
+        expect.objectContaining({
+          code: 'W_LEAD_SEAT_UNVERIFIED',
+          message: expect.stringContaining('cleo session board --lead --crash-checkpoint'),
+        }),
+      ],
+    ]);
     expect(await run(1000)).toEqual([false, []]);
   }, 30_000);
 

@@ -194,12 +194,12 @@ describe.skipIf(!existsSync(join(PKG, 'dist/cli/index.js')))(
 
     it.each([
       0.6, 3,
-    ])('tells a lead without a role that nothing is saved while AgentMBX needs %s s', async (delay) => {
+    ])('reports a skipped automatic checkpoint once when AgentMBX needs %s s', async (delay) => {
       seat('here', delay);
       const runs = [await cleo(LEAD, 'here'), await cleo(LEAD, 'here'), await cleo(LEAD, 'here')];
       expect(runs.flatMap(({ codes }) => codes)).toEqual(['W_LEAD_SEAT_UNVERIFIED']);
       expect(runs.flatMap(({ told }) => told)[0]?.message).toContain(
-        'not being saved, because AgentMBX did not answer in time',
+        'Automatic lead checkpoint skipped because AgentMBX did not answer in time',
       );
       expect(await saved()).toBeUndefined();
     }, 60_000);
