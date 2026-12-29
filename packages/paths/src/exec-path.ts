@@ -812,8 +812,6 @@ interface QueryScope {
 }
 /** How long an operation that also writes may share one `gh` answer: a check can turn red (T16533). */
 const GH_ANSWER_MAX_AGE_MS = 2 * 60_000;
-/** A run or job that has not finished, in any shape `gh` prints it. */
-const UNFINISHED_RUN = /"status":\s*"(?:queued|in_progress|pending|waiting|requested)"/i;
 let queryScope: AsyncLocalStorage<QueryScope> | undefined;
 
 function sharedAnswers(file: 'git' | 'gh'): Map<string, QueryAnswer> | undefined {
@@ -825,8 +823,7 @@ function sharedAnswers(file: 'git' | 'gh'): Map<string, QueryAnswer> | undefined
  * Share read-only Git and GitHub answers for one command, including nested plans.
  * @remarks Outside this scope even a warm process reads the checkout afresh.
  * With `only: 'gh'` (an operation that also writes, T16533) every Git read stays
- * fresh, and a `gh` read that failed, names an unfinished run or is two minutes old is
- * asked again.
+ * fresh, and a `gh` read that failed or is two minutes old is asked again.
  *
  * @typeParam T - Result of the operation.
  * @param read - Plan, resume or merge sweep operation.
@@ -929,7 +926,7 @@ export function execQuerySync(
     // An answer is as old as its question.
     const askedAt = Date.now();
     const out = execFileSync(file, args, options);
-    if (!readAt || !UNFINISHED_RUN.test(out)) cache.set(key, out);
+    cache.set(key, out);
     readAt?.set(key, askedAt);
     return out;
   } catch (error) {

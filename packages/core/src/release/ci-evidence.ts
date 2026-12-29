@@ -247,14 +247,6 @@ export const CI_DESCENDANT_MAX_AGE_SECONDS = 7 * 24 * 60 * 60;
 export const CURRENT_HEAD_STAND_IN_OPEN =
   'a green push run of the required checks on the default branch head will stand in';
 
-/**
- * What a `ci:` refusal says while the push run it needs is unfinished or missing. It is a
- * judgement of the PR's CI, not of one task, so the merge sweep reads it to ask once per PR.
- *
- * @task T16533
- */
-export const MERGE_CI_UNFINISHED = 'to finish, then verify again';
-
 /** Merge-commit verdicts a later green main run may stand in for (T12742). */
 const SUPERSEDED_VERDICTS: ReadonlySet<string> = new Set(['cancelled', 'skipped']);
 
@@ -4548,10 +4540,10 @@ export async function resolveCiEvidenceAtom(
     const lead = mainOnly
       ? `PR #${prNumber} edits the pinned workflow ${editedWorkflows.join(', ')}, so only main's push CI attests it (T13174)` +
         (waiting
-          ? `: wait for the push run on ${merge12} (or a later main commit) ${MERGE_CI_UNFINISHED}. No local run is needed.`
+          ? `: wait for the push run on ${merge12} (or a later main commit) to finish, then verify again. No local run is needed.`
           : `, and it is not green: ${judgedChecks.reasons[0]}.`)
       : `Required CI on PR #${prNumber}'s merge commit ${merge12} is not green: ${judgedChecks.reasons[0]}` +
-        (waiting ? `; wait for it ${MERGE_CI_UNFINISHED}.` : '.');
+        (waiting ? '; wait for it to finish, then verify again.' : '.');
     return {
       ok: false,
       codeName: 'E_EVIDENCE_TESTS_FAILED',

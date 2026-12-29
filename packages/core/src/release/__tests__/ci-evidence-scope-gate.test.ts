@@ -2178,10 +2178,11 @@ describe('real end-to-end merge-close sweep on faithful hub T129/PR#224 and T179
         };
         fixture.checkRunsBySha[sha] = [...(fixture.checkRunsBySha[sha] ?? []), run];
         fixture.workflowRunsBySha[sha] = [...(fixture.workflowRunsBySha[sha] ?? []), workflowRun];
-        return [run, workflowRun];
+        return [run, workflowRun] as const;
       };
       check(head, 71000, { status: 'completed', conclusion: 'success' });
-      going.push(...check(merge, 72000, { status: 'in_progress', conclusion: null }));
+      const [job, workflowRun] = check(merge, 72000, { status: 'in_progress', conclusion: null });
+      going.push(job, workflowRun);
       fixture.ciRunsBySha[merge] = [listed];
       Object.assign(fixture.prPayloads[224] ?? {}, {
         statusCheckRollup: [
@@ -2189,6 +2190,8 @@ describe('real end-to-end merge-close sweep on faithful hub T129/PR#224 and T179
         ],
       });
       return {
+        /** The required check is green; the run it belongs to goes on. */
+        finishCheck: () => Object.assign(job, { status: 'completed', conclusion: 'success' }),
         finish: () => {
           for (const run of going)
             Object.assign(run, { status: 'completed', conclusion: 'success' });
@@ -2208,20 +2211,34 @@ describe('real end-to-end merge-close sweep on faithful hub T129/PR#224 and T179
     expect(thirty.calls.length, thirty.calls.join('\n')).toBe(one.calls.length);
   }, 180_000);
 
-  it('asks once whether the run of the merge commit is finished; until then all 29 tasks wait (T16533)', async () => {
-    const { named, sweep, mergeRunGoing } = await landPrsNaming([29], true);
+  it('29 tasks that wait for the run of the merge commit cost no more requests than one (T16533)', async () => {
+    const { named, sweep, mergeRunGoing, fixture } = await landPrsNaming([29], true);
     const run = mergeRunGoing();
+    const body = fixture.mergedPrs[0]?.body ?? '';
+    const name = (text: string) => {
+      Object.assign(fixture.mergedPrs[0] ?? {}, { body: text });
+      Object.assign(fixture.prPayloads[224] ?? {}, { body: text });
+    };
+    name(body.split('\n')[0] ?? '');
+    const one = await sweep(224);
+    expect(one.result.waiting).toBe(1);
+    name(body);
     const going = await sweep(224);
     expect(going.result.closed).toEqual([]);
     expect(going.result.waiting).toBe(29);
     expect(going.result.prs[0]?.outcomes[0]?.reason).toContain('nothing closes until it finishes');
-    expect(going.calls.filter((c) => c.startsWith('["run","list"'))).toHaveLength(1);
-    // The evidence of one task, not of 29: fewer requests than tasks.
-    expect(going.calls.length, going.calls.join('\n')).toBeLessThan(29);
+    expect(going.calls.length, going.calls.join('\n')).toBeLessThanOrEqual(one.calls.length);
     run.finish();
     const finished = await sweep(224);
     expect(finished.result.closed, JSON.stringify(finished.result.prs, null, 2)).toEqual(named[0]);
   }, 180_000);
+
+  it('a green required check closes the task while another job of its run is still going (T16533)', async () => {
+    const { named, sweep, mergeRunGoing } = await landPrsNaming([2], true);
+    mergeRunGoing().finishCheck();
+    const { result } = await sweep(224);
+    expect(result.closed, JSON.stringify(result.prs, null, 2)).toEqual(named[0]);
+  }, 60_000);
 
   it('a head that was tested green on the very tree that landed closes while that run is going (T16533)', async () => {
     const { named, sweep, mergeRunGoing } = await landPrsNaming([2]);

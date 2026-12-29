@@ -218,7 +218,7 @@ it.skipIf(process.platform === 'win32')(
 );
 
 it.skipIf(process.platform === 'win32')(
-  'only: gh asks again while a run is going and once more on request, and keeps nothing after (T16533)',
+  'only: gh shares an answer for two minutes, asks once more on request, and keeps nothing after (T16533)',
   async () => {
     const ask = () => execQuerySync('gh', ['api', 'runs/abc'], { cwd: root, encoding: 'utf-8' });
     const answer = (status: string) =>
@@ -230,37 +230,31 @@ it.skipIf(process.platform === 'win32')(
     await withQueryCache(
       async () => {
         vi.clearAllMocks();
-        for (const going of ['queued', 'IN_PROGRESS', 'pending', 'waiting', 'requested']) {
-          answer(going);
-          expect(ask()).toContain(going);
-        }
-        expect(count()).toBe(5);
-        // A finished run and a changed file ("modified") are both final.
-        answer('modified');
+        answer('in_progress');
         ask();
         answer('completed');
-        expect(ask()).toContain('modified');
-        expect(count()).toBe(6);
+        expect(ask()).toContain('in_progress');
+        expect(count()).toBe(1);
         forgetGhAnswers('abc');
         expect(ask()).toContain('completed');
         forgetGhAnswers('abc');
         ask();
-        expect(count()).toBe(7);
+        expect(count()).toBe(2);
         // Two minutes on, the answer may have changed.
         const now = Date.now();
         const clock = vi.spyOn(Date, 'now').mockReturnValue(now + 119_000);
         ask();
-        expect(count()).toBe(7);
+        expect(count()).toBe(2);
         clock.mockReturnValue(now + 121_000);
         ask();
         ask();
-        expect(count()).toBe(8);
+        expect(count()).toBe(3);
         clock.mockRestore();
       },
       { only: 'gh' },
     );
     await withQueryCache(async () => ask(), { only: 'gh' });
-    expect(count()).toBe(9);
+    expect(count()).toBe(4);
   },
 );
 
