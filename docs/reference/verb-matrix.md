@@ -38,6 +38,12 @@ with `--allow-in-flight`; for a stable cut only a running stable release counts,
 so an automatic canary does not block it (T16071). The stable `release.yml` run
 then waits until the canary run has finished; a waiting run is never dropped.
 
+For a stable version, `cut` also names the newest full macOS run
+(`macos-main.yml`) and its state (`macosSuite`, T16450). It only reports:
+`release.yml` publishes after a green run of the last 24 hours on the release
+commit or an older one with no Mac-relevant change after it, and starts one on
+the tag when there is none.
+
 The required checks come from `CLEO_PR_REQUIRED_WORKFLOWS` when set, else
 `release.prRequiredWorkflows` in `.cleo/project-context.json`, else the built-in
 default (`resolveRequiredWorkflows`, `packages/core/src/release/pr-evidence.ts`).
