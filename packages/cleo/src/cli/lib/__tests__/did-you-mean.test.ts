@@ -120,7 +120,7 @@ describe('unknownCommandText (T16351)', () => {
     const [head, blank, route, ...rest] = unknownCommandText(word, commands).split('\n');
     expect(head).toBe(`Unknown command ${word}`);
     expect(blank).toBe('');
-    expect(route).toMatch(/mbx tools of your harness.*agentmbx send/);
+    expect(route).toMatch(/outside your own harness team.*mbx tools of your harness.*agentmbx send/);
     expect(rest).toEqual(['']);
   });
 

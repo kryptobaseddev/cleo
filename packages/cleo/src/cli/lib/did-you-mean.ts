@@ -87,7 +87,7 @@ const MAIL_WORDS: ReadonlySet<string> = new Set(['mbx', 'mail', 'message']);
 export function unknownCommandText(input: string, candidates: string[]): string {
   const head = `Unknown command ${input}\n`;
   if (MAIL_WORDS.has(input.toLowerCase())) {
-    return `${head}\nMail between agents goes through AgentMBX: use the mbx tools of your harness (mbx_whoami, mbx_inbox, mbx_send), or agentmbx send in a shell.\n`;
+    return `${head}\nMail to agents outside your own harness team goes through AgentMBX: use the mbx tools of your harness (mbx_whoami, mbx_inbox, mbx_send), or agentmbx send in a shell.\n`;
   }
   const suggestions = suggestCommands(input, candidates);
   if (suggestions.length === 0) return head;
