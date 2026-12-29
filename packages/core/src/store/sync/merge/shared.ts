@@ -22,6 +22,7 @@ export { LedgerOp, LedgerTxn, LedgerValue, LedgerWireValue } from '@cleocode/con
 export { LEDGER_TXN_VERSION } from '@cleocode/contracts/ledger/version.js';
 export { SYNC_SCHEMA_VERSION } from '@cleocode/contracts/sync-schema.js';
 export { compareHlc, encodeHlc, type Hlc, parseHlc } from '../hlc.js';
+export { withoutHomePaths } from '../home-paths.js';
 export {
   type DigestCell,
   digestCell,

@@ -5420,6 +5420,16 @@ describe("cloud vault restore keeps the store's migration journal (T13104)", () 
               kind: 'files',
               files: [{ path: 'src/a.ts', sha256: 'aa', resolvedPath: `${a.root}/src/a.ts` }],
             },
+            // T16413: free text of the evidence.
+            {
+              kind: 'tool',
+              ...Object.fromEntries(
+                ['stdout', 'stdoutTail', 'stderr', 'evidence', 'note'].map((k) => [
+                  k,
+                  `${k} in /Users/somebody/shop`,
+                ]),
+              ),
+            },
           ],
         },
       },
@@ -5450,6 +5460,7 @@ describe("cloud vault restore keeps the store's migration journal (T13104)", () 
     await restoreOntoB(b);
     const theirs = evidenceOf(b) ?? '';
     expect(theirs).toContain('src/a.ts');
+    expect(theirs).toContain('stdoutTail in ~/shop');
     for (const never of ['resolvedPath', '/Users/', a.root]) {
       expect(theirs, never).not.toContain(never);
     }

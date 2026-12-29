@@ -13,6 +13,7 @@ import type { LedgerOp, LedgerTxn } from '@cleocode/contracts/ledger';
 import { inSnapshotWriteBracket } from '../portable-bundle-scan.js';
 import { openNativeDatabase } from '../sqlite-native.js';
 import { getTableRegistry } from '../table-classification.js';
+import { HOME_PATH_WORDS } from './home-paths.js';
 import { hasTable } from './schema.js';
 import { chashBaselineSnapshot, rebaselineChash } from './sealer.js';
 import { sharedOp, sharedValue, stripRulesOf } from './strip-values.js';
@@ -25,6 +26,7 @@ function rewriteColumn(
   at: { readonly table: string; readonly key: readonly string[]; readonly column: string },
   next: (text: string, table: string) => string,
   by: 'tbl' | null = null,
+  words: readonly string[] = [],
 ): number {
   const known = db
     .prepare('SELECT 1 FROM pragma_table_info(?) WHERE name = ?')
@@ -35,9 +37,11 @@ function rewriteColumn(
   // Only the keys are held: the rows change while they are walked.
   const keys = db
     .prepare(
-      `SELECT ${at.key.map((k) => `${q(k)} AS ${q(k)}`).join(', ')} FROM ${t} WHERE ${c} IS NOT NULL`,
+      `SELECT ${at.key.map((k) => `${q(k)} AS ${q(k)}`).join(', ')} FROM ${t} WHERE ${c} IS NOT NULL${
+        words.length > 0 ? ` AND (${words.map(() => `instr(${c}, ?) > 0`).join(' OR ')})` : ''
+      }`,
     )
-    .all() as Array<Record<string, SQLInputValue>>;
+    .all(...words) as Array<Record<string, SQLInputValue>>;
   const read = db.prepare(
     `SELECT ${c} AS v${by ? `, ${q(by)} AS t` : ''} FROM ${t} WHERE ${where}`,
   );
@@ -56,7 +60,7 @@ function rewriteColumn(
 }
 
 /**
- * Take the JSON parts that never leave the device out of a staged snapshot:
+ * Take the JSON parts and home directories that never leave the device out of a staged snapshot:
  * out of the rows, the sealed ops, the kept conflict values and the waiting
  * received transactions. A row hash from before T16407 is moved to the
  * hash of what the snapshot holds, so a restore reads no row as edited.
@@ -84,8 +88,12 @@ export function stripSnapshot(snapshotPath: string, scope: TableScope): number {
       for (const table of tables) {
         for (const [column, rules] of stripRulesOf(scope, table) ?? []) {
           if (rules === null) continue;
-          changed += rewriteColumn(db, { table, key: ['rowid'], column }, (text) =>
-            sharedValue(rules, text),
+          changed += rewriteColumn(
+            db,
+            { table, key: ['rowid'], column },
+            (text) => sharedValue(rules, text),
+            null,
+            rules.every((r) => r.homePaths) ? HOME_PATH_WORDS : [],
           );
         }
       }

@@ -12,6 +12,7 @@
 
 import type { ColumnOverride, TableScope } from '@cleocode/contracts';
 import { classifyTable } from '../table-classification.js';
+import { withoutHomePaths } from './home-paths.js';
 import { canonicalJson } from './sealer-values.js';
 
 /** One JSON part a copy leaves out, or carries without its directory. */
@@ -20,6 +21,8 @@ export interface StripRule {
   readonly steps: readonly string[];
   /** Only an absolute path is changed, to its last segment. */
   readonly absoluteOnly: boolean;
+  /** Every home directory in the text is changed to `~` (T16413). */
+  readonly homePaths?: true;
 }
 
 /** A table's stripped columns: the JSON parts of each, or null for the whole column. */
@@ -27,6 +30,7 @@ export type StripRules = ReadonlyMap<string, readonly StripRule[] | null>;
 
 /**
  * The steps of a registry JSONPath: `$` followed by `.name`, `.*` and `[*]`.
+ * `$` alone is the whole text, which need not be JSON.
  *
  * @throws {Error} On any other syntax, or a removed part that is not a named key.
  */
@@ -34,7 +38,11 @@ function stripRule(o: ColumnOverride, jsonPath: string): StripRule {
   const steps = [...jsonPath.matchAll(/\.([A-Za-z_][A-Za-z0-9_]*|\*)|(\[\*\])/g)];
   const last = steps.at(-1)?.[1] ?? '';
   const absoluteOnly = o.absoluteOnly === true;
+  if (jsonPath === '$' && (absoluteOnly || o.homePaths)) {
+    return { steps: [], absoluteOnly, ...(o.homePaths ? { homePaths: true } : {}) };
+  }
   if (
+    o.homePaths ||
     `$${steps.map((s) => s[0]).join('')}` !== jsonPath ||
     steps.length === 0 ||
     (!absoluteOnly && (last === '' || last === '*'))
@@ -81,10 +89,14 @@ function withoutDirectory(value: string): string {
   return last === undefined || /^[A-Za-z]:$/.test(last) ? '~' : last;
 }
 
-/** The rules that go on below `key`, one step shorter. */
+/** The rules that go on below `key`, one step shorter. The rule for home directories covers all below. */
 function below(rules: readonly StripRule[], key: string | null): StripRule[] {
   return rules
-    .filter((r) => (key === null ? r.steps[0] === '[*]' : r.steps[0] === '*' || r.steps[0] === key))
+    .filter(
+      (r) =>
+        r.homePaths ||
+        (key === null ? r.steps[0] === '[*]' : r.steps[0] === '*' || r.steps[0] === key),
+    )
     .map((r) => ({ ...r, steps: r.steps.slice(1) }));
 }
 
@@ -126,12 +138,19 @@ function stripNode(node: unknown, rules: readonly StripRule[]): unknown {
  */
 function graftNode(shared: unknown, local: unknown, rules: readonly StripRule[]): unknown {
   if (rules.length === 0) return shared;
-  if (canonicalJson(stripNode(local, rules)) === canonicalJson(shared)) return local;
+  const home = rules.some((r) => r.homePaths);
+  const sharedKey = (k: string): string => (home ? withoutHomePaths(k) : k);
+  const mineShared = (v: unknown, parts: readonly StripRule[]): string => {
+    const others = home ? parts.filter((r) => !r.homePaths) : parts;
+    const text = canonicalJson(stripNode(v, others));
+    return home ? canonicalJson(JSON.parse(withoutHomePaths(text))) : text;
+  };
+  if (mineShared(local, rules) === canonicalJson(shared)) return local;
   if (Array.isArray(shared) && Array.isArray(local)) {
     const next = below(rules, null);
     const mine = new Map<string, unknown[]>();
     for (const v of local as unknown[]) {
-      const key = canonicalJson(stripNode(v, next));
+      const key = mineShared(v, next);
       const same = mine.get(key);
       if (same) same.push(v);
       else mine.set(key, [v]);
@@ -148,13 +167,14 @@ function graftNode(shared: unknown, local: unknown, rules: readonly StripRule[])
   ) {
     return shared;
   }
-  const mine = new Map(Object.entries(local));
+  const mine = new Map(Object.entries(local).map((e) => [sharedKey(e[0]), e]));
   return Object.fromEntries(
     Object.entries(shared).map(([k, v]) => {
       const next = below(rules, k);
+      const own = mine.get(k);
       // A part itself is never taken into an object that differs.
-      const whole = next.some((r) => r.steps.length === 0);
-      return [k, whole || !mine.has(k) ? v : graftNode(v, mine.get(k), next)];
+      const whole = next.some((r) => r.steps.length === 0 && !r.homePaths);
+      return own === undefined ? [k, v] : [own[0], whole ? v : graftNode(v, own[1], next)];
     }),
   );
 }
@@ -169,8 +189,8 @@ function parsed(text: string): unknown {
 }
 
 /**
- * A column value as it may leave the device. A value without such a part, or
- * that is not JSON text, is returned as is.
+ * A column value as it may leave the device. A value without such a part is
+ * returned as is.
  *
  * @param rules - The column's rules ({@link stripRulesOf}); null and undefined change nothing.
  * @param value - The value.
@@ -181,9 +201,16 @@ export function sharedValue<V>(
   value: V,
 ): V | string {
   if (!rules || typeof value !== 'string') return value;
-  const node = parsed(value);
-  const out = stripNode(node, rules);
-  return out === node ? value : JSON.stringify(out);
+  const home = rules.some((r) => r.homePaths);
+  const parts = home ? rules.filter((r) => !r.homePaths) : rules;
+  let text: string = value;
+  if (parts.length > 0) {
+    // Text that is no JSON is itself the part `$` names.
+    const node = parsed(value) ?? value;
+    const out = stripNode(node, parts);
+    if (out !== node) text = node === value ? String(out) : JSON.stringify(out);
+  }
+  return home ? withoutHomePaths(text) : text;
 }
 
 /**

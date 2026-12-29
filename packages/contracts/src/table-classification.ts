@@ -111,6 +111,11 @@ export interface ColumnOverride {
    * home directory). A relative value travels unchanged (T16407).
    */
   readonly absoluteOnly?: true;
+  /**
+   * With the {@link jsonPath} `$`: the whole text, JSON or not, travels, but
+   * every home directory in it as `~` (T16413).
+   */
+  readonly homePaths?: true;
   /** Why the column differs from its table. */
   readonly reason: string;
 }

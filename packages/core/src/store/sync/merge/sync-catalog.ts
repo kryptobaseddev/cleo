@@ -33,6 +33,8 @@ export interface SyncStripPart {
    * its last segment. Otherwise the part never travels.
    */
   readonly absoluteOnly?: true;
+  /** Present on `$`: the text travels with every home directory as `~` (`withoutHomePaths`, T16413). */
+  readonly homePaths?: true;
 }
 
 /** One column of a synced table. */

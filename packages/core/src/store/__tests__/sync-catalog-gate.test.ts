@@ -114,9 +114,9 @@ describe('sync catalog', () => {
           if (parts === null) expect(fact).toMatchObject({ class: 'strip', onWire: false });
           else {
             expect(fact?.onWire).toBeUndefined();
-            expect(fact?.strip?.map((p) => p.absoluteOnly === true)).toEqual(
-              parts.map((p) => p.absoluteOnly),
-            );
+            expect(
+              fact?.strip?.map((p) => [p.absoluteOnly === true, p.homePaths === true]),
+            ).toEqual(parts.map((p) => [p.absoluteOnly, p.homePaths === true]));
           }
         }
       }

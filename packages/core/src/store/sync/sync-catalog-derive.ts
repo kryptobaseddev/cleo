@@ -122,11 +122,13 @@ function columnsOf(
     info.map((c) => {
       const own = overrides.filter((o) => o.column === c.name);
       const whole = own.find((o) => o.jsonPath === undefined);
-      const strip = own.flatMap(({ class: partClass, jsonPath: path, absoluteOnly }) => {
+      const strip = own.flatMap(({ class: partClass, jsonPath: path, absoluteOnly, homePaths }) => {
         if (path === undefined) return [];
         if (partClass !== 'strip')
           report(`${c.name} ${path}: only a strip part has a catalog form`);
-        return [{ path, ...(absoluteOnly ? { absoluteOnly } : {}) }];
+        return [
+          { path, ...(absoluteOnly ? { absoluteOnly } : {}), ...(homePaths ? { homePaths } : {}) },
+        ];
       });
       const column: SyncColumn = {
         type: c.type,

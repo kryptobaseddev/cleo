@@ -48,7 +48,7 @@ describe('the registry strip rule', () => {
   });
 
   it('returns text with nothing to strip, and text that is not JSON, as it is', () => {
-    for (const text of ['{ "evidence" : {} }', 'not json /Users/me', 'null', '7', '[]']) {
+    for (const text of ['{ "evidence" : {} }', 'not json /srv/me', 'null', '7', '[]']) {
       expect(sharedValue(rules, text)).toBe(text);
     }
     expect(sharedValue(rules, null)).toBeNull();
