@@ -33,7 +33,7 @@ import { dirname, join } from 'node:path';
 import { eq } from 'drizzle-orm';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { createTestDb, type TestDbEnv } from '../../store/__tests__/test-db-helper.js';
-import { blobFilePath } from '../../store/blob-keep.js';
+import { blobFilePath, readVerifiedBlobBytes } from '../../store/blob-keep.js';
 import {
   getConduitDocHead,
   legacyDocIdentity,
@@ -354,6 +354,30 @@ describe('legacy docs migration (T13360)', () => {
     // Still exactly 5 versions — nothing duplicated.
     const store2 = await getDb(env.tempDir);
     expect((await store2.select().from(conduitAttachmentVersions).all()).length).toBe(5);
+  });
+
+  it('adopts an unversioned HTML page once without normalizing its stored bytes', async () => {
+    const bytes = Buffer.from('<!doctype html>\r\n<button>Pick 🍐</button>\r\n');
+    const hash = sha(bytes);
+    const path = blobFilePath(env.cleoDir, hash, 'text/html');
+    mkdirSync(dirname(path), { recursive: true });
+    writeFileSync(path, bytes);
+    const slug = 'pear-page';
+    await seedLegacyDoc({
+      slug,
+      sha256: hash,
+      payload: { kind: 'blob', mime: 'text/html', size: bytes.length },
+    });
+    expect(await readDocHeadVersionUid(env.tempDir, slug)).toBeUndefined();
+    for (let pass = 0; pass < 2; pass++) {
+      await runLegacyDocMigration({ projectRoot: env.tempDir, db, cwd: env.tempDir });
+      const uid = await resolveConduitDocUid(env.tempDir, slug);
+      const versions = await listConduitAttachmentVersions(env.tempDir, uid ?? '');
+      expect(versions).toHaveLength(1);
+      expect(versions[0]?.contentHash).toBe(hash);
+      expect(await readDocHeadVersionUid(env.tempDir, slug)).toBe(versions[0]?.uid);
+      expect(readVerifiedBlobBytes(env.cleoDir, hash)).toEqual(bytes);
+    }
   });
 
   it('plan reports the same deltas the step will write (declared expectedDelta)', async () => {

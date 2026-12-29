@@ -9459,6 +9459,12 @@ export const OPERATIONS: OperationDef[] = [
         required: false,
         description: 'Optional owner scope',
       },
+      {
+        name: 'project',
+        type: 'string' as const,
+        required: false,
+        description: 'Registered local project name or ID for read-only CLI search',
+      },
       { name: 'limit', type: 'number' as const, required: false, description: 'Maximum matches' },
       {
         name: 'type',
