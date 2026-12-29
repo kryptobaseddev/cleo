@@ -21,10 +21,10 @@ import {
   MBX_NAME,
   type MbxReleaseProof,
 } from '../orchestrate/agentmbx.js';
-import type { LeadRecord } from '../orchestrate/lead-records.js';
 import { hasLeadRecords } from '../orchestrate/lead-records-dir.js';
 import {
   getSession,
+  isSessionProvenGone,
   listSessionBindings,
   listSessions,
   readProviderBinding,
@@ -117,30 +117,51 @@ function providerKeyOf(holder: { cli: string; session: string }): string | null 
   return source ? `env:${source.envVar}=${holder.session}` : null;
 }
 
+/** The project's lead records: those of this session, and those of others. */
+async function leadRecords(projectRoot: string, sessionId: string) {
+  const all = hasLeadRecords(projectRoot)
+    ? (await import('../orchestrate/lead-records.js')).listLeadRecords(projectRoot)
+    : [];
+  const own = all.filter((lead) => lead.cleoSessionId === sessionId);
+  return { own, others: all.filter((lead) => !own.includes(lead)) };
+}
+
 /**
- * Why a session's agent name does not show that the mailbox of that name is its own (T16349): a
- * helper often inherits the lead's `CLEO_AGENT_ID`. Null when nothing else here carries the name.
+ * Why a session's agent name does not show that the mailbox and the office seat of that name are
+ * its own (T16349): a helper often inherits the lead's `CLEO_AGENT_ID`.
+ *
+ * @param projectRoot - Project root.
+ * @param session - The session being ended.
+ * @returns The reason, or null when a lead record names this session or nothing else that may
+ *   still run carries the name.
  */
-async function nameContested(
+export async function contestedAgentName(
   projectRoot: string,
   session: ReleasingSession,
-  names: ReadonlySet<string>,
-  otherLeads: readonly LeadRecord[],
 ): Promise<string | null> {
-  if (names.size === 0) return null;
+  const names = [session.agentHandle, session.agentIdentifier].flatMap((name) =>
+    name ? [name.toLowerCase()] : [],
+  );
+  const leads = await leadRecords(projectRoot, session.id);
+  if (names.length === 0 || leads.own.length > 0) return null;
   const same = (name: string | null | undefined): boolean =>
-    !!name && [...names].some((own) => own.toLowerCase() === name.toLowerCase());
+    !!name && names.includes(name.toLowerCase());
   const { leadSeatAgent, leadSeatSession } = await import('./role-guard.js');
   const seat = await leadSeatSession(projectRoot);
   const seatIsSame = !!seat && same(await leadSeatAgent(projectRoot, seat));
   const carries = (other: Session): boolean =>
     same(other.agentHandle) || same(other.agentIdentifier) || (seatIsSame && other.id === seat);
   const why = (id: string): string =>
-    `session ${id} has the same agent name, so the mailbox of that name was left alone: if held, it stays held`;
-  const lead = otherLeads.find((one) => same(one.mailbox));
+    `session ${id} has the same agent name, so what that name holds was left alone: a mailbox or office seat stays held`;
+  const lead = leads.others.find((one) => same(one.mailbox));
   if (lead) return why(lead.cleoSessionId);
   for (const other of await listSessions({ active: true }, projectRoot))
-    if (other.id !== session.id && carries(other)) return why(other.id);
+    if (
+      other.id !== session.id &&
+      carries(other) &&
+      !(await isSessionProvenGone(other.id, projectRoot))
+    )
+      return why(other.id);
   // An ancestor counts after its end too: its conversation may still hold the mailbox.
   const seen = new Set([session.id]);
   const above = [session.parentSessionId, session.spawnedBySessionId];
@@ -163,7 +184,7 @@ async function nameContested(
  * end saved (T16349). Agents share a conversation, so holding a mailbox through
  * the same one proves nothing: any other mailbox there is left alone, and a
  * session with no such record ends without reading AgentMBX at all. The agent
- * name is no such record while another session here carries it too.
+ * name is no such record while it is contested ({@link contestedAgentName}).
  * The harness sessions bound to it only lead to the holder. The caller's own
  * counts only when `CLEO_SESSION_ID` names this session. A recorded mailbox
  * nobody can place is refused, and so is a harness AgentMBX has no name for:
@@ -231,20 +252,10 @@ export async function releaseSessionMailbox(
     ),
   );
   const harnesses: Harness[] = [];
-  const leads: LeadRecord[] = [];
-  const otherLeads: LeadRecord[] = [];
-  if (hasLeadRecords(projectRoot)) {
-    const { listLeadRecords } = await import('../orchestrate/lead-records.js');
-    for (const lead of listLeadRecords(projectRoot)) {
-      if (lead.cleoSessionId !== session.id) {
-        otherLeads.push(lead);
-        continue;
-      }
-      leads.push(lead);
-      harnesses.push({ cli: lead.providerCli, session: lead.providerSessionId, own: true });
-    }
-  }
-  const contested = await nameContested(projectRoot, session, names, otherLeads);
+  const { own: leads } = await leadRecords(projectRoot, session.id);
+  for (const lead of leads)
+    harnesses.push({ cli: lead.providerCli, session: lead.providerSessionId, own: true });
+  const contested = await contestedAgentName(projectRoot, session);
   if (contested) names.clear();
   const recorded = new Set([...names, ...leads.flatMap((lead) => lead.mailbox ?? [])]);
   if (recorded.size === 0 && claims.length === 0)

@@ -1015,7 +1015,8 @@ describe('session end mailbox (T15648)', () => {
     expect(await status()).toBe('active');
   });
 
-  it('releases the seat its agent holds and reports the epoch', async () => {
+  /** The office seat of the project, held by the agent `lead`. */
+  const holdSeat = async () => {
     const office = await import('../../agents/office.js');
     fault.project = 'probe-project';
     const db = await office.openOfficeStore();
@@ -1027,12 +1028,17 @@ describe('session end mailbox (T15648)', () => {
       expiresAt: new Date(Date.now() + 86_400_000).toISOString(),
     });
     office.claimOffice(db, { scope, agent: 'lead', epoch: offered.offer?.epoch ?? -1 });
-    const { epoch } = office.showOffice(db, scope).office;
+    return () => office.showOffice(db, scope).office;
+  };
+
+  it('releases the seat its agent holds and reports the epoch', async () => {
+    const seat = await holdSeat();
+    const { epoch } = seat();
     expect(await sessionEnd(root, NOTE)).toMatchObject({
       success: true,
       data: { ended: true, seatReleased: epoch },
     });
-    expect(office.showOffice(db, scope).office.holder).toBeNull();
+    expect(seat().holder).toBeNull();
   });
 
   const KEY = `env:CLAUDE_CODE_SESSION_ID=${HARNESS}`;
@@ -1384,7 +1390,7 @@ describe('session end mailbox (T15648)', () => {
       ['a session beside the live lead', { name: 'lead', status: 'active' }, null],
       ['one beside a lead by its checkpoint', { name: 'x', status: 'active', seat: true }, null],
     ],
-  )('T16349: ends %s that inherited its agent name, and leaves the mailbox held', async (_, {
+  )('T16349: ends %s that inherited its agent name, and leaves mailbox and office seat held', async (_, {
     name,
     status: leadStatus,
     seat,
@@ -1403,22 +1409,56 @@ describe('session end mailbox (T15648)', () => {
       });
     }
     const box = agentmbx();
-    expect(await sessionEnd(root, NOTE)).toMatchObject({
+    const office = await holdSeat();
+    const { epoch } = office();
+    const ended = await sessionEnd(root, NOTE);
+    expect(ended).toMatchObject({
       success: true,
       data: { mailbox: { state: 'unchecked', reason: expect.stringContaining('stays held') } },
     });
+    expect(ended.success && ended.data.seatReleased).toBeUndefined();
+    expect(office()).toMatchObject({ holder: 'lead', epoch });
     expect(await status()).toBe('ended');
     expect(box.released).toEqual([]);
     expect(box.held).toBe(true);
   });
 
-  it('T16349: the only session of a lead still releases, after an earlier one of that name ended', async () => {
-    const earlier = 'ses_20261224000001_abcdef';
-    await setAgent(earlier, MAILBOX);
-    exec(`UPDATE tasks_sessions SET status = 'ended' WHERE id = '${earlier}'`);
+  it.each([
+    'ended',
+    'crashed, and is still marked active',
+    'may still run, and the lead has a lead record',
+  ])('T16349: a lead still releases its own beside another session of its name that %s', async (how) => {
+    const other = 'ses_20261224000001_abcdef';
+    await setAgent(other, MAILBOX);
+    if (how === 'ended') exec(`UPDATE tasks_sessions SET status = 'ended' WHERE id = '${other}'`);
+    else if (how.startsWith('crashed'))
+      bind(
+        'harness:claude:99999999@Thu Jan 1 00:00:00 1970|env:CLAUDE_CODE_SESSION_ID=harness-0',
+        other,
+        'harness',
+      );
+    else
+      writeLeadRecord(root, {
+        epicId: 'T900',
+        processes: [],
+        mode: 'interactive',
+        cleoSessionId: SID,
+        providerSessionId: HARNESS,
+        providerCli: 'claude',
+        mailbox: MAILBOX,
+        mailboxProof: { generation: PROOF.generation, seatEpoch: PROOF.seat_epoch },
+        tempDir: null,
+        startedAt: '2026-12-24T00:00:00.000Z',
+      });
     const box = agentmbx();
-    expect(await sessionEnd(root, NOTE)).toMatchObject(released);
+    const office = await holdSeat();
+    const { epoch } = office();
+    expect(await sessionEnd(root, NOTE)).toMatchObject({
+      ...released,
+      data: { ...released.data, seatReleased: epoch },
+    });
     expect(box.released).toEqual([`claude:${HARNESS}`]);
+    expect(office().holder).toBeNull();
   });
 
   it('leaves a mailbox alone when its harness session belongs to another active session', async () => {
