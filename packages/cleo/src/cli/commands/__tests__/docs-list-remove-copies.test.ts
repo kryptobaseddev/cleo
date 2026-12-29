@@ -4,7 +4,7 @@
  *
  * @task T16544
  */
-import { existsSync, writeFileSync } from 'node:fs';
+import { existsSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import type {
   DocsAddResult,
@@ -197,6 +197,18 @@ it('docs sync of bytes the task already has as a document adds nothing and names
   expect(synced).toMatchObject({ action: 'noop', blobName: 'first.md' });
   expect(await listed('--task', 'T200')).toEqual([attachmentId]);
   expect(await listed('--project')).toEqual([attachmentId]);
+});
+
+it('docs sync takes a file back to the bytes it was added with', async () => {
+  const { attachmentId } = await addFile('T200', 'b.md', COURIER);
+  for (const text of [PRINTER, COURIER]) {
+    writeFileSync(join(env.tempDir, 'b.md'), text);
+    const synced = await docs('sync', '--from', 'b.md', '--for', 'T200');
+    expect(synced).toMatchObject({ action: 'updated', blobName: 'b.md' });
+    await docs('publish', 'b.md', '--for', 'T200', '--attachment', 'b.md', '--to', 'out.md');
+    expect(readFileSync(join(env.tempDir, 'out.md'), 'utf8')).toBe(text);
+  }
+  expect(await listed('--task', 'T200')).toEqual([attachmentId]);
 });
 
 it('docs publish by the other file name is refused with the name the document has', async () => {
