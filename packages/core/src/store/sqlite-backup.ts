@@ -67,12 +67,17 @@ import {
   ensureGlobalAgentRegistryDb,
   getGlobalAgentRegistryNativeDb,
 } from './agent-registry-store.js';
-import { applyBackupByteCap, resolveAutoBackupMinAgeMs, snapshotOpens } from './backup-sidecar.js';
+import { applyBackupByteCap, copyVerified, resolveAutoBackupMinAgeMs } from './backup-sidecar.js';
 import { ensureConduitDb, getConduitNativeDb } from './conduit-sqlite.js';
 import { getGlobalSaltPath } from './global-salt.js';
 import { getBrainDb, getBrainNativeDb } from './memory-sqlite.js';
 import { getNexusDb, getNexusNativeDb } from './nexus-sqlite.js';
-import { snapshotRecoveryReason, stampStoreSnapshot } from './recover-malformed-db.js';
+import {
+  openStoreRecoverySnapshot,
+  readStoreGeneration,
+  snapshotRecoveryReason,
+  stampStoreSnapshot,
+} from './recover-malformed-db.js';
 import { getSkillsNativeDb, openSkillsDb } from './skills-db.js';
 import {
   type RecentCopy,
@@ -580,32 +585,56 @@ function snapshotPattern(prefix: string): RegExp {
 }
 
 /**
- * The newest copy of a database that is younger than `minAgeMs` and opens, or
- * `null`. The unified store's `tasks` prefix also counts `cleo backup add`
- * and migration copies of `cleo.db`. A future stamp (a stepped clock) and a
- * copy that is empty or unreadable never count.
+ * The newest copy of the project store that an automatic request may leave to
+ * stand, or `null`: younger than `minAgeMs`, from this store's own line (the
+ * live history holds the copy's generation, so a copy of another store, or one
+ * taken before an older state was restored, never counts), and with content that
+ * passes {@link copyVerified}. Session-end, after-write and `cleo backup add`
+ * copies count; pre-migration copies hold an older schema and do not.
  *
  * @task T16331
  */
 function newestRecentCopy(
   backupDir: string,
-  filePrefix: string,
+  live: DatabaseSync,
   minAgeMs: number,
 ): RecentCopy | null {
-  const own = snapshotPattern(filePrefix);
-  const typed = /^cleo\.db\.(?:snapshot|migration)-\d{8}-\d{6}$/;
   const now = Date.now();
   const recent: RecentCopy[] = [];
   for (const file of readdirSync(backupDir)) {
-    if (!own.test(file) && !(filePrefix === 'tasks' && typed.test(file))) continue;
-    const m = /(\d{4})(\d\d)(\d\d)-(\d\d)(\d\d)(\d\d)(?:\.db)?$/.exec(file);
+    const m =
+      /^(?:tasks-|cleo\.db\.snapshot-)(\d{4})(\d\d)(\d\d)-(\d\d)(\d\d)(\d\d)(?:\.db)?$/.exec(file);
     if (!m) continue;
     const [y = 0, mo = 0, d = 0, h = 0, mi = 0, s = 0] = m.slice(1).map(Number);
     const ageMs = now - new Date(y, mo - 1, d, h, mi, s).getTime();
     if (ageMs >= 0 && ageMs < minAgeMs) recent.push({ file, ageMs });
   }
-  recent.sort((a, b) => a.ageMs - b.ageMs);
-  return recent.find((c) => snapshotOpens(join(backupDir, c.file))) ?? null;
+  if (recent.length === 0) return null;
+  let history: readonly string[];
+  try {
+    history = readStoreGeneration(live)?.history ?? [];
+  } catch {
+    return null;
+  }
+  const ours = (path: string): boolean => {
+    let copy: DatabaseSync | undefined;
+    try {
+      copy = openStoreRecoverySnapshot(path);
+      const generation = readStoreGeneration(copy);
+      return generation !== undefined && history.includes(generation.current);
+    } catch {
+      return false;
+    } finally {
+      copy?.close();
+    }
+  };
+  recent.sort((x, y) => x.ageMs - y.ageMs);
+  return (
+    recent.find(({ file }) => {
+      const path = join(backupDir, file);
+      return ours(path) && copyVerified(path);
+    }) ?? null
+  );
 }
 
 /**
@@ -613,7 +642,7 @@ function newestRecentCopy(
  * selected by {@link selectSnapshotsToKeep} (latest, quarter-hourly, hourly
  * and daily slots). Runs AFTER the new snapshot is written, so a failed
  * `VACUUM INTO` never costs an existing recovery point, and only when that
- * file opens with data in it (T16331); the file just written is pinned.
+ * file's content passes (T16331); the file just written is pinned.
  * Non-fatal on any filesystem error.
  *
  * @param backupDir - Snapshot directory.
@@ -628,7 +657,7 @@ function rotateSnapshots(
   justWritten: string,
   source: string | null,
 ): void {
-  if (!snapshotOpens(join(backupDir, justWritten))) return;
+  if (!copyVerified(join(backupDir, justWritten))) return;
   try {
     const pattern = snapshotPattern(prefix);
     const names = readdirSync(backupDir).filter((f) => pattern.test(f));
@@ -809,6 +838,9 @@ async function snapshotProjectTargetsGated(
   const mode = opts.mode ?? 'routine';
   const minAgeMs =
     (opts.automatic ?? mode === 'routine') ? resolveAutoBackupMinAgeMs(backupDir) : 0;
+  const stateDb = await resolveGateStateDb(cwd);
+  const recentCopy = (): RecentCopy | null =>
+    minAgeMs > 0 && stateDb ? newestRecentCopy(backupDir, stateDb, minAgeMs) : null;
 
   // One snapshot per physical database file per run (T12508, T13891): tasks,
   // brain and conduit share the project cleo.db handle, so only the first of
@@ -819,14 +851,14 @@ async function snapshotProjectTargetsGated(
   const result = await runGatedSnapshot(
     {
       backupDir,
-      stateDb: await resolveGateStateDb(cwd),
+      stateDb,
       prefixes: [...byPrefix.keys()],
       mode,
       // The per-write checkpoint copies only the tasks store: decide before
       // taking the lock. Other targets are decided per database file below.
       ...(byPrefix.size === 1 &&
         byPrefix.has('tasks') && {
-          recentCopy: () => newestRecentCopy(backupDir, 'tasks', minAgeMs),
+          recentCopy,
         }),
       ...(opts.seenGeneration !== undefined && { seenGeneration: opts.seenGeneration }),
       ...(opts.alwaysSnapshot !== undefined && { alwaysSnapshot: opts.alwaysSnapshot }),
@@ -836,12 +868,12 @@ async function snapshotProjectTargetsGated(
     async (prefix) => {
       const target = byPrefix.get(prefix);
       return target
-        ? snapshotOne(target, backupDir, writtenBySource, coveredByUnified, cwd, mode, minAgeMs)
+        ? snapshotOne(target, backupDir, writtenBySource, coveredByUnified, cwd, mode, recentCopy)
         : 'absent';
     },
   );
-  const unifiedOpens = [...writtenBySource.values()].every(snapshotOpens);
-  if (coveredByUnified.size > 0 && unifiedOpens)
+  const unifiedVerified = [...writtenBySource.values()].every(copyVerified);
+  if (coveredByUnified.size > 0 && unifiedVerified)
     pruneLegacyProjectSnapshots(backupDir, coveredByUnified);
   // T14278: one byte cap over every snapshot family in the directory.
   applyBackupByteCap(backupDir);
@@ -1027,13 +1059,13 @@ async function freeSnapshotName(backupDir: string, prefix: string): Promise<stri
  * @param cwd — optional working directory propagated to `target.openDb`
  * @param writtenBySource — snapshot files already written in this run, keyed
  *        by source realpath; a second target on the same file writes nothing.
- * @param minAgeMs — automatic requests: leave a younger verified copy to stand (0 = never)
+ * @param recentCopy — automatic requests: the copy of the project store that may stand instead
  * @returns `'written'` when a snapshot file was written; `'linked'` when the
  *          same physical database was already snapshotted in this run under
  *          another prefix, so this prefix is covered by that one file (T13891);
  *          `'absent'` when the database does not exist in this project (or
- *          is a derived row); a {@link RecentCopy} when a verified copy younger
- *          than `minAgeMs` exists and nothing was written (T16331). Opener,
+ *          is a derived row); a {@link RecentCopy} when `recentCopy` names
+ *          one and nothing was written (T16331). Opener,
  *          ownership and `VACUUM INTO` errors throw.
  *
  * @task T10316 — eager-open via openCleoDb chokepoint (Saga T10281 / E3)
@@ -1047,7 +1079,7 @@ async function snapshotOne(
   coveredByUnified: Set<string>,
   cwd?: string,
   mode: SnapshotGateMode = 'routine',
-  minAgeMs = 0,
+  recentCopy: () => RecentCopy | null = () => null,
 ): Promise<SnapshotOutcome> {
   if (target.strategy === 'skip-derived') {
     // Derived row — file is rebuildable from the blob CAS. Inventory row
@@ -1096,11 +1128,11 @@ async function snapshotOne(
     // (conduit-* or tasks-*) never sees (T13891).
     if (target.tier === 'project' && source !== null && basename(source) === 'cleo.db') {
       filePrefix = 'tasks';
-    }
-    const recent = minAgeMs > 0 ? newestRecentCopy(backupDir, filePrefix, minAgeMs) : null;
-    if (recent) {
-      if (opened && target.closeDb) target.closeDb(opened);
-      return recent;
+      const recent = recentCopy();
+      if (recent) {
+        if (opened && target.closeDb) target.closeDb(opened);
+        return recent;
+      }
     }
     destName = await freeSnapshotName(backupDir, filePrefix);
   } catch (err) {

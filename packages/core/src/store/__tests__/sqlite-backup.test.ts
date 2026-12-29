@@ -19,7 +19,15 @@
  * @epic T4867
  */
 
-import { chmodSync, existsSync, mkdirSync, readdirSync, utimesSync, writeFileSync } from 'node:fs';
+import {
+  chmodSync,
+  existsSync,
+  mkdirSync,
+  readdirSync,
+  readFileSync,
+  utimesSync,
+  writeFileSync,
+} from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
@@ -215,15 +223,27 @@ describe('sqlite-backup', () => {
     expect(remaining.length).toBeLessThanOrEqual(10);
   });
 
-  it('an unreadable new copy removes no older one (T16331)', async () => {
-    const tempDir = join(tmpdir(), `cleo-t16331-bad-${Date.now()}`);
+  it.each([
+    'unreadable',
+    'damaged data pages',
+  ])('a new copy that is bad (%s) removes no older one (T16331)', async (kind) => {
+    const tempDir = join(tmpdir(), `cleo-t16331-bad-${kind.length}-${Date.now()}`);
     const backupDir = join(tempDir, 'backups', 'sqlite');
     mkdirSync(backupDir, { recursive: true });
     vi.doMock('../sqlite.js', () => ({
       getNativeDb: () => ({
         exec: (sql: string): void => {
           const m = /^VACUUM INTO '(.*)'$/.exec(sql);
-          if (m?.[1]) writeFileSync(m[1], 'not a database');
+          if (!m?.[1]) return;
+          if (kind === 'unreadable') {
+            writeFileSync(m[1], 'not a database');
+            return;
+          }
+          // Page 1 (the schema) stays readable; the table's own page does not.
+          gateStateDb.exec(sql);
+          const bytes = readFileSync(m[1]);
+          const pageSize = bytes.readUInt16BE(16);
+          writeFileSync(m[1], bytes.fill(0xff, pageSize, 2 * pageSize));
         },
         prepare: (sql: string) => gateStateDb.prepare(sql),
       }),

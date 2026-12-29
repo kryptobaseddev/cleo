@@ -5,19 +5,29 @@
  * @task T16331
  */
 
-import { readdirSync, renameSync, writeFileSync } from 'node:fs';
+import {
+  closeSync,
+  copyFileSync,
+  openSync,
+  readdirSync,
+  renameSync,
+  writeFileSync,
+  writeSync,
+} from 'node:fs';
 import { join } from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { snapshotAfterSessionEnd } from '../../sessions/session-end-snapshot.js';
 import { createBackup } from '../../system/backup.js';
 import { checkStoreSize } from '../../system/store-size-check.js';
-import { formatBackupTimestamp } from '../backup-sidecar.js';
+import { copyVerified, formatBackupTimestamp, snapshotOpens } from '../backup-sidecar.js';
 import { forceSafetyCheckpoint } from '../data-safety-central.js';
 import {
   planMigrationSnapshot,
   writeMigrationSnapshot,
   writePreRepairSnapshot,
 } from '../pre-repair-snapshot.js';
+import { readStoreGeneration } from '../recover-malformed-db.js';
 import { getNativeDb, resetDbState } from '../sqlite.js';
 import { vacuumIntoBackup } from '../sqlite-backup.js';
 import { createTestDb, type TestDbEnv } from './test-db-helper.js';
@@ -83,6 +93,56 @@ describe('minimum age between automatic copies (T16331)', () => {
     expect((await sessionEnd())?.snapshotted).toContain('tasks');
     const fresh = automatic().find((f) => f !== old) ?? '';
     writeFileSync(join(dir, fresh), 'torn');
+    expect((await sessionEnd())?.snapshotted).toContain('tasks');
+  });
+
+  it('a young copy from another store does not count', async () => {
+    const other = await createTestDb();
+    try {
+      await snapshotAfterSessionEnd(other.tempDir, { alwaysSnapshot: true });
+      const theirs = join(other.cleoDir, 'backups', 'sqlite');
+      const [file = ''] = readdirSync(theirs).filter((f) => f.startsWith('tasks-'));
+      await sessionEnd();
+      age(HOUR + 60_000);
+      const foreign = `tasks-${formatBackupTimestamp(new Date(Date.now() - 60_000))}.db`;
+      copyFileSync(join(theirs, file), join(dir, foreign));
+      expect(copyVerified(join(dir, foreign))).toBe(true);
+      expect((await sessionEnd())?.snapshotted).toContain('tasks');
+    } finally {
+      await other.cleanup();
+    }
+  });
+
+  it('a young copy taken before an older state was restored does not count', async () => {
+    await sessionEnd();
+    age(HOUR + 60_000);
+    const db = getNativeDb(env.tempDir);
+    const before = db && readStoreGeneration(db);
+    if (!db || !before) throw new Error('store has no generation');
+    expect((await sessionEnd())?.snapshotted).toContain('tasks');
+    db.prepare('UPDATE _store_generation SET current=?, history=? WHERE id=1').run(
+      before.current,
+      JSON.stringify(before.history),
+    );
+    expect((await sessionEnd())?.snapshotted).toContain('tasks');
+  });
+
+  it('a young copy with damaged data pages does not count, though its schema reads', async () => {
+    await sessionEnd();
+    const path = join(dir, automatic()[0] ?? '');
+    expect(copyVerified(path)).toBe(true);
+    const copy = new DatabaseSync(path, { readOnly: true });
+    const { rootpage } = copy
+      .prepare("SELECT rootpage FROM sqlite_master WHERE name='tasks_schema_meta'")
+      .get() as { rootpage: number };
+    const { page_size } = copy.prepare('PRAGMA page_size').get() as { page_size: number };
+    copy.close();
+    const fd = openSync(path, 'r+');
+    writeSync(fd, Buffer.alloc(page_size, 0xff), 0, page_size, (rootpage - 1) * page_size);
+    closeSync(fd);
+
+    expect(snapshotOpens(path)).toBe(true);
+    expect(copyVerified(path)).toBe(false);
     expect((await sessionEnd())?.snapshotted).toContain('tasks');
   });
 
