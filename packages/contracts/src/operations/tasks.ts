@@ -54,9 +54,13 @@ import type {
 } from '../tasks/index.js';
 import type {
   TasksFrontierParamsInput,
+  TasksTraverseParamsInput,
   TasksTreeParamsInput,
+  TasksWorkGraphAuditParamsInput,
+  WorkGraphAuditResult,
   WorkGraphReadyFrontierResult,
   WorkGraphSubtreeSummaryResult,
+  WorkGraphTraversalResult,
   WorkGraphTreeResult,
 } from '../workgraph.js';
 import type { DocsType } from './docs.js';
@@ -2514,6 +2518,8 @@ export type TasksOps = {
   readonly show: readonly [TasksShowParams, TasksShowResult];
   readonly list: readonly [TasksListParams, TasksListResult];
   readonly find: readonly [TasksFindParams, TasksFindResult];
+  readonly traverse: readonly [TasksTraverseParamsInput, WorkGraphTraversalResult];
+  readonly 'workgraph.audit': readonly [TasksWorkGraphAuditParamsInput, WorkGraphAuditResult];
   readonly tree: readonly [TasksTreeDispatchParams, TasksTreeDispatchResult];
   readonly rollup: readonly [
     { rootId: string; expectedDirectRollup?: string },

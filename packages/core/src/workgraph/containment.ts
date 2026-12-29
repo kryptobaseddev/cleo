@@ -12,6 +12,8 @@
 import { createHash } from 'node:crypto';
 import type {
   VerificationGate,
+  WorkGraphAuditOptions,
+  WorkGraphAuditResult,
   WorkGraphContainmentAncestorsResult,
   WorkGraphContainmentChildrenResult,
   WorkGraphContainmentNode,
@@ -34,8 +36,12 @@ import type {
   WorkGraphTreeOptions,
   WorkGraphTreeResult,
 } from '@cleocode/contracts';
-import type { WorkGraphDependencyBlocker } from '@cleocode/contracts/workgraph.js';
+import {
+  validateWorkGraphHierarchy,
+  type WorkGraphDependencyBlocker,
+} from '@cleocode/contracts/workgraph.js';
 import { isReadinessDependencySatisfied } from '../tasks/dependency-check.js';
+import { SqliteWorkGraphRelationQueryService } from './relations.js';
 
 type TaskRow = {
   id: string;
@@ -462,6 +468,10 @@ LIMIT ?`;
    * rollups without trusting any derived storage column.
    */
   summarizeSubtree(options: WorkGraphSubtreeSummaryOptions): WorkGraphSubtreeSummaryResult {
+    return this.#summary(options, this.#descendants(options.rootId));
+  }
+
+  #descendants(rootId: string) {
     const sql = `WITH RECURSIVE summary_descendants(root_id, id, depth) AS (
   SELECT ? AS root_id, child.id, 1
   FROM tasks_tasks child
@@ -481,7 +491,13 @@ FROM summary_descendants
 JOIN tasks_tasks t ON t.id = summary_descendants.id
 ORDER BY sort_cursor ASC`;
 
-    const rows = this.#db.prepare(sql).all(options.rootId, options.rootId) as DescendantTaskRow[];
+    return this.#db.prepare(sql).all(rootId, rootId) as DescendantTaskRow[];
+  }
+
+  #summary(
+    options: WorkGraphSubtreeSummaryOptions,
+    rows: DescendantTaskRow[],
+  ): WorkGraphSubtreeSummaryResult {
     const direct = rollupRows(rows.filter((row) => row.depth === 1));
     const subtree = rollupRows(rows);
     const projectionMismatches = compareProjectedRollup(direct, options.expectedDirectRollup);
@@ -547,26 +563,88 @@ ORDER BY t.priority ASC, t.created_at ASC, t.id ASC, td.depends_on ASC`;
     return groupReadyFrontierRows(options, rows as Iterable<ReadyFrontierRow>);
   }
 
-  /** Traverse descendant containment from a root with cursor/limit and max depth support. */
-  traverse(options: WorkGraphTraversalOptions): WorkGraphTraversalResult {
-    if (options.direction !== 'descendants') {
-      return {
-        rootId: options.rootId,
-        direction: options.direction,
-        nodes: [],
-        edges: [],
-        pageInfo: { hasMore: false },
-      };
-    }
-
-    const tree = this.tree(options);
+  /** Keep full-scope diagnostics independent of the traversal page. Frontier pages use tasks.frontier. */
+  audit(options: WorkGraphAuditOptions): WorkGraphAuditResult {
+    const { rootId, limit, maxDepth, cursor } = options;
+    const descendants = this.#descendants(rootId);
+    const boundary = this.#db
+      .prepare(`SELECT ${TASK_COLUMNS} FROM tasks_tasks t
+      WHERE t.id = ? OR t.id = (SELECT parent_id FROM tasks_tasks WHERE id = ?)`)
+      .all(rootId, rootId) as TaskRow[];
+    // Supply the root's parent for type lookup without reporting on that out-of-scope row.
+    const scoped = new Set([rootId, ...descendants.map((row) => row.id)]);
+    const violations = validateWorkGraphHierarchy(
+      [...boundary, ...descendants].map(toNode),
+    ).violations.filter((v) => scoped.has(v.taskId));
     return {
-      rootId: options.rootId,
-      direction: options.direction,
-      nodes: tree.nodes,
-      edges: tree.edges,
-      pageInfo: tree.pageInfo,
+      rootId,
+      hierarchy: { valid: violations.length === 0, violations },
+      traversal: this.traverse({ rootId, limit, maxDepth, cursor, direction: 'descendants' }),
+      frontier: this.readyFrontier({ rootId, limit }),
+      rollup: this.#summary({ rootId }, descendants),
+      ...(options.includeRelations && {
+        relationEdges: new SqliteWorkGraphRelationQueryService(this.#db).listRelationEdges({
+          rootId,
+          includeDependencies: true,
+        }),
+      }),
     };
+  }
+
+  /** Follow containment or actual dependencies. Advisory links never extend the search. */
+  traverse(options: WorkGraphTraversalOptions): WorkGraphTraversalResult {
+    const { rootId, direction } = options;
+    const page = direction === 'descendants' ? this.tree(options) : this.#walk(options);
+    if (!options.includeRelations) return { ...page, direction };
+    const { edges } = new SqliteWorkGraphRelationQueryService(this.#db).listRelationEdges({
+      rootId,
+    });
+    const links = edges.map(({ fromId, toId, kind }) => ({ fromId, toId, kind }));
+    return { ...page, direction, edges: [...page.edges, ...links] };
+  }
+
+  #walk({ rootId, direction, limit, maxDepth, cursor }: WorkGraphTraversalOptions) {
+    const size = normalizeLimit(limit);
+    const ancestors = direction === 'ancestors';
+    const downstream = direction === 'downstream';
+    const links = ancestors
+      ? 'SELECT id AS child, parent_id AS parent FROM tasks_tasks'
+      : 'SELECT task_id AS child, depends_on AS parent FROM tasks_task_dependencies';
+    const step = this.#db.prepare(`WITH links AS (${links})
+      SELECT ${TASK_COLUMNS}, links.child, links.parent FROM links
+      JOIN tasks_tasks t ON t.id = links.${downstream ? 'child' : 'parent'}
+      WHERE links.${downstream ? 'parent' : 'child'} IN (SELECT value FROM json_each(?))
+      ORDER BY t.id, links.child, links.parent`);
+    const seen = new Set([rootId]);
+    const nodes: WorkGraphNode[] = [];
+    const edges: WorkGraphEdge[] = [];
+    let wave = [rootId];
+    let nextCursor: string | undefined;
+    for (let depth = 1; wave.length && depth <= (maxDepth ?? Infinity); depth++) {
+      const ids = JSON.stringify(wave);
+      const rows = step.iterate?.(ids) ?? step.all(ids);
+      wave = [];
+      for (const row of rows as Iterable<TaskRow & { child: string; parent: string }>) {
+        const edge = ancestors
+          ? containmentEdge(row.parent, row.child)
+          : { fromId: row.child, toId: row.parent, kind: 'depends_on' as const };
+        // Multiple prerequisites can reach the same task in this wave. Keep every discovery edge.
+        if (seen.has(row.id)) {
+          if (nodes.at(-1)?.id === row.id && wave.at(-1) === row.id) edges.push(edge);
+          continue;
+        }
+        seen.add(row.id);
+        wave.push(row.id);
+        const key = String(depth).padStart(8, '0') + ':' + row.id;
+        if (cursor && key <= cursor) continue;
+        if (nodes.length === size)
+          return { rootId, nodes, edges, pageInfo: { hasMore: true, nextCursor } };
+        nextCursor = key;
+        nodes.push(toNode(row));
+        edges.push(edge);
+      }
+    }
+    return { rootId, nodes, edges, pageInfo: { hasMore: false } };
   }
 }
 
