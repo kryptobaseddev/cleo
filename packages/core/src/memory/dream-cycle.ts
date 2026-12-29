@@ -38,6 +38,7 @@ import {
   stopOnLockLoss,
   tryAcquireDreamLock,
 } from './dream-lock.js';
+import { memoryEligibilityClause } from './eligibility.js';
 
 // ============================================================================
 // Constants (Phase 5 hardcoded defaults; config-based tuning is Phase 6+)
@@ -148,7 +149,7 @@ function countNewObservations(projectRoot: string, afterTimestamp: string): numb
     const row = db
       .prepare(
         `SELECT COUNT(*) AS cnt FROM brain_observations
-         WHERE created_at > ? AND invalid_at IS NULL AND superseded_by IS NULL`,
+         WHERE created_at > ?${memoryEligibilityClause('observations')}`,
       )
       .get(afterTimestamp) as { cnt: number } | undefined;
     return row?.cnt ?? 0;

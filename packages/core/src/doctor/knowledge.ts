@@ -6,7 +6,7 @@
  */
 
 import { createHash, randomUUID } from 'node:crypto';
-import { readFileSync, realpathSync } from 'node:fs';
+import { existsSync, readFileSync, realpathSync } from 'node:fs';
 import { isAbsolute, relative, resolve, sep } from 'node:path';
 import type { DatabaseSync } from 'node:sqlite';
 import type {
@@ -78,6 +78,32 @@ type SupersedeRepairModule = typeof SupersedeRepair;
 /** Load the supersede-repair module outside any transaction; its users are synchronous. */
 function loadSupersedeRepair(): Promise<SupersedeRepairModule> {
   return import('../memory/supersede-repair.js');
+}
+
+/** Broken observation links of the global store, or why they could not be read. */
+interface MainBrainBrokenLinks {
+  links: ReturnType<SupersedeRepairModule['scanBrokenObservationLinks']>;
+  unread?: string;
+}
+
+/** Scan the global store through a read-only snapshot; it is never created, migrated or written. */
+async function readMainBrainBrokenLinks(
+  scan: SupersedeRepairModule['scanBrokenObservationLinks'],
+): Promise<MainBrainBrokenLinks> {
+  const path = resolveDualScopeDbPath('global');
+  if (!existsSync(path)) return { links: [] };
+  try {
+    const { openCleoDbSnapshot } = await import('../store/open-cleo-db.js');
+    const snapshot = openCleoDbSnapshot(path, { readOnly: true, applyPragmas: false });
+    try {
+      return { links: scan(snapshot.db) };
+    } finally {
+      snapshot.close();
+    }
+  } catch (error) {
+    const reason = error instanceof Error ? error.message : String(error);
+    return { links: [], unread: `Global observations were not checked: ${reason}` };
+  }
 }
 
 const evidenceSchema = z.object({
@@ -2706,7 +2732,14 @@ async function assessKnowledge(
         : []),
     ];
     const emptySessionSummaries = repairModule.scanEmptySessionSummaryDuplicates(db);
-    const brokenObservationLinks = repairModule.scanBrokenObservationLinks(db);
+    const mainBrain: MainBrainBrokenLinks = repairsOnly
+      ? { links: [] }
+      : await readMainBrainBrokenLinks(repairModule.scanBrokenObservationLinks);
+    if (mainBrain.unread) partialScans.push(mainBrain.unread);
+    const brokenObservationLinks = [
+      { store: 'project', links: repairModule.scanBrokenObservationLinks(db) },
+      { store: 'global', links: mainBrain.links },
+    ].filter((entry) => entry.links.length > 0);
     const semanticReasons: string[] = [
       ...brokenLinks.map((item) => item.reason),
       ...questionableLinks.map((item) => item.reason),
@@ -2725,11 +2758,10 @@ async function assessKnowledge(
             `${observationEdges.totalCurrentObservations} current observation(s) sit on the older side of extractor-inferred supersedes edges; flagged for review and never retired automatically.`,
           ]
         : []),
-      ...(brokenObservationLinks.length
-        ? [
-            `${brokenObservationLinks.length} observation(s) are hidden as replaced, but the successor they name is themselves or missing.`,
-          ]
-        : []),
+      ...brokenObservationLinks.map(
+        ({ store, links }) =>
+          `${links.length} ${store} observation(s) are hidden as replaced, but their replacements loop or end in a missing row.`,
+      ),
     ];
     result.health.semantics = {
       status: semanticReasons.length ? 'findings' : 'unavailable',
@@ -3064,12 +3096,12 @@ async function assessKnowledge(
         recovery: null,
       });
     }
-    if (brokenObservationLinks.length > 0) {
+    for (const { store, links } of brokenObservationLinks) {
       result.health.findings.push({
-        id: `supersede-broken-observation-links:${coverage.projectId}`,
+        id: `supersede-broken-observation-links:${store === 'global' ? store : coverage.projectId}`,
         projectId: coverage.projectId,
-        affectedRecordIds: brokenObservationLinks.map((link) => link.id),
-        description: `Observations hidden as replaced, whose recorded successor is themselves or missing: ${brokenObservationLinks.map((link) => `${link.id} -> ${link.supersededBy}`).join(', ')}.`,
+        affectedRecordIds: links.map((link) => link.id),
+        description: `Observations in the ${store} store hidden as replaced, whose replacements loop or end in a missing row: ${links.map((link) => `${link.id} -> ${link.supersededBy}`).join(', ')}.`,
         evidence: [
           {
             id: 'brain_observations',
@@ -3083,7 +3115,7 @@ async function assessKnowledge(
         state: 'unresolved',
         proposedAction: null,
         verification: [
-          'Read each row with cleo memory fetch <id>; if it still holds, record it again with cleo memory observe.',
+          `Read each row with cleo memory fetch <id>; if it still holds, record it again with cleo memory observe --scope ${store}.`,
         ],
         recovery: null,
       });

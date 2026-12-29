@@ -238,10 +238,25 @@ describe('observation supersede chains (T13061)', () => {
     }
     expect((await accessor.findObservations({})).map((o) => o.id)).toEqual(['O-zebra-new']);
 
+    db.exec(`INSERT INTO brain_decisions (id, type, decision, rationale, confidence, superseded_by) VALUES
+      ('D-old', 'architecture', 'Open at nine', 'why', 'high', 'D-new'),
+      ('D-new', 'architecture', 'Open at ten', 'why', 'high', NULL)`);
     const { generateMemoryBridgeContent } = await import('../memory-bridge.js');
     const bridge = await generateMemoryBridgeContent(tempDir);
     expect(bridge).toContain('O-zebra-new');
+    expect(bridge).toContain('D-new');
+    expect(bridge).not.toContain('D-old');
     expect(bridge).not.toContain('O-zebra-old');
+
+    // A replaced row is neither promoted nor verified.
+    const { setEntryTier, verifyMemoryEntry } = await import('../public-api.js');
+    await expect(setEntryTier('O-zebra-old', 'long', 'promote')).rejects.toThrow('or replaced');
+    expect(await verifyMemoryEntry(tempDir, 'O-zebra-old')).toMatchObject({
+      success: false,
+      error: { code: 'E_NOT_FOUND' },
+    });
+    expect(await verifyMemoryEntry(tempDir, 'O-zebra-new')).toMatchObject({ success: true });
+
     const { isLatest } = await import('../temporal-supersession.js');
     expect(await isLatest(tempDir, 'O-zebra-old')).toBe(false);
     expect(await isLatest(tempDir, 'O-zebra-new')).toBe(true);

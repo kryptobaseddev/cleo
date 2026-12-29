@@ -18,6 +18,7 @@ import type { DatabaseSync, SQLOutputValue } from 'node:sqlite';
 import type { ResumeBoard } from '@cleocode/contracts';
 import { ExitCode } from '@cleocode/contracts/exit-codes.js';
 import { CleoError } from '../errors.js';
+import { memoryEligibilityClause } from './eligibility.js';
 
 /** Longest one-line rule a lesson title may hold. */
 export const LESSON_RULE_MAX = 200;
@@ -59,7 +60,7 @@ export function lessonRuleError(title: string | undefined): string | null {
 }
 
 const CURRENT_LESSONS = `FROM main.brain_observations
-  WHERE type = 'lesson' AND invalid_at IS NULL AND superseded_by IS NULL
+  WHERE type = 'lesson'${memoryEligibilityClause('observations')}
   ORDER BY created_at DESC, id DESC LIMIT ?`;
 
 /**

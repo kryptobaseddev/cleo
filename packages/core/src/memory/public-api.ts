@@ -1037,7 +1037,9 @@ export async function setEntryTier(
   for (const tbl of BRAIN_TABLES) {
     try {
       const row = db
-        .prepare(`SELECT id, memory_tier FROM ${tbl} WHERE id = ? AND invalid_at IS NULL LIMIT 1`)
+        .prepare(
+          `SELECT id, memory_tier FROM ${tbl} WHERE id = ?${memoryEligibilityClause(tbl)} LIMIT 1`,
+        )
         .get(id) as { id: string; memory_tier: string } | undefined;
 
       if (!row) continue;
@@ -1084,7 +1086,7 @@ export async function setEntryTier(
     }
   }
 
-  throw new Error(`Entry '${id}' not found in any brain table (or is invalidated)`);
+  throw new Error(`Entry '${id}' not found in any brain table (or is invalidated or replaced)`);
 }
 
 // ---------------------------------------------------------------------------
@@ -1113,7 +1115,7 @@ export interface VerifyMemoryEntryResult {
  *
  * @param projectRoot - Project holding the entry.
  * @param id - Entry id.
- * @returns What was verified, `E_NOT_FOUND` for an unknown or invalidated entry,
+ * @returns What was verified, `E_NOT_FOUND` for an unknown, invalidated or replaced entry,
  *   or `E_DB_UNAVAILABLE`.
  * @throws Error when the store refuses the read or the update, for example when it is locked.
  * @example
@@ -1137,7 +1139,7 @@ export async function verifyMemoryEntry(
       const observation = table === 'brain_observations';
       const row = db
         .prepare(
-          `SELECT id, verified${observation ? ', narrative' : ''} FROM ${table} WHERE id = ? AND invalid_at IS NULL LIMIT 1`,
+          `SELECT id, verified${observation ? ', narrative' : ''} FROM ${table} WHERE id = ?${memoryEligibilityClause(table)} LIMIT 1`,
         )
         .get(id) as { id: string; verified: number; narrative?: string | null } | undefined;
       if (!row) continue;
@@ -1178,7 +1180,7 @@ export async function verifyMemoryEntry(
   // @sync-invariant none:input-shape an unknown entry is refused; nothing is written
   return engineError(
     'E_NOT_FOUND',
-    `Entry '${id}' not found in any brain table (or is invalidated)`,
+    `Entry '${id}' not found in any brain table (or is invalidated or replaced)`,
     { exitCode: ExitCode.NOT_FOUND },
   );
 }

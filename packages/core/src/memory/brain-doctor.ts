@@ -30,6 +30,7 @@
 
 import type { KnowledgeDiagnostic } from '@cleocode/contracts';
 import { getBrainDb, getBrainNativeDb } from '../store/memory-sqlite.js';
+import { memoryEligibilityClause } from './eligibility.js';
 
 // ============================================================================
 // Types
@@ -471,7 +472,7 @@ function computeAutoExtractHealth(db: unknown): AutoExtractHealth | undefined {
   try {
     const obsRow = nativeDb
       .prepare(
-        `SELECT COUNT(*) AS cnt FROM brain_observations WHERE invalid_at IS NULL AND superseded_by IS NULL`,
+        `SELECT COUNT(*) AS cnt FROM brain_observations WHERE 1=1${memoryEligibilityClause('observations')}`,
       )
       .get() as { cnt: number } | undefined;
     const observationCount = obsRow?.cnt ?? 0;
@@ -542,7 +543,7 @@ function computeProvenanceDistribution(db: unknown): ProvenanceDistribution | un
   try {
     const totalRow = nativeDb
       .prepare(
-        `SELECT COUNT(*) AS cnt FROM brain_observations WHERE invalid_at IS NULL AND superseded_by IS NULL`,
+        `SELECT COUNT(*) AS cnt FROM brain_observations WHERE 1=1${memoryEligibilityClause('observations')}`,
       )
       .get() as { cnt: number } | undefined;
     const total = totalRow?.cnt ?? 0;
@@ -552,7 +553,7 @@ function computeProvenanceDistribution(db: unknown): ProvenanceDistribution | un
       const rows = nativeDb
         .prepare(
           `SELECT COALESCE(origin, '__null__') AS origin_val, COUNT(*) AS cnt
-           FROM brain_observations WHERE invalid_at IS NULL AND superseded_by IS NULL
+           FROM brain_observations WHERE 1=1${memoryEligibilityClause('observations')}
            GROUP BY origin_val`,
         )
         .all() as Array<{ origin_val: string; cnt: number }>;
@@ -567,7 +568,7 @@ function computeProvenanceDistribution(db: unknown): ProvenanceDistribution | un
     try {
       const vRow = nativeDb
         .prepare(
-          `SELECT COUNT(*) AS cnt FROM brain_observations WHERE invalid_at IS NULL AND superseded_by IS NULL AND validated_at IS NOT NULL`,
+          `SELECT COUNT(*) AS cnt FROM brain_observations WHERE 1=1${memoryEligibilityClause('observations')} AND validated_at IS NOT NULL`,
         )
         .get() as { cnt: number } | undefined;
       verifiedCount = vRow?.cnt ?? 0;
@@ -579,7 +580,7 @@ function computeProvenanceDistribution(db: unknown): ProvenanceDistribution | un
     try {
       const dRow = nativeDb
         .prepare(
-          `SELECT COUNT(*) AS cnt FROM brain_observations WHERE invalid_at IS NULL AND superseded_by IS NULL AND provenance_chain IS NOT NULL`,
+          `SELECT COUNT(*) AS cnt FROM brain_observations WHERE 1=1${memoryEligibilityClause('observations')} AND provenance_chain IS NOT NULL`,
         )
         .get() as { cnt: number } | undefined;
       derivedCount = dRow?.cnt ?? 0;

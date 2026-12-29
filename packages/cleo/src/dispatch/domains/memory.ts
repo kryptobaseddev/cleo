@@ -1387,6 +1387,7 @@ export class MemoryHandler implements DomainHandler {
               verified: number;
             }
 
+            const { memoryEligibilityClause } = await import('@cleocode/core/memory/eligibility');
             let foundTable = '';
             let typedRow: TypedRow | undefined;
 
@@ -1396,7 +1397,7 @@ export class MemoryHandler implements DomainHandler {
                   .prepare(
                     `SELECT id, citation_count, quality_score, memory_tier, tier_promoted_at, verified
                      FROM ${t.name}
-                     WHERE id = ? AND invalid_at IS NULL
+                     WHERE id = ?${memoryEligibilityClause(t.name)}
                      LIMIT 1`,
                   )
                   .get(entryId) as TypedRow | undefined;
@@ -1416,7 +1417,7 @@ export class MemoryHandler implements DomainHandler {
                 'memory',
                 operation,
                 'E_NOT_FOUND',
-                `Entry '${entryId}' not found in any brain table (or is invalidated)`,
+                `Entry '${entryId}' not found in any brain table (or is invalidated or replaced)`,
                 startTime,
               );
             }

@@ -479,8 +479,7 @@ export async function runTierPromotion(projectRoot: string): Promise<PromotionRe
         nativeDb.prepare(`
           SELECT id, citation_count, quality_score, verified
           FROM ${table}
-          WHERE memory_tier = 'short'
-            AND invalid_at IS NULL
+          WHERE memory_tier = 'short'${memoryEligibilityClause(kind)}
             AND ${dateCol} < ?${notAuto}
             AND (
               citation_count >= 3
@@ -527,8 +526,7 @@ export async function runTierPromotion(projectRoot: string): Promise<PromotionRe
         nativeDb.prepare(`
           SELECT id, citation_count, quality_score, verified
           FROM ${table}
-          WHERE memory_tier = 'medium'
-            AND invalid_at IS NULL
+          WHERE memory_tier = 'medium'${memoryEligibilityClause(kind)}
             AND ${dateCol} < ?${notAuto}
             AND (citation_count >= 5 OR verified = 1)
         `),

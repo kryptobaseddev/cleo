@@ -26,6 +26,7 @@
  * @wave 1D
  */
 
+import { memoryEligibilityClause } from '@cleocode/core/memory/eligibility.js';
 import { derivedStatusSqlAt } from '@cleocode/core/store/task-claim';
 import { json } from '@sveltejs/kit';
 import { getBrainDb, getTasksDb } from '$lib/server/db/connections.js';
@@ -137,9 +138,7 @@ export const GET: RequestHandler = ({ locals, url }) => {
                 `SELECT id, decision, rationale
                  FROM brain_decisions
                  WHERE context_task_id = ?
-                   AND invalid_at IS NULL
-                   AND superseded_by IS NULL
-                   AND confirmation_state != 'superseded'
+                   ${memoryEligibilityClause('decisions')}
                  ORDER BY created_at DESC
                  LIMIT 5`,
               )
