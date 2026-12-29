@@ -1,0 +1,257 @@
+/**
+ * Keep the history of a signed-out device readable (T16325).
+ *
+ * A revoked key counts only up to the pins of a signed revocation record (cleo-nexus
+ * docs/security/e2e-keys.md, "Revocation"). Without one, a new device refuses everything the lost
+ * laptop wrote. This module writes that record: it verifies the revoked keys' history over every
+ * stream of the account, asks, certifies this device and signs the pins it verified.
+ *
+ * All or nothing: pins only ever narrow, so a record that misses a stream, or stops short in one,
+ * would lock that history out for good. When a stream cannot be verified to its end, nothing is written.
+ *
+ * @task T16325
+ * @epic T12322
+ */
+
+import type { Checkpoint, RevocationPins } from '@cleocode/contracts/cloud';
+import { ListCheckpointsResult } from '@cleocode/contracts/cloud';
+import { z } from 'zod';
+import { cursorFromCheckpoint, initialPullCursor, Journal, revocationPins } from './journal.js';
+import { createDeviceRevocation, signerKeys, type TrustedSigners } from './keys.js';
+import { NexusAccountError } from './nexus-auth.js';
+import { listNexusCloudDevices, listNexusCloudProjects } from './nexus-cloud.js';
+import {
+  connectNexusVault,
+  type NexusAccountKey,
+  type NexusVaultConnection,
+  type NexusVaultOptions,
+  nexusHomeDataKey,
+  nexusProjectDataKey,
+  unlockNexusAccountKey,
+} from './nexus-vault-keys.js';
+import { homeStream, projectStream } from './streams.js';
+
+/** The flag that stands for the answer "yes" where no person can be asked. */
+export const ACCEPT_SIGNED_OUT_FLAG = '--accept-signed-out-devices';
+
+/** One signed-out key whose history this device verified. */
+export interface SignedOutHistory {
+  readonly deviceId: string;
+  /** The device's name, or `null` when the server does not tell it. */
+  readonly name: string | null;
+  /** Last time the server saw the device, or `null`. */
+  readonly lastSeenAt: string | null;
+  /** Streams (the home store and projects) it wrote to. */
+  readonly streams: readonly string[];
+}
+
+/** Asks the person whether to accept the history; resolves `true` only on a yes. */
+export type ConfirmSignedOutHistory = (found: readonly SignedOutHistory[]) => Promise<boolean>;
+
+interface VerifiedStream {
+  readonly streamId: string;
+  readonly cursor: ReturnType<typeof initialPullCursor>;
+  readonly checkpoints: readonly Checkpoint[];
+}
+
+/** The certified keys without a record: revoked, or replaced by a newer key of the same device. */
+function pendingKeys(signers: TrustedSigners): { deviceId: string; publicKey: Uint8Array }[] {
+  return [...signers.keys()].flatMap((deviceId) =>
+    signerKeys(signers, deviceId)
+      .filter((k) => k.pending === true)
+      .map((k) => ({ deviceId, publicKey: k.publicKey })),
+  );
+}
+
+/** Whether `signers`, read with `includePending`, holds a key whose history nobody accepted yet. */
+export const hasPendingKeys = (signers: TrustedSigners): boolean => pendingKeys(signers).length > 0;
+
+/** Verify a stream from its newest trusted checkpoint to its head. Throws when any part does not verify. */
+async function verifyStream(
+  conn: NexusVaultConnection,
+  streamId: string,
+  key: Buffer,
+  signers: TrustedSigners,
+): Promise<VerifiedStream> {
+  const journal = new Journal({
+    http: conn.http,
+    streamId,
+    // Reads only: this device has no replica on most of these streams.
+    replicaId: '00000000-0000-7000-8000-000000000000',
+    deviceId: conn.deviceId,
+    signing: conn.keys.signing,
+    key,
+    fetch: conn.blobFetch,
+  });
+  const listed = await conn.find(
+    `/v1/streams/${encodeURIComponent(streamId)}/checkpoints`,
+    ListCheckpointsResult,
+  );
+  // A checkpoint that does not verify is worth nothing to anyone; the walk to the head below decides.
+  const checkpoints = (listed?.checkpoints ?? []).filter((cp) => {
+    try {
+      journal.verifyCheckpoint(cp, signers);
+      return true;
+    } catch {
+      return false;
+    }
+  });
+  const newest = checkpoints.reduce<Checkpoint | null>(
+    (best, cp) => (best === null || cp.coversSeq > best.coversSeq ? cp : best),
+    null,
+  );
+  let cursor = newest ? cursorFromCheckpoint(newest) : initialPullCursor();
+  // A stream nobody wrote to yet has no checkpoint and no segments; the first page says so.
+  if (listed === null) return { streamId, cursor, checkpoints };
+  for (;;) {
+    const page = await journal.pull(cursor, signers);
+    cursor = page.cursor;
+    if (page.segments.length === 0 || cursor.after >= page.head)
+      return { streamId, cursor, checkpoints };
+  }
+}
+
+const refusal = (message: string, fix: string) =>
+  new NexusAccountError('E_NEXUS_SIGNED_OUT_HISTORY', message, fix);
+
+/** Every stream of the account with its key. A list the server cut short is a refusal, not a guess. */
+async function accountStreams(
+  conn: NexusVaultConnection,
+  masterKey: Buffer,
+  opts: NexusVaultOptions,
+): Promise<{ streamId: string; key: Buffer }[]> {
+  const listed = await listNexusCloudProjects({ ...opts, apiUrl: conn.apiUrl });
+  const { truncated, projectsTruncated, pageLimitReached } = listed.paging;
+  if (truncated || projectsTruncated || pageLimitReached) {
+    throw refusal(
+      'the list of your projects is incomplete, so the history of the signed-out device cannot be checked in all of them; nothing was changed',
+      'run the command again; if it stays like this, report it',
+    );
+  }
+  const streams = [{ streamId: homeStream(conn.userId), key: nexusHomeDataKey(masterKey) }];
+  for (const { projectId } of listed.projects) {
+    const key = await nexusProjectDataKey(conn, masterKey, projectId, false);
+    // Without a key of this account no device of this account ever wrote there.
+    if (key !== null) streams.push({ streamId: projectStream(projectId), key });
+  }
+  return streams;
+}
+
+/**
+ * Accept the history of this account's signed-out devices, after a yes.
+ *
+ * Order: verify everything, show, ask, certify this device, write the records. A "no", or a stream that
+ * does not verify, leaves the account as it was. A failed write can be repeated: a record that was
+ * written is no longer pending, and the same record again changes nothing.
+ *
+ * @param conn - A vault connection.
+ * @param account - The account key, read with `includePending`. Its signers never leave this function's checks.
+ * @param opts - `confirm` asks the person; without it nothing is accepted. `streamId` limits the question
+ *   to devices that wrote to that stream (the pins still cover every stream).
+ * @returns The devices whose history was accepted; empty when there was nothing to accept.
+ * @throws {NexusAccountError} `E_NEXUS_SIGNED_OUT_HISTORY` when nobody could be asked, the answer was no,
+ *   or a stream could not be verified.
+ */
+export async function acceptSignedOutHistory(
+  conn: NexusVaultConnection,
+  account: NexusAccountKey,
+  opts: NexusVaultOptions & { confirm?: ConfirmSignedOutHistory; streamId?: string } = {},
+): Promise<readonly SignedOutHistory[]> {
+  const { confirm, streamId: only, ...cloud } = opts;
+  const pending = pendingKeys(account.signers);
+  if (pending.length === 0) return [];
+
+  const streams = await accountStreams(conn, account.masterKey, cloud);
+  const verified: VerifiedStream[] = [];
+  for (const { streamId, key } of streams) {
+    try {
+      verified.push(await verifyStream(conn, streamId, key, account.signers));
+    } catch (err) {
+      throw refusal(
+        `the history of a signed-out device could not be checked in ${streamId}: ${err instanceof Error ? err.message : String(err)}; nothing was changed`,
+        'run the command again; if it fails the same way, report the message: accepting a part would lock out the rest for good',
+      );
+    }
+  }
+
+  const wrote = pending
+    .map((key) => ({ ...key, pins: revocationPins(key.deviceId, verified) }))
+    .filter(
+      ({ pins }) => Object.keys(pins.replicas).length + Object.keys(pins.checkpoints).length > 0,
+    );
+  const streamsOf = (deviceId: string) =>
+    verified
+      .filter(
+        (s) =>
+          s.checkpoints.some((cp) => cp.deviceId === deviceId) ||
+          Object.values(s.cursor.replicas).some((r) => r.deviceId === deviceId),
+      )
+      .map((s) => s.streamId);
+  if (only !== undefined && !wrote.some((k) => streamsOf(k.deviceId).includes(only))) return [];
+  if (wrote.length === 0) return [];
+
+  const devices = new Map(
+    (await listNexusCloudDevices({ ...cloud, apiUrl: conn.apiUrl, state: 'all' })).devices.map(
+      (d) => [d.deviceId, d],
+    ),
+  );
+  const found = [...new Set(wrote.map((k) => k.deviceId))].map((deviceId) => ({
+    deviceId,
+    name: devices.get(deviceId)?.name ?? null,
+    lastSeenAt: devices.get(deviceId)?.lastSeenAt ?? null,
+    streams: streamsOf(deviceId),
+  }));
+  const names = found.map((d) => d.name ?? d.deviceId).join(', ');
+  if (confirm === undefined) {
+    throw refusal(
+      `this backup was written by a device that is signed out (${names}), and nobody confirmed yet that its history is yours`,
+      `run the command in a terminal to be asked, or add ${ACCEPT_SIGNED_OUT_FLAG} if you know the device`,
+    );
+  }
+  if (!(await confirm(found))) {
+    throw refusal(
+      `the history of ${names} was not accepted; nothing was changed`,
+      'run the command again when you know the device',
+    );
+  }
+
+  // Only a certified, live device may set pins, so this device is certified first.
+  await unlockNexusAccountKey(conn);
+  for (const { deviceId, publicKey, pins } of wrote)
+    await writeRecord(conn, deviceId, publicKey, pins);
+  return found;
+}
+
+/**
+ * `cleo cloud devices --accept-signed-out-devices`: the same for a machine that already holds the data and
+ * stopped at a signed-out device's changes.
+ *
+ * @param opts - Connection options and `confirm`.
+ * @returns The devices whose history was accepted.
+ */
+export async function acceptSignedOutDevices(
+  opts: NexusVaultOptions & { confirm?: ConfirmSignedOutHistory } = {},
+): Promise<readonly SignedOutHistory[]> {
+  const conn = await connectNexusVault(opts);
+  const account = await unlockNexusAccountKey(conn, { readOnly: true, includePending: true });
+  return acceptSignedOutHistory(conn, account, opts);
+}
+
+async function writeRecord(
+  conn: NexusVaultConnection,
+  deviceId: string,
+  signingPublicKey: Uint8Array,
+  pins: RevocationPins,
+): Promise<void> {
+  await conn.call(
+    'POST',
+    `/v1/devices/${encodeURIComponent(deviceId)}/revocations`,
+    z.looseObject({}),
+    createDeviceRevocation({
+      userId: conn.userId,
+      revoked: { deviceId, signingPublicKey },
+      pins,
+      signer: { deviceId: conn.deviceId, signing: conn.keys.signing },
+    }),
+  );
+}

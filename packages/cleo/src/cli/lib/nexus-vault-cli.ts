@@ -35,6 +35,7 @@ import type { SyncDisableResult } from '@cleocode/core/cloud/nexus-sync-switch.j
 import { shellQuote } from '@cleocode/core/lib/shell-quote';
 import { failNexus, nexusApiUrlArg } from './nexus-account-cli.js';
 import { runCloudRead, stringArg } from './nexus-cloud-cli.js';
+import { confirmSignedOut } from './signed-out-cli.js';
 import { terminalSafe } from './terminal-safe.js';
 
 /** Parsed citty args. */
@@ -274,6 +275,7 @@ async function runCloudRestoreLike(
         ...common(args, operation),
         mode,
         force: args['force'] === true,
+        confirmSignedOut: confirmSignedOut(args['accept-signed-out-devices'] === true),
         ...(mode === 'restore' && checkpointId !== undefined ? { checkpointId } : {}),
         ...(mode === 'restore' && projectId !== undefined ? { projectId } : {}),
         ...(mode === 'restore' && into !== undefined ? { into } : {}),

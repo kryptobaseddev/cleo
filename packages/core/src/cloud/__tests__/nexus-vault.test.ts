@@ -44,6 +44,7 @@ import {
   AppendSegmentRequest,
   type Checkpoint,
   type DeviceCertificateRecord,
+  type DeviceRevocation,
   Manifest,
   type ReplicaHeads,
   type Segment,
@@ -129,7 +130,13 @@ import {
   replicasHash,
   segmentMetaHash,
 } from '../journal.js';
-import { isSendableWrap, masterKeyVerifier, unwrapProjectKey, wrapProjectKey } from '../keys.js';
+import {
+  createDeviceGrant,
+  isSendableWrap,
+  masterKeyVerifier,
+  unwrapProjectKey,
+  wrapProjectKey,
+} from '../keys.js';
 import {
   checkManifestV3,
   type DeclaredTxn,
@@ -180,9 +187,12 @@ import {
 } from '../nexus-vault-keys.js';
 import { NexusVaultState } from '../nexus-vault-state.js';
 import { registerProject } from '../projects.js';
+import { acceptSignedOutDevices, type SignedOutHistory } from '../revoked-history.js';
 import {
   checkpointSigningMessage,
+  deviceRevocationMessage,
   replicasCanonical,
+  revocationPinsCanonical,
   segmentSigningMessage,
   segmentSigningVersion,
 } from '../signing.js';
@@ -372,6 +382,8 @@ function json(status: number, body: object): Response {
 class FakeNexus {
   devices = new Map<string, FakeDevice>();
   certificates: DeviceCertificateRecord[] = [];
+  /** Signed revocation records, every one kept (T16325). */
+  revocations: DeviceRevocation[] = [];
   escrow: { mk: Buffer; keyVersion: number; verifier: string; updatedAt: string } | null = null;
   /** `false` plays a server older than account key escrow (cleo-nexus T082): no escrow routes (T13049). */
   escrowRoutes = true;
@@ -839,7 +851,37 @@ class FakeNexus {
       });
     }
     if (route === 'GET /v1/devices/trust') {
-      return this.ok({ certificates: this.certificates, revocations: [] });
+      return this.ok({ certificates: this.certificates, revocations: this.revocations });
+    }
+    m = route.match(/^POST \/v1\/devices\/([^/]+)\/revocations$/);
+    if (m) {
+      const deviceId = decodeURIComponent(m[1] ?? '');
+      const r = body as Omit<DeviceRevocation, 'deviceId'>;
+      if (r.signerDeviceId !== dev.deviceId) throw new ApiFail(403, 'E_FORBIDDEN');
+      const known = this.certificates.some(
+        (c) => c.deviceId === deviceId && c.signingPublicKey === r.signingPublicKey,
+      );
+      if (!known) throw new ApiFail(404, 'E_NOT_FOUND');
+      const message = deviceRevocationMessage({
+        userId: USER,
+        revokedDeviceId: deviceId,
+        revokedSigningPublicKeyHex: Buffer.from(r.signingPublicKey, 'base64').toString('hex'),
+        pinsHash: sha256Hex(Buffer.from(revocationPinsCanonical(r.pins), 'utf8')),
+        signerDeviceId: dev.deviceId,
+      });
+      if (
+        !verifyEd25519(
+          Buffer.from(dev.signingPublicKey, 'base64'),
+          message,
+          Buffer.from(r.signature, 'base64'),
+        )
+      ) {
+        throw new ApiFail(403, 'E_FORBIDDEN');
+      }
+      if (!this.revocations.some((x) => x.signature === r.signature)) {
+        this.revocations.push({ deviceId, ...r });
+      }
+      return this.ok({ deviceId, signingPublicKey: r.signingPublicKey });
     }
     m = route.match(/^PUT \/v1\/devices\/([^/]+)\/key$/);
     if (m) {
@@ -8990,5 +9032,241 @@ describe('the server retirements a receiver confirms a retire by (T13366)', () =
       warnings: [],
     };
     expect(await confirmableRetirements(project, 'project')).toBeUndefined();
+  });
+});
+
+describe('history of a signed-out device (T16325)', () => {
+  const yes = async () => true;
+  /** The account signs the device out: its key stays certified, but is no longer live. */
+  function signOut(m: Machine): void {
+    fake.certificates = fake.certificates.map((c) =>
+      c.deviceId === m.deviceId ? { ...c, live: false } : c,
+    );
+  }
+  const restoreB = (b: Machine, extra: Record<string, unknown> = {}) =>
+    on(b, () =>
+      restoreNexusVault(
+        vopts(b, {
+          mode: 'restore',
+          projectId: REMOTE_PROJECT,
+          into: b.root,
+          relink: async () => {
+            link(b);
+            return [];
+          },
+          ...extra,
+        }),
+      ),
+    );
+  /** What B could have changed on the account. */
+  const account = () => structuredClone({ c: fake.certificates, r: fake.revocations });
+  async function tail(m: Machine, replicaSeq: number): Promise<void> {
+    const hlc = `${String(Date.now()).padStart(13, '0')}-000000-${m.replicaId}`;
+    const escrow = fake.escrow;
+    const wrap = fake.projectKeys.get(REMOTE_PROJECT)?.[0];
+    if (!escrow || !wrap) throw new Error('fixture: no keys');
+    await new Journal({
+      http: new Http({ baseUrl: API, token: m.token, deviceId: m.deviceId, fetch: fake.fetch }),
+      streamId: STREAM,
+      replicaId: m.replicaId,
+      deviceId: m.deviceId,
+      signing: m.keys.signing,
+      key: unwrapProjectKey(escrow.mk, wrap.wrappedProjectKey, REMOTE_PROJECT, wrap.keyVersion),
+      fetch: fake.fetch,
+    }).push(replicaSeq, Buffer.from('{"tail":true}'), {
+      opCount: 1,
+      hlcMin: hlc,
+      hlcMax: hlc,
+      deltas: { tasks_tasks: { created: 1, deleted: 0 } },
+      schemaVersion: SYNC_SCHEMA_VERSION,
+    });
+  }
+  const lastSeq = (m: Machine) =>
+    fake
+      .stream(STREAM)
+      .segments.filter((x) => x.replicaId === m.replicaId)
+      .at(-1)?.replicaSeq ?? -1;
+
+  it('the only device is signed out: after a yes a new device restores everything and writes the pins it verified', async () => {
+    const { a, b } = await twoMachines();
+    await on(a, () => pushNexusVault(vopts(a)));
+    await tail(a, lastSeq(a) + 1);
+    signOut(a);
+    const asked: SignedOutHistory[][] = [];
+    const result = await restoreB(b, {
+      confirmSignedOut: async (found: SignedOutHistory[]) => {
+        asked.push(found);
+        // Asked before anything is written.
+        expect(account().r).toEqual([]);
+        expect(fake.certificates.map((c) => c.deviceId)).toEqual([DEVICE_A]);
+        return true;
+      },
+    });
+    expect(result.status).toBe('restored');
+    expect(taskCount(b)).toBe(taskCount(a));
+    expect(asked).toEqual([
+      [expect.objectContaining({ deviceId: DEVICE_A, name: 'a-laptop', streams: [STREAM] })],
+    ]);
+    expect(fake.revocations.map((r) => [r.deviceId, r.signerDeviceId, r.pins])).toEqual([
+      [
+        DEVICE_A,
+        DEVICE_B,
+        {
+          replicas: { [REPLICA_A]: lastSeq(a) },
+          checkpoints: { [STREAM]: fake.stream(STREAM).checkpoints.at(-1)?.coversSeq },
+        },
+      ],
+    ]);
+    // Asked once: the record answers from now on.
+    await restoreB(b, { force: true, confirmSignedOut: () => Promise.reject(new Error('asked')) });
+  });
+
+  it('a no, and nobody to ask, leave the account and the target as they were', async () => {
+    const { a, b } = await twoMachines();
+    await on(a, () => pushNexusVault(vopts(a)));
+    signOut(a);
+    const before = account();
+    const no = await failure(restoreB(b, { confirmSignedOut: async () => false }));
+    expect(no.code).toBe('E_NEXUS_SIGNED_OUT_HISTORY');
+    const nobody = await failure(restoreB(b));
+    expect(nobody.code).toBe('E_NEXUS_SIGNED_OUT_HISTORY');
+    expect(nobody.message).toContain('a-laptop');
+    expect(nobody.fix).toContain('--accept-signed-out-devices');
+    expect(account()).toEqual(before);
+    expect(fs.existsSync(path.join(b.root, '.cleo', 'cleo.db'))).toBe(false);
+  });
+
+  it('what the key signs past its pins stays refused, and a withheld record does not widen them', async () => {
+    const { a, b } = await twoMachines();
+    await on(a, () => pushNexusVault(vopts(a)));
+    signOut(a);
+    await restoreB(b, { confirmSignedOut: yes });
+    const pinned = lastSeq(a);
+    await tail(a, pinned + 1);
+    const key = async () =>
+      on(b, async () =>
+        unlockNexusAccountKey(await connectNexusVault(vopts(b)), { readOnly: true }),
+      );
+    const pull = async () => {
+      const k = await key();
+      const wrap = fake.projectKeys.get(REMOTE_PROJECT)?.[0];
+      return new Journal({
+        http: new Http({ baseUrl: API, token: b.token, deviceId: b.deviceId, fetch: fake.fetch }),
+        streamId: STREAM,
+        replicaId: b.replicaId,
+        deviceId: b.deviceId,
+        signing: b.keys.signing,
+        key: unwrapProjectKey(k.masterKey, wrap?.wrappedProjectKey ?? '', REMOTE_PROJECT, 1),
+        fetch: fake.fetch,
+      }).pull({ after: 0, knowsAllReplicas: true, replicas: {} }, k.signers);
+    };
+    await expect(pull()).rejects.toThrow(/past its pin/);
+    fake.revocations = [];
+    fake.certificates = fake.certificates.map((c) => ({ ...c, live: true }));
+    await expect(pull()).rejects.toThrow(/past its pin/);
+  });
+
+  it('several signed-out devices, and a replaced key of a device that is still signed in, are accepted together', async () => {
+    const { a, b } = await twoMachines();
+    const c = await machine('c', DEVICE_C, REPLICA_C);
+    fake.replicas.get(REMOTE_PROJECT)?.set(REPLICA_C, DEVICE_C);
+    await on(a, () => pushNexusVault(vopts(a)));
+    await on(c, async () => unlockNexusAccountKey(await connectNexusVault(vopts(c))));
+    await tail(c, 0);
+    signOut(a);
+    signOut(c);
+    // C signed in again with new keys: the old certificate stays, a new live one joins it.
+    const signing = generateEd25519();
+    const encryption = generateX25519();
+    const escrow = fake.escrow;
+    if (!escrow) throw new Error('fixture: no escrow');
+    const grant = createDeviceGrant({
+      masterKey: escrow.mk,
+      userId: USER,
+      keyVersion: escrow.keyVersion,
+      recipient: {
+        deviceId: DEVICE_C,
+        encryptionPublicKey: encryption.publicKey,
+        signingPublicKey: signing.publicKey,
+      },
+      signer: { deviceId: DEVICE_C, signing },
+    });
+    fake.certificates.push({
+      deviceId: DEVICE_C,
+      encryptionPublicKey: b64(encryption.publicKey),
+      signingPublicKey: b64(signing.publicKey),
+      keyVersion: escrow.keyVersion,
+      certificate: grant.certificate,
+      live: true,
+    });
+    const result = await restoreB(b, { confirmSignedOut: yes });
+    expect(result.status).toBe('restored');
+    expect(fake.revocations.map((r) => r.deviceId).sort()).toEqual([DEVICE_A, DEVICE_C]);
+    expect(fake.revocations.find((r) => r.deviceId === DEVICE_C)?.signingPublicKey).toBe(
+      b64(c.keys.signing.publicKey),
+    );
+  });
+
+  it('a stream that does not verify to its end stops everything before the question', async () => {
+    const { a, b } = await twoMachines();
+    await on(a, () => pushNexusVault(vopts(a)));
+    await tail(a, lastSeq(a) + 1);
+    signOut(a);
+    const last = fake.stream(STREAM).segments.at(-1);
+    if (!last) throw new Error('fixture: no segment');
+    last.signature = b64(Buffer.alloc(64, 1));
+    const before = account();
+    const err = await failure(
+      restoreB(b, { confirmSignedOut: () => Promise.reject(new Error('asked')) }),
+    );
+    expect(err.code).toBe('E_NEXUS_SIGNED_OUT_HISTORY');
+    expect(err.message).toContain('invalid signature');
+    expect(account()).toEqual(before);
+  });
+
+  it('a certificate the account key did not make is never pinned', async () => {
+    const { a, b } = await twoMachines();
+    await on(a, () => pushNexusVault(vopts(a)));
+    fake.certificates = fake.certificates.map((c) => ({
+      ...c,
+      live: false,
+      certificate: b64(Buffer.alloc(32, 7)),
+    }));
+    const err = await restoreB(b, { confirmSignedOut: yes }).then(
+      () => null,
+      (e: Error) => e,
+    );
+    expect(err?.message).toContain('unknown device');
+    expect(fake.revocations).toEqual([]);
+  });
+
+  it('a record that could not be written is written on the next run', async () => {
+    const { a, b } = await twoMachines();
+    await on(a, () => pushNexusVault(vopts(a)));
+    signOut(a);
+    let broken = true;
+    const flaky: FetchLike = async (input, init) => {
+      if (broken && new URL(input).pathname.endsWith('/revocations')) {
+        throw new TypeError('network down');
+      }
+      return fake.fetch(input, init);
+    };
+    await expect(restoreB(b, { confirmSignedOut: yes, fetch: flaky })).rejects.toThrow();
+    expect(fake.revocations).toEqual([]);
+    broken = false;
+    const again = await restoreB(b, { confirmSignedOut: yes, fetch: flaky });
+    expect(again.status).toBe('restored');
+    expect(fake.revocations).toHaveLength(1);
+  });
+
+  it('a machine that already holds the data accepts the device without a restore', async () => {
+    const { a, b } = await twoMachines();
+    await on(a, () => pushNexusVault(vopts(a)));
+    await restoreOntoB(b);
+    signOut(a);
+    const accepted = await on(b, () => acceptSignedOutDevices({ ...vopts(b), confirm: yes }));
+    expect(accepted.map((d) => d.deviceId)).toEqual([DEVICE_A]);
+    expect(await on(b, () => acceptSignedOutDevices({ ...vopts(b), confirm: yes }))).toEqual([]);
+    expect((await on(b, () => verifyNexusVault(vopts(b)))).verdict).toBe('match');
   });
 });

@@ -57,6 +57,7 @@ import { createHash, randomUUID } from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import type { DatabaseSync } from 'node:sqlite';
+import { isDeepStrictEqual } from 'node:util';
 import type {
   CloudLeaseReleaseResult,
   CloudPushResult,
@@ -230,6 +231,11 @@ import {
 } from './nexus-vault-keys.js';
 import type { VaultStreamState } from './nexus-vault-state.js';
 import { completeOwedRebinds } from './replica-rebind.js';
+import {
+  acceptSignedOutHistory,
+  type ConfirmSignedOutHistory,
+  hasPendingKeys,
+} from './revoked-history.js';
 import { homeStream, projectStream } from './streams.js';
 
 /** Default lease length of a push: long enough for a large upload, short enough to hand off. */
@@ -2728,7 +2734,11 @@ async function withCompletedRebind(session: StreamSession): Promise<StreamSessio
 }
 
 /** Pages the stream's verified segments for {@link pullStream}. */
-function journalPuller(journal: Journal, key: NexusAccountKey): SegmentPuller {
+function journalPuller(
+  conn: NexusVaultConnection,
+  journal: Journal,
+  key: NexusAccountKey,
+): SegmentPuller {
   return async (cursor) => {
     const page = await journal.pull(
       {
@@ -2738,6 +2748,15 @@ function journalPuller(journal: Journal, key: NexusAccountKey): SegmentPuller {
       },
       key.signers,
     );
+    // Another command may have learned of a revocation since `key` was read. Its trust is stored before
+    // any cursor moves, so reading it here keeps this pull from accepting more than it allows (T16325).
+    if (!isDeepStrictEqual(conn.state.trust(conn.apiUrl, conn.userId), key.trust)) {
+      throw new NexusAccountError(
+        'E_NEXUS_BUSY',
+        'another cleo command changed which devices this machine trusts while this one was reading',
+        'run the command again',
+      );
+    }
     return {
       segments: page.segments.map((s) => ({
         seq: s.seq,
@@ -2915,7 +2934,7 @@ async function withMergedScratch<T>(
         // No own echoes: the scratch is no replica.
         replica: randomUUID(),
         initialCursor: cursorFromCheckpoint(latest),
-        pull: journalPuller(journal, key),
+        pull: journalPuller(conn, journal, key),
         verify: txnVerifier(key, t.streamId),
         seal: () => {},
         // Sealed secrets written after the cut open as the live pull opens them, so the
@@ -3272,7 +3291,7 @@ async function pullWithSession(opened: StreamSession): Promise<PullStreamReport>
     replica: replicaId,
     initialCursor,
     pruneSeen: true,
-    pull: journalPuller(journal, key),
+    pull: journalPuller(conn, journal, key),
     verify: txnVerifier(key, t.streamId),
     seal: () => {
       sealPending(db, { scope: tableScopeOf(t), replica: replicaId, secrets });
@@ -3542,6 +3561,8 @@ export interface NexusVaultRestoreOptions extends NexusVaultCommandOptions {
   projectId?: string;
   /** Where to place a project restored onto this machine (default: the current directory). */
   into?: string;
+  /** Asks whether to accept history written by a signed-out device; without it such a restore is refused (T16325). */
+  confirmSignedOut?: ConfirmSignedOutHistory;
   /** Called after a project restore to attach this store (defaults to `linkProjectToNexus`). */
   relink?: (projectRoot: string) => Promise<string[]>;
 }
@@ -3940,8 +3961,9 @@ async function pullVaultOnlyEntries(a: {
 
 async function restoreNexusVaultImpl(opts: NexusVaultRestoreOptions): Promise<CloudRestoreResult> {
   const conn = await connectNexusVault(opts);
-  // Read-only: a restore never mints, escrows or certifies (T12974).
-  const key = await unlockNexusAccountKey(conn, { readOnly: true });
+  // Read-only: a restore never mints or escrows, and certifies only to accept a signed-out device's
+  // history after a yes (T12974, T16325).
+  let key = await unlockNexusAccountKey(conn, { readOnly: true, includePending: true });
   const warnings: CloudWarning[] = [...conn.warnings];
   let t: VaultTarget;
   if (opts.scope !== 'global' && opts.projectId) {
@@ -3966,6 +3988,15 @@ async function restoreNexusVaultImpl(opts: NexusVaultRestoreOptions): Promise<Cl
     };
   } else {
     t = await resolveTarget(conn, key.masterKey, opts, 'read');
+  }
+  if (hasPendingKeys(key.signers)) {
+    await acceptSignedOutHistory(conn, key, {
+      ...opts,
+      confirm: opts.confirmSignedOut,
+      streamId: t.streamId,
+    });
+    // From here on only recorded trust counts: a pending key is never used to restore.
+    key = await unlockNexusAccountKey(conn, { readOnly: true });
   }
   const journal = journalFor(conn, t);
   const head = await streamHead(conn, t.streamId);
