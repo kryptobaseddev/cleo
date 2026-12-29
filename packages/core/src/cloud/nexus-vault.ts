@@ -635,6 +635,7 @@ export function syncDisabledRemedy(pushReleased = !UNRELEASED_FLAGS.has('sync.pu
 }
 
 /** What a store that reads only snapshots does about journal changes past the head (T13867). */
+const W_JOURNAL_UNREAD = 'W_NEXUS_VAULT_JOURNAL_UNREAD';
 const JOURNAL_UNREAD_REMEDY =
   'join the change journal with `cleo sync enable push` to receive them, or run `cleo cloud push` on a device that writes the journal (its push checkpoints the journal, T12999), then pull again';
 
@@ -4363,7 +4364,7 @@ async function restoreNexusVaultImpl(opts: NexusVaultRestoreOptions): Promise<Cl
         : 0;
     if (unread > 0) {
       warnings.push({
-        code: 'W_NEXUS_VAULT_JOURNAL_UNREAD',
+        code: W_JOURNAL_UNREAD,
         message: `the change journal holds ${unread} segment(s) past snapshot ${restored.checkpoint.checkpointId}, which this store does not have: ${JOURNAL_UNREAD_REMEDY}`,
       });
     }
@@ -4960,11 +4961,60 @@ export async function restoreNexusVault(
 ): Promise<CloudRestoreResult> {
   const result = await mapped(() => restoreNexusVaultImpl(opts));
   if (opts.mode !== 'restore' || result.status !== 'restored') return result;
-  const { mode, checkpointId, force, projectId, into, relink, ...vault } = opts;
-  return {
-    ...result,
-    warnings: [...result.warnings, ...(await turnSyncOnAfterJoin(vault, result))],
-  };
+  const { mode, checkpointId, force, projectId, into, relink, confirmSignedOut, ...vault } = opts;
+  const sync = await turnSyncOnAfterJoin(vault, result);
+  const joined = { ...result, warnings: [...result.warnings, ...sync.warnings] };
+  const behind = result.warnings.some((w) => w.code === W_JOURNAL_UNREAD);
+  return sync.on && behind ? readJournalAfterRestore(vault, joined) : joined;
+}
+
+/**
+ * Bring a store a restore just placed up to the stream's head (T16325). The snapshot is only the
+ * newest checkpoint, and with every other device signed out nobody would tell this one that the
+ * journal holds more. Pull and apply only; nothing is pushed.
+ *
+ * @param opts - The restore's connection options.
+ * @param restored - The restore result, with its warning about unread segments.
+ * @returns The result with that warning gone, or replaced by what is still missing and the next step.
+ */
+async function readJournalAfterRestore(
+  opts: NexusVaultCommandOptions,
+  restored: CloudRestoreResult,
+): Promise<CloudRestoreResult> {
+  const projectRoot = restored.scope === 'project' ? restored.target : opts.projectRoot;
+  const warnings = restored.warnings.filter((w) => w.code !== W_JOURNAL_UNREAD);
+  let applied = 0;
+  let problem: string | null;
+  try {
+    problem = await withCloudSyncLock(async () => {
+      for (;;) {
+        const pull = await mapped(() =>
+          pullSyncStreamImpl({ ...opts, projectRoot, scope: restored.scope }),
+        );
+        const a = pull.apply;
+        applied += a?.applied ?? 0;
+        // The apply has a time budget: go on as long as it gets further.
+        if (pull.refused === null && a && a.deferred > 0 && a.applied > 0) continue;
+        const held = (a?.pending ?? 0) + (a?.heldSkew ?? 0) + (a?.refusedSchema ?? 0);
+        const left = [
+          pull.refused ?? a?.blocked,
+          pull.after < pull.head && `${pull.head - pull.after} segment(s) not read`,
+          held + (a?.deferred ?? 0) > 0 && `${held + (a?.deferred ?? 0)} change(s) waiting`,
+          a && a.conflict > 0 && `${a.conflict} change(s) in conflict`,
+        ].filter((s) => typeof s === 'string');
+        return left.length > 0 ? left.join('; ') : null;
+      }
+    });
+  } catch (err) {
+    problem = failureText(err);
+  }
+  if (problem !== null) {
+    warnings.push({
+      code: W_JOURNAL_UNREAD,
+      message: `this copy is not current yet: the snapshot is restored and ${applied} newer change(s) were applied, but not all of them (${problem}); run \`cleo cloud sync\` in it, then \`cleo cloud verify\``,
+    });
+  }
+  return { ...restored, newerChanges: applied, warnings };
 }
 
 /**
@@ -4980,36 +5030,39 @@ export async function restoreNexusVault(
 async function turnSyncOnAfterJoin(
   opts: NexusVaultCommandOptions & { allowUnreleased?: boolean },
   restored: CloudRestoreResult,
-): Promise<CloudWarning[]> {
-  if (UNRELEASED_FLAGS.has('sync.push') && opts.allowUnreleased !== true) return [];
-  if (autoSyncSuppressedBy(process.env) !== null) return [];
-  if (process.env['CLEO_DISABLE_AUTO_SYNC'] === '1') return [];
+): Promise<{ on: boolean; warnings: CloudWarning[] }> {
+  const off = { on: false, warnings: [] };
+  if (UNRELEASED_FLAGS.has('sync.push') && opts.allowUnreleased !== true) return off;
+  if (autoSyncSuppressedBy(process.env) !== null) return off;
+  if (process.env['CLEO_DISABLE_AUTO_SYNC'] === '1') return off;
   const projectRoot =
     restored.scope === 'project' ? restored.target : (opts.projectRoot ?? process.cwd()); // CWD-OK: global restore, root only feeds the cloud.autoSync lookup
   try {
     const { getConfigValue } = await import('../config/registry.js');
-    if ((await getConfigValue<boolean>('cloud.autoSync', { projectRoot })) === false) return [];
+    if ((await getConfigValue<boolean>('cloud.autoSync', { projectRoot })) === false) return off;
   } catch {
     // An unreadable config is not an opt-out.
   }
   // Only the scope that was restored: the other store's sync state is not this restore's to change.
   const scopes: CloudVaultScope[] = [restored.scope];
   const warnings: CloudWarning[] = [];
+  let on = true;
   for (const scope of scopes) {
     try {
-      warnings.push(
-        ...keptOffWarnings(
-          await enableSyncPush({ ...opts, projectRoot, scope, keepDisabled: true }),
-        ),
+      const kept = keptOffWarnings(
+        await enableSyncPush({ ...opts, projectRoot, scope, keepDisabled: true }),
       );
+      warnings.push(...kept);
+      if (kept.length > 0) on = false;
     } catch (err) {
+      on = false;
       warnings.push({
         code: 'W_NEXUS_FIRST_RUN_SYNC',
         message: `restored, but sync is not on for the ${scope} store: ${err instanceof Error ? err.message : String(err)}; run \`cleo sync enable push --scope ${scope}\``,
       });
     }
   }
-  return warnings;
+  return { on, warnings };
 }
 
 /**

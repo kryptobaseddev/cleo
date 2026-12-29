@@ -306,6 +306,8 @@ interface FakeDevice {
   signingPublicKey: string;
   /** The credential's profile; default `device` (T13101). */
   profile?: 'device' | 'read-only';
+  /** The only projects its policy leaves it; default all (T16325). */
+  projectIds?: string[];
   /** The credential's scopes; default every scope (T13101). */
   scopes?: string[];
 }
@@ -633,7 +635,13 @@ class FakeNexus {
             ? { kind: 'device', credentialId: null, profile: 'device', scopes: [] }
             : { kind: 'session', credentialId: null, profile: null, scopes: [] },
           device: device
-            ? { deviceId: device.deviceId, name: device.name, state: 'active', profile: 'device' }
+            ? {
+                deviceId: device.deviceId,
+                name: device.name,
+                state: 'active',
+                profile: 'device',
+                policy: { projectIds: device.projectIds ?? null },
+              }
             : null,
         });
       }
@@ -8022,7 +8030,8 @@ describe('sync enable push: the genesis checkpoint (T12343 S4-1b)', () => {
     async function restoreJoin(
       before?: (b: Machine) => void,
       bind = true,
-    ): Promise<{ b: Machine; bDb: string; warnings: CloudWarning[] }> {
+      confirmSignedOut?: () => Promise<boolean>,
+    ): Promise<{ b: Machine; bDb: string; warnings: CloudWarning[]; newerChanges?: number }> {
       const b = await machine('b', DEVICE_B, REPLICA_B);
       before?.(b);
       fake.replicas.get(REMOTE_PROJECT)?.set(REPLICA_B, DEVICE_B);
@@ -8034,6 +8043,7 @@ describe('sync enable push: the genesis checkpoint (T12343 S4-1b)', () => {
             projectId: REMOTE_PROJECT,
             into: b.root,
             allowUnreleased: true,
+            confirmSignedOut,
             relink: async () => {
               if (!bind) {
                 // The link names a replica the store is not bound to: enable refuses.
@@ -8051,8 +8061,14 @@ describe('sync enable push: the genesis checkpoint (T12343 S4-1b)', () => {
           }),
         ),
       );
-      return { b, bDb, warnings: result.warnings };
+      return { b, bDb, warnings: result.warnings, newerChanges: result.newerChanges };
     }
+
+    const titleOnB = (b: Machine, bDb: string) =>
+      on(b, async () =>
+        (await storeOf(bDb)).prepare("SELECT title FROM tasks_tasks WHERE id = 'T1'").get(),
+      );
+    const UNREAD = 'W_NEXUS_VAULT_JOURNAL_UNREAD';
 
     /** Device A with sync on and one edit B has not seen. */
     async function syncingA(): Promise<void> {
@@ -8089,6 +8105,41 @@ describe('sync enable push: the genesis checkpoint (T12343 S4-1b)', () => {
           (await storeOf(bDb)).prepare("SELECT title FROM tasks_tasks WHERE id = 'T1'").get(),
         ),
       ).toEqual({ title: 'from A' });
+    });
+
+    it('the restore itself reads what is newer than the snapshot, without a sync (T16325)', async () => {
+      await syncingA();
+      const sent = fake.stream(STREAM).segments.length;
+      const { b, bDb, warnings, newerChanges } = await restoreJoin();
+      expect(await titleOnB(b, bDb)).toEqual({ title: 'from A' });
+      expect(newerChanges).toBeGreaterThan(0);
+      expect(warnings.map((w) => w.code)).not.toContain(UNREAD);
+      // It only reads: nothing of B's is sent by the restore.
+      expect(fake.stream(STREAM).segments).toHaveLength(sent);
+    });
+
+    it('the only device is signed out: after a yes the restore holds its last change too (T16325)', async () => {
+      await syncingA();
+      fake.certificates = fake.certificates.map((c) =>
+        c.deviceId === DEVICE_A ? { ...c, live: false } : c,
+      );
+      const { b, bDb, warnings } = await restoreJoin(undefined, true, async () => true);
+      expect(await titleOnB(b, bDb)).toEqual({ title: 'from A' });
+      expect(warnings.map((w) => w.code)).not.toContain(UNREAD);
+    });
+
+    it('a restore that cannot read what is newer says that the copy is behind and what to do (T16325)', async () => {
+      await syncingA();
+      vi.stubEnv('CLEO_DISABLE_AUTO_SYNC', '1');
+      const { b, bDb, warnings, newerChanges } = await restoreJoin();
+      expect(await titleOnB(b, bDb)).toEqual({ title: 'title T1' });
+      expect(newerChanges).toBeUndefined();
+      expect(warnings).toContainEqual(
+        expect.objectContaining({
+          code: UNREAD,
+          message: expect.stringContaining('cleo sync enable push'),
+        }),
+      );
     });
 
     it('an enable that fails warns W_NEXUS_FIRST_RUN_SYNC; the restore still succeeds', async () => {
@@ -9221,6 +9272,20 @@ describe('history of a signed-out device (T16325)', () => {
     );
     expect(err.code).toBe('E_NEXUS_SIGNED_OUT_HISTORY');
     expect(err.message).toContain('invalid signature');
+    expect(account()).toEqual(before);
+  });
+
+  it('a device held to some projects cannot accept: it would lock out what it does not see', async () => {
+    const { a, b } = await twoMachines();
+    await on(a, () => pushNexusVault(vopts(a)));
+    signOut(a);
+    const device = fake.devices.get(DEVICE_B);
+    if (!device) throw new Error('fixture: no device B');
+    device.projectIds = [REMOTE_PROJECT];
+    const before = account();
+    const err = await failure(restoreB(b, { confirmSignedOut: yes }));
+    expect(err.code).toBe('E_NEXUS_SIGNED_OUT_HISTORY');
+    expect(err.message).toContain('only some of your projects');
     expect(account()).toEqual(before);
   });
 

@@ -325,8 +325,12 @@ export function cloudRestoreSummary(r: CloudRestoreResult): string {
     : carried
       ? `; this copy now has its own replica ${r.replica.current} (${r.replica.reason}: it carried ${r.replica.retired} ${carried})`
       : `; replica ${r.replica.retired} retired → ${r.replica.current}`;
+  const newer = r.newerChanges ? `; ${r.newerChanges} newer change(s) applied` : '';
+  const behind = r.warnings.some((w) => w.code === 'W_NEXUS_VAULT_JOURNAL_UNREAD')
+    ? ' This copy is NOT current yet: see the warning above.'
+    : '';
   const next = r.next ? ` Next: ${r.next.command}` : '';
-  return `Restored ${r.scope} snapshot ${r.snapshot?.checkpointId} into ${r.target}: ${r.tables} table(s) verified by count and hash${backup}${replica}.${next}`;
+  return `Restored ${r.scope} snapshot ${r.snapshot?.checkpointId} into ${r.target}: ${r.tables} table(s) verified by count and hash${backup}${replica}${newer}.${behind}${next}`;
 }
 
 /**

@@ -111,6 +111,15 @@ async function verifyStream(
   }
 }
 
+/** The part of `GET /v1/whoami` that says whether this device is held to some projects. */
+const whoamiPolicySchema = z.looseObject({
+  device: z
+    .looseObject({
+      policy: z.looseObject({ projectIds: z.array(z.string()).nullish() }).nullish(),
+    })
+    .nullish(),
+});
+
 const refusal = (message: string, fix: string) =>
   new NexusAccountError('E_NEXUS_SIGNED_OUT_HISTORY', message, fix);
 
@@ -120,6 +129,14 @@ async function accountStreams(
   masterKey: Buffer,
   opts: NexusVaultOptions,
 ): Promise<{ streamId: string; key: Buffer }[]> {
+  // A device held to some projects does not see the others, and its pins would lock them out.
+  const { device } = await conn.call('GET', '/v1/whoami', whoamiPolicySchema);
+  if (device?.policy?.projectIds) {
+    throw refusal(
+      'this device may use only some of your projects, so it cannot check everything the signed-out device wrote; nothing was changed',
+      'allow it all projects in Cleo Nexus, under Devices, or run the command on a device without that limit',
+    );
+  }
   const listed = await listNexusCloudProjects({ ...opts, apiUrl: conn.apiUrl });
   const { truncated, projectsTruncated, pageLimitReached } = listed.paging;
   if (truncated || projectsTruncated || pageLimitReached) {
