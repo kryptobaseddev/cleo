@@ -365,7 +365,7 @@
     "packages/cleo/src/dispatch/domains/docs.ts :: E_INVALID_INPUT": 18,
     "packages/cleo/src/dispatch/domains/docs.ts :: E_INVALID_SLUG": 1,
     "packages/cleo/src/dispatch/domains/docs.ts :: E_INVALID_TYPE": 2,
-    "packages/cleo/src/dispatch/domains/docs.ts :: E_NOT_FOUND": 4,
+    "packages/cleo/src/dispatch/domains/docs.ts :: E_NOT_FOUND": 3,
     "packages/cleo/src/dispatch/domains/docs.ts :: E_REQUIRES_CHANGESET_VERB": 1,
     "packages/cleo/src/dispatch/domains/docs.ts :: E_SLUG_MISMATCH": 1,
     "packages/cleo/src/dispatch/domains/docs.ts :: E_SLUG_PATTERN_MISMATCH": 2,
