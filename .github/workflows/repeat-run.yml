@@ -152,6 +152,10 @@ jobs:
       # Before the type check: `tsc -b` overwrites the built CLI.
       - name: Module budgets of the built CLI (gate 39)
         run: node scripts/check-cli-startup-graph.mjs
+      # As ci.yml: a changed file can leave the page that covers it stale (T15169).
+      - name: Docs rot
+        if: ${{ !cancelled() }}
+        run: node packages/cleo/dist/cli/index.js docs rot --strict
       - uses: ./.github/actions/install-ripgrep
         if: ${{ !cancelled() }}
       - run: pnpm --filter @cleocode/studio exec svelte-kit sync
@@ -185,5 +189,5 @@ jobs:
           BASE: ${{ inputs.base }}
         run: |
           gh api "repos/$GITHUB_REPOSITORY/statuses/$SHA" -f state="$STATE" -f context='Member tests' \
-            -f description="$COUNT test files, module budgets and types against $BASE" \
+            -f description="$COUNT test files, module budgets, docs rot and types against $BASE" \
             -f target_url="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
