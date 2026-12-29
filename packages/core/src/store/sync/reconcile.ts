@@ -8,7 +8,9 @@
  * ({@link decideReconcileField}):
  *
  * 1. changed by an inherited capture or an inherited sealed-but-unpushed op:
- *    emit it at `tick(at_ms)` of that change, under the new replica;
+ *    emit it at `tick(at_ms)` of that change, under the new replica. Only a
+ *    merge join does this; a copy sends those changes as they were written
+ *    (`reconcile-copy.ts`, T16418);
  * 2. untouched, and the local field HLC is below the merged one: adopt the
  *    merged value locally, emitting nothing;
  * 3. otherwise (a local HLC at or above the merged one that no inherited
@@ -17,19 +19,10 @@
  * These are `repair` transactions with `via: 'rebind'`, and they break the
  * per-replica monotonic-HLC promise on purpose (§1.3, K10).
  *
- * {@link reconcileInPlace} is the reconcile of a rebind of the SAME file
- * after a pull to head (the undo-budget rebind, D5): the store itself is the
- * merged state, since the pull applied the stream and rebased the old
- * replica's unsequenced writes over it. Every field no inherited change
- * touched therefore already equals the merged value (rule 2 has nothing left
- * to adopt and rule 3 nothing to explain), and every touched field is rule 1.
- * It writes the touched rows as the captures of one `rebind` frame, read
- * from the live rows (the current value, which is what every replica must
- * converge on, whichever side the rebase let win), at the time of the last
- * inherited change of each row; the sealer seals the frame as one `repair`
- * transaction, `via: 'rebind'`, ticking each op at its row's time. A copy's
- * reconcile against a restored checkpoint (rules 2 and 3 over a scratch
- * store) is a separate pass.
+ * {@link emitRebindFrame} writes the rows as the captures of one `rebind`
+ * frame, read from the live rows, at the time of the last inherited change of
+ * each row; the sealer seals the frame as one `repair` transaction,
+ * `via: 'rebind'`, ticking each op at its row's time.
  *
  * @task T12763
  * @task T13278
@@ -154,7 +147,7 @@ export interface Rekey {
   readonly atMs: number;
 }
 
-/** What {@link reconcileInPlace} did. */
+/** What {@link emitRebindFrame} did. */
 export interface ReconcileReport {
   /** The `rebind` frame the re-emitted rows were captured in, or null when nothing was touched. */
   readonly frame: string | null;
@@ -183,31 +176,6 @@ function physMs(hlc: string): number {
   } catch {
     return 0;
   }
-}
-
-/**
- * Re-emit what the previous replica changed and the stream never saw, as the
- * captures of one `rebind` frame, in the caller's (rebind) transaction
- * (module docs). Afterwards:
- * - the inherited captures are consumed (deleted): their changes now travel
- *   in the frame;
- * - the ledger forgets the row-count effect of the previous replica's
- *   inherited sealed transactions, which the frame's I and D ops count again
- *   when they seal;
- * - while undo is on, each capture gets its undo row (a reconcile repair
- *   keeps its undo until its echo, D1).
- *
- * @param db - The store, inside the rebind transaction.
- * @param o - Scope and the previous (retired) replica.
- * @returns What was re-emitted.
- */
-export function reconcileInPlace(
-  db: DatabaseSync,
-  o: { readonly scope: TableScope; readonly previousReplica: string },
-): ReconcileReport {
-  // @sync-invariant none:local-only programming-error guard: the reconcile commits with its rebind
-  if (!db.isTransaction) throw new Error('reconcileInPlace must run inside the rebind transaction');
-  return emitRebindFrame(db, o.scope, gatherInherited(db, o.scope, o.previousReplica), []);
 }
 
 /** What the previous replica changed and the stream never saw ({@link gatherInherited}). */
@@ -471,12 +439,13 @@ export interface PinnedEmit {
  * touched row from its live state (rule 1), then the `pinned` emits (rule 3,
  * the copy reconcile), and consume what was gathered: the inherited
  * captures are deleted and the ledger forgets the inherited sealed row
- * counts. In the caller's transaction.
+ * counts, which the frame's I and D ops count again. While undo is on, each
+ * capture keeps its undo until its echo (D1). In the caller's transaction.
  *
  * @param db - The store, inside a transaction.
  * @param scope - The store's scope.
  * @param gathered - {@link gatherInherited}'s result.
- * @param pinned - Rule-3 emits; empty for the rebind at head.
+ * @param pinned - Rule-3 emits.
  * @returns What was re-emitted.
  */
 export function emitRebindFrame(

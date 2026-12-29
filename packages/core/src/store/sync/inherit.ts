@@ -9,9 +9,9 @@
  *
  * Segments the old replica built and never pushed are inherited too, with
  * the transactions they carry (S4, T13278): push only ever sends the active
- * replica's segments, and the state says why these never will be. A segment
- * the server already stored must be marked pushed before the rebind (the
- * rebind at head does, from the pull cursor), or it reads as inherited.
+ * replica's segments, and the state says why these never will be. What the
+ * server stored of them all the same is in the merged state, so it is not
+ * sent again.
  *
  * Captures not sealed yet stay `live` (T16418). They name no replica, and the
  * new one seals them in order, each in its own frame with its kind and actor,
@@ -89,8 +89,7 @@ export function markInheritedRows(db: DatabaseSync): InheritedRows {
  * store's own, and every rebase rewound it from under the inherited
  * transactions between it and the rebind (a doc slug it freed was claimed
  * back while an inherited row still held it). Inherited, it lands as history
- * like the rest of the old replica's work (the undo-budget rebind does the
- * same, `dropUndo`). Idempotent; runs before each apply, so a store that
+ * like the rest of the old replica's work. Idempotent; runs before each apply, so a store that
  * rebound before this rule is healed on its next sync.
  *
  * @param db - The store.

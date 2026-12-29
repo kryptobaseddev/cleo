@@ -17,7 +17,7 @@
 
 import { existsSync } from 'node:fs';
 import type { DatabaseSync } from 'node:sqlite';
-import type { CloudSyncDisabled, TableScope } from '@cleocode/contracts';
+import type { CloudStatusUndoBudget, CloudSyncDisabled, TableScope } from '@cleocode/contracts';
 import {
   getDualScopeNativeDb,
   openDualScopeDb,
@@ -27,7 +27,9 @@ import { openCleoDbSnapshot } from '../store/open-cleo-db.js';
 import { HELD_WARN_DAYS, type HoldsReport, holdsReport } from '../store/sync/held.js';
 import { type UnsentRebindRow, unsentRebindRows } from '../store/sync/reconcile.js';
 import { type RepairReport, repairSuspectTables } from '../store/sync/repair.js';
-import { UNDO_BUDGET_BYTES, type UndoBudget, undoBudget } from '../store/sync/sequencing.js';
+import { listReplicas } from '../store/sync/replica.js';
+import { readDeviceRegistry } from '../store/sync/replica-registry.js';
+import { UNDO_BUDGET_BYTES } from '../store/sync/sequencing.js';
 
 /** What `cleo doctor sync-journal` reports. */
 export interface SyncRepairResult {
@@ -38,8 +40,10 @@ export interface SyncRepairResult {
   readonly suspect: readonly string[];
   /** Local writes a sync rebase holds, with the long holds and their reason (§3.5 Rule 5). */
   readonly holds: HoldsReport;
-  /** Undo against its budget: warns from 80%, `exceeded` from 100% until a rebind (§3.5 Rule 2, D5). */
-  readonly undo: UndoBudget;
+  /** Undo against its budget: from 80% with what waits, why and what to run (§3.5 Rule 2, D5). */
+  readonly undo: CloudStatusUndoBudget;
+  /** The same as one line, or `null` below 80% (T16418). */
+  readonly undoWarning: string | null;
   /** Who turned sync off on purpose, when and why (T16333); `null` when nobody did. */
   readonly syncDisabled: CloudSyncDisabled | null;
   /**
@@ -47,6 +51,19 @@ export interface SyncRepairResult {
    * they could beat a newer edit on another device (T16418). Not pushed yet.
    */
   readonly rebindAtRisk: readonly UnsentRebindRow[];
+  /**
+   * New replica ids an older CLEO gave this store because its undo was full
+   * (T16418), as far as this device's registry knows. What it sent then may
+   * have beaten newer edits of other devices: compare before trusting it.
+   */
+  readonly undoBudgetRebinds: readonly UndoBudgetRebind[];
+}
+
+/** A replica an older CLEO replaced at a full undo budget. */
+export interface UndoBudgetRebind {
+  readonly from: string;
+  readonly to: string;
+  readonly at: string;
 }
 
 /**
@@ -63,8 +80,6 @@ export async function runSyncRepair(
     /** Which store: `project` (default) or `global` (T15146). */
     readonly scope?: TableScope;
     readonly nowMs?: number;
-    /** The undo budget in bytes; defaults to `UNDO_BUDGET_BYTES`. */
-    readonly undoBudgetBytes?: number;
   } = {},
 ): Promise<SyncRepairResult> {
   const nowMs = options.nowMs ?? Date.now();
@@ -79,51 +94,50 @@ export async function runSyncRepair(
       report: none,
       suspect: [],
       holds: holdsReportOfNone(),
-      undo: {
-        bytes: 0,
-        budget: options.undoBudgetBytes ?? UNDO_BUDGET_BYTES,
-        state: 'ok',
-        exceededAt: null,
-      },
+      undo: { bytes: 0, budget: UNDO_BUDGET_BYTES, state: 'ok', exceededAt: null },
+      undoWarning: null,
       syncDisabled: null,
       rebindAtRisk: [],
+      undoBudgetRebinds: [],
     };
   }
-  const { readSyncDisabled } = await import('../store/sync/disable.js');
-  let report: RepairReport;
-  let holds: HoldsReport;
-  let undo: UndoBudget;
-  let syncDisabled: CloudSyncDisabled | null;
-  let rebindAtRisk: readonly UnsentRebindRow[];
+  const [{ readStoreSyncStream }, { describeUndoBudget }] = await Promise.all([
+    import('../cloud/nexus-cloud-status.js'),
+    import('../store/sync/undo-waiting.js'),
+  ]);
+  const read = async (db: DatabaseSync, report: RepairReport): Promise<SyncRepairResult> => {
+    const { undo, disabled } = await readStoreSyncStream(db, scope, null, dbPath);
+    return {
+      dbPath,
+      storeExists: true,
+      report,
+      suspect: report.tables.filter((t) => !t.cleared).map((t) => t.table),
+      holds: holdsReport(db, nowMs),
+      undo,
+      undoWarning: describeUndoBudget(undo),
+      syncDisabled: disabled ?? null,
+      rebindAtRisk: unsentRebindRows(db),
+      undoBudgetRebinds: undoBudgetRebinds(db, scope),
+    };
+  };
   if (dryRun) {
     const snap = openCleoDbSnapshot(dbPath, { readOnly: true });
     try {
-      report = repairSuspectTables(snap.db, { scope, dryRun: true });
-      holds = holdsReport(snap.db, nowMs);
-      undo = undoBudget(snap.db, options.undoBudgetBytes);
-      syncDisabled = readSyncDisabled(snap.db);
-      rebindAtRisk = unsentRebindRows(snap.db);
+      return await read(snap.db, repairSuspectTables(snap.db, { scope, dryRun: true }));
     } finally {
       snap.close();
     }
-  } else {
-    const db = await openLive(scope, projectRoot);
-    report = repairSuspectTables(db, { scope });
-    holds = holdsReport(db, nowMs);
-    undo = undoBudget(db, options.undoBudgetBytes);
-    syncDisabled = readSyncDisabled(db);
-    rebindAtRisk = unsentRebindRows(db);
   }
-  return {
-    dbPath,
-    storeExists: true,
-    report,
-    suspect: report.tables.filter((t) => !t.cleared).map((t) => t.table),
-    holds,
-    undo,
-    syncDisabled,
-    rebindAtRisk,
-  };
+  const db = await openLive(scope, projectRoot);
+  return read(db, repairSuspectTables(db, { scope }));
+}
+
+/** This store's replicas that the device registry says a full undo budget ended (T16418). */
+function undoBudgetRebinds(db: DatabaseSync, scope: TableScope): UndoBudgetRebind[] {
+  const mine = new Set(listReplicas(db).map((r) => r.replicaId));
+  return (readDeviceRegistry()?.retired({ scope }) ?? [])
+    .filter((r) => r.reason === 'undo-budget' && mine.has(r.replicaId))
+    .map((r) => ({ from: r.replicaId, to: r.successor, at: r.retiredAt }));
 }
 
 /** The store opened like any command (pending migrations applied). */

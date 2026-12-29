@@ -632,8 +632,8 @@ export const UNDO_BUDGET_WARN_RATIO = 0.8;
 
 /**
  * `_sync_meta` key set (to when) the first time undo reached its budget: the
- * persistent `undo_budget_exceeded` warning, and the rebind it schedules for
- * the next pull to head (D5). Only that rebind clears it.
+ * persistent `undo_budget_exceeded` warning (D5). A pull clears it once the
+ * undo is back below the warning level.
  */
 export const UNDO_BUDGET_EXCEEDED_KEY = 'sync.undo_budget_exceeded';
 
@@ -647,14 +647,15 @@ export interface UndoBudget {
   readonly budget: number;
   /** `warn` from 80%; `exceeded` at 100% or once it has been (persistent). */
   readonly state: 'ok' | 'warn' | 'exceeded';
-  /** When undo first reached the budget, or null. A rebind is scheduled from then. */
+  /** When undo first reached the budget, or null. */
   readonly exceededAt: string | null;
 }
 
 /**
  * The store's undo against its budget. Read-only (a snapshot is fine).
- * Undo is never stopped: at 100% the replica keeps writing it, warns, and
- * rebinds at the next pull to head (D5).
+ * Undo is never stopped, dropped or a reason to refuse a write: at 100% the
+ * replica keeps writing it and warns. It drains as the stream confirms what
+ * was sent (D5, T16418).
  *
  * @param db - The store.
  * @param budget - The budget in bytes. @defaultValue UNDO_BUDGET_BYTES
@@ -695,7 +696,8 @@ export function undoBudget(db: DatabaseSync, budget: number = UNDO_BUDGET_BYTES)
 
 /**
  * {@link undoBudget}, persisting the `undo_budget_exceeded` warning the first
- * time undo reaches the budget (a pull's check; D5).
+ * time undo reaches the budget, and clearing it once undo is back below the
+ * warning level (a pull's check; D5).
  *
  * @param db - The store, outside a transaction.
  * @param nowIso - Now (ISO-8601).
@@ -708,6 +710,10 @@ export function recordUndoBudget(
   budget: number = UNDO_BUDGET_BYTES,
 ): UndoBudget {
   const now = undoBudget(db, budget);
+  if (now.exceededAt !== null && now.bytes < budget * UNDO_BUDGET_WARN_RATIO) {
+    db.prepare('DELETE FROM _sync_meta WHERE key = ?').run(UNDO_BUDGET_EXCEEDED_KEY);
+    return { ...now, state: 'ok', exceededAt: null };
+  }
   if (now.exceededAt !== null || now.bytes < budget) return now;
   db.prepare(
     `INSERT INTO _sync_meta (key, value, updated_at) VALUES (?, ?, ?) ON CONFLICT (key) DO NOTHING`,

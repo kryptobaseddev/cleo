@@ -25,6 +25,7 @@ import {
   NEXUS_PRESENCE_FRESH_SECONDS,
 } from '@cleocode/contracts/nexus-cloud.js';
 import { describeSyncDisabled } from '@cleocode/core/store/sync/disable.js';
+import { describeUndoBudget } from '@cleocode/core/store/sync/undo-waiting.js';
 import { emitNexusResult, failNexus, nexusApiUrlArg } from './nexus-account-cli.js';
 import { confirmSignedOut, tellSignedOutCheck } from './signed-out-cli.js';
 import { terminalSafe } from './terminal-safe.js';
@@ -168,6 +169,7 @@ export function syncStreamClause(st: CloudStatusSyncStream): string {
     .map(([k]) => k);
   const quarantined = Object.values(st.quarantined).reduce((n, c) => n + c, 0);
   const long = st.held.long.length;
+  const undo = describeUndoBudget(st.undo);
   const parts = [
     !st.journalInstalled
       ? 'journal not installed'
@@ -195,13 +197,7 @@ export function syncStreamClause(st: CloudStatusSyncStream): string {
     ...(st.openConflicts.known && st.openConflicts.value > 0
       ? [`${st.openConflicts.value} open conflict(s): cleo cloud conflicts`]
       : []),
-    ...(st.undo.state === 'ok'
-      ? []
-      : [
-          st.undo.state === 'warn'
-            ? `undo at ${Math.round((st.undo.bytes / st.undo.budget) * 100)}% of its budget: pull to drain it`
-            : `undo budget exceeded${st.undo.exceededAt ? ` since ${st.undo.exceededAt}` : ''}: a rebind runs at the next pull`,
-        ]),
+    ...(undo === null ? [] : [terminalSafe(undo)]),
     ...(st.seenTxns.rows > 0
       ? [`${st.seenTxns.rows} seen txn(s), about ${formatKiB(st.seenTxns.bytes)}`]
       : []),

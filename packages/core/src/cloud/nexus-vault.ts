@@ -2224,6 +2224,9 @@ const GenesisSaved = z.object({
 /** Warning code: login or cloud restore left a store the operator disabled off (T14911). */
 export const W_SYNC_DISABLED_KEPT = 'W_SYNC_DISABLED_KEPT';
 
+/** Warning code: the undo kept for changes that wait fills its budget (T16418). */
+export const W_SYNC_UNDO_BUDGET = 'W_SYNC_UNDO_BUDGET';
+
 const SYNC_DISABLED_KEPT_MESSAGE =
   'sync stays off: this store was turned off with `cleo sync disable`; run `cleo sync enable push` to turn it back on';
 
@@ -2747,9 +2750,9 @@ async function openStreamSession(opts: NexusVaultCommandOptions): Promise<Stream
 }
 
 /**
- * Complete a rebind's server half the store still owes (T13278): a crash, or
- * a refused call, after the store rebound at a pull's head, or the retire a
- * rollback or move rebind at open recorded (T13337). Until it is done
+ * Complete a rebind's server half the store still owes (T13278): the retire a
+ * rollback or move rebind at open recorded (T13337), or one a crash or a
+ * refused call left pending. Until it is done
  * the stream does not know the store's replica, so nothing is pushed or
  * pulled first. Returns the session with the replica the store is bound to.
  */
@@ -3324,10 +3327,9 @@ async function pullWithSession(opened: StreamSession): Promise<PullStreamReport>
   // pull (T13318): an origin's transactions are first delivered in local_seq
   // order, so one at or below the floor with no seen row is refused loudly
   // (`below-floor`), never applied twice. No rebind path re-delivers a txn id
-  // (T13520): an identical upload retry is a server duplicate, a rebind marks
-  // server-held old segments pushed and inherits the rest (never uploaded under
-  // the new id; unpushedSegments filters by replica), its re-emits are new ids,
-  // and a retired replica's late segment carries ids never stored before.
+  // (T13520): an identical upload retry is a server duplicate, a reconcile sends
+  // only what the merged state does not hold, under ids of the new replica
+  // (T16418), and a retired replica's late segment carries ids never stored before.
   const serverRetirements = await confirmableRetirements(conn, t.scope, t.projectId);
   const report = await pullStream(db, {
     scope: tableScopeOf(t),
@@ -3341,16 +3343,11 @@ async function pullWithSession(opened: StreamSession): Promise<PullStreamReport>
       sealPending(db, { scope: tableScopeOf(t), replica: replicaId, secrets });
     },
     openSecrets: () => prepareSecretOpens(db, tableScopeOf(t), t.streamId, secretKey),
-    // D5: a pull that reaches head runs the rebind the undo budget scheduled
-    // (T13278). The canonical store's own binding: the stable device id.
-    rebind: { dbPath: t.dbPath, mode: 'live' },
     // T13366: a retire counts only once the server confirms it.
     ...(serverRetirements !== undefined ? { serverRetirements } : {}),
     // T15192: a bounded apply; the rest stays staged for the next sync.
     apply: { budgetMs: CLOUD_SYNC_APPLY_BUDGET_MS },
   });
-  // Its server half at once, so this run's next push announces the retire.
-  if (report.rebind !== null) await completeOwedRebinds(conn, t, db);
   // T13721: the bodies of doc rows this pull brought, from the stream's blobs.
   if (t.scope === 'project' && report.refused === null) {
     const { pullDocBytes } = await import('./doc-bytes.js');
@@ -3511,21 +3508,6 @@ async function syncOneStream(
   let pull: PullStreamReport;
   try {
     pull = await pullWithSession(session);
-    // A pull that rebound at head (T13278): push again as the successor, so
-    // the retire and the reconcile leave in this run.
-    if (pull.rebind !== null) {
-      const again = await pushWithSession(
-        { ...session, t: { ...session.t, replicaId: pull.rebind.replicaId } },
-        opts,
-      );
-      push = {
-        ...again,
-        sealed: push.sealed + again.sealed,
-        built: push.built + again.built,
-        pushed: push.pushed + again.pushed,
-        duplicates: push.duplicates + again.duplicates,
-      };
-    }
   } catch (err) {
     return syncStreamResult(scope, {
       streamId,
@@ -3543,6 +3525,9 @@ async function syncOneStream(
   // The checkpoint covers the pull cursor. Deferred transactions would be missing from it.
   if (mode === 'checkpoint' && apply?.deferred) {
     refused.push(`${apply.deferred} staged transactions still await apply`);
+  }
+  if (apply?.undoBudget?.state !== 'ok') {
+    await warnUndoBudget(shared.conn, session.t, refused.length > 0 ? refused.join('; ') : null);
   }
   const result = syncStreamResult(scope, {
     streamId,
@@ -3577,7 +3562,7 @@ async function syncOneStream(
     ...(apply?.numbers ? { numbers: apply.numbers } : {}),
   });
   if (scope === 'project' && mode === 'sync') {
-    const replica = pull.rebind?.replicaId ?? session.t.replicaId;
+    const replica = session.t.replicaId;
     // A local receipt failure cannot invalidate a committed transfer.
     await import('./project-sync-receipt.js')
       .then(({ recordProjectSync }) =>
@@ -3586,6 +3571,37 @@ async function syncOneStream(
       .catch(() => undefined);
   }
   return result;
+}
+
+/**
+ * Warn while the undo this store keeps fills its budget (§3.5 Rule 2, D5;
+ * T16418): what waits, why (this sync's refusal first) and what to run.
+ */
+async function warnUndoBudget(
+  conn: NexusVaultConnection,
+  t: VaultTarget,
+  refused: string | null,
+): Promise<void> {
+  const [{ openDualScopeDbAtPath, getDualScopeNativeDb }, { readStoreSyncStream }, undoText] =
+    await Promise.all([
+      import('../store/dual-scope-db.js'),
+      import('./nexus-cloud-status.js'),
+      import('../store/sync/undo-waiting.js'),
+    ]);
+  const db = getDualScopeNativeDb(
+    t.scope === 'global'
+      ? await openDualScopeDbAtPath('global', t.dbPath)
+      : await openDualScopeDbAtPath('project', t.dbPath),
+  );
+  const { undo } = await readStoreSyncStream(db, t.scope, t.streamId, t.dbPath);
+  const message = undoText.describeUndoBudget(
+    refused !== null && undo.waiting
+      ? { ...undo, waiting: { ...undo.waiting, reason: `this sync was refused: ${refused}` } }
+      : undo,
+  );
+  if (message !== null) {
+    conn.warnings.push({ code: W_SYNC_UNDO_BUDGET, message: `${t.scope}: ${message}` });
+  }
 }
 
 /** Open conflicts of the target's stream in this store. */

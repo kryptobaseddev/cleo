@@ -80,14 +80,13 @@ import {
   type StreamCursor,
 } from '../pull.js';
 import { pushStream } from '../push.js';
-import { rebindAtHead } from '../rebind.js';
 import { reconcileCopy } from '../reconcile-copy.js';
 import { planRepair, repairSuspectTables } from '../repair.js';
 import { activeReplica, ensureProjectReplica, rebindReplica } from '../replica.js';
 import { ReplicaRegistry } from '../replica-registry.js';
 import { rowChash, type SecretSeals, sealPending } from '../sealer.js';
-import { recordUndoBudget } from '../sequencing.js';
 import { markSuspect } from '../structural.js';
+import { describeUndoBudget } from '../undo-waiting.js';
 import { firstBadTxnSignature, signTxn } from '../txn-signing.js';
 
 const SYNC_SCHEMA = resolve(import.meta.dirname, '../../../../migrations/sync-journal');
@@ -665,24 +664,30 @@ describe('unsent work survives a replica change as it was written (T16418)', () 
         expect(report).not.toBeNull();
       },
     },
-    {
-      way: 'a full undo budget at the head of the stream',
-      change: async (a, stream) => {
-        await pull(a, stream);
-        recordUndoBudget(a.db, new Date(nextClock()).toISOString(), 1);
-        const report = rebindAtHead(a.db, {
-          ...openOptions(a, 'a'),
-          stream: STREAM,
-          cursor: readStreamCursor(a.db, STREAM) ?? START,
-          undoBudgetBytes: 1,
-        });
-        expect(report).not.toBeNull();
-      },
-    },
   ];
 
   const decode = (s: PulledStreamSegment): LedgerTxn[] =>
     JSON.parse(inflateRawSync(s.plaintext).toString('utf8')) as LedgerTxn[];
+  /** What must stay as it was written; the id, the replica and its number may change. */
+  const wrote = ({ hlc, kind, via, actor, ops }: LedgerTxn) => ({ hlc, kind, via, actor, ops });
+  /** A replica's sealed and unsent transactions, oldest first, like {@link wrote}. */
+  const unsentOf = (r: Replica): unknown[] =>
+    (
+      r.db
+        .prepare(
+          `SELECT txn, hlc, kind, via, actor FROM _sync_txn
+            WHERE state = 'sealed' ORDER BY local_seq`,
+        )
+        .all() as Array<Record<'txn' | 'hlc' | 'kind' | 'via' | 'actor', string>>
+    ).map(({ txn, actor, ...t }) => ({
+      ...t,
+      actor: JSON.parse(actor) as unknown,
+      ops: (
+        r.db.prepare('SELECT body FROM _sync_op WHERE txn = ? ORDER BY idx').all(txn) as Array<{
+          body: string;
+        }>
+      ).map((o) => JSON.parse(o.body) as unknown),
+    }));
   const opened = (r: Replica): unknown => [
     ...r.db
       .prepare(
@@ -747,34 +752,65 @@ describe('unsent work survives a replica change as it was written (T16418)', () 
       const { a, stream } = await sharedRows();
       offlineWork(a);
       settle(a);
-      const sealed = (
-        a.db
-          .prepare(
-            `SELECT txn, hlc, kind, via, actor FROM _sync_txn
-              WHERE state = 'sealed' ORDER BY local_seq`,
-          )
-          .all() as Array<Record<'txn' | 'hlc' | 'kind' | 'via' | 'actor', string>>
-      ).map(({ txn, actor, ...t }) => ({
-        ...t,
-        actor: JSON.parse(actor) as unknown,
-        ops: (
-          a.db.prepare('SELECT body FROM _sync_op WHERE txn = ? ORDER BY idx').all(txn) as Array<{
-            body: string;
-          }>
-        ).map((o) => JSON.parse(o.body) as unknown),
-      }));
+      const sealed = unsentOf(a);
       expect(sealed).toHaveLength(5);
       const before = stream.segments.length;
       await change(a, stream);
       await push(a, stream);
       const sent = stream.segments.slice(before).flatMap(decode);
       expect(sent.every((t) => t.txn.startsWith(`${replicaOf(a)}:`))).toBe(true);
-      expect(
-        sent
-          .filter((t) => t.kind !== 'retire')
-          .map(({ hlc, kind, via, actor, ops }) => ({ hlc, kind, via, actor, ops })),
-      ).toEqual(sealed);
+      expect(sent.map(wrote)).toEqual(sealed);
     });
+  });
+
+  it('a full undo budget changes nothing but the warning while the push is held (D5)', async () => {
+    const { a, b, stream } = await sharedRows();
+    offlineWork(a);
+    settle(a);
+    const replica = replicaOf(a);
+    const sealed = unsentOf(a);
+    const want = opened(a);
+    const undoRows = (): number =>
+      Number(a.db.prepare('SELECT count(*) AS n FROM _sync_undo').get()?.n);
+    let kept = undoRows();
+    retitle(b, 'T1', 'newer on B');
+    await push(b, stream);
+    for (let i = 1; i <= 4; i++) {
+      const out = await pull(a, stream, undefined, { undoBudgetBytes: 1 });
+      expect(out.apply?.undoBudget).toMatchObject({ state: 'exceeded' });
+      retitle(a, 'T4', `work ${i} at a full budget`); // never refused
+      settle(a);
+      retitle(b, 'T5', `newer on B ${i}`);
+      await push(b, stream);
+      expect(replicaOf(a)).toBe(replica);
+      expect(undoRows(), 'undo of an unsent change was dropped').toBeGreaterThan(kept);
+      kept = undoRows();
+    }
+    expect(unsentOf(a).slice(0, sealed.length), 'an unsent change was rewritten').toEqual(sealed);
+    const { undo } = await readStoreSyncStream(a.db, 'project', STREAM, 'cleo.db');
+    expect(undo.waiting).toMatchObject({ command: 'cleo cloud sync' });
+    expect(undo.waiting?.changes).toBeGreaterThanOrEqual(sealed.length + 4);
+    expect(describeUndoBudget(undo)).toContain('Nothing is dropped');
+
+    // The push is released: everything goes out as it was written, and newer edits stay.
+    const all = unsentOf(a);
+    const before = stream.segments.length;
+    await push(a, stream);
+    const sent = stream.segments.slice(before).flatMap(decode);
+    expect(sent.every((t) => t.txn.startsWith(`${replica}:`))).toBe(true);
+    expect(sent.map(wrote)).toEqual(all);
+    await settleAll(a, b, stream);
+    for (const r of [a, b]) {
+      expect(opened(r)).toEqual(want);
+      expect([titleOf(r, 'T1'), titleOf(r, 'T4'), titleOf(r, 'T5')]).toEqual([
+        'newer on B',
+        'work 4 at a full budget',
+        'newer on B 4',
+      ]);
+    }
+    // Confirmed by the stream, the undo is released and the warning with it.
+    const drained = await pull(a, stream, undefined, { undoBudgetBytes: 1 });
+    expect(drained.apply?.undoBudget).toMatchObject({ state: 'ok', bytes: 0, exceededAt: null });
   });
 
   it('a repair of a write made behind the journal beats neither a newer edit nor a reopen, and shows both', async () => {
