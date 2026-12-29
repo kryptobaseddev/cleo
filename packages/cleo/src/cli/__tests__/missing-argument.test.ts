@@ -6,20 +6,35 @@
  * The line: a command GROUP called bare (`cleo docs`) may print its help and
  * exit 0, because it names nothing to do. A command that does something may not.
  *
+ * Not covered:
+ * - an argument needed only in some modes when it is a named flag, or stands
+ *   beside a required one (`ask answer`, `claim show`): only the source search
+ *   for a printed help looks at those;
+ * - the commands marked BELOW: dispatch or core refuses them, and their handlers
+ *   are not called here;
+ * - a description that wrongly says the argument may be left out is believed.
+ *
  * @task T16410
  */
 
 import { spawnSync } from 'node:child_process';
-import { existsSync } from 'node:fs';
+import { existsSync, readdirSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { resolve } from 'node:path';
 import type { ArgsDef, CommandDef } from 'citty';
 import { afterEach, beforeAll, describe, expect, it, vi } from 'vitest';
+import { dispatchFromCli, dispatchRaw } from '../../dispatch/adapters/cli.js';
 import { COMMAND_MANIFEST } from '../generated/command-manifest.js';
 import { lazyCommand } from '../lazy-command.js';
-import { defineCommand, parseArgs, runCommand, showUsage } from '../lib/define-cli-command.js';
+import { defineCommand, runCommand, showUsage } from '../lib/define-cli-command.js';
 import { usageLine } from '../resolve-subcommand.js';
 import { assertSpawnReachedCommand, parseSoleEnvelope } from './helpers/envelope.js';
+
+vi.mock('../../dispatch/adapters/cli.js', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('../../dispatch/adapters/cli.js')>()),
+  dispatchFromCli: vi.fn(),
+  dispatchRaw: vi.fn(),
+}));
 
 /** Commands that may answer a bare call with their help, each with the reason. */
 const HELP_ON_BARE_CALL: Readonly<Record<string, string>> = {
@@ -35,30 +50,62 @@ const GUARDED: ReadonlyArray<readonly [command: string, argument: string]> = [
   ['schema', 'operation'],
 ];
 
-interface Leaf {
+/** Commands whose own handler refuses a bare call; each is called below. */
+const REFUSED_BY_HANDLER: readonly string[] = [
+  ...GUARDED.map(([command]) => command),
+  'backup recover',
+  'docs query',
+  'reason impact',
+  'recover',
+  'unclaim',
+  'worktree destroy',
+];
+
+const BELOW = 'refused below the handler, by dispatch or core';
+const LOGIN = 'asks on a terminal, otherwise picks the target or fails';
+
+/** Commands with an optional positional whose description does not say what leaving it out does. */
+const MAY_BE_LEFT_OUT: Readonly<Record<string, string>> = {
+  'auth login': LOGIN,
+  'cloud conflicts': 'lists the conflicts; only resolve needs the id',
+  'cloud lease': 'release is its only action',
+  'cloud restore': 'restores the current project',
+  'docs citations': BELOW,
+  'docs modernize': BELOW,
+  find: BELOW,
+  grade: 'lists past grades',
+  init: 'the name is optional',
+  'lean level': 'shows the level',
+  'llm login': LOGIN,
+  login: LOGIN,
+  'memory decision-find': BELOW,
+  'orchestrate ivtr': 'a removed command that prints its notice',
+  'tasks find': BELOW,
+};
+
+interface Node {
   readonly path: string;
   readonly command: CommandDef;
   readonly args: ArgsDef;
+  readonly isGroup: boolean;
 }
 
 async function resolved<T>(value: unknown): Promise<T> {
   return (await (typeof value === 'function' ? value() : value)) as T;
 }
 
-/** Every command below `command` that has no subcommands. */
-async function leavesOf(path: string, command: CommandDef): Promise<Leaf[]> {
+/** `command` and every command below it. */
+async function nodesOf(path: string, command: CommandDef): Promise<Node[]> {
   const children = Object.entries(
     (await resolved<Record<string, unknown> | undefined>(command.subCommands)) ?? {},
   );
-  if (children.length === 0) {
-    return [{ path, command, args: (await resolved<ArgsDef | undefined>(command.args)) ?? {} }];
-  }
+  const args = (await resolved<ArgsDef | undefined>(command.args)) ?? {};
   const nested = await Promise.all(
     children.map(async ([name, child]) =>
-      leavesOf(`${path} ${name}`, await resolved<CommandDef>(child)),
+      nodesOf(`${path} ${name}`, await resolved<CommandDef>(child)),
     ),
   );
-  return nested.flat();
+  return [{ path, command, args, isGroup: children.length > 0 }, ...nested.flat()];
 }
 
 /** Does the command's own handler print the help? Only a group has a reason to. */
@@ -74,14 +121,15 @@ function requiredArguments(args: ArgsDef): string[] {
   });
 }
 
-/** What citty throws for a call with no arguments, or `undefined` when it accepts it. */
-function refusal(args: ArgsDef): unknown {
-  try {
-    parseArgs([], args);
-    return undefined;
-  } catch (error) {
-    return error;
-  }
+/** Has the command an optional positional whose description is silent on leaving it out? */
+function hasUnexplainedPositional(args: ArgsDef): boolean {
+  return Object.values(args).some(
+    (def) =>
+      def.type === 'positional' &&
+      def.required === false &&
+      def.default === undefined &&
+      !/\b(?:omit|optional|defaults?)\b/i.test(def.description ?? ''),
+  );
 }
 
 /** The manifest as the CLI mounts it. */
@@ -96,20 +144,31 @@ const root: CommandDef = {
 };
 
 describe('every command in the manifest (T16410)', () => {
-  const leaves: Leaf[] = [];
+  const nodes: Node[] = [];
 
   beforeAll(async () => {
     for (const entry of COMMAND_MANIFEST) {
-      leaves.push(...(await leavesOf(entry.name, await entry.load())));
+      nodes.push(...(await nodesOf(entry.name, await entry.load())));
     }
   }, 180_000);
 
-  it('no command that does something answers a call with its help and exit 0', () => {
-    const found = leaves.filter((leaf) => printsHelp(leaf.command)).map((leaf) => leaf.path);
+  it('a needed positional is declared required, refused by the handler, or a known exception', () => {
+    const undeclared = nodes
+      .filter((node) => requiredArguments(node.args).length === 0)
+      .filter((node) => hasUnexplainedPositional(node.args))
+      .map((node) => node.path)
+      .filter((path) => !REFUSED_BY_HANDLER.includes(path));
     expect(
-      found.sort(),
-      'declare the argument `required: true`, or use assertArgument (lib/strict-args.ts)',
-    ).toEqual(Object.keys(HELP_ON_BARE_CALL).sort());
+      undeclared.sort(),
+      'declare it `required: true`; or use assertArgument and list it in REFUSED_BY_HANDLER; or say in its description what leaving it out does',
+    ).toEqual(Object.keys(MAY_BE_LEFT_OUT).sort());
+  });
+
+  it('no command that does something prints its help from its handler', () => {
+    const found = nodes
+      .filter((node) => !node.isGroup && printsHelp(node.command))
+      .map((node) => node.path);
+    expect(found.sort()).toEqual(Object.keys(HELP_ON_BARE_CALL).sort());
   });
 
   it('the check above sees a handler that prints its help', () => {
@@ -122,17 +181,82 @@ describe('every command in the manifest (T16410)', () => {
     expect(printsHelp(guarded as CommandDef)).toBe(true);
   });
 
-  it('a call without a required argument is refused, and the usage names it', async () => {
-    const withRequired = leaves.filter((leaf) => requiredArguments(leaf.args).length > 0);
-    expect(withRequired.length).toBeGreaterThan(0);
-    for (const leaf of withRequired) {
-      expect(refusal(leaf.args), leaf.path).toMatchObject({ name: 'CLIError', code: 'EARG' });
-      const usage = await usageLine(root, leaf.path.split(' '), '');
-      expect(usage).toContain(`cleo ${leaf.path} `);
-      for (const name of requiredArguments(leaf.args)) {
-        expect(usage, leaf.path).toMatch(new RegExp(`(?:<${name}>|--${name} )`));
+  it('a declared argument is refused through our wrapper, and our usage names it', async () => {
+    const declared = nodes.filter((node) => requiredArguments(node.args).length > 0);
+    expect(declared.length).toBeGreaterThan(0);
+    for (const node of declared) {
+      const rawArgs = node.path.split(' ');
+      const error: unknown = await runCommand(root, { rawArgs }).catch((e: unknown) => e);
+      expect(error, node.path).toMatchObject({ name: 'CLIError', code: 'EARG' });
+      const usage = await usageLine(root, rawArgs, (error as Error).message);
+      expect(usage).toContain(`Usage: cleo ${node.path} `);
+      for (const name of requiredArguments(node.args)) {
+        expect(usage, node.path).toMatch(new RegExp(`(?:<${name}>|--${name} )`));
       }
     }
+  });
+});
+
+/** Thrown in place of ending the test process. */
+class Exit extends Error {
+  readonly code: number;
+
+  constructor(code: number) {
+    super(`exit ${code}`);
+    this.code = code;
+  }
+}
+
+/** The exit code of a call with no arguments, and what it printed. */
+async function bareCall(path: string): Promise<{ exit: number; printed: string }> {
+  let printed = '';
+  vi.spyOn(console, 'log').mockImplementation((...parts: unknown[]) => {
+    printed += parts.join(' ');
+  });
+  vi.spyOn(process.stdout, 'write').mockImplementation((chunk) => {
+    printed += String(chunk);
+    return true;
+  });
+  vi.spyOn(process, 'exit').mockImplementation((code) => {
+    throw new Exit(Number(code ?? 0));
+  });
+  try {
+    await runCommand(root, { rawArgs: path.split(' ') });
+    return { exit: Number(process.exitCode ?? 0), printed };
+  } catch (error) {
+    if (error instanceof Exit) return { exit: error.code, printed };
+    // The CLI runner answers citty's argument error with exit 1.
+    if (error instanceof Error && error.name === 'CLIError') return { exit: 1, printed };
+    throw error;
+  }
+}
+
+/** The databases in this test fork's own CLEO home; the test setup refuses any other place. */
+function databases(): string[] {
+  return readdirSync(process.env['CLEO_HOME'] ?? '', { recursive: true, encoding: 'utf-8' })
+    .filter((name) => name.endsWith('.db'))
+    .sort();
+}
+
+describe('the commands whose own handler refuses a bare call (T16410)', () => {
+  const exitCode = process.exitCode;
+
+  afterEach(() => {
+    process.exitCode = exitCode;
+    vi.restoreAllMocks();
+  });
+
+  it.each(REFUSED_BY_HANDLER)('%s fails before any dispatch or store', async (path) => {
+    vi.mocked(dispatchFromCli).mockClear();
+    vi.mocked(dispatchRaw).mockClear();
+    process.exitCode = undefined;
+    const before = databases();
+    const { exit, printed } = await bareCall(path);
+    expect(exit).toBeGreaterThan(0);
+    expect(printed).not.toContain('USAGE');
+    expect(dispatchFromCli).not.toHaveBeenCalled();
+    expect(dispatchRaw).not.toHaveBeenCalled();
+    expect(databases()).toEqual(before);
   });
 });
 
