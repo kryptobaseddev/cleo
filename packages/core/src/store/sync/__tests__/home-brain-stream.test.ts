@@ -597,9 +597,8 @@ describe('the main brain stream (home:<user>) end to end (T13370)', () => {
       });
     await expect(restore(false)).rejects.toThrow(`${waiting} received sync change(s)`);
     const successor = () =>
-      b.db
-        .prepare("SELECT superseded_by FROM brain_observations WHERE id = 'O-home0001'")
-        .get()?.superseded_by;
+      b.db.prepare("SELECT superseded_by FROM brain_observations WHERE id = 'O-home0001'").get()
+        ?.superseded_by;
     expect(successor()).toBe('O-late');
     await restore(true);
     expect(successor()).toBeNull();
