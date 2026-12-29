@@ -318,7 +318,7 @@ function fill(): void {
     { stream: SHARED, seq: 1, txnIdx: 0, opIdx: 0 },
     [
       {
-        kind: 'concurrent-edit',
+        kind: 'field',
         table: 'tasks_tasks',
         uid: 'u1',
         columns: ['title'],

@@ -412,7 +412,7 @@ describe('what a row carries', () => {
 describe('conflicts', () => {
   const site = { stream: SHARED, seq: 1, txnIdx: 0, opIdx: 0 };
   const conflict = (columns: string[]) => ({
-    ...{ kind: 'concurrent-edit' as const, table: 'tasks_tasks', uid: 'u1', columns },
+    ...{ kind: 'field' as const, table: 'tasks_tasks', uid: 'u1', columns },
     ...{
       resolution: 'incoming-dropped' as const,
       opHlc: encodeHlc({ phys: 1, ctr: 0, replica: OTHER }),
