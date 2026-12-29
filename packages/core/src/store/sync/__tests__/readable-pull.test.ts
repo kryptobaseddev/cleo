@@ -748,6 +748,31 @@ describe('a row this version cannot write whole', () => {
     expect(task(a, 'T4')?.status).toBe('active');
   });
 
+  it('names a session of another person: the task is written, and the link is not lost', async () => {
+    const server = new Server();
+    const b = await device('b');
+    write(b, addTask('T1'), addTask('T2'));
+    server.push(b);
+    server.edit('tasks_tasks', 'uid-T1', (r) => withData(r, { session_id: 'uid-S1' }));
+    server.edit('tasks_tasks', 'uid-T2', (r) =>
+      withData(r, { session_id: 'uid-S1', parent_id: 'uid-T7' }),
+    );
+    const a = await device('a');
+    expect(pull(a, server).aside).toEqual([
+      { table: 'tasks_tasks', uid: 'uid-T1', reason: 'reference-not-visible' },
+      { table: 'tasks_tasks', uid: 'uid-T2', reason: 'reference-missing' },
+    ]);
+    expect(task(a, 'T1')).toMatchObject({ title: 'title T1', session_id: null });
+    // An edit of the task here does not take the link away for its person.
+    write(a, setTask('T1', "title = 'edited here'"));
+    const sealed = a
+      .prepare("SELECT body FROM _sync_op WHERE tbl = 'tasks_tasks' AND uid = 'uid-T1'")
+      .all()
+      .map((r) => JSON.parse(String(r.body)) as LedgerOp);
+    expect(sealed).toMatchObject([{ o: 'U', a: { title: 'edited here' } }]);
+    expect(sealed[0]?.a).not.toHaveProperty('session_id');
+  });
+
   it('is tried again without a pull when asked, as after an update', async () => {
     const server = new Server();
     const b = await device('b');
