@@ -7,7 +7,9 @@
  * What an entry should say beyond its row does come from the plan that wrote the
  * file: its audience, dates, successor and the ends of a tie. So this finds
  * where the file departs from the plan, not where the plan is wrong. For that,
- * `__tests__/akb-plan.test.ts` states them by hand.
+ * `__tests__/akb-plan.test.ts` states them by hand. Only which version is the head of a
+ * document is judged without the plan: AKB is followed to it and must reach the version
+ * that the source row names.
  *
  * Every change must also name the one origin of the export (T16246).
  *
@@ -61,7 +63,7 @@ import type {
 } from '@cleocode/contracts/memory/backend.js';
 import type { MemoryExportReport } from '@cleocode/contracts/memory/table-plan.js';
 import { combineDigests, rowDigest } from '../../store/migration-safety.js';
-import { memorySpace } from './akb-plan.js';
+import { memorySpace, textOf } from './akb-plan.js';
 import { cellsDigest, readRowLine, rowLine } from './export.js';
 
 /** The last moment AKB knows: an entry that ends then has no end. */
@@ -95,7 +97,7 @@ const ORIGIN = new RegExp(
  *
  * @task T16246
  */
-export const MEMORY_PLAN_RULES = '12851be0e1fb3f79ac33628e1b121f7033e94a6c11f0258589a8f1bbca8b7d10';
+export const MEMORY_PLAN_RULES = 'b4b6ccf334285ba905ba208af76174e204c163fc82d7315fc6a2544281a2d55a';
 
 /**
  * Whether a device label looks opaque. That it is not the machine's own id,
@@ -540,6 +542,27 @@ async function wrongReaders(
   return wrong;
 }
 
+const VERSIONS = 'conduit_attachment_versions';
+
+/** Whether AKB leads from the head of a document to the version that its source row names. */
+async function leadsToHead(
+  reader: AkbReader,
+  scope: MemoryStoreScope,
+  { row, key }: MemoryAkbEntry,
+  versions: ReadonlySet<string>,
+  at: { readonly at: string; readonly known: number },
+): Promise<boolean> {
+  const caller = memoryReader(scope, 'restricted');
+  const to = (await reader.get(caller, key, at))?.data.to;
+  const [next]: unknown[] = Array.isArray(to) ? to : [];
+  const led = typeof next === 'string' ? await reader.get(caller, next, at) : null;
+  const found = led ? heldRow(led) : undefined;
+  const head = textOf(row, 'head_version_uid');
+  // A version that the file does not hold can only be named, and then AKB leads nowhere.
+  if (!versions.has(head)) return next === undefined;
+  return found?.table === VERSIONS && textOf(found, 'uid') === head;
+}
+
 /**
  * Compare an AKB file with the snapshot it should hold.
  *
@@ -610,6 +633,11 @@ export async function proveMemoryAkb(
   // Of one named change, AKB reads each entry from the file and never loads its copy of the store.
   const known = (await reader.checkpoint())?.seq ?? 0;
   const sampled = new Set<string>();
+  const versions = new Set(
+    plan.entries
+      .filter(({ row, from }) => row.table === VERSIONS && from <= now)
+      .map(({ row }) => textOf(row, 'uid')),
+  );
   for (const entry of plan.entries) {
     const name = `${space}/${entry.key}`;
     const found = stored.get(name);
@@ -627,6 +655,10 @@ export async function proveMemoryAkb(
     // One that differs speaks for no other.
     if (!differs) sampled.add(alike);
     wrong.push(...(await wrongReaders(reader, scope, entry, when, { differs, sample })));
+    if (entry.row.table === 'conduit_doc_heads') {
+      const right = await leadsToHead(reader, scope, entry, versions, when);
+      if (!right) wrong.push('does not lead to the version that is the head');
+    }
     if (wrong.length > 0) changed.push({ ...at, reason: wrong.join('; ') });
   }
   for (const [name, entry] of stored) {

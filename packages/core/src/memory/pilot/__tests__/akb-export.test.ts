@@ -581,6 +581,8 @@ describe.each(SCOPES)('an export of the %s store', (scope) => {
       (await reading(path, takeBackMemoryRows)).some((row) => textOf(row, 'id') === 'L-gone');
     expect(await holds(file)).toBe(true);
 
+    // Made by hand, as the sync journal would make it: this shows where a record stays, not
+    // that a deletion makes one.
     const records = () =>
       change(store, (db) => db.prepare('SELECT * FROM _sync_row_meta WHERE deleted = 1').all());
     change(store, (db) =>
@@ -598,7 +600,7 @@ describe.each(SCOPES)('an export of the %s store', (scope) => {
     expect([before.length, records()]).toEqual([1, before]);
     expect(memoryTablePlan(scope, '_sync_row_meta')).toEqual({
       home: 'sqlite',
-      reason: expect.stringContaining('sync owns the records of deleted rows'),
+      reason: expect.stringContaining('only a store where sync was set up has them'),
       dates: null,
     });
   }, 120_000);
@@ -671,56 +673,57 @@ describe('the documents', () => {
     expect(tables.filter((name) => memoryTablePlan('global', name))).toEqual([]);
   });
 
-  it('leads each stored document to its bytes, and names a changed and a missing one (T16556)', async () => {
+  it('are checked by the export, which names each one whose bytes changed or are gone (T16556)', async () => {
     const store = copyOf(scope);
-    const written = new Map<string, Buffer>();
+    const written = new Map<string, { table: string; key: string[] }>();
     change(store, (db) => {
       for (const [table, column] of Object.entries(digests)) {
-        for (const { rowid } of db.prepare(`SELECT rowid FROM ${table}`).all()) {
-          const bytes = Buffer.from(`${table} ${rowid} \u00e9\0\r\n`);
+        const [id] = AKB_RULES[table]?.key ?? [];
+        for (const { key } of db.prepare(`SELECT ${id} AS key FROM ${table}`).all()) {
+          const bytes = Buffer.from(`${table} ${key} \u00e9\0\r\n`);
           const sha = hash('sha256', bytes);
           writeBlobStoreBytesSync(dirname(store), sha, bytes);
-          db.prepare(`UPDATE ${table} SET ${column} = ? WHERE rowid = ?`).run(sha, Number(rowid));
-          written.set(`${table} ${sha}`, bytes);
+          db.prepare(`UPDATE ${table} SET ${column} = ? WHERE ${id} = ?`).run(sha, String(key));
+          written.set(sha, { table, key: [String(key)] });
         }
       }
     });
-    expect(new Set([...written.keys()].map((name) => name.split(' ')[0])).size).toBe(3);
+    expect(new Set([...written.values()].map(({ table }) => table)).size).toBe(3);
     const file = join(pilot, `${scope}.akb`);
-    expect((await exportTo(file, scope, store)).proof.ok).toBe(true);
-    const back = await reading(file, takeBackMemoryRows);
+    expect(await exportTo(file, scope, store)).toMatchObject({ damaged: [], proof: { ok: true } });
+    // The digests that come back from AKB lead to the very bytes.
+    const back = (await reading(file, takeBackMemoryRows)).flatMap((row) => {
+      const column = Object.entries(digests).find(([table]) => table === row.table)?.[1];
+      return column ? [textOf(row, column)] : [];
+    });
+    expect(back.sort()).toEqual([...written.keys()].sort());
+    for (const sha of back) {
+      const { table, key } = written.get(sha) ?? {};
+      expect(readVerifiedBlobBytes(dirname(store), sha)?.toString()).toBe(
+        `${table} ${key} \u00e9\0\r\n`,
+      );
+    }
 
-    /** The documents of these rows whose stored bytes do not fit the digest of the row. */
-    const unfit = (rows: readonly MemoryCarriedRow[]) => {
-      const found: string[] = [];
-      const named = new Set<string>();
-      for (const row of rows) {
-        const column = Object.entries(digests).find(([table]) => table === row.table)?.[1];
-        if (!column) continue;
-        const name = `${row.table} ${textOf(row, column)}`;
-        named.add(name);
-        const bytes = readVerifiedBlobBytes(dirname(store), textOf(row, column));
-        if (bytes === null || !written.get(name)?.equals(bytes)) found.push(name);
-      }
-      expect([...named].sort()).toEqual([...written.keys()].sort());
-      return found.sort();
-    };
-    expect([unfit(sourceOf(store, scope).rows), unfit(back)]).toEqual([[], []]);
-
-    const names = [...written.keys()];
-    const [changed, missing] = ['conduit_attachment_versions', 'docs_attachments'].map((table) =>
-      String(names.find((name) => name.startsWith(`${table} `))),
+    // One byte of one file, and the whole of another. Both rows are still carried.
+    const [changed = '', gone = ''] = ['conduit_attachment_versions', 'docs_attachments'].map(
+      (table) => [...written].find(([, one]) => one.table === table)?.[0],
     );
-    const blob = (name = '') => join(dirname(store), 'blobs', 'blobs', String(name.split(' ')[1]));
+    const blob = (sha: string) => join(dirname(store), 'blobs', 'blobs', sha);
     const bytes = readFileSync(blob(changed));
     bytes[3] = (bytes[3] ?? 0) ^ 1;
     writeFileSync(blob(changed), bytes);
-    rmSync(blob(missing));
-    expect(unfit(back)).toEqual([changed, missing]);
-    expect(unfit(sourceOf(store, scope).rows)).toEqual([changed, missing]);
+    rmSync(blob(gone));
+    const report = await exportTo(file, scope, store);
+    expect(report.proof.ok).toBe(true);
+    const reason = 'no stored file fits its digest';
+    expect(report.damaged).toHaveLength(2);
+    expect(report.damaged).toEqual(
+      expect.arrayContaining([changed, gone].map((sha) => ({ ...written.get(sha), reason }))),
+    );
   }, 120_000);
 
-  it('carries the versions of a document in their order, with its head (T16556)', async () => {
+  /** A store whose first document has three versions, the last one its head. */
+  function threeVersions(): { store: string; doc: string } {
     const store = copyOf(scope);
     const doc = change(store, (db) => {
       const uid = String(
@@ -754,6 +757,11 @@ describe('the documents', () => {
       );
       return uid;
     });
+    return { store, doc };
+  }
+
+  it('carries the versions of a document in their order, with its head (T16556)', async () => {
+    const { store, doc } = threeVersions();
     const history = (rows: readonly MemoryCarriedRow[]) => {
       const of = (table: string) =>
         rows.filter((row) => row.table === table && textOf(row, 'attachment_uid') === doc);
@@ -778,6 +786,43 @@ describe('the documents', () => {
     const [one, two, three] = found.versions;
     expect(found.versions.map(([number]) => number)).toEqual([1, 2, 3]);
     expect([two?.[2], three?.[2], found.head]).toEqual([one?.[1], two?.[1], [three?.[1]]]);
+  }, 120_000);
+
+  it('are proven to have the right head, also where the plan itself is wrong (T16556)', async () => {
+    const { store, doc } = threeVersions();
+    const source = sourceOf(store);
+    const version = (number: number) =>
+      source.plan.entries.find(
+        ({ row }) =>
+          row.table === 'conduit_attachment_versions' &&
+          textOf(row, 'attachment_uid') === doc &&
+          textOf(row, 'version_number') === String(number),
+      );
+    const other = version(2);
+    if (!other) throw new Error('the document has no second version');
+    const table = 'conduit_doc_heads';
+    // The plan that writes the file and judges it ties the head to an earlier version.
+    const entries = source.plan.entries.map((entry) =>
+      entry.row.table === table && entry.id[0] === doc
+        ? { ...entry, data: { ...entry.data, to: [other.key] } }
+        : entry,
+    );
+    const swapped = { ...source, plan: { ...source.plan, entries } };
+    const engine = loadAkbEngine('akb');
+    const file = join(pilot, 'swapped.akb');
+    const made = await engine.openForExport(file, { schema: MEMORY_AKB_SCHEMA });
+    try {
+      const origin = memoryOrigin(scopeOf(scope), DEVICE, source.report);
+      await writeMemoryEntries(engine, made, origin, entries);
+    } finally {
+      await made.close();
+    }
+    expect(await proveFile(file, swapped)).toMatchObject({
+      ok: false,
+      missing: [],
+      changed: [{ table, key: [doc], reason: 'does not lead to the version that is the head' }],
+      extra: [],
+    });
   }, 120_000);
 });
 

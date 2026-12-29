@@ -263,7 +263,9 @@ const INTERNAL_FAMILY = /^_(sync|exodus_recovery)_/;
 
 /** `_sync_row_meta`, where a deleted row leaves its mark (store/sync/tombstones.ts). */
 const DELETION_RECORDS = stays(
-  'sync owns the records of deleted rows and compacts them; an export holds what is there now',
+  'sync owns the records of deleted rows, and only a store where sync was set up has them; ' +
+    'without them nothing tells of a deletion, in CLEO as in a store rebuilt from AKB, and ' +
+    'nothing writes rows back today',
 );
 
 const isOther = (table: string): boolean => OTHER_TABLES.has(table) || INTERNAL_FAMILY.test(table);
