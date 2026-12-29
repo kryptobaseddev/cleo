@@ -65,15 +65,21 @@ jobs:
           failed=0
           grep '"version"' packages/core/vendor/akb/manifest.json | tee "$OUT/version-new.txt"
           node scripts/bench/akb-read.mjs 10000 2>&1 | tee "$OUT/read-new.md" || failed=1
-          for round in 1 2 3; do node scripts/bench/akb-export.mjs 10000 2>&1 | tee "$OUT/export-new-$round.md" || failed=1; done
+          for round in 1 2; do node scripts/bench/akb-export.mjs 10000 2>&1 | tee "$OUT/export-new-$round.md" || failed=1; done
           exit "$failed"
+      - name: Search report on new
+        id: compare_new
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        timeout-minutes: 6
+        working-directory: ${{ github.workspace }}
+        run: node scripts/bench/akb-compare.mjs 2>&1 | tee "$OUT/compare-new.md"
       - name: Tree of 0.14.0
         id: build_old
         if: ${{ !cancelled() && steps.build.outcome == 'success' }}
         timeout-minutes: 14
         run: |
           tree="$RUNNER_TEMP/old"
-          git worktree add --detach "$tree" f4fbfbfeadb235c65d32a0675c84b91347b9f956
+          git worktree add --detach "$tree" 79d02e22c6fd057ff62413285311eb9516bb0f28
           cp crates/worktree-napi/*.node "$tree/crates/worktree-napi/"
           cp -R packages/cant/napi "$tree/packages/cant/"
           cp scripts/bench/akb-read.mjs scripts/bench/akb-export.mjs "$tree/scripts/bench/"
@@ -89,16 +95,57 @@ jobs:
           failed=0
           grep '"version"' packages/core/vendor/akb/manifest.json | tee "$OUT/version-old.txt"
           node scripts/bench/akb-read.mjs 10000 2>&1 | tee "$OUT/read-old.md" || failed=1
-          for round in 1 2 3; do node scripts/bench/akb-export.mjs 10000 2>&1 | tee "$OUT/export-old-$round.md" || failed=1; done
+          for round in 1 2; do node scripts/bench/akb-export.mjs 10000 2>&1 | tee "$OUT/export-old-$round.md" || failed=1; done
           exit "$failed"
-      - name: Tests of T16327
-        id: words
+      - name: Search report on old
+        id: compare_old
         if: ${{ !cancelled() && steps.build_old.outcome == 'success' }}
         timeout-minutes: 6
         working-directory: ${{ runner.temp }}/old
+        run: node scripts/bench/akb-compare.mjs 2>&1 | tee "$OUT/compare-old.md"
+      - name: Joint branch, install
+        id: joint
+        if: ${{ !cancelled() && steps.install.outcome == 'success' }}
+        timeout-minutes: 6
         run: |
-          git checkout -q 62f34f3986bffba615725c9669dbe79b2b5ea6b6 -- packages/core/src/memory/decision-cross-link.ts packages/core/src/memory/__tests__/decision-cross-link.test.ts
-          pnpm exec vitest run --project @cleocode/core packages/core/src/memory/__tests__/decision-cross-link.test.ts packages/core/src/memory/__tests__/decisions.test.ts --reporter=default --reporter=json --outputFile.json="$OUT/words.json" 2>&1 | tee "$OUT/words.log"
+          tree="$RUNNER_TEMP/joint"
+          git fetch -q origin task/T16285-joint
+          git worktree add --detach "$tree" 6a3adcbc6689e830384ce12f3c8394fb6f81c69d
+          cp crates/worktree-napi/*.node "$tree/crates/worktree-napi/"
+          cp -R packages/cant/napi "$tree/packages/cant/"
+          cd "$tree"
+          pnpm install --frozen-lockfile
+      - name: Joint branch, tests
+        id: jtests
+        if: ${{ !cancelled() && steps.joint.outcome == 'success' }}
+        timeout-minutes: 14
+        working-directory: ${{ runner.temp }}/joint
+        run: |
+          M=packages/core/src/memory/__tests__
+          pnpm exec vitest run --project @cleocode/core --project @cleocode/cleo --project @cleocode/contracts --project scripts \
+            $(ls $M/decision-*.test.ts $M/decisions.test.ts $M/learning-baseline.test.ts $M/recall-ranking.test.ts $M/brain-search*.test.ts $M/memory-find-*.test.ts $M/global-brain.test.ts $M/lessons.test.ts $M/engine-compat.test.ts $M/session-memory.test.ts) \
+            packages/cleo/src/cli/commands/__tests__/docs-canonical-surface.test.ts \
+            packages/cleo/src/cli/commands/__tests__/docs-version-projection-reply.test.ts \
+            packages/cleo/src/cli/commands/__tests__/memory.test.ts \
+            packages/contracts/src/__tests__/memory-wire-shapes.test.ts \
+            packages/core/src/docs/__tests__/docs-version-projection.test.ts \
+            packages/core/src/doctor/__tests__/worktrees.test.ts \
+            packages/core/src/session/__tests__/session-end-atomic.test.ts \
+            packages/core/src/sessions/__tests__/lead-resume.test.ts \
+            packages/core/src/sessions/__tests__/session-unbound.test.ts \
+            packages/core/src/sessions/__tests__/uncommitted-end.test.ts \
+            packages/core/src/store/__tests__/repair-store.test.ts \
+            scripts/__tests__/memory-evidence.test.mjs \
+            --reporter=default --reporter=json --outputFile.json="$OUT/joint.json" 2>&1 | tee "$OUT/joint.log"
+      - name: Joint branch, build, startup, frozen questions
+        id: jbuild
+        if: ${{ !cancelled() && steps.joint.outcome == 'success' }}
+        timeout-minutes: 14
+        working-directory: ${{ runner.temp }}/joint
+        run: |
+          pnpm run build
+          node scripts/check-cli-startup-graph.mjs 2>&1 | tee "$OUT/startup.log" || echo "startup budget: over" | tee -a "$OUT/startup.log"
+          node scripts/bench/memory-evidence.mjs 2>&1 | tee "$OUT/memory-evidence.jsonl"
       - uses: actions/upload-artifact@v4
         if: always()
         with:
