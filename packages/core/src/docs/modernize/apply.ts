@@ -352,6 +352,25 @@ export class StepJournal {
     return i;
   }
 
+  /** Move one verified registry row, retaining its old name for existing links. */
+  async reslug(
+    projectRoot: string,
+    attachmentId: string,
+    slug: string,
+    target: string,
+  ): Promise<void> {
+    const { renameDocSlug } = await import('../slug-rename.js');
+    const i = this.begin({ op: 'reslug', attachmentId, slug, target });
+    await renameDocSlug(projectRoot, {
+      oldSlug: slug,
+      newSlug: target,
+      expectedAttachmentId: attachmentId,
+      authorAgentId: MODERNIZE_ACTOR,
+      reason: 'modernize',
+    });
+    this.done(i);
+  }
+
   /** Mark a step `done`, with anything learned while acting. */
   done(i: number, patch: Partial<DocsModernizeReceiptOp> = {}): void {
     const current = this.ops[i];
@@ -630,10 +649,29 @@ export async function applyDocsModernize(
           });
           continue;
         }
-        // The same bytes are already a doc under another name: re-putting them
-        // would re-slug that row, which a rollback could not undo. Leave it.
-        if ((await store.getMetadata(sha256(body), projectRoot)) !== null) continue;
         const ownerId = ownerOf(row);
+        const stored = await store.getMetadata(sha256(body), projectRoot);
+        if (stored) {
+          // A matching payload may be a historical version, or belong to another owner.
+          const slug = (await store.getExtras(stored.id, projectRoot))?.slug;
+          const current = slug ? await store.findBySlug(slug, projectRoot) : null;
+          const refs = await store.listRefs(stored.id, projectRoot);
+          if (
+            !slug ||
+            current?.slug !== slug ||
+            current.metadata.id !== stored.id ||
+            current.metadata.sha256 !== stored.sha256 ||
+            current.lifecycleStatus === 'superseded' ||
+            !refs.some((r) => r.ownerType === IMPORT_OWNER_TYPE && r.ownerId === ownerId)
+          ) {
+            // @sync-invariant none:input-shape no verified live source for a planned rename
+            throw new DocsModernizeStaleError(
+              `Cannot bind ${row.slug} to an owned live document. Review the store plan before moving ${row.path}.`,
+            );
+          }
+          await journal.reslug(projectRoot, stored.id, slug, row.slug);
+          continue;
+        }
         const i = journal.begin({
           op: 'ingest',
           slug: row.slug,
@@ -652,6 +690,18 @@ export async function applyDocsModernize(
         journal.done(i, { attachmentId });
       }
 
+      // Never retire a file or supersede its predecessor into a missing destination.
+      const liveSlugs = new Map<string, string>();
+      for (const row of survivors) {
+        const live = await store.findBySlug(row.slug, projectRoot);
+        if (!live) {
+          // @sync-invariant none:local-only an unresolved survivor stops the file phase
+          throw new DocsModernizeReceiptError(
+            `Missing survivor ${row.slug}. Roll back with --rollback ${runId}.`,
+          );
+        }
+        liveSlugs.set(row.slug, live.slug);
+      }
       const { supersedeDoc } = await import('../supersede.js');
       for (const row of plan.rows) {
         if (row.disposition !== 'merge-into' && row.disposition !== 'delete') continue;
@@ -693,17 +743,18 @@ export async function applyDocsModernize(
           );
           journal.done(i, { attachmentId });
         }
-        if (!row.target || !(await store.findBySlug(row.target, projectRoot))) continue;
-        const prior = await readSupersessionPrior(projectRoot, oldSlug, row.target);
+        const target = row.target && liveSlugs.get(row.target);
+        if (!target || target === oldSlug) continue;
+        const prior = await readSupersessionPrior(projectRoot, oldSlug, target);
         const s = journal.begin({
           op: 'supersede',
           slug: oldSlug,
-          target: row.target,
+          target,
           ...(prior ? { prior } : {}),
         });
         await supersedeDoc(projectRoot, {
           oldSlug,
-          newSlug: row.target,
+          newSlug: target,
           reason: `cleo docs modernize ${runId}: ${row.reasons.at(-1) ?? row.disposition}`,
         });
         journal.done(s);
