@@ -261,6 +261,13 @@ const OTHER_TABLES: ReadonlySet<string> = new Set(
 /** Families whose members only the sync journal and store recovery create. */
 const INTERNAL_FAMILY = /^_(sync|exodus_recovery)_/;
 
+/** `_sync_row_meta`, where a deleted row leaves its mark (store/sync/tombstones.ts). */
+const DELETION_RECORDS = stays(
+  'sync owns the records of deleted rows, and only a store where sync was set up has them; ' +
+    'without them nothing tells of a deletion, in CLEO as in a store rebuilt from AKB, and ' +
+    'nothing writes rows back today',
+);
+
 const isOther = (table: string): boolean => OTHER_TABLES.has(table) || INTERNAL_FAMILY.test(table);
 
 /**
@@ -290,6 +297,7 @@ export function memoryTablePlan(scope: TableScope, table: string): MemoryTablePl
     const live = twin === undefined ? undefined : memoryTablePlan(scope, twin);
     return live && { ...stays(`frozen copy of ${twin}`), dates: live.dates };
   }
+  if (table === '_sync_row_meta') return { ...DELETION_RECORDS, dates: null };
   if (isOther(table)) return { ...OTHER_DOMAIN, dates: null };
   if (known.kind === 'pattern') {
     // An index shadow follows its index: the longest planned name it extends.

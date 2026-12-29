@@ -140,6 +140,11 @@ export interface MemoryAkbReport {
   readonly leftOut: readonly MemoryLeftOut[];
   /** Rows of carried tables that were held back. */
   readonly held: readonly MemoryRowFinding[];
+  /**
+   * Documents and versions without a stored file that fits their digest: it is missing or
+   * damaged. Their rows are in the AKB file, which never holds the bytes of a document.
+   */
+  readonly damaged: readonly MemoryRowFinding[];
   readonly proof: MemoryProofReport;
   readonly origin: MemoryExportOrigin;
   /**

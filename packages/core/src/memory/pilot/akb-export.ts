@@ -62,13 +62,18 @@ import type {
   MemoryExportOrigin,
   MemoryTableAccount,
 } from '@cleocode/contracts/memory/akb-export.js';
-import type { MemoryBackendName, MemoryStoreScope } from '@cleocode/contracts/memory/backend.js';
+import type {
+  MemoryBackendName,
+  MemoryRowFinding,
+  MemoryStoreScope,
+} from '@cleocode/contracts/memory/backend.js';
 import type { MemoryExportReport } from '@cleocode/contracts/memory/table-plan.js';
 import { canonicalizePath, getDefaultCleoHome } from '@cleocode/paths';
 import { CleoError } from '../../errors.js';
+import { readVerifiedBlobBytes } from '../../store/blob-keep.js';
 import { probePidLiveness } from '../../store/pid-alive.js';
 import { liesIn, loadAkbEngine } from './akb-engine.js';
-import { MEMORY_AKB_SCHEMA, memorySpace, planAkbEntries } from './akb-plan.js';
+import { MEMORY_AKB_SCHEMA, memorySpace, planAkbEntries, textOf } from './akb-plan.js';
 import {
   isDeviceLabel,
   memoryOrigin,
@@ -225,6 +230,27 @@ function accounts(
   });
 }
 
+/** The column of each document table that names stored bytes by their digest. */
+const STORED_BYTES = new Map([
+  ['docs_attachments', 'sha256'],
+  ['conduit_attachments', 'content_hash'],
+  ['conduit_attachment_versions', 'content_hash'],
+]);
+
+/** The documents of a plan, held back or not, whose stored bytes are missing or damaged. */
+function damagedDocuments(plan: MemoryAkbPlan, cleoDir: string): MemoryRowFinding[] {
+  const fits = new Map<string, boolean>();
+  const rows = [...plan.entries.map(({ row, id }) => ({ row, key: id })), ...plan.held];
+  return rows.flatMap(({ row, key }) => {
+    const column = STORED_BYTES.get(row.table);
+    if (!column) return [];
+    const digest = textOf(row, column);
+    const fit = fits.get(digest) ?? readVerifiedBlobBytes(cleoDir, digest) !== null;
+    fits.set(digest, fit);
+    return fit ? [] : [{ table: row.table, key, reason: 'no stored file fits its digest' }];
+  });
+}
+
 /** Flush a file or folder. With `text`, first make the file, for its owner only. */
 function flush(path: string, text?: string): void {
   const fd = text === undefined ? openSync(path, 'r') : openSync(path, 'wx', 0o600);
@@ -337,7 +363,12 @@ async function writeStore(
   engine: AkbPilotEngine,
   partial: string,
   scope: MemoryStoreScope,
-  read: () => { report: MemoryExportReport; plan: MemoryAkbPlan; origin: MemoryExportOrigin },
+  read: () => {
+    report: MemoryExportReport;
+    plan: MemoryAkbPlan;
+    origin: MemoryExportOrigin;
+    damaged: readonly MemoryRowFinding[];
+  },
 ): Promise<ReturnType<typeof read> & { index: AkbSearchIndex | null }> {
   const store = await engine.openForExport(partial, { schema: MEMORY_AKB_SCHEMA });
   try {
@@ -394,21 +425,27 @@ export async function exportMemoryToAkb({
   const unique = `${process.pid}-${randomBytes(4).toString('hex')}`;
   const partial = `${partialPrefix(target)}${unique}.partial`;
   try {
-    const { report, plan, origin, index } = await writeStore(engine, partial, scope, () => {
-      // The loader has checked the home and the folder by now.
-      removeAbandoned(target);
-      const rows: MemoryCarriedRow[] = [];
-      const report = exportMemoryTables(storePath, scope.scope, (row) => rows.push(row));
-      const plan = planAkbEntries(rows, scope);
-      if (plan.entries.length === 0) {
-        // @sync-invariant none:local-only the new AKB file is dropped, and no synced row is written
-        throw refuse(
-          'The store holds no row to carry, so its export could not name its origin',
-          'Export a store that holds a memory. The earlier file was kept.',
-        );
-      }
-      return { report, plan, origin: memoryOrigin(scope, device, report, earlier.origin?.source) };
-    });
+    const { report, plan, origin, damaged, index } = await writeStore(
+      engine,
+      partial,
+      scope,
+      () => {
+        // The loader has checked the home and the folder by now.
+        removeAbandoned(target);
+        const rows: MemoryCarriedRow[] = [];
+        const report = exportMemoryTables(storePath, scope.scope, (row) => rows.push(row));
+        const plan = planAkbEntries(rows, scope);
+        if (plan.entries.length === 0) {
+          // @sync-invariant none:local-only the new AKB file is dropped, and no synced row is written
+          throw refuse(
+            'The store holds no row to carry, so its export could not name its origin',
+            'Export a store that holds a memory. The earlier file was kept.',
+          );
+        }
+        const origin = memoryOrigin(scope, device, report, earlier.origin?.source);
+        return { report, plan, origin, damaged: damagedDocuments(plan, dirname(storePath)) };
+      },
+    );
 
     const reader = await engine.openStore(partial);
     let proof: MemoryAkbReport['proof'];
@@ -432,6 +469,7 @@ export async function exportMemoryToAkb({
       tables: accounts(report, plan, proof),
       leftOut: report.leftOut,
       held: plan.held.map(({ table, key, reason }) => ({ table, key, reason })),
+      damaged,
       proof,
       origin,
     };

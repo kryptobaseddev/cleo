@@ -43,11 +43,13 @@ import type { MemoryProofReport, MemoryStoreScope } from '@cleocode/contracts/me
 import type { MemoryExportReport } from '@cleocode/contracts/memory/table-plan.js';
 import { getDefaultCleoHome } from '@cleocode/paths';
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
+import { readVerifiedBlobBytes, writeBlobStoreBytesSync } from '../../../store/blob-keep.js';
 import { _resetDualScopeDbCache } from '../../../store/dual-scope-db.js';
 import { mintedRowUid } from '../../../store/row-identity.js';
+import { ensureSyncSchema } from '../../../store/sync/schema.js';
 import { loadAkbEngine } from '../akb-engine.js';
 import { exportMemoryToAkb, writeMemoryEntries } from '../akb-export.js';
-import { AKB_RULES, MEMORY_AKB_SCHEMA, memorySpace, planAkbEntries } from '../akb-plan.js';
+import { AKB_RULES, MEMORY_AKB_SCHEMA, memorySpace, planAkbEntries, textOf } from '../akb-plan.js';
 import { memoryOrigin, memoryReader, proveMemoryAkb, takeBackMemoryRows } from '../akb-proof.js';
 import { exportMemoryTables } from '../export.js';
 import { memoryTablePlan } from '../table-plan.js';
@@ -147,6 +149,25 @@ function sourceOf(store: string, scope: TableScope = 'project'): Source {
   const rows: MemoryCarriedRow[] = [];
   const report = exportMemoryTables(store, scope, (row) => rows.push(row));
   return { report, rows, plan: planAkbEntries(rows, scopeOf(scope)) };
+}
+
+/** Change a store that a test owns. */
+function change<T>(store: string, use: (db: DatabaseSync) => T): T {
+  const db = new DatabaseSync(store);
+  try {
+    return use(db);
+  } finally {
+    db.close();
+  }
+}
+
+async function reading<T>(file: string, use: (reader: AkbReader) => Promise<T>): Promise<T> {
+  const reader = await loadAkbEngine('akb').openStore(file);
+  try {
+    return await use(reader);
+  } finally {
+    await reader.close();
+  }
 }
 
 /** Compare a file with the supplied snapshot in that snapshot's scope. */
@@ -465,6 +486,343 @@ describe.each(SCOPES)('an export of the %s store', (scope) => {
     } finally {
       await reader.close();
     }
+  }, 120_000);
+
+  it('gives every table and every row one of four outcomes (T16556)', async () => {
+    const store = copyOf(scope);
+    change(store, (db) => ensureSyncSchema(db));
+    const report = await exportTo(join(pilot, `${scope}.akb`), scope, store);
+    const seen = new Set<string>();
+    change(store, (db) => {
+      const tables = db.prepare("SELECT name FROM sqlite_schema WHERE type = 'table'").all();
+      for (const table of tables.map(({ name }) => String(name))) {
+        const account = report.tables.find((one) => one.table === table);
+        const whole = report.leftOut.filter((one) => one.table === table && !one.column);
+        const plan = memoryTablePlan(scope, table);
+        if (account) {
+          expect([table, plan?.dates === null, whole]).toEqual([table, false, []]);
+          const held = report.held.filter((one) => one.table === table).length;
+          const kept = Object.values(account.stays).reduce((sum, count) => sum + count, 0);
+          const rows = db.prepare(`SELECT count(*) AS n FROM "${table}"`).get()?.['n'];
+          expect([table, account.carried + kept]).toEqual([table, rows]);
+          expect(Object.keys(account.stays).every(Boolean)).toBe(true);
+          if (account.carried > 0) seen.add('carried');
+          if (held > 0) seen.add('held');
+          if (kept > held) seen.add('stays');
+        } else if (whole.length > 0) {
+          expect([table, whole.length, whole[0]?.reason]).toEqual([table, 1, expect.any(String)]);
+          seen.add('derived');
+        } else {
+          // Not read at all, so the plan alone says where it is.
+          expect([table, plan]).toEqual([
+            table,
+            { home: 'sqlite', reason: expect.stringMatching(/./), dates: null },
+          ]);
+        }
+      }
+    });
+    expect([...seen].sort()).toEqual(['carried', 'derived', 'held', 'stays']);
+  }, 120_000);
+
+  it('leaves receipts in SQLite with the reason, and names each id without a row (T16556)', async () => {
+    const table = 'brain_observations';
+    const secret = idOf(scope, `${table}:private`);
+    const store = copyOf(
+      scope,
+      `INSERT INTO brain_usage_log (entry_id, task_id, used, outcome, created_at)
+         SELECT 'O-gone', task_id, 1, 'success', '2026-03-01 00:00:00' FROM brain_usage_log LIMIT 1;
+       UPDATE brain_retrieval_log SET entry_ids = json_insert(entry_ids, '$[#]', '${secret}');`,
+    );
+    const receipts = change(store, (db) => [
+      ...new Set(
+        db
+          .prepare(
+            `SELECT entry_id AS id FROM brain_usage_log
+             UNION ALL SELECT observation_id FROM brain_promotion_log
+             UNION ALL SELECT value FROM brain_retrieval_log, json_each(entry_ids)`,
+          )
+          .all()
+          .map(({ id }) => String(id)),
+      ),
+    ]);
+    const file = join(pilot, `${scope}.akb`);
+    const report = await exportTo(file, scope, store);
+    const back = await reading(file, takeBackMemoryRows);
+    const without = (rows: readonly MemoryCarriedRow[]) => {
+      const ids = new Set(rows.map((row) => textOf(row, 'id')));
+      return receipts.filter((id) => !ids.has(id)).sort();
+    };
+    expect(without(sourceOf(store, scope).rows)).toEqual(['O-gone']);
+    // The other one has its row in SQLite, held back from the file with a reason.
+    expect(without(back)).toEqual(['O-gone', secret].sort());
+    expect(report.held).toContainEqual({ table, key: [secret], reason: 'belongs to one peer' });
+    for (const name of ['brain_usage_log', 'brain_retrieval_log', 'brain_promotion_log']) {
+      const plan = memoryTablePlan(scope, name);
+      const reason = plan?.home === 'sqlite' ? plan.reason : '';
+      const account = report.tables.find((one) => one.table === name);
+      expect(account?.rows).toBeGreaterThan(0);
+      expect(account).toMatchObject({ carried: 0, stays: { [reason]: account?.rows } });
+    }
+  }, 120_000);
+
+  it('leaves deletion records to sync, and an older file does not bring the row back (T16556)', async () => {
+    const table = 'brain_learnings';
+    const store = copyOf(
+      scope,
+      `INSERT INTO ${table} (id, insight, source, confidence, created_at)
+         VALUES ('L-gone', 'soon deleted', 'synthetic', 0.5, '2026-03-01 00:00:00');`,
+    );
+    change(store, (db) => ensureSyncSchema(db));
+    const older = join(pilot, 'older.akb');
+    const file = join(pilot, `${scope}.akb`);
+    await exportTo(older, scope, store);
+    await exportTo(file, scope, store);
+    const holds = async (path: string) =>
+      (await reading(path, takeBackMemoryRows)).some((row) => textOf(row, 'id') === 'L-gone');
+    expect(await holds(file)).toBe(true);
+
+    // Made by hand, as the sync journal would make it: this shows where a record stays, not
+    // that a deletion makes one.
+    const records = () =>
+      change(store, (db) => db.prepare('SELECT * FROM _sync_row_meta WHERE deleted = 1').all());
+    change(store, (db) =>
+      db.exec(`DELETE FROM ${table} WHERE id = 'L-gone';
+        INSERT INTO _sync_row_meta (tbl, uid, hlc, origin, version, deleted, key_json)
+          VALUES ('${table}', 'uid-gone', 'synthetic', 'synthetic', 1, 1, '["L-gone"]');`),
+    );
+    const before = records();
+    const report = await exportTo(file, scope, store);
+    expect(report.proof.ok).toBe(true);
+    expect([await holds(older), await holds(file)]).toEqual([true, false]);
+    // The older file is told from the store by the row that it still has.
+    const stale = await proveFile(older, sourceOf(store, scope));
+    expect(stale).toMatchObject({ ok: false, missing: [], extra: [{ table }] });
+    expect([before.length, records()]).toEqual([1, before]);
+    expect(memoryTablePlan(scope, '_sync_row_meta')).toEqual({
+      home: 'sqlite',
+      reason: expect.stringContaining('only a store where sync was set up has them'),
+      dates: null,
+    });
+  }, 120_000);
+
+  it('carries what was replaced without an end date, and never shows it as current (T16365)', async () => {
+    const [former, latter] = ['wallabyformer', 'quokkamarker'];
+    const store = copyOf(
+      scope,
+      `INSERT INTO brain_observations (id, type, title, narrative, created_at, superseded_by) VALUES
+         ('O-new', 'discovery', 'Newer', '${latter}', '2026-03-02 00:00:00', NULL),
+         ('O-old', 'discovery', 'Older', '${former} one', '2026-03-01 00:00:00', 'O-new'),
+         ('O-lost', 'discovery', 'Lost', '${former} two', '2026-03-01 00:00:00', 'O-none');`,
+    );
+    const file = join(pilot, `${scope}.akb`);
+    expect((await exportTo(file, scope, store)).proof.ok).toBe(true);
+    const { entries } = sourceOf(store, scope).plan;
+    const entry = (id: string) => {
+      const one = entries.find(
+        ({ row, id: [key] }) => row.table === 'brain_observations' && key === id,
+      );
+      if (!one) throw new Error(`${id} is not carried`);
+      return one;
+    };
+    const [old, lost, heir] = [entry('O-old'), entry('O-lost'), entry('O-new')];
+    const index: AkbSearchIndex = JSON.parse(readFileSync(`${file}.index.json`, 'utf8'));
+    await reading(file, async (reader) => {
+      const back = await takeBackMemoryRows(reader);
+      for (const [id, next] of [
+        ['O-old', 'O-new'],
+        ['O-lost', 'O-none'],
+      ]) {
+        const row = back.find((one) => textOf(one, 'id') === id);
+        // Its end stays unknown: no date is made up for it.
+        expect(row?.cells).toContainEqual({ column: 'invalid_at', type: 'null', value: null });
+        expect(row && textOf(row, 'superseded_by')).toBe(next);
+      }
+      const caller = memoryReader(scopeOf(scope), 'personal');
+      for (const saved of [null, index]) {
+        const led = await reader.search(caller, former, { index: saved });
+        // The old words lead to the replacement, and to nothing where it is unknown.
+        expect(led.map(({ key }) => key)).toEqual([heir.key]);
+        expect(led[0]?.snippet).not.toContain(former);
+      }
+      expect((await reader.get(caller, old.key))?.key).toBe(heir.key);
+      expect(await reader.get(caller, lost.key)).toBeNull();
+      const everything = memoryReader(scopeOf(scope), 'restricted');
+      expect((await reader.get(everything, lost.key))?.data['standing']).toBe('superseded');
+      const then = await reader.get(caller, old.key, { at: old.from });
+      expect(then?.data).toMatchObject({ standing: 'superseded', text: old.data['text'] });
+    });
+  }, 120_000);
+});
+
+describe('the documents', () => {
+  const scope = 'project';
+  /** The column of each document table that names stored bytes. */
+  const digests = {
+    docs_attachments: 'sha256',
+    conduit_attachments: 'content_hash',
+    conduit_attachment_versions: 'content_hash',
+  };
+
+  it('are in the project store only, so the global one can lose none (T16556)', () => {
+    const tables = [...Object.keys(digests), 'conduit_doc_heads', 'conduit_attachment_approvals'];
+    const held = (of: TableScope) =>
+      change(copyOf(of), (db) =>
+        tables.filter((name) => db.prepare('SELECT 1 FROM sqlite_schema WHERE name = ?').get(name)),
+      );
+    expect([held('project'), held('global')]).toEqual([tables, []]);
+    expect(tables.filter((name) => memoryTablePlan('global', name))).toEqual([]);
+  });
+
+  it('are checked by the export, which names each one whose bytes changed or are gone (T16556)', async () => {
+    const store = copyOf(scope);
+    const written = new Map<string, { table: string; key: string[] }>();
+    change(store, (db) => {
+      for (const [table, column] of Object.entries(digests)) {
+        const [id] = AKB_RULES[table]?.key ?? [];
+        for (const { key } of db.prepare(`SELECT ${id} AS key FROM ${table}`).all()) {
+          const bytes = Buffer.from(`${table} ${key} \u00e9\0\r\n`);
+          const sha = hash('sha256', bytes);
+          writeBlobStoreBytesSync(dirname(store), sha, bytes);
+          db.prepare(`UPDATE ${table} SET ${column} = ? WHERE ${id} = ?`).run(sha, String(key));
+          written.set(sha, { table, key: [String(key)] });
+        }
+      }
+    });
+    expect(new Set([...written.values()].map(({ table }) => table)).size).toBe(3);
+    const file = join(pilot, `${scope}.akb`);
+    expect(await exportTo(file, scope, store)).toMatchObject({ damaged: [], proof: { ok: true } });
+    // The digests that come back from AKB lead to the very bytes.
+    const back = (await reading(file, takeBackMemoryRows)).flatMap((row) => {
+      const column = Object.entries(digests).find(([table]) => table === row.table)?.[1];
+      return column ? [textOf(row, column)] : [];
+    });
+    expect(back.sort()).toEqual([...written.keys()].sort());
+    for (const sha of back) {
+      const { table, key } = written.get(sha) ?? {};
+      expect(readVerifiedBlobBytes(dirname(store), sha)?.toString()).toBe(
+        `${table} ${key} \u00e9\0\r\n`,
+      );
+    }
+
+    // One byte of one file, and the whole of another. Both rows are still carried.
+    const [changed = '', gone = ''] = ['conduit_attachment_versions', 'docs_attachments'].map(
+      (table) => [...written].find(([, one]) => one.table === table)?.[0],
+    );
+    const blob = (sha: string) => join(dirname(store), 'blobs', 'blobs', sha);
+    const bytes = readFileSync(blob(changed));
+    bytes[3] = (bytes[3] ?? 0) ^ 1;
+    writeFileSync(blob(changed), bytes);
+    rmSync(blob(gone));
+    const report = await exportTo(file, scope, store);
+    expect(report.proof.ok).toBe(true);
+    const reason = 'no stored file fits its digest';
+    expect(report.damaged).toHaveLength(2);
+    expect(report.damaged).toEqual(
+      expect.arrayContaining([changed, gone].map((sha) => ({ ...written.get(sha), reason }))),
+    );
+  }, 120_000);
+
+  /** A store whose first document has three versions, the last one its head. */
+  function threeVersions(): { store: string; doc: string } {
+    const store = copyOf(scope);
+    const doc = change(store, (db) => {
+      const uid = String(
+        db.prepare('SELECT attachment_uid AS uid FROM conduit_doc_heads').get()?.['uid'],
+      );
+      const add = db.prepare(
+        `INSERT INTO conduit_attachment_versions (id, uid, attachment_uid, parent_version_uid,
+           version_number, author_agent_id, storage_key, content_hash, original_size,
+           compressed_size, tokens, created_at)
+         SELECT ?, ?, attachment_uid, ?, ?, author_agent_id, storage_key, ?, 1, 1, 1, ?
+         FROM conduit_attachment_versions WHERE attachment_uid = ? AND version_number = 1`,
+      );
+      const first = db
+        .prepare('SELECT uid FROM conduit_attachment_versions WHERE attachment_uid = ?')
+        .all(uid);
+      expect(first).toHaveLength(1);
+      let parent = String(first[0]?.['uid']);
+      // Added out of their order, so that no order of the rows can stand in for the numbers.
+      const next = [2, 3].map((number) => {
+        const at = `2026-02-0${number}T00:00:00.000Z`;
+        const id = `v-${9 - number}`;
+        const own = mintedRowUid(scope, 'conduit_attachment_versions', [id], at);
+        const values = [id, own, parent, number, hash('sha256', id), at, uid] as const;
+        parent = own;
+        return values;
+      });
+      for (const values of next.reverse()) add.run(...values);
+      db.prepare('UPDATE conduit_doc_heads SET head_version_uid = ? WHERE attachment_uid = ?').run(
+        parent,
+        uid,
+      );
+      return uid;
+    });
+    return { store, doc };
+  }
+
+  it('carries the versions of a document in their order, with its head (T16556)', async () => {
+    const { store, doc } = threeVersions();
+    const history = (rows: readonly MemoryCarriedRow[]) => {
+      const of = (table: string) =>
+        rows.filter((row) => row.table === table && textOf(row, 'attachment_uid') === doc);
+      const cell = (row: MemoryCarriedRow, name: string) =>
+        row.cells.find(({ column }) => column === name)?.value;
+      return {
+        versions: of('conduit_attachment_versions')
+          .map((row) => [
+            Number(cell(row, 'version_number')),
+            textOf(row, 'uid'),
+            textOf(row, 'parent_version_uid'),
+            textOf(row, 'content_hash'),
+          ])
+          .sort(([a], [b]) => Number(a) - Number(b)),
+        head: of('conduit_doc_heads').map((row) => textOf(row, 'head_version_uid')),
+      };
+    };
+    const file = join(pilot, `${scope}.akb`);
+    expect((await exportTo(file, scope, store)).proof.ok).toBe(true);
+    const found = history(await reading(file, takeBackMemoryRows));
+    expect(found).toEqual(history(sourceOf(store, scope).rows));
+    const [one, two, three] = found.versions;
+    expect(found.versions.map(([number]) => number)).toEqual([1, 2, 3]);
+    expect([two?.[2], three?.[2], found.head]).toEqual([one?.[1], two?.[1], [three?.[1]]]);
+  }, 120_000);
+
+  it('are proven to have the right head, also where the plan itself is wrong (T16556)', async () => {
+    const { store, doc } = threeVersions();
+    const source = sourceOf(store);
+    const version = (number: number) =>
+      source.plan.entries.find(
+        ({ row }) =>
+          row.table === 'conduit_attachment_versions' &&
+          textOf(row, 'attachment_uid') === doc &&
+          textOf(row, 'version_number') === String(number),
+      );
+    const other = version(2);
+    if (!other) throw new Error('the document has no second version');
+    const table = 'conduit_doc_heads';
+    // The plan that writes the file and judges it ties the head to an earlier version.
+    const entries = source.plan.entries.map((entry) =>
+      entry.row.table === table && entry.id[0] === doc
+        ? { ...entry, data: { ...entry.data, to: [other.key] } }
+        : entry,
+    );
+    const swapped = { ...source, plan: { ...source.plan, entries } };
+    const engine = loadAkbEngine('akb');
+    const file = join(pilot, 'swapped.akb');
+    const made = await engine.openForExport(file, { schema: MEMORY_AKB_SCHEMA });
+    try {
+      const origin = memoryOrigin(scopeOf(scope), DEVICE, source.report);
+      await writeMemoryEntries(engine, made, origin, entries);
+    } finally {
+      await made.close();
+    }
+    expect(await proveFile(file, swapped)).toMatchObject({
+      ok: false,
+      missing: [],
+      changed: [{ table, key: [doc], reason: 'does not lead to the version that is the head' }],
+      extra: [],
+    });
   }, 120_000);
 });
 
