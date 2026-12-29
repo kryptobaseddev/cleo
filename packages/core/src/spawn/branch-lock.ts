@@ -43,6 +43,7 @@ import {
   prependPathEntry,
   resolveWorktreeRootForHash,
 } from '@cleocode/paths';
+import { isLocalOnlyGitRepo } from '../git/base-ref.js';
 import { shellQuoteAlways } from '../lib/shell-quote.js';
 import {
   type LocalOnlySpawn,
@@ -400,7 +401,7 @@ export function pruneWorktree(
   if (!disposal.removed) {
     const error = disposal.kept
       ? (disposal.keptReason ?? '')
-      : `Worktree ${worktreePath} kept: ${disposal.keptReason ?? 'not proven preserved'}. Commit and push the work, then run \`cleo worktree destroy ${taskId}\` (or \`--force\` to archive it and remove it).`;
+      : `Worktree ${worktreePath} kept: ${disposal.keptReason ?? 'not proven preserved'}. ${isLocalOnlyGitRepo(gitRoot) ? 'Commit the work and merge it into the local default branch' : 'Commit and push the work'}, then run \`cleo worktree destroy ${taskId}\` (or \`--force\` to archive it and remove it).`;
     try {
       const logPath =
         opts.auditLogPath ?? join(projectRoot, '.cleo', 'audit', 'worktree-prune.jsonl');

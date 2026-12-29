@@ -757,7 +757,15 @@ describe('destroyWorktree goes through the engine (T13924 AC4)', () => {
     expect(kept.worktreeRemoved).toBe(false);
     expect(kept.dirty).toBe(true);
     expect(kept.error).toContain('not proven preserved');
+    expect(kept.error).toContain('Commit and push it');
     expect(existsSync(join(wt, 'wip.ts'))).toBe(true);
+
+    // T15353 AC5: without a remote the text names the local merge, not a push.
+    git(repo, 'remote', 'remove', 'origin');
+    const local = await destroyWorktree(repo, { taskId: 'T9', deleteBranch: false });
+    expect(local.worktreeRemoved).toBe(false);
+    expect(local.error).toContain('merge it into the local default branch');
+    expect(local.error).not.toContain('push');
 
     const forced = await destroyWorktree(repo, { taskId: 'T9', deleteBranch: false, force: true });
     expect(forced.worktreeRemoved).toBe(true);

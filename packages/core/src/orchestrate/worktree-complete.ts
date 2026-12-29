@@ -42,6 +42,7 @@
 import { existsSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import type { WorktreeLifecycleState } from '@cleocode/contracts';
+import { isLocalOnlyGitRepo } from '../git/base-ref.js';
 import {
   completeAgentWorktreeIntegration,
   type WorktreeIntegrationResult,
@@ -205,12 +206,16 @@ function buildRecoverySteps(
   taskId: string,
   worktreePath: string,
   _branch: string,
+  projectRoot: string,
 ): readonly string[] {
   return [
     `cd ${worktreePath}`,
     'git status                      # inspect conflicted files',
     'git rebase --continue           # OR resolve + git commit',
-    'git push origin HEAD            # push resolution upstream',
+    // T15353 AC5: nowhere to push without a remote.
+    ...(isLocalOnlyGitRepo(projectRoot)
+      ? []
+      : ['git push origin HEAD            # push resolution upstream']),
     `cleo orchestrate worktree-complete ${taskId} --resolve manual`,
   ];
 }
@@ -504,7 +509,7 @@ export function completeWorktreeForTask(
     recovery: {
       worktreePath,
       branch,
-      steps: buildRecoverySteps(taskId, worktreePath, branch),
+      steps: buildRecoverySteps(taskId, worktreePath, branch, projectRoot),
     },
   };
 }
