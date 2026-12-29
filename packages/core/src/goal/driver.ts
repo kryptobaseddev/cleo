@@ -43,6 +43,18 @@ export const NO_TURNS: GoalTurns = {
   waitUntil: null,
 };
 
+/**
+ * The turns with an unknown time where a Stop is known to have arrived but the
+ * read did not say when: the binding time would then pass for a quiet time.
+ *
+ * @param turns - The recorded turns.
+ * @param seen - Whether the runtime has seen a Stop from the bound session.
+ * @returns The turns, without a binding time in that case.
+ */
+export function knownGoalTurns(turns: GoalTurns, seen: boolean): GoalTurns {
+  return seen && turns.lastTurnAt === null ? { ...turns, boundAt: null } : turns;
+}
+
 /** Since when no turn has ended; a later rebinding starts the count again. */
 export function goalQuietSince(turns: GoalTurns): number | null {
   const { lastTurnAt, boundAt } = turns;
@@ -150,22 +162,23 @@ function reopen(harness: string, sessionId: string | null): string {
  * Say whether a harness is driving an unfinished run now.
  *
  * @param run - The run as the runtime reports it.
- * @param turns - Its recorded turns.
+ * @param recorded - Its recorded turns.
  * @param hookFile - The hook file the start recorded, or `null` when none was.
  * @param now - Epoch milliseconds.
  * @returns The state, one plain line, and the next step when there is one.
  */
 export function goalDriver(
   run: Pick<GoalRuntimeStatus, 'goal' | 'status' | 'bound' | 'harness'>,
-  turns: GoalTurns,
+  recorded: GoalTurns,
   hookFile: string | null,
   now: number = Date.now(),
 ): GoalDriver {
+  const seen = run.bound ? run.bound.seen === true : recorded.lastTurnAt !== null;
+  const turns = knownGoalTurns(recorded, seen);
   const { lastTurnAt, boundAt, waitUntil } = turns;
   const harness = run.bound?.harness ?? run.harness?.name ?? 'the harness';
   const moving = isGoalMoving(run.status);
   const stalled = goalStalledSince(run.status, turns, now) !== null;
-  const seen = run.bound ? run.bound.seen === true : lastTurnAt !== null;
   const found = hookFile === null ? 'unknown' : inspectStopHook(hookFile, harness);
   const delivered = seen && found !== 'not-configured' && !(stalled && found === 'untrusted');
   const hook: GoalHookState = delivered ? 'delivered' : found;
@@ -177,9 +190,11 @@ export function goalDriver(
   const last =
     lastTurnAt !== null
       ? `Its last turn ended ${iso(lastTurnAt)}.`
-      : boundAt !== null
-        ? `No Stop from ${harness} has arrived since ${iso(boundAt)}.`
-        : 'CLEO has no record of a turn.';
+      : seen
+        ? `Stops from ${harness} have arrived; CLEO could not read when the last one did.`
+        : boundAt !== null
+          ? `No Stop from ${harness} has arrived since ${iso(boundAt)}.`
+          : 'CLEO has no record of a turn.';
   const missing = `${hookFile} has no CLEO Stop hook`;
   let line: string;
   if (!moving) {
@@ -190,7 +205,7 @@ export function goalDriver(
   else if (hook === 'untrusted')
     line = `Goal ${run.goal} cannot continue: Codex has no trust record for the CLEO Stop hook in ${hookFile}.`;
   else if (stalled) line = `Goal ${run.goal} is quiet: its host is gone or still in one long turn.`;
-  else line = `No host is proven to drive goal ${run.goal} yet.`;
+  else line = `No host is proven to drive goal ${run.goal} now.`;
 
   const copy = harness === 'codex' && hookFile !== null ? codexCopyWarning(hookFile) : null;
   let fix: string | undefined;
@@ -216,12 +231,20 @@ export function goalDriver(
 /**
  * The hook file `cleo goal start` wired for a run, from the project's start journal.
  *
+ * A run can be bound to another session later. The file of the session that
+ * started it then says nothing about the one that drives it now.
+ *
  * @param projectRoot - Project root.
  * @param runId - The run.
- * @returns The file, or `null` when the start recorded none.
+ * @param binding - The harness and session the run is bound to now.
+ * @returns The file, or `null` when the start recorded none for this binding.
  */
-export function recordedHookFile(projectRoot: string, runId: string | null): string | null {
-  if (runId === null) return null;
+export function recordedHookFile(
+  projectRoot: string,
+  runId: string | null,
+  binding: { readonly harness: string | null; readonly sessionId: string | null },
+): string | null {
+  if (runId === null || binding.harness === null || binding.sessionId === null) return null;
   let text: string;
   try {
     text = readFileSync(join(projectRoot, '.cleo', 'audit', 'goal-start.jsonl'), 'utf8');
@@ -230,8 +253,16 @@ export function recordedHookFile(projectRoot: string, runId: string | null): str
   }
   for (const line of text.split('\n').reverse()) {
     if (!line.includes(runId)) continue;
-    const entry = safeParseJson<{ runId?: string; hookFile?: string }>(line);
-    if (entry?.runId === runId) return typeof entry.hookFile === 'string' ? entry.hookFile : null;
+    const entry = safeParseJson<{
+      runId?: string;
+      harness?: string;
+      harnessSessionId?: string;
+      hookFile?: string;
+    }>(line);
+    if (entry?.runId !== runId) continue;
+    const same =
+      entry.harness === binding.harness && entry.harnessSessionId === binding.sessionId;
+    return same && typeof entry.hookFile === 'string' ? entry.hookFile : null;
   }
   return null;
 }

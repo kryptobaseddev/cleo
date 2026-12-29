@@ -17,6 +17,7 @@ import {
   goalStalledSince,
   goalStopHooks,
   inspectStopHook,
+  knownGoalTurns,
   NO_TURNS,
   recordedHookFile,
 } from '../driver.js';
@@ -140,6 +141,23 @@ describe('goalDriver', () => {
     expect(fresh.line).toMatch(/No host is proven.*No Stop from codex/);
   });
 
+  it('Stops that arrived at an unknown time are neither missing nor a long quiet time', () => {
+    hooks(CLEO);
+    // The runtime counted Stops, but its turns could not be read in time.
+    const driver = goalDriver(run('running', true), turns({}), file, NOW);
+    expect(driver).toMatchObject({
+      driven: 'unknown',
+      lastTurnAt: null,
+      quietSince: null,
+      hook: 'delivered',
+      line: expect.stringContaining('Stops from codex have arrived'),
+    });
+    expect(driver.line).not.toMatch(/No Stop|quiet/);
+    expect(driver).not.toHaveProperty('fix');
+    expect(goalStalledSince('running', knownGoalTurns(turns({}), true), NOW)).toBeNull();
+    expect(goalStalledSince('running', knownGoalTurns(turns({}), false), NOW)).toBe(LONG_AGO);
+  });
+
   it('shows a waiting goal as waiting, not as stalled', () => {
     hooks(CLEO);
     const held = turns({ lastTurnAt: LONG_AGO, waitUntil: NOW + 1_000 });
@@ -162,18 +180,24 @@ describe('goalDriver', () => {
 });
 
 describe('the hook file of a start', () => {
-  it('is read from the journal line of that run only', () => {
+  it('is read from the journal line of that run and that session only', () => {
+    const at = { harness: 'codex', sessionId: 's1' };
+    const by = { harness: 'codex', harnessSessionId: 's1' };
     mkdirSync(join(dir, '.cleo', 'audit'), { recursive: true });
-    expect(recordedHookFile(dir, 'r1')).toBeNull();
+    expect(recordedHookFile(dir, 'r1', at)).toBeNull();
     writeFileSync(
       join(dir, '.cleo', 'audit', 'goal-start.jsonl'),
       [{ runId: 'r1', hookFile: file }, { runId: 'r2' }, { runId: 'r3', hookFile: 'x' }]
-        .map((line) => `${JSON.stringify(line)}\n`)
+        .map((line) => `${JSON.stringify({ ...by, ...line })}\n`)
         .join(''),
     );
-    expect(recordedHookFile(dir, 'r1')).toBe(file);
-    expect(recordedHookFile(dir, 'r2')).toBeNull();
-    expect(recordedHookFile(dir, null)).toBeNull();
+    expect(recordedHookFile(dir, 'r1', at)).toBe(file);
+    expect(recordedHookFile(dir, 'r2', at)).toBeNull();
+    expect(recordedHookFile(dir, null, at)).toBeNull();
+    // Bound to another session or harness since, or to one CLEO cannot read.
+    expect(recordedHookFile(dir, 'r1', { ...at, sessionId: 's2' })).toBeNull();
+    expect(recordedHookFile(dir, 'r1', { ...at, harness: 'claude' })).toBeNull();
+    expect(recordedHookFile(dir, 'r1', { ...at, sessionId: null })).toBeNull();
   });
 });
 

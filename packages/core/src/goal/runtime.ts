@@ -55,6 +55,7 @@ import {
   goalStalledSince,
   inspectStopHook,
   isGoalMoving,
+  knownGoalTurns,
   NO_TURNS,
 } from './driver.js';
 
@@ -842,7 +843,9 @@ export async function readResumeGoal(
     const turns = isGoalMoving(status)
       ? await within(turnsOf(api, realpathSync(projectRoot), goal, runId, env), deadline)
       : undefined;
-    const stalledSince = turns ? goalStalledSince(status, turns) : null;
+    const stalledSince = turns
+      ? goalStalledSince(status, knownGoalTurns(turns, run.bound?.seen === true))
+      : null;
     const summary: ResumeGoal = {
       status,
       selection: finished ? 'latest-finished' : 'latest-live',

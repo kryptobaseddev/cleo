@@ -170,7 +170,10 @@ export async function goalStatus(
     report.driver = goalDriver(
       run,
       { ...turns, boundAt: turns.boundAt ?? bound?.at ?? null },
-      recordedHookFile(root, run.runId),
+      recordedHookFile(root, run.runId, {
+        harness: bound?.harness ?? null,
+        sessionId: turns.sessionId,
+      }),
     );
   }
   return engineSuccess(report);
