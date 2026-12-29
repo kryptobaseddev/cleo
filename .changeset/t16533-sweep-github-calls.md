@@ -2,5 +2,5 @@
 id: t16533-sweep-github-calls
 tasks: [T16533, T16543]
 kind: fix
-summary: 'The merge sweep closes the tasks of a new merge first and uses far fewer GitHub requests. It asks each question once per run, reads the status of all open pull requests in one request, and reads a waiting pull request only when it has time to judge it. A pull request with many tasks goes on where the last sweep stopped, and a sweep that is stopped leaves its pull requests due for the next one.'
+summary: 'The merge sweep closes the tasks of a new merge first and uses far fewer GitHub requests. It first asks once whether the CI run of the merge commit has finished; until then all tasks of that pull request wait and nothing else is asked. It shares an answer for at most two minutes, and never one about a run still going. It reads the status of all open pull requests in one request, and a waiting pull request only when it has time to judge it. A pull request with many tasks goes on where the last sweep stopped, with any line added since, and a sweep that is stopped leaves its pull requests due for the next one.'
 ---

@@ -246,11 +246,21 @@ it.skipIf(process.platform === 'win32')(
         forgetGhAnswers('abc');
         ask();
         expect(count()).toBe(7);
+        // Two minutes on, the answer may have changed.
+        const now = Date.now();
+        const clock = vi.spyOn(Date, 'now').mockReturnValue(now + 119_000);
+        ask();
+        expect(count()).toBe(7);
+        clock.mockReturnValue(now + 121_000);
+        ask();
+        ask();
+        expect(count()).toBe(8);
+        clock.mockRestore();
       },
       { only: 'gh' },
     );
     await withQueryCache(async () => ask(), { only: 'gh' });
-    expect(count()).toBe(8);
+    expect(count()).toBe(9);
   },
 );
 

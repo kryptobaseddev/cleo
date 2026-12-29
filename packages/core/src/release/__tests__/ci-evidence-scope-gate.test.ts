@@ -29,7 +29,7 @@ import { join } from 'node:path';
 import type { EvidenceValidationContext, ReviewVerdict, Task } from '@cleocode/contracts';
 import type { CiScopeGateConfig } from '@cleocode/contracts/project-context.js';
 import type { CiScopeManifest } from '@cleocode/contracts/release/ci-scope-manifest.js';
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { createTestDb, type TestDbEnv } from '../../store/__tests__/test-db-helper.js';
 import { resetDbState } from '../../store/sqlite.js';
 import { addTask } from '../../tasks/add.js';
@@ -1334,6 +1334,8 @@ interface FakeGhFixture {
   readonly workflowRunsBySha: Record<string, Array<Record<string, unknown>>>;
   readonly backfillRuns: Array<Record<string, unknown>>;
   readonly artifactsByRunId: Record<string, { artifact: string; content: string }>;
+  /** What `gh run list --commit` answers. */
+  readonly ciRunsBySha?: Record<string, Array<Record<string, unknown>>>;
   readonly checkSuitesById?: Record<string, Record<string, unknown>>;
 }
 
@@ -1420,7 +1422,7 @@ if (args[0] === 'pr' && args[1] === 'view') {
   process.exit(0);
 }
 if (args[0] === 'run' && args[1] === 'list') {
-  console.log('[]');
+  console.log(JSON.stringify((fixture.ciRunsBySha ?? {})[args[args.indexOf('--commit') + 1]] ?? []));
   process.exit(0);
 }
 if (args[0] === 'run' && args[1] === 'download') {
@@ -2009,7 +2011,8 @@ describe('real end-to-end merge-close sweep on faithful hub T129/PR#224 and T179
     );
   }, 60_000);
 
-  it('asks GitHub no more for a PR with 30 tasks than for one with a single task, and closes them all (T16533)', async () => {
+  /** Land one docs PR per entry of `counts` (#224, then #226), each naming that many tasks. */
+  async function landPrsNaming(counts: readonly number[]) {
     const repo = initHubGitRepo();
     writeFileSync(join(env.cleoDir, 'project-context.json'), JSON.stringify(ROBLOX_CONTEXT));
     writeFileSync(
@@ -2025,9 +2028,12 @@ describe('real end-to-end merge-close sweep on faithful hub T129/PR#224 and T179
       }),
     );
     const cases = [
-      { number: 224, ...repo.pr224, path: 'docs/architecture/ohio-extraction.md', tasks: 1 },
-      { number: 226, ...repo.pr226, path: 'docs/design/economy.md', tasks: 30 },
-    ];
+      { number: 224, ...repo.pr224, path: 'docs/architecture/ohio-extraction.md' },
+      { number: 226, ...repo.pr226, path: 'docs/design/economy.md' },
+    ].flatMap((c, i) => {
+      const tasks = counts[i];
+      return tasks === undefined ? [] : [{ ...c, tasks }];
+    });
     const fixture = {
       repo: 'kryptobaseddev/ohio-extraction',
       mergedPrs: [] as MergedPrRecord[],
@@ -2035,6 +2041,7 @@ describe('real end-to-end merge-close sweep on faithful hub T129/PR#224 and T179
       checkRunsBySha: {} as FakeGhFixture['checkRunsBySha'],
       workflowRunsBySha: {} as FakeGhFixture['workflowRunsBySha'],
       backfillRuns: [],
+      ciRunsBySha: {} as NonNullable<FakeGhFixture['ciRunsBySha']>,
       artifactsByRunId: {} as FakeGhFixture['artifactsByRunId'],
     };
     const named: string[][] = [];
@@ -2104,26 +2111,72 @@ describe('real end-to-end merge-close sweep on faithful hub T129/PR#224 and T179
         content: toBytes(manifest).toString('utf-8'),
       };
     }
-    const { binDir } = installGhShim(fixture);
+    const { binDir, fixturePath } = installGhShim(fixture);
     shimBins.push(binDir);
     process.env['PATH'] = `${binDir}:${origPath ?? '/usr/bin:/bin'}`;
-
     const log = join(binDir, 'calls.log');
-    const asked: string[][] = [];
-    for (const [i, { number }] of cases.entries()) {
+    /** Sweep one PR; the result and every `gh` call it made. */
+    const sweep = async (prNumber: number, deps = defaultMergeCloseDeps) => {
+      writeFileSync(fixturePath, JSON.stringify(fixture));
       writeFileSync(log, '');
-      const result = await sweepMergedClosures(
-        root,
-        { force: true, prNumbers: [number] },
-        defaultMergeCloseDeps,
-      );
-      // The same tasks close with and without the shared answers; only the calls differ.
-      expect(result.closed, JSON.stringify(result.prs, null, 2)).toEqual(named[i]);
-      asked.push(readFileSync(log, 'utf-8').trim().split('\n'));
-    }
-    const [one, thirty] = asked;
-    expect(thirty?.length, thirty?.join('\n')).toBe(one?.length);
+      const result = await sweepMergedClosures(root, { force: true, prNumbers: [prNumber] }, deps);
+      return { result, calls: readFileSync(log, 'utf-8').trim().split('\n') };
+    };
+    return { repo, named, fixture, fixturePath, sweep };
+  }
+
+  it('asks GitHub no more for a PR with 30 tasks than for one with a single task, and closes them all (T16533)', async () => {
+    const { named, sweep } = await landPrsNaming([1, 30]);
+    const one = await sweep(224);
+    expect(one.result.closed, JSON.stringify(one.result.prs, null, 2)).toEqual(named[0]);
+    const thirty = await sweep(226);
+    // The same tasks close with and without the shared answers; only the calls differ.
+    expect(thirty.result.closed, JSON.stringify(thirty.result.prs, null, 2)).toEqual(named[1]);
+    expect(thirty.calls.length, thirty.calls.join('\n')).toBe(one.calls.length);
   }, 180_000);
+
+  it('asks once whether the run of the merge commit is finished; until then all 29 tasks wait (T16533)', async () => {
+    const { repo, named, fixture, sweep } = await landPrsNaming([29]);
+    const run = { databaseId: 77, status: 'in_progress', conclusion: '' };
+    fixture.ciRunsBySha[repo.pr224.merge] = [run];
+    const going = await sweep(224);
+    expect(going.result.closed).toEqual([]);
+    expect(going.result.waiting).toBe(29);
+    expect(going.result.prs[0]?.outcomes[0]?.reason).toContain('nothing closes until it finishes');
+    expect(going.calls.filter((c) => c.startsWith('["run","list"'))).toHaveLength(1);
+    expect(going.calls.length, going.calls.join('\n')).toBeLessThanOrEqual(6);
+    Object.assign(run, { status: 'completed', conclusion: 'success' });
+    const finished = await sweep(224);
+    expect(finished.result.closed, JSON.stringify(finished.result.prs, null, 2)).toEqual(named[0]);
+  }, 180_000);
+
+  it('a check that turned red two minutes after it was read keeps the task open (T16533)', async () => {
+    const { repo, named, fixture, fixturePath, sweep } = await landPrsNaming([1]);
+    const now = Date.now;
+    let later = 0;
+    const clock = vi.spyOn(Date, 'now').mockImplementation(() => now() + later);
+    try {
+      const { result } = await sweep(224, {
+        ...defaultMergeCloseDeps,
+        record: async (...args) => {
+          const recorded = await defaultMergeCloseDeps.record(...args);
+          expect(recorded).toEqual({ ok: true });
+          const runs = [
+            ...(fixture.checkRunsBySha[repo.pr224.merge] ?? []),
+            ...(fixture.workflowRunsBySha[repo.pr224.merge] ?? []),
+          ];
+          for (const run of runs) run['conclusion'] = 'failure';
+          writeFileSync(fixturePath, JSON.stringify(fixture));
+          later = 121_000;
+          return recorded;
+        },
+      });
+      expect(result.closed).toEqual([]);
+      expect((await env.accessor.loadSingleTask(named[0]?.[0] ?? ''))?.status).not.toBe('done');
+    } finally {
+      clock.mockRestore();
+    }
+  }, 60_000);
 
   it('preserves merge job workflowName so failed or pending jobs under required "CI" or "CI / Unit Tests" never turn into N/A under default implemented-only docs policy (AC3)', async () => {
     const repo = initHubGitRepo();

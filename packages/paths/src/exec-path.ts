@@ -805,9 +805,13 @@ type QueryAnswer = string | Error | Promise<string | null>;
 interface QueryScope {
   answers: Map<string, QueryAnswer>;
   ghOnly: boolean;
+  /** When each shared `gh` answer was read (ms). */
+  readAt: Map<string, number>;
   /** What {@link forgetGhAnswers} already dropped once. */
   forgotten: Set<string>;
 }
+/** How long an operation that also writes may share one `gh` answer: a check can turn red (T16533). */
+const GH_ANSWER_MAX_AGE_MS = 2 * 60_000;
 /** A run or job that has not finished, in any shape `gh` prints it. */
 const UNFINISHED_RUN = /"status":\s*"(?:queued|in_progress|pending|waiting|requested)"/i;
 let queryScope: AsyncLocalStorage<QueryScope> | undefined;
@@ -821,7 +825,8 @@ function sharedAnswers(file: 'git' | 'gh'): Map<string, QueryAnswer> | undefined
  * Share read-only Git and GitHub answers for one command, including nested plans.
  * @remarks Outside this scope even a warm process reads the checkout afresh.
  * With `only: 'gh'` (an operation that also writes, T16533) every Git read stays
- * fresh, and a `gh` read that failed or names an unfinished run is asked again.
+ * fresh, and a `gh` read that failed, names an unfinished run or is two minutes old is
+ * asked again.
  *
  * @typeParam T - Result of the operation.
  * @param read - Plan, resume or merge sweep operation.
@@ -837,7 +842,10 @@ export function withQueryCache<T>(read: () => Promise<T>, opts: { only?: 'gh' } 
   const ghOnly = opts.only === 'gh';
   const outer = queryScope.getStore();
   if (outer && (outer.ghOnly || !ghOnly)) return read();
-  return queryScope.run({ answers: new Map(), ghOnly, forgotten: new Set() }, read);
+  return queryScope.run(
+    { answers: new Map(), ghOnly, readAt: new Map(), forgotten: new Set() },
+    read,
+  );
 }
 
 function queryKey(
@@ -910,16 +918,22 @@ export function execQuerySync(
     String(options.cwd ?? process.cwd()),
     options.env ?? process.env,
   );
+  const scope = queryScope?.getStore();
+  const readAt = scope?.ghOnly ? scope.readAt : undefined;
+  if (Date.now() - (readAt?.get(key) ?? Infinity) >= GH_ANSWER_MAX_AGE_MS) cache.delete(key);
   const hit = cache.get(key);
   if (hit instanceof Error) throw hit;
   if (typeof hit === 'string' && Buffer.byteLength(hit) <= (options.maxBuffer ?? 1024 * 1024))
     return hit;
   try {
+    // An answer is as old as its question.
+    const askedAt = Date.now();
     const out = execFileSync(file, args, options);
-    if (!queryScope?.getStore()?.ghOnly || !UNFINISHED_RUN.test(out)) cache.set(key, out);
+    if (!readAt || !UNFINISHED_RUN.test(out)) cache.set(key, out);
+    readAt?.set(key, askedAt);
     return out;
   } catch (error) {
-    if (error instanceof Error && !queryScope?.getStore()?.ghOnly) {
+    if (error instanceof Error && !readAt) {
       const unavailable =
         file === 'gh' && args[0] === '--version' && 'code' in error && error.code === 'ENOENT';
       if (unavailable || exited(error)) cache.set(key, error);

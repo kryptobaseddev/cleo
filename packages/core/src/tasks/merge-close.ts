@@ -68,6 +68,7 @@ import type { CiScopeManifestRef } from '@cleocode/contracts/release/ci-scope-ma
 import {
   boundedExecOptions,
   clearQueryCache,
+  execQuerySync,
   readPortableProjectId,
   withQueryCache,
 } from '@cleocode/paths';
@@ -738,8 +739,8 @@ interface WaitingEntry {
   lines: Array<{ taskId: string; acs: string[] }>;
   /** Whether it waits only for reviewer verdicts (re-judged locally, no gh). */
   verdictOnly: boolean;
-  /** Tasks of the PR no sweep has judged yet: the time ran out between them (T16543). */
-  pending?: string[];
+  /** Set while the time ran out between the PR's tasks: the lines already judged (T16543). */
+  judged?: string[];
   /** The last waiting reason. */
   reason: string;
   /** Fingerprint of its tasks' verdicts when last judged; a change re-judges it at once. */
@@ -1631,13 +1632,9 @@ async function mergeCiWait(
   const context = createTaskCommandContext(storeRoot, root);
   const sha = pr.mergeCommitSha;
   if (sha === null) return null;
-  const check = (await deps.requiredChecks(storeRoot, 'push'))[0];
-  if (check === undefined) return null;
-  // T14535: a required check is a job; its run is found by its workflow.
-  const workflow = deps.requiredCheckWorkflow
-    ? await deps.requiredCheckWorkflow(storeRoot, check)
-    : check;
-  const run = await deps.mergeCiRun(root, sha, workflow);
+  const found = await mergeRunOf(storeRoot, root, sha, deps);
+  if (found === null) return null;
+  const { check, workflow, run } = found;
   const short = sha.slice(0, 12);
   if (run !== null && 'error' in run) {
     const missing =
@@ -1663,11 +1660,8 @@ async function mergeCiWait(
     return { reason: `no ${workflow} run on merge commit ${short} yet`, reran: false };
   // T14874: every wait and refusal on a run names the run, so a reader opens it.
   const seen = run.url ? ` (run ${run.url})` : ` (run ${run.runId})`;
-  if (run.status !== 'completed')
-    return {
-      reason: `${workflow} on merge commit ${short} is ${run.status}${seen}; nothing closes until it finishes green`,
-      reran: false,
-    };
+  const unfinished = unfinishedRunReason(workflow, sha, run);
+  if (unfinished !== null) return { reason: unfinished, reran: false };
   const { CURRENT_HEAD_STAND_IN_OPEN } = await import('../release/ci-evidence.js');
   // T14434: the ci: refusal says so while only a green head run is missing.
   const standInOpen = refusal.includes(CURRENT_HEAD_STAND_IN_OPEN);
@@ -1717,6 +1711,54 @@ async function mergeCiWait(
     runId: run.runId,
   });
   return { reason: `${was}; reran run ${run.runId}`, reran: true };
+}
+
+/** The newest run of the default branch's required workflow on a merge commit. */
+async function mergeRunOf(
+  storeRoot: string,
+  root: string,
+  sha: string,
+  deps: MergeCloseDeps,
+): Promise<{ check: string; workflow: string; run: MergeCiRun | { error: string } | null } | null> {
+  const check = (await deps.requiredChecks(storeRoot, 'push'))[0];
+  if (check === undefined) return null;
+  // T14535: a required check is a job; its run is found by its workflow.
+  const workflow = deps.requiredCheckWorkflow
+    ? await deps.requiredCheckWorkflow(storeRoot, check)
+    : check;
+  return { check, workflow, run: await deps.mergeCiRun(root, sha, workflow) };
+}
+
+/** Why nothing closes yet when `run` has not finished, else null. T14874: it names the run. */
+function unfinishedRunReason(workflow: string, sha: string, run: MergeCiRun): string | null {
+  if (run.status === 'completed') return null;
+  return `${workflow} on merge commit ${sha.slice(0, 12)} is ${run.status} (run ${run.url ?? run.runId}); nothing closes until it finishes green`;
+}
+
+/**
+ * Why every task a merged PR still owes waits (T16533): the merge commit's own CI run has not
+ * finished. Asked once per PR, before any other request for it; a PR that owes nothing costs none.
+ */
+async function mergeRunWait(
+  storeRoot: string,
+  root: string,
+  pr: MergedPrRecord,
+  directives: readonly MergeDirective[],
+  deps: MergeCloseDeps,
+): Promise<string | null> {
+  if (pr.mergedAt === '' || pr.mergeCommitSha === null) return null;
+  const { getTaskAccessor } = await import('../store/data-accessor.js');
+  const accessor = await getTaskAccessor(storeRoot);
+  for (const d of directives) {
+    const task = await accessor.loadSingleTask(d.taskId);
+    if (!task || task.status === 'done' || task.status === 'cancelled') continue;
+    const prior = await priorBindings(storeRoot, d.taskId, pr.number, pr.mergeCommitSha);
+    if (d.kind === 'refs' ? prior.applied : prior.closedByPr) continue;
+    const found = await mergeRunOf(storeRoot, root, pr.mergeCommitSha, deps);
+    if (!found?.run || 'error' in found.run) return null;
+    return unfinishedRunReason(found.workflow, pr.mergeCommitSha, found.run);
+  }
+  return null;
 }
 
 /** Whether a merged PR's own head still had required checks running (a pending, not a failed, CI). */
@@ -1771,6 +1813,7 @@ async function applyDirective(
   deps: MergeCloseDeps,
   dryRun: boolean,
   findJointCi: () => Promise<JointCi | null>,
+  runWait: string | null,
 ): Promise<MergeTaskOutcome & { reran?: boolean; ciWait?: boolean }> {
   const { taskId, acs } = directive;
   const context = createTaskCommandContext(storeRoot, root);
@@ -1804,6 +1847,7 @@ async function applyDirective(
       action: 'refused',
       reason: `${taskId} has no ${unknown.join(', ')} (its criteria are ${own.join(', ') || 'none'}).`,
     };
+  if (runWait !== null) return { ...base, action: 'waiting', reason: runWait, ciWait: true };
   // A dry run before merge checks the lines against the store; CI and the
   // recorded evidence are judged once the PR has merged.
   const open = pr.mergedAt === '';
@@ -2026,7 +2070,8 @@ async function reportRefusals(
  * Apply each merged PR's lines, in `queue` order, into `result`; returns the
  * per-PR hook results. The queue stops giving PRs at the sweep's deadline. A
  * PR with many tasks may stop between two of them there (T16543): the rest go
- * to `unreached`, and only they are judged next time (`waiting[pr].pending`).
+ * to `unreached` as the lines it did judge; every other line is judged next time
+ * (`waiting[pr].judged`).
  */
 async function applyMergedPrs(
   storeRoot: string,
@@ -2051,12 +2096,17 @@ async function applyMergedPrs(
     if (dryRun && deps.cleanupMerged && pr.mergedAt !== '')
       mergePreview ??= (await import('@cleocode/worktree')).createWorktreeDependentsScan();
     let { receipt, checksStatus } = await judgeMergedPrDetailed(pr, required);
+    const runWait =
+      receipt.errors.length > 0
+        ? null
+        : await mergeRunWait(storeRoot, root, pr, receipt.directives, deps);
     // D11295 (T15241): when a merged PR's head rollup failed ONLY because
     // required heavy checks were absent (never failed, cancelled, or pending),
     // consult the pinned scope gate; only an explicit verified `not-applicable`
     // manifest clears the missing-check refusal for docs-only PRs (including
     // historical `workflow_dispatch` backfills).
     if (
+      runWait === null &&
       pr.mergedAt !== '' &&
       !receipt.ciGreen &&
       checksStatus === 'missing' &&
@@ -2102,6 +2152,7 @@ async function applyMergedPrs(
     // inside the deadline: a cold store's first sweep leaves the rest to the next.
     if (
       deps.attribute &&
+      runWait === null &&
       pr.mergedAt !== '' &&
       attributed < MERGE_ATTRIBUTION_PER_SWEEP &&
       clock() <= deadline
@@ -2132,14 +2183,12 @@ async function applyMergedPrs(
       foundJointCi ??= jointCi(root, pr, required, deps);
       return foundJointCi;
     };
-    const pending = unreached && waiting[String(pr.number)]?.pending;
-    const directives = receipt.directives.filter((d) => !pending || pending.includes(d.taskId));
+    // A line added or changed since is not a judged one, so it is judged now (T16533).
+    const judged = (unreached && waiting[String(pr.number)]?.judged) || [];
+    const directives = receipt.directives.filter((d) => !judged.includes(lineKey(d)));
     for (const [i, directive] of directives.entries()) {
       if (unreached && i > 0 && clock() > deadline) {
-        unreached.set(
-          pr.number,
-          directives.slice(i).map((d) => d.taskId),
-        );
+        unreached.set(pr.number, [...judged, ...directives.slice(0, i).map(lineKey)]);
         break;
       }
       const applied = applyDirective(
@@ -2151,6 +2200,7 @@ async function applyMergedPrs(
         deps,
         dryRun,
         findJointCi,
+        runWait,
       );
       const { reran, ciWait, ...outcome } = await applied.catch(
         (err: Error): MergeTaskOutcome & { reran?: boolean; ciWait?: boolean } => {
@@ -2897,9 +2947,14 @@ function newWaitingEntry(at: string, pr?: MergedPrRecord): WaitingEntry {
   };
 }
 
+/** A Closes:/Refs: line as {@link WaitingEntry.judged} names it: an edited line is another one. */
+function lineKey(d: MergeDirective): string {
+  return `${d.kind} ${d.taskId} ${d.acs.join(',')}`;
+}
+
 /** Whether no sweep has finished judging the PR yet: all of it, or some of its tasks. */
 function unjudged(entry: WaitingEntry): boolean {
-  return entry.pending !== undefined || entry.lines.length === 0;
+  return entry.judged !== undefined || entry.lines.length === 0;
 }
 
 /** The waiting list as entries; the earlier plain-number form is due now. */
@@ -3113,7 +3168,7 @@ async function runSweep(
         continue;
       }
       // Waiting only on verdicts that did not change: still unverified, no gh call.
-      if (entry.verdictOnly && !entry.pending && !changed) {
+      if (entry.verdictOnly && !entry.judged && !changed) {
         waitingOut[key] = backedOff(entry, clock(), verdictKey, entry.reason);
         continue;
       }
@@ -3180,11 +3235,13 @@ async function runSweep(
       const waits = entry.outcomes.filter((o) => o.action === 'waiting');
       const pr = byNumber.get(entry.prNumber);
       const prior = waitingIn[String(entry.prNumber)];
-      const pending = unreached.get(entry.prNumber);
+      const judged = unreached.get(entry.prNumber);
       // The waits an earlier sweep found on the tasks it reached before its time ran out.
-      const earlier = prior?.pending ? prior.lines : [];
+      const earlier = prior?.judged
+        ? prior.lines.filter((line) => !waits.some((o) => o.taskId === line.taskId))
+        : [];
       const lines = [...earlier, ...waits.map((o) => ({ taskId: o.taskId, acs: o.acs }))];
-      if (pr === undefined || (lines.length === 0 && !pending)) continue;
+      if (pr === undefined || (lines.length === 0 && !judged)) continue;
       const verdictKey = await verdictKeyFor(storeRoot, deps, entry.prNumber, lines);
       const reason = waits[0]?.reason ?? (earlier.length > 0 ? prior?.reason : null) ?? 'waiting';
       const next: WaitingEntry = {
@@ -3200,8 +3257,8 @@ async function runSweep(
         reason,
         verdictKey,
       };
-      waitingOut[String(entry.prNumber)] = pending
-        ? { ...next, pending }
+      waitingOut[String(entry.prNumber)] = judged
+        ? { ...next, judged }
         : backedOff(next, clock(), verdictKey, reason);
     }
     // A PR a deadline left is re-judged at the next sweep, its age and place kept.
@@ -3493,11 +3550,12 @@ async function gh(args: string[], cwd: string): Promise<string | null> {
 async function ghOrError(
   args: string[],
   cwd: string,
+  run: typeof execQuerySync = execFileSync,
 ): Promise<{ out: string } | { error: string }> {
   const { ghQueryTimeoutMs } = await import('../release/github-pr.js');
   try {
     return {
-      out: execFileSync(
+      out: run(
         'gh',
         args,
         boundedExecOptions({
@@ -3518,7 +3576,7 @@ async function ghOrError(
         ? err.stderr.toString().trim()
         : '';
     // @sync-invariant none:local-only a used-up GitHub limit ends this sweep; the next one redoes it
-    if (/rate limit/i.test(stderr)) throw await githubLimitError(cwd);
+    if (/rate.?limit/i.test(stderr)) throw await githubLimitError(cwd);
     return { error: stderr || (err instanceof Error ? err.message : String(err)) };
   }
 }
@@ -3806,7 +3864,8 @@ export const defaultMergeCloseDeps: MergeCloseDeps = {
   },
   async mergeCiRun(root, sha, workflow) {
     const args = ['run', 'list', '--commit', sha, '--workflow', workflow, '--limit', '1'];
-    const result = await ghOrError([...args, '--json', 'databaseId,status,conclusion,url'], root);
+    const fields = ['--json', 'databaseId,status,conclusion,url'];
+    const result = await ghOrError([...args, ...fields], root, execQuerySync);
     if ('error' in result) return result;
     const [run] = JSON.parse(result.out) as Array<{
       databaseId?: number;

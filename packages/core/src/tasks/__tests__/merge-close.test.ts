@@ -3460,9 +3460,12 @@ describe('re-review fixes (#2555 at d95a2597c)', () => {
     expect(first.closed).toEqual(ids.slice(1, 3));
     const path = join(root, '.cleo', 'merge-sweep.json');
     const state = JSON.parse(readFileSync(path, 'utf-8'));
-    expect(state.waiting[80].pending).toEqual(ids.slice(3));
+    expect(state.waiting[80].judged).toEqual(ids.slice(0, 3).map((id) => `closes ${id} AC1`));
+    // A line added to the body before the next sweep is judged with the rest (T16533).
+    const added = await seedTask(['only criterion']);
+    const edited = { ...big, body: `${big.body}\nCloses: ${added} AC1` };
     // A judged PR that has been due for longer does not come first.
-    const old = { ...state.waiting[80], pending: undefined, nextAt: '2026-10-28T10:00:00Z' };
+    const old = { ...state.waiting[80], judged: undefined, nextAt: '2026-10-28T10:00:00Z' };
     writeFileSync(path, JSON.stringify({ ...state, waiting: { ...state.waiting, 7: old } }));
     const viewed: number[] = [];
     const rest = await sweepMergedClosures(
@@ -3473,16 +3476,16 @@ describe('re-review fixes (#2555 at d95a2597c)', () => {
         listMergedPrs: async () => [],
         viewPr: async (_, n) => {
           viewed.push(n);
-          return n === 80 ? big : null;
+          return n === 80 ? edited : null;
         },
       },
     );
     expect(viewed[0]).toBe(80);
-    expect(rest.closed).toEqual(ids.slice(3));
-    expect(calls.complete).toEqual(ids.slice(1));
+    expect(rest.closed).toEqual([...ids.slice(3), added]);
+    expect(calls.complete).toEqual([...ids.slice(1), added]);
     // The task that waits for a verdict is still known.
     const after = JSON.parse(readFileSync(path, 'utf-8')).waiting[80];
-    expect(after.pending).toBeUndefined();
+    expect(after.judged).toBeUndefined();
     expect(after.lines).toEqual([{ taskId: unverified, acs: ['AC1'] }]);
   });
 
@@ -4415,6 +4418,36 @@ describe('merge sweep lock recovery, PID-reuse guard, exit cleanup and reporting
     // The late first one leaves the place of the next alone.
     holdMergeRefresh(root, 7, token ?? '')();
     expect(readFileSync(slot, 'utf-8')).toBe(next);
+  });
+
+  it.each([
+    'gh: API rate limit already exceeded for user ID 1.',
+    'gh: RATE_LIMITED',
+  ])('a used-up GraphQL limit on the open PR list ends the sweep: %s (T16533)', async (stderr) => {
+    const { deps, calls } = fakeDeps([]);
+    const asked: string[][] = [];
+    const listLabelledIssues = vi.fn(async () => []);
+    const actual = await vi.importActual<typeof import('node:child_process')>('node:child_process');
+    vi.mocked(execFileSync).mockImplementation(((file: string, args: string[], options: object) => {
+      if (file !== 'gh') return actual.execFileSync(file, args, options);
+      asked.push(args);
+      if (args[1] === 'rate_limit') return '1798560000\n';
+      throw Object.assign(new Error('gh failed'), { stderr });
+    }) as typeof execFileSync);
+    try {
+      const result = await sweepMergedClosures(
+        root,
+        { force: true },
+        { ...deps, listLabelledIssues, listOpenPrs: defaultMergeCloseDeps.listOpenPrs },
+      );
+      expect(result.swept).toBe(false);
+      expect(result.skippedReason).toContain(new Date(1798560000_000).toISOString());
+      expect(asked.map((args) => args[1])).toEqual(['graphql', 'rate_limit']);
+      expect(calls.statuses).toHaveLength(0);
+      expect(listLabelledIssues).not.toHaveBeenCalled();
+    } finally {
+      vi.mocked(execFileSync).mockImplementation(actual.execFileSync);
+    }
   });
 
   it('a used-up GitHub limit ends the refresh at once and says until when (T16493)', async () => {
